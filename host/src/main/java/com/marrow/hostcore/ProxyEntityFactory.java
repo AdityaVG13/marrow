@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
 import com.marrow.hostcore.ProxyBlockFactory.CodeBuilder8;
 import com.marrow.hostcore.ProxyBlockFactory.ProxyChildClassLoader;
@@ -253,8 +254,19 @@ public final class ProxyEntityFactory {
     private static final String DESC_SET_RENDER_MANAGER_17 =
             "(L" + MOJANG_RENDER_MANAGER_17 + ";)V";
     private static final String DESC_JAVA_UTIL_MAP = "Ljava/util/Map;";
+    private static final String BRIDGE_DEFAULT_ATTRIBUTES_OWNER =
+            MarrowBridge.class.getName().replace('.', '/');
+    private static final String LEGACY_DEFAULT_ATTRIBUTES_OWNER =
+            ProxyEntityFactory.class.getName().replace('.', '/');
     private static final String METHOD_WRAP_DEFAULT_ATTRIBUTES = "wrapDefaultAttributes";
     private static final String DESC_WRAP_DEFAULT_ATTRIBUTES = "(Ljava/util/Map;)Ljava/util/Map;";
+    private static final MarrowBridge.DefaultAttributesWrapper DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER =
+            new MarrowBridge.DefaultAttributesWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                    return wrapDefaultAttributes(vanillaSuppliers);
+                }
+            };
     private static final String GENERATED_TAG_PREFIX = "#marrow:";
     private static final String GENERATED_TAG_PATH_PREFIX = "enchantable/mask_";
 
@@ -284,6 +296,8 @@ public final class ProxyEntityFactory {
             new LinkedHashMap<Integer, Object>();
     private static final Set<String> RESERVED_EFFECT_IDS = new HashSet<String>();
     private static final Set<Integer> RESERVED_EFFECT_WIRE_IDS = new HashSet<Integer>();
+    private static final WeakHashMap<Object, Integer> RESERVED_POTION_SLOTS_17 =
+            new WeakHashMap<Object, Integer>();
     private static final Map<Object, Object> STAGED_DEFAULT_ATTRIBUTES =
             new LinkedHashMap<Object, Object>();
     private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
@@ -745,16 +759,26 @@ public final class ProxyEntityFactory {
      */
     public static ClassFileTransformer installDefaultAttributesTransformer(Instrumentation inst, SymbolTable sym) {
         Objects.requireNonNull(inst, "inst");
+        MarrowBridge.DefaultAttributesWrapper previous = MarrowBridge.defaultAttributesWrapper;
         ClassFileTransformer tx = createDefaultAttributesTransformer(sym);
-        inst.addTransformer(tx, false);
+        try {
+            inst.addTransformer(tx, false);
+        } catch (RuntimeException | Error e) {
+            if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                MarrowBridge.setDefaultAttributesWrapper(previous);
+            }
+            throw e;
+        }
         return tx;
     }
 
     /**
      * Creates a pure Java 8 {@link ClassFileTransformer} that patches the
      * {@link SymbolTable}-resolved {@code DefaultAttributes} class so its {@code <clinit>} passes
-     * the {@code SUPPLIERS} map through {@link #wrapDefaultAttributes(Map)} before storing the
-     * {@code static final} field.
+     * the {@code SUPPLIERS} map through bootstrap {@link MarrowBridge#wrapDefaultAttributes(Map)}
+     * (delegating to {@link #wrapDefaultAttributes(Map)}) before storing the {@code static final}
+     * field. Installs the bootstrap callback before returning and skips loaders that cannot resolve
+     * {@link MarrowBridge}.
      */
     public static ClassFileTransformer createDefaultAttributesTransformer(final SymbolTable sym) {
         Objects.requireNonNull(sym, "sym");
@@ -763,6 +787,7 @@ public final class ProxyEntityFactory {
         final String targetInternal = (mapped != null && !mapped.isEmpty()) ? mapped : null;
         final String suppliersName = (suppliersEntry != null && !suppliersEntry.name().isEmpty())
                 ? suppliersEntry.name() : null;
+        ensureDefaultAttributesBridgeCallback();
         return new ClassFileTransformer() {
             @Override
             public byte[] transform(
@@ -775,6 +800,12 @@ public final class ProxyEntityFactory {
                         || className == null || !targetInternal.equals(className) || classfileBuffer == null) {
                     return null;
                 }
+                if (!isBridgeVisibleTo(loader)) {
+                    recordDiag("PATCH_DEFAULT_ATTRS_NO_BRIDGE",
+                            "Skipping DefaultAttributes patch: MarrowBridge not visible to loader " + loader, null);
+                    return null;
+                }
+                ensureDefaultAttributesBridgeCallback();
                 return patchDefaultAttributesClass(classfileBuffer, targetInternal, suppliersName);
             }
         };
@@ -782,9 +813,9 @@ public final class ProxyEntityFactory {
 
     /**
      * Patches the {@link SymbolTable}-resolved {@code DefaultAttributes} classfile so every
-     * {@code putstatic} to {@code SUPPLIERS} inside {@code <clinit>} routes through
-     * {@link #wrapDefaultAttributes(Map)}. Returns {@code null} when symbols are absent, the class
-     * does not match, it is already patched, or the bytecode cannot be rewritten safely.
+     * {@code putstatic} to {@code SUPPLIERS} inside {@code <clinit>} routes through bootstrap
+     * {@link MarrowBridge#wrapDefaultAttributes(Map)}. Returns {@code null} when symbols are absent,
+     * the class does not match, it is already patched, or the bytecode cannot be rewritten safely.
      */
     public static byte[] patchDefaultAttributesClass(byte[] classBytes, SymbolTable sym) {
         if (classBytes == null || sym == null) {
@@ -796,6 +827,7 @@ public final class ProxyEntityFactory {
                 || suppliersEntry == null || suppliersEntry.name().isEmpty()) {
             return null;
         }
+        ensureDefaultAttributesBridgeCallback();
         return patchDefaultAttributesClass(classBytes, targetInternal, suppliersEntry.name());
     }
 
@@ -808,6 +840,7 @@ public final class ProxyEntityFactory {
         if (entries == null || entries.isEmpty()) {
             return;
         }
+        ensureDefaultAttributesBridgeCallback();
         synchronized (STATE_LOCK) {
             for (Map.Entry<?, ?> e : entries.entrySet()) {
                 Object k = e.getKey();
@@ -993,17 +1026,45 @@ public final class ProxyEntityFactory {
         boolean is26 = (mcVersion == MC_26_1_2);
         String idMojang = is26 ? MOJANG_IDENTIFIER : MOJANG_RESOURCE_LOCATION;
 
-        Class<?> mobCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB);
-        Class<?> entityTypeCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE);
-        Class<?> builderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_BUILDER);
-        Class<?> factoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_FACTORY);
-        Class<?> categoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB_CATEGORY);
-        Class<?> levelCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_LEVEL);
-        Class<?> registryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_REGISTRY);
-        Class<?> builtInCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_BUILT_IN_REGISTRIES);
-        Class<?> idCls = resolveOptionalClass(sym, effectiveLoader, idMojang);
-        Class<?> defaultAttrsCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_DEFAULT_ATTRIBUTES);
-        Class<?> attrBuilderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTE_SUPPLIER_BUILDER);
+        // Install the load-time transformer transiently around initial class loading when the stock
+        // agent is active so an unloaded DefaultAttributes class wraps SUPPLIERS without leaking a
+        // transformer after loading or across agent failure/shutdown.
+        Instrumentation activeInst = findActiveInstrumentation();
+        ClassFileTransformer transientTx = null;
+        if (activeInst != null && hasDefaultAttributesSymbols(sym)) {
+            try {
+                transientTx = installDefaultAttributesTransformer(activeInst, sym);
+            } catch (RuntimeException e) {
+                recordDiag("REG_ENT_TX_INSTALL_FAIL",
+                        "Failed installing DefaultAttributes transformer on active instrumentation", e);
+            }
+        }
+        Class<?> mobCls;
+        Class<?> entityTypeCls;
+        Class<?> builderCls;
+        Class<?> factoryCls;
+        Class<?> categoryCls;
+        Class<?> levelCls;
+        Class<?> registryCls;
+        Class<?> builtInCls;
+        Class<?> idCls;
+        Class<?> defaultAttrsCls;
+        Class<?> attrBuilderCls;
+        try {
+            mobCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB);
+            entityTypeCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE);
+            builderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_BUILDER);
+            factoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ENTITY_TYPE_FACTORY);
+            categoryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_MOB_CATEGORY);
+            levelCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_LEVEL);
+            registryCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_REGISTRY);
+            builtInCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_BUILT_IN_REGISTRIES);
+            idCls = resolveOptionalClass(sym, effectiveLoader, idMojang);
+            defaultAttrsCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_DEFAULT_ATTRIBUTES);
+            attrBuilderCls = resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTE_SUPPLIER_BUILDER);
+        } finally {
+            removeTransformerSafely(activeInst, transientTx);
+        }
         if (mobCls == null || entityTypeCls == null || builderCls == null || factoryCls == null
                 || !factoryCls.isInterface() || categoryCls == null || levelCls == null
                 || registryCls == null || builtInCls == null || idCls == null
@@ -1386,7 +1447,7 @@ public final class ProxyEntityFactory {
                 Object registered = regTarget.register(idObj, null, instance);
                 Object finalEffect = registered != null ? registered : instance;
                 RegisteredEffect re = new RegisteredEffect(def, normId, wireId, -1, finalEffect);
-                commitEffectRegistration(re);
+                commitEffectRegistration(re, mcVersion);
                 committed = true;
                 out.put(Integer.valueOf(wireId), finalEffect);
             } catch (InvocationTargetException e) {
@@ -1609,6 +1670,7 @@ public final class ProxyEntityFactory {
             REGISTERED_EFFECTS_BY_WIRE_ID.clear();
             RESERVED_EFFECT_IDS.clear();
             RESERVED_EFFECT_WIRE_IDS.clear();
+            RESERVED_POTION_SLOTS_17.clear();
             STAGED_DEFAULT_ATTRIBUTES.clear();
             REGISTERED_ENCHANTS_17_BY_ID.clear();
             USED_PROXY_CLASS_NAMES_17.clear();
@@ -1617,6 +1679,9 @@ public final class ProxyEntityFactory {
             nextEntityId17 = ENTITY_17_MIN_ID;
             nextUniqueMobSuffix17 = 0;
             nextEffectWireIndex = 0;
+        }
+        if (MarrowBridge.defaultAttributesWrapper == DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+            MarrowBridge.setDefaultAttributesWrapper(null);
         }
     }
 
@@ -2953,7 +3018,6 @@ public final class ProxyEntityFactory {
         }
         List<RegisteredEffect> batch = new ArrayList<RegisteredEffect>(effects.size());
         Set<String> seenInBatch = new HashSet<String>();
-        int slot = POTION_17_MIN_SLOT;
         for (int i = 0; i < effects.size(); i++) {
             EffectDef def = effects.get(i);
             if (def == null) {
@@ -2973,38 +3037,32 @@ public final class ProxyEntityFactory {
             if (wireId < 0) {
                 continue;
             }
-            while (slot <= POTION_17_MAX_SLOT && slot < arrLen && Array.get(rawArr, slot) != null) {
-                slot++;
-            }
-            if (slot > POTION_17_MAX_SLOT || slot >= arrLen) {
-                recordDiag("REG_POT17_NO_SLOTS", "Skipping 1.7.10 potion " + normId + ": slots 24..31 full", null);
-                break;
-            }
-            int reserveStatus = reserveEffectRegistration(normId, wireId);
-            if (reserveStatus == RESERVE_DUP_ID) {
+            int reservedSlot = reserveLegacyPotionRegistration17(rawArr, arrLen, normId, wireId);
+            if (reservedSlot == RESERVE_DUP_ID) {
                 continue;
             }
-            if (reserveStatus == RESERVE_WIRE_COLLISION) {
+            if (reservedSlot == RESERVE_WIRE_COLLISION) {
                 recordDiag("REG_POT17_WIRE_COLLISION",
                         "Skipping 1.7.10 potion " + normId + ": wire ID " + wireId + " already occupied", null);
                 continue;
             }
+            if (reservedSlot == RESERVE_NO_SLOT) {
+                recordDiag("REG_POT17_NO_SLOTS", "Skipping 1.7.10 potion " + normId + ": slots 24..31 full", null);
+                break;
+            }
             boolean committed = false;
             try {
-                Object potion = newProxyPotion17(proxyPotionCls, slot, def.isHarmful(), def.colorRgba, def.defId);
-                if (Array.get(rawArr, slot) == null) {
-                    Array.set(rawArr, slot, potion);
-                }
-                RegisteredEffect re = new RegisteredEffect(def, normId, wireId, slot, potion);
-                commitEffectRegistration(re);
+                Object potion = newProxyPotion17(proxyPotionCls, reservedSlot, def.isHarmful(), def.colorRgba, def.defId);
+                RegisteredEffect re = new RegisteredEffect(def, normId, wireId, reservedSlot, potion);
+                commitLegacyPotionRegistration17(re, rawArr, reservedSlot);
                 committed = true;
                 batch.add(re);
-                slot++;
             } catch (RuntimeException e) {
-                recordDiag("REG_POT17_FAIL", "Failed registering 1.7.10 potion " + normId + " at slot " + slot, e);
+                recordDiag("REG_POT17_FAIL",
+                        "Failed registering 1.7.10 potion " + normId + " at slot " + reservedSlot, e);
             } finally {
                 if (!committed) {
-                    releaseEffectReservation(normId, wireId);
+                    releaseLegacyPotionRegistration17(rawArr, reservedSlot, normId, wireId);
                 }
             }
         }
@@ -3728,8 +3786,9 @@ public final class ProxyEntityFactory {
     private static final int WIRE_ID_SKIP = -1;
     private static final int WIRE_ID_OVERFLOW = -2;
     private static final int RESERVE_OK = 0;
-    private static final int RESERVE_DUP_ID = 1;
-    private static final int RESERVE_WIRE_COLLISION = 2;
+    private static final int RESERVE_DUP_ID = -1;
+    private static final int RESERVE_WIRE_COLLISION = -2;
+    private static final int RESERVE_NO_SLOT = -3;
 
     private static long resolveEffectDefHash(EffectDef def) {
         if (def.idHash != 0L) {
@@ -3802,18 +3861,66 @@ public final class ProxyEntityFactory {
         }
     }
 
-    private static void commitEffectRegistration(RegisteredEffect re) {
+    private static int reserveLegacyPotionRegistration17(Object rawArr, int arrLen, String normId, int wireId) {
+        Integer key = Integer.valueOf(wireId);
+        synchronized (STATE_LOCK) {
+            if (REGISTERED_EFFECTS_BY_ID.containsKey(normId) || RESERVED_EFFECT_IDS.contains(normId)) {
+                return RESERVE_DUP_ID;
+            }
+            if (REGISTERED_EFFECTS_BY_WIRE_ID.containsKey(key) || RESERVED_EFFECT_WIRE_IDS.contains(key)) {
+                return RESERVE_WIRE_COLLISION;
+            }
+            Integer maskObj = RESERVED_POTION_SLOTS_17.get(rawArr);
+            int mask = maskObj != null ? maskObj.intValue() : 0;
+            int chosen = -1;
+            int limit = Math.min(POTION_17_MAX_SLOT, arrLen - 1);
+            for (int s = POTION_17_MIN_SLOT; s <= limit; s++) {
+                int bit = 1 << (s - POTION_17_MIN_SLOT);
+                if ((mask & bit) == 0 && Array.get(rawArr, s) == null) {
+                    chosen = s;
+                    mask |= bit;
+                    break;
+                }
+            }
+            if (chosen < 0) {
+                return RESERVE_NO_SLOT;
+            }
+            RESERVED_EFFECT_IDS.add(normId);
+            RESERVED_EFFECT_WIRE_IDS.add(key);
+            RESERVED_POTION_SLOTS_17.put(rawArr, Integer.valueOf(mask));
+            return chosen;
+        }
+    }
+
+    private static void commitEffectRegistration(RegisteredEffect re, int mcVersion) {
         Integer key = Integer.valueOf(re.wireEffectId);
         synchronized (STATE_LOCK) {
-            RESERVED_EFFECT_IDS.remove(re.id);
-            RESERVED_EFFECT_WIRE_IDS.remove(key);
-            REGISTERED_EFFECTS_BY_ID.put(re.id, re);
-            REGISTERED_EFFECTS_BY_WIRE_ID.put(key, re.effect);
-            if (re.wireEffectId >= EFFECT_WIRE_ID_BASE) {
-                int nextIdx = (re.wireEffectId - EFFECT_WIRE_ID_BASE) + 1;
-                if (nextIdx > nextEffectWireIndex) {
-                    nextEffectWireIndex = nextIdx;
-                }
+            commitEffectRegistrationLocked(re, key);
+        }
+        publishEffectToActiveAdapters(mcVersion, re.wireEffectId, re.effect);
+    }
+
+    private static void commitLegacyPotionRegistration17(RegisteredEffect re, Object rawArr, int slot) {
+        Integer key = Integer.valueOf(re.wireEffectId);
+        synchronized (STATE_LOCK) {
+            if (Array.get(rawArr, slot) == null) {
+                Array.set(rawArr, slot, re.effect);
+            }
+            releasePotionSlot17Locked(rawArr, slot);
+            commitEffectRegistrationLocked(re, key);
+        }
+        publishEffectToActiveAdapters(MC_1_7_10, re.wireEffectId, re.effect);
+    }
+
+    private static void commitEffectRegistrationLocked(RegisteredEffect re, Integer key) {
+        RESERVED_EFFECT_IDS.remove(re.id);
+        RESERVED_EFFECT_WIRE_IDS.remove(key);
+        REGISTERED_EFFECTS_BY_ID.put(re.id, re);
+        REGISTERED_EFFECTS_BY_WIRE_ID.put(key, re.effect);
+        if (re.wireEffectId >= EFFECT_WIRE_ID_BASE) {
+            int nextIdx = (re.wireEffectId - EFFECT_WIRE_ID_BASE) + 1;
+            if (nextIdx > nextEffectWireIndex) {
+                nextEffectWireIndex = nextIdx;
             }
         }
     }
@@ -3822,6 +3929,129 @@ public final class ProxyEntityFactory {
         synchronized (STATE_LOCK) {
             RESERVED_EFFECT_IDS.remove(normId);
             RESERVED_EFFECT_WIRE_IDS.remove(Integer.valueOf(wireId));
+        }
+    }
+
+    private static void releaseLegacyPotionRegistration17(Object rawArr, int slot, String normId, int wireId) {
+        synchronized (STATE_LOCK) {
+            RESERVED_EFFECT_IDS.remove(normId);
+            RESERVED_EFFECT_WIRE_IDS.remove(Integer.valueOf(wireId));
+            releasePotionSlot17Locked(rawArr, slot);
+        }
+    }
+
+    private static void releasePotionSlot17Locked(Object rawArr, int slot) {
+        int shift = slot - POTION_17_MIN_SLOT;
+        if (shift < 0 || shift > POTION_17_MAX_SLOT - POTION_17_MIN_SLOT) {
+            return;
+        }
+        Integer maskObj = RESERVED_POTION_SLOTS_17.get(rawArr);
+        if (maskObj == null) {
+            return;
+        }
+        int next = maskObj.intValue() & ~(1 << shift);
+        if (next == 0) {
+            RESERVED_POTION_SLOTS_17.remove(rawArr);
+        } else {
+            RESERVED_POTION_SLOTS_17.put(rawArr, Integer.valueOf(next));
+        }
+    }
+
+    private static void publishEffectToActiveAdapters(int mcVersion, int wireId, Object effect) {
+        if (wireId < EFFECT_WIRE_ID_BASE || effect == null) {
+            return;
+        }
+        Object bootAdapter = HostCoreAgent.Boot.activeAdapter();
+        Object dispatcher = MarrowBridge.dispatcher;
+        if (mcVersion == MC_1_7_10) {
+            Object hooks17 = MarrowBridge.hooks17;
+            publishEffectToAdapter17(bootAdapter, wireId, effect);
+            if (dispatcher != bootAdapter) {
+                publishEffectToAdapter17(dispatcher, wireId, effect);
+            }
+            if (hooks17 != bootAdapter && hooks17 != dispatcher) {
+                publishEffectToAdapter17(hooks17, wireId, effect);
+            }
+        } else if (mcVersion == MC_1_21_1) {
+            publishEffectToAdapter21(bootAdapter, wireId, effect);
+            if (dispatcher != bootAdapter) {
+                publishEffectToAdapter21(dispatcher, wireId, effect);
+            }
+        } else if (mcVersion == MC_26_1_2) {
+            Object active26 = MinecraftAdapter26.active();
+            publishEffectToAdapter26(bootAdapter, wireId, effect);
+            if (dispatcher != bootAdapter) {
+                publishEffectToAdapter26(dispatcher, wireId, effect);
+            }
+            if (active26 != bootAdapter && active26 != dispatcher) {
+                publishEffectToAdapter26(active26, wireId, effect);
+            }
+        }
+    }
+
+    private static void publishEffectToAdapter17(Object candidate, int wireId, Object effect) {
+        if (candidate instanceof MinecraftAdapter17) {
+            ((MinecraftAdapter17) candidate).registerCustomEffect(wireId, effect);
+        }
+    }
+
+    private static void publishEffectToAdapter21(Object candidate, int wireId, Object effect) {
+        if (candidate instanceof MinecraftAdapter21) {
+            ((MinecraftAdapter21) candidate).registerCustomEffect(wireId, effect);
+        }
+    }
+
+    private static void publishEffectToAdapter26(Object candidate, int wireId, Object effect) {
+        if (candidate instanceof MinecraftAdapter26) {
+            ((MinecraftAdapter26) candidate).registerCustomEffect(wireId, effect);
+        }
+    }
+
+    private static void ensureDefaultAttributesBridgeCallback() {
+        MarrowBridge.setDefaultAttributesWrapper(DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER);
+    }
+
+    private static boolean hasDefaultAttributesSymbols(SymbolTable sym) {
+        String mapped = sym.findClass(MOJANG_DEFAULT_ATTRIBUTES);
+        SymbolTable.Entry suppliersEntry = sym.findField(MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS");
+        return mapped != null && !mapped.isEmpty()
+                && suppliersEntry != null && !suppliersEntry.name().isEmpty();
+    }
+
+    private static boolean isBridgeVisibleTo(ClassLoader loader) {
+        if (loader == MarrowBridge.class.getClassLoader()) {
+            return true;
+        }
+        try {
+            return Class.forName(MarrowBridge.class.getName(), false, loader) == MarrowBridge.class;
+        } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+            return false;
+        }
+    }
+
+    private static Instrumentation findActiveInstrumentation() {
+        if (HostCoreAgent.Boot.activeRuntime() == null) {
+            return null;
+        }
+        try {
+            Field f = HostCoreAgent.Boot.class.getDeclaredField("activeInstrumentation");
+            ensureAccessible(f, f.getModifiers(), HostCoreAgent.Boot.class);
+            Object raw = f.get(null);
+            return raw instanceof Instrumentation ? (Instrumentation) raw : null;
+        } catch (NoSuchFieldException | IllegalAccessException | RuntimeException e) {
+            recordDiag("REG_ENT_INST_LOOKUP_FAIL", "Could not read HostCoreAgent.Boot.activeInstrumentation", e);
+            return null;
+        }
+    }
+
+    private static void removeTransformerSafely(Instrumentation inst, ClassFileTransformer tx) {
+        if (inst == null || tx == null) {
+            return;
+        }
+        try {
+            inst.removeTransformer(tx);
+        } catch (RuntimeException e) {
+            recordDiag("REG_ENT_TX_REMOVE_FAIL", "Failed removing transient DefaultAttributes transformer", e);
         }
     }
 
@@ -4083,7 +4313,7 @@ public final class ProxyEntityFactory {
             int methodsStart = p;
             int methodCount = be16u(b, p);
             p += 2;
-            String helperOwner = ProxyEntityFactory.class.getName().replace('.', '/');
+            String helperOwner = BRIDGE_DEFAULT_ATTRIBUTES_OWNER;
             if (cpCount + 6 > 0xFFFF) {
                 recordDiag("PATCH_DEFAULT_ATTRS_FAIL",
                         "Constant pool overflow patching " + expectedInternal, null);
@@ -4212,7 +4442,10 @@ public final class ProxyEntityFactory {
                 int mref = be16u(b, codeStart + pc + 1);
                 isHelper = matchesMemberRef(
                         cpTag, cpUtf8, cpA, cpB, mref, 10, helperOwner,
-                        METHOD_WRAP_DEFAULT_ATTRIBUTES, DESC_WRAP_DEFAULT_ATTRIBUTES);
+                        METHOD_WRAP_DEFAULT_ATTRIBUTES, DESC_WRAP_DEFAULT_ATTRIBUTES)
+                        || matchesMemberRef(
+                                cpTag, cpUtf8, cpA, cpB, mref, 10, LEGACY_DEFAULT_ATTRIBUTES_OWNER,
+                                METHOD_WRAP_DEFAULT_ATTRIBUTES, DESC_WRAP_DEFAULT_ATTRIBUTES);
             } else if (op == 0xB3 && !prevWasHelper) {
                 int fref = be16u(b, codeStart + pc + 1);
                 if (matchesMemberRef(cpTag, cpUtf8, cpA, cpB, fref, 9, thisInternal, suppliersName, DESC_JAVA_UTIL_MAP)) {

@@ -3,6 +3,7 @@ package com.marrow.bridge;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -47,6 +48,8 @@ public final class MarrowBridge {
     /** Optional direct draw-scoped G-buffer listener registered by {@code ShaderGbufferBridge}. */
     public static volatile GbufferListener gbufferDrawListener;
     public static volatile ErrorSink errorSink;
+    /** Optional wrapper invoked by patched {@code DefaultAttributes.<clinit>} before storing {@code SUPPLIERS}. */
+    public static volatile DefaultAttributesWrapper defaultAttributesWrapper;
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -99,6 +102,11 @@ public final class MarrowBridge {
     /** Optional hook-error observer (for example, forwarding exceptions into the diag ring). */
     public interface ErrorSink {
         void onHookError(String hook, Throwable error);
+    }
+
+    /** Optional host-side wrapper for {@code DefaultAttributes.SUPPLIERS} during class initialization. */
+    public interface DefaultAttributesWrapper {
+        Map<?, ?> wrap(Map<?, ?> vanillaSuppliers);
     }
 
     /** Primary version-neutral dispatcher registered by the Marrow host agent. */
@@ -2699,6 +2707,30 @@ public final class MarrowBridge {
         } catch (Throwable t) {
             reportError("queryClotSection", t);
             return null;
+        }
+    }
+
+    /** Installs or clears the optional {@link DefaultAttributesWrapper} callback. */
+    public static void setDefaultAttributesWrapper(DefaultAttributesWrapper wrapper) {
+        defaultAttributesWrapper = wrapper;
+    }
+
+    /**
+     * Bootstrap trampoline invoked by patched {@code DefaultAttributes.<clinit>} immediately before
+     * storing the {@code static final SUPPLIERS} map. Returns {@code vanillaSuppliers} unchanged
+     * when no wrapper is installed or when the wrapper returns {@code null} or throws.
+     */
+    public static Map<?, ?> wrapDefaultAttributes(Map<?, ?> vanillaSuppliers) {
+        DefaultAttributesWrapper w = defaultAttributesWrapper;
+        if (w == null) {
+            return vanillaSuppliers;
+        }
+        try {
+            Map<?, ?> wrapped = w.wrap(vanillaSuppliers);
+            return wrapped != null ? wrapped : vanillaSuppliers;
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("wrapDefaultAttributes", t);
+            return vanillaSuppliers;
         }
     }
 

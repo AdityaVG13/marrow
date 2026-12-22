@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ProxyEntityFactory.EffectDef;
 import com.marrow.hostcore.ProxyEntityFactory.EnchantmentDef;
 import com.marrow.hostcore.ProxyEntityFactory.EntityDef;
@@ -15,10 +16,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,6 +40,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.marrow.hostcore.ProxyBlockFactory.CLASS_MAJOR_JAVA_8;
 import static com.marrow.hostcore.ProxyBlockFactory.FIELD_DEF_ID;
@@ -682,6 +691,217 @@ public final class ProxyEntityFactoryTest {
         };
     }
 
+    public static class FakeBarrierPotion17 {
+        public static final FakeBarrierPotion17[] TYPES = new FakeBarrierPotion17[32];
+        static volatile CyclicBarrier barrier;
+        static volatile boolean failNext;
+        static volatile boolean selfInsertBeforeFail;
+        static final AtomicBoolean sawOverwrite = new AtomicBoolean();
+        public final int id;
+        public final boolean bad;
+        public final int color;
+
+        protected FakeBarrierPotion17(int id, boolean bad, int color) {
+            this.id = id;
+            this.bad = bad;
+            this.color = color;
+            if (failNext) {
+                failNext = false;
+                if (selfInsertBeforeFail) {
+                    TYPES[id] = this;
+                }
+                throw new IllegalStateException("injected FakeBarrierPotion17 failure at slot " + id);
+            }
+            CyclicBarrier b = barrier;
+            if (b != null) {
+                try {
+                    b.await(5L, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new IllegalStateException("barrier wait failed in FakeBarrierPotion17", e);
+                }
+            }
+            synchronized (TYPES) {
+                if (TYPES[id] != null) {
+                    sawOverwrite.set(true);
+                }
+                TYPES[id] = this;
+            }
+        }
+
+        static void reset() {
+            barrier = null;
+            failNext = false;
+            selfInsertBeforeFail = false;
+            sawOverwrite.set(false);
+            for (int i = 0; i < TYPES.length; i++) {
+                TYPES[i] = null;
+            }
+        }
+    }
+
+    public static final class FakeSyncPotionEffect17 {
+        public final int id;
+        public final int duration;
+        public final int amplifier;
+        public final boolean ambient;
+
+        public FakeSyncPotionEffect17(int id, int duration, int amplifier, boolean ambient) {
+            this.id = id;
+            this.duration = duration;
+            this.amplifier = amplifier;
+            this.ambient = ambient;
+        }
+    }
+
+    public static class FakeSyncEntity17 {
+        private final int entityId;
+
+        public FakeSyncEntity17(int entityId) {
+            this.entityId = entityId;
+        }
+
+        public int getEntityId() {
+            return entityId;
+        }
+    }
+
+    public static final class FakeSyncLiving17 extends FakeSyncEntity17 {
+        public final List<FakeSyncPotionEffect17> added = new ArrayList<FakeSyncPotionEffect17>();
+
+        public FakeSyncLiving17(int entityId) {
+            super(entityId);
+        }
+
+        public void addPotionEffect(FakeSyncPotionEffect17 eff) {
+            added.add(eff);
+        }
+
+        public void removePotionEffect(int id) {
+            for (int i = added.size() - 1; i >= 0; i--) {
+                if (added.get(i).id == id) {
+                    added.remove(i);
+                }
+            }
+        }
+    }
+
+    public static final class FakeSyncWorld17 {
+        public final List<FakeSyncEntity17> entities = new ArrayList<FakeSyncEntity17>();
+
+        public FakeSyncEntity17 getEntityByID(int id) {
+            for (int i = 0; i < entities.size(); i++) {
+                FakeSyncEntity17 e = entities.get(i);
+                if (e.getEntityId() == id) {
+                    return e;
+                }
+            }
+            return null;
+        }
+    }
+
+    public static final class FakeSyncServer17 {
+        public final FakeSyncWorld17[] worldServers;
+
+        public FakeSyncServer17(FakeSyncWorld17 world) {
+            this.worldServers = new FakeSyncWorld17[] { world };
+        }
+    }
+
+    private static final class IsolatedBridgeLoader extends ClassLoader {
+        private final ClassLoader bridgeDelegate;
+        private final ClassLoader gameDelegate;
+        private final boolean exposeBridge;
+        private final String targetBinaryName;
+        private final byte[] targetBytes;
+
+        IsolatedBridgeLoader(
+                ClassLoader bridgeDelegate,
+                ClassLoader gameDelegate,
+                boolean exposeBridge,
+                String targetBinaryName,
+                byte[] targetBytes) {
+            super(null);
+            this.bridgeDelegate = bridgeDelegate;
+            this.gameDelegate = gameDelegate;
+            this.exposeBridge = exposeBridge;
+            this.targetBinaryName = targetBinaryName;
+            this.targetBytes = targetBytes;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (targetBinaryName != null && targetBinaryName.equals(name) && targetBytes != null) {
+                Class<?> existing = findLoadedClass(name);
+                if (existing == null) {
+                    existing = defineClass(name, targetBytes, 0, targetBytes.length);
+                }
+                if (resolve) {
+                    resolveClass(existing);
+                }
+                return existing;
+            }
+            if (name.startsWith("com.marrow.bridge.")) {
+                if (!exposeBridge || bridgeDelegate == null) {
+                    throw new ClassNotFoundException("bridge hidden from isolated loader: " + name);
+                }
+                return bridgeDelegate.loadClass(name);
+            }
+            if (name.startsWith("com.marrow.hostcore.")) {
+                if (gameDelegate != null && name.startsWith(ProxyEntityFactoryTest.class.getName() + "$")) {
+                    return gameDelegate.loadClass(name);
+                }
+                throw new ClassNotFoundException("hostcore hidden from isolated loader: " + name);
+            }
+            return super.loadClass(name, resolve);
+        }
+    }
+
+    private static final class TransformingSingleLoader extends ClassLoader {
+        private final String targetBinaryName;
+        private final String targetInternalName;
+        private final byte[] rawBytes;
+        private final List<ClassFileTransformer> liveTransformers;
+
+        TransformingSingleLoader(
+                ClassLoader parent,
+                String targetBinaryName,
+                byte[] rawBytes,
+                List<ClassFileTransformer> liveTransformers) {
+            super(parent);
+            this.targetBinaryName = targetBinaryName;
+            this.targetInternalName = targetBinaryName.replace('.', '/');
+            this.rawBytes = rawBytes;
+            this.liveTransformers = liveTransformers;
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (targetBinaryName.equals(name)) {
+                Class<?> existing = findLoadedClass(name);
+                if (existing == null) {
+                    byte[] cur = rawBytes;
+                    for (int i = 0; i < liveTransformers.size(); i++) {
+                        ClassFileTransformer tx = liveTransformers.get(i);
+                        try {
+                            byte[] next = tx.transform(this, targetInternalName, null, null, cur);
+                            if (next != null) {
+                                cur = next;
+                            }
+                        } catch (Exception e) {
+                            throw new ClassNotFoundException("transformer failed for " + name, e);
+                        }
+                    }
+                    existing = defineClass(name, cur, 0, cur.length);
+                }
+                if (resolve) {
+                    resolveClass(existing);
+                }
+                return existing;
+            }
+            return super.loadClass(name, resolve);
+        }
+    }
+
     private static final class ChildFirstSingleLoader extends ClassLoader {
         private final String targetBinaryName;
         private final byte[] targetBytes;
@@ -727,10 +947,14 @@ public final class ProxyEntityFactoryTest {
         testEnclosingRendererProviderDiscovery();
         testRegisterEntitiesModern121And26();
         testRegisterEntitiesFinalSuppliers(verifier);
+        testDefaultAttributesIsolatedLoaderViaBridge(verifier);
+        testStockAgentAutoInstallsDefaultAttributesTransformer();
         testRegisterNoopClientRenderersModern();
         testRegisterMobEffectsModern121And26();
         testEffectWireIdResolutionAndCollisions();
+        testSortedEffectWireIdsPublishedToActiveAdapters();
         testRegisterLegacy17AndSlotSkipping();
+        testConcurrentLegacy17PotionSlotReservation();
         testRegisterNoopClientRenderers17ManagerBinding();
         testRegistrationMissingSymbolsFailClosed();
 
@@ -1858,8 +2082,8 @@ public final class ProxyEntityFactoryTest {
         staged.put("vanilla:cow", "must_not_overwrite");
         ProxyEntityFactory.stageDefaultAttributes(staged);
 
-        ChildFirstSingleLoader childCl = new ChildFirstSingleLoader(
-                parent, FakeDefaultAttributesFinalImmutable.class.getName(), patched);
+        IsolatedBridgeLoader childCl = new IsolatedBridgeLoader(
+                parent, parent, true, FakeDefaultAttributesFinalImmutable.class.getName(), patched);
         Class<?> patchedCls = Class.forName(FakeDefaultAttributesFinalImmutable.class.getName(), true, childCl);
         Field f = patchedCls.getDeclaredField("SUPPLIERS");
         check(Modifier.isFinal(f.getModifiers()), "SUPPLIERS remains static final");
@@ -1897,6 +2121,551 @@ public final class ProxyEntityFactoryTest {
         eq("cow_attrs", mGet.invoke(null, "vanilla:cow"), "warmed getSupplier keeps vanilla entry");
         eq("fox_attrs", mGet.invoke(null, "staged:fox"), "warmed getSupplier keeps staged entry");
         ProxyEntityFactory.resetForTest();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testDefaultAttributesIsolatedLoaderViaBridge(Verifier24 verifier) throws Exception {
+        ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        String targetBin = FakeDefaultAttributesFinalImmutable.class.getName();
+        String targetInt = internalName(FakeDefaultAttributesFinalImmutable.class);
+        byte[] raw = readClassBytes(parent, FakeDefaultAttributesFinalImmutable.class);
+        SymbolTable sym = buildRegModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, "SUPPLIERS", false, false);
+
+        try {
+            ClassFileTransformer tx = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+            check(MarrowBridge.defaultAttributesWrapper != null,
+                    "createDefaultAttributesTransformer installs MarrowBridge callback");
+
+            // Loader that cannot resolve MarrowBridge is skipped cleanly instead of emitting a broken call.
+            IsolatedBridgeLoader bridgeBlind = new IsolatedBridgeLoader(null, null, false, null, null);
+            check(tx.transform(bridgeBlind, targetInt, null, null, raw) == null,
+                    "transformer skips loader without MarrowBridge visibility");
+            check(hasDiag("PATCH_DEFAULT_ATTRS_NO_BRIDGE"),
+                    "transformer records PATCH_DEFAULT_ATTRS_NO_BRIDGE for bridge-blind loader");
+
+            // Loader that sees java.* and MarrowBridge but blocks ALL com.marrow.hostcore.* succeeds.
+            IsolatedBridgeLoader hostcoreBlindProbe = new IsolatedBridgeLoader(parent, null, true, null, null);
+            byte[] patched = tx.transform(hostcoreBlindProbe, targetInt, null, null, raw);
+            check(patched != null, "transformer patches DefaultAttributes for bridge-visible isolated loader");
+            verify(verifier, "PatchedDefaultAttributesBridge", patched);
+            check(ProxyEntityFactory.patchDefaultAttributesClass(patched, sym) == null,
+                    "bridge-patched DefaultAttributes is idempotent on re-patch");
+
+            Set<String> cpUtf8 = readConstantPoolUtf8s(patched);
+            check(cpUtf8.contains("com/marrow/bridge/MarrowBridge"),
+                    "patched constant pool targets bootstrap MarrowBridge");
+            check(!cpUtf8.contains("com/marrow/hostcore/ProxyEntityFactory"),
+                    "patched constant pool omits hostcore ProxyEntityFactory");
+
+            Map<Object, Object> staged = new LinkedHashMap<Object, Object>();
+            staged.put("staged:iso_fox", "iso_fox_attrs");
+            staged.put("vanilla:cow", "must_not_override");
+            ProxyEntityFactory.stageDefaultAttributes(staged);
+
+            IsolatedBridgeLoader hostcoreBlind = new IsolatedBridgeLoader(parent, null, true, targetBin, patched);
+            boolean hostcoreHidden = false;
+            try {
+                Class.forName(ProxyEntityFactory.class.getName(), false, hostcoreBlind);
+            } catch (ClassNotFoundException expected) {
+                hostcoreHidden = true;
+            }
+            check(hostcoreHidden, "isolated loader cannot resolve ProxyEntityFactory");
+
+            Class<?> isoCls = Class.forName(targetBin, true, hostcoreBlind);
+            eq("cow_attrs", isoCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "isolated DefaultAttributes preserves vanilla entry");
+            eq("iso_fox_attrs", isoCls.getMethod("getSupplier", Object.class).invoke(null, "staged:iso_fox"),
+                    "isolated DefaultAttributes merges staged entry via MarrowBridge");
+            Field fIso = isoCls.getDeclaredField("SUPPLIERS");
+            fIso.setAccessible(true);
+            final Map<Object, Object> isoMap = (Map<Object, Object>) fIso.get(null);
+            expectThrows(UnsupportedOperationException.class, "isolated SUPPLIERS rejects put", new Runnable() {
+                @Override
+                public void run() { isoMap.put("k", "v"); }
+            });
+
+            // Null wrapper and throwing wrapper fall back to vanilla map without crashing <clinit>.
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            IsolatedBridgeLoader nullWrapCl = new IsolatedBridgeLoader(parent, null, true, targetBin, patched);
+            Class<?> nullWrapCls = Class.forName(targetBin, true, nullWrapCl);
+            eq("cow_attrs", nullWrapCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "null MarrowBridge wrapper preserves vanilla map");
+
+            final AtomicReference<String> seenErrHook = new AtomicReference<String>();
+            MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+            MarrowBridge.errorSink = new MarrowBridge.ErrorSink() {
+                @Override
+                public void onHookError(String hook, Throwable error) {
+                    seenErrHook.set(hook);
+                }
+            };
+            try {
+                MarrowBridge.setDefaultAttributesWrapper(new MarrowBridge.DefaultAttributesWrapper() {
+                    @Override
+                    public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                        throw new IllegalStateException("boom");
+                    }
+                });
+                IsolatedBridgeLoader throwWrapCl = new IsolatedBridgeLoader(parent, null, true, targetBin, patched);
+                Class<?> throwWrapCls = Class.forName(targetBin, true, throwWrapCl);
+                eq("cow_attrs", throwWrapCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                        "throwing MarrowBridge wrapper falls back to vanilla map");
+                eq("wrapDefaultAttributes", seenErrHook.get(), "throwing wrapper reported to errorSink");
+            } finally {
+                MarrowBridge.errorSink = prevSink;
+            }
+        } finally {
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+        }
+    }
+
+    private static void testStockAgentAutoInstallsDefaultAttributesTransformer() throws Exception {
+        ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        String targetBin = FakeDefaultAttributesFinalImmutable.class.getName();
+        byte[] raw = readClassBytes(parent, FakeDefaultAttributesFinalImmutable.class);
+        String[] managedProps = {
+            "marrow.mc", "marrow.headless", "marrow.server", "marrow.agent",
+            "marrow.dll", "marrow.clot", "marrow.mvmap", "marrow.mcpt", "marrow.cache_dir"
+        };
+        Map<String, String> savedProps = new LinkedHashMap<String, String>();
+        for (int i = 0; i < managedProps.length; i++) {
+            savedProps.put(managedProps[i], System.getProperty(managedProps[i]));
+            System.clearProperty(managedProps[i]);
+        }
+
+        Path tmpRoot = Files.createTempDirectory("marrow-pef-agent-");
+        try {
+            // Verify failed installDefaultAttributesTransformer restores previous bridge wrapper.
+            ProxyEntityFactory.resetForTest();
+            final MarrowBridge.DefaultAttributesWrapper sentinel = new MarrowBridge.DefaultAttributesWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                    return vanillaSuppliers;
+                }
+            };
+            MarrowBridge.setDefaultAttributesWrapper(sentinel);
+            Instrumentation throwingInst = (Instrumentation) Proxy.newProxyInstance(
+                    parent, new Class<?>[] { Instrumentation.class }, new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            if ("addTransformer".equals(method.getName())) {
+                                throw new IllegalStateException("injected addTransformer failure");
+                            }
+                            return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                        }
+                    });
+            SymbolTable sym21Check = buildRegModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, "SUPPLIERS", false, false);
+            boolean threw = false;
+            try {
+                ProxyEntityFactory.installDefaultAttributesTransformer(throwingInst, sym21Check);
+            } catch (IllegalStateException expected) {
+                threw = true;
+            }
+            check(threw, "installDefaultAttributesTransformer propagates addTransformer failure");
+            check(MarrowBridge.defaultAttributesWrapper == sentinel,
+                    "failed installDefaultAttributesTransformer restores previous bridge wrapper");
+            MarrowBridge.setDefaultAttributesWrapper(null);
+
+            // Verify stock agent on both 1.21.1 and 26.1.2 updates unloaded immutable SUPPLIERS without manual install.
+            String[] versions = new String[] { "1.21.1", "26.1.2" };
+            int[] codes = new int[] { MC_1_21_1, MC_26_1_2 };
+            boolean[] useRk = new boolean[] { false, true };
+            for (int v = 0; v < versions.length; v++) {
+                ProxyEntityFactory.resetForTest();
+                FakeBuiltInRegistries.reset();
+                HostCoreAgent.Boot.shutdown();
+                final List<ClassFileTransformer> added = new CopyOnWriteArrayList<ClassFileTransformer>();
+                final List<ClassFileTransformer> removed = new CopyOnWriteArrayList<ClassFileTransformer>();
+                final List<ClassFileTransformer> live = new CopyOnWriteArrayList<ClassFileTransformer>();
+                Instrumentation recInst = (Instrumentation) Proxy.newProxyInstance(
+                        parent, new Class<?>[] { Instrumentation.class }, new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) {
+                                String name = method.getName();
+                                if ("addTransformer".equals(name) && args != null && args.length >= 1) {
+                                    ClassFileTransformer t = (ClassFileTransformer) args[0];
+                                    added.add(t);
+                                    live.add(t);
+                                    return null;
+                                }
+                                if ("removeTransformer".equals(name) && args != null && args.length >= 1) {
+                                    ClassFileTransformer t = (ClassFileTransformer) args[0];
+                                    removed.add(t);
+                                    return Boolean.valueOf(live.remove(t));
+                                }
+                                return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                            }
+                        });
+                Path gameDir = tmpRoot.resolve("mc-" + versions[v]);
+                Files.createDirectories(gameDir);
+                try {
+                    HostCoreAgent.Boot.install(recInst, "mc=" + versions[v] + ",headless=true", null, gameDir);
+                    int baseLive = live.size();
+                    int baseAdded = added.size();
+                    TransformingSingleLoader loader = new TransformingSingleLoader(parent, targetBin, raw, live);
+                    SymbolTable sym = buildRegModernSymbols(
+                            codes[v], FakeDefaultAttributesFinalImmutable.class, "SUPPLIERS", false, useRk[v]);
+                    EntityDef wisp = new EntityDef(
+                            0, "ember:auto_wisp_" + v, 0L, 0, 0, 0.5f, 0.5f, 0.25f,
+                            20.0f, 0.3f, 0.0f, 0.0f, 32, 1, 1, 0, 0);
+                    RegisteredEntity[] reg = ProxyEntityFactory.registerEntitiesModern(
+                            codes[v], sym, loader, Collections.singletonList(wisp));
+                    eq(1, reg.length, "stock agent " + versions[v] + " registered entity without manual transformer");
+                    check(reg[0].attributesRegistered, "stock agent " + versions[v] + " marked attributesRegistered");
+                    eq(baseAdded + 1, added.size(), "stock agent " + versions[v] + " installed transient transformer");
+                    eq(baseLive, live.size(), "stock agent " + versions[v] + " removed transient transformer immediately");
+                    Class<?> loadedCls = Class.forName(targetBin, false, loader);
+                    check(Modifier.isFinal(loadedCls.getDeclaredField("SUPPLIERS").getModifiers()),
+                            "stock agent " + versions[v] + " keeps SUPPLIERS final");
+                    eq("cow_attrs", loadedCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                            "stock agent " + versions[v] + " preserves vanilla supplier");
+                    check(loadedCls.getMethod("getSupplier", Object.class).invoke(null, reg[0].entityType) instanceof FakeAttrSupplier,
+                            "stock agent " + versions[v] + " exposes registered entity supplier");
+                } finally {
+                    HostCoreAgent.Boot.shutdown();
+                }
+                eq(0, live.size(), "stock agent " + versions[v] + " leaves zero live transformers after shutdown");
+                eq(added.size(), removed.size(), "stock agent " + versions[v] + " removed every added transformer");
+            }
+        } finally {
+            HostCoreAgent.Boot.shutdown();
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            for (Map.Entry<String, String> e : savedProps.entrySet()) {
+                if (e.getValue() == null) {
+                    System.clearProperty(e.getKey());
+                } else {
+                    System.setProperty(e.getKey(), e.getValue());
+                }
+            }
+            deleteRecursive(tmpRoot);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testSortedEffectWireIdsPublishedToActiveAdapters() throws Exception {
+        ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        long hHigh = 0xFFFF_FFFF_FFFF_FF00L;
+        long hLow = 0x0000_0000_0000_0100L;
+        EffectDef effHigh = new EffectDef(0, "pack_hi:scorching", hHigh, 0, 0, 0xFF2200FF, 1, false, 20, 0);
+        EffectDef effLow = new EffectDef(0, "pack_lo:soothing", hLow, 0, 0, 0x22FF44FF, 0, false, 20, 0);
+        EffectDef effCollide = new EffectDef(0, "pack_bad:collide", hLow + 1L, 0, 0, 0x333333FF, 0, false, 20, 0);
+        Map<Long, Integer> resolved = ProxyEntityFactory.resolveEffectWireIds(Arrays.asList(
+                Collections.singletonList(effHigh), Collections.singletonList(effLow)));
+        eq(Integer.valueOf(1000), resolved.get(Long.valueOf(hLow)), "lower hash resolves to 1000");
+        eq(Integer.valueOf(1001), resolved.get(Long.valueOf(hHigh)), "higher hash resolves to 1001");
+
+        Path tmpRoot = Files.createTempDirectory("marrow-pef-eff-");
+        try {
+            // 1. 1.7.10 end-to-end CMD_EFFECT_SYNC routing when higher hash is registered first.
+            ProxyEntityFactory.resetForTest();
+            FakeSelfInsertingPotion17.reset();
+            List<RawEntry> es = new ArrayList<RawEntry>();
+            String cEnt = internalName(FakeSyncEntity17.class);
+            String cLiv = internalName(FakeSyncLiving17.class);
+            String cPot = internalName(FakeSelfInsertingPotion17.class);
+            String cPe = internalName(FakeSyncPotionEffect17.class);
+            String cWld = internalName(FakeSyncWorld17.class);
+            String cSrv = internalName(FakeSyncServer17.class);
+            addClass(es, "net/minecraft/entity/Entity", cEnt);
+            addClass(es, "net/minecraft/entity/EntityLivingBase", cLiv);
+            addClass(es, ProxyEntityFactory.MOJANG_ENTITY_LIVING_17, internalName(FakeEntityLiving17.class));
+            addClass(es, ProxyEntityFactory.MOJANG_WORLD_17, cWld);
+            addClass(es, ProxyEntityFactory.MOJANG_ENTITY_LIST_17, internalName(FakeEntityList17.class));
+            addMethod(es, ProxyEntityFactory.MOJANG_ENTITY_LIST_17, "addMapping",
+                    "(Ljava/lang/Class;Ljava/lang/String;I)V", "add", "");
+            addClass(es, ProxyEntityFactory.MOJANG_POTION_17, cPot);
+            addField(es, ProxyEntityFactory.MOJANG_POTION_17, "potionTypes", "TYPES", "[L" + cPot + ";");
+            addField(es, ProxyEntityFactory.MOJANG_POTION_17, "id", "id", "I");
+            addClass(es, "net/minecraft/potion/PotionEffect", cPe);
+            addClass(es, "net/minecraft/server/MinecraftServer", cSrv);
+            addField(es, "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cWld + ";");
+            addMethod(es, "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I");
+            addMethod(es, "net/minecraft/entity/EntityLivingBase", "addPotionEffect",
+                    "(Lnet/minecraft/potion/PotionEffect;)V", "addPotionEffect", "(L" + cPe + ";)V");
+            addMethod(es, "net/minecraft/entity/EntityLivingBase", "removePotionEffect", "(I)V", "removePotionEffect", "(I)V");
+            addMethod(es, "net/minecraft/world/World", "getEntityByID",
+                    "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cEnt + ";");
+            byte[] mv17 = buildMvmap(MC_1_7_10, es);
+            SymbolTable sym17 = SymbolTable.parse(mv17);
+
+            HostCoreRuntime rt17 = new HostCoreRuntime(
+                    NativeBackend.create(), tmpRoot.resolve("mc17"), HostAbi.MC_1_7_10, true, false, true);
+            MinecraftAdapter17 ad17 = null;
+            try {
+                rt17.loadMappings(mv17);
+                rt17.init(0L);
+                ad17 = new MinecraftAdapter17(rt17);
+                ad17.install();
+                FakeSyncWorld17 world = new FakeSyncWorld17();
+                FakeSyncLiving17 living = new FakeSyncLiving17(77);
+                world.entities.add(living);
+                ad17.onServerTick(new FakeSyncServer17(world));
+
+                Legacy17Registration regHi = ProxyEntityFactory.registerLegacy17(
+                        sym17, cl, null, Collections.singletonList(effHigh), null, resolved);
+                Legacy17Registration regLo = ProxyEntityFactory.registerLegacy17(
+                        sym17, cl, null, Collections.singletonList(effLow), null, resolved);
+                eq(24, regHi.effects()[0].legacySlot, "higher hash registered first takes slot 24");
+                eq(1001, regHi.effects()[0].wireEffectId, "higher hash keeps wire ID 1001");
+                eq(25, regLo.effects()[0].legacySlot, "lower hash registered second takes slot 25");
+                eq(1000, regLo.effects()[0].wireEffectId, "lower hash keeps wire ID 1000");
+
+                // Colliding wire ID is rejected and must not overwrite adapter mapping.
+                Legacy17Registration regCol = ProxyEntityFactory.registerLegacy17(
+                        sym17, cl, null, Collections.singletonList(effCollide), null,
+                        Collections.singletonMap(Long.valueOf(effCollide.idHash), Integer.valueOf(1000)));
+                eq(0, regCol.effectCount, "colliding 1.7.10 effect rejected");
+
+                byte[] cmd1000 = encodeEffectSync(77, 1000, 0, 0, 60);
+                check(ad17.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, cmd1000, 0, cmd1000.length),
+                        "1.7.10 CMD_EFFECT_SYNC for wire ID 1000 handled");
+                eq(1, living.added.size(), "1.7.10 applied effect 1000");
+                eq(25, living.added.get(0).id, "1.7.10 wire ID 1000 selects lower-hash slot 25 (not slot 24)");
+
+                byte[] cmd1001 = encodeEffectSync(77, 1001, 0, 0, 60);
+                check(ad17.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, cmd1001, 0, cmd1001.length),
+                        "1.7.10 CMD_EFFECT_SYNC for wire ID 1001 handled");
+                eq(2, living.added.size(), "1.7.10 applied effect 1001");
+                eq(24, living.added.get(1).id, "1.7.10 wire ID 1001 selects higher-hash slot 24");
+
+                // Modern registration does not leak into active 1.7.10 adapter.
+                SymbolTable sym21 = buildRegModernSymbols(
+                        MC_1_21_1, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+                ProxyEntityFactory.registerMobEffectsModern(
+                        MC_1_21_1, sym21, cl,
+                        Collections.singletonList(new EffectDef(0, "pack_m:modern_only", 0x99L, 0, 0, 0x112233FF, 0, false, 10, 0)),
+                        Collections.singletonMap(Long.valueOf(0x99L), Integer.valueOf(1050)));
+                Field fMap17 = MinecraftAdapter17.class.getDeclaredField("registeredEffectsByWireId");
+                fMap17.setAccessible(true);
+                Map<Integer, Object> map17 = (Map<Integer, Object>) fMap17.get(ad17);
+                check(!map17.containsKey(Integer.valueOf(1050)),
+                        "modern effect registration does not publish into active 1.7.10 adapter");
+            } finally {
+                if (ad17 != null) {
+                    ad17.uninstall();
+                }
+                rt17.shutdown();
+            }
+
+            // 2. 1.21.1 adapter receives published custom effects on commit.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            HostCoreRuntime rt21 = new HostCoreRuntime(
+                    NativeBackend.create(), tmpRoot.resolve("mc21"), HostAbi.MC_1_21_1, true, false, true);
+            MinecraftAdapter21 ad21 = new MinecraftAdapter21(rt21);
+            try {
+                rt21.init(0L);
+                ad21.install();
+                SymbolTable sym21 = buildRegModernSymbols(
+                        MC_1_21_1, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
+                Map<Integer, Object> rHi = ProxyEntityFactory.registerMobEffectsModern(
+                        MC_1_21_1, sym21, cl, Collections.singletonList(effHigh), resolved);
+                Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
+                        MC_1_21_1, sym21, cl, Collections.singletonList(effLow), resolved);
+                Field fMap21 = MinecraftAdapter21.class.getDeclaredField("registeredEffectsByWireId");
+                fMap21.setAccessible(true);
+                Map<Integer, Object> map21 = (Map<Integer, Object>) fMap21.get(ad21);
+                check(map21.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
+                        "1.21.1 adapter receives lower-hash wire ID 1000 on commit");
+                check(map21.get(Integer.valueOf(1001)) == rHi.get(Integer.valueOf(1001)),
+                        "1.21.1 adapter receives higher-hash wire ID 1001 on commit");
+            } finally {
+                ad21.uninstall();
+                rt21.shutdown();
+            }
+
+            // 3. 26.1.2 adapter receives published custom effects on commit.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            HostCoreRuntime rt26 = new HostCoreRuntime(
+                    NativeBackend.create(), tmpRoot.resolve("mc26"), HostAbi.MC_26_1_2, true, false, true);
+            MinecraftAdapter26 ad26 = new MinecraftAdapter26(rt26);
+            try {
+                rt26.init(0L);
+                ad26.install();
+                SymbolTable sym26 = buildRegModernSymbols(
+                        MC_26_1_2, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, true);
+                Map<Integer, Object> rHi = ProxyEntityFactory.registerMobEffectsModern(
+                        MC_26_1_2, sym26, cl, Collections.singletonList(effHigh), resolved);
+                Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
+                        MC_26_1_2, sym26, cl, Collections.singletonList(effLow), resolved);
+                Field fMap26 = MinecraftAdapter26.class.getDeclaredField("registeredEffectsByWireId");
+                fMap26.setAccessible(true);
+                Map<Integer, Object> map26 = (Map<Integer, Object>) fMap26.get(ad26);
+                check(map26.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
+                        "26.1.2 adapter receives lower-hash wire ID 1000 on commit");
+                check(map26.get(Integer.valueOf(1001)) == rHi.get(Integer.valueOf(1001)),
+                        "26.1.2 adapter receives higher-hash wire ID 1001 on commit");
+            } finally {
+                ad26.uninstall();
+                rt26.shutdown();
+            }
+        } finally {
+            ProxyEntityFactory.resetForTest();
+            FakeSelfInsertingPotion17.reset();
+            FakeBuiltInRegistries.reset();
+            deleteRecursive(tmpRoot);
+        }
+    }
+
+    private static void testConcurrentLegacy17PotionSlotReservation() throws Exception {
+        final ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
+        ProxyEntityFactory.resetForTest();
+        FakeBarrierPotion17.reset();
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        addClass(es, ProxyEntityFactory.MOJANG_POTION_17, internalName(FakeBarrierPotion17.class));
+        addField(es, ProxyEntityFactory.MOJANG_POTION_17, "potionTypes", "TYPES", "");
+        final SymbolTable sym17 = SymbolTable.parse(buildMvmap(MC_1_7_10, es));
+
+        final EffectDef eff1 = new EffectDef(0, "conc:one", 0x1111L, 0, 0, 0xFF0000FF, 0, false, 10, 0);
+        final EffectDef eff2 = new EffectDef(1, "conc:two", 0x2222L, 0, 0, 0x00FF00FF, 0, false, 10, 0);
+        final Map<Long, Integer> resolved = new LinkedHashMap<Long, Integer>();
+        resolved.put(Long.valueOf(0x1111L), Integer.valueOf(1000));
+        resolved.put(Long.valueOf(0x2222L), Integer.valueOf(1001));
+        FakeBarrierPotion17.barrier = new CyclicBarrier(2);
+
+        final AtomicReference<Legacy17Registration> res1 = new AtomicReference<Legacy17Registration>();
+        final AtomicReference<Legacy17Registration> res2 = new AtomicReference<Legacy17Registration>();
+        final AtomicReference<Throwable> err1 = new AtomicReference<Throwable>();
+        final AtomicReference<Throwable> err2 = new AtomicReference<Throwable>();
+
+        Thread t1 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    res1.set(ProxyEntityFactory.registerLegacy17(
+                            sym17, cl, null, Collections.singletonList(eff1), null, resolved));
+                } catch (Throwable t) {
+                    err1.set(t);
+                }
+            }
+        }, "pef-potion-race-1");
+        Thread t2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    res2.set(ProxyEntityFactory.registerLegacy17(
+                            sym17, cl, null, Collections.singletonList(eff2), null, resolved));
+                } catch (Throwable t) {
+                    err2.set(t);
+                }
+            }
+        }, "pef-potion-race-2");
+
+        try {
+            t1.start();
+            t2.start();
+            t1.join(10_000L);
+            t2.join(10_000L);
+            check(!t1.isAlive() && !t2.isAlive(), "concurrent potion registration threads completed without deadlock");
+            check(err1.get() == null, "thread 1 threw no error: " + err1.get());
+            check(err2.get() == null, "thread 2 threw no error: " + err2.get());
+            check(!FakeBarrierPotion17.sawOverwrite.get(), "concurrent self-inserting potions never overwrote a slot");
+            eq(1, res1.get().effectCount, "thread 1 registered 1 potion");
+            eq(1, res2.get().effectCount, "thread 2 registered 1 potion");
+            RegisteredEffect r1 = res1.get().effects()[0];
+            RegisteredEffect r2 = res2.get().effects()[0];
+            check(r1.legacySlot != r2.legacySlot, "concurrent potions received distinct slots: " + r1.legacySlot + " vs " + r2.legacySlot);
+            check((r1.legacySlot == 24 && r2.legacySlot == 25) || (r1.legacySlot == 25 && r2.legacySlot == 24),
+                    "concurrent potions claimed slots 24 and 25");
+            check(FakeBarrierPotion17.TYPES[r1.legacySlot] == r1.effect, "potion 1 stored at its reported slot");
+            check(FakeBarrierPotion17.TYPES[r2.legacySlot] == r2.effect, "potion 2 stored at its reported slot");
+            check(ProxyEntityFactory.registeredEffect(1000) == r1.effect, "wire ID 1000 points to potion 1");
+            check(ProxyEntityFactory.registeredEffect(1001) == r2.effect, "wire ID 1001 points to potion 2");
+
+            // Throwing constructor before array insertion releases slot, id, and wire ID for immediate retry.
+            FakeBarrierPotion17.barrier = null;
+            FakeBarrierPotion17.failNext = true;
+            EffectDef eff3 = new EffectDef(2, "conc:three", 0x3333L, 0, 0, 0x0000FFFF, 0, false, 10, 0);
+            Map<Long, Integer> res3Map = Collections.singletonMap(Long.valueOf(0x3333L), Integer.valueOf(1002));
+            Legacy17Registration failed = ProxyEntityFactory.registerLegacy17(
+                    sym17, cl, null, Collections.singletonList(eff3), null, res3Map);
+            eq(0, failed.effectCount, "failed potion constructor returns 0");
+            check(hasDiag("REG_POT17_FAIL"), "failed potion constructor records REG_POT17_FAIL");
+            check(FakeBarrierPotion17.TYPES[26] == null, "failed potion constructor left slot 26 empty");
+
+            Legacy17Registration retried = ProxyEntityFactory.registerLegacy17(
+                    sym17, cl, null, Collections.singletonList(eff3), null, res3Map);
+            eq(1, retried.effectCount, "retry after failed constructor succeeds");
+            eq(26, retried.effects()[0].legacySlot, "retry reclaimed released slot 26");
+            check(FakeBarrierPotion17.TYPES[26] == retried.effects()[0].effect, "retried potion installed at slot 26");
+
+            // Throwing constructor after self-insertion still releases reservation without overwriting slot 27 later.
+            FakeBarrierPotion17.selfInsertBeforeFail = true;
+            FakeBarrierPotion17.failNext = true;
+            EffectDef eff4 = new EffectDef(3, "conc:four", 0x4444L, 0, 0, 0xFFFF00FF, 0, false, 10, 0);
+            Map<Long, Integer> res4Map = Collections.singletonMap(Long.valueOf(0x4444L), Integer.valueOf(1003));
+            eq(0, ProxyEntityFactory.registerLegacy17(
+                    sym17, cl, null, Collections.singletonList(eff4), null, res4Map).effectCount,
+                    "self-inserting throwing constructor returns 0");
+            FakeBarrierPotion17 partial = FakeBarrierPotion17.TYPES[27];
+            check(partial != null, "self-inserting throwing constructor populated slot 27");
+            Legacy17Registration afterPartial = ProxyEntityFactory.registerLegacy17(
+                    sym17, cl, null, Collections.singletonList(eff4), null, res4Map);
+            eq(1, afterPartial.effectCount, "retry after partial self-insert succeeds");
+            eq(28, afterPartial.effects()[0].legacySlot, "retry skips occupied slot 27 -> 28");
+            check(FakeBarrierPotion17.TYPES[27] == partial, "occupied partial slot 27 preserved");
+        } finally {
+            FakeBarrierPotion17.reset();
+            ProxyEntityFactory.resetForTest();
+        }
+    }
+
+    private static byte[] encodeEffectSync(int entityId, int effectId, int amp, int flags, int duration) {
+        byte[] p = new byte[HostCoreRuntime.CMD_EFFECT_SYNC_BYTES];
+        putLe32(p, 0, entityId);
+        p[4] = (byte) (effectId & 0xFF);
+        p[5] = (byte) ((effectId >>> 8) & 0xFF);
+        p[6] = (byte) (amp & 0xFF);
+        p[7] = (byte) (flags & 0xFF);
+        putLe32(p, 8, duration);
+        return p;
+    }
+
+    private static Set<String> readConstantPoolUtf8s(byte[] bytes) throws IOException {
+        Set<String> out = new HashSet<String>();
+        DataInputStream d = new DataInputStream(new ByteArrayInputStream(bytes));
+        eq(0xCAFEBABE, d.readInt(), "cp class magic");
+        d.readUnsignedShort();
+        d.readUnsignedShort();
+        int cpCount = d.readUnsignedShort();
+        for (int i = 1; i < cpCount; i++) {
+            int tag = d.readUnsignedByte();
+            switch (tag) {
+                case 1: out.add(d.readUTF()); break;
+                case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18: d.readInt(); break;
+                case 5: case 6: d.readLong(); i++; break;
+                case 7: case 8: case 16: case 19: case 20: d.readUnsignedShort(); break;
+                case 15: d.readUnsignedByte(); d.readUnsignedShort(); break;
+                default: throw new IOException("unknown cp tag " + tag);
+            }
+        }
+        return out;
+    }
+
+    private static void deleteRecursive(Path root) {
+        if (root == null || !Files.exists(root)) {
+            return;
+        }
+        try {
+            List<Path> paths = new ArrayList<Path>();
+            try (java.util.stream.Stream<Path> s = Files.walk(root)) {
+                for (Path p : (Iterable<Path>) s::iterator) {
+                    paths.add(p);
+                }
+            }
+            for (int i = paths.size() - 1; i >= 0; i--) {
+                Files.deleteIfExists(paths.get(i));
+            }
+        } catch (IOException ignored) {
+            System.err.println("[ProxyEntityFactoryTest] Failed deleting temp dir " + root + ": " + ignored);
+        }
     }
 
     private static int javaFeatureVersion() {
