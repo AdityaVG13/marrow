@@ -1879,3 +1879,126 @@ test "player mirror retains last known uuid across unknown snapshots on entity_i
     assert gn2.uuid_hi == 0x1234u64 && gn2.uuid_lo == 0x5678u64 && gn2.inv_gen == 4u32
     assert gn2.slots[0u64].item_hash == 0x9001u64 && gn2.slots[0u64].meta_id == 31u32
 }
+
+@budget(max_heap_allocs: 0)
+priv fn probe_section_slot_scan(cm: ChunkMirror) -> (u64, i64) {
+    let slots: u64 = section_slot_count(cm)
+    let seen: u64 = 0u64
+    let checksum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < slots {
+        if section_key_at(cm, i) is .Some(k) {
+            seen += 1u64
+            checksum += k.dim.to_i64() * 1000i64 + k.sx.to_i64() * 17i64 + k.sy.to_i64() * 5i64 + k.sz.to_i64()
+        }
+        i += 1u64
+    }
+    assert section_key_at(cm, slots).is_none()
+    assert section_key_at(cm, slots + 17u64).is_none()
+    assert section_key_at(cm, std.u64.MAX).is_none()
+    (seen, checksum)
+}
+
+test "chunk mirror read-only section slot iteration tracks unloads growth and clear" {
+    let cm: ChunkMirror = ChunkMirror.with_capacity(4u64)
+    assert section_count(cm) == 0u64
+    assert section_slot_count(cm) >= section_capacity(cm) * 2u64
+    let (empty_seen, empty_sum): (u64, i64) = probe_section_slot_scan(cm)
+    assert empty_seen == 0u64 && empty_sum == 0i64
+
+    let k0: SectionKey = SectionKey { dim: DIM_OVERWORLD, sx: 0i32, sy: -2i32, sz: 1i32 }
+    let k1: SectionKey = SectionKey { dim: DIM_NETHER, sx: -5i32, sy: 3i32, sz: -7i32 }
+    let k2: SectionKey = SectionKey { dim: DIM_END, sx: 12i32, sy: 0i32, sz: 4i32 }
+    let k3: SectionKey = SectionKey { dim: DIM_OVERWORLD, sx: -1i32, sy: 4i32, sz: -1i32 }
+    load_air(mut cm, k0.dim, k0.sx, k0.sy, k0.sz)
+    load_air(mut cm, k1.dim, k1.sx, k1.sy, k1.sz)
+    load_air(mut cm, k2.dim, k2.sx, k2.sy, k2.sz)
+    load_air(mut cm, k3.dim, k3.sx, k3.sy, k3.sz)
+    assert set_block(mut cm, k1.dim, k1.sx * 16i32 + 2i32, k1.sy * 16i32 + 1i32, k1.sz * 16i32 + 3i32, 77u32)
+
+    let (seen4, _sum4): (u64, i64) = probe_section_slot_scan(cm)
+    assert seen4 == 4u64 && section_count(cm) == 4u64
+
+    let hits: [u8; 4] = [0u8; 4]
+    let i: u64 = 0u64
+    while i < section_slot_count(cm) {
+        if section_key_at(cm, i) is .Some(k) {
+            assert is_section_loaded(cm, k.dim, k.sx, k.sy, k.sz)
+            if k == k0 {
+                hits[0u64] += 1u8
+            } else if k == k1 {
+                hits[1u64] += 1u8
+                assert get_block(cm, k.dim, k.sx * 16i32 + 2i32, k.sy * 16i32 + 1i32, k.sz * 16i32 + 3i32) == 77u32
+            } else if k == k2 {
+                hits[2u64] += 1u8
+            } else if k == k3 {
+                hits[3u64] += 1u8
+            } else {
+                assert false
+            }
+        }
+        i += 1u64
+    }
+    assert hits[0u64] == 1u8 && hits[1u64] == 1u8 && hits[2u64] == 1u8 && hits[3u64] == 1u8
+
+    // Backward-shift unload removes only k2 and keeps all survivors reachable once.
+    assert unload_section(mut cm, k2.dim, k2.sx, k2.sy, k2.sz)
+    let (seen3, _sum3): (u64, i64) = probe_section_slot_scan(cm)
+    assert seen3 == 3u64 && section_count(cm) == 3u64
+
+    // Dimension unload leaves only the Nether section.
+    assert unload_dimension(mut cm, DIM_OVERWORLD) == 2u32
+    let (seen1, _sum1): (u64, i64) = probe_section_slot_scan(cm)
+    assert seen1 == 1u64 && section_count(cm) == 1u64
+    let found_k1: u64 = 0u64
+    let j: u64 = 0u64
+    while j < section_slot_count(cm) {
+        if section_key_at(cm, j) is .Some(k) {
+            assert k == k1
+            found_k1 += 1u64
+        }
+        j += 1u64
+    }
+    assert found_k1 == 1u64
+
+    // clear_all_chunks empties every scanned slot.
+    clear_all_chunks(mut cm)
+    let (seen0, _sum0): (u64, i64) = probe_section_slot_scan(cm)
+    assert seen0 == 0u64 && section_count(cm) == 0u64
+
+    // Growth beyond DEFAULT_SECTION_CAP plus half-unload retains exact surviving keys.
+    let g: ChunkMirror = ChunkMirror.new()
+    let initial_slots: u64 = section_slot_count(g)
+    let x: i32 = 0i32
+    while x < 80i32 {
+        load_air(mut g, DIM_OVERWORLD, x, 0i32, -x)
+        x += 1i32
+    }
+    assert section_slot_count(g) > initial_slots
+    let u: i32 = 0i32
+    while u < 80i32 {
+        assert unload_section(mut g, DIM_OVERWORLD, u, 0i32, -u)
+        u += 2i32
+    }
+    assert chunk_check_invariants(g)
+    let seen_g: Vec<u8> = Vec.filled<u8>(80u64, 0u8)
+    let s: u64 = 0u64
+    let total_g: u64 = 0u64
+    while s < section_slot_count(g) {
+        if section_key_at(g, s) is .Some(k) {
+            assert k.dim == DIM_OVERWORLD && k.sy == 0i32 && k.sz == -k.sx
+            assert k.sx >= 0i32 && k.sx < 80i32 && (k.sx & 1i32) == 1i32
+            let idx: u64 = k.sx.to_u64()
+            seen_g[idx] += 1u8
+            total_g += 1u64
+        }
+        s += 1u64
+    }
+    assert total_g == 40u64 && section_count(g) == 40u64
+    let c: u64 = 0u64
+    while c < 80u64 {
+        let want: u8 = if (c & 1u64) == 1u64 { 1u8 } else { 0u8 }
+        assert seen_g[c] == want
+        c += 1u64
+    }
+}

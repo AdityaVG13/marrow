@@ -852,7 +852,7 @@ Mod {
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Assets, .Machine]
-    hooks: [.ServerTick]
+    hooks: []
 }
 
 /// Registers the kiln block into a ContentPackBuilder.
