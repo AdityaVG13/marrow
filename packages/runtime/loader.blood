@@ -573,6 +573,7 @@ priv fn reset_all_bridge_slot_states() needs { RtC } {
     rt_state_handles_reset_all(mut b)
     rt_slot_mod_ids_reset_all(mut b)
     world_mirror.PortBus.clear(mut b.port_bus)
+    rt_pending_chunk_forces_clear(mut b)
 }
 
 priv fn deactivate_fused_siblings_c_and_loader(mut ldr: BmodLoader, base_slot: u32) -> (u32, u32) needs { RtC } {
@@ -3902,6 +3903,60 @@ priv fn svc_dispatch_world_read(
     }
 }
 
+priv fn svc_sim_forced_chunk_count(st: marrow.SimState) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.dims.len() {
+        total += st.dims[i].forced_chunks.len()
+        i += 1u64
+    }
+    total
+}
+
+priv fn svc_ww_chunk_force(mut b: HostBridge, dim: i32, cx: i32, cz: i32, force: bool) -> bool {
+    let existing: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < b.pending_chunk_forces.len() {
+        let e: PendingChunkForce = b.pending_chunk_forces[i]
+        if e.dim == dim && e.cx == cx && e.cz == cz {
+            existing = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if existing.is_none() && b.pending_chunk_forces.len() >= marrow.WORLD_MAX_FORCED_CHUNKS {
+        return false
+    }
+    if !rt_bridge_uses_live_world(b) {
+        let key: u64 = marrow.pack_chunk_pos(cx, cz)
+        if force {
+            let already_forced: bool = if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
+                b.sim.dims[didx].forced_chunks.contains(key)
+            } else {
+                false
+            }
+            if !already_forced {
+                if svc_sim_forced_chunk_count(b.sim) >= marrow.WORLD_MAX_FORCED_CHUNKS {
+                    return false
+                }
+                let didx: u64 = svc_ensure_dim_idx(mut b.sim, dim)
+                let _: bool = b.sim.dims[didx].forced_chunks.insert(key)
+            }
+        } else if svc_find_dim_idx(b.sim, dim) is .Some(didx) {
+            let _: bool = b.sim.dims[didx].forced_chunks.remove(key)
+        }
+    }
+    match existing {
+        .Some(idx) => {
+            b.pending_chunk_forces[idx].force = force
+        },
+        .None => {
+            b.pending_chunk_forces.push(PendingChunkForce { dim: dim, cx: cx, cz: cz, force: force })
+        },
+    }
+    true
+}
+
 priv fn svc_dispatch_world_write(
     bh: u64,
     mod_slot: u32,
@@ -4231,6 +4286,16 @@ priv fn svc_dispatch_world_write(
         if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         let ok: bool = rtw_close_screen(mut b)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_CHUNK_FORCE {
+        if in_bytes.len() != marrow.CHUNK_FORCE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some((dim, cx, cz, force)) = marrow.decode_chunk_force_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = svc_ww_chunk_force(mut b, dim, cx, cz, force)
         std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_WW_SET_DAMAGE_OUT {

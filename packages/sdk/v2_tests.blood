@@ -966,7 +966,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert op_count_for_service(abi_vtable.SVC_CORE) == 18u32
     assert op_count_for_service(abi_vtable.SVC_GPU) == 16u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 19u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 20u32
     assert op_count_for_service(abi_vtable.SVC_DATA) == 5u32
     let total_ops: u32 = 0u32
     let svc: u32 = 0u32
@@ -974,7 +974,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
         total_ops += op_count_for_service(svc)
         svc += 1u32
     }
-    assert total_ops == 126u32
+    assert total_ops == 127u32
     assert OP_CORE_CFG_GET_STR == 0x0009u32
     assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
     assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
@@ -1007,6 +1007,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert OP_WW_PLAYER_EFFECT == 0x0811u32
     assert OP_WW_PORT_SYNC_STATE == 0x0812u32
     assert OP_WW_CLOSE_SCREEN == 0x0813u32
+    assert OP_WW_CHUNK_FORCE == 0x0814u32
     assert OP_WW_SET_DAMAGE_OUT == 0x0816u32
     assert OP_DATA_READ_CLOT_SECTION == 0x0A05u32
     assert std.mem.size_of<PortSyncStateReq>() == PORT_SYNC_STATE_REQ_WIRE_BYTES
@@ -1577,7 +1578,7 @@ test "v38_sim_host_command_text_cancel_event_and_damage_out" {
     assert op_is_valid(abi_vtable.SVC_CORE, 0x0011u32)
     assert op_is_valid(abi_vtable.SVC_CORE, 0x0012u32)
     assert !op_is_valid(abi_vtable.SVC_CORE, 0x0013u32)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0814u32)
+    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0814u32)
     assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0815u32)
     assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0816u32)
     assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0817u32)
@@ -1791,4 +1792,103 @@ test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
     assert sim_terrain_host_pass_mask(s) == 0u8
     assert sim_terrain_host_pass_calls(s) == 0u32
     assert sim_terrain_region_submit_count(s) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_zero_alloc_chunk_force_codec_and_sim(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    existing_cx: i32,
+    overflow_cx: i32,
+) -> bool {
+    let buf: [u8; 16] = [0u8; 16]
+    if !encode_chunk_force_req(mut buf, -1i32, -9i32, 12i32, true) {
+        return false
+    }
+    if decode_chunk_force_req(buf) != .Some((-1i32, -9i32, 12i32, true)) {
+        return false
+    }
+    let ok: bool = true
+    provide { SimHostV2(s) } {
+        // Dedup of an already-forced chunk and rejection at capacity must not allocate.
+        if !WorldWrite.chunk_force(0i32, existing_cx, 0i32, true) { ok = false }
+        if WorldWrite.chunk_force(0i32, overflow_cx, 0i32, true) { ok = false }
+        if !WorldRead.is_loaded(0i32, existing_cx, 0i32) { ok = false }
+    }
+    ok && sim_is_chunk_forced(s, 0i32, existing_cx, 0i32)
+        && sim_forced_chunk_count(s) == WORLD_MAX_FORCED_CHUNKS
+}
+
+test "sdk_v2_chunk_force_sim_host_dedup_negative_coords_and_capacity" {
+    assert abi_vtable.VTABLE_BYTES == 152u64
+    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+    assert WORLD_MAX_FORCED_CHUNKS == 4096u64
+    assert OP_WW_CHUNK_FORCE == 0x0814u32
+
+    let s = sim_new()
+    defer sim_close(move s)
+
+    assert sim_forced_chunk_count(s) == 0u64
+    assert !sim_is_chunk_forced(s, 0i32, 3i32, 4i32)
+
+    provide { SimHostV2(s) } {
+        assert !WorldRead.is_loaded(0i32, 3i32, 4i32)
+        assert WorldWrite.chunk_force(0i32, 3i32, 4i32, true)
+        assert WorldRead.is_loaded(0i32, 3i32, 4i32)
+        // Dedup on repeated force == true.
+        assert WorldWrite.chunk_force(0i32, 3i32, 4i32, true)
+        // Negative coordinates, extremes, and distinct dimensions stay isolated.
+        assert WorldWrite.chunk_force(-1i32, -100i32, -200i32, true)
+        assert WorldWrite.chunk_force(0i32, std.i32.MIN, std.i32.MAX, true)
+        assert WorldWrite.chunk_force(1i32, 3i32, 4i32, true)
+    }
+    assert sim_forced_chunk_count(s) == 4u64
+    assert sim_is_chunk_forced(s, 0i32, 3i32, 4i32)
+    assert sim_is_chunk_forced(s, -1i32, -100i32, -200i32)
+    assert sim_is_chunk_forced(s, 0i32, std.i32.MIN, std.i32.MAX)
+    assert sim_is_chunk_forced(s, 1i32, 3i32, 4i32)
+    assert !sim_is_chunk_forced(s, 0i32, -100i32, -200i32)
+
+    // Forced chunks persist across frame advance.
+    sim_advance_frame(s)
+    assert sim_forced_chunk_count(s) == 4u64
+    assert sim_is_chunk_forced(s, -1i32, -100i32, -200i32)
+
+    // Loaded chunk remains loaded after unforcing; unforcing an absent chunk succeeds cleanly.
+    sim_set_chunk_loaded(s, 0i32, 3i32, 4i32, true)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.chunk_force(0i32, 3i32, 4i32, false)
+        assert WorldRead.is_loaded(0i32, 3i32, 4i32)
+        assert WorldWrite.chunk_force(1i32, 3i32, 4i32, false)
+        assert !WorldRead.is_loaded(1i32, 3i32, 4i32)
+        assert WorldWrite.chunk_force(999i32, 1i32, 2i32, false)
+        assert WorldWrite.chunk_force(-1i32, -100i32, -200i32, false)
+        assert WorldWrite.chunk_force(0i32, std.i32.MIN, std.i32.MAX, false)
+    }
+    assert !sim_is_chunk_forced(s, 0i32, 3i32, 4i32)
+    assert !sim_is_chunk_forced(s, 1i32, 3i32, 4i32)
+    assert sim_forced_chunk_count(s) == 0u64
+
+    // Fill to exact WORLD_MAX_FORCED_CHUNKS (4096) across dims 0 and -1.
+    provide { SimHostV2(s) } {
+        let i: i32 = 0i32
+        while i < 4095i32 {
+            assert WorldWrite.chunk_force(0i32, i, 0i32, true)
+            i += 1i32
+        }
+        assert WorldWrite.chunk_force(-1i32, -1i32, -1i32, true)
+    }
+    assert sim_forced_chunk_count(s) == WORLD_MAX_FORCED_CHUNKS
+    assert v2t_zero_alloc_chunk_force_codec_and_sim(s, 0i32, 99_999i32)
+
+    provide { SimHostV2(s) } {
+        // Unforce one chunk, freeing a single slot for a new chunk.
+        assert WorldWrite.chunk_force(-1i32, -1i32, -1i32, false)
+        assert !WorldRead.is_loaded(-1i32, -1i32, -1i32)
+        assert WorldWrite.chunk_force(0i32, 99_999i32, 0i32, true)
+        assert !WorldWrite.chunk_force(2i32, 0i32, 0i32, true)
+    }
+    assert sim_forced_chunk_count(s) == WORLD_MAX_FORCED_CHUNKS
+    assert !sim_is_chunk_forced(s, -1i32, -1i32, -1i32)
+    assert sim_is_chunk_forced(s, 0i32, 99_999i32, 0i32)
+    assert !sim_is_chunk_forced(s, 2i32, 0i32, 0i32)
 }

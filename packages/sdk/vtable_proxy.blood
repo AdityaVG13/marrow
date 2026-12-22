@@ -347,7 +347,9 @@ pub const OP_WW_PLAYER_EFFECT: u32 = 0x0811u32
 pub const OP_WW_PORT_SYNC_STATE: u32 = 0x0812u32
 /// Opcode for `WorldWrite.close_screen`.
 pub const OP_WW_CLOSE_SCREEN: u32 = 0x0813u32
-/// Opcode for `WorldWrite.set_damage_out` (slots `0x0814..=0x0815` remain unassigned).
+/// Opcode for `WorldWrite.chunk_force`.
+pub const OP_WW_CHUNK_FORCE: u32 = 0x0814u32
+/// Opcode for `WorldWrite.set_damage_out` (slot `0x0815` remains unassigned).
 pub const OP_WW_SET_DAMAGE_OUT: u32 = 0x0816u32
 
 // --- Service 9: Save (abi_vtable.SVC_SAVE) ---
@@ -398,7 +400,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         5u32 => 32u32,
         6u32 => 16u32,
         7u32 => 14u32,
-        8u32 => 19u32,
+        8u32 => 20u32,
         9u32 => 5u32,
         10u32 => 5u32,
         _ => 0u32,
@@ -459,6 +461,8 @@ pub const SET_BLOCK_REQ_WIRE_BYTES: u64 = 20u64
 pub const FILL_BOX_REQ_WIRE_BYTES: u64 = 32u64
 /// Encoded byte length of a `(dim, cx, cz)` chunk position request (`12` bytes).
 pub const CHUNK_POS_REQ_WIRE_BYTES: u64 = 12u64
+/// Encoded byte length of a `WorldWrite.chunk_force` request (`16` bytes: `dim: i32`, `cx: i32`, `cz: i32`, `force: u8`, 3 zero pad bytes).
+pub const CHUNK_FORCE_REQ_WIRE_BYTES: u64 = 16u64
 /// Encoded byte length of a `raycast` request (`56` bytes).
 pub const RAYCAST_REQ_WIRE_BYTES: u64 = 56u64
 /// Encoded byte length of a `storage_transfer` request (`36` bytes).
@@ -1380,6 +1384,34 @@ pub fn decode_chunk_pos_req(src: [u8]) -> Option<(i32, i32, i32)> {
         return .None
     }
     .Some((wire.get_i32_le(src, 0u64), wire.get_i32_le(src, 4u64), wire.get_i32_le(src, 8u64)))
+}
+
+/// Encodes a `WorldWrite.chunk_force` request into `out` (`CHUNK_FORCE_REQ_WIRE_BYTES` = `16` bytes).
+pub fn encode_chunk_force_req(mut out: [u8], dim: i32, cx: i32, cz: i32, force: bool) -> bool {
+    if !prim.has_range(out.len(), 0u64, CHUNK_FORCE_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, cx)
+    wire.put_i32_le(mut out, 8u64, cz)
+    out[12u64] = bool_byte(force)
+    out[13u64] = 0u8
+    out[14u64] = 0u8
+    out[15u64] = 0u8
+    true
+}
+
+/// Decodes a `WorldWrite.chunk_force` request `(dim, cx, cz, force)` from `src` (`CHUNK_FORCE_REQ_WIRE_BYTES` = `16` bytes).
+pub fn decode_chunk_force_req(src: [u8]) -> Option<(i32, i32, i32, bool)> {
+    if !prim.has_range(src.len(), 0u64, CHUNK_FORCE_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((
+        wire.get_i32_le(src, 0u64),
+        wire.get_i32_le(src, 4u64),
+        wire.get_i32_le(src, 8u64),
+        byte_bool(src[12u64]),
+    ))
 }
 
 /// Encodes a `WorldRead.raycast` request into `out` (`56` bytes).
@@ -3871,6 +3903,29 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.damage_out = safe
         })
     }
+    fn chunk_force(dim: i32, cx: i32, cz: i32, force: bool) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let key: u64 = pack_chunk_pos(cx, cz)
+            if force {
+                if find_dim_idx(st, dim) is .Some(idx) {
+                    if st.dims[idx].forced_chunks.contains(key) {
+                        return true
+                    }
+                }
+                if sim_forced_chunk_count_locked(st) >= WORLD_MAX_FORCED_CHUNKS {
+                    return false
+                }
+                let idx: u64 = ensure_dim_idx(mut st, dim)
+                let _: bool = st.dims[idx].forced_chunks.insert(key)
+                true
+            } else {
+                if find_dim_idx(st, dim) is .Some(idx) {
+                    let _: bool = st.dims[idx].forced_chunks.remove(key)
+                }
+                true
+            }
+        })
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {
@@ -4083,6 +4138,38 @@ pub fn sim_event_cancelled(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool
 pub fn sim_set_event_cancelled(s: std.sync.Shared<std.sync.Mutex<SimState>>, cancelled: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.event_cancelled = cancelled
+    })
+}
+
+priv fn sim_forced_chunk_count_locked(st: SimState) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < st.dims.len() {
+        total += st.dims[i].forced_chunks.len()
+        i += 1u64
+    }
+    total
+}
+
+/// Returns `true` when chunk `(cx, cz)` in dimension `dim` is currently force-loaded on `SimHostV2`.
+pub fn sim_is_chunk_forced(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let .Some(idx) = find_dim_idx(st, dim) else {
+            return false
+        }
+        st.dims[idx].forced_chunks.contains(pack_chunk_pos(cx, cz))
+    })
+}
+
+/// Returns the total number of force-loaded chunks across all dimensions on `SimHostV2`.
+pub fn sim_forced_chunk_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        sim_forced_chunk_count_locked(st)
     })
 }
 
