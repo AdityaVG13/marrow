@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { DemoStage } from "../components/DemoStage";
 import { collectDocHeadings, DocsToc, useActiveHeading } from "../components/DocsToc";
 import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
@@ -10,6 +10,61 @@ import "../styles/docs-v2.css";
 
 const GROUPS_STORAGE_KEY = "marrow:docs-groups";
 const COMING_FROM_GROUP = "Coming from";
+const EMPTY_GROUP_OVERRIDES: Record<string, boolean> = Object.freeze(Object.create(null) as Record<string, boolean>);
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+// Runs synchronously during HTML parsing (before first paint and before deferred
+// module hydration) so persisted sidebar expansion from sessionStorage never
+// shifts lower .docs-group rows on reload or same-tab document navigation.
+const SIDEBAR_GROUPS_SYNC_SCRIPT = [
+  "(function(){try{",
+  `var r=window.sessionStorage.getItem(${JSON.stringify(GROUPS_STORAGE_KEY)});`,
+  "if(!r)return;",
+  "var o=JSON.parse(r);",
+  'if(!o||typeof o!=="object"||Array.isArray(o))return;',
+  'var n=document.getElementById("docs-sidebar-nav");',
+  "if(!n)return;",
+  'var gs=n.querySelectorAll(".docs-group[data-group]");',
+  "for(var i=0;i<gs.length;i++){",
+  'var g=gs[i],k=g.getAttribute("data-group");',
+  'if(!k||!Object.prototype.hasOwnProperty.call(o,k)||typeof o[k]!=="boolean")continue;',
+  'var b=g.querySelector(".docs-group-btn");',
+  'var a=!!(b&&b.getAttribute("data-has-active")==="true");',
+  "var e=a?true:o[k];",
+  'if(e)g.setAttribute("data-expanded","true");else g.removeAttribute("data-expanded");',
+  'if(b)b.setAttribute("aria-expanded",e?"true":"false");',
+  'var c=g.querySelector(".docs-group-count");',
+  'if(c){c.hidden=e;c.style.display=e?"none":"";}',
+  'var l=g.querySelector(".docs-group-items");',
+  'if(l){l.hidden=!e;l.style.display=e?"":"none";}',
+  "}",
+  "}catch(_e){}})();",
+].join("");
+
+function readStoredGroupOverrides(): Record<string, boolean> {
+  const clean = Object.create(null) as Record<string, boolean>;
+  try {
+    const raw = window.sessionStorage.getItem(GROUPS_STORAGE_KEY);
+    if (!raw) return clean;
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") clean[k] = v;
+      }
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  return clean;
+}
+
+function writeStoredGroupOverrides(map: Record<string, boolean>): void {
+  try {
+    window.sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage write errors.
+  }
+}
 
 type SheetMode = "nav" | "toc" | null;
 
@@ -355,39 +410,35 @@ export function DocsPage({ slug }: { slug?: string }) {
     }));
   }, []);
 
-  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>({});
+  const [groupOverrides, setGroupOverrides] = useState<Record<string, boolean>>(EMPTY_GROUP_OVERRIDES);
   const [sheetMode, setSheetMode] = useState<SheetMode>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
+  const hasSyncedGroupsRef = useRef(false);
 
-  useEffect(() => {
-    try {
-      const raw = window.sessionStorage.getItem(GROUPS_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const clean: Record<string, boolean> = {};
-          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-            if (typeof v === "boolean") clean[k] = v;
-          }
-          setGroupOverrides(clean);
-        }
-      }
-    } catch {
-      // Ignore storage read errors.
-    }
-  }, []);
-
-  useEffect(() => {
+  // Sync persisted accordion overrides and force the active guide's group open
+  // before paint so hydration and client-side mounts never shift the sidebar.
+  useIsomorphicLayoutEffect(() => {
     setSheetMode(null);
+    if (!hasSyncedGroupsRef.current) {
+      hasSyncedGroupsRef.current = true;
+      const stored = readStoredGroupOverrides();
+      let changed = false;
+      if (doc.group && stored[doc.group] === false) {
+        stored[doc.group] = true;
+        changed = true;
+      }
+      if (changed) writeStoredGroupOverrides(stored);
+      if (Object.keys(stored).length > 0) {
+        setGroupOverrides(stored);
+      }
+      return;
+    }
     if (doc.group) {
       setGroupOverrides((prevMap) => {
         if (prevMap[doc.group] === false) {
-          const updated = { ...prevMap, [doc.group]: true };
-          try {
-            window.sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(updated));
-          } catch {
-            // Ignore storage write errors.
-          }
+          const updated = Object.assign(Object.create(null) as Record<string, boolean>, prevMap);
+          updated[doc.group] = true;
+          writeStoredGroupOverrides(updated);
           return updated;
         }
         return prevMap;
@@ -437,12 +488,9 @@ export function DocsPage({ slug }: { slug?: string }) {
   const toggleGroup = (group: string) => {
     const nextExpanded = !isGroupExpanded(group);
     setGroupOverrides((prevMap) => {
-      const updated = { ...prevMap, [group]: nextExpanded };
-      try {
-        window.sessionStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(updated));
-      } catch {
-        // Ignore storage write errors.
-      }
+      const updated = Object.assign(Object.create(null) as Record<string, boolean>, prevMap);
+      updated[group] = nextExpanded;
+      writeStoredGroupOverrides(updated);
       return updated;
     });
   };
@@ -454,7 +502,13 @@ export function DocsPage({ slug }: { slug?: string }) {
         const listId = `${idPrefix}-group-${groupAnchorKey(group)}`;
         const hasActiveChild = pages.some((p) => p.slug === doc.slug);
         return (
-          <div key={group} className="docs-group" data-expanded={expanded || undefined}>
+          <div
+            key={group}
+            className="docs-group"
+            data-group={group}
+            data-expanded={expanded || undefined}
+            suppressHydrationWarning
+          >
             <button
               type="button"
               className="docs-group-btn"
@@ -462,36 +516,44 @@ export function DocsPage({ slug }: { slug?: string }) {
               aria-controls={listId}
               data-has-active={hasActiveChild || undefined}
               onClick={() => toggleGroup(group)}
+              suppressHydrationWarning
             >
               <span className="docs-group-left">
                 <IconChevron size={11} className="docs-group-chev" />
                 <span className="docs-group-lbl">{group}</span>
               </span>
-              {!expanded && (
-                <span className="docs-group-count tnum">
-                  {group === COMING_FROM_GROUP ? pages.filter((p) => p.slug !== "coming-from").length : pages.length}
-                </span>
-              )}
+              <span
+                className="docs-group-count tnum"
+                hidden={expanded}
+                style={expanded ? { display: "none" } : undefined}
+                suppressHydrationWarning
+              >
+                {group === COMING_FROM_GROUP ? pages.filter((p) => p.slug !== "coming-from").length : pages.length}
+              </span>
             </button>
-            {expanded && (
-              <div id={listId} className="docs-group-items">
-                {pages.map((page) => {
-                  const isActive = page.slug === doc.slug;
-                  return (
-                    <Link
-                      key={page.slug}
-                      href={`/docs/${page.slug}/`}
-                      className="docs-link"
-                      data-active={isActive}
-                      aria-current={isActive ? "page" : undefined}
-                      onClick={() => setSheetMode(null)}
-                    >
-                      <span className="docs-link-text">{page.short}</span>
-                    </Link>
-                  );
-                })}
-              </div>
-            )}
+            <div
+              id={listId}
+              className="docs-group-items"
+              hidden={!expanded}
+              style={expanded ? undefined : { display: "none" }}
+              suppressHydrationWarning
+            >
+              {pages.map((page) => {
+                const isActive = page.slug === doc.slug;
+                return (
+                  <Link
+                    key={page.slug}
+                    href={`/docs/${page.slug}/`}
+                    className="docs-link"
+                    data-active={isActive}
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => setSheetMode(null)}
+                  >
+                    <span className="docs-link-text">{page.short}</span>
+                  </Link>
+                );
+              })}
+            </div>
           </div>
         );
       })}
@@ -563,6 +625,7 @@ export function DocsPage({ slug }: { slug?: string }) {
 
       <aside className="docs-rail" aria-label="Documentation">
         {renderSidebarNav("docs-sidebar")}
+        <script dangerouslySetInnerHTML={{ __html: SIDEBAR_GROUPS_SYNC_SCRIPT }} />
       </aside>
 
       <article className="docs-article" data-slug={doc.slug}>
