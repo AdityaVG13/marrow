@@ -5633,6 +5633,9 @@ public final class ShaderGbufferBridgeTest {
         int scalarBlendToggleCalls;
         int indexedBlendToggleCalls;
         int indexedBlendQueryCalls;
+        int failIndexedBlendQueryAt = -1;
+        RuntimeException indexedBlendQueryFailure;
+        int cullToggleCalls;
         volatile Thread expectedGlThread;
         volatile Thread wrongThreadGlCaller;
 
@@ -5766,6 +5769,7 @@ public final class ShaderGbufferBridgeTest {
         public void setGlCapEnabled(int cap, boolean enabled) {
             recordGlThread();
             if (cap == ShaderGbufferBridge.GL_CULL_FACE) {
+                cullToggleCalls++;
                 cullFaceEnabled = enabled;
             } else if (cap == ShaderGbufferBridge.GL_BLEND) {
                 scalarBlendToggleCalls++;
@@ -5801,6 +5805,11 @@ public final class ShaderGbufferBridgeTest {
             }
             if (cap == ShaderGbufferBridge.GL_BLEND) {
                 indexedBlendQueryCalls++;
+                if (failIndexedBlendQueryAt >= 0 && index == failIndexedBlendQueryAt) {
+                    throw indexedBlendQueryFailure != null
+                            ? indexedBlendQueryFailure
+                            : new IllegalStateException("glIsEnabledi failed at " + index);
+                }
                 return indexedBlend[index];
             }
             return false;
@@ -6835,6 +6844,90 @@ public final class ShaderGbufferBridgeTest {
         check(!scalarGl.drawBlend, "unsupported indexed caps disables scalar blend");
         check(scalarGl.blendEnabled, "unsupported indexed caps restores scalar blend");
         checkEq(0, scalarGl.indexedBlendQueryCalls, "unsupported indexed caps skips isGlCapEnabledIndexed");
+
+        // 8. Draw-scoped sky pass: IllegalStateException from glIsEnabledi skips the optional skirt
+        //    without touching GL state and still restores the vanilla program.
+        PbrAtlasSkyGl failGl = new PbrAtlasSkyGl();
+        failGl.setUniformLocation(11, "ModelViewMat", 1);
+        failGl.setUniformLocation(11, "ProjMat", 2);
+        failGl.setUniformLocation(101, "renderStage", 50);
+        failGl.renderStageUniformLoc = 50;
+        failGl.depthMask = true;
+        failGl.cullFaceEnabled = true;
+        failGl.blendEnabled = true;
+        failGl.boundVao = 99;
+        failGl.boundProgram = 11;
+        failGl.indexedCapsSupported = true;
+        failGl.maxDrawBuffers = 4;
+        failGl.indexedBlend = new boolean[] { true, false, true, false };
+        failGl.failIndexedBlendQueryAt = 2;
+        failGl.indexedBlendQueryFailure = new IllegalStateException("glIsEnabledi boom");
+        ShaderGbufferBridge failBridge = new ShaderGbufferBridge(failGl);
+        failBridge.setDrawScopedSwap(true);
+        failBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        failBridge.setEnabled(true);
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        try {
+            failBridge.beginFrame();
+            failBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            failBridge.interceptUseProgram(11);
+            float[] id = new float[16];
+            ShaderGbufferBridge.setIdentity4x4(id);
+            failBridge.onGlUniformMatrix4fv(1, false, FloatBuffer.wrap(id));
+            failBridge.onGlUniformMatrix4fv(2, false, FloatBuffer.wrap(id));
+            failBridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SKY);
+            failBridge.onBeforeDraw();
+            checkEq(101, failGl.boundProgram, "draw-scoped sky pass swapped to sky shader");
+            failGl.scalarBlendToggleCalls = 0;
+            failGl.indexedBlendToggleCalls = 0;
+            failGl.cullToggleCalls = 0;
+            failGl.intUploads.clear();
+            failBridge.onAfterDraw();
+            checkEq(11, failGl.boundProgram, "vanilla program restored when glIsEnabledi fails");
+            check(!MarrowBridge.gbufferDrawSwapped, "drawSwapped cleared after onAfterDraw");
+            checkEq(0, failGl.drawArraysCount, "optional skirt skipped on indexed blend query failure");
+            checkEq(0, failGl.scalarBlendToggleCalls, "no scalar blend toggle on indexed query failure");
+            checkEq(0, failGl.indexedBlendToggleCalls, "no indexed blend toggle on indexed query failure");
+            checkEq(0, failGl.cullToggleCalls, "no cull toggle on indexed query failure");
+            check(failGl.depthMask, "depthMask untouched on indexed query failure");
+            checkEq(99, failGl.boundVao, "bound VAO untouched on indexed query failure");
+            check(!failGl.intUploads.containsKey(Integer.valueOf(50)), "renderStage untouched on indexed query failure");
+            check(Arrays.equals(new boolean[] { true, false, true, false }, failGl.indexedBlend),
+                    "indexed blend array untouched on indexed query failure");
+            failBridge.endStage();
+            failBridge.endFrame();
+        } finally {
+            MarrowBridge.setGbufferDrawSwapped(prevDrawSwapped);
+            failBridge.releaseGlResources();
+        }
+
+        // 9. Wide MRT (>64 buffers): UnsupportedOperationException from glIsEnabledi skips the skirt
+        //    instead of issuing a global scalar blend toggle on an incomplete snapshot.
+        PbrAtlasSkyGl wideFailGl = new PbrAtlasSkyGl();
+        wideFailGl.indexedCapsSupported = true;
+        wideFailGl.maxDrawBuffers = 66;
+        wideFailGl.indexedBlend = new boolean[66];
+        wideFailGl.indexedBlend[0] = true;
+        wideFailGl.indexedBlend[64] = true;
+        wideFailGl.indexedBlend[65] = false;
+        wideFailGl.blendEnabled = true;
+        wideFailGl.boundProgram = 11;
+        wideFailGl.failIndexedBlendQueryAt = 1;
+        wideFailGl.indexedBlendQueryFailure = new UnsupportedOperationException("indexed query unavailable");
+        ShaderGbufferBridge wideFailBridge = new ShaderGbufferBridge(wideFailGl);
+        wideFailBridge.setDrawScopedSwap(false);
+        wideFailBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        wideFailBridge.setEnabled(true);
+        wideFailBridge.beginFrame();
+        wideFailBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        wideFailBridge.endStage();
+        wideFailBridge.endFrame();
+        checkEq(0, wideFailGl.drawArraysCount, "wide MRT skips skirt when indexed query throws");
+        checkEq(0, wideFailGl.scalarBlendToggleCalls, "wide MRT avoids global blend toggle on failed capture");
+        checkEq(0, wideFailGl.indexedBlendToggleCalls, "wide MRT avoids indexed blend toggle on failed capture");
+        check(wideFailGl.indexedBlend[0] && wideFailGl.indexedBlend[64] && !wideFailGl.indexedBlend[65],
+                "wide MRT blend state preserved when indexed query throws");
+        checkEq(11, wideFailGl.boundProgram, "stage program restored when wide MRT indexed query throws");
     }
 
     private static void check(boolean cond, String msg) {

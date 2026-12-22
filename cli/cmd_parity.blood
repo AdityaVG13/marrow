@@ -196,6 +196,87 @@ priv fn parity_paths_overlap(a: str, b: str) -> bool needs { std.sys.Env } {
     parity_path_is_ancestor_or_same(a, b) || parity_path_is_ancestor_or_same(b, a)
 }
 
+priv fn parity_lstat_res(path: str) -> Result<std.sys.Stat, std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+}
+
+priv fn parity_check_diff_target(
+    diff_dir: str,
+    abs_diff: str,
+    rel_diff: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    if !is_confined_rel_file_path(rel_diff) {
+        return .Err("refusing invalid diff output path: ${rel_diff}")
+    }
+    match parity_lstat_res(diff_dir) {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                return .Ok(())
+            }
+            return .Err("cannot inspect diff output directory: ${diff_dir}")
+        },
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir && st.kind != std.sys.FileKind.Symlink {
+                return .Err("diff output path is not a directory: ${diff_dir}")
+            }
+            if !parity_paths_equal(parity_resolve_clean_path(diff_dir), abs_diff) {
+                return .Err("refusing redirected --diff-dir: ${diff_dir}")
+            }
+        },
+    }
+    let raw: [u8] = rel_diff
+    let n: u64 = raw.len()
+    let seg_start: u64 = 0u64
+    let cur: str = diff_dir.clone()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' || raw[i] == '\\' {
+            let seg: str = rel_diff[seg_start..i].clone()
+            let next_path: str = pjoin(cur, seg)
+            let is_leaf: bool = i == n
+            let prefix_rel: str = rel_diff[0u64..i].clone()
+            let expected: str = pjoin(abs_diff, prefix_rel)
+            match parity_lstat_res(next_path) {
+                .Err(kind) => {
+                    if kind == std.sys.IoKind.NotFound {
+                        return .Ok(())
+                    }
+                    return .Err("cannot inspect diff output path: ${next_path}")
+                },
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        if is_leaf {
+                            return .Err("refusing symlinked diff output path: ${next_path}")
+                        }
+                        return .Err("refusing linked diff parent directory: ${next_path}")
+                    }
+                    if !is_leaf && st.kind != std.sys.FileKind.Dir {
+                        return .Err("diff parent path is not a directory: ${next_path}")
+                    }
+                    if is_leaf && st.kind != std.sys.FileKind.File {
+                        return .Err("diff output path is not a regular file: ${next_path}")
+                    }
+                    let resolved_next: str = parity_resolve_clean_path(next_path)
+                    if !parity_paths_equal(resolved_next, expected) {
+                        if is_leaf {
+                            return .Err("refusing redirected diff output path: ${next_path}")
+                        }
+                        return .Err("refusing linked diff parent directory: ${next_path}")
+                    }
+                },
+            }
+            cur = move next_path
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
 priv fn parity_collect_pngs_rec(
     base_dir: str,
     rel_prefix: str,
@@ -1741,16 +1822,19 @@ pub fn run_snapshot(
         return .Err("--golden directory does not exist: ${golden_dir}")
     }
     let want_diff: bool = diff_dir.len() > 0u64
-    if want_diff {
-        let abs_diff: str = parity_resolve_clean_path(diff_dir)
+    let abs_diff: str = if want_diff {
+        let ad: str = parity_resolve_clean_path(diff_dir)
         let abs_gold: str = parity_resolve_clean_path(golden_dir)
         let abs_act: str = parity_resolve_clean_path(actual_dir)
-        if parity_paths_overlap(abs_diff, abs_gold) {
+        if parity_paths_overlap(ad, abs_gold) {
             return .Err("--diff-dir cannot overlap --golden directory")
         }
-        if parity_paths_overlap(abs_diff, abs_act) {
+        if parity_paths_overlap(ad, abs_act) {
             return .Err("--diff-dir cannot overlap --actual directory")
         }
+        move ad
+    } else {
+        ""
     }
     let pngs: Vec<str> = Vec.new<str>()
     let syms: Vec<str> = Vec.new<str>()
@@ -1824,9 +1908,15 @@ pub fn run_snapshot(
             reason = "mae ${fmt_f64_n(mae, 6u8)} > ${fmt_f64_n(max_mae, 6u8)}"
             if want_diff {
                 let stem: str = parity_strip_png_ext(rel)
-                let candidate: str = pjoin(diff_dir, "${stem}_diff.png")
-                match parity_write_diff_png(candidate, diff.width, diff.height, diff_px.view_of()) {
-                    .Ok(()) => { diff_out = move candidate },
+                let rel_diff: str = "${stem}_diff.png"
+                let candidate: str = pjoin(diff_dir, rel_diff)
+                match parity_check_diff_target(diff_dir, abs_diff, rel_diff) {
+                    .Ok(()) => {
+                        match parity_write_diff_png(candidate, diff.width, diff.height, diff_px.view_of()) {
+                            .Ok(()) => { diff_out = move candidate },
+                            .Err(msg) => { parity_append_reason(mut reason, msg) },
+                        }
+                    },
                     .Err(msg) => { parity_append_reason(mut reason, msg) },
                 }
             }
@@ -2759,6 +2849,326 @@ test "cli_snapshot_rejects_overlapping_diff_dir" {
         }
         match fs_read_bytes(act_sentinel_path) {
             .Some(cur) => assert std.bytes.eq(cur.view_of(), orig_act_sentinel.view_of()),
+            .None => assert false,
+        }
+    }
+}
+
+priv struct ParityLinkState {
+    pub case_insensitive: bool
+    pub symlink_keys: Vec<str>
+    pub resolve_from_keys: Vec<str>
+    pub resolve_to_paths: Vec<str>
+    pub blocked_prefix_key: str
+    pub blocked_mutations: u64
+}
+
+priv fn parity_link_key(path: str, case_insensitive: bool) -> str {
+    let n: str = normalize_posix_path(path)
+    if case_insensitive { prim.ascii_to_lower(n) } else { n }
+}
+
+priv fn parity_link_is_symlink(st: std.sync.Shared<std.sync.Mutex<ParityLinkState>>, path: str) -> bool {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let k: str = parity_link_key(path, s.case_insensitive)
+        let i: u64 = 0u64
+        let found: bool = false
+        while i < s.symlink_keys.len() {
+            if s.symlink_keys[i] == k {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        found
+    }
+}
+
+priv fn parity_link_redirect(st: std.sync.Shared<std.sync.Mutex<ParityLinkState>>, path: str) -> Option<str> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let k: str = parity_link_key(path, s.case_insensitive)
+        let norm: str = normalize_posix_path(path)
+        let i: u64 = 0u64
+        let out: Option<str> = .None
+        while i < s.resolve_from_keys.len() {
+            let fk: str = s.resolve_from_keys[i]
+            let tp: str = s.resolve_to_paths[i]
+            if k == fk {
+                out = .Some(tp.clone())
+                break
+            }
+            if k.len() > fk.len() + 1u64 && k.starts_with(fk) && k.byte(fk.len()) == '/' {
+                let tail: str = norm[fk.len() + 1u64..norm.len()].clone()
+                out = .Some(pjoin(tp, tail))
+                break
+            }
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn parity_link_note_mutation(st: std.sync.Shared<std.sync.Mutex<ParityLinkState>>, path: str) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        if s.blocked_prefix_key.len() > 0u64 {
+            let k: str = parity_link_key(path, s.case_insensitive)
+            let bk: str = s.blocked_prefix_key
+            if k == bk || (k.len() > bk.len() + 1u64 && k.starts_with(bk) && k.byte(bk.len()) == '/') {
+                s.blocked_mutations += 1u64
+            }
+        }
+    }
+}
+
+priv fn parity_link_mutation_count(st: std.sync.Shared<std.sync.Mutex<ParityLinkState>>) -> u64 {
+    std.sync.Shared.with_mutex(st) { mut s => s.blocked_mutations }
+}
+
+priv layer ParityLinkFs(
+    st: std.sync.Shared<std.sync.Mutex<ParityLinkState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path)
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if parity_link_is_symlink(st, path) {
+            return std.sys.Stat {
+                kind: std.sys.FileKind.Symlink,
+                len: 0u64,
+                modified: std.time.Timestamp { ns: 0i64 },
+                inode: 0u64,
+                inode_hi: 0u64,
+                mode: 0u16,
+                dev: 0u64,
+                changed: std.time.Timestamp { ns: 0i64 },
+            }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, to)
+        std.sys.Fs.rename(from, to)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path)
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        match parity_link_redirect(st, path) {
+            .Some(target) => std.sys.Fs.resolve(target)?,
+            .None => std.sys.Fs.resolve(path)?,
+        }
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path)
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path)
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        parity_link_note_mutation(st, to)
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path.display_safe())
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path.display_safe())
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, to.display_safe())
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, to.display_safe())
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        parity_link_note_mutation(st, path.display_safe())
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn parity_test_find_outcome_idx(rep: SnapshotReport, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rep.files.len() {
+        if rep.files[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "cli_snapshot_rejects_linked_nested_diff_components" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-snapshot-linked-diff-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let gold_dir: str = pjoin(base, "gold")
+        let act_dir: str = pjoin(base, "act")
+        let diff_dir: str = pjoin(base, "diff")
+        let diff_scenes: str = pjoin(diff_dir, "scenes")
+        let gold_scenes: str = pjoin(gold_dir, "scenes")
+        let act_scenes: str = pjoin(act_dir, "scenes")
+        assert fs_mkdir_all(diff_scenes)
+        assert fs_write_text(pjoin(diff_dir, "blocked"), "not-a-dir")
+
+        let px_gold: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+        let px_act: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 240u8, 240u8, 240u8, 255u8)
+        let px_sentinel: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 17u8, 133u8, 211u8, 255u8)
+
+        let gold_sentinel_path: str = pjoin(gold_dir, "scenes/day/a_diff.png")
+        let act_sentinel_path: str = pjoin(act_dir, "scenes/day/a_diff.png")
+        assert parity_test_write_png(pjoin(gold_dir, "scenes/day/a.png"), 4u32, 4u32, px_gold)
+        assert parity_test_write_png(gold_sentinel_path, 4u32, 4u32, px_sentinel)
+        assert parity_test_write_png(pjoin(act_dir, "scenes/day/a.png"), 4u32, 4u32, px_act)
+        assert parity_test_write_png(act_sentinel_path, 4u32, 4u32, px_sentinel)
+        assert parity_test_write_png(pjoin(gold_dir, "clean/b.png"), 4u32, 4u32, px_gold)
+        assert parity_test_write_png(pjoin(act_dir, "clean/b.png"), 4u32, 4u32, px_act)
+        assert parity_test_write_png(pjoin(gold_dir, "blocked/c.png"), 4u32, 4u32, px_gold)
+        assert parity_test_write_png(pjoin(act_dir, "blocked/c.png"), 4u32, 4u32, px_act)
+
+        let orig_sentinel: Vec<u8> = match fs_read_bytes(gold_sentinel_path) {
+            .Some(v) => move v,
+            .None => { assert false; Vec.new<u8>() },
+        }
+
+        let ci: bool = is_win()
+        let diff_scenes_key: str = parity_link_key(diff_scenes, ci)
+
+        // 1. Symlinked parent directory diff/scenes -> gold/scenes is rejected with zero writes under diff/scenes.
+        let syms1: Vec<str> = Vec.new<str>()
+        syms1.push(diff_scenes_key.clone())
+        let rf1: Vec<str> = Vec.new<str>()
+        rf1.push(diff_scenes_key.clone())
+        let rt1: Vec<str> = Vec.new<str>()
+        rt1.push(gold_scenes.clone())
+        let st1 = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: move syms1,
+            resolve_from_keys: move rf1,
+            resolve_to_paths: move rt1,
+            blocked_prefix_key: diff_scenes_key.clone(),
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st1) }
+        provide { ParityLinkFs(st1) } {
+            let res: Result<SnapshotReport, str> = run_snapshot(act_dir, gold_dir, diff_dir, false, 0.0f64)
+            match res {
+                .Ok(rep) => {
+                    assert rep.failed == 3u64
+                    let .Some(ia) = parity_test_find_outcome_idx(rep, "scenes/day/a.png") else { assert false; return }
+                    assert rep.files[ia].diff_path.len() == 0u64
+                    assert rep.files[ia].reason.contains("refusing linked diff parent directory")
+                    let .Some(ib) = parity_test_find_outcome_idx(rep, "clean/b.png") else { assert false; return }
+                    assert rep.files[ib].diff_path.len() > 0u64
+                    let .Some(ic) = parity_test_find_outcome_idx(rep, "blocked/c.png") else { assert false; return }
+                    assert rep.files[ic].diff_path.len() == 0u64
+                    assert rep.files[ic].reason.contains("not a directory")
+                },
+                .Err(_) => assert false,
+            }
+        }
+        assert parity_link_mutation_count(st1) == 0u64
+        assert !fs_exists(pjoin(diff_dir, "scenes/day"))
+        assert fs_exists(pjoin(diff_dir, "clean/b_diff.png"))
+
+        // 2. Directory-kind parent whose resolved path escapes diff root (junction-style) is also rejected.
+        let rf2: Vec<str> = Vec.new<str>()
+        rf2.push(diff_scenes_key.clone())
+        let rt2: Vec<str> = Vec.new<str>()
+        rt2.push(act_scenes.clone())
+        let st2 = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: Vec.new<str>(),
+            resolve_from_keys: move rf2,
+            resolve_to_paths: move rt2,
+            blocked_prefix_key: diff_scenes_key.clone(),
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st2) }
+        provide { ParityLinkFs(st2) } {
+            let res: Result<SnapshotReport, str> = run_snapshot(act_dir, gold_dir, diff_dir, false, 0.0f64)
+            match res {
+                .Ok(rep) => {
+                    let .Some(ia) = parity_test_find_outcome_idx(rep, "scenes/day/a.png") else { assert false; return }
+                    assert rep.files[ia].diff_path.len() == 0u64
+                    assert rep.files[ia].reason.contains("refusing linked diff parent directory")
+                },
+                .Err(_) => assert false,
+            }
+        }
+        assert parity_link_mutation_count(st2) == 0u64
+
+        // 3. Symlinked leaf diff target is rejected without overwriting.
+        let leaf_path: str = pjoin(diff_dir, "clean/b_diff.png")
+        let leaf_key: str = parity_link_key(leaf_path, ci)
+        let syms3: Vec<str> = Vec.new<str>()
+        syms3.push(leaf_key.clone())
+        let st3 = std.sync.Shared.new_mutex<ParityLinkState>(ParityLinkState {
+            case_insensitive: ci,
+            symlink_keys: move syms3,
+            resolve_from_keys: Vec.new<str>(),
+            resolve_to_paths: Vec.new<str>(),
+            blocked_prefix_key: leaf_key,
+            blocked_mutations: 0u64,
+        })
+        defer { std.sync.Shared.release_mutex(move st3) }
+        provide { ParityLinkFs(st3) } {
+            let res: Result<SnapshotReport, str> = run_snapshot(act_dir, gold_dir, diff_dir, false, 0.0f64)
+            match res {
+                .Ok(rep) => {
+                    let .Some(ib) = parity_test_find_outcome_idx(rep, "clean/b.png") else { assert false; return }
+                    assert rep.files[ib].diff_path.len() == 0u64
+                    assert rep.files[ib].reason.contains("refusing symlinked diff output path")
+                },
+                .Err(_) => assert false,
+            }
+        }
+        assert parity_link_mutation_count(st3) == 0u64
+
+        match fs_read_bytes(gold_sentinel_path) {
+            .Some(cur) => assert std.bytes.eq(cur.view_of(), orig_sentinel.view_of()),
+            .None => assert false,
+        }
+        match fs_read_bytes(act_sentinel_path) {
+            .Some(cur) => assert std.bytes.eq(cur.view_of(), orig_sentinel.view_of()),
             .None => assert false,
         }
     }

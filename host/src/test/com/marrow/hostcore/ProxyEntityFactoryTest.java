@@ -1032,6 +1032,11 @@ public final class ProxyEntityFactoryTest {
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
             return;
         }
+        if (args != null && args.length == 1 && "--test-clinit-shallow-stack".equals(args[0])) {
+            testDeferredMultiLoaderIsolationShallowStackInline();
+            System.out.println("[ProxyEntityFactoryTest] PASS_CLINIT_SHALLOW_STACK: " + passed + " checks");
+            return;
+        }
         Verifier24 verifier = Verifier24.create();
         testProxyMobModernAnd17(verifier);
         testProxyNoopRender17AndModernProvider(verifier);
@@ -3448,6 +3453,91 @@ public final class ProxyEntityFactoryTest {
                     "8e explicit flush inserts supplier into installed live map");
             check(clsE.getMethod("getSupplier", Object.class).invoke(null, regE[0].entityType) != null,
                     "8e supplier present in live map after explicit flush");
+
+            // 8f. Truncated string stack traces (-XX:MaxJavaStackTraceDepth=1): caller class still
+            //     resolves per loader without merging queues or releasing the other loader's hold.
+            String javaHome = System.getProperty("java.home");
+            String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            Path javaBin = Paths.get(javaHome, "bin", os.contains("win") ? "java.exe" : "java");
+            check(Files.isRegularFile(javaBin), "8f java binary exists for shallow-stack subprocess");
+            List<String> shallowCmd = new ArrayList<String>();
+            shallowCmd.add(javaBin.toString());
+            shallowCmd.add("-ea");
+            shallowCmd.add("-XX:MaxJavaStackTraceDepth=1");
+            shallowCmd.add("-cp");
+            shallowCmd.add(System.getProperty("java.class.path"));
+            shallowCmd.add(ProxyEntityFactoryTest.class.getName());
+            shallowCmd.add("--test-clinit-shallow-stack");
+            ProcessBuilder shallowPb = new ProcessBuilder(shallowCmd);
+            shallowPb.redirectErrorStream(true);
+            Process shallowProc = shallowPb.start();
+            StringBuilder shallowOut = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(shallowProc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    shallowOut.append(line).append('\n');
+                }
+            }
+            int shallowExit = shallowProc.waitFor();
+            String shallowOutStr = shallowOut.toString();
+            check(shallowExit == 0 && shallowOutStr.contains("PASS_CLINIT_SHALLOW_STACK"),
+                    "8f shallow-stack subprocess passed (exit=" + shallowExit + "): " + shallowOutStr);
+
+            // 8g. Unknown caller identity preserves pending deferred entries and wrapper holds
+            //     across distinct loaders sharing a binary name.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            SymbolTable symUnk = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txUnk = ProxyEntityFactory.createDefaultAttributesTransformer(symUnk);
+            TransformingSingleLoader loader8gA = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txUnk));
+            TransformingSingleLoader loader8gB = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txUnk));
+            RegisteredEntity[] reg8gA = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symUnk, loader8gA, Collections.singletonList(robit));
+            RegisteredEntity[] reg8gB = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symUnk, loader8gB, Collections.singletonList(robit2));
+            eq(1, reg8gA.length, "8g registered entity A");
+            eq(1, reg8gB.length, "8g registered entity B");
+            final MarrowBridge.DefaultAttributesWrapper sentinel8g = new MarrowBridge.DefaultAttributesWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                    return vanillaSuppliers;
+                }
+            };
+            ProxyEntityFactory.restoreDefaultAttributesWrapper(sentinel8g);
+            check(MarrowBridge.defaultAttributesWrapper != sentinel8g,
+                    "8g wrapper deferred while both loaders await <clinit>");
+            FakeBootstrapGate.attributesBound.set(true);
+            String gatedInternal = gatedBin.replace('.', '/');
+            Map<Object, Object> directWrap = ProxyEntityFactory.wrapDefaultAttributes(Collections.emptyMap());
+            Map<Object, Object> nullWrap = ProxyEntityFactory.wrapDefaultAttributesWithCaller(
+                    Collections.emptyMap(), null, null);
+            Map<Object, Object> nameOnlyWrap = ProxyEntityFactory.wrapDefaultAttributesWithCaller(
+                    Collections.emptyMap(), null, gatedInternal);
+            check(directWrap.get(reg8gA[0].entityType) == null && directWrap.get(reg8gB[0].entityType) == null,
+                    "8g non-clinit direct wrap preserved both queued suppliers");
+            check(nullWrap.get(reg8gA[0].entityType) == null && nullWrap.get(reg8gB[0].entityType) == null,
+                    "8g null-caller wrap preserved both queued suppliers");
+            check(nameOnlyWrap.get(reg8gA[0].entityType) == null && nameOnlyWrap.get(reg8gB[0].entityType) == null,
+                    "8g name-only wrap preserved both queued suppliers");
+            check(MarrowBridge.defaultAttributesWrapper != sentinel8g,
+                    "8g unknown-caller wraps kept both wrapper holds active");
+            Class<?> cls8gA = Class.forName(gatedBin, true, loader8gA);
+            check(cls8gA.getMethod("getSupplier", Object.class).invoke(null, reg8gA[0].entityType) != null,
+                    "8g clsA received its preserved supplier");
+            check(cls8gA.getMethod("getSupplier", Object.class).invoke(null, reg8gB[0].entityType) == null,
+                    "8g clsA did not steal clsB supplier");
+            check(MarrowBridge.defaultAttributesWrapper != sentinel8g,
+                    "8g wrapper stays active while clsB still awaits <clinit>");
+            Class<?> cls8gB = Class.forName(gatedBin, true, loader8gB);
+            check(cls8gB.getMethod("getSupplier", Object.class).invoke(null, reg8gB[0].entityType) != null,
+                    "8g clsB received its preserved supplier");
+            check(MarrowBridge.defaultAttributesWrapper == sentinel8g,
+                    "8g wrapper restored once clsB installed live map");
         } finally {
             HostCoreAgent.Boot.shutdown();
             ProxyEntityFactory.resetForTest();
@@ -3457,6 +3547,59 @@ public final class ProxyEntityFactoryTest {
             MarrowBridge.setDefaultAttributesWrapper(savedWrapper);
             deleteRecursive(tmpRoot);
         }
+    }
+
+    private static void testDeferredMultiLoaderIsolationShallowStackInline() throws Exception {
+        check(Thread.currentThread().getStackTrace().length <= 1,
+                "expected truncated string stack trace under -XX:MaxJavaStackTraceDepth=1");
+        ProxyEntityFactory.resetForTest();
+        FakeBuiltInRegistries.reset();
+        FakeBootstrapGate.reset();
+        ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        String gatedBin = FakeDefaultAttributesGated.class.getName();
+        byte[] rawGated = readClassBytes(parent, FakeDefaultAttributesGated.class);
+        EntityDef entA = new EntityDef(
+                21, "mekanism:robit", Xxh64.hash("mekanism:robit"), 0, 0,
+                0.6f, 0.8f, 0.4f, 20.0f, 0.3f, 2.0f, 0.0f, 32, 1, 1, 0, 0);
+        EntityDef entB = new EntityDef(
+                22, "mekanism:robit_miner", Xxh64.hash("mekanism:robit_miner"), 0, 0,
+                0.6f, 0.8f, 0.4f, 20.0f, 0.3f, 2.0f, 0.0f, 32, 1, 1, 0, 0);
+        SymbolTable sym = buildGatedModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+        ClassFileTransformer tx = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+        TransformingSingleLoader loaderA = new TransformingSingleLoader(
+                parent, gatedBin, rawGated, Collections.singletonList(tx));
+        TransformingSingleLoader loaderB = new TransformingSingleLoader(
+                parent, gatedBin, rawGated, Collections.singletonList(tx));
+        RegisteredEntity[] regA = ProxyEntityFactory.registerEntitiesModern(
+                MC_1_21_1, sym, loaderA, Collections.singletonList(entA));
+        RegisteredEntity[] regB = ProxyEntityFactory.registerEntitiesModern(
+                MC_1_21_1, sym, loaderB, Collections.singletonList(entB));
+        eq(1, regA.length, "shallow-stack registered entity A");
+        eq(1, regB.length, "shallow-stack registered entity B");
+        final MarrowBridge.DefaultAttributesWrapper sentinel = new MarrowBridge.DefaultAttributesWrapper() {
+            @Override
+            public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                return vanillaSuppliers;
+            }
+        };
+        ProxyEntityFactory.restoreDefaultAttributesWrapper(sentinel);
+        check(MarrowBridge.defaultAttributesWrapper != sentinel,
+                "shallow-stack wrapper deferred while two loaders await <clinit>");
+        FakeBootstrapGate.attributesBound.set(true);
+        Class<?> clsA = Class.forName(gatedBin, true, loaderA);
+        check(clsA.getMethod("getSupplier", Object.class).invoke(null, regA[0].entityType) != null,
+                "shallow-stack clsA received entity A supplier");
+        check(clsA.getMethod("getSupplier", Object.class).invoke(null, regB[0].entityType) == null,
+                "shallow-stack clsA did not steal entity B supplier");
+        check(MarrowBridge.defaultAttributesWrapper != sentinel,
+                "shallow-stack wrapper stayed active while clsB still awaits <clinit>");
+        Class<?> clsB = Class.forName(gatedBin, true, loaderB);
+        check(clsB.getMethod("getSupplier", Object.class).invoke(null, regB[0].entityType) != null,
+                "shallow-stack clsB received entity B supplier");
+        check(MarrowBridge.defaultAttributesWrapper == sentinel,
+                "shallow-stack wrapper restored once clsB installed live map");
+        ProxyEntityFactory.resetForTest();
     }
 
     @SuppressWarnings("unchecked")

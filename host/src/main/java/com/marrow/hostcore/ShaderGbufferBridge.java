@@ -5599,21 +5599,25 @@ public final class ShaderGbufferBridge {
         int locRenderStage = this.cachedLocRenderStage[baseSlot];
         int prevRenderStage = this.cachedLastRenderStage[baseSlot];
         boolean changedRenderStage = false;
-        boolean prevDepthMask = aux.getDepthWriteMask();
-        boolean prevCull = aux.isGlCapEnabled(GL_CULL_FACE);
+        boolean prevDepthMask;
+        boolean prevCull;
         int rawMaxDrawBuffers = 0;
         int savedIndexedBlendCount = 0;
         boolean anyIndexedBlendEnabled = false;
-        if (aux.supportsIndexedGlCaps()) {
-            rawMaxDrawBuffers = aux.getGlInteger(GL_MAX_DRAW_BUFFERS);
-            if (rawMaxDrawBuffers > 0) {
-                int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
-                boolean[] slots = this.savedSkyVoidBlend;
-                if (slots.length < count) {
-                    slots = new boolean[count];
-                    this.savedSkyVoidBlend = slots;
-                }
-                try {
+        boolean prevBlend;
+        int prevVao;
+        try {
+            prevDepthMask = aux.getDepthWriteMask();
+            prevCull = aux.isGlCapEnabled(GL_CULL_FACE);
+            if (aux.supportsIndexedGlCaps()) {
+                rawMaxDrawBuffers = aux.getGlInteger(GL_MAX_DRAW_BUFFERS);
+                if (rawMaxDrawBuffers > 0) {
+                    int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
+                    boolean[] slots = this.savedSkyVoidBlend;
+                    if (slots.length < count) {
+                        slots = new boolean[count];
+                        this.savedSkyVoidBlend = slots;
+                    }
                     for (int i = 0; i < count; i++) {
                         boolean en = aux.isGlCapEnabledIndexed(GL_BLEND, i);
                         slots[i] = en;
@@ -5622,16 +5626,21 @@ public final class ShaderGbufferBridge {
                         }
                     }
                     savedIndexedBlendCount = count;
-                } catch (UnsupportedOperationException unsupported) {
-                    savedIndexedBlendCount = 0;
-                    anyIndexedBlendEnabled = false;
                 }
             }
+            prevBlend = savedIndexedBlendCount == 0 && aux.isGlCapEnabled(GL_BLEND);
+            prevVao = Math.max(0, aux.getGlInteger(GL_VERTEX_ARRAY_BINDING));
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            this.skyVoidMeshFailed = true;
+            logWarn(diag, "GBUFFER_SKY_VOID_STATE_FAILED",
+                    "Failed capturing sky void skirt GL state: " + t);
+            return;
         }
-        boolean prevBlend = savedIndexedBlendCount == 0 && aux.isGlCapEnabled(GL_BLEND);
         boolean disabledIndexedBlend = false;
         boolean disabledScalarBlend = false;
-        int prevVao = Math.max(0, aux.getGlInteger(GL_VERTEX_ARRAY_BINDING));
         try {
             if (locRenderStage >= 0 && prevRenderStage != MC_RENDER_STAGE_VOID) {
                 gl.uniform1i(locRenderStage, MC_RENDER_STAGE_VOID);

@@ -930,18 +930,18 @@ public final class ProxyEntityFactory {
      * snapshot stays visible through JIT-compiled getters without mutating the {@code final} field.
      */
     public static Map<Object, Object> wrapDefaultAttributes(Map<?, ?> vanillaSuppliers) {
+        Class<?> callerClass = resolveClinitCallerClass();
+        String callerInternal = callerClass != null ? callerClass.getName().replace('.', '/') : null;
+        return wrapDefaultAttributesWithCaller(vanillaSuppliers, callerClass, callerInternal);
+    }
+
+    static Map<Object, Object> wrapDefaultAttributesWithCaller(
+            Map<?, ?> vanillaSuppliers, Class<?> callerClass, String callerInternal) {
         Map<Object, Object> merged = new LinkedHashMap<Object, Object>();
         if (vanillaSuppliers != null) {
             for (Map.Entry<?, ?> e : vanillaSuppliers.entrySet()) {
                 merged.put(e.getKey(), e.getValue());
             }
-        }
-        String callerInternal = findClinitCallerInternalName();
-        Class<?> callerClass = callerInternal != null
-                ? ClinitCallerResolver.findClinitCaller(callerInternal)
-                : null;
-        if (callerClass != null) {
-            callerInternal = callerClass.getName().replace('.', '/');
         }
         List<DeferredEntityAttributes> deferredToBuild = null;
         synchronized (STATE_LOCK) {
@@ -995,7 +995,7 @@ public final class ProxyEntityFactory {
                 if (!completed && callerClass != null) {
                     WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.remove(callerClass);
                 }
-                clearDeferredAwaitingWrapLocked(callerClass, callerInternal);
+                clearDeferredAwaitingWrapLocked(callerClass);
                 maybeApplyPendingDefaultAttributesWrapperLocked();
             }
         }
@@ -1024,7 +1024,7 @@ public final class ProxyEntityFactory {
         }
         int flushed = 0;
         List<DeferredEntityAttributes> retryLater = null;
-        List<Class<?>> droppedClasses = null;
+        List<Class<?>> resolvedClasses = null;
         for (int i = 0; i < toBuild.size(); i++) {
             DeferredEntityAttributes item = toBuild.get(i);
             item.awaitingExplicitFlush = false;
@@ -1035,6 +1035,12 @@ public final class ProxyEntityFactory {
                         item.suppliersField, single, "DefaultAttributes.SUPPLIERS");
                 if (putRes.ok) {
                     flushed += putRes.added;
+                    if (item.suppliersField != null) {
+                        if (resolvedClasses == null) {
+                            resolvedClasses = new ArrayList<Class<?>>();
+                        }
+                        resolvedClasses.add(item.suppliersField.getDeclaringClass());
+                    }
                 } else {
                     item.awaitingExplicitFlush = true;
                     if (retryLater == null) {
@@ -1049,23 +1055,23 @@ public final class ProxyEntityFactory {
                 }
                 retryLater.add(item);
             } else if (item.suppliersField != null) {
-                if (droppedClasses == null) {
-                    droppedClasses = new ArrayList<Class<?>>();
+                if (resolvedClasses == null) {
+                    resolvedClasses = new ArrayList<Class<?>>();
                 }
-                droppedClasses.add(item.suppliersField.getDeclaringClass());
+                resolvedClasses.add(item.suppliersField.getDeclaringClass());
             }
         }
         if (retryLater != null && !retryLater.isEmpty()) {
             requeueDeferred(retryLater);
         }
-        if (droppedClasses != null && !droppedClasses.isEmpty()) {
+        if (resolvedClasses != null && !resolvedClasses.isEmpty()) {
             synchronized (STATE_LOCK) {
                 if (inFlightDeferredEntityRegistrations == 0 && inFlightWrapDefaultAttributes == 0
                         && !DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty()) {
-                    for (int i = 0; i < droppedClasses.size(); i++) {
-                        Class<?> dropped = droppedClasses.get(i);
-                        if (dropped != null && !hasPendingDeferredForClassLocked(dropped)) {
-                            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(dropped);
+                    for (int i = 0; i < resolvedClasses.size(); i++) {
+                        Class<?> resolved = resolvedClasses.get(i);
+                        if (resolved != null && !hasPendingDeferredForClassLocked(resolved)) {
+                            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(resolved);
                         }
                     }
                 }
@@ -4502,37 +4508,27 @@ public final class ProxyEntityFactory {
     }
 
     private static void markDefaultAttributesWrappedLocked(Class<?> callerClass, String callerInternal) {
-        if (callerClass != null) {
-            WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.put(callerClass, Boolean.TRUE);
-        }
-        if (callerInternal == null) {
-            PATCHED_AWAITING_CLINIT.clear();
-            PATCHED_DIRECT_NAMES_AWAITING_CLINIT.clear();
+        if (callerClass == null) {
             return;
         }
-        PATCHED_DIRECT_NAMES_AWAITING_CLINIT.remove(callerInternal);
-        if (callerClass != null) {
-            Object key = loaderKey(callerClass.getClassLoader());
-            Set<String> own = PATCHED_AWAITING_CLINIT.get(key);
-            if (own != null && own.remove(callerInternal)) {
-                if (own.isEmpty()) {
-                    PATCHED_AWAITING_CLINIT.remove(key);
-                }
-                return;
+        WRAPPED_DEFAULT_ATTRIBUTES_CLASSES.put(callerClass, Boolean.TRUE);
+        String internal = callerInternal != null ? callerInternal : callerClass.getName().replace('.', '/');
+        Object key = loaderKey(callerClass.getClassLoader());
+        Set<String> own = PATCHED_AWAITING_CLINIT.get(key);
+        if (own != null && own.remove(internal)) {
+            if (own.isEmpty()) {
+                PATCHED_AWAITING_CLINIT.remove(key);
             }
+            return;
         }
-        Iterator<Map.Entry<Object, Set<String>>> it = PATCHED_AWAITING_CLINIT.entrySet().iterator();
-        while (it.hasNext()) {
-            Set<String> names = it.next().getValue();
-            names.remove(callerInternal);
-            if (names.isEmpty()) {
-                it.remove();
-            }
-        }
+        PATCHED_DIRECT_NAMES_AWAITING_CLINIT.remove(internal);
     }
 
     private static List<DeferredEntityAttributes> drainDeferredMatchingLocked(
             Class<?> callerClass, String callerInternal, boolean includeAwaitingExplicit) {
+        if (callerClass == null) {
+            return null;
+        }
         List<DeferredEntityAttributes> out = null;
         Iterator<Map.Entry<Object, DeferredEntityAttributes>> it =
                 PENDING_DEFERRED_ATTRIBUTES.entrySet().iterator();
@@ -4541,8 +4537,7 @@ public final class ProxyEntityFactory {
             if (!includeAwaitingExplicit && item.awaitingExplicitFlush) {
                 continue;
             }
-            if (callerClass != null && item.suppliersField != null
-                    && item.suppliersField.getDeclaringClass() != callerClass) {
+            if (item.suppliersField == null || item.suppliersField.getDeclaringClass() != callerClass) {
                 continue;
             }
             if (callerInternal != null && !callerInternal.equals(item.defaultAttrsInternal)) {
@@ -4579,6 +4574,34 @@ public final class ProxyEntityFactory {
         hasPendingDeferredAttributes = false;
     }
 
+    private static final String NON_CLINIT_CALLER = "";
+
+    private static Class<?> resolveClinitCallerClass() {
+        if (ClinitCallerResolver.hasStackWalker()) {
+            return ClinitCallerResolver.findClinitCallerViaStackWalker();
+        }
+        String callerInternal = findClinitCallerInternalName();
+        if (NON_CLINIT_CALLER.equals(callerInternal)) {
+            return null;
+        }
+        if (callerInternal != null) {
+            return ClinitCallerResolver.findJava8CallerByInternalName(callerInternal);
+        }
+        Class<?> candidate = ClinitCallerResolver.findJava8ImmediateCaller();
+        return isAwaitingDefaultAttributesClinitCandidate(candidate) ? candidate : null;
+    }
+
+    private static boolean isAwaitingDefaultAttributesClinitCandidate(Class<?> cls) {
+        if (cls == null) {
+            return false;
+        }
+        synchronized (STATE_LOCK) {
+            return Boolean.TRUE.equals(DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.get(cls))
+                    || isPatchedAwaitingClinitLocked(cls, true)
+                    || hasPendingDeferredForClassLocked(cls);
+        }
+    }
+
     private static String findClinitCallerInternalName() {
         StackTraceElement[] trace = Thread.currentThread().getStackTrace();
         String self = ProxyEntityFactory.class.getName();
@@ -4591,9 +4614,26 @@ public final class ProxyEntityFactory {
                     || cls.equals(bridge) || cls.startsWith(bridge + "$")) {
                 continue;
             }
-            return "<clinit>".equals(el.getMethodName()) ? cls.replace('.', '/') : null;
+            return "<clinit>".equals(el.getMethodName()) ? cls.replace('.', '/') : NON_CLINIT_CALLER;
         }
         return null;
+    }
+
+    private static boolean isInternalCallerFrame(Class<?> cls) {
+        if (cls == null) {
+            return true;
+        }
+        String name = cls.getName();
+        String self = ProxyEntityFactory.class.getName();
+        String bridge = MarrowBridge.class.getName();
+        return "java.lang.Thread".equals(name)
+                || name.equals(self) || name.startsWith(self + "$")
+                || name.equals(bridge) || name.startsWith(bridge + "$")
+                || name.startsWith("java.lang.StackWalker")
+                || name.startsWith("java.lang.invoke.")
+                || name.startsWith("java.lang.reflect.")
+                || name.startsWith("sun.reflect.")
+                || name.startsWith("jdk.internal.reflect.");
     }
 
     private static final class ClinitCallerResolver {
@@ -4612,23 +4652,12 @@ public final class ProxyEntityFactory {
                 new Function<Stream<?>, Class<?>>() {
                     @Override
                     public Class<?> apply(Stream<?> stream) {
-                        String self = ProxyEntityFactory.class.getName();
-                        String bridge = MarrowBridge.class.getName();
                         Iterator<?> it = stream.iterator();
                         while (it.hasNext()) {
                             Object frame = it.next();
                             try {
                                 Class<?> cls = (Class<?>) FRAME_GET_CLASS.invoke(frame);
-                                if (cls == null) {
-                                    continue;
-                                }
-                                String name = cls.getName();
-                                if (name.equals(self) || name.startsWith(self + "$")
-                                        || name.equals(bridge) || name.startsWith(bridge + "$")
-                                        || name.startsWith("java.lang.StackWalker")
-                                        || name.startsWith("java.lang.invoke.")
-                                        || name.startsWith("java.lang.reflect.")
-                                        || name.startsWith("jdk.internal.reflect.")) {
+                                if (isInternalCallerFrame(cls)) {
                                     continue;
                                 }
                                 Object methodName = FRAME_GET_METHOD.invoke(frame);
@@ -4678,28 +4707,46 @@ public final class ProxyEntityFactory {
 
         private ClinitCallerResolver() {}
 
-        static Class<?> findClinitCaller(String expectedInternal) {
-            if (STACK_WALKER != null) {
-                try {
-                    return (Class<?>) WALK_METHOD.invoke(STACK_WALKER, CLINIT_WALKER_FN);
-                } catch (ReflectiveOperationException | RuntimeException ignored) {
-                    return null;
-                }
-            }
-            if (JAVA8_CTX == null || expectedInternal == null) {
+        static boolean hasStackWalker() {
+            return STACK_WALKER != null;
+        }
+
+        static Class<?> findClinitCallerViaStackWalker() {
+            if (STACK_WALKER == null) {
                 return null;
             }
-            String expectedBinary = expectedInternal.replace('/', '.');
+            try {
+                return (Class<?>) WALK_METHOD.invoke(STACK_WALKER, CLINIT_WALKER_FN);
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                return null;
+            }
+        }
+
+        static Class<?> findJava8ImmediateCaller() {
+            if (JAVA8_CTX == null) {
+                return null;
+            }
             Class<?>[] stack = JAVA8_CTX.stack();
             if (stack == null) {
                 return null;
             }
             for (int i = 0; i < stack.length; i++) {
-                if (stack[i] != null && expectedBinary.equals(stack[i].getName())) {
+                if (!isInternalCallerFrame(stack[i])) {
                     return stack[i];
                 }
             }
             return null;
+        }
+
+        static Class<?> findJava8CallerByInternalName(String expectedInternal) {
+            if (expectedInternal == null) {
+                return null;
+            }
+            Class<?> immediate = findJava8ImmediateCaller();
+            if (immediate == null) {
+                return null;
+            }
+            return expectedInternal.replace('/', '.').equals(immediate.getName()) ? immediate : null;
         }
     }
 
@@ -4766,25 +4813,11 @@ public final class ProxyEntityFactory {
         return false;
     }
 
-    private static void clearDeferredAwaitingWrapLocked(Class<?> callerClass, String callerInternal) {
-        if (DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty()) {
+    private static void clearDeferredAwaitingWrapLocked(Class<?> callerClass) {
+        if (DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.isEmpty() || callerClass == null) {
             return;
         }
-        if (callerClass != null) {
-            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(callerClass);
-            return;
-        }
-        if (callerInternal == null) {
-            DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.clear();
-            return;
-        }
-        Iterator<Class<?>> it = DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.keySet().iterator();
-        while (it.hasNext()) {
-            Class<?> cls = it.next();
-            if (cls == null || callerInternal.equals(cls.getName().replace('.', '/'))) {
-                it.remove();
-            }
-        }
+        DEFERRED_ATTRS_AWAITING_WRAP_CLASSES.remove(callerClass);
     }
 
     private static void maybeApplyPendingDefaultAttributesWrapperLocked() {
