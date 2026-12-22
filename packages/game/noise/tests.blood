@@ -1317,3 +1317,79 @@ test "quantize_climate clamps infinities and maps NaN to zero" {
     let span: ClimateSpan = ClimateSpan.from_f64(0.5f64, std.f64.INFINITY)
     assert span.min == 5000i32 && span.max == 2000000000i32
 }
+
+@overflow(wrap)
+priv fn worley2d_brute_7x7(w: Worley2D, x: f64, z: f64) -> (f64, f64) {
+    let jit: f64 = math.clamp_f64(w.jitter, 0.0f64, 1.0f64)
+    let fx: f64 = std.f64.floor(x)
+    let fz: f64 = std.f64.floor(z)
+    let cx: i64 = fx.to_i64()
+    let cz: i64 = fz.to_i64()
+    let lx: f64 = x - fx
+    let lz: f64 = z - fz
+    let pad: f64 = 0.5f64 - 0.5f64 * jit
+    let min1: f64 = 1.0e9f64
+    let min2: f64 = 1.0e9f64
+    let dz: i64 = -3i64
+    while dz <= 3i64 {
+        let dx: i64 = -3i64
+        while dx <= 3i64 {
+            let h: u64 = worley_cell_hash(w.seed, cx + dx, cz + dz)
+            let ox: f64 = (h & 0xFFFFFFFFu64).to_f64() * WORLEY_UNIT
+            let oz: f64 = (h >> 32u64).to_f64() * WORLEY_UNIT
+            let px: f64 = (dx.to_f64() + pad) + ox * jit
+            let pz: f64 = (dz.to_f64() + pad) + oz * jit
+            let vx: f64 = px - lx
+            let vz: f64 = pz - lz
+            let d2: f64 = vx * vx + vz * vz
+            if d2 < min1 {
+                min2 = min1
+                min1 = d2
+            } else if d2 < min2 {
+                min2 = d2
+            }
+            dx += 1i64
+        }
+        dz += 1i64
+    }
+    let f1: f64 = std.f64.sqrt(min1)
+    let f2: f64 = std.f64.sqrt(min2)
+    (f1, f2 - f1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_worley_sample(w: Worley2D, x: f64, z: f64) -> (f64, f64) {
+    w.sample2(x, z)
+}
+
+test "worley2d_sample2_matches_exact_5x5_neighbors" {
+    // At (10, 10.5) for seed 1471, F2 comes from cell (8, 10) at offset dx = -2.
+    let w_ref: Worley2D = Worley2D.new(1471u64)
+    let (f1, edge): (f64, f64) = zero_alloc_worley_sample(w_ref, 10.0f64, 10.5f64)
+    let f2: f64 = f1 + edge
+    assert std.f64.abs(f1 - 0.42714961777713456f64) < 1.0e-12f64
+    assert std.f64.abs(f2 - 1.0032776948178626f64) < 1.0e-12f64
+    assert std.f64.abs(edge - 0.57612807704072804f64) < 1.0e-12f64
+
+    // Pruned 5x5 search matches unpruned 7x7 search bit-for-bit across jitters and coordinates.
+    let jitters: [f64; 3] = [0.0f64, 0.5f64, 1.0f64]
+    let rng: Xoroshiro128pp = Xoroshiro128pp.from_seed(147100u64)
+    for ji in 0..3u64 {
+        let w: Worley2D = Worley2D.with_jitter(1471u64 + ji, jitters[ji])
+        let i: u64 = 0u64
+        while i < 600u64 {
+            let x: f64 = (rng.next_f64() - 0.5f64) * 200.0f64
+            let z: f64 = (rng.next_f64() - 0.5f64) * 200.0f64
+            let (af1, ae): (f64, f64) = w.sample2(x, z)
+            let (bf1, be): (f64, f64) = worley2d_brute_7x7(w, x, z)
+            assert af1.to_bits() == bf1.to_bits()
+            assert ae.to_bits() == be.to_bits()
+            i += 1u64
+        }
+    }
+
+    // Tiny negative subnormal rounds floor to -1 with lx == 1.0.
+    let (nf1, ne): (f64, f64) = w_ref.sample2(-1.0e-17f64, 0.0f64)
+    let (bnf1, bne): (f64, f64) = worley2d_brute_7x7(w_ref, -1.0e-17f64, 0.0f64)
+    assert nf1.to_bits() == bnf1.to_bits() && ne.to_bits() == bne.to_bits()
+}
