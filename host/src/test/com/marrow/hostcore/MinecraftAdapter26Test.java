@@ -89,6 +89,7 @@ public final class MinecraftAdapter26Test {
             testRealMinecraft26Jar();
             testEndToEndWithStubClasses(tmp);
             testW8HostV3Fixes(tmp);
+            testV9ShadowPassDisconnectAndCreativeTabSync(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -1056,6 +1057,197 @@ public final class MinecraftAdapter26Test {
         System.arraycopy(hasher.digest(), 0, img, 32, Blake3.DIGEST_LEN);
         Files.write(path, img);
         return path;
+    }
+
+    private static void testV9ShadowPassDisconnectAndCreativeTabSync(Path tmp) throws Exception {
+        String[][] cls = {
+            { Mc26PatchPlan.CLS_MINECRAFT, V9Mc26.class.getName().replace('.', '/') },
+            { ShaderShadowPassDriver.ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER, V9Sections26.class.getName().replace('.', '/') },
+            { ShaderShadowPassDriver.ChunkDrawFactory.MC26_CHUNK_SECTION_LAYER_GROUP, V9Group26.class.getName().replace('.', '/') },
+        };
+        String lGrp = "L" + cls[2][1] + ";";
+        String[][] mtds = {
+            { Mc26PatchPlan.CLS_MINECRAFT, "getConnection",
+                "()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
+                "getConn", "()Ljava/lang/Object;" },
+            { ShaderShadowPassDriver.ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC26_RENDER_GROUP,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC26_RENDER_GROUP_DESC,
+                "renderGroup", "(" + lGrp + "Ljava/lang/Object;)V" },
+        };
+        List<Object[]> entries = new ArrayList<Object[]>();
+        for (String[] c : cls) {
+            String k = "C\t" + c[0];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
+        }
+        for (String[] m : mtds) {
+            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
+        }
+        Collections.sort(entries, new java.util.Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) {
+                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = entries.size();
+        int[][] meta = new int[n][6];
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
+            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
+            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
+            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
+            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
+            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
+        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
+        Xxh64.putLe32(mvmap, 12, cls.length);
+        Xxh64.putLe32(mvmap, 16, 0);
+        Xxh64.putLe32(mvmap, 20, mtds.length);
+        Xxh64.putLe32(mvmap, 24, pb.length);
+        for (int i = 0; i < n; i++) {
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            putLe64_26(mvmap, o, ((Long) entries.get(i)[0]).longValue());
+            for (int k = 0; k < 6; k++) { Xxh64.putLe32(mvmap, o + 8 + k * 4, meta[i][k]); }
+            Xxh64.putLe32(mvmap, o + 32, ((Integer) entries.get(i)[4]).intValue());
+        }
+        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+        System.arraycopy(Blake3.hash(mvmap, 0, body), 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v9-rt26"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(mvmap);
+        rt.init(0L);
+        V9ShadowGl26 gl = new V9ShadowGl26();
+        rt.setGbufferGlCallbacksForTest(gl);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        ad.setShadowGlForTest(gl);
+        ad.install();
+        try {
+            V9Mc26 mc = new V9Mc26();
+            V9Sections26 sec = new V9Sections26();
+
+            // Disabled: zero GL calls, lazy driver stays null.
+            MinecraftAdapter26.onTerrainDraw(sec, V9Group26.OPAQUE, "smp");
+            checkEq(0, gl.glCalls, "V9 (26): 0 GL calls when disabled");
+            check(ad.shadowPassDriverForTest() == null, "V9 (26): driver stays null when disabled");
+
+            // Enabled with shadow stage program: executes shadow pass once per frame, zero recursion.
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_SHADOW] = 26;
+            rt.setGbufferShaderPrograms(true, progs, 0, 0, 1024, 0, 0, 0);
+            ad.onFrameBegin(mc);
+            sec.reenter = true;
+            MinecraftAdapter26.onTerrainDraw(sec, V9Group26.OPAQUE, "smp");
+            checkEq(2, sec.groups.size(), "V9 (26): shadow pass rendered OPAQUE + TRANSLUCENT without recursion");
+            check(gl.liveFbos.size() > 0 && gl.liveTex.size() > 0, "V9 (26): managed ShadowTarget allocated");
+            MinecraftAdapter26.onTerrainDraw(sec, V9Group26.TRANSLUCENT, "smp");
+            checkEq(2, sec.groups.size(), "V9 (26): shadow pass runs at most once per frame");
+            ad.onFrameEnd(mc);
+
+            // Disconnect (onSetLevel(mc, null)) clears HF_CAM_POS, world_dir config, and destroys ShadowTarget.
+            rt.renderFrameSync().setCamera(10.5d, 72.0d, -33.25d, 45.0f, -15.0f);
+            rt.flushRenderToHostFrame();
+            b.configs.put("world_dir", "/tmp/world_a");
+            MinecraftAdapter26.onSetLevel(mc, null);
+            OffHeapRegion frame = rt.hostFrame();
+            check(frame.getDouble(HostAbi.HF_CAM_POS) == 0.0d
+                && frame.getDouble(HostAbi.HF_CAM_POS + 8L) == 0.0d
+                && frame.getDouble(HostAbi.HF_CAM_POS + 16L) == 0.0d,
+                "V9 (26): onSetLevel(null) clears HF_CAM_POS to 0,0,0");
+            check("".equals(b.configs.get("world_dir")), "V9 (26): onSetLevel(null) clears world_dir config");
+            checkEq(0, gl.liveFbos.size(), "V9 (26): onSetLevel(null) destroys managed ShadowTarget FBOs");
+            checkEq(0, gl.liveTex.size(), "V9 (26): onSetLevel(null) destroys managed ShadowTarget textures");
+            // Subsequent onFrameBegin flush keeps HF_CAM_POS at 0,0,0.
+            rt.flushRenderToHostFrame();
+            check(frame.getDouble(HostAbi.HF_CAM_POS) == 0.0d
+                && frame.getDouble(HostAbi.HF_CAM_POS + 8L) == 0.0d
+                && frame.getDouble(HostAbi.HF_CAM_POS + 16L) == 0.0d,
+                "V9 (26): HF_CAM_POS remains 0,0,0 after flushRenderToHostFrame");
+
+            // CreativeTabBridge.markConnectionSynced() advances on new connection.
+            mc.conn = new Object();
+            long ep0 = CreativeTabBridge.markConnectionSynced();
+            MinecraftAdapter26.onClientTickHook(mc);
+            long ep1 = CreativeTabBridge.markConnectionSynced();
+            checkEq(ep0 + 2L, ep1, "V9 (26): markConnectionSynced called on new connection");
+            MinecraftAdapter26.onClientTickHook(mc);
+            long ep2 = CreativeTabBridge.markConnectionSynced();
+            checkEq(ep1 + 1L, ep2, "V9 (26): markConnectionSynced not repeated on same connection");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
+    public enum V9Group26 { OPAQUE, TRANSLUCENT }
+
+    public static final class V9Mc26 {
+        public Object conn;
+        public Object getConn() { return conn; }
+    }
+
+    public static final class V9Sections26 {
+        final List<V9Group26> groups = new ArrayList<V9Group26>();
+        boolean reenter;
+        public void renderGroup(V9Group26 g, Object sampler) {
+            groups.add(g);
+            if (reenter) {
+                MinecraftAdapter26.onTerrainDraw(this, g, sampler);
+            }
+        }
+    }
+
+    private static final class V9ShadowGl26 implements ShaderShadowPassDriver.ShadowGl {
+        int nextFbo = 1;
+        int nextTex = 1;
+        int drawFbo;
+        int readFbo;
+        int prog;
+        int glCalls;
+        final HashSet<Integer> liveFbos = new HashSet<Integer>();
+        final HashSet<Integer> liveTex = new HashSet<Integer>();
+        @Override public void bindFramebuffer(int t, int f) { glCalls++; if (t == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) readFbo = f; else if (t == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) drawFbo = f; else { readFbo = f; drawFbo = f; } }
+        @Override public void drawBuffers(int[] b) { glCalls++; }
+        @Override public void useProgram(int p) { glCalls++; prog = p; }
+        @Override public void viewport(int x, int y, int w, int h) { glCalls++; }
+        @Override public void activeTexture(int u) { glCalls++; }
+        @Override public void bindTexture2D(int t) { glCalls++; }
+        @Override public void blitDepth(int s, int d, int sw, int sh, int dw, int dh) { glCalls++; }
+        @Override public int getBoundFramebuffer() { glCalls++; return drawFbo; }
+        @Override public int getBoundReadFramebuffer() { glCalls++; return readFbo; }
+        @Override public int getBoundProgram() { glCalls++; return prog; }
+        @Override public boolean getViewport(int[] o) { glCalls++; o[0] = 0; o[1] = 0; o[2] = 1280; o[3] = 720; return true; }
+        @Override public int genFramebuffer() { glCalls++; int id = nextFbo++; liveFbos.add(Integer.valueOf(id)); return id; }
+        @Override public void deleteFramebuffer(int f) { glCalls++; liveFbos.remove(Integer.valueOf(f)); }
+        @Override public int genTexture() { glCalls++; int id = nextTex++; liveTex.add(Integer.valueOf(id)); return id; }
+        @Override public void deleteTexture(int t) { glCalls++; liveTex.remove(Integer.valueOf(t)); }
+        @Override public void texImage2DNull(int t, int l, int inf, int w, int h, int f, int ty) { glCalls++; }
+        @Override public void texParameteri(int t, int p, int v) { glCalls++; }
+        @Override public void texParameterfv(int t, int p, float[] v) { glCalls++; }
+        @Override public void framebufferTexture2D(int t, int a, int tt, int tex, int l) { glCalls++; }
+        @Override public int checkFramebufferStatus(int t) { glCalls++; return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
+        @Override public void readBuffer(int m) { glCalls++; }
+        @Override public void clearColor(float r, float g, float b, float a) { glCalls++; }
+        @Override public void clearDepth(double d) { glCalls++; }
+        @Override public void clear(int m) { glCalls++; }
+        @Override public boolean isEnabled(int c) { glCalls++; return false; }
+        @Override public void enable(int c) { glCalls++; }
+        @Override public void disable(int c) { glCalls++; }
+        @Override public void depthMask(boolean f) { glCalls++; }
+        @Override public void depthFunc(int f) { glCalls++; }
+        @Override public void colorMask(boolean r, boolean g, boolean b, boolean a) { glCalls++; }
+        @Override public void polygonOffset(float f, float u) { glCalls++; }
+        @Override public void cullFace(int m) { glCalls++; }
+        @Override public int getInteger(int p) { glCalls++; return p == ShaderShadowPassDriver.GL_ACTIVE_TEXTURE ? ShaderShadowPassDriver.GL_TEXTURE0 : (p == ShaderShadowPassDriver.GL_FRAMEBUFFER_BINDING ? drawFbo : (p == ShaderShadowPassDriver.GL_READ_FRAMEBUFFER_BINDING ? readFbo : (p == ShaderShadowPassDriver.GL_CURRENT_PROGRAM ? prog : 0))); }
+        @Override public float getFloat(int p) { glCalls++; return 0.0f; }
+        @Override public boolean getBoolean(int p) { glCalls++; return true; }
+        @Override public void getBooleanv(int p, boolean[] o) { glCalls++; Arrays.fill(o, true); }
     }
 
     private static byte[] buildW8Reg26Mvmap() throws IOException {

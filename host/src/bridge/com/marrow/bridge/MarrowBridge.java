@@ -266,6 +266,15 @@ public final class MarrowBridge {
     public interface GbufferListener {
         default void onGbufferPhase(int stage, boolean enter) {}
         default void onGbufferRenderType(Object renderTypeOrName, boolean enter) {}
+        default void onShadowPass121(
+            Object levelRenderer,
+            Object renderType,
+            double camX,
+            double camY,
+            double camZ,
+            Object modelView,
+            Object projection
+        ) {}
     }
 
     private MarrowBridge() {}
@@ -1395,6 +1404,17 @@ public final class MarrowBridge {
         Object projection,
         int versionTag
     ) {
+        GbufferListener gb = gbufferListener;
+        if (gb != null) {
+            try {
+                gb.onShadowPass121(levelRenderer, renderType, camX, camY, camZ, modelView, projection);
+            } catch (Throwable t) {
+                reportError("onShadowPass121", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
         if ((activeHooksMask & VesselRuntime.HOOK_TERRAIN_DRAW) == 0L) {
             return false;
         }
@@ -1623,7 +1643,7 @@ public final class MarrowBridge {
     }
 
     public static void onWorldPre(Object entityRenderer, float partialTick) {
-        if ((activeHooksMask & (1L << 16)) == 0L) {
+        if ((activeHooksMask & (1L << 16)) == 0L && gbufferListener == null) {
             return;
         }
         Hooks17 h = hooks17;

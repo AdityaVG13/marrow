@@ -225,10 +225,15 @@ public final class HostCoreRuntime {
     private final boolean agentEnabled;
     private final boolean dedicatedServer;
     private final long startNs;
-    private final OffHeapRegion hostFrame;
-    private final DualSpscRing.DualDomainRings rings;
+    private final long eventRingCap;
+    private final long cmdRingCap;
+    private final long diagRingCap;
+    private volatile OffHeapRegion hostFrame;
+    private volatile DualSpscRing.DualDomainRings rings;
     private final Object queryLock = new Object();
-    private OffHeapRegion queryBuf;
+    private volatile OffHeapRegion queryBuf;
+    private volatile boolean offHeapAddressesReady;
+    private volatile boolean offHeapRebindFailed;
     private final HostDiagRing diagRing;
 
     private final WorldEventGate worldEventGate;
@@ -239,9 +244,14 @@ public final class HostCoreRuntime {
     private final RenderFrameSync renderFrameSync;
     private final LazyGbufferGlCallbacks gbufferGl;
     private final ShaderGbufferBridge gbufferBridge;
+    private volatile int gbufferShadowFbo;
     private volatile int gbufferMainColorTex;
     private volatile int gbufferMainDepthTex;
     private volatile int gbufferDepthTex1;
+    private volatile NativeShaderBridge nativeShaderBridge;
+    private long lastNativeShaderSyncFrame = Long.MIN_VALUE;
+    private volatile Runnable shaderDisableListener;
+    private volatile ShadowPass121Hook shadowPass121Hook;
     private final SoundCommandQueue soundQueue;
     private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
     private final VirtualPackV2 virtualPack;
@@ -457,9 +467,16 @@ public final class HostCoreRuntime {
         // Confirm compiled HostAbi matches this runtime's expected schema hash.
         HostAbi.verifySchemaHash(COMPILED_ABI_SCHEMA_HASH);
 
+        this.eventRingCap = eventRingCap;
+        this.cmdRingCap = cmdRingCap;
+        this.diagRingCap = diagRingCap;
         this.hostFrame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
         this.rings = DualSpscRing.DualDomainRings.allocate(backend, eventRingCap, cmdRingCap, diagRingCap);
         this.queryBuf = backend.allocAligned(4096L, HostAbi.ALIGNMENT);
+        this.offHeapAddressesReady =
+            this.hostFrame.address() != 0L
+                && this.queryBuf.address() != 0L
+                && !hasZeroRingAddress(this.rings);
 
         this.worldEventGate = new WorldEventGate();
         this.componentBridge = new ComponentInternBridge();
@@ -647,10 +664,117 @@ public final class HostCoreRuntime {
      *
      * @throws IllegalStateException if the backend is not bound or reports a mismatched ABI/schema.
      */
+    private static boolean hasZeroRingAddress(DualSpscRing.DualDomainRings r) {
+        return r == null
+            || r.clientEvent.address() == 0L
+            || r.serverEvent.address() == 0L
+            || r.clientCmd.address() == 0L
+            || r.serverCmd.address() == 0L
+            || r.diag.address() == 0L;
+    }
+
+    /**
+     * Re-allocates any off-heap regions ({@code queryBuf}, {@code hostFrame},
+     * {@code DualDomainRings}, and any already-allocated {@code chunkIngestRing}) whose native
+     * address resolved to {@code 0} prior to {@link NativeBackend#bind(String)} (for example on
+     * Java 16..21 JNI boots where {@code sun.nio.ch.DirectBuffer} is encapsulated before the native
+     * library loads {@code MarrowNative.directBufferAddress}). Preserves all existing
+     * {@code hostFrame} header bytes and re-binds ring pointers and bridge addresses.
+     */
+    public synchronized void ensureOffHeapAddressesBound() {
+        if (offHeapAddressesReady || offHeapRebindFailed || shutdownDone || !backend.isBound()) {
+            return;
+        }
+        boolean reboundAny = false;
+        boolean allNonZero = true;
+
+        // Probe queryBuf first so mock backends that always return 0L do not churn hostFrame/rings.
+        synchronized (queryLock) {
+            if (queryBuf.address() == 0L) {
+                OffHeapRegion fresh = backend.allocAligned(queryBuf.byteSize(), HostAbi.ALIGNMENT);
+                if (fresh.address() != 0L) {
+                    queryBuf = fresh;
+                    reboundAny = true;
+                } else {
+                    allNonZero = false;
+                }
+            }
+        }
+        if (!allNonZero) {
+            offHeapRebindFailed = true;
+            return;
+        }
+
+        OffHeapRegion curFrame = this.hostFrame;
+        if (curFrame.address() == 0L) {
+            OffHeapRegion freshFrame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
+            if (freshFrame.address() != 0L) {
+                byte[] copy = new byte[(int) HostAbi.HOST_FRAME_BYTES];
+                curFrame.getBytes(0L, copy, 0, copy.length);
+                freshFrame.putBytes(0L, copy, 0, copy.length);
+                this.hostFrame = freshFrame;
+                curFrame = freshFrame;
+                reboundAny = true;
+            } else {
+                allNonZero = false;
+            }
+        }
+
+        DualSpscRing.DualDomainRings curRings = this.rings;
+        if (hasZeroRingAddress(curRings)) {
+            DualSpscRing.DualDomainRings freshRings = DualSpscRing.DualDomainRings.allocate(
+                backend, eventRingCap, cmdRingCap, diagRingCap
+            );
+            if (!hasZeroRingAddress(freshRings)) {
+                this.rings = freshRings;
+                curRings = freshRings;
+                reboundAny = true;
+            } else {
+                allNonZero = false;
+            }
+        }
+
+        synchronized (chunkIngestLock) {
+            OffHeapRegion curChunk = this.chunkIngestRing;
+            if (curChunk != null && curChunk.address() == 0L) {
+                long cap = ChunkIngestBridge.capacity(curChunk);
+                OffHeapRegion freshChunk = ChunkIngestBridge.allocateRing(backend, cap);
+                if (freshChunk.address() != 0L) {
+                    this.chunkIngestRing = freshChunk;
+                    reboundAny = true;
+                } else {
+                    allNonZero = false;
+                }
+            }
+            if (reboundAny) {
+                curFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
+            }
+        }
+
+        if (reboundAny) {
+            curRings.bindToHostFrame(curFrame);
+            if (bridgeInstalled) {
+                publishBridgeAddresses();
+            }
+            diagRing.info(
+                "OFFHEAP_REBOUND",
+                "Re-resolved off-heap addresses after native bind: frame=0x"
+                    + Long.toHexString(curFrame.address())
+                    + " query=0x" + Long.toHexString(queryBuf.address())
+            );
+        }
+        if (allNonZero) {
+            offHeapAddressesReady = true;
+        } else {
+            offHeapRebindFailed = true;
+        }
+    }
+
     public void verifyNativeAbi() {
         if (!backend.isBound()) {
             throw new IllegalStateException("Cannot verify native ABI: backend is not bound");
         }
+        ensureOffHeapAddressesBound();
         int magic = hostFrame.getInt(HostAbi.HF_MAGIC);
         if (magic != HostAbi.FRAME_MAGIC) {
             throw new IllegalStateException("HostFrame magic corrupted: 0x" + Integer.toHexString(magic));
@@ -770,6 +894,7 @@ public final class HostCoreRuntime {
             diagRing.warn("INIT_UNBOUND", "HostCoreRuntime.init called while native backend is unbound");
             return false;
         }
+        ensureOffHeapAddressesBound();
         verifyNativeAbi();
         composeHostFlagsAndCaps();
         rings.bindToHostFrame(hostFrame);
@@ -2619,6 +2744,13 @@ public final class HostCoreRuntime {
         }
         shutdownDone = true;
         disableGbufferBridgeLocked(true, true);
+        if (this.nativeShaderBridge != null) {
+            this.nativeShaderBridge.reset();
+            this.nativeShaderBridge = null;
+        }
+        this.lastNativeShaderSyncFrame = Long.MIN_VALUE;
+        this.shaderDisableListener = null;
+        this.shadowPass121Hook = null;
         startupDeduplicator.endReload();
         if (vesselReloadActive) {
             vesselReloadActive = false;
@@ -2840,6 +2972,12 @@ public final class HostCoreRuntime {
                     diagRing.warn(
                         "CMD_WRONG_DOMAIN",
                         "Client-only sound opcode=" + opcode + " arrived on serverCmd ring"
+                    );
+                    break;
+                case HostAbi.CMD_SYNTH_MOUSE:
+                    diagRing.warn(
+                        "CMD_WRONG_DOMAIN",
+                        "Client-only CMD_SYNTH_MOUSE arrived on serverCmd ring"
                     );
                     break;
                 default:
@@ -3285,6 +3423,9 @@ public final class HostCoreRuntime {
         if (kind == HostAbi.QUERY_CLOT_SECTION && (arg < 0L || arg >= CLOT_MAX_SECTIONS)) {
             return null;
         }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
         synchronized (queryLock) {
             long need = backend.query(kind, arg, 0L, 0L);
             if (need <= 0L || need > MAX_QUERY_BYTES) {
@@ -3315,6 +3456,9 @@ public final class HostCoreRuntime {
 
     /** Wires this runtime's shared addresses, error sink, and hook callbacks into {@code com.marrow.bridge.MarrowBridge}. */
     public synchronized void installIntoBridge() {
+        if (backend.isBound() && !offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
         syncProxyFactories();
         BridgeAdapter adapter = new BridgeAdapter(this);
         this.bridgeAdapter = adapter;
@@ -3399,6 +3543,7 @@ public final class HostCoreRuntime {
         int resolvedShadowRes = shadowRes > 0
             ? Math.min(shadowRes, ShaderGbufferBridge.MAX_SHADOW_RESOLUTION)
             : ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;
+        gbufferShadowFbo = resolvedShadowFbo;
         gbufferMainColorTex = Math.max(0, mainColorTex);
         gbufferMainDepthTex = Math.max(0, mainDepthTex);
         gbufferDepthTex1 = Math.max(0, depthTex1);
@@ -3421,26 +3566,97 @@ public final class HostCoreRuntime {
         syncGbufferBridgeListener(true);
     }
 
+    /** Returns the lazily created {@link NativeShaderBridge}, or {@code null} after {@link #shutdown()}. */
+    public NativeShaderBridge nativeShaderBridge() {
+        if (shutdownDone) {
+            return null;
+        }
+        NativeShaderBridge existing = this.nativeShaderBridge;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (shutdownDone) {
+                return null;
+            }
+            if (this.nativeShaderBridge == null) {
+                this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
+            }
+            return this.nativeShaderBridge;
+        }
+    }
+
+    private boolean canSyncNativeShaderState() {
+        return initialized
+            && !dedicatedServer
+            && backend.isBound()
+            && (lastInitGlLoaderAddr != 0L
+                || (mcVersion == HostAbi.MC_1_7_10 && this.lastClientInstance != null));
+    }
+
     /**
      * Begins a shader-wrapped frame on {@link ShaderGbufferBridge} using {@code frameAddr} to sync
-     * fallback framebuffer dimensions when matching {@link #hostFrame()}. Fast no-op when disabled.
+     * fallback framebuffer dimensions when matching {@link #hostFrame()}. When the client OpenGL
+     * runtime is live ({@code gl_loader != 0}, or {@code 1.7.10} with a client instance attached),
+     * polls {@link NativeShaderBridge#syncShaderState(HostCoreRuntime)} once per frame and pushes
+     * the deduplicated 992-byte {@code MSFU} uniform packet whenever shaders are enabled.
      */
     public void onShaderFrameBegin(long frameAddr) {
+        if (shutdownDone) {
+            return;
+        }
+        NativeShaderBridge nsb = null;
+        boolean syncThisCall = false;
+        if (!gbufferBridge.isInFrame() && canSyncNativeShaderState()) {
+            long curFrame = this.frameCount;
+            if (curFrame == 0L || curFrame != lastNativeShaderSyncFrame) {
+                synchronized (this) {
+                    if (!shutdownDone && !gbufferBridge.isInFrame() && canSyncNativeShaderState()) {
+                        long lockedFrame = this.frameCount;
+                        if (lockedFrame == 0L || lockedFrame != lastNativeShaderSyncFrame) {
+                            lastNativeShaderSyncFrame = lockedFrame;
+                            if (this.nativeShaderBridge == null) {
+                                this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
+                            }
+                            nsb = this.nativeShaderBridge;
+                            nsb.syncShaderState(this);
+                            syncThisCall = true;
+                        }
+                    }
+                }
+            }
+        }
         if (shutdownDone || !gbufferBridge.isEnabled()) {
             return;
         }
+        float dtSec = 0.0f;
         if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
             int w = hostFrame.getInt(HostAbi.HF_FB_WIDTH);
             int h = hostFrame.getInt(HostAbi.HF_FB_HEIGHT);
             if (w > 0 && h > 0) {
                 gbufferBridge.setViewportSize(w, h);
             }
+            float rawDt = hostFrame.getFloat(HostAbi.HF_DT_SEC);
+            if (Float.isFinite(rawDt) && rawDt > 0.0f) {
+                dtSec = rawDt;
+            }
         }
         Object mc = this.lastClientInstance;
         if (!gbufferGl.isBoundFor(mc)) {
             gbufferGl.ensureBound(mc);
         }
-        gbufferBridge.beginFrame();
+        if (dtSec > 0.0f) {
+            gbufferBridge.beginFrame(dtSec);
+        } else {
+            gbufferBridge.beginFrame();
+        }
+        if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
+            synchronized (this) {
+                if (!shutdownDone && this.nativeShaderBridge == nsb && gbufferBridge.isEnabled()) {
+                    nsb.pushUniforms(this);
+                }
+            }
+        }
     }
 
     /** Ends the active shader-wrapped frame on {@link ShaderGbufferBridge}. Fast no-op when disabled. */
@@ -3466,6 +3682,30 @@ public final class HostCoreRuntime {
         }
     }
 
+    interface ShadowPass121Hook {
+        void onBeforeTerrainDraw(
+            Object levelRenderer,
+            Object renderType,
+            double camX,
+            double camY,
+            double camZ,
+            Object modelView,
+            Object projection
+        );
+    }
+
+    int gbufferShadowFbo() {
+        return gbufferShadowFbo;
+    }
+
+    void setShaderDisableListener(Runnable listener) {
+        this.shaderDisableListener = listener;
+    }
+
+    void setShadowPass121Hook(ShadowPass121Hook hook) {
+        this.shadowPass121Hook = hook;
+    }
+
     void setGbufferGlCallbacksForTest(ShaderGbufferBridge.GlCallbacks callbacks) {
         gbufferGl.setDelegateForTest(callbacks);
     }
@@ -3476,6 +3716,7 @@ public final class HostCoreRuntime {
         gbufferBridge.releaseGlResources();
         gbufferBridge.setDepthtex1Texture(0);
         gbufferBridge.configureFramebuffers(0, 0, 0, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        gbufferShadowFbo = 0;
         gbufferMainColorTex = 0;
         gbufferMainDepthTex = 0;
         gbufferDepthTex1 = 0;
@@ -3488,6 +3729,17 @@ public final class HostCoreRuntime {
             hostFrame.putInt(HostAbi.HF_DEPTHTEX1, 0);
         }
         syncGbufferBridgeListener(false);
+        Runnable disableListener = this.shaderDisableListener;
+        if (disableListener != null) {
+            try {
+                disableListener.run();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("SHADER_DISABLE_LISTENER_FAIL", "Shader disable listener threw: " + t);
+            }
+        }
     }
 
     private void syncGbufferBridgeListener(boolean enabled) {
@@ -3527,7 +3779,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_PORT_MIRROR_SYNC;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SYNTH_MOUSE;
     }
 
     /** Encodes one 8-byte {@code CmdHeader} followed by its raw payload bytes for {@link DualSpscRing}. */
@@ -4010,6 +4262,52 @@ public final class HostCoreRuntime {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             return d != null && d.getViewport(out4);
         }
+
+        @Override
+        public int getUniformLocation(int program, String name) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getUniformLocation(program, name) : -1;
+        }
+
+        @Override
+        public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniformMatrix4fv(location, count, transpose, matrices);
+            }
+        }
+
+        @Override
+        public void uniform1i(int location, int value) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniform1i(location, value);
+            }
+        }
+
+        @Override
+        public void uniform1f(int location, float value) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniform1f(location, value);
+            }
+        }
+
+        @Override
+        public void uniform3f(int location, float x, float y, float z) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniform3f(location, x, y, z);
+            }
+        }
+
+        @Override
+        public void uniform4f(int location, float x, float y, float z, float w) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniform4f(location, x, y, z, w);
+            }
+        }
     }
 
     private static int classifyGbufferRenderType(Object renderTypeOrName, boolean shadowPass) {
@@ -4086,6 +4384,22 @@ public final class HostCoreRuntime {
                 rt.gbufferBridge.beginStage(stage);
             } else {
                 rt.gbufferBridge.endStage();
+            }
+        }
+
+        @Override
+        public void onShadowPass121(
+            Object levelRenderer,
+            Object renderType,
+            double camX,
+            double camY,
+            double camZ,
+            Object modelView,
+            Object projection
+        ) {
+            ShadowPass121Hook hook = rt.shadowPass121Hook;
+            if (hook != null) {
+                hook.onBeforeTerrainDraw(levelRenderer, renderType, camX, camY, camZ, modelView, projection);
             }
         }
 

@@ -95,6 +95,7 @@ public final class MinecraftAdapter21Test {
         testAdapterRuntimeIntegration();
         testGbufferBridgeAndRuntimeWiring();
         testW8HostV3Fixes();
+        testV9ShadowPassAndCreativeTabSync();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -599,6 +600,272 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.resetErrorsForTest();
             deleteRecursive(tmp);
         }
+    }
+
+    private static void testV9ShadowPassAndCreativeTabSync() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-v9-shadow21-");
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
+        MarrowBridge.GbufferListener prevGb = MarrowBridge.gbufferListener;
+        long prevMask = MarrowBridge.activeHooksMask;
+        ClassLoader cl = MinecraftAdapter21Test.class.getClassLoader();
+        try {
+            // 1. 1.21.1 shadow pass wiring via MarrowBridge.onTerrainDraw + 0 leaked GL handles.
+            List<RawEntry> e21 = new ArrayList<RawEntry>();
+            e21.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V9Mc21.class)));
+            e21.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getConnection",
+                "()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
+                "getConn", "()Ljava/lang/Object;"));
+            e21.add(rawClass(ShaderShadowPassDriver.ChunkDrawFactory.MC21_LEVEL_RENDERER, iname(V9Lr21.class)));
+            e21.add(rawClass(ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE, iname(V9Rt21.class)));
+            String rtDesc21 = "()" + ldesc(V9Rt21.class);
+            e21.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC21_LEVEL_RENDERER,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_SECTION_LAYER,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_SECTION_LAYER_DESC,
+                "renderLayer",
+                "(" + ldesc(V9Rt21.class) + "DDDLjava/lang/Object;Ljava/lang/Object;)V"));
+            e21.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE, "solid",
+                "()L" + ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE + ";", "solid", rtDesc21));
+            e21.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE, "cutoutMipped",
+                "()L" + ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE + ";", "cutoutMipped", rtDesc21));
+            e21.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE, "cutout",
+                "()L" + ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE + ";", "cutout", rtDesc21));
+            e21.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE, "translucent",
+                "()L" + ShaderShadowPassDriver.ChunkDrawFactory.MC21_RENDER_TYPE + ";", "translucent", rtDesc21));
+
+            MockBackend b21 = new MockBackend();
+            b21.hooksMask = 0L;
+            HostCoreRuntime rt21 = new HostCoreRuntime(b21, tmp.resolve("rt21"), HostAbi.MC_1_21_1, true, false, false);
+            rt21.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e21));
+            rt21.init(0L);
+            V9ShadowGl gl21 = new V9ShadowGl();
+            rt21.setGbufferGlCallbacksForTest(gl21);
+            MinecraftAdapter21 ad21 = new MinecraftAdapter21(rt21);
+            ad21.setShadowGlForTest(gl21);
+            ad21.install();
+            try {
+                V9Lr21 lr = new V9Lr21();
+                // Disabled: zero GL calls, lazy driver stays null.
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, "mv", "pr", HostAbi.MC_1_21_1);
+                checkEq(0, gl21.glCalls, "V9 (21): 0 GL calls when shaders disabled");
+                check(ad21.shadowPassDriverForTest() == null, "V9 (21): driver stays null when disabled");
+
+                // Enabled without shadow program: zero shadow pass.
+                int[] terrainOnly = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                terrainOnly[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                rt21.setGbufferShaderPrograms(true, terrainOnly, 0, 0, 1024, 0, 0, 0);
+                ad21.onFrameBegin(null);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, "mv", "pr", HostAbi.MC_1_21_1);
+                checkEq(0, lr.calls.size(), "V9 (21): no shadow draw without shadow stage program");
+                check(ad21.shadowPassDriverForTest() == null, "V9 (21): driver stays null without shadow program");
+                ad21.onFrameEnd(null);
+
+                // Enabled with STAGE_SHADOW (managed target, shadowFbo == 0), activeHooksMask == 0.
+                int[] withShadow = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                withShadow[ShaderGbufferBridge.STAGE_SHADOW] = 77;
+                withShadow[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                rt21.setGbufferShaderPrograms(true, withShadow, 0, 0, 1024, 0, 0, 0);
+                ad21.onFrameBegin(null);
+                lr.reenter = true;
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 4.0, 64.0, -2.0, "mv", "pr", HostAbi.MC_1_21_1);
+                checkEq(4, lr.calls.size(), "V9 (21): shadow pass ran all 4 layers without recursion");
+                check(gl21.liveFbos.size() > 0 && gl21.liveTex.size() > 0, "V9 (21): managed ShadowTarget allocated");
+                // Second layer on same frame does not re-run shadow pass.
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.translucent(), 4.0, 64.0, -2.0, "mv", "pr", HostAbi.MC_1_21_1);
+                checkEq(4, lr.calls.size(), "V9 (21): shadow pass runs at most once per frame");
+                ad21.onFrameEnd(null);
+
+                // Shader disable destroys ShadowTarget (0 leaked handles).
+                rt21.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                checkEq(0, gl21.liveFbos.size(), "V9 (21): 0 leaked FBOs after shader disable");
+                checkEq(0, gl21.liveTex.size(), "V9 (21): 0 leaked textures after shader disable");
+
+                // Re-enable -> onWorldUnload destroys ShadowTarget.
+                rt21.setGbufferShaderPrograms(true, withShadow, 0, 0, 1024, 0, 0, 0);
+                ad21.onFrameBegin(null);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, "mv", "pr", HostAbi.MC_1_21_1);
+                check(gl21.liveFbos.size() > 0, "V9 (21): managed target recreated after re-enable");
+                ad21.onFrameEnd(null);
+                ad21.onWorldUnload();
+                checkEq(0, gl21.liveFbos.size(), "V9 (21): 0 leaked FBOs after onWorldUnload");
+                checkEq(0, gl21.liveTex.size(), "V9 (21): 0 leaked textures after onWorldUnload");
+
+                // Switching to external shadowFbo uses external FBO without allocating managed target or deleting it.
+                rt21.setGbufferShaderPrograms(true, withShadow, 0, 888, 2048, 0, 0, 0);
+                ad21.onFrameBegin(null);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, "mv", "pr", HostAbi.MC_1_21_1);
+                checkEq(0, gl21.liveFbos.size(), "V9 (21): external shadowFbo allocates 0 managed FBOs");
+                checkEq(888, ad21.shadowPassDriverForTest().activeShadowFbo(), "V9 (21): activeShadowFbo == 888");
+                ad21.onFrameEnd(null);
+                ad21.onShutdown(null);
+                check(!gl21.deletedFbos.contains(Integer.valueOf(888)), "V9 (21): external shadowFbo never deleted");
+
+                // Re-verify CreativeTabBridge.markConnectionSynced() advances on new connection.
+                MockBackend bConn = new MockBackend();
+                HostCoreRuntime rtConn = new HostCoreRuntime(bConn, tmp.resolve("rt21c"), HostAbi.MC_1_21_1, true, false, false);
+                rtConn.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e21));
+                rtConn.init(0L);
+                MinecraftAdapter21 adConn = new MinecraftAdapter21(rtConn);
+                try {
+                    V9Mc21 mc = new V9Mc21();
+                    mc.conn = new Object();
+                    long ep0 = CreativeTabBridge.markConnectionSynced();
+                    adConn.onTick(mc, HostAbi.MC_1_21_1);
+                    long ep1 = CreativeTabBridge.markConnectionSynced();
+                    checkEq(ep0 + 2L, ep1, "V9 (21): markConnectionSynced called on new connection");
+                    adConn.onTick(mc, HostAbi.MC_1_21_1);
+                    long ep2 = CreativeTabBridge.markConnectionSynced();
+                    checkEq(ep1 + 1L, ep2, "V9 (21): markConnectionSynced not repeated on same connection");
+                } finally {
+                    rtConn.shutdown();
+                }
+            } finally {
+                ad21.uninstall();
+                rt21.shutdown();
+            }
+
+            // 2. 1.7.10 shadow pass wiring via MarrowBridge.onWorldPre + 0 leaked GL handles.
+            List<RawEntry> e17 = new ArrayList<RawEntry>();
+            e17.add(rawClass("net/minecraft/client/Minecraft", iname(V9Mc17.class)));
+            e17.add(rawField("net/minecraft/client/Minecraft", "renderGlobal", "rg", ldesc(V9Rg17.class)));
+            e17.add(rawClass(ShaderShadowPassDriver.ChunkDrawFactory.MC17_RENDER_GLOBAL, iname(V9Rg17.class)));
+            e17.add(rawMethod(ShaderShadowPassDriver.ChunkDrawFactory.MC17_RENDER_GLOBAL,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS,
+                ShaderShadowPassDriver.ChunkDrawFactory.MC17_RENDER_ALL_RENDER_LISTS_DESC,
+                "renderLists", "(ID)V"));
+
+            MockBackend b17 = new MockBackend();
+            b17.hooksMask = 0L;
+            HostCoreRuntime rt17 = new HostCoreRuntime(b17, tmp.resolve("rt17"), HostAbi.MC_1_7_10, true, false, false);
+            rt17.loadMappings(buildMvmap(HostAbi.MC_1_7_10, e17));
+            rt17.init(0L);
+            V9ShadowGl gl17 = new V9ShadowGl();
+            rt17.setGbufferGlCallbacksForTest(gl17);
+            MinecraftAdapter17 ad17 = new MinecraftAdapter17(rt17);
+            ad17.setShadowGlForTest(gl17);
+            ad17.bindClassLoader(cl);
+            ad17.install();
+            try {
+                V9Mc17 mc17 = new V9Mc17();
+                ad17.onFrameBegin(null);
+                // Set mc via package/field-free onFrameBegin? Use reflection only on private mc field so lastClientInstance stays null.
+                Field fMc = MinecraftAdapter17.class.getDeclaredField("mc");
+                fMc.setAccessible(true);
+                fMc.set(ad17, mc17);
+                ad17.onFrameEnd(null);
+
+                int[] progs17 = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs17[ShaderGbufferBridge.STAGE_SHADOW] = 17;
+                rt17.setGbufferShaderPrograms(true, progs17, 0, 0, 1024, 0, 0, 0);
+                ad17.onFrameBegin(null);
+                MarrowBridge.onWorldPre(new Object(), 0.5f);
+                checkEq(2, mc17.rg.passes.size(), "V9 (17): shadow pass rendered opaque + water pass");
+                check(gl17.liveFbos.size() > 0 && gl17.liveTex.size() > 0, "V9 (17): managed ShadowTarget allocated");
+                ad17.onFrameEnd(null);
+                ad17.onShutdown(null);
+                checkEq(0, gl17.liveFbos.size(), "V9 (17): 0 leaked FBOs after onShutdown");
+                checkEq(0, gl17.liveTex.size(), "V9 (17): 0 leaked textures after onShutdown");
+            } finally {
+                ad17.uninstall();
+                rt17.shutdown();
+            }
+        } finally {
+            MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.hooks17 = prevHooks17;
+            MarrowBridge.setGbufferListener(prevGb);
+            MarrowBridge.activeHooksMask = prevMask;
+            MarrowBridge.resetErrorsForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V9Mc21 {
+        public Object conn;
+        public Object getConn() { return conn; }
+    }
+
+    public static final class V9Rt21 {
+        private static final V9Rt21 SOLID = new V9Rt21("solid");
+        private static final V9Rt21 CUTOUT_MIPPED = new V9Rt21("cutoutMipped");
+        private static final V9Rt21 CUTOUT = new V9Rt21("cutout");
+        private static final V9Rt21 TRANSLUCENT = new V9Rt21("translucent");
+        final String name;
+        private V9Rt21(String name) { this.name = name; }
+        public static V9Rt21 solid() { return SOLID; }
+        public static V9Rt21 cutoutMipped() { return CUTOUT_MIPPED; }
+        public static V9Rt21 cutout() { return CUTOUT; }
+        public static V9Rt21 translucent() { return TRANSLUCENT; }
+        @Override public String toString() { return name; }
+    }
+
+    public static final class V9Lr21 {
+        final List<String> calls = new ArrayList<String>();
+        boolean reenter;
+        public void renderLayer(V9Rt21 rt, double x, double y, double z, Object mv, Object pr) {
+            calls.add(rt.name);
+            if (reenter) {
+                MarrowBridge.onTerrainDraw(this, rt, x, y, z, mv, pr, HostAbi.MC_1_21_1);
+            }
+        }
+    }
+
+    public static final class V9Rg17 {
+        final List<Integer> passes = new ArrayList<Integer>();
+        public void renderLists(int pass, double pt) {
+            passes.add(Integer.valueOf(pass));
+        }
+    }
+
+    public static final class V9Mc17 {
+        public final V9Rg17 rg = new V9Rg17();
+    }
+
+    private static final class V9ShadowGl implements ShaderShadowPassDriver.ShadowGl {
+        int nextFbo = 1;
+        int nextTex = 1;
+        int drawFbo;
+        int readFbo;
+        int prog;
+        int glCalls;
+        final java.util.Set<Integer> liveFbos = new java.util.HashSet<Integer>();
+        final java.util.Set<Integer> liveTex = new java.util.HashSet<Integer>();
+        final java.util.Set<Integer> deletedFbos = new java.util.HashSet<Integer>();
+        @Override public void bindFramebuffer(int t, int f) { glCalls++; if (t == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) readFbo = f; else if (t == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) drawFbo = f; else { readFbo = f; drawFbo = f; } }
+        @Override public void drawBuffers(int[] b) { glCalls++; }
+        @Override public void useProgram(int p) { glCalls++; prog = p; }
+        @Override public void viewport(int x, int y, int w, int h) { glCalls++; }
+        @Override public void activeTexture(int u) { glCalls++; }
+        @Override public void bindTexture2D(int t) { glCalls++; }
+        @Override public void blitDepth(int s, int d, int sw, int sh, int dw, int dh) { glCalls++; }
+        @Override public int getBoundFramebuffer() { glCalls++; return drawFbo; }
+        @Override public int getBoundReadFramebuffer() { glCalls++; return readFbo; }
+        @Override public int getBoundProgram() { glCalls++; return prog; }
+        @Override public boolean getViewport(int[] o) { glCalls++; o[0] = 0; o[1] = 0; o[2] = 1280; o[3] = 720; return true; }
+        @Override public int genFramebuffer() { glCalls++; int id = nextFbo++; liveFbos.add(Integer.valueOf(id)); return id; }
+        @Override public void deleteFramebuffer(int f) { glCalls++; liveFbos.remove(Integer.valueOf(f)); deletedFbos.add(Integer.valueOf(f)); }
+        @Override public int genTexture() { glCalls++; int id = nextTex++; liveTex.add(Integer.valueOf(id)); return id; }
+        @Override public void deleteTexture(int t) { glCalls++; liveTex.remove(Integer.valueOf(t)); }
+        @Override public void texImage2DNull(int t, int l, int inf, int w, int h, int f, int ty) { glCalls++; }
+        @Override public void texParameteri(int t, int p, int v) { glCalls++; }
+        @Override public void texParameterfv(int t, int p, float[] v) { glCalls++; }
+        @Override public void framebufferTexture2D(int t, int a, int tt, int tex, int l) { glCalls++; }
+        @Override public int checkFramebufferStatus(int t) { glCalls++; return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
+        @Override public void readBuffer(int m) { glCalls++; }
+        @Override public void clearColor(float r, float g, float b, float a) { glCalls++; }
+        @Override public void clearDepth(double d) { glCalls++; }
+        @Override public void clear(int m) { glCalls++; }
+        @Override public boolean isEnabled(int c) { glCalls++; return false; }
+        @Override public void enable(int c) { glCalls++; }
+        @Override public void disable(int c) { glCalls++; }
+        @Override public void depthMask(boolean f) { glCalls++; }
+        @Override public void depthFunc(int f) { glCalls++; }
+        @Override public void colorMask(boolean r, boolean g, boolean b, boolean a) { glCalls++; }
+        @Override public void polygonOffset(float f, float u) { glCalls++; }
+        @Override public void cullFace(int m) { glCalls++; }
+        @Override public int getInteger(int p) { glCalls++; return p == ShaderShadowPassDriver.GL_ACTIVE_TEXTURE ? ShaderShadowPassDriver.GL_TEXTURE0 : (p == ShaderShadowPassDriver.GL_FRAMEBUFFER_BINDING ? drawFbo : (p == ShaderShadowPassDriver.GL_READ_FRAMEBUFFER_BINDING ? readFbo : (p == ShaderShadowPassDriver.GL_CURRENT_PROGRAM ? prog : 0))); }
+        @Override public float getFloat(int p) { glCalls++; return 0.0f; }
+        @Override public boolean getBoolean(int p) { glCalls++; return true; }
+        @Override public void getBooleanv(int p, boolean[] o) { glCalls++; Arrays.fill(o, true); }
     }
 
     private static void putLe64(byte[] b, int off, long v) { Xxh64.putLe32(b, off, (int) v); Xxh64.putLe32(b, off + 4, (int) (v >>> 32)); }
@@ -1582,7 +1849,16 @@ public final class MinecraftAdapter21Test {
                 };
                 MarrowBridge.onWorldPost(mc.f, mv, proj, HostAbi.MC_1_21_1);
                 checkEq(2.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV + 12L * 4L), "HF_GBUFFER_MV tx == 2");
-                checkEq(-2.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV_INV + 12L * 4L), "HF_GBUFFER_MV_INV tx == -2");
+                checkEq(0.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV_INV + 12L * 4L), "HF_GBUFFER_MV_INV skipped when shaders off");
+                int[] invProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                invProgs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 1;
+                rt.setGbufferShaderPrograms(true, invProgs, 0, 0, 1024, 0, 0, 0);
+                try {
+                    MarrowBridge.onWorldPost(mc.f, mv, proj, HostAbi.MC_1_21_1);
+                } finally {
+                    rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                }
+                checkEq(-2.0f, hf.getFloat(HostAbi.HF_GBUFFER_MV_INV + 12L * 4L), "HF_GBUFFER_MV_INV tx == -2 when shaders on");
                 checkEq(100.0d, mc.j.cam.setX, "OUT_CAMERA_OVERRIDE setPosition.x");
                 checkEq(80.0d, mc.j.cam.setY, "OUT_CAMERA_OVERRIDE setPosition.y");
                 checkEq(-50.0d, mc.j.cam.setZ, "OUT_CAMERA_OVERRIDE setPosition.z");

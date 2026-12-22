@@ -416,6 +416,25 @@ public final class MinecraftAdapter17 implements
     private boolean inRegisterContentBatch;
     private boolean creativeTabsDirty;
     private volatile Object creativeTabsSyncedWorld;
+    private final Object shadowLock = new Object();
+    private volatile ShaderShadowPassDriver shadowDriver;
+    private ShaderShadowPassDriver.ShadowGl shadowGl;
+    private boolean shadowGlProbed;
+    private ClassLoader shadowGlLoader;
+    private boolean shadowGlTestOverride;
+    private ShaderShadowPassDriver.Mc17ChunkDrawer shadowDrawer;
+    private boolean shadowDrawerProbed;
+    private ClassLoader shadowDrawerLoader;
+    private volatile boolean shadowDestroyPending;
+    private volatile boolean inShadowPass;
+    private boolean shadowPassRanThisFrame;
+    private long lastShadowPassFrame = Long.MIN_VALUE;
+    private final Runnable shadowDisableCallback = new Runnable() {
+        @Override
+        public void run() {
+            requestDestroyShadowResources(false);
+        }
+    };
     private volatile boolean portChangeListenerInstalled;
     private volatile Path lastLoadedWorldDir;
     private volatile Path lastPreLoadedWorldDir;
@@ -755,6 +774,7 @@ public final class MinecraftAdapter17 implements
         rt.setBlockDefIdResolver(blockDefIdResolver);
         rt.setServerCommandListener(this);
         rt.setClientCommandListener(this);
+        rt.setShaderDisableListener(shadowDisableCallback);
         rt.installIntoBridge();
         installProxyCallbacks17();
         PortMirrorContainer.Store store = rt.portStore();
@@ -793,6 +813,8 @@ public final class MinecraftAdapter17 implements
         registeredReloadListenerRm = null;
         registeringReloadListener = false;
         creativeTabsSyncedWorld = null;
+        rt.setShaderDisableListener(null);
+        requestDestroyShadowResources(true);
         clientThread = null;
         pendingClientOutFlags.set(0);
         virtualInputActive = false;
@@ -948,6 +970,7 @@ public final class MinecraftAdapter17 implements
                 handleWorldSave(serverRef, dir);
             }
         }
+        requestDestroyShadowResources(true);
         rt.shutdown();
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
         clientThread = null;
@@ -992,6 +1015,10 @@ public final class MinecraftAdapter17 implements
             this.loader = mcInst.getClass().getClassLoader();
             ensureHandles(this.loader);
         }
+        shadowPassRanThisFrame = false;
+        if (shadowDestroyPending) {
+            requestDestroyShadowResources(false);
+        }
         frameSeq++;
         long now = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0.0f : (float) ((now - lastFrameNs) * 1e-9d);
@@ -1009,32 +1036,46 @@ public final class MinecraftAdapter17 implements
             HostAbi.HF_MC_SCREEN_OPEN,
             ((curScr != null && curScr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
+        if (shadowDriver != null && activeMc != null && this.h != null && this.h.mcTheWorld != null
+            && readObjField(this.h.mcTheWorld, activeMc) == null) {
+            requestDestroyShadowResources(false);
+        }
         // HostCoreRuntime.onFrameBegin resets the per-frame wheel latch, flushes input/render,
         // dispatches HOOK_FRAME_BEGIN, syncs client outputs, and drains client commands
         // without calling backend.pollControl.
-        ShaderGbufferBridge gb = rt.gbufferBridge();
-        if (gb != null && gb.isEnabled()) {
-            gb.beginFrame(dt);
-        }
         int out = rt.onFrameBegin(mcInst);
-        applyOut(out);
+        OffHeapRegion frame = rt.hostFrame();
+        rt.onShaderFrameBegin(frame != null ? frame.address() : 0L);
+        try {
+            applyOut(out);
+        } catch (Throwable t) {
+            rt.onShaderFrameEnd();
+            throw t;
+        }
     }
 
     @Override
     public void onFrameEnd(Object mcInst) {
         this.clientThread = Thread.currentThread();
-        int out = rt.onFrameEnd(mcInst);
-        ShaderGbufferBridge gb = rt.gbufferBridge();
-        if (gb != null && gb.isEnabled() && gb.isInFrame()) {
-            gb.endFrame();
+        int out;
+        try {
+            out = rt.onFrameEnd(mcInst);
+        } finally {
+            rt.onShaderFrameEnd();
         }
         applyOut(out);
+    }
+
+    /** Releases any managed shadow framebuffer target on world unload. */
+    public void onWorldUnload() {
+        requestDestroyShadowResources(false);
     }
 
     @Override
     public void onWorldPre(Object entityRenderer, float partialTick) {
         this.clientThread = Thread.currentThread();
         if (!rt.isInitialized()) {
+            maybeRunShadowPass(partialTick);
             return;
         }
         rt.renderFrameSync().setPartialTick(partialTick);
@@ -1044,7 +1085,197 @@ public final class MinecraftAdapter17 implements
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
         rt.flushRenderToHostFrame();
+        maybeRunShadowPass(partialTick);
         applyOut(rt.dispatchIfActive(HostAbi.HOOK_WORLD_GBUFFER));
+    }
+
+    void setShadowGlForTest(ShaderShadowPassDriver.ShadowGl gl) {
+        synchronized (shadowLock) {
+            this.shadowGl = gl;
+            this.shadowGlTestOverride = (gl != null);
+            this.shadowGlProbed = (gl != null);
+            this.shadowGlLoader = null;
+        }
+    }
+
+    ShaderShadowPassDriver shadowPassDriverForTest() {
+        return this.shadowDriver;
+    }
+
+    private boolean hasManagedShadowTarget() {
+        ShaderShadowPassDriver d = this.shadowDriver;
+        return d != null && d.target().isValid();
+    }
+
+    private void maybeRunShadowPass(float partialTick) {
+        if (inShadowPass) {
+            return;
+        }
+        ShaderGbufferBridge gb = rt.shaderGbufferBridge();
+        if (gb == null || !gb.isEnabled() || !ShaderShadowPassDriver.hasShadowProgram(gb)) {
+            if (shadowDestroyPending || hasManagedShadowTarget()) {
+                requestDestroyShadowResources(false);
+            }
+            return;
+        }
+        if (shadowDestroyPending) {
+            requestDestroyShadowResources(false);
+        }
+        long curFrame = rt.frameCount();
+        if (shadowPassRanThisFrame && (curFrame == 0L || lastShadowPassFrame == curFrame)) {
+            return;
+        }
+        Object activeMc = this.mc;
+        SymHandles sh = this.h;
+        Object rg = (activeMc != null && sh != null && sh.mcRenderGlobal != null)
+            ? readObjField(sh.mcRenderGlobal, activeMc) : null;
+        if (rg == null) {
+            return;
+        }
+        ClassLoader cl = this.loader != null ? this.loader : rg.getClass().getClassLoader();
+        ShaderShadowPassDriver.ShadowGl gl = resolveShadowGl(cl);
+        if (gl == null) {
+            return;
+        }
+        ShaderShadowPassDriver.Mc17ChunkDrawer drawer = resolveShadowDrawer(cl);
+        if (drawer == null) {
+            return;
+        }
+        ShaderShadowPassDriver driver = ensureShadowTarget(gb, gl);
+        if (driver == null) {
+            return;
+        }
+        shadowPassRanThisFrame = true;
+        lastShadowPassFrame = curFrame;
+        inShadowPass = true;
+        try {
+            drawer.execute(driver, gb, gl, rg, (double) partialTick, null);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportInvokeErrorOnce("ShaderShadowPassDriver.execute", t);
+        } finally {
+            inShadowPass = false;
+        }
+    }
+
+    private ShaderShadowPassDriver.ShadowGl resolveShadowGl(ClassLoader cl) {
+        synchronized (shadowLock) {
+            if (shadowGlTestOverride) {
+                return shadowGl;
+            }
+            if (shadowGlProbed && shadowGlLoader == cl) {
+                return shadowGl;
+            }
+            shadowGlLoader = cl;
+            shadowGlProbed = true;
+            shadowGl = ShaderShadowPassDriver.Lwjgl2ShadowGl.bind(cl, diag);
+            return shadowGl;
+        }
+    }
+
+    private ShaderShadowPassDriver.Mc17ChunkDrawer resolveShadowDrawer(ClassLoader cl) {
+        synchronized (shadowLock) {
+            if (shadowDrawerProbed && shadowDrawerLoader == cl) {
+                return shadowDrawer;
+            }
+            SymbolTable st = rt.symbolTable();
+            if (st == null || cl == null) {
+                return null;
+            }
+            shadowDrawerLoader = cl;
+            shadowDrawerProbed = true;
+            shadowDrawer = ShaderShadowPassDriver.ChunkDrawFactory.bind17(st, cl, diag);
+            return shadowDrawer;
+        }
+    }
+
+    private ShaderShadowPassDriver ensureShadowTarget(
+        ShaderGbufferBridge gb,
+        ShaderShadowPassDriver.ShadowGl gl
+    ) {
+        synchronized (shadowLock) {
+            ShaderShadowPassDriver driver = this.shadowDriver;
+            if (driver == null) {
+                driver = new ShaderShadowPassDriver(diag);
+                this.shadowDriver = driver;
+            }
+            int res = gb.getShadowResolution();
+            if (res <= 0) {
+                res = ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;
+            }
+            int extFbo = rt.gbufferShadowFbo();
+            if (extFbo <= 0) {
+                OffHeapRegion frame = rt.hostFrame();
+                if (frame != null && frame.address() != 0L) {
+                    extFbo = Math.max(0, frame.getInt(HostAbi.HF_SHADOW_FBO));
+                }
+            }
+            if (extFbo > 0) {
+                if (driver.target().isValid()) {
+                    destroyTargetSafely(driver, gl);
+                }
+                driver.setExternalShadowTarget(extFbo, 0, res, true);
+            } else if (!driver.ensureTarget(gl, res)) {
+                return null;
+            }
+            return driver;
+        }
+    }
+
+    private void requestDestroyShadowResources(boolean resetBindings) {
+        if (!resetBindings && shadowDriver == null && !shadowDestroyPending) {
+            return;
+        }
+        Thread rtThread = this.clientThread;
+        if (!resetBindings && rtThread != null && rtThread != Thread.currentThread()) {
+            shadowDestroyPending = true;
+            return;
+        }
+        synchronized (shadowLock) {
+            shadowDestroyPending = false;
+            ShaderShadowPassDriver driver = this.shadowDriver;
+            if (driver != null) {
+                if (driver.target().isValid() && shadowGl != null) {
+                    if (rtThread == null || rtThread == Thread.currentThread()) {
+                        destroyTargetSafely(driver, shadowGl);
+                    } else {
+                        shadowDestroyPending = true;
+                        driver.clearExternalShadowTarget();
+                        return;
+                    }
+                }
+                driver.clearExternalShadowTarget();
+                driver.resetPassInterval();
+                if (resetBindings) {
+                    this.shadowDriver = null;
+                }
+            }
+            if (resetBindings) {
+                if (!shadowGlTestOverride) {
+                    this.shadowGl = null;
+                }
+                this.shadowGlProbed = false;
+                this.shadowGlLoader = null;
+                this.shadowDrawer = null;
+                this.shadowDrawerProbed = false;
+                this.shadowDrawerLoader = null;
+            }
+            this.shadowPassRanThisFrame = false;
+            this.lastShadowPassFrame = Long.MIN_VALUE;
+        }
+    }
+
+    private void destroyTargetSafely(ShaderShadowPassDriver driver, ShaderShadowPassDriver.ShadowGl gl) {
+        try {
+            driver.destroyTarget(gl);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("SHADOW_TARGET_DESTROY_FAIL", "Failed destroying shadow target: " + t);
+        }
     }
 
     @Override
@@ -3733,6 +3964,7 @@ public final class MinecraftAdapter17 implements
      * atomically writes the remap file when newly assigned IDs are present.
      */
     public int handleWorldLoad(Object server, Path explicitWorldDir) {
+        requestDestroyShadowResources(false);
         if (server != null) {
             this.serverRef = server;
         }
@@ -5225,6 +5457,7 @@ public final class MinecraftAdapter17 implements
         Object world = readObjField(sh.mcTheWorld, mcInst);
         if (world == null) {
             creativeTabsSyncedWorld = null;
+            requestDestroyShadowResources(false);
             return;
         }
         if (creativeTabsSyncedWorld == world) {

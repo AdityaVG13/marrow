@@ -48,6 +48,8 @@ public final class HostCoreRuntimeTest {
             testN8DepthSnapshotAndShaderFrameHelpers(tmp);
             testPublishVanillaCatalogDedupAndReload(tmp);
             testPortBusBridgeGetterAndRefresh(tmp);
+            testNativeShaderBridgeWiringAndSynthMouseOpcode(tmp);
+            testJava21PostBindOffHeapRebindAndLazyUniforms(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -456,6 +458,224 @@ public final class HostCoreRuntimeTest {
     // Test doubles & helpers
     // -------------------------------------------------------------------------
 
+    // -------------------------------------------------------------------------
+    // 6. NativeShaderBridge lazy wiring in onShaderFrameBegin + CMD_SYNTH_MOUSE
+    // -------------------------------------------------------------------------
+
+    private static void testNativeShaderBridgeWiringAndSynthMouseOpcode(Path tmp) {
+        // 6a. Modern client with gl_loader == 0 skips native shader polling (keeps manual setGbufferShaderPrograms).
+        MockBackend b0 = new MockBackend();
+        HostCoreRuntime rt0 = new HostCoreRuntime(b0, tmp.resolve("nsb-nogl"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt0.init(0L);
+            int[] manual = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            manual[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 9;
+            rt0.setGbufferShaderPrograms(true, manual, 1, 0, 1024, 0, 0, 0);
+            rt0.onShaderFrameBegin(rt0.hostFrame().address());
+            check(rt0.gbufferBridge().isEnabled(), "gl_loader=0 on 1.21.1 preserves manual shader enable");
+            check(rt0.gbufferBridge().isInFrame(), "gl_loader=0 on 1.21.1 still enters frame");
+            checkEq(0, b0.shaderStateQueries.get(), "gl_loader=0 on 1.21.1 does not poll QUERY_SHADER_STATE");
+            rt0.onShaderFrameEnd();
+        } finally {
+            rt0.shutdown();
+        }
+
+        // 6b. Modern client with gl_loader != 0 polls once per frame, enables, dedups steady state, uploads MSFU, disables.
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("nsb-live"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.setGbufferGlCallbacksForTest(new StubGl());
+            rt.init(0x1234L);
+            long addr = rt.hostFrame().address();
+
+            // Shaders off -> zero enable, zero MSFU push.
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(1, b.shaderStateQueries.get(), "polled QUERY_SHADER_STATE on frame 1");
+            check(!rt.gbufferBridge().isEnabled(), "stays disabled when native returns 0");
+            check(!b.configs.containsKey(NativeShaderBridge.CFG_SHADER_MSFU_HEX), "no MSFU upload when disabled");
+            // Duplicate call on same frameCount is skipped.
+            rt.onShaderFrameBegin(addr);
+            checkEq(1, b.shaderStateQueries.get(), "duplicate onShaderFrameBegin on same frame skips poll");
+            rt.onShaderFrameEnd();
+
+            // Enable with shadow + terrain stage programs.
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_SHADOW] = 55;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 66;
+            b.shaderStateResponse = NativeShaderBridge.ShaderState.encode(true, 2048, 12, 34, 56, progs);
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(2, b.shaderStateQueries.get(), "polled QUERY_SHADER_STATE on frame 2");
+            check(rt.gbufferBridge().isEnabled(), "enabled by QUERY_SHADER_STATE");
+            checkEq(2048, rt.gbufferBridge().getShadowResolution(), "shadowRes updated to 2048");
+            checkEq(34, rt.gbufferShadowFbo(), "gbufferShadowFbo updated to 34");
+            checkEq(66, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain prog 66");
+            String hex = b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX);
+            check(hex != null && hex.length() == NativeShaderBridge.MSFU_HEX_CHARS, "MSFU hex uploaded (1984 chars)");
+            NativeShaderBridge nsb = rt.nativeShaderBridge();
+            check(nsb != null, "nativeShaderBridge lazily created");
+            checkEq(1L, nsb.stateApplyCount(), "state applied once");
+            rt.onShaderFrameEnd();
+
+            // Steady frame: query runs, state does not re-apply.
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            checkEq(1L, nsb.stateApplyCount(), "steady frame skips redundant setGbufferShaderPrograms");
+            rt.onShaderFrameEnd();
+
+            // Disable -> listener notified and bridge disabled.
+            final AtomicInteger disableEvents = new AtomicInteger();
+            rt.setShaderDisableListener(new Runnable() {
+                @Override public void run() { disableEvents.incrementAndGet(); }
+            });
+            b.shaderStateResponse = null;
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            check(!rt.gbufferBridge().isEnabled(), "disabled when native clears shader state");
+            checkEq(0, rt.gbufferShadowFbo(), "gbufferShadowFbo cleared on disable");
+            checkEq(1, disableEvents.get(), "shaderDisableListener invoked on disable");
+
+            // CMD_SYNTH_MOUSE (36) recognized on clientCmd and rejected as wrong domain on serverCmd.
+            final AtomicInteger clientMouseSeen = new AtomicInteger();
+            rt.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
+                @Override
+                public boolean onClientCommand(int opcode, int flags, byte[] payload, int off, int len) {
+                    if (opcode == HostAbi.CMD_SYNTH_MOUSE && len == HostAbi.CMD_SYNTH_MOUSE_BYTES) {
+                        clientMouseSeen.incrementAndGet();
+                        return true;
+                    }
+                    return false;
+                }
+            });
+            byte[] mousePayload = HostWorldActions.encodeSynthMouse(12.0f, 34.0f, 0, 1, 0);
+            byte[] mouseRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SYNTH_MOUSE, 0, mousePayload, 0, mousePayload.length);
+            check(rt.rings().clientCmd.tryPush(mouseRec, 0, mouseRec.length), "push CMD_SYNTH_MOUSE clientCmd");
+            rt.drainClientCommands();
+            checkEq(1, clientMouseSeen.get(), "CMD_SYNTH_MOUSE dispatched to ClientCommandListener");
+            check(!hasDiag(rt.diagnostics(), HostDiagRing.Severity.WARN, "CMD_UNKNOWN_OPCODE"),
+                "CMD_SYNTH_MOUSE does not trigger CMD_UNKNOWN_OPCODE");
+
+            check(rt.rings().serverCmd.tryPush(mouseRec, 0, mouseRec.length), "push CMD_SYNTH_MOUSE serverCmd");
+            rt.drainServerCommands();
+            check(hasDiag(rt.diagnostics(), HostDiagRing.Severity.WARN, "CMD_WRONG_DOMAIN"),
+                "CMD_SYNTH_MOUSE on serverCmd logs CMD_WRONG_DOMAIN");
+
+            rt.shutdown();
+            check(rt.nativeShaderBridge() == null, "nativeShaderBridge cleared on shutdown");
+            check(!nsb.hasAppliedState(), "nativeShaderBridge state cache reset on shutdown");
+        } finally {
+            rt.shutdown();
+        }
+
+        // 6c. 1.7.10 with gl_loader == 0 and attached client instance polls QUERY_SHADER_STATE.
+        MockBackend b17 = new MockBackend();
+        HostCoreRuntime rt17 = new HostCoreRuntime(b17, tmp.resolve("nsb-17"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt17.setGbufferGlCallbacksForTest(new StubGl());
+            rt17.init(0L);
+            rt17.onShaderFrameBegin(rt17.hostFrame().address());
+            checkEq(0, b17.shaderStateQueries.get(), "1.7.10 without client instance skips native shader poll");
+            rt17.setClientInstance(new Object());
+            rt17.onFrameBegin(null);
+            rt17.onShaderFrameBegin(rt17.hostFrame().address());
+            checkEq(1, b17.shaderStateQueries.get(), "1.7.10 with client instance polls QUERY_SHADER_STATE");
+        } finally {
+            rt17.shutdown();
+        }
+    }
+
+    private static void testJava21PostBindOffHeapRebindAndLazyUniforms(Path tmp) {
+        // Simulate Java 21 JNI boot: allocAligned returns 0 before bind(), real addresses after bind().
+        final boolean[] nativeLoaded = new boolean[] { false };
+        final long[] next = new long[] { 0x40000000L };
+        final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
+        NativeBackend deferred = new NativeBackend() {
+            @Override public String backendName() { return "mock-j21"; }
+            @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+            @Override public boolean bind(String absDllPath) { nativeLoaded[0] = true; return true; }
+            @Override public boolean isBound() { return nativeLoaded[0]; }
+            @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                if (!nativeLoaded[0]) {
+                    return new HeapRegion(0L, (int) bytes);
+                }
+                long rem = next[0] % align;
+                if (rem != 0L) next[0] += (align - rem);
+                long addr = next[0];
+                next[0] += ((bytes + align - 1L) / align) * align;
+                HeapRegion r = new HeapRegion(addr, (int) bytes);
+                regions.put(Long.valueOf(addr), r);
+                return r;
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return frameAddr != 0L ? 0 : -1; }
+            @Override public void shutdown() { nativeLoaded[0] = false; }
+            @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public synchronized long query(long kind, long arg, long outAddr, long outCap) {
+                if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
+                    HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                    if (dst != null && outCap >= 8L) {
+                        dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
+                    }
+                    return 8L;
+                }
+                return -1L;
+            }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() {}
+            @Override public void acquireFence() {}
+            @Override public long loadLongAcquire(long addr) { return 0L; }
+            @Override public void storeLongRelease(long addr, long value) {}
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(deferred, tmp.resolve("j21-rebind"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.setStrictSchemaHash(true);
+            checkEq(0L, rt.hostFrame().address(), "pre-bind hostFrame address is 0 on Java 21 JNI");
+            checkEq(0L, rt.rings().clientEvent.address(), "pre-bind ring address is 0");
+            rt.hostFrame().putInt(HostAbi.HF_FB_WIDTH, 1600);
+            check(deferred.bind("marrow.dll"), "bind native library");
+            rt.verifyNativeAbi();
+            check(rt.isSchemaHashVerified(), "verifyNativeAbi succeeded after post-bind re-resolution");
+            check(rt.hostFrame().address() != 0L, "post-bind hostFrame address is non-zero");
+            checkEq(HostAbi.FRAME_MAGIC, rt.hostFrame().getInt(HostAbi.HF_MAGIC), "hostFrame magic preserved");
+            checkEq(1600, rt.hostFrame().getInt(HostAbi.HF_FB_WIDTH), "pre-bind hostFrame contents preserved");
+            check(rt.rings().clientEvent.address() != 0L, "post-bind clientEvent ring address is non-zero");
+            checkEq(rt.rings().clientEvent.address(), rt.hostFrame().getLong(HostAbi.HF_CLIENT_EVENT_RING_ADDR),
+                "post-bind hostFrame ring pointer updated");
+            check(rt.init(0L), "init succeeds with non-zero hostFrame address");
+
+            // LazyGbufferGlCallbacks forwards the 6 uniform hooks from GlCallbacks.
+            StubGl gl = new StubGl();
+            rt.setGbufferGlCallbacksForTest(gl);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 42;
+            rt.setGbufferShaderPrograms(true, progs, 0, 0, 1024, 0, 0, 0);
+            rt.onShaderFrameBegin(rt.hostFrame().address());
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            rt.gbufferBridge().setChunkOffset(1.0f, 2.0f, 3.0f);
+            rt.gbufferBridge().setAlphaTestRef(0.5f);
+            rt.gbufferBridge().setEntityColor(0.2f, 0.4f, 0.6f, 0.8f);
+            rt.gbufferBridge().setEntityId(99);
+            check(gl.uniformLocCalls > 0, "LazyGbufferGlCallbacks forwarded getUniformLocation");
+            check(gl.uniformMat4Calls > 0, "LazyGbufferGlCallbacks forwarded uniformMatrix4fv");
+            check(gl.uniform1iCalls > 0, "LazyGbufferGlCallbacks forwarded uniform1i");
+            check(gl.uniform1fCalls > 0, "LazyGbufferGlCallbacks forwarded uniform1f");
+            check(gl.uniform3fCalls > 0, "LazyGbufferGlCallbacks forwarded uniform3f");
+            check(gl.uniform4fCalls > 0, "LazyGbufferGlCallbacks forwarded uniform4f");
+            rt.onShaderFrameEnd();
+        } finally {
+            rt.shutdown();
+        }
+    }
+
     private static final class StubGl implements GlCallbacks {
         int drawFbo;
         int readFbo;
@@ -494,7 +714,19 @@ public final class HostCoreRuntimeTest {
         @Override public int getBoundProgram() { return prog; }
         @Override public int genFramebuffer() { genFboCount++; return nextGenFbo++; }
         @Override public void deleteFramebuffer(int fbo) { deletedFbos.add(Integer.valueOf(fbo)); }
+        int uniformLocCalls;
+        int uniformMat4Calls;
+        int uniform1iCalls;
+        int uniform1fCalls;
+        int uniform3fCalls;
+        int uniform4fCalls;
         @Override public void framebufferTexture2D(int t, int a, int tt, int tex, int lvl) { lastAttachedTex = tex; }
+        @Override public int getUniformLocation(int program, String name) { uniformLocCalls++; return 1; }
+        @Override public void uniformMatrix4fv(int loc, int count, boolean transpose, float[] matrices) { uniformMat4Calls++; }
+        @Override public void uniform1i(int loc, int value) { uniform1iCalls++; }
+        @Override public void uniform1f(int loc, float value) { uniform1fCalls++; }
+        @Override public void uniform3f(int loc, float x, float y, float z) { uniform3fCalls++; }
+        @Override public void uniform4f(int loc, float x, float y, float z, float w) { uniform4fCalls++; }
     }
 
     public static final class FakeFontId {
@@ -758,6 +990,8 @@ public final class HostCoreRuntimeTest {
         final Map<String, String> configs = Collections.synchronizedMap(new LinkedHashMap<String, String>());
         final AtomicInteger setConfigCalls = new AtomicInteger();
         volatile boolean bound = true;
+        volatile byte[] shaderStateResponse;
+        final AtomicInteger shaderStateQueries = new AtomicInteger();
 
         @Override public String backendName() { return "mock"; }
         @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
@@ -792,6 +1026,18 @@ public final class HostCoreRuntimeTest {
                     dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
                 }
                 return 8L;
+            }
+            if (kind == HostAbi.QUERY_SHADER_STATE) {
+                shaderStateQueries.incrementAndGet();
+                byte[] resp = shaderStateResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
             }
             return -1L;
         }
@@ -839,6 +1085,11 @@ public final class HostCoreRuntimeTest {
     }
 
     private static void checkEq(int expected, int actual, String msg) {
+        if (expected != actual) throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        passed++;
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
         if (expected != actual) throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         passed++;
     }
