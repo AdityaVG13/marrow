@@ -97,7 +97,7 @@ void main() {
     vec2 td = vec2(a_TexCoord & 32767u) / 32768.0;
     vec2 tb = mix(vec2(-1.0), vec2(1.0), bvec2(a_TexCoord >> 15u));
     if (ctrl.w > 0.5 && split.w > 0.5) bsApplyWaving(pos, worldPos, matId, tb.y);
-    v_Color = a_Color;
+    v_Color = vec4(a_Color.rgb * a_Color.a, 1.0);
     v_TexCoord = (tb * u_TexCoordShrink) + td;
     v_WorldRel = pos;
     v_Light = clamp((vec2(a_LightAndData.xy) - 8.0) / 240.0, 0.0, 1.0);

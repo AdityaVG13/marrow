@@ -224,28 +224,37 @@ vec3 starLayer(vec3 rd, float time, float density, float prob, float size) {
 // Shimmering multi-band aurora borealis curtain at night.
 vec3 auroraCurtain(vec3 aA, vec3 rd, float time) {
     float up = max(rd.y, 0.01);
-    vec2 ap = rd.xz / (up + 0.14) * 0.60;
+    vec2 ap = rd.xz / (up + 0.18) * 0.52;
     float drift = time * 0.032;
     float n1 = textureLod(uNoise, ap * vec2(0.20, 0.12) + vec2(drift, 0.0), 0.0).g;
     float n2 = textureLod(uNoise, ap * vec2(0.41, 0.26) + vec2(-drift * 0.6, 0.37), 0.0).g;
-    float wob = sin(ap.y * 1.7 + time * 0.16 + n1 * 4.2);
-    float w = ap.x * 2.5 + n1 * 5.8 + wob * 0.55;
-    float b1 = sat(sin(w + time * 0.11));
-    b1 *= b1; b1 *= b1; b1 *= b1;
-    float b2 = sat(sin(w * 1.70 + 2.1 + n2 * 2.8 - time * 0.07));
-    b2 *= b2; b2 *= b2; b2 *= b2;
+    float wob = sin(ap.y * 1.6 + time * 0.16 + n1 * 4.2);
+    float w = ap.x * 2.25 + ap.y * 0.55 + n1 * 5.6 + wob * 0.58;
+    float s1 = sat(sin(w + time * 0.11));
+    float s1_2 = s1 * s1;
+    float b1 = s1_2 * s1_2 * s1_2 * s1_2;
+    float s2 = sat(sin(w * 1.68 + 2.1 + n2 * 2.8 - time * 0.07));
+    float s2_2 = s2 * s2;
+    float b2 = s2_2 * s2_2 * s2_2 * s2_2;
     float b3 = sat(sin(w * 0.62 - 1.3 + n1 * 3.4 + time * 0.05));
     b3 *= b3; b3 *= b3;
-    float curtain = b1 + b2 * 0.72 + b3 * 0.40;
-    float vert = smoothstep(0.04, 0.18, rd.y) * exp(-max(rd.y - 0.24, 0.0) * 4.6);
-    float streak1 = textureLod(uNoise, vec2(ap.x * 1.35 + n2 * 0.32, up * 0.18 + time * 0.018), 0.0).r;
-    float streak2 = textureLod(uNoise, vec2(ap.x * 3.10 + n1 * 0.22, up * 0.42 - time * 0.013), 0.0).r;
-    float rays = 0.28 + 0.85 * streak1 * streak1 + 0.45 * streak2;
-    vec3 aB = mix(aA, toLin(extra[3].rgb), 0.62);
-    float mixer = sat(sin(w * 0.63 + n2 * 3.1) * 0.5 + 0.5 + (rd.y - 0.18) * 1.35);
+    float veil = s1_2 * 0.22 + s2_2 * 0.14;
+    float curtain = b1 + b2 * 0.78 + b3 * 0.42;
+    // Sweep gracefully from ~8 deg horizon up to ~65 deg so aurora crowns both low and high night moons.
+    float vert = smoothstep(0.03, 0.14, rd.y) * exp(-max(rd.y - 0.30, 0.0) * 2.15);
+    float rayU1 = ap.x * 1.40 + ap.y * 0.55 + n2 * 0.32;
+    float rayU2 = ap.x * 3.00 - ap.y * 0.85 + n1 * 0.22;
+    float streak1 = textureLod(uNoise, vec2(rayU1, up * 0.18 + time * 0.018), 0.0).r;
+    float streak2 = textureLod(uNoise, vec2(rayU2, up * 0.42 - time * 0.013), 0.0).r;
+    float rays = 0.36 + 0.88 * streak1 * streak1 + 0.46 * streak2;
+    vec3 rawB = extra[3].rgb;
+    vec3 aBLin = (max(rawB.r, max(rawB.g, rawB.b)) > 0.01) ? toLin(rawB) : aA;
+    vec3 aB = mix(aA, aBLin, 0.85);
+    // Anchor vivid auroraA along the lower glowing rim, fading into auroraB ribbons higher up.
+    float mixer = sat(smoothstep(0.10, 0.58, rd.y) * 0.88 + (n2 - 0.5) * 0.38);
     vec3 c = mix(aA, aB, mixer);
-    float shimmer = 0.82 + 0.18 * sin(time * 1.9 + w * 2.3 + n1 * 9.0);
-    return c * min(curtain, 1.60) * vert * rays * shimmer * 1.15;
+    float shimmer = 0.84 + 0.16 * sin(time * 1.9 + w * 2.3 + n1 * 9.0);
+    return c * (min(curtain, 1.55) * rays + veil) * vert * shimmer * 1.55;
 }
 
 vec3 vanillaSky(vec3 rd, vec3 sunDir) {
@@ -287,8 +296,27 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
     vec3 warmHor = mix(hor, sunHue * vec3(1.08, 0.93, 0.78) * (0.58 + 0.30 * sat(S.sunI)), 0.52);
     sky = mix(sky, warmHor, warmBandW);
 
-    // Subtle Belt-of-Venus rose-lavender anti-solar glow at twilight/morning.
+    // Rich 3-stop twilight/sunset gradient: deep violet-indigo zenith -> warm coral/rose mid -> radiant golden-apricot horizon.
+    // Fades cleanly to 0 at up == 0 so the horizon fog seam stays 1:1 with bsHorizonColor in terrain & water passes.
     float twilight = sunUp * (1.0 - smoothstep(0.18, 0.58, sunDir.y));
+    float sunsetW = sunUp * (1.0 - smoothstep(0.10, 0.34, sunDir.y)) * clearF;
+    if (sunsetW > 0.001 && upC > 0.0005) {
+        vec3 deepZen = zen * vec3(0.68, 0.64, 0.90);
+        float zenMask = smoothstep(0.20, 0.72, upC);
+        sky = mix(sky, deepZen, zenMask * sunsetW * 0.58);
+
+        float midBand = sin(clamp(upC / 0.56, 0.0, 1.0) * PI);
+        midBand = midBand * midBand * smoothstep(0.0, 0.08, upC);
+        vec3 midTone = mix(hor, vec3(max(luma(hor), 0.05)) * vec3(1.42, 0.74, 0.68), 0.38)
+                     * mix(vec3(0.84, 0.78, 0.98), vec3(1.06, 0.90, 0.84), az2);
+        sky = mix(sky, midTone, midBand * sunsetW * (0.28 + 0.22 * az2));
+
+        float lowBand = smoothstep(0.0, 0.025, upC) * exp(-upC * 9.5);
+        vec3 apricot = mix(sunHue, vec3(1.0, 0.74, 0.38), 0.54) * (0.62 + 0.32 * sat(S.sunI));
+        sky = mix(sky, apricot, lowBand * (az4 * 0.78 + az2 * 0.22) * sunsetW * 0.44);
+    }
+
+    // Subtle Belt-of-Venus rose-lavender anti-solar glow at twilight/morning.
     float anti = 1.0 - az;
     sky += hor * vec3(1.0, 0.68, 0.76) * (anti * anti * anti * exp(-abs(up) * 7.5) * 0.10 * twilight * clearF);
 
@@ -300,22 +328,24 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
         sky = mix(sky, seamCol, sat(-up * 5.5));
     }
 
-    // Crisp warm golden-cream Mie forward-scatter solar corona (keeps upper sky rich so sun & clouds pop).
+    // Multi-layer warm golden-cream Mie forward-scatter solar corona (bridges sun disc smoothly into sky).
     float cs = sat(cosS);
     float cs2 = cs * cs;
     float cs4 = cs2 * cs2;
     float cs8 = cs4 * cs4;
     float cs16 = cs8 * cs8;
     float cs32 = cs16 * cs16;
+    float cs64 = cs32 * cs32;
+    float cs128 = cs64 * cs64;
     float g = 0.82;
     float g2 = g * g;
     float hg = (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosS, 1e-3), 1.5);
-    float mieHor = 0.46 + 0.70 * exp(-upC * 4.5);
-    float mieSum = hg * 0.011 + cs8 * 0.018 + cs32 * 0.052 + cs32 * cs16 * 0.088;
-    vec3 mieCol = mix(sunHue, vec3(1.0, 0.94, 0.78), 0.55);
-    sky += mieCol * (mieSum * S.sunBloom * (0.58 + 0.42 * S.sunHalo) * mieHor * sunUp * clearF);
+    float mieHor = 0.48 + 0.75 * exp(-upC * 4.5);
+    float mieSum = hg * 0.012 + cs8 * 0.020 + cs32 * 0.062 + cs64 * 0.095 + cs128 * 0.165;
+    vec3 mieCol = mix(sunHue, mix(vec3(1.0, 0.94, 0.76), vec3(1.0, 0.78, 0.44), sunsetW), 0.58);
+    sky += mieCol * (mieSum * S.sunBloom * (0.58 + 0.42 * S.sunHalo) * mieHor * (1.0 + 0.45 * sunsetW) * sunUp * clearF);
 
-    // 3. Razor-sharp HDR sun in exact rotated celestial tangent frame (~0.68x tighter radius, warm golden-cream).
+    // 3. Radiant HDR sun in exact rotated celestial tangent frame with smooth multi-layer corona.
     if (cosS > 0.0 && sunUp > 0.001) {
         vec3 upRef = abs(sunDir.y) > 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
         vec3 sRight = normalize(cross(sunDir, upRef));
@@ -328,28 +358,41 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
         float sz = clamp(S.sunSize, 0.2, 2.5);
         float invH = screenSize.y > 0.5 ? screenSize.w : (1.0 / 1664.0);
         float edgeAA = clamp(invH * 2.2, 0.0008, 0.0034);
-        vec3 coreTint = vec3(1.0, 0.99, 0.94);
-        vec3 rimTint = mix(sunHue, vec3(1.0, 0.92, 0.68), 0.68);
+        vec3 coreTint = vec3(1.0, 0.99, 0.92);
+        vec3 rimTint = mix(sunHue, vec3(1.0, 0.86, 0.56), 0.62);
+        vec3 haloTint = mix(sunHue, vec3(1.0, 0.72, 0.36), 0.54);
+        float bloomScale = 0.65 + 0.35 * S.sunBloom;
         float sunFade = smoothstep(-0.04, 0.08, sunDir.y) * (1.0 - rain * 0.85);
         vec3 sunAdd = vec3(0.0);
 
         if (S.sunShape == 0) {
-            // Round: smooth glowing circle with blazing warm inner core (SDV, Unbound, Spook).
-            float r = 0.056 * sz;
+            // Round: golden-white blazing core melting via 1-2 px atmospheric glow into multi-layer corona.
+            float r = 0.052 * sz;
             float d = length(srp);
-            float disk = 1.0 - smoothstep(r - edgeAA * 1.4, r + edgeAA * 2.4, d);
-            float inner = 1.0 - smoothstep(0.0, r * 0.70, d);
-            float corona = exp(-max(d - r, 0.0) / max(r * 0.95, 1e-3)) * 0.14;
-            sunAdd = mix(rimTint, coreTint, inner) * (disk * S.sunHdr) + rimTint * (corona * S.sunHdr * 0.24);
+            float outD = max(d - r, 0.0);
+            float disk = 1.0 - smoothstep(r - edgeAA * 2.2, r + edgeAA * 4.8, d);
+            float inner = 1.0 - smoothstep(0.0, r * 0.72, d);
+            float limbGlow = exp(-outD / max(r * 0.24, 1e-3)) * 0.16;
+            float midCorona = exp(-outD / max(r * 1.15, 1e-3)) * 0.085;
+            float wideHalo = exp(-outD / max(r * 3.40, 1e-3)) * 0.028;
+            sunAdd = mix(rimTint, coreTint, inner) * (disk * S.sunHdr)
+                   + rimTint * (limbGlow * S.sunHdr * bloomScale)
+                   + mix(haloTint, rimTint, 0.45) * (midCorona * S.sunHdr * bloomScale)
+                   + haloTint * (wideHalo * S.sunHdr * bloomScale);
         } else if (S.sunShape == 1) {
-            // Square / tilted diamond: crisp blazing core + warm creamy golden border (BSL, Comp, MakeUp, etc.).
+            // Square / tilted diamond: crisp blazing core + warm glowing corona (BSL, Comp, MakeUp, etc.).
             float r = 0.057 * sz;
             float d = max(abs(srp.x), abs(srp.y));
+            float dRad = length(srp);
             float disk = 1.0 - smoothstep(r - edgeAA, r + edgeAA * 1.4, d);
-            float inner = 1.0 - smoothstep(r * 0.55, r * 0.92, d);
-            float softEdge = exp(-max(d - r, 0.0) / max(r * 0.28, 1e-3)) * 0.062;
-            sunAdd = mix(rimTint * 0.88, coreTint, inner) * (disk * S.sunHdr)
-                   + rimTint * (softEdge * S.sunHdr * 0.28);
+            float inner = 1.0 - smoothstep(r * 0.52, r * 0.92, d);
+            float softEdge = exp(-max(d - r, 0.0) / max(r * 0.28, 1e-3)) * 0.068;
+            float midCorona = exp(-max(dRad - r, 0.0) / max(r * 1.25, 1e-3)) * 0.048;
+            float wideHalo = exp(-max(dRad - r, 0.0) / max(r * 3.20, 1e-3)) * 0.018;
+            sunAdd = mix(rimTint * 0.90, coreTint, inner) * (disk * S.sunHdr)
+                   + rimTint * (softEdge * S.sunHdr * 0.34 * bloomScale)
+                   + mix(haloTint, rimTint, 0.50) * (midCorona * S.sunHdr * bloomScale)
+                   + haloTint * (wideHalo * S.sunHdr * bloomScale);
         } else {
             // Soft halo: luminous soft-edged solar corona (Bliss).
             float r = 0.036 * sz;
@@ -357,13 +400,16 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
             float u = d / max(r, 1e-3);
             float core = exp(-u * u * 2.6);
             float corona = exp(-u * 1.40) * 0.18;
-            sunAdd = mix(rimTint, coreTint, core) * ((core * 1.0 + corona) * S.sunHdr * 0.85);
+            float wideHalo = exp(-u * 0.52) * 0.042;
+            sunAdd = mix(rimTint, coreTint, core) * ((core * 1.0 + corona) * S.sunHdr * 0.85)
+                   + haloTint * (wideHalo * S.sunHdr * bloomScale);
         }
         sky += sunAdd * sunFade;
     }
 
-    // 4. Crisp moon disc at -sunDir + cool luminous corona.
+    // 4. Crisp moon disc at -sunDir + layered cool luminous corona.
     float moonUp = smoothstep(-0.10, 0.06, -sunDir.y);
+    float moonMask = 0.0;
     if (moonUp > 0.001) {
         vec3 moonDir = -sunDir;
         float cosM = dot(rd, moonDir);
@@ -372,29 +418,41 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
             vec3 mRight = normalize(cross(moonDir, upRef));
             vec3 mUp = cross(mRight, moonDir);
             vec2 mp = vec2(dot(rd, mRight), dot(rd, mUp)) / max(cosM, 0.25);
-            float rM = 0.042 * clamp(S.sunSize, 0.4, 2.0);
+            float cm = cos(S.sunPathRotRad), sm = sin(S.sunPathRotRad);
+            vec2 mrp = vec2(mp.x * cm - mp.y * sm, mp.x * sm + mp.y * cm);
+            float rM = 0.048 * clamp(S.sunSize, 0.4, 2.0);
             float invH = screenSize.y > 0.5 ? screenSize.w : (1.0 / 1664.0);
             float edgeAA = clamp(invH * 2.2, 0.0009, 0.0035);
-            float dM = (S.sunShape == 1) ? max(abs(mp.x), abs(mp.y)) : length(mp);
-            float mDisk = 1.0 - smoothstep(rM - edgeAA, rM + edgeAA * 1.6, dM);
-            float crater = 0.78 + 0.22 * textureLod(uNoise, mp * 14.0 + vec2(0.31, 0.47), 0.0).g;
-            float mCorona = exp(-length(mp) / max(rM * 1.8, 1e-3)) * 0.35
-                          + exp(-length(mp) / max(rM * 6.5, 1e-3)) * 0.08;
+            float dM = (S.sunShape == 1) ? max(abs(mrp.x), abs(mrp.y)) : length(mrp);
+            float dRadM = length(mrp);
+            float outM = max(dM - rM, 0.0);
+            float mDisk = 1.0 - smoothstep(rM - edgeAA, rM + edgeAA * 1.8, dM);
+            float mInner = 1.0 - smoothstep(0.0, rM * 0.85, dM);
+            float maria = textureLod(uNoise, mrp * 9.5 + vec2(0.19, 0.61), 0.0).g;
+            float fineC = textureLod(uNoise, mrp * 24.0 + vec2(0.31, 0.47), 0.0).g;
+            float crater = 0.72 + 0.18 * maria + 0.10 * fineC;
+            float limbGlow = exp(-outM / max(rM * 0.32, 1e-3)) * 0.52;
+            float midCorona = exp(-max(dRadM - rM, 0.0) / max(rM * 2.0, 1e-3)) * 0.36;
+            float wideHalo = exp(-max(dRadM - rM, 0.0) / max(rM * 7.2, 1e-3)) * 0.095;
             vec3 moonRad = mix(S.moonCol * max(S.moonI, 0.2), vec3(0.84, 0.92, 1.0), 0.45);
-            sky += moonRad * (mDisk * 4.2 * crater + mCorona * 0.75) * moonUp * (1.0 - rain * 0.85);
+            vec3 moonCore = mix(moonRad, vec3(0.92, 0.96, 1.0), mInner * 0.38);
+            float mVis = moonUp * (1.0 - rain * 0.85);
+            sky += (moonCore * (mDisk * 5.6 * crater)
+                  + moonRad * ((limbGlow + midCorona + wideHalo) * 0.95)) * mVis;
+            moonMask = mDisk * mVis;
         }
     }
 
     // 5. Twinkling starfield & shimmering multi-band aurora borealis at night.
     if (up > 0.02 && night > 0.004) {
         float hfade = smoothstep(0.025, 0.22, up) * (1.0 - rain * 0.90);
-        float starVis = sat(S.starI) * night * hfade;
+        float starVis = sat(S.starI) * night * hfade * (1.0 - moonMask);
         if (starVis > 0.004) {
-            sky += starLayer(rd, time, 34.0, 0.075, 0.082) * starVis * 2.2;
-            sky += starLayer(rd + vec3(0.37), time * 1.35, 70.0, 0.050, 0.105) * starVis * 1.35;
+            sky += starLayer(rd, time, 34.0, 0.075, 0.082) * starVis * 2.6;
+            sky += starLayer(rd + vec3(0.37), time * 1.35, 70.0, 0.050, 0.105) * starVis * 1.60;
         }
         if (S.auroraI > 0.004) {
-            sky += auroraCurtain(S.auroraA, rd, time) * S.auroraI * night * hfade * 1.35;
+            sky += auroraCurtain(S.auroraA, rd, time) * S.auroraI * night * hfade * 0.82;
         }
     }
 
@@ -402,18 +460,22 @@ vec3 overworldSky(SkyPack S, vec3 rd, vec3 sunDir, float time, float rain) {
 }
 
 vec3 netherSky(SkyPack S, vec3 rd, float time) {
-    vec3 fog = toLin(extra[0].rgb);
-    float ambR = extra[0].a * extra[0].a;
-    vec3 hot = S.torchCol * 0.65 + vec3(0.55 + ambR * 0.25, 0.15, 0.04);
-    float band = exp(-abs(rd.y) * 2.4);
-    vec3 col = mix(fog * 0.34, fog * 1.18 + hot * 0.18, band) + S.ambSky * 0.16;
+    vec3 rawFog = extra[0].rgb;
+    vec3 fog = (max(rawFog.r, max(rawFog.g, rawFog.b)) > 0.01) ? toLin(rawFog) : toLin(vec3(0.42, 0.11, 0.05));
+    float ambR = max(extra[0].a, 0.28);
+    vec3 naLin = toLin(vec3(ambR, ambR * 0.48, ambR * 0.34));
+    vec3 deepFog = fog * vec3(0.85, 0.72, 0.70) + vec3(0.016, 0.005, 0.005);
+    vec3 hotFog = deepFog * 1.32 + mix(naLin, vec3(0.32, 0.088, 0.024), 0.58) * 0.34;
+    vec3 hot = S.torchCol * 0.42 + vec3(0.40 + naLin.r * 0.28, 0.095, 0.024);
+    float band = exp(-abs(rd.y) * 2.8);
+    vec3 col = mix(deepFog * 0.38, hotFog, band);
     vec2 p = rd.xz / (abs(rd.y) + 0.42) * 0.95 + vec2(time * 0.010, time * 0.007);
     float n1 = textureLod(uNoise, p * 0.55, 0.0).g;
     float n2 = textureLod(uNoise, p * 1.55 + vec2(0.31 + time * 0.004, 0.27), 0.0).g;
-    float ember = sat(n1 * 1.35 - 0.30);
+    float ember = sat(n1 * 1.35 - 0.36);
     ember = ember * ember * (0.60 + 0.40 * sin(time * 0.8 + n2 * 9.0));
-    col += hot * ember * (0.30 + 0.55 * exp(-abs(rd.y - 0.06) * 2.4)) * 1.05;
-    col += vec3(1.0, 0.40, 0.14) * exp(-abs(rd.y + 0.02) * 5.0) * 0.24;
+    col += hot * ember * (0.16 + 0.50 * exp(-abs(rd.y - 0.04) * 2.8)) * 0.68;
+    col += vec3(0.95, 0.32, 0.09) * exp(-abs(rd.y + 0.02) * 5.2) * 0.14;
     return col;
 }
 
@@ -502,12 +564,12 @@ void main() {
         if (smoothClouds) {
             // Subtle 5-tap rotated upsample melts half-res IGN grain into silky volumetric clouds
             // while keeping voxel_3d (style 1) completely razor-sharp.
-            vec2 ct = 0.72 / max(vec2(textureSize(uSkyClouds, 0)), vec2(1.0));
-            cl = cl * 0.44
-               + texture(uSkyClouds, clamp(uv + vec2( ct.x,  0.5 * ct.y), vec2(0.0), vec2(1.0))) * 0.14
-               + texture(uSkyClouds, clamp(uv + vec2(-ct.x, -0.5 * ct.y), vec2(0.0), vec2(1.0))) * 0.14
-               + texture(uSkyClouds, clamp(uv + vec2(-0.5 * ct.x,  ct.y), vec2(0.0), vec2(1.0))) * 0.14
-               + texture(uSkyClouds, clamp(uv + vec2( 0.5 * ct.x, -ct.y), vec2(0.0), vec2(1.0))) * 0.14;
+            vec2 ct = 0.62 / max(vec2(textureSize(uSkyClouds, 0)), vec2(1.0));
+            cl = cl * 0.48
+               + texture(uSkyClouds, clamp(uv + vec2( ct.x,  0.5 * ct.y), vec2(0.0), vec2(1.0))) * 0.13
+               + texture(uSkyClouds, clamp(uv + vec2(-ct.x, -0.5 * ct.y), vec2(0.0), vec2(1.0))) * 0.13
+               + texture(uSkyClouds, clamp(uv + vec2(-0.5 * ct.x,  ct.y), vec2(0.0), vec2(1.0))) * 0.13
+               + texture(uSkyClouds, clamp(uv + vec2( 0.5 * ct.x, -ct.y), vec2(0.0), vec2(1.0))) * 0.13;
         }
         vec3 clRgb = finiteClamp(cl.rgb, 16.0);
         float clTrans = sat(cl.a);

@@ -108,12 +108,21 @@ public final class BloodstreamHud {
         return t + "..";
     }
 
-    /** Strips redundant "Shaders"/"Shader" so "Complementary Shaders - Reimagined" reads "Complementary - Reimagined". */
+    /** Returns a compact, distinct pack label for the HUD pill and split badge. */
     private static String miniName(String s) {
         if (s == null) return "Pack";
-        String t = s.replace(" Shaders - ", " - ").replace(" Shader - ", " - ")
+        String raw = s.trim();
+        switch (raw) {
+            case "Complementary Shaders - Reimagined" -> { return "Comp. Reimagined"; }
+            case "Complementary Shaders - Unbound" -> { return "Comp. Unbound"; }
+            case "BSL Shaders - Classic" -> { return "BSL Classic"; }
+            case "E-LITE shaders (MakeUp edit)" -> { return "E-LITE Shaders"; }
+            case "MakeUp - Ultra Fast" -> { return "MakeUp Ultra Fast"; }
+            default -> {}
+        }
+        String t = raw.replace(" Shaders - ", " - ").replace(" Shader - ", " - ")
                 .replace(" Shaders", "").replace(" Shader", "").trim();
-        if (t.equalsIgnoreCase("Vanilla") || t.isEmpty()) return s;
+        if (t.equalsIgnoreCase("Vanilla") || t.isEmpty()) return raw;
         return t;
     }
 

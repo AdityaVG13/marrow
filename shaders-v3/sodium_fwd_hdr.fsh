@@ -158,7 +158,8 @@ void fillExtras(inout Pack p, vec4 e6, vec4 e8, vec4 e9, vec4 e10) {
     p.fogHazeWarmth  = hasV3 ? clamp(e10.z, 0.0, 1.2) : 0.55;
 
     p.netherFog = optColor(extra[0].rgb, srgbToLin(vec3(0.42, 0.11, 0.05)));
-    p.netherAmb = vec3(max(extra[0].a, 0.18), max(extra[0].a * 0.42, 0.07), max(extra[0].a * 0.28, 0.05));
+    float naR   = max(extra[0].a, 0.28);
+    p.netherAmb = srgbToLin(vec3(naR, naR * 0.48, naR * 0.34));
     p.endFog    = optColor(extra[2].rgb, srgbToLin(vec3(0.11, 0.10, 0.22)));
     p.fogRain   = optColor(extra[5].rgb, srgbToLin(vec3(0.48, 0.53, 0.59)));
 }
@@ -329,7 +330,7 @@ vec3 evalGGX(vec3 N, vec3 V, vec3 L, float rough, vec3 F0) {
 }
 
 // ---- Core terrain PBR shading + seamless horizon fog ----
-vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
+vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 texSrgb, vec3 N, vec3 Ngeom,
                   vec3 viewDir, vec3 wRel, float dist3, float distXZ,
                   float blockLight, float skyLight, float shadowVis, uint matId) {
     bool overworld = abs(worldState.w) < 0.5;
@@ -387,9 +388,16 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
     vec3 ambSkyBal = mix(P.ambSky, vec3(ambLum) * vec3(1.02, 1.00, 0.95), 0.58);
     // Leaves are translucent canopies so vertical sides receive broad sky hemisphere fill
     float hemiW = isFoliage ? (N.y * 0.25 + 0.72) : (N.y * 0.42 + 0.58);
+    bool isNether = (worldState.w < -0.5);
     vec3 hemi = mix(P.ambGround, ambSkyBal, sat(hemiW));
-    if (worldState.w < -0.5) {
-        hemi = mix(P.netherFog * 0.85, P.netherAmb * 1.35, N.y * 0.5 + 0.5);
+    if (isNether) {
+        // Warm molten underglow from lava lakes below, moody crimson-obsidian vault above
+        vec3 naRaw = max(P.ambSky, P.netherAmb);
+        float baseL = max(luma(naRaw), 0.09);
+        vec3 naCol = mix(naRaw, vec3(baseL) * vec3(1.32, 0.82, 0.66), 0.35);
+        vec3 underGlow = naCol * 1.15 + vec3(0.30, 0.11, 0.048) + P.netherFog * 0.52;
+        vec3 upperVault = naCol * 0.85 + vec3(0.14, 0.085, 0.075) + P.netherFog * 0.38;
+        hemi = mix(underGlow, upperVault, N.y * 0.5 + 0.5);
     } else if (worldState.w > 0.5) {
         hemi = mix(P.endFog * 0.75, P.endFog * 1.35 + P.ambSky * 0.35, N.y * 0.5 + 0.5);
     }
@@ -397,12 +405,14 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
     // Hue-normalized shadow tint so dark pack shadow_tint hues shadows without washing trees blue
     float tintMax = max(max(P.shadowTint.r, P.shadowTint.g), max(P.shadowTint.b, 0.04));
     vec3 tintHue = P.shadowTint / tintMax;
-    vec3 shadowTintEff = mix(vec3(0.88, 0.90, 0.92), tintHue, 0.26);
+    vec3 shadowTintEff = isNether ? vec3(1.0) : mix(vec3(0.88, 0.90, 0.92), tintHue, 0.26);
 
-    float skyMask = overworld ? pow(max(skyLight, 0.0), 1.35) : max(pow(max(skyLight, 0.0), 1.2), 0.58);
+    float skyMask = overworld
+        ? pow(max(skyLight, 0.0), 1.35)
+        : (isNether ? 0.78 : max(pow(max(skyLight, 0.0), 1.2), 0.58));
     // Blend sky-horizon bounce into ambient so shaded trees harmonize warmly with sunlit morning fog
     vec3 skyBounce = mix(ambSkyBal, P.skyHor * 0.85, 0.28 * sat(P.fogHazeWarmth + 0.2));
-    vec3 hemiEff = mix(hemi, max(hemi, skyBounce * 0.65), isFoliage ? 0.55 : 0.32);
+    vec3 hemiEff = isNether ? hemi : mix(hemi, max(hemi, skyBounce * 0.65), isFoliage ? 0.55 : 0.32);
     float contrastDiv = pow(max(P.shadowContrast, 0.5), 0.68);
     vec3 shadowAmb = hemiEff * mix(vec3(1.0), shadowTintEff, P.shadowStr * 0.74)
                    * (0.88 / contrastDiv)
@@ -412,9 +422,10 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
     }
     vec3 litAmb = hemiEff * (0.82 + P.ambBoost * 0.42) * skyMask;
     float litMask = shadowVis * faceVis * sat(NdotL * 1.30 + 0.22);
+    vec3 ambFloor = isNether ? vec3(0.032, 0.020, 0.020) : vec3(0.018, 0.022, 0.024);
     vec3 ambient = mix(shadowAmb, litAmb, litMask) * mix(1.0, 1.15, rain)
                  + P.ambGround * 0.055
-                 + vec3(0.018, 0.022, 0.024) * (0.20 + 0.80 * skyMask);
+                 + ambFloor * (0.20 + 0.80 * skyMask);
     if (playerState.y > 0.5) {
         ambient = ambient * 1.45 + vec3(0.075);
     }
@@ -433,7 +444,7 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
     float bl = blockLight * blockLight * blockLight;
     float hand = playerState.w * max(0.0, 1.0 - dist3 / 14.0);
     hand = hand * hand * 1.15;
-    vec3 torchL = (bl * 2.4 + hand * 1.35) * P.torchCol;
+    vec3 torchL = (bl * mix(2.85, 2.10, day) + hand * 1.35) * P.torchCol;
 
     // Material speculars (metals, crystals, snow sparkle) & wet rain puddles
     vec3 spec = vec3(0.0);
@@ -464,26 +475,49 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
               * directCol * shadowVis * puddle * 2.2;
     }
 
-    // HDR glowing emissives (3.0 - 8.0 HDR so torches, lava, and ores genuinely bloom)
+    // HDR glowing emissives: bypass vertex AO/faceShade on untinted light blocks (7,8,9,10,28)
+    // and mask dark frames/logs/crusts so lanterns, lava, shroomlights, and sea pickles bloom cleanly.
     vec3 emissiveAdd = vec3(0.0);
     float emMul = 0.0;
-    if      (matId == 7u)  emMul = 6.5; // lava / magma
-    else if (matId == 8u)  emMul = 7.6; // torch / lantern / campfire / fire
-    else if (matId == 9u)  emMul = 5.4; // glowstone / shroomlight / redstone lamp
-    else if (matId == 10u) emMul = 5.8; // sea lantern / beacon / soul lantern
-    else if (matId == 26u) emMul = 4.2; // redstone wire / repeater
-    else if (matId == 27u) emMul = 3.2; // sculk
-    else if (matId == 28u) emMul = 6.8; // end rod / pearlescent froglight
-    else if (matId == 31u) emMul = 4.8; // other emissive
-    else if (matId == 11u) {
+    float emMask = 1.0;
+    bool untintedEm = (matId == 7u || matId == 8u || matId == 9u || matId == 10u || matId == 28u);
+    vec3 emSrgb = untintedEm ? texSrgb : rawSrgb;
+    vec3 emAlb = untintedEm ? srgbToLin(texSrgb) : albedo;
+    if (untintedEm) {
+        float emLum = luma(emSrgb);
+        float emMax = max(emSrgb.r, max(emSrgb.g, emSrgb.b));
+        float emKey = max(emLum, emMax * 0.72);
+        if (matId == 7u) {
+            emMul = 2.6; // lava / magma (preserve fiery orange-red crust detail instead of clipping to flat yellow)
+            emAlb *= vec3(1.18, 0.66, 0.28);
+            emMask = mix(0.08, 1.0, smoothstep(0.32, 0.80, emSrgb.r));
+        } else if (matId == 8u) {
+            emMul = 8.8; // torch / lantern / campfire / fire / jack_o_lantern / candle
+            emMask = smoothstep(0.30, 0.66, emKey);
+        } else if (matId == 9u) {
+            emMul = 7.0; // glowstone / shroomlight / redstone lamp / ochre & verdant froglight
+            emMask = smoothstep(0.26, 0.62, emKey);
+        } else if (matId == 10u) {
+            emMul = 6.8; // sea lantern / soul / beacon / crying obsidian / sea pickle / glow lichen
+            emMask = smoothstep(0.26, 0.62, emKey);
+        } else {
+            emMul = 7.4; // end rod / pearlescent froglight (28)
+        }
+    } else if (matId == 26u) {
+        emMul = 4.2; // redstone wire / repeater
+    } else if (matId == 27u) {
+        emMul = 3.2; // sculk
+    } else if (matId == 31u) {
+        emMul = 4.8; // other emissive
+    } else if (matId == 11u) {
         float cmax = max(max(rawSrgb.r, rawSrgb.g), rawSrgb.b);
         float cmin = min(min(rawSrgb.r, rawSrgb.g), rawSrgb.b);
         float satC = cmax > 1e-4 ? (cmax - cmin) / cmax : 0.0;
         if (satC > 0.26) emMul = 3.6;
     }
-    if (emMul > 0.0) {
+    if (emMul > 0.0 && emMask > 0.001) {
         float packEm = clamp(0.70 + 0.30 * P.emissive, 0.55, 1.35);
-        emissiveAdd = albedo * clamp(emMul * packEm, 3.0, 8.0);
+        emissiveAdd = emAlb * (clamp(emMul * packEm, 1.2, 11.5) * emMask);
     }
 
     vec3 col = albedo * (direct + ambient + torchL) + min(spec, vec3(12.0)) + emissiveAdd;
@@ -491,11 +525,13 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
     // ---- Seamless cylindrical horizon fog + warm golden aerial haze ----
     float rdBlocks = max(extra[16].x, 96.0);
     float borderFog = smoothstep(rdBlocks * 0.62, rdBlocks * 0.96, distXZ);
+    float emPunch = sat(luma(emissiveAdd) * 0.12) * (1.0 - borderFog);
 
     if (playerState.x > 0.5) {
-        // Underwater camera fog
+        // Underwater camera fog (let reef sea pickles & sea lanterns shimmer gently through haze)
         vec3 uwCol = mix(P.wDeep, P.wShallow, 0.35) * (0.35 + 0.55 * day);
-        float uwFog = max(1.0 - exp(-dist3 * (0.042 + (1.0 - P.wClarity) * 0.055)), borderFog);
+        float uwRaw = 1.0 - exp(-dist3 * (0.042 + (1.0 - P.wClarity) * 0.055));
+        float uwFog = max(uwRaw * (1.0 - 0.22 * emPunch), borderFog);
         col = mix(col, uwCol, sat(uwFog));
     } else if (overworld) {
         float expFog;
@@ -541,9 +577,15 @@ vec3 shadeTerrain(Pack P, vec3 albedo, vec3 rawSrgb, vec3 N, vec3 Ngeom,
             vec3 fogCol = mix(aerialCol, horCol, borderFog * borderFog);
             col = mix(col, fogCol, totalFog);
         }
-    } else if (worldState.w < -0.5) {
-        float nf = max(1.0 - exp(-dist3 * (0.014 + P.fogDens * 0.018)), borderFog);
-        col = mix(col, P.netherFog, sat(nf));
+    } else if (isNether) {
+        // Deep crimson-obsidian vault blending into warm molten-amber horizon glow (matched to netherSky)
+        float dFog = max(dist3 - 6.0, 0.0);
+        float nfRaw = 1.0 - exp(-dFog * (0.0095 + P.fogDens * 0.010));
+        float nf = max(nfRaw * (1.0 - 0.22 * emPunch), smoothstep(rdBlocks * 0.42, rdBlocks * 0.88, distXZ));
+        vec3 deepFog = P.netherFog * vec3(0.85, 0.72, 0.70) + vec3(0.016, 0.005, 0.005);
+        vec3 hotFog = deepFog * 1.32 + mix(P.netherAmb, vec3(0.32, 0.088, 0.024), 0.58) * 0.34;
+        vec3 nFogCol = mix(deepFog, hotFog, exp(-abs(viewDir.y) * 2.8));
+        col = mix(col, nFogCol, sat(nf));
     } else {
         float ef = max(1.0 - exp(-dist3 * (0.008 + P.fogDens * 0.012)), borderFog);
         col = mix(col, P.endFog, sat(ef));
@@ -659,7 +701,7 @@ void main() {
         float idx = (side == 0) ? ctrl.y : ctrl.x;
         vec3 sc = idx < 0.5
             ? shadeVanillaLinear(albedo, vec2(blockLight, skyLight), dist3, distXZ)
-            : shadeTerrain((side == 0) ? loadPrev() : loadCur(), albedo, rawSrgb, N, Ngeom, viewDir, wRel,
+            : shadeTerrain((side == 0) ? loadPrev() : loadCur(), albedo, rawSrgb, diff.rgb, N, Ngeom, viewDir, wRel,
                            dist3, distXZ, blockLight, skyLight, shadowVis, v_MatId);
         hdr += sc * sw;
         wSum += sw;

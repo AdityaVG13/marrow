@@ -19,6 +19,7 @@ import java.util.Arrays;
 public final class FrameBenchRecorder {
     private static final int LIVE_CAP = 512;
     private static final long WINDOW_NS = 1_000_000_000L;
+    private static final long LIVE_SPIKE_NS = 200_000_000L;
 
     private String label = "";
     private int warmupFrames;
@@ -75,6 +76,21 @@ public final class FrameBenchRecorder {
     }
 
     /** Feeds an explicit delta in nanoseconds (deterministic tests, synthetic traces). */
+    /** Clears the rolling 1s live FPS window (e.g., right after shader warmup so stale compile hitches don't linger). */
+    public synchronized void resetLive() {
+        this.liveHead = 0;
+        this.liveCount = 0;
+        this.lastLiveNs = 0L;
+        this.prevFrameNs = 0L;
+    }
+
+    /** Shifts live frame clock forward by offline capture I/O overhead so the HUD reads actual render FPS. */
+    public synchronized void shiftClockNanos(long overheadNs) {
+        if (overheadNs <= 0L) return;
+        if (prevFrameNs != 0L) prevFrameNs += overheadNs;
+        if (prevRecordNs != 0L) prevRecordNs += overheadNs;
+    }
+
     public synchronized void offerDeltaNanos(long deltaNanos) {
         if (deltaNanos <= 0L) return;
         updateLiveSynthetic(deltaNanos);
@@ -153,22 +169,48 @@ public final class FrameBenchRecorder {
         return n;
     }
 
-    /** Frames per second over the rolling last 1 second. */
-    public synchronized double liveFps() {
+    /**
+     * Mean frame delta (ns) over the rolling 1-second window, dropping isolated
+     * capture/GC stall spikes ({@code > 200 ms} and {@code > 3.5x} window median)
+     * only when at least 4 frames in the window are {@code <= 200 ms}.
+     */
+    private double liveFilteredMeanNanos() {
         int n = collectLiveWindow();
         if (n == 0) return 0.0;
+        int fastCount = 0;
+        for (int i = 0; i < n; i++) {
+            if (liveScratch[i] <= LIVE_SPIKE_NS) fastCount++;
+        }
+        boolean filter = fastCount >= 4;
+        double spikeLimit = 0.0;
+        if (filter) {
+            Arrays.sort(liveScratch, 0, n);
+            double median = (n & 1) == 1
+                    ? liveScratch[n >>> 1]
+                    : liveScratch[(n >>> 1) - 1] * 0.5 + liveScratch[n >>> 1] * 0.5;
+            spikeLimit = median * 3.5;
+        }
         long sum = 0L;
-        for (int i = 0; i < n; i++) sum += liveScratch[i];
-        return sum <= 0L ? 0.0 : (n * 1_000_000_000.0) / sum;
+        int kept = 0;
+        for (int i = 0; i < n; i++) {
+            long d = liveScratch[i];
+            if (filter && d > LIVE_SPIKE_NS && d > spikeLimit) continue;
+            sum += d;
+            kept++;
+        }
+        return kept == 0 ? 0.0 : sum / (double) kept;
     }
 
-    /** Average frame time in ms over the rolling last 1 second. */
+    /** Frames per second over the rolling last 1 second (excluding isolated stall spikes). */
+    public synchronized double liveFps() {
+        double meanNs = liveFilteredMeanNanos();
+        return meanNs <= 0.0 ? 0.0 : 1_000_000_000.0 / meanNs;
+    }
+
+    /** Average frame time in ms over the rolling last 1 second (excluding isolated stall spikes). */
     public synchronized double liveAvgMs() {
-        int n = collectLiveWindow();
-        if (n == 0) return 0.0;
-        long sum = 0L;
-        for (int i = 0; i < n; i++) sum += liveScratch[i];
-        return sum / (n * 1_000_000.0);
+        double meanNs = liveFilteredMeanNanos();
+        return meanNs <= 0.0 ? 0.0 : meanNs / 1_000_000.0;
     }
 
     /** 95th percentile frame time in ms over the rolling last 1 second. */

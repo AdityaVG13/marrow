@@ -20,7 +20,9 @@ import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.stb.STBImage;
 import org.lwjgl.system.MemoryStack;
@@ -394,9 +396,8 @@ public final class BloodstreamPipeline {
                         int gTop = pixels.get(1) & 0xFF; // green byte: top-left 0, bottom-left 255
                         flipRows = gTop > 128;
                     }
-                    GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
                     if (!flipRows) {
-                        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
+                        safeTexImage2DRgba8(w, h, pixels);
                     } else {
                         byte[] inBytes = new byte[w * h * 4];
                         pixels.get(0, inBytes);
@@ -407,9 +408,8 @@ public final class BloodstreamPipeline {
                         }
                         ByteBuffer uploadBuf = BufferUtils.createByteBuffer(outBytes.length);
                         uploadBuf.put(outBytes).flip();
-                        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, uploadBuf);
+                        safeTexImage2DRgba8(w, h, uploadBuf);
                     }
-                    GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
                     STBImage.stbi_image_free(pixels);
                     ok = true;
                 }
@@ -425,10 +425,33 @@ public final class BloodstreamPipeline {
             java.util.Arrays.fill(white, (byte) 0xFF);
             ByteBuffer fb = BufferUtils.createByteBuffer(white.length);
             fb.put(white).flip();
-            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, fb);
+            safeTexImage2DRgba8(w, h, fb);
         }
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, 0);
         return tex;
+    }
+
+    /** Uploads tightly-packed RGBA8 bytes after clearing any dirty UNPACK pixel-store / PBO state (prevents NVIDIA OOB reads). */
+    private static void safeTexImage2DRgba8(int w, int h, ByteBuffer data) {
+        int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+        int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+        int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+        int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+        if (prevPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+        try {
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, data);
+        } finally {
+            GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+            if (prevPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevPbo);
+        }
     }
 
     private void loadTextures() {

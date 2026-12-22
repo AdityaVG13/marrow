@@ -863,8 +863,12 @@ static BOOL renderSlide(NSDictionary *slide, NSString *outPath) {
     CGContextSetShouldAntialias(ctx, true);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
-    CGContextFillRect(ctx, CGRectMake(0, 0, iw, ih));
+    if (flag(slide[@"transparent"])) {
+        CGContextClearRect(ctx, CGRectMake(0, 0, iw, ih));
+    } else {
+        CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+        CGContextFillRect(ctx, CGRectMake(0, 0, iw, ih));
+    }
 
     // Flip to top-left origin
     CGContextTranslateCTM(ctx, 0, H);

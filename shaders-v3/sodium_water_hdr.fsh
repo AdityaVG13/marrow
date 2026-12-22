@@ -282,11 +282,11 @@ vec3 bsSkyReflection(Pack P, vec3 R, vec3 wRel, vec3 sunDir, float day, float ra
     }
 
     vec3 refl = bsSkyBase(P, R, sunDir, day, rain);
-    // Warm sun-side corona glow in reflected sky (gated by waterSpecHdr so matte/calm packs never get fake glare)
+    // Warm sun-side corona glow in reflected sky (tightened so troughs stay deep and crisp between glints)
     float cosS = max(dot(R, sunDir), 0.0);
     float specGate = sat(P.waterSpecHdr / 16.0);
     if (specGate > 0.01) {
-        float halo = pow(cosS, 6.0) * 0.24 + pow(cosS, 24.0) * 0.28;
+        float halo = pow(cosS, 10.0) * 0.12 + pow(cosS, 42.0) * 0.16;
         refl += mix(P.sunCol, vec3(1.0, 0.94, 0.80), 0.45) * (halo * (0.35 + 0.55 * P.sunBloom) * specGate * day * (1.0 - 0.75 * rain));
     }
 
@@ -369,7 +369,7 @@ float D_GGX(float NdotH, float rough) {
     float a = rough * rough;
     float a2 = a * a;
     float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * d * d, 1e-7);
+    return a2 / max(PI * d * d, 1e-8);
 }
 
 float G_Smith(float NdotV, float NdotL, float rough) {
@@ -380,19 +380,21 @@ float G_Smith(float NdotV, float NdotL, float rough) {
     return gv * gl;
 }
 
-// ---- 4-octave animated directional wave height fields (uNoise.g & uNoise.b) ----
-// Split into low (broad swells) and high (fine ripples) so each uses a texel-matched
+// ---- 4-octave animated directional wave height fields (uNoise.g, uNoise.b & uNoise.r) ----
+// Split into low (broad swells) and high (crisp faceted ripples) so each uses a texel-matched
 // finite-difference epsilon (eliminates 8-bit RGBA8 quantization banding, same 12 taps).
 float waterHeightLow(vec2 wp, float t, float freq) {
-    vec2 p1 = (ROT1 * wp) * vec2(0.020, 0.034) * freq + vec2( t * 0.028,  t * 0.014);
-    vec2 p2 = (ROT2 * wp) * vec2(0.046, 0.064) * freq + vec2(-t * 0.041,  t * 0.032) + vec2(0.37, 0.61);
-    return textureLod(uNoise, p1, 0.0).g * 0.46 + textureLod(uNoise, p2, 0.0).g * 0.28;
+    vec2 p1 = (ROT1 * wp) * vec2(0.022, 0.042) * freq + vec2( t * 0.030,  t * 0.015);
+    vec2 p2 = (ROT2 * wp) * vec2(0.056, 0.092) * freq + vec2(-t * 0.045,  t * 0.034) + vec2(0.37, 0.61);
+    return textureLod(uNoise, p1, 0.0).g * 0.38 + textureLod(uNoise, p2, 0.0).g * 0.28;
 }
 
 float waterHeightHigh(vec2 wp, float t, float freq, float midFade, float fineFade) {
-    vec2 p3 = (ROT3 * wp) * vec2(0.112, 0.130) * freq + vec2( t * 0.068, -t * 0.052) + vec2(0.73, 0.19);
-    vec2 p4 = (ROT4 * wp) * vec2(0.245, 0.275) * freq + vec2(-t * 0.095, -t * 0.074) + vec2(0.14, 0.83);
-    return textureLod(uNoise, p3, 0.0).b * (0.16 * midFade) + textureLod(uNoise, p4, 0.0).g * (0.10 * fineFade);
+    vec2 p3 = (ROT3 * wp) * vec2(0.122, 0.178) * freq + vec2( t * 0.074, -t * 0.056) + vec2(0.73, 0.19);
+    vec2 p4 = (ROT4 * wp) * vec2(0.265, 0.365) * freq + vec2(-t * 0.108, -t * 0.082) + vec2(0.14, 0.83);
+    vec4 n4 = textureLod(uNoise, p4, 0.0);
+    float fine = n4.b * 0.52 + n4.r * 0.48;
+    return textureLod(uNoise, p3, 0.0).b * (0.22 * midFade) + fine * (0.14 * fineFade);
 }
 
 // ---- Water shading (matId == 1) ----
@@ -405,30 +407,38 @@ vec4 shadeWater(Pack P, vec3 Ngeom, vec3 viewDir, vec3 wRel, float dist3, float 
     vec3 L      = safeNorm(shadowLightDirWorld.xyz, sunDir);
     vec3 V      = -viewDir;
 
-    // 4-octave animated finite-difference wave normal
+    // 4-octave animated finite-difference wave normal (anisotropic view-aligned micro-facets)
     vec2 wp = cameraPos.xz + wRel.xz;
     float freq = P.waterWaveScale;
     float wt = time * P.waterWaveSpeed;
-    float midFade  = 1.0 / (1.0 + 0.00020 * dist3 * dist3);
-    float fineFade = 1.0 / (1.0 + 0.00095 * dist3 * dist3);
+    float midFade  = 1.0 / (1.0 + 0.000095 * dist3 * dist3);
+    float fineFade = 1.0 / (1.0 + 0.00042 * dist3 * dist3);
     float invFreq = 1.0 / max(freq, 0.4);
-    float epsLow  = (0.36 + dist3 * 0.0040) * invFreq;
-    float epsHigh = (0.085 + dist3 * 0.0012) * invFreq;
+    float epsLow  = (0.30 + dist3 * 0.0028) * invFreq;
+    float epsHigh = (0.072 + dist3 * 0.00075) * invFreq;
 
     float hLC = waterHeightLow(wp, wt, freq);
     float hLX = waterHeightLow(wp + vec2(epsLow, 0.0), wt, freq);
     float hLZ = waterHeightLow(wp + vec2(0.0, epsLow), wt, freq);
 
-    vec2 grad = vec2(hLX - hLC, hLZ - hLC) / epsLow;
+    vec2 gradLow = vec2(hLX - hLC, hLZ - hLC) / epsLow;
+    vec2 gradHigh = vec2(0.0);
     if (midFade > 0.04) {
         float hHC = waterHeightHigh(wp, wt, freq, midFade, fineFade);
         float hHX = waterHeightHigh(wp + vec2(epsHigh, 0.0), wt, freq, midFade, fineFade);
         float hHZ = waterHeightHigh(wp + vec2(0.0, epsHigh), wt, freq, midFade, fineFade);
-        grad += vec2(hHX - hHC, hHZ - hHC) / epsHigh;
+        gradHigh = vec2(hHX - hHC, hHZ - hHC) / epsHigh;
     }
 
-    // Silky smooth horizontal-leaning ocean ripples (no TV-static grain at mid/far range)
-    float slopeAmp = (0.18 + 0.74 * P.waterWaveAmp) * (0.44 + 0.56 / (1.0 + dist3 * 0.014));
+    // Stretch wave micro-facets horizontally relative to view so reflections break into crisp sparkling ribbons
+    vec2 vFwd = distXZ > 1e-4 ? (wRel.xz / distXZ) : vec2(0.0, -1.0);
+    vec2 vRight = vec2(-vFwd.y, vFwd.x);
+    float gFwd = dot(gradLow, vFwd) * 1.12 + dot(gradHigh, vFwd) * 1.48;
+    float gRight = dot(gradLow, vRight) * 0.92 + dot(gradHigh, vRight) * 0.78;
+    vec2 grad = vFwd * gFwd + vRight * gRight;
+
+    // Crisp faceted ocean ripples with smooth distance attenuation (zero TV-static grain at far range)
+    float slopeAmp = (0.16 + 0.88 * P.waterWaveAmp) * (0.50 + 0.50 / (1.0 + dist3 * 0.011));
     vec3 Nwave = safeNorm(vec3(-grad.x * slopeAmp, 1.0, -grad.y * slopeAmp), vec3(0.0, 1.0, 0.0));
 
     // Preserve smooth geometric normal on vertical waterfall faces & extreme grazing angles
@@ -489,21 +499,23 @@ vec4 shadeWater(Pack P, vec3 Ngeom, vec3 viewDir, vec3 wRel, float dist3, float 
             float VdotH = max(dot(V, H), 0.0);
             float Fspec = max(F0, 0.03) + (1.0 - max(F0, 0.03)) * pow(1.0 - VdotH, 4.0);
 
-            // Mild geometric roughness widening with distance to prevent sub-pixel strobe
+            // Tight crisp sparkling primary GGX lobe + restrained warm secondary sheen (no blurry cone)
             float rBase = P.waterRoughness;
-            float r1 = sqrt(rBase * rBase + min(dist3 * dist3 * 0.8e-7, 0.0018));
-            float r2 = clamp(r1 * 2.6, 0.06, 0.78);
+            float rTight = max(0.018, rBase * 0.42);
+            float r1 = sqrt(rTight * rTight + min(dist3 * dist3 * 0.28e-7, 0.00048));
+            float r2 = clamp(r1 * 2.7, 0.07, 0.52);
 
             float denom = max(4.0 * NdotV * NdotL, 1e-4);
-            float lobe1 = (D_GGX(NdotH, r1) * G_Smith(NdotV, NdotL, r1) / denom) * NdotL;
+            float lobe1 = min((D_GGX(NdotH, r1) * G_Smith(NdotV, NdotL, r1) / denom) * NdotL, 28.0);
             float lobe2 = (D_GGX(NdotH, r2) * G_Smith(NdotV, NdotL, r2) / denom) * NdotL;
+            float sparkle = 1.0 + 1.35 * smoothstep(0.9985, 0.99985, NdotH);
 
             float radScale = mix(P.moonI * 0.18, 1.0, day) * P.waterSpecHdr
                            * shadowVis * skyMask * (1.0 - 0.82 * rain) * (1.0 - borderFog * 0.85);
             vec3 sunHue = mix(P.sunCol / sunLum, vec3(1.0, 0.92, 0.70), 0.55);
-            vec3 coreTint = mix(P.moonCol, mix(sunHue, vec3(1.0, 0.96, 0.78), 0.50), day);
-            vec3 haloTint = mix(P.moonCol, mix(sunHue, vec3(1.0, 0.82, 0.46), 0.52), day);
-            specCol = (coreTint * lobe1 + haloTint * (0.28 * lobe2)) * Fspec * radScale;
+            vec3 coreTint = mix(P.moonCol, mix(sunHue, vec3(1.0, 0.98, 0.86), 0.56), day);
+            vec3 haloTint = mix(P.moonCol, mix(sunHue, vec3(1.0, 0.78, 0.38), 0.58), day);
+            specCol = (coreTint * (lobe1 * sparkle * 1.25) + haloTint * (0.042 * lobe2)) * Fspec * radScale;
         }
     }
 

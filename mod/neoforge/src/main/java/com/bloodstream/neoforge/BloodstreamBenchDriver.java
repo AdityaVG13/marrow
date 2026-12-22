@@ -9,17 +9,21 @@ import com.bloodstream.v2.BloodstreamProfiler;
 import com.bloodstream.v2.BloodstreamV2State;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ReceivingLevelScreen;
 import net.minecraft.client.gui.screens.worldselection.WorldOpenFlows;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
@@ -39,15 +43,20 @@ import org.lwjgl.opengl.GL30;
 import org.lwjgl.stb.STBImageWrite;
 import org.slf4j.Logger;
 
+import java.io.BufferedWriter;
+import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -67,7 +76,66 @@ public final class BloodstreamBenchDriver {
         return Boolean.parseBoolean(System.getProperty("bloodstream.bench", "false"));
     }
 
-    private enum Phase { INIT, OPEN_WORLD, WAIT_LEVEL, WAIT_CHUNKS, STABILIZE, NEXT_STEP, MEASURING, SHOWCASE, DONE }
+    private enum Phase { INIT, OPEN_WORLD, WAIT_LEVEL, WAIT_CHUNKS, STABILIZE, NEXT_STEP, MEASURING, SHOWCASE, DEMO_PREP, DEMO_RECORDING, SCOUT, DONE }
+
+    private static final class CameraKey {
+        double t;
+        double x, y, z;
+        float yaw, pitch;
+    }
+
+    private static final class DemoEvent {
+        double t;
+        int order;
+        String type = "";
+        JsonObject raw;
+    }
+
+    private static final class CursorMove {
+        double startT;
+        double dur;
+        float startX, startY;
+        float targetX, targetY;
+        JsonObject target;
+        boolean resolved = false;
+        boolean startedWhenDrawerOpened = false;
+        int resolveAttempts = 0;
+    }
+
+    private static final class SliderDrag {
+        double startT;
+        double dur;
+        String label = "";
+        boolean hasFromFrac = false;
+        float fromFrac = 0f;
+        float toFrac = 0.5f;
+        boolean started = false;
+        int resolveAttempts = 0;
+        float sx, sy, ex, lastX;
+    }
+
+    private static final class SplitAnim {
+        double startT;
+        double dur;
+        float fromX, toX;
+    }
+
+    private static final class ScoutShot {
+        String name = "";
+        double x, y, z;
+        float yaw, pitch;
+        boolean hasTime = false;
+        long time = 1500L;
+        int pack = -1;
+        int profile = -1;
+        int waitTicks = 25;
+        ResourceKey<Level> dimension = Level.OVERWORLD;
+        boolean hideHud = true;
+        int state = 0; // 0 setup, 1 waiting, 2 shot requested
+        int wait = 0;
+        int dimWait = 0;
+        int dimArriveWait = 0;
+    }
 
     private static final class Step {
         int kind; // 0 vanilla, 1 bloodstream pack, 2 iris zip
@@ -139,10 +207,98 @@ public final class BloodstreamBenchDriver {
     private double spawnX = 0.5, spawnY = 96, spawnZ = 0.5;
     private float spawnYaw = -88.0f;
     private float spawnPitch = 5.0f;
+    private static final int DIM_CHANGE_EXTRA_TICKS = 60;
+    private ResourceKey<Level> targetDimension = Level.OVERWORLD;
+    private int dimensionExtraWait = 0;
+    private int dimensionArriveWait = 0;
+    private boolean buildScenic = false;
+    private boolean buildScenicForce = false;
+    private boolean scenicBuildStarted = false;
+    private boolean scenicBuildDone = false;
+    private CompletableFuture<Boolean> scenicBuildFuture = null;
     private int irisSettleTicks = 0;
     private boolean irisStarted = false;
     private boolean irisHudHidden = false;
     private boolean resume = false;
+
+    // Demo / scout configuration & state
+    private String demoScriptPath = "";
+    private ResourceKey<Level> demoDimension = Level.OVERWORLD;
+    private boolean hideHand = false;
+    private boolean hideHud = Boolean.parseBoolean(prop("hideHud", "false"));
+    private boolean demoHideHud = true;
+    private boolean demoHideGui = true;
+    private int demoGuiScale = -1;
+    private Path demoOutMp4;
+    private Path demoOutMeta;
+    private Path demoOutSummary;
+    private int demoWidth = 1920;
+    private int demoHeight = 1080;
+    private int demoFps = 60;
+    private boolean demoFixedStep = false;
+    private boolean demoNoRecord = false;
+    private int demoFrameIdx = 0;
+    private int demoTotalFrames = 0;
+    private double demoTimeOffset = 12.0;
+    private double demoDurationSec = 10.0;
+    private String demoIrisZip = "";
+    private boolean demoIsIris = false;
+    private boolean demoIsVanilla = false;
+    private static final int DEMO_WARMUP_FRAMES_PER_PACK = 4;
+    private static final int DEMO_WARMUP_SETTLE_FRAMES = 10;
+    private int demoInitialPack = -1;
+    private final List<Integer> demoWarmupPacks = new ArrayList<>();
+    private int demoWarmupPackIdx = -1;
+    private int demoWarmupFrameInPack = 0;
+    private int demoWarmupSettleLeft = 0;
+    private int demoWarmupRestorePack = 0;
+    private boolean demoWarmupActive = false;
+    private int demoProfileIdx = 1;
+    private double demoDayTimeRate = 0.0;
+    private IrisInfo demoIrisInfo = null;
+
+    private final List<CameraKey> demoCamera = new ArrayList<>();
+    private double[] camTs, camXs, camYs, camZs, camYaws, camPitches;
+    private double[] camMxs, camMys, camMzs, camMyaws, camMpitches;
+    private final List<DemoEvent> demoEvents = new ArrayList<>();
+    private int demoEventIndex = 0;
+
+    private int demoPrepTicks = 0;
+    private int demoPrepNeedTicks = 40;
+    private boolean demoPrepConfigured = false;
+    private boolean demoStarted = false;
+    private long demoStartNs = 0L;
+    private long demoLastFrameNs = 0L;
+    private long demoPrevPostNs = 0L;
+    private double demoBaseDayTime = 1500.0;
+    private double demoTimeAnchorSec = 0.0;
+    private long demoLastServerDayTime = Long.MIN_VALUE;
+    private int demoSrcW = 0;
+    private int demoSrcH = 0;
+    private int demoMetaLines = 0;
+    private AsyncPboRecorder pboRecorder = null;
+    private BufferedWriter demoMetaWriter = null;
+
+    private boolean demoCursorActive = false;
+    private float demoMx = 0f;
+    private float demoMy = 0f;
+    private boolean demoPressed = false;
+    private float demoClickRipple = 0f;
+    private double demoClickReleaseT = -1.0;
+    private boolean demoDrawerOpenedThisFrame = false;
+    private CursorMove demoCursorMove = null;
+    private SliderDrag demoSliderDrag = null;
+    private SplitAnim demoSplitAnim = null;
+
+    private final List<ScoutShot> scoutShots = new ArrayList<>();
+    private int scoutIndex = 0;
+    private String scoutIrisZip = "";
+    private int scoutDefaultProfile = 1;
+    private ResourceKey<Level> scoutDefaultDimension = Level.OVERWORLD;
+    private boolean scoutHideHud = true;
+    private boolean scoutIrisConfigured = false;
+    private int scoutIrisWait = 0;
+    private int scoutIrisNeed = 0;
 
     public BloodstreamBenchDriver(Minecraft mc, BloodstreamPipeline pipeline, FrameBenchRecorder recorder) {
         this.mc = mc;
@@ -171,10 +327,14 @@ public final class BloodstreamBenchDriver {
     public void init() {
         Path gameDir = mc.gameDirectory.toPath().toAbsolutePath();
         mode = prop("mode", "bloodstream").toLowerCase(Locale.ROOT);
-        if (!mode.equals("vanilla") && !mode.equals("iris") && !mode.equals("bloodstream") && !mode.equals("showcase")) {
+        if (!mode.equals("vanilla") && !mode.equals("iris") && !mode.equals("bloodstream")
+                && !mode.equals("showcase") && !mode.equals("demo") && !mode.equals("scout")) {
             LOG.warn("[BloodstreamBench] Unknown mode '{}', using bloodstream", mode);
             mode = "bloodstream";
         }
+        demoScriptPath = prop("demoScript", "");
+        hideHand = propBool("hideHand", false);
+        hideHud = propBool("hideHud", false);
         packsSpec = prop("packs", "1");
         irisListPath = prop("irisList", "");
         profileName = prop("profile", "pulse").toLowerCase(Locale.ROOT);
@@ -189,7 +349,15 @@ public final class BloodstreamBenchDriver {
         outDir = outDir.toAbsolutePath().normalize();
         shotsDir = outDir.resolve("shots");
         screenshots = propBool("screenshots", true);
-        worldName = prop("world", "blood_bench");
+        String scenicProp = prop("buildScenic", "").toLowerCase(Locale.ROOT);
+        buildScenicForce = scenicProp.equals("force");
+        buildScenic = buildScenicForce || scenicProp.equals("true") || scenicProp.equals("1");
+        worldName = prop("world", buildScenic ? DemoScenicBuilder.DEFAULT_WORLD : "blood_bench");
+        if (buildScenic && DemoScenicBuilder.PROTECTED_WORLD.equalsIgnoreCase(worldName)) {
+            LOG.error("[BloodstreamBench] Refusing -Dbloodstream.bench.buildScenic on protected world '{}' - disabling buildScenic", worldName);
+            buildScenic = false;
+            buildScenicForce = false;
+        }
         targetTime = propLong("time", 1500L);
         quit = propBool("quit", true);
         resume = Boolean.parseBoolean(System.getProperty("bloodstream.bench.resume", "false"));
@@ -203,7 +371,9 @@ public final class BloodstreamBenchDriver {
         }
         try {
             Files.createDirectories(outDir);
-            Files.createDirectories(shotsDir);
+            if (!mode.equals("demo") && !mode.equals("scout")) {
+                Files.createDirectories(shotsDir);
+            }
         } catch (Throwable t) {
             LOG.error("[BloodstreamBench] cannot create outDir {}", outDir, t);
         }
@@ -236,9 +406,10 @@ public final class BloodstreamBenchDriver {
         if (!mode.equals("vanilla") && !mode.equals("iris")) {
             BloodstreamProfiler.get().setBenchEnabled(true);
         }
-        LOG.info("[BloodstreamBench] INIT mode={} packs={} profile={} rd={} warmup={} frames={} shots={} outDir={} world={} time={} quit={} pos={}",
+        LOG.info("[BloodstreamBench] INIT mode={} packs={} profile={} rd={} warmup={} frames={} shots={} outDir={} world={} time={} quit={} pos={} buildScenic={}",
                 mode, packsSpec, profileName, renderDistance, warmup, frames, screenshots, outDir, worldName, targetTime, quit,
-                customPos ? (spawnX + "," + spawnY + "," + spawnZ + "," + spawnYaw + "," + spawnPitch) : "auto");
+                customPos ? (spawnX + "," + spawnY + "," + spawnZ + "," + spawnYaw + "," + spawnPitch) : "auto",
+                buildScenicForce ? "force" : buildScenic);
     }
 
     private void bloodstream$setBypassed(boolean bypassed) {
@@ -247,7 +418,8 @@ public final class BloodstreamBenchDriver {
     }
 
     public boolean isIrisMode() { return mode.equals("iris"); }
-    public boolean hidesHud() { return irisHudHidden || mode.equals("iris"); }
+    public boolean hidesHand() { return hideHand || mode.equals("demo") || mode.equals("scout"); }
+    public boolean hidesHud() { return hideHud || irisHudHidden || mode.equals("iris") || (mode.equals("demo") && demoHideHud) || (mode.equals("scout") && scoutHideHud); }
 
     private static int parseProfile(String p) {
         return switch (p) {
@@ -275,9 +447,12 @@ public final class BloodstreamBenchDriver {
                 case NEXT_STEP -> tickNextStep();
                 case MEASURING -> tickMeasuring();
                 case SHOWCASE -> tickShowcase();
+                case DEMO_PREP -> tickDemoPrep();
+                case DEMO_RECORDING -> tickDemoRecording();
+                case SCOUT -> tickScout();
                 case DONE -> tickDone();
             }
-            if (teleported) keepPlayerFrozen();
+            if (teleported && (phase != Phase.DEMO_RECORDING || demoCamera.isEmpty())) keepPlayerFrozen();
         } catch (Throwable t) {
             LOG.error("[BloodstreamBench] tick error in phase {}", phase, t);
         }
@@ -308,6 +483,16 @@ public final class BloodstreamBenchDriver {
             state.snapTransition();
             disableIrisQuietly();
             buildShowcaseItems(state);
+        } else if (mode.equals("demo")) {
+            if (!loadDemoScript(state)) {
+                phase = Phase.DONE;
+                return;
+            }
+        } else if (mode.equals("scout")) {
+            if (!loadScoutScript(state)) {
+                phase = Phase.DONE;
+                return;
+            }
         } else if (mode.equals("iris")) {
             bloodstream$setBypassed(true);
             setVanillaFancyClouds();
@@ -338,10 +523,20 @@ public final class BloodstreamBenchDriver {
             LOG.info("[BloodstreamBench] opening existing world '{}'", worldName);
             wof.openWorld(worldName, () -> LOG.error("[BloodstreamBench] openWorld error for '{}'", worldName));
         } else {
-            LOG.info("[BloodstreamBench] creating fresh Creative Peaceful world '{}' seed=888888", worldName);
+            boolean isScenicWorld = DemoScenicBuilder.DEFAULT_WORLD.equals(worldName)
+                    || (buildScenic && !DemoScenicBuilder.PROTECTED_WORLD.equalsIgnoreCase(worldName));
+            long seed = isScenicWorld ? DemoScenicBuilder.SCENIC_SEED : 888888L;
+            LOG.info("[BloodstreamBench] creating fresh Creative Peaceful world '{}' seed={}", worldName, seed);
             GameRules rules = new GameRules();
+            if (isScenicWorld) {
+                rules.getRule(GameRules.RULE_DAYLIGHT).set(false, null);
+                rules.getRule(GameRules.RULE_WEATHER_CYCLE).set(false, null);
+                rules.getRule(GameRules.RULE_DOMOBSPAWNING).set(false, null);
+                rules.getRule(GameRules.RULE_DOFIRETICK).set(false, null);
+                rules.getRule(GameRules.RULE_DO_VINES_SPREAD).set(false, null);
+            }
             LevelSettings settings = new LevelSettings(worldName, GameType.CREATIVE, false, Difficulty.PEACEFUL, true, rules, WorldDataConfiguration.DEFAULT);
-            WorldOptions options = new WorldOptions(888888L, true, false);
+            WorldOptions options = new WorldOptions(seed, true, false);
             wof.createFreshLevel(worldName, settings, options, WorldPresets::createNormalWorldDimensions, mc.screen);
         }
         phase = Phase.WAIT_LEVEL;
@@ -349,9 +544,47 @@ public final class BloodstreamBenchDriver {
     }
 
     private void tickWaitLevel() {
+        if (scenicBuildStarted && !scenicBuildDone) {
+            waitTicks++;
+            if (scenicBuildFuture != null && !scenicBuildFuture.isDone()) {
+                if (waitTicks % 100 == 0) {
+                    LOG.info("[BloodstreamBench] waiting for DemoScenicBuilder on server thread ({} ticks)...", waitTicks);
+                }
+                return;
+            }
+            try {
+                boolean built = scenicBuildFuture != null && Boolean.TRUE.equals(scenicBuildFuture.get());
+                LOG.info("[BloodstreamBench] DemoScenicBuilder complete (built={}, world='{}', out={})",
+                        built, worldName, resolveScenicScenesPath());
+            } catch (Throwable t) {
+                LOG.error("[BloodstreamBench] DemoScenicBuilder failed", t);
+            }
+            scenicBuildFuture = null;
+            scenicBuildDone = true;
+            configureServerWorld();
+            phase = Phase.WAIT_CHUNKS;
+            waitTicks = 0;
+            return;
+        }
         waitTicks++;
         boolean ready = mc.level != null && mc.player != null && mc.screen == null && mc.getSingleplayerServer() != null;
         if (ready && waitTicks > 5) {
+            if (buildScenic && !scenicBuildDone && (mode.equals("scout") || mode.equals("demo"))) {
+                if (DemoScenicBuilder.PROTECTED_WORLD.equalsIgnoreCase(worldName)) {
+                    LOG.error("[BloodstreamBench] skipping DemoScenicBuilder on protected world '{}'", worldName);
+                    scenicBuildDone = true;
+                } else {
+                    IntegratedServer server = mc.getSingleplayerServer();
+                    Path outScenes = resolveScenicScenesPath();
+                    boolean force = buildScenicForce;
+                    scenicBuildStarted = true;
+                    waitTicks = 0;
+                    LOG.info("[BloodstreamBench] launching DemoScenicBuilder on server thread (world='{}', out={}, force={})",
+                            worldName, outScenes, force);
+                    scenicBuildFuture = server.submit(() -> DemoScenicBuilder.buildAll(server, outScenes, force));
+                    return;
+                }
+            }
             LOG.info("[BloodstreamBench] world loaded after {} ticks; configuring time/weather", waitTicks);
             configureServerWorld();
             phase = Phase.WAIT_CHUNKS;
@@ -378,15 +611,39 @@ public final class BloodstreamBenchDriver {
 
     private void tickStabilize() {
         configureServerWorld();
+        if (!isInTargetDimension()) {
+            dimensionArriveWait++;
+            if (dimensionArriveWait < 600) return;
+            LOG.warn("[BloodstreamBench] timed out waiting to enter dimension '{}' (current={})",
+                    dimensionName(targetDimension), mc.level != null ? mc.level.dimension().location() : "null");
+        } else {
+            dimensionArriveWait = 0;
+        }
         keepPlayerFrozen();
+        if (dimensionExtraWait > 0) {
+            dimensionExtraWait--;
+            return;
+        }
         stabilizeTicks++;
         // Let Sodium compile visible chunks + integrated server settle before measuring.
         int need = renderDistance >= 24 ? 240 : 120;
         if (stabilizeTicks < need) return;
-        LOG.info("[BloodstreamBench] stabilized at ({}, {}, {}) yaw={} pitch={} ticks={}", spawnX, spawnY, spawnZ, spawnYaw, spawnPitch, stabilizeTicks);
+        LOG.info("[BloodstreamBench] stabilized dim={} at ({}, {}, {}) yaw={} pitch={} ticks={}",
+                dimensionName(targetDimension), spawnX, spawnY, spawnZ, spawnYaw, spawnPitch, stabilizeTicks);
         if (mode.equals("showcase")) {
             phase = Phase.SHOWCASE;
             showIndex = 0;
+        } else if (mode.equals("demo")) {
+            phase = Phase.DEMO_PREP;
+            demoPrepTicks = 0;
+            demoPrepConfigured = false;
+            demoWarmupActive = false;
+        } else if (mode.equals("scout")) {
+            phase = Phase.SCOUT;
+            scoutIndex = 0;
+            scoutIrisConfigured = false;
+            scoutIrisWait = 0;
+            scoutIrisNeed = 0;
         } else {
             phase = Phase.NEXT_STEP;
         }
@@ -491,8 +748,14 @@ public final class BloodstreamBenchDriver {
     }
 
     private void failAndQuit() {
+        stopDemoRecorderQuietly();
+        if (demoCursorActive) {
+            demoCursorActive = false;
+            BloodstreamDrawerScreen.clearDemoCursor();
+        }
         try {
-            writeSummary(true, "timeout");
+            if (mode.equals("demo") || mode.equals("scout")) writeDemoErrorSummary("timeout");
+            else writeSummary(true, "timeout");
         } catch (Throwable ignored) {
             // best effort
         }
@@ -602,7 +865,16 @@ public final class BloodstreamBenchDriver {
 
     private void chooseSpawnAndTeleport() {
         if (customPos) {
-            LOG.info("[BloodstreamBench] custom spawn point ({}, {}, {}) yaw={} pitch={}", spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
+            LOG.info("[BloodstreamBench] custom spawn point dim={} ({}, {}, {}) yaw={} pitch={}",
+                    dimensionName(targetDimension), spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
+            teleportPlayer();
+            return;
+        }
+        if (targetDimension != null && !targetDimension.equals(Level.OVERWORLD)) {
+            spawnX = 0.5;
+            spawnY = targetDimension.equals(Level.NETHER) ? 48.0 : 80.0;
+            spawnZ = 0.5;
+            LOG.info("[BloodstreamBench] default {} spawn ({}, {}, {})", dimensionName(targetDimension), spawnX, spawnY, spawnZ);
             teleportPlayer();
             return;
         }
@@ -631,44 +903,112 @@ public final class BloodstreamBenchDriver {
         teleportPlayer();
     }
 
+    private boolean isInTargetDimension() {
+        ResourceKey<Level> want = targetDimension != null ? targetDimension : Level.OVERWORLD;
+        return mc.level != null && mc.player != null
+                && mc.level.dimension().equals(want)
+                && !(mc.screen instanceof ReceivingLevelScreen);
+    }
+
+    private static ResourceKey<Level> parseDimension(String raw, ResourceKey<Level> def) {
+        if (raw == null || raw.isBlank()) return def;
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        return switch (s) {
+            case "overworld", "minecraft:overworld", "0" -> Level.OVERWORLD;
+            case "nether", "the_nether", "minecraft:the_nether", "-1" -> Level.NETHER;
+            case "end", "the_end", "minecraft:the_end", "1" -> Level.END;
+            default -> {
+                LOG.warn("[BloodstreamBench] unknown dimension '{}', using {}", raw, dimensionName(def));
+                yield def;
+            }
+        };
+    }
+
+    private static String dimensionName(ResourceKey<Level> dim) {
+        if (dim == Level.NETHER) return "nether";
+        if (dim == Level.END) return "end";
+        return "overworld";
+    }
+
+    private Path resolveScenicScenesPath() {
+        Path dir = mc.gameDirectory.toPath().toAbsolutePath().normalize();
+        for (int i = 0; i < 6 && dir != null; i++) {
+            if (Files.isDirectory(dir.resolve("bench"))) {
+                return dir.resolve("bench").resolve("demo-scenic").resolve("scenes.json").normalize();
+            }
+            dir = dir.getParent();
+        }
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+        for (int i = 0; i < 3 && cwd != null; i++) {
+            if (Files.isDirectory(cwd.resolve("bench"))) {
+                return cwd.resolve("bench").resolve("demo-scenic").resolve("scenes.json").normalize();
+            }
+            cwd = cwd.getParent();
+        }
+        return mc.gameDirectory.toPath().toAbsolutePath().normalize().resolve("bench").resolve("demo-scenic").resolve("scenes.json");
+    }
+
     private void teleportPlayer() {
         LocalPlayer p = mc.player;
         if (p == null) return;
-        p.moveTo(spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
-        p.setPos(spawnX, spawnY, spawnZ);
-        p.setYRot(spawnYaw);
-        p.setXRot(spawnPitch);
-        p.yRotO = spawnYaw;
-        p.xRotO = spawnPitch;
-        p.yHeadRot = spawnYaw;
-        p.yHeadRotO = spawnYaw;
-        p.setDeltaMovement(0, 0, 0);
-        p.fallDistance = 0f;
-        Abilities ab = p.getAbilities();
-        ab.flying = true;
-        ab.mayfly = true;
-        p.onUpdateAbilities();
+        final ResourceKey<Level> dim = targetDimension != null ? targetDimension : Level.OVERWORLD;
+        final double tx = spawnX, ty = spawnY, tz = spawnZ;
+        final float tyaw = spawnYaw, tpitch = spawnPitch;
+        final UUID uuid = p.getUUID();
+        final boolean changingDim = mc.level != null && !mc.level.dimension().equals(dim);
+        if (changingDim) {
+            dimensionExtraWait = DIM_CHANGE_EXTRA_TICKS;
+            dimensionArriveWait = 0;
+            LOG.info("[BloodstreamBench] changing dimension {} -> {} at ({}, {}, {})",
+                    mc.level.dimension().location(), dim.location(), fmt(tx), fmt(ty), fmt(tz));
+        } else {
+            p.moveTo(tx, ty, tz, tyaw, tpitch);
+            p.setPos(tx, ty, tz);
+            p.setYRot(tyaw);
+            p.setXRot(tpitch);
+            p.yRotO = tyaw;
+            p.xRotO = tpitch;
+            p.yHeadRot = tyaw;
+            p.yHeadRotO = tyaw;
+            p.setDeltaMovement(0, 0, 0);
+            p.fallDistance = 0f;
+            Abilities ab = p.getAbilities();
+            ab.flying = true;
+            ab.mayfly = true;
+            p.onUpdateAbilities();
+        }
         IntegratedServer server = mc.getSingleplayerServer();
         if (server != null) {
-            ServerLevel sl = server.overworld();
             server.execute(() -> {
+                ServerLevel sl = server.getLevel(dim);
+                if (sl == null) {
+                    LOG.warn("[BloodstreamBench] server level '{}' unavailable, falling back to overworld", dim.location());
+                    sl = server.overworld();
+                }
                 if (sl == null) return;
-                ServerPlayer sp = server.getPlayerList().getPlayer(p.getUUID());
+                ServerPlayer sp = server.getPlayerList().getPlayer(uuid);
                 if (sp == null) return;
                 Abilities sab = sp.getAbilities();
                 sab.mayfly = true;
                 sab.flying = true;
                 sp.onUpdateAbilities();
-                sp.teleportTo(sl, spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
-                sp.setDeltaMovement(0, 0, 0);
-                sp.fallDistance = 0f;
+                sp.teleportTo(sl, tx, ty, tz, tyaw, tpitch);
+                ServerPlayer spAfter = server.getPlayerList().getPlayer(uuid);
+                if (spAfter != null) {
+                    Abilities sab2 = spAfter.getAbilities();
+                    sab2.mayfly = true;
+                    sab2.flying = true;
+                    spAfter.onUpdateAbilities();
+                    spAfter.setDeltaMovement(0, 0, 0);
+                    spAfter.fallDistance = 0f;
+                }
             });
         }
     }
 
     private void keepPlayerFrozen() {
         LocalPlayer p = mc.player;
-        if (p == null) return;
+        if (p == null || !isInTargetDimension()) return;
         double dx = p.getX() - spawnX, dy = p.getY() - spawnY, dz = p.getZ() - spawnZ;
         if (dx * dx + dy * dy + dz * dz > 0.0004) {
             p.moveTo(spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
@@ -882,6 +1222,17 @@ public final class BloodstreamBenchDriver {
         LOG.info("[BloodstreamBench] MEASURE start {} (warmup={}, frames={})", s.file, warmup, frames);
     }
 
+    /** Called from RenderFrameEvent.Pre before GameRenderer renders the frame. */
+    public void onRenderFramePre() {
+        try {
+            if (phase == Phase.DEMO_RECORDING) {
+                demoFramePre();
+            }
+        } catch (Throwable t) {
+            LOG.error("[BloodstreamBench] pre-frame error", t);
+        }
+    }
+
     /** Called from RenderFrameEvent.Post AFTER recorder.onFrame() has run for this frame. */
     public void onRenderFramePost() {
         try {
@@ -894,6 +1245,10 @@ public final class BloodstreamBenchDriver {
                 }
             } else if (phase == Phase.SHOWCASE) {
                 showcaseFrame();
+            } else if (phase == Phase.DEMO_RECORDING) {
+                demoFramePost();
+            } else if (phase == Phase.SCOUT) {
+                scoutFramePost();
             }
         } catch (Throwable t) {
             LOG.error("[BloodstreamBench] frame error", t);
@@ -1283,6 +1638,1472 @@ public final class BloodstreamBenchDriver {
         sum.add("shots", arr);
         writeJson(outDir.resolve("showcase.json"), sum);
         LOG.info("[BloodstreamBench] showcase complete: {} shots", shotLog.size());
+    }
+
+    // ------------------------------------------------------------------
+    // Demo & scout modes (async PBO 60 fps recorder + scripted camera/UI)
+    // ------------------------------------------------------------------
+
+    public void onLoggingOut() {
+        stopDemoRecorderQuietly();
+        demoWarmupActive = false;
+        if (demoCursorActive) {
+            demoCursorActive = false;
+            demoPressed = false;
+            demoClickRipple = 0f;
+            BloodstreamDrawerScreen.clearDemoCursor();
+        }
+    }
+
+    private void stopDemoRecorderQuietly() {
+        if (pboRecorder != null) {
+            try {
+                pboRecorder.stop();
+            } catch (Throwable t) {
+                LOG.warn("[BloodstreamBench] failed stopping AsyncPboRecorder: {}", t.toString());
+            }
+            pboRecorder = null;
+        }
+        closeDemoMetaWriter();
+    }
+
+    private void closeDemoMetaWriter() {
+        if (demoMetaWriter != null) {
+            try {
+                demoMetaWriter.flush();
+                demoMetaWriter.close();
+            } catch (Throwable t) {
+                LOG.warn("[BloodstreamBench] failed closing demo meta writer: {}", t.toString());
+            }
+            demoMetaWriter = null;
+        }
+    }
+
+    private Path resolveScriptPath() {
+        if (demoScriptPath == null || demoScriptPath.isBlank()) return null;
+        Path p = Path.of(demoScriptPath.trim());
+        if (!p.isAbsolute()) p = mc.gameDirectory.toPath().toAbsolutePath().resolve(p);
+        return p.toAbsolutePath().normalize();
+    }
+
+    private Path resolveOutputPath(String raw, Path def) {
+        if (raw == null || raw.isBlank()) return def;
+        Path p = Path.of(raw.trim());
+        if (!p.isAbsolute()) p = outDir.resolve(p);
+        return p.toAbsolutePath().normalize();
+    }
+
+    private static boolean hasNum(JsonObject o, String key) {
+        return o != null && o.has(key) && o.get(key).isJsonPrimitive() && o.get(key).getAsJsonPrimitive().isNumber();
+    }
+
+    private static String jsonStr(JsonObject o, String key, String def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsString();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static int jsonInt(JsonObject o, String key, int def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsInt();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static long jsonLong(JsonObject o, String key, long def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsLong();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static float jsonFloat(JsonObject o, String key, float def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsFloat();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static double jsonDouble(JsonObject o, String key, double def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsDouble();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static boolean jsonBool(JsonObject o, String key, boolean def) {
+        try {
+            if (o != null && o.has(key) && !o.get(key).isJsonNull()) return o.get(key).getAsBoolean();
+        } catch (Throwable ignored) {
+            // use default
+        }
+        return def;
+    }
+
+    private static int clampInt(int v, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    private static double clamp01(double v) {
+        return v <= 0.0 ? 0.0 : (v >= 1.0 ? 1.0 : v);
+    }
+
+    private static double easeInOutCubic(double u) {
+        double t = clamp01(u);
+        return t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.pow(-2.0 * t + 2.0, 3.0) / 2.0;
+    }
+
+    private static double unwrapAngle(double prev, double next) {
+        double delta = ((next - prev + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+        return prev + delta;
+    }
+
+    private static double[] computeHermiteTangents(double[] ts, double[] vs) {
+        int n = vs.length;
+        double[] m = new double[n];
+        if (n < 3) return m;
+        double[] h = new double[n - 1];
+        double[] d = new double[n - 1];
+        for (int i = 0; i < n - 1; i++) {
+            h[i] = Math.max(0.0, ts[i + 1] - ts[i]);
+            d[i] = h[i] > 1e-9 ? (vs[i + 1] - vs[i]) / h[i] : 0.0;
+        }
+        for (int i = 1; i < n - 1; i++) {
+            if (d[i - 1] * d[i] <= 0.0) {
+                m[i] = 0.0;
+            } else {
+                double w1 = 2.0 * h[i] + h[i - 1];
+                double w2 = h[i] + 2.0 * h[i - 1];
+                double denom = (w1 / d[i - 1]) + (w2 / d[i]);
+                m[i] = Math.abs(denom) > 1e-12 ? (w1 + w2) / denom : 0.0;
+            }
+        }
+        return m;
+    }
+
+    private static double evalHermite(double t, double[] ts, double[] vs, double[] ms, int i) {
+        double h = ts[i + 1] - ts[i];
+        if (h <= 1e-9) return vs[i + 1];
+        double u = clamp01((t - ts[i]) / h);
+        double u2 = u * u;
+        double u3 = u2 * u;
+        double h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        double h10 = u3 - 2.0 * u2 + u;
+        double h01 = -2.0 * u3 + 3.0 * u2;
+        double h11 = u3 - u2;
+        return h00 * vs[i] + h10 * h * ms[i] + h01 * vs[i + 1] + h11 * h * ms[i + 1];
+    }
+
+    private int resolvePackField(BloodState state, JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return -1;
+        JsonElement el = obj.get(key);
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isNumber()) return clampInt(prim.getAsInt(), 0, PackEntry.SLOTS - 1);
+            if (prim.isString()) return resolvePackIndex(state, prim.getAsString());
+        }
+        return -1;
+    }
+
+    private static int parseProfileField(JsonObject obj, String key, int def) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
+        JsonElement el = obj.get(key);
+        if (el.isJsonPrimitive()) {
+            JsonPrimitive prim = el.getAsJsonPrimitive();
+            if (prim.isNumber()) return clampInt(prim.getAsInt(), 0, 4);
+            if (prim.isString()) return parseProfile(prim.getAsString().trim().toLowerCase(Locale.ROOT));
+        }
+        return def;
+    }
+
+    private static void appendJsonEscaped(StringBuilder sb, String s) {
+        if (s == null) return;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    else sb.append(c);
+                }
+            }
+        }
+    }
+
+    private static int dimensionId(Level level) {
+        if (level.dimension() == Level.NETHER) return -1;
+        if (level.dimension() == Level.END) return 1;
+        return 0;
+    }
+
+    private boolean chunksNear(double x, double z) {
+        ClientLevel level = mc.level;
+        if (level == null) return false;
+        int bx = (int) Math.floor(x);
+        int bz = (int) Math.floor(z);
+        int[][] pts = {{0, 0}, {16, 0}, {-16, 0}, {0, 16}, {0, -16}, {24, 24}, {-24, -24}};
+        for (int[] p : pts) {
+            if (!level.hasChunkAt(new BlockPos(bx + p[0], 80, bz + p[1]))) return false;
+        }
+        return true;
+    }
+
+    private boolean loadDemoScript(BloodState state) {
+        Path scriptPath = resolveScriptPath();
+        if (scriptPath == null || !Files.isRegularFile(scriptPath)) {
+            LOG.error("[BloodstreamBench] demo mode requires valid -Dbloodstream.bench.demoScript (got '{}')", demoScriptPath);
+            writeDemoErrorSummary("missing demoScript: " + demoScriptPath);
+            return false;
+        }
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(scriptPath, StandardCharsets.UTF_8)).getAsJsonObject();
+            String scriptOutDir = jsonStr(root, "outDir", "");
+            if (!scriptOutDir.isBlank()) {
+                outDir = resolveOutputPath(scriptOutDir, outDir);
+                Files.createDirectories(outDir);
+            }
+            demoOutMp4 = resolveOutputPath(jsonStr(root, "outMp4", ""), outDir.resolve("demo.mp4"));
+            demoOutMeta = resolveOutputPath(jsonStr(root, "outMeta", ""), outDir.resolve("demo_meta.jsonl"));
+            demoOutSummary = resolveOutputPath(jsonStr(root, "outSummary", ""), outDir.resolve("demo_summary.json"));
+            demoWidth = Math.max(2, jsonInt(root, "width", 1920));
+            demoHeight = Math.max(2, jsonInt(root, "height", 1080));
+            demoFps = Math.max(1, hasNum(root, "fps") ? jsonInt(root, "fps", 60) : jsonInt(root, "targetFps", 60));
+            String capMode = jsonStr(root, "captureMode", "realtime").trim().toLowerCase(Locale.ROOT);
+            demoFixedStep = capMode.equals("fixed") || jsonBool(root, "fixedStep", false);
+            demoNoRecord = jsonBool(root, "noRecord", false);
+            demoTimeOffset = jsonDouble(root, "timeOffset", 12.0);
+            demoFrameIdx = 0;
+            demoIrisZip = jsonStr(root, "irisZip", "").trim();
+            demoIsVanilla = demoIrisZip.equalsIgnoreCase("VANILLA");
+            demoIsIris = !demoIrisZip.isEmpty() && !demoIsVanilla;
+            demoProfileIdx = parseProfileField(root, "profile", profileIdx);
+            profileIdx = demoProfileIdx;
+            profileName = BloodKnobs.PROFILE_NAMES[profileIdx].toLowerCase(Locale.ROOT);
+            demoInitialPack = (root.has("initialPack") && !root.get("initialPack").isJsonNull())
+                    ? resolvePackField(state, root, "initialPack") : -1;
+            demoWarmupPacks.clear();
+            if (root.has("warmupPacks") && root.get("warmupPacks").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("warmupPacks")) {
+                    if (el == null || !el.isJsonPrimitive()) continue;
+                    JsonPrimitive prim = el.getAsJsonPrimitive();
+                    int idx = -1;
+                    if (prim.isNumber()) idx = clampInt(prim.getAsInt(), 0, PackEntry.SLOTS - 1);
+                    else if (prim.isString()) idx = resolvePackIndex(state, prim.getAsString());
+                    if (idx >= 0) demoWarmupPacks.add(idx);
+                }
+            }
+            demoDayTimeRate = jsonDouble(root, "dayTimeRate", 0.0);
+            demoHideGui = jsonBool(root, "hideGui", true);
+            demoHideHud = jsonBool(root, "hideHud", true);
+            demoGuiScale = hasNum(root, "guiScale") ? jsonInt(root, "guiScale", -1) : -1;
+
+            if (hasNum(root, "time")) targetTime = jsonLong(root, "time", targetTime);
+            else if (hasNum(root, "initialTime")) targetTime = jsonLong(root, "initialTime", targetTime);
+            if (hasNum(root, "renderDistance")) {
+                renderDistance = Math.max(2, jsonInt(root, "renderDistance", renderDistance));
+                if (mc.options != null) mc.options.renderDistance().set(renderDistance);
+            }
+            if (System.getProperty("bloodstream.bench.world") == null) {
+                String w = jsonStr(root, "world", "").trim();
+                if (!w.isEmpty()) {
+                    if (buildScenic && DemoScenicBuilder.PROTECTED_WORLD.equalsIgnoreCase(w)) {
+                        LOG.warn("[BloodstreamBench] ignoring script world '{}' while buildScenic is enabled (keeping '{}')", w, worldName);
+                    } else {
+                        worldName = w;
+                    }
+                }
+            }
+            demoDimension = parseDimension(jsonStr(root, "dimension", "overworld"), Level.OVERWORLD);
+            targetDimension = demoDimension;
+
+            demoCamera.clear();
+            double maxT = 0.0;
+            if (root.has("camera") && root.get("camera").isJsonArray()) {
+                for (JsonElement el : root.getAsJsonArray("camera")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    CameraKey k = new CameraKey();
+                    k.t = jsonDouble(o, "t", 0.0);
+                    k.x = jsonDouble(o, "x", spawnX);
+                    k.y = jsonDouble(o, "y", spawnY);
+                    k.z = jsonDouble(o, "z", spawnZ);
+                    k.yaw = jsonFloat(o, "yaw", spawnYaw);
+                    k.pitch = jsonFloat(o, "pitch", spawnPitch);
+                    demoCamera.add(k);
+                    if (k.t > maxT) maxT = k.t;
+                }
+            }
+            demoCamera.sort(Comparator.comparingDouble(k -> k.t));
+            int cn = demoCamera.size();
+            if (cn > 0) {
+                camTs = new double[cn];
+                camXs = new double[cn];
+                camYs = new double[cn];
+                camZs = new double[cn];
+                camYaws = new double[cn];
+                camPitches = new double[cn];
+                for (int i = 0; i < cn; i++) {
+                    CameraKey k = demoCamera.get(i);
+                    camTs[i] = k.t;
+                    camXs[i] = k.x;
+                    camYs[i] = k.y;
+                    camZs[i] = k.z;
+                    camYaws[i] = (i == 0) ? k.yaw : unwrapAngle(camYaws[i - 1], k.yaw);
+                    camPitches[i] = k.pitch;
+                }
+                camMxs = computeHermiteTangents(camTs, camXs);
+                camMys = computeHermiteTangents(camTs, camYs);
+                camMzs = computeHermiteTangents(camTs, camZs);
+                camMyaws = computeHermiteTangents(camTs, camYaws);
+                camMpitches = computeHermiteTangents(camTs, camPitches);
+
+                CameraKey k0 = demoCamera.get(0);
+                spawnX = k0.x;
+                spawnY = k0.y;
+                spawnZ = k0.z;
+                spawnYaw = k0.yaw;
+                spawnPitch = k0.pitch;
+                customPos = true;
+            }
+
+            demoEvents.clear();
+            if (root.has("events") && root.get("events").isJsonArray()) {
+                int ord = 0;
+                for (JsonElement el : root.getAsJsonArray("events")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    DemoEvent ev = new DemoEvent();
+                    ev.t = jsonDouble(o, "t", 0.0);
+                    ev.order = ord++;
+                    String ty = jsonStr(o, "type", "");
+                    if (ty.isEmpty()) ty = jsonStr(o, "op", "");
+                    if (ty.isEmpty()) ty = jsonStr(o, "event", "");
+                    ev.type = ty.trim();
+                    ev.raw = o;
+                    demoEvents.add(ev);
+                    if (ev.t > maxT) maxT = ev.t;
+                }
+            }
+            demoEvents.sort(Comparator.comparingDouble((DemoEvent e) -> e.t).thenComparingInt(e -> e.order));
+            demoDurationSec = hasNum(root, "durationSec")
+                    ? Math.max(0.1, jsonDouble(root, "durationSec", 10.0))
+                    : Math.max(5.0, maxT + 2.0);
+
+            if (demoIsIris || demoIsVanilla) {
+                bloodstream$setBypassed(true);
+                setVanillaFancyClouds();
+                BloodstreamProfiler.get().setBenchEnabled(false);
+                irisHudHidden = true;
+                try { state.knobs().showHud = false; } catch (Throwable ignored) {}
+            } else {
+                bloodstream$setBypassed(false);
+                state.setProfile(demoProfileIdx);
+                if (state.hotReloader() != null) state.hotReloader().setProfile(demoProfileIdx);
+                state.snapTransition();
+                disableIrisQuietly();
+            }
+
+            LOG.info("[BloodstreamBench] DEMO script loaded: {} ({}x{}@{}fps dur={}s dim={} camKeys={} events={} irisZip='{}' initialPack={} warmupPacks={} hideHud={} hideGui={} profile={})",
+                    scriptPath, demoWidth, demoHeight, demoFps, fmt(demoDurationSec), dimensionName(demoDimension), demoCamera.size(), demoEvents.size(),
+                    demoIrisZip, demoInitialPack, demoWarmupPacks, demoHideHud, demoHideGui, profileName);
+            return true;
+        } catch (Throwable t) {
+            LOG.error("[BloodstreamBench] failed parsing demoScript '{}'", scriptPath, t);
+            writeDemoErrorSummary("failed parsing demoScript: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private void tickDemoPrep() {
+        if (!demoPrepConfigured) {
+            demoPrepConfigured = true;
+            demoPrepTicks = 0;
+            if (mc.options != null) {
+                mc.options.hideGui = demoHideGui;
+                try { mc.options.bobView().set(false); } catch (Throwable ignored) {}
+                if (demoGuiScale >= 0) {
+                    try {
+                        mc.options.guiScale().set(demoGuiScale);
+                        mc.resizeDisplay();
+                    } catch (Throwable t) {
+                        LOG.warn("[BloodstreamBench] failed applying guiScale={}: {}", demoGuiScale, t.toString());
+                    }
+                }
+            }
+            targetDimension = demoDimension;
+            if (!demoCamera.isEmpty()) {
+                CameraKey k0 = demoCamera.get(0);
+                spawnX = k0.x; spawnY = k0.y; spawnZ = k0.z; spawnYaw = k0.yaw; spawnPitch = k0.pitch;
+                teleportPlayer();
+            } else if (!isInTargetDimension()) {
+                teleportPlayer();
+            }
+            if (demoIsIris) {
+                bloodstream$setBypassed(true);
+                setVanillaFancyClouds();
+                try {
+                    demoIrisInfo = configureIris(true, demoIrisZip);
+                } catch (Throwable t) {
+                    demoIrisInfo = new IrisInfo();
+                    demoIrisInfo.error = t.getClass().getSimpleName() + ": " + t.getMessage();
+                    LOG.error("[BloodstreamBench] demo Iris configure failed for '{}'", demoIrisZip, t);
+                }
+                LOG.info("[BloodstreamBench] DEMO Iris '{}' configured: loadMs={} ok={} fallback={} err='{}'",
+                        demoIrisZip, fmt(demoIrisInfo.loadMs), demoIrisInfo.ok, demoIrisInfo.fallback,
+                        demoIrisInfo.error == null ? "" : demoIrisInfo.error);
+                demoPrepNeedTicks = 160;
+            } else if (demoIsVanilla) {
+                bloodstream$setBypassed(true);
+                setVanillaFancyClouds();
+                if (irisClass() != null) {
+                    demoIrisInfo = configureIris(false, "");
+                    demoPrepNeedTicks = 60;
+                } else {
+                    demoPrepNeedTicks = 40;
+                }
+            } else {
+                bloodstream$setBypassed(false);
+                BloodState state = BloodState.get();
+                state.setProfile(demoProfileIdx);
+                if (state.hotReloader() != null) state.hotReloader().setProfile(demoProfileIdx);
+                if (demoInitialPack >= 0) {
+                    state.snapTransition();
+                    state.selectPack(demoInitialPack, true);
+                }
+                demoPrepNeedTicks = renderDistance >= 24 ? 180 : (renderDistance >= 16 ? 120 : 60);
+            }
+            setWorldTime(targetTime);
+            return;
+        }
+        if (!isInTargetDimension()) {
+            dimensionArriveWait++;
+            if (dimensionArriveWait < 600) return;
+            LOG.warn("[BloodstreamBench] DEMO prep timed out waiting for dimension '{}'", dimensionName(targetDimension));
+        } else {
+            dimensionArriveWait = 0;
+        }
+        if (dimensionExtraWait > 0) {
+            dimensionExtraWait--;
+            return;
+        }
+        demoPrepTicks++;
+        if (demoPrepTicks < demoPrepNeedTicks) return;
+        boolean chunksOk = chunksNear(spawnX, spawnZ);
+        boolean terrainOk = sodiumTerrainRenderComplete();
+        int maxWait = Math.max(demoIsIris ? 360 : 280, renderDistance >= 24 ? 540 : (renderDistance >= 16 ? 380 : 240));
+        if ((!chunksOk || !terrainOk) && demoPrepTicks < maxWait) return;
+
+        LOG.info("[BloodstreamBench] DEMO prep complete after {} ticks (chunksOk={} terrainOk={})",
+                demoPrepTicks, chunksOk, terrainOk);
+        demoStarted = false;
+        if (!demoIsIris && !demoIsVanilla && !demoWarmupPacks.isEmpty()) {
+            demoWarmupActive = true;
+            demoWarmupPackIdx = -1;
+            demoWarmupFrameInPack = 0;
+            demoWarmupSettleLeft = 0;
+            demoWarmupRestorePack = demoInitialPack >= 0 ? demoInitialPack : BloodState.get().activePackIndex();
+            LOG.info("[BloodstreamBench] DEMO warmup starting: packs={} ({} frames each + {} settle frames -> initialPack={})",
+                    demoWarmupPacks, DEMO_WARMUP_FRAMES_PER_PACK, DEMO_WARMUP_SETTLE_FRAMES, demoWarmupRestorePack);
+        } else {
+            demoWarmupActive = false;
+        }
+        phase = Phase.DEMO_RECORDING;
+    }
+
+    private void stepDemoWarmup() {
+        BloodState state = BloodState.get();
+        if (demoWarmupSettleLeft > 0) {
+            demoWarmupSettleLeft--;
+            if (demoWarmupSettleLeft == 0) {
+                demoWarmupActive = false;
+                LOG.info("[BloodstreamBench] DEMO warmup complete (activePack={})", state.activePackIndex());
+            }
+            return;
+        }
+        if (demoWarmupPackIdx < 0 || demoWarmupFrameInPack >= DEMO_WARMUP_FRAMES_PER_PACK) {
+            demoWarmupPackIdx++;
+            demoWarmupFrameInPack = 0;
+            if (demoWarmupPackIdx < demoWarmupPacks.size()) {
+                int pack = demoWarmupPacks.get(demoWarmupPackIdx);
+                state.snapTransition();
+                state.selectPack(pack, true);
+                demoWarmupFrameInPack = 1;
+                LOG.info("[BloodstreamBench] DEMO warmup pack [{}/{}] -> {}",
+                        demoWarmupPackIdx + 1, demoWarmupPacks.size(), pack);
+                return;
+            }
+            state.snapTransition();
+            state.selectPack(demoWarmupRestorePack, true);
+            demoWarmupSettleLeft = DEMO_WARMUP_SETTLE_FRAMES - 1;
+            LOG.info("[BloodstreamBench] DEMO warmup restoring initialPack={} ({} settle frames)",
+                    demoWarmupRestorePack, DEMO_WARMUP_SETTLE_FRAMES);
+            return;
+        }
+        demoWarmupFrameInPack++;
+    }
+
+    private void tickDemoRecording() {
+        LocalPlayer p = mc.player;
+        if (p == null) return;
+        p.noPhysics = true;
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+        p.fallDistance = 0f;
+        Abilities ab = p.getAbilities();
+        if (!ab.mayfly || !ab.flying) {
+            ab.mayfly = true;
+            ab.flying = true;
+            p.onUpdateAbilities();
+        }
+    }
+
+    private void startDemoRecording() {
+        demoStarted = true;
+        RenderTarget main = mc.getMainRenderTarget();
+        demoSrcW = main != null ? main.width : (mc.getWindow() != null ? mc.getWindow().getWidth() : demoWidth);
+        demoSrcH = main != null ? main.height : (mc.getWindow() != null ? mc.getWindow().getHeight() : demoHeight);
+
+        demoFrameIdx = 0;
+        demoTotalFrames = Math.max(1, (int) Math.round(demoDurationSec * demoFps));
+        if (!demoNoRecord) {
+            try {
+                pboRecorder = new AsyncPboRecorder();
+                pboRecorder.start(demoOutMp4, demoWidth, demoHeight, demoFps);
+            } catch (Throwable t) {
+                LOG.error("[BloodstreamBench] failed to start AsyncPboRecorder", t);
+                pboRecorder = null;
+                writeDemoErrorSummary("AsyncPboRecorder start failed: " + t.getMessage());
+                phase = Phase.DONE;
+                return;
+            }
+        } else {
+            pboRecorder = null;
+        }
+
+        if (demoOutMeta != null) {
+            try {
+                Path parent = demoOutMeta.getParent();
+                if (parent != null) Files.createDirectories(parent);
+                demoMetaWriter = Files.newBufferedWriter(demoOutMeta, StandardCharsets.UTF_8);
+                demoMetaLines = 0;
+            } catch (IOException e) {
+                LOG.warn("[BloodstreamBench] failed opening demo meta '{}': {}", demoOutMeta, e.toString());
+                demoMetaWriter = null;
+            }
+        }
+
+        int capSamples = Math.min(300_000, Math.max(10_000, (int) Math.ceil(demoDurationSec * 240.0)));
+        recorder.resetLive();
+        recorder.start("demo", 0, capSamples);
+        demoStartNs = System.nanoTime();
+        demoLastFrameNs = demoStartNs;
+        demoPrevPostNs = demoStartNs;
+        demoEventIndex = 0;
+        demoBaseDayTime = mc.level != null ? mc.level.getDayTime() : targetTime;
+        demoTimeAnchorSec = 0.0;
+        demoLastServerDayTime = Math.round(demoBaseDayTime);
+        demoCursorActive = false;
+        demoPressed = false;
+        demoClickRipple = 0f;
+        demoClickReleaseT = -1.0;
+        demoCursorMove = null;
+        demoSliderDrag = null;
+        demoSplitAnim = null;
+        BloodstreamDrawerScreen.clearDemoCursor();
+
+        LOG.info("[BloodstreamBench] DEMO recording started: {} ({}x{}@{}fps, src={}x{}, dur={}s)",
+                demoOutMp4, demoWidth, demoHeight, demoFps, demoSrcW, demoSrcH, fmt(demoDurationSec));
+    }
+
+    private void demoFramePre() {
+        if (mc.level == null || mc.player == null) return;
+        if (demoWarmupActive) {
+            applyDemoCamera(0.0);
+            stepDemoWarmup();
+            if (!demoIsIris && !demoIsVanilla) {
+                BloodState state = BloodState.get();
+                if (state.isInitialized()) {
+                    double effectiveDay = mc.level.getDayTime();
+                    float worldTime01 = (float) ((((effectiveDay % 24000.0) + 24000.0) % 24000.0) / 24000.0);
+                    float rain = mc.level.getRainLevel(1.0f);
+                    state.updateFrame(worldTime01, rain, dimensionId(mc.level));
+                }
+            }
+            return;
+        }
+        if (!demoStarted) {
+            startDemoRecording();
+            if (phase != Phase.DEMO_RECORDING) return;
+        }
+
+        long nowNs = System.nanoTime();
+        double t;
+        float dt;
+        if (demoFixedStep) {
+            dt = (float) (1.0 / demoFps);
+            t = demoFrameIdx / (double) demoFps;
+            BloodState.demoFixedDt = dt;
+            com.bloodstream.v2.BloodstreamV2Pipeline.demoFixedTimeSec = (float) (demoTimeOffset + t);
+        } else {
+            t = Math.max(0.0, (nowNs - demoStartNs) * 1e-9);
+            dt = (float) Math.max(0.0, Math.min(0.25, (nowNs - demoLastFrameNs) * 1e-9));
+            BloodState.demoFixedDt = -1f;
+            com.bloodstream.v2.BloodstreamV2Pipeline.demoFixedTimeSec = Float.NaN;
+        }
+        demoLastFrameNs = nowNs;
+        demoDrawerOpenedThisFrame = false;
+
+        // 1. Interpolate camera and advance dayTime smoothly.
+        applyDemoCamera(t);
+        double curDayTime = demoBaseDayTime;
+        if (demoDayTimeRate != 0.0) {
+            curDayTime = demoBaseDayTime + (t - demoTimeAnchorSec) * demoDayTimeRate;
+            long rounded = Math.round(curDayTime);
+            mc.level.setDayTime(rounded);
+            if (rounded != demoLastServerDayTime) {
+                demoLastServerDayTime = rounded;
+                IntegratedServer server = mc.getSingleplayerServer();
+                if (server != null) {
+                    ServerLevel sl = server.overworld();
+                    if (sl != null) {
+                        server.execute(() -> {
+                            try { sl.setDayTime(rounded); } catch (Throwable ignored) {}
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Fire all due events in exact order.
+        while (demoEventIndex < demoEvents.size() && demoEvents.get(demoEventIndex).t <= t) {
+            DemoEvent ev = demoEvents.get(demoEventIndex++);
+            try {
+                dispatchDemoEvent(ev, t);
+            } catch (Throwable err) {
+                LOG.warn("[BloodstreamBench] demo event '{}' at t={} failed: {}", ev.type, fmt(ev.t), err.toString());
+            }
+        }
+
+        // 3. Update active UI cursor / ripple / slider / split animations.
+        updateDemoAnimations(t, dt);
+
+        // 4. Push demo cursor state to BloodstreamDrawerScreen when open.
+        if (mc.screen instanceof BloodstreamDrawerScreen) {
+            if (demoCursorActive) {
+                BloodstreamDrawerScreen.setDemoCursor(true, demoMx, demoMy, demoPressed, demoClickRipple);
+            } else {
+                BloodstreamDrawerScreen.clearDemoCursor();
+            }
+        }
+
+        // 5. Evaluate BloodState at render rate so transitions, knob drags, and time-of-day are silky smooth.
+        if (!demoIsIris && !demoIsVanilla) {
+            BloodState state = BloodState.get();
+            if (state.isInitialized()) {
+                double effectiveDay = demoDayTimeRate != 0.0 ? curDayTime : (double) mc.level.getDayTime();
+                float worldTime01 = (float) ((((effectiveDay % 24000.0) + 24000.0) % 24000.0) / 24000.0);
+                float rain = mc.level.getRainLevel(1.0f);
+                state.updateFrame(worldTime01, rain, dimensionId(mc.level));
+            }
+        }
+    }
+
+    private void applyDemoCamera(double t) {
+        if (demoCamera.isEmpty() || camTs == null) return;
+        LocalPlayer p = mc.player;
+        if (p == null) return;
+        int n = camTs.length;
+        double x, y, z, yawD, pitchD;
+        if (n == 1 || t <= camTs[0]) {
+            x = camXs[0]; y = camYs[0]; z = camZs[0]; yawD = camYaws[0]; pitchD = camPitches[0];
+        } else if (t >= camTs[n - 1]) {
+            x = camXs[n - 1]; y = camYs[n - 1]; z = camZs[n - 1]; yawD = camYaws[n - 1]; pitchD = camPitches[n - 1];
+        } else {
+            int seg = 0;
+            while (seg < n - 2 && camTs[seg + 1] < t) seg++;
+            x = evalHermite(t, camTs, camXs, camMxs, seg);
+            y = evalHermite(t, camTs, camYs, camMys, seg);
+            z = evalHermite(t, camTs, camZs, camMzs, seg);
+            yawD = evalHermite(t, camTs, camYaws, camMyaws, seg);
+            pitchD = evalHermite(t, camTs, camPitches, camMpitches, seg);
+        }
+        float yaw = (float) yawD;
+        float pitch = (float) Math.max(-89.9, Math.min(89.9, pitchD));
+
+        p.noPhysics = true;
+        Abilities ab = p.getAbilities();
+        if (!ab.mayfly || !ab.flying) {
+            ab.mayfly = true;
+            ab.flying = true;
+            p.onUpdateAbilities();
+        }
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+        p.fallDistance = 0f;
+        p.setPos(x, y, z);
+        p.xo = x;
+        p.yo = y;
+        p.zo = z;
+        p.xOld = x;
+        p.yOld = y;
+        p.zOld = z;
+        p.setYRot(yaw);
+        p.yRotO = yaw;
+        p.yHeadRot = yaw;
+        p.yHeadRotO = yaw;
+        p.setXRot(pitch);
+        p.xRotO = pitch;
+        p.yBob = yaw;
+        p.yBobO = yaw;
+        p.xBob = pitch;
+        p.xBobO = pitch;
+    }
+
+    private void dispatchDemoEvent(DemoEvent ev, double t) {
+        JsonObject o = ev.raw;
+        BloodState state = BloodState.get();
+        boolean bsActive = !demoIsIris && !demoIsVanilla;
+        switch (ev.type) {
+            case "setPack" -> {
+                if (!bsActive) return;
+                int idx = resolvePackField(state, o, "pack");
+                if (idx < 0) return;
+                boolean instant = jsonBool(o, "instant", false);
+                if (!instant) {
+                    BloodKnobs k = state.knobs();
+                    if (hasNum(o, "mode")) k.transitionMode = clampInt(jsonInt(o, "mode", k.transitionMode), 0, 5);
+                    if (hasNum(o, "duration")) k.transitionDuration = Math.max(0.05f, jsonFloat(o, "duration", k.transitionDuration));
+                    if (hasNum(o, "rimColor")) k.rimColor = clampInt(jsonInt(o, "rimColor", k.rimColor), 0, BloodKnobs.RIM_COLORS.length - 1);
+                }
+                state.selectPack(idx, instant);
+            }
+            case "setProfile" -> {
+                if (!bsActive) return;
+                int p = parseProfileField(o, "profile", -1);
+                if (p >= 0 && p <= 4) {
+                    state.setProfile(p);
+                    if (state.hotReloader() != null) state.hotReloader().setProfile(p);
+                }
+            }
+            case "setTime" -> {
+                long time = jsonLong(o, "time", targetTime);
+                demoBaseDayTime = time;
+                demoTimeAnchorSec = t;
+                demoLastServerDayTime = time;
+                setWorldTime(time);
+            }
+            case "setSplit" -> {
+                if (!bsActive) return;
+                boolean on = jsonBool(o, "on", false);
+                if (on) {
+                    int curB = state.activePackIndex();
+                    if (o.has("packB") && !o.get("packB").isJsonNull()) {
+                        int pb = resolvePackField(state, o, "packB");
+                        if (pb >= 0) curB = pb;
+                    }
+                    if (o.has("packA") && !o.get("packA").isJsonNull()) {
+                        int packA = resolvePackField(state, o, "packA");
+                        if (packA >= 0) {
+                            state.snapTransition();
+                            state.selectPack(packA, true);
+                            state.pinSplitA();
+                            state.selectPack(curB, true);
+                        }
+                    } else if (!state.splitScreen()) {
+                        state.toggleSplitScreen();
+                    }
+                    if (hasNum(o, "splitX")) state.setSplitX(jsonFloat(o, "splitX", 0.5f));
+                } else {
+                    if (state.splitScreen()) state.toggleSplitScreen();
+                    demoSplitAnim = null;
+                }
+            }
+            case "animateSplit" -> {
+                if (!bsActive) return;
+                SplitAnim sa = new SplitAnim();
+                sa.startT = t;
+                sa.dur = Math.max(0.001, jsonDouble(o, "dur", 1.0));
+                float curX = state.splitX() >= 0f ? state.splitX() : state.knobs().splitX;
+                sa.fromX = jsonFloat(o, "fromX", curX);
+                sa.toX = jsonFloat(o, "toX", 0.5f);
+                demoSplitAnim = sa;
+            }
+            case "setTransitionMode" -> {
+                if (!bsActive) return;
+                BloodKnobs k = state.knobs();
+                if (hasNum(o, "mode")) k.transitionMode = clampInt(jsonInt(o, "mode", k.transitionMode), 0, 5);
+                if (hasNum(o, "duration")) k.transitionDuration = Math.max(0.05f, jsonFloat(o, "duration", k.transitionDuration));
+                if (hasNum(o, "rimColor")) k.rimColor = clampInt(jsonInt(o, "rimColor", k.rimColor), 0, BloodKnobs.RIM_COLORS.length - 1);
+            }
+            case "setKnob" -> {
+                if (!bsActive) return;
+                applyDemoKnob(state.knobs(), jsonStr(o, "name", ""), jsonFloat(o, "value", 0f));
+            }
+            case "resetKnobs" -> {
+                if (!bsActive) return;
+                boolean keepHud = state.knobs().showHud;
+                state.knobs().reset();
+                state.knobs().showHud = keepHud;
+            }
+            case "openDrawer" -> {
+                if (!bsActive) return;
+                BloodstreamDrawerScreen scr = (mc.screen instanceof BloodstreamDrawerScreen d) ? d : new BloodstreamDrawerScreen();
+                int tab = clampInt(jsonInt(o, "tab", 0), 0, 3);
+                scr.openTab(tab);
+                if (o.has("hoverPreview") && !o.get("hoverPreview").isJsonNull()) {
+                    scr.setHoverPreview(o.get("hoverPreview").getAsBoolean());
+                }
+                if (hasNum(o, "scroll")) {
+                    scr.setScroll(tab, jsonFloat(o, "scroll", 0f));
+                }
+                if (mc.screen != scr) mc.setScreen(scr);
+                if (!demoCursorActive) {
+                    int guiW = mc.getWindow() != null ? mc.getWindow().getGuiScaledWidth() : 640;
+                    int pw = scr.panelWidth() > 0 ? scr.panelWidth() : 272;
+                    int px = scr.panelX() > 0 ? scr.panelX() : Math.max(4, guiW - pw - 8);
+                    demoMx = Math.max(10f, px - 30f);
+                    demoMy = 120f;
+                    demoCursorActive = true;
+                    demoPressed = false;
+                    demoClickRipple = 0f;
+                }
+                demoDrawerOpenedThisFrame = true;
+            }
+            case "closeDrawer" -> {
+                cancelActiveSliderDrag();
+                if (mc.screen instanceof BloodstreamDrawerScreen) mc.setScreen(null);
+                demoCursorActive = false;
+                demoPressed = false;
+                demoClickRipple = 0f;
+                demoClickReleaseT = -1.0;
+                demoCursorMove = null;
+                BloodstreamDrawerScreen.clearDemoCursor();
+            }
+            case "setScroll" -> {
+                if (mc.screen instanceof BloodstreamDrawerScreen scr) {
+                    int tab = hasNum(o, "tab") ? clampInt(jsonInt(o, "tab", scr.currentTab()), 0, 3) : scr.currentTab();
+                    float val = hasNum(o, "value") ? jsonFloat(o, "value", 0f)
+                            : (hasNum(o, "val") ? jsonFloat(o, "val", 0f) : jsonFloat(o, "scroll", 0f));
+                    scr.setScroll(tab, val);
+                    demoDrawerOpenedThisFrame = true;
+                }
+            }
+            case "cursorMove" -> {
+                cancelActiveSliderDrag();
+                CursorMove cm = new CursorMove();
+                cm.startT = t;
+                cm.dur = Math.max(0.001, jsonDouble(o, "dur", 0.35));
+                cm.startX = demoMx;
+                cm.startY = demoMy;
+                cm.targetX = demoMx;
+                cm.targetY = demoMy;
+                cm.target = (o.has("target") && o.get("target").isJsonObject()) ? o.getAsJsonObject("target") : null;
+                cm.startedWhenDrawerOpened = demoDrawerOpenedThisFrame;
+                demoCursorMove = cm;
+            }
+            case "cursorClick" -> {
+                if (mc.screen instanceof BloodstreamDrawerScreen scr) {
+                    if (demoCursorMove != null) {
+                        if (!demoCursorMove.resolved) {
+                            float[] pt = resolveDemoTarget(scr, demoCursorMove.target);
+                            if (pt != null) {
+                                demoCursorMove.targetX = pt[0];
+                                demoCursorMove.targetY = pt[1];
+                                demoCursorMove.resolved = true;
+                            }
+                        }
+                        if (demoCursorMove.resolved) {
+                            demoMx = demoCursorMove.targetX;
+                            demoMy = demoCursorMove.targetY;
+                        }
+                        demoCursorMove = null;
+                    }
+                    scr.mouseClicked(demoMx, demoMy, 0);
+                    demoCursorActive = true;
+                    demoPressed = true;
+                    demoClickRipple = 0.01f;
+                    demoClickReleaseT = t + 0.065;
+                    demoDrawerOpenedThisFrame = true;
+                }
+            }
+            case "cursorDragSlider" -> {
+                demoCursorMove = null;
+                cancelActiveSliderDrag();
+                SliderDrag sd = new SliderDrag();
+                sd.startT = t;
+                sd.dur = Math.max(0.001, jsonDouble(o, "dur", 0.6));
+                sd.label = jsonStr(o, "label", "");
+                sd.hasFromFrac = hasNum(o, "fromFrac");
+                sd.fromFrac = jsonFloat(o, "fromFrac", 0f);
+                sd.toFrac = Math.max(0f, Math.min(1f, jsonFloat(o, "toFrac", 0.5f)));
+                demoSliderDrag = sd;
+            }
+            case "setHud" -> {
+                boolean show = jsonBool(o, "show", false);
+                demoHideHud = !show;
+                if (mc.options != null) mc.options.hideGui = !show;
+                if (bsActive) state.knobs().showHud = show;
+            }
+            default -> LOG.warn("[BloodstreamBench] unknown demo event type '{}'", ev.type);
+        }
+    }
+
+    private void cancelActiveSliderDrag() {
+        if (demoSliderDrag != null) {
+            if (demoSliderDrag.started && mc.screen instanceof BloodstreamDrawerScreen scr) {
+                scr.mouseReleased(demoSliderDrag.lastX, demoSliderDrag.sy, 0);
+            }
+            demoSliderDrag = null;
+            demoPressed = false;
+        }
+    }
+
+    private void applyDemoKnob(BloodKnobs k, String name, float v) {
+        switch (name) {
+            case "fogMul" -> k.fogMul = v;
+            case "exposureMul" -> k.exposureMul = v;
+            case "temperature" -> k.temperature = v;
+            case "cloudCoverageMul" -> k.cloudCoverageMul = v;
+            case "saturationMul" -> k.saturationMul = v;
+            case "bloomMul" -> k.bloomMul = v;
+            case "waterWaveAmpMul" -> k.waterWaveAmpMul = v;
+            case "sunIntensityMul" -> k.sunIntensityMul = v;
+            case "contrastMul" -> k.contrastMul = v;
+            case "vibranceMul" -> k.vibranceMul = v;
+            case "bloomThresholdMul" -> k.bloomThresholdMul = v;
+            case "godrayMul" -> k.godrayMul = v;
+            case "vignetteMul" -> k.vignetteMul = v;
+            case "waterClarityMul" -> k.waterClarityMul = v;
+            case "waterReflectMul" -> k.waterReflectMul = v;
+            case "rimGlow" -> k.rimGlow = v;
+            case "shadowStrengthMul" -> k.shadowStrengthMul = v;
+            case "ambientBoostMul" -> k.ambientBoostMul = v;
+            default -> LOG.warn("[BloodstreamBench] unknown demo knob '{}'", name);
+        }
+    }
+
+    private float[] resolveDemoTarget(BloodstreamDrawerScreen scr, JsonObject tgt) {
+        if (tgt == null) return null;
+        String kind = jsonStr(tgt, "kind", "");
+        String key = jsonStr(tgt, "key", "");
+        int index = jsonInt(tgt, "index", 0);
+        if (kind.equals("xy")) {
+            float x = jsonFloat(tgt, "x", demoMx);
+            float y = jsonFloat(tgt, "y", demoMy);
+            boolean likelyNorm = x >= 0f && x <= 1f && y >= 0f && y <= 1f && (x > 0f || y > 0f);
+            if (jsonBool(tgt, "normalized", likelyNorm) && mc.getWindow() != null) {
+                x *= mc.getWindow().getGuiScaledWidth();
+                y *= mc.getWindow().getGuiScaledHeight();
+            }
+            return new float[]{x, y};
+        }
+        if (scr == null) return null;
+        if (kind.equals("slider")) {
+            String lbl = !key.isEmpty() ? key : jsonStr(tgt, "label", "");
+            if (hasNum(tgt, "frac")) {
+                float[] r = scr.findSliderRect(lbl);
+                if (r != null && r.length >= 4 && r[2] > 0f) {
+                    float frac = Math.max(0f, Math.min(1f, jsonFloat(tgt, "frac", 0.5f)));
+                    return new float[]{r[0] + r[2] * frac, r[1] + r[3] * 0.5f};
+                }
+            }
+            float[] c = scr.findTargetCenter("slider", lbl, index);
+            return (c != null && c.length >= 2) ? c : null;
+        }
+        float[] c = scr.findTargetCenter(kind, key, index);
+        return (c != null && c.length >= 2) ? c : null;
+    }
+
+    private void updateDemoAnimations(double t, float dt) {
+        BloodstreamDrawerScreen scr = (mc.screen instanceof BloodstreamDrawerScreen d) ? d : null;
+
+        if (demoClickRipple > 0f) {
+            demoClickRipple += dt / 0.28f;
+            if (demoClickRipple >= 1.0f) demoClickRipple = 0f;
+        }
+
+        if (demoClickReleaseT >= 0.0 && t >= demoClickReleaseT) {
+            demoClickReleaseT = -1.0;
+            if (demoSliderDrag == null) {
+                if (scr != null) scr.mouseReleased(demoMx, demoMy, 0);
+                demoPressed = false;
+            }
+        }
+
+        if (demoCursorMove != null) {
+            CursorMove cm = demoCursorMove;
+            if (!cm.resolved || (cm.startedWhenDrawerOpened && cm.resolveAttempts < 2)) {
+                float[] pt = resolveDemoTarget(scr, cm.target);
+                cm.resolveAttempts++;
+                if (pt != null) {
+                    cm.targetX = pt[0];
+                    cm.targetY = pt[1];
+                    cm.resolved = true;
+                    if (!demoDrawerOpenedThisFrame) cm.startedWhenDrawerOpened = false;
+                }
+            }
+            double u = clamp01((t - cm.startT) / cm.dur);
+            if (cm.resolved) {
+                double e = easeInOutCubic(u);
+                demoMx = (float) (cm.startX + (cm.targetX - cm.startX) * e);
+                demoMy = (float) (cm.startY + (cm.targetY - cm.startY) * e);
+                demoCursorActive = true;
+            }
+            if (u >= 1.0 && (cm.resolved || cm.resolveAttempts > 20)) {
+                demoCursorMove = null;
+            }
+        }
+
+        if (demoSliderDrag != null) {
+            SliderDrag sd = demoSliderDrag;
+            if (scr == null) {
+                demoSliderDrag = null;
+                demoPressed = false;
+            } else {
+                if (!sd.started) {
+                    float[] r = scr.findSliderRect(sd.label);
+                    if (r != null && r.length >= 4 && r[2] > 0f) {
+                        sd.sy = r[1] + r[3] * 0.5f;
+                        sd.sx = sd.hasFromFrac ? (r[0] + r[2] * Math.max(0f, Math.min(1f, sd.fromFrac))) : demoMx;
+                        sd.ex = r[0] + r[2] * sd.toFrac;
+                        sd.lastX = sd.sx;
+                        demoMx = sd.sx;
+                        demoMy = sd.sy;
+                        scr.mouseClicked(sd.sx, sd.sy, 0);
+                        demoCursorActive = true;
+                        demoPressed = true;
+                        demoClickRipple = 0.01f;
+                        sd.started = true;
+                    } else if (++sd.resolveAttempts > 30) {
+                        LOG.warn("[BloodstreamBench] cursorDragSlider could not find slider '{}'", sd.label);
+                        demoSliderDrag = null;
+                    }
+                }
+                if (sd.started) {
+                    double u = clamp01((t - sd.startT) / sd.dur);
+                    double e = easeInOutCubic(u);
+                    float x = (float) (sd.sx + (sd.ex - sd.sx) * e);
+                    double dx = x - sd.lastX;
+                    sd.lastX = x;
+                    demoMx = x;
+                    demoMy = sd.sy;
+                    scr.mouseDragged(x, sd.sy, 0, dx, 0.0);
+                    if (u >= 1.0) {
+                        scr.mouseReleased(sd.ex, sd.sy, 0);
+                        demoPressed = false;
+                        demoSliderDrag = null;
+                    }
+                }
+            }
+        }
+
+        if (demoSplitAnim != null && !demoIsIris && !demoIsVanilla) {
+            SplitAnim sa = demoSplitAnim;
+            double u = clamp01((t - sa.startT) / sa.dur);
+            double e = easeInOutCubic(u);
+            BloodState.get().setSplitX((float) (sa.fromX + (sa.toX - sa.fromX) * e));
+            if (u >= 1.0) demoSplitAnim = null;
+        }
+    }
+
+    private void demoFramePost() {
+        if (!demoStarted) return;
+        long nowNs = System.nanoTime();
+        double t = demoFixedStep ? (demoFrameIdx / (double) demoFps) : Math.max(0.0, (nowNs - demoStartNs) * 1e-9);
+        long deltaNs = nowNs - demoPrevPostNs;
+        double instFps = deltaNs > 0L ? (1_000_000_000.0 / deltaNs) : 0.0;
+        double liveFps = recorder.liveFps();
+
+        RenderTarget main = mc.getMainRenderTarget();
+        long pboStartNs = System.nanoTime();
+        if (main != null && pboRecorder != null && pboRecorder.isActive()) {
+            demoSrcW = main.width;
+            demoSrcH = main.height;
+            boolean captured = demoFixedStep
+                    ? pboRecorder.captureExactFrame(main.frameBufferId, main.width, main.height, 1)
+                    : pboRecorder.captureIfDue(main.frameBufferId, main.width, main.height, nowNs);
+            if (captured && demoMetaWriter != null) {
+                writeDemoMetaLine(t, instFps, liveFps);
+            }
+        } else if (demoNoRecord && demoMetaWriter != null) {
+            writeDemoMetaLine(t, instFps, liveFps);
+        }
+        long pboElapsedNs = System.nanoTime() - pboStartNs;
+        if (pboElapsedNs > 0L) {
+            recorder.shiftClockNanos(pboElapsedNs);
+        }
+        demoPrevPostNs = System.nanoTime();
+
+        demoFrameIdx++;
+        if (demoFixedStep ? (demoFrameIdx >= demoTotalFrames) : (t >= demoDurationSec)) {
+            finishDemo();
+        }
+    }
+
+    private void writeDemoMetaLine(double t, double instFps, double liveFps) {
+        int pack;
+        String packName;
+        int transMode;
+        float transPct;
+        boolean split;
+        float splitX;
+        boolean drawer = mc.screen instanceof BloodstreamDrawerScreen;
+        if (demoIsIris) {
+            pack = -1;
+            packName = demoIrisZip;
+            transMode = 0;
+            transPct = 100f;
+            split = false;
+            splitX = -1f;
+        } else if (demoIsVanilla) {
+            pack = 0;
+            packName = "Vanilla";
+            transMode = 0;
+            transPct = 100f;
+            split = false;
+            splitX = -1f;
+        } else {
+            BloodState state = BloodState.get();
+            pack = state.activePackIndex();
+            packName = state.getActiveEntry().name;
+            transMode = state.knobs().transitionMode;
+            transPct = state.transitionProgress() * 100f;
+            split = state.splitScreen();
+            splitX = state.splitX();
+        }
+        StringBuilder sb = new StringBuilder(192);
+        sb.append("{\"t\":").append(String.format(Locale.ROOT, "%.4f", t))
+          .append(",\"instFps\":").append(String.format(Locale.ROOT, "%.2f", instFps))
+          .append(",\"liveFps\":").append(String.format(Locale.ROOT, "%.2f", liveFps))
+          .append(",\"pack\":").append(pack)
+          .append(",\"packName\":\"");
+        appendJsonEscaped(sb, packName);
+        sb.append("\",\"transMode\":").append(transMode)
+          .append(",\"transPct\":").append(String.format(Locale.ROOT, "%.1f", transPct))
+          .append(",\"split\":").append(split)
+          .append(",\"splitX\":").append(String.format(Locale.ROOT, "%.3f", splitX))
+          .append(",\"drawer\":").append(drawer)
+          .append("}\n");
+        try {
+            demoMetaWriter.write(sb.toString());
+            if (++demoMetaLines % 60 == 0) demoMetaWriter.flush();
+        } catch (IOException e) {
+            LOG.warn("[BloodstreamBench] failed writing demo meta line: {}", e.toString());
+        }
+    }
+
+    private void finishDemo() {
+        double actualDur = demoStartNs > 0L ? Math.max(0.0, (System.nanoTime() - demoStartNs) * 1e-9) : 0.0;
+        long written = 0L, dropped = 0L, unique = 0L;
+        if (pboRecorder != null) {
+            pboRecorder.stop();
+            written = pboRecorder.writtenFrames();
+            dropped = pboRecorder.droppedFrames();
+            unique = pboRecorder.uniqueCaptures();
+            pboRecorder = null;
+        }
+        closeDemoMetaWriter();
+        cancelActiveSliderDrag();
+        demoCursorActive = false;
+        BloodState.demoFixedDt = -1f;
+        com.bloodstream.v2.BloodstreamV2Pipeline.demoFixedTimeSec = Float.NaN;
+        demoPressed = false;
+        demoClickRipple = 0f;
+        demoClickReleaseT = -1.0;
+        demoCursorMove = null;
+        demoSplitAnim = null;
+        BloodstreamDrawerScreen.clearDemoCursor();
+
+        double avgFps = 0.0, medianFps = 0.0, p1LowFps = 0.0;
+        int samples = recorder.sampleCount();
+        if (samples > 0) {
+            FrameBenchRecorder.BenchResult res = recorder.finish(0f, 0f, 0f,
+                    !demoIsIris && !demoIsVanilla && BloodState.get().nativeActive());
+            avgFps = res.avgFps;
+            medianFps = res.medianFps;
+            p1LowFps = res.p1LowFps;
+        }
+
+        int actualGuiScale = mc.getWindow() != null ? (int) Math.round(mc.getWindow().getGuiScale()) : demoGuiScale;
+        JsonObject sum = new JsonObject();
+        sum.addProperty("ok", true);
+        sum.addProperty("mode", "demo");
+        sum.addProperty("avgFps", avgFps);
+        sum.addProperty("medianFps", medianFps);
+        sum.addProperty("p1LowFps", p1LowFps);
+        sum.addProperty("samples", samples);
+        sum.addProperty("writtenFrames", written);
+        sum.addProperty("droppedFrames", dropped);
+        sum.addProperty("uniqueCaptures", unique);
+        sum.addProperty("durationSec", actualDur);
+        sum.addProperty("requestedDurationSec", demoDurationSec);
+        sum.addProperty("srcW", demoSrcW);
+        sum.addProperty("srcH", demoSrcH);
+        sum.addProperty("outW", demoWidth);
+        sum.addProperty("outH", demoHeight);
+        sum.addProperty("fps", demoFps);
+        sum.addProperty("guiScale", actualGuiScale);
+        sum.addProperty("irisZip", demoIrisZip);
+        sum.addProperty("initialPack", demoInitialPack);
+        sum.addProperty("profile", demoProfileIdx);
+        sum.addProperty("outMp4", demoOutMp4 != null ? demoOutMp4.toString() : "");
+        sum.addProperty("outMeta", demoOutMeta != null ? demoOutMeta.toString() : "");
+        if (demoIrisInfo != null) {
+            sum.addProperty("irisOk", demoIrisInfo.ok);
+            sum.addProperty("irisFallback", demoIrisInfo.fallback);
+            sum.addProperty("irisLoadMs", demoIrisInfo.loadMs);
+            sum.addProperty("irisError", demoIrisInfo.error == null ? "" : demoIrisInfo.error);
+        }
+        Path summaryPath = demoOutSummary != null ? demoOutSummary : outDir.resolve("demo_summary.json");
+        writeJson(summaryPath, sum);
+        completedSteps = 1;
+        LOG.info("[BloodstreamBench] DEMO complete: avgFps={} medianFps={} p1Low={} written={} dropped={} dur={}s -> {}",
+                fmt(avgFps), fmt(medianFps), fmt(p1LowFps), written, dropped, fmt(actualDur), summaryPath);
+        phase = Phase.DONE;
+    }
+
+    private void writeDemoErrorSummary(String error) {
+        JsonObject sum = new JsonObject();
+        sum.addProperty("ok", false);
+        sum.addProperty("mode", mode);
+        sum.addProperty("error", error == null ? "" : error);
+        Path target = demoOutSummary != null ? demoOutSummary : outDir.resolve("demo_summary.json");
+        writeJson(target, sum);
+    }
+
+    // ---- Scout mode ----
+
+    private boolean loadScoutScript(BloodState state) {
+        Path scriptPath = resolveScriptPath();
+        if (scriptPath == null || !Files.isRegularFile(scriptPath)) {
+            if (buildScenic && (demoScriptPath == null || demoScriptPath.isBlank())) {
+                scoutShots.clear();
+                LOG.info("[BloodstreamBench] scout build-only scenic run (no demoScript; 0 shots)");
+                return true;
+            }
+            LOG.error("[BloodstreamBench] scout mode requires valid -Dbloodstream.bench.demoScript (got '{}')", demoScriptPath);
+            writeDemoErrorSummary("missing demoScript: " + demoScriptPath);
+            return false;
+        }
+        try {
+            JsonObject root = JsonParser.parseString(Files.readString(scriptPath, StandardCharsets.UTF_8)).getAsJsonObject();
+            String scriptOutDir = jsonStr(root, "outDir", "");
+            if (!scriptOutDir.isBlank()) {
+                outDir = resolveOutputPath(scriptOutDir, outDir);
+                Files.createDirectories(outDir);
+            }
+            scoutIrisZip = jsonStr(root, "irisZip", "").trim();
+            scoutDefaultProfile = parseProfileField(root, "profile", profileIdx);
+            profileIdx = scoutDefaultProfile;
+            profileName = BloodKnobs.PROFILE_NAMES[profileIdx].toLowerCase(Locale.ROOT);
+            if (hasNum(root, "renderDistance")) {
+                renderDistance = Math.max(2, jsonInt(root, "renderDistance", renderDistance));
+                if (mc.options != null) mc.options.renderDistance().set(renderDistance);
+            }
+            if (System.getProperty("bloodstream.bench.world") == null) {
+                String w = jsonStr(root, "world", "").trim();
+                if (!w.isEmpty()) {
+                    if (buildScenic && DemoScenicBuilder.PROTECTED_WORLD.equalsIgnoreCase(w)) {
+                        LOG.warn("[BloodstreamBench] ignoring script world '{}' while buildScenic is enabled (keeping '{}')", w, worldName);
+                    } else {
+                        worldName = w;
+                    }
+                }
+            }
+            scoutDefaultDimension = parseDimension(jsonStr(root, "dimension", "overworld"), Level.OVERWORLD);
+            boolean scoutDefaultHideHud = jsonBool(root, "hideHud", true);
+            scoutHideHud = scoutDefaultHideHud;
+
+            scoutShots.clear();
+            if (root.has("shots") && root.get("shots").isJsonArray()) {
+                int idx = 0;
+                for (JsonElement el : root.getAsJsonArray("shots")) {
+                    if (!el.isJsonObject()) continue;
+                    JsonObject o = el.getAsJsonObject();
+                    ScoutShot s = new ScoutShot();
+                    s.name = safeFileStem(jsonStr(o, "name", String.format(Locale.ROOT, "shot_%02d", idx)));
+                    s.x = jsonDouble(o, "x", spawnX);
+                    s.y = jsonDouble(o, "y", spawnY);
+                    s.z = jsonDouble(o, "z", spawnZ);
+                    s.yaw = jsonFloat(o, "yaw", spawnYaw);
+                    s.pitch = jsonFloat(o, "pitch", spawnPitch);
+                    s.hasTime = hasNum(o, "time");
+                    s.time = jsonLong(o, "time", targetTime);
+                    s.pack = resolvePackField(state, o, "pack");
+                    s.profile = parseProfileField(o, "profile", -1);
+                    s.waitTicks = Math.max(1, jsonInt(o, "waitTicks", 25));
+                    s.dimension = parseDimension(jsonStr(o, "dimension", ""), scoutDefaultDimension);
+                    s.hideHud = jsonBool(o, "hideHud", scoutDefaultHideHud);
+                    scoutShots.add(s);
+                    idx++;
+                }
+            }
+            if (!scoutShots.isEmpty()) {
+                ScoutShot s0 = scoutShots.get(0);
+                spawnX = s0.x; spawnY = s0.y; spawnZ = s0.z; spawnYaw = s0.yaw; spawnPitch = s0.pitch;
+                targetDimension = s0.dimension;
+                scoutHideHud = s0.hideHud;
+                customPos = true;
+                if (s0.hasTime) targetTime = s0.time;
+            } else {
+                targetDimension = scoutDefaultDimension;
+            }
+            if (!scoutIrisZip.isEmpty()) {
+                bloodstream$setBypassed(true);
+                setVanillaFancyClouds();
+                BloodstreamProfiler.get().setBenchEnabled(false);
+                irisHudHidden = true;
+                try { state.knobs().showHud = false; } catch (Throwable ignored) {}
+            } else {
+                bloodstream$setBypassed(false);
+                state.setProfile(scoutDefaultProfile);
+                if (state.hotReloader() != null) state.hotReloader().setProfile(scoutDefaultProfile);
+                state.snapTransition();
+                disableIrisQuietly();
+            }
+            LOG.info("[BloodstreamBench] SCOUT script loaded: {} ({} shots, outDir={}, irisZip='{}')",
+                    scriptPath, scoutShots.size(), outDir, scoutIrisZip);
+            return true;
+        } catch (Throwable t) {
+            LOG.error("[BloodstreamBench] failed parsing scout script '{}'", scriptPath, t);
+            writeDemoErrorSummary("failed parsing scout script: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private void tickScout() {
+        if (!scoutIrisConfigured) {
+            scoutIrisConfigured = true;
+            scoutIrisWait = 0;
+            scoutIrisNeed = 0;
+            if (!scoutIrisZip.isEmpty()) {
+                if (scoutIrisZip.equalsIgnoreCase("VANILLA")) {
+                    if (irisClass() != null) {
+                        configureIris(false, "");
+                        scoutIrisNeed = 60;
+                    } else {
+                        scoutIrisNeed = 10;
+                    }
+                } else {
+                    configureIris(true, scoutIrisZip);
+                    scoutIrisNeed = 160;
+                }
+            }
+        }
+        if (scoutIrisWait < scoutIrisNeed) {
+            scoutIrisWait++;
+            return;
+        }
+        if (!scoutIrisZip.isEmpty() && !scoutIrisZip.equalsIgnoreCase("VANILLA")
+                && !sodiumTerrainRenderComplete() && scoutIrisWait < 240) {
+            scoutIrisWait++;
+            return;
+        }
+        if (scoutIndex >= scoutShots.size()) {
+            JsonObject sum = new JsonObject();
+            sum.addProperty("ok", true);
+            sum.addProperty("mode", "scout");
+            sum.addProperty("shotCount", shotLog.size());
+            JsonArray arr = new JsonArray();
+            for (String n : shotLog) arr.add(n.endsWith(".png") ? n : (n + ".png"));
+            sum.add("shots", arr);
+            writeJson(outDir.resolve("scout.json"), sum);
+            completedSteps = scoutShots.size();
+            LOG.info("[BloodstreamBench] SCOUT complete: {} shots in {}", shotLog.size(), outDir);
+            phase = Phase.DONE;
+            return;
+        }
+        ScoutShot s = scoutShots.get(scoutIndex);
+        if (s.state == 0) {
+            boolean dimSwitch = (mc.level != null && !mc.level.dimension().equals(s.dimension))
+                    || !s.dimension.equals(targetDimension);
+            targetDimension = s.dimension;
+            scoutHideHud = s.hideHud;
+            spawnX = s.x; spawnY = s.y; spawnZ = s.z; spawnYaw = s.yaw; spawnPitch = s.pitch;
+            teleportPlayer();
+            if (s.hasTime && s.dimension.equals(Level.OVERWORLD)) setWorldTime(s.time);
+            if (scoutIrisZip.isEmpty()) {
+                BloodState state = BloodState.get();
+                int prof = s.profile >= 0 ? s.profile : scoutDefaultProfile;
+                if (state.profile() != prof) {
+                    state.setProfile(prof);
+                    if (state.hotReloader() != null) state.hotReloader().setProfile(prof);
+                }
+                if (s.pack >= 0) {
+                    state.snapTransition();
+                    state.selectPack(s.pack, true);
+                }
+            }
+            if (mc.options != null) mc.options.hideGui = s.hideHud;
+            if (mc.screen != null && !(mc.screen instanceof ReceivingLevelScreen)) mc.setScreen(null);
+            s.state = 1;
+            s.wait = 0;
+            s.dimWait = dimSwitch ? DIM_CHANGE_EXTRA_TICKS : 0;
+            s.dimArriveWait = 0;
+            LOG.info("[BloodstreamBench] SCOUT {}/{}: {} dim={} ({}, {}, {}) yaw={} pitch={} time={} pack={} wait={} hideHud={}",
+                    scoutIndex + 1, scoutShots.size(), s.name, dimensionName(s.dimension),
+                    fmt(s.x), fmt(s.y), fmt(s.z), fmt(s.yaw), fmt(s.pitch),
+                    s.hasTime ? s.time : -1L, s.pack, s.waitTicks, s.hideHud);
+            return;
+        }
+        if (s.state == 1) {
+            if (!isInTargetDimension()) {
+                s.dimArriveWait++;
+                if (s.dimArriveWait < 600) return;
+                LOG.warn("[BloodstreamBench] SCOUT '{}' timed out waiting for dimension '{}'", s.name, dimensionName(s.dimension));
+            }
+            if (s.dimWait > 0) {
+                s.dimWait--;
+                if (s.dimWait == 0) {
+                    if (s.hasTime && s.dimension.equals(Level.OVERWORLD)) setWorldTime(s.time);
+                    if (mc.options != null) mc.options.hideGui = s.hideHud;
+                }
+                return;
+            }
+            if (mc.options != null && mc.options.hideGui != s.hideHud) mc.options.hideGui = s.hideHud;
+            s.wait++;
+            if (s.hasTime && s.wait == 2 && s.dimension.equals(Level.OVERWORLD)) setWorldTime(s.time);
+            boolean ready = s.wait >= s.waitTicks
+                    && ((chunksNear(s.x, s.z) && sodiumTerrainRenderComplete())
+                        || s.wait >= Math.max(s.waitTicks + 120, 160));
+            if (ready) {
+                s.state = 2;
+                s.wait = 0;
+            }
+        } else if (s.state == 2) {
+            s.wait++;
+            if (s.wait > 60) {
+                LOG.warn("[BloodstreamBench] SCOUT shot '{}' timed out - skipping", s.name);
+                scoutIndex++;
+            }
+        }
+    }
+
+    private void scoutFramePost() {
+        if (scoutIndex >= scoutShots.size()) return;
+        ScoutShot s = scoutShots.get(scoutIndex);
+        if (s.state == 2) {
+            String fname = s.name.endsWith(".png") ? s.name : (s.name + ".png");
+            boolean ok = captureScreenshot(outDir.resolve(fname));
+            if (ok) shotLog.add(s.name);
+            scoutIndex++;
+            LOG.info("[BloodstreamBench] SCOUT progress {}/{} ({})", scoutIndex, scoutShots.size(), fname);
+        }
     }
 
     // ------------------------------------------------------------------

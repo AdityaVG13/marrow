@@ -136,7 +136,7 @@ void main() {
         pos.y += wave * 0.03 * amp * edgeAtten * distFade;
     }
 
-    v_Color = a_Color;
+    v_Color = vec4(a_Color.rgb * a_Color.a, 1.0);
     if (ctrl.w < 0.5 || ctrl.x < 0.5 || ctrl.y < 0.5) {
         v_VanillaLight = texture(u_LightTex, rawLight).rgb;
     } else {

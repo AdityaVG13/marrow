@@ -19,7 +19,7 @@ import java.nio.file.StandardCopyOption;
  */
 public final class BloodKnobs {
     public static final String[] PROFILE_NAMES = {"Flash", "Pulse", "Artery", "Crimson", "Overdrive"};
-    public static final String[] TRANSITION_NAMES = {"Instant", "Pulse Wave", "Artery Wipe", "Iris Portal", "Dissolve", "Crossfade"};
+    public static final String[] TRANSITION_NAMES = {"Instant", "Wipe", "Diagonal", "Iris", "Curtain", "Fade"};
     public static final String[] TONEMAP_NAMES = {"Pack", "Vanilla", "Reinhard", "ACES", "AgX", "Filmic", "Uncharted2"};
     public static final String[] CLOUD_NAMES = {"Pack", "Off", "Blocky", "Wispy", "Cumulus", "Layered"};
     public static final String[] RIM_NAMES = {"Crimson", "Gold", "Cyan", "Ice", "Emerald", "White"};

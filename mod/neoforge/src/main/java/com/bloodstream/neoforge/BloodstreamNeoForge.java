@@ -32,6 +32,9 @@ import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import net.neoforged.neoforge.client.event.RenderGuiEvent;
+import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
+import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
+import net.neoforged.neoforge.client.event.RenderHandEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.lwjgl.glfw.GLFW;
@@ -85,8 +88,11 @@ public final class BloodstreamNeoForge {
         modBus.addListener(this::onRegisterKeyMappings);
         NeoForge.EVENT_BUS.addListener(this::onRegisterClientCommands);
         NeoForge.EVENT_BUS.addListener(this::onRenderLevelStage);
+        NeoForge.EVENT_BUS.addListener(this::onRenderGuiLayerPre);
         NeoForge.EVENT_BUS.addListener(this::onRenderGuiPost);
+        NeoForge.EVENT_BUS.addListener(this::onRenderFramePre);
         NeoForge.EVENT_BUS.addListener(this::onRenderFramePost);
+        NeoForge.EVENT_BUS.addListener(this::onRenderHand);
         NeoForge.EVENT_BUS.addListener(this::onClientTick);
         NeoForge.EVENT_BUS.addListener(this::onLoggingOut);
         LOG.info("[Bloodstream] NeoForge {} loaded (Minecraft 1.21.1)", VERSION);
@@ -328,6 +334,9 @@ public final class BloodstreamNeoForge {
             try {
                 v2Pipeline = new BloodstreamV2Pipeline(mc, gameDir);
                 LOG.info("[Bloodstream v2] Pipeline singleton created (shadowCacheMode={})", state.knobs().shadowCacheMode);
+                if (!BloodstreamBenchDriver.isEnabled() && BloodstreamV2Pipeline.isPrewarmV4Enabled()) {
+                    v2Pipeline.prewarm();
+                }
             } catch (Throwable t) {
                 LOG.error("[Bloodstream v2] Failed to create pipeline; falling back to v1", t);
                 BloodstreamV2State.v2Installed = false;
@@ -463,6 +472,16 @@ public final class BloodstreamNeoForge {
         }
     }
 
+    private void onRenderGuiLayerPre(RenderGuiLayerEvent.Pre event) {
+        if (!BloodstreamV2State.v2Installed || !initialized) return;
+        if (VanillaGuiLayers.CAMERA_OVERLAYS.equals(event.getName())) {
+            BloodState s = BloodState.get();
+            if (s != null && s.isInitialized() && s.activePackIndex() != 0 && !s.vanillaPeek()) {
+                event.setCanceled(true);
+            }
+        }
+    }
+
     private void onRenderGuiPost(RenderGuiEvent.Post event) {
         if (mc == null) return;
         if (initialized && mc.level != null && mc.player != null) {
@@ -470,6 +489,17 @@ public final class BloodstreamNeoForge {
             if (!hudLogged) {
                 hudLogged = true;
                 LOG.info("[Bloodstream] HUD active (pack={}, profile={})", BloodState.get().activePackIndex(), BloodState.get().profile());
+            }
+        }
+    }
+
+    private void onRenderFramePre(RenderFrameEvent.Pre event) {
+        if (mc == null) return;
+        if (bench != null) {
+            try {
+                bench.onRenderFramePre();
+            } catch (Throwable t) {
+                LOG.error("[BloodstreamBench] pre-frame hook error", t);
             }
         }
     }
@@ -483,6 +513,12 @@ public final class BloodstreamNeoForge {
             } catch (Throwable t) {
                 LOG.error("[BloodstreamBench] frame hook error", t);
             }
+        }
+    }
+
+    private void onRenderHand(RenderHandEvent event) {
+        if (bench != null && bench.hidesHand()) {
+            event.setCanceled(true);
         }
     }
 
@@ -507,7 +543,9 @@ public final class BloodstreamNeoForge {
                 BloodState s = BloodState.get();
                 s.setVanillaPeek(!s.vanillaPeek());
             }
-            updateStateFrame(mc);
+            if (BloodState.demoFixedDt <= 0f) {
+                updateStateFrame(mc);
+            }
             if (pipeline != null) {
                 if (BloodstreamV2State.v2Installed) pipeline.restoreCloudStatus();
                 else pipeline.syncCloudStatus(mc, BloodState.get());
@@ -541,6 +579,13 @@ public final class BloodstreamNeoForge {
     }
 
     private void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        if (bench != null) {
+            try {
+                bench.onLoggingOut();
+            } catch (Throwable t) {
+                LOG.warn("[BloodstreamBench] logout cleanup error", t);
+            }
+        }
         if (pipeline != null) {
             // Keep GL resources for the next world; restore the user's vanilla cloud setting.
             pipeline.restoreCloudStatus();

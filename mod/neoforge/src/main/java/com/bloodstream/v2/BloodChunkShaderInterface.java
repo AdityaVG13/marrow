@@ -17,6 +17,7 @@ import net.caffeinemc.mods.sodium.mixin.core.render.texture.TextureAtlasAccessor
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import org.joml.Matrix4fc;
+import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL13;
 
 /**
@@ -42,6 +43,11 @@ public final class BloodChunkShaderInterface implements ChunkShaderInterface {
     private final GlUniformInt uNoise;
     private final GlUniformInt uShadowTexForward;
     private final GlUniformInt uNoiseForward;
+    private final GlUniformInt uSkyClouds;
+    private final GlUniformInt uOpaqueHdr;
+    private final GlUniformInt uOpaqueDepth;
+    private final GlUniformInt uPackNoise;
+    private final GlUniformInt uPackAux;
     private final boolean waterKind;
     private final boolean forwardKind;
     private boolean samplersSet = false;
@@ -69,6 +75,11 @@ public final class BloodChunkShaderInterface implements ChunkShaderInterface {
         this.uNoise = ctx.bindUniformOptional("uNoise", GlUniformInt::new);
         this.uShadowTexForward = ctx.bindUniformOptional("u_ShadowTex", GlUniformInt::new);
         this.uNoiseForward = ctx.bindUniformOptional("u_Noise", GlUniformInt::new);
+        this.uSkyClouds = ctx.bindUniformOptional("uSkyClouds", GlUniformInt::new);
+        this.uOpaqueHdr = ctx.bindUniformOptional("uOpaqueHdr", GlUniformInt::new);
+        this.uOpaqueDepth = ctx.bindUniformOptional("uOpaqueDepth", GlUniformInt::new);
+        this.uPackNoise = ctx.bindUniformOptional("uPackNoise", GlUniformInt::new);
+        this.uPackAux = ctx.bindUniformOptional("uPackAux", GlUniformInt::new);
         ctx.bindUniformBlockOptional("BloodUbo", 0);
     }
 
@@ -87,6 +98,11 @@ public final class BloodChunkShaderInterface implements ChunkShaderInterface {
             setInt(uNoise, 7);
             setInt(uShadowTexForward, 6);
             setInt(uNoiseForward, 7);
+            setInt(uSkyClouds, 8);
+            setInt(uOpaqueHdr, 9);
+            setInt(uOpaqueDepth, 10);
+            setInt(uPackNoise, 11);
+            setInt(uPackAux, 12);
             samplersSet = true;
         }
 
@@ -133,12 +149,28 @@ public final class BloodChunkShaderInterface implements ChunkShaderInterface {
                 }
                 bindUnit(6, p.shadowTex());
                 bindUnit(7, p.noiseTex());
+                if (forwardKind && BloodstreamV2State.isV3HdrMode()) {
+                    if (uSkyClouds != null) bindUnit(8, p.skyHalfTex());
+                    if (BloodstreamV2State.phase == BloodstreamV2State.Phase.V3_WATER) {
+                        if (uOpaqueHdr != null) bindUnit(9, p.v3ReflTex());
+                        if (uOpaqueDepth != null) bindUnit(10, p.v3OpaqueDepthTex());
+                    }
+                    if (uPackNoise != null) bindUnit(11, p.activePackNoiseTex());
+                    if (uPackAux != null) bindUnit(12, p.activePackAuxTex());
+                }
             }
         }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0);
     }
 
     private static void bindUnit(int unit, int texId) {
+        if (unit >= GlStateManager.TEXTURE_COUNT) {
+            int prev = GlStateManager._getActiveTexture();
+            GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
+            GL13.glActiveTexture(prev);
+            return;
+        }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0 + unit);
         GlStateManager._bindTexture(texId);
     }

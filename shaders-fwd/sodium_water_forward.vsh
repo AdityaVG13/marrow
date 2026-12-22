@@ -72,7 +72,7 @@ void main() {
         position.y += wave * 0.03 * amp * edgeAtten * distFade;
     }
     gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(position, 1.0);
-    v_Color = a_Color;
+    v_Color = vec4(a_Color.rgb * a_Color.a, 1.0);
     v_MatId = matId;
     v_WorldRel = position;
     v_TexCoord = (tb * u_TexCoordShrink) + td;

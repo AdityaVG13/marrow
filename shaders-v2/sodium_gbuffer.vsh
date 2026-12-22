@@ -233,7 +233,7 @@ void main() {
         bsApplyWaving(pos, worldPos, matId);
     }
 
-    v_Color = _vert_color; // pure biome tint * vanilla AO, no lightmap
+    v_Color = vec4(_vert_color.rgb * _vert_color.a, 1.0); // pure biome tint * vanilla AO, no lightmap
     v_VanillaLight = texture(u_LightTex, _vert_tex_light_coord).rgb;
     v_LightCoord = clamp((_vert_tex_light_coord * 256.0 - 8.0) / 240.0, 0.0, 1.0);
     v_TexCoord = (_vert_tex_diffuse_coord_bias * u_TexCoordShrink) + _vert_tex_diffuse_coord;

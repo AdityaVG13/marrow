@@ -184,7 +184,7 @@ void main() {
     gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(position, 1.0);
 
     // ---- Varyings ----
-    v_Color = vertColor;
+    v_Color = vec4(vertColor.rgb * vertColor.a, 1.0);
     v_VanillaLight = texture(u_LightTex, vertTexLightCoord);
     v_LightCoord = vertTexLightCoord;
     v_TexCoord = (vertTexDiffuseCoordBias * u_TexCoordShrink) + vertTexDiffuseCoord;

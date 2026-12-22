@@ -63,7 +63,7 @@ void main() {
     gl_Position = u_ProjectionMatrix * u_ModelViewMatrix * vec4(pos, 1.0);
     vec2 td = vec2(a_TexCoord & 32767u) / 32768.0;
     vec2 tb = mix(vec2(-1.0), vec2(1.0), bvec2(a_TexCoord >> 15u));
-    v_Color = a_Color;
+    v_Color = vec4(a_Color.rgb * a_Color.a, 1.0);
     v_MatId = matId;
     v_TexCoord = (tb * u_TexCoordShrink) + td;
     v_WorldRel = pos;

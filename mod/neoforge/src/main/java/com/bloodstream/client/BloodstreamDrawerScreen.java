@@ -13,25 +13,65 @@ import net.minecraft.network.chat.Component;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /**
  * Sleek, unpaused, translucent floating 'B' drawer.
- * Right-anchored 272px glass panel with 4 tabs: Packs / Knobs / FX / Bench.
+ * Right-anchored 308px glass panel with 4 tabs: Packs / Knobs / FX / Bench.
  * The live 3D world keeps animating behind it (renderBackground is a no-op and isPauseScreen()=false).
  */
 public final class BloodstreamDrawerScreen extends Screen {
-    private static final int PANEL_W = 272;
-    private static final int BG_COLOR = 0xDC0A0D13;
-    private static final int ACCENT = 0xFFFF2E55;
-    private static final int TXT = 0xFFF2F4F8;
-    private static final int TXT_DIM = 0xFF9AA3B5;
-    private static final int TXT_MUTE = 0xFF636B7D;
-    private static final int PILL_BG = 0x66151A24;
-    private static final int PILL_ON = 0xFFC2243C;
+    private static final int PANEL_W = 308;
+    private static final int BG_COLOR = 0xEA161616;
+    private static final int ACCENT = 0xFFFAFAFA;
+    private static final int TXT = 0xFFFAFAFA;
+    private static final int TXT_DIM = 0xFFAEAEAE;
+    private static final int TXT_MUTE = 0xFF808080;
+    private static final int PILL_BG = 0xFF242424;
+    private static final int PILL_ON = 0xFF2E2E2E;
     private static final String[] TAB_NAMES = {"Packs", "Knobs", "FX", "Bench"};
+    private static final String[] DEMO_CURSOR_BITMAP = {
+            "#..........",
+            "##.........",
+            "#W#........",
+            "#WW#.......",
+            "#WWW#......",
+            "#WWWW#.....",
+            "#WWWWW#....",
+            "#WWWWWW#...",
+            "#WWWWWWW#..",
+            "#WWWWWWWW#.",
+            "#WWWWWW####",
+            "#WWW#WW#...",
+            "#WW#.#WW#..",
+            "#W#..#WW#..",
+            "##....#WW#.",
+            "#......##.."
+    };
+
+    public static volatile boolean demoCursorActive = false;
+    public static volatile float demoMx = 0f;
+    public static volatile float demoMy = 0f;
+    public static volatile boolean demoPressed = false;
+    public static volatile float demoClickRipple = 0f; // 0..1 expanding fade
+
+    public static void setDemoCursor(boolean active, float x, float y, boolean pressed, float ripple) {
+        demoMx = x;
+        demoMy = y;
+        demoPressed = pressed;
+        demoClickRipple = ripple;
+        demoCursorActive = active;
+    }
+
+    public static void clearDemoCursor() {
+        demoCursorActive = false;
+        demoPressed = false;
+        demoClickRipple = 0f;
+    }
 
     private static final class Hot {
         int x, y, w, h;
@@ -45,6 +85,7 @@ public final class BloodstreamDrawerScreen extends Screen {
     }
 
     private final List<Hot> hots = new ArrayList<>();
+    private final Map<String, float[]> targetRects = new HashMap<>();
     private Hot dragHot = null;
 
     private int tab = 0;
@@ -67,6 +108,41 @@ public final class BloodstreamDrawerScreen extends Screen {
 
     public int currentTab() { return tab; }
 
+    public void setHoverPreview(boolean on) { this.hoverPreview = on; }
+
+    public void setScroll(int tabIdx, float val) {
+        if (tabIdx >= 0 && tabIdx < 4) this.scroll[tabIdx] = Math.max(0f, val);
+    }
+
+    public float[] findTargetCenter(String kind, String key, int index) {
+        if (kind == null) return null;
+        String mapKey = switch (kind) {
+            case "tab" -> "tab:" + index;
+            case "pack" -> "pack:" + index;
+            case "off" -> "off";
+            case "profile" -> "profile:" + index;
+            case "fx" -> "fx:" + index;
+            case "fxTest" -> "fxTest";
+            case "splitToggle" -> "splitToggle";
+            case "slider" -> key == null ? null : "slider:" + key;
+            default -> null;
+        };
+        if (mapKey == null) return null;
+        float[] r = targetRects.get(mapKey);
+        return r == null ? null : new float[]{r[0] + r[2] * 0.5f, r[1] + r[3] * 0.5f};
+    }
+
+    public float[] findSliderRect(String label) {
+        if (label == null) return null;
+        float[] r = targetRects.get("slider:" + label);
+        return r == null ? null : new float[]{r[0], r[1], r[2], r[3]};
+    }
+
+    public int panelX() { return px; }
+    public int panelWidth() { return pw; }
+    public int screenWidth() { return this.width; }
+    public int screenHeight() { return this.height; }
+
     @Override
     public boolean isPauseScreen() { return false; }
 
@@ -79,6 +155,9 @@ public final class BloodstreamDrawerScreen extends Screen {
     @Override
     public void removed() {
         BloodstreamProfiler.get().setDrawerOpen(false);
+        if (!com.bloodstream.neoforge.BloodstreamBenchDriver.isEnabled() && BloodState.get().isInitialized()) {
+            BloodState.get().saveConfig();
+        }
         super.removed();
     }
 
@@ -207,7 +286,7 @@ public final class BloodstreamDrawerScreen extends Screen {
         boolean hover = mx >= x && my >= y && mx < x + w && my < y + h;
         int bg = active ? PILL_ON : (hover ? 0xAA252C3D : PILL_BG);
         g.fill(x, y, x + w, y + h, bg);
-        if (active) g.fill(x, y + h - 1, x + w, y + h, 0xFFFF9AAE);
+        if (active) g.fill(x, y + h - 1, x + w, y + h, 0xFFAEAEAE);
         int tw = font.width(label);
         text(g, label, x + (w - tw) / 2, y + (h - 9) / 2 + 1, active ? 0xFFFFFFFF : (hover ? TXT : TXT_DIM));
         addButton(x, y, w, h, action);
@@ -235,6 +314,7 @@ public final class BloodstreamDrawerScreen extends Screen {
         int knobX = tx + fillW;
         g.fill(knobX - 2, ty - 2, knobX + 2, ty + th + 2, 0xFFF5F7FB);
         addSlider(tx, y, tw, 16, min, max, setter);
+        targetRects.put("slider:" + label, new float[]{tx, y, tw, 16});
     }
 
     private void drawCycleRow(GuiGraphics g, String label, String value, int x, int y, int w, int mx, int my, Runnable onNext) {
@@ -254,7 +334,17 @@ public final class BloodstreamDrawerScreen extends Screen {
 
     @Override
     public void render(GuiGraphics g, int mx, int my, float partialTick) {
+        boolean cursorActive = demoCursorActive;
+        float cursorX = demoMx;
+        float cursorY = demoMy;
+        boolean cursorPressed = demoPressed;
+        float cursorRipple = demoClickRipple;
+        if (cursorActive) {
+            mx = Math.round(cursorX);
+            my = Math.round(cursorY);
+        }
         hots.clear();
+        targetRects.clear();
         BloodState state = BloodState.get();
         BloodKnobs k = state.knobs();
         FrameBenchRecorder rec = BloodstreamNeoForge.recorder();
@@ -269,30 +359,32 @@ public final class BloodstreamDrawerScreen extends Screen {
 
         // Glass panel + crimson left accent strip
         g.fill(px, py, px + pw, py + ph, BG_COLOR);
-        g.fill(px, py, px + 2, py + ph, ACCENT);
-        g.fill(px + 2, py, px + pw, py + 1, 0x33FFFFFF);
-        g.fill(px + 2, py + ph - 1, px + pw, py + ph, 0x55200000);
+        g.fill(px, py, px + 1, py + ph, 0x33FFFFFF);
+        g.fill(px + 1, py, px + pw, py + 1, 0x29FFFFFF);
+        g.fill(px + pw - 1, py + 1, px + pw, py + ph - 1, 0x1FFFFFFF);
+        g.fill(px + 1, py + ph - 1, px + pw, py + ph, 0x22FFFFFF);
 
         // ---- Header ----
-        g.fill(px + 10, py + 7, px + 15, py + 12, ACCENT);
-        textShadow(g, "BLOODSTREAM", px + 19, py + 6, TXT);
+        g.fill(px + 10, py + 7, px + 15, py + 12, state.activePackIndex() > 0 ? 0xFF6BD586 : 0xFF808080);
+        textShadow(g, "Bloodstream", px + 19, py + 6, TXT);
 
         // Profile badge
         String profName = BloodKnobs.PROFILE_NAMES[Math.max(0, Math.min(4, state.profile()))].toUpperCase(Locale.ROOT);
         int badgeW = font.width(profName) + 8;
-        int badgeX = px + 19 + font.width("BLOODSTREAM") + 7;
-        g.fill(badgeX, py + 5, badgeX + badgeW, py + 16, 0x55FF2E55);
-        text(g, profName, badgeX + 4, py + 7, 0xFFFFB3C2);
+        int badgeX = px + 19 + font.width("Bloodstream") + 7;
+        g.fill(badgeX, py + 5, badgeX + badgeW, py + 16, 0xFF242424);
+        text(g, profName, badgeX + 4, py + 7, 0xFFAEAEAE);
 
         // [OFF] toggle button (top right)
         boolean isOff = state.activePackIndex() == 0 && state.transitionProgress() >= 0.999f && !state.splitScreen();
         int offW = 36, offX = px + pw - offW - 8;
         drawButton(g, isOff ? "OFF" : "ON", offX, py + 4, offW, 14, !isOff, mx, my, () -> state.toggleOff());
+        targetRects.put("off", new float[]{offX, py + 4, offW, 14});
 
         // Live telemetry row
         double fps = rec != null ? rec.liveFps() : 0;
         double ms = rec != null ? rec.liveAvgMs() : 0;
-        String tele = String.format(Locale.ROOT, "%.0f FPS · %.2f ms · %.2f ms swap", fps, ms, state.lastSwapMs());
+        String tele = String.format(Locale.ROOT, "%.0f FPS · %.1f ms · %s swap", fps, ms, formatSwapMs(state.lastSwapMs()));
         text(g, tele, px + 10, py + 18, TXT_DIM);
 
         // ---- Tabs ----
@@ -303,7 +395,7 @@ public final class BloodstreamDrawerScreen extends Screen {
             boolean active = i == tab;
             boolean hover = mx >= tx && my >= tabY && mx < tx + tabW && my < tabY + tabH;
             if (active) {
-                g.fill(tx + 1, tabY, tx + tabW - 1, tabY + tabH, 0x40FF2E55);
+                g.fill(tx + 1, tabY, tx + tabW - 1, tabY + tabH, 0xFF242424);
                 g.fill(tx + 1, tabY + tabH - 2, tx + tabW - 1, tabY + tabH, ACCENT);
             } else if (hover) {
                 g.fill(tx + 1, tabY, tx + tabW - 1, tabY + tabH, 0x18FFFFFF);
@@ -312,6 +404,7 @@ public final class BloodstreamDrawerScreen extends Screen {
             text(g, TAB_NAMES[i], tx + (tabW - tw) / 2, tabY + 3, active ? TXT : TXT_DIM);
             final int idx = i;
             addButton(tx, tabY, tabW, tabH, () -> tab = idx);
+            targetRects.put("tab:" + i, new float[]{tx, tabY, tabW, tabH});
         }
         g.fill(px + 6, py + 47, px + pw - 6, py + 48, 0x33FFFFFF);
 
@@ -330,6 +423,75 @@ public final class BloodstreamDrawerScreen extends Screen {
         if (mx >= px && mx <= px + pw && my >= contentTop && my < contentBottom) {
             // could draw a scroll hint; intentionally minimal
         }
+
+        if (cursorActive) {
+            g.pose().pushPose();
+            g.pose().translate(0, 0, 500);
+            drawDemoCursor(g, cursorX, cursorY, cursorPressed, cursorRipple);
+            g.pose().popPose();
+        }
+    }
+
+    private static void drawDemoCursor(GuiGraphics g, float cx, float cy, boolean pressed, float ripple) {
+        g.pose().pushPose();
+        g.pose().translate(cx, cy, 0f);
+
+        if (ripple > 0.001f) {
+            float t = Math.max(0f, Math.min(1f, ripple));
+            float r = 4f + 14f * t;
+            int alpha = Math.max(0, Math.min(255, Math.round((1f - t) * 0.85f * 255f)));
+            if (alpha > 0) {
+                int coreCol = (alpha << 24) | 0xFFE4EA;
+                int haloCol = ((alpha * 2 / 3) << 24) | 0xFAFAFA;
+                int ir = Math.round(r) + 2;
+                for (int dy = -ir; dy <= ir; dy++) {
+                    for (int dx = -ir; dx <= ir; dx++) {
+                        float diff = Math.abs((float) Math.sqrt(dx * dx + dy * dy) - r);
+                        if (diff <= 0.65f) {
+                            g.fill(dx, dy, dx + 1, dy + 1, coreCol);
+                        } else if (diff <= 1.35f) {
+                            g.fill(dx, dy, dx + 1, dy + 1, haloCol);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pressed) {
+            g.pose().scale(0.92f, 0.92f, 1f);
+        }
+        drawCursorLayer(g, 1, 1, '.', true, 0x55000000);
+        drawCursorLayer(g, 0, 0, '#', false, 0xFF0A0D13);
+        drawCursorLayer(g, 0, 0, 'W', false, 0xFFFFFFFF);
+        g.pose().popPose();
+    }
+
+    private static void drawCursorLayer(GuiGraphics g, int ox, int oy, char token, boolean invert, int color) {
+        for (int y = 0; y < DEMO_CURSOR_BITMAP.length; y++) {
+            String row = DEMO_CURSOR_BITMAP[y];
+            int len = row.length();
+            int x = 0;
+            while (x < len) {
+                boolean match = invert ? row.charAt(x) != token : row.charAt(x) == token;
+                if (!match) {
+                    x++;
+                    continue;
+                }
+                int start = x;
+                x++;
+                while (x < len && (invert ? row.charAt(x) != token : row.charAt(x) == token)) {
+                    x++;
+                }
+                g.fill(ox + start, oy + y, ox + x, oy + y + 1, color);
+            }
+        }
+    }
+
+    private static String formatSwapMs(float swapMs) {
+        if (swapMs > 0f && swapMs < 0.01f) {
+            return String.format(Locale.ROOT, "%.3f ms", swapMs);
+        }
+        return String.format(Locale.ROOT, "%.2f ms", swapMs);
     }
 
     // ------------------------------------------------------------------
@@ -342,13 +504,15 @@ public final class BloodstreamDrawerScreen extends Screen {
 
         // Search box
         int sy = contentTop + 1;
-        g.fill(x0, sy, x0 + 160, sy + 13, 0xCC14161F);
-        g.fill(x0, sy + 12, x0 + 160, sy + 13, 0x66FF2E55);
+        int searchW = w0 - 66;
+        g.fill(x0, sy, x0 + searchW, sy + 13, 0xCC14161F);
+        g.fill(x0, sy + 12, x0 + searchW, sy + 13, 0x33FFFFFF);
         String shown = search.isEmpty() ? "Search packs..." : search + "_";
-        text(g, fit(shown, 154), x0 + 4, sy + 3, search.isEmpty() ? TXT_MUTE : TXT);
+        text(g, fit(shown, searchW - 6), x0 + 4, sy + 3, search.isEmpty() ? TXT_MUTE : TXT);
 
         // Hover preview toggle
-        drawButton(g, hoverPreview ? "Hover: ON" : "Hover: OFF", x0 + 164, sy, w0 - 164, 13, hoverPreview, mx, my,
+        int hoverW = 62;
+        drawButton(g, hoverPreview ? "Hover: ON" : "Hover: OFF", x0 + w0 - hoverW, sy, hoverW, 13, hoverPreview, mx, my,
                 () -> hoverPreview = !hoverPreview);
 
         // Fixed bottom row: 5 profile pills
@@ -369,6 +533,7 @@ public final class BloodstreamDrawerScreen extends Screen {
                 state.setProfile(pi);
                 if (state.hotReloader() != null) state.hotReloader().setProfile(pi);
             });
+            targetRects.put("profile:" + i, new float[]{pxx, pillY, pillW, pillH});
         }
 
         // Scrollable pack list
@@ -379,7 +544,7 @@ public final class BloodstreamDrawerScreen extends Screen {
         String q = search.trim().toLowerCase(Locale.ROOT);
         List<PackEntry> filtered = new ArrayList<>();
         for (PackEntry e : packs) {
-            if (e == null) continue;
+            if (e == null || e.rank > 30 || (e.rank > 0 && e.isVanilla)) continue;
             if (q.isEmpty()
                     || (e.name != null && e.name.toLowerCase(Locale.ROOT).contains(q))
                     || (e.id != null && e.id.toLowerCase(Locale.ROOT).contains(q))
@@ -406,7 +571,7 @@ public final class BloodstreamDrawerScreen extends Screen {
             int rowW = w0;
             int rRight = x0 + rowW;
             if (isActive) {
-                g.fill(x0, ry, rRight, ry + rowH - 1, 0x38E0304C);
+                g.fill(x0, ry, rRight, ry + rowH - 1, 0xFF242424);
                 g.fill(x0, ry, x0 + 2, ry + rowH - 1, ACCENT);
             } else if (hover) {
                 g.fill(x0, ry, rRight, ry + rowH - 1, 0x1AFFFFFF);
@@ -419,38 +584,38 @@ public final class BloodstreamDrawerScreen extends Screen {
 
             // Rank
             String rk = e.rank == 0 ? "--" : String.format(Locale.ROOT, "%02d", e.rank);
-            text(g, rk, x0 + 5, ry + 6, e.rank == 0 ? TXT_MUTE : 0xFFFF8FA3);
+            text(g, rk, x0 + 5, ry + 6, e.rank == 0 ? TXT_MUTE : 0xFF808080);
 
             // Name
-            String nm = fit(e.name == null ? "Pack" : e.name, 118);
-            text(g, nm, x0 + 21, ry + 6, isActive ? 0xFFFFFFFF : (hover ? TXT : 0xFFD5DBE6));
+            String nm = fit(displayName(e), 136);
+            text(g, nm, x0 + 22, ry + 6, isActive ? 0xFFFFFFFF : (hover ? TXT : 0xFFD5DBE6));
 
             // Category pill
-            String cat = e.category == null ? "" : e.category.toUpperCase(Locale.ROOT);
-            if (cat.length() > 7) cat = cat.substring(0, 7);
-            int catX = x0 + 145;
+            String cat = shortCategory(e.category);
+            int catX = x0 + 164, catW = 44;
             if (!cat.isEmpty()) {
-                g.fill(catX, ry + 5, catX + 42, ry + 14, 0x553A4256);
-                text(g, fit(cat, 38), catX + 3, ry + 6, 0xFFB7C2D6);
+                String catFit = fit(cat, catW - 2);
+                g.fill(catX, ry + 5, catX + catW, ry + 14, 0x553A4256);
+                text(g, catFit, catX + Math.max(1, (catW - font.width(catFit)) / 2), ry + 6, 0xFFB7C2D6);
             }
 
             // KB badge
             String kb = e.rank == 0 ? "0K" : (e.sourceBytes >= 10240 ? String.format(Locale.ROOT, "%.0fK", e.sourceBytes / 1024.0) : String.format(Locale.ROOT, "%.1fK", e.sourceBytes / 1024.0));
             int kbW = font.width(kb);
-            text(g, kb, rRight - 56 - kbW, ry + 6, TXT_MUTE);
+            text(g, kb, rRight - 54 - kbW, ry + 6, TXT_MUTE);
 
             // 3-dot swatch: noon sky / sun / water
             float[] skyC = e.paletteColor(PackEntry.PAL_ZENITH_NOON, null);
             float[] sunC = e.paletteColor(PackEntry.PAL_SUN_NOON, null);
             float[] watC = e.paletteColor(PackEntry.PAL_WATER_SHALLOW, null);
-            int dotX = rRight - 34;
+            int dotX = rRight - 38;
             int dotY = ry + 8;
             g.fill(dotX, dotY, dotX + 4, dotY + 4, rgb(skyC));
             g.fill(dotX + 5, dotY, dotX + 9, dotY + 4, rgb(sunC));
             g.fill(dotX + 10, dotY, dotX + 14, dotY + 4, rgb(watC));
 
             // [A] pin split button
-            int aX = rRight - 17, aY = ry + 4, aW = 14, aH = 13;
+            int aX = rRight - 18, aY = ry + 4, aW = 14, aH = 13;
             boolean aHover = mx >= aX && my >= aY && mx < aX + aW && my < aY + aH;
             g.fill(aX, aY, aX + aW, aY + aH, isSplitA ? 0xFF2E7FA8 : (aHover ? 0xAA3A4256 : 0x441E2432));
             text(g, "A", aX + 4, aY + 2, isSplitA ? 0xFFFFFFFF : TXT_DIM);
@@ -464,16 +629,20 @@ public final class BloodstreamDrawerScreen extends Screen {
                 int clickY = ry, clickH = rowH - 1;
                 Hot rowHot = new Hot();
                 rowHot.x = x0; rowHot.y = clickY; rowHot.w = rowW - 18; rowHot.h = clickH; rowHot.kind = 0;
-                rowHot.click = () -> state.selectPack(rank, false);
+                rowHot.click = () -> {
+                    state.selectPack(rank, false);
+                    if (!com.bloodstream.neoforge.BloodstreamBenchDriver.isEnabled()) state.saveConfig();
+                };
                 hots.add(rowHot);
+                targetRects.put("pack:" + e.rank, new float[]{x0, ry, Math.min(180, rowW - 18), rowH - 1});
             }
         }
         g.disableScissor();
 
-        // Hover live preview (if enabled)
+        // Hover live preview (if enabled) — plays the configured hairline sweep animation
         if (hoveredRank >= 0) {
             if (hoverPreview && hoveredRank != lastHoverRank && hoveredRank != state.activePackIndex()) {
-                state.selectPack(hoveredRank, true);
+                state.selectPack(hoveredRank, false);
             }
             lastHoverRank = hoveredRank;
         } else if (my < listTop || my >= listBottom) {
@@ -486,8 +655,43 @@ public final class BloodstreamDrawerScreen extends Screen {
             int barY = listTop + Math.round((viewH - barH) * (scroll[0] / maxScroll));
             int barX = px + pw - 4;
             g.fill(barX, listTop, barX + 2, listBottom, 0x33000000);
-            g.fill(barX, barY, barX + 2, barY + barH, 0xFFFF2E55);
+            g.fill(barX, barY, barX + 2, barY + barH, 0xFF5C5C5C);
         }
+    }
+
+    private static String displayName(PackEntry e) {
+        if (e == null || e.name == null) return "Pack";
+        String raw = e.name.trim();
+        if (raw.isEmpty()) return "Pack";
+        return switch (raw) {
+            case "Complementary Shaders - Reimagined" -> "Comp. Reimagined";
+            case "Complementary Shaders - Unbound" -> "Comp. Unbound";
+            case "BSL Shaders - Classic" -> "BSL Classic";
+            case "E-LITE shaders (MakeUp edit)" -> "E-LITE Shaders";
+            case "MakeUp - Ultra Fast" -> "MakeUp Ultra Fast";
+            default -> raw;
+        };
+    }
+
+    private static String shortCategory(String category) {
+        if (category == null) return "";
+        String c = category.trim().toLowerCase(Locale.ROOT);
+        if (c.isEmpty()) return "";
+        if (c.startsWith("fantasy")) return "FANTASY";
+        if (c.contains("semi-real") || c.contains("semi real")) return "SEMI-RL";
+        if (c.startsWith("styliz")) return "STYLIZE";
+        if (c.contains("vanilla")) return "VANILLA";
+        if (c.contains("horror")) return "HORROR";
+        if (c.contains("paint")) return "PAINT";
+        if (c.contains("pastel")) return "PASTEL";
+        if (c.contains("atmos")) return "ATMOS";
+        if (c.contains("realis")) return "REALISM";
+        if (c.contains("perf")) return "PERF";
+        if (c.contains("color") || c.contains("colour")) return "COLORED";
+        String up = c.toUpperCase(Locale.ROOT);
+        int sp = up.indexOf(' ');
+        if (sp > 0) up = up.substring(0, sp);
+        return up.length() > 7 ? up.substring(0, 7) : up;
     }
 
     private static int rgb(float[] c) {
@@ -511,7 +715,7 @@ public final class BloodstreamDrawerScreen extends Screen {
             state.saveConfig();
             state.setStatus("Saved knobs to config/bloodstream.json");
         });
-        text(g, "22 live knobs · 0 ms", x0 + 116, ay + 2, TXT_MUTE);
+        text(g, "24 live controls · 0 ms", x0 + 116, ay + 2, TXT_MUTE);
 
         int listTop = contentTop + 18;
         int listBottom = contentBottom - 2;
@@ -567,7 +771,7 @@ public final class BloodstreamDrawerScreen extends Screen {
 
     private int sectionHeader(GuiGraphics g, String label, int x, int y, int w) {
         g.fill(x, y + 5, x + 3, y + 11, ACCENT);
-        text(g, label, x + 7, y + 4, 0xFFFF9AAE);
+        text(g, label, x + 7, y + 4, 0xFFAEAEAE);
         g.fill(x + 7 + font.width(label) + 5, y + 8, x + w, y + 9, 0x33FFFFFF);
         return y + 14;
     }
@@ -592,7 +796,7 @@ public final class BloodstreamDrawerScreen extends Screen {
         int barY = top + Math.round((viewH - barH) * (cur / maxScroll));
         int barX = px + pw - 4;
         g.fill(barX, top, barX + 2, bottom, 0x33000000);
-        g.fill(barX, barY, barX + 2, barY + barH, 0xFFFF2E55);
+        g.fill(barX, barY, barX + 2, barY + barH, 0xFF5C5C5C);
     }
 
     // ------------------------------------------------------------------
@@ -613,9 +817,10 @@ public final class BloodstreamDrawerScreen extends Screen {
         // Transition header + Test
         int hy = y;
         g.fill(x0, y + 5, x0 + 3, y + 11, ACCENT);
-        text(g, "TRANSITION", x0 + 7, y + 4, 0xFFFF9AAE);
+        text(g, "TRANSITION", x0 + 7, y + 4, 0xFFAEAEAE);
         if (hy >= listTop - 14 && hy <= listBottom) {
             drawButton(g, "Test", x0 + w0 - 46, y, 46, 13, false, mx, my, () -> state.triggerTransition(k.transitionMode));
+            targetRects.put("fxTest", new float[]{x0 + w0 - 46, y, 46, 13});
         }
         y += 16;
 
@@ -629,6 +834,7 @@ public final class BloodstreamDrawerScreen extends Screen {
                 final int mode = i;
                 drawPill(g, BloodKnobs.TRANSITION_NAMES[i], bx, by, cow, 15, k.transitionMode == i, mx, my,
                         () -> k.transitionMode = mode);
+                targetRects.put("fx:" + i, new float[]{bx, by, cow, 15});
             }
         }
         y += 40;
@@ -673,7 +879,8 @@ public final class BloodstreamDrawerScreen extends Screen {
         if (y + 16 >= listTop && y <= listBottom) {
             drawButton(g, state.splitScreen() ? "Split V: ON" : "Split V: OFF", x0, y, 96, 14, state.splitScreen(), mx, my,
                     () -> state.toggleSplitScreen());
-            text(g, "Divider " + Math.round(state.splitScreen() ? state.splitX() : k.splitX * 100f) + "%", x0 + 104, y + 3, TXT_DIM);
+            targetRects.put("splitToggle", new float[]{x0, y, 96, 14});
+            text(g, "Divider " + Math.round((state.splitScreen() ? state.splitX() : k.splitX) * 100f) + "%", x0 + 104, y + 3, TXT_DIM);
         }
         y += 20;
         float divVal = state.splitScreen() ? state.splitX() : k.splitX;
@@ -706,7 +913,7 @@ public final class BloodstreamDrawerScreen extends Screen {
         textShadow(g, fpsStr, x0, y, 0xFFFF6B84);
         textShadow(g, "FPS", x0 + font.width(fpsStr) + 6, y + 8, TXT_DIM);
         String prof = BloodKnobs.PROFILE_NAMES[Math.max(0, Math.min(4, state.profile()))];
-        text(g, prof.toUpperCase(Locale.ROOT), x0 + w0 - font.width(prof.toUpperCase(Locale.ROOT)), y + 8, 0xFFFF9AAE);
+        text(g, prof.toUpperCase(Locale.ROOT), x0 + w0 - font.width(prof.toUpperCase(Locale.ROOT)), y + 8, 0xFFAEAEAE);
         y += 24;
 
         y = statLine(g, "Frame avg", String.format(Locale.ROOT, "%.2f ms", avg), x0, y, w0);

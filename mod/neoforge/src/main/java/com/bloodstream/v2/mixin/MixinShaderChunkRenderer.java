@@ -6,7 +6,9 @@ import com.bloodstream.v2.BloodstreamV2Pipeline;
 import com.bloodstream.v2.BloodstreamV2State;
 import com.bloodstream.v2.NativeBloodV2;
 import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.logging.LogUtils;
 import net.caffeinemc.mods.sodium.client.gl.device.CommandList;
+import net.caffeinemc.mods.sodium.client.gl.device.RenderDevice;
 import net.caffeinemc.mods.sodium.client.gl.shader.GlProgram;
 import net.caffeinemc.mods.sodium.client.gl.shader.GlShader;
 import net.caffeinemc.mods.sodium.client.gl.shader.ShaderConstants;
@@ -21,6 +23,8 @@ import net.caffeinemc.mods.sodium.client.render.chunk.vertex.format.ChunkVertexT
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.ResourceLocation;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL20;
+import org.slf4j.Logger;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -33,8 +37,11 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Replaces Sodium's chunk shader selection with cached Bloodstream v2 programs
@@ -49,23 +56,73 @@ public abstract class MixinShaderChunkRenderer {
     private static final int KIND_FWD_OPAQUE = 3;
     private static final int KIND_FWD_WATER = 4;
 
+    @Shadow protected RenderDevice device;
     @Shadow protected ChunkVertexType vertexType;
     @Shadow protected GlProgram<ChunkShaderInterface> activeProgram;
+
+    @Unique
+    private static final Logger BLOOD$LOG = LogUtils.getLogger();
+
+    @Unique
+    private static int bloodstream$sharedReloadEpoch = -1;
+
+    /**
+     * Live ShaderChunkRenderer instances owning each RenderDevice's shared v4 pack override cache.
+     * Shared GL programs are only deleted when the last owning renderer for a device is deleted
+     * (or when {@link BloodstreamV2State#shaderReloadEpoch} advances).
+     */
+    @Unique
+    private static final Map<RenderDevice, Set<Object>> bloodstream$deviceOwners = new IdentityHashMap<>();
+
+    /**
+     * Shared lazy v4 per-pack override programs keyed by RenderDevice -> ChunkVertexType -> "<slug>/<slot>".
+     * TerrainRenderPass and ChunkFogMode are intentionally omitted: Bloodstream compiles with empty
+     * ShaderConstants, decodes alphaCutoff per vertex, and BloodChunkShaderInterface ignores ChunkShaderOptions.
+     * A present key mapped to null records a known-absent or failed override to avoid re-reading/recompiling.
+     */
+    @Unique
+    private static final Map<RenderDevice, Map<ChunkVertexType, Map<String, GlProgram<ChunkShaderInterface>>>> bloodstream$sharedPackPrograms = new IdentityHashMap<>();
 
     @Unique
     private final Map<ChunkShaderOptions, BloodProgramSet> bloodstream$sets = new HashMap<>();
 
     @Inject(method = "begin", at = @At("HEAD"), cancellable = true)
     private void bloodstream$begin(TerrainRenderPass pass, CallbackInfo ci) {
-        if (!BloodstreamV2State.isActive()) return;
+        if (!BloodstreamV2State.isActive()) {
+            if (!BloodstreamV2State.v2Installed) return;
+            // Restore v.ao packed into a_Color.a (and opaque alpha=1.0) so Vanilla OFF matches true Sodium AO.
+            Map<String, GlProgram<ChunkShaderInterface>> pm = bloodstream$acquireSharedPackMap();
+            GlProgram<ChunkShaderInterface> vp;
+            if (pm.containsKey("__vanilla_ao__")) {
+                vp = pm.get("__vanilla_ao__");
+            } else {
+                String vv = bloodstream$readV3Source("sodium_vanilla_ao.vsh");
+                String vf = bloodstream$readV3Source("sodium_vanilla_ao.fsh");
+                ChunkShaderOptions vopt = new ChunkShaderOptions(ChunkFogMode.SMOOTH, pass, this.vertexType);
+                vp = (vv != null && vf != null)
+                        ? bloodstream$tryBuildV3Pack("vanilla", "v4/vanilla_ao", "sodium_vanilla_ao.vsh", vv, "sodium_vanilla_ao.fsh", vf, vopt)
+                        : null;
+                pm.put("__vanilla_ao__", vp);
+            }
+            if (vp != null) {
+                pass.startDrawing();
+                this.activeProgram = vp;
+                vp.bind();
+                vp.getInterface().setupState();
+                ci.cancel();
+            }
+            return;
+        }
         BloodstreamV2Pipeline p = BloodstreamV2Pipeline.get();
         if (p == null || !p.isHealthy()) return;
         pass.startDrawing();
-        if (BloodstreamV2State.phase == BloodstreamV2State.Phase.SHADOW) {
+        if (BloodstreamV2State.phase == BloodstreamV2State.Phase.V3_WATER
+                || BloodstreamV2State.phase == BloodstreamV2State.Phase.FORWARD_WATER
+                || pass == net.caffeinemc.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses.TRANSLUCENT) {
+            GL11.glDisable(GL11.GL_CULL_FACE);
+        } else {
             GL11.glEnable(GL11.GL_CULL_FACE);
             GL11.glCullFace(GL11.GL_BACK);
-        } else {
-            GL11.glDisable(GL11.GL_CULL_FACE);
         }
         GlStateManager._enableDepthTest();
         GlStateManager._depthFunc(GL11.GL_LEQUAL);
@@ -81,6 +138,26 @@ public abstract class MixinShaderChunkRenderer {
             GlStateManager._disableBlend();
         }
         ChunkShaderOptions options = new ChunkShaderOptions(ChunkFogMode.SMOOTH, pass, this.vertexType);
+        if (BloodstreamV2State.isV4PacksEnabled() && BloodstreamV2Pipeline.isPrewarmV4Enabled()) {
+            Map<String, GlProgram<ChunkShaderInterface>> pm = bloodstream$acquireSharedPackMap();
+            if (!pm.containsKey("__prewarmed__")) {
+                pm.put("__prewarmed__", null);
+                for (String slug : BloodstreamV2Pipeline.V4_PREWARM_SLUGS) {
+                    bloodstream$getOrBuildPackV3Variant(slug, false, true, options);
+                    bloodstream$getOrBuildPackV3Variant(slug, true, true, options);
+                    bloodstream$getOrBuildPackV3Variant(slug, false, false, options);
+                    bloodstream$getOrBuildPackV3Variant(slug, true, false, options);
+                }
+                if (!pm.containsKey("__vanilla_ao__")) {
+                    String vv = bloodstream$readV3Source("sodium_vanilla_ao.vsh");
+                    String vf = bloodstream$readV3Source("sodium_vanilla_ao.fsh");
+                    GlProgram<ChunkShaderInterface> vp = (vv != null && vf != null)
+                            ? bloodstream$tryBuildV3Pack("vanilla", "v4/vanilla_ao", "sodium_vanilla_ao.vsh", vv, "sodium_vanilla_ao.fsh", vf, options)
+                            : null;
+                    pm.put("__vanilla_ao__", vp);
+                }
+            }
+        }
         GlProgram<ChunkShaderInterface> prog = bloodstream$select(options, pass);
         this.activeProgram = prog;
         prog.bind();
@@ -106,14 +183,28 @@ public abstract class MixinShaderChunkRenderer {
             }
         }
         bloodstream$sets.clear();
+        bloodstream$releaseSharedPackPrograms();
     }
 
     @Unique
     private GlProgram<ChunkShaderInterface> bloodstream$select(ChunkShaderOptions options, TerrainRenderPass pass) {
+        int epoch = BloodstreamV2State.shaderReloadEpoch;
+        if (bloodstream$sharedReloadEpoch != epoch) {
+            bloodstream$sharedReloadEpoch = epoch;
+            bloodstream$clearAllSharedPackPrograms();
+        }
         BloodProgramSet set = bloodstream$sets.computeIfAbsent(options, o -> bloodstream$buildSet(o));
         BloodstreamV2State.Phase phase = BloodstreamV2State.phase;
         if (phase == BloodstreamV2State.Phase.SHADOW) return set.shadow;
         boolean useTrans = BloodstreamV2State.isTransitionOrSplit();
+        if (phase == BloodstreamV2State.Phase.V3_OPAQUE || phase == BloodstreamV2State.Phase.V3_WATER) {
+            String slug = BloodstreamV2State.activePackSlug;
+            if (slug != null && BloodstreamV2State.isV4PacksEnabled()) {
+                GlProgram<ChunkShaderInterface> custom = bloodstream$getOrBuildPackV3Variant(
+                        slug, phase == BloodstreamV2State.Phase.V3_WATER, !useTrans, options);
+                if (custom != null) return custom;
+            }
+        }
         if (phase == BloodstreamV2State.Phase.V3_OPAQUE) {
             GlProgram<ChunkShaderInterface> p = useTrans ? set.v3Opaque : (set.v3OpaqueFast != null ? set.v3OpaqueFast : set.v3Opaque);
             if (p != null) return p;
@@ -128,6 +219,237 @@ public abstract class MixinShaderChunkRenderer {
         if (phase == BloodstreamV2State.Phase.WATER) return set.water;
         if (pass.isTranslucent()) return set.water;
         return set.gbuffer;
+    }
+
+    @Unique
+    private Map<String, GlProgram<ChunkShaderInterface>> bloodstream$acquireSharedPackMap() {
+        RenderDevice dev = this.device;
+        Set<Object> owners = bloodstream$deviceOwners.computeIfAbsent(
+                dev, k -> Collections.newSetFromMap(new IdentityHashMap<>()));
+        if (owners.add(this) && owners.size() > 1) {
+            BLOOD$LOG.info("[Bloodstream v4] Sharing Sodium chunk override cache across {} ShaderChunkRenderer instances (device={})",
+                    owners.size(), System.identityHashCode(dev));
+        }
+        Map<ChunkVertexType, Map<String, GlProgram<ChunkShaderInterface>>> byVertex =
+                bloodstream$sharedPackPrograms.computeIfAbsent(dev, k -> new IdentityHashMap<>());
+        return byVertex.computeIfAbsent(this.vertexType, k -> new HashMap<>());
+    }
+
+    @Unique
+    private void bloodstream$releaseSharedPackPrograms() {
+        RenderDevice dev = this.device;
+        Set<Object> owners = bloodstream$deviceOwners.get(dev);
+        if (owners == null || !owners.remove(this) || !owners.isEmpty()) {
+            return;
+        }
+        bloodstream$deviceOwners.remove(dev);
+        Map<ChunkVertexType, Map<String, GlProgram<ChunkShaderInterface>>> byVertex =
+                bloodstream$sharedPackPrograms.remove(dev);
+        if (byVertex != null) {
+            bloodstream$deleteUniquePrograms(byVertex);
+        }
+    }
+
+    @Unique
+    private static void bloodstream$clearAllSharedPackPrograms() {
+        for (Map<ChunkVertexType, Map<String, GlProgram<ChunkShaderInterface>>> byVertex : bloodstream$sharedPackPrograms.values()) {
+            bloodstream$deleteUniquePrograms(byVertex);
+            byVertex.clear();
+        }
+    }
+
+    @Unique
+    private static void bloodstream$deleteUniquePrograms(
+            Map<ChunkVertexType, Map<String, GlProgram<ChunkShaderInterface>>> byVertex) {
+        Set<GlProgram<ChunkShaderInterface>> unique = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Map<String, GlProgram<ChunkShaderInterface>> packMap : byVertex.values()) {
+            for (GlProgram<ChunkShaderInterface> prog : packMap.values()) {
+                if (prog != null) unique.add(prog);
+            }
+        }
+        for (GlProgram<ChunkShaderInterface> prog : unique) {
+            try {
+                prog.delete();
+            } catch (Throwable ignored) {
+                // best effort
+            }
+        }
+    }
+
+    @Unique
+    private GlProgram<ChunkShaderInterface> bloodstream$getOrBuildPackV3Variant(
+            String slug, boolean isWater, boolean wantFast, ChunkShaderOptions options) {
+        String fullSlot = isWater ? "water" : "opaque";
+        String fastSlot = isWater ? "water_fast" : "opaque_fast";
+        String fullKey = slug + "/" + fullSlot;
+        String fastKey = slug + "/" + fastSlot;
+        String reqKey = wantFast ? fastKey : fullKey;
+
+        Map<String, GlProgram<ChunkShaderInterface>> packMap = bloodstream$acquireSharedPackMap();
+        if (packMap.containsKey(reqKey)) {
+            return packMap.get(reqKey);
+        }
+
+        String vshFile = isWater ? "sodium_water_hdr.vsh" : "sodium_fwd_hdr.vsh";
+        String fshFile = isWater ? "sodium_water_hdr.fsh" : "sodium_fwd_hdr.fsh";
+        String fastFshFile = isWater ? "sodium_water_hdr_fast.fsh" : "sodium_fwd_hdr_fast.fsh";
+
+        String vshOv = BloodstreamV2Pipeline.readPackShaderOverride(slug, vshFile);
+        String fshOv = BloodstreamV2Pipeline.readPackShaderOverride(slug, fshFile);
+        String fastFshOv = BloodstreamV2Pipeline.readPackShaderOverride(slug, fastFshFile);
+        if (vshOv == null && fshOv == null && fastFshOv == null) {
+            packMap.put(fullKey, null);
+            packMap.put(fastKey, null);
+            return null;
+        }
+
+        boolean hasFull = (vshOv != null || fshOv != null);
+        boolean hasFast = (fastFshOv != null || (vshOv != null && fshOv == null));
+        String fullFsh = hasFull ? (fshOv != null ? fshOv : bloodstream$readV3Source(fshFile)) : null;
+        String fastFsh = hasFast ? (fastFshOv != null ? fastFshOv : bloodstream$readV3Source(fastFshFile)) : null;
+        boolean sameSource = hasFull && hasFast && fullFsh.equals(fastFsh);
+
+        if (sameSource) {
+            String otherKey = wantFast ? fullKey : fastKey;
+            if (packMap.containsKey(otherKey)) {
+                GlProgram<ChunkShaderInterface> shared = packMap.get(otherKey);
+                packMap.put(reqKey, shared);
+                return shared;
+            }
+        }
+
+        String baseVsh = vshOv != null ? vshOv : bloodstream$readV3Source(vshFile);
+        String vshLabel = vshOv != null ? "v4/" + slug + "/" + vshFile : vshFile;
+        String fullFshLabel = fshOv != null ? "v4/" + slug + "/" + fshFile : fshFile;
+        String fastFshLabel = fastFshOv != null ? "v4/" + slug + "/" + fastFshFile : fastFshFile;
+
+        if (wantFast) {
+            if (hasFast) {
+                GlProgram<ChunkShaderInterface> built = bloodstream$tryBuildV3Pack(
+                        slug, "v4/" + slug + "/" + fastSlot, vshLabel, baseVsh, fastFshLabel, fastFsh, options);
+                if (sameSource) {
+                    packMap.put(fullKey, built);
+                    packMap.put(fastKey, built);
+                    if (built != null) {
+                        BLOOD$LOG.info("[Bloodstream v4] Sharing compiled override 'v4/{}/{}' with 'v4/{}/{}' (identical source)",
+                                slug, fastSlot, slug, fullSlot);
+                    }
+                    return built;
+                }
+                if (built != null || !hasFull) {
+                    packMap.put(fastKey, built);
+                    return built;
+                }
+                // Fast variant failed to compile; fall back to full variant matching prior behavior.
+            }
+            GlProgram<ChunkShaderInterface> fallback;
+            if (packMap.containsKey(fullKey)) {
+                fallback = packMap.get(fullKey);
+            } else {
+                fallback = bloodstream$tryBuildV3Pack(
+                        slug, "v4/" + slug + "/" + fullSlot, vshLabel, baseVsh, fullFshLabel, fullFsh, options);
+                packMap.put(fullKey, fallback);
+            }
+            packMap.put(fastKey, fallback);
+            return fallback;
+        }
+
+        if (!hasFull) {
+            packMap.put(fullKey, null);
+            return null;
+        }
+        GlProgram<ChunkShaderInterface> built = bloodstream$tryBuildV3Pack(
+                slug, "v4/" + slug + "/" + fullSlot, vshLabel, baseVsh, fullFshLabel, fullFsh, options);
+        packMap.put(fullKey, built);
+        if (sameSource) {
+            packMap.put(fastKey, built);
+            if (built != null) {
+                BLOOD$LOG.info("[Bloodstream v4] Sharing compiled override 'v4/{}/{}' with 'v4/{}/{}' (identical source)",
+                        slug, fullSlot, slug, fastSlot);
+            }
+        }
+        return built;
+    }
+
+    @Unique
+    private static GlProgram<ChunkShaderInterface> bloodstream$tryBuildV3Pack(
+            String slug, String progPath, String vshLabel, String vshSrc, String fshLabel, String fshSrc,
+            ChunkShaderOptions options) {
+        String parsedVsh = null;
+        String parsedFsh = null;
+        GlShader vsh = null;
+        GlShader fsh = null;
+        try {
+            ShaderConstants constants = ShaderConstants.builder().build();
+            parsedVsh = ShaderParser.parseShader(vshSrc, constants);
+            parsedFsh = ShaderParser.parseShader(fshSrc, constants);
+            ResourceLocation vshId = ResourceLocation.fromNamespaceAndPath("bloodstream", vshLabel);
+            ResourceLocation fshId = ResourceLocation.fromNamespaceAndPath("bloodstream", fshLabel);
+            vsh = new GlShader(ShaderType.VERTEX, vshId, parsedVsh);
+            fsh = new GlShader(ShaderType.FRAGMENT, fshId, parsedFsh);
+            GlProgram<ChunkShaderInterface> prog = GlProgram.builder(ResourceLocation.fromNamespaceAndPath("bloodstream", progPath))
+                    .attachShader(vsh)
+                    .attachShader(fsh)
+                    .bindAttribute("a_Position", 0)
+                    .bindAttribute("a_Color", 1)
+                    .bindAttribute("a_TexCoord", 2)
+                    .bindAttribute("a_LightAndData", 3)
+                    .bindFragmentData("fragColor", 0)
+                    .link(ctx -> new BloodChunkShaderInterface(ctx, options, false, true));
+            BLOOD$LOG.info("[Bloodstream v4] Compiled Sodium chunk override '{}' ({} / {})", progPath, vshLabel, fshLabel);
+            return prog;
+        } catch (Throwable t) {
+            String diag = bloodstream$collectGlDiag(parsedVsh, parsedFsh, vshLabel, fshLabel);
+            BLOOD$LOG.error("[Bloodstream v4] Failed to compile Sodium chunk override '{}' (pack={}, vsh={}, fsh={}); falling back to shaders-v3: {}{}",
+                    progPath, slug, vshLabel, fshLabel, t.getMessage(), diag.isEmpty() ? "" : "\n" + diag);
+            return null;
+        } finally {
+            if (vsh != null) vsh.delete();
+            if (fsh != null) fsh.delete();
+        }
+    }
+
+    @Unique
+    private static String bloodstream$collectGlDiag(String vshSrc, String fshSrc, String vshLabel, String fshLabel) {
+        StringBuilder sb = new StringBuilder();
+        int vs = 0;
+        int fs = 0;
+        int pr = 0;
+        try {
+            if (vshSrc != null) {
+                vs = GL20.glCreateShader(GL20.GL_VERTEX_SHADER);
+                GL20.glShaderSource(vs, vshSrc);
+                GL20.glCompileShader(vs);
+                if (GL20.glGetShaderi(vs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+                    sb.append(vshLabel).append(": ").append(GL20.glGetShaderInfoLog(vs, 4096).trim());
+                }
+            }
+            if (fshSrc != null) {
+                fs = GL20.glCreateShader(GL20.GL_FRAGMENT_SHADER);
+                GL20.glShaderSource(fs, fshSrc);
+                GL20.glCompileShader(fs);
+                if (GL20.glGetShaderi(fs, GL20.GL_COMPILE_STATUS) == GL11.GL_FALSE) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(fshLabel).append(": ").append(GL20.glGetShaderInfoLog(fs, 4096).trim());
+                }
+            }
+            if (sb.length() == 0 && vs != 0 && fs != 0) {
+                pr = GL20.glCreateProgram();
+                GL20.glAttachShader(pr, vs);
+                GL20.glAttachShader(pr, fs);
+                GL20.glLinkProgram(pr);
+                if (GL20.glGetProgrami(pr, GL20.GL_LINK_STATUS) == GL11.GL_FALSE) {
+                    sb.append("link: ").append(GL20.glGetProgramInfoLog(pr, 4096).trim());
+                }
+            }
+        } catch (Throwable ignored) {
+            // best effort
+        } finally {
+            if (pr != 0) GL20.glDeleteProgram(pr);
+            if (vs != 0) GL20.glDeleteShader(vs);
+            if (fs != 0) GL20.glDeleteShader(fs);
+        }
+        return sb.toString();
     }
 
     @Unique

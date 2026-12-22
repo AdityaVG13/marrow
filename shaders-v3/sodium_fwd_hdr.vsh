@@ -207,7 +207,7 @@ void main() {
         }
     }
 
-    v_Color = _vert_color;
+    v_Color = vec4(_vert_color.rgb * _vert_color.a, 1.0);
     // Sample vanilla lightmap only when needed (passthrough or slot 0); keeps u_LightTex active.
     if (ctrl.w < 0.5 || ctrl.x < 0.5 || ctrl.y < 0.5) {
         v_VanillaLight = texture(u_LightTex, _vert_tex_light_coord).rgb;

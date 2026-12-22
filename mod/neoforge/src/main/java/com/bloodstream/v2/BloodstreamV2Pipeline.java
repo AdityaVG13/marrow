@@ -22,7 +22,10 @@ import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.resources.ResourceLocation;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import net.neoforged.neoforge.common.NeoForge;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
@@ -32,6 +35,7 @@ import org.lwjgl.opengl.GL12;
 import org.lwjgl.opengl.GL13;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL21;
 import org.lwjgl.opengl.GL30;
 import org.lwjgl.opengl.GL31;
 import org.lwjgl.stb.STBImage;
@@ -40,14 +44,24 @@ import org.lwjgl.system.MemoryUtil;
 import org.slf4j.Logger;
 
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Bloodstream v2 full-pipeline renderer (real shadow map, MRT G-buffer deferred PBR,
@@ -68,6 +82,12 @@ public final class BloodstreamV2Pipeline {
     private static final int GL_CLAMP_TO_BORDER = 0x812D;
     private static final int GL_DEPTH_COMPONENT24 = 0x81A6;
     private static final int GL_HALF_FLOAT = 0x140B;
+    private static final int PACK_NOISE_MAX_BYTES = 16 * 1024 * 1024;
+    // Fixed v3/v4 fullscreen sampler bindings (uBloom remains on unit 4 to match shaders-v3 & bloom_up.fsh).
+    private static final String[] V3_FULLSCREEN_SAMPLERS = {
+            "uHdr", "uBloom", "uNoise", "uSkyClouds", "uOpaqueHdr", "uOpaqueDepth", "uPackNoise", "uPackAux"
+    };
+    private static final int[] V3_FULLSCREEN_UNITS = {0, 4, 7, 8, 9, 10, 11, 12};
 
     private static final float[] CLEAR0 = {0f, 0f, 0f, 0f};
     private static final float[] CLEAR1 = {0.5f, 1.0f, 0.5f, 0f};
@@ -81,6 +101,8 @@ public final class BloodstreamV2Pipeline {
     private final Path shadersV2Dir;
     private final Path shadersFwdDir;
     private final Path shadersV3Dir;
+    private final Path shadersPacksDir;
+    private final Path packNoiseDir;
     private final Path texturesDir;
 
     private boolean disposed = false;
@@ -101,9 +123,22 @@ public final class BloodstreamV2Pipeline {
     private int locBloomParamsDown = -1, locBloomParamsUp = -1;
     private int progV3CloudsHalf = 0, progV3SkyFull = 0, progV3BloomDown = 0, progV3BloomUp = 0, progV3Final = 0, progV3FinalFast = 0;
     private int locV3BloomParamsDown = -1, locV3BloomParamsUp = -1;
+    private volatile int progV4Transition = 0;
+    private int locV4TransReproj = -1;
+    // v4 per-pack compiled fullscreen program cache (key: "<slug>/<fsh>", value 0 = no override / failed).
+    private final Map<String, Integer> v4PackProgs = new HashMap<>();
+    private String lastPackProgSlug = null;
+    private int curPackClouds = 0, curPackSky = 0, curPackFinal = 0, curPackFinalFast = 0;
 
-    // LUT + black texture
+    // LUT + black + per-pack external noise textures (value 0 = fallback to noiseTex)
     private int noiseTex = 0, todAtlasTex = 0, gradeAtlasTex = 0, blackTex = 0;
+    private int noiseTexSize = 256, lastUploadedWidth = 256;
+    private final Map<String, Integer> packNoiseCache = new HashMap<>();
+    private final Map<String, Integer> packNoiseSizeCache = new HashMap<>();
+    private final Map<String, Integer> packAuxCache = new HashMap<>();
+    private String lastNoiseSlug = null;
+    private int activePackNoiseTex = 0, activePackNoiseSize = 256;
+    private int activePackAuxTex = 0;
 
     // Targets (w x h)
     private int width = 0, height = 0, rw = 0, rh = 0, sceneDepthTex = 0;
@@ -120,17 +155,68 @@ public final class BloodstreamV2Pipeline {
     private int v3Width = 0, v3Height = 0, v3AttachedDepthTex = 0;
     private boolean v3TargetsReady = false;
     private int v3HdrTex = 0, v3HdrDepthFbo = 0;
+    private int v3ReflTex = 0, v3ReflFbo = 0;
+    private int v3OpaqueDepthTex = 0, v3OpaqueDepthFbo = 0, v3OpaqueDepthFmt = 0;
+    private boolean v3SnapshotReady = false, v3SnapshotChecked = false, v3SnapshotErrorLogged = false;
     private int skyHalfTex = 0, skyHalfFbo = 0, skyHalfW = 1, skyHalfH = 1;
     private int bloom1Tex = 0, bloom1Fbo = 0, bloom1W = 1, bloom1H = 1;
     private int bloom2Tex = 0, bloom2Fbo = 0, bloom2W = 1, bloom2H = 1;
     private int bloom3Tex = 0, bloom3Fbo = 0, bloom3W = 1, bloom3H = 1;
     private int bloom4Tex = 0, bloom4Fbo = 0, bloom4W = 1, bloom4H = 1;
+    private int bloom5Tex = 0, bloom5Fbo = 0, bloom5W = 1, bloom5H = 1;
+    private int bloom6Tex = 0, bloom6Fbo = 0, bloom6W = 1, bloom6H = 1;
+
+    // Seamless v4 post-tonemap transition snapshots (RGBA8, GL_LINEAR, CLAMP_TO_EDGE)
+    private static final boolean V4_TRANS_ENABLED = !"false".equalsIgnoreCase(
+            System.getProperty("bloodstream.v4trans", "true").trim());
+    private int v4PrevFrameTex = 0, v4PrevFrameFbo = 0;
+    private int v4CurFrameTex = 0, v4CurFrameFbo = 0;
+    private int v4TransW = 0, v4TransH = 0;
+    private boolean v4TransTargetsReady = false;
+    private int v4LastRenderedPack = -1;
+    private volatile boolean v4PrevValid = false;
+    private final Matrix4f v4PrevMv = new Matrix4f();
+    private final Matrix4f v4PrevProj = new Matrix4f();
+    private final Matrix4f v4TmpView = new Matrix4f();
+    private final Matrix4f v4TmpProj = new Matrix4f();
+    private final Matrix4f v4TmpReproj = new Matrix4f();
+    private final float[] v4TmpReprojArr = new float[16];
+    private volatile boolean v4TransActive = false;
+    private volatile boolean v4TransVanilla = false;
+    private int v4TransTargetPack = -1;
+    private boolean v4LastCompValid = false;
+    private final Matrix4f v4LastCompMv = new Matrix4f();
+    private final Matrix4f v4LastCompProj = new Matrix4f();
+    private boolean v4UboSuppressedTrans = false;
+
+    private void resetV4TransState() {
+        v4TransActive = false;
+        v4TransVanilla = false;
+        v4TransTargetPack = -1;
+        v4LastCompValid = false;
+    }
+
+    /** Promotes the previous frame's composited transition image into v4PrevFrameTex for seamless mid-sweep retargeting. */
+    private void retargetV4Transition(int newPack) {
+        if (v4LastCompValid && v4TransTargetsReady) {
+            int tmpTex = v4PrevFrameTex; v4PrevFrameTex = v4CurFrameTex; v4CurFrameTex = tmpTex;
+            int tmpFbo = v4PrevFrameFbo; v4PrevFrameFbo = v4CurFrameFbo; v4CurFrameFbo = tmpFbo;
+            v4PrevMv.set(v4LastCompMv);
+            v4PrevProj.set(v4LastCompProj);
+            v4PrevValid = true;
+            v4LastCompValid = false;
+        }
+        v4TransTargetPack = newPack;
+    }
+    private volatile WeakReference<ClientLevel> v4LastLevel = new WeakReference<>(null);
+    private volatile int v4LastDim = -9;
 
     // Shadow map + dirty-driven cache
     private int shadowFbo = 0, shadowTex = 0, shadowAllocRes = 0;
     private boolean shadowValid = false;
     private int cachedShadowRes = 0, cachedShadowDim = -9;
     private float cachedShadowDist = -1f;
+    private float cachedShadowDistortion = Float.NaN;
     private double cachedCamX = 0, cachedCamY = 0, cachedCamZ = 0;
     private float cachedSunAngle = 0f;
     private float cachedSunPathRot = Float.NaN;
@@ -161,6 +247,7 @@ public final class BloodstreamV2Pipeline {
     private double camX, camY, camZ;
     private double prevCamX, prevCamY, prevCamZ;
     private long prevFrameNs = 0L;
+    public static volatile float demoFixedTimeSec = Float.NaN;
     private float timeSec = 0f, frameTimeSec = 0f;
     private int w = 0, h = 0;
     private final float[] frameNow = new float[64];
@@ -184,6 +271,13 @@ public final class BloodstreamV2Pipeline {
     private float fxC = 0f, fxCel = -1f, fxTilt = -1f, fxTonemap = -1f;
     private float eyeWater = 0f, nightVision = 0f, heldLight = 0f;
     private float eyeBlockLight = 0f, eyeSkyLight = 0f;
+    private float worldTimeTicks = 0f, worldDay = 0f, irisSunAngle = 0f, irisShadowAngle = 0f;
+    private float eyeBrightBlock240 = 0f, eyeBrightSky240 = 0f, eyeBrightBlockSmooth = 0f, eyeBrightSkySmooth = 0f;
+    private boolean eyeBrightInit = false;
+    private float fogR = 0f, fogG = 0f, fogB = 0f, centerDepthSmooth = 1f;
+    private float skyR = 0f, skyG = 0f, skyB = 0f;
+    private int moonPhase = 0;
+    private final Vector3f tmpVec = new Vector3f();
     private float aspect = 1f, nearPlane = 0.05f, farPlane = 256f;
     private final BloodstreamProfiler profiler = BloodstreamProfiler.get();
 
@@ -192,12 +286,24 @@ public final class BloodstreamV2Pipeline {
     // every 30 frames as [BloodstreamProfSync]. NEVER calls glFinish() when false.
     private static final boolean PROFILE_SYNC = Boolean.getBoolean("bloodstream.profileSync");
     private static final double SCALE_OVERRIDE = parseScaleOverride();
+    private static final float FIXED_TIME_COUNTER = parseFixedTimeCounter();
 
     private static double parseScaleOverride() {
         try {
             return Double.parseDouble(System.getProperty("bloodstream.scale", "0"));
         } catch (Throwable t) {
             return 0.0;
+        }
+    }
+
+    private static float parseFixedTimeCounter() {
+        String raw = System.getProperty("bloodstream.bench.fixedTimeCounter");
+        if (raw == null || raw.isBlank()) return Float.NaN;
+        try {
+            float v = Float.parseFloat(raw.trim());
+            return Float.isFinite(v) ? v : Float.NaN;
+        } catch (Throwable t) {
+            return Float.NaN;
         }
     }
     private static final int SYNC_SHADOW = 0, SYNC_GBUF = 1, SYNC_DEPTHCOPY = 2, SYNC_DEFERRED = 3,
@@ -283,19 +389,27 @@ public final class BloodstreamV2Pipeline {
         this.shadersV2Dir = atlasDir.resolve("shaders-v2");
         this.shadersFwdDir = atlasDir.resolve("shaders-fwd");
         this.shadersV3Dir = atlasDir.resolve("shaders-v3");
+        this.shadersPacksDir = atlasDir.resolve("shaders-packs");
+        this.packNoiseDir = atlasDir.resolve("pack-noise");
         this.texturesDir = atlasDir.resolve("textures");
         INSTANCE = this;
+        NeoForge.EVENT_BUS.addListener(this::onRenderLevelStage);
     }
 
     public static BloodstreamV2Pipeline get() { return INSTANCE; }
 
     public static boolean isActive() {
         BloodstreamV2Pipeline p = INSTANCE;
-        return p != null && p.healthy && !p.disposed && BloodstreamV2State.isActive();
+        if (p == null || !p.healthy || p.disposed || !BloodstreamV2State.isActive()) return false;
+        return !p.isV4VanillaTransition(BloodState.get());
     }
 
     public boolean isFrameActive() { return activeThisFrame; }
-    public boolean isHealthy() { return healthy; }
+    public boolean isHealthy() {
+        if (!healthy) return false;
+        BloodState s = BloodState.get();
+        return !s.isInitialized() || !isV4VanillaTransition(s);
+    }
 
     public int depth1Tex() { return depth1Tex; }
     public int hdrCopyTex() { return hdrCopyTex; }
@@ -303,6 +417,44 @@ public final class BloodstreamV2Pipeline {
     public int noiseTex() { return noiseTex; }
     public int todAtlasTex() { return todAtlasTex; }
     public int gradeAtlasTex() { return gradeAtlasTex; }
+    public int skyHalfTex() { return skyHalfTex != 0 ? skyHalfTex : blackTex; }
+    public int v3ReflTex() { return v3ReflTex != 0 ? v3ReflTex : blackTex; }
+    public int v3OpaqueDepthTex() { return v3OpaqueDepthTex; }
+    public int activePackNoiseTex() { return activePackNoiseTex != 0 ? activePackNoiseTex : noiseTex; }
+    public int activePackAuxTex() { return activePackAuxTex != 0 ? activePackAuxTex : noiseTex; }
+
+    /** Drops cached v4 per-pack fullscreen programs, Sodium chunk overrides, and pack noise textures. */
+    public void reloadShaders() {
+        if (disposed) return;
+        clearV4PackCaches();
+        BloodstreamV2State.shaderReloadEpoch++;
+        LOG.info("[Bloodstream v4] Cleared per-pack shader and noise caches (epoch={})",
+                BloodstreamV2State.shaderReloadEpoch);
+    }
+
+    private void clearV4PackCaches() {
+        for (int prog : new HashSet<>(v4PackProgs.values())) {
+            if (prog != 0) GL20.glDeleteProgram(prog);
+        }
+        v4PackProgs.clear();
+        lastPackProgSlug = null;
+        curPackClouds = curPackSky = curPackFinal = curPackFinalFast = 0;
+
+        for (int tex : packNoiseCache.values()) {
+            if (tex != 0) GlStateManager._deleteTexture(tex);
+        }
+        packNoiseCache.clear();
+        packNoiseSizeCache.clear();
+        for (int tex : packAuxCache.values()) {
+            if (tex != 0) GlStateManager._deleteTexture(tex);
+        }
+        packAuxCache.clear();
+        lastNoiseSlug = null;
+        activePackNoiseTex = 0;
+        activePackNoiseSize = noiseTexSize;
+        activePackAuxTex = 0;
+        bindTex(12, 0);
+    }
 
     // ------------------------------------------------------------------
     // GL init
@@ -350,12 +502,36 @@ public final class BloodstreamV2Pipeline {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
         ByteBuffer zero = BufferUtils.createByteBuffer(4);
         zero.put((byte) 0).put((byte) 0).put((byte) 0).put((byte) 0).flip();
-        GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, 1, 1, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, zero);
+        safeTexImage2DRgba8(1, 1, zero);
         GlStateManager._bindTexture(0);
+
+        if (BloodstreamV2State.isV4PacksEnabled() && isPrewarmV4Enabled()) {
+            long pw0 = System.nanoTime();
+            for (String slug : V4_PREWARM_SLUGS) {
+                ensurePackPrograms(slug);
+                loadPackNoise(slug);
+                loadPackAux(slug);
+            }
+            lastPackProgSlug = null;
+            curPackClouds = curPackSky = curPackFinal = curPackFinalFast = 0;
+            LOG.info("[Bloodstream v4] Pre-warmed {} hero pack shaders + noise textures in {} ms (0 ms first swap)",
+                    V4_PREWARM_SLUGS.length, String.format(java.util.Locale.ROOT, "%.1f", (System.nanoTime() - pw0) / 1_000_000f));
+        }
 
         float ms = (System.nanoTime() - t0) / 1_000_000f;
         LOG.info("[Bloodstream v2] Pipeline GL init ok in {} ms (6 programs, 1792B UBO, LUTs)", String.format(java.util.Locale.ROOT, "%.1f", ms));
         return true;
+    }
+
+    public static final String[] V4_PREWARM_SLUGS = {"comp-reimagined", "comp-unbound", "bsl", "makeup"};
+
+    public static boolean isPrewarmV4Enabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("bloodstream.prewarmV4", "true").trim());
+    }
+
+    /** Eagerly compiles the GLSL pipeline & v4 pack programs on the render thread (e.g. during startup). */
+    public void prewarm() {
+        ensureGl();
     }
 
     // ------------------------------------------------------------------
@@ -398,6 +574,37 @@ public final class BloodstreamV2Pipeline {
         return null;
     }
 
+    /**
+     * Reads a per-pack shader override from disk ({@code bloodstream-atlas/shaders-packs/<slug>/<file>})
+     * or the mod JAR ({@code /assets/bloodstream/shaders-packs/<slug>/<file>}). Returns null if absent.
+     */
+    public static String readPackShaderOverride(String slug, String file) {
+        if (slug == null || slug.isEmpty() || file == null || file.isEmpty()) return null;
+        if (!BloodstreamV2State.isV4PacksEnabled()) return null;
+        try {
+            BloodstreamV2Pipeline inst = INSTANCE;
+            Path packsDir = inst != null ? inst.shadersPacksDir : null;
+            if (packsDir == null) {
+                Minecraft m = Minecraft.getInstance();
+                if (m != null && m.gameDirectory != null) {
+                    packsDir = m.gameDirectory.toPath().resolve("bloodstream-atlas").resolve("shaders-packs");
+                }
+            }
+            if (packsDir != null) {
+                Path p = packsDir.resolve(slug).resolve(file);
+                if (Files.isRegularFile(p)) return Files.readString(p, StandardCharsets.UTF_8);
+            }
+        } catch (Throwable ignored) {
+            // fall through to classpath
+        }
+        try (InputStream in = BloodstreamV2Pipeline.class.getResourceAsStream("/assets/bloodstream/shaders-packs/" + slug + "/" + file)) {
+            if (in != null) return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            // missing
+        }
+        return null;
+    }
+
     private String readV3Shader(String name) {
         try {
             Path p = shadersV3Dir.resolve(name);
@@ -411,6 +618,64 @@ public final class BloodstreamV2Pipeline {
             // missing
         }
         return null;
+    }
+
+    private int getOrCompileV3PackProgram(String slug, String vshFile, String fshFile) {
+        String key = slug + "/" + fshFile;
+        Integer cached = v4PackProgs.get(key);
+        if (cached != null) return cached;
+        String fshOverride = readPackShaderOverride(slug, fshFile);
+        if (fshOverride == null) {
+            v4PackProgs.put(key, 0);
+            return 0;
+        }
+        String vshSrc = readPackShaderOverride(slug, vshFile);
+        if (vshSrc == null) vshSrc = readV3Shader(vshFile);
+        if (vshSrc == null) {
+            LOG.warn("[Bloodstream v4] Missing vertex shader '{}' for {}/{}; falling back to shaders-v3", vshFile, slug, fshFile);
+            v4PackProgs.put(key, 0);
+            return 0;
+        }
+        int prog = linkSourceProgram(vshSrc, fshOverride, "v4_" + slug + "_" + fshFile,
+                V3_FULLSCREEN_SAMPLERS, V3_FULLSCREEN_UNITS);
+        if (prog == 0) {
+            LOG.warn("[Bloodstream v4] Fullscreen override {}/{} failed to compile/link; falling back to shaders-v3", slug, fshFile);
+        } else {
+            LOG.info("[Bloodstream v4] Compiled fullscreen override {}/{} (prog={})", slug, fshFile, prog);
+        }
+        v4PackProgs.put(key, prog);
+        return prog;
+    }
+
+    private void ensurePackPrograms(String slug) {
+        if (slug == null) {
+            lastPackProgSlug = null;
+            curPackClouds = curPackSky = curPackFinal = curPackFinalFast = 0;
+            return;
+        }
+        if (slug.equals(lastPackProgSlug)) return;
+        curPackClouds = getOrCompileV3PackProgram(slug, "fullscreen.vsh", "clouds_half.fsh");
+        curPackSky = getOrCompileV3PackProgram(slug, "sky_full.vsh", "sky_full.fsh");
+        curPackFinal = getOrCompileV3PackProgram(slug, "fullscreen.vsh", "final_hdr.fsh");
+        String fastKey = slug + "/final_hdr_fast.fsh";
+        Integer cachedFast = v4PackProgs.get(fastKey);
+        if (cachedFast != null) {
+            curPackFinalFast = cachedFast;
+        } else {
+            String fullFsh = readPackShaderOverride(slug, "final_hdr.fsh");
+            String fastFsh = readPackShaderOverride(slug, "final_hdr_fast.fsh");
+            if (fullFsh != null && fullFsh.equals(fastFsh)) {
+                v4PackProgs.put(fastKey, curPackFinal);
+                curPackFinalFast = curPackFinal;
+                if (curPackFinal != 0) {
+                    LOG.info("[Bloodstream v4] Sharing compiled fullscreen override {}/final_hdr_fast.fsh with final_hdr.fsh (prog={}, identical source)",
+                            slug, curPackFinal);
+                }
+            } else {
+                curPackFinalFast = getOrCompileV3PackProgram(slug, "fullscreen.vsh", "final_hdr_fast.fsh");
+            }
+        }
+        lastPackProgSlug = slug;
     }
 
     private int linkSourceProgram(String vshSrc, String fshSrc, String label, String[] samplers, int[] units) {
@@ -541,11 +806,11 @@ public final class BloodstreamV2Pipeline {
             String v3FinalFastFsh = readV3Shader("final_hdr_fast.fsh");
             if (v3FsVsh != null && v3CloudsFsh != null) {
                 progV3CloudsHalf = linkSourceProgram(v3FsVsh, v3CloudsFsh, "v3_clouds_half",
-                        new String[]{"uNoise"}, new int[]{7});
+                        V3_FULLSCREEN_SAMPLERS, V3_FULLSCREEN_UNITS);
             }
             if (v3SkyVsh != null && v3SkyFsh != null) {
                 progV3SkyFull = linkSourceProgram(v3SkyVsh, v3SkyFsh, "v3_sky_full",
-                        new String[]{"uNoise", "uSkyClouds"}, new int[]{7, 8});
+                        V3_FULLSCREEN_SAMPLERS, V3_FULLSCREEN_UNITS);
             }
             if (v3FsVsh != null && v3BloomDownFsh != null) {
                 progV3BloomDown = linkSourceProgram(v3FsVsh, v3BloomDownFsh, "v3_bloom_down",
@@ -559,15 +824,25 @@ public final class BloodstreamV2Pipeline {
             }
             if (v3FsVsh != null && v3FinalFsh != null) {
                 progV3Final = linkSourceProgram(v3FsVsh, v3FinalFsh, "v3_final_hdr",
-                        new String[]{"uHdr", "uBloom", "uNoise"}, new int[]{0, 4, 7});
+                        V3_FULLSCREEN_SAMPLERS, V3_FULLSCREEN_UNITS);
             }
             if (v3FsVsh != null && v3FinalFastFsh != null) {
                 progV3FinalFast = linkSourceProgram(v3FsVsh, v3FinalFastFsh, "v3_final_hdr_fast",
-                        new String[]{"uHdr", "uBloom"}, new int[]{0, 4});
+                        V3_FULLSCREEN_SAMPLERS, V3_FULLSCREEN_UNITS);
             }
             if (progV3FinalFast == 0 && progV3Final != 0) {
                 LOG.warn("[Bloodstream v3] final_hdr_fast unavailable; falling back to final_hdr");
                 progV3FinalFast = progV3Final;
+            }
+            String v4TransFsh = readV3Shader("v4_transition.fsh");
+            if (v3FsVsh != null && v4TransFsh != null) {
+                progV4Transition = linkSourceProgram(v3FsVsh, v4TransFsh, "v4_transition",
+                        new String[]{"uPrevFrame", "uCurFrame", "uNoise"}, new int[]{0, 1, 7});
+                if (progV4Transition != 0) {
+                    locV4TransReproj = GL20.glGetUniformLocation(progV4Transition, "uReproj");
+                } else {
+                    LOG.warn("[Bloodstream v4] v4_transition.fsh failed to compile/link; v4 transition overlay disabled");
+                }
             }
         } finally {
             GL20.glDeleteShader(vs);
@@ -634,10 +909,9 @@ public final class BloodstreamV2Pipeline {
                 ByteBuffer pixels = STBImage.stbi_load_from_memory(fileBytes, wb, hb, cb, 4);
                 if (pixels != null) {
                     int iw = wb.get(0), ih = hb.get(0);
-                    GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
-                    GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, iw, ih, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
-                    GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 4);
+                    safeTexImage2DRgba8(iw, ih, pixels);
                     STBImage.stbi_image_free(pixels);
+                    lastUploadedWidth = iw;
                     ok = true;
                 }
             } catch (Throwable t) {
@@ -652,16 +926,340 @@ public final class BloodstreamV2Pipeline {
             java.util.Arrays.fill(white, (byte) 0xFF);
             ByteBuffer fb = BufferUtils.createByteBuffer(white.length);
             fb.put(white).flip();
-            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, fw, fh, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, fb);
+            safeTexImage2DRgba8(fw, fh, fb);
+            lastUploadedWidth = fw;
         }
         GlStateManager._bindTexture(0);
         return tex;
     }
 
+    /** Uploads tightly-packed RGBA8 bytes after clearing any dirty UNPACK pixel-store / PBO state (prevents NVIDIA OOB reads). */
+    private static void safeTexImage2DRgba8(int w, int h, ByteBuffer data) {
+        int prevPbo = GL11.glGetInteger(GL21.GL_PIXEL_UNPACK_BUFFER_BINDING);
+        int prevAlign = GL11.glGetInteger(GL11.GL_UNPACK_ALIGNMENT);
+        int prevRowLen = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
+        int prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
+        int prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
+        if (prevPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
+        GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+        GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+        try {
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, w, h, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, data);
+        } finally {
+            GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, prevAlign);
+            GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, prevRowLen);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, prevSkipRows);
+            GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+            if (prevPbo != 0) GL15.glBindBuffer(GL21.GL_PIXEL_UNPACK_BUFFER, prevPbo);
+        }
+    }
+
     private void loadTextures() {
         noiseTex = uploadPng("blood_noise.png", 256, 256, GL11.GL_REPEAT);
+        noiseTexSize = lastUploadedWidth > 0 ? lastUploadedWidth : 256;
+        activePackNoiseSize = noiseTexSize;
         todAtlasTex = uploadPng("blood_tod_atlas.png", 256, 512, GL12.GL_CLAMP_TO_EDGE);
         gradeAtlasTex = uploadPng("blood_grade_atlas.png", 256, 512, GL12.GL_CLAMP_TO_EDGE);
+    }
+
+    /**
+     * Loads and caches an optional per-pack external noise PNG from
+     * {@code bloodstream-atlas/pack-noise/<slug>.png} or a matching zip in {@code shaderpacks/}.
+     * Falls back cleanly to {@link #noiseTex} when absent.
+     */
+    private int loadPackNoise(String slug) {
+        if (slug == null || slug.isEmpty()) return noiseTex;
+        Integer cached = packNoiseCache.get(slug);
+        if (cached != null) return cached != 0 ? cached : noiseTex;
+
+        byte[] pngBytes = null;
+        String sourceDesc = null;
+        try {
+            Path direct = packNoiseDir.resolve(slug + ".png");
+            if (Files.isRegularFile(direct) && Files.size(direct) <= PACK_NOISE_MAX_BYTES) {
+                pngBytes = Files.readAllBytes(direct);
+                sourceDesc = direct.toString();
+            }
+        } catch (Throwable ignored) {
+            // fall through to shaderpacks
+        }
+        if (pngBytes == null) {
+            Path spDir = gameDir.resolve("shaderpacks");
+            if (Files.isDirectory(spDir)) {
+                List<Path> zips = findMatchingPackZips(spDir, slug);
+                String[] candidates = packNoiseCandidates(slug);
+                for (Path zipPath : zips) {
+                    try (ZipFile zf = new ZipFile(zipPath.toFile())) {
+                        ZipEntry entry = pickNoiseEntry(zf, candidates);
+                        if (entry != null) {
+                            byte[] bytes = readZipEntryBounded(zf, entry, PACK_NOISE_MAX_BYTES);
+                            if (bytes != null) {
+                                pngBytes = bytes;
+                                sourceDesc = zipPath.getFileName() + "!" + entry.getName();
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        // try next zip
+                    }
+                }
+            }
+        }
+
+        if (pngBytes != null && pngBytes.length > 0) {
+            int[] dims = new int[2];
+            int tex = decodeAndUploadPackTex(pngBytes, GL11.GL_LINEAR, "pack noise", slug, sourceDesc, dims);
+            if (tex != 0) {
+                packNoiseCache.put(slug, tex);
+                packNoiseSizeCache.put(slug, dims[0]);
+                return tex;
+            }
+        }
+        packNoiseCache.put(slug, 0);
+        packNoiseSizeCache.put(slug, noiseTexSize);
+        return noiseTex;
+    }
+
+    /**
+     * Loads and caches an optional secondary per-pack texture (unit 12, {@code uPackAux}):
+     * {@code pack-noise/comp-cloud-water.png} (GL_LINEAR) for Complementary packs, or
+     * {@code pack-noise/makeup-clouds.png} then {@code pack-noise/makeup-blue.png} (GL_LINEAR,
+     * for smooth 512x512 cloud noise) for MakeUp, with zip fallback and fallback to
+     * {@link #noiseTex} when absent.
+     */
+    private int loadPackAux(String slug) {
+        if (slug == null || slug.isEmpty()) return noiseTex;
+        Integer cached = packAuxCache.get(slug);
+        if (cached != null) return cached != 0 ? cached : noiseTex;
+
+        String[] directNames = switch (slug) {
+            case "comp-reimagined", "comp-unbound" -> new String[]{"comp-cloud-water.png"};
+            case "makeup" -> new String[]{"makeup-clouds.png", "makeup-blue.png"};
+            default -> new String[0];
+        };
+        String[] candidates = switch (slug) {
+            case "comp-reimagined", "comp-unbound" -> new String[]{
+                    "shaders/lib/textures/cloud-water.png", "lib/textures/cloud-water.png"
+            };
+            case "makeup" -> new String[]{
+                    "shaders/textures/clouds_natural_512_R_8bit.png", "textures/clouds_natural_512_R_8bit.png",
+                    "shaders/textures/bluenoise_RG_64.png", "textures/bluenoise_RG_64.png"
+            };
+            default -> new String[0];
+        };
+        int filter = GL11.GL_LINEAR;
+
+        byte[] pngBytes = null;
+        String sourceDesc = null;
+        for (String directName : directNames) {
+            try {
+                Path direct = packNoiseDir.resolve(directName);
+                if (Files.isRegularFile(direct) && Files.size(direct) <= PACK_NOISE_MAX_BYTES) {
+                    pngBytes = Files.readAllBytes(direct);
+                    sourceDesc = direct.toString();
+                    break;
+                }
+            } catch (Throwable ignored) {
+                // fall through to next file / shaderpacks
+            }
+        }
+        if (pngBytes == null && candidates.length > 0) {
+            Path spDir = gameDir.resolve("shaderpacks");
+            if (Files.isDirectory(spDir)) {
+                for (Path zipPath : findMatchingPackZips(spDir, slug)) {
+                    try (ZipFile zf = new ZipFile(zipPath.toFile())) {
+                        ZipEntry entry = pickExactZipEntry(zf, candidates);
+                        if (entry != null) {
+                            byte[] bytes = readZipEntryBounded(zf, entry, PACK_NOISE_MAX_BYTES);
+                            if (bytes != null) {
+                                pngBytes = bytes;
+                                sourceDesc = zipPath.getFileName() + "!" + entry.getName();
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                        // try next zip
+                    }
+                }
+            }
+        }
+        if (pngBytes != null && pngBytes.length > 0) {
+            int tex = decodeAndUploadPackTex(pngBytes, filter, "pack aux", slug, sourceDesc, null);
+            if (tex != 0) {
+                packAuxCache.put(slug, tex);
+                return tex;
+            }
+        }
+        packAuxCache.put(slug, 0);
+        return noiseTex;
+    }
+
+    private static int decodeAndUploadPackTex(byte[] pngBytes, int filter, String kind, String slug,
+                                              String sourceDesc, int[] outDims) {
+        ByteBuffer direct = MemoryUtil.memAlloc(pngBytes.length);
+        try {
+            direct.put(pngBytes).flip();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                IntBuffer wb = stack.mallocInt(1), hb = stack.mallocInt(1), cb = stack.mallocInt(1);
+                STBImage.stbi_set_flip_vertically_on_load(false);
+                STBImage.stbi_set_flip_vertically_on_load_thread(0);
+                ByteBuffer pixels = STBImage.stbi_load_from_memory(direct, wb, hb, cb, 4);
+                if (pixels != null) {
+                    int iw = wb.get(0), ih = hb.get(0);
+                    int tex = GL11.glGenTextures();
+                    GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+                    GlStateManager._bindTexture(tex);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, filter);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, filter);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL11.GL_REPEAT);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL11.GL_REPEAT);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
+                    safeTexImage2DRgba8(iw, ih, pixels);
+                    GlStateManager._bindTexture(0);
+                    STBImage.stbi_image_free(pixels);
+                    if (outDims != null && outDims.length >= 2) {
+                        outDims[0] = iw;
+                        outDims[1] = ih;
+                    }
+                    LOG.info("[Bloodstream v4] Loaded {} for '{}' from {} ({}x{})", kind, slug, sourceDesc, iw, ih);
+                    return tex;
+                }
+            }
+        } catch (Throwable t) {
+            LOG.warn("[Bloodstream v4] Failed decoding {} for '{}' from {}: {}", kind, slug, sourceDesc, t.toString());
+        } finally {
+            MemoryUtil.memFree(direct);
+        }
+        return 0;
+    }
+
+    private static ZipEntry pickExactZipEntry(ZipFile zf, String[] candidates) {
+        ZipEntry best = null;
+        int bestRank = Integer.MAX_VALUE;
+        Enumeration<? extends ZipEntry> en = zf.entries();
+        while (en.hasMoreElements()) {
+            ZipEntry e = en.nextElement();
+            if (e.isDirectory()) continue;
+            String raw = e.getName();
+            if (raw == null || raw.contains("..")) continue;
+            String norm = raw.replace('\\', '/');
+            while (norm.startsWith("/")) norm = norm.substring(1);
+            String lower = norm.toLowerCase(Locale.ROOT);
+            for (int i = 0; i < candidates.length; i++) {
+                String c = candidates[i].toLowerCase(Locale.ROOT);
+                if (lower.equals(c) || lower.endsWith("/" + c)) {
+                    if (i < bestRank) {
+                        bestRank = i;
+                        best = e;
+                    }
+                    break;
+                }
+            }
+            if (bestRank == 0) break;
+        }
+        return best;
+    }
+
+    private static List<Path> findMatchingPackZips(Path spDir, String slug) {
+        List<Path> matched = new ArrayList<>();
+        try (Stream<Path> stream = Files.list(spDir)) {
+            stream.filter(Files::isRegularFile).forEach(p -> {
+                String name = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (name.endsWith(".zip") && scoreZipForSlug(name, slug) > 0) {
+                    matched.add(p);
+                }
+            });
+        } catch (Throwable ignored) {
+            return matched;
+        }
+        matched.sort(Comparator
+                .comparingInt((Path p) -> scoreZipForSlug(p.getFileName().toString().toLowerCase(Locale.ROOT), slug)).reversed()
+                .thenComparing(p -> p.getFileName().toString(), Comparator.reverseOrder()));
+        return matched;
+    }
+
+    private static int scoreZipForSlug(String lowerName, String slug) {
+        return switch (slug) {
+            case "bsl" -> lowerName.contains("bsl") ? (lowerName.contains("classic") ? 1 : 2) : 0;
+            case "comp-reimagined" -> lowerName.contains("complementary")
+                    ? (lowerName.contains("reimagined") ? 2 : 1) : 0;
+            case "comp-unbound" -> lowerName.contains("complementary")
+                    ? (lowerName.contains("unbound") ? 2 : 1) : 0;
+            case "makeup" -> lowerName.contains("makeup") ? 2 : 0;
+            case "bliss" -> lowerName.contains("bliss") ? 2 : 0;
+            case "mellow" -> lowerName.contains("mellow") ? 2 : 0;
+            default -> 0;
+        };
+    }
+
+    private static String[] packNoiseCandidates(String slug) {
+        return switch (slug) {
+            case "bsl" -> new String[]{"shaders/tex/noise.png", "tex/noise.png"};
+            case "comp-reimagined", "comp-unbound" -> new String[]{
+                    "shaders/lib/textures/noise.png", "shaders/noisetex.png", "shaders/textures/noise.png",
+                    "lib/textures/noise.png", "noisetex.png", "textures/noise.png"
+            };
+            case "makeup" -> new String[]{"shaders/textures/water_256_RG_8bit.png", "textures/water_256_RG_8bit.png"};
+            default -> new String[]{
+                    "shaders/tex/noise.png", "shaders/textures/noise.png", "shaders/lib/textures/noise.png",
+                    "shaders/noisetex.png", "tex/noise.png", "textures/noise.png"
+            };
+        };
+    }
+
+    private static ZipEntry pickNoiseEntry(ZipFile zf, String[] candidates) {
+        ZipEntry best = null;
+        int bestRank = Integer.MAX_VALUE;
+        Enumeration<? extends ZipEntry> en = zf.entries();
+        while (en.hasMoreElements()) {
+            ZipEntry e = en.nextElement();
+            if (e.isDirectory()) continue;
+            String raw = e.getName();
+            if (raw == null || raw.contains("..")) continue;
+            String norm = raw.replace('\\', '/');
+            while (norm.startsWith("/")) norm = norm.substring(1);
+            String lower = norm.toLowerCase(Locale.ROOT);
+            if (!lower.endsWith(".png")) continue;
+            int rank = Integer.MAX_VALUE;
+            for (int i = 0; i < candidates.length; i++) {
+                String c = candidates[i].toLowerCase(Locale.ROOT);
+                if (lower.equals(c) || lower.endsWith("/" + c)) {
+                    rank = i;
+                    break;
+                }
+            }
+            if (rank == Integer.MAX_VALUE) {
+                int slash = lower.lastIndexOf('/');
+                String base = slash >= 0 ? lower.substring(slash + 1) : lower;
+                if (base.equals("noise.png") || base.equals("noisetex.png")) {
+                    rank = candidates.length + 1;
+                } else if (base.contains("noise") && !base.contains("blue")) {
+                    rank = candidates.length + 2;
+                } else if (base.contains("noise")) {
+                    rank = candidates.length + 3;
+                }
+            }
+            if (rank < bestRank) {
+                bestRank = rank;
+                best = e;
+                if (bestRank == 0) break;
+            }
+        }
+        return best;
+    }
+
+    private static byte[] readZipEntryBounded(ZipFile zf, ZipEntry entry, int maxBytes) {
+        long declared = entry.getSize();
+        if (declared > maxBytes) return null;
+        try (InputStream in = zf.getInputStream(entry)) {
+            byte[] buf = in.readNBytes(maxBytes + 1);
+            return buf.length <= maxBytes ? buf : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -722,6 +1320,8 @@ public final class BloodstreamV2Pipeline {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_BASE_LEVEL, 0);
+        GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL12.GL_TEXTURE_MAX_LEVEL, 0);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL11.GL_NONE);
         GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, internal, cw, ch, 0, format, type, (ByteBuffer) null);
         GlStateManager._bindTexture(0);
@@ -744,8 +1344,7 @@ public final class BloodstreamV2Pipeline {
         return fbo;
     }
 
-    private static int depthAttachmentPoint(int depthTexId) {
-        int fmt = queryDepthFormat(depthTexId);
+    private static int depthAttachmentPointForFormat(int fmt) {
         return (fmt == GL30.GL_DEPTH24_STENCIL8 || fmt == GL30.GL_DEPTH32F_STENCIL8)
                 ? GL30.GL_DEPTH_STENCIL_ATTACHMENT : GL30.GL_DEPTH_ATTACHMENT;
     }
@@ -753,32 +1352,38 @@ public final class BloodstreamV2Pipeline {
     private void ensureV3Targets(int cw, int ch, int mainDepthTex, int mainFbo) {
         if (cw <= 0 || ch <= 0 || mainDepthTex <= 0) return;
         if (v3TargetsReady && v3Width == cw && v3Height == ch) {
-            if (v3AttachedDepthTex != mainDepthTex && v3HdrDepthFbo != 0) {
+            ensureV4TransTargets(cw, ch, mainFbo);
+            if (v3AttachedDepthTex == mainDepthTex) return;
+            int curDepthFmt = queryDepthFormat(mainDepthTex);
+            if (curDepthFmt == v3OpaqueDepthFmt && v3HdrDepthFbo != 0) {
                 GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3HdrDepthFbo);
                 GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_DEPTH_STENCIL_ATTACHMENT, GL11.GL_TEXTURE_2D, 0, 0);
-                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttachmentPoint(mainDepthTex), GL11.GL_TEXTURE_2D, mainDepthTex, 0);
+                GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttachmentPointForFormat(curDepthFmt), GL11.GL_TEXTURE_2D, mainDepthTex, 0);
                 int st = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
                 if (st != GL30.GL_FRAMEBUFFER_COMPLETE) {
                     LOG.error("[Bloodstream v3] hdrDepthFbo incomplete after depth re-attach: 0x{}", Integer.toHexString(st));
                     v3TargetsReady = false;
                 } else {
                     v3AttachedDepthTex = mainDepthTex;
+                    v3SnapshotChecked = false;
+                    v3SnapshotErrorLogged = false;
                 }
                 GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainFbo);
+                return;
             }
-            return;
         }
         disposeTargets();
-        disposeV3Targets();
+        disposeV3CoreTargets();
         v3Width = cw;
         v3Height = ch;
         GL11.glPixelStorei(GL11.GL_UNPACK_ALIGNMENT, 1);
 
+        int mainDepthFmt = queryDepthFormat(mainDepthTex);
+        int depthAttach = depthAttachmentPointForFormat(mainDepthFmt);
         v3HdrTex = createColorTex(cw, ch, GL30.GL_R11F_G11F_B10F);
         v3HdrDepthFbo = GL30.glGenFramebuffers();
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3HdrDepthFbo);
         GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, v3HdrTex, 0);
-        int depthAttach = depthAttachmentPoint(mainDepthTex);
         GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttach, GL11.GL_TEXTURE_2D, mainDepthTex, 0);
         GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
         GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
@@ -788,44 +1393,135 @@ public final class BloodstreamV2Pipeline {
                     Integer.toHexString(hdrStatus), mainDepthTex, Integer.toHexString(depthAttach));
         }
 
+        // Opaque HDR + depth snapshot targets (exact depth internal format match for MetalGL blit).
+        v3ReflTex = createColorTex(cw, ch, GL30.GL_R11F_G11F_B10F);
+        v3ReflFbo = createFbo(v3ReflTex, 0, "v3Refl");
+        int reflStatus = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+
+        v3OpaqueDepthTex = createDepthTex(cw, ch, mainDepthFmt);
+        v3OpaqueDepthFbo = GL30.glGenFramebuffers();
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3OpaqueDepthFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_FRAMEBUFFER, depthAttach, GL11.GL_TEXTURE_2D, v3OpaqueDepthTex, 0);
+        GL11.glDrawBuffer(GL11.GL_NONE);
+        GL11.glReadBuffer(GL11.GL_NONE);
+        int opaqueDepthStatus = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+        if (opaqueDepthStatus != GL30.GL_FRAMEBUFFER_COMPLETE) {
+            LOG.error("[Bloodstream v3] v3OpaqueDepthFbo incomplete: 0x{} (fmt=0x{}, attach=0x{})",
+                    Integer.toHexString(opaqueDepthStatus), Integer.toHexString(mainDepthFmt), Integer.toHexString(depthAttach));
+        }
+        v3OpaqueDepthFmt = mainDepthFmt;
+        v3SnapshotReady = (reflStatus == GL30.GL_FRAMEBUFFER_COMPLETE && opaqueDepthStatus == GL30.GL_FRAMEBUFFER_COMPLETE);
+        v3SnapshotChecked = false;
+        v3SnapshotErrorLogged = false;
+        GlStateManager._disableScissorTest();
+        GlStateManager._colorMask(true, true, true, true);
+        if (v3SnapshotReady) {
+            GlStateManager._depthMask(true);
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3ReflFbo);
+            GL30.glClearBufferfv(GL11.GL_COLOR, 0, CLEAR_HDR);
+            GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3OpaqueDepthFbo);
+            GL11.glClearDepth(1.0);
+            GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
+        } else {
+            if (v3ReflFbo != 0) { GL30.glDeleteFramebuffers(v3ReflFbo); v3ReflFbo = 0; }
+            if (v3OpaqueDepthFbo != 0) { GL30.glDeleteFramebuffers(v3OpaqueDepthFbo); v3OpaqueDepthFbo = 0; }
+            if (v3ReflTex != 0) { GlStateManager._deleteTexture(v3ReflTex); v3ReflTex = 0; }
+            if (v3OpaqueDepthTex != 0) { GlStateManager._deleteTexture(v3OpaqueDepthTex); v3OpaqueDepthTex = 0; }
+        }
+
         skyHalfW = Math.max(1, cw / 2);
         skyHalfH = Math.max(1, ch / 2);
         skyHalfTex = createColorTex(skyHalfW, skyHalfH, GL30.GL_RGBA16F);
         skyHalfFbo = createFbo(skyHalfTex, 0, "v3SkyHalf");
+        GL30.glClearBufferfv(GL11.GL_COLOR, 0, CLEAR_HDR);
 
-        bloom1W = Math.max(1, cw / 4);  bloom1H = Math.max(1, ch / 4);
-        bloom2W = Math.max(1, cw / 8);  bloom2H = Math.max(1, ch / 8);
-        bloom3W = Math.max(1, cw / 16); bloom3H = Math.max(1, ch / 16);
-        bloom4W = Math.max(1, cw / 32); bloom4H = Math.max(1, ch / 32);
+        bloom1W = Math.max(1, cw / 4);   bloom1H = Math.max(1, ch / 4);
+        bloom2W = Math.max(1, cw / 8);   bloom2H = Math.max(1, ch / 8);
+        bloom3W = Math.max(1, cw / 16);  bloom3H = Math.max(1, ch / 16);
+        bloom4W = Math.max(1, cw / 32);  bloom4H = Math.max(1, ch / 32);
+        bloom5W = Math.max(1, cw / 64);  bloom5H = Math.max(1, ch / 64);
+        bloom6W = Math.max(1, cw / 128); bloom6H = Math.max(1, ch / 128);
         bloom1Tex = createColorTex(bloom1W, bloom1H, GL30.GL_R11F_G11F_B10F);
         bloom2Tex = createColorTex(bloom2W, bloom2H, GL30.GL_R11F_G11F_B10F);
         bloom3Tex = createColorTex(bloom3W, bloom3H, GL30.GL_R11F_G11F_B10F);
         bloom4Tex = createColorTex(bloom4W, bloom4H, GL30.GL_R11F_G11F_B10F);
+        bloom5Tex = createColorTex(bloom5W, bloom5H, GL30.GL_R11F_G11F_B10F);
+        bloom6Tex = createColorTex(bloom6W, bloom6H, GL30.GL_R11F_G11F_B10F);
         bloom1Fbo = createFbo(bloom1Tex, 0, "v3Bloom1");
         bloom2Fbo = createFbo(bloom2Tex, 0, "v3Bloom2");
         bloom3Fbo = createFbo(bloom3Tex, 0, "v3Bloom3");
         bloom4Fbo = createFbo(bloom4Tex, 0, "v3Bloom4");
+        bloom5Fbo = createFbo(bloom5Tex, 0, "v3Bloom5");
+        bloom6Fbo = createFbo(bloom6Tex, 0, "v3Bloom6");
 
+        ensureV4TransTargets(cw, ch, mainFbo);
         GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainFbo);
         v3AttachedDepthTex = mainDepthTex;
         v3TargetsReady = (hdrStatus == GL30.GL_FRAMEBUFFER_COMPLETE);
         if (v3TargetsReady) {
-            LOG.info("[Bloodstream v3] Targets {}x{} (R11F HDR + main depth {} fmt=0x{} attach=0x{}, skyHalf {}x{}, bloom 4-level {}x{}..{}x{})",
-                    cw, ch, mainDepthTex, Integer.toHexString(queryDepthFormat(mainDepthTex)), Integer.toHexString(depthAttach), skyHalfW, skyHalfH, bloom1W, bloom1H, bloom4W, bloom4H);
+            LOG.info("[Bloodstream v3] Targets {}x{} (R11F HDR + main depth {} fmt=0x{} attach=0x{}, snapshot={}, skyHalf {}x{}, bloom 6-level {}x{}..{}x{}, v4Trans={})",
+                    cw, ch, mainDepthTex, Integer.toHexString(mainDepthFmt), Integer.toHexString(depthAttach), v3SnapshotReady, skyHalfW, skyHalfH, bloom1W, bloom1H, bloom6W, bloom6H, v4TransTargetsReady);
         }
     }
 
-    private void disposeV3Targets() {
-        int[] fbos = {v3HdrDepthFbo, skyHalfFbo, bloom1Fbo, bloom2Fbo, bloom3Fbo, bloom4Fbo};
+    /** Allocates (or reuses at matching dimensions) the v4 transition prev/cur RGBA8 FBOs. */
+    private void ensureV4TransTargets(int cw, int ch, int restoreFbo) {
+        if (!V4_TRANS_ENABLED || cw <= 0 || ch <= 0) return;
+        if (v4TransTargetsReady && v4TransW == cw && v4TransH == ch) return;
+        disposeV4TransTargets();
+        v4PrevFrameTex = createColorTex(cw, ch, GL11.GL_RGBA8);
+        v4PrevFrameFbo = createFbo(v4PrevFrameTex, 0, "v4PrevFrame");
+        int stPrev = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+        v4CurFrameTex = createColorTex(cw, ch, GL11.GL_RGBA8);
+        v4CurFrameFbo = createFbo(v4CurFrameTex, 0, "v4CurFrame");
+        int stCur = GL30.glCheckFramebufferStatus(GL30.GL_FRAMEBUFFER);
+        GL30.glBindFramebuffer(GL30.GL_FRAMEBUFFER, restoreFbo);
+        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, restoreFbo);
+        if (stPrev == GL30.GL_FRAMEBUFFER_COMPLETE && stCur == GL30.GL_FRAMEBUFFER_COMPLETE) {
+            v4TransW = cw;
+            v4TransH = ch;
+            v4TransTargetsReady = true;
+        } else {
+            disposeV4TransTargets();
+        }
+    }
+
+    private void disposeV4TransTargets() {
+        if (v4PrevFrameFbo != 0) { GL30.glDeleteFramebuffers(v4PrevFrameFbo); v4PrevFrameFbo = 0; }
+        if (v4CurFrameFbo != 0) { GL30.glDeleteFramebuffers(v4CurFrameFbo); v4CurFrameFbo = 0; }
+        if (v4PrevFrameTex != 0) { GlStateManager._deleteTexture(v4PrevFrameTex); v4PrevFrameTex = 0; }
+        if (v4CurFrameTex != 0) { GlStateManager._deleteTexture(v4CurFrameTex); v4CurFrameTex = 0; }
+        v4TransW = 0;
+        v4TransH = 0;
+        v4TransTargetsReady = false;
+        v4PrevValid = false;
+        resetV4TransState();
+    }
+
+    private void disposeV3CoreTargets() {
+        int[] fbos = {v3HdrDepthFbo, v3ReflFbo, v3OpaqueDepthFbo, skyHalfFbo,
+                bloom1Fbo, bloom2Fbo, bloom3Fbo, bloom4Fbo, bloom5Fbo, bloom6Fbo};
         for (int f : fbos) if (f != 0) GL30.glDeleteFramebuffers(f);
-        int[] texs = {v3HdrTex, skyHalfTex, bloom1Tex, bloom2Tex, bloom3Tex, bloom4Tex};
-        for (int t : texs) if (t != 0) GL11.glDeleteTextures(t);
-        v3HdrDepthFbo = skyHalfFbo = bloom1Fbo = bloom2Fbo = bloom3Fbo = bloom4Fbo = 0;
-        v3HdrTex = skyHalfTex = bloom1Tex = bloom2Tex = bloom3Tex = bloom4Tex = 0;
+        int[] texs = {v3HdrTex, v3ReflTex, v3OpaqueDepthTex, skyHalfTex,
+                bloom1Tex, bloom2Tex, bloom3Tex, bloom4Tex, bloom5Tex, bloom6Tex};
+        for (int t : texs) if (t != 0) GlStateManager._deleteTexture(t);
+        v3HdrDepthFbo = v3ReflFbo = v3OpaqueDepthFbo = skyHalfFbo = 0;
+        bloom1Fbo = bloom2Fbo = bloom3Fbo = bloom4Fbo = bloom5Fbo = bloom6Fbo = 0;
+        v3HdrTex = v3ReflTex = v3OpaqueDepthTex = skyHalfTex = 0;
+        bloom1Tex = bloom2Tex = bloom3Tex = bloom4Tex = bloom5Tex = bloom6Tex = 0;
         v3AttachedDepthTex = 0;
+        v3OpaqueDepthFmt = 0;
+        v3SnapshotReady = false;
+        v3SnapshotChecked = false;
+        v3SnapshotErrorLogged = false;
         v3TargetsReady = false;
         v3Width = 0;
         v3Height = 0;
+    }
+
+    private void disposeV3Targets() {
+        disposeV3CoreTargets();
+        disposeV4TransTargets();
     }
 
     private void ensureDeferredTargets(int cw, int ch) {
@@ -962,8 +1658,12 @@ public final class BloodstreamV2Pipeline {
             try {
                 GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
                 GL30.glBindBufferBase(GL31.GL_UNIFORM_BUFFER, 0, uboId);
+                String activeSlug = BloodstreamV2State.activePackSlug;
+                ensurePackPrograms(activeSlug);
+                boolean hasPackClouds = (activeSlug != null && curPackClouds != 0);
                 boolean needClouds = (dim == 0) && (v3CloudStyleCur > 0.5f
-                        || ((splitX >= 0f || transProgress < 0.999f) && v3CloudStylePrev > 0.5f));
+                        || ((splitX >= 0f || (!v4TransActive && transProgress < 0.999f)) && v3CloudStylePrev > 0.5f)
+                        || hasPackClouds);
                 if (needClouds) {
                     syncBegin(SYNC_CLOUDS);
                     GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, skyHalfFbo);
@@ -976,7 +1676,9 @@ public final class BloodstreamV2Pipeline {
                     GlStateManager._disableScissorTest();
                     GlStateManager._colorMask(true, true, true, true);
                     bindTex(7, noiseTex);
-                    drawFullscreen(progV3CloudsHalf);
+                    bindTex(11, activePackNoiseTex());
+                    bindTex(12, activePackAuxTex());
+                    drawFullscreen(hasPackClouds ? curPackClouds : progV3CloudsHalf);
                     syncEnd(SYNC_CLOUDS);
                     GL20.glUseProgram(0);
                     GL30.glBindVertexArray(0);
@@ -993,6 +1695,9 @@ public final class BloodstreamV2Pipeline {
                 GlStateManager._enableCull();
                 GlStateManager._disableScissorTest();
                 GlStateManager._colorMask(true, true, true, true);
+                bindTex(11, activePackNoiseTex());
+                bindTex(12, activePackAuxTex());
+                GlStateManager._activeTexture(GL13.GL_TEXTURE0);
                 GL30.glBindBufferBase(GL31.GL_UNIFORM_BUFFER, 0, uboId);
                 BloodstreamV2State.phase = BloodstreamV2State.Phase.V3_OPAQUE;
                 syncBegin(SYNC_GBUF);
@@ -1092,16 +1797,56 @@ public final class BloodstreamV2Pipeline {
                 GlStateManager._disableCull();
                 GlStateManager._disableScissorTest();
                 GlStateManager._colorMask(true, true, true, true);
+                String activeSlug = BloodstreamV2State.activePackSlug;
+                ensurePackPrograms(activeSlug);
                 bindTex(7, noiseTex);
-                bindTex(8, skyHalfTex);
+                bindTex(8, skyHalfTex());
+                bindTex(11, activePackNoiseTex());
+                bindTex(12, activePackAuxTex());
                 GL30.glBindBufferBase(GL31.GL_UNIFORM_BUFFER, 0, uboId);
                 profiler.beginPhase(BloodstreamProfiler.DEFERRED);
                 syncBegin(SYNC_DEFERRED);
-                drawFullscreen(progV3SkyFull);
+                drawFullscreen((activeSlug != null && curPackSky != 0) ? curPackSky : progV3SkyFull);
                 syncEnd(SYNC_DEFERRED);
                 profiler.endPhase(BloodstreamProfiler.DEFERRED);
                 GL20.glUseProgram(0);
                 GL30.glBindVertexArray(0);
+
+                // Snapshot opaque HDR (terrain + sky/clouds) and depth before V3_WATER for SSR/refraction/Beer-Lambert.
+                if (v3SnapshotReady && profile >= 1 && activeSlug != null) {
+                    boolean scissorEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+                    if (scissorEnabled) GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                    if (!v3SnapshotChecked) {
+                        while (GL11.glGetError() != GL11.GL_NO_ERROR) {
+                            // drain prior errors so we only attribute blit failures here
+                        }
+                    }
+                    syncBegin(SYNC_HDRCOPY);
+                    GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, v3HdrDepthFbo);
+                    GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, v3ReflFbo);
+                    GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
+                    GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+                    GL30.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
+                    GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, v3OpaqueDepthFbo);
+                    GL11.glReadBuffer(GL11.GL_NONE);
+                    GL11.glDrawBuffer(GL11.GL_NONE);
+                    GL30.glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL11.GL_DEPTH_BUFFER_BIT, GL11.GL_NEAREST);
+                    if (!v3SnapshotChecked) {
+                        v3SnapshotChecked = true;
+                        int err = GL11.glGetError();
+                        if (err != GL11.GL_NO_ERROR && !v3SnapshotErrorLogged) {
+                            v3SnapshotErrorLogged = true;
+                            LOG.error("[Bloodstream v3] Opaque HDR/depth snapshot blit GL error: 0x{} (depthFmt=0x{})",
+                                    Integer.toHexString(err), Integer.toHexString(v3OpaqueDepthFmt));
+                        }
+                    }
+                    GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, v3HdrDepthFbo);
+                    GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+                    GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
+                    syncEnd(SYNC_HDRCOPY);
+                    if (scissorEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
+                }
+
                 GlStateManager._depthMask(true);
                 GlStateManager._enableDepthTest();
                 GlStateManager._depthFunc(GL11.GL_LEQUAL);
@@ -1109,6 +1854,11 @@ public final class BloodstreamV2Pipeline {
                 GlStateManager._enableBlend();
                 GlStateManager._blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
                         GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+                bindTex(8, skyHalfTex());
+                bindTex(9, v3ReflTex());
+                bindTex(10, v3OpaqueDepthTex());
+                bindTex(11, activePackNoiseTex());
+                bindTex(12, activePackAuxTex());
                 GlStateManager._activeTexture(GL13.GL_TEXTURE0);
                 GL30.glBindBufferBase(GL31.GL_UNIFORM_BUFFER, 0, uboId);
                 BloodstreamV2State.phase = BloodstreamV2State.Phase.V3_WATER;
@@ -1315,6 +2065,8 @@ public final class BloodstreamV2Pipeline {
                     v3BloomPass(bloom2Fbo, bloom2W, bloom2H, 0, bloom1Tex, locV3BloomParamsDown, 1f / bloom1W, 1f / bloom1H, 0f, 0f);
                     v3BloomPass(bloom3Fbo, bloom3W, bloom3H, 0, bloom2Tex, locV3BloomParamsDown, 1f / bloom2W, 1f / bloom2H, 0f, 0f);
                     v3BloomPass(bloom4Fbo, bloom4W, bloom4H, 0, bloom3Tex, locV3BloomParamsDown, 1f / bloom3W, 1f / bloom3H, 0f, 0f);
+                    v3BloomPass(bloom5Fbo, bloom5W, bloom5H, 0, bloom4Tex, locV3BloomParamsDown, 1f / bloom4W, 1f / bloom4H, 0f, 0f);
+                    v3BloomPass(bloom6Fbo, bloom6W, bloom6H, 0, bloom5Tex, locV3BloomParamsDown, 1f / bloom5W, 1f / bloom5H, 0f, 0f);
                     bindTex(0, 0);
 
                     GlStateManager._enableBlend();
@@ -1322,6 +2074,8 @@ public final class BloodstreamV2Pipeline {
                     GL20.glUseProgram(progV3BloomUp);
                     GL30.glBindVertexArray(vao);
 
+                    v3BloomPass(bloom5Fbo, bloom5W, bloom5H, 4, bloom6Tex, locV3BloomParamsUp, 1f / bloom6W, 1f / bloom6H, 0f, 0.85f);
+                    v3BloomPass(bloom4Fbo, bloom4W, bloom4H, 4, bloom5Tex, locV3BloomParamsUp, 1f / bloom5W, 1f / bloom5H, 0f, 0.85f);
                     v3BloomPass(bloom3Fbo, bloom3W, bloom3H, 4, bloom4Tex, locV3BloomParamsUp, 1f / bloom4W, 1f / bloom4H, 0f, 0.85f);
                     v3BloomPass(bloom2Fbo, bloom2W, bloom2H, 4, bloom3Tex, locV3BloomParamsUp, 1f / bloom3W, 1f / bloom3H, 0f, 0.85f);
                     v3BloomPass(bloom1Fbo, bloom1W, bloom1H, 4, bloom2Tex, locV3BloomParamsUp, 1f / bloom2W, 1f / bloom2H, 0f, 0.85f);
@@ -1339,10 +2093,52 @@ public final class BloodstreamV2Pipeline {
                 bindTex(0, v3HdrTex);
                 bindTex(4, v3BloomTex);
                 bindTex(7, noiseTex);
-                int finalProg = BloodstreamV2State.isTransitionOrSplit()
+                bindTex(8, skyHalfTex());
+                bindTex(9, v3ReflTex());
+                bindTex(10, v3OpaqueDepthTex());
+                bindTex(11, activePackNoiseTex());
+                bindTex(12, activePackAuxTex());
+                String activeSlug = BloodstreamV2State.activePackSlug;
+                ensurePackPrograms(activeSlug);
+                boolean useTrans = BloodstreamV2State.isTransitionOrSplit() && !v4TransActive;
+                int finalProg = useTrans
                         ? progV3Final
                         : (progV3FinalFast != 0 ? progV3FinalFast : progV3Final);
+                if (activeSlug != null) {
+                    if (useTrans) {
+                        if (curPackFinal != 0) finalProg = curPackFinal;
+                    } else if (curPackFinalFast != 0) {
+                        finalProg = curPackFinalFast;
+                    } else if (curPackFinal != 0) {
+                        finalProg = curPackFinal;
+                    }
+                }
+                {
+                    BloodState stK = BloodState.get();
+                    com.bloodstream.core.BloodKnobs kb = stK != null ? stK.knobs() : null;
+                    GL20.glUseProgram(finalProg);
+                    int kLoc = GL20.glGetUniformLocation(finalProg, "uV4Knobs");
+                    if (kLoc >= 0) {
+                        if (kb != null) GL20.glUniform4f(kLoc, kb.exposureMul, kb.contrastMul, kb.saturationMul, kb.temperature);
+                        else GL20.glUniform4f(kLoc, 1.0f, 1.0f, 1.0f, 0.0f);
+                    }
+                    int kLoc2 = GL20.glGetUniformLocation(finalProg, "uV4Knobs2");
+                    if (kLoc2 >= 0) {
+                        if (kb != null) {
+                            // Keep bloom/fog >= 0.002f when explicitly dragged to 0 so the > 0.001 un-uploaded uniform guard stays intact.
+                            GL20.glUniform4f(kLoc2, Math.max(kb.bloomMul, 0.002f), Math.max(kb.fogMul, 0.002f),
+                                    kb.emissiveGlowMul, kb.sunIntensityMul);
+                        } else {
+                            GL20.glUniform4f(kLoc2, 1.0f, 1.0f, 1.0f, 1.0f);
+                        }
+                    }
+                }
                 drawFullscreen(finalProg);
+                if (v4TransActive) {
+                    runV4TransitionOverlay(main, modelView, projection, BloodState.get(), false);
+                } else if (V4_TRANS_ENABLED && transProgress >= 0.999f && splitX < 0f && !BloodState.get().vanillaPeek()) {
+                    captureV4PrevFrame(main, modelView, projection, activePack);
+                }
                 syncEnd(SYNC_FINAL);
                 profiler.endPhase(BloodstreamProfiler.FINAL);
                 syncFlushFrame();
@@ -1494,6 +2290,9 @@ public final class BloodstreamV2Pipeline {
         ClientLevel level = mc.level;
         if (level == null) return;
         BloodState state = BloodState.get();
+        if (state.isAtlasDirty() && state.reloadAtlasIfDirty()) {
+            reloadShaders();
+        }
         BloodKnobs knobs = state.knobs();
 
         long nowNs = System.nanoTime();
@@ -1511,13 +2310,76 @@ public final class BloodstreamV2Pipeline {
 
         PackEntry activeEntry = state.getEntry(activePack);
         PackEntry prevEntry = (transActive || splitActive) ? state.getEntry(prevPack) : activeEntry;
+        int curDim = dimensionOf(level);
+        if (!v3ThisFrame || !isSameV4World(level, curDim)) {
+            v4PrevValid = false;
+            v4TransActive = false;
+            v4TransVanilla = false;
+        }
+        // v4 dedicated pack shaders are Overworld-only (world0); fall back to shaders-v3 in Nether (-1) and End (+1).
+        boolean v4DimAllowed = (curDim == 0);
+        String curSlug = (v3ThisFrame && v4DimAllowed && BloodstreamV2State.isV4PacksEnabled() && activePack > 0 && !state.vanillaPeek())
+                ? BloodstreamV2State.packSlugFor(activePack, activeEntry != null ? activeEntry.id : null)
+                : null;
+        String otherSlug = (v3ThisFrame && v4DimAllowed && BloodstreamV2State.isV4PacksEnabled() && prevPack > 0 && !state.vanillaPeek())
+                ? BloodstreamV2State.packSlugFor(prevPack, prevEntry != null ? prevEntry.id : null)
+                : null;
+        boolean v4Endpoints = (activePack != prevPack);
+        if (!V4_TRANS_ENABLED || !v3ThisFrame || splitActive || state.vanillaPeek() || !transActive || progV4Transition == 0) {
+            if (v4TransActive || v4LastCompValid) resetV4TransState();
+        } else if (!v4TransActive && v4PrevValid && v4Endpoints
+                && (activePack != v4LastRenderedPack || (curSlug != null && curSlug.equals(otherSlug)))) {
+            // Freeze v4PrevFrameTex + v4PrevMv as pack A for the entire transition.
+            v4TransActive = true;
+            v4TransTargetPack = activePack;
+            v4LastCompValid = false;
+        } else if (v4TransActive && activePack != v4TransTargetPack) {
+            retargetV4Transition(activePack);
+        }
+        v4TransVanilla = false;
+
+        String resolvedSlug = null;
+        if (curSlug != null) {
+            if (!transActive && !splitActive) {
+                resolvedSlug = curSlug;
+            } else if (!splitActive && V4_TRANS_ENABLED && (v4TransActive || otherSlug != null || prevPack == 0 || curSlug.equals(otherSlug))) {
+                resolvedSlug = curSlug;
+            } else if (curSlug.equals(otherSlug)) {
+                resolvedSlug = curSlug;
+            }
+        }
+        BloodstreamV2State.activePackSlug = resolvedSlug;
+        if (resolvedSlug == null) {
+            lastNoiseSlug = null;
+            activePackNoiseTex = noiseTex;
+            activePackNoiseSize = noiseTexSize;
+            activePackAuxTex = noiseTex;
+        } else if (!resolvedSlug.equals(lastNoiseSlug)) {
+            lastNoiseSlug = resolvedSlug;
+            activePackNoiseTex = loadPackNoise(resolvedSlug);
+            activePackNoiseSize = packNoiseSizeCache.getOrDefault(resolvedSlug, noiseTexSize);
+            activePackAuxTex = loadPackAux(resolvedSlug);
+        }
+
         copyV3(activeEntry, v3Now);
         copyV3(prevEntry, v3Prev);
         v3SunPathRotDeg = v3Now[PackEntry.V3_SUN_PATH_ROT];
+        if (resolvedSlug != null && BloodstreamV2State.isV4PacksEnabled()) {
+            switch (resolvedSlug) {
+                case "bsl", "comp-unbound" -> v3SunPathRotDeg = -40.0f;
+                case "comp-reimagined" -> v3SunPathRotDeg = 0.0f;
+                case "makeup" -> v3SunPathRotDeg = -25.0f;
+                default -> {}
+            }
+            v3Now[PackEntry.V3_SUN_PATH_ROT] = v3SunPathRotDeg;
+        }
         v3CloudStyleCur = v3Now[PackEntry.V3_CLOUD_V3_STYLE];
         v3CloudStylePrev = v3Prev[PackEntry.V3_CLOUD_V3_STYLE];
 
         float pt = ctx.delta != null ? ctx.delta.getGameTimeDeltaPartialTick(false) : 0f;
+        float skyAngle = level.getTimeOfDay(pt);
+        irisSunAngle = skyAngle < 0.75f ? skyAngle + 0.25f : skyAngle - 0.75f;
+        irisShadowAngle = irisSunAngle < 0.5f ? irisSunAngle : irisSunAngle - 0.5f;
         float a = level.getSunAngle(pt);
         sunAngle = a;
         float bx = -(float) Math.sin(a);
@@ -1532,7 +2394,11 @@ public final class BloodstreamV2Pipeline {
         else lightDir.set(-sunDir.x, -sunDir.y, -sunDir.z);
         isDay = clamp01((sunDir.y + 0.08f) / 0.16f);
 
-        worldTime01 = (float) (Math.floorMod(level.getDayTime(), 24000L)) / 24000f;
+        long dayTime = level.getDayTime();
+        worldTimeTicks = (float) Math.floorMod(dayTime, 24000L);
+        worldDay = (float) Math.floorDiv(dayTime, 24000L);
+        worldTime01 = worldTimeTicks / 24000f;
+        moonPhase = level.getMoonPhase();
         rain = level.getRainLevel(pt);
         thunder = level.getThunderLevel(pt);
         wetness = clamp01(rain);
@@ -1562,14 +2428,47 @@ public final class BloodstreamV2Pipeline {
         heldLight = computeHeldLight(player);
         eyeBlockLight = 0f;
         eyeSkyLight = 0f;
+        eyeBrightBlock240 = 0f;
+        eyeBrightSky240 = 0f;
         if (player != null) {
             try {
                 BlockPos bb = player.blockPosition();
-                eyeBlockLight = level.getBrightness(LightLayer.BLOCK, bb) / 15f;
-                eyeSkyLight = level.getBrightness(LightLayer.SKY, bb) / 15f;
+                int blk = level.getBrightness(LightLayer.BLOCK, bb);
+                int sky = level.getBrightness(LightLayer.SKY, bb);
+                eyeBlockLight = blk / 15f;
+                eyeSkyLight = sky / 15f;
+                eyeBrightBlock240 = blk * 16f;
+                eyeBrightSky240 = sky * 16f;
             } catch (Throwable ignored) {
                 // keep zeros
             }
+        }
+        if (!eyeBrightInit) {
+            eyeBrightBlockSmooth = eyeBrightBlock240;
+            eyeBrightSkySmooth = eyeBrightSky240;
+            eyeBrightInit = true;
+        } else {
+            float dt = Math.max(0f, Math.min(0.25f, frameTimeSec > 0f ? frameTimeSec : (1f / 60f)));
+            float alpha = 1f - (float) Math.exp(-dt * 3.0f);
+            eyeBrightBlockSmooth += (eyeBrightBlock240 - eyeBrightBlockSmooth) * alpha;
+            eyeBrightSkySmooth += (eyeBrightSky240 - eyeBrightSkySmooth) * alpha;
+        }
+        float[] fog = RenderSystem.getShaderFogColor();
+        if (fog != null && fog.length >= 3) {
+            fogR = finite(fog[0]);
+            fogG = finite(fog[1]);
+            fogB = finite(fog[2]);
+        } else {
+            fogR = fogG = fogB = 0f;
+        }
+        try {
+            Vec3 camPos = ctx.camera != null ? ctx.camera.getPosition() : new Vec3(x, y, z);
+            Vec3 skyCol = level.getSkyColor(camPos, pt);
+            skyR = finite((float) skyCol.x);
+            skyG = finite((float) skyCol.y);
+            skyB = finite((float) skyCol.z);
+        } catch (Throwable ignored) {
+            skyR = skyG = skyB = 0f;
         }
         nearPlane = 0.05f;
         farPlane = Math.max(1f, mc.gameRenderer.getDepthFar());
@@ -1628,7 +2527,27 @@ public final class BloodstreamV2Pipeline {
                 float baseDist = (profile == 1) ? 128f : (profile == 2) ? 144f : (profile == 3) ? 176f : 256f;
                 plan.shadowDist = Math.max(96f, baseDist * Math.max(0.1f, Math.min(4f, knobs.shadowDistScale)));
                 plan.shadowDistortion = 0.82f;
-                plan.bloomLevels = 4;
+                plan.bloomLevels = 6;
+                if (resolvedSlug != null && BloodstreamV2State.isV4PacksEnabled()) {
+                    switch (resolvedSlug) {
+                        case "bsl" -> {
+                            plan.shadowDist = 256.0f;
+                            plan.shadowDistortion = 0.9f;
+                            plan.shadowRes = 2048;
+                        }
+                        case "comp-reimagined", "comp-unbound" -> {
+                            plan.shadowDist = 192.0f;
+                            plan.shadowDistortion = 13.0f / 15.0f;
+                            plan.shadowRes = 2048;
+                        }
+                        case "makeup" -> {
+                            plan.shadowDist = 105.0f;
+                            plan.shadowDistortion = 0.83f;
+                            plan.shadowRes = 840;
+                        }
+                        default -> {}
+                    }
+                }
             } else {
                 plan.shadowEnabled = 0;
                 plan.bloomLevels = 0;
@@ -1645,18 +2564,20 @@ public final class BloodstreamV2Pipeline {
         if (dim != 0) plan.shadowEnabled = 0;
         plan.wavingEnabled = (plan.wavingEnabled != 0 && knobs.wavingEnabled) ? 1 : 0;
         v3HasBloom = v3ThisFrame && plan.bloomLevels > 0
-                && (frameNow[58] > 0.005f || ((transActive || splitActive) && framePrev[58] > 0.005f));
+                && (resolvedSlug != null || frameNow[58] > 0.005f || ((transActive || splitActive) && framePrev[58] > 0.005f));
 
-        // Mark shadow dirty on profile / dimension / pack / shadow distance / sunPathRotation change.
+        // Mark shadow dirty on profile / dimension / pack / shadow distance / distortion / sunPathRotation change.
         if (profile != lastProfile || dim != lastDim || activePack != lastPack) {
-            if (lastProfile != -1) BloodstreamV2State.markShadowDirty();
+            if (lastProfile != -1) { BloodstreamV2State.markShadowDirty(); shadowLastFrame = frameCounter - 1000L; }
             lastProfile = profile;
             lastDim = dim;
             lastPack = activePack;
         }
         if (plan.shadowEnabled != 0 && (Math.abs(plan.shadowDist - cachedShadowDist) > 0.01f
+                || Float.isNaN(cachedShadowDistortion) || Math.abs(plan.shadowDistortion - cachedShadowDistortion) > 1e-4f
                 || Float.isNaN(cachedSunPathRot) || Math.abs(v3SunPathRotDeg - cachedSunPathRot) > 0.5f)) {
             BloodstreamV2State.markShadowDirty();
+            shadowLastFrame = frameCounter - 1000L;
         }
 
         // Dirty-driven texel-snapped shadow map cache decision.
@@ -1683,6 +2604,7 @@ public final class BloodstreamV2Pipeline {
             cachedSunPathRot = v3SunPathRotDeg;
             cachedShadowRes = plan.shadowRes;
             cachedShadowDist = plan.shadowDist;
+            cachedShadowDistortion = plan.shadowDistortion;
             cachedShadowDim = dim;
             shadowValid = true;
             shadowLastFrame = frameCounter;
@@ -1753,11 +2675,21 @@ public final class BloodstreamV2Pipeline {
         int uiMode = BloodState.get().knobs().shadowCacheMode;
         int nativeMode = uiMode <= 0 ? 1 : (uiMode == 1 ? 4 : 0);
         int eyeSky15 = Math.max(0, Math.min(15, Math.round(eyeSkyLight * 15f)));
+        boolean sunChanged = Math.abs(currentSunAngle - cachedSunAngle) > 0.002f;
+        boolean resChanged = p.shadowRes != cachedShadowRes;
+        boolean dirtyChunk = BloodstreamV2State.shadowChunkDirty;
+        // Throttle background chunk-meshing refreshes to at most once per 24 frames in Smart Dirty mode
+        // so streaming chunks while flying at rd=24 never spike frame times every 5 frames.
+        if (nativeMode == 0 && shadowValid && !sunChanged && !resChanged && dirtyChunk
+                && (frameCounter - shadowLastFrame) < 24L) {
+            dirtyChunk = false;
+        }
         int decision = NativeBloodV2.get().shouldRefreshShadow(
-                nativeMode, shadowValid ? 1 : 0, BloodstreamV2State.shadowChunkDirty ? 1 : 0,
+                nativeMode, shadowValid ? 1 : 0, dirtyChunk ? 1 : 0,
                 (int) (frameCounter & 0x7FFFFFFFL), (int) (shadowLastFrame & 0x7FFFFFFFL),
                 dim, eyeSky15, y, p.shadowRes, cachedShadowRes,
-                x - cachedCamX, y - cachedCamY, z - cachedCamZ, currentSunAngle - cachedSunAngle);
+                (x - cachedCamX) * 0.333333, (y - cachedCamY) * 0.333333, (z - cachedCamZ) * 0.333333,
+                currentSunAngle - cachedSunAngle);
         if (decision == 2) {
             profiler.shadowCacheSkip();
             return false;
@@ -1849,7 +2781,10 @@ public final class BloodstreamV2Pipeline {
         put4(672, plan.shadowDistortion, plan.normalBias, plan.godraySteps, plan.ssaoTaps); // shadowParams2
         put4(688, activePack, prevPack, profile, 1f);                                     // ctrl (bloodMode=1)
         put4(704, splitX, splitPack, plan.ssrSteps, plan.wavingEnabled != 0 ? 1f : 0f);   // split
-        put4(720, transProgress, transMode, waveRadius, rimWidth);                        // trans
+        // When the post-tonemap v4 transition overlay is active, render pack B at 1.0 so
+        // any fallback shaders-v3 stage never double-applies the transition rim/blend.
+        v4UboSuppressedTrans = v4TransActive;
+        put4(720, v4TransActive ? 1.0f : transProgress, transMode, waveRadius, rimWidth); // trans
         put4(736, rimR, rimG, rimB, rimGlow);                                             // transRim
         put4(752, fxC, fxCel, fxTilt, fxTonemap);                                         // fx
 
@@ -1896,6 +2831,30 @@ public final class BloodstreamV2Pipeline {
         // extra[16]: (renderDistBlocks, isHdrPass, hasBloom, sunPathRotDeg)
         float rdBlocks = Math.max(2, mc.options.getEffectiveRenderDistance()) * 16.0f;
         put4(1664, rdBlocks, v3ThisFrame ? 1f : 0f, v3HasBloom ? 1f : 0f, v3SunPathRotDeg);
+        // extra[17]: (worldTime % 24000, worldDay, irisSunAngle, irisShadowAngle)
+        put4(1680, finite(worldTimeTicks), finite(worldDay), finite(irisSunAngle), finite(irisShadowAngle));
+        // extra[18]: (eyeBrightBlock, eyeBrightSky, eyeBrightBlockSmooth, eyeBrightSkySmooth) in 0..240
+        put4(1696, finite(eyeBrightBlock240), finite(eyeBrightSky240), finite(eyeBrightBlockSmooth), finite(eyeBrightSkySmooth));
+        // extra[19]: (fogColorR, fogColorG, fogColorB, centerDepthSmooth)
+        put4(1712, finite(fogR), finite(fogG), finite(fogB), finite(centerDepthSmooth));
+        // extra[20]: (skyColorR, skyColorG, skyColorB, shadowDist)
+        put4(1728, finite(skyR), finite(skyG), finite(skyB), finite(plan.shadowDist));
+        // extra[21]: (upPosition.xyz, frameTimeCounter)
+        tmpVec.set(0f, 1f, 0f);
+        viewRot.transformDirection(tmpVec);
+        if (tmpVec.lengthSquared() > 1e-12f) tmpVec.normalize();
+        else tmpVec.set(0f, 1f, 0f);
+        tmpVec.mul(100f);
+        float frameTimeCounter = Float.isFinite(demoFixedTimeSec) ? demoFixedTimeSec : (Float.isFinite(FIXED_TIME_COUNTER) ? FIXED_TIME_COUNTER : timeSec);
+        put4(1744, finite(tmpVec.x), finite(tmpVec.y), finite(tmpVec.z), finite(frameTimeCounter));
+        // extra[22]: (sunPosition.xyz, packNoiseSize)
+        tmpVec.set(sunDir).mul(100f);
+        viewRot.transformDirection(tmpVec);
+        put4(1760, finite(tmpVec.x), finite(tmpVec.y), finite(tmpVec.z), (float) activePackNoiseSize);
+        // extra[23]: (shadowLightPosition.xyz, moonPhase)
+        tmpVec.set(lightDir).mul(100f);
+        viewRot.transformDirection(tmpVec);
+        put4(1776, finite(tmpVec.x), finite(tmpVec.y), finite(tmpVec.z), (float) moonPhase);
     }
 
     private static void copyV3(PackEntry entry, float[] dst) {
@@ -1958,6 +2917,13 @@ public final class BloodstreamV2Pipeline {
     }
 
     private static void bindTex(int unit, int tex) {
+        if (unit >= GlStateManager.TEXTURE_COUNT) {
+            int prev = GlStateManager._getActiveTexture();
+            GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, tex);
+            GL13.glActiveTexture(prev);
+            return;
+        }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0 + unit);
         GlStateManager._bindTexture(tex);
     }
@@ -1990,10 +2956,11 @@ public final class BloodstreamV2Pipeline {
             GlStateManager._disableScissorTest();
             GlStateManager._colorMask(true, true, true, true);
             GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
-            for (int i = 0; i < 10; i++) {
+            for (int i = 0; i < 12; i++) {
                 GlStateManager._activeTexture(GL13.GL_TEXTURE0 + i);
                 GlStateManager._bindTexture(0);
             }
+            bindTex(12, 0);
             GlStateManager._activeTexture(GL13.GL_TEXTURE0);
             GL15.glBindBuffer(GL31.GL_UNIFORM_BUFFER, 0);
             RenderSystem.enableDepthTest();
@@ -2014,9 +2981,267 @@ public final class BloodstreamV2Pipeline {
         }
         healthy = false;
         activeThisFrame = false;
+        v4PrevValid = false;
+        v4TransActive = false;
+        v4TransVanilla = false;
         BloodstreamV2State.phase = BloodstreamV2State.Phase.IDLE;
         BloodstreamV2State.clearFrame();
         restoreMainState();
+    }
+
+    // ------------------------------------------------------------------
+    // Seamless v4 post-tonemap transitions (including Vanilla 0 <-> v4)
+    // ------------------------------------------------------------------
+
+    private static int dimensionOf(Level level) {
+        if (level == null) return -9;
+        if (level.dimension() == Level.NETHER) return -1;
+        if (level.dimension() == Level.END) return 1;
+        return 0;
+    }
+
+    private boolean isSameV4World(ClientLevel level, int dimId) {
+        return level != null && v4LastLevel.get() == level && v4LastDim == dimId;
+    }
+
+    private boolean isV4VanillaTransition(BloodState s) {
+        if (!V4_TRANS_ENABLED || !v4PrevValid || progV4Transition == 0) return false;
+        if (!BloodstreamV2State.isV3HdrMode() || !BloodstreamV2State.isV4PacksEnabled()) return false;
+        if (s == null || s.activePackIndex() != 0 || s.transitionProgress() >= 0.999f
+                || s.splitScreen() || s.vanillaPeek()) {
+            return false;
+        }
+        ClientLevel level = mc != null ? mc.level : null;
+        if (!isSameV4World(level, dimensionOf(level))) return false;
+        if (v4TransActive && v4TransVanilla) return true;
+        int prev = s.prevPackIndex();
+        return prev > 0 && v4PrevValid && progV4Transition != 0;
+    }
+
+    /**
+     * End-of-level hook for Vanilla (pack 0) frames where MixinLevelRenderer skips the v2 pipeline:
+     * runs the v4 transition overlay when transitioning from a v4 pack into Vanilla (before
+     * RenderGuiEvent/Screen so the B drawer sits cleanly on top), and captures the steady-state
+     * Vanilla frame so an upcoming Vanilla -> v4 transition has an exact zero-flash snapshot.
+     */
+    private void onRenderLevelStage(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) return;
+        if (disposed || !healthy || activeThisFrame) return;
+        if (!BloodstreamV2State.v2Installed || BloodstreamV2State.bypassed) return;
+        if (mc == null || mc.level == null) return;
+        RenderTarget main = mc.getMainRenderTarget();
+        if (main == null || main.width <= 0 || main.height <= 0) return;
+        try {
+            runV4TransitionOverlayIfActive(main, event.getModelViewMatrix(), event.getProjectionMatrix());
+        } catch (Throwable t) {
+            LOG.warn("[Bloodstream v4] Vanilla transition hook error: {}", t.toString());
+            v4TransActive = false;
+            v4TransVanilla = false;
+        }
+    }
+
+    private void runV4TransitionOverlayIfActive(RenderTarget main, Matrix4f modelView, Matrix4f projection) {
+        BloodState state = BloodState.get();
+        if (!state.isInitialized() || state.vanillaPeek() || state.splitScreen()) {
+            v4TransActive = false;
+            v4TransVanilla = false;
+            return;
+        }
+        if (!V4_TRANS_ENABLED || !BloodstreamV2State.isV3HdrMode() || !BloodstreamV2State.isV4PacksEnabled()) {
+            v4TransActive = false;
+            v4TransVanilla = false;
+            return;
+        }
+        if (state.activePackIndex() != 0) return;
+        if (state.transitionProgress() < 0.999f) {
+            if (isV4VanillaTransition(state)) {
+                if (!v4TransActive) {
+                    v4TransActive = true;
+                    v4TransVanilla = true;
+                    v4TransTargetPack = 0;
+                    v4LastCompValid = false;
+                } else if (v4TransTargetPack != 0) {
+                    v4TransVanilla = true;
+                    retargetV4Transition(0);
+                }
+                runV4TransitionOverlay(main, modelView, projection, state, true);
+            }
+        } else {
+            resetV4TransState();
+            captureV4PrevFrame(main, modelView, projection, 0);
+        }
+    }
+
+    private void captureV4PrevFrame(RenderTarget main, Matrix4f modelView, Matrix4f projection, int renderedPack) {
+        if (!V4_TRANS_ENABLED || main == null || main.width <= 0 || main.height <= 0) return;
+        ClientLevel level = mc != null ? mc.level : null;
+        if (level == null) return;
+        int cw = main.width, ch = main.height;
+        int mainFbo = main.frameBufferId;
+        ensureV4TransTargets(cw, ch, mainFbo);
+        if (!v4TransTargetsReady) return;
+        int mainBuf = mainFbo > 0 ? GL30.GL_COLOR_ATTACHMENT0 : GL11.GL_BACK;
+        boolean scissorEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        boolean srgbEnabled = GL11.glIsEnabled(GL30.GL_FRAMEBUFFER_SRGB);
+        if (scissorEnabled) GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        if (srgbEnabled) GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, v4PrevFrameFbo);
+        GL11.glReadBuffer(mainBuf);
+        GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        GL30.glBlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, mainFbo);
+        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainFbo);
+        GL11.glReadBuffer(mainBuf);
+        GL11.glDrawBuffer(mainBuf);
+        if (srgbEnabled) GL11.glEnable(GL30.GL_FRAMEBUFFER_SRGB);
+        if (scissorEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
+        copyRotationOnly(modelView, v4PrevMv);
+        if (projection != null) v4PrevProj.set(projection);
+        else v4PrevProj.identity();
+        if (v4LastLevel.get() != level) v4LastLevel = new WeakReference<>(level);
+        v4LastDim = dimensionOf(level);
+        v4LastRenderedPack = renderedPack;
+        v4PrevValid = true;
+    }
+
+    private void runV4TransitionOverlay(RenderTarget main, Matrix4f modelView, Matrix4f projection,
+                                        BloodState state, boolean fromVanillaHook) {
+        if (!V4_TRANS_ENABLED || !v4PrevValid || !v4TransTargetsReady
+                || progV4Transition == 0 || vao == 0 || uboId == 0 || main == null) {
+            return;
+        }
+        int cw = main.width, ch = main.height;
+        if (cw != v4TransW || ch != v4TransH) return;
+        int mainFbo = main.frameBufferId;
+        int mainBuf = mainFbo > 0 ? GL30.GL_COLOR_ATTACHMENT0 : GL11.GL_BACK;
+
+        boolean scissorEnabled = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        boolean srgbEnabled = GL11.glIsEnabled(GL30.GL_FRAMEBUFFER_SRGB);
+        boolean depthEnabled = fromVanillaHook && GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+        boolean depthMask = fromVanillaHook && GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
+        boolean blendEnabled = fromVanillaHook && GL11.glIsEnabled(GL11.GL_BLEND);
+        boolean cullEnabled = fromVanillaHook && GL11.glIsEnabled(GL11.GL_CULL_FACE);
+
+        if (scissorEnabled) GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        if (srgbEnabled) GL11.glDisable(GL30.GL_FRAMEBUFFER_SRGB);
+
+        // Copy pack B's completed frame out of mainFbo so sampling uCurFrame has zero feedback loop.
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, v4CurFrameFbo);
+        GL11.glReadBuffer(mainBuf);
+        GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        GL30.glBlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
+
+        if (fromVanillaHook) {
+            uploadV4TransitionUbo(cw, ch, state);
+        } else if (v4UboSuppressedTrans) {
+            v4UboSuppressedTrans = false;
+            put4(720, clamp01(transProgress), transMode, waveRadius, rimWidth);
+            uploadUbo();
+        } else {
+            GL30.glBindBufferBase(GL31.GL_UNIFORM_BUFFER, 0, uboId);
+        }
+
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, mainFbo);
+        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainFbo);
+        GlStateManager._viewport(0, 0, cw, ch);
+        GL11.glDrawBuffer(mainBuf);
+        if (fromVanillaHook) {
+            if (depthEnabled) GL11.glDisable(GL11.GL_DEPTH_TEST);
+            if (depthMask) GL11.glDepthMask(false);
+            if (blendEnabled) GL11.glDisable(GL11.GL_BLEND);
+            if (cullEnabled) GL11.glDisable(GL11.GL_CULL_FACE);
+            GlStateManager._colorMask(true, true, true, true);
+        } else {
+            GlStateManager._disableDepthTest();
+            GlStateManager._depthMask(false);
+            GlStateManager._disableBlend();
+            GlStateManager._disableCull();
+            GlStateManager._colorMask(true, true, true, true);
+        }
+
+        bindTex(0, v4PrevFrameTex);
+        bindTex(1, v4CurFrameTex);
+        bindTex(7, noiseTex != 0 ? noiseTex : blackTex);
+
+        copyRotationOnly(modelView, v4TmpView);
+        if (projection != null) v4TmpProj.set(projection);
+        else v4TmpProj.identity();
+        if (Math.abs(v4TmpView.determinant()) > 1e-10f && Math.abs(v4TmpProj.determinant()) > 1e-10f) {
+            v4TmpView.invert();
+            v4TmpProj.invert();
+            v4TmpReproj.set(v4PrevProj).mul(v4PrevMv).mul(v4TmpView).mul(v4TmpProj);
+        } else {
+            v4TmpReproj.identity();
+        }
+        v4TmpReproj.get(v4TmpReprojArr);
+
+        GL20.glUseProgram(progV4Transition);
+        if (locV4TransReproj >= 0) {
+            GL20.glUniformMatrix4fv(locV4TransReproj, false, v4TmpReprojArr);
+        }
+        GL30.glBindVertexArray(vao);
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
+
+        GL20.glUseProgram(0);
+        // Save the just-composited frame into v4CurFrameFbo (free for the rest of this frame)
+        // so rapid mid-sweep hover changes can retarget cleanly via a single handle swap.
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, v4CurFrameFbo);
+        GL11.glReadBuffer(mainBuf);
+        GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        GL30.glBlitFramebuffer(0, 0, cw, ch, 0, 0, cw, ch, GL11.GL_COLOR_BUFFER_BIT, GL11.GL_NEAREST);
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, mainFbo);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, mainFbo);
+        GlStateManager._glBindFramebuffer(GL30.GL_FRAMEBUFFER, mainFbo);
+        copyRotationOnly(modelView, v4LastCompMv);
+        if (projection != null) v4LastCompProj.set(projection);
+        else v4LastCompProj.identity();
+        v4LastCompValid = true;
+        GL30.glBindVertexArray(0);
+        bindTex(0, 0);
+        bindTex(1, 0);
+        bindTex(7, 0);
+        GlStateManager._activeTexture(GL13.GL_TEXTURE0);
+        GL15.glBindBuffer(GL31.GL_UNIFORM_BUFFER, 0);
+        GL11.glReadBuffer(mainBuf);
+        GL11.glDrawBuffer(mainBuf);
+
+        if (fromVanillaHook) {
+            if (depthMask) GL11.glDepthMask(true);
+            if (depthEnabled) GL11.glEnable(GL11.GL_DEPTH_TEST);
+            if (blendEnabled) GL11.glEnable(GL11.GL_BLEND);
+            if (cullEnabled) GL11.glEnable(GL11.GL_CULL_FACE);
+        }
+        if (srgbEnabled) GL11.glEnable(GL30.GL_FRAMEBUFFER_SRGB);
+        if (scissorEnabled) GL11.glEnable(GL11.GL_SCISSOR_TEST);
+    }
+
+    private void uploadV4TransitionUbo(int cw, int ch, BloodState state) {
+        BloodKnobs knobs = state.knobs();
+        float tSec = (System.nanoTime() - startNs) / 1e9f;
+        float asp = cw / (float) Math.max(1, ch);
+        float near = 0.05f;
+        float far = (mc != null && mc.gameRenderer != null) ? Math.max(1f, mc.gameRenderer.getDepthFar()) : 256f;
+        float[] rim = knobs.rimRgb();
+        put4(512, (float) camX, (float) camY, (float) camZ, tSec);
+        put4(544, cw, ch, 1f / cw, 1f / ch);
+        put4(560, near, far, asp, (float) frameCounter);
+        put4(720, clamp01(state.transitionProgress()), knobs.transitionMode, knobs.waveRadius, 0.06f);
+        put4(736, rim[0], rim[1], rim[2], knobs.rimGlow);
+        put4(752, knobs.chromaticRipple, -1f, -1f, -1f);
+        uploadUbo();
+    }
+
+    private static void copyRotationOnly(Matrix4f src, Matrix4f dst) {
+        if (src == null) {
+            dst.identity();
+            return;
+        }
+        dst.set(src).m30(0f).m31(0f).m32(0f).m03(0f).m13(0f).m23(0f).m33(1f);
     }
 
     // ------------------------------------------------------------------
@@ -2090,8 +3315,13 @@ public final class BloodstreamV2Pipeline {
         disposed = true;
         healthy = false;
         activeThisFrame = false;
+        v4PrevValid = false;
+        v4TransActive = false;
+        v4TransVanilla = false;
         BloodstreamV2State.phase = BloodstreamV2State.Phase.IDLE;
+        BloodstreamV2State.activePackSlug = null;
         try {
+            clearV4PackCaches();
             disposeTargets();
             disposeV3Targets();
             if (shadowFbo != 0) { GL30.glDeleteFramebuffers(shadowFbo); shadowFbo = 0; }
@@ -2099,10 +3329,11 @@ public final class BloodstreamV2Pipeline {
             if (progSkyFast != 0 && progSkyFast != progSkyTrans) GL20.glDeleteProgram(progSkyFast);
             if (progV3FinalFast != 0 && progV3FinalFast != progV3Final) GL20.glDeleteProgram(progV3FinalFast);
             int[] progs = {progDeferred, progComposite, progBloomDown, progBloomUp, progFinal, progFlashFinal,
-                    progSkyTrans, progV3CloudsHalf, progV3SkyFull, progV3BloomDown, progV3BloomUp, progV3Final};
+                    progSkyTrans, progV3CloudsHalf, progV3SkyFull, progV3BloomDown, progV3BloomUp, progV3Final, progV4Transition};
             for (int p : progs) if (p != 0) GL20.glDeleteProgram(p);
             progDeferred = progComposite = progBloomDown = progBloomUp = progFinal = progFlashFinal = 0;
-            progSkyTrans = progSkyFast = progV3CloudsHalf = progV3SkyFull = progV3BloomDown = progV3BloomUp = progV3Final = progV3FinalFast = 0;
+            progSkyTrans = progSkyFast = progV3CloudsHalf = progV3SkyFull = progV3BloomDown = progV3BloomUp = progV3Final = progV3FinalFast = progV4Transition = 0;
+            locV4TransReproj = -1;
             int[] texs = {noiseTex, todAtlasTex, gradeAtlasTex, blackTex};
             for (int t : texs) if (t != 0) GL11.glDeleteTextures(t);
             noiseTex = todAtlasTex = gradeAtlasTex = blackTex = 0;

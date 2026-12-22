@@ -236,16 +236,22 @@ float cellOccHard(vec2 ci, float thr) {
     return step(thr, cellField(ci));
 }
 
-// Style 2: Puffy BSL (silky smooth broad pillow clouds, zero noisy breakup)
+// Style 2: Puffy BSL (distinct billowy cumulus puffs with crisp sunlit edges)
 float densBsl(vec2 xz, float h, float cov) {
-    float prof = smoothstep(0.0, 0.32, h) * smoothstep(1.0, 0.36, h);
+    float prof = smoothstep(0.0, 0.20, h) * smoothstep(1.0, 0.36, h);
     if (prof <= 0.001) return 0.0;
-    vec2 p = xz * 0.00084 + vec2(0.47, 0.28);
+    vec2 p = xz * 0.00162 + vec2(0.47, 0.28);
     float n1 = textureLod(uNoise, p, 0.0).g;
-    float n2 = textureLod(uNoise, ROT1 * p * 1.78 + vec2(0.371, 0.719) + h * 0.02, 0.0).g;
-    float f = n1 * 0.74 + n2 * 0.26;
-    float thr = mix(0.61, 0.37, cov) + h * 0.060;
-    return smoothstep(thr, thr + 0.21, f) * prof;
+    float n2 = textureLod(uNoise, ROT1 * p * 2.08 + vec2(0.371, 0.719) + vec2(h * 0.028, -h * 0.018), 0.0).g;
+    float base = n1 * 0.58 + n2 * 0.42;
+    float thr = mix(0.63, 0.43, cov) + h * 0.075;
+    float shape = smoothstep(thr, thr + 0.12, base);
+    if (shape <= 0.001) return 0.0;
+    // Single-tap Worley+value puff sculpting carves distinct rounded cumulus domes along edges
+    vec4 puff = textureLod(uNoise, ROT2 * p * 3.85 + vec2(0.613, 0.197) + vec2(-h * 0.035, h * 0.025), 0.0);
+    float billow = (1.0 - puff.b) * 0.62 + puff.r * 0.38;
+    float carve = (0.34 + 0.40 * h) * (1.0 - shape * 0.58);
+    return smoothstep(0.06, 0.56, shape - billow * carve) * prof;
 }
 
 // Style 3: Wispy Unbound (soft silky cottony layered stratus-cumulus — zero streaks, zero grain)
@@ -269,15 +275,15 @@ float densBliss(vec2 xz, float h, float cov) {
     float n1 = textureLod(uNoise, p, 0.0).g;
     float n2 = textureLod(uNoise, ROT1 * p * 2.10 + vec2(0.419, 0.617) + h * 0.03, 0.0).g;
     float base = n1 * 0.60 + n2 * 0.40;
-    float thr = mix(0.60, 0.38, cov) + h * 0.070;
-    float shape = sat((base - thr) / 0.22);
+    float thr = mix(0.61, 0.40, cov) + h * 0.075;
+    float shape = sat((base - thr) / 0.19);
     if (shape <= 0.001) return 0.0;
     vec4 det1 = textureLod(uNoise, ROT2 * p * 3.70 + vec2(0.173, 0.829) - vec2(h * 0.04, -h * 0.03), 0.0);
     float det2 = textureLod(uNoise, ROT1 * p * 8.40 + vec2(0.611, 0.237), 0.0).r;
     float billow = (1.0 - det1.b) * 0.44 + det1.r * 0.32 + det2 * 0.24;
     float edgeMask = 1.0 - shape * 0.56;
-    float eroded = shape - billow * 0.52 * edgeMask * (0.45 + 0.58 * h);
-    return sat(eroded * 2.1) * prof;
+    float eroded = shape - billow * 0.50 * edgeMask * (0.45 + 0.58 * h);
+    return sat(eroded * 2.25) * prof;
 }
 
 // Style 5: Storm Spooky / Hysteria / Insanity (broad smooth billowing deck, zero streaks, zero noise)
@@ -390,9 +396,9 @@ vec4 evalVoxel3D(CloudPack P, vec3 rd, vec3 sunDir, vec3 lightDir, float time, f
     float s2 = cellOccHard(floor(ci + 0.5 + sStepXZ * 2.2), thr);
     float selfShadow = exp(-(s1 * 0.65 + s2 * 0.45));
 
-    // Soft pastel cloud palette anchored to pack colors.
-    vec3 litBase = mix(P.cloudLit, vec3(luma(P.cloudLit)) * vec3(1.02, 0.99, 0.95), 0.32);
-    vec3 shadBase = mix(P.cloudShad, vec3(luma(P.cloudShad)) * vec3(0.94, 0.96, 1.05), 0.35);
+    // Crisp luminous pastel cloud palette anchored to pack colors (preserves golden/sunset hues).
+    vec3 litBase = mix(P.cloudLit, vec3(luma(P.cloudLit)) * vec3(1.02, 0.99, 0.95), 0.22);
+    vec3 shadBase = mix(P.cloudShad, vec3(luma(P.cloudShad)) * vec3(0.94, 0.96, 1.05), 0.32);
     float dayScale = 0.24 + 0.76 * day;
     vec3 sunTint = mix(P.sunCol / max(luma(P.sunCol), 0.08), vec3(1.0, 0.96, 0.89), 0.45);
     vec3 litCol = litBase * P.brightness * dayScale * mix(vec3(1.0), sunTint, 0.35 * day)
@@ -413,10 +419,10 @@ vec4 evalVoxel3D(CloudPack P, vec3 rd, vec3 sunDir, vec3 lightDir, float time, f
         float sunFace = sat(ndl * 0.82 + 0.25);
         float topRim = smoothstep(0.55, 1.0, h);
         float wallLit = sat(0.16 + sunFace * (0.45 + 0.32 * selfShadow) + h * 0.28 + topRim * 0.26);
-        col = mix(shadCol * 0.86, litCol * 1.18, wallLit);
+        col = mix(shadCol * 0.82, litCol * 1.24, wallLit);
         // Subtle warm bounce on sun-facing vertical wall & cool-lavender tint on shaded wall.
-        col *= mix(vec3(0.93, 0.96, 1.05), vec3(1.04, 0.99, 0.93), sat(ndl * 0.5 + 0.5));
-        col += litCol * topRim * 0.20;
+        col *= mix(vec3(0.93, 0.96, 1.05), vec3(1.05, 0.99, 0.92), sat(ndl * 0.5 + 0.5));
+        col += litCol * topRim * 0.22;
     }
 
     col += sunTint * (silver * (0.35 + 0.65 * selfShadow) * P.brightness);
@@ -497,20 +503,21 @@ vec4 evalVolumetric(CloudPack P, vec3 rd, vec3 sunDir, float time, float day, fl
     sDir = safeNorm(sDir, vec3(0.0, 1.0, 0.0));
     float sScale = (st == 6) ? 1.0 : P.scale;
 
-    // Pack-anchored day/night cloud lighting colors.
+    // Pack-anchored day/night cloud lighting colors (preserve warm morning & glowing sunset hues).
     float dayScale = 0.22 + 0.78 * day;
-    vec3 sunTint = mix(P.sunCol / max(luma(P.sunCol), 0.08), vec3(1.0, 0.95, 0.84), 0.50);
-    vec3 litBase = mix(P.cloudLit, vec3(luma(P.cloudLit)) * vec3(1.03, 0.99, 0.93), 0.38);
-    vec3 shadBase = mix(P.cloudShad, P.ambSky, 0.16);
+    vec3 sunTint = mix(P.sunCol / max(luma(P.sunCol), 0.08), vec3(1.0, 0.95, 0.84), 0.38);
+    vec3 litBase = mix(P.cloudLit, vec3(luma(P.cloudLit)) * vec3(1.03, 0.99, 0.93), 0.28);
+    vec3 shadBase = mix(P.cloudShad, P.ambSky, 0.18);
 
-    // Archetype-specific shadow hue & contrast refinement (matches real Iris PNGs).
+    // Archetype-specific shadow hue & contrast refinement (clean undersides, crisp sunlit tops).
     if (st == 2) {
-        shadBase = mix(shadBase, vec3(luma(shadBase)) * vec3(1.00, 0.93, 0.90), 0.52) * 0.92; // warm-taupe BSL underside
+        // BSL: clean soft cool-warm neutral underside (lifts away muddy brown-grey)
+        shadBase = mix(shadBase, vec3(luma(shadBase)) * vec3(0.96, 0.97, 1.03), 0.48) * 1.14;
     } else if (st == 3) {
         shadBase = mix(shadBase, vec3(luma(shadBase)) * vec3(0.96, 0.92, 0.98), 0.42) * 0.98; // soft cottony mauve-grey belly
     } else if (st == 4) {
-        // Bliss: lift dark belly (0.38 floor vs 0.20) for photographic soft silver-slate cumulus
-        shadBase = mix(shadBase, vec3(luma(shadBase)) * vec3(0.88, 0.94, 1.02), 0.45) * 1.08;
+        // Bliss: lift dark belly for photographic soft silver-slate cumulus
+        shadBase = mix(shadBase, vec3(luma(shadBase)) * vec3(0.90, 0.95, 1.03), 0.42) * 1.10;
     } else if (st == 5) {
         // Preserve each horror pack's exact warm sepia (Spook) vs olive-grey (Hysteria) vs charcoal (Insanity)
         shadBase = mix(P.cloudShad, P.cloudShad * vec3(0.96, 0.93, 0.90), 0.35) * 0.94;
@@ -528,7 +535,7 @@ vec4 evalVolumetric(CloudPack P, vec3 rd, vec3 sunDir, float time, float day, fl
         ambCol = mix(ambCol, rf * 0.46, rain * 0.62);
     }
 
-    float msWeight = (st == 2 || st == 5 || st == 6) ? 0.26 : 0.36;
+    float msWeight = (st == 5) ? 0.26 : ((st == 2 || st == 6) ? 0.34 : 0.38);
     vec3 accum = vec3(0.0);
     float transAcc = 1.0;
 
@@ -558,13 +565,13 @@ vec4 evalVolumetric(CloudPack P, vec3 rd, vec3 sunDir, float time, float day, fl
             float powder = 1.0 - 0.30 * exp(-d * dt * sigmaT * 2.2);
             float lightE = beer * powder * (0.28 + 0.72 * phase);
 
-            // Height ambient gradient: darker moody undersides, brighter luminous tops.
-            float ambGrad = mix(0.62, 1.26, smoothstep(0.0, 0.85, h));
-            vec3 stepCol = ambCol * ambGrad + sunLitCol * lightE * (0.42 + 0.78 * h);
+            // Height ambient gradient: clean softly shaded undersides, bright luminous tops.
+            float ambGrad = mix(0.66, 1.28, smoothstep(0.0, 0.85, h));
+            vec3 stepCol = ambCol * ambGrad + sunLitCol * lightE * (0.42 + 0.80 * h);
 
-            // Luminous silver-lining glow around thin edges toward the sun.
+            // Luminous silver-lining glow around thin sunlit edges toward the sun.
             float rimSilver = exp(-odSun * 0.90) * smoothstep(0.40, 0.99, cosS) * (1.0 - d * 0.45);
-            stepCol += sunTint * (rimSilver * phase * (st == 4 ? 0.20 : 0.13) * P.brightness * day * (1.0 - rain * 0.7));
+            stepCol += sunTint * (rimSilver * phase * (st == 4 ? 0.22 : (st == 2 ? 0.18 : 0.13)) * P.brightness * day * (1.0 - rain * 0.7));
 
             float stepTrans = exp(-d * dt * sigmaT);
             // Energy-conserving slab integration (Sebastien Hillaire).

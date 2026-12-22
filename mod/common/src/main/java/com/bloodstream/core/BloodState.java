@@ -27,6 +27,7 @@ public final class BloodState {
     private volatile int prevPack = 0;
     private volatile int splitPack = 0;
     private volatile int lastNonVanilla = 1;
+    public static volatile float demoFixedDt = -1f;
     private volatile float transitionProgress = 1.0f;
     private volatile boolean vanillaPeek = false;
     private volatile boolean splitScreen = false;
@@ -433,7 +434,7 @@ public final class BloodState {
         synchronized (lock) {
             long now = System.nanoTime();
             if (!forceInstant && lastUpdateNs != 0L && transitionProgress < 1.0f) {
-                float dt = (now - lastUpdateNs) / 1e9f;
+                float dt = demoFixedDt > 0f ? demoFixedDt : ((now - lastUpdateNs) / 1e9f);
                 float dur = Math.max(0.05f, knobs.transitionDuration);
                 float p = transitionProgress + dt / dur;
                 if (p >= 1.0f) {

@@ -19,10 +19,16 @@ public final class BloodstreamV2State {
     public static volatile float shadowFocusRadius = 112f;
     public static volatile boolean bypassed = false;
     public static volatile boolean translucentRenderedThisFrame = false;
+    /** Active v4 per-pack shader slug (e.g. "bsl", "comp-reimagined"), or null to use generic shaders-v3. */
+    public static volatile String activePackSlug = null;
+    /** Monotonic epoch incremented on shader reload so MixinShaderChunkRenderer drops cached per-slug programs. */
+    public static volatile int shaderReloadEpoch = 0;
 
     private static final String SODIUM_PROBE = "net/caffeinemc/mods/sodium/client/render/SodiumWorldRenderer.class";
     private static final String IRIS_PROBE = "net/irisshaders/iris/Iris.class";
     private static final String RENDERER_MODE = System.getProperty("bloodstream.renderer", "auto");
+    private static final boolean V4_PACKS_ENABLED = !"false".equalsIgnoreCase(
+            System.getProperty("bloodstream.v4packs", "true").trim());
 
     private BloodstreamV2State() {}
 
@@ -91,6 +97,51 @@ public final class BloodstreamV2State {
         return isForwardMode() && BloodState.get().profile() >= 1;
     }
 
+    /** True when v4 per-pack dedicated shader overrides (-Dbloodstream.v4packs, default true) are enabled. */
+    public static boolean isV4PacksEnabled() {
+        return V4_PACKS_ENABLED;
+    }
+
+    /** Maps a pack rank (and optional canonical id) to its shaders-packs/<slug>/ directory name, or null. */
+    public static String packSlugFor(int rank, String id) {
+        if (!V4_PACKS_ENABLED) return null;
+        if (id != null && !id.isEmpty()) {
+            String lower = id.trim().toLowerCase(java.util.Locale.ROOT);
+            if (lower.equals("complementary-reimagined") || lower.equals("01_complementary-reimagined")) {
+                return "comp-reimagined";
+            }
+            if (lower.equals("complementary-unbound") || lower.equals("02_complementary-unbound")) {
+                return "comp-unbound";
+            }
+            if (lower.equals("bsl-shaders") || lower.equals("03_bsl-shaders")) {
+                return "bsl";
+            }
+            if (lower.equals("bliss-shader") || lower.equals("06_bliss-shader")) {
+                return "bliss";
+            }
+            if (lower.equals("makeup-ultra-fast-shaders") || lower.equals("07_makeup-ultra-fast-shaders")) {
+                return "makeup";
+            }
+            if (lower.equals("mellow") || lower.equals("09_mellow")) {
+                return "mellow";
+            }
+            if (!lower.startsWith("slot-")) return null;
+        }
+        return switch (rank) {
+            case 1 -> "comp-reimagined";
+            case 2 -> "comp-unbound";
+            case 3 -> "bsl";
+            case 6 -> "bliss";
+            case 7 -> "makeup";
+            case 9 -> "mellow";
+            default -> null;
+        };
+    }
+
+    public static String packSlugFor(int rank) {
+        return packSlugFor(rank, null);
+    }
+
     public static void markShadowDirty() {
         shadowChunkDirty = true;
     }
@@ -106,7 +157,7 @@ public final class BloodstreamV2State {
     public static void markShadowDirtyNear(int blockX, int blockZ) {
         double dx = blockX - shadowFocusX;
         double dz = blockZ - shadowFocusZ;
-        double r = shadowFocusRadius;
+        double r = Math.min(shadowFocusRadius, 96.0);
         if (dx * dx + dz * dz <= r * r) shadowChunkDirty = true;
     }
 
