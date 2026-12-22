@@ -14,7 +14,6 @@ Long-running mod builders (`Mekanism`, `Ender IO`, `Refined Storage`, `JEI`, `Bl
 | ID | Mod / Area | Severity | Subsystem | Summary | Status |
 |---|---|---|---|---|---|
 | `BLK-001` | `marrow/gpu`, `marrow/ui`, `marrow/e2e` | Low | `package.blood` | `run.ts` now targets `pkg.rel`, but `gpu` (`3`) and `ui` (`1`) FFI tests are refused in shared-workspace `--db` runs because `package.blood` declares `ffi: Ffi { symbols: [] }`. | Open |
-| `BLK-002` | `marrow/cli`, `marrow/e2e` | Medium | DAG checker | `package_tier` places `agent` at Tier 2 (same as `gpu`/`ui`) and `bloodstream` at Tier 4 (same as `probe`), while `agent` depends on `gpu`/`ui` and `bloodstream` embeds `probe`. Split tiers cleanly (`gpu`/`ui` = 2, `agent` = 3, `runtime`/`cli` = 4, `mods` = 5, with `bloodstream` = 6 or intra-tier DAG check). | Open |
 | `BLK-003` | `marrow/bench` | Low | Benchmarks | `JavaBlockEntityBench` uses `10,256` edges while `sim.build_demo_factory(10000)` uses `7,500` edges. Match edge counts identically for a strict 1:1 hardware receipt. | Open |
 | `BLK-004` | Wave 5 tech mods | High | `marrow/host`, `marrow/sdk` | `marrow/host` (`1,116` LOC) hooks frames, ticks, rendering, input, resize, and HUD, but has no batched `RegisterBlock` / `RegisterItem` / `BlockInteract` / `BlockPlaced` / `ChunkUnload` / custom instanced model-render bridge yet. Required for `Mekanism`, `Ender IO`, and `Refined Storage` to place real blocks in Minecraft. | Planned (Wave 5) |
 | `BLK-005` | `site` | Low | `marrowmc.com` | Hero Boot Race labels need syncing to exact `prism_startup.json` JAR/JiJ counts and title-vs-in-game labels; `ModToy` `Host.pos()` snippet should use `Vec3d` and exact service count; replace placeholder `install.ps1` with real release/build command; optionally swap sunset still to remove top-right tutorial toast. | Planned (Wave 4) |
@@ -29,5 +28,6 @@ Long-running mod builders (`Mekanism`, `Ender IO`, `Refined Storage`, `JEI`, `Bl
 
 | ID | Mod / Area | Summary | Resolution |
 |---|---|---|---|
+| `BLK-002` | `cli`, `tests/e2e` | `package_tier` intra-tier conflicts | Updated to strict Tiers `0..6` with 3-color DFS for acyclic intra-Tier-5 mod deps across Proposal A layout. `marrow check .` passes `61 packages, 169 edges, 0 cycles, 0 upward deps`. |
 | `BLK-007` | `marrow/host`, `marrow/runtime`, `marrow/e2e` | `26.1.2` screenshot captured during Mojang splash without visible `B` drawer | Added `HOST_READY` (`overlay == null && screen != null` × 5 frames) + `splash_done`, moved `HOOK_HUD_2D` post-`blitToScreen` before `flipFrame`, flushed UI onto FBO `0`, served `/screenshot` right after `ui.flush_gpu`. |
 | `BLK-008` | `marrow/e2e`, `marrow/host` | `1.21.1` vanilla LWJGL 3.3.3 `GLFW.glfwGetTime` NPE under Java 25 | Switched `1.21.1` launcher to official LWJGL `3.4.1` (pre-`JNI_VERSION_24` `ThreadLocalUtil` fix), hooked `fgo.c` before `fam.f`, fixed `mStop` to `q()`. Both `26.1.2` and `1.21.1` pass snapshot diffs and exit `0`. |

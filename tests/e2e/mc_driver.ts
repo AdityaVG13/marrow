@@ -132,9 +132,9 @@ export function findMarrowDll(explicit?: string | null): string | null {
   const candidates = [
     explicit ?? "",
     join(REPO_ROOT, "dist", name),
-    join(REPO_ROOT, "marrow", "dist", name),
-    join(REPO_ROOT, "marrow", "runtime", "build", name),
-    join(REPO_ROOT, "marrow", "host", "build", name),
+    join(REPO_ROOT, "packages", "runtime", "build", name),
+    join(REPO_ROOT, "packages", "runtime", name),
+    join(REPO_ROOT, "host", "build", name),
     join(REPO_ROOT, "build", name),
   ].filter(Boolean);
   for (const c of candidates) {
@@ -144,7 +144,7 @@ export function findMarrowDll(explicit?: string | null): string | null {
 }
 
 function defaultAgentJar(): string {
-  return join(REPO_ROOT, "marrow", "host", "build", "marrow-agent.jar");
+  return join(REPO_ROOT, "host", "build", "marrow-agent.jar");
 }
 
 interface PrismRule {
@@ -721,7 +721,7 @@ async function runSingleVersion(ver: McVersion, opts: DriverOptions): Promise<Mc
       mae_pct: null,
       diff_path: null,
       elapsed_ms: 0,
-      detail: "marrow.dll not built yet (build marrow/runtime or pass --dll)",
+      detail: "marrow.dll not built yet (build packages/runtime or pass --dll)",
     }];
   }
 

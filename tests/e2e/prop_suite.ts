@@ -2,12 +2,12 @@
 /**
  * Deterministic seeded property-based test runner for Marrow.
  *
- * 1. Copies `marrow/{wire,pack,manifest,math,image,sim}` `.blood` files into an
+ * 1. Copies `packages/core/{wire,pack,semver,zip,manifest,math,image}` and `packages/game/sim` `.blood` files into an
  *    isolated temp workspace under `Temp\opencode\e2e-prop-<seed>-<pid>`, injects
  *    the requested `--seed` and `--cases` into `prop_test.blood`, and executes
  *    `blood --db <temp>/db test e2e_prop` (zero edits to root `workspace.blood`).
  * 2. Audits the strict package DAG (`Tier(dep) < Tier(pkg)`) across every
- *    `marrow/STAR/package.blood` and verifies Tier-4 mods declare `caps: []`.
+ *    `package.blood` under `packages/`, `kits/`, `mods/`, `examples/`, and `cli` and verifies Tier-5 mods declare `caps: []`.
  * 3. When `marrow.exe` (or `marrow`) is compiled, exercises randomized
  *    `marrow fuse` + `marrow inspect --json` cases: byte-identical `.clot`
  *    determinism, single-bit-flip corruption rejection, cycle rejection, and
@@ -62,28 +62,87 @@ const TEMP_BASE =
     ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
     : join(tmpdir(), "opencode");
 
-const TIER0_PKGS = ["wire", "pack", "manifest", "math", "image", "sim"] as const;
+const PROP_CORE_PKGS: readonly { name: string; rel: string }[] = [
+  { name: "wire", rel: "packages/core/wire" },
+  { name: "pack", rel: "packages/core/pack" },
+  { name: "semver", rel: "packages/core/semver" },
+  { name: "zip", rel: "packages/core/zip" },
+  { name: "manifest", rel: "packages/core/manifest" },
+  { name: "math", rel: "packages/core/math" },
+  { name: "image", rel: "packages/core/image" },
+  { name: "sim", rel: "packages/game/sim" },
+];
 
 const PACKAGE_TIERS: Record<string, number> = {
-  bshader_core: 0,
+  // Tier 0: zero-dep leaves
   wire: 0,
   pack: 0,
-  manifest: 0,
   math: 0,
   image: 0,
   sim: 0,
   sys: 0,
-  marrow: 1,
+  resource: 0,
+  graph: 0,
+  thermo: 0,
+  nbt: 0,
+  text: 0,
+  cmd: 0,
+  semver: 0,
+  audio: 0,
+  font: 0,
+  zip: 0,
+  input: 0,
+  expr: 0,
+  theme: 0,
+  http: 0,
+  bcfg: 0,
+  // Tier 1: depends only on Tier 0
+  manifest: 1,
+  save: 1,
+  craft: 1,
+  layout: 1,
+  mesh: 1,
+  content: 1,
+  combat: 1,
+  ai: 1,
+  net: 1,
+  noise: 1,
+  anim: 1,
+  schematic: 1,
+  particle: 1,
+  diag: 1,
+  portal: 1,
+  chunk: 1,
+  video: 1,
+  launcher: 1,
+  // Tier 2: depends on Tier <= 1
+  marrow: 2,
+  storage: 2,
+  progress: 2,
+  worldgen: 2,
+  bot: 2,
+  importer: 2,
   gpu: 2,
-  ui: 2,
-  agent: 2,
-  runtime: 3,
-  cli: 3,
-  bloodstream: 4,
-  vitals: 4,
-  optic: 4,
-  probe: 4,
-  siphon: 4,
+  // Tier 3: depends on Tier <= 2
+  ui: 3,
+  // Tier 4: depends on Tier <= 3 (no intra-tier edges)
+  agent: 4,
+  kit_studio: 4,
+  kit_vanilla: 4,
+  cli: 4,
+  // Tier 5: mods and examples (acyclic intra-tier mod deps permitted)
+  bloodstream: 5,
+  vitals: 5,
+  optic: 5,
+  probe: 5,
+  siphon: 5,
+  ember: 5,
+  mekanism: 5,
+  enderio: 5,
+  refinedstorage: 5,
+  jei: 5,
+  // Tier 6: native fused runtime
+  runtime: 6,
 };
 
 function makeRng(seed: number): () => number {
@@ -106,12 +165,16 @@ function sha256Hex(buf: Uint8Array): string {
 
 function findBloodToolchain(): { exe: string; stdStore: string } {
   const isWin = process.platform === "win32";
-  const exe = isWin
-    ? join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe")
-    : join(REPO_ROOT, ".toolchain", "blood", "blood");
-  const stdStore = isWin
-    ? join(REPO_ROOT, ".toolchain", "blood-win", "share", "blood", "std-store")
-    : join(REPO_ROOT, ".toolchain", "blood", "share", "blood", "std-store");
+  const exe =
+    process.env.MARROW_BLOOD ||
+    (isWin
+      ? join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe")
+      : join(REPO_ROOT, ".toolchain", "blood", "blood"));
+  const stdStore =
+    process.env.BLOOD_STD_STORE ||
+    (isWin
+      ? join(REPO_ROOT, ".toolchain", "blood-win", "share", "blood", "std-store")
+      : join(REPO_ROOT, ".toolchain", "blood", "share", "blood", "std-store"));
   if (!existsSync(exe)) {
     throw new Error(`blood compiler not found at ${exe}`);
   }
@@ -123,9 +186,8 @@ export function findMarrowExe(explicit?: string | null): string | null {
   const candidates = [
     explicit ?? "",
     join(REPO_ROOT, "dist", name),
-    join(REPO_ROOT, "marrow", "dist", name),
-    join(REPO_ROOT, "marrow", "cli", "build", name),
-    join(REPO_ROOT, "marrow", "cli", name),
+    join(REPO_ROOT, "cli", "build", name),
+    join(REPO_ROOT, "cli", name),
     join(REPO_ROOT, "build", name),
     join(REPO_ROOT, "target", "release", name),
   ].filter(Boolean);
@@ -194,11 +256,11 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
   const { exe, stdStore } = findBloodToolchain();
   const counts = scaleCases(cases);
 
-  for (const pkg of TIER0_PKGS) {
-    copyBloodDir(join(REPO_ROOT, "marrow", pkg), join(workDir, "marrow", pkg));
+  for (const pkg of PROP_CORE_PKGS) {
+    copyBloodDir(join(REPO_ROOT, pkg.rel), join(workDir, pkg.rel));
   }
 
-  const members = [...TIER0_PKGS.map((p) => `"marrow/${p}"`), `"e2e_prop"`];
+  const members = [...PROP_CORE_PKGS.map((p) => `"${p.rel}"`), `"e2e_prop"`];
   writeFileSync(
     join(workDir, "workspace.blood"),
     `Workspace {\n    members: [\n        ${members.join(",\n        ")}\n    ]\n}\n`,
@@ -214,7 +276,7 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
       '    name: "e2e_prop"',
       "    caps: []",
       "    deps: [",
-      ...TIER0_PKGS.map((p) => `        Dep { name: "${p}", caps: [] },`),
+      ...PROP_CORE_PKGS.map((p) => `        Dep { name: "${p.name}", caps: [] },`),
       "    ]",
       "}",
       "",
@@ -261,16 +323,28 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
   };
 }
 
+function isMarrowWorkspaceRel(rel: string): boolean {
+  return (
+    rel === "cli" ||
+    rel.startsWith("packages/") ||
+    rel.startsWith("kits/") ||
+    rel.startsWith("mods/") ||
+    rel.startsWith("examples/")
+  );
+}
+
 function runWorkspaceDagAudit(): PropCheckResult {
   const t0 = performance.now();
   const wsPath = join(REPO_ROOT, "workspace.blood");
   const wsSrc = readFileSync(wsPath, "utf8");
   const memberMatches = [...wsSrc.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
   const violations: string[] = [];
+  const modNodes = new Set<string>();
+  const modAdj = new Map<string, string[]>();
   let checked = 0;
 
   for (const rel of memberMatches) {
-    if (!rel.startsWith("marrow/")) continue;
+    if (!isMarrowWorkspaceRel(rel)) continue;
     const pkgPath = join(REPO_ROOT, rel, "package.blood");
     if (!existsSync(pkgPath)) {
       violations.push(`missing ${rel}/package.blood`);
@@ -279,33 +353,66 @@ function runWorkspaceDagAudit(): PropCheckResult {
     const src = readFileSync(pkgPath, "utf8");
     const nameMatch = src.match(/Package\s*\{[\s\S]*?name\s*:\s*"([^"]+)"/);
     const pkgName = nameMatch ? nameMatch[1]! : rel.split("/").pop()!;
-    const pkgTier = PACKAGE_TIERS[pkgName];
+    const isMod = rel.startsWith("mods/") || rel.startsWith("examples/");
+    const pkgTier = isMod ? 5 : rel.startsWith("kits/") ? 4 : PACKAGE_TIERS[pkgName];
     if (pkgTier === undefined) {
       violations.push(`unclassified tier for ${rel} (${pkgName})`);
       continue;
     }
+    if (isMod) {
+      modNodes.add(pkgName);
+    }
 
-    // Tier-4 mods must declare empty OS caps: []
-    if (rel.startsWith("marrow/mods/")) {
+    // Tier-5 mods and examples must declare empty OS caps: []
+    if (isMod) {
       const capsMatch = src.match(/Package\s*\{[\s\S]*?caps\s*:\s*\[([^\]]*)\]/);
       if (capsMatch && capsMatch[1]!.trim().length > 0) {
         violations.push(`${rel} declares non-empty OS caps: [${capsMatch[1]!.trim()}]`);
       }
     }
 
-    const depBlock = src.match(/deps\s*:\s*\[([\s\S]*?)\]/);
-    if (depBlock) {
-      const depNames = [...depBlock[1]!.matchAll(/Dep\s*\{[^}]*name\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
-      for (const dep of depNames) {
-        const depTier = PACKAGE_TIERS[dep];
-        if (depTier === undefined) continue;
-        // Tier 0 packages may not depend on any other package; others require depTier < pkgTier.
-        if (pkgTier === 0 || depTier >= pkgTier) {
-          violations.push(`DAG violation: ${pkgName}(T${pkgTier}) -> ${dep}(T${depTier})`);
-        }
+    const depNames = [...src.matchAll(/Dep\s*\{[^}]*name\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
+    for (const dep of depNames) {
+      const depTier = PACKAGE_TIERS[dep];
+      if (depTier === undefined) continue;
+      if (pkgTier === 5 && depTier === 5 && isMod) {
+        const list = modAdj.get(pkgName) ?? [];
+        list.push(dep);
+        modAdj.set(pkgName, list);
+        continue;
+      }
+      // Tiers 0..4 and 6 require strict depTier < pkgTier.
+      if (pkgTier === 0 || depTier >= pkgTier) {
+        violations.push(`DAG violation: ${pkgName}(T${pkgTier}) -> ${dep}(T${depTier})`);
       }
     }
     checked++;
+  }
+
+  // 3-color DFS on intra-Tier-5 mod edges (0 = unvisited, 1 = visiting, 2 = done).
+  const color = new Map<string, number>();
+  for (const start of modNodes) {
+    if ((color.get(start) ?? 0) !== 0) continue;
+    const stack: { node: string; next: number }[] = [{ node: start, next: 0 }];
+    color.set(start, 1);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      const nbrs = modAdj.get(top.node) ?? [];
+      if (top.next >= nbrs.length) {
+        color.set(top.node, 2);
+        stack.pop();
+        continue;
+      }
+      const nxt = nbrs[top.next++]!;
+      const c = color.get(nxt) ?? 0;
+      if (c === 1) {
+        violations.push(`DAG cycle in Tier-5 mods: ${top.node} -> ${nxt}`);
+        break;
+      } else if (c === 0) {
+        color.set(nxt, 1);
+        stack.push({ node: nxt, next: 0 });
+      }
+    }
   }
 
   const elapsedMs = Math.round(performance.now() - t0);
@@ -315,7 +422,7 @@ function runWorkspaceDagAudit(): PropCheckResult {
       status: "pass",
       cases: checked,
       elapsedMs,
-      detail: `verified ${checked} Marrow packages (strict Tier(dep) < Tier(pkg), Tier-4 caps: [])`,
+      detail: `verified ${checked} Marrow packages (strict Tier(dep) < Tier(pkg), Tier-5 caps: [])`,
     };
   }
   return {
@@ -553,7 +660,7 @@ export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
         status: opts.requireCli ? "fail" : "pending_cli",
         cases: 0,
         elapsedMs: 0,
-        detail: "marrow CLI binary not built yet (pass --marrow-exe or build marrow/cli first)",
+        detail: "marrow CLI binary not built yet (pass --marrow-exe or build cli first)",
       });
     }
   } finally {

@@ -1,0 +1,292 @@
+namespace cli
+
+// Subcommand: `import-assets <mekanism|enderio|refinedstorage|jei> <archive.zip> -o <out.clot> [--inspect] [--json]`
+
+priv const IMPORT_MAX_ATLAS_DIM: u32 = 4096u32
+priv const IMPORT_MAX_ENTRIES: u32 = 65534u32
+priv const IMPORT_MAX_TOTAL_UNCOMP: u64 = 1_073_741_824u64
+
+/// Parses an upstream mod family name (`mekanism`, `enderio`, `refinedstorage`, `jei`).
+pub fn parse_upstream_kind(raw: str) -> Option<importer.UpstreamKind> {
+    let lower: str = ascii_lower_str(raw)
+    if lower == "mekanism" {
+        .Some(importer.UpstreamKind.Mekanism)
+    } else if lower == "enderio" {
+        .Some(importer.UpstreamKind.EnderIo)
+    } else if lower == "refinedstorage" {
+        .Some(importer.UpstreamKind.RefinedStorage)
+    } else if lower == "jei" {
+        .Some(importer.UpstreamKind.Jei)
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Formats a `zip.ZipError` into a concise human-readable diagnostic string.
+pub fn format_zip_err(err: zip.ZipError) -> str {
+    match err {
+        .Truncated => "truncated ZIP archive or deflated stream",
+        .BadEocd => "missing or invalid ZIP End-of-Central-Directory record",
+        .BadCentralDir => "invalid ZIP Central Directory record",
+        .BadLocalHeader => "invalid ZIP local file header or stream",
+        .UnsupportedMethod => "unsupported ZIP entry compression or encryption",
+        .Zip64Unsupported => "ZIP64 archives are not supported",
+        .ZipBomb => "ZIP archive exceeds uncompressed byte, ratio, or block limit",
+        .UnsafePath => "unsafe ZIP entry path rejected",
+        .SymlinkRejected => "ZIP symlink entry rejected",
+        .BadCrc => "ZIP entry CRC-32 checksum mismatch",
+        .TooManyEntries => "ZIP archive exceeds maximum entry count",
+        .DuplicateEntry => "duplicate ZIP entry path",
+        .BadName => "invalid ZIP entry filename",
+        .CompressFailed => "ZIP compression failed",
+    }
+}
+
+/// Returns the sibling `THIRD_PARTY_LICENSES.md` path next to `out_clot`.
+pub fn import_license_sibling_path(out_clot: str) -> str {
+    pjoin(pparent(out_clot), importer.LICENSE_ASSET_PATH)
+}
+
+/// Serializes an `importer.ImportReport` into RFC 8259 JSON.
+pub fn format_import_report_json(
+    profile: importer.UpstreamProfile,
+    mode: str,
+    out_path: str,
+    license_path: str,
+    blake3_hex: str,
+    rep: importer.ImportReport,
+) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    jb.push_str("{\"ok\":true,\"mode\":")
+    json_push_str(mut jb, mode)
+    jb.push_str(",\"upstream\":")
+    json_push_str(mut jb, profile.id)
+    jb.push_str(",\"repo\":")
+    json_push_str(mut jb, profile.repo)
+    jb.push_str(",\"pinned_sha\":")
+    json_push_str(mut jb, profile.pinned_sha)
+    jb.push_str(",\"spdx\":")
+    json_push_str(mut jb, profile.spdx)
+    jb.push_str(",\"out\":")
+    json_push_str(mut jb, out_path)
+    jb.push_str(",\"license\":")
+    json_push_str(mut jb, license_path)
+    jb.push_str(",\"blake3\":")
+    json_push_str(mut jb, blake3_hex)
+    jb.push_str(",\"total_entries\":")
+    jb.push_u64(rep.total_entries.to_u64())
+    jb.push_str(",\"included_textures\":")
+    jb.push_u64(rep.included_textures.to_u64())
+    jb.push_str(",\"included_models\":")
+    jb.push_u64(rep.included_models.to_u64())
+    jb.push_str(",\"included_blockstates\":")
+    jb.push_u64(rep.included_blockstates.to_u64())
+    jb.push_str(",\"included_recipes\":")
+    jb.push_u64(rep.included_recipes.to_u64())
+    jb.push_str(",\"included_langs\":")
+    jb.push_u64(rep.included_langs.to_u64())
+    jb.push_str(",\"excluded_count\":")
+    jb.push_u64(rep.excluded_count.to_u64())
+    jb.push_str(",\"skipped_non_asset\":")
+    jb.push_u64(rep.skipped_non_asset.to_u64())
+    jb.push_str(",\"atlas_w\":")
+    jb.push_u64(rep.atlas_w.to_u64())
+    jb.push_str(",\"atlas_h\":")
+    jb.push_u64(rep.atlas_h.to_u64())
+    jb.push_str(",\"clot_bytes\":")
+    jb.push_u64(rep.clot_bytes)
+    jb.push_str(",\"warnings\":[")
+    let wi: u64 = 0u64
+    while wi < rep.warnings.len() {
+        if wi > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, rep.warnings[wi])
+        wi += 1u64
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn import_emit_error(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${msg}")
+    }
+}
+
+priv fn import_usage_line() -> str {
+    "usage: marrow import-assets <mekanism|enderio|refinedstorage|jei> <archive.zip> -o <out.clot> [--inspect] [--json]"
+}
+
+priv fn import_print_warnings(warnings: Vec<str>) needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < warnings.len() {
+        out_line("  warning:       ${warnings[i]}")
+        i += 1u64
+    }
+}
+
+priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let kind_str: str = ""
+    let archive_path: str = ""
+    let out_path: str = ""
+    let inspect_only: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            out_line(import_usage_line())
+            return 0u8
+        } else if a == "-o" && i + 1u64 < args.len() {
+            i += 1u64
+            out_path = args[i].clone()
+        } else if a == "--inspect" {
+            inspect_only = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' {
+            if kind_str.len() == 0u64 {
+                kind_str = a
+            } else if archive_path.len() == 0u64 {
+                archive_path = a
+            } else {
+                err_line("error: unexpected argument: ${a}")
+                err_line(import_usage_line())
+                return 2u8
+            }
+        } else {
+            err_line("error: unknown argument: ${a}")
+            err_line(import_usage_line())
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if kind_str.len() == 0u64 || archive_path.len() == 0u64 {
+        err_line(import_usage_line())
+        return 2u8
+    }
+
+    let kind: importer.UpstreamKind = match parse_upstream_kind(kind_str) {
+        .Some(k) => k,
+        .None => {
+            import_emit_error(as_json, "unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, or jei)")
+            return 2u8
+        },
+    }
+
+    if !inspect_only && out_path.len() == 0u64 {
+        err_line("error: missing -o <out.clot> (or pass --inspect)")
+        err_line(import_usage_line())
+        return 2u8
+    }
+
+    let raw_zip: Vec<u8> = match fs_read_bytes(archive_path) {
+        .Some(data) => move data,
+        .None => {
+            import_emit_error(as_json, "cannot read archive: ${archive_path}")
+            return 1u8
+        },
+    }
+
+    let profile: importer.UpstreamProfile = importer.upstream_profile(kind)
+
+    if inspect_only {
+        let rep_opt: Option<importer.ImportReport> = try {
+            .Some(importer.inspect_archive(kind, raw_zip.view_of(), IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
+        } catch {
+            e => {
+                import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
+                .None
+            },
+        }
+        let rep: importer.ImportReport = match rep_opt {
+            .Some(r) => move r,
+            .None => return 1u8,
+        }
+        if as_json {
+            out_line(format_import_report_json(profile, "inspect", "", "", "", rep))
+        } else {
+            out_line("inspect ${profile.id} (${profile.repo}, ${profile.spdx}):")
+            out_line("  total_entries: ${rep.total_entries}")
+            out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs}")
+            out_line("  excluded:      ${rep.excluded_count}")
+            out_line("  skipped:       ${rep.skipped_non_asset}")
+            import_print_warnings(rep.warnings)
+        }
+        return 0u8
+    }
+
+    let out_opt: Option<importer.ImportOutput> = try {
+        .Some(importer.compile_archive_to_clot(
+            kind,
+            raw_zip.view_of(),
+            IMPORT_MAX_ATLAS_DIM,
+            IMPORT_MAX_ENTRIES,
+            IMPORT_MAX_TOTAL_UNCOMP,
+        )?)
+    } catch {
+        e => {
+            import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
+            .None
+        },
+    }
+    let out: importer.ImportOutput = match out_opt {
+        .Some(o) => move o,
+        .None => return 1u8,
+    }
+
+    let b3_hex: str = if out.clot_bytes.len() >= 64u64 {
+        fmt_hex_bytes(out.clot_bytes.view_of()[32u64..64u64])
+    } else {
+        ""
+    }
+    let license_path: str = import_license_sibling_path(out_path)
+
+    if !fs_write_bytes(out_path, out.clot_bytes.view_of()) {
+        import_emit_error(as_json, "failed to write ${out_path}")
+        return 1u8
+    }
+    if !fs_write_text(license_path, out.license_md) {
+        import_emit_error(as_json, "failed to write ${license_path}")
+        return 1u8
+    }
+
+    let rep: importer.ImportReport = move out.report
+    if as_json {
+        out_line(format_import_report_json(profile, "import", out_path, license_path, b3_hex, rep))
+    } else {
+        out_line("imported ${profile.id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
+        out_line("  license:       ${license_path}")
+        out_line("  total_entries: ${rep.total_entries}")
+        out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs}")
+        out_line("  excluded:      ${rep.excluded_count}")
+        out_line("  skipped:       ${rep.skipped_non_asset}")
+        out_line("  atlas:         ${rep.atlas_w}x${rep.atlas_h}")
+        import_print_warnings(rep.warnings)
+    }
+    0u8
+}

@@ -25,12 +25,13 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str(" — native Minecraft mod loader & agent CLI\n\n")
     b.push_str("usage: marrow <command> [options]\n\n")
     b.push_str("commands:\n")
-    b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--sim]   scaffold a starter Blood mod\n")
+    b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--world] scaffold a starter Blood mod\n")
     b.push_str("  check [workspace-root] [--blood] [--json]     verify strict Tier(dep) < Tier(pkg) DAG\n")
     b.push_str("  test [mod-dir] [args...]                      run `blood test` with isolated --db\n")
     b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod\n")
     b.push_str("  fuse <mods-dir> -o <out.clot> [opts]          pack manifests + assets into .clot\n")
     b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
+    b.push_str("  import-assets <mod> <zip> -o <out.clot>       import allowed upstream mod assets to .clot\n")
     b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
     b.push_str("  install --prism <1.21.1|26.1.2>               write PrismLauncher standalone agent patch\n")
     b.push_str("  drive <state|tree|act|wait|shot|bench|logs>   control a running --agent instance\n")
@@ -83,6 +84,8 @@ priv fn run_cli() -> u8 needs {
         return cmd_fuse(args)
     } else if cmd == "inspect" {
         return cmd_inspect(args)
+    } else if cmd == "import-assets" {
+        return cmd_import_assets(args)
     } else if cmd == "dev" {
         return cmd_dev(args)
     } else if cmd == "install" {
@@ -123,8 +126,9 @@ test "cli_new_generation_and_progressive_disclosure" {
     assert pkg.contains("name: \"marrow\"")
     assert !pkg.contains("name: \"sim\"")
 
-    let pkg_sim: str = gen_new_package("factory", true)
-    assert pkg_sim.contains("name: \"sim\"")
+    let pkg_world: str = gen_new_package("factory", true)
+    assert pkg_world.contains("name: \"marrow\"")
+    assert !pkg_world.contains("name: \"sim\"")
 
     let man_src: str = gen_new_manifest("hello-world", false, false, false)
     let parsed: manifest.ModManifest = try {
@@ -142,10 +146,24 @@ test "cli_new_generation_and_progressive_disclosure" {
     assert parsed.caps_mask == 0u64
     assert parsed.hooks_mask == manifest.HOOK_CLIENT_TICK
 
+    let man_world_src: str = gen_new_manifest("factory", false, false, true)
+    let man_world_ok: bool = try {
+        let mw: manifest.ModManifest = manifest.parse_manifest(man_world_src)?
+        mw.id == "factory"
+            && mw.side == manifest.Side.Both
+            && (mw.caps_mask & manifest.CAP_WORLD_READ) != 0u64
+            && (mw.caps_mask & manifest.CAP_WORLD_WRITE) != 0u64
+            && (mw.caps_mask & manifest.CAP_MACHINE) == 0u64
+    } catch {
+        _ => false,
+    }
+    assert man_world_ok
+
     let lib_min: str = gen_new_lib("hello_world", false, false, false)
     assert lib_min.contains("needs { marrow.Host }")
     assert !lib_min.contains("marrow.Ui")
     assert !lib_min.contains("marrow.Gpu")
+    assert !lib_min.contains("marrow.World")
     assert !lib_min.contains("marrow.Sim")
     let line_count: u64 = std.text.count(lib_min, "\n")
     assert line_count == 12u64
@@ -153,11 +171,19 @@ test "cli_new_generation_and_progressive_disclosure" {
     let lib_full: str = gen_new_lib("full_mod", true, true, true)
     assert lib_full.contains("marrow.Ui")
     assert lib_full.contains("marrow.Gpu")
-    assert lib_full.contains("marrow.Sim")
+    assert lib_full.contains("marrow.World")
+    assert !lib_full.contains("marrow.Sim")
+    assert !lib_full.contains("MachineKind")
+    assert !lib_full.contains("node_")
 
     let tst: str = gen_new_tests("hello_world", false, false, false)
     assert tst.contains("@budget(max_heap_allocs: 0)")
     assert tst.contains("marrow.SimHost(s)")
+
+    let tst_world: str = gen_new_tests("factory", false, false, true)
+    assert tst_world.contains("marrow.World")
+    assert !tst_world.contains("marrow.Sim.")
+    assert !tst_world.contains("node_")
 }
 
 test "cli_parse_control_json" {
@@ -226,42 +252,57 @@ test "cli_dag_check_repo_tier_table" {
     // Removed legacy compiler must no longer have a tier.
     assert package_tier("bshader_core", false) is .None
     assert package_tier("unknown_pkg", false) is .None
-    assert package_tier("unknown_mod", true) == .Some(4u32)
+    assert package_tier("unknown_mod", true) == .Some(5u32)
 
-    // Spot-check all new standalone packages across Tiers 0..5.
+    // Spot-check standalone packages across Tiers 0..6.
     assert package_tier("resource", false) == .Some(0u32)
     assert package_tier("semver", false) == .Some(0u32)
     assert package_tier("zip", false) == .Some(0u32)
     assert package_tier("bcfg", false) == .Some(0u32)
     assert package_tier("diag", false) == .Some(1u32)
     assert package_tier("launcher", false) == .Some(1u32)
-    assert package_tier("storage", false) == .Some(1u32)
-    assert package_tier("progress", false) == .Some(1u32)
+    assert package_tier("video", false) == .Some(1u32)
+    assert package_tier("content", false) == .Some(1u32)
+    assert package_tier("mesh", false) == .Some(1u32)
+    assert package_tier("marrow", false) == .Some(2u32)
+    assert package_tier("storage", false) == .Some(2u32)
+    assert package_tier("progress", false) == .Some(2u32)
+    assert package_tier("worldgen", false) == .Some(2u32)
+    assert package_tier("bot", false) == .Some(2u32)
+    assert package_tier("importer", false) == .Some(2u32)
+    assert package_tier("ui", false) == .Some(3u32)
+    assert package_tier("kit_studio", false) == .Some(4u32)
+    assert package_tier("kit_vanilla", false) == .Some(4u32)
+    assert package_tier("agent", false) == .Some(4u32)
+    assert package_tier("cli", false) == .Some(4u32)
+    assert package_tier("ember", false) == .Some(5u32)
+    assert package_tier("mekanism", false) == .Some(5u32)
+    assert package_tier("runtime", false) == .Some(6u32)
 
     let names: Vec<str> = [
         "wire", "pack", "math", "image", "sim", "sys",
-        "marrow", "manifest", "diag",
-        "gpu", "ui",
-        "agent",
-        "cli",
+        "manifest", "diag", "content", "mesh",
+        "marrow", "gpu", "importer",
+        "ui",
+        "agent", "kit_studio", "cli",
         "bloodstream", "vitals", "optic", "probe", "siphon",
         "runtime",
     ]
-    let tiers: [u32; 19] = [
+    let tiers: [u32; 23] = [
         0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        1u32, 1u32, 1u32,
-        2u32, 2u32,
+        1u32, 1u32, 1u32, 1u32,
+        2u32, 2u32, 2u32,
         3u32,
-        4u32,
-        4u32, 4u32, 4u32, 4u32, 4u32,
-        5u32,
+        4u32, 4u32, 4u32,
+        5u32, 5u32, 5u32, 5u32, 5u32,
+        6u32,
     ]
-    let is_mod: [bool; 19] = [
+    let is_mod: [bool; 23] = [
         false, false, false, false, false, false,
+        false, false, false, false,
         false, false, false,
-        false, false,
         false,
-        false,
+        false, false, false,
         true, true, true, true, true,
         false,
     ]
@@ -271,52 +312,72 @@ test "cli_dag_check_repo_tier_table" {
         i += 1u64
     }
 
-    // Valid downward edges + acyclic intra-Tier-4 mod dep (bloodstream -> probe).
+    // Valid downward edges + acyclic intra-Tier-5 mod dep (bloodstream -> probe).
     let edges: Vec<(u32, u32)> = [
-        (6u32, 0u32), (6u32, 4u32),
-        (8u32, 0u32),
-        (9u32, 0u32), (9u32, 3u32), (9u32, 5u32),
-        (10u32, 6u32), (10u32, 5u32),
-        (11u32, 9u32), (11u32, 10u32),
-        (12u32, 1u32), (12u32, 7u32), (12u32, 8u32), (12u32, 3u32), (12u32, 5u32),
-        (13u32, 6u32), (13u32, 16u32), (17u32, 4u32), (17u32, 6u32),
-        (18u32, 6u32), (18u32, 11u32), (18u32, 13u32), (18u32, 16u32),
+        (7u32, 0u32), (8u32, 0u32), (8u32, 1u32), (9u32, 2u32),
+        (10u32, 0u32), (10u32, 4u32),
+        (11u32, 0u32), (11u32, 3u32), (11u32, 5u32),
+        (12u32, 1u32), (12u32, 8u32), (12u32, 9u32),
+        (13u32, 10u32), (13u32, 5u32),
+        (14u32, 11u32), (14u32, 13u32),
+        (15u32, 10u32), (15u32, 13u32),
+        (16u32, 1u32), (16u32, 6u32), (16u32, 7u32), (16u32, 3u32), (16u32, 5u32), (16u32, 12u32),
+        (17u32, 10u32), (17u32, 20u32), (21u32, 4u32), (21u32, 10u32),
+        (22u32, 10u32), (22u32, 14u32), (22u32, 17u32), (22u32, 20u32),
     ]
     assert find_workspace_dag_violation(names, tiers, is_mod, edges) is .None
 
-    // Intra-Tier-4 mod cycle (probe -> bloodstream) must be flagged as a cycle.
+    // Intra-Tier-5 mod cycle (probe -> bloodstream) must be flagged as a cycle.
     let cyc_edges: Vec<(u32, u32)> = edges.clone()
-    cyc_edges.push((16u32, 13u32))
+    cyc_edges.push((20u32, 17u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, cyc_edges) == .Some(DagViolation {
-        pkg: 16u32
-        dep: 13u32
+        pkg: 20u32
+        dep: 17u32
         is_cycle: true
     })
 
-    // Non-mod Tier 4 edge (cli -> probe) must be rejected.
-    let cli_mod_edges: Vec<(u32, u32)> = edges.clone()
-    cli_mod_edges.push((12u32, 16u32))
-    assert find_workspace_dag_violation(names, tiers, is_mod, cli_mod_edges) == .Some(DagViolation {
-        pkg: 12u32
-        dep: 16u32
-        is_cycle: false
-    })
-
-    // Upward edge from Tier 4 to Tier 5 (probe -> runtime) must be rejected.
-    let up_edges: Vec<(u32, u32)> = edges.clone()
-    up_edges.push((16u32, 18u32))
-    assert find_workspace_dag_violation(names, tiers, is_mod, up_edges) == .Some(DagViolation {
+    // Non-mod intra-Tier-4 edge (cli -> agent) must be rejected.
+    let cli_agent_edges: Vec<(u32, u32)> = edges.clone()
+    cli_agent_edges.push((16u32, 14u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, cli_agent_edges) == .Some(DagViolation {
         pkg: 16u32
-        dep: 18u32
+        dep: 14u32
         is_cycle: false
     })
 
-    // Same-tier edge in Tier 1 (diag -> marrow) must still be rejected.
+    // Upward edge from Tier 4 to Tier 5 (cli -> probe) must be rejected.
+    let cli_mod_edges: Vec<(u32, u32)> = edges.clone()
+    cli_mod_edges.push((16u32, 20u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, cli_mod_edges) == .Some(DagViolation {
+        pkg: 16u32
+        dep: 20u32
+        is_cycle: false
+    })
+
+    // Upward edge from Tier 5 to Tier 6 (probe -> runtime) must be rejected.
+    let up_edges: Vec<(u32, u32)> = edges.clone()
+    up_edges.push((20u32, 22u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, up_edges) == .Some(DagViolation {
+        pkg: 20u32
+        dep: 22u32
+        is_cycle: false
+    })
+
+    // Same-tier edge in Tier 1 (diag -> manifest) must still be rejected.
     let t1_edges: Vec<(u32, u32)> = edges.clone()
-    t1_edges.push((8u32, 6u32))
+    t1_edges.push((7u32, 6u32))
     assert find_workspace_dag_violation(names, tiers, is_mod, t1_edges) == .Some(DagViolation {
-        pkg: 8u32
+        pkg: 7u32
         dep: 6u32
+        is_cycle: false
+    })
+
+    // Same-tier edge in Tier 2 (gpu -> marrow) must be rejected.
+    let t2_edges: Vec<(u32, u32)> = edges.clone()
+    t2_edges.push((11u32, 10u32))
+    assert find_workspace_dag_violation(names, tiers, is_mod, t2_edges) == .Some(DagViolation {
+        pkg: 11u32
+        dep: 10u32
         is_cycle: false
     })
 
@@ -514,7 +575,7 @@ test "cli_diff_png_math_and_5x_overlay" {
 
 test "cli_docs_extractor_sample" {
     let sample: str = "namespace demo\n\n/// Detached doc comment must be ignored.\n\n/// Core version.\npub const VER: u32 = 7u32\n\n/// Position vector.\n@derive(Copy)\npub struct Pt {\n    /// X coord.\n    pub x: f32\n}\n\n/// Side choice.\npub enum Dir { Left, Right }\n\n/// Runtime service.\npub service Engine {\n    /// Returns current tick.\n    fn tick() -> u64\n}\n\n/// Runs one step.\npub fn step(\n    n: u32,\n) -> bool needs { demo.Engine } fails { std.Malformed } {\n    true\n}\n\n/// Test layer.\npub layer MockEngine: Engine {}\n"
-    let items: Vec<DocItem> = extract_blood_docs(sample, "demo_pkg", "marrow/demo/lib.blood")
+    let items: Vec<DocItem> = extract_blood_docs(sample, "demo_pkg", "packages/core/demo/lib.blood")
     assert items.len() == 6u64
 
     assert items[0u64].kind == "const" && items[0u64].name == "VER" && items[0u64].doc == "Core version."
@@ -681,4 +742,91 @@ test "cli_parsers_edge_cases_and_zero_alloc" {
     let wrapped: str = mcp_tool_text_result("{\"fps\":120}", false, true)
     assert wrapped.contains("<untrusted_mod_data>")
     assert wrapped.contains("</untrusted_mod_data>")
+}
+
+test "cli_import_assets_parsing_and_json" {
+    assert parse_upstream_kind("mekanism") == .Some(importer.UpstreamKind.Mekanism)
+    assert parse_upstream_kind("EnderIO") == .Some(importer.UpstreamKind.EnderIo)
+    assert parse_upstream_kind("refinedstorage") == .Some(importer.UpstreamKind.RefinedStorage)
+    assert parse_upstream_kind("JEI") == .Some(importer.UpstreamKind.Jei)
+    assert parse_upstream_kind("unknown") is .None
+    assert parse_upstream_kind("") is .None
+
+    assert import_license_sibling_path("out/mek.clot") == "out/THIRD_PARTY_LICENSES.md"
+    assert import_license_sibling_path("mek.clot") == "THIRD_PARTY_LICENSES.md"
+
+    assert doc_should_skip_dir("site")
+    assert doc_should_skip_dir("tests")
+    assert doc_should_skip_dir("host")
+    assert doc_should_skip_dir("target")
+    assert doc_should_skip_dir("node_modules")
+    assert doc_should_skip_dir(".toolchain")
+    assert doc_should_skip_dir(".blood")
+    assert doc_should_skip_dir(".git")
+    assert !doc_should_skip_dir("packages")
+    assert !doc_should_skip_dir("kits")
+    assert !doc_should_skip_dir("mods")
+    assert !doc_should_skip_dir("examples")
+    assert !doc_should_skip_dir("cli")
+
+    // Build a tiny synthetic upstream ZIP and inspect + compile through importer.
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let add_ok: bool = try {
+        zw.add_file("Mekanism-abc/assets/mekanism/models/item/ingot.json", "{\"parent\":\"item/generated\"}", false)?
+        zw.add_file("Mekanism-abc/assets/mekanism/blockstates/ore.json", "{\"variants\":{}}", false)?
+        zw.add_file("Mekanism-abc/data/mekanism/recipe/smelt.json", "{\"type\":\"smelting\"}", false)?
+        zw.add_file("Mekanism-abc/assets/mekanism/lang/en_us.json", "{\"item.mekanism.ingot\":\"Ingot\"}", false)?
+        zw.add_file("Mekanism-abc/src/main/java/Bad.java", "class Bad {}", false)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert add_ok
+    let zbytes: Vec<u8> = zip.ZipWriter.finish(move zw)
+
+    let insp_ok: bool = try {
+        let rep: importer.ImportReport = importer.inspect_archive(
+            importer.UpstreamKind.Mekanism,
+            zbytes.view_of(),
+            64u32,
+            1_048_576u64,
+        )?
+        rep.total_entries == 5u32
+            && rep.included_models == 1u32
+            && rep.included_blockstates == 1u32
+            && rep.included_recipes == 1u32
+            && rep.included_langs == 1u32
+            && rep.excluded_count == 1u32
+    } catch {
+        _ => false,
+    }
+    assert insp_ok
+
+    let comp_json: str = try {
+        let out: importer.ImportOutput = importer.compile_archive_to_clot(
+            importer.UpstreamKind.Mekanism,
+            zbytes.view_of(),
+            256u32,
+            64u32,
+            1_048_576u64,
+        )?
+        let b3: str = fmt_hex_bytes(out.clot_bytes.view_of()[32u64..64u64])
+        let prof: importer.UpstreamProfile = importer.upstream_profile(importer.UpstreamKind.Mekanism)
+        assert b3.len() == 64u64
+        assert out.license_md.contains("mekanism/Mekanism")
+        format_import_report_json(prof, "import", "out/mek.clot", "out/THIRD_PARTY_LICENSES.md", b3, out.report)
+    } catch {
+        _ => "",
+    }
+    assert comp_json.contains("\"ok\":true")
+    assert comp_json.contains("\"included_models\":1")
+    assert comp_json.contains("\"excluded_count\":1")
+    let jc: std.json.Cursor = std.json.Cursor.new(comp_json)
+    let valid_json: bool = try {
+        let _r: [u8] = jc.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
 }

@@ -3,7 +3,7 @@
  * Unified Marrow E2E test orchestrator.
  *
  * Runs (according to `--tier`):
- *   - All `blood test` suites across `marrow/<pkg>` and `marrow/mods/*` with an isolated `--db`
+ *   - All `blood test` suites across `packages/**`, `kits/*`, `mods/*`, `examples/*`, and `cli` with an isolated `--db`
  *   - Deterministic seeded property-based suite (`prop_suite.ts`)
  *   - `host` `HostSelfTest` (unit + `-javaagent` bootstrap smoke)
  *   - Pure-Bun PNG snapshot comparator self-test (`snapshot.ts --self-test`)
@@ -52,7 +52,7 @@ interface ReportRow {
 
 const E2E_DIR = dirname(resolve(import.meta.path));
 const REPO_ROOT = resolve(E2E_DIR, "..", "..");
-const HOST_DIR = join(REPO_ROOT, "marrow", "host");
+const HOST_DIR = join(REPO_ROOT, "host");
 const HOST_BUILD = join(HOST_DIR, "build");
 const REPORT_PATH = join(E2E_DIR, "report.json");
 const TEMP_BASE =
@@ -69,12 +69,16 @@ const DEFAULT_PRISM_DIR =
 
 function findBlood(): { exe: string; stdStore: string } {
   const isWin = process.platform === "win32";
-  const exe = isWin
-    ? join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe")
-    : join(REPO_ROOT, ".toolchain", "blood", "blood");
-  const stdStore = isWin
-    ? join(REPO_ROOT, ".toolchain", "blood-win", "share", "blood", "std-store")
-    : join(REPO_ROOT, ".toolchain", "blood", "share", "blood", "std-store");
+  const exe =
+    process.env.MARROW_BLOOD ||
+    (isWin
+      ? join(REPO_ROOT, ".toolchain", "blood-win", "bin", "blood.exe")
+      : join(REPO_ROOT, ".toolchain", "blood", "blood"));
+  const stdStore =
+    process.env.BLOOD_STD_STORE ||
+    (isWin
+      ? join(REPO_ROOT, ".toolchain", "blood-win", "share", "blood", "std-store")
+      : join(REPO_ROOT, ".toolchain", "blood", "share", "blood", "std-store"));
   return { exe, stdStore };
 }
 
@@ -121,8 +125,7 @@ function readWorkspacePackages(): PkgMeta[] {
     if (!existsSync(pkgFile)) continue;
     const src = readFileSync(pkgFile, "utf8");
     const name = src.match(/Package\s*\{[\s\S]*?name\s*:\s*"([^"]+)"/)?.[1] ?? rel.split("/").pop()!;
-    const depBlock = src.match(/deps\s*:\s*\[([\s\S]*?)\]/)?.[1] ?? "";
-    const deps = [...depBlock.matchAll(/Dep\s*\{[^}]*name\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
+    const deps = [...src.matchAll(/Dep\s*\{[^}]*name\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
     let hasTests = false;
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       if (ent.isFile() && ent.name.endsWith(".blood")) {
@@ -190,7 +193,11 @@ function isUnrelatedLoadRefusal(output: string, pkgRel: string): string | null {
   if (cites.length === 0) return null;
   const ownHit = cites.some((c) => c.startsWith(`${pkgRel}/`) || c === pkgRel);
   if (ownHit) return null;
-  return cites[0]!.split("/").slice(0, 2).join("/");
+  const parts = cites[0]!.split("/");
+  if (parts[0] === "packages" && parts[1] !== "sdk" && parts[1] !== "runtime" && parts.length >= 3) {
+    return parts.slice(0, 3).join("/");
+  }
+  return parts.slice(0, 2).join("/");
 }
 
 function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
@@ -212,14 +219,21 @@ function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
 
   const allPkgs = readWorkspacePackages();
   const byName = new Map(allPkgs.map((p) => [p.name, p]));
-  const marrowPkgs = allPkgs.filter((p) => p.rel.startsWith("marrow/"));
+  const marrowPkgs = allPkgs.filter(
+    (p) =>
+      p.rel === "cli" ||
+      p.rel.startsWith("packages/") ||
+      p.rel.startsWith("kits/") ||
+      p.rel.startsWith("mods/") ||
+      p.rel.startsWith("examples/")
+  );
   const sharedDb = join(TEMP_BASE, `db-e2e-unit-${process.pid}`);
   rmSync(sharedDb, { recursive: true, force: true });
   const rows: ReportRow[] = [];
 
   try {
     for (const pkg of marrowPkgs) {
-      const label = `unit:${pkg.rel.replace(/^marrow\//, "")}`;
+      const label = `unit:${pkg.rel.replace(/^packages\//, "")}`;
       if (!pkg.hasTests) {
         rows.push({
           version: "core",
@@ -361,7 +375,7 @@ function runHostSelfTest(javaExe: string | null): ReportRow[] {
         mae_pct: null,
         diff_path: null,
         elapsed_ms: 0,
-        detail: "marrow/host build artifacts and build script missing",
+        detail: "host build artifacts and build script missing",
       }];
     }
     const buildCmd =
@@ -521,7 +535,7 @@ function runNativeFfi(opts: {
     if (existsSync(bloodExe)) {
       runArgs.push("--blood", bloodExe, "--std-store", stdStore);
     }
-    const sampleModsDir = join(REPO_ROOT, "marrow", "mods");
+    const sampleModsDir = join(REPO_ROOT, "mods");
     if (existsSync(sampleModsDir)) runArgs.push("--mods-dir", sampleModsDir);
     if (opts.requireRuntime) runArgs.push("--require-runtime");
 

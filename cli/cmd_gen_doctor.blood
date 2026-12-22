@@ -758,16 +758,17 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     let lib_cands: Vec<str> = [
         pjoin(marrow_sub, lib_name),
         pjoin(game_dir, lib_name),
-        pjoin("marrow/runtime/build", lib_name),
-        pjoin("marrow/runtime", lib_name),
-        pjoin("marrow/host/build", lib_name),
+        pjoin("packages/runtime/build", lib_name),
+        pjoin("packages/runtime", lib_name),
+        pjoin("host/build", lib_name),
         lib_name.clone(),
     ]
     if !is_win() {
         let unix_lib: str = "libmarrow${ext}"
         lib_cands.push(pjoin(marrow_sub, unix_lib))
         lib_cands.push(pjoin(game_dir, unix_lib))
-        lib_cands.push(pjoin("marrow/runtime/build", unix_lib))
+        lib_cands.push(pjoin("packages/runtime/build", unix_lib))
+        lib_cands.push(pjoin("packages/runtime", unix_lib))
         lib_cands.push(unix_lib)
     }
     match find_first_existing(lib_cands) {
@@ -780,7 +781,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
                 name: "native_lib"
                 status: "warn"
                 detail: "${lib_name} not found"
-                fix: "blood build runtime --cdylib --release -o marrow/runtime/build/${lib_name}"
+                fix: "blood build runtime --cdylib --release -o packages/runtime/build/${lib_name}"
             })
         },
     }
@@ -789,7 +790,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
     let jar_cands: Vec<str> = [
         pjoin(marrow_sub, "marrow-agent.jar"),
         pjoin(game_dir, "marrow-agent.jar"),
-        "marrow/host/build/marrow-agent.jar",
+        "host/build/marrow-agent.jar",
         "marrow-agent.jar",
     ]
     match find_first_existing(jar_cands) {
@@ -798,7 +799,7 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs {
             push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "ok", detail: "${found} (${sz} B)", fix: "" })
         },
         .None => {
-            let build_hint: str = if is_win() { "pwsh marrow/host/build.ps1" } else { "sh marrow/host/build.sh" }
+            let build_hint: str = if is_win() { "pwsh host/build.ps1" } else { "sh host/build.sh" }
             push_doctor_check(mut checks, DoctorCheck { name: "agent_jar", status: "warn", detail: "marrow-agent.jar not found", fix: build_hint })
         },
     }
@@ -1008,6 +1009,91 @@ priv fn tree_render_node(
     }
 }
 
+priv fn tree_try_load_dep_from_dir(
+    search_dir: str,
+    dep_id: str,
+) -> Option<manifest.ModManifest> needs { std.sys.Fs } {
+    if !fs_is_dir(search_dir) {
+        return .None
+    }
+    let direct: str = pjoin(pjoin(search_dir, dep_id), "marrow.blood")
+    match fs_read_text(direct) {
+        .Some(src) => {
+            try {
+                let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+                if parsed.id == dep_id {
+                    return .Some(move parsed)
+                }
+            } catch {
+                _ => (),
+            }
+        },
+        .None => (),
+    }
+    let subs: Vec<str> = fs_list_subdirs_sorted(search_dir)
+    let si: u64 = 0u64
+    while si < subs.len() {
+        if subs[si] != dep_id {
+            let mp: str = pjoin(pjoin(search_dir, subs[si]), "marrow.blood")
+            match fs_read_text(mp) {
+                .Some(src) => {
+                    try {
+                        let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+                        if parsed.id == dep_id {
+                            return .Some(move parsed)
+                        }
+                    } catch {
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        si += 1u64
+    }
+    .None
+}
+
+priv fn tree_resolve_sibling_deps(
+    mods_dir: str,
+    mut mods: Vec<manifest.ModManifest>,
+    mut names: Vec<str>,
+) needs { std.sys.Fs } {
+    let sib_root: str = if mods_dir == "." { "." } else { pparent(mods_dir) }
+    let sib_dirs: Vec<str> = [
+        pjoin(sib_root, "examples"),
+        pjoin(sib_root, "kits"),
+    ]
+    let added_any: bool = true
+    while added_any {
+        added_any = false
+        let mi: u64 = 0u64
+        while mi < mods.len() {
+            let di: u64 = 0u64
+            while di < mods[mi].deps.len() {
+                let dep_id: str = mods[mi].deps[di].id.clone()
+                if find_name_idx(names, dep_id) is .None {
+                    let si: u64 = 0u64
+                    while si < sib_dirs.len() {
+                        match tree_try_load_dep_from_dir(sib_dirs[si], dep_id) {
+                            .Some(found) => {
+                                names.push(found.id.clone())
+                                mods.push(move found)
+                                added_any = true
+                                break
+                            },
+                            .None => (),
+                        }
+                        si += 1u64
+                    }
+                }
+                di += 1u64
+            }
+            mi += 1u64
+        }
+    }
+}
+
 priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let mods_dir: str = ""
     let as_json: bool = false
@@ -1026,9 +1112,7 @@ priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
 
     if mods_dir.len() == 0u64 {
-        if fs_is_dir("marrow/mods") {
-            mods_dir = "marrow/mods"
-        } else if fs_is_dir("mods") {
+        if fs_is_dir("mods") {
             mods_dir = "mods"
         } else {
             mods_dir = "."
@@ -1099,6 +1183,8 @@ priv fn cmd_tree(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         return 1u8
     }
+
+    tree_resolve_sibling_deps(mods_dir, mut mods, mut names)
 
     let order: Vec<u32> = try {
         manifest.solve_topo(mods, true)?
