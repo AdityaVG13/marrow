@@ -395,6 +395,7 @@ public final class ChunkIngestBridge {
     /** Initializes {@code region} with a 192-byte {@code wire.DualRingHeader} for {@code dataCapacity}. */
     public static OffHeapRegion initRing(OffHeapRegion region, long dataCapacity) {
         Objects.requireNonNull(region, "region");
+        validateAlignment(region);
         validateCapacity(dataCapacity);
         long required = RING_HEADER_BYTES + dataCapacity;
         if (region.byteSize() < required) {
@@ -403,17 +404,18 @@ public final class ChunkIngestBridge {
             );
         }
         region.fillZero(0L, RING_HEADER_BYTES);
-        region.putLong(RING_OFF_CAP, dataCapacity);
-        region.putLong(RING_OFF_DROPPED, 0L);
+        region.storeLongRelease(RING_OFF_DROPPED, 0L);
         region.storeLongRelease(RING_OFF_TAIL, 0L);
         region.storeLongRelease(RING_OFF_HEAD, 0L);
+        // Publish capacity last with release ordering so peer readers acquire-loading CAP observe zeroed header fields.
+        region.storeLongRelease(RING_OFF_CAP, dataCapacity);
         return region;
     }
 
     /** Resets cursors and overflow drop count while preserving capacity (single-threaded only). */
     public static void resetRing(OffHeapRegion ring) {
         readValidatedCapacity(ring);
-        ring.putLong(RING_OFF_DROPPED, 0L);
+        ring.storeLongRelease(RING_OFF_DROPPED, 0L);
         ring.storeLongRelease(RING_OFF_TAIL, 0L);
         ring.storeLongRelease(RING_OFF_HEAD, 0L);
     }
@@ -435,10 +437,10 @@ public final class ChunkIngestBridge {
         return ring.loadLongAcquire(RING_OFF_TAIL);
     }
 
-    /** Returns the monotonic overflow drop count. */
+    /** Returns the monotonic overflow drop count with acquire ordering. */
     public static long dropped(OffHeapRegion ring) {
         Objects.requireNonNull(ring, "ring");
-        return ring.getLong(RING_OFF_DROPPED);
+        return ring.loadLongAcquire(RING_OFF_DROPPED);
     }
 
     /** Returns currently queued bytes (including any active wrap padding). */
@@ -1579,6 +1581,15 @@ public final class ChunkIngestBridge {
         return tail;
     }
 
+    private static void validateAlignment(OffHeapRegion region) {
+        long addr = region.address();
+        if (addr != 0L && (addr & 7L) != 0L) {
+            throw new IllegalArgumentException(
+                "ChunkIngestRing base address must be 8-byte aligned: 0x" + Long.toHexString(addr)
+            );
+        }
+    }
+
     private static void validateCapacity(long capacity) {
         if (!isValidCapacity(capacity)) {
             throw new IllegalArgumentException(
@@ -1590,10 +1601,11 @@ public final class ChunkIngestBridge {
 
     private static long readValidatedCapacity(OffHeapRegion ring) {
         Objects.requireNonNull(ring, "ring");
+        validateAlignment(ring);
         if (ring.byteSize() < RING_HEADER_BYTES + MIN_RING_CAPACITY) {
             throw new IllegalArgumentException("Region too small for ChunkIngestRing: " + ring.byteSize() + " B");
         }
-        long cap = ring.getLong(RING_OFF_CAP);
+        long cap = ring.loadLongAcquire(RING_OFF_CAP);
         validateCapacity(cap);
         if (ring.byteSize() < RING_HEADER_BYTES + cap) {
             throw new IllegalArgumentException(
@@ -1694,7 +1706,7 @@ public final class ChunkIngestBridge {
     private static void incrementDropped(OffHeapRegion ring) {
         long cur = ring.getLong(RING_OFF_DROPPED);
         if (cur != -1L) {
-            ring.putLong(RING_OFF_DROPPED, cur + 1L);
+            ring.storeLongRelease(RING_OFF_DROPPED, cur + 1L);
         }
     }
 }

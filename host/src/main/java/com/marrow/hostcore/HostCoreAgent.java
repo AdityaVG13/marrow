@@ -508,9 +508,9 @@ public final class HostCoreAgent {
             return lowerer.targetsClass(internalName);
         }
 
-        /** Returns {@code true} if {@code internalName} has owner-scoped patches or global redirects exist. */
+        /** Returns {@code true} if {@code internalName} is not excluded and has owner-scoped patches or global redirects. */
         public boolean mayTransformClass(String internalName) {
-            return lowerer.mayTransformClass(internalName);
+            return !isExcludedClass(internalName) && lowerer.mayTransformClass(internalName);
         }
 
         /** Returns the total number of classes returned as transformed (including cache hits). */
@@ -765,6 +765,11 @@ public final class HostCoreAgent {
 
             NativeBackend backend = NativeBackend.create();
             HostCoreRuntime runtime = new HostCoreRuntime(backend, gameDir, mcVersion, headless, agent, server);
+            boolean installed = false;
+            ClassFileTransformer registeredAdapterTx = null;
+            CoreClassTransformer registeredCoreTx = null;
+            Runnable adapterCleanup = null;
+            try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
             boolean strictAbi = strictProp == null
                 || (!"false".equalsIgnoreCase(strictProp) && !"0".equals(strictProp));
@@ -823,7 +828,6 @@ public final class HostCoreAgent {
 
             ClassFileTransformer adapterTransformer = null;
             Object adapter = null;
-            Runnable adapterCleanup = null;
 
             if (mcVersion == HostAbi.MC_1_21_1) {
                 final MinecraftAdapter21 adapter21 = new MinecraftAdapter21(runtime);
@@ -857,8 +861,10 @@ public final class HostCoreAgent {
                     );
                     adapterTransformer = plan21.toClassFileTransformer(mc21Cache, runtime.diagnostics());
                     inst.addTransformer(adapterTransformer, false);
+                    registeredAdapterTx = adapterTransformer;
                 }
                 inst.addTransformer(transformer, false);
+                registeredCoreTx = transformer;
                 adapter21.install();
                 final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain21 =
                     new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
@@ -925,7 +931,9 @@ public final class HostCoreAgent {
                             + " bridge26=" + useBridge26
                     );
                     inst.addTransformer(adapterTransformer, false);
+                    registeredAdapterTx = adapterTransformer;
                     inst.addTransformer(transformer, false);
+                    registeredCoreTx = transformer;
                 } catch (Throwable t) {
                     adapter26.uninstall();
                     throw t;
@@ -991,8 +999,10 @@ public final class HostCoreAgent {
                     );
                     adapterTransformer = plan17.createTransformer(mc17Cache);
                     inst.addTransformer(adapterTransformer, false);
+                    registeredAdapterTx = adapterTransformer;
                 }
                 inst.addTransformer(transformer, false);
+                registeredCoreTx = transformer;
                 adapter17.install();
                 adapter = adapter17;
                 adapterCleanup = new Runnable() {
@@ -1006,6 +1016,7 @@ public final class HostCoreAgent {
                 };
             } else {
                 inst.addTransformer(transformer, false);
+                registeredCoreTx = transformer;
                 runtime.installIntoBridge();
             }
 
@@ -1064,7 +1075,39 @@ public final class HostCoreAgent {
                 System.err.println("[Marrow] JVM shutdown in progress; skipped registering hook: " + shutdownInProgress);
             }
 
+            installed = true;
             return runtime;
+            } finally {
+                if (!installed) {
+                    clearActiveIfMatching(runtime);
+                    if (inst != null) {
+                        if (registeredAdapterTx != null) {
+                            inst.removeTransformer(registeredAdapterTx);
+                        }
+                        if (registeredCoreTx != null) {
+                            inst.removeTransformer(registeredCoreTx);
+                        }
+                    }
+                    if (adapterCleanup != null) {
+                        try {
+                            adapterCleanup.run();
+                        } catch (Throwable t) {
+                            System.err.println("[Marrow] Adapter cleanup after failed install threw: " + t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        }
+                    }
+                    try {
+                        runtime.shutdown();
+                    } catch (Throwable t) {
+                        System.err.println("[Marrow] Runtime shutdown after failed install threw: " + t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    }
+                }
+            }
         }
 
         private static synchronized void clearActiveIfMatching(HostCoreRuntime target) {

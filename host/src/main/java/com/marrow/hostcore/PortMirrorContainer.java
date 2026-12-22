@@ -440,6 +440,9 @@ public final class PortMirrorContainer {
          * {@code side} has no dedicated port, or {@code null} if neither exists.
          */
         public PortMirrorContainer getOrFallbackPort(int dim, int x, int y, int z, int side) {
+            if (!isValidSide(side)) {
+                return null;
+            }
             PortMirrorContainer exact = getPort(dim, x, y, z, side);
             if (exact != null || side == FACE_NONE) {
                 return exact;

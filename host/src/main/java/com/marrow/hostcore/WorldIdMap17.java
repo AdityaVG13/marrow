@@ -1,6 +1,8 @@
 package com.marrow.hostcore;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -763,7 +765,12 @@ public final class WorldIdMap17 {
             throw new IllegalArgumentException(
                     "invalid MTLV registry_remap: file exceeds " + MAX_FILE_BYTES + " bytes (" + size + ")");
         }
-        return decode(Files.readAllBytes(path));
+        byte[] raw = readBoundedBytes(path, MAX_FILE_BYTES);
+        if (raw == null) {
+            throw new IllegalArgumentException(
+                    "invalid MTLV registry_remap: file exceeds " + MAX_FILE_BYTES + " bytes");
+        }
+        return decode(raw);
     }
 
     /**
@@ -791,10 +798,12 @@ public final class WorldIdMap17 {
                 && Files.exists(abs, LinkOption.NOFOLLOW_LINKS)
                 && Files.isRegularFile(abs, LinkOption.NOFOLLOW_LINKS)) {
             long existingSize = Files.size(abs);
-            if (existingSize > 0L
-                    && (existingSize > MAX_FILE_BYTES || tryDecode(Files.readAllBytes(abs)) == null)) {
-                throw new IOException(
-                        "Refusing to overwrite corrupt registry remap file with empty map: " + abs);
+            if (existingSize > 0L) {
+                byte[] existingRaw = existingSize > MAX_FILE_BYTES ? null : readBoundedBytes(abs, MAX_FILE_BYTES);
+                if (existingRaw == null || tryDecode(existingRaw) == null) {
+                    throw new IOException(
+                            "Refusing to overwrite corrupt registry remap file with empty map: " + abs);
+                }
             }
         }
         Path parent = abs.getParent();
@@ -832,9 +841,32 @@ public final class WorldIdMap17 {
         return true;
     }
 
+    private static byte[] readBoundedBytes(Path path, int maxBytes) throws IOException {
+        try (InputStream in = Files.newInputStream(path)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n == 0) {
+                    continue;
+                }
+                if (n > maxBytes - total) {
+                    return null;
+                }
+                out.write(buf, 0, n);
+                total += n;
+            }
+            return out.toByteArray();
+        }
+    }
+
     private static DecodeOutcome decodeInternal(byte[] raw) {
         if (raw == null || raw.length < TLV_MIN_BYTES) {
             return new DecodeOutcome(null, "truncated frame");
+        }
+        if (raw.length > MAX_FILE_BYTES) {
+            return new DecodeOutcome(null, "file exceeds " + MAX_FILE_BYTES + " bytes");
         }
         if (raw[0] != 0x4D || raw[1] != 0x54 || raw[2] != 0x4C || raw[3] != 0x56) {
             return new DecodeOutcome(null, "bad MTLV magic");

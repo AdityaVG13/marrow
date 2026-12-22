@@ -8,6 +8,7 @@ import com.marrow.hostcore.WorldIdMap17.Diff;
 import com.marrow.hostcore.WorldIdMap17.Kind;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -105,6 +106,7 @@ public final class ProxyHelpersTest {
         testWorldIdMap17TlvValidationAndBindings();
         testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks();
         testItemDef88GoldenAndAll88Bytes();
+        testAuditPortFallbackAndWorldIdMapCap();
         System.out.println("[ProxyHelpersTest] PASS (" + passed + " checks)");
     }
 
@@ -1007,6 +1009,55 @@ public final class ProxyHelpersTest {
         d[i + 1] = (byte) ((v >>> 8) & 0xFF);
         d[i + 2] = (byte) ((v >>> 16) & 0xFF);
         d[i + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static void testAuditPortFallbackAndWorldIdMapCap() throws IOException {
+        Store store = new Store();
+        Slot[] unsidedSlots = new Slot[] { Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0x11L, 1, 64, 0) };
+        PortMirrorContainer unsided = store.setPort(0, 5, 6, 7, PortMirrorContainer.FACE_NONE, 1, unsidedSlots);
+        check(unsided != null, "unsided port registered");
+        check(store.getOrFallbackPort(0, 5, 6, 7, PortMirrorContainer.FACE_NORTH) == unsided,
+                "valid side falls back to FACE_NONE");
+        check(store.getOrFallbackPort(0, 5, 6, 7, PortMirrorContainer.FACE_NONE) == unsided,
+                "FACE_NONE resolves unsided port");
+        int[] badSides = new int[] { -1, PortMirrorContainer.FACE_COUNT, 99, 254, 256 };
+        for (int i = 0; i < badSides.length; i++) {
+            check(store.getOrFallbackPort(0, 5, 6, 7, badSides[i]) == null,
+                    "getOrFallbackPort rejects invalid side " + badSides[i]);
+        }
+
+        Path tmpDir = Files.createTempDirectory("marrow-w17-cap-");
+        try {
+            Path bigFile = tmpDir.resolve(WorldIdMap17.REMAP_FILE_NAME);
+            try (RandomAccessFile raf = new RandomAccessFile(bigFile.toFile(), "rw")) {
+                raf.setLength((long) WorldIdMap17.MAX_FILE_BYTES + 1L);
+            }
+            boolean readRejected = false;
+            try {
+                WorldIdMap17.readFile(bigFile);
+            } catch (IllegalArgumentException e) {
+                readRejected = true;
+            }
+            check(readRejected, "readFile rejects file exceeding 64 MiB");
+
+            boolean writeRejected = false;
+            try {
+                new WorldIdMap17().writeFile(bigFile);
+            } catch (IOException e) {
+                writeRejected = true;
+            }
+            check(writeRejected, "empty writeFile refuses to overwrite oversized file");
+            check(Files.size(bigFile) == (long) WorldIdMap17.MAX_FILE_BYTES + 1L,
+                    "oversized file size preserved");
+            check(tmpDir.toFile().list().length == 1, "no temp file left after refused oversized overwrite");
+        } finally {
+            deleteTree(tmpDir);
+        }
+
+        if (Runtime.getRuntime().maxMemory() >= 256L * 1024L * 1024L) {
+            byte[] oversized = new byte[WorldIdMap17.MAX_FILE_BYTES + 1];
+            check(WorldIdMap17.tryDecode(oversized) == null, "tryDecode rejects buffer exceeding 64 MiB");
+        }
     }
 
     private static void deleteTree(Path root) throws IOException {

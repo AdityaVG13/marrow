@@ -60,6 +60,7 @@ public final class InputDpiSyncTest {
         testOpenAlSourcePoolCapLruNoContextAndShutdown();
         testMinecraftSoundDispatcherSymbolTableBinding();
         testNonFiniteDpiAndSoundQueueHardening();
+        testAuditOpenAlUpdateAndVoiceCleanup();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1230,6 +1231,7 @@ public final class InputDpiSyncTest {
 
     private static final class MockOpenAlBackend implements OpenAlBackend {
         boolean hasContext = true;
+        boolean throwOnSourcef;
         int nextSourceId = 1;
         int nextBufferId = 1;
         int nextError = SoundCommandQueue.AL_NO_ERROR;
@@ -1314,6 +1316,9 @@ public final class InputDpiSyncTest {
         @Override
         public void sourcef(int source, int param, float value) {
             requireCtx();
+            if (throwOnSourcef) {
+                throw new IllegalStateException("injected sourcef failure");
+            }
             floatParams.get(Integer.valueOf(source)).put(Integer.valueOf(param), Float.valueOf(value));
         }
 
@@ -1394,10 +1399,13 @@ public final class InputDpiSyncTest {
         final FakeSoundManager21 sm21 = new FakeSoundManager21();
         final FakeSoundManager26 sm26 = new FakeSoundManager26();
 
+        static boolean throwOnStop;
+
         static void reset() {
             played.clear();
             stopped.clear();
             stopAllCalled = false;
+            throwOnStop = false;
         }
 
         public FakeSoundManager21 getSm21() {
@@ -1529,6 +1537,9 @@ public final class InputDpiSyncTest {
             }
 
             public void stop(FakeSoundIfc inst) {
+                if (throwOnStop) {
+                    throw new IllegalStateException("injected stop failure");
+                }
                 stopped.add((FakeSoundInst) inst);
             }
 
@@ -1942,6 +1953,81 @@ public final class InputDpiSyncTest {
         // NaN coords in non-stop command rejected at decode/enqueue.
         SoundCommandQueue.encodePayload(123L, 0L, Float.NaN, 0.0f, 0.0f, 1.0f, 1.0f, payload, 0);
         check(!q.enqueue(SoundCommandQueue.CMD_SOUND, 0, payload), "NaN coord sound rejected");
+    }
+
+    private static void testAuditOpenAlUpdateAndVoiceCleanup() throws Exception {
+        HostDiagRing diag = new HostDiagRing(128, 0L);
+        MockOpenAlBackend al = new MockOpenAlBackend();
+        OpenAlSourcePool pool = new OpenAlSourcePool(al, 4, 4, diag);
+        PcmAudio pcm = PcmAudio.ofPcm16(1, 22050, new byte[8]);
+
+        // Direct play() must reject stop=true with non-finite coords (no stop bypass on play).
+        SoundCommand badStopPlay = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 10L, 1L, 0,
+                Float.NaN, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(pool.play(badStopPlay, pcm) == DispatchResult.FAILED,
+                "pool.play rejects stop=true command with NaN position");
+        eq(al.sourcePlayCalls, 0, "no sourcePlay on rejected stop=true NaN play");
+
+        // Negative zero volume normalizes to +0.0f; negative pitch clamps to MIN_PITCH.
+        SoundCommand negZero = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0,
+                1f, 2f, 3f, -0.0f, -1.0f, false, true, false, false);
+        check(pool.play(negZero, pcm) == DispatchResult.DISPATCHED, "play valid looping voice");
+        int src = al.lastPlayedSource;
+        float gain = al.floatParams.get(Integer.valueOf(src)).get(Integer.valueOf(SoundCommandQueue.AL_GAIN)).floatValue();
+        float pitch = al.floatParams.get(Integer.valueOf(src)).get(Integer.valueOf(SoundCommandQueue.AL_PITCH)).floatValue();
+        eq(Float.floatToRawIntBits(gain), 0, "-0.0f volume normalized to +0.0f");
+        eqf(pitch, SoundCommandQueue.MIN_PITCH, "negative pitch clamped to MIN_PITCH");
+
+        // pool.update() must reject non-finite coords/volume/pitch without mutating OpenAL state.
+        SoundCommand[] badUpdates = new SoundCommand[] {
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, Float.NaN, 2f, 3f, 1f, 1f, false, true, true, false),
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, 1f, Float.POSITIVE_INFINITY, 3f, 1f, 1f, false, true, true, false),
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, 1f, 2f, Float.NEGATIVE_INFINITY, 1f, 1f, false, true, true, false),
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, 1f, 2f, 3f, Float.NaN, 1f, false, true, true, false),
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, 1f, 2f, 3f, 1f, Float.POSITIVE_INFINITY, false, true, true, false),
+            new SoundCommand(SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0, Float.NaN, 0f, 0f, 1f, 1f, false, true, true, true)
+        };
+        for (int i = 0; i < badUpdates.length; i++) {
+            check(!pool.update(badUpdates[i]), "pool.update rejects non-finite sample " + i);
+        }
+        float[] posAfter = al.posParams.get(Integer.valueOf(src));
+        eqf(posAfter[0], 1f, "position X unchanged after rejected update");
+        eqf(posAfter[1], 2f, "position Y unchanged after rejected update");
+        eqf(posAfter[2], 3f, "position Z unchanged after rejected update");
+
+        // pool.update() catches backend exceptions, logs SOUND_AL_UPDATE_FAILED, and returns false.
+        al.throwOnSourcef = true;
+        SoundCommand okUpdate = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 11L, 42L, 0,
+                4f, 5f, 6f, 0.5f, 1.0f, false, true, true, false);
+        check(!pool.update(okUpdate), "pool.update returns false when backend throws");
+        check(hasDiagCode(diag, "SOUND_AL_UPDATE_FAILED"), "pool.update logs SOUND_AL_UPDATE_FAILED");
+        al.throwOnSourcef = false;
+        pool.shutdown();
+
+        // MinecraftSoundDispatcher must not leak unplayed replacement voice if stopInstance throws.
+        FakeMc21.reset();
+        SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
+        final FakeMc21 fakeMc = new FakeMc21();
+        MinecraftSoundDispatcher d21 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeMc, null, new MockOpenAlBackend(), diag);
+        d21.registerSoundId("minecraft:block.anvil.land");
+        SoundCommand first = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, Xxh64.hash("minecraft:block.anvil.land"), 99L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, false);
+        check(d21.dispatch(first) == DispatchResult.DISPATCHED, "first voice dispatched");
+        eq(d21.getTrackedMinecraftVoiceCount(), 1, "1 tracked MC voice");
+        FakeMc21.throwOnStop = true;
+        SoundCommand replacement = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, Xxh64.hash("minecraft:block.anvil.land"), 99L, 0,
+                1f, 1f, 1f, 1f, 1f, false, false, false, false);
+        check(d21.dispatch(replacement) == DispatchResult.FAILED, "replacement fails when stopInstance throws");
+        eq(d21.getTrackedMinecraftVoiceCount(), 0, "unplayed replacement voice removed on stopInstance failure");
+        FakeMc21.throwOnStop = false;
+        d21.shutdown();
     }
 
     private static void eqd(double actual, double expected, String msg) {

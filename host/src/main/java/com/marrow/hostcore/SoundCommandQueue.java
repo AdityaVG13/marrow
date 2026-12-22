@@ -912,26 +912,39 @@ public final class SoundCommandQueue {
             if (cmd == null || cmd.voiceId == 0L) {
                 return false;
             }
+            if (!hasFiniteParams(cmd)) {
+                logWarn(diag, "SOUND_CMD_NON_FINITE", "Rejecting non-finite OpenAL update command: " + cmd);
+                return false;
+            }
             synchronized (lock) {
                 if (shutdown || !backend.hasCurrentContext()) {
                     return false;
                 }
-                reclaimStoppedLocked();
-                SourceSlot slot = voiceToSlot.get(Long.valueOf(cmd.voiceId));
-                if (slot == null || !slot.active) {
+                try {
+                    reclaimStoppedLocked();
+                    SourceSlot slot = voiceToSlot.get(Long.valueOf(cmd.voiceId));
+                    if (slot == null || !slot.active) {
+                        flushPendingDeleteBuffersLocked();
+                        return false;
+                    }
+                    applySourceParamsLocked(slot.sourceId, cmd);
+                    slot.lastUsedSeq = ++useSeq;
+                    int err = backend.getError();
                     flushPendingDeleteBuffersLocked();
+                    if (err != AL_NO_ERROR) {
+                        logWarn(diag, "SOUND_AL_ERROR", "AL error 0x" + Integer.toHexString(err)
+                                + " updating voice=" + cmd.voiceId);
+                        return false;
+                    }
+                    return true;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logError(diag, "SOUND_AL_UPDATE_FAILED",
+                            "OpenAL update failed for voice=" + cmd.voiceId + ": " + t);
                     return false;
                 }
-                applySourceParamsLocked(slot.sourceId, cmd);
-                slot.lastUsedSeq = ++useSeq;
-                int err = backend.getError();
-                if (err != AL_NO_ERROR) {
-                    logWarn(diag, "SOUND_AL_ERROR", "AL error 0x" + Integer.toHexString(err)
-                            + " updating voice=" + cmd.voiceId);
-                    return false;
-                }
-                flushPendingDeleteBuffersLocked();
-                return true;
             }
         }
 
@@ -984,7 +997,7 @@ public final class SoundCommandQueue {
             if (cmd == null) {
                 return DispatchResult.FAILED;
             }
-            if (!isFinitePlayCommand(cmd)) {
+            if (!hasFiniteParams(cmd)) {
                 logWarn(diag, "SOUND_CMD_NON_FINITE", "Rejecting non-finite OpenAL sound command: " + cmd);
                 return DispatchResult.FAILED;
             }
@@ -2127,14 +2140,13 @@ public final class SoundCommandQueue {
                     trackedMcVoices.put(key, instance);
                 }
             }
-            if (previous != null) {
-                mcBackend.stopInstance(soundManager, previous);
-            }
-            if (evicted != null) {
-                mcBackend.stopInstance(soundManager, evicted);
-            }
-
             try {
+                if (previous != null) {
+                    mcBackend.stopInstance(soundManager, previous);
+                }
+                if (evicted != null) {
+                    mcBackend.stopInstance(soundManager, evicted);
+                }
                 mcBackend.playInstance(soundManager, instance);
             } catch (Throwable t) {
                 if (cmd.voiceId != 0L) {
@@ -3051,10 +3063,7 @@ public final class SoundCommandQueue {
         }
     }
 
-    private static boolean isFinitePlayCommand(SoundCommand cmd) {
-        if (cmd.stop) {
-            return true;
-        }
+    private static boolean hasFiniteParams(SoundCommand cmd) {
         return Float.isFinite(cmd.x)
                 && Float.isFinite(cmd.y)
                 && Float.isFinite(cmd.z)
@@ -3062,8 +3071,12 @@ public final class SoundCommandQueue {
                 && Float.isFinite(cmd.pitch);
     }
 
+    private static boolean isFinitePlayCommand(SoundCommand cmd) {
+        return cmd.stop || hasFiniteParams(cmd);
+    }
+
     private static float clamp(float value, float min, float max) {
-        if (Float.isNaN(value) || value < min) {
+        if (Float.isNaN(value) || value <= min) {
             return min;
         }
         if (value > max) {

@@ -5,12 +5,19 @@ import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -30,6 +37,7 @@ import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.zip.CRC32;
 
 /**
  * Deterministic multithreaded concurrency and lifecycle stress test for
@@ -172,6 +180,12 @@ public final class HostCoreLifecycleStressTest {
                 @Override
                 public void run() throws Exception {
                     phase7FiveRingWrapAndDiagEvict(realBackend, seed ^ 0x5555L);
+                }
+            });
+            runPhase("8:auditOrderingAndAgent", new PhaseAction() {
+                @Override
+                public void run() throws Exception {
+                    phase8AuditOrderingAndAgent(realBackend, tmpRoot);
                 }
             });
         } finally {
@@ -3043,6 +3057,215 @@ public final class HostCoreLifecycleStressTest {
             threwUnaligned = true;
         }
         check(threwUnaligned, "unaligned empty ring still throws");
+    }
+
+    private static final class RecordingOffHeapRegion implements OffHeapRegion {
+        private final OffHeapRegion delegate;
+        final List<Long> releaseStores = new ArrayList<Long>();
+        final List<Long> acquireLoads = new ArrayList<Long>();
+        final List<Long> plainStores = new ArrayList<Long>();
+        final List<Long> plainLoads = new ArrayList<Long>();
+
+        RecordingOffHeapRegion(OffHeapRegion delegate) {
+            this.delegate = delegate;
+        }
+
+        void clearLog() {
+            releaseStores.clear();
+            acquireLoads.clear();
+            plainStores.clear();
+            plainLoads.clear();
+        }
+
+        @Override public long address() { return delegate.address(); }
+        @Override public long byteSize() { return delegate.byteSize(); }
+        @Override public byte getByte(long o) { return delegate.getByte(o); }
+        @Override public short getShort(long o) { return delegate.getShort(o); }
+        @Override public int getInt(long o) { return delegate.getInt(o); }
+        @Override public long getLong(long o) { plainLoads.add(Long.valueOf(o)); return delegate.getLong(o); }
+        @Override public float getFloat(long o) { return delegate.getFloat(o); }
+        @Override public double getDouble(long o) { return delegate.getDouble(o); }
+        @Override public void putByte(long o, byte v) { delegate.putByte(o, v); }
+        @Override public void putShort(long o, short v) { delegate.putShort(o, v); }
+        @Override public void putInt(long o, int v) { delegate.putInt(o, v); }
+        @Override public void putLong(long o, long v) { plainStores.add(Long.valueOf(o)); delegate.putLong(o, v); }
+        @Override public void putFloat(long o, float v) { delegate.putFloat(o, v); }
+        @Override public void putDouble(long o, double v) { delegate.putDouble(o, v); }
+        @Override public void getBytes(long o, byte[] d, int off, int len) { delegate.getBytes(o, d, off, len); }
+        @Override public void putBytes(long o, byte[] s, int off, int len) { delegate.putBytes(o, s, off, len); }
+        @Override public long loadLongAcquire(long o) { acquireLoads.add(Long.valueOf(o)); return delegate.loadLongAcquire(o); }
+        @Override public void storeLongRelease(long o, long v) { releaseStores.add(Long.valueOf(o)); delegate.storeLongRelease(o, v); }
+        @Override public void fillZero(long o, long len) { delegate.fillZero(o, len); }
+    }
+
+    private static SymbolTable emptyMvmapForMc(int mcCode) {
+        byte[] raw = new byte[SymbolTable.MIN_BYTES];
+        byte[] magic = new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, raw, 0, magic.length);
+        Xxh64.putLe32(raw, 8, mcCode);
+        byte[] digest = Blake3.hash(raw, 0, SymbolTable.HEADER_BYTES);
+        System.arraycopy(digest, 0, raw, SymbolTable.HEADER_BYTES, SymbolTable.CHECKSUM_BYTES);
+        return SymbolTable.parse(raw);
+    }
+
+    private static byte[] buildSingleRedirectMcpt(String owner, String member, String desc) {
+        byte[] o = owner.getBytes(StandardCharsets.UTF_8);
+        byte[] m = member.getBytes(StandardCharsets.UTF_8);
+        byte[] d = desc.getBytes(StandardCharsets.UTF_8);
+        byte[] hc = "com/marrow/bridge/MarrowBridge".getBytes(StandardCharsets.UTF_8);
+        byte[] hm = "onHook".getBytes(StandardCharsets.UTF_8);
+        byte[] hd = "()V".getBytes(StandardCharsets.UTF_8);
+        int poolLen = o.length + m.length + d.length + hc.length + hm.length + hd.length;
+        int poolStart = McptPatchReader.HEADER_BYTES + McptPatchReader.ENTRY_BYTES;
+        byte[] raw = new byte[poolStart + poolLen];
+        Xxh64.putLe32(raw, 0, McptPatchReader.MAGIC);
+        Xxh64.putLe32(raw, 4, McptPatchReader.VERSION);
+        Xxh64.putLe32(raw, 8, 1);
+        Xxh64.putLe32(raw, 12, poolLen);
+        int p = 0;
+        int oOff = p; System.arraycopy(o, 0, raw, poolStart + p, o.length); p += o.length;
+        int mOff = p; System.arraycopy(m, 0, raw, poolStart + p, m.length); p += m.length;
+        int dOff = p; System.arraycopy(d, 0, raw, poolStart + p, d.length); p += d.length;
+        int hcOff = p; System.arraycopy(hc, 0, raw, poolStart + p, hc.length); p += hc.length;
+        int hmOff = p; System.arraycopy(hm, 0, raw, poolStart + p, hm.length); p += hm.length;
+        int hdOff = p; System.arraycopy(hd, 0, raw, poolStart + p, hd.length);
+        int e = McptPatchReader.HEADER_BYTES;
+        Xxh64.putLe32(raw, e + 0, oOff); Xxh64.putLe32(raw, e + 4, o.length);
+        Xxh64.putLe32(raw, e + 8, mOff); Xxh64.putLe32(raw, e + 12, m.length);
+        Xxh64.putLe32(raw, e + 16, dOff); Xxh64.putLe32(raw, e + 20, d.length);
+        Xxh64.putLe32(raw, e + 24, hcOff); Xxh64.putLe32(raw, e + 28, hc.length);
+        Xxh64.putLe32(raw, e + 32, hmOff); Xxh64.putLe32(raw, e + 36, hm.length);
+        Xxh64.putLe32(raw, e + 40, hdOff); Xxh64.putLe32(raw, e + 44, hd.length);
+        Xxh64.putLe32(raw, e + 48, 0);
+        Xxh64.putLe32(raw, e + 52, 0x7FFFFFFF);
+        raw[e + 60] = (byte) McptPatchReader.PatchKind.REDIRECT_INVOKE.tag;
+        CRC32 crc = new CRC32();
+        crc.update(raw, 0, 20);
+        crc.update(raw, 24, raw.length - 24);
+        Xxh64.putLe32(raw, 20, (int) crc.getValue());
+        return raw;
+    }
+
+    private static void phase8AuditOrderingAndAgent(NativeBackend backend, Path tmpRoot) throws Exception {
+        // 1. HostCoreAgent must allow GlStateManager on 1.21.1 and 26.1.2 while excluding JDK/Marrow internals.
+        check(!HostCoreAgent.isExcludedClass("com/mojang/blaze3d/platform/GlStateManager"),
+                "1.21.1 GlStateManager allowed");
+        check(!HostCoreAgent.isExcludedClass("com/mojang/blaze3d/opengl/GlStateManager"),
+                "26.1.2 GlStateManager allowed");
+        check(!HostCoreAgent.isExcludedClass("net/minecraft/client/Minecraft"), "Minecraft allowed");
+        check(HostCoreAgent.isExcludedClass("java/lang/Object"), "java/ excluded");
+        check(HostCoreAgent.isExcludedClass("com/marrow/hostcore/HostCoreAgent"), "com/marrow/ excluded");
+        check(HostCoreAgent.isExcludedClass(null) && HostCoreAgent.isExcludedClass(""), "null/empty excluded");
+
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        McptPatchReader.PatchTable redirects = McptPatchReader.read(
+                buildSingleRedirectMcpt("net/minecraft/foo/Bar", "baz", "()V"));
+        HostCoreAgent.CoreClassTransformer tx = new HostCoreAgent.CoreClassTransformer(
+                HostAbi.MC_26_1_2, true, false, emptyMvmapForMc(HostAbi.MC_26_1_2), redirects, null, diag);
+        check(!tx.mayTransformClass("java/lang/Object"), "mayTransformClass honors java/ exclusion");
+        check(!tx.mayTransformClass("com/marrow/hostcore/HostCoreAgent"), "mayTransformClass honors com/marrow/ exclusion");
+        check(tx.mayTransformClass("com/mojang/blaze3d/platform/GlStateManager"),
+                "mayTransformClass allows 1.21.1 GlStateManager");
+        check(tx.mayTransformClass("com/mojang/blaze3d/opengl/GlStateManager"),
+                "mayTransformClass allows 26.1.2 GlStateManager");
+
+        // 2. Boot.install cleans up transformers if adding the second transformer throws.
+        final List<ClassFileTransformer> addedTx = new ArrayList<ClassFileTransformer>();
+        final List<ClassFileTransformer> removedTx = new ArrayList<ClassFileTransformer>();
+        Instrumentation failingInst = (Instrumentation) Proxy.newProxyInstance(
+                HostCoreLifecycleStressTest.class.getClassLoader(),
+                new Class<?>[] { Instrumentation.class },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String name = method.getName();
+                        if ("addTransformer".equals(name)) {
+                            ClassFileTransformer t = (ClassFileTransformer) args[0];
+                            if (addedTx.size() == 1) {
+                                throw new IllegalStateException("injected addTransformer failure");
+                            }
+                            addedTx.add(t);
+                            return null;
+                        }
+                        if ("removeTransformer".equals(name)) {
+                            removedTx.add((ClassFileTransformer) args[0]);
+                            return Boolean.TRUE;
+                        }
+                        return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                    }
+                });
+        HostCoreAgent.Boot.shutdown();
+        Path failGameDir = tmpRoot.resolve("agent-fail-cleanup");
+        Files.createDirectories(failGameDir);
+        boolean installThrew = false;
+        try {
+            HostCoreAgent.Boot.install(failingInst, "mc=26.1.2,headless=true", null, failGameDir);
+        } catch (IllegalStateException expected) {
+            installThrew = true;
+        }
+        check(installThrew, "Boot.install propagated injected addTransformer failure");
+        checkEq(1, addedTx.size(), "first transformer registered before failure");
+        check(removedTx.equals(addedTx), "failed Boot.install removed registered transformer");
+        check(HostCoreAgent.Boot.activeRuntime() == null, "failed Boot.install left no activeRuntime");
+
+        // 3. DualSpscRing and ChunkIngestBridge reject non-8-byte-aligned non-zero base addresses.
+        OffHeapRegion raw = backend.allocAligned(DualSpscRing.HEADER_BYTES + 256L, HostAbi.ALIGNMENT);
+        DualSpscRing.initialize(raw, 256L);
+        AliasedOffHeapRegion unaligned = new AliasedOffHeapRegion(raw, 0x1001L);
+        boolean threwDualInit = false;
+        try { DualSpscRing.initialize(unaligned, 256L); } catch (IllegalArgumentException e) { threwDualInit = true; }
+        check(threwDualInit, "DualSpscRing.initialize rejects misaligned base address");
+        boolean threwDualAttach = false;
+        try { DualSpscRing.attach(unaligned); } catch (IllegalArgumentException e) { threwDualAttach = true; }
+        check(threwDualAttach, "DualSpscRing.attach rejects misaligned base address");
+        boolean threwChunkInit = false;
+        try { ChunkIngestBridge.initRing(unaligned, 256L); } catch (IllegalArgumentException e) { threwChunkInit = true; }
+        check(threwChunkInit, "ChunkIngestBridge.initRing rejects misaligned base address");
+        boolean threwChunkCap = false;
+        try { ChunkIngestBridge.capacity(unaligned); } catch (IllegalArgumentException e) { threwChunkCap = true; }
+        check(threwChunkCap, "ChunkIngestBridge.capacity rejects misaligned base address");
+
+        // 4. ARM64 acquire/release ordering for CAP and DROPPED on DualSpscRing and ChunkIngestBridge.
+        RecordingOffHeapRegion rec = new RecordingOffHeapRegion(raw);
+        DualSpscRing dual = DualSpscRing.initialize(rec, 128L);
+        check(!rec.plainStores.contains(Long.valueOf(DualSpscRing.RING_OFF_CAP)),
+                "DualSpscRing.initialize does not plain-store CAP");
+        check(!rec.plainStores.contains(Long.valueOf(DualSpscRing.RING_OFF_DROPPED)),
+                "DualSpscRing.initialize does not plain-store DROPPED");
+        check(rec.releaseStores.size() >= 4
+                && rec.releaseStores.get(rec.releaseStores.size() - 1).longValue() == DualSpscRing.RING_OFF_CAP,
+                "DualSpscRing.initialize release-stores CAP last");
+        rec.clearLog();
+        dual.reset();
+        check(rec.releaseStores.contains(Long.valueOf(DualSpscRing.RING_OFF_DROPPED)),
+                "DualSpscRing.reset release-stores DROPPED");
+
+        rec.clearLog();
+        ChunkIngestBridge.initRing(rec, 64L);
+        check(!rec.plainStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_CAP)),
+                "ChunkIngestBridge.initRing does not plain-store CAP");
+        check(!rec.plainStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
+                "ChunkIngestBridge.initRing does not plain-store DROPPED");
+        check(rec.releaseStores.size() >= 4
+                && rec.releaseStores.get(rec.releaseStores.size() - 1).longValue() == ChunkIngestBridge.RING_OFF_CAP,
+                "ChunkIngestBridge.initRing release-stores CAP last");
+        rec.clearLog();
+        checkEq(64L, ChunkIngestBridge.capacity(rec), "ChunkIngestBridge.capacity == 64");
+        check(rec.acquireLoads.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_CAP)),
+                "ChunkIngestBridge.capacity acquire-loads CAP");
+        rec.clearLog();
+        check(ChunkIngestBridge.writeUniform(rec, 0, 0, 0, 0, 1, false, 1, 0, 0, null, null, null), "chunk fill");
+        check(!ChunkIngestBridge.writeUniform(rec, 0, 0, 0, 0, 2, false, 1, 0, 0, null, null, null), "chunk overflow");
+        check(rec.releaseStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
+                "ChunkIngestBridge overflow release-stores DROPPED");
+        rec.clearLog();
+        checkEq(1L, ChunkIngestBridge.dropped(rec), "ChunkIngestBridge.dropped == 1");
+        check(rec.acquireLoads.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
+                "ChunkIngestBridge.dropped acquire-loads DROPPED");
+        rec.clearLog();
+        ChunkIngestBridge.resetRing(rec);
+        check(rec.releaseStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
+                "ChunkIngestBridge.resetRing release-stores DROPPED");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

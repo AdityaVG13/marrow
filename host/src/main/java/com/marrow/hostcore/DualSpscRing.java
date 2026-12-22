@@ -70,6 +70,7 @@ public final class DualSpscRing {
         if (region == null) {
             throw new IllegalArgumentException("region must not be null");
         }
+        validateAlignment(region);
         validateCapacity(dataCapacity);
         long required = HEADER_BYTES + dataCapacity;
         if (region.byteSize() < required) {
@@ -78,10 +79,11 @@ public final class DualSpscRing {
             );
         }
         region.fillZero(0L, HEADER_BYTES);
-        region.putLong(RING_OFF_CAP, dataCapacity);
-        region.putLong(RING_OFF_DROPPED, 0L);
+        region.storeLongRelease(RING_OFF_DROPPED, 0L);
         region.storeLongRelease(RING_OFF_TAIL, 0L);
         region.storeLongRelease(RING_OFF_HEAD, 0L);
+        // Publish capacity last with release ordering so attach() acquire-loading CAP observes zeroed header fields.
+        region.storeLongRelease(RING_OFF_CAP, dataCapacity);
         return new DualSpscRing(region, dataCapacity);
     }
 
@@ -90,6 +92,7 @@ public final class DualSpscRing {
         if (region == null || region.byteSize() < HEADER_BYTES + MIN_CAPACITY) {
             throw new IllegalArgumentException("Region too small to attach DualSpscRing");
         }
+        validateAlignment(region);
         long cap = region.loadLongAcquire(RING_OFF_CAP);
         validateCapacity(cap);
         if (region.byteSize() < HEADER_BYTES + cap) {
@@ -98,6 +101,15 @@ public final class DualSpscRing {
             );
         }
         return new DualSpscRing(region, cap);
+    }
+
+    private static void validateAlignment(OffHeapRegion region) {
+        long addr = region.address();
+        if (addr != 0L && (addr & 7L) != 0L) {
+            throw new IllegalArgumentException(
+                "DualSpscRing base address must be 8-byte aligned: 0x" + Long.toHexString(addr)
+            );
+        }
     }
 
     private static void validateCapacity(long capacity) {
@@ -150,7 +162,7 @@ public final class DualSpscRing {
 
     /** Single-threaded reset of cursors and drop counter while no producer/consumer is active. */
     public void reset() {
-        region.putLong(RING_OFF_DROPPED, 0L);
+        region.storeLongRelease(RING_OFF_DROPPED, 0L);
         region.storeLongRelease(RING_OFF_TAIL, 0L);
         region.storeLongRelease(RING_OFF_HEAD, 0L);
     }
