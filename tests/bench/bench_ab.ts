@@ -42,7 +42,7 @@ import {
 import { createConnection } from "node:net";
 import { cpus, freemem, homedir, hostname, tmpdir, totalmem } from "node:os";
 import path, { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { deflateSync, inflateRawSync, inflateSync } from "node:zlib";
 
 export const SCHEMA_VERSION = "marrow.ab_receipt/1" as const;
 
@@ -688,8 +688,19 @@ export interface TrialRecord {
   world_join_ms: number | null;
   draw_calls_per_frame: number | null;
   native_active: boolean | null;
+  gl_vendor?: string | null;
+  gl_renderer?: string | null;
+  gl_version?: string | null;
+  verify_png_written?: boolean;
   verify_png_sha256: string | null;
+  verify_png_path?: string | null;
   verify_mae_vs_arm_a: number | null;
+  verify_rgb_mae_vs_arm_a?: number | null;
+  verify_rgba_mae_vs_arm_a?: number | null;
+  arm_java_version?: string | null;
+  arm_lwjgl_version?: string | null;
+  hud_hidden?: boolean | null;
+  hand_hidden?: boolean | null;
   idle_cpu_pct: number | null;
   idle_gpu_pct: number | null;
   thermal_pressure: string | null;
@@ -801,6 +812,8 @@ export interface LaunchPlan {
   nativesDir: string;
   assetsDir: string;
   assetIndex: string;
+  javaSlot: ArmSpec["javaSlot"];
+  lwjglVersion: string;
   javaExe: string;
   jvmArgs: string[];
   classpath: string[];
@@ -810,6 +823,7 @@ export interface LaunchPlan {
   gameArgs: string[];
   env: Record<string, string>;
   optionsTxt: string;
+  fmlToml: string | null;
   bloodstreamPackIndex: number;
   marrowBcfg: string;
   stagedMods: { name: string; sourcePath: string | null; expectedSha256Prefix: string | null }[];
@@ -1241,6 +1255,176 @@ export function renderMarrowBcfg(opts: {
   ].join("\n");
 }
 
+/** Ensure NeoForge `config/fml.toml` sets top-level `earlyWindowControl = false`. */
+export function ensureFmlEarlyWindowDisabled(existing: string | null | undefined): string {
+  const target = "earlyWindowControl = false";
+  if (!existing || existing.trim().length === 0) {
+    return `${target}\n`;
+  }
+  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
+  const lines = existing.split(/\r?\n/);
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  let replaced = false;
+  let firstTableIdx = lines.length;
+  let inTopLevel = true;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (inTopLevel && trimmed.startsWith("[")) {
+      inTopLevel = false;
+      firstTableIdx = i;
+    }
+    if (inTopLevel && /^earlyWindowControl\s*=/.test(trimmed)) {
+      lines[i] = target;
+      replaced = true;
+    }
+  }
+  if (!replaced) {
+    lines.splice(firstTableIdx, 0, target);
+  }
+  return lines.join(eol) + eol;
+}
+
+export interface RuntimeOverride {
+  javaSlot?: ArmSpec["javaSlot"];
+  lwjglVersion?: string;
+}
+
+/**
+ * Align Arm A (vanilla 1.21.1) with NeoForge 1.21.1 (Arm D/F: Java 21 + LWJGL 3.3.3)
+ * when paired without Marrow 1.21.1 arms (B/C/E) and when the runtime is available locally.
+ */
+export function resolvePairedRuntimeOverrides(
+  arms: readonly ArmId[],
+  available: { hasJava21: boolean; hasLwjgl333: boolean },
+  explicitJava: boolean
+): { overrides: Partial<Record<ArmId, RuntimeOverride>>; notes: string[] } {
+  const set = new Set(arms);
+  if (!set.has("A") || (!set.has("D") && !set.has("F")) || set.has("B") || set.has("C") || set.has("E")) {
+    return { overrides: {}, notes: [] };
+  }
+  const ov: RuntimeOverride = {};
+  const notes: string[] = [];
+  if (explicitJava) {
+    notes.push("Explicit --java supplied; skipped automatic Java 21 pairing between Arm A and Arm D/F.");
+  } else if (available.hasJava21) {
+    ov.javaSlot = "java21";
+  } else {
+    notes.push("Could not auto-match Arm A to Java 21 (java-runtime-delta not installed).");
+  }
+  if (available.hasLwjgl333) {
+    ov.lwjglVersion = "3.3.3";
+  } else {
+    notes.push("Could not auto-match Arm A to LWJGL 3.3.3 (org.lwjgl3/3.3.3.json not installed).");
+  }
+  if (ov.javaSlot || ov.lwjglVersion) {
+    const parts: string[] = [];
+    if (ov.javaSlot) parts.push("Java 21 (java-runtime-delta)");
+    if (ov.lwjglVersion) parts.push(`LWJGL ${ov.lwjglVersion}`);
+    notes.push(`Matched Arm A (vanilla 1.21.1) to ${parts.join(" and ")} to align with paired NeoForge 21.1.250 arm(s) D/F.`);
+    return { overrides: { A: ov }, notes };
+  }
+  return { overrides: {}, notes };
+}
+
+/** Detect same-machine, same-MC-version Java or LWJGL version mismatches across arm entries. */
+export function detectRuntimeMismatches(entries: readonly ArmReceiptEntry[]): string[] {
+  const groups = new Map<string, ArmReceiptEntry[]>();
+  for (const e of entries) {
+    const key = `${e.machine}|${e.mc_version}`;
+    const list = groups.get(key) ?? [];
+    list.push(e);
+    groups.set(key, list);
+  }
+  const warnings: string[] = [];
+  for (const [key, list] of groups.entries()) {
+    if (list.length < 2) continue;
+    const [machine, mcVersion] = key.split("|");
+    const javaByArm = new Map<string, Set<string>>();
+    const lwjglByArm = new Map<string, Set<string>>();
+    const allJava = new Set<string>();
+    const allLwjgl = new Set<string>();
+    for (const e of list) {
+      for (const t of e.trials) {
+        if (typeof t.arm_java_version === "string" && t.arm_java_version.length > 0) {
+          const s = javaByArm.get(e.arm) ?? new Set<string>();
+          s.add(t.arm_java_version);
+          javaByArm.set(e.arm, s);
+          allJava.add(t.arm_java_version);
+        }
+        if (typeof t.arm_lwjgl_version === "string" && t.arm_lwjgl_version.length > 0) {
+          const s = lwjglByArm.get(e.arm) ?? new Set<string>();
+          s.add(t.arm_lwjgl_version);
+          lwjglByArm.set(e.arm, s);
+          allLwjgl.add(t.arm_lwjgl_version);
+        }
+      }
+    }
+    const diffs: string[] = [];
+    if (allJava.size > 1) {
+      const desc = [...javaByArm.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([arm, vals]) => `Arm ${arm}: ${[...vals].sort().join("/")}`)
+        .join(", ");
+      diffs.push(`Java differs (${desc})`);
+    }
+    if (allLwjgl.size > 1) {
+      const desc = [...lwjglByArm.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([arm, vals]) => `Arm ${arm}: ${[...vals].sort().join("/")}`)
+        .join(", ");
+      diffs.push(`LWJGL differs (${desc})`);
+    }
+    if (diffs.length > 0) {
+      warnings.push(`Runtime mismatch on ${mcVersion} (${machine}): ${diffs.join("; ")}.`);
+    }
+  }
+  return warnings;
+}
+
+export interface ProbeTrialMetadata {
+  gl_vendor: string | null;
+  gl_renderer: string | null;
+  gl_version: string | null;
+  verify_png_written: boolean;
+  verify_png_sha256: string | null;
+  hud_hidden: boolean | null;
+  hand_hidden: boolean | null;
+}
+
+/** Extract preserved GL, verify-PNG, and HUD/hand metadata from a BenchProbe `trial.json` object. */
+export function extractProbeTrialMetadata(probe: Record<string, unknown>): ProbeTrialMetadata {
+  const optStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+  return {
+    gl_vendor: optStr(probe.gl_vendor),
+    gl_renderer: optStr(probe.gl_renderer),
+    gl_version: optStr(probe.gl_version),
+    verify_png_written: probe.verify_png_written === true,
+    verify_png_sha256: optStr(probe.verify_png_sha256),
+    hud_hidden: optBool(probe.hud_hidden),
+    hand_hidden: optBool(probe.hand_hidden),
+  };
+}
+
+const javaVersionCache = new Map<string, string | null>();
+
+function probeJavaVersion(javaExe: string): string | null {
+  if (javaVersionCache.has(javaExe)) return javaVersionCache.get(javaExe) ?? null;
+  let version: string | null = null;
+  try {
+    const r = Bun.spawnSync([javaExe, "-version"], { stdout: "pipe", stderr: "pipe" });
+    const out = (r.stderr.toString("utf8") || r.stdout.toString("utf8")).trim();
+    const m = /version\s+"([^"]+)"/.exec(out);
+    if (m) version = m[1]!;
+  } catch (err) {
+    console.warn(`[bench-ab] WARN: Failed to probe java version for ${javaExe}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  javaVersionCache.set(javaExe, version);
+  return version;
+}
+
 function javaPathForSlot(
   profile: MachineProfile,
   slot: "java25" | "java21" | "java8",
@@ -1493,6 +1677,8 @@ export interface BuildPlanOptions {
   tempRoot?: string | null;
   worldSource?: string | null;
   gameDir?: string | null;
+  javaSlot?: ArmSpec["javaSlot"] | null;
+  lwjglVersion?: string | null;
   javaExe?: string | null;
   marrowDll?: string | null;
   clotPath?: string | null;
@@ -1645,7 +1831,9 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
   const nativesDir = pJoin(plat, gameDir, "natives");
   const assetsDir = pJoin(plat, prismRoot, "assets");
   const libsDir = pJoin(plat, prismRoot, "libraries");
-  const javaExe = javaPathForSlot(profile, arm.javaSlot, opts.javaExe, prismRoot);
+  const effectiveJavaSlot = opts.javaSlot ?? arm.javaSlot;
+  const effectiveLwjglVersion = opts.lwjglVersion ?? arm.lwjglVersion;
+  const javaExe = javaPathForSlot(profile, effectiveJavaSlot, opts.javaExe, prismRoot);
 
   const defaultAgentJar = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "host", "build", "marrow-agent.jar")) ? REPO_ROOT : repoRoot, "host", "build", "marrow-agent.jar");
   const agentJar = opts.agentJar ?? defaultAgentJar;
@@ -1672,22 +1860,22 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
   let metaFiles: string[];
   let includeMainJar = true;
   if (arm.loader.startsWith("neoforge")) {
-    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, "net.neoforged/21.1.250.json", "net.minecraft/1.21.1.json"];
+    metaFiles = [`org.lwjgl3/${effectiveLwjglVersion}.json`, "net.neoforged/21.1.250.json", "net.minecraft/1.21.1.json"];
     includeMainJar = false;
   } else if (arm.loader.startsWith("fabric")) {
     metaFiles = [
-      `org.lwjgl3/${arm.lwjglVersion}.json`,
+      `org.lwjgl3/${effectiveLwjglVersion}.json`,
       "net.fabricmc.fabric-loader/0.19.3.json",
       "net.fabricmc.intermediary/26.1.2.json",
       "net.minecraft/26.1.2.json",
     ];
   } else if (arm.loader.startsWith("forge-")) {
-    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, "net.minecraftforge/10.13.4.1614.json", "net.minecraft/1.7.10.json"];
+    metaFiles = [`org.lwjgl3/${effectiveLwjglVersion}.json`, "net.minecraftforge/10.13.4.1614.json", "net.minecraft/1.7.10.json"];
     includeMainJar = false;
   } else if (arm.mcVersion === "1.7.10") {
-    metaFiles = [`org.lwjgl/${arm.lwjglVersion}.json`, "net.minecraft/1.7.10.json"];
+    metaFiles = [`org.lwjgl/${effectiveLwjglVersion}.json`, "net.minecraft/1.7.10.json"];
   } else {
-    metaFiles = [`org.lwjgl3/${arm.lwjglVersion}.json`, `net.minecraft/${arm.mcVersion}.json`];
+    metaFiles = [`org.lwjgl3/${effectiveLwjglVersion}.json`, `net.minecraft/${arm.mcVersion}.json`];
   }
 
   const localHostMatchesMachine = isSameMachine && existsSync(join(prismRoot, "meta"));
@@ -1732,7 +1920,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
 
   if (arm.driver === "marrow") {
     jvmArgs.push(`-javaagent:${agentJar}`);
-    if (arm.javaSlot !== "java8") {
+    if (effectiveJavaSlot !== "java8") {
       jvmArgs.push("--enable-native-access=ALL-UNNAMED");
     }
     // Note: -Dmarrow.perf.enabled, -Dmarrow.bloodstream.enabled, and -Dmarrow.bloodstream.pack
@@ -1781,6 +1969,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
       `-Dforgewrapper.installer=${installer}`,
       `-Dforgewrapper.minecraft=${mcJar}`,
       "-Dforgewrapper.skipHashCheck=false",
+      // NeoForge 21.1 reads config/fml.toml earlyWindowControl (staged below); keep flag for older FML builds.
       "-Dfml.earlyprogresswindow=false"
     );
   } else if (arm.loader.startsWith("forge-")) {
@@ -1912,6 +2101,8 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     nativesDir,
     assetsDir,
     assetIndex,
+    javaSlot: effectiveJavaSlot,
+    lwjglVersion: effectiveLwjglVersion,
     javaExe,
     jvmArgs,
     classpath,
@@ -1921,6 +2112,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     gameArgs,
     env,
     optionsTxt,
+    fmlToml: arm.loader.startsWith("neoforge") ? ensureFmlEarlyWindowDisabled(null) : null,
     bloodstreamPackIndex,
     marrowBcfg,
     stagedMods,
@@ -2104,17 +2296,150 @@ function assertWithinDir(filePath: string, rootDir: string, label: string): stri
   return realFile;
 }
 
+export interface PngDiffResult {
+  mae: number | null;
+  rgb_mae: number | null;
+  rgba_mae: number | null;
+  skippedReason: string | null;
+  warning?: string | null;
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+/** Decode a non-interlaced 8-bit RGB or RGBA PNG into top-down RGBA8 bytes. */
+function decodePngRgba(buf: Uint8Array): { width: number; height: number; pixels: Uint8Array } {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (buf.length < 33) throw new Error("PNG too short");
+  for (let i = 0; i < 8; i++) {
+    if (buf[i] !== sig[i]) throw new Error("Invalid PNG signature");
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let colorType = -1;
+  let sawIhdr = false;
+  let sawIend = false;
+  const idat: Uint8Array[] = [];
+  while (pos + 12 <= buf.length) {
+    const len = view.getUint32(pos, false);
+    const type = String.fromCharCode(buf[pos + 4]!, buf[pos + 5]!, buf[pos + 6]!, buf[pos + 7]!);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > buf.length) throw new Error(`PNG chunk ${type} exceeds file length`);
+    if (type === "IHDR") {
+      if (len !== 13) throw new Error(`Invalid IHDR length ${len}`);
+      width = view.getUint32(dataStart, false);
+      height = view.getUint32(dataStart + 4, false);
+      const bitDepth = buf[dataStart + 8]!;
+      colorType = buf[dataStart + 9]!;
+      const comp = buf[dataStart + 10]!;
+      const filt = buf[dataStart + 11]!;
+      const interlace = buf[dataStart + 12]!;
+      if (width <= 0 || height <= 0 || width > 32768 || height > 32768 || width * height > 64_000_000) {
+        throw new Error(`Unsupported PNG dimensions ${width}x${height}`);
+      }
+      if (bitDepth !== 8 || (colorType !== 6 && colorType !== 2) || comp !== 0 || filt !== 0 || interlace !== 0) {
+        throw new Error(`Unsupported PNG format (bitDepth=${bitDepth}, colorType=${colorType}, interlace=${interlace})`);
+      }
+      sawIhdr = true;
+    } else if (type === "IDAT") {
+      idat.push(buf.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      sawIend = true;
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+  if (!sawIhdr || !sawIend || idat.length === 0) throw new Error("Incomplete PNG chunks");
+  const bpp = colorType === 6 ? 4 : 3;
+  const stride = width * bpp;
+  const expectedRaw = height * (stride + 1);
+  const inflated = inflateSync(Buffer.concat(idat), { maxOutputLength: expectedRaw });
+  if (inflated.length !== expectedRaw) {
+    throw new Error(`Unexpected inflated PNG length: ${inflated.length} != ${expectedRaw}`);
+  }
+  const recon = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const ftype = inflated[y * (stride + 1)]!;
+    const srcRow = y * (stride + 1) + 1;
+    const dstRow = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const raw = inflated[srcRow + x]!;
+      const a = x >= bpp ? recon[dstRow + x - bpp]! : 0;
+      const b = y > 0 ? recon[dstRow - stride + x]! : 0;
+      const c = x >= bpp && y > 0 ? recon[dstRow - stride + x - bpp]! : 0;
+      let val = raw;
+      if (ftype === 1) val = (raw + a) & 0xff;
+      else if (ftype === 2) val = (raw + b) & 0xff;
+      else if (ftype === 3) val = (raw + ((a + b) >>> 1)) & 0xff;
+      else if (ftype === 4) val = (raw + paethPredictor(a, b, c)) & 0xff;
+      else if (ftype !== 0) throw new Error(`Unsupported PNG scanline filter ${ftype}`);
+      recon[dstRow + x] = val;
+    }
+  }
+  if (colorType === 6) return { width, height, pixels: recon };
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, j = 0; i < recon.length; i += 3, j += 4) {
+    rgba[j] = recon[i]!;
+    rgba[j + 1] = recon[i + 1]!;
+    rgba[j + 2] = recon[i + 2]!;
+    rgba[j + 3] = 255;
+  }
+  return { width, height, pixels: rgba };
+}
+
+/** Compute normalized RGB (3-channel) and RGBA (4-channel) MAE in [0, 1] for two 8-bit PNG files. */
+export function computePngRgbRgbaMae(
+  actualPath: string,
+  refPath: string
+): { rgb_mae: number; rgba_mae: number; dimension_mismatch: boolean } {
+  const a = decodePngRgba(readFileSync(actualPath));
+  const b = decodePngRgba(readFileSync(refPath));
+  if (a.width !== b.width || a.height !== b.height) {
+    return { rgb_mae: 1, rgba_mae: 1, dimension_mismatch: true };
+  }
+  const totalPixels = a.width * a.height;
+  let sumRgb = 0;
+  let sumAlpha = 0;
+  for (let i = 0; i < totalPixels * 4; i += 4) {
+    sumRgb +=
+      Math.abs(a.pixels[i]! - b.pixels[i]!) +
+      Math.abs(a.pixels[i + 1]! - b.pixels[i + 1]!) +
+      Math.abs(a.pixels[i + 2]! - b.pixels[i + 2]!);
+    sumAlpha += Math.abs(a.pixels[i + 3]! - b.pixels[i + 3]!);
+  }
+  return {
+    rgb_mae: sumRgb / (totalPixels * 3 * 255),
+    rgba_mae: (sumRgb + sumAlpha) / (totalPixels * 4 * 255),
+    dimension_mismatch: false,
+  };
+}
+
 function diffPngMaeViaMarrow(
   actualPath: string,
   refPath: string,
   threshold: number,
   archiveDir: string
-): { mae: number | null; skippedReason: string | null } {
+): PngDiffResult {
   const safeActual = assertWithinDir(actualPath, archiveDir, "verify PNG");
   const safeRef = assertWithinDir(refPath, archiveDir, "reference PNG");
   const marrowExe = findMarrowExe();
   if (!marrowExe) {
-    return { mae: null, skippedReason: "marrow CLI binary not found (set MARROW_BIN or build cli)" };
+    return {
+      mae: null,
+      rgb_mae: null,
+      rgba_mae: null,
+      skippedReason: "marrow CLI binary not found (set MARROW_BIN or build cli)",
+    };
   }
   const proc = Bun.spawnSync(
     [marrowExe, "diff-png", safeActual, safeRef, "--max-mae", String(threshold), "--json"],
@@ -2138,17 +2463,39 @@ function diffPngMaeViaMarrow(
     throw new Error(`marrow diff-png returned invalid JSON (exit ${proc.exitCode}): ${stderr || stdout || "empty output"}`);
   }
   if (parsed.dimension_mismatch === true) {
-    return { mae: 1, skippedReason: null };
+    return { mae: 1, rgb_mae: 1, rgba_mae: 1, skippedReason: null };
   }
   if (proc.exitCode !== 0 && proc.exitCode !== 1) {
     throw new Error(`marrow diff-png failed (exit ${proc.exitCode}): ${String(parsed.error ?? (stderr || stdout))}`);
   }
   const totalPixels = Number(parsed.total_pixels ?? parsed.pixels_compared ?? 0);
-  const mae =
-    typeof parsed.sum_abs === "number" && Number.isFinite(parsed.sum_abs) && totalPixels > 0
-      ? parsed.sum_abs / (totalPixels * 4 * 255)
-      : Number(parsed.mae ?? 0);
-  return { mae, skippedReason: null };
+  const rgbaMae =
+    typeof parsed.rgba_mae === "number" && Number.isFinite(parsed.rgba_mae)
+      ? parsed.rgba_mae
+      : typeof parsed.sum_abs === "number" && Number.isFinite(parsed.sum_abs) && totalPixels > 0
+        ? parsed.sum_abs / (totalPixels * 4 * 255)
+        : Number(parsed.mae ?? 0);
+  let rgbMae: number | null =
+    typeof parsed.rgb_mae === "number" && Number.isFinite(parsed.rgb_mae) ? parsed.rgb_mae : null;
+  let warning: string | null = null;
+  if (rgbMae === null) {
+    try {
+      const ch = computePngRgbRgbaMae(safeActual, safeRef);
+      rgbMae = ch.rgb_mae;
+    } catch (err) {
+      warning = `Could not compute separate rgb_mae (using rgba_mae only): ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  return { mae: rgbaMae, rgb_mae: rgbMae, rgba_mae: rgbaMae, skippedReason: null, warning };
+}
+
+/** Compare two verified PNG files under `allowedRoot`, returning both `rgb_mae` and `rgba_mae`. */
+export function comparePngFiles(
+  actualPath: string,
+  refPath: string,
+  opts: { threshold?: number; allowedRoot: string }
+): PngDiffResult {
+  return diffPngMaeViaMarrow(actualPath, refPath, opts.threshold ?? 0.001, opts.allowedRoot);
 }
 
 export async function sampleIdleState(opts: {
@@ -2334,6 +2681,32 @@ export function validateReceipt(data: unknown): string[] {
 
     if (!Array.isArray(a.trials)) {
       errors.push(`${prefix}.trials must be an array.`);
+    } else {
+      for (let ti = 0; ti < a.trials.length; ti++) {
+        const tr = a.trials[ti] as Record<string, unknown> | null;
+        if (!tr || typeof tr !== "object" || Array.isArray(tr)) {
+          errors.push(`${prefix}.trials[${ti}] must be an object.`);
+          continue;
+        }
+        for (const sk of ["gl_vendor", "gl_renderer", "gl_version", "verify_png_path", "arm_java_version", "arm_lwjgl_version"]) {
+          if (tr[sk] !== undefined && tr[sk] !== null && typeof tr[sk] !== "string") {
+            errors.push(`${prefix}.trials[${ti}].${sk} must be a string or null.`);
+          }
+        }
+        if (tr.verify_png_written !== undefined && typeof tr.verify_png_written !== "boolean") {
+          errors.push(`${prefix}.trials[${ti}].verify_png_written must be a boolean.`);
+        }
+        for (const bk of ["hud_hidden", "hand_hidden"]) {
+          if (tr[bk] !== undefined && tr[bk] !== null && typeof tr[bk] !== "boolean") {
+            errors.push(`${prefix}.trials[${ti}].${bk} must be a boolean or null.`);
+          }
+        }
+        for (const nk of ["verify_rgb_mae_vs_arm_a", "verify_rgba_mae_vs_arm_a"]) {
+          if (tr[nk] !== undefined && tr[nk] !== null && (typeof tr[nk] !== "number" || !Number.isFinite(tr[nk]))) {
+            errors.push(`${prefix}.trials[${ti}].${nk} must be a finite number or null.`);
+          }
+        }
+      }
     }
 
     if (!a.median || typeof a.median !== "object" || Array.isArray(a.median)) {
@@ -2807,15 +3180,7 @@ function readLocalGitHead(): { head: string; dirty: boolean } {
 
 function probeLocalHost(machine: MachineId, javaExe: string): HostInfo {
   const profile = MACHINE_PROFILES[machine];
-  let javaVersion = profile.javaVersion;
-  try {
-    const r = Bun.spawnSync([javaExe, "-version"], { stdout: "pipe", stderr: "pipe" });
-    const out = (r.stderr.toString("utf8") || r.stdout.toString("utf8")).trim();
-    const m = /version\s+"([^"]+)"/.exec(out);
-    if (m) javaVersion = m[1]!;
-  } catch {
-    // Keep profile default/null
-  }
+  const javaVersion = probeJavaVersion(javaExe) ?? profile.javaVersion;
   let bloodVersion: string | null = null;
   try {
     const r = Bun.spawnSync(["blood", "--version"], { stdout: "pipe", stderr: "ignore" });
@@ -2855,6 +3220,7 @@ interface RunOptions {
   outPath: string;
   force: boolean;
   allowBusy: boolean;
+  cleanVerify: boolean;
   idleSampleMs: number;
   prismRoot: string | null;
   tempRoot: string | null;
@@ -2875,7 +3241,8 @@ async function runSingleTrial(
   runId: string,
   armAVerifyPngByRes: Map<string, string>,
   archiveDir: string,
-  idle: IdleSample
+  idle: IdleSample,
+  runtimeOverride?: RuntimeOverride
 ): Promise<{ trial: TrialRecord; modsSha256: Record<string, string>; verifyPngArchive: string | null; warnings: string[] }> {
   const profile = MACHINE_PROFILES[opts.machine];
   const arm = ARMS[item.arm];
@@ -2902,6 +3269,8 @@ async function runSingleTrial(
     tempRoot,
     worldSource: opts.worldSource,
     gameDir,
+    javaSlot: runtimeOverride?.javaSlot ?? null,
+    lwjglVersion: runtimeOverride?.lwjglVersion ?? null,
     javaExe: opts.javaExe,
     marrowDll: opts.marrowDll,
     clotPath: opts.clotPath,
@@ -2918,6 +3287,20 @@ async function runSingleTrial(
   const trialWarnings: string[] = [];
   let proc: Bun.Subprocess | null = null;
   let verifyPngArchive: string | null = null;
+  const verifyPngLocal = join(gameDir, "verify.png");
+  let actualGlRes: string | null = null;
+  let glVendor: string | null = null;
+  let glRenderer: string | null = null;
+  let glVersion: string | null = null;
+  let verifyPngWritten = false;
+  let verifySha: string | null = null;
+  let verifyMae: number | null = null;
+  let verifyRgbMae: number | null = null;
+  let verifyRgbaMae: number | null = null;
+  let hudHidden: boolean | null = null;
+  let handHidden: boolean | null = null;
+  const armLwjglVersion: string = plan.lwjglVersion;
+  const armJavaVersion: string | null = existsSync(plan.javaExe) ? probeJavaVersion(plan.javaExe) : null;
 
   try {
     if (arm.blocker) {
@@ -2951,6 +3334,13 @@ async function runSingleTrial(
       const cfgDir = join(gameDir, "config");
       mkdirSync(cfgDir, { recursive: true });
       writeFileSync(join(cfgDir, "marrow.bcfg"), plan.marrowBcfg, "ascii");
+    }
+    if (arm.loader.startsWith("neoforge")) {
+      const cfgDir = join(gameDir, "config");
+      mkdirSync(cfgDir, { recursive: true });
+      const fmlTomlPath = join(cfgDir, "fml.toml");
+      const prevFml = existsSync(fmlTomlPath) ? readFileSync(fmlTomlPath, "utf8") : null;
+      writeFileSync(fmlTomlPath, ensureFmlEarlyWindowDisabled(prevFml), "utf8");
     }
 
     if (plan.stagedMods.length > 0) {
@@ -3018,11 +3408,9 @@ async function runSingleTrial(
     let worldJoinMs: number | null = null;
     let rssPeakMb: number | null = null;
     let rssSteadyMb: number | null = null;
-    let actualGlRes: string | null = null;
     let drawCalls: number | null = null;
     let nativeActive: boolean | null = arm.requiresNativeActive ? false : null;
     let frameDeltasNs: number[] = [];
-    const verifyPngLocal = join(gameDir, "verify.png");
 
     const recordRss = () => {
       const rss = sampleProcessRssMb(childPid);
@@ -3072,6 +3460,9 @@ async function runSingleTrial(
         if (Array.isArray(st.viewport) && st.viewport.length === 2) {
           actualGlRes = `${st.viewport[0]}x${st.viewport[1]}`;
         }
+        if (typeof st.gl_vendor === "string") glVendor = st.gl_vendor;
+        if (typeof st.gl_renderer === "string") glRenderer = st.gl_renderer;
+        if (typeof st.gl_version === "string") glVersion = st.gl_version;
         const bootUs = typeof st.boot_us === "number" ? st.boot_us : 0;
         const traps = typeof st.trap_count === "number" ? st.trap_count : 0;
         nativeActive = bootUs > 0 && traps === 0 && st.native_active !== false;
@@ -3148,6 +3539,14 @@ async function runSingleTrial(
         throw new Error(`bench-probe.jar exited with code ${proc.exitCode} without writing trial.json`);
       }
       const probe = readJsonReadOnly<Record<string, unknown>>(trialJsonPath);
+      const probeMeta = extractProbeTrialMetadata(probe);
+      glVendor = probeMeta.gl_vendor;
+      glRenderer = probeMeta.gl_renderer;
+      glVersion = probeMeta.gl_version;
+      verifyPngWritten = probeMeta.verify_png_written;
+      verifySha = probeMeta.verify_png_sha256;
+      hudHidden = probeMeta.hud_hidden;
+      handHidden = probeMeta.hand_hidden;
       if (typeof probe.gl_width === "number" && typeof probe.gl_height === "number") {
         actualGlRes = `${probe.gl_width}x${probe.gl_height}`;
       }
@@ -3178,9 +3577,8 @@ async function runSingleTrial(
     }
     const stats = computeFrameStats(frameDeltasNs);
 
-    let verifySha: string | null = null;
-    let verifyMae: number | null = null;
     if (existsSync(verifyPngLocal)) {
+      verifyPngWritten = true;
       verifySha = sha256FileHex(verifyPngLocal);
       mkdirSync(archiveDir, { recursive: true });
       verifyPngArchive = join(archiveDir, `${item.tag}-verify.png`);
@@ -3190,11 +3588,27 @@ async function runSingleTrial(
       } else if (["B", "C", "D"].includes(arm.id) && item.shaderPack === null) {
         const refPng = armAVerifyPngByRes.get(item.resolution);
         if (refPng && existsSync(refPng)) {
-          const diff = diffPngMaeViaMarrow(verifyPngArchive, refPng, 0.001, archiveDir);
+          const diff = comparePngFiles(verifyPngArchive, refPng, { threshold: 0.001, allowedRoot: archiveDir });
+          if (diff.warning) {
+            trialWarnings.push(diff.warning);
+          }
           if (diff.skippedReason !== null) {
             trialWarnings.push(`Skipped verify_mae_vs_arm_a: ${diff.skippedReason}`);
-          } else if (diff.mae !== null) {
-            verifyMae = Number(diff.mae.toFixed(6));
+          } else {
+            if (diff.rgba_mae !== null) {
+              verifyRgbaMae = Number(diff.rgba_mae.toFixed(6));
+              verifyMae = verifyRgbaMae;
+            } else if (diff.mae !== null) {
+              verifyMae = Number(diff.mae.toFixed(6));
+            }
+            if (diff.rgb_mae !== null) {
+              verifyRgbMae = Number(diff.rgb_mae.toFixed(6));
+            }
+            if (!opts.asJson) {
+              console.log(
+                `[bench-ab]   verify diff vs Arm A: rgb_mae=${fmtCell(verifyRgbMae, 6)} rgba_mae=${fmtCell(verifyRgbaMae, 6)}`
+              );
+            }
           }
         }
       }
@@ -3229,8 +3643,19 @@ async function runSingleTrial(
         world_join_ms: worldJoinMs,
         draw_calls_per_frame: drawCalls,
         native_active: nativeActive,
+        gl_vendor: glVendor,
+        gl_renderer: glRenderer,
+        gl_version: glVersion,
+        verify_png_written: verifyPngWritten,
         verify_png_sha256: verifySha,
+        verify_png_path: verifyPngArchive,
         verify_mae_vs_arm_a: verifyMae,
+        verify_rgb_mae_vs_arm_a: verifyRgbMae,
+        verify_rgba_mae_vs_arm_a: verifyRgbaMae,
+        arm_java_version: armJavaVersion,
+        arm_lwjgl_version: armLwjglVersion,
+        hud_hidden: hudHidden,
+        hand_hidden: handHidden,
         idle_cpu_pct: idle.cpu_busy_pct,
         idle_gpu_pct: idle.gpu_util_pct,
         thermal_pressure: idle.thermal_pressure,
@@ -3241,13 +3666,26 @@ async function runSingleTrial(
       warnings: trialWarnings,
     };
   } catch (err) {
+    if (verifyPngArchive === null && existsSync(verifyPngLocal)) {
+      try {
+        verifyPngWritten = true;
+        if (verifySha === null) verifySha = sha256FileHex(verifyPngLocal);
+        mkdirSync(archiveDir, { recursive: true });
+        verifyPngArchive = join(archiveDir, `${item.tag}-verify.png`);
+        copyFileSync(verifyPngLocal, verifyPngArchive);
+      } catch (archErr) {
+        trialWarnings.push(
+          `Failed to archive verify.png on error for ${item.tag}: ${archErr instanceof Error ? archErr.message : String(archErr)}`
+        );
+      }
+    }
     return {
       trial: {
         trial_index: item.trialIndex,
         schedule_index: item.scheduleIndex,
         status: "error",
         error: err instanceof Error ? err.message : String(err),
-        actual_gl_res: null,
+        actual_gl_res: actualGlRes,
         frame_count: 0,
         avg_fps: null,
         median_fps: null,
@@ -3265,8 +3703,19 @@ async function runSingleTrial(
         world_join_ms: null,
         draw_calls_per_frame: null,
         native_active: null,
-        verify_png_sha256: null,
-        verify_mae_vs_arm_a: null,
+        gl_vendor: glVendor,
+        gl_renderer: glRenderer,
+        gl_version: glVersion,
+        verify_png_written: verifyPngWritten,
+        verify_png_sha256: verifySha,
+        verify_png_path: verifyPngArchive,
+        verify_mae_vs_arm_a: verifyMae,
+        verify_rgb_mae_vs_arm_a: verifyRgbMae,
+        verify_rgba_mae_vs_arm_a: verifyRgbaMae,
+        arm_java_version: armJavaVersion,
+        arm_lwjgl_version: armLwjglVersion,
+        hud_hidden: hudHidden,
+        hand_hidden: handHidden,
         idle_cpu_pct: idle.cpu_busy_pct,
         idle_gpu_pct: idle.gpu_util_pct,
         thermal_pressure: idle.thermal_pressure,
@@ -3304,6 +3753,19 @@ async function executeRun(opts: RunOptions): Promise<number> {
   const armAVerifyPngByRes = new Map<string, string>();
   const cellMap = new Map<string, { item: TrialScheduleItem; trials: TrialRecord[]; modsSha256: Record<string, string> }>();
   const runWarnings = new Set<string>();
+  const envPrism = process.env.MARROW_PRISM_DIR || process.env.PRISM_ROOT;
+  const effectivePrismRoot = opts.prismRoot ?? (envPrism || profile.prismRoot);
+  const java21Candidate = javaPathForSlot(profile, "java21", null, effectivePrismRoot);
+  const lwjgl333Meta = join(effectivePrismRoot, "meta", "org.lwjgl3", "3.3.3.json");
+  const pairedRuntime = resolvePairedRuntimeOverrides(
+    opts.arms,
+    { hasJava21: existsSync(java21Candidate), hasLwjgl333: existsSync(lwjgl333Meta) },
+    Boolean(opts.javaExe)
+  );
+  for (const n of pairedRuntime.notes) {
+    runWarnings.add(n);
+    if (!opts.asJson) console.log(`[bench-ab] NOTE: ${n}`);
+  }
 
   let lastTrialEndMs = 0;
   for (const item of schedule) {
@@ -3325,7 +3787,7 @@ async function executeRun(opts: RunOptions): Promise<number> {
     }
 
     console.log(`[bench-ab] [${item.scheduleIndex + 1}/${schedule.length}] Running ${item.tag}...`);
-    const res = await runSingleTrial(item, opts, runId, armAVerifyPngByRes, archiveDir, idle);
+    const res = await runSingleTrial(item, opts, runId, armAVerifyPngByRes, archiveDir, idle, pairedRuntime.overrides[item.arm]);
     lastTrialEndMs = Date.now();
     for (const w of res.warnings) runWarnings.add(w);
 
@@ -3335,8 +3797,14 @@ async function executeRun(opts: RunOptions): Promise<number> {
     if (Object.keys(res.modsSha256).length > 0) existing.modsSha256 = res.modsSha256;
     cellMap.set(cellKey, existing);
 
+    const maeNote =
+      res.trial.verify_rgb_mae_vs_arm_a !== null && res.trial.verify_rgb_mae_vs_arm_a !== undefined
+        ? ` rgb_mae=${fmtCell(res.trial.verify_rgb_mae_vs_arm_a, 6)} rgba_mae=${fmtCell(res.trial.verify_rgba_mae_vs_arm_a, 6)}`
+        : res.trial.verify_mae_vs_arm_a !== null
+          ? ` rgba_mae=${fmtCell(res.trial.verify_mae_vs_arm_a, 6)}`
+          : "";
     console.log(
-      `[bench-ab]   status=${res.trial.status} med_fps=${fmtCell(res.trial.median_fps, 1)} p1=${fmtCell(res.trial.p1_low_fps, 1)} rss=${fmtCell(res.trial.rss_mb_steady, 1)}MB${res.trial.error ? ` err="${res.trial.error}"` : ""}`
+      `[bench-ab]   status=${res.trial.status} med_fps=${fmtCell(res.trial.median_fps, 1)} p1=${fmtCell(res.trial.p1_low_fps, 1)} rss=${fmtCell(res.trial.rss_mb_steady, 1)}MB${maeNote}${res.trial.error ? ` err="${res.trial.error}"` : ""}`
     );
   }
 
@@ -3366,9 +3834,31 @@ async function executeRun(opts: RunOptions): Promise<number> {
     });
   }
 
+  if (opts.cleanVerify) {
+    for (const entry of armEntries) {
+      for (const t of entry.trials) {
+        t.verify_png_path = null;
+      }
+    }
+  }
+  for (const mw of detectRuntimeMismatches(armEntries)) {
+    runWarnings.add(mw);
+    console.warn(`[bench-ab] WARN: ${mw}`);
+  }
+
   const git = readLocalGitHead();
-  const sampleJava = javaPathForSlot(profile, "java25", opts.javaExe);
+  const java25Candidate = javaPathForSlot(profile, "java25", opts.javaExe, effectivePrismRoot);
+  const sampleJava = existsSync(java25Candidate) ? java25Candidate : java21Candidate;
   const hostInfo = probeLocalHost(opts.machine, sampleJava);
+  if (hostInfo.gl_version === null) {
+    for (const entry of armEntries) {
+      const hit = entry.trials.find((t) => typeof t.gl_version === "string" && t.gl_version.length > 0);
+      if (hit?.gl_version) {
+        hostInfo.gl_version = hit.gl_version;
+        break;
+      }
+    }
+  }
   const allComplete = armEntries.every((e) => e.status === "complete");
   const primaryGc: GcMode = opts.arms.every((a) => ARMS[a].gc === "zgc") ? "zgc" : "g1";
 
@@ -3410,11 +3900,31 @@ async function executeRun(opts: RunOptions): Promise<number> {
   writeFileSync(tmpOut, JSON.stringify(receipt, null, 2) + "\n", "utf8");
   renameSync(tmpOut, outAbs);
 
-  // Clean up run temp directory after archiving verification PNGs? Keep verify PNGs only if any failed or saved; remove empty run dir.
-  try {
-    rmSync(join(tempRoot, runId), { recursive: true, force: true });
-  } catch {
-    // Ignore cleanup errors
+  const runDir = join(tempRoot, runId);
+  if (opts.cleanVerify) {
+    try {
+      rmSync(runDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(`[bench-ab] WARN: Failed to remove run temp directory ${runDir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else {
+    let archivedCount = 0;
+    try {
+      if (existsSync(archiveDir)) {
+        archivedCount = readdirSync(archiveDir).filter((f) => f.endsWith(".png")).length;
+      }
+    } catch {
+      archivedCount = 0;
+    }
+    if (archivedCount === 0) {
+      try {
+        rmSync(runDir, { recursive: true, force: true });
+      } catch (err) {
+        console.warn(`[bench-ab] WARN: Failed to remove empty run temp directory ${runDir}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else if (!opts.asJson) {
+      console.log(`[bench-ab] Preserved ${archivedCount} verification PNG(s) in: ${archiveDir} (pass --clean-verify to delete)`);
+    }
   }
 
   if (opts.asJson) {
@@ -3890,6 +4400,303 @@ function runSelfTest(): number {
     return `${expected.length} conflicting process targets verified (case-insensitive, .exe stripped, selfPid excluded)`;
   });
 
+  check("fml_toml_early_window_and_probe_metadata", () => {
+    assert(ensureFmlEarlyWindowDisabled(null) === "earlyWindowControl = false\n", "null fml.toml");
+    assert(ensureFmlEarlyWindowDisabled("") === "earlyWindowControl = false\n", "empty fml.toml");
+    assert(ensureFmlEarlyWindowDisabled("earlyWindowControl = false\n") === "earlyWindowControl = false\n", "already false");
+    assert(
+      ensureFmlEarlyWindowDisabled("maxThreads = -1\nearlyWindowControl = true\nversionCheck = true\n") ===
+        "maxThreads = -1\nearlyWindowControl = false\nversionCheck = true\n",
+      "replaces top-level true"
+    );
+    assert(
+      ensureFmlEarlyWindowDisabled("#earlyWindowControl = false\nmaxThreads = -1\n") ===
+        "#earlyWindowControl = false\nmaxThreads = -1\nearlyWindowControl = false\n",
+      "ignores commented line and appends cleanly"
+    );
+    assert(
+      ensureFmlEarlyWindowDisabled("[section]\nearlyWindowControl = true\n") ===
+        "earlyWindowControl = false\n[section]\nearlyWindowControl = true\n",
+      "inserts at top-level before table header without altering section key"
+    );
+    assert(
+      ensureFmlEarlyWindowDisabled("a = 1\r\nearlyWindowControl = true\r\n") ===
+        "a = 1\r\nearlyWindowControl = false\r\n",
+      "preserves CRLF endings"
+    );
+    const planD = buildLaunchPlan({ machine: "air", arm: "D", width: 1920, height: 1080 });
+    const planF = buildLaunchPlan({ machine: "air", arm: "F", width: 1920, height: 1080 });
+    const planA = buildLaunchPlan({ machine: "air", arm: "A", width: 1920, height: 1080 });
+    assert(planD.fmlToml === "earlyWindowControl = false\n", "Arm D launch plan must include fmlToml");
+    assert(planF.fmlToml === "earlyWindowControl = false\n", "Arm F launch plan must include fmlToml");
+    assert(planA.fmlToml === null, "Arm A launch plan must not include fmlToml");
+    assert(planD.lwjglVersion === "3.3.3" && planD.javaSlot === "java21", "Arm D defaults to LWJGL 3.3.3 / java21");
+    assert(planA.lwjglVersion === "3.4.1" && planA.javaSlot === "java25", "Arm A defaults to LWJGL 3.4.1 / java25");
+
+    const meta = extractProbeTrialMetadata({
+      gl_vendor: "Apple",
+      gl_renderer: "Apple M4",
+      gl_version: "4.1 Metal - 90",
+      verify_png_written: true,
+      verify_png_sha256: "abc123",
+      hud_hidden: true,
+      hand_hidden: false,
+    });
+    assert(meta.gl_vendor === "Apple" && meta.gl_renderer === "Apple M4" && meta.gl_version === "4.1 Metal - 90", "GL strings extracted");
+    assert(meta.verify_png_written === true && meta.verify_png_sha256 === "abc123", "verify_png fields extracted");
+    assert(meta.hud_hidden === true && meta.hand_hidden === false, "hud/hand flags extracted");
+
+    const emptyMeta = extractProbeTrialMetadata({ gl_vendor: 42 });
+    assert(emptyMeta.gl_vendor === null && emptyMeta.verify_png_written === false && emptyMeta.hud_hidden === null, "invalid/missing metadata defaults safely");
+
+    // validateReceipt accepts new optional trial metadata and rejects bad types
+    const base = JSON.parse(readFileSync(DEFAULT_RECEIPT_PATH, "utf8")) as AbReceipt;
+    const withMeta = structuredClone(base);
+    withMeta.status = "invalid";
+    withMeta.protocol.runs_per_cell = 1;
+    withMeta.arms = [withMeta.arms[0]!];
+    withMeta.arms[0]!.status = "invalid";
+    withMeta.arms[0]!.trials = [
+      {
+        trial_index: 0,
+        schedule_index: 0,
+        status: "ok",
+        actual_gl_res: "1920x1080",
+        frame_count: 300,
+        avg_fps: 100,
+        median_fps: 100,
+        p1_low_fps: 90,
+        p5_low_fps: 95,
+        p95_low_fps: 110,
+        p1_ms: 9,
+        p5_ms: 9.5,
+        p50_ms: 10,
+        p95_ms: 10.5,
+        p99_ms: 11,
+        rss_mb_steady: 512,
+        rss_mb_peak: 600,
+        cold_startup_ms: 2000,
+        world_join_ms: 1000,
+        draw_calls_per_frame: null,
+        native_active: null,
+        gl_vendor: "Apple",
+        gl_renderer: "Apple M4",
+        gl_version: "4.1",
+        verify_png_written: true,
+        verify_png_sha256: "deadbeef",
+        verify_png_path: null,
+        verify_mae_vs_arm_a: 0.01,
+        verify_rgb_mae_vs_arm_a: 0.013333,
+        verify_rgba_mae_vs_arm_a: 0.01,
+        arm_java_version: "21.0.7",
+        arm_lwjgl_version: "3.3.3",
+        hud_hidden: true,
+        hand_hidden: true,
+        idle_cpu_pct: 1,
+        idle_gpu_pct: null,
+        thermal_pressure: "Nominal",
+        elapsed_ms: 5000,
+      },
+    ];
+    const okErrs = validateReceipt(withMeta);
+    assert(okErrs.length === 0, `validateReceipt rejected valid trial metadata: ${okErrs.join("; ")}`);
+    const badMeta = structuredClone(withMeta);
+    (badMeta.arms[0]!.trials[0] as unknown as Record<string, unknown>).verify_png_written = "yes";
+    assert(validateReceipt(badMeta).some((e) => e.includes("verify_png_written")), "validateReceipt must reject non-boolean verify_png_written");
+    return "fml.toml staging, LaunchPlan fields, probe metadata extraction, and receipt validation verified";
+  });
+
+  check("paired_runtime_overrides_and_mismatch_warnings", () => {
+    const ad = resolvePairedRuntimeOverrides(["A", "D"], { hasJava21: true, hasLwjgl333: true }, false);
+    assert(ad.overrides.A?.javaSlot === "java21" && ad.overrides.A?.lwjglVersion === "3.3.3", "A+D should auto-match Arm A to java21 + 3.3.3");
+    assert(ad.notes.length >= 1, "A+D pairing must emit a note");
+    const matchedA = buildLaunchPlan({ machine: "air", arm: "A", width: 1920, height: 1080, ...ad.overrides.A });
+    assert(matchedA.javaSlot === "java21" && matchedA.lwjglVersion === "3.3.3", "buildLaunchPlan applies runtime override");
+
+    const abcd = resolvePairedRuntimeOverrides(["A", "B", "C", "D"], { hasJava21: true, hasLwjgl333: true }, false);
+    assert(Object.keys(abcd.overrides).length === 0, "A+B+C+D must not downgrade Arm A away from Marrow B/C");
+
+    const adExp = resolvePairedRuntimeOverrides(["A", "D"], { hasJava21: true, hasLwjgl333: true }, true);
+    assert(adExp.overrides.A?.javaSlot === undefined && adExp.overrides.A?.lwjglVersion === "3.3.3", "explicit --java keeps java slot and matches LWJGL");
+
+    const adMiss = resolvePairedRuntimeOverrides(["A", "D"], { hasJava21: false, hasLwjgl333: false }, false);
+    assert(Object.keys(adMiss.overrides).length === 0 && adMiss.notes.length === 2, "missing runtimes produce notes without overriding");
+
+    const makeEntry = (arm: ArmId, javaVer: string, lwjglVer: string): ArmReceiptEntry => ({
+      arm,
+      machine: "air",
+      label: ARMS[arm].label,
+      mc_version: "1.21.1",
+      loader: ARMS[arm].loader,
+      shader_pack: null,
+      requested_res: "1920x1080",
+      actual_gl_res: "1920x1080",
+      status: "complete",
+      mods_sha256: {},
+      median: emptyMedian(),
+      trials: [
+        {
+          trial_index: 0,
+          schedule_index: 0,
+          status: "ok",
+          actual_gl_res: "1920x1080",
+          frame_count: 1,
+          avg_fps: 60,
+          median_fps: 60,
+          p1_low_fps: 60,
+          p5_low_fps: 60,
+          p95_low_fps: 60,
+          p1_ms: 16,
+          p5_ms: 16,
+          p50_ms: 16,
+          p95_ms: 16,
+          p99_ms: 16,
+          rss_mb_steady: 100,
+          rss_mb_peak: 100,
+          cold_startup_ms: 100,
+          world_join_ms: 100,
+          draw_calls_per_frame: null,
+          native_active: null,
+          verify_png_sha256: null,
+          verify_mae_vs_arm_a: null,
+          arm_java_version: javaVer,
+          arm_lwjgl_version: lwjglVer,
+          idle_cpu_pct: 1,
+          idle_gpu_pct: null,
+          thermal_pressure: "Nominal",
+          elapsed_ms: 100,
+        },
+      ],
+    });
+    const matchedWarnings = detectRuntimeMismatches([makeEntry("A", "21.0.7", "3.3.3"), makeEntry("D", "21.0.7", "3.3.3")]);
+    assert(matchedWarnings.length === 0, `Matched runtimes must emit 0 warnings, got ${matchedWarnings.join("; ")}`);
+    const mismatchWarnings = detectRuntimeMismatches([makeEntry("A", "25.0.1", "3.4.1"), makeEntry("D", "21.0.7", "3.3.3")]);
+    assert(
+      mismatchWarnings.length === 1 &&
+        mismatchWarnings[0]!.includes("Java differs") &&
+        mismatchWarnings[0]!.includes("LWJGL differs"),
+      `Expected Java+LWJGL mismatch warning, got ${JSON.stringify(mismatchWarnings)}`
+    );
+    return "paired runtime matching (A+D) and mismatch detection (A+B+C+D) verified";
+  });
+
+  check("png_rgb_and_rgba_mae", () => {
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (bytes: Uint8Array): number => {
+      let c = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type: string, data: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length, false);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(data, 8);
+      dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)), false);
+      return out;
+    };
+    const makePng = (w: number, h: number, pixels: Uint8Array, colorType: 2 | 6 = 6, filter: 0 | 1 | 2 | 3 | 4 = 0): Uint8Array => {
+      const bpp = colorType === 6 ? 4 : 3;
+      const stride = w * bpp;
+      const raw = new Uint8Array(h * (stride + 1));
+      for (let y = 0; y < h; y++) {
+        raw[y * (stride + 1)] = filter;
+        for (let x = 0; x < stride; x++) {
+          const cur = pixels[y * stride + x]!;
+          const a = x >= bpp ? pixels[y * stride + x - bpp]! : 0;
+          const b = y > 0 ? pixels[(y - 1) * stride + x]! : 0;
+          const c = x >= bpp && y > 0 ? pixels[(y - 1) * stride + x - bpp]! : 0;
+          let enc = cur;
+          if (filter === 1) enc = (cur - a) & 0xff;
+          else if (filter === 2) enc = (cur - b) & 0xff;
+          else if (filter === 3) enc = (cur - ((a + b) >>> 1)) & 0xff;
+          else if (filter === 4) enc = (cur - paethPredictor(a, b, c)) & 0xff;
+          raw[y * (stride + 1) + 1 + x] = enc;
+        }
+      }
+      const ihdr = new Uint8Array(13);
+      const idv = new DataView(ihdr.buffer);
+      idv.setUint32(0, w, false);
+      idv.setUint32(4, h, false);
+      ihdr[8] = 8;
+      ihdr[9] = colorType;
+      const sig = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      return Buffer.concat([sig, chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", new Uint8Array(0))]);
+    };
+
+    const scratch = mkdtempSync(join(tmpdir(), "marrow-bench-png-"));
+    try {
+      const aPx = Uint8Array.from([
+        10, 20, 30, 0,
+        40, 50, 60, 0,
+        70, 80, 90, 0,
+        100, 110, 120, 0,
+      ]);
+      const bPx = Uint8Array.from([
+        10, 20, 30, 255,
+        40, 50, 60, 255,
+        70, 80, 90, 255,
+        100, 110, 120, 255,
+      ]);
+      const cPx = Uint8Array.from([
+        20, 20, 30, 255,
+        40, 50, 60, 255,
+        70, 80, 90, 255,
+        100, 110, 120, 255,
+      ]);
+      const rgbPx = Uint8Array.from([
+        10, 20, 30,
+        40, 50, 60,
+        70, 80, 90,
+        100, 110, 120,
+      ]);
+      const pA = join(scratch, "a.png");
+      const pB = join(scratch, "b.png");
+      const pC = join(scratch, "c.png");
+      const pRgb = join(scratch, "rgb.png");
+      const pSmall = join(scratch, "small.png");
+      writeFileSync(pA, makePng(2, 2, aPx, 6, 0));
+      writeFileSync(pB, makePng(2, 2, bPx, 6, 4));
+      writeFileSync(pC, makePng(2, 2, cPx, 6, 3));
+      writeFileSync(pRgb, makePng(2, 2, rgbPx, 2, 1));
+      writeFileSync(pSmall, makePng(1, 1, Uint8Array.from([1, 2, 3, 255]), 6, 0));
+
+      const alphaOnly = computePngRgbRgbaMae(pA, pB);
+      assertClose(alphaOnly.rgb_mae, 0, 1e-12, "alpha-only diff rgb_mae");
+      assertClose(alphaOnly.rgba_mae, 0.25, 1e-12, "alpha-only diff rgba_mae");
+
+      const rgbDiff = computePngRgbRgbaMae(pB, pC);
+      assertClose(rgbDiff.rgb_mae, 10 / (4 * 3 * 255), 1e-12, "rgb diff rgb_mae");
+      assertClose(rgbDiff.rgba_mae, 10 / (4 * 4 * 255), 1e-12, "rgb diff rgba_mae");
+
+      const rgbVsRgba = computePngRgbRgbaMae(pRgb, pB);
+      assertClose(rgbVsRgba.rgb_mae, 0, 1e-12, "colorType 2 vs 6 rgb_mae");
+      assertClose(rgbVsRgba.rgba_mae, 0, 1e-12, "colorType 2 vs 6 rgba_mae");
+
+      const dimDiff = computePngRgbRgbaMae(pA, pSmall);
+      assert(dimDiff.dimension_mismatch && dimDiff.rgb_mae === 1 && dimDiff.rgba_mae === 1, "dimension mismatch returns 1");
+
+      // Cross-check comparePngFiles against marrow diff-png when installed
+      const viaMarrow = comparePngFiles(pA, pB, { allowedRoot: scratch, threshold: 0.001 });
+      if (viaMarrow.skippedReason === null) {
+        assertClose(viaMarrow.rgb_mae!, 0, 1e-9, "comparePngFiles alpha-only rgb_mae");
+        assertClose(viaMarrow.rgba_mae!, 0.25, 1e-6, "comparePngFiles alpha-only rgba_mae");
+        assertClose(viaMarrow.mae!, 0.25, 1e-6, "comparePngFiles mae matches rgba_mae");
+      }
+      return viaMarrow.skippedReason === null
+        ? "rgb_mae + rgba_mae verified (filters 0/1/3/4, colorType 2/6, cross-checked with marrow diff-png)"
+        : "rgb_mae + rgba_mae verified (filters 0/1/3/4, colorType 2/6; marrow CLI not present)";
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   let failed = 0;
   for (const r of results) {
     console.log(`[${r.ok ? "PASS" : "FAIL"}] ${r.name}: ${r.detail}`);
@@ -3943,7 +4750,7 @@ function printDryRun(plan: LaunchPlan, asJson: boolean): void {
   }
   console.log(`=== Dry Run: Arm ${plan.arm} (${plan.label}) on ${plan.machine} ===`);
   console.log(`MC Version:     ${plan.mcVersion} (assetIndex=${plan.assetIndex})`);
-  console.log(`Loader:         ${plan.loader}`);
+  console.log(`Loader:         ${plan.loader} (LWJGL ${plan.lwjglVersion}, Java slot ${plan.javaSlot})`);
   console.log(
     `Resolution:     ${plan.width}x${plan.height}${plan.displayScale !== 1 ? ` (logical ${plan.logicalWidth}x${plan.logicalHeight} @ ${plan.displayScale}x)` : ""} (fullscreen=${plan.fullscreen})`
   );
@@ -3976,6 +4783,10 @@ function printDryRun(plan: LaunchPlan, asJson: boolean): void {
   console.log(plan.commandString);
   console.log("\n--- Pinned options.txt ---");
   process.stdout.write(plan.optionsTxt);
+  if (plan.fmlToml !== null) {
+    console.log("\n--- Staged config/fml.toml ---");
+    process.stdout.write(plan.fmlToml);
+  }
   console.log("\n--- Staged config/marrow.bcfg ---");
   process.stdout.write(plan.marrowBcfg);
 }
@@ -3993,7 +4804,7 @@ function printUsage(): void {
   bun tests/bench/bench_ab.ts --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]
   bun tests/bench/bench_ab.ts --summarize <receipt.json> [--all]
   bun tests/bench/bench_ab.ts --self-test
-  bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--shaderpacks-dir <dir>] [--no-dgpu] [--force] [--allow-busy]`);
+  bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--shaderpacks-dir <dir>] [--no-dgpu] [--clean-verify] [--force] [--allow-busy]`);
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -4036,6 +4847,7 @@ async function main(argv: string[]): Promise<number> {
   let strict = false;
   let force = false;
   let allowBusy = false;
+  let cleanVerify = false;
   let showAll = false;
   let asJson = false;
 
@@ -4087,6 +4899,7 @@ async function main(argv: string[]): Promise<number> {
     else if (a === "--strict") strict = true;
     else if (a === "--force") force = true;
     else if (a === "--allow-busy") allowBusy = true;
+    else if (a === "--clean-verify") cleanVerify = true;
     else if (a === "--all") showAll = true;
     else if (a === "--json") asJson = true;
     else if (a === "--interleave") {
@@ -4213,6 +5026,7 @@ async function main(argv: string[]): Promise<number> {
     outPath,
     force,
     allowBusy,
+    cleanVerify,
     idleSampleMs: sampleMs,
     prismRoot,
     tempRoot,

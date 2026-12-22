@@ -36,6 +36,8 @@ public final class BenchProbeSelfTest {
             testWarmupCountAndJsonFormat(tmp);
             testNestedSwapGuard(tmp);
             testWorldWaitAndViewport(tmp);
+            testEarlyDisplayThreadIgnored(tmp);
+            testHideHudAndHand(tmp);
             testSyntheticClassfilePatchAndVerify();
             testPngEncoderRoundTrip();
             testJsonEscape();
@@ -230,6 +232,342 @@ public final class BenchProbeSelfTest {
         BenchProbeAgent.Hook.onGlfw(0L);
         check(Files.isRegularFile(out), "world trial finished after settle+warmup+frames");
         BenchProbeAgent.Hook.setMc(null, null);
+        clearProbeProps();
+    }
+
+    public static final class FakeOptions {
+        public boolean hideGui;
+    }
+
+    public static final class FakeGameRenderer {
+        public boolean renderHand = true;
+        public int setCalls;
+        public void setRenderHand(boolean v) {
+            setCalls++;
+            renderHand = v;
+        }
+    }
+
+    public static final class FakeMcWithHud {
+        public static FakeMcWithHud INST;
+        public Object level;
+        public Object screen;
+        private Object overlay;
+        private Thread gameThread;
+        public final FakeOptions options = new FakeOptions();
+        public final FakeGameRenderer gameRenderer = new FakeGameRenderer();
+        public static FakeMcWithHud getInstance() { return INST; }
+    }
+
+    public static final class FakeMcNoHandToggle {
+        public static FakeMcNoHandToggle INST;
+        public Object level;
+        public Object screen;
+        private Object overlay;
+        public final FakeOptions options = new FakeOptions();
+        public static FakeMcNoHandToggle getInstance() { return INST; }
+    }
+
+    private static void runOnNamedThread(String name, Runnable task) throws Throwable {
+        final Throwable[] err = new Throwable[1];
+        Thread t = new Thread(() -> {
+            try {
+                task.run();
+            } catch (Throwable x) {
+                err[0] = x;
+            }
+        }, name);
+        t.start();
+        t.join(10_000L);
+        check(!t.isAlive(), "thread finished within timeout: " + name);
+        if (err[0] != null) throw err[0];
+    }
+
+    private static void testEarlyDisplayThreadIgnored(Path tmp) throws Throwable {
+        check(BenchProbeAgent.transformClass("net/neoforged/fml/earlydisplay/DisplayWindow", new byte[64]) == null,
+            "earlydisplay DisplayWindow bytecode untouched");
+        check(BenchProbeAgent.Hook.isIgnoredThread(null), "null thread ignored");
+        for (String ignored : new String[] {
+            "pool-2-thread-1", "pool-1-thread-4", "FML-early-worker", "fml-client-1",
+            "earlydisplay-0", "EarlyWindowRender", "ForkJoinPool.commonPool-worker-1",
+            "Worker-Main-1", "bootstrap-1"
+        }) {
+            check(BenchProbeAgent.Hook.isIgnoredThread(new Thread(() -> {}, ignored)),
+                "thread must be ignored: " + ignored);
+        }
+        for (String allowed : new String[] { "Render thread", "Client thread", "main" }) {
+            check(!BenchProbeAgent.Hook.isIgnoredThread(new Thread(() -> {}, allowed)),
+                "thread must be allowed: " + allowed);
+        }
+
+        clearProbeProps();
+        Path out = tmp.resolve("early-world.json");
+        System.setProperty("bench.probe.warmup", "3");
+        System.setProperty("bench.probe.frames", "5");
+        System.setProperty("bench.probe.settle", "2");
+        System.setProperty("bench.probe.width", "1920");
+        System.setProperty("bench.probe.height", "1080");
+        System.setProperty("bench.probe.out", out.toString());
+        System.setProperty("bench.probe.quit", "false");
+        System.setProperty("bench.probe.world", "blood_bench");
+        BenchProbeAgent.Hook.setMc(null, null);
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        System.setOut(new PrintStream(cap, true, StandardCharsets.UTF_8));
+        try {
+            BenchProbeAgent.Hook.init();
+            // 1. Swaps on pool-2-thread-1 / FML / earlydisplay before Minecraft loads must do nothing
+            for (String tn : new String[] { "pool-2-thread-1", "FML-early-worker", "earlydisplay-render" }) {
+                runOnNamedThread(tn, () -> {
+                    for (int i = 0; i < 40; i++) BenchProbeAgent.Hook.onGlfw(99L);
+                });
+            }
+            check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                "earlydisplay thread must not emit splash_done");
+            check(BenchProbeAgent.Hook.state == 0, "earlydisplay thread must keep state=0, got " + BenchProbeAgent.Hook.state);
+            check(BenchProbeAgent.Hook.count == 0, "earlydisplay thread must keep count=0, got " + BenchProbeAgent.Hook.count);
+            check(!Files.exists(out), "earlydisplay thread must not write trial.json");
+
+            // 2. Swaps even on Render thread before Minecraft loads (waitWorld=true) must do nothing
+            runOnNamedThread("Render thread", () -> {
+                for (int i = 0; i < 20; i++) BenchProbeAgent.Hook.onGlfw(99L);
+            });
+            check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                "pre-Minecraft Render thread swap must not emit splash_done when waitWorld=true");
+            check(BenchProbeAgent.Hook.state == 0 && BenchProbeAgent.Hook.count == 0,
+                "pre-Minecraft swap must leave state=0, count=0");
+
+            // 3. Minecraft class registered, but getInstance() is still null
+            FakeMcWithHud.INST = null;
+            BenchProbeAgent.Hook.setMc(FakeMcWithHud.class.getName(), FakeMcWithHud.class.getClassLoader());
+            runOnNamedThread("Render thread", () -> {
+                for (int i = 0; i < 10; i++) BenchProbeAgent.Hook.onGlfw(42L);
+            });
+            check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                "null Minecraft.getInstance() must not emit splash_done");
+
+            // 4. Instance exists, gameThread null (mid-constructor) -> must still wait
+            FakeMcWithHud mc = new FakeMcWithHud();
+            mc.screen = new Object();
+            FakeMcWithHud.INST = mc;
+            runOnNamedThread("Render thread", () -> {
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(42L);
+            });
+            check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                "null gameThread (mid-init) must not emit splash_done");
+
+            // 5. Run the real render lifecycle on a dedicated Render thread while hammering pool-2-thread-1
+            runOnNamedThread("Render thread", () -> {
+                mc.gameThread = Thread.currentThread();
+                // Wrong non-pool thread must also be rejected via gameThread check
+                try {
+                    runOnNamedThread("Thread-99", () -> {
+                        for (int i = 0; i < 15; i++) BenchProbeAgent.Hook.onGlfw(88L);
+                    });
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+                check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                    "mismatched gameThread must not emit splash_done");
+
+                // Overlay still active -> no splash_done
+                mc.overlay = new Object();
+                for (int i = 0; i < 5; i++) BenchProbeAgent.Hook.onGlfw(42L);
+                check(!cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                    "active overlay must block splash_done");
+
+                // Overlay cleared on title screen -> splash_done emitted once
+                mc.overlay = null;
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(cap.toString(StandardCharsets.UTF_8).contains("[BenchProbe] splash_done"),
+                    "clearing overlay on title screen must emit splash_done");
+                check(BenchProbeAgent.Hook.state == 0, "still waiting for world on title screen");
+
+                try { Thread.sleep(3L); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+
+                // Enter world: settle=2, warmup=3, frames=5 (10 real swaps total)
+                mc.level = new Object();
+                mc.screen = null;
+                // 1st settle swap on Render thread, then hammer pool-2-thread-1
+                BenchProbeAgent.Hook.onGlfw(42L);
+                try {
+                    runOnNamedThread("pool-2-thread-1", () -> {
+                        for (int i = 0; i < 50; i++) BenchProbeAgent.Hook.onGlfw(42L);
+                    });
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+                check(BenchProbeAgent.Hook.state == 0, "pool-2-thread-1 must not advance settle");
+
+                // 2nd settle swap -> enters warmup (state=1)
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(BenchProbeAgent.Hook.state == 1, "entered warmup after 2 real settle swaps");
+                // Hammer pool-2-thread-1 during warmup: must NOT decrement warmLeft
+                try {
+                    runOnNamedThread("pool-2-thread-1", () -> {
+                        for (int i = 0; i < 50; i++) BenchProbeAgent.Hook.onGlfw(42L);
+                    });
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+                check(BenchProbeAgent.Hook.state == 1 && BenchProbeAgent.Hook.count == 0,
+                    "pool-2-thread-1 must not decrement warmup counter");
+
+                // 2 of 3 real warmup swaps -> still in state 1
+                BenchProbeAgent.Hook.onGlfw(42L);
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(BenchProbeAgent.Hook.state == 1, "still warming up after 2/3 real swaps");
+                // 3rd real warmup swap -> enters measuring (state=2)
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(BenchProbeAgent.Hook.state == 2 && BenchProbeAgent.Hook.count == 0, "entered measuring state");
+
+                // Record 2 real frames, then hammer pool-2-thread-1 during measurement
+                BenchProbeAgent.Hook.onGlfw(42L);
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(BenchProbeAgent.Hook.count == 2, "2 real frames recorded");
+                try {
+                    runOnNamedThread("pool-2-thread-1", () -> {
+                        for (int i = 0; i < 50; i++) BenchProbeAgent.Hook.onGlfw(42L);
+                    });
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+                check(BenchProbeAgent.Hook.count == 2, "pool-2-thread-1 must not increment frame count");
+                check(!Files.exists(out), "trial.json not written early");
+
+                // Finish remaining 3 real frames
+                BenchProbeAgent.Hook.onGlfw(42L);
+                BenchProbeAgent.Hook.onGlfw(42L);
+                check(!Files.exists(out), "trial.json not written before 5th real frame");
+                BenchProbeAgent.Hook.onGlfw(42L);
+            });
+
+            check(Files.isRegularFile(out), "trial.json written after exact real-thread swaps");
+            String json = Files.readString(out, StandardCharsets.UTF_8);
+            Matcher jm = Pattern.compile("\"world_join_ms\":([0-9]+\\.[0-9]{2})").matcher(json);
+            check(jm.find() && Double.parseDouble(jm.group(1)) > 0.0,
+                "world_join_ms must be > 0 after real splash->world transition: " + json);
+
+            // 6. waitWorld=false: pool-2-thread-1 must STILL be ignored; markEarlyDisplay blocks main until setMc
+            cap.reset();
+            Path out2 = tmp.resolve("early-noworld.json");
+            clearProbeProps();
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", out2.toString());
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.setMc(null, null);
+            BenchProbeAgent.Hook.init();
+            runOnNamedThread("pool-2-thread-1", () -> {
+                for (int i = 0; i < 20; i++) BenchProbeAgent.Hook.onGlfw(1L);
+            });
+            check(BenchProbeAgent.Hook.state == 0 && BenchProbeAgent.Hook.count == 0 && !Files.exists(out2),
+                "waitWorld=false must still ignore pool-2-thread-1");
+            BenchProbeAgent.Hook.markEarlyDisplay();
+            for (int i = 0; i < 10; i++) BenchProbeAgent.Hook.onGlfw(1L);
+            check(BenchProbeAgent.Hook.state == 0 && !Files.exists(out2),
+                "markEarlyDisplay must gate swaps on main until setMc is called");
+            BenchProbeAgent.Hook.setMc(FakeMc.class.getName(), FakeMc.class.getClassLoader());
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(1L);
+            check(Files.isRegularFile(out2), "waitWorld=false completes after setMc is called");
+        } finally {
+            System.setOut(origOut);
+            BenchProbeAgent.Hook.setMc(null, null);
+            FakeMcWithHud.INST = null;
+            clearProbeProps();
+        }
+    }
+
+    private static void testHideHudAndHand(Path tmp) throws Throwable {
+        clearProbeProps();
+        try {
+            // 1. Both hideHud and hideHand enabled
+            runOnNamedThread("Render thread", () -> {
+                try {
+                    Path out = tmp.resolve("hud-both.json");
+                    FakeMcWithHud mc = new FakeMcWithHud();
+                    mc.gameThread = Thread.currentThread();
+                    mc.level = new Object();
+                    FakeMcWithHud.INST = mc;
+                    System.setProperty("bench.probe.warmup", "1");
+                    System.setProperty("bench.probe.frames", "2");
+                    System.setProperty("bench.probe.settle", "1");
+                    System.setProperty("bench.probe.world", "blood_bench");
+                    System.setProperty("bench.probe.hideHud", "true");
+                    System.setProperty("bench.probe.hideHand", "true");
+                    System.setProperty("bench.probe.out", out.toString());
+                    System.setProperty("bench.probe.quit", "false");
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcWithHud.class.getName(), FakeMcWithHud.class.getClassLoader());
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(mc.options.hideGui, "hideGui must be set true");
+                    check(!mc.gameRenderer.renderHand, "renderHand must be set false");
+                    check(mc.gameRenderer.setCalls == 1, "setRenderHand called once, got " + mc.gameRenderer.setCalls);
+                    String j = Files.readString(out, StandardCharsets.UTF_8);
+                    check(j.contains("\"hud_hidden\":true") && j.contains("\"hand_hidden\":true"),
+                        "trial.json records hud_hidden/hand_hidden true: " + j);
+
+                    // 2. hideHand only (hideHud=false)
+                    Path outHand = tmp.resolve("hud-hand-only.json");
+                    FakeMcWithHud mc2 = new FakeMcWithHud();
+                    mc2.gameThread = Thread.currentThread();
+                    mc2.level = new Object();
+                    FakeMcWithHud.INST = mc2;
+                    System.setProperty("bench.probe.hideHud", "false");
+                    System.setProperty("bench.probe.hideHand", "true");
+                    System.setProperty("bench.probe.out", outHand.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcWithHud.class.getName(), FakeMcWithHud.class.getClassLoader());
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(!mc2.options.hideGui, "hideGui stays false when hideHud=false");
+                    check(!mc2.gameRenderer.renderHand, "renderHand becomes false when hideHand=true");
+                    String j2 = Files.readString(outHand, StandardCharsets.UTF_8);
+                    check(j2.contains("\"hud_hidden\":false") && j2.contains("\"hand_hidden\":true"),
+                        "trial.json records hand-only hidden: " + j2);
+
+                    // 3. Both false (default)
+                    Path outNone = tmp.resolve("hud-none.json");
+                    FakeMcWithHud mc3 = new FakeMcWithHud();
+                    mc3.gameThread = Thread.currentThread();
+                    mc3.level = new Object();
+                    FakeMcWithHud.INST = mc3;
+                    System.clearProperty("bench.probe.hideHud");
+                    System.clearProperty("bench.probe.hideHand");
+                    System.setProperty("bench.probe.out", outNone.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcWithHud.class.getName(), FakeMcWithHud.class.getClassLoader());
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(!mc3.options.hideGui && mc3.gameRenderer.renderHand && mc3.gameRenderer.setCalls == 0,
+                        "default leaves HUD and hand untouched");
+                    String j3 = Files.readString(outNone, StandardCharsets.UTF_8);
+                    check(j3.contains("\"hud_hidden\":false") && j3.contains("\"hand_hidden\":false"),
+                        "trial.json records hud_hidden/hand_hidden false: " + j3);
+
+                    // 4. MC 26.1.2-style class without GameRenderer.setRenderHand: hideGui hides both
+                    Path out26 = tmp.resolve("hud-no-toggle.json");
+                    FakeMcNoHandToggle mc4 = new FakeMcNoHandToggle();
+                    mc4.level = new Object();
+                    FakeMcNoHandToggle.INST = mc4;
+                    System.setProperty("bench.probe.hideHud", "true");
+                    System.setProperty("bench.probe.hideHand", "true");
+                    System.setProperty("bench.probe.out", out26.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcNoHandToggle.class.getName(), FakeMcNoHandToggle.class.getClassLoader());
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(mc4.options.hideGui, "hideGui set true when no separate hand toggle");
+                    String j4 = Files.readString(out26, StandardCharsets.UTF_8);
+                    check(j4.contains("\"hud_hidden\":true") && j4.contains("\"hand_hidden\":true"),
+                        "hideGui counts for both hud_hidden and hand_hidden when setRenderHand absent: " + j4);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            FakeMcWithHud.INST = null;
+            FakeMcNoHandToggle.INST = null;
+            clearProbeProps();
+        }
     }
 
     public static final class SyntheticTarget {
@@ -357,6 +695,9 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.delayFrames");
         System.clearProperty("bench.probe.settle");
         System.clearProperty("bench.probe.waitWorld");
+        System.clearProperty("bench.probe.world");
+        System.clearProperty("bench.probe.hideHud");
+        System.clearProperty("bench.probe.hideHand");
     }
 
     private static byte[] parseAndVerifyPng(byte[] png, int expW, int expH) throws Exception {
@@ -653,7 +994,13 @@ public final class BenchProbeSelfTest {
             check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored to GL_BACK");
             check(Files.isRegularFile(pngPath), "verifyPng written atomically");
             byte[] pngBytes = Files.readAllBytes(pngPath);
-            assertVerticallyFlipped(pattern, parseAndVerifyPng(pngBytes, w, h), w, h);
+            byte[] expectedOpaque = pattern.clone();
+            for (int i = 3; i < expectedOpaque.length; i += 4) expectedOpaque[i] = (byte) 0xFF;
+            byte[] decoded = parseAndVerifyPng(pngBytes, w, h);
+            assertVerticallyFlipped(expectedOpaque, decoded, w, h);
+            for (int i = 3; i < decoded.length; i += 4) {
+                check((decoded[i] & 0xFF) == 255, "verifyPng alpha byte at " + i + " must be 255, got " + (decoded[i] & 0xFF));
+            }
             String expSha = sha256Hex(pngBytes);
             String json = Files.readString(out, StandardCharsets.UTF_8);
             check(json.contains("\"gl_vendor\":\"Acme \\\"GPU\\\"\\\\Lab\""), "gl_vendor escaped: " + json);
@@ -730,6 +1077,22 @@ public final class BenchProbeSelfTest {
             for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
             String dj = Files.readString(defOut, StandardCharsets.UTF_8);
             check(dj.contains("\"gl_vendor\":\"Acme \\\"GPU\\\"\\\\Lab\""), "deferred GL info populated in finish(): " + dj);
+
+            // 6. All-zero framebuffer alpha (vanilla 1.21.1 on Metal/GL) becomes opaque 255 in verify.png
+            reset.invoke(null);
+            byte[] zeroAlpha = pattern.clone();
+            for (int i = 3; i < zeroAlpha.length; i += 4) zeroAlpha[i] = 0;
+            gl.getField("pixels").set(null, zeroAlpha);
+            Path zaPng = runDir.resolve("verify-zero-alpha.png");
+            Path zaOut = runDir.resolve("trial-zero-alpha.json");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", zaOut.toString());
+            System.setProperty("bench.probe.verifyPng", zaPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            byte[] zaDecoded = parseAndVerifyPng(Files.readAllBytes(zaPng), w, h);
+            assertVerticallyFlipped(expectedOpaque, zaDecoded, w, h);
         } finally {
             BenchProbeAgent.Hook.setGlLoader(null);
             clearProbeProps();

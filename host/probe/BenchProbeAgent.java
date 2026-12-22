@@ -18,7 +18,7 @@ import java.util.zip.DeflaterOutputStream;
 public final class BenchProbeAgent {
     private static final String HOOK_BIN = "com.marrow.probe.BenchProbeAgent$Hook", HOOK_INT = "com/marrow/probe/BenchProbeAgent$Hook";
     private static Class<?> hookClass;
-    private static Method mSetSwap, mSetGl, mSetMc;
+    private static Method mSetSwap, mSetGl, mSetMc, mSetEarly;
     private BenchProbeAgent() {}
 
     public static void premain(String args, Instrumentation inst) {
@@ -33,6 +33,7 @@ public final class BenchProbeAgent {
             mSetSwap = hookClass.getMethod("setSwapLoader", ClassLoader.class);
             mSetGl = hookClass.getMethod("setGlLoader", ClassLoader.class);
             mSetMc = hookClass.getMethod("setMc", String.class, ClassLoader.class);
+            mSetEarly = hookClass.getMethod("markEarlyDisplay");
             inst.addTransformer((ClassFileTransformer) Proxy.newProxyInstance(
                 BenchProbeAgent.class.getClassLoader(), new Class<?>[] { ClassFileTransformer.class },
                 (p, m, a) -> "transform".equals(m.getName())
@@ -51,6 +52,10 @@ public final class BenchProbeAgent {
     }
     private static byte[] onTransform(Instrumentation inst, Object mod, ClassLoader cl, String name, byte[] buf) {
         if (name == null || buf == null) return null;
+        if (name.startsWith("net/neoforged/fml/earlydisplay/") || name.startsWith("net/minecraftforge/fml/earlydisplay/")) {
+            call(mSetEarly);
+            return null;
+        }
         if ("org/lwjgl/opengl/GL11".equals(name)) { call(mSetGl, cl); return null; }
         boolean namedMc = "net/minecraft/client/Minecraft".equals(name);
         if (namedMc || "fgo".equals(name) || "bao".equals(name)) { openModule(inst, mod, hookClass, namedMc); call(mSetMc, name.replace('/', '.'), cl); return null; }
@@ -64,13 +69,24 @@ public final class BenchProbeAgent {
     private static void openModule(Instrumentation inst, Object mod, Class<?> target, boolean openMc) {
         if (inst == null || mod == null || target == null) return;
         try {
-            if (!((Boolean) mod.getClass().getMethod("isNamed").invoke(mod)).booleanValue()) return;
+            Class<?> modCls = mod.getClass();
+            if (!((Boolean) modCls.getMethod("isNamed").invoke(mod)).booleanValue()) return;
             Set<?> reads = Collections.singleton(Class.class.getMethod("getModule").invoke(target));
-            Map<?, ?> empty = Collections.emptyMap(), opens = openMc ? Collections.singletonMap("net.minecraft.client", reads) : empty;
-            Instrumentation.class.getMethod("redefineModule", mod.getClass(), Set.class, Map.class, Map.class, Set.class, Map.class)
-                .invoke(inst, mod, reads, empty, opens, Collections.emptySet(), empty);
+            Map<?, ?> empty = Collections.emptyMap();
+            Map<String, Set<?>> opens = emptyMapStrSet();
+            if (openMc) {
+                Set<?> pkgs = (Set<?>) modCls.getMethod("getPackages").invoke(mod);
+                if (pkgs != null && (pkgs.contains("net.minecraft.client") || pkgs.contains("net.minecraft.client.renderer"))) {
+                    opens = new HashMap<String, Set<?>>();
+                    if (pkgs.contains("net.minecraft.client")) opens.put("net.minecraft.client", reads);
+                    if (pkgs.contains("net.minecraft.client.renderer")) opens.put("net.minecraft.client.renderer", reads);
+                }
+            }
+            Instrumentation.class.getMethod("redefineModule", modCls, Set.class, Map.class, Map.class, Set.class, Map.class)
+                .invoke(inst, mod, reads, opens, opens, Collections.emptySet(), empty);
         } catch (Throwable t) { System.err.println("[BenchProbe] openModule failed: " + t); }
     }
+    private static Map<String, Set<?>> emptyMapStrSet() { return Collections.emptyMap(); }
 
     /** Renames a static method to $$probe$<name> and adds a branchless wrapper calling Hook.<hook>. */
     public static byte[] patchStatic(byte[] b, String name, String desc, String hook) {
@@ -148,14 +164,18 @@ public final class BenchProbeAgent {
         public static long[] samples = new long[300];
         public static long prevNs;
         public static int count;
-        private static int kind, warmLeft, warmCfg, reqW, reqH, glW, glH, delay, settleNeed, settleCur, boot, mcState, glInfoState, warnMask;
+        private static int kind, warmLeft, warmCfg, reqW, reqH, glW, glH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
         private static long startNs, splashNs, lastWin, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
         private static double coldMs, joinMs;
-        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten;
-        private static String outPath, verifyPngPath, verifyPngSha256, mcName, glVendor, glRenderer, glVersion;
-        private static ClassLoader swapCl, glCl, mcCl;
-        private static Method mInst;
-        private static Field fLvl, fScr, fOv;
+        private static volatile boolean earlyDisplaySeen;
+        private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden;
+        private static volatile String mcName;
+        private static volatile ClassLoader mcCl;
+        private static volatile Thread renderThread;
+        private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
+        private static ClassLoader swapCl, glCl;
+        private static Method mInst, mSetRenderHand;
+        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer;
 
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0); samples = new long[pInt("frames", 300, 1)];
@@ -164,53 +184,201 @@ public final class BenchProbeAgent {
             verifyPngPath = System.getProperty("bench.probe.verifyPng", "");
             quit = Boolean.parseBoolean(System.getProperty("bench.probe.quit", "true"));
             waitWorld = Boolean.parseBoolean(System.getProperty("bench.probe.waitWorld", "true")) && !System.getProperty("bench.probe.world", "").isEmpty();
-            state = kind = count = glW = glH = settleCur = boot = mcState = glInfoState = warnMask = 0; warmLeft = warmCfg;
+            hideHud = Boolean.parseBoolean(System.getProperty("bench.probe.hideHud", "false"));
+            hideHand = Boolean.parseBoolean(System.getProperty("bench.probe.hideHand", "false"));
+            state = kind = count = glW = glH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
             lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
-            splashDone = finished = verifyPngWritten = false;
+            splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
-            mInst = null; fLvl = fScr = fOv = null; startNs = splashNs = prevNs = System.nanoTime();
+            renderThread = null;
+            mInst = mSetRenderHand = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = null;
+            startNs = splashNs = prevNs = System.nanoTime();
         }
         public static void setSwapLoader(ClassLoader cl) { if (cl != null) swapCl = cl; }
         public static void setGlLoader(ClassLoader cl) { glCl = cl; }
-        public static void setMc(String name, ClassLoader cl) { mcName = name; mcCl = cl; mcState = 0; }
-        public static void onGlfw(long win) { if (state == 2) recordFrame(); else slow(1, win); }
-        public static void onSdl(long win) { if (state == 3) recordFrame(); else slow(2, win); }
-        public static void onDisplay() { if (state == 4) recordFrame(); else slow(3, 0L); }
+        public static void markEarlyDisplay() { earlyDisplaySeen = true; }
+        public static synchronized void setMc(String name, ClassLoader cl) {
+            mcName = name; mcCl = cl; mcState = 0; mcInspectRetries = 0; hudApplied = false;
+            mInst = mSetRenderHand = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = null;
+        }
+        /** Returns true when the calling thread belongs to an earlydisplay/FML worker pool rather than the MC render thread. */
+        public static boolean isIgnoredThread(Thread t) {
+            if (t == null) return true;
+            String name = t.getName();
+            if (name == null || name.isEmpty()) return false;
+            String low = name.toLowerCase(Locale.ROOT);
+            return low.startsWith("pool-")
+                || low.startsWith("fml")
+                || low.contains("earlydisplay")
+                || low.contains("earlywindow")
+                || low.contains("forkjoinpool")
+                || low.startsWith("worker-")
+                || low.startsWith("bootstrap");
+        }
+        private static boolean isEarlyDisplayStack(Thread cur) {
+            StackTraceElement[] st = cur.getStackTrace();
+            for (int i = 0; i < st.length; i++) {
+                String cn = st[i].getClassName();
+                if (cn.startsWith("net.neoforged.fml.earlydisplay.")
+                    || cn.startsWith("net.minecraftforge.fml.earlydisplay.")
+                    || cn.startsWith("net.neoforged.fml.loading.ImmediateWindowHandler")
+                    || cn.startsWith("net.minecraftforge.fml.loading.ImmediateWindowHandler")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        public static void onGlfw(long win) { if (state == 2 && Thread.currentThread() == renderThread) recordFrame(); else slow(1, win); }
+        public static void onSdl(long win) { if (state == 3 && Thread.currentThread() == renderThread) recordFrame(); else slow(2, win); }
+        public static void onDisplay() { if (state == 4 && Thread.currentThread() == renderThread) recordFrame(); else slow(3, 0L); }
         public static void recordFrame() {
             long now = System.nanoTime(), d = now - prevNs; prevNs = now; int i = count; long[] buf = samples;
             if (i < buf.length) { buf[i++] = d > 0L ? d : 1L; count = i; if (i == buf.length) finish(); }
         }
-        private static void slow(int k, long win) {
-            if (finished || (kind != 0 && kind != k)) return;
-            kind = k; if (win != 0L) lastWin = win;
-            if (glInfoState == 0) captureGlInfo(false);
-            if (state == 0 && isReady()) {
+        private static synchronized void slow(int k, long win) {
+            if (finished || state >= 2) return;
+            Thread cur = Thread.currentThread();
+            if (isIgnoredThread(cur)) return;
+            if (renderThread != null && cur != renderThread) return;
+            if (state == 0 && earlyDisplaySeen && isEarlyDisplayStack(cur)) return;
+            if (mcName == null && (waitWorld || earlyDisplaySeen)) return;
+            if (kind != 0 && kind != k) return;
+            if (state == 0) {
+                if (!isReady(cur)) return;
+                kind = k; if (win != 0L) lastWin = win;
+                renderThread = cur;
+                if (glInfoState == 0) captureGlInfo(false);
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
-                joinMs = (now - splashNs) * 1e-6; queryViewport(); warmLeft = warmCfg; state = 1;
+                joinMs = (now - splashNs) * 1e-6;
+                applyHideHudAndHand();
+                queryViewport(); warmLeft = warmCfg; state = 1;
                 if (warmLeft == 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
-            } else if (state == 1 && --warmLeft <= 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
+            } else if (state == 1) {
+                if (win != 0L) lastWin = win;
+                if (glInfoState == 0) captureGlInfo(false);
+                if (--warmLeft <= 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
+            }
         }
         private static void emitSplash(long now) { splashDone = true; splashNs = now; coldMs = (now - startNs) * 1e-6; System.out.println("[BenchProbe] splash_done"); System.out.flush(); }
-        private static boolean isReady() {
-            if (!waitWorld || mcName == null) return ++boot > delay;
-            if (mcState == 0) try {
-                Class<?> c = Class.forName(mcName, false, mcCl);
+        private static void inspectMcClass() {
+            String name = mcName;
+            ClassLoader cl = mcCl;
+            if (name == null) return;
+            try {
+                Class<?> c = Class.forName(name, false, cl);
                 for (String n : new String[] { "getInstance", "Q", "B", "func_71410_x", "getMinecraft" }) {
                     if (mInst == null) mInst = optMethod(c, n);
                 }
-                fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld"); fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen"); fOv = findF(c, "overlay", "aW");
-                if (fOv != null) try { fOv.setAccessible(true); } catch (Throwable e) { fOv = null; warnOnce(1, "overlay field inaccessible", e); }
+                fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld");
+                fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen");
+                fOv = findF(c, "overlay", "aW");
+                if (fOv != null) {
+                    try { fOv.setAccessible(true); } catch (Throwable e) { fOv = null; warnOnce(1, "overlay field inaccessible", e); }
+                }
+                fGameThread = findFType(c, Thread.class, "gameThread", "aY");
+                if (fGameThread != null) {
+                    try { fGameThread.setAccessible(true); } catch (Throwable e) { fGameThread = null; warnOnce(8192, "gameThread field inaccessible", e); }
+                }
                 mcState = (mInst != null && fLvl != null) ? 1 : -1;
-            } catch (Throwable t) { mcState = -1; warnOnce(2, "Minecraft class inspection failed", t); }
+            } catch (ClassNotFoundException e) {
+                if (++mcInspectRetries >= 60) {
+                    mcState = -1;
+                    warnOnce(2, "Minecraft class inspection failed after retries", e);
+                }
+            } catch (Throwable t) {
+                mcState = -1;
+                warnOnce(2, "Minecraft class inspection failed", t);
+            }
+        }
+        private static boolean isReady(Thread cur) {
+            if (!waitWorld) return ++boot > delay;
+            if (mcName == null) return false;
+            if (mcState == 0) inspectMcClass();
+            if (mcState == 0) return false;
             if (mcState < 0) return ++boot > Math.max(delay, 60);
             try {
                 Object mc = mInst.invoke(null); if (mc == null) return false;
+                if (fGameThread != null && fGameThread.get(mc) != cur) return false;
                 Object lvl = fLvl.get(mc), scr = fScr != null ? fScr.get(mc) : null, ov = fOv != null ? fOv.get(mc) : null;
                 if (!splashDone && ov == null && (scr != null || lvl != null)) emitSplash(System.nanoTime());
                 if (lvl != null && scr == null && ov == null) return ++settleCur >= settleNeed + delay;
                 settleCur = 0;
             } catch (Throwable t) { warnOnce(4, "Minecraft state read failed", t); }
             return false;
+        }
+        private static void applyHideHudAndHand() {
+            String name = mcName;
+            if ((!hideHud && !hideHand) || hudApplied || name == null) return;
+            if (mcState == 0) inspectMcClass();
+            if (mcState <= 0 || mInst == null) return;
+            hudApplied = true;
+            try {
+                Object mc = mInst.invoke(null);
+                if (mc == null) { hudApplied = false; return; }
+                boolean obf21 = "fgo".equals(name);
+                boolean obf17 = "bao".equals(name);
+                if (hideHud) {
+                    if (fOpts == null) {
+                        if (obf21) fOpts = findFTypeName(mc.getClass(), "fgs", "m");
+                        else if (obf17) fOpts = findFTypeName(mc.getClass(), "bbj", "u");
+                        else fOpts = findF(mc.getClass(), "options", "gameSettings", "field_71474_y");
+                        makeAccessible(fOpts);
+                    }
+                    Object opts = fOpts != null ? fOpts.get(mc) : null;
+                    if (opts != null) {
+                        if (fHideGui == null) {
+                            if (obf21) fHideGui = findFType(opts.getClass(), boolean.class, "Y");
+                            else if (obf17) fHideGui = findFType(opts.getClass(), boolean.class, "av");
+                            else fHideGui = findFType(opts.getClass(), boolean.class, "hideGui", "hideGUI", "field_74319_N");
+                            makeAccessible(fHideGui);
+                        }
+                        if (fHideGui != null) {
+                            fHideGui.setBoolean(opts, true);
+                            hudHidden = true;
+                        } else {
+                            warnOnce(1024, "hideHud requested but hideGui field not found on " + opts.getClass().getName(), null);
+                        }
+                    } else {
+                        warnOnce(1024, "hideHud requested but options field unavailable on " + name, null);
+                    }
+                }
+                if (hideHand) {
+                    if (fGameRenderer == null) {
+                        if (obf21) fGameRenderer = findFTypeName(mc.getClass(), "ges", "j");
+                        else if (!obf17) fGameRenderer = findF(mc.getClass(), "gameRenderer");
+                        makeAccessible(fGameRenderer);
+                    }
+                    Object gr = fGameRenderer != null ? fGameRenderer.get(mc) : null;
+                    if (gr != null) {
+                        if (mSetRenderHand == null) {
+                            Method cand = obf21
+                                ? optMethod(gr.getClass(), "a", boolean.class)
+                                : optMethod(gr.getClass(), "setRenderHand", boolean.class);
+                            if (cand != null && cand.getReturnType() == void.class) mSetRenderHand = cand;
+                        }
+                        if (mSetRenderHand != null) {
+                            try {
+                                mSetRenderHand.invoke(gr, Boolean.FALSE);
+                                handHidden = true;
+                            } catch (Throwable t) {
+                                warnOnce(2048, "hideHand setRenderHand(false) failed", t);
+                            }
+                        } else if (hudHidden) {
+                            handHidden = true;
+                        } else {
+                            warnOnce(2048, "hideHand requested but setRenderHand not found on " + gr.getClass().getName(), null);
+                        }
+                    } else if (hudHidden) {
+                        handHidden = true;
+                    } else {
+                        warnOnce(2048, "hideHand requested but gameRenderer unavailable on " + name, null);
+                    }
+                }
+            } catch (Throwable t) {
+                warnOnce(4096, "applyHideHudAndHand failed", t);
+            }
         }
         private static Class<?> findGl11() {
             ClassLoader[] cls = { glCl, swapCl, mcCl, Thread.currentThread().getContextClassLoader() };
@@ -381,6 +549,8 @@ public final class BenchProbeAgent {
                         if (changedReadBuf) mReadBuf.invoke(null, Integer.valueOf(prevReadBuf));
                     } catch (Throwable rt) { warn("verifyPng failed to restore GL pack state", rt); }
                 }
+                int totalBytes = glW * glH * 4;
+                for (int i = 3; i < totalBytes; i += 4) buf.put(i, (byte) 0xFF);
                 ((Buffer) buf).rewind();
                 png = encodeRgbaPng(buf, glW, glH);
             } catch (Throwable t) {
@@ -497,6 +667,7 @@ public final class BenchProbeAgent {
                     .append(",\"heap_used_mb\":").append(mb(heapUsed)).append(",\"heap_total_mb\":").append(mb(heapTotal)).append(",\"committed_vm_mb\":").append(mb(commitVm))
                     .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
                     .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
+                    .append(",\"hud_hidden\":").append(hudHidden).append(",\"hand_hidden\":").append(handHidden)
                     .append(",\"frame_ns\":[");
                 for (int i = 0; i < count; i++) { if (i > 0) sb.append(','); sb.append(samples[i]); }
                 Path out = Paths.get(outPath).toAbsolutePath(), tmp = out.resolveSibling(out.getFileName().toString() + ".tmp");
@@ -545,6 +716,26 @@ public final class BenchProbeAgent {
                 try { return c.getDeclaredField(n); } catch (NoSuchFieldException e) { /* try next name */ }
             }
             return null;
+        }
+        private static Field findFType(Class<?> c, Class<?> type, String... ns) {
+            for (String n : ns) {
+                Field f = findF(c, n);
+                if (f != null && f.getType() == type) return f;
+            }
+            return null;
+        }
+        private static Field findFTypeName(Class<?> c, String typeName, String... ns) {
+            for (String n : ns) {
+                Field f = findF(c, n);
+                if (f != null && typeName.equals(f.getType().getName())) return f;
+            }
+            return null;
+        }
+        private static void makeAccessible(Field f) {
+            if (f == null) return;
+            if (!Modifier.isPublic(f.getModifiers()) || !Modifier.isPublic(f.getDeclaringClass().getModifiers())) {
+                try { f.setAccessible(true); } catch (Throwable t) { warn("field inaccessible: " + f.getName(), t); }
+            }
         }
     }
 }

@@ -695,3 +695,1085 @@ test "cards_sensor_and_mode_evaluates_meta_id_zero_and_tombstone" {
     let _ = LaserWorld.step(mut w, mut invs, tbl)
     assert LaserWorld.network_redstone(w, n0, 2u8) == RS_MAX_STRENGTH
 }
+
+// ---------------------------------------------------------------------------
+// Upstream LaserIO 1.9.11 parity, edge-case, step_live, and zero-alloc tests
+// ---------------------------------------------------------------------------
+
+priv fn ct_link(mut w: LaserWorld, da: i32, pa: u64, db: i32, pb: u64) -> WrenchResult {
+    let wr: LaserWrench = LaserWrench.new()
+    let _: WrenchResult = wrench_bind(mut wr, w, da, pa, false)
+    wrench_link(wr, mut w, db, pb)
+}
+
+priv fn ct_item(id: u32) -> resource.ResourceKey {
+    resource.key_new(.Item, id, 0u32)
+}
+
+priv fn ct_fluid(id: u32) -> resource.ResourceKey {
+    resource.key_new(.Fluid, id, 0u32)
+}
+
+priv fn ct_chem(id: u32) -> resource.ResourceKey {
+    resource.key_new(.Chemical, id, 0u32)
+}
+
+priv fn ct_fast_card(kind: u8, mode: u8, ch: u8, amt: i64) -> CardConfig {
+    let c: CardConfig = CardConfig.new(kind)
+    c.mode = mode
+    c.channel = ch
+    if card_supports_overclockers(kind) {
+        CardConfig.set_overclockers(mut c, 4u8, DEFAULT_MAX_FE_TICK)
+    }
+    c.extract_amt = amt
+    c.tick_speed = 1u16
+    c
+}
+
+priv fn ct_sum_domain(invs: [resource.Inventory], kind: resource.ResourceKind) -> i64 {
+    let want_raw: u8 = resource.kind_to_u8(kind)
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < invs.len() {
+        let j: u64 = 0u64
+        while j < invs[i].keys.len() {
+            let kb: u64 = invs[i].keys[j]
+            if kb != 0u64 && invs[i].amounts[j] > 0i64 {
+                if resource.key_kind_raw(resource.key_from_bits(kb)) == want_raw {
+                    sum = resource.sat_add_i64(sum, invs[i].amounts[j])
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_step_world(
+    mut w: LaserWorld,
+    mut invs: [resource.Inventory],
+    meta: component.ComponentInternTable,
+    ticks: u32,
+    want_items: i64,
+    want_fluids: i64,
+    want_chems: i64,
+    want_energy: i64,
+) -> bool {
+    let t: u32 = 0u32
+    while t < ticks {
+        let st: StepStats = LaserWorld.step(mut w, mut invs, meta)
+        if st.rebuilt {
+            return false
+        }
+        if ct_sum_domain(invs, .Item) != want_items
+            || ct_sum_domain(invs, .Fluid) != want_fluids
+            || ct_sum_domain(invs, .Chemical) != want_chems
+            || ct_sum_domain(invs, .Energy) != want_energy
+        {
+            return false
+        }
+        t += 1u32
+    }
+    true
+}
+
+priv fn ct_make_ui_ctx(w: i32, h: i32, mx: f32, my: f32, scroll_y: f32, shift: bool, ctrl: bool) -> ui.UiContext {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, w, h, 1.0f32, mx, my, false, false, scroll_y)
+    ctx.shift_down = shift
+    ctx.ctrl_down = ctrl
+    ctx
+}
+
+test "ct_all_5_cards_4_modes_16_channels_rs_gating_priority_sneaky" {
+    // 1. All 5 card types x 4 modes x 16 channels x 16 redstone channels sanitize cleanly.
+    let kind: u8 = CARD_ITEM
+    while kind <= CARD_CHEMICAL {
+        let mode: u8 = 0u8
+        while mode < CARD_MODE_COUNT {
+            let c: CardConfig = CardConfig.new(kind)
+            c.mode = mode
+            c.channel = 200u8
+            c.rs_channel = 200u8
+            c.priority = 30_000i16
+            c.sneaky_face = 99i8
+            CardConfig.sanitize(mut c, DEFAULT_MAX_FE_TICK)
+            assert c.channel == 15u8
+            assert c.rs_channel == 15u8
+            assert c.priority == MAX_PRIORITY
+            assert c.sneaky_face == SNEAKY_DEFAULT
+            if kind == CARD_REDSTONE && mode > RS_CARD_OUTPUT {
+                assert c.mode == RS_CARD_INPUT
+            } else {
+                assert c.mode == mode
+            }
+            c.priority = -30_000i16
+            CardConfig.sanitize(mut c, DEFAULT_MAX_FE_TICK)
+            assert c.priority == MIN_PRIORITY
+            mode += 1u8
+        }
+        kind += 1u8
+    }
+
+    // 2. All 16 redstone channels are isolated on a shared network.
+    let rw: LaserWorld = LaserWorld.new(40u64)
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let prev_p: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let nodes: Vec<u32> = Vec.new<u32>()
+    let ch: u8 = 0u8
+    while ch < CHANNEL_COUNT {
+        let p: u64 = graph.pack_pos(ch.to_i32(), 64i32, 0i32)
+        let nid: u32 = LaserWorld.add_node(mut rw, 0i32, p, .Node, graph.DIR_DOWN)
+        nodes.push(nid)
+        if ch > 0u8 {
+            assert ct_link(mut rw, 0i32, prev_p, 0i32, p) == .LinkedLocal
+        }
+        let rin: CardConfig = CardConfig.new(CARD_REDSTONE)
+        rin.mode = RS_CARD_INPUT
+        rin.rs_channel = ch
+        assert LaserWorld.set_card(mut rw, nid, graph.DIR_WEST, 0u64, rin)
+        let expected: u8 = if ch == 0u8 { 0u8 } else { ch }
+        LaserWorld.set_face_redstone_input(mut rw, nid, graph.DIR_WEST, expected)
+        prev_p = p
+        ch += 1u8
+    }
+    let empty_invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    let _ = LaserWorld.step(mut rw, mut empty_invs, meta)
+    ch = 0u8
+    while ch < CHANNEL_COUNT {
+        assert LaserWorld.network_redstone(rw, nodes[0u64], ch) == ch
+        ch += 1u8
+    }
+
+    // 3. All 16 item channels are isolated, and priority routes highest first (-4096..4096).
+    let cw: LaserWorld = LaserWorld.new(40u64)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    let p_base: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let n_src: u32 = LaserWorld.add_node(mut cw, 0i32, p_base, .Node, graph.DIR_DOWN)
+    let n_ch: Vec<u32> = Vec.new<u32>()
+    ch = 0u8
+    while ch < CHANNEL_COUNT {
+        let px: i32 = (ch.to_i32() % 4i32) + 1i32
+        let pz: i32 = (ch.to_i32() / 4i32) - 1i32
+        let pd: u64 = graph.pack_pos(px, 64i32, pz)
+        let nd: u32 = LaserWorld.add_node(mut cw, 0i32, pd, .Node, graph.DIR_DOWN)
+        assert ct_link(mut cw, 0i32, p_base, 0i32, pd) == .LinkedLocal
+        let sink_id: u32 = invs.len().to_u32()
+        invs.push(resource.Inventory.new(1u64, 64i64))
+        assert LaserWorld.set_port(mut cw, 0i32, graph.offset_pos(pd, graph.DIR_UP), sink_id)
+        let ins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, ch, 1i64)
+        assert LaserWorld.set_card(mut cw, nd, graph.DIR_UP, 0u64, ins)
+        n_ch.push(nd)
+        ch += 1u8
+    }
+    let src_id: u32 = invs.len().to_u32()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    assert LaserWorld.set_port(mut cw, 0i32, graph.offset_pos(p_base, graph.DIR_WEST), src_id)
+    let k_gem: resource.ResourceKey = ct_item(99u32)
+    assert resource.Inventory.insert(mut invs[src_id.to_u64()], k_gem, 16i64, false) == 16i64
+    ch = 0u8
+    while ch < CHANNEL_COUNT {
+        let ext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, ch, 1i64)
+        assert LaserWorld.set_card(mut cw, n_src, graph.DIR_WEST, 0u64, ext)
+        let _ = LaserWorld.step(mut cw, mut invs, meta)
+        assert resource.Inventory.count_of(invs[ch.to_u64()], k_gem, true) == 1i64
+        ch += 1u8
+    }
+    assert resource.Inventory.count_of(invs[src_id.to_u64()], k_gem, true) == 0i64
+
+    // 4. Priority ordering (4096 > 10 > 0 > -10 > -4096) and Redstone Ignored/Low/High gating + wake.
+    let pw: LaserWorld = LaserWorld.new(8u64)
+    let p0: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p1: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let pn0: u32 = LaserWorld.add_node(mut pw, 0i32, p0, .Node, graph.DIR_DOWN)
+    let pn1: u32 = LaserWorld.add_node(mut pw, 0i32, p1, .Node, graph.DIR_DOWN)
+    assert ct_link(mut pw, 0i32, p0, 0i32, p1) == .LinkedLocal
+    let pinvs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    pinvs.push(resource.Inventory.new(1u64, 64i64))
+    assert LaserWorld.set_port(mut pw, 0i32, graph.offset_pos(p0, graph.DIR_WEST), 0u32)
+    let prios: [i16; 5] = [-4096i16, 10i16, 4096i16, -10i16, 0i16]
+    let faces: [u8; 5] = [graph.DIR_DOWN, graph.DIR_UP, graph.DIR_NORTH, graph.DIR_SOUTH, graph.DIR_EAST]
+    let pi: u64 = 0u64
+    while pi < 5u64 {
+        let iid: u32 = pinvs.len().to_u32()
+        pinvs.push(resource.Inventory.new(1u64, 1i64))
+        assert LaserWorld.set_port(mut pw, 0i32, graph.offset_pos(p1, faces[pi]), iid)
+        let ins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+        ins.priority = prios[pi]
+        assert LaserWorld.set_card(mut pw, pn1, faces[pi], 0u64, ins)
+        pi += 1u64
+    }
+    let pext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    pext.rs_mode = RS_MODE_HIGH
+    pext.rs_channel = 7u8
+    assert LaserWorld.set_card(mut pw, pn0, graph.DIR_WEST, 0u64, pext)
+    let rs_drv: CardConfig = CardConfig.new(CARD_REDSTONE)
+    rs_drv.mode = RS_CARD_INPUT
+    rs_drv.rs_channel = 7u8
+    assert LaserWorld.set_card(mut pw, pn0, graph.DIR_UP, 0u64, rs_drv)
+    assert resource.Inventory.insert(mut pinvs[0u64], k_gem, 5i64, false) == 5i64
+
+    // Low redstone: RS_MODE_HIGH must block even across multiple ticks.
+    assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 0i64
+    assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 0i64
+    // Raise redstone: wakes and fills in descending priority order: 4096 (idx 3), 10 (idx 2), 0 (idx 5), -10 (idx 4), -4096 (idx 1).
+    LaserWorld.set_face_redstone_input(mut pw, pn0, graph.DIR_UP, 15u8)
+    let order: [u64; 5] = [3u64, 2u64, 5u64, 4u64, 1u64]
+    pi = 0u64
+    while pi < 5u64 {
+        assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 1i64
+        assert resource.Inventory.count_of(pinvs[order[pi]], k_gem, true) == 1i64
+        pi += 1u64
+    }
+    // RS_MODE_LOW blocks while high and fires when low.
+    assert resource.Inventory.insert(mut pinvs[0u64], k_gem, 2i64, false) == 2i64
+    pinvs[3u64] = resource.Inventory.new(1u64, 64i64)
+    pext.rs_mode = RS_MODE_LOW
+    assert LaserWorld.set_card(mut pw, pn0, graph.DIR_WEST, 0u64, pext)
+    assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 0i64
+    LaserWorld.set_face_redstone_input(mut pw, pn0, graph.DIR_UP, 0u8)
+    assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 1i64
+    // RS_MODE_IGNORED fires regardless of signal.
+    LaserWorld.set_face_redstone_input(mut pw, pn0, graph.DIR_UP, 15u8)
+    pext.rs_mode = RS_MODE_IGNORED
+    assert LaserWorld.set_card(mut pw, pn0, graph.DIR_WEST, 0u64, pext)
+    assert LaserWorld.step(mut pw, mut pinvs, meta).units_moved == 1i64
+
+    // 5. Same-face sneaky override across all 6 faces (U/D/N/S/W/E) without self-looping.
+    let sw: LaserWorld = LaserWorld.new(4u64)
+    let sp: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let sn: u32 = LaserWorld.add_node(mut sw, 0i32, sp, .Node, graph.DIR_DOWN)
+    let mach: u64 = graph.offset_pos(sp, graph.DIR_EAST)
+    let sinvs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    let f: u8 = 0u8
+    while f < 6u8 {
+        sinvs.push(resource.Inventory.new(1u64, 64i64))
+        assert LaserWorld.set_sided_port(mut sw, 0i32, mach, f, f.to_u32())
+        f += 1u8
+    }
+    assert resource.Inventory.insert(mut sinvs[graph.DIR_DOWN.to_u64()], k_gem, 6i64, false) == 6i64
+    let sext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 6i64)
+    sext.sneaky_face = graph.DIR_DOWN.to_i8()
+    let sins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 6i64)
+    sins.sneaky_face = graph.DIR_UP.to_i8()
+    // Same-side sneaky Insert (DOWN) on same face must be skipped as self-loop.
+    let sself: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 6i64)
+    sself.sneaky_face = graph.DIR_DOWN.to_i8()
+    sself.priority = 100i16
+    assert LaserWorld.set_card(mut sw, sn, graph.DIR_EAST, 0u64, sext)
+    assert LaserWorld.set_card(mut sw, sn, graph.DIR_EAST, 1u64, sself)
+    assert LaserWorld.set_card(mut sw, sn, graph.DIR_EAST, 2u64, sins)
+    let _ = LaserWorld.step(mut sw, mut sinvs, meta)
+    assert resource.Inventory.count_of(sinvs[graph.DIR_DOWN.to_u64()], k_gem, true) == 0i64
+    assert resource.Inventory.count_of(sinvs[graph.DIR_UP.to_u64()], k_gem, true) == 6i64
+}
+
+test "ct_round_robin_false_true_enforced_and_phase4_energy" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let iron: resource.ResourceKey = ct_item(10u32)
+    let cobble: resource.ResourceKey = ct_item(11u32)
+
+    // 1. RR_TRUE skips full target A and alternates fairly B, C, B, C (not B, B, C, B!).
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_DOWN), 1u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_UP), 2u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_NORTH), 3u32)
+    let ext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    ext.round_robin = RR_TRUE
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, ext)
+    let ins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_DOWN, 0u64, ins)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_UP, 0u64, ins)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_NORTH, 0u64, ins)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(1u64, 64i64))
+    invs.push(resource.Inventory.new(1u64, 1i64))
+    invs.push(resource.Inventory.new(1u64, 64i64))
+    invs.push(resource.Inventory.new(1u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], iron, 10i64, false) == 10i64
+    assert resource.Inventory.insert(mut invs[1u64], iron, 1i64, false) == 1i64
+    let t: u32 = 0u32
+    while t < 4u32 {
+        let _ = LaserWorld.step(mut w, mut invs, meta)
+        t += 1u32
+    }
+    assert resource.Inventory.count_of(invs[1u64], iron, true) == 1i64
+    assert resource.Inventory.count_of(invs[2u64], iron, true) == 2i64
+    assert resource.Inventory.count_of(invs[3u64], iron, true) == 2i64
+
+    // 2. RR_ENFORCED stalls on full matching A, resumes once A empties, and skips filter-mismatched A!
+    let ew: LaserWorld = LaserWorld.new(4u64)
+    let ena: u32 = LaserWorld.add_node(mut ew, 0i32, pa, .Node, graph.DIR_DOWN)
+    let enb: u32 = LaserWorld.add_node(mut ew, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut ew, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pb, graph.DIR_DOWN), 1u32)
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pb, graph.DIR_UP), 2u32)
+    let eext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    eext.round_robin = RR_ENFORCED
+    assert LaserWorld.set_card(mut ew, ena, graph.DIR_WEST, 0u64, eext)
+    assert LaserWorld.set_card(mut ew, enb, graph.DIR_DOWN, 0u64, ins)
+    assert LaserWorld.set_card(mut ew, enb, graph.DIR_UP, 0u64, ins)
+    let einvs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    einvs.push(resource.Inventory.new(1u64, 64i64))
+    einvs.push(resource.Inventory.new(1u64, 1i64))
+    einvs.push(resource.Inventory.new(1u64, 64i64))
+    assert resource.Inventory.insert(mut einvs[0u64], iron, 10i64, false) == 10i64
+    assert resource.Inventory.insert(mut einvs[1u64], iron, 1i64, false) == 1i64
+    assert LaserWorld.step(mut ew, mut einvs, meta).units_moved == 0i64
+    assert LaserWorld.get_card(ew, ena, graph.DIR_WEST, 0u64).rr_cursor == 0u32
+    assert resource.Inventory.count_of(einvs[2u64], iron, true) == 0i64
+    // Free target 1; wait out short idle backoff (<= 4 ticks) and confirm target 1 receives first.
+    let _ = resource.Inventory.extract(mut einvs[1u64], iron, 1i64, true, false)
+    let moved_after_free: i64 = 0i64
+    let k: u32 = 0u32
+    while k < 4u32 && moved_after_free == 0i64 {
+        moved_after_free += LaserWorld.step(mut ew, mut einvs, meta).units_moved
+        k += 1u32
+    }
+    assert moved_after_free == 1i64
+    assert resource.Inventory.count_of(einvs[1u64], iron, true) == 1i64
+    assert resource.Inventory.count_of(einvs[2u64], iron, true) == 0i64
+    assert LaserWorld.get_card(ew, ena, graph.DIR_WEST, 0u64).rr_cursor == 1u32
+
+    // Filter-mismatched target 0 (cobble only) does NOT stall RR_ENFORCED for iron!
+    let fcob: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut fcob, 0u64, cobble, 1i64)
+    let fid_cob: u32 = FilterPool.insert(mut ew.filters, move fcob)
+    let ins_cob: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+    ins_cob.filter_id = fid_cob
+    assert LaserWorld.set_card(mut ew, enb, graph.DIR_DOWN, 0u64, ins_cob)
+    assert LaserWorld.set_card(mut ew, enb, graph.DIR_NORTH, 0u64, ins)
+    einvs.push(resource.Inventory.new(1u64, 64i64))
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pb, graph.DIR_NORTH), 3u32)
+    eext.rr_cursor = 0u32
+    assert LaserWorld.set_card(mut ew, ena, graph.DIR_WEST, 0u64, eext)
+    let _ = LaserWorld.step(mut ew, mut einvs, meta)
+    let _ = LaserWorld.step(mut ew, mut einvs, meta)
+    assert resource.Inventory.count_of(einvs[2u64], iron, true) == 1i64
+    assert resource.Inventory.count_of(einvs[3u64], iron, true) == 1i64
+
+    // 3. Phase 4 direct push-through FE advances rr_cursor under RR_TRUE.
+    let pw: LaserWorld = LaserWorld.new(4u64)
+    let pna: u32 = LaserWorld.add_node(mut pw, 0i32, pa, .Node, graph.DIR_DOWN)
+    let pnb: u32 = LaserWorld.add_node(mut pw, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut pw, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut pw, 0i32, graph.offset_pos(pb, graph.DIR_DOWN), 0u32)
+    assert LaserWorld.set_port(mut pw, 0i32, graph.offset_pos(pb, graph.DIR_UP), 1u32)
+    let pe: CardConfig = ct_fast_card(CARD_ENERGY, MODE_EXTRACT, 0u8, 100i64)
+    pe.round_robin = RR_TRUE
+    let pi_card: CardConfig = ct_fast_card(CARD_ENERGY, MODE_INSERT, 0u8, 100i64)
+    assert LaserWorld.set_card(mut pw, pna, graph.DIR_WEST, 0u64, pe)
+    assert LaserWorld.set_card(mut pw, pnb, graph.DIR_DOWN, 0u64, pi_card)
+    assert LaserWorld.set_card(mut pw, pnb, graph.DIR_UP, 0u64, pi_card)
+    let pinvs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    pinvs.push(resource.Inventory.new(1u64, 1000i64))
+    pinvs.push(resource.Inventory.new(1u64, 1000i64))
+    assert LaserWorld.push_energy_to_face(mut pw, pna, graph.DIR_WEST, 100i64) == 100i64
+    let _ = LaserWorld.step(mut pw, mut pinvs, meta)
+    assert LaserWorld.push_energy_to_face(mut pw, pna, graph.DIR_WEST, 100i64) == 100i64
+    let _ = LaserWorld.step(mut pw, mut pinvs, meta)
+    assert resource.Inventory.count_of(pinvs[0u64], energy_key(), true) == 100i64
+    assert resource.Inventory.count_of(pinvs[1u64], energy_key(), true) == 100i64
+}
+
+test "ct_stock_regulate_exact_and_extract_filter_count" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let diamond: resource.ResourceKey = ct_item(20u32)
+    let dirt: resource.ResourceKey = ct_item(21u32)
+    let water: resource.ResourceKey = ct_fluid(1u32)
+    let oxy: resource.ResourceKey = ct_chem(1u32)
+
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+
+    let ins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, ins)
+    let fc: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc, 0u64, diamond, 16i64)
+    let fid: u32 = FilterPool.insert(mut w.filters, move fc)
+    let stk: CardConfig = ct_fast_card(CARD_ITEM, MODE_STOCK, 0u8, 64i64)
+    stk.filter_id = fid
+    card_set_regulate(mut stk, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, stk)
+
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], diamond, 40i64, false) == 40i64
+    assert resource.Inventory.insert(mut invs[1u64], dirt, 7i64, false) == 7i64
+
+    // Pulls exactly 16, never over-fills, leaves unrelated dirt untouched.
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 16i64
+    assert resource.Inventory.count_of(invs[1u64], dirt, true) == 7i64
+    assert resource.Inventory.count_of(invs[0u64], diamond, true) == 24i64
+
+    // Over-fill destination to 40: Regulate pushes 24 back to source (leaves 16 + 7 dirt).
+    assert resource.Inventory.insert(mut invs[1u64], diamond, 24i64, false) == 24i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 16i64
+    assert resource.Inventory.count_of(invs[1u64], dirt, true) == 7i64
+    assert resource.Inventory.count_of(invs[0u64], diamond, true) == 48i64
+
+    // Without Regulate, excess stays put.
+    card_set_regulate(mut stk, false)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, stk)
+    assert resource.Inventory.insert(mut invs[1u64], diamond, 10i64, false) == 10i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 26i64
+
+    // Target 0 with Regulate drains all matching diamonds out.
+    let fc0: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc0, 0u64, diamond, 0i64)
+    stk.filter_id = FilterPool.insert(mut w.filters, move fc0)
+    card_set_regulate(mut stk, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, stk)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 0i64
+    assert resource.Inventory.count_of(invs[1u64], dirt, true) == 7i64
+
+    // Stock Exact with match_meta == false refuses partial transfer when destination lacks full room.
+    let fc5: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc5, 0u64, diamond, 10i64)
+    stk.filter_id = FilterPool.insert(mut w.filters, move fc5)
+    stk.extract_amt = 5i64
+    card_set_exact(mut stk, true)
+    card_set_regulate(mut stk, false)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, stk)
+    invs[1u64] = resource.Inventory.new(1u64, 8i64)
+    assert resource.Inventory.insert(mut invs[1u64], diamond, 5i64, false) == 5i64
+    // Needs 5 more, only 3 fit -> must move 0!
+    assert LaserWorld.step(mut w, mut invs, meta).units_moved == 0i64
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 5i64
+    // Give room for 10 -> moves exact 5!
+    resource.Inventory.set_slot_limit(mut invs[1u64], 0u64, 10i64)
+    let k: u32 = 0u32
+    while k < 4u32 && resource.Inventory.count_of(invs[1u64], diamond, true) == 5i64 {
+        let _ = LaserWorld.step(mut w, mut invs, meta)
+        k += 1u32
+    }
+    assert resource.Inventory.count_of(invs[1u64], diamond, true) == 10i64
+
+    // Energy Stock + Regulate (50% of 1000 FE = 500 FE).
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_NORTH), 2u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_SOUTH), 3u32)
+    invs.push(resource.Inventory.new(1u64, 2000i64))
+    invs.push(resource.Inventory.new(1u64, 1000i64))
+    assert resource.Inventory.insert(mut invs[2u64], energy_key(), 1000i64, false) == 1000i64
+    let eins: CardConfig = ct_fast_card(CARD_ENERGY, MODE_INSERT, 1u8, 1000i64)
+    let estk: CardConfig = ct_fast_card(CARD_ENERGY, MODE_STOCK, 1u8, 1000i64)
+    estk.insert_limit_pct = 50u8
+    card_set_regulate(mut estk, true)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_NORTH, 0u64, eins)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_SOUTH, 0u64, estk)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[3u64], energy_key(), true) == 500i64
+    assert resource.Inventory.insert(mut invs[3u64], energy_key(), 300i64, false) == 300i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[3u64], energy_key(), true) == 500i64
+    assert resource.Inventory.count_of(invs[2u64], energy_key(), true) == 800i64
+
+    // Fluid (250 mB) & Chemical (5000 mB) Stock + Regulate.
+    let ffc: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_count_slot_mb(mut ffc, 0u64, water, 250i64)
+    let cfc: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut cfc, 0u64, oxy, 5_000i64)
+    invs.push(resource.Inventory.new(1u64, buckets_to_fluid_units(10i64)))
+    invs.push(resource.Inventory.new(1u64, buckets_to_fluid_units(10i64)))
+    invs.push(resource.Inventory.new(1u64, 100_000i64))
+    invs.push(resource.Inventory.new(1u64, 100_000i64))
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_UP), 4u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_UP), 5u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_DOWN), 6u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_DOWN), 7u32)
+    assert resource.Inventory.insert(mut invs[5u64], water, mb_to_fluid_units(1000i64), false) == 81_000i64
+    assert resource.Inventory.insert(mut invs[7u64], oxy, 12_000i64, false) == 12_000i64
+    assert LaserWorld.set_card(mut w, na, graph.DIR_UP, 0u64, ct_fast_card(CARD_FLUID, MODE_INSERT, 2u8, mb_to_fluid_units(40_000i64)))
+    let fstk: CardConfig = ct_fast_card(CARD_FLUID, MODE_STOCK, 2u8, mb_to_fluid_units(40_000i64))
+    fstk.filter_id = FilterPool.insert(mut w.filters, move ffc)
+    card_set_regulate(mut fstk, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_UP, 0u64, fstk)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_DOWN, 0u64, ct_fast_card(CARD_CHEMICAL, MODE_INSERT, 3u8, 60_000i64))
+    let cstk: CardConfig = ct_fast_card(CARD_CHEMICAL, MODE_STOCK, 3u8, 60_000i64)
+    cstk.filter_id = FilterPool.insert(mut w.filters, move cfc)
+    card_set_regulate(mut cstk, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_DOWN, 0u64, cstk)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert resource.Inventory.count_of(invs[5u64], water, true) == mb_to_fluid_units(250i64)
+    assert resource.Inventory.count_of(invs[4u64], water, true) == mb_to_fluid_units(750i64)
+    assert resource.Inventory.count_of(invs[7u64], oxy, true) == 5_000i64
+    assert resource.Inventory.count_of(invs[6u64], oxy, true) == 7_000i64
+
+    // FilterCount on Extract leaves target behind (20 -> extracts 12, leaves 8; Exact waits for full 8 excess).
+    let ew: LaserWorld = LaserWorld.new(4u64)
+    let ena: u32 = LaserWorld.add_node(mut ew, 0i32, pa, .Node, graph.DIR_DOWN)
+    let enb: u32 = LaserWorld.add_node(mut ew, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut ew, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut ew, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+    let fkeep: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fkeep, 0u64, diamond, 8i64)
+    let fkeep_id: u32 = FilterPool.insert(mut ew.filters, move fkeep)
+    let eext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64)
+    eext.filter_id = fkeep_id
+    assert LaserWorld.set_card(mut ew, ena, graph.DIR_WEST, 0u64, eext)
+    assert LaserWorld.set_card(mut ew, enb, graph.DIR_EAST, 0u64, ins)
+    let einvs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    einvs.push(resource.Inventory.new(1u64, 64i64))
+    einvs.push(resource.Inventory.new(1u64, 64i64))
+    assert resource.Inventory.insert(mut einvs[0u64], diamond, 20i64, false) == 20i64
+    let _ = LaserWorld.step(mut ew, mut einvs, meta)
+    assert resource.Inventory.count_of(einvs[0u64], diamond, true) == 8i64
+    assert resource.Inventory.count_of(einvs[1u64], diamond, true) == 12i64
+    // With Exact and extract_amt = 8, 12 items (excess 4) waits; 16 items (excess 8) extracts 8.
+    eext.extract_amt = 8i64
+    card_set_exact(mut eext, true)
+    assert LaserWorld.set_card(mut ew, ena, graph.DIR_WEST, 0u64, eext)
+    assert resource.Inventory.insert(mut einvs[0u64], diamond, 4i64, false) == 4i64
+    assert LaserWorld.step(mut ew, mut einvs, meta).units_moved == 0i64
+    assert resource.Inventory.insert(mut einvs[0u64], diamond, 4i64, false) == 4i64
+    let j: u32 = 0u32
+    while j < 4u32 && resource.Inventory.count_of(einvs[0u64], diamond, true) == 16i64 {
+        let _ = LaserWorld.step(mut ew, mut einvs, meta)
+        j += 1u32
+    }
+    assert resource.Inventory.count_of(einvs[0u64], diamond, true) == 8i64
+    assert resource.Inventory.count_of(einvs[1u64], diamond, true) == 20i64
+}
+
+test "ct_sensor_and_or_empty_enchant_and_redstone_strong_weak_comparator" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    // Empty `minecraft:enchantments` payload (count == 0) must not match existence predicate (#359).
+    let p_empty_e: component.ComponentPatch = component.ComponentPatch.new()
+    let empty_e_bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut p_empty_e, component.KEY_ENCHANTMENTS, empty_e_bytes)
+    let id_empty_e: u32 = ct_must_intern(mut meta, p_empty_e)
+    assert !ct_match_expr("minecraft:enchantments", meta, id_empty_e)
+    assert !ct_match_expr("enchantments", meta, id_empty_e)
+
+    let a: resource.ResourceKey = ct_item(30u32)
+    let b: resource.ResourceKey = ct_item(31u32)
+    let water: resource.ResourceKey = ct_fluid(2u32)
+
+    let w: LaserWorld = LaserWorld.new(4u64)
+    ResourceCatalog.set_mod(mut w.catalog, a, 10u16)
+    ResourceCatalog.set_mod(mut w.catalog, b, 20u16)
+    ResourceCatalog.add_tag(mut w.catalog, a, 100u32)
+    ResourceCatalog.add_tag(mut w.catalog, b, 200u32)
+
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+
+    // FilterBasic AND mode + Sensor must not starve Extract on same face (0 node OC)!
+    let fb: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut fb, 0u64, a, 1i64)
+    assert FilterDef.set_slot(mut fb, 1u64, b, 1i64)
+    let fb_id: u32 = FilterPool.insert(mut w.filters, move fb)
+
+    let sen: CardConfig = ct_fast_card(CARD_ITEM, MODE_SENSOR, 0u8, 1i64)
+    sen.rs_channel = 3u8
+    sen.filter_id = fb_id
+    card_set_and_mode(mut sen, true)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 0u64, sen)
+
+    // Unfiltered item sensor must ignore fluid-only inventory.
+    let usen: CardConfig = ct_fast_card(CARD_ITEM, MODE_SENSOR, 0u8, 1i64)
+    usen.rs_channel = 4u8
+    card_set_sensor_unfiltered_any(mut usen, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 1u64, usen)
+
+    // Extract on slot 1 of same face (0 node OC) must still fire on the very same tick as Sensor on slot 0.
+    let ext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 1u64, ext)
+    let ins: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, ins)
+
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(4u64, buckets_to_fluid_units(2i64)))
+    assert resource.Inventory.insert(mut invs[0u64], a, 2i64, false) == 2i64
+    assert resource.Inventory.insert(mut invs[1u64], water, mb_to_fluid_units(500i64), false) == mb_to_fluid_units(500i64)
+
+    let st1: StepStats = LaserWorld.step(mut w, mut invs, meta)
+    assert st1.sensors_evaluated == 2u32
+    assert st1.transfers_done == 1u32
+    assert LaserWorld.network_redstone(w, na, 3u8) == 0u8
+    assert LaserWorld.network_redstone(w, na, 4u8) == 0u8
+
+    // Add `b` so AND sensor triggers (15), and `a` in inv 1 triggers unfiltered item sensor on next tick.
+    assert resource.Inventory.insert(mut invs[0u64], b, 1i64, false) == 1i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.network_redstone(w, na, 3u8) == 15u8
+    assert LaserWorld.network_redstone(w, na, 4u8) == 15u8
+
+    // FilterTag & FilterMod AND sensors.
+    let ft: FilterDef = FilterDef.new(FILTER_TAG)
+    assert FilterDef.add_tag(mut ft, 100u32)
+    assert FilterDef.add_tag(mut ft, 200u32)
+    let fm: FilterDef = FilterDef.new(FILTER_MOD)
+    assert FilterDef.set_mod_slot(mut fm, 0u64, 10u16)
+    assert FilterDef.set_mod_slot(mut fm, 1u64, 20u16)
+    sen.filter_id = FilterPool.insert(mut w.filters, move ft)
+    sen.rs_channel = 5u8
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 2u64, sen)
+    sen.filter_id = FilterPool.insert(mut w.filters, move fm)
+    sen.rs_channel = 6u8
+    assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, 3u64, sen)
+    let _ = LaserWorld.remove_card(mut w, na, graph.DIR_WEST, 1u64)
+    invs[0u64] = resource.Inventory.new(4u64, 64i64)
+    assert resource.Inventory.insert(mut invs[0u64], a, 1i64, false) == 1i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.network_redstone(w, na, 5u8) == 0u8
+    assert LaserWorld.network_redstone(w, na, 6u8) == 0u8
+    assert resource.Inventory.insert(mut invs[0u64], b, 1i64, false) == 1i64
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.network_redstone(w, na, 5u8) == 15u8
+    assert LaserWorld.network_redstone(w, na, 6u8) == 15u8
+
+    // Weak vs Strong redstone output, Invert logic, and comparator input (coexisting with Output on same face).
+    let r_comp: CardConfig = CardConfig.new(CARD_REDSTONE)
+    r_comp.mode = RS_CARD_INPUT
+    r_comp.rs_channel = 8u8
+    card_set_rs_comparator(mut r_comp, true)
+    assert LaserWorld.set_card(mut w, na, graph.DIR_NORTH, 0u64, r_comp)
+    let r_weak: CardConfig = CardConfig.new(CARD_REDSTONE)
+    r_weak.mode = RS_CARD_OUTPUT
+    r_weak.rs_channel = 8u8
+    assert LaserWorld.set_card(mut w, na, graph.DIR_NORTH, 1u64, r_weak)
+    let r_strong: CardConfig = CardConfig.new(CARD_REDSTONE)
+    r_strong.mode = RS_CARD_OUTPUT
+    r_strong.rs_channel = 8u8
+    card_set_rs_strong(mut r_strong, true)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_SOUTH, 0u64, r_strong)
+    let r_inv: CardConfig = CardConfig.new(CARD_REDSTONE)
+    r_inv.mode = RS_CARD_OUTPUT
+    r_inv.rs_channel = 8u8
+    card_set_rs_output_logic(mut r_inv, RS_LOGIC_INVERT)
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_NORTH, 0u64, r_inv)
+
+    LaserWorld.set_face_comparator_input(mut w, na, graph.DIR_NORTH, 9u8)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.redstone_output(w, na, graph.DIR_NORTH) == 9u8
+    assert LaserWorld.redstone_direct_output(w, na, graph.DIR_NORTH) == 0u8
+    assert LaserWorld.redstone_output(w, nb, graph.DIR_SOUTH) == 9u8
+    assert LaserWorld.redstone_direct_output(w, nb, graph.DIR_SOUTH) == 9u8
+    assert LaserWorld.redstone_output(w, nb, graph.DIR_NORTH) == 0u8
+
+    LaserWorld.set_face_comparator_input(mut w, na, graph.DIR_NORTH, 0u8)
+    let _ = LaserWorld.step(mut w, mut invs, meta)
+    assert LaserWorld.redstone_output(w, nb, graph.DIR_NORTH) == 15u8
+
+    // Vanilla analog comparator fill helper `inv_comparator_strength` (0..=15).
+    let cinv: resource.Inventory = resource.Inventory.new(2u64, 64i64)
+    assert inv_comparator_strength(cinv) == 0u8
+    assert resource.Inventory.insert(mut cinv, a, 1i64, false) == 1i64
+    assert inv_comparator_strength(cinv) == 1u8
+    assert resource.Inventory.insert(mut cinv, a, 63i64, false) == 63i64
+    assert inv_comparator_strength(cinv) == 8u8
+    assert resource.Inventory.insert(mut cinv, b, 64i64, false) == 64i64
+    assert inv_comparator_strength(cinv) == 15u8
+
+    // CardCloner.paste_card clears stale sleep_rem / backoff_shift.
+    let cl: CardCloner = CardCloner.new()
+    let sleepy: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 2u8, 16i64)
+    sleepy.sleep_rem = 42u16
+    sleepy.backoff_shift = 3u8
+    assert CardCloner.copy_card(mut cl, sleepy, w.filters)
+    let pr: CardPasteResult = CardCloner.paste_card(cl, CardConfig.new(CARD_ITEM), mut w.filters, 4u8, FILTER_NONE, DEFAULT_MAX_FE_TICK)
+    assert pr.ok && pr.updated.sleep_rem == 0u16 && pr.updated.backoff_shift == 0u8
+}
+
+test "ct_filter_count_scroll_gui_and_overclocker_tables" {
+    // 1. Exact upstream LaserIO 1.9.11 overclocker scaling tables (cards.blood + gui.blood).
+    let item_rates: [i64; 5] = [8i64, 16i64, 32i64, 48i64, 64i64]
+    let min_ticks: [u16; 5] = [20u16, 15u16, 10u16, 5u16, 1u16]
+    let fluid_mb: [i64; 5] = [5_000i64, 10_000i64, 20_000i64, 30_000i64, 40_000i64]
+    let chem_mb: [i64; 5] = [15_000i64, 60_000i64, 120_000i64, 180_000i64, 240_000i64]
+    let oc: u8 = 0u8
+    while oc <= 4u8 {
+        let idx: u64 = oc.to_u64()
+        assert card_max_extract(CARD_ITEM, oc, DEFAULT_MAX_FE_TICK) == item_rates[idx]
+        assert card_max_extract_amt(GUI_CARD_ITEM, oc) == item_rates[idx]
+        assert card_min_tick_speed(CARD_ITEM, oc) == min_ticks[idx]
+        assert card_min_tick_speed(CARD_FLUID, oc) == min_ticks[idx]
+        assert card_min_tick_speed(CARD_CHEMICAL, oc) == min_ticks[idx]
+        assert gui_card_min_tick_speed(oc) == min_ticks[idx]
+        assert card_fluid_max_mb(oc) == fluid_mb[idx]
+        assert card_max_extract(CARD_FLUID, oc, DEFAULT_MAX_FE_TICK) == fluid_mb[idx] * FLUID_UNITS_PER_MB
+        assert card_max_extract_amt(GUI_CARD_FLUID, oc) == fluid_mb[idx]
+        assert card_max_extract(CARD_CHEMICAL, oc, DEFAULT_MAX_FE_TICK) == chem_mb[idx]
+        assert card_max_extract_amt(GUI_CARD_CHEMICAL, oc) == chem_mb[idx]
+        oc += 1u8
+    }
+    assert CardScreenState.for_kind(GUI_CARD_REDSTONE).tick_speed == 1u16
+    assert CardScreenState.for_kind(GUI_CARD_ENERGY).tick_speed == 1u16
+
+    // 2. Live 1..9 parallel cards per face via 0..8 Node Overclockers.
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let pa: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pb: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let na: u32 = LaserWorld.add_node(mut w, 0i32, pa, .Node, graph.DIR_DOWN)
+    let nb: u32 = LaserWorld.add_node(mut w, 0i32, pb, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, pa, 0i32, pb) == .LinkedLocal
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pa, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(pb, graph.DIR_EAST), 1u32)
+    let ext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    let s: u64 = 0u64
+    while s < 9u64 {
+        assert LaserWorld.set_card(mut w, na, graph.DIR_WEST, s, ext)
+        s += 1u64
+    }
+    assert LaserWorld.set_card(mut w, nb, graph.DIR_EAST, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], ct_item(50u32), 64i64, false) == 64i64
+    let noc: u8 = 0u8
+    while noc <= 8u8 {
+        assert LaserWorld.set_face_overclockers(mut w, na, graph.DIR_WEST, noc)
+        assert LaserWorld.step(mut w, mut invs, meta).transfers_done == (1u8 + noc).to_u32()
+        noc += 1u8
+    }
+
+    // 3. FilterCount scroll delta (+-1, Shift +-10, Ctrl +-64, Shift+Ctrl +-640, and mB variants).
+    assert filter_count_scroll_delta(0.0f32, StepperMods { shift: true, ctrl: true, is_mb: false }) == 0i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: false, ctrl: false, is_mb: false }) == 1i64
+    assert filter_count_scroll_delta(-1.0f32, StepperMods { shift: false, ctrl: false, is_mb: false }) == -1i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: true, ctrl: false, is_mb: false }) == 10i64
+    assert filter_count_scroll_delta(-1.0f32, StepperMods { shift: true, ctrl: false, is_mb: false }) == -10i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: false, ctrl: true, is_mb: false }) == 64i64
+    assert filter_count_scroll_delta(-1.0f32, StepperMods { shift: false, ctrl: true, is_mb: false }) == -64i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: true, ctrl: true, is_mb: false }) == 640i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: true, ctrl: false, is_mb: true }) == 100i64
+    assert filter_count_scroll_delta(1.0f32, StepperMods { shift: false, ctrl: true, is_mb: true }) == 1000i64
+
+    // Live draw_filter_screen & draw_card_screen inline FilterCount scroll handling.
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let fst: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_COUNT)
+    fst.slots[0u64] = GuiSlotItem { item_key: 777u64, amount: 1i64, is_mb: false }
+    let fsess: storage.ContainerSession = new_filter_session(1u64, SCREEN_ID_FILTER, 0i32, 0i32, 64i32, 0i32, FILTER_COUNT)
+    assert fsess.set_slot(FILTER_SLOT_GHOST_START, storage.SlotStack.new(777u64, 1i32, FILTER_COUNT_GHOST_MAX, 0u32))
+    let empty_e: Vec<str> = Vec.new<str>()
+    // Panel centered in 480x320 -> px = 152, py = 77; slot 0 at (px + 43, py + 16) = (195, 93), center (204, 102).
+    let ctx1: ui.UiContext = ct_make_ui_ctx(480i32, 320i32, 204.0f32, 102.0f32, 1.0f32, false, false)
+    let a1: GuiAction = draw_filter_screen(mut ctx1, th, mut fst, empty_e.view_of(), mut fsess)
+    assert a1.kind == GuiActionKind.ClickFilterSlot && a1.delta == 1i64 && fsess.get_slot(FILTER_SLOT_GHOST_START).count == 2i32
+    let ctx2: ui.UiContext = ct_make_ui_ctx(480i32, 320i32, 204.0f32, 102.0f32, 1.0f32, true, false)
+    let a2: GuiAction = draw_filter_screen(mut ctx2, th, mut fst, empty_e.view_of(), mut fsess)
+    assert a2.delta == 10i64 && fsess.get_slot(FILTER_SLOT_GHOST_START).count == 12i32
+    let ctx3: ui.UiContext = ct_make_ui_ctx(480i32, 320i32, 204.0f32, 102.0f32, 1.0f32, false, true)
+    let a3: GuiAction = draw_filter_screen(mut ctx3, th, mut fst, empty_e.view_of(), mut fsess)
+    assert a3.delta == 64i64 && fsess.get_slot(FILTER_SLOT_GHOST_START).count == 76i32 && fst.slots[0u64].amount == 76i64
+    let ctx4: ui.UiContext = ct_make_ui_ctx(480i32, 320i32, 204.0f32, 102.0f32, -1.0f32, false, true)
+    let a4: GuiAction = draw_filter_screen(mut ctx4, th, mut fst, empty_e.view_of(), mut fsess)
+    assert a4.delta == -64i64 && fsess.get_slot(FILTER_SLOT_GHOST_START).count == 12i32
+
+    // Inline FilterCount tray inside draw_card_screen honors Shift/Ctrl wheel scroll.
+    let cst: CardScreenState = CardScreenState.for_kind(GUI_CARD_FLUID)
+    cst.filter_kind = GUI_FILTER_COUNT
+    cst.show_inline_filter = true
+    cst.inline_filter_slots[0u64] = GuiSlotItem { item_key: 888u64, amount: 250i64, is_mb: true }
+    let csess: storage.ContainerSession = new_card_session(1u64, SCREEN_ID_CARD, 0i32, 0i32, 64i32, 0i32, CARD_FLUID)
+    // Panel centered in 640x360 -> px = 232, py = 90; tray at fx = px + 172 = 404, fy = py + 24 = 114; slot 0 center (420, 139).
+    let ctx5: ui.UiContext = ct_make_ui_ctx(640i32, 360i32, 420.0f32, 139.0f32, 1.0f32, true, false)
+    let a5: GuiAction = draw_card_screen(mut ctx5, th, mut cst, mut csess)
+    assert a5.kind == GuiActionKind.ClickFilterSlot && a5.delta == 100i64 && cst.inline_filter_slots[0u64].amount == 350i64
+    let ctx6: ui.UiContext = ct_make_ui_ctx(640i32, 360i32, 420.0f32, 139.0f32, 1.0f32, false, true)
+    let a6: GuiAction = draw_card_screen(mut ctx6, th, mut cst, mut csess)
+    assert a6.delta == 1000i64 && cst.inline_filter_slots[0u64].amount == 1350i64
+}
+
+test "ct_cross_dim_adv_connector_and_step_live_parity" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let iron: resource.ResourceKey = ct_item(60u32)
+    let gold: resource.ResourceKey = ct_item(61u32)
+
+    // 1. Cross-dimension AdvancedLaserConnector reach at huge coords + re-pairing unlinks old partner.
+    let w: LaserWorld = LaserWorld.new(12u64)
+    let p_ow: u64 = graph.pack_pos(-1_000_000i32, 64i32, 1_000_000i32)
+    let p_aow: u64 = graph.pack_pos(-999_999i32, 64i32, 1_000_000i32)
+    let p_ane: u64 = graph.pack_pos(500_000i32, 100i32, -500_000i32)
+    let p_aend: u64 = graph.pack_pos(1_000_000i32, 200i32, -1_000_000i32)
+    let p_end: u64 = graph.pack_pos(1_000_001i32, 200i32, -1_000_000i32)
+    let now: u32 = LaserWorld.add_node(mut w, 0i32, p_ow, .Node, graph.DIR_DOWN)
+    let aow: u32 = LaserWorld.add_node(mut w, 0i32, p_aow, .ConnectorAdv, graph.DIR_EAST)
+    let ane: u32 = LaserWorld.add_node(mut w, -1i32, p_ane, .ConnectorAdv, graph.DIR_WEST)
+    let aend: u32 = LaserWorld.add_node(mut w, 1i32, p_aend, .ConnectorAdv, graph.DIR_WEST)
+    let nend: u32 = LaserWorld.add_node(mut w, 1i32, p_end, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, p_ow, 0i32, p_aow) == .LinkedLocal
+    assert ct_link(mut w, 0i32, p_aow, -1i32, p_ane) == .LinkedAdv
+    assert LaserWorld.adv_partner_of(w, aow) == ane
+    assert ct_link(mut w, 0i32, p_aow, 1i32, p_aend) == .LinkedAdv
+    assert LaserWorld.adv_partner_of(w, ane) == NODE_NONE
+    assert LaserWorld.adv_partner_of(w, aow) == aend
+    assert ct_link(mut w, 1i32, p_aend, 1i32, p_end) == .LinkedLocal
+
+    // 2. step_live parity via marrow.SimHost across Overworld (0) -> End (1):
+    //    - Stock + Regulate (pull deficit and push excess back!)
+    //    - Sensor AND + Exact
+    //    - Extract FilterCount leave-behind
+    //    - Multi-face redstone_set max preservation
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+    marrow.sim_add_storage_port(sim, 0i32, -1_000_001i32, 64i32, 1_000_000i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 1i32, 1_000_002i32, 200i32, -1_000_000i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, -1_000_000i32, 65i32, 1_000_000i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 1i32, 1_000_001i32, 201i32, -1_000_000i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    let fc_stk: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc_stk, 0u64, iron, 10i64)
+    let stk: CardConfig = ct_fast_card(CARD_ITEM, MODE_STOCK, 0u8, 64i64)
+    stk.filter_id = FilterPool.insert(mut w.filters, move fc_stk)
+    card_set_regulate(mut stk, true)
+    assert LaserWorld.set_card(mut w, now, graph.DIR_WEST, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+    assert LaserWorld.set_card(mut w, nend, graph.DIR_EAST, 0u64, stk)
+
+    let fc_keep: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc_keep, 0u64, gold, 4i64)
+    let kext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 1u8, 64i64)
+    kext.filter_id = FilterPool.insert(mut w.filters, move fc_keep)
+    assert LaserWorld.set_card(mut w, now, graph.DIR_UP, 0u64, kext)
+    assert LaserWorld.set_card(mut w, nend, graph.DIR_UP, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 1u8, 64i64))
+
+    let fc_sen: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc_sen, 0u64, iron, 10i64)
+    assert FilterDef.set_slot(mut fc_sen, 1u64, gold, 2i64)
+    let lsen: CardConfig = ct_fast_card(CARD_ITEM, MODE_SENSOR, 0u8, 1i64)
+    lsen.rs_channel = 9u8
+    lsen.filter_id = FilterPool.insert(mut w.filters, move fc_sen)
+    card_set_and_mode(mut lsen, true)
+    card_set_exact(mut lsen, true)
+    assert LaserWorld.set_card(mut w, nend, graph.DIR_EAST, 1u64, lsen)
+
+    // Multi-face redstone outputs on `now`: SOUTH outputs ch 9 (15 when matched), NORTH outputs ch 10 (always 7).
+    let ro_s: CardConfig = CardConfig.new(CARD_REDSTONE)
+    ro_s.mode = RS_CARD_OUTPUT
+    ro_s.rs_channel = 9u8
+    let ro_n: CardConfig = CardConfig.new(CARD_REDSTONE)
+    ro_n.mode = RS_CARD_OUTPUT
+    ro_n.rs_channel = 10u8
+    let ri_n: CardConfig = CardConfig.new(CARD_REDSTONE)
+    ri_n.mode = RS_CARD_INPUT
+    ri_n.rs_channel = 10u8
+    assert LaserWorld.set_card(mut w, now, graph.DIR_SOUTH, 0u64, ro_s)
+    assert LaserWorld.set_card(mut w, now, graph.DIR_NORTH, 0u64, ro_n)
+    assert LaserWorld.set_card(mut w, nend, graph.DIR_NORTH, 0u64, ri_n)
+
+    let end_iron_1: i64 = 0i64
+    let end_iron_2: i64 = 0i64
+    let ow_gold_1: i64 = 0i64
+    let end_gold_1: i64 = 0i64
+    let sen_before: u8 = 0u8
+    let sen_after: u8 = 0u8
+    let rs_both_on: u8 = 0u8
+    let rs_one_off: u8 = 0u8
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.World.storage_transfer(0i32, -1_000_001i32, 64i32, 1_000_000i32, mesh.FACE_EAST, iron, 25i64, false)
+        let _ = marrow.World.storage_transfer(0i32, -1_000_000i32, 65i32, 1_000_000i32, mesh.FACE_DOWN, gold, 10i64, false)
+        marrow.World.redstone_set(1i32, 1_000_001i32, 200i32, -1_000_001i32, 7u8)
+        let _ = LaserWorld.step_live(mut w, meta)
+        let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let n1: u32 = marrow.World.storage_list(1i32, 1_000_002i32, 200i32, -1_000_000i32, mesh.FACE_WEST, mut buf)
+        end_iron_1 = live_count_exact_key(buf, n1, iron, true)
+        let n2: u32 = marrow.World.storage_list(0i32, -1_000_000i32, 65i32, 1_000_000i32, mesh.FACE_DOWN, mut buf)
+        ow_gold_1 = live_count_exact_key(buf, n2, gold, true)
+        let n3: u32 = marrow.World.storage_list(1i32, 1_000_001i32, 201i32, -1_000_000i32, mesh.FACE_DOWN, mut buf)
+        end_gold_1 = live_count_exact_key(buf, n3, gold, true)
+        sen_before = LaserWorld.network_redstone(w, now, 9u8)
+        // Over-fill End chest with +15 iron (total 25) and add 2 gold: Regulate trims iron back to 10; next tick Sensor AND+Exact fires!
+        let _ = marrow.World.storage_transfer(1i32, 1_000_002i32, 200i32, -1_000_000i32, mesh.FACE_WEST, iron, 15i64, false)
+        let _ = marrow.World.storage_transfer(1i32, 1_000_002i32, 200i32, -1_000_000i32, mesh.FACE_WEST, gold, 2i64, false)
+        let _ = LaserWorld.step_live(mut w, meta)
+        let n4: u32 = marrow.World.storage_list(1i32, 1_000_002i32, 200i32, -1_000_000i32, mesh.FACE_WEST, mut buf)
+        end_iron_2 = live_count_exact_key(buf, n4, iron, true)
+        let _ = LaserWorld.step_live(mut w, meta)
+        sen_after = LaserWorld.network_redstone(w, now, 9u8)
+        rs_both_on = marrow.World.redstone_get(0i32, -1_000_000i32, 64i32, 1_000_000i32)
+        // Add 1 extra gold to break Exact on Sensor -> ch 9 drops to 0, block redstone must keep ch 10's 7!
+        let _ = marrow.World.storage_transfer(1i32, 1_000_002i32, 200i32, -1_000_000i32, mesh.FACE_WEST, gold, 1i64, false)
+        let _ = LaserWorld.step_live(mut w, meta)
+        rs_one_off = marrow.World.redstone_get(0i32, -1_000_000i32, 64i32, 1_000_000i32)
+    }
+    assert end_iron_1 == 10i64
+    assert end_iron_2 == 10i64
+    assert ow_gold_1 == 4i64
+    assert end_gold_1 == 6i64
+    assert sen_before == 0u8
+    assert sen_after == 15u8
+    assert rs_both_on == 15u8
+    assert rs_one_off == 7u8
+
+    // 3. step_live Energy extract_limit_pct + insert_limit_pct + Stock/Regulate + RR_ENFORCED filter-skip.
+    let sim2 = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let e_mask: u8 = resource.kind_mask_bit(.Energy)
+    marrow.sim_add_storage_port(sim2, 0i32, -1i32, 64i32, 0i32, 0x3Fu8, e_mask, 1u64, 1000i64)
+    marrow.sim_add_storage_port(sim2, 0i32, 3i32, 64i32, 0i32, 0x3Fu8, e_mask, 1u64, 1000i64)
+    marrow.sim_add_storage_port(sim2, 0i32, 0i32, 65i32, 0i32, 0x3Fu8, item_mask, 1u64, 64i64)
+    marrow.sim_add_storage_port(sim2, 0i32, 2i32, 63i32, 0i32, 0x3Fu8, item_mask, 1u64, 64i64)
+    marrow.sim_add_storage_port(sim2, 0i32, 2i32, 65i32, 0i32, 0x3Fu8, item_mask, 1u64, 64i64)
+    let w2: LaserWorld = LaserWorld.new(4u64)
+    let lp0: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let lp1: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let ln0: u32 = LaserWorld.add_node(mut w2, 0i32, lp0, .Node, graph.DIR_DOWN)
+    let ln1: u32 = LaserWorld.add_node(mut w2, 0i32, lp1, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w2, 0i32, lp0, 0i32, lp1) == .LinkedLocal
+    let le_ext: CardConfig = ct_fast_card(CARD_ENERGY, MODE_EXTRACT, 0u8, 1000i64)
+    le_ext.extract_limit_pct = 25u8
+    let le_ins: CardConfig = ct_fast_card(CARD_ENERGY, MODE_INSERT, 0u8, 1000i64)
+    le_ins.insert_limit_pct = 40u8
+    assert LaserWorld.set_card(mut w2, ln0, graph.DIR_WEST, 0u64, le_ext)
+    assert LaserWorld.set_card(mut w2, ln1, graph.DIR_EAST, 0u64, le_ins)
+    let lf_gold: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut lf_gold, 0u64, gold, 1i64)
+    let lrr_ins0: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 2u8, 1i64)
+    lrr_ins0.filter_id = FilterPool.insert(mut w2.filters, move lf_gold)
+    let lrr_ins1: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 2u8, 1i64)
+    let lrr_ext: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 2u8, 1i64)
+    lrr_ext.round_robin = RR_ENFORCED
+    assert LaserWorld.set_card(mut w2, ln0, graph.DIR_UP, 0u64, lrr_ext)
+    assert LaserWorld.set_card(mut w2, ln1, graph.DIR_DOWN, 0u64, lrr_ins0)
+    assert LaserWorld.set_card(mut w2, ln1, graph.DIR_UP, 0u64, lrr_ins1)
+
+    let e_src_after: i64 = 0i64
+    let e_dst_after: i64 = 0i64
+    let rr_dst_iron: i64 = 0i64
+    provide { marrow.SimHost(sim2) } {
+        let _ = marrow.World.storage_transfer(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, energy_key(), 800i64, false)
+        let _ = marrow.World.storage_transfer(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, iron, 2i64, false)
+        let _ = LaserWorld.step_live(mut w2, meta)
+        let b2: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let nb1: u32 = marrow.World.storage_list(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, mut b2)
+        e_src_after = live_count_exact_key(b2, nb1, energy_key(), true)
+        let nb2: u32 = marrow.World.storage_list(0i32, 3i32, 64i32, 0i32, mesh.FACE_WEST, mut b2)
+        e_dst_after = live_count_exact_key(b2, nb2, energy_key(), true)
+        let nb3: u32 = marrow.World.storage_list(0i32, 2i32, 65i32, 0i32, mesh.FACE_DOWN, mut b2)
+        rr_dst_iron = live_count_exact_key(b2, nb3, iron, true)
+    }
+    assert e_src_after == 400i64
+    assert e_dst_after == 400i64
+    assert rr_dst_iron == 1i64
+}
+
+test "ct_stress_zero_dupe_zero_void_and_zero_alloc_tick" {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let p_tag: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_tag, component.KEY_CUSTOM_NAME, "Relic")
+    let id_relic: u32 = ct_must_intern(mut meta, p_tag)
+
+    let k_item: resource.ResourceKey = resource.key_new(.Item, 70u32, id_relic)
+    let k_fluid: resource.ResourceKey = ct_fluid(70u32)
+    let k_chem: resource.ResourceKey = ct_chem(70u32)
+
+    let w: LaserWorld = LaserWorld.new(16u64)
+    let p_ow: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p_a0: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let p_a1: u64 = graph.pack_pos(10_000i32, 64i32, 10_000i32)
+    let p_ne: u64 = graph.pack_pos(10_002i32, 64i32, 10_000i32)
+    let now: u32 = LaserWorld.add_node(mut w, 0i32, p_ow, .Node, graph.DIR_DOWN)
+    let _ = LaserWorld.add_node(mut w, 0i32, p_a0, .ConnectorAdv, graph.DIR_EAST)
+    let _ = LaserWorld.add_node(mut w, -1i32, p_a1, .ConnectorAdv, graph.DIR_WEST)
+    let nne: u32 = LaserWorld.add_node(mut w, -1i32, p_ne, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, p_ow, 0i32, p_a0) == .LinkedLocal
+    assert ct_link(mut w, 0i32, p_a0, -1i32, p_a1) == .LinkedAdv
+    assert ct_link(mut w, -1i32, p_a1, -1i32, p_ne) == .LinkedLocal
+
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(8u64, 64i64))
+    invs.push(resource.Inventory.new(8u64, 64i64))
+    invs.push(resource.Inventory.new(1u64, buckets_to_fluid_units(100i64)))
+    invs.push(resource.Inventory.new(1u64, buckets_to_fluid_units(100i64)))
+    invs.push(resource.Inventory.new(1u64, 1_000_000i64))
+    invs.push(resource.Inventory.new(1u64, 1_000_000i64))
+    invs.push(resource.Inventory.new(1u64, 1_000_000i64))
+    invs.push(resource.Inventory.new(1u64, 1_000_000i64))
+
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(p_ow, graph.DIR_WEST), 0u32)
+    assert LaserWorld.set_port(mut w, -1i32, graph.offset_pos(p_ne, graph.DIR_EAST), 1u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(p_ow, graph.DIR_UP), 2u32)
+    assert LaserWorld.set_port(mut w, -1i32, graph.offset_pos(p_ne, graph.DIR_UP), 3u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(p_ow, graph.DIR_DOWN), 4u32)
+    assert LaserWorld.set_port(mut w, -1i32, graph.offset_pos(p_ne, graph.DIR_DOWN), 5u32)
+    assert LaserWorld.set_port(mut w, 0i32, graph.offset_pos(p_ow, graph.DIR_NORTH), 6u32)
+    assert LaserWorld.set_port(mut w, -1i32, graph.offset_pos(p_ne, graph.DIR_NORTH), 7u32)
+
+    // 9 parallel Insert cards on item source + Stock+Regulate + FilterNBT Sensor AND.
+    let s: u64 = 0u64
+    while s < 9u64 {
+        assert LaserWorld.set_card(mut w, now, graph.DIR_WEST, s, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+        s += 1u64
+    }
+    let f_ic: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut f_ic, 0u64, k_item, 32i64)
+    let stk: CardConfig = ct_fast_card(CARD_ITEM, MODE_STOCK, 0u8, 16i64)
+    stk.filter_id = FilterPool.insert(mut w.filters, move f_ic)
+    card_set_regulate(mut stk, true)
+    assert LaserWorld.set_card(mut w, nne, graph.DIR_EAST, 0u64, stk)
+
+    let fnbt: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.add_nbt_predicate(mut fnbt, "name=Relic")
+    let sen: CardConfig = ct_fast_card(CARD_ITEM, MODE_SENSOR, 0u8, 1i64)
+    sen.rs_channel = 1u8
+    sen.filter_id = FilterPool.insert(mut w.filters, move fnbt)
+    card_set_and_mode(mut sen, true)
+    assert LaserWorld.set_card(mut w, nne, graph.DIR_EAST, 1u64, sen)
+
+    // Fluid, Chemical, and Energy cross-dim ping-pong (Extract -> Insert + Extract back) with RR_TRUE.
+    let fe: CardConfig = ct_fast_card(CARD_FLUID, MODE_EXTRACT, 1u8, mb_to_fluid_units(10_000i64))
+    fe.round_robin = RR_TRUE
+    assert LaserWorld.set_card(mut w, now, graph.DIR_UP, 0u64, fe)
+    assert LaserWorld.set_card(mut w, nne, graph.DIR_UP, 0u64, ct_fast_card(CARD_FLUID, MODE_INSERT, 1u8, mb_to_fluid_units(10_000i64)))
+
+    let ce: CardConfig = ct_fast_card(CARD_CHEMICAL, MODE_EXTRACT, 2u8, 15_000i64)
+    ce.round_robin = RR_ENFORCED
+    assert LaserWorld.set_card(mut w, now, graph.DIR_DOWN, 0u64, ce)
+    assert LaserWorld.set_card(mut w, nne, graph.DIR_DOWN, 0u64, ct_fast_card(CARD_CHEMICAL, MODE_INSERT, 2u8, 15_000i64))
+
+    let ee: CardConfig = ct_fast_card(CARD_ENERGY, MODE_EXTRACT, 3u8, 50_000i64)
+    ee.extract_limit_pct = 10u8
+    let ei: CardConfig = ct_fast_card(CARD_ENERGY, MODE_INSERT, 3u8, 50_000i64)
+    ei.insert_limit_pct = 80u8
+    assert LaserWorld.set_card(mut w, now, graph.DIR_NORTH, 0u64, ee)
+    assert LaserWorld.set_card(mut w, nne, graph.DIR_NORTH, 0u64, ei)
+
+    let want_items: i64 = 128i64
+    let want_fluids: i64 = buckets_to_fluid_units(50i64)
+    let want_chems: i64 = 300_000i64
+    let want_energy: i64 = 900_000i64
+    assert resource.Inventory.insert(mut invs[0u64], k_item, 128i64, false) == want_items
+    assert resource.Inventory.insert(mut invs[2u64], k_fluid, want_fluids, false) == want_fluids
+    assert resource.Inventory.insert(mut invs[4u64], k_chem, want_chems, false) == want_chems
+    assert resource.Inventory.insert(mut invs[6u64], energy_key(), want_energy, false) == want_energy
+
+    let warm: StepStats = LaserWorld.step(mut w, mut invs, meta)
+    assert warm.rebuilt
+    assert ct_budget_step_world(mut w, mut invs, meta, 120u32, want_items, want_fluids, want_chems, want_energy)
+    assert resource.Inventory.count_of(invs[1u64], k_item, true) == 32i64
+    assert resource.Inventory.count_of(invs[3u64], k_fluid, true) == want_fluids
+    assert resource.Inventory.count_of(invs[5u64], k_chem, true) == want_chems
+    assert resource.Inventory.count_of(invs[7u64], energy_key(), true) == 800_000i64
+    assert resource.Inventory.count_of(invs[6u64], energy_key(), true) == 100_000i64
+    assert LaserWorld.network_redstone(w, now, 1u8) == 15u8
+}

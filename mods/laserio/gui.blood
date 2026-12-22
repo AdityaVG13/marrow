@@ -400,7 +400,7 @@ pub fn CardScreenState.for_kind(card_kind: u8) -> CardScreenState {
     } else {
         1i64
     }
-    let default_speed: u16 = if card_kind == GUI_CARD_ENERGY { 1u16 } else { 20u16 }
+    let default_speed: u16 = if card_kind == GUI_CARD_ENERGY || card_kind == GUI_CARD_REDSTONE { 1u16 } else { 20u16 }
     CardScreenState {
         card_kind,
         mode: 0u8,
@@ -618,6 +618,17 @@ pub fn stepper_delta_for_mods(mods: StepperMods) -> i64 {
     } else {
         1i64
     }
+}
+
+/// Computes the signed `FilterCount` ghost-slot adjustment for a vertical wheel event
+/// (`+-1` plain, `+-10` Shift, `+-64` Ctrl, `+-640` Shift+Ctrl; or `1/100/1000/10000` mB).
+/// Returns `0` when `scroll_y == 0.0`.
+pub fn filter_count_scroll_delta(scroll_y: f32, mods: StepperMods) -> i64 {
+    if scroll_y == 0.0f32 {
+        return 0i64
+    }
+    let dir: i64 = if scroll_y > 0.0f32 { 1i64 } else { -1i64 }
+    dir * stepper_delta_for_mods(mods)
 }
 
 /// Draws the docked `5x3` `CardHolder` side drawer anchored at `(origin_x, origin_y)`.
@@ -890,6 +901,29 @@ pub fn draw_card_screen(
                 state.filter_kind == GUI_FILTER_COUNT,
                 sr,
             )
+            if state.filter_kind == GUI_FILTER_COUNT
+                && ev.hovered
+                && ctx.scroll_y != 0.0f32
+                && state.inline_filter_slots[fi].item_key != 0u64
+            {
+                let d: i64 = filter_count_scroll_delta(
+                    ctx.scroll_y,
+                    StepperMods {
+                        shift: ctx.shift_down,
+                        ctrl: ctx.ctrl_down || state.ctrl_down,
+                        is_mb: state.inline_filter_slots[fi].is_mb,
+                    },
+                )
+                let next_amt: i64 = lg_clamp_i64(
+                    state.inline_filter_slots[fi].amount + d,
+                    1i64,
+                    FILTER_COUNT_GHOST_MAX.to_i64(),
+                )
+                if next_amt != state.inline_filter_slots[fi].amount {
+                    state.inline_filter_slots[fi].amount = next_amt
+                    action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: fi.to_u32(), flag: false, delta: d }
+                }
+            }
             if ev.clicked || ev.right_clicked {
                 action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: fi.to_u32(), flag: ev.right_clicked, delta: 0i64 }
             }
@@ -994,8 +1028,9 @@ pub fn draw_card_screen(
 
     // Mode-specific controls.
     let is_mb: bool = state.card_kind == GUI_CARD_FLUID || state.card_kind == GUI_CARD_CHEMICAL
-    let step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: state.ctrl_down, is_mb })
-    let unit_step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: state.ctrl_down, is_mb: false })
+    let ctrl_held: bool = ctx.ctrl_down || state.ctrl_down
+    let step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: ctrl_held, is_mb })
+    let unit_step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: ctrl_held, is_mb: false })
 
     if state.card_kind == GUI_CARD_REDSTONE {
         if state.mode == 0u8 {
@@ -1220,7 +1255,6 @@ pub fn draw_filter_screen(
         // player inventory frames sit at exact upstream `(7, 83)` (inner `(8, 84)`, 7px bottom margin).
         let show_count: bool = state.filter_kind == GUI_FILTER_COUNT
         let i: u64 = 0u64
-        let scroll_delta: i32 = if ctx.scroll_y > 0.0f32 { 1i32 } else if ctx.scroll_y < 0.0f32 { -1i32 } else { 0i32 }
         while i < GUI_FILTER_SLOTS {
             let col: f32 = (i % 5u64).to_f32()
             let row: f32 = (i / 5u64).to_f32()
@@ -1240,8 +1274,20 @@ pub fn draw_filter_screen(
                 show_count,
                 sr,
             )
-            let s_delta: i32 = if show_count && ev.hovered { scroll_delta } else { 0i32 }
-            let _: bool = lg_apply_ui_slot_click(mut session, sid_u16, ev, true, s_delta)
+            let s_delta: i32 = if show_count && ev.hovered && ctx.scroll_y != 0.0f32 {
+                let d64: i64 = filter_count_scroll_delta(
+                    ctx.scroll_y,
+                    StepperMods { shift: ctx.shift_down, ctrl: ctx.ctrl_down, is_mb: state.slots[i].is_mb },
+                )
+                lg_clamp_i64(d64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+            } else {
+                0i32
+            }
+            let slot_changed: bool = lg_apply_ui_slot_click(mut session, sid_u16, ev, true, s_delta)
+            if s_delta != 0i32 && slot_changed {
+                state.slots[i].amount = session.get_slot(sid_u16).count.to_i64()
+                action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: i.to_u32(), flag: false, delta: s_delta.to_i64() }
+            }
             if ev.clicked || ev.right_clicked {
                 action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: i.to_u32(), flag: ev.right_clicked, delta: 0i64 }
             }
