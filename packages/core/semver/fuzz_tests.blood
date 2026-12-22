@@ -1,0 +1,337 @@
+namespace semver
+
+// Seeded 256-case adversarial fuzz suite (seed 0x6D6172726F77u64), targeted
+// boundary vectors, and zero-allocation probes for `marrow/semver`.
+
+priv const FZ_SEMVER_SEED: u64 = 0x6D6172726F77u64
+
+priv fn fz_sv_repeat_byte(ch: u8, count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn fz_sv_concat(a: str, b: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_str(a)
+    out.push_str(b)
+    finish_utf8(out)
+}
+
+priv fn fz_sv_join_token(tok: str, sep: str, count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            out.push_str(sep)
+        }
+        out.push_str(tok)
+        i += 1u64
+    }
+    finish_utf8(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fz_semver_zero_alloc_probe(
+    v_max: Version,
+    v_max_pre: Version,
+    v_zero: Version,
+    r_max: VersionReq,
+    r_or: VersionReq,
+    s_ok: str,
+    s_bad: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    if compare(v_max, v_max) == 0i32 && compare(v_max_pre, v_max) == -1i32 {
+        acc += 1u64
+    }
+    if equal_precedence(v_max, v_max) && version_eq(v_zero, v_zero) && is_prerelease(v_max_pre) && !is_prerelease(v_max) {
+        acc += 2u64
+    }
+    if matches(r_max, v_max) && !matches(r_max, v_zero) && matches(r_or, v_max) {
+        acc += 4u64
+    }
+    let p_ok_res: Result<Version, SemverError> = try parse_version(s_ok)
+    let p_ok: bool = match p_ok_res {
+        .Ok(pv) => pv.major == 4294967295u32 && pv.minor == 0u32 && pv.patch == 1u32,
+        .Err(_) => false,
+    }
+    if p_ok {
+        acc += 8u64
+    }
+    let p_bad: bool = try {
+        let _pv: Version = parse_version(s_bad)?
+        false
+    } catch {
+        e => e == SemverError.Overflow,
+    }
+    if p_bad {
+        acc += 16u64
+    }
+    acc
+}
+
+test "semver_fuzz_overflow_zeros_empty_huge_and_bounds" {
+    // 1. u32.MAX exact and overflow across major, minor, patch, and requirements.
+    let vmax: Version = parse_version("4294967295.4294967295.4294967295")?
+    assert format_version(vmax) == "4294967295.4294967295.4294967295"
+    assert ver_err("4294967296.0.0") == .Some(SemverError.Overflow)
+    assert ver_err("0.4294967296.0") == .Some(SemverError.Overflow)
+    assert ver_err("0.0.4294967296") == .Some(SemverError.Overflow)
+    assert ver_err("4294967295.4294967295.4294967296") == .Some(SemverError.Overflow)
+    assert req_err("=4294967296") == .Some(SemverError.Overflow)
+    assert req_err("<4294967296.0.0") == .Some(SemverError.Overflow)
+    assert req_err("<=0.4294967296") == .Some(SemverError.Overflow)
+    assert req_err(">0.0.4294967296") == .Some(SemverError.Overflow)
+    assert req_err("4294967296.*") == .Some(SemverError.Overflow)
+    let over300: str = fz_sv_concat(fz_sv_repeat_byte('9', 300u64), ".0.0")
+    assert ver_err(over300) == .Some(SemverError.Overflow)
+
+    // 2. Leading zeros (rejected in core and numeric prerelease; allowed in alphanumeric/build).
+    assert ver_err("01.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("0.01.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("0.0.01") == .Some(SemverError.InvalidVersion)
+    assert ver_err("00.0.0") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-01") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-00") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-a.01") == .Some(SemverError.InvalidVersion)
+    assert ver_err("1.0.0-01.a") == .Some(SemverError.InvalidVersion)
+    assert req_err("01.*") == .Some(SemverError.InvalidReq)
+    assert req_err("1.02.*") == .Some(SemverError.InvalidReq)
+    assert parse_version("0.0.0")?.major == 0u32
+    assert parse_version("1.0.0-0")?.pre == "0"
+    assert parse_version("1.0.0-0a")?.pre == "0a"
+    assert parse_version("1.0.0-00-1")?.pre == "00-1"
+    assert parse_version("1.0.0+001")?.build == "001"
+    assert parse_version("1.0.0--")?.pre == "-"
+    assert parse_version("1.0.0+---")?.build == "---"
+
+    // 3. Empty prerelease and build identifiers.
+    let bad_empty: [str; 12] = [
+        "1.0.0-",
+        "1.0.0+",
+        "1.0.0-+",
+        "1.0.0-+a",
+        "1.0.0-a+",
+        "1.0.0-.",
+        "1.0.0-..",
+        "1.0.0-.a",
+        "1.0.0-a.",
+        "1.0.0-a..b",
+        "1.0.0+.",
+        "1.0.0+a..b",
+    ]
+    let ei: u64 = 0u64
+    while ei < bad_empty.len() {
+        assert ver_err(bad_empty[ei]) == .Some(SemverError.InvalidVersion)
+        assert req_err(bad_empty[ei]) == .Some(SemverError.InvalidReq)
+        ei += 1u64
+    }
+
+    // 4. Huge version strings and requirement bounds.
+    let v4096_str: str = fz_sv_concat("1.0.0-", fz_sv_repeat_byte('a', 4090u64))
+    assert v4096_str.len() == 4096u64
+    let v4096: Version = parse_version(v4096_str)?
+    assert format_version(v4096) == v4096_str
+    assert ver_err(fz_sv_concat("1.0.0-", fz_sv_repeat_byte('a', 4091u64))) == .Some(SemverError.InvalidVersion)
+    assert ver_err(fz_sv_concat("1.0.0+", fz_sv_repeat_byte('b', 10_000u64))) == .Some(SemverError.InvalidVersion)
+
+    let p2000_a: Version = parse_version(fz_sv_concat("1.0.0-", fz_sv_repeat_byte('9', 2000u64)))?
+    let p2000_b: Version = parse_version(fz_sv_concat("1.0.0-1", fz_sv_repeat_byte('0', 2000u64)))?
+    assert compare(p2000_a, p2000_b) == -1i32
+
+    let r4096_ok: str = fz_sv_concat("^1.0.0-", fz_sv_repeat_byte('a', 4089u64))
+    assert r4096_ok.len() == 4096u64
+    let _ = parse_req(r4096_ok)?
+    assert req_err(fz_sv_concat("^1.0.0-", fz_sv_repeat_byte('a', 4090u64))) == .Some(SemverError.InvalidReq)
+
+    let _ = parse_req(fz_sv_join_token("*", "||", 64u64))?
+    assert req_err(fz_sv_join_token("*", "||", 65u64)) == .Some(SemverError.InvalidReq)
+    let _ = parse_req(fz_sv_join_token("*", ",", 256u64))?
+    assert req_err(fz_sv_join_token("*", ",", 257u64)) == .Some(SemverError.InvalidReq)
+
+    // 5. Comparator bounds at 0.0.0 and u32.MAX across all operators.
+    let vzero: Version = parse_version("0.0.0")?
+    let vzero_pre: Version = parse_version("0.0.0-0")?
+    let vmax_m1: Version = parse_version("4294967294.4294967295.4294967295")?
+    let vmax_p0: Version = parse_version("4294967295.4294967295.0")?
+    assert !matches(parse_req(">4294967295")?, vmax)
+    assert !matches(parse_req(">4294967295.4294967295")?, vmax)
+    assert !matches(parse_req(">4294967295.4294967295.4294967295")?, vmax)
+    assert matches(parse_req(">4294967294")?, vmax)
+    assert matches(parse_req("<=4294967295")?, vmax)
+    assert matches(parse_req("<=4294967295.4294967295")?, vmax)
+    assert matches(parse_req("<=4294967295.4294967295.4294967295")?, vmax)
+    assert matches(parse_req("^4294967295")?, vmax)
+    assert !matches(parse_req("^4294967295")?, vmax_m1)
+    assert matches(parse_req("^4294967295.4294967295")?, vmax)
+    assert matches(parse_req("^4294967295.4294967295.4294967295")?, vmax)
+    assert !matches(parse_req("^4294967295.4294967295.4294967295")?, vmax_p0)
+    assert matches(parse_req("~4294967295")?, vmax)
+    assert matches(parse_req("~4294967295.4294967295.4294967295")?, vmax)
+    assert !matches(parse_req("~4294967295.4294967295.4294967295")?, vmax_p0)
+    assert matches(parse_req("4294967295.*")?, vmax)
+    assert matches(parse_req("4294967295.4294967295.*")?, vmax)
+    assert !matches(parse_req("4294967295.*")?, vmax_m1)
+    assert matches(parse_req("=4294967295")?, vmax)
+    assert matches(parse_req("=4294967295.4294967295")?, vmax)
+    assert !matches(parse_req("<0")?, vzero)
+    assert !matches(parse_req("<0.0")?, vzero)
+    assert !matches(parse_req("<0.0.0")?, vzero)
+    assert !matches(parse_req("<0.0.0-0")?, vzero_pre)
+    assert matches(parse_req("<=0.0.0-0")?, vzero_pre)
+    assert matches(parse_req("=0.0.0-0")?, vzero_pre)
+    assert !matches(parse_req("=0.0.0-0")?, vzero)
+    assert matches(parse_req("~0")?, parse_version("0.9.9")?)
+    assert matches(parse_req("~0.0")?, parse_version("0.0.9")?)
+    assert matches(parse_req("^0.4294967295")?, parse_version("0.4294967295.4294967295")?)
+
+    // Empty manual ComparatorSet does not trap.
+    let empty_req: VersionReq = VersionReq { sets: [ComparatorSet { comparators: [] }] }
+    assert matches(empty_req, vzero)
+    assert !matches(empty_req, vzero_pre)
+
+    // 6. Zero-allocation hot-path probe.
+    let vmax_pre: Version = parse_version("4294967295.4294967295.4294967295-alpha.123456789012345678901234567890")?
+    let r_max: VersionReq = parse_req("^4294967295.4294967295.0")?
+    let r_or: VersionReq = parse_req("^1.0 || ~4294967295.4294967295")?
+    let probe: u64 = fz_semver_zero_alloc_probe(
+        vmax,
+        vmax_pre,
+        vzero,
+        r_max,
+        r_or,
+        "4294967295.0.1",
+        "4294967296.0.0",
+    )
+    assert probe == 31u64
+}
+
+test "semver_fuzz_256_seeded" {
+    let rng: std.rand.Rng = std.rand.seeded(FZ_SEMVER_SEED)
+    let v_pool: [u8] = "0123456789.-+abAZ_ v\t\r\n\x00"
+    let r_pool: [u8] = "0123456789.-+^~>=<*xX,| a\t\r\n"
+
+    let probes: Vec<Version> = [
+        parse_version("0.0.0")?,
+        parse_version("0.0.0-0")?,
+        parse_version("0.0.1")?,
+        parse_version("0.1.0")?,
+        parse_version("1.0.0-alpha")?,
+        parse_version("1.0.0")?,
+        parse_version("1.2.3")?,
+        parse_version("2.0.0")?,
+        parse_version("4294967295.4294967295.4294967295")?,
+    ]
+
+    let v_ok: u64 = 0u64
+    let v_err: u64 = 0u64
+    let r_ok: u64 = 0u64
+    let r_err: u64 = 0u64
+
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        // Fuzz parse_version (grammar-mutated and raw random).
+        let vs: str = if rng.below(2u64) == 0u64 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let len: u64 = rng.below(48u64)
+            let i: u64 = 0u64
+            while i < len {
+                b.push_byte(v_pool[rng.below(v_pool.len())])
+                i += 1u64
+            }
+            finish_utf8(b)
+        } else {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let parts: [str; 6] = ["0", "1", "01", "4294967295", "4294967296", "9"]
+            b.push_str(parts[rng.below(6u64)])
+            b.push_byte('.')
+            b.push_str(parts[rng.below(6u64)])
+            b.push_byte('.')
+            b.push_str(parts[rng.below(6u64)])
+            let tail: u64 = rng.below(5u64)
+            if tail == 1u64 {
+                b.push_str("-alpha.0")
+            } else if tail == 2u64 {
+                b.push_str("-01")
+            } else if tail == 3u64 {
+                b.push_str("+build.01")
+            } else if tail == 4u64 {
+                b.push_str("-")
+            }
+            finish_utf8(b)
+        }
+        let vres: Result<Version, SemverError> = try parse_version(vs)
+        match vres {
+            .Ok(pv) => {
+                let fmt: str = format_version(pv)
+                let pv2: Version = parse_version(fmt)?
+                assert version_eq(pv, pv2)
+                assert compare(pv, pv) == 0i32
+                v_ok += 1u64
+            },
+            .Err(_) => { v_err += 1u64 },
+        }
+
+        // Fuzz parse_req (grammar-mutated and raw random) + format/reparse equivalence.
+        let rs: str = if rng.below(2u64) == 0u64 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let len: u64 = rng.below(48u64)
+            let i: u64 = 0u64
+            while i < len {
+                b.push_byte(r_pool[rng.below(r_pool.len())])
+                i += 1u64
+            }
+            finish_utf8(b)
+        } else {
+            let ops: [str; 8] = ["", "=", ">", ">=", "<", "<=", "~", "^"]
+            let nums: [str; 6] = ["0", "1", "01", "4294967295", "4294967296", "*"]
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let clauses: u64 = 1u64 + rng.below(3u64)
+            let ci: u64 = 0u64
+            while ci < clauses {
+                if ci > 0u64 {
+                    b.push_str(if rng.below(2u64) == 0u64 { ", " } else { " || " })
+                }
+                b.push_str(ops[rng.below(8u64)])
+                b.push_str(nums[rng.below(6u64)])
+                if rng.below(2u64) == 0u64 {
+                    b.push_byte('.')
+                    b.push_str(nums[rng.below(6u64)])
+                }
+                ci += 1u64
+            }
+            finish_utf8(b)
+        }
+        let rres: Result<VersionReq, SemverError> = try parse_req(rs)
+        match rres {
+            .Ok(pr) => {
+                let pr2: VersionReq = parse_req(format_req(pr))?
+                let pi: u64 = 0u64
+                while pi < probes.len() {
+                    assert matches(pr, probes[pi]) == matches(pr2, probes[pi])
+                    pi += 1u64
+                }
+                r_ok += 1u64
+            },
+            .Err(_) => { r_err += 1u64 },
+        }
+
+        // Antisymmetry over 256 seeded boundary/random pairs.
+        let s_a: u64 = rng.next()
+        let s_b: u64 = rng.next()
+        let va: Version = gen_random_version(mut s_a)
+        let vb: Version = gen_random_version(mut s_b)
+        assert compare(va, vb) == -compare(vb, va)
+
+        trial += 1u64
+    }
+    assert v_ok + v_err == 256u64
+    assert r_ok + r_err == 256u64
+    assert v_ok > 0u64 && v_err > 0u64
+    assert r_ok > 0u64 && r_err > 0u64
+}

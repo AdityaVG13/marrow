@@ -974,3 +974,420 @@ test "zero_alloc_budget_schematic_stats_and_truncated_unpack" {
     let hi_bits: i64 = (1u64 << 63u64).to_i64()
     assert zero_alloc_schem_stats_probe(s, [hi_bits]) == 30u64 + 1u64 + 5u64 + 1u64 + 0u64
 }
+
+@derive(Copy)
+priv struct SchFuzzRng {
+    /// Internal PRNG state.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn sf_next(mut r: SchFuzzRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    b ^ (b >> 31u64)
+}
+
+priv fn sf_check_decoded(s: Schematic, max_voxels: u64) {
+    let vc: u64 = Schematic.voxel_count(s)
+    assert vc <= max_voxels
+    assert s.blocks.len() == vc
+    assert s.palette.len() >= 1u64
+    assert s.palette.len() <= MAX_PALETTE_ENTRIES
+    let i: u64 = 0u64
+    while i < vc {
+        assert s.blocks[i].to_u64() < s.palette.len()
+        i += 1u64
+    }
+    let _na: u64 = Schematic.non_air_count(s)
+    if s.width > 0u16 && s.height > 0u16 && s.length > 0u16 {
+        let _st: str = Schematic.state_at(s, 0u16, 0u16, 0u16)
+    }
+    if vc <= 256u64 {
+        let r: Schematic = Schematic.rotate_y(s, 1i32)
+        let m: Schematic = Schematic.mirror_x(r)
+        assert Schematic.diff_count(m, m) == 0u64
+    }
+}
+
+priv fn sf_try_all(raw: [u8], max_voxels: u64) -> u32 {
+    let ok_count: u32 = 0u32
+    let err_auto: Option<SchemError> = try {
+        let s: Schematic = decode_schematic_auto(raw, max_voxels)?
+        sf_check_decoded(s, max_voxels)
+        let s2: Schematic = decode_schematic_auto(raw, max_voxels)?
+        assert s2.width == s.width && s2.height == s.height && s2.length == s.length
+        assert s2.blocks.len() == s.blocks.len()
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if err_auto.is_none() { ok_count += 1u32 }
+    let err_sp: Option<SchemError> = try {
+        let s: Schematic = decode_sponge(raw, max_voxels)?
+        sf_check_decoded(s, max_voxels)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if err_sp.is_none() { ok_count += 1u32 }
+    let err_st: Option<SchemError> = try {
+        let s: Schematic = decode_structure_nbt(raw, max_voxels)?
+        sf_check_decoded(s, max_voxels)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if err_st.is_none() { ok_count += 1u32 }
+    let err_lit: Option<SchemError> = try {
+        let s: Schematic = decode_litematic(raw, max_voxels)?
+        sf_check_decoded(s, max_voxels)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if err_lit.is_none() { ok_count += 1u32 }
+    ok_count
+}
+
+priv fn sf_sponge_doc_err(doc: nbt.NbtDoc, max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_sponge_doc(doc, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn sf_struct_doc_err(doc: nbt.NbtDoc, max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_structure_doc(doc, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn sf_litematic_doc_err(doc: nbt.NbtDoc, max_voxels: u64) -> Option<SchemError> {
+    try {
+        let _: Schematic = decode_litematic_doc(doc, max_voxels)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn sf_make_seed_sponge_v3() -> Vec<u8> {
+    let d: nbt.NbtDoc = nbt.NbtDoc.new()
+    let inner: u32 = d.new_compound()
+    let _: u32 = d.put_int(inner, "Version", 3i32)
+    let _: u32 = d.put_short(inner, "Width", 2i16)
+    let _: u32 = d.put_short(inner, "Height", 1i16)
+    let _: u32 = d.put_short(inner, "Length", 2i16)
+    let blks: u32 = d.new_compound()
+    let pal: u32 = d.new_compound()
+    let _: u32 = d.put_int(pal, "minecraft:air", 0i32)
+    let _: u32 = d.put_int(pal, "minecraft:stone", 2i32)
+    let _: bool = d.put_child(blks, "Palette", pal)
+    let _: u32 = d.put_byte_array(blks, "Data", [0u8, 2u8, 2u8, 0u8])
+    let _: bool = d.put_child(inner, "Blocks", blks)
+    let _: bool = d.put_child(d.root, "Schematic", inner)
+    nbt.encode_nbt(d)
+}
+
+priv fn sf_make_seed_litematic() -> Vec<u8> {
+    let d: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = d.put_int(d.root, "Version", 6i32)
+    let m: u32 = d.new_compound()
+    put_xyz(mut d, m, "EnclosingSize", 2i32, 2i32, 2i32)
+    let _: bool = d.put_child(d.root, "Metadata", m)
+    let areas: u32 = d.new_compound()
+    let packed: Vec<i64> = pack_litematic_bits([0u32, 1u32, 0u32, 1u32, 1u32, 0u32, 1u32, 0u32], 2u32)
+    add_litematic_area(mut d, areas, "Main", 0i32, 0i32, 0i32, 2i32, 2i32, 2i32, 2u32, packed.view_of())
+    let _: bool = d.put_child(d.root, "Regions", areas)
+    nbt.encode_nbt(d)
+}
+
+test "fuzz_256_schematic_binary_mutations_and_truncations" {
+    let rng: SchFuzzRng = SchFuzzRng { state: 0x6D6172726F77u64 }
+    let base_s: Schematic = Schematic.new(2u16, 2u16, 2u16)?
+    let st_stone: u16 = base_s.intern_state("minecraft:stone")?
+    let st_furn: u16 = base_s.intern_state("minecraft:furnace[facing=north,lit=true]")?
+    base_s.set(0u16, 0u16, 0u16, st_stone)
+    base_s.set(1u16, 1u16, 1u16, st_furn)
+
+    let c_sp2: Vec<u8> = encode_sponge_v2(base_s)
+    let c_sp2_gz: Vec<u8> = wrap_gzip_stored(c_sp2.view_of())
+    let c_sp3: Vec<u8> = sf_make_seed_sponge_v3()
+    let c_str: Vec<u8> = encode_structure_nbt(base_s)
+    let c_lit: Vec<u8> = sf_make_seed_litematic()
+
+    // Exhaustive prefix truncation on sponge v2, structure, and litematic.
+    let ti: u64 = 0u64
+    while ti < c_sp2.len() {
+        assert sponge_err(c_sp2.view_of()[0u64..ti], 4096u64).is_some()
+        ti += 1u64
+    }
+    ti = 0u64
+    while ti < c_str.len() {
+        assert structure_err(c_str.view_of()[0u64..ti], 4096u64).is_some()
+        ti += 1u64
+    }
+    ti = 0u64
+    while ti < c_lit.len() {
+        assert litematic_err(c_lit.view_of()[0u64..ti], 4096u64).is_some()
+        ti += 1u64
+    }
+
+    // 256 seeded adversarial byte mutations (bit flips, truncations, overwrites, random garbage, gzip/zlib prefixes).
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let pick: u64 = sf_next(mut rng) % 7u64
+        let buf: Vec<u8> = Vec.new<u8>()
+        if pick < 5u64 {
+            let src_len: u64 = if pick == 0u64 {
+                c_sp2.len()
+            } else if pick == 1u64 {
+                c_sp2_gz.len()
+            } else if pick == 2u64 {
+                c_sp3.len()
+            } else if pick == 3u64 {
+                c_str.len()
+            } else {
+                c_lit.len()
+            }
+            let copy_len: u64 = if (sf_next(mut rng) & 3u64) == 0u64 && src_len > 0u64 {
+                sf_next(mut rng) % src_len
+            } else {
+                src_len
+            }
+            let bi: u64 = 0u64
+            while bi < copy_len {
+                let b: u8 = if pick == 0u64 {
+                    c_sp2[bi]
+                } else if pick == 1u64 {
+                    c_sp2_gz[bi]
+                } else if pick == 2u64 {
+                    c_sp3[bi]
+                } else if pick == 3u64 {
+                    c_str[bi]
+                } else {
+                    c_lit[bi]
+                }
+                buf.push(b)
+                bi += 1u64
+            }
+            let flips: u64 = 1u64 + (sf_next(mut rng) % 12u64)
+            let fi: u64 = 0u64
+            while fi < flips && buf.len() > 0u64 {
+                let pos: u64 = sf_next(mut rng) % buf.len()
+                if (sf_next(mut rng) & 1u64) == 0u64 {
+                    let bit: u8 = (1u64 << (sf_next(mut rng) & 7u64)).to_u8()
+                    buf[pos] = buf[pos] ^ bit
+                } else {
+                    buf[pos] = (sf_next(mut rng) & 0xFFu64).to_u8()
+                }
+                fi += 1u64
+            }
+        } else if pick == 5u64 {
+            let hdr_kind: u64 = sf_next(mut rng) % 4u64
+            if hdr_kind == 0u64 {
+                buf.push(0x0Au8)
+            } else if hdr_kind == 1u64 {
+                buf.push(0x1Fu8)
+                buf.push(0x8Bu8)
+                buf.push(0x08u8)
+            } else if hdr_kind == 2u64 {
+                buf.push(0x78u8)
+                buf.push(0x9Cu8)
+            } else {
+                buf.push(0x78u8)
+                buf.push(0xDAu8)
+            }
+            let rlen: u64 = sf_next(mut rng) % 128u64
+            let bi: u64 = 0u64
+            while bi < rlen {
+                buf.push((sf_next(mut rng) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+        } else {
+            let rlen: u64 = sf_next(mut rng) % 192u64
+            let bi: u64 = 0u64
+            while bi < rlen {
+                buf.push((sf_next(mut rng) & 0xFFu64).to_u8())
+                bi += 1u64
+            }
+        }
+        assert sf_try_all(buf.view_of(), 4096u64) <= 4u32
+        case_i += 1u64
+    }
+}
+
+test "fuzz_256_schematic_overflow_palettes_and_corrupt_docs" {
+    let rng: SchFuzzRng = SchFuzzRng { state: 0x6D6172726F77u64 }
+    let u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+    // Explicit 0xFFFF * 0xFFFF * 0xFFFF overflow / ceiling checks.
+    assert new_err(0xFFFFu16, 0xFFFFu16, 0xFFFFu16, DEFAULT_MAX_VOXELS) == .Some(SchemError.TooLarge)
+    let max_cube: u64 = 65535u64 * 65535u64 * 65535u64
+    assert new_err(0xFFFFu16, 0xFFFFu16, 0xFFFFu16, max_cube - 1u64) == .Some(SchemError.TooLarge)
+    assert new_err(0u16, 0xFFFFu16, 0xFFFFu16, 0u64).is_none()
+
+    // Empty palettes in Sponge v2, Sponge v3, Litematic, and Structure.
+    let ep_sp: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = ep_sp.put_int(ep_sp.root, "Version", 2i32)
+    let _: u32 = ep_sp.put_short(ep_sp.root, "Width", 1i16)
+    let _: u32 = ep_sp.put_short(ep_sp.root, "Height", 1i16)
+    let _: u32 = ep_sp.put_short(ep_sp.root, "Length", 1i16)
+    let ep_p: u32 = ep_sp.new_compound()
+    let _: bool = ep_sp.put_child(ep_sp.root, "Palette", ep_p)
+    let _: u32 = ep_sp.put_byte_array(ep_sp.root, "BlockData", [0u8])
+    assert sponge_err(nbt.encode_nbt(ep_sp).view_of(), 16u64) == .Some(SchemError.BadPalette)
+
+    let ep_lit: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = ep_lit.put_int(ep_lit.root, "Version", 6i32)
+    let ep_m: u32 = ep_lit.new_compound()
+    put_xyz(mut ep_lit, ep_m, "EnclosingSize", 1i32, 1i32, 1i32)
+    let _: bool = ep_lit.put_child(ep_lit.root, "Metadata", ep_m)
+    let ep_a: u32 = ep_lit.new_compound()
+    let ep_ar: u32 = ep_lit.new_compound()
+    put_xyz(mut ep_lit, ep_ar, "Position", 0i32, 0i32, 0i32)
+    put_xyz(mut ep_lit, ep_ar, "Size", 1i32, 1i32, 1i32)
+    let ep_lp: u32 = ep_lit.new_list(nbt.TAG_END)
+    let _: bool = ep_lit.put_child(ep_ar, "BlockStatePalette", ep_lp)
+    let _: u32 = ep_lit.put_long_array(ep_ar, "BlockStates", [0i64])
+    let _: bool = ep_lit.put_child(ep_a, "R", ep_ar)
+    let _: bool = ep_lit.put_child(ep_lit.root, "Regions", ep_a)
+    assert litematic_err(nbt.encode_nbt(ep_lit).view_of(), 16u64) == .Some(SchemError.BadPalette)
+
+    // Structure with 0xFFFF^3 and malformed palette entry must fail BadPalette before allocating.
+    let st_huge_bad: nbt.NbtDoc = nbt.NbtDoc.new()
+    let sh_sz: u32 = st_huge_bad.new_list(nbt.TAG_INT)
+    let _sh0: u32 = st_huge_bad.new_int(65535i32)
+    let _sh1: u32 = st_huge_bad.new_int(65535i32)
+    let _sh2: u32 = st_huge_bad.new_int(65535i32)
+    let _: bool = st_huge_bad.list_push(sh_sz, _sh0)
+    let _: bool = st_huge_bad.list_push(sh_sz, _sh1)
+    let _: bool = st_huge_bad.list_push(sh_sz, _sh2)
+    let _: bool = st_huge_bad.put_child(st_huge_bad.root, "size", sh_sz)
+    let sh_pl: u32 = st_huge_bad.new_list(nbt.TAG_COMPOUND)
+    let sh_empty_ent: u32 = st_huge_bad.new_compound()
+    let _: bool = st_huge_bad.list_push(sh_pl, sh_empty_ent)
+    let _: bool = st_huge_bad.put_child(st_huge_bad.root, "palette", sh_pl)
+    let sh_bl: u32 = st_huge_bad.new_list(nbt.TAG_END)
+    let _: bool = st_huge_bad.put_child(st_huge_bad.root, "blocks", sh_bl)
+    assert sf_struct_doc_err(st_huge_bad, u64_max) == .Some(SchemError.BadPalette)
+
+    // Corrupt NbtDoc: cyclic / OOB child links and forged count in Sponge, Structure, Litematic, Properties.
+    let cyc_sp: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = cyc_sp.put_int(cyc_sp.root, "Version", 2i32)
+    let _: u32 = cyc_sp.put_short(cyc_sp.root, "Width", 1i16)
+    let _: u32 = cyc_sp.put_short(cyc_sp.root, "Height", 1i16)
+    let _: u32 = cyc_sp.put_short(cyc_sp.root, "Length", 1i16)
+    let csp_p: u32 = cyc_sp.new_compound()
+    let _: u32 = cyc_sp.put_int(csp_p, "minecraft:air", 0i32)
+    let _: bool = cyc_sp.put_child(cyc_sp.root, "Palette", csp_p)
+    let _: u32 = cyc_sp.put_byte_array(cyc_sp.root, "BlockData", [0u8])
+    let csp_fc: u32 = cyc_sp.nodes[csp_p.to_u64()].first_child
+    cyc_sp.children[csp_fc.to_u64()].next = csp_fc
+    assert sf_sponge_doc_err(cyc_sp, 16u64) == .Some(SchemError.BadPalette)
+    cyc_sp.children[csp_fc.to_u64()].next = 99999u32
+    assert sf_sponge_doc_err(cyc_sp, 16u64) == .Some(SchemError.BadPalette)
+    cyc_sp.children[csp_fc.to_u64()].next = nbt.NO_NODE
+    cyc_sp.nodes[csp_p.to_u64()].count = 50000u32
+    assert sf_sponge_doc_err(cyc_sp, 16u64) == .Some(SchemError.BadPalette)
+
+    let cyc_st: nbt.NbtDoc = nbt.NbtDoc.new()
+    let cst_sz: u32 = cyc_st.new_list(nbt.TAG_INT)
+    let _cs0: u32 = cyc_st.new_int(1i32)
+    let _cs1: u32 = cyc_st.new_int(1i32)
+    let _cs2: u32 = cyc_st.new_int(1i32)
+    let _: bool = cyc_st.list_push(cst_sz, _cs0)
+    let _: bool = cyc_st.list_push(cst_sz, _cs1)
+    let _: bool = cyc_st.list_push(cst_sz, _cs2)
+    let _: bool = cyc_st.put_child(cyc_st.root, "size", cst_sz)
+    let cst_pl: u32 = cyc_st.new_list(nbt.TAG_COMPOUND)
+    let cst_ent: u32 = cyc_st.new_compound()
+    let _: u32 = cyc_st.put_string(cst_ent, "Name", "minecraft:stone")
+    let cst_pr: u32 = cyc_st.new_compound()
+    let _: u32 = cyc_st.put_string(cst_pr, "k", "v")
+    let _: bool = cyc_st.put_child(cst_ent, "Properties", cst_pr)
+    let _: bool = cyc_st.list_push(cst_pl, cst_ent)
+    let _: bool = cyc_st.put_child(cyc_st.root, "palette", cst_pl)
+    let cst_bl: u32 = cyc_st.new_list(nbt.TAG_END)
+    let _: bool = cyc_st.put_child(cyc_st.root, "blocks", cst_bl)
+    // Forged huge Properties count + self-cycle must fail BadPalette without OOM or hang.
+    let pr_fc: u32 = cyc_st.nodes[cst_pr.to_u64()].first_child
+    cyc_st.nodes[cst_pr.to_u64()].count = 0xFFFF_FFFFu32
+    cyc_st.children[pr_fc.to_u64()].next = pr_fc
+    assert sf_struct_doc_err(cyc_st, 16u64) == .Some(SchemError.BadPalette)
+    cyc_st.nodes[cst_pr.to_u64()].count = 1u32
+    cyc_st.children[pr_fc.to_u64()].next = nbt.NO_NODE
+    // OOB size triple child link.
+    let sz_fc: u32 = cyc_st.nodes[cst_sz.to_u64()].first_child
+    cyc_st.children[sz_fc.to_u64()].next = 99999u32
+    assert sf_struct_doc_err(cyc_st, 16u64) == .Some(SchemError.BadDimensions)
+
+    let cyc_lit: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = cyc_lit.put_int(cyc_lit.root, "Version", 6i32)
+    let cl_m: u32 = cyc_lit.new_compound()
+    put_xyz(mut cyc_lit, cl_m, "EnclosingSize", 1i32, 1i32, 1i32)
+    let _: bool = cyc_lit.put_child(cyc_lit.root, "Metadata", cl_m)
+    let cl_a: u32 = cyc_lit.new_compound()
+    add_litematic_area(mut cyc_lit, cl_a, "R", 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 2u32, [0i64])
+    let _: bool = cyc_lit.put_child(cyc_lit.root, "Regions", cl_a)
+    let cl_fc: u32 = cyc_lit.nodes[cl_a.to_u64()].first_child
+    cyc_lit.nodes[cl_a.to_u64()].count = 0xFFFF_FFFFu32
+    cyc_lit.children[cl_fc.to_u64()].next = cl_fc
+    assert sf_litematic_doc_err(cyc_lit, 16u64) == .Some(SchemError.BadDimensions)
+
+    // 256 seeded cases of empty/OOB palette Schematic ops and unpack_litematic_bits edge widths/indices.
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let w: u16 = (sf_next(mut rng) % 5u64).to_u16()
+        let h: u16 = (sf_next(mut rng) % 5u64).to_u16()
+        let l: u16 = (sf_next(mut rng) % 5u64).to_u16()
+        let pal: Vec<str> = Vec.new<str>()
+        if (case_i & 1u64) == 1u64 {
+            pal.push(clone_str(AIR_STATE))
+            pal.push("minecraft:stone")
+        }
+        let blen: u64 = sf_next(mut rng) % 64u64
+        let blks: Vec<u16> = Vec.with_capacity<u16>(blen)
+        let bi: u64 = 0u64
+        while bi < blen {
+            blks.push(if (bi & 1u64) == 0u64 { 0xFFFFu16 } else { (sf_next(mut rng) & 0xFFFFu64).to_u16() })
+            bi += 1u64
+        }
+        let s: Schematic = Schematic {
+            width: w,
+            height: h,
+            length: l,
+            offset_x: (sf_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+            offset_y: (sf_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+            offset_z: (sf_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+            palette: move pal,
+            blocks: move blks,
+            data_version: 0i32,
+        }
+        let gx: u16 = (sf_next(mut rng) & 0xFFFFu64).to_u16()
+        let gy: u16 = (sf_next(mut rng) & 0xFFFFu64).to_u16()
+        let gz: u16 = (sf_next(mut rng) & 0xFFFFu64).to_u16()
+        s.set(gx, gy, gz, 0xFFFFu16)
+        let _g: u16 = s.get(gx, gy, gz)
+        let _st: str = s.state_at(gx, gy, gz)
+        let _na: u64 = s.non_air_count()
+        let r: Schematic = s.rotate_y((sf_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32())
+        let m: Schematic = r.mirror_x()
+        let _dc: u64 = Schematic.diff_count(s, m)
+
+        let bits: u32 = (sf_next(mut rng) % 35u64).to_u32()
+        let longs: [i64; 2] = [sf_next(mut rng).to_i64(), sf_next(mut rng).to_i64()]
+        let idx: u64 = if (case_i & 3u64) == 0u64 { u64_max } else { sf_next(mut rng) % 128u64 }
+        let _u: u32 = unpack_litematic_bits(longs, bits, idx)
+        let _p: Vec<i64> = pack_litematic_bits([0u32, 1u32, 0xFFFF_FFFFu32], bits)
+        case_i += 1u64
+    }
+}

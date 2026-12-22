@@ -79,9 +79,13 @@ pub struct ParsedResp {
 }
 
 priv struct ParsedHeaders {
+    /// Parsed header field spans in wire order.
     pub hdrs: Vec<HeaderSpan>
+    /// Validated `Content-Length` value (`0` when absent).
     pub content_len: u64
+    /// `true` when at least one `Content-Length` header was present.
     pub has_content_len: bool
+    /// Count of `Host` headers seen when parsing a request.
     pub host_count: u32
 }
 
@@ -110,23 +114,85 @@ priv fn is_field_value_byte(b: u8) -> bool {
     b == '\t' || (b >= 32u8 && b != 127u8)
 }
 
+priv fn is_valid_port(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 || n > 5u64 || val[0u64] == '0' {
+        return false
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val[i]
+        if b < '0' || b > '9' {
+            return false
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        i += 1u64
+    }
+    acc <= 65535u32
+}
+
+priv fn is_valid_ipv6_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
+}
+
 priv fn is_valid_host_value(val: [u8]) -> bool {
     let n: u64 = val.len()
     if n == 0u64 {
         return false
     }
+    if val[0u64] == '[' {
+        let close: u64 = 1u64
+        while close < n && val[close] != ']' {
+            if !is_valid_ipv6_byte(val[close]) {
+                return false
+            }
+            close += 1u64
+        }
+        if close <= 1u64 || close >= n {
+            return false
+        }
+        let after: u64 = close + 1u64
+        if after == n {
+            return true
+        }
+        if val[after] != ':' {
+            return false
+        }
+        return is_valid_port(val[(after + 1u64)..n])
+    }
+    let colon: u64 = n
     let i: u64 = 0u64
     while i < n {
         let b: u8 = val[i]
-        if b <= 32u8 || b >= 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' {
+        if b == ':' {
+            colon = i
+            break
+        }
+        if b <= 32u8 || b >= 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' || b == '[' || b == ']' {
             return false
         }
         i += 1u64
     }
+    if colon == 0u64 {
+        return false
+    }
+    if colon < n {
+        return is_valid_port(val[(colon + 1u64)..n])
+    }
     true
 }
 
-priv fn is_valid_transfer_encoding(val: [u8]) -> bool {
+priv fn is_known_transfer_coding(tok: [u8]) -> bool {
+    eq_ascii_ci(tok, "chunked")
+        || eq_ascii_ci(tok, "gzip")
+        || eq_ascii_ci(tok, "x-gzip")
+        || eq_ascii_ci(tok, "deflate")
+        || eq_ascii_ci(tok, "compress")
+        || eq_ascii_ci(tok, "x-compress")
+}
+
+priv fn is_valid_transfer_encoding(val: [u8], require_chunked: bool) -> bool {
     let n: u64 = val.len()
     if n == 0u64 {
         return false
@@ -153,18 +219,15 @@ priv fn is_valid_transfer_encoding(val: [u8]) -> bool {
         if ts >= te {
             return false
         }
-        let ti: u64 = ts
-        while ti < te {
-            if !is_tchar(val[ti]) {
-                return false
-            }
-            ti += 1u64
+        let tok: [u8] = val[ts..te]
+        if !is_known_transfer_coding(tok) {
+            return false
         }
-        if eq_ascii_ci(val[ts..te], chunked_lit) {
+        if eq_ascii_ci(tok, chunked_lit) {
             saw_chunked = true
         }
         if comma >= n {
-            return true
+            return !require_chunked || saw_chunked
         }
         pos = comma + 1u64
     }
@@ -337,7 +400,7 @@ priv fn parse_headers_block(
                 first_cl_len = ve - vs
             }
         } else if eq_ascii_ci(name_slice, te_name) {
-            if !is_http11 || has_content_len || has_transfer_encoding || !is_valid_transfer_encoding(val_slice) {
+            if !is_http11 || has_content_len || has_transfer_encoding || !is_valid_transfer_encoding(val_slice, is_request) {
                 fail HttpError.BadHeader
             }
             has_transfer_encoding = true
@@ -370,7 +433,8 @@ priv fn parse_headers_block(
 
 /// Parses an HTTP/1.1 (or HTTP/1.0) request head from `raw` without copying header bytes.
 ///
-/// Rejects missing `\r\n\r\n` (`Incomplete`), malformed request lines (`BadRequestLine`),
+/// Rejects missing `\r\n\r\n` (`Incomplete`), malformed or non-origin-form request lines
+/// (including `#` fragments and unsupported HTTP versions, `BadRequestLine`),
 /// obsolete line-folding or whitespace before `:` (`SmugglingWhitespace`), conflicting or
 /// differently formatted duplicate `Content-Length` headers (`DuplicateContentLength`),
 /// combined `Content-Length` and `Transfer-Encoding`, duplicate/invalid/HTTP/1.0
@@ -402,10 +466,13 @@ pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails
     }
 
     let tgt_start: u64 = sp1 + 1u64
+    if tgt_start >= rl_end || raw[tgt_start] != '/' {
+        fail HttpError.BadRequestLine
+    }
     let sp2: u64 = tgt_start
     while sp2 < rl_end && raw[sp2] != ' ' {
         let tb: u8 = raw[sp2]
-        if tb <= 32u8 || tb >= 127u8 {
+        if tb <= 32u8 || tb >= 127u8 || tb == '#' {
             fail HttpError.BadRequestLine
         }
         sp2 += 1u64
@@ -579,7 +646,7 @@ pub fn count_header(raw: [u8], hdrs: [HeaderSpan], name_ci: str) -> u32 {
         if span_in_bounds(raw_len, h.name) {
             let no: u64 = h.name.off.to_u64()
             let nl: u64 = h.name.len.to_u64()
-            if eq_ascii_ci(raw[no..(no + nl)], target) {
+            if eq_ascii_ci(raw[no..(no + nl)], target) && count < 0xFFFF_FFFFu32 {
                 count += 1u32
             }
         }
@@ -685,7 +752,7 @@ priv fn push_token_safe(mut out: std.bytes.Bytes, s: str) {
     let start: u64 = 0u64
     while i < n {
         let b: u8 = raw[i]
-        if b <= 32u8 || b >= 127u8 {
+        if b <= 32u8 || b >= 127u8 || b == '#' {
             if i > start {
                 out.push_bytes(raw[start..i])
             }
@@ -749,7 +816,7 @@ pub fn format_response(status: u16, content_type: str, body: [u8]) -> Vec<u8> {
 /// Serializes an HTTP/1.1 request with `Host`, optional `Authorization: Bearer <bearer>`
 /// (omitted when `bearer` is empty after stripping), `Connection: close`, `Content-Length`
 /// (when `body` is non-empty or sanitized `method` is `POST`, `PUT`, or `PATCH`), and
-/// `body`. Strips non-token bytes from `method`, control/space/non-ASCII bytes from `target`,
+/// `body`. Strips non-token bytes from `method`, control/space/non-ASCII/`#` bytes from `target`,
 /// whitespace/control/delimiter bytes from `host`, and illegal control/DEL bytes from `bearer`.
 pub fn format_request(method: str, target: str, host: str, bearer: str, body: [u8]) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(

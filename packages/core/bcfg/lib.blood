@@ -28,6 +28,9 @@ priv const MAX_KEY_DEPTH: u64 = 64u64
 /// Maximum byte length for a section name, key, or flattened `section.key`.
 priv const MAX_KEY_LEN: u64 = 4096u64
 
+/// Maximum decoded byte length for a single configuration value (1 MiB).
+priv const MAX_VALUE_LEN: u64 = 1_048_576u64
+
 /// Ordering mode used when encoding a `BcfgDoc` to text.
 @derive(Copy, Eq)
 pub enum EncodeOrder {
@@ -286,9 +289,9 @@ pub fn BcfgDoc.keys_with_prefix(doc: BcfgDoc, prefix: str) -> Vec<str> {
     out
 }
 
-/// Returns `true` when `b` is horizontal ASCII whitespace (`' '`, `'\t'`, `'\x0B'`, `'\x0C'`, `'\r'`).
+/// Returns `true` when `b` is horizontal ASCII whitespace (`' '` or `'\t'`).
 priv fn is_horiz_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8 || b == '\r'
+    b == ' ' || b == '\t'
 }
 
 /// Returns `true` when `b` is ASCII whitespace (including `'\n'`).
@@ -564,6 +567,9 @@ priv fn is_valid_ident(raw: [u8], from: u64, to: u64) -> bool {
         if c <= 0x20u8 || c == 0x7Fu8 {
             return false
         }
+        if c == 0xEFu8 && i + 2u64 < to && raw[i + 1u64] == 0xBBu8 && raw[i + 2u64] == 0xBFu8 {
+            return false
+        }
         if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
             return false
         }
@@ -611,6 +617,31 @@ priv fn contains_nul(raw: [u8], from: u64, to: u64) -> bool {
     false
 }
 
+/// Returns `true` when `raw[from..to]` contains a carriage return (`0x0D`) byte.
+priv fn contains_cr(raw: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if raw[i] == '\r' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `raw[from..to]` contains a non-tab ASCII control byte or DEL (`0x7F`).
+priv fn contains_ctrl(raw: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let c = raw[i]
+        if (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Joins `section` and `raw_key` with `'.'` when `section` is non-empty.
 priv fn join_section_key(section: str, raw: [u8], k_from: u64, k_to: u64) -> str {
     let sb: [u8] = section
@@ -626,7 +657,9 @@ priv fn join_section_key(section: str, raw: [u8], k_from: u64, k_to: u64) -> str
 
 /// Decodes a double-quoted value starting at `raw[v_from] == '"'` and validates trailing text.
 priv fn parse_quoted_value(raw: [u8], v_from: u64, end: u64, line_no: u64) -> Result<str, BcfgError> {
-    let out = std.bytes.Bytes.with_capacity(end - v_from)
+    let raw_span = end - v_from
+    let init_cap = if raw_span > 4096u64 { 4096u64 } else { raw_span }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
     let i = v_from + 1u64
     while i < end {
         let c = raw[i]
@@ -639,6 +672,12 @@ priv fn parse_quoted_value(raw: [u8], v_from: u64, end: u64, line_no: u64) -> Re
                 })
             }
             return .Ok(bytes_to_str(out))
+        }
+        if out.len() >= MAX_VALUE_LEN {
+            return .Err(BcfgError {
+                line: line_no
+                msg: "value exceeds maximum length"
+            })
         }
         if c == '\\' {
             if i + 1u64 >= end {
@@ -792,6 +831,18 @@ priv fn parse_line(mut doc: BcfgDoc, mut section: str, raw: [u8], line_from: u64
             .Err(err) => return .Some(err),
         }
     } else {
+        if end - v_from > MAX_VALUE_LEN {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "value exceeds maximum length"
+            })
+        }
+        if contains_ctrl(raw, v_from, end) {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "unescaped control character in value"
+            })
+        }
         slice_to_str(raw, v_from, end)
     }
     let full_key = join_section_key(section, raw, start, k_to)
@@ -815,10 +866,11 @@ priv fn parse_core_bytes(raw: [u8], strict: bool) -> Result<BcfgDoc, BcfgError> 
             pos += 1u64
         }
         let line_to = pos
-        if pos < n && raw[pos] == '\n' {
+        let saw_lf = pos < n && raw[pos] == '\n'
+        if saw_lf {
             pos += 1u64
         }
-        if line_to > line_from && raw[line_to - 1u64] == '\r' {
+        if saw_lf && line_to > line_from && raw[line_to - 1u64] == '\r' {
             line_to -= 1u64
         }
         if !std.bytes.is_valid_utf8(raw[line_from..line_to]) {
@@ -837,6 +889,18 @@ priv fn parse_core_bytes(raw: [u8], strict: bool) -> Result<BcfgDoc, BcfgError> 
             let err = BcfgError {
                 line: line_no
                 msg: "invalid NUL byte"
+            }
+            if strict {
+                return .Err(err)
+            }
+            doc.warnings.push(err)
+            line_no += 1u64
+            continue
+        }
+        if contains_cr(raw, line_from, line_to) {
+            let err = BcfgError {
+                line: line_no
+                msg: "invalid bare carriage return"
             }
             if strict {
                 return .Err(err)
@@ -888,8 +952,9 @@ pub fn parse_bytes(raw: [u8]) -> BcfgDoc {
 /// Parses raw `.bcfg`, `.properties`, or `options.txt` bytes strictly, failing on the first bad line.
 ///
 /// Rejects invalid UTF-8 sequences (including truncated BOMs and invalid bytes inside comments),
-/// NUL bytes, unescaped control characters in quoted strings, and nesting beyond 64 segments or
-/// 4096 bytes. Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
+/// NUL bytes, bare carriage returns, unescaped control characters in values, embedded BOMs in
+/// identifiers, values beyond 1 MiB, and nesting beyond 64 segments or 4096 bytes. Strips a single
+/// leading UTF-8 BOM and accepts both LF and CRLF line endings.
 pub fn parse_bytes_strict(raw: [u8]) -> BcfgDoc fails { BcfgError } {
     match parse_core_bytes(raw, true) {
         .Ok(doc) => doc,
@@ -957,15 +1022,17 @@ priv fn write_header(mut out: std.bytes.Bytes, header: str) {
     let pos: u64 = 0u64
     while pos < n {
         let from = pos
-        while pos < n && b[pos] != '\n' {
+        while pos < n && b[pos] != '\n' && b[pos] != '\r' {
             pos += 1u64
         }
         let to = pos
-        if pos < n && b[pos] == '\n' {
+        if pos < n && b[pos] == '\r' {
             pos += 1u64
-        }
-        if to > from && b[to - 1u64] == '\r' {
-            to -= 1u64
+            if pos < n && b[pos] == '\n' {
+                pos += 1u64
+            }
+        } else if pos < n && b[pos] == '\n' {
+            pos += 1u64
         }
         if from >= to {
             out.push_byte('#')

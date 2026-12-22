@@ -6,6 +6,39 @@ namespace runtime
 // control server, 256-slot hot-reload loader, and all 5 first-party mods.
 
 priv const DEFAULT_SHADOW_LEAF: str = ".marrow/dev"
+priv const MAX_FS_PATH_BYTES: u64 = 1023u64
+priv const MAX_INIT_KNOBS: u64 = 1024u64
+priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
+
+priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
+    let base: i32 = if px > 0i32 { px } else { 1i32 }
+    if !std.f32.is_finite(scale) || !(scale > 0.0f32) {
+        return base
+    }
+    let v: f64 = base.to_f64() / scale.to_f64()
+    if !std.f64.is_finite(v) || v >= 2_147_483_647.0f64 {
+        2_147_483_647i32
+    } else if v <= 1.0f64 {
+        1i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn add_scroll_finite(cur: f32, delta: f32) -> f32 {
+    let base: f32 = if std.f32.is_finite(cur) { cur } else { 0.0f32 }
+    if !std.f32.is_finite(delta) || delta == 0.0f32 {
+        return base
+    }
+    let sum: f64 = base.to_f64() + delta.to_f64()
+    if sum > F32_MAX_F64 {
+        3.4028234e38f32
+    } else if sum < -F32_MAX_F64 {
+        -3.4028234e38f32
+    } else {
+        sum.to_f32()
+    }
+}
 
 priv fn elapsed_us(t0: u64, t1: u64) -> u64 {
     if t1 <= t0 { 0u64 } else { (t1 - t0) / 1000u64 }
@@ -107,7 +140,7 @@ priv fn drain_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
                 } else if ev.kind == wire.EV_SCROLL {
                     let dy: f32 = ev.b.to_f32()
                     if dy != 0.0f32 {
-                        core.scroll_y = core.scroll_y + dy
+                        core.scroll_y = add_scroll_finite(core.scroll_y, dy)
                     }
                 }
             },
@@ -130,9 +163,7 @@ priv fn sync_frame_keys(mut core: RuntimeCore) {
     core.prev_mouse_buttons = mbtns
     core.key_mods = core.frame.bytes[wire.HF_KEY_MODS_MASK] & 0x0Fu8
     let frame_scroll: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_SCROLL_DY)
-    if frame_scroll != 0.0f32 {
-        core.scroll_y = core.scroll_y + frame_scroll
-    }
+    core.scroll_y = add_scroll_finite(core.scroll_y, frame_scroll)
 }
 
 priv fn sync_bridge_from_core(core: RuntimeCore, is_server: bool, use_frame_taps: bool) needs { RtC } {
@@ -166,10 +197,10 @@ priv fn sync_bridge_from_core(core: RuntimeCore, is_server: bool, use_frame_taps
     let wh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_WIN_HEIGHT)
     let gs: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_GUI_SCALE)
     let scale: f32 = if gs > 0.0f32 && std.f32.is_finite(gs) { gs } else { 1.0f32 }
-    let lw: f32 = (if ww > 0i32 { ww } else { b.fb_width }).to_f32() / scale
-    let lh: f32 = (if wh > 0i32 { wh } else { b.fb_height }).to_f32() / scale
-    b.config.insert("ui.viewport_w", "${lw.to_i32()}")
-    b.config.insert("ui.viewport_h", "${lh.to_i32()}")
+    let lw: i32 = clamp_viewport_dim(if ww > 0i32 { ww } else { b.fb_width }, scale)
+    let lh: i32 = clamp_viewport_dim(if wh > 0i32 { wh } else { b.fb_height }, scale)
+    b.config.insert("ui.viewport_w", "${lw}")
+    b.config.insert("ui.viewport_h", "${lh}")
     b.mouse_x = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_X)
     b.mouse_y = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_Y)
     b.mouse_buttons = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
@@ -356,9 +387,11 @@ priv fn drain_agent_actions(
     while ci < cmds.len() {
         if cmd_ring != 0u64 {
             let txt: str = cmds[ci].clone()
-            let op: u16 = if txt.starts_with("/") { wire.CMD_EXEC } else { wire.CMD_CHAT }
-            let raw: [u8] = txt
-            let _ok: bool = raw_cmd_push(cmd_ring, op, 0u16, raw)
+            if txt.len() > 0u64 && !has_ctrl_char(txt) {
+                let op: u16 = if txt.starts_with("/") { wire.CMD_EXEC } else { wire.CMD_CHAT }
+                let raw: [u8] = txt
+                let _ok: bool = raw_cmd_push(cmd_ring, op, 0u16, raw)
+            }
         }
         ci += 1u64
     }
@@ -391,16 +424,21 @@ priv fn drain_agent_actions(
     while ri < reloads.len() {
         let r_slot: u32 = reloads[ri].slot
         let r_path: str = reloads[ri].path.clone()
-        let p_bytes: [u8] = r_path
-        let _rc: i32 = reload_slot_inner(mut core, r_slot, p_bytes, sd_bytes)
-        mask_dirty = true
+        if r_path.len() > 0u64 && is_safe_path_str(r_path, MAX_FS_PATH_BYTES) {
+            let p_bytes: [u8] = r_path
+            let _rc: i32 = reload_slot_inner(mut core, r_slot, p_bytes, sd_bytes)
+            mask_dirty = true
+        }
         ri += 1u64
     }
 
     let pack_opt: Option<(u32, bool)> = agent.take_pending_pack(mut core.agent)
     let knobs: Vec<(str, f32)> = agent.take_pending_knobs(mut core.agent)
     match pack_opt {
-        .Some((pidx, inst)) => apply_pack_and_knobs(mut core, mut mods, pidx.to_i32(), inst, knobs),
+        .Some((pidx, inst)) => {
+            let safe_pidx: i32 = if pidx <= I32_MAX_U32 { pidx.to_i32() } else { -1i32 }
+            apply_pack_and_knobs(mut core, mut mods, safe_pidx, inst, knobs)
+        },
         .None => {
             if knobs.len() > 0u64 {
                 apply_pack_and_knobs(mut core, mut mods, -1i32, false, knobs)
@@ -726,15 +764,43 @@ priv fn set_clot_slot(mut core: RuntimeCore, slot: u32, addr: u64, len: u64) nee
     }
 }
 
+priv fn clear_clot_path(mut core: RuntimeCore, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    if idx < core.clot_paths.len() {
+        core.clot_paths[idx] = ""
+    }
+    if slot == 0u32 {
+        core.clot_path = ""
+    }
+}
+
 priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i64 needs { sys.SysC, RtC } {
-    if slot >= MAX_MMAP_SLOTS || path_bytes.len() == 0u64 {
+    if slot >= MAX_MMAP_SLOTS || path_bytes.len() == 0u64 || path_bytes.len() > MAX_FS_PATH_BYTES {
         core.last_error = "invalid mmap_clot arguments"
         return -1i64
+    }
+    if !std.bytes.is_valid_utf8(path_bytes) {
+        core.last_error = "invalid mmap_clot arguments"
+        return -1i64
+    }
+    let pi: u64 = 0u64
+    while pi < path_bytes.len() {
+        let b: u8 = path_bytes[pi]
+        if b < 32u8 || b == 127u8 {
+            core.last_error = "invalid mmap_clot arguments"
+            return -1i64
+        }
+        pi += 1u64
     }
     let sz: i64 = sys.SysC.msys_mmap_open(slot, path_bytes)
     if sz <= 0i64 {
         if sys.SysC.msys_mmap_addr(slot) == 0u64 {
             set_clot_slot(mut core, slot, 0u64, 0u64)
+            clear_clot_path(mut core, slot)
+        }
+        if sz == 0i64 {
+            core.last_error = "clot truncated"
+            return -10i64
         }
         core.last_error = "msys_mmap_open failed (${sz})"
         return sz
@@ -744,6 +810,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
     if addr == 0u64 || len < CLOT_HEADER_AND_DIR {
         sys.SysC.msys_mmap_close(slot)
         set_clot_slot(mut core, slot, 0u64, 0u64)
+        clear_clot_path(mut core, slot)
         core.last_error = "clot truncated"
         return -10i64
     }
@@ -756,6 +823,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
             .Err { error } => {
                 sys.SysC.msys_mmap_close(slot)
                 set_clot_slot(mut core, slot, 0u64, 0u64)
+                clear_clot_path(mut core, slot)
                 core.last_error = clot_error_str(error)
                 return -11i64
             },
@@ -765,6 +833,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
             .Err { error } => {
                 sys.SysC.msys_mmap_close(slot)
                 set_clot_slot(mut core, slot, 0u64, 0u64)
+                clear_clot_path(mut core, slot)
                 core.last_error = clot_error_str(error)
                 return -12i64
             },
@@ -780,6 +849,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
                 if !(error == .Truncated && total >= CLOT_HEADER_AND_DIR && total <= len && (total & 63u64) == 0u64) {
                     sys.SysC.msys_mmap_close(slot)
                     set_clot_slot(mut core, slot, 0u64, 0u64)
+                    clear_clot_path(mut core, slot)
                     core.last_error = clot_error_str(error)
                     return -11i64
                 }
@@ -817,10 +887,16 @@ priv fn build_mod_list_json(core: RuntimeCore) -> str needs { RtC } {
     out.push_byte('[')
     let n: u64 = b.mods.len()
     let i: u64 = 0u64
+    let wrote_any: bool = false
     while i < n {
-        if i > 0u64 {
+        if b.mods[i].slot >= MAX_MOD_SLOTS {
+            i += 1u64
+            continue
+        }
+        if wrote_any {
             out.push_byte(',')
         }
+        wrote_any = true
         let m: ModMeta = clone_mod_meta(b.mods[i])
         let s: u64 = m.slot.to_u64()
         out.push_str("{\"slot\":")
@@ -1708,11 +1784,13 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, RtC, std.
         return
     }
     if frame_addr != 0u64 {
+        let sw: i32 = if w > 0i32 { w } else { 0i32 }
+        let sh: i32 = if h > 0i32 { h } else { 0i32 }
         core.frame_addr = frame_addr
-        raw_write_u32(frame_addr + wire.HF_FB_WIDTH, w.to_u32())
-        raw_write_u32(frame_addr + wire.HF_FB_HEIGHT, h.to_u32())
+        raw_write_u32(frame_addr + wire.HF_FB_WIDTH, sw.to_u32())
+        raw_write_u32(frame_addr + wire.HF_FB_HEIGHT, sh.to_u32())
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
-        if core.gl_ready && w > 0i32 && h > 0i32 {
+        if core.gl_ready && sw > 0i32 && sh > 0i32 {
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
             let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
@@ -1748,11 +1826,20 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
     RtC.mrt_lock()
     defer RtC.mrt_unlock()
     ensure_slots()
-    if slot >= MAX_MOD_SLOTS.to_u64() {
+    if slot >= MAX_MOD_SLOTS.to_u64()
+        || dll_ptr == 0u64
+        || dll_len == 0u64
+        || dll_len > MAX_FS_PATH_BYTES
+        || (shadow_ptr == 0u64 && shadow_len > 0u64)
+        || shadow_len > MAX_FS_PATH_BYTES
+    {
         return -1i32
     }
     let dll_vec: Vec<u8> = read_abi_bytes(dll_ptr, dll_len)
     let sd_vec: Vec<u8> = read_abi_bytes(shadow_ptr, shadow_len)
+    if !std.bytes.is_valid_utf8(dll_vec.view_of()) || !std.bytes.is_valid_utf8(sd_vec.view_of()) {
+        return -1i32
+    }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
     defer std.hot.box_put<RuntimeCore>(ch, move core)
@@ -1775,6 +1862,13 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     defer RtC.mrt_unlock()
     ensure_slots()
     if slot >= MAX_MMAP_SLOTS.to_u64() {
+        return -1i64
+    }
+    if path_ptr == 0u64 || path_len == 0u64 || path_len > MAX_FS_PATH_BYTES {
+        let ch_err: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let core_err: RuntimeCore = std.hot.box_take<RuntimeCore>(ch_err)
+        core_err.last_error = "invalid mmap_clot arguments"
+        std.hot.box_put<RuntimeCore>(ch_err, move core_err)
         return -1i64
     }
     let path_vec: Vec<u8> = read_abi_bytes(path_ptr, path_len)
@@ -1878,6 +1972,9 @@ priv fn apply_config_inner(
         return -1i32
     }
     if key == "game_dir" {
+        if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
+            return -2i32
+        }
         core.game_dir = val.clone()
         core.config_flags = core.config_flags | (flags & 0xFFFF_FFFFu64).to_u32()
     } else if key == "clot_path" || key.starts_with("clot_path.") || key.starts_with("clot_path_") {
@@ -1885,28 +1982,26 @@ priv fn apply_config_inner(
             0u32
         } else {
             let suffix: str = key[10u64..key.len()].clone()
-            let parsed: u64 = try {
-                std.num.parse_u64(suffix)?
-            } catch {
-                std.Malformed { .. } => return -2i32,
-                std.Overflow { .. } => return -2i32,
-            }
-            if parsed < 1u64 || parsed >= MAX_MMAP_SLOTS.to_u64() {
+            if suffix.len() == 0u64 || (suffix.len() > 1u64 && suffix.byte(0u64) == '0') {
                 return -2i32
             }
-            parsed.to_u32()
+            let .Some(parsed) = parse_u32_strict(suffix) else {
+                return -2i32
+            }
+            if parsed < 1u32 || parsed >= MAX_MMAP_SLOTS {
+                return -2i32
+            }
+            parsed
+        }
+        if val.len() > 0u64 && !is_safe_path_str(val, MAX_FS_PATH_BYTES) {
+            return -2i32
         }
         let s_idx: u64 = c_slot.to_u64()
         if core.initialized {
             if val.len() == 0u64 {
                 sys.SysC.msys_mmap_close(c_slot)
                 set_clot_slot(mut core, c_slot, 0u64, 0u64)
-                if s_idx < core.clot_paths.len() {
-                    core.clot_paths[s_idx] = ""
-                }
-                if c_slot == 0u32 {
-                    core.clot_path = ""
-                }
+                clear_clot_path(mut core, c_slot)
             } else {
                 let vb: [u8] = val
                 if mount_clot_core(mut core, c_slot, vb) < 0i64 {
@@ -1922,22 +2017,19 @@ priv fn apply_config_inner(
             }
         }
     } else if key == "agent_port" {
-        let p: u64 = try {
-            std.num.parse_u64(val.trim())?
-        } catch {
-            std.Malformed { .. } => return -2i32,
-            std.Overflow { .. } => return -2i32,
-        }
-        if p > 65535u64 {
+        let .Some(p) = parse_u32_strict(val.trim()) else {
             return -2i32
         }
-        core.agent_port_hint = p.to_u32()
+        if p > 65535u32 {
+            return -2i32
+        }
+        core.agent_port_hint = p
     } else if key == "pack" {
-        let p: u64 = try {
-            std.num.parse_u64(val.trim())?
-        } catch {
-            std.Malformed { .. } => return -2i32,
-            std.Overflow { .. } => return -2i32,
+        let .Some(p) = parse_u32_strict(val.trim()) else {
+            return -2i32
+        }
+        if p > I32_MAX_U32 {
+            return -2i32
         }
         if core.initialized {
             let empty_k: Vec<(str, f32)> = Vec.new<(str, f32)>()
@@ -2103,15 +2195,18 @@ priv fn apply_config_inner(
         refresh_active_hooks_if_init(mut core)
     } else if key.starts_with("knob.") && key.len() > 5u64 {
         let kname: str = key[5u64..key.len()].clone()
-        let kv: f32 = try {
-            std.num.parse_f64(val.trim())?.to_f32()
-        } catch {
-            std.Malformed { .. } => return -2i32,
+        if has_ctrl_char(kname) {
+            return -2i32
+        }
+        let .Some(kv) = parse_demo_f32(val) else {
+            return -2i32
         }
         if core.initialized {
             let _ok: bool = bloodstream.set_knob(mut mods.bloodstream, kname, kv)
-        } else {
+        } else if core.init_knobs.len() < MAX_INIT_KNOBS {
             core.init_knobs.push((kname, kv))
+        } else {
+            return -2i32
         }
     }
 
@@ -2130,12 +2225,22 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     RtC.mrt_lock()
     defer RtC.mrt_unlock()
     ensure_slots()
-    if key_ptr == 0u64 || key_len == 0u64 {
+    if key_ptr == 0u64
+        || key_len == 0u64
+        || key_len > MAX_ABI_STR_BYTES
+        || val_len > MAX_ABI_STR_BYTES
+        || (val_ptr == 0u64 && val_len > 0u64)
+    {
         return -1i32
     }
-    let key: str = bytes_to_str(read_abi_bytes(key_ptr, key_len).view_of())
-    let val: str = bytes_to_str(read_abi_bytes(val_ptr, val_len).view_of())
-    if key.len() == 0u64 {
+    let key_vec: Vec<u8> = read_abi_bytes(key_ptr, key_len)
+    let val_vec: Vec<u8> = read_abi_bytes(val_ptr, val_len)
+    if !std.bytes.is_valid_utf8(key_vec.view_of()) || !std.bytes.is_valid_utf8(val_vec.view_of()) {
+        return -1i32
+    }
+    let key: str = bytes_to_str(key_vec.view_of())
+    let val: str = bytes_to_str(val_vec.view_of())
+    if key.len() == 0u64 || has_nul_byte(key) || has_nul_byte(val) {
         return -1i32
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)

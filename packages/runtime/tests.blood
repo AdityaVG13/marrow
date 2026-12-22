@@ -547,6 +547,9 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Verify multi-slot .clot mounting (0..15), slot-0 tie precedence, and config keys.
         test_verify_multi_slot_clot_singleton(base_dir)?
 
+        // Verify C ABI bounds/null/UTF-8 guards and malformed config non-mutation across all key families.
+        test_verify_abi_and_config_hardening_singleton(f_addr, base_dir)?
+
         // Mark pack change post-init, then verify shutdown saves `marrow.bcfg` and removes `control.json`.
         assert test_set_cfg(1u64, "pack", "3") == 0i32
         let cfg_file: str = bcfg_path(base_dir)
@@ -2268,5 +2271,727 @@ test "runtime_host_key_mods_world_guards_and_clot_min_sections" {
         assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .None
         raw_write_u32(addr + 28u64, 17u32)
         assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .None
+    }
+}
+priv fn test_repeat_byte(b: u8, n: u64) -> str {
+    let buf: Vec<u8> = Vec.filled<u8>(n, b)
+    bytes_to_str(buf.view_of())
+}
+
+priv fn test_http_req(method: str, path: str, token: str, port: u32, body: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str("${method} ${path} HTTP/1.1\r\n")
+    out.push_str("Host: 127.0.0.1:${port}\r\n")
+    out.push_str("Authorization: Bearer ${token}\r\n")
+    if body.len() > 0u64 {
+        out.push_str("Content-Type: application/json\r\n")
+        out.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    if body.len() > 0u64 {
+        out.push_str(body)
+    }
+    out.into_vec()
+}
+
+priv fn test_http_status(resp: Vec<u8>) -> u16 {
+    if resp.len() < 12u64 {
+        return 0u16
+    }
+    let d0: u16 = (resp[9u64] - '0').to_u16()
+    let d1: u16 = (resp[10u64] - '0').to_u16()
+    let d2: u16 = (resp[11u64] - '0').to_u16()
+    d0 * 100u16 + d1 * 10u16 + d2
+}
+
+priv fn test_all_instances_sharp_finite_int(ctx: ui.UiContext) -> bool {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    if raw.len() != n * ui.UI_INSTANCE_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * ui.UI_INSTANCE_BYTES
+        let x: f32 = wire.get_f32_le(raw, off)
+        let y: f32 = wire.get_f32_le(raw, off + 4u64)
+        let w: f32 = wire.get_f32_le(raw, off + 8u64)
+        let h: f32 = wire.get_f32_le(raw, off + 12u64)
+        let radius_px: u8 = raw[off + 28u64]
+        let clip_idx: u8 = raw[off + 30u64]
+        if radius_px != 0u8 || clip_idx >= 32u8 {
+            return false
+        }
+        if !std.f32.is_finite(x)
+            || !std.f32.is_finite(y)
+            || !std.f32.is_finite(w)
+            || !std.f32.is_finite(h)
+        {
+            return false
+        }
+        if w < 0.0f32 || h < 0.0f32 {
+            return false
+        }
+        if x != std.f32.floor(x)
+            || y != std.f32.floor(y)
+            || w != std.f32.floor(w)
+            || h != std.f32.floor(h)
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn test_verify_abi_and_config_hardening_singleton(
+    f_addr: u64,
+    base_dir: str,
+) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails {
+    std.sys.IoError,
+} {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+    let bh: u64 = bridge_handle()
+
+    // Save slot 3 state (mounted by test_verify_multi_slot_clot_singleton).
+    let slot3_hash: u64 = std.hash.xxh64("slot3:only.txt", 0u64)
+    assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
+
+    // 1. rt_mmap_clot rejects slot >= 16, null/0-len pointers, overlong paths, bad UTF-8, CTLs, and 0-byte files.
+    let probe_path: [u8; 8] = ['a', 'b', 'c', '.', 'c', 'l', 'o', 't']
+    let probe_ptr: u64 = test_alloc_copy(probe_path)
+    defer RtC.mrt_free(probe_ptr)
+    assert rt_mmap_clot(16u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(17u64, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(std.u64.MAX, probe_ptr, 8u64) == -1i64
+    assert rt_mmap_clot(3u64, 0u64, 0u64) == -1i64
+    assert rt_mmap_clot(3u64, 0u64, 16u64) == -1i64
+    assert rt_mmap_clot(3u64, probe_ptr, 0u64) == -1i64
+    assert rt_mmap_clot(3u64, probe_ptr, 1024u64) == -1i64
+    assert rt_mmap_clot(3u64, probe_ptr, std.u64.MAX) == -1i64
+
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    let bad_utf8_ptr: u64 = test_alloc_copy(bad_utf8)
+    defer RtC.mrt_free(bad_utf8_ptr)
+    assert rt_mmap_clot(3u64, bad_utf8_ptr, 2u64) == -1i64
+
+    let nul_path: [u8; 5] = ['a', '.', 'c', 0u8, 't']
+    let nul_path_ptr: u64 = test_alloc_copy(nul_path)
+    defer RtC.mrt_free(nul_path_ptr)
+    assert rt_mmap_clot(3u64, nul_path_ptr, 5u64) == -1i64
+
+    // Slot 3 must still be mounted and readable after all rejected calls above.
+    assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
+
+    // 0-byte empty file on slot 4 must return -10 (clot truncated), not 0.
+    let empty_path: str = path_join(base_dir, "empty.clot")
+    let empty_bytes: [u8; 0] = []
+    std.sys.Fs.write_atomic(empty_path, empty_bytes)?
+    assert test_mmap(4u64, empty_path) == -10i64
+    assert test_str_query(wire.QUERY_LAST_ERROR, 0u64) == "clot truncated"
+    assert test_set_cfg(0u64, "clot_path.4", empty_path) == -2i32
+
+    // 2. rt_reload_mod rejects slot >= 256, null/0-len/overlong dll or shadow pointers, and invalid UTF-8.
+    assert rt_reload_mod(256u64, probe_ptr, 8u64, 0u64, 0u64) == -1i32
+    assert rt_reload_mod(0u64, 0u64, 8u64, 0u64, 0u64) == -1i32
+    assert rt_reload_mod(0u64, probe_ptr, 0u64, 0u64, 0u64) == -1i32
+    assert rt_reload_mod(0u64, probe_ptr, 1024u64, 0u64, 0u64) == -1i32
+    assert rt_reload_mod(0u64, probe_ptr, 8u64, 0u64, 5u64) == -1i32
+    assert rt_reload_mod(0u64, probe_ptr, 8u64, probe_ptr, 1024u64) == -1i32
+    assert rt_reload_mod(0u64, bad_utf8_ptr, 2u64, 0u64, 0u64) == -1i32
+
+    // 3. rt_set_config rejects null/0-len/overlong/invalid-UTF-8/NUL without mutating slot 3 or demo.hud.
+    assert test_set_cfg(0u64, "demo.hud", "shield_75") == 0i32
+    let k_hud: [u8] = "demo.hud"
+    let k_hud_ptr: u64 = test_alloc_copy(k_hud)
+    defer RtC.mrt_free(k_hud_ptr)
+    let k_c3: [u8] = "clot_path.3"
+    let k_c3_ptr: u64 = test_alloc_copy(k_c3)
+    defer RtC.mrt_free(k_c3_ptr)
+
+    assert rt_set_config(0u64, 0u64, 8u64, 0u64, 0u64) == -1i32
+    assert rt_set_config(0u64, k_hud_ptr, 0u64, 0u64, 0u64) == -1i32
+    assert rt_set_config(0u64, k_hud_ptr, MAX_ABI_STR_BYTES + 1u64, 0u64, 0u64) == -1i32
+    assert rt_set_config(0u64, k_c3_ptr, k_c3.len(), 0u64, 5u64) == -1i32
+    assert rt_set_config(0u64, k_c3_ptr, k_c3.len(), probe_ptr, MAX_ABI_STR_BYTES + 1u64) == -1i32
+    assert rt_set_config(0u64, bad_utf8_ptr, 2u64, probe_ptr, 4u64) == -1i32
+    assert rt_set_config(0u64, k_hud_ptr, k_hud.len(), bad_utf8_ptr, 2u64) == -1i32
+    assert rt_set_config(0u64, k_c3_ptr, k_c3.len(), bad_utf8_ptr, 2u64) == -1i32
+    assert rt_set_config(0u64, nul_path_ptr, 5u64, probe_ptr, 4u64) == -1i32
+    assert rt_set_config(0u64, k_c3_ptr, k_c3.len(), nul_path_ptr, 5u64) == -1i32
+
+    // Verify neither demo.hud nor clot_path.3 was cleared.
+    assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
+    let c_chk0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c_chk0.demo_hud_kind == DEMO_HUD_SHIELD_75
+    std.hot.box_put<RuntimeCore>(ch, move c_chk0)
+
+    // 4. Exhaustive malformed POST /config values across every validated key family leave state untouched.
+    assert test_set_cfg(0u64, "fog.rgba", "0x11223344") == 0i32
+    assert test_set_cfg(0u64, "ember.scene", "wisp") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_color", "#AABBCCDD") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_param", "3.5") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_pos", "10,20,30") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "48") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_t", "1.25") == 0i32
+    assert test_set_cfg(0u64, "showcase.theme", "dark") == 0i32
+    assert test_set_cfg(0u64, "showcase.tab", "2") == 0i32
+    assert test_set_cfg(0u64, "laserio.screen", "node") == 0i32
+    assert test_set_cfg(0u64, "agent_port", "12345") == 0i32
+    assert test_set_cfg(0u64, "knob.exposure", "1.25") == 0i32
+
+    let m_before: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+    let saved_pack: u32 = m_before.bloodstream.active_pack
+    let saved_exp: f32 = m_before.bloodstream.exposure_mul
+    let saved_ember: bool = false
+    std.hot.box_put<BuiltinMods>(mh, move m_before)
+    let c_before: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    saved_ember = c_before.ember_enabled
+    let saved_gdir: str = c_before.game_dir.clone()
+    let saved_showcase: bool = c_before.showcase_enabled
+    let saved_laserio: bool = c_before.laserio_enabled
+    let saved_ldemo: bool = c_before.laserio_demo
+    std.hot.box_put<RuntimeCore>(ch, move c_before)
+
+    let bad_fog: [str; 6] = ["#123456", "0x1234567", "xyz", "0xGGGGGGGG", "-0", ""]
+    for v in bad_fog { assert test_set_cfg(0u64, "fog.rgba", v) == -2i32 }
+
+    let bad_hud: [str; 3] = ["bogus", "shield_100", "COORDS"]
+    for v in bad_hud { assert test_set_cfg(0u64, "demo.hud", v) == -2i32 }
+
+    let bad_bool: [str; 3] = ["maybe", "2", ""]
+    for v in bad_bool {
+        assert test_set_cfg(0u64, "ember.enabled", v) == -2i32
+        assert test_set_cfg(0u64, "mod.ember", v) == -2i32
+        assert test_set_cfg(0u64, "showcase.enabled", v) == -2i32
+        assert test_set_cfg(0u64, "mod.showcase", v) == -2i32
+        assert test_set_cfg(0u64, "laserio.enabled", v) == -2i32
+        assert test_set_cfg(0u64, "mod.laserio", v) == -2i32
+        assert test_set_cfg(0u64, "laserio.demo", v) == -2i32
+    }
+
+    assert test_set_cfg(0u64, "ember.scene", "fireball") == -2i32
+    assert test_set_cfg(0u64, "ember.scene", "RELIC") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_color", "#123") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_color", "bad") == -2i32
+
+    let bad_f32: [str; 7] = ["NaN", "inf", "-inf", "1e308", "1e999", "abc", ""]
+    for v in bad_f32 {
+        assert test_set_cfg(0u64, "ember.scene_param", v) == -2i32
+        assert test_set_cfg(0u64, "ember.scene_fps", v) == -2i32
+        assert test_set_cfg(0u64, "knob.exposure", v) == -2i32
+    }
+    assert test_set_cfg(0u64, "ember.scene_fps", "0") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "-1") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_t", "NaN") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_t", "inf") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_t", "1e308") == -2i32
+    assert test_set_cfg(0u64, "ember.scene_t", "abc") == -2i32
+
+    let bad_vec3: [str; 5] = ["1,2", "1,2,3,4", "1,NaN,3", "1,inf,3", "1,1e999,3"]
+    for v in bad_vec3 { assert test_set_cfg(0u64, "ember.scene_pos", v) == -2i32 }
+
+    assert test_set_cfg(0u64, "showcase.theme", "sepia") == -2i32
+    assert test_set_cfg(0u64, "showcase.theme", "") == -2i32
+    let bad_tab: [str; 5] = ["-1", "3", "99", "+1", ""]
+    for v in bad_tab { assert test_set_cfg(0u64, "showcase.tab", v) == -2i32 }
+
+    assert test_set_cfg(0u64, "laserio.screen", "chest") == -2i32
+    assert test_set_cfg(0u64, "laserio.screen", "NODE") == -2i32
+
+    let bad_clot_keys: [str; 7] = [
+        "clot_path.0", "clot_path.16", "clot_path.+1", "clot_path.01", "clot_path.-1", "clot_path_", "clot_path.",
+    ]
+    for k in bad_clot_keys { assert test_set_cfg(0u64, k, "ok.clot") == -2i32 }
+    let long_path: str = test_repeat_byte('a', 1024u64)
+    let bad_clot_vals: [str; 6] = ["../escape.clot", "\\\\server\\share\\a.clot", "//server/a.clot", "C:\\a:b.clot", ".", "/"]
+    for v in bad_clot_vals { assert test_set_cfg(0u64, "clot_path.3", v) == -2i32 }
+    assert test_set_cfg(0u64, "clot_path.3", long_path) == -2i32
+    assert test_set_cfg(0u64, "clot_path.3", "bad\npath.clot") == -2i32
+
+    let bad_pack: [str; 6] = ["2147483648", "4294967296", "18446744073709551615", "+1", "-1", "abc"]
+    for v in bad_pack { assert test_set_cfg(0u64, "pack", v) == -2i32 }
+
+    let bad_port: [str; 4] = ["65536", "+8080", "-1", "abc"]
+    for v in bad_port { assert test_set_cfg(0u64, "agent_port", v) == -2i32 }
+
+    assert test_set_cfg(0u64, "game_dir", "bad\ndir") == -2i32
+    assert test_set_cfg(0u64, "game_dir", long_path) == -2i32
+
+    // Confirm zero state mutation after every rejected config call.
+    assert test_str_query(wire.QUERY_ASSET_BYTES, slot3_hash) == "three"
+    let c_after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c_after.fog_override_rgba == 0x11223344u32
+    assert c_after.demo_hud_kind == DEMO_HUD_SHIELD_75
+    assert c_after.ember_scene_kind == EMBER_SCENE_WISP
+    assert c_after.ember_scene_color == 0xAABBCCDDu32
+    assert c_after.ember_scene_param == 3.5f32
+    assert c_after.ember_scene_x == 10.0f64 && c_after.ember_scene_y == 20.0f64 && c_after.ember_scene_z == 30.0f64
+    assert c_after.ember_scene_fps == 48.0f32
+    assert c_after.ember_scene_t_override == 1.25f32
+    assert c_after.ember_enabled == saved_ember
+    assert c_after.showcase_enabled == saved_showcase
+    assert c_after.laserio_enabled == saved_laserio
+    assert c_after.laserio_demo == saved_ldemo
+    assert c_after.laserio_screen is .Some(laserio.LaserScreenKind.Node)
+    assert c_after.agent_port_hint == 12345u32
+    assert c_after.game_dir == saved_gdir
+    std.hot.box_put<RuntimeCore>(ch, move c_after)
+
+    let m_after: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+    assert m_after.showcase.mode == kit_vanilla.VanillaTheme.dark().mode
+    assert m_after.showcase.tab == showcase.TAB_UPGRADES
+    assert m_after.bloodstream.active_pack == saved_pack
+    assert m_after.bloodstream.exposure_mul == saved_exp
+    std.hot.box_put<BuiltinMods>(mh, move m_after)
+
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.cfg("fog.rgba", "") == "0x11223344"
+        assert marrow.Host.cfg("demo.hud", "") == "shield_75"
+        assert marrow.Host.cfg("ember.scene", "") == "wisp"
+        assert marrow.Host.cfg("knob.exposure", "") == "1.25"
+    }
+
+    // 5. Extreme gui_scale (1e-40) and NaN HF_SCROLL_DY must not overflow/poison HostBridge or scroll_y.
+    raw_write_f32(f_addr + wire.HF_GUI_SCALE, 1.0e-40f32)
+    let zf: f32 = 0.0f32
+    raw_write_f32(f_addr + wire.HF_SCROLL_DY, zf / zf)
+    let _of: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.cfg("ui.viewport_w", "") == "2147483647"
+        assert marrow.Host.cfg("ui.viewport_h", "") == "2147483647"
+    }
+    let c_scr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert std.f32.is_finite(c_scr.scroll_y)
+    std.hot.box_put<RuntimeCore>(ch, move c_scr)
+    raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+    raw_write_f32(f_addr + wire.HF_SCROLL_DY, 0.0f32)
+
+    // 6. Negative rt_on_resize dimensions clamp to 0 instead of writing negative values into HostFrame.
+    rt_on_resize(f_addr, -100i32, -200i32)
+    assert raw_read_u32(f_addr + wire.HF_FB_WIDTH) == 0u32
+    assert raw_read_u32(f_addr + wire.HF_FB_HEIGHT) == 0u32
+    rt_on_resize(f_addr, 1600i32, 900i32)
+
+    // 7. build_mod_list_json skips out-of-range ModMeta slots without out-of-bounds indexing.
+    let b_oob: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b_oob.mods.push(ModMeta {
+        slot: MAX_MOD_SLOTS,
+        id: "oob_json",
+        caps_mask: 0u64,
+        hooks_mask: 0u64,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    std.hot.box_put<HostBridge>(bh, move b_oob)
+    let mj: str = test_str_query(wire.QUERY_MOD_LIST_JSON, 0u64)
+    assert mj.contains("\"bloodstream\"") && !mj.contains("\"oob_json\"")
+    let b_pop: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b_pop.mods.truncate(b_pop.mods.len() - 1u64)
+    std.hot.box_put<HostBridge>(bh, move b_pop)
+
+    // 8. End-to-end HTTP/1.1 POST /config through dispatch_http_pure + HOOK_CLIENT_TICK drain.
+    let c_http: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let tok: str = c_http.agent.token.clone()
+    let port: u32 = c_http.agent.port
+    let ui_h: u64 = ui_handle()
+    let ctx_h: ui.UiContext = std.hot.box_take<ui.UiContext>(ui_h)
+    let bad_hdr_req: [u8] = "POST /config HTTP/1.1\nHost: 127.0.0.1:1\nContent-Length: 2\n\n{}"
+    match agent.dispatch_http_pure(mut c_http.agent, mut c_http.frame, mut ctx_h, c_http.gpu, 1i32, 0u64, bad_hdr_req) {
+        .Some(resp) => assert test_http_status(resp) == 400u16,
+        .None => assert false,
+    }
+    let ok_req: Vec<u8> = test_http_req("POST", "/config", tok, port, "{\"key\":\"fog.rgba\",\"value\":\"#55667788\"}")
+    match agent.dispatch_http_pure(mut c_http.agent, mut c_http.frame, mut ctx_h, c_http.gpu, 2i32, 0u64, ok_req.view_of()) {
+        .Some(resp) => assert test_http_status(resp) == 200u16,
+        .None => assert false,
+    }
+    let rej_cfg_req: Vec<u8> = test_http_req("POST", "/config", tok, port, "{\"key\":\"fog.rgba\",\"value\":\"nothex\"}")
+    match agent.dispatch_http_pure(mut c_http.agent, mut c_http.frame, mut ctx_h, c_http.gpu, 3i32, 0u64, rej_cfg_req.view_of()) {
+        .Some(resp) => assert test_http_status(resp) == 200u16,
+        .None => assert false,
+    }
+    std.hot.box_put<ui.UiContext>(ui_h, move ctx_h)
+    std.hot.box_put<RuntimeCore>(ch, move c_http)
+    let _td: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    assert raw_read_u32(f_addr + wire.HF_OUT_FOG_RGBA) == 0x55667788u32
+
+    // Restore singleton defaults.
+    assert test_set_cfg(0u64, "fog.rgba", "0") == 0i32
+    assert test_set_cfg(0u64, "demo.hud", "none") == 0i32
+    assert test_set_cfg(0u64, "ember.scene", "none") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_color", "0xDC1F3AFF") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_param", "1.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_pos", "0,0,0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_fps", "60.0") == 0i32
+    assert test_set_cfg(0u64, "ember.scene_t", "") == 0i32
+    assert test_set_cfg(0u64, "showcase.theme", "light") == 0i32
+    assert test_set_cfg(0u64, "showcase.tab", "0") == 0i32
+    assert test_set_cfg(0u64, "laserio.screen", "none") == 0i32
+    assert test_set_cfg(0u64, "agent_port", "0") == 0i32
+}
+
+test "bridge_overflow_f64_to_f32_and_world_action_hardening" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
+
+        // 1. SetWeather on 1.7.10 must not overflow u32 on ticks + 19.
+        core.mc_version = wire.MC_1_7_10
+        core.agent.pending_world_actions.push(.SetWeather { kind: "rain", ticks: 4_294_967_295u32 })
+        core.agent.pending_world_actions.push(.SetWeather { kind: "clear", ticks: 4_294_967_277u32 })
+        core.agent.pending_world_actions.push(.SetWeather { kind: "thunder", ticks: 4_294_967_276u32 })
+        core.agent.pending_world_actions.push(.SetWeather { kind: "clear", ticks: 1u32 })
+        drain_world_actions(mut core)
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather rain 214748365",
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather clear 214748364",
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather thunder 214748364",
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather clear 1",
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
+
+        // 2. LoadChunk / UnloadChunk reject out-of-range chunk coords without cx << 4 wrap/overflow.
+        core.agent.pending_world_actions.push(.LoadChunk { cx: 134_217_727i32, cz: -134_217_728i32, dim: 0i32, ticket: true })
+        core.agent.pending_world_actions.push(.LoadChunk { cx: 134_217_728i32, cz: 0i32, dim: 0i32, ticket: true })
+        core.agent.pending_world_actions.push(.LoadChunk { cx: -134_217_729i32, cz: 0i32, dim: 0i32, ticket: false })
+        core.agent.pending_world_actions.push(.LoadChunk { cx: std.i32.MAX, cz: std.i32.MIN, dim: 0i32, ticket: true })
+        core.agent.pending_world_actions.push(.UnloadChunk { cx: 0x1000_0000i32, cz: 0i32, dim: 0i32 })
+        drain_world_actions(mut core)
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "forceload add 2147483632 -2147483648",
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
+
+        // 3. FillBlocks rejects overflowing/oversized volumes and out-of-pack-range multi-block numeric fills.
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: std.i32.MIN, min_y: std.i32.MIN, min_z: std.i32.MIN,
+            max_x: std.i32.MAX, max_y: std.i32.MAX, max_z: std.i32.MAX,
+            block_id: "minecraft:stone", state_meta: 0u16,
+        })
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: std.i32.MIN, min_y: std.i32.MIN, min_z: std.i32.MIN,
+            max_x: std.i32.MAX, max_y: std.i32.MAX, max_z: std.i32.MAX,
+            block_id: "1", state_meta: 0u16,
+        })
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 0i32, min_y: 0i32, min_z: 0i32,
+            max_x: 100i32, max_y: 100i32, max_z: 100i32,
+            block_id: "1", state_meta: 0u16,
+        })
+        // Out of 12-bit Y range for pack_block_pos (-2049) rejected for multi-block, allowed for 1x1x1 CMD_SET_BLOCK.
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 0i32, min_y: -2049i32, min_z: 0i32,
+            max_x: 0i32, max_y: -2048i32, max_z: 0i32,
+            block_id: "5", state_meta: 0u16,
+        })
+        // Out of 26-bit X range for pack_block_pos (33554432) rejected for multi-block.
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 33_554_431i32, min_y: 0i32, min_z: 0i32,
+            max_x: 33_554_432i32, max_y: 0i32, max_z: 0i32,
+            block_id: "5", state_meta: 0u16,
+        })
+        // Valid 1x1x1 at y = -5000 emits CMD_SET_BLOCK.
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 1i32, min_y: -5000i32, min_z: 2i32,
+            max_x: 1i32, max_y: -5000i32, max_z: 2i32,
+            block_id: "7", state_meta: 0u16,
+        })
+        // Valid 1x1x40000 string fill splits cleanly along Z into two <= 32768 commands.
+        core.agent.pending_world_actions.push(.FillBlocks {
+            min_x: 0i32, min_y: 64i32, min_z: 0i32,
+            max_x: 0i32, max_y: 64i32, max_z: 39_999i32,
+            block_id: "minecraft:stone", state_meta: 0u16,
+        })
+        drain_world_actions(mut core)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, _fl, p)) => assert op == wire.CMD_SET_BLOCK && wire.get_i32_le(p.view_of(), 4u64) == -5000i32,
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "fill 0 64 0 0 64 32767 minecraft:stone",
+            .None => assert false,
+        }
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "fill 0 64 32768 0 64 39999 minecraft:stone",
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
+
+        // 4. ClickSlot rejects >255 byte region/action, empty action, and control bytes; accepts exact 255 bytes.
+        let s255: str = test_repeat_byte('r', 255u64)
+        let s256: str = test_repeat_byte('r', 256u64)
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 1u16, rev: 1u32, slot_region: s256.clone(), index: 0u16, button: 0u8, shift: false, action: "pickup" })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 1u16, rev: 1u32, slot_region: "inv", index: 0u16, button: 0u8, shift: false, action: s256 })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 1u16, rev: 1u32, slot_region: "inv", index: 0u16, button: 0u8, shift: false, action: "" })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 1u16, rev: 1u32, slot_region: "in\tv", index: 0u16, button: 0u8, shift: false, action: "pickup" })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 1u16, rev: 1u32, slot_region: "inv", index: 0u16, button: 0u8, shift: false, action: "pick\nup" })
+        core.agent.pending_world_actions.push(.ClickSlot { screen_id: 2u16, rev: 9u32, slot_region: s255.clone(), index: 3u16, button: 1u8, shift: true, action: s255 })
+        drain_world_actions(mut core)
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => assert op == wire.CMD_INVENTORY_DELTA && fl == 2u16 && p.len() == 526u64 && p[10u64] == 255u8 && p[11u64] == 255u8,
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
+
+        // 5. Teleport/SpawnEntity reject non-finite coords/angles; Give/FillBlocks/LoadSchematic/Chat reject CTLs/spaces/traversal.
+        let zd: f64 = 0.0f64
+        let nand: f64 = zd / zd
+        let infd: f64 = 1.0f64 / zd
+        let zf: f32 = 0.0f32
+        let nanf: f32 = zf / zf
+        core.agent.pending_world_actions.push(.Teleport { x: nand, y: 0.0f64, z: 0.0f64, yaw: 0.0f32, pitch: 0.0f32, dim: 0i32 })
+        core.agent.pending_world_actions.push(.Teleport { x: 0.0f64, y: 0.0f64, z: 0.0f64, yaw: nanf, pitch: 0.0f32, dim: 0i32 })
+        core.agent.pending_world_actions.push(.SpawnEntity { entity_id: "minecraft:pig", x: infd, y: 0.0f64, z: 0.0f64, yaw: 0.0f32, dim: 0i32, meta_id: 0u32, snbt: "" })
+        core.agent.pending_world_actions.push(.SpawnEntity { entity_id: "minecraft:pig 1", x: 0.0f64, y: 0.0f64, z: 0.0f64, yaw: 0.0f32, dim: 0i32, meta_id: 0u32, snbt: "" })
+        core.agent.pending_world_actions.push(.Give { item_id: "minecraft:stone 1", count: 1u32, meta_id: 0u32, aux_val: 0u64, snbt: "" })
+        core.agent.pending_world_actions.push(.Give { item_id: "minecraft:stone", count: 1u32, meta_id: 0u32, aux_val: 0u64, snbt: "{a:\t1}" })
+        core.agent.pending_world_actions.push(.LoadSchematic { path: "../evil", x: 0i32, y: 0i32, z: 0i32, include_air: false })
+        core.agent.pending_world_actions.push(.Chat { text: "bad\tchat" })
+        core.agent.pending_world_actions.push(.Chat { text: test_repeat_byte('x', MAX_ACT_TEXT_BYTES + 1u64) })
+        let nul_str: [u8; 3] = ['a', 0u8, 'b']
+        core.agent.pending_world_actions.push(.TypeText { text: bytes_to_str(nul_str) })
+        drain_world_actions(mut core)
+        assert test_pop_cmd_raw(cmd_addr) is .None
+        assert core.typed_chars.len() == 0u64
+
+        // 6. utf8_floor_boundary never splits a multi-byte UTF-8 sequence.
+        let mb: [u8; 5] = ['a', 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+        assert utf8_floor_boundary(mb, 5u64) == 5u64
+        assert utf8_floor_boundary(mb, 4u64) == 1u64
+        assert utf8_floor_boundary(mb, 2u64) == 1u64
+        assert utf8_floor_boundary(mb, 1u64) == 1u64
+        assert utf8_floor_boundary(mb, 0u64) == 0u64
+
+        // 7. step_bot_controller clamps overflowing f64->f32 velocity and saturates client_tick.
+        assert f64_diff_to_finite_f32(1.0e100f64, -1.0e100f64) == 0.0f32
+        assert f64_diff_to_finite_f32(1.0e308f64, -1.0e308f64) == 0.0f32
+        assert f64_diff_to_finite_f32(nand, 1.0f64) == 0.0f32
+        assert f64_diff_to_finite_f32(10.5f64, 8.0f64) == 2.5f32
+        core.client_tick = std.u64.MAX
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, 1.0e308f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_PREV_CAM_POS, -1.0e308f64)
+        let _j: u32 = bot.enqueue_move(mut core.agent.bot_ctrl, true, false, false, false, false, false, false, 1u32)
+        let _bf: u32 = step_bot_controller(mut core, 0u64)
+        assert core.client_tick == std.u64.MAX
+
+        // 8. record_mod_timing ignores slot >= MAX_MOD_SLOTS so slot.to_u16() cannot spoof slot 0.
+        core.agent.trace_active = true
+        diag.TraceRing.clear(mut core.agent.trace)
+        core.agent.mod_last_us[0u64] = 0u32
+        record_mod_timing(mut core, 65536u32, 0u64, 50_000u64, false)
+        assert core.agent.mod_last_us[0u64] == 0u32
+        assert diag.TraceRing.len(core.agent.trace) == 0u32
+
+        // 9. push_packed_beam_segments clamps seg_count to raw.len() / BEAM_SEGMENT_BYTES.
+        let one_seg: [u8; 48] = [0u8; 48]
+        gpu.BeamRenderer.clear(mut core.beams)
+        gpu.BeamRenderer.clear(mut core.beams_alpha)
+        push_packed_beam_segments(mut core, one_seg, 0xFFFF_FFFFu32)
+        assert gpu.BeamRenderer.count(core.beams) + gpu.BeamRenderer.count(core.beams_alpha) == 1u32
+
+        // 10. mvid_resolve_path rejects traversal, UNC, and control bytes.
+        assert mvid_resolve_path("C:\\game", "../escape.mvid") == ""
+        assert mvid_resolve_path("C:\\game", "\\\\srv\\share\\out.mvid") == ""
+        assert mvid_resolve_path("C:\\game", "bad\n.mvid") == ""
+        assert mvid_resolve_path("C:\\game", "clip.mvid") == "C:\\game/clip.mvid"
+
+        // 11. rt_slot.c mrt_mem_copy_raw handles overlapping ranges safely (memmove semantics).
+        let mem: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(mem)
+        let init_m: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        sys.SysC.msys_mem_write(mem, init_m)
+        RtC.mrt_mem_copy_raw(mem + 2u64, mem, 6u64)
+        let after_m: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(mem, mut after_m)
+        assert after_m[0u64] == 1u8 && after_m[1u64] == 2u8 && after_m[2u64] == 1u8 && after_m[3u64] == 2u8
+            && after_m[4u64] == 3u8 && after_m[5u64] == 4u8 && after_m[6u64] == 5u8 && after_m[7u64] == 6u8
+        RtC.mrt_mem_copy_raw(mem, mem, 8u64)
+        RtC.mrt_mem_copy_raw(0u64, mem, 4u64)
+        RtC.mrt_mem_copy_raw(mem, 0u64, 4u64)
+        RtC.mrt_mem_copy_raw(mem, mem + 1u64, 0u64)
+    }
+}
+
+test "demo_overlay_all_19_selectors_sharp_and_balanced_across_gui_scales" {
+    provide { sys.SysC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS, -123.45f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 8u64, 64.0f64)
+        wire.put_f64_le(mut core.frame.bytes, wire.HF_CAM_POS + 16u64, 987.65f64)
+
+        let scales: [f32; 3] = [1.0f32, 1.5f32, 2.0f32]
+        let widths: [i32; 5] = [1280i32, 853i32, 640i32, 1279i32, 100i32]
+        let heights: [i32; 5] = [720i32, 480i32, 360i32, 719i32, 60i32]
+        let frames: [u32; 4] = [0u32, 1u32, 79u32, 179u32]
+        let ctx: ui.UiContext = ui.UiContext.new()
+
+        for scale in scales {
+            let vi: u64 = 0u64
+            while vi < 5u64 {
+                let vw: i32 = widths[vi]
+                let vh: i32 = heights[vi]
+                // Sweep all 19 demo.hud selectors (1..=19) plus none (0) and invalid (255).
+                let k: u8 = 0u8
+                while k <= 20u8 {
+                    let kind: u8 = if k == 20u8 { 255u8 } else { k }
+                    core.demo_hud_kind = kind
+                    for fr in frames {
+                        core.ember_scene_frame = fr
+                        // Clean frame pass: verify radius_px == 0, finite non-negative integer-snapped quads.
+                        let mx: f32 = if fr == 1u32 { (vw / 2i32).to_f32() } else { -10.0f32 }
+                        let my: f32 = if fr == 1u32 { (vh / 2i32).to_f32() } else { -10.0f32 }
+                        ui.begin_frame(mut ctx, vw, vh, scale, mx, my, false, false, 0.0f32)
+                        render_demo_hud_overlay(mut ctx, core)
+                        ui.assemble_layers(mut ctx)
+                        if kind == DEMO_HUD_NONE || kind == 255u8 {
+                            assert ctx.inst_count == 0u32
+                        } else {
+                            assert ctx.inst_count > 0u32
+                        }
+                        assert test_all_instances_sharp_finite_int(ctx)
+                        assert ui.current_layer(ctx) == ui.LAYER_BASE
+                    }
+
+                    // Sentinel stack-balance pass: catches both +1 unpopped and -1 extra-popped clip/layer.
+                    core.ember_scene_frame = 40u32
+                    ui.begin_frame(mut ctx, vw, vh, scale, -10.0f32, -10.0f32, false, false, 0.0f32)
+                    ui.push_layer(mut ctx, ui.LAYER_BG)
+                    ui.push_layer(mut ctx, ui.LAYER_BASE)
+                    let sent_clip: u8 = ui.push_clip(
+                        mut ctx,
+                        marrow.rect(0.0f32, 0.0f32, vw.to_f32(), vh.to_f32()),
+                    )
+                    assert sent_clip == 1u8
+                    render_demo_hud_overlay(mut ctx, core)
+                    assert ui.current_layer(ctx) == ui.LAYER_BASE
+                    let base_before: u32 = ui.layer_inst_count(ctx, ui.LAYER_BASE)
+                    ui.rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 1.0f32, 1.0f32), 0x1337BEEFu32, 0u8)
+                    let base_after: u32 = ui.layer_inst_count(ctx, ui.LAYER_BASE)
+                    assert base_after == base_before + 1u32
+                    let bg_count: u32 = ui.layer_inst_count(ctx, ui.LAYER_BG)
+                    ui.pop_clip(mut ctx)
+                    ui.pop_layer(mut ctx)
+                    assert ui.current_layer(ctx) == ui.LAYER_BG
+                    ui.pop_layer(mut ctx)
+                    assert ui.current_layer(ctx) == ui.LAYER_BASE
+                    ui.assemble_layers(mut ctx)
+                    let sent_idx: u64 = (bg_count + base_before).to_u64()
+                    assert ctx.inst_bytes.view_of()[sent_idx * ui.UI_INSTANCE_BYTES + 30u64] == sent_clip
+                    assert test_all_instances_sharp_finite_int(ctx)
+                    k += 1u8
+                }
+                vi += 1u64
+            }
+        }
+
+        // Degenerate 0x0 viewport still renders finite integer-snapped quads with radius_px == 0.
+        core.demo_hud_kind = DEMO_HUD_COORDS
+        ui.begin_frame(mut ctx, 0i32, 0i32, 1.5f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        render_demo_hud_overlay(mut ctx, core)
+        ui.assemble_layers(mut ctx)
+        assert test_all_instances_sharp_finite_int(ctx)
+        assert ui.current_layer(ctx) == ui.LAYER_BASE
+
+        // Overflow guards in demo_overlay helpers.
+        assert parse_demo_f32("1e308") is .None
+        assert parse_demo_f32("-1e308") is .None
+        assert parse_demo_f32("NaN") is .None
+        assert parse_demo_f32("inf") is .None
+        core.ember_scene_t_override = -1.0f32
+        core.ember_scene_frame = 1000u32
+        core.ember_scene_fps = 1.0e-38f32
+        assert std.f32.is_finite(demo_effective_time_s(core))
+        core.ember_scene_t_override = 1.0e38f32
+        core.ember_scene_fps = 60.0f32
+        assert demo_effective_frame(core) == 0xFFFF_FFFFu32
+        let zd: f64 = 0.0f64
+        let inst: gpu.MeshInstance = demo_skinned_instance(1.0e308f64, zd / zd, 12.0f64, -1.0e308f64, 0.0f64, 2.0f64, 0xFF0000FFu32)
+        assert std.f32.is_finite(inst.rel_pos_sx[0]) && inst.rel_pos_sx[0] == 0.0f32
+        assert std.f32.is_finite(inst.rel_pos_sx[1]) && inst.rel_pos_sx[1] == 0.0f32
+        assert inst.rel_pos_sx[2] == 10.0f32
+    }
+}
+
+test "http_framing_f4ca882_compat_and_world_action_bridge" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        let core: RuntimeCore = RuntimeCore.new()
+        let tok: str = "secret-token-w24"
+        let port: u32 = 43210u32
+        core.agent = agent.new_offline("C:\\game", "1.7.10", tok, port)
+        core.mc_version = wire.MC_1_7_10
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
+        let ctx: ui.UiContext = ui.UiContext.new()
+
+        // Malformed HTTP/1.1 framing rejected by W18 (f4ca882).
+        let bare_lf: [u8] = "POST /config HTTP/1.1\nHost: 127.0.0.1:43210\nAuthorization: Bearer secret-token-w24\nContent-Length: 2\n\n{}"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 1i32, 0u64, bare_lf).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let no_cl: [u8] = "POST /config HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nAuthorization: Bearer secret-token-w24\r\n\r\n{}"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 2i32, 0u64, no_cl).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let dup_cl: [u8] = "POST /config HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nAuthorization: Bearer secret-token-w24\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 3i32, 0u64, dup_cl).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let bad_cl: [u8] = "POST /config HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nAuthorization: Bearer secret-token-w24\r\nContent-Length: 9\r\n\r\n{}"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 4i32, 0u64, bad_cl).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let te_hdr: [u8] = "POST /config HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nAuthorization: Bearer secret-token-w24\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 5i32, 0u64, te_hdr).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let origin_hdr: [u8] = "GET /state HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nOrigin: http://evil.example\r\nAuthorization: Bearer secret-token-w24\r\n\r\n"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 6i32, 0u64, origin_hdr).unwrap_or(Vec.new<u8>())) == 403u16
+
+        let bad_host: [u8] = "GET /state HTTP/1.1\r\nHost: evil.example:43210\r\nAuthorization: Bearer secret-token-w24\r\n\r\n"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 7i32, 0u64, bad_host).unwrap_or(Vec.new<u8>())) == 403u16
+
+        let bad_tok: [u8] = "GET /state HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nAuthorization: Bearer wrong\r\n\r\n"
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 8i32, 0u64, bad_tok).unwrap_or(Vec.new<u8>())) == 401u16
+
+        assert core.agent.pending_configs.is_empty()
+
+        // Valid HTTP/1.1 POST /act weather near u32 max and click_slot bridge cleanly into CmdRing.
+        let r_wx_bad: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"set_weather\",\"kind\":\"rain\",\"ticks\":4294967277}")
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 9i32, 0u64, r_wx_bad.view_of()).unwrap_or(Vec.new<u8>())) == 400u16
+
+        let r_wx_ok: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"set_weather\",\"kind\":\"rain\",\"ticks\":4294967276}")
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 10i32, 0u64, r_wx_ok.view_of()).unwrap_or(Vec.new<u8>())) == 200u16
+
+        let r_cs: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"click_slot\",\"screen_id\":4,\"rev\":2,\"region\":\"hotbar\",\"index\":1,\"action\":\"pickup_all\"}")
+        assert test_http_status(agent.dispatch_http_pure(mut core.agent, mut core.frame, mut ctx, core.gpu, 11i32, 0u64, r_cs.view_of()).unwrap_or(Vec.new<u8>())) == 200u16
+
+        drain_world_actions(mut core)
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, _fl, s)) => assert op == wire.CMD_EXEC && s == "weather rain 214748364",
+            .None => assert false,
+        }
+        match test_pop_cmd_raw(cmd_addr) {
+            .Some((op, fl, p)) => assert op == wire.CMD_INVENTORY_DELTA && fl == 4u16 && p[10u64] == 6u8 && p[11u64] == 10u8,
+            .None => assert false,
+        }
+        assert test_pop_cmd_raw(cmd_addr) is .None
     }
 }

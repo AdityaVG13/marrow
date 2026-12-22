@@ -905,3 +905,407 @@ test "zero_alloc_budget_hardened_noise_and_density" {
     let sum: f64 = zero_alloc_hardened_noise_probe(p, s, n, g, mut scratch)
     assert std.f64.is_finite(sum)
 }
+
+priv fn fuzz_pick_f64(mut rng: SplitMix64) -> f64 {
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+    let tag: u64 = rng.next_u64() & 15u64
+    if tag == 0u64 { 0.0f64 }
+    else if tag == 1u64 { -0.0f64 }
+    else if tag == 2u64 { 2147483647.0f64 }
+    else if tag == 3u64 { -2147483648.0f64 }
+    else if tag == 4u64 { 33554432.0f64 }
+    else if tag == 5u64 { -33554432.0f64 }
+    else if tag == 6u64 { nan }
+    else if tag == 7u64 { pinf }
+    else if tag == 8u64 { ninf }
+    else if tag == 9u64 { 1.0e308f64 }
+    else if tag == 10u64 { -1.0e308f64 }
+    else if tag == 11u64 { std.f64.from_bits(1u64) }
+    else if tag == 12u64 { 1.0e100f64 }
+    else if tag == 13u64 { -1.0e100f64 }
+    else if tag == 14u64 { (rng.next_u64() & 0xFFFF_FFFFu64).to_u32().to_i32().to_f64() }
+    else { ((rng.next_u64() % 200000u64).to_f64() - 100000.0f64) * 0.003125f64 }
+}
+
+priv fn fuzz_pick_i32(mut rng: SplitMix64) -> i32 {
+    let tag: u64 = rng.next_u64() & 7u64
+    if tag == 0u64 { -2147483648i32 }
+    else if tag == 1u64 { 2147483647i32 }
+    else if tag == 2u64 { 0i32 }
+    else if tag == 3u64 { -1i32 }
+    else if tag == 4u64 { 1i32 }
+    else { (rng.next_u64() & 0xFFFF_FFFFu64).to_u32().to_i32() }
+}
+
+priv fn fuzz_pick_op(v: u64) -> DensityOp {
+    let m: u64 = v % 19u64
+    if m == 0u64 { .Const }
+    else if m == 1u64 { .Add }
+    else if m == 2u64 { .Mul }
+    else if m == 3u64 { .Min }
+    else if m == 4u64 { .Max }
+    else if m == 5u64 { .Clamp }
+    else if m == 6u64 { .Abs }
+    else if m == 7u64 { .Squeeze }
+    else if m == 8u64 { .Square }
+    else if m == 9u64 { .Cube }
+    else if m == 10u64 { .HalfNeg }
+    else if m == 11u64 { .QuarterNeg }
+    else if m == 12u64 { .YGrad }
+    else if m == 13u64 { .Noise2D }
+    else if m == 14u64 { .Noise3D }
+    else if m == 15u64 { .ShiftA }
+    else if m == 16u64 { .ShiftB }
+    else if m == 17u64 { .Spline }
+    else { .Interpolate }
+}
+
+priv fn fuzz_pick_ref(mut rng: SplitMix64, idx: u64, allow_bad: bool) -> u32 {
+    if !allow_bad {
+        if idx == 0u64 || (rng.next_u64() & 3u64) == 0u64 {
+            return NO_NODE
+        }
+        return (rng.next_u64() % idx).to_u32()
+    }
+    let tag: u64 = rng.next_u64() & 7u64
+    if tag == 0u64 { NO_NODE }
+    else if tag == 1u64 { idx.to_u32() }
+    else if tag == 2u64 { (idx + 1u64).to_u32() }
+    else if tag == 3u64 { 0xFFFF_FFFEu32 }
+    else if tag == 4u64 { 9999u32 }
+    else if idx > 0u64 { (rng.next_u64() % idx).to_u32() }
+    else { 0u32 }
+}
+
+test "fuzz_256_noise_fields_rng_and_extreme_coords" {
+    let base_seed: u64 = 0x6D6172726F77u64
+    let rng: SplitMix64 = SplitMix64.from_seed(base_seed)
+    let imin: i32 = -2147483648i32
+    let imax: i32 = 2147483647i32
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+
+    // Direct zero-state Xoroshiro128pp recovers instead of looping forever in next_i32_bound.
+    let zr: Xoroshiro128pp = Xoroshiro128pp { lo: 0u64, hi: 0u64 }
+    let zb: i32 = zr.next_i32_bound(3i32)
+    assert zb >= 0i32 && zb < 3i32
+    assert (zr.lo | zr.hi) != 0u64
+    assert zr.next_i32_bound(imin) == 0i32
+    assert zr.next_i32_bound(0i32) == 0i32
+    assert zr.next_i32_bound(1i32) == 0i32
+    let zmax: i32 = zr.next_i32_bound(imax)
+    assert zmax >= 0i32 && zmax < imax
+
+    // Canonical seeds: 0, u64.MAX, and 0x6D6172726F77.
+    let canon_seeds: [u64; 3] = [0u64, 0xFFFF_FFFF_FFFF_FFFFu64, base_seed]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let sd: u64 = canon_seeds[si]
+        let empty_a: [f64; 0] = []
+        let bad_a: [f64; 4] = [0.0f64, nan, pinf, ninf]
+        let std_a: [f64; 4] = [1.0f64, 0.5f64, 0.25f64, 0.125f64]
+        let huge_a: [f64; 2] = [1.7976931348623157e308f64, 1.7976931348623157e308f64]
+
+        let oe: OctaveNoise = OctaveNoise.from_seed(sd, 0i32, empty_a)
+        assert oe.count == 0u64 && oe.max_value == 0.0f64
+        assert oe.sample2(imax.to_f64(), imin.to_f64()) == 0.0f64
+        assert oe.sample3(imin.to_f64(), 0.0f64, imax.to_f64()) == 0.0f64
+
+        let ob: OctaveNoise = OctaveNoise.from_seed(sd, imin, bad_a)
+        assert std.f64.is_finite(ob.max_value) && ob.max_value == 0.0f64
+        assert ob.sample2(12.5f64, -7.25f64) == 0.0f64
+        assert ob.sample3(12.5f64, 3.5f64, -7.25f64) == 0.0f64
+
+        let ne: NormalNoise = NormalNoise.from_seed(sd, imax, empty_a)
+        assert ne.max_value == 0.0f64 && ne.value_factor == 0.0f64
+        assert ne.sample2(imax.to_f64(), imin.to_f64()) == 0.0f64
+        assert ne.sample3(imin.to_f64(), imax.to_f64(), 0.0f64) == 0.0f64
+
+        let nb: NormalNoise = NormalNoise.from_seed(sd, 0i32, bad_a)
+        assert nb.max_value == 0.0f64 && nb.sample3(1.0f64, 2.0f64, 3.0f64) == 0.0f64
+
+        let nh: NormalNoise = NormalNoise.from_seed(sd, 0i32, huge_a)
+        assert std.f64.is_finite(nh.max_value) && nh.max_value > 0.0f64
+        assert std.f64.is_finite(nh.sample2(3.5f64, -4.5f64))
+        assert std.f64.is_finite(nh.sample3(3.5f64, 1.5f64, -4.5f64))
+
+        // Mutated OctaveNoise.count > MAX_OCTAVES / octaves.len() does not trap.
+        let om: OctaveNoise = OctaveNoise.from_seed(sd, -4i32, std_a)
+        om.count = 99u64
+        assert std.f64.is_finite(om.sample2(1.25f64, 2.5f64))
+        assert std.f64.is_finite(om.sample3(1.25f64, 2.5f64, 3.75f64))
+
+        let p_a: PerlinNoise = PerlinNoise.from_seed(sd)
+        let p_b: PerlinNoise = PerlinNoise.from_seed(sd)
+        assert p_a.sample2(imin.to_f64(), imax.to_f64()).to_bits() == p_b.sample2(imin.to_f64(), imax.to_f64()).to_bits()
+        assert p_a.sample3(imax.to_f64(), imin.to_f64(), imax.to_f64()).to_bits() == p_b.sample3(imax.to_f64(), imin.to_f64(), imax.to_f64()).to_bits()
+        si += 1u64
+    }
+
+    // Extreme persistence / lacunarity with > MAX_OCTAVES amplitudes.
+    let many_a: [f64; 20] = [1.0f64; 20]
+    let mr: Xoroshiro128pp = Xoroshiro128pp.from_seed(base_seed)
+    let omany: OctaveNoise = OctaveNoise.with_params(mut mr, 64i32, many_a, 1.0e100f64, 1.0e200f64)
+    assert omany.count == MAX_OCTAVES
+    assert std.f64.is_finite(omany.max_value)
+    assert std.f64.is_finite(omany.sample3(0.0f64, 1.0f64, -1.0f64))
+
+    // 256 seeded adversarial coordinate + parameter cases.
+    let p1: PerlinNoise = PerlinNoise.from_seed(base_seed)
+    let p2: PerlinNoise = PerlinNoise.from_seed(base_seed)
+    let s1: Simplex2D = Simplex2D.from_seed(base_seed)
+    let s2: Simplex2D = Simplex2D.from_seed(base_seed)
+    let amps: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
+    let n1: NormalNoise = NormalNoise.from_seed(base_seed, -5i32, amps)
+    let n2: NormalNoise = NormalNoise.from_seed(base_seed, -5i32, amps)
+
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let sd: u64 = if case_i == 0u64 {
+            0u64
+        } else if case_i == 1u64 {
+            0xFFFF_FFFF_FFFF_FFFFu64
+        } else if case_i == 2u64 {
+            base_seed
+        } else {
+            rng.next_u64()
+        }
+        let ix: i32 = fuzz_pick_i32(mut rng)
+        let iy: i32 = fuzz_pick_i32(mut rng)
+        let iz: i32 = fuzz_pick_i32(mut rng)
+        assert hash_block_pos(ix, iy, iz) == hash_block_pos(ix, iy, iz)
+        let rx_a: Xoroshiro128pp = Xoroshiro128pp.from_seed(sd).fork_pos(ix, iy, iz)
+        let rx_b: Xoroshiro128pp = Xoroshiro128pp.from_seed(sd).fork_pos(ix, iy, iz)
+        assert rx_a == rx_b
+
+        let x: f64 = fuzz_pick_f64(mut rng)
+        let y: f64 = fuzz_pick_f64(mut rng)
+        let z: f64 = fuzz_pick_f64(mut rng)
+
+        let pv2_a: f64 = p1.sample2(x, z)
+        let pv2_b: f64 = p2.sample2(x, z)
+        assert std.f64.is_finite(pv2_a) && pv2_a >= -1.0f64 && pv2_a <= 1.0f64
+        assert pv2_a.to_bits() == pv2_b.to_bits()
+
+        let pv3_a: f64 = p1.sample3(x, y, z)
+        let pv3_b: f64 = p2.sample3(x, y, z)
+        assert std.f64.is_finite(pv3_a) && pv3_a >= -1.0f64 && pv3_a <= 1.0f64
+        assert pv3_a.to_bits() == pv3_b.to_bits()
+
+        let sv_a: f64 = s1.sample2(x, z)
+        let sv_b: f64 = s2.sample2(x, z)
+        assert std.f64.is_finite(sv_a) && sv_a >= -1.0f64 && sv_a <= 1.0f64
+        assert sv_a.to_bits() == sv_b.to_bits()
+
+        let nv3_a: f64 = n1.sample3(x, y, z)
+        let nv3_b: f64 = n2.sample3(x, y, z)
+        assert std.f64.is_finite(nv3_a)
+        assert nv3_a.to_bits() == nv3_b.to_bits()
+
+        let jit: f64 = fuzz_pick_f64(mut rng)
+        let w1: Worley2D = Worley2D { seed: sd, jitter: jit }
+        let (f1, edge): (f64, f64) = w1.sample2(x, z)
+        let (f1_b, edge_b): (f64, f64) = w1.sample2(x, z)
+        assert std.f64.is_finite(f1) && std.f64.is_finite(edge) && f1 >= 0.0f64 && edge >= 0.0f64
+        assert f1.to_bits() == f1_b.to_bits() && edge.to_bits() == edge_b.to_bits()
+
+        if (case_i & 7u64) == 0u64 {
+            let fo: i32 = fuzz_pick_i32(mut rng)
+            let lac: f64 = fuzz_pick_f64(mut rng)
+            let pers: f64 = fuzz_pick_f64(mut rng)
+            let fa: [f64; 3] = [fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng)]
+            let r_a: Xoroshiro128pp = Xoroshiro128pp.from_seed(sd)
+            let r_b: Xoroshiro128pp = Xoroshiro128pp.from_seed(sd)
+            let oa: OctaveNoise = OctaveNoise.with_params(mut r_a, fo, fa, lac, pers)
+            let ob2: OctaveNoise = OctaveNoise.with_params(mut r_b, fo, fa, lac, pers)
+            assert std.f64.is_finite(oa.max_value)
+            let o1: f64 = oa.sample3(x, y, z)
+            let o2: f64 = ob2.sample3(x, y, z)
+            assert std.f64.is_finite(o1) && o1.to_bits() == o2.to_bits()
+        }
+        case_i += 1u64
+    }
+}
+
+test "fuzz_256_density_graph_splines_and_jigsaw" {
+    let base_seed: u64 = 0x6D6172726F77u64
+    let rng: SplitMix64 = SplitMix64.from_seed(base_seed)
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+    let imin: i32 = -2147483648i32
+    let imax: i32 = 2147483647i32
+    let amps: [f64; 2] = [1.0f64, 0.5f64]
+
+    // Directly mutated CubicSpline with NaN/Inf/unsorted knots must remain finite.
+    let bad_sp: CubicSpline = CubicSpline.new()
+    bad_sp.knots.push(SplineKnot { loc: 1.0f64, val: nan, deriv: pinf })
+    assert std.f64.is_finite(bad_sp.eval(0.0f64))
+    assert std.f64.is_finite(bad_sp.eval(nan))
+    bad_sp.knots.push(SplineKnot { loc: 0.0f64, val: pinf, deriv: ninf })
+    bad_sp.knots.push(SplineKnot { loc: nan, val: ninf, deriv: nan })
+    assert std.f64.is_finite(bad_sp.eval(-10.0f64))
+    assert std.f64.is_finite(bad_sp.eval(0.5f64))
+    assert std.f64.is_finite(bad_sp.eval(10.0f64))
+    assert std.f64.is_finite(bad_sp.eval(pinf))
+    assert std.f64.is_finite(bad_sp.eval(ninf))
+
+    // align_jigsaw and align_jigsaw_in_box at i32.MIN / i32.MAX clamp cleanly without trapping.
+    let (ax, ay, az, ar): (i32, i32, i32, u8) = align_jigsaw((imax, imax, imax), FACE_EAST, (-32768i16, -32768i16, -32768i16), FACE_WEST)
+    assert ax == imax && ay == imax && az == imax && ar == 0u8
+    let (axr, ayr, azr, arr): (i32, i32, i32, u8) = align_jigsaw((imax, imax, imax), FACE_EAST, (-32768i16, -32768i16, -32768i16), FACE_NORTH)
+    assert axr == imax && ayr == imax && azr == imax - 32768i32 && arr == 3u8
+    let (bx, by, bz, br): (i32, i32, i32, u8) = align_jigsaw((imin, imin, imin), FACE_WEST, (32767i16, 32767i16, 32767i16), FACE_EAST)
+    assert bx == imin && by == imin && bz == imin && br == 0u8
+    let (bxr, byr, bzr, brr): (i32, i32, i32, u8) = align_jigsaw((imin, imin, imin), FACE_WEST, (32767i16, 32767i16, 32767i16), FACE_SOUTH)
+    assert bxr == imin && byr == imin && bzr == imin + 32767i32 && brr == 3u8
+    let (cx, cy, cz, cr): (i32, i32, i32, u8) = align_jigsaw_in_box((imax, imin, imax), FACE_UP, (-32768i16, 32767i16, -32768i16), FACE_WEST, 32767i16, 32767i16)
+    assert cx == imax && cy == imin && cz == imax && cr < 4u8
+
+    let scratch: [f64; 32] = [0.0f64; 32]
+    let tiny_scratch: [f64; 1] = [nan]
+
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let g: DensityGraph = DensityGraph.new()
+        if (case_i & 1u64) == 0u64 {
+            let _ = g.add_noise(NormalNoise.from_seed(base_seed ^ case_i, -4i32, amps))
+        }
+        if (case_i & 2u64) == 0u64 {
+            let sp: CubicSpline = CubicSpline.new()
+            sp.add_knot(fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng))
+            sp.add_knot(fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng))
+            sp.add_knot(fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng), fuzz_pick_f64(mut rng))
+            let _ = g.add_spline(move sp)
+        }
+        let n_nodes: u64 = 1u64 + (rng.next_u64() % 20u64)
+        let inject_bad: bool = (case_i & 1u64) == 1u64
+        let has_bad_edge: bool = false
+        let ni: u64 = 0u64
+        while ni < n_nodes {
+            let a: u32 = fuzz_pick_ref(mut rng, ni, inject_bad)
+            let b: u32 = fuzz_pick_ref(mut rng, ni, inject_bad)
+            let c: u32 = fuzz_pick_ref(mut rng, ni, inject_bad)
+            if (a != NO_NODE && a.to_u64() >= ni)
+                || (b != NO_NODE && b.to_u64() >= ni)
+                || (c != NO_NODE && c.to_u64() >= ni)
+            {
+                has_bad_edge = true
+            }
+            let aux: u32 = if (rng.next_u64() & 3u64) == 0u64 { 0u32 } else { (rng.next_u64() % 5u64).to_u32() }
+            let _ = g.push_node(DensityNode {
+                op: fuzz_pick_op(rng.next_u64()),
+                a: a,
+                b: b,
+                c: c,
+                aux: aux,
+                p0: fuzz_pick_f64(mut rng),
+                p1: fuzz_pick_f64(mut rng),
+                p2: fuzz_pick_f64(mut rng),
+                p3: fuzz_pick_f64(mut rng),
+            })
+            ni += 1u64
+        }
+        let bad_root: bool = (rng.next_u64() & 15u64) == 0u64
+        if bad_root {
+            g.set_root(if (case_i & 2u64) == 0u64 { NO_NODE } else { n_nodes.to_u32() })
+        }
+
+        if has_bad_edge || bad_root {
+            assert !g.validate()
+        }
+
+        let x: f64 = fuzz_pick_f64(mut rng)
+        let y: f64 = fuzz_pick_f64(mut rng)
+        let z: f64 = fuzz_pick_f64(mut rng)
+
+        // Poison scratch with NaN / Inf before evaluating.
+        let pi: u64 = 0u64
+        while pi < 32u64 {
+            scratch[pi] = if (pi & 1u64) == 0u64 { nan } else { pinf }
+            pi += 1u64
+        }
+        let v1: f64 = g.eval_point(x, y, z, mut scratch)
+        pi = 0u64
+        while pi < 32u64 {
+            scratch[pi] = ninf
+            pi += 1u64
+        }
+        let v2: f64 = g.eval_point(x, y, z, mut scratch)
+        assert std.f64.is_finite(v1)
+        assert v1.to_bits() == v2.to_bits()
+        if has_bad_edge || bad_root {
+            assert v1 == 0.0f64
+        }
+        if n_nodes > 1u64 {
+            assert g.eval_point(x, y, z, mut tiny_scratch) == 0.0f64
+        }
+
+        // Fuzz transform_pos, align_jigsaw, BiomeIndex, and cyclic SurfaceRuleSet.
+        let lx: i16 = (rng.next_u64() & 0xFFFFu64).to_u16().to_i16()
+        let ly: i16 = (rng.next_u64() & 0xFFFFu64).to_u16().to_i16()
+        let lz: i16 = (rng.next_u64() & 0xFFFFu64).to_u16().to_i16()
+        let sx: i16 = (rng.next_u64() & 0xFFFFu64).to_u16().to_i16()
+        let sz: i16 = (rng.next_u64() & 0xFFFFu64).to_u16().to_i16()
+        let rot: u8 = (rng.next_u64() & 0xFFu64).to_u8()
+        let mir: bool = (rng.next_u64() & 1u64) != 0u64
+        let _tp: (i16, i16, i16) = transform_pos(lx, ly, lz, sx, sz, rot, mir)
+        let pf: u8 = (rng.next_u64() & 15u64).to_u8()
+        let cf: u8 = (rng.next_u64() & 15u64).to_u8()
+        let ppos: (i32, i32, i32) = (fuzz_pick_i32(mut rng), fuzz_pick_i32(mut rng), fuzz_pick_i32(mut rng))
+        let j1: (i32, i32, i32, u8) = align_jigsaw(ppos, pf, (lx, ly, lz), cf)
+        let j2: (i32, i32, i32, u8) = align_jigsaw_in_box(ppos, pf, (lx, ly, lz), cf, sx, sz)
+        assert j1.3 < 4u8 && j2.3 < 4u8
+
+        let inv_span: ClimateSpan = ClimateSpan { min: fuzz_pick_i32(mut rng), max: fuzz_pick_i32(mut rng) }
+        assert inv_span.distance(fuzz_pick_i32(mut rng)) >= 0i64
+        let bidx: BiomeIndex = BiomeIndex.new(7u16)
+        let qpt: ClimatePoint = ClimatePoint.from_f64(x, y, z, x, y, z, fuzz_pick_f64(mut rng))
+        let (bid, bdist): (u16, i64) = bidx.find_with_dist(qpt)
+        assert bid == 7u16 && bdist == std.i64.MAX
+
+        let sr: SurfaceRuleSet = SurfaceRuleSet.new()
+        let r0: u32 = sr.noise_threshold(nan, pinf, 1u32)
+        let r1: u32 = sr.above_y(imin, .Surface, r0)
+        sr.push_root(r0)
+        sr.push_root(r1)
+        sr.push_root(999u32)
+        assert sr.eval_column(fuzz_pick_i32(mut rng), fuzz_pick_i32(mut rng), fuzz_pick_i32(mut rng), fuzz_pick_i32(mut rng), 1u16, fuzz_pick_i32(mut rng), x).is_none()
+
+        case_i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_noise_fuzz_probe(
+    mut zr: Xoroshiro128pp,
+    om: OctaveNoise,
+    g_cyc: DensityGraph,
+    sp: CubicSpline,
+    mut scratch: [f64],
+) -> f64 {
+    let b: i32 = zr.next_i32_bound(5i32)
+    let o: f64 = om.sample3(-2147483648.0f64, 0.0f64, 2147483647.0f64)
+    let d: f64 = g_cyc.eval_point(1.0e308f64, 0.0f64 / 0.0f64, -1.0e308f64, mut scratch)
+    let s: f64 = sp.eval(0.5f64)
+    let (ax, _, _, _): (i32, i32, i32, u8) = align_jigsaw((2147483647i32, 0i32, -2147483648i32), FACE_EAST, (-10i16, 0i16, 10i16), FACE_WEST)
+    b.to_f64() + o + d + s + ax.to_f64()
+}
+
+test "fuzz_noise_zero_alloc_budget_probe" {
+    let zr: Xoroshiro128pp = Xoroshiro128pp { lo: 0u64, hi: 0u64 }
+    let om: OctaveNoise = OctaveNoise.from_seed(0x6D6172726F77u64, -4i32, [1.0f64, 0.5f64])
+    om.count = 64u64
+    let g_cyc: DensityGraph = DensityGraph.new()
+    let _ = g_cyc.op_const(1.0f64)
+    let _ = g_cyc.op_add(0u32, 0u32)
+    g_cyc.nodes[0u64].a = 1u32
+    let sp: CubicSpline = CubicSpline.new()
+    sp.knots.push(SplineKnot { loc: 0.0f64, val: 0.0f64 / 0.0f64, deriv: 0.0f64 })
+    let scratch: [f64; 8] = [0.0f64; 8]
+    let res: f64 = zero_alloc_noise_fuzz_probe(mut zr, om, g_cyc, sp, mut scratch)
+    assert std.f64.is_finite(res)
+}

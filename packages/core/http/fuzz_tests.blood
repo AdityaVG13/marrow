@@ -1,0 +1,415 @@
+namespace http
+
+// Seeded 256-case adversarial fuzz suite (seed 0x6D6172726F77u64), targeted
+// HTTP/1.1 smuggling/framing vectors aligned with W18-agent-audit strictness,
+// and zero-allocation probes for `marrow/http`.
+
+priv const FZ_HTTP_SEED: u64 = 0x6D6172726F77u64
+priv const FZ_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn fz_make_hdr_with_byte(prefix: str, b: u8, suffix: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + suffix.len())
+    out.push_str(prefix)
+    out.push_byte(b)
+    out.push_str(suffix)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fz_span_ok(s: Span, limit: u64) -> bool {
+    let off: u64 = s.off.to_u64()
+    let len: u64 = s.len.to_u64()
+    off <= limit && len <= limit - off
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fz_http_zero_alloc_probe(
+    min_req: [u8],
+    bad_req: [u8],
+    min_resp: [u8],
+    bad_resp: [u8],
+    host_ok: [u8],
+    host_bad: [u8],
+    te_ok: [u8],
+    te_bad: [u8],
+    cl_ok: [u8],
+    cl_over: [u8],
+    hdrs: [HeaderSpan],
+) -> u64 {
+    let acc: u64 = 0u64
+    let r_ok_res: Result<ParsedReq, HttpError> = try parse_request(min_req, 0u32, 0u64)
+    let r_ok: bool = match r_ok_res {
+        .Ok(req) => req.hdrs.len() == 0u64 && req.content_len == 0u64,
+        .Err(_) => false,
+    }
+    if r_ok { acc += 1u64 }
+
+    let r_bad: bool = try {
+        let _req: ParsedReq = parse_request(bad_req, 8u32, 0u64)?
+        false
+    } catch {
+        e => e == HttpError.BadRequestLine,
+    }
+    if r_bad { acc += 2u64 }
+
+    let s_ok_res: Result<ParsedResp, HttpError> = try parse_response(min_resp, 0u32)
+    let s_ok: bool = match s_ok_res {
+        .Ok(resp) => resp.status == 204u16 && !resp.has_content_len,
+        .Err(_) => false,
+    }
+    if s_ok { acc += 4u64 }
+
+    let s_bad: bool = try {
+        let _resp: ParsedResp = parse_response(bad_resp, 8u32)?
+        false
+    } catch {
+        e => e == HttpError.BadStatusLine,
+    }
+    if s_bad { acc += 8u64 }
+
+    if is_valid_host_value(host_ok) && !is_valid_host_value(host_bad) {
+        acc += 16u64
+    }
+    if is_valid_transfer_encoding(te_ok, true) && !is_valid_transfer_encoding(te_bad, true) {
+        acc += 32u64
+    }
+    let cl1_res: Result<u64, HttpError> = try parse_content_length(cl_ok)
+    let cl1: bool = match cl1_res {
+        .Ok(v) => v == FZ_U64_MAX,
+        .Err(_) => false,
+    }
+    let cl2: bool = try {
+        let _ = parse_content_length(cl_over)?
+        false
+    } catch {
+        e => e == HttpError.BodyTooLarge,
+    }
+    if cl1 && cl2 { acc += 64u64 }
+    if find_header(min_req, hdrs, "host").is_none() && count_header(min_req, hdrs, "host") == 0u32 {
+        acc += 128u64
+    }
+    if find_header_end(min_req) == .Some(14u64) && eq_ascii_ci("Host", "hOsT") {
+        acc += 256u64
+    }
+    acc
+}
+
+test "http_fuzz_w18_smuggling_controls_and_overflow" {
+    // 1. Request-line smuggling (aligned with W18-agent-audit).
+    let bad_rls: [str; 22] = [
+        "GET /state#frag HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /a?b=1#c HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /# HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET foo HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET http://127.0.0.1:41234/state HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET * HTTP/1.1\r\nHost: a\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET ?a=1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /state\r\nHost: a\r\n\r\n",
+        " GET /state HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET  /state HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /state  HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /state HTTP/1.1 \r\nHost: a\r\n\r\n",
+        "GET\t/state HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /state\tHTTP/1.1 HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /state HTTP/0.9\r\nHost: a\r\n\r\n",
+        "GET /state HTTP/1.2\r\nHost: a\r\n\r\n",
+        "GET /state http/1.1\r\nHost: a\r\n\r\n",
+        "GET /state HTTP/1.1 extra\r\nHost: a\r\n\r\n",
+        "G(ET /state HTTP/1.1\r\nHost: a\r\n\r\n",
+    ]
+    let ri: u64 = 0u64
+    while ri < bad_rls.len() {
+        assert req_err(bad_rls[ri], 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+        ri += 1u64
+    }
+    assert req_err(fz_make_hdr_with_byte("G", 0u8, "ET / HTTP/1.1\r\nHost: a\r\n\r\n").view_of(), 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    assert req_err(fz_make_hdr_with_byte("GET /state", 0u8, " HTTP/1.1\r\nHost: a\r\n\r\n").view_of(), 16u32, 1024u64) == .Some(HttpError.BadRequestLine)
+    // Duplicate/injected request line inside headers rejected.
+    assert req_err("GET / HTTP/1.1\r\nGET /evil HTTP/1.1\r\nHost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    // format_request strips `#` from target so it round-trips safely.
+    let fmt_frag: Vec<u8> = format_request("GET", "/ok#frag", "example.com", "", [])
+    let parsed_frag: ParsedReq = parse_request(fmt_frag.view_of(), 16u32, 0u64)?
+    assert span_text(fmt_frag.view_of(), parsed_frag.path) == "/okfrag"
+
+    // 2. Status-line smuggling and bare CR/LF.
+    let bad_sls: [str; 16] = [
+        "\r\n\r\n",
+        "HTTP/1.1\r\n\r\n",
+        "HTTP/1.1 200 OK\r\r\n\r\n",
+        "HTTP/1.1 200 OK\rX: 1\r\n\r\n",
+        "HTTP/1.1 200 OK\nX: 1\r\n\r\n",
+        "HTTP/1.1\t200 OK\r\n\r\n",
+        "HTTP/1.1 200\tOK\r\n\r\n",
+        " HTTP/1.1 200 OK\r\n\r\n",
+        "HTTP/1.1  200 OK\r\n\r\n",
+        "http/1.1 200 OK\r\n\r\n",
+        "HTTP/0.9 200 OK\r\n\r\n",
+        "HTTP/1.2 200 OK\r\n\r\n",
+        "HTTP/1.1 2a0 OK\r\n\r\n",
+        "HTTP/1.1 000\r\n\r\n",
+        "HTTP/1.1 099\r\n\r\n",
+        "HTTP/1.1 200OK\r\n\r\n",
+    ]
+    let si: u64 = 0u64
+    while si < bad_sls.len() {
+        assert resp_err(bad_sls[si], 16u32) == .Some(HttpError.BadStatusLine)
+        si += 1u64
+    }
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\n\r\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\n\n\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\r", 16u32, 0u64) == .Some(HttpError.Incomplete)
+    assert resp_err("HTTP/1.1 200 OK\n\n", 16u32) == .Some(HttpError.Incomplete)
+
+    // 3. Transfer-Encoding + Content-Length conflicts and strict RFC 9112 transfer codings.
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked;q=1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked,\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate\r\nContent-Length: 4\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    let te_req_ok: ParsedReq = parse_request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 16u32, 0u64)?
+    assert te_req_ok.content_len == 0u64
+    let te_resp_ok: ParsedResp = parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate, chunked\r\n\r\n", 16u32)?
+    assert te_resp_ok.status == 200u16
+
+    // 4. u64 Content-Length exact boundary and overflow, plus malformed values.
+    let cl_max_req: ParsedReq = parse_request(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n",
+        16u32,
+        FZ_U64_MAX,
+    )?
+    assert cl_max_req.content_len == FZ_U64_MAX
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n",
+        16u32,
+        FZ_U64_MAX - 1u64,
+    ) == .Some(HttpError.BodyTooLarge)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        16u32,
+        FZ_U64_MAX,
+    ) == .Some(HttpError.BodyTooLarge)
+    assert resp_err(
+        "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        16u32,
+    ) == .Some(HttpError.BodyTooLarge)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 5\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5abc\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+
+    // 5. Host header port and IPv6 bracket validation.
+    let good_hosts: [str; 6] = [
+        "127.0.0.1:41234",
+        "localhost:65535",
+        "example.com",
+        "[::1]",
+        "[::1]:8080",
+        "[::ffff:127.0.0.1]:443",
+    ]
+    let hi: u64 = 0u64
+    while hi < good_hosts.len() {
+        assert is_valid_host_value(good_hosts[hi])
+        hi += 1u64
+    }
+    let bad_hosts: [str; 16] = [
+        "127.0.0.1:0",
+        "127.0.0.1:041234",
+        "127.0.0.1:65536",
+        "127.0.0.1:999999",
+        "127.0.0.1:abc",
+        "127.0.0.1:",
+        "127.0.0.1:80:80",
+        ":80",
+        "[]",
+        "[::1",
+        "[::1]x",
+        "[::1]:",
+        "[::1]:0",
+        "[::g]",
+        "a[0]",
+        "a]0",
+    ]
+    let bhi: u64 = 0u64
+    while bhi < bad_hosts.len() {
+        assert !is_valid_host_value(bad_hosts[bhi])
+        bhi += 1u64
+    }
+    assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:80:80\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:080\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+
+    // 6. Exhaustive byte scan (0..=255) for header-value and status-reason control bytes.
+    let code: u64 = 0u64
+    while code < 256u64 {
+        let b: u8 = code.to_u8()
+        let allowed: bool = b == 9u8 || (b >= 32u8 && b != 127u8)
+        let req_b: Vec<u8> = fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX-T: a", b, "c\r\n\r\n")
+        let resp_b: Vec<u8> = fz_make_hdr_with_byte("HTTP/1.1 200 OK\r\nX-T: a", b, "c\r\n\r\n")
+        let rsn_b: Vec<u8> = fz_make_hdr_with_byte("HTTP/1.1 200 O", b, "K\r\n\r\n")
+        if allowed {
+            assert req_err(req_b.view_of(), 16u32, 0u64).is_none()
+            assert resp_err(resp_b.view_of(), 16u32).is_none()
+            assert resp_err(rsn_b.view_of(), 16u32).is_none()
+        } else {
+            assert req_err(req_b.view_of(), 16u32, 0u64) == .Some(HttpError.BadHeader)
+            assert resp_err(resp_b.view_of(), 16u32) == .Some(HttpError.BadHeader)
+            assert resp_err(rsn_b.view_of(), 16u32) == .Some(HttpError.BadStatusLine)
+        }
+        code += 1u64
+    }
+    // VT and FF at leading/trailing edge of header value are not trimmed as OWS.
+    assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX-T: ", 0x0Bu8, "ok\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX-T: ok", 0x0Cu8, "\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX", 0x0Bu8, "T: ok\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.SmugglingWhitespace)
+
+    // 7. Zero-allocation probe.
+    let empty_hdrs: [HeaderSpan] = []
+    let probe: u64 = fz_http_zero_alloc_probe(
+        "GET / HTTP/1.0\r\n\r\n",
+        "GET /#frag HTTP/1.1\r\nHost: a\r\n\r\n",
+        "HTTP/1.1 204\r\n\r\n",
+        "HTTP/1.1 200 OK\x00\r\n\r\n",
+        "[::1]:8080",
+        "127.0.0.1:0",
+        "gzip, chunked",
+        "xchunked",
+        "18446744073709551615",
+        "18446744073709551616",
+        empty_hdrs,
+    )
+    assert probe == 511u64
+}
+
+test "http_fuzz_256_seeded" {
+    let rng: std.rand.Rng = std.rand.seeded(FZ_HTTP_SEED)
+    let hdr_pool: [u8] = "GETPOST /?#HTTP1.02Host:Content-LengthTransfer-Encodingchunkedgzip0123456789 \t\r\n,;[]\x00\x0b\x7f"
+    let base_req: [u8] = "POST /act?a=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\nbody"
+    let base_resp: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: b\r\n\r\nok"
+
+    let req_ok: u64 = 0u64
+    let req_bad: u64 = 0u64
+    let resp_ok: u64 = 0u64
+    let resp_bad: u64 = 0u64
+
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let rmode: u64 = rng.below(3u64)
+        let rbuf: Vec<u8> = if rmode == 0u64 {
+            std.rand.stream_bytes(FZ_HTTP_SEED ^ trial, rng.below(256u64))
+        } else if rmode == 1u64 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            let len: u64 = rng.below(192u64)
+            let i: u64 = 0u64
+            while i < len {
+                b.push_byte(hdr_pool[rng.below(hdr_pool.len())])
+                i += 1u64
+            }
+            b.push_str("\r\n\r\n")
+            std.bytes.Bytes.into_vec(move b)
+        } else {
+            let b: Vec<u8> = Vec.with_capacity<u8>(base_req.len())
+            let i: u64 = 0u64
+            while i < base_req.len() {
+                b.push(base_req[i])
+                i += 1u64
+            }
+            let flips: u64 = 1u64 + rng.below(6u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let idx: u64 = rng.below(b.len())
+                b[idx] = b[idx] ^ (1u8 << rng.below(8u64).to_u8())
+                f += 1u64
+            }
+            b
+        }
+        let rraw: [u8] = rbuf.view_of()
+        let rres: Result<ParsedReq, HttpError> = try parse_request(rraw, 32u32, 65_536u64)
+        match rres {
+            .Ok(pr) => {
+                let hend: u64 = pr.hdr_end.to_u64()
+                let boff: u64 = pr.body_off.to_u64()
+                assert boff == hend + 4u64
+                assert boff <= rraw.len()
+                assert pr.hdrs.len() <= 32u64
+                assert pr.content_len <= 65_536u64
+                assert fz_span_ok(pr.method, hend)
+                assert fz_span_ok(pr.path, hend)
+                assert fz_span_ok(pr.query, hend)
+                let hi: u64 = 0u64
+                while hi < pr.hdrs.len() {
+                    assert fz_span_ok(pr.hdrs[hi].name, hend)
+                    assert fz_span_ok(pr.hdrs[hi].val, hend)
+                    hi += 1u64
+                }
+                let _ = find_header(rraw, pr.hdrs.view_of(), "host")
+                let _ = count_header(rraw, pr.hdrs.view_of(), "content-length")
+                req_ok += 1u64
+            },
+            .Err(_) => { req_bad += 1u64 },
+        }
+
+        // Response fuzz.
+        let sbuf: Vec<u8> = if rmode == 0u64 {
+            std.rand.stream_bytes(FZ_HTTP_SEED ^ (trial + 512u64), rng.below(256u64))
+        } else {
+            let b: Vec<u8> = Vec.with_capacity<u8>(base_resp.len())
+            let i: u64 = 0u64
+            while i < base_resp.len() {
+                b.push(base_resp[i])
+                i += 1u64
+            }
+            let flips: u64 = 1u64 + rng.below(5u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let idx: u64 = rng.below(b.len())
+                b[idx] = b[idx] ^ (1u8 << rng.below(8u64).to_u8())
+                f += 1u64
+            }
+            b
+        }
+        let sraw: [u8] = sbuf.view_of()
+        let sres: Result<ParsedResp, HttpError> = try parse_response(sraw, 32u32)
+        match sres {
+            .Ok(ps) => {
+                assert ps.status >= 100u16 && ps.status <= 999u16
+                let boff: u64 = ps.body_off.to_u64()
+                assert boff >= 16u64 && boff <= sraw.len()
+                assert ps.hdrs.len() <= 32u64
+                assert fz_span_ok(ps.reason, boff - 4u64)
+                let hi: u64 = 0u64
+                while hi < ps.hdrs.len() {
+                    assert fz_span_ok(ps.hdrs[hi].name, boff - 4u64)
+                    assert fz_span_ok(ps.hdrs[hi].val, boff - 4u64)
+                    hi += 1u64
+                }
+                resp_ok += 1u64
+            },
+            .Err(_) => { resp_bad += 1u64 },
+        }
+
+        // URL, Base64, MIME, and JSON escape fuzz + round-trip.
+        let rbytes: Vec<u8> = std.rand.stream_bytes(FZ_HTTP_SEED ^ (trial + 1024u64), rng.below(64u64))
+        let b64: str = base64_encode(rbytes.view_of())
+        let b64_dec: Vec<u8> = base64_decode(b64)?
+        assert eq_bytes_exact(b64_dec.view_of(), rbytes.view_of())
+        let lossy: str = std.text.from_utf8_lossy(rbytes.view_of())
+        let pct: str = percent_encode(lossy)
+        assert percent_decode(pct)? == lossy
+        let _ = pct_err(lossy)
+        let _ = b64_err(lossy)
+        let _ = query_get(lossy, "a")
+        let _ = mime_for_ext(lossy)
+        let _ = json_escape(lossy)
+
+        trial += 1u64
+    }
+    assert req_ok + req_bad == 256u64
+    assert resp_ok + resp_bad == 256u64
+    assert req_bad > 200u64
+    assert resp_bad > 180u64
+}

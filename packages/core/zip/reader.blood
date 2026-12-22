@@ -4,7 +4,9 @@ namespace zip
 
 @derive(Copy, Eq)
 priv struct LocalSpan {
+    /// Inclusive byte offset where the local record begins.
     pub start: u64,
+    /// Exclusive byte offset where the local record payload ends.
     pub end: u64,
 }
 
@@ -64,6 +66,41 @@ priv fn is_ntfs_like_os(ver_made_hi: u16) -> bool {
     ver_made_hi == 0u16 || ver_made_hi == 10u16 || ver_made_hi == 11u16 || ver_made_hi == 14u16
 }
 
+priv fn has_zip64_extra(extra: [u8]) -> bool {
+    let n: u64 = extra.len()
+    let pos: u64 = 0u64
+    while n - pos >= 4u64 {
+        let id: u16 = std.bytes.load_u16_le(extra, pos)
+        let sz: u64 = std.bytes.load_u16_le(extra, pos + 2u64).to_u64()
+        if id == EXTRA_ID_ZIP64 {
+            return true
+        }
+        if sz > n - pos - 4u64 {
+            return false
+        }
+        pos += 4u64 + sz
+    }
+    false
+}
+
+priv fn range_contains_sig(raw: [u8], from: u64, to: u64, sig: u32) -> bool {
+    if to - from < 4u64 {
+        return false
+    }
+    let p: u64 = from
+    let limit: u64 = to - 4u64
+    loop {
+        if std.bytes.load_u32_le(raw, p) == sig {
+            return true
+        }
+        if p == limit {
+            break
+        }
+        p += 1u64
+    }
+    false
+}
+
 priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
     let n: u64 = raw.len()
     if n < EOCD_MIN_LEN {
@@ -72,11 +109,17 @@ priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
     let max_back: u64 = EOCD_MAX_COMMENT + EOCD_MIN_LEN
     let min_pos: u64 = if n > max_back { n - max_back } else { 0u64 }
     let p: u64 = n - EOCD_MIN_LEN
+    let found: u32 = 0u32
+    let found_pos: u64 = 0u64
     loop {
         if std.bytes.load_u32_le(raw, p) == SIG_EOCD {
             let comment_len: u64 = std.bytes.load_u16_le(raw, p + 20u64).to_u64()
             if comment_len == n - p - EOCD_MIN_LEN {
-                return p
+                found += 1u32
+                if found > 1u32 {
+                    fail .BadEocd
+                }
+                found_pos = p
             }
         }
         if p == min_pos {
@@ -84,14 +127,19 @@ priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
         }
         p -= 1u64
     }
+    if found == 1u32 {
+        return found_pos
+    }
     fail .BadEocd
 }
 
 /// Parses a ZIP archive's End-of-Central-Directory and Central Directory headers.
 ///
-/// Scans backwards up to `65557` bytes for `0x06054B50`, rejects multi-disk archives,
-/// ZIP64 sentinels (`0xFFFF` / `0xFFFFFFFF`) and ZIP64 records, and overlapping local
-/// file records (in `O(n log n)` time), checks that `entries.len() <= max_entries`,
+/// Scans the trailing `65557` bytes for a unique `0x06054B50` record whose comment
+/// reaches EOF, rejects duplicate EOCD records, gaps between the Central Directory and
+/// EOCD, multi-disk archives, ZIP64 sentinels (`0xFFFF` / `0xFFFFFFFF`), ZIP64 records
+/// and `0x0001` extra fields, and overlapping local file records (in `O(n log n)` time),
+/// checks that `entries.len() <= max_entries`,
 /// verifies that the sum of declared uncompressed sizes does not exceed `max_total_uncomp`,
 /// and records `is_dir` and `is_symlink` on every entry.
 ///
@@ -135,8 +183,16 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         fail .BadCentralDir
     }
     let cd_end: u64 = cd_off + cd_size
-    if eocd - cd_end >= 4u64 && std.bytes.load_u32_le(raw, cd_end) == SIG_ZIP64_EOCD {
-        fail .Zip64Unsupported
+    if cd_end != eocd {
+        if range_contains_sig(raw, cd_end, eocd, SIG_ZIP64_EOCD)
+            || range_contains_sig(raw, cd_end, eocd, SIG_ZIP64_LOC)
+        {
+            fail .Zip64Unsupported
+        }
+        if range_contains_sig(raw, cd_end, eocd, SIG_EOCD) {
+            fail .BadEocd
+        }
+        fail .BadCentralDir
     }
 
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(count)
@@ -183,6 +239,10 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         let rec_len: u64 = CD_HDR_LEN + name_len + extra_len + cmt_len
         if rec_len > cd_end - cur {
             fail .BadCentralDir
+        }
+        let extra_off: u64 = cur + CD_HDR_LEN + name_len
+        if extra_len > 0u64 && has_zip64_extra(raw[extra_off..extra_off + extra_len]) {
+            fail .Zip64Unsupported
         }
 
         let local_off: u64 = local_off32.to_u64()
@@ -288,8 +348,8 @@ priv fn inflate_bounded(payload: [u8], expected_len: u64) -> Vec<u8> fails { Zip
         max_blocks: MAX_DEFLATE_BLOCKS,
         size_hint: hint,
     }
-    try {
-        std.compress.deflate.inflate(payload, opts)?
+    let res: std.compress.deflate.Inflated = try {
+        std.compress.deflate.inflate_consumed(payload, opts, std.compress.deflate.WINDOW)?
     } catch {
         e => match e {
             .OutputTooLarge => fail .ZipBomb,
@@ -298,6 +358,10 @@ priv fn inflate_bounded(payload: [u8], expected_len: u64) -> Vec<u8> fails { Zip
             _ => fail .BadLocalHeader,
         },
     }
+    if res.consumed != payload.len() {
+        fail .BadLocalHeader
+    }
+    res.bytes
 }
 
 /// Validates and extracts the uncompressed bytes of `e` from `raw`.
@@ -397,6 +461,11 @@ pub fn read_entry(raw: [u8], e: ZipEntry, max_entry_bytes: u64, max_ratio: u32) 
     let l_name: [u8] = raw[loff + LOCAL_HDR_LEN..loff + LOCAL_HDR_LEN + l_name_len]
     if !bytes_eq(name, l_name) {
         fail .BadLocalHeader
+    }
+
+    let l_extra_off: u64 = loff + LOCAL_HDR_LEN + l_name_len
+    if l_extra_len > 0u64 && has_zip64_extra(raw[l_extra_off..l_extra_off + l_extra_len]) {
+        fail .Zip64Unsupported
     }
 
     let data_off: u64 = loff + LOCAL_HDR_LEN + hdr_var

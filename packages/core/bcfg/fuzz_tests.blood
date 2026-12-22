@@ -1,0 +1,441 @@
+namespace bcfg
+
+// Seeded 256-case adversarial fuzz suite (seed 0x6D6172726F77u64), targeted
+// boundary vectors, round-trip invariants, and zero-allocation probes for `marrow/bcfg`.
+
+priv const FZ_BCFG_SEED: u64 = 0x6D6172726F77u64
+
+priv fn fz_bcfg_repeat_byte(ch: u8, count: u64) -> Vec<u8> {
+    Vec.filled<u8>(count, ch)
+}
+
+priv fn fz_bcfg_repeat_str(ch: u8, count: u64) -> str {
+    let v: Vec<u8> = Vec.filled<u8>(count, ch)
+    std.text.from_utf8_lossy(v.view_of())
+}
+
+priv fn fz_bcfg_assert_roundtrip(doc: BcfgDoc) {
+    let enc_canon: str = encode(doc)
+    let enc_flat_ins: str = encode_with(doc, false, .Insertion)
+    let enc_grp_ins: str = encode_with(doc, true, .Insertion)
+    let enc_props: str = encode_properties(doc)
+    assert docs_equal(doc, must_parse_strict(enc_canon))
+    assert docs_equal(doc, must_parse_strict(enc_flat_ins))
+    assert docs_equal(doc, must_parse_strict(enc_grp_ins))
+    assert docs_equal(doc, must_parse_strict(enc_props))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fz_bcfg_zero_alloc_probe(
+    f_ok: str,
+    f_over: str,
+    f_nan: str,
+    f_ninf: str,
+    f_bad: str,
+    f_padded: str,
+    i_over: str,
+    ident_ok: [u8],
+    ident_bom: [u8],
+    line_cr: [u8],
+    line_ctrl: [u8],
+    val_quote: str,
+    val_plain: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    if parse_f64_scalar(f_ok) is .Some(v) && std.f64.is_finite(v) {
+        acc += 1u64
+    }
+    if parse_f64_scalar(f_over).is_none() {
+        acc += 2u64
+    }
+    if parse_f64_scalar(f_nan).is_none() {
+        acc += 4u64
+    }
+    if parse_f64_scalar(f_ninf).is_none() {
+        acc += 8u64
+    }
+    if parse_f64_scalar(f_bad).is_none() {
+        acc += 16u64
+    }
+    if parse_f64_scalar(f_padded) is .Some(v2) && v2 == 0.0f64 {
+        acc += 32u64
+    }
+    if parse_i64_scalar(i_over).is_none() {
+        acc += 64u64
+    }
+    if is_valid_ident(ident_ok, 0u64, ident_ok.len()) && !is_valid_ident(ident_bom, 0u64, ident_bom.len()) {
+        acc += 128u64
+    }
+    if contains_cr(line_cr, 0u64, line_cr.len()) && contains_ctrl(line_ctrl, 0u64, line_ctrl.len()) {
+        acc += 256u64
+    }
+    if !contains_nul(ident_ok, 0u64, ident_ok.len()) && needs_quoting(val_quote) && !needs_quoting(val_plain) {
+        acc += 512u64
+    }
+    acc
+}
+
+test "bcfg_fuzz_bom_limits_nul_cr_escapes_dups_and_floats" {
+    // 1. UTF-8 BOM handling: single leading BOM stripped; truncated, UTF-16, double, and mid-file rejected.
+    let single_bom: [u8] = [0xEFu8, 0xBBu8, 0xBFu8, 'k', ' ', '=', ' ', '1']
+    let sb_doc: BcfgDoc = parse_bytes_strict(single_bom)?
+    assert sb_doc.get("k") == .Some("1")
+
+    assert must_fail_bytes_strict([0xEFu8]).line == 1u64
+    assert must_fail_bytes_strict([0xEFu8, 0xBBu8]).line == 1u64
+    assert must_fail_bytes_strict([0xFEu8, 0xFFu8]).line == 1u64
+    assert must_fail_bytes_strict([0xFFu8, 0xFEu8]).line == 1u64
+
+    let dbl_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    dbl_bom.push_bytes([0xEFu8, 0xBBu8, 0xBFu8, 0xEFu8, 0xBBu8, 0xBFu8])
+    dbl_bom.push_str("k = 1\n")
+    assert must_fail_bytes_strict(dbl_bom.view_of()).line == 1u64
+    let dbl_len: BcfgDoc = parse_bytes(dbl_bom.view_of())
+    assert dbl_len.is_empty() && dbl_len.warnings.len() == 1u64
+
+    let mid_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    mid_bom.push_str("a = 1\n")
+    mid_bom.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    mid_bom.push_str("b = 2\n")
+    assert must_fail_bytes_strict(mid_bom.view_of()).line == 2u64
+
+    let sec_bom: std.bytes.Bytes = std.bytes.Bytes.new()
+    sec_bom.push_byte('[')
+    sec_bom.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    sec_bom.push_str("sec]\n")
+    assert must_fail_bytes_strict(sec_bom.view_of()).line == 1u64
+
+    // 2. Huge keys and values (4096 key limit, 1 MiB value limit).
+    let k4096: std.bytes.Bytes = std.bytes.Bytes.new()
+    let x4096: Vec<u8> = fz_bcfg_repeat_byte('k', 4096u64)
+    k4096.push_bytes(x4096.view_of())
+    k4096.push_str(" = ok")
+    let dk4096: BcfgDoc = parse_bytes_strict(k4096.view_of())?
+    assert dk4096.len() == 1u64
+
+    let k4097: std.bytes.Bytes = std.bytes.Bytes.new()
+    k4097.push_bytes(x4096.view_of())
+    k4097.push_str("k = bad")
+    assert must_fail_bytes_strict(k4097.view_of()).line == 1u64
+
+    // Flattened section.key at exact 4096 vs 4097 bytes.
+    let sk_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s2000: Vec<u8> = fz_bcfg_repeat_byte('s', 2000u64)
+    let k2095: Vec<u8> = fz_bcfg_repeat_byte('k', 2095u64)
+    sk_ok.push_byte('[')
+    sk_ok.push_bytes(s2000.view_of())
+    sk_ok.push_str("]\n")
+    sk_ok.push_bytes(k2095.view_of())
+    sk_ok.push_str(" = 1")
+    let dsk: BcfgDoc = parse_bytes_strict(sk_ok.view_of())?
+    assert dsk.len() == 1u64
+
+    let sk_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    sk_bad.push_byte('[')
+    sk_bad.push_bytes(s2000.view_of())
+    sk_bad.push_str("]\n")
+    sk_bad.push_bytes(k2095.view_of())
+    sk_bad.push_str("k = 1")
+    assert must_fail_bytes_strict(sk_bad.view_of()).line == 2u64
+
+    // 65,536-byte value round-trips cleanly.
+    let big_val_doc: BcfgDoc = BcfgDoc.new()
+    big_val_doc.set("big", fz_bcfg_repeat_str('v', 65_536u64))
+    fz_bcfg_assert_roundtrip(big_val_doc)
+
+    // Value exceeding MAX_VALUE_LEN (1,048,577 bytes) rejected for both unquoted and quoted forms.
+    let over_raw: Vec<u8> = fz_bcfg_repeat_byte('v', 1_048_577u64)
+    let v_unq: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_584u64)
+    v_unq.push_str("k = ")
+    v_unq.push_bytes(over_raw.view_of())
+    assert must_fail_bytes_strict(v_unq.view_of()).line == 1u64
+
+    let v_quo: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_048_586u64)
+    v_quo.push_str("k = \"")
+    v_quo.push_bytes(over_raw.view_of())
+    v_quo.push_byte('"')
+    assert must_fail_bytes_strict(v_quo.view_of()).line == 1u64
+
+    // 3. NUL bytes rejected everywhere (key, unquoted/quoted value, section, comment, blank line).
+    assert must_fail_bytes_strict(b"a\x00b = 1\n").line == 1u64
+    assert must_fail_bytes_strict(b"a = 1\nk = \"x\x00y\"\n").line == 2u64
+    assert must_fail_bytes_strict(b"[s\x00]\n").line == 1u64
+    assert must_fail_bytes_strict(b"a = 1\n\x00\nb = 2\n").line == 2u64
+    let nul_len: BcfgDoc = parse_bytes(b"a = 1\nb = \x00\nc = 3\n")
+    assert nul_len.len() == 2u64 && nul_len.warnings.len() == 1u64 && nul_len.warnings[0u64].line == 2u64
+
+    // 4. Bare CR rejected everywhere; CRLF and escaped \r in quotes accepted; header strips bare CR.
+    assert must_fail_bytes_strict(b"a = 1\rb = 2\n").line == 1u64
+    assert must_fail_bytes_strict(b"a = 1\r").line == 1u64
+    assert must_fail_bytes_strict(b"a = 1\r\r\n").line == 1u64
+    assert must_fail_bytes_strict(b"a \r = 1\n").line == 1u64
+    assert must_fail_bytes_strict(b"# comment\revil = 1\n").line == 1u64
+    assert must_fail_bytes_strict(b"\r").line == 1u64
+    assert must_fail_bytes_strict(b"[s]\rk = 1\n").line == 1u64
+    assert must_parse_strict("a = 1\r\nb = 2\r\n").len() == 2u64
+    assert must_parse_strict("k = \"a\\rb\"").get("k") == .Some("a\rb")
+
+    let cr_hdr_doc: BcfgDoc = BcfgDoc.new()
+    cr_hdr_doc.set_header("line1\rline2\r\nline3\r")
+    cr_hdr_doc.set("k", "v")
+    let cr_enc: str = encode(cr_hdr_doc)
+    let cr_enc_b: [u8] = cr_enc
+    assert !contains_cr(cr_enc_b, 0u64, cr_enc_b.len())
+    assert docs_equal(cr_hdr_doc, must_parse_strict(cr_enc))
+
+    // 5. Escaping and unescaped control bytes in unquoted values (round-trip parity).
+    let bad_escapes: [str; 8] = [
+        "k = \"\\a\"",
+        "k = \"\\b\"",
+        "k = \"\\f\"",
+        "k = \"\\v\"",
+        "k = \"\\0\"",
+        "k = \"\\x41\"",
+        "k = \"\\u0041\"",
+        "k = \"\\q\"",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_escapes.len() {
+        assert must_fail_strict(bad_escapes[bi]).line == 1u64
+        bi += 1u64
+    }
+    assert must_fail_bytes_strict(b"k = a\x01b").line == 1u64
+    assert must_fail_bytes_strict(b"k = a\x0bb").line == 1u64
+    assert must_fail_bytes_strict(b"k = a\x0cb").line == 1u64
+    assert must_fail_bytes_strict(b"k = a\x1fb").line == 1u64
+    assert must_fail_bytes_strict(b"k = a\x7fb").line == 1u64
+    assert must_fail_bytes_strict(b"k = \x0ba").line == 1u64
+    assert must_fail_bytes_strict(b"k = a\\b\x01").line == 1u64
+    let tab_doc: BcfgDoc = must_parse_strict("k = a\tb")
+    assert tab_doc.get("k") == .Some("a\tb")
+    fz_bcfg_assert_roundtrip(tab_doc)
+
+    // 6. Duplicate keys across separators, sections, and lenient skip on malformed override.
+    let dup_mixed: BcfgDoc = parse("k:1\nk = \"2\"\n[k]\nsub = 3\n")
+    assert dup_mixed.len() == 2u64
+    assert dup_mixed.get("k") == .Some("2")
+    assert dup_mixed.get("k.sub") == .Some("3")
+    let dup_skip: BcfgDoc = parse("k = keep\nk = \"unterminated\n")
+    assert dup_skip.get("k") == .Some("keep")
+    assert dup_skip.warnings.len() == 1u64
+
+    // 7. Float extremes (NaN, Inf, 1e400, -1e400, subnormals, max finite, huge digit strings).
+    let bad_floats: [str; 25] = [
+        "NaN",
+        "nan",
+        "-NaN",
+        "+nan",
+        "Inf",
+        "-Inf",
+        "+Inf",
+        "Infinity",
+        "-Infinity",
+        "INFINITY",
+        "1e400",
+        "-1e400",
+        "1e309",
+        "-1e309",
+        "1e99999999999999999999",
+        "99999999999999999999e500",
+        "",
+        ".",
+        "e10",
+        "1e",
+        "1e+",
+        "1e-",
+        "1.2.3",
+        "0x1.0p0",
+        "1.5abc",
+    ]
+    let fi: u64 = 0u64
+    while fi < bad_floats.len() {
+        assert parse_f64_scalar(bad_floats[fi]).is_none()
+        fi += 1u64
+    }
+    let ok_floats: [str; 8] = [
+        "0",
+        "-0",
+        "+0.0",
+        "1.7976931348623157e308",
+        "-1.7976931348623157e308",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1e-400",
+    ]
+    let gi: u64 = 0u64
+    while gi < ok_floats.len() {
+        let parsed: Option<f64> = parse_f64_scalar(ok_floats[gi])
+        assert parsed is .Some(fv) && std.f64.is_finite(fv)
+        gi += 1u64
+    }
+    let huge_digits: str = fz_bcfg_repeat_str('9', 4096u64)
+    assert parse_f64_scalar(huge_digits).is_none()
+
+    let fdoc: BcfgDoc = BcfgDoc.new()
+    fdoc.set_f64("nan", std.f64.NAN)
+    fdoc.set_f64("inf", std.f64.INFINITY)
+    fdoc.set_f64("ninf", std.f64.NEG_INFINITY)
+    fdoc.set_f64("nzero", -0.0f64)
+    fdoc.set("over", "1e400")
+    fdoc.set("nover", "-1e400")
+    fdoc.set_f64("max", 1.7976931348623157e308f64)
+    let fdoc_rt: BcfgDoc = must_parse_strict(encode(fdoc))
+    assert fdoc_rt.get_f64_clamped("nan", 0.5f64, 0.0f64, 1.0f64) == 0.5f64
+    assert fdoc_rt.get_f64_clamped("inf", 0.5f64, 0.0f64, 1.0f64) == 0.5f64
+    assert fdoc_rt.get_f64_clamped("ninf", 0.5f64, 0.0f64, 1.0f64) == 0.5f64
+    assert fdoc_rt.get_f64_clamped("over", 0.5f64, 0.0f64, 1.0f64) == 0.5f64
+    assert fdoc_rt.get_f64_clamped("nover", 0.5f64, 0.0f64, 1.0f64) == 0.5f64
+    assert fdoc_rt.get_f64_or("nzero", 1.0f64) == 0.0f64
+    assert fdoc_rt.get_f64_or("max", 0.0f64) == 1.7976931348623157e308f64
+
+    // 8. Zero-allocation probe.
+    let ident_bom: [u8; 4] = [0xEFu8, 0xBBu8, 0xBFu8, 'a']
+    let probe: u64 = fz_bcfg_zero_alloc_probe(
+        "3.25",
+        "1e400",
+        "NaN",
+        "-Infinity",
+        "not_a_float",
+        "                                  1e-400                                  ",
+        "9223372036854775808",
+        b"render.shadow.size",
+        ident_bom,
+        b"a = 1\r",
+        b"a\x01b",
+        " leading",
+        "plain_value",
+    )
+    assert probe == 1023u64
+}
+
+test "bcfg_fuzz_256_seeded_and_roundtrip" {
+    let rng: std.rand.Rng = std.rand.seeded(FZ_BCFG_SEED)
+    let token_pool: [u8] = "ab01.=:#;/[]\"\\ \t\r\n.,!?\x00\x01\x0b\x0c\x1f\x7f"
+    let strict_ok: u64 = 0u64
+    let strict_err: u64 = 0u64
+
+    // Part A: 256 raw byte streams (strict vs lenient parity + strict-ok round-trip).
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let mode: u64 = rng.below(3u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        if rng.below(4u64) == 0u64 {
+            buf.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+        }
+        let len: u64 = rng.below(256u64)
+        if mode == 0u64 {
+            let raw_rand: Vec<u8> = std.rand.stream_bytes(FZ_BCFG_SEED ^ trial, len)
+            buf.push_bytes(raw_rand.view_of())
+        } else if mode == 1u64 {
+            let i: u64 = 0u64
+            while i < len {
+                buf.push_byte(token_pool[rng.below(token_pool.len())])
+                i += 1u64
+            }
+        } else {
+            // Mostly valid structured lines mixed with occasional adversarial bytes.
+            let lines: u64 = 1u64 + rng.below(8u64)
+            let li: u64 = 0u64
+            while li < lines {
+                let kind: u64 = rng.below(5u64)
+                if kind == 0u64 {
+                    buf.push_str("[sec")
+                    buf.push_byte('a' + rng.below(4u64).to_u8())
+                    buf.push_str("]\n")
+                } else if kind == 1u64 {
+                    buf.push_str("k")
+                    buf.push_byte('0' + rng.below(6u64).to_u8())
+                    buf.push_str(" = ")
+                    let vl: u64 = rng.below(16u64)
+                    let vi: u64 = 0u64
+                    while vi < vl {
+                        buf.push_byte(token_pool[rng.below(20u64)])
+                        vi += 1u64
+                    }
+                    buf.push_byte('\n')
+                } else if kind == 2u64 {
+                    buf.push_str("q = \"")
+                    buf.push_str(if rng.below(2u64) == 0u64 { "ok\\n\\\\\\\"" } else { "raw\x01" })
+                    buf.push_str("\"\r\n")
+                } else if kind == 3u64 {
+                    buf.push_str("# comment\n")
+                } else {
+                    buf.push_byte(token_pool[rng.below(token_pool.len())])
+                }
+                li += 1u64
+            }
+        }
+
+        let raw: [u8] = buf.view_of()
+        let len_doc: BcfgDoc = parse_bytes(raw)
+        let sres: Result<BcfgDoc, BcfgError> = try parse_bytes_strict(raw)
+        match sres {
+            .Ok(sd) => {
+                strict_ok += 1u64
+                assert len_doc.warnings.len() == 0u64
+                assert docs_equal(sd, len_doc)
+                fz_bcfg_assert_roundtrip(sd)
+            },
+            .Err(err) => {
+                strict_err += 1u64
+                assert err.line >= 1u64
+                assert err.msg.len() > 0u64
+                assert len_doc.warnings.len() >= 1u64
+                assert len_doc.warnings[0u64].line == err.line
+            },
+        }
+        trial += 1u64
+    }
+    assert strict_ok + strict_err == 256u64
+    assert strict_err > 128u64
+
+    // Part B: 256 seeded valid documents with duplicates, escapes, and CR headers round-trip.
+    let trng: TestRng = rng_new(FZ_BCFG_SEED)
+    let r_case: u64 = 0u64
+    while r_case < 256u64 {
+        let doc: BcfgDoc = BcfgDoc.new()
+        let hmode: u64 = rng_below(mut trng, 3u64)
+        if hmode == 1u64 {
+            doc.set_header("hdr line 1\rhdr line 2\r\nhdr line 3")
+        } else if hmode == 2u64 {
+            doc.set_header("# prefixed\n\nplain")
+        }
+        let count: u64 = rng_below(mut trng, 16u64)
+        let k: u64 = 0u64
+        while k < count {
+            let key: str = if rng_below(mut trng, 4u64) == 0u64 {
+                "dup.key"
+            } else {
+                gen_valid_key(mut trng)
+            }
+            let val: str = gen_arbitrary_value(mut trng)
+            doc.set(key, val)
+            k += 1u64
+        }
+        fz_bcfg_assert_roundtrip(doc)
+        r_case += 1u64
+    }
+    assert r_case == 256u64
+
+    // Part C: 256 seeded scalar parser fuzz cases.
+    let sp_pool: [u8] = "0123456789+-eE.#xXabcdefABCDEFnNiIfFtTrRuUlLyYoOsS \t\r\n"
+    let si: u64 = 0u64
+    while si < 256u64 {
+        let slen: u64 = rng.below(64u64)
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+        let j: u64 = 0u64
+        while j < slen {
+            sb.push_byte(sp_pool[rng.below(sp_pool.len())])
+            j += 1u64
+        }
+        let s: str = std.text.from_utf8_lossy(sb.view_of())
+        let _ = parse_bool_scalar(s)
+        let _ = parse_i64_scalar(s)
+        let _ = parse_hex_u32_scalar(s)
+        if parse_f64_scalar(s) is .Some(fv) {
+            assert std.f64.is_finite(fv)
+        }
+        si += 1u64
+    }
+    assert si == 256u64
+}

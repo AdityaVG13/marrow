@@ -959,3 +959,399 @@ test "read_mchk_header_rejects_corrupt_bounds_and_accepts_max" {
         bi += 1u64
     }
 }
+
+@derive(Copy)
+priv struct WgFuzzRng {
+    /// Internal PRNG state.
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn wgf_next(mut r: WgFuzzRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    let a: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let b: u64 = (a ^ (a >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    b ^ (b >> 31u64)
+}
+
+priv fn wgf_pick_i32(mut r: WgFuzzRng) -> i32 {
+    let tag: u64 = wgf_next(mut r) & 7u64
+    if tag == 0u64 { -2147483648i32 }
+    else if tag == 1u64 { 2147483647i32 }
+    else if tag == 2u64 { -2147483647i32 }
+    else if tag == 3u64 { 2147483646i32 }
+    else if tag == 4u64 { 0i32 }
+    else if tag == 5u64 { -1i32 }
+    else if tag == 6u64 { 1i32 }
+    else { (wgf_next(mut r) & 0xFFFF_FFFFu64).to_u32().to_i32() }
+}
+
+priv fn wgf_pick_i16(mut r: WgFuzzRng) -> i16 {
+    let tag: u64 = wgf_next(mut r) & 7u64
+    if tag == 0u64 { -32768i16 }
+    else if tag == 1u64 { 32767i16 }
+    else if tag == 2u64 { -64i16 }
+    else if tag == 3u64 { 0i16 }
+    else if tag == 4u64 { 32760i16 }
+    else { (wgf_next(mut r) & 0xFFFFu64).to_u16().to_i16() }
+}
+
+priv fn wgf_pick_anchor(mut r: WgFuzzRng) -> YAnchor {
+    let tag: u64 = wgf_next(mut r) % 3u64
+    if tag == 0u64 {
+        .Absolute(wgf_pick_i16(mut r))
+    } else if tag == 1u64 {
+        let dy: u16 = if (wgf_next(mut r) & 3u64) == 0u64 { 65535u16 } else { (wgf_next(mut r) & 0xFFFFu64).to_u16() }
+        .AboveBottom(dy)
+    } else {
+        let dy: u16 = if (wgf_next(mut r) & 3u64) == 0u64 { 65535u16 } else { (wgf_next(mut r) & 0xFFFFu64).to_u16() }
+        .BelowTop(dy)
+    }
+}
+
+priv fn wgf_section_cap(height: u32, sec: u64) -> u64 {
+    let h: u64 = height.to_u64()
+    let base: u64 = sec * SECTION_HEIGHT
+    if base >= h {
+        0u64
+    } else if h - base >= SECTION_HEIGHT {
+        SECTION_VOXELS
+    } else {
+        (h - base) * CHUNK_COLUMNS
+    }
+}
+
+test "fuzz_256_mchk_headers_and_y_bounds" {
+    let rng: WgFuzzRng = WgFuzzRng { state: 0x6D6172726F77u64 }
+    let imin: i32 = -2147483648i32
+    let imax: i32 = 2147483647i32
+
+    // Targeted invalid Y bounds and per-section active voxel caps.
+    let base_w: ChunkWork = ChunkWork.new(0i16, 17u16)
+    base_w.reset(imax, imin, 0x6D6172726F77u64)
+    let hdr_buf: [u8; 256] = [0u8; 256]
+    assert base_w.write_mchk_header(wire.MC_26_1_2, 0u32, mut hdr_buf)
+    wire.put_i32_le(mut hdr_buf, MCHK_OFF_MIN_Y, imax)
+    wire.put_u32_le(mut hdr_buf, MCHK_OFF_HEIGHT, 1u32)
+    assert read_mchk_header(hdr_buf).is_none()
+    wire.put_i32_le(mut hdr_buf, MCHK_OFF_MIN_Y, imax - 383i32)
+    wire.put_u32_le(mut hdr_buf, MCHK_OFF_HEIGHT, 384u32)
+    assert read_mchk_header(hdr_buf).is_none()
+    wire.put_i32_le(mut hdr_buf, MCHK_OFF_MIN_Y, imax - 384i32)
+    assert read_mchk_header(hdr_buf).is_some()
+
+    // Partial top section and out-of-range section counts rejected.
+    wire.put_i32_le(mut hdr_buf, MCHK_OFF_MIN_Y, 0i32)
+    wire.put_u32_le(mut hdr_buf, MCHK_OFF_HEIGHT, 17u32)
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY + 2u64, 257u16)
+    assert read_mchk_header(hdr_buf).is_none()
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY + 2u64, 256u16)
+    assert read_mchk_header(hdr_buf).is_some()
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY + 4u64, 1u16)
+    assert read_mchk_header(hdr_buf).is_none()
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY + 4u64, 0u16)
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY + 2u64, 0u16)
+    wire.put_u32_le(mut hdr_buf, MCHK_OFF_HEIGHT, 0u32)
+    assert read_mchk_header(hdr_buf).is_some()
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY, 1u16)
+    assert read_mchk_header(hdr_buf).is_none()
+    wire.put_u16_le(mut hdr_buf, MCHK_OFF_SECTION_NON_EMPTY, 0u16)
+
+    // Truncated prefix lengths 0..=255 all rejected.
+    let trunc_len: u64 = 0u64
+    while trunc_len < MCHK_HEADER_BYTES {
+        assert read_mchk_header(hdr_buf[0u64..trunc_len]).is_none()
+        trunc_len += 1u64
+    }
+
+    // 256 seeded mutation/corruption cases + Y anchor and dimension_bounds fuzz.
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let mode: u64 = wgf_next(mut rng) % 4u64
+        let raw: [u8; 300] = [0u8; 300]
+        let len: u64 = if mode == 0u64 {
+            wgf_next(mut rng) % 256u64
+        } else if mode == 1u64 {
+            256u64
+        } else {
+            256u64 + (wgf_next(mut rng) % 45u64)
+        }
+        if mode == 3u64 {
+            let bi: u64 = 0u64
+            while bi < len {
+                raw[bi] = (wgf_next(mut rng) & 0xFFu64).to_u8()
+                bi += 1u64
+            }
+        } else {
+            let h_choice: u32 = if (case_i & 3u64) == 0u64 { 384u32 } else { (wgf_next(mut rng) % 400u64).to_u32() }
+            let bi: u64 = 0u64
+            while bi < 256u64 {
+                raw[bi] = 0u8
+                bi += 1u64
+            }
+            wire.put_u32_le(mut raw, MCHK_OFF_MAGIC, MCHK_MAGIC)
+            wire.put_u32_le(mut raw, MCHK_OFF_ABI_VER, MCHK_ABI_VERSION)
+            wire.put_i32_le(mut raw, MCHK_OFF_CHUNK_X, wgf_pick_i32(mut rng))
+            wire.put_i32_le(mut raw, MCHK_OFF_CHUNK_Z, wgf_pick_i32(mut rng))
+            wire.put_i32_le(mut raw, MCHK_OFF_MIN_Y, wgf_pick_i32(mut rng))
+            wire.put_u32_le(mut raw, MCHK_OFF_HEIGHT, h_choice)
+            let flips: u64 = wgf_next(mut rng) % 8u64
+            let fi: u64 = 0u64
+            while fi < flips {
+                let pos: u64 = wgf_next(mut rng) % 256u64
+                raw[pos] = (wgf_next(mut rng) & 0xFFu64).to_u8()
+                fi += 1u64
+            }
+        }
+        let r1: Option<MchkHeader> = read_mchk_header(raw[0u64..len])
+        let r2: Option<MchkHeader> = read_mchk_header(raw[0u64..len])
+        assert r1 == r2
+        if len < MCHK_HEADER_BYTES {
+            assert r1.is_none()
+        }
+        if r1 is .Some(h) {
+            assert h.magic == MCHK_MAGIC && h.abi_ver == MCHK_ABI_VERSION
+            assert h.height.to_u64() <= MAX_SECTIONS * SECTION_HEIGHT
+            assert h.min_y.to_i64() + h.height.to_i64() <= 2147483647i64
+            assert h.overflow_count.to_u64() <= MAX_OVERFLOW_VOXELS
+            assert h.be_count.to_u64() <= MAX_BLOCK_ENTITY_STAMPS
+            assert h.spawn_count.to_u64() <= MAX_SPAWN_STAMPS
+            let s: u64 = 0u64
+            while s < MAX_SECTIONS {
+                assert h.section_non_empty[s].to_u64() <= wgf_section_cap(h.height, s)
+                s += 1u64
+            }
+        }
+
+        // Y anchor and dimension_bounds invariants.
+        let my: i16 = wgf_pick_i16(mut rng)
+        let ht: u16 = if (case_i & 7u64) == 0u64 { 0u16 } else if (case_i & 7u64) == 1u64 { 65535u16 } else { (wgf_next(mut rng) & 0xFFFFu64).to_u16() }
+        let ry: i32 = resolve_y_anchor(wgf_pick_anchor(mut rng), my, ht)
+        if ht == 0u16 {
+            assert ry == my.to_i32()
+        } else {
+            assert ry >= my.to_i32() && ry <= my.to_i32() + ht.to_i32() - 1i32
+        }
+        let dim: content.DimensionDef = content.DimensionDef {
+            id_hash: wgf_next(mut rng),
+            name_off: 0u32,
+            name_len: 0u32,
+            min_y: wgf_pick_i32(mut rng),
+            height: if (case_i & 3u64) == 0u64 { 0xFFFF_FFFFu32 } else { (wgf_next(mut rng) & 0x1FFFFu64).to_u32() },
+            coord_scale: 1.0f64,
+            fixed_time: -1i64,
+            flags: 0u32,
+        }
+        let _db: (i16, u16) = dimension_bounds(dim)
+        case_i += 1u64
+    }
+}
+
+test "fuzz_256_worldgen_coords_zero_tables_and_stamps" {
+    let base_seed: u64 = 0x6D6172726F77u64
+    let rng: WgFuzzRng = WgFuzzRng { state: base_seed }
+    let imin: i32 = -2147483648i32
+    let imax: i32 = 2147483647i32
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+    let empty_amps: [f64; 0] = []
+    let empty_solid: [u8; 0] = []
+
+    // Oversized 65535^3 Schematic with empty blocks stamps in bounded time (clamped ranges).
+    let giant: schematic.Schematic = schematic.Schematic {
+        width: 65535u16,
+        height: 65535u16,
+        length: 65535u16,
+        offset_x: 0i32,
+        offset_y: 0i32,
+        offset_z: 0i32,
+        palette: Vec.new<str>(),
+        blocks: Vec.new<u16>(),
+        data_version: 0i32,
+    }
+    let gw: ChunkWork = ChunkWork.new(0i16, 4u16)
+    let pmap: [u32; 1] = [STATE_STONE]
+    assert stamp_schematic(mut gw, giant, pmap, imax, imax, imax, false, STATE_AIR) == 0u64
+    assert stamp_schematic(mut gw, giant, pmap, imin, imin, imin, false, STATE_AIR) == 0u64
+    let placed_giant: u64 = stamp_schematic(mut gw, giant, pmap, 0i32, 0i32, 0i32, true, STATE_AIR)
+    assert placed_giant > 0u64
+
+    // Zero-weight ore/tree/biome/surface/structure base config.
+    let zcfg: GenConfig = preset_overworld_demo(base_seed)
+    zcfg.ores.clear()
+    zcfg.ores.push(OreRule {
+        block_state: STATE_COAL_ORE,
+        replace_state: STATE_STONE,
+        min_y: .BelowTop(0u16),
+        max_y: .AboveBottom(0u16),
+        count_per_chunk: 0u8,
+        vein_size: 8u8,
+        triangle_peak: true,
+        biome_filter: -1i32,
+        salt: 1u64,
+    })
+    zcfg.ores.push(OreRule {
+        block_state: STATE_IRON_ORE,
+        replace_state: STATE_STONE,
+        min_y: .Absolute(32767i16),
+        max_y: .Absolute(-32768i16),
+        count_per_chunk: 4u8,
+        vein_size: 0u8,
+        triangle_peak: false,
+        biome_filter: imax,
+        salt: 2u64,
+    })
+    zcfg.trees.clear()
+    zcfg.trees.push(TreeRule {
+        log_state: STATE_OAK_LOG,
+        leaf_state: STATE_OAK_LEAVES,
+        min_h: 0u8,
+        max_h: 0u8,
+        count_per_chunk: 0u8,
+        biome_filter: -1i32,
+        salt: 3u64,
+    })
+    zcfg.biomes = noise.BiomeIndex.new(BIOME_SKY_ISLES)
+    zcfg.surface = noise.SurfaceRuleSet.new()
+    zcfg.cave_noise = noise.NormalNoise.from_seed(base_seed, 0i32, empty_amps)
+    zcfg.cave_thresh = nan
+    zcfg.structures.push(StructurePlacement {
+        schem: schematic.Schematic {
+            width: 0u16,
+            height: 0u16,
+            length: 0u16,
+            offset_x: 0i32,
+            offset_y: 0i32,
+            offset_z: 0i32,
+            palette: Vec.new<str>(),
+            blocks: Vec.new<u16>(),
+            data_version: 0i32,
+        },
+        palette_map: Vec.new<u32>(),
+        spacing_chunks: imin,
+        separation_chunks: imax,
+        biome_filter: -1i32,
+        y_offset: 0i16,
+        anchor_surface: true,
+        skip_air: true,
+        salt: 4u64,
+    })
+
+    // Reusable workspaces across compact/degenerate heights.
+    let w_a: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let w_b: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let w_zero: ChunkWork = ChunkWork.new(32767i16, 0u16)
+    let w_one: ChunkWork = ChunkWork.new(-32768i16, 1u16)
+    let w_high: ChunkWork = ChunkWork.new(32760i16, 17u16)
+    let pspec: portal.PortalSpec = portal.PortalSpec.default(1u16, imin, imax)
+
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let cx: i32 = wgf_pick_i32(mut rng)
+        let cz: i32 = wgf_pick_i32(mut rng)
+        let sd: u64 = if case_i == 0u64 { 0u64 } else if case_i == 1u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { wgf_next(mut rng) }
+        zcfg.cave_thresh = if (case_i % 3u64) == 0u64 { nan } else if (case_i % 3u64) == 1u64 { pinf } else { ninf }
+
+        w_a.reset(cx, cz, sd)
+        w_b.reset(cx, cz, sd)
+        if (case_i & 1u64) == 0u64 {
+            generate_chunk_full(mut w_a, zcfg)
+            generate_chunk_full(mut w_b, zcfg)
+        } else {
+            generate_chunk_with_table(mut w_a, zcfg, empty_solid)
+            generate_chunk_with_table(mut w_b, zcfg, empty_solid)
+        }
+        assert digests_eq(w_a.blake3_digest(), w_b.blake3_digest())
+        assert w_a.biome_at_block(0i32, 0i32, 0i32) == BIOME_SKY_ISLES
+        assert w_a.hm_world_surface[0u64] >= w_a.min_y
+
+        // Extreme min_y / zero / unit / non-multiple-of-16 heights.
+        if (case_i & 3u64) == 0u64 {
+            w_zero.reset(cx, cz, sd)
+            generate_chunk_full(mut w_zero, zcfg)
+            assert w_zero.hm_world_surface[0u64] == 32767i16
+            let _m0: portal.PortalMatch = match_portal_in_chunk(w_zero, wgf_pick_i32(mut rng), wgf_pick_i32(mut rng), wgf_pick_i32(mut rng), STATE_AIR, STATE_AIR, pspec, .X)
+            assert !_m0.valid
+        } else if (case_i & 3u64) == 1u64 {
+            w_one.reset(cx, cz, sd)
+            generate_chunk_full(mut w_one, zcfg)
+            assert w_one.hm_world_surface[0u64] >= -32768i16
+        } else if (case_i & 3u64) == 2u64 {
+            w_high.reset(cx, cz, sd)
+            generate_chunk_full(mut w_high, zcfg)
+            assert w_high.hm_world_surface[0u64] <= 32767i16
+            let _mh: portal.PortalMatch = match_portal_in_chunk(w_high, 0i32, 32776i32, 0i32, STATE_STONE, STATE_STONE, pspec, .Z)
+            assert !_mh.valid
+        }
+
+        // BiomePatch DAG cycle rejection, duplicate IDs, self-edges, empty patches.
+        if (case_i & 7u64) == 0u64 {
+            let empty_p: [BiomePatch; 0] = []
+            let empty_e: [(u32, u32); 0] = []
+            assert order_biome_patches(empty_p).len() == 0u64
+            assert order_biome_patches_dag(empty_p, empty_e) is .Some(eo) && eo.len() == 0u64
+            let ps: Vec<BiomePatch> = Vec.new<BiomePatch>()
+            ps.push(BiomePatch { id: 1u32, priority: 0i16, biome_id: -1i32, add_ores: Vec.new<OreRule>(), add_trees: Vec.new<TreeRule>() })
+            ps.push(BiomePatch { id: 2u32, priority: 0i16, biome_id: -1i32, add_ores: Vec.new<OreRule>(), add_trees: Vec.new<TreeRule>() })
+            let cyc: [(u32, u32); 3] = [(1u32, 2u32), (2u32, 1u32), (1u32, 1u32)]
+            let before_ores: u64 = zcfg.ores.len()
+            assert !apply_biome_patches_dag(mut zcfg, ps.view_of(), cyc)
+            assert zcfg.ores.len() == before_ores
+        }
+        case_i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_wg_full_probe(
+    mut work: ChunkWork,
+    cfg: GenConfig,
+    schem: schematic.Schematic,
+    pmap: [u32],
+    solid: [u8],
+    spec: portal.PortalSpec,
+    mut hdr: [u8],
+) -> bool {
+    work.reset(-2147483648i32, 2147483647i32, 0x6D6172726F77u64)
+    stage_noise(mut work, cfg)
+    stage_surface(mut work, cfg)
+    stage_carve(mut work, cfg)
+    stage_decorate(mut work, cfg)
+    let _p: u64 = stamp_schematic(mut work, schem, pmap, 2147483647i32, 0i32, -2147483648i32, true, STATE_AIR)
+    work.recompute_heightmaps(solid)
+    let _m: portal.PortalMatch = match_portal_in_chunk(work, 8i32, 4i32, 8i32, STATE_STONE, STATE_AIR, spec, .X)
+    let _y: i32 = resolve_y_anchor(.BelowTop(65535u16), work.min_y, work.height)
+    let wrote: bool = work.write_mchk_header(wire.MC_26_1_2, 0u32, mut hdr)
+    let ok_hdr: bool = read_mchk_header(hdr).is_some()
+    wire.put_i32_le(mut hdr, MCHK_OFF_MIN_Y, 2147483647i32)
+    wire.put_u32_le(mut hdr, MCHK_OFF_HEIGHT, 16u32)
+    let bad_hdr: bool = read_mchk_header(hdr).is_none()
+    let _dig: [u8; 32] = work.blake3_digest()
+    wrote && ok_hdr && bad_hdr
+}
+
+test "fuzz_worldgen_zero_alloc_budget_probes" {
+    let cfg: GenConfig = preset_overworld_demo(0x6D6172726F77u64)
+    cfg.min_y = 0i16
+    cfg.height = 16u16
+    cfg.sea_level = 8i16
+    let work: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let giant: schematic.Schematic = schematic.Schematic {
+        width: 65535u16,
+        height: 65535u16,
+        length: 65535u16,
+        offset_x: 0i32,
+        offset_y: 0i32,
+        offset_z: 0i32,
+        palette: Vec.new<str>(),
+        blocks: Vec.new<u16>(),
+        data_version: 0i32,
+    }
+    let pmap: [u32; 1] = [STATE_STONE]
+    let solid: [u8; 16] = default_preset_solid_table()
+    let spec: portal.PortalSpec = portal.PortalSpec.default(1u16, 0i32, -1i32)
+    let hdr: [u8; 256] = [0u8; 256]
+    assert zero_alloc_wg_full_probe(mut work, cfg, giant, pmap, solid, spec, mut hdr)
+}

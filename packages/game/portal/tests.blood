@@ -835,3 +835,390 @@ test "zero_alloc_budget_portal_edges" {
         zero_alloc_portal_edge_probe(frame.view_of(), spec, cache, rec, mut rider)
     assert ok_m && sx < 2147483647.0f64 && ok_hit && ok_in && ok_trig
 }
+
+priv fn pfuzz_pick_i32(mut r: Rng) -> i32 {
+    let tag: u64 = rng_next(mut r) & 7u64
+    if tag == 0u64 { -2147483648i32 }
+    else if tag == 1u64 { 2147483647i32 }
+    else if tag == 2u64 { 0i32 }
+    else if tag == 3u64 { -1i32 }
+    else if tag == 4u64 { 1i32 }
+    else { (rng_next(mut r) & 0xFFFF_FFFFu64).to_u32().to_i32() }
+}
+
+priv fn pfuzz_pick_u32(mut r: Rng) -> u32 {
+    let tag: u64 = rng_next(mut r) & 7u64
+    if tag == 0u64 { 0u32 }
+    else if tag == 1u64 { 1u32 }
+    else if tag == 2u64 { 2u32 }
+    else if tag == 3u64 { 3u32 }
+    else if tag == 4u64 { 0xFFFF_FFFFu32 }
+    else if tag == 5u64 { 0xFFFF_FFFEu32 }
+    else if tag == 6u64 { 0x0001_0000u32 }
+    else { (rng_next(mut r) % 32u64).to_u32() }
+}
+
+priv fn pfuzz_pick_f64(mut r: Rng) -> f64 {
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+    let tag: u64 = rng_next(mut r) & 15u64
+    if tag == 0u64 { 0.0f64 }
+    else if tag == 1u64 { -0.0f64 }
+    else if tag == 2u64 { nan }
+    else if tag == 3u64 { pinf }
+    else if tag == 4u64 { ninf }
+    else if tag == 5u64 { -1.0f64 }
+    else if tag == 6u64 { 1.0f64 }
+    else if tag == 7u64 { std.f64.from_bits(1u64) }
+    else if tag == 8u64 { 1.0e-200f64 }
+    else if tag == 9u64 { 1.0e200f64 }
+    else if tag == 10u64 { -1.0e200f64 }
+    else if tag == 11u64 { 1.7976931348623157e308f64 }
+    else if tag == 12u64 { 2147483647.0f64 }
+    else if tag == 13u64 { -2147483648.0f64 }
+    else if tag == 14u64 { DEFAULT_BORDER_HALF }
+    else { ((rng_next(mut r) % 100000u64).to_f64() - 50000.0f64) * 0.125f64 }
+}
+
+priv fn pfuzz_oracle_find(
+    recs: [PortalRecord],
+    spec_id: u16,
+    dim: i32,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    radius: i32,
+) -> Option<u32> {
+    if recs.len() == 0u64
+        || radius < 0i32
+        || !std.f64.is_finite(tx)
+        || !std.f64.is_finite(ty)
+        || !std.f64.is_finite(tz)
+    {
+        return .None
+    }
+    let rf: f64 = radius.to_f64()
+    let has_best: bool = false
+    let best: PortalRecord = recs[0u64]
+    let best_d2: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < recs.len() {
+        let c: PortalRecord = recs[i]
+        if c.dim == dim && c.spec_id == spec_id {
+            let (better, d2): (bool, f64) = is_better_candidate(c, tx, ty, tz, rf, has_best, best, best_d2)
+            if better {
+                has_best = true
+                best = c
+                best_d2 = d2
+            }
+        }
+        i += 1u64
+    }
+    if has_best { .Some(best.id) } else { .None }
+}
+
+test "fuzz_256_portal_frame_and_safe_pad_bounds" {
+    let rng: Rng = Rng { state: 0x6D6172726F77u64 }
+    assert slice_index(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32) == 0xFFFF_FFFF_0000_0000u64
+
+    let all_air: Vec<u8> = Vec.filled<u8>(900u64, CELL_AIR)
+    let all_frame: Vec<u8> = Vec.filled<u8>(900u64, CELL_FRAME)
+    let empty: [u8; 0] = []
+
+    // Huge bounds against empty/small slices reject instantly without looping.
+    let huge_spec: PortalSpec = PortalSpec {
+        id: 1u16
+        min_w: 1u8
+        max_w: 255u8
+        min_h: 1u8
+        max_h: 255u8
+        require_corners: false
+        src_dim: -2147483648i32
+        dst_dim: 2147483647i32
+        src_scale: 0.0f64 / 0.0f64
+        dst_scale: 1.0f64 / 0.0f64
+        search_radius: 2147483647i32
+        charge_ticks: 0u16
+        cooldown_ticks: 65535u16
+    }
+    assert !match_frame_slice(empty, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, 0u32, huge_spec, .X).valid
+    assert !match_frame_slice(all_air.view_of(), 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 15u32, 15u32, huge_spec, .X).valid
+    assert !match_frame_slice(all_air.view_of(), 30u32, 30u32, 15u32, 15u32, huge_spec, .X).valid
+    assert !match_frame_slice(all_frame.view_of(), 30u32, 30u32, 15u32, 15u32, huge_spec, .Z).valid
+    assert find_safe_pad(empty, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, 0xFFFF_FFFFu32).is_none()
+    assert find_safe_pad(all_air.view_of(), 0xFFFF_FFFFu32, 3u32, 1u32, 0u32, 1u32, 0u32, 0u32, 0xFFFF_FFFFu32).is_none()
+
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let mode: u64 = rng_next(mut rng) % 3u64
+        let gw: u32 = if mode == 0u64 { pfuzz_pick_u32(mut rng) } else { (1u64 + (rng_next(mut rng) % 28u64)).to_u32() }
+        let gh: u32 = if mode == 0u64 { pfuzz_pick_u32(mut rng) } else { (1u64 + (rng_next(mut rng) % 28u64)).to_u32() }
+        let grid_len: u64 = if mode == 0u64 {
+            rng_next(mut rng) % 64u64
+        } else if mode == 1u64 {
+            gw.to_u64() * gh.to_u64()
+        } else {
+            let full: u64 = gw.to_u64() * gh.to_u64()
+            if full > 0u64 { rng_next(mut rng) % full } else { 0u64 }
+        }
+        let grid: Vec<u8> = Vec.with_capacity<u8>(grid_len)
+        let gi: u64 = 0u64
+        while gi < grid_len {
+            let b: u64 = rng_next(mut rng) % 4u64
+            grid.push(if b == 0u64 { CELL_AIR } else if b == 1u64 { CELL_FRAME } else if b == 2u64 { CELL_OTHER } else { 0xFFu8 })
+            gi += 1u64
+        }
+        // On every 4th case, plant a valid random frame to confirm invariant holds on hits too.
+        if mode == 1u64 && gw >= 5u32 && gh >= 5u32 && (case_i & 3u64) == 0u64 {
+            let max_iw: u64 = if gw.to_u64() - 2u64 > 21u64 { 21u64 } else { gw.to_u64() - 2u64 }
+            let max_ih: u64 = if gh.to_u64() - 2u64 > 21u64 { 21u64 } else { gh.to_u64() - 2u64 }
+            let iw: u32 = (1u64 + (rng_next(mut rng) % max_iw)).to_u32()
+            let ih: u32 = (1u64 + (rng_next(mut rng) % max_ih)).to_u32()
+            let ox: u32 = (1u64 + (rng_next(mut rng) % (gw.to_u64() - iw.to_u64() - 1u64))).to_u32()
+            let oy: u32 = (1u64 + (rng_next(mut rng) % (gh.to_u64() - ih.to_u64() - 1u64))).to_u32()
+            let py: u32 = oy - 1u32
+            while py <= oy + ih {
+                let px: u32 = ox - 1u32
+                while px <= ox + iw {
+                    let is_edge: bool = px == ox - 1u32 || px == ox + iw || py == oy - 1u32 || py == oy + ih
+                    grid[slice_index(px, py, gw)] = if is_edge { CELL_FRAME } else { CELL_AIR }
+                    px += 1u32
+                }
+                py += 1u32
+            }
+        }
+        let spec: PortalSpec = PortalSpec {
+            id: (rng_next(mut rng) & 0xFFFFu64).to_u16()
+            min_w: (rng_next(mut rng) & 0xFFu64).to_u8()
+            max_w: (rng_next(mut rng) & 0xFFu64).to_u8()
+            min_h: (rng_next(mut rng) & 0xFFu64).to_u8()
+            max_h: (rng_next(mut rng) & 0xFFu64).to_u8()
+            require_corners: (rng_next(mut rng) & 1u64) != 0u64
+            src_dim: pfuzz_pick_i32(mut rng)
+            dst_dim: pfuzz_pick_i32(mut rng)
+            src_scale: pfuzz_pick_f64(mut rng)
+            dst_scale: pfuzz_pick_f64(mut rng)
+            search_radius: pfuzz_pick_i32(mut rng)
+            charge_ticks: (rng_next(mut rng) & 0xFFFFu64).to_u16()
+            cooldown_ticks: (rng_next(mut rng) & 0xFFFFu64).to_u16()
+        }
+        let su: u32 = if mode == 0u64 { pfuzz_pick_u32(mut rng) } else { (rng_next(mut rng) % gw.to_u64()).to_u32() }
+        let sy: u32 = if mode == 0u64 { pfuzz_pick_u32(mut rng) } else { (rng_next(mut rng) % gh.to_u64()).to_u32() }
+        let axis: Axis = if (case_i & 1u64) == 0u64 { .X } else { .Z }
+        let m: PortalMatch = match_frame_slice(grid.view_of(), gw, gh, su, sy, spec, axis)
+        assert m.axis == axis
+        if m.valid {
+            let eff_mw: u8 = if spec.max_w > MAX_PORTAL_DIM { MAX_PORTAL_DIM } else { spec.max_w }
+            let eff_mh: u8 = if spec.max_h > MAX_PORTAL_DIM { MAX_PORTAL_DIM } else { spec.max_h }
+            assert m.width >= spec.min_w && m.width <= eff_mw
+            assert m.height >= spec.min_h && m.height <= eff_mh
+            let mu: u32 = m.min_u.to_u32()
+            let my: u32 = m.min_y.to_u32()
+            assert su >= mu && su < mu + m.width.to_u32()
+            assert sy >= my && sy < my + m.height.to_u32()
+            let iy: u32 = my
+            while iy < my + m.height.to_u32() {
+                assert grid[slice_index(mu - 1u32, iy, gw)] == CELL_FRAME
+                assert grid[slice_index(mu + m.width.to_u32(), iy, gw)] == CELL_FRAME
+                let iu: u32 = mu
+                while iu < mu + m.width.to_u32() {
+                    assert grid[slice_index(iu, iy, gw)] == CELL_AIR
+                    iu += 1u32
+                }
+                iy += 1u32
+            }
+            let eu: u32 = mu
+            while eu < mu + m.width.to_u32() {
+                assert grid[slice_index(eu, my - 1u32, gw)] == CELL_FRAME
+                assert grid[slice_index(eu, my + m.height.to_u32(), gw)] == CELL_FRAME
+                eu += 1u32
+            }
+            if spec.require_corners {
+                assert grid[slice_index(mu - 1u32, my - 1u32, gw)] == CELL_FRAME
+                assert grid[slice_index(mu + m.width.to_u32(), my - 1u32, gw)] == CELL_FRAME
+                assert grid[slice_index(mu - 1u32, my + m.height.to_u32(), gw)] == CELL_FRAME
+                assert grid[slice_index(mu + m.width.to_u32(), my + m.height.to_u32(), gw)] == CELL_FRAME
+            }
+        }
+
+        // Fuzz find_safe_pad on both extreme and valid small volumes.
+        let psx: u32 = if (case_i & 1u64) == 0u64 { pfuzz_pick_u32(mut rng) } else { (1u64 + (rng_next(mut rng) % 6u64)).to_u32() }
+        let psy: u32 = if (case_i & 1u64) == 0u64 { pfuzz_pick_u32(mut rng) } else { (1u64 + (rng_next(mut rng) % 6u64)).to_u32() }
+        let psz: u32 = if (case_i & 1u64) == 0u64 { pfuzz_pick_u32(mut rng) } else { (1u64 + (rng_next(mut rng) % 6u64)).to_u32() }
+        let min_yp: u32 = pfuzz_pick_u32(mut rng)
+        let max_yp: u32 = pfuzz_pick_u32(mut rng)
+        let pref_x: u32 = pfuzz_pick_u32(mut rng)
+        let pref_y: u32 = pfuzz_pick_u32(mut rng)
+        let pref_z: u32 = pfuzz_pick_u32(mut rng)
+        if find_safe_pad(grid.view_of(), psx, psy, psz, pref_x, pref_y, pref_z, min_yp, max_yp) is .Some((fx, fy, fz)) {
+            assert fx < psx && fz < psz && fy >= 1u32 && fy + 1u32 < psy
+            assert fy >= min_yp && fy <= max_yp
+            assert grid[voxel_index_yzx(fx, fy - 1u32, fz, psx, psz)] != 0u8
+            assert grid[voxel_index_yzx(fx, fy, fz, psx, psz)] == 0u8
+            assert grid[voxel_index_yzx(fx, fy + 1u32, fz, psx, psz)] == 0u8
+        }
+        case_i += 1u64
+    }
+}
+
+test "fuzz_256_portal_scaling_cache_and_dims" {
+    let rng: Rng = Rng { state: 0x6D6172726F77u64 }
+    let sub_min: f64 = std.f64.from_bits(1u64)
+    let (sx_sub, sz_sub): (f64, f64) = scale_coords(1.0f64, -1.0f64, 1.0f64, 1.0f64, sub_min)
+    assert sx_sub == 0.0f64 && sz_sub == 0.0f64 && sx_sub < sub_min && sz_sub > -sub_min
+
+    // Explicit d2 == +Inf vertical proximity ranking check.
+    let yc: PortalCache = PortalCache.new()
+    assert yc.insert(mk_rec(1u32, 1u16, 0i32, .X, 0i32, -1000i32, 0i32))
+    assert yc.insert(mk_rec(2u32, 1u16, 0i32, .X, 50i32, 1000i32, 50i32))
+    assert yc.insert(mk_rec(3u32, 1u16, 0i32, .X, 1i32, 1000i32, 0i32))
+    assert yc.insert(mk_rec(0xFFFF_FFFFu32, 1u16, -2147483648i32, .Z, -2147483648i32, 2147483647i32, 2147483647i32))
+    assert yc.find_closest(1u16, 0i32, 0.0f64, 1.0e200f64, 0.0f64, 128i32) is .Some(top_hit) && top_hit.id == 3u32
+    assert yc.find_closest(1u16, 0i32, 0.0f64, -1.0e200f64, 0.0f64, 128i32) is .Some(bot_hit) && bot_hit.id == 1u32
+    assert yc.find_closest(1u16, -2147483648i32, -2147483648.0f64, 1.0e200f64, 2147483647.0f64, 0i32) is .Some(max_id_hit) && max_id_hit.id == 0xFFFF_FFFFu32
+    assert yc.remove(0xFFFF_FFFFu32)
+
+    let cache: PortalCache = PortalCache.new()
+    let oracle: Vec<PortalRecord> = Vec.new<PortalRecord>()
+    let rider: PortalRider = PortalRider.new()
+    let dims: [i32; 5] = [0i32, -1i32, 1i32, -2147483648i32, 2147483647i32]
+
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let x: f64 = pfuzz_pick_f64(mut rng)
+        let z: f64 = pfuzz_pick_f64(mut rng)
+        let ss: f64 = pfuzz_pick_f64(mut rng)
+        let ds: f64 = pfuzz_pick_f64(mut rng)
+        let bh: f64 = pfuzz_pick_f64(mut rng)
+        let (ox1, oz1): (f64, f64) = scale_coords(x, z, ss, ds, bh)
+        let (ox2, oz2): (f64, f64) = scale_coords(x, z, ss, ds, bh)
+        assert ox1.to_bits() == ox2.to_bits() && oz1.to_bits() == oz2.to_bits()
+        assert std.f64.is_finite(ox1) && std.f64.is_finite(oz1)
+        let valid_cfg: bool = std.f64.is_finite(ss) && ss > 0.0f64
+            && std.f64.is_finite(ds) && ds > 0.0f64
+            && std.f64.is_finite(bh) && bh > 0.0f64
+        if valid_cfg {
+            assert ox1 > -bh && ox1 < bh
+            assert oz1 > -bh && oz1 < bh
+            if !(x == x) || x == 0.0f64 {
+                assert ox1 == 0.0f64
+            }
+            if !(z == z) || z == 0.0f64 {
+                assert oz1 == 0.0f64
+            }
+        } else {
+            assert ox1 == 0.0f64 && oz1 == 0.0f64
+        }
+
+        // PortalCache operation fuzz vs oracle.
+        let op: u64 = rng_next(mut rng) % 4u64
+        let id: u32 = if (case_i & 15u64) == 0u64 { 0xFFFF_FFFFu32 } else { (rng_next(mut rng) % 24u64).to_u32() }
+        let dim: i32 = dims[rng_next(mut rng) % 5u64]
+        let spec_id: u16 = (rng_next(mut rng) % 3u64).to_u16()
+        if op <= 1u64 {
+            let rec: PortalRecord = PortalRecord {
+                id: id
+                spec_id: spec_id
+                dim: dim
+                axis: if (rng_next(mut rng) & 1u64) == 0u64 { .X } else { .Z }
+                x: pfuzz_pick_i32(mut rng)
+                y: pfuzz_pick_i32(mut rng)
+                z: pfuzz_pick_i32(mut rng)
+                width: (rng_next(mut rng) % 256u64).to_u8()
+                height: (rng_next(mut rng) % 256u64).to_u8()
+            }
+            let _ins: bool = cache.insert(rec)
+            let updated: bool = false
+            let oi: u64 = 0u64
+            while oi < oracle.len() {
+                if oracle[oi].id == id {
+                    oracle[oi] = rec
+                    updated = true
+                    break
+                }
+                oi += 1u64
+            }
+            if !updated {
+                oracle.push(rec)
+            }
+        } else if op == 2u64 {
+            let got_rm: bool = cache.remove(id)
+            let exp_rm: bool = false
+            let oi: u64 = 0u64
+            while oi < oracle.len() {
+                if oracle[oi].id == id {
+                    let last: u64 = oracle.len() - 1u64
+                    oracle[oi] = oracle[last]
+                    pop_record_discard(mut oracle)
+                    exp_rm = true
+                    break
+                }
+                oi += 1u64
+            }
+            assert got_rm == exp_rm
+        } else {
+            let bx: i32 = pfuzz_pick_i32(mut rng)
+            let by: i32 = pfuzz_pick_i32(mut rng)
+            let bz: i32 = pfuzz_pick_i32(mut rng)
+            let got_rc: u32 = cache.remove_containing(dim, bx, by, bz)
+            let exp_rc: u32 = 0u32
+            let oi: u64 = 0u64
+            while oi < oracle.len() {
+                if PortalRecord.contains(oracle[oi], dim, bx, by, bz) {
+                    let last: u64 = oracle.len() - 1u64
+                    oracle[oi] = oracle[last]
+                    pop_record_discard(mut oracle)
+                    exp_rc += 1u32
+                } else {
+                    oi += 1u64
+                }
+            }
+            assert got_rc == exp_rc
+        }
+        assert cache.len() == oracle.len()
+
+        let tx: f64 = pfuzz_pick_f64(mut rng)
+        let ty: f64 = pfuzz_pick_f64(mut rng)
+        let tz: f64 = pfuzz_pick_f64(mut rng)
+        let rad: i32 = pfuzz_pick_i32(mut rng)
+        let got_id: Option<u32> = match cache.find_closest(spec_id, dim, tx, ty, tz, rad) {
+            .Some(r) => .Some(r.id),
+            .None => .None,
+        }
+        let exp_id: Option<u32> = pfuzz_oracle_find(oracle.view_of(), spec_id, dim, tx, ty, tz, rad)
+        assert got_id == exp_id
+
+        // Step rider with extreme ticks.
+        let ct_pick: u64 = rng_next(mut rng) & 3u64
+        let ct: u16 = if ct_pick == 0u64 { 0u16 } else if ct_pick == 1u64 { 1u16 } else if ct_pick == 2u64 { 65535u16 } else { (rng_next(mut rng) % 10u64).to_u16() }
+        let cd: u16 = if (rng_next(mut rng) & 1u64) == 0u64 { 0u16 } else { (rng_next(mut rng) % 8u64).to_u16() }
+        let _trig: bool = step_rider(mut rider, (rng_next(mut rng) & 1u64) != 0u64, spec_id, ct, cd, (rng_next(mut rng) & 3u64) == 0u64)
+        case_i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_portal_fuzz_probe(
+    cache: PortalCache,
+    spec: PortalSpec,
+    solid: [u8],
+    mut rider: PortalRider,
+) -> bool {
+    let m: PortalMatch = match_frame_slice(solid, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, 0u32, spec, .X)
+    let (sx, sz): (f64, f64) = scale_coords(1.0e308f64, -1.0e308f64, std.f64.from_bits(1u64), 1.0f64, 1.0e308f64)
+    let hit: bool = cache.find_closest(1u16, 0i32, 0.0f64, 1.0e200f64, 0.0f64, 2147483647i32) is .Some(_)
+    let pad: bool = find_safe_pad(solid, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 0u32, 0u32, 0u32, 0u32, 0xFFFF_FFFFu32).is_none()
+    let _t: bool = step_rider(mut rider, true, 1u16, 0u16, 0u16, false)
+    !m.valid && std.f64.is_finite(sx) && std.f64.is_finite(sz) && hit && pad
+}
+
+test "fuzz_portal_zero_alloc_budget_probe" {
+    let cache: PortalCache = PortalCache.new()
+    assert cache.insert(mk_rec(1u32, 1u16, 0i32, .X, 0i32, -1000i32, 0i32))
+    assert cache.insert(mk_rec(2u32, 1u16, 0i32, .X, 0i32, 1000i32, 0i32))
+    let spec: PortalSpec = PortalSpec.default(1u16, -2147483648i32, 2147483647i32)
+    let solid: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let rider: PortalRider = PortalRider.new()
+    assert zero_alloc_portal_fuzz_probe(cache, spec, solid, mut rider)
+}

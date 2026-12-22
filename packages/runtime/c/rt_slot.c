@@ -56,6 +56,9 @@ uint64_t mrt_scratch_cap(void) {
 
 uint64_t mrt_alloc_zero(uint64_t bytes) {
     if (bytes == 0) return 0;
+#if UINT64_MAX > SIZE_MAX
+    if (bytes > (uint64_t)SIZE_MAX) return 0;
+#endif
     void *p = calloc(1, (size_t)bytes);
     return (uint64_t)(uintptr_t)p;
 }
@@ -65,6 +68,9 @@ void mrt_free(uint64_t addr) {
 }
 
 void mrt_mem_copy_raw(uint64_t dst_addr, uint64_t src_addr, uint64_t len) {
-    if (dst_addr == 0 || src_addr == 0 || len == 0) return;
-    memcpy((void *)(uintptr_t)dst_addr, (const void *)(uintptr_t)src_addr, (size_t)len);
+    if (dst_addr == 0 || src_addr == 0 || len == 0 || dst_addr == src_addr) return;
+#if UINT64_MAX > SIZE_MAX
+    if (len > (uint64_t)SIZE_MAX) return;
+#endif
+    memmove((void *)(uintptr_t)dst_addr, (const void *)(uintptr_t)src_addr, (size_t)len);
 }
