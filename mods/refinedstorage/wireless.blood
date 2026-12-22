@@ -416,3 +416,859 @@ pub fn network_links_total_energy(links: [NetworkLink]) -> i64 {
     }
     total
 }
+
+// ---------------------------------------------------------------------------
+// Handheld Wireless Terminals, Network Card Actions & HOOK_ITEM_ACTION Dispatch
+// ---------------------------------------------------------------------------
+
+/// Default FE capacity of a non-creative handheld wireless terminal (`3,200 FE`).
+pub const WIRELESS_TERMINAL_CAPACITY: i64 = 3_200i64
+
+/// FE consumed when opening a non-creative `WirelessGrid`.
+pub const WIRELESS_GRID_OPEN_ENERGY: i64 = 10i64
+
+/// FE consumed per insert or extract action inside a non-creative `WirelessGrid`.
+pub const WIRELESS_GRID_ACTION_ENERGY: i64 = 10i64
+
+/// FE consumed when opening a non-creative `WirelessAutocraftingMonitor`.
+pub const WIRELESS_MONITOR_OPEN_ENERGY: i64 = 10i64
+
+/// FE consumed when opening a non-creative `WirelessNetworkMonitor`.
+pub const WIRELESS_NET_MONITOR_OPEN_ENERGY: i64 = 10i64
+
+/// Sentinel reach alias granted by an `InfinityBooster` or creative range upgrade.
+pub const WIRELESS_INFINITY_RANGE: u32 = WIRELESS_RANGE_UNLIMITED
+
+/// Hook bit matching `wire.HOOK_ITEM_ACTION` (`1 << 35`).
+pub const RS_ITEM_ACTION_HOOK_BIT: u64 = wire.HOOK_ITEM_ACTION
+
+/// `HF_COMBAT_LOOT_FLAGS` bit indicating the acting player is sneaking (shift-clicking).
+pub const RS_ITEM_ACT_FLAG_SNEAK: u8 = 1u8 << 0u8
+
+/// `HF_COMBAT_LOOT_FLAGS` bit indicating `HF_COMBAT_LOOT_POS64` points to a targeted block.
+pub const RS_ITEM_ACT_FLAG_HAS_BLOCK: u8 = 1u8 << 1u8
+
+/// `HF_COMBAT_LOOT_FLAGS` bit indicating the acting player is in creative mode.
+pub const RS_ITEM_ACT_FLAG_CREATIVE: u8 = 1u8 << 2u8
+
+/// `HF_COMBAT_LOOT_FLAGS` bit indicating the wireless terminal carries an `InfinityBooster`.
+pub const RS_ITEM_ACT_FLAG_INFINITY_BOOSTER: u8 = 1u8 << 3u8
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: event not handled; pass to vanilla or other mods.
+pub const RS_ACTION_RES_PASS: u16 = 0u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: action succeeded (swing hand).
+pub const RS_ACTION_RES_SUCCESS: u16 = 1u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: action consumed without swinging hand.
+pub const RS_ACTION_RES_CONSUME: u16 = 2u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: action failed due to an invalid target or precondition.
+pub const RS_ACTION_RES_FAIL: u16 = 3u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: wireless terminal is outside transmitter range or dimension.
+pub const RS_ACTION_RES_OUT_OF_RANGE: u16 = 4u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: handheld wireless terminal lacks required FE.
+pub const RS_ACTION_RES_NO_ENERGY: u16 = 5u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: rejected by an active `SecurityManager`.
+pub const RS_ACTION_RES_DENIED: u16 = 6u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: terminal or card is not bound to a target.
+pub const RS_ACTION_RES_UNBOUND: u16 = 7u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: `ConfigurationCard` target is incompatible.
+pub const RS_ACTION_RES_INCOMPATIBLE: u16 = 8u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` value: bound network controller is offline.
+pub const RS_ACTION_RES_OFFLINE: u16 = 9u16
+
+/// Screen identifier reserved for `NetworkMonitor` (`21`, non-overlapping with `1..=20`).
+pub const RS_SCREEN_NETWORK_MONITOR: u32 = 21u32
+
+priv const WL_POS_SIGN_26: u64 = 1u64 << 25u64
+priv const WL_POS_MASK_26: u64 = (1u64 << 26u64) - 1u64
+priv const WL_POS_SIGN_12: u64 = 1u64 << 11u64
+priv const WL_POS_MASK_12: u64 = (1u64 << 12u64) - 1u64
+
+/// Unpacks a Minecraft `BlockPos` bit layout `(26-bit X | 26-bit Z | 12-bit Y)` written by
+/// `marrow.pack_block_pos` back into signed `(x, y, z)` coordinates.
+pub fn rs_unpack_block_pos(pos64: u64) -> (i32, i32, i32) {
+    let rx: u64 = (pos64 >> 38u64) & WL_POS_MASK_26
+    let rz: u64 = (pos64 >> 12u64) & WL_POS_MASK_26
+    let ry: u64 = pos64 & WL_POS_MASK_12
+    let x: i32 = if (rx & WL_POS_SIGN_26) != 0u64 {
+        rx.to_i32() - (1i32 << 26i32)
+    } else {
+        rx.to_i32()
+    }
+    let z: i32 = if (rz & WL_POS_SIGN_26) != 0u64 {
+        rz.to_i32() - (1i32 << 26i32)
+    } else {
+        rz.to_i32()
+    }
+    let y: i32 = if (ry & WL_POS_SIGN_12) != 0u64 {
+        ry.to_i32() - (1i32 << 12i32)
+    } else {
+        ry.to_i32()
+    }
+    (x, y, z)
+}
+
+/// Clears a `NetworkCard` back to its unbound state.
+pub fn NetworkCard.clear() -> NetworkCard {
+    NetworkCard.unbound()
+}
+
+/// Returns `true` if active transmitter `tx` covers `(player_dim, px, py, pz)` when the caller
+/// optionally carries an `InfinityBooster` (granting unlimited cross-dimension reach).
+///
+/// Zero heap allocations.
+pub fn WirelessTransmitter.covers_with_booster(
+    tx: WirelessTransmitter,
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    infinity_booster: bool,
+) -> bool {
+    if !tx.active {
+        return false
+    }
+    if tx.creative || infinity_booster {
+        return true
+    }
+    WirelessTransmitter.covers(tx, player_dim, px, py, pz)
+}
+
+/// Returns `true` if any active transmitter in `txs` reaches `(player_dim, px, py, pz)`,
+/// honoring an optional `InfinityBooster` for cross-dimension unlimited reach.
+///
+/// Zero heap allocations.
+pub fn in_wireless_range_with_booster(
+    txs: [WirelessTransmitter],
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    infinity_booster: bool,
+) -> bool {
+    find_covering_transmitter(txs, player_dim, px, py, pz, infinity_booster).is_some()
+}
+
+/// Returns the index of the first active transmitter in `txs` covering `(player_dim, px, py, pz)`,
+/// or `.None` when out of range (honoring `infinity_booster` for unlimited cross-dimension reach).
+///
+/// Zero heap allocations.
+pub fn find_covering_transmitter(
+    txs: [WirelessTransmitter],
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    infinity_booster: bool,
+) -> Option<u64> {
+    let n: u64 = txs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if WirelessTransmitter.covers_with_booster(txs[i], player_dim, px, py, pz, infinity_booster) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Outcome of dispatching a handheld `NetworkCard` `HOOK_ITEM_ACTION` event.
+@derive(Copy, Eq)
+pub enum NetworkCardOutcome {
+    /// Action did not apply (for example non-sneak click or sneak-air on an unbound card).
+    NoAction,
+    /// Card was bound to the targeted `NetworkReceiver` coordinates.
+    Bound,
+    /// Bound card was cleared via sneak-right-click in air.
+    Cleared,
+    /// Targeted block was not a `NetworkReceiver`.
+    InvalidTarget,
+    /// Acting player lacked `PERM_MODIFY` to bind to the receiver.
+    Denied,
+}
+
+/// Handles a live handheld `HOOK_ITEM_ACTION` on a `NetworkCard`.
+///
+/// - Sneak-right-click on a `NetworkReceiver` binds `card` to `(target_dim, tx, ty, tz)` when the
+///   actor holds `PERM_MODIFY`.
+/// - Sneak-right-click in air clears a bound `card`.
+/// - Sneak-right-click on any other block returns `.InvalidTarget` without modifying `card`.
+/// - Normal right-click returns `.NoAction`.
+pub fn handle_network_card_item_action(
+    mut card: NetworkCard,
+    use_flags: RsItemUseFlags,
+    target_kind: Option<RsNodeKind>,
+    target_dim: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    actor_hi: u64,
+    actor_lo: u64,
+    managers: [SecurityManager],
+) -> NetworkCardOutcome {
+    if !use_flags.sneaking {
+        return .NoAction
+    }
+    if !use_flags.has_target_block {
+        if card.bound {
+            card = NetworkCard.clear()
+            return .Cleared
+        }
+        return .NoAction
+    }
+    let is_receiver: bool = match target_kind {
+        .Some(k) => k == RsNodeKind.NetworkReceiver,
+        .None => false,
+    }
+    if !is_receiver {
+        return .InvalidTarget
+    }
+    if !has_network_perm(managers, actor_hi, actor_lo, PERM_MODIFY) {
+        return .Denied
+    }
+    card = NetworkCard.bind(target_dim, tx, ty, tz)
+    .Bound
+}
+
+/// Category of handheld wireless RS2 terminal item.
+@derive(Copy, Eq)
+pub enum WirelessTerminalKind {
+    /// Handheld `WirelessGrid` / `CreativeWirelessGrid`.
+    Grid,
+    /// Handheld `WirelessAutocraftingMonitor` / `CreativeWirelessAutocraftingMonitor`.
+    AutocraftingMonitor,
+    /// Handheld `WirelessNetworkMonitor` / `CreativeWirelessNetworkMonitor`.
+    NetworkMonitor,
+}
+
+/// Mutable runtime state stored on a handheld wireless terminal item.
+@derive(Copy, Eq)
+pub struct WirelessTerminal {
+    /// Terminal category (`Grid`, `AutocraftingMonitor`, or `NetworkMonitor`).
+    pub kind: WirelessTerminalKind
+    /// When `true`, skips FE drain on open and actions.
+    pub creative: bool
+    /// `true` once bound to a network node via sneak-right-click.
+    pub bound: bool
+    /// Dimension of the bound network node.
+    pub target_dim: i32
+    /// Block X coordinate of the bound network node.
+    pub target_x: i32
+    /// Block Y coordinate of the bound network node.
+    pub target_y: i32
+    /// Block Z coordinate of the bound network node.
+    pub target_z: i32
+    /// Stored FE in the terminal's internal battery (`0..=capacity`).
+    pub energy: i64
+    /// Maximum FE capacity of the terminal's internal battery.
+    pub capacity: i64
+    /// When `true`, an `InfinityBooster` enables unlimited cross-dimension reach on active transmitters.
+    pub infinity_booster: bool
+}
+
+/// Outcome of a handheld wireless terminal `HOOK_ITEM_ACTION` or active-session tick check.
+@derive(Copy, Eq)
+pub enum WirelessActionOutcome {
+    /// Action had no effect (for example sneak-right-click in air).
+    NoAction,
+    /// Terminal was bound to a network node.
+    Bound,
+    /// Terminal opened the `WirelessGrid` screen (and drained open FE if non-creative).
+    OpenedGrid,
+    /// Terminal opened the `WirelessAutocraftingMonitor` screen.
+    OpenedAutocraftingMonitor,
+    /// Terminal opened the `WirelessNetworkMonitor` screen.
+    OpenedNetworkMonitor,
+    /// Ongoing wireless session check succeeded (and drained optional action FE).
+    Allowed,
+    /// Targeted block was not a bindable RS2 network node.
+    InvalidTarget,
+    /// Terminal is not yet bound to any network node.
+    UnboundTerminal,
+    /// Bound network is currently offline (unpowered).
+    NetworkOffline,
+    /// Player is outside every active transmitter's range (or in another dimension without booster).
+    OutOfRange,
+    /// Terminal battery lacks the required FE for this open or action.
+    InsufficientEnergy,
+    /// Acting player lacked required `SecurityManager` permissions.
+    PermissionDenied,
+}
+
+/// Creates a new unbound `WirelessTerminal` with `energy = capacity` for creative variants and
+/// `energy = 0` for standard variants.
+pub fn WirelessTerminal.new(kind: WirelessTerminalKind, creative: bool) -> WirelessTerminal {
+    let cap: i64 = WIRELESS_TERMINAL_CAPACITY
+    WirelessTerminal {
+        kind: kind
+        creative: creative
+        bound: false
+        target_dim: 0i32
+        target_x: 0i32
+        target_y: 0i32
+        target_z: 0i32
+        energy: if creative { cap } else { 0i64 }
+        capacity: cap
+        infinity_booster: false
+    }
+}
+
+/// Constructs an unbound `WirelessTerminal` matching pure item ID `item_id`, or `.None` if
+/// `item_id` is not a wireless terminal.
+pub fn WirelessTerminal.from_item_id(item_id: u32) -> Option<WirelessTerminal> {
+    if item_id == RS_WIRELESS_GRID {
+        .Some(WirelessTerminal.new(.Grid, false))
+    } else if item_id == RS_CREATIVE_WIRELESS_GRID {
+        .Some(WirelessTerminal.new(.Grid, true))
+    } else if item_id == RS_WIRELESS_AUTOCRAFTING_MONITOR {
+        .Some(WirelessTerminal.new(.AutocraftingMonitor, false))
+    } else if item_id == RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR {
+        .Some(WirelessTerminal.new(.AutocraftingMonitor, true))
+    } else if item_id == RS_WIRELESS_NETWORK_MONITOR {
+        .Some(WirelessTerminal.new(.NetworkMonitor, false))
+    } else if item_id == RS_CREATIVE_WIRELESS_NETWORK_MONITOR {
+        .Some(WirelessTerminal.new(.NetworkMonitor, true))
+    } else {
+        .None
+    }
+}
+
+/// Binds `term` to the network node at `(dim, x, y, z)`.
+pub fn WirelessTerminal.bind(mut term: WirelessTerminal, dim: i32, x: i32, y: i32, z: i32) {
+    term.bound = true
+    term.target_dim = dim
+    term.target_x = x
+    term.target_y = y
+    term.target_z = z
+}
+
+/// Unbinds `term` from its linked network node.
+pub fn WirelessTerminal.unbind(mut term: WirelessTerminal) {
+    term.bound = false
+    term.target_dim = 0i32
+    term.target_x = 0i32
+    term.target_y = 0i32
+    term.target_z = 0i32
+}
+
+/// Adds up to `amount` FE to `term`, returning the amount actually accepted.
+pub fn WirelessTerminal.charge(mut term: WirelessTerminal, amount: i64) -> i64 {
+    if amount <= 0i64 || term.capacity <= 0i64 {
+        return 0i64
+    }
+    let space: i64 = if term.energy < term.capacity { term.capacity - term.energy } else { 0i64 }
+    let added: i64 = if amount < space { amount } else { space }
+    term.energy += added
+    added
+}
+
+/// Attempts to drain `amount` FE from `term`. Creative terminals always succeed without draining.
+pub fn WirelessTerminal.drain_energy(mut term: WirelessTerminal, amount: i64) -> bool {
+    if amount <= 0i64 || term.creative {
+        return true
+    }
+    if term.energy < amount {
+        return false
+    }
+    term.energy -= amount
+    true
+}
+
+/// Returns the FE cost to open `term` (`0` for creative terminals).
+pub fn WirelessTerminal.open_cost(term: WirelessTerminal) -> i64 {
+    if term.creative {
+        return 0i64
+    }
+    match term.kind {
+        .Grid => WIRELESS_GRID_OPEN_ENERGY,
+        .AutocraftingMonitor => WIRELESS_MONITOR_OPEN_ENERGY,
+        .NetworkMonitor => WIRELESS_NET_MONITOR_OPEN_ENERGY,
+    }
+}
+
+/// Returns the FE cost per grid action on `term` (`0` for creative terminals).
+pub fn WirelessTerminal.action_cost(term: WirelessTerminal) -> i64 {
+    if term.creative {
+        return 0i64
+    }
+    WIRELESS_GRID_ACTION_ENERGY
+}
+
+/// Returns `true` when `kind` is an RS2 network node that a wireless terminal may bind to.
+pub fn WirelessTerminal.is_bindable_node(kind: RsNodeKind) -> bool {
+    kind != RsNodeKind.MachineCasing
+}
+
+/// Returns `true` when `(actor_hi, actor_lo)` satisfies the `SecurityManager` permissions required
+/// to open `term`.
+///
+/// - `Grid`: requires `PERM_INSERT` or `PERM_EXTRACT`.
+/// - `AutocraftingMonitor`: requires `PERM_AUTOCRAFT`.
+/// - `NetworkMonitor`: requires `PERM_MODIFY`.
+pub fn WirelessTerminal.can_player_open(
+    term: WirelessTerminal,
+    managers: [SecurityManager],
+    actor_hi: u64,
+    actor_lo: u64,
+) -> bool {
+    match term.kind {
+        .Grid => {
+            has_network_perm(managers, actor_hi, actor_lo, PERM_INSERT)
+                || has_network_perm(managers, actor_hi, actor_lo, PERM_EXTRACT)
+        },
+        .AutocraftingMonitor => has_network_perm(managers, actor_hi, actor_lo, PERM_AUTOCRAFT),
+        .NetworkMonitor => has_network_perm(managers, actor_hi, actor_lo, PERM_MODIFY),
+    }
+}
+
+/// Caller pose, actor identity, and network power state for wireless terminal checks.
+@derive(Copy, Eq)
+pub struct RsWirelessEnv {
+    /// Dimension containing the acting player.
+    pub player_dim: i32
+    /// Acting player's block X coordinate.
+    pub px: i32
+    /// Acting player's block Y coordinate.
+    pub py: i32
+    /// Acting player's block Z coordinate.
+    pub pz: i32
+    /// Upper 64 bits of the acting player's UUID.
+    pub actor_hi: u64
+    /// Lower 64 bits of the acting player's UUID.
+    pub actor_lo: u64
+    /// `true` while the bound network controller is powered and active.
+    pub network_active: bool
+}
+
+/// Handles a live handheld `HOOK_ITEM_ACTION` on a `WirelessTerminal` (bind or open).
+pub fn handle_wireless_terminal_item_action(
+    mut term: WirelessTerminal,
+    use_flags: RsItemUseFlags,
+    target_kind: Option<RsNodeKind>,
+    target_pos: world_pool.DimPos,
+    env: RsWirelessEnv,
+    txs: [WirelessTransmitter],
+    managers: [SecurityManager],
+) -> WirelessActionOutcome {
+    if use_flags.sneaking {
+        if !use_flags.has_target_block {
+            return .NoAction
+        }
+        let ok_kind: bool = match target_kind {
+            .Some(k) => WirelessTerminal.is_bindable_node(k),
+            .None => false,
+        }
+        if !ok_kind {
+            return .InvalidTarget
+        }
+        if !has_network_perm(managers, env.actor_hi, env.actor_lo, PERM_MODIFY) {
+            return .PermissionDenied
+        }
+        WirelessTerminal.bind(mut term, target_pos.dim, target_pos.x, target_pos.y, target_pos.z)
+        return .Bound
+    }
+    let cost: i64 = WirelessTerminal.open_cost(term)
+    let check: WirelessActionOutcome = validate_wireless_terminal_access(
+        mut term,
+        env.player_dim,
+        env.px,
+        env.py,
+        env.pz,
+        env.actor_hi,
+        env.actor_lo,
+        PERM_NONE,
+        cost,
+        env.network_active,
+        txs,
+        managers,
+    )
+    if check != .Allowed {
+        return check
+    }
+    match term.kind {
+        .Grid => .OpenedGrid,
+        .AutocraftingMonitor => .OpenedAutocraftingMonitor,
+        .NetworkMonitor => .OpenedNetworkMonitor,
+    }
+}
+
+/// Re-validates an open wireless terminal session on a server tick or C2S action, draining
+/// `energy_cost` FE only after every binding, power, permission, and range check succeeds.
+///
+/// Pass `extra_perm = PERM_NONE` to check only the terminal's baseline open permission, or pass
+/// `PERM_INSERT` / `PERM_EXTRACT` / `PERM_AUTOCRAFT` for a specific C2S action.
+pub fn validate_wireless_terminal_access(
+    mut term: WirelessTerminal,
+    player_dim: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    actor_hi: u64,
+    actor_lo: u64,
+    extra_perm: u8,
+    energy_cost: i64,
+    network_active: bool,
+    txs: [WirelessTransmitter],
+    managers: [SecurityManager],
+) -> WirelessActionOutcome {
+    if !term.bound {
+        return .UnboundTerminal
+    }
+    if !network_active {
+        return .NetworkOffline
+    }
+    if !WirelessTerminal.can_player_open(term, managers, actor_hi, actor_lo) {
+        return .PermissionDenied
+    }
+    if extra_perm != PERM_NONE && !has_network_perm(managers, actor_hi, actor_lo, extra_perm) {
+        return .PermissionDenied
+    }
+    if !in_wireless_range_with_booster(txs, player_dim, px, py, pz, term.infinity_booster) {
+        return .OutOfRange
+    }
+    if !WirelessTerminal.drain_energy(mut term, energy_cost) {
+        return .InsufficientEnergy
+    }
+    .Allowed
+}
+
+/// Converts a `WirelessActionOutcome` into a `HF_COMBAT_LOOT_ACTION_RES` discriminant.
+pub fn wireless_action_to_res(o: WirelessActionOutcome) -> u16 {
+    match o {
+        .NoAction => RS_ACTION_RES_PASS,
+        .Bound => RS_ACTION_RES_SUCCESS,
+        .OpenedGrid => RS_ACTION_RES_SUCCESS,
+        .OpenedAutocraftingMonitor => RS_ACTION_RES_SUCCESS,
+        .OpenedNetworkMonitor => RS_ACTION_RES_SUCCESS,
+        .Allowed => RS_ACTION_RES_CONSUME,
+        .InvalidTarget => RS_ACTION_RES_FAIL,
+        .UnboundTerminal => RS_ACTION_RES_UNBOUND,
+        .NetworkOffline => RS_ACTION_RES_OFFLINE,
+        .OutOfRange => RS_ACTION_RES_OUT_OF_RANGE,
+        .InsufficientEnergy => RS_ACTION_RES_NO_ENERGY,
+        .PermissionDenied => RS_ACTION_RES_DENIED,
+    }
+}
+
+/// Converts a `NetworkCardOutcome` into a `HF_COMBAT_LOOT_ACTION_RES` discriminant.
+pub fn network_card_outcome_to_res(o: NetworkCardOutcome) -> u16 {
+    match o {
+        .NoAction => RS_ACTION_RES_PASS,
+        .Bound => RS_ACTION_RES_SUCCESS,
+        .Cleared => RS_ACTION_RES_SUCCESS,
+        .InvalidTarget => RS_ACTION_RES_FAIL,
+        .Denied => RS_ACTION_RES_DENIED,
+    }
+}
+
+/// Converts a `ConfigCardOutcome` into a `HF_COMBAT_LOOT_ACTION_RES` discriminant.
+pub fn config_card_outcome_to_res(o: ConfigCardOutcome) -> u16 {
+    match o {
+        .NoAction => RS_ACTION_RES_PASS,
+        .Copied => RS_ACTION_RES_SUCCESS,
+        .Pasted => RS_ACTION_RES_SUCCESS,
+        .Cleared => RS_ACTION_RES_SUCCESS,
+        .Empty => RS_ACTION_RES_UNBOUND,
+        .Incompatible => RS_ACTION_RES_INCOMPATIBLE,
+        .Denied => RS_ACTION_RES_DENIED,
+    }
+}
+
+/// Converts a `SecurityCardOutcome` into a `HF_COMBAT_LOOT_ACTION_RES` discriminant.
+pub fn security_card_outcome_to_res(o: SecurityCardOutcome) -> u16 {
+    match o {
+        .NoAction => RS_ACTION_RES_PASS,
+        .Bound => RS_ACTION_RES_SUCCESS,
+        .Cleared => RS_ACTION_RES_SUCCESS,
+        .Denied => RS_ACTION_RES_DENIED,
+        .InvalidPlayer => RS_ACTION_RES_FAIL,
+    }
+}
+
+/// Decoded `HF_COMBAT_LOOT_MAILBOX` payload passed to `HOOK_ITEM_ACTION` handlers.
+@derive(Copy, Eq)
+pub struct RsItemActionCtx {
+    /// Acting entity identifier (`HF_COMBAT_LOOT_ACTOR`).
+    pub actor_entity: u64
+    /// Canonical `xxh64` item hash (`HF_COMBAT_LOOT_HASH`).
+    pub item_hash: u64
+    /// Acting player's dimension identifier (`HF_DIMENSION_ID`).
+    pub player_dim: i32
+    /// Acting player's block X coordinate (`HF_PLAYER_BLOCK_POS`).
+    pub px: i32
+    /// Acting player's block Y coordinate (`HF_PLAYER_BLOCK_POS`).
+    pub py: i32
+    /// Acting player's block Z coordinate (`HF_PLAYER_BLOCK_POS`).
+    pub pz: i32
+    /// Targeted block dimension (equals `player_dim`).
+    pub target_dim: i32
+    /// Targeted block X coordinate (`HF_COMBAT_LOOT_POS64`).
+    pub tx: i32
+    /// Targeted block Y coordinate (`HF_COMBAT_LOOT_POS64`).
+    pub ty: i32
+    /// Targeted block Z coordinate (`HF_COMBAT_LOOT_POS64`).
+    pub tz: i32
+    /// `true` when `RS_ITEM_ACT_FLAG_HAS_BLOCK` is set.
+    pub has_target_block: bool
+    /// `true` when `RS_ITEM_ACT_FLAG_SNEAK` or `HF_KEY_MODS_MASK & MOD_SHIFT` is set.
+    pub sneaking: bool
+    /// `true` when `RS_ITEM_ACT_FLAG_CREATIVE` is set.
+    pub creative: bool
+    /// `true` when `RS_ITEM_ACT_FLAG_INFINITY_BOOSTER` is set.
+    pub infinity_booster: bool
+    /// Item-use hold duration in ticks (`HF_COMBAT_LOOT_TICKS_HELD`).
+    pub ticks_held: u16
+}
+
+/// Reads a `HOOK_ITEM_ACTION` event from a raw `HostFrame` buffer using `wire.get_*_le`.
+///
+/// Returns `.None` if `frame` is shorter than `wire.HF_COMBAT_LOOT_MAILBOX + wire.HF_COMBAT_LOOT_HEADER_BYTES`.
+pub fn rs_read_item_action_mailbox(frame: [u8]) -> Option<RsItemActionCtx> {
+    let need: u64 = wire.HF_COMBAT_LOOT_MAILBOX + wire.HF_COMBAT_LOOT_HEADER_BYTES
+    if frame.len() < need {
+        return .None
+    }
+    let actor: u64 = wire.get_u64_le(frame, wire.HF_COMBAT_LOOT_ACTOR)
+    let item_hash: u64 = wire.get_u64_le(frame, wire.HF_COMBAT_LOOT_HASH)
+    let pos64: u64 = wire.get_u64_le(frame, wire.HF_COMBAT_LOOT_POS64)
+    let flags: u8 = frame[wire.HF_COMBAT_LOOT_FLAGS]
+    let ticks_held: u16 = wire.get_u16_le(frame, wire.HF_COMBAT_LOOT_TICKS_HELD)
+    let pdim: i32 = wire.get_i32_le(frame, wire.HF_DIMENSION_ID)
+    let key_mods: u8 = frame[wire.HF_KEY_MODS_MASK]
+    let ppos64: u64 = wire.get_u64_le(frame, wire.HF_PLAYER_BLOCK_POS)
+    let (px, py, pz): (i32, i32, i32) = rs_unpack_block_pos(ppos64)
+    let (tx, ty, tz): (i32, i32, i32) = rs_unpack_block_pos(pos64)
+    let sneaking: bool = (flags & RS_ITEM_ACT_FLAG_SNEAK) != 0u8 || (key_mods & marrow.MOD_SHIFT) != 0u8
+    .Some(RsItemActionCtx {
+        actor_entity: actor
+        item_hash: item_hash
+        player_dim: pdim
+        px: px
+        py: py
+        pz: pz
+        target_dim: pdim
+        tx: tx
+        ty: ty
+        tz: tz
+        has_target_block: (flags & RS_ITEM_ACT_FLAG_HAS_BLOCK) != 0u8
+        sneaking: sneaking
+        creative: (flags & RS_ITEM_ACT_FLAG_CREATIVE) != 0u8
+        infinity_booster: (flags & RS_ITEM_ACT_FLAG_INFINITY_BOOSTER) != 0u8
+        ticks_held: ticks_held
+    })
+}
+
+/// Writes `action_res` into `wire.HF_COMBAT_LOOT_ACTION_RES`. Returns `false` if `frame` is too short.
+pub fn rs_write_item_action_result(mut frame: [u8], action_res: u16) -> bool {
+    if frame.len() < wire.HF_COMBAT_LOOT_ACTION_RES + 2u64 {
+        return false
+    }
+    wire.put_u16_le(mut frame, wire.HF_COMBAT_LOOT_ACTION_RES, action_res)
+    true
+}
+
+/// Maps a canonical `xxh64("refinedstorage:<item>", 0)` hash back to its pure RS2 handheld item
+/// ID, or `.None` if `item_hash` is not a handled RS2 wireless terminal or card.
+pub fn rs_match_handheld_item_id(item_hash: u64) -> Option<u32> {
+    if item_hash == 0u64 {
+        return .None
+    }
+    if item_hash == rs_canonical_item_key(RS_WIRELESS_GRID).id_hash {
+        return .Some(RS_WIRELESS_GRID)
+    }
+    if item_hash == rs_canonical_item_key(RS_CREATIVE_WIRELESS_GRID).id_hash {
+        return .Some(RS_CREATIVE_WIRELESS_GRID)
+    }
+    if item_hash == rs_canonical_item_key(RS_WIRELESS_AUTOCRAFTING_MONITOR).id_hash {
+        return .Some(RS_WIRELESS_AUTOCRAFTING_MONITOR)
+    }
+    if item_hash == rs_canonical_item_key(RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR).id_hash {
+        return .Some(RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR)
+    }
+    if item_hash == rs_canonical_item_key(RS_WIRELESS_NETWORK_MONITOR).id_hash {
+        return .Some(RS_WIRELESS_NETWORK_MONITOR)
+    }
+    if item_hash == rs_canonical_item_key(RS_CREATIVE_WIRELESS_NETWORK_MONITOR).id_hash {
+        return .Some(RS_CREATIVE_WIRELESS_NETWORK_MONITOR)
+    }
+    if item_hash == rs_canonical_item_key(RS_NETWORK_CARD).id_hash {
+        return .Some(RS_NETWORK_CARD)
+    }
+    if item_hash == rs_canonical_item_key(RS_CONFIGURATION_CARD).id_hash {
+        return .Some(RS_CONFIGURATION_CARD)
+    }
+    if item_hash == rs_canonical_item_key(RS_SECURITY_CARD).id_hash {
+        return .Some(RS_SECURITY_CARD)
+    }
+    .None
+}
+
+/// Active handheld item payload bundle mutated by `rs_handle_hook_item_action`.
+@derive(Eq)
+pub struct RsHandheldActionState {
+    /// Held wireless terminal state (when holding a `WirelessGrid` / monitor variant).
+    pub terminal: WirelessTerminal
+    /// Held `NetworkCard` state.
+    pub network_card: NetworkCard
+    /// Held `ConfigurationCard` state.
+    pub config_card: ConfigurationCard
+    /// Held `SecurityCard` state.
+    pub security_card: SecurityCard
+}
+
+/// Summary returned by `rs_handle_hook_item_action`.
+@derive(Copy, Eq)
+pub struct RsHookItemActionResult {
+    /// `true` when `item_hash` matched a supported RS2 handheld item.
+    pub handled: bool
+    /// Discriminant written to `wire.HF_COMBAT_LOOT_ACTION_RES`.
+    pub action_res: u16
+    /// Matched RS2 pure item ID (`0` when unhandled).
+    pub item_id: u32
+    /// Screen ID requested to open (`0` when no screen should open).
+    pub opened_screen_id: u32
+}
+
+/// Dispatches a live `HOOK_ITEM_ACTION` `HostFrame` against `pool`, `p2`, and `held`.
+///
+/// Handles `WirelessGrid`, `WirelessAutocraftingMonitor`, `WirelessNetworkMonitor` (and creative
+/// variants), `NetworkCard`, `ConfigurationCard`, and `SecurityCard`. Writes the resulting
+/// `RS_ACTION_RES_*` code back into `wire.HF_COMBAT_LOOT_ACTION_RES`.
+pub fn rs_handle_hook_item_action(
+    mut frame: [u8],
+    mut pool: RsNodePool,
+    mut p2: Phase2State,
+    actor_hi: u64,
+    actor_lo: u64,
+    network_active: bool,
+    mut held: RsHandheldActionState,
+) -> RsHookItemActionResult {
+    let ctx: RsItemActionCtx = match rs_read_item_action_mailbox(frame) {
+        .Some(c) => c,
+        .None => return RsHookItemActionResult {
+            handled: false
+            action_res: RS_ACTION_RES_PASS
+            item_id: 0u32
+            opened_screen_id: 0u32
+        },
+    }
+    let item_id: u32 = match rs_match_handheld_item_id(ctx.item_hash) {
+        .Some(id) => id,
+        .None => return RsHookItemActionResult {
+            handled: false
+            action_res: RS_ACTION_RES_PASS
+            item_id: 0u32
+            opened_screen_id: 0u32
+        },
+    }
+    let target_kind: Option<RsNodeKind> = if ctx.has_target_block {
+        match RsNodePool.find_at(pool, ctx.target_dim, ctx.tx, ctx.ty, ctx.tz) {
+            .Some(nid) => {
+                let idx: u64 = nid.to_u64()
+                if idx < pool.kinds.len() && pool.alive[idx] {
+                    .Some(pool.kinds[idx])
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let uflags: RsItemUseFlags = RsItemUseFlags {
+        sneaking: ctx.sneaking
+        has_target_block: ctx.has_target_block
+    }
+    let res_code: u16 = RS_ACTION_RES_PASS
+    let open_id: u32 = 0u32
+    if item_id == RS_NETWORK_CARD {
+        let out: NetworkCardOutcome = handle_network_card_item_action(
+            mut held.network_card,
+            uflags,
+            target_kind,
+            ctx.target_dim,
+            ctx.tx,
+            ctx.ty,
+            ctx.tz,
+            actor_hi,
+            actor_lo,
+            p2.security_managers.view_of(),
+        )
+        res_code = network_card_outcome_to_res(out)
+    } else if item_id == RS_CONFIGURATION_CARD {
+        let out: ConfigCardOutcome = handle_configuration_card_node_action(
+            mut held.config_card,
+            uflags,
+            ctx.target_dim,
+            ctx.tx,
+            ctx.ty,
+            ctx.tz,
+            actor_hi,
+            actor_lo,
+            mut pool,
+            mut p2,
+        )
+        res_code = config_card_outcome_to_res(out)
+    } else if item_id == RS_SECURITY_CARD {
+        let out: SecurityCardOutcome = handle_security_card_item_action(
+            mut held.security_card,
+            ctx.sneaking,
+            actor_hi,
+            actor_lo,
+            PERM_INSERT | PERM_EXTRACT,
+            p2.security_managers.view_of(),
+        )
+        res_code = security_card_outcome_to_res(out)
+    } else {
+        if ctx.infinity_booster {
+            held.terminal.infinity_booster = true
+        }
+        if item_id == RS_CREATIVE_WIRELESS_GRID
+            || item_id == RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR
+            || item_id == RS_CREATIVE_WIRELESS_NETWORK_MONITOR
+        {
+            held.terminal.creative = true
+        }
+        let wenv: RsWirelessEnv = RsWirelessEnv {
+            player_dim: ctx.player_dim
+            px: ctx.px
+            py: ctx.py
+            pz: ctx.pz
+            actor_hi: actor_hi
+            actor_lo: actor_lo
+            network_active: network_active
+        }
+        let out: WirelessActionOutcome = handle_wireless_terminal_item_action(
+            mut held.terminal,
+            uflags,
+            target_kind,
+            world_pool.DimPos.new(ctx.target_dim, ctx.tx, ctx.ty, ctx.tz),
+            wenv,
+            p2.transmitters.view_of(),
+            p2.security_managers.view_of(),
+        )
+        res_code = wireless_action_to_res(out)
+        open_id = match out {
+            .OpenedGrid => RS_SCREEN_GRID,
+            .OpenedAutocraftingMonitor => RS_SCREEN_AUTOCRAFTING_MONITOR,
+            .OpenedNetworkMonitor => RS_SCREEN_NETWORK_MONITOR,
+            _ => 0u32,
+        }
+    }
+    let _: bool = rs_write_item_action_result(mut frame, res_code)
+    RsHookItemActionResult {
+        handled: true
+        action_res: res_code
+        item_id: item_id
+        opened_screen_id: open_id
+    }
+}

@@ -735,3 +735,252 @@ test "phase2_zero_alloc_hot_paths_budget" {
     let hits: u32 = p2t_hot_paths_no_alloc(txs, mgr, det)
     assert hits == 256u32 * 3u32
 }
+
+test "phase2_network_card_bind_clear_and_permissions" {
+    let mgrs: [SecurityManager; 1] = [
+        SecurityManager.new(1u64, 1u64, PERM_INSERT, true),
+    ]
+    let card: NetworkCard = NetworkCard.unbound()
+
+    // Non-sneak click is a no-op
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.click_block(), .Some(.NetworkReceiver), 0i32, 1i32, 64i32, 2i32, 1u64, 1u64, mgrs) == .NoAction
+    assert !card.bound
+
+    // Non-receiver rejected
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_block(), .Some(.Cable), 0i32, 1i32, 64i32, 2i32, 1u64, 1u64, mgrs) == .InvalidTarget
+    assert !card.bound
+
+    // Non-owner without PERM_MODIFY denied
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_block(), .Some(.NetworkReceiver), -1i32, 10i32, 70i32, -20i32, 9u64, 9u64, mgrs) == .Denied
+    assert !card.bound
+
+    // Owner binds on shift-right-click
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_block(), .Some(.NetworkReceiver), -1i32, 10i32, 70i32, -20i32, 1u64, 1u64, mgrs) == .Bound
+    assert card.bound && card.dim == -1i32 && card.x == 10i32 && card.y == 70i32 && card.z == -20i32
+
+    // Invalid target does not wipe existing bind
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_block(), .Some(.Controller), 0i32, 0i32, 0i32, 0i32, 1u64, 1u64, mgrs) == .InvalidTarget
+    assert card.bound && card.dim == -1i32
+
+    // Shift-right-click in air clears
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_air(), .None, 0i32, 0i32, 0i32, 0i32, 1u64, 1u64, mgrs) == .Cleared
+    assert !card.bound
+    assert handle_network_card_item_action(mut card, RsItemUseFlags.sneak_air(), .None, 0i32, 0i32, 0i32, 0i32, 1u64, 1u64, mgrs) == .NoAction
+}
+
+test "phase2_configuration_card_copy_paste_compatibility_and_security" {
+    let mgrs: [SecurityManager; 1] = [
+        SecurityManager.new(1u64, 1u64, PERM_INSERT, true),
+    ]
+    let card: ConfigurationCard = ConfigurationCard.empty()
+
+    let src: RsDeviceConfig = RsDeviceConfig.default_for(.ExternalStorage)
+    src.redstone_mode = .High
+    src.whitelist = true
+    src.exact_mode = false
+    src.priority = 123i32
+    src.access_mode = storage.ACCESS_EXTRACT_ONLY
+    src.domain_mask = storage.KIND_MASK_ITEM
+    src.filters[0u64] = p2t_ikey(11u32)
+    src.filters[1u64] = p2t_ikey(22u32)
+    src.filter_count = 2u8
+
+    // Denied without PERM_MODIFY
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.sneak_block(), mut src, 9u64, 9u64, mgrs) == .Denied
+    assert !card.has_config
+
+    // Empty card cannot paste
+    let dst_same: RsDeviceConfig = RsDeviceConfig.default_for(.ExternalStorage)
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.click_block(), mut dst_same, 1u64, 1u64, mgrs) == .Empty
+
+    // Owner copies
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.sneak_block(), mut src, 1u64, 1u64, mgrs) == .Copied
+    assert card.has_config
+
+    // Paste to same kind transfers all fields
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.click_block(), mut dst_same, 1u64, 1u64, mgrs) == .Pasted
+    assert dst_same.redstone_mode == .High && dst_same.whitelist && !dst_same.exact_mode
+    assert dst_same.priority == 123i32 && dst_same.access_mode == storage.ACCESS_EXTRACT_ONLY
+    assert dst_same.filters[0u64] == p2t_ikey(11u32) && dst_same.filters[1u64] == p2t_ikey(22u32)
+
+    // Paste across compatible logistics family (`ExternalStorage` -> `Exporter`)
+    let dst_exp: RsDeviceConfig = RsDeviceConfig.default_for(.Exporter)
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.click_block(), mut dst_exp, 1u64, 1u64, mgrs) == .Pasted
+    assert dst_exp.redstone_mode == .High && !dst_exp.exact_mode && dst_exp.filters[0u64] == p2t_ikey(11u32)
+
+    // Incompatible kind rejected without mutation (`ExternalStorage` -> `Crafter`)
+    let dst_crf: RsDeviceConfig = RsDeviceConfig.default_for(.Crafter)
+    dst_crf.crafter_lock_mode = 4u8
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.click_block(), mut dst_crf, 1u64, 1u64, mgrs) == .Incompatible
+    assert dst_crf.crafter_lock_mode == 4u8
+
+    // Unsupported block (`MachineCasing`) rejected
+    let casing: RsDeviceConfig = RsDeviceConfig.default_for(.MachineCasing)
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.sneak_block(), mut casing, 1u64, 1u64, mgrs) == .Incompatible
+
+    // Shift-air clears card
+    assert handle_configuration_card_config_action(mut card, RsItemUseFlags.sneak_air(), mut dst_same, 1u64, 1u64, mgrs) == .Cleared
+    assert !card.has_config
+
+    // Live RsNodePool copy/paste between two ExternalStorage nodes
+    let pool: RsNodePool = RsNodePool.new()
+    let p2: Phase2State = Phase2State.new()
+    let n1: u32 = RsNodePool.add_external_storage(mut pool, 0i32, 1i32, 64i32, 0i32, RS_COLOR_GRAY, 1u32, 0u32, 55i32, storage.ACCESS_INSERT_ONLY)
+    let n2: u32 = RsNodePool.add_external_storage(mut pool, 0i32, 2i32, 64i32, 0i32, RS_COLOR_GRAY, 2u32, 1u32, 0i32, storage.ACCESS_BOTH)
+    let _: bool = RsNodePool.set_redstone_mode(mut pool, n1, .Low)
+    assert handle_configuration_card_node_action(mut card, RsItemUseFlags.sneak_block(), 0i32, 1i32, 64i32, 0i32, 1u64, 1u64, mut pool, mut p2) == .Copied
+    assert handle_configuration_card_node_action(mut card, RsItemUseFlags.click_block(), 0i32, 2i32, 64i32, 0i32, 1u64, 1u64, mut pool, mut p2) == .Pasted
+    let pi2: u64 = pool.payload_idx[n2.to_u64()].to_u64()
+    assert pool.ext_priorities[pi2] == 55i32 && pool.ext_access_mode[pi2] == storage.ACCESS_INSERT_ONLY && pool.redstone_mode[n2.to_u64()] == .Low
+}
+
+test "phase2_security_card_and_multi_manager_intersection" {
+    let m1: SecurityManager = SecurityManager.new(1u64, 1u64, PERM_INSERT | PERM_EXTRACT, true)
+    let m2: SecurityManager = SecurityManager.new(2u64, 2u64, PERM_INSERT | PERM_MODIFY, true)
+    let m3: SecurityManager = SecurityManager.new(3u64, 3u64, PERM_NONE, false)
+    let mgrs: [SecurityManager; 3] = [move m1, move m2, move m3]
+    // Active managers intersect: only PERM_INSERT shared for guest (9, 9); inactive m3 ignored
+    assert effective_network_perms(mgrs, 9u64, 9u64) == PERM_INSERT
+    assert has_network_perm(mgrs, 9u64, 9u64, PERM_INSERT)
+    assert !has_network_perm(mgrs, 9u64, 9u64, PERM_EXTRACT)
+
+    let sc: SecurityCard = SecurityCard.unbound()
+    assert handle_security_card_item_action(mut sc, false, 9u64, 9u64, PERM_INSERT, mgrs) == .NoAction
+    assert handle_security_card_item_action(mut sc, true, 0u64, 0u64, PERM_INSERT, mgrs) == .InvalidPlayer
+    assert handle_security_card_item_action(mut sc, true, 9u64, 9u64, PERM_INSERT, mgrs) == .Bound
+    assert SecurityCard.is_bound(sc) && sc.uuid_lo == 9u64
+    // Another player without PERM_SECURITY cannot clear (9, 9)'s card
+    assert handle_security_card_item_action(mut sc, true, 8u64, 8u64, PERM_NONE, mgrs) == .Denied
+    assert SecurityCard.is_bound(sc)
+    // Self-clear succeeds
+    assert handle_security_card_item_action(mut sc, true, 9u64, 9u64, PERM_NONE, mgrs) == .Cleared
+    assert !SecurityCard.is_bound(sc)
+}
+
+test "phase2_wireless_terminals_range_booster_fe_and_security" {
+    let txs: [WirelessTransmitter; 1] = [
+        WirelessTransmitter.new(0i32, 0i32, 64i32, 0i32, 2u8, true),
+    ]
+    let mgr: SecurityManager = SecurityManager.new(1u64, 1u64, PERM_NONE, true)
+    SecurityManager.set_card(mut mgr, SecurityCard.new(0u64, 2u64, PERM_INSERT))
+    SecurityManager.set_card(mut mgr, SecurityCard.new(0u64, 3u64, PERM_AUTOCRAFT))
+    let mgrs: [SecurityManager; 1] = [move mgr]
+
+    let env_owner: RsWirelessEnv = RsWirelessEnv { player_dim: 0i32, px: 32i32, py: 64i32, pz: 0i32, actor_hi: 1u64, actor_lo: 1u64, network_active: true }
+    let ctrl_pos: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+
+    let grid: WirelessTerminal = WirelessTerminal.new(.Grid, false)
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_owner, txs, mgrs) == .UnboundTerminal
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.sneak_block(), .Some(.MachineCasing), ctrl_pos, env_owner, txs, mgrs) == .InvalidTarget
+    let env_guest: RsWirelessEnv = RsWirelessEnv { player_dim: 0i32, px: 0i32, py: 64i32, pz: 0i32, actor_hi: 0u64, actor_lo: 2u64, network_active: true }
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.sneak_block(), .Some(.Controller), ctrl_pos, env_guest, txs, mgrs) == .PermissionDenied
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.sneak_block(), .Some(.Controller), ctrl_pos, env_owner, txs, mgrs) == .Bound
+    assert grid.bound
+    // Shift-air preserves bind
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.sneak_air(), .None, ctrl_pos, env_owner, txs, mgrs) == .NoAction
+    assert grid.bound
+
+    // Insufficient FE (0 < 10)
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_owner, txs, mgrs) == .InsufficientEnergy
+    assert WirelessTerminal.charge(mut grid, 25i64) == 25i64
+
+    // Exact boundary distance 32 succeeds and drains 10 FE
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_owner, txs, mgrs) == .OpenedGrid
+    assert grid.energy == 15i64
+
+    // Distance 33 fails without draining FE
+    let env_far: RsWirelessEnv = RsWirelessEnv { player_dim: 0i32, px: 33i32, py: 64i32, pz: 0i32, actor_hi: 1u64, actor_lo: 1u64, network_active: true }
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_far, txs, mgrs) == .OutOfRange
+    assert grid.energy == 15i64
+
+    // Cross-dimension blocked without InfinityBooster, allowed with it
+    let env_nether: RsWirelessEnv = RsWirelessEnv { player_dim: -1i32, px: 9000i32, py: 64i32, pz: -9000i32, actor_hi: 1u64, actor_lo: 1u64, network_active: true }
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_nether, txs, mgrs) == .OutOfRange
+    grid.infinity_booster = true
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_nether, txs, mgrs) == .OpenedGrid
+    assert grid.energy == 5i64
+
+    // Inactive transmitter still blocks even with InfinityBooster
+    let off_txs: [WirelessTransmitter; 1] = [WirelessTransmitter.new(0i32, 0i32, 64i32, 0i32, 4u8, false)]
+    assert validate_wireless_terminal_access(mut grid, -1i32, 0i32, 64i32, 0i32, 1u64, 1u64, PERM_NONE, 0i64, true, off_txs, mgrs) == .OutOfRange
+
+    // Network offline rejected
+    let env_off: RsWirelessEnv = RsWirelessEnv { player_dim: 0i32, px: 0i32, py: 64i32, pz: 0i32, actor_hi: 1u64, actor_lo: 1u64, network_active: false }
+    assert handle_wireless_terminal_item_action(mut grid, RsItemUseFlags.click_air(), .None, ctrl_pos, env_off, txs, mgrs) == .NetworkOffline
+
+    // Guest (0, 2) has PERM_INSERT (can open grid) but lacks PERM_EXTRACT (action denied)
+    assert validate_wireless_terminal_access(mut grid, 0i32, 0i32, 64i32, 0i32, 0u64, 2u64, PERM_INSERT, 0i64, true, txs, mgrs) == .Allowed
+    assert validate_wireless_terminal_access(mut grid, 0i32, 0i32, 64i32, 0i32, 0u64, 2u64, PERM_EXTRACT, 0i64, true, txs, mgrs) == .PermissionDenied
+
+    // WirelessAutocraftingMonitor requires PERM_AUTOCRAFT
+    let mon: WirelessTerminal = WirelessTerminal.new(.AutocraftingMonitor, true)
+    WirelessTerminal.bind(mut mon, 0i32, 0i32, 64i32, 0i32)
+    assert handle_wireless_terminal_item_action(mut mon, RsItemUseFlags.click_air(), .None, ctrl_pos, env_guest, txs, mgrs) == .PermissionDenied
+    let env_auto: RsWirelessEnv = RsWirelessEnv { player_dim: 0i32, px: 0i32, py: 64i32, pz: 0i32, actor_hi: 0u64, actor_lo: 3u64, network_active: true }
+    assert handle_wireless_terminal_item_action(mut mon, RsItemUseFlags.click_air(), .None, ctrl_pos, env_auto, txs, mgrs) == .OpenedAutocraftingMonitor
+    assert mon.energy == WIRELESS_TERMINAL_CAPACITY
+}
+
+test "phase2_hook_item_action_mailbox_roundtrip" {
+    assert RS_ITEM_ACTION_HOOK_BIT == wire.HOOK_ITEM_ACTION
+    let (ux, uy, uz): (i32, i32, i32) = rs_unpack_block_pos(marrow.pack_block_pos(-1234i32, -48i32, 5678i32))
+    assert ux == -1234i32 && uy == -48i32 && uz == 5678i32
+
+    let pool: RsNodePool = RsNodePool.new()
+    let _: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.NetworkReceiver, 0i32, 5i32, 64i32, -3i32, RS_COLOR_LIGHT_BLUE)
+    let p2: Phase2State = Phase2State.new()
+    p2.transmitters.push(WirelessTransmitter.new(0i32, 0i32, 64i32, 0i32, 0u8, true))
+
+    let frame: [u8; 1600] = [0u8; 1600]
+    let held: RsHandheldActionState = RsHandheldActionState {
+        terminal: WirelessTerminal.new(.Grid, false)
+        network_card: NetworkCard.unbound()
+        config_card: ConfigurationCard.empty()
+        security_card: SecurityCard.unbound()
+    }
+    // Short frame ignored safely
+    let r_short: RsHookItemActionResult = rs_handle_hook_item_action(mut frame[0u64..16u64], mut pool, mut p2, 1u64, 1u64, true, mut held)
+    assert !r_short.handled && r_short.action_res == RS_ACTION_RES_PASS
+
+    // Bind NetworkCard via mailbox
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, rs_canonical_item_key(RS_NETWORK_CARD).id_hash)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(5i32, 64i32, -3i32))
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK
+    wire.put_i32_le(mut frame, wire.HF_DIMENSION_ID, 0i32)
+    let r_nc: RsHookItemActionResult = rs_handle_hook_item_action(mut frame, mut pool, mut p2, 1u64, 1u64, true, mut held)
+    assert r_nc.handled && r_nc.action_res == RS_ACTION_RES_SUCCESS && held.network_card.bound
+    assert wire.get_u16_le(frame, wire.HF_COMBAT_LOOT_ACTION_RES) == RS_ACTION_RES_SUCCESS
+
+    // Open Creative WirelessGrid via mailbox
+    WirelessTerminal.bind(mut held.terminal, 0i32, 0i32, 64i32, 0i32)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, rs_canonical_item_key(RS_CREATIVE_WIRELESS_GRID).id_hash)
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = 0u8
+    wire.put_u64_le(mut frame, wire.HF_PLAYER_BLOCK_POS, marrow.pack_block_pos(4i32, 64i32, 0i32))
+    let r_wg: RsHookItemActionResult = rs_handle_hook_item_action(mut frame, mut pool, mut p2, 1u64, 1u64, true, mut held)
+    assert r_wg.handled && r_wg.action_res == RS_ACTION_RES_SUCCESS && r_wg.opened_screen_id == RS_SCREEN_GRID
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p2t_ext_hot_paths_no_alloc(
+    txs: [WirelessTransmitter],
+    mgrs: [SecurityManager],
+) -> u32 {
+    let hits: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 128u32 {
+        if in_wireless_range_with_booster(txs, -1i32, 999i32, 64i32, -999i32, true) {
+            hits += 1u32
+        }
+        if has_network_perm(mgrs, 1u64, 2u64, PERM_INSERT) {
+            hits += 1u32
+        }
+        i += 1u32
+    }
+    hits
+}
+
+test "phase2_ext_zero_alloc_hot_paths_budget" {
+    let txs: [WirelessTransmitter; 1] = [WirelessTransmitter.new(0i32, 0i32, 64i32, 0i32, 1u8, true)]
+    let mgrs: [SecurityManager; 1] = [SecurityManager.new(1u64, 2u64, PERM_NONE, true)]
+    assert p2t_ext_hot_paths_no_alloc(txs, mgrs) == 256u32
+}
