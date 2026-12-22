@@ -39,7 +39,7 @@ export interface FpsGroup {
 export const FPS_GROUPS: FpsGroup[] = [
   {
     id: "rtx-1080",
-    label: "1080p",
+    label: "RTX 5070 Ti (1080p)",
     detail: "RTX 5070 Ti · 1920×1080 · 12 chunks",
     rows: [
       { pack: "MakeUp UltraFast", marrow: "1,212.3", iris: "750.9", ratio: "1.61×" },
@@ -52,7 +52,7 @@ export const FPS_GROUPS: FpsGroup[] = [
   },
   {
     id: "rtx-1440",
-    label: "3440×1440",
+    label: "RTX 5070 Ti (3440×1440)",
     detail: "RTX 5070 Ti · 3440×1421 actual · 12 chunks",
     rows: [
       { pack: "MakeUp UltraFast", marrow: "665.7", iris: "271.4", ratio: "2.45×" },
@@ -65,7 +65,7 @@ export const FPS_GROUPS: FpsGroup[] = [
   },
   {
     id: "m4-1080",
-    label: "M4 Air",
+    label: "Apple M4 Air",
     detail: "Apple M4 MacBook Air · 1920×1080 · 12 chunks",
     rows: [
       { pack: "MakeUp UltraFast", marrow: "196.4", iris: "84.9", ratio: "2.31×" },

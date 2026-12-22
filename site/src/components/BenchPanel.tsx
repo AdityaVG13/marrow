@@ -5,9 +5,10 @@ type BenchTab = "native" | "fps" | "startup";
 
 export function BenchPanel() {
   const [tab, setTab] = useState<BenchTab>("native");
-  const [fpsId, setFpsId] = useState(FPS_GROUPS[0].id);
+  const orderedFps = [...FPS_GROUPS].sort((a, b) => (a.id === "m4-1080" ? -1 : b.id === "m4-1080" ? 1 : 0));
+  const [fpsId, setFpsId] = useState("m4-1080");
 
-  const activeFps = FPS_GROUPS.find((g) => g.id === fpsId) ?? FPS_GROUPS[0];
+  const activeFps = orderedFps.find((g) => g.id === fpsId) ?? orderedFps[0];
 
   return (
     <div className="numbers">
@@ -31,7 +32,7 @@ export function BenchPanel() {
             data-active={tab === "fps"}
             onClick={() => setTab("fps")}
           >
-            RTX 5070 Ti
+            Frame rate
           </button>
           <button
             type="button"
@@ -47,7 +48,7 @@ export function BenchPanel() {
 
         {tab === "fps" && (
           <div className="whispers" role="group" aria-label="Hardware and resolution">
-            {FPS_GROUPS.map((g) => (
+            {orderedFps.map((g) => (
               <button
                 key={g.id}
                 type="button"
