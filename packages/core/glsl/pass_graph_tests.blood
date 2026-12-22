@@ -839,3 +839,230 @@ test "inactive spliced line markers are ignored while generated include boundari
         _ => assert false,
     }
 }
+
+priv fn pgt_find_pass(g: CompiledPassGraph, stage: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < g.passes.len() {
+        if g.passes[i].stage == stage {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "pass_graph parses RENDERTARGETS and DRAWBUFFERS strictly from active branches" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let open: str = "/\x2A"
+    let close: str = "\x2A/"
+
+    // 1. Inactive #ifdef UNDEFINED RENDERTARGETS: 7 is ignored; #else RENDERTARGETS: 0,1 wins.
+    let m1: SourceMap = SourceMap.new()
+    m1.insert("shaders/gbuffers_terrain.vsh", vsh)
+    let f1: std.bytes.Bytes = std.bytes.Bytes.new()
+    f1.push_str("#version 330 core\n#ifdef UNDEFINED\n")
+    f1.push_str(pgt_block_comment(" RENDERTARGETS: 7 "))
+    f1.push_str("\n#else\n")
+    f1.push_str(pgt_block_comment(" RENDERTARGETS: 0,1 "))
+    f1.push_str("\n#endif\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    m1.insert("shaders/gbuffers_terrain.fsh", bytes_buf_to_str(f1))
+
+    // 2. Shared #include picks RENDERTARGETS:1,8,15,2 when HAND is defined and 1,8,15 otherwise.
+    let shared: std.bytes.Bytes = std.bytes.Bytes.new()
+    shared.push_str("#if defined HAND || defined ENTITIES || defined BLOCKENTITIES\n")
+    shared.push_str(pgt_block_comment(" RENDERTARGETS:1,8,15,2 "))
+    shared.push_str("\n#else\n")
+    shared.push_str(pgt_block_comment(" RENDERTARGETS:1,8,15 "))
+    shared.push_str("\n#endif\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    m1.insert("shaders/dimensions/all_solid.fsh", bytes_buf_to_str(shared))
+    m1.insert("shaders/world0/gbuffers_hand.vsh", vsh)
+    m1.insert("shaders/world0/gbuffers_hand.fsh", "#version 330 core\n#define HAND\n#include \"/dimensions/all_solid.fsh\"\n")
+    m1.insert("shaders/world0/gbuffers_water.vsh", vsh)
+    m1.insert("shaders/world0/gbuffers_water.fsh", "#version 330 core\n#include \"/dimensions/all_solid.fsh\"\n")
+
+    // 3. Inactive RENDERTARGETS never overrides active DRAWBUFFERS; nested #if 0 stays excluded.
+    let c0: std.bytes.Bytes = std.bytes.Bytes.new()
+    c0.push_str("#version 330 core\n")
+    c0.push_str(pgt_block_comment(" DRAWBUFFERS:02 "))
+    c0.push_str("\n#ifdef UNDEFINED\n")
+    c0.push_str(pgt_block_comment(" RENDERTARGETS: 7 "))
+    c0.push_str("\n#endif\n#if 1\n#if 0\n")
+    c0.push_str(pgt_block_comment(" RENDERTARGETS: 9 "))
+    c0.push_str("\n")
+    c0.push_str(pgt_block_comment(" DRAWBUFFERS:5 "))
+    c0.push_str("\n#endif\n#endif\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    m1.insert("shaders/composite.vsh", vsh)
+    m1.insert("shaders/composite.fsh", bytes_buf_to_str(c0))
+
+    // 4. Nested #if 0 with logical line splices (hiding #endif inside //, splitting #if and DRAWBUFFERS).
+    let c1: std.bytes.Bytes = std.bytes.Bytes.new()
+    c1.push_str("#version 330 core\n#if 1 && \\\n    1\n")
+    c1.push_str("#if 0\n// keep skipped \\\n#endif\n")
+    c1.push_str(pgt_block_comment(" RENDERTARGETS: 6 "))
+    c1.push_str("\n#endif\n/\\\n\x2A DRAWBUFFERS:\\\n13 \x2A\\\n/\n")
+    c1.push_str("#else\n")
+    c1.push_str(pgt_block_comment(" DRAWBUFFERS:4 "))
+    c1.push_str("\n#endif\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    m1.insert("shaders/composite1.vsh", vsh)
+    m1.insert("shaders/composite1.fsh", bytes_buf_to_str(c1))
+
+    // 5. Inactive #include containing RENDERTARGETS: 11 and inline comment before #else/#endif.
+    m1.insert("shaders/lib/dead_rt.glsl", "${open} RENDERTARGETS: 11 ${close}\n")
+    let c2: std.bytes.Bytes = std.bytes.Bytes.new()
+    c2.push_str("#version 330 core\n#if 0\n#include \"/lib/dead_rt.glsl\"\n#endif\n")
+    c2.push_str("#if 1\n${open} RENDERTARGETS: 0,3 ${close} #else\n")
+    c2.push_str("${open} RENDERTARGETS: 5 ${close} #endif\nvoid main() {}\n")
+    m1.insert("shaders/composite2.vsh", vsh)
+    m1.insert("shaders/composite2.fsh", bytes_buf_to_str(c2))
+
+    // 6. Shadow pass whose only directive is inside #if 0 keeps count == 0 and no shadowcolor bit.
+    m1.insert("shaders/shadow.vsh", vsh)
+    m1.insert("shaders/shadow.fsh", "#version 330 core\n#if 0\n${open} RENDERTARGETS: 0 ${close}\n#endif\nvoid main() {}\n")
+
+    // 7. Final pass still keeps count == 0 and write_colortex_mask == 0.
+    m1.insert("shaders/final.vsh", vsh)
+    m1.insert("shaders/final.fsh", "#version 330 core\n${open} RENDERTARGETS: 0,1 ${close}\nvoid main() {}\n")
+
+    let g1: CompiledPassGraph = match compile_shaderpack_map(m1, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+
+    if pgt_find_pass(g1, "gbuffers_terrain") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 2u8
+        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 1i8
+        assert p.write_colortex_mask == 3u16
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "gbuffers_hand") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 4u8
+        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 8i8
+        assert p.draw_buffers[2u64] == 15i8 && p.draw_buffers[3u64] == 2i8
+        let want: u16 = (1u16 << 1u16) | (1u16 << 8u16) | (1u16 << 15u16) | (1u16 << 2u16)
+        assert p.write_colortex_mask == want
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "gbuffers_water") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 3u8
+        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 8i8
+        assert p.draw_buffers[2u64] == 15i8
+        let want: u16 = (1u16 << 1u16) | (1u16 << 8u16) | (1u16 << 15u16)
+        assert p.write_colortex_mask == want
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "composite") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 2u8
+        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 2i8
+        assert p.write_colortex_mask == 5u16
+        assert p.flip_mask == 5u16
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "composite1") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 2u8
+        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 3i8
+        assert p.write_colortex_mask == 10u16
+        assert p.flip_mask == 10u16
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "composite2") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 2u8
+        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 3i8
+        assert p.write_colortex_mask == 9u16
+        assert p.flip_mask == 9u16
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "shadow") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 0u8
+        assert p.shadow_mask == SHADOW_TEX0_BIT
+    } else {
+        assert false
+    }
+
+    if pgt_find_pass(g1, "final") is .Some(idx) {
+        let p: ShaderPass = g1.passes[idx].clone()
+        assert p.draw_buffer_count == 0u8
+        assert p.write_colortex_mask == 0u16
+    } else {
+        assert false
+    }
+
+    // None of the inactive-only targets (4, 5, 6, 7, 9, 11) leaked into aggregate masks.
+    let forbidden: u16 = (1u16 << 4u16) | (1u16 << 5u16) | (1u16 << 6u16)
+        | (1u16 << 7u16) | (1u16 << 9u16) | (1u16 << 11u16)
+    assert (g1.used_colortex_mask & forbidden) == 0u16
+    assert (g1.any_flipped_mask & forbidden) == 0u16
+    assert g1.used_shadow_mask == SHADOW_TEX0_BIT
+}
+
+test "pass_graph draw buffers respect default MC_NORMAL_MAP off, macro_env opt-in, and overrides" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/gbuffers_terrain.vsh", vsh)
+    let f_pbr: std.bytes.Bytes = std.bytes.Bytes.new()
+    f_pbr.push_str("#version 330 core\n#ifdef MC_NORMAL_MAP\n")
+    f_pbr.push_str(pgt_block_comment(" RENDERTARGETS: 0,1,2 "))
+    f_pbr.push_str("\n#else\n")
+    f_pbr.push_str(pgt_block_comment(" RENDERTARGETS: 0 "))
+    f_pbr.push_str("\n#endif\nvoid main() {}\n")
+    m.insert("shaders/gbuffers_terrain.fsh", bytes_buf_to_str(f_pbr))
+
+    m.insert("shaders/composite.vsh", vsh)
+    let f_opt: std.bytes.Bytes = std.bytes.Bytes.new()
+    f_opt.push_str("#version 330 core\n#define EXTRA_RT // [true false]\n")
+    f_opt.push_str("#ifdef EXTRA_RT\n")
+    f_opt.push_str(pgt_block_comment(" DRAWBUFFERS:04 "))
+    f_opt.push_str("\n#endif\nvoid main() {}\n")
+    m.insert("shaders/composite.fsh", bytes_buf_to_str(f_opt))
+
+    // Default env leaves MC_NORMAL_MAP undefined; EXTRA_RT starts enabled.
+    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert g_def.passes[0u64].draw_buffer_count == 1u8
+    assert g_def.passes[0u64].draw_buffers[0u64] == 0i8
+    assert g_def.passes[1u64].draw_buffer_count == 2u8
+    assert g_def.passes[1u64].draw_buffers[0u64] == 0i8
+    assert g_def.passes[1u64].draw_buffers[1u64] == 4i8
+
+    // Enabling normal_map in macro_env activates 0,1,2; disabling EXTRA_RT falls back to default [0].
+    let p_env: Map<str, str> = Map.new<str, str>()
+    let m_env: Map<str, str> = Map.new<str, str>()
+    let cfg: BuiltinMacroConfig = BuiltinMacroConfig.defaults(12101u32, 330u32)
+    cfg.normal_map = true
+    seed_builtin_macros(mut m_env, cfg)
+    let ovs: [OptionOverride; 1] = [OptionOverride.disable("EXTRA_RT")]
+    let g_opt: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", ovs, p_env, m_env) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert g_opt.passes[0u64].draw_buffer_count == 3u8
+    assert g_opt.passes[0u64].draw_buffers[0u64] == 0i8
+    assert g_opt.passes[0u64].draw_buffers[1u64] == 1i8
+    assert g_opt.passes[0u64].draw_buffers[2u64] == 2i8
+    assert g_opt.passes[1u64].draw_buffer_count == 1u8
+    assert g_opt.passes[1u64].draw_buffers[0u64] == 0i8
+    assert g_opt.passes[1u64].write_colortex_mask == 1u16
+    assert g_opt.passes[1u64].flip_mask == 1u16
+}
