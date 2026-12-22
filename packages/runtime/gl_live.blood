@@ -1,6 +1,6 @@
 namespace runtime
 
-// Live `gl_api.GlDispatch` layer delegating all 98 methods to `sys.SysC.msys_gl_*`
+// Live `gl_api.GlDispatch` layer delegating all 101 methods to `sys.SysC.msys_gl_*`
 // (and `RtC.mrt_gl_*` for the five OpenGL entry points not yet exposed on `sys.SysC`).
 
 priv const GL_LIVE_I64_MAX_U64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
@@ -50,6 +50,10 @@ pub layer LiveGlDispatch: gl_api.GlDispatch needs { sys.SysC, RtC } {
 
     fn set_blend(enabled: i32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
         sys.SysC.msys_gl_set_blend(enabled, src_rgb, dst_rgb, src_alpha, dst_alpha)
+    }
+
+    fn set_depth_state(test_enabled: i32, write_mask: i32) {
+        sys.SysC.msys_gl_set_depth_state(test_enabled, write_mask)
     }
 
     fn set_draw_buffer_blend(
@@ -131,6 +135,14 @@ pub layer LiveGlDispatch: gl_api.GlDispatch needs { sys.SysC, RtC } {
 
     fn uniform_1iv(loc: i32, vals: [i32]) {
         sys.SysC.msys_gl_uniform_1iv(loc, vals)
+    }
+
+    fn uniform_2iv(loc: i32, vals: [i32]) {
+        sys.SysC.msys_gl_uniform_2iv(loc, vals)
+    }
+
+    fn uniform_1fv(loc: i32, vals: [f32]) {
+        sys.SysC.msys_gl_uniform_1fv(loc, vals)
     }
 
     fn uniform_2fv(loc: i32, vals: [f32]) {
@@ -638,6 +650,12 @@ priv struct RtGlAux {
     pub agent_key_tap: [u64; 8]
     pub agent_key_last_mirrored: [u64; 8]
     pub agent_key_mirror_active: bool
+    /// Bitmask of built-in mod slots (`0..BUILTIN_MOD_COUNT`) shadowed by mounted `.clot` entries.
+    pub builtin_shadowed_mask: u8
+    /// Maps 1-based `HostBridge` `GpuV2.mesh_upload_v32` handles to `batch3d` mesh slot IDs.
+    pub batch3d_mesh_map: Map<u32, u32>
+    /// Reusable scratch buffer for packing `u32` triangle indices into little-endian bytes.
+    pub batch3d_idx_scratch: Vec<u8>
 }
 
 priv fn rt_gl_aux_empty_labels() -> Vec<str> {
@@ -686,6 +704,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         agent_key_tap: [0u64; 8],
         agent_key_last_mirrored: [0u64; 8],
         agent_key_mirror_active: false,
+        builtin_shadowed_mask: 0u8,
+        batch3d_mesh_map: Map.new<u32, u32>(),
+        batch3d_idx_scratch: Vec.new<u8>(),
     }
 }
 
@@ -743,6 +764,9 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.agent_key_tap = [0u64; 8]
     aux.agent_key_last_mirrored = [0u64; 8]
     aux.agent_key_mirror_active = false
+    aux.builtin_shadowed_mask = 0u8
+    aux.batch3d_mesh_map.clear()
+    aux.batch3d_idx_scratch.clear()
 }
 
 priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
@@ -918,6 +942,310 @@ priv fn rt_gl_aux_ensure_batch3d_gpu() -> bool needs { gl_api.GlDispatch, RtC } 
     true
 }
 
+priv fn rt_gl_aux_is_builtin_shadowed(slot: u32) -> bool needs { RtC } {
+    if slot >= BUILTIN_MOD_COUNT {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    ((aux.builtin_shadowed_mask.to_u32() >> slot) & 1u32) != 0u32
+}
+
+priv fn rt_gl_aux_has_mapped_meshes() -> bool needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    aux.batch3d_mesh_map.len() > 0u64
+}
+
+priv fn rt_gl_aux_has_mapped_mesh(mod_mid: u32) -> bool needs { RtC } {
+    if mod_mid == 0u32 {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    aux.batch3d_mesh_map.lookup(mod_mid).is_some()
+}
+
+priv fn rt_gl_aux_ensure_batch3d_ready(mut aux: RtGlAux) -> bool needs { gl_api.GlDispatch } {
+    if aux.batch3d.ready {
+        return true
+    }
+    if !gl_api.GlDispatch.ready() {
+        return false
+    }
+    let saved_add: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
+        mut aux.batch3d.beams.builder,
+        gpu.WireframeBuilder.new(),
+    )
+    let saved_alp: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
+        mut aux.batch3d.beams_alpha.builder,
+        gpu.WireframeBuilder.new(),
+    )
+    let saved_cam: [f64; 3] = aux.batch3d.cam_pos
+    let saved_cull: bool = aux.batch3d.culling_enabled
+    let saved_frustum: math.Frustum = aux.batch3d.frustum
+    let init_b: gpu.Batch3D = gpu.Batch3D.init()
+    if !init_b.ready {
+        aux.batch3d.beams.builder = move saved_add
+        aux.batch3d.beams_alpha.builder = move saved_alp
+        return false
+    }
+    init_b.beams.builder = move saved_add
+    init_b.beams_alpha.builder = move saved_alp
+    init_b.cam_pos = saved_cam
+    init_b.culling_enabled = saved_cull
+    init_b.frustum = saved_frustum
+    aux.batch3d = move init_b
+    true
+}
+
+priv fn rt_gl_aux_push_beam_calls(mut b3d: gpu.Batch3D, calls: Vec<marrow.BeamDrawCall>) {
+    let di: u64 = 0u64
+    while di < calls.len() {
+        let add_call: bool = calls[di].additive
+        let si: u64 = 0u64
+        while si < calls[di].segments.len() {
+            let s: marrow.BeamSegment = calls[di].segments[si]
+            let gseg: gpu.BeamSegment = gpu.BeamSegment {
+                rel_start: s.rel_start,
+                width: s.width,
+                rel_end: s.rel_end,
+                glow_or_dash: s.glow_or_dash,
+                rgba_start: s.rgba_start,
+                rgba_end: s.rgba_end,
+                uv_flags: s.uv_flags,
+            }
+            if add_call || (s.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) != 0u16 {
+                if b3d.beams.builder.segment_count < MAX_BEAM_SEGMENTS_PER_FRAME {
+                    gpu.Batch3D.beam_draw_segment(mut b3d, gseg, true)
+                }
+            } else if b3d.beams_alpha.builder.segment_count < MAX_BEAM_SEGMENTS_PER_FRAME {
+                gpu.Batch3D.beam_draw_segment(mut b3d, gseg, false)
+            }
+            si += 1u64
+        }
+        di += 1u64
+    }
+}
+
+priv fn rt_gl_aux_drain_bridge_3d(bh: u64, gl_ready: bool) needs { gl_api.GlDispatch, RtC } {
+    if !gl_ready || bh == 0u64 {
+        return
+    }
+    let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+    if b0.pending_mesh_uploads.len() == 0u64
+        && b0.pending_mesh_unregisters.len() == 0u64
+        && b0.sim.mesh_draws.len() == 0u64
+        && b0.sim.beam_draws.len() == 0u64
+        && b0.sim.volumetric_beams.len() == 0u64
+        && b0.sim.particle_draws.len() == 0u64
+    {
+        std.hot.box_put<HostBridge>(bh, move b0)
+        return
+    }
+    let uploads: Vec<marrow.MeshUploadV32> = std.mem.replace<Vec<marrow.MeshUploadV32>>(
+        mut b0.pending_mesh_uploads,
+        Vec.new<marrow.MeshUploadV32>(),
+    )
+    let unregs: Vec<u32> = std.mem.replace<Vec<u32>>(
+        mut b0.pending_mesh_unregisters,
+        Vec.new<u32>(),
+    )
+    let mesh_draws: Vec<marrow.MeshDrawCall> = std.mem.replace<Vec<marrow.MeshDrawCall>>(
+        mut b0.sim.mesh_draws,
+        Vec.new<marrow.MeshDrawCall>(),
+    )
+    let beam_draws: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
+        mut b0.sim.beam_draws,
+        Vec.new<marrow.BeamDrawCall>(),
+    )
+    let vol_beams: Vec<marrow.BeamDrawCall> = std.mem.replace<Vec<marrow.BeamDrawCall>>(
+        mut b0.sim.volumetric_beams,
+        Vec.new<marrow.BeamDrawCall>(),
+    )
+    let particle_draws: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(
+        mut b0.sim.particle_draws,
+        Vec.new<marrow.ParticleDrawBatch>(),
+    )
+    std.hot.box_put<HostBridge>(bh, move b0)
+
+    let has_direct_work: bool = uploads.len() > 0u64
+        || beam_draws.len() > 0u64
+        || vol_beams.len() > 0u64
+        || particle_draws.len() > 0u64
+    let existing_ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if existing_ah == 0u64 && !has_direct_work {
+        if mesh_draws.len() > 0u64 {
+            let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+            br.sim.mesh_draws = move mesh_draws
+            std.hot.box_put<HostBridge>(bh, move br)
+        }
+        return
+    }
+
+    let ah: u64 = if existing_ah != 0u64 { existing_ah } else { rt_gl_aux_ensure_slot() }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    let has_mapped_work: bool = false
+    if !has_direct_work && aux.batch3d_mesh_map.len() > 0u64 {
+        let ui_chk: u64 = 0u64
+        while ui_chk < unregs.len() {
+            if aux.batch3d_mesh_map.lookup(unregs[ui_chk]).is_some() {
+                has_mapped_work = true
+                break
+            }
+            ui_chk += 1u64
+        }
+        if !has_mapped_work {
+            let mi_chk: u64 = 0u64
+            while mi_chk < mesh_draws.len() {
+                if aux.batch3d_mesh_map.lookup(mesh_draws[mi_chk].mesh_id).is_some() {
+                    has_mapped_work = true
+                    break
+                }
+                mi_chk += 1u64
+            }
+        }
+    }
+    if !has_direct_work && !has_mapped_work {
+        std.hot.box_put<RtGlAux>(ah, move aux)
+        if mesh_draws.len() > 0u64 {
+            let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+            br.sim.mesh_draws = move mesh_draws
+            std.hot.box_put<HostBridge>(bh, move br)
+        }
+        return
+    }
+
+    if !rt_gl_aux_ensure_batch3d_ready(mut aux) {
+        std.hot.box_put<RtGlAux>(ah, move aux)
+        let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+        br.pending_mesh_uploads = move uploads
+        br.pending_mesh_unregisters = move unregs
+        br.sim.mesh_draws = move mesh_draws
+        br.sim.beam_draws = move beam_draws
+        br.sim.volumetric_beams = move vol_beams
+        br.sim.particle_draws = move particle_draws
+        std.hot.box_put<HostBridge>(bh, move br)
+        return
+    }
+
+    let ri: u64 = 0u64
+    while ri < unregs.len() {
+        let mod_mid: u32 = unregs[ri]
+        if aux.batch3d_mesh_map.remove(mod_mid) is .Some(b3d_mid) && b3d_mid != 0u32 {
+            let _removed: bool = gpu.Batch3D.mesh_unregister(mut aux.batch3d, b3d_mid)
+        }
+        ri += 1u64
+    }
+
+    let ui: u64 = 0u64
+    while ui < uploads.len() {
+        let mod_mid: u32 = uploads[ui].mesh_id
+        if aux.batch3d_mesh_map.remove(mod_mid) is .Some(old_b3d_mid) && old_b3d_mid != 0u32 {
+            let _removed: bool = gpu.Batch3D.mesh_unregister(mut aux.batch3d, old_b3d_mid)
+        }
+        aux.batch3d_idx_scratch.clear()
+        let ii: u64 = 0u64
+        while ii < uploads[ui].indices.len() {
+            let iv: u32 = uploads[ui].indices[ii]
+            aux.batch3d_idx_scratch.push((iv & 0xFFu32).to_u8())
+            aux.batch3d_idx_scratch.push(((iv >> 8u32) & 0xFFu32).to_u8())
+            aux.batch3d_idx_scratch.push(((iv >> 16u32) & 0xFFu32).to_u8())
+            aux.batch3d_idx_scratch.push(((iv >> 24u32) & 0xFFu32).to_u8())
+            ii += 1u64
+        }
+        let b3d_mid: u32 = gpu.Batch3D.mesh_register(
+            mut aux.batch3d,
+            0u16,
+            uploads[ui].asset_hash,
+            uploads[ui].verts_32b.view_of(),
+            aux.batch3d_idx_scratch.view_of(),
+        )
+        if b3d_mid != 0u32 {
+            aux.batch3d_mesh_map.insert(mod_mid, b3d_mid)
+        }
+        ui += 1u64
+    }
+
+    let remaining_mesh_draws: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+    let mi: u64 = 0u64
+    while mi < mesh_draws.len() {
+        let call: marrow.MeshDrawCall = std.mem.replace<marrow.MeshDrawCall>(
+            mut mesh_draws[mi],
+            marrow.MeshDrawCall {
+                mesh_id: 0u32,
+                instances: Vec.new<marrow.MeshInstance>(),
+            },
+        )
+        if aux.batch3d_mesh_map.lookup(call.mesh_id) is .Some(b3d_mid) && b3d_mid != 0u32 {
+            let ji: u64 = 0u64
+            while ji < call.instances.len() {
+                let s: marrow.MeshInstance = call.instances[ji]
+                let ginst: gpu.MeshInstance = gpu.MeshInstance {
+                    rel_pos_sx: s.rel_pos_sx,
+                    quat: s.quat,
+                    scale_yz: s.scale_yz,
+                    uv_rect: s.uv_rect,
+                    rgba_le: s.rgba_le,
+                    light_mat: s.light_mat,
+                    meta: s.meta,
+                }
+                if gpu.Batch3D.queued_mesh_count(aux.batch3d) < MAX_MESH_INSTANCES_PER_FRAME {
+                    gpu.Batch3D.mesh_draw(mut aux.batch3d, b3d_mid, ginst)
+                }
+                ji += 1u64
+            }
+        } else {
+            remaining_mesh_draws.push(move call)
+        }
+        mi += 1u64
+    }
+
+    if beam_draws.len() > 0u64 {
+        rt_gl_aux_push_beam_calls(mut aux.batch3d, beam_draws)
+    }
+    if vol_beams.len() > 0u64 {
+        rt_gl_aux_push_beam_calls(mut aux.batch3d, vol_beams)
+    }
+
+    let pi: u64 = 0u64
+    while pi < particle_draws.len() {
+        let blend_raw: u8 = particle_draws[pi].blend
+        let gpu_blend: u32 = if blend_raw == 1u8 {
+            gpu.PARTICLE_BLEND_ADDITIVE
+        } else if blend_raw == 2u8 {
+            gpu.PARTICLE_BLEND_CUTOUT
+        } else {
+            gpu.PARTICLE_BLEND_ALPHA
+        }
+        let _ok: bool = gpu.Batch3D.particles_draw(
+            mut aux.batch3d,
+            gpu_blend,
+            particle_draws[pi].instances_32b.view_of(),
+        )
+        pi += 1u64
+    }
+
+    std.hot.box_put<RtGlAux>(ah, move aux)
+    if remaining_mesh_draws.len() > 0u64 {
+        let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+        br.sim.mesh_draws = move remaining_mesh_draws
+        std.hot.box_put<HostBridge>(bh, move br)
+    }
+}
+
 priv fn rt_gl_aux_flush_batch3d(target: gpu.Batch3DTarget) -> gpu.Batch3DStats needs { gl_api.GlDispatch, RtC } {
     let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if h == 0u64 {
@@ -928,33 +1256,9 @@ priv fn rt_gl_aux_flush_batch3d(target: gpu.Batch3DTarget) -> gpu.Batch3DStats n
     if !rt_gl_aux_batch3d_queued_any(aux.batch3d) {
         return gpu.Batch3DStats.zero()
     }
-    if !aux.batch3d.ready {
-        if !gl_api.GlDispatch.ready() {
-            gpu.Batch3D.clear(mut aux.batch3d)
-            return gpu.Batch3DStats.zero()
-        }
-        let saved_add: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
-            mut aux.batch3d.beams.builder,
-            gpu.WireframeBuilder.new(),
-        )
-        let saved_alp: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
-            mut aux.batch3d.beams_alpha.builder,
-            gpu.WireframeBuilder.new(),
-        )
-        let saved_cam: [f64; 3] = aux.batch3d.cam_pos
-        let saved_cull: bool = aux.batch3d.culling_enabled
-        let saved_frustum: math.Frustum = aux.batch3d.frustum
-        let init_b: gpu.Batch3D = gpu.Batch3D.init()
-        if !init_b.ready {
-            gpu.Batch3D.clear(mut aux.batch3d)
-            return gpu.Batch3DStats.zero()
-        }
-        init_b.beams.builder = move saved_add
-        init_b.beams_alpha.builder = move saved_alp
-        init_b.cam_pos = saved_cam
-        init_b.culling_enabled = saved_cull
-        init_b.frustum = saved_frustum
-        aux.batch3d = move init_b
+    if !rt_gl_aux_ensure_batch3d_ready(mut aux) {
+        gpu.Batch3D.clear(mut aux.batch3d)
+        return gpu.Batch3DStats.zero()
     }
     gpu.Batch3D.flush(mut aux.batch3d, target)
 }

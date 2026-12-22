@@ -49,6 +49,8 @@ pub enum GlCallTag {
     Viewport,
     /// `GlDispatch.set_blend`
     SetBlend,
+    /// `GlDispatch.set_depth_state`
+    SetDepthState,
     /// `GlDispatch.set_draw_buffer_blend`
     SetDrawBufferBlend,
     /// `GlDispatch.clear_color`
@@ -85,6 +87,10 @@ pub enum GlCallTag {
     QueryUboIndex,
     /// `GlDispatch.uniform_1iv`
     Uniform1iv,
+    /// `GlDispatch.uniform_2iv`
+    Uniform2iv,
+    /// `GlDispatch.uniform_1fv`
+    Uniform1fv,
     /// `GlDispatch.uniform_2fv`
     Uniform2fv,
     /// `GlDispatch.uniform_3fv`
@@ -242,6 +248,10 @@ pub struct SavedGlState {
     pub blend_src_alpha: u32,
     /// Saved destination alpha blend factor.
     pub blend_dst_alpha: u32,
+    /// Saved `GL_DEPTH_TEST` enable flag.
+    pub depth_test_enabled: bool,
+    /// Saved depth buffer write mask flag.
+    pub depth_write_mask: bool,
     /// Saved bound framebuffer handle.
     pub bound_fbo: u32,
     /// Saved bound shader program handle.
@@ -325,6 +335,10 @@ pub struct MockNameQuery {
 pub enum MockUniformKind {
     /// `GlDispatch.uniform_1iv` (1 `i32` per element).
     Int1v,
+    /// `GlDispatch.uniform_2iv` (2 `i32` per element).
+    Int2v,
+    /// `GlDispatch.uniform_1fv` (1 `f32` per element).
+    Float1v,
     /// `GlDispatch.uniform_2fv` (2 `f32` per element).
     Float2v,
     /// `GlDispatch.uniform_3fv` (3 `f32` per element).
@@ -479,6 +493,10 @@ pub struct MockGlState {
     pub blend_src_alpha: u32,
     /// Active destination alpha blend factor.
     pub blend_dst_alpha: u32,
+    /// Whether `GL_DEPTH_TEST` is currently enabled.
+    pub depth_test_enabled: bool,
+    /// Whether depth buffer writes are currently enabled.
+    pub depth_write_mask: bool,
     /// Currently bound framebuffer handle (`0` is the default framebuffer).
     pub bound_fbo: u32,
     /// Currently bound shader program handle (`0` is unbound).
@@ -588,6 +606,8 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         blend_dst_rgb: GL_ZERO,
         blend_src_alpha: GL_ONE,
         blend_dst_alpha: GL_ZERO,
+        depth_test_enabled: false,
+        depth_write_mask: true,
         bound_fbo: 0u32,
         bound_program: 0u32,
         bound_tex2d_arrays: [0u32; 16],
@@ -850,6 +870,45 @@ priv fn record_name_query(
     })
 }
 
+priv fn record_uniform_iv(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    tag: GlCallTag,
+    kind: MockUniformKind,
+    comps: u64,
+    loc: i32,
+    vals: [i32],
+) {
+    let valid_args: bool = loc >= 0i32
+        && vals.len() > 0u64
+        && (vals.len() % comps) == 0u64
+        && (vals.len() / comps) <= MOCK_I32_MAX_U64
+    let elem_count: i32 = if valid_args { (vals.len() / comps).to_i32() } else { 0i32 }
+    let copy: Vec<i32> = if valid_args {
+        let out: Vec<i32> = Vec.with_capacity<i32>(vals.len())
+        let i: u64 = 0u64
+        while i < vals.len() {
+            out.push(vals[i])
+            i += 1u64
+        }
+        out
+    } else {
+        Vec.new<i32>()
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.call_log.push(tag)
+        if !st.is_ready || !valid_args {
+            return
+        }
+        st.uniform_uploads.push(MockUniformUpload {
+            kind: kind,
+            loc: loc,
+            elem_count: elem_count,
+            ints: copy.clone(),
+            floats: Vec.new<f32>(),
+        })
+    })
+}
+
 priv fn record_uniform_fv(
     s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
     tag: GlCallTag,
@@ -1061,6 +1120,8 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 blend_dst_rgb: st.blend_dst_rgb,
                 blend_src_alpha: st.blend_src_alpha,
                 blend_dst_alpha: st.blend_dst_alpha,
+                depth_test_enabled: st.depth_test_enabled,
+                depth_write_mask: st.depth_write_mask,
                 bound_fbo: st.bound_fbo,
                 bound_program: st.bound_program,
                 viewport_x: st.viewport_x,
@@ -1104,6 +1165,8 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.blend_dst_rgb = popped.blend_dst_rgb
             st.blend_src_alpha = popped.blend_src_alpha
             st.blend_dst_alpha = popped.blend_dst_alpha
+            st.depth_test_enabled = popped.depth_test_enabled
+            st.depth_write_mask = popped.depth_write_mask
             st.bound_fbo = popped.bound_fbo
             st.bound_program = popped.bound_program
             st.viewport_x = popped.viewport_x
@@ -1145,6 +1208,17 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 return
             }
             apply_blend(mut st, enabled, src_rgb, dst_rgb, src_alpha, dst_alpha)
+        })
+    }
+
+    fn set_depth_state(test_enabled: i32, write_mask: i32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.SetDepthState)
+            if !st.is_ready {
+                return
+            }
+            st.depth_test_enabled = test_enabled != 0i32
+            st.depth_write_mask = write_mask != 0i32
         })
     }
 
@@ -1347,32 +1421,15 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     }
 
     fn uniform_1iv(loc: i32, vals: [i32]) {
-        let valid_args: bool = loc >= 0i32 && vals.len() > 0u64 && vals.len() <= MOCK_I32_MAX_U64
-        let elem_count: i32 = if valid_args { vals.len().to_i32() } else { 0i32 }
-        let copy: Vec<i32> = if valid_args {
-            let out: Vec<i32> = Vec.with_capacity<i32>(vals.len())
-            let i: u64 = 0u64
-            while i < vals.len() {
-                out.push(vals[i])
-                i += 1u64
-            }
-            out
-        } else {
-            Vec.new<i32>()
-        }
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.Uniform1iv)
-            if !st.is_ready || !valid_args {
-                return
-            }
-            st.uniform_uploads.push(MockUniformUpload {
-                kind: MockUniformKind.Int1v,
-                loc: loc,
-                elem_count: elem_count,
-                ints: copy.clone(),
-                floats: Vec.new<f32>(),
-            })
-        })
+        record_uniform_iv(s, GlCallTag.Uniform1iv, MockUniformKind.Int1v, 1u64, loc, vals)
+    }
+
+    fn uniform_2iv(loc: i32, vals: [i32]) {
+        record_uniform_iv(s, GlCallTag.Uniform2iv, MockUniformKind.Int2v, 2u64, loc, vals)
+    }
+
+    fn uniform_1fv(loc: i32, vals: [f32]) {
+        record_uniform_fv(s, GlCallTag.Uniform1fv, MockUniformKind.Float1v, 1u64, loc, vals)
     }
 
     fn uniform_2fv(loc: i32, vals: [f32]) {

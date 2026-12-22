@@ -57,7 +57,7 @@ typedef uint8_t jboolean;
 #define MSYS_JNI_STACK_BUF_BYTES 4096u
 #define MSYS_JNI_MAX_PATH_BYTES 4096u
 #define MSYS_JNI_MAX_KEY_BYTES 4096u
-#define MSYS_JNI_MAX_VAL_BYTES (1024u * 1024u)
+#define MSYS_JNI_MAX_VAL_BYTES (5u * 1024u * 1024u)
 
 typedef jint (MSYS_JNICALL *msys_jni_env_get_version_fn)(JNIEnv env);
 typedef void (MSYS_JNICALL *msys_jni_env_exception_clear_fn)(JNIEnv env);

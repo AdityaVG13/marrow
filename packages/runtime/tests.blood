@@ -6506,6 +6506,11 @@ test "w6_rt_b3d_font_cap_and_oneshot_warning" {
             let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
             ascii_px[0u64] = 255u8
             ascii_px[3u64] = 255u8
+            let bang_off: u64 = (16u64 * 128u64 + 8u64) * 4u64
+            ascii_px[bang_off + 0u64] = 255u8
+            ascii_px[bang_off + 1u64] = 255u8
+            ascii_px[bang_off + 2u64] = 255u8
+            ascii_px[bang_off + 3u64] = 255u8
             let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
             assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", test_encode_hex(ascii_png.view_of(), false)) == 0i32
             let ctx_post: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
@@ -6601,6 +6606,527 @@ test "w6_rt_b3d_agent_key_mirror_and_screen_suppression" {
             let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             m1.bloodstream.drawer_open = false
             std.hot.box_put<BuiltinMods>(mh, move m1)
+        }
+    }
+}
+
+priv struct W7MockSaveDynState {
+    pub loader_slot: u32
+    pub legacy_slot: u32
+    pub loader_calls: u32
+    pub legacy_calls: u32
+    pub loader_msav_path: str
+    pub legacy_msav_path: str
+    pub saw_file_before_save: bool
+    pub loader_blob_ok: bool
+    pub legacy_blob_ok: bool
+}
+
+priv fn w7_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv layer W7MockSaveDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC, std.sys.Fs } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
+        let loaded: bool = slot == st.legacy_slot
+        std.hot.box_put<W7MockSaveDynState>(sh, move st)
+        if loaded { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH || a1 != wire.HOOK_WORLD_SAVE {
+            return 0i64
+        }
+        let st: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
+        let is_loader: bool = slot == st.loader_slot
+        let is_legacy: bool = slot == st.legacy_slot
+        let p_loader: str = st.loader_msav_path.clone()
+        let p_legacy: str = st.legacy_msav_path.clone()
+        std.hot.box_put<W7MockSaveDynState>(sh, move st)
+
+        let bh: u64 = bridge_handle()
+        if is_loader {
+            let pre_exists: bool = w7_file_exists(p_loader)
+            let ok: bool = provide { RuntimeSave(bh) } {
+                marrow.Save.save_blob(0x5555u64, "loader-saved-ok")
+            }
+            let st2: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
+            st2.loader_calls += 1u32
+            if pre_exists { st2.saw_file_before_save = true }
+            st2.loader_blob_ok = ok
+            std.hot.box_put<W7MockSaveDynState>(sh, move st2)
+        } else if is_legacy {
+            let pre_exists: bool = w7_file_exists(p_legacy)
+            let ok: bool = provide { RuntimeSave(bh) } {
+                marrow.Save.save_blob(0x6666u64, "legacy-saved-ok")
+            }
+            let st2: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
+            st2.legacy_calls += 1u32
+            if pre_exists { st2.saw_file_before_save = true }
+            st2.legacy_blob_ok = ok
+            std.hot.box_put<W7MockSaveDynState>(sh, move st2)
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "w7_rt_save_dispatches_dynamic_mod_before_flush" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let dir: str = test_temp_subdir("w7-rt-save")
+            let world_dir: str = path_join(dir, "world")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(world_dir)?
+
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 900u64)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let l_slot: u32 = BUILTIN_MOD_COUNT
+            let leg_slot: u32 = BUILTIN_MOD_COUNT + 1u32
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (leg_slot + 1u32).to_u64())
+            c0.mod_count = leg_slot + 1u32
+            c0.loader.slots[l_slot.to_u64()].active = true
+            c0.loader.slots[l_slot.to_u64()].enabled = true
+            c0.loader.slots[l_slot.to_u64()].quarantined = false
+            c0.loader.slots[l_slot.to_u64()].dyn_slot = l_slot
+            c0.loader.slots[l_slot.to_u64()].hooks_mask = wire.HOOK_WORLD_SAVE
+            c0.loader.active_hooks_mask = wire.HOOK_WORLD_SAVE
+            b0.mods[l_slot.to_u64()].id = "w7_loader_mod"
+            c0.agent.mod_enabled[l_slot.to_u64()] = true
+
+            b0.mods[leg_slot.to_u64()].id = "w7_legacy_mod"
+            c0.dyn_hooks[leg_slot.to_u64()] = wire.HOOK_WORLD_SAVE
+            c0.agent.mod_enabled[leg_slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let .Some(lp) = save.build_world_save_journal_paths(world_dir, "w7_loader_mod") else {
+                assert false
+                return
+            }
+            let .Some(gp) = save.build_world_save_journal_paths(world_dir, "w7_legacy_mod") else {
+                assert false
+                return
+            }
+            let sh: u64 = std.hot.box_new_shared<W7MockSaveDynState>(W7MockSaveDynState {
+                loader_slot: l_slot,
+                legacy_slot: leg_slot,
+                loader_calls: 0u32,
+                legacy_calls: 0u32,
+                loader_msav_path: lp.primary.clone(),
+                legacy_msav_path: gp.primary.clone(),
+                saw_file_before_save: false,
+                loader_blob_ok: false,
+                legacy_blob_ok: false,
+            })
+
+            provide { W7MockSaveDyn(sh) } {
+                let _f_sv: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_SAVE)
+            }
+
+            let st_end: W7MockSaveDynState = std.hot.box_take<W7MockSaveDynState>(sh)
+            assert st_end.loader_calls == 1u32
+            assert st_end.legacy_calls == 1u32
+            assert !st_end.saw_file_before_save
+            assert st_end.loader_blob_ok
+            assert st_end.legacy_blob_ok
+            std.hot.box_put<W7MockSaveDynState>(sh, move st_end)
+
+            // Both blobs were persisted on disk and dirty bits cleared before returning.
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !c1.world_borrowed_to_bridge
+            assert !save.DirtySaveTracker.any_dirty(c1.dirty_saves)
+            c1.save_blobs.buckets[l_slot.to_u64()].clear()
+            c1.save_blobs.buckets[leg_slot.to_u64()].clear()
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            provide { W7MockSaveDyn(sh) } {
+                let _f_ld: u32 = rt_dispatch_inner(f_addr, wire.HOOK_WORLD_LOAD)
+            }
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            defer std.hot.box_put<RuntimeCore>(ch, move c2)
+            let buf: [u8; 32] = [0u8; 32]
+            assert rt_save_blob_get(c2, l_slot, 0x5555u64, mut buf) == 15i64
+            assert bytes_to_str(buf[0u64..15u64]) == "loader-saved-ok"
+            assert rt_save_blob_get(c2, leg_slot, 0x6666u64, mut buf) == 15i64
+            assert bytes_to_str(buf[0u64..15u64]) == "legacy-saved-ok"
+        }
+    }
+}
+
+test "w7_rt_builtin_shadowed_mask_disables_and_restores" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            // 1. Single-mod data-only clot matching a built-in ("laserio").
+            let cb_single: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _s0: u32 = pack.ClotBuilder.add_mod(mut cb_single, "laserio", "1.0.0", 0u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let img_single: Vec<u8> = pack.ClotBuilder.finish(move cb_single)
+            let addr_single: u64 = test_alloc_copy(img_single.view_of())
+            defer RtC.mrt_free(addr_single)
+
+            // 2. Multi-mod clot containing built-in IDs ("laserio", "ember").
+            let cb_multi: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb_multi, "enderio", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let _m1: u32 = pack.ClotBuilder.add_mod(mut cb_multi, "laserio", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let _m2: u32 = pack.ClotBuilder.add_mod(mut cb_multi, "ember", "1.0.0", 2u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let img_multi: Vec<u8> = pack.ClotBuilder.finish(move cb_multi)
+            let addr_multi: u64 = test_alloc_copy(img_multi.view_of())
+            defer RtC.mrt_free(addr_multi)
+
+            // 3. Single-mod clot matching "vitals" (slot 1) to test active vs quarantined bmod.
+            let cb_vt: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _v0: u32 = pack.ClotBuilder.add_mod(mut cb_vt, "vitals", "1.0.0", 0u8, manifest.CAP_HUD, wire.HOOK_HUD_2D)
+            let img_vt: Vec<u8> = pack.ClotBuilder.finish(move cb_vt)
+            let addr_vt: u64 = test_alloc_copy(img_vt.view_of())
+            defer RtC.mrt_free(addr_vt)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            assert test_set_cfg(0u64, "ember.enabled", "true") == 0i32
+            assert test_set_cfg(0u64, "showcase.enabled", "true") == 0i32
+            assert test_set_cfg(0u64, "laserio.enabled", "true") == 0i32
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+
+            // Single-mod data-only clot must stay skipped (no shadowing).
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.clot_addrs[0u64] = addr_single
+            c0.clot_lens[0u64] = img_single.len()
+            c0.clot_gens[0u64] = 0u64
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c0, mut b0)
+            assert c0.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()]
+            assert builtin_active(c0, LASERIO_MOD_SLOT)
+            assert !rt_gl_aux_is_builtin_shadowed(LASERIO_MOD_SLOT)
+
+            // Multi-mod clot with active non-quarantined bmod shadows laserio and ember.
+            c0.clot_addrs[0u64] = addr_multi
+            c0.clot_lens[0u64] = img_multi.len()
+            c0.loader.slots[dslot].active = true
+            c0.loader.slots[dslot].enabled = true
+            c0.loader.slots[dslot].quarantined = false
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "pack", true)
+            sync_clot_mod_tables(mut c0, mut b0)
+            assert !c0.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()]
+            assert !c0.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()]
+            assert c0.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()]
+            assert !builtin_active(c0, LASERIO_MOD_SLOT)
+            assert !builtin_active(c0, EMBER_MOD_SLOT)
+            assert builtin_active(c0, SHOWCASE_MOD_SLOT)
+            assert rt_gl_aux_is_builtin_shadowed(LASERIO_MOD_SLOT)
+            assert rt_gl_aux_is_builtin_shadowed(EMBER_MOD_SLOT)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Config toggles while shadowed preserve configured default without re-enabling active slot.
+            assert test_set_cfg(0u64, "laserio.enabled", "true") == 0i32
+            assert test_set_cfg(0u64, "ember.enabled", "false") == 0i32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !c1.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()]
+            assert !c1.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()]
+            assert !builtin_active(c1, LASERIO_MOD_SLOT)
+
+            // Unmounting restores configured defaults (laserio=true, ember=false).
+            c1.clot_addrs[0u64] = 0u64
+            c1.clot_lens[0u64] = 0u64
+            rt_gl_aux_clear_clot_bmod(0u32)
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c1, mut b1)
+            assert !rt_gl_aux_is_builtin_shadowed(LASERIO_MOD_SLOT)
+            assert !rt_gl_aux_is_builtin_shadowed(EMBER_MOD_SLOT)
+            assert c1.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()]
+            assert !c1.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()]
+            assert builtin_active(c1, LASERIO_MOD_SLOT)
+
+            // Quarantined single-mod bmod does NOT shadow vitals; active bmod DOES shadow it.
+            c1.clot_addrs[0u64] = addr_vt
+            c1.clot_lens[0u64] = img_vt.len()
+            c1.loader.slots[dslot].active = false
+            c1.loader.slots[dslot].quarantined = true
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "vitals", false)
+            sync_clot_mod_tables(mut c1, mut b1)
+            assert c1.agent.mod_enabled[1u64]
+            assert !rt_gl_aux_is_builtin_shadowed(1u32)
+
+            c1.loader.slots[dslot].active = true
+            c1.loader.slots[dslot].quarantined = false
+            sync_clot_mod_tables(mut c1, mut b1)
+            assert !c1.agent.mod_enabled[1u64]
+            assert rt_gl_aux_is_builtin_shadowed(1u32)
+
+            c1.clot_addrs[0u64] = 0u64
+            c1.clot_lens[0u64] = 0u64
+            rt_gl_aux_clear_clot_bmod(0u32)
+            sync_clot_mod_tables(mut c1, mut b1)
+            assert c1.agent.mod_enabled[1u64]
+            assert !rt_gl_aux_is_builtin_shadowed(1u32)
+
+            c1.ember_enabled = false
+            c1.showcase_enabled = false
+            c1.laserio_enabled = false
+            std.hot.box_put<HostBridge>(bh, move b1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+        }
+    }
+}
+
+priv fn w7_make_tri_verts() -> Vec<u8> {
+    let verts: Vec<u8> = Vec.filled<u8>(gpu.MESH_VERTEX_BYTES * 3u64, 0u8)
+    wire.put_f32_le(mut verts.view_of_mut(), 0u64, 0.0f32)
+    wire.put_f32_le(mut verts.view_of_mut(), 32u64, 1.0f32)
+    wire.put_f32_le(mut verts.view_of_mut(), 68u64, 1.0f32)
+    verts
+}
+
+priv fn w7_make_tri_indices() -> Vec<u32> {
+    let idxs: Vec<u32> = Vec.with_capacity<u32>(3u64)
+    idxs.push(0u32)
+    idxs.push(1u32)
+    idxs.push(2u32)
+    idxs
+}
+
+test "w7_rt_pending_mesh_uploads_drain_draw_unregister_and_cleanup" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_MV)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_PROJ)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let calls_idle0: u64 = test_w6_mock_call_len(mock)
+            let _wr_idle0: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            assert test_w6_mock_call_len(mock) == calls_idle0
+
+            let bh: u64 = bridge_handle()
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let m1: u32 = rt_mesh_upload_v32(mut b0, 0x1111u64, w7_make_tri_verts(), w7_make_tri_indices(), 0u32)
+            let m2: u32 = rt_mesh_upload_v32(mut b0, 0x2222u64, w7_make_tri_verts(), w7_make_tri_indices(), 0u32)
+            assert m1 != 0u32 && m2 != 0u32 && m1 != m2
+            let mi: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+            mi.push(marrow.MeshInstance {
+                rel_pos_sx: [0.0f32, 0.0f32, -2.0f32, 1.0f32],
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale_yz: [1.0f32, 1.0f32],
+                uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+                rgba_le: 0xFFFF_FFFFu32,
+                light_mat: [240u8, 240u8, 0u8, 0u8],
+                meta: [0u16, 0u16, 0u16, 0u16],
+            })
+            b0.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: m1, instances: move mi })
+            let seg: marrow.BeamSegment = marrow.BeamSegment {
+                rel_start: [0.0f32, 0.0f32, -2.0f32],
+                width: 0.1f32,
+                rel_end: [1.0f32, 0.0f32, -2.0f32],
+                glow_or_dash: 0.0f32,
+                rgba_start: 0xFFFF_FFFFu32,
+                rgba_end: 0xFFFF_FFFFu32,
+                uv_flags: [0u16, 0u16, 0u16, 0u16],
+            }
+            let s_line: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+            s_line.push(seg)
+            b0.sim.beam_draws.push(marrow.BeamDrawCall { segments: move s_line, additive: true })
+            let s_beam: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+            s_beam.push(seg)
+            b0.sim.volumetric_beams.push(marrow.BeamDrawCall { segments: move s_beam, additive: false })
+            b0.sim.particle_draws.push(marrow.ParticleDrawBatch {
+                blend: 1u8,
+                instances_32b: Vec.filled<u8>(gpu.PARTICLE_INSTANCE_BYTES, 1u8),
+            })
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let draws0: u64 = gl_api.mock_gl_draw_count(mock)
+            let _wr1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            assert gl_api.mock_gl_draw_count(mock) >= draws0 + 4u64
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.pending_mesh_uploads.len() == 0u64
+            assert b1.sim.mesh_draws.len() == 0u64
+            assert b1.sim.beam_draws.len() == 0u64
+            assert b1.sim.volumetric_beams.len() == 0u64
+            assert b1.sim.particle_draws.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            let ah: u64 = rt_gl_aux_handle()
+            assert ah != 0u64
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a1.batch3d_mesh_map.len() == 2u64
+            assert gpu.Batch3D.live_mesh_count(a1.batch3d) == 2u32
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            // Idle frame after upload issues zero GL calls.
+            let calls_idle1: u64 = test_w6_mock_call_len(mock)
+            let _wr_idle1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            assert test_w6_mock_call_len(mock) == calls_idle1
+
+            // Unregister m1 drains and frees its VBO, EBO, and VAO (3 handles).
+            let live_before_unreg: u64 = gl_api.mock_gl_live_count(mock)
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_mesh_unregister(mut b2, m1)
+            std.hot.box_put<HostBridge>(bh, move b2)
+
+            let _wr2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b3.pending_mesh_unregisters.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b3)
+
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a2.batch3d_mesh_map.len() == 1u64
+            assert gpu.Batch3D.live_mesh_count(a2.batch3d) == 1u32
+            std.hot.box_put<RtGlAux>(ah, move a2)
+            assert gl_api.mock_gl_live_count(mock) + 3u64 == live_before_unreg
+
+            rt_shutdown()
+            let a_end: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_end.batch3d_mesh_map.len() == 0u64
+            assert !a_end.batch3d.ready
+            std.hot.box_put<RtGlAux>(ah, move a_end)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "w7_rt_bare_shift_vitals_per_frame_and_world_stage_hooks" {
+    assert parse_key_name_icase("shift") == .Some(marrow.KEY_LEFT_SHIFT)
+    assert parse_key_name_icase("SHIFT") == .Some(marrow.KEY_LEFT_SHIFT)
+    assert parse_key_name_icase("Shift") == .Some(marrow.KEY_LEFT_SHIFT)
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            raw_write_f32(f_addr + wire.HF_DT_SEC, 1.0f32 / 120.0f32)
+            let fi: u32 = 0u32
+            while fi < 10u32 {
+                let _f: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+                fi += 1u32
+            }
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m1.vitals.warmup_frames == 4u32
+            assert m1.vitals.sample_count == 6u32
+            assert m1.vitals.fps_ewma > 110.0f32 && m1.vitals.fps_ewma < 130.0f32
+            assert c1.agent.fps_ewma == m1.vitals.fps_ewma
+            let fps_after_frames: f32 = m1.vitals.fps_ewma
+            let vis_before: bool = m1.vitals.visible
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // 20 Hz HOOK_CLIENT_TICK must NOT record additional frame samples into vitals.
+            raw_write_f32(f_addr + wire.HF_DT_SEC, 1.0f32 / 20.0f32)
+            let ti: u32 = 0u32
+            while ti < 5u32 {
+                let _t: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+                ti += 1u32
+            }
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m2.vitals.sample_count == 6u32
+            assert m2.vitals.fps_ewma == fps_after_frames
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+
+            // F6 tap on HOOK_CLIENT_TICK still toggles vitals visibility.
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            bitmap_set(mut c2.keys_tapped_tick, marrow.KEY_F6, true)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            let _tf6: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m3.vitals.visible != vis_before
+            assert m3.vitals.sample_count == 6u32
+            std.hot.box_put<BuiltinMods>(mh, move m3)
+
+            // World stage hooks return 0 with zero GL calls when no ZIP shaderpack is active.
+            let calls0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_SHADOW) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_DEFERRED) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_TRANSLUCENT) == 0u32
+            assert test_w6_mock_call_len(mock) == calls0
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
         }
     }
 }

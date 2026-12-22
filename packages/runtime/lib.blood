@@ -552,16 +552,32 @@ priv fn compute_clot_dispatch_label(core: RuntimeCore, clot_slot: u32, fallback_
     ("mod_${fallback_slot}", false)
 }
 
-priv fn is_builtin_mod_id(mods: [ModMeta], mod_id: str) -> bool {
+priv fn find_builtin_mod_slot(mods: [ModMeta], mod_id: str) -> Option<u32> {
     let lim: u64 = std.num.min<u64>(BUILTIN_MOD_COUNT.to_u64(), mods.len())
     let i: u64 = 0u64
     while i < lim {
         if mods[i].id == mod_id {
-            return true
+            return .Some(i.to_u32())
         }
         i += 1u64
     }
-    false
+    .None
+}
+
+priv fn is_builtin_mod_id(mods: [ModMeta], mod_id: str) -> bool {
+    find_builtin_mod_slot(mods, mod_id).is_some()
+}
+
+priv fn builtin_configured_enabled(core: RuntimeCore, slot: u32) -> bool {
+    if slot == EMBER_MOD_SLOT {
+        core.ember_enabled
+    } else if slot == SHOWCASE_MOD_SLOT {
+        core.showcase_enabled
+    } else if slot == LASERIO_MOD_SLOT {
+        core.laserio_enabled
+    } else {
+        true
+    }
 }
 
 priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len: u64) {
@@ -656,6 +672,8 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         s_chk += 1u32
     }
 
+    let prev_shadowed: u8 = aux.builtin_shadowed_mask
+    let new_shadowed: u8 = 0u8
     let next_hint: u32 = BUILTIN_MOD_COUNT
     let cs: u32 = 0u32
     while cs < MAX_MMAP_SLOTS {
@@ -675,6 +693,11 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
             continue
         }
         let bmod_slot: u32 = aux.clot_bmod_slot[cidx]
+        let has_bmod_active: bool = bmod_slot >= BUILTIN_MOD_COUNT
+            && bmod_slot < MAX_MOD_SLOTS
+            && bmod_slot.to_u64() < core.loader.slots.len()
+            && core.loader.slots[bmod_slot.to_u64()].active
+            && !core.loader.slots[bmod_slot.to_u64()].quarantined
         let has_bmod: bool = bmod_slot >= BUILTIN_MOD_COUNT
             && bmod_slot < MAX_MOD_SLOTS
             && bmod_slot.to_u64() < core.loader.slots.len()
@@ -685,6 +708,7 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
                 continue
             }
         }
+        let can_shadow_builtin: bool = has_bmod_active || (!has_bmod && entries.len() > 1u64)
         let sibling_enabled: bool = if has_bmod {
             core.loader.slots[bmod_slot.to_u64()].enabled
         } else {
@@ -692,6 +716,11 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         }
         let k: u64 = 0u64
         while k < entries.len() {
+            if can_shadow_builtin {
+                if find_builtin_mod_slot(b.mods.view_of(), entries[k].id) is .Some(bi) {
+                    new_shadowed = new_shadowed | (1u32 << bi).to_u8()
+                }
+            }
             if k == 0u64 && has_bmod {
                 let bidx: u64 = bmod_slot.to_u64()
                 ensure_mod_meta_len(mut core, mut b, bidx + 1u64)
@@ -722,6 +751,19 @@ priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { s
         cs += 1u32
     }
 
+    aux.builtin_shadowed_mask = new_shadowed
+    let bi: u32 = 0u32
+    while bi < BUILTIN_MOD_COUNT {
+        let bit: u8 = (1u32 << bi).to_u8()
+        let was_shadowed: bool = (prev_shadowed & bit) != 0u8
+        let is_shadowed: bool = (new_shadowed & bit) != 0u8
+        if is_shadowed {
+            core.agent.mod_enabled[bi.to_u64()] = false
+        } else if was_shadowed {
+            core.agent.mod_enabled[bi.to_u64()] = builtin_configured_enabled(core, bi)
+        }
+        bi += 1u32
+    }
     if b.mods.len() > new_count.to_u64() {
         b.mods.truncate(new_count.to_u64())
     }
@@ -1591,10 +1633,49 @@ priv fn flush_bridge_outputs(
         mut b.sim.volumetric_beams,
         Vec.new<marrow.BeamDrawCall>(),
     )
-    let mesh_draws: Vec<marrow.MeshDrawCall> = std.mem.replace<Vec<marrow.MeshDrawCall>>(
+    let raw_mesh_draws: Vec<marrow.MeshDrawCall> = std.mem.replace<Vec<marrow.MeshDrawCall>>(
         mut b.sim.mesh_draws,
         Vec.new<marrow.MeshDrawCall>(),
     )
+    let has_deferred_b3d_mesh: bool = false
+    let mesh_draws: Vec<marrow.MeshDrawCall> = if raw_mesh_draws.len() > 0u64
+        && (b.pending_mesh_uploads.len() > 0u64 || rt_gl_aux_has_mapped_meshes())
+    {
+        let keep_b3d: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+        let to_core: Vec<marrow.MeshDrawCall> = Vec.new<marrow.MeshDrawCall>()
+        let mi: u64 = 0u64
+        while mi < raw_mesh_draws.len() {
+            let call: marrow.MeshDrawCall = std.mem.replace<marrow.MeshDrawCall>(
+                mut raw_mesh_draws[mi],
+                marrow.MeshDrawCall {
+                    mesh_id: 0u32,
+                    instances: Vec.new<marrow.MeshInstance>(),
+                },
+            )
+            let is_pending: bool = false
+            let pi_u: u64 = 0u64
+            while pi_u < b.pending_mesh_uploads.len() {
+                if b.pending_mesh_uploads[pi_u].mesh_id == call.mesh_id {
+                    is_pending = true
+                    break
+                }
+                pi_u += 1u64
+            }
+            if is_pending || rt_gl_aux_has_mapped_mesh(call.mesh_id) {
+                keep_b3d.push(move call)
+            } else {
+                to_core.push(move call)
+            }
+            mi += 1u64
+        }
+        if keep_b3d.len() > 0u64 {
+            b.sim.mesh_draws = move keep_b3d
+            has_deferred_b3d_mesh = true
+        }
+        to_core
+    } else {
+        raw_mesh_draws
+    }
     let particle_draws: Vec<marrow.ParticleDrawBatch> = std.mem.replace<Vec<marrow.ParticleDrawBatch>>(
         mut b.sim.particle_draws,
         Vec.new<marrow.ParticleDrawBatch>(),
@@ -1613,6 +1694,9 @@ priv fn flush_bridge_outputs(
     }
     if particle_draws.len() > 0u64 {
         append_particle_batches(mut core, particle_draws)
+    }
+    if has_deferred_b3d_mesh && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
+        core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
 
     flush_pending_logs_vec(mut core, logs)
@@ -1712,11 +1796,35 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
     }
 }
 
-priv fn builtin_active(core: RuntimeCore, slot: u32) -> bool needs { sys.SysC } {
+priv fn builtin_active(core: RuntimeCore, slot: u32) -> bool needs { sys.SysC, RtC } {
     let idx: u64 = slot.to_u64()
     core.agent.mod_enabled[idx]
         && !agent.is_mod_quarantined(core.agent, slot)
         && sys.SysC.msys_dyn_is_loaded(slot) == 0i32
+        && !rt_gl_aux_is_builtin_shadowed(slot)
+}
+
+priv fn has_subscribed_dyn_mods_with(core: RuntimeCore, hook_bit: u64) -> bool needs { ReloadDyn } {
+    if hook_bit == 0u64 {
+        return false
+    }
+    if (core.loader.active_hooks_mask & hook_bit) != 0u64 {
+        return true
+    }
+    let slot: u32 = 0u32
+    while slot < MAX_MOD_SLOTS {
+        let idx: u64 = slot.to_u64()
+        if !loader_slot_active_or_quarantined(core.loader, slot)
+            && (core.dyn_hooks[idx] & hook_bit) != 0u64
+            && core.agent.mod_enabled[idx]
+            && !agent.is_mod_quarantined(core.agent, slot)
+            && ReloadDyn.is_loaded(slot) != 0i32
+        {
+            return true
+        }
+        slot += 1u32
+    }
+    false
 }
 
 priv fn dispatch_dynamic_mods(
@@ -1724,6 +1832,16 @@ priv fn dispatch_dynamic_mods(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
+    provide { LiveReloadDyn } {
+        dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+    }
+}
+
+priv fn dispatch_dynamic_mods_with(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    hook_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, ReloadDyn } {
     clear_dynamic_mod_context(hook_bit)
     let q_before: u32 = core.loader.quarantined_count
     let out_flags: u32 = 0u32
@@ -1744,7 +1862,7 @@ priv fn dispatch_dynamic_mods(
                 let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
                 trap_buf[0u64] = 0u8
                 let t0: u64 = std.sys.Clock.now()
-                let rc: i64 = sys.SysC.msys_dyn_call(
+                let rc: i64 = ReloadDyn.call(
                     dslot,
                     wire.BMOD_OP_DISPATCH,
                     frame_addr,
@@ -1777,15 +1895,15 @@ priv fn dispatch_dynamic_mods(
     while slot < MAX_MOD_SLOTS {
         let idx: u64 = slot.to_u64()
         if !loader_slot_active_or_quarantined(core.loader, slot)
-            && sys.SysC.msys_dyn_is_loaded(slot) != 0i32
+            && (core.dyn_hooks[idx] & hook_bit) != 0u64
             && core.agent.mod_enabled[idx]
             && !agent.is_mod_quarantined(core.agent, slot)
-            && (core.dyn_hooks[idx] & hook_bit) != 0u64
+            && ReloadDyn.is_loaded(slot) != 0i32
         {
             let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
-            let rc: i64 = sys.SysC.msys_dyn_call(
+            let rc: i64 = ReloadDyn.call(
                 slot,
                 wire.BMOD_OP_DISPATCH,
                 frame_addr,
@@ -3363,15 +3481,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
     let i: u32 = 0u32
     while i < BUILTIN_MOD_COUNT {
-        core.agent.mod_enabled[i.to_u64()] = if i == EMBER_MOD_SLOT {
-            core.ember_enabled
-        } else if i == SHOWCASE_MOD_SLOT {
-            core.showcase_enabled
-        } else if i == LASERIO_MOD_SLOT {
-            core.laserio_enabled
-        } else {
-            true
-        }
+        core.agent.mod_enabled[i.to_u64()] = builtin_configured_enabled(core, i)
         i += 1u32
     }
     if core.mod_count < BUILTIN_MOD_COUNT {
@@ -3535,6 +3645,8 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.sim.mesh_draws.clear()
     b.sim.particle_draws.clear()
     b.sim.bone_uploads.clear()
+    b.pending_mesh_uploads.clear()
+    b.pending_mesh_unregisters.clear()
     b.extra_content_packs.clear()
     b.dyn_paths.clear()
     b.pending_logs.clear()
@@ -3550,6 +3662,19 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     RtC,
     std.sys.Fs,
     std.sys.Clock,
+} {
+    provide { LiveReloadDyn } {
+        rt_dispatch_inner(frame_addr, hook_bit)
+    }
+}
+
+priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
+    sys.SysC,
+    gl_api.GlDispatch,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+    ReloadDyn,
 } {
     if RtC.mrt_try_enter() == 0i32 {
         return RT_DISPATCH_ERR_REENTRANT
@@ -3567,6 +3692,16 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
     if !core.initialized {
         return 0u32
+    }
+    let is_world_stage_hook: bool = hook_bit == wire.HOOK_WORLD_SHADOW
+        || hook_bit == wire.HOOK_WORLD_GBUFFER
+        || hook_bit == wire.HOOK_WORLD_DEFERRED
+        || hook_bit == wire.HOOK_WORLD_TRANSLUCENT
+    if is_world_stage_hook
+        && mods.bloodstream.active_zip_pack.is_none()
+        && !has_subscribed_dyn_mods_with(core, hook_bit)
+    {
+        return if core.agent.quit_requested { wire.OUT_QUIT } else { 0u32 }
     }
     let t_start: u64 = std.sys.Clock.now()
     core.frame_addr = frame_addr
@@ -3600,6 +3735,11 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
+        if builtin_active(core, 1u32) {
+            let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
+            vitals.record_frame(mut mods.vitals, dt_frame)
+            core.agent.fps_ewma = mods.vitals.fps_ewma
+        }
         if builtin_active(core, 2u32) {
             sync_bridge_from_core(mut core, false, true, frame_addr)
             set_active_mod_id("optic")
@@ -3632,8 +3772,8 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if builtin_active(core, 1u32) {
             set_active_mod_id("vitals")
             let tm: u64 = std.sys.Clock.now()
-            provide { RuntimeHost(bh) } {
-                vitals.on_tick(mut mods.vitals)
+            if bitmap_get(core.keys_tapped_tick, marrow.KEY_F6) {
+                mods.vitals.visible = !mods.vitals.visible
             }
             record_mod_timing(mut core, 1u32, tm, std.sys.Clock.now(), false)
             core.agent.fps_ewma = mods.vitals.fps_ewma
@@ -3663,7 +3803,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
         }
-        out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, mods, out_flags)
@@ -3706,8 +3846,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED {
         maybe_init_gl(mut core, false)
         sync_bridge_from_core(mut core, false, false, frame_addr)
-        out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
+        rt_gl_aux_drain_bridge_3d(bh, core.gl_ready)
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         let has_beams: bool = gpu.BeamRenderer.count(core.beams) > 0u32
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
@@ -3731,7 +3872,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
             bloodstream.pack_ubo(mut mods.bloodstream, core.frame.bytes)
             gpu.upload_blood_ubo(mut core.gpu, mods.bloodstream.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
-            let _bones_up: bool = drain_bridge_bones(bh, has_meshes, core.meshes)
+            let bones_up: bool = drain_bridge_bones(bh, has_meshes || has_batch3d, core.meshes)
             if has_meshes {
                 gpu.MeshRenderer.flush(
                     mut core.meshes,
@@ -3806,7 +3947,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if has_batch3d {
                 let b3d_target: gpu.Batch3DTarget = gpu.Batch3DTarget {
                     ubo_buf: core.gpu.ubo_buf,
-                    bone_ubo_buf: 0u32,
+                    bone_ubo_buf: if bones_up { core.meshes.bone_ubo } else { 0u32 },
                     atlas_tex: atlas_tex,
                     mat_lut_tex: 0u32,
                     lightmap_tex: lightmap_tex,
@@ -3839,9 +3980,48 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             if !core.gl_ready {
                 core.particles.staging.clear()
+                let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
+                b_clr.sim.mesh_draws.clear()
+                b_clr.sim.beam_draws.clear()
+                b_clr.sim.volumetric_beams.clear()
+                b_clr.sim.particle_draws.clear()
+                std.hot.box_put<HostBridge>(bh, move b_clr)
             }
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
+    } else if hook_bit == wire.HOOK_WORLD_SHADOW {
+        if mods.bloodstream.active_zip_pack.is_some()
+            && mods.bloodstream.pass_rt.ready
+            && core.gl_ready
+            && builtin_active(core, 0u32)
+        {
+            if bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "shadow") {
+                bloodstream.PassGraphRuntime.mark_shadow_bound(mut mods.bloodstream.pass_rt)
+            }
+        }
+    } else if hook_bit == wire.HOOK_WORLD_GBUFFER {
+        if mods.bloodstream.active_zip_pack.is_some()
+            && mods.bloodstream.pass_rt.ready
+            && core.gl_ready
+            && builtin_active(core, 0u32)
+        {
+            let bound_gb: bool = bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_terrain")
+                || bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_basic")
+            if bound_gb {
+                bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+            }
+        }
+    } else if hook_bit == wire.HOOK_WORLD_DEFERRED {
+        // Fullscreen deferred, composite, and final passes execute in topological order
+        // during HOOK_WORLD_POST via PassGraphRuntime.execute_with_targets.
+    } else if hook_bit == wire.HOOK_WORLD_TRANSLUCENT {
+        if mods.bloodstream.active_zip_pack.is_some()
+            && mods.bloodstream.pass_rt.ready
+            && core.gl_ready
+            && builtin_active(core, 0u32)
+        {
+            let _bound_tr: bool = bloodstream.PassGraphRuntime.bind_stage_pass(mods.bloodstream.pass_rt, "gbuffers_water")
+        }
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
         if core.gl_ready && builtin_active(core, 0u32) && bloodstream_world_post_active(mods.bloodstream) {
@@ -4060,6 +4240,12 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let _loaded_saves: u32 = rt_load_world_blobs(mut core, wdir)
         }
     } else if hook_bit == wire.HOOK_WORLD_SAVE {
+        if has_subscribed_dyn_mods_with(core, hook_bit) {
+            sync_bridge_from_core(mut core, true, false, frame_addr)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            dyn_dispatched = true
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        }
         if core.world_dir.len() > 0u64 {
             commit_bridge_live_world(mut core)
             let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
@@ -4086,7 +4272,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let is_srv: bool = hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CHUNK_GEN
             sync_bridge_from_core(mut core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN, frame_addr)
         }
-        out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
+        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
         if has_dyn {
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         }
@@ -5045,7 +5231,7 @@ priv fn apply_config_inner(
         }
         core.ember_enabled = on
         if core.initialized {
-            core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = on
+            core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = on && !rt_gl_aux_is_builtin_shadowed(EMBER_MOD_SLOT)
             let bh_e: u64 = bridge_handle()
             let b_e: HostBridge = std.hot.box_take<HostBridge>(bh_e)
             sync_mod_tables(mut core, mut b_e)
@@ -5060,10 +5246,11 @@ priv fn apply_config_inner(
         let .Some(on) = parse_bool_cfg(val) else {
             return -2i32
         }
+        let sc_shadowed: bool = rt_gl_aux_is_builtin_shadowed(SHOWCASE_MOD_SLOT)
         core.showcase_enabled = on
-        mods.showcase.open = on
+        mods.showcase.open = on && !sc_shadowed
         if core.initialized {
-            core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = on
+            core.agent.mod_enabled[SHOWCASE_MOD_SLOT.to_u64()] = on && !sc_shadowed
             let bh_s: u64 = bridge_handle()
             let b_s: HostBridge = std.hot.box_take<HostBridge>(bh_s)
             sync_mod_tables(mut core, mut b_s)
@@ -5101,7 +5288,7 @@ priv fn apply_config_inner(
         }
         core.laserio_enabled = on
         if core.initialized {
-            core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = on
+            core.agent.mod_enabled[LASERIO_MOD_SLOT.to_u64()] = on && !rt_gl_aux_is_builtin_shadowed(LASERIO_MOD_SLOT)
             let bh_l: u64 = bridge_handle()
             let b_l: HostBridge = std.hot.box_take<HostBridge>(bh_l)
             sync_mod_tables(mut core, mut b_l)
