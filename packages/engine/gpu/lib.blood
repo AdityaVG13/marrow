@@ -42,6 +42,7 @@ priv const GL_DEPTH_COMPONENT24: u32 = 0x81A6u32
 priv const GL_RGBA16F: u32 = 0x881Au32
 priv const GL_R11F_G11F_B10F: u32 = 0x8C3Au32
 
+priv const GL_STREAM_DRAW: u32 = 0x88E0u32
 priv const GL_DYNAMIC_DRAW: u32 = 0x88E8u32
 priv const GL_UNIFORM_BUFFER: u32 = 0x8A11u32
 
@@ -1068,4 +1069,99 @@ pub fn destroy_gpu(mut gpu: GpuPipeline) needs { sys.SysC } {
     gpu.vendor_hash = 0u64
     gpu.last_gpu_ns = 0u64
     gpu.last_error = ""
+}
+
+/// Compiles `VSH_BEAM` / `FSH_BEAM`, binds `BloodUbo` to slot `7`, and allocates the
+/// streaming VBO and instanced VAO for `48 B` `BeamSegment` records.
+/// Returns a non-ready `BeamRenderer` with `last_error` set when GL is unavailable or compilation fails.
+pub fn BeamRenderer.init() -> BeamRenderer needs { sys.SysC } {
+    let br: BeamRenderer = BeamRenderer.with_capacity(256u64)
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_BEAM, FSH_BEAM, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        br.last_error = if msg.is_empty() {
+            "beam shader compilation or link failed"
+        } else {
+            msg
+        }
+        return br
+    }
+    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    let vbo: u32 = sys.SysC.msys_gl_create_buffer(BEAM_SEGMENT_BYTES * 256u64, GL_STREAM_DRAW)
+    if vbo == 0u32 {
+        sys.SysC.msys_gl_delete_program(prog)
+        br.last_error = "failed to allocate beam instance buffer"
+        return br
+    }
+    let vao: u32 = sys.SysC.msys_gl_create_beam_vao(vbo)
+    if vao == 0u32 {
+        sys.SysC.msys_gl_delete_buffer(vbo)
+        sys.SysC.msys_gl_delete_program(prog)
+        br.last_error = "failed to create beam vertex array"
+        return br
+    }
+    br.prog = prog
+    br.vao = vao
+    br.inst_vbo = vbo
+    br.ready = true
+    br
+}
+
+/// Flushes all queued `BeamSegment` instances with depth testing (`GL_LEQUAL`) and depth
+/// writes disabled, using additive blending when `additive` is true or alpha blending when
+/// false, then clears the queue while retaining CPU buffer capacity.
+/// When `main_fbo != 0`, binds `main_fbo` and viewport `(w, h)` inside a saved GL state
+/// frame; when `main_fbo == 0`, draws into the currently bound framebuffer.
+pub fn BeamRenderer.flush(
+    mut br: BeamRenderer,
+    ubo_buf: u32,
+    main_fbo: u32,
+    w: i32,
+    h: i32,
+    additive: bool,
+) needs { sys.SysC } {
+    let count: u32 = br.builder.segment_count
+    if br.ready && count > 0u32 && br.prog != 0u32 && br.vao != 0u32 && br.inst_vbo != 0u32 {
+        let add_flag: u32 = if additive { 1u32 } else { 0u32 }
+        if main_fbo != 0u32 {
+            sys.SysC.msys_gl_save_state()
+            sys.SysC.msys_gl_bind_fbo(main_fbo, w, h)
+            sys.SysC.msys_gl_draw_beams_instanced(
+                br.prog,
+                br.vao,
+                br.inst_vbo,
+                br.builder.bytes.view_of(),
+                count,
+                ubo_buf,
+                add_flag,
+            )
+            sys.SysC.msys_gl_restore_state()
+        } else {
+            sys.SysC.msys_gl_draw_beams_instanced(
+                br.prog,
+                br.vao,
+                br.inst_vbo,
+                br.builder.bytes.view_of(),
+                count,
+                ubo_buf,
+                add_flag,
+            )
+        }
+    }
+    br.builder.clear()
+}
+
+/// Releases all OpenGL objects owned by `br` and clears queued segments.
+/// Safe to call multiple times or on an uninitialized `BeamRenderer`.
+pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_vao(br.vao)
+    br.vao = 0u32
+    sys.SysC.msys_gl_delete_buffer(br.inst_vbo)
+    br.inst_vbo = 0u32
+    sys.SysC.msys_gl_delete_program(br.prog)
+    br.prog = 0u32
+    br.ready = false
+    br.last_error = ""
+    br.builder.clear()
 }

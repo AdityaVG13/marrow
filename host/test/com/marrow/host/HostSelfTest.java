@@ -27,7 +27,7 @@ public final class HostSelfTest {
             System.out.println("[HostSelfTest] agent smoke OK (bootstrap loader verified)");
             return;
         }
-        Path buildDir = Path.of(args.length > 0 ? args[0] : "marrow/host/build").toAbsolutePath();
+        Path buildDir = Path.of(args.length > 0 ? args[0] : "host/build").toAbsolutePath();
         Path tmp = Files.createTempDirectory("marrow-host-test-");
         try {
             testBridgeJarConstraints(buildDir.resolve("marrow-bridge.jar"));
@@ -39,6 +39,7 @@ public final class HostSelfTest {
             testClotContentReader();
             testVirtualPack();
             testContentBridgeCommandsAndEvents(tmp);
+            testStorageAndVirtualPackProxies(tmp);
             testFastGate();
             testBytecodeTransformsAndCache(tmp);
             testGeneratedProxiesAndNewHooks();
@@ -487,8 +488,9 @@ public final class HostSelfTest {
             check(!n.contains("SODIUM") && !n.contains("IRIS") && !n.contains("FORGE") && !n.contains("FABRIC"), "no legacy field: " + n);
         }
 
-        // Cross-check against marrow/wire/lib.blood if present
-        Path wire = buildDir.getParent().getParent().resolve("wire").resolve("lib.blood");
+        // Cross-check against packages/core/wire/lib.blood
+        Path wire = buildDir.getParent().getParent().resolve("packages").resolve("core").resolve("wire").resolve("lib.blood");
+        check(Files.isRegularFile(wire), "wire/lib.blood exists at " + wire);
         if (Files.isRegularFile(wire)) {
             Map<String, Long> wireVals = new HashMap<>();
             for (String line : Files.readAllLines(wire)) {
@@ -610,6 +612,249 @@ public final class HostSelfTest {
         check(vp.namespaces(true).containsAll(Set.of("mek", "rs")), "vp server namespaces");
         check(vp.listPaths(false, "mek", "textures").equals(List.of("textures/a.png")), "vp listPaths");
         check(vp.listPaths(false, "eio", "textures").equals(List.of("textures/c.png")), "vp listPaths ns:path");
+        // LaserIO asset serving checks
+        byte[] lModel = "{\"parent\":\"minecraft:block/cube_all\"}".getBytes();
+        byte[] lState = "{\"variants\":{\"\":{\"model\":\"laserio:block/laser_node\"}}}".getBytes();
+        byte[] lTex = { (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        store.put(xxh64("assets/laserio/models/block/laser_node.json"), lModel);
+        store.put(xxh64("assets/laserio/blockstates/laser_node.json"), lState);
+        store.put(xxh64("assets/laserio/textures/block/laser_node.png"), lTex);
+        byte[] idxL = ("assets/mek/textures/a.png\0data/mek/recipes/b.json\0eio:textures/c.png"
+            + "\0assets/laserio/models/block/laser_node.json"
+            + "\0assets/laserio/blockstates/laser_node.json"
+            + "\0assets/laserio/textures/block/laser_node.png").getBytes();
+        VirtualPack vpl = new VirtualPack(store::get, () -> idxL, () -> Set.of("rs"));
+        byte[] meta = vpl.getRootBytes(new String[] { "pack.mcmeta" });
+        check(meta != null && new String(meta).contains("\"pack_format\""), "vp laserio pack.mcmeta");
+        check(Arrays.equals(vpl.getAssetBytes(false, "laserio", "models/block/laser_node.json"), lModel), "vp laserio block model");
+        check(Arrays.equals(vpl.getAssetBytes(false, "laserio", "blockstates/laser_node.json"), lState), "vp laserio blockstate");
+        check(Arrays.equals(vpl.getAssetBytes(false, "laserio", "textures/block/laser_node.png"), lTex), "vp laserio texture");
+        check(vpl.namespaces(false).contains("laserio"), "vp laserio client namespace");
+        check(vpl.listPaths(false, "laserio", "models").equals(List.of("models/block/laser_node.json")), "vp laserio list models");
+        check(vpl.listPaths(false, "laserio", "blockstates").equals(List.of("blockstates/laser_node.json")), "vp laserio list blockstates");
+        check(vpl.listPaths(false, "laserio", "textures").equals(List.of("textures/block/laser_node.png")), "vp laserio list textures");
+    }
+
+    private static java.net.URLClassLoader compileStubs(Path dir, Map<String, String> sources) throws Exception {
+        var jc = javax.tools.ToolProvider.getSystemJavaCompiler();
+        if (jc == null) throw new AssertionError("javac unavailable in test JVM");
+        Files.createDirectories(dir);
+        List<Path> paths = new ArrayList<>();
+        for (var e : sources.entrySet()) {
+            Path p = dir.resolve(e.getKey());
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, e.getValue());
+            paths.add(p);
+        }
+        try (var fm = jc.getStandardFileManager(null, null, null)) {
+            var sw = new StringWriter();
+            var units = fm.getJavaFileObjectsFromPaths(paths);
+            boolean ok = Boolean.TRUE.equals(jc.getTask(sw, fm, null, List.of("--release", "25", "-d", dir.toString()), null, units).call());
+            if (!ok) throw new AssertionError("stub compile failed:\n" + sw);
+        }
+        return new java.net.URLClassLoader(new java.net.URL[] { dir.toUri().toURL() }, HostSelfTest.class.getClassLoader());
+    }
+
+    private static byte[] makeStorageCmd(int dim, int x, int y, int z, int face, int flags, long delta, String itemId) {
+        byte[] idb = itemId != null ? itemId.getBytes(java.nio.charset.StandardCharsets.UTF_8) : new byte[0];
+        var bb = java.nio.ByteBuffer.allocate(28 + idb.length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, dim).putInt(4, x).putInt(8, y).putInt(12, z);
+        bb.put(16, (byte) face).put(17, (byte) flags).putShort(18, (short) idb.length).putLong(20, delta);
+        if (idb.length > 0) bb.position(28).put(idb);
+        return bb.array();
+    }
+
+    private static void testStorageAndVirtualPackProxies(Path tmp) throws Exception {
+        // 1. Vanilla 26.1.2 (Mojang-mapped) Container, WorldlyContainer, VirtualPack, and world render stubs
+        Map<String, String> s26 = new LinkedHashMap<>();
+        s26.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) {}");
+        s26.put("net/minecraft/core/Direction.java", "package net.minecraft.core; public enum Direction { DOWN, UP, NORTH, SOUTH, WEST, EAST; public static Direction from3DDataValue(int i) { return values()[Math.floorMod(i, 6)]; } }");
+        s26.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String path) { public static Identifier tryParse(String s) { int i = s.indexOf(':'); return i < 0 ? new Identifier(\"minecraft\", s) : (i == 0 || i == s.length()-1 ? null : new Identifier(s.substring(0,i), s.substring(i+1))); } public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } public String getNamespace() { return ns; } public String getPath() { return path; } @Override public String toString() { return ns + ':' + path; } }");
+        s26.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier id) { public Identifier identifier() { return id; } }");
+        s26.put("net/minecraft/core/Registry.java", "package net.minecraft.core; import net.minecraft.resources.Identifier; public interface Registry<T> { boolean containsKey(Identifier id); T getValue(Identifier id); Identifier getKey(T v); }");
+        s26.put("net/minecraft/world/level/ItemLike.java", "package net.minecraft.world.level; public interface ItemLike {}");
+        s26.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; public class Item implements net.minecraft.world.level.ItemLike { public final String id; public final int max; public Item(String id, int max) { this.id = id; this.max = max; } }");
+        s26.put("net/minecraft/world/item/ItemStack.java", "package net.minecraft.world.item; import net.minecraft.world.level.ItemLike; public class ItemStack { public static final ItemStack EMPTY = new ItemStack(new Item(\"minecraft:air\", 0), 0); public final Item item; public int count; public final String tag; public ItemStack(ItemLike i, int c) { this((Item) i, c, \"\"); } public ItemStack(Item i, int c, String t) { this.item = i; this.count = c; this.tag = t; } public boolean isEmpty() { return count <= 0 || item == null || \"minecraft:air\".equals(item.id); } public Item getItem() { return item; } public int getCount() { return isEmpty() ? 0 : count; } public void setCount(int c) { count = c; } public int getMaxStackSize() { return item.max; } public static boolean isSameItemSameComponents(ItemStack a, ItemStack b) { return a.item == b.item && a.tag.equals(b.tag); } }");
+        s26.put("net/minecraft/core/registries/BuiltInRegistries.java", "package net.minecraft.core.registries; import java.util.*; import net.minecraft.core.*; import net.minecraft.resources.*; import net.minecraft.world.item.*; public class BuiltInRegistries { public static final Map<String, Item> ITEMS = new HashMap<>(); static { ITEMS.put(\"minecraft:air\", ItemStack.EMPTY.item); ITEMS.put(\"minecraft:iron_ingot\", new Item(\"minecraft:iron_ingot\", 64)); ITEMS.put(\"minecraft:ender_pearl\", new Item(\"minecraft:ender_pearl\", 16)); ITEMS.put(\"minecraft:diamond\", new Item(\"minecraft:diamond\", 64)); } public static final Registry<Item> ITEM = new Registry<>() { public boolean containsKey(Identifier id) { return ITEMS.containsKey(id.toString()); } public Item getValue(Identifier id) { return ITEMS.getOrDefault(id.toString(), ItemStack.EMPTY.item); } public Identifier getKey(Item v) { return Identifier.tryParse(v.id); } }; }");
+        s26.put("net/minecraft/world/Container.java", "package net.minecraft.world; import net.minecraft.world.item.ItemStack; public interface Container { int getContainerSize(); ItemStack getItem(int s); ItemStack removeItem(int s, int n); void setItem(int s, ItemStack st); void setChanged(); default boolean canPlaceItem(int s, ItemStack st) { return true; } default int getMaxStackSize() { return 64; } default int getMaxStackSize(ItemStack st) { return Math.min(getMaxStackSize(), st.getMaxStackSize()); } }");
+        s26.put("net/minecraft/world/WorldlyContainer.java", "package net.minecraft.world; import net.minecraft.core.Direction; import net.minecraft.world.item.ItemStack; public interface WorldlyContainer extends Container { int[] getSlotsForFace(Direction d); boolean canPlaceItemThroughFace(int s, ItemStack st, Direction d); boolean canTakeItemThroughFace(int s, ItemStack st, Direction d); }");
+        s26.put("net/minecraft/world/level/Level.java", "package net.minecraft.world.level; import net.minecraft.core.BlockPos; import net.minecraft.resources.*; public class Level { public final String dim; public final java.util.Map<BlockPos, Object> bes = new java.util.HashMap<>(); public Level(String d) { dim = d; } public Object getBlockEntity(BlockPos p) { return bes.get(p); } public ResourceKey<Level> dimension() { return new ResourceKey<>(Identifier.tryParse(dim)); } }");
+        s26.put("test/FakeChest.java", "package test; import net.minecraft.world.*; import net.minecraft.world.item.*; public class FakeChest implements Container { public final ItemStack[] slots; public int changed; public FakeChest(int n) { slots = new ItemStack[n]; java.util.Arrays.fill(slots, ItemStack.EMPTY); } public int getContainerSize() { return slots.length; } public ItemStack getItem(int s) { return slots[s]; } public ItemStack removeItem(int s, int n) { ItemStack c = slots[s]; if (c.isEmpty() || n <= 0) return ItemStack.EMPTY; int t = Math.min(n, c.getCount()); c.setCount(c.getCount() - t); if (c.isEmpty()) slots[s] = ItemStack.EMPTY; return new ItemStack(c.item, t, c.tag); } public void setItem(int s, ItemStack st) { slots[s] = st == null ? ItemStack.EMPTY : st; } public void setChanged() { changed++; } }");
+        s26.put("test/FakeFurnace.java", "package test; import net.minecraft.core.Direction; import net.minecraft.world.*; import net.minecraft.world.item.*; public class FakeFurnace extends FakeChest implements WorldlyContainer { public FakeFurnace() { super(3); } public int[] getSlotsForFace(Direction d) { return d == Direction.UP ? new int[]{0} : d == Direction.DOWN ? new int[]{2} : new int[]{1}; } public boolean canPlaceItemThroughFace(int s, ItemStack st, Direction d) { return d == Direction.UP && s == 0; } public boolean canTakeItemThroughFace(int s, ItemStack st, Direction d) { return d == Direction.DOWN && s == 2; } }");
+        s26.put("test/FakeServer.java", "package test; import java.util.*; import net.minecraft.world.level.Level; public class FakeServer { public final Level ow, nether; public FakeServer(Level o, Level n) { ow = o; nether = n; } public Level overworld() { return ow; } public Iterable<Level> getAllLevels() { return List.of(ow, nether); } }");
+        s26.put("net/minecraft/server/packs/PackType.java", "package net.minecraft.server.packs; public enum PackType { CLIENT_RESOURCES(\"assets\"), SERVER_DATA(\"data\"); final String d; PackType(String d) { this.d = d; } public String getDirectory() { return d; } }");
+        s26.put("net/minecraft/server/packs/resources/IoSupplier.java", "package net.minecraft.server.packs.resources; import java.io.IOException; public interface IoSupplier<T> { T get() throws IOException; }");
+        s26.put("net/minecraft/server/packs/PackResources.java", "package net.minecraft.server.packs; import java.io.*; import java.util.*; import java.util.function.BiConsumer; import net.minecraft.resources.Identifier; import net.minecraft.server.packs.resources.IoSupplier; public interface PackResources extends AutoCloseable { interface ResourceOutput extends BiConsumer<Identifier, IoSupplier<InputStream>> {} IoSupplier<InputStream> getRootResource(String... n); IoSupplier<InputStream> getResource(PackType t, Identifier id); void listResources(PackType t, String ns, String pfx, ResourceOutput out); Set<String> getNamespaces(PackType t); Object location(); String packId(); Optional<?> knownPackInfo(); void close(); }");
+        s26.put("com/mojang/blaze3d/systems/RenderSystem.java", "package com.mojang.blaze3d.systems; public class RenderSystem { public static final Object DEV = new Object() { public Object directStateAccess() { return new Object(); } }; public static Object tryGetDevice() { return DEV; } }");
+        s26.put("org/lwjgl/opengl/GL11.java", "package org.lwjgl.opengl; public class GL11 { public static int drawFbo = 0, readFbo = 0; public static int glGetInteger(int p) { return p == 0x8CA6 ? drawFbo : readFbo; } }");
+        s26.put("org/lwjgl/opengl/GL30.java", "package org.lwjgl.opengl; public class GL30 { public static int bindCalls; public static void glBindFramebuffer(int t, int id) { bindCalls++; if (t == 0x8D40) { GL11.drawFbo = id; GL11.readFbo = id; } else if (t == 0x8CA9) GL11.drawFbo = id; else if (t == 0x8CA8) GL11.readFbo = id; } }");
+        s26.put("test/FakeMat4.java", "package test; public class FakeMat4 { public final float[] m; public FakeMat4() { m = new float[16]; } public FakeMat4(float[] a) { m = a.clone(); } public float[] get(float[] dst) { System.arraycopy(m, 0, dst, 0, 16); return dst; } public FakeMat4 invert(FakeMat4 dst) { for (int i = 0; i < 16; i++) dst.m[i] = -m[i]; return dst; } }");
+        s26.put("test/FakeMc26.java", "package test; public class FakeMc26 { public static class Tex { final int id, fbo; Tex(int i, int f) { id = i; fbo = f; } public int glId() { return id; } public int getFbo(Object d, Object dep) { return fbo; } } public static class Rt { public int width = 1280, height = 720; public Tex getColorTexture() { return new Tex(11, 7); } public Tex getDepthTexture() { return new Tex(12, 0); } } public static class Vec3 { public final double x = 10.5, y = 64.25, z = -3.75; } public static class Cam { public Vec3 position() { return new Vec3(); } public float yRot() { return 45f; } public float xRot() { return -10f; } } public static class Crs { public FakeMat4 viewRotationMatrix; public FakeMat4 projectionMatrix; public float depthFar = 512f; } public static class Lrs { public final Crs cameraRenderState = new Crs(); } public static class Grs { public final Lrs levelRenderState = new Lrs(); } public static class Gr { public final Grs gs = new Grs(); public Grs getGameRenderState() { return gs; } public Cam getMainCamera() { return new Cam(); } } public final Object level = new Object(); public final Gr gameRenderer = new Gr(); public final Rt rt = new Rt(); public Rt getMainRenderTarget() { return rt; } }");
+
+        try (var cl = compileStubs(tmp.resolve("stubs-26"), s26)) {
+            Class<?> cPos = cl.loadClass("net.minecraft.core.BlockPos");
+            Class<?> cLvl = cl.loadClass("net.minecraft.world.level.Level");
+            Class<?> cChest = cl.loadClass("test.FakeChest");
+            Class<?> cFurn = cl.loadClass("test.FakeFurnace");
+            Class<?> cSrv = cl.loadClass("test.FakeServer");
+            Object ow = cLvl.getConstructor(String.class).newInstance("minecraft:overworld");
+            Object nether = cLvl.getConstructor(String.class).newInstance("minecraft:the_nether");
+            Object chest = cChest.getConstructor(int.class).newInstance(2);
+            Object furn = cFurn.getConstructor().newInstance();
+            Object nChest = cChest.getConstructor(int.class).newInstance(1);
+            @SuppressWarnings("unchecked") Map<Object, Object> owBes = (Map<Object, Object>) cLvl.getField("bes").get(ow);
+            @SuppressWarnings("unchecked") Map<Object, Object> nBes = (Map<Object, Object>) cLvl.getField("bes").get(nether);
+            owBes.put(cPos.getConstructor(int.class, int.class, int.class).newInstance(1, 64, 2), chest);
+            owBes.put(cPos.getConstructor(int.class, int.class, int.class).newInstance(3, 64, 2), furn);
+            nBes.put(cPos.getConstructor(int.class, int.class, int.class).newInstance(0, 70, 0), nChest);
+            Object srv = cSrv.getConstructor(cLvl, cLvl).newInstance(ow, nether);
+
+            NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, true);
+            ContentBridge cb = new ContentBridge(rt);
+            // Simulate insert does not mutate or call setChanged
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", 40, true), 40, "26 sim insert 40");
+            eq(cChest.getField("changed").getInt(chest), 0, "26 sim insert no setChanged");
+            // Real insert 40
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "iron_ingot", 40, false), 40, "26 insert 40");
+            eq(cChest.getField("changed").getInt(chest), 1, "26 insert setChanged=1");
+            // Insert 100 into 2-slot chest (24 merges into slot 0, 64 fills slot 1 => 88 moved)
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", 100, false), 88, "26 insert overflow -> 88");
+            eq(cChest.getField("changed").getInt(chest), 2, "26 insert setChanged=2");
+            // Full chest insert returns 0 and does NOT call setChanged
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", 5, false), 0, "26 full chest -> 0");
+            eq(cChest.getField("changed").getInt(chest), 2, "26 full chest no setChanged");
+            // Unknown item & air return 0
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:air", 5, false), 0, "26 air -> 0");
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "laserio:nonexistent", 5, false), 0, "26 unknown -> 0");
+            // Simulate extract & real extract
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", -30, true), -30, "26 sim extract -30");
+            eq(cChest.getField("changed").getInt(chest), 2, "26 sim extract no setChanged");
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", -70, false), -70, "26 extract -70");
+            eq(cChest.getField("changed").getInt(chest), 3, "26 extract setChanged=3");
+            // Wildcard extract remainder (128 - 70 = 58)
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "", -999, false), -58, "26 wildcard extract -58");
+            eq(cChest.getField("changed").getInt(chest), 4, "26 wildcard setChanged=4");
+            // Empty chest extract -> 0, no setChanged
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "", -10, false), 0, "26 empty extract -> 0");
+            eq(cChest.getField("changed").getInt(chest), 4, "26 empty no setChanged");
+
+            // Mismatched component/tag stack is NOT merged on insert
+            Class<?> cStk = cl.loadClass("net.minecraft.world.item.ItemStack");
+            Class<?> cItem = cl.loadClass("net.minecraft.world.item.Item");
+            @SuppressWarnings("unchecked") Map<String, Object> regMap = (Map<String, Object>) cl.loadClass("net.minecraft.core.registries.BuiltInRegistries").getField("ITEMS").get(null);
+            Object iron = regMap.get("minecraft:iron_ingot");
+            Object[] cSlots = (Object[]) cChest.getField("slots").get(chest);
+            cSlots[0] = cStk.getConstructor(cItem, int.class, String.class).newInstance(iron, 1, "custom");
+            cSlots[1] = cStk.getConstructor(cItem, int.class, String.class).newInstance(iron, 1, "custom");
+            eq(cb.transferVanillaContainer(ow, 0, 1, 64, 2, 0, "minecraft:iron_ingot", 4, false), 0, "26 mismatched components not merged");
+
+            // WorldlyContainer (furnace): UP (face=1) inserts into slot 0, SIDE (2) rejects insert, DOWN (0) extracts slot 2
+            eq(cb.transferVanillaContainer(ow, 0, 3, 64, 2, 1, "minecraft:iron_ingot", 8, false), 8, "26 furnace UP insert 8");
+            eq(cb.transferVanillaContainer(ow, 0, 3, 64, 2, 2, "minecraft:iron_ingot", 8, false), 0, "26 furnace NORTH insert rejected");
+            eq(cb.transferVanillaContainer(ow, 0, 3, 64, 2, 1, "minecraft:iron_ingot", -8, false), 0, "26 furnace UP extract rejected");
+            Object[] fSlots = (Object[]) cChest.getField("slots").get(furn);
+            fSlots[2] = cStk.getConstructor(cItem, int.class, String.class).newInstance(regMap.get("minecraft:diamond"), 3, "");
+            eq(cb.transferVanillaContainer(ow, 0, 3, 64, 2, 0, "minecraft:diamond", -5, false), -3, "26 furnace DOWN extract -3");
+
+            // CMD_STORAGE_TRANSFER across nether dim (-1)
+            cb.handleCommand(CMD_STORAGE_TRANSFER, 0, makeStorageCmd(-1, 0, 70, 0, 0, 0, 12, "minecraft:ender_pearl"), null, srv, false, 0L);
+            eq(cb.lastStorageMoved, 12, "26 CMD_STORAGE_TRANSFER nether insert 12");
+            cb.handleCommand(CMD_STORAGE_TRANSFER, 1, makeStorageCmd(-1, 0, 70, 0, 0, 0, -5, "minecraft:ender_pearl"), null, srv, false, 0L);
+            eq(cb.lastStorageMoved, -5, "26 CMD_STORAGE_TRANSFER sim flag extract -5");
+            eq(cb.transferVanillaContainer(nether, -1, 0, 70, 0, 0, "minecraft:ender_pearl", -99, false), -12, "26 nether still had 12 after sim");
+
+            // VirtualPack live proxy on 26.1.2 PackResources
+            Map<Long, byte[]> store = new HashMap<>();
+            byte[] lModel = "{\"parent\":\"cube\"}".getBytes(), lState = "{\"variants\":{}}".getBytes(), lTex = { 1, 2, 3 };
+            store.put(xxh64("assets/laserio/models/block/laser_node.json"), lModel);
+            store.put(xxh64("assets/laserio/blockstates/laser_node.json"), lState);
+            store.put(xxh64("assets/laserio/textures/block/laser_node.png"), lTex);
+            byte[] idx = "assets/laserio/models/block/laser_node.json\0assets/laserio/blockstates/laser_node.json\0assets/laserio/textures/block/laser_node.png".getBytes();
+            VirtualPack vp = new VirtualPack(store::get, () -> idx, Set::of);
+            Object ptClient = cl.loadClass("net.minecraft.server.packs.PackType").getField("CLIENT_RESOURCES").get(null);
+            Object pr = vp.buildPackResources(cl, false, "loc", "title", ptClient);
+            Class<?> cPr = cl.loadClass("net.minecraft.server.packs.PackResources");
+            Class<?> cId = cl.loadClass("net.minecraft.resources.Identifier");
+            Class<?> cIo = cl.loadClass("net.minecraft.server.packs.resources.IoSupplier");
+            Object rootIo = cPr.getMethod("getRootResource", String[].class).invoke(pr, (Object) new String[] { "pack.mcmeta" });
+            check(rootIo != null && new String(((InputStream) cIo.getMethod("get").invoke(rootIo)).readAllBytes()).contains("pack_format"), "26 proxy pack.mcmeta");
+            Object idMod = cId.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "laserio", "models/block/laser_node.json");
+            Object modIo = cPr.getMethod("getResource", ptClient.getClass(), cId).invoke(pr, ptClient, idMod);
+            check(Arrays.equals(((InputStream) cIo.getMethod("get").invoke(modIo)).readAllBytes(), lModel), "26 proxy laserio model");
+            @SuppressWarnings("unchecked") Set<String> ns = (Set<String>) cPr.getMethod("getNamespaces", ptClient.getClass()).invoke(pr, ptClient);
+            check(ns.contains("laserio"), "26 proxy namespaces");
+            List<String> listed = new ArrayList<>();
+            Class<?> cOut = cl.loadClass("net.minecraft.server.packs.PackResources$ResourceOutput");
+            Object outProxy = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] { cOut }, (p0, m0, a0) -> { if ("accept".equals(m0.getName())) listed.add(a0[0].toString()); return null; });
+            cPr.getMethod("listResources", ptClient.getClass(), String.class, String.class, cOut).invoke(pr, ptClient, "laserio", "textures", outProxy);
+            check(listed.equals(List.of("laserio:textures/block/laser_node.png")), "26 proxy listResources: " + listed);
+
+            // AdapterRegistry 26.1.2 onWorldRenderInstanced: CameraRenderState fallback, BloodUbo layout, FBO bind/restore
+            Class<?> cMc26 = cl.loadClass("test.FakeMc26");
+            Class<?> cMat = cl.loadClass("test.FakeMat4");
+            Object mc26 = cMc26.getConstructor().newInstance();
+            float[] mvA = new float[16], prA = new float[16];
+            for (int i = 0; i < 16; i++) { mvA[i] = i + 1f; prA[i] = (i + 1) * 0.5f; }
+            Object crs = cMc26.getField("gameRenderer").get(mc26);
+            Object gs = crs.getClass().getField("gs").get(crs);
+            Object ls = gs.getClass().getField("levelRenderState").get(gs);
+            Object cs = ls.getClass().getField("cameraRenderState").get(ls);
+            cs.getClass().getField("viewRotationMatrix").set(cs, cMat.getConstructor(float[].class).newInstance((Object) mvA));
+            cs.getClass().getField("projectionMatrix").set(cs, cMat.getConstructor(float[].class).newInstance((Object) prA));
+            AdapterRegistry ar26 = new AdapterRegistry(rt);
+            ar26.onInit(mc26, MC_26_1_2);
+            ar26.onFrameBegin(mc26);
+            var fInit = NativeRuntime.class.getDeclaredField("initialized"); fInit.setAccessible(true); fInit.setBoolean(rt, true);
+            Class<?> cGl11 = cl.loadClass("org.lwjgl.opengl.GL11"), cGl30 = cl.loadClass("org.lwjgl.opengl.GL30");
+            cGl11.getField("drawFbo").setInt(null, 0); cGl30.getField("bindCalls").setInt(null, 0);
+            ar26.onWorldRenderInstanced(crs, null, null, MC_26_1_2);
+            eq(rt.frame.get(INT_LE, OFF_MAIN_FBO_ID), 7, "26 mainFboId from GlTexture.getFbo");
+            eq(rt.frame.get(INT_LE, OFF_FB_WIDTH), 1280, "26 fbW");
+            eq(rt.frame.get(INT_LE, OFF_FB_HEIGHT), 720, "26 fbH");
+            check(rt.frame.get(DOUBLE_LE, OFF_CAM_POS) == 10.5 && rt.frame.get(DOUBLE_LE, OFF_CAM_POS + 8) == 64.25 && rt.frame.get(DOUBLE_LE, OFF_CAM_POS + 16) == -3.75, "26 camPos f64");
+            check(rt.frame.get(FLOAT_LE, OFF_GBUFFER_MV) == 1f && rt.frame.get(FLOAT_LE, OFF_GBUFFER_MV + 60) == 16f, "26 OFF_GBUFFER_MV");
+            check(rt.frame.get(FLOAT_LE, OFF_GBUFFER_PROJ) == 0.5f && rt.frame.get(FLOAT_LE, OFF_GBUFFER_PROJ + 60) == 8f, "26 OFF_GBUFFER_PROJ");
+            check(rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO) == 1f && rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 64) == -1f, "26 BloodUbo MV + MV_INV");
+            check(rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 128) == 0.5f && rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 192) == -0.5f, "26 BloodUbo PROJ + PROJ_INV");
+            check(rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 544) == 1280f && rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 548) == 720f, "26 BloodUbo screenSize");
+            check(Math.abs(rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 560) - 0.05f) < 1e-6f && rt.frame.get(FLOAT_LE, OFF_BLOOD_UBO + 564) == 512f, "26 BloodUbo clipPlanes");
+            check(cGl30.getField("bindCalls").getInt(null) >= 2 && cGl11.getField("drawFbo").getInt(null) == 0, "26 world FBO bound and restored");
+        }
+
+        // 2. Vanilla 1.21.1 (obfuscated) Container/WorldlyContainer & VirtualPack proxy
+        Map<String, String> s121 = new LinkedHashMap<>();
+        s121.put("jd.java", "public record jd(int x, int y, int z) {}");
+        s121.put("ji.java", "public enum ji { a, b, c, d, e, f; public static ji a(int i) { return values()[Math.floorMod(i, 6)]; } }");
+        s121.put("akr.java", "public record akr(String ns, String path) { public static akr c(String s) { int i = s.indexOf(':'); return i < 0 ? new akr(\"minecraft\", s) : new akr(s.substring(0,i), s.substring(i+1)); } public static akr a(String n, String p) { return new akr(n, p); } public String b() { return ns; } public String a() { return path; } @Override public String toString() { return ns + ':' + path; } }");
+        s121.put("jz.java", "public interface jz<T> { boolean d(akr id); T a(akr id); }");
+        s121.put("dcv.java", "public interface dcv {}");
+        s121.put("cul.java", "public class cul implements dcv { public final String id; public cul(String id) { this.id = id; } }");
+        s121.put("cuq.java", "public class cuq { public static final cuq l = new cuq(new cul(\"minecraft:air\"), 0); public final cul item; public int cnt; public cuq(dcv i, int c) { this.item = (cul) i; this.cnt = c; } public boolean e() { return cnt <= 0 || \"minecraft:air\".equals(item.id); } public cul g() { return item; } public int H() { return e() ? 0 : cnt; } public void e(int c) { cnt = c; } public static boolean c(cuq a, cuq b) { return a.item == b.item; } }");
+        s121.put("lt.java", "import java.util.*; public class lt { public static final Map<String, cul> M = Map.of(\"minecraft:coal\", new cul(\"minecraft:coal\")); public static final jz<cul> g = new jz<>() { public boolean d(akr id) { return M.containsKey(id.toString()); } public cul a(akr id) { return M.get(id.toString()); } }; }");
+        s121.put("bqk.java", "public interface bqk { int b(); cuq a(int s); cuq a(int s, int n); void a(int s, cuq st); void e(); default boolean b(int s, cuq st) { return true; } default int e_(cuq st) { return 64; } }");
+        s121.put("brd.java", "public interface brd extends bqk { int[] a(ji d); boolean a(int s, cuq st, ji d); boolean b(int s, cuq st, ji d); }");
+        s121.put("dcw.java", "public class dcw { public final Object be; public dcw(Object be) { this.be = be; } public Object c_(jd p) { return be; } }");
+        s121.put("FakeCont121.java", "public class FakeCont121 implements brd { public cuq s0 = cuq.l; public int changed; public int b() { return 1; } public cuq a(int s) { return s0; } public cuq a(int s, int n) { int t = Math.min(n, s0.H()); s0.e(s0.H() - t); if (s0.e()) s0 = cuq.l; return new cuq(lt.M.get(\"minecraft:coal\"), t); } public void a(int s, cuq st) { s0 = st; } public void e() { changed++; } public int[] a(ji d) { return new int[]{0}; } public boolean a(int s, cuq st, ji d) { return d == ji.b; } public boolean b(int s, cuq st, ji d) { return d == ji.a; } }");
+        s121.put("ass.java", "public enum ass { a(\"assets\"), b(\"data\"); final String d; ass(String d) { this.d = d; } public String a() { return d; } }");
+        s121.put("atw.java", "public interface atw<T> { T get() throws java.io.IOException; }");
+        s121.put("asq.java", "import java.io.*; import java.util.*; public interface asq extends AutoCloseable { interface a extends java.util.function.BiConsumer<akr, atw<InputStream>> {} atw<InputStream> a(String... n); atw<InputStream> a(ass t, akr id); void a(ass t, String ns, String pfx, asq.a out); Set<String> a(ass t); Object a(); String b(); Optional<?> c(); void close(); }");
+        try (var cl = compileStubs(tmp.resolve("stubs-121"), s121)) {
+            Object fc = cl.loadClass("FakeCont121").getConstructor().newInstance();
+            Object lvl = cl.loadClass("dcw").getConstructor(Object.class).newInstance(fc);
+            NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, true);
+            ContentBridge cb = new ContentBridge(rt);
+            eq(cb.transferVanillaContainer(lvl, 0, 0, 64, 0, 1, "minecraft:coal", 16, false), 16, "1.21.1 insert UP 16");
+            eq(cb.transferVanillaContainer(lvl, 0, 0, 64, 0, 0, "minecraft:coal", 4, false), 0, "1.21.1 insert DOWN rejected");
+            eq(cb.transferVanillaContainer(lvl, 0, 0, 64, 0, 0, "minecraft:coal", -6, false), -6, "1.21.1 extract DOWN -6");
+            eq(fc.getClass().getField("changed").getInt(fc), 2, "1.21.1 setChanged=2");
+            Map<Long, byte[]> store = Map.of(xxh64("assets/laserio/blockstates/laser_node.json"), "{}".getBytes());
+            VirtualPack vp = new VirtualPack(store::get, () -> "assets/laserio/blockstates/laser_node.json".getBytes(), Set::of);
+            Object pt = cl.loadClass("ass").getField("a").get(null);
+            Object pr = vp.buildPackResources(cl, true, "loc", "title", pt);
+            Object id = cl.loadClass("akr").getMethod("a", String.class, String.class).invoke(null, "laserio", "blockstates/laser_node.json");
+            Object io = cl.loadClass("asq").getMethod("a", pt.getClass(), id.getClass()).invoke(pr, pt, id);
+            check("{}".equals(new String(((InputStream) cl.loadClass("atw").getMethod("get").invoke(io)).readAllBytes())), "1.21.1 proxy blockstate");
+        }
     }
 
     private static void testContentBridgeCommandsAndEvents(Path tmp) {
@@ -792,14 +1037,36 @@ public final class HostSelfTest {
 
     private static void verifyRealJar(MarrowAgent.Transformer tr, Path jar, String[] targets) throws Exception {
         if (!Files.isRegularFile(jar)) return;
-        try (JarFile jf = new JarFile(jar.toFile())) {
+        List<java.net.URL> urls = new ArrayList<>();
+        urls.add(jar.toUri().toURL());
+        Path libs = jar.getParent().getParent().getParent().getParent().getParent();
+        if (libs != null && Files.isDirectory(libs)) {
+            List<Path> extra = new ArrayList<>();
+            try (var s = Files.walk(libs)) {
+                s.filter(Files::isRegularFile).forEach(p -> {
+                    String rel = libs.relativize(p).toString().replace('\\', '/');
+                    if (rel.endsWith(".jar") && !rel.contains("-natives-") && !rel.startsWith("com/mojang/minecraft/")
+                        && !rel.startsWith("net/minecraftforge/") && !rel.startsWith("net/fabricmc/") && !rel.startsWith("org/lwjgl/lwjgl/"))
+                        extra.add(p);
+                });
+            }
+            extra.sort(Comparator.reverseOrder());
+            for (Path p : extra) urls.add(p.toUri().toURL());
+        }
+        try (JarFile jf = new JarFile(jar.toFile());
+             var ucl = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), HostSelfTest.class.getClassLoader())) {
+            ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                .orElse(ClassHierarchyResolver.defaultResolver())
+                .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object));
+            ClassFile verifier = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
             for (String t : targets) {
                 JarEntry je = jf.getJarEntry(t + ".class");
                 check(je != null, jar.getFileName() + " contains " + t);
                 byte[] orig = jf.getInputStream(je).readAllBytes();
-                byte[] out = tr.transform(null, null, t, null, null, orig);
+                byte[] out = tr.transform(null, ucl, t, null, null, orig);
                 check(out != null, jar.getFileName() + " transformed " + t);
-                check(ClassFile.of().parse(out) != null, jar.getFileName() + " parsed " + t);
+                var errs = verifier.verify(out);
+                check(errs.isEmpty(), jar.getFileName() + " verified " + t + (errs.isEmpty() ? "" : ": " + errs.get(0)));
             }
         }
     }

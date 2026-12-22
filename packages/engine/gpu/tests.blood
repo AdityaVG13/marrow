@@ -859,3 +859,72 @@ test "3D packing, batching, LUT, wireframe, and ItemIconAtlas.lookup perform zer
     assert wb.segment_count == 15u32
     assert atlas.evictions == 16u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_beam_renderer_kernel(mut br: BeamRenderer) -> u32 {
+    br.begin([100000.0f64, 64.0f64, -50000.0f64])
+    br.push_beam(
+        [100000.5f64, 64.5f64, -49999.5f64],
+        [100005.5f64, 66.5f64, -49999.5f64],
+        0.08f32,
+        2.5f32,
+        0xFF2020FFu32,
+        0xFF8040FFu32,
+    )
+    br.push_box(100000.0f64, 64.0f64, -50000.0f64, 100001.0f64, 65.0f64, -49999.0f64, 0x00FF88CCu32, 1.5f32)
+    br.count()
+}
+
+test "BeamRenderer batches beams and boxes with zero allocs and matches VSH_BEAM layout" {
+    let empty: BeamRenderer = BeamRenderer.new()
+    assert !empty.ready
+    assert empty.count() == 0u32
+    assert empty.prog == 0u32 && empty.vao == 0u32 && empty.inst_vbo == 0u32
+
+    let br: BeamRenderer = BeamRenderer.with_capacity(16u64)
+    let n: u32 = zero_alloc_beam_renderer_kernel(mut br)
+    assert n == 13u32
+    assert br.builder.bytes.len() == 13u64 * BEAM_SEGMENT_BYTES
+
+    if read_beam_segment_le(br.builder.bytes.view_of(), 0u64) is .Some(seg0) {
+        assert approx_eq(seg0.rel_start[0], 0.5f32, 0.0001f32)
+        assert approx_eq(seg0.rel_start[1], 0.5f32, 0.0001f32)
+        assert approx_eq(seg0.rel_start[2], 0.5f32, 0.0001f32)
+        assert approx_eq(seg0.width, 0.08f32, 0.0001f32)
+        assert approx_eq(seg0.rel_end[0], 5.5f32, 0.0001f32)
+        assert approx_eq(seg0.rel_end[1], 2.5f32, 0.0001f32)
+        assert approx_eq(seg0.glow_or_dash, 2.5f32, 0.0001f32)
+        assert seg0.rgba_start == pack_rgba_le(0xFF2020FFu32)
+        assert seg0.rgba_end == pack_rgba_le(0xFF8040FFu32)
+        assert (seg0.uv_flags[0] & BEAM_ADDITIVE_HDR) != 0u16
+        assert (seg0.uv_flags[0] & BEAM_PIXEL_WIDTH) == 0u16
+    } else {
+        assert false
+    }
+
+    // Box edge 0 starts at segment index 1 with BEAM_PIXEL_WIDTH set.
+    if read_beam_segment_le(br.builder.bytes.view_of(), BEAM_SEGMENT_BYTES) is .Some(seg1) {
+        assert approx_eq(seg1.width, 1.5f32, 0.0001f32)
+        assert (seg1.uv_flags[0] & BEAM_PIXEL_WIDTH) != 0u16
+    } else {
+        assert false
+    }
+
+    // Verify VSH_BEAM attribute locations and BloodUbo std140 matrix ordering.
+    assert VSH_BEAM.contains("layout(location = 0) in vec4  aStartWidth;")
+    assert VSH_BEAM.contains("layout(location = 1) in vec4  aEndGlow;")
+    assert VSH_BEAM.contains("layout(location = 2) in vec4  aColorStart;")
+    assert VSH_BEAM.contains("layout(location = 3) in vec4  aColorEnd;")
+    assert VSH_BEAM.contains("layout(location = 4) in uvec4 aUvFlags;")
+    assert wire.UBO_GBUFFER_MV == 0u64
+    assert wire.UBO_GBUFFER_MV_INV == 64u64
+    assert wire.UBO_GBUFFER_PROJ == 128u64
+    assert wire.UBO_GBUFFER_PROJ_INV == 192u64
+    assert wire.UBO_CAMERA_POS == 512u64
+    assert wire.UBO_SCREEN_SIZE == 544u64
+    assert wire.UBO_CLIP_PLANES == 560u64
+
+    br.clear()
+    assert br.count() == 0u32
+    assert br.builder.bytes.len() == 0u64
+}

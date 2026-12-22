@@ -32,6 +32,7 @@ public final class ContentBridge {
     public int commandsHandled, lastCmdOp, dirtyChunkCount, soundCount, bakedCount, activeScreenId;
     public String lastExecCmd, lastChatMsg;
     public double lastTpX, lastTpY, lastTpZ;
+    public long lastStorageMoved;
     private Method mGenTex, mBindTex, mTexParam, mTexImg, mGenFbo, mBindFbo, mFboTex, mCheckFbo;
     private Method mGetInt, mGetIntV, mIsEn, mEn, mDis, mVp, mScis, mClearCol, mClear;
 
@@ -153,6 +154,17 @@ public final class ContentBridge {
             case CMD_OPEN_SCREEN -> { if (p.length >= 4) activeScreenId = le16(p, 2); }
             case CMD_DIRTY_CHUNK -> { if (p.length >= 16) { dirtyChunkCount++; markDirty(mc, le32(p, 4) >> 4, le32(p, 8) >> 4, le32(p, 12) >> 4, is121); } }
             case CMD_BAKE_ICON -> enqueueBakeIcon(p);
+            // Payload (28 B LE header + UTF-8 item id): dim:i32 @0, x/y/z:i32 @4..12,
+            // face:u8 @16, simFlags:u8 @17 (bit 0 = simulate), idLen:u16 @18, signedDelta:i64 @20, itemId @28.
+            case CMD_STORAGE_TRANSFER -> {
+                if (p.length >= 28) {
+                    int dim = le32(p, 0), x = le32(p, 4), y = le32(p, 8), z = le32(p, 12), face = p[16] & 0xFF, idLen = le16(p, 18);
+                    boolean sim = ((p[17] | flags) & 1) != 0;
+                    int avail = p.length - 28, n = (idLen > 0 && idLen <= avail) ? idLen : avail;
+                    String itemId = n > 0 ? new String(p, 28, n, StandardCharsets.UTF_8) : "";
+                    lastStorageMoved = transferVanillaContainer(resolveLevel(server, dim, is121), dim, x, y, z, face, itemId, le64(p, 20), sim, is121);
+                }
+            }
             case CMD_CLIPBOARD -> {
                 if (p.length >= 4 && p[0] == 1 && win != 0L && mc != null) try {
                     Class.forName("org.lwjgl.glfw.GLFW", false, mc.getClass().getClassLoader()).getMethod("glfwSetClipboardString", long.class, CharSequence.class)
@@ -237,6 +249,102 @@ public final class ContentBridge {
             if (ok && tex != 0 && fbo != 0) { itemSheetTex = tex; itemSheetFbo = fbo; glReady = true; }
         } catch (Throwable ignored) {}
         return glReady;
+    }
+
+    // Transfers items into (signedDelta > 0) or out of (signedDelta < 0) a vanilla Container or WorldlyContainer.
+    // Returns signed count moved (or simulated). Calls setChanged only when !simulate && moved != 0.
+    public long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate) {
+        if (level == null || signedDelta == 0L) return 0L;
+        ClassLoader cl = level.getClass().getClassLoader(); boolean is121 = false;
+        try { Class.forName("net.minecraft.world.Container", false, cl); } catch (ClassNotFoundException e) {
+            try { Class.forName("bqk", false, cl); is121 = true; } catch (ClassNotFoundException e2) { return 0L; }
+        }
+        return transferVanillaContainer(level, dim, x, y, z, face, itemIdStr, signedDelta, simulate, is121);
+    }
+
+    private long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate, boolean is121) {
+        boolean insert = signedDelta > 0L; String rawId = itemIdStr != null ? itemIdStr.trim() : "";
+        if (level == null || signedDelta == 0L || (insert && rawId.isEmpty())) return 0L;
+        try {
+            ClassLoader cl = level.getClass().getClassLoader();
+            Class<?> contC = c(cl, is121, "bqk", "net.minecraft.world.Container"), wContC = c(cl, is121, "brd", "net.minecraft.world.WorldlyContainer");
+            Class<?> posC = c(cl, is121, "jd", "net.minecraft.core.BlockPos"); Object pos = posC.getConstructor(int.class, int.class, int.class).newInstance(x, y, z);
+            Object cont = null;
+            try {
+                Class<?> lvlC = c(cl, is121, "dcw", "net.minecraft.world.level.Level");
+                if (lvlC.isInstance(level)) cont = c(cl, is121, "drh", "net.minecraft.world.level.block.entity.HopperBlockEntity").getMethod(is121 ? "a" : "getContainerAt", lvlC, posC).invoke(null, level, pos);
+            } catch (Throwable ignored) {}
+            if (cont == null) { Object be = level.getClass().getMethod(is121 ? "c_" : "getBlockEntity", posC).invoke(level, pos); if (contC.isInstance(be)) cont = be; }
+            int size = cont != null ? (int) contC.getMethod(is121 ? "b" : "getContainerSize").invoke(cont) : 0;
+            if (size <= 0) return 0L;
+            Class<?> dirC = c(cl, is121, "ji", "net.minecraft.core.Direction");
+            Object dir = (face >= 0 && face <= 5) ? dirC.getMethod(is121 ? "a" : "from3DDataValue", int.class).invoke(null, face) : null;
+            boolean worldly = wContC.isInstance(cont) && dir != null;
+            int[] slots = worldly ? (int[]) wContC.getMethod(is121 ? "a" : "getSlotsForFace", dirC).invoke(cont, dir) : new int[size];
+            if (slots == null || slots.length == 0) return 0L;
+            if (!worldly) for (int i = 0; i < size; i++) slots[i] = i;
+            Object targetItem = null;
+            if (!rawId.isEmpty()) {
+                String norm = rawId.indexOf(':') < 0 ? ("minecraft:" + rawId) : rawId;
+                if ("minecraft:air".equals(norm)) return 0L;
+                Class<?> regC = c(cl, is121, "jz", "net.minecraft.core.Registry"), idC = c(cl, is121, "akr", "net.minecraft.resources.Identifier");
+                Object itmReg = c(cl, is121, "lt", "net.minecraft.core.registries.BuiltInRegistries").getField(is121 ? "g" : "ITEM").get(null);
+                Object rid = idC.getMethod(is121 ? "c" : "tryParse", String.class).invoke(null, norm);
+                if (rid == null || !(boolean) regC.getMethod(is121 ? "d" : "containsKey", idC).invoke(itmReg, rid)) return 0L;
+                targetItem = regC.getMethod(is121 ? "a" : "getValue", idC).invoke(itmReg, rid);
+                if (targetItem == null) return 0L;
+            }
+            Class<?> stkC = c(cl, is121, "cuq", "net.minecraft.world.item.ItemStack");
+            Method mGet = contC.getMethod(is121 ? "a" : "getItem", int.class), mEmpty = stkC.getMethod(is121 ? "e" : "isEmpty"), mCnt = stkC.getMethod(is121 ? "H" : "getCount");
+            int moved = 0;
+            if (insert) {
+                Constructor<?> cStk = stkC.getConstructor(c(cl, is121, "dcv", "net.minecraft.world.level.ItemLike"), int.class);
+                Object probe = cStk.newInstance(targetItem, 1); if ((boolean) mEmpty.invoke(probe)) return 0L;
+                Method mPlace = contC.getMethod(is121 ? "b" : "canPlaceItem", int.class, stkC), mPlaceF = worldly ? wContC.getMethod(is121 ? "a" : "canPlaceItemThroughFace", int.class, stkC, dirC) : null;
+                Method mMax = contC.getMethod(is121 ? "e_" : "getMaxStackSize", stkC), mSame = stkC.getMethod(is121 ? "c" : "isSameItemSameComponents", stkC, stkC);
+                Method mSetCnt = stkC.getMethod(is121 ? "e" : "setCount", int.class), mSet = contC.getMethod(is121 ? "a" : "setItem", int.class, stkC);
+                int rem = (int) Math.min(signedDelta, Integer.MAX_VALUE);
+                for (int pass = 0; pass < 2 && rem > 0; pass++) for (int slot : slots) {
+                    if (rem <= 0) break; if (slot < 0 || slot >= size) continue;
+                    Object cur = mGet.invoke(cont, slot); boolean empty = cur == null || (boolean) mEmpty.invoke(cur);
+                    if ((pass == 0 && empty) || (pass == 1 && !empty) || !(boolean) mPlace.invoke(cont, slot, probe) || (worldly && !(boolean) mPlaceF.invoke(cont, slot, probe, dir))) continue;
+                    int maxStk = (int) mMax.invoke(cont, probe); if (maxStk <= 0) continue;
+                    if (pass == 0) {
+                        if (!(boolean) mSame.invoke(null, cur, probe)) continue;
+                        int have = (int) mCnt.invoke(cur), add = Math.min(rem, maxStk - have); if (add <= 0) continue;
+                        if (!simulate) mSetCnt.invoke(cur, have + add); moved += add; rem -= add;
+                    } else { int add = Math.min(rem, maxStk); if (!simulate) mSet.invoke(cont, slot, cStk.newInstance(targetItem, add)); moved += add; rem -= add; }
+                }
+            } else {
+                Method mItm = stkC.getMethod(is121 ? "g" : "getItem"), mRem = contC.getMethod(is121 ? "a" : "removeItem", int.class, int.class);
+                Method mTakeF = worldly ? wContC.getMethod(is121 ? "b" : "canTakeItemThroughFace", int.class, stkC, dirC) : null;
+                int rem = signedDelta == Long.MIN_VALUE ? Integer.MAX_VALUE : (int) Math.min(-signedDelta, Integer.MAX_VALUE);
+                for (int slot : slots) {
+                    if (rem <= 0) break; if (slot < 0 || slot >= size) continue;
+                    Object cur = mGet.invoke(cont, slot); if (cur == null || (boolean) mEmpty.invoke(cur)) continue;
+                    Object ci = mItm.invoke(cur);
+                    if ((targetItem != null && !Objects.equals(ci, targetItem)) || (worldly && !(boolean) mTakeF.invoke(cont, slot, cur, dir))) continue;
+                    if (targetItem == null) targetItem = ci;
+                    int take = Math.min(rem, (int) mCnt.invoke(cur)); if (take <= 0) continue;
+                    if (!simulate) { Object got = mRem.invoke(cont, slot, take); take = (got != null && !(boolean) mEmpty.invoke(got)) ? (int) mCnt.invoke(got) : 0; }
+                    moved += take; rem -= take;
+                }
+            }
+            if (!simulate && moved != 0) contC.getMethod(is121 ? "e" : "setChanged").invoke(cont);
+            return insert ? (long) moved : -(long) moved;
+        } catch (Throwable ignored) { return 0L; }
+    }
+
+    private static Object resolveLevel(Object srv, int dim, boolean is121) {
+        if (srv == null) return null;
+        try {
+            if (dim == 0) return srv.getClass().getMethod(is121 ? "I" : "overworld").invoke(srv);
+            if (srv.getClass().getMethod(is121 ? "K" : "getAllLevels").invoke(srv) instanceof Iterable<?> it) for (Object lvl : it) {
+                Object rk = lvl.getClass().getMethod(is121 ? "af" : "dimension").invoke(lvl), id = rk != null ? rk.getClass().getMethod(is121 ? "a" : "identifier").invoke(rk) : null;
+                if (encodeDimId(id != null ? id.toString() : null) == dim) return lvl;
+            }
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     private void setBlock(Object srv, boolean is121, int x, int y, int z, int id, boolean vis) {

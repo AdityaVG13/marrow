@@ -19,17 +19,17 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private final double[] mxBuf = new double[1], myBuf = new double[1];
     private final long[] prevKeys = new long[8];
     private int prevButtons, mcVer, readyFrames;
-    private Object mc, cursorScreen, resConsume, resFail;
+    private Object mc, cursorScreen, resConsume, resFail, invMat;
     private ClassLoader loader;
-    private boolean is121, handlesReady, glfwReady, splashDone;
+    private boolean is121, handlesReady, glfwReady, splashDone, fboGlChecked;
     private long winHandle, frameIdx, lastFrameNs, lastWorldFrame;
 
     private Method mGetRt, mGetWin, mWinHandle, mWinW, mWinH, mWinSW, mWinSH, mWinScale;
     private Method mRtColor, mRtDepth, mGlId, mWorldTime, mRain, mThunder, mSetScreen, mStop;
-    private Method mMatGet, mCamPos, mCamYaw, mCamPitch, mGetCam;
+    private Method mMatGet, mMatInv, mCamPos, mCamYaw, mCamPitch, mGetCam, mGetGameState, mTryGetDev, mDirectState, mGlFbo, mGlGetInt, mGlBindFbo;
     private Method mGlfwPos, mGlfwBtn, mGlfwKey, mGlfwGetMode, mGlfwSetMode;
     private Field fRtFbo, fRtW, fRtH, fLevel, fOptions, fPause, fScreen, fOverlay, fGameRenderer;
-    private Field fVecX, fVecY, fVecZ;
+    private Field fVecX, fVecY, fVecZ, fLevelState, fCamState, fViewRot, fProjMat, fDepthFar;
 
     public AdapterRegistry(NativeRuntime rt) {
         this.rt = rt; this.server = new HostServer(rt);
@@ -108,15 +108,15 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     @Override
     public void onWorldPost(Object target, Object mv, Object proj, int tag) {
         if (!rt.isInitialized()) return;
-        extractTarget(); extractWorld(target, 0f);
-        writeMatrix(mv, OFF_GBUFFER_MV); writeMatrix(proj, OFF_GBUFFER_PROJ);
+        extractTarget(); extractWorld(target, 0f); writeWorldMatrices(target, mv, proj);
         applyOut(rt.dispatch(HOOK_WORLD_POST));
     }
 
     @Override public void onWorldRenderInstanced(Object t, Object mv, Object p, int tag) {
         if (!rt.isInitialized()) return;
-        extractTarget(); extractWorld(t, 0f); writeMatrix(mv, OFF_GBUFFER_MV); writeMatrix(p, OFF_GBUFFER_PROJ);
-        applyOut(rt.dispatch(HOOK_WORLD_RENDER_INSTANCED));
+        extractTarget(); extractWorld(t, 0f); writeWorldMatrices(t, mv, p);
+        int[] prev = bindWorldFbo(rt.frame.get(INT_LE, OFF_MAIN_FBO_ID));
+        try { applyOut(rt.dispatch(HOOK_WORLD_RENDER_INSTANCED)); } finally { restoreWorldFbo(prev); }
     }
     @Override public void onScreenOverlay(Object s, Object g, int mx, int my, float pt, int tag) {
         if (!rt.isInitialized()) return;
@@ -221,10 +221,12 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
             }
             Object t = mGetRt != null ? mGetRt.invoke(mc) : null;
             if (t != null && !is121) {
-                if (mRtColor == null) { mRtColor = findMethod(t.getClass(), "getColorTexture"); mRtDepth = findMethod(t.getClass(), "getDepthTexture"); }
-                rt.frame.set(INT_LE, OFF_MAIN_FBO_ID, 0);
-                rt.frame.set(INT_LE, OFF_MAIN_COLOR_TEX, glTexId(mRtColor.invoke(t)));
-                rt.frame.set(INT_LE, OFF_MAIN_DEPTH_TEX, glTexId(mRtDepth.invoke(t)));
+                if (mRtColor == null) { mRtColor = findMethod(t.getClass(), "getColorTexture"); mRtDepth = findMethod(t.getClass(), "getDepthTexture"); fRtW = findField(t.getClass(), "width"); fRtH = findField(t.getClass(), "height"); }
+                Object col = mRtColor != null ? mRtColor.invoke(t) : null, dep = mRtDepth != null ? mRtDepth.invoke(t) : null;
+                rt.frame.set(INT_LE, OFF_MAIN_FBO_ID, glFboId(col, dep));
+                rt.frame.set(INT_LE, OFF_MAIN_COLOR_TEX, glTexId(col));
+                rt.frame.set(INT_LE, OFF_MAIN_DEPTH_TEX, glTexId(dep));
+                if (rt.frame.get(INT_LE, OFF_FB_WIDTH) <= 0) { rt.frame.set(INT_LE, OFF_FB_WIDTH, getInt(fRtW, t)); rt.frame.set(INT_LE, OFF_FB_HEIGHT, getInt(fRtH, t)); }
             } else if (t != null) {
                 if (fRtFbo == null) {
                     fRtFbo = findField(t.getClass(), "h"); fRtW = findField(t.getClass(), "c"); fRtH = findField(t.getClass(), "d");
@@ -299,14 +301,81 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
         rt.frame.set(INT_LE, OFF_PLAYER_BLOCK_POS + 8, (int) Math.floor(z));
     }
 
-    private void writeMatrix(Object mat, long off) {
+    private void writeWorldMatrices(Object target, Object mv, Object proj) {
+        float depthFar = 256f;
+        if (!is121 && (mv == null || proj == null)) try {
+            Object gr = (fGameRenderer != null && mc != null) ? getObj(fGameRenderer, mc) : target;
+            if (gr != null && mGetGameState == null) mGetGameState = findMethod(gr.getClass(), "getGameRenderState");
+            Object gs = (gr != null && mGetGameState != null) ? mGetGameState.invoke(gr) : null;
+            if (gs != null && fLevelState == null) fLevelState = findField(gs.getClass(), "levelRenderState");
+            Object ls = getObj(fLevelState, gs);
+            if (ls != null && fCamState == null) fCamState = findField(ls.getClass(), "cameraRenderState");
+            Object cs = getObj(fCamState, ls);
+            if (cs != null) {
+                if (fViewRot == null) { fViewRot = findField(cs.getClass(), "viewRotationMatrix"); fProjMat = findField(cs.getClass(), "projectionMatrix"); fDepthFar = findField(cs.getClass(), "depthFar"); }
+                if (mv == null) mv = getObj(fViewRot, cs);
+                if (proj == null) proj = getObj(fProjMat, cs);
+                if (fDepthFar != null) { float df = fDepthFar.getFloat(cs); if (df > 0.05f) depthFar = df; }
+            }
+        } catch (Throwable ignored) {}
+        writeMatrixPair(mv, OFF_GBUFFER_MV, OFF_GBUFFER_MV_INV, OFF_BLOOD_UBO, OFF_BLOOD_UBO + 64L);
+        writeMatrixPair(proj, OFF_GBUFFER_PROJ, OFF_GBUFFER_PROJ_INV, OFF_BLOOD_UBO + 128L, OFF_BLOOD_UBO + 192L);
+        int w = Math.max(1, rt.frame.get(INT_LE, OFF_FB_WIDTH)), h = Math.max(1, rt.frame.get(INT_LE, OFF_FB_HEIGHT));
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 512L, (float) rt.frame.get(DOUBLE_LE, OFF_CAM_POS));
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 516L, (float) rt.frame.get(DOUBLE_LE, OFF_CAM_POS + 8L));
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 520L, (float) rt.frame.get(DOUBLE_LE, OFF_CAM_POS + 16L));
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 524L, 0f);
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 544L, (float) w); rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 548L, (float) h);
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 552L, 1f / w); rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 556L, 1f / h);
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 560L, 0.05f); rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 564L, depthFar);
+        rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 568L, 0f); rt.frame.set(FLOAT_LE, OFF_BLOOD_UBO + 572L, 0f);
+    }
+
+    private void writeMatrixPair(Object mat, long hfOff, long hfInvOff, long uboOff, long uboInvOff) {
         if (mat == null) return;
+        writeMatrix(mat, hfOff, uboOff);
         try {
-            if (mMatGet == null) mMatGet = mat.getClass().getMethod("get", float[].class);
-            mMatGet.invoke(mat, (Object) matBuf);
-            for (int i = 0; i < 16; i++) rt.frame.set(FLOAT_LE, off + i * 4L, matBuf[i]);
+            Class<?> mc0 = mat.getClass();
+            if (mMatInv == null || !mMatInv.getDeclaringClass().isInstance(mat)) mMatInv = mc0.getMethod("invert", mc0);
+            if (invMat == null || invMat.getClass() != mc0) invMat = mc0.getConstructor().newInstance();
+            Object inv = mMatInv.invoke(mat, invMat);
+            if (inv != null) writeMatrix(inv, hfInvOff, uboInvOff);
         } catch (Throwable ignored) {}
     }
+
+    private void writeMatrix(Object mat, long off, long uboOff) {
+        if (mat == null) return;
+        try {
+            if (mMatGet == null || !mMatGet.getDeclaringClass().isInstance(mat)) mMatGet = mat.getClass().getMethod("get", float[].class);
+            mMatGet.invoke(mat, (Object) matBuf);
+            for (int i = 0; i < 16; i++) { float v = matBuf[i]; rt.frame.set(FLOAT_LE, off + i * 4L, v); rt.frame.set(FLOAT_LE, uboOff + i * 4L, v); }
+        } catch (Throwable ignored) {}
+    }
+
+    private int glFboId(Object col, Object dep) {
+        if (col == null) return 0;
+        try {
+            if (mTryGetDev == null && loader != null) mTryGetDev = Class.forName("com.mojang.blaze3d.systems.RenderSystem", false, loader).getMethod("tryGetDevice");
+            Object dev = mTryGetDev != null ? mTryGetDev.invoke(null) : null;
+            if (dev == null) return 0;
+            if (mDirectState == null) mDirectState = findMethod(dev.getClass(), "directStateAccess");
+            Object dsa = mDirectState != null ? mDirectState.invoke(dev) : null;
+            if (dsa == null) return 0;
+            if (mGlFbo == null) for (Method m : col.getClass().getMethods()) if ("getFbo".equals(m.getName()) && m.getParameterCount() == 2) { mGlFbo = m; break; }
+            return mGlFbo != null ? Math.max(0, (int) mGlFbo.invoke(col, dsa, dep)) : 0;
+        } catch (Throwable ignored) { return 0; }
+    }
+
+    private int[] bindWorldFbo(int fbo) {
+        if (fbo <= 0 || loader == null || (fboGlChecked && mGlBindFbo == null)) return null;
+        try {
+            if (!fboGlChecked) { fboGlChecked = true; mGlGetInt = Class.forName("org.lwjgl.opengl.GL11", false, loader).getMethod("glGetInteger", int.class); mGlBindFbo = Class.forName("org.lwjgl.opengl.GL30", false, loader).getMethod("glBindFramebuffer", int.class, int.class); }
+            int draw = (int) mGlGetInt.invoke(null, 0x8CA6), read = (int) mGlGetInt.invoke(null, 0x8CAA);
+            if (draw == fbo && read == fbo) return null;
+            mGlBindFbo.invoke(null, 0x8D40, fbo); return new int[] { draw, read };
+        } catch (Throwable ignored) { mGlBindFbo = null; return null; }
+    }
+    private void restoreWorldFbo(int[] prev) { if (prev != null && mGlBindFbo != null) try { mGlBindFbo.invoke(null, 0x8CA9, prev[0]); mGlBindFbo.invoke(null, 0x8CA8, prev[1]); } catch (Throwable ignored) {} }
 
     private void initGlfw() {
         try {

@@ -274,8 +274,11 @@ public final class MarrowAgent {
                 if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKEVIRTUAL
                         && "net/minecraft/client/renderer/LevelRenderer".equals(i.owner().asInternalName())
                         && "renderLevel".equals(i.name().stringValue())) {
-                    b.aload(0).aconst_null().aconst_null().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldRenderInstanced", MTD_WORLD);
-                    b.aload(0).aconst_null().aconst_null().loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
+                    boolean hasMats = i.type().stringValue().contains("CameraRenderState");
+                    b.aload(0); if (hasMats) b.aload(9).aload(10); else b.aconst_null().aconst_null();
+                    b.loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldRenderInstanced", MTD_WORLD);
+                    b.aload(0); if (hasMats) b.aload(9).aload(10); else b.aconst_null().aconst_null();
+                    b.loadConstant(MC_26_1_2).invokestatic(CD_BRIDGE, "onWorldPost", MTD_WORLD);
                 }
             };
         }
