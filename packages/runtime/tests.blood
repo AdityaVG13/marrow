@@ -5101,3 +5101,364 @@ test "chunk_ingest_ring_drains_all_modes_wraps_and_bounds_batch" {
         }
     }
 }
+
+priv fn test_glue_alloc_dual_ring(cap: u64) -> u64 needs { sys.SysC, RtC } {
+    let addr: u64 = RtC.mrt_alloc_zero(dual_ring_total_bytes(cap))
+    assert addr != 0u64
+    assert dual_ring_init(addr, cap)
+    addr
+}
+
+priv fn test_glue_make_clot(asset_path: str, asset_val: str, loc_key: str, loc_val: str) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb, asset_path, asset_val)
+    let loc_hash: u64 = std.hash.xxh64(loc_key, 0u64)
+    let loc_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    loc_b.push_u32_le(0x434F4C4Du32)
+    loc_b.push_u32_le(1u32)
+    loc_b.push_u32_le(1u32)
+    loc_b.push_u32_le(loc_val.len().to_u32())
+    loc_b.push_u64_le(loc_hash)
+    loc_b.push_u32_le(0u32)
+    loc_b.push_u32_le(0u32)
+    loc_b.push_u32_le(0u32)
+    loc_b.push_u32_le(loc_val.len().to_u32())
+    loc_b.push_str(loc_val)
+    pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_LOCALIZATION, 1u32, loc_b.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn test_glue_build_mbsp_pack(prefix: str, full_blocks: u32, rem_links: u32) -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let sp: content.StatePropSpec = content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: 0u8,
+        bit_width: 1u8,
+        value_count: 2u16,
+        min_val: 0i16,
+        default_val: 0u16,
+    }
+    let all_hashes: Vec<u64> = Vec.with_capacity<u64>(255u64)
+    let pi: u32 = 0u32
+    while pi < 255u32 {
+        let pname: str = "p_${pi}"
+        b.add_state_prop("marrow", pname, "false,true", sp)
+        all_hashes.push(content.id_hash("marrow", pname))
+        pi += 1u32
+    }
+    let bi: u32 = 0u32
+    while bi < full_blocks {
+        let bname: str = "${prefix}_f_${bi}"
+        b.add_block_with_state_props("marrow", bname, test_make_block_def(1.0f32, 0u32), all_hashes.view_of())
+        bi += 1u32
+    }
+    if rem_links > 0u32 {
+        let bname: str = "${prefix}_r"
+        b.add_block_with_state_props(
+            "marrow",
+            bname,
+            test_make_block_def(1.0f32, 0u32),
+            all_hashes.view_of()[0u64..rem_links.to_u64()],
+        )
+    }
+    b.finish()
+}
+
+test "w5_rt_glue_dual_rings_live_world_carried_and_save_hooks" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let dir: str = test_temp_subdir("rt-glue-dual")
+            let world_dir: str = path_join(dir, "world")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            std.sys.Fs.make_dir_all(world_dir)?
+
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(inv_addr)
+            defer RtC.mrt_free(f_addr)
+
+            // Leave legacy 0x068/0x070 zero to verify strict unaliased dual-domain routing.
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            let eid: u64 = 0x0000_0001_0000_0077u64
+            let item_h: u64 = 0xCAFE_BABE_1234_5678u64
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, eid)
+            raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+            raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 1u32)
+            raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 900u64)
+
+            let raw_inv: [u8; 1008] = [0u8; 1008]
+            let coff: u64 = 41u64 * 24u64
+            wire.put_u64_le(mut raw_inv, coff, item_h)
+            wire.put_i32_le(mut raw_inv, coff + 8u64, 12i32)
+            wire.put_i32_le(mut raw_inv, coff + 12u64, 64i32)
+            sys.SysC.msys_mem_write(inv_addr, raw_inv)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                rt_shutdown()
+                let _clr: i32 = test_set_cfg(0u64, "world_dir", "")
+            }
+
+            // 1. drain_event_ring drains both client (f32 scroll bits) and server dual rings.
+            let scroll_tmp: [u8; 4] = [0u8; 4]
+            wire.put_f32_le(mut scroll_tmp, 0u64, 1.5f32)
+            let scroll_bits: i32 = wire.get_i32_le(scroll_tmp, 0u64)
+            assert dual_ring_event_push(ce, wire.EventRecord { kind: wire.EV_KEY, mods: 0u16, a: 65i32, b: 1i32, c: 0u32 })
+            assert dual_ring_event_push(ce, wire.EventRecord { kind: wire.EV_SCROLL, mods: 0u16, a: 0i32, b: scroll_bits, c: 0u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 0u16, a: 1i32, b: 2i32, c: 3u32 })
+            let _f0: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert bitmap_get(c0.keys_down, 65u32)
+            assert c0.scroll_y > 1.49f32 && c0.scroll_y < 1.51f32
+            assert c0.pending_server_events.len() == 1u64
+            assert c0.pending_server_events[0u64].kind == wire.EV_BLOCK_BREAK
+            // 2. drain_agent_actions routes chat -> client_cmd, exec -> server_cmd, and emits diag on drop.
+            c0.agent.pending_cmds.push("hello-client")
+            c0.agent.pending_cmds.push("/say hello-server")
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let _f1: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let out: [u8; 128] = [0u8; 128]
+            let .Some((cop, _cfl, clen)) = dual_ring_cmd_pop(cc, mut out) else {
+                assert false
+                return
+            }
+            assert cop == wire.CMD_CHAT && bytes_to_str(out[0u64..clen.to_u64()]) == "hello-client"
+            let .Some((sop, _sfl, slen)) = dual_ring_cmd_pop(sc, mut out) else {
+                assert false
+                return
+            }
+            assert sop == wire.CMD_EXEC && bytes_to_str(out[0u64..slen.to_u64()]) == "/say hello-server"
+
+            let tiny_cc: u64 = test_glue_alloc_dual_ring(16u64)
+            defer RtC.mrt_free(tiny_cc)
+            let c_drop: RuntimeCore = RuntimeCore.new()
+            let m_drop: BuiltinMods = BuiltinMods.new()
+            wire.put_u64_le(mut c_drop.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, tiny_cc)
+            wire.put_u64_le(mut c_drop.frame.bytes, wire.HF_DIAG_RING_ADDR, dg)
+            c_drop.agent.pending_cmds.push("this-chat-exceeds-tiny-ring")
+            assert !drain_agent_actions(mut c_drop, mut m_drop)
+            assert c_drop.cmd_ring_dropped == 1u64
+            let dbuf: [u8; 256] = [0u8; 256]
+            let dlen: i64 = dual_ring_pop(dg, mut dbuf)
+            assert dlen >= 8i64 && dbuf[0u64] == DIAG_SEV_ERROR
+            let dclen: u64 = wire.get_u16_le(dbuf, 4u64).to_u64()
+            assert bytes_to_str(dbuf[8u64..8u64 + dclen]) == "CMD_RING_FULL"
+
+            // Offline frame (all rings zero) skips without reporting a drop.
+            let c_off: RuntimeCore = RuntimeCore.new()
+            c_off.agent.pending_cmds.push("offline-noop")
+            assert drain_agent_actions(mut c_off, mut m_drop)
+            assert c_off.cmd_ring_dropped == 0u64
+
+            // 3. HOOK_HUD_2D syncs live world + inventory, commits back, and draws carried cursor.
+            let _f2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let c_hud: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b_hud: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let ctx_hud: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert !c_hud.world_borrowed_to_bridge && !b_hud.world_borrowed
+            assert ui.layer_inst_count(ctx_hud, ui.LAYER_TOOLTIP) > 0u32
+            assert b_hud.ring_routes.is_dual
+            std.hot.box_put<ui.UiContext>(uh, move ctx_hud)
+            std.hot.box_put<HostBridge>(bh, move b_hud)
+            std.hot.box_put<RuntimeCore>(ch, move c_hud)
+
+            // 4. layers.blood RuntimeHost.{cursor,cmd} and RuntimeGpu.mark_chunk_dirty route via rt_bridge_cmd_push.
+            provide { RuntimeHost(bh), RuntimeGpu(bh) } {
+                marrow.Host.cursor(false)
+                marrow.Host.cmd("layer-chat")
+                marrow.Host.cmd("/time set day")
+                marrow.Gpu.mark_chunk_dirty(0i32, 3i32, 4i32, 5i32)
+            }
+            let .Some((op1, fl1, _l1)) = dual_ring_cmd_pop(cc, mut out) else {
+                assert false
+                return
+            }
+            assert op1 == wire.CMD_CURSOR && fl1 == 1u16
+            let .Some((op2, _fl2, l2)) = dual_ring_cmd_pop(cc, mut out) else {
+                assert false
+                return
+            }
+            assert op2 == wire.CMD_CHAT && bytes_to_str(out[0u64..l2.to_u64()]) == "layer-chat"
+            let .Some((op3, _fl3, l3)) = dual_ring_cmd_pop(cc, mut out) else {
+                assert false
+                return
+            }
+            assert op3 == wire.CMD_DIRTY_CHUNK && l3 == 16u32
+            let .Some((op4, _fl4, l4)) = dual_ring_cmd_pop(sc, mut out) else {
+                assert false
+                return
+            }
+            assert op4 == wire.CMD_EXEC && bytes_to_str(out[0u64..l4.to_u64()]) == "/time set day"
+
+            // 5. HOOK_CHUNK_GEN commits live world back; HOOK_WORLD_SAVE commits borrowed live blobs before saving.
+            let _f3: u32 = rt_dispatch(f_addr, wire.HOOK_CHUNK_GEN)
+            let c_cg: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b_cg: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !c_cg.world_borrowed_to_bridge && !b_cg.world_borrowed
+            rt_borrow_live_world(mut c_cg, mut b_cg)
+            b_cg.active_mod_id = "vitals"
+            std.hot.box_put<HostBridge>(bh, move b_cg)
+            std.hot.box_put<RuntimeCore>(ch, move c_cg)
+
+            provide { RuntimeSave(bh) } {
+                assert marrow.Save.save_blob(0xABCDu64, "borrowed-ok")
+            }
+            let _f4: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_SAVE)
+            let c_sv: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !c_sv.world_borrowed_to_bridge
+            c_sv.save_blobs.buckets[1u64].clear()
+            std.hot.box_put<RuntimeCore>(ch, move c_sv)
+
+            let _f5: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+            let c_ld: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            defer std.hot.box_put<RuntimeCore>(ch, move c_ld)
+            let sbuf: [u8; 32] = [0u8; 32]
+            assert rt_save_blob_get(c_ld, 1u32, 0xABCDu64, mut sbuf) == 11i64
+            assert bytes_to_str(sbuf[0u64..11u64]) == "borrowed-ok"
+        }
+    }
+}
+
+test "w5_rt_glue_mmap_gen_checked_asset_and_locale_fail_closed" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("rt-glue-mmap")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        let slot_a: u32 = 12u32
+        let slot_b: u32 = 13u32
+        let path_a: str = path_join(dir, "a.clot")
+        let path_b: str = path_join(dir, "b.clot")
+        let path_c: str = path_join(dir, "c.clot")
+        let raw_a: Vec<u8> = test_glue_make_clot("demo:shared.txt", "slot-a-val", "demo.key", "Alpha")
+        let raw_b: Vec<u8> = test_glue_make_clot("demo:shared.txt", "slot-b-val", "demo.key", "Bravo")
+        let raw_c: Vec<u8> = test_glue_make_clot("demo:shared.txt", "slot-c-val", "demo.key", "Gamma")
+        std.sys.Fs.write_atomic(path_a, raw_a.view_of())?
+        std.sys.Fs.write_atomic(path_b, raw_b.view_of())?
+        std.sys.Fs.write_atomic(path_c, raw_c.view_of())?
+
+        let gen_a: u64 = 0u64
+        let gen_b: u64 = 0u64
+        let sz_a: i64 = sys.SysC.msys_mmap_open_ex(slot_a, path_a, mut gen_a)
+        let sz_b: i64 = sys.SysC.msys_mmap_open_ex(slot_b, path_b, mut gen_b)
+        assert sz_a == raw_a.len().to_i64() && gen_a != 0u64
+        assert sz_b == raw_b.len().to_i64() && gen_b != 0u64
+        defer {
+            sys.SysC.msys_mmap_close(slot_a)
+            sys.SysC.msys_mmap_close(slot_b)
+        }
+
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        b.clot_lens[slot_a.to_u64()] = sz_a.to_u64()
+        b.clot_gens[slot_a.to_u64()] = gen_a
+        b.clot_addrs[slot_b.to_u64()] = sys.SysC.msys_mmap_addr(slot_b)
+        b.clot_lens[slot_b.to_u64()] = sz_b.to_u64()
+        b.clot_gens[slot_b.to_u64()] = gen_b
+        let a_hash: u64 = std.hash.xxh64("demo:shared.txt", 0u64)
+        let l_hash: u64 = std.hash.xxh64("demo.key", 0u64)
+        let fb_loc: Vec<u8> = ['s', 'i', 'm']
+        b.sim.locale.insert(l_hash, move fb_loc)
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        provide { RuntimeHost(bh), RuntimeData(bh) } {
+            let empty: [u8; 0] = []
+            let abuf: [u8; 32] = [0u8; 32]
+            let lbuf: [u8; 32] = [0u8; 32]
+            // Live lookup, sizing probe, and copy hit slot_a.
+            assert marrow.Host.asset(a_hash, mut empty) == 10i64
+            assert marrow.Host.asset(a_hash, mut abuf) == 10i64
+            assert bytes_to_str(abuf[0u64..10u64]) == "slot-a-val"
+            assert marrow.Data.localize(l_hash, mut empty) == 5u32
+            assert marrow.Data.localize(l_hash, mut lbuf) == 5u32
+            assert bytes_to_str(lbuf[0u64..5u64]) == "Alpha"
+
+            // Independent close leaves stale gen_a on bridge: must fail closed without
+            // dereferencing unmapped memory, shadowing into slot_b, or falling back to sim.locale.
+            sys.SysC.msys_mmap_close(slot_a)
+            assert marrow.Host.asset(a_hash, mut abuf) == -1i64
+            assert marrow.Host.asset(a_hash, mut empty) == -1i64
+            assert marrow.Data.localize(l_hash, mut lbuf) == 0u32
+            assert marrow.Data.localize(l_hash, mut empty) == 0u32
+
+            // Equal-size remap advances generation: old gen_a still fails closed, new gen_c succeeds.
+            let gen_c: u64 = 0u64
+            assert sys.SysC.msys_mmap_open_ex(slot_a, path_c, mut gen_c) == raw_c.len().to_i64()
+            assert gen_c != 0u64 && gen_c != gen_a
+            assert marrow.Host.asset(a_hash, mut abuf) == -1i64
+            assert marrow.Data.localize(l_hash, mut lbuf) == 0u32
+
+            let bu: HostBridge = std.hot.box_take<HostBridge>(bh)
+            bu.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+            bu.clot_lens[slot_a.to_u64()] = raw_c.len()
+            bu.clot_gens[slot_a.to_u64()] = gen_c
+            std.hot.box_put<HostBridge>(bh, move bu)
+
+            assert marrow.Host.asset(a_hash, mut abuf) == 10i64
+            assert bytes_to_str(abuf[0u64..10u64]) == "slot-c-val"
+            assert marrow.Data.localize(l_hash, mut lbuf) == 5u32
+            assert bytes_to_str(lbuf[0u64..5u64]) == "Gamma"
+        }
+    }
+}
+
+test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
+    provide { sys.SysC, RtC } {
+        assert UI_PRELOAD_MAX_ICONS == 2048u32
+        assert UI_PRELOAD_MAX_ICONS == ui.UI_PRELOAD_MAX_ICONS
+
+        // 129 * 255 = 32,895 links in pack 0 + 128 * 255 + 1 = 32,641 links in pack 1 = 65,536 (> 65,535).
+        let m0: Vec<u8> = test_glue_build_mbsp_pack("a", 129u32, 0u32)
+        let m1: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 1u32)
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m0.view_of())
+        let c0: Vec<u8> = cb0.finish()
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1.view_of())
+        let c1: Vec<u8> = cb1.finish()
+
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        defer RtC.mrt_free(a0)
+        defer RtC.mrt_free(a1)
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = a0
+        lens[0u64] = c0.len()
+        addrs[1u64] = a1
+        lens[1u64] = c1.len()
+
+        // Bypass max_prop_links pre-check to exercise ContentPackBuilder.finish_checked() -> .PropPoolOverflow.
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 100_000u64) == QUERY_STATUS_TOO_LARGE
+    }
+}

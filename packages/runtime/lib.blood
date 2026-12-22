@@ -521,46 +521,7 @@ priv fn write_telemetry_fields(
 }
 
 priv fn drain_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
-    let ev_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_EVENT_RING_ADDR)
-    if ev_addr == 0u64 {
-        return
-    }
-    let guard: u32 = 0u32
-    while guard < 4096u32 {
-        match raw_event_pop(ev_addr) {
-            .None => break,
-            .Some(ev) => {
-                guard += 1u32
-                if ev.kind == wire.EV_KEY && ev.a >= 0i32 && ev.a < 512i32 {
-                    let code: u32 = ev.a.to_u32()
-                    let was_down: bool = bitmap_get(core.keys_down, code)
-                    let is_down: bool = ev.b != 0i32
-                    core.keys_down = bitmap_set(mut core.keys_down, code, is_down)
-                    if ev.b == 1i32 || (is_down && !was_down) {
-                        core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
-                        core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
-                    }
-                } else if ev.kind == wire.EV_CHAR && ev.a >= 0i32 {
-                    let cp: u32 = ev.a.to_u32()
-                    if cp > 0u32 && cp <= 0x10FFFFu32 && core.typed_chars.len() < 1024u64 {
-                        core.typed_chars.push(cp)
-                    }
-                } else if ev.kind == wire.EV_MOUSE_BTN && ev.a >= 0i32 && ev.a < 32i32 {
-                    let btn: u32 = ev.a.to_u32()
-                    if btn == 0u32 && ev.b == 1i32 {
-                        core.mouse_clicked = true
-                    } else if btn == 1u32 && ev.b == 1i32 {
-                        core.mouse_right_clicked = true
-                    }
-                } else if ev.kind == wire.EV_SCROLL {
-                    let dy: f32 = ev.b.to_f32()
-                    if dy != 0.0f32 {
-                        core.scroll_y = add_scroll_finite(core.scroll_y, dy)
-                    }
-                }
-            },
-        }
-    }
+    let _drained: u32 = rt_drain_events_from_frame(mut core)
 }
 
 priv fn sync_frame_keys(mut core: RuntimeCore) {
@@ -581,7 +542,12 @@ priv fn sync_frame_keys(mut core: RuntimeCore) {
     core.scroll_y = add_scroll_finite(core.scroll_y, frame_scroll)
 }
 
-priv fn sync_bridge_from_core(core: RuntimeCore, is_server: bool, use_frame_taps: bool) needs { RtC } {
+priv fn sync_bridge_from_core(
+    mut core: RuntimeCore,
+    is_server: bool,
+    use_frame_taps: bool,
+    frame_addr: u64,
+) needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
@@ -647,6 +613,16 @@ priv fn sync_bridge_from_core(core: RuntimeCore, is_server: bool, use_frame_taps
     b.clot_gens = core.clot_gens
     b.fov_dirty = false
     b.cam_dirty = false
+    let _inv_updated: bool = rt_sync_live_world_from_frame(mut core, mut b, frame_addr)
+}
+
+priv fn commit_bridge_live_world(mut core: RuntimeCore) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer std.hot.box_put<HostBridge>(bh, move b)
+        rt_commit_live_world_to_core(mut core, mut b)
+    }
 }
 
 priv fn set_active_mod_id(mod_id: str) needs { RtC } {
@@ -920,7 +896,10 @@ priv fn drain_agent_actions(
     }
 
     let cmds: Vec<str> = agent.take_pending_cmds(mut core.agent)
-    let cmd_ring: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
+    let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+    core.ring_routes = routes
+    core.diag_ring_addr = routes.diag
+    let has_cmd_ring: bool = routes.is_dual || routes.legacy_cmd != 0u64
     let ci: u64 = 0u64
     while ci < cmds.len() {
         let txt: str = cmds[ci].clone()
@@ -933,13 +912,18 @@ priv fn drain_agent_actions(
         if !valid {
             core.last_error = "pending command rejected: invalid or oversized"
             agent.record_log(mut core.agent, 2u8, "runtime", core.last_error.clone(), "")
-        } else if cmd_ring != 0u64 {
+        } else if has_cmd_ring {
             let op: u16 = if is_exec { wire.CMD_EXEC } else { wire.CMD_CHAT }
+            let ctx_label: str = if is_exec { "pending exec command" } else { "pending chat command" }
             let raw: [u8] = txt
-            if !raw_cmd_push(cmd_ring, op, 0u16, raw) {
-                record_cmd_ring_drop(
-                    mut core,
-                    if is_exec { "pending exec command" } else { "pending chat command" },
+            if !rt_cmd_push_frame(core.frame.bytes, false, op, 0u16, raw) {
+                record_cmd_ring_drop(mut core, ctx_label)
+                let _d: bool = rt_emit_diag(
+                    core,
+                    DIAG_SEV_ERROR,
+                    DIAG_NO_MOD_SLOT,
+                    "CMD_RING_FULL",
+                    "command ring full: dropped ${ctx_label}",
                 )
                 all_cmds_ok = false
             }
@@ -1133,6 +1117,7 @@ priv fn flush_bridge_outputs(
         mut b.sim.particle_draws,
         Vec.new<marrow.ParticleDrawBatch>(),
     )
+    rt_commit_live_world_to_core(mut core, mut b)
     std.hot.box_put<HostBridge>(bh, move b)
 
     if beam_draws.len() > 0u64 {
@@ -1392,7 +1377,7 @@ priv fn clear_clot_path(mut core: RuntimeCore, slot: u32) {
 priv const MAX_MC_FONT_PNG_BYTES: u64 = 262_144u64
 priv const MAX_MC_FONT_JSON_BYTES: u64 = 524_288u64
 priv const MC_FONT_DEFAULT_VFS_PATH: str = "assets/minecraft/font/default.json"
-priv const UI_PRELOAD_MAX_ICONS: u32 = 128u32
+priv const UI_PRELOAD_MAX_ICONS: u32 = ui.UI_PRELOAD_MAX_ICONS
 priv const UI_PRELOAD_MAX_SPRITES: u32 = 128u32
 priv const UI_PRELOAD_MAX_PNG_BYTES: u64 = 262_144u64
 priv const UI_PRELOAD_MAX_JAR_BYTES: u64 = 536_870_912u64
@@ -2910,6 +2895,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     if mods.bloodstream.dirty_config {
         save_bcfg(core.game_dir, mut mods.bloodstream)
     }
+    commit_bridge_live_world(mut core)
     if core.world_dir.len() > 0u64 {
         let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
         let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
@@ -2961,6 +2947,11 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.frame_begin_ns = 0u64
     core.ui_icons_dirty = false
     core.cmd_ring_dropped = 0u64
+    core.ring_routes = ring_routes_empty()
+    core.diag_ring_addr = 0u64
+    core.local_player_entity_id = 0u64
+    core.inv = RtInvState.new()
+    core.pending_server_events.clear()
     mods.ember_inited = false
     if core.frame_addr != 0u64 {
         write_active_mask(core.frame_addr, 0u64)
@@ -2980,6 +2971,12 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.cached_clot_addrs = [0u64; 16]
     b.cached_clot_lens = [0u64; 16]
     b.cached_clot_gens = [0u64; 16]
+    b.frame_addr = 0u64
+    b.is_headless_sim = true
+    b.ring_routes = ring_routes_empty()
+    b.diag_ring_addr = 0u64
+    b.local_player_entity_id = 0u64
+    b.inv = RtInvState.new()
     b.sim.content_pack = Vec.new<u8>()
     b.extra_content_packs.clear()
     b.dyn_paths.clear()
@@ -3044,7 +3041,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
         if builtin_active(core, 2u32) {
-            sync_bridge_from_core(core, false, true)
+            sync_bridge_from_core(mut core, false, true, frame_addr)
             set_active_mod_id("optic")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh), RuntimeGpu(bh) } {
@@ -3061,7 +3058,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
-        sync_bridge_from_core(core, false, false)
+        sync_bridge_from_core(mut core, false, false, frame_addr)
 
         if builtin_active(core, 0u32) {
             set_active_mod_id("bloodstream")
@@ -3105,15 +3102,15 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             record_mod_timing(mut core, EMBER_MOD_SLOT, tm, std.sys.Clock.now(), false)
         }
-        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
+        out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         core.keys_tapped_tick = [0u64; 8]
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
         let ran_srv: bool = false
         if builtin_active(core, 4u32) || builtin_active(core, EMBER_MOD_SLOT) {
-            sync_bridge_from_core(core, true, false)
+            sync_bridge_from_core(mut core, true, false, frame_addr)
             ran_srv = true
         }
         if builtin_active(core, 4u32) {
@@ -3145,7 +3142,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         record_trace_span(mut core, t_start, t_srv_end, diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_WORLD_RENDER_INSTANCED {
         maybe_init_gl(mut core, false)
-        sync_bridge_from_core(core, false, false)
+        sync_bridge_from_core(mut core, false, false, frame_addr)
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
@@ -3318,7 +3315,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         ui.set_shift_down(mut ctx_begin, shift_down)
         std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
 
-        sync_bridge_from_core(core, false, false)
+        sync_bridge_from_core(mut core, false, false, frame_addr)
         if builtin_active(core, 0u32) {
             set_active_mod_id("bloodstream")
             set_ui_owner("bloodstream")
@@ -3397,6 +3394,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        let ctx_cur: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        rt_inv_draw_core_carried(mut ctx_cur, core)
+        std.hot.box_put<ui.UiContext>(uh, move ctx_cur)
         let b_tm: HostBridge = std.hot.box_take<HostBridge>(bh)
         sync_bridge_mod_timings(core, mut b_tm)
         std.hot.box_put<HostBridge>(bh, move b_tm)
@@ -3427,13 +3427,14 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_CHUNK_GEN {
         if builtin_active(core, 4u32) {
-            sync_bridge_from_core(core, true, false)
+            sync_bridge_from_core(mut core, true, false, frame_addr)
             set_active_mod_id("siphon")
             let cx: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS) >> 4i32
             let cz: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS + 8u64) >> 4i32
             provide { RuntimeWorld(bh) } {
                 siphon.on_chunk_gen(mut mods.siphon, cx, cz)
             }
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         }
     } else if hook_bit == wire.HOOK_RESIZE {
         let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
@@ -3447,11 +3448,13 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
         if core.world_dir.len() > 0u64 {
+            commit_bridge_live_world(mut core)
             let wdir: str = core.world_dir.clone()
             let _loaded_saves: u32 = rt_load_world_blobs(mut core, wdir)
         }
     } else if hook_bit == wire.HOOK_WORLD_SAVE {
         if core.world_dir.len() > 0u64 {
+            commit_bridge_live_world(mut core)
             let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
             let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
             let wdir: str = core.world_dir.clone()
@@ -3474,7 +3477,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         let has_dyn: bool = (core.loader.active_hooks_mask & hook_bit) != 0u64
         if has_dyn {
             let is_srv: bool = hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CHUNK_GEN
-            sync_bridge_from_core(core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN)
+            sync_bridge_from_core(mut core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN, frame_addr)
         }
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         if has_dyn {
@@ -4145,7 +4148,13 @@ priv fn clot_slots_merge_content_defs_with_limits(
     if seen.prop_link_overflow || seen.prop_link_count > max_prop_links {
         return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
     }
-    ContentMergeResult.Merged(b.finish())
+    match content.ContentPackBuilder.finish_checked(move b) {
+        .Ok { value } => ContentMergeResult.Merged(move value),
+        .Err { error } => match error {
+            .PropPoolOverflow => ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE),
+            _ => ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE),
+        },
+    }
 }
 
 priv fn query_clot_content_defs_with_limits(
