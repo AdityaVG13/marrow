@@ -1459,3 +1459,149 @@ test "vitals_v2_position_anchors_and_enabled_dormancy" {
     }
     assert v2t_region_rect(sim, "vitals.plate") is .Some(_)
 }
+
+priv fn v2t_wall_and_max_sample() -> (u64, f32) needs { marrow.Core } {
+    match vhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let wall: u64 = slot.last_wall_ns
+            let max_ms: f32 = 0.0f32
+            let i: u64 = 0u64
+            while i < slot.state.sample_count.to_u64() && i < 120u64 {
+                let s_ms: f32 = slot.state.samples_ms[i]
+                if s_ms > max_ms {
+                    max_ms = s_ms
+                }
+                i += 1u64
+            }
+            vhk_release_live_box(handle, persisted, move slot)
+            (wall, max_ms)
+        }
+        _ => (0u64, 0.0f32),
+    }
+}
+
+test "vitals_v2_disable_clears_wall_clock_baseline" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let step_ns: u64 = 8_333_333u64
+    let now_ns: u64 = 1_000_000_000u64
+    provide { marrow.SimHostV2(sim) } { on_init() }
+
+    // Warm up past WARMUP_FRAMES using the wall-clock fallback (Core.dt() == 0).
+    let fi: u32 = 0u32
+    while fi < 10u32 {
+        marrow.sim_advance_frame(sim)
+        let t: u64 = now_ns
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.dt = 0.0f32
+            s.time_ns = t
+        })
+        provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+        now_ns += step_ns
+        fi += 1u32
+    }
+    let before: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    let (wall_before, max_before): (u64, f32) = provide { marrow.SimHostV2(sim) } { v2t_wall_and_max_sample() }
+    assert before.sample_count > 0u32
+    assert wall_before == now_ns - step_ns
+    assert max_before < 20.0f32
+    assert v2t_near_f32(before.fps_ewma, 120.0f32, 0.5f32)
+    assert v2t_near_f32(before.p95_ms, 8.333f32, 0.1f32)
+
+    // Disable Vitals, verify last_wall_ns clears with zero allocations, and skip 5 seconds with a disabled frame.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(ENABLED_CFG_KEY.clone(), "false")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_config_reload()
+        assert v2t_wall_and_max_sample().0 == 0u64
+    }
+    now_ns += 5_000_000_000u64
+    marrow.sim_advance_frame(sim)
+    let off_ns: u64 = now_ns
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+        s.time_ns = off_ns
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d()
+        assert v2t_wall_and_max_sample().0 == 0u64
+    }
+
+    // Re-enable: the first frame sets a new baseline instead of recording a 5,000 ms frame.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(ENABLED_CFG_KEY.clone(), "true")
+    })
+    now_ns += 1_000_000u64
+    let resume_ns: u64 = now_ns
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+        s.time_ns = resume_ns
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_config_reload()
+        on_hud_2d()
+    }
+    let at_resume: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    let (wall_resume, max_resume): (u64, f32) = provide { marrow.SimHostV2(sim) } { v2t_wall_and_max_sample() }
+    assert wall_resume == resume_ns
+    assert at_resume.sample_count == before.sample_count
+    assert at_resume.fps_ewma.to_bits() == before.fps_ewma.to_bits()
+    assert at_resume.p95_ms.to_bits() == before.p95_ms.to_bits()
+    assert at_resume.p1_low_fps.to_bits() == before.p1_low_fps.to_bits()
+    assert max_resume < 20.0f32
+
+    // The second frame after re-enable records the normal ~8.33 ms interval.
+    now_ns += step_ns
+    let next_ns: u64 = now_ns
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+        s.time_ns = next_ns
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let after: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    let (wall_after, max_after): (u64, f32) = provide { marrow.SimHostV2(sim) } { v2t_wall_and_max_sample() }
+    assert wall_after == next_ns
+    assert after.sample_count == before.sample_count + 1u32
+    assert v2t_near_f32(after.fps_ewma, 120.0f32, 0.5f32)
+    assert v2t_near_f32(after.p95_ms, 8.333f32, 0.1f32)
+    assert max_after < 20.0f32
+
+    // Disable and re-enable across 5 seconds with zero intervening on_hud_2d calls also re-anchors cleanly.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(ENABLED_CFG_KEY.clone(), "false")
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_config_reload() }
+    now_ns += 5_000_000_000u64
+    let resume2_ns: u64 = now_ns
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(ENABLED_CFG_KEY.clone(), "true")
+        s.dt = 0.0f32
+        s.time_ns = resume2_ns
+    })
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_config_reload()
+        on_hud_2d()
+    }
+    let after2: VitalsLiveSnapshot = provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot() }
+    let (wall_after2, max_after2): (u64, f32) = provide { marrow.SimHostV2(sim) } { v2t_wall_and_max_sample() }
+    assert wall_after2 == resume2_ns
+    assert after2.sample_count == after.sample_count
+    assert max_after2 < 20.0f32
+
+    // Unrelated config reload (enabled stays true) preserves last_wall_ns.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(POSITION_CFG_KEY.clone(), "top_right")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_config_reload()
+        assert v2t_wall_and_max_sample().0 == resume2_ns
+    }
+}
