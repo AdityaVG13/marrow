@@ -1,11 +1,12 @@
 namespace refinedstorage
 
 // 1:1 3D 6-way dyed Refined Storage 2 cable and directional bus-part mesh builder
-// (`32 B` little-endian `MeshVertex` records with octahedral normals/tangents matching
-// `VSH_INSTANCED_MESH` / `FSH_INSTANCED_MESH` in `packages/engine/gpu/shaders3d.blood`)
-// plus the deterministic, BLAKE3-256-sealed vanilla-safe companion `.clot` builder
-// (`MCNT` + `MSHP`, empty base blockstates for custom-loader cables/parts, and
-// vanilla-safe `26.1.2` `assets/refinedstorage/items/*.json` overrides).
+// emitting `32 B` little-endian `mesh.Vertex32` records via `mesh.Vertex32Builder`
+// (matching `VSH_INSTANCED_MESH` / `FSH_INSTANCED_MESH` in
+// `packages/engine/gpu/shaders3d.blood`), plus the deterministic, BLAKE3-256-sealed
+// vanilla-safe companion `.clot` builder (`MCNT` + `MSHP`, empty base blockstates
+// for custom-loader cables/parts, and vanilla-safe `26.1.2`
+// `assets/refinedstorage/items/*.json` overrides).
 //
 // Unofficial clean-room Blood port for Marrow inspired by
 // `refinedmods/refinedstorage2` (MIT).
@@ -69,19 +70,10 @@ pub const RS_MCNT_SHAPE_COUNT: u32 = 130u32
 
 priv const RCM_CHASSIS_RGBA: u32 = 0x2B2F_36FFu32
 priv const RCM_LED_ACTIVE_RGBA: u32 = 0x20F0_FFFFu32
-priv const RCM_PX_TO_BLOCK: f32 = 0.0625f32
 priv const RCM_PX_MAX: u8 = 16u8
-priv const RCM_DIR_COUNT: u8 = 6u8
-priv const RCM_PALETTE_UV_V: u16 = 32768u16
+priv const RCM_DIR_COUNT: u8 = prim.FACE_COUNT
 priv const RCM_QUAD_VERTS: u32 = 4u32
 priv const RCM_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
-
-priv const RCM_FACE_DOWN: u8 = 0u8
-priv const RCM_FACE_UP: u8 = 1u8
-priv const RCM_FACE_NORTH: u8 = 2u8
-priv const RCM_FACE_SOUTH: u8 = 3u8
-priv const RCM_FACE_WEST: u8 = 4u8
-priv const RCM_FACE_EAST: u8 = 5u8
 
 priv const RCM_CORE_FACES: u32 = 6u32
 priv const RCM_ARM_FACES: u32 = 5u32
@@ -120,7 +112,6 @@ priv fn rcm_push_rgba8(mut out: Vec<u8>, rgba: u32) {
     out.push(((rgba >> 8u32) & 0xFFu32).to_u8())
     out.push((rgba & 0xFFu32).to_u8())
 }
-
 // ---------------------------------------------------------------------------
 // 2. Zero-Allocation Quad Count & MSHP Shape Helpers
 // ---------------------------------------------------------------------------
@@ -181,126 +172,39 @@ pub fn rs_cable_shape_box(part_kind: u8) -> content.BlockShapeBox {
 }
 
 // ---------------------------------------------------------------------------
-// 3. 32-Byte MeshVertex Packing & 6-Way Block-Space Cuboid Emitter
+// 3. `mesh.Vertex32Builder` 6-Way Block-Space Cuboid Emitter
 // ---------------------------------------------------------------------------
 
-// Exact signed-normalized `i16x4` octahedral `(nx, ny, tx, ty)` pairs for the 6
-// cardinal unit normals and orthogonal unit tangents, inverting `octDecode` in
-// `packages/engine/gpu/shaders3d.blood`.
-priv fn rcm_face_oct(face: u8) -> [i16; 4] {
-    match face {
-        0u8 => [0i16, -32767i16, 32767i16, 32767i16],
-        1u8 => [0i16, 32767i16, 0i16, 0i16],
-        2u8 => [32767i16, 32767i16, -32767i16, 0i16],
-        3u8 => [0i16, 0i16, 32767i16, 0i16],
-        4u8 => [-32767i16, 0i16, 0i16, 0i16],
-        _ => [32767i16, 0i16, 32767i16, 32767i16],
-    }
-}
-
-priv fn rcm_palette_uv_u(idx: u8) -> u16 {
+priv fn rcm_palette_face_uvs(idx: u8) -> mesh.FaceUvs {
     let col: u32 = if idx.to_u32() < RS_CABLE_PALETTE_WIDTH {
         idx.to_u32()
     } else {
         RS_COLOR_DEFAULT_CABLE.to_u32()
     }
     let u: f32 = (col.to_f32() + 0.5f32) / RS_CABLE_PALETTE_WIDTH.to_f32()
-    let scaled: f32 = std.f32.floor(u * 65535.0f32 + 0.5f32)
-    let clamped: f32 = if scaled < 0.0f32 {
-        0.0f32
-    } else if scaled > 65535.0f32 {
-        65535.0f32
-    } else {
-        scaled
-    }
-    clamped.to_u32().to_u16()
-}
-
-priv fn rcm_push_vert(
-    mut out_verts: Vec<u8>,
-    pos: [f32; 3],
-    oct: [i16; 4],
-    uv_u: u16,
-) {
-    let tmp: [u8; 32] = [0u8; 32]
-    wire.put_f32_le(mut tmp, 0u64, pos[0])
-    wire.put_f32_le(mut tmp, 4u64, pos[1])
-    wire.put_f32_le(mut tmp, 8u64, pos[2])
-    wire.put_u16_le(mut tmp, 12u64, oct[0].to_u16())
-    wire.put_u16_le(mut tmp, 14u64, oct[1].to_u16())
-    wire.put_u16_le(mut tmp, 16u64, oct[2].to_u16())
-    wire.put_u16_le(mut tmp, 18u64, oct[3].to_u16())
-    wire.put_u16_le(mut tmp, 20u64, uv_u)
-    wire.put_u16_le(mut tmp, 22u64, RCM_PALETTE_UV_V)
-    // Rigid single-bone default: joints = [0, 0, 0, 0], weights = [255, 0, 0, 0].
-    tmp[28] = 255u8
-    let i: u64 = 0u64
-    while i < wire.MESH_VERTEX_BYTES {
-        out_verts.push(tmp[i])
-        i += 1u64
-    }
-}
-
-priv fn rcm_face_corners(face: u8, b: [f32; 6]) -> [f32; 12] {
-    let x0: f32 = b[0]
-    let y0: f32 = b[1]
-    let z0: f32 = b[2]
-    let x1: f32 = b[3]
-    let y1: f32 = b[4]
-    let z1: f32 = b[5]
-    // Outward CCW quad winding `(a, b, c, d)` matching `GL_CULL_FACE` back-face culling.
-    match face {
-        0u8 => [x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1],
-        1u8 => [x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0],
-        2u8 => [x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0],
-        3u8 => [x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1],
-        4u8 => [x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0],
-        _ => [x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1],
-    }
+    mesh.FaceUvs.uniform(mesh.SpriteUv.new(u, 0.5f32, u, 0.5f32))
 }
 
 priv fn rcm_emit_box_px(
     px: [u8; 6],
     skip_mask: u8,
     pal_idx: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
+    mut b: mesh.Vertex32Builder,
 ) -> u32 {
-    if !(px[3] > px[0] && px[4] > px[1] && px[5] > px[2]) {
-        return 0u32
-    }
-    let b: [f32; 6] = [
-        px[0].to_f32() * RCM_PX_TO_BLOCK,
-        px[1].to_f32() * RCM_PX_TO_BLOCK,
-        px[2].to_f32() * RCM_PX_TO_BLOCK,
-        px[3].to_f32() * RCM_PX_TO_BLOCK,
-        px[4].to_f32() * RCM_PX_TO_BLOCK,
-        px[5].to_f32() * RCM_PX_TO_BLOCK,
-    ]
-    let uv_u: u16 = rcm_palette_uv_u(pal_idx)
-    let emitted: u32 = 0u32
-    let face: u8 = 0u8
-    while face < RCM_DIR_COUNT {
-        let bit: u8 = 1u8 << face
-        if (skip_mask & bit) == 0u8 {
-            let base: u32 = (out_verts.len() / wire.MESH_VERTEX_BYTES).to_u32()
-            let oct: [i16; 4] = rcm_face_oct(face)
-            let c: [f32; 12] = rcm_face_corners(face, b)
-            rcm_push_vert(mut out_verts, [c[0], c[1], c[2]], oct, uv_u)
-            rcm_push_vert(mut out_verts, [c[3], c[4], c[5]], oct, uv_u)
-            rcm_push_vert(mut out_verts, [c[6], c[7], c[8]], oct, uv_u)
-            rcm_push_vert(mut out_verts, [c[9], c[10], c[11]], oct, uv_u)
-            out_indices.push(base)
-            out_indices.push(base + 1u32)
-            out_indices.push(base + 2u32)
-            out_indices.push(base)
-            out_indices.push(base + 2u32)
-            out_indices.push(base + 3u32)
-            emitted += 1u32
-        }
-        face += 1u8
-    }
-    emitted
+    let keep_mask: u8 = mesh.FACE_MASK_ALL & (mesh.FACE_MASK_ALL ^ (skip_mask & mesh.FACE_MASK_ALL))
+    mesh.Vertex32Builder.emit_box_px(
+        mut b,
+        px[0].to_f32(),
+        px[1].to_f32(),
+        px[2].to_f32(),
+        px[3].to_f32(),
+        px[4].to_f32(),
+        px[5].to_f32(),
+        rcm_palette_face_uvs(pal_idx),
+        keep_mask,
+        0u8,
+        0u8,
+    )
 }
 
 // Proper orthogonal rotation mapping a canonical North-facing (`-Z`) cuboid in
@@ -325,38 +229,38 @@ priv fn rcm_rot_box_px(px: [u8; 6], dir: u8) -> [u8; 6] {
 priv fn rcm_rot_face_bit(face: u8, dir: u8) -> u8 {
     let mapped: u8 = match dir {
         0u8 => match face {
-            0u8 => RCM_FACE_SOUTH,
-            1u8 => RCM_FACE_NORTH,
-            2u8 => RCM_FACE_DOWN,
-            3u8 => RCM_FACE_UP,
+            0u8 => world_pool.FACE_SOUTH,
+            1u8 => world_pool.FACE_NORTH,
+            2u8 => world_pool.FACE_DOWN,
+            3u8 => world_pool.FACE_UP,
             _ => face,
         },
         1u8 => match face {
-            0u8 => RCM_FACE_NORTH,
-            1u8 => RCM_FACE_SOUTH,
-            2u8 => RCM_FACE_UP,
-            3u8 => RCM_FACE_DOWN,
+            0u8 => world_pool.FACE_NORTH,
+            1u8 => world_pool.FACE_SOUTH,
+            2u8 => world_pool.FACE_UP,
+            3u8 => world_pool.FACE_DOWN,
             _ => face,
         },
         3u8 => match face {
-            2u8 => RCM_FACE_SOUTH,
-            3u8 => RCM_FACE_NORTH,
-            4u8 => RCM_FACE_EAST,
-            5u8 => RCM_FACE_WEST,
+            2u8 => world_pool.FACE_SOUTH,
+            3u8 => world_pool.FACE_NORTH,
+            4u8 => world_pool.FACE_EAST,
+            5u8 => world_pool.FACE_WEST,
             _ => face,
         },
         4u8 => match face {
-            2u8 => RCM_FACE_WEST,
-            3u8 => RCM_FACE_EAST,
-            4u8 => RCM_FACE_SOUTH,
-            5u8 => RCM_FACE_NORTH,
+            2u8 => world_pool.FACE_WEST,
+            3u8 => world_pool.FACE_EAST,
+            4u8 => world_pool.FACE_SOUTH,
+            5u8 => world_pool.FACE_NORTH,
             _ => face,
         },
         5u8 => match face {
-            2u8 => RCM_FACE_EAST,
-            3u8 => RCM_FACE_WEST,
-            4u8 => RCM_FACE_NORTH,
-            5u8 => RCM_FACE_SOUTH,
+            2u8 => world_pool.FACE_EAST,
+            3u8 => world_pool.FACE_WEST,
+            4u8 => world_pool.FACE_NORTH,
+            5u8 => world_pool.FACE_SOUTH,
             _ => face,
         },
         _ => face,
@@ -381,25 +285,17 @@ priv fn rcm_emit_rot_box(
     north_skip: u8,
     dir: u8,
     pal_idx: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
+    mut b: mesh.Vertex32Builder,
 ) -> u32 {
     rcm_emit_box_px(
         rcm_rot_box_px(north_px, dir),
         rcm_rot_skip_mask(north_skip, dir),
         pal_idx,
-        mut out_verts,
-        mut out_indices,
+        mut b,
     )
 }
 
-priv fn rcm_emit_importer(
-    dir: u8,
-    dye: u8,
-    led: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
-) -> u32 {
+priv fn rcm_emit_importer(dir: u8, dye: u8, led: u8, mut b: mesh.Vertex32Builder) -> u32 {
     let chs: u8 = RS_CABLE_PAL_CHASSIS
     let n: u8 = RS_CABLE_MASK_NORTH
     let s: u8 = RS_CABLE_MASK_SOUTH
@@ -409,23 +305,17 @@ priv fn rcm_emit_importer(
     let e: u8 = RS_CABLE_MASK_EAST
     let q: u32 = 0u32
     // Stub (4) + dyed collar (5) + wide chassis plate (6) + 4 perimeter LED bars (16) = 31.
-    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 4u8, 2u8, 12u8, 12u8, 4u8], n, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 14u8, 2u8], 0u8, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 12u8, 2u8, 11u8, 13u8, 4u8], d | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 3u8, 2u8, 11u8, 4u8, 4u8], u | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([3u8, 5u8, 2u8, 4u8, 11u8, 4u8], e | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([12u8, 5u8, 2u8, 13u8, 11u8, 4u8], w | n, dir, led, mut out_verts, mut out_indices)
+    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut b)
+    q += rcm_emit_rot_box([4u8, 4u8, 2u8, 12u8, 12u8, 4u8], n, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 14u8, 2u8], 0u8, dir, chs, mut b)
+    q += rcm_emit_rot_box([5u8, 12u8, 2u8, 11u8, 13u8, 4u8], d | n, dir, led, mut b)
+    q += rcm_emit_rot_box([5u8, 3u8, 2u8, 11u8, 4u8, 4u8], u | n, dir, led, mut b)
+    q += rcm_emit_rot_box([3u8, 5u8, 2u8, 4u8, 11u8, 4u8], e | n, dir, led, mut b)
+    q += rcm_emit_rot_box([12u8, 5u8, 2u8, 13u8, 11u8, 4u8], w | n, dir, led, mut b)
     q
 }
 
-priv fn rcm_emit_exporter(
-    dir: u8,
-    dye: u8,
-    led: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
-) -> u32 {
+priv fn rcm_emit_exporter(dir: u8, dye: u8, led: u8, mut b: mesh.Vertex32Builder) -> u32 {
     let chs: u8 = RS_CABLE_PAL_CHASSIS
     let n: u8 = RS_CABLE_MASK_NORTH
     let s: u8 = RS_CABLE_MASK_SOUTH
@@ -435,24 +325,18 @@ priv fn rcm_emit_exporter(
     let e: u8 = RS_CABLE_MASK_EAST
     let q: u32 = 0u32
     // Stub (4) + dyed mid-ring (5) + chassis head (6) + nozzle (5) + 4 ring LEDs (16) = 36.
-    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 5u8, 3u8, 11u8, 11u8, 4u8], n, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([3u8, 3u8, 1u8, 13u8, 13u8, 3u8], 0u8, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 5u8, 0u8, 11u8, 11u8, 1u8], s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([6u8, 11u8, 3u8, 10u8, 12u8, 4u8], d | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([6u8, 4u8, 3u8, 10u8, 5u8, 4u8], u | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 6u8, 3u8, 5u8, 10u8, 4u8], e | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([11u8, 6u8, 3u8, 12u8, 10u8, 4u8], w | n, dir, led, mut out_verts, mut out_indices)
+    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut b)
+    q += rcm_emit_rot_box([5u8, 5u8, 3u8, 11u8, 11u8, 4u8], n, dir, dye, mut b)
+    q += rcm_emit_rot_box([3u8, 3u8, 1u8, 13u8, 13u8, 3u8], 0u8, dir, chs, mut b)
+    q += rcm_emit_rot_box([5u8, 5u8, 0u8, 11u8, 11u8, 1u8], s, dir, dye, mut b)
+    q += rcm_emit_rot_box([6u8, 11u8, 3u8, 10u8, 12u8, 4u8], d | n, dir, led, mut b)
+    q += rcm_emit_rot_box([6u8, 4u8, 3u8, 10u8, 5u8, 4u8], u | n, dir, led, mut b)
+    q += rcm_emit_rot_box([4u8, 6u8, 3u8, 5u8, 10u8, 4u8], e | n, dir, led, mut b)
+    q += rcm_emit_rot_box([11u8, 6u8, 3u8, 12u8, 10u8, 4u8], w | n, dir, led, mut b)
     q
 }
 
-priv fn rcm_emit_external_storage(
-    dir: u8,
-    dye: u8,
-    led: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
-) -> u32 {
+priv fn rcm_emit_external_storage(dir: u8, dye: u8, led: u8, mut b: mesh.Vertex32Builder) -> u32 {
     let chs: u8 = RS_CABLE_PAL_CHASSIS
     let n: u8 = RS_CABLE_MASK_NORTH
     let s: u8 = RS_CABLE_MASK_SOUTH
@@ -460,22 +344,16 @@ priv fn rcm_emit_external_storage(
     let u: u8 = RS_CABLE_MASK_UP
     let q: u32 = 0u32
     // Stub (4) + hub (5) + dyed frame (5) + slim plate (6) + 2 LED strips (8) = 28.
-    q += rcm_emit_rot_box([6u8, 6u8, 3u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 5u8, 2u8, 11u8, 11u8, 3u8], n, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([3u8, 3u8, 1u8, 13u8, 13u8, 2u8], n, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 14u8, 1u8], 0u8, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 13u8, 1u8, 12u8, 14u8, 2u8], d | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 2u8, 1u8, 12u8, 3u8, 2u8], u | n, dir, led, mut out_verts, mut out_indices)
+    q += rcm_emit_rot_box([6u8, 6u8, 3u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut b)
+    q += rcm_emit_rot_box([5u8, 5u8, 2u8, 11u8, 11u8, 3u8], n, dir, chs, mut b)
+    q += rcm_emit_rot_box([3u8, 3u8, 1u8, 13u8, 13u8, 2u8], n, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 14u8, 1u8], 0u8, dir, chs, mut b)
+    q += rcm_emit_rot_box([4u8, 13u8, 1u8, 12u8, 14u8, 2u8], d | n, dir, led, mut b)
+    q += rcm_emit_rot_box([4u8, 2u8, 1u8, 12u8, 3u8, 2u8], u | n, dir, led, mut b)
     q
 }
 
-priv fn rcm_emit_constructor(
-    dir: u8,
-    dye: u8,
-    led: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
-) -> u32 {
+priv fn rcm_emit_constructor(dir: u8, dye: u8, led: u8, mut b: mesh.Vertex32Builder) -> u32 {
     let chs: u8 = RS_CABLE_PAL_CHASSIS
     let n: u8 = RS_CABLE_MASK_NORTH
     let s: u8 = RS_CABLE_MASK_SOUTH
@@ -485,26 +363,20 @@ priv fn rcm_emit_constructor(
     let e: u8 = RS_CABLE_MASK_EAST
     let q: u32 = 0u32
     // Stub (4) + collar (5) + housing (5) + front lens (1) + 4 frame rails (12) + 2 rear LEDs (8) = 35.
-    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 4u8, 3u8, 12u8, 12u8, 4u8], n, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 1u8, 14u8, 14u8, 3u8], n, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 4u8, 0u8, 12u8, 12u8, 1u8], s | d | u | w | e, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 12u8, 0u8, 14u8, 14u8, 1u8], s | d, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 4u8, 1u8], s | u, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 4u8, 0u8, 4u8, 12u8, 1u8], s | d | u | e, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([12u8, 4u8, 0u8, 14u8, 12u8, 1u8], s | d | u | w, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 12u8, 3u8, 11u8, 13u8, 4u8], d | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([5u8, 3u8, 3u8, 11u8, 4u8, 4u8], u | n, dir, led, mut out_verts, mut out_indices)
+    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut b)
+    q += rcm_emit_rot_box([4u8, 4u8, 3u8, 12u8, 12u8, 4u8], n, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 1u8, 14u8, 14u8, 3u8], n, dir, chs, mut b)
+    q += rcm_emit_rot_box([4u8, 4u8, 0u8, 12u8, 12u8, 1u8], s | d | u | w | e, dir, led, mut b)
+    q += rcm_emit_rot_box([2u8, 12u8, 0u8, 14u8, 14u8, 1u8], s | d, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 14u8, 4u8, 1u8], s | u, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 4u8, 0u8, 4u8, 12u8, 1u8], s | d | u | e, dir, dye, mut b)
+    q += rcm_emit_rot_box([12u8, 4u8, 0u8, 14u8, 12u8, 1u8], s | d | u | w, dir, dye, mut b)
+    q += rcm_emit_rot_box([5u8, 12u8, 3u8, 11u8, 13u8, 4u8], d | n, dir, led, mut b)
+    q += rcm_emit_rot_box([5u8, 3u8, 3u8, 11u8, 4u8, 4u8], u | n, dir, led, mut b)
     q
 }
 
-priv fn rcm_emit_destructor(
-    dir: u8,
-    dye: u8,
-    led: u8,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
-) -> u32 {
+priv fn rcm_emit_destructor(dir: u8, dye: u8, led: u8, mut b: mesh.Vertex32Builder) -> u32 {
     let chs: u8 = RS_CABLE_PAL_CHASSIS
     let n: u8 = RS_CABLE_MASK_NORTH
     let s: u8 = RS_CABLE_MASK_SOUTH
@@ -512,46 +384,40 @@ priv fn rcm_emit_destructor(
     let e: u8 = RS_CABLE_MASK_EAST
     let q: u32 = 0u32
     // Stub (4) + collar (5) + housing (6) + 4 claws (20) + center lens (5) + 2 rear LEDs (8) = 48.
-    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([4u8, 4u8, 3u8, 12u8, 12u8, 4u8], n, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 1u8, 14u8, 14u8, 3u8], 0u8, dir, dye, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 5u8, 5u8, 1u8], s, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([11u8, 2u8, 0u8, 14u8, 5u8, 1u8], s, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([2u8, 11u8, 0u8, 5u8, 14u8, 1u8], s, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([11u8, 11u8, 0u8, 14u8, 14u8, 1u8], s, dir, chs, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([6u8, 6u8, 0u8, 10u8, 10u8, 1u8], s, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([3u8, 5u8, 3u8, 4u8, 11u8, 4u8], e | n, dir, led, mut out_verts, mut out_indices)
-    q += rcm_emit_rot_box([12u8, 5u8, 3u8, 13u8, 11u8, 4u8], w | n, dir, led, mut out_verts, mut out_indices)
+    q += rcm_emit_rot_box([6u8, 6u8, 4u8, 10u8, 10u8, 6u8], n | s, dir, dye, mut b)
+    q += rcm_emit_rot_box([4u8, 4u8, 3u8, 12u8, 12u8, 4u8], n, dir, chs, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 1u8, 14u8, 14u8, 3u8], 0u8, dir, dye, mut b)
+    q += rcm_emit_rot_box([2u8, 2u8, 0u8, 5u8, 5u8, 1u8], s, dir, chs, mut b)
+    q += rcm_emit_rot_box([11u8, 2u8, 0u8, 14u8, 5u8, 1u8], s, dir, chs, mut b)
+    q += rcm_emit_rot_box([2u8, 11u8, 0u8, 5u8, 14u8, 1u8], s, dir, chs, mut b)
+    q += rcm_emit_rot_box([11u8, 11u8, 0u8, 14u8, 14u8, 1u8], s, dir, chs, mut b)
+    q += rcm_emit_rot_box([6u8, 6u8, 0u8, 10u8, 10u8, 1u8], s, dir, led, mut b)
+    q += rcm_emit_rot_box([3u8, 5u8, 3u8, 4u8, 11u8, 4u8], e | n, dir, led, mut b)
+    q += rcm_emit_rot_box([12u8, 5u8, 3u8, 13u8, 11u8, 4u8], w | n, dir, led, mut b)
     q
 }
 
 /// Appends the 1:1 3D indexed mesh for a dyed Refined Storage 2 cable (`[6,6,6]..[10,10,10]`
-/// core plus `[6,6,0]..[10,10,6]` arms) and optional directional bus part into `out_verts`
-/// (`32 B` little-endian `MeshVertex` stride) and `out_indices` (`u32` CCW triangles),
-/// returning the exact number of quads emitted (matching `rs_cable_quad_count`).
+/// core plus `[6,6,0]..[10,10,6]` arms) and optional directional bus part directly into
+/// `b: mesh.Vertex32Builder`, returning the exact number of quads emitted (matching
+/// `rs_cable_quad_count`).
 ///
-/// Vertex positions are expressed in `[0.0, 1.0]` block units. Normals and orthogonal
-/// tangents use signed-normalized `i16x4` octahedral encoding matching `VSH_INSTANCED_MESH`
-/// and `FSH_INSTANCED_MESH`. UVs sample texel centers of `rs_cable_palette_rgba8()`.
-///
-/// When `active` is `true`, bus-part indicator quads use `RS_CABLE_PAL_LED_ACTIVE` (`17`);
-/// otherwise they use `RS_CABLE_PAL_CHASSIS` (`16`). Out-of-range `dye` (`>= 16`) defaults
-/// to `RS_COLOR_DEFAULT_CABLE` (`7`, gray). Returns `0` without modifying either buffer if
-/// `out_verts.len()` is not a multiple of `32` or if `u32` vertex indices would overflow.
-pub fn rs_emit_cable_mesh(
+/// Vertex positions are expressed in `[0.0, 1.0]` block units with canonical octahedral
+/// normals and tangents produced by `mesh.Vertex32Builder`. Returns `0` without modifying
+/// `b` if `b.verts.len()` is not a multiple of `32` or if `u32` indices would overflow.
+pub fn rs_emit_cable_mesh_v32(
     conn_mask_6: u8,
     dye: u8,
     part_kind: u8,
     part_dir: u8,
     active: bool,
-    mut out_verts: Vec<u8>,
-    mut out_indices: Vec<u32>,
+    mut b: mesh.Vertex32Builder,
 ) -> u32 {
-    if out_verts.len() % wire.MESH_VERTEX_BYTES != 0u64 {
+    if b.verts.len() % mesh.VERTEX32_BYTES != 0u64 {
         return 0u32
     }
     let expected_quads: u32 = rs_cable_quad_count(conn_mask_6, part_kind, part_dir)
-    let existing_verts: u64 = out_verts.len() / wire.MESH_VERTEX_BYTES
+    let existing_verts: u64 = b.verts.len() / mesh.VERTEX32_BYTES
     let added_verts: u64 = expected_quads.to_u64() * RCM_QUAD_VERTS.to_u64()
     if existing_verts > RCM_U32_MAX_U64 || added_verts > RCM_U32_MAX_U64 - existing_verts {
         return 0u32
@@ -568,8 +434,7 @@ pub fn rs_emit_cable_mesh(
         [6u8, 6u8, 6u8, 10u8, 10u8, 10u8],
         core_skip,
         dye_pal,
-        mut out_verts,
-        mut out_indices,
+        mut b,
     )
 
     let dir: u8 = 0u8
@@ -580,8 +445,7 @@ pub fn rs_emit_cable_mesh(
                 RS_CABLE_MASK_SOUTH,
                 dir,
                 dye_pal,
-                mut out_verts,
-                mut out_indices,
+                mut b,
             )
         }
         dir += 1u8
@@ -589,17 +453,43 @@ pub fn rs_emit_cable_mesh(
 
     if has_part {
         if part_kind == RS_PART_IMPORTER {
-            emitted += rcm_emit_importer(part_dir, dye_pal, led_pal, mut out_verts, mut out_indices)
+            emitted += rcm_emit_importer(part_dir, dye_pal, led_pal, mut b)
         } else if part_kind == RS_PART_EXPORTER {
-            emitted += rcm_emit_exporter(part_dir, dye_pal, led_pal, mut out_verts, mut out_indices)
+            emitted += rcm_emit_exporter(part_dir, dye_pal, led_pal, mut b)
         } else if part_kind == RS_PART_EXTERNAL_STORAGE {
-            emitted += rcm_emit_external_storage(part_dir, dye_pal, led_pal, mut out_verts, mut out_indices)
+            emitted += rcm_emit_external_storage(part_dir, dye_pal, led_pal, mut b)
         } else if part_kind == RS_PART_CONSTRUCTOR {
-            emitted += rcm_emit_constructor(part_dir, dye_pal, led_pal, mut out_verts, mut out_indices)
+            emitted += rcm_emit_constructor(part_dir, dye_pal, led_pal, mut b)
         } else if part_kind == RS_PART_DESTRUCTOR {
-            emitted += rcm_emit_destructor(part_dir, dye_pal, led_pal, mut out_verts, mut out_indices)
+            emitted += rcm_emit_destructor(part_dir, dye_pal, led_pal, mut b)
         }
     }
+    emitted
+}
+
+/// Appends the 1:1 3D indexed mesh for a dyed Refined Storage 2 cable and optional
+/// directional bus part into `out_verts` (`32 B` little-endian `mesh.Vertex32` stride)
+/// and `out_indices` (`u32` CCW triangles) by delegating to `rs_emit_cable_mesh_v32`.
+///
+/// Performs zero heap allocations when `out_verts` and `out_indices` have sufficient
+/// spare capacity. Returns `0` without modifying either buffer if `out_verts.len()`
+/// is not a multiple of `32` or if `u32` vertex indices would overflow.
+pub fn rs_emit_cable_mesh(
+    conn_mask_6: u8,
+    dye: u8,
+    part_kind: u8,
+    part_dir: u8,
+    active: bool,
+    mut out_verts: Vec<u8>,
+    mut out_indices: Vec<u32>,
+) -> u32 {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder {
+        verts: std.mem.replace<Vec<u8>>(mut out_verts, Vec.new<u8>()),
+        indices: std.mem.replace<Vec<u32>>(mut out_indices, Vec.new<u32>()),
+    }
+    let emitted: u32 = rs_emit_cable_mesh_v32(conn_mask_6, dye, part_kind, part_dir, active, mut b)
+    out_verts = move b.verts
+    out_indices = move b.indices
     emitted
 }
 

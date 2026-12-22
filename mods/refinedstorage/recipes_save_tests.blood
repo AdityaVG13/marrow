@@ -54,7 +54,7 @@ priv fn rrs_t_raw_vanilla_stock() -> Vec<(u64, i64)> {
     let avail: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
     let id: u32 = 1u32
     while id <= 28u32 {
-        avail.push((rs_recipe_vanilla_key(RS_VANILLA_KEY_BASE + id), 100_000i64))
+        avail.push((rs_recipe_vanilla_key(id), 100_000i64))
         id += 1u32
     }
     let c: u8 = 0u8
@@ -346,12 +346,12 @@ test "rs_live_save_roundtrip_demo_and_empty_and_determinism" {
         bi += 1u64
     }
 
-    // Header metadata matches RSSV1 constants.
+    // Header metadata matches canonical MWSV1 + MTLV v2 envelope constants.
     let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(raw_a.view_of())
     match hdr_res {
         .Ok { value } => {
-            assert value.schema_hash == RS_LIVE_SAVE_SCHEMA_HASH
-            assert value.schema_version == RS_LIVE_SAVE_SCHEMA_VERSION
+            assert value.schema_hash == save.world_save_schema_hash(RS_MOD_ID)
+            assert value.schema_version == RS_MTLV_ENVELOPE_VERSION
         },
         .Err { .. } => assert false,
     }
@@ -412,13 +412,28 @@ test "rs_live_save_roundtrip_demo_and_empty_and_determinism" {
     assert dec.grid.entries.len() == st.grid.entries.len()
     assert dec.grid.visible_rows.len() == 1u64
 
-    // Uncompressed mode carries literal "RSSV1\0\0\0" magic immediately after the 72 B MSAV1 header.
+    // Uncompressed mode wraps literal "MWSV1\0\0\0" envelope around an "MTLV" v1 payload.
     let raw_plain: Vec<u8> = encode_rs_live_save_with_compress(st, false)
-    assert raw_plain[save.BLOB_HEADER_BYTES + 0u64] == 0x52u8
-    assert raw_plain[save.BLOB_HEADER_BYTES + 1u64] == 0x53u8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 0u64] == 0x4Du8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 1u64] == 0x57u8
     assert raw_plain[save.BLOB_HEADER_BYTES + 2u64] == 0x53u8
     assert raw_plain[save.BLOB_HEADER_BYTES + 3u64] == 0x56u8
     assert raw_plain[save.BLOB_HEADER_BYTES + 4u64] == 0x31u8
+    let env_res: Result<save.WorldSaveEnvelope, save.SaveError> = try save.decode_world_save_envelope(
+        raw_plain.view_of(),
+        RS_MOD_ID,
+        RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64(),
+    )
+    match env_res {
+        .Ok { value } => {
+            assert value.payload.len() >= save.TLV_MIN_BYTES
+            assert value.payload[0u64] == 0x4Du8
+            assert value.payload[1u64] == 0x54u8
+            assert value.payload[2u64] == 0x4Cu8
+            assert value.payload[3u64] == 0x56u8
+        },
+        .Err { .. } => assert false,
+    }
     let dec_plain: RsLiveState = rrs_t_must_decode(raw_plain.view_of())
     assert dec_plain.world.tick == st.world.tick
 
@@ -467,44 +482,45 @@ test "rs_live_save_rejects_tamper_truncation_bad_version_and_trailing" {
     let bad_hash: Vec<u8> = save.encode_blob(0xDEAD_BEEF_0000_0001u64, 1u32, inner, false)
     assert rrs_t_decode_err(bad_hash.view_of(), lim) == .Some(save.SaveError.BadMagic)
 
-    // 7. Unsupported outer version -> UnsupportedVersion.
+    // 7. Unsupported outer version (legacy RSSV1 and MTLV envelope) -> UnsupportedVersion.
     let bad_outer_ver: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 99u32, inner, false)
     assert rrs_t_decode_err(bad_outer_ver.view_of(), lim) == .Some(save.SaveError.UnsupportedVersion)
+    let bad_env_ver_res: Result<Vec<u8>, save.SaveError> = try save.encode_world_save_envelope(RS_MOD_ID, 99u32, 0u64, [0x4Du8, 0x54u8, 0x4Cu8, 0x56u8], false)
+    if bad_env_ver_res is .Ok { value } {
+        assert rrs_t_decode_err(value.view_of(), lim) == .Some(save.SaveError.UnsupportedVersion)
+    }
 
-    // 8. Unsupported inner version (re-signed in a valid MSAV1 frame) -> UnsupportedVersion.
-    let bad_inner: Vec<u8> = Vec.with_capacity<u8>(inner.len())
+    // 8. Legacy RSSV1 inner validation (bad version, bad magic, non-zero reserved).
+    let leg_res: Result<Vec<u8>, save.SaveError> = try rrs_encode_legacy_rssv1(st, false)
+    let leg_raw: Vec<u8> = match leg_res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let leg_in: [u8] = leg_raw.view_of()[save.BLOB_HEADER_BYTES..leg_raw.len()]
+    let bad_inner: Vec<u8> = Vec.with_capacity<u8>(leg_in.len())
     let k: u64 = 0u64
-    while k < inner.len() {
-        bad_inner.push(inner[k])
+    while k < leg_in.len() {
+        bad_inner.push(leg_in[k])
         k += 1u64
     }
     bad_inner[8u64] = 2u8
     let bad_inner_ver: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_inner.view_of(), false)
     assert rrs_t_decode_err(bad_inner_ver.view_of(), lim) == .Some(save.SaveError.UnsupportedVersion)
 
-    // 9. Bad inner magic (re-signed) -> BadMagic.
-    let bad_magic_in: Vec<u8> = Vec.with_capacity<u8>(inner.len())
-    k = 0u64
-    while k < inner.len() {
-        bad_magic_in.push(inner[k])
-        k += 1u64
-    }
-    bad_magic_in[0u64] = 0x58u8
-    let bad_inner_magic: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_magic_in.view_of(), false)
+    bad_inner[8u64] = 1u8
+    bad_inner[0u64] = 0x58u8
+    let bad_inner_magic: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_inner.view_of(), false)
     assert rrs_t_decode_err(bad_inner_magic.view_of(), lim) == .Some(save.SaveError.BadMagic)
 
-    // 10. Non-zero inner reserved field (re-signed) -> BadHeader.
-    let bad_res_in: Vec<u8> = Vec.with_capacity<u8>(inner.len())
-    k = 0u64
-    while k < inner.len() {
-        bad_res_in.push(inner[k])
-        k += 1u64
-    }
-    bad_res_in[12u64] = 1u8
-    let bad_inner_res: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_res_in.view_of(), false)
+    bad_inner[0u64] = 0x52u8
+    bad_inner[12u64] = 1u8
+    let bad_inner_res: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_inner.view_of(), false)
     assert rrs_t_decode_err(bad_inner_res.view_of(), lim) == .Some(save.SaveError.BadHeader)
 
-    // 11. Decompression / size cap exceeded -> TooLarge.
+    // 9. Decompression / size cap exceeded -> TooLarge.
     assert rrs_t_decode_err(raw.view_of(), 16u32) == .Some(save.SaveError.TooLarge)
 }
 
@@ -694,7 +710,7 @@ test "rs_recipes_all_families_tools_and_key_disjointness" {
             let path: str = rs_dyed_block_path(fam, def_c, c)
             let expected_name: str = "refinedstorage:${path}"
             match content.find_item(pack_bytes, rs_id_hash(path)) {
-                .Some(it) => assert it.block_id == rs_block_key(base_id, c),
+                .Some(it) => assert it.block_id == rs_canonical_block_id28(base_id, c),
                 .None => assert false,
             }
             let n: u32 = craft.RecipeIndex.recipes_producing(idx, rs_recipe_block_key(base_id, c), mut out)
@@ -767,36 +783,58 @@ test "rs_recipes_all_families_tools_and_key_disjointness" {
         ti += 1u64
     }
 
-    // Disjointness across previously colliding raw ID (crafting_grid light_blue vs 64b fluid part).
-    assert rs_block_key(RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE) == RS_FLUID_PART_64K
+    // CanonicalKey alignment with shared repository identifiers (JEI / LaserIO / MCNT).
+    assert content.canonical_matches_resource_key(
+        content.CanonicalKey.item("minecraft", "iron_ingot"),
+        rs_recipe_vanilla_key(RS_VANILLA_IRON_INGOT),
+    )
+    assert content.canonical_matches_resource_key(
+        content.CanonicalKey.item("refinedstorage", "quartz_enriched_iron"),
+        rs_recipe_item_key(RS_QUARTZ_ENRICHED_IRON),
+    )
+    assert content.canonical_matches_resource_key(
+        content.CanonicalKey.item("refinedstorage", "cable"),
+        rs_recipe_block_key(RS_CABLE, RS_COLOR_DEFAULT_CABLE),
+    )
     assert rs_recipe_block_key(RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE) != rs_recipe_item_key(RS_FLUID_PART_64K)
 
-    // Key ranges stay strictly disjoint across blocks, pure items, vanilla items, and dyes.
+    // All 368 valid blocks + 57 valid pure items + 28 vanilla items + 16 dyes are strictly disjoint.
     let all_keys: Vec<u64> = Vec.new<u64>()
     let b: u32 = 1u32
     while b <= 39u32 {
         let c: u8 = 0u8
         while c < RS_COLOR_COUNT {
-            all_keys.push(rs_recipe_block_key(b, c))
+            let k: u64 = rs_recipe_block_key(b, c)
+            if k != 0u64 {
+                all_keys.push(k)
+            }
             c += 1u8
         }
         b += 1u32
     }
     let it: u32 = 100u32
     while it <= 166u32 {
-        all_keys.push(rs_recipe_item_key(it))
+        let k: u64 = rs_recipe_item_key(it)
+        if k != 0u64 {
+            all_keys.push(k)
+        }
         it += 1u32
     }
     let v: u32 = 1u32
-    while v <= 28u32 {
-        all_keys.push(rs_recipe_vanilla_key(RS_VANILLA_KEY_BASE + v))
+    while v <= RS_VANILLA_ITEM_COUNT {
+        let k: u64 = rs_recipe_vanilla_key(v)
+        assert k != 0u64
+        all_keys.push(k)
         v += 1u32
     }
     let dc: u8 = 0u8
     while dc < RS_COLOR_COUNT {
-        all_keys.push(rs_recipe_dye_key(dc))
+        let k: u64 = rs_recipe_dye_key(dc)
+        assert k != 0u64
+        all_keys.push(k)
         dc += 1u8
     }
+    assert all_keys.len() == 368u64 + 57u64 + 28u64 + 16u64
     all_keys.sort()
     let ki: u64 = 1u64
     while ki < all_keys.len() {
@@ -895,7 +933,15 @@ test "rs_live_save_full_catalog_roundtrip_and_inner_validation" {
     let hdr_blob: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, hdr_only, false)
     assert rrs_t_decode_err(hdr_blob.view_of(), lim) == .Some(save.SaveError.Truncated)
 
-    let inner: [u8] = raw_plain.view_of()[save.BLOB_HEADER_BYTES..raw_plain.len()]
+    let leg_plain_res: Result<Vec<u8>, save.SaveError> = try rrs_encode_legacy_rssv1(st, false)
+    let leg_plain: Vec<u8> = match leg_plain_res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let inner: [u8] = leg_plain.view_of()[save.BLOB_HEADER_BYTES..leg_plain.len()]
     let with_extra: Vec<u8> = Vec.with_capacity<u8>(inner.len() + 1u64)
     let k: u64 = 0u64
     while k < inner.len() {
@@ -927,4 +973,228 @@ test "rs_live_save_full_catalog_roundtrip_and_inner_validation" {
     let min_c: u32 = RsNodePool.add_cable(mut epool, 0i32, -2_147_483_647i32 - 1i32, 0i32, 0i32, RS_COLOR_GRAY)
     assert rs_cable_connect_mask(epool, max_c.to_u64()) == 0u8
     assert rs_cable_connect_mask(epool, min_c.to_u64()) == 0u8
+}
+
+priv fn rrs_t_assert_bytes_eq(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+}
+
+test "rs_live_save_mtlv_all_families_mask_rebuild_and_legacy_rssv1_compat" {
+    let st: RsLiveState = RsLiveState.new()
+    // Place core cables and all peripheral kinds across two dimensions (plus new families).
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 0i32, RS_CABLE, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, 0i32, 1i32, 64i32, 0i32, RS_CABLE, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 1i32, RS_CABLE, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 2i32, RS_DISK_INTERFACE, RS_COLOR_BLUE)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 3i32, RS_STORAGE_MONITOR, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 65i32, 0i32, RS_MACHINE_CASING, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, -1i32, 64i32, 0i32, RS_DETECTOR, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 63i32, 0i32, RS_RELAY, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 0i32, RS_WIRELESS_TRANSMITTER, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, -1i32, RS_SECURITY_MANAGER, RS_COLOR_RED)
+    assert rs_handle_block_place(mut st, -1i32, 0i32, 64i32, 0i32, RS_CABLE, RS_COLOR_CYAN)
+    assert rs_handle_block_place(mut st, -1i32, 1i32, 64i32, 0i32, RS_DISK_INTERFACE, RS_COLOR_CYAN)
+    assert rs_handle_block_place(mut st, 0i32, 20i32, 64i32, 0i32, RS_CONSTRUCTOR, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut st, 0i32, 22i32, 64i32, 0i32, RS_DESTRUCTOR, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut st, 0i32, 24i32, 64i32, 0i32, RS_NETWORK_TRANSMITTER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut st, 0i32, 26i32, 64i32, 0i32, RS_NETWORK_RECEIVER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut st, 0i32, 28i32, 64i32, 0i32, RS_PORTABLE_GRID, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, 30i32, 64i32, 0i32, RS_CREATIVE_PORTABLE_GRID, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, 32i32, 64i32, 0i32, RS_ITEM_STORAGE_BLOCK_64K, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, 34i32, 64i32, 0i32, RS_FLUID_STORAGE_BLOCK_4096K, 0u8)
+    assert rs_handle_block_place(mut st, 0i32, 36i32, 64i32, 0i32, RS_NETWORK_MONITOR, RS_COLOR_GREEN)
+
+    // Place and break a DiskInterface to test swap-remove + re-place on that spot.
+    assert rs_handle_block_place(mut st, 0i32, 5i32, 64i32, 0i32, RS_DISK_INTERFACE, RS_COLOR_GREEN)
+    assert rs_handle_block_break(mut st, 0i32, 5i32, 64i32, 0i32).broken
+    assert rs_handle_block_place(mut st, 0i32, 5i32, 64i32, 0i32, RS_STORAGE_MONITOR, 0u8)
+
+    // Mutate redstone modes and leave the second DiskInterface (dim -1) open via block interact.
+    assert rs_handle_block_interact(mut st, 0i32, 0i32, 64i32, 2i32) == .Some(RsScreenKind.DiskInterface)
+    assert handle_rs_screen_click(mut st, RS_SCREEN_DISK_INTERFACE_ID, st.screen_rev, RS_DISK_IFACE_SLOT_REDSTONE, false)
+    assert rs_handle_block_interact(mut st, 0i32, 5i32, 64i32, 0i32) == .Some(RsScreenKind.StorageMonitor)
+    assert handle_rs_screen_click(mut st, RS_SCREEN_STORAGE_MONITOR_ID, st.screen_rev, RS_STOR_MON_SLOT_REDSTONE, false)
+    assert handle_rs_screen_click(mut st, RS_SCREEN_STORAGE_MONITOR_ID, st.screen_rev, RS_STOR_MON_SLOT_REDSTONE, false)
+    assert rs_handle_block_interact(mut st, -1i32, 1i32, 64i32, 0i32) == .Some(RsScreenKind.DiskInterface)
+
+    let want_center_mask: u8 = rs_cable_mask_at(st, 0i32, 0i32, 64i32, 0i32)
+    assert want_center_mask == (RS_CABLE_MASK_DOWN | RS_CABLE_MASK_NORTH | RS_CABLE_MASK_SOUTH | RS_CABLE_MASK_WEST | RS_CABLE_MASK_EAST)
+    let want_di_mask: u8 = rs_cable_mask_at(st, 0i32, 0i32, 64i32, 2i32)
+    assert want_di_mask == (RS_CABLE_MASK_NORTH | RS_CABLE_MASK_SOUTH)
+
+    // Direct raw MTLV round-trip with no legacy sidecar bytes.
+    let raw_mtlv_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st)
+    let raw_mtlv: Vec<u8> = match raw_mtlv_res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert raw_mtlv.len() >= save.TLV_MIN_BYTES
+    assert raw_mtlv[0u64] == 0x4Du8 && raw_mtlv[1u64] == 0x54u8 && raw_mtlv[2u64] == 0x4Cu8 && raw_mtlv[3u64] == 0x56u8
+    let dec_mtlv_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(raw_mtlv.view_of())
+    let dec_mtlv: RsLiveState = match dec_mtlv_res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            RsLiveState.new()
+        },
+    }
+    assert dec_mtlv.active_screen == RsActiveScreen.DiskInterface
+    assert rs_active_screen_kind(dec_mtlv) == RsScreenKind.DiskInterface
+    assert rs_active_screen_id(dec_mtlv) == RS_SCREEN_DISK_INTERFACE_ID
+
+    // Envelope round-trip preserves all 22 live blocks, exact storage block tiers, redstone modes, and masks.
+    let raw_comp: Vec<u8> = encode_rs_live_save(st)
+    let raw_plain: Vec<u8> = encode_rs_live_save_with_compress(st, false)
+    let dec: RsLiveState = rrs_t_must_decode(raw_comp.view_of())
+
+    assert dec.active_screen == RsActiveScreen.DiskInterface
+    assert dec.screen_rev == st.screen_rev
+    assert dec.selected_disk_interface_idx == 1u64
+    assert dec.selected_storage_monitor_idx == 1u64
+    assert RsNodePool.live_count(dec.world.nodes) == RsNodePool.live_count(st.world.nodes)
+    rrs_t_assert_bytes_eq(dec.disk_interface_redstone.view_of(), st.disk_interface_redstone.view_of())
+    rrs_t_assert_bytes_eq(dec.storage_monitor_redstone.view_of(), st.storage_monitor_redstone.view_of())
+    assert rs_cable_mask_at(dec, 0i32, 0i32, 65i32, 0i32) == 0u8
+    assert rs_cable_mask_at(dec, 0i32, 0i32, 64i32, 0i32) == want_center_mask
+    assert rs_cable_mask_at(dec, 0i32, 0i32, 64i32, 2i32) == want_di_mask
+    assert rs_cable_mask_at(dec, -1i32, 0i32, 64i32, 0i32) == RS_CABLE_MASK_EAST
+    assert rs_cable_mask_at(dec, -1i32, 1i32, 64i32, 0i32) == RS_CABLE_MASK_WEST
+    if rs_find_node_at(dec.world.nodes, 0i32, 32i32, 64i32, 0i32) is .Some(sb_nid) {
+        assert RsNodePool.node_block_id(dec.world.nodes, sb_nid) == RS_ITEM_STORAGE_BLOCK_64K
+    } else {
+        assert false
+    }
+    if rs_find_node_at(dec.world.nodes, 0i32, 34i32, 64i32, 0i32) is .Some(fb_nid) {
+        assert RsNodePool.node_block_id(dec.world.nodes, fb_nid) == RS_FLUID_STORAGE_BLOCK_4096K
+    } else {
+        assert false
+    }
+
+    // Re-encoding after decode is byte-for-byte identical.
+    rrs_t_assert_bytes_eq(encode_rs_live_save(dec).view_of(), raw_comp.view_of())
+
+    // Corrupting cached connect_masks in memory before encode still produces byte-identical saves
+    // and freshly rebuilt topology masks on decode (never trusted on wire!).
+    let stale: RsLiveState = rrs_t_must_decode(raw_plain.view_of())
+    let mi: u64 = 0u64
+    while mi < stale.world.nodes.connect_masks.len() {
+        stale.world.nodes.connect_masks[mi] = RS_CABLE_MASK_ALL
+        mi += 1u64
+    }
+    let rebuilt_raw: Vec<u8> = encode_rs_live_save(stale)
+    rrs_t_assert_bytes_eq(rebuilt_raw.view_of(), raw_comp.view_of())
+    let rebuilt: RsLiveState = rrs_t_must_decode(rebuilt_raw.view_of())
+    assert rs_cable_mask_at(rebuilt, 0i32, 0i32, 64i32, 0i32) == want_center_mask
+    assert rs_cable_mask_at(rebuilt, 0i32, 0i32, 64i32, 2i32) == want_di_mask
+    assert rs_cable_mask_at(rebuilt, 0i32, 0i32, 65i32, 0i32) == 0u8
+
+    // Active StorageMonitor survives round-trip as a first-class RsActiveScreen variant.
+    assert rs_handle_block_interact(mut dec, 0i32, 0i32, 64i32, 3i32) == .Some(RsScreenKind.StorageMonitor)
+    let sm_dec: RsLiveState = rrs_t_must_decode(encode_rs_live_save(dec).view_of())
+    assert sm_dec.active_screen == RsActiveScreen.StorageMonitor
+    assert !handle_rs_screen_click(mut sm_dec, rs_screen_id(RsActiveScreen.Monitor), sm_dec.screen_rev, RS_STOR_MON_SLOT_FUZZY, false)
+    assert handle_rs_screen_click(mut sm_dec, RS_SCREEN_STORAGE_MONITOR_ID, sm_dec.screen_rev, RS_STOR_MON_SLOT_FUZZY, false)
+
+    // Open block session survives round-trip so breaking the interacted block closes a Grid screen.
+    assert rs_handle_block_place(mut sm_dec, 0i32, 10i32, 64i32, 0i32, RS_GRID, RS_COLOR_BLUE)
+    assert rs_handle_block_interact(mut sm_dec, 0i32, 10i32, 64i32, 0i32) == .Some(RsScreenKind.Grid)
+    let grid_dec: RsLiveState = rrs_t_must_decode(encode_rs_live_save(sm_dec).view_of())
+    assert grid_dec.active_screen == RsActiveScreen.Grid
+    assert rs_handle_block_break(mut grid_dec, 0i32, 10i32, 64i32, 0i32).broken
+    assert grid_dec.active_screen == RsActiveScreen.None
+
+    // Cable-only world preserves rebuilt connect_masks.
+    let cables: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut cables, 0i32, 0i32, 64i32, 0i32, RS_CABLE, RS_COLOR_RED)
+    assert rs_handle_block_place(mut cables, 0i32, 1i32, 64i32, 0i32, RS_CABLE, RS_COLOR_RED)
+    let cables_dec: RsLiveState = rrs_t_must_decode(encode_rs_live_save(cables).view_of())
+    assert rs_cable_mask_at(cables_dec, 0i32, 0i32, 64i32, 0i32) == RS_CABLE_MASK_EAST
+    assert rs_cable_mask_at(cables_dec, 0i32, 1i32, 64i32, 0i32) == RS_CABLE_MASK_WEST
+
+    // Peripheral-only world rebuilds connect_masks.
+    let periphs: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut periphs, 0i32, 0i32, 64i32, 0i32, RS_STORAGE_MONITOR, 0u8)
+    assert rs_handle_block_place(mut periphs, 0i32, 1i32, 64i32, 0i32, RS_STORAGE_MONITOR, 0u8)
+    let periphs_dec: RsLiveState = rrs_t_must_decode(encode_rs_live_save(periphs).view_of())
+    assert rs_cable_mask_at(periphs_dec, 0i32, 0i32, 64i32, 0i32) == RS_CABLE_MASK_EAST
+    assert rs_cable_mask_at(periphs_dec, 0i32, 1i32, 64i32, 0i32) == RS_CABLE_MASK_WEST
+
+    // Legacy RSSV1 blob decodes cleanly and rebuilds WorldPool + connect_masks.
+    let legacy_blob_res: Result<Vec<u8>, save.SaveError> = try rrs_encode_legacy_rssv1(cables, false)
+    let legacy_blob: Vec<u8> = match legacy_blob_res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let legacy_dec: RsLiveState = rrs_t_must_decode(legacy_blob.view_of())
+    assert RsNodePool.live_count(legacy_dec.world.nodes) == 2u32
+    assert rs_cable_mask_at(legacy_dec, 0i32, 0i32, 64i32, 0i32) == RS_CABLE_MASK_EAST
+    assert rs_cable_mask_at(legacy_dec, 0i32, 1i32, 64i32, 0i32) == RS_CABLE_MASK_WEST
+}
+
+test "rs_live_save_mtlv_forward_compat_and_rejection" {
+    // Unknown future tags are skipped cleanly without error.
+    let w: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w, 1u16, 42u64)
+    save.SaveWriter.put_str(mut w, 999u16, "future_field")
+    save.SaveWriter.begin_nested(mut w, 1000u16)
+    save.SaveWriter.put_u32(mut w, 1u16, 123u32)
+    save.SaveWriter.end_nested(mut w)
+    let fwd: Vec<u8> = save.SaveWriter.finish(move w)
+    let fwd_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(fwd.view_of())
+    match fwd_res {
+        .Ok { value } => assert value.world.tick == 42u64,
+        .Err { .. } => assert false,
+    }
+
+    // Wrong schema_ver rejected as UnsupportedVersion.
+    let w_bad: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION + 1u16)
+    let bad_ver: Vec<u8> = save.SaveWriter.finish(move w_bad)
+    let bv_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(bad_ver.view_of())
+    match bv_res {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == save.SaveError.UnsupportedVersion,
+    }
+
+    // Tampered MTLV CRC-32 rejected as BadChecksum.
+    let bad_crc: Vec<u8> = fwd.clone()
+    let last: u64 = bad_crc.len() - 1u64
+    bad_crc[last] = bad_crc[last] ^ 0xFFu8
+    let bc_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(bad_crc.view_of())
+    match bc_res {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == save.SaveError.BadChecksum,
+    }
+
+    // Present local session when active_screen == None rejected as BadHeader.
+    let w_sess: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_sess, 9u16)
+    save.SaveWriter.put_u16(mut w_sess, 1u16, RS_SCREEN_NONE_ID)
+    save.SaveWriter.put_u64(mut w_sess, 5u16, RS_DEFAULT_PLAYER_ID)
+    save.SaveWriter.begin_nested(mut w_sess, 4u16)
+    save.SaveWriter.put_u64(mut w_sess, 1u16, RS_DEFAULT_PLAYER_ID)
+    save.SaveWriter.put_u32(mut w_sess, 2u16, RS_SCREEN_GRID)
+    save.SaveWriter.put_i64(mut w_sess, 3u16, 0i64)
+    save.SaveWriter.put_i64(mut w_sess, 4u16, 1i64)
+    save.SaveWriter.put_i64(mut w_sess, 5u16, 64i64)
+    save.SaveWriter.put_i64(mut w_sess, 6u16, 1i64)
+    save.SaveWriter.put_u64(mut w_sess, 7u16, RS_SCREEN_SCHEMA_BLOCK)
+    save.SaveWriter.end_nested(mut w_sess)
+    save.SaveWriter.end_nested(mut w_sess)
+    let bad_sess: Vec<u8> = save.SaveWriter.finish(move w_sess)
+    let bs_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(bad_sess.view_of())
+    match bs_res {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == save.SaveError.BadHeader,
+    }
 }

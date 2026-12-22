@@ -2551,5 +2551,822 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
     if pos != p.len() {
         fail save.SaveError.BadHeader
     }
+    RsNodePool.sync_spatial(mut world.nodes)
+    world
+}
+
+// ---------------------------------------------------------------------------
+// Tagged `MTLV` v1 Codec Helpers for `RsWorld`
+// ---------------------------------------------------------------------------
+
+priv const RSW_SIDE_PORT_BYTES: u64 = 30u64
+priv const RSW_UPGRADES_BYTES: u64 = 4u64
+priv const RSW_I32_MIN_I64: i64 = -2_147_483_648i64
+priv const RSW_I32_MAX_I64: i64 = 2_147_483_647i64
+
+priv fn rsw_i64_to_i32(v: i64) -> i32 fails { save.SaveError } {
+    if v < RSW_I32_MIN_I64 || v > RSW_I32_MAX_I64 {
+        fail save.SaveError.BadHeader
+    }
+    v.to_i32()
+}
+
+priv fn rsw_pack_filter(f: resource.ResourceFilter) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_filter(mut b, f)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rsw_unpack_filter(raw: [u8]) -> resource.ResourceFilter fails { save.SaveError } {
+    let pos: u64 = 0u64
+    let f: resource.ResourceFilter = read_filter(raw, mut pos)?
+    if pos != raw.len() {
+        fail save.SaveError.BadHeader
+    }
+    f
+}
+
+priv fn rsw_pack_pairs(pairs: [(u64, i64)]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + pairs.len() * 16u64)
+    push_pairs(mut b, pairs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rsw_unpack_pairs(raw: [u8]) -> Vec<(u64, i64)> fails { save.SaveError } {
+    let pos: u64 = 0u64
+    let out: Vec<(u64, i64)> = read_pairs(raw, mut pos)?
+    if pos != raw.len() {
+        fail save.SaveError.BadHeader
+    }
+    out
+}
+
+priv fn rsw_pack_opt_u32_arr8(arr: [Option<u32>; 8]) -> [u8; 40] {
+    let out: [u8; 40] = [0u8; 40]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let off: u64 = i * 5u64
+        if arr[i] is .Some(v) {
+            out[off] = 1u8
+            wire.put_u32_le(mut out, off + 1u64, v)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rsw_unpack_opt_u32_arr8(raw: [u8]) -> [Option<u32>; 8] fails { save.SaveError } {
+    if raw.len() != 40u64 {
+        fail save.SaveError.BadHeader
+    }
+    let out: [Option<u32>; 8] = empty_drive_slots()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let off: u64 = i * 5u64
+        let tag: u8 = raw[off]
+        if tag == 0u8 {
+            out[i] = .None
+        } else if tag == 1u8 {
+            out[i] = .Some(wire.get_u32_le(raw, off + 1u64))
+        } else {
+            fail save.SaveError.BadHeader
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rsw_pack_opt_u32_arr9(arr: [Option<u32>; 9]) -> [u8; 45] {
+    let out: [u8; 45] = [0u8; 45]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let off: u64 = i * 5u64
+        if arr[i] is .Some(v) {
+            out[off] = 1u8
+            wire.put_u32_le(mut out, off + 1u64, v)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rsw_unpack_opt_u32_arr9(raw: [u8]) -> [Option<u32>; 9] fails { save.SaveError } {
+    if raw.len() != 45u64 {
+        fail save.SaveError.BadHeader
+    }
+    let out: [Option<u32>; 9] = empty_crafter_patterns()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let off: u64 = i * 5u64
+        let tag: u8 = raw[off]
+        if tag == 0u8 {
+            out[i] = .None
+        } else if tag == 1u8 {
+            out[i] = .Some(wire.get_u32_le(raw, off + 1u64))
+        } else {
+            fail save.SaveError.BadHeader
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rsw_pack_side_ports(ports: world_pool.SidePortTable, dense: u32) -> [u8; 30] {
+    let out: [u8; 30] = [0u8; 30]
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let off: u64 = f.to_u64() * 5u64
+        out[off + 0u64] = world_pool.PortMode.to_u8(world_pool.SidePortTable.get_mode(ports, dense, f))
+        out[off + 1u64] = world_pool.SidePortTable.get_kind_mask(ports, dense, f)
+        out[off + 2u64] = world_pool.SidePortTable.get_channel(ports, dense, f)
+        out[off + 3u64] = if world_pool.SidePortTable.is_wrench_disabled(ports, dense, f) { 1u8 } else { 0u8 }
+        out[off + 4u64] = world_pool.SidePortTable.get_redstone_mode(ports, dense, f)
+        f += 1u8
+    }
+    out
+}
+
+priv fn rsw_validate_and_apply_side_ports(
+    mut ports: world_pool.SidePortTable,
+    dense: u32,
+    raw: [u8],
+) fails { save.SaveError } {
+    if raw.len() != RSW_SIDE_PORT_BYTES {
+        fail save.SaveError.BadHeader
+    }
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let off: u64 = f.to_u64() * 5u64
+        let pm: u8 = raw[off + 0u64]
+        let km: u8 = raw[off + 1u64]
+        let ch: u8 = raw[off + 2u64]
+        let wd: u8 = raw[off + 3u64]
+        let rm: u8 = raw[off + 4u64]
+        if pm > 5u8 || ch >= RS_COLOR_COUNT || wd > 1u8 || rm > world_pool.REDSTONE_NEVER {
+            fail save.SaveError.BadHeader
+        }
+        let _: bool = world_pool.SidePortTable.set_mode(mut ports, dense, f, km, world_pool.PortMode.from_u8(pm))
+        let _: bool = world_pool.SidePortTable.set_channel(mut ports, dense, f, ch)
+        let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut ports, dense, f, wd == 1u8)
+        let _: bool = world_pool.SidePortTable.set_redstone_mode(mut ports, dense, f, rm)
+        f += 1u8
+    }
+}
+
+/// Writes all `RsWorld` fields (mounted `MRSD1` disks, all 28 `RsNodeKind` rows with
+/// `SidePortTable` state, kind-specific sidecars, active autocraft tasks, overflow/dispatch
+/// bags, and pending reservations) as tagged fields inside the caller's open `save.SaveWriter`.
+///
+/// Derived 6-way `connect_masks` are intentionally omitted and rebuilt on decode.
+pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
+    save.SaveWriter.put_u64(mut w, 1u16, world.tick)
+    save.SaveWriter.put_i64(mut w, 2u16, world.total_energy_drain)
+    save.SaveWriter.put_bool(mut w, 3u16, world.network_active)
+    save.SaveWriter.put_u32(mut w, 4u16, world.next_task_id)
+    let pol: u8 = match world.storage.extract_policy {
+        .LowestPriorityFirst => 0u8,
+        .HighestPriorityFirst => 1u8,
+    }
+    save.SaveWriter.put_u8(mut w, 5u16, pol)
+
+    // Mounted disks (preserving `mount_seq` and exact routing order via MRSD1).
+    let i: u64 = 0u64
+    while i < world.storage.disks.len() {
+        let dbytes: Vec<u8> = storage.encode_disk_mrsd1_with_compress(world.storage.disks[i], false)
+        save.SaveWriter.put_bytes(mut w, 6u16, dbytes.view_of())
+        i += 1u64
+    }
+
+    // All node rows (28 device families + SidePortTable, never serializing derived connect_masks).
+    let nn: u64 = world.nodes.kinds.len()
+    i = 0u64
+    while i < nn {
+        save.SaveWriter.begin_nested(mut w, 7u16)
+        save.SaveWriter.put_i64(mut w, 1u16, world.nodes.dim[i].to_i64())
+        save.SaveWriter.put_i64(mut w, 2u16, world.nodes.x[i].to_i64())
+        save.SaveWriter.put_i64(mut w, 3u16, world.nodes.y[i].to_i64())
+        save.SaveWriter.put_i64(mut w, 4u16, world.nodes.z[i].to_i64())
+        save.SaveWriter.put_u8(mut w, 5u16, node_kind_to_u8(world.nodes.kinds[i]))
+        save.SaveWriter.put_u8(mut w, 6u16, world.nodes.color[i] & 0x0Fu8)
+        save.SaveWriter.put_u8(mut w, 7u16, RsNodePool.node_drop_color(world.nodes, i.to_u32()) & 0x0Fu8)
+        let face: u8 = if i < world.nodes.facings.len() { world.nodes.facings[i] } else { world_pool.FACE_NORTH }
+        save.SaveWriter.put_u8(mut w, 8u16, face)
+        save.SaveWriter.put_u32(mut w, 9u16, RsNodePool.node_block_id(world.nodes, i.to_u32()))
+        let td: u8 = if i < world.nodes.tier_domains.len() { world.nodes.tier_domains[i] } else { 0u8 }
+        save.SaveWriter.put_u8(mut w, 10u16, td)
+        save.SaveWriter.put_bool(mut w, 11u16, world.nodes.alive[i])
+        save.SaveWriter.put_bool(mut w, 12u16, world.nodes.active[i])
+        save.SaveWriter.put_u8(mut w, 13u16, redstone_mode_to_u8(world.nodes.redstone_mode[i]))
+        save.SaveWriter.put_bool(mut w, 14u16, world.nodes.redstone_powered[i])
+        save.SaveWriter.put_u32(mut w, 15u16, world.nodes.payload_idx[i])
+        let ub: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RSW_UPGRADES_BYTES)
+        push_upgrades(mut ub, world.nodes.upgrades[i])
+        let uv: Vec<u8> = std.bytes.Bytes.into_vec(move ub)
+        save.SaveWriter.put_bytes(mut w, 16u16, uv.view_of())
+        if world.nodes.alive[i] {
+            if RsNodePool.dense_of(world.nodes, i.to_u32()) is .Some(dense) {
+                let sp: [u8; 30] = rsw_pack_side_ports(world.nodes.ports, dense)
+                save.SaveWriter.put_bytes(mut w, 17u16, sp)
+            }
+        }
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Controllers.
+    i = 0u64
+    while i < world.nodes.ctrl_node.len() {
+        save.SaveWriter.begin_nested(mut w, 8u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.ctrl_node[i])
+        save.SaveWriter.put_i64(mut w, 2u16, world.nodes.ctrl_energy[i])
+        save.SaveWriter.put_i64(mut w, 3u16, world.nodes.ctrl_capacity[i])
+        save.SaveWriter.put_i64(mut w, 4u16, world.nodes.ctrl_drain_per_tick[i])
+        save.SaveWriter.put_bool(mut w, 5u16, world.nodes.ctrl_active[i])
+        save.SaveWriter.put_u8(mut w, 6u16, world.nodes.ctrl_fill_stage[i])
+        save.SaveWriter.put_bool(mut w, 7u16, world.nodes.ctrl_creative[i])
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // DiskDrives.
+    i = 0u64
+    while i < world.nodes.drive_node.len() {
+        save.SaveWriter.begin_nested(mut w, 9u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.drive_node[i])
+        let sbuf: [u8; 40] = rsw_pack_opt_u32_arr8(world.nodes.drive_slots[i])
+        save.SaveWriter.put_bytes(mut w, 2u16, sbuf)
+        save.SaveWriter.put_u16(mut w, 3u16, world.nodes.drive_led_mask[i])
+        save.SaveWriter.put_u32(mut w, 4u16, world.nodes.drive_led_mask_ext[i])
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Importers.
+    i = 0u64
+    while i < world.nodes.imp_node.len() {
+        save.SaveWriter.begin_nested(mut w, 10u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.imp_node[i])
+        save.SaveWriter.put_u32(mut w, 2u16, world.nodes.imp_ext_inv[i])
+        save.SaveWriter.put_u32(mut w, 3u16, world.nodes.imp_cooldown[i])
+        save.SaveWriter.put_i64(mut w, 4u16, world.nodes.imp_last_moved[i])
+        let fb: Vec<u8> = rsw_pack_filter(world.nodes.imp_filter[i])
+        save.SaveWriter.put_bytes(mut w, 5u16, fb.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Exporters.
+    i = 0u64
+    while i < world.nodes.exp_node.len() {
+        save.SaveWriter.begin_nested(mut w, 11u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.exp_node[i])
+        save.SaveWriter.put_u32(mut w, 2u16, world.nodes.exp_ext_inv[i])
+        save.SaveWriter.put_i64(mut w, 3u16, world.nodes.exp_regulator_target[i])
+        save.SaveWriter.put_u32(mut w, 4u16, world.nodes.exp_cooldown[i])
+        save.SaveWriter.put_i64(mut w, 5u16, world.nodes.exp_last_moved[i])
+        let fb: Vec<u8> = rsw_pack_filter(world.nodes.exp_filter[i])
+        save.SaveWriter.put_bytes(mut w, 6u16, fb.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Interfaces.
+    i = 0u64
+    while i < world.nodes.iface_node.len() {
+        save.SaveWriter.begin_nested(mut w, 12u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.iface_node[i])
+        let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(9u64 * 17u64)
+        let cfg: [Option<resource.ResourceStack>; 9] = world.nodes.iface_export_cfg[i]
+        let s: u64 = 0u64
+        while s < RS_INTERFACE_SLOTS {
+            match cfg[s] {
+                .Some(st) => {
+                    cb.push_byte(1u8)
+                    push_u64_le(mut cb, st.key.bits)
+                    push_i64_le(mut cb, st.amount)
+                },
+                .None => cb.push_byte(0u8),
+            }
+            s += 1u64
+        }
+        let cv: Vec<u8> = std.bytes.Bytes.into_vec(move cb)
+        save.SaveWriter.put_bytes(mut w, 2u16, cv.view_of())
+        let ib: Vec<u8> = resource.Inventory.serialize_bin(world.nodes.iface_buffer[i])
+        save.SaveWriter.put_bytes(mut w, 3u16, ib.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // ExternalStorages.
+    i = 0u64
+    while i < world.nodes.ext_node.len() {
+        save.SaveWriter.begin_nested(mut w, 13u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.ext_node[i])
+        save.SaveWriter.put_u32(mut w, 2u16, world.nodes.ext_source_id[i])
+        save.SaveWriter.put_u32(mut w, 3u16, world.nodes.ext_inv_idx[i])
+        save.SaveWriter.put_i64(mut w, 4u16, world.nodes.ext_priorities[i].to_i64())
+        save.SaveWriter.put_u8(mut w, 5u16, world.nodes.ext_access_mode[i])
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Crafters.
+    i = 0u64
+    while i < world.nodes.crafter_node.len() {
+        save.SaveWriter.begin_nested(mut w, 14u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.nodes.crafter_node[i])
+        let pbuf: [u8; 45] = rsw_pack_opt_u32_arr9(world.nodes.crafter_patterns[i])
+        save.SaveWriter.put_bytes(mut w, 2u16, pbuf)
+        save.SaveWriter.put_u8(mut w, 3u16, crafter_mode_to_u8(world.nodes.crafter_mode[i]))
+        save.SaveWriter.put_bool(mut w, 4u16, world.nodes.crafter_busy[i])
+        if world.nodes.crafter_locked_task[i] is .Some(tid) {
+            save.SaveWriter.put_u32(mut w, 5u16, tid)
+        }
+        save.SaveWriter.put_bool(mut w, 6u16, world.nodes.crafter_pulse_pending[i])
+        if world.nodes.crafter_target_inv[i] is .Some(tinv) {
+            save.SaveWriter.put_u32(mut w, 7u16, tinv)
+        }
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Active autocraft tasks.
+    i = 0u64
+    while i < world.active_tasks.len() {
+        save.SaveWriter.begin_nested(mut w, 15u16)
+        save.SaveWriter.put_u32(mut w, 1u16, world.task_ids[i])
+        save.SaveWriter.put_u8(mut w, 2u16, task_state_to_u8(world.active_tasks[i].state))
+        save.SaveWriter.put_u64(mut w, 3u16, world.active_tasks[i].target_key)
+        save.SaveWriter.put_i64(mut w, 4u16, world.active_tasks[i].target_count)
+        let sn: u64 = world.active_tasks[i].steps.len()
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + sn * 32u64)
+        push_u32_le(mut sb, sn.to_u32())
+        let si: u64 = 0u64
+        while si < sn {
+            let stp: craft.CraftStep = world.active_tasks[i].steps[si]
+            push_u32_le(mut sb, stp.recipe_idx)
+            push_u32_le(mut sb, stp.recipe_id)
+            push_u64_le(mut sb, stp.output_key)
+            push_i64_le(mut sb, stp.count)
+            push_bool(mut sb, stp.is_processing)
+            push_u32_le(mut sb, stp.in_off)
+            push_u16_le(mut sb, stp.in_len)
+            sb.push_byte(world.active_tasks[i].step_state[si])
+            si += 1u64
+        }
+        let sv: Vec<u8> = std.bytes.Bytes.into_vec(move sb)
+        save.SaveWriter.put_bytes(mut w, 5u16, sv.view_of())
+        let sinp: Vec<u8> = rsw_pack_pairs(world.active_tasks[i].step_inputs.view_of())
+        save.SaveWriter.put_bytes(mut w, 6u16, sinp.view_of())
+        let sbuf: Vec<u8> = rsw_pack_pairs(world.active_tasks[i].buffer.view_of())
+        save.SaveWriter.put_bytes(mut w, 7u16, sbuf.view_of())
+        let spend: Vec<u8> = rsw_pack_pairs(world.active_tasks[i].pending_outputs.view_of())
+        save.SaveWriter.put_bytes(mut w, 8u16, spend.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+
+    // Dispatched items and overflow bag.
+    let dv: Vec<u8> = rsw_pack_pairs(world.dispatched_items.view_of())
+    save.SaveWriter.put_bytes(mut w, 16u16, dv.view_of())
+    let ov: Vec<u8> = rsw_pack_pairs(world.overflow_items.view_of())
+    save.SaveWriter.put_bytes(mut w, 17u16, ov.view_of())
+
+    // Pending reservations.
+    i = 0u64
+    while i < world.pending_reservations.len() {
+        save.SaveWriter.begin_nested(mut w, 18u16)
+        save.SaveWriter.put_u64(mut w, 1u16, world.pending_reservations[i].target_key)
+        save.SaveWriter.put_i64(mut w, 2u16, world.pending_reservations[i].target_count)
+        save.SaveWriter.put_u32(mut w, 3u16, world.pending_reservations[i].step_count)
+        save.SaveWriter.put_i64(mut w, 4u16, world.pending_reservations[i].total_energy)
+        save.SaveWriter.put_u64(mut w, 5u16, world.pending_reservations[i].last_output_key)
+        let rv: Vec<u8> = rsw_pack_pairs(world.pending_reservations[i].reserved.view_of())
+        save.SaveWriter.put_bytes(mut w, 6u16, rv.view_of())
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+}
+
+priv fn rsw_decode_node_mtlv(nr_in: save.SaveReader, mut pool: RsNodePool) fails { save.SaveError } {
+    let nr: save.SaveReader = nr_in
+    let dim: i32 = 0i32
+    let x: i32 = 0i32
+    let y: i32 = 0i32
+    let z: i32 = 0i32
+    let kind_raw: u8 = 0u8
+    let has_kind: bool = false
+    let color: u8 = RS_COLOR_DEFAULT_CABLE
+    let drop_col: u8 = 0u8
+    let has_drop: bool = false
+    let facing: u8 = world_pool.FACE_NORTH
+    let base_id: u32 = 0u32
+    let has_base: bool = false
+    let tier_domain: u8 = 0u8
+    let alive: bool = true
+    let active: bool = false
+    let rmode_raw: u8 = 0u8
+    let rpow: bool = false
+    let pidx: u32 = RS_NO_PAYLOAD
+    let up: UpgradeSet = UpgradeSet.empty()
+    let has_sp: bool = false
+    let sp_buf: [u8; 30] = [0u8; 30]
+
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut nr) else { break }
+        if f.tag == 1u16 {
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { fail save.SaveError.BadHeader }
+            dim = rsw_i64_to_i32(v)?
+        } else if f.tag == 2u16 {
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { fail save.SaveError.BadHeader }
+            x = rsw_i64_to_i32(v)?
+        } else if f.tag == 3u16 {
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { fail save.SaveError.BadHeader }
+            y = rsw_i64_to_i32(v)?
+        } else if f.tag == 4u16 {
+            let .Some(v) = save.SaveReader.read_i64(nr, f) else { fail save.SaveError.BadHeader }
+            z = rsw_i64_to_i32(v)?
+        } else if f.tag == 5u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            kind_raw = v
+            has_kind = true
+        } else if f.tag == 6u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            if v >= RS_COLOR_COUNT { fail save.SaveError.BadHeader }
+            color = v
+        } else if f.tag == 7u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            if v >= RS_COLOR_COUNT { fail save.SaveError.BadHeader }
+            drop_col = v
+            has_drop = true
+        } else if f.tag == 8u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            if v >= world_pool.FACE_COUNT { fail save.SaveError.BadHeader }
+            facing = v
+        } else if f.tag == 9u16 {
+            let .Some(v) = save.SaveReader.read_u32(nr, f) else { fail save.SaveError.BadHeader }
+            base_id = v
+            has_base = true
+        } else if f.tag == 10u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            tier_domain = v
+        } else if f.tag == 11u16 {
+            let .Some(v) = save.SaveReader.read_bool(nr, f) else { fail save.SaveError.BadHeader }
+            alive = v
+        } else if f.tag == 12u16 {
+            let .Some(v) = save.SaveReader.read_bool(nr, f) else { fail save.SaveError.BadHeader }
+            active = v
+        } else if f.tag == 13u16 {
+            let .Some(v) = save.SaveReader.read_u8(nr, f) else { fail save.SaveError.BadHeader }
+            rmode_raw = v
+        } else if f.tag == 14u16 {
+            let .Some(v) = save.SaveReader.read_bool(nr, f) else { fail save.SaveError.BadHeader }
+            rpow = v
+        } else if f.tag == 15u16 {
+            let .Some(v) = save.SaveReader.read_u32(nr, f) else { fail save.SaveError.BadHeader }
+            pidx = v
+        } else if f.tag == 16u16 {
+            let .Some(ub) = save.SaveReader.read_bytes(nr, f) else { fail save.SaveError.BadHeader }
+            if ub.len() != RSW_UPGRADES_BYTES { fail save.SaveError.BadHeader }
+            let upos: u64 = 0u64
+            up = read_upgrades(ub, mut upos)?
+        } else if f.tag == 17u16 {
+            let .Some(sb) = save.SaveReader.read_bytes(nr, f) else { fail save.SaveError.BadHeader }
+            if sb.len() != RSW_SIDE_PORT_BYTES { fail save.SaveError.BadHeader }
+            let k: u64 = 0u64
+            while k < RSW_SIDE_PORT_BYTES {
+                sp_buf[k] = sb[k]
+                k += 1u64
+            }
+            has_sp = true
+        } else {
+            save.SaveReader.skip_field(mut nr, f)
+        }
+    }
+    if !has_kind {
+        fail save.SaveError.BadHeader
+    }
+    let .Some(kind) = node_kind_from_u8(kind_raw) else {
+        fail save.SaveError.BadHeader
+    }
+    let .Some(rmode) = redstone_mode_from_u8(rmode_raw) else {
+        fail save.SaveError.BadHeader
+    }
+    let resolved_base: u32 = if has_base { base_id } else { node_kind_block_id(kind) }
+    if node_kind_from_block_id(resolved_base) != .Some(kind) {
+        fail save.SaveError.BadHeader
+    }
+    let resolved_drop: u8 = if has_drop {
+        if node_base_is_uncolored(resolved_base) && drop_col != 0u8 {
+            fail save.SaveError.BadHeader
+        }
+        drop_col
+    } else if node_base_is_uncolored(resolved_base) {
+        0u8
+    } else {
+        color
+    }
+    let nid: u32 = pool.kinds.len().to_u32()
+    pool.kinds.push(kind)
+    pool.alive.push(alive)
+    pool.dim.push(dim)
+    pool.x.push(x)
+    pool.y.push(y)
+    pool.z.push(z)
+    pool.color.push(color)
+    pool.redstone_mode.push(rmode)
+    pool.redstone_powered.push(rpow)
+    pool.upgrades.push(up)
+    pool.active.push(active)
+    pool.payload_idx.push(pidx)
+    pool.base_ids.push(resolved_base)
+    pool.drop_colors.push(resolved_drop)
+    pool.facings.push(facing)
+    pool.tier_domains.push(tier_domain)
+    if alive {
+        let h: world_pool.WorldHandle = RsNodePool.insert_spatial_node(mut pool, nid, kind, dim, x, y, z, color)
+        if !world_pool.WorldHandle.is_valid(h) {
+            fail save.SaveError.DuplicateKey
+        }
+        pool.handles.push(h)
+        if has_sp {
+            if world_pool.WorldPool.dense_of(pool.spatial, h) is .Some(dense) {
+                rsw_validate_and_apply_side_ports(mut pool.ports, dense, sp_buf)?
+            }
+        }
+    } else {
+        pool.handles.push(world_pool.WORLD_HANDLE_INVALID)
+    }
+}
+
+/// Decodes an `RsWorld` nested `MTLV` container written by `encode_rs_world_mtlv`,
+/// populating `world.nodes.spatial` and `world.nodes.ports` and deterministically rebuilding
+/// all 6-way dye-isolated `connect_masks`. Unknown tags are skipped for forward compatibility.
+pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fails { save.SaveError } {
+    let r: save.SaveReader = r_in
+    let world: RsWorld = RsWorld.new()
+    let has_disks: bool = false
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == 1u16 {
+            let .Some(v) = save.SaveReader.read_u64(r, f) else { fail save.SaveError.BadHeader }
+            world.tick = v
+        } else if f.tag == 2u16 {
+            let .Some(v) = save.SaveReader.read_i64(r, f) else { fail save.SaveError.BadHeader }
+            world.total_energy_drain = v
+        } else if f.tag == 3u16 {
+            let .Some(v) = save.SaveReader.read_bool(r, f) else { fail save.SaveError.BadHeader }
+            world.network_active = v
+        } else if f.tag == 4u16 {
+            let .Some(v) = save.SaveReader.read_u32(r, f) else { fail save.SaveError.BadHeader }
+            world.next_task_id = v
+        } else if f.tag == 5u16 {
+            let .Some(pol) = save.SaveReader.read_u8(r, f) else { fail save.SaveError.BadHeader }
+            if pol == 0u8 {
+                storage.StorageNetwork.set_extract_policy(mut world.storage, storage.ExtractPolicy.LowestPriorityFirst)
+            } else if pol == 1u8 {
+                storage.StorageNetwork.set_extract_policy(mut world.storage, storage.ExtractPolicy.HighestPriorityFirst)
+            } else {
+                fail save.SaveError.BadHeader
+            }
+        } else if f.tag == 6u16 {
+            let .Some(db) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(db, max_bytes)?
+            world.storage.disks.push(move disk)
+            has_disks = true
+        } else if f.tag == 7u16 {
+            let .Some(nr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            rsw_decode_node_mtlv(nr, mut world.nodes)?
+        } else if f.tag == 8u16 {
+            let .Some(cr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let cn: u32 = save.SaveReader.get_optional_u32(cr, 1u16) ?? 0u32
+            let ce: i64 = save.SaveReader.get_optional_i64(cr, 2u16) ?? 0i64
+            let cc: i64 = save.SaveReader.get_optional_i64(cr, 3u16) ?? 0i64
+            let cd: i64 = save.SaveReader.get_optional_i64(cr, 4u16) ?? 0i64
+            let ca: bool = save.SaveReader.get_optional_bool(cr, 5u16) ?? false
+            let cs: u8 = save.SaveReader.get_optional_u8(cr, 6u16) ?? 0u8
+            let ccr: bool = save.SaveReader.get_optional_bool(cr, 7u16) ?? false
+            if cs > RS_CONTROLLER_MAX_STAGE { fail save.SaveError.BadHeader }
+            world.nodes.ctrl_node.push(cn)
+            world.nodes.ctrl_energy.push(ce)
+            world.nodes.ctrl_capacity.push(cc)
+            world.nodes.ctrl_drain_per_tick.push(cd)
+            world.nodes.ctrl_active.push(ca)
+            world.nodes.ctrl_fill_stage.push(cs)
+            world.nodes.ctrl_creative.push(ccr)
+        } else if f.tag == 9u16 {
+            let .Some(dr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let dn: u32 = save.SaveReader.get_optional_u32(dr, 1u16) ?? 0u32
+            let .Some(sb) = save.SaveReader.get_optional_bytes(dr, 2u16) else { fail save.SaveError.BadHeader }
+            let slots: [Option<u32>; 8] = rsw_unpack_opt_u32_arr8(sb)?
+            let lm: u16 = save.SaveReader.get_optional_u16(dr, 3u16) ?? 0u16
+            let lme: u32 = save.SaveReader.get_optional_u32(dr, 4u16) ?? 0u32
+            world.nodes.drive_node.push(dn)
+            world.nodes.drive_slots.push(slots)
+            world.nodes.drive_led_mask.push(lm)
+            world.nodes.drive_led_mask_ext.push(lme)
+        } else if f.tag == 10u16 {
+            let .Some(ir) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let inid: u32 = save.SaveReader.get_optional_u32(ir, 1u16) ?? 0u32
+            let iext: u32 = save.SaveReader.get_optional_u32(ir, 2u16) ?? 0u32
+            let icd: u32 = save.SaveReader.get_optional_u32(ir, 3u16) ?? 0u32
+            let ilm: i64 = save.SaveReader.get_optional_i64(ir, 4u16) ?? 0i64
+            let .Some(fb) = save.SaveReader.get_optional_bytes(ir, 5u16) else { fail save.SaveError.BadHeader }
+            world.nodes.imp_node.push(inid)
+            world.nodes.imp_ext_inv.push(iext)
+            world.nodes.imp_cooldown.push(icd)
+            world.nodes.imp_last_moved.push(ilm)
+            world.nodes.imp_filter.push(rsw_unpack_filter(fb)?)
+        } else if f.tag == 11u16 {
+            let .Some(er) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let enid: u32 = save.SaveReader.get_optional_u32(er, 1u16) ?? 0u32
+            let eext: u32 = save.SaveReader.get_optional_u32(er, 2u16) ?? 0u32
+            let ereg: i64 = save.SaveReader.get_optional_i64(er, 3u16) ?? 0i64
+            let ecd: u32 = save.SaveReader.get_optional_u32(er, 4u16) ?? 0u32
+            let elm: i64 = save.SaveReader.get_optional_i64(er, 5u16) ?? 0i64
+            let .Some(fb) = save.SaveReader.get_optional_bytes(er, 6u16) else { fail save.SaveError.BadHeader }
+            world.nodes.exp_node.push(enid)
+            world.nodes.exp_ext_inv.push(eext)
+            world.nodes.exp_regulator_target.push(ereg)
+            world.nodes.exp_cooldown.push(ecd)
+            world.nodes.exp_last_moved.push(elm)
+            world.nodes.exp_filter.push(rsw_unpack_filter(fb)?)
+        } else if f.tag == 12u16 {
+            let .Some(fr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let fnid: u32 = save.SaveReader.get_optional_u32(fr, 1u16) ?? 0u32
+            let .Some(cb) = save.SaveReader.get_optional_bytes(fr, 2u16) else { fail save.SaveError.BadHeader }
+            let .Some(ib) = save.SaveReader.get_optional_bytes(fr, 3u16) else { fail save.SaveError.BadHeader }
+            let cfg: [Option<resource.ResourceStack>; 9] = empty_interface_cfg()
+            let cpos: u64 = 0u64
+            let s: u64 = 0u64
+            while s < RS_INTERFACE_SLOTS {
+                if read_bool(cb, mut cpos)? {
+                    let kb: u64 = read_u64_le(cb, mut cpos)?
+                    let amt: i64 = read_i64_le(cb, mut cpos)?
+                    cfg[s] = .Some(resource.stack_new(resource.key_from_bits(kb), amt))
+                }
+                s += 1u64
+            }
+            if cpos != cb.len() { fail save.SaveError.BadHeader }
+            let .Some(inv) = resource.Inventory.deserialize_bin(ib) else { fail save.SaveError.BadHeader }
+            world.nodes.iface_node.push(fnid)
+            world.nodes.iface_export_cfg.push(cfg)
+            world.nodes.iface_buffer.push(move inv)
+        } else if f.tag == 13u16 {
+            let .Some(xr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let xnid: u32 = save.SaveReader.get_optional_u32(xr, 1u16) ?? 0u32
+            let xsrc: u32 = save.SaveReader.get_optional_u32(xr, 2u16) ?? 0u32
+            let xinv: u32 = save.SaveReader.get_optional_u32(xr, 3u16) ?? 0u32
+            let xpri: i32 = rsw_i64_to_i32(save.SaveReader.get_optional_i64(xr, 4u16) ?? 0i64)?
+            let xam: u8 = save.SaveReader.get_optional_u8(xr, 5u16) ?? storage.ACCESS_BOTH
+            if !storage.access_mode_is_valid(xam) { fail save.SaveError.BadHeader }
+            world.nodes.ext_node.push(xnid)
+            world.nodes.ext_source_id.push(xsrc)
+            world.nodes.ext_inv_idx.push(xinv)
+            world.nodes.ext_priorities.push(xpri)
+            world.nodes.ext_access_mode.push(xam)
+            world.nodes.ext_last_rev.push(0u64)
+            world.nodes.ext_sync_gen.push(0u32)
+            world.nodes.ext_synced.push(false)
+        } else if f.tag == 14u16 {
+            let .Some(kr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let knid: u32 = save.SaveReader.get_optional_u32(kr, 1u16) ?? 0u32
+            let .Some(pb) = save.SaveReader.get_optional_bytes(kr, 2u16) else { fail save.SaveError.BadHeader }
+            let pats: [Option<u32>; 9] = rsw_unpack_opt_u32_arr9(pb)?
+            let .Some(km) = crafter_mode_from_u8(save.SaveReader.get_optional_u8(kr, 3u16) ?? 0u8) else {
+                fail save.SaveError.BadHeader
+            }
+            let kbusy: bool = save.SaveReader.get_optional_bool(kr, 4u16) ?? false
+            let klock: Option<u32> = save.SaveReader.get_optional_u32(kr, 5u16)
+            let kpulse: bool = save.SaveReader.get_optional_bool(kr, 6u16) ?? false
+            let ktinv: Option<u32> = save.SaveReader.get_optional_u32(kr, 7u16)
+            world.nodes.crafter_node.push(knid)
+            world.nodes.crafter_patterns.push(pats)
+            world.nodes.crafter_mode.push(km)
+            world.nodes.crafter_busy.push(kbusy)
+            world.nodes.crafter_locked_task.push(klock)
+            world.nodes.crafter_pulse_pending.push(kpulse)
+            world.nodes.crafter_target_inv.push(ktinv)
+        } else if f.tag == 15u16 {
+            let .Some(tr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let tid: u32 = save.SaveReader.get_optional_u32(tr, 1u16) ?? 0u32
+            let .Some(tst) = task_state_from_u8(save.SaveReader.get_optional_u8(tr, 2u16) ?? 0u8) else {
+                fail save.SaveError.BadHeader
+            }
+            let tkey: u64 = save.SaveReader.get_optional_u64(tr, 3u16) ?? 0u64
+            let tcnt: i64 = save.SaveReader.get_optional_i64(tr, 4u16) ?? 0i64
+            let .Some(sb) = save.SaveReader.get_optional_bytes(tr, 5u16) else { fail save.SaveError.BadHeader }
+            let .Some(sinb) = save.SaveReader.get_optional_bytes(tr, 6u16) else { fail save.SaveError.BadHeader }
+            let .Some(sbufb) = save.SaveReader.get_optional_bytes(tr, 7u16) else { fail save.SaveError.BadHeader }
+            let .Some(spendb) = save.SaveReader.get_optional_bytes(tr, 8u16) else { fail save.SaveError.BadHeader }
+            let spos: u64 = 0u64
+            let sn: u64 = read_u32_le(sb, mut spos)?.to_u64()
+            need_bytes(sb, spos, sn * 32u64)?
+            let steps: Vec<craft.CraftStep> = Vec.with_capacity<craft.CraftStep>(sn)
+            let sstate: Vec<u8> = Vec.with_capacity<u8>(sn)
+            let si: u64 = 0u64
+            while si < sn {
+                let ridx: u32 = read_u32_le(sb, mut spos)?
+                let rid: u32 = read_u32_le(sb, mut spos)?
+                let okey: u64 = read_u64_le(sb, mut spos)?
+                let cnt: i64 = read_i64_le(sb, mut spos)?
+                let is_proc: bool = read_bool(sb, mut spos)?
+                let ioff: u32 = read_u32_le(sb, mut spos)?
+                let ilen: u16 = read_u16_le(sb, mut spos)?
+                let st_b: u8 = read_u8(sb, mut spos)?
+                if st_b > STEP_HOLD { fail save.SaveError.BadHeader }
+                steps.push(craft.CraftStep {
+                    recipe_idx: ridx
+                    recipe_id: rid
+                    output_key: okey
+                    count: cnt
+                    is_processing: is_proc
+                    in_off: ioff
+                    in_len: ilen
+                })
+                sstate.push(st_b)
+                si += 1u64
+            }
+            if spos != sb.len() { fail save.SaveError.BadHeader }
+            let sinputs: Vec<(u64, i64)> = rsw_unpack_pairs(sinb)?
+            let vsi: u64 = 0u64
+            while vsi < steps.len() {
+                let stp: craft.CraftStep = steps[vsi]
+                if stp.in_off.to_u64() + stp.in_len.to_u64() > sinputs.len() {
+                    fail save.SaveError.BadHeader
+                }
+                vsi += 1u64
+            }
+            let buf: Vec<(u64, i64)> = rsw_unpack_pairs(sbufb)?
+            let pend: Vec<(u64, i64)> = rsw_unpack_pairs(spendb)?
+            world.task_ids.push(tid)
+            world.active_tasks.push(craft.CraftTask {
+                state: tst
+                target_key: tkey
+                target_count: tcnt
+                steps: move steps
+                step_inputs: move sinputs
+                step_state: move sstate
+                buffer: move buf
+                pending_outputs: move pend
+            })
+        } else if f.tag == 16u16 {
+            let .Some(dv) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            world.dispatched_items = rsw_unpack_pairs(dv)?
+        } else if f.tag == 17u16 {
+            let .Some(ov) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            world.overflow_items = rsw_unpack_pairs(ov)?
+        } else if f.tag == 18u16 {
+            let .Some(pr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
+            let tkey: u64 = save.SaveReader.get_optional_u64(pr, 1u16) ?? 0u64
+            let tcnt: i64 = save.SaveReader.get_optional_i64(pr, 2u16) ?? 0i64
+            let sc: u32 = save.SaveReader.get_optional_u32(pr, 3u16) ?? 0u32
+            let teng: i64 = save.SaveReader.get_optional_i64(pr, 4u16) ?? 0i64
+            let lout: u64 = save.SaveReader.get_optional_u64(pr, 5u16) ?? 0u64
+            let .Some(rv) = save.SaveReader.get_optional_bytes(pr, 6u16) else { fail save.SaveError.BadHeader }
+            let res: Vec<(u64, i64)> = rsw_unpack_pairs(rv)?
+            let stacks: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(res.len())
+            let ri: u64 = 0u64
+            while ri < res.len() {
+                stacks.push(resource.stack_new(resource.key_from_bits(res[ri].0), res[ri].1))
+                ri += 1u64
+            }
+            if stacks.len() > 0u64 {
+                let _: bool = resource.StorageLedger.reserve_all(mut world.storage.view, stacks.view_of())
+                keep_view_deltas_bounded(mut world.storage)
+            }
+            world.pending_reservations.push(PendingReservation {
+                target_key: tkey
+                target_count: tcnt
+                step_count: sc
+                total_energy: teng
+                last_output_key: lout
+                reserved: move res
+            })
+        } else {
+            save.SaveReader.skip_field(mut r, f)
+        }
+    }
+    if has_disks {
+        storage.StorageNetwork.rebuild_mount_order(mut world.storage)
+        storage.StorageNetwork.reconcile_view(mut world.storage)
+    }
+    let ei: u64 = 0u64
+    while ei < world.nodes.ext_node.len() {
+        let assigned: u32 = storage.StorageNetwork.mount_external(
+            mut world.storage,
+            world.nodes.ext_source_id[ei],
+            world.nodes.ext_priorities[ei],
+            world.nodes.ext_access_mode[ei],
+        )
+        ensure_monotonic_mount_seq(
+            mut world.storage,
+            true,
+            world.storage.ext_sources.len() - 1u64,
+            assigned,
+        )
+        ei += 1u64
+    }
+    RsNodePool.rebuild_all_connect_masks(mut world.nodes)
     world
 }

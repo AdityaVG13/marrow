@@ -87,10 +87,18 @@ pub const RS_DEFAULT_DISK_MANIP_RATE: i64 = 64i64
 /// Maximum queued records retained in `pending_deltas` and emitted plan logs before dropping.
 pub const RS_MAX_PENDING_DELTAS: u64 = 4096u64
 
-priv const RLH_LOCAL_PLAYER_ID: u32 = 1u32
+/// Default local player entity identifier used by single-player `RsLiveState` screen helpers.
+pub const RS_DEFAULT_PLAYER_ID: u64 = 1u64
+
+/// `net.ScreenSession.schema_hash` tag marking a block-anchored screen subject to reach checks.
+pub const RS_SCREEN_SCHEMA_BLOCK: u64 = 0x5253_5343_524E_0001u64
+
+/// `net.ScreenSession.schema_hash` tag marking a wireless/handheld screen.
+pub const RS_SCREEN_SCHEMA_WIRELESS: u64 = 0x5253_5343_524E_0002u64
+
 priv const RLH_DEFAULT_OWNER_HI: u64 = 0u64
 priv const RLH_DEFAULT_OWNER_LO: u64 = 1u64
-priv const RLH_NODE_KIND_COUNT: u64 = 14u64
+priv const RLH_NODE_KIND_COUNT: u64 = RS_NODE_KIND_COUNT
 priv const RLH_MAX_DELTA_PAGES: u32 = 64u32
 priv const RLH_MAX_TREE_NODES: u64 = 64u64
 priv const RLH_MONITOR_PANEL_W: u16 = 320u16
@@ -118,33 +126,25 @@ pub const RS_DEMO_ITEM_LOG: u32 = 10u32
 pub const RS_DEMO_ITEM_PLANK: u32 = 11u32
 
 /// Active Refined Storage screen currently displayed by `render_rs_active_screen`.
-///
-/// The seven base variants stay fixed so existing exhaustive `match` callers
-/// (such as `stress_tests.blood`) compile without edits. Use `RsScreenKind` and
-/// `open_screen_kind`, `open_disk_interface`, `open_storage_monitor`, or
-/// `rs_active_screen_kind` to address `DiskInterface` and `StorageMonitor`.
 @derive(Copy, Eq)
 pub enum RsActiveScreen {
     /// No screen is open (renders zero UI instances).
     None,
     /// Storage, Crafting, or Pattern Grid screen.
     Grid,
-    /// 8-slot Disk Drive screen (or `DiskInterface` when opened via `open_disk_interface`).
+    /// 8-slot Disk Drive screen (`176 x 223`).
     Drive,
-    /// Importer, Exporter, or Interface screen.
+    /// Importer, Exporter, or Interface screen (`210 x 137` or `210 x 182`).
     Io,
-    /// Autocrafting Monitor screen (or `StorageMonitor` when opened via `open_storage_monitor`).
+    /// Autocrafting Monitor screen (`320 x 220`).
     Monitor,
-    /// Controller energy telemetry screen.
+    /// Controller energy telemetry screen (`176 x 189`).
     Controller,
-    /// Security Manager card and permissions screen.
+    /// Security Manager card and permissions screen (`197 x 154`).
     Security,
-}
-
-@derive(Copy, Eq)
-priv enum RlhExtScreen {
-    None,
+    /// Disk Interface (3 input + 3 output disk slots) screen (`211 x 211`).
     DiskInterface,
+    /// Storage Monitor filter and match-mode screen (`211 x 137`).
     StorageMonitor,
 }
 
@@ -171,32 +171,6 @@ pub enum RsScreenKind {
     StorageMonitor,
 }
 
-/// World-placed Refined Storage block backed outside `RsNodePool` (such as
-/// `SecurityManager`, `DiskInterface`, `StorageMonitor`, or `MachineCasing`).
-@derive(Copy, Eq)
-pub struct RsPlacedPeripheral {
-    /// Dimension identifier.
-    pub dim: i32
-    /// Block X coordinate.
-    pub x: i32
-    /// Block Y coordinate.
-    pub y: i32
-    /// Block Z coordinate.
-    pub z: i32
-    /// Canonical `RS_*` base block family ID.
-    pub base_id: u32
-    /// Dye color (`0..16`) used for `rs_colors_connect` cable connectivity.
-    pub color: u8
-    /// Canonical dye color for the dropped block item (`0` for uncolored blocks).
-    pub drop_color: u8
-    /// Backing index inside `Phase2State`, or `RS_NO_PAYLOAD.to_u64()` when none.
-    pub phase2_idx: u64
-    /// `true` while the block remains placed (`false` once broken/tombstoned).
-    pub alive: bool
-    /// Cached 6-bit `RS_CABLE_MASK_*` face-connectivity bitmask.
-    pub connect_mask: u8
-}
-
 /// Drops and metadata returned when breaking a block via `rs_handle_block_break`.
 pub struct RsBlockBreakResult {
     /// `true` when an alive Refined Storage block was found and removed.
@@ -205,8 +179,10 @@ pub struct RsBlockBreakResult {
     pub block_base_id: u32
     /// Canonical dye color for the dropped block item (`0` for uncolored blocks).
     pub block_color: u8
-    /// Packed block item key `rs_block_key(block_base_id, block_color)` (`0` if not broken).
+    /// Canonical folded 28-bit block item ID `rs_canonical_block_id28` (`0` if not broken).
     pub block_key: u32
+    /// Full 64-bit canonical block item key (`content.CanonicalKey.empty()` if not broken).
+    pub block_canonical_key: content.CanonicalKey
     /// Stored FE energy preserved from a broken non-creative Controller (`0` otherwise).
     pub stored_energy: i64
     /// Dropped item stacks (block item itself, upgrades, buffered items, and security cards).
@@ -360,12 +336,20 @@ pub struct RsLiveState {
     pub disk_interface_redstone: Vec<u8>
     /// Per-monitor redstone mode (`0..=2`) indexed parallel to `phase2.monitors`.
     pub storage_monitor_redstone: Vec<u8>
-    /// Placed Refined Storage blocks stored outside `RsNodePool` (tombstoned on break).
-    pub placed_peripherals: Vec<RsPlacedPeripheral>
-    /// Cached 6-bit `RS_CABLE_MASK_*` connectivity masks indexed parallel to `world.nodes.alive`.
-    pub cable_masks: Vec<u8>
-    priv rlh_ext_screen: RlhExtScreen
-    priv rlh_open_block_pos: Option<(i32, i32, i32, i32)>
+    /// Authoritative multiplayer open-screen session table enforcing real block reach.
+    pub sessions: net.ScreenSessionTable
+    /// Sorted ascending player entity IDs currently open in `sessions` for deterministic saves.
+    pub session_players: Vec<u64>
+    /// Player entity ID used by the single-player local screen helpers.
+    pub local_session_player_id: u64
+    /// Current dimension of the local player for block reach validation.
+    pub local_player_dim: i32
+    /// Current X coordinate of the local player for block reach validation.
+    pub local_player_x: f64
+    /// Current Y coordinate of the local player for block reach validation.
+    pub local_player_y: f64
+    /// Current Z coordinate of the local player for block reach validation.
+    pub local_player_z: f64
     priv rlh_delta_scratch: Vec<(u64, i64)>
     priv rlh_ext_snap: Vec<(u32, u64, i64)>
 }
@@ -380,6 +364,8 @@ pub fn rs_screen_id(screen: RsActiveScreen) -> u16 {
         .Monitor => RS_SCREEN_AUTOCRAFTING_MONITOR.to_u16(),
         .Controller => RS_SCREEN_CONTROLLER_ID,
         .Security => RS_SCREEN_SECURITY_ID,
+        .DiskInterface => RS_SCREEN_DISK_INTERFACE_ID,
+        .StorageMonitor => RS_SCREEN_STORAGE_MONITOR_ID,
     }
 }
 
@@ -406,32 +392,22 @@ pub fn rs_screen_from_id(id: u16) -> Option<RsActiveScreen> {
     if id == RS_SCREEN_SECURITY_ID {
         return .Some(RsActiveScreen.Security)
     }
+    if id == RS_SCREEN_DISK_INTERFACE_ID {
+        return .Some(RsActiveScreen.DiskInterface)
+    }
+    if id == RS_SCREEN_STORAGE_MONITOR_ID {
+        return .Some(RsActiveScreen.StorageMonitor)
+    }
     Option<RsActiveScreen>.None
 }
 
 /// Returns the canonical numeric `u16` screen ID for any `RsScreenKind` variant.
 pub fn rs_screen_kind_id(screen: RsScreenKind) -> u16 {
-    match screen {
-        .None => RS_SCREEN_NONE_ID,
-        .Grid => RS_SCREEN_GRID.to_u16(),
-        .Drive => RS_SCREEN_DISK_DRIVE.to_u16(),
-        .Io => RS_SCREEN_IO_ID,
-        .Monitor => RS_SCREEN_AUTOCRAFTING_MONITOR.to_u16(),
-        .Controller => RS_SCREEN_CONTROLLER_ID,
-        .Security => RS_SCREEN_SECURITY_ID,
-        .DiskInterface => RS_SCREEN_DISK_INTERFACE_ID,
-        .StorageMonitor => RS_SCREEN_STORAGE_MONITOR_ID,
-    }
+    rs_screen_id(rlh_kind_to_active(screen))
 }
 
 /// Decodes a canonical `u16` screen ID into `RsScreenKind`, or `.None` if unknown.
 pub fn rs_screen_kind_from_id(id: u16) -> Option<RsScreenKind> {
-    if id == RS_SCREEN_DISK_INTERFACE_ID {
-        return .Some(RsScreenKind.DiskInterface)
-    }
-    if id == RS_SCREEN_STORAGE_MONITOR_ID {
-        return .Some(RsScreenKind.StorageMonitor)
-    }
     if rs_screen_from_id(id) is .Some(base) {
         return .Some(rlh_active_to_kind(base))
     }
@@ -447,33 +423,28 @@ priv fn rlh_active_to_kind(screen: RsActiveScreen) -> RsScreenKind {
         .Monitor => RsScreenKind.Monitor,
         .Controller => RsScreenKind.Controller,
         .Security => RsScreenKind.Security,
+        .DiskInterface => RsScreenKind.DiskInterface,
+        .StorageMonitor => RsScreenKind.StorageMonitor,
     }
 }
 
-/// Returns the effective `RsScreenKind` currently open on `st`, resolving
-/// `DiskInterface` and `StorageMonitor` overlays when present.
-pub fn rs_active_screen_kind(st: RsLiveState) -> RsScreenKind {
-    match st.active_screen {
-        .None => RsScreenKind.None,
-        .Grid => RsScreenKind.Grid,
-        .Drive => {
-            if st.rlh_ext_screen == RlhExtScreen.DiskInterface {
-                RsScreenKind.DiskInterface
-            } else {
-                RsScreenKind.Drive
-            }
-        },
-        .Io => RsScreenKind.Io,
-        .Monitor => {
-            if st.rlh_ext_screen == RlhExtScreen.StorageMonitor {
-                RsScreenKind.StorageMonitor
-            } else {
-                RsScreenKind.Monitor
-            }
-        },
-        .Controller => RsScreenKind.Controller,
-        .Security => RsScreenKind.Security,
+priv fn rlh_kind_to_active(screen: RsScreenKind) -> RsActiveScreen {
+    match screen {
+        .None => RsActiveScreen.None,
+        .Grid => RsActiveScreen.Grid,
+        .Drive => RsActiveScreen.Drive,
+        .Io => RsActiveScreen.Io,
+        .Monitor => RsActiveScreen.Monitor,
+        .Controller => RsActiveScreen.Controller,
+        .Security => RsActiveScreen.Security,
+        .DiskInterface => RsActiveScreen.DiskInterface,
+        .StorageMonitor => RsActiveScreen.StorageMonitor,
     }
+}
+
+/// Returns the active `RsScreenKind` currently open on `st`.
+pub fn rs_active_screen_kind(st: RsLiveState) -> RsScreenKind {
+    rlh_active_to_kind(st.active_screen)
 }
 
 /// Returns the canonical `u16` screen ID of the currently open screen on `st`.
@@ -617,20 +588,6 @@ priv fn rlh_set_u8(mut v: Vec<u8>, idx: u64, val: u8, fill: u8) {
         rlh_resize_u8_vec(mut v, idx + 1u64, fill)
     }
     v[idx] = val
-}
-
-priv fn rlh_slot_count_for_kind(screen: RsScreenKind) -> u32 {
-    match screen {
-        .None => 0u32,
-        .Grid => (RS_GRID_PLAYER_SLOT_BASE + RS_PLAYER_INV_SLOTS).to_u32(),
-        .Drive => RS_DISK_DRIVE_SLOTS.to_u32(),
-        .Io => 13u32,
-        .Monitor => 64u32,
-        .Controller => 1u32,
-        .Security => 28u32,
-        .DiskInterface => 10u32,
-        .StorageMonitor => 3u32,
-    }
 }
 
 priv fn rlh_sync_grid_from_storage(mut st: RsLiveState) {
@@ -851,10 +808,13 @@ pub fn RsLiveState.new() -> RsLiveState {
         selected_storage_monitor_idx: 0u64
         disk_interface_redstone: Vec.new<u8>()
         storage_monitor_redstone: Vec.new<u8>()
-        placed_peripherals: Vec.new<RsPlacedPeripheral>()
-        cable_masks: Vec.new<u8>()
-        rlh_ext_screen: RlhExtScreen.None
-        rlh_open_block_pos: Option<(i32, i32, i32, i32)>.None
+        sessions: net.ScreenSessionTable.new()
+        session_players: Vec.new<u64>()
+        local_session_player_id: RS_DEFAULT_PLAYER_ID
+        local_player_dim: 0i32
+        local_player_x: 0.5f64
+        local_player_y: 64.5f64
+        local_player_z: 0.5f64
         rlh_delta_scratch: Vec.new<(u64, i64)>()
         rlh_ext_snap: Vec.new<(u32, u64, i64)>()
     }
@@ -1081,69 +1041,263 @@ pub fn RsLiveState.with_demo() -> RsLiveState {
     st
 }
 
-priv fn rlh_open_screen_internal(mut st: RsLiveState, screen: RsScreenKind) -> u32 {
-    st.rlh_open_block_pos = Option<(i32, i32, i32, i32)>.None
-    let (base, ext): (RsActiveScreen, RlhExtScreen) = match screen {
-        .None => (RsActiveScreen.None, RlhExtScreen.None),
-        .Grid => (RsActiveScreen.Grid, RlhExtScreen.None),
-        .Drive => (RsActiveScreen.Drive, RlhExtScreen.None),
-        .Io => (RsActiveScreen.Io, RlhExtScreen.None),
-        .Monitor => (RsActiveScreen.Monitor, RlhExtScreen.None),
-        .Controller => (RsActiveScreen.Controller, RlhExtScreen.None),
-        .Security => (RsActiveScreen.Security, RlhExtScreen.None),
-        .DiskInterface => (RsActiveScreen.Drive, RlhExtScreen.DiskInterface),
-        .StorageMonitor => (RsActiveScreen.Monitor, RlhExtScreen.StorageMonitor),
+priv fn rlh_track_session_player(mut st: RsLiveState, player_id: u64) {
+    let i: u64 = 0u64
+    while i < st.session_players.len() {
+        if st.session_players[i] == player_id {
+            return
+        }
+        i += 1u64
     }
-    st.active_screen = base
-    st.rlh_ext_screen = ext
-    if screen == RsScreenKind.None {
-        let _: bool = net.ScreenTable.close(mut st.world.screens, RLH_LOCAL_PLAYER_ID)
+    st.session_players.push(player_id)
+    if st.session_players.len() > 1u64 {
+        std.slice.sort_u64(mut st.session_players.view_of_mut())
+    }
+}
+
+priv fn rlh_untrack_session_player(mut st: RsLiveState, player_id: u64) {
+    let n: u64 = st.session_players.len()
+    let i: u64 = 0u64
+    while i < n {
+        if st.session_players[i] == player_id {
+            let j: u64 = i
+            while j + 1u64 < n {
+                st.session_players[j] = st.session_players[j + 1u64]
+                j += 1u64
+            }
+            let _: u64 = try { st.session_players.pop()? } catch { std.NotFound { .. } => 0u64 }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn rlh_node_dim_pos(pool: RsNodePool, nid: u32) -> Option<world_pool.DimPos> {
+    let idx: u64 = nid.to_u64()
+    if idx < pool.alive.len() && pool.alive[idx] {
+        .Some(world_pool.DimPos.new(pool.dim[idx], pool.x[idx], pool.y[idx], pool.z[idx]))
+    } else {
+        .None
+    }
+}
+
+priv fn rlh_find_first_kind_pos(pool: RsNodePool, kind: RsNodeKind) -> Option<world_pool.DimPos> {
+    let i: u64 = 0u64
+    while i < pool.alive.len() {
+        if pool.alive[i] && pool.kinds[i] == kind {
+            return .Some(world_pool.DimPos.new(pool.dim[i], pool.x[i], pool.y[i], pool.z[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rlh_find_kind_payload_pos(pool: RsNodePool, kind: RsNodeKind, pidx: u64) -> Option<world_pool.DimPos> {
+    let i: u64 = 0u64
+    while i < pool.alive.len() {
+        if pool.alive[i] && pool.kinds[i] == kind && pool.payload_idx[i].to_u64() == pidx {
+            return .Some(world_pool.DimPos.new(pool.dim[i], pool.x[i], pool.y[i], pool.z[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rlh_resolve_screen_block_pos(st: RsLiveState, screen: RsActiveScreen) -> Option<world_pool.DimPos> {
+    match screen {
+        .None => .None,
+        .Drive => match rlh_resolve_drive_node(st) {
+            .Some(nid) => rlh_node_dim_pos(st.world.nodes, nid),
+            .None => .None,
+        },
+        .Io => match rlh_resolve_io_node(st) {
+            .Some((nid, _)) => rlh_node_dim_pos(st.world.nodes, nid),
+            .None => .None,
+        },
+        .Controller => match rlh_resolve_controller_node(st) {
+            .Some(nid) => rlh_node_dim_pos(st.world.nodes, nid),
+            .None => .None,
+        },
+        .Grid => {
+            let want: RsNodeKind = match st.grid_kind {
+                .Normal => RsNodeKind.Grid,
+                .Crafting => RsNodeKind.CraftingGrid,
+                .Pattern => RsNodeKind.PatternGrid,
+            }
+            if rlh_find_first_kind_pos(st.world.nodes, want) is .Some(p) {
+                return .Some(p)
+            }
+            if rlh_find_first_kind_pos(st.world.nodes, RsNodeKind.Grid) is .Some(p) {
+                return .Some(p)
+            }
+            if rlh_find_first_kind_pos(st.world.nodes, RsNodeKind.CraftingGrid) is .Some(p) {
+                return .Some(p)
+            }
+            rlh_find_first_kind_pos(st.world.nodes, RsNodeKind.PatternGrid)
+        },
+        .Monitor => rlh_find_first_kind_pos(st.world.nodes, RsNodeKind.AutocraftingMonitor),
+        .Security => rlh_find_kind_payload_pos(st.world.nodes, RsNodeKind.SecurityManager, st.selected_security_idx),
+        .DiskInterface => rlh_find_kind_payload_pos(st.world.nodes, RsNodeKind.DiskInterface, st.selected_disk_interface_idx),
+        .StorageMonitor => rlh_find_kind_payload_pos(st.world.nodes, RsNodeKind.StorageMonitor, st.selected_storage_monitor_idx),
+    }
+}
+
+priv fn rlh_can_reach_pos(dim: i32, px: f64, py: f64, pz: f64, bx: i32, by: i32, bz: i32, bdim: i32) -> bool {
+    if dim != bdim || !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+        return false
+    }
+    storage.is_within_reach(px, py, pz, bx, by, bz)
+}
+
+priv fn rlh_can_reach_session(sess: net.ScreenSession, pdim: i32, px: f64, py: f64, pz: f64) -> bool {
+    if !std.f64.is_finite(px) || !std.f64.is_finite(py) || !std.f64.is_finite(pz) {
+        return false
+    }
+    if sess.schema_hash == RS_SCREEN_SCHEMA_WIRELESS {
+        return true
+    }
+    rlh_can_reach_pos(pdim, px, py, pz, sess.bx, sess.by, sess.bz, sess.dim)
+}
+
+priv fn rlh_open_screen_at(
+    mut st: RsLiveState,
+    player_id: u64,
+    screen: RsActiveScreen,
+    block_pos: Option<world_pool.DimPos>,
+    wireless: bool,
+) -> u32 {
+    let is_local: bool = player_id == st.local_session_player_id
+    if is_local {
+        st.active_screen = screen
+    }
+    if screen == RsActiveScreen.None {
+        let _: bool = net.ScreenSessionTable.close(mut st.sessions, player_id)
+        rlh_untrack_session_player(mut st, player_id)
+        if is_local {
+            st.screen_rev = rlh_next_rev(st.screen_rev)
+            return st.screen_rev
+        }
+        return 0u32
+    }
+    let kind_id: u32 = rs_screen_id(screen).to_u32()
+    let sess_rev: u32 = 1u32
+    match block_pos {
+        .Some(pos) => {
+            let schema: u64 = if wireless { RS_SCREEN_SCHEMA_WIRELESS } else { RS_SCREEN_SCHEMA_BLOCK }
+            let open_res: Result<net.ScreenSession, net.SessionErr> = try {
+                net.ScreenSessionTable.open(
+                    mut st.sessions,
+                    player_id,
+                    kind_id,
+                    pos.dim,
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    schema,
+                )?
+            }
+            if open_res is .Ok { value } {
+                sess_rev = value.revision
+                rlh_track_session_player(mut st, player_id)
+            }
+        },
+        .None => {
+            let _: bool = net.ScreenSessionTable.close(mut st.sessions, player_id)
+            rlh_untrack_session_player(mut st, player_id)
+        },
+    }
+    if screen == RsActiveScreen.Grid {
+        rlh_sync_grid_from_storage(mut st)
+    }
+    if is_local {
         st.screen_rev = rlh_next_rev(st.screen_rev)
         return st.screen_rev
     }
-    let sid: u16 = rs_screen_kind_id(screen)
-    let table_rev: u32 = net.ScreenTable.open_screen(
-        mut st.world.screens,
-        RLH_LOCAL_PLAYER_ID,
-        sid.to_u32(),
-        sid.to_u32(),
-        0i32,
-        0i32,
-        0i32,
-        0i32,
-        64.0f64,
-        rlh_slot_count_for_kind(screen),
-    )
-    let bumped: u32 = rlh_next_rev(st.screen_rev)
-    st.screen_rev = if table_rev > bumped { table_rev } else { bumped }
-    if screen == RsScreenKind.Grid {
-        rlh_sync_grid_from_storage(mut st)
-    }
-    st.screen_rev
+    sess_rev
 }
 
-/// Opens `screen` on `st`, advancing `screen_rev` (wrapping, never `0`) and keeping
-/// `st.world.screens` synchronized. Returns the newly assigned `screen_rev`.
+priv fn rlh_open_screen_internal(mut st: RsLiveState, screen: RsActiveScreen) -> u32 {
+    let pos_opt: Option<world_pool.DimPos> = rlh_resolve_screen_block_pos(st, screen)
+    if pos_opt is .Some(pos) {
+        st.local_player_dim = pos.dim
+        st.local_player_x = pos.x.to_f64() + 0.5f64
+        st.local_player_y = pos.y.to_f64() + 0.5f64
+        st.local_player_z = pos.z.to_f64() + 0.5f64
+    }
+    rlh_open_screen_at(mut st, st.local_session_player_id, screen, pos_opt, false)
+}
+
+/// Updates the local player position used by `handle_rs_screen_click` reach validation.
+pub fn RsLiveState.set_local_player_pos(mut st: RsLiveState, dim: i32, x: f64, y: f64, z: f64) {
+    st.local_player_dim = dim
+    st.local_player_x = x
+    st.local_player_y = y
+    st.local_player_z = z
+}
+
+/// Opens a block-anchored `screen` for `player_id` at `pos` inside `st.sessions`, enforcing
+/// that `(player_dim, px, py, pz)` is within `storage.CONTAINER_REACH_DIST_SQ` (`64.0`).
+/// Returns `.Some(revision)` on success or `.None` when out of reach or `screen == .None`.
+pub fn RsLiveState.open_screen_for_player(
+    mut st: RsLiveState,
+    player_id: u64,
+    screen: RsActiveScreen,
+    pos: world_pool.DimPos,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> Option<u32> {
+    if screen == RsActiveScreen.None {
+        let _: u32 = rlh_open_screen_at(mut st, player_id, RsActiveScreen.None, .None, false)
+        return .None
+    }
+    if !rlh_can_reach_pos(player_dim, px, py, pz, pos.x, pos.y, pos.z, pos.dim) {
+        return .None
+    }
+    if player_id == st.local_session_player_id {
+        st.local_player_dim = player_dim
+        st.local_player_x = px
+        st.local_player_y = py
+        st.local_player_z = pz
+    }
+    .Some(rlh_open_screen_at(mut st, player_id, screen, .Some(pos), false))
+}
+
+/// Closes `player_id`'s active screen session inside `st.sessions`. Returns `true` if closed.
+pub fn RsLiveState.close_screen_for_player(mut st: RsLiveState, player_id: u64) -> bool {
+    let had: bool = net.ScreenSessionTable.close(mut st.sessions, player_id)
+    rlh_untrack_session_player(mut st, player_id)
+    if player_id == st.local_session_player_id && st.active_screen != RsActiveScreen.None {
+        st.active_screen = RsActiveScreen.None
+        st.screen_rev = rlh_next_rev(st.screen_rev)
+        return true
+    }
+    had
+}
+
+/// Opens `screen` on `st`, advancing `screen_rev` (wrapping, never `0`) and anchoring
+/// `st.sessions` to the real backing block when present. Returns the assigned `screen_rev`.
 pub fn RsLiveState.open_screen(mut st: RsLiveState, screen: RsActiveScreen) -> u32 {
-    rlh_open_screen_internal(mut st, rlh_active_to_kind(screen))
+    rlh_open_screen_internal(mut st, screen)
 }
 
 /// Opens any `RsScreenKind` (including `DiskInterface` and `StorageMonitor`) on `st`,
-/// advancing `screen_rev` and synchronizing `st.world.screens`.
+/// advancing `screen_rev` and anchoring `st.sessions` to the real backing block when present.
 pub fn RsLiveState.open_screen_kind(mut st: RsLiveState, screen: RsScreenKind) -> u32 {
-    rlh_open_screen_internal(mut st, screen)
+    rlh_open_screen_internal(mut st, rlh_kind_to_active(screen))
 }
 
 /// Selects manipulator `manip_idx` and opens the Disk Interface screen (`211 x 211`).
 pub fn RsLiveState.open_disk_interface(mut st: RsLiveState, manip_idx: u64) -> u32 {
     st.selected_disk_interface_idx = manip_idx
-    rlh_open_screen_internal(mut st, RsScreenKind.DiskInterface)
+    rlh_open_screen_internal(mut st, RsActiveScreen.DiskInterface)
 }
 
 /// Selects monitor `monitor_idx` and opens the Storage Monitor screen (`211 x 137`).
 pub fn RsLiveState.open_storage_monitor(mut st: RsLiveState, monitor_idx: u64) -> u32 {
     st.selected_storage_monitor_idx = monitor_idx
-    rlh_open_screen_internal(mut st, RsScreenKind.StorageMonitor)
+    rlh_open_screen_internal(mut st, RsActiveScreen.StorageMonitor)
 }
 
 /// Closes any currently open screen, advancing `screen_rev` to invalidate in-flight clicks.
@@ -2089,29 +2243,8 @@ priv fn rlh_handle_storage_monitor_click(mut st: RsLiveState, slot: u16) -> bool
     false
 }
 
-/// Validates `(screen_id, rev)` against `st.active_screen` and `st.screen_rev`, rejects stale or
-/// mismatched clicks without mutating state (anti-dupe), applies the slot mutation to `st.world`
-/// / `st.phase2` / `st.player_inv`, and bumps `st.screen_rev` on acceptance.
-///
-/// Returns `true` if the click was accepted and applied.
-pub fn handle_rs_screen_click(
-    mut st: RsLiveState,
-    screen_id: u16,
-    rev: u32,
-    slot: u16,
-    shift: bool,
-) -> bool {
-    let kind: RsScreenKind = rs_active_screen_kind(st)
-    if kind == RsScreenKind.None {
-        st.rejected_clicks += 1u32
-        return false
-    }
-    let expected: u16 = rs_screen_kind_id(kind)
-    if screen_id != expected || rev != st.screen_rev {
-        st.rejected_clicks += 1u32
-        return false
-    }
-    let applied: bool = match kind {
+priv fn rlh_apply_screen_click(mut st: RsLiveState, screen: RsActiveScreen, slot: u16, shift: bool) -> bool {
+    match screen {
         .None => false,
         .Grid => rlh_handle_grid_click(mut st, slot, shift),
         .Drive => rlh_handle_drive_click(mut st, slot),
@@ -2122,16 +2255,101 @@ pub fn handle_rs_screen_click(
         .DiskInterface => rlh_handle_disk_interface_click(mut st, slot),
         .StorageMonitor => rlh_handle_storage_monitor_click(mut st, slot),
     }
-    if !applied {
+}
+
+/// Authoritatively validates a client-to-server screen click for `player_id` at
+/// `(player_dim, px, py, pz)` against `st.sessions` via `net.ScreenSessionTable.validate_c2s`
+/// (enforcing matching `screen_id`, exact `rev`, and `CONTAINER_REACH_DIST_SQ = 64.0`).
+pub fn handle_rs_screen_click_from(
+    mut st: RsLiveState,
+    player_id: u64,
+    screen_id: u16,
+    rev: u32,
+    slot: u16,
+    shift: bool,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> bool {
+    let .Some(sess) = net.ScreenSessionTable.get(st.sessions, player_id) else {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let .Some(screen) = rs_screen_from_id(screen_id) else {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    if screen == RsActiveScreen.None || sess.kind_id != screen_id.to_u32() {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let is_local: bool = player_id == st.local_session_player_id
+    let check_rev: u32 = if is_local {
+        if rev == st.screen_rev { sess.revision } else { 0u32 }
+    } else {
+        rev
+    }
+    let can_reach: bool = rlh_can_reach_session(sess, player_dim, px, py, pz)
+    if net.ScreenSessionTable.validate_c2s(st.sessions, player_id, sess.screen_id, check_rev, can_reach) != net.SessionErr.Ok {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    if !rlh_apply_screen_click(mut st, screen, slot, shift) {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, player_id)
+    if is_local {
+        st.screen_rev = rlh_next_rev(st.screen_rev)
+    }
+    st.accepted_clicks += 1u32
+    true
+}
+
+/// Validates `(screen_id, rev)` against `st.active_screen` and `st.screen_rev` (and enforces
+/// real block reach via `st.sessions` when anchored to a block), rejects stale or mismatched
+/// clicks without mutating state (anti-dupe), applies the slot mutation to `st.world` /
+/// `st.phase2` / `st.player_inv`, and bumps `st.screen_rev` on acceptance.
+///
+/// Returns `true` if the click was accepted and applied.
+pub fn handle_rs_screen_click(
+    mut st: RsLiveState,
+    screen_id: u16,
+    rev: u32,
+    slot: u16,
+    shift: bool,
+) -> bool {
+    let screen: RsActiveScreen = st.active_screen
+    if screen == RsActiveScreen.None {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let expected: u16 = rs_screen_id(screen)
+    if screen_id != expected || rev != st.screen_rev {
+        st.rejected_clicks += 1u32
+        return false
+    }
+    let pid: u64 = st.local_session_player_id
+    if net.ScreenSessionTable.get(st.sessions, pid).is_some() {
+        return handle_rs_screen_click_from(
+            mut st,
+            pid,
+            screen_id,
+            rev,
+            slot,
+            shift,
+            st.local_player_dim,
+            st.local_player_x,
+            st.local_player_y,
+            st.local_player_z,
+        )
+    }
+    if !rlh_apply_screen_click(mut st, screen, slot, shift) {
         st.rejected_clicks += 1u32
         return false
     }
     st.screen_rev = rlh_next_rev(st.screen_rev)
-    if net.ScreenTable.get(st.world.screens, RLH_LOCAL_PLAYER_ID) is .Some(sess) {
-        if sess.open && sess.screen_id == screen_id.to_u32() {
-            let _: Option<u32> = net.ScreenTable.bump_revision(mut st.world.screens, RLH_LOCAL_PLAYER_ID)
-        }
-    }
     st.accepted_clicks += 1u32
     true
 }
@@ -2237,6 +2455,20 @@ priv fn rlh_node_kind_label(kind: RsNodeKind) -> str {
         .Crafter => "Crafter",
         .AutocrafterManager => "Crafter Manager",
         .AutocraftingMonitor => "Monitor",
+        .SecurityManager => "Security Manager",
+        .DiskInterface => "Disk Interface",
+        .StorageMonitor => "Storage Monitor",
+        .Detector => "Detector",
+        .Relay => "Relay",
+        .WirelessTransmitter => "Wireless Transmitter",
+        .NetworkTransmitter => "Network Transmitter",
+        .NetworkReceiver => "Network Receiver",
+        .Constructor => "Constructor",
+        .Destructor => "Destructor",
+        .PortableGrid => "Portable Grid",
+        .StorageBlock => "Storage Block",
+        .NetworkMonitor => "Network Monitor",
+        .MachineCasing => "Machine Casing",
     }
 }
 
@@ -2592,8 +2824,8 @@ priv fn rlh_render_controller(mut st: RsLiveState, mut ctx: ui.UiContext, th: ki
         }
     }
 
-    let counts: [u32; 14] = [0u32; 14]
-    let drains: [i64; 14] = [0i64; 14]
+    let counts: [u32; 28] = [0u32; 28]
+    let drains: [i64; 28] = [0i64; 28]
     let ni: u64 = 0u64
     while ni < st.world.nodes.alive.len() {
         if st.world.nodes.alive[ni] {
@@ -2856,21 +3088,11 @@ priv fn rlh_empty_break_result() -> RsBlockBreakResult {
         block_base_id: 0u32
         block_color: 0u8
         block_key: 0u32
+        block_canonical_key: content.CanonicalKey.empty()
         stored_energy: 0i64
         items: Vec.new<resource.ResourceStack>()
         disks: Vec.new<storage.StorageDisk>()
     }
-}
-
-priv fn rlh_is_uncolored_block(base_id: u32) -> bool {
-    base_id == RS_DISK_DRIVE
-        || base_id == RS_INTERFACE
-        || base_id == RS_STORAGE_MONITOR
-        || base_id == RS_MACHINE_CASING
-}
-
-priv fn rlh_is_connectable_peripheral(base_id: u32) -> bool {
-    base_id != RS_MACHINE_CASING
 }
 
 priv fn rlh_normalize_dyed_color(base_id: u32, color: u8) -> u8 {
@@ -2878,34 +3100,15 @@ priv fn rlh_normalize_dyed_color(base_id: u32, color: u8) -> u8 {
         color
     } else if base_id == RS_CABLE {
         RS_COLOR_DEFAULT_CABLE
+    } else if base_id == RS_IMPORTER
+        || base_id == RS_EXPORTER
+        || base_id == RS_EXTERNAL_STORAGE
+        || base_id == RS_CONSTRUCTOR
+        || base_id == RS_DESTRUCTOR
+    {
+        RS_COLOR_DEFAULT_BUS
     } else {
         RS_COLOR_DEFAULT_NETWORK
-    }
-}
-
-priv fn rlh_step_i32(v: i32, delta: i64) -> Option<i32> {
-    let next: i64 = v.to_i64() + delta
-    if next < -2_147_483_648i64 || next > 2_147_483_647i64 {
-        return Option<i32>.None
-    }
-    .Some(next.to_i32())
-}
-
-priv fn rlh_dir_bit(dx: i64, dy: i64, dz: i64) -> u8 {
-    if dx == 0i64 && dy == -1i64 && dz == 0i64 {
-        RS_CABLE_MASK_DOWN
-    } else if dx == 0i64 && dy == 1i64 && dz == 0i64 {
-        RS_CABLE_MASK_UP
-    } else if dx == 0i64 && dy == 0i64 && dz == -1i64 {
-        RS_CABLE_MASK_NORTH
-    } else if dx == 0i64 && dy == 0i64 && dz == 1i64 {
-        RS_CABLE_MASK_SOUTH
-    } else if dx == -1i64 && dy == 0i64 && dz == 0i64 {
-        RS_CABLE_MASK_WEST
-    } else if dx == 1i64 && dy == 0i64 && dz == 0i64 {
-        RS_CABLE_MASK_EAST
-    } else {
-        0u8
     }
 }
 
@@ -2936,9 +3139,9 @@ priv fn rlh_parse_color_prefix(raw: [u8]) -> (Option<u8>, u64) {
 /// Parses a Refined Storage block registry name (with or without `refinedstorage:`
 /// prefix and optional `<color>_` dye prefix) into `(base_id, color)`.
 ///
-/// Uncolored blocks (`disk_drive`, `interface`, `storage_monitor`, `machine_casing`)
-/// return `color = 0`. Unprefixed dyed blocks return their default color
-/// (`RS_COLOR_DEFAULT_CABLE` for `cable`, `RS_COLOR_DEFAULT_NETWORK` for others).
+/// Uncolored blocks return `color = 0`. Unprefixed dyed blocks return their canonical
+/// default color (`RS_COLOR_DEFAULT_CABLE` for `cable`, `RS_COLOR_DEFAULT_BUS` for
+/// directional buses, `RS_COLOR_DEFAULT_NETWORK` for other dyed network blocks).
 pub fn rs_parse_block_id(name: str) -> Option<(u32, u8)> {
     let raw: [u8] = name
     let path: [u8] = if rlh_bytes_starts_with(raw, "refinedstorage:") {
@@ -2950,6 +3153,18 @@ pub fn rs_parse_block_id(name: str) -> Option<(u32, u8)> {
     if std.bytes.eq(path, "interface") { return .Some((RS_INTERFACE, 0u8)) }
     if std.bytes.eq(path, "storage_monitor") { return .Some((RS_STORAGE_MONITOR, 0u8)) }
     if std.bytes.eq(path, "machine_casing") { return .Some((RS_MACHINE_CASING, 0u8)) }
+    if std.bytes.eq(path, "portable_grid") { return .Some((RS_PORTABLE_GRID, 0u8)) }
+    if std.bytes.eq(path, "creative_portable_grid") { return .Some((RS_CREATIVE_PORTABLE_GRID, 0u8)) }
+    if std.bytes.eq(path, "1k_storage_block") { return .Some((RS_ITEM_STORAGE_BLOCK_1K, 0u8)) }
+    if std.bytes.eq(path, "4k_storage_block") { return .Some((RS_ITEM_STORAGE_BLOCK_4K, 0u8)) }
+    if std.bytes.eq(path, "16k_storage_block") { return .Some((RS_ITEM_STORAGE_BLOCK_16K, 0u8)) }
+    if std.bytes.eq(path, "64k_storage_block") { return .Some((RS_ITEM_STORAGE_BLOCK_64K, 0u8)) }
+    if std.bytes.eq(path, "creative_storage_block") { return .Some((RS_CREATIVE_ITEM_STORAGE_BLOCK, 0u8)) }
+    if std.bytes.eq(path, "64b_fluid_storage_block") { return .Some((RS_FLUID_STORAGE_BLOCK_64K, 0u8)) }
+    if std.bytes.eq(path, "256b_fluid_storage_block") { return .Some((RS_FLUID_STORAGE_BLOCK_256K, 0u8)) }
+    if std.bytes.eq(path, "1024b_fluid_storage_block") { return .Some((RS_FLUID_STORAGE_BLOCK_1024K, 0u8)) }
+    if std.bytes.eq(path, "4096b_fluid_storage_block") { return .Some((RS_FLUID_STORAGE_BLOCK_4096K, 0u8)) }
+    if std.bytes.eq(path, "creative_fluid_storage_block") { return .Some((RS_CREATIVE_FLUID_STORAGE_BLOCK, 0u8)) }
 
     let (pref_col, skip): (Option<u8>, u64) = rlh_parse_color_prefix(path)
     let fam: [u8] = path[skip..path.len()]
@@ -2987,194 +3202,62 @@ pub fn rs_parse_block_id(name: str) -> Option<(u32, u8)> {
         RS_RELAY
     } else if std.bytes.eq(fam, "wireless_transmitter") {
         RS_WIRELESS_TRANSMITTER
+    } else if std.bytes.eq(fam, "constructor") {
+        RS_CONSTRUCTOR
+    } else if std.bytes.eq(fam, "destructor") {
+        RS_DESTRUCTOR
+    } else if std.bytes.eq(fam, "network_transmitter") {
+        RS_NETWORK_TRANSMITTER
+    } else if std.bytes.eq(fam, "network_receiver") {
+        RS_NETWORK_RECEIVER
+    } else if std.bytes.eq(fam, "network_monitor") {
+        RS_NETWORK_MONITOR
     } else {
         return Option<(u32, u8)>.None
     }
     let col: u8 = match pref_col {
         .Some(c) => c,
-        .None => if base_id == RS_CABLE { RS_COLOR_DEFAULT_CABLE } else { RS_COLOR_DEFAULT_NETWORK },
+        .None => match rs_block_default_color(base_id) {
+            .Some(dc) => dc,
+            .None => RS_COLOR_DEFAULT_NETWORK,
+        },
     }
     .Some((base_id, col))
 }
 
-/// Finds the alive `RsNodePool` node ID at `(dim, x, y, z)`, or `.None` if absent.
+/// Finds the alive `RsNodePool` node ID at `(dim, x, y, z)` in `O(1)` via `world_pool.WorldPool`,
+/// or `.None` if absent.
 pub fn rs_find_node_at(pool: RsNodePool, dim: i32, x: i32, y: i32, z: i32) -> Option<u32> {
-    let n: u64 = pool.alive.len()
-    let i: u64 = 0u64
-    while i < n {
-        if pool.alive[i]
-            && pool.dim[i] == dim
-            && pool.x[i] == x
-            && pool.y[i] == y
-            && pool.z[i] == z
-        {
-            return .Some(i.to_u32())
-        }
-        i += 1u64
-    }
-    Option<u32>.None
-}
-
-/// Finds the alive `RsPlacedPeripheral` index in `st.placed_peripherals` at
-/// `(dim, x, y, z)`, or `.None` if absent.
-pub fn rs_find_peripheral_at(st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
-    let n: u64 = st.placed_peripherals.len()
-    let i: u64 = 0u64
-    while i < n {
-        let p: RsPlacedPeripheral = st.placed_peripherals[i]
-        if p.alive && p.dim == dim && p.x == x && p.y == y && p.z == z {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    Option<u64>.None
-}
-
-priv fn rlh_peripheral_neighbor_mask(
-    periphs: [RsPlacedPeripheral],
-    dim: i32,
-    cx: i64,
-    cy: i64,
-    cz: i64,
-    col: u8,
-    skip_idx: u64,
-) -> u8 {
-    let mask: u8 = 0u8
-    let i: u64 = 0u64
-    while i < periphs.len() {
-        if i != skip_idx {
-            let p: RsPlacedPeripheral = periphs[i]
-            if p.alive
-                && p.dim == dim
-                && rlh_is_connectable_peripheral(p.base_id)
-                && rs_colors_connect(col, p.color)
-            {
-                let bit: u8 = rlh_dir_bit(p.x.to_i64() - cx, p.y.to_i64() - cy, p.z.to_i64() - cz)
-                mask = mask | bit
-            }
-        }
-        i += 1u64
-    }
-    mask
-}
-
-priv fn rlh_recalc_mask_single(mut st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) -> u8 {
-    let cx: i64 = x.to_i64()
-    let cy: i64 = y.to_i64()
-    let cz: i64 = z.to_i64()
-    if rs_find_node_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
-        let nu: u64 = nid.to_u64()
-        let col: u8 = st.world.nodes.color[nu]
-        let base_mask: u8 = rs_cable_connect_mask(st.world.nodes, nu)
-        let p_mask: u8 = rlh_peripheral_neighbor_mask(
-            st.placed_peripherals.view_of(),
-            dim,
-            cx,
-            cy,
-            cz,
-            col,
-            st.placed_peripherals.len(),
-        )
-        let total: u8 = base_mask | p_mask
-        rlh_set_u8(mut st.cable_masks, nu, total, 0u8)
-        return total
-    }
-    if rs_find_peripheral_at(st, dim, x, y, z) is .Some(pi) {
-        let p: RsPlacedPeripheral = st.placed_peripherals[pi]
-        if !rlh_is_connectable_peripheral(p.base_id) {
-            st.placed_peripherals[pi].connect_mask = 0u8
-            return 0u8
-        }
-        let mask: u8 = rlh_peripheral_neighbor_mask(
-            st.placed_peripherals.view_of(),
-            dim,
-            cx,
-            cy,
-            cz,
-            p.color,
-            pi,
-        )
-        let n: u64 = st.world.nodes.alive.len()
-        let j: u64 = 0u64
-        while j < n {
-            if st.world.nodes.alive[j]
-                && st.world.nodes.dim[j] == dim
-                && rs_colors_connect(p.color, st.world.nodes.color[j])
-            {
-                let bit: u8 = rlh_dir_bit(
-                    st.world.nodes.x[j].to_i64() - cx,
-                    st.world.nodes.y[j].to_i64() - cy,
-                    st.world.nodes.z[j].to_i64() - cz,
-                )
-                mask = mask | bit
-            }
-            j += 1u64
-        }
-        st.placed_peripherals[pi].connect_mask = mask
-        return mask
-    }
-    0u8
+    RsNodePool.find_at(pool, dim, x, y, z)
 }
 
 /// Returns the cached 6-bit `RS_CABLE_MASK_*` connectivity mask for `node_id`,
 /// or `0` if `node_id` is dead or out of bounds.
 pub fn rs_cable_mask_for_node(st: RsLiveState, node_id: u32) -> u8 {
-    let nu: u64 = node_id.to_u64()
-    if nu >= st.world.nodes.alive.len() || !st.world.nodes.alive[nu] {
-        return 0u8
-    }
-    rlh_get_u8(st.cable_masks.view_of(), nu, 0u8)
+    RsNodePool.connect_mask_for(st.world.nodes, node_id)
 }
 
-/// Returns the cached 6-bit `RS_CABLE_MASK_*` connectivity mask for the alive node
-/// or connectable peripheral at `(dim, x, y, z)`, or `0` if none is present.
+/// Returns the cached 6-bit `RS_CABLE_MASK_*` connectivity mask for the live node
+/// at `(dim, x, y, z)`, or `0` if none is present.
 pub fn rs_cable_mask_at(st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) -> u8 {
-    if rs_find_node_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
-        return rs_cable_mask_for_node(st, nid)
-    }
-    if rs_find_peripheral_at(st, dim, x, y, z) is .Some(pi) {
-        return st.placed_peripherals[pi].connect_mask
-    }
-    0u8
+    RsNodePool.connect_mask_at(st.world.nodes, dim, x, y, z)
 }
 
 /// Recalculates cached 6-way dye-isolated cable connectivity masks (`rs_colors_connect`)
-/// for `(dim, x, y, z)` and all six orthogonal neighbors (Down, Up, North, South, West, East).
+/// for `(dim, x, y, z)` and all six orthogonal neighbors (Down, Up, North, South, West, East)
+/// in `O(1)` via `world_pool.WorldPool`.
 ///
 /// Returns the updated 6-bit `RS_CABLE_MASK_*` bitmask at `(dim, x, y, z)`.
 pub fn rs_handle_neighbor_update(mut st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) -> u8 {
-    let nn: u64 = st.world.nodes.alive.len()
-    if st.cable_masks.len() != nn {
-        rlh_resize_u8_vec(mut st.cable_masks, nn, 0u8)
-    }
-    let center: u8 = rlh_recalc_mask_single(mut st, dim, x, y, z)
-    if rlh_step_i32(y, -1i64) is .Some(ny) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, x, ny, z)
-    }
-    if rlh_step_i32(y, 1i64) is .Some(ny) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, x, ny, z)
-    }
-    if rlh_step_i32(z, -1i64) is .Some(nz) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, x, y, nz)
-    }
-    if rlh_step_i32(z, 1i64) is .Some(nz) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, x, y, nz)
-    }
-    if rlh_step_i32(x, -1i64) is .Some(nx) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, nx, y, z)
-    }
-    if rlh_step_i32(x, 1i64) is .Some(nx) {
-        let _: u8 = rlh_recalc_mask_single(mut st, dim, nx, y, z)
-    }
-    center
+    RsNodePool.update_neighbor_masks(mut st.world.nodes, dim, x, y, z)
 }
 
-/// Handles placing a Refined Storage block `(base_id, color)` at `(dim, x, y, z)`.
+/// Handles placing any Refined Storage 2 block `(base_id, color)` at `(dim, x, y, z)`
+/// directly into the unified `world_pool.WorldPool`-backed `st.world.nodes`.
 ///
 /// Rejects placement without mutating state when the local player lacks `PERM_BUILD`,
-/// when `(dim, x, y, z)` is already occupied by a Refined Storage block, or when
-/// `base_id` is not a supported placeable block. Recalculates 6-way dye-isolated
-/// cable masks on success and returns `true`.
+/// when `(dim, x, y, z)` is already occupied, or when `base_id` is not a registered
+/// placeable block. Recalculates 6-way dye-isolated cable masks on success and returns `true`.
 pub fn rs_handle_block_place(
     mut st: RsLiveState,
     dim: i32,
@@ -3187,12 +3270,11 @@ pub fn rs_handle_block_place(
     if !rlh_has_perm(st, PERM_BUILD) {
         return false
     }
-    if rs_find_node_at(st.world.nodes, dim, x, y, z).is_some()
-        || rs_find_peripheral_at(st, dim, x, y, z).is_some()
-    {
+    if RsNodePool.find_at(st.world.nodes, dim, x, y, z).is_some() {
         return false
     }
     let col: u8 = rlh_normalize_dyed_color(base_id, color)
+    let f_north: u8 = world_pool.FACE_NORTH
     if base_id == RS_CONTROLLER {
         let _: u32 = RsNodePool.add_controller(
             mut st.world.nodes,
@@ -3249,108 +3331,110 @@ pub fn rs_handle_block_place(
             PERM_NONE,
             true,
         ))
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_SECURITY_MANAGER
-            color: col
-            drop_color: col
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.SecurityManager,
+            RS_SECURITY_MANAGER,
+            dim, x, y, z,
+            col, col, f_north, 0u8,
+            idx.to_u32(),
+        )
     } else if base_id == RS_DISK_INTERFACE {
         let idx: u64 = st.phase2.manipulators.len()
         st.phase2.manipulators.push(DiskManipulator.new(DiskManipMode.InsertIntoNet))
         rlh_set_u8(mut st.disk_interface_redstone, idx, kit_vanilla.REDSTONE_IGNORE, kit_vanilla.REDSTONE_IGNORE)
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_DISK_INTERFACE
-            color: col
-            drop_color: col
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.DiskInterface,
+            RS_DISK_INTERFACE,
+            dim, x, y, z,
+            col, col, f_north, 0u8,
+            idx.to_u32(),
+        )
     } else if base_id == RS_STORAGE_MONITOR {
         let idx: u64 = st.phase2.monitors.len()
         st.phase2.monitors.push(StorageMonitor.empty())
         rlh_set_u8(mut st.storage_monitor_redstone, idx, kit_vanilla.REDSTONE_IGNORE, kit_vanilla.REDSTONE_IGNORE)
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_STORAGE_MONITOR
-            color: RS_COLOR_DEFAULT_CABLE
-            drop_color: 0u8
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.StorageMonitor,
+            RS_STORAGE_MONITOR,
+            dim, x, y, z,
+            RS_COLOR_DEFAULT_CABLE, 0u8, f_north, 0u8,
+            idx.to_u32(),
+        )
     } else if base_id == RS_DETECTOR {
         let idx: u64 = st.phase2.detectors.len()
         st.phase2.detectors.push(Detector.new(DetectorMode.Exact, 0i64, resource.key_empty()))
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_DETECTOR
-            color: col
-            drop_color: col
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.Detector,
+            RS_DETECTOR,
+            dim, x, y, z,
+            col, col, f_north, 0u8,
+            idx.to_u32(),
+        )
     } else if base_id == RS_RELAY {
         let idx: u64 = st.phase2.relays.len()
         st.phase2.relays.push(Relay.new(0u32, 0u32, dim, x, y, z))
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_RELAY
-            color: col
-            drop_color: col
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.Relay,
+            RS_RELAY,
+            dim, x, y, z,
+            col, col, f_north, 0u8,
+            idx.to_u32(),
+        )
     } else if base_id == RS_WIRELESS_TRANSMITTER {
         let idx: u64 = st.phase2.transmitters.len()
         st.phase2.transmitters.push(WirelessTransmitter.new(dim, x, y, z, 0u8, true))
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_WIRELESS_TRANSMITTER
-            color: col
-            drop_color: col
-            phase2_idx: idx
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.WirelessTransmitter,
+            RS_WIRELESS_TRANSMITTER,
+            dim, x, y, z,
+            col, col, f_north, 0u8,
+            idx.to_u32(),
+        )
+    } else if base_id == RS_NETWORK_TRANSMITTER {
+        let _: u32 = RsNodePool.add_simple_node(mut st.world.nodes, RsNodeKind.NetworkTransmitter, dim, x, y, z, col)
+    } else if base_id == RS_NETWORK_RECEIVER {
+        let _: u32 = RsNodePool.add_simple_node(mut st.world.nodes, RsNodeKind.NetworkReceiver, dim, x, y, z, col)
+    } else if base_id == RS_CONSTRUCTOR {
+        let _: u32 = RsNodePool.add_simple_node(mut st.world.nodes, RsNodeKind.Constructor, dim, x, y, z, col)
+    } else if base_id == RS_DESTRUCTOR {
+        let _: u32 = RsNodePool.add_simple_node(mut st.world.nodes, RsNodeKind.Destructor, dim, x, y, z, col)
+    } else if base_id == RS_NETWORK_MONITOR {
+        let _: u32 = RsNodePool.add_simple_node(mut st.world.nodes, RsNodeKind.NetworkMonitor, dim, x, y, z, col)
+    } else if base_id == RS_PORTABLE_GRID || base_id == RS_CREATIVE_PORTABLE_GRID {
+        let td: u8 = if base_id == RS_CREATIVE_PORTABLE_GRID { 1u8 } else { 0u8 }
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.PortableGrid,
+            base_id,
+            dim, x, y, z,
+            RS_COLOR_DEFAULT_CABLE, 0u8, f_north, td,
+            RS_NO_PAYLOAD,
+        )
+    } else if base_id >= RS_ITEM_STORAGE_BLOCK_1K && base_id <= RS_CREATIVE_FLUID_STORAGE_BLOCK {
+        let td: u8 = (base_id - RS_ITEM_STORAGE_BLOCK_1K).to_u8()
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.StorageBlock,
+            base_id,
+            dim, x, y, z,
+            RS_COLOR_DEFAULT_CABLE, 0u8, f_north, td,
+            RS_NO_PAYLOAD,
+        )
     } else if base_id == RS_MACHINE_CASING {
-        st.placed_peripherals.push(RsPlacedPeripheral {
-            dim: dim
-            x: x
-            y: y
-            z: z
-            base_id: RS_MACHINE_CASING
-            color: 0u8
-            drop_color: 0u8
-            phase2_idx: RS_NO_PAYLOAD.to_u64()
-            alive: true
-            connect_mask: 0u8
-        })
+        let _: u32 = RsNodePool.add_node_ext(
+            mut st.world.nodes,
+            RsNodeKind.MachineCasing,
+            RS_MACHINE_CASING,
+            dim, x, y, z,
+            0u8, 0u8, f_north, 0u8,
+            RS_NO_PAYLOAD,
+        )
     } else {
         return false
     }
@@ -3358,8 +3442,8 @@ pub fn rs_handle_block_place(
     true
 }
 
-/// Handles placing a Refined Storage block identified by packed `block_key`
-/// (`rs_block_key(base_id, color)`) at `(dim, x, y, z)`.
+/// Handles placing a Refined Storage block identified by canonical folded 28-bit `block_key`
+/// (`rs_canonical_block_id28(base_id, color)`) at `(dim, x, y, z)`.
 pub fn rs_handle_block_place_key(
     mut st: RsLiveState,
     dim: i32,
@@ -3368,8 +3452,28 @@ pub fn rs_handle_block_place_key(
     z: i32,
     block_key: u32,
 ) -> bool {
-    let base_id: u32 = rs_dyed_base(block_key)
-    let color: u8 = rs_dyed_color(block_key)
+    let .Some((base_id, color)) = rs_block_from_id28(block_key) else {
+        return false
+    }
+    rs_handle_block_place(mut st, dim, x, y, z, base_id, color)
+}
+
+/// Handles placing a Refined Storage block identified by full 64-bit `content.CanonicalKey`
+/// (`RES_KIND_BLOCK` or `RES_KIND_ITEM`) at `(dim, x, y, z)`.
+pub fn rs_handle_block_place_canonical(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    key: content.CanonicalKey,
+) -> bool {
+    if key.kind != content.RES_KIND_BLOCK && key.kind != content.RES_KIND_ITEM {
+        return false
+    }
+    let .Some((base_id, color)) = rs_block_from_hash(key.id_hash) else {
+        return false
+    }
     rs_handle_block_place(mut st, dim, x, y, z, base_id, color)
 }
 
@@ -3424,11 +3528,18 @@ priv fn rlh_refresh_power_after_break(mut st: RsLiveState) {
     }
 }
 
-priv fn rlh_close_if_open_at(mut st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) {
-    if st.rlh_open_block_pos is .Some((od, ox, oy, oz)) {
-        if od == dim && ox == x && oy == y && oz == z {
-            let _: u32 = RsLiveState.close_screen(mut st)
+priv fn rlh_close_all_open_at(mut st: RsLiveState, dim: i32, x: i32, y: i32, z: i32) {
+    let closed: Vec<u64> = Vec.new<u64>()
+    let _: u32 = net.ScreenSessionTable.close_all_at_block(mut st.sessions, dim, x, y, z, mut closed)
+    let i: u64 = 0u64
+    while i < closed.len() {
+        let pid: u64 = closed[i]
+        rlh_untrack_session_player(mut st, pid)
+        if pid == st.local_session_player_id && st.active_screen != RsActiveScreen.None {
+            st.active_screen = RsActiveScreen.None
+            st.screen_rev = rlh_next_rev(st.screen_rev)
         }
+        i += 1u64
     }
 }
 
@@ -3436,9 +3547,10 @@ priv fn rlh_close_if_open_at(mut st: RsLiveState, dim: i32, x: i32, y: i32, z: i
 ///
 /// Unmounts and returns all stored `StorageDisk` instances (from Disk Drives and
 /// Disk Interfaces), drains Interface buffers, drops installed upgrades, patterns,
-/// security cards, and the broken block item itself (`rs_block_key`), preserves
-/// stored Controller FE in `stored_energy`, closes any open screen targeting the
-/// broken block, and recalculates 6-way dye-isolated cable masks.
+/// security cards, and the broken block item itself (`content.CanonicalKey`), preserves
+/// stored Controller FE in `stored_energy`, evicts all open screen sessions watching
+/// the broken block via `net.ScreenSessionTable.close_all_at_block`, and recalculates
+/// 6-way dye-isolated cable masks.
 pub fn rs_handle_block_break(
     mut st: RsLiveState,
     dim: i32,
@@ -3450,205 +3562,293 @@ pub fn rs_handle_block_break(
     if !rlh_has_perm(st, PERM_BUILD) {
         return out
     }
-    if rs_find_node_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
-        let nu: u64 = nid.to_u64()
-        let kind: RsNodeKind = st.world.nodes.kinds[nu]
-        let base_id: u32 = node_kind_block_id(kind)
-        let drop_col: u8 = if rlh_is_uncolored_block(base_id) { 0u8 } else { st.world.nodes.color[nu] }
-        let block_key: u32 = rs_block_key(base_id, drop_col)
-        let pi: u64 = st.world.nodes.payload_idx[nu].to_u64()
-        let up: UpgradeSet = st.world.nodes.upgrades[nu]
-        let sync_grid: bool = false
+    let .Some(nid) = RsNodePool.find_at(st.world.nodes, dim, x, y, z) else {
+        return out
+    }
+    let nu: u64 = nid.to_u64()
+    let kind: RsNodeKind = st.world.nodes.kinds[nu]
+    if kind == RsNodeKind.SecurityManager && !rlh_has_perm(st, PERM_SECURITY) {
+        return out
+    }
+    let base_id: u32 = RsNodePool.node_block_id(st.world.nodes, nid)
+    let drop_col: u8 = RsNodePool.node_drop_color(st.world.nodes, nid)
+    let ckey: content.CanonicalKey = rs_canonical_block_item_key(base_id, drop_col)
+    let block_key: u32 = rs_canonical_id28(ckey)
+    let pi: u64 = st.world.nodes.payload_idx[nu].to_u64()
+    let up: UpgradeSet = st.world.nodes.upgrades[nu]
+    let sync_grid: bool = false
 
-        match kind {
-            .DiskDrive => {
+    match kind {
+        .DiskDrive => {
+            let s: u64 = 0u64
+            while s < RS_DISK_DRIVE_SLOTS {
+                if RsWorld.unmount_drive_disk(mut st.world, nid, s) is .Some(disk) {
+                    out.disks.push(move disk)
+                    sync_grid = true
+                }
+                s += 1u64
+            }
+        },
+        .Controller => {
+            if pi < st.world.nodes.ctrl_energy.len() {
+                out.stored_energy = st.world.nodes.ctrl_energy[pi]
+                st.world.nodes.ctrl_energy[pi] = 0i64
+                st.world.nodes.ctrl_active[pi] = false
+                st.world.nodes.ctrl_drain_per_tick[pi] = 0i64
+                st.world.nodes.ctrl_fill_stage[pi] = 0u8
+            }
+        },
+        .CreativeController => {
+            if pi < st.world.nodes.ctrl_active.len() {
+                st.world.nodes.ctrl_active[pi] = false
+                st.world.nodes.ctrl_drain_per_tick[pi] = 0i64
+                st.world.nodes.ctrl_fill_stage[pi] = 0u8
+            }
+        },
+        .Interface => {
+            if pi < st.world.nodes.iface_buffer.len() {
+                let slots: u64 = resource.Inventory.slot_count(st.world.nodes.iface_buffer[pi])
                 let s: u64 = 0u64
-                while s < RS_DISK_DRIVE_SLOTS {
-                    if RsWorld.unmount_drive_disk(mut st.world, nid, s) is .Some(disk) {
-                        out.disks.push(move disk)
-                        sync_grid = true
+                while s < slots {
+                    let stack: resource.ResourceStack = resource.Inventory.get(st.world.nodes.iface_buffer[pi], s)
+                    if !resource.stack_is_empty(stack) {
+                        out.items.push(stack)
+                        resource.Inventory.set(mut st.world.nodes.iface_buffer[pi], s, resource.stack_empty())
                     }
                     s += 1u64
                 }
-            },
-            .Controller => {
-                if pi < st.world.nodes.ctrl_energy.len() {
-                    out.stored_energy = st.world.nodes.ctrl_energy[pi]
-                    st.world.nodes.ctrl_energy[pi] = 0i64
-                    st.world.nodes.ctrl_active[pi] = false
-                    st.world.nodes.ctrl_drain_per_tick[pi] = 0i64
-                    st.world.nodes.ctrl_fill_stage[pi] = 0u8
-                }
-            },
-            .CreativeController => {
-                if pi < st.world.nodes.ctrl_active.len() {
-                    st.world.nodes.ctrl_active[pi] = false
-                    st.world.nodes.ctrl_drain_per_tick[pi] = 0i64
-                    st.world.nodes.ctrl_fill_stage[pi] = 0u8
-                }
-            },
-            .Interface => {
-                if pi < st.world.nodes.iface_buffer.len() {
-                    let slots: u64 = resource.Inventory.slot_count(st.world.nodes.iface_buffer[pi])
-                    let s: u64 = 0u64
-                    while s < slots {
-                        let stack: resource.ResourceStack = resource.Inventory.get(st.world.nodes.iface_buffer[pi], s)
-                        if !resource.stack_is_empty(stack) {
-                            out.items.push(stack)
-                            resource.Inventory.set(mut st.world.nodes.iface_buffer[pi], s, resource.stack_empty())
-                        }
-                        s += 1u64
-                    }
-                }
-            },
-            .ExternalStorage => {
-                rlh_flush_ext_storages(mut st)
-                if pi < st.world.nodes.ext_source_id.len() {
-                    let sid: u32 = st.world.nodes.ext_source_id[pi]
-                    if sid != RS_NO_PAYLOAD {
-                        let _: Option<storage.ExternalSource> = storage.StorageNetwork.unmount_external(
-                            mut st.world.storage,
-                            sid,
-                        )
-                        sync_grid = true
-                    }
-                }
-            },
-            .Crafter => {
-                if pi < st.world.nodes.crafter_patterns.len() {
-                    let pats: [Option<u32>; 9] = st.world.nodes.crafter_patterns[pi]
-                    let pat_count: i64 = 0i64
-                    let s: u64 = 0u64
-                    while s < RS_CRAFTER_SLOTS {
-                        if pats[s].is_some() {
-                            pat_count += 1i64
-                        }
-                        s += 1u64
-                    }
-                    if pat_count > 0i64 {
-                        out.items.push(resource.stack_new(rlh_ikey(RS_PATTERN), pat_count))
-                        st.world.nodes.crafter_patterns[pi] = empty_crafter_patterns()
-                    }
-                }
-            },
-            _ => {},
-        }
-
-        out.items.push(resource.stack_new(rlh_ikey(block_key), 1i64))
-        rlh_push_upgrade_drops(up, mut out.items)
-        st.world.nodes.upgrades[nu] = UpgradeSet.empty()
-        let _: bool = RsNodePool.remove_node(mut st.world.nodes, nid)
-        if nu < st.cable_masks.len() {
-            st.cable_masks[nu] = 0u8
-        }
-
-        if kind == RsNodeKind.Controller || kind == RsNodeKind.CreativeController {
-            rlh_refresh_power_after_break(mut st)
-        }
-        rlh_close_if_open_at(mut st, dim, x, y, z)
-        if st.selected_drive_node == .Some(nid) {
-            st.selected_drive_node = Option<u32>.None
-            if rs_active_screen_kind(st) == RsScreenKind.Drive {
-                let _: u32 = RsLiveState.close_screen(mut st)
             }
-        }
-        if st.selected_io_node == .Some(nid) {
-            st.selected_io_node = Option<u32>.None
-            if rs_active_screen_kind(st) == RsScreenKind.Io {
-                let _: u32 = RsLiveState.close_screen(mut st)
+        },
+        .ExternalStorage => {
+            rlh_flush_ext_storages(mut st)
+            if pi < st.world.nodes.ext_source_id.len() {
+                let sid: u32 = st.world.nodes.ext_source_id[pi]
+                if sid != RS_NO_PAYLOAD {
+                    let _: Option<storage.ExternalSource> = storage.StorageNetwork.unmount_external(
+                        mut st.world.storage,
+                        sid,
+                    )
+                    sync_grid = true
+                }
             }
-        }
-        if st.selected_controller_node == .Some(nid) {
-            st.selected_controller_node = Option<u32>.None
-            if rs_active_screen_kind(st) == RsScreenKind.Controller {
-                let _: u32 = RsLiveState.close_screen(mut st)
+        },
+        .Crafter => {
+            if pi < st.world.nodes.crafter_patterns.len() {
+                let pats: [Option<u32>; 9] = st.world.nodes.crafter_patterns[pi]
+                let pat_count: i64 = 0i64
+                let s: u64 = 0u64
+                while s < RS_CRAFTER_SLOTS {
+                    if pats[s].is_some() {
+                        pat_count += 1i64
+                    }
+                    s += 1u64
+                }
+                if pat_count > 0i64 {
+                    out.items.push(resource.stack_new(rlh_ikey(RS_PATTERN), pat_count))
+                    st.world.nodes.crafter_patterns[pi] = empty_crafter_patterns()
+                }
             }
-        }
-
-        let _: u8 = rs_handle_neighbor_update(mut st, dim, x, y, z)
-        RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
-        if sync_grid {
-            rlh_sync_grid_from_storage(mut st)
-        }
-        out.broken = true
-        out.block_base_id = base_id
-        out.block_color = drop_col
-        out.block_key = block_key
-        return out
+        },
+        .DiskInterface => {
+            if pi < st.phase2.manipulators.len() {
+                let s: u64 = 0u64
+                while s < DISK_MANIP_INPUT_SLOTS {
+                    if DiskManipulator.take_input(mut st.phase2.manipulators[pi], s) is .Some(disk) {
+                        out.disks.push(move disk)
+                    }
+                    s += 1u64
+                }
+                s = 0u64
+                while s < DISK_MANIP_OUTPUT_SLOTS {
+                    if DiskManipulator.take_output(mut st.phase2.manipulators[pi], s) is .Some(disk) {
+                        out.disks.push(move disk)
+                    }
+                    s += 1u64
+                }
+                st.phase2.manipulators[pi].active = false
+                if st.active_screen == RsActiveScreen.DiskInterface && st.selected_disk_interface_idx == pi {
+                    let _: u32 = RsLiveState.close_screen(mut st)
+                }
+            }
+        },
+        .StorageMonitor => {
+            if pi < st.phase2.monitors.len() {
+                st.phase2.monitors[pi] = StorageMonitor.empty()
+                if st.active_screen == RsActiveScreen.StorageMonitor && st.selected_storage_monitor_idx == pi {
+                    let _: u32 = RsLiveState.close_screen(mut st)
+                }
+            }
+        },
+        .SecurityManager => {
+            if pi < st.phase2.security_managers.len() {
+                let cn: u64 = st.phase2.security_managers[pi].cards.len()
+                if cn > 0u64 {
+                    out.items.push(resource.stack_new(rlh_ikey(RS_SECURITY_CARD), cn.to_i64()))
+                    st.phase2.security_managers[pi].cards.clear()
+                }
+                st.phase2.security_managers[pi].active = false
+                if st.active_screen == RsActiveScreen.Security && st.selected_security_idx == pi {
+                    st.selected_security_card = RS_NO_SELECTION
+                    let _: u32 = RsLiveState.close_screen(mut st)
+                }
+            }
+        },
+        .Detector => {
+            if pi < st.phase2.detectors.len() {
+                st.phase2.detectors[pi].key = resource.key_empty()
+            }
+        },
+        .Relay => {
+            if pi < st.phase2.relays.len() {
+                st.phase2.relays[pi].active = false
+            }
+        },
+        .WirelessTransmitter => {
+            if pi < st.phase2.transmitters.len() {
+                st.phase2.transmitters[pi].active = false
+            }
+        },
+        _ => {},
     }
 
-    if rs_find_peripheral_at(st, dim, x, y, z) is .Some(pi) {
-        let p: RsPlacedPeripheral = st.placed_peripherals[pi]
-        if p.base_id == RS_SECURITY_MANAGER && !rlh_has_perm(st, PERM_SECURITY) {
-            return out
-        }
-        let block_key: u32 = rs_block_key(p.base_id, p.drop_color)
-        if p.base_id == RS_DISK_INTERFACE && p.phase2_idx < st.phase2.manipulators.len() {
-            let mi: u64 = p.phase2_idx
-            let s: u64 = 0u64
-            while s < DISK_MANIP_INPUT_SLOTS {
-                if DiskManipulator.take_input(mut st.phase2.manipulators[mi], s) is .Some(disk) {
-                    out.disks.push(move disk)
-                }
-                s += 1u64
-            }
-            s = 0u64
-            while s < DISK_MANIP_OUTPUT_SLOTS {
-                if DiskManipulator.take_output(mut st.phase2.manipulators[mi], s) is .Some(disk) {
-                    out.disks.push(move disk)
-                }
-                s += 1u64
-            }
-            st.phase2.manipulators[mi].active = false
-            if rs_active_screen_kind(st) == RsScreenKind.DiskInterface && st.selected_disk_interface_idx == mi {
-                let _: u32 = RsLiveState.close_screen(mut st)
-            }
-        } else if p.base_id == RS_STORAGE_MONITOR && p.phase2_idx < st.phase2.monitors.len() {
-            let mi: u64 = p.phase2_idx
-            st.phase2.monitors[mi] = StorageMonitor.empty()
-            if rs_active_screen_kind(st) == RsScreenKind.StorageMonitor && st.selected_storage_monitor_idx == mi {
-                let _: u32 = RsLiveState.close_screen(mut st)
-            }
-        } else if p.base_id == RS_SECURITY_MANAGER && p.phase2_idx < st.phase2.security_managers.len() {
-            let si: u64 = p.phase2_idx
-            let cn: u64 = st.phase2.security_managers[si].cards.len()
-            if cn > 0u64 {
-                out.items.push(resource.stack_new(rlh_ikey(RS_SECURITY_CARD), cn.to_i64()))
-                st.phase2.security_managers[si].cards.clear()
-            }
-            st.phase2.security_managers[si].active = false
-            if rs_active_screen_kind(st) == RsScreenKind.Security && st.selected_security_idx == si {
-                st.selected_security_card = RS_NO_SELECTION
-                let _: u32 = RsLiveState.close_screen(mut st)
-            }
-        } else if p.base_id == RS_DETECTOR && p.phase2_idx < st.phase2.detectors.len() {
-            st.phase2.detectors[p.phase2_idx].key = resource.key_empty()
-        } else if p.base_id == RS_RELAY && p.phase2_idx < st.phase2.relays.len() {
-            st.phase2.relays[p.phase2_idx].active = false
-        } else if p.base_id == RS_WIRELESS_TRANSMITTER && p.phase2_idx < st.phase2.transmitters.len() {
-            st.phase2.transmitters[p.phase2_idx].active = false
-        }
+    let drop_rkey: resource.ResourceKey = rs_canonical_to_resource_key(ckey, 0u32)
+    out.items.push(resource.stack_new(drop_rkey, 1i64))
+    rlh_push_upgrade_drops(up, mut out.items)
+    st.world.nodes.upgrades[nu] = UpgradeSet.empty()
+    let _: bool = RsNodePool.remove_node(mut st.world.nodes, nid)
 
-        st.placed_peripherals[pi].alive = false
-        st.placed_peripherals[pi].connect_mask = 0u8
-        rlh_close_if_open_at(mut st, dim, x, y, z)
-        out.items.push(resource.stack_new(rlh_ikey(block_key), 1i64))
-        let _: u8 = rs_handle_neighbor_update(mut st, dim, x, y, z)
-        out.broken = true
-        out.block_base_id = p.base_id
-        out.block_color = p.drop_color
-        out.block_key = block_key
-        return out
+    if kind == RsNodeKind.Controller || kind == RsNodeKind.CreativeController {
+        rlh_refresh_power_after_break(mut st)
     }
+    rlh_close_all_open_at(mut st, dim, x, y, z)
+    if st.selected_drive_node == .Some(nid) {
+        st.selected_drive_node = Option<u32>.None
+        if st.active_screen == RsActiveScreen.Drive {
+            let _: u32 = RsLiveState.close_screen(mut st)
+        }
+    }
+    if st.selected_io_node == .Some(nid) {
+        st.selected_io_node = Option<u32>.None
+        if st.active_screen == RsActiveScreen.Io {
+            let _: u32 = RsLiveState.close_screen(mut st)
+        }
+    }
+    if st.selected_controller_node == .Some(nid) {
+        st.selected_controller_node = Option<u32>.None
+        if st.active_screen == RsActiveScreen.Controller {
+            let _: u32 = RsLiveState.close_screen(mut st)
+        }
+    }
+
+    let _: u8 = rs_handle_neighbor_update(mut st, dim, x, y, z)
+    RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+    if sync_grid {
+        rlh_sync_grid_from_storage(mut st)
+    }
+    out.broken = true
+    out.block_base_id = base_id
+    out.block_color = drop_col
+    out.block_key = block_key
+    out.block_canonical_key = ckey
     out
 }
 
-/// Handles a player right-click interaction on the Refined Storage block at `(dim, x, y, z)`.
+priv fn rlh_interact_node(mut st: RsLiveState, nid: u32) -> Option<RsActiveScreen> {
+    let nu: u64 = nid.to_u64()
+    let kind: RsNodeKind = st.world.nodes.kinds[nu]
+    let pi: u64 = st.world.nodes.payload_idx[nu].to_u64()
+    match kind {
+        .Grid => {
+            st.grid_kind = RsGridKind.Normal
+            .Some(RsActiveScreen.Grid)
+        },
+        .CraftingGrid => {
+            st.grid_kind = RsGridKind.Crafting
+            .Some(RsActiveScreen.Grid)
+        },
+        .PatternGrid => {
+            st.grid_kind = RsGridKind.Pattern
+            .Some(RsActiveScreen.Grid)
+        },
+        .DiskDrive => {
+            st.selected_drive_node = .Some(nid)
+            .Some(RsActiveScreen.Drive)
+        },
+        .Controller => {
+            st.selected_controller_node = .Some(nid)
+            st.controller_selected_row = RS_NO_SELECTION
+            .Some(RsActiveScreen.Controller)
+        },
+        .CreativeController => {
+            st.selected_controller_node = .Some(nid)
+            st.controller_selected_row = RS_NO_SELECTION
+            .Some(RsActiveScreen.Controller)
+        },
+        .Importer => {
+            st.selected_io_node = .Some(nid)
+            .Some(RsActiveScreen.Io)
+        },
+        .Exporter => {
+            st.selected_io_node = .Some(nid)
+            .Some(RsActiveScreen.Io)
+        },
+        .Interface => {
+            st.selected_io_node = .Some(nid)
+            .Some(RsActiveScreen.Io)
+        },
+        .AutocraftingMonitor => .Some(RsActiveScreen.Monitor),
+        .SecurityManager => {
+            st.selected_security_idx = pi
+            st.selected_security_card = RS_NO_SELECTION
+            .Some(RsActiveScreen.Security)
+        },
+        .DiskInterface => {
+            st.selected_disk_interface_idx = pi
+            .Some(RsActiveScreen.DiskInterface)
+        },
+        .StorageMonitor => {
+            st.selected_storage_monitor_idx = pi
+            .Some(RsActiveScreen.StorageMonitor)
+        },
+        _ => Option<RsActiveScreen>.None,
+    }
+}
+
+/// Handles a player right-click interaction on `(dim, x, y, z)` from `player_id` at
+/// `(player_dim, px, py, pz)`, enforcing `storage.CONTAINER_REACH_DIST_SQ` (`64.0`) before
+/// opening a session in `st.sessions`.
+pub fn rs_handle_block_interact_from(
+    mut st: RsLiveState,
+    player_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    player_dim: i32,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> Option<(RsActiveScreen, u32)> {
+    if !rlh_can_reach_pos(player_dim, px, py, pz, x, y, z, dim) {
+        return .None
+    }
+    let .Some(nid) = RsNodePool.find_at(st.world.nodes, dim, x, y, z) else {
+        return .None
+    }
+    let .Some(screen) = rlh_interact_node(mut st, nid) else {
+        return .None
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some(rev) = RsLiveState.open_screen_for_player(mut st, player_id, screen, pos, player_dim, px, py, pz) else {
+        return .None
+    }
+    .Some((screen, rev))
+}
+
+/// Handles a local-player right-click interaction on the Refined Storage block at `(dim, x, y, z)`.
 ///
-/// Opens the exact matching screen for `grid`, `crafting_grid`, `pattern_grid`, `disk_drive`,
-/// `controller`, `creative_controller`, `importer`, `exporter`, `interface`,
-/// `autocrafting_monitor`, `security_manager`, `disk_interface`, and `storage_monitor`,
-/// updates target node/peripheral selection and `grid_kind`, and returns `.Some(screen)`.
+/// Opens the exact matching screen anchored to `(dim, x, y, z)` inside `st.sessions`,
+/// updates target node selection and `grid_kind`, and returns `.Some(screen)`.
 /// Returns `.None` without changing `st.active_screen` when no interactive block is present.
 pub fn rs_handle_block_interact(
     mut st: RsLiveState,
@@ -3657,92 +3857,12 @@ pub fn rs_handle_block_interact(
     y: i32,
     z: i32,
 ) -> Option<RsScreenKind> {
-    if rs_find_node_at(st.world.nodes, dim, x, y, z) is .Some(nid) {
-        let kind: RsNodeKind = st.world.nodes.kinds[nid.to_u64()]
-        match kind {
-            .Grid => {
-                st.grid_kind = RsGridKind.Normal
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Grid)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Grid)
-            },
-            .CraftingGrid => {
-                st.grid_kind = RsGridKind.Crafting
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Grid)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Grid)
-            },
-            .PatternGrid => {
-                st.grid_kind = RsGridKind.Pattern
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Grid)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Grid)
-            },
-            .DiskDrive => {
-                st.selected_drive_node = .Some(nid)
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Drive)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Drive)
-            },
-            .Controller => {
-                st.selected_controller_node = .Some(nid)
-                st.controller_selected_row = RS_NO_SELECTION
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Controller)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Controller)
-            },
-            .CreativeController => {
-                st.selected_controller_node = .Some(nid)
-                st.controller_selected_row = RS_NO_SELECTION
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Controller)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Controller)
-            },
-            .Importer => {
-                st.selected_io_node = .Some(nid)
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Io)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Io)
-            },
-            .Exporter => {
-                st.selected_io_node = .Some(nid)
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Io)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Io)
-            },
-            .Interface => {
-                st.selected_io_node = .Some(nid)
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Io)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Io)
-            },
-            .AutocraftingMonitor => {
-                let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Monitor)
-                st.rlh_open_block_pos = .Some((dim, x, y, z))
-                return .Some(RsScreenKind.Monitor)
-            },
-            _ => return Option<RsScreenKind>.None,
-        }
+    let pid: u64 = st.local_session_player_id
+    let px: f64 = x.to_f64() + 0.5f64
+    let py: f64 = y.to_f64() + 0.5f64
+    let pz: f64 = z.to_f64() + 0.5f64
+    match rs_handle_block_interact_from(mut st, pid, dim, x, y, z, dim, px, py, pz) {
+        .Some((screen, _)) => .Some(rlh_active_to_kind(screen)),
+        .None => Option<RsScreenKind>.None,
     }
-    if rs_find_peripheral_at(st, dim, x, y, z) is .Some(pi) {
-        let p: RsPlacedPeripheral = st.placed_peripherals[pi]
-        if p.base_id == RS_SECURITY_MANAGER {
-            st.selected_security_idx = p.phase2_idx
-            st.selected_security_card = RS_NO_SELECTION
-            let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.Security)
-            st.rlh_open_block_pos = .Some((dim, x, y, z))
-            return .Some(RsScreenKind.Security)
-        }
-        if p.base_id == RS_DISK_INTERFACE {
-            let _: u32 = RsLiveState.open_disk_interface(mut st, p.phase2_idx)
-            st.rlh_open_block_pos = .Some((dim, x, y, z))
-            return .Some(RsScreenKind.DiskInterface)
-        }
-        if p.base_id == RS_STORAGE_MONITOR {
-            let _: u32 = RsLiveState.open_storage_monitor(mut st, p.phase2_idx)
-            st.rlh_open_block_pos = .Some((dim, x, y, z))
-            return .Some(RsScreenKind.StorageMonitor)
-        }
-    }
-    Option<RsScreenKind>.None
 }

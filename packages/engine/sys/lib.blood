@@ -57,6 +57,12 @@ pub shareable extern service SysC {
     /// missing.
     fn msys_gl_init(loader_fn: u64) -> i32 = "msys_gl_init"
 
+    /// Deletes all OpenGL objects owned by this shim (PBO readback rings,
+    /// pending sync fences, lazy empty VAO, and timer queries) on the owning GL
+    /// context, then clears all dispatch and cache state. Call on the owning GL
+    /// context before destroying or replacing it; safe to call when uninitialized.
+    fn msys_gl_shutdown() = "msys_gl_shutdown"
+
     /// Pushes a lazy OpenGL state frame with zero upfront `glGet*` queries.
     /// Individual slots (texture units `0..15` 2D and 2D-array bindings,
     /// sampler bindings, indexed UBOs `0..7` with ranges, generic UBO, VAO,
@@ -351,6 +357,61 @@ pub shareable extern service SysC {
     /// resize), or `-1` on error, missing procs, or undersized `out`.
     fn msys_gl_read_pbo_rgba8(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "msys_gl_read_pbo_rgba8"
 
+    /// Allocates a caller-owned 2-slot asynchronous PBO readback ring for the
+    /// current GL context generation (up to 16 concurrent rings). Returns a
+    /// non-zero handle, or `0` if GL/sync procs are unavailable or the pool is full.
+    fn msys_gl_pbo_ring_create() -> u64 = "msys_gl_pbo_ring_create"
+
+    /// Destroys a PBO readback ring handle on the owning GL context, deleting
+    /// its pending fences and PBO buffers and invalidating `handle`. Safe no-op
+    /// for `0` or stale handles.
+    fn msys_gl_pbo_ring_destroy(handle: u64) = "msys_gl_pbo_ring_destroy"
+
+    /// Retires and discards all in-flight readbacks on `handle` without freeing
+    /// its backing PBO storage (for example on resize or recording restart).
+    /// Safe no-op for `0` or stale handles.
+    fn msys_gl_pbo_ring_reset(handle: u64) = "msys_gl_pbo_ring_reset"
+
+    /// Queues one asynchronous RGBA8 readback of `(x, y, w, h)` from `fbo` into
+    /// `handle`. Returns `1` if queued, `0` if both slots are already in flight,
+    /// or `-1` on error or invalid handle.
+    fn msys_gl_pbo_ring_enqueue(
+        handle: u64,
+        fbo: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> i32 = "msys_gl_pbo_ring_enqueue"
+
+    /// Non-blocking poll of the oldest completed readback in `handle` matching
+    /// `(fbo, x, y, w, h)` into `out`. Returns bytes copied (`> 0`), `0` if
+    /// empty or pending, or `-1` on error, invalid handle, undersized `out`,
+    /// or fence wait failure.
+    fn msys_gl_pbo_ring_poll(
+        handle: u64,
+        fbo: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        mut out: [u8],
+    ) -> i32 = "msys_gl_pbo_ring_poll"
+
+    /// Combined poll-then-enqueue step on a dedicated caller-owned PBO ring
+    /// `handle`, retiring in-flight work on any `(fbo, x, y, w, h)` change.
+    /// Returns bytes copied (`> 0`), `0` while priming or pending, or `-1` on
+    /// error, invalid handle, or undersized `out`.
+    fn msys_gl_pbo_ring_read_rgba8(
+        handle: u64,
+        fbo: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        mut out: [u8],
+    ) -> i32 = "msys_gl_pbo_ring_read_rgba8"
+
     /// Queues an asynchronous DMA read of `(x, y, w, h)` RGBA8 pixels from the
     /// currently bound `GL_READ_FRAMEBUFFER` into caller-owned pixel pack
     /// buffer `pbo` at offset `0`, resetting and restoring
@@ -587,13 +648,40 @@ pub shareable extern service SysC {
     // 256-slot hot-reload dynamic library loader (never calls FreeLibrary)
     // -----------------------------------------------------------------------
 
-    /// Removes stale `bmod_s*_g*.{dll,dylib,so}` shadow copies in `shadow_dir`.
+    /// Removes dead per-run `bmod_r<pid>_<16hex>/` shadow directories (skipping
+    /// this process's own run directory and live lock-held runs) plus legacy
+    /// flat `bmod_s*_g*.{dll,dylib,so}` shadow copies in `shadow_dir`.
     fn msys_dyn_sweep_stale(shadow_dir: [u8]) = "msys_dyn_sweep_stale"
 
-    /// Shadow-copies `dll_path` into `shadow_dir/bmod_s<slot>_g<gen>.<ext>`,
-    /// loads it, resolves `bmod_*` entry points, and retires any prior library
-    /// in `slot` without calling `FreeLibrary`. Returns `0` or `< 0` on error.
+    /// Shadow-copies `dll_path` into `shadow_dir/bmod_r<pid>_<16hex>/bmod_s<slot>_g<gen>.<ext>`
+    /// with exclusive file creation, requires `bmod_entry` and `bmod_cdylib_last_trap`,
+    /// and retires any prior library in `slot` (never calls `FreeLibrary` on
+    /// Windows; POSIX unloads via `dlclose` once active calls drain). Returns `0`
+    /// on success, or `< 0` on error (`-1` invalid args, `-2` shadow dir/copy,
+    /// `-3` load failed, `-4` missing required export, `-5` OOM).
     fn msys_dyn_load_slot(slot: u32, dll_path: [u8], shadow_dir: [u8]) -> i32 = "msys_dyn_load_slot"
+
+    /// Stages `dll_path` into `shadow_dir/bmod_r<pid>_<16hex>/bmod_s<slot>_g<gen>.<ext>`
+    /// with exclusive file creation, requires `bmod_entry` and `bmod_cdylib_last_trap`,
+    /// optionally validates `BMOD_OP_ABI_VER` when `expected_abi != 0`, and runs
+    /// `init_op` (`0` skip, `1` `BMOD_OP_INIT`, or `5` `BMOD_OP_DESERIALIZE`)
+    /// with `(init_a0, init_a1)` before replacing the live module in `slot`.
+    /// On trap, writes the NUL-terminated message into `trap_out`; otherwise sets
+    /// `trap_out[0] = 0` when non-empty. On any failure the prior live module and
+    /// slot generation stay untouched. Returns `0` on success, or `< 0` on error
+    /// (`-1` invalid args, `-2` shadow dir/copy, `-3` load failed, `-4` missing
+    /// required export, `-5` OOM, `-6` ABI check failed, `-7` init/deserialize
+    /// returned non-zero or trapped).
+    fn msys_dyn_load_slot_ex(
+        slot: u32,
+        dll_path: [u8],
+        shadow_dir: [u8],
+        expected_abi: i64,
+        init_op: u64,
+        init_a0: u64,
+        init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 = "msys_dyn_load_slot_ex"
 
     /// Invokes `bmod_entry(op, a0, a1)` on `slot`, lazily calling
     /// `bmod_thread_enter` once per thread per generation. If a trap occurred,
@@ -620,11 +708,38 @@ pub shareable extern service SysC {
     /// `-4` mapping, `-5` view, `-6` file larger than `INT64_MAX` or `SIZE_MAX`).
     fn msys_mmap_open(slot: u32, path: [u8]) -> i64 = "msys_mmap_open"
 
+    /// Maps `path` read-only into `slot` (`0..15`) and writes the non-zero active
+    /// mapping generation into `gen_out` (or `0` when empty or on error). Returns
+    /// mapped byte length (`>= 0`), or `< 0` on error (`-1` args/UTF-8, `-2` open,
+    /// `-3` stat/type, `-4` mapping, `-5` view, `-6` file larger than `INT64_MAX`
+    /// or `SIZE_MAX`).
+    fn msys_mmap_open_ex(slot: u32, path: [u8], mut gen_out: u64) -> i64 = "msys_mmap_open_ex"
+
     /// Returns the base address of `slot`, or `0` if closed or empty.
     fn msys_mmap_addr(slot: u32) -> u64 = "msys_mmap_addr"
 
     /// Returns the mapped byte length of `slot`, or `0` if closed or empty.
     fn msys_mmap_len(slot: u32) -> u64 = "msys_mmap_len"
+
+    /// Returns the active non-zero mapping generation for `slot`, or `0` if
+    /// closed, empty, or out of range.
+    fn msys_mmap_gen(slot: u32) -> u64 = "msys_mmap_gen"
+
+    /// Atomically snapshots `(addr, len, gen)` for `slot` under one shared read
+    /// lock, zeroing all three outputs when inactive. Returns `1` if `slot` holds
+    /// an active mapping, else `0`.
+    fn msys_mmap_info(
+        slot: u32,
+        mut addr_out: u64,
+        mut len_out: u64,
+        mut gen_out: u64,
+    ) -> i32 = "msys_mmap_info"
+
+    /// Generation-checked copy of `dst.len()` bytes starting at `offset` from
+    /// `slot` under one shared read lock. Returns bytes copied (`>= 0`), or `< 0`
+    /// on error (`-1` bad args, `-2` closed or stale generation, `-3` offset or
+    /// length out of bounds).
+    fn msys_mmap_copy(slot: u32, gen: u64, offset: u64, mut dst: [u8]) -> i64 = "msys_mmap_copy"
 
     /// Unmaps and closes `slot` (no-op if already closed or out of range).
     fn msys_mmap_close(slot: u32) = "msys_mmap_close"
@@ -647,12 +762,14 @@ pub shareable extern service SysC {
 
     /// Accepts pending loopback clients and drains sockets. Returns `0` when no
     /// complete HTTP request is ready, `> 0` bytes copied into `req_out` (with
-    /// the 4-byte little-endian client ID in `client_id_out`), or `-1` on error
-    /// (including closed listener, `client_id_out.len() < 4`, or empty `req_out`).
+    /// a non-negative 4-byte little-endian generation-tagged `client_id` in
+    /// `client_id_out`: `(gen << 3) | slot`), or `-1` on error (including closed
+    /// listener, `client_id_out.len() < 4`, or empty `req_out`).
     fn msys_ipc_poll_req(mut client_id_out: [u8], mut req_out: [u8]) -> i32 = "msys_ipc_poll_req"
 
-    /// Sends `resp` to `client_id` and closes the connection. Returns bytes sent
-    /// or `-1` on error.
+    /// Sends `resp` to generation-tagged `client_id` (`(gen << 3) | slot`) and
+    /// closes the connection. Returns bytes sent, or `-1` on error (including
+    /// negative, closed, or stale-generation `client_id`).
     fn msys_ipc_send_resp(client_id: i32, resp: [u8]) -> i32 = "msys_ipc_send_resp"
 
     /// Closes all active IPC clients and the listener socket.
@@ -660,7 +777,8 @@ pub shareable extern service SysC {
 
     /// Sends raw HTTP request `req` to `127.0.0.1:port` and reads the response
     /// into `resp_out` within `timeout_ms`. Returns bytes read (`>= 0`), or `< 0`
-    /// on error (`-1` args, `-2` connect, `-3` send, `-4` timeout).
+    /// on error (`-1` args, `-2` connect, `-3` send, `-4` timeout, `-5` recv/EOF,
+    /// malformed HTTP, or oversized response).
     fn msys_http_get_local(port: u32, req: [u8], mut resp_out: [u8], timeout_ms: u32) -> i32 = "msys_http_get_local"
 
     /// Returns the current operating system process ID.
@@ -769,6 +887,37 @@ pub shareable extern service SysC {
         key_utf8: u64,
         val_utf8: u64,
     ) -> i32 = "msys_jni_set_config_flags"
+
+    // -----------------------------------------------------------------------
+    // Bounded cross-platform OS worker pool (msys_wp_*)
+    // -----------------------------------------------------------------------
+
+    /// Creates a worker pool with a bounded FIFO task ring. When `thread_count`
+    /// is `0`, picks `max(1, cpu_count / 2)`, clamped to `1..64`. Clamps
+    /// `queue_cap` to `1..65536`. Returns an opaque handle, or `0` on failure.
+    fn msys_wp_create(thread_count: u32, queue_cap: u32) -> u64 = "msys_wp_create"
+
+    /// Enqueues `task_fn(arg)` (C callback `void (*)(void *)`) on `h` without
+    /// blocking. Returns `0` if queued, `-1` if `h == 0`, `task_fn == 0`, or
+    /// the pool is stopping, or `-2` if the bounded queue is full.
+    fn msys_wp_submit(h: u64, task_fn: u64, arg: u64) -> i32 = "msys_wp_submit"
+
+    /// Blocks until all queued and in-flight tasks on `h` complete. Returns `0`
+    /// on success, or `-1` if `h == 0`, called from a worker thread of `h`, or
+    /// shutdown discarded unstarted tasks (`drain_first == 0`).
+    fn msys_wp_drain(h: u64) -> i32 = "msys_wp_drain"
+
+    /// Returns the count of queued plus in-flight tasks on `h`, or `0` if `h == 0`.
+    fn msys_wp_pending(h: u64) -> u32 = "msys_wp_pending"
+
+    /// Returns the number of worker threads owned by `h`, or `0` if `h == 0`.
+    fn msys_wp_worker_count(h: u64) -> u32 = "msys_wp_worker_count"
+
+    /// Stops `h`, joins every worker thread cooperatively, and frees its memory.
+    /// When `drain_first != 0`, finishes queued tasks first; when `0`, discards
+    /// unstarted queued tasks while running tasks finish. Safe no-op if `h == 0`;
+    /// must not be called from a worker thread of `h`. Consumes `h`.
+    fn msys_wp_destroy(h: u64, drain_first: i32) = "msys_wp_destroy"
 }
 
 test "pid and gl init without context" {
@@ -1443,5 +1592,72 @@ test "write_file_private rejects bad args and writes private temp file" {
         let rm_rc: i32 = std.os.Libc.unlink(path) catch { std.os.Errno { .. } => -1i32 }
         assert rm_rc == 0i32
         assert SysC.msys_mmap_open(14u32, path) == -2i64
+    }
+}
+
+test "worker pool mmap_ex dynload_ex and gl pbo ring safety" {
+    provide { SysC } {
+        // Null worker-pool handle guards.
+        assert SysC.msys_wp_worker_count(0u64) == 0u32
+        assert SysC.msys_wp_pending(0u64) == 0u32
+        assert SysC.msys_wp_drain(0u64) == -1i32
+        assert SysC.msys_wp_submit(0u64, 0u64, 0u64) == -1i32
+        SysC.msys_wp_destroy(0u64, 0i32)
+
+        // Create a 1-worker pool, check counts, reject null task_fn, drain, and destroy.
+        let wp: u64 = SysC.msys_wp_create(1u32, 8u32)
+        assert wp != 0u64
+        defer SysC.msys_wp_destroy(wp, 1i32)
+        assert SysC.msys_wp_worker_count(wp) == 1u32
+        assert SysC.msys_wp_pending(wp) == 0u32
+        assert SysC.msys_wp_submit(wp, 0u64, 0u64) == -1i32
+        assert SysC.msys_wp_drain(wp) == 0i32
+
+        // Out-of-range dynload_ex and invalid init_op fail closed and clear trap_out[0].
+        let trap: [u8; 32] = [65u8; 32]
+        assert SysC.msys_dyn_load_slot_ex(300u32, "a", "b", 0i64, 0u64, 0u64, 0u64, mut trap) == -1i32
+        assert trap[0] == 0u8
+        trap[0] = 66u8
+        assert SysC.msys_dyn_load_slot_ex(0u32, "a", "b", 0i64, 99u64, 0u64, 0u64, mut trap) == -1i32
+        assert trap[0] == 0u8
+
+        // Extended mmap guards and generation-checked open/info/copy on slot 13.
+        assert SysC.msys_mmap_gen(999u32) == 0u64
+        let addr: u64 = 1u64
+        let len: u64 = 1u64
+        let gen: u64 = 1u64
+        assert SysC.msys_mmap_info(999u32, mut addr, mut len, mut gen) == 0i32
+        assert addr == 0u64 && len == 0u64 && gen == 0u64
+        gen = 1u64
+        assert SysC.msys_mmap_open_ex(999u32, "packages/engine/sys/package.blood", mut gen) == -1i64
+        assert gen == 0u64
+
+        let sz: i64 = SysC.msys_mmap_open_ex(13u32, "packages/engine/sys/package.blood", mut gen)
+        assert sz > 16i64
+        assert gen != 0u64
+        assert SysC.msys_mmap_gen(13u32) == gen
+        let info_gen: u64 = 0u64
+        assert SysC.msys_mmap_info(13u32, mut addr, mut len, mut info_gen) == 1i32
+        assert addr != 0u64 && len == sz.to_u64() && info_gen == gen
+
+        let head: [u8; 7] = [0u8; 7]
+        assert SysC.msys_mmap_copy(13u32, gen, 0u64, mut head) == 7i64
+        assert head[0] == 'P' && head[6] == 'e'
+        assert SysC.msys_mmap_copy(13u32, 0u64, 0u64, mut head) == -1i64
+        assert SysC.msys_mmap_copy(13u32, gen + 1u64, 0u64, mut head) == -2i64
+        assert SysC.msys_mmap_copy(13u32, gen, len, mut head) == -3i64
+        SysC.msys_mmap_close(13u32)
+        assert SysC.msys_mmap_gen(13u32) == 0u64
+        assert SysC.msys_mmap_copy(13u32, gen, 0u64, mut head) == -2i64
+
+        // GL shutdown and PBO ring handles stay safe/invalid without an active GL context.
+        SysC.msys_gl_shutdown()
+        assert SysC.msys_gl_pbo_ring_create() == 0u64
+        SysC.msys_gl_pbo_ring_reset(0u64)
+        SysC.msys_gl_pbo_ring_destroy(0u64)
+        let px: [u8; 16] = [0u8; 16]
+        assert SysC.msys_gl_pbo_ring_enqueue(0u64, 0u32, 0i32, 0i32, 2i32, 2i32) == -1i32
+        assert SysC.msys_gl_pbo_ring_poll(0u64, 0u32, 0i32, 0i32, 2i32, 2i32, mut px) == -1i32
+        assert SysC.msys_gl_pbo_ring_read_rgba8(0u64, 0u32, 0i32, 0i32, 2i32, 2i32, mut px) == -1i32
     }
 }
