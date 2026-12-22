@@ -1,0 +1,2916 @@
+namespace gpu
+
+// Unified Vessel terrain rendering facade (`VesselTerrainPipeline`).
+//
+// Glues `chunk` (3-version section unpackers, `PaddedSection18` halo copying,
+// `mesh_section_fast`, `compute_cave_visibility_36bit`, `MeshScheduler`,
+// `UploadBudget`, `MesherScratchPool`) with `gpu` (`RegionArena`,
+// `SharedQuadEbo`, `CaveGraphCuller`, `TranslucentSubCellSorter`,
+// `MdiCommandEncoder`, `TerrainVertex20`, `build_mdi_terrain_frame`,
+// `select_terrain_mdi_shaders`) behind one `caps: []` `gl_api.GlDispatch`
+// facade with zero heap allocations on warm `render_pass` calls.
+//
+// Note on `GlDispatch` draw and copy primitives: `gl_api.GlDispatch` currently
+// exposes `multi_draw_elements_base_vertex` and `update_buffer` rather than
+// `multi_draw_elements_indirect` or `copy_buffer_sub_data`. When `use_mdi` is
+// `true`, `render_pass` encodes and uploads the packed `20 B`
+// `DrawElementsIndirectCommand` stream into `indirect_buf` and submits each
+// `(region, pass)` batch as a single indexed `multi_draw_elements_base_vertex`
+// call so real OpenGL 3.2+ and 4.1-4.6 drivers receive semantically exact
+// indexed draws (1 draw call per region per pass). Region arena growth and
+// compaction replay `ArenaCopyOp` moves on a per-region CPU mirror before
+// synchronizing the replacement VBO.
+
+/// Byte stride of one packed `TerrainVertex20` record (`20` bytes).
+pub const VTP_VERTEX_BYTES: u64 = MDI_TERRAIN_VERTEX20_BYTES
+
+/// Byte stride of one packed terrain quad (`4` vertices x `20` bytes = `80` bytes).
+pub const VTP_QUAD_BYTES: u64 = 80u64
+
+/// Required `RegionArena` alignment in bytes so every slice offset is an exact quad multiple.
+pub const VTP_ARENA_ALIGN_BYTES: u32 = 80u32
+
+/// Maximum supported `RegionArena` byte capacity (aligned down to `80` bytes, inside `i32` bounds).
+pub const VTP_ARENA_MAX_LIMIT_BYTES: u32 = 0x7FFF_FFB0u32
+
+/// Default initial `RegionArena` capacity per `8x4x8` region (`820` quads = `65,600` bytes).
+pub const VTP_DEFAULT_REGION_INIT_BYTES: u32 = 65_600u32
+
+/// Default maximum `RegionArena` capacity per `8x4x8` region (`209,715` quads = `16,777,200` bytes).
+pub const VTP_DEFAULT_REGION_MAX_BYTES: u32 = 16_777_200u32
+
+/// Default maximum tracked sections (matches `RD=12` synthetic `4,096`-section budget).
+pub const VTP_DEFAULT_MAX_SECTIONS: u64 = 4_096u64
+
+/// Default maximum active `8x4x8` regions (`REGION_ARENA_MAX_REGIONS = 64`).
+pub const VTP_DEFAULT_MAX_REGIONS: u64 = 64u64
+
+/// Default maximum encoded MDI bucket commands per frame.
+pub const VTP_DEFAULT_MAX_CMDS: u64 = 32_768u64
+
+/// Default maximum encoded `(region, pass)` MDI draw batches per frame.
+pub const VTP_DEFAULT_MAX_BATCHES: u64 = 512u64
+
+/// Default `MesherScratchPool` instance count.
+pub const VTP_DEFAULT_SCRATCH_COUNT: u64 = 1u64
+
+/// Default initial per-bucket quad capacity in each `MesherScratch` instance.
+pub const VTP_DEFAULT_SCRATCH_QUADS: u64 = 64u64
+
+/// Default maximum translucent quads per section routed through `TranslucentSubCellSorter`.
+pub const VTP_DEFAULT_MAX_TRANSLUCENT_QUADS: u64 = 4_096u64
+
+/// Minimum `max_sections` enforced so a single `8x4x8` region always fits in the culler.
+pub const VTP_MIN_MAX_SECTIONS: u64 = 256u64
+
+/// Number of `16x16x16` sections per `8x4x8` region (`256`).
+pub const VTP_SECTIONS_PER_REGION: u64 = 256u64
+
+/// Number of fast-mesher buckets per section (`4` passes x `6` faces = `24`).
+pub const VTP_FAST_BUCKETS: u64 = chunk.FAST_BUCKET_COUNT
+
+/// Number of MDI cull-grid buckets per section (`4` passes x `7` normal slots = `28`).
+pub const VTP_GRID_BUCKETS: u64 = 28u64
+
+priv const VTP_UNIFORM_ABSENT: i32 = -1i32
+priv const VTP_COPY_OPS_CAP: u64 = 512u64
+priv const VTP_JOB_BATCH_CAP: u64 = 64u64
+priv const VTP_REGION_NONE: u32 = 0xFFFF_FFFFu32
+priv const VTP_REGION_DIM_X: i32 = 8i32
+priv const VTP_REGION_DIM_Y: i32 = 4i32
+priv const VTP_REGION_DIM_Z: i32 = 8i32
+priv const VTP_SECTION_F64: f64 = 16.0f64
+priv const VTP_REGION_X_F64: f64 = 128.0f64
+priv const VTP_REGION_Y_F64: f64 = 64.0f64
+priv const VTP_REGION_Z_F64: f64 = 128.0f64
+priv const VTP_COORD_CLAMP_F64: f64 = 1.0e15f64
+
+/// Linear distance fog parameters uploaded to `FSH_TERRAIN_MDI_*` during `render_pass`.
+@derive(Copy)
+pub struct TerrainFogParams {
+    /// Fog red channel in `[0, 1]`.
+    pub color_r: f32,
+    /// Fog green channel in `[0, 1]`.
+    pub color_g: f32,
+    /// Fog blue channel in `[0, 1]`.
+    pub color_b: f32,
+    /// Fog alpha blend strength in `[0, 1]` (`0` disables fog blending).
+    pub color_a: f32,
+    /// Distance in blocks where fog begins.
+    pub start: f32,
+    /// Distance in blocks where fog reaches `color_a` (`<= start` disables fog).
+    pub end: f32,
+    /// Fog shape (`TERRAIN_FOG_SHAPE_SPHERICAL` or `TERRAIN_FOG_SHAPE_CYLINDRICAL`).
+    pub shape: i32,
+}
+
+/// Returns disabled linear fog parameters (`color_a = 0`, `start = 0`, `end = 0`).
+pub fn TerrainFogParams.none() -> TerrainFogParams {
+    TerrainFogParams {
+        color_r: 0.0f32,
+        color_g: 0.0f32,
+        color_b: 0.0f32,
+        color_a: 0.0f32,
+        start: 0.0f32,
+        end: 0.0f32,
+        shape: TERRAIN_FOG_SHAPE_SPHERICAL,
+    }
+}
+
+/// Returns linear distance fog parameters with explicit RGBA color, `[start, end]`, and shape.
+pub fn TerrainFogParams.linear(
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
+    start: f32,
+    end: f32,
+    shape: i32,
+) -> TerrainFogParams {
+    TerrainFogParams {
+        color_r: color_r,
+        color_g: color_g,
+        color_b: color_b,
+        color_a: color_a,
+        start: start,
+        end: end,
+        shape: shape,
+    }
+}
+
+/// Capacity and allocator configuration for `VesselTerrainPipeline.with_config`.
+@derive(Eq)
+pub struct TerrainPipelineConfig {
+    /// Maximum tracked sections across scheduler and dense cull grid (clamped to `>= 256`).
+    pub max_sections: u64,
+    /// Maximum concurrent `8x4x8` terrain regions (clamped to `>= 1`).
+    pub max_regions: u64,
+    /// Quad count stored in `SharedQuadEbo` (`u32` indices, clamped to `1..=SHARED_QUAD_EBO_MAX_QUADS_U32`).
+    pub shared_ebo_quads: u32,
+    /// Maximum encoded `20 B` MDI draw commands per frame (clamped to `>= 1`).
+    pub max_cmds: u64,
+    /// Maximum encoded `(region, pass)` MDI draw batches per frame (clamped to `>= 1`).
+    pub max_batches: u64,
+    /// Number of `MesherScratch` instances owned by `scratch_pool` (clamped to `>= 1`).
+    pub scratch_count: u64,
+    /// Initial reserved quads per bucket in each `MesherScratch` instance.
+    pub scratch_quads_per_bucket: u64,
+    /// Initial `RegionArena` byte capacity per region (aligned up to `80` bytes).
+    pub region_initial_bytes: u32,
+    /// Maximum `RegionArena` byte capacity per region (aligned down to `80` bytes).
+    pub region_max_bytes: u32,
+    /// Maximum translucent quads per section handled by `TranslucentSubCellSorter`.
+    pub max_translucent_quads: u64,
+}
+
+/// Returns the default `VesselTerrainPipeline` configuration sized for `RD=12` (`4,096` sections).
+pub fn TerrainPipelineConfig.default() -> TerrainPipelineConfig {
+    TerrainPipelineConfig {
+        max_sections: VTP_DEFAULT_MAX_SECTIONS,
+        max_regions: VTP_DEFAULT_MAX_REGIONS,
+        shared_ebo_quads: SHARED_QUAD_EBO_DEFAULT_QUADS,
+        max_cmds: VTP_DEFAULT_MAX_CMDS,
+        max_batches: VTP_DEFAULT_MAX_BATCHES,
+        scratch_count: VTP_DEFAULT_SCRATCH_COUNT,
+        scratch_quads_per_bucket: VTP_DEFAULT_SCRATCH_QUADS,
+        region_initial_bytes: VTP_DEFAULT_REGION_INIT_BYTES,
+        region_max_bytes: VTP_DEFAULT_REGION_MAX_BYTES,
+        max_translucent_quads: VTP_DEFAULT_MAX_TRANSLUCENT_QUADS,
+    }
+}
+
+/// Returns a value copy of `cfg` without requiring implicit `Copy` on the 72-byte config struct.
+@budget(max_heap_allocs: 0)
+pub fn TerrainPipelineConfig.copy_of(cfg: TerrainPipelineConfig) -> TerrainPipelineConfig {
+    TerrainPipelineConfig {
+        max_sections: cfg.max_sections,
+        max_regions: cfg.max_regions,
+        shared_ebo_quads: cfg.shared_ebo_quads,
+        max_cmds: cfg.max_cmds,
+        max_batches: cfg.max_batches,
+        scratch_count: cfg.scratch_count,
+        scratch_quads_per_bucket: cfg.scratch_quads_per_bucket,
+        region_initial_bytes: cfg.region_initial_bytes,
+        region_max_bytes: cfg.region_max_bytes,
+        max_translucent_quads: cfg.max_translucent_quads,
+    }
+}
+
+/// Per-pass rendering telemetry and cumulative upload/VRAM telemetry for `VesselTerrainPipeline`.
+@derive(Eq)
+pub struct TerrainPipelineStats {
+    /// Distinct `8x4x8` region batches submitted in the most recent `render_pass`.
+    pub regions_drawn: u32,
+    /// Loaded renderable `8x4x8` regions in the active dimension rejected by `region_in_frustum`.
+    pub regions_culled: u32,
+    /// Visible sections that contributed at least one quad to the most recent `render_pass`.
+    pub sections_drawn: u32,
+    /// Loaded renderable sections rejected by frustum or cave-graph culling in the last pass.
+    pub sections_culled: u32,
+    /// Cardinal section faces rejected by 6-face normal backface culling in the last pass.
+    pub faces_backface_culled: u32,
+    /// OpenGL multi-draw calls issued in the most recent `render_pass`.
+    pub draw_calls: u32,
+    /// Total quads submitted to OpenGL in the most recent `render_pass`.
+    pub quads_drawn: u64,
+    /// Cumulative immediate-lane section rebuilds committed since `init`.
+    pub rebuilds_immediate: u64,
+    /// Cumulative async-lane section rebuilds committed since `init`.
+    pub rebuilds_async: u64,
+    /// Cumulative vertex bytes uploaded to region VBOs since `init`.
+    pub bytes_uploaded: u64,
+    /// Cumulative stale or out-of-order section commits rejected since `init`.
+    pub stale_dropped: u64,
+    /// Current sum of live allocated `RegionArena` bytes across all active regions.
+    pub vram_used_bytes: u64,
+    /// Current sum of `RegionArena` capacity bytes across all active regions.
+    pub vram_cap_bytes: u64,
+}
+
+/// Returns zero-initialized `TerrainPipelineStats`.
+pub fn TerrainPipelineStats.zero() -> TerrainPipelineStats {
+    TerrainPipelineStats {
+        regions_drawn: 0u32,
+        regions_culled: 0u32,
+        sections_drawn: 0u32,
+        sections_culled: 0u32,
+        faces_backface_culled: 0u32,
+        draw_calls: 0u32,
+        quads_drawn: 0u64,
+        rebuilds_immediate: 0u64,
+        rebuilds_async: 0u64,
+        bytes_uploaded: 0u64,
+        stale_dropped: 0u64,
+        vram_used_bytes: 0u64,
+        vram_cap_bytes: 0u64,
+    }
+}
+
+/// Returns a value copy of `s` without requiring implicit `Copy` on the 80-byte stats struct.
+@budget(max_heap_allocs: 0)
+pub fn TerrainPipelineStats.copy_of(s: TerrainPipelineStats) -> TerrainPipelineStats {
+    TerrainPipelineStats {
+        regions_drawn: s.regions_drawn,
+        regions_culled: s.regions_culled,
+        sections_drawn: s.sections_drawn,
+        sections_culled: s.sections_culled,
+        faces_backface_culled: s.faces_backface_culled,
+        draw_calls: s.draw_calls,
+        quads_drawn: s.quads_drawn,
+        rebuilds_immediate: s.rebuilds_immediate,
+        rebuilds_async: s.rebuilds_async,
+        bytes_uploaded: s.bytes_uploaded,
+        stale_dropped: s.stale_dropped,
+        vram_used_bytes: s.vram_used_bytes,
+        vram_cap_bytes: s.vram_cap_bytes,
+    }
+}
+
+/// Result summary returned by `VesselTerrainPipeline.rebuild_and_upload_budgeted`.
+@derive(Copy, Eq)
+pub struct TerrainRebuildStats {
+    /// Total jobs popped from the scheduler during this call (immediate plus async).
+    pub popped: u32,
+    /// Immediate-lane sections rebuilt and committed during this call.
+    pub immediate_rebuilt: u32,
+    /// Async-lane sections rebuilt and committed during this call.
+    pub async_rebuilt: u32,
+    /// Async-lane jobs re-queued because `UploadBudget` could not fit their byte size.
+    pub deferred_budget: u32,
+    /// Rebuilt sections whose meshes were empty/all-air and had any stale slice freed.
+    pub empty_cleared: u32,
+    /// Popped jobs skipped because `section_provider` returned `false`.
+    pub missing_skipped: u32,
+    /// Rebuilt jobs dropped because their generation was already superseded.
+    pub stale_dropped: u32,
+    /// Vertex bytes uploaded during this call.
+    pub bytes_uploaded: u64,
+    /// Count of `RegionArena` geometric growth operations executed during this call.
+    pub regions_grown: u32,
+    /// Count of `ArenaCopyOp` compaction moves applied during this call.
+    pub copy_ops_applied: u32,
+    /// Rebuilt sections that failed region or arena allocation (prior mesh kept intact).
+    pub alloc_failed: u32,
+}
+
+/// Returns zero-initialized `TerrainRebuildStats`.
+pub fn TerrainRebuildStats.zero() -> TerrainRebuildStats {
+    TerrainRebuildStats {
+        popped: 0u32,
+        immediate_rebuilt: 0u32,
+        async_rebuilt: 0u32,
+        deferred_budget: 0u32,
+        empty_cleared: 0u32,
+        missing_skipped: 0u32,
+        stale_dropped: 0u32,
+        bytes_uploaded: 0u64,
+        regions_grown: 0u32,
+        copy_ops_applied: 0u32,
+        alloc_failed: 0u32,
+    }
+}
+
+/// One `8x4x8` terrain region (`128x64x128` blocks) owned by `VesselTerrainPipeline`.
+pub struct VesselRegionSlot {
+    /// True while this slot owns at least one tracked section.
+    pub active: bool,
+    /// Dimension identifier owning this region.
+    pub dim: i32,
+    /// Region X coordinate (`floor_div(sx, 8)`).
+    pub region_x: i32,
+    /// Region Y coordinate (`floor_div(sy, 4)`).
+    pub region_y: i32,
+    /// Region Z coordinate (`floor_div(sz, 8)`).
+    pub region_z: i32,
+    /// Packed `pack_region_key(region_x, region_y, region_z)` lookup key.
+    pub key: u64,
+    /// TLSF-style O(1) sub-allocator managing `TerrainVertex20` slices in `region_vbo`.
+    pub arena: RegionArena,
+    /// OpenGL `GL_ARRAY_BUFFER` handle backing `arena` (`0` when no GPU buffer is live).
+    pub region_vbo: u32,
+    /// OpenGL vertex array object bound to `region_vbo` and `shared_ebo` (`0` when absent).
+    pub region_vao: u32,
+    /// Static `4 KiB` `std140` `RegionChunkOffsets` UBO bound to slot `6` (`0` when absent).
+    pub origin_ubo: u32,
+    /// Optional sorted `u32` `GL_ELEMENT_ARRAY_BUFFER` for translucent quads (`0` when absent).
+    pub tl_ebo: u32,
+    /// Allocated quad capacity of `tl_ebo` (`index_count = tl_ebo_cap_quads * 6`).
+    pub tl_ebo_cap_quads: u32,
+    /// Number of tracked sections currently loaded inside this region (`0..=256`).
+    pub tracked_sections: u32,
+    /// Number of sections with non-empty uploaded geometry (`0..=256`).
+    pub active_mesh_count: u32,
+    /// Number of translucent sections exceeding `sorter.max_quads` (forces `shared_ebo` fallback).
+    pub tl_overflow_sections: u32,
+    /// CPU-side byte mirror matching `arena.capacity_bytes` for growth and `ArenaCopyOp` replay.
+    priv cpu_vbo: Vec<u8>,
+    /// Per-slot (`0..256`) tracked presence flag.
+    priv sec_tracked: Vec<bool>,
+    /// Per-slot (`0..256`) non-empty mesh presence flag.
+    priv sec_has_mesh: Vec<bool>,
+    /// Per-slot (`0..256`) world section X coordinate.
+    priv sec_sx: Vec<i32>,
+    /// Per-slot (`0..256`) world section Y coordinate.
+    priv sec_sy: Vec<i32>,
+    /// Per-slot (`0..256`) world section Z coordinate.
+    priv sec_sz: Vec<i32>,
+    /// Per-slot (`0..256`) last committed mesh generation.
+    priv sec_gen: Vec<u64>,
+    /// Per-slot (`0..256`) 36-bit symmetric cave-graph visibility mask.
+    priv sec_vis_mask: Vec<u64>,
+    /// Per-slot (`0..256`) extra `SEC_FLAG_BYPASS_MASK` bits (beacon, tall entity, always visible).
+    priv sec_bypass_flags: Vec<u8>,
+    /// Per-slot (`0..256`) live `ArenaSlice` inside `arena` (`ArenaSlice.invalid()` when empty).
+    priv sec_slices: Vec<ArenaSlice>,
+    /// Per-slot (`0..256`) total uploaded quad count.
+    priv sec_total_quads: Vec<u32>,
+    /// Flat `256 * 24` quad counts indexed as `slot * 24 + pass * 6 + face`.
+    priv bucket_quad_counts: Vec<u32>,
+    /// Flat `256 * 24` slice-relative first vertex offsets indexed as `slot * 24 + pass * 6 + face`.
+    priv bucket_first_verts: Vec<u32>,
+    /// Per-slot (`0..256`) last sorted translucent `[0..3]^3` sub-cell key.
+    priv sec_tl_keys: Vec<SubCellKey>,
+    /// Per-slot (`0..256`) starting index inside `tl_quads`.
+    priv sec_tl_start: Vec<u32>,
+    /// Per-slot (`0..256`) translucent quad count stored in `tl_quads` (`0` when absent or overflow).
+    priv sec_tl_count: Vec<u32>,
+    /// Per-slot (`0..256`) starting `u32` element index inside `tl_ebo` (`sec_tl_start * 6`).
+    priv sec_tl_first_idx: Vec<u32>,
+    /// Per-slot (`0..256`) flag set when translucent quad count exceeds `sorter.max_quads`.
+    priv sec_tl_overflow: Vec<bool>,
+    /// Flat packed translucent quad centroids (section-local) and slice-relative base vertices.
+    priv tl_quads: Vec<chunk.TranslucentQuad>,
+}
+
+/// Cached link-time uniform locations for `VSH_TERRAIN_MDI_*` / `FSH_TERRAIN_MDI_*`.
+@derive(Copy, Eq)
+priv struct VtpUniformLocs {
+    /// Cached location of `u_ViewProj`.
+    pub view_proj: i32,
+    /// Cached location of `u_RegionCameraRel`.
+    pub region_camera_rel: i32,
+    /// Cached location of `u_RegionOrigin`.
+    pub region_origin: i32,
+    /// Cached location of `u_OffsetMode`.
+    pub offset_mode: i32,
+    /// Cached location of `u_UseChunkUbo`.
+    pub use_chunk_ubo: i32,
+    /// Cached location of `u_FogShape`.
+    pub fog_shape: i32,
+    /// Cached location of `u_FogColor`.
+    pub fog_color: i32,
+    /// Cached location of `u_FogRange`.
+    pub fog_range: i32,
+    /// Cached location of `u_AlphaCutoff`.
+    pub alpha_cutoff: i32,
+    /// Cached location of `u_MipBias`.
+    pub mip_bias: i32,
+}
+
+priv fn vtp_empty_locs() -> VtpUniformLocs {
+    VtpUniformLocs {
+        view_proj: VTP_UNIFORM_ABSENT,
+        region_camera_rel: VTP_UNIFORM_ABSENT,
+        region_origin: VTP_UNIFORM_ABSENT,
+        offset_mode: VTP_UNIFORM_ABSENT,
+        use_chunk_ubo: VTP_UNIFORM_ABSENT,
+        fog_shape: VTP_UNIFORM_ABSENT,
+        fog_color: VTP_UNIFORM_ABSENT,
+        fog_range: VTP_UNIFORM_ABSENT,
+        alpha_cutoff: VTP_UNIFORM_ABSENT,
+        mip_bias: VTP_UNIFORM_ABSENT,
+    }
+}
+
+/// Unified, zero-allocation steady-state terrain engine facade gluing Vessel's chunk pipeline
+/// with `RegionArena`, `CaveGraphCuller`, `TranslucentSubCellSorter`, and `MdiCommandEncoder`.
+pub struct VesselTerrainPipeline {
+    /// Sanitised pipeline capacity and allocator configuration.
+    pub config: TerrainPipelineConfig,
+    /// Priority mesh scheduler separating immediate player edits from async chunk builds.
+    pub scheduler: chunk.MeshScheduler,
+    /// Reusable pool of `MesherScratch` bucket buffers.
+    pub scratch_pool: chunk.MesherScratchPool,
+    /// Per-frame upload budgeter (uncapped immediate lane, byte/section-capped async lane).
+    pub budget: chunk.UploadBudget,
+    /// Owned `8x4x8` terrain regions (reused across dimension and chunk unloads).
+    pub regions: Vec<VesselRegionSlot>,
+    /// Shared static quad index buffer (`u32` indices) reused across all regions.
+    pub shared_ebo: SharedQuadEbo,
+    /// Two-level coarse-region frustum + monotonic 36-bit cave-graph culler.
+    pub culler: CaveGraphCuller,
+    /// Sub-cell-gated radix sorter for translucent section quads.
+    pub sorter: TranslucentSubCellSorter,
+    /// Zero-allocation encoder emitting `20 B` `DrawElementsIndirectCommand` streams and batches.
+    pub encoder: MdiCommandEncoder,
+    /// Compiled `VSH_TERRAIN_MDI_*` / `FSH_TERRAIN_MDI_*` program handle (`0` when uninitialized).
+    pub shader_program: u32,
+    /// `GL_DRAW_INDIRECT_BUFFER` holding encoded `20 B` commands when `use_mdi` is `true`.
+    pub indirect_buf: u32,
+    /// Byte capacity of `indirect_buf` (`0` when `use_mdi` is `false` or uninitialized).
+    pub indirect_cap_bytes: u64,
+    /// True when initialized for GLSL 430 MDI mode (`false` selects GLSL 410 BaseVertex mode).
+    pub use_mdi: bool,
+    /// When `true`, skips `use_program(shader_program)` so an external shader pack stays bound.
+    pub shader_pack_override: bool,
+    /// True once `init` succeeded and before `destroy`.
+    pub initialized: bool,
+    /// Count of active `8x4x8` region slots currently owning tracked sections.
+    pub active_region_count: u32,
+    /// Count of sections with non-empty uploaded geometry across all dimensions.
+    pub active_sections: u32,
+    /// Most recent `render_pass` and cumulative rebuild/VRAM telemetry.
+    pub stats: TerrainPipelineStats,
+    /// Raw `MdiFrameStats` produced by the most recent `build_mdi_terrain_frame` or encode pass.
+    pub last_frame_stats: MdiFrameStats,
+    /// Cached link-time uniform locations for `shader_program`.
+    priv locs: VtpUniformLocs,
+    /// Single heap-backed `PaddedSection18` staging slot passed into `section_provider`.
+    priv section_scratch: Vec<chunk.PaddedSection18>,
+    /// Reusable packed `TerrainVertex20` staging bytes for `rebuild_and_upload_budgeted`.
+    priv upload_staging: Vec<u8>,
+    /// Reusable `ArenaCopyOp` buffer (`512` entries) for `RegionArena.alloc_auto_with_ops`.
+    priv copy_ops: Vec<ArenaCopyOp>,
+    /// Reusable `TranslucentQuad` staging buffer populated while converting pass `3`.
+    priv tl_build_scratch: Vec<chunk.TranslucentQuad>,
+    /// Reusable scratch buffer for `TranslucentSubCellSorter.sort_section_if_needed`.
+    priv tl_idx_scratch: Vec<u32>,
+    /// Reusable LE byte buffer mirroring `tl_idx_scratch` for `update_buffer` uploads.
+    priv tl_byte_scratch: Vec<u8>,
+    /// Reusable `MeshJob` pop buffer (`64` entries).
+    priv job_scratch: Vec<chunk.MeshJob>,
+    /// Reusable bucket input slice passed into `build_mdi_terrain_frame` / `MdiCommandEncoder.encode`.
+    priv scratch_inputs: Vec<MdiSectionBucketInput>,
+    /// Reusable flag array tracking whether a region slot is visible in the current `render_pass`.
+    priv reg_visible: Vec<bool>,
+    /// Reusable per-region distance sort keys updated in `render_pass`.
+    priv reg_dist_keys: Vec<u32>,
+    /// Cached dense cull grid dimension identifier.
+    priv cull_grid_dim: i32,
+    /// True when the cached dense cull grid needs refresh before rendering `cull_grid_dim`.
+    priv cull_grid_dirty: bool,
+    /// True when all loaded sections in `cull_grid_dim` fit densely inside `culler.max_sections`.
+    priv cull_grid_dense: bool,
+    /// Cached dense bounding grid for `cull_grid_dim`.
+    priv cull_grid: CullGridBounds,
+    /// Number of cells (`dim_x * dim_y * dim_z`) in `cull_grid`.
+    priv cull_grid_total: u64,
+    /// Dense `vis_masks` SoA column (length `config.max_sections`).
+    priv grid_vis_masks: Vec<u64>,
+    /// Dense `section_flags` SoA column (length `config.max_sections`).
+    priv grid_section_flags: Vec<u8>,
+    /// Dense `bypass_indices` list (capacity `config.max_sections`).
+    priv grid_bypass_indices: Vec<u32>,
+    /// Active count inside `grid_bypass_indices`.
+    priv grid_bypass_count: u64,
+    /// Dense `sec_region_ids` SoA column (length `config.max_sections`).
+    priv grid_region_ids: Vec<u32>,
+    /// Dense `sec_slots` SoA column (length `config.max_sections`).
+    priv grid_slots: Vec<u8>,
+    /// Dense `sec_region_dist_keys` SoA column (length `config.max_sections`).
+    priv grid_region_dist_keys: Vec<u32>,
+    /// Dense `sec_dist_keys` SoA column (length `config.max_sections`).
+    priv grid_dist_keys: Vec<u32>,
+    /// Dense `bucket_quad_counts` SoA column (length `config.max_sections * 28`).
+    priv grid_bucket_quads: Vec<u32>,
+    /// Dense `bucket_base_verts` SoA column (length `config.max_sections * 28`).
+    priv grid_bucket_base_verts: Vec<i32>,
+    /// Dense `bucket_first_indices` SoA column (length `config.max_sections * 28`).
+    priv grid_bucket_first_indices: Vec<u32>,
+}
+
+priv fn vtp_align_up_u32(val: u32, align: u32) -> u32 {
+    if val == 0u32 {
+        return align
+    }
+    let rem: u32 = val % align
+    if rem == 0u32 {
+        val
+    } else if val > VTP_ARENA_MAX_LIMIT_BYTES - (align - rem) {
+        VTP_ARENA_MAX_LIMIT_BYTES
+    } else {
+        val + (align - rem)
+    }
+}
+
+priv fn vtp_align_down_u32(val: u32, align: u32) -> u32 {
+    let clamped: u32 = std.num.min<u32>(val, VTP_ARENA_MAX_LIMIT_BYTES)
+    clamped - (clamped % align)
+}
+
+priv fn vtp_sanitize_config(raw: TerrainPipelineConfig) -> TerrainPipelineConfig {
+    let max_sec: u64 = std.num.clamp<u64>(raw.max_sections, VTP_MIN_MAX_SECTIONS, chunk.MAX_SCHEDULER_SECTIONS)
+    let max_reg: u64 = std.num.clamp<u64>(raw.max_regions, 1u64, 4096u64)
+    let ebo_q: u32 = std.num.clamp<u32>(raw.shared_ebo_quads, 1u32, SHARED_QUAD_EBO_MAX_QUADS_U32)
+    let max_cmds: u64 = std.num.clamp<u64>(raw.max_cmds, 1u64, MDI_MAX_COMMANDS.to_u64())
+    let max_batches: u64 = std.num.clamp<u64>(raw.max_batches, 1u64, 65_536u64)
+    let sc_cnt: u64 = std.num.clamp<u64>(raw.scratch_count, 1u64, 64u64)
+    let sc_quads: u64 = std.num.min<u64>(raw.scratch_quads_per_bucket, chunk.FAST_MAX_QUADS_PER_BUCKET)
+    let init_b: u32 = vtp_align_up_u32(raw.region_initial_bytes, VTP_ARENA_ALIGN_BYTES)
+    let max_b_raw: u32 = vtp_align_down_u32(raw.region_max_bytes, VTP_ARENA_ALIGN_BYTES)
+    let max_b: u32 = if max_b_raw < init_b { init_b } else { max_b_raw }
+    let max_tl: u64 = std.num.clamp<u64>(raw.max_translucent_quads, 1u64, 65_536u64)
+    TerrainPipelineConfig {
+        max_sections: max_sec,
+        max_regions: max_reg,
+        shared_ebo_quads: ebo_q,
+        max_cmds: max_cmds,
+        max_batches: max_batches,
+        scratch_count: sc_cnt,
+        scratch_quads_per_bucket: sc_quads,
+        region_initial_bytes: init_b,
+        region_max_bytes: max_b,
+        max_translucent_quads: max_tl,
+    }
+}
+
+priv fn vtp_empty_bucket_input() -> MdiSectionBucketInput {
+    MdiSectionBucketInput {
+        region_id: 0u32,
+        section_slot: 0u8,
+        render_pass: 0u8,
+        facing: 0u8,
+        first_index: 0u32,
+        quad_count: 0u32,
+        base_vertex: 0i32,
+        region_dist_key: 0u32,
+        section_dist_key: 0u32,
+    }
+}
+
+/// Converts a `[0, 16]`-block normalized `u16` coordinate from `chunk.FastTerrainVertex`
+/// into `TerrainVertex20`'s `[-8, 24]`-block `u16` coordinate (`(x + 8) * 2048`).
+@budget(max_heap_allocs: 0)
+pub fn fast_pos_u16_to_tv20_u16(raw: u16) -> u16 {
+    let scaled: u32 = (raw.to_u32() * 32_768u32 + 32_767u32) / 65_535u32
+    (scaled + 16_384u32).to_u16()
+}
+
+/// Converts a `20 B` `chunk.FastTerrainVertex` emitted by `mesh_section_fast` into a `20 B`
+/// `TerrainVertex20` matching `VSH_TERRAIN_MDI_430` and `VSH_TERRAIN_MDI_410`.
+@budget(max_heap_allocs: 0)
+pub fn fast_vertex_to_terrain_vertex20(
+    vert: chunk.FastTerrainVertex,
+    pass: TerrainRenderPass,
+    section_slot: u8,
+) -> TerrainVertex20 {
+    TerrainVertex20 {
+        pos_x: fast_pos_u16_to_tv20_u16(vert.pos_x),
+        pos_y: fast_pos_u16_to_tv20_u16(vert.pos_y),
+        pos_z: fast_pos_u16_to_tv20_u16(vert.pos_z),
+        pos_pad: 0u16,
+        color_abgr8: vert.color_abgr8,
+        uv_u: vert.u,
+        uv_v: vert.v,
+        light_block: std.num.min<u8>(vert.light_block, 240u8),
+        light_sky: std.num.min<u8>(vert.light_sky, 240u8),
+        material_bits: terrain_material_bits_for_pass(vert.facing, pass),
+        chunk_draw_id: section_slot,
+    }
+}
+
+/// Computes the camera-relative `f32` origin `(region_block - cam)` of region `(rx, ry, rz)`
+/// using `f64` subtraction before narrowing so coordinates stay jitter-free past `10,000,000`.
+pub fn compute_region_origin_rel(
+    rx: i32,
+    ry: i32,
+    rz: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> Option<(f32, f32, f32)> {
+    region_camera_rel(rx, ry, rz, cam_x, cam_y, cam_z)
+}
+
+/// Copies the `16x16` face halo strip for `face` (`chunk.FACE_*`) from `src` into `dst`
+/// by delegating directly to `chunk.copy_neighbor_face_halo`.
+pub fn copy_section_face_halo(
+    mut dst: chunk.PaddedSection18,
+    face: u8,
+    src: chunk.PaddedSection18,
+) -> bool {
+    chunk.copy_neighbor_face_halo(mut dst, face, src)
+}
+
+priv fn vtp_new_region_slot(cfg: TerrainPipelineConfig) -> VesselRegionSlot {
+    VesselRegionSlot {
+        active: false,
+        dim: 0i32,
+        region_x: 0i32,
+        region_y: 0i32,
+        region_z: 0i32,
+        key: 0u64,
+        arena: RegionArena.with_config(
+            cfg.region_initial_bytes,
+            cfg.region_max_bytes,
+            VTP_ARENA_ALIGN_BYTES,
+            REGION_ARENA_DEFAULT_NODE_CAP,
+        ),
+        region_vbo: 0u32,
+        region_vao: 0u32,
+        origin_ubo: 0u32,
+        tl_ebo: 0u32,
+        tl_ebo_cap_quads: 0u32,
+        tracked_sections: 0u32,
+        active_mesh_count: 0u32,
+        tl_overflow_sections: 0u32,
+        cpu_vbo: Vec.new<u8>(),
+        sec_tracked: Vec.filled<bool>(VTP_SECTIONS_PER_REGION, false),
+        sec_has_mesh: Vec.filled<bool>(VTP_SECTIONS_PER_REGION, false),
+        sec_sx: Vec.filled<i32>(VTP_SECTIONS_PER_REGION, 0i32),
+        sec_sy: Vec.filled<i32>(VTP_SECTIONS_PER_REGION, 0i32),
+        sec_sz: Vec.filled<i32>(VTP_SECTIONS_PER_REGION, 0i32),
+        sec_gen: Vec.filled<u64>(VTP_SECTIONS_PER_REGION, 0u64),
+        sec_vis_mask: Vec.filled<u64>(VTP_SECTIONS_PER_REGION, CAVE_VIS_ALL),
+        sec_bypass_flags: Vec.filled<u8>(VTP_SECTIONS_PER_REGION, 0u8),
+        sec_slices: Vec.filled<ArenaSlice>(VTP_SECTIONS_PER_REGION, ArenaSlice.invalid()),
+        sec_total_quads: Vec.filled<u32>(VTP_SECTIONS_PER_REGION, 0u32),
+        bucket_quad_counts: Vec.filled<u32>(VTP_SECTIONS_PER_REGION * VTP_FAST_BUCKETS, 0u32),
+        bucket_first_verts: Vec.filled<u32>(VTP_SECTIONS_PER_REGION * VTP_FAST_BUCKETS, 0u32),
+        sec_tl_keys: Vec.filled<SubCellKey>(VTP_SECTIONS_PER_REGION, SubCellKey.invalid()),
+        sec_tl_start: Vec.filled<u32>(VTP_SECTIONS_PER_REGION, 0u32),
+        sec_tl_count: Vec.filled<u32>(VTP_SECTIONS_PER_REGION, 0u32),
+        sec_tl_first_idx: Vec.filled<u32>(VTP_SECTIONS_PER_REGION, 0u32),
+        sec_tl_overflow: Vec.filled<bool>(VTP_SECTIONS_PER_REGION, false),
+        tl_quads: Vec.new<chunk.TranslucentQuad>(),
+    }
+}
+
+/// Creates an uninitialized `VesselTerrainPipeline` using `TerrainPipelineConfig.default()`.
+pub fn VesselTerrainPipeline.new() -> VesselTerrainPipeline {
+    VesselTerrainPipeline.with_config(TerrainPipelineConfig.default())
+}
+
+/// Creates an uninitialized `VesselTerrainPipeline` with explicit capacity configuration.
+pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> VesselTerrainPipeline {
+    let cfg: TerrainPipelineConfig = vtp_sanitize_config(raw_cfg)
+    let sec_scratch: Vec<chunk.PaddedSection18> = Vec.with_capacity<chunk.PaddedSection18>(1u64)
+    sec_scratch.push(chunk.PaddedSection18.new())
+    let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(cfg.max_cmds, cfg.max_batches)
+    enc.index_bytes = 4u32
+    enc.max_shared_quads = cfg.shared_ebo_quads
+    let empty_grid: CullGridBounds = CullGridBounds {
+        origin_sx: 0i32,
+        origin_sy: 0i32,
+        origin_sz: 0i32,
+        dim_x: 0u32,
+        dim_y: 0u32,
+        dim_z: 0u32,
+    }
+    VesselTerrainPipeline {
+        config: TerrainPipelineConfig.copy_of(cfg),
+        scheduler: chunk.MeshScheduler.new(cfg.max_sections),
+        scratch_pool: chunk.MesherScratchPool.new(cfg.scratch_count, cfg.scratch_quads_per_bucket),
+        budget: chunk.UploadBudget.default(),
+        regions: Vec.new<VesselRegionSlot>(),
+        shared_ebo: SharedQuadEbo.new(),
+        culler: CaveGraphCuller.with_capacity(cfg.max_sections, cfg.max_regions),
+        sorter: TranslucentSubCellSorter.with_capacity(cfg.max_translucent_quads),
+        encoder: move enc,
+        shader_program: 0u32,
+        indirect_buf: 0u32,
+        indirect_cap_bytes: 0u64,
+        use_mdi: false,
+        shader_pack_override: false,
+        initialized: false,
+        active_region_count: 0u32,
+        active_sections: 0u32,
+        stats: TerrainPipelineStats.zero(),
+        last_frame_stats: MdiFrameStats.new(),
+        locs: vtp_empty_locs(),
+        section_scratch: move sec_scratch,
+        upload_staging: Vec.new<u8>(),
+        copy_ops: Vec.filled<ArenaCopyOp>(VTP_COPY_OPS_CAP, ArenaCopyOp.zero()),
+        tl_build_scratch: Vec.new<chunk.TranslucentQuad>(),
+        tl_idx_scratch: Vec.filled<u32>(cfg.max_translucent_quads * 6u64, 0u32),
+        tl_byte_scratch: Vec.filled<u8>(cfg.max_translucent_quads * 24u64, 0u8),
+        job_scratch: Vec.filled<chunk.MeshJob>(VTP_JOB_BATCH_CAP, chunk.MeshJob.empty()),
+        scratch_inputs: Vec.filled<MdiSectionBucketInput>(cfg.max_cmds, vtp_empty_bucket_input()),
+        reg_visible: Vec.filled<bool>(cfg.max_regions, false),
+        reg_dist_keys: Vec.filled<u32>(cfg.max_regions, 0u32),
+        cull_grid_dim: 0i32,
+        cull_grid_dirty: true,
+        cull_grid_dense: false,
+        cull_grid: empty_grid,
+        cull_grid_total: 0u64,
+        grid_vis_masks: Vec.filled<u64>(cfg.max_sections, CAVE_VIS_ALL),
+        grid_section_flags: Vec.filled<u8>(cfg.max_sections, 0u8),
+        grid_bypass_indices: Vec.filled<u32>(cfg.max_sections, 0u32),
+        grid_bypass_count: 0u64,
+        grid_region_ids: Vec.filled<u32>(cfg.max_sections, 0u32),
+        grid_slots: Vec.filled<u8>(cfg.max_sections, 0u8),
+        grid_region_dist_keys: Vec.filled<u32>(cfg.max_sections, 0u32),
+        grid_dist_keys: Vec.filled<u32>(cfg.max_sections, 0u32),
+        grid_bucket_quads: Vec.filled<u32>(cfg.max_sections * VTP_GRID_BUCKETS, 0u32),
+        grid_bucket_base_verts: Vec.filled<i32>(cfg.max_sections * VTP_GRID_BUCKETS, 0i32),
+        grid_bucket_first_indices: Vec.filled<u32>(cfg.max_sections * VTP_GRID_BUCKETS, 0u32),
+    }
+}
+
+priv fn vtp_destroy_region_gpu(mut reg: VesselRegionSlot) needs { gl_api.GlDispatch } {
+    if reg.region_vao != 0u32 {
+        gl_api.GlDispatch.delete_vao(reg.region_vao)
+        reg.region_vao = 0u32
+    }
+    if reg.arena.gpu_buf != 0u32 {
+        RegionArena.destroy_gpu(mut reg.arena)
+        reg.region_vbo = 0u32
+    } else if reg.region_vbo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(reg.region_vbo)
+        reg.region_vbo = 0u32
+    }
+    if reg.origin_ubo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(reg.origin_ubo)
+        reg.origin_ubo = 0u32
+    }
+    if reg.tl_ebo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(reg.tl_ebo)
+        reg.tl_ebo = 0u32
+    }
+    reg.tl_ebo_cap_quads = 0u32
+}
+
+priv fn vtp_reset_region_slot(mut reg: VesselRegionSlot, cfg: TerrainPipelineConfig) needs { gl_api.GlDispatch } {
+    vtp_destroy_region_gpu(mut reg)
+    reg.active = false
+    reg.dim = 0i32
+    reg.region_x = 0i32
+    reg.region_y = 0i32
+    reg.region_z = 0i32
+    reg.key = 0u64
+    reg.arena = RegionArena.with_config(
+        cfg.region_initial_bytes,
+        cfg.region_max_bytes,
+        VTP_ARENA_ALIGN_BYTES,
+        REGION_ARENA_DEFAULT_NODE_CAP,
+    )
+    reg.tracked_sections = 0u32
+    reg.active_mesh_count = 0u32
+    reg.tl_overflow_sections = 0u32
+    reg.cpu_vbo.clear()
+    let s: u64 = 0u64
+    while s < VTP_SECTIONS_PER_REGION {
+        reg.sec_tracked[s] = false
+        reg.sec_has_mesh[s] = false
+        reg.sec_sx[s] = 0i32
+        reg.sec_sy[s] = 0i32
+        reg.sec_sz[s] = 0i32
+        reg.sec_gen[s] = 0u64
+        reg.sec_vis_mask[s] = CAVE_VIS_ALL
+        reg.sec_bypass_flags[s] = 0u8
+        reg.sec_slices[s] = ArenaSlice.invalid()
+        reg.sec_total_quads[s] = 0u32
+        reg.sec_tl_keys[s] = SubCellKey.invalid()
+        reg.sec_tl_start[s] = 0u32
+        reg.sec_tl_count[s] = 0u32
+        reg.sec_tl_first_idx[s] = 0u32
+        reg.sec_tl_overflow[s] = false
+        s += 1u64
+    }
+    let b: u64 = 0u64
+    let bn: u64 = reg.bucket_quad_counts.len()
+    while b < bn {
+        reg.bucket_quad_counts[b] = 0u32
+        reg.bucket_first_verts[b] = 0u32
+        b += 1u64
+    }
+    reg.tl_quads.clear()
+}
+
+priv fn vtp_query_uniform_locs(prog: u32) -> VtpUniformLocs needs { gl_api.GlDispatch } {
+    VtpUniformLocs {
+        view_proj: gl_api.GlDispatch.query_uniform_loc(prog, "u_ViewProj"),
+        region_camera_rel: gl_api.GlDispatch.query_uniform_loc(prog, "u_RegionCameraRel"),
+        region_origin: gl_api.GlDispatch.query_uniform_loc(prog, "u_RegionOrigin"),
+        offset_mode: gl_api.GlDispatch.query_uniform_loc(prog, "u_OffsetMode"),
+        use_chunk_ubo: gl_api.GlDispatch.query_uniform_loc(prog, "u_UseChunkUbo"),
+        fog_shape: gl_api.GlDispatch.query_uniform_loc(prog, "u_FogShape"),
+        fog_color: gl_api.GlDispatch.query_uniform_loc(prog, "u_FogColor"),
+        fog_range: gl_api.GlDispatch.query_uniform_loc(prog, "u_FogRange"),
+        alpha_cutoff: gl_api.GlDispatch.query_uniform_loc(prog, "u_AlphaCutoff"),
+        mip_bias: gl_api.GlDispatch.query_uniform_loc(prog, "u_MipBias"),
+    }
+}
+
+priv fn vtp_sync_vram_stats(mut pipe: VesselTerrainPipeline) {
+    let used: u64 = 0u64
+    let cap: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pipe.regions.len() {
+        if pipe.regions[i].active && pipe.regions[i].region_vbo != 0u32 {
+            used = prim.sat_add_u64(used, pipe.regions[i].arena.used_bytes.to_u64())
+            cap = prim.sat_add_u64(cap, pipe.regions[i].arena.gpu_capacity_bytes.to_u64())
+        }
+        i += 1u64
+    }
+    pipe.stats.vram_used_bytes = used
+    pipe.stats.vram_cap_bytes = cap
+}
+
+/// Initializes OpenGL resources for `pipe`: compiles the GLSL 430 (MDI) or GLSL 410
+/// (macOS BaseVertex) shader pair via `select_terrain_mdi_shaders`, binds canonical UBO and
+/// sampler units, initializes `SharedQuadEbo`, allocates `indirect_buf` when `use_mdi` is
+/// `true`, caches uniform locations, and resets telemetry cleanly.
+///
+/// Safe to call repeatedly; rolls back all partial allocations on failure with zero leaked handles.
+pub fn VesselTerrainPipeline.init(
+    mut pipe: VesselTerrainPipeline,
+    use_mdi: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    VesselTerrainPipeline.destroy(mut pipe)
+    pipe.stats = TerrainPipelineStats.zero()
+    pipe.last_frame_stats = MdiFrameStats.new()
+
+    let probe: [u8; 1] = [0u8; 1]
+    if gl_api.GlDispatch.vendor_info(mut probe) < 0i32 {
+        return false
+    }
+
+    let shader_caps: u32 = if use_mdi { MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT } else { 0u32 }
+    let shaders: (str, str) = select_terrain_mdi_shaders(shader_caps)
+    let err_buf: [u8; 1024] = [0u8; 1024]
+    let prog: u32 = gl_api.GlDispatch.compile_program(shaders.0, shaders.1, mut err_buf)
+    if prog == 0u32 {
+        return false
+    }
+    bind_program_terrain_mdi(prog)
+
+    if !SharedQuadEbo.init_gpu(mut pipe.shared_ebo, pipe.config.shared_ebo_quads, 4u32) {
+        gl_api.GlDispatch.delete_program(prog)
+        return false
+    }
+
+    let ind_buf: u32 = 0u32
+    let ind_cap: u64 = 0u64
+    if use_mdi {
+        ind_cap = pipe.config.max_cmds * MDI_ELEMENTS_COMMAND_BYTES
+        ind_buf = gl_api.GlDispatch.create_indirect_buffer(ind_cap)
+        if ind_buf == 0u32 {
+            SharedQuadEbo.destroy_gpu(mut pipe.shared_ebo)
+            gl_api.GlDispatch.delete_program(prog)
+            return false
+        }
+    }
+
+    pipe.shader_program = prog
+    pipe.indirect_buf = ind_buf
+    pipe.indirect_cap_bytes = ind_cap
+    pipe.use_mdi = use_mdi
+    pipe.locs = vtp_query_uniform_locs(prog)
+    pipe.encoder.index_bytes = pipe.shared_ebo.index_bytes
+    pipe.encoder.max_shared_quads = pipe.shared_ebo.quad_count
+    pipe.initialized = true
+    pipe.cull_grid_dirty = true
+    vtp_sync_vram_stats(mut pipe)
+    true
+}
+
+/// Deletes the shader program, `SharedQuadEbo`, `indirect_buf`, and every region VBO, VAO,
+/// origin UBO, and translucent EBO (`0` leaked GL handles). Safe to call repeatedly.
+pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl_api.GlDispatch } {
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+    let i: u64 = 0u64
+    while i < pipe.regions.len() {
+        vtp_reset_region_slot(mut pipe.regions[i], cfg)
+        i += 1u64
+    }
+    if pipe.indirect_buf != 0u32 {
+        gl_api.GlDispatch.delete_buffer(pipe.indirect_buf)
+        pipe.indirect_buf = 0u32
+    }
+    pipe.indirect_cap_bytes = 0u64
+    SharedQuadEbo.destroy_gpu(mut pipe.shared_ebo)
+    if pipe.shader_program != 0u32 {
+        gl_api.GlDispatch.delete_program(pipe.shader_program)
+        pipe.shader_program = 0u32
+    }
+    pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
+    pipe.active_region_count = 0u32
+    pipe.active_sections = 0u32
+    pipe.locs = vtp_empty_locs()
+    pipe.use_mdi = false
+    pipe.initialized = false
+    pipe.cull_grid_dirty = true
+    pipe.cull_grid_dense = false
+    pipe.cull_grid_total = 0u64
+    pipe.grid_bypass_count = 0u64
+    pipe.stats.vram_used_bytes = 0u64
+    pipe.stats.vram_cap_bytes = 0u64
+}
+
+/// Updates the scheduler camera section coordinate used for immediate-lane Chebyshev checks.
+pub fn VesselTerrainPipeline.set_camera(
+    mut pipe: VesselTerrainPipeline,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) {
+    pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
+}
+
+/// Marks section `key` dirty in `pipe.scheduler` (immediate lane when `immediate` is `true`
+/// and within `chunk.IMMEDIATE_CHEBYSHEV_RADIUS`, otherwise async). Returns the assigned
+/// monotonic generation, or `0` when the scheduler is full.
+pub fn VesselTerrainPipeline.ingest_section_data(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    immediate: bool,
+) -> u64 {
+    if immediate {
+        chunk.mark_dirty_immediate(mut pipe.scheduler, key)
+    } else {
+        chunk.mark_dirty_async(mut pipe.scheduler, key)
+    }
+}
+
+/// Unpacks a uniform single-value section into `dst` via `chunk.unpack_section_single_val`
+/// and marks `key` dirty in `pipe.scheduler`.
+pub fn VesselTerrainPipeline.ingest_section_single_val(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    mut dst: chunk.PaddedSection18,
+    state_id: u16,
+    flags: u8,
+    light: u8,
+    tint: u32,
+    immediate: bool,
+) -> u64 {
+    chunk.unpack_section_single_val(mut dst, state_id, flags, light, tint)
+    VesselTerrainPipeline.ingest_section_data(mut pipe, key, immediate)
+}
+
+/// Unpacks a Minecraft `1.7.10` `ExtendedBlockStorage` section into `dst` via
+/// `chunk.unpack_section_mc17` and marks `key` dirty on success (returns `0` on invalid input).
+pub fn VesselTerrainPipeline.ingest_section_mc17(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    mut dst: chunk.PaddedSection18,
+    lsb_4096: [u8],
+    meta_2048: [u8],
+    add_opt: [u8],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    palette_lut: [u16],
+    flags_lut: [u8],
+    tint_lut: [u32],
+    immediate: bool,
+) -> u64 {
+    if !chunk.unpack_section_mc17(
+        mut dst,
+        lsb_4096,
+        meta_2048,
+        add_opt,
+        block_light_2048,
+        sky_light_2048,
+        palette_lut,
+        flags_lut,
+        tint_lut,
+    ) {
+        return 0u64
+    }
+    VesselTerrainPipeline.ingest_section_data(mut pipe, key, immediate)
+}
+
+/// Unpacks a Minecraft `1.21.1` / `26.1.2` `SimpleBitStorage` section into `dst` via
+/// `chunk.unpack_section_mc21` and marks `key` dirty on success (returns `0` on invalid input).
+pub fn VesselTerrainPipeline.ingest_section_mc21(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    mut dst: chunk.PaddedSection18,
+    bits_per_entry: u8,
+    data_u64: [u64],
+    palette_len: u32,
+    palette_lut: [u16],
+    flags_lut: [u8],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    uniform_block_light: u8,
+    uniform_sky_light: u8,
+    biome_tint_64: [u32],
+    immediate: bool,
+) -> u64 {
+    if !chunk.unpack_section_mc21(
+        mut dst,
+        bits_per_entry,
+        data_u64,
+        palette_len,
+        palette_lut,
+        flags_lut,
+        block_light_2048,
+        sky_light_2048,
+        uniform_block_light,
+        uniform_sky_light,
+        biome_tint_64,
+    ) {
+        return 0u64
+    }
+    VesselTerrainPipeline.ingest_section_data(mut pipe, key, immediate)
+}
+
+/// Marks the section containing world block `(bx, by, bz)` in `dim` dirty along with any
+/// halo-sharing boundary neighbors by delegating to `chunk.mark_block_dirty_with_halos`.
+pub fn VesselTerrainPipeline.mark_block_dirty(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    immediate: bool,
+) -> u32 {
+    chunk.mark_block_dirty_with_halos(mut pipe.scheduler, dim, bx, by, bz, immediate)
+}
+
+/// Sets optional `SEC_FLAG_BYPASS_MASK` bits (beacon, tall entity, always visible) on a tracked
+/// section `key`. Returns `true` when the section was found and updated.
+pub fn VesselTerrainPipeline.set_section_bypass_flags(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    flags: u8,
+) -> bool {
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
+    let ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, rkey)
+    if ri == VTP_REGION_NONE {
+        return false
+    }
+    let slot: u64 = chunk.region_section_slot(key.sx, key.sy, key.sz).to_u64()
+    if !pipe.regions[ri.to_u64()].sec_tracked[slot] {
+        return false
+    }
+    vtp_region_set_bypass_flags(mut pipe.regions[ri.to_u64()], slot, flags)
+    pipe.cull_grid_dirty = true
+    true
+}
+
+priv fn vtp_region_set_bypass_flags(mut reg: VesselRegionSlot, slot: u64, flags: u8) {
+    reg.sec_bypass_flags[slot] = flags & SEC_FLAG_BYPASS_MASK
+}
+
+priv fn vtp_region_record_section_meta(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    key: chunk.SectionKey,
+    generation: u64,
+    mask_clean: u64,
+    total_quads: u32,
+    has_mesh: bool,
+) {
+    if !reg.sec_tracked[slot] {
+        reg.sec_tracked[slot] = true
+        reg.tracked_sections += 1u32
+    }
+    reg.sec_has_mesh[slot] = has_mesh
+    reg.sec_sx[slot] = key.sx
+    reg.sec_sy[slot] = key.sy
+    reg.sec_sz[slot] = key.sz
+    reg.sec_gen[slot] = generation
+    reg.sec_vis_mask[slot] = mask_clean
+    reg.sec_total_quads[slot] = total_quads
+}
+
+priv fn vtp_region_write_buckets(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    quad_counts: [u32],
+    first_verts: [u32],
+) {
+    let bbase: u64 = slot * VTP_FAST_BUCKETS
+    let b: u64 = 0u64
+    while b < VTP_FAST_BUCKETS {
+        reg.bucket_quad_counts[bbase + b] = quad_counts[b]
+        reg.bucket_first_verts[bbase + b] = first_verts[b]
+        b += 1u64
+    }
+}
+
+priv fn vtp_region_clear_tracked(mut reg: VesselRegionSlot, slot: u64) {
+    reg.sec_tracked[slot] = false
+    reg.sec_gen[slot] = 0u64
+    reg.sec_vis_mask[slot] = CAVE_VIS_ALL
+    reg.sec_bypass_flags[slot] = 0u8
+    if reg.tracked_sections > 0u32 {
+        reg.tracked_sections -= 1u32
+    }
+}
+
+priv fn vtp_find_region(regs: [VesselRegionSlot], dim: i32, rkey: u64) -> u32 {
+    let i: u64 = 0u64
+    while i < regs.len() {
+        if regs[i].active && regs[i].dim == dim && regs[i].key == rkey {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    VTP_REGION_NONE
+}
+
+priv fn vtp_acquire_region(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    rx: i32,
+    ry: i32,
+    rz: i32,
+) -> u32 {
+    let rkey: u64 = pack_region_key(rx, ry, rz)
+    let existing: u32 = vtp_find_region(pipe.regions.view_of(), dim, rkey)
+    if existing != VTP_REGION_NONE {
+        return existing
+    }
+    let free_idx: u32 = VTP_REGION_NONE
+    let i: u64 = 0u64
+    while i < pipe.regions.len() {
+        if !pipe.regions[i].active {
+            free_idx = i.to_u32()
+            break
+        }
+        i += 1u64
+    }
+    if free_idx == VTP_REGION_NONE {
+        if pipe.regions.len() >= pipe.config.max_regions {
+            return VTP_REGION_NONE
+        }
+        let slot_val: VesselRegionSlot = vtp_new_region_slot(pipe.config)
+        free_idx = pipe.regions.len().to_u32()
+        pipe.regions.push(move slot_val)
+    }
+    let fi: u64 = free_idx.to_u64()
+    pipe.regions[fi].active = true
+    pipe.regions[fi].dim = dim
+    pipe.regions[fi].region_x = rx
+    pipe.regions[fi].region_y = ry
+    pipe.regions[fi].region_z = rz
+    pipe.regions[fi].key = rkey
+    pipe.active_region_count += 1u32
+    free_idx
+}
+
+priv fn vtp_pack_static_region_origins(mut out_4096: [u8]) {
+    let slot: u32 = 0u32
+    while slot < 256u32 {
+        let lx: f32 = ((slot & 7u32) * 16u32).to_f32()
+        let lz: f32 = (((slot >> 3u32) & 7u32) * 16u32).to_f32()
+        let ly: f32 = (((slot >> 6u32) & 3u32) * 16u32).to_f32()
+        let off: u64 = slot.to_u64() * 16u64
+        let _0: bool = prim.write_f32_le(mut out_4096, off, lx)
+        let _1: bool = prim.write_f32_le(mut out_4096, off + 4u64, ly)
+        let _2: bool = prim.write_f32_le(mut out_4096, off + 8u64, lz)
+        let _3: bool = prim.write_f32_le(mut out_4096, off + 12u64, 0.0f32)
+        slot += 1u32
+    }
+}
+
+priv fn vtp_ensure_u8_len(mut buf: Vec<u8>, target: u64) {
+    let cur: u64 = buf.len()
+    if cur < target {
+        buf.reserve_u8(target - cur)
+        let i: u64 = cur
+        while i < target {
+            buf.push(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn vtp_ensure_region_gpu(
+    mut reg: VesselRegionSlot,
+    shared_ebo_buf: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if shared_ebo_buf == 0u32 {
+        return false
+    }
+    if reg.region_vbo != 0u32 && reg.region_vao != 0u32 && reg.origin_ubo != 0u32 {
+        return true
+    }
+    let created_vbo: bool = false
+    if reg.arena.gpu_buf == 0u32 {
+        if !RegionArena.init_gpu(mut reg.arena) {
+            return false
+        }
+        reg.region_vbo = reg.arena.gpu_buf
+        created_vbo = true
+    } else if reg.region_vbo == 0u32 {
+        reg.region_vbo = reg.arena.gpu_buf
+    }
+    let created_ubo: bool = false
+    if reg.origin_ubo == 0u32 {
+        let ubo: u32 = gl_api.GlDispatch.create_buffer(
+            TERRAIN_ORIGIN_UBO_BYTES.to_u64(),
+            gl_api.GL_STATIC_DRAW,
+        )
+        if ubo == 0u32 {
+            if created_vbo {
+                RegionArena.destroy_gpu(mut reg.arena)
+                reg.region_vbo = 0u32
+            }
+            return false
+        }
+        let ubo_bytes: [u8; 4096] = [0u8; 4096]
+        vtp_pack_static_region_origins(mut ubo_bytes)
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.update_buffer(ubo, gl_api.GL_UNIFORM_BUFFER, 0u64, ubo_bytes)
+        gl_api.GlDispatch.restore_state()
+        reg.origin_ubo = ubo
+        created_ubo = true
+    }
+    if reg.region_vao == 0u32 {
+        let vao: u32 = gl_api.GlDispatch.create_terrain_region_vao(reg.region_vbo, shared_ebo_buf)
+        if vao == 0u32 {
+            if created_ubo {
+                gl_api.GlDispatch.delete_buffer(reg.origin_ubo)
+                reg.origin_ubo = 0u32
+            }
+            if created_vbo {
+                RegionArena.destroy_gpu(mut reg.arena)
+                reg.region_vbo = 0u32
+            }
+            return false
+        }
+        reg.region_vao = vao
+    }
+    vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
+    true
+}
+
+priv fn vtp_copy_bytes_overlap(mut buf: [u8], src_off: u64, dst_off: u64, len: u64) {
+    if len == 0u64 || src_off == dst_off {
+        return
+    }
+    if src_off > buf.len() || dst_off > buf.len() || len > buf.len() - src_off || len > buf.len() - dst_off {
+        return
+    }
+    if dst_off < src_off {
+        let i: u64 = 0u64
+        while i < len {
+            buf[dst_off + i] = buf[src_off + i]
+            i += 1u64
+        }
+    } else {
+        let i: u64 = len
+        while i > 0u64 {
+            i -= 1u64
+            buf[dst_off + i] = buf[src_off + i]
+        }
+    }
+}
+
+priv fn vtp_copy_bytes_into(mut dst: [u8], dst_off: u64, src: [u8], len: u64) {
+    if len == 0u64 || src.len() < len || dst_off > dst.len() || len > dst.len() - dst_off {
+        return
+    }
+    let i: u64 = 0u64
+    while i < len {
+        dst[dst_off + i] = src[i]
+        i += 1u64
+    }
+}
+
+priv fn vtp_refresh_region_slices(mut reg: VesselRegionSlot) {
+    let s: u64 = 0u64
+    while s < VTP_SECTIONS_PER_REGION {
+        if reg.sec_has_mesh[s] {
+            let sl: ArenaSlice = reg.sec_slices[s]
+            if RegionArena.resolve(reg.arena, sl) is .Some(span) {
+                reg.sec_slices[s] = ArenaSlice {
+                    offset: span.0,
+                    len: span.1,
+                    node: sl.node,
+                    generation: sl.generation,
+                }
+            }
+        }
+        s += 1u64
+    }
+}
+
+priv fn vtp_region_max_live_end(reg: VesselRegionSlot, extra: ArenaSlice) -> u64 {
+    let hi: u64 = 0u64
+    let s: u64 = 0u64
+    while s < VTP_SECTIONS_PER_REGION {
+        if reg.sec_has_mesh[s] {
+            let sl: ArenaSlice = reg.sec_slices[s]
+            if sl.is_valid() {
+                let end: u64 = sl.offset.to_u64() + sl.len.to_u64()
+                if end > hi {
+                    hi = end
+                }
+            }
+        }
+        s += 1u64
+    }
+    if extra.is_valid() {
+        let end: u64 = extra.offset.to_u64() + extra.len.to_u64()
+        if end > hi {
+            hi = end
+        }
+    }
+    hi
+}
+
+priv fn vtp_rebuild_region_tl_ebo(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    new_quads: [chunk.TranslucentQuad],
+    new_overflow: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    let had_old: bool = reg.sec_tl_count[slot] > 0u32
+    let had_overflow: bool = reg.sec_tl_overflow[slot]
+    let has_new: bool = !new_quads.is_empty() && !new_overflow
+    if had_overflow && !new_overflow && reg.tl_overflow_sections > 0u32 {
+        reg.tl_overflow_sections -= 1u32
+    } else if !had_overflow && new_overflow {
+        reg.tl_overflow_sections += 1u32
+    }
+    reg.sec_tl_overflow[slot] = new_overflow
+    if !had_old && !has_new {
+        return true
+    }
+
+    let rebuilt: Vec<chunk.TranslucentQuad> = Vec.new<chunk.TranslucentQuad>()
+    let s: u64 = 0u64
+    while s < VTP_SECTIONS_PER_REGION {
+        let dst_start: u32 = rebuilt.len().to_u32()
+        if s == slot {
+            if has_new {
+                let qi: u64 = 0u64
+                while qi < new_quads.len() {
+                    rebuilt.push(new_quads[qi])
+                    qi += 1u64
+                }
+                reg.sec_tl_start[s] = dst_start
+                reg.sec_tl_count[s] = new_quads.len().to_u32()
+                reg.sec_tl_first_idx[s] = dst_start * 6u32
+                reg.sec_tl_keys[s] = SubCellKey.invalid()
+            } else {
+                reg.sec_tl_start[s] = 0u32
+                reg.sec_tl_count[s] = 0u32
+                reg.sec_tl_first_idx[s] = 0u32
+                reg.sec_tl_keys[s] = SubCellKey.invalid()
+            }
+        } else if reg.sec_tl_count[s] > 0u32 {
+            let old_start: u64 = reg.sec_tl_start[s].to_u64()
+            let cnt: u64 = reg.sec_tl_count[s].to_u64()
+            let qi: u64 = 0u64
+            while qi < cnt {
+                rebuilt.push(reg.tl_quads[old_start + qi])
+                qi += 1u64
+            }
+            if dst_start != reg.sec_tl_start[s] {
+                reg.sec_tl_keys[s] = SubCellKey.invalid()
+            }
+            reg.sec_tl_start[s] = dst_start
+            reg.sec_tl_first_idx[s] = dst_start * 6u32
+        }
+        s += 1u64
+    }
+    let total_q: u32 = rebuilt.len().to_u32()
+    reg.tl_quads = move rebuilt
+
+    if total_q == 0u32 {
+        if reg.tl_ebo != 0u32 {
+            gl_api.GlDispatch.delete_buffer(reg.tl_ebo)
+            reg.tl_ebo = 0u32
+        }
+        reg.tl_ebo_cap_quads = 0u32
+        return true
+    }
+
+    if total_q > reg.tl_ebo_cap_quads {
+        let next_q: u32 = if reg.tl_ebo_cap_quads == 0u32 {
+            std.num.max<u32>(total_q, 64u32)
+        } else {
+            let c: u32 = reg.tl_ebo_cap_quads
+            while c < total_q {
+                c = if c > std.u32.MAX / 2u32 { total_q } else { c * 2u32 }
+            }
+            c
+        }
+        let new_ebo: u32 = gl_api.GlDispatch.create_buffer(next_q.to_u64() * 24u64, gl_api.GL_DYNAMIC_DRAW)
+        if new_ebo == 0u32 {
+            return false
+        }
+        if reg.tl_ebo != 0u32 {
+            gl_api.GlDispatch.delete_buffer(reg.tl_ebo)
+        }
+        reg.tl_ebo = new_ebo
+        reg.tl_ebo_cap_quads = next_q
+        let k: u64 = 0u64
+        while k < VTP_SECTIONS_PER_REGION {
+            if reg.sec_tl_count[k] > 0u32 {
+                reg.sec_tl_keys[k] = SubCellKey.invalid()
+            }
+            k += 1u64
+        }
+    }
+    true
+}
+
+priv fn vtp_clear_section_buckets(mut reg: VesselRegionSlot, slot: u64) {
+    let base: u64 = slot * VTP_FAST_BUCKETS
+    let b: u64 = 0u64
+    while b < VTP_FAST_BUCKETS {
+        reg.bucket_quad_counts[base + b] = 0u32
+        reg.bucket_first_verts[base + b] = 0u32
+        b += 1u64
+    }
+}
+
+priv fn vtp_free_section_mesh(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    mut pipe_active_sections: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    let empty_tl: [chunk.TranslucentQuad; 0] = []
+    let _: bool = vtp_rebuild_region_tl_ebo(mut reg, slot, empty_tl, false)
+    if !reg.sec_has_mesh[slot] {
+        return false
+    }
+    let sl: ArenaSlice = reg.sec_slices[slot]
+    if sl.is_valid() {
+        let _: bool = RegionArena.free(mut reg.arena, sl)
+    }
+    reg.sec_slices[slot] = ArenaSlice.invalid()
+    reg.sec_has_mesh[slot] = false
+    reg.sec_total_quads[slot] = 0u32
+    vtp_clear_section_buckets(mut reg, slot)
+    if reg.active_mesh_count > 0u32 {
+        reg.active_mesh_count -= 1u32
+    }
+    if pipe_active_sections > 0u32 {
+        pipe_active_sections -= 1u32
+    }
+    if reg.active_mesh_count == 0u32 {
+        vtp_destroy_region_gpu(mut reg)
+        reg.cpu_vbo.clear()
+    }
+    true
+}
+
+priv fn vtp_replace_region_vbo_gpu(
+    mut reg: VesselRegionSlot,
+    shared_ebo_buf: u32,
+    new_cap: u32,
+    upload_end: u64,
+) -> bool needs { gl_api.GlDispatch } {
+    let new_vbo: u32 = gl_api.GlDispatch.create_buffer(new_cap.to_u64(), gl_api.GL_DYNAMIC_DRAW)
+    if new_vbo == 0u32 {
+        return false
+    }
+    let new_vao: u32 = gl_api.GlDispatch.create_terrain_region_vao(new_vbo, shared_ebo_buf)
+    if new_vao == 0u32 {
+        gl_api.GlDispatch.delete_buffer(new_vbo)
+        return false
+    }
+    let clamped_end: u64 = std.num.min<u64>(upload_end, reg.cpu_vbo.len())
+    if clamped_end > 0u64 {
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.update_buffer(
+            new_vbo,
+            gl_api.GL_ARRAY_BUFFER,
+            0u64,
+            reg.cpu_vbo.view_of()[0u64..clamped_end],
+        )
+        gl_api.GlDispatch.restore_state()
+    }
+    if reg.region_vao != 0u32 {
+        gl_api.GlDispatch.delete_vao(reg.region_vao)
+    }
+    let old_vbo: u32 = if reg.arena.gpu_buf != 0u32 { reg.arena.gpu_buf } else { reg.region_vbo }
+    if old_vbo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(old_vbo)
+    }
+    RegionArena.record_gpu_buffer(mut reg.arena, new_vbo, new_cap)
+    reg.region_vbo = new_vbo
+    reg.region_vao = new_vao
+    true
+}
+
+priv fn vtp_upload_section_bytes(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    shared_ebo_buf: u32,
+    data: [u8],
+    mut copy_ops: [ArenaCopyOp],
+) -> (bool, u32, u32) needs { gl_api.GlDispatch } {
+    let total_bytes_u64: u64 = data.len()
+    if total_bytes_u64 == 0u64 || total_bytes_u64 > VTP_ARENA_MAX_LIMIT_BYTES.to_u64() {
+        return (false, 0u32, 0u32)
+    }
+    if !vtp_ensure_region_gpu(mut reg, shared_ebo_buf) {
+        return (false, 0u32, 0u32)
+    }
+    let total_bytes: u32 = total_bytes_u64.to_u32()
+    let old_slice: ArenaSlice = if reg.sec_has_mesh[slot] { reg.sec_slices[slot] } else { ArenaSlice.invalid() }
+
+    if old_slice.is_valid() {
+        if RegionArena.reupload_same_size(mut reg.arena, old_slice, total_bytes) is .Some(updated) {
+            vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), updated.offset.to_u64(), data, total_bytes_u64)
+            let ok_up: bool = RegionArena.upload_slice_gpu(reg.arena, updated, gl_api.GL_ARRAY_BUFFER, data)
+            if ok_up {
+                reg.sec_slices[slot] = updated
+                return (true, 0u32, 0u32)
+            }
+            return (false, 0u32, 0u32)
+        }
+    }
+
+    let prev_cap: u32 = reg.arena.capacity_bytes
+    let alloc_res: (Option<ArenaSlice>, u32, bool) = RegionArena.alloc_auto_with_ops(
+        mut reg.arena,
+        total_bytes,
+        mut copy_ops,
+    )
+    let opt_slice: Option<ArenaSlice> = alloc_res.0
+    let op_count: u32 = alloc_res.1
+    let did_grow: bool = alloc_res.2 || reg.arena.capacity_bytes > prev_cap
+
+    if op_count > 0u32 {
+        let oi: u64 = 0u64
+        let on: u64 = op_count.to_u64()
+        while oi < on {
+            let op: ArenaCopyOp = copy_ops[oi]
+            vtp_copy_bytes_overlap(
+                mut reg.cpu_vbo.view_of_mut(),
+                op.src_offset.to_u64(),
+                op.dst_offset.to_u64(),
+                op.len.to_u64(),
+            )
+            oi += 1u64
+        }
+        vtp_refresh_region_slices(mut reg)
+    }
+
+    if did_grow {
+        vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
+        match opt_slice {
+            .Some(fresh) => {
+                vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), fresh.offset.to_u64(), data, total_bytes_u64)
+                let hi: u64 = vtp_region_max_live_end(reg, fresh)
+                if !vtp_replace_region_vbo_gpu(mut reg, shared_ebo_buf, reg.arena.capacity_bytes, hi) {
+                    let _: bool = RegionArena.free(mut reg.arena, fresh)
+                    return (false, 0u32, op_count)
+                }
+                if old_slice.is_valid() {
+                    let _: bool = RegionArena.free(mut reg.arena, old_slice)
+                }
+                reg.sec_slices[slot] = fresh
+                return (true, 1u32, op_count)
+            },
+            .None => {
+                let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
+                let _: bool = vtp_replace_region_vbo_gpu(mut reg, shared_ebo_buf, reg.arena.capacity_bytes, hi)
+                return (false, 1u32, op_count)
+            },
+        }
+    }
+
+    if op_count > 0u32 || reg.arena.gpu_sync_pending {
+        let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
+        let clamped_hi: u64 = std.num.min<u64>(hi, reg.cpu_vbo.len())
+        if clamped_hi > 0u64 && reg.region_vbo != 0u32 {
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.update_buffer(
+                reg.region_vbo,
+                gl_api.GL_ARRAY_BUFFER,
+                0u64,
+                reg.cpu_vbo.view_of()[0u64..clamped_hi],
+            )
+            gl_api.GlDispatch.restore_state()
+        }
+        RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.capacity_bytes)
+    }
+
+    match opt_slice {
+        .Some(fresh) => {
+            vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), fresh.offset.to_u64(), data, total_bytes_u64)
+            let ok_up: bool = RegionArena.upload_slice_gpu(reg.arena, fresh, gl_api.GL_ARRAY_BUFFER, data)
+            if !ok_up {
+                let _: bool = RegionArena.free(mut reg.arena, fresh)
+                return (false, 0u32, op_count)
+            }
+            if old_slice.is_valid() {
+                let _: bool = RegionArena.free(mut reg.arena, old_slice)
+            }
+            reg.sec_slices[slot] = fresh
+            (true, 0u32, op_count)
+        },
+        .None => (false, 0u32, op_count),
+    }
+}
+
+priv fn vtp_pass_from_u8(raw: u8) -> TerrainRenderPass {
+    match TerrainRenderPass.from_u8(raw) {
+        .Some(p) => p,
+        .None => TerrainRenderPass.Solid,
+    }
+}
+
+priv fn vtp_pack_scratch_to_tv20(
+    scratch: chunk.MesherScratch,
+    section_slot: u8,
+    mut staging: Vec<u8>,
+    mut tl_out: Vec<chunk.TranslucentQuad>,
+    mut out_first_verts: [u32],
+    mut out_quad_counts: [u32],
+) -> u64 {
+    let total_bytes: u64 = scratch.total_bytes()
+    vtp_ensure_u8_len(mut staging, total_bytes)
+    tl_out.clear()
+    let cursor_verts: u32 = 0u32
+    let b: u64 = 0u64
+    while b < VTP_FAST_BUCKETS {
+        let pass_u8: u8 = (b / 6u64).to_u8()
+        let pass_enum: TerrainRenderPass = vtp_pass_from_u8(pass_u8)
+        let qc: u32 = scratch.quad_counts[b]
+        out_first_verts[b] = cursor_verts
+        out_quad_counts[b] = qc
+        let src: [u8] = scratch.buckets[b].view_of()
+        let q: u32 = 0u32
+        while q < qc {
+            let quad_src_off: u64 = q.to_u64() * VTP_QUAD_BYTES
+            let sum_x: u32 = 0u32
+            let sum_y: u32 = 0u32
+            let sum_z: u32 = 0u32
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let v_off: u64 = quad_src_off + k * VTP_VERTEX_BYTES
+                match chunk.fast_vertex_decode_le(src, v_off) {
+                    .Some(fv) => {
+                        sum_x += fv.pos_x.to_u32()
+                        sum_y += fv.pos_y.to_u32()
+                        sum_z += fv.pos_z.to_u32()
+                        let tv: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv, pass_enum, section_slot)
+                        let dst_off: u64 = (cursor_verts.to_u64() + q.to_u64() * 4u64 + k) * VTP_VERTEX_BYTES
+                        let _: bool = terrain_vertex20_write_le(tv, mut staging.view_of_mut(), dst_off)
+                    },
+                    .None => (),
+                }
+                k += 1u64
+            }
+            if pass_u8 == chunk.FAST_PASS_TRANSLUCENT {
+                let scale: f32 = 4.0f32 / 65_535.0f32
+                tl_out.push(chunk.TranslucentQuad {
+                    cx: sum_x.to_f32() * scale,
+                    cy: sum_y.to_f32() * scale,
+                    cz: sum_z.to_f32() * scale,
+                    base_vert: cursor_verts + q * 4u32,
+                })
+            }
+            q += 1u32
+        }
+        cursor_verts += qc * 4u32
+        b += 1u64
+    }
+    total_bytes
+}
+
+/// Commits an already-meshed `chunk.MesherScratch` and 36-bit `vis_mask_36` for `key` at
+/// `generation`, rejecting stale or duplicate generations without modifying GPU buffers.
+///
+/// Allocates or updates the section's `TerrainVertex20` slice in its owning `8x4x8`
+/// `RegionArena` (frees any stale slice when `scratch.total_quads == 0`) and updates
+/// `pipe.scheduler`, `pipe.stats`, and the cull grid dirty flag.
+pub fn VesselTerrainPipeline.commit_section_mesh(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    generation: u64,
+    vis_mask_36: u64,
+    scratch: chunk.MesherScratch,
+) -> (bool, u64, u32, u32, bool) needs { gl_api.GlDispatch } {
+    if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let cur_gen: u64 = pipe.scheduler.generation_of(key)
+    if generation == 0u64 || cur_gen == 0u64 || generation != cur_gen {
+        let _: bool = chunk.commit_result(mut pipe.scheduler, key, generation, 0u64, 0u32)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return (false, 0u64, 0u32, 0u32, true)
+    }
+
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let slot_u16: u16 = chunk.region_section_slot(key.sx, key.sy, key.sz)
+    let slot_u8: u8 = slot_u16.to_u8()
+    let slot: u64 = slot_u16.to_u64()
+    let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
+    let existing_ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, rkey)
+    if existing_ri != VTP_REGION_NONE {
+        let prev_gen: u64 = pipe.regions[existing_ri.to_u64()].sec_gen[slot]
+        if generation <= prev_gen {
+            let _: bool = chunk.commit_result(mut pipe.scheduler, key, generation, 0u64, 0u32)
+            pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+            return (false, 0u64, 0u32, 0u32, true)
+        }
+    }
+
+    let ri: u32 = vtp_acquire_region(mut pipe, key.dim, rc.0, rc.1, rc.2)
+    if ri == VTP_REGION_NONE {
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let ru: u64 = ri.to_u64()
+    let total_quads: u32 = scratch.total_quads
+    let mask_clean: u64 = vis_mask_36 & CAVE_VIS_ALL
+
+    if total_quads == 0u32 {
+        let active_sec: u32 = pipe.active_sections
+        let _: bool = vtp_free_section_mesh(mut pipe.regions[ru], slot, mut active_sec)
+        pipe.active_sections = active_sec
+        vtp_region_record_section_meta(mut pipe.regions[ru], slot, key, generation, mask_clean, 0u32, false)
+        let committed: bool = chunk.commit_result(mut pipe.scheduler, key, generation, mask_clean, 0u32)
+        if !committed {
+            pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+            return (false, 0u64, 0u32, 0u32, true)
+        }
+        pipe.cull_grid_dirty = true
+        vtp_sync_vram_stats(mut pipe)
+        return (true, 0u64, 0u32, 0u32, false)
+    }
+
+    let first_verts: [u32; 24] = [0u32; 24]
+    let quad_counts: [u32; 24] = [0u32; 24]
+    let total_bytes: u64 = vtp_pack_scratch_to_tv20(
+        scratch,
+        slot_u8,
+        mut pipe.upload_staging,
+        mut pipe.tl_build_scratch,
+        mut first_verts,
+        mut quad_counts,
+    )
+    let had_mesh: bool = pipe.regions[ru].sec_has_mesh[slot]
+    let shared_buf: u32 = pipe.shared_ebo.buf
+    let up_res: (bool, u32, u32) = vtp_upload_section_bytes(
+        mut pipe.regions[ru],
+        slot,
+        shared_buf,
+        pipe.upload_staging.view_of()[0u64..total_bytes],
+        mut pipe.copy_ops.view_of_mut(),
+    )
+    if !up_res.0 {
+        if pipe.regions[ru].tracked_sections == 0u32 && pipe.regions[ru].active_mesh_count == 0u32 {
+            let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+            vtp_reset_region_slot(mut pipe.regions[ru], cfg)
+            if pipe.active_region_count > 0u32 {
+                pipe.active_region_count -= 1u32
+            }
+        }
+        vtp_sync_vram_stats(mut pipe)
+        return (false, 0u64, up_res.1, up_res.2, false)
+    }
+
+    let tl_overflow: bool = pipe.tl_build_scratch.len() > pipe.sorter.max_quads
+    let _: bool = vtp_rebuild_region_tl_ebo(
+        mut pipe.regions[ru],
+        slot,
+        pipe.tl_build_scratch.view_of(),
+        tl_overflow,
+    )
+
+    if !had_mesh {
+        pipe.regions[ru].active_mesh_count += 1u32
+        pipe.active_sections += 1u32
+    }
+    vtp_region_record_section_meta(mut pipe.regions[ru], slot, key, generation, mask_clean, total_quads, true)
+    vtp_region_write_buckets(mut pipe.regions[ru], slot, quad_counts, first_verts)
+
+    let committed: bool = chunk.commit_result(mut pipe.scheduler, key, generation, mask_clean, total_quads)
+    if !committed {
+        let active_sec: u32 = pipe.active_sections
+        let _: bool = vtp_free_section_mesh(mut pipe.regions[ru], slot, mut active_sec)
+        pipe.active_sections = active_sec
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        vtp_sync_vram_stats(mut pipe)
+        return (false, 0u64, up_res.1, up_res.2, true)
+    }
+
+    pipe.stats.bytes_uploaded = prim.sat_add_u64(pipe.stats.bytes_uploaded, total_bytes)
+    pipe.cull_grid_dirty = true
+    vtp_sync_vram_stats(mut pipe)
+    (true, total_bytes, up_res.1, up_res.2, false)
+}
+
+priv fn vtp_is_section_tracked(pipe: VesselTerrainPipeline, key: chunk.SectionKey) -> bool {
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, pack_region_key(rc.0, rc.1, rc.2))
+    if ri == VTP_REGION_NONE {
+        return false
+    }
+    let slot: u64 = chunk.region_section_slot(key.sx, key.sy, key.sz).to_u64()
+    pipe.regions[ri.to_u64()].sec_tracked[slot]
+}
+
+/// Drains all immediate-lane rebuild jobs first (uncapped by `max_jobs` and `UploadBudget`),
+/// then processes up to `max_jobs` async-lane jobs within `pipe.budget`.
+///
+/// For each job, invokes `section_provider(key, mut dst)` to populate a `PaddedSection18`,
+/// meshes it with `chunk.mesh_section_fast`, computes `chunk.compute_cave_visibility_36bit`,
+/// verifies generation freshness, and uploads `TerrainVertex20` geometry into the owning
+/// `8x4x8` `RegionArena` (handling geometric growth, `ArenaCopyOp` compaction, and freeing
+/// stale slices on empty/all-air sections).
+pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted(
+    mut pipe: VesselTerrainPipeline,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    max_jobs: u32,
+    table: chunk.BlockModelTable,
+    section_provider: |chunk.SectionKey, mut chunk.PaddedSection18| -> bool,
+) -> TerrainRebuildStats needs { gl_api.GlDispatch } {
+    let rstats: TerrainRebuildStats = TerrainRebuildStats.zero()
+    pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
+    pipe.budget.begin_frame()
+    if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
+        return rstats
+    }
+
+    let .Some(scratch_val) = pipe.scratch_pool.acquire() else {
+        return rstats
+    }
+    let scratch: chunk.MesherScratch = move scratch_val
+    let last_dim: i32 = pipe.cull_grid_dim
+    let any_committed: bool = false
+
+    // Phase 1: Drain every immediate-lane job (uncapped).
+    while pipe.scheduler.stats.queued_immediate > 0u64 {
+        let want: u32 = std.num.min<u64>(pipe.scheduler.stats.queued_immediate, VTP_JOB_BATCH_CAP).to_u32()
+        let popped: u32 = chunk.pop_next_batch(
+            mut pipe.scheduler,
+            cam_sx,
+            cam_sy,
+            cam_sz,
+            want,
+            mut pipe.job_scratch.view_of_mut(),
+        )
+        if popped == 0u32 {
+            break
+        }
+        let ji: u64 = 0u64
+        while ji < popped.to_u64() {
+            let job: chunk.MeshJob = pipe.job_scratch[ji]
+            rstats.popped += 1u32
+            pipe.section_scratch[0u64].clear()
+            if !section_provider(job.key, mut pipe.section_scratch[0u64]) {
+                rstats.missing_skipped += 1u32
+                if !vtp_is_section_tracked(pipe, job.key) {
+                    let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+                }
+                ji += 1u64
+                continue
+            }
+            let quads: u32 = chunk.mesh_section_fast(
+                pipe.section_scratch[0u64],
+                table,
+                chunk.region_section_slot(job.key.sx, job.key.sy, job.key.sz),
+                mut scratch,
+            )
+            let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
+            let bytes: u64 = scratch.total_bytes()
+            let _: bool = pipe.budget.try_consume(bytes, true)
+            let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+                mut pipe,
+                job.key,
+                job.generation,
+                vis,
+                scratch,
+            )
+            rstats.regions_grown += cres.2
+            rstats.copy_ops_applied += cres.3
+            if cres.0 {
+                if job.immediate {
+                    rstats.immediate_rebuilt += 1u32
+                    pipe.stats.rebuilds_immediate = prim.sat_add_u64(pipe.stats.rebuilds_immediate, 1u64)
+                } else {
+                    rstats.async_rebuilt += 1u32
+                    pipe.stats.rebuilds_async = prim.sat_add_u64(pipe.stats.rebuilds_async, 1u64)
+                }
+                if quads == 0u32 {
+                    rstats.empty_cleared += 1u32
+                }
+                rstats.bytes_uploaded = prim.sat_add_u64(rstats.bytes_uploaded, cres.1)
+                last_dim = job.key.dim
+                any_committed = true
+            } else if cres.4 {
+                rstats.stale_dropped += 1u32
+            } else {
+                rstats.alloc_failed += 1u32
+            }
+            ji += 1u64
+        }
+    }
+
+    // Phase 2: Pop async-lane jobs one-by-one within `max_jobs` and `UploadBudget`.
+    let async_tried: u32 = 0u32
+    while async_tried < max_jobs
+        && pipe.scheduler.stats.queued_async > 0u64
+        && pipe.budget.remaining_async_sections() > 0u32
+    {
+        let one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        let popped: u32 = chunk.pop_next_batch(
+            mut pipe.scheduler,
+            cam_sx,
+            cam_sy,
+            cam_sz,
+            1u32,
+            mut one,
+        )
+        if popped == 0u32 {
+            break
+        }
+        let job: chunk.MeshJob = one[0u64]
+        rstats.popped += 1u32
+        async_tried += 1u32
+
+        pipe.section_scratch[0u64].clear()
+        if !section_provider(job.key, mut pipe.section_scratch[0u64]) {
+            rstats.missing_skipped += 1u32
+            if !vtp_is_section_tracked(pipe, job.key) {
+                let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+            }
+            continue
+        }
+        let quads: u32 = chunk.mesh_section_fast(
+            pipe.section_scratch[0u64],
+            table,
+            chunk.region_section_slot(job.key.sx, job.key.sy, job.key.sz),
+            mut scratch,
+        )
+        let bytes: u64 = scratch.total_bytes()
+        if !pipe.budget.try_consume(bytes, false) {
+            let _: u64 = chunk.mark_dirty_async(mut pipe.scheduler, job.key)
+            rstats.deferred_budget += 1u32
+            break
+        }
+        let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
+        let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+            mut pipe,
+            job.key,
+            job.generation,
+            vis,
+            scratch,
+        )
+        rstats.regions_grown += cres.2
+        rstats.copy_ops_applied += cres.3
+        if cres.0 {
+            rstats.async_rebuilt += 1u32
+            pipe.stats.rebuilds_async = prim.sat_add_u64(pipe.stats.rebuilds_async, 1u64)
+            if quads == 0u32 {
+                rstats.empty_cleared += 1u32
+            }
+            rstats.bytes_uploaded = prim.sat_add_u64(rstats.bytes_uploaded, cres.1)
+            last_dim = job.key.dim
+            any_committed = true
+        } else if cres.4 {
+            rstats.stale_dropped += 1u32
+        } else {
+            rstats.alloc_failed += 1u32
+        }
+    }
+
+    let _: bool = pipe.scratch_pool.release(move scratch)
+    if any_committed {
+        vtp_rebuild_cull_grid(mut pipe, last_dim)
+    }
+    rstats
+}
+
+/// Drops all scheduler entries for chunk column `(dim, cx, cz)`, frees every `RegionArena`
+/// slice in that column, deletes now-empty region GPU buffers (`0` leaked handles), and
+/// clears matching CaveGraph visibility entries. Returns the number of tracked sections removed.
+pub fn VesselTerrainPipeline.on_chunk_unload(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+) -> u32 needs { gl_api.GlDispatch } {
+    let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
+    let rx: i32 = prim.floor_div_i32(cx, VTP_REGION_DIM_X)
+    let rz: i32 = prim.floor_div_i32(cz, VTP_REGION_DIM_Z)
+    let lx: u64 = prim.floor_mod_i32(cx, VTP_REGION_DIM_X).to_u64()
+    let lz: u64 = prim.floor_mod_i32(cz, VTP_REGION_DIM_Z).to_u64()
+    let removed: u32 = 0u32
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+
+    let ri: u64 = 0u64
+    while ri < pipe.regions.len() {
+        if pipe.regions[ri].active
+            && pipe.regions[ri].dim == dim
+            && pipe.regions[ri].region_x == rx
+            && pipe.regions[ri].region_z == rz
+        {
+            let ly: u64 = 0u64
+            while ly < 4u64 {
+                let slot: u64 = (ly << 6u64) | (lz << 3u64) | lx
+                if pipe.regions[ri].sec_tracked[slot] {
+                    let active_sec: u32 = pipe.active_sections
+                    let _: bool = vtp_free_section_mesh(mut pipe.regions[ri], slot, mut active_sec)
+                    pipe.active_sections = active_sec
+                    vtp_region_clear_tracked(mut pipe.regions[ri], slot)
+                    removed += 1u32
+                }
+                ly += 1u64
+            }
+            if pipe.regions[ri].tracked_sections == 0u32 && pipe.regions[ri].active_mesh_count == 0u32 {
+                vtp_reset_region_slot(mut pipe.regions[ri], cfg)
+                if pipe.active_region_count > 0u32 {
+                    pipe.active_region_count -= 1u32
+                }
+            }
+        }
+        ri += 1u64
+    }
+
+    if removed > 0u32 || sched_removed > 0u32 {
+        pipe.cull_grid_dirty = true
+        if pipe.cull_grid_dim == dim {
+            vtp_rebuild_cull_grid(mut pipe, dim)
+        }
+        vtp_sync_vram_stats(mut pipe)
+    }
+    if removed > 0u32 { removed } else { sched_removed }
+}
+
+/// Drops all scheduler entries, frees all `RegionArena` slices, deletes all region GPU buffers
+/// (`0` leaked handles), and clears CaveGraph visibility entries for dimension `dim` without
+/// touching other dimensions. Returns the number of tracked sections removed.
+pub fn VesselTerrainPipeline.on_world_unload(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+) -> u32 needs { gl_api.GlDispatch } {
+    let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
+    let removed: u32 = 0u32
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
+
+    let ri: u64 = 0u64
+    while ri < pipe.regions.len() {
+        if pipe.regions[ri].active && pipe.regions[ri].dim == dim {
+            removed += pipe.regions[ri].tracked_sections
+            let mc: u32 = pipe.regions[ri].active_mesh_count
+            if mc <= pipe.active_sections {
+                pipe.active_sections -= mc
+            } else {
+                pipe.active_sections = 0u32
+            }
+            vtp_reset_region_slot(mut pipe.regions[ri], cfg)
+            if pipe.active_region_count > 0u32 {
+                pipe.active_region_count -= 1u32
+            }
+        }
+        ri += 1u64
+    }
+
+    if pipe.cull_grid_dim == dim {
+        let i: u64 = 0u64
+        while i < pipe.cull_grid_total {
+            pipe.grid_vis_masks[i] = CAVE_VIS_ALL
+            pipe.grid_section_flags[i] = 0u8
+            i += 1u64
+        }
+        pipe.cull_grid_total = 0u64
+        pipe.cull_grid_dense = false
+        pipe.grid_bypass_count = 0u64
+    }
+    pipe.cull_grid_dirty = true
+    vtp_sync_vram_stats(mut pipe)
+    if removed > 0u32 { removed } else { sched_removed }
+}
+
+priv fn vtp_populate_grid_slot(
+    reg: VesselRegionSlot,
+    region_id: u32,
+    slot: u64,
+    grid_idx: u64,
+    mut vis_masks: [u64],
+    mut section_flags: [u8],
+    mut bypass_indices: [u32],
+    mut bypass_count: u64,
+    mut region_ids: [u32],
+    mut slots: [u8],
+    mut bucket_quads: [u32],
+    mut bucket_base_verts: [i32],
+    mut bucket_first_indices: [u32],
+) {
+    vis_masks[grid_idx] = reg.sec_vis_mask[slot]
+    region_ids[grid_idx] = region_id
+    slots[grid_idx] = slot.to_u8()
+    let has_mesh: bool = reg.sec_has_mesh[slot]
+    let bypass: u8 = reg.sec_bypass_flags[slot] & SEC_FLAG_BYPASS_MASK
+    if has_mesh {
+        section_flags[grid_idx] = SEC_FLAG_OCCUPIED | bypass
+        if bypass != 0u8 && bypass_count < bypass_indices.len() {
+            bypass_indices[bypass_count] = grid_idx.to_u32()
+            bypass_count += 1u64
+        }
+        let slice_off: u32 = reg.sec_slices[slot].offset
+        let slice_bv: i32 = (slice_off / VTP_VERTEX_BYTES.to_u32()).to_i32()
+        let src_base: u64 = slot * VTP_FAST_BUCKETS
+        let dst_base: u64 = grid_idx * VTP_GRID_BUCKETS
+        let p: u64 = 0u64
+        while p < 3u64 {
+            let f: u64 = 0u64
+            while f < 6u64 {
+                let sb: u64 = src_base + p * 6u64 + f
+                let db: u64 = dst_base + p * 7u64 + f
+                let qc: u32 = reg.bucket_quad_counts[sb]
+                bucket_quads[db] = qc
+                bucket_base_verts[db] = slice_bv + reg.bucket_first_verts[sb].to_i32()
+                bucket_first_indices[db] = 0u32
+                f += 1u64
+            }
+            p += 1u64
+        }
+        let use_sorted_tl: bool = reg.tl_ebo != 0u32 && reg.tl_overflow_sections == 0u32
+        if use_sorted_tl {
+            let tlc: u32 = reg.sec_tl_count[slot]
+            if tlc > 0u32 {
+                let db: u64 = dst_base + 21u64 + NORMAL_UNASSIGNED.to_u64()
+                bucket_quads[db] = tlc
+                bucket_base_verts[db] = slice_bv
+                bucket_first_indices[db] = reg.sec_tl_first_idx[slot]
+            }
+        } else {
+            let f: u64 = 0u64
+            while f < 6u64 {
+                let sb: u64 = src_base + 18u64 + f
+                let db: u64 = dst_base + 21u64 + f
+                let qc: u32 = reg.bucket_quad_counts[sb]
+                bucket_quads[db] = qc
+                bucket_base_verts[db] = slice_bv + reg.bucket_first_verts[sb].to_i32()
+                bucket_first_indices[db] = 0u32
+                f += 1u64
+            }
+        }
+    } else {
+        section_flags[grid_idx] = 0u8
+    }
+}
+
+/// Rebuilds the pre-allocated dense cull-grid SoA arrays for `dim` without heap allocation.
+@budget(max_heap_allocs: 0)
+priv fn vtp_rebuild_cull_grid(mut pipe: VesselTerrainPipeline, dim: i32) {
+    pipe.cull_grid_dim = dim
+    pipe.cull_grid_dirty = false
+    pipe.cull_grid_dense = false
+    pipe.cull_grid_total = 0u64
+    pipe.grid_bypass_count = 0u64
+
+    let found: bool = false
+    let min_sx: i32 = 0i32
+    let min_sy: i32 = 0i32
+    let min_sz: i32 = 0i32
+    let max_sx: i32 = 0i32
+    let max_sy: i32 = 0i32
+    let max_sz: i32 = 0i32
+
+    let ri: u64 = 0u64
+    while ri < pipe.regions.len() {
+        if pipe.regions[ri].active && pipe.regions[ri].dim == dim && pipe.regions[ri].tracked_sections > 0u32 {
+            let s: u64 = 0u64
+            while s < VTP_SECTIONS_PER_REGION {
+                if pipe.regions[ri].sec_tracked[s] {
+                    let sx: i32 = pipe.regions[ri].sec_sx[s]
+                    let sy: i32 = pipe.regions[ri].sec_sy[s]
+                    let sz: i32 = pipe.regions[ri].sec_sz[s]
+                    if !found {
+                        found = true
+                        min_sx = sx
+                        min_sy = sy
+                        min_sz = sz
+                        max_sx = sx
+                        max_sy = sy
+                        max_sz = sz
+                    } else {
+                        if sx < min_sx { min_sx = sx }
+                        if sy < min_sy { min_sy = sy }
+                        if sz < min_sz { min_sz = sz }
+                        if sx > max_sx { max_sx = sx }
+                        if sy > max_sy { max_sy = sy }
+                        if sz > max_sz { max_sz = sz }
+                    }
+                }
+                s += 1u64
+            }
+        }
+        ri += 1u64
+    }
+
+    if !found {
+        return
+    }
+
+    let dx_i64: i64 = max_sx.to_i64() - min_sx.to_i64() + 1i64
+    let dy_i64: i64 = max_sy.to_i64() - min_sy.to_i64() + 1i64
+    let dz_i64: i64 = max_sz.to_i64() - min_sz.to_i64() + 1i64
+    let max_sec: u64 = pipe.culler.max_sections
+    if dx_i64 <= 0i64 || dy_i64 <= 0i64 || dz_i64 <= 0i64 {
+        return
+    }
+    let dx: u64 = dx_i64.to_u64()
+    let dy: u64 = dy_i64.to_u64()
+    let dz: u64 = dz_i64.to_u64()
+    if dx > max_sec || dy > max_sec || dz > max_sec {
+        return
+    }
+    if dx > max_sec / dy {
+        return
+    }
+    let dxy: u64 = dx * dy
+    if dxy > max_sec / dz {
+        return
+    }
+    let total: u64 = dxy * dz
+    let rdx: u64 = (prim.floor_div_i32(max_sx, 8i32).to_i64() - prim.floor_div_i32(min_sx, 8i32).to_i64() + 1i64).to_u64()
+    let rdy: u64 = (prim.floor_div_i32(max_sy, 4i32).to_i64() - prim.floor_div_i32(min_sy, 4i32).to_i64() + 1i64).to_u64()
+    let rdz: u64 = (prim.floor_div_i32(max_sz, 8i32).to_i64() - prim.floor_div_i32(min_sz, 8i32).to_i64() + 1i64).to_u64()
+    if rdx * rdy * rdz > pipe.culler.max_regions {
+        return
+    }
+
+    let gi: u64 = 0u64
+    while gi < total {
+        pipe.grid_vis_masks[gi] = CAVE_VIS_ALL
+        pipe.grid_section_flags[gi] = 0u8
+        pipe.grid_region_ids[gi] = 0u32
+        pipe.grid_slots[gi] = 0u8
+        gi += 1u64
+    }
+    let bi: u64 = 0u64
+    let bn: u64 = total * VTP_GRID_BUCKETS
+    while bi < bn {
+        pipe.grid_bucket_quads[bi] = 0u32
+        pipe.grid_bucket_base_verts[bi] = 0i32
+        pipe.grid_bucket_first_indices[bi] = 0u32
+        bi += 1u64
+    }
+
+    let grid: CullGridBounds = CullGridBounds.new(min_sx, min_sy, min_sz, dx.to_u32(), dy.to_u32(), dz.to_u32())
+    let bp_cnt: u64 = 0u64
+    let rj: u64 = 0u64
+    while rj < pipe.regions.len() {
+        if pipe.regions[rj].active && pipe.regions[rj].dim == dim && pipe.regions[rj].tracked_sections > 0u32 {
+            let s: u64 = 0u64
+            while s < VTP_SECTIONS_PER_REGION {
+                if pipe.regions[rj].sec_tracked[s] {
+                    let sx: i32 = pipe.regions[rj].sec_sx[s]
+                    let sy: i32 = pipe.regions[rj].sec_sy[s]
+                    let sz: i32 = pipe.regions[rj].sec_sz[s]
+                    if grid.index_of(sx, sy, sz) is .Some(gidx) {
+                        vtp_populate_grid_slot(
+                            pipe.regions[rj],
+                            rj.to_u32(),
+                            s,
+                            gidx.to_u64(),
+                            mut pipe.grid_vis_masks.view_of_mut(),
+                            mut pipe.grid_section_flags.view_of_mut(),
+                            mut pipe.grid_bypass_indices.view_of_mut(),
+                            mut bp_cnt,
+                            mut pipe.grid_region_ids.view_of_mut(),
+                            mut pipe.grid_slots.view_of_mut(),
+                            mut pipe.grid_bucket_quads.view_of_mut(),
+                            mut pipe.grid_bucket_base_verts.view_of_mut(),
+                            mut pipe.grid_bucket_first_indices.view_of_mut(),
+                        )
+                    }
+                }
+                s += 1u64
+            }
+        }
+        rj += 1u64
+    }
+
+    pipe.cull_grid = grid
+    pipe.cull_grid_total = total
+    pipe.grid_bypass_count = bp_cnt
+    pipe.cull_grid_dense = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_region_dist_key(rx: i32, ry: i32, rz: i32, cam_x: f64, cam_y: f64, cam_z: f64) -> u32 {
+    let dx: f32 = (rx.to_f64() * VTP_REGION_X_F64 + 64.0f64 - cam_x).to_f32()
+    let dy: f32 = (ry.to_f64() * VTP_REGION_Y_F64 + 32.0f64 - cam_y).to_f32()
+    let dz: f32 = (rz.to_f64() * VTP_REGION_Z_F64 + 64.0f64 - cam_z).to_f32()
+    dist_sq_sort_key_u32(camera_dist_sq_rel(dx, dy, dz))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_section_dist_key(sx: i32, sy: i32, sz: i32, cam_x: f64, cam_y: f64, cam_z: f64) -> u32 {
+    let dx: f32 = (sx.to_f64() * VTP_SECTION_F64 + 8.0f64 - cam_x).to_f32()
+    let dy: f32 = (sy.to_f64() * VTP_SECTION_F64 + 8.0f64 - cam_y).to_f32()
+    let dz: f32 = (sz.to_f64() * VTP_SECTION_F64 + 8.0f64 - cam_z).to_f32()
+    dist_sq_sort_key_u32(camera_dist_sq_rel(dx, dy, dz))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_update_dense_distances(
+    mut pipe: VesselTerrainPipeline,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) {
+    let g: CullGridBounds = pipe.cull_grid
+    let dx: u64 = g.dim_x.to_u64()
+    let dz: u64 = g.dim_z.to_u64()
+    let stride_y: u64 = dx * dz
+    let gi: u64 = 0u64
+    let total: u64 = pipe.cull_grid_total
+    while gi < total {
+        if (pipe.grid_section_flags[gi] & SEC_FLAG_OCCUPIED) != 0u8 {
+            let rid: u64 = pipe.grid_region_ids[gi].to_u64()
+            pipe.grid_region_dist_keys[gi] = pipe.reg_dist_keys[rid]
+            let rem: u64 = gi % stride_y
+            let ly: u64 = gi / stride_y
+            let lz: u64 = rem / dx
+            let lx: u64 = rem % dx
+            let sx: i32 = (g.origin_sx.to_i64() + lx.to_i64()).to_i32()
+            let sy: i32 = (g.origin_sy.to_i64() + ly.to_i64()).to_i32()
+            let sz: i32 = (g.origin_sz.to_i64() + lz.to_i64()).to_i32()
+            pipe.grid_dist_keys[gi] = vtp_section_dist_key(sx, sy, sz, cam_x, cam_y, cam_z)
+        }
+        gi += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_encode_index_bytes(src: [u32], count: u64, mut dst: [u8]) {
+    let i: u64 = 0u64
+    while i < count {
+        let _: bool = prim.write_u32_le(mut dst, i * 4u64, src[i])
+        i += 1u64
+    }
+}
+
+priv fn vtp_maybe_sort_section_translucent(
+    mut reg: VesselRegionSlot,
+    slot: u64,
+    mut sorter: TranslucentSubCellSorter,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut idx_scratch: [u32],
+    mut byte_scratch: [u8],
+) needs { gl_api.GlDispatch } {
+    if reg.tl_ebo == 0u32 || reg.tl_overflow_sections != 0u32 {
+        return
+    }
+    let cnt: u64 = reg.sec_tl_count[slot].to_u64()
+    if cnt == 0u64 || cnt > sorter.max_quads {
+        return
+    }
+    let start: u64 = reg.sec_tl_start[slot].to_u64()
+    let sx: i32 = reg.sec_sx[slot]
+    let sy: i32 = reg.sec_sy[slot]
+    let sz: i32 = reg.sec_sz[slot]
+    let last_key: SubCellKey = reg.sec_tl_keys[slot]
+    let sres: (bool, u64) = TranslucentSubCellSorter.sort_section_if_needed(
+        mut sorter,
+        mut last_key,
+        reg.tl_quads.view_of()[start..(start + cnt)],
+        sx,
+        sy,
+        sz,
+        cam_x,
+        cam_y,
+        cam_z,
+        mut idx_scratch,
+    )
+    reg.sec_tl_keys[slot] = last_key
+    if sres.0 && sres.1 > 0u64 {
+        vtp_encode_index_bytes(idx_scratch, sres.1, mut byte_scratch)
+        let byte_off: u64 = reg.sec_tl_first_idx[slot].to_u64() * 4u64
+        let byte_len: u64 = sres.1 * 4u64
+        gl_api.GlDispatch.update_buffer(
+            reg.tl_ebo,
+            gl_api.GL_ELEMENT_ARRAY_BUFFER,
+            byte_off,
+            byte_scratch[0u64..byte_len],
+        )
+    }
+}
+
+priv fn vtp_run_sparse_cull(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    pass_u8: u8,
+    frustum_planes: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> (MdiFrameStats, u32) {
+    let agg_cs: CullStats = CullStats.new()
+    let out_n: u64 = 0u64
+    let out_cap: u64 = pipe.scratch_inputs.len()
+    let sections_in_pass: u32 = 0u32
+    let ri: u64 = 0u64
+    while ri < pipe.regions.len() {
+        if pipe.regions[ri].active
+            && pipe.regions[ri].dim == dim
+            && pipe.regions[ri].active_mesh_count > 0u32
+            && pipe.reg_visible[ri]
+        {
+            let rx: i32 = pipe.regions[ri].region_x
+            let ry: i32 = pipe.regions[ri].region_y
+            let rz: i32 = pipe.regions[ri].region_z
+            let ox: i32 = rx * 8i32
+            let oy: i32 = ry * 4i32
+            let oz: i32 = rz * 8i32
+            let rgrid: CullGridBounds = CullGridBounds.new(ox, oy, oz, 8u32, 4u32, 8u32)
+            let s: u64 = 0u64
+            while s < VTP_SECTIONS_PER_REGION {
+                pipe.grid_vis_masks[s] = CAVE_VIS_ALL
+                pipe.grid_section_flags[s] = 0u8
+                let bb: u64 = s * VTP_GRID_BUCKETS
+                let k: u64 = 0u64
+                while k < VTP_GRID_BUCKETS {
+                    pipe.grid_bucket_quads[bb + k] = 0u32
+                    k += 1u64
+                }
+                s += 1u64
+            }
+            let bp_cnt: u64 = 0u64
+            let s2: u64 = 0u64
+            while s2 < VTP_SECTIONS_PER_REGION {
+                if pipe.regions[ri].sec_tracked[s2] {
+                    vtp_populate_grid_slot(
+                        pipe.regions[ri],
+                        ri.to_u32(),
+                        s2,
+                        s2,
+                        mut pipe.grid_vis_masks.view_of_mut(),
+                        mut pipe.grid_section_flags.view_of_mut(),
+                        mut pipe.grid_bypass_indices.view_of_mut(),
+                        mut bp_cnt,
+                        mut pipe.grid_region_ids.view_of_mut(),
+                        mut pipe.grid_slots.view_of_mut(),
+                        mut pipe.grid_bucket_quads.view_of_mut(),
+                        mut pipe.grid_bucket_base_verts.view_of_mut(),
+                        mut pipe.grid_bucket_first_indices.view_of_mut(),
+                    )
+                }
+                s2 += 1u64
+            }
+            let cs: CullStats = CaveGraphCuller.cull(
+                mut pipe.culler,
+                rgrid,
+                pipe.grid_vis_masks.view_of()[0u64..VTP_SECTIONS_PER_REGION],
+                pipe.grid_section_flags.view_of()[0u64..VTP_SECTIONS_PER_REGION],
+                pipe.grid_bypass_indices.view_of()[0u64..bp_cnt],
+                frustum_planes,
+                cam_x,
+                cam_y,
+                cam_z,
+            )
+            agg_cs.regions_tested += 1u32
+            agg_cs.sections_tested += cs.sections_tested
+            agg_cs.sections_frustum_culled += cs.sections_frustum_culled
+            agg_cs.sections_graph_culled += cs.sections_graph_culled
+            agg_cs.sections_visible += cs.sections_visible
+            agg_cs.faces_backface_culled += cs.faces_backface_culled
+
+            let rdist: u32 = pipe.reg_dist_keys[ri]
+            let vi: u64 = 0u64
+            let vn: u64 = pipe.culler.visible_count.to_u64()
+            while vi < vn && out_n < out_cap {
+                let sl: u64 = pipe.culler.out_visible_indices[vi].to_u64()
+                let fmask: u8 = pipe.culler.out_visible_face_masks[vi]
+                let sdist: u32 = vtp_section_dist_key(
+                    pipe.regions[ri].sec_sx[sl],
+                    pipe.regions[ri].sec_sy[sl],
+                    pipe.regions[ri].sec_sz[sl],
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                )
+                let p_base: u64 = sl * VTP_GRID_BUCKETS + pass_u8.to_u64() * 7u64
+                let contributed: bool = false
+                let f: u8 = 0u8
+                while f < 7u8 && out_n < out_cap {
+                    if (fmask & (1u8 << f)) != 0u8 {
+                        let bi: u64 = p_base + f.to_u64()
+                        let qc: u32 = pipe.grid_bucket_quads[bi]
+                        if qc > 0u32 {
+                            pipe.scratch_inputs[out_n] = MdiSectionBucketInput {
+                                region_id: ri.to_u32(),
+                                section_slot: sl.to_u8(),
+                                render_pass: pass_u8,
+                                facing: f,
+                                first_index: pipe.grid_bucket_first_indices[bi],
+                                quad_count: qc,
+                                base_vertex: pipe.grid_bucket_base_verts[bi],
+                                region_dist_key: rdist,
+                                section_dist_key: sdist,
+                            }
+                            out_n += 1u64
+                            contributed = true
+                        }
+                    }
+                    f += 1u8
+                }
+                if contributed {
+                    sections_in_pass += 1u32
+                }
+                vi += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    let st: MdiFrameStats = MdiCommandEncoder.encode(
+        mut pipe.encoder,
+        pipe.scratch_inputs.view_of()[0u64..out_n],
+        .PassDistanceFacing,
+        agg_cs,
+        pipe.stats.vram_used_bytes,
+        pipe.stats.vram_cap_bytes,
+    )
+    (st, sections_in_pass)
+}
+
+priv fn vtp_reset_pass_stats(mut pipe: VesselTerrainPipeline) {
+    pipe.stats.regions_drawn = 0u32
+    pipe.stats.regions_culled = 0u32
+    pipe.stats.sections_drawn = 0u32
+    pipe.stats.sections_culled = 0u32
+    pipe.stats.faces_backface_culled = 0u32
+    pipe.stats.draw_calls = 0u32
+    pipe.stats.quads_drawn = 0u64
+}
+
+priv fn vtp_floor_section_coord(v: f64) -> i32 {
+    let clamped: f64 = std.num.clamp<f64>(std.f64.floor(v), -VTP_COORD_CLAMP_F64, VTP_COORD_CLAMP_F64)
+    let bi: i64 = clamped.to_i64()
+    let q: i64 = bi / 16i64
+    let r: i64 = bi % 16i64
+    let s: i64 = if r < 0i64 { q - 1i64 } else { q }
+    std.num.clamp<i64>(s, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn vtp_upload_pass_uniforms(
+    locs: VtpUniformLocs,
+    use_mdi: bool,
+    pass: TerrainRenderPass,
+    vp: math.M4,
+    fog: TerrainFogParams,
+) needs { gl_api.GlDispatch } {
+    if locs.view_proj >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(locs.view_proj, vp.m)
+    }
+    if use_mdi {
+        if locs.offset_mode >= 0i32 {
+            let mode_v: [i32; 1] = [TERRAIN_OFFSET_MODE_VERTEX]
+            gl_api.GlDispatch.uniform_1iv(locs.offset_mode, mode_v)
+        }
+    } else if locs.use_chunk_ubo >= 0i32 {
+        let use_v: [i32; 1] = [1i32]
+        gl_api.GlDispatch.uniform_1iv(locs.use_chunk_ubo, use_v)
+    }
+    if locs.fog_shape >= 0i32 {
+        let shape_v: [i32; 1] = [fog.shape]
+        gl_api.GlDispatch.uniform_1iv(locs.fog_shape, shape_v)
+    }
+    if locs.fog_color >= 0i32 {
+        let col_v: [f32; 4] = [fog.color_r, fog.color_g, fog.color_b, fog.color_a]
+        gl_api.GlDispatch.uniform_4fv(locs.fog_color, col_v)
+    }
+    if locs.fog_range >= 0i32 {
+        let rng_v: [f32; 2] = [fog.start, fog.end]
+        gl_api.GlDispatch.uniform_2fv(locs.fog_range, rng_v)
+    }
+    if locs.alpha_cutoff >= 0i32 {
+        let cut_v: [f32; 1] = [pass.alpha_cutoff()]
+        gl_api.GlDispatch.uniform_1fv(locs.alpha_cutoff, cut_v)
+    }
+    if locs.mip_bias >= 0i32 {
+        let bias_v: [f32; 1] = [0.0f32]
+        gl_api.GlDispatch.uniform_1fv(locs.mip_bias, bias_v)
+    }
+}
+
+priv fn vtp_upload_region_origin_uniforms(
+    locs: VtpUniformLocs,
+    rel: (f32, f32, f32),
+) needs { gl_api.GlDispatch } {
+    let vec_v: [f32; 4] = [rel.0, rel.1, rel.2, 0.0f32]
+    if locs.region_camera_rel >= 0i32 {
+        gl_api.GlDispatch.uniform_4fv(locs.region_camera_rel, vec_v)
+    }
+    if locs.region_origin >= 0i32 {
+        gl_api.GlDispatch.uniform_4fv(locs.region_origin, vec_v)
+    }
+}
+
+/// Renders one `TerrainRenderPass` for dimension `dim` with zero heap allocations in steady state.
+///
+/// Returns immediately with `0` OpenGL calls when `!pipe.initialized`, `pipe.active_sections == 0`,
+/// camera coordinates are non-finite, or no loaded region/bucket survives culling for `pass`.
+///
+/// Runs 3-level culling (`region_in_frustum`, `CaveGraphCuller` monotonic BFS, and 6-face normal
+/// backface culling), updates `TranslucentSubCellSorter` only when `pass == .Translucent` and the
+/// camera crosses a `[0..3]^3` sub-cell boundary, encodes `DrawElementsIndirectCommand`s via
+/// `MdiCommandEncoder`, computes camera-relative `u_RegionCameraRel` / `u_RegionOrigin` in `f64`,
+/// and skips `use_program(pipe.shader_program)` when `pipe.shader_pack_override` is `true`.
+pub fn VesselTerrainPipeline.render_pass(
+    mut pipe: VesselTerrainPipeline,
+    pass: TerrainRenderPass,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum_planes: math.Frustum,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    fog_params: TerrainFogParams,
+) -> TerrainPipelineStats needs { gl_api.GlDispatch } {
+    vtp_reset_pass_stats(mut pipe)
+    if !pipe.initialized || pipe.active_sections == 0u32 || pipe.shared_ebo.buf == 0u32 {
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+
+    let cam_sx: i32 = vtp_floor_section_coord(cam_x)
+    let cam_sy: i32 = vtp_floor_section_coord(cam_y)
+    let cam_sz: i32 = vtp_floor_section_coord(cam_z)
+    pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
+
+    // Level 1: coarse 8x4x8 region frustum test across active renderable regions in `dim`.
+    let dim_regions_total: u32 = 0u32
+    let dim_regions_culled: u32 = 0u32
+    let dim_sections_total: u32 = 0u32
+    let dim_sections_in_culled_regions: u32 = 0u32
+    let ri: u64 = 0u64
+    let rcount: u64 = pipe.regions.len()
+    while ri < rcount {
+        pipe.reg_visible[ri] = false
+        if pipe.regions[ri].active && pipe.regions[ri].dim == dim && pipe.regions[ri].active_mesh_count > 0u32 {
+            let rx: i32 = pipe.regions[ri].region_x
+            let ry: i32 = pipe.regions[ri].region_y
+            let rz: i32 = pipe.regions[ri].region_z
+            let mc: u32 = pipe.regions[ri].active_mesh_count
+            dim_regions_total += 1u32
+            dim_sections_total += mc
+            if region_in_frustum(frustum_planes, rx, ry, rz, cam_x, cam_y, cam_z) {
+                pipe.reg_visible[ri] = true
+                pipe.reg_dist_keys[ri] = vtp_region_dist_key(rx, ry, rz, cam_x, cam_y, cam_z)
+            } else {
+                dim_regions_culled += 1u32
+                dim_sections_in_culled_regions += mc
+            }
+        }
+        ri += 1u64
+    }
+
+    if dim_regions_total == 0u32 {
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+    if dim_regions_culled == dim_regions_total {
+        pipe.stats.regions_culled = dim_regions_culled
+        pipe.stats.sections_culled = dim_sections_total
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+
+    if pipe.cull_grid_dirty || pipe.cull_grid_dim != dim {
+        vtp_rebuild_cull_grid(mut pipe, dim)
+    }
+
+    let pass_u8: u8 = pass.to_u8()
+    let frame_stats: MdiFrameStats = MdiFrameStats.new()
+    let sections_in_pass: u32 = 0u32
+    let sections_culled: u32 = 0u32
+
+    if pipe.cull_grid_dense && pipe.cull_grid_total > 0u64 {
+        vtp_update_dense_distances(mut pipe, cam_x, cam_y, cam_z)
+        let total: u64 = pipe.cull_grid_total
+        let total_b: u64 = total * VTP_GRID_BUCKETS
+        frame_stats = build_mdi_terrain_frame(
+            mut pipe.culler,
+            mut pipe.encoder,
+            mut pipe.scratch_inputs.view_of_mut(),
+            pipe.cull_grid,
+            pipe.grid_vis_masks.view_of()[0u64..total],
+            pipe.grid_section_flags.view_of()[0u64..total],
+            pipe.grid_bypass_indices.view_of()[0u64..pipe.grid_bypass_count],
+            pipe.grid_region_ids.view_of()[0u64..total],
+            pipe.grid_slots.view_of()[0u64..total],
+            pipe.grid_region_dist_keys.view_of()[0u64..total],
+            pipe.grid_dist_keys.view_of()[0u64..total],
+            pipe.grid_bucket_quads.view_of()[0u64..total_b],
+            pipe.grid_bucket_base_verts.view_of()[0u64..total_b],
+            pipe.grid_bucket_first_indices.view_of()[0u64..total_b],
+            frustum_planes,
+            cam_x,
+            cam_y,
+            cam_z,
+            pipe.stats.vram_used_bytes,
+            pipe.stats.vram_cap_bytes,
+        )
+        sections_culled = frame_stats.sections_frustum_culled + frame_stats.sections_graph_culled
+        let vi: u64 = 0u64
+        let vn: u64 = pipe.culler.visible_count.to_u64()
+        while vi < vn {
+            let sidx: u64 = pipe.culler.out_visible_indices[vi].to_u64()
+            let fmask: u8 = pipe.culler.out_visible_face_masks[vi]
+            let p_base: u64 = sidx * VTP_GRID_BUCKETS + pass_u8.to_u64() * 7u64
+            let contributed: bool = false
+            let f: u8 = 0u8
+            while f < 7u8 {
+                if (fmask & (1u8 << f)) != 0u8 && pipe.grid_bucket_quads[p_base + f.to_u64()] > 0u32 {
+                    contributed = true
+                    break
+                }
+                f += 1u8
+            }
+            if contributed {
+                sections_in_pass += 1u32
+            }
+            vi += 1u64
+        }
+    } else {
+        let sres: (MdiFrameStats, u32) = vtp_run_sparse_cull(
+            mut pipe,
+            dim,
+            pass_u8,
+            frustum_planes,
+            cam_x,
+            cam_y,
+            cam_z,
+        )
+        frame_stats = sres.0
+        sections_in_pass = sres.1
+        sections_culled = dim_sections_in_culled_regions
+            + frame_stats.sections_frustum_culled
+            + frame_stats.sections_graph_culled
+    }
+
+    pipe.last_frame_stats = frame_stats
+    pipe.stats.regions_culled = dim_regions_culled
+    pipe.stats.sections_culled = sections_culled
+    pipe.stats.faces_backface_culled = frame_stats.faces_backface_culled
+
+    let range: (u32, u32) = pipe.encoder.pass_batch_range(pass)
+    let first_batch: u64 = range.0.to_u64()
+    let batch_count: u64 = range.1.to_u64()
+    if batch_count == 0u64 || pipe.encoder.cmd_count == 0u32 {
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+
+    gl_api.GlDispatch.save_state()
+
+    // Update translucent sub-cell index order strictly on the translucent pass.
+    if pass == TerrainRenderPass.Translucent {
+        let bi_s: u64 = 0u64
+        while bi_s < batch_count {
+            let batch: MdiDrawBatch = pipe.encoder.batches[first_batch + bi_s]
+            let rid: u64 = batch.region_id.to_u64()
+            if rid < pipe.regions.len() && pipe.regions[rid].tl_ebo != 0u32 && pipe.regions[rid].tl_overflow_sections == 0u32 {
+                let ci: u64 = batch.first_cmd.to_u64()
+                let ci_end: u64 = ci + batch.cmd_count.to_u64()
+                while ci < ci_end {
+                    let sec_slot: u64 = pipe.encoder.base_instances[ci].to_u64()
+                    vtp_maybe_sort_section_translucent(
+                        mut pipe.regions[rid],
+                        sec_slot,
+                        mut pipe.sorter,
+                        cam_x,
+                        cam_y,
+                        cam_z,
+                        mut pipe.tl_idx_scratch.view_of_mut(),
+                        mut pipe.tl_byte_scratch.view_of_mut(),
+                    )
+                    ci += 1u64
+                }
+            }
+            bi_s += 1u64
+        }
+    }
+
+    let depth_write: i32 = if pass.depth_write() { 1i32 } else { 0i32 }
+    gl_api.GlDispatch.set_depth_state(1i32, depth_write)
+    if pass.blend_enabled() {
+        gl_api.GlDispatch.set_blend(
+            1i32,
+            gl_api.GL_SRC_ALPHA,
+            gl_api.GL_ONE_MINUS_SRC_ALPHA,
+            gl_api.GL_ONE,
+            gl_api.GL_ONE_MINUS_SRC_ALPHA,
+        )
+    } else {
+        gl_api.GlDispatch.set_blend(
+            0i32,
+            gl_api.GL_ONE,
+            gl_api.GL_ZERO,
+            gl_api.GL_ONE,
+            gl_api.GL_ZERO,
+        )
+    }
+
+    if !pipe.shader_pack_override && pipe.shader_program != 0u32 {
+        gl_api.GlDispatch.use_program(pipe.shader_program)
+        let vp: math.M4 = math.m4_mul(proj_mat, mv_mat)
+        vtp_upload_pass_uniforms(pipe.locs, pipe.use_mdi, pass, vp, fog_params)
+    }
+
+    if pipe.use_mdi && pipe.indirect_buf != 0u32 {
+        let _: u64 = MdiCommandEncoder.upload_indirect_bytes_gpu(pipe.encoder, pipe.indirect_buf, 0u64)
+    }
+
+    let draws: u32 = 0u32
+    let regions_drawn: u32 = 0u32
+    let quads_drawn: u64 = 0u64
+    let shared_buf: u32 = pipe.shared_ebo.buf
+    let bi: u64 = 0u64
+    while bi < batch_count {
+        let batch: MdiDrawBatch = pipe.encoder.batches[first_batch + bi]
+        let rid: u64 = batch.region_id.to_u64()
+        if rid < pipe.regions.len() && batch.cmd_count > 0u32 && pipe.regions[rid].active {
+            let vao: u32 = pipe.regions[rid].region_vao
+            let ubo: u32 = pipe.regions[rid].origin_ubo
+            let rx: i32 = pipe.regions[rid].region_x
+            let ry: i32 = pipe.regions[rid].region_y
+            let rz: i32 = pipe.regions[rid].region_z
+            let active_ebo: u32 = if pass == TerrainRenderPass.Translucent
+                && pipe.regions[rid].tl_ebo != 0u32
+                && pipe.regions[rid].tl_overflow_sections == 0u32
+            {
+                pipe.regions[rid].tl_ebo
+            } else {
+                shared_buf
+            }
+            if vao != 0u32 && active_ebo != 0u32 {
+                if region_camera_rel(rx, ry, rz, cam_x, cam_y, cam_z) is .Some(rel) {
+                    if ubo != 0u32 {
+                        gl_api.GlDispatch.bind_ubo_base(
+                            TERRAIN_ORIGIN_UBO_SLOT,
+                            ubo,
+                            0u64,
+                            TERRAIN_ORIGIN_UBO_BYTES.to_u64(),
+                        )
+                    }
+                    if !pipe.shader_pack_override {
+                        vtp_upload_region_origin_uniforms(pipe.locs, rel)
+                    }
+                    let lo: u64 = batch.first_cmd.to_u64()
+                    let hi: u64 = lo + batch.cmd_count.to_u64()
+                    let submitted: i32 = gl_api.GlDispatch.multi_draw_elements_base_vertex(
+                        vao,
+                        active_ebo,
+                        gl_api.GL_TRIANGLES,
+                        pipe.encoder.counts.view_of()[lo..hi],
+                        pipe.encoder.first_index_bytes.view_of()[lo..hi],
+                        pipe.encoder.base_vertices.view_of()[lo..hi],
+                        batch.cmd_count.to_i32(),
+                    )
+                    if submitted > 0i32 {
+                        draws += 1u32
+                        regions_drawn += 1u32
+                        quads_drawn = prim.sat_add_u64(quads_drawn, batch.quad_count)
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+
+    gl_api.GlDispatch.restore_state()
+
+    pipe.stats.regions_drawn = regions_drawn
+    pipe.stats.sections_drawn = if draws > 0u32 { sections_in_pass } else { 0u32 }
+    pipe.stats.draw_calls = draws
+    pipe.stats.quads_drawn = quads_drawn
+    TerrainPipelineStats.copy_of(pipe.stats)
+}

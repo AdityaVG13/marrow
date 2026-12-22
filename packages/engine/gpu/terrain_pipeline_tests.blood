@@ -1,0 +1,739 @@
+namespace gpu
+
+// End-to-end pure-Blood integration tests for `VesselTerrainPipeline` using
+// `gl_api.MockGlDispatch` (`caps: []`, zero `sys.SysC`).
+
+priv const VTP_T_AIR: u16 = 0u16
+priv const VTP_T_STONE: u16 = 1u16
+priv const VTP_T_LEAVES: u16 = 2u16
+priv const VTP_T_GLASS: u16 = 3u16
+priv const VTP_T_WATER: u16 = 4u16
+
+priv const VTP_T_F_STONE: u8 =
+    chunk.VOXEL_FLAG_OPAQUE_FULL | chunk.VOXEL_FLAG_NON_AIR | chunk.VOXEL_FLAG_OCCLUDES_LIGHT
+priv const VTP_T_F_LEAVES: u8 = chunk.VOXEL_FLAG_CUTOUT | chunk.VOXEL_FLAG_NON_AIR
+priv const VTP_T_F_GLASS: u8 =
+    chunk.VOXEL_FLAG_TRANSLUCENT | chunk.VOXEL_FLAG_NON_AIR | chunk.VOXEL_FLAG_CULL_SELF
+priv const VTP_T_F_WATER: u8 =
+    chunk.VOXEL_FLAG_TRANSLUCENT | chunk.VOXEL_FLAG_NON_AIR | chunk.VOXEL_FLAG_CULL_SELF
+
+priv fn vtp_t_make_table() -> chunk.BlockModelTable {
+    let tbl: chunk.BlockModelTable = chunk.BlockModelTable.with_capacity(8u64)
+    let uv: chunk.SpriteRect = chunk.sprite_rect_full()
+    tbl.set(VTP_T_STONE, chunk.block_appearance_solid(uv))
+    tbl.set(
+        VTP_T_LEAVES,
+        chunk.block_appearance_uniform(uv, chunk.FAST_PASS_CUTOUT, 0x00u8, 0u8, 0u8, 0u8),
+    )
+    tbl.set(
+        VTP_T_GLASS,
+        chunk.block_appearance_uniform(uv, chunk.FAST_PASS_TRANSLUCENT, 0x00u8, 0u8, 0u8, 0u8),
+    )
+    tbl.set(
+        VTP_T_WATER,
+        chunk.block_appearance_uniform(uv, chunk.FAST_PASS_TRANSLUCENT, 0x00u8, 0u8, 0u8, 14u8),
+    )
+    tbl
+}
+
+priv fn vtp_t_small_cfg() -> TerrainPipelineConfig {
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.default()
+    cfg.max_sections = 256u64
+    cfg.max_regions = 8u64
+    cfg.shared_ebo_quads = 16_384u32
+    cfg.max_cmds = 4_096u64
+    cfg.max_batches = 64u64
+    cfg.max_translucent_quads = 2_048u64
+    cfg
+}
+
+priv fn vtp_t_pack_mc21_bpe4(ids: [u8]) -> Vec<u64> {
+    // 4 bits per entry -> 16 entries per u64 -> 256 longs for 4096 voxels.
+    let out: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let wi: u64 = i >> 4u64
+        let shift: u64 = (i & 15u64) * 4u64
+        let v: u64 = if i < ids.len() { (ids[i] & 0x0Fu8).to_u64() } else { 0u64 }
+        out[wi] = out[wi] | (v << shift)
+        i += 1u64
+    }
+    out
+}
+
+priv fn vtp_t_build_frustum(dir_z: f32, z_far: f32) -> (math.M4, math.M4, math.Frustum) {
+    let proj: math.M4 = math.m4_perspective(1.3962634f32, 1.7777778f32, 0.1f32, z_far)
+    let view: math.M4 = math.m4_look_at(
+        math.v3(0.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, dir_z),
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(math.m4_mul(proj, view))
+    (view, proj, fr)
+}
+
+priv fn vtp_t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.call_log.clear()
+    })
+}
+
+priv fn vtp_t_log_len(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.call_log.len()
+    })
+}
+
+priv fn vtp_t_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    want: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let cnt: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == want {
+                cnt += 1u64
+            }
+            i += 1u64
+        }
+        cnt
+    })
+}
+
+priv fn vtp_t_bound_program(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u32 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut st: gl_api.MockGlState| -> u32 {
+        st.bound_program
+    })
+}
+
+priv fn vtp_t_live_vaos(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.live_vaos.len()
+    })
+}
+
+priv fn vtp_t_copy_section_into(src: chunk.PaddedSection18, mut dst: chunk.PaddedSection18) {
+    let i: u64 = 0u64
+    while i < 5832u64 {
+        dst.block_id[i] = src.block_id[i]
+        dst.flags[i] = src.flags[i]
+        dst.light[i] = src.light[i]
+        dst.biome_tint[i] = src.biome_tint[i]
+        i += 1u64
+    }
+    dst.non_air_count = src.non_air_count
+    dst.opaque_count = src.opaque_count
+}
+
+priv fn vtp_t_world_idx(sx: i32, sy: i32, sz: i32) -> Option<u64> {
+    if sx < 0i32 || sx >= 4i32 || sy < 0i32 || sy >= 4i32 || sz < 0i32 || sz >= 4i32 {
+        return .None
+    }
+    .Some(((sy * 4i32 + sz) * 4i32 + sx).to_u64())
+}
+
+priv fn vtp_t_provide_4x4x4(
+    world: [chunk.PaddedSection18],
+    key: chunk.SectionKey,
+    mut out: chunk.PaddedSection18,
+) -> bool {
+    if key.dim != 0i32 {
+        return false
+    }
+    let .Some(idx) = vtp_t_world_idx(key.sx, key.sy, key.sz) else {
+        return false
+    }
+    vtp_t_copy_section_into(world[idx], mut out)
+    let f: u8 = 0u8
+    while f < 6u8 {
+        if prim.Face6.from_u8(f) is .Some(face) {
+            let nx: i32 = key.sx + prim.Face6.dx(face)
+            let ny: i32 = key.sy + prim.Face6.dy(face)
+            let nz: i32 = key.sz + prim.Face6.dz(face)
+            if vtp_t_world_idx(nx, ny, nz) is .Some(nidx) {
+                let _: bool = copy_section_face_halo(mut out, f, world[nidx])
+            }
+        }
+        f += 1u8
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_t_warm_render_kernel(
+    mut pipe: VesselTerrainPipeline,
+    pass: TerrainRenderPass,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    fr: math.Frustum,
+    mv: math.M4,
+    proj: math.M4,
+) -> TerrainPipelineStats needs { gl_api.GlDispatch } {
+    pipe.render_pass(pass, 0i32, cam_x, cam_y, cam_z, fr, mv, proj, TerrainFogParams.none())
+}
+
+test "fast_vertex_to_terrain_vertex20 and compute_region_origin_rel are exact at 10M blocks" {
+    assert fast_pos_u16_to_tv20_u16(chunk.fast_pos_from_block(0u32)) == 16_384u16
+    assert fast_pos_u16_to_tv20_u16(chunk.fast_pos_from_block(1u32)) == 18_432u16
+    assert fast_pos_u16_to_tv20_u16(chunk.fast_pos_from_block(8u32)) == 32_768u16
+    assert fast_pos_u16_to_tv20_u16(chunk.fast_pos_from_block(16u32)) == 49_152u16
+
+    let fv: chunk.FastTerrainVertex = chunk.FastTerrainVertex {
+        pos_x: chunk.fast_pos_from_block(1u32),
+        pos_y: chunk.fast_pos_from_block(8u32),
+        pos_z: chunk.fast_pos_from_block(16u32),
+        pad_or_chunk_id: 77u16,
+        color_abgr8: 0xFF11_2233u32,
+        u: 1024u16,
+        v: 2048u16,
+        light_block: 255u8,
+        light_sky: 240u8,
+        material_bits: 0u8,
+        facing: chunk.FACE_UP,
+    }
+    let tv: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv, .Cutout, 42u8)
+    let decoded: (f32, f32, f32) = terrain_vertex20_decode_pos(tv)
+    assert decoded.0 == 1.0f32 && decoded.1 == 8.0f32 && decoded.2 == 16.0f32
+    assert tv.color_abgr8 == 0xFF11_2233u32
+    assert tv.uv_u == 1024u16 && tv.uv_v == 2048u16
+    assert tv.light_block == 240u8 && tv.light_sky == 240u8
+    assert tv.chunk_draw_id == 42u8
+    assert tv.material_bits == terrain_material_bits_for_pass(chunk.FACE_UP, .Cutout)
+
+    // Region rx = 78_125 starts at block 10_000_000; camera at 10_000_000.25 -> exact -0.25.
+    match compute_region_origin_rel(78_125i32, 1i32, -78_125i32, 10_000_000.25f64, 64.5f64, -10_000_000.75f64) {
+        .Some(rel) => {
+            assert rel.0 == -0.25f32
+            assert rel.1 == -0.5f32
+            assert rel.2 == 0.75f32
+        },
+        .None => assert false,
+    }
+    assert compute_region_origin_rel(0i32, 0i32, 0i32, std.f64.NAN, 0.0f64, 0.0f64) is .None
+    assert compute_region_origin_rel(0i32, 0i32, 0i32, std.f64.INFINITY, 0.0f64, 0.0f64) is .None
+}
+
+test "VesselTerrainPipeline lifecycle handles unready GL, partial alloc failures, 0-GL-call empty return, and clean destroy" {
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+
+    let su = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    provide { gl_api.MockGlDispatch(su) } {
+        let p: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert !p.initialized
+        let st0: TerrainPipelineStats = p.render_pass(.Solid, 0i32, 0.0f64, 0.0f64, 0.0f64, cam.2, cam.0, cam.1, TerrainFogParams.none())
+        assert st0.draw_calls == 0u32 && vtp_t_log_len(su) == 0u64
+        assert !p.init(true)
+        assert !p.initialized
+        p.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(su)
+    gl_api.mock_gl_close(move su)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        // Fail compile_program -> zero leaks.
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !p.init(true)
+        assert !p.initialized && gl_api.mock_gl_live_count(s) == 0u64
+
+        // Init MDI (GLSL 430) succeeds.
+        assert p.init(true)
+        assert p.initialized && p.use_mdi && p.shader_program != 0u32 && p.shared_ebo.buf != 0u32 && p.indirect_buf != 0u32
+        assert gl_api.mock_gl_live_count(s) == 3u64
+
+        // Empty world (active_sections == 0) returns immediately with 0 GL calls.
+        vtp_t_clear_log(s)
+        let st_empty: TerrainPipelineStats = p.render_pass(.Solid, 0i32, 0.0f64, 0.0f64, 0.0f64, cam.2, cam.0, cam.1, TerrainFogParams.none())
+        assert st_empty.draw_calls == 0u32 && vtp_t_log_len(s) == 0u64
+
+        // Re-init in GLSL 410 macOS BaseVertex mode retires indirect_buf cleanly.
+        assert p.init(false)
+        assert p.initialized && !p.use_mdi && p.indirect_buf == 0u32 && p.shader_program != 0u32 && p.shared_ebo.buf != 0u32
+        assert gl_api.mock_gl_live_count(s) == 2u64
+
+        // Idempotent double destroy.
+        p.destroy()
+        p.destroy()
+        assert !p.initialized && gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline 64-section world end-to-end: mc21 ingest, MDI draw, immediate boundary rebuild, 180 cull, override, zero-alloc warm pass, clean unload" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let palette: [u16; 5] = [VTP_T_AIR, VTP_T_STONE, VTP_T_LEAVES, VTP_T_GLASS, VTP_T_WATER]
+    let flags_lut: [u8; 5] = [0u8, VTP_T_F_STONE, VTP_T_F_LEAVES, VTP_T_F_GLASS, VTP_T_F_WATER]
+    let empty_bytes: [u8; 0] = []
+    let empty_tints: [u32; 0] = []
+
+    // Build reusable MC 1.21+ 4-bpe voxel pattern with stone floor, glass pillars, water strip, leaves, and open air.
+    let vox: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let idx: u64 = (y << 8u64) | (z << 4u64) | x
+                if y == 4u64 {
+                    vox[idx] = 1u8
+                } else if y == 5u64 && (x == 2u64 || x == 10u64) && z == 4u64 {
+                    vox[idx] = 3u8
+                } else if y == 5u64 && x == 6u64 && z >= 6u64 && z <= 9u64 {
+                    vox[idx] = 4u8
+                } else if y == 6u64 && x == 12u64 && z == 12u64 {
+                    vox[idx] = 2u8
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    let packed_mc21: Vec<u64> = vtp_t_pack_mc21_bpe4(vox.view_of())
+
+    let world: Vec<chunk.PaddedSection18> = Vec.with_capacity<chunk.PaddedSection18>(64u64)
+    let wi: u64 = 0u64
+    while wi < 64u64 {
+        world.push(chunk.PaddedSection18.new())
+        wi += 1u64
+    }
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+
+        // Ingest all 64 (4x4x4) sections inside region (0, 0, 0) via unpack_section_mc21.
+        let sy: i32 = 0i32
+        while sy < 4i32 {
+            let sz: i32 = 0i32
+            while sz < 4i32 {
+                let sx: i32 = 0i32
+                while sx < 4i32 {
+                    let slot_i: u64 = ((sy * 4i32 + sz) * 4i32 + sx).to_u64()
+                    let key: chunk.SectionKey = chunk.SectionKey.new(0i32, sx, sy, sz)
+                    let gen: u64 = pipe.ingest_section_mc21(
+                        key,
+                        mut world[slot_i],
+                        4u8,
+                        packed_mc21.view_of(),
+                        5u32,
+                        palette,
+                        flags_lut,
+                        empty_bytes,
+                        empty_bytes,
+                        0u8,
+                        15u8,
+                        empty_tints,
+                        false,
+                    )
+                    assert gen > 0u64
+                    sx += 1i32
+                }
+                sz += 1i32
+            }
+            sy += 1i32
+        }
+        assert pipe.scheduler.len() == 64u64
+
+        // Default UploadBudget caps async at 32 sections/frame -> drain all 64 across 2 frames.
+        let r1: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            2i32, 2i32, -2i32, 64u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_provide_4x4x4(world.view_of(), k, mut dst)
+            },
+        )
+        assert r1.async_rebuilt == 32u32 && r1.alloc_failed == 0u32 && r1.bytes_uploaded > 0u64
+        let r2: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            2i32, 2i32, -2i32, 64u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_provide_4x4x4(world.view_of(), k, mut dst)
+            },
+        )
+        assert r2.async_rebuilt == 32u32 && r2.alloc_failed == 0u32
+        assert pipe.active_sections == 64u32
+        assert pipe.active_region_count == 1u32
+        assert pipe.stats.rebuilds_async == 64u64
+        assert pipe.stats.vram_used_bytes > 0u64
+        assert pipe.stats.vram_cap_bytes >= pipe.stats.vram_used_bytes
+        assert pipe.regions[0u64].arena.verify_invariants()
+
+        // Camera outside region (0, 0, 0) at z = -48 looking +Z across the 4x4x4 grid.
+        let cam_fwd: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+        let st_solid: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert st_solid.draw_calls == 1u32
+        assert st_solid.regions_drawn == 1u32
+        assert st_solid.regions_culled == 0u32
+        assert st_solid.faces_backface_culled > 0u32
+        assert st_solid.quads_drawn > 0u64
+        assert st_solid.sections_drawn > 0u32
+        assert pipe.sorter.sort_count == 0u64
+        assert gl_api.mock_gl_is_balanced(s)
+
+        // Cutout pass also draws in 1 batched call without running translucent sorter.
+        let st_cut: TerrainPipelineStats = pipe.render_pass(
+            .Cutout, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert st_cut.draw_calls == 1u32 && st_cut.quads_drawn > 0u64
+        assert pipe.sorter.sort_count == 0u64
+
+        // Translucent pass runs TranslucentSubCellSorter once per visible section, then caches within same sub-cell.
+        let st_tl1: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert st_tl1.draw_calls == 1u32 && st_tl1.quads_drawn > 0u64
+        let sorts_after_tl1: u64 = pipe.sorter.sort_count
+        assert sorts_after_tl1 > 0u64
+        let hits_before: u64 = pipe.sorter.cache_hits
+        let st_tl2: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 32.0f64, 32.0f64, -48.5f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert st_tl2.draw_calls == 1u32
+        assert pipe.sorter.sort_count == sorts_after_tl1
+        assert pipe.sorter.cache_hits > hits_before
+
+        // Crossing a [0..3]^3 sub-cell inside section (0, 0, 0) triggers re-sort.
+        let _: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 2.0f64, 2.0f64, 2.0f64,
+            frustum_open_all(), cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        let sorts_mid: u64 = pipe.sorter.sort_count
+        assert sorts_mid > sorts_after_tl1
+        let _: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 10.0f64, 2.0f64, 2.0f64,
+            frustum_open_all(), cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert pipe.sorter.sort_count > sorts_mid
+
+        // Break a stone block on a section boundary (x = 16, shared by (0, 1, 1) and (1, 1, 1))
+        // with ZERO async budget and max_jobs = 0 -> immediate rebuild runs on the very next frame!
+        pipe.set_camera(1i32, 1i32, 1i32)
+        pipe.budget = chunk.UploadBudget.new(0u64, 0u32)
+        let _: u64 = pipe.ingest_section_data(chunk.SectionKey.new(0i32, 3i32, 3i32, 3i32), false)
+        let sec_111: u64 = ((1i32 * 4i32 + 1i32) * 4i32 + 1i32).to_u64()
+        world[sec_111].set(0i32, 4i32, 8i32, VTP_T_AIR, 0u8, 0xF0u8, chunk.TINT_WHITE)
+        let marked: u32 = pipe.mark_block_dirty(0i32, 16i32, 20i32, 24i32, true)
+        assert marked == 2u32
+        let r_imm: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            1i32, 1i32, 1i32, 0u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_provide_4x4x4(world.view_of(), k, mut dst)
+            },
+        )
+        assert r_imm.immediate_rebuilt == 2u32
+        assert r_imm.async_rebuilt == 0u32
+        assert pipe.stats.rebuilds_immediate == 2u64
+        assert pipe.scheduler.stats.queued_async == 1u64
+
+        // Turn camera 180 degrees away (looking -Z from z = -48) -> region (0, 0, 0) culled with 0 GL calls.
+        let cam_back: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(-1.0f32, 512.0f32)
+        vtp_t_clear_log(s)
+        let st_back: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_back.2, cam_back.0, cam_back.1, TerrainFogParams.none(),
+        )
+        assert st_back.regions_culled == 1u32
+        assert st_back.regions_drawn == 0u32
+        assert st_back.draw_calls == 0u32
+        assert st_back.quads_drawn == 0u64
+        assert vtp_t_log_len(s) == 0u64
+
+        // shader_pack_override skips use_program(pipe.shader_program) and preserves Bloodstream's active program.
+        gl_api.GlDispatch.use_program(999u32)
+        pipe.shader_pack_override = true
+        vtp_t_clear_log(s)
+        let st_ovr: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        assert st_ovr.draw_calls == 1u32
+        assert vtp_t_count_tag(s, .UseProgram) == 0u64
+        assert vtp_t_bound_program(s) == 999u32
+        pipe.shader_pack_override = false
+
+        // Warm render_pass under @budget(max_heap_allocs: 0) for both .Solid and cached .Translucent.
+        let _: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        let _: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 32.0f64, 32.0f64, -48.0f64,
+            cam_fwd.2, cam_fwd.0, cam_fwd.1, TerrainFogParams.none(),
+        )
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+            st.call_log.reserve(512u64)
+        })
+        let st_w_solid: TerrainPipelineStats = vtp_t_warm_render_kernel(
+            mut pipe, .Solid, 32.0f64, 32.0f64, -48.0f64, cam_fwd.2, cam_fwd.0, cam_fwd.1,
+        )
+        assert st_w_solid.draw_calls == 1u32 && st_w_solid.quads_drawn > 0u64
+        let st_w_tl: TerrainPipelineStats = vtp_t_warm_render_kernel(
+            mut pipe, .Translucent, 32.0f64, 32.0f64, -48.0f64, cam_fwd.2, cam_fwd.0, cam_fwd.1,
+        )
+        assert st_w_tl.draw_calls == 1u32 && st_w_tl.quads_drawn > 0u64
+
+        // on_world_unload drops all scheduler/region/CaveGraph entries and deletes all region GL handles.
+        let unloaded: u32 = pipe.on_world_unload(0i32)
+        assert unloaded == 64u32
+        assert pipe.active_sections == 0u32
+        assert pipe.active_region_count == 0u32
+        assert pipe.scheduler.len() == 0u64
+        assert pipe.stats.vram_used_bytes == 0u64
+        assert pipe.stats.vram_cap_bytes == 0u64
+        assert vtp_t_live_vaos(s) == 0u64
+        assert gl_api.mock_gl_live_count(s) == 3u64
+
+        // destroy frees remaining shader program, SharedQuadEbo, and indirect buffer (0 leaked handles).
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline clears stale slices on all-air, isolates dimensions, rejects stale gens, and defers async budget" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec_a: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    let sec_b: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+
+        let ka: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let kb: chunk.SectionKey = chunk.SectionKey.new(-1i32, 0i32, 0i32, 0i32)
+        let ga: u64 = pipe.ingest_section_single_val(ka, mut sec_a, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE, false)
+        let gb: u64 = pipe.ingest_section_single_val(kb, mut sec_b, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE, false)
+        assert ga > 0u64 && gb > 0u64
+
+        let r0: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == ka {
+                    vtp_t_copy_section_into(sec_a, mut dst)
+                    true
+                } else if k == kb {
+                    vtp_t_copy_section_into(sec_b, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r0.async_rebuilt == 2u32
+        assert pipe.active_region_count == 2u32
+        assert pipe.active_sections == 2u32
+        let vram_two: u64 = pipe.stats.vram_used_bytes
+        assert vram_two > 0u64
+
+        // Stale duplicate generation commit is rejected without touching GPU or VRAM.
+        let scratch: chunk.MesherScratch = chunk.MesherScratch.new()
+        let stale_res: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(ka, ga, CAVE_VIS_ALL, scratch)
+        assert !stale_res.0 && stale_res.4 && pipe.stats.stale_dropped == 1u64
+        assert pipe.stats.vram_used_bytes == vram_two
+
+        // Turn dim 0 section to all-air -> stale slice freed and region GPU buffers released.
+        let _: u64 = pipe.ingest_section_single_val(ka, mut sec_a, VTP_T_AIR, 0u8, 0xF0u8, chunk.TINT_WHITE, true)
+        let r_air: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == ka {
+                    vtp_t_copy_section_into(sec_a, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r_air.empty_cleared == 1u32 && pipe.active_sections == 1u32
+        assert pipe.stats.vram_used_bytes < vram_two
+
+        // Unloading dim 0 preserves dim -1.
+        let _: u32 = pipe.on_world_unload(0i32)
+        assert pipe.active_region_count == 1u32 && pipe.active_sections == 1u32
+
+        // Tight async byte budget re-queues the section instead of dropping it.
+        pipe.budget = chunk.UploadBudget.new(80u64, 32u32)
+        let kc: chunk.SectionKey = chunk.SectionKey.new(-1i32, 1i32, 0i32, 0i32)
+        let _: u64 = pipe.ingest_section_data(kc, false)
+        let r_def: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            10i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == kc {
+                    vtp_t_copy_section_into(sec_b, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert r_def.deferred_budget == 1u32 && r_def.async_rebuilt == 0u32
+        assert pipe.scheduler.stats.queued_async == 1u64
+
+        // on_chunk_unload deletes the now-empty region's GPU buffers.
+        let _: u32 = pipe.on_chunk_unload(-1i32, 0i32, 0i32)
+        let _: u32 = pipe.on_chunk_unload(-1i32, 1i32, 0i32)
+        assert pipe.active_region_count == 0u32 && pipe.active_sections == 0u32
+        assert vtp_t_live_vaos(s) == 0u64
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline handles RegionArena growth, compaction ArenaCopyOps, sparse regions, mc17 ingest, and 10M uniform upload" {
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let one_block: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    one_block.set(8i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    let two_blocks: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    two_blocks.set(4i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    two_blocks.set(10i32, 8i32, 8i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.region_initial_bytes = 960u32
+    cfg.region_max_bytes = 65_600u32
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(false)
+        assert !pipe.use_mdi && pipe.indirect_buf == 0u32
+
+        // 8 x one_block (480 B each = 3840 B) fills 960 -> 1920 -> 3840 exactly (0 tail free).
+        let i: i32 = 0i32
+        while i < 8i32 {
+            let _: u64 = pipe.ingest_section_data(chunk.SectionKey.new(0i32, i, 0i32, 0i32), false)
+            i += 1i32
+        }
+        let rg: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 16u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(one_block, mut dst)
+                true
+            },
+        )
+        assert rg.async_rebuilt == 8u32 && rg.regions_grown >= 1u32
+        assert pipe.regions[0u64].arena.capacity_bytes == 3840u32
+        assert pipe.regions[0u64].arena.verify_invariants()
+
+        // Unload alternating sections (0, 2, 4, 6) -> 4 x 480 B holes (1920 B free, 75% frag, 0 tail free).
+        // Allocating two_blocks (960 B) must trigger in-place compaction with ArenaCopyOps and 0 growth.
+        let _: u32 = pipe.on_chunk_unload(0i32, 0i32, 0i32)
+        let _: u32 = pipe.on_chunk_unload(0i32, 2i32, 0i32)
+        let _: u32 = pipe.on_chunk_unload(0i32, 4i32, 0i32)
+        let _: u32 = pipe.on_chunk_unload(0i32, 6i32, 0i32)
+        let _: u64 = pipe.ingest_section_data(chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32), false)
+        let rc: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 8u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(two_blocks, mut dst)
+                true
+            },
+        )
+        assert rc.async_rebuilt == 1u32 && rc.copy_ops_applied >= 3u32 && rc.regions_grown == 0u32
+        assert pipe.regions[0u64].arena.verify_invariants()
+
+        // Add a distant section at sx = 625_000 (x = 10_000_000, rx = 78_125) via MC 1.7.10 unpacker
+        // so the bounding box exceeds max_sections = 256 and exercises the sparse per-region cull path.
+        let sec_17: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+        let lsb: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        lsb[0u64] = 1u8
+        let meta: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+        let add_opt: [u8; 0] = []
+        let bl: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+        let sl: Vec<u8> = Vec.filled<u8>(2048u64, 0xFFu8)
+        let pal17: Vec<u16> = Vec.filled<u16>(32u64, 0u16)
+        pal17[16u64] = VTP_T_STONE
+        let flags17: [u8; 2] = [0u8, VTP_T_F_STONE]
+        let tint17: [u32; 0] = []
+        let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 625_000i32, 0i32, 0i32)
+        let g_far: u64 = pipe.ingest_section_mc17(
+            k_far, mut sec_17, lsb.view_of(), meta.view_of(), add_opt,
+            bl.view_of(), sl.view_of(), pal17.view_of(), flags17, tint17, false,
+        )
+        assert g_far > 0u64
+        let rf: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            625_000i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == k_far {
+                    vtp_t_copy_section_into(sec_17, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert rf.async_rebuilt == 1u32 && pipe.active_region_count == 2u32
+
+        // Standing near x = 10_000_000.25 looking +Z with far = 512 draws only the far region and culls region (0, 0, 0).
+        let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+        let st_far: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 10_000_000.25f64, 8.0f64, -16.0f64,
+            cam.2, cam.0, cam.1, TerrainFogParams.linear(0.7f32, 0.8f32, 1.0f32, 1.0f32, 32.0f32, 128.0f32, TERRAIN_FOG_SHAPE_SPHERICAL),
+        )
+        assert st_far.regions_drawn == 1u32 && st_far.regions_culled == 1u32
+        assert st_far.draw_calls == 1u32 && st_far.quads_drawn > 0u64
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // Verify exact f64-subtracted u_RegionCameraRel / u_RegionOrigin upload at x = 10_000_000.25.
+    let su2 = gl_api.mock_gl_new()
+    gl_api.mock_gl_set_uniform_loc(su2, 1u32, "u_RegionCameraRel", 7i32)
+    gl_api.mock_gl_set_uniform_loc(su2, 1u32, "u_RegionOrigin", 8i32)
+    provide { gl_api.MockGlDispatch(su2) } {
+        let p2: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert p2.init(true) && p2.shader_program == 1u32
+        let kf: chunk.SectionKey = chunk.SectionKey.new(0i32, 625_000i32, 0i32, 0i32)
+        let _: u64 = p2.ingest_section_data(kf, false)
+        let _: TerrainRebuildStats = p2.rebuild_and_upload_budgeted(
+            625_000i32, 0i32, 0i32, 4u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(one_block, mut dst)
+                true
+            },
+        )
+        let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+        let st2: TerrainPipelineStats = p2.render_pass(
+            .Solid, 0i32, 10_000_000.25f64, 8.0f64, -16.0f64,
+            cam.2, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert st2.draw_calls == 1u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(su2, |mut st: gl_api.MockGlState| {
+            let saw_rel: bool = false
+            let saw_orig: bool = false
+            let ui: u64 = 0u64
+            while ui < st.uniform_uploads.len() {
+                let rec: gl_api.MockUniformUpload = st.uniform_uploads[ui]
+                if rec.loc == 7i32 && rec.floats.len() == 4u64 && rec.floats[0u64] == -0.25f32 && rec.floats[1u64] == -8.0f32 && rec.floats[2u64] == 16.0f32 {
+                    saw_rel = true
+                }
+                if rec.loc == 8i32 && rec.floats.len() == 4u64 && rec.floats[0u64] == -0.25f32 && rec.floats[1u64] == -8.0f32 && rec.floats[2u64] == 16.0f32 {
+                    saw_orig = true
+                }
+                ui += 1u64
+            }
+            assert saw_rel && saw_orig
+        })
+        p2.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(su2)
+    gl_api.mock_gl_close(move su2)
+}
