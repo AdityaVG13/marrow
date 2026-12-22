@@ -67,12 +67,16 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 ];
 
 // Counts verified against cli/main.blood (registered_cli_subcommands), cli/cmd_new_check.blood (package_tier),
-// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/core/pack/lib.blood (MAX_SECTIONS),
-// and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
+// packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/sdk (11-service SDK v2 opcodes),
+// packages/core/mappings/builtin.blood (MVMAP entries), host/src/build-core.ps1 (host-core suites),
+// packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 34,
   workspacePackages: 84,
   hooks: 45,
+  sdkV2Opcodes: 118,
+  mvmapEntries: 2083,
+  hostCoreSuites: 21,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
@@ -1259,7 +1263,8 @@ export interface EraComparison {
   note: string;
 }
 
-// Mapping counts verified directly against packages/core/mappings/builtin.blood.
+// Mapping counts verified directly against packages/core/mappings/builtin.blood
+// (2,083 javap-verified MVMAP entries total: 495 + 775 + 813).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1268,7 +1273,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 70, fields: 101, methods: 105 },
+    mappings: { classes: 99, fields: 157, methods: 239 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
     note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",
@@ -1280,7 +1285,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 104, fields: 75, methods: 212 },
+    mappings: { classes: 183, fields: 166, methods: 426 },
     note: "Java 25 ClassFile API + Linker.Option.critical(false) FFM bridge with official mappings and DataComponent wire.",
   },
   {
@@ -1290,7 +1295,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 120, fields: 77, methods: 222 },
+    mappings: { classes: 208, fields: 163, methods: 442 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path and standalone E2E capture baseline.",

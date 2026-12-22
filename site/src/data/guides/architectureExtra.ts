@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **19/19** `host-core` suites across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden and `ShaderGbufferBridgeTest`) on JDK 25 and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,083** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **21/21** `host-core` suites across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`) on JDK 25 and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,083** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -712,7 +712,7 @@ marrow check --strict-wiring --json`,
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `140/140` stages compile & link at GLSL 330/410 Core across `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss` (composite `BSL` live)"],
           ["MVMAP mappings", "`2,083` `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
-          ["Host bridge & wire ABI", "`19/19` `host-core` suites (`marrow-agent-core.jar`) across all 3 MC versions"],
+          ["Host bridge & wire ABI", "`21/21` `host-core` suites (`marrow-agent-core.jar`) across all 3 MC versions (legacy `host/agent*` retired)"],
         ],
       },
       {

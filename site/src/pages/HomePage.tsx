@@ -35,7 +35,7 @@ const CORE_PILLARS = [
   },
   {
     title: "Isolated crashes",
-    body: "Every mod declares its capabilities at compile time. A failing mod is quarantined to its own slot.",
+    body: "Every mod declares its capabilities at compile time across 118 SDK v2 opcodes. A failing mod is quarantined to its own slot.",
     href: "/docs/architecture",
     linkLabel: "Architecture docs",
   },
@@ -160,7 +160,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2.
+              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,083 MVMAP entries.
             </p>
           </div>
           <ErasBeat />

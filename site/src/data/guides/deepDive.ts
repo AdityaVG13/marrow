@@ -7,7 +7,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
     title: "Architecture",
     short: "Architecture",
     readTime: "4 min",
-    summary: "How Marrow keeps startup and frame overhead tiny using the unified multi-release host-core agent, 16-slot .clot images, a 4,096-byte HostFrame with 5 disjoint SPSC rings, and flat zero-allocation arrays.",
+    summary: "How Marrow keeps startup and frame overhead tiny using the unified multi-release host-core agent (21/21 suites, 2,083 MVMAP entries), the 118-opcode SDK v2, 16-slot .clot images, a 4,096-byte HostFrame with 5 disjoint SPSC rings, and flat zero-allocation arrays.",
     blocks: [
       {
         type: "p",
@@ -16,7 +16,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       { type: "h2", id: "host", text: "Unified multi-release host-core" },
       {
         type: "p",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft with zero other mod loaders and zero legacy fallback shims. The unified `host-core` agent (`host/src/build-core.ps1` and `.sh`) packages `marrow-bridge-core.jar` (`--release 8`, `java.base` only) and `marrow-agent-core.jar` (`Multi-Release: true`) with a `--release 8` base and a `META-INF/versions/25` FFM overlay backed by `Arena.global()`. All host-core sources compile with `-Werror` and no artificial LOC cap. On startup, `HostCoreRuntime` checks the deterministic XXH64 ABI schema hash `0xDDF946659267068C` (`HostAbi.ABI_SCHEMA_HASH`, `QUERY_ABI_SCHEMA_HASH = 13`) against the native library. `marrow install --prism` attaches it with a single `-javaagent:` pointing at `marrow-agent-core.jar` and `-Xss8m`. All **19/19** `host-core` suites pass across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`) on JDK 25 (default FFM plus forced `-Dmarrow.backend=jni` checks) and JRE 8, `CrossLangWireTest` passes byte-exact checks across FFM and JNI, and ARM64 Apple Silicon builds are verified (`14/14` JNI and `10/10` `marrow_*` exports). Compiled Blood mods never name a Minecraft class directly.",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft with zero other mod loaders and zero legacy fallback shims. The unified `host-core` agent (`host/src/build-core.ps1` and `.sh`) packages `marrow-bridge-core.jar` (`--release 8`, `java.base` only) and `marrow-agent-core.jar` (`Multi-Release: true`) with a `--release 8` base and a `META-INF/versions/25` FFM overlay backed by `Arena.global()`. All host-core sources compile with `-Werror` and no artificial LOC cap. On startup, `HostCoreRuntime` checks the deterministic XXH64 ABI schema hash `0xDDF946659267068C` (`HostAbi.ABI_SCHEMA_HASH`, `QUERY_ABI_SCHEMA_HASH = 13`) against the native library. `marrow install --prism` attaches it with a single `-javaagent:` pointing at `marrow-agent-core.jar` and `-Xss8m`. Legacy `host/agent*` trees are retired, and all **21/21** `host-core` suites (including `ShaderShadowPassDriverTest` and `VanillaPortBusBridgeTest`) pass across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`) on JDK 25 (default FFM plus forced `-Dmarrow.backend=jni` checks) and JRE 8, `CrossLangWireTest` passes byte-exact checks across FFM and JNI, and ARM64 Apple Silicon builds are verified (`14/14` JNI and `10/10` `marrow_*` exports). Compiled Blood mods never name a Minecraft class directly.",
       },
       {
         type: "table",
