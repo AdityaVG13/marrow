@@ -1829,6 +1829,8 @@ public final class SoundCommandQueue {
                 new LinkedHashMap<Long, Object>(64, 0.75f, true);
         private final IdentityHashMap<Object, Boolean> stoppingMcVoices =
                 new IdentityHashMap<Object, Boolean>(8);
+        private final IdentityHashMap<Object, Boolean> reservedStopMcVoices =
+                new IdentityHashMap<Object, Boolean>(8);
         private final IdentityHashMap<Object, Long> failedStopMcVoices =
                 new IdentityHashMap<Object, Long>(8);
 
@@ -2168,14 +2170,20 @@ public final class SoundCommandQueue {
                     pendingStops = new ArrayList<PendingStop>(4);
                     collectFailedStopsLocked(key, pendingStops);
                     Object current = trackedMcVoices.get(key);
+                    boolean previousAlreadyStopping = false;
                     if (current != null) {
                         previous = current;
                         if (stoppingMcVoices.put(current, Boolean.TRUE) == null) {
                             pendingStops.add(new PendingStop(current, key));
+                        } else {
+                            previousAlreadyStopping = true;
                         }
                     }
                     int remaining = trackedMcVoices.size() - (previous != null ? 1 : 0);
-                    if (remaining + failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                    int occupiedAfterOwnPrev = remaining
+                            + (previousAlreadyStopping && needsRetryReservationLocked(previous) ? 1 : 0)
+                            + retryUsedLocked();
+                    if (occupiedAfterOwnPrev >= MAX_TRACKED_MC_VOICES) {
                         collectFailedStopsLocked(null, pendingStops);
                     }
                     if (remaining >= MAX_TRACKED_MC_VOICES) {
@@ -2193,23 +2201,11 @@ public final class SoundCommandQueue {
                         }
                     }
                     if (pendingStops.isEmpty()) {
-                        if (failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES
-                                || (evicted != null && remaining + failedStopMcVoices.size() > MAX_TRACKED_MC_VOICES)) {
-                            return DispatchResult.FAILED;
-                        }
                         // Any prior or evicted handle is already stopping; skip a second stopInstance
-                        // and swap the tracked slot atomically under mcVoiceLock. If the in-flight stop
-                        // later fails, finishStopLocked retains the displaced handle in failedStopMcVoices.
-                        if (previous != null && trackedMcVoices.get(key) == previous) {
-                            trackedMcVoices.remove(key);
-                        }
-                        if (evicted != null && evictedKey != null && trackedMcVoices.get(evictedKey) == evicted) {
-                            trackedMcVoices.remove(evictedKey);
-                        }
-                        if (trackedMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                        // and commit only if retry reservations remain before displacing any handle.
+                        if (!tryCommitTrackedVoiceLocked(key, instance, previous, evictedKey, evicted)) {
                             return DispatchResult.FAILED;
                         }
-                        trackedMcVoices.put(key, instance);
                         instanceTracked = true;
                     }
                 }
@@ -2228,28 +2224,10 @@ public final class SoundCommandQueue {
                     synchronized (mcVoiceLock) {
                         finishStopsLocked(pendingStops);
                         pendingStops.clear();
-                        if (shutdown || hasFailedStopForKeyLocked(key)) {
+                        if (!tryCommitTrackedVoiceLocked(key, instance, previous, evictedKey, evicted)) {
+                            // Another dispatch replaced the key, consumed capacity, or exhausted retry reservations.
                             return DispatchResult.FAILED;
                         }
-                        if (previous != null && trackedMcVoices.get(key) == previous
-                                && stoppingMcVoices.containsKey(previous)
-                                && failedStopMcVoices.size() < MAX_TRACKED_MC_VOICES) {
-                            trackedMcVoices.remove(key);
-                        }
-                        if (evicted != null && evictedKey != null && trackedMcVoices.get(evictedKey) == evicted
-                                && stoppingMcVoices.containsKey(evicted)
-                                && trackedMcVoices.size() + failedStopMcVoices.size() <= MAX_TRACKED_MC_VOICES) {
-                            trackedMcVoices.remove(evictedKey);
-                        }
-                        if (trackedMcVoices.containsKey(key)) {
-                            // A newer voice replaced this key while stopping the prior handle; do not overwrite it.
-                            return DispatchResult.FAILED;
-                        }
-                        if (trackedMcVoices.size() + failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
-                            // Another dispatch consumed the freed slot or another stop failed while stopping.
-                            return DispatchResult.FAILED;
-                        }
-                        trackedMcVoices.put(key, instance);
                         instanceTracked = true;
                     }
                 }
@@ -2262,7 +2240,7 @@ public final class SoundCommandQueue {
                             pendingStops.clear();
                         }
                         if (instanceTracked && trackedMcVoices.get(key) == instance) {
-                            trackedMcVoices.remove(key);
+                            removeTrackedLocked(key, instance);
                         }
                     }
                 }
@@ -2444,15 +2422,95 @@ public final class SoundCommandQueue {
             return false;
         }
 
+        private int retryUsedLocked() {
+            return failedStopMcVoices.size() + reservedStopMcVoices.size();
+        }
+
+        private boolean needsRetryReservationLocked(Object handle) {
+            return handle != null
+                    && stoppingMcVoices.containsKey(handle)
+                    && !failedStopMcVoices.containsKey(handle)
+                    && !reservedStopMcVoices.containsKey(handle);
+        }
+
+        private void reserveDisplacedStopLocked(Object handle) {
+            if (needsRetryReservationLocked(handle)) {
+                reservedStopMcVoices.put(handle, Boolean.TRUE);
+            }
+        }
+
+        private void removeTrackedLocked(Long key, Object handle) {
+            trackedMcVoices.remove(key);
+            reserveDisplacedStopLocked(handle);
+        }
+
+        private boolean tryCommitTrackedVoiceLocked(
+                Long key, Object instance, Object previous, Long evictedKey, Object evicted) {
+            if (shutdown || hasFailedStopForKeyLocked(key)) {
+                return false;
+            }
+            boolean canDisplacePrev = previous != null
+                    && trackedMcVoices.get(key) == previous
+                    && stoppingMcVoices.containsKey(previous);
+            if (!canDisplacePrev && trackedMcVoices.containsKey(key)) {
+                return false;
+            }
+            boolean canDisplaceEvicted = evicted != null
+                    && evictedKey != null
+                    && !key.equals(evictedKey)
+                    && trackedMcVoices.size() - (canDisplacePrev ? 1 : 0) >= MAX_TRACKED_MC_VOICES
+                    && trackedMcVoices.get(evictedKey) == evicted
+                    && stoppingMcVoices.containsKey(evicted);
+            int removedCount = (canDisplacePrev ? 1 : 0) + (canDisplaceEvicted ? 1 : 0);
+            int displacedNeed = 0;
+            if (canDisplacePrev && needsRetryReservationLocked(previous)) {
+                displacedNeed++;
+            }
+            if (canDisplaceEvicted && evicted != previous && needsRetryReservationLocked(evicted)) {
+                displacedNeed++;
+            }
+            int nextTracked = trackedMcVoices.size() - removedCount + 1;
+            int nextRetry = retryUsedLocked() + displacedNeed;
+            if (nextTracked > MAX_TRACKED_MC_VOICES
+                    || nextRetry > MAX_TRACKED_MC_VOICES
+                    || nextTracked + nextRetry > MAX_TRACKED_MC_VOICES) {
+                return false;
+            }
+            if (canDisplacePrev) {
+                removeTrackedLocked(key, previous);
+            }
+            if (canDisplaceEvicted) {
+                removeTrackedLocked(evictedKey, evicted);
+            }
+            trackedMcVoices.put(key, instance);
+            return true;
+        }
+
+        private void collectAndClearTrackedStopsLocked(List<PendingStop> out) {
+            for (Map.Entry<Long, Object> entry : trackedMcVoices.entrySet()) {
+                Object candidate = entry.getValue();
+                if (candidate != null) {
+                    if (stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
+                        out.add(new PendingStop(candidate, entry.getKey()));
+                    }
+                    reserveDisplacedStopLocked(candidate);
+                }
+            }
+            trackedMcVoices.clear();
+        }
+
         private void finishStopLocked(Object handle, Long key, boolean stopped) {
             stoppingMcVoices.remove(handle);
+            boolean hadReservation = reservedStopMcVoices.remove(handle) != null;
             if (stopped) {
                 failedStopMcVoices.remove(handle);
                 if (key != null && trackedMcVoices.get(key) == handle) {
                     trackedMcVoices.remove(key);
                 }
             } else if (key == null || trackedMcVoices.get(key) != handle) {
-                failedStopMcVoices.put(handle, key != null ? key : Long.valueOf(0L));
+                if (hadReservation || failedStopMcVoices.containsKey(handle)) {
+                    failedStopMcVoices.put(handle, key != null ? key : Long.valueOf(0L));
+                }
             }
         }
 
@@ -2510,13 +2568,7 @@ public final class SoundCommandQueue {
                 List<PendingStop> snapshot = new ArrayList<PendingStop>();
                 synchronized (mcVoiceLock) {
                     collectFailedStopsLocked(null, snapshot);
-                    for (Map.Entry<Long, Object> entry : trackedMcVoices.entrySet()) {
-                        Object candidate = entry.getValue();
-                        if (candidate != null && stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
-                            snapshot.add(new PendingStop(candidate, entry.getKey()));
-                        }
-                    }
-                    trackedMcVoices.clear();
+                    collectAndClearTrackedStopsLocked(snapshot);
                 }
                 stopAllCollected(soundManager, snapshot, true);
                 return;
@@ -2543,13 +2595,7 @@ public final class SoundCommandQueue {
                 alreadyShutdown = this.shutdown;
                 this.shutdown = true;
                 collectFailedStopsLocked(null, snapshot);
-                for (Map.Entry<Long, Object> entry : trackedMcVoices.entrySet()) {
-                    Object candidate = entry.getValue();
-                    if (candidate != null && stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
-                        snapshot.add(new PendingStop(candidate, entry.getKey()));
-                    }
-                }
-                trackedMcVoices.clear();
+                collectAndClearTrackedStopsLocked(snapshot);
             }
             if (alreadyShutdown && snapshot.isEmpty()) {
                 return;

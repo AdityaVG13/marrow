@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +66,7 @@ public final class InputDpiSyncTest {
         testAuditReentrantEvictionAndExplicitStop();
         testAuditReentrantAndConcurrentStopCoalescing();
         testAuditFailedStopDisplacedHandleRetention();
+        testAuditRetryCapacityReservationOnInFlightStop();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1425,14 +1427,17 @@ public final class InputDpiSyncTest {
 
     /** Public stub classes used to test SymbolTable MethodHandle binding for 1.21.1 and 26.1.2. */
     public static final class FakeMc21 {
-        static final List<FakeSoundInst> played = new ArrayList<FakeSoundInst>();
-        static final List<FakeSoundInst> stopped = new ArrayList<FakeSoundInst>();
-        static boolean stopAllCalled;
+        static final List<FakeSoundInst> played =
+                Collections.synchronizedList(new ArrayList<FakeSoundInst>());
+        static final List<FakeSoundInst> stopped =
+                Collections.synchronizedList(new ArrayList<FakeSoundInst>());
+        static volatile boolean stopAllCalled;
         final FakeSoundManager21 sm21 = new FakeSoundManager21();
         final FakeSoundManager26 sm26 = new FakeSoundManager26();
 
-        static boolean throwOnStop;
-        static Runnable onStop;
+        static volatile boolean throwOnStop;
+        static volatile Runnable onStop;
+        static volatile Runnable onStopAll;
 
         static void reset() {
             played.clear();
@@ -1440,6 +1445,7 @@ public final class InputDpiSyncTest {
             stopAllCalled = false;
             throwOnStop = false;
             onStop = null;
+            onStopAll = null;
         }
 
         public FakeSoundManager21 getSm21() {
@@ -1583,6 +1589,10 @@ public final class InputDpiSyncTest {
 
             public void stop() {
                 stopAllCalled = true;
+                Runnable hook = onStopAll;
+                if (hook != null) {
+                    hook.run();
+                }
             }
 
             public Collection<FakeId> getAvailableSounds() {
@@ -2203,21 +2213,23 @@ public final class InputDpiSyncTest {
             FakeMc21.onStop = null;
         }
         eq(stopHooks.get(), 1, "reentrant stop hook ran once");
-        check(reentrantResult.get() == DispatchResult.DISPATCHED, "reentrant voice 66 claimed freed slot");
-        check(outerResult == DispatchResult.FAILED, "outer voice 65 rejected once freed slot was consumed");
+        check(reentrantResult.get() == DispatchResult.FAILED,
+                "reentrant voice 66 rejected while evicted stop is in flight with no retry reservation");
+        check(outerResult == DispatchResult.DISPATCHED,
+                "outer voice 65 claims freed slot once evicted stop completes");
         check(d21.getTrackedMinecraftVoiceCount() <= SoundCommandQueue.MAX_TRACKED_MC_VOICES,
                 "tracked voice count never exceeds MAX_TRACKED_MC_VOICES");
         eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES,
                 "tracked voice count stays at MAX_TRACKED_MC_VOICES");
         eq(FakeMc21.played.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1,
-                "outer voice 65 was not played when rejected");
-        Object voice66Handle = FakeMc21.played.get(SoundCommandQueue.MAX_TRACKED_MC_VOICES);
+                "reentrant voice 66 was not played when rejected");
+        Object voice65Handle = FakeMc21.played.get(SoundCommandQueue.MAX_TRACKED_MC_VOICES);
         int stoppedBeforeShutdown = FakeMc21.stopped.size();
         eq(stoppedBeforeShutdown, 1, "evicted voice 1 handle stopped only once during reentrant eviction");
         d21.shutdown();
         eq(FakeMc21.stopped.size() - stoppedBeforeShutdown, SoundCommandQueue.MAX_TRACKED_MC_VOICES,
                 "shutdown stops all 64 remaining voices");
-        check(FakeMc21.stopped.contains(voice66Handle), "reentrant voice 66 was tracked and stopped on shutdown");
+        check(FakeMc21.stopped.contains(voice65Handle), "outer voice 65 was tracked and stopped on shutdown");
 
         // Explicit STOP must retain the tracked handle when stopInstance throws so retry STOP succeeds.
         FakeMc21.reset();
@@ -2653,13 +2665,388 @@ public final class InputDpiSyncTest {
         } finally {
             FakeMc21.onStop = null;
         }
-        check(nestedEvictRes.get() == DispatchResult.DISPATCHED, "nested PLAY 2066 claimed evicted slot");
+        check(nestedEvictRes.get() == DispatchResult.FAILED,
+                "nested PLAY 2066 rejected before displacing in-flight evicted handle with no reservation");
+        eq(dEvict.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "eldest handle stays tracked at capacity without displacement");
+        eq(FakeMc21.played.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "rejected nested PLAY 2066 did not play");
         eq(FakeMc21.stopped.size(), 0, "eldest handle not stopped when hook threw");
-        check(dEvict.dispatch(stopEldest) == DispatchResult.DISPATCHED, "retry STOP 1001 succeeds for displaced evicted handle");
-        eq(FakeMc21.stopped.size(), 1, "retry STOP 1001 stopped displaced evicted handle");
+        check(dEvict.dispatch(stopEldest) == DispatchResult.DISPATCHED, "retry STOP 1001 succeeds for retained evicted handle");
+        eq(FakeMc21.stopped.size(), 1, "retry STOP 1001 stopped retained evicted handle");
         check(FakeMc21.stopped.get(0) == eldestHandle, "retry STOP 1001 targeted original eldest handle");
         dEvict.shutdown();
-        eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1, "shutdown stopped all remaining 64 voices");
+        eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES, "shutdown stopped all remaining 63 voices");
+    }
+
+    private static int countDistinctIdentities(List<?> items) {
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<Object, Boolean>(items.size() * 2 + 1);
+        synchronized (items) {
+            for (int i = 0; i < items.size(); i++) {
+                seen.put(items.get(i), Boolean.TRUE);
+            }
+        }
+        return seen.size();
+    }
+
+    private static SoundCommand mcPlay(long soundHash, long voiceId) {
+        return new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, soundHash, voiceId, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+    }
+
+    private static SoundCommand mcStop(long soundHash, long voiceId) {
+        return new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, soundHash, voiceId, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+    }
+
+    private static void awaitLatch(CountDownLatch latch, AtomicReference<Throwable> err, String label) {
+        try {
+            if (!latch.await(5L, TimeUnit.SECONDS)) {
+                err.compareAndSet(null, new AssertionError(label + " timed out"));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            err.compareAndSet(null, e);
+        }
+    }
+
+    private static void testAuditRetryCapacityReservationOnInFlightStop() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
+        final long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
+        final int cap = SoundCommandQueue.MAX_TRACKED_MC_VOICES;
+        final SoundCommand stopAll = mcStop(anvilHash, 0L);
+
+        // 1. Overlapping STOP 0 batches of 64: while first STOP 0 is blocked in backend after clearing
+        //    trackedMcVoices, all new PLAYs are rejected so failedStopMcVoices stays bounded at 64.
+        FakeMc21.reset();
+        final FakeMc21 fake1 = new FakeMc21();
+        final MinecraftSoundDispatcher d1 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fake1, null, new MockOpenAlBackend(), diag);
+        d1.registerSoundId("minecraft:block.anvil.land");
+        for (int i = 1; i <= cap; i++) {
+            check(d1.dispatch(mcPlay(anvilHash, (long) (1000 + i))) == DispatchResult.DISPATCHED,
+                    "overlap64 fill " + i);
+        }
+        final CountDownLatch stopAll1Entered = new CountDownLatch(1);
+        final CountDownLatch stopAll2Entered = new CountDownLatch(1);
+        final CountDownLatch releaseStopAlls = new CountDownLatch(1);
+        final AtomicInteger stopAllSeq = new AtomicInteger();
+        final AtomicReference<Throwable> err1 = new AtomicReference<Throwable>();
+        FakeMc21.onStopAll = new Runnable() {
+            @Override
+            public void run() {
+                int seq = stopAllSeq.incrementAndGet();
+                if (seq == 1) {
+                    stopAll1Entered.countDown();
+                } else {
+                    stopAll2Entered.countDown();
+                }
+                awaitLatch(releaseStopAlls, err1, "overlap64 releaseStopAlls");
+                throw new IllegalStateException("stopAll failure #" + seq);
+            }
+        };
+        final AtomicReference<DispatchResult> resStop1 = new AtomicReference<DispatchResult>();
+        final AtomicReference<DispatchResult> resStop2 = new AtomicReference<DispatchResult>();
+        Thread tStop1 = new Thread(() -> resStop1.set(d1.dispatch(stopAll)), "sound-stopall-1");
+        Thread tStop2 = new Thread(() -> resStop2.set(d1.dispatch(stopAll)), "sound-stopall-2");
+        tStop1.setDaemon(true);
+        tStop2.setDaemon(true);
+        try {
+            tStop1.start();
+            check(stopAll1Entered.await(5L, TimeUnit.SECONDS), "overlap64 STOP 0 #1 entered backend");
+            eq(d1.getTrackedMinecraftVoiceCount(), 0, "overlap64 tracked cleared before stopAll");
+            for (int i = 1; i <= cap; i++) {
+                check(d1.dispatch(mcPlay(anvilHash, (long) (2000 + i))) == DispatchResult.FAILED,
+                        "overlap64 batch2 PLAY rejected while 64 reservations held: " + i);
+            }
+            eq(FakeMc21.played.size(), cap, "overlap64 rejected batch2 did not invoke playInstance");
+            tStop2.start();
+            check(stopAll2Entered.await(5L, TimeUnit.SECONDS), "overlap64 STOP 0 #2 entered backend");
+        } finally {
+            releaseStopAlls.countDown();
+            tStop1.join(5_000L);
+            tStop2.join(5_000L);
+            FakeMc21.onStopAll = null;
+        }
+        check(err1.get() == null, "overlap64 hook error: " + err1.get());
+        check(resStop1.get() == DispatchResult.FAILED, "overlap64 STOP 0 #1 failed");
+        check(resStop2.get() == DispatchResult.FAILED, "overlap64 STOP 0 #2 failed");
+        eq(d1.getTrackedMinecraftVoiceCount(), 0, "overlap64 tracked remains 0 after failed STOP 0");
+        eq(FakeMc21.stopped.size(), 0, "overlap64 no stopInstance ran when stopAll threw");
+        check(d1.dispatch(stopAll) == DispatchResult.DISPATCHED, "overlap64 recovery STOP 0 succeeds");
+        eq(FakeMc21.stopped.size(), cap, "overlap64 recovery STOP 0 stopped exactly 64 handles");
+        eq(countDistinctIdentities(FakeMc21.stopped), cap, "overlap64 exactly 64 distinct handles retained");
+        check(d1.dispatch(mcPlay(anvilHash, 3001L)) == DispatchResult.DISPATCHED,
+                "overlap64 PLAY succeeds after recovery clears failed stops");
+        d1.shutdown();
+
+        // 2. Partial overlapping STOP 0 batches (32 + 32 + overflow): total retained stays at 64.
+        FakeMc21.reset();
+        final FakeMc21 fake2 = new FakeMc21();
+        final MinecraftSoundDispatcher d2 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fake2, null, new MockOpenAlBackend(), diag);
+        d2.registerSoundId("minecraft:block.anvil.land");
+        int half = cap / 2;
+        for (int i = 1; i <= half; i++) {
+            check(d2.dispatch(mcPlay(anvilHash, (long) (4000 + i))) == DispatchResult.DISPATCHED,
+                    "partial32 batch1 " + i);
+        }
+        final CountDownLatch p1Entered = new CountDownLatch(1);
+        final CountDownLatch p2Entered = new CountDownLatch(1);
+        final CountDownLatch pRelease = new CountDownLatch(1);
+        final AtomicInteger pSeq = new AtomicInteger();
+        final AtomicReference<Throwable> err2 = new AtomicReference<Throwable>();
+        FakeMc21.onStopAll = new Runnable() {
+            @Override
+            public void run() {
+                int seq = pSeq.incrementAndGet();
+                if (seq == 1) {
+                    p1Entered.countDown();
+                } else {
+                    p2Entered.countDown();
+                }
+                awaitLatch(pRelease, err2, "partial32 pRelease");
+                throw new IllegalStateException("partial stopAll failure #" + seq);
+            }
+        };
+        Thread tp1 = new Thread(() -> d2.dispatch(stopAll), "sound-partial-1");
+        Thread tp2 = new Thread(() -> d2.dispatch(stopAll), "sound-partial-2");
+        tp1.setDaemon(true);
+        tp2.setDaemon(true);
+        try {
+            tp1.start();
+            check(p1Entered.await(5L, TimeUnit.SECONDS), "partial32 STOP 0 #1 entered backend");
+            for (int i = 1; i <= half; i++) {
+                check(d2.dispatch(mcPlay(anvilHash, (long) (5000 + i))) == DispatchResult.DISPATCHED,
+                        "partial32 batch2 allowed up to remaining 32: " + i);
+            }
+            eq(d2.getTrackedMinecraftVoiceCount(), half, "partial32 tracked == 32 alongside 32 reserved");
+            check(d2.dispatch(mcPlay(anvilHash, 5999L)) == DispatchResult.FAILED,
+                    "partial32 33rd PLAY rejected at 32 tracked + 32 reserved");
+            tp2.start();
+            check(p2Entered.await(5L, TimeUnit.SECONDS), "partial32 STOP 0 #2 entered backend");
+            check(d2.dispatch(mcPlay(anvilHash, 6000L)) == DispatchResult.FAILED,
+                    "partial32 PLAY rejected at 64 reserved across two STOP 0 batches");
+        } finally {
+            pRelease.countDown();
+            tp1.join(5_000L);
+            tp2.join(5_000L);
+            FakeMc21.onStopAll = null;
+        }
+        check(err2.get() == null, "partial32 hook error: " + err2.get());
+        check(d2.dispatch(stopAll) == DispatchResult.DISPATCHED, "partial32 recovery STOP 0 succeeds");
+        eq(FakeMc21.stopped.size(), cap, "partial32 recovery stopped exactly 64 handles");
+        eq(countDistinctIdentities(FakeMc21.stopped), cap, "partial32 64 distinct handles retained");
+        d2.shutdown();
+
+        // 3. Reservations release on successful STOP 0 so subsequent PLAY succeeds immediately.
+        FakeMc21.reset();
+        final FakeMc21 fake3 = new FakeMc21();
+        final MinecraftSoundDispatcher d3 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fake3, null, new MockOpenAlBackend(), diag);
+        d3.registerSoundId("minecraft:block.anvil.land");
+        for (int i = 1; i <= cap; i++) {
+            check(d3.dispatch(mcPlay(anvilHash, (long) (7000 + i))) == DispatchResult.DISPATCHED,
+                    "release fill " + i);
+        }
+        final CountDownLatch relEntered = new CountDownLatch(1);
+        final CountDownLatch relGo = new CountDownLatch(1);
+        final AtomicReference<Throwable> err3 = new AtomicReference<Throwable>();
+        FakeMc21.onStopAll = new Runnable() {
+            @Override
+            public void run() {
+                relEntered.countDown();
+                awaitLatch(relGo, err3, "release relGo");
+            }
+        };
+        final AtomicReference<DispatchResult> relRes = new AtomicReference<DispatchResult>();
+        Thread tRel = new Thread(() -> relRes.set(d3.dispatch(stopAll)), "sound-release");
+        tRel.setDaemon(true);
+        try {
+            tRel.start();
+            check(relEntered.await(5L, TimeUnit.SECONDS), "release STOP 0 entered backend");
+            check(d3.dispatch(mcPlay(anvilHash, 7999L)) == DispatchResult.FAILED,
+                    "release PLAY rejected while STOP 0 holds 64 reservations");
+        } finally {
+            relGo.countDown();
+            tRel.join(5_000L);
+            FakeMc21.onStopAll = null;
+        }
+        check(err3.get() == null, "release hook error: " + err3.get());
+        check(relRes.get() == DispatchResult.DISPATCHED, "release STOP 0 succeeded");
+        eq(FakeMc21.stopped.size(), cap, "release STOP 0 stopped all 64 handles");
+        for (int i = 1; i <= cap; i++) {
+            check(d3.dispatch(mcPlay(anvilHash, (long) (8000 + i))) == DispatchResult.DISPATCHED,
+                    "release PLAY succeeds after all 64 reservations freed: " + i);
+        }
+        d3.shutdown();
+
+        // 4. Handle already stopping in STOP id when STOP 0 clears trackedMcVoices is reserved once
+        //    and transferred on failure when both stops throw.
+        FakeMc21.reset();
+        final FakeMc21 fake4 = new FakeMc21();
+        final MinecraftSoundDispatcher d4 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fake4, null, new MockOpenAlBackend(), diag);
+        d4.registerSoundId("minecraft:block.anvil.land");
+        for (int i = 1; i <= cap; i++) {
+            check(d4.dispatch(mcPlay(anvilHash, (long) (9000 + i))) == DispatchResult.DISPATCHED,
+                    "shared fill " + i);
+        }
+        final CountDownLatch singleEntered = new CountDownLatch(1);
+        final CountDownLatch singleGo = new CountDownLatch(1);
+        final CountDownLatch allEntered = new CountDownLatch(1);
+        final CountDownLatch allGo = new CountDownLatch(1);
+        final AtomicReference<Throwable> err4 = new AtomicReference<Throwable>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                singleEntered.countDown();
+                awaitLatch(singleGo, err4, "shared singleGo");
+                throw new IllegalStateException("single stop failed");
+            }
+        };
+        FakeMc21.onStopAll = new Runnable() {
+            @Override
+            public void run() {
+                allEntered.countDown();
+                awaitLatch(allGo, err4, "shared allGo");
+                throw new IllegalStateException("stopAll failed");
+            }
+        };
+        Thread tSingle = new Thread(() -> d4.dispatch(mcStop(anvilHash, 9001L)), "sound-shared-single");
+        Thread tAll = new Thread(() -> d4.dispatch(stopAll), "sound-shared-all");
+        tSingle.setDaemon(true);
+        tAll.setDaemon(true);
+        try {
+            tSingle.start();
+            check(singleEntered.await(5L, TimeUnit.SECONDS), "shared STOP 9001 entered backend");
+            tAll.start();
+            check(allEntered.await(5L, TimeUnit.SECONDS), "shared STOP 0 entered backend");
+            eq(d4.getTrackedMinecraftVoiceCount(), 0, "shared tracked cleared by STOP 0");
+            check(d4.dispatch(mcPlay(anvilHash, 9999L)) == DispatchResult.FAILED,
+                    "shared PLAY rejected while 1 single + 63 stopAll handles are reserved");
+        } finally {
+            allGo.countDown();
+            singleGo.countDown();
+            tAll.join(5_000L);
+            tSingle.join(5_000L);
+            FakeMc21.onStop = null;
+            FakeMc21.onStopAll = null;
+        }
+        check(err4.get() == null, "shared hook error: " + err4.get());
+        check(d4.dispatch(stopAll) == DispatchResult.DISPATCHED, "shared recovery STOP 0 succeeds");
+        eq(FakeMc21.stopped.size(), cap, "shared recovery stopped all 64 handles (including 9001)");
+        eq(countDistinctIdentities(FakeMc21.stopped), cap, "shared 64 distinct handles retained");
+        d4.shutdown();
+
+        // 5. Replacement displacement consumes 1 reservation, transfers it on failure, rejects new PLAY
+        //    at 63 tracked + 1 reserved, and rejects replacement before displacement at 64 tracked.
+        FakeMc21.reset();
+        final FakeMc21 fake5 = new FakeMc21();
+        final MinecraftSoundDispatcher d5 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fake5, null, new MockOpenAlBackend(), diag);
+        d5.registerSoundId("minecraft:block.anvil.land");
+        check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.DISPATCHED, "replCap play v1");
+        final Object replV1 = FakeMc21.played.get(0);
+        final CountDownLatch replEntered = new CountDownLatch(1);
+        final CountDownLatch replGo = new CountDownLatch(1);
+        final AtomicReference<Throwable> err5 = new AtomicReference<Throwable>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                replEntered.countDown();
+                awaitLatch(replGo, err5, "replCap replGo");
+                throw new IllegalStateException("replCap STOP 10001 failed");
+            }
+        };
+        Thread tRepl = new Thread(() -> d5.dispatch(mcStop(anvilHash, 10001L)), "sound-repl-cap");
+        tRepl.setDaemon(true);
+        try {
+            tRepl.start();
+            check(replEntered.await(5L, TimeUnit.SECONDS), "replCap STOP 10001 entered backend");
+            check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.DISPATCHED,
+                    "replCap replacement PLAY 10001 v2 succeeds with spare reservation");
+            for (int i = 2; i <= cap - 1; i++) {
+                check(d5.dispatch(mcPlay(anvilHash, (long) (10000 + i))) == DispatchResult.DISPATCHED,
+                        "replCap fill " + i);
+            }
+            eq(d5.getTrackedMinecraftVoiceCount(), cap - 1, "replCap 63 tracked + 1 reserved");
+            check(d5.dispatch(mcPlay(anvilHash, 10064L)) == DispatchResult.FAILED,
+                    "replCap 64th PLAY rejected while displaced v1 holds reservation");
+        } finally {
+            replGo.countDown();
+            tRepl.join(5_000L);
+            FakeMc21.onStop = null;
+        }
+        check(err5.get() == null, "replCap hook error: " + err5.get());
+        // 6. Now v1 sits in failedStopMcVoices. While a concurrent retry STOP 10001 is in flight on v1,
+        //    a new PLAY 10064 must still be rejected instead of bypassing the cap.
+        final CountDownLatch retryEntered = new CountDownLatch(1);
+        final CountDownLatch retryGo = new CountDownLatch(1);
+        final AtomicReference<Throwable> err6 = new AtomicReference<Throwable>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                retryEntered.countDown();
+                awaitLatch(retryGo, err6, "replCap retryGo");
+            }
+        };
+        Thread tRetry = new Thread(() -> d5.dispatch(mcStop(anvilHash, 10001L)), "sound-retry-inflight");
+        tRetry.setDaemon(true);
+        try {
+            tRetry.start();
+            check(retryEntered.await(5L, TimeUnit.SECONDS), "retryInFlight entered backend");
+            check(d5.dispatch(mcPlay(anvilHash, 10064L)) == DispatchResult.FAILED,
+                    "retryInFlight PLAY 10064 rejected while 63 tracked + 1 retrying failed handle");
+        } finally {
+            retryGo.countDown();
+            tRetry.join(5_000L);
+            FakeMc21.onStop = null;
+        }
+        check(err6.get() == null, "retryInFlight hook error: " + err6.get());
+        check(FakeMc21.stopped.contains(replV1), "retryInFlight stopped displaced v1");
+        // Refill back to 64 tracked, then verify replacement PLAY is rejected before displacing at 64/64.
+        check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.DISPATCHED, "fullRepl refill 10001");
+        check(d5.dispatch(mcPlay(anvilHash, 10064L)) == DispatchResult.DISPATCHED, "fullRepl refill 10064");
+        eq(d5.getTrackedMinecraftVoiceCount(), cap, "fullRepl at 64 tracked");
+        int playedBeforeFullRepl = FakeMc21.played.size();
+        final CountDownLatch fullEntered = new CountDownLatch(1);
+        final CountDownLatch fullGo = new CountDownLatch(1);
+        final AtomicReference<Throwable> err7 = new AtomicReference<Throwable>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                fullEntered.countDown();
+                awaitLatch(fullGo, err7, "fullRepl fullGo");
+                throw new IllegalStateException("fullRepl STOP 10001 failed");
+            }
+        };
+        Thread tFull = new Thread(() -> d5.dispatch(mcStop(anvilHash, 10001L)), "sound-full-repl");
+        tFull.setDaemon(true);
+        try {
+            tFull.start();
+            check(fullEntered.await(5L, TimeUnit.SECONDS), "fullRepl STOP 10001 entered backend");
+            check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.FAILED,
+                    "fullRepl replacement rejected before displacement when 0 reservations remain");
+            eq(d5.getTrackedMinecraftVoiceCount(), cap, "fullRepl tracked voice was not displaced");
+            eq(FakeMc21.played.size(), playedBeforeFullRepl, "fullRepl rejected replacement did not play");
+        } finally {
+            fullGo.countDown();
+            tFull.join(5_000L);
+            FakeMc21.onStop = null;
+        }
+        check(err7.get() == null, "fullRepl hook error: " + err7.get());
+        eq(d5.getTrackedMinecraftVoiceCount(), cap, "fullRepl tracked voice still present after failed STOP");
+        d5.shutdown();
+        eq(FakeMc21.stopped.size(), cap + 2, "shutdown stopped all 64 remaining voices (plus prior v1 and v2)");
     }
 
     private static void eqd(double actual, double expected, String msg) {

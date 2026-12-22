@@ -39,6 +39,7 @@ public final class EventAndComponentTest {
         testWorldEventGateNonPlacementNoUpgrade();
         testWorldEventGateInvalidDefIdRejected();
         testWorldEventGateResolverReentry();
+        testWorldEventGateStateMetaReentry();
         testWorldEventGateClientDropAndNonDedup();
         testWorldEventGateRingWraparound256();
         testWorldEventGatePassiveDestroyAndHelpers();
@@ -729,6 +730,271 @@ public final class EventAndComponentTest {
         eq(gate8.fireWithDefId(sink8, false, true, 500L, WorldEventGate.EV_BLOCK_PLACE,
                 1L, 0, pos1, 0, 42, 0, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
                 "PLACE slot still upgrades after exiting destroy");
+    }
+
+    private static void testWorldEventGateStateMetaReentry() {
+        final long pos = WorldEventGate.packBlockPos(50, 64, 0);
+
+        // 1. reset() + reentrant fireWithDefId(42) inside resolveStateMeta -> single dispatch.
+        final WorldEventGate gate1 = new WorldEventGate();
+        final RecordingSink sink1 = new RecordingSink();
+        sink1.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetAndRefire = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate1.reset();
+                eq(gate1.fireWithDefId(sink1, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos, 0, 42, 7, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "meta reset+refire inner fireWithDefId(42) dispatches");
+                return 9;
+            }
+        };
+        eq(gate1.fire(sink1, resetAndRefire, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta reset+refire outer INTERACT drops after reacquire");
+        eq(sink1.count, 1, "meta reset+refire dispatches once");
+        eq(sink1.lastDefId, 42, "meta reset+refire defId == 42");
+        eq(sink1.lastStateMeta, 7, "meta reset+refire preserved inner stateMeta");
+        eq(gate1.ringCount(), 1, "meta reset+refire keeps single slot");
+        eq(gate1.dispatchedCount(), 1L, "meta reset+refire dispatchedCount == 1");
+        eq(gate1.droppedDedupCount(), 1L, "meta reset+refire droppedDedupCount == 1");
+
+        // 2. Reentrant fireWithDefId(42) inside resolveStateMeta without reset() -> inner deduped, outer dispatches.
+        final WorldEventGate gate2 = new WorldEventGate();
+        final RecordingSink sink2 = new RecordingSink();
+        sink2.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver refireNoReset = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                eq(gate2.fireWithDefId(sink2, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos, 0, 42, 7, 0, false, null), 0,
+                        "meta refire without reset is deduped by preserved reservation");
+                return 9;
+            }
+        };
+        eq(gate2.fire(sink2, refireNoReset, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "meta refire without reset outer dispatches");
+        eq(sink2.count, 1, "meta refire without reset dispatches once");
+        eq(sink2.lastStateMeta, 9, "meta refire without reset kept outer stateMeta");
+        eq(gate2.ringCount(), 1, "meta refire without reset keeps single slot");
+        eq(gate2.dispatchedCount(), 1L, "meta refire without reset dispatchedCount == 1");
+        eq(gate2.droppedDedupCount(), 1L, "meta refire without reset droppedDedupCount == 1");
+
+        // 3. reset() only inside resolveStateMeta -> outer reacquires and suppresses later duplicate.
+        final WorldEventGate gate3 = new WorldEventGate();
+        final RecordingSink sink3 = new RecordingSink();
+        sink3.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetOnly = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate3.reset();
+                return 5;
+            }
+        };
+        eq(gate3.fire(sink3, resetOnly, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "meta reset-only outer reacquires and dispatches");
+        eq(sink3.count, 1, "meta reset-only dispatches once");
+        eq(sink3.lastStateMeta, 5, "meta reset-only forwards resolved stateMeta");
+        eq(gate3.ringCount(), 1, "meta reset-only reinserts one slot");
+        eq(gate3.dispatchedCount(), 1L, "meta reset-only dispatchedCount == 1");
+        eq(gate3.fireWithDefId(sink3, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "meta reset-only follow-up duplicate suppressed");
+
+        // 4. Eviction (256 inserts) + reentrant refire inside resolveStateMeta -> outer drops after reacquire.
+        final WorldEventGate gate4 = new WorldEventGate();
+        final RecordingSink sink4 = new RecordingSink();
+        sink4.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver evictAndRefire = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                for (int i = 1; i <= WorldEventGate.DEDUP_SLOTS; i++) {
+                    gate4.fireWithDefId(sink4, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                            1L, 0, WorldEventGate.packBlockPos(200 + i, 64, 0), 0, 200 + i, 0, 0, false, null);
+                }
+                eq(gate4.fireWithDefId(sink4, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos, 0, 42, 11, 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                        "meta evict+refire inner dispatches after eviction");
+                return 13;
+            }
+        };
+        eq(gate4.fire(sink4, evictAndRefire, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta evict+refire outer drops after eviction and refire");
+        eq(sink4.count, WorldEventGate.DEDUP_SLOTS + 1, "meta evict+refire dispatched target tuple once");
+        eq(sink4.lastStateMeta, 11, "meta evict+refire kept inner stateMeta");
+        eq(gate4.droppedDedupCount(), 1L, "meta evict+refire counted outer dedup drop");
+
+        // 5. Eviction only (256 distinct inserts) inside resolveStateMeta -> outer reacquires and dispatches.
+        final WorldEventGate gate5 = new WorldEventGate();
+        final RecordingSink sink5 = new RecordingSink();
+        sink5.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver evictOnly = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                for (int i = 1; i <= WorldEventGate.DEDUP_SLOTS; i++) {
+                    gate5.fireWithDefId(sink5, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                            1L, 0, WorldEventGate.packBlockPos(300 + i, 64, 0), 0, 300 + i, 0, 0, false, null);
+                }
+                return 15;
+            }
+        };
+        eq(gate5.fire(sink5, evictOnly, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "meta evict-only outer reacquires and dispatches");
+        eq(sink5.count, WorldEventGate.DEDUP_SLOTS + 1, "meta evict-only dispatched outer once");
+        eq(sink5.lastStateMeta, 15, "meta evict-only forwarded outer stateMeta");
+        eq(gate5.fireWithDefId(sink5, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, 42, 0, 0, false, null), 0,
+                "meta evict-only follow-up duplicate suppressed");
+
+        // 6. reset() + other slot + refire at different slot -> outer drops.
+        final WorldEventGate gate6 = new WorldEventGate();
+        final RecordingSink sink6 = new RecordingSink();
+        sink6.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        final long otherPos = WorldEventGate.packBlockPos(51, 64, 0);
+        DefIdResolver resetShiftRefire = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate6.reset();
+                gate6.fireWithDefId(sink6, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, otherPos, 0, 77, 0, 0, false, null);
+                gate6.fireWithDefId(sink6, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos, 0, 42, 3, 0, false, null);
+                return 4;
+            }
+        };
+        eq(gate6.fire(sink6, resetShiftRefire, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta reset+shift+refire outer drops");
+        eq(sink6.count, 2, "meta reset+shift+refire dispatched other and inner only");
+        eq(gate6.ringCount(), 2, "meta reset+shift+refire has 2 distinct slots");
+
+        // 7. reset() + refire defId 0: INTERACT drops (no upgrade), PLACE upgrades 0 -> 42 in place.
+        final WorldEventGate gate7 = new WorldEventGate();
+        final RecordingSink sink7 = new RecordingSink();
+        sink7.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetRefireZeroInteract = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate7.reset();
+                gate7.fireWithDefId(sink7, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                        1L, 0, pos, 0, 0, 0, 0, false, null);
+                return 6;
+            }
+        };
+        eq(gate7.fire(sink7, resetRefireZeroInteract, false, false, 600L, WorldEventGate.EV_BLOCK_INTERACT,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta reset+refire(0) INTERACT outer 42 blocked");
+        eq(sink7.count, 1, "meta reset+refire(0) INTERACT dispatches once");
+        eq(sink7.lastDefId, 0, "meta reset+refire(0) INTERACT kept defId 0");
+
+        final WorldEventGate gate8 = new WorldEventGate();
+        final RecordingSink sink8 = new RecordingSink();
+        sink8.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetRefireZeroPlace = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate8.reset();
+                gate8.fireWithDefId(sink8, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                        1L, 0, pos, 0, 0, 0, 0, false, null);
+                return 6;
+            }
+        };
+        eq(gate8.fire(sink8, resetRefireZeroPlace, false, false, 600L, WorldEventGate.EV_BLOCK_PLACE,
+                1L, 0, pos, 0, "state", 0, false, null), WorldEventGate.OUT_CANCEL_EVENT,
+                "meta reset+refire(0) PLACE outer 42 upgrades in place");
+        eq(sink8.count, 2, "meta reset+refire(0) PLACE dispatched 0 and upgraded 42");
+        eq(sink8.lastDefId, 42, "meta reset+refire(0) PLACE upgraded defId == 42");
+        eq(gate8.ringCount(), 1, "meta reset+refire(0) PLACE shares single slot");
+
+        // 8. EV_NEIGHBOR_CHANGED with defId == 0 also calls resolveStateMeta: reset+refire deduplicates.
+        final WorldEventGate gate9 = new WorldEventGate();
+        final RecordingSink sink9 = new RecordingSink();
+        sink9.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver resetNeighborZero = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 0;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate9.reset();
+                gate9.fireWithDefId(sink9, false, false, 600L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                        1L, 0, pos, 0, 0, 12, 0, false, null);
+                return 14;
+            }
+        };
+        eq(gate9.fire(sink9, resetNeighborZero, false, false, 600L, WorldEventGate.EV_NEIGHBOR_CHANGED,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta reset+refire NEIGHBOR(0) outer drops");
+        eq(sink9.count, 1, "meta reset+refire NEIGHBOR(0) dispatches once");
+
+        // 9. Entering player destroy during resolveStateMeta drops passive removal without dispatch.
+        final WorldEventGate gate10 = new WorldEventGate();
+        final RecordingSink sink10 = new RecordingSink();
+        sink10.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        DefIdResolver enterDestroyMeta = new DefIdResolver() {
+            @Override
+            public int resolveDefId(Object blockStateOrBlock) {
+                return 42;
+            }
+
+            @Override
+            public int resolveStateMeta(Object blockStateOrBlock) {
+                gate10.enterPlayerDestroy();
+                return 2;
+            }
+        };
+        eq(gate10.fire(sink10, enterDestroyMeta, false, true, 600L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, pos, 0, "state", 0, false, null), 0,
+                "meta enterPlayerDestroy drops passive removal");
+        eq(sink10.count, 0, "meta enterPlayerDestroy did not dispatch");
+        eq(gate10.droppedPassiveCount(), 1L, "meta enterPlayerDestroy incremented passive drop count");
+        gate10.exitPlayerDestroy();
     }
 
     private static void testWorldEventGateClientDropAndNonDedup() {

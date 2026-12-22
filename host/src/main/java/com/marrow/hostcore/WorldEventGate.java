@@ -64,8 +64,11 @@ public final class WorldEventGate {
     private final long[] ringPlayer = new long[DEDUP_SLOTS];
     private final long[] ringPos = new long[DEDUP_SLOTS];
     private final int[] ringDefId = new int[DEDUP_SLOTS];
+    private final long[] ringSeq = new long[DEDUP_SLOTS];
     private int cursor;
     private int filled;
+    // Monotonic across reset() so re-populated slots never alias a prior reservation.
+    private long nextSeq;
     private int activeDestroyDepth;
 
     private long dispatchedCount;
@@ -148,7 +151,7 @@ public final class WorldEventGate {
         return -1;
     }
 
-    private void insertDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64, int defId) {
+    private int insertDedupSlot(long serverTick, int eventKind, long playerEntityId, long blockPos64, int defId) {
         int slot = cursor & DEDUP_MASK;
         cursor++;
         if (filled < DEDUP_SLOTS) {
@@ -159,6 +162,8 @@ public final class WorldEventGate {
         ringPlayer[slot] = playerEntityId;
         ringPos[slot] = blockPos64;
         ringDefId[slot] = defId;
+        ringSeq[slot] = ++nextSeq;
+        return slot;
     }
 
     private static boolean canUpgradeSlot(int eventKind, int currentDefId) {
@@ -170,7 +175,7 @@ public final class WorldEventGate {
         return defId >= 0 && defId <= mask;
     }
 
-    private boolean tryAcquireWithDefId(
+    private int acquireSlotWithDefId(
             boolean isClientSide,
             boolean fromPassiveRemoval,
             long serverTick,
@@ -180,14 +185,14 @@ public final class WorldEventGate {
             int defId) {
         if (isClientSide) {
             droppedClientCount++;
-            return false;
+            return -1;
         }
         if (fromPassiveRemoval && activeDestroyDepth > 0) {
             droppedPassiveCount++;
-            return false;
+            return -1;
         }
         if (!isValidDefId(eventKind, defId)) {
-            return false;
+            return -1;
         }
         int slot = findDedupSlot(serverTick, eventKind, playerEntityId, blockPos64);
         if (slot >= 0) {
@@ -197,13 +202,25 @@ public final class WorldEventGate {
             // shifts to 1 with lib.blood.
             if (canUpgradeSlot(eventKind, ringDefId[slot]) && defId != 0) {
                 ringDefId[slot] = defId;
-                return true;
+                ringSeq[slot] = ++nextSeq;
+                return slot;
             }
             droppedDedupCount++;
-            return false;
+            return -1;
         }
-        insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
-        return true;
+        return insertDedupSlot(serverTick, eventKind, playerEntityId, blockPos64, defId);
+    }
+
+    private boolean tryAcquireWithDefId(
+            boolean isClientSide,
+            boolean fromPassiveRemoval,
+            long serverTick,
+            int eventKind,
+            long playerEntityId,
+            long blockPos64,
+            int defId) {
+        return acquireSlotWithDefId(
+                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId) >= 0;
     }
 
     /**
@@ -214,7 +231,11 @@ public final class WorldEventGate {
      * upgrade to a valid non-zero {@code defId}.
      *
      * <p>Re-checks the dedup ring after {@code resolver.resolveDefId} returns
-     * so reentrant calls cannot insert duplicate slots or dispatch twice.
+     * so reentrant calls cannot insert duplicate slots or dispatch twice, and
+     * keeps the acquired reservation intact across {@code resolver.resolveStateMeta}
+     * (reacquiring through {@code tryAcquireWithDefId} only if a reentrant reset
+     * or eviction invalidated that slot, and dropping passive removals if player
+     * destroy scope was entered).
      * Out-of-range {@code defId} values (negative or wider than 20 bits, or
      * 24 bits for {@link #EV_NEIGHBOR_CHANGED}) are dropped without inserting
      * into or upgrading the ring.
@@ -254,14 +275,27 @@ public final class WorldEventGate {
         int defId = (resolver != null && blockStateOrBlock != null)
                 ? resolver.resolveDefId(blockStateOrBlock)
                 : 0;
-        if (!tryAcquireWithDefId(
-                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
+        int acquiredSlot = acquireSlotWithDefId(
+                isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId);
+        if (acquiredSlot < 0) {
             return 0;
         }
-        int stateMeta = (resolver != null && blockStateOrBlock != null
-                && (defId != 0 || eventKind == EV_NEIGHBOR_CHANGED))
-                ? (resolver.resolveStateMeta(blockStateOrBlock) & 0xFFFF)
-                : 0;
+        int stateMeta = 0;
+        if (resolver != null && blockStateOrBlock != null
+                && (defId != 0 || eventKind == EV_NEIGHBOR_CHANGED)) {
+            long acquiredSeq = ringSeq[acquiredSlot];
+            stateMeta = resolver.resolveStateMeta(blockStateOrBlock) & 0xFFFF;
+            boolean reservationIntact = acquiredSlot < filled && ringSeq[acquiredSlot] == acquiredSeq;
+            if (!reservationIntact) {
+                if (!tryAcquireWithDefId(
+                        isClientSide, fromPassiveRemoval, serverTick, eventKind, playerEntityId, blockPos64, defId)) {
+                    return 0;
+                }
+            } else if (fromPassiveRemoval && activeDestroyDepth > 0) {
+                droppedPassiveCount++;
+                return 0;
+            }
+        }
         dispatchedCount++;
         return sink.onEvent(
                 serverTick,
