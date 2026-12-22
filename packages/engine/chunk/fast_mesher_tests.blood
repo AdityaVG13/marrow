@@ -1539,3 +1539,150 @@ test "cross-flower cold mesh pre-reserves slot 6 and stays visible from all 6 ca
         d += 1u64
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fmt_m2_budget_reject_mesh(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    tbl: BlockModelTable,
+    pack: Mmdl2Pack,
+    bg: [u32; 256],
+    bf: [u32; 256],
+    bw: [u32; 256],
+    max_quads: u64,
+) -> (u32, Option<u32>) {
+    let r1: u32 = mesh_section_fast_with_mmdl2(mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16)
+    let r2: Option<u32> = try_mesh_section_fast_with_mmdl2_with_budget(
+        mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16, max_quads,
+    )
+    (r1, r2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fmt_m2_budget_try_mesh(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    tbl: BlockModelTable,
+    pack: Mmdl2Pack,
+    bg: [u32; 256],
+    bf: [u32; 256],
+    bw: [u32; 256],
+    max_quads: u64,
+) -> Option<u32> {
+    try_mesh_section_fast_with_mmdl2_with_budget(
+        mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16, max_quads,
+    )
+}
+
+test "mesh_section_fast_with_mmdl2 rejects overflowing multipart expansion before allocation" {
+    assert FAST_MAX_VERTEX_QUADS == 0x3FFF_FFFFu64
+    assert FAST_MAX_SECTION_QUADS <= FAST_MAX_VERTEX_QUADS
+    assert FAST_MAX_SECTION_QUADS * FAST_QUAD_BYTES <= FAST_MAX_SECTION_BYTES
+
+    // 4,096 cells * 256 multipart variants * 1,024 shared unculled quads = 2^30 quads (2^32 verts).
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let q_tmpl: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 16u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 16u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+    let qi: u64 = 0u64
+    while qi < 1024u64 {
+        pack.quads.push(q_tmpl)
+        qi += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < 256u64 {
+        pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1024u16, 0u8))
+        vi += 1u64
+    }
+    pack.states.push(Mmdl2StateEntry.new(
+        0u32, 256u16, FAST_PASS_SOLID, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert mmdl2_validate(raw.view_of()) is .Ok(_)
+
+    let huge_sec: PaddedSection18 = PaddedSection18.new()
+    huge_sec.fill_all(1u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    let tbl: BlockModelTable = fmt_make_table()
+    let bg: [u32; 256] = [TINT_WHITE; 256]
+    let bf: [u32; 256] = [TINT_WHITE; 256]
+    let bw: [u32; 256] = [TINT_WHITE; 256]
+
+    // Cold scratch rejects with zero heap allocations and zero bucket reservations.
+    let cold: MesherScratch = MesherScratch.new()
+    let (res_u32, res_opt): (u32, Option<u32>) = fmt_m2_budget_reject_mesh(
+        mut cold, huge_sec, tbl, pack, bg, bf, bw, FAST_MAX_SECTION_QUADS,
+    )
+    assert res_u32 == 0u32
+    assert res_opt.is_none()
+    assert cold.overflowed
+    assert cold.total_quads == 0u32
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        assert cold.cap_bytes[b] == 0u64
+        assert cold.buckets[b].len() == 0u64
+        assert cold.quad_counts[b] == 0u32
+        b += 1u64
+    }
+
+    // Warm scratch clears stale quads on overflow without growing capacity, then recovers cleanly.
+    let small_pack: Mmdl2Pack = fmt_m2_make_pack()
+    let small_sec: PaddedSection18 = PaddedSection18.new()
+    small_sec.set(2i32, 2i32, 2i32, FMT_M2_FLOWER, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, 0xF0u8, TINT_WHITE)
+    small_sec.set(5i32, 2i32, 5i32, FMT_STONE, FMT_STONE_FLAGS, 0xF0u8, TINT_WHITE)
+    assert try_mesh_section_fast_with_mmdl2(mut cold, small_sec, tbl, small_pack, bg, bf, bw, 0i32, 0i32, 0i32, 3u16) == .Some(8u32)
+    assert !cold.overflowed
+    let saved_caps: [u64; 28] = cold.cap_bytes
+
+    assert fmt_m2_budget_try_mesh(mut cold, small_sec, tbl, small_pack, bg, bf, bw, 7u64).is_none()
+    assert cold.overflowed
+    assert cold.total_quads == 0u32
+    let b2: u64 = 0u64
+    while b2 < FAST_BUCKET_COUNT {
+        assert cold.cap_bytes[b2] == saved_caps[b2]
+        assert cold.buckets[b2].len() == 0u64
+        b2 += 1u64
+    }
+
+    // Exact boundary succeeds and clears the overflow flag; cube-only sections obey tight budgets too.
+    assert fmt_m2_budget_try_mesh(mut cold, small_sec, tbl, small_pack, bg, bf, bw, 8u64) == .Some(8u32)
+    assert !cold.overflowed
+
+    let cube_sec: PaddedSection18 = PaddedSection18.new()
+    cube_sec.set(4i32, 4i32, 4i32, FMT_STONE, FMT_STONE_FLAGS, 0xF0u8, TINT_WHITE)
+    let cold_cube: MesherScratch = MesherScratch.new()
+    assert fmt_m2_budget_try_mesh(mut cold_cube, cube_sec, tbl, Mmdl2Pack.new(), bg, bf, bw, 5u64).is_none()
+    assert cold_cube.overflowed
+    assert cold_cube.cap_bytes[fast_bucket_index(FAST_PASS_SOLID, FACE_UP)] == 0u64
+    assert try_mesh_section_fast_with_mmdl2_with_budget(
+        mut cold_cube, cube_sec, tbl, Mmdl2Pack.new(), bg, bf, bw, 0i32, 0i32, 0i32, 1u16, 6u64,
+    ) == .Some(6u32)
+    assert !cold_cube.overflowed
+
+    // Budget 0 rejects non-empty sections without allocating and accepts air sections.
+    let cold_zero: MesherScratch = MesherScratch.new()
+    assert fmt_m2_budget_try_mesh(mut cold_zero, small_sec, tbl, small_pack, bg, bf, bw, 0u64).is_none()
+    assert cold_zero.overflowed
+    assert fmt_m2_budget_try_mesh(mut cold_zero, PaddedSection18.new(), tbl, small_pack, bg, bf, bw, 0u64) == .Some(0u32)
+    assert !cold_zero.overflowed
+
+    // u64::MAX clamps safely to FAST_MAX_VERTEX_QUADS without overflowing.
+    assert try_mesh_section_fast_with_mmdl2_with_budget(
+        mut cold_cube, small_sec, tbl, small_pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16, std.u64.MAX,
+    ) == .Some(8u32)
+}

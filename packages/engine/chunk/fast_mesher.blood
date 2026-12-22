@@ -75,6 +75,16 @@ pub const FAST_QUAD_BYTES: u64 = 80u64
 /// `16x16x16` section (`4,096`, reached if every voxel is a non-culling cutout block).
 pub const FAST_MAX_QUADS_PER_BUCKET: u64 = 4096u64
 
+/// Maximum total quads whose vertex indices (`quads * 4`) fit inside `u32` (`1,073,741,823`).
+pub const FAST_MAX_VERTEX_QUADS: u64 = 0x3FFF_FFFFu64
+
+/// Default maximum vertex-buffer byte budget for a single meshed section (`64 MiB`).
+pub const FAST_MAX_SECTION_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Default maximum total quads permitted in a single meshed section (`838,860`, i.e. `64 MiB / 80`).
+/// Always bounded by `FAST_MAX_VERTEX_QUADS` so vertex counts and offsets never overflow `u32`.
+pub const FAST_MAX_SECTION_QUADS: u64 = FAST_MAX_SECTION_BYTES / FAST_QUAD_BYTES
+
 /// `FastTerrainVertex.material_bits` mask covering the 2-bit render pass (`0..=3`).
 pub const FAST_MAT_PASS_MASK: u8 = 0x03u8
 
@@ -708,6 +718,9 @@ pub struct MesherScratch {
     pub total_quads: u32,
     /// Total candidate faces culled in the last mesh call.
     pub culled_faces: u32,
+    /// Set to `true` when the last mesh or emission call exceeded the section quad budget or
+    /// `FAST_MAX_VERTEX_QUADS` before reserving or emitting. Reset by `MesherScratch.clear`.
+    pub overflowed: bool,
     /// Known minimum reserved byte capacity for each bucket (avoids `reserve_u8` when warm).
     priv cap_bytes: [u64; 28],
 }
@@ -729,6 +742,7 @@ pub fn MesherScratch.with_quad_capacity(quads_per_bucket: u64) -> MesherScratch 
         ranges: [fm_empty_range(); 28],
         total_quads: 0u32,
         culled_faces: 0u32,
+        overflowed: false,
         cap_bytes: [cap; 28],
     }
 }
@@ -763,6 +777,7 @@ pub fn MesherScratch.clear(mut s: MesherScratch) {
     }
     s.total_quads = 0u32
     s.culled_faces = 0u32
+    s.overflowed = false
 }
 
 /// Returns total emitted vertices across all 28 buckets (`total_quads * 4`).
@@ -1574,19 +1589,82 @@ priv fn fm_section_has_custom(sec: PaddedSection18) -> bool {
 }
 
 priv fn fm_recompute_counts_and_ranges(mut scratch: MesherScratch) {
-    let cursor: u32 = 0u32
-    let total: u32 = 0u32
+    let cursor: u64 = 0u64
+    let total: u64 = 0u64
     let b: u64 = 0u64
     while b < FAST_BUCKET_COUNT {
-        let qc: u32 = (scratch.buckets[b].len() / FAST_QUAD_BYTES).to_u32()
+        let qc64: u64 = scratch.buckets[b].len() / FAST_QUAD_BYTES
+        if qc64 > FAST_MAX_VERTEX_QUADS || total > FAST_MAX_VERTEX_QUADS - qc64 {
+            scratch.clear()
+            scratch.overflowed = true
+            return
+        }
+        let qc: u32 = qc64.to_u32()
+        let vc: u64 = qc64 * 4u64
         scratch.quad_counts[b] = qc
-        let vc: u32 = qc * 4u32
-        scratch.ranges[b] = BucketRange { first_vertex: cursor, vertex_count: vc }
+        scratch.ranges[b] = BucketRange { first_vertex: cursor.to_u32(), vertex_count: vc.to_u32() }
         cursor += vc
-        total += qc
+        total += qc64
         b += 1u64
     }
-    scratch.total_quads = total
+    scratch.total_quads = total.to_u32()
+}
+
+priv fn fm_count_cube_voxel_bounded(
+    sec: PaddedSection18,
+    entries: [BlockAppearance],
+    cur: u64,
+    sid: u16,
+    sf: u8,
+    max_quads: u64,
+    mut counts: [u64; 28],
+    mut total: u64,
+) -> bool {
+    let pass: u8 = fm_lookup_app(entries, sid).render_pass
+    let base_b: u64 = fast_bucket_index(pass, 0u8)
+    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 0u64] += 1u64
+        total += 1u64
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 1u64] += 1u64
+        total += 1u64
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 2u64] += 1u64
+        total += 1u64
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 3u64] += 1u64
+        total += 1u64
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 4u64] += 1u64
+        total += 1u64
+    }
+    if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
+        if total >= max_quads {
+            return false
+        }
+        counts[base_b + 5u64] += 1u64
+        total += 1u64
+    }
+    true
 }
 
 priv fn fm_count_mmdl2_variant_quads(
@@ -1599,12 +1677,14 @@ priv fn fm_count_mmdl2_variant_quads(
     lx: i32,
     ly: i32,
     lz: i32,
-    mut counts: [u32; 28],
-) {
+    max_quads: u64,
+    mut counts: [u64; 28],
+    mut total: u64,
+) -> bool {
     let fq: u64 = variant.first_quad.to_u64()
     let qc: u64 = variant.quad_count.to_u64()
     if qc == 0u64 || !prim.has_range(pack.quads.len(), fq, qc) {
-        return
+        return true
     }
     let pass: u8 = if state.render_pass < FM_PASS_COUNT_U8 { state.render_pass } else { FAST_PASS_SOLID }
     let qi: u64 = 0u64
@@ -1624,12 +1704,17 @@ priv fn fm_count_mmdl2_variant_quads(
             }
         }
         if !culled {
+            if total >= max_quads {
+                return false
+            }
             let bucket_facing: u8 = mmdl2_quad_bucket_facing(quad)
             let bi: u64 = fast_bucket_index(pass, bucket_facing)
-            counts[bi] += 1u32
+            counts[bi] += 1u64
+            total += 1u64
         }
         qi += 1u64
     }
+    true
 }
 
 priv fn fm_count_mmdl2_state_quads(
@@ -1644,31 +1729,38 @@ priv fn fm_count_mmdl2_state_quads(
     wx: i32,
     wy: i32,
     wz: i32,
-    mut counts: [u32; 28],
-) {
+    max_quads: u64,
+    mut counts: [u64; 28],
+    mut total: u64,
+) -> bool {
     let si: u64 = state_id.to_u64()
     if si >= pack.states.len() {
-        return
+        return true
     }
     let state: Mmdl2StateEntry = pack.states[si]
     let fv: u64 = state.first_variant.to_u64()
     let vc: u64 = state.variant_count.to_u64()
     if vc == 0u64 || !prim.has_range(pack.variants.len(), fv, vc) {
-        return
+        return true
     }
     if (state.flags & MMDL2_STATE_MULTIPART) != 0u8 {
         let i: u64 = 0u64
         while i < vc {
-            fm_count_mmdl2_variant_quads(
-                pack, state, pack.variants[fv + i], sec, sid, sf, lx, ly, lz, mut counts,
-            )
+            if !fm_count_mmdl2_variant_quads(
+                pack, state, pack.variants[fv + i], sec, sid, sf, lx, ly, lz, max_quads, mut counts, mut total,
+            ) {
+                return false
+            }
             i += 1u64
         }
     } else if mmdl2_select_variant_index(pack.variants.view_of(), state, wx, wy, wz) is .Some(vi) {
-        fm_count_mmdl2_variant_quads(
-            pack, state, pack.variants[vi.to_u64()], sec, sid, sf, lx, ly, lz, mut counts,
-        )
+        if !fm_count_mmdl2_variant_quads(
+            pack, state, pack.variants[vi.to_u64()], sec, sid, sf, lx, ly, lz, max_quads, mut counts, mut total,
+        ) {
+            return false
+        }
     }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -1679,8 +1771,15 @@ priv fn fm_count_bucket_quads_with_mmdl2(
     origin_bx: i32,
     origin_by: i32,
     origin_bz: i32,
-) -> [u32; 28] {
-    let counts: [u32; 28] = [0u32; 28]
+    max_quads: u64,
+    mut counts: [u64; 28],
+) -> bool {
+    let b0: u64 = 0u64
+    while b0 < FAST_BUCKET_COUNT {
+        counts[b0] = 0u64
+        b0 += 1u64
+    }
+    let total: u64 = 0u64
     let entries: [BlockAppearance] = table.entries.view_of()
     let y: u64 = 0u64
     while y < 16u64 {
@@ -1712,11 +1811,13 @@ priv fn fm_count_bucket_quads_with_mmdl2(
                 if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
                     let x_i32: i32 = x.to_i32()
                     let wx: i32 = fm_wrap_add_i32(origin_bx, x_i32)
-                    fm_count_mmdl2_state_quads(
-                        pack, sid.to_u32(), sec, sid, sf, x_i32, y_i32, z_i32, wx, wy, wz, mut counts,
-                    )
-                } else {
-                    fm_count_cube_voxel(sec, entries, cur, sid, sf, mut counts)
+                    if !fm_count_mmdl2_state_quads(
+                        pack, sid.to_u32(), sec, sid, sf, x_i32, y_i32, z_i32, wx, wy, wz, max_quads, mut counts, mut total,
+                    ) {
+                        return false
+                    }
+                } else if !fm_count_cube_voxel_bounded(sec, entries, cur, sid, sf, max_quads, mut counts, mut total) {
+                    return false
                 }
                 x += 1u64
             }
@@ -1724,7 +1825,7 @@ priv fn fm_count_bucket_quads_with_mmdl2(
         }
         y += 1u64
     }
-    counts
+    true
 }
 
 /// Blends a row-major `(16 + 2 * radius) x (16 + 2 * radius)` column grid of
@@ -1890,8 +1991,23 @@ pub fn mesh_section_fast_with_mmdl2_core(
                         wx, wy, wz,
                         biome, chunk_id, mut scratch,
                     )
+                    if scratch.overflowed {
+                        scratch.clear()
+                        scratch.overflowed = true
+                        return 0u32
+                    }
                 } else {
+                    if scratch.total_quads.to_u64() >= FAST_MAX_VERTEX_QUADS {
+                        scratch.clear()
+                        scratch.overflowed = true
+                        return 0u32
+                    }
                     fm_emit_cube_voxel(sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32, chunk_id, mut scratch)
+                    if scratch.total_quads.to_u64() > FAST_MAX_VERTEX_QUADS {
+                        scratch.clear()
+                        scratch.overflowed = true
+                        return 0u32
+                    }
                 }
                 x += 1u64
             }
@@ -1904,19 +2020,110 @@ pub fn mesh_section_fast_with_mmdl2_core(
     scratch.total_quads
 }
 
+/// Checked hybrid section mesher enforcing an explicit aggregate `max_quads` budget
+/// (clamped to `FAST_MAX_VERTEX_QUADS` so `total_quads * 4` fits `u32`).
+///
+/// Counts unculled cubes and `MMDL2` quads in `u64` and stops immediately if the aggregate
+/// exceeds the effective budget. On overflow, clears `scratch` without reserving or emitting,
+/// sets `scratch.overflowed = true`, and returns `.None`. On success, reserves only
+/// buckets whose capacity falls short, emits into `scratch`, and returns `.Some(total_quads)`.
+pub fn try_mesh_section_fast_with_mmdl2_with_budget(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+    max_quads: u64,
+) -> Option<u32> {
+    let cap: u64 = std.num.min<u64>(max_quads, FAST_MAX_VERTEX_QUADS)
+    if sec.is_all_air() {
+        return .Some(mesh_section_fast(sec, table, chunk_id, mut scratch))
+    }
+    let has_custom: bool = pack.states.len() > 0u64 && fm_section_has_custom(sec)
+    if !has_custom && cap >= FM_SECTION_FACES_TOTAL.to_u64() {
+        return .Some(mesh_section_fast(sec, table, chunk_id, mut scratch))
+    }
+    let counts: [u64; 28] = [0u64; 28]
+    if !fm_count_bucket_quads_with_mmdl2(
+        sec, table, pack, origin_bx, origin_by, origin_bz, cap, mut counts,
+    ) {
+        scratch.clear()
+        scratch.overflowed = true
+        return .None
+    }
+    scratch.clear()
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let need: u64 = counts[b] * FAST_QUAD_BYTES
+        if need > scratch.cap_bytes[b] {
+            scratch.buckets[b].reserve_u8(need)
+            scratch.cap_bytes[b] = need
+        }
+        b += 1u64
+    }
+    let emitted: u32 = if has_custom {
+        mesh_section_fast_with_mmdl2_core(
+            mut scratch, sec, table, pack,
+            blended_grass, blended_foliage, blended_water,
+            origin_bx, origin_by, origin_bz, chunk_id,
+        )
+    } else {
+        mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+    }
+    if scratch.overflowed || emitted.to_u64() > cap {
+        scratch.clear()
+        scratch.overflowed = true
+        return .None
+    }
+    .Some(emitted)
+}
+
+/// Checked hybrid section mesher enforcing `FAST_MAX_SECTION_QUADS` (`64 MiB` vertex budget).
+///
+/// Returns `.Some(total_quads)` on success, or `.None` with `scratch.overflowed == true`
+/// before reserving or emitting if the section exceeds the budget.
+pub fn try_mesh_section_fast_with_mmdl2(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    pack: Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    origin_bx: i32,
+    origin_by: i32,
+    origin_bz: i32,
+    chunk_id: u16,
+) -> Option<u32> {
+    try_mesh_section_fast_with_mmdl2_with_budget(
+        mut scratch, sec, table, pack,
+        blended_grass, blended_foliage, blended_water,
+        origin_bx, origin_by, origin_bz, chunk_id,
+        FAST_MAX_SECTION_QUADS,
+    )
+}
+
 /// Meshes `sec` using `table` for standard cubes/fluids and `pack` for
 /// `VOXEL_FLAG_CUSTOM` non-cube or multi-variant blocks into `scratch`'s 28
 /// `(render_pass, facing)` buckets, stamping `chunk_id` on every vertex.
 ///
 /// When `pack.states.len() == 0`, `sec.is_all_air()`, or `sec` contains no interior
 /// `VOXEL_FLAG_CUSTOM` voxels, delegates directly to `mesh_section_fast` for
-/// byte-for-byte identical output. Otherwise runs a zero-allocation exact bucket
-/// count pass covering both cubes and `MMDL2` states, grows only buckets whose
-/// reserved capacity falls short, and delegates emission to
-/// `mesh_section_fast_with_mmdl2_core`. Reuses existing capacity with zero heap
-/// allocations once `scratch` is warm.
+/// byte-for-byte identical output. Otherwise runs a zero-allocation exact `u64` bucket
+/// count pass covering both cubes and `MMDL2` states, aborts before reserving or emitting
+/// if the aggregate exceeds `FAST_MAX_SECTION_QUADS` (clearing `scratch` and setting
+/// `scratch.overflowed = true`), grows only buckets whose reserved capacity falls short,
+/// and delegates emission to `mesh_section_fast_with_mmdl2_core`. Reuses existing capacity
+/// with zero heap allocations once `scratch` is warm.
 ///
-/// Returns the total number of quads emitted across all 28 buckets.
+/// Returns the total number of quads emitted across all 28 buckets, or `0` with
+/// `scratch.overflowed == true` when rejected.
 pub fn mesh_section_fast_with_mmdl2(
     mut scratch: MesherScratch,
     sec: PaddedSection18,
@@ -1930,27 +2137,14 @@ pub fn mesh_section_fast_with_mmdl2(
     origin_bz: i32,
     chunk_id: u16,
 ) -> u32 {
-    if pack.states.len() == 0u64 || sec.is_all_air() || !fm_section_has_custom(sec) {
-        return mesh_section_fast(sec, table, chunk_id, mut scratch)
-    }
-    let counts: [u32; 28] = fm_count_bucket_quads_with_mmdl2(
-        sec, table, pack, origin_bx, origin_by, origin_bz,
-    )
-    scratch.clear()
-    let b: u64 = 0u64
-    while b < FAST_BUCKET_COUNT {
-        let need: u64 = counts[b].to_u64() * FAST_QUAD_BYTES
-        if need > scratch.cap_bytes[b] {
-            scratch.buckets[b].reserve_u8(need)
-            scratch.cap_bytes[b] = need
-        }
-        b += 1u64
-    }
-    mesh_section_fast_with_mmdl2_core(
+    match try_mesh_section_fast_with_mmdl2(
         mut scratch, sec, table, pack,
         blended_grass, blended_foliage, blended_water,
         origin_bx, origin_by, origin_bz, chunk_id,
-    )
+    ) {
+        .Some(total) => total,
+        .None => 0u32,
+    }
 }
 
 // ---------------------------------------------------------------------------

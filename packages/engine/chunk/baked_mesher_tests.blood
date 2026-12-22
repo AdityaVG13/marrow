@@ -1148,3 +1148,91 @@ test "baked mesher 28 buckets slanted unculled quads and tripwire pass 3 visibil
     )
     assert got == 28u64 + 2u64 + 2u64 + 2u64 + 7u64
 }
+
+test "translucent sort preserves AO diagonal flip after mesh_section_baked" {
+    assert std.mem.size_of<TranslucentQuad>() == 16u64
+    let tbl: BakedModelTable = baked_model_table_new(4u32)
+    let stone: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_SOLID)
+    let glass_top: [BakedModelQuad; 1] = [
+        baked_quad_box_face(
+            0i16, 0i16, 0i16, 64i16, 64i16, 64i16,
+            FACE_UP, 0u32, BAKED_CULL_NONE, BAKED_TINT_NONE, true, LAYER_TRANSLUCENT,
+        ),
+    ]
+    assert baked_model_table_set_state(mut tbl, 1u32, stone, BakedOcclusion.FullOpaque)
+    assert baked_model_table_set_state(mut tbl, 2u32, glass_top, BakedOcclusion.CullSelf)
+
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_new()
+
+    // Case 1: shaded translucent top face at (0, 15, 0) with opaque occluder at padded (0, 17, 0).
+    // Corner c0 = (0, 1024, 0) has AO = 2 while c1, c2, c3 have AO = 3 -> diagonal c1-c3 selected.
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 15u8)
+    padded_section_set(mut pad, 0u32, 15u32, 0u32, 2u16)
+    assert copy_neighbor_corner_u16_le(mut pad, CORNER_POS_Y, 1u16)
+
+    let st: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    assert st.translucent == 1u32
+    assert out.translucent_quads.len() == 1u64
+    let up_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_TRANSLUCENT, BAKED_BUCKET_UP)]
+    assert up_r.vertex_count == 4u32 && up_r.index_count == 6u32
+    let bv: u32 = up_r.first_vertex
+    let fi: u64 = up_r.first_index.to_u64()
+
+    // Flipped translucent quad rotates vertices to (c1, c2, c3, c0) so dark c0 sits at slot 3
+    // and canonical indices (0, 1, 2, 2, 3, 0) connect the bright c1-c3 diagonal.
+    let v_dark: TerrainVertex = out.vertices[bv.to_u64() + 3u64]
+    let v_d0: TerrainVertex = out.vertices[bv.to_u64()]
+    let v_d1: TerrainVertex = out.vertices[bv.to_u64() + 2u64]
+    assert terrain_vertex_pos(v_dark) == (0i16, 1024i16, 0i16)
+    assert v_dark.color_rgba8 != v_d0.color_rgba8
+    assert v_d0.color_rgba8 == 0xFFFF_FFFFu32
+    assert v_d1.color_rgba8 == 0xFFFF_FFFFu32
+    assert out.indices[fi] == bv && out.indices[fi + 1u64] == bv + 1u32 && out.indices[fi + 2u64] == bv + 2u32
+    assert out.indices[fi + 3u64] == bv + 2u32 && out.indices[fi + 4u64] == bv + 3u32 && out.indices[fi + 5u64] == bv
+
+    let skeys: [u64; 1] = [0u64; 1]
+    let sord: [u32; 1] = [0u32; 1]
+    let sout: [u32; 6] = [0u32; 6]
+    assert sort_translucent_indices(out.translucent_quads.view_of(), 8.0f64, 20.0f64, 8.0f64, mut skeys, mut sord, mut sout) == 6u64
+    let k: u64 = 0u64
+    while k < 6u64 {
+        assert sout[k] == out.indices[fi + k]
+        k += 1u64
+    }
+    // Shared diagonal endpoints sout[0] and sout[2] (repeated at sout[5] and sout[3]) are both bright.
+    assert sout[0u64] == sout[5u64] && sout[2u64] == sout[3u64]
+    assert out.vertices[sout[0u64].to_u64()].color_rgba8 == 0xFFFF_FFFFu32
+    assert out.vertices[sout[2u64].to_u64()].color_rgba8 == 0xFFFF_FFFFu32
+    assert terrain_vertex_pos(out.vertices[sout[0u64].to_u64()]) != (0i16, 1024i16, 0i16)
+    assert terrain_vertex_pos(out.vertices[sout[2u64].to_u64()]) != (0i16, 1024i16, 0i16)
+
+    // Case 2: move occluder to padded (0, 17, 2) to darken c1 -> unflipped diagonal c0-c2 stays bright.
+    assert copy_neighbor_corner_u16_le(mut pad, CORNER_POS_Y, 0u16)
+    padded_section_set_padded(mut pad, 0u32, 17u32, 2u32, 1u16)
+    let _st2: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    let up_r2: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_TRANSLUCENT, BAKED_BUCKET_UP)]
+    let bv2: u32 = up_r2.first_vertex
+    let fi2: u64 = up_r2.first_index.to_u64()
+    assert terrain_vertex_pos(out.vertices[bv2.to_u64()]) == (0i16, 1024i16, 0i16)
+    assert out.vertices[bv2.to_u64()].color_rgba8 == 0xFFFF_FFFFu32
+    assert out.vertices[bv2.to_u64() + 1u64].color_rgba8 != 0xFFFF_FFFFu32
+    assert sort_translucent_indices(out.translucent_quads.view_of(), 8.0f64, 20.0f64, 8.0f64, mut skeys, mut sord, mut sout) == 6u64
+    let k2: u64 = 0u64
+    while k2 < 6u64 {
+        assert sout[k2] == out.indices[fi2 + k2]
+        k2 += 1u64
+    }
+    assert out.vertices[sout[0u64].to_u64()].color_rgba8 == 0xFFFF_FFFFu32
+    assert out.vertices[sout[2u64].to_u64()].color_rgba8 == 0xFFFF_FFFFu32
+
+    // Case 3: solid quad still uses index-level flip (1, 2, 3, 3, 0, 1) with unrotated vertices.
+    assert copy_neighbor_corner_u16_le(mut pad, CORNER_POS_Y, 1u16)
+    padded_section_set_padded(mut pad, 0u32, 17u32, 2u32, 0u16)
+    padded_section_set(mut pad, 0u32, 15u32, 0u32, 1u16)
+    let _st3: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    let sol_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    assert out.indices[sol_r.first_index.to_u64()] == sol_r.first_vertex + 1u32
+}

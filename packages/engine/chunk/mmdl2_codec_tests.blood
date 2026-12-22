@@ -855,3 +855,60 @@ test "mmdl2_quad_bucket_facing routes unculled slanted and zero-normal quads to 
         f += 1u8
     }
 }
+
+test "mmdl2 emitters and range refresh guard against u32 vertex overflow" {
+    let scratch: MesherScratch = MesherScratch.new()
+
+    // Exact maximum quads fitting in u32 vertex indices (0x3FFF_FFFF * 4 = 0xFFFF_FFFC).
+    scratch.quad_counts[0u64] = FAST_MAX_VERTEX_QUADS.to_u32()
+    m2_refresh_ranges(mut scratch)
+    assert !scratch.overflowed
+    assert scratch.ranges[0u64].first_vertex == 0u32
+    assert scratch.ranges[0u64].vertex_count == 0xFFFF_FFFCu32
+
+    // Single bucket at 2^30 quads (2^32 vertices) fails closed and clears scratch.
+    scratch.clear()
+    scratch.quad_counts[0u64] = 0x4000_0000u32
+    scratch.total_quads = 0x4000_0000u32
+    m2_refresh_ranges(mut scratch)
+    assert scratch.overflowed
+    assert scratch.total_quads == 0u32
+    assert scratch.quad_counts[0u64] == 0u32
+    assert scratch.ranges[0u64].vertex_count == 0u32
+
+    // Split across two buckets (each 2^29 quads, sum 2^30 quads = 2^32 vertices) also fails closed.
+    scratch.clear()
+    scratch.quad_counts[0u64] = 0x2000_0000u32
+    scratch.quad_counts[1u64] = 0x2000_0000u32
+    m2_refresh_ranges(mut scratch)
+    assert scratch.overflowed
+    assert scratch.quad_counts[0u64] == 0u32
+    assert scratch.quad_counts[1u64] == 0u32
+
+    // Direct emitters refuse to push once total_quads reaches FAST_MAX_VERTEX_QUADS.
+    let pack: Mmdl2Pack = mmdl2_t_build_sample_pack()
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else {
+        assert false
+        return
+    }
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let b_fl: u64 = fast_bucket_index(FAST_PASS_CUTOUT, FAST_BUCKET_UNASSIGNED)
+
+    scratch.clear()
+    scratch.total_quads = FAST_MAX_VERTEX_QUADS.to_u32()
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, pack.biomes[0u64], 1u16, mut scratch) == 0u32
+    assert scratch.overflowed
+    assert scratch.buckets[b_fl].len() == 0u64
+
+    // Already-overflowed scratch stays rejected until cleared.
+    assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 0u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, pack.biomes[0u64], 1u16, mut scratch) == 0u32
+    assert scratch.overflowed
+    assert scratch.buckets[b_fl].len() == 0u64
+}

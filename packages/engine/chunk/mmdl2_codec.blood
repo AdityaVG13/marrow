@@ -1492,11 +1492,20 @@ priv fn m2_resolve_tint(channel: u8, biome: Mmdl2BiomeColor, constant_abgr: u32)
 }
 
 priv fn m2_refresh_ranges(mut scratch: MesherScratch) {
-    let cursor: u32 = 0u32
+    let cursor: u64 = 0u64
+    let max_v: u64 = std.u32.MAX.to_u64()
     let b: u64 = 0u64
     while b < FAST_BUCKET_COUNT {
-        let vc: u32 = scratch.quad_counts[b] * 4u32
-        scratch.ranges[b] = BucketRange { first_vertex: cursor, vertex_count: vc }
+        let vc: u64 = scratch.quad_counts[b].to_u64() * 4u64
+        if vc > max_v || cursor > max_v - vc {
+            scratch.clear()
+            scratch.overflowed = true
+            return
+        }
+        scratch.ranges[b] = BucketRange {
+            first_vertex: cursor.to_u32(),
+            vertex_count: vc.to_u32(),
+        }
         cursor += vc
         b += 1u64
     }
@@ -1581,6 +1590,13 @@ priv fn m2_emit_one_quad(
         let _ok: bool = fast_vertex_write_le(fv, mut qbuf, k * FAST_VERTEX_BYTES)
         k += 1u64
     }
+    if scratch.overflowed
+        || scratch.quad_counts[bucket].to_u64() >= FAST_MAX_VERTEX_QUADS
+        || scratch.total_quads.to_u64() >= FAST_MAX_VERTEX_QUADS
+    {
+        scratch.overflowed = true
+        return false
+    }
     scratch.buckets[bucket].push_bytes(qbuf)
     scratch.quad_counts[bucket] += 1u32
     scratch.total_quads += 1u32
@@ -1630,6 +1646,9 @@ priv fn m2_emit_variant_quads(
     let emitted: u32 = 0u32
     let i: u64 = 0u64
     while i < qc {
+        if scratch.overflowed {
+            break
+        }
         if m2_emit_one_quad(
             pack.quads[fq + i], state, nether, sec, cur_i,
             lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
@@ -1667,7 +1686,7 @@ pub fn emit_mmdl2_state_quads_with_bounds(
     chunk_id: u16,
     mut scratch: MesherScratch,
 ) -> u32 {
-    if lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
+    if scratch.overflowed || lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
         return 0u32
     }
     let si: u64 = state_id.to_u64()
@@ -1690,6 +1709,9 @@ pub fn emit_mmdl2_state_quads_with_bounds(
     if (state.flags & MMDL2_STATE_MULTIPART) != 0u8 {
         let i: u64 = 0u64
         while i < vc {
+            if scratch.overflowed {
+                break
+            }
             emitted += m2_emit_variant_quads(
                 pack, state, pack.variants[fv + i], nether, sec, cur_i,
                 lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
@@ -1703,8 +1725,16 @@ pub fn emit_mmdl2_state_quads_with_bounds(
         )
     }
 
+    if scratch.overflowed {
+        scratch.clear()
+        scratch.overflowed = true
+        return 0u32
+    }
     if emitted > 0u32 {
         m2_refresh_ranges(mut scratch)
+        if scratch.overflowed {
+            return 0u32
+        }
     }
     emitted
 }
@@ -1753,7 +1783,7 @@ pub fn emit_mmdl2_raw_state_quads(
     chunk_id: u16,
     mut scratch: MesherScratch,
 ) -> u32 {
-    if lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
+    if scratch.overflowed || lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
         return 0u32
     }
     let .Some(state) = mmdl2_read_state_at(raw, lay, state_id) else { return 0u32 }
@@ -1782,12 +1812,18 @@ pub fn emit_mmdl2_raw_state_quads(
 
     let i: u64 = 0u64
     while i < count_v {
+        if scratch.overflowed {
+            break
+        }
         if mmdl2_read_variant_at(raw, lay, (start_v + i).to_u32()) is .Some(variant) {
             let fq: u64 = variant.first_quad.to_u64()
             let qc: u64 = variant.quad_count.to_u64()
             if prim.has_range(lay.header.quad_count.to_u64(), fq, qc) {
                 let qi: u64 = 0u64
                 while qi < qc {
+                    if scratch.overflowed {
+                        break
+                    }
                     if mmdl2_read_quad_at(raw, lay, (fq + qi).to_u32()) is .Some(q) {
                         if m2_emit_one_quad(
                             q, state, nether, sec, cur_i,
@@ -1803,8 +1839,16 @@ pub fn emit_mmdl2_raw_state_quads(
         i += 1u64
     }
 
+    if scratch.overflowed {
+        scratch.clear()
+        scratch.overflowed = true
+        return 0u32
+    }
     if emitted > 0u32 {
         m2_refresh_ranges(mut scratch)
+        if scratch.overflowed {
+            return 0u32
+        }
     }
     emitted
 }
