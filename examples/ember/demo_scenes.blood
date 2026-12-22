@@ -1,0 +1,1056 @@
+namespace ember
+
+// Pure-Blood 3D mesh, skeletal bone-palette, particle, and radial-sprite
+// emitters (`caps: []`) powering live fixed-step demo videos in `packages/runtime`
+// for `first-weapon`, `first-enchant-effect`, `first-entity`, `first-animation`,
+// and `first-effects` via `gpu.MeshRenderer` and `gpu.ParticleRenderer`.
+//
+// Binary layout parity (verified against `gpu/batch3d.blood`, `gpu/shaders3d.blood`,
+// `particle/pack.blood`, `anim/quat.blood`, and `sys/c/gl_dispatch.c`):
+// - `MeshVertex`: `32 B` little-endian (`pos: f32x3`, `oct_norm_tan: i16x4`,
+//   `uv: u16x2`, `joints: u8x4`, `weights: u8x4` summing to `255`).
+// - `BonePaletteUbo`: `12,288 B` (`std140` `vec4 uBones[768]`, i.e. `256`
+//   row-major affine `mat3x4` bones of `48 B` each; unused slots are identity).
+// - `ParticleInstance`: `32 B` little-endian camera-relative (`rel_pos: f32x3`,
+//   `size: f32`, `rot: f32`, `sprite_id: u16`, `pad: u16`, `rgba_le: u32`,
+//   `emissive: u8`, `blend: u8`, `pad0: u8`, `pad1: u8`).
+
+/// Deterministic seed (`"marrow"` in ASCII) shared across particle demo bursts.
+priv const EDS_SEED: u64 = 0x6D6172726F77u64
+
+/// Reciprocal of `2^24` used to map 24 PRNG bits into `[0.0, 1.0)`.
+priv const EDS_INV_2_POW_24: f32 = 0.000000059604644775390625f32
+
+/// Number of additive particles emitted per Ember Blade crescent slash burst.
+priv const EDS_SLASH_COUNT: u32 = 36u32
+
+/// Number of primary ribbon particles along the crescent slash arc.
+priv const EDS_SLASH_ARC_COUNT: u32 = 24u32
+
+/// Total lifetime in seconds of the crescent slash burst.
+priv const EDS_SLASH_DURATION_S: f32 = 0.60f32
+
+/// Duration in seconds over which the crescent slash head sweeps across the arc.
+priv const EDS_SLASH_SWEEP_S: f32 = 0.22f32
+
+/// Half-angle in radians of the crescent sword slash arc (`75 deg`).
+priv const EDS_SLASH_HALF_ANGLE_RAD: f32 = 1.30899694f32
+
+/// Base radius in blocks of the crescent sword slash arc.
+priv const EDS_SLASH_RADIUS: f32 = 1.45f32
+
+/// Maximum lifetime in seconds of the longest-lived forge spark particle.
+priv const EDS_SPARK_MAX_LIFE_S: f32 = 0.65f32
+
+/// Downward gravitational acceleration (blocks/s^2) for forge sparks.
+priv const EDS_SPARK_GRAVITY: f32 = 9.0f32
+
+/// Exponential velocity drag (1/s) for forge sparks.
+priv const EDS_SPARK_DRAG: f32 = 1.2f32
+
+/// Base burn ember particle count at `amp == 0` (Ashen Burn I).
+priv const EDS_BURN_BASE_COUNT: u32 = 16u32
+
+/// Additional burn ember particles added per amplifier level (`amp == 2` -> `40`).
+priv const EDS_BURN_PER_AMP: u32 = 12u32
+
+/// Maximum amplifier clamped when computing burn ember particle counts.
+priv const EDS_BURN_MAX_AMP: u32 = 10u32
+
+/// Width and height in pixels of the procedural white radial sprite texture.
+priv const EDS_TEX_DIM: u32 = 16u32
+
+/// Number of rune ring segments surrounding the Ember Relic crystal core.
+priv const EDS_RING_SEGMENTS: u32 = 4u32
+
+/// Number of curved sub-sections per rune ring segment.
+priv const EDS_RING_SUBSEGS: u32 = 2u32
+
+/// Lower and upper normalized UV bounds targeting the opaque center of the
+/// `16x16` radial sprite texture so meshes stay fully opaque under cutout too.
+priv const EDS_UV_LO: f32 = 0.35f32
+priv const EDS_UV_MID: f32 = 0.50f32
+priv const EDS_UV_HI: f32 = 0.65f32
+
+/// Packed indexed 3D triangle mesh matching `gpu.MeshRenderer.upload_mesh`.
+pub struct RawIndexedMesh {
+    /// Packed 32-byte `MeshVertex` bytes.
+    pub vertices: Vec<u8>,
+    /// Little-endian `u32` triangle indices.
+    pub indices: Vec<u8>,
+    /// Vertex count.
+    pub vertex_count: u32,
+    /// Index count.
+    pub index_count: u32,
+}
+
+/// Internal accumulator for building packed `32 B` `MeshVertex` and `u32` index streams.
+priv struct EdsMeshBuf {
+    /// Packed `32 B` vertex bytes.
+    pub verts: std.bytes.Bytes,
+    /// Packed little-endian `u32` triangle indices.
+    pub indices: std.bytes.Bytes,
+    /// Number of vertices appended so far.
+    pub vertex_count: u32,
+    /// Number of indices appended so far.
+    pub index_count: u32,
+}
+
+priv fn eds_mesh_buf_new(vert_cap: u64, idx_cap: u64) -> EdsMeshBuf {
+    EdsMeshBuf {
+        verts: std.bytes.Bytes.with_capacity(vert_cap * wire.MESH_VERTEX_BYTES),
+        indices: std.bytes.Bytes.with_capacity(idx_cap * 4u64),
+        vertex_count: 0u32,
+        index_count: 0u32,
+    }
+}
+
+priv fn eds_mesh_buf_finish(move mb: EdsMeshBuf) -> RawIndexedMesh {
+    let vc: u32 = mb.vertex_count
+    let ic: u32 = mb.index_count
+    RawIndexedMesh {
+        vertices: std.bytes.Bytes.into_vec(move mb.verts),
+        indices: std.bytes.Bytes.into_vec(move mb.indices),
+        vertex_count: vc,
+        index_count: ic,
+    }
+}
+
+priv fn eds_finite_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn eds_finite_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0f64 }
+}
+
+priv fn eds_sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn eds_snorm16(v: f32) -> i16 {
+    let c: f32 = math.clamp_f32(v, -1.0f32, 1.0f32)
+    let scaled: f32 = if c >= 0.0f32 {
+        std.f32.floor(c * 32767.0f32 + 0.5f32)
+    } else {
+        std.f32.ceil(c * 32767.0f32 - 0.5f32)
+    }
+    math.clamp_f32(scaled, -32767.0f32, 32767.0f32).to_i32().to_i16()
+}
+
+priv fn eds_unorm16(v: f32) -> u16 {
+    let c: f32 = math.clamp01(v)
+    let scaled: f32 = std.f32.floor(c * 65535.0f32 + 0.5f32)
+    math.clamp_f32(scaled, 0.0f32, 65535.0f32).to_u32().to_u16()
+}
+
+priv fn eds_unorm8(v: f32) -> u8 {
+    let c: f32 = math.clamp01(v)
+    let scaled: f32 = std.f32.floor(c * 255.0f32 + 0.5f32)
+    math.clamp_f32(scaled, 0.0f32, 255.0f32).to_u8()
+}
+
+/// Encodes a 3D unit vector into signed-normalized `i16x2` octahedral coordinates,
+/// matching the exact inverse of `octDecode` in `gpu/shaders3d.blood`.
+priv fn eds_oct_encode(n_in: math.V3) -> (i16, i16) {
+    let n: math.V3 = math.v3_norm(n_in)
+    let l1: f32 = std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z)
+    if !(l1 > 1.0e-8f32) || !std.f32.is_finite(l1) {
+        return (0i16, 32767i16)
+    }
+    let inv: f32 = 1.0f32 / l1
+    let ex: f32 = n.x * inv
+    let ey: f32 = n.y * inv
+    if n.z < 0.0f32 {
+        let fx: f32 = (1.0f32 - std.f32.abs(ey)) * eds_sign_not_zero(ex)
+        let fy: f32 = (1.0f32 - std.f32.abs(ex)) * eds_sign_not_zero(ey)
+        return (eds_snorm16(fx), eds_snorm16(fy))
+    }
+    (eds_snorm16(ex), eds_snorm16(ey))
+}
+
+priv fn eds_ortho_tangent(n: math.V3) -> math.V3 {
+    let ref_axis: math.V3 = if std.f32.abs(n.y) < 0.99f32 {
+        math.v3(0.0f32, 1.0f32, 0.0f32)
+    } else {
+        math.v3(1.0f32, 0.0f32, 0.0f32)
+    }
+    let t: math.V3 = math.v3_norm(math.v3_cross(ref_axis, n))
+    if math.v3_len(t) > 1.0e-6f32 { t } else { math.v3(1.0f32, 0.0f32, 0.0f32) }
+}
+
+/// Serializes one rigid-skinned `32 B` `MeshVertex` into `out[off .. off + 32]`
+/// with zero heap allocations, matching `gpu.write_mesh_vertex_le` byte-for-byte.
+priv fn eds_write_mesh_vertex_le(
+    mut out: [u8],
+    off: u64,
+    pos: math.V3,
+    norm: math.V3,
+    u: f32,
+    v: f32,
+    joint: u8,
+) {
+    let un: math.V3 = math.v3_norm(norm)
+    let on: (i16, i16) = eds_oct_encode(un)
+    let ot: (i16, i16) = eds_oct_encode(eds_ortho_tangent(un))
+    wire.put_f32_le(mut out, off + 0u64, pos.x)
+    wire.put_f32_le(mut out, off + 4u64, pos.y)
+    wire.put_f32_le(mut out, off + 8u64, pos.z)
+    wire.put_u16_le(mut out, off + 12u64, on.0.to_u16())
+    wire.put_u16_le(mut out, off + 14u64, on.1.to_u16())
+    wire.put_u16_le(mut out, off + 16u64, ot.0.to_u16())
+    wire.put_u16_le(mut out, off + 18u64, ot.1.to_u16())
+    wire.put_u16_le(mut out, off + 20u64, eds_unorm16(u))
+    wire.put_u16_le(mut out, off + 22u64, eds_unorm16(v))
+    out[off + 24u64] = joint
+    out[off + 25u64] = 0u8
+    out[off + 26u64] = 0u8
+    out[off + 27u64] = 0u8
+    out[off + 28u64] = 255u8
+    out[off + 29u64] = 0u8
+    out[off + 30u64] = 0u8
+    out[off + 31u64] = 0u8
+}
+
+priv fn eds_push_vert(mut mb: EdsMeshBuf, pos: math.V3, norm: math.V3, u: f32, v: f32, joint: u8) -> u32 {
+    let idx: u32 = mb.vertex_count
+    let tmp: [u8; 32] = [0u8; 32]
+    eds_write_mesh_vertex_le(mut tmp, 0u64, pos, norm, u, v, joint)
+    let i: u64 = 0u64
+    while i < wire.MESH_VERTEX_BYTES {
+        mb.verts.push_byte(tmp[i])
+        i += 1u64
+    }
+    mb.vertex_count += 1u32
+    idx
+}
+
+/// Appends one flat-shaded triangle oriented CCW facing away from `center`.
+priv fn eds_push_tri_out(
+    mut mb: EdsMeshBuf,
+    a: math.V3,
+    b: math.V3,
+    c: math.V3,
+    center: math.V3,
+    ua: f32,
+    va: f32,
+    ub: f32,
+    vb: f32,
+    uc: f32,
+    vc: f32,
+    joint: u8,
+) {
+    let ab: math.V3 = math.v3_sub(b, a)
+    let ac: math.V3 = math.v3_sub(c, a)
+    let raw_n: math.V3 = math.v3_cross(ab, ac)
+    if !(math.v3_len(raw_n) > 1.0e-7f32) {
+        return
+    }
+    let mid: math.V3 = math.v3_scale(math.v3_add(math.v3_add(a, b), c), 0.33333334f32)
+    let outward: math.V3 = math.v3_sub(mid, center)
+    if math.v3_dot(raw_n, outward) >= 0.0f32 {
+        let n: math.V3 = math.v3_norm(raw_n)
+        let ia: u32 = eds_push_vert(mut mb, a, n, ua, va, joint)
+        let ib: u32 = eds_push_vert(mut mb, b, n, ub, vb, joint)
+        let ic: u32 = eds_push_vert(mut mb, c, n, uc, vc, joint)
+        mb.indices.push_u32_le(ia)
+        mb.indices.push_u32_le(ib)
+        mb.indices.push_u32_le(ic)
+    } else {
+        let n: math.V3 = math.v3_norm(math.v3_scale(raw_n, -1.0f32))
+        let ia: u32 = eds_push_vert(mut mb, a, n, ua, va, joint)
+        let ic: u32 = eds_push_vert(mut mb, c, n, uc, vc, joint)
+        let ib: u32 = eds_push_vert(mut mb, b, n, ub, vb, joint)
+        mb.indices.push_u32_le(ia)
+        mb.indices.push_u32_le(ic)
+        mb.indices.push_u32_le(ib)
+    }
+    mb.index_count += 3u32
+}
+
+/// Appends one flat-shaded triangle oriented CCW along `hint_dir`.
+priv fn eds_push_tri_dir(
+    mut mb: EdsMeshBuf,
+    a: math.V3,
+    b: math.V3,
+    c: math.V3,
+    hint_dir: math.V3,
+    ua: f32,
+    va: f32,
+    ub: f32,
+    vb: f32,
+    uc: f32,
+    vc: f32,
+    joint: u8,
+) {
+    let raw_n: math.V3 = math.v3_cross(math.v3_sub(b, a), math.v3_sub(c, a))
+    if !(math.v3_len(raw_n) > 1.0e-7f32) {
+        return
+    }
+    if math.v3_dot(raw_n, hint_dir) >= 0.0f32 {
+        let n: math.V3 = math.v3_norm(raw_n)
+        let ia: u32 = eds_push_vert(mut mb, a, n, ua, va, joint)
+        let ib: u32 = eds_push_vert(mut mb, b, n, ub, vb, joint)
+        let ic: u32 = eds_push_vert(mut mb, c, n, uc, vc, joint)
+        mb.indices.push_u32_le(ia)
+        mb.indices.push_u32_le(ib)
+        mb.indices.push_u32_le(ic)
+    } else {
+        let n: math.V3 = math.v3_norm(math.v3_scale(raw_n, -1.0f32))
+        let ia: u32 = eds_push_vert(mut mb, a, n, ua, va, joint)
+        let ic: u32 = eds_push_vert(mut mb, c, n, uc, vc, joint)
+        let ib: u32 = eds_push_vert(mut mb, b, n, ub, vb, joint)
+        mb.indices.push_u32_le(ia)
+        mb.indices.push_u32_le(ic)
+        mb.indices.push_u32_le(ib)
+    }
+    mb.index_count += 3u32
+}
+
+priv fn eds_push_quad_out(
+    mut mb: EdsMeshBuf,
+    a: math.V3,
+    b: math.V3,
+    c: math.V3,
+    d: math.V3,
+    center: math.V3,
+    joint: u8,
+) {
+    eds_push_tri_out(mut mb, a, b, c, center, EDS_UV_LO, EDS_UV_LO, EDS_UV_HI, EDS_UV_LO, EDS_UV_HI, EDS_UV_HI, joint)
+    eds_push_tri_out(mut mb, a, c, d, center, EDS_UV_LO, EDS_UV_LO, EDS_UV_HI, EDS_UV_HI, EDS_UV_LO, EDS_UV_HI, joint)
+}
+
+priv fn eds_push_quad_dir(
+    mut mb: EdsMeshBuf,
+    a: math.V3,
+    b: math.V3,
+    c: math.V3,
+    d: math.V3,
+    hint_dir: math.V3,
+    joint: u8,
+) {
+    eds_push_tri_dir(mut mb, a, b, c, hint_dir, EDS_UV_LO, EDS_UV_LO, EDS_UV_HI, EDS_UV_LO, EDS_UV_HI, EDS_UV_HI, joint)
+    eds_push_tri_dir(mut mb, a, c, d, hint_dir, EDS_UV_LO, EDS_UV_LO, EDS_UV_HI, EDS_UV_HI, EDS_UV_LO, EDS_UV_HI, joint)
+}
+
+/// Appends a tapered convex 8-triangle diamond crystal/blade connecting `base`,
+/// an oriented 4-point cross-section around `mid`, and `tip`.
+priv fn eds_push_diamond_blade(
+    mut mb: EdsMeshBuf,
+    base: math.V3,
+    mid: math.V3,
+    tip: math.V3,
+    half_width_vec: math.V3,
+    half_thick_vec: math.V3,
+    joint: u8,
+) {
+    let center: math.V3 = math.v3_scale(math.v3_add(math.v3_add(base, mid), tip), 0.33333334f32)
+    let m0: math.V3 = math.v3_add(mid, half_width_vec)
+    let m1: math.V3 = math.v3_add(mid, half_thick_vec)
+    let m2: math.V3 = math.v3_sub(mid, half_width_vec)
+    let m3: math.V3 = math.v3_sub(mid, half_thick_vec)
+    let ring: [math.V3; 4] = [m0, m1, m2, m3]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let j: u64 = (i + 1u64) & 3u64
+        eds_push_tri_out(mut mb, base, ring[j], ring[i], center, EDS_UV_MID, EDS_UV_LO, EDS_UV_HI, EDS_UV_MID, EDS_UV_LO, EDS_UV_MID, joint)
+        eds_push_tri_out(mut mb, tip, ring[i], ring[j], center, EDS_UV_MID, EDS_UV_HI, EDS_UV_LO, EDS_UV_MID, EDS_UV_HI, EDS_UV_MID, joint)
+        i += 1u64
+    }
+}
+
+priv fn eds_ring_pt(cy: f32, radius: f32, ang: f32) -> math.V3 {
+    math.v3(std.f32.cos(ang) * radius, cy, std.f32.sin(ang) * radius)
+}
+
+/// Appends one closed curved arc slab (with `subsegs` radial sections) centered at `(0, cy, 0)`.
+priv fn eds_push_arc_segment(
+    mut mb: EdsMeshBuf,
+    cy: f32,
+    r_in: f32,
+    r_out: f32,
+    half_h: f32,
+    a0: f32,
+    a1: f32,
+    subsegs: u32,
+    joint: u8,
+) {
+    let up: math.V3 = math.v3(0.0f32, 1.0f32, 0.0f32)
+    let down: math.V3 = math.v3(0.0f32, -1.0f32, 0.0f32)
+    let n: f32 = subsegs.to_f32()
+    let s: u32 = 0u32
+    while s < subsegs {
+        let t0: f32 = s.to_f32() / n
+        let t1: f32 = (s + 1u32).to_f32() / n
+        let ang0: f32 = math.lerp(a0, a1, t0)
+        let ang1: f32 = math.lerp(a0, a1, t1)
+        let amid: f32 = (ang0 + ang1) * 0.5f32
+        let rad_out: math.V3 = math.v3(std.f32.cos(amid), 0.0f32, std.f32.sin(amid))
+        let rad_in: math.V3 = math.v3_scale(rad_out, -1.0f32)
+
+        let it0: math.V3 = eds_ring_pt(cy + half_h, r_in, ang0)
+        let ib0: math.V3 = eds_ring_pt(cy - half_h, r_in, ang0)
+        let ot0: math.V3 = eds_ring_pt(cy + half_h, r_out, ang0)
+        let ob0: math.V3 = eds_ring_pt(cy - half_h, r_out, ang0)
+
+        let it1: math.V3 = eds_ring_pt(cy + half_h, r_in, ang1)
+        let ib1: math.V3 = eds_ring_pt(cy - half_h, r_in, ang1)
+        let ot1: math.V3 = eds_ring_pt(cy + half_h, r_out, ang1)
+        let ob1: math.V3 = eds_ring_pt(cy - half_h, r_out, ang1)
+
+        // Top, bottom, outer rim, and inner rim quads.
+        eds_push_quad_dir(mut mb, it0, ot0, ot1, it1, up, joint)
+        eds_push_quad_dir(mut mb, ib0, ib1, ob1, ob0, down, joint)
+        eds_push_quad_dir(mut mb, ob0, ob1, ot1, ot0, rad_out, joint)
+        eds_push_quad_dir(mut mb, ib0, it0, it1, ib1, rad_in, joint)
+
+        if s == 0u32 {
+            let cap0: math.V3 = math.v3(std.f32.sin(ang0), 0.0f32, -std.f32.cos(ang0))
+            eds_push_quad_dir(mut mb, ib0, ob0, ot0, it0, cap0, joint)
+        }
+        if s + 1u32 == subsegs {
+            let cap1: math.V3 = math.v3(-std.f32.sin(ang1), 0.0f32, std.f32.cos(ang1))
+            eds_push_quad_dir(mut mb, ib1, it1, ot1, ob1, cap1, joint)
+        }
+        s += 1u32
+    }
+}
+
+/// Appends a convex 3-ring faceted gemstone / teardrop orb centered at `(0, cy, 0)`.
+priv fn eds_push_faceted_orb(
+    mut mb: EdsMeshBuf,
+    cy: f32,
+    y_bot: f32,
+    y_r0: f32,
+    rad0: f32,
+    y_r1: f32,
+    rad1: f32,
+    y_r2: f32,
+    rad2: f32,
+    y_top: f32,
+    sides: u32,
+    joint: u8,
+) {
+    let center: math.V3 = math.v3(0.0f32, cy, 0.0f32)
+    let bot: math.V3 = math.v3(0.0f32, y_bot, 0.0f32)
+    let top: math.V3 = math.v3(0.0f32, y_top, 0.0f32)
+    let nf: f32 = sides.to_f32()
+    let i: u32 = 0u32
+    while i < sides {
+        let a0: f32 = (i.to_f32() / nf) * math.TAU
+        let a1: f32 = ((i + 1u32).to_f32() / nf) * math.TAU
+        let p00: math.V3 = eds_ring_pt(y_r0, rad0, a0)
+        let p01: math.V3 = eds_ring_pt(y_r0, rad0, a1)
+        let p10: math.V3 = eds_ring_pt(y_r1, rad1, a0)
+        let p11: math.V3 = eds_ring_pt(y_r1, rad1, a1)
+        let p20: math.V3 = eds_ring_pt(y_r2, rad2, a0)
+        let p21: math.V3 = eds_ring_pt(y_r2, rad2, a1)
+
+        eds_push_tri_out(mut mb, bot, p01, p00, center, EDS_UV_MID, EDS_UV_LO, EDS_UV_HI, EDS_UV_MID, EDS_UV_LO, EDS_UV_MID, joint)
+        eds_push_quad_out(mut mb, p00, p01, p11, p10, center, joint)
+        eds_push_quad_out(mut mb, p10, p11, p21, p20, center, joint)
+        eds_push_tri_out(mut mb, top, p20, p21, center, EDS_UV_MID, EDS_UV_HI, EDS_UV_LO, EDS_UV_MID, EDS_UV_HI, EDS_UV_MID, joint)
+        i += 1u32
+    }
+}
+
+priv fn eds_push_relic_wing(mut mb: EdsMeshBuf, side: f32, joint: u8) {
+    // Primary upper tapered wing blade, clearing the `0.65` rune-stud outer radius.
+    let p_base: math.V3 = math.v3(side * 0.68f32, 0.62f32, 0.00f32)
+    let p_mid: math.V3 = math.v3(side * 0.92f32, 0.82f32, -0.04f32)
+    let p_tip: math.V3 = math.v3(side * 1.28f32, 1.08f32, -0.08f32)
+    let p_w: math.V3 = math.v3(-side * 0.03f32, 0.11f32, 0.00f32)
+    let p_t: math.V3 = math.v3(0.00f32, 0.00f32, 0.055f32)
+    eds_push_diamond_blade(mut mb, p_base, p_mid, p_tip, p_w, p_t, joint)
+
+    // Secondary lower feather blade for a crisp swept relic silhouette.
+    let s_base: math.V3 = math.v3(side * 0.69f32, 0.48f32, 0.00f32)
+    let s_mid: math.V3 = math.v3(side * 0.87f32, 0.44f32, -0.03f32)
+    let s_tip: math.V3 = math.v3(side * 1.12f32, 0.34f32, -0.06f32)
+    let s_w: math.V3 = math.v3(side * 0.02f32, 0.072f32, 0.00f32)
+    let s_t: math.V3 = math.v3(0.00f32, 0.00f32, 0.040f32)
+    eds_push_diamond_blade(mut mb, s_base, s_mid, s_tip, s_w, s_t, joint)
+}
+
+/// Builds the 4-bone skinned Ember Relic mesh with outward unit octahedral normals,
+/// orthogonal tangents, centered UVs, and joint weights summing to `255`:
+/// - `joint 0`: faceted octahedral crystal core centered at `(0.0, 0.5, 0.0)`.
+/// - `joint 1`: 4-segment floating rune ring orbiting the core with outer rune studs.
+/// - `joint 2`: left tapered floating wing blades.
+/// - `joint 3`: right tapered floating wing blades.
+pub fn build_relic_mesh() -> RawIndexedMesh {
+    let mb: EdsMeshBuf = eds_mesh_buf_new(512u64, 512u64)
+
+    // Joint 0: beveled 4-sided octahedral crystal core (24 crisp flat-shaded tris).
+    eds_push_faceted_orb(
+        mut mb,
+        0.50f32,
+        0.08f32,
+        0.32f32,
+        0.165f32,
+        0.50f32,
+        0.235f32,
+        0.68f32,
+        0.165f32,
+        0.92f32,
+        4u32,
+        BONE_ROOT.to_u8(),
+    )
+
+    // Joint 1: 4-segment floating rune ring (each spanning 54 deg with 36 deg gaps).
+    let span_rad: f32 = 54.0f32 * math.DEG_TO_RAD
+    let half_span: f32 = span_rad * 0.5f32
+    let k: u32 = 0u32
+    while k < EDS_RING_SEGMENTS {
+        let mid_ang: f32 = k.to_f32() * math.HALF_PI
+        eds_push_arc_segment(
+            mut mb,
+            0.50f32,
+            0.42f32,
+            0.56f32,
+            0.055f32,
+            mid_ang - half_span,
+            mid_ang + half_span,
+            EDS_RING_SUBSEGS,
+            BONE_RING.to_u8(),
+        )
+        // Small outer diamond glyph stud so spin speed is unmistakable at a glance.
+        let ca: f32 = std.f32.cos(mid_ang)
+        let sa: f32 = std.f32.sin(mid_ang)
+        let tan: math.V3 = math.v3(-sa, 0.0f32, ca)
+        let stud_base: math.V3 = math.v3(ca * 0.56f32, 0.50f32, sa * 0.56f32)
+        let stud_mid: math.V3 = math.v3(ca * 0.595f32, 0.50f32, sa * 0.595f32)
+        let stud_tip: math.V3 = math.v3(ca * 0.65f32, 0.50f32, sa * 0.65f32)
+        eds_push_diamond_blade(
+            mut mb,
+            stud_base,
+            stud_mid,
+            stud_tip,
+            math.v3(0.0f32, 0.048f32, 0.0f32),
+            math.v3_scale(tan, 0.042f32),
+            BONE_RING.to_u8(),
+        )
+        k += 1u32
+    }
+
+    // Joints 2 and 3: symmetrical tapered floating wing blades.
+    eds_push_relic_wing(mut mb, -1.0f32, BONE_WING_L.to_u8())
+    eds_push_relic_wing(mut mb, 1.0f32, BONE_WING_R.to_u8())
+
+    eds_mesh_buf_finish(move mb)
+}
+
+/// Builds the 2-bone skinned `cinder_wisp` companion mesh with outward unit octahedral
+/// normals, orthogonal tangents, centered UVs, and joint weights summing to `255`:
+/// - `joint 0`: glowing faceted teardrop orb body and open outer floating flame crown.
+/// - `joint 1`: twin orbiting tilted ember crystal shards.
+///
+/// Because `gpu.MeshRenderer` renders the forward mesh pass with `GL_BLEND` disabled
+/// and `GL_CULL_FACE` enabled, the outer crown is an open filigree ring of floating
+/// flame spires and thin halo arcs so the glowing core remains visible.
+pub fn build_wisp_mesh() -> RawIndexedMesh {
+    let mb: EdsMeshBuf = eds_mesh_buf_new(512u64, 512u64)
+
+    // Joint 0: plump 8-sided faceted flame-orb companion body centered at `(0.0, 0.25, 0.0)`.
+    eds_push_faceted_orb(
+        mut mb,
+        0.25f32,
+        0.04f32,
+        0.14f32,
+        0.165f32,
+        0.26f32,
+        0.215f32,
+        0.38f32,
+        0.150f32,
+        0.50f32,
+        8u32,
+        BONE_ORB.to_u8(),
+    )
+
+    // Joint 0: open outer crown (4 flared floating flame prongs + 4 thin halo arcs).
+    let prong_count: u32 = 4u32
+    let i: u32 = 0u32
+    while i < prong_count {
+        let ang: f32 = i.to_f32() * math.HALF_PI + (math.HALF_PI * 0.5f32)
+        let ca: f32 = std.f32.cos(ang)
+        let sa: f32 = std.f32.sin(ang)
+        let rad: math.V3 = math.v3(ca, 0.0f32, sa)
+        let tan: math.V3 = math.v3(-sa, 0.0f32, ca)
+        let p_base: math.V3 = math.v3(ca * 0.14f32, 0.48f32, sa * 0.14f32)
+        let p_mid: math.V3 = math.v3(ca * 0.19f32, 0.56f32, sa * 0.19f32)
+        let p_tip: math.V3 = math.v3(ca * 0.24f32, 0.67f32, sa * 0.24f32)
+        eds_push_diamond_blade(
+            mut mb,
+            p_base,
+            p_mid,
+            p_tip,
+            math.v3_scale(tan, 0.036f32),
+            math.v3_scale(rad, 0.024f32),
+            BONE_ORB.to_u8(),
+        )
+        let arc_ang: f32 = i.to_f32() * math.HALF_PI
+        eds_push_arc_segment(
+            mut mb,
+            0.46f32,
+            0.23f32,
+            0.275f32,
+            0.018f32,
+            arc_ang - 0.26f32,
+            arc_ang + 0.26f32,
+            1u32,
+            BONE_ORB.to_u8(),
+        )
+        i += 1u32
+    }
+
+    // Joint 1: twin orbiting ember crystal shards on opposite sides of the body.
+    let s: u32 = 0u32
+    while s < 2u32 {
+        let sign: f32 = if s == 0u32 { 1.0f32 } else { -1.0f32 }
+        let y_off: f32 = if s == 0u32 { 0.31f32 } else { 0.23f32 }
+        let base: math.V3 = math.v3(sign * 0.38f32, y_off - 0.11f32, 0.00f32)
+        let mid: math.V3 = math.v3(sign * 0.41f32, y_off, 0.00f32)
+        let tip: math.V3 = math.v3(sign * 0.44f32, y_off + 0.13f32, 0.00f32)
+        eds_push_diamond_blade(
+            mut mb,
+            base,
+            mid,
+            tip,
+            math.v3(0.055f32, 0.00f32, 0.00f32),
+            math.v3(0.00f32, 0.00f32, 0.055f32),
+            BONE_HALO.to_u8(),
+        )
+        s += 1u32
+    }
+
+    eds_mesh_buf_finish(move mb)
+}
+
+/// Writes `mats` into `out` and fills every remaining `BonePaletteUbo` slot up to
+/// `anim.MAX_BONES` (`256`) with affine row-major `anim.mat3x4_identity()`.
+/// Strictly zero heap allocations.
+priv fn eds_pack_palette_into(mats: [anim.Mat3x4], mut out: [u8]) -> u64 {
+    let id: anim.Mat3x4 = anim.mat3x4_identity()
+    let cap: u64 = out.len() / anim.BONE_MAT_BYTES
+    let total: u64 = std.num.min<u64>(cap, anim.MAX_BONES)
+    let active: u64 = std.num.min<u64>(mats.len(), total)
+    let i: u64 = 0u64
+    while i < active {
+        anim.mat3x4_write_le(mats[i], mut out, i * anim.BONE_MAT_BYTES)
+        i += 1u64
+    }
+    while i < total {
+        anim.mat3x4_write_le(id, mut out, i * anim.BONE_MAT_BYTES)
+        i += 1u64
+    }
+    total * anim.BONE_MAT_BYTES
+}
+
+/// Packs the exact `12,288 B` `BonePaletteUbo` (`256` row-major affine `mat3x4`
+/// bones of `48 B` each, matching `VSH_INSTANCED_MESH`'s `vec4 uBones[768]`) for
+/// the 4-bone Ember Relic at `anim_time_s` with ring speed multiplier `ring_speed`.
+///
+/// Unused bone slots `4..255` are filled with identity affine matrices. Matches
+/// `relic_sample.blood`: gentle root bob (`0.0..0.18` over `2.0 s`), rune ring yaw
+/// spinning at `ring_speed * 180 deg/s`, and symmetrical wings flapping
+/// `sin(anim_time_s * 2pi) * 15 deg`.
+pub fn pack_relic_bones(anim_time_s: f32, ring_speed: f32) -> Vec<u8> {
+    let t: f32 = eds_finite_f32(anim_time_s, 0.0f32)
+    let speed: f32 = eds_finite_f32(ring_speed, RING_SPEED)
+    let skel: anim.Skeleton = relic_skeleton()
+    let pose: anim.Pose = anim.pose_bind(skel)
+
+    let bob_phase: f32 = math.rem_euclid_f32(t, 2.0f32) * math.PI
+    let bob_y: f32 = 0.09f32 * (1.0f32 - std.f32.cos(bob_phase))
+    pose.pos[BONE_ROOT] = [0.0f32, bob_y, 0.0f32]
+
+    let ring_turns: f32 = math.rem_euclid_f32(t * speed, 2.0f32)
+    let ring_rad: f32 = ring_turns * math.PI
+    pose.rot[BONE_RING] = anim.quat_from_euler_zyx(0.0f32, ring_rad, 0.0f32)
+
+    let wing_phase: f32 = math.rem_euclid_f32(t, 1.0f32) * math.TAU
+    let wing_rad: f32 = std.f32.sin(wing_phase) * 15.0f32 * math.DEG_TO_RAD
+    pose.rot[BONE_WING_L] = anim.quat_from_euler_zyx(0.0f32, 0.0f32, wing_rad)
+    pose.rot[BONE_WING_R] = anim.quat_from_euler_zyx(0.0f32, 0.0f32, -wing_rad)
+
+    let mats: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    let _: u32 = anim.solve_world_palette(skel, pose, mut mats)
+
+    let out: Vec<u8> = Vec.filled<u8>(anim.BONE_PALETTE_BYTES, 0u8)
+    let _: u64 = eds_pack_palette_into(mats, mut out.view_of_mut())
+    out
+}
+
+/// Packs the exact `12,288 B` `BonePaletteUbo` (`256` row-major affine `mat3x4`
+/// bones of `48 B` each, matching `VSH_INSTANCED_MESH`'s `vec4 uBones[768]`) for
+/// `cinder_wisp` at `anim_time_s`, matching `wisp.blood`'s bob and orbit curves.
+/// Unused bone slots `3..255` are filled with identity affine matrices.
+pub fn pack_wisp_bones(anim_time_s: f32) -> Vec<u8> {
+    let t: f32 = eds_finite_f32(anim_time_s, 0.0f32)
+    let phase: f32 = math.rem_euclid_f32(t * 3.2f32, math.TAU)
+    let orbit_angle: f32 = math.rem_euclid_f32(t * WISP_ORBIT_SPEED, math.TAU)
+    let sp: f32 = std.f32.sin(phase)
+    let cp: f32 = std.f32.cos(phase)
+
+    let skel: anim.Skeleton = build_wisp_skeleton()
+    let pose: anim.Pose = anim.pose_bind(skel)
+    pose.pos[BONE_ORB] = [0.0f32, 0.12f32 * sp, 0.0f32]
+    pose.rot[BONE_ORB] = anim.quat_from_euler_zyx(0.0f32, 0.15f32 * std.f32.sin(phase * 0.5f32), 0.0f32)
+    pose.pos[BONE_HALO] = [0.0f32, 0.04f32 * std.f32.cos(phase * 1.5f32), 0.0f32]
+    pose.rot[BONE_HALO] = anim.quat_from_euler_zyx(0.22f32 * sp, orbit_angle * 2.0f32, 0.14f32 * cp)
+    pose.rot[BONE_TAIL] = anim.quat_from_euler_zyx(-0.28f32 + 0.18f32 * sp, 0.25f32 * cp, 0.0f32)
+
+    let mats: [anim.Mat3x4; 3] = [anim.mat3x4_identity(); 3]
+    let _: u32 = anim.solve_world_palette(skel, pose, mut mats)
+
+    let out: Vec<u8> = Vec.filled<u8>(anim.BONE_PALETTE_BYTES, 0u8)
+    let _: u64 = eds_pack_palette_into(mats, mut out.view_of_mut())
+    out
+}
+
+priv fn eds_rng_unit(mut rng: u64) -> f32 {
+    (particle.splitmix64_next(mut rng) >> 40u64).to_f32() * EDS_INV_2_POW_24
+}
+
+priv fn eds_rng_signed(mut rng: u64) -> f32 {
+    eds_rng_unit(mut rng) * 2.0f32 - 1.0f32
+}
+
+priv fn eds_scale_alpha(rgba: u32, alpha_mul: f32) -> u32 {
+    let base_a: f32 = (rgba & 0xFFu32).to_f32()
+    let scaled: f32 = std.f32.floor(base_a * math.clamp01(alpha_mul) + 0.5f32)
+    let a: u32 = math.clamp_f32(scaled, 0.0f32, 255.0f32).to_u32()
+    (rgba & 0xFFFFFF00u32) | a
+}
+
+priv fn eds_make_particle(
+    wx: f64,
+    wy: f64,
+    wz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    size: f32,
+    rot: f32,
+    rgba: u32,
+) -> particle.ParticleInstance {
+    particle.ParticleInstance {
+        rel_x: (wx - cam_x).to_f32()
+        rel_y: (wy - cam_y).to_f32()
+        rel_z: (wz - cam_z).to_f32()
+        size: size
+        rot: rot
+        sprite_id: 0u16
+        pad_u16: 0u16
+        rgba_le: particle.pack_rgba_le(rgba)
+        emissive: 255u8
+        blend: particle.BLEND_ADDITIVE
+        pad0: 0u8
+        pad1: 0u8
+    }
+}
+
+/// Packs a sweeping 36-particle crescent sword-slash arc (`24` ribbon particles +
+/// `12` trailing sparks) as contiguous `32 B` camera-relative `ParticleInstance`
+/// records, fading alpha smoothly over `0.0..0.6 s` using seed `0x6D6172726F77`.
+///
+/// Returns an empty vector outside `[0.0, 0.6)`. `color_rgba` (`0xRRGGBBAA`)
+/// affects only the packed RGBA bytes (`24..27`) of each record so crimson
+/// (`0xDC1F3AFF`) vs ice-blue (`0x38BDF8FF`) share bit-for-bit identical motion.
+pub fn pack_slash_burst_particles(
+    t_s: f32,
+    color_rgba: u32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    yaw_deg: f32,
+) -> Vec<u8> {
+    if !std.f32.is_finite(t_s) || t_s < 0.0f32 || t_s >= EDS_SLASH_DURATION_S {
+        return Vec.new<u8>()
+    }
+    let ox_s: f64 = eds_finite_f64(ox)
+    let oy_s: f64 = eds_finite_f64(oy)
+    let oz_s: f64 = eds_finite_f64(oz)
+    let cx_s: f64 = eds_finite_f64(cam_x)
+    let cy_s: f64 = eds_finite_f64(cam_y)
+    let cz_s: f64 = eds_finite_f64(cam_z)
+
+    // Minecraft yaw convention: 0 = +Z south, 90 = -X west (matching `blade.blood`).
+    let yaw_rad: f32 = eds_finite_f32(yaw_deg, 0.0f32) * math.DEG_TO_RAD
+    let sy: f32 = std.f32.sin(yaw_rad)
+    let cy: f32 = std.f32.cos(yaw_rad)
+    let fwd: math.V3 = math.v3(-sy, 0.0f32, cy)
+    let right: math.V3 = math.v3(-cy, 0.0f32, -sy)
+    let up: math.V3 = math.v3(0.0f32, 1.0f32, 0.0f32)
+
+    // Diagonal swing plane tilt (`0.26 rad`).
+    let ct: f32 = std.f32.cos(0.26f32)
+    let st: f32 = std.f32.sin(0.26f32)
+    let plane_right: math.V3 = math.v3_add(math.v3_scale(right, ct), math.v3_scale(up, st))
+    let plane_up: math.V3 = math.v3_sub(math.v3_scale(up, ct), math.v3_scale(right, st))
+
+    let life_u: f32 = math.clamp01(t_s / EDS_SLASH_DURATION_S)
+    let sweep_head: f32 = math.clamp01(t_s / EDS_SLASH_SWEEP_S)
+    let drag_k: f32 = 3.2f32
+    let t_drag: f32 = (1.0f32 - std.f32.exp(-drag_k * t_s)) / drag_k
+
+    let out: Vec<u8> = Vec.filled<u8>(EDS_SLASH_COUNT.to_u64() * particle.PARTICLE_INSTANCE_BYTES, 0u8)
+    let rng: u64 = EDS_SEED
+    let i: u32 = 0u32
+    while i < EDS_SLASH_COUNT {
+        let is_arc: bool = i < EDS_SLASH_ARC_COUNT
+        let u: f32 = if is_arc {
+            i.to_f32() / (EDS_SLASH_ARC_COUNT - 1u32).to_f32()
+        } else {
+            eds_rng_unit(mut rng)
+        }
+        let j_ang: f32 = eds_rng_signed(mut rng)
+        let j_rad: f32 = eds_rng_signed(mut rng)
+        let j_up: f32 = eds_rng_signed(mut rng)
+        let j_spd: f32 = eds_rng_unit(mut rng)
+        let j_rot: f32 = eds_rng_signed(mut rng)
+
+        let base_ang: f32 = math.lerp(-EDS_SLASH_HALF_ANGLE_RAD, EDS_SLASH_HALF_ANGLE_RAD, u)
+            + j_ang * (if is_arc { 0.025f32 } else { 0.14f32 })
+        let ca: f32 = std.f32.cos(base_ang)
+        let sa: f32 = std.f32.sin(base_ang)
+        let radial: math.V3 = math.v3_add(math.v3_scale(fwd, ca), math.v3_scale(plane_right, sa))
+        let tangent: math.V3 = math.v3_add(math.v3_scale(fwd, -sa), math.v3_scale(plane_right, ca))
+
+        let radius: f32 = EDS_SLASH_RADIUS + j_rad * (if is_arc { 0.06f32 } else { 0.24f32 })
+        let up_off: f32 = j_up * (if is_arc { 0.035f32 } else { 0.16f32 })
+        let out_spd: f32 = (if is_arc { 1.4f32 } else { 2.6f32 }) * (0.8f32 + 0.4f32 * j_spd)
+        let tan_spd: f32 = (if is_arc { 2.0f32 } else { 3.1f32 }) * (0.8f32 + 0.4f32 * j_spd)
+        let drop_y: f32 = if is_arc { 0.0f32 } else { -1.25f32 * t_s * t_s }
+
+        let pos_off: math.V3 = math.v3_add(
+            math.v3_add(
+                math.v3_scale(radial, radius + out_spd * t_drag),
+                math.v3_scale(tangent, tan_spd * t_drag),
+            ),
+            math.v3_add(math.v3_scale(plane_up, up_off), math.v3(0.0f32, drop_y, 0.0f32)),
+        )
+
+        let arc_env: f32 = 1.0f32 - std.f32.abs(u * 2.0f32 - 1.0f32)
+        let size: f32 = if is_arc {
+            math.lerp(0.14f32 + 0.20f32 * arc_env, 0.025f32, life_u)
+        } else {
+            math.lerp(0.095f32, 0.015f32, life_u)
+        }
+        let rot: f32 = base_ang + j_rot * (if is_arc { 0.15f32 } else { 1.6f32 }) + t_s * 1.4f32
+
+        let fade_global: f32 = (1.0f32 - life_u) * (1.0f32 - life_u * 0.35f32)
+        let lead_env: f32 = if u <= sweep_head {
+            1.0f32
+        } else {
+            math.clamp_f32(1.0f32 - (u - sweep_head) * 1.5f32, 0.20f32, 1.0f32)
+        }
+        let alpha_mul: f32 = fade_global * lead_env * (if is_arc { 0.72f32 + 0.28f32 * arc_env } else { 0.85f32 })
+        let rgba: u32 = eds_scale_alpha(color_rgba, alpha_mul)
+
+        let inst: particle.ParticleInstance = eds_make_particle(
+            ox_s + pos_off.x.to_f64(),
+            oy_s + pos_off.y.to_f64(),
+            oz_s + pos_off.z.to_f64(),
+            cx_s,
+            cy_s,
+            cz_s,
+            size,
+            rot,
+            rgba,
+        )
+        particle.write_instance_le(mut out.view_of_mut(), i.to_u64() * particle.PARTICLE_INSTANCE_BYTES, inst)
+        i += 1u32
+    }
+    out
+}
+
+/// Packs up to `40` additive upward forge-fountain sparks (`32 B` each,
+/// camera-relative) with deterministic ballistic gravity, drag, and alpha fade
+/// using seed `0x6D6172726F77`.
+///
+/// Matches `effects_sample.blood` (`SPARK_BURST_COUNT = 40`, `0.30..0.65 s`
+/// individual spark lifetimes). `color_rgba` (`0xRRGGBBAA`) affects only the
+/// packed RGBA bytes (`24..27`) so amber vs jade share identical trajectories.
+pub fn pack_forge_spark_particles(
+    t_s: f32,
+    color_rgba: u32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> Vec<u8> {
+    if !std.f32.is_finite(t_s) || t_s < 0.0f32 || t_s >= EDS_SPARK_MAX_LIFE_S {
+        return Vec.new<u8>()
+    }
+    let ox_s: f64 = eds_finite_f64(ox)
+    let oy_s: f64 = eds_finite_f64(oy)
+    let oz_s: f64 = eds_finite_f64(oz)
+    let cx_s: f64 = eds_finite_f64(cam_x)
+    let cy_s: f64 = eds_finite_f64(cam_y)
+    let cz_s: f64 = eds_finite_f64(cam_z)
+
+    let t_drag: f32 = (1.0f32 - std.f32.exp(-EDS_SPARK_DRAG * t_s)) / EDS_SPARK_DRAG
+    let grav_drop: f32 = 0.5f32 * EDS_SPARK_GRAVITY * t_s * t_s
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(SPARK_BURST_COUNT.to_u64() * particle.PARTICLE_INSTANCE_BYTES)
+    let scratch: [u8; 32] = [0u8; 32]
+    let rng: u64 = EDS_SEED
+    let i: u32 = 0u32
+    while i < SPARK_BURST_COUNT {
+        let ang: f32 = eds_rng_unit(mut rng) * math.TAU
+        let r0: f32 = 0.12f32 + eds_rng_unit(mut rng) * 0.33f32
+        let h_spd: f32 = 1.4f32 + eds_rng_unit(mut rng) * 2.2f32
+        let vy0: f32 = 2.8f32 + eds_rng_unit(mut rng) * 2.2f32
+        let life: f32 = 0.30f32 + eds_rng_unit(mut rng) * 0.35f32
+        let rot0: f32 = eds_rng_unit(mut rng) * math.TAU
+        let rot_v: f32 = eds_rng_signed(mut rng) * 6.0f32
+        let sz0: f32 = 0.12f32 + eds_rng_unit(mut rng) * 0.08f32
+
+        if t_s < life {
+            let ca: f32 = std.f32.cos(ang)
+            let sa: f32 = std.f32.sin(ang)
+            let dx: f32 = ca * (r0 + h_spd * t_drag)
+            let dy: f32 = vy0 * t_drag - grav_drop
+            let dz: f32 = sa * (r0 + h_spd * t_drag)
+            let u: f32 = math.clamp01(t_s / life)
+            let size: f32 = math.lerp(sz0, 0.02f32, u)
+            let rot: f32 = rot0 + rot_v * t_s
+            let alpha_mul: f32 = (1.0f32 - u) * (1.0f32 - u * 0.4f32)
+            let rgba: u32 = eds_scale_alpha(color_rgba, alpha_mul)
+            let inst: particle.ParticleInstance = eds_make_particle(
+                ox_s + dx.to_f64(),
+                oy_s + dy.to_f64(),
+                oz_s + dz.to_f64(),
+                cx_s,
+                cy_s,
+                cz_s,
+                size,
+                rot,
+                rgba,
+            )
+            particle.write_instance_le(mut scratch, 0u64, inst)
+            let b: u64 = 0u64
+            while b < particle.PARTICLE_INSTANCE_BYTES {
+                out.push(scratch[b])
+                b += 1u64
+            }
+        }
+        i += 1u32
+    }
+    out
+}
+
+priv fn eds_burn_count_for_amp(amp: u8) -> u32 {
+    let clamped: u32 = std.num.min<u32>(amp.to_u32(), EDS_BURN_MAX_AMP)
+    EDS_BURN_BASE_COUNT + clamped * EDS_BURN_PER_AMP
+}
+
+/// Packs continuous looping rising Ashen Burn ember particles (`32 B` each,
+/// camera-relative, additive) scaled by zero-based amplifier `amp`:
+/// `16` particles at `amp = 0` (level I), `28` at `amp = 1`, `40` at `amp = 2`
+/// (level III), clamped above `amp = 10`.
+pub fn pack_burn_ember_particles(
+    t_s: f32,
+    amp: u8,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> Vec<u8> {
+    let t: f32 = eds_finite_f32(t_s, 0.0f32)
+    let ox_s: f64 = eds_finite_f64(ox)
+    let oy_s: f64 = eds_finite_f64(oy)
+    let oz_s: f64 = eds_finite_f64(oz)
+    let cx_s: f64 = eds_finite_f64(cam_x)
+    let cy_s: f64 = eds_finite_f64(cam_y)
+    let cz_s: f64 = eds_finite_f64(cam_z)
+
+    let count: u32 = eds_burn_count_for_amp(amp)
+    let amp_t: f32 = math.clamp01(amp.to_f32() * 0.5f32)
+    let col_start: u32 = particle.lerp_rgba(0xF97316FFu32, 0xFDE047FFu32, amp_t)
+    let col_end: u32 = particle.lerp_rgba(0xDC1F3A00u32, 0xFF4D1A00u32, amp_t)
+
+    let out: Vec<u8> = Vec.filled<u8>(count.to_u64() * particle.PARTICLE_INSTANCE_BYTES, 0u8)
+    let rng: u64 = EDS_SEED
+    let i: u32 = 0u32
+    while i < count {
+        let phase: f32 = eds_rng_unit(mut rng)
+        let life: f32 = 0.90f32 + eds_rng_unit(mut rng) * 0.60f32
+        let base_ang: f32 = eds_rng_unit(mut rng) * math.TAU
+        let swirl_v: f32 = eds_rng_signed(mut rng) * (2.2f32 + amp_t * 1.4f32)
+        let rad0: f32 = 0.18f32 + eds_rng_unit(mut rng) * (0.28f32 + amp_t * 0.14f32)
+        let rise_h: f32 = 1.15f32 + eds_rng_unit(mut rng) * (0.65f32 + amp_t * 0.45f32)
+        let sz0: f32 = 0.10f32 + eds_rng_unit(mut rng) * (0.06f32 + amp_t * 0.05f32)
+        let rot0: f32 = eds_rng_unit(mut rng) * math.TAU
+
+        let age: f32 = math.rem_euclid_f32(t + phase * life, life)
+        let u: f32 = math.clamp01(age / life)
+        let ang: f32 = base_ang + swirl_v * age
+        let rad: f32 = rad0 * (1.0f32 + 0.25f32 * std.f32.sin(u * math.TAU))
+
+        let dx: f32 = std.f32.cos(ang) * rad
+        let dy: f32 = rise_h * u
+        let dz: f32 = std.f32.sin(ang) * rad
+
+        let fade_in: f32 = math.smoothstep(0.0f32, 0.12f32, u)
+        let fade_out: f32 = 1.0f32 - math.smoothstep(0.65f32, 1.0f32, u)
+        let base_col: u32 = particle.lerp_rgba(col_start, col_end, u)
+        let rgba: u32 = eds_scale_alpha(base_col | 0xFFu32, fade_in * fade_out)
+        let size: f32 = math.lerp(sz0, 0.02f32, u)
+        let rot: f32 = rot0 + swirl_v * age
+
+        let inst: particle.ParticleInstance = eds_make_particle(
+            ox_s + dx.to_f64(),
+            oy_s + dy.to_f64(),
+            oz_s + dz.to_f64(),
+            cx_s,
+            cy_s,
+            cz_s,
+            size,
+            rot,
+            rgba,
+        )
+        particle.write_instance_le(mut out.view_of_mut(), i.to_u64() * particle.PARTICLE_INSTANCE_BYTES, inst)
+        i += 1u32
+    }
+    out
+}
+
+/// Generates a crisp `16x16` RGBA8 (`1,024 B`, `1x1` atlas) pure-white soft-glow
+/// radial sprite texture for `gpu.ParticleRenderer` and `gpu.MeshRenderer` tinting.
+///
+/// RGB stays `(255, 255, 255)` on every texel to prevent dark bilinear fringes and
+/// keep opaque mesh albedo neutral; alpha is `255` across the central core and falls
+/// smoothly to `0` on the outer 1-pixel perimeter.
+pub fn build_demo_white_tex_rgba() -> Vec<u8> {
+    let total: u64 = EDS_TEX_DIM.to_u64() * EDS_TEX_DIM.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    let half: f32 = EDS_TEX_DIM.to_f32() * 0.5f32
+    let y: u32 = 0u32
+    while y < EDS_TEX_DIM {
+        let dy: f32 = (y.to_f32() + 0.5f32 - half) / half
+        let x: u32 = 0u32
+        while x < EDS_TEX_DIM {
+            let dx: f32 = (x.to_f32() + 0.5f32 - half) / half
+            let r: f32 = std.f32.sqrt(dx * dx + dy * dy)
+            let t: f32 = math.smoothstep(0.22f32, 0.92f32, r)
+            let falloff: f32 = 1.0f32 - t
+            let glow: f32 = falloff * (0.40f32 + 0.60f32 * falloff)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(eds_unorm8(glow))
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}

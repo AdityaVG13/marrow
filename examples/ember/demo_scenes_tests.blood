@@ -1,0 +1,365 @@
+namespace ember
+
+// Deterministic verification suite for `examples/ember/demo_scenes.blood`:
+// checks exact GPU VAO / UBO / ParticleInstance byte alignments, outward
+// winding and octahedral normal round-trip, joint weight sums, `BonePaletteUbo`
+// animation deltas, color-only slash/spark swaps, burn amplifier scaling,
+// radial sprite invariants, and `@budget(max_heap_allocs: 0)` packing helpers.
+
+priv const EDS_TEST_ICE_BLUE_RGBA: u32 = 0x38BDF8FFu32
+
+priv fn eds_test_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// Exact CPU mirror of `octDecode` in `packages/engine/gpu/shaders3d.blood`.
+priv fn eds_test_oct_decode(ex_i16: i16, ey_i16: i16) -> math.V3 {
+    let ex: f32 = math.clamp_f32(ex_i16.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let ey: f32 = math.clamp_f32(ey_i16.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let ez: f32 = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    let vx: f32 = ex
+    let vy: f32 = ey
+    if ez < 0.0f32 {
+        let sx: f32 = if ex >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if ey >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        vx = (1.0f32 - std.f32.abs(ey)) * sx
+        vy = (1.0f32 - std.f32.abs(ex)) * sy
+    }
+    math.v3_norm(math.v3(vx, vy, ez))
+}
+
+priv fn eds_test_read_vpos(verts: [u8], vidx: u32) -> math.V3 {
+    let off: u64 = vidx.to_u64() * wire.MESH_VERTEX_BYTES
+    math.v3(
+        wire.get_f32_le(verts, off + 0u64),
+        wire.get_f32_le(verts, off + 4u64),
+        wire.get_f32_le(verts, off + 8u64),
+    )
+}
+
+priv fn eds_test_read_vnorm(verts: [u8], vidx: u32) -> math.V3 {
+    let off: u64 = vidx.to_u64() * wire.MESH_VERTEX_BYTES
+    let nx: i16 = wire.get_u16_le(verts, off + 12u64).to_i16()
+    let ny: i16 = wire.get_u16_le(verts, off + 14u64).to_i16()
+    eds_test_oct_decode(nx, ny)
+}
+
+priv fn eds_test_validate_mesh(m: RawIndexedMesh, expected_joint_mask: u32) {
+    assert m.vertex_count > 0u32
+    assert m.index_count > 0u32
+    assert (m.vertices.len() % wire.MESH_VERTEX_BYTES) == 0u64
+    assert (m.indices.len() % 4u64) == 0u64
+    assert (m.index_count % 3u32) == 0u32
+    assert m.vertices.len() == m.vertex_count.to_u64() * wire.MESH_VERTEX_BYTES
+    assert m.indices.len() == m.index_count.to_u64() * 4u64
+
+    let vb: [u8] = m.vertices.view_of()
+    let seen_mask: u32 = 0u32
+    let vi: u32 = 0u32
+    while vi < m.vertex_count {
+        let off: u64 = vi.to_u64() * wire.MESH_VERTEX_BYTES
+        let p: math.V3 = eds_test_read_vpos(vb, vi)
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+
+        let n: math.V3 = eds_test_read_vnorm(vb, vi)
+        assert eds_test_approx(math.v3_len(n), 1.0f32, 0.002f32)
+
+        let tx: i16 = wire.get_u16_le(vb, off + 16u64).to_i16()
+        let ty: i16 = wire.get_u16_le(vb, off + 18u64).to_i16()
+        let tan: math.V3 = eds_test_oct_decode(tx, ty)
+        assert std.f32.abs(math.v3_dot(n, tan)) < 0.01f32
+
+        let j0: u8 = vb[off + 24u64]
+        assert j0.to_u64() < anim.MAX_BONES
+        seen_mask = seen_mask | (1u32 << j0.to_u32())
+
+        let wsum: u32 = vb[off + 28u64].to_u32()
+            + vb[off + 29u64].to_u32()
+            + vb[off + 30u64].to_u32()
+            + vb[off + 31u64].to_u32()
+        assert wsum == 255u32
+        vi += 1u32
+    }
+    assert seen_mask == expected_joint_mask
+
+    let ib: [u8] = m.indices.view_of()
+    let ii: u32 = 0u32
+    while ii < m.index_count {
+        let i0: u32 = wire.get_u32_le(ib, ii.to_u64() * 4u64)
+        let i1: u32 = wire.get_u32_le(ib, (ii + 1u32).to_u64() * 4u64)
+        let i2: u32 = wire.get_u32_le(ib, (ii + 2u32).to_u64() * 4u64)
+        assert i0 < m.vertex_count && i1 < m.vertex_count && i2 < m.vertex_count
+
+        let p0: math.V3 = eds_test_read_vpos(vb, i0)
+        let p1: math.V3 = eds_test_read_vpos(vb, i1)
+        let p2: math.V3 = eds_test_read_vpos(vb, i2)
+        let cross_n: math.V3 = math.v3_cross(math.v3_sub(p1, p0), math.v3_sub(p2, p0))
+        assert math.v3_len(cross_n) > 1.0e-7f32
+        let geo_n: math.V3 = math.v3_norm(cross_n)
+        assert math.v3_dot(eds_test_read_vnorm(vb, i0), geo_n) > 0.999f32
+        assert math.v3_dot(eds_test_read_vnorm(vb, i1), geo_n) > 0.999f32
+        assert math.v3_dot(eds_test_read_vnorm(vb, i2), geo_n) > 0.999f32
+        ii += 3u32
+    }
+}
+
+priv fn eds_test_validate_bones(bones: [u8], first_identity_slot: u64) {
+    assert bones.len() == 12288u64
+    let fcount: u64 = bones.len() / 4u64
+    let fi: u64 = 0u64
+    while fi < fcount {
+        let v: f32 = wire.get_f32_le(bones, fi * 4u64)
+        assert std.f32.is_finite(v)
+        fi += 1u64
+    }
+    let slot: u64 = first_identity_slot
+    while slot < anim.MAX_BONES {
+        let off: u64 = slot * anim.BONE_MAT_BYTES
+        assert eds_test_approx(wire.get_f32_le(bones, off + 0u64), 1.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 4u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 8u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 12u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 16u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 20u64), 1.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 24u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 28u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 32u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 36u64), 0.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 40u64), 1.0f32, 1.0e-6f32)
+        assert eds_test_approx(wire.get_f32_le(bones, off + 44u64), 0.0f32, 1.0e-6f32)
+        slot += 1u64
+    }
+}
+
+priv fn eds_test_assert_differs_only_in_rgba(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    assert (a.len() % particle.PARTICLE_INSTANCE_BYTES) == 0u64
+    let n: u64 = a.len() / particle.PARTICLE_INSTANCE_BYTES
+    let i: u64 = 0u64
+    let rgba_diffs: u64 = 0u64
+    while i < n {
+        let base: u64 = i * particle.PARTICLE_INSTANCE_BYTES
+        let k: u64 = 0u64
+        while k < particle.PARTICLE_INSTANCE_BYTES {
+            let is_rgba: bool = k >= particle.INST_OFF_RGBA && k < (particle.INST_OFF_RGBA + 4u64)
+            if is_rgba {
+                if a[base + k] != b[base + k] {
+                    rgba_diffs += 1u64
+                }
+            } else {
+                assert a[base + k] == b[base + k]
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    assert rgba_diffs > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eds_test_budget_pack_helpers(
+    mut vbuf: [u8; 32],
+    mats: [anim.Mat3x4; 4],
+    mut pbuf: [u8; 12288],
+) -> u64 {
+    eds_write_mesh_vertex_le(
+        mut vbuf,
+        0u64,
+        math.v3(0.25f32, 0.50f32, -0.75f32),
+        math.v3(-0.57735f32, -0.57735f32, -0.57735f32),
+        0.50f32,
+        0.50f32,
+        2u8,
+    )
+    eds_pack_palette_into(mats, mut pbuf)
+}
+
+test "eds_relic_and_wisp_meshes_match_vao_layout" {
+    let relic: RawIndexedMesh = build_relic_mesh()
+    assert relic.vertex_count > 0u32 && relic.index_count >= 400u32
+    // Expects all 4 bones `0..3` present in the relic mesh (`0b1111 = 15`).
+    eds_test_validate_mesh(relic, 0x0Fu32)
+
+    let wisp: RawIndexedMesh = build_wisp_mesh()
+    assert wisp.vertex_count > 0u32 && wisp.index_count >= 400u32
+    // Expects bones `0..1` present in the wisp mesh (`0b0011 = 3`).
+    eds_test_validate_mesh(wisp, 0x03u32)
+}
+
+test "eds_oct_encode_round_trips_cardinal_and_negative_z" {
+    let samples: [math.V3; 6] = [
+        math.v3(1.0f32, 0.0f32, 0.0f32),
+        math.v3(-1.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, 1.0f32),
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3_norm(math.v3(-0.4f32, -0.7f32, -0.6f32)),
+    ]
+    let checked: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let enc: (i16, i16) = eds_oct_encode(samples[i])
+        let dec: math.V3 = eds_test_oct_decode(enc.0, enc.1)
+        assert math.v3_dot(dec, samples[i]) > 0.9999f32
+        checked += 1u64
+        i += 1u64
+    }
+    assert checked == 6u64
+}
+
+test "eds_relic_bones_12288_bytes_and_ring_speed_delta" {
+    let b1: Vec<u8> = pack_relic_bones(0.5f32, 1.0f32)
+    let b2: Vec<u8> = pack_relic_bones(0.5f32, 2.0f32)
+    eds_test_validate_bones(b1.view_of(), 4u64)
+    eds_test_validate_bones(b2.view_of(), 4u64)
+
+    // At t = 0.5 s: ring_speed 1.0 -> 90 deg yaw (m00 = 0, m02 = 1);
+    // ring_speed 2.0 -> 180 deg yaw (m00 = -1, m02 = 0).
+    let ring_off: u64 = BONE_RING * anim.BONE_MAT_BYTES
+    let m00_1: f32 = wire.get_f32_le(b1.view_of(), ring_off + 0u64)
+    let m02_1: f32 = wire.get_f32_le(b1.view_of(), ring_off + 8u64)
+    let m00_2: f32 = wire.get_f32_le(b2.view_of(), ring_off + 0u64)
+    let m02_2: f32 = wire.get_f32_le(b2.view_of(), ring_off + 8u64)
+    assert eds_test_approx(m00_1, 0.0f32, 0.002f32)
+    assert eds_test_approx(m02_1, 1.0f32, 0.002f32)
+    assert eds_test_approx(m00_2, -1.0f32, 0.002f32)
+    assert eds_test_approx(m02_2, 0.0f32, 0.002f32)
+    assert std.f32.abs(m00_1 - m00_2) > 0.5f32
+
+    // Root bob peaks at 0.18 at t = 1.0 s and returns to 0.0 at t = 0.0 s.
+    let b0: Vec<u8> = pack_relic_bones(0.0f32, 1.0f32)
+    let b_peak: Vec<u8> = pack_relic_bones(1.0f32, 1.0f32)
+    assert eds_test_approx(wire.get_f32_le(b0.view_of(), 28u64), 0.0f32, 0.001f32)
+    assert eds_test_approx(wire.get_f32_le(b_peak.view_of(), 28u64), 0.18f32, 0.001f32)
+
+    // Wing flap at t = 0.25 s rolls symmetrically in opposite directions.
+    let bw: Vec<u8> = pack_relic_bones(0.25f32, 1.0f32)
+    let wl_m10: f32 = wire.get_f32_le(bw.view_of(), BONE_WING_L * anim.BONE_MAT_BYTES + 16u64)
+    let wr_m10: f32 = wire.get_f32_le(bw.view_of(), BONE_WING_R * anim.BONE_MAT_BYTES + 16u64)
+    assert wl_m10 > 0.2f32 && eds_test_approx(wl_m10, -wr_m10, 0.002f32)
+
+    // Wisp palette is 12,288 B, finite, identity in slots 3..255, and animates over time.
+    let w0: Vec<u8> = pack_wisp_bones(0.0f32)
+    let w1: Vec<u8> = pack_wisp_bones(0.5f32)
+    eds_test_validate_bones(w0.view_of(), 3u64)
+    eds_test_validate_bones(w1.view_of(), 3u64)
+    let halo_off: u64 = BONE_HALO * anim.BONE_MAT_BYTES
+    assert wire.get_f32_le(w0.view_of(), halo_off + 0u64) != wire.get_f32_le(w1.view_of(), halo_off + 0u64)
+}
+
+test "eds_slash_burst_color_swap_and_fade" {
+    let crimson: Vec<u8> = pack_slash_burst_particles(
+        0.18f32,
+        DEFAULT_SLASH_RGBA,
+        10.0f64,
+        65.0f64,
+        -4.0f64,
+        8.0f64,
+        66.0f64,
+        -8.0f64,
+        45.0f32,
+    )
+    let ice: Vec<u8> = pack_slash_burst_particles(
+        0.18f32,
+        EDS_TEST_ICE_BLUE_RGBA,
+        10.0f64,
+        65.0f64,
+        -4.0f64,
+        8.0f64,
+        66.0f64,
+        -8.0f64,
+        45.0f32,
+    )
+    assert crimson.len() == 36u64 * 32u64
+    eds_test_assert_differs_only_in_rgba(crimson.view_of(), ice.view_of())
+
+    // Determinism across repeated calls.
+    let crimson_repeat: Vec<u8> = pack_slash_burst_particles(
+        0.18f32,
+        DEFAULT_SLASH_RGBA,
+        10.0f64,
+        65.0f64,
+        -4.0f64,
+        8.0f64,
+        66.0f64,
+        -8.0f64,
+        45.0f32,
+    )
+    assert crimson.view_of() == crimson_repeat.view_of()
+
+    // Alpha fades from early to late within `0.0..0.6 s` and empties outside.
+    let early: Vec<u8> = pack_slash_burst_particles(0.05f32, DEFAULT_SLASH_RGBA, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32)
+    let late: Vec<u8> = pack_slash_burst_particles(0.55f32, DEFAULT_SLASH_RGBA, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32)
+    assert early.len() == 36u64 * 32u64
+    assert late.len() == 36u64 * 32u64
+    assert early[particle.INST_OFF_RGBA + 3u64] > late[particle.INST_OFF_RGBA + 3u64]
+    assert pack_slash_burst_particles(-0.01f32, DEFAULT_SLASH_RGBA, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32).len() == 0u64
+    assert pack_slash_burst_particles(0.60f32, DEFAULT_SLASH_RGBA, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32).len() == 0u64
+}
+
+test "eds_forge_sparks_and_burn_embers_and_white_tex" {
+    let amber: Vec<u8> = pack_forge_spark_particles(0.10f32, SPARK_COLOR_START, 0.0f64, 64.0f64, 0.0f64, 0.0f64, 64.0f64, 3.0f64)
+    let jade: Vec<u8> = pack_forge_spark_particles(0.10f32, SPARK_COLOR_JADE_START, 0.0f64, 64.0f64, 0.0f64, 0.0f64, 64.0f64, 3.0f64)
+    assert amber.len() == 40u64 * 32u64
+    eds_test_assert_differs_only_in_rgba(amber.view_of(), jade.view_of())
+
+    // Sparks expire after max lifetime `0.65 s`.
+    let expired: Vec<u8> = pack_forge_spark_particles(0.70f32, SPARK_COLOR_START, 0.0f64, 64.0f64, 0.0f64, 0.0f64, 64.0f64, 3.0f64)
+    assert expired.len() == 0u64
+
+    // Rising burn embers: 16 at amp = 0, 40 at amp = 2.
+    let burn0: Vec<u8> = pack_burn_ember_particles(0.35f32, 0u8, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let burn2: Vec<u8> = pack_burn_ember_particles(0.35f32, 2u8, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    assert (burn0.len() % 32u64) == 0u64
+    assert (burn2.len() % 32u64) == 0u64
+    assert burn0.len() == 16u64 * 32u64
+    assert burn2.len() == 40u64 * 32u64
+    assert burn2.len() > burn0.len()
+
+    // Procedural 16x16 white radial glow sprite atlas.
+    let tex: Vec<u8> = build_demo_white_tex_rgba()
+    assert tex.len() == 16u64 * 16u64 * 4u64
+    // Corner (0, 0): white RGB, transparent alpha.
+    assert tex[0u64] == 255u8 && tex[1u64] == 255u8 && tex[2u64] == 255u8 && tex[3u64] == 0u8
+    // Center (7, 7): white RGB, fully opaque alpha.
+    let c_off: u64 = (7u64 * 16u64 + 7u64) * 4u64
+    assert tex[c_off + 0u64] == 255u8 && tex[c_off + 1u64] == 255u8 && tex[c_off + 2u64] == 255u8 && tex[c_off + 3u64] == 255u8
+    // Mesh UV corner (0.35, 0.35) -> texel (5, 5) stays well above cutout alpha (26) and below core (255).
+    let m_off: u64 = (5u64 * 16u64 + 5u64) * 4u64
+    assert tex[m_off + 3u64] >= 160u8 && tex[m_off + 3u64] < 255u8
+}
+
+test "eds_non_finite_inputs_and_large_coords_safe" {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let rb: Vec<u8> = pack_relic_bones(nan32, inf32)
+    eds_test_validate_bones(rb.view_of(), 4u64)
+    let wb: Vec<u8> = pack_wisp_bones(nan32)
+    eds_test_validate_bones(wb.view_of(), 3u64)
+
+    assert pack_slash_burst_particles(nan32, DEFAULT_SLASH_RGBA, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f32).len() == 0u64
+    assert pack_forge_spark_particles(inf32, SPARK_COLOR_START, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64).len() == 0u64
+
+    // Camera-relative subtraction in f64 keeps offsets bounded near origin at 1M world coords.
+    let far: f64 = 1_000_000.0f64
+    let embers: Vec<u8> = pack_burn_ember_particles(0.5f32, 0u8, far, 64.0f64, -far, far, 64.0f64, -far)
+    assert embers.len() == 16u64 * 32u64
+    let .Some(first) = particle.read_instance_le(embers.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(first.rel_x) < 2.0f32 && std.f32.abs(first.rel_z) < 2.0f32
+    assert first.blend == particle.BLEND_ADDITIVE
+    assert first.emissive == 255u8
+}
+
+test "eds_zero_alloc_packing_budget" {
+    let vbuf: [u8; 32] = [0u8; 32]
+    let mats: [anim.Mat3x4; 4] = [anim.mat3x4_identity(); 4]
+    let pbuf: [u8; 12288] = [0u8; 12288]
+    let written: u64 = eds_test_budget_pack_helpers(mut vbuf, mats, mut pbuf)
+    assert written == 12288u64
+    assert vbuf[24u64] == 2u8
+    assert vbuf[28u64] == 255u8
+    eds_test_validate_bones(pbuf, 0u64)
+}
