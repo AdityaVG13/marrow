@@ -927,6 +927,7 @@ priv struct PrismInstallReport {
     priv agent_jar: str,
     priv runtime_lib: str,
     priv pack_clot: str,
+    priv built_pack: bool,
     priv shaderpacks_copied: u64,
     priv jvm_args: Vec<str>,
 }
@@ -1594,7 +1595,9 @@ priv fn prism_is_managed_marrow_prop(tok: str) -> bool {
 
 priv const PRISM_DEFAULT_STACK_ARG: str = "-Xss8m"
 
-priv const INSTALL_USAGE: str = "usage: marrow install --prism <1.7.10|1.21.1|26.1.2|dir> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--shaderpacks <dir>] [--gamedir <dir>] [--patch-jvm-args] [--force] [--json] [--dry-run]"
+priv const INSTALL_USAGE: str = "usage: marrow install --prism <1.7.10|1.21.1|26.1.2|dir> [--mc <ver>] [--prism-dir <dir>] [--name <inst>] [--agent-jar <path>] [--bridge-jar <path>] [--legacy-agent] [--dll <path>] [--mvmap <path>] [--pack <path.clot>] [--clot <path>] [--build-pack <mods_dir>] [--assets-from <jars_dir>]... [--merge-clot <path>]... [--sdk <dir>] [--shaderpacks <dir>] [--gamedir <dir>] [--patch-jvm-args] [--force] [--json] [--dry-run]"
+
+priv const INSTALL_EXAMPLE: str = "example: marrow install --prism <dir> --mc <ver> --build-pack <mods_dir> [--assets-from <jars_dir>] [--merge-clot <path>] [--shaderpacks <dir>] [--sdk <dir>]"
 
 priv const INSTALL_NOTE: str = "note: attaches directly to unmodified vanilla Minecraft (standalone host, zero third-party loaders)"
 
@@ -2031,6 +2034,8 @@ priv fn format_prism_install_json(rep: PrismInstallReport) -> str {
     json_push_str(mut b, rep.runtime_lib)
     b.push_str(",\"pack_clot\":")
     json_push_str(mut b, rep.pack_clot)
+    b.push_str(",\"built_pack\":")
+    b.push_str(if rep.built_pack { "true" } else { "false" })
     b.push_str(",\"shaderpacks_copied\":")
     b.push_str(fmt_u64(rep.shaderpacks_copied))
     b.push_str(",\"jvm_args\":[")
@@ -2279,7 +2284,77 @@ priv fn prism_default_game_subdir(inst_dir: str) -> str needs { std.sys.Fs, std.
     }
 }
 
-priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv struct PrismBuildPackSpec {
+    priv mods_dir: str,
+    priv out_clot: str,
+    priv mc_ver: str,
+    priv sdk_dir: str,
+}
+
+priv fn build_prism_fuse_args(
+    spec: PrismBuildPackSpec,
+    assets_from_dirs: Vec<str>,
+    merge_clots: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("fuse")
+    out.push("--compile")
+    out.push(spec.mods_dir.clone())
+    out.push("-o")
+    out.push(spec.out_clot.clone())
+    out.push("--mc")
+    out.push(spec.mc_ver.clone())
+    if spec.sdk_dir.len() > 0u64 {
+        out.push("--sdk")
+        out.push(spec.sdk_dir.clone())
+    }
+    let ai: u64 = 0u64
+    while ai < assets_from_dirs.len() {
+        out.push("--assets-from")
+        out.push(assets_from_dirs[ai].clone())
+        ai += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < merge_clots.len() {
+        out.push("--merge-clot")
+        out.push(merge_clots[mi].clone())
+        mi += 1u64
+    }
+    out
+}
+
+priv fn run_prism_build_pack_fuse(
+    fuse_args: Vec<str>,
+    json_out: bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !json_out {
+        return cmd_fuse(fuse_args)
+    }
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let rc: u8 = provide { InstallCaptureStdio(out_cap, err_cap) } {
+        cmd_fuse(fuse_args)
+    }
+    let err_txt: str = install_capture_take(err_cap)
+    if err_txt.len() > 0u64 {
+        let raw_err: [u8] = err_txt
+        let _ = try { std.sys.Stdio.write_err_bytes(raw_err)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if rc != 0u8 {
+        let out_txt: str = install_capture_take(out_cap)
+        if out_txt.len() > 0u64 {
+            let raw_out: [u8] = out_txt
+            let _ = try { std.sys.Stdio.write_err_bytes(raw_out)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    rc
+}
+
+priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let use_prism: bool = false
     let prism_arg: str = ""
     let mc_ver: str = ""
@@ -2293,6 +2368,10 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     let mvmap_arg: str = ""
     let pack_src: str = ""
     let clot_path: str = ""
+    let build_pack_dir: str = ""
+    let assets_from_dirs: Vec<str> = Vec.new<str>()
+    let merge_clots: Vec<str> = Vec.new<str>()
+    let sdk_dir: str = ""
     let shaderpacks_dir: str = ""
     let game_dir: str = ""
     let has_game_dir: bool = false
@@ -2306,6 +2385,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
             out_line(INSTALL_USAGE)
+            out_line(INSTALL_EXAMPLE)
             out_line(INSTALL_NOTE)
             return 0u8
         } else if a == "--prism" {
@@ -2385,6 +2465,34 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             }
             i += 1u64
             clot_path = args[i].clone()
+        } else if a == "--build-pack" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --build-pack")
+                return 2u8
+            }
+            i += 1u64
+            build_pack_dir = args[i].clone()
+        } else if a == "--assets-from" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --assets-from")
+                return 2u8
+            }
+            i += 1u64
+            assets_from_dirs.push(args[i].clone())
+        } else if a == "--merge-clot" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --merge-clot")
+                return 2u8
+            }
+            i += 1u64
+            merge_clots.push(args[i].clone())
+        } else if a == "--sdk" {
+            if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
+                err_line("error: missing value for --sdk")
+                return 2u8
+            }
+            i += 1u64
+            sdk_dir = args[i].clone()
         } else if a == "--shaderpacks" {
             if i + 1u64 >= args.len() || args[i + 1u64].len() == 0u64 {
                 err_line("error: missing value for --shaderpacks")
@@ -2447,8 +2555,17 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         err_line(INSTALL_NOTE)
         return 2u8
     }
+    let has_build_pack_opts: bool = assets_from_dirs.len() > 0u64 || merge_clots.len() > 0u64 || sdk_dir.len() > 0u64
     if pack_src.len() > 0u64 && clot_path.len() > 0u64 {
         err_line("error: specify either --pack or --clot, not both")
+        return 2u8
+    }
+    if build_pack_dir.len() > 0u64 && (pack_src.len() > 0u64 || clot_path.len() > 0u64) {
+        err_line("error: specify only one of --build-pack, --pack, or --clot")
+        return 2u8
+    }
+    if has_build_pack_opts && (pack_src.len() > 0u64 || clot_path.len() > 0u64) {
+        err_line("error: --assets-from, --merge-clot, and --sdk cannot be combined with --pack or --clot")
         return 2u8
     }
     if !is_safe_cfg_value(agent_jar)
@@ -2457,6 +2574,8 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         || !is_safe_cfg_value(mvmap_arg)
         || !is_safe_cfg_value(pack_src)
         || !is_safe_cfg_value(clot_path)
+        || !is_safe_cfg_value(build_pack_dir)
+        || !is_safe_cfg_value(sdk_dir)
         || !is_safe_cfg_value(shaderpacks_dir)
         || !is_safe_cfg_value(game_dir)
     {
@@ -2489,6 +2608,36 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
     if clot_path.len() > 0u64 && !prism_is_safe_clot_list(clot_path) {
         err_line("error: unsafe --clot path '${clot_path}'")
+        return 2u8
+    }
+    if build_pack_dir.len() > 0u64 && !is_safe_cli_dir_path(build_pack_dir) {
+        err_line("error: unsafe --build-pack path '${build_pack_dir}'")
+        return 2u8
+    }
+    if sdk_dir.len() > 0u64 && !is_safe_cli_dir_path(sdk_dir) {
+        err_line("error: unsafe --sdk path '${sdk_dir}'")
+        return 2u8
+    }
+    let af_chk: u64 = 0u64
+    while af_chk < assets_from_dirs.len() {
+        let af_p: str = assets_from_dirs[af_chk].clone()
+        if !is_safe_cfg_value(af_p) || !is_safe_cli_dir_path(af_p) {
+            err_line("error: unsafe --assets-from path '${af_p}'")
+            return 2u8
+        }
+        af_chk += 1u64
+    }
+    let mc_chk: u64 = 0u64
+    while mc_chk < merge_clots.len() {
+        let mc_p: str = merge_clots[mc_chk].clone()
+        if !is_safe_cfg_value(mc_p) || !is_safe_cli_file_path(mc_p) {
+            err_line("error: unsafe --merge-clot path '${mc_p}'")
+            return 2u8
+        }
+        mc_chk += 1u64
+    }
+    if build_pack_dir.len() == 0u64 && has_build_pack_opts {
+        err_line("error: --assets-from, --merge-clot, and --sdk require --build-pack")
         return 2u8
     }
     if shaderpacks_dir.len() > 0u64 && !is_safe_cli_dir_path(shaderpacks_dir) {
@@ -2554,9 +2703,79 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         err_line("error: shaderpacks directory not found: ${shaderpacks_dir}")
         return 1u8
     }
+    if build_pack_dir.len() > 0u64 && !fs_is_dir(build_pack_dir) {
+        err_line("error: --build-pack directory not found: ${build_pack_dir}")
+        return 1u8
+    }
+    if sdk_dir.len() > 0u64 && !fs_is_dir(sdk_dir) {
+        err_line("error: --sdk directory not found: ${sdk_dir}")
+        return 1u8
+    }
+    let af_ex: u64 = 0u64
+    while af_ex < assets_from_dirs.len() {
+        let af_p: str = assets_from_dirs[af_ex].clone()
+        if !fs_is_dir(af_p) {
+            err_line("error: --assets-from directory not found: ${af_p}")
+            return 1u8
+        }
+        af_ex += 1u64
+    }
+    let mc_ex: u64 = 0u64
+    while mc_ex < merge_clots.len() {
+        let mc_p: str = merge_clots[mc_ex].clone()
+        if !fs_exists(mc_p) || fs_is_dir(mc_p) {
+            err_line("error: --merge-clot file not found: ${mc_p}")
+            return 1u8
+        }
+        mc_ex += 1u64
+    }
 
+    let built_pack: bool = false
     let verified_pack_bytes: Vec<u8> = Vec.new<u8>()
-    if pack_src.len() > 0u64 {
+    if build_pack_dir.len() > 0u64 && !dry_run {
+        let salt_key: str = "${build_pack_dir}|${mc_ver}|${inst_dir}"
+        let salt: u64 = std.hash.xxh64(salt_key, prim.CANONICAL_SEED) ^ std.sys.Clock.now()
+        let tmp_dir: str = temp_stage_dir("install-pack", salt)
+        fs_remove_tree_quiet(tmp_dir)
+        let tmp_cleanup: str = tmp_dir.clone()
+        defer fs_remove_tree_quiet(tmp_cleanup)
+        if !fs_mkdir_all(tmp_dir) {
+            err_line("error: failed to create temporary build directory ${tmp_dir}")
+            return 1u8
+        }
+        let tmp_pack: str = pjoin_os(tmp_dir, "pack.clot")
+        let fuse_args: Vec<str> = build_prism_fuse_args(
+            PrismBuildPackSpec {
+                mods_dir: build_pack_dir.clone(),
+                out_clot: tmp_pack.clone(),
+                mc_ver: mc_ver.clone(),
+                sdk_dir: sdk_dir.clone(),
+            },
+            assets_from_dirs,
+            merge_clots,
+        )
+        let fuse_rc: u8 = run_prism_build_pack_fuse(fuse_args, json_out)
+        if fuse_rc != 0u8 {
+            err_line("error: failed to build pack from ${build_pack_dir} (fuse exited ${fuse_rc})")
+            return fuse_rc
+        }
+        let raw_built: Vec<u8> = match fs_read_bytes(tmp_pack) {
+            .Some(v) => move v,
+            .None => {
+                err_line("error: fused pack file missing after build: ${tmp_pack}")
+                return 1u8
+            },
+        }
+        match pack.verify_header(raw_built.view_of()) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                err_line("error: invalid fused .clot pack ${tmp_pack}: ${format_clot_err(error)}")
+                return 1u8
+            },
+        }
+        verified_pack_bytes = move raw_built
+        built_pack = true
+    } else if pack_src.len() > 0u64 {
         if !fs_exists(pack_src) || fs_is_dir(pack_src) {
             err_line("error: pack file not found: ${pack_src}")
             return 1u8
@@ -2631,7 +2850,15 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     }
 
     let default_pack_dst: str = pjoin_os(marrow_dir, "pack.clot")
-    if pack_src.len() > 0u64 {
+    if built_pack {
+        if !fs_write_bytes(default_pack_dst, verified_pack_bytes.view_of()) {
+            err_line("error: failed to copy pack to ${default_pack_dst}")
+            return 1u8
+        }
+        clot_path = prism_to_abs_path(default_pack_dst)
+    } else if build_pack_dir.len() > 0u64 {
+        clot_path = prism_to_abs_path(default_pack_dst)
+    } else if pack_src.len() > 0u64 {
         let src_abs: str = prism_to_abs_path(pack_src)
         let dst_abs: str = prism_to_abs_path(default_pack_dst)
         if !dry_run && src_abs != dst_abs {
@@ -2670,10 +2897,9 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         return 2u8
     }
 
-    // Emit JVM flags only in instance.cfg JvmArgs for com.marrow.agent.json (1.21.1 / 26.1.2)
-    // unless --patch-jvm-args is passed, so PrismLauncher does not inject -javaagent twice.
-    // Keep +jvmArgs in 1.7.10 com.marrow.host17.json to match existing host17 expectations.
-    let emit_patch_jvm_args: bool = patch_jvm_args || launcher.is_mc_1_7_10(mc_ver)
+    // Emit JVM flags only in instance.cfg JvmArgs across all supported versions (1.7.10, 1.21.1,
+    // 26.1.2) unless --patch-jvm-args is passed, so PrismLauncher never injects -javaagent twice.
+    let emit_patch_jvm_args: bool = patch_jvm_args
     let patch_json: str = if emit_patch_jvm_args && mvmap_path.len() == 0u64 {
         gen_prism_patch_json_with_opts(mc_ver, agent_jar, dll_path, clot_path, resolved_game_dir)
     } else {
@@ -2708,6 +2934,7 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
         agent_jar: agent_jar.clone(),
         runtime_lib: dll_path.clone(),
         pack_clot: clot_path.clone(),
+        built_pack: built_pack,
         shaderpacks_copied: shaderpacks_copied,
         jvm_args: merged_cfg.jvm_args,
     }
@@ -2717,6 +2944,9 @@ priv fn cmd_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
             out_line(format_prism_install_json(report))
         } else {
             out_line("[dry-run] instance: ${inst_dir}")
+            if build_pack_dir.len() > 0u64 {
+                out_line("[dry-run] build pack: marrow fuse --compile ${build_pack_dir} -> ${default_pack_dst}")
+            }
             out_line("[dry-run] write ${patch_path}:")
             out_str(patch_json)
             out_line("[dry-run] write ${pack_path}:")
@@ -3169,7 +3399,7 @@ test "cli_install_prism_1_21_1_dll_lwjgl_341_and_abs_jar" {
     assert merge_mmc_pack_json(up121, "1.21.1") == up121
 
     // 4. End-to-end cmd_install copies marrow-agent.jar into instance libraries/ and writes absolute paths.
-    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-install-1211-unit-tmp")
         let _pre_rm: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
         defer {
@@ -3375,7 +3605,7 @@ test "cli_drive_arg_parsing_and_http_utf8_framing" {
 }
 
 test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
-    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-install-core-default-tmp")
         fs_remove_tree_quiet(base)
         defer { fs_remove_tree_quiet(base) }
@@ -3390,10 +3620,14 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
             let inst17: str = pjoin_os(pjoin_os(prism_root, "instances"), "Def17")
             let patch17: str = fs_read_text(pjoin_os(pjoin_os(inst17, "patches"), "com.marrow.host17.json")) ?? ""
             let cfg17: str = fs_read_text(pjoin_os(inst17, "instance.cfg")) ?? ""
-            assert patch17.contains("marrow-agent-core.jar")
-            assert patch17.contains("com.marrow")
+            assert is_valid_json_text(patch17)
+            assert patch17.contains("com.marrow.host17")
+            assert !patch17.contains("\"+jvmArgs\"")
+            assert !patch17.contains("-javaagent:")
             assert !patch17.contains("--enable-native-access")
             assert cfg17.contains("marrow-agent-core.jar")
+            assert std.text.count(cfg17, "-javaagent:") == 1u64
+            assert cfg17.contains("-Xss8m")
             assert !cfg17.contains("--enable-native-access")
 
             assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--name", "Def21"]) == 0u8
@@ -3422,9 +3656,13 @@ test "cli_install_prism_defaults_to_core_jar_and_legacy_flag" {
             let leg17: str = pjoin_os(pjoin_os(prism_root, "instances"), "Leg17")
             let leg_patch17: str = fs_read_text(pjoin_os(pjoin_os(leg17, "patches"), "com.marrow.host17.json")) ?? ""
             let leg_cfg17: str = fs_read_text(pjoin_os(leg17, "instance.cfg")) ?? ""
-            assert leg_patch17.contains("libraries/com.marrow/marrow-agent17.jar")
+            assert is_valid_json_text(leg_patch17)
+            assert leg_patch17.contains("com.marrow.host17")
+            assert !leg_patch17.contains("\"+jvmArgs\"")
+            assert !leg_patch17.contains("-javaagent:")
             assert !leg_patch17.contains("--enable-native-access")
             assert leg_cfg17.contains("-javaagent:libraries/com.marrow/marrow-agent17.jar")
+            assert std.text.count(leg_cfg17, "-javaagent:") == 1u64
             assert !leg_cfg17.contains("--enable-native-access")
 
             assert cmd_install(["install", "--prism", "1.21.1", "--legacy-agent", "--prism-dir", prism_root.clone(), "--name", "Leg21"]) == 0u8
@@ -3501,7 +3739,7 @@ priv fn assert_prism_layout_idempotent(
     slot: u64,
     out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
     err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let lib_name: str = prism_runtime_lib_name()
     let name: str = "Inst ${mc} ${slot}"
     let inst_dir: str = pjoin_os(pjoin_os(prism_root, "instances"), name)
@@ -3528,6 +3766,7 @@ priv fn assert_prism_layout_idempotent(
     assert js1.contains("\"agent_jar\":")
     assert js1.contains("\"runtime_lib\":")
     assert js1.contains("\"pack_clot\":\"\"")
+    assert js1.contains("\"built_pack\":false")
     assert js1.contains("\"shaderpacks_copied\":0")
     assert js1.contains("\"jvm_args\":[")
 
@@ -3577,7 +3816,7 @@ priv fn assert_prism_loader_rejected(
     luid: str,
     slot: u64,
     err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
-) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let lname: str = "Modded${slot}"
     let linst: str = pjoin_os(pjoin_os(prism_root, "instances"), lname)
     let mmc_path: str = pjoin_os(linst, "mmc-pack.json")
@@ -3597,7 +3836,7 @@ priv fn assert_prism_loader_rejected(
 }
 
 test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
-    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
         let base: str = pjoin(std.sys.temp_dir(), "marrow-install-w6-clip-tmp")
         fs_remove_tree_quiet(base)
         defer { fs_remove_tree_quiet(base) }
@@ -3885,6 +4124,221 @@ test "cli_install_prism_idempotent_layouts_pack_shaders_loaders_and_traversal" {
             assert cmd_install(["install", "--prism", pjoin(base, "no-such-dir"), "--mc", "1.21.1"]) == 2u8
             assert cmd_install(["install", "--prism", "${base}/../escape", "--mc", "1.21.1"]) == 2u8
             assert cmd_install(["install", "--prism", direct_dir, "--mc", "1.21.1", "--prism-dir", prism_root.clone()]) == 2u8
+        }
+    }
+}
+
+priv fn assert_prism_single_javaagent(
+    prism_root: str,
+    src_agent: str,
+    mc: str,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let iname: str = "SingleAgent-${mc}"
+    assert cmd_install([
+        "install", "--prism", mc.clone(),
+        "--prism-dir", prism_root.clone(),
+        "--name", iname.clone(),
+        "--agent-jar", src_agent.clone(),
+    ]) == 0u8
+    let idir: str = pjoin_os(pjoin_os(prism_root, "instances"), iname)
+    let ptxt: str = fs_read_text(pjoin_os(pjoin_os(idir, "patches"), prism_patch_filename(mc))) ?? ""
+    let ctxt: str = fs_read_text(pjoin_os(idir, "instance.cfg")) ?? ""
+    assert is_valid_json_text(ptxt)
+    assert !ptxt.contains("\"+jvmArgs\"")
+    assert std.text.count(ptxt, "-javaagent:") == 0u64
+    assert std.text.count(ctxt, "-javaagent:") == 1u64
+    assert std.text.count(ctxt, "-Xss8m") == 1u64
+}
+
+test "cli_install_prism_build_pack_and_single_javaagent" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-install-build-pack-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let prism_root: str = pjoin(base, "prism")
+        let fake_la: str = pjoin(base, "la")
+        let fake_home: str = pjoin(base, "home")
+        let mods_dir: str = pjoin(base, "mods")
+        let jars_a: str = pjoin(base, "jars-a")
+        let jars_b: str = pjoin(base, "jars-b")
+        let sdk_dir: str = pjoin(base, "sdk")
+        let shaders_dir: str = pjoin(base, "shaders")
+        let merge_a: str = pjoin(base, "a.clot")
+        let merge_b: str = pjoin(base, "b.clot")
+        let src_dir: str = pjoin(base, "dist")
+        let src_agent: str = pjoin(src_dir, "marrow-agent-core.jar")
+        let src_bridge: str = pjoin(src_dir, "marrow-bridge-core.jar")
+        let src_lib: str = pjoin(src_dir, prism_runtime_lib_name())
+        assert fs_mkdir_all(mods_dir)
+        assert fs_mkdir_all(jars_a)
+        assert fs_mkdir_all(jars_b)
+        assert fs_mkdir_all(sdk_dir)
+        assert fs_write_text(pjoin(shaders_dir, "sky.zip"), "ZIP-SKY")
+        assert fs_write_text(merge_a, "stub-a")
+        assert fs_write_text(merge_b, "stub-b")
+        assert fs_write_text(src_agent, "PK-core-agent")
+        assert fs_write_text(src_bridge, "PK-core-bridge")
+        assert fs_write_text(src_lib, "NATIVE-core")
+
+        let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move out_cap)
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+            std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+
+        provide {
+            ParityTestEnv(fake_la.clone(), fake_home.clone(), ""),
+            InstallCaptureStdio(out_cap, err_cap),
+        } {
+            // 1. Mutual exclusivity conflicts exit 2.
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--pack", merge_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--clot", merge_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--assets-from", jars_a.clone(), "--pack", merge_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--merge-clot", merge_a.clone(), "--clot", merge_b.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--sdk", sdk_dir.clone(), "--pack", merge_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--assets-from", jars_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--merge-clot", merge_a.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--sdk", sdk_dir.clone()]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--build-pack"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--build-pack", mods_dir.clone(), "--assets-from"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--build-pack", mods_dir.clone(), "--merge-clot"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--build-pack", mods_dir.clone(), "--sdk"]) == 2u8
+
+            // 2. Path traversal and control bytes exit 2.
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", "${base}/../escape"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--assets-from", "${base}/../escape"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--merge-clot", "${base}/../evil.clot"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--sdk", "${base}/../escape"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", "${mods_dir}\nbad"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--assets-from", "${jars_a}\rbad"]) == 2u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--merge-clot", "${merge_a}\tbad"]) == 2u8
+            let nul_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            nul_b.push_str(mods_dir)
+            nul_b.push_byte(0u8)
+            nul_b.push_str("x")
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", bytes_to_str_lossy(nul_b)]) == 2u8
+            let ctl_b: std.bytes.Bytes = std.bytes.Bytes.new()
+            ctl_b.push_str(sdk_dir)
+            ctl_b.push_byte(0x1Fu8)
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--sdk", bytes_to_str_lossy(ctl_b)]) == 2u8
+
+            // 3. Dry-run validates repeatable --assets-from, --merge-clot, --sdk, and writes nothing.
+            let dry_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "DryBuild")
+            let _ = install_capture_take(out_cap)
+            let _ = install_capture_take(err_cap)
+            assert cmd_install([
+                "install", "--prism", "1.21.1",
+                "--prism-dir", prism_root.clone(),
+                "--name", "DryBuild",
+                "--agent-jar", src_agent.clone(),
+                "--build-pack", mods_dir.clone(),
+                "--assets-from", jars_a.clone(),
+                "--assets-from", jars_b.clone(),
+                "--merge-clot", merge_a.clone(),
+                "--merge-clot", merge_b.clone(),
+                "--sdk", sdk_dir.clone(),
+                "--shaderpacks", shaders_dir.clone(),
+                "--dry-run", "--json",
+            ]) == 0u8
+            let dry_js: str = install_capture_take(out_cap)
+            assert is_valid_json_text(dry_js)
+            assert dry_js.contains("\"mc\":\"1.21.1\"")
+            assert dry_js.contains("pack.clot")
+            assert dry_js.contains("\"built_pack\":false")
+            assert dry_js.contains("\"shaderpacks_copied\":1")
+            assert !fs_exists(dry_inst)
+
+            // Missing inputs exit 1 cleanly.
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", pjoin(base, "no-mods"), "--dry-run"]) == 1u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--assets-from", pjoin(base, "no-jars"), "--dry-run"]) == 1u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--merge-clot", pjoin(base, "no.clot"), "--dry-run"]) == 1u8
+            assert cmd_install(["install", "--prism", "1.21.1", "--prism-dir", prism_root.clone(), "--build-pack", mods_dir.clone(), "--sdk", pjoin(base, "no-sdk"), "--dry-run"]) == 1u8
+
+            // 4. fuse --compile argv assembly forwards all repeatable flags and omits empty --sdk.
+            let fargs: Vec<str> = build_prism_fuse_args(
+                PrismBuildPackSpec {
+                    mods_dir: mods_dir.clone(),
+                    out_clot: pjoin(base, "out/pack.clot"),
+                    mc_ver: "1.21.1",
+                    sdk_dir: sdk_dir.clone(),
+                },
+                [jars_a.clone(), jars_b.clone()],
+                [merge_a.clone(), merge_b.clone()],
+            )
+            assert fargs.len() == 17u64
+            assert fargs[0u64] == "fuse" && fargs[1u64] == "--compile" && fargs[2u64] == mods_dir
+            assert fargs[3u64] == "-o" && fargs[4u64] == pjoin(base, "out/pack.clot")
+            assert fargs[5u64] == "--mc" && fargs[6u64] == "1.21.1"
+            assert fargs[7u64] == "--sdk" && fargs[8u64] == sdk_dir
+            assert fargs[9u64] == "--assets-from" && fargs[10u64] == jars_a
+            assert fargs[11u64] == "--assets-from" && fargs[12u64] == jars_b
+            assert fargs[13u64] == "--merge-clot" && fargs[14u64] == merge_a
+            assert fargs[15u64] == "--merge-clot" && fargs[16u64] == merge_b
+            let fargs_min: Vec<str> = build_prism_fuse_args(
+                PrismBuildPackSpec {
+                    mods_dir: mods_dir.clone(),
+                    out_clot: pjoin(base, "p.clot"),
+                    mc_ver: "26.1.2",
+                    sdk_dir: "",
+                },
+                [],
+                [],
+            )
+            assert fargs_min.len() == 7u64
+            assert fargs_min[5u64] == "--mc" && fargs_min[6u64] == "26.1.2"
+
+            // 5. JSON report emits built_pack true/false and --help documents --build-pack flags.
+            let rep_true: str = format_prism_install_json(PrismInstallReport {
+                instance: "/inst", mc: "1.21.1", game_dir: "/gd", agent_jar: "/a.jar",
+                runtime_lib: "/m.dll", pack_clot: "/pack.clot", built_pack: true,
+                shaderpacks_copied: 0u64, jvm_args: ["-Xss8m"],
+            })
+            assert is_valid_json_text(rep_true)
+            assert rep_true.contains("\"built_pack\":true")
+            let _ = install_capture_take(out_cap)
+            assert cmd_install(["install", "--help"]) == 0u8
+            let help_txt: str = install_capture_take(out_cap)
+            assert help_txt.contains("--build-pack")
+            assert help_txt.contains("--assets-from")
+            assert help_txt.contains("--merge-clot")
+            assert help_txt.contains("--sdk")
+
+            // 6. Non-dry-run --build-pack on empty dir invokes cmd_fuse, fails cleanly, and writes nothing.
+            let fail_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "FailBuild")
+            let _ = install_capture_take(out_cap)
+            let _ = install_capture_take(err_cap)
+            let fail_rc: u8 = cmd_install([
+                "install", "--prism", "1.21.1",
+                "--prism-dir", prism_root.clone(),
+                "--name", "FailBuild",
+                "--build-pack", mods_dir.clone(),
+                "--json",
+            ])
+            assert fail_rc != 0u8
+            assert install_capture_take(out_cap).len() == 0u64
+            assert install_capture_take(err_cap).contains("failed to build pack")
+            assert !fs_exists(fail_inst)
+
+            // 7. Single -javaagent: and no duplicate +jvmArgs across 1.7.10, 1.21.1, and 26.1.2.
+            assert_prism_single_javaagent(prism_root, src_agent, "1.7.10")
+            assert_prism_single_javaagent(prism_root, src_agent, "1.21.1")
+            assert_prism_single_javaagent(prism_root, src_agent, "26.1.2")
+
+            // Opt-in --patch-jvm-args still writes +jvmArgs for 1.7.10.
+            assert cmd_install([
+                "install", "--prism", "1.7.10",
+                "--prism-dir", prism_root.clone(),
+                "--name", "OptIn17",
+                "--agent-jar", src_agent.clone(),
+                "--patch-jvm-args",
+            ]) == 0u8
+            let opt_inst: str = pjoin_os(pjoin_os(prism_root, "instances"), "OptIn17")
+            let opt_patch: str = fs_read_text(pjoin_os(pjoin_os(opt_inst, "patches"), "com.marrow.host17.json")) ?? ""
+            assert is_valid_json_text(opt_patch)
+            assert opt_patch.contains("\"+jvmArgs\"")
+            assert std.text.count(opt_patch, "-javaagent:") == 1u64
         }
     }
 }
