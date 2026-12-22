@@ -675,18 +675,203 @@ priv fn str_slice_contains_bytes(items: [str], target: [u8]) -> bool {
     false
 }
 
-priv fn add_remapped_recipe(
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return
+        }
+        i += 1u64
+    }
+    xs.push(v)
+}
+
+priv fn collect_loaded_mods(mod_id: str, entries: [PlannedEntry]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    push_unique_u64(mut out, datapack.id_hash("minecraft"))
+    if mod_id.len() > 0u64 {
+        push_unique_u64(mut out, datapack.id_hash(mod_id))
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let canon: [u8] = entries[i].canon
+        let ns_start: u64 = if starts_with_bytes(canon, "data/") {
+            5u64
+        } else if starts_with_bytes(canon, "assets/") {
+            7u64
+        } else {
+            canon.len()
+        }
+        let ns_end: u64 = ns_start
+        while ns_end < canon.len() && canon[ns_end] != '/' {
+            ns_end += 1u64
+        }
+        if ns_end > ns_start {
+            let ns: [u8] = canon[ns_start..ns_end]
+            if !std.bytes.eq(ns, "c") {
+                push_unique_u64(mut out, std.hash.xxh64(ns, 0u64))
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn rewrite_recipe_folder_ci(canon: str, target_folder: str) -> str {
+    if std.bytes.eq(target_folder, "marrow_recipe/") {
+        let fast: str = datapack.remap_recipe_path_for_marrow(canon)
+        if !std.bytes.eq(fast, canon) {
+            return fast
+        }
+    }
+    let raw: [u8] = canon
+    let n: u64 = raw.len()
+    if !starts_with_bytes(raw, "data/") {
+        return canon.clone()
+    }
+    let ns_end: u64 = 5u64
+    while ns_end < n && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 5u64 || ns_end + 1u64 >= n {
+        return canon.clone()
+    }
+    let off: u64 = ns_end + 1u64
+    let tail: [u8] = raw[off..n]
+    let skip: u64 = if starts_with_ascii_ci(tail, "recipe/") {
+        7u64
+    } else if starts_with_ascii_ci(tail, "recipes/") {
+        8u64
+    } else {
+        return canon.clone()
+    }
+    if skip >= tail.len() || starts_with_bytes(tail, target_folder) {
+        return canon.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + target_folder.len())
+    out.push_bytes(raw[0u64..off])
+    out.push_str(target_folder)
+    out.push_bytes(raw[off + skip..n])
+    bytes_to_str_lossy(out)
+}
+
+priv fn json_cond_has_tag_empty(cur: std.json.Cursor, depth: u64) -> bool {
+    if depth >= MAX_JSON_MERGE_DEPTH {
+        return true
+    }
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return true,
+    }
+    if kind is .Array {
+        let it: std.json.Cursor = cur
+        loop {
+            let el_opt: Option<std.json.Cursor> = try {
+                it.next_elem()?
+            } catch {
+                std.json.Bad { .. } => return true,
+            }
+            match el_opt {
+                .None => return false,
+                .Some(el) => {
+                    if json_cond_has_tag_empty(el, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    if kind is .Object {
+        let it: std.json.Cursor = cur
+        loop {
+            let f_opt: Option<std.json.Field> = try {
+                it.next_field()?
+            } catch {
+                std.json.Bad { .. } => return true,
+            }
+            match f_opt {
+                .None => return false,
+                .Some(f) => {
+                    if f.key_eq("type") {
+                        let vk: std.json.Kind = try {
+                            f.value.kind()?
+                        } catch {
+                            std.json.Bad { .. } => return true,
+                        }
+                        if vk is .Str {
+                            let ty: str = try {
+                                f.value.as_str()?
+                            } catch {
+                                std.json.Bad { .. } => return true,
+                            }
+                            if std.bytes.eq(ty, "neoforge:tag_empty")
+                                || std.bytes.eq(ty, "forge:tag_empty")
+                            {
+                                return true
+                            }
+                        }
+                    }
+                    if json_cond_has_tag_empty(f.value, depth + 1u64) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    false
+}
+
+priv fn recipe_conditions_allow_vanilla(raw: [u8], loaded_mods: [u64]) -> bool {
+    let body: [u8] = strip_utf8_bom(raw)
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    loop {
+        let f_opt: Option<std.json.Field> = try {
+            it.next_field()?
+        } catch {
+            std.json.Bad { .. } => return false,
+        }
+        match f_opt {
+            .None => return true,
+            .Some(f) => {
+                if f.key_eq("neoforge:conditions") || f.key_eq("forge:conditions") {
+                    if json_cond_has_tag_empty(f.value, 0u64) {
+                        return false
+                    }
+                    let arr_raw: [u8] = try {
+                        f.value.raw()?
+                    } catch {
+                        std.json.Bad { .. } => return false,
+                    }
+                    if !datapack.eval_conditions_json(arr_raw, loaded_mods, []) {
+                        return false
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn add_rewritten_recipe(
     entries: [PlannedEntry],
     mut remapped: Vec<str>,
     canon: str,
+    target_folder: str,
     data: [u8],
     mut clot: pack.ClotBuilder,
-    mut warnings: Vec<str>,
+    mut report: ImportReport,
 ) {
-    let dst: str = datapack.remap_recipe_path_for_marrow(canon)
+    let dst: str = rewrite_recipe_folder_ci(canon, target_folder)
     let changed: bool = !std.bytes.eq(dst, canon)
     if changed && (plan_contains_canon(entries, dst) || str_slice_contains_bytes(remapped.view_of(), dst)) {
-        warnings.push(concat_two("skipped colliding remapped recipe: ", dst))
+        if report.included_recipes > 0u32 {
+            report.included_recipes -= 1u32
+        }
+        if report.included_total > 0u32 {
+            report.included_total -= 1u32
+        }
+        report.skipped_non_asset += 1u32
+        report.warnings.push(concat_two("skipped colliding remapped recipe: ", dst))
         return
     }
     clot.add_asset(dst, data)
@@ -722,12 +907,8 @@ priv fn compile_planned_body(
     let sprites: Vec<DecodedSprite> = Vec.new<DecodedSprite>()
     let specs: Vec<mesh.SpriteSpec> = Vec.new<mesh.SpriteSpec>()
     let standalone: Vec<StandaloneSprite> = Vec.new<StandaloneSprite>()
-    let loaded_mods_buf: [u64; 1] = [datapack.id_hash(mod_id)]
-    let loaded_mods: [u64] = if mod_id.len() > 0u64 {
-        loaded_mods_buf[0u64..1u64]
-    } else {
-        loaded_mods_buf[0u64..0u64]
-    }
+    let loaded_mods_vec: Vec<u64> = collect_loaded_mods(mod_id, plan.entries.view_of())
+    let loaded_mods: [u64] = loaded_mods_vec.view_of()
     let remapped_recipes: Vec<str> = Vec.new<str>()
 
     let i: u64 = 0u64
@@ -864,40 +1045,63 @@ priv fn compile_planned_body(
         } else if normalize_recipes_26 && ak == .Recipe && ends_with_ascii_ci(canon, ".json") {
             match datapack.classify_recipe_route(data.view_of(), loaded_mods) {
                 .VanillaOk => {
-                    match datapack.normalize_recipe_json_121_to_26(data.view_of()) {
-                        .Some(norm) => clot.add_asset(canon, norm.view_of()),
-                        .None => {
-                            report.warnings.push(concat_two("skipped recipe normalization: ", canon))
-                            add_remapped_recipe(
+                    if !recipe_conditions_allow_vanilla(data.view_of(), loaded_mods) {
+                        add_rewritten_recipe(
+                            plan.entries.view_of(),
+                            mut remapped_recipes,
+                            canon,
+                            "marrow_recipe/",
+                            data.view_of(),
+                            mut clot,
+                            mut report,
+                        )
+                    } else {
+                        match datapack.normalize_recipe_json_121_to_26(data.view_of()) {
+                            .Some(norm) => add_rewritten_recipe(
                                 plan.entries.view_of(),
                                 mut remapped_recipes,
                                 canon,
-                                data.view_of(),
+                                "recipe/",
+                                norm.view_of(),
                                 mut clot,
-                                mut report.warnings,
-                            )
-                        },
+                                mut report,
+                            ),
+                            .None => {
+                                report.warnings.push(concat_two("skipped recipe normalization: ", canon))
+                                add_rewritten_recipe(
+                                    plan.entries.view_of(),
+                                    mut remapped_recipes,
+                                    canon,
+                                    "marrow_recipe/",
+                                    data.view_of(),
+                                    mut clot,
+                                    mut report,
+                                )
+                            },
+                        }
                     }
                 },
                 .MoveToMarrowRecipe => {
-                    add_remapped_recipe(
+                    add_rewritten_recipe(
                         plan.entries.view_of(),
                         mut remapped_recipes,
                         canon,
+                        "marrow_recipe/",
                         data.view_of(),
                         mut clot,
-                        mut report.warnings,
+                        mut report,
                     )
                 },
                 .Malformed => {
                     report.warnings.push(concat_two("remapped malformed recipe: ", canon))
-                    add_remapped_recipe(
+                    add_rewritten_recipe(
                         plan.entries.view_of(),
                         mut remapped_recipes,
                         canon,
+                        "marrow_recipe/",
                         data.view_of(),
                         mut clot,
-                        mut report.warnings,
+                        mut report,
                     )
                 },
             }

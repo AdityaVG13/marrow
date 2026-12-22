@@ -27,10 +27,11 @@ pub struct ImportPolicy {
     pub allowed_data_ns: Vec<str>,
     /// Denied path prefixes, subpaths, filenames, or `*` globs (ASCII case-insensitive).
     ///
-    /// Rules are evaluated in order (last match wins). Prefixing an entry with `!`
-    /// creates a scoped allow override (for example `data/minecraft/` followed by
-    /// `!data/minecraft/tags/`); overrides never bypass global safety denies,
-    /// `denied_exts`, or namespace allowlists.
+    /// Rules are evaluated in order. Prefixing an entry with `!` creates a scoped
+    /// allow override for earlier matching rules it falls within (for example
+    /// `data/minecraft/` followed by `!data/minecraft/tags/`); overrides never
+    /// bypass unrelated earlier denies, global safety denies, `denied_exts`, or
+    /// namespace allowlists.
     pub denied_prefixes: Vec<str>,
     /// Denied file extensions (with or without a leading `.`, ASCII case-insensitive).
     pub denied_exts: Vec<str>,
@@ -478,43 +479,143 @@ priv fn matches_denied_ext(base: [u8], exts: [str]) -> bool {
     false
 }
 
-priv fn matches_single_rule(raw: [u8], canon: [u8], base: [u8], pat: [u8]) -> bool {
-    let anchored: bool = starts_with_ascii_ci(pat, "assets/") || starts_with_ascii_ci(pat, "data/")
+priv fn is_anchored_rule(pat: [u8]) -> bool {
+    starts_with_ascii_ci(pat, "assets/") || starts_with_ascii_ci(pat, "data/")
+}
+
+priv fn has_glob_segment_ci(path: [u8], pat: [u8]) -> bool {
+    let n: u64 = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || path[i] == '/' {
+            if i > start && glob_match_ascii_ci(path[start..i], pat) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_glob_subpath_ci(path: [u8], pat: [u8]) -> bool {
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i == 0u64 || path[i - 1u64] == '/' {
+            if glob_match_ascii_ci(path[i..n], pat) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_unanchored_rule(raw: [u8], pat: [u8]) -> bool {
     if contains_byte(pat, '*') {
         if contains_byte(pat, '/') {
-            if anchored {
-                glob_match_ascii_ci(canon, pat)
-            } else {
-                glob_match_ascii_ci(raw, pat)
-            }
+            has_glob_subpath_ci(raw, pat)
         } else {
-            glob_match_ascii_ci(base, pat)
+            has_glob_segment_ci(raw, pat)
         }
-    } else if anchored {
-        has_prefix_boundary_ci(canon, pat)
     } else {
         has_subpath_boundary_ci(raw, pat)
     }
 }
 
-priv fn matches_denied_prefixes(raw: [u8], canon: [u8], base: [u8], rules: [str]) -> bool {
-    let denied: bool = false
+priv fn matches_single_rule(raw: [u8], canon: [u8], pat: [u8]) -> bool {
+    if is_anchored_rule(pat) {
+        if contains_byte(pat, '*') {
+            glob_match_ascii_ci(canon, pat)
+        } else {
+            has_prefix_boundary_ci(canon, pat)
+        }
+    } else {
+        matches_unanchored_rule(raw, pat)
+    }
+}
+
+priv fn negation_overrides_rule(pos: [u8], neg: [u8], pos_in_prefix: bool) -> bool {
+    let pos_anch: bool = is_anchored_rule(pos)
+    let neg_anch: bool = is_anchored_rule(neg)
+    if pos_anch {
+        if neg_anch {
+            if contains_byte(pos, '*') {
+                glob_match_ascii_ci(neg, pos)
+            } else {
+                has_prefix_boundary_ci(neg, pos)
+            }
+        } else {
+            true
+        }
+    } else if pos_in_prefix && neg_anch {
+        false
+    } else {
+        matches_unanchored_rule(neg, pos)
+    }
+}
+
+priv fn matches_denied_prefixes(raw: [u8], canon: [u8], root_off: u64, rules: [str]) -> bool {
+    let rn: u64 = rules.len()
     let i: u64 = 0u64
-    while i < rules.len() {
+    while i < rn {
         let entry: [u8] = rules[i]
-        let en: u64 = entry.len()
-        if en > 0u64 {
-            if entry[0u64] == '!' {
-                if en > 1u64 && matches_single_rule(raw, canon, base, entry[1u64..en]) {
-                    denied = false
+        if entry.len() > 0u64 && entry[0u64] != '!' && matches_single_rule(raw, canon, entry) {
+            let pos_in_prefix: bool = !is_anchored_rule(entry)
+                && root_off > 0u64
+                && matches_unanchored_rule(raw[0u64..root_off], entry)
+            let overridden: bool = false
+            let j: u64 = i + 1u64
+            while j < rn {
+                let neg_entry: [u8] = rules[j]
+                let nn: u64 = neg_entry.len()
+                if nn > 1u64 && neg_entry[0u64] == '!' {
+                    let neg: [u8] = neg_entry[1u64..nn]
+                    if matches_single_rule(raw, canon, neg)
+                        && negation_overrides_rule(entry, neg, pos_in_prefix)
+                    {
+                        overridden = true
+                        break
+                    }
                 }
-            } else if matches_single_rule(raw, canon, base, entry) {
-                denied = true
+                j += 1u64
+            }
+            if !overridden {
+                return true
             }
         }
         i += 1u64
     }
-    denied
+    false
+}
+
+/// Returns `true` when a top-level archive wrapper directory segment matches the
+/// leading segment of any unanchored positive rule in `rules` (so wrapper-prefix
+/// stripping preserves it for policy evaluation).
+priv fn is_denied_wrapper_segment(seg: [u8], rules: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let entry: [u8] = rules[i]
+        if entry.len() > 0u64 && entry[0u64] != '!' && !is_anchored_rule(entry) {
+            let first: [u8] = match first_slash_pos(entry) {
+                .Some(pos) => entry[0u64..pos],
+                .None => entry,
+            }
+            if first.len() > 0u64 {
+                if contains_byte(first, '*') {
+                    if glob_match_ascii_ci(seg, first) {
+                        return true
+                    }
+                } else if bytes_eq_ascii_ci(seg, first) {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn slice_contains_ns(allowed: [str], ns: [u8]) -> bool {
@@ -566,12 +667,16 @@ pub fn classify_path_with_policy(p: ImportPolicy, norm_path: str) -> PathVerdict
     }
 
     let parts_opt: Option<(u64, bool, u64, u64)> = find_resource_parts(raw)
+    let deny_root_off: u64 = match parts_opt {
+        .None => 0u64,
+        .Some(v) => v.0,
+    }
     let canon: [u8] = match parts_opt {
         .None => raw[0u64..n],
         .Some(v) => raw[v.0..n],
     }
 
-    if matches_denied_prefixes(raw, canon, base, p.denied_prefixes.view_of()) {
+    if matches_denied_prefixes(raw, canon, deny_root_off, p.denied_prefixes.view_of()) {
         return .Excluded
     }
 
