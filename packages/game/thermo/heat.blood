@@ -29,6 +29,9 @@ pub struct HeatGrid {
     pub edge_conductance: Vec<i64>
     priv rem_mj: Vec<i64>
     priv degree: Vec<u32>
+    priv out_req_lo: Vec<u64>
+    priv out_req_hi: Vec<u64>
+    priv out_cap: Vec<i64>
 }
 
 /// Creates an empty `HeatGrid`.
@@ -50,6 +53,9 @@ pub fn HeatGrid.with_capacity(cap_nodes: u64, cap_edges: u64) -> HeatGrid {
         edge_conductance: Vec.with_capacity<i64>(cap_edges)
         rem_mj: Vec.with_capacity<i64>(cap_nodes)
         degree: Vec.with_capacity<u32>(cap_nodes)
+        out_req_lo: Vec.with_capacity<u64>(cap_nodes)
+        out_req_hi: Vec.with_capacity<u64>(cap_nodes)
+        out_cap: Vec.with_capacity<i64>(cap_nodes)
     }
 }
 
@@ -81,6 +87,9 @@ pub fn HeatGrid.add_node(
     g.delta_j.push(0i64)
     g.rem_mj.push(0i64)
     g.degree.push(0u32)
+    g.out_req_lo.push(0u64)
+    g.out_req_hi.push(0u64)
+    g.out_cap.push(0i64)
     idx
 }
 
@@ -197,10 +206,108 @@ priv fn node_avail_j_i64(cur_t: i64, cap: u64, rem_mj: u64, src_delta: i64) -> i
     }
 }
 
-priv fn clamp_transfer_i64(mag: i64, src_delta: i64, dst_delta: i64, src_avail_j: i64) -> i64 {
+@derive(Copy, Eq)
+priv struct EdgeRequest {
+    /// Source node index receiving the heat debit.
+    pub src: u64
+    /// Destination node index receiving the heat credit.
+    pub dst: u64
+    /// Unscaled outgoing heat transfer request in whole Joules (`>= 0`).
+    pub mag: i64
+}
+
+priv fn compute_edge_request(g: HeatGrid, n: u64, e: u64) -> EdgeRequest {
+    let cond: i64 = g.edge_conductance[e]
+    if cond <= 0i64 {
+        return EdgeRequest { src: 0u64, dst: 0u64, mag: 0i64 }
+    }
+    let ia: u64 = g.edge_a[e].to_u64()
+    let ib: u64 = g.edge_b[e].to_u64()
+    if ia >= n || ib >= n || ia == ib {
+        return EdgeRequest { src: 0u64, dst: 0u64, mag: 0i64 }
+    }
+    let ta: i64 = clamp_temp_mk(g.temp_mk[ia])
+    let tb: i64 = clamp_temp_mk(g.temp_mk[ib])
+    let dt: i64 = ta - tb
+    if dt == 0i64 {
+        return EdgeRequest { src: 0u64, dst: 0u64, mag: 0i64 }
+    }
+    let abs_dt: u64 = abs_i64_u64(dt)
+    let inv_a: i64 = max_i64(1i64, g.inv_conduction[ia])
+    let inv_b: i64 = max_i64(1i64, g.inv_conduction[ib])
+    let r_pair: i64 = sat_add_i64(inv_a, inv_b)
+    let denom: i64 = sat_mul_i64(r_pair, 1_000i64)
+    let raw: u64 = mul_div_u64(abs_dt, cond.to_u64(), denom.to_u64())
+    if raw == 0u64 {
+        return EdgeRequest { src: 0u64, dst: 0u64, mag: 0i64 }
+    }
+    let ins_a: i64 = max_i64(0i64, g.insulation[ia])
+    let ins_b: i64 = max_i64(0i64, g.insulation[ib])
+    let da: u64 = g.degree[ia].to_u64() + (if ins_a < INSULATION_PERFECT { 1u64 } else { 0u64 })
+    let db: u64 = g.degree[ib].to_u64() + (if ins_b < INSULATION_PERFECT { 1u64 } else { 0u64 })
+    let d_max: u64 = if da > db { da } else { db }
+    if d_max == 0u64 {
+        d_max = 1u64
+    }
+    let cap_a: u64 = max_i64(1i64, g.capacity_j_per_k[ia]).to_u64()
+    let cap_b: u64 = max_i64(1i64, g.capacity_j_per_k[ib]).to_u64()
+    let rem_a: u64 = node_rem_u64(g.temp_mk[ia], ta, g.rem_mj[ia], cap_a)
+    let rem_b: u64 = node_rem_u64(g.temp_mk[ib], tb, g.rem_mj[ib], cap_b)
+    let eq_j: u64 = if dt > 0i64 {
+        eq_flow_u64(abs_dt, cap_a, rem_a, cap_b, rem_b, d_max)
+    } else {
+        eq_flow_u64(abs_dt, cap_b, rem_b, cap_a, rem_a, d_max)
+    }
+    let mag: i64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64)).to_i64()
+    if mag <= 0i64 {
+        EdgeRequest { src: 0u64, dst: 0u64, mag: 0i64 }
+    } else if dt > 0i64 {
+        EdgeRequest { src: ia, dst: ib, mag: mag }
+    } else {
+        EdgeRequest { src: ib, dst: ia, mag: mag }
+    }
+}
+
+priv fn scale_outgoing_j_i64(mag: i64, cap: i64, total: prim.U128) -> i64 {
+    if mag <= 0i64 || cap <= 0i64 || prim.U128.is_zero(total) {
+        return 0i64
+    }
+    let cap_u: u64 = cap.to_u64()
+    if total.hi == 0u64 && total.lo <= cap_u {
+        return mag
+    }
+    let mag_u: u64 = mag.to_u64()
+    let bound: u64 = min_u64(mag_u, cap_u)
+    if total.hi == 0u64 {
+        return min_u64(mul_div_u64(mag_u, cap_u, total.lo), bound).to_i64()
+    }
+    let num: prim.U128 = mul_u64_wide(mag_u, cap_u)
+    if !ge_u128(num, total) {
+        return 0i64
+    }
+    // `mag_u` and `cap_u` are at most `I64_MAX_U64`, so `num < 2^126`.
+    // With `total.hi > 0` and `num >= total`, `rem < total < 2^126` and `q < 2^62`.
+    let rem: prim.U128 = prim.U128.from_u64(num.hi)
+    let q: u64 = 0u64
+    let bit: u64 = 64u64
+    while bit > 0u64 {
+        bit -= 1u64
+        let carry: u64 = rem.lo >> 63u64
+        let in_bit: u64 = (num.lo >> bit) & 1u64
+        rem = prim.U128.new((rem.hi << 1u64) | carry, (rem.lo << 1u64) | in_bit)
+        q = q << 1u64
+        if ge_u128(rem, total) {
+            rem = sub_u128(rem, total)
+            q = q | 1u64
+        }
+    }
+    min_u64(q, bound).to_i64()
+}
+
+priv fn clamp_transfer_i64(mag: i64, src_delta: i64, dst_delta: i64) -> i64 {
     let max_sub: i64 = if src_delta >= 0i64 { I64_MAX } else { src_delta - I64_MIN }
     let max_add: i64 = if dst_delta <= 0i64 { I64_MAX } else { I64_MAX - dst_delta }
-    min_i64(min_i64(mag, src_avail_j), min_i64(max_sub, max_add))
+    min_i64(mag, min_i64(max_sub, max_add))
 }
 
 priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
@@ -255,64 +362,54 @@ pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
     let m: u64 = min_u64(g.edge_a.len(), min_u64(g.edge_b.len(), g.edge_conductance.len()))
     let tick: u32 = 0u32
     while tick < ticks {
-        let e: u64 = 0u64
-        while e < m {
-            let cond: i64 = g.edge_conductance[e]
-            if cond > 0i64 {
-                let ia: u64 = g.edge_a[e].to_u64()
-                let ib: u64 = g.edge_b[e].to_u64()
-                if ia < n && ib < n && ia != ib {
-                    let ta: i64 = clamp_temp_mk(g.temp_mk[ia])
-                    let tb: i64 = clamp_temp_mk(g.temp_mk[ib])
-                    let dt: i64 = ta - tb
-                    if dt != 0i64 {
-                        let abs_dt: u64 = abs_i64_u64(dt)
-                        let inv_a: i64 = max_i64(1i64, g.inv_conduction[ia])
-                        let inv_b: i64 = max_i64(1i64, g.inv_conduction[ib])
-                        let r_pair: i64 = sat_add_i64(inv_a, inv_b)
-                        let denom: i64 = sat_mul_i64(r_pair, 1_000i64)
-                        let raw: u64 = mul_div_u64(abs_dt, cond.to_u64(), denom.to_u64())
-                        if raw > 0u64 {
-                            let ins_a: i64 = max_i64(0i64, g.insulation[ia])
-                            let ins_b: i64 = max_i64(0i64, g.insulation[ib])
-                            let da: u64 = g.degree[ia].to_u64() + (if ins_a < INSULATION_PERFECT { 1u64 } else { 0u64 })
-                            let db: u64 = g.degree[ib].to_u64() + (if ins_b < INSULATION_PERFECT { 1u64 } else { 0u64 })
-                            let d_max: u64 = if da > db { da } else { db }
-                            if d_max == 0u64 {
-                                d_max = 1u64
-                            }
-                            let cap_a: u64 = max_i64(1i64, g.capacity_j_per_k[ia]).to_u64()
-                            let cap_b: u64 = max_i64(1i64, g.capacity_j_per_k[ib]).to_u64()
-                            let rem_a: u64 = node_rem_u64(g.temp_mk[ia], ta, g.rem_mj[ia], cap_a)
-                            let rem_b: u64 = node_rem_u64(g.temp_mk[ib], tb, g.rem_mj[ib], cap_b)
-                            let eq_j: u64 = if dt > 0i64 {
-                                eq_flow_u64(abs_dt, cap_a, rem_a, cap_b, rem_b, d_max)
-                            } else {
-                                eq_flow_u64(abs_dt, cap_b, rem_b, cap_a, rem_a, d_max)
-                            }
-                            let mag_u: u64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64))
-                            let mag: i64 = mag_u.to_i64()
-                            if mag > 0i64 {
-                                if dt > 0i64 {
-                                    let avail: i64 = node_avail_j_i64(ta, cap_a, rem_a, g.delta_j[ia])
-                                    let moved: i64 = clamp_transfer_i64(mag, g.delta_j[ia], g.delta_j[ib], avail)
-                                    g.delta_j[ia] = g.delta_j[ia] - moved
-                                    g.delta_j[ib] = g.delta_j[ib] + moved
-                                } else {
-                                    let avail: i64 = node_avail_j_i64(tb, cap_b, rem_b, g.delta_j[ib])
-                                    let moved: i64 = clamp_transfer_i64(mag, g.delta_j[ib], g.delta_j[ia], avail)
-                                    g.delta_j[ib] = g.delta_j[ib] - moved
-                                    g.delta_j[ia] = g.delta_j[ia] + moved
-                                }
-                            }
-                        }
+        if m > 0u64 {
+            let e0: u64 = 0u64
+            while e0 < m {
+                let req: EdgeRequest = compute_edge_request(g, n, e0)
+                if req.mag > 0i64 {
+                    let cur: prim.U128 = prim.U128.new(g.out_req_hi[req.src], g.out_req_lo[req.src])
+                    let next: prim.U128 = add_u128_u64(cur, req.mag.to_u64())
+                    g.out_req_lo[req.src] = next.lo
+                    g.out_req_hi[req.src] = next.hi
+                }
+                e0 += 1u64
+            }
+            let ni: u64 = 0u64
+            while ni < n {
+                if g.out_req_hi[ni] != 0u64 || g.out_req_lo[ni] != 0u64 {
+                    let raw_t: i64 = g.temp_mk[ni]
+                    let cur_t: i64 = clamp_temp_mk(raw_t)
+                    let cap_i: u64 = max_i64(1i64, g.capacity_j_per_k[ni]).to_u64()
+                    let rem_i: u64 = node_rem_u64(raw_t, cur_t, g.rem_mj[ni], cap_i)
+                    let dj0: i64 = g.delta_j[ni]
+                    let avail: i64 = node_avail_j_i64(cur_t, cap_i, rem_i, dj0)
+                    let max_sub: i64 = if dj0 >= 0i64 { I64_MAX } else { dj0 - I64_MIN }
+                    g.out_cap[ni] = min_i64(avail, max_sub)
+                }
+                ni += 1u64
+            }
+            let e1: u64 = 0u64
+            while e1 < m {
+                let req: EdgeRequest = compute_edge_request(g, n, e1)
+                if req.mag > 0i64 {
+                    let total: prim.U128 = prim.U128.new(g.out_req_hi[req.src], g.out_req_lo[req.src])
+                    let scaled: i64 = scale_outgoing_j_i64(req.mag, g.out_cap[req.src], total)
+                    if scaled > 0i64 {
+                        let moved: i64 = clamp_transfer_i64(scaled, g.delta_j[req.src], g.delta_j[req.dst])
+                        g.delta_j[req.src] = g.delta_j[req.src] - moved
+                        g.delta_j[req.dst] = g.delta_j[req.dst] + moved
                     }
                 }
+                e1 += 1u64
             }
-            e += 1u64
         }
         let i: u64 = 0u64
         while i < n {
+            if m > 0u64 {
+                g.out_req_lo[i] = 0u64
+                g.out_req_hi[i] = 0u64
+                g.out_cap[i] = 0i64
+            }
             let ins: i64 = max_i64(0i64, g.insulation[i])
             if ins < INSULATION_PERFECT {
                 let ti: i64 = clamp_temp_mk(g.temp_mk[i])
