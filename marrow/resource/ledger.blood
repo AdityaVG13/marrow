@@ -1,0 +1,416 @@
+namespace resource
+
+// High-capacity open-addressed `StorageLedger` (`u64 -> i64`) designed for 100k+ unique
+// resource stacks (for example Refined Storage / AE2 style bulk networks).
+//
+// Features:
+// - Incremental `delta_keys` log deduplicated across live updates via a compact bitset.
+// - Atomic `reserve` / `reserve_all` / `unreserve` / `commit_reserved` for autocrafting
+//   without double-spending (`0 <= reserved[i] <= amounts[i]`; `extract` cannot touch reserved).
+// - Automatic `rehash` whenever `(count + tombstones) > 70%` of bucket capacity.
+// - Zero heap allocations in steady state (when pre-sized with `with_capacity`).
+
+priv const LEDGER_EMPTY: u64 = 0u64
+// Valid `ResourceKey` kinds are `0..7` (bit 63 is always 0), so `0xFFFF_FFFF_FFFF_FFFF` cannot collide.
+priv const LEDGER_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Open-addressed bulk resource ledger mapping `ResourceKey.bits` to stored and reserved `i64` counts.
+pub struct StorageLedger {
+    /// Bucket keys (`0` = empty, `0xFFFF_FFFF_FFFF_FFFF` = tombstone, else valid `ResourceKey.bits`).
+    pub keys: Vec<u64>
+    /// Total physically stored quantity per bucket (`>= 0`).
+    pub amounts: Vec<i64>
+    /// Quantity reserved for in-flight operations per bucket (`0 <= reserved <= amounts`).
+    pub reserved: Vec<i64>
+    /// Incremental log of key bits modified since the last `drain_deltas` or `clear_deltas`.
+    pub delta_keys: Vec<u64>
+    /// Monotonic wrapping revision counter incremented on every mutation.
+    pub revision: u64
+    priv delta_marks: Vec<u64>
+    priv count: u64
+    priv tombstones: u64
+    priv total: i64
+    priv total_reserved: i64
+}
+
+priv fn ledger_bucket_words(cap: u64) -> u64 {
+    (cap + 63u64) >> 6u64
+}
+
+/// Allocates a `StorageLedger` pre-sized to hold at least `expected_keys` unique keys without rehashing.
+pub fn StorageLedger.with_capacity(expected_keys: u64) -> StorageLedger {
+    let needed: u64 = if expected_keys == 0u64 {
+        16u64
+    } else {
+        (expected_keys * 10u64 + 6u64) / 7u64 + 1u64
+    }
+    let cap: u64 = next_pow2_min16(needed)
+    StorageLedger {
+        keys: Vec.filled<u64>(cap, LEDGER_EMPTY),
+        amounts: Vec.filled<i64>(cap, 0i64),
+        reserved: Vec.filled<i64>(cap, 0i64),
+        delta_keys: Vec.with_capacity<u64>(cap),
+        revision: 0u64,
+        delta_marks: Vec.filled<u64>(ledger_bucket_words(cap), 0u64),
+        count: 0u64,
+        tombstones: 0u64,
+        total: 0i64,
+        total_reserved: 0i64,
+    }
+}
+
+/// Allocates an empty `StorageLedger` with default initial capacity (`16` buckets).
+pub fn StorageLedger.new() -> StorageLedger {
+    StorageLedger.with_capacity(0u64)
+}
+
+/// Returns the number of unique non-empty keys currently stored.
+pub fn StorageLedger.unique_count(l: StorageLedger) -> u64 {
+    l.count
+}
+
+/// Returns the exact sum of stored amounts across all keys (including reserved amounts).
+pub fn StorageLedger.total_amount(l: StorageLedger) -> i64 {
+    l.total
+}
+
+/// Returns the exact sum of reserved amounts across all keys.
+pub fn StorageLedger.reserved_total(l: StorageLedger) -> i64 {
+    l.total_reserved
+}
+
+/// Returns the current bucket array capacity (always a power of two `>= 16`).
+pub fn StorageLedger.capacity(l: StorageLedger) -> u64 {
+    l.keys.len()
+}
+
+/// Returns the number of queued entries in `delta_keys`.
+pub fn StorageLedger.delta_count(l: StorageLedger) -> u64 {
+    l.delta_keys.len()
+}
+
+priv fn ledger_mark_delta(mut l: StorageLedger, slot: u64, key_bits: u64) {
+    let w: u64 = slot >> 6u64
+    let bit: u64 = 1u64 << (slot & 63u64)
+    if (l.delta_marks[w] & bit) == 0u64 {
+        l.delta_marks[w] = l.delta_marks[w] | bit
+        l.delta_keys.push(key_bits)
+    }
+}
+
+priv fn ledger_clear_delta_bit(mut l: StorageLedger, slot: u64) {
+    let w: u64 = slot >> 6u64
+    let bit: u64 = 1u64 << (slot & 63u64)
+    l.delta_marks[w] = l.delta_marks[w] & (0xFFFF_FFFF_FFFF_FFFFu64 ^ bit)
+}
+
+priv fn ledger_find_slot(l: StorageLedger, key_bits: u64) -> Option<u64> {
+    if key_bits == LEDGER_EMPTY || (key_bits >> 60u64) >= KIND_COUNT.to_u64() {
+        return .None
+    }
+    let cap: u64 = l.keys.len()
+    let mask: u64 = cap - 1u64
+    let slot: u64 = mix_u64(key_bits) & mask
+    let step: u64 = 0u64
+    while step < cap {
+        let cur: u64 = l.keys[slot]
+        if cur == key_bits {
+            return .Some(slot)
+        }
+        if cur == LEDGER_EMPTY {
+            return .None
+        }
+        slot = (slot + 1u64) & mask
+        step += 1u64
+    }
+    .None
+}
+
+/// Rebuilds the hash table with at least `min_cap` buckets (rounded up to a power of two `>= 16`),
+/// purging tombstones and preserving all live entries, reservations, and pending `delta_keys`.
+pub fn StorageLedger.rehash(mut l: StorageLedger, min_cap: u64) {
+    let min_for_live: u64 = (l.count * 10u64 + 6u64) / 7u64 + 1u64
+    let req: u64 = if min_cap > min_for_live { min_cap } else { min_for_live }
+    let cap: u64 = next_pow2_min16(req)
+    let mask: u64 = cap - 1u64
+
+    let nk: Vec<u64> = Vec.filled<u64>(cap, LEDGER_EMPTY)
+    let na: Vec<i64> = Vec.filled<i64>(cap, 0i64)
+    let nr: Vec<i64> = Vec.filled<i64>(cap, 0i64)
+    let nm: Vec<u64> = Vec.filled<u64>(ledger_bucket_words(cap), 0u64)
+
+    let old_cap: u64 = l.keys.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let k: u64 = l.keys[i]
+        if k != LEDGER_EMPTY && k != LEDGER_TOMB {
+            let slot: u64 = mix_u64(k) & mask
+            while nk[slot] != LEDGER_EMPTY {
+                slot = (slot + 1u64) & mask
+            }
+            nk[slot] = k
+            na[slot] = l.amounts[i]
+            nr[slot] = l.reserved[i]
+            let was_marked: bool = (l.delta_marks[i >> 6u64] & (1u64 << (i & 63u64))) != 0u64
+            if was_marked {
+                nm[slot >> 6u64] = nm[slot >> 6u64] | (1u64 << (slot & 63u64))
+            }
+        }
+        i += 1u64
+    }
+
+    l.keys = nk
+    l.amounts = na
+    l.reserved = nr
+    l.delta_marks = nm
+    l.tombstones = 0u64
+}
+
+/// Inserts up to `amount` units of `key`, returning the accepted quantity (clamped to avoid `i64` overflow).
+///
+/// Automatically rehashes when load `(count + tombstones) / capacity` would exceed `70%`.
+pub fn StorageLedger.insert(mut l: StorageLedger, key: ResourceKey, amount: i64) -> i64 {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let total_headroom: i64 = I64_MAX - l.total
+    if total_headroom <= 0i64 {
+        return 0i64
+    }
+    let kb: u64 = key.bits
+    let cap: u64 = l.keys.len()
+    let mask: u64 = cap - 1u64
+    let slot: u64 = mix_u64(kb) & mask
+    let first_tomb: u64 = cap
+    let step: u64 = 0u64
+    while step < cap {
+        let cur: u64 = l.keys[slot]
+        if cur == kb {
+            let key_headroom: i64 = I64_MAX - l.amounts[slot]
+            let max_add: i64 = if key_headroom < total_headroom { key_headroom } else { total_headroom }
+            let take: i64 = if amount < max_add { amount } else { max_add }
+            if take > 0i64 {
+                l.amounts[slot] += take
+                l.total += take
+                ledger_mark_delta(mut l, slot, kb)
+                l.revision = wrap_inc_u64(l.revision)
+            }
+            return take
+        }
+        if cur == LEDGER_EMPTY {
+            break
+        }
+        if cur == LEDGER_TOMB && first_tomb == cap {
+            first_tomb = slot
+        }
+        slot = (slot + 1u64) & mask
+        step += 1u64
+    }
+
+    let take: i64 = if amount < total_headroom { amount } else { total_headroom }
+    if take <= 0i64 {
+        return 0i64
+    }
+
+    // Rehash before occupying a fresh slot if `(count + tombstones + 1) > 70%` of capacity.
+    let occupying_new: u64 = if first_tomb == cap { 1u64 } else { 0u64 }
+    let dst: u64 = if first_tomb < cap { first_tomb } else { slot }
+    if (l.count + l.tombstones + occupying_new) * 10u64 > cap * 7u64 {
+        let target: u64 = if (l.count + 1u64) * 10u64 > cap * 3u64 { cap * 2u64 } else { cap }
+        StorageLedger.rehash(mut l, target)
+        let ncap: u64 = l.keys.len()
+        let nmask: u64 = ncap - 1u64
+        dst = mix_u64(kb) & nmask
+        while l.keys[dst] != LEDGER_EMPTY {
+            dst = (dst + 1u64) & nmask
+        }
+    } else if first_tomb < cap {
+        l.tombstones -= 1u64
+    }
+
+    l.keys[dst] = kb
+    l.amounts[dst] = take
+    l.reserved[dst] = 0i64
+    l.count += 1u64
+    l.total += take
+    ledger_clear_delta_bit(mut l, dst)
+    ledger_mark_delta(mut l, dst, kb)
+    l.revision = wrap_inc_u64(l.revision)
+    take
+}
+
+/// Extracts up to `amount` unreserved units of `key`, returning the extracted quantity.
+///
+/// Reserved units cannot be extracted; use `commit_reserved` or `unreserve` first.
+pub fn StorageLedger.extract(mut l: StorageLedger, key: ResourceKey, amount: i64) -> i64 {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let slot: u64 = match ledger_find_slot(l, key.bits) {
+        .Some(s) => s,
+        .None => return 0i64,
+    }
+    let avail: i64 = l.amounts[slot] - l.reserved[slot]
+    if avail <= 0i64 {
+        return 0i64
+    }
+    let take: i64 = if amount < avail { amount } else { avail }
+    l.amounts[slot] -= take
+    l.total -= take
+    ledger_mark_delta(mut l, slot, key.bits)
+    if l.amounts[slot] == 0i64 {
+        ledger_clear_delta_bit(mut l, slot)
+        l.keys[slot] = LEDGER_TOMB
+        l.reserved[slot] = 0i64
+        l.count -= 1u64
+        l.tombstones += 1u64
+    }
+    l.revision = wrap_inc_u64(l.revision)
+    take
+}
+
+/// Returns the total physically stored quantity of `key` (including reserved units), or `0` if absent.
+pub fn StorageLedger.get(l: StorageLedger, key: ResourceKey) -> i64 {
+    match ledger_find_slot(l, key.bits) {
+        .Some(slot) => l.amounts[slot],
+        .None => 0i64,
+    }
+}
+
+/// Returns the currently reserved quantity of `key`, or `0` if absent.
+pub fn StorageLedger.reserved_of(l: StorageLedger, key: ResourceKey) -> i64 {
+    match ledger_find_slot(l, key.bits) {
+        .Some(slot) => l.reserved[slot],
+        .None => 0i64,
+    }
+}
+
+/// Returns the unreserved (extractable and reservable) quantity of `key`, or `0` if absent.
+pub fn StorageLedger.available(l: StorageLedger, key: ResourceKey) -> i64 {
+    match ledger_find_slot(l, key.bits) {
+        .Some(slot) => l.amounts[slot] - l.reserved[slot],
+        .None => 0i64,
+    }
+}
+
+/// Atomically reserves exactly `amount` units of `key` for an in-flight operation.
+///
+/// Returns `true` on success, or `false` without mutating if fewer than `amount` unreserved units exist.
+pub fn StorageLedger.reserve(mut l: StorageLedger, key: ResourceKey, amount: i64) -> bool {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return false
+    }
+    let slot: u64 = match ledger_find_slot(l, key.bits) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let avail: i64 = l.amounts[slot] - l.reserved[slot]
+    if avail < amount {
+        return false
+    }
+    l.reserved[slot] += amount
+    l.total_reserved += amount
+    ledger_mark_delta(mut l, slot, key.bits)
+    l.revision = wrap_inc_u64(l.revision)
+    true
+}
+
+/// Atomically reserves every stack in `items`, rolling back completely if any entry cannot be satisfied.
+pub fn StorageLedger.reserve_all(mut l: StorageLedger, items: [ResourceStack]) -> bool {
+    let n: u64 = items.len()
+    let i: u64 = 0u64
+    while i < n {
+        let st: ResourceStack = items[i]
+        if !StorageLedger.reserve(mut l, st.key, st.amount) {
+            let j: u64 = 0u64
+            while j < i {
+                let prev: ResourceStack = items[j]
+                let _: bool = StorageLedger.unreserve(mut l, prev.key, prev.amount)
+                j += 1u64
+            }
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Releases exactly `amount` previously reserved units of `key` back to available stock.
+///
+/// Returns `false` without mutating if fewer than `amount` units are currently reserved.
+pub fn StorageLedger.unreserve(mut l: StorageLedger, key: ResourceKey, amount: i64) -> bool {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return false
+    }
+    let slot: u64 = match ledger_find_slot(l, key.bits) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if l.reserved[slot] < amount {
+        return false
+    }
+    l.reserved[slot] -= amount
+    l.total_reserved -= amount
+    ledger_mark_delta(mut l, slot, key.bits)
+    l.revision = wrap_inc_u64(l.revision)
+    true
+}
+
+/// Consumes exactly `amount` previously reserved units of `key`, removing them from storage.
+///
+/// Returns `false` without mutating if fewer than `amount` units are currently reserved.
+pub fn StorageLedger.commit_reserved(mut l: StorageLedger, key: ResourceKey, amount: i64) -> bool {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return false
+    }
+    let slot: u64 = match ledger_find_slot(l, key.bits) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if l.reserved[slot] < amount || l.amounts[slot] < amount {
+        return false
+    }
+    l.reserved[slot] -= amount
+    l.amounts[slot] -= amount
+    l.total_reserved -= amount
+    l.total -= amount
+    ledger_mark_delta(mut l, slot, key.bits)
+    if l.amounts[slot] == 0i64 {
+        ledger_clear_delta_bit(mut l, slot)
+        l.keys[slot] = LEDGER_TOMB
+        l.count -= 1u64
+        l.tombstones += 1u64
+    }
+    l.revision = wrap_inc_u64(l.revision)
+    true
+}
+
+/// Clears all pending delta marks and empties `delta_keys` while preserving its heap capacity.
+pub fn StorageLedger.clear_deltas(mut l: StorageLedger) {
+    let i: u64 = 0u64
+    let n: u64 = l.delta_marks.len()
+    while i < n {
+        l.delta_marks[i] = 0u64
+        i += 1u64
+    }
+    l.delta_keys.clear()
+}
+
+/// Appends all pending `delta_keys` into `out`, clears the delta log, and returns the count appended.
+pub fn StorageLedger.drain_deltas_into(mut l: StorageLedger, mut out: Vec<u64>) -> u64 {
+    let n: u64 = l.delta_keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(l.delta_keys[i])
+        i += 1u64
+    }
+    StorageLedger.clear_deltas(mut l)
+    n
+}
+
+/// Returns all pending `delta_keys` as a fresh `Vec<u64>` and resets the incremental delta log.
+pub fn StorageLedger.drain_deltas(mut l: StorageLedger) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(l.delta_keys.len())
+    let _: u64 = StorageLedger.drain_deltas_into(mut l, mut out)
+    out
+}

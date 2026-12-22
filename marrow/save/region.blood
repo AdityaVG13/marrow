@@ -1,0 +1,421 @@
+namespace save
+
+// `MSRG` chunk-keyed sparse indexed region archive layout (8-byte aligned header + SoA index):
+//   Header (32 bytes):
+//     0x00..0x04  magic        [u8; 4]  "MSRG"
+//     0x04..0x06  version      u16 LE   1
+//     0x06..0x08  flags        u16 LE   0
+//     0x08..0x0C  count        u32 LE   number of entries N
+//     0x0C..0x10  index_crc32  u32 LE   IEEE CRC-32 over the N * 24 byte SoA index
+//     0x10..0x18  total_bytes  u64 LE   exact total archive byte length
+//     0x18..0x1C  reserved     u32 LE   0
+//     0x1C..0x20  header_crc32 u32 LE   IEEE CRC-32 over header bytes 0x00..0x1C
+//   SoA Index (starts at 0x20, N * 24 bytes total):
+//     keys     [u64 LE; N]  at 32           (strictly ascending chunk keys)
+//     offsets  [u64 LE; N]  at 32 + 8 * N   (byte offset inside payload arena)
+//     lengths  [u32 LE; N]  at 32 + 16 * N  (payload length in bytes)
+//     crc32s   [u32 LE; N]  at 32 + 20 * N  (IEEE CRC-32 of each payload)
+//   Payload Arena (starts at 32 + 24 * N):
+//     Concatenated payload bytes in sorted-key order for deterministic binary output.
+
+/// Format version written into `MSRG` region headers.
+pub const REGION_FORMAT_VERSION: u16 = 1u16
+
+/// Fixed byte size of an `MSRG` region file header.
+pub const REGION_HEADER_BYTES: u64 = 32u64
+
+/// Combined byte stride per entry in the `MSRG` Structure-of-Arrays index (`8 + 8 + 4 + 4`).
+pub const REGION_INDEX_STRIDE: u64 = 24u64
+
+priv const REGION_HDR_CRC_OFF: u64 = 28u64
+
+@derive(Copy, Eq)
+priv struct RegionHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub count: u32,
+    pub index_crc32: u32,
+    pub total_bytes: u64,
+    pub reserved: u32,
+}
+
+@derive(Copy, Eq)
+priv struct RegionEntryRec {
+    pub key: u64,
+    pub seq: u64,
+    pub off: u64,
+    pub len: u32,
+    pub crc32: u32,
+}
+
+/// Owned, verified `MSRG` region archive providing `O(log N)` zero-copy chunk payload lookups.
+pub struct RegionStore {
+    priv data: Vec<u8>,
+}
+
+/// Deterministic builder for flat, sorted-key `MSRG` region archives.
+pub struct RegionBuilder {
+    priv entries: Vec<RegionEntryRec>,
+    priv staging: std.bytes.Bytes,
+    priv has_oversized: bool,
+}
+
+/// Creates an empty `RegionBuilder`.
+pub fn RegionBuilder.new() -> RegionBuilder {
+    RegionBuilder {
+        entries: Vec.new<RegionEntryRec>(),
+        staging: std.bytes.Bytes.new(),
+        has_oversized: false,
+    }
+}
+
+/// Creates an empty `RegionBuilder` pre-sized for `entry_cap` chunks and `data_cap` payload bytes.
+pub fn RegionBuilder.with_capacity(entry_cap: u64, data_cap: u64) -> RegionBuilder {
+    RegionBuilder {
+        entries: Vec.with_capacity<RegionEntryRec>(entry_cap),
+        staging: std.bytes.Bytes.with_capacity(data_cap),
+        has_oversized: false,
+    }
+}
+
+/// Returns the number of chunk records currently staged in the builder.
+pub fn RegionBuilder.len(b: RegionBuilder) -> u64 {
+    b.entries.len()
+}
+
+/// Stages `(key, payload)` for inclusion in the region archive.
+///
+/// Entries may be inserted in any order; `finish` emits them sorted by `key`. Duplicate keys or
+/// payloads exceeding `u32` maximum length are reported when `finish` runs.
+pub fn RegionBuilder.put(mut b: RegionBuilder, key: u64, payload: [u8]) {
+    let plen: u64 = payload.len()
+    if plen > U32_MAX_U64 || b.entries.len() >= U32_MAX_U64 {
+        b.has_oversized = true
+        return
+    }
+    let off: u64 = b.staging.len()
+    if plen > 0u64 {
+        b.staging.push_bytes(payload)
+    }
+    let crc: u32 = if plen > 0u64 { std.hash.crc32(payload) } else { 0u32 }
+    let seq: u64 = b.entries.len()
+    b.entries.push(RegionEntryRec {
+        key: key,
+        seq: seq,
+        off: off,
+        len: plen.to_u32(),
+        crc32: crc,
+    })
+}
+
+priv fn cmp_region_rec(a: RegionEntryRec, b: RegionEntryRec) -> Ordering {
+    if a.key < b.key {
+        return Ordering.Less
+    }
+    if a.key > b.key {
+        return Ordering.Greater
+    }
+    if a.seq < b.seq {
+        return Ordering.Less
+    }
+    if a.seq > b.seq {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+/// Finalizes the `RegionBuilder` into a deterministic, checksummed `MSRG` byte vector.
+///
+/// Fails with `SaveError.TooLarge` if any staged payload or the entry count exceeded `u32` max,
+/// or `SaveError.DuplicateKey` if two staged entries share the same chunk key.
+pub fn RegionBuilder.finish(move b: RegionBuilder) -> Vec<u8> fails { SaveError } {
+    if b.has_oversized {
+        fail SaveError.TooLarge
+    }
+    let n: u64 = b.entries.len()
+    if n > 1u64 {
+        let slice: [RegionEntryRec] = b.entries.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut slice, |x: RegionEntryRec, y: RegionEntryRec| -> Ordering {
+            cmp_region_rec(x, y)
+        })
+        let k: u64 = 1u64
+        while k < n {
+            if b.entries[k].key == b.entries[k - 1u64].key {
+                fail SaveError.DuplicateKey
+            }
+            k += 1u64
+        }
+    }
+
+    let index_bytes: u64 = n * REGION_INDEX_STRIDE
+    let arena_bytes: u64 = b.staging.len()
+    let total_bytes: u64 = REGION_HEADER_BYTES + index_bytes + arena_bytes
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+
+    // Header (32 bytes; index_crc32 and header_crc32 are patched after writing the SoA index).
+    out.push_bytes([0x4Du8, 0x53u8, 0x52u8, 0x47u8])
+    out.push_u16_le(REGION_FORMAT_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u64_le(total_bytes)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+
+    // SoA index: keys, sorted-order arena offsets, lengths, CRC-32s.
+    let i: u64 = 0u64
+    while i < n {
+        out.push_u64_le(b.entries[i].key)
+        i += 1u64
+    }
+    let cursor: u64 = 0u64
+    i = 0u64
+    while i < n {
+        out.push_u64_le(cursor)
+        cursor += b.entries[i].len.to_u64()
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        out.push_u32_le(b.entries[i].len)
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        out.push_u32_le(b.entries[i].crc32)
+        i += 1u64
+    }
+
+    let idx_crc: u32 = if index_bytes > 0u64 {
+        std.hash.crc32(out.view_range(REGION_HEADER_BYTES, REGION_HEADER_BYTES + index_bytes))
+    } else {
+        0u32
+    }
+    out.put_u32_le(12u64, idx_crc)
+    let hdr_crc: u32 = std.hash.crc32(out.view_range(0u64, REGION_HDR_CRC_OFF))
+    out.put_u32_le(REGION_HDR_CRC_OFF, hdr_crc)
+
+    // Payload arena emitted in sorted-key order.
+    let staged: [u8] = b.staging.view_of()
+    i = 0u64
+    while i < n {
+        let rec: RegionEntryRec = b.entries[i]
+        let len64: u64 = rec.len.to_u64()
+        if len64 > 0u64 {
+            out.push_bytes(staged[rec.off..rec.off + len64])
+        }
+        i += 1u64
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_region_header(raw: [u8]) -> RegionHeader fails { SaveError } {
+    if raw.len() < 4u64 {
+        fail SaveError.Truncated
+    }
+    if !has_magic4(raw, 0x4Du8, 0x53u8, 0x52u8, 0x47u8) {
+        fail SaveError.BadMagic
+    }
+    if raw.len() < REGION_HEADER_BYTES {
+        fail SaveError.Truncated
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, REGION_HDR_CRC_OFF)
+    let actual_crc: u32 = std.hash.crc32(raw[0u64..REGION_HDR_CRC_OFF])
+    if stored_crc != actual_crc {
+        fail SaveError.BadChecksum
+    }
+    let ver: u16 = wire.get_u16_le(raw, 4u64)
+    if ver != REGION_FORMAT_VERSION {
+        fail SaveError.UnsupportedVersion
+    }
+    let flags: u16 = wire.get_u16_le(raw, 6u64)
+    let reserved: u32 = wire.get_u32_le(raw, 24u64)
+    if flags != 0u16 || reserved != 0u32 {
+        fail SaveError.BadHeader
+    }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let total_bytes: u64 = wire.get_u64_le(raw, 16u64)
+    let index_bytes: u64 = count.to_u64() * REGION_INDEX_STRIDE
+    if total_bytes < REGION_HEADER_BYTES || total_bytes - REGION_HEADER_BYTES < index_bytes {
+        fail SaveError.BadHeader
+    }
+    if total_bytes > raw.len() {
+        fail SaveError.Truncated
+    }
+    if total_bytes < raw.len() {
+        fail SaveError.BadHeader
+    }
+    RegionHeader {
+        version: ver,
+        flags: flags,
+        count: count,
+        index_crc32: wire.get_u32_le(raw, 12u64),
+        total_bytes: total_bytes,
+        reserved: reserved,
+    }
+}
+
+priv fn lower_bound_region_key(raw: [u8], count: u64, target: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let k: u64 = wire.get_u64_le(raw, REGION_HEADER_BYTES + mid * 8u64)
+        if k < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns the number of chunk records in `raw`, or `0` if the header is invalid or truncated.
+///
+/// Zero-allocation.
+pub fn region_count(raw: [u8]) -> u32 {
+    let res: Result<RegionHeader, SaveError> = try parse_region_header(raw)
+    match res {
+        .Ok { value } => value.count,
+        .Err { error } => {
+            let _ = error
+            0u32
+        },
+    }
+}
+
+/// Looks up `key` inside `raw` in `O(log N)` time with zero heap allocations, verifying the header
+/// and the matched entry's CRC-32 checksum.
+///
+/// Returns `.None` when the header is valid and `key` is absent, or fails with `SaveError` on
+/// truncation, bad magic, corrupt header/bounds, or payload CRC-32 mismatch.
+pub fn region_get_checked(raw: [u8], key: u64) -> Option<[u8]> from { raw } fails { SaveError } {
+    let hdr: RegionHeader = parse_region_header(raw)?
+    let n: u64 = hdr.count.to_u64()
+    if n == 0u64 {
+        return .None
+    }
+    let pos: u64 = lower_bound_region_key(raw, n, key)
+    if pos >= n || wire.get_u64_le(raw, REGION_HEADER_BYTES + pos * 8u64) != key {
+        return .None
+    }
+    let off_base: u64 = REGION_HEADER_BYTES + 8u64 * n
+    let len_base: u64 = REGION_HEADER_BYTES + 16u64 * n
+    let crc_base: u64 = REGION_HEADER_BYTES + 20u64 * n
+    let arena_off: u64 = REGION_HEADER_BYTES + REGION_INDEX_STRIDE * n
+    let arena_len: u64 = hdr.total_bytes - arena_off
+
+    let off: u64 = wire.get_u64_le(raw, off_base + pos * 8u64)
+    let len: u64 = wire.get_u32_le(raw, len_base + pos * 4u64).to_u64()
+    if off > arena_len || len > arena_len - off {
+        fail SaveError.BadHeader
+    }
+    let slice: [u8] = raw[arena_off + off..arena_off + off + len]
+    let stored_crc: u32 = wire.get_u32_le(raw, crc_base + pos * 4u64)
+    let actual_crc: u32 = if len > 0u64 { std.hash.crc32(slice) } else { 0u32 }
+    if stored_crc != actual_crc {
+        fail SaveError.BadChecksum
+    }
+    .Some(slice)
+}
+
+/// Looks up `key` inside `raw` in `O(log N)` time with zero heap allocations, borrowing directly
+/// from `raw`.
+///
+/// Verifies the header and matched entry's CRC-32; returns `.None` if `key` is absent or if the
+/// archive header, entry bounds, or payload checksum are invalid. Use `region_get_checked` to
+/// distinguish missing keys from corruption.
+pub fn region_get(raw: [u8], key: u64) -> Option<[u8]> from { raw } {
+    let res: Result<Option<[u8]>, SaveError> = try region_get_checked(raw, key)
+    match res {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            .None
+        },
+    }
+}
+
+/// Verifies the header CRC-32, SoA index CRC-32, strict key ordering, entry bounds, and every
+/// entry's payload CRC-32 across the entire `MSRG` archive.
+///
+/// Zero-allocation.
+pub fn region_verify_all(raw: [u8]) fails { SaveError } {
+    let hdr: RegionHeader = parse_region_header(raw)?
+    let n: u64 = hdr.count.to_u64()
+    let index_bytes: u64 = n * REGION_INDEX_STRIDE
+    let actual_idx_crc: u32 = if index_bytes > 0u64 {
+        std.hash.crc32(raw[REGION_HEADER_BYTES..REGION_HEADER_BYTES + index_bytes])
+    } else {
+        0u32
+    }
+    if actual_idx_crc != hdr.index_crc32 {
+        fail SaveError.BadChecksum
+    }
+
+    let off_base: u64 = REGION_HEADER_BYTES + 8u64 * n
+    let len_base: u64 = REGION_HEADER_BYTES + 16u64 * n
+    let crc_base: u64 = REGION_HEADER_BYTES + 20u64 * n
+    let arena_off: u64 = REGION_HEADER_BYTES + index_bytes
+    let arena_len: u64 = hdr.total_bytes - arena_off
+
+    let prev_key: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = wire.get_u64_le(raw, REGION_HEADER_BYTES + i * 8u64)
+        if i > 0u64 {
+            if k == prev_key {
+                fail SaveError.DuplicateKey
+            }
+            if k < prev_key {
+                fail SaveError.BadHeader
+            }
+        }
+        prev_key = k
+
+        let off: u64 = wire.get_u64_le(raw, off_base + i * 8u64)
+        let len: u64 = wire.get_u32_le(raw, len_base + i * 4u64).to_u64()
+        if off > arena_len || len > arena_len - off {
+            fail SaveError.BadHeader
+        }
+        let slice: [u8] = raw[arena_off + off..arena_off + off + len]
+        let stored_crc: u32 = wire.get_u32_le(raw, crc_base + i * 4u64)
+        let actual_crc: u32 = if len > 0u64 { std.hash.crc32(slice) } else { 0u32 }
+        if stored_crc != actual_crc {
+            fail SaveError.BadChecksum
+        }
+        i += 1u64
+    }
+}
+
+/// Wraps an owned `MSRG` byte vector as a `RegionStore` after verifying its header and all checksums.
+pub fn RegionStore.from_bytes(move data: Vec<u8>) -> RegionStore fails { SaveError } {
+    region_verify_all(data.view_of())?
+    RegionStore { data: move data }
+}
+
+/// Returns the number of chunk records in the `RegionStore`.
+pub fn RegionStore.count(store: RegionStore) -> u32 {
+    region_count(store.data.view_of())
+}
+
+/// Looks up `key` in the `RegionStore` in `O(log N)` time, borrowing directly from the store buffer.
+pub fn RegionStore.get(store: RegionStore, key: u64) -> Option<[u8]> from { store } {
+    region_get(store.data.view_of(), key)
+}
+
+/// Re-verifies every header, index, and entry checksum inside the `RegionStore`.
+pub fn RegionStore.verify_all(store: RegionStore) fails { SaveError } {
+    region_verify_all(store.data.view_of())?
+}
+
+/// Borrows the raw underlying `MSRG` archive bytes without copying.
+pub fn RegionStore.as_bytes(store: RegionStore) -> [u8] from { store } {
+    store.data.view_of()
+}
+
+/// Consumes the `RegionStore` and returns its owned `MSRG` byte vector.
+pub fn RegionStore.into_vec(move store: RegionStore) -> Vec<u8> {
+    move store.data
+}

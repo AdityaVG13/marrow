@@ -1,0 +1,286 @@
+namespace resource
+
+// Tier-0 resource primitives for Marrow:
+// - `lib.blood`: `ResourceKind`, 8-byte `ResourceKey`, 16-byte `ResourceStack`,
+//   and overflow-safe `i64` arithmetic.
+// - `meta.blood`: Canonical sorted-key binary TLV metadata codec, zero-alloc
+//   `MetaReader`, bounds/depth-capped validator, and content-addressed `MetaStore`.
+// - `filter.blood`: Pure, zero-alloc `ResourceFilter` (`Whitelist` / `Blacklist`).
+// - `inventory.blood`: Flat SoA `Inventory` with dirty bitset, revision counter,
+//   `move_between`, and integrity-checked binary serialization.
+// - `ledger.blood`: Open-addressed `StorageLedger` (`u64 -> i64`) with delta log,
+//   atomic `reserve`/`unreserve`/`commit_reserved`, and automatic rehashing.
+
+/// Format and contract version for `marrow/resource`.
+pub const RESOURCE_VERSION: u32 = 1u32
+
+/// Maximum representable 28-bit registry identifier packed inside `ResourceKey`.
+pub const MAX_KEY_ID: u32 = 0x0FFF_FFFFu32
+
+/// Number of defined `ResourceKind` variants (`0..7`).
+pub const KIND_COUNT: u8 = 8u8
+
+/// Maximum `i64` value (`2^63 - 1`).
+pub const I64_MAX: i64 = 9223372036854775807i64
+
+/// Minimum `i64` value (`-2^63`).
+pub const I64_MIN: i64 = -9223372036854775807i64 - 1i64
+
+priv const KIND_SHIFT: u64 = 60u64
+priv const ID_SHIFT: u64 = 32u64
+priv const ID_MASK: u64 = 0x0FFF_FFFFu64
+priv const META_MASK: u64 = 0xFFFF_FFFFu64
+priv const BASE_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+
+/// Resource domain encoded in the top 4 bits of a `ResourceKey`.
+@derive(Copy, Eq)
+pub enum ResourceKind {
+    Item,
+    Fluid,
+    Chemical,
+    Energy,
+    Heat,
+    Redstone,
+    Mana,
+    Experience,
+}
+
+/// Converts a `ResourceKind` to its compact 3-bit discriminant (`0..7`).
+pub fn kind_to_u8(kind: ResourceKind) -> u8 {
+    match kind {
+        .Item => 0u8,
+        .Fluid => 1u8,
+        .Chemical => 2u8,
+        .Energy => 3u8,
+        .Heat => 4u8,
+        .Redstone => 5u8,
+        .Mana => 6u8,
+        .Experience => 7u8,
+    }
+}
+
+/// Converts a raw discriminant into a `ResourceKind`, returning `.None` if out of range (`>= 8`).
+pub fn kind_from_u8(raw: u8) -> Option<ResourceKind> {
+    match raw {
+        0u8 => .Some(.Item),
+        1u8 => .Some(.Fluid),
+        2u8 => .Some(.Chemical),
+        3u8 => .Some(.Energy),
+        4u8 => .Some(.Heat),
+        5u8 => .Some(.Redstone),
+        6u8 => .Some(.Mana),
+        7u8 => .Some(.Experience),
+        _ => .None,
+    }
+}
+
+/// Returns the single-bit mask (`1 << kind`) used by `ResourceFilter.kind_mask`.
+pub fn kind_mask_bit(kind: ResourceKind) -> u8 {
+    1u8 << kind_to_u8(kind)
+}
+
+/// Returns the mask covering all 8 `ResourceKind` variants (`0xFF`).
+pub fn kind_mask_all() -> u8 {
+    0xFFu8
+}
+
+/// Compact 8-byte resource identity packing `kind` (bits `60..63`), `id` (bits `32..59`),
+/// and `meta_hash` (bits `0..31`, where `0` means plain resource with no metadata).
+///
+/// `bits == 0` (`Item`, `id = 0`, `meta_hash = 0`) is reserved as the empty sentinel.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ResourceKey {
+    /// Raw packed 64-bit resource key.
+    pub bits: u64
+}
+
+/// Returns the empty sentinel `ResourceKey` (`bits == 0`).
+pub fn key_empty() -> ResourceKey {
+    ResourceKey { bits: 0u64 }
+}
+
+/// Packs `kind`, `id` (masked to 28 bits), and `meta_hash` (`0` = no metadata) into a `ResourceKey`.
+pub fn key_new(kind: ResourceKind, id: u32, meta_hash: u32) -> ResourceKey {
+    let k: u64 = kind_to_u8(kind).to_u64() << KIND_SHIFT
+    let i: u64 = (id.to_u64() & ID_MASK) << ID_SHIFT
+    let m: u64 = meta_hash.to_u64()
+    ResourceKey { bits: k | i | m }
+}
+
+/// Constructs a `ResourceKey` from raw packed `bits`.
+pub fn key_from_bits(bits: u64) -> ResourceKey {
+    ResourceKey { bits: bits }
+}
+
+/// Returns the raw 4-bit kind nibble (`0..15`) stored in bits `60..63`.
+pub fn key_kind_raw(k: ResourceKey) -> u8 {
+    (k.bits >> KIND_SHIFT).to_u8()
+}
+
+/// Decodes the `ResourceKind` stored in bits `60..63`, returning `.None` if `>= 8`.
+pub fn key_kind(k: ResourceKey) -> Option<ResourceKind> {
+    kind_from_u8(key_kind_raw(k))
+}
+
+/// Extracts the 28-bit registry identifier stored in bits `32..59`.
+pub fn key_id(k: ResourceKey) -> u32 {
+    ((k.bits >> ID_SHIFT) & ID_MASK).to_u32()
+}
+
+/// Extracts the 32-bit interned metadata hash stored in bits `0..31` (`0` = plain).
+pub fn key_meta_hash(k: ResourceKey) -> u32 {
+    (k.bits & META_MASK).to_u32()
+}
+
+/// Returns `true` when `k` is the empty sentinel (`bits == 0`).
+pub fn key_is_empty(k: ResourceKey) -> bool {
+    k.bits == 0u64
+}
+
+/// Returns `true` when `k` is non-empty and carries a valid `ResourceKind` (`0..7`).
+pub fn key_is_valid(k: ResourceKey) -> bool {
+    k.bits != 0u64 && key_kind_raw(k) < KIND_COUNT
+}
+
+/// Returns `k` with `meta_hash` cleared to `0` for metadata-insensitive comparison.
+pub fn key_base(k: ResourceKey) -> ResourceKey {
+    ResourceKey { bits: k.bits & BASE_MASK }
+}
+
+/// Returns `k` with its `meta_hash` replaced by `meta_hash`.
+pub fn key_with_meta(k: ResourceKey, meta_hash: u32) -> ResourceKey {
+    ResourceKey { bits: (k.bits & BASE_MASK) | meta_hash.to_u64() }
+}
+
+/// Returns `true` if `a` and `b` match exactly (when `match_meta` is `true`) or by base key.
+pub fn key_matches(a: ResourceKey, b: ResourceKey, match_meta: bool) -> bool {
+    if match_meta {
+        a.bits == b.bits
+    } else {
+        (a.bits & BASE_MASK) == (b.bits & BASE_MASK)
+    }
+}
+
+/// Deterministic 64-bit SplitMix64 mixing hash of raw key bits.
+@overflow(wrap)
+priv fn mix_u64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+/// Computes a full-avalanche 64-bit hash for `k` using SplitMix64 finalization.
+pub fn key_hash(k: ResourceKey) -> u64 {
+    mix_u64(k.bits)
+}
+
+/// Wraps `v + 1` in unsigned 64-bit arithmetic for monotonic revision counters.
+@overflow(wrap)
+priv fn wrap_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+/// Wraps `v + 1` in unsigned 32-bit arithmetic.
+@overflow(wrap)
+priv fn wrap_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Branchless SWAR population count for a 64-bit word.
+@overflow(wrap)
+priv fn popcount_u64(v: u64) -> u64 {
+    let x: u64 = v - ((v >> 1u64) & 0x5555_5555_5555_5555u64)
+    let y: u64 = (x & 0x3333_3333_3333_3333u64) + ((x >> 2u64) & 0x3333_3333_3333_3333u64)
+    let z: u64 = (y + (y >> 4u64)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    (z * 0x0101_0101_0101_0101u64) >> 56u64
+}
+
+/// Rounds `n` up to a power of two (at least `16`).
+priv fn next_pow2_min16(n: u64) -> u64 {
+    let cap: u64 = 16u64
+    let limit: u64 = 1u64 << 62u64
+    while cap < n && cap < limit {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+/// Compact 16-byte resource stack pairing a `ResourceKey` with a signed 64-bit quantity.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ResourceStack {
+    /// Packed resource identity (`key_empty()` when the stack is empty).
+    pub key: ResourceKey
+    /// Resource quantity (positive for non-empty stacks).
+    pub amount: i64
+}
+
+/// Returns an empty `ResourceStack` (`key_empty()`, `amount = 0`).
+pub fn stack_empty() -> ResourceStack {
+    ResourceStack { key: key_empty(), amount: 0i64 }
+}
+
+/// Creates a `ResourceStack` from `key` and `amount` without altering `amount`.
+pub fn stack_new(key: ResourceKey, amount: i64) -> ResourceStack {
+    ResourceStack { key: key, amount: amount }
+}
+
+/// Returns `true` if `s` has an empty key or `amount <= 0`.
+pub fn stack_is_empty(s: ResourceStack) -> bool {
+    key_is_empty(s.key) || s.amount <= 0i64
+}
+
+/// Normalizes empty or non-positive stacks to `stack_empty()`, leaving positive stacks unchanged.
+pub fn stack_clamp_nonneg(s: ResourceStack) -> ResourceStack {
+    if key_is_empty(s.key) || s.amount <= 0i64 {
+        stack_empty()
+    } else {
+        s
+    }
+}
+
+/// Adds `a` and `b`, returning `.None` on signed 64-bit overflow or underflow.
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > I64_MAX - b {
+        return .None
+    }
+    if b < 0i64 && a < I64_MIN - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+/// Subtracts `b` from `a`, returning `.None` on signed 64-bit overflow or underflow.
+pub fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a < I64_MIN + b {
+        return .None
+    }
+    if b < 0i64 && a > I64_MAX + b {
+        return .None
+    }
+    .Some(a - b)
+}
+
+/// Adds `a` and `b`, saturating at `I64_MAX` or `I64_MIN` on overflow.
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX - b {
+        return I64_MAX
+    }
+    if b < 0i64 && a < I64_MIN - b {
+        return I64_MIN
+    }
+    a + b
+}
+
+/// Subtracts `b` from `a`, saturating at `I64_MAX` or `I64_MIN` on overflow.
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a < I64_MIN + b {
+        return I64_MIN
+    }
+    if b < 0i64 && a > I64_MAX + b {
+        return I64_MAX
+    }
+    a - b
+}

@@ -1,0 +1,1089 @@
+namespace resource
+
+// Comprehensive unit tests, 300-case seeded SplitMix64 mass-conservation property
+// tests, 10,000-key StorageLedger stress tests, and `@budget(max_heap_allocs: 0)`
+// hot-path checks for `marrow/resource`.
+
+@derive(Copy)
+priv struct TestRng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn trng_new(seed: u64) -> TestRng {
+    let r: TestRng = TestRng { state: seed ^ 0x9E37_79B9_7F4A_7C15u64 }
+    let _: u64 = trng_next(mut r)
+    r
+}
+
+@overflow(wrap)
+priv fn trng_next(mut r: TestRng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn trng_range(mut r: TestRng, hi_excl: u64) -> u64 {
+    if hi_excl <= 1u64 {
+        return 0u64
+    }
+    trng_next(mut r) % hi_excl
+}
+
+priv fn inv_equals(a: Inventory, b: Inventory) -> bool {
+    if a.revision != b.revision || a.default_limit != b.default_limit {
+        return false
+    }
+    if a.keys.len() != b.keys.len() || a.dirty_words.len() != b.dirty_words.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.keys.len() {
+        if a.keys[i] != b.keys[i] || a.amounts[i] != b.amounts[i] || a.limits[i] != b.limits[i] {
+            return false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < a.dirty_words.len() {
+        if a.dirty_words[i] != b.dirty_words[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn inv_clone(src: Inventory) -> Inventory {
+    let n: u64 = src.keys.len()
+    let dst: Inventory = Inventory.new(n, src.default_limit)
+    dst.revision = src.revision
+    let i: u64 = 0u64
+    while i < n {
+        dst.keys[i] = src.keys[i]
+        dst.amounts[i] = src.amounts[i]
+        dst.limits[i] = src.limits[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < src.dirty_words.len() {
+        dst.dirty_words[i] = src.dirty_words[i]
+        i += 1u64
+    }
+    dst
+}
+
+priv fn inv_check_invariants(inv: Inventory) -> bool {
+    let n: u64 = inv.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = inv.keys[i]
+        let a: i64 = inv.amounts[i]
+        let lim: i64 = inv.limits[i]
+        if a < 0i64 || lim < 0i64 {
+            return false
+        }
+        if k == 0u64 && a != 0i64 {
+            return false
+        }
+        if k != 0u64 && (!key_is_valid(ResourceKey { bits: k }) || a == 0i64) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. ResourceKind, ResourceKey, ResourceStack, checked/saturating i64
+// ---------------------------------------------------------------------------
+
+test "kind_and_key_packing_roundtrip" {
+    assert RESOURCE_VERSION == 1u32
+    let k: u8 = 0u8
+    while k < 8u8 {
+        let kind: ResourceKind = match kind_from_u8(k) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                .Item
+            },
+        }
+        assert kind_to_u8(kind) == k
+        let rk: ResourceKey = key_new(kind, 123456u32, 0xCAFE_BABEu32)
+        assert key_kind(rk) == .Some(kind)
+        assert key_id(rk) == 123456u32
+        assert key_meta_hash(rk) == 0xCAFE_BABEu32
+        assert !key_is_empty(rk)
+        assert key_is_valid(rk)
+        k += 1u8
+    }
+    assert kind_from_u8(8u8).is_none()
+    assert kind_from_u8(15u8).is_none()
+    assert kind_from_u8(255u8).is_none()
+
+    // Empty sentinel and bounds.
+    let e: ResourceKey = key_empty()
+    assert e.bits == 0u64
+    assert key_is_empty(e)
+    assert !key_is_valid(e)
+    assert key_new(.Item, 0u32, 0u32) == e
+
+    // Upper bits of `id` beyond 28 bits must be masked and never corrupt `kind`.
+    let masked: ResourceKey = key_new(.Chemical, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    assert key_kind(masked) == .Some(.Chemical)
+    assert key_id(masked) == MAX_KEY_ID
+    assert key_meta_hash(masked) == 0xFFFF_FFFFu32
+
+    // Invalid raw kind nibble (8..15).
+    let bad: ResourceKey = key_from_bits(0x8000_0001_0000_0000u64)
+    assert !key_is_empty(bad)
+    assert !key_is_valid(bad)
+    assert key_kind(bad).is_none()
+
+    // Base key, with_meta, key_matches, key_hash.
+    let sword_plain: ResourceKey = key_new(.Item, 276u32, 0u32)
+    let sword_a: ResourceKey = key_new(.Item, 276u32, 0x1122_3344u32)
+    let sword_b: ResourceKey = key_with_meta(sword_a, 0x5566_7788u32)
+    assert key_base(sword_a) == sword_plain
+    assert key_base(sword_b) == sword_plain
+    assert key_matches(sword_a, sword_b, false)
+    assert !key_matches(sword_a, sword_b, true)
+    assert key_matches(sword_a, sword_a, true)
+    assert key_hash(sword_a) == key_hash(sword_a)
+    assert key_hash(sword_a) != key_hash(sword_b)
+    assert key_hash(sword_a) != key_hash(sword_plain)
+}
+
+test "stack_and_i64_arithmetic" {
+    let k: ResourceKey = key_new(.Item, 1u32, 0u32)
+    assert stack_is_empty(stack_empty())
+    assert stack_is_empty(stack_new(k, 0i64))
+    assert stack_is_empty(stack_new(k, -5i64))
+    assert stack_is_empty(stack_new(key_empty(), 10i64))
+    assert !stack_is_empty(stack_new(k, 1i64))
+
+    assert stack_clamp_nonneg(stack_new(k, -100i64)) == stack_empty()
+    assert stack_clamp_nonneg(stack_new(key_empty(), 50i64)) == stack_empty()
+    assert stack_clamp_nonneg(stack_new(k, 42i64)) == stack_new(k, 42i64)
+
+    assert checked_add_i64(10i64, 20i64) == .Some(30i64)
+    assert checked_add_i64(I64_MAX, 1i64).is_none()
+    assert checked_add_i64(I64_MAX, 0i64) == .Some(I64_MAX)
+    assert checked_add_i64(I64_MAX, -1i64) == .Some(I64_MAX - 1i64)
+    assert checked_add_i64(I64_MIN, -1i64).is_none()
+    assert checked_add_i64(I64_MIN, I64_MIN).is_none()
+    assert checked_add_i64(I64_MAX, I64_MIN) == .Some(-1i64)
+
+    assert checked_sub_i64(10i64, 25i64) == .Some(-15i64)
+    assert checked_sub_i64(I64_MIN, 1i64).is_none()
+    assert checked_sub_i64(0i64, I64_MIN).is_none()
+    assert checked_sub_i64(-1i64, I64_MIN) == .Some(I64_MAX)
+    assert checked_sub_i64(I64_MIN, I64_MIN) == .Some(0i64)
+    assert checked_sub_i64(-1i64, I64_MAX) == .Some(I64_MIN)
+    assert checked_sub_i64(-2i64, I64_MAX).is_none()
+
+    assert sat_add_i64(I64_MAX, 99i64) == I64_MAX
+    assert sat_add_i64(I64_MIN, -99i64) == I64_MIN
+    assert sat_add_i64(100i64, -40i64) == 60i64
+
+    assert sat_sub_i64(I64_MIN, 1i64) == I64_MIN
+    assert sat_sub_i64(I64_MAX, -1i64) == I64_MAX
+    assert sat_sub_i64(0i64, I64_MIN) == I64_MAX
+    assert sat_sub_i64(-2i64, I64_MAX) == I64_MIN
+    assert sat_sub_i64(-1i64, I64_MAX) == I64_MIN
+}
+
+// ---------------------------------------------------------------------------
+// 2. Binary TLV metadata codec & validation
+// ---------------------------------------------------------------------------
+
+test "meta_tlv_roundtrip_canonical_and_nested" {
+    let t: u8 = 0u8
+    while t <= 9u8 {
+        match meta_tag_from_u8(t) {
+            .Some(mt) => assert meta_tag_to_u8(mt) == t,
+            .None => assert false,
+        }
+        t += 1u8
+    }
+    assert meta_tag_from_u8(10u8).is_none()
+
+    let w1: MetaWriter = MetaWriter.new()
+    assert MetaWriter.depth(w1) == 1u32
+    let raw_bin: [u8; 4] = [0xDEu8, 0xADu8, 0x00u8, 0xFFu8]
+    MetaWriter.put_str(mut w1, "name", "Excalibur")
+    MetaWriter.put_i64(mut w1, "damage", 12i64)
+    MetaWriter.put_i64(mut w1, "damage", 99i64)
+    MetaWriter.put_i32(mut w1, "repair", -7i32)
+    MetaWriter.put_bool(mut w1, "unbreakable", true)
+    MetaWriter.put_f32(mut w1, "speed", std.f32.from_bits(0x8000_0000u32))
+    MetaWriter.put_f64(mut w1, "charge", 3.141592653589793f64)
+    MetaWriter.put_bytes(mut w1, "blob", raw_bin)
+    MetaWriter.put_str(mut w1, "empty_str", "")
+    assert MetaWriter.begin_map(mut w1, "nested")
+    MetaWriter.put_i64(mut w1, "z", 1i64)
+    MetaWriter.put_i64(mut w1, "a", 2i64)
+    assert MetaWriter.end_map(mut w1)
+    assert MetaWriter.begin_list(mut w1, "ench")
+    assert MetaWriter.begin_list_map(mut w1)
+    MetaWriter.put_str(mut w1, "id", "sharpness")
+    MetaWriter.put_i32(mut w1, "lvl", 5i32)
+    assert MetaWriter.end_map(mut w1)
+    MetaWriter.push_bool(mut w1, false)
+    MetaWriter.push_i64(mut w1, I64_MIN)
+    assert MetaWriter.end_list(mut w1)
+    assert MetaWriter.is_ok(w1)
+    assert MetaWriter.depth(w1) == 1u32
+    let b1: std.bytes.Bytes = MetaWriter.finish(move w1)
+
+    // Write identical semantics in reversed key order; output must be byte-identical.
+    let w2: MetaWriter = MetaWriter.new()
+    assert MetaWriter.begin_list(mut w2, "ench")
+    assert MetaWriter.begin_list_map(mut w2)
+    MetaWriter.put_i32(mut w2, "lvl", 5i32)
+    MetaWriter.put_str(mut w2, "id", "sharpness")
+    assert MetaWriter.end_map(mut w2)
+    MetaWriter.push_bool(mut w2, false)
+    MetaWriter.push_i64(mut w2, I64_MIN)
+    assert MetaWriter.end_list(mut w2)
+    assert MetaWriter.begin_map(mut w2, "nested")
+    MetaWriter.put_i64(mut w2, "a", 2i64)
+    MetaWriter.put_i64(mut w2, "z", 1i64)
+    assert MetaWriter.end_map(mut w2)
+    MetaWriter.put_str(mut w2, "empty_str", "")
+    MetaWriter.put_bytes(mut w2, "blob", raw_bin)
+    MetaWriter.put_f64(mut w2, "charge", 3.141592653589793f64)
+    MetaWriter.put_f32(mut w2, "speed", std.f32.from_bits(0x8000_0000u32))
+    MetaWriter.put_bool(mut w2, "unbreakable", true)
+    MetaWriter.put_i32(mut w2, "repair", -7i32)
+    MetaWriter.put_i64(mut w2, "damage", 99i64)
+    MetaWriter.put_str(mut w2, "name", "Excalibur")
+    assert MetaWriter.is_ok(w2)
+    let b2: std.bytes.Bytes = MetaWriter.finish(move w2)
+
+    let v1: [u8] = b1.view_of()
+    let v2: [u8] = b2.view_of()
+    assert std.bytes.eq(v1, v2)
+    assert meta_validate(v1, 32u32)
+    assert meta_is_canonical(v1, 32u32)
+    assert meta_validate(v1, 3u32)
+    assert !meta_validate(v1, 2u32)
+
+    assert meta_get_bool(v1, "unbreakable") == .Some(true)
+    assert meta_get_i32(v1, "repair") == .Some(-7i32)
+    assert meta_get_i64(v1, "damage") == .Some(99i64)
+    assert meta_get_i64(v1, "missing").is_none()
+    assert meta_get_i32(v1, "damage").is_none()
+    match meta_get_f32(v1, "speed") {
+        .Some(f) => assert f.to_bits() == 0x8000_0000u32,
+        .None => assert false,
+    }
+    match meta_get_f64(v1, "charge") {
+        .Some(f) => assert f == 3.141592653589793f64,
+        .None => assert false,
+    }
+    assert meta_get_str(v1, "name") == .Some("Excalibur")
+    assert meta_get_str(v1, "empty_str") == .Some("")
+    match meta_get_bytes(v1, "blob") {
+        .Some(sl) => assert std.bytes.eq(sl, raw_bin),
+        .None => assert false,
+    }
+    match meta_get_map(v1, "nested") {
+        .Some(sub) => {
+            assert meta_get_i64(sub, "a") == .Some(2i64)
+            assert meta_get_i64(sub, "z") == .Some(1i64)
+        },
+        .None => assert false,
+    }
+    let root: MetaReader = MetaReader.new(v1)
+    assert MetaReader.peek_tag(root, v1) == .Some(.Map)
+    assert MetaReader.map_count(root, v1) == .Some(10u32)
+    match MetaReader.get_field(root, v1, "ench") {
+        .Some(lr) => {
+            assert MetaReader.list_count(lr, v1) == .Some(3u32)
+            match MetaReader.get_index(lr, v1, 0u32) {
+                .Some(mr) => {
+                    match MetaReader.get_field(mr, v1, "lvl") {
+                        .Some(vr) => assert MetaReader.as_i32(vr, v1) == .Some(5i32),
+                        .None => assert false,
+                    }
+                    match MetaReader.get_field(mr, v1, "id") {
+                        .Some(vr) => assert MetaReader.as_str(vr, v1) == .Some("sharpness"),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+            match MetaReader.get_index(lr, v1, 1u32) {
+                .Some(vr) => assert MetaReader.as_bool(vr, v1) == .Some(false),
+                .None => assert false,
+            }
+            match MetaReader.get_index(lr, v1, 2u32) {
+                .Some(vr) => assert MetaReader.as_i64(vr, v1) == .Some(I64_MIN),
+                .None => assert false,
+            }
+            assert MetaReader.get_index(lr, v1, 3u32).is_none()
+        },
+        .None => assert false,
+    }
+
+    // Every strict prefix truncation must fail validation.
+    let cut: u64 = 0u64
+    while cut < v1.len() {
+        assert !meta_validate(v1[0u64..cut], 32u32)
+        cut += 1u64
+    }
+    // Trailing byte must fail validation.
+    let with_tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v1.len() + 1u64)
+    with_tail.push_bytes(v1)
+    with_tail.push_byte(0u8)
+    assert !meta_validate(with_tail.view_of(), 32u32)
+}
+
+test "meta_validate_depth_bombs_and_corrupt_inputs" {
+    let empty_end: [u8; 1] = [TAG_END]
+    assert meta_validate(empty_end, 0u32)
+    let end_tail: [u8; 2] = [TAG_END, TAG_END]
+    assert !meta_validate(end_tail, 32u32)
+
+    // Exactly depth 32 nested lists -> accepted.
+    let d32: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < 31u32 {
+        d32.push_byte(TAG_LIST)
+        d32.push_u32_le(1u32)
+        i += 1u32
+    }
+    d32.push_byte(TAG_LIST)
+    d32.push_u32_le(0u32)
+    assert meta_validate(d32.view_of(), 32u32)
+    assert !meta_validate(d32.view_of(), 31u32)
+
+    // Depth 33 nested lists -> rejected even with caller requesting max_depth = 1000.
+    let d33: std.bytes.Bytes = std.bytes.Bytes.new()
+    i = 0u32
+    while i < 32u32 {
+        d33.push_byte(TAG_LIST)
+        d33.push_u32_le(1u32)
+        i += 1u32
+    }
+    d33.push_byte(TAG_LIST)
+    d33.push_u32_le(0u32)
+    assert !meta_validate(d33.view_of(), 32u32)
+    assert !meta_validate(d33.view_of(), 1000u32)
+
+    // Invalid tag, invalid bool, huge count, huge string length, invalid UTF-8.
+    let bad_tag: [u8; 1] = [99u8]
+    assert !meta_validate(bad_tag, 32u32)
+    let bad_bool: [u8; 2] = [TAG_BOOL, 2u8]
+    assert !meta_validate(bad_bool, 32u32)
+    let huge_list: [u8; 5] = [TAG_LIST, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert !meta_validate(huge_list, 32u32)
+    let huge_str: [u8; 5] = [TAG_STR, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert !meta_validate(huge_str, 32u32)
+    let bad_utf8: [u8; 7] = [TAG_STR, 2u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFEu8]
+    assert !meta_validate(bad_utf8, 32u32)
+    let inner_end: [u8; 6] = [TAG_LIST, 1u8, 0u8, 0u8, 0u8, TAG_END]
+    assert !meta_validate(inner_end, 32u32)
+
+    // Unsorted map keys: structurally valid, NOT canonical.
+    let unsorted: std.bytes.Bytes = std.bytes.Bytes.new()
+    unsorted.push_byte(TAG_MAP)
+    unsorted.push_u32_le(2u32)
+    unsorted.push_u16_le(1u16)
+    unsorted.push_byte('b')
+    unsorted.push_byte(TAG_BOOL)
+    unsorted.push_byte(1u8)
+    unsorted.push_u16_le(1u16)
+    unsorted.push_byte('a')
+    unsorted.push_byte(TAG_BOOL)
+    unsorted.push_byte(0u8)
+    assert meta_validate(unsorted.view_of(), 32u32)
+    assert !meta_is_canonical(unsorted.view_of(), 32u32)
+    assert meta_get_bool(unsorted.view_of(), "a") == .Some(false)
+    assert meta_get_bool(unsorted.view_of(), "b") == .Some(true)
+
+    // MetaWriter enforces depth cap and mismatched close.
+    let wd: MetaWriter = MetaWriter.new()
+    i = 1u32
+    while i < META_MAX_DEPTH {
+        assert MetaWriter.begin_map(mut wd, "k")
+        i += 1u32
+    }
+    assert !MetaWriter.begin_map(mut wd, "too_deep")
+    assert !MetaWriter.is_ok(wd)
+    assert !MetaWriter.end_list(mut wd)
+}
+
+// ---------------------------------------------------------------------------
+// 3. MetaStore interning, refcounting, collision safety, compaction
+// ---------------------------------------------------------------------------
+
+test "meta_store_intern_refcount_collisions_and_compact" {
+    let s: MetaStore = MetaStore.new()
+    assert MetaStore.is_empty(s)
+    let empty_buf: [u8; 1] = [0u8]
+    assert MetaStore.intern(mut s, empty_buf[0u64..0u64]) == 0u32
+    assert !MetaStore.contains(s, 0u32)
+    assert !MetaStore.acquire(mut s, 0u32)
+    assert !MetaStore.release(mut s, 0u32)
+    assert MetaStore.get(s, 0u32).is_none()
+
+    let h_a1: u32 = MetaStore.intern(mut s, "alpha-payload")
+    assert h_a1 != 0u32
+    assert MetaStore.refcount(s, h_a1) == 1u32
+    let h_a2: u32 = MetaStore.intern(mut s, "alpha-payload")
+    assert h_a2 == h_a1
+    assert MetaStore.refcount(s, h_a1) == 2u32
+    assert MetaStore.acquire(mut s, h_a1)
+    assert MetaStore.refcount(s, h_a1) == 3u32
+    assert MetaStore.release(mut s, h_a1)
+    assert MetaStore.release(mut s, h_a1)
+    assert MetaStore.refcount(s, h_a1) == 1u32
+    match MetaStore.get(s, h_a1) {
+        .Some(sl) => assert std.bytes.eq(sl, "alpha-payload"),
+        .None => assert false,
+    }
+
+    // Force exact hash collisions at 0 (remapped to 1), 0xFFFF_FFFF (wraps past 0), and arbitrary value.
+    let c0_a: u32 = store_intern_with_base(mut s, "zero-a", 0u32)
+    let c0_b: u32 = store_intern_with_base(mut s, "zero-b", 0u32)
+    assert c0_a == 1u32
+    assert c0_b == 2u32
+    let cf_a: u32 = store_intern_with_base(mut s, "max-a", 0xFFFF_FFFFu32)
+    let cf_b: u32 = store_intern_with_base(mut s, "max-b", 0xFFFF_FFFFu32)
+    assert cf_a == 0xFFFF_FFFFu32
+    // Wraps 0xFFFF_FFFF -> 1 (taken) -> 2 (taken) -> 3!
+    assert cf_b == 3u32
+
+    let col1: u32 = store_intern_with_base(mut s, "collide-one", 0x1234_5678u32)
+    let col2: u32 = store_intern_with_base(mut s, "collide-two", 0x1234_5678u32)
+    assert col1 == 0x1234_5678u32
+    assert col2 == 0x1234_5679u32
+
+    // Release first colliding entry, compact, then verify second keeps its handle AND still deduplicates.
+    let arena_before: u64 = MetaStore.arena_bytes(s)
+    assert MetaStore.release(mut s, col1)
+    assert !MetaStore.contains(s, col1)
+    assert MetaStore.contains(s, col2)
+    MetaStore.compact(mut s)
+    assert MetaStore.arena_bytes(s) == MetaStore.live_payload_bytes(s)
+    assert MetaStore.arena_bytes(s) < arena_before
+    let col2_again: u32 = store_intern_with_base(mut s, "collide-two", 0x1234_5678u32)
+    assert col2_again == col2
+    assert MetaStore.refcount(s, col2) == 2u32
+    match MetaStore.get(s, col2) {
+        .Some(sl) => assert std.bytes.eq(sl, "collide-two"),
+        .None => assert false,
+    }
+
+    // Double-release after refcount reaches 0 returns false.
+    assert MetaStore.release(mut s, h_a1)
+    assert !MetaStore.release(mut s, h_a1)
+
+    // Bulk growth across 200 distinct entries.
+    let handles: Vec<u32> = Vec.with_capacity<u32>(200u64)
+    let i: u32 = 0u32
+    while i < 200u32 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_str("item-meta-")
+        buf.push_u32_le(i)
+        let h: u32 = MetaStore.intern(mut s, buf.view_of())
+        assert h != 0u32
+        handles.push(h)
+        i += 1u32
+    }
+    i = 0u32
+    while i < 200u32 {
+        let h: u32 = handles[i.to_u64()]
+        match MetaStore.get(s, h) {
+            .Some(sl) => {
+                assert sl.len() == 14u64
+                assert std.bytes.load_u32_le(sl, 10u64) == i
+            },
+            .None => assert false,
+        }
+        i += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ResourceFilter
+// ---------------------------------------------------------------------------
+
+test "resource_filter_all_modes" {
+    let iron: ResourceKey = key_new(.Item, 10u32, 0u32)
+    let iron_meta: ResourceKey = key_new(.Item, 10u32, 77u32)
+    let cobble: ResourceKey = key_new(.Item, 4u32, 0u32)
+    let water: ResourceKey = key_new(.Fluid, 1u32, 0u32)
+    let no_tags: [u32; 1] = [0u32]
+    let empty_tags: [u32] = no_tags[0u64..0u64]
+    let ore_tags: [u32; 2] = [100u32, 200u32]
+
+    let allow: ResourceFilter = ResourceFilter.allow_all()
+    assert matches(allow, stack_new(iron, 1i64), empty_tags)
+    assert !matches(allow, stack_empty(), empty_tags)
+    assert !matches(allow, stack_new(iron, 0i64), empty_tags)
+
+    let deny: ResourceFilter = ResourceFilter.deny_all()
+    assert !matches(deny, stack_new(iron, 1i64), empty_tags)
+
+    // Whitelist key with match_meta = false vs true.
+    let wl: ResourceFilter = ResourceFilter.new(.Whitelist)
+    ResourceFilter.add_key(mut wl, iron)
+    assert matches(wl, stack_new(iron, 5i64), empty_tags)
+    assert matches(wl, stack_new(iron_meta, 5i64), empty_tags)
+    assert !matches(wl, stack_new(cobble, 5i64), empty_tags)
+    wl.match_meta = true
+    assert matches(wl, stack_new(iron, 5i64), empty_tags)
+    assert !matches(wl, stack_new(iron_meta, 5i64), empty_tags)
+
+    // Amount range gate.
+    wl.min_amount = 4i64
+    wl.max_amount = 16i64
+    assert !matches(wl, stack_new(iron, 3i64), empty_tags)
+    assert matches(wl, stack_new(iron, 4i64), empty_tags)
+    assert matches(wl, stack_new(iron, 16i64), empty_tags)
+    assert !matches(wl, stack_new(iron, 17i64), empty_tags)
+
+    // Whitelist kind-only.
+    let only_items: ResourceFilter = ResourceFilter.new(.Whitelist)
+    only_items.match_kind = true
+    only_items.kind_mask = kind_mask_bit(.Item)
+    assert matches(only_items, stack_new(iron, 1i64), empty_tags)
+    assert !matches(only_items, stack_new(water, 1000i64), empty_tags)
+
+    // Blacklist kind-only (reject fluids, allow everything else).
+    let no_fluids: ResourceFilter = ResourceFilter.new(.Blacklist)
+    no_fluids.match_kind = true
+    no_fluids.kind_mask = kind_mask_bit(.Fluid)
+    assert matches(no_fluids, stack_new(iron, 1i64), empty_tags)
+    assert !matches(no_fluids, stack_new(water, 1000i64), empty_tags)
+
+    // Blacklist with kind gate + key specifier (items except cobble).
+    let item_pipe: ResourceFilter = ResourceFilter.new(.Blacklist)
+    item_pipe.match_kind = true
+    item_pipe.kind_mask = kind_mask_bit(.Item)
+    ResourceFilter.add_key(mut item_pipe, cobble)
+    assert matches(item_pipe, stack_new(iron, 1i64), empty_tags)
+    assert !matches(item_pipe, stack_new(cobble, 1i64), empty_tags)
+    assert !matches(item_pipe, stack_new(water, 1000i64), empty_tags)
+
+    // Tag & mod_id matching.
+    let by_tag_mod: ResourceFilter = ResourceFilter.new(.Whitelist)
+    ResourceFilter.add_tag(mut by_tag_mod, 200u32)
+    ResourceFilter.add_mod(mut by_tag_mod, 42u16)
+    assert !matches_with_mod(by_tag_mod, stack_new(cobble, 1i64), empty_tags, 1u16)
+    assert matches_with_mod(by_tag_mod, stack_new(cobble, 1i64), ore_tags, 1u16)
+    assert matches_with_mod(by_tag_mod, stack_new(cobble, 1i64), empty_tags, 42u16)
+    assert !matches(by_tag_mod, stack_new(cobble, 1i64), empty_tags)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Inventory unit tests, binary serialization, & 300-case property test
+// ---------------------------------------------------------------------------
+
+test "inventory_operations_dirty_bitset_and_serde" {
+    let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
+    let iron_e: ResourceKey = key_new(.Item, 1u32, 9u32)
+    let gold: ResourceKey = key_new(.Item, 2u32, 0u32)
+
+    let inv: Inventory = Inventory.new(130u64, 64i64)
+    assert Inventory.slot_count(inv) == 130u64
+    assert Inventory.dirty_count(inv) == 0u64
+
+    // Merge-first: slot 0 empty, slot 2 has 50 -> inserting 30 puts 14 in slot 2 and 16 in slot 0.
+    Inventory.set(mut inv, 2u64, stack_new(iron, 50i64))
+    Inventory.clear_dirty(mut inv)
+    let rev0: u64 = inv.revision
+    assert Inventory.insert(mut inv, iron, 30i64, true) == 30i64
+    assert inv.revision == rev0
+    assert Inventory.dirty_count(inv) == 0u64
+    assert Inventory.insert(mut inv, iron, 30i64, false) == 30i64
+    assert Inventory.get(inv, 2u64) == stack_new(iron, 64i64)
+    assert Inventory.get(inv, 0u64) == stack_new(iron, 16i64)
+    assert Inventory.is_dirty(inv, 0u64)
+    assert Inventory.is_dirty(inv, 2u64)
+    assert !Inventory.is_dirty(inv, 1u64)
+    assert Inventory.dirty_count(inv) == 2u64
+
+    // Multi-word dirty tracking across 64-bit boundaries.
+    Inventory.clear_dirty(mut inv)
+    assert Inventory.insert_at(mut inv, 63u64, gold, 10i64, false) == 10i64
+    assert Inventory.insert_at(mut inv, 64u64, gold, 10i64, false) == 10i64
+    assert Inventory.insert_at(mut inv, 129u64, iron_e, 5i64, false) == 5i64
+    assert Inventory.dirty_count(inv) == 3u64
+    assert Inventory.is_dirty(inv, 63u64)
+    assert Inventory.is_dirty(inv, 64u64)
+    assert Inventory.is_dirty(inv, 129u64)
+    assert !Inventory.is_dirty(inv, 130u64)
+
+    // Fuzzy vs exact count_of & extract.
+    assert Inventory.count_of(inv, iron, true) == 80i64
+    assert Inventory.count_of(inv, iron, false) == 85i64
+    assert Inventory.extract(mut inv, iron, 82i64, true, true) == 80i64
+    assert Inventory.extract(mut inv, iron, 82i64, false, false) == 82i64
+    assert Inventory.count_of(inv, iron, false) == 3i64
+
+    // Incompatible slot limits block swap_slots without mutating.
+    Inventory.set_slot_limit(mut inv, 5u64, 10i64)
+    Inventory.set_slot_limit(mut inv, 6u64, 64i64)
+    assert Inventory.insert_at(mut inv, 6u64, gold, 25i64, false) == 25i64
+    let snap: Inventory = inv_clone(inv)
+    assert !Inventory.swap_slots(mut inv, 5u64, 6u64)
+    assert inv_equals(inv, snap)
+    assert !Inventory.swap_slots(mut inv, 0u64, 999u64)
+    Inventory.set_slot_limit(mut inv, 5u64, 30i64)
+    assert Inventory.swap_slots(mut inv, 5u64, 6u64)
+    assert Inventory.get(inv, 5u64) == stack_new(gold, 25i64)
+    assert Inventory.get(inv, 6u64) == stack_empty()
+
+    // Lock slot with limit 0.
+    Inventory.set_slot_limit(mut inv, 10u64, 0i64)
+    assert Inventory.insert_at(mut inv, 10u64, gold, 1i64, false) == 0i64
+
+    // Binary serialize/deserialize round-trip and corruption checks.
+    let bin: Vec<u8> = Inventory.serialize_bin(inv)
+    Inventory.clear_dirty(mut inv)
+    match Inventory.deserialize_bin(bin.view_of()) {
+        .Some(restored) => assert inv_equals(inv, restored),
+        .None => assert false,
+    }
+    // Truncations.
+    assert Inventory.deserialize_bin(bin.view_of()[0u64..0u64]).is_none()
+    assert Inventory.deserialize_bin(bin.view_of()[0u64..39u64]).is_none()
+    assert Inventory.deserialize_bin(bin.view_of()[0u64..bin.len() - 1u64]).is_none()
+    // Bit flips in header, body, and trailer.
+    let corrupt: Vec<u8> = Inventory.serialize_bin(inv)
+    corrupt[0u64] = corrupt[0u64] ^ 0x01u8
+    assert Inventory.deserialize_bin(corrupt.view_of()).is_none()
+    corrupt[0u64] = corrupt[0u64] ^ 0x01u8
+    corrupt[40u64] = corrupt[40u64] ^ 0x80u8
+    assert Inventory.deserialize_bin(corrupt.view_of()).is_none()
+    corrupt[40u64] = corrupt[40u64] ^ 0x80u8
+    let last: u64 = corrupt.len() - 1u64
+    corrupt[last] = corrupt[last] ^ 0x01u8
+    assert Inventory.deserialize_bin(corrupt.view_of()).is_none()
+
+    // Empty 0-slot inventory round-trip.
+    let zero_inv: Inventory = Inventory.new(0u64, 64i64)
+    let zero_bin: Vec<u8> = Inventory.serialize_bin(zero_inv)
+    assert Inventory.deserialize_bin(zero_bin.view_of()).is_some()
+
+    // Valid checksum but invariant-violating payloads (empty key with non-zero amount, invalid kind).
+    let bad_empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_empty.push_u32_le(INV_MAGIC)
+    bad_empty.push_u32_le(INV_VERSION)
+    bad_empty.push_u32_le(1u32)
+    bad_empty.push_u32_le(0u32)
+    bad_empty.push_u64_le(64u64)
+    bad_empty.push_u64_le(0u64)
+    bad_empty.push_u64_le(0u64)
+    bad_empty.push_u64_le(5u64)
+    bad_empty.push_u64_le(64u64)
+    let d_be: [u8; 32] = std.hash.blake3(bad_empty.view_of())
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        bad_empty.push_byte(d_be[bi])
+        bi += 1u64
+    }
+    assert Inventory.deserialize_bin(bad_empty.view_of()).is_none()
+}
+
+test "inventory_property_300_cases_mass_conservation" {
+    let rng: TestRng = trng_new(20261222u64)
+    let universe: [ResourceKey; 6] = [
+        key_new(.Item, 1u32, 0u32),
+        key_new(.Item, 1u32, 42u32),
+        key_new(.Item, 2u32, 0u32),
+        key_new(.Fluid, 1u32, 0u32),
+        key_new(.Fluid, 1u32, 7u32),
+        key_new(.Chemical, 9u32, 0u32),
+    ]
+
+    let case_idx: u64 = 0u64
+    while case_idx < 300u64 {
+        let sa: u64 = 1u64 + trng_range(mut rng, 16u64)
+        let sb: u64 = 1u64 + trng_range(mut rng, 16u64)
+        let inv_a: Inventory = Inventory.new(sa, 64i64)
+        let inv_b: Inventory = Inventory.new(sb, 64i64)
+        let s: u64 = 0u64
+        while s < sa {
+            Inventory.set_slot_limit(mut inv_a, s, (trng_range(mut rng, 80u64)).to_i64())
+            s += 1u64
+        }
+        s = 0u64
+        while s < sb {
+            Inventory.set_slot_limit(mut inv_b, s, (trng_range(mut rng, 80u64)).to_i64())
+            s += 1u64
+        }
+
+        let expected: [i64; 6] = [0i64; 6]
+        let step: u64 = 0u64
+        while step < 24u64 {
+            let op: u64 = trng_range(mut rng, 7u64)
+            let ki: u64 = trng_range(mut rng, 6u64)
+            let key: ResourceKey = universe[ki]
+            let amt: i64 = (1u64 + trng_range(mut rng, 50u64)).to_i64()
+
+            if op == 0u64 {
+                // insert into A: simulate must never mutate and must match actual.
+                let snap: Inventory = inv_clone(inv_a)
+                let sim: i64 = Inventory.insert(mut inv_a, key, amt, true)
+                assert inv_equals(inv_a, snap)
+                let got: i64 = Inventory.insert(mut inv_a, key, amt, false)
+                assert got == sim
+                expected[ki] += got
+            } else if op == 1u64 {
+                // insert_at into B.
+                let slot: u64 = trng_range(mut rng, sb)
+                let snap: Inventory = inv_clone(inv_b)
+                let sim: i64 = Inventory.insert_at(mut inv_b, slot, key, amt, true)
+                assert inv_equals(inv_b, snap)
+                let got: i64 = Inventory.insert_at(mut inv_b, slot, key, amt, false)
+                assert got == sim
+                expected[ki] += got
+            } else if op == 2u64 {
+                // exact extract from A.
+                let snap: Inventory = inv_clone(inv_a)
+                let sim: i64 = Inventory.extract(mut inv_a, key, amt, true, true)
+                assert inv_equals(inv_a, snap)
+                let got: i64 = Inventory.extract(mut inv_a, key, amt, true, false)
+                assert got == sim
+                expected[ki] -= got
+            } else if op == 3u64 {
+                // extract_at from B.
+                let slot: u64 = trng_range(mut rng, sb)
+                let snap: Inventory = inv_clone(inv_b)
+                let sim_st: ResourceStack = Inventory.extract_at(mut inv_b, slot, amt, true)
+                assert inv_equals(inv_b, snap)
+                let got_st: ResourceStack = Inventory.extract_at(mut inv_b, slot, amt, false)
+                assert got_st == sim_st
+                if !stack_is_empty(got_st) {
+                    let u: u64 = 0u64
+                    while u < 6u64 {
+                        if universe[u] == got_st.key {
+                            expected[u] -= got_st.amount
+                        }
+                        u += 1u64
+                    }
+                }
+            } else if op == 4u64 {
+                // swap_slots inside A (purely conservative).
+                let x: u64 = trng_range(mut rng, sa)
+                let y: u64 = trng_range(mut rng, sa)
+                let _: bool = Inventory.swap_slots(mut inv_a, x, y)
+            } else {
+                // move_between A -> B or B -> A with randomized filter (strictly conservative!).
+                let f: ResourceFilter = if trng_range(mut rng, 2u64) == 0u64 {
+                    ResourceFilter.allow_all()
+                } else {
+                    let wf: ResourceFilter = ResourceFilter.new(.Whitelist)
+                    ResourceFilter.add_key(mut wf, universe[trng_range(mut rng, 6u64)])
+                    wf.match_meta = trng_range(mut rng, 2u64) == 1u64
+                    wf
+                }
+                if op == 5u64 {
+                    let _: i64 = move_between(mut inv_a, mut inv_b, f, amt)
+                } else {
+                    let _: i64 = move_between(mut inv_b, mut inv_a, f, amt)
+                }
+            }
+
+            assert inv_check_invariants(inv_a)
+            assert inv_check_invariants(inv_b)
+            let u: u64 = 0u64
+            let sum_exp: i64 = 0i64
+            while u < 6u64 {
+                let actual: i64 = Inventory.count_of(inv_a, universe[u], true)
+                    + Inventory.count_of(inv_b, universe[u], true)
+                assert actual == expected[u]
+                sum_exp += expected[u]
+                u += 1u64
+            }
+            assert Inventory.total_amount(inv_a) + Inventory.total_amount(inv_b) == sum_exp
+            step += 1u64
+        }
+        case_idx += 1u64
+    }
+    assert case_idx == 300u64
+}
+
+// ---------------------------------------------------------------------------
+// 6. StorageLedger: 10,000 keys, rehash, delta log, atomic reserve/commit
+// ---------------------------------------------------------------------------
+
+test "storage_ledger_10k_keys_rehash_and_deltas" {
+    let l: StorageLedger = StorageLedger.new()
+    assert StorageLedger.capacity(l) == 16u64
+    assert StorageLedger.unique_count(l) == 0u64
+    assert StorageLedger.total_amount(l) == 0i64
+
+    // Reject empty key and invalid kind nibble (including tombstone sentinel).
+    assert StorageLedger.insert(mut l, key_empty(), 10i64) == 0i64
+    assert StorageLedger.insert(mut l, key_from_bits(0xFFFF_FFFF_FFFF_FFFFu64), 10i64) == 0i64
+    assert StorageLedger.insert(mut l, key_from_bits(0x9000_0001_0000_0000u64), 10i64) == 0i64
+
+    let n: u32 = 10000u32
+    let i: u32 = 1u32
+    let expected_total: i64 = 0i64
+    while i <= n {
+        let k: ResourceKey = key_new(.Item, i, i * 3u32)
+        let amt: i64 = (i % 97u32 + 1u32).to_i64()
+        assert StorageLedger.insert(mut l, k, amt) == amt
+        expected_total += amt
+        i += 1u32
+    }
+    assert StorageLedger.unique_count(l) == 10000u64
+    assert StorageLedger.total_amount(l) == expected_total
+    assert StorageLedger.capacity(l) == 16384u64
+    assert StorageLedger.delta_count(l) == 10000u64
+
+    // Drain deltas clears log.
+    let deltas: Vec<u64> = StorageLedger.drain_deltas(mut l)
+    assert deltas.len() == 10000u64
+    assert StorageLedger.delta_count(l) == 0u64
+
+    // Repeated updates to a single live key are deduplicated in delta_keys.
+    let k1: ResourceKey = key_new(.Item, 1u32, 3u32)
+    assert StorageLedger.insert(mut l, k1, 5i64) == 5i64
+    assert StorageLedger.insert(mut l, k1, 7i64) == 7i64
+    assert StorageLedger.extract(mut l, k1, 12i64) == 12i64
+    assert StorageLedger.delta_count(l) == 1u64
+    StorageLedger.clear_deltas(mut l)
+    assert StorageLedger.delta_count(l) == 0u64
+
+    // Verify every single stored value, then delete odd keys and verify.
+    i = 1u32
+    while i <= n {
+        let k: ResourceKey = key_new(.Item, i, i * 3u32)
+        let amt: i64 = (i % 97u32 + 1u32).to_i64()
+        assert StorageLedger.get(l, k) == amt
+        if (i & 1u32) == 1u32 {
+            assert StorageLedger.extract(mut l, k, amt) == amt
+            assert StorageLedger.get(l, k) == 0i64
+            expected_total -= amt
+        }
+        i += 1u32
+    }
+    assert StorageLedger.unique_count(l) == 5000u64
+    assert StorageLedger.total_amount(l) == expected_total
+    assert StorageLedger.delta_count(l) == 5000u64
+
+    // Explicit rehash scrubs tombstones and preserves all even keys.
+    StorageLedger.rehash(mut l, 16u64)
+    assert StorageLedger.unique_count(l) == 5000u64
+    assert StorageLedger.total_amount(l) == expected_total
+    i = 2u32
+    while i <= n {
+        let k: ResourceKey = key_new(.Item, i, i * 3u32)
+        let amt: i64 = (i % 97u32 + 1u32).to_i64()
+        assert StorageLedger.get(l, k) == amt
+        i += 2u32
+    }
+}
+
+test "storage_ledger_reserve_cancel_commit_and_overflow" {
+    let l: StorageLedger = StorageLedger.new()
+    let iron: ResourceKey = key_new(.Item, 10u32, 0u32)
+    let coal: ResourceKey = key_new(.Item, 11u32, 0u32)
+    assert StorageLedger.insert(mut l, iron, 100i64) == 100i64
+    assert StorageLedger.insert(mut l, coal, 50i64) == 50i64
+
+    assert !StorageLedger.reserve(mut l, iron, 0i64)
+    assert !StorageLedger.reserve(mut l, iron, -1i64)
+    assert !StorageLedger.reserve(mut l, iron, 101i64)
+    assert StorageLedger.reserved_total(l) == 0i64
+
+    assert StorageLedger.reserve(mut l, iron, 70i64)
+    assert StorageLedger.get(l, iron) == 100i64
+    assert StorageLedger.reserved_of(l, iron) == 70i64
+    assert StorageLedger.available(l, iron) == 30i64
+    // Double-spend prevented: only 30 left available.
+    assert !StorageLedger.reserve(mut l, iron, 31i64)
+    // Extract cannot touch reserved units.
+    assert StorageLedger.extract(mut l, iron, 50i64) == 30i64
+    assert StorageLedger.get(l, iron) == 70i64
+    assert StorageLedger.available(l, iron) == 0i64
+
+    // Over-unreserve and over-commit fail atomically.
+    assert !StorageLedger.unreserve(mut l, iron, 71i64)
+    assert !StorageLedger.commit_reserved(mut l, iron, 71i64)
+    assert StorageLedger.reserved_of(l, iron) == 70i64
+
+    // Unreserve 20, commit remaining 50.
+    assert StorageLedger.unreserve(mut l, iron, 20i64)
+    assert StorageLedger.available(l, iron) == 20i64
+    assert StorageLedger.commit_reserved(mut l, iron, 50i64)
+    assert StorageLedger.get(l, iron) == 20i64
+    assert StorageLedger.reserved_of(l, iron) == 0i64
+    assert StorageLedger.total_amount(l) == 70i64
+
+    // Atomic `reserve_all` with duplicate keys rolls back cleanly when last entry overflows.
+    let bad_batch: [ResourceStack; 3] = [
+        stack_new(iron, 15i64),
+        stack_new(coal, 40i64),
+        stack_new(iron, 6i64),
+    ]
+    assert !StorageLedger.reserve_all(mut l, bad_batch)
+    assert StorageLedger.reserved_total(l) == 0i64
+    assert StorageLedger.available(l, iron) == 20i64
+    assert StorageLedger.available(l, coal) == 50i64
+
+    let good_batch: [ResourceStack; 2] = [
+        stack_new(iron, 20i64),
+        stack_new(coal, 50i64),
+    ]
+    assert StorageLedger.reserve_all(mut l, good_batch)
+    assert StorageLedger.reserved_total(l) == 70i64
+    assert StorageLedger.commit_reserved(mut l, iron, 20i64)
+    assert StorageLedger.commit_reserved(mut l, coal, 50i64)
+    assert StorageLedger.unique_count(l) == 0u64
+    assert StorageLedger.total_amount(l) == 0i64
+    assert StorageLedger.reserved_total(l) == 0i64
+
+    // Reservations and pending deltas survive rehash across tombstones.
+    let lr: StorageLedger = StorageLedger.new()
+    assert StorageLedger.insert(mut lr, iron, 50i64) == 50i64
+    assert StorageLedger.reserve(mut lr, iron, 30i64)
+    let ri: u32 = 100u32
+    while ri < 140u32 {
+        let rk: ResourceKey = key_new(.Item, ri, 0u32)
+        assert StorageLedger.insert(mut lr, rk, 10i64) == 10i64
+        if (ri & 1u32) == 0u32 {
+            assert StorageLedger.extract(mut lr, rk, 10i64) == 10i64
+        }
+        ri += 1u32
+    }
+    StorageLedger.rehash(mut lr, 128u64)
+    assert StorageLedger.get(lr, iron) == 50i64
+    assert StorageLedger.reserved_of(lr, iron) == 30i64
+    assert StorageLedger.available(lr, iron) == 20i64
+    assert StorageLedger.reserved_total(lr) == 30i64
+
+    // Overflow clamping keeps total_amount exact.
+    let lo: StorageLedger = StorageLedger.new()
+    assert StorageLedger.insert(mut lo, iron, I64_MAX - 10i64) == I64_MAX - 10i64
+    assert StorageLedger.insert(mut lo, iron, 100i64) == 10i64
+    assert StorageLedger.total_amount(lo) == I64_MAX
+    assert StorageLedger.insert(mut lo, coal, 1i64) == 0i64
+    assert StorageLedger.unique_count(lo) == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation hot-path budget verification
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    mut src: Inventory,
+    mut dst: Inventory,
+    filter: ResourceFilter,
+    tags: [u32],
+    tlv: [u8],
+    mut ledger: StorageLedger,
+    mut delta_out: Vec<u64>
+) -> bool {
+    let k1: ResourceKey = key_new(.Item, 100u32, 0xABCDu32)
+    let k2: ResourceKey = key_new(.Fluid, 200u32, 0u32)
+    let h: u64 = key_hash(k1) ^ key_hash(key_base(k1))
+    if h == 0u64 && key_id(k2) == 0u32 {
+        return false
+    }
+    if sat_add_i64(I64_MAX, 1i64) != I64_MAX {
+        return false
+    }
+
+    if !meta_validate(tlv, 32u32) || !meta_is_canonical(tlv, 32u32) {
+        return false
+    }
+    if meta_get_i64(tlv, "lvl") != .Some(5i64) {
+        return false
+    }
+    if meta_get_str_bytes(tlv, "tag").is_none() {
+        return false
+    }
+
+    if !matches(filter, stack_new(k1, 10i64), tags) {
+        return false
+    }
+
+    let ins: i64 = Inventory.insert(mut src, k1, 32i64, false)
+    if ins != 32i64 {
+        return false
+    }
+    let ins2: i64 = Inventory.insert_at(mut src, 15u64, k2, 4i64, false)
+    if ins2 != 4i64 || !Inventory.swap_slots(mut src, 15u64, 14u64) {
+        return false
+    }
+    let moved: i64 = move_between(mut src, mut dst, filter, 16i64)
+    if moved != 16i64 {
+        return false
+    }
+    let ext: i64 = Inventory.extract(mut dst, k1, 16i64, true, false)
+    if ext != 16i64 {
+        return false
+    }
+    let popped: ResourceStack = Inventory.extract_at(mut src, 14u64, 4i64, false)
+    if popped.amount != 4i64 {
+        return false
+    }
+    let _: i64 = Inventory.extract(mut src, k1, 16i64, true, false)
+    let _: i64 = Inventory.count_of(src, k1, false)
+    let _: u64 = Inventory.dirty_count(src)
+    Inventory.clear_dirty(mut src)
+    Inventory.clear_dirty(mut dst)
+
+    // Steady-state StorageLedger operations.
+    let li: i64 = StorageLedger.insert(mut ledger, k1, 50i64)
+    if li != 50i64 || StorageLedger.get(ledger, k1) != 150i64 {
+        return false
+    }
+    if !StorageLedger.reserve(mut ledger, k1, 25i64) {
+        return false
+    }
+    if !StorageLedger.unreserve(mut ledger, k1, 10i64) {
+        return false
+    }
+    if !StorageLedger.commit_reserved(mut ledger, k1, 15i64) {
+        return false
+    }
+    let le: i64 = StorageLedger.extract(mut ledger, k1, 35i64)
+    if le != 35i64 || StorageLedger.get(ledger, k1) != 100i64 {
+        return false
+    }
+    let _: u64 = StorageLedger.drain_deltas_into(mut ledger, mut delta_out)
+    true
+}
+
+test "zero_alloc_hot_paths_budget" {
+    let src: Inventory = Inventory.new(16u64, 64i64)
+    let dst: Inventory = Inventory.new(16u64, 64i64)
+    let filter: ResourceFilter = ResourceFilter.allow_all()
+    let tags: [u32; 2] = [1u32, 2u32]
+
+    let w: MetaWriter = MetaWriter.new()
+    MetaWriter.put_i64(mut w, "lvl", 5i64)
+    MetaWriter.put_str(mut w, "tag", "sharp")
+    let tlv: std.bytes.Bytes = MetaWriter.finish(move w)
+
+    let ledger: StorageLedger = StorageLedger.with_capacity(64u64)
+    let k1: ResourceKey = key_new(.Item, 100u32, 0xABCDu32)
+    assert StorageLedger.insert(mut ledger, k1, 100i64) == 100i64
+    StorageLedger.clear_deltas(mut ledger)
+    let delta_out: Vec<u64> = Vec.with_capacity<u64>(64u64)
+
+    assert zero_alloc_hot_paths(
+        mut src,
+        mut dst,
+        filter,
+        tags,
+        tlv.view_of(),
+        mut ledger,
+        mut delta_out
+    )
+    assert delta_out.len() == 1u64
+}

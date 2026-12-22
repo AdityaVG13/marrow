@@ -1,0 +1,345 @@
+namespace cmd
+
+/// Single tab-completion candidate replacing byte range `[start, end)` in the original input.
+pub struct Suggestion {
+    /// Replacement text to insert into the command line.
+    pub text: str
+    /// Inclusive start byte offset in the original input.
+    pub start: u32
+    /// Exclusive end byte offset in the original input.
+    pub end: u32
+    /// Optional short tooltip string (empty when unavailable).
+    pub tooltip: str
+}
+
+priv struct RankedSuggestion {
+    /// Match quality tier (0 = exact prefix, 3 = case-insensitive substring).
+    pub rank: u8
+    /// Inclusive start byte offset in the input.
+    pub start: u32
+    /// Exclusive end byte offset in the input.
+    pub end: u32
+    /// Candidate replacement text.
+    pub text: str
+    /// Optional tooltip description.
+    pub tooltip: str
+}
+
+/// Appends a candidate to `out` if it matches `query` by prefix or substring.
+priv fn push_if_match(
+    mut out: Vec<RankedSuggestion>,
+    candidate: str,
+    tooltip: str,
+    query: str,
+    start: u64,
+    end: u64,
+) {
+    if candidate.len() == 0u64 {
+        return
+    }
+    if match_rank(candidate, query) is .Some(rank) {
+        out.push(RankedSuggestion {
+            rank: rank,
+            start: start.to_u32(),
+            end: end.to_u32(),
+            text: candidate.clone(),
+            tooltip: tooltip.clone(),
+        })
+    }
+}
+
+/// Emits matching suggestions for a single permitted `child` node over `[start, end)`.
+priv fn emit_node_suggestions(
+    child: CmdNode,
+    query: str,
+    start: u64,
+    end: u64,
+    mut out: Vec<RankedSuggestion>,
+) {
+    match child.kind {
+        ArgKind.Literal => {
+            push_if_match(mut out, child.name, child.help, query, start, end)
+        },
+        ArgKind.Bool => {
+            push_if_match(mut out, "true", child.help, query, start, end)
+            push_if_match(mut out, "false", child.help, query, start, end)
+        },
+        ArgKind.Enum => {
+            let ch: [str] = child.enum_choices
+            let i: u64 = 0u64
+            while i < ch.len() {
+                push_if_match(mut out, ch[i], child.help, query, start, end)
+                i += 1u64
+            }
+        },
+        ArgKind.Selector => {
+            let has_help: bool = child.help.len() > 0u64
+            push_if_match(mut out, "@p", if has_help { child.help } else { "Nearest player" }, query, start, end)
+            push_if_match(mut out, "@a", if has_help { child.help } else { "All players" }, query, start, end)
+            push_if_match(mut out, "@r", if has_help { child.help } else { "Random player" }, query, start, end)
+            push_if_match(mut out, "@s", if has_help { child.help } else { "Current entity" }, query, start, end)
+            push_if_match(mut out, "@e", if has_help { child.help } else { "All entities" }, query, start, end)
+        },
+        _ => {},
+    }
+}
+
+/// Recursively collects ranked completion candidates from `node_idx` starting at `raw_pos`.
+priv fn collect_suggestions(
+    tree: CmdTree,
+    node_idx: u32,
+    input: str,
+    raw_pos: u64,
+    perm_level: u8,
+    mut out: Vec<RankedSuggestion>,
+) {
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let pos: u64 = skip_ws_bytes(raw, raw_pos)
+    let nu: u64 = node_idx.to_u64()
+    if nu >= tree.nodes.len() {
+        return
+    }
+    let children: [u32] = tree.nodes[nu].children
+    if pos >= n {
+        let i: u64 = 0u64
+        while i < children.len() {
+            let cu: u64 = children[i].to_u64()
+            if cu < tree.nodes.len() && perm_level >= tree.nodes[cu].min_perm {
+                emit_node_suggestions(tree.nodes[cu], "", n, n, mut out)
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    let tok_end: u64 = scan_non_ws_end(raw, pos)
+    let is_final_token: bool = tok_end >= n
+
+    let i: u64 = 0u64
+    while i < children.len() {
+        let cid: u32 = children[i]
+        let cu: u64 = cid.to_u64()
+        if cu < tree.nodes.len() && perm_level >= tree.nodes[cu].min_perm {
+            let kind: ArgKind = tree.nodes[cu].kind
+            if is_final_token {
+                let query: str = safe_slice(input, pos, n)
+                emit_node_suggestions(tree.nodes[cu], query, pos, n, mut out)
+            } else if kind == ArgKind.Literal {
+                let lit_bytes: [u8] = tree.nodes[cu].name
+                if scan_literal(raw, pos, lit_bytes) is .Some(after) {
+                    if after < n && is_ws(raw[after]) {
+                        collect_suggestions(tree, cid, input, after, perm_level, mut out)
+                    }
+                }
+            } else if kind != ArgKind.Greedy {
+                match parse_one_arg(tree.nodes[cu], input, pos) {
+                    ArgParseOutcome.Matched(_val, after) => {
+                        if after < n && is_ws(raw[after]) {
+                            collect_suggestions(tree, cid, input, after, perm_level, mut out)
+                        }
+                    },
+                    ArgParseOutcome.Failed(_, _, _, _) => {},
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` if `a` should sort strictly before `b`.
+priv fn ranked_lt(a: RankedSuggestion, b: RankedSuggestion) -> bool {
+    if a.rank != b.rank {
+        return a.rank < b.rank
+    }
+    if a.text != b.text {
+        return str_lt(a.text, b.text)
+    }
+    if a.start != b.start {
+        return a.start < b.start
+    }
+    a.end < b.end
+}
+
+/// Computes sorted, deduplicated tab-completion suggestions for `input` at `perm_level`.
+/// Prefix matches sort before substring matches, then ascending by text.
+/// Nodes whose `min_perm` exceeds `perm_level` are excluded and never traversed.
+pub fn suggest(tree: CmdTree, input: str, perm_level: u8) -> Vec<Suggestion> {
+    if tree.nodes.len() == 0u64 {
+        return []
+    }
+    let ranked: Vec<RankedSuggestion> = []
+    let start: u64 = skip_command_prefix(input)
+    collect_suggestions(tree, ROOT_NODE, input, start, perm_level, mut ranked)
+    let count: u64 = ranked.len()
+    if count == 0u64 {
+        return []
+    }
+
+    // Sort an index permutation so `RankedSuggestion` strings are never moved during swap.
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        order.push(i)
+        i += 1u64
+    }
+    // Insertion sort (suggestion lists are small and stable in Blood 0.0.12).
+    let k: u64 = 1u64
+    while k < count {
+        let key_idx: u64 = order[k]
+        let j: u64 = k
+        while j > 0u64 && ranked_lt(ranked[key_idx], ranked[order[j - 1u64]]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+        k += 1u64
+    }
+
+    let out: Vec<Suggestion> = Vec.with_capacity<Suggestion>(count)
+    let m: u64 = 0u64
+    while m < count {
+        let cur: RankedSuggestion = ranked[order[m]]
+        let dup: bool = false
+        if out.len() > 0u64 {
+            let prev: Suggestion = out[out.len() - 1u64]
+            if prev.text == cur.text && prev.start == cur.start && prev.end == cur.end {
+                dup = true
+            }
+        }
+        if !dup {
+            out.push(Suggestion {
+                text: cur.text.clone(),
+                start: cur.start,
+                end: cur.end,
+                tooltip: cur.tooltip.clone(),
+            })
+        }
+        m += 1u64
+    }
+    out
+}
+
+/// Formats one node label for `format_usage`.
+priv fn format_node_label(node: CmdNode) -> str {
+    match node.kind {
+        ArgKind.Literal => node.name.clone(),
+        ArgKind.Enum => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte('<')
+            if node.enum_choices.len() > 0u64 {
+                let i: u64 = 0u64
+                while i < node.enum_choices.len() {
+                    if i > 0u64 {
+                        b.push_byte('|')
+                    }
+                    b.push_str(node.enum_choices[i])
+                    i += 1u64
+                }
+            } else {
+                b.push_str(node.name)
+            }
+            b.push_byte('>')
+            finish_utf8(b)
+        },
+        _ => {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte('<')
+            b.push_str(node.name)
+            b.push_byte('>')
+            finish_utf8(b)
+        },
+    }
+}
+
+/// Recursively collects formatted usage lines under `node_idx` visible at `perm_level`.
+priv fn collect_usage(
+    tree: CmdTree,
+    node_idx: u32,
+    perm_level: u8,
+    mut parts: Vec<str>,
+    mut lines: Vec<str>,
+) {
+    let nu: u64 = node_idx.to_u64()
+    if nu >= tree.nodes.len() {
+        return
+    }
+    let node: CmdNode = tree.nodes[nu]
+    if perm_level < node.min_perm {
+        return
+    }
+    parts.push(format_node_label(node))
+    if node.executable {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_byte('/')
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if i > 0u64 {
+                b.push_byte(' ')
+            }
+            b.push_str(parts[i])
+            i += 1u64
+        }
+        if node.help.len() > 0u64 {
+            b.push_str(" - ")
+            b.push_str(node.help)
+        }
+        lines.push(finish_utf8(b))
+    }
+    let ch: [u32] = node.children
+    let c: u64 = 0u64
+    while c < ch.len() {
+        collect_usage(tree, ch[c], perm_level, mut parts, mut lines)
+        c += 1u64
+    }
+    let _popped: Option<str> = try {
+        .Some(parts.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Formats newline-separated usage lines for `root_literal` visible at `perm_level`.
+/// Strips a single optional leading `/`. When `root_literal` is `""`, formats all permitted root commands.
+/// Returns `""` when the command does not exist or has no executable paths at `perm_level`.
+pub fn format_usage(tree: CmdTree, root_literal: str, perm_level: u8) -> str {
+    if tree.nodes.len() == 0u64 {
+        return ""
+    }
+    let target: str = if root_literal.len() > 0u64 && root_literal.byte(0u64) == '/' {
+        safe_slice(root_literal, 1u64, root_literal.len())
+    } else {
+        root_literal.clone()
+    }
+    let parts: Vec<str> = []
+    let lines: Vec<str> = []
+    if target.len() == 0u64 {
+        let ch: [u32] = tree.nodes[ROOT_NODE.to_u64()].children
+        let i: u64 = 0u64
+        while i < ch.len() {
+            let cid: u32 = ch[i]
+            let cu: u64 = cid.to_u64()
+            if cu < tree.nodes.len() && tree.nodes[cu].kind == ArgKind.Literal {
+                collect_usage(tree, cid, perm_level, mut parts, mut lines)
+            }
+            i += 1u64
+        }
+    } else if CmdTree.find_root(tree, target) is .Some(rid) {
+        collect_usage(tree, rid, perm_level, mut parts, mut lines)
+    } else {
+        return ""
+    }
+    if lines.len() == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < lines.len() {
+        if k > 0u64 {
+            out.push_byte('\n')
+        }
+        out.push_str(lines[k])
+        k += 1u64
+    }
+    finish_utf8(out)
+}

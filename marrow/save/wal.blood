@@ -1,0 +1,322 @@
+namespace save
+
+// Append-only write-ahead log (WAL) record layout (20-byte header + 4-byte-padded payload):
+//   0..4              len      u32 LE  exact unpadded payload length in bytes
+//   4..12             seq      u64 LE  sequence number
+//   12..14            kind     u16 LE  record kind discriminant
+//   14..16            flags    u16 LE  record flags
+//   16..20            crc32    u32 LE  IEEE CRC-32 over header[0..16] || padded_payload
+//   20..20+len        payload  [u8]    raw record payload
+//   20+len..20+pad    pad      [u8]    0..3 zero bytes aligning total record length to 4 bytes
+
+/// Fixed byte size of one WAL record header.
+pub const WAL_HEADER_BYTES: u64 = 20u64
+
+/// Reserved `kind` tag emitted by `wal_compact` for the leading checkpoint snapshot record.
+pub const WAL_KIND_SNAPSHOT: u16 = 0xFFFFu16
+
+/// Flag bit indicating a WAL record carries a compacted base snapshot.
+pub const WAL_FLAG_SNAPSHOT: u16 = 1u16 << 0u16
+
+priv const WAL_CRC_OFF: u64 = 16u64
+
+/// Single decoded WAL record returned inside `WalReplay.entries`.
+pub struct WalEntry {
+    /// Byte offset where this record began in the replayed WAL stream.
+    pub offset: u64,
+    /// Sequence number written into the record header.
+    pub seq: u64,
+    /// Caller-defined record kind discriminant (or `WAL_KIND_SNAPSHOT`).
+    pub kind: u16,
+    /// Record flag bitmask (for example `WAL_FLAG_SNAPSHOT`).
+    pub flags: u16,
+    /// Owned, checksum-verified payload bytes (excluding trailing alignment padding).
+    pub payload: Vec<u8>,
+}
+
+/// Zero-copy span descriptor for one validated WAL record inside an external byte buffer.
+@derive(Copy, Eq)
+pub struct WalSpan {
+    /// Sequence number written into the record header.
+    pub seq: u64,
+    /// Record kind discriminant.
+    pub kind: u16,
+    /// Record flag bitmask.
+    pub flags: u16,
+    /// Byte offset of the unpadded payload inside the WAL buffer.
+    pub payload_off: u64,
+    /// Exact unpadded payload length in bytes.
+    pub payload_len: u32,
+    /// Byte offset immediately following the 4-byte-padded record.
+    pub next_off: u64,
+}
+
+/// Outcome of replaying a WAL stream up to EOF or the first torn/corrupt record.
+pub struct WalReplay {
+    /// Every intact, checksum-verified contiguous record starting at offset `0`.
+    pub entries: Vec<WalEntry>,
+    /// Byte length of the valid contiguous prefix (truncate the WAL file here before resuming writes).
+    pub valid_bytes: u64,
+    /// `true` when replay stopped because trailing bytes formed an incomplete record (torn write).
+    pub truncated_tail: bool,
+    /// `true` when replay stopped because a complete record failed CRC-32 or zero-padding validation.
+    pub has_corruption: bool,
+    /// Byte offset where replay stopped; equals `raw.len()` when clean, otherwise equals `valid_bytes`.
+    pub corrupt_offset: u64,
+}
+
+/// Growable in-memory write-ahead log buffer wrapping `std.bytes.Bytes`.
+pub struct WalLog {
+    priv buf: std.bytes.Bytes,
+}
+
+/// Creates an empty `WalLog`.
+pub fn WalLog.new() -> WalLog {
+    WalLog { buf: std.bytes.Bytes.new() }
+}
+
+/// Creates an empty `WalLog` pre-sized to hold at least `cap` bytes.
+pub fn WalLog.with_capacity(cap: u64) -> WalLog {
+    WalLog { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Returns the current encoded byte length of the log.
+pub fn WalLog.len(log: WalLog) -> u64 {
+    log.buf.len()
+}
+
+/// Borrows the encoded log bytes without copying.
+pub fn WalLog.as_bytes(log: WalLog) -> [u8] from { log } {
+    log.buf.view_of()
+}
+
+/// Appends one checksummed record with `flags = 0` to the log.
+pub fn WalLog.append(mut log: WalLog, seq: u64, kind: u16, payload: [u8]) {
+    wal_append(mut log.buf, seq, kind, payload)
+}
+
+/// Appends one checksummed record with explicit `flags` to the log.
+pub fn WalLog.append_flags(mut log: WalLog, seq: u64, kind: u16, flags: u16, payload: [u8]) {
+    wal_append_flags(mut log.buf, seq, kind, flags, payload)
+}
+
+/// Consumes the `WalLog` and returns its backing byte vector.
+pub fn WalLog.into_vec(move log: WalLog) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move log.buf)
+}
+
+/// Appends a single checksummed, 4-byte-aligned WAL record with explicit `flags` to `buf`.
+///
+/// Traps if `payload.len()` exceeds `u32` maximum length (`4 GiB - 1`).
+pub fn wal_append_flags(
+    mut buf: std.bytes.Bytes,
+    seq: u64,
+    kind: u16,
+    flags: u16,
+    payload: [u8],
+) {
+    let plen: u64 = payload.len()
+    assert plen <= U32_MAX_U64
+    let padded: u64 = align4(plen)
+    let pad: u64 = padded - plen
+    buf.reserve(WAL_HEADER_BYTES + padded)
+    let start: u64 = buf.len()
+
+    buf.push_u32_le(plen.to_u32())
+    buf.push_u64_le(seq)
+    buf.push_u16_le(kind)
+    buf.push_u16_le(flags)
+    buf.push_u32_le(0u32)
+    if plen > 0u64 {
+        buf.push_bytes(payload)
+    }
+    let i: u64 = 0u64
+    while i < pad {
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+
+    let c0: u32 = std.hash.crc32(buf.view_range(start, start + WAL_CRC_OFF))
+    let c1: u32 = if padded > 0u64 {
+        std.hash.crc32_from(c0, buf.view_range(start + WAL_HEADER_BYTES, start + WAL_HEADER_BYTES + padded))
+    } else {
+        c0
+    }
+    buf.put_u32_le(start + WAL_CRC_OFF, c1)
+}
+
+/// Appends a single checksummed, 4-byte-aligned WAL record (`flags = 0`) to `buf`.
+pub fn wal_append(mut buf: std.bytes.Bytes, seq: u64, kind: u16, payload: [u8]) {
+    wal_append_flags(mut buf, seq, kind, 0u16, payload)
+}
+
+/// Validates and decodes the single WAL record starting at byte offset `pos` without allocating.
+///
+/// Fails with `SaveError.Truncated` if fewer bytes remain than required for the header or padded
+/// payload, or `SaveError.BadChecksum` if the CRC-32 mismatches or any alignment pad byte is non-zero.
+/// Returns `.None` when `pos == raw.len()`.
+pub fn wal_next(raw: [u8], pos: u64) -> Option<WalSpan> fails { SaveError } {
+    let total: u64 = raw.len()
+    if pos > total {
+        fail SaveError.BadHeader
+    }
+    if pos == total {
+        return .None
+    }
+    let rem: u64 = total - pos
+    if rem < WAL_HEADER_BYTES {
+        fail SaveError.Truncated
+    }
+    let plen_u32: u32 = wire.get_u32_le(raw, pos)
+    let plen: u64 = plen_u32.to_u64()
+    let padded: u64 = align4(plen)
+    if rem - WAL_HEADER_BYTES < padded {
+        fail SaveError.Truncated
+    }
+    let payload_off: u64 = pos + WAL_HEADER_BYTES
+    let next_off: u64 = payload_off + padded
+    let pad_pos: u64 = payload_off + plen
+    while pad_pos < next_off {
+        if raw[pad_pos] != 0u8 {
+            fail SaveError.BadChecksum
+        }
+        pad_pos += 1u64
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, pos + WAL_CRC_OFF)
+    let c0: u32 = std.hash.crc32(raw[pos..pos + WAL_CRC_OFF])
+    let actual_crc: u32 = if padded > 0u64 {
+        std.hash.crc32_from(c0, raw[payload_off..next_off])
+    } else {
+        c0
+    }
+    if stored_crc != actual_crc {
+        fail SaveError.BadChecksum
+    }
+    .Some(WalSpan {
+        seq: wire.get_u64_le(raw, pos + 4u64),
+        kind: wire.get_u16_le(raw, pos + 12u64),
+        flags: wire.get_u16_le(raw, pos + 14u64),
+        payload_off: payload_off,
+        payload_len: plen_u32,
+        next_off: next_off,
+    })
+}
+
+/// Replays every contiguous valid record from the start of `raw`, stopping cleanly at the first
+/// torn tail write or corrupt record without panicking.
+pub fn wal_replay(raw: [u8]) -> WalReplay {
+    let entries: Vec<WalEntry> = Vec.new<WalEntry>()
+    let pos: u64 = 0u64
+    let truncated_tail: bool = false
+    let has_corruption: bool = false
+    let total: u64 = raw.len()
+    let corrupt_offset: u64 = total
+
+    while pos < total {
+        let step: Result<Option<WalSpan>, SaveError> = try wal_next(raw, pos)
+        match step {
+            .Ok { value } => match value {
+                .None => break,
+                .Some { value } => {
+                    let span: WalSpan = value
+                    let end: u64 = span.payload_off + span.payload_len.to_u64()
+                    entries.push(WalEntry {
+                        offset: pos,
+                        seq: span.seq,
+                        kind: span.kind,
+                        flags: span.flags,
+                        payload: copy_slice_to_vec(raw[span.payload_off..end]),
+                    })
+                    pos = span.next_off
+                },
+            },
+            .Err { error } => {
+                match error {
+                    .Truncated => {
+                        truncated_tail = true
+                    },
+                    _ => {
+                        has_corruption = true
+                    },
+                }
+                corrupt_offset = pos
+                break
+            },
+        }
+    }
+
+    WalReplay {
+        entries: move entries,
+        valid_bytes: pos,
+        truncated_tail: truncated_tail,
+        has_corruption: has_corruption,
+        corrupt_offset: corrupt_offset,
+    }
+}
+
+/// Builds a compacted WAL starting with a `WAL_KIND_SNAPSHOT` checkpoint record at `snapshot_seq`,
+/// followed by every entry in `tail_entries` with its original `seq`, `kind`, `flags`, and payload.
+pub fn wal_compact_at(snapshot_seq: u64, snapshot: [u8], tail_entries: [WalEntry]) -> Vec<u8> {
+    let est: u64 = WAL_HEADER_BYTES + align4(snapshot.len())
+    let i: u64 = 0u64
+    while i < tail_entries.len() {
+        est += WAL_HEADER_BYTES + align4(tail_entries[i].payload.len())
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    wal_append_flags(mut out, snapshot_seq, WAL_KIND_SNAPSHOT, WAL_FLAG_SNAPSHOT, snapshot)
+    i = 0u64
+    while i < tail_entries.len() {
+        wal_append_flags(
+            mut out,
+            tail_entries[i].seq,
+            tail_entries[i].kind,
+            tail_entries[i].flags,
+            tail_entries[i].payload.view_of(),
+        )
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a compacted WAL starting with a `WAL_KIND_SNAPSHOT` record followed by `tail_entries`.
+///
+/// The snapshot record receives sequence number `tail_entries[0].seq - 1` when `tail_entries` is
+/// non-empty and its first sequence number is positive, or `0` otherwise.
+pub fn wal_compact(snapshot: [u8], tail_entries: [WalEntry]) -> Vec<u8> {
+    let snap_seq: u64 = if tail_entries.len() > 0u64 && tail_entries[0u64].seq > 0u64 {
+        tail_entries[0u64].seq - 1u64
+    } else {
+        0u64
+    }
+    wal_compact_at(snap_seq, snapshot, tail_entries)
+}
+
+/// Returns a compacted WAL containing the checkpoint at `snapshot_seq` plus only those entries from
+/// `entries` whose `seq > snapshot_seq`.
+pub fn wal_compact_after(snapshot_seq: u64, snapshot: [u8], entries: [WalEntry]) -> Vec<u8> {
+    let est: u64 = WAL_HEADER_BYTES + align4(snapshot.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].seq > snapshot_seq {
+            est += WAL_HEADER_BYTES + align4(entries[i].payload.len())
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    wal_append_flags(mut out, snapshot_seq, WAL_KIND_SNAPSHOT, WAL_FLAG_SNAPSHOT, snapshot)
+    i = 0u64
+    while i < entries.len() {
+        if entries[i].seq > snapshot_seq {
+            wal_append_flags(
+                mut out,
+                entries[i].seq,
+                entries[i].kind,
+                entries[i].flags,
+                entries[i].payload.view_of(),
+            )
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

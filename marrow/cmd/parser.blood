@@ -1,0 +1,1171 @@
+namespace cmd
+
+/// Selector kind for `@p` (nearest player).
+pub const SEL_NEAREST: u8 = 0u8
+
+/// Selector kind for `@a` (all players).
+pub const SEL_ALL_PLAYERS: u8 = 1u8
+
+/// Selector kind for `@r` (random player).
+pub const SEL_RANDOM: u8 = 2u8
+
+/// Selector kind for `@s` (executing entity).
+pub const SEL_SELF: u8 = 3u8
+
+/// Selector kind for `@e` (all entities).
+pub const SEL_ENTITIES: u8 = 4u8
+
+priv const PRIO_GENERIC: u8 = 1u8
+priv const PRIO_INCOMPLETE: u8 = 2u8
+priv const PRIO_TRAILING: u8 = 3u8
+priv const PRIO_BAD_ARG: u8 = 4u8
+priv const PRIO_RANGE: u8 = 5u8
+priv const PRIO_PERM: u8 = 6u8
+
+/// Single coordinate axis value, optionally relative (`~`) or local (`^`).
+@derive(Copy, Eq)
+pub struct Coord {
+    /// Coordinate magnitude or offset (`0.0` for bare `~` or `^`).
+    pub val: f64
+    /// `true` when prefixed with `~` (relative to executor world position).
+    pub relative: bool
+    /// `true` when prefixed with `^` (relative to executor local look axes).
+    pub local: bool
+}
+
+/// Zero-allocation result returned by `scan_coord` and `scan_block_coord`.
+@derive(Copy, Eq)
+pub struct ScannedCoord {
+    /// Parsed coordinate value and axis flags.
+    pub coord: Coord
+    /// Exclusive end byte offset in the scanned slice.
+    pub end: u64
+}
+
+/// Parsed entity target selector (`@p`, `@a`, `@r`, `@s`, `@e`) with optional `[...]` filter arguments.
+pub struct Selector {
+    /// Selector kind constant (`SEL_NEAREST` through `SEL_ENTITIES`).
+    pub kind: u8
+    /// Value of `type=...` filter (empty when omitted).
+    pub type_filter: str
+    /// Value of `limit=...` filter (`.None` when omitted).
+    pub limit: Option<u32>
+    /// Value of `sort=...` filter (`nearest`, `furthest`, `random`, or `arbitrary`; empty when omitted).
+    pub sort: str
+    /// Inclusive lower distance bound from `distance=...` (`.None` when omitted).
+    pub min_dist: Option<f64>
+    /// Inclusive upper distance bound from `distance=...` (`.None` when omitted).
+    pub max_dist: Option<f64>
+}
+
+/// Typed value extracted for a matched non-literal command argument.
+pub enum ParsedArg {
+    /// Boolean value (`true` or `false`).
+    Bool(bool),
+    /// Signed 32-bit integer value.
+    Int(i32),
+    /// Signed 64-bit integer value.
+    Long(i64),
+    /// Finite 32-bit floating-point value.
+    Float(f32),
+    /// Finite 64-bit floating-point value.
+    Double(f64),
+    /// Unquoted word token.
+    Word(str),
+    /// Unescaped quoted string (or single unquoted word).
+    Quoted(str),
+    /// Remaining text consumed to the end of the input.
+    Greedy(str),
+    /// Validated `namespace:path` resource identifier.
+    Ident(str),
+    /// Three integer coordinates `(x, y, z)`.
+    BlockPos(Coord, Coord, Coord),
+    /// Three floating-point coordinates `(x, y, z)`.
+    Vec3(Coord, Coord, Coord),
+    /// Parsed entity target selector.
+    Selector(Selector),
+    /// Matched enum choice text.
+    Enum(str),
+}
+
+/// Outcome of calling `parse`.
+pub struct ParseResult {
+    /// `true` when the input matched an executable node permitted for the caller.
+    pub ok: bool
+    /// Matched node's `handler_id` when `ok` is `true`, or `NO_HANDLER` on failure.
+    pub handler_id: u32
+    /// Parsed non-literal argument values in left-to-right order (empty on failure).
+    pub args: Vec<ParsedArg>
+    /// Byte offset into the original `input` where the failure occurred (`0` on success).
+    pub err_pos: u32
+    /// Human-readable diagnostic message (empty on success).
+    pub err_msg: str
+    /// Byte length of the offending token or span (`0` on success).
+    pub err_len: u32
+}
+
+priv struct BestErr {
+    /// Whether an error has been recorded.
+    pub has: bool
+    /// Byte offset of the best error.
+    pub pos: u64
+    /// Byte length of the offending span.
+    pub len: u64
+    /// Priority tie-breaker at equal byte offset.
+    pub prio: u8
+    /// Diagnostic text for the best error.
+    pub msg: str
+}
+
+priv enum ArgParseOutcome {
+    Matched(ParsedArg, u64),
+    Failed(u64, u64, u8, str),
+}
+
+priv fn update_err(mut best: BestErr, pos: u64, len: u64, prio: u8, msg: str) {
+    if !best.has || pos > best.pos || (pos == best.pos && prio > best.prio) {
+        best.has = true
+        best.pos = pos
+        best.len = len
+        best.prio = prio
+        best.msg = msg.clone()
+    }
+}
+
+/// Checks that `raw[start..end]` matches `[+-]?[0-9]+` with zero allocations.
+priv fn is_valid_int_bytes(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    let first: u8 = raw[i]
+    if first == '+' || first == '-' {
+        i += 1u64
+        if i >= end {
+            return false
+        }
+    }
+    while i < end {
+        if !is_digit(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks that `raw[start..end]` matches `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?` with zero allocations.
+priv fn is_valid_float_bytes(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    if raw[i] == '+' || raw[i] == '-' {
+        i += 1u64
+        if i >= end {
+            return false
+        }
+    }
+    let has_digits: bool = false
+    while i < end && is_digit(raw[i]) {
+        has_digits = true
+        i += 1u64
+    }
+    if i < end && raw[i] == '.' {
+        i += 1u64
+        while i < end && is_digit(raw[i]) {
+            has_digits = true
+            i += 1u64
+        }
+    }
+    if !has_digits {
+        return false
+    }
+    if i < end && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        if i < end && (raw[i] == '+' || raw[i] == '-') {
+            i += 1u64
+        }
+        let has_exp: bool = false
+        while i < end && is_digit(raw[i]) {
+            has_exp = true
+            i += 1u64
+        }
+        if !has_exp {
+            return false
+        }
+    }
+    i == end
+}
+
+/// Parses an ASCII signed 32-bit integer from `raw[start..end]` with zero allocations.
+priv fn parse_i32_ascii(raw: [u8], start: u64, end: u64) -> Option<i32> {
+    if !is_valid_int_bytes(raw, start, end) {
+        return .None
+    }
+    let i: u64 = start
+    let neg: bool = false
+    if raw[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if raw[i] == '+' {
+        i += 1u64
+    }
+    let limit: u64 = if neg { 2147483648u64 } else { 2147483647u64 }
+    let acc: u64 = 0u64
+    while i < end {
+        let d: u64 = (raw[i] - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 2147483648u64 {
+            return .Some(-2147483647i32 - 1i32)
+        }
+        return .Some(0i32 - acc.to_i32())
+    }
+    .Some(acc.to_i32())
+}
+
+/// Parses a finite ASCII decimal float from `raw[start..end]` with zero allocations.
+priv fn parse_f64_ascii(raw: [u8], start: u64, end: u64) -> Option<f64> {
+    if !is_valid_float_bytes(raw, start, end) {
+        return .None
+    }
+    let i: u64 = start
+    let neg: bool = false
+    if raw[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if raw[i] == '+' {
+        i += 1u64
+    }
+    let mant: u64 = 0u64
+    let sig: u32 = 0u32
+    let exp10: i64 = 0i64
+    while i < end && is_digit(raw[i]) {
+        let d: u64 = (raw[i] - '0').to_u64()
+        if sig == 0u32 && d == 0u64 {
+            // Skip leading integer zeros.
+        } else if sig < 18u32 {
+            mant = mant * 10u64 + d
+            sig += 1u32
+        } else if exp10 < 1000000i64 {
+            exp10 += 1i64
+        }
+        i += 1u64
+    }
+    if i < end && raw[i] == '.' {
+        i += 1u64
+        while i < end && is_digit(raw[i]) {
+            let d: u64 = (raw[i] - '0').to_u64()
+            if sig == 0u32 && d == 0u64 {
+                if exp10 > -1000000i64 {
+                    exp10 -= 1i64
+                }
+            } else if sig < 18u32 {
+                mant = mant * 10u64 + d
+                sig += 1u32
+                if exp10 > -1000000i64 {
+                    exp10 -= 1i64
+                }
+            }
+            i += 1u64
+        }
+    }
+    if i < end && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        let eneg: bool = false
+        if raw[i] == '-' {
+            eneg = true
+            i += 1u64
+        } else if raw[i] == '+' {
+            i += 1u64
+        }
+        let eabs: i64 = 0i64
+        while i < end && is_digit(raw[i]) {
+            let d: i64 = (raw[i] - '0').to_i64()
+            if eabs < 1000000i64 {
+                eabs = eabs * 10i64 + d
+            }
+            i += 1u64
+        }
+        if eneg {
+            exp10 -= eabs
+        } else {
+            exp10 += eabs
+        }
+    }
+    if mant == 0u64 {
+        return .Some(0.0f64)
+    }
+    if exp10 > 310i64 {
+        return .None
+    }
+    if exp10 < -350i64 {
+        return .Some(0.0f64)
+    }
+    let val: f64 = mant.to_f64()
+    if exp10 > 0i64 {
+        let rem: i64 = exp10
+        while rem >= 22i64 {
+            val = val * 1.0e22f64
+            rem -= 22i64
+        }
+        if rem >= 16i64 {
+            val = val * 1.0e16f64
+            rem -= 16i64
+        }
+        if rem >= 8i64 {
+            val = val * 1.0e8f64
+            rem -= 8i64
+        }
+        if rem >= 4i64 {
+            val = val * 1.0e4f64
+            rem -= 4i64
+        }
+        if rem >= 2i64 {
+            val = val * 1.0e2f64
+            rem -= 2i64
+        }
+        if rem >= 1i64 {
+            val = val * 10.0f64
+        }
+    } else if exp10 < 0i64 {
+        let rem: i64 = 0i64 - exp10
+        while rem >= 22i64 {
+            val = val / 1.0e22f64
+            rem -= 22i64
+        }
+        if rem >= 16i64 {
+            val = val / 1.0e16f64
+            rem -= 16i64
+        }
+        if rem >= 8i64 {
+            val = val / 1.0e8f64
+            rem -= 8i64
+        }
+        if rem >= 4i64 {
+            val = val / 1.0e4f64
+            rem -= 4i64
+        }
+        if rem >= 2i64 {
+            val = val / 1.0e2f64
+            rem -= 2i64
+        }
+        if rem >= 1i64 {
+            val = val / 10.0f64
+        }
+    }
+    if !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(if neg { 0.0f64 - val } else { val })
+}
+
+/// Scans an exact `lit` token at `pos` ending at whitespace or EOF, with zero heap allocations.
+pub fn scan_literal(raw: [u8], pos: u64, lit: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    let llen: u64 = lit.len()
+    if llen == 0u64 || pos > n || llen > n - pos {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < llen {
+        if raw[pos + i] != lit[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    let end: u64 = pos + llen
+    if end < n && !is_ws(raw[end]) {
+        return .None
+    }
+    .Some(end)
+}
+
+/// Scans a strict `namespace:path` identifier at `pos` ending at whitespace or EOF, with zero heap allocations.
+/// Namespace allows `[a-z0-9_.-]+`; path allows `[a-z0-9_./-]+`.
+pub fn scan_ident(raw: [u8], pos: u64) -> Option<u64> {
+    let n: u64 = raw.len()
+    if pos >= n {
+        return .None
+    }
+    let i: u64 = pos
+    while i < n && is_ns_byte(raw[i]) {
+        i += 1u64
+    }
+    if i == pos || i >= n || raw[i] != ':' {
+        return .None
+    }
+    i += 1u64
+    let path_start: u64 = i
+    while i < n && is_path_byte(raw[i]) {
+        i += 1u64
+    }
+    if i == path_start {
+        return .None
+    }
+    if i < n && !is_ws(raw[i]) {
+        return .None
+    }
+    .Some(i)
+}
+
+/// Scans a single floating-point coordinate (`~`, `^`, or absolute) at `pos` with zero heap allocations.
+pub fn scan_coord(raw: [u8], pos: u64) -> Option<ScannedCoord> {
+    let n: u64 = raw.len()
+    if pos >= n || is_ws(raw[pos]) {
+        return .None
+    }
+    let end: u64 = scan_non_ws_end(raw, pos)
+    let first: u8 = raw[pos]
+    let relative: bool = first == '~'
+    let local: bool = first == '^'
+    let num_start: u64 = if relative || local { pos + 1u64 } else { pos }
+    if num_start == end {
+        if relative || local {
+            return .Some(ScannedCoord {
+                coord: Coord { val: 0.0f64, relative: relative, local: local },
+                end: end,
+            })
+        }
+        return .None
+    }
+    match parse_f64_ascii(raw, num_start, end) {
+        .Some(v) => .Some(ScannedCoord {
+            coord: Coord { val: v, relative: relative, local: local },
+            end: end,
+        }),
+        .None => .None,
+    }
+}
+
+/// Scans a single integer block coordinate (`~`, `^`, or absolute) at `pos` with zero heap allocations.
+pub fn scan_block_coord(raw: [u8], pos: u64) -> Option<ScannedCoord> {
+    let n: u64 = raw.len()
+    if pos >= n || is_ws(raw[pos]) {
+        return .None
+    }
+    let end: u64 = scan_non_ws_end(raw, pos)
+    let first: u8 = raw[pos]
+    let relative: bool = first == '~'
+    let local: bool = first == '^'
+    let num_start: u64 = if relative || local { pos + 1u64 } else { pos }
+    if num_start == end {
+        if relative || local {
+            return .Some(ScannedCoord {
+                coord: Coord { val: 0.0f64, relative: relative, local: local },
+                end: end,
+            })
+        }
+        return .None
+    }
+    match parse_i32_ascii(raw, num_start, end) {
+        .Some(v) => .Some(ScannedCoord {
+            coord: Coord { val: v.to_f64(), relative: relative, local: local },
+            end: end,
+        }),
+        .None => .None,
+    }
+}
+
+/// Scans a quoted string (`"..."` with `\"` and `\\`) starting at `pos`, returning `(unescaped, end)`.
+priv fn parse_quoted_only(input: str, pos: u64) -> ArgParseOutcome {
+    let n: u64 = input.len()
+    let i: u64 = pos + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if i >= n {
+            return ArgParseOutcome.Failed(pos, n - pos, PRIO_BAD_ARG, "unterminated quoted string")
+        }
+        let c: u8 = input.byte(i)
+        if c == '"' {
+            let after: u64 = i + 1u64
+            if after < n && !is_ws(input.byte(after)) {
+                return ArgParseOutcome.Failed(after, 1u64, PRIO_BAD_ARG, "expected whitespace after closing quote")
+            }
+            return ArgParseOutcome.Matched(ParsedArg.Quoted(finish_utf8(buf)), after)
+        }
+        if c == '\\' {
+            let esc_pos: u64 = i
+            i += 1u64
+            if i >= n {
+                return ArgParseOutcome.Failed(pos, n - pos, PRIO_BAD_ARG, "unterminated quoted string")
+            }
+            let esc: u8 = input.byte(i)
+            if esc == '"' {
+                buf.push_byte('"')
+            } else if esc == '\\' {
+                buf.push_byte('\\')
+            } else {
+                return ArgParseOutcome.Failed(esc_pos, 2u64, PRIO_BAD_ARG, "invalid escape sequence")
+            }
+            i += 1u64
+        } else {
+            buf.push_byte(c)
+            i += 1u64
+        }
+    }
+}
+
+/// Parses an unquoted word token starting at `pos` (rejecting embedded `"`).
+priv fn scan_word_end(raw: [u8], pos: u64) -> Option<u64> {
+    let n: u64 = raw.len()
+    if pos >= n || is_ws(raw[pos]) || raw[pos] == '"' {
+        return .None
+    }
+    let i: u64 = pos
+    while i < n && !is_ws(raw[i]) {
+        if raw[i] == '"' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(i)
+}
+
+/// Returns `true` if `raw[start..end]` is a valid selector entity type filter (optional `!`, optional `#`, path or `ns:path`).
+priv fn is_valid_type_filter(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    if raw[i] == '!' {
+        i += 1u64
+    }
+    if i < end && raw[i] == '#' {
+        i += 1u64
+    }
+    if i >= end {
+        return false
+    }
+    let seg_start: u64 = i
+    let saw_colon: bool = false
+    let saw_slash_before_colon: bool = false
+    while i < end {
+        let c: u8 = raw[i]
+        if c == ':' {
+            if saw_colon || saw_slash_before_colon || i == seg_start {
+                return false
+            }
+            saw_colon = true
+            i += 1u64
+            seg_start = i
+            continue
+        }
+        if !is_path_byte(c) {
+            return false
+        }
+        if !saw_colon && c == '/' {
+            saw_slash_before_colon = true
+        }
+        i += 1u64
+    }
+    i > seg_start
+}
+
+/// Validates and parses a selector `distance` value (`a`, `a..`, `..b`, `a..b`) at `raw[start..end]`.
+priv fn parse_distance_range(raw: [u8], start: u64, end: u64) -> Option<(Option<f64>, Option<f64>)> {
+    if start >= end {
+        return .None
+    }
+    let dot_pos: Option<u64> = .None
+    let i: u64 = start
+    while i + 1u64 < end {
+        if raw[i] == '.' && raw[i + 1u64] == '.' {
+            dot_pos = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match dot_pos {
+        .None => {
+            match parse_f64_ascii(raw, start, end) {
+                .Some(v) => {
+                    if v < 0.0f64 {
+                        .None
+                    } else {
+                        .Some((.Some(v), .Some(v)))
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .Some(dp) => {
+            let has_lo: bool = dp > start
+            let has_hi: bool = dp + 2u64 < end
+            if !has_lo && !has_hi {
+                return .None
+            }
+            let lo: Option<f64> = .None
+            if has_lo {
+                match parse_f64_ascii(raw, start, dp) {
+                    .Some(v) => {
+                        if v < 0.0f64 {
+                            return .None
+                        }
+                        lo = .Some(v)
+                    },
+                    .None => return .None,
+                }
+            }
+            let hi: Option<f64> = .None
+            if has_hi {
+                match parse_f64_ascii(raw, dp + 2u64, end) {
+                    .Some(v) => {
+                        if v < 0.0f64 {
+                            return .None
+                        }
+                        hi = .Some(v)
+                    },
+                    .None => return .None,
+                }
+            }
+            if lo is .Some(lv) {
+                if hi is .Some(hv) {
+                    if lv > hv {
+                        return .None
+                    }
+                }
+            }
+            .Some((lo, hi))
+        },
+    }
+}
+
+/// Parses a target entity selector (`@p`, `@a`, `@r`, `@s`, `@e`) and optional `[...]` filter list.
+priv fn parse_selector(input: str, pos: u64) -> ArgParseOutcome {
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    if pos >= n || raw[pos] != '@' {
+        let end: u64 = scan_non_ws_end(raw, pos)
+        return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected selector (@p, @a, @r, @s, or @e)")
+    }
+    if pos + 1u64 >= n {
+        return ArgParseOutcome.Failed(pos, 1u64, PRIO_BAD_ARG, "incomplete selector")
+    }
+    let ch: u8 = raw[pos + 1u64]
+    let kind: u8 = if ch == 'p' {
+        SEL_NEAREST
+    } else if ch == 'a' {
+        SEL_ALL_PLAYERS
+    } else if ch == 'r' {
+        SEL_RANDOM
+    } else if ch == 's' {
+        SEL_SELF
+    } else if ch == 'e' {
+        SEL_ENTITIES
+    } else {
+        return ArgParseOutcome.Failed(pos, 2u64, PRIO_BAD_ARG, "unknown selector (expected @p, @a, @r, @s, or @e)")
+    }
+    let i: u64 = pos + 2u64
+    let type_filter: str = ""
+    let limit: Option<u32> = .None
+    let sort: str = ""
+    let min_dist: Option<f64> = .None
+    let max_dist: Option<f64> = .None
+    if i < n && raw[i] == '[' {
+        let open_pos: u64 = i
+        i += 1u64
+        i = skip_ws_bytes(raw, i)
+        if i < n && raw[i] == ']' {
+            i += 1u64
+        } else {
+            loop {
+                i = skip_ws_bytes(raw, i)
+                if i >= n {
+                    return ArgParseOutcome.Failed(open_pos, n - open_pos, PRIO_BAD_ARG, "unterminated selector options")
+                }
+                let key_start: u64 = i
+                while i < n && raw[i] != '=' && raw[i] != ',' && raw[i] != ']' && !is_ws(raw[i]) {
+                    i += 1u64
+                }
+                let key_end: u64 = i
+                if key_start == key_end {
+                    return ArgParseOutcome.Failed(key_start, 1u64, PRIO_BAD_ARG, "expected selector option name")
+                }
+                i = skip_ws_bytes(raw, i)
+                if i >= n || raw[i] != '=' {
+                    let elen: u64 = if i < n { 1u64 } else { 0u64 }
+                    return ArgParseOutcome.Failed(i, elen, PRIO_BAD_ARG, "expected '=' after selector option")
+                }
+                i += 1u64
+                i = skip_ws_bytes(raw, i)
+                let val_start: u64 = i
+                while i < n && raw[i] != ',' && raw[i] != ']' && !is_ws(raw[i]) {
+                    i += 1u64
+                }
+                let val_end: u64 = i
+                if val_start == val_end {
+                    let elen: u64 = if i < n { 1u64 } else { 0u64 }
+                    return ArgParseOutcome.Failed(val_start, elen, PRIO_BAD_ARG, "expected value for selector option")
+                }
+                let key: str = safe_slice(input, key_start, key_end)
+                if key == "type" {
+                    if !is_valid_type_filter(raw, val_start, val_end) {
+                        return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector type filter")
+                    }
+                    type_filter = safe_slice(input, val_start, val_end)
+                } else if key == "limit" {
+                    match parse_i32_ascii(raw, val_start, val_end) {
+                        .Some(lv) => {
+                            if lv < 1i32 {
+                                return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_RANGE, "selector limit must be at least 1")
+                            }
+                            limit = .Some(lv.to_u32())
+                        },
+                        .None => return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector limit"),
+                    }
+                } else if key == "sort" {
+                    let sv: str = safe_slice(input, val_start, val_end)
+                    if sv != "nearest" && sv != "furthest" && sv != "random" && sv != "arbitrary" {
+                        return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector sort (expected nearest, furthest, random, or arbitrary)")
+                    }
+                    sort = move sv
+                } else if key == "distance" {
+                    match parse_distance_range(raw, val_start, val_end) {
+                        .Some((lo, hi)) => {
+                            min_dist = lo
+                            max_dist = hi
+                        },
+                        .None => return ArgParseOutcome.Failed(val_start, val_end - val_start, PRIO_BAD_ARG, "invalid selector distance range"),
+                    }
+                } else {
+                    return ArgParseOutcome.Failed(key_start, key_end - key_start, PRIO_BAD_ARG, "unknown selector option")
+                }
+                i = skip_ws_bytes(raw, i)
+                if i >= n {
+                    return ArgParseOutcome.Failed(open_pos, n - open_pos, PRIO_BAD_ARG, "unterminated selector options")
+                }
+                if raw[i] == ',' {
+                    i += 1u64
+                } else if raw[i] == ']' {
+                    i += 1u64
+                    break
+                } else {
+                    return ArgParseOutcome.Failed(i, 1u64, PRIO_BAD_ARG, "expected ',' or ']' in selector")
+                }
+            }
+        }
+    }
+    if i < n && !is_ws(raw[i]) {
+        let end: u64 = scan_non_ws_end(raw, i)
+        return ArgParseOutcome.Failed(i, end - i, PRIO_BAD_ARG, "expected whitespace after selector")
+    }
+    ArgParseOutcome.Matched(
+        ParsedArg.Selector(Selector {
+            kind: kind,
+            type_filter: move type_filter,
+            limit: limit,
+            sort: move sort,
+            min_dist: min_dist,
+            max_dist: max_dist,
+        }),
+        i,
+    )
+}
+
+/// Parses a 3-axis coordinate (`BlockPos` or `Vec3`) starting at `pos`.
+priv fn parse_coord3(raw: [u8], pos: u64, is_block: bool) -> ArgParseOutcome {
+    let n: u64 = raw.len()
+    let c0_opt: Option<ScannedCoord> = if is_block { scan_block_coord(raw, pos) } else { scan_coord(raw, pos) }
+    let c0: ScannedCoord = match c0_opt {
+        .Some(v) => v,
+        .None => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, if is_block { "expected block coordinate" } else { "expected coordinate" })
+        },
+    }
+    let p1: u64 = skip_ws_bytes(raw, c0.end)
+    if p1 >= n {
+        return ArgParseOutcome.Failed(p1, 0u64, PRIO_INCOMPLETE, if is_block { "incomplete block position (expected 3 coordinates)" } else { "incomplete vector (expected 3 coordinates)" })
+    }
+    let c1_opt: Option<ScannedCoord> = if is_block { scan_block_coord(raw, p1) } else { scan_coord(raw, p1) }
+    let c1: ScannedCoord = match c1_opt {
+        .Some(v) => v,
+        .None => {
+            let end: u64 = scan_non_ws_end(raw, p1)
+            return ArgParseOutcome.Failed(p1, end - p1, PRIO_BAD_ARG, if is_block { "expected block coordinate" } else { "expected coordinate" })
+        },
+    }
+    let p2: u64 = skip_ws_bytes(raw, c1.end)
+    if p2 >= n {
+        return ArgParseOutcome.Failed(p2, 0u64, PRIO_INCOMPLETE, if is_block { "incomplete block position (expected 3 coordinates)" } else { "incomplete vector (expected 3 coordinates)" })
+    }
+    let c2_opt: Option<ScannedCoord> = if is_block { scan_block_coord(raw, p2) } else { scan_coord(raw, p2) }
+    let c2: ScannedCoord = match c2_opt {
+        .Some(v) => v,
+        .None => {
+            let end: u64 = scan_non_ws_end(raw, p2)
+            return ArgParseOutcome.Failed(p2, end - p2, PRIO_BAD_ARG, if is_block { "expected block coordinate" } else { "expected coordinate" })
+        },
+    }
+    if is_block {
+        ArgParseOutcome.Matched(ParsedArg.BlockPos(c0.coord, c1.coord, c2.coord), c2.end)
+    } else {
+        ArgParseOutcome.Matched(ParsedArg.Vec3(c0.coord, c1.coord, c2.coord), c2.end)
+    }
+}
+
+/// Formats an expected-enum-choices diagnostic for `node`.
+priv fn enum_err_msg(choices: [str]) -> str {
+    if choices.len() == 0u64 {
+        return "no enum choices configured"
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("expected one of: ")
+    let i: u64 = 0u64
+    while i < choices.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(choices[i])
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+/// Attempts to parse a single non-literal node argument at `pos` (caller guarantees `pos < input.len()`).
+priv fn parse_one_arg(node: CmdNode, input: str, pos: u64) -> ArgParseOutcome {
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    match node.kind {
+        ArgKind.Literal => ArgParseOutcome.Failed(pos, 1u64, PRIO_GENERIC, "unexpected literal"),
+        ArgKind.Bool => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            if end - pos == 4u64 && bytes_eq_str(raw, pos, "true") {
+                ArgParseOutcome.Matched(ParsedArg.Bool(true), end)
+            } else if end - pos == 5u64 && bytes_eq_str(raw, pos, "false") {
+                ArgParseOutcome.Matched(ParsedArg.Bool(false), end)
+            } else {
+                ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected true or false")
+            }
+        },
+        ArgKind.Int => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            if !is_valid_int_bytes(raw, pos, end) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected integer")
+            }
+            let tok: str = safe_slice(input, pos, end)
+            let v: i32 = try {
+                std.num.parse_i32(tok)?
+            } catch {
+                std.Overflow { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "integer out of 32-bit range"),
+                std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected integer"),
+            }
+            let vf: f64 = v.to_f64()
+            if vf < node.min_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
+            }
+            if vf > node.max_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value above maximum")
+            }
+            ArgParseOutcome.Matched(ParsedArg.Int(v), end)
+        },
+        ArgKind.Long => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            if !is_valid_int_bytes(raw, pos, end) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected 64-bit integer")
+            }
+            let tok: str = safe_slice(input, pos, end)
+            let v: i64 = try {
+                std.num.parse_i64(tok)?
+            } catch {
+                std.Overflow { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "integer out of 64-bit range"),
+                std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected 64-bit integer"),
+            }
+            let vf: f64 = v.to_f64()
+            if vf < node.min_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
+            }
+            if vf > node.max_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value above maximum")
+            }
+            ArgParseOutcome.Matched(ParsedArg.Long(v), end)
+        },
+        ArgKind.Float => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            if !is_valid_float_bytes(raw, pos, end) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected number")
+            }
+            let tok: str = safe_slice(input, pos, end)
+            let v: f32 = try {
+                std.num.parse_f32(tok)?
+            } catch {
+                std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected number"),
+            }
+            if !std.f32.is_finite(v) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "float out of finite range")
+            }
+            let vf: f64 = v.to_f64()
+            if vf < node.min_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
+            }
+            if vf > node.max_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value above maximum")
+            }
+            ArgParseOutcome.Matched(ParsedArg.Float(v), end)
+        },
+        ArgKind.Double => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            if !is_valid_float_bytes(raw, pos, end) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected number")
+            }
+            let tok: str = safe_slice(input, pos, end)
+            let v: f64 = try {
+                std.num.parse_f64(tok)?
+            } catch {
+                std.Malformed { .. } => return ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected number"),
+            }
+            if !std.f64.is_finite(v) {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "number out of finite range")
+            }
+            if v < node.min_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value below minimum")
+            }
+            if v > node.max_num {
+                return ArgParseOutcome.Failed(pos, end - pos, PRIO_RANGE, "value above maximum")
+            }
+            ArgParseOutcome.Matched(ParsedArg.Double(v), end)
+        },
+        ArgKind.Word => {
+            match scan_word_end(raw, pos) {
+                .Some(end) => ArgParseOutcome.Matched(ParsedArg.Word(safe_slice(input, pos, end)), end),
+                .None => {
+                    let end: u64 = scan_non_ws_end(raw, pos)
+                    ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected unquoted word")
+                },
+            }
+        },
+        ArgKind.Quoted => {
+            if raw[pos] == '"' {
+                parse_quoted_only(input, pos)
+            } else {
+                match scan_word_end(raw, pos) {
+                    .Some(end) => ArgParseOutcome.Matched(ParsedArg.Quoted(safe_slice(input, pos, end)), end),
+                    .None => {
+                        let end: u64 = scan_non_ws_end(raw, pos)
+                        ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected quoted string or word")
+                    },
+                }
+            }
+        },
+        ArgKind.Greedy => {
+            ArgParseOutcome.Matched(ParsedArg.Greedy(safe_slice(input, pos, n)), n)
+        },
+        ArgKind.Ident => {
+            match scan_ident(raw, pos) {
+                .Some(end) => ArgParseOutcome.Matched(ParsedArg.Ident(safe_slice(input, pos, end)), end),
+                .None => {
+                    let end: u64 = scan_non_ws_end(raw, pos)
+                    ArgParseOutcome.Failed(pos, end - pos, PRIO_BAD_ARG, "expected namespace:path identifier")
+                },
+            }
+        },
+        ArgKind.BlockPos => parse_coord3(raw, pos, true),
+        ArgKind.Vec3 => parse_coord3(raw, pos, false),
+        ArgKind.Selector => parse_selector(input, pos),
+        ArgKind.Enum => {
+            let end: u64 = scan_non_ws_end(raw, pos)
+            let tok_len: u64 = end - pos
+            let ch: [str] = node.enum_choices
+            let i: u64 = 0u64
+            while i < ch.len() {
+                if ch[i].len() == tok_len && bytes_eq_str(raw, pos, ch[i]) {
+                    return ArgParseOutcome.Matched(ParsedArg.Enum(ch[i].clone()), end)
+                }
+                i += 1u64
+            }
+            ArgParseOutcome.Failed(pos, tok_len, PRIO_BAD_ARG, enum_err_msg(ch))
+        },
+    }
+}
+
+/// Shrinks `args` back to `target_len` when backtracking out of a failed branch.
+priv fn truncate_args(mut args: Vec<ParsedArg>, target_len: u64) {
+    while args.len() > target_len {
+        let _dropped: Option<ParsedArg> = try {
+            .Some(args.pop()?)
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+}
+
+/// Recursive backtracking traversal starting at `node_idx`.
+priv fn parse_from(
+    tree: CmdTree,
+    node_idx: u32,
+    input: str,
+    raw_pos: u64,
+    perm_level: u8,
+    mut args: Vec<ParsedArg>,
+    mut best: BestErr,
+) -> Option<u32> {
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let pos: u64 = skip_ws_bytes(raw, raw_pos)
+    let nu: u64 = node_idx.to_u64()
+    if nu >= tree.nodes.len() {
+        return .None
+    }
+    let node: CmdNode = tree.nodes[nu]
+    if pos >= n {
+        if node.executable {
+            return .Some(node.handler_id)
+        }
+        if node_idx == ROOT_NODE {
+            update_err(mut best, pos, 0u64, PRIO_GENERIC, "empty command")
+        } else {
+            update_err(mut best, pos, 0u64, PRIO_INCOMPLETE, "incomplete command")
+        }
+        return .None
+    }
+    let children: [u32] = node.children
+    if children.len() == 0u64 {
+        let end: u64 = scan_non_ws_end(raw, pos)
+        update_err(mut best, pos, end - pos, PRIO_TRAILING, "unexpected trailing argument")
+        return .None
+    }
+
+    // Pass 1: try literal children before argument children (Brigadier priority).
+    let has_non_literal: bool = false
+    let i: u64 = 0u64
+    while i < children.len() {
+        let cid: u32 = children[i]
+        let cu: u64 = cid.to_u64()
+        if cu < tree.nodes.len() {
+            if tree.nodes[cu].kind == ArgKind.Literal {
+                let lit_bytes: [u8] = tree.nodes[cu].name
+                if scan_literal(raw, pos, lit_bytes) is .Some(after) {
+                    if perm_level < tree.nodes[cu].min_perm {
+                        update_err(mut best, pos, after - pos, PRIO_PERM, "permission denied")
+                    } else if parse_from(tree, cid, input, after, perm_level, mut args, mut best) is .Some(h) {
+                        return .Some(h)
+                    }
+                }
+            } else {
+                has_non_literal = true
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: try argument children with backtracking.
+    if has_non_literal {
+        let j: u64 = 0u64
+        while j < children.len() {
+            let cid: u32 = children[j]
+            let cu: u64 = cid.to_u64()
+            if cu < tree.nodes.len() && tree.nodes[cu].kind != ArgKind.Literal {
+                match parse_one_arg(tree.nodes[cu], input, pos) {
+                    ArgParseOutcome.Matched(val, after) => {
+                        if perm_level < tree.nodes[cu].min_perm {
+                            update_err(mut best, pos, after - pos, PRIO_PERM, "permission denied")
+                        } else {
+                            let saved: u64 = args.len()
+                            args.push(move val)
+                            if parse_from(tree, cid, input, after, perm_level, mut args, mut best) is .Some(h) {
+                                return .Some(h)
+                            }
+                            truncate_args(mut args, saved)
+                        }
+                    },
+                    ArgParseOutcome.Failed(epos, elen, eprio, emsg) => {
+                        if perm_level >= tree.nodes[cu].min_perm {
+                            update_err(mut best, epos, elen, eprio, emsg)
+                        }
+                    },
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    let tok_end: u64 = scan_non_ws_end(raw, pos)
+    if node_idx == ROOT_NODE {
+        update_err(mut best, pos, tok_end - pos, PRIO_GENERIC, "unknown command")
+    } else {
+        update_err(mut best, pos, tok_end - pos, PRIO_GENERIC, "unknown subcommand")
+    }
+    .None
+}
+
+/// Parses `input` against `tree` at permission level `perm_level`.
+/// Strips one optional leading `/` while preserving exact byte offsets relative to `input`.
+pub fn parse(tree: CmdTree, input: str, perm_level: u8) -> ParseResult {
+    let args: Vec<ParsedArg> = []
+    let best: BestErr = BestErr {
+        has: false,
+        pos: 0u64,
+        len: 0u64,
+        prio: 0u8,
+        msg: "",
+    }
+    if tree.nodes.len() == 0u64 {
+        return ParseResult {
+            ok: false,
+            handler_id: NO_HANDLER,
+            args: [],
+            err_pos: 0u32,
+            err_msg: "empty command tree",
+            err_len: 0u32,
+        }
+    }
+    let start: u64 = skip_command_prefix(input)
+    if parse_from(tree, ROOT_NODE, input, start, perm_level, mut args, mut best) is .Some(h) {
+        return ParseResult {
+            ok: true,
+            handler_id: h,
+            args: move args,
+            err_pos: 0u32,
+            err_msg: "",
+            err_len: 0u32,
+        }
+    }
+    let n: u64 = input.len()
+    let clamped_pos: u64 = if best.pos > n { n } else { best.pos }
+    let msg: str = if best.has && best.msg.len() > 0u64 { best.msg } else { "invalid command" }
+    ParseResult {
+        ok: false,
+        handler_id: NO_HANDLER,
+        args: [],
+        err_pos: clamped_pos.to_u32(),
+        err_msg: move msg,
+        err_len: best.len.to_u32(),
+    }
+}
+
+/// Formats a two-line caret diagnostic pointing at `res.err_pos` inside `input` (or `""` when `res.ok`).
+pub fn format_error(input: str, res: ParseResult) -> str {
+    if res.ok {
+        return ""
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(input)
+    b.push_byte('\n')
+    let n: u64 = input.len()
+    let col: u64 = res.err_pos.to_u64()
+    let spaces: u64 = if col > n { n } else { col }
+    let i: u64 = 0u64
+    while i < spaces {
+        b.push_byte(' ')
+        i += 1u64
+    }
+    b.push_byte('^')
+    let span: u64 = res.err_len.to_u64()
+    let j: u64 = 1u64
+    while j < span {
+        b.push_byte('~')
+        j += 1u64
+    }
+    if res.err_msg.len() > 0u64 {
+        b.push_byte(' ')
+        b.push_str(res.err_msg)
+    }
+    finish_utf8(b)
+}

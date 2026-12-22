@@ -1,0 +1,378 @@
+namespace layout
+
+/// Maximum number of exclusion zones stored in a single `ExclusionSet`.
+pub const MAX_EXCLUSIONS: u32 = 64u32
+
+/// Nine canonical HUD anchor points inside a screen rectangle.
+@derive(Copy, Eq)
+pub enum Anchor {
+    TopLeft
+    TopCenter
+    TopRight
+    MidLeft
+    Center
+    MidRight
+    BottomLeft
+    BottomCenter
+    BottomRight
+}
+
+/// Fixed-capacity set of up to `64` screen-space exclusion rectangles (zero heap allocations).
+pub struct ExclusionSet {
+    /// Stored exclusion rectangles (`0..count` are active).
+    pub rects: [Rect; 64]
+    /// Number of active exclusion rectangles in `rects`.
+    pub count: u32
+}
+
+/// Creates an empty `ExclusionSet`.
+pub fn ExclusionSet.new() -> ExclusionSet {
+    ExclusionSet {
+        rects: [rect_zero(); 64]
+        count: 0u32
+    }
+}
+
+/// Removes all exclusion rectangles from `s`.
+pub fn ExclusionSet.clear(mut s: ExclusionSet) {
+    s.count = 0u32
+}
+
+/// Returns the number of active exclusion rectangles in `s`.
+pub fn ExclusionSet.len(s: ExclusionSet) -> u32 {
+    if s.count > MAX_EXCLUSIONS { MAX_EXCLUSIONS } else { s.count }
+}
+
+/// Appends a non-empty exclusion rectangle to `s`.
+/// Returns `false` when `r` is empty or `s` is already at capacity (`MAX_EXCLUSIONS`).
+pub fn ExclusionSet.push(mut s: ExclusionSet, r: Rect) -> bool {
+    if rect_is_empty(r) || s.count >= MAX_EXCLUSIONS {
+        return false
+    }
+    s.rects[s.count.to_u64()] = r
+    s.count += 1u32
+    true
+}
+
+/// Returns `true` when `r` overlaps any active rectangle in `s`.
+pub fn ExclusionSet.intersects_any(s: ExclusionSet, r: Rect) -> bool {
+    let n: u64 = ExclusionSet.len(s).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if intersects(s.rects[i], r) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Places a `(w, h)` box at one of the nine `Anchor` points inside `screen`.
+/// Margins inset edge-aligned axes and leave centered axes untouched.
+pub fn place_anchored(
+    screen: Rect,
+    anchor: Anchor,
+    w: f32,
+    h: f32,
+    margin_x: f32,
+    margin_y: f32,
+) -> Rect {
+    let cw: f32 = nonneg_f32(w)
+    let ch: f32 = nonneg_f32(h)
+    let x: f32 = match anchor {
+        Anchor.TopLeft => screen.x + margin_x
+        Anchor.MidLeft => screen.x + margin_x
+        Anchor.BottomLeft => screen.x + margin_x
+        Anchor.TopCenter => screen.x + (screen.w - cw) * 0.5f32
+        Anchor.Center => screen.x + (screen.w - cw) * 0.5f32
+        Anchor.BottomCenter => screen.x + (screen.w - cw) * 0.5f32
+        Anchor.TopRight => screen.x + screen.w - margin_x - cw
+        Anchor.MidRight => screen.x + screen.w - margin_x - cw
+        Anchor.BottomRight => screen.x + screen.w - margin_x - cw
+    }
+    let y: f32 = match anchor {
+        Anchor.TopLeft => screen.y + margin_y
+        Anchor.TopCenter => screen.y + margin_y
+        Anchor.TopRight => screen.y + margin_y
+        Anchor.MidLeft => screen.y + (screen.h - ch) * 0.5f32
+        Anchor.Center => screen.y + (screen.h - ch) * 0.5f32
+        Anchor.MidRight => screen.y + (screen.h - ch) * 0.5f32
+        Anchor.BottomLeft => screen.y + screen.h - margin_y - ch
+        Anchor.BottomCenter => screen.y + screen.h - margin_y - ch
+        Anchor.BottomRight => screen.y + screen.h - margin_y - ch
+    }
+    Rect { x: x, y: y, w: cw, h: ch }
+}
+
+/// Places a `(w, h)` tooltip offset by `pad` from `(anchor_x, anchor_y)`, flipping left or up
+/// when the right or bottom edge would clip, and finally clamping wholly inside `screen`.
+pub fn place_tooltip(
+    screen: Rect,
+    anchor_x: f32,
+    anchor_y: f32,
+    w: f32,
+    h: f32,
+    pad: f32,
+) -> Rect {
+    let cw: f32 = nonneg_f32(w)
+    let ch: f32 = nonneg_f32(h)
+    let p: f32 = nonneg_f32(pad)
+    let right_space: f32 = rect_right(screen) - (anchor_x + p)
+    let left_space: f32 = (anchor_x - p) - screen.x
+    let x: f32 = if cw <= right_space || (cw > left_space && right_space >= left_space) {
+        anchor_x + p
+    } else {
+        anchor_x - p - cw
+    }
+    let bottom_space: f32 = rect_bottom(screen) - (anchor_y + p)
+    let top_space: f32 = (anchor_y - p) - screen.y
+    let y: f32 = if ch <= bottom_space || (ch > top_space && bottom_space >= top_space) {
+        anchor_y + p
+    } else {
+        anchor_y - p - ch
+    }
+    clamp_inside(Rect { x: x, y: y, w: cw, h: ch }, screen)
+}
+
+priv fn trim_vertical_best(cand: Rect, ex_pad: Rect) -> Rect {
+    let top_h: f32 = max_f32(0.0f32, ex_pad.y - cand.y)
+    let bot_y: f32 = rect_bottom(ex_pad)
+    let bot_h: f32 = max_f32(0.0f32, rect_bottom(cand) - bot_y)
+    if top_h >= bot_h {
+        if !(top_h > 0.0f32) {
+            return rect_zero()
+        }
+        Rect { x: cand.x, y: cand.y, w: cand.w, h: top_h }
+    } else {
+        Rect { x: cand.x, y: bot_y, w: cand.w, h: bot_h }
+    }
+}
+
+/// Carves a right-edge side panel up to `max_w` wide with outer and exclusion `margin`.
+/// Shrinks horizontally away from exclusions while width remains, otherwise trims vertically
+/// around edge-pinned obstructions (such as a top-right minimap). Returns `rect_zero()` if blocked.
+pub fn carve_right_panel(
+    screen: Rect,
+    max_w: f32,
+    margin: f32,
+    exclusions: ExclusionSet,
+) -> Rect {
+    let m: f32 = nonneg_f32(finite_or_f32(margin, 0.0f32))
+    let avail: Rect = inset(screen, edges_all(m))
+    if rect_is_empty(avail) {
+        return rect_zero()
+    }
+    let mw: f32 = min_f32(nonneg_f32(finite_or_f32(max_w, 0.0f32)), avail.w)
+    if !(mw > 0.0f32) {
+        return rect_zero()
+    }
+    let avail_right: f32 = avail.x + avail.w
+    let cand: Rect = Rect { x: avail_right - mw, y: avail.y, w: mw, h: avail.h }
+    let pad_e: Edges = edges_all(m)
+    let n: u64 = ExclusionSet.len(exclusions).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let ex_pad: Rect = expand(exclusions.rects[i], pad_e)
+        if intersects(cand, ex_pad) {
+            let new_x: f32 = max_f32(cand.x, rect_right(ex_pad))
+            let new_w: f32 = avail_right - new_x
+            if new_w > 0.0f32 {
+                cand = Rect { x: new_x, y: cand.y, w: new_w, h: cand.h }
+            } else {
+                cand = trim_vertical_best(cand, ex_pad)
+                if rect_is_empty(cand) {
+                    return rect_zero()
+                }
+            }
+        }
+        i += 1u64
+    }
+    cand
+}
+
+/// Carves a left-edge side panel up to `max_w` wide with outer and exclusion `margin`.
+/// Mirror of `carve_right_panel`. Returns `rect_zero()` if completely blocked.
+pub fn carve_left_panel(
+    screen: Rect,
+    max_w: f32,
+    margin: f32,
+    exclusions: ExclusionSet,
+) -> Rect {
+    let m: f32 = nonneg_f32(finite_or_f32(margin, 0.0f32))
+    let avail: Rect = inset(screen, edges_all(m))
+    if rect_is_empty(avail) {
+        return rect_zero()
+    }
+    let mw: f32 = min_f32(nonneg_f32(finite_or_f32(max_w, 0.0f32)), avail.w)
+    if !(mw > 0.0f32) {
+        return rect_zero()
+    }
+    let cand: Rect = Rect { x: avail.x, y: avail.y, w: mw, h: avail.h }
+    let pad_e: Edges = edges_all(m)
+    let n: u64 = ExclusionSet.len(exclusions).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let ex_pad: Rect = expand(exclusions.rects[i], pad_e)
+        if intersects(cand, ex_pad) {
+            let new_w: f32 = ex_pad.x - cand.x
+            if new_w > 0.0f32 {
+                cand = Rect { x: cand.x, y: cand.y, w: new_w, h: cand.h }
+            } else {
+                cand = trim_vertical_best(cand, ex_pad)
+                if rect_is_empty(cand) {
+                    return rect_zero()
+                }
+            }
+        }
+        i += 1u64
+    }
+    cand
+}
+
+@derive(Copy)
+priv struct AvoidSearch {
+    pub has_clear: bool
+    pub best_clear: Rect
+    pub best_dist2: f32
+    pub best_fallback: Rect
+    pub best_overlap: f32
+    pub fallback_dist2: f32
+}
+
+priv fn total_overlap_area(s: ExclusionSet, r: Rect) -> f32 {
+    let n: u64 = ExclusionSet.len(s).to_u64()
+    let sum: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let ov: Rect = intersect(s.rects[i], r)
+        sum += ov.w * ov.h
+        i += 1u64
+    }
+    sum
+}
+
+priv fn first_blocker(s: ExclusionSet, r: Rect) -> Option<Rect> {
+    let n: u64 = ExclusionSet.len(s).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if intersects(s.rects[i], r) {
+            return .Some(s.rects[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dist2_rect(a: Rect, b: Rect) -> f32 {
+    let dx: f32 = a.x - b.x
+    let dy: f32 = a.y - b.y
+    dx * dx + dy * dy
+}
+
+priv fn consider_candidate(
+    mut st: AvoidSearch,
+    screen: Rect,
+    base: Rect,
+    exclusions: ExclusionSet,
+    cx: f32,
+    cy: f32,
+) -> Rect {
+    let c: Rect = clamp_inside(Rect { x: cx, y: cy, w: base.w, h: base.h }, screen)
+    let d2: f32 = dist2_rect(c, base)
+    if !ExclusionSet.intersects_any(exclusions, c) {
+        if !st.has_clear || d2 < st.best_dist2 {
+            st.has_clear = true
+            st.best_clear = c
+            st.best_dist2 = d2
+        }
+    } else if !st.has_clear {
+        let ov: f32 = total_overlap_area(exclusions, c)
+        if ov < st.best_overlap || (ov == st.best_overlap && d2 < st.fallback_dist2) {
+            st.best_overlap = ov
+            st.best_fallback = c
+            st.fallback_dist2 = d2
+        }
+    }
+    c
+}
+
+priv fn try_sides_of(
+    mut st: AvoidSearch,
+    screen: Rect,
+    base: Rect,
+    from: Rect,
+    ex: Rect,
+    exclusions: ExclusionSet,
+    escape_depth: u32,
+) {
+    let c0: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x + ex.w, from.y)
+    let c1: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x - base.w, from.y)
+    let c2: Rect = consider_candidate(mut st, screen, base, exclusions, from.x, ex.y + ex.h)
+    let c3: Rect = consider_candidate(mut st, screen, base, exclusions, from.x, ex.y - base.h)
+    if escape_depth > 0u32 {
+        match first_blocker(exclusions, c0) {
+            .Some(b) => try_sides_of(mut st, screen, base, c0, b, exclusions, escape_depth - 1u32)
+            .None => {}
+        }
+        match first_blocker(exclusions, c1) {
+            .Some(b) => try_sides_of(mut st, screen, base, c1, b, exclusions, escape_depth - 1u32)
+            .None => {}
+        }
+        match first_blocker(exclusions, c2) {
+            .Some(b) => try_sides_of(mut st, screen, base, c2, b, exclusions, escape_depth - 1u32)
+            .None => {}
+        }
+        match first_blocker(exclusions, c3) {
+            .Some(b) => try_sides_of(mut st, screen, base, c3, b, exclusions, escape_depth - 1u32)
+            .None => {}
+        }
+    }
+}
+
+/// Moves `preferred` as little as possible inside `screen` to avoid every rect in `exclusions`.
+/// When no overlap-free position exists, returns the minimum-overlap position clamped inside `screen`.
+pub fn place_avoiding(screen: Rect, preferred: Rect, exclusions: ExclusionSet) -> Rect {
+    let base: Rect = clamp_inside(preferred, screen)
+    if !ExclusionSet.intersects_any(exclusions, base) {
+        return base
+    }
+    let st: AvoidSearch = AvoidSearch {
+        has_clear: false
+        best_clear: base
+        best_dist2: 1.0e38f32
+        best_fallback: base
+        best_overlap: total_overlap_area(exclusions, base)
+        fallback_dist2: 0.0f32
+    }
+
+    let n: u64 = ExclusionSet.len(exclusions).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let ex: Rect = exclusions.rects[i]
+        let depth: u32 = if intersects(ex, base) { 1u32 } else { 0u32 }
+        try_sides_of(mut st, screen, base, base, ex, exclusions, depth)
+        i += 1u64
+    }
+
+    // Try the four screen corners as escape anchors.
+    let sr: f32 = rect_right(screen) - base.w
+    let sb: f32 = rect_bottom(screen) - base.h
+    let _k0: Rect = consider_candidate(mut st, screen, base, exclusions, screen.x, screen.y)
+    let _k1: Rect = consider_candidate(mut st, screen, base, exclusions, sr, screen.y)
+    let _k2: Rect = consider_candidate(mut st, screen, base, exclusions, screen.x, sb)
+    let _k3: Rect = consider_candidate(mut st, screen, base, exclusions, sr, sb)
+
+    if !st.has_clear {
+        i = 0u64
+        while i < n {
+            let ex: Rect = exclusions.rects[i]
+            let _e0: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x + ex.w, ex.y + ex.h)
+            let _e1: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x - base.w, ex.y + ex.h)
+            let _e2: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x + ex.w, ex.y - base.h)
+            let _e3: Rect = consider_candidate(mut st, screen, base, exclusions, ex.x - base.w, ex.y - base.h)
+            i += 1u64
+        }
+    }
+
+    if st.has_clear { st.best_clear } else { st.best_fallback }
+}

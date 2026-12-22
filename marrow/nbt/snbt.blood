@@ -1,0 +1,875 @@
+namespace nbt
+
+// Iterative SNBT (Stringified NBT) formatter and parser.
+// Supports compounds `{k:v}`, lists `[1,2,3]`, typed arrays `[B;1b]`, `[I;1,2]`,
+// `[L;1L]`, quoted/unquoted keys and strings, standard escapes, `b/s/L/f/d`
+// numeric suffixes, booleans (`true`/`false`), and explicit depth/node limits.
+
+/// Default container nesting limit enforced by `parse_snbt`.
+pub const DEFAULT_SNBT_MAX_DEPTH: u32 = 512u32
+
+/// Default node allocation limit enforced by `parse_snbt`.
+pub const DEFAULT_SNBT_MAX_NODES: u32 = 1_000_000u32
+
+@derive(Copy, Eq)
+priv struct FmtFrame {
+    pub next_child: u32
+    pub is_list: bool
+    pub wrote_any: bool
+}
+
+@derive(Copy, Eq)
+priv struct ParseFrame {
+    pub parent: u32
+    pub is_list: bool
+    pub need_key: bool
+    pub key_off: u64
+    pub key_len: u32
+}
+
+priv fn is_snbt_unquoted(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '+'
+}
+
+priv fn is_snbt_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10u8).to_u32()
+    } else {
+        (b - 'A' + 10u8).to_u32()
+    }
+}
+
+priv fn hex_lower(v: u8) -> u8 {
+    let n: u8 = v & 0x0Fu8
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn can_emit_unquoted(raw: [u8]) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if !is_snbt_unquoted(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_snbt_quoted(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4u8))
+            out.push_byte(hex_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn push_snbt_u64(mut out: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 {
+        buf[n] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+priv fn push_snbt_i64(mut out: std.bytes.Bytes, val: i64) {
+    if val < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if val == (-9223372036854775807i64 - 1i64) {
+            9223372036854775808u64
+        } else {
+            (0i64 - val).to_u64()
+        }
+        push_snbt_u64(mut out, mag)
+    } else {
+        push_snbt_u64(mut out, val.to_u64())
+    }
+}
+
+priv fn push_snbt_f64(mut out: std.bytes.Bytes, val: f64, suffix: u8) {
+    if std.f64.is_nan(val) {
+        out.push_str("NaN")
+        out.push_byte(suffix)
+        return
+    }
+    if !std.f64.is_finite(val) {
+        if val < 0.0f64 {
+            out.push_str("-Infinity")
+        } else {
+            out.push_str("Infinity")
+        }
+        out.push_byte(suffix)
+        return
+    }
+    if val == 0.0f64 {
+        if (val.to_bits() >> 63u64) != 0u64 {
+            out.push_str("-0.0")
+        } else {
+            out.push_str("0.0")
+        }
+        out.push_byte(suffix)
+        return
+    }
+    let rendered: str = std.text.show<f64>(val)
+    out.push_str(rendered)
+    out.push_byte(suffix)
+}
+
+priv fn push_snbt_f32(mut out: std.bytes.Bytes, val: f32) {
+    if std.f32.is_nan(val) {
+        out.push_str("NaNf")
+        return
+    }
+    if !std.f32.is_finite(val) {
+        if val < 0.0f32 {
+            out.push_str("-Infinityf")
+        } else {
+            out.push_str("Infinityf")
+        }
+        return
+    }
+    if val == 0.0f32 {
+        if (val.to_bits() >> 31u32) != 0u32 {
+            out.push_str("-0.0f")
+        } else {
+            out.push_str("0.0f")
+        }
+        return
+    }
+    let rendered: str = std.text.show<f32>(val)
+    out.push_str(rendered)
+    out.push_byte('f')
+}
+
+priv fn pop_fmt_frame(mut stack: Vec<FmtFrame>) -> bool {
+    (try stack.pop()).is_ok()
+}
+
+priv fn emit_snbt_node(
+    doc: NbtDoc,
+    node_id: u32,
+    mut out: std.bytes.Bytes,
+    mut stack: Vec<FmtFrame>,
+) {
+    let nd: NbtNode = doc.nodes[node_id.to_u64()]
+    if nd.tag == TAG_BYTE {
+        push_snbt_i64(mut out, nd.data.to_i64())
+        out.push_byte('b')
+    } else if nd.tag == TAG_SHORT {
+        push_snbt_i64(mut out, nd.data.to_i64())
+        out.push_byte('s')
+    } else if nd.tag == TAG_INT {
+        push_snbt_i64(mut out, nd.data.to_i64())
+    } else if nd.tag == TAG_LONG {
+        push_snbt_i64(mut out, nd.data.to_i64())
+        out.push_byte('L')
+    } else if nd.tag == TAG_FLOAT {
+        push_snbt_f32(mut out, std.f32.from_bits(nd.data.to_u32()))
+    } else if nd.tag == TAG_DOUBLE {
+        push_snbt_f64(mut out, std.f64.from_bits(nd.data), 'd')
+    } else if nd.tag == TAG_STRING {
+        let pool: [u8] = doc.strings.view_of()
+        let len: u64 = nd.count.to_u64()
+        if nd.data <= pool.len() && len <= pool.len() - nd.data {
+            push_snbt_quoted(mut out, pool[nd.data..nd.data + len])
+        } else {
+            out.push_str("\"\"")
+        }
+    } else if nd.tag == TAG_BYTE_ARRAY {
+        let pool: [u8] = doc.bytes.view_of()
+        let n: u64 = nd.count.to_u64()
+        out.push_str("[B;")
+        let i: u64 = 0u64
+        while i < n && nd.data + i < pool.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_snbt_i64(mut out, sext8(pool[nd.data + i]))
+            out.push_byte('b')
+            i += 1u64
+        }
+        out.push_byte(']')
+    } else if nd.tag == TAG_INT_ARRAY {
+        let n: u64 = nd.count.to_u64()
+        out.push_str("[I;")
+        let i: u64 = 0u64
+        while i < n && nd.data + i < doc.ints.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_snbt_i64(mut out, doc.ints[nd.data + i].to_i64())
+            i += 1u64
+        }
+        out.push_byte(']')
+    } else if nd.tag == TAG_LONG_ARRAY {
+        let n: u64 = nd.count.to_u64()
+        out.push_str("[L;")
+        let i: u64 = 0u64
+        while i < n && nd.data + i < doc.longs.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_snbt_i64(mut out, doc.longs[nd.data + i])
+            out.push_byte('L')
+            i += 1u64
+        }
+        out.push_byte(']')
+    } else if nd.tag == TAG_LIST {
+        out.push_byte('[')
+        stack.push(FmtFrame {
+            next_child: nd.first_child,
+            is_list: true,
+            wrote_any: false,
+        })
+    } else if nd.tag == TAG_COMPOUND {
+        out.push_byte('{')
+        stack.push(FmtFrame {
+            next_child: nd.first_child,
+            is_list: false,
+            wrote_any: false,
+        })
+    }
+}
+
+/// Formats `node` inside `doc` as canonical compact SNBT text.
+///
+/// Returns an empty string if `node` is out of bounds or `TAG_END`.
+pub fn to_snbt(doc: NbtDoc, node: u32) -> str {
+    let ni: u64 = node.to_u64()
+    if ni >= doc.nodes.len() || doc.nodes[ni].tag == TAG_END {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stack: Vec<FmtFrame> = Vec.new<FmtFrame>()
+    emit_snbt_node(doc, node, mut out, mut stack)
+
+    let str_pool: [u8] = doc.strings.view_of()
+    while stack.len() > 0u64 {
+        let top_idx: u64 = stack.len() - 1u64
+        let next_ch: u32 = stack[top_idx].next_child
+        let is_list: bool = stack[top_idx].is_list
+        if next_ch == NO_NODE {
+            out.push_byte(if is_list { ']' } else { '}' })
+            if !pop_fmt_frame(mut stack) { break }
+            continue
+        }
+        if stack[top_idx].wrote_any {
+            out.push_byte(',')
+        }
+        stack[top_idx].wrote_any = true
+        let ch: NbtChild = doc.children[next_ch.to_u64()]
+        stack[top_idx].next_child = ch.next
+
+        if !is_list {
+            let len: u64 = ch.name_len.to_u64()
+            if ch.name_off <= str_pool.len() && len <= str_pool.len() - ch.name_off {
+                let kslice: [u8] = str_pool[ch.name_off..ch.name_off + len]
+                if can_emit_unquoted(kslice) {
+                    out.push_bytes(kslice)
+                } else {
+                    push_snbt_quoted(mut out, kslice)
+                }
+            } else {
+                out.push_str("\"\"")
+            }
+            out.push_byte(':')
+        }
+        emit_snbt_node(doc, ch.node, mut out, mut stack)
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn skip_ws(raw: [u8], mut pos: u64) {
+    while pos < raw.len() && is_snbt_ws(raw[pos]) {
+        pos += 1u64
+    }
+}
+
+priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_quoted_str(raw: [u8], mut pos: u64, mut doc: NbtDoc) -> (u64, u32) fails { NbtError } {
+    if pos >= raw.len() {
+        fail NbtError.BadSnbt
+    }
+    let quote: u8 = raw[pos]
+    pos += 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if pos >= raw.len() {
+            fail NbtError.BadSnbt
+        }
+        let b: u8 = raw[pos]
+        pos += 1u64
+        if b == quote {
+            break
+        }
+        if b == '\\' {
+            if pos >= raw.len() {
+                fail NbtError.BadSnbt
+            }
+            let esc: u8 = raw[pos]
+            pos += 1u64
+            if esc == '\\' || esc == '"' || esc == '\'' {
+                buf.push_byte(esc)
+            } else if esc == 'n' {
+                buf.push_byte('\n')
+            } else if esc == 'r' {
+                buf.push_byte('\r')
+            } else if esc == 't' {
+                buf.push_byte('\t')
+            } else if esc == 'b' {
+                buf.push_byte(8u8)
+            } else if esc == 'f' {
+                buf.push_byte(12u8)
+            } else if esc == 'u' {
+                if raw.len() - pos < 4u64 {
+                    fail NbtError.BadSnbt
+                }
+                let cp: u32 = 0u32
+                let k: u64 = 0u64
+                while k < 4u64 {
+                    let h: u8 = raw[pos + k]
+                    if !is_hex_digit(h) {
+                        fail NbtError.BadSnbt
+                    }
+                    cp = (cp << 4u32) | hex_val(h)
+                    k += 1u64
+                }
+                pos += 4u64
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if raw.len() - pos >= 6u64 && raw[pos] == '\\' && raw[pos + 1u64] == 'u' {
+                        let lo: u32 = 0u32
+                        let m: u64 = 0u64
+                        while m < 4u64 {
+                            let h2: u8 = raw[pos + 2u64 + m]
+                            if !is_hex_digit(h2) {
+                                fail NbtError.BadSnbt
+                            }
+                            lo = (lo << 4u32) | hex_val(h2)
+                            m += 1u64
+                        }
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            pos += 6u64
+                            cp = 0x10000u32 + (((cp - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                        } else {
+                            fail NbtError.BadSnbt
+                        }
+                    } else {
+                        fail NbtError.BadSnbt
+                    }
+                } else if cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+                    fail NbtError.BadSnbt
+                }
+                push_utf8_cp(mut buf, cp)
+            } else {
+                fail NbtError.BadSnbt
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let slice: [u8] = buf.view_of()
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { .. } => fail NbtError.BadUtf8,
+    }
+    intern_string_bytes(mut doc, slice)
+}
+
+priv fn parse_snbt_key(raw: [u8], mut pos: u64, mut doc: NbtDoc) -> (u64, u32) fails { NbtError } {
+    if pos >= raw.len() {
+        fail NbtError.BadSnbt
+    }
+    let c: u8 = raw[pos]
+    if c == '"' || c == '\'' {
+        return parse_quoted_str(raw, mut pos, mut doc)?
+    }
+    let start: u64 = pos
+    while pos < raw.len() && is_snbt_unquoted(raw[pos]) {
+        pos += 1u64
+    }
+    if pos == start {
+        fail NbtError.BadSnbt
+    }
+    intern_string_bytes(mut doc, raw[start..pos])
+}
+
+priv fn parse_signed_i64_slice(s: [u8]) -> Option<i64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if s[0u64] == '-' {
+        neg = true
+        i = 1u64
+    } else if s[0u64] == '+' {
+        i = 1u64
+    }
+    if i >= s.len() {
+        return .None
+    }
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        return .Some(0i64 - acc.to_i64())
+    }
+    .Some(acc.to_i64())
+}
+
+priv fn looks_like_float(s: [u8]) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if s[0u64] == '-' || s[0u64] == '+' {
+        i = 1u64
+    }
+    let digits: bool = false
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        digits = true
+        i += 1u64
+    }
+    if i < s.len() && s[i] == '.' {
+        i += 1u64
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+            digits = true
+            i += 1u64
+        }
+    }
+    if !digits {
+        return false
+    }
+    if i < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        i += 1u64
+        if i < s.len() && (s[i] == '+' || s[i] == '-') {
+            i += 1u64
+        }
+        let edigits: bool = false
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+            edigits = true
+            i += 1u64
+        }
+        if !edigits {
+            return false
+        }
+    }
+    i == s.len()
+}
+
+priv fn parse_f64_slice(s: [u8]) -> Option<f64> {
+    if std.bytes.eq(s, b"NaN") {
+        return .Some(std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+    }
+    if std.bytes.eq(s, b"Infinity") || std.bytes.eq(s, b"+Infinity") {
+        return .Some(std.f64.from_bits(0x7FF0_0000_0000_0000u64))
+    }
+    if std.bytes.eq(s, b"-Infinity") {
+        return .Some(std.f64.from_bits(0xFFF0_0000_0000_0000u64))
+    }
+    if !looks_like_float(s) {
+        return .None
+    }
+    let txt: str = try {
+        std.text.from_utf8_slice(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.num.parse_f64(txt)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn slice_has_dot_or_exp(s: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s[i]
+        if b == '.' || b == 'e' || b == 'E' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_unquoted_scalar(tok: [u8], mut doc: NbtDoc) -> u32 {
+    if std.bytes.eq(tok, b"true") {
+        return NbtDoc.new_byte(mut doc, 1i8)
+    }
+    if std.bytes.eq(tok, b"false") {
+        return NbtDoc.new_byte(mut doc, 0i8)
+    }
+    let n: u64 = tok.len()
+    if n >= 2u64 {
+        let last: u8 = tok[n - 1u64]
+        let body: [u8] = tok[0u64..n - 1u64]
+        if last == 'b' || last == 'B' {
+            if parse_signed_i64_slice(body) is .Some(v) {
+                if v >= -128i64 && v <= 127i64 {
+                    return NbtDoc.new_byte(mut doc, v.to_i8())
+                }
+            }
+        } else if last == 's' || last == 'S' {
+            if parse_signed_i64_slice(body) is .Some(v) {
+                if v >= -32768i64 && v <= 32767i64 {
+                    return NbtDoc.new_short(mut doc, v.to_i16())
+                }
+            }
+        } else if last == 'l' || last == 'L' {
+            if parse_signed_i64_slice(body) is .Some(v) {
+                return NbtDoc.new_long(mut doc, v)
+            }
+        } else if last == 'f' || last == 'F' {
+            if parse_f64_slice(body) is .Some(v) {
+                let f: f32 = if std.f64.is_nan(v) {
+                    std.f32.from_bits(0x7FC0_0000u32)
+                } else {
+                    v.to_f32()
+                }
+                return NbtDoc.new_float(mut doc, f)
+            }
+        } else if last == 'd' || last == 'D' {
+            if parse_f64_slice(body) is .Some(v) {
+                return NbtDoc.new_double(mut doc, v)
+            }
+        }
+    }
+    if parse_signed_i64_slice(tok) is .Some(iv) {
+        if iv >= (-2147483647i64 - 1i64) && iv <= 2147483647i64 {
+            return NbtDoc.new_int(mut doc, iv.to_i32())
+        }
+    }
+    if slice_has_dot_or_exp(tok) {
+        if parse_f64_slice(tok) is .Some(fv) {
+            return NbtDoc.new_double(mut doc, fv)
+        }
+    }
+    let span: (u64, u32) = intern_string_bytes(mut doc, tok)
+    append_node_raw(mut doc, make_empty_node(TAG_STRING, TAG_END, span.1, span.0))
+}
+
+priv fn parse_typed_array(
+    raw: [u8],
+    mut pos: u64,
+    kind: u8,
+    mut doc: NbtDoc,
+) -> u32 fails { NbtError } {
+    let byte_off: u64 = doc.bytes.len()
+    let int_off: u64 = doc.ints.len()
+    let long_off: u64 = doc.longs.len()
+    let count: u32 = 0u32
+
+    skip_ws(raw, mut pos)
+    if pos < raw.len() && raw[pos] == ']' {
+        pos += 1u64
+    } else {
+        loop {
+            skip_ws(raw, mut pos)
+            let start: u64 = pos
+            while pos < raw.len() && is_snbt_unquoted(raw[pos]) {
+                pos += 1u64
+            }
+            if pos == start {
+                fail NbtError.BadSnbt
+            }
+            let tok: [u8] = raw[start..pos]
+            if kind == TAG_BYTE_ARRAY {
+                if std.bytes.eq(tok, b"true") {
+                    doc.bytes.push_byte(1u8)
+                } else if std.bytes.eq(tok, b"false") {
+                    doc.bytes.push_byte(0u8)
+                } else {
+                    let body: [u8] = if tok[tok.len() - 1u64] == 'b' || tok[tok.len() - 1u64] == 'B' {
+                        tok[0u64..tok.len() - 1u64]
+                    } else {
+                        tok
+                    }
+                    let .Some(v) = parse_signed_i64_slice(body) else { fail NbtError.BadSnbt }
+                    if v < -128i64 || v > 127i64 { fail NbtError.BadSnbt }
+                    doc.bytes.push_byte(v.to_u8())
+                }
+            } else if kind == TAG_INT_ARRAY {
+                let .Some(v) = parse_signed_i64_slice(tok) else { fail NbtError.BadSnbt }
+                if v < (-2147483647i64 - 1i64) || v > 2147483647i64 { fail NbtError.BadSnbt }
+                doc.ints.push(v.to_i32())
+            } else {
+                let body: [u8] = if tok[tok.len() - 1u64] == 'l' || tok[tok.len() - 1u64] == 'L' {
+                    tok[0u64..tok.len() - 1u64]
+                } else {
+                    tok
+                }
+                let .Some(v) = parse_signed_i64_slice(body) else { fail NbtError.BadSnbt }
+                doc.longs.push(v)
+            }
+            count += 1u32
+            skip_ws(raw, mut pos)
+            if pos >= raw.len() {
+                fail NbtError.BadSnbt
+            }
+            if raw[pos] == ',' {
+                pos += 1u64
+            } else if raw[pos] == ']' {
+                pos += 1u64
+                break
+            } else {
+                fail NbtError.BadSnbt
+            }
+        }
+    }
+
+    if kind == TAG_BYTE_ARRAY {
+        append_node_raw(mut doc, make_empty_node(TAG_BYTE_ARRAY, TAG_END, count, byte_off))
+    } else if kind == TAG_INT_ARRAY {
+        append_node_raw(mut doc, make_empty_node(TAG_INT_ARRAY, TAG_END, count, int_off))
+    } else {
+        append_node_raw(mut doc, make_empty_node(TAG_LONG_ARRAY, TAG_END, count, long_off))
+    }
+}
+
+priv fn pop_parse_frame(mut stack: Vec<ParseFrame>) -> bool {
+    (try stack.pop()).is_ok()
+}
+
+priv fn attach_parsed_value(
+    mut doc: NbtDoc,
+    mut stack: Vec<ParseFrame>,
+    node_id: u32,
+) fails { NbtError } {
+    if stack.len() == 0u64 {
+        doc.root = node_id
+        return
+    }
+    let top_idx: u64 = stack.len() - 1u64
+    let parent: u32 = stack[top_idx].parent
+    if stack[top_idx].is_list {
+        if !NbtDoc.list_push(mut doc, parent, node_id) {
+            fail NbtError.BadSnbt
+        }
+    } else {
+        link_child_unchecked(mut doc, parent, stack[top_idx].key_off, stack[top_idx].key_len, node_id)
+    }
+}
+
+/// Parses an SNBT string using explicit `max_depth` and `max_nodes` bounds.
+pub fn parse_snbt_limited(src: str, max_depth: u32, max_nodes: u32) -> NbtDoc fails { NbtError } {
+    let raw: [u8] = src
+    let pos: u64 = 0u64
+    let doc: NbtDoc = new_empty_doc()
+    let stack: Vec<ParseFrame> = Vec.new<ParseFrame>()
+    let expect_value: bool = true
+
+    loop {
+        skip_ws(raw, mut pos)
+        if expect_value {
+            if pos >= raw.len() {
+                fail NbtError.BadSnbt
+            }
+            reserve_node(doc, max_nodes)?
+            let c: u8 = raw[pos]
+            if c == '{' {
+                if stack.len() >= max_depth.to_u64() {
+                    fail NbtError.MaxDepth
+                }
+                pos += 1u64
+                let cid: u32 = append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
+                attach_parsed_value(mut doc, mut stack, cid)?
+                skip_ws(raw, mut pos)
+                if pos < raw.len() && raw[pos] == '}' {
+                    pos += 1u64
+                    expect_value = false
+                } else {
+                    stack.push(ParseFrame {
+                        parent: cid,
+                        is_list: false,
+                        need_key: true,
+                        key_off: 0u64,
+                        key_len: 0u32,
+                    })
+                    expect_value = false
+                }
+            } else if c == '[' {
+                if pos + 2u64 < raw.len() && raw[pos + 2u64] == ';'
+                    && (raw[pos + 1u64] == 'B' || raw[pos + 1u64] == 'I' || raw[pos + 1u64] == 'L')
+                {
+                    let kind: u8 = if raw[pos + 1u64] == 'B' {
+                        TAG_BYTE_ARRAY
+                    } else if raw[pos + 1u64] == 'I' {
+                        TAG_INT_ARRAY
+                    } else {
+                        TAG_LONG_ARRAY
+                    }
+                    pos += 3u64
+                    let aid: u32 = parse_typed_array(raw, mut pos, kind, mut doc)?
+                    attach_parsed_value(mut doc, mut stack, aid)?
+                    expect_value = false
+                } else {
+                    if stack.len() >= max_depth.to_u64() {
+                        fail NbtError.MaxDepth
+                    }
+                    pos += 1u64
+                    let lid: u32 = append_node_raw(mut doc, make_empty_node(TAG_LIST, TAG_END, 0u32, 0u64))
+                    attach_parsed_value(mut doc, mut stack, lid)?
+                    skip_ws(raw, mut pos)
+                    if pos < raw.len() && raw[pos] == ']' {
+                        pos += 1u64
+                        expect_value = false
+                    } else {
+                        stack.push(ParseFrame {
+                            parent: lid,
+                            is_list: true,
+                            need_key: false,
+                            key_off: 0u64,
+                            key_len: 0u32,
+                        })
+                        expect_value = true
+                    }
+                }
+            } else if c == '"' || c == '\'' {
+                let span: (u64, u32) = parse_quoted_str(raw, mut pos, mut doc)?
+                let sid: u32 = append_node_raw(mut doc, make_empty_node(TAG_STRING, TAG_END, span.1, span.0))
+                attach_parsed_value(mut doc, mut stack, sid)?
+                expect_value = false
+            } else {
+                let start: u64 = pos
+                while pos < raw.len() && is_snbt_unquoted(raw[pos]) {
+                    pos += 1u64
+                }
+                if pos == start {
+                    fail NbtError.BadSnbt
+                }
+                let vid: u32 = parse_unquoted_scalar(raw[start..pos], mut doc)
+                attach_parsed_value(mut doc, mut stack, vid)?
+                expect_value = false
+            }
+        } else {
+            if stack.len() == 0u64 {
+                break
+            }
+            let top_idx: u64 = stack.len() - 1u64
+            if !stack[top_idx].is_list && stack[top_idx].need_key {
+                let kspan: (u64, u32) = parse_snbt_key(raw, mut pos, mut doc)?
+                skip_ws(raw, mut pos)
+                if pos >= raw.len() || raw[pos] != ':' {
+                    fail NbtError.BadSnbt
+                }
+                pos += 1u64
+                stack[top_idx].key_off = kspan.0
+                stack[top_idx].key_len = kspan.1
+                stack[top_idx].need_key = false
+                expect_value = true
+            } else {
+                if pos >= raw.len() {
+                    fail NbtError.BadSnbt
+                }
+                let close: u8 = if stack[top_idx].is_list { ']' } else { '}' }
+                if raw[pos] == ',' {
+                    pos += 1u64
+                    if stack[top_idx].is_list {
+                        expect_value = true
+                    } else {
+                        stack[top_idx].need_key = true
+                        expect_value = false
+                    }
+                } else if raw[pos] == close {
+                    pos += 1u64
+                    if !pop_parse_frame(mut stack) { break }
+                    expect_value = false
+                } else {
+                    fail NbtError.BadSnbt
+                }
+            }
+        }
+    }
+
+    skip_ws(raw, mut pos)
+    if pos != raw.len() {
+        fail NbtError.BadSnbt
+    }
+    doc
+}
+
+/// Parses an SNBT string into an `NbtDoc` using `DEFAULT_SNBT_MAX_DEPTH` and `DEFAULT_SNBT_MAX_NODES`.
+pub fn parse_snbt(src: str) -> NbtDoc fails { NbtError } {
+    parse_snbt_limited(src, DEFAULT_SNBT_MAX_DEPTH, DEFAULT_SNBT_MAX_NODES)?
+}

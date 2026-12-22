@@ -1,0 +1,180 @@
+namespace resource
+
+// Pure, zero-allocation resource filtering for inventories, pipes, and storage networks.
+
+/// Determines whether a `ResourceFilter` includes or excludes matching entries.
+@derive(Copy, Eq)
+pub enum FilterMode {
+    Whitelist,
+    Blacklist,
+}
+
+/// Configurable predicate matching `ResourceStack` values by kind, key, tag, mod ID, and amount.
+pub struct ResourceFilter {
+    /// Whether matching specifiers include (`Whitelist`) or exclude (`Blacklist`) a stack.
+    pub mode: FilterMode
+    /// When `true`, `keys` match requires identical `meta_hash`; when `false`, ignores metadata.
+    pub match_meta: bool
+    /// When `true`, restricts or filters stacks according to `kind_mask`.
+    pub match_kind: bool
+    /// Bitmask of `ResourceKind` values (`1 << kind_to_u8(kind)`), active when `match_kind` is `true`.
+    pub kind_mask: u8
+    /// Explicit resource keys (exact or base depending on `match_meta`).
+    pub keys: Vec<ResourceKey>
+    /// Tag identifiers; matches if any entry appears in the caller-supplied `tags` slice.
+    pub tag_ids: Vec<u32>
+    /// Mod identifiers; checked by `matches_with_mod` (and against `0` in `matches`).
+    pub mod_ids: Vec<u16>
+    /// Inclusive lower bound on `stack.amount`.
+    pub min_amount: i64
+    /// Inclusive upper bound on `stack.amount`.
+    pub max_amount: i64
+}
+
+/// Creates an empty `ResourceFilter` in `mode` with `match_meta = false`, `match_kind = false`,
+/// and amount range `[0, I64_MAX]`.
+pub fn ResourceFilter.new(mode: FilterMode) -> ResourceFilter {
+    ResourceFilter {
+        mode: mode,
+        match_meta: false,
+        match_kind: false,
+        kind_mask: kind_mask_all(),
+        keys: Vec.new<ResourceKey>(),
+        tag_ids: Vec.new<u32>(),
+        mod_ids: Vec.new<u16>(),
+        min_amount: 0i64,
+        max_amount: I64_MAX,
+    }
+}
+
+/// Creates a filter that accepts every non-empty stack.
+pub fn ResourceFilter.allow_all() -> ResourceFilter {
+    ResourceFilter.new(.Blacklist)
+}
+
+/// Creates a filter that rejects every stack.
+pub fn ResourceFilter.deny_all() -> ResourceFilter {
+    ResourceFilter.new(.Whitelist)
+}
+
+/// Appends `key` to `f.keys`.
+pub fn ResourceFilter.add_key(mut f: ResourceFilter, key: ResourceKey) {
+    f.keys.push(key)
+}
+
+/// Appends `tag_id` to `f.tag_ids`.
+pub fn ResourceFilter.add_tag(mut f: ResourceFilter, tag_id: u32) {
+    f.tag_ids.push(tag_id)
+}
+
+/// Appends `mod_id` to `f.mod_ids`.
+pub fn ResourceFilter.add_mod(mut f: ResourceFilter, mod_id: u16) {
+    f.mod_ids.push(mod_id)
+}
+
+priv fn filter_eval(
+    filter: ResourceFilter,
+    stack: ResourceStack,
+    tags: [u32],
+    has_tags: bool,
+    mod_id: u16
+) -> bool {
+    if stack_is_empty(stack) {
+        return false
+    }
+    if stack.amount < filter.min_amount || stack.amount > filter.max_amount {
+        return false
+    }
+
+    let kind_ok: bool = if filter.match_kind {
+        let ku: u8 = key_kind_raw(stack.key)
+        ku < KIND_COUNT && (filter.kind_mask & (1u8 << ku)) != 0u8
+    } else {
+        true
+    }
+
+    let has_spec: bool = filter.keys.len() > 0u64
+        || filter.tag_ids.len() > 0u64
+        || filter.mod_ids.len() > 0u64
+
+    let spec_hit: bool = false
+    if has_spec {
+        let i: u64 = 0u64
+        let kn: u64 = filter.keys.len()
+        while i < kn {
+            if key_matches(filter.keys[i], stack.key, filter.match_meta) {
+                spec_hit = true
+                break
+            }
+            i += 1u64
+        }
+        if !spec_hit && has_tags && tags.len() > 0u64 && filter.tag_ids.len() > 0u64 {
+            let fi: u64 = 0u64
+            let fn_len: u64 = filter.tag_ids.len()
+            let tn: u64 = tags.len()
+            while fi < fn_len && !spec_hit {
+                let want: u32 = filter.tag_ids[fi]
+                let ti: u64 = 0u64
+                while ti < tn {
+                    if tags[ti] == want {
+                        spec_hit = true
+                        break
+                    }
+                    ti += 1u64
+                }
+                fi += 1u64
+            }
+        }
+        if !spec_hit && filter.mod_ids.len() > 0u64 {
+            let mi: u64 = 0u64
+            let mn: u64 = filter.mod_ids.len()
+            while mi < mn {
+                if filter.mod_ids[mi] == mod_id {
+                    spec_hit = true
+                    break
+                }
+                mi += 1u64
+            }
+        }
+    }
+
+    match filter.mode {
+        .Whitelist => {
+            if !has_spec {
+                filter.match_kind && kind_ok
+            } else {
+                kind_ok && spec_hit
+            }
+        },
+        .Blacklist => {
+            if !has_spec {
+                if filter.match_kind { !kind_ok } else { true }
+            } else {
+                kind_ok && !spec_hit
+            }
+        },
+    }
+}
+
+/// Evaluates `filter` against `stack` using its `tags` slice and `mod_id` with zero allocations.
+///
+/// Empty stacks and stacks outside `[min_amount, max_amount]` always return `false`.
+/// When `keys`, `tag_ids`, and `mod_ids` are all empty:
+/// - `Whitelist` matches only when `match_kind` is enabled and `kind_mask` contains the stack's kind.
+/// - `Blacklist` matches all stacks when `match_kind` is `false`, or stacks outside `kind_mask` when `true`.
+/// When at least one specifier list is non-empty, `match_kind` gates the domain and `Blacklist`
+/// inverts only the specifier hit.
+pub fn matches_with_mod(filter: ResourceFilter, stack: ResourceStack, tags: [u32], mod_id: u16) -> bool {
+    filter_eval(filter, stack, tags, true, mod_id)
+}
+
+/// Evaluates `filter` against `stack` and its caller-supplied `tags` slice (with `mod_id = 0`).
+pub fn matches(filter: ResourceFilter, stack: ResourceStack, tags: [u32]) -> bool {
+    filter_eval(filter, stack, tags, true, 0u16)
+}
+
+/// Internal zero-alloc helper when no tag slice is available.
+priv fn matches_no_tags(filter: ResourceFilter, stack: ResourceStack) -> bool {
+    let dummy: [u32; 1] = [0u32; 1]
+    filter_eval(filter, stack, dummy[0u64..0u64], false, 0u16)
+}

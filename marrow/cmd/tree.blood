@@ -1,0 +1,255 @@
+namespace cmd
+
+/// Arena index of the implicit root node in every `CmdTree`.
+pub const ROOT_NODE: u32 = 0u32
+
+/// Sentinel `handler_id` returned when a node is not executable or parsing fails.
+pub const NO_HANDLER: u32 = 0xFFFF_FFFFu32
+
+/// Maximum standard Minecraft operator permission level (`0..=4`).
+pub const MAX_PERM: u8 = 4u8
+
+/// Kind of node inside a `CmdTree`.
+@derive(Copy, Eq)
+pub enum ArgKind {
+    /// Fixed command keyword (for example `mek`, `radiation`, or `add`).
+    Literal,
+    /// Boolean literal (`true` or `false`).
+    Bool,
+    /// Signed 32-bit integer argument.
+    Int,
+    /// Signed 64-bit integer argument.
+    Long,
+    /// Finite 32-bit floating-point argument.
+    Float,
+    /// Finite 64-bit floating-point argument.
+    Double,
+    /// Single unquoted whitespace-delimited token (excluding `"`).
+    Word,
+    /// Double-quoted string supporting `\"` and `\\` escapes, or a single unquoted word.
+    Quoted,
+    /// Non-empty remainder of the command line to EOF.
+    Greedy,
+    /// Strict `namespace:path` resource identifier.
+    Ident,
+    /// Three integer coordinates; each axis may be absolute, relative (`~`), or local (`^`).
+    BlockPos,
+    /// Three floating-point coordinates; each axis may be absolute, relative (`~`), or local (`^`).
+    Vec3,
+    /// Target entity selector (`@p`, `@a`, `@r`, `@s`, `@e`) with optional `[...]` filters.
+    Selector,
+    /// One exact string from the node's `enum_choices` list.
+    Enum,
+}
+
+/// Single node stored in the flat `CmdTree` arena.
+pub struct CmdNode {
+    /// Literal text when `kind == ArgKind.Literal`, or parameter name for argument nodes.
+    pub name: str
+    /// Node syntax kind.
+    pub kind: ArgKind
+    /// Minimum permission level (`0..=4` by convention) required to traverse, execute, or complete this node.
+    pub min_perm: u8
+    /// Whether a command may finish and dispatch at this node.
+    pub executable: bool
+    /// Caller-defined handler identifier when `executable` is `true` (`NO_HANDLER` otherwise).
+    pub handler_id: u32
+    /// Inclusive lower numeric bound for `Int`, `Long`, `Float`, and `Double` (`-inf` when unbounded).
+    pub min_num: f64
+    /// Inclusive upper numeric bound for `Int`, `Long`, `Float`, and `Double` (`+inf` when unbounded).
+    pub max_num: f64
+    /// Allowed choice strings when `kind == ArgKind.Enum`.
+    pub enum_choices: Vec<str>
+    /// Short human-readable description shown in usage lines and completion tooltips.
+    pub help: str
+    /// Indices of outgoing child nodes in `CmdTree.nodes`.
+    pub children: Vec<u32>
+}
+
+/// Flat-arena Brigadier-style command graph (guaranteed acyclic DAG rooted at `ROOT_NODE`).
+pub struct CmdTree {
+    /// Arena storage for all nodes; index `0` (`ROOT_NODE`) is always the implicit root.
+    pub nodes: Vec<CmdNode>
+}
+
+/// Creates a default, unlinked, non-executable `CmdNode`.
+priv fn make_node(name: str, kind: ArgKind) -> CmdNode {
+    let neg_inf: f64 = 0.0f64 - std.f64.INFINITY
+    let pos_inf: f64 = std.f64.INFINITY
+    CmdNode {
+        name: name.clone(),
+        kind: kind,
+        min_perm: 0u8,
+        executable: false,
+        handler_id: NO_HANDLER,
+        min_num: neg_inf,
+        max_num: pos_inf,
+        enum_choices: [],
+        help: "",
+        children: [],
+    }
+}
+
+/// Returns `true` if `target` is reachable from `start` via existing child edges in `t`.
+priv fn can_reach(t: CmdTree, start: u32, target: u32) -> bool {
+    if start == target {
+        return true
+    }
+    let n: u64 = t.nodes.len()
+    let visited: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let stack: Vec<u32> = []
+    stack.push(start)
+    visited[start.to_u64()] = 1u8
+    while stack.len() > 0u64 {
+        let cur: u32 = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let ch: [u32] = t.nodes[cur.to_u64()].children
+        let i: u64 = 0u64
+        while i < ch.len() {
+            let nxt: u32 = ch[i]
+            if nxt == target {
+                return true
+            }
+            let nu: u64 = nxt.to_u64()
+            if nu < n && visited[nu] == 0u8 {
+                visited[nu] = 1u8
+                stack.push(nxt)
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Creates an empty `CmdTree` containing only the implicit root node at `ROOT_NODE`.
+pub fn CmdTree.new() -> CmdTree {
+    let nodes: Vec<CmdNode> = []
+    nodes.push(make_node("", ArgKind.Literal))
+    CmdTree { nodes: move nodes }
+}
+
+/// Returns the total number of nodes in the arena, including `ROOT_NODE`.
+pub fn CmdTree.node_count(t: CmdTree) -> u32 {
+    t.nodes.len().to_u32()
+}
+
+/// Appends an unlinked `ArgKind.Literal` node named `name` and returns its arena index.
+pub fn CmdTree.add_literal(mut t: CmdTree, name: str) -> u32 {
+    let id: u32 = t.nodes.len().to_u32()
+    t.nodes.push(make_node(name, ArgKind.Literal))
+    id
+}
+
+/// Appends an unlinked argument node with parameter `name` and `kind`, returning its arena index.
+pub fn CmdTree.add_arg(mut t: CmdTree, name: str, kind: ArgKind) -> u32 {
+    let id: u32 = t.nodes.len().to_u32()
+    t.nodes.push(make_node(name, kind))
+    id
+}
+
+/// Links `child` as a child of `parent`.
+/// Ignores out-of-bounds indices, `ROOT_NODE` as child, self-edges, duplicates, and edges that would form a cycle.
+pub fn CmdTree.add_child(mut t: CmdTree, parent: u32, child: u32) {
+    let n: u64 = t.nodes.len()
+    let pu: u64 = parent.to_u64()
+    let cu: u64 = child.to_u64()
+    if pu >= n || cu >= n || child == ROOT_NODE || parent == child {
+        return
+    }
+    let existing: [u32] = t.nodes[pu].children
+    let i: u64 = 0u64
+    while i < existing.len() {
+        if existing[i] == child {
+            return
+        }
+        i += 1u64
+    }
+    if can_reach(t, child, parent) {
+        return
+    }
+    t.nodes[pu].children.push(child)
+}
+
+/// Marks `node` executable with `handler_id` (any `u32`, including `0`, is valid).
+pub fn CmdTree.set_exec(mut t: CmdTree, node: u32, handler_id: u32) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    t.nodes[nu].executable = true
+    t.nodes[nu].handler_id = handler_id
+}
+
+/// Clears the executable flag on `node` and resets `handler_id` to `NO_HANDLER`.
+pub fn CmdTree.clear_exec(mut t: CmdTree, node: u32) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    t.nodes[nu].executable = false
+    t.nodes[nu].handler_id = NO_HANDLER
+}
+
+/// Sets the minimum permission level (`0..=4` convention) required for `node`.
+pub fn CmdTree.set_perm(mut t: CmdTree, node: u32, min_perm: u8) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    t.nodes[nu].min_perm = min_perm
+}
+
+/// Sets the inclusive numeric bounds `[min_num, max_num]` for `node`.
+pub fn CmdTree.set_range(mut t: CmdTree, node: u32, min_num: f64, max_num: f64) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    t.nodes[nu].min_num = min_num
+    t.nodes[nu].max_num = max_num
+}
+
+/// Replaces the allowed `enum_choices` list on `node`.
+pub fn CmdTree.set_enum(mut t: CmdTree, node: u32, choices: [str]) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    let copied: Vec<str> = Vec.with_capacity<str>(choices.len())
+    let i: u64 = 0u64
+    while i < choices.len() {
+        copied.push(choices[i].clone())
+        i += 1u64
+    }
+    t.nodes[nu].enum_choices = move copied
+}
+
+/// Sets the short help string displayed in usage output and completion tooltips.
+pub fn CmdTree.set_help(mut t: CmdTree, node: u32, help: str) {
+    let nu: u64 = node.to_u64()
+    if nu >= t.nodes.len() {
+        return
+    }
+    t.nodes[nu].help = help.clone()
+}
+
+/// Finds a direct `ArgKind.Literal` child of `ROOT_NODE` matching `literal`.
+pub fn CmdTree.find_root(t: CmdTree, literal: str) -> Option<u32> {
+    if t.nodes.len() == 0u64 {
+        return .None
+    }
+    let ch: [u32] = t.nodes[ROOT_NODE.to_u64()].children
+    let i: u64 = 0u64
+    while i < ch.len() {
+        let cid: u32 = ch[i]
+        let cu: u64 = cid.to_u64()
+        if cu < t.nodes.len() && t.nodes[cu].kind == ArgKind.Literal && t.nodes[cu].name == literal {
+            return .Some(cid)
+        }
+        i += 1u64
+    }
+    .None
+}

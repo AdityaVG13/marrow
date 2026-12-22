@@ -1,0 +1,222 @@
+namespace save
+
+// Ordered, strictly-forward schema migration planner.
+//
+// Each `MigrationStep` upgrades a payload from `from_version` to a strictly greater `to_version`,
+// identified by a caller-defined `step_id` (no stored closures, keeping plans portable and plain
+// data). Because every valid edge satisfies `to_version > from_version` and every `from_version`
+// is unique, downgrades, self-loops, multi-hop cycles, and ambiguous branches are all rejected.
+
+/// Single directed schema migration edge from `from_version` to `to_version`.
+@derive(Copy, Eq)
+pub struct MigrationStep {
+    /// Source schema version required before applying this step.
+    pub from_version: u32,
+    /// Destination schema version produced after applying this step (must exceed `from_version`).
+    pub to_version: u32,
+    /// Caller-defined identifier selecting the migration handler to invoke.
+    pub step_id: u32,
+}
+
+/// Ordered sequence of migration steps upgrading a payload from `from_version` to `to_version`.
+pub struct SchemaPlan {
+    /// Starting schema version.
+    pub from_version: u32,
+    /// Target schema version reached after applying every step in `steps`.
+    pub to_version: u32,
+    /// Steps to execute sequentially (empty when `from_version == to_version`).
+    pub steps: Vec<MigrationStep>,
+}
+
+/// Registry of schema migration steps used to validate and compute ordered `SchemaPlan` chains.
+pub struct SchemaMigrator {
+    priv steps: Vec<MigrationStep>,
+}
+
+/// Returns the number of steps in `plan`.
+pub fn SchemaPlan.len(plan: SchemaPlan) -> u64 {
+    plan.steps.len()
+}
+
+/// Returns `true` when `plan` requires no migration steps (`from_version == to_version`).
+pub fn SchemaPlan.is_empty(plan: SchemaPlan) -> bool {
+    plan.steps.is_empty()
+}
+
+/// Returns the migration step at 0-based index `idx`, or `.None` if out of bounds.
+pub fn SchemaPlan.step(plan: SchemaPlan, idx: u64) -> Option<MigrationStep> {
+    if idx >= plan.steps.len() {
+        return .None
+    }
+    .Some(plan.steps[idx])
+}
+
+/// Creates an empty `SchemaMigrator`.
+pub fn SchemaMigrator.new() -> SchemaMigrator {
+    SchemaMigrator { steps: Vec.new<MigrationStep>() }
+}
+
+/// Returns the number of registered migration steps.
+pub fn SchemaMigrator.len(m: SchemaMigrator) -> u64 {
+    m.steps.len()
+}
+
+/// Registers a migration edge `(from_version -> to_version)` tagged with `step_id`.
+///
+/// Steps may be added in any order; `validate`, `validate_chain`, and `plan` check for downgrades,
+/// cycles, duplicate source versions, and missing links.
+pub fn SchemaMigrator.add_step(
+    mut m: SchemaMigrator,
+    from_version: u32,
+    to_version: u32,
+    step_id: u32,
+) {
+    m.steps.push(MigrationStep {
+        from_version: from_version,
+        to_version: to_version,
+        step_id: step_id,
+    })
+}
+
+/// Validates that all registered steps are strictly forward and have distinct source versions.
+pub fn SchemaMigrator.validate(m: SchemaMigrator) fails { SaveError } {
+    validate_migrations(m.steps.view_of())?
+}
+
+/// Validates that all registered steps form one contiguous, gap-free, strictly forward chain.
+pub fn SchemaMigrator.validate_chain(m: SchemaMigrator) fails { SaveError } {
+    validate_migration_chain(m.steps.view_of())?
+}
+
+/// Computes the ordered `SchemaPlan` upgrading from `v_from` to `v_to`.
+pub fn SchemaMigrator.plan(m: SchemaMigrator, v_from: u32, v_to: u32) -> SchemaPlan fails { SaveError } {
+    plan_migration(m.steps.view_of(), v_from, v_to)?
+}
+
+priv fn cmp_step(a: MigrationStep, b: MigrationStep) -> Ordering {
+    if a.from_version < b.from_version {
+        return Ordering.Less
+    }
+    if a.from_version > b.from_version {
+        return Ordering.Greater
+    }
+    if a.to_version < b.to_version {
+        return Ordering.Less
+    }
+    if a.to_version > b.to_version {
+        return Ordering.Greater
+    }
+    if a.step_id < b.step_id {
+        return Ordering.Less
+    }
+    if a.step_id > b.step_id {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn sorted_validated_steps(steps: [MigrationStep]) -> Vec<MigrationStep> fails { SaveError } {
+    let n: u64 = steps.len()
+    let copy: Vec<MigrationStep> = Vec.with_capacity<MigrationStep>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let s: MigrationStep = steps[i]
+        // Any downgrade, self-loop, or multi-hop cycle in integers has at least one edge with to <= from.
+        if s.to_version <= s.from_version {
+            fail SaveError.UnsupportedVersion
+        }
+        copy.push(s)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let slice: [MigrationStep] = copy.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut slice, |a: MigrationStep, b: MigrationStep| -> Ordering {
+            cmp_step(a, b)
+        })
+        i = 1u64
+        while i < n {
+            if copy[i].from_version == copy[i - 1u64].from_version {
+                fail SaveError.DuplicateKey
+            }
+            i += 1u64
+        }
+    }
+    move copy
+}
+
+/// Validates that every step satisfies `to_version > from_version` (rejecting downgrades,
+/// self-loops, and cycles with `SaveError.UnsupportedVersion`) and that no two steps share a
+/// `from_version` (rejecting duplicates with `SaveError.DuplicateKey`).
+pub fn validate_migrations(steps: [MigrationStep]) fails { SaveError } {
+    let _ = sorted_validated_steps(steps)?
+}
+
+/// Validates `steps` and additionally requires every adjacent pair (when sorted by `from_version`)
+/// to link end-to-end (`prev.to_version == next.from_version`), rejecting gaps or overlapping jumps
+/// with `SaveError.UnsupportedVersion`.
+pub fn validate_migration_chain(steps: [MigrationStep]) fails { SaveError } {
+    let sorted: Vec<MigrationStep> = sorted_validated_steps(steps)?
+    let i: u64 = 1u64
+    while i < sorted.len() {
+        if sorted[i - 1u64].to_version != sorted[i].from_version {
+            fail SaveError.UnsupportedVersion
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_step_from(sorted: [MigrationStep], from_ver: u32) -> Option<MigrationStep> {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u32 = sorted[mid].from_version
+        if v < from_ver {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < sorted.len() && sorted[lo].from_version == from_ver {
+        .Some(sorted[lo])
+    } else {
+        .None
+    }
+}
+
+/// Plans an ordered list of migration steps from `v_from` to `v_to` using `steps`.
+///
+/// Fails with `SaveError.UnsupportedVersion` if `v_to < v_from` (downgrade), if any registered edge
+/// has `to_version <= from_version` (downgrade/self-loop/cycle), or if the path from `v_from` hits
+/// a gap or overshoots `v_to`. Fails with `SaveError.DuplicateKey` if two steps share a `from_version`.
+pub fn plan_migration(steps: [MigrationStep], v_from: u32, v_to: u32) -> SchemaPlan fails { SaveError } {
+    let sorted: Vec<MigrationStep> = sorted_validated_steps(steps)?
+    if v_to < v_from {
+        fail SaveError.UnsupportedVersion
+    }
+    let out: Vec<MigrationStep> = Vec.new<MigrationStep>()
+    let cur: u32 = v_from
+    let visited: u64 = 0u64
+    let limit: u64 = sorted.len()
+    while cur != v_to {
+        if visited >= limit {
+            fail SaveError.UnsupportedVersion
+        }
+        let next_opt: Option<MigrationStep> = find_step_from(sorted.view_of(), cur)
+        let .Some { value } = next_opt else {
+            fail SaveError.UnsupportedVersion
+        }
+        let step: MigrationStep = value
+        if step.to_version <= cur || step.to_version > v_to {
+            fail SaveError.UnsupportedVersion
+        }
+        out.push(step)
+        cur = step.to_version
+        visited += 1u64
+    }
+    SchemaPlan {
+        from_version: v_from,
+        to_version: v_to,
+        steps: move out,
+    }
+}

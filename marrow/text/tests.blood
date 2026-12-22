@@ -1,0 +1,609 @@
+namespace text
+
+priv fn sec() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(0xC2u8)
+    b.push_byte(0xA7u8)
+    bytes_to_owned_str(b)
+}
+
+priv fn make_sample_utf8() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // "aé日😀" = 1 + 2 + 3 + 4 = 10 bytes
+    b.push_byte('a')
+    b.push_byte(0xC3u8)
+    b.push_byte(0xA9u8)
+    b.push_byte(0xE6u8)
+    b.push_byte(0x97u8)
+    b.push_byte(0xA5u8)
+    b.push_byte(0xF0u8)
+    b.push_byte(0x9Fu8)
+    b.push_byte(0x98u8)
+    b.push_byte(0x80u8)
+    bytes_to_owned_str(b)
+}
+
+priv fn make_utf8_emoji() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(0xF0u8)
+    b.push_byte(0x9Fu8)
+    b.push_byte(0x94u8)
+    b.push_byte(0xA5u8)
+    bytes_to_owned_str(b)
+}
+
+priv fn make_utf8_cjk() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(0xE7u8)
+    b.push_byte(0x81u8)
+    b.push_byte(0xABu8)
+    bytes_to_owned_str(b)
+}
+
+priv fn make_utf8_accent() -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(0xC3u8)
+    b.push_byte(0xA9u8)
+    bytes_to_owned_str(b)
+}
+
+priv fn assert_locale_eq(raw: [u8], key: str, want: str) {
+    match locale_get(raw, key) {
+        .None => assert false,
+        .Some(v) => assert std.bytes.eq(v, want),
+    }
+}
+
+priv fn line_str(s: str, line: WrappedLine) -> str {
+    let st: u64 = line.start.to_u64()
+    let ln: u64 = line.len.to_u64()
+    s[st..st + ln].clone()
+}
+
+priv fn assert_editor_invariants(ed: TextEditor) {
+    let n: u64 = ed.buf.len()
+    assert n <= ed.max_bytes
+    assert ed.cursor <= n
+    assert ed.anchor <= n
+    if ed.cursor < n {
+        assert (ed.buf[ed.cursor] & 0xC0u8) != 0x80u8
+    }
+    if ed.anchor < n {
+        assert (ed.buf[ed.anchor] & 0xC0u8) != 0x80u8
+    }
+    let valid_utf8: bool = try {
+        let _: str = std.text.from_utf8_slice(ed.buf)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    assert valid_utf8
+    let range: (u64, u64) = ed.selection_range()
+    assert range.0 <= range.1
+    assert (range.0 != range.1) == ed.has_selection()
+    assert (range.0 == ed.cursor && range.1 == ed.anchor) || (range.0 == ed.anchor && range.1 == ed.cursor)
+}
+
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(table: [u8], key: str, hash: u64, utf8_bytes: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    acc += locale_count(table).to_u64()
+    if locale_get(table, key) is .Some(v) {
+        acc += v.len()
+    }
+    if locale_get_hash(table, hash) is .Some(v2) {
+        acc += v2.len()
+    }
+    let i: u64 = 0u64
+    while i < utf8_bytes.len() {
+        i = utf8_next_boundary(utf8_bytes, i)
+        acc += i
+    }
+    let j: u64 = utf8_bytes.len()
+    while j > 0u64 {
+        j = utf8_prev_boundary(utf8_bytes, j)
+        acc += j
+    }
+    acc += utf8_char_count(utf8_bytes)
+    if legacy_code_color('6') is .Some(c) {
+        acc += (c & 0xFFu32).to_u64()
+    }
+    if legacy_code_color('A') is .Some(c2) {
+        acc += (c2 >> 24u32).to_u64()
+    }
+    if legacy_code_color('z').is_none() {
+        acc += 1u64
+    }
+    acc
+}
+
+test "legacy_palette_and_parser" {
+    assert TEXT_VERSION == 1u32
+    assert legacy_code_color('0') is .Some(0x000000FFu32)
+    assert legacy_code_color('1') is .Some(0x0000AAFFu32)
+    assert legacy_code_color('2') is .Some(0x00AA00FFu32)
+    assert legacy_code_color('3') is .Some(0x00AAAAFFu32)
+    assert legacy_code_color('4') is .Some(0xAA0000FFu32)
+    assert legacy_code_color('5') is .Some(0xAA00AAFFu32)
+    assert legacy_code_color('6') is .Some(0xFFAA00FFu32)
+    assert legacy_code_color('7') is .Some(0xAAAAAAFFu32)
+    assert legacy_code_color('8') is .Some(0x555555FFu32)
+    assert legacy_code_color('9') is .Some(0x5555FFFFu32)
+    assert legacy_code_color('a') is .Some(0x55FF55FFu32)
+    assert legacy_code_color('A') is .Some(0x55FF55FFu32)
+    assert legacy_code_color('b') is .Some(0x55FFFFFFu32)
+    assert legacy_code_color('c') is .Some(0xFF5555FFu32)
+    assert legacy_code_color('d') is .Some(0xFF55FFFFu32)
+    assert legacy_code_color('e') is .Some(0xFFFF55FFu32)
+    assert legacy_code_color('f') is .Some(0xFFFFFFFFu32)
+    assert legacy_code_color('F') is .Some(0xFFFFFFFFu32)
+    assert legacy_code_color('g').is_none()
+    assert legacy_code_color('r').is_none()
+
+    let p: str = sec()
+    let empty: RichText = parse_legacy("", COLOR_WHITE)
+    assert empty.plain == ""
+    assert empty.spans.len() == 0u64
+
+    let codes_only: RichText = parse_legacy("${p}a${p}l${p}r", COLOR_WHITE)
+    assert codes_only.plain == ""
+    assert codes_only.spans.len() == 0u64
+
+    let src: str = "Hi ${p}c${p}lRed${p}oIt${p}9Blue${p}rEnd${p}"
+    let rt: RichText = parse_legacy(src, COLOR_WHITE)
+    assert rt.plain == "Hi RedItBlueEnd"
+    assert strip_legacy(src) == rt.plain
+    assert rt.spans.len() == 5u64
+    assert rt.spans[0u64] == TextSpan { start: 0u32, len: 3u32, style: TextStyle { rgba: COLOR_WHITE, flags: 0u8 } }
+    assert rt.spans[1u64] == TextSpan { start: 3u32, len: 3u32, style: TextStyle { rgba: COLOR_RED, flags: STYLE_BOLD } }
+    assert rt.spans[2u64] == TextSpan { start: 6u32, len: 2u32, style: TextStyle { rgba: COLOR_RED, flags: STYLE_BOLD | STYLE_ITALIC } }
+    assert rt.spans[3u64] == TextSpan { start: 8u32, len: 4u32, style: TextStyle { rgba: COLOR_BLUE, flags: 0u8 } }
+    assert rt.spans[4u64] == TextSpan { start: 12u32, len: 3u32, style: TextStyle { rgba: COLOR_WHITE, flags: 0u8 } }
+
+    // 24-bit §x§R§R§G§G§B§B hex (resets prior bold flag) + remaining style flags.
+    let hex_src: str = "${p}l${p}x${p}1${p}2${p}a${p}B${p}3${p}4${p}n${p}m${p}kHex"
+    let hrt: RichText = parse_legacy(hex_src, COLOR_WHITE)
+    assert hrt.plain == "Hex"
+    assert strip_legacy(hex_src) == "Hex"
+    assert hrt.spans.len() == 1u64
+    assert hrt.spans[0u64].style.rgba == 0x12AB34FFu32
+    assert hrt.spans[0u64].style.flags == (STYLE_UNDERLINE | STYLE_STRIKETHROUGH | STYLE_OBFUSCATED)
+
+    // Truncated hex, trailing lone §, unknown code, and coalesced identical styles.
+    assert strip_legacy("${p}") == ""
+    assert strip_legacy("abc${p}") == "abc"
+    assert strip_legacy("${p}x${p}1${p}2ok") == "ok"
+    assert strip_legacy("${p}zplain") == "plain"
+    let coal: RichText = parse_legacy("${p}afoo${p}abar", COLOR_WHITE)
+    assert coal.plain == "foobar"
+    assert coal.spans.len() == 1u64
+    assert coal.spans[0u64].len == 6u32
+
+    // Multi-byte UTF-8 spans and § followed by a multi-byte scalar.
+    let cjk: str = make_utf8_cjk()
+    let em: str = make_utf8_emoji()
+    let mb_src: str = "${p}a${cjk}${p}r${em}"
+    let mb_rt: RichText = parse_legacy(mb_src, COLOR_WHITE)
+    assert mb_rt.plain == "${cjk}${em}"
+    assert strip_legacy(mb_src) == mb_rt.plain
+    assert mb_rt.spans.len() == 2u64
+    assert mb_rt.spans[0u64] == TextSpan { start: 0u32, len: 3u32, style: TextStyle { rgba: COLOR_GREEN, flags: 0u8 } }
+    assert mb_rt.spans[1u64] == TextSpan { start: 3u32, len: 4u32, style: TextStyle { rgba: COLOR_WHITE, flags: 0u8 } }
+    assert strip_legacy("${p}${cjk}ok") == "ok"
+}
+
+test "compact_count_energy_fluid_formatters" {
+    assert format_compact_count(0i64) == "0"
+    assert format_compact_count(999i64) == "999"
+    assert format_compact_count(1000i64) == "1.0K"
+    assert format_compact_count(1500i64) == "1.5K"
+    assert format_compact_count(1999i64) == "1.9K"
+    assert format_compact_count(999999i64) == "999.9K"
+    assert format_compact_count(2400000i64) == "2.4M"
+    assert format_compact_count(3100000000i64) == "3.1B"
+    assert format_compact_count(1200000000000i64) == "1.2T"
+    assert format_compact_count(-42i64) == "-42"
+    assert format_compact_count(-1500i64) == "-1.5K"
+    let i64_min: i64 = -9223372036854775807i64 - 1i64
+    assert format_compact_count(i64_min) == "-9223372.0T"
+
+    assert format_energy_fe(0i64) == "0 FE"
+    assert format_energy_fe(500i64) == "500 FE"
+    assert format_energy_fe(1500i64) == "1.5K FE"
+    assert format_energy_fe(2400000i64) == "2.4M FE"
+    assert format_energy_fe(-1000i64) == "-1.0K FE"
+
+    assert format_fluid_mb(0i64) == "0 mB"
+    assert format_fluid_mb(250i64) == "250 mB"
+    assert format_fluid_mb(999i64) == "999 mB"
+    assert format_fluid_mb(1000i64) == "1.0 B"
+    assert format_fluid_mb(1500i64) == "1.5 B"
+    assert format_fluid_mb(12500i64) == "12.5 B"
+    assert format_fluid_mb(1500000i64) == "1.5K B"
+    assert format_fluid_mb(-250i64) == "-250 mB"
+    assert format_fluid_mb(-1000i64) == "-1.0 B"
+}
+
+test "locale_roundtrip_1000_and_overrides" {
+    let empty_raw: Vec<u8> = LocaleBuilder.new().finish()
+    assert locale_count(empty_raw) == 0u32
+    assert locale_get(empty_raw, "missing").is_none()
+    assert locale_get_hash(empty_raw, std.hash.xxh64("missing", 0u64)).is_none()
+
+    let b: LocaleBuilder = LocaleBuilder.new()
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        let idx: u64 = (i * 3571u64) % 1000u64
+        b.add("item.marrow.entry_${idx}", "Value #${idx}")
+        i += 1u64
+    }
+    // Duplicate key override (last-write-wins).
+    b.add("item.marrow.entry_42", "Overridden #42")
+    let raw: Vec<u8> = b.finish()
+    assert locale_count(raw) == 1000u32
+
+    i = 0u64
+    while i < 1000u64 {
+        let k: str = "item.marrow.entry_${i}"
+        let want: str = if i == 42u64 { "Overridden #42" } else { "Value #${i}" }
+        let got: [u8] = match locale_get(raw, k) {
+            .None => {
+                assert false
+                return
+            },
+            .Some(v) => v,
+        }
+        assert std.bytes.eq(got, want)
+        let h: u64 = std.hash.xxh64(k, 0u64)
+        assert locale_get_hash(raw, h).is_some()
+        i += 1u64
+    }
+    assert locale_get(raw, "item.marrow.entry_1000").is_none()
+
+    // Verify @budget(max_heap_allocs: 0) wrapper passes.
+    let sample_utf8: str = make_sample_utf8()
+    let h42: u64 = std.hash.xxh64("item.marrow.entry_42", 0u64)
+    let probe: u64 = zero_alloc_hot_paths(raw, "item.marrow.entry_42", h42, sample_utf8)
+    assert probe > 1000u64
+}
+
+test "locale_parsers_templates_and_corruption" {
+    let json_src: str = "{\"item.minecraft.stone\":\"Stone\",\"item.quote\":\"He said \\\"hi\\\"\",\"skip_num\":123,\"skip_arr\":[1,2],\"fmt\":\"%2$$s %1$$s\"}"
+    let jtab: Vec<u8> = parse_mc_lang_json(json_src).finish()
+    assert locale_count(jtab) == 3u32
+    assert_locale_eq(jtab, "item.minecraft.stone", "Stone")
+    assert_locale_eq(jtab, "item.quote", "He said \"hi\"")
+    assert locale_get(jtab, "skip_num").is_none()
+    assert locale_count(parse_mc_lang_json("{}").finish()) == 0u32
+    assert locale_count(parse_mc_lang_json("{broken").finish()) == 0u32
+    assert locale_count(parse_mc_lang_json("[1,2]").finish()) == 0u32
+
+    // UTF-8 BOM, unicode escape, and nested object skip.
+    let bom_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_b.push_byte(0xEFu8)
+    bom_b.push_byte(0xBBu8)
+    bom_b.push_byte(0xBFu8)
+    bom_b.push_str("{\"k\":\"\\u00a7aHi\",\"nested\":{\"x\":1}}")
+    let bom_tab: Vec<u8> = parse_mc_lang_json(bytes_to_owned_str(bom_b)).finish()
+    assert locale_count(bom_tab) == 1u32
+    let p: str = sec()
+    assert_locale_eq(bom_tab, "k", "${p}aHi")
+
+    let lang17: str = "# comment\n  # indented comment\n\ntile.stone.name=Stone\r\nkey.eq=a=b=c\nno_equals_line\n=empty_key\nitem.empty=\n"
+    let ltab: Vec<u8> = parse_mc_lang_17(lang17).finish()
+    assert locale_count(ltab) == 3u32
+    assert_locale_eq(ltab, "tile.stone.name", "Stone")
+    assert_locale_eq(ltab, "key.eq", "a=b=c")
+    assert_locale_eq(ltab, "item.empty", "")
+
+    let args2: [str; 2] = ["first", "second"]
+    let args1: [str; 1] = ["only"]
+    let args0: [str; 0] = []
+    assert format_template("plain", args2) == "plain"
+    assert format_template("100%% done", args2) == "100% done"
+    assert format_template("%s -> %s", args2) == "first -> second"
+    assert format_template("%2$$s then %1$$s", args2) == "second then first"
+    assert format_template("%1$$s and %s", args2) == "first and first"
+    assert format_template("%10$$s", args2) == "%10$$s"
+    assert format_template("%s %s %s", args1) == "only %s %s"
+    assert format_template("%0$$s %9$$s %99999999999999999999$$s %d %", args1) == "%0$$s %9$$s %99999999999999999999$$s %d %"
+    assert format_template("%s", args0) == "%s"
+
+    // Corrupt and truncated buffers must never panic.
+    let empty_b: [u8; 0] = []
+    assert locale_count(empty_b) == 0u32
+    let short_b: [u8; 8] = [0x4Du8, 0x4Cu8, 0x4Fu8, 0x43u8, 1u8, 0u8, 0u8, 0u8]
+    assert locale_count(short_b) == 0u32
+    let bad_magic: std.bytes.Bytes = std.bytes.Bytes.zeroed(16u64)
+    assert locale_count(bad_magic.view_of()) == 0u32
+    let bad_cnt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    bad_cnt.push_u32_le(LOCALE_MAGIC)
+    bad_cnt.push_u32_le(LOCALE_VERSION)
+    bad_cnt.push_u32_le(999u32)
+    bad_cnt.push_u32_le(0u32)
+    assert locale_count(bad_cnt.view_of()) == 0u32
+    assert locale_get(bad_cnt.view_of(), "x").is_none()
+
+    // Synthetic hash-collision table: two distinct keys sharing identical stored hash.
+    let shared_h: u64 = std.hash.xxh64("beta", 0u64)
+    let col: std.bytes.Bytes = std.bytes.Bytes.new()
+    col.push_u32_le(LOCALE_MAGIC)
+    col.push_u32_le(LOCALE_VERSION)
+    col.push_u32_le(2u32)
+    col.push_u32_le(15u32)
+    // Entry 0: key "alpha" (0..5), val "one" (5..8)
+    col.push_u64_le(shared_h)
+    col.push_u32_le(0u32)
+    col.push_u32_le(5u32)
+    col.push_u32_le(5u32)
+    col.push_u32_le(3u32)
+    // Entry 1: key "beta" (8..12), val "two" (12..15)
+    col.push_u64_le(shared_h)
+    col.push_u32_le(8u32)
+    col.push_u32_le(4u32)
+    col.push_u32_le(12u32)
+    col.push_u32_le(3u32)
+    col.push_str("alphaonebetatwo")
+    assert locale_count(col.view_of()) == 2u32
+    assert_locale_eq(col.view_of(), "beta", "two")
+    assert locale_get(col.view_of(), "gamma").is_none()
+
+    // Bad version and out-of-bounds pool/value offsets must return .None.
+    let bad_ver: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ver.push_u32_le(LOCALE_MAGIC)
+    bad_ver.push_u32_le(99u32)
+    bad_ver.push_u32_le(0u32)
+    bad_ver.push_u32_le(0u32)
+    assert locale_count(bad_ver.view_of()) == 0u32
+
+    let bad_val: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_val.push_u32_le(LOCALE_MAGIC)
+    bad_val.push_u32_le(LOCALE_VERSION)
+    bad_val.push_u32_le(1u32)
+    bad_val.push_u32_le(1u32)
+    bad_val.push_u64_le(std.hash.xxh64("x", 0u64))
+    bad_val.push_u32_le(0u32)
+    bad_val.push_u32_le(1u32)
+    bad_val.push_u32_le(0u32)
+    bad_val.push_u32_le(50u32)
+    bad_val.push_byte('x')
+    assert locale_count(bad_val.view_of()) == 1u32
+    assert locale_get(bad_val.view_of(), "x").is_none()
+    assert locale_get_hash(bad_val.view_of(), std.hash.xxh64("x", 0u64)).is_none()
+}
+
+test "utf8_helpers_and_word_wrap" {
+    let s: str = make_sample_utf8()
+    let raw: [u8] = s
+    assert raw.len() == 10u64
+    assert utf8_char_count(raw) == 4u64
+    assert utf8_next_boundary(raw, 0u64) == 1u64
+    assert utf8_next_boundary(raw, 1u64) == 3u64
+    assert utf8_next_boundary(raw, 2u64) == 3u64
+    assert utf8_next_boundary(raw, 3u64) == 6u64
+    assert utf8_next_boundary(raw, 6u64) == 10u64
+    assert utf8_next_boundary(raw, 10u64) == 10u64
+    assert utf8_next_boundary(raw, 99u64) == 10u64
+
+    assert utf8_prev_boundary(raw, 0u64) == 0u64
+    assert utf8_prev_boundary(raw, 1u64) == 0u64
+    assert utf8_prev_boundary(raw, 2u64) == 1u64
+    assert utf8_prev_boundary(raw, 3u64) == 1u64
+    assert utf8_prev_boundary(raw, 6u64) == 3u64
+    assert utf8_prev_boundary(raw, 10u64) == 6u64
+    assert utf8_prev_boundary(raw, 99u64) == 6u64
+
+    assert utf8_truncate_bytes(s, 0u64) == ""
+    assert utf8_truncate_bytes(s, 2u64) == "a"
+    assert utf8_truncate_bytes(s, 5u64).len() == 3u64
+    assert utf8_truncate_bytes(s, 9u64).len() == 6u64
+    assert utf8_truncate_bytes(s, 10u64) == s
+
+    let out: Vec<WrappedLine> = Vec.new<WrappedLine>()
+    wrap_mono("", 8.0f32, 40.0f32, mut out)
+    assert out.len() == 0u64
+
+    // Exact width stays on one line.
+    wrap_mono("hello", 8.0f32, 40.0f32, mut out)
+    assert out.len() == 1u64
+    assert line_str("hello", out[0u64]) == "hello"
+    assert out[0u64].width == 40.0f32
+
+    // Space break.
+    wrap_mono("hello world", 8.0f32, 48.0f32, mut out)
+    assert out.len() == 2u64
+    assert line_str("hello world", out[0u64]) == "hello"
+    assert line_str("hello world", out[1u64]) == "world"
+
+    // Explicit newlines (including CRLF and blank lines).
+    wrap_mono("a\r\n\nb\n", 8.0f32, 80.0f32, mut out)
+    assert out.len() == 4u64
+    assert line_str("a\r\n\nb\n", out[0u64]) == "a"
+    assert line_str("a\r\n\nb\n", out[1u64]) == ""
+    assert line_str("a\r\n\nb\n", out[2u64]) == "b"
+    assert line_str("a\r\n\nb\n", out[3u64]) == ""
+
+    // Overlong unbreakable word never drops characters.
+    wrap_mono("abcdefghij", 1.0f32, 4.0f32, mut out)
+    assert out.len() == 3u64
+    assert line_str("abcdefghij", out[0u64]) == "abcd"
+    assert line_str("abcdefghij", out[1u64]) == "efgh"
+    assert line_str("abcdefghij", out[2u64]) == "ij"
+
+    // Multi-byte UTF-8 emojis & CJK even when char_w > max_w.
+    let em: str = make_utf8_emoji()
+    let cjk: str = make_utf8_cjk()
+    let multi: str = "${em}${cjk}${em}"
+    wrap_mono(multi, 10.0f32, 5.0f32, mut out)
+    assert out.len() == 3u64
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < out.len() {
+        joined.push_str(line_str(multi, out[i]))
+        i += 1u64
+    }
+    assert bytes_to_owned_str(joined) == multi
+
+    // Proportional widths.
+    let widths: [f32; 128] = [6.0f32; 128]
+    widths[105u64] = 2.0f32 // 'i'
+    widths[87u64] = 10.0f32 // 'W'
+    wrap_widths("iiii WW", widths, 8.0f32, 16.0f32, mut out)
+    assert out.len() == 3u64
+    assert line_str("iiii WW", out[0u64]) == "iiii"
+    assert out[0u64].width == 8.0f32
+    assert line_str("iiii WW", out[1u64]) == "W"
+    assert out[1u64].width == 10.0f32
+    assert line_str("iiii WW", out[2u64]) == "W"
+    assert out[2u64].width == 10.0f32
+}
+
+test "editor_operations_and_history_cap" {
+    let em: str = make_utf8_emoji()
+    let ed: TextEditor = TextEditor.new("hi${em}!", 5u64)
+    assert ed.as_str() == "hi"
+    assert !ed.dirty
+    assert !ed.has_selection()
+
+    ed.set_text("hello world")
+    assert ed.as_str() == "hello"
+    assert !ed.dirty
+
+    let e2: TextEditor = TextEditor.new("hello world foo", 64u64)
+    assert e2.cursor == 15u64
+    e2.move_left(false, true)
+    assert e2.cursor == 12u64
+    e2.move_left(true, true)
+    assert e2.selected_text() == "world "
+    let cut_s: str = e2.cut()
+    assert cut_s == "world "
+    assert e2.as_str() == "hello foo"
+    assert e2.dirty
+    assert e2.cut() == ""
+
+    e2.move_end(false)
+    e2.insert_str(" ${cut_s}")
+    assert e2.as_str() == "hello foo world "
+    e2.backspace(true)
+    assert e2.as_str() == "hello foo "
+    e2.move_home(false)
+    e2.delete(true)
+    assert e2.as_str() == " foo "
+    e2.select_all()
+    assert e2.has_selection()
+    e2.clear_selection()
+    assert !e2.has_selection()
+    e2.select_all()
+    e2.insert_str("done")
+    assert e2.as_str() == "done"
+
+    assert e2.undo()
+    assert e2.as_str() == " foo "
+    assert e2.redo()
+    assert e2.as_str() == "done"
+    assert !e2.redo()
+
+    // New edit clears redo stack.
+    assert e2.undo()
+    e2.insert_str("!")
+    assert !e2.redo()
+
+    // Undo/redo ring cap at 32 entries.
+    let e3: TextEditor = TextEditor.new("", 128u64)
+    let k: u64 = 0u64
+    while k < 40u64 {
+        e3.insert_str("a")
+        k += 1u64
+    }
+    assert e3.buf.len() == 40u64
+    let undos: u64 = 0u64
+    while e3.undo() {
+        undos += 1u64
+    }
+    assert undos == EDITOR_MAX_HISTORY
+    assert e3.buf.len() == 8u64
+    let redos: u64 = 0u64
+    while e3.redo() {
+        redos += 1u64
+    }
+    assert redos == EDITOR_MAX_HISTORY
+    assert e3.buf.len() == 40u64
+
+    // Selection collapse on arrow keys and replacing selection at max_bytes.
+    let e4: TextEditor = TextEditor.new("hello", 5u64)
+    e4.select_all()
+    e4.move_left(false, false)
+    assert e4.cursor == 0u64 && !e4.has_selection()
+    e4.select_all()
+    e4.move_right(false, false)
+    assert e4.cursor == 5u64 && !e4.has_selection()
+    e4.select_all()
+    e4.insert_str("world!")
+    assert e4.as_str() == "world"
+}
+
+test "editor_200_case_randomized_utf8_property" {
+    let acc: str = make_utf8_accent()
+    let cjk: str = make_utf8_cjk()
+    let em: str = make_utf8_emoji()
+    let tokens: [str; 8] = ["a", " ", "xy", acc, cjk, em, "${acc}${em}", "word_1 "]
+    let seed: u64 = 0x517CC1B727220A95u64
+    let case_idx: u64 = 0u64
+    let total_steps: u64 = 0u64
+    while case_idx < 200u64 {
+        let max_b: u64 = xorshift64(mut seed) % 24u64
+        let init_tok: str = tokens[xorshift64(mut seed) % 8u64]
+        let ed: TextEditor = TextEditor.new(init_tok, max_b)
+        assert_editor_invariants(ed)
+        let step: u64 = 0u64
+        while step < 25u64 {
+            let r: u64 = xorshift64(mut seed)
+            let op: u64 = r % 12u64
+            let flag_a: bool = ((r >> 8u64) & 1u64) == 1u64
+            let flag_b: bool = ((r >> 9u64) & 1u64) == 1u64
+            if op == 0u64 || op == 1u64 || op == 2u64 {
+                ed.insert_str(tokens[(r >> 10u64) % 8u64])
+            } else if op == 3u64 {
+                ed.backspace(flag_a)
+            } else if op == 4u64 {
+                ed.delete(flag_a)
+            } else if op == 5u64 {
+                ed.move_left(flag_a, flag_b)
+            } else if op == 6u64 {
+                ed.move_right(flag_a, flag_b)
+            } else if op == 7u64 {
+                ed.move_home(flag_a)
+            } else if op == 8u64 {
+                ed.move_end(flag_a)
+            } else if op == 9u64 {
+                let _: str = ed.cut()
+            } else if op == 10u64 {
+                if flag_a {
+                    let _: bool = ed.undo()
+                } else {
+                    let _: bool = ed.redo()
+                }
+            } else {
+                if flag_a {
+                    ed.select_all()
+                } else {
+                    ed.clear_selection()
+                }
+            }
+            assert_editor_invariants(ed)
+            total_steps += 1u64
+            step += 1u64
+        }
+        case_idx += 1u64
+    }
+    assert total_steps == 5000u64
+}

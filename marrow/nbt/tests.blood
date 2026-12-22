@@ -1,0 +1,742 @@
+namespace nbt
+
+priv fn push_u16_le_test(mut o: std.bytes.Bytes, v: u16) {
+    o.push_byte((v & 0xFFu16).to_u8())
+    o.push_byte((v >> 8u16).to_u8())
+}
+
+priv fn push_u32_le_test(mut o: std.bytes.Bytes, v: u32) {
+    o.push_byte((v & 0xFFu32).to_u8())
+    o.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    o.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    o.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_deflate_stored(mut o: std.bytes.Bytes, src: [u8]) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    loop {
+        let rem: u64 = n - i
+        let take: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+        let last: bool = i + take >= n
+        o.push_byte(if last { 1u8 } else { 0u8 })
+        let tl: u16 = take.to_u16()
+        push_u16_le_test(mut o, tl)
+        push_u16_le_test(mut o, ~tl)
+        if take > 0u64 {
+            o.push_bytes(src[i..i + take])
+        }
+        i += take
+        if last { break }
+    }
+}
+
+priv fn wrap_zlib_stored(src: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    o.push_byte(0x78u8)
+    o.push_byte(0x01u8)
+    push_deflate_stored(mut o, src)
+    o.push_u32_be(std.compress.deflate.adler32(src))
+    o.into_vec()
+}
+
+priv fn wrap_gzip_stored(src: [u8], with_extras: bool) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    o.push_byte(0x1Fu8)
+    o.push_byte(0x8Bu8)
+    o.push_byte(8u8)
+    let flg: u8 = if with_extras { 0x02u8 | 0x04u8 | 0x08u8 | 0x10u8 } else { 0u8 }
+    o.push_byte(flg)
+    // MTIME (4), XFL (1), OS (1)
+    push_u32_le_test(mut o, 0u32)
+    o.push_byte(0u8)
+    o.push_byte(255u8)
+    if with_extras {
+        // FEXTRA: 3 bytes
+        push_u16_le_test(mut o, 3u16)
+        o.push_bytes(b"MRW")
+        // FNAME: NUL-terminated
+        o.push_bytes(b"level.dat")
+        o.push_byte(0u8)
+        // FCOMMENT: NUL-terminated
+        o.push_bytes(b"marrow test")
+        o.push_byte(0u8)
+        // FHCRC: low 16 bits of CRC-32 of header so far
+        let hcrc: u16 = (std.hash.crc32_from(0u32, o.view_of()) & 0xFFFFu32).to_u16()
+        push_u16_le_test(mut o, hcrc)
+    }
+    push_deflate_stored(mut o, src)
+    push_u32_le_test(mut o, std.hash.crc32_from(0u32, src))
+    push_u32_le_test(mut o, (src.len() & 0xFFFF_FFFFu64).to_u32())
+    o.into_vec()
+}
+
+// A valid 10,000-byte all-zero gzip stream isn't needed with stored blocks; a tiny
+// stored block of 256 bytes is already rejected when max_raw_bytes is 64.
+// Also builds a fixed-Huffman / stored payload cleanly without a full compressor.
+
+priv fn decode_err_of(raw: [u8], max_depth: u32, max_nodes: u32) -> Option<NbtError> {
+    try {
+        let _: NbtDoc = decode_nbt(raw, max_depth, max_nodes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn auto_err_of(raw: [u8], max_raw: u64, max_depth: u32, max_nodes: u32) -> Option<NbtError> {
+    try {
+        let _: NbtDoc = decode_nbt_auto(raw, max_raw, max_depth, max_nodes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn snbt_err_of(src: str, max_depth: u32, max_nodes: u32) -> Option<NbtError> {
+    try {
+        let _: NbtDoc = parse_snbt_limited(src, max_depth, max_nodes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn mca_err_of(raw: [u8], lx: u32, lz: u32, max_raw: u64) -> Option<NbtError> {
+    try {
+        let _: Option<NbtDoc> = mca_extract_chunk_nbt(raw, lx, lz, max_raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn build_full_doc() -> NbtDoc {
+    let doc: NbtDoc = NbtDoc.new()
+    doc.root_name = "hello world"
+    let r: u32 = doc.root
+
+    let _: u32 = NbtDoc.put_byte(mut doc, r, "b_neg", -128i8)
+    let _: u32 = NbtDoc.put_byte(mut doc, r, "b_pos", 127i8)
+    let _: u32 = NbtDoc.put_short(mut doc, r, "s_neg", -32768i16)
+    let _: u32 = NbtDoc.put_short(mut doc, r, "s_pos", 32767i16)
+    let _: u32 = NbtDoc.put_int(mut doc, r, "i_neg", -2147483647i32 - 1i32)
+    let _: u32 = NbtDoc.put_int(mut doc, r, "i_pos", 2147483647i32)
+    let _: u32 = NbtDoc.put_long(mut doc, r, "l_neg", -9223372036854775807i64 - 1i64)
+    let _: u32 = NbtDoc.put_long(mut doc, r, "l_pos", 9223372036854775807i64)
+    let _: u32 = NbtDoc.put_float(mut doc, r, "f_neg", -3.25f32)
+    let _: u32 = NbtDoc.put_double(mut doc, r, "d_neg", -123456.7890125f64)
+    let _: u32 = NbtDoc.put_string(mut doc, r, "utf8", "café 日本語 🌍")
+    let _: u32 = NbtDoc.put_byte_array(mut doc, r, "ba", [0u8, 1u8, 127u8, 128u8, 255u8])
+    let _: u32 = NbtDoc.put_int_array(mut doc, r, "ia", [-10i32, 0i32, 42i32])
+    let _: u32 = NbtDoc.put_long_array(mut doc, r, "la", [-9000000000000i64, 9000000000000i64])
+
+    // Empty list
+    let empty_l: u32 = NbtDoc.new_list(mut doc, TAG_END)
+    assert NbtDoc.put_child(mut doc, r, "empty_list", empty_l)
+
+    // List<Compound>
+    let items: u32 = NbtDoc.new_list(mut doc, TAG_COMPOUND)
+    let c0: u32 = NbtDoc.new_compound(mut doc)
+    let _: u32 = NbtDoc.put_string(mut doc, c0, "id", "minecraft:diamond_sword")
+    let _: u32 = NbtDoc.put_byte(mut doc, c0, "count", 1i8)
+    let c1: u32 = NbtDoc.new_compound(mut doc)
+    let _: u32 = NbtDoc.put_string(mut doc, c1, "id", "minecraft:torch")
+    let _: u32 = NbtDoc.put_byte(mut doc, c1, "count", 64i8)
+    assert NbtDoc.list_push(mut doc, items, c0)
+    assert NbtDoc.list_push(mut doc, items, c1)
+    assert NbtDoc.put_child(mut doc, r, "items", items)
+
+    // Interleaved nested compound + overwrite test
+    let nested: u32 = NbtDoc.new_compound(mut doc)
+    let _: u32 = NbtDoc.put_int(mut doc, nested, "x", 10i32)
+    let _: u32 = NbtDoc.put_int(mut doc, nested, "x", 20i32)
+    assert NbtDoc.put_child(mut doc, r, "nested", nested)
+
+    doc
+}
+
+priv fn assert_full_doc(doc: NbtDoc, expected_root_name: str) {
+    assert doc.root_name == expected_root_name
+    let r: u32 = doc.root
+    assert NbtDoc.tag_of(doc, r) == TAG_COMPOUND
+    assert NbtDoc.compound_len(doc, r) == 17u32
+
+    let bn: u32 = NbtDoc.get_field(doc, r, "b_neg") ?? NO_NODE
+    assert NbtDoc.tag_of(doc, bn) == TAG_BYTE
+    assert NbtDoc.as_i64(doc, bn) == .Some(-128i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "b_pos") ?? NO_NODE) == .Some(127i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "s_neg") ?? NO_NODE) == .Some(-32768i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "s_pos") ?? NO_NODE) == .Some(32767i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "i_neg") ?? NO_NODE) == .Some(-2147483647i64 - 1i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "i_pos") ?? NO_NODE) == .Some(2147483647i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "l_neg") ?? NO_NODE) == .Some(-9223372036854775807i64 - 1i64)
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, r, "l_pos") ?? NO_NODE) == .Some(9223372036854775807i64)
+
+    let fn_id: u32 = NbtDoc.get_field(doc, r, "f_neg") ?? NO_NODE
+    assert NbtDoc.tag_of(doc, fn_id) == TAG_FLOAT
+    assert NbtDoc.as_f32(doc, fn_id) == .Some(-3.25f32)
+    assert NbtDoc.as_f64(doc, fn_id) == .Some(-3.25f64)
+
+    let dn_id: u32 = NbtDoc.get_field(doc, r, "d_neg") ?? NO_NODE
+    assert NbtDoc.tag_of(doc, dn_id) == TAG_DOUBLE
+    assert NbtDoc.as_f64(doc, dn_id) == .Some(-123456.7890125f64)
+
+    let sn_id: u32 = NbtDoc.get_field(doc, r, "utf8") ?? NO_NODE
+    assert NbtDoc.as_str(doc, sn_id) == .Some("café 日本語 🌍")
+
+    let ba_id: u32 = NbtDoc.get_field(doc, r, "ba") ?? NO_NODE
+    if NbtDoc.as_bytes(doc, ba_id) is .Some(ba2) {
+        assert ba2.len() == 5u64
+        assert ba2[0u64] == 0u8 && ba2[3u64] == 128u8 && ba2[4u64] == 255u8
+    } else {
+        assert false
+    }
+
+    let ia_id: u32 = NbtDoc.get_field(doc, r, "ia") ?? NO_NODE
+    if NbtDoc.as_ints(doc, ia_id) is .Some(ia) {
+        assert ia.len() == 3u64 && ia[0u64] == -10i32 && ia[2u64] == 42i32
+    } else {
+        assert false
+    }
+
+    let la_id: u32 = NbtDoc.get_field(doc, r, "la") ?? NO_NODE
+    if NbtDoc.as_longs(doc, la_id) is .Some(la) {
+        assert la.len() == 2u64 && la[0u64] == -9000000000000i64 && la[1u64] == 9000000000000i64
+    } else {
+        assert false
+    }
+
+    let el_id: u32 = NbtDoc.get_field(doc, r, "empty_list") ?? NO_NODE
+    assert NbtDoc.list_len(doc, el_id) == 0u32
+    assert NbtDoc.list_elem_tag(doc, el_id) == TAG_END
+
+    let it_id: u32 = NbtDoc.get_field(doc, r, "items") ?? NO_NODE
+    assert NbtDoc.list_len(doc, it_id) == 2u32
+    assert NbtDoc.list_elem_tag(doc, it_id) == TAG_COMPOUND
+    let it0: u32 = NbtDoc.list_at(doc, it_id, 0u32) ?? NO_NODE
+    let it1: u32 = NbtDoc.list_at(doc, it_id, 1u32) ?? NO_NODE
+    assert NbtDoc.as_str(doc, NbtDoc.get_field(doc, it0, "id") ?? NO_NODE) == .Some("minecraft:diamond_sword")
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, it1, "count") ?? NO_NODE) == .Some(64i64)
+    assert NbtDoc.list_at(doc, it_id, 2u32).is_none()
+
+    let ne_id: u32 = NbtDoc.get_field(doc, r, "nested") ?? NO_NODE
+    assert NbtDoc.compound_len(doc, ne_id) == 1u32
+    assert NbtDoc.as_i64(doc, NbtDoc.get_field(doc, ne_id, "x") ?? NO_NODE) == .Some(20i64)
+    if NbtDoc.compound_entry_at(doc, ne_id, 0u32) is .Some(pair) {
+        assert pair.0 == "x"
+        assert NbtDoc.as_i64(doc, pair.1) == .Some(20i64)
+    } else {
+        assert false
+    }
+    assert NbtDoc.compound_entry_at(doc, ne_id, 1u32).is_none()
+}
+
+test "all 13 tags round-trip named and rootless" {
+    let doc: NbtDoc = build_full_doc()
+    let encoded: Vec<u8> = encode_nbt(doc)
+    assert encoded[0u64] == TAG_COMPOUND
+    assert encoded[1u64] == 0u8 && encoded[2u64] == 11u8
+
+    let decoded: NbtDoc = decode_nbt(encoded.view_of(), 512u32, 10000u32)?
+    assert_full_doc(decoded, "hello world")
+
+    // Exact byte-for-byte re-encode determinism
+    let reencoded: Vec<u8> = encode_nbt(decoded)
+    assert std.bytes.eq(encoded.view_of(), reencoded.view_of())
+
+    // 1.20.2+ rootless network NBT round-trip
+    let net_bytes: Vec<u8> = encode_nbt_rootless(doc)
+    assert net_bytes[0u64] == TAG_COMPOUND
+    assert net_bytes.len() == encoded.len() - 13u64
+    let net_dec: NbtDoc = decode_nbt_rootless(net_bytes.view_of(), 512u32, 10000u32)?
+    assert_full_doc(net_dec, "")
+}
+
+test "every prefix truncation rejected cleanly" {
+    let doc: NbtDoc = build_full_doc()
+    let encoded: Vec<u8> = encode_nbt(doc)
+    let raw: [u8] = encoded.view_of()
+    assert raw.len() > 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let err: Option<NbtError> = decode_err_of(raw[0u64..i], 512u32, 10000u32)
+        assert err == .Some(NbtError.Truncated)
+        i += 1u64
+    }
+    assert i == raw.len()
+}
+
+test "gzip and zlib auto-detect checksums and zip-bomb guard" {
+    let doc: NbtDoc = build_full_doc()
+    let raw: Vec<u8> = encode_nbt(doc)
+
+    // Raw uncompressed via auto
+    let d_raw: NbtDoc = decode_nbt_auto(raw.view_of(), 65536u64, 512u32, 10000u32)?
+    assert_full_doc(d_raw, "hello world")
+
+    // Zlib-wrapped
+    let z: Vec<u8> = wrap_zlib_stored(raw.view_of())
+    let d_z: NbtDoc = decode_nbt_auto(z.view_of(), 65536u64, 512u32, 10000u32)?
+    assert_full_doc(d_z, "hello world")
+
+    // Corrupt zlib Adler-32
+    let z_bad: Vec<u8> = wrap_zlib_stored(raw.view_of())
+    z_bad[z_bad.len() - 1u64] = z_bad[z_bad.len() - 1u64] ^ 0xFFu8
+    assert auto_err_of(z_bad.view_of(), 65536u64, 512u32, 10000u32) == .Some(NbtError.BadChecksum)
+
+    // Gzip-wrapped (plain and with FEXTRA + FNAME + FCOMMENT + FHCRC)
+    let gz: Vec<u8> = wrap_gzip_stored(raw.view_of(), false)
+    let d_gz: NbtDoc = decode_nbt_auto(gz.view_of(), 65536u64, 512u32, 10000u32)?
+    assert_full_doc(d_gz, "hello world")
+
+    let gz_ext: Vec<u8> = wrap_gzip_stored(raw.view_of(), true)
+    let d_gz_ext: NbtDoc = decode_nbt_auto(gz_ext.view_of(), 65536u64, 512u32, 10000u32)?
+    assert_full_doc(d_gz_ext, "hello world")
+
+    // Corrupt gzip CRC-32
+    let gz_bad_crc: Vec<u8> = wrap_gzip_stored(raw.view_of(), false)
+    gz_bad_crc[gz_bad_crc.len() - 8u64] = gz_bad_crc[gz_bad_crc.len() - 8u64] ^ 0x01u8
+    assert auto_err_of(gz_bad_crc.view_of(), 65536u64, 512u32, 10000u32) == .Some(NbtError.BadChecksum)
+
+    // Corrupt gzip ISIZE
+    let gz_bad_sz: Vec<u8> = wrap_gzip_stored(raw.view_of(), false)
+    gz_bad_sz[gz_bad_sz.len() - 4u64] = gz_bad_sz[gz_bad_sz.len() - 4u64] ^ 0x01u8
+    assert auto_err_of(gz_bad_sz.view_of(), 65536u64, 512u32, 10000u32) == .Some(NbtError.BadChecksum)
+
+    // Corrupt gzip FHCRC
+    let gz_bad_hcrc: Vec<u8> = wrap_gzip_stored(raw.view_of(), true)
+    // Header layout: 10 + (2+3 FEXTRA) + 10 FNAME + 12 FCOMMENT = 37; FHCRC at 37..39
+    gz_bad_hcrc[37u64] = gz_bad_hcrc[37u64] ^ 0xFFu8
+    assert auto_err_of(gz_bad_hcrc.view_of(), 65536u64, 512u32, 10000u32) == .Some(NbtError.BadChecksum)
+
+    // Zip-bomb / max_raw_bytes guard
+    assert auto_err_of(z.view_of(), 32u64, 512u32, 10000u32) == .Some(NbtError.BadCompression)
+    assert auto_err_of(gz.view_of(), 32u64, 512u32, 10000u32) == .Some(NbtError.BadCompression)
+}
+
+test "depth bomb max nodes invalid utf8 unknown tag and invalid root" {
+    // 600 nested 0x0A compounds (each with 0-byte name) + 600 0x00 terminators
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600u64 * 4u64)
+    let i: u32 = 0u32
+    while i < 600u32 {
+        bomb.push_byte(TAG_COMPOUND)
+        bomb.push_byte(0u8)
+        bomb.push_byte(0u8)
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < 600u32 {
+        bomb.push_byte(TAG_END)
+        j += 1u32
+    }
+    assert decode_err_of(bomb.view_of(), 512u32, 10000u32) == .Some(NbtError.MaxDepth)
+    // Succeeds iteratively when max_depth >= 600
+    let ok_deep: NbtDoc = decode_nbt(bomb.view_of(), 600u32, 10000u32)?
+    assert ok_deep.nodes.len() == 600u64
+
+    // MaxNodes guard
+    let small: NbtDoc = build_full_doc()
+    let raw: Vec<u8> = encode_nbt(small)
+    assert decode_err_of(raw.view_of(), 512u32, 5u32) == .Some(NbtError.MaxNodes)
+
+    // Invalid UTF-8 in root name
+    let bad_utf8: [u8; 6] = [TAG_COMPOUND, 0u8, 2u8, 0xFFu8, 0xFEu8, TAG_END]
+    assert decode_err_of(bad_utf8, 512u32, 100u32) == .Some(NbtError.BadUtf8)
+
+    // Unknown tag ID inside compound
+    let bad_tag: [u8; 5] = [TAG_COMPOUND, 0u8, 0u8, 99u8, TAG_END]
+    assert decode_err_of(bad_tag, 512u32, 100u32) == .Some(NbtError.UnknownTag)
+
+    // Invalid root tag (not TAG_COMPOUND)
+    let bad_root: [u8; 5] = [TAG_INT, 0u8, 0u8, 0u8, 1u8]
+    assert decode_err_of(bad_root, 512u32, 100u32) == .Some(NbtError.InvalidRoot)
+}
+
+test "snbt format and parse round-trip" {
+    let doc: NbtDoc = NbtDoc.new()
+    let r: u32 = doc.root
+    let _: u32 = NbtDoc.put_byte(mut doc, r, "flag", 1i8)
+    let _: u32 = NbtDoc.put_short(mut doc, r, "s", -7i16)
+    let _: u32 = NbtDoc.put_int(mut doc, r, "i", 42i32)
+    let _: u32 = NbtDoc.put_long(mut doc, r, "l", 9000000000i64)
+    let _: u32 = NbtDoc.put_float(mut doc, r, "f", -2.5f32)
+    let _: u32 = NbtDoc.put_double(mut doc, r, "d", 3.125f64)
+    let _: u32 = NbtDoc.put_string(mut doc, r, "quoted key", "line1\n\"hi\"\\end")
+    let _: u32 = NbtDoc.put_byte_array(mut doc, r, "ba", [1u8, 255u8])
+    let _: u32 = NbtDoc.put_int_array(mut doc, r, "ia", [1i32, -2i32, 3i32])
+    let _: u32 = NbtDoc.put_long_array(mut doc, r, "la", [10i64, -20i64])
+    let lst: u32 = NbtDoc.new_list(mut doc, TAG_INT)
+    let n7: u32 = NbtDoc.new_int(mut doc, 7i32)
+    let n8: u32 = NbtDoc.new_int(mut doc, 8i32)
+    let _: bool = NbtDoc.list_push(mut doc, lst, n7)
+    let _: bool = NbtDoc.list_push(mut doc, lst, n8)
+    let _: bool = NbtDoc.put_child(mut doc, r, "nums", lst)
+
+    let text: str = to_snbt(doc, r)
+    let parsed: NbtDoc = parse_snbt(text)?
+    let pr: u32 = parsed.root
+    assert NbtDoc.as_i64(parsed, NbtDoc.get_field(parsed, pr, "flag") ?? NO_NODE) == .Some(1i64)
+    assert NbtDoc.tag_of(parsed, NbtDoc.get_field(parsed, pr, "s") ?? NO_NODE) == TAG_SHORT
+    assert NbtDoc.as_i64(parsed, NbtDoc.get_field(parsed, pr, "s") ?? NO_NODE) == .Some(-7i64)
+    assert NbtDoc.as_i64(parsed, NbtDoc.get_field(parsed, pr, "i") ?? NO_NODE) == .Some(42i64)
+    assert NbtDoc.tag_of(parsed, NbtDoc.get_field(parsed, pr, "l") ?? NO_NODE) == TAG_LONG
+    assert NbtDoc.as_i64(parsed, NbtDoc.get_field(parsed, pr, "l") ?? NO_NODE) == .Some(9000000000i64)
+    assert NbtDoc.as_f32(parsed, NbtDoc.get_field(parsed, pr, "f") ?? NO_NODE) == .Some(-2.5f32)
+    assert NbtDoc.as_f64(parsed, NbtDoc.get_field(parsed, pr, "d") ?? NO_NODE) == .Some(3.125f64)
+    assert NbtDoc.as_str(parsed, NbtDoc.get_field(parsed, pr, "quoted key") ?? NO_NODE) == .Some("line1\n\"hi\"\\end")
+    if NbtDoc.as_bytes(parsed, NbtDoc.get_field(parsed, pr, "ba") ?? NO_NODE) is .Some(ba) {
+        assert ba.len() == 2u64 && ba[0u64] == 1u8 && ba[1u64] == 255u8
+    } else {
+        assert false
+    }
+    if NbtDoc.as_ints(parsed, NbtDoc.get_field(parsed, pr, "ia") ?? NO_NODE) is .Some(ia) {
+        assert ia.len() == 3u64 && ia[1u64] == -2i32
+    } else {
+        assert false
+    }
+    if NbtDoc.as_longs(parsed, NbtDoc.get_field(parsed, pr, "la") ?? NO_NODE) is .Some(la) {
+        assert la.len() == 2u64 && la[1u64] == -20i64
+    } else {
+        assert false
+    }
+    let pl: u32 = NbtDoc.get_field(parsed, pr, "nums") ?? NO_NODE
+    assert NbtDoc.list_len(parsed, pl) == 2u32
+    assert NbtDoc.as_i64(parsed, NbtDoc.list_at(parsed, pl, 1u32) ?? NO_NODE) == .Some(8i64)
+
+    // Single-quoted key/value, booleans, unquoted string, unicode escape
+    let p2: NbtDoc = parse_snbt("{ 'k': 'a\\u0042c', ok: true, bare: stone, empty: [] }")?
+    assert NbtDoc.as_str(p2, NbtDoc.get_field(p2, p2.root, "k") ?? NO_NODE) == .Some("aBc")
+    assert NbtDoc.as_i64(p2, NbtDoc.get_field(p2, p2.root, "ok") ?? NO_NODE) == .Some(1i64)
+    assert NbtDoc.as_str(p2, NbtDoc.get_field(p2, p2.root, "bare") ?? NO_NODE) == .Some("stone")
+    assert NbtDoc.list_len(p2, NbtDoc.get_field(p2, p2.root, "empty") ?? NO_NODE) == 0u32
+
+    // SNBT depth cap & bad syntax
+    assert snbt_err_of("[[[[1]]]]", 3u32, 100u32) == .Some(NbtError.MaxDepth)
+    assert snbt_err_of("{a:1} junk", 64u32, 100u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("[1, \"two\"]", 64u32, 100u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("", 64u32, 100u32) == .Some(NbtError.BadSnbt)
+}
+
+priv fn build_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
+    let d: NbtDoc = NbtDoc.new()
+    let _: u32 = NbtDoc.put_int(mut d, d.root, "xPos", cx)
+    let _: u32 = NbtDoc.put_int(mut d, d.root, "zPos", cz)
+    encode_nbt(d)
+}
+
+priv fn write_mca_chunk(
+    mut buf: Vec<u8>,
+    lx: u32,
+    lz: u32,
+    sector_off: u32,
+    ts: u32,
+    comp_type: u8,
+    payload: [u8],
+) {
+    let total_chunk: u64 = 5u64 + payload.len()
+    let sectors: u8 = ((total_chunk + 4095u64) / 4096u64).to_u8()
+    let idx: u64 = (lx + lz * 32u32).to_u64() * 4u64
+    buf[idx] = ((sector_off >> 16u32) & 0xFFu32).to_u8()
+    buf[idx + 1u64] = ((sector_off >> 8u32) & 0xFFu32).to_u8()
+    buf[idx + 2u64] = (sector_off & 0xFFu32).to_u8()
+    buf[idx + 3u64] = sectors
+    let tidx: u64 = 4096u64 + idx
+    buf[tidx] = ((ts >> 24u32) & 0xFFu32).to_u8()
+    buf[tidx + 1u64] = ((ts >> 16u32) & 0xFFu32).to_u8()
+    buf[tidx + 2u64] = ((ts >> 8u32) & 0xFFu32).to_u8()
+    buf[tidx + 3u64] = (ts & 0xFFu32).to_u8()
+
+    let start: u64 = sector_off.to_u64() * 4096u64
+    let clen: u32 = (1u64 + payload.len()).to_u32()
+    buf[start] = ((clen >> 24u32) & 0xFFu32).to_u8()
+    buf[start + 1u64] = ((clen >> 16u32) & 0xFFu32).to_u8()
+    buf[start + 2u64] = ((clen >> 8u32) & 0xFFu32).to_u8()
+    buf[start + 3u64] = (clen & 0xFFu32).to_u8()
+    buf[start + 4u64] = comp_type
+    let i: u64 = 0u64
+    while i < payload.len() {
+        buf[start + 5u64 + i] = payload[i]
+        i += 1u64
+    }
+}
+
+test "mca region locate extract missing and corrupt sectors" {
+    // 5 sectors total: 2 header + 1 zlib + 1 uncompressed + 1 gzip
+    let mca: Vec<u8> = Vec.filled<u8>(5u64 * 4096u64, 0u8)
+
+    let c0_raw: Vec<u8> = build_chunk_nbt(3i32, 5i32)
+    let c0_z: Vec<u8> = wrap_zlib_stored(c0_raw.view_of())
+    write_mca_chunk(mut mca, 3u32, 5u32, 2u32, 1700000001u32, MCA_COMPRESS_ZLIB, c0_z.view_of())
+
+    let c1_raw: Vec<u8> = build_chunk_nbt(12i32, 7i32)
+    write_mca_chunk(mut mca, 12u32, 7u32, 3u32, 1700000002u32, MCA_COMPRESS_NONE, c1_raw.view_of())
+
+    let c2_raw: Vec<u8> = build_chunk_nbt(31i32, 31i32)
+    let c2_gz: Vec<u8> = wrap_gzip_stored(c2_raw.view_of(), false)
+    write_mca_chunk(mut mca, 31u32, 31u32, 4u32, 1700000003u32, MCA_COMPRESS_GZIP, c2_gz.view_of())
+
+    // Corrupt out-of-bounds sector entry at (1, 0)
+    let bad_idx: u64 = 4u64
+    mca[bad_idx + 2u64] = 9u8
+    mca[bad_idx + 3u64] = 2u8
+
+    // Corrupt header-overlapping sector entry at (2, 0)
+    let hdr_idx: u64 = 8u64
+    mca[hdr_idx + 2u64] = 1u8
+    mca[hdr_idx + 3u64] = 1u8
+
+    let loc0: McaChunkLoc = mca_locate_chunk(mca.view_of(), 3u32, 5u32) ?? McaChunkLoc {
+        offset_sectors: 0u32,
+        sector_count: 0u8,
+        timestamp: 0u32,
+    }
+    assert loc0.offset_sectors == 2u32
+    assert loc0.sector_count == 1u8
+    assert loc0.timestamp == 1700000001u32
+
+    // Missing chunk
+    assert mca_locate_chunk(mca.view_of(), 0u32, 0u32).is_none()
+    let miss: Option<NbtDoc> = mca_extract_chunk_nbt(mca.view_of(), 0u32, 0u32, 65536u64)?
+    assert miss.is_none()
+
+    // Extract zlib, uncompressed, gzip
+    if mca_extract_chunk_nbt(mca.view_of(), 3u32, 5u32, 65536u64)? is .Some(d0) {
+        assert NbtDoc.as_i64(d0, NbtDoc.get_field(d0, d0.root, "xPos") ?? NO_NODE) == .Some(3i64)
+        assert NbtDoc.as_i64(d0, NbtDoc.get_field(d0, d0.root, "zPos") ?? NO_NODE) == .Some(5i64)
+    } else {
+        assert false
+    }
+    if mca_extract_chunk_nbt(mca.view_of(), 12u32, 7u32, 65536u64)? is .Some(d1) {
+        assert NbtDoc.as_i64(d1, NbtDoc.get_field(d1, d1.root, "xPos") ?? NO_NODE) == .Some(12i64)
+        assert NbtDoc.as_i64(d1, NbtDoc.get_field(d1, d1.root, "zPos") ?? NO_NODE) == .Some(7i64)
+    } else {
+        assert false
+    }
+    if mca_extract_chunk_nbt(mca.view_of(), 31u32, 31u32, 65536u64)? is .Some(d2) {
+        assert NbtDoc.as_i64(d2, NbtDoc.get_field(d2, d2.root, "xPos") ?? NO_NODE) == .Some(31i64)
+    } else {
+        assert false
+    }
+
+    // Out-of-bounds and header-overlapping sector rejection
+    assert mca_err_of(mca.view_of(), 1u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of(), 2u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of(), 32u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of()[0u64..100u64], 0u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nbt_and_mca_probe(
+    mca: [u8],
+    doc: NbtDoc,
+    int_node: u32,
+    flt_node: u32,
+    ba_node: u32,
+    str_node: u32,
+    list_node: u32,
+) -> i64 {
+    let acc: i64 = 0i64
+    if mca_locate_chunk(mca, 3u32, 5u32) is .Some(loc) {
+        acc += loc.offset_sectors.to_i64()
+        acc += loc.sector_count.to_i64()
+        acc += loc.timestamp.to_i64()
+    }
+    if NbtDoc.tag_of(doc, int_node) == TAG_INT {
+        if NbtDoc.as_i64(doc, int_node) is .Some(v) {
+            acc += v
+        }
+    }
+    if NbtDoc.get_field(doc, doc.root, "hp") is .Some(f) {
+        acc += f.to_i64()
+    }
+    if NbtDoc.as_f64(doc, flt_node) is .Some(fv) {
+        acc += fv.to_i64()
+    }
+    if NbtDoc.as_bytes(doc, ba_node) is .Some(bs) {
+        acc += bs.len().to_i64()
+    }
+    if NbtDoc.as_str_bytes(doc, str_node) is .Some(ss) {
+        acc += ss.len().to_i64()
+    }
+    acc += NbtDoc.list_len(doc, list_node).to_i64()
+    acc += NbtDoc.compound_len(doc, doc.root).to_i64()
+    if NbtDoc.list_at(doc, list_node, 0u32) is .Some(el) {
+        acc += el.to_i64()
+    }
+    acc
+}
+
+test "zero alloc probe for mca_locate_chunk tag_of and as_i64" {
+    let mca: Vec<u8> = Vec.filled<u8>(3u64 * 4096u64, 0u8)
+    let raw: Vec<u8> = build_chunk_nbt(3i32, 5i32)
+    write_mca_chunk(mut mca, 3u32, 5u32, 2u32, 100u32, MCA_COMPRESS_NONE, raw.view_of())
+
+    let doc: NbtDoc = NbtDoc.new()
+    let id: u32 = NbtDoc.put_int(mut doc, doc.root, "hp", 20i32)
+    let fd: u32 = NbtDoc.put_double(mut doc, doc.root, "pi", 3.0f64)
+    let bd: u32 = NbtDoc.put_byte_array(mut doc, doc.root, "bin", [1u8, 2u8, 3u8, 4u8])
+    let sd: u32 = NbtDoc.put_string(mut doc, doc.root, "tag", "ok")
+    let ld: u32 = NbtDoc.new_list(mut doc, TAG_END)
+    let li: u32 = NbtDoc.new_int(mut doc, 9i32)
+    assert NbtDoc.list_push(mut doc, ld, li)
+    assert NbtDoc.put_child(mut doc, doc.root, "lst", ld)
+    let total: i64 = zero_alloc_nbt_and_mca_probe(mca.view_of(), doc, id, fd, bd, sd, ld)
+    assert total > 120i64
+}
+
+test "canonical hello_world nbt vector and ieee754 bit preservation" {
+    // Official Minecraft wiki hello_world.nbt
+    let expected: [u8; 33] = [
+        0x0Au8, 0x00u8, 0x0Bu8,
+        'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd',
+        0x08u8, 0x00u8, 0x04u8,
+        'n', 'a', 'm', 'e',
+        0x00u8, 0x09u8,
+        'B', 'a', 'n', 'a', 'n', 'r', 'a', 'm', 'a',
+        0x00u8,
+    ]
+    let d: NbtDoc = decode_nbt(expected, 64u32, 64u32)?
+    assert d.root_name == "hello world"
+    assert d.as_str(d.get_field(d.root, "name") ?? NO_NODE) == .Some("Bananrama")
+    let re: Vec<u8> = encode_nbt(d)
+    assert std.bytes.eq(re.view_of(), expected)
+
+    // Negative zero and NaN payload bits preserved across binary round-trip
+    let bits_doc: NbtDoc = NbtDoc.new()
+    let _: u32 = bits_doc.put_float(bits_doc.root, "nz32", std.f32.from_bits(0x8000_0000u32))
+    let _: u32 = bits_doc.put_float(bits_doc.root, "nan32", std.f32.from_bits(0x7FC0_1234u32))
+    let _: u32 = bits_doc.put_double(bits_doc.root, "nz64", std.f64.from_bits(0x8000_0000_0000_0000u64))
+    let _: u32 = bits_doc.put_double(bits_doc.root, "nan64", std.f64.from_bits(0x7FF8_0000_CAFE_BABEu64))
+    let enc: Vec<u8> = encode_nbt(bits_doc)
+    let dec: NbtDoc = decode_nbt(enc.view_of(), 16u32, 16u32)?
+    assert (dec.as_f32(dec.get_field(dec.root, "nz32") ?? NO_NODE) ?? 1.0f32).to_bits() == 0x8000_0000u32
+    assert (dec.as_f32(dec.get_field(dec.root, "nan32") ?? NO_NODE) ?? 1.0f32).to_bits() == 0x7FC0_1234u32
+    assert (dec.as_f64(dec.get_field(dec.root, "nz64") ?? NO_NODE) ?? 1.0f64).to_bits() == 0x8000_0000_0000_0000u64
+    assert (dec.as_f64(dec.get_field(dec.root, "nan64") ?? NO_NODE) ?? 1.0f64).to_bits() == 0x7FF8_0000_CAFE_BABEu64
+}
+
+test "real deflated gzip and zlib streams and zip-bomb rejection" {
+    // 47-byte gzip expanding to 4,108-byte NBT ({z: [B; 4096 zeros]})
+    let gz_real: [u8; 47] = [
+        0x1Fu8, 0x8Bu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x0Au8, 0xEDu8, 0xC1u8, 0xB1u8, 0x0Du8, 0x00u8, 0x20u8,
+        0x10u8, 0x00u8, 0xA1u8, 0xB3u8, 0x32u8, 0xF9u8, 0xCAu8, 0x79u8,
+        0x9Du8, 0xDEu8, 0x41u8, 0x04u8, 0xA6u8, 0x76u8, 0xEBu8, 0xD6u8,
+        0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0xC0u8, 0x03u8, 0x83u8,
+        0xAAu8, 0x70u8, 0x54u8, 0x0Cu8, 0x10u8, 0x00u8, 0x00u8,
+    ]
+    // 35-byte zlib expanding to the same 4,108-byte NBT
+    let zl_real: [u8; 35] = [
+        0x78u8, 0xDAu8, 0xEDu8, 0xC1u8, 0xB1u8, 0x0Du8, 0x00u8, 0x20u8,
+        0x10u8, 0x00u8, 0xA1u8, 0xB3u8, 0x32u8, 0xF9u8, 0xCAu8, 0x79u8,
+        0x9Du8, 0xDEu8, 0x41u8, 0x04u8, 0xA6u8, 0x76u8, 0xEBu8, 0xD6u8,
+        0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0xC0u8, 0x03u8, 0xD4u8,
+        0x5Du8, 0x00u8, 0x9Du8,
+    ]
+    let dg: NbtDoc = decode_nbt_auto(gz_real, 8192u64, 16u32, 16u32)?
+    let dz: NbtDoc = decode_nbt_auto(zl_real, 8192u64, 16u32, 16u32)?
+    if dg.as_bytes(dg.get_field(dg.root, "z") ?? NO_NODE) is .Some(b1) {
+        assert b1.len() == 4096u64
+    } else {
+        assert false
+    }
+    if dz.as_bytes(dz.get_field(dz.root, "z") ?? NO_NODE) is .Some(b2) {
+        assert b2.len() == 4096u64
+    } else {
+        assert false
+    }
+    // Zip-bomb rejected when cap < 4,108
+    assert auto_err_of(gz_real, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+    assert auto_err_of(zl_real, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+    // Bad headers
+    let bad_zl_fcheck: [u8; 8] = [0x78u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert auto_err_of(bad_zl_fcheck, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+    let bad_zl_fdict: [u8; 8] = [0x78u8, 0x3Bu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert auto_err_of(bad_zl_fdict, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+    let bad_gz_cm: [u8; 18] = [
+        0x1Fu8, 0x8Bu8, 0x09u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert auto_err_of(bad_gz_cm, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+    let bad_gz_flg: [u8; 18] = [
+        0x1Fu8, 0x8Bu8, 0x08u8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert auto_err_of(bad_gz_flg, 1024u64, 16u32, 16u32) == .Some(NbtError.BadCompression)
+}
+
+test "malformed lengths list homogeneity snbt escapes and mca chunk errors" {
+    // Non-empty TAG_LIST of TAG_END
+    let bad_list_end: [u8; 12] = [
+        TAG_COMPOUND, 0u8, 0u8,
+        TAG_LIST, 0u8, 1u8, 'l', TAG_END, 0u8, 0u8, 0u8, 1u8,
+    ]
+    assert decode_err_of(bad_list_end, 16u32, 16u32) == .Some(NbtError.UnknownTag)
+
+    // Negative array length (0xFFFF_FFFF)
+    let neg_ba: [u8; 11] = [
+        TAG_COMPOUND, 0u8, 0u8,
+        TAG_BYTE_ARRAY, 0u8, 1u8, 'b', 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    ]
+    assert decode_err_of(neg_ba, 16u32, 16u32) == .Some(NbtError.Truncated)
+
+    // Heterogeneous list_push rejected; TAG_END list adopts first pushed type
+    let d: NbtDoc = NbtDoc.new()
+    let l: u32 = d.new_list(TAG_END)
+    let i0: u32 = d.new_int(1i32)
+    let s0: u32 = d.new_string("nope")
+    assert d.list_push(l, i0)
+    assert d.list_elem_tag(l) == TAG_INT
+    assert !d.list_push(l, s0)
+
+    // SNBT empty arrays, surrogate pair, deep nesting bomb, invalid escapes
+    let sp: NbtDoc = parse_snbt("{b:[B;],i:[I;],l:[L;],c:{},g:\"\\uD83C\\uDF0D\",nf:NaNf,inf:-Infinityd,nz:-0.0d}")?
+    assert sp.as_str(sp.get_field(sp.root, "g") ?? NO_NODE) == .Some("🌍")
+    let nf: f32 = sp.as_f32(sp.get_field(sp.root, "nf") ?? NO_NODE) ?? 0.0f32
+    assert std.f32.is_nan(nf)
+    let inf: f64 = sp.as_f64(sp.get_field(sp.root, "inf") ?? NO_NODE) ?? 0.0f64
+    assert !std.f64.is_finite(inf) && inf < 0.0f64
+    let nz: f64 = sp.as_f64(sp.get_field(sp.root, "nz") ?? NO_NODE) ?? 1.0f64
+    assert (nz.to_bits() >> 63u64) == 1u64
+
+    let deep_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u32 = 0u32
+    while k < 600u32 {
+        deep_buf.push_str("{a:")
+        k += 1u32
+    }
+    deep_buf.push_byte('1')
+    let m: u32 = 0u32
+    while m < 600u32 {
+        deep_buf.push_byte('}')
+        m += 1u32
+    }
+    let deep_str: str = std.text.from_utf8_lossy(deep_buf.view_of())
+    assert snbt_err_of(deep_str, 512u32, 10000u32) == .Some(NbtError.MaxDepth)
+    assert snbt_err_of("\"\\u12\"", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("\"\\uD800\"", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+
+    // MCA corrupt chunk_len (0, > 4092), unknown compression type (4), and zip-bomb chunk
+    let mca: Vec<u8> = Vec.filled<u8>(6u64 * 4096u64, 0u8)
+    // Slot (0,0) -> sector 2, count 1, chunk_len = 0
+    mca[2u64] = 2u8; mca[3u64] = 1u8
+    // Slot (1,0) -> sector 3, count 1, chunk_len = 5000 (> 4092)
+    mca[6u64] = 3u8; mca[7u64] = 1u8
+    mca[3u64 * 4096u64 + 2u64] = 0x13u8; mca[3u64 * 4096u64 + 3u64] = 0x88u8
+    // Slot (2,0) -> sector 4, compression type 4
+    write_mca_chunk(mut mca, 2u32, 0u32, 4u32, 1u32, 4u8, [1u8, 2u8])
+    // Slot (3,0) -> sector 5, 35-byte zlib zip bomb
+    let zl_bomb: [u8; 35] = [
+        0x78u8, 0xDAu8, 0xEDu8, 0xC1u8, 0xB1u8, 0x0Du8, 0x00u8, 0x20u8,
+        0x10u8, 0x00u8, 0xA1u8, 0xB3u8, 0x32u8, 0xF9u8, 0xCAu8, 0x79u8,
+        0x9Du8, 0xDEu8, 0x41u8, 0x04u8, 0xA6u8, 0x76u8, 0xEBu8, 0xD6u8,
+        0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xF8u8, 0xC0u8, 0x03u8, 0xD4u8,
+        0x5Du8, 0x00u8, 0x9Du8,
+    ]
+    write_mca_chunk(mut mca, 3u32, 0u32, 5u32, 2u32, MCA_COMPRESS_ZLIB, zl_bomb)
+    assert mca_err_of(mca.view_of(), 0u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of(), 1u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of(), 2u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
+    assert mca_err_of(mca.view_of(), 3u32, 0u32, 1024u64) == .Some(NbtError.BadCompression)
+}

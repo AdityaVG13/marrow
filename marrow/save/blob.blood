@@ -1,0 +1,311 @@
+namespace save
+
+// `MSAV1` binary blob frame layout (72-byte 8-byte-aligned header + `stored_len` payload):
+//   0x00..0x08  magic          [u8; 8]   "MSAV1\0\0\0"
+//   0x08..0x0C  schema_version u32 LE    caller-defined schema version
+//   0x0C..0x10  flags          u32 LE    bit 0 = BLOB_FLAG_DEFLATE (raw RFC 1951); others 0
+//   0x10..0x18  schema_hash    u64 LE    caller-defined schema fingerprint
+//   0x18..0x1C  raw_len        u32 LE    exact uncompressed payload byte length
+//   0x1C..0x20  stored_len     u32 LE    exact stored payload byte length following header
+//   0x20..0x24  reserved       u32 LE    must be 0
+//   0x24..0x28  header_crc32   u32 LE    IEEE CRC-32 over bytes 0x00..0x24
+//   0x28..0x48  blake3         [u8; 32]  BLAKE3-256 over bytes 0x00..0x28 || payload[0..stored_len]
+//   0x48..      payload        [u8; stored_len]
+//
+// Storing `header_crc32` separately lets `decode_blob` distinguish a corrupted `stored_len`
+// (including upward bit-flips past EOF) from a genuine truncated frame, and lets callers fast-check
+// a header without scanning a large payload.
+
+/// Fixed byte size of an `MSAV1` blob frame header (32 B metadata + 4 B reserved + 4 B CRC-32 + 32 B BLAKE3-256).
+pub const BLOB_HEADER_BYTES: u64 = 72u64
+
+/// `BlobFrame.flags` bit 0: payload is compressed with raw RFC 1951 DEFLATE.
+pub const BLOB_FLAG_DEFLATE: u32 = 1u32 << 0u32
+
+priv const BLOB_MAGIC_BYTES: u64 = 8u64
+priv const BLOB_HDR_CRC_OFF: u64 = 36u64
+priv const BLOB_DIGEST_OFF: u64 = 40u64
+priv const BLOB_DIGEST_LEN: u64 = 32u64
+priv const BLOB_HINT_STORED_CAP: u64 = 8_388_608u64
+priv const BLOB_HINT_FLOOR: u64 = 256u64
+
+/// Validated 72-byte header descriptor of an `MSAV1` `BlobFrame`.
+@derive(Copy, Eq)
+pub struct BlobFrame {
+    /// Caller-defined schema version stored in the frame header.
+    pub schema_version: u32,
+    /// Frame flag bitmask (only `BLOB_FLAG_DEFLATE` is currently defined).
+    pub flags: u32,
+    /// Caller-defined 64-bit schema fingerprint.
+    pub schema_hash: u64,
+    /// Exact uncompressed payload length in bytes.
+    pub raw_len: u32,
+    /// Exact stored payload length in bytes immediately following the header.
+    pub stored_len: u32,
+    /// IEEE CRC-32 covering header bytes `0x00..0x24`.
+    pub header_crc32: u32,
+    /// BLAKE3-256 digest covering header bytes `0x00..0x28` followed by stored payload bytes.
+    pub blake3: [u8; 32],
+}
+
+/// Decoded and authenticated `MSAV1` blob returned by `decode_blob`.
+pub struct DecodedBlob {
+    /// Caller-defined schema version from the frame header.
+    pub schema_version: u32,
+    /// Frame flag bitmask from the frame header.
+    pub flags: u32,
+    /// Caller-defined 64-bit schema fingerprint from the frame header.
+    pub schema_hash: u64,
+    /// Exact uncompressed payload length in bytes.
+    pub raw_len: u32,
+    /// Exact on-disk stored payload length in bytes.
+    pub stored_len: u32,
+    /// `true` when the on-disk payload was compressed with raw DEFLATE.
+    pub compressed: bool,
+    /// Verified BLAKE3-256 digest from the frame header.
+    pub blake3: [u8; 32],
+    /// Authenticated, uncompressed payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Returns `true` when the frame carries a raw DEFLATE-compressed payload.
+pub fn BlobFrame.is_compressed(f: BlobFrame) -> bool {
+    (f.flags & BLOB_FLAG_DEFLATE) != 0u32
+}
+
+/// Returns the exact total encoded frame size in bytes (`BLOB_HEADER_BYTES + stored_len`).
+pub fn BlobFrame.frame_len(f: BlobFrame) -> u64 {
+    BLOB_HEADER_BYTES + f.stored_len.to_u64()
+}
+
+priv fn has_blob_magic(raw: [u8]) -> bool {
+    raw.len() >= BLOB_MAGIC_BYTES
+        && raw[0u64] == 0x4Du8
+        && raw[1u64] == 0x53u8
+        && raw[2u64] == 0x41u8
+        && raw[3u64] == 0x56u8
+        && raw[4u64] == 0x31u8
+        && raw[5u64] == 0u8
+        && raw[6u64] == 0u8
+        && raw[7u64] == 0u8
+}
+
+priv fn write_blob_frame(
+    schema_hash: u64,
+    schema_version: u32,
+    flags: u32,
+    raw_len: u32,
+    stored: [u8],
+) -> Vec<u8> {
+    let stored_len: u64 = stored.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BLOB_HEADER_BYTES + stored_len)
+    out.push_bytes([0x4Du8, 0x53u8, 0x41u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8])
+    out.push_u32_le(schema_version)
+    out.push_u32_le(flags)
+    out.push_u64_le(schema_hash)
+    out.push_u32_le(raw_len)
+    out.push_u32_le(stored_len.to_u32())
+    out.push_u32_le(0u32)
+    let hdr_crc: u32 = std.hash.crc32(out.view_range(0u64, BLOB_HDR_CRC_OFF))
+    out.push_u32_le(hdr_crc)
+
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(out.view_range(0u64, BLOB_DIGEST_OFF))
+    if stored_len > 0u64 {
+        hasher.update(stored)
+    }
+    let digest: [u8; 32] = hasher.finish()
+    out.push_bytes(digest)
+    if stored_len > 0u64 {
+        out.push_bytes(stored)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_blob_sized(
+    schema_hash: u64,
+    schema_version: u32,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    let raw_len: u64 = payload.len()
+    if compress && raw_len > 0u64 {
+        let deflated: Vec<u8> = std.compress.deflate.deflate(payload)
+        if deflated.len() < raw_len {
+            return write_blob_frame(
+                schema_hash,
+                schema_version,
+                BLOB_FLAG_DEFLATE,
+                raw_len.to_u32(),
+                deflated.view_of(),
+            )
+        }
+    }
+    write_blob_frame(schema_hash, schema_version, 0u32, raw_len.to_u32(), payload)
+}
+
+/// Encodes `payload` into a checksummed `MSAV1` binary frame, failing with `SaveError.TooLarge`
+/// if `payload.len()` exceeds `u32` maximum length (`4 GiB - 1`).
+///
+/// When `compress` is `true`, raw RFC 1951 DEFLATE is attempted via `std.compress.deflate.deflate`
+/// and kept only if strictly smaller than `payload`; otherwise the payload is stored raw.
+pub fn try_encode_blob(
+    schema_hash: u64,
+    schema_version: u32,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> fails { SaveError } {
+    if payload.len() > U32_MAX_U64 {
+        fail SaveError.TooLarge
+    }
+    encode_blob_sized(schema_hash, schema_version, payload, compress)
+}
+
+/// Encodes `payload` into a checksummed `MSAV1` binary frame.
+///
+/// Traps if `payload.len()` exceeds `4 GiB - 1`; use `try_encode_blob` to handle oversized inputs
+/// without trapping. When `compress` is `true`, raw DEFLATE is used only when strictly smaller.
+pub fn encode_blob(
+    schema_hash: u64,
+    schema_version: u32,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    assert payload.len() <= U32_MAX_U64
+    encode_blob_sized(schema_hash, schema_version, payload, compress)
+}
+
+priv fn parse_blob_header_checked(raw: [u8]) -> BlobFrame fails { SaveError } {
+    if raw.len() < BLOB_MAGIC_BYTES {
+        fail SaveError.Truncated
+    }
+    if !has_blob_magic(raw) {
+        fail SaveError.BadMagic
+    }
+    if raw.len() < BLOB_HEADER_BYTES {
+        fail SaveError.Truncated
+    }
+    let stored_hdr_crc: u32 = wire.get_u32_le(raw, BLOB_HDR_CRC_OFF)
+    let actual_hdr_crc: u32 = std.hash.crc32(raw[0u64..BLOB_HDR_CRC_OFF])
+    if stored_hdr_crc != actual_hdr_crc {
+        fail SaveError.BadChecksum
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < BLOB_DIGEST_LEN {
+        digest[i] = raw[BLOB_DIGEST_OFF + i]
+        i += 1u64
+    }
+    BlobFrame {
+        schema_version: wire.get_u32_le(raw, 8u64),
+        flags: wire.get_u32_le(raw, 12u64),
+        schema_hash: wire.get_u64_le(raw, 16u64),
+        raw_len: wire.get_u32_le(raw, 24u64),
+        stored_len: wire.get_u32_le(raw, 28u64),
+        header_crc32: stored_hdr_crc,
+        blake3: digest,
+    }
+}
+
+/// Validates and returns the 72-byte `MSAV1` header without reading or verifying the payload digest.
+///
+/// Zero-allocation. Rejects short inputs (`Truncated`), wrong magic (`BadMagic`), header CRC-32
+/// mismatch (`BadChecksum`), and non-zero reserved bits or unknown flags (`BadHeader`).
+pub fn inspect_blob(raw: [u8]) -> BlobFrame fails { SaveError } {
+    let hdr: BlobFrame = parse_blob_header_checked(raw)?
+    if wire.get_u32_le(raw, 32u64) != 0u32 {
+        fail SaveError.BadHeader
+    }
+    if (hdr.flags & (~BLOB_FLAG_DEFLATE)) != 0u32 {
+        fail SaveError.BadHeader
+    }
+    hdr
+}
+
+/// Decodes and authenticates an `MSAV1` binary frame, rejecting uncompressed outputs larger than
+/// `max_raw_len` before allocating the output buffer (decompression-bomb guard).
+///
+/// Checks proceed in order: magic (`BadMagic`), header length (`Truncated`), header CRC-32
+/// (`BadChecksum`), exact frame length (`Truncated` / `BadHeader`), constant-time BLAKE3-256
+/// verification (`BadChecksum`), reserved/flag validation (`BadHeader`), `raw_len <= max_raw_len`
+/// (`TooLarge`), and exact raw DEFLATE inflation when `BLOB_FLAG_DEFLATE` is set (`TooLarge` or
+/// `CorruptStream`).
+pub fn decode_blob(raw: [u8], max_raw_len: u32) -> DecodedBlob fails { SaveError } {
+    let hdr: BlobFrame = parse_blob_header_checked(raw)?
+    let avail: u64 = raw.len() - BLOB_HEADER_BYTES
+    let stored_len: u64 = hdr.stored_len.to_u64()
+    if avail < stored_len {
+        fail SaveError.Truncated
+    }
+    if avail > stored_len {
+        fail SaveError.BadHeader
+    }
+    let stored: [u8] = raw[BLOB_HEADER_BYTES..BLOB_HEADER_BYTES + stored_len]
+
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(raw[0u64..BLOB_DIGEST_OFF])
+    if stored_len > 0u64 {
+        hasher.update(stored)
+    }
+    let expected: [u8; 32] = hasher.finish()
+    if !std.crypto.ct_eq(expected, raw[BLOB_DIGEST_OFF..BLOB_HEADER_BYTES]) {
+        fail SaveError.BadChecksum
+    }
+
+    if wire.get_u32_le(raw, 32u64) != 0u32 {
+        fail SaveError.BadHeader
+    }
+    if (hdr.flags & (~BLOB_FLAG_DEFLATE)) != 0u32 {
+        fail SaveError.BadHeader
+    }
+    if hdr.raw_len > max_raw_len {
+        fail SaveError.TooLarge
+    }
+
+    let raw_len: u64 = hdr.raw_len.to_u64()
+    let compressed: bool = (hdr.flags & BLOB_FLAG_DEFLATE) != 0u32
+    let payload: Vec<u8> = if !compressed {
+        if stored_len != raw_len {
+            fail SaveError.BadHeader
+        }
+        copy_slice_to_vec(stored)
+    } else {
+        let capped_stored: u64 = if stored_len > BLOB_HINT_STORED_CAP {
+            BLOB_HINT_STORED_CAP
+        } else {
+            stored_len
+        }
+        let scaled: u64 = capped_stored * 8u64
+        let min_hint: u64 = if scaled < BLOB_HINT_FLOOR { BLOB_HINT_FLOOR } else { scaled }
+        let hint: u64 = if raw_len < min_hint { raw_len } else { min_hint }
+        let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+            max_out: raw_len,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+            size_hint: hint,
+        }
+        let inf_res: Result<std.compress.deflate.Inflated, std.compress.deflate.Error> =
+            try std.compress.deflate.inflate_consumed(stored, opts, std.compress.deflate.WINDOW)
+        let inf: std.compress.deflate.Inflated = match inf_res {
+            .Ok { value } => move value,
+            .Err { error } => match error {
+                .OutputTooLarge => fail SaveError.TooLarge,
+                _ => fail SaveError.CorruptStream,
+            },
+        }
+        if inf.consumed != stored_len || inf.bytes.len() != raw_len {
+            fail SaveError.CorruptStream
+        }
+        move inf.bytes
+    }
+
+    DecodedBlob {
+        schema_version: hdr.schema_version,
+        flags: hdr.flags,
+        schema_hash: hdr.schema_hash,
+        raw_len: hdr.raw_len,
+        stored_len: hdr.stored_len,
+        compressed: compressed,
+        blake3: hdr.blake3,
+        payload: move payload,
+    }
+}

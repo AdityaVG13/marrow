@@ -1,0 +1,205 @@
+namespace text
+
+/// Byte range and measured horizontal width of one wrapped output line.
+@derive(Copy, Eq)
+pub struct WrappedLine {
+    /// Inclusive starting byte offset inside the source string.
+    pub start: u32
+    /// Byte length inside the source string (excluding the `\n` or `\r\n` separator).
+    pub len: u32
+    /// Measured horizontal advance width in caller-provided units.
+    pub width: f32
+}
+
+/// Returns the starting byte index of the UTF-8 codepoint strictly preceding `idx`, or `0`.
+/// Clamps `idx` to `b.len()` and never reads out of bounds.
+pub fn utf8_prev_boundary(b: [u8], idx: u64) -> u64 {
+    let n: u64 = b.len()
+    if n == 0u64 || idx == 0u64 {
+        return 0u64
+    }
+    let i: u64 = if idx > n { n } else { idx }
+    i -= 1u64
+    while i > 0u64 && is_utf8_cont(b[i]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Returns the byte index immediately following the UTF-8 codepoint at `idx`, or `b.len()`.
+/// Clamps `idx` to `b.len()` and never reads out of bounds.
+pub fn utf8_next_boundary(b: [u8], idx: u64) -> u64 {
+    let n: u64 = b.len()
+    if idx >= n {
+        return n
+    }
+    let i: u64 = idx + 1u64
+    while i < n && is_utf8_cont(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Counts the number of UTF-8 codepoints in `b` by counting non-continuation bytes.
+pub fn utf8_char_count(b: [u8]) -> u64 {
+    let n: u64 = b.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if !is_utf8_cont(b[i]) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns a prefix of `s` at most `max_bytes` bytes long, aligned down to a UTF-8 boundary.
+pub fn utf8_truncate_bytes(s: str, max_bytes: u64) -> str {
+    let n: u64 = s.len()
+    if max_bytes >= n {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let end: u64 = floor_utf8_boundary(raw, max_bytes)
+    s[0u64..end].clone()
+}
+
+priv fn sanitize_width(w: f32) -> f32 {
+    if !(w >= 0.0f32) {
+        0.0f32
+    } else {
+        w
+    }
+}
+
+priv fn wrap_paragraph(
+    raw: [u8],
+    para_start: u64,
+    para_end: u64,
+    ascii_widths: [f32; 128],
+    fallback_w: f32,
+    max_w: f32,
+    mut out: Vec<WrappedLine>
+) {
+    if para_start == para_end {
+        out.push(WrappedLine { start: para_start.to_u32(), len: 0u32, width: 0.0f32 })
+        return
+    }
+    let safe_fb: f32 = sanitize_width(fallback_w)
+    let line_start: u64 = para_start
+    let p: u64 = para_start
+    let line_w: f32 = 0.0f32
+    let has_space: bool = false
+    let last_space: u64 = 0u64
+    let width_before_space: f32 = 0.0f32
+
+    while p < para_end {
+        let next_raw: u64 = utf8_next_boundary(raw, p)
+        let next_p: u64 = if next_raw > para_end { para_end } else { next_raw }
+        let b0: u8 = raw[p]
+        let cw: f32 = if b0 < 128u8 {
+            sanitize_width(ascii_widths[b0.to_u64()])
+        } else {
+            safe_fb
+        }
+
+        if p > line_start && line_w + cw > max_w {
+            if b0 == ' ' {
+                out.push(WrappedLine {
+                    start: line_start.to_u32(),
+                    len: (p - line_start).to_u32(),
+                    width: line_w,
+                })
+                p = next_p
+                while p < para_end && raw[p] == ' ' {
+                    p += 1u64
+                }
+                line_start = p
+                line_w = 0.0f32
+                has_space = false
+                continue
+            }
+            if has_space {
+                out.push(WrappedLine {
+                    start: line_start.to_u32(),
+                    len: (last_space - line_start).to_u32(),
+                    width: width_before_space,
+                })
+                p = last_space + 1u64
+                while p < para_end && raw[p] == ' ' {
+                    p += 1u64
+                }
+                line_start = p
+                line_w = 0.0f32
+                has_space = false
+                continue
+            }
+            out.push(WrappedLine {
+                start: line_start.to_u32(),
+                len: (p - line_start).to_u32(),
+                width: line_w,
+            })
+            line_start = p
+            line_w = 0.0f32
+            has_space = false
+            continue
+        }
+
+        if b0 == ' ' {
+            has_space = true
+            last_space = p
+            width_before_space = line_w
+        }
+        line_w += cw
+        p = next_p
+    }
+
+    if line_start < para_end {
+        out.push(WrappedLine {
+            start: line_start.to_u32(),
+            len: (para_end - line_start).to_u32(),
+            width: line_w,
+        })
+    }
+}
+
+/// Wraps `s` into `out` using per-ASCII advance widths and `fallback_w` for non-ASCII codepoints.
+/// Clears `out` first, respects explicit `\n` (and `\r\n`), breaks at ASCII spaces when possible,
+/// and hard-breaks overlong tokens on UTF-8 codepoint boundaries without dropping characters.
+pub fn wrap_widths(
+    s: str,
+    ascii_widths: [f32; 128],
+    fallback_w: f32,
+    max_w: f32,
+    mut out: Vec<WrappedLine>
+) {
+    out.clear()
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    loop {
+        let para_start: u64 = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let para_end: u64 = pos
+        if para_end > para_start && raw[para_end - 1u64] == '\r' {
+            para_end -= 1u64
+        }
+        wrap_paragraph(raw, para_start, para_end, ascii_widths, fallback_w, max_w, mut out)
+        if pos >= n {
+            break
+        }
+        pos += 1u64
+    }
+}
+
+/// Wraps `s` into `out` assuming every UTF-8 codepoint has uniform advance width `char_w`.
+pub fn wrap_mono(s: str, char_w: f32, max_w: f32, mut out: Vec<WrappedLine>) {
+    let widths: [f32; 128] = [char_w; 128]
+    wrap_widths(s, widths, char_w, max_w, mut out)
+}

@@ -1,0 +1,516 @@
+namespace resource
+
+// Flat Structure-of-Arrays (SoA) `Inventory` with dirty-slot bitset tracking,
+// monotonic revision counter, merge-first insertion, transfer helper, and
+// BLAKE3-checked binary serialization.
+
+priv const INV_MAGIC: u32 = 0x564E_494Du32
+priv const INV_VERSION: u32 = 1u32
+priv const INV_HEADER_BYTES: u64 = 32u64
+priv const INV_SLOT_BYTES: u64 = 24u64
+priv const INV_TRAILER_BYTES: u64 = 8u64
+priv const INV_MAX_SLOTS: u64 = 1_048_576u64
+
+/// Flat SoA resource inventory supporting arbitrary per-slot limits and dirty tracking.
+pub struct Inventory {
+    /// Packed `ResourceKey.bits` per slot (`0` when empty).
+    pub keys: Vec<u64>
+    /// Stored quantity per slot (`0` when empty).
+    pub amounts: Vec<i64>
+    /// Maximum quantity allowed per slot (`>= 0`).
+    pub limits: Vec<i64>
+    /// Bitset marking slots modified since the last `clear_dirty` call (`1` bit per slot).
+    pub dirty_words: Vec<u64>
+    /// Wrapping monotonic counter incremented on every non-simulated mutation.
+    pub revision: u64
+    /// Default slot capacity assigned by `Inventory.new`.
+    pub default_limit: i64
+}
+
+priv fn clamp_limit(limit: i64) -> i64 {
+    if limit < 0i64 { 0i64 } else { limit }
+}
+
+priv fn inv_mark_dirty(mut inv: Inventory, slot: u64) {
+    let word: u64 = slot >> 6u64
+    let bit: u64 = 1u64 << (slot & 63u64)
+    inv.dirty_words[word] = inv.dirty_words[word] | bit
+}
+
+/// Allocates an empty `Inventory` with `slot_count` slots each capped at `default_limit` (clamped `>= 0`).
+pub fn Inventory.new(slot_count: u64, default_limit: i64) -> Inventory {
+    let lim: i64 = clamp_limit(default_limit)
+    let words: u64 = if slot_count == 0u64 { 0u64 } else { (slot_count + 63u64) >> 6u64 }
+    Inventory {
+        keys: Vec.filled<u64>(slot_count, 0u64),
+        amounts: Vec.filled<i64>(slot_count, 0i64),
+        limits: Vec.filled<i64>(slot_count, lim),
+        dirty_words: Vec.filled<u64>(words, 0u64),
+        revision: 0u64,
+        default_limit: lim,
+    }
+}
+
+/// Returns the number of slots in `inv`.
+pub fn Inventory.slot_count(inv: Inventory) -> u64 {
+    inv.keys.len()
+}
+
+/// Sets the capacity limit of `slot` (clamped `>= 0`). Does not discard existing items above `limit`.
+pub fn Inventory.set_slot_limit(mut inv: Inventory, slot: u64, limit: i64) {
+    if slot >= inv.keys.len() {
+        return
+    }
+    let lim: i64 = clamp_limit(limit)
+    if inv.limits[slot] != lim {
+        inv.limits[slot] = lim
+        inv_mark_dirty(mut inv, slot)
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+}
+
+/// Returns the capacity limit of `slot`, or `0` if `slot` is out of bounds.
+pub fn Inventory.get_slot_limit(inv: Inventory, slot: u64) -> i64 {
+    if slot >= inv.keys.len() {
+        return 0i64
+    }
+    inv.limits[slot]
+}
+
+/// Returns the stack stored in `slot`, or `stack_empty()` if out of bounds.
+pub fn Inventory.get(inv: Inventory, slot: u64) -> ResourceStack {
+    if slot >= inv.keys.len() {
+        return stack_empty()
+    }
+    ResourceStack {
+        key: ResourceKey { bits: inv.keys[slot] },
+        amount: inv.amounts[slot],
+    }
+}
+
+/// Overwrites `slot` with `stack`, normalizing empty/non-positive stacks and clamping to `limits[slot]`.
+pub fn Inventory.set(mut inv: Inventory, slot: u64, stack: ResourceStack) {
+    if slot >= inv.keys.len() {
+        return
+    }
+    let new_key: u64 = 0u64
+    let new_amt: i64 = 0i64
+    let lim: i64 = inv.limits[slot]
+    if key_is_valid(stack.key) && stack.amount > 0i64 && lim > 0i64 {
+        new_key = stack.key.bits
+        new_amt = if stack.amount < lim { stack.amount } else { lim }
+    }
+    if inv.keys[slot] != new_key || inv.amounts[slot] != new_amt {
+        inv.keys[slot] = new_key
+        inv.amounts[slot] = new_amt
+        inv_mark_dirty(mut inv, slot)
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+}
+
+/// Inserts up to `amount` of `key` into `slot`, returning the accepted quantity.
+///
+/// When `simulate` is `true`, computes the accepted quantity without mutating `inv`.
+pub fn Inventory.insert_at(
+    mut inv: Inventory,
+    slot: u64,
+    key: ResourceKey,
+    amount: i64,
+    simulate: bool
+) -> i64 {
+    if slot >= inv.keys.len() || !key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let cur_key: u64 = inv.keys[slot]
+    if cur_key != 0u64 && cur_key != key.bits {
+        return 0i64
+    }
+    let cur_amt: i64 = inv.amounts[slot]
+    let lim: i64 = inv.limits[slot]
+    if cur_amt >= lim {
+        return 0i64
+    }
+    let space: i64 = lim - cur_amt
+    let take: i64 = if amount < space { amount } else { space }
+    if !simulate && take > 0i64 {
+        inv.keys[slot] = key.bits
+        inv.amounts[slot] = cur_amt + take
+        inv_mark_dirty(mut inv, slot)
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+    take
+}
+
+/// Inserts up to `amount` of `key`, merging into matching stacks before filling empty slots.
+///
+/// Returns the total accepted quantity. When `simulate` is `true`, `inv` is never mutated.
+pub fn Inventory.insert(
+    mut inv: Inventory,
+    key: ResourceKey,
+    amount: i64,
+    simulate: bool
+) -> i64 {
+    if !key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let n: u64 = inv.keys.len()
+    let remaining: i64 = amount
+    let target: u64 = key.bits
+
+    // Pass 1: merge into existing matching slots.
+    let i: u64 = 0u64
+    while i < n && remaining > 0i64 {
+        if inv.keys[i] == target {
+            let cur: i64 = inv.amounts[i]
+            let lim: i64 = inv.limits[i]
+            if cur < lim {
+                let space: i64 = lim - cur
+                let take: i64 = if remaining < space { remaining } else { space }
+                if !simulate {
+                    inv.amounts[i] = cur + take
+                    inv_mark_dirty(mut inv, i)
+                }
+                remaining -= take
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: fill empty slots.
+    i = 0u64
+    while i < n && remaining > 0i64 {
+        if inv.keys[i] == 0u64 {
+            let lim: i64 = inv.limits[i]
+            if lim > 0i64 {
+                let take: i64 = if remaining < lim { remaining } else { lim }
+                if !simulate {
+                    inv.keys[i] = target
+                    inv.amounts[i] = take
+                    inv_mark_dirty(mut inv, i)
+                }
+                remaining -= take
+            }
+        }
+        i += 1u64
+    }
+
+    let accepted: i64 = amount - remaining
+    if !simulate && accepted > 0i64 {
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+    accepted
+}
+
+/// Extracts up to `amount` from `slot`, returning the extracted `ResourceStack`.
+///
+/// When `simulate` is `true`, `inv` is never mutated.
+pub fn Inventory.extract_at(
+    mut inv: Inventory,
+    slot: u64,
+    amount: i64,
+    simulate: bool
+) -> ResourceStack {
+    if slot >= inv.keys.len() || amount <= 0i64 {
+        return stack_empty()
+    }
+    let cur_key: u64 = inv.keys[slot]
+    let cur_amt: i64 = inv.amounts[slot]
+    if cur_key == 0u64 || cur_amt <= 0i64 {
+        return stack_empty()
+    }
+    let take: i64 = if amount < cur_amt { amount } else { cur_amt }
+    if !simulate {
+        let left: i64 = cur_amt - take
+        if left == 0i64 {
+            inv.keys[slot] = 0u64
+            inv.amounts[slot] = 0i64
+        } else {
+            inv.amounts[slot] = left
+        }
+        inv_mark_dirty(mut inv, slot)
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+    ResourceStack {
+        key: ResourceKey { bits: cur_key },
+        amount: take,
+    }
+}
+
+/// Extracts up to `amount` of resources matching `key` (exact when `match_meta` is `true`,
+/// base key otherwise). Returns the total extracted quantity.
+///
+/// When `simulate` is `true`, `inv` is never mutated.
+pub fn Inventory.extract(
+    mut inv: Inventory,
+    key: ResourceKey,
+    amount: i64,
+    match_meta: bool,
+    simulate: bool
+) -> i64 {
+    if key_is_empty(key) || amount <= 0i64 {
+        return 0i64
+    }
+    let n: u64 = inv.keys.len()
+    let remaining: i64 = amount
+    let i: u64 = 0u64
+    while i < n && remaining > 0i64 {
+        let cur_key: u64 = inv.keys[i]
+        let cur_amt: i64 = inv.amounts[i]
+        if cur_key != 0u64 && cur_amt > 0i64 && key_matches(ResourceKey { bits: cur_key }, key, match_meta) {
+            let take: i64 = if remaining < cur_amt { remaining } else { cur_amt }
+            if !simulate {
+                let left: i64 = cur_amt - take
+                if left == 0i64 {
+                    inv.keys[i] = 0u64
+                    inv.amounts[i] = 0i64
+                } else {
+                    inv.amounts[i] = left
+                }
+                inv_mark_dirty(mut inv, i)
+            }
+            remaining -= take
+        }
+        i += 1u64
+    }
+    let extracted: i64 = amount - remaining
+    if !simulate && extracted > 0i64 {
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+    extracted
+}
+
+/// Transfers up to `max_amount` units matching `filter` from `src` into `dst` without allocating.
+///
+/// Returns the total quantity transferred.
+pub fn move_between(
+    mut src: Inventory,
+    mut dst: Inventory,
+    filter: ResourceFilter,
+    max_amount: i64
+) -> i64 {
+    if max_amount <= 0i64 {
+        return 0i64
+    }
+    let remaining: i64 = max_amount
+    let n: u64 = src.keys.len()
+    let i: u64 = 0u64
+    while i < n && remaining > 0i64 {
+        let cur_key: u64 = src.keys[i]
+        let cur_amt: i64 = src.amounts[i]
+        if cur_key != 0u64 && cur_amt > 0i64 {
+            let st: ResourceStack = ResourceStack {
+                key: ResourceKey { bits: cur_key },
+                amount: cur_amt,
+            }
+            if matches_no_tags(filter, st) {
+                let want: i64 = if cur_amt < remaining { cur_amt } else { remaining }
+                let accepted: i64 = Inventory.insert(mut dst, st.key, want, false)
+                if accepted > 0i64 {
+                    let left: i64 = cur_amt - accepted
+                    if left == 0i64 {
+                        src.keys[i] = 0u64
+                        src.amounts[i] = 0i64
+                    } else {
+                        src.amounts[i] = left
+                    }
+                    inv_mark_dirty(mut src, i)
+                    src.revision = wrap_inc_u64(src.revision)
+                    remaining -= accepted
+                }
+            }
+        }
+        i += 1u64
+    }
+    max_amount - remaining
+}
+
+/// Swaps the stacks in slots `a` and `b` if both are in bounds and satisfy each other's slot limit.
+///
+/// Returns `true` when the swap succeeds (or `a == b` in bounds), and `false` without mutating
+/// if out of bounds or if either stack would exceed the destination slot's limit.
+pub fn Inventory.swap_slots(mut inv: Inventory, a: u64, b: u64) -> bool {
+    let n: u64 = inv.keys.len()
+    if a >= n || b >= n {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    let ka: u64 = inv.keys[a]
+    let aa: i64 = inv.amounts[a]
+    let kb: u64 = inv.keys[b]
+    let ab: i64 = inv.amounts[b]
+    if aa > inv.limits[b] || ab > inv.limits[a] {
+        return false
+    }
+    if ka != kb || aa != ab {
+        inv.keys[a] = kb
+        inv.amounts[a] = ab
+        inv.keys[b] = ka
+        inv.amounts[b] = aa
+        inv_mark_dirty(mut inv, a)
+        inv_mark_dirty(mut inv, b)
+        inv.revision = wrap_inc_u64(inv.revision)
+    }
+    true
+}
+
+/// Returns the saturating total quantity of all stacks matching `key` (`match_meta` controls exactness).
+pub fn Inventory.count_of(inv: Inventory, key: ResourceKey, match_meta: bool) -> i64 {
+    if key_is_empty(key) {
+        return 0i64
+    }
+    let sum: i64 = 0i64
+    let n: u64 = inv.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cur_key: u64 = inv.keys[i]
+        let cur_amt: i64 = inv.amounts[i]
+        if cur_key != 0u64 && cur_amt > 0i64 && key_matches(ResourceKey { bits: cur_key }, key, match_meta) {
+            sum = sat_add_i64(sum, cur_amt)
+        }
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns the saturating sum of all stored stack quantities in `inv`.
+pub fn Inventory.total_amount(inv: Inventory) -> i64 {
+    let sum: i64 = 0i64
+    let n: u64 = inv.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        if inv.keys[i] != 0u64 && inv.amounts[i] > 0i64 {
+            sum = sat_add_i64(sum, inv.amounts[i])
+        }
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns `true` if `slot` is marked dirty since the last `clear_dirty`.
+pub fn Inventory.is_dirty(inv: Inventory, slot: u64) -> bool {
+    if slot >= inv.keys.len() {
+        return false
+    }
+    (inv.dirty_words[slot >> 6u64] & (1u64 << (slot & 63u64))) != 0u64
+}
+
+/// Clears all dirty-slot bits without altering `revision`.
+pub fn Inventory.clear_dirty(mut inv: Inventory) {
+    let i: u64 = 0u64
+    let n: u64 = inv.dirty_words.len()
+    while i < n {
+        inv.dirty_words[i] = 0u64
+        i += 1u64
+    }
+}
+
+/// Returns the number of slots currently marked dirty.
+pub fn Inventory.dirty_count(inv: Inventory) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = inv.dirty_words.len()
+    while i < n {
+        count += popcount_u64(inv.dirty_words[i])
+        i += 1u64
+    }
+    count
+}
+
+/// Serializes `inv` into a little-endian binary blob with an 8-byte BLAKE3-64 integrity trailer.
+pub fn Inventory.serialize_bin(inv: Inventory) -> Vec<u8> {
+    let n: u64 = inv.keys.len()
+    let total: u64 = INV_HEADER_BYTES + n * INV_SLOT_BYTES + INV_TRAILER_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(INV_MAGIC)
+    out.push_u32_le(INV_VERSION)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u64_le(inv.default_limit.to_u64())
+    out.push_u64_le(inv.revision)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_u64_le(inv.keys[i])
+        out.push_u64_le(inv.amounts[i].to_u64())
+        out.push_u64_le(inv.limits[i].to_u64())
+        i += 1u64
+    }
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    i = 0u64
+    while i < INV_TRAILER_BYTES {
+        out.push_byte(digest[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deserializes an `Inventory` produced by `serialize_bin`.
+///
+/// Returns `.None` on bad magic/version/flags, truncation, trailing bytes, checksum mismatch,
+/// or invariant-violating slot fields (such as negative amounts/limits or non-zero empty amounts).
+pub fn Inventory.deserialize_bin(raw: [u8]) -> Option<Inventory> {
+    let total: u64 = raw.len()
+    if total < INV_HEADER_BYTES + INV_TRAILER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != INV_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != INV_VERSION {
+        return .None
+    }
+    let n: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    if std.bytes.load_u32_le(raw, 12u64) != 0u32 {
+        return .None
+    }
+    if n > INV_MAX_SLOTS {
+        return .None
+    }
+    let payload_len: u64 = INV_HEADER_BYTES + n * INV_SLOT_BYTES
+    if total != payload_len + INV_TRAILER_BYTES {
+        return .None
+    }
+
+    let digest: [u8; 32] = std.hash.blake3(raw[0u64..payload_len])
+    let t: u64 = 0u64
+    while t < INV_TRAILER_BYTES {
+        if raw[payload_len + t] != digest[t] {
+            return .None
+        }
+        t += 1u64
+    }
+
+    let default_limit: i64 = std.bytes.load_u64_le(raw, 16u64).to_i64()
+    let revision: u64 = std.bytes.load_u64_le(raw, 24u64)
+    if default_limit < 0i64 {
+        return .None
+    }
+
+    let inv: Inventory = Inventory.new(n, default_limit)
+    inv.revision = revision
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = INV_HEADER_BYTES + i * INV_SLOT_BYTES
+        let k: u64 = std.bytes.load_u64_le(raw, base)
+        let amt: i64 = std.bytes.load_u64_le(raw, base + 8u64).to_i64()
+        let lim: i64 = std.bytes.load_u64_le(raw, base + 16u64).to_i64()
+        if amt < 0i64 || lim < 0i64 {
+            return .None
+        }
+        if k == 0u64 {
+            if amt != 0i64 {
+                return .None
+            }
+        } else {
+            if !key_is_valid(ResourceKey { bits: k }) || amt == 0i64 {
+                return .None
+            }
+        }
+        inv.keys[i] = k
+        inv.amounts[i] = amt
+        inv.limits[i] = lim
+        i += 1u64
+    }
+    .Some(inv)
+}

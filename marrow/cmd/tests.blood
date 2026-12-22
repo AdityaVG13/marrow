@@ -1,0 +1,760 @@
+namespace cmd
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scanner_probe(
+    lit_in: [u8],
+    lit_want: [u8],
+    ident_ok: [u8],
+    ident_bad: [u8],
+    coord_rel: [u8],
+    coord_loc: [u8],
+    coord_abs: [u8],
+    coord_blk: [u8],
+    coord_bad: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    if scan_literal(lit_in, 1u64, lit_want) is .Some(e) {
+        acc += e
+    }
+    if scan_literal(lit_in, 0u64, lit_want) is .None {
+        acc += 10u64
+    }
+    if scan_ident(ident_ok, 0u64) is .Some(e) {
+        acc += e
+    }
+    if scan_ident(ident_bad, 0u64) is .None {
+        acc += 20u64
+    }
+    if scan_coord(coord_rel, 0u64) is .Some(sc) {
+        if sc.coord.relative && !sc.coord.local {
+            acc += sc.end + sc.coord.val.to_u64()
+        }
+    }
+    if scan_coord(coord_loc, 0u64) is .Some(sc) {
+        if sc.coord.local && !sc.coord.relative {
+            acc += sc.end
+        }
+    }
+    if scan_coord(coord_abs, 0u64) is .Some(sc) {
+        if !sc.coord.relative && !sc.coord.local {
+            acc += sc.end + sc.coord.val.to_u64()
+        }
+    }
+    if scan_block_coord(coord_blk, 0u64) is .Some(sc) {
+        if sc.coord.relative {
+            acc += sc.end
+        }
+    }
+    if scan_coord(coord_bad, 0u64) is .None {
+        acc += 30u64
+    }
+    if scan_block_coord(coord_rel, 0u64) is .None {
+        acc += 40u64
+    }
+    acc
+}
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn build_sample_tree() -> CmdTree {
+    let t: CmdTree = CmdTree.new()
+
+    // /mek radiation add <target> <amount>  (perm 2, handler 100)
+    // /mek radiation clear <target>         (perm 3, handler 101)
+    // /mek info                             (perm 0, handler 102)
+    let mek: u32 = CmdTree.add_literal(mut t, "mek")
+    CmdTree.set_help(mut t, mek, "Mekanism utilities")
+    let rad: u32 = CmdTree.add_literal(mut t, "radiation")
+    let rad_add: u32 = CmdTree.add_literal(mut t, "add")
+    CmdTree.set_perm(mut t, rad_add, 2u8)
+    let rad_target: u32 = CmdTree.add_arg(mut t, "target", ArgKind.Selector)
+    let rad_amount: u32 = CmdTree.add_arg(mut t, "amount", ArgKind.Double)
+    CmdTree.set_range(mut t, rad_amount, 0.0f64, 1000.0f64)
+    CmdTree.set_exec(mut t, rad_amount, 100u32)
+    CmdTree.set_help(mut t, rad_amount, "Apply radiation dose")
+
+    let rad_clear: u32 = CmdTree.add_literal(mut t, "clear")
+    CmdTree.set_perm(mut t, rad_clear, 3u8)
+    let rad_clear_t: u32 = CmdTree.add_arg(mut t, "target", ArgKind.Selector)
+    CmdTree.set_exec(mut t, rad_clear_t, 101u32)
+
+    let mek_info: u32 = CmdTree.add_literal(mut t, "info")
+    CmdTree.set_exec(mut t, mek_info, 102u32)
+    CmdTree.set_help(mut t, mek_info, "Show version")
+
+    CmdTree.add_child(mut t, ROOT_NODE, mek)
+    CmdTree.add_child(mut t, mek, rad)
+    CmdTree.add_child(mut t, mek, mek_info)
+    CmdTree.add_child(mut t, rad, rad_add)
+    CmdTree.add_child(mut t, rad, rad_clear)
+    CmdTree.add_child(mut t, rad_add, rad_target)
+    CmdTree.add_child(mut t, rad_target, rad_amount)
+    CmdTree.add_child(mut t, rad_clear, rad_clear_t)
+
+    // /tp <target> <pos>                    (perm 2, handler 200)
+    let tp: u32 = CmdTree.add_literal(mut t, "tp")
+    CmdTree.set_perm(mut t, tp, 2u8)
+    let tp_target: u32 = CmdTree.add_arg(mut t, "target", ArgKind.Selector)
+    let tp_pos: u32 = CmdTree.add_arg(mut t, "pos", ArgKind.Vec3)
+    CmdTree.set_exec(mut t, tp_pos, 200u32)
+    CmdTree.add_child(mut t, ROOT_NODE, tp)
+    CmdTree.add_child(mut t, tp, tp_target)
+    CmdTree.add_child(mut t, tp_target, tp_pos)
+
+    // /rs craft <item> <count>              (perm 0, handler 300)
+    let rs: u32 = CmdTree.add_literal(mut t, "rs")
+    let craft: u32 = CmdTree.add_literal(mut t, "craft")
+    let item: u32 = CmdTree.add_arg(mut t, "item", ArgKind.Quoted)
+    let count: u32 = CmdTree.add_arg(mut t, "count", ArgKind.Int)
+    CmdTree.set_range(mut t, count, 1.0f64, 65536.0f64)
+    CmdTree.set_exec(mut t, count, 300u32)
+    CmdTree.add_child(mut t, ROOT_NODE, rs)
+    CmdTree.add_child(mut t, rs, craft)
+    CmdTree.add_child(mut t, craft, item)
+    CmdTree.add_child(mut t, item, count)
+
+    // /say <message>                        (perm 0, handler 0 — tests handler_id 0!)
+    let say: u32 = CmdTree.add_literal(mut t, "say")
+    let msg: u32 = CmdTree.add_arg(mut t, "message", ArgKind.Greedy)
+    CmdTree.set_exec(mut t, msg, 0u32)
+    CmdTree.add_child(mut t, ROOT_NODE, say)
+    CmdTree.add_child(mut t, say, msg)
+
+    // /mode <mode>                          (perm 1, handler 400)
+    let mode: u32 = CmdTree.add_literal(mut t, "mode")
+    CmdTree.set_perm(mut t, mode, 1u8)
+    let mode_val: u32 = CmdTree.add_arg(mut t, "mode", ArgKind.Enum)
+    CmdTree.set_enum(mut t, mode_val, ["survival", "creative", "spectator", "adventure"])
+    CmdTree.set_exec(mut t, mode_val, 400u32)
+    CmdTree.add_child(mut t, ROOT_NODE, mode)
+    CmdTree.add_child(mut t, mode, mode_val)
+
+    // /setblock <pos> <block>               (perm 2, handler 500)
+    let setblock: u32 = CmdTree.add_literal(mut t, "setblock")
+    CmdTree.set_perm(mut t, setblock, 2u8)
+    let sb_pos: u32 = CmdTree.add_arg(mut t, "pos", ArgKind.BlockPos)
+    let sb_block: u32 = CmdTree.add_arg(mut t, "block", ArgKind.Ident)
+    CmdTree.set_exec(mut t, sb_block, 500u32)
+    CmdTree.add_child(mut t, ROOT_NODE, setblock)
+    CmdTree.add_child(mut t, setblock, sb_pos)
+    CmdTree.add_child(mut t, sb_pos, sb_block)
+
+    // /flag <name> <enabled>                (perm 0, handler 600)
+    let flag: u32 = CmdTree.add_literal(mut t, "flag")
+    let fname: u32 = CmdTree.add_arg(mut t, "name", ArgKind.Word)
+    let fval: u32 = CmdTree.add_arg(mut t, "enabled", ArgKind.Bool)
+    CmdTree.set_exec(mut t, fval, 600u32)
+    CmdTree.add_child(mut t, ROOT_NODE, flag)
+    CmdTree.add_child(mut t, flag, fname)
+    CmdTree.add_child(mut t, fname, fval)
+
+    // /seed <val>                           (perm 4, handler 700)
+    let seed: u32 = CmdTree.add_literal(mut t, "seed")
+    CmdTree.set_perm(mut t, seed, 4u8)
+    let sval: u32 = CmdTree.add_arg(mut t, "val", ArgKind.Long)
+    CmdTree.set_exec(mut t, sval, 700u32)
+    CmdTree.add_child(mut t, ROOT_NODE, seed)
+    CmdTree.add_child(mut t, seed, sval)
+
+    // /scale <factor>                       (perm 0, handler 800)
+    let scale: u32 = CmdTree.add_literal(mut t, "scale")
+    let sf: u32 = CmdTree.add_arg(mut t, "factor", ArgKind.Float)
+    CmdTree.set_range(mut t, sf, -10.0f64, 10.0f64)
+    CmdTree.set_exec(mut t, sf, 800u32)
+    CmdTree.add_child(mut t, ROOT_NODE, scale)
+    CmdTree.add_child(mut t, scale, sf)
+
+    t
+}
+
+test "cmd_complex_nested_commands" {
+    let t: CmdTree = build_sample_tree()
+
+    // /mek radiation add @p 10.5
+    let r1: ParseResult = parse(t, "/mek radiation add @p 10.5", 2u8)
+    assert r1.ok
+    assert r1.handler_id == 100u32
+    assert r1.args.len() == 2u64
+    match r1.args[0u64] {
+        ParsedArg.Selector(s) => assert s.kind == SEL_NEAREST,
+        _ => assert false,
+    }
+    match r1.args[1u64] {
+        ParsedArg.Double(v) => assert approx_eq(v, 10.5f64, 1.0e-12f64),
+        _ => assert false,
+    }
+
+    // Without leading slash
+    let r1b: ParseResult = parse(t, "mek radiation add @p 10.5", 2u8)
+    assert r1b.ok
+    assert r1b.handler_id == 100u32
+
+    // /tp @a ~ ~10 ^-3
+    let r2: ParseResult = parse(t, "/tp @a ~ ~10 ^-3", 2u8)
+    assert r2.ok
+    assert r2.handler_id == 200u32
+    assert r2.args.len() == 2u64
+    match r2.args[0u64] {
+        ParsedArg.Selector(s) => assert s.kind == SEL_ALL_PLAYERS,
+        _ => assert false,
+    }
+    match r2.args[1u64] {
+        ParsedArg.Vec3(x, y, z) => {
+            assert x.relative && !x.local && approx_eq(x.val, 0.0f64, 1.0e-12f64)
+            assert y.relative && !y.local && approx_eq(y.val, 10.0f64, 1.0e-12f64)
+            assert !z.relative && z.local && approx_eq(z.val, -3.0f64, 1.0e-12f64)
+        },
+        _ => assert false,
+    }
+
+    // /rs craft "mekanism:alloy_atomic" 64
+    let r3: ParseResult = parse(t, "/rs craft \"mekanism:alloy_atomic\" 64", 0u8)
+    assert r3.ok
+    assert r3.handler_id == 300u32
+    assert r3.args.len() == 2u64
+    match r3.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "mekanism:alloy_atomic",
+        _ => assert false,
+    }
+    match r3.args[1u64] {
+        ParsedArg.Int(n) => assert n == 64i32,
+        _ => assert false,
+    }
+
+    // /say hello world (handler_id 0)
+    let r4: ParseResult = parse(t, "/say hello world", 0u8)
+    assert r4.ok
+    assert r4.handler_id == 0u32
+    assert r4.args.len() == 1u64
+    match r4.args[0u64] {
+        ParsedArg.Greedy(s) => assert s == "hello world",
+        _ => assert false,
+    }
+}
+
+test "cmd_quoted_escapes_and_errors" {
+    let t: CmdTree = build_sample_tree()
+
+    let r_esc: ParseResult = parse(t, "/rs craft \"a\\\"b\\\\c\" 1", 0u8)
+    assert r_esc.ok
+    match r_esc.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "a\"b\\c",
+        _ => assert false,
+    }
+
+    // Empty quoted string is valid.
+    let r_empty: ParseResult = parse(t, "/rs craft \"\" 2", 0u8)
+    assert r_empty.ok
+    match r_empty.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "",
+        _ => assert false,
+    }
+
+    // Unquoted single word fallback.
+    let r_word: ParseResult = parse(t, "/rs craft stone 3", 0u8)
+    assert r_word.ok
+    match r_word.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "stone",
+        _ => assert false,
+    }
+
+    // Unterminated quote starts at byte 10.
+    let r_unterm: ParseResult = parse(t, "/rs craft \"oops", 0u8)
+    assert !r_unterm.ok
+    assert r_unterm.err_pos == 10u32
+    assert r_unterm.err_msg.contains("unterminated")
+
+    // Invalid escape at byte 14 (`\q`).
+    let r_bad_esc: ParseResult = parse(t, "/rs craft \"abc\\q\" 1", 0u8)
+    assert !r_bad_esc.ok
+    assert r_bad_esc.err_pos == 14u32
+    assert r_bad_esc.err_len == 2u32
+    assert r_bad_esc.err_msg.contains("escape")
+
+    // Trailing character glued to closing quote.
+    let r_glued: ParseResult = parse(t, "/rs craft \"abc\"x 1", 0u8)
+    assert !r_glued.ok
+    assert r_glued.err_pos == 15u32
+}
+
+test "cmd_all_arg_kinds_and_ranges" {
+    let t: CmdTree = build_sample_tree()
+
+    // Bool & Word
+    let rb: ParseResult = parse(t, "/flag debug_mode true", 0u8)
+    assert rb.ok && rb.handler_id == 600u32
+    match rb.args[0u64] {
+        ParsedArg.Word(w) => assert w == "debug_mode",
+        _ => assert false,
+    }
+    match rb.args[1u64] {
+        ParsedArg.Bool(b) => assert b,
+        _ => assert false,
+    }
+    let rb_bad: ParseResult = parse(t, "/flag debug maybe", 0u8)
+    assert !rb_bad.ok && rb_bad.err_pos == 12u32
+
+    // Long extremes
+    let rl_min: ParseResult = parse(t, "/seed -9223372036854775808", 4u8)
+    assert rl_min.ok
+    match rl_min.args[0u64] {
+        ParsedArg.Long(v) => assert v == -9223372036854775807i64 - 1i64,
+        _ => assert false,
+    }
+    let rl_max: ParseResult = parse(t, "/seed 9223372036854775807", 4u8)
+    assert rl_max.ok
+    match rl_max.args[0u64] {
+        ParsedArg.Long(v) => assert v == 9223372036854775807i64,
+        _ => assert false,
+    }
+    let rl_ovf: ParseResult = parse(t, "/seed 9223372036854775808", 4u8)
+    assert !rl_ovf.ok && rl_ovf.err_pos == 6u32
+
+    // Float & Double ranges and non-finite rejection
+    let rf_lo: ParseResult = parse(t, "/scale -10.0", 0u8)
+    assert rf_lo.ok
+    let rf_hi: ParseResult = parse(t, "/scale 10", 0u8)
+    assert rf_hi.ok
+    let rf_under: ParseResult = parse(t, "/scale -10.5", 0u8)
+    assert !rf_under.ok && rf_under.err_pos == 7u32 && rf_under.err_msg.contains("minimum")
+    let rf_over: ParseResult = parse(t, "/scale 10.5", 0u8)
+    assert !rf_over.ok && rf_over.err_pos == 7u32 && rf_over.err_msg.contains("maximum")
+    let rf_nan: ParseResult = parse(t, "/scale NaN", 0u8)
+    assert !rf_nan.ok && rf_nan.err_pos == 7u32
+    let rf_inf: ParseResult = parse(t, "/scale inf", 0u8)
+    assert !rf_inf.ok && rf_inf.err_pos == 7u32
+    let rf_huge: ParseResult = parse(t, "/scale 1e40", 0u8)
+    assert !rf_huge.ok && rf_huge.err_pos == 7u32
+
+    // Int range & overflow
+    let ri_lo: ParseResult = parse(t, "/rs craft a 0", 0u8)
+    assert !ri_lo.ok && ri_lo.err_pos == 12u32 && ri_lo.err_msg.contains("minimum")
+    let ri_hi: ParseResult = parse(t, "/rs craft a 65537", 0u8)
+    assert !ri_hi.ok && ri_hi.err_pos == 12u32 && ri_hi.err_msg.contains("maximum")
+    let ri_ovf: ParseResult = parse(t, "/rs craft a 9999999999999", 0u8)
+    assert !ri_ovf.ok && ri_ovf.err_pos == 12u32
+
+    // Enum
+    let re_ok: ParseResult = parse(t, "/mode spectator", 1u8)
+    assert re_ok.ok && re_ok.handler_id == 400u32
+    match re_ok.args[0u64] {
+        ParsedArg.Enum(s) => assert s == "spectator",
+        _ => assert false,
+    }
+    let re_bad: ParseResult = parse(t, "/mode hardcore", 1u8)
+    assert !re_bad.ok && re_bad.err_pos == 6u32 && re_bad.err_msg.contains("survival")
+
+    // BlockPos & Ident
+    let rsb: ParseResult = parse(t, "/setblock -10 ~5 ^2 mekanism:block/ore_osmium", 2u8)
+    assert rsb.ok && rsb.handler_id == 500u32
+    match rsb.args[0u64] {
+        ParsedArg.BlockPos(x, y, z) => {
+            assert !x.relative && !x.local && approx_eq(x.val, -10.0f64, 1.0e-12f64)
+            assert y.relative && approx_eq(y.val, 5.0f64, 1.0e-12f64)
+            assert z.local && approx_eq(z.val, 2.0f64, 1.0e-12f64)
+        },
+        _ => assert false,
+    }
+    match rsb.args[1u64] {
+        ParsedArg.Ident(id) => assert id == "mekanism:block/ore_osmium",
+        _ => assert false,
+    }
+    // BlockPos rejects decimals
+    let rsb_dec: ParseResult = parse(t, "/setblock 1 2.5 3 minecraft:stone", 2u8)
+    assert !rsb_dec.ok && rsb_dec.err_pos == 12u32
+    // BlockPos rejects missing coords
+    let rsb_inc: ParseResult = parse(t, "/setblock 1 2", 2u8)
+    assert !rsb_inc.ok && rsb_inc.err_pos == 13u32
+    // Vec3 rejects mixed prefix on one axis
+    let rtp_mix: ParseResult = parse(t, "/tp @p ~^1 0 0", 2u8)
+    assert !rtp_mix.ok && rtp_mix.err_pos == 7u32
+
+    // Ident validation
+    assert !parse(t, "/setblock 0 0 0 stone", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 :stone", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 mc:", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 MC:stone", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 mc:Stone", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 a:b:c", 2u8).ok
+    assert !parse(t, "/setblock 0 0 0 a/b:c", 2u8).ok
+    let r_id_err: ParseResult = parse(t, "/setblock 0 0 0 stone", 2u8)
+    assert r_id_err.err_pos == 16u32
+}
+
+test "cmd_selector_parsing" {
+    let t: CmdTree = build_sample_tree()
+
+    let rs1: ParseResult = parse(t, "/tp @e[type=minecraft:zombie, limit=5, sort=nearest, distance=2.5..10] 0 64 0", 2u8)
+    assert rs1.ok
+    match rs1.args[0u64] {
+        ParsedArg.Selector(s) => {
+            assert s.kind == SEL_ENTITIES
+            assert s.type_filter == "minecraft:zombie"
+            assert s.limit == .Some(5u32)
+            assert s.sort == "nearest"
+            if s.min_dist is .Some(lo) {
+                assert approx_eq(lo, 2.5f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+            if s.max_dist is .Some(hi) {
+                assert approx_eq(hi, 10.0f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+
+    // Exact distance, lower-only, upper-only, negated type, @r and @s
+    let rs2: ParseResult = parse(t, "/tp @r[distance=7] 0 0 0", 2u8)
+    assert rs2.ok
+    match rs2.args[0u64] {
+        ParsedArg.Selector(s) => {
+            assert s.kind == SEL_RANDOM
+            if s.min_dist is .Some(lo) {
+                assert approx_eq(lo, 7.0f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+            if s.max_dist is .Some(hi) {
+                assert approx_eq(hi, 7.0f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+        },
+        _ => assert false,
+    }
+    let rs3: ParseResult = parse(t, "/tp @s[type=!player,distance=..15.5,sort=furthest] 0 0 0", 2u8)
+    assert rs3.ok
+    match rs3.args[0u64] {
+        ParsedArg.Selector(s) => {
+            assert s.kind == SEL_SELF
+            assert s.type_filter == "!player"
+            assert s.min_dist.is_none()
+            if s.max_dist is .Some(hi) {
+                assert approx_eq(hi, 15.5f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+            assert s.sort == "furthest"
+        },
+        _ => assert false,
+    }
+    let rs4: ParseResult = parse(t, "/tp @a[distance=3..] 0 0 0", 2u8)
+    assert rs4.ok
+    match rs4.args[0u64] {
+        ParsedArg.Selector(s) => {
+            if s.min_dist is .Some(lo) {
+                assert approx_eq(lo, 3.0f64, 1.0e-12f64)
+            } else {
+                assert false
+            }
+            assert s.max_dist.is_none()
+        },
+        _ => assert false,
+    }
+
+    // Invalid selectors
+    assert !parse(t, "/tp @z 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @ 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @pfoo 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[foo=1] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[limit=0] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[sort=chaos] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=10..2] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=..] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[distance=-1] 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[type=cow 0 0 0", 2u8).ok
+    assert !parse(t, "/tp @e[type=a/b:c] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[] 0 0 0", 2u8).ok
+    assert parse(t, "/tp @e[type=#minecraft:skeletons,sort=arbitrary] .5 5. 1e-2", 2u8).ok
+}
+
+test "cmd_permissions_trailing_and_error_offsets" {
+    let t: CmdTree = build_sample_tree()
+
+    // Empty inputs
+    assert !parse(t, "", 4u8).ok
+    assert !parse(t, "/", 4u8).ok
+    assert !parse(t, "   ", 4u8).ok
+    let re: ParseResult = parse(t, "/", 4u8)
+    assert re.err_pos == 1u32
+
+    // Unknown command with and without `/`
+    let ru1: ParseResult = parse(t, "/nope", 4u8)
+    assert !ru1.ok && ru1.err_pos == 1u32 && ru1.err_len == 4u32
+    let ru2: ParseResult = parse(t, "nope", 4u8)
+    assert !ru2.ok && ru2.err_pos == 0u32 && ru2.err_len == 4u32
+
+    // Permission denied at subcommand (`add` starts at byte 15)
+    let rp1: ParseResult = parse(t, "/mek radiation add @p 5", 1u8)
+    assert !rp1.ok && rp1.err_pos == 15u32 && rp1.err_msg.contains("permission")
+    // Permission denied at root (`seed` starts at byte 1)
+    let rp2: ParseResult = parse(t, "/seed 42", 3u8)
+    assert !rp2.ok && rp2.err_pos == 1u32 && rp2.err_msg.contains("permission")
+    // Allowed sibling works at perm 0
+    assert parse(t, "/mek info", 0u8).ok
+    // Unknown subcommand under permitted parent is NOT permission denied
+    let rsub: ParseResult = parse(t, "/mek radiation bogus", 0u8)
+    assert !rsub.ok && rsub.err_pos == 15u32 && !rsub.err_msg.contains("permission")
+
+    // Trailing token rejection
+    let rt: ParseResult = parse(t, "/mek info extra", 4u8)
+    assert !rt.ok && rt.err_pos == 10u32 && rt.err_len == 5u32 && rt.err_msg.contains("trailing")
+
+    // Incomplete command
+    let rinc: ParseResult = parse(t, "/mek radiation add @p", 4u8)
+    assert !rinc.ok && rinc.err_pos == 21u32
+
+    // Error caret formatting
+    let rbad: ParseResult = parse(t, "/mek radiation add @p abc", 2u8)
+    assert !rbad.ok && rbad.err_pos == 22u32 && rbad.err_len == 3u32
+    let caret: str = format_error("/mek radiation add @p abc", rbad)
+    assert caret.starts_with("/mek radiation add @p abc\n                      ^~~ ")
+    assert format_error("/mek info", parse(t, "/mek info", 0u8)) == ""
+}
+
+test "cmd_backtracking_and_dag_guards" {
+    let t: CmdTree = CmdTree.new()
+    let unit: u32 = CmdTree.add_literal(mut t, "unit")
+    let a_int: u32 = CmdTree.add_arg(mut t, "n", ArgKind.Int)
+    let px: u32 = CmdTree.add_literal(mut t, "px")
+    CmdTree.set_exec(mut t, px, 1u32)
+    let a_dbl: u32 = CmdTree.add_arg(mut t, "x", ArgKind.Double)
+    let pct: u32 = CmdTree.add_literal(mut t, "pct")
+    CmdTree.set_exec(mut t, pct, 2u32)
+    CmdTree.add_child(mut t, ROOT_NODE, unit)
+    CmdTree.add_child(mut t, unit, a_int)
+    CmdTree.add_child(mut t, a_int, px)
+    CmdTree.add_child(mut t, unit, a_dbl)
+    CmdTree.add_child(mut t, a_dbl, pct)
+
+    // `10` matches Int first, then fails on `pct`, so parser must backtrack to Double -> `pct`.
+    let r: ParseResult = parse(t, "/unit 10 pct", 0u8)
+    assert r.ok && r.handler_id == 2u32
+    assert r.args.len() == 1u64
+    match r.args[0u64] {
+        ParsedArg.Double(v) => assert approx_eq(v, 10.0f64, 1.0e-12f64),
+        _ => assert false,
+    }
+
+    // DAG guard: self-loop, cycle, duplicate, root-as-child, out-of-bounds must be ignored.
+    let before_unit_ch: u64 = t.nodes[unit.to_u64()].children.len()
+    CmdTree.add_child(mut t, unit, unit)
+    CmdTree.add_child(mut t, unit, a_int)
+    CmdTree.add_child(mut t, px, unit)
+    CmdTree.add_child(mut t, unit, ROOT_NODE)
+    CmdTree.add_child(mut t, 999u32, unit)
+    CmdTree.add_child(mut t, unit, 999u32)
+    assert t.nodes[unit.to_u64()].children.len() == before_unit_ch
+    assert t.nodes[px.to_u64()].children.len() == 0u64
+
+    // clear_exec disables execution
+    CmdTree.clear_exec(mut t, px)
+    assert !parse(t, "/unit 10 px", 0u8).ok
+}
+
+test "cmd_tab_completion_and_usage" {
+    let t: CmdTree = build_sample_tree()
+
+    // Empty at perm 0: only flag, mek, rs, say, scale (sorted)
+    let s0: Vec<Suggestion> = suggest(t, "", 0u8)
+    assert s0.len() == 5u64
+    assert s0[0u64].text == "flag" && s0[0u64].start == 0u32 && s0[0u64].end == 0u32
+    assert s0[1u64].text == "mek"
+    assert s0[2u64].text == "rs"
+    assert s0[3u64].text == "say"
+    assert s0[4u64].text == "scale"
+
+    // Leading slash at perm 0 -> [1, 1)
+    let s1: Vec<Suggestion> = suggest(t, "/", 0u8)
+    assert s1.len() == 5u64 && s1[0u64].start == 1u32 && s1[0u64].end == 1u32
+
+    // Partial root `/m` at perm 4 -> mek, mode
+    let s2: Vec<Suggestion> = suggest(t, "/m", 4u8)
+    assert s2.len() == 2u64
+    assert s2[0u64].text == "mek" && s2[0u64].start == 1u32 && s2[0u64].end == 2u32
+    assert s2[1u64].text == "mode" && s2[1u64].start == 1u32 && s2[1u64].end == 2u32
+
+    // Space after token `/mek ` at perm 4 -> info, radiation
+    let s3: Vec<Suggestion> = suggest(t, "/mek ", 4u8)
+    assert s3.len() == 2u64
+    assert s3[0u64].text == "info" && s3[0u64].start == 5u32 && s3[0u64].end == 5u32
+    assert s3[1u64].text == "radiation"
+
+    // Permission filtering inside `/mek radiation `
+    let s4_p0: Vec<Suggestion> = suggest(t, "/mek radiation ", 0u8)
+    assert s4_p0.len() == 0u64
+    let s4_p2: Vec<Suggestion> = suggest(t, "/mek radiation ", 2u8)
+    assert s4_p2.len() == 1u64 && s4_p2[0u64].text == "add"
+    let s4_p3: Vec<Suggestion> = suggest(t, "/mek radiation ", 3u8)
+    assert s4_p3.len() == 2u64 && s4_p3[0u64].text == "add" && s4_p3[1u64].text == "clear"
+
+    // Deep selector completion
+    let s5: Vec<Suggestion> = suggest(t, "/mek radiation add ", 2u8)
+    assert s5.len() == 5u64
+    assert s5[0u64].text == "@a" && s5[0u64].start == 19u32 && s5[0u64].end == 19u32
+    assert s5[1u64].text == "@e"
+    assert s5[2u64].text == "@p"
+    assert s5[3u64].text == "@r"
+    assert s5[4u64].text == "@s"
+
+    let s6: Vec<Suggestion> = suggest(t, "/mek radiation add @p", 2u8)
+    assert s6.len() == 1u64 && s6[0u64].text == "@p" && s6[0u64].start == 19u32 && s6[0u64].end == 21u32
+
+    // After forbidden node `/mek radiation add ` at perm 0 -> no suggestions!
+    assert suggest(t, "/mek radiation add ", 0u8).len() == 0u64
+
+    // Enum prefix vs substring ordering: `c` matches `creative` (prefix) before `spectator` (substring)
+    let s7: Vec<Suggestion> = suggest(t, "/mode c", 1u8)
+    assert s7.len() == 2u64
+    assert s7[0u64].text == "creative" && s7[0u64].start == 6u32 && s7[0u64].end == 7u32
+    assert s7[1u64].text == "spectator"
+
+    // Partial subcommand, multiple trailing spaces, and case-insensitive enum completion
+    let s_rad: Vec<Suggestion> = suggest(t, "/mek rad", 4u8)
+    assert s_rad.len() == 1u64 && s_rad[0u64].text == "radiation" && s_rad[0u64].start == 5u32 && s_rad[0u64].end == 8u32
+    let s_sp: Vec<Suggestion> = suggest(t, "/mek   ", 4u8)
+    assert s_sp.len() == 2u64 && s_sp[0u64].start == 7u32 && s_sp[0u64].end == 7u32
+    let s_ci: Vec<Suggestion> = suggest(t, "/mode C", 1u8)
+    assert s_ci.len() == 2u64 && s_ci[0u64].text == "creative" && s_ci[1u64].text == "spectator"
+
+    // Bool completion
+    let s8: Vec<Suggestion> = suggest(t, "/flag foo t", 0u8)
+    assert s8.len() == 1u64 && s8[0u64].text == "true" && s8[0u64].start == 10u32 && s8[0u64].end == 11u32
+    let s8b: Vec<Suggestion> = suggest(t, "/flag foo ", 0u8)
+    assert s8b.len() == 2u64 && s8b[0u64].text == "false" && s8b[1u64].text == "true"
+
+    // Usage formatting
+    let u_p0: str = format_usage(t, "mek", 0u8)
+    assert u_p0 == "/mek info - Show version"
+    let u_p2: str = format_usage(t, "/mek", 2u8)
+    assert u_p2.contains("/mek radiation add <target> <amount> - Apply radiation dose")
+    assert u_p2.contains("/mek info - Show version")
+    assert !u_p2.contains("clear")
+    let u_p3: str = format_usage(t, "mek", 3u8)
+    assert u_p3.contains("/mek radiation clear <target>")
+    assert format_usage(t, "mode", 1u8) == "/mode <survival|creative|spectator|adventure>"
+    assert format_usage(t, "mode", 0u8) == ""
+    assert format_usage(t, "missing", 4u8) == ""
+    assert format_usage(t, "", 0u8).contains("/say <message>")
+}
+
+test "cmd_zero_alloc_scanners" {
+    let lit_in: [u8] = "/mek foo"
+    let lit_want: [u8] = "mek"
+    let ident_ok: [u8] = "mekanism:block/ore_0"
+    let ident_bad: [u8] = "Bad:Id"
+    let coord_rel: [u8] = "~12.5"
+    let coord_loc: [u8] = "^-3"
+    let coord_abs: [u8] = "42"
+    let coord_blk: [u8] = "~"
+    let coord_bad: [u8] = "~^1"
+    let acc: u64 = zero_alloc_scanner_probe(
+        lit_in, lit_want, ident_ok, ident_bad,
+        coord_rel, coord_loc, coord_abs, coord_blk, coord_bad,
+    )
+    assert acc == 4u64 + 10u64 + 20u64 + 20u64 + (5u64 + 12u64) + 3u64 + (2u64 + 42u64) + 1u64 + 30u64 + 40u64
+}
+
+priv fn next_rng(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+test "cmd_fuzz_200_cases_no_panic" {
+    let t: CmdTree = build_sample_tree()
+    let alphabet: str = " /\\\t\n\"~^@[],=:.-+eE0129aprsxzmK_#!"
+    let alen: u64 = alphabet.len()
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let seeds: [str; 8] = [
+        "", "/", "/mek radiation add @p ", "/tp @e[", "/rs craft \"", "/say ", "/setblock ", "/mode ",
+    ]
+
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    let case_idx: u64 = 0u64
+    while case_idx < 200u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let prefix_pick: u64 = next_rng(mut rng) % 8u64
+        b.push_str(seeds[prefix_pick])
+        let extra_len: u64 = next_rng(mut rng) % 64u64
+        let k: u64 = 0u64
+        while k < extra_len {
+            let r: u64 = next_rng(mut rng)
+            let mode_r: u64 = r % 20u64
+            if mode_r == 0u64 {
+                b.push_str("é")
+            } else if mode_r == 1u64 {
+                b.push_str("中")
+            } else if mode_r == 2u64 {
+                b.push_str("🚀")
+            } else if mode_r == 3u64 {
+                // Random low ASCII byte (0x01..0x7F)
+                b.push_byte(((r >> 8u64) % 127u64 + 1u64).to_u8())
+            } else {
+                b.push_byte(alphabet.byte((r >> 8u64) % alen))
+            }
+            k += 1u64
+        }
+        let sample: str = finish_utf8(b)
+        let perm: u8 = (case_idx % 5u64).to_u8()
+
+        let pr: ParseResult = parse(t, sample, perm)
+        if pr.ok {
+            ok_count += 1u64
+        } else {
+            err_count += 1u64
+            assert pr.handler_id == NO_HANDLER
+            assert pr.err_pos.to_u64() <= sample.len()
+            assert pr.err_msg.len() > 0u64
+            let _fmt: str = format_error(sample, pr)
+        }
+
+        let sugs: Vec<Suggestion> = suggest(t, sample, perm)
+        let si: u64 = 0u64
+        while si < sugs.len() {
+            assert sugs[si].start <= sugs[si].end
+            assert sugs[si].end.to_u64() <= sample.len()
+            assert sugs[si].text.len() > 0u64
+            if si > 0u64 {
+                let same: bool = sugs[si].text == sugs[si - 1u64].text
+                    && sugs[si].start == sugs[si - 1u64].start
+                    && sugs[si].end == sugs[si - 1u64].end
+                assert !same
+            }
+            si += 1u64
+        }
+        case_idx += 1u64
+    }
+
+    // Also fuzz raw scanners with arbitrary bytes including invalid UTF-8 sequences.
+    let raw_case: u64 = 0u64
+    while raw_case < 50u64 {
+        let len_r: u64 = next_rng(mut rng) % 24u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len_r)
+        let j: u64 = 0u64
+        while j < len_r {
+            buf.push((next_rng(mut rng) & 0xFFu64).to_u8())
+            j += 1u64
+        }
+        let slice: [u8] = buf.view_of()
+        let lit: [u8] = "mek"
+        let _a: Option<u64> = scan_literal(slice, 0u64, lit)
+        let _b: Option<u64> = scan_ident(slice, 0u64)
+        let _c: Option<ScannedCoord> = scan_coord(slice, 0u64)
+        let _d: Option<ScannedCoord> = scan_block_coord(slice, 0u64)
+        raw_case += 1u64
+    }
+    assert case_idx == 200u64
+    assert ok_count + err_count == 200u64
+    assert err_count > 0u64
+    assert raw_case == 50u64
+}

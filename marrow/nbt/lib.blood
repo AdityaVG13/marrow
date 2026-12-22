@@ -1,0 +1,638 @@
+namespace nbt
+
+// Pure-Blood, zero-dependency, flat arena-backed Minecraft NBT representation.
+//
+// All nodes, strings, byte arrays, int arrays, long arrays, and child links live
+// in contiguous flat vectors/buffers inside `NbtDoc` so parsing, encoding, SNBT
+// formatting, and dropping deeply nested documents stay strictly iterative and
+// stack-safe.
+
+/// Tag ID 0: compound terminator or element type of an empty list.
+pub const TAG_END: u8 = 0u8
+
+/// Tag ID 1: signed 8-bit integer (`i8`).
+pub const TAG_BYTE: u8 = 1u8
+
+/// Tag ID 2: signed 16-bit big-endian integer (`i16`).
+pub const TAG_SHORT: u8 = 2u8
+
+/// Tag ID 3: signed 32-bit big-endian integer (`i32`).
+pub const TAG_INT: u8 = 3u8
+
+/// Tag ID 4: signed 64-bit big-endian integer (`i64`).
+pub const TAG_LONG: u8 = 4u8
+
+/// Tag ID 5: IEEE-754 32-bit big-endian floating-point value (`f32`).
+pub const TAG_FLOAT: u8 = 5u8
+
+/// Tag ID 6: IEEE-754 64-bit big-endian floating-point value (`f64`).
+pub const TAG_DOUBLE: u8 = 6u8
+
+/// Tag ID 7: length-prefixed array of raw bytes.
+pub const TAG_BYTE_ARRAY: u8 = 7u8
+
+/// Tag ID 8: length-prefixed UTF-8 string.
+pub const TAG_STRING: u8 = 8u8
+
+/// Tag ID 9: homogeneous length-prefixed list of unnamed tags.
+pub const TAG_LIST: u8 = 9u8
+
+/// Tag ID 10: unordered/insertion-ordered collection of named tags terminated by `TAG_END`.
+pub const TAG_COMPOUND: u8 = 10u8
+
+/// Tag ID 11: length-prefixed array of signed 32-bit big-endian integers.
+pub const TAG_INT_ARRAY: u8 = 11u8
+
+/// Tag ID 12: length-prefixed array of signed 64-bit big-endian integers.
+pub const TAG_LONG_ARRAY: u8 = 12u8
+
+/// Sentinel index denoting the absence of a node or child link.
+pub const NO_NODE: u32 = 0xFFFF_FFFFu32
+
+/// Errors returned by binary NBT decoding, compression handling, SNBT parsing, and `.mca` reading.
+@derive(Copy, Eq)
+pub enum NbtError {
+    /// Input ended before the expected header, tag, length, or payload completed.
+    Truncated
+    /// Encountered a tag ID outside `0..=12` or an invalid `TAG_END` inside a non-empty list.
+    UnknownTag
+    /// Container nesting exceeded the caller-supplied maximum depth.
+    MaxDepth
+    /// Total node count exceeded the caller-supplied maximum node limit.
+    MaxNodes
+    /// Invalid gzip/zlib header, unsupported method, DEFLATE failure, or `max_raw_bytes` overflow.
+    BadCompression
+    /// Gzip CRC-32/ISIZE/FHCRC or zlib Adler-32 checksum did not match.
+    BadChecksum
+    /// A tag name or `TAG_STRING` payload contained invalid UTF-8.
+    BadUtf8
+    /// Malformed SNBT syntax, escape sequence, or out-of-range numeric literal.
+    BadSnbt
+    /// Corrupt Anvil `.mca` header, out-of-bounds sector span, or unknown chunk compression type.
+    BadRegion
+    /// Root tag was not `TAG_COMPOUND` (`0x0A`) or input had an invalid root prefix.
+    InvalidRoot
+}
+
+/// One node stored in the flat `NbtDoc.nodes` arena.
+@derive(Copy, Eq)
+pub struct NbtNode {
+    /// Tag discriminant (`TAG_END`..=`TAG_LONG_ARRAY`).
+    pub tag: u8
+    /// Element tag discriminant for `TAG_LIST` (`TAG_END` for empty lists or non-lists).
+    pub elem_tag: u8
+    /// Element count for lists, compounds, and typed arrays, or byte length for strings.
+    pub count: u32
+    /// Sign-extended integer bits, IEEE-754 float/double bits, or starting offset in the payload arena.
+    pub data: u64
+    /// Head index in `NbtDoc.children` for lists and compounds, or `NO_NODE` when empty.
+    pub first_child: u32
+    /// Tail index in `NbtDoc.children` for `O(1)` append, or `NO_NODE` when empty.
+    pub last_child: u32
+}
+
+/// One linked child entry inside `NbtDoc.children`.
+@derive(Copy, Eq)
+pub struct NbtChild {
+    /// Starting byte offset of the UTF-8 entry name inside `NbtDoc.strings` (`0` for list items).
+    pub name_off: u64
+    /// Byte length of the UTF-8 entry name inside `NbtDoc.strings` (`0` for list items).
+    pub name_len: u32
+    /// Index of the child `NbtNode` inside `NbtDoc.nodes`.
+    pub node: u32
+    /// Index of the next sibling `NbtChild` inside `NbtDoc.children`, or `NO_NODE` at the tail.
+    pub next: u32
+}
+
+/// Flat arena-backed NBT document with zero recursive heap allocations.
+pub struct NbtDoc {
+    /// Contiguous node table addressed by `u32` node handles.
+    pub nodes: Vec<NbtNode>
+    /// Contiguous UTF-8 byte pool storing compound entry keys and `TAG_STRING` payloads.
+    pub strings: std.bytes.Bytes
+    /// Contiguous byte pool storing `TAG_BYTE_ARRAY` payloads.
+    pub bytes: std.bytes.Bytes
+    /// Contiguous `i32` pool storing `TAG_INT_ARRAY` payloads.
+    pub ints: Vec<i32>
+    /// Contiguous `i64` pool storing `TAG_LONG_ARRAY` payloads.
+    pub longs: Vec<i64>
+    /// Contiguous linked-list entries connecting lists and compounds to their children.
+    pub children: Vec<NbtChild>
+    /// Optional root compound name (empty for rootless `1.20.2+` network NBT and anonymous roots).
+    pub root_name: str
+    /// Node handle of the document root (defaults to an empty `TAG_COMPOUND` at index `0`).
+    pub root: u32
+}
+
+priv fn sext8(v: u8) -> i64 {
+    if v >= 0x80u8 {
+        (v.to_u64() | 0xFFFF_FFFF_FFFF_FF00u64).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn sext16(v: u16) -> i64 {
+    if v >= 0x8000u16 {
+        (v.to_u64() | 0xFFFF_FFFF_FFFF_0000u64).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn sext32(v: u32) -> i64 {
+    if v >= 0x8000_0000u32 {
+        (v.to_u64() | 0xFFFF_FFFF_0000_0000u64).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn make_empty_node(tag: u8, elem_tag: u8, count: u32, data: u64) -> NbtNode {
+    NbtNode {
+        tag: tag,
+        elem_tag: elem_tag,
+        count: count,
+        data: data,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+    }
+}
+
+priv fn intern_string_bytes(mut doc: NbtDoc, raw: [u8]) -> (u64, u32) {
+    let off: u64 = doc.strings.len()
+    let len: u64 = raw.len()
+    if len > 0u64 {
+        doc.strings.push_bytes(raw)
+    }
+    (off, len.to_u32())
+}
+
+priv fn append_node_raw(mut doc: NbtDoc, node: NbtNode) -> u32 {
+    let id: u32 = doc.nodes.len().to_u32()
+    doc.nodes.push(node)
+    id
+}
+
+priv fn link_child_unchecked(
+    mut doc: NbtDoc,
+    parent: u32,
+    name_off: u64,
+    name_len: u32,
+    child: u32,
+) {
+    let link_id: u32 = doc.children.len().to_u32()
+    doc.children.push(NbtChild {
+        name_off: name_off,
+        name_len: name_len,
+        node: child,
+        next: NO_NODE,
+    })
+    let pi: u64 = parent.to_u64()
+    let prev_tail: u32 = doc.nodes[pi].last_child
+    if prev_tail == NO_NODE {
+        doc.nodes[pi].first_child = link_id
+    } else {
+        doc.children[prev_tail.to_u64()].next = link_id
+    }
+    doc.nodes[pi].last_child = link_id
+    doc.nodes[pi].count += 1u32
+}
+
+priv fn decode_arena_str(doc: NbtDoc, off: u64, len: u64) -> Option<str> {
+    let pool: [u8] = doc.strings.view_of()
+    if off > pool.len() || len > pool.len() - off {
+        return .None
+    }
+    let slice: [u8] = pool[off..off + len]
+    try {
+        .Some(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn new_empty_doc() -> NbtDoc {
+    NbtDoc {
+        nodes: Vec.new<NbtNode>(),
+        strings: std.bytes.Bytes.new(),
+        bytes: std.bytes.Bytes.new(),
+        ints: Vec.new<i32>(),
+        longs: Vec.new<i64>(),
+        children: Vec.new<NbtChild>(),
+        root_name: "",
+        root: NO_NODE,
+    }
+}
+
+/// Creates a new `NbtDoc` containing an empty root `TAG_COMPOUND` at handle `0` with an empty `root_name`.
+pub fn NbtDoc.new() -> NbtDoc {
+    let doc: NbtDoc = new_empty_doc()
+    doc.root = append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
+    doc
+}
+
+/// Allocates a new empty `TAG_COMPOUND` node in `doc` and returns its handle.
+pub fn NbtDoc.new_compound(mut doc: NbtDoc) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
+}
+
+/// Allocates a new empty `TAG_LIST` node with element tag `elem_tag` and returns its handle.
+pub fn NbtDoc.new_list(mut doc: NbtDoc, elem_tag: u8) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_LIST, elem_tag, 0u32, 0u64))
+}
+
+/// Allocates a standalone `TAG_BYTE` node in `doc` and returns its handle.
+pub fn NbtDoc.new_byte(mut doc: NbtDoc, val: i8) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_BYTE, TAG_END, 0u32, sext8(val.to_u8()).to_u64()))
+}
+
+/// Allocates a standalone `TAG_SHORT` node in `doc` and returns its handle.
+pub fn NbtDoc.new_short(mut doc: NbtDoc, val: i16) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_SHORT, TAG_END, 0u32, sext16(val.to_u16()).to_u64()))
+}
+
+/// Allocates a standalone `TAG_INT` node in `doc` and returns its handle.
+pub fn NbtDoc.new_int(mut doc: NbtDoc, val: i32) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_INT, TAG_END, 0u32, sext32(val.to_u32()).to_u64()))
+}
+
+/// Allocates a standalone `TAG_LONG` node in `doc` and returns its handle.
+pub fn NbtDoc.new_long(mut doc: NbtDoc, val: i64) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_LONG, TAG_END, 0u32, val.to_u64()))
+}
+
+/// Allocates a standalone `TAG_FLOAT` node preserving its exact IEEE-754 bit pattern.
+pub fn NbtDoc.new_float(mut doc: NbtDoc, val: f32) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_FLOAT, TAG_END, 0u32, val.to_bits().to_u64()))
+}
+
+/// Allocates a standalone `TAG_DOUBLE` node preserving its exact IEEE-754 bit pattern.
+pub fn NbtDoc.new_double(mut doc: NbtDoc, val: f64) -> u32 {
+    append_node_raw(mut doc, make_empty_node(TAG_DOUBLE, TAG_END, 0u32, val.to_bits()))
+}
+
+/// Allocates a standalone `TAG_STRING` node copying `val` into `doc.strings`.
+pub fn NbtDoc.new_string(mut doc: NbtDoc, val: str) -> u32 {
+    let raw: [u8] = val
+    let span: (u64, u32) = intern_string_bytes(mut doc, raw)
+    append_node_raw(mut doc, make_empty_node(TAG_STRING, TAG_END, span.1, span.0))
+}
+
+/// Allocates a standalone `TAG_BYTE_ARRAY` node copying `val` into `doc.bytes`.
+pub fn NbtDoc.new_byte_array(mut doc: NbtDoc, val: [u8]) -> u32 {
+    let off: u64 = doc.bytes.len()
+    let len: u64 = val.len()
+    if len > 0u64 {
+        doc.bytes.push_bytes(val)
+    }
+    append_node_raw(mut doc, make_empty_node(TAG_BYTE_ARRAY, TAG_END, len.to_u32(), off))
+}
+
+/// Allocates a standalone `TAG_INT_ARRAY` node copying `val` into `doc.ints`.
+pub fn NbtDoc.new_int_array(mut doc: NbtDoc, val: [i32]) -> u32 {
+    let off: u64 = doc.ints.len()
+    let i: u64 = 0u64
+    while i < val.len() {
+        doc.ints.push(val[i])
+        i += 1u64
+    }
+    append_node_raw(mut doc, make_empty_node(TAG_INT_ARRAY, TAG_END, val.len().to_u32(), off))
+}
+
+/// Allocates a standalone `TAG_LONG_ARRAY` node copying `val` into `doc.longs`.
+pub fn NbtDoc.new_long_array(mut doc: NbtDoc, val: [i64]) -> u32 {
+    let off: u64 = doc.longs.len()
+    let i: u64 = 0u64
+    while i < val.len() {
+        doc.longs.push(val[i])
+        i += 1u64
+    }
+    append_node_raw(mut doc, make_empty_node(TAG_LONG_ARRAY, TAG_END, val.len().to_u32(), off))
+}
+
+/// Inserts or replaces named entry `name` on `compound` with existing node `child`.
+///
+/// Returns `false` if `compound` is not a valid `TAG_COMPOUND` handle or `child` is out of range.
+pub fn NbtDoc.put_child(mut doc: NbtDoc, compound: u32, name: str, child: u32) -> bool {
+    let pi: u64 = compound.to_u64()
+    if pi >= doc.nodes.len() || child.to_u64() >= doc.nodes.len() {
+        return false
+    }
+    if doc.nodes[pi].tag != TAG_COMPOUND {
+        return false
+    }
+    let name_raw: [u8] = name
+    let cur: u32 = doc.nodes[pi].first_child
+    while cur != NO_NODE {
+        let ci: u64 = cur.to_u64()
+        let off: u64 = doc.children[ci].name_off
+        let len: u64 = doc.children[ci].name_len.to_u64()
+        if len == name_raw.len() && off <= doc.strings.len() && len <= doc.strings.len() - off {
+            let existing: [u8] = doc.strings.view_of()[off..off + len]
+            if std.bytes.eq(existing, name_raw) {
+                doc.children[ci].node = child
+                return true
+            }
+        }
+        cur = doc.children[ci].next
+    }
+    let span: (u64, u32) = intern_string_bytes(mut doc, name_raw)
+    link_child_unchecked(mut doc, compound, span.0, span.1, child)
+    true
+}
+
+/// Inserts a `TAG_BYTE` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_byte(mut doc: NbtDoc, compound: u32, name: str, val: i8) -> u32 {
+    let id: u32 = NbtDoc.new_byte(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_SHORT` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_short(mut doc: NbtDoc, compound: u32, name: str, val: i16) -> u32 {
+    let id: u32 = NbtDoc.new_short(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_INT` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_int(mut doc: NbtDoc, compound: u32, name: str, val: i32) -> u32 {
+    let id: u32 = NbtDoc.new_int(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_LONG` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_long(mut doc: NbtDoc, compound: u32, name: str, val: i64) -> u32 {
+    let id: u32 = NbtDoc.new_long(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_FLOAT` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_float(mut doc: NbtDoc, compound: u32, name: str, val: f32) -> u32 {
+    let id: u32 = NbtDoc.new_float(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_DOUBLE` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_double(mut doc: NbtDoc, compound: u32, name: str, val: f64) -> u32 {
+    let id: u32 = NbtDoc.new_double(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_STRING` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_string(mut doc: NbtDoc, compound: u32, name: str, val: str) -> u32 {
+    let id: u32 = NbtDoc.new_string(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_BYTE_ARRAY` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_byte_array(mut doc: NbtDoc, compound: u32, name: str, val: [u8]) -> u32 {
+    let id: u32 = NbtDoc.new_byte_array(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_INT_ARRAY` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_int_array(mut doc: NbtDoc, compound: u32, name: str, val: [i32]) -> u32 {
+    let id: u32 = NbtDoc.new_int_array(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Inserts a `TAG_LONG_ARRAY` entry into `compound` and returns its node handle, or `NO_NODE` on failure.
+pub fn NbtDoc.put_long_array(mut doc: NbtDoc, compound: u32, name: str, val: [i64]) -> u32 {
+    let id: u32 = NbtDoc.new_long_array(mut doc, val)
+    if NbtDoc.put_child(mut doc, compound, name, id) { id } else { NO_NODE }
+}
+
+/// Appends `child` to `TAG_LIST` handle `list`.
+///
+/// If `list` is empty and has `elem_tag == TAG_END`, it adopts `child`'s tag.
+/// Returns `false` if either handle is invalid, `list` is not a `TAG_LIST`, or `child`'s
+/// tag does not match the list's element tag.
+pub fn NbtDoc.list_push(mut doc: NbtDoc, list: u32, child: u32) -> bool {
+    let pi: u64 = list.to_u64()
+    let ci: u64 = child.to_u64()
+    if pi >= doc.nodes.len() || ci >= doc.nodes.len() {
+        return false
+    }
+    if doc.nodes[pi].tag != TAG_LIST {
+        return false
+    }
+    let ctag: u8 = doc.nodes[ci].tag
+    if ctag == TAG_END {
+        return false
+    }
+    let etag: u8 = doc.nodes[pi].elem_tag
+    if doc.nodes[pi].count == 0u32 && etag == TAG_END {
+        doc.nodes[pi].elem_tag = ctag
+    } else if etag != ctag {
+        return false
+    }
+    link_child_unchecked(mut doc, list, 0u64, 0u32, child)
+    true
+}
+
+/// Returns the `TAG_*` discriminant for `node`, or `TAG_END` when `node` is out of bounds.
+pub fn NbtDoc.tag_of(doc: NbtDoc, node: u32) -> u8 {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() {
+        return TAG_END
+    }
+    doc.nodes[i].tag
+}
+
+/// Looks up the first entry named `name` inside `TAG_COMPOUND` handle `compound`.
+pub fn NbtDoc.get_field(doc: NbtDoc, compound: u32, name: str) -> Option<u32> {
+    let pi: u64 = compound.to_u64()
+    if pi >= doc.nodes.len() || doc.nodes[pi].tag != TAG_COMPOUND {
+        return .None
+    }
+    let name_raw: [u8] = name
+    let pool: [u8] = doc.strings.view_of()
+    let cur: u32 = doc.nodes[pi].first_child
+    while cur != NO_NODE {
+        let ch: NbtChild = doc.children[cur.to_u64()]
+        let len: u64 = ch.name_len.to_u64()
+        if len == name_raw.len() && ch.name_off <= pool.len() && len <= pool.len() - ch.name_off {
+            if std.bytes.eq(pool[ch.name_off..ch.name_off + len], name_raw) {
+                return .Some(ch.node)
+            }
+        }
+        cur = ch.next
+    }
+    .None
+}
+
+/// Returns the sign-extended `i64` value of a `TAG_BYTE`, `TAG_SHORT`, `TAG_INT`, or `TAG_LONG` node.
+pub fn NbtDoc.as_i64(doc: NbtDoc, node: u32) -> Option<i64> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    if nd.tag == TAG_BYTE || nd.tag == TAG_SHORT || nd.tag == TAG_INT || nd.tag == TAG_LONG {
+        return .Some(nd.data.to_i64())
+    }
+    .None
+}
+
+/// Returns the `f32` value of a `TAG_FLOAT` node preserving its IEEE-754 bit pattern.
+pub fn NbtDoc.as_f32(doc: NbtDoc, node: u32) -> Option<f32> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_FLOAT {
+        return .None
+    }
+    .Some(std.f32.from_bits(doc.nodes[i].data.to_u32()))
+}
+
+/// Returns the `f64` value of a `TAG_FLOAT` (widened) or `TAG_DOUBLE` node.
+pub fn NbtDoc.as_f64(doc: NbtDoc, node: u32) -> Option<f64> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    if nd.tag == TAG_FLOAT {
+        return .Some(std.f32.from_bits(nd.data.to_u32()).to_f64())
+    }
+    if nd.tag == TAG_DOUBLE {
+        return .Some(std.f64.from_bits(nd.data))
+    }
+    .None
+}
+
+/// Returns the owned UTF-8 string value of a `TAG_STRING` node.
+pub fn NbtDoc.as_str(doc: NbtDoc, node: u32) -> Option<str> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_STRING {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    decode_arena_str(doc, nd.data, nd.count.to_u64())
+}
+
+/// Returns a zero-copy UTF-8 byte slice for a `TAG_STRING` node.
+pub fn NbtDoc.as_str_bytes(doc: NbtDoc, node: u32) -> Option<[u8]> from { doc } {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_STRING {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    let pool: [u8] = doc.strings.view_of()
+    let len: u64 = nd.count.to_u64()
+    if nd.data > pool.len() || len > pool.len() - nd.data {
+        return .None
+    }
+    .Some(pool[nd.data..nd.data + len])
+}
+
+/// Returns a zero-copy byte slice for a `TAG_BYTE_ARRAY` node.
+pub fn NbtDoc.as_bytes(doc: NbtDoc, node: u32) -> Option<[u8]> from { doc } {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_BYTE_ARRAY {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    let pool: [u8] = doc.bytes.view_of()
+    let len: u64 = nd.count.to_u64()
+    if nd.data > pool.len() || len > pool.len() - nd.data {
+        return .None
+    }
+    .Some(pool[nd.data..nd.data + len])
+}
+
+/// Returns a zero-copy `i32` slice for a `TAG_INT_ARRAY` node.
+pub fn NbtDoc.as_ints(doc: NbtDoc, node: u32) -> Option<[i32]> from { doc } {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_INT_ARRAY {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    let pool: [i32] = doc.ints.view_of()
+    let len: u64 = nd.count.to_u64()
+    if nd.data > pool.len() || len > pool.len() - nd.data {
+        return .None
+    }
+    .Some(pool[nd.data..nd.data + len])
+}
+
+/// Returns a zero-copy `i64` slice for a `TAG_LONG_ARRAY` node.
+pub fn NbtDoc.as_longs(doc: NbtDoc, node: u32) -> Option<[i64]> from { doc } {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_LONG_ARRAY {
+        return .None
+    }
+    let nd: NbtNode = doc.nodes[i]
+    let pool: [i64] = doc.longs.view_of()
+    let len: u64 = nd.count.to_u64()
+    if nd.data > pool.len() || len > pool.len() - nd.data {
+        return .None
+    }
+    .Some(pool[nd.data..nd.data + len])
+}
+
+/// Returns the number of elements in a `TAG_LIST` node, or `0` otherwise.
+pub fn NbtDoc.list_len(doc: NbtDoc, node: u32) -> u32 {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_LIST {
+        return 0u32
+    }
+    doc.nodes[i].count
+}
+
+/// Returns the element tag ID of a `TAG_LIST` node, or `TAG_END` for empty lists or non-lists.
+pub fn NbtDoc.list_elem_tag(doc: NbtDoc, node: u32) -> u8 {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_LIST {
+        return TAG_END
+    }
+    doc.nodes[i].elem_tag
+}
+
+/// Returns the node handle at zero-based index `idx` inside a `TAG_LIST` node.
+pub fn NbtDoc.list_at(doc: NbtDoc, node: u32, idx: u32) -> Option<u32> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_LIST || idx >= doc.nodes[i].count {
+        return .None
+    }
+    let cur: u32 = doc.nodes[i].first_child
+    let step: u32 = 0u32
+    while cur != NO_NODE {
+        let ch: NbtChild = doc.children[cur.to_u64()]
+        if step == idx {
+            return .Some(ch.node)
+        }
+        step += 1u32
+        cur = ch.next
+    }
+    .None
+}
+
+/// Returns the number of entries in a `TAG_COMPOUND` node, or `0` otherwise.
+pub fn NbtDoc.compound_len(doc: NbtDoc, node: u32) -> u32 {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_COMPOUND {
+        return 0u32
+    }
+    doc.nodes[i].count
+}
+
+/// Returns `(name, child_node)` at zero-based index `idx` inside a `TAG_COMPOUND` node.
+pub fn NbtDoc.compound_entry_at(doc: NbtDoc, node: u32, idx: u32) -> Option<(str, u32)> {
+    let i: u64 = node.to_u64()
+    if i >= doc.nodes.len() || doc.nodes[i].tag != TAG_COMPOUND || idx >= doc.nodes[i].count {
+        return .None
+    }
+    let cur: u32 = doc.nodes[i].first_child
+    let step: u32 = 0u32
+    while cur != NO_NODE {
+        let ch: NbtChild = doc.children[cur.to_u64()]
+        if step == idx {
+            let .Some(name) = decode_arena_str(doc, ch.name_off, ch.name_len.to_u64()) else {
+                return .None
+            }
+            return .Some((move name, ch.node))
+        }
+        step += 1u32
+        cur = ch.next
+    }
+    .None
+}

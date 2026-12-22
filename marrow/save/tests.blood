@@ -1,0 +1,732 @@
+namespace save
+
+priv fn make_pattern(n: u64, seed: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let v: u64 = (i * 131u64 + seed.to_u64() * 17u64) ^ (i >> 3u64)
+        b.push_byte((v & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_repetitive(n: u64) -> Vec<u8> {
+    let phrase: [u8] = "marrow:save:chunk_machine_state:iron_ingot=64;"
+    let plen: u64 = phrase.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(phrase[i % plen])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn clone_vec(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_region_probe(raw: [u8], present_key: u64, missing_key: u64) -> u64 {
+    let acc: u64 = region_count(raw).to_u64()
+    if region_get(raw, present_key) is .Some(slice) {
+        acc += slice.len()
+        if slice.len() > 0u64 {
+            acc += slice[0u64].to_u64()
+        }
+    }
+    if region_get(raw, missing_key).is_none() {
+        acc += 10000u64
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_region_verify_probe(raw: [u8]) -> bool {
+    let res: Result<(), SaveError> = try region_verify_all(raw)
+    res.is_ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_blob_inspect_probe(raw: [u8]) -> u64 {
+    let res: Result<BlobFrame, SaveError> = try inspect_blob(raw)
+    match res {
+        .Ok { value } => value.frame_len(),
+        .Err { error } => {
+            let _ = error
+            0u64
+        },
+    }
+}
+
+priv fn must_decode(raw: [u8], max_raw_len: u32) -> DecodedBlob {
+    let res: Result<DecodedBlob, SaveError> = try decode_blob(raw, max_raw_len)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            DecodedBlob {
+                schema_version: 0u32,
+                flags: 0u32,
+                schema_hash: 0u64,
+                raw_len: 0u32,
+                stored_len: 0u32,
+                compressed: false,
+                blake3: [0u8; 32],
+                payload: Vec.new<u8>(),
+            }
+        },
+    }
+}
+
+priv fn must_finish_region(move b: RegionBuilder) -> Vec<u8> {
+    let res: Result<Vec<u8>, SaveError> = try b.finish()
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn must_plan(m: SchemaMigrator, v_from: u32, v_to: u32) -> SchemaPlan {
+    let res: Result<SchemaPlan, SaveError> = try m.plan(v_from, v_to)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            SchemaPlan { from_version: 0u32, to_version: 0u32, steps: Vec.new<MigrationStep>() }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlobFrame tests
+// ---------------------------------------------------------------------------
+
+test "blob round-trip empty, small, incompressible, and large repetitive payloads" {
+    let hash: u64 = 0xCAFE_BABE_1234_5678u64
+    let ver: u32 = 7u32
+
+    // Empty payload (both compress=false and compress=true store raw).
+    let empty_raw: Vec<u8> = encode_blob(hash, ver, [], false)
+    assert empty_raw.len() == BLOB_HEADER_BYTES
+    let dec_e0: DecodedBlob = must_decode(empty_raw.view_of(), 0u32)
+    assert dec_e0.payload.len() == 0u64
+    assert !dec_e0.compressed
+    assert dec_e0.schema_hash == hash
+    assert dec_e0.schema_version == ver
+
+    let empty_cmp: Vec<u8> = encode_blob(hash, ver, [], true)
+    let dec_e1: DecodedBlob = must_decode(empty_cmp.view_of(), 64u32)
+    assert dec_e1.payload.len() == 0u64
+    assert !dec_e1.compressed
+
+    // Small payload (raw vs compress).
+    let small: [u8] = "hello marrow save!"
+    let s_raw: Vec<u8> = encode_blob(hash, ver, small, false)
+    let dec_s0: DecodedBlob = must_decode(s_raw.view_of(), 1024u32)
+    assert std.bytes.eq(dec_s0.payload.view_of(), small)
+    assert !dec_s0.compressed
+    assert dec_s0.stored_len.to_u64() == small.len()
+
+    let s_cmp: Vec<u8> = encode_blob(hash, ver, small, true)
+    assert s_cmp.len() <= s_raw.len()
+    let dec_s1: DecodedBlob = must_decode(s_cmp.view_of(), 1024u32)
+    assert std.bytes.eq(dec_s1.payload.view_of(), small)
+
+    // Incompressible pseudo-random bytes fall back to raw storage.
+    let rnd: Vec<u8> = std.rand.stream_bytes(0x9E37_79B9u64, 512u64)
+    let r_cmp: Vec<u8> = encode_blob(hash, ver, rnd.view_of(), true)
+    let dec_r: DecodedBlob = must_decode(r_cmp.view_of(), 1024u32)
+    assert !dec_r.compressed
+    assert std.bytes.eq(dec_r.payload.view_of(), rnd.view_of())
+
+    // Large repetitive compressible payload.
+    let rep: Vec<u8> = make_repetitive(16384u64)
+    let rep_raw: Vec<u8> = encode_blob(hash, ver, rep.view_of(), false)
+    let rep_cmp: Vec<u8> = encode_blob(hash, ver, rep.view_of(), true)
+    assert rep_raw.len() == BLOB_HEADER_BYTES + 16384u64
+    assert rep_cmp.len() < BLOB_HEADER_BYTES + 512u64
+    assert zero_alloc_blob_inspect_probe(rep_cmp.view_of()) == rep_cmp.len()
+
+    let dec_rep0: DecodedBlob = must_decode(rep_raw.view_of(), 16384u32)
+    assert !dec_rep0.compressed
+    assert std.bytes.eq(dec_rep0.payload.view_of(), rep.view_of())
+
+    let dec_rep1: DecodedBlob = must_decode(rep_cmp.view_of(), 16384u32)
+    assert dec_rep1.compressed
+    assert dec_rep1.raw_len == 16384u32
+    assert std.bytes.eq(dec_rep1.payload.view_of(), rep.view_of())
+
+    // Trailing garbage after a valid frame is rejected.
+    let extra: Vec<u8> = clone_vec(rep_cmp.view_of())
+    extra.push(0u8)
+    let trailing_res: Result<DecodedBlob, SaveError> = try decode_blob(extra.view_of(), 16384u32)
+    assert trailing_res is .Err(.BadHeader)
+}
+
+test "blob rejects every prefix truncation" {
+    let payload: Vec<u8> = make_repetitive(512u64)
+    let frame_raw: Vec<u8> = encode_blob(1u64, 1u32, payload.view_of(), false)
+    let frame_cmp: Vec<u8> = encode_blob(1u64, 1u32, payload.view_of(), true)
+    assert frame_raw.len() == BLOB_HEADER_BYTES + 512u64
+    assert frame_cmp.len() > BLOB_HEADER_BYTES
+
+    let i: u64 = 0u64
+    while i < frame_raw.len() {
+        let res: Result<DecodedBlob, SaveError> = try decode_blob(frame_raw.view_of()[0u64..i], 4096u32)
+        assert res is .Err(.Truncated)
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < frame_cmp.len() {
+        let res: Result<DecodedBlob, SaveError> = try decode_blob(frame_cmp.view_of()[0u64..i], 4096u32)
+        assert res is .Err(.Truncated)
+        i += 1u64
+    }
+}
+
+test "blob rejects 200 randomized single-bit-flip mutations with BadChecksum or BadMagic" {
+    let payload: Vec<u8> = make_repetitive(2048u64)
+    let frame_cmp: Vec<u8> = encode_blob(0x1122_3344_5566_7788u64, 3u32, payload.view_of(), true)
+    let frame_raw: Vec<u8> = encode_blob(0x8877_6655_4433_2211u64, 4u32, payload.view_of(), false)
+    let rng: std.rand.Rng = std.rand.seeded(0x5A7E_F11Du64)
+
+    // Deterministically flip the MSB of `stored_len` to verify upward flips yield BadChecksum, not Truncated.
+    let upward: Vec<u8> = clone_vec(frame_cmp.view_of())
+    upward[31u64] = upward[31u64] ^ 0x80u8
+    let up_res: Result<DecodedBlob, SaveError> = try decode_blob(upward.view_of(), 8192u32)
+    assert up_res is .Err(.BadChecksum)
+
+    let trial: u64 = 0u64
+    while trial < 200u64 {
+        let base: [u8] = if (trial & 1u64) == 0u64 { frame_cmp.view_of() } else { frame_raw.view_of() }
+        let total_bits: u64 = base.len() * 8u64
+        let bit_idx: u64 = rng.below(total_bits)
+        let byte_idx: u64 = bit_idx >> 3u64
+        let mask: u8 = (1u64 << (bit_idx & 7u64)).to_u8()
+        let mutated: Vec<u8> = clone_vec(base)
+        mutated[byte_idx] = mutated[byte_idx] ^ mask
+        let res: Result<DecodedBlob, SaveError> = try decode_blob(mutated.view_of(), 8192u32)
+        if byte_idx < 8u64 {
+            assert res is .Err(.BadMagic)
+        } else {
+            assert res is .Err(.BadChecksum)
+        }
+        trial += 1u64
+    }
+}
+
+test "blob max_raw_len bomb guard and crafted deflate stream length check" {
+    let big: Vec<u8> = make_repetitive(32768u64)
+    let frame: Vec<u8> = encode_blob(99u64, 1u32, big.view_of(), true)
+    assert frame.len() < 1024u64
+    let res_too_large: Result<DecodedBlob, SaveError> = try decode_blob(frame.view_of(), 32767u32)
+    assert res_too_large is .Err(.TooLarge)
+
+    // Valid-CRC, valid-BLAKE3 frame whose DEFLATE stream inflates to 4096 bytes while claiming raw_len = 128.
+    let bomb_raw: Vec<u8> = make_repetitive(4096u64)
+    let bomb_deflated: Vec<u8> = std.compress.deflate.deflate(bomb_raw.view_of())
+    let crafted: Vec<u8> = write_blob_frame(
+        99u64,
+        1u32,
+        BLOB_FLAG_DEFLATE,
+        128u32,
+        bomb_deflated.view_of(),
+    )
+    let res_bomb: Result<DecodedBlob, SaveError> = try decode_blob(crafted.view_of(), 65536u32)
+    assert res_bomb is .Err(.TooLarge)
+
+    // Frame claiming raw_len = 8192 when the stream actually inflates to 4096.
+    let short_stream: Vec<u8> = write_blob_frame(
+        99u64,
+        1u32,
+        BLOB_FLAG_DEFLATE,
+        8192u32,
+        bomb_deflated.view_of(),
+    )
+    let res_short: Result<DecodedBlob, SaveError> = try decode_blob(short_stream.view_of(), 65536u32)
+    assert res_short is .Err(.CorruptStream)
+
+    // Frame with trailing garbage inside the stored DEFLATE payload.
+    let padded_deflated: Vec<u8> = clone_vec(bomb_deflated.view_of())
+    padded_deflated.push(0xAAu8)
+    let dirty_stream: Vec<u8> = write_blob_frame(
+        99u64,
+        1u32,
+        BLOB_FLAG_DEFLATE,
+        4096u32,
+        padded_deflated.view_of(),
+    )
+    let res_dirty: Result<DecodedBlob, SaveError> = try decode_blob(dirty_stream.view_of(), 65536u32)
+    assert res_dirty is .Err(.CorruptStream)
+}
+
+// ---------------------------------------------------------------------------
+// WalLog tests
+// ---------------------------------------------------------------------------
+
+test "wal append, replay of 100 records, every tail truncation offset, and compaction" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let boundaries: Vec<u64> = Vec.new<u64>()
+    let expected: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let plen: u64 = (i * 7u64) % 29u64
+        let p: Vec<u8> = make_pattern(plen, i.to_u8())
+        wal_append(mut buf, 1000u64 + i, (i % 5u64).to_u16(), p.view_of())
+        boundaries.push(buf.len())
+        expected.push(move p)
+        i += 1u64
+    }
+
+    let raw: [u8] = buf.view_of()
+    let full: WalReplay = wal_replay(raw)
+    assert full.entries.len() == 100u64
+    assert full.valid_bytes == raw.len()
+    assert !full.truncated_tail
+    assert !full.has_corruption
+    assert full.corrupt_offset == raw.len()
+
+    i = 0u64
+    while i < 100u64 {
+        assert full.entries[i].seq == 1000u64 + i
+        assert full.entries[i].kind == (i % 5u64).to_u16()
+        assert std.bytes.eq(full.entries[i].payload.view_of(), expected[i].view_of())
+        i += 1u64
+    }
+
+    // Empty WAL replay.
+    let empty_rep: WalReplay = wal_replay([])
+    assert empty_rep.entries.len() == 0u64
+    assert empty_rep.valid_bytes == 0u64
+    assert !empty_rep.truncated_tail
+    assert !empty_rep.has_corruption
+    assert empty_rep.corrupt_offset == 0u64
+
+    // Every single possible tail truncation offset `0..=raw.len()`.
+    let intact: u64 = 0u64
+    let cut: u64 = 0u64
+    while cut <= raw.len() {
+        while intact < 100u64 && boundaries[intact] <= cut {
+            intact += 1u64
+        }
+        let expected_valid: u64 = if intact == 0u64 { 0u64 } else { boundaries[intact - 1u64] }
+        let rep: WalReplay = wal_replay(raw[0u64..cut])
+        assert rep.entries.len() == intact
+        assert rep.valid_bytes == expected_valid
+        assert !rep.has_corruption
+        if cut == expected_valid {
+            assert !rep.truncated_tail
+            assert rep.corrupt_offset == cut
+        } else {
+            assert rep.truncated_tail
+            assert rep.corrupt_offset == expected_valid
+        }
+        cut += 1u64
+    }
+
+    // Compaction: keep snapshot + last 10 entries.
+    let compacted: Vec<u8> = wal_compact(b"snap_v1", full.entries.view_of()[90u64..100u64])
+    let crep: WalReplay = wal_replay(compacted.view_of())
+    assert crep.entries.len() == 11u64
+    assert !crep.truncated_tail && !crep.has_corruption
+    assert crep.entries[0u64].kind == WAL_KIND_SNAPSHOT
+    assert crep.entries[0u64].flags == WAL_FLAG_SNAPSHOT
+    assert crep.entries[0u64].seq == 1089u64
+    assert std.bytes.eq(crep.entries[0u64].payload.view_of(), b"snap_v1")
+    assert crep.entries[1u64].seq == 1090u64
+    assert crep.entries[10u64].seq == 1099u64
+
+    // Compaction with `wal_compact_after`.
+    let compacted2: Vec<u8> = wal_compact_after(1095u64, b"snap_95", full.entries.view_of())
+    let crep2: WalReplay = wal_replay(compacted2.view_of())
+    assert crep2.entries.len() == 5u64
+    assert crep2.entries[0u64].seq == 1095u64
+    assert crep2.entries[1u64].seq == 1096u64
+    assert crep2.entries[4u64].seq == 1099u64
+}
+
+test "wal mid-stream bit-flip detection preserves exact prefix" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 10u16, b"alpha")
+    let rec1_off: u64 = log.len()
+    log.append(2u64, 20u16, b"bravo_payload")
+    log.append(3u64, 30u16, b"charlie")
+    let base: Vec<u8> = log.into_vec()
+
+    // Flip a payload byte in record 1.
+    let bad_payload: Vec<u8> = clone_vec(base.view_of())
+    bad_payload[rec1_off + WAL_HEADER_BYTES + 2u64] = bad_payload[rec1_off + WAL_HEADER_BYTES + 2u64] ^ 0x04u8
+    let rep1: WalReplay = wal_replay(bad_payload.view_of())
+    assert rep1.entries.len() == 1u64
+    assert rep1.valid_bytes == rec1_off
+    assert rep1.has_corruption
+    assert !rep1.truncated_tail
+    assert rep1.corrupt_offset == rec1_off
+    assert std.bytes.eq(rep1.entries[0u64].payload.view_of(), b"alpha")
+
+    // Flip a padding byte in record 1 (`len = 13`, pad bytes at +33, +34, +35).
+    let bad_pad: Vec<u8> = clone_vec(base.view_of())
+    bad_pad[rec1_off + WAL_HEADER_BYTES + 14u64] = 0x01u8
+    let rep2: WalReplay = wal_replay(bad_pad.view_of())
+    assert rep2.entries.len() == 1u64
+    assert rep2.has_corruption
+    assert rep2.corrupt_offset == rec1_off
+
+    // Flip the `seq` field in record 1.
+    let bad_seq: Vec<u8> = clone_vec(base.view_of())
+    bad_seq[rec1_off + 5u64] = bad_seq[rec1_off + 5u64] ^ 0x80u8
+    let rep3: WalReplay = wal_replay(bad_seq.view_of())
+    assert rep3.entries.len() == 1u64
+    assert rep3.has_corruption
+    assert rep3.corrupt_offset == rec1_off
+
+    // Flip the `crc32` field in record 1.
+    let bad_crc: Vec<u8> = clone_vec(base.view_of())
+    bad_crc[rec1_off + 17u64] = bad_crc[rec1_off + 17u64] ^ 0x01u8
+    let rep4: WalReplay = wal_replay(bad_crc.view_of())
+    assert rep4.entries.len() == 1u64
+    assert rep4.has_corruption
+    assert rep4.corrupt_offset == rec1_off
+}
+
+// ---------------------------------------------------------------------------
+// RegionStore tests
+// ---------------------------------------------------------------------------
+
+test "region 1024-chunk round-trip, sorted lookup, determinism, corruption, and zero-alloc" {
+    // Empty region round-trip.
+    let eb: RegionBuilder = RegionBuilder.new()
+    let empty_bytes: Vec<u8> = must_finish_region(move eb)
+    assert region_count(empty_bytes.view_of()) == 0u32
+    assert region_get(empty_bytes.view_of(), 0u64).is_none()
+    assert zero_alloc_region_verify_probe(empty_bytes.view_of())
+
+    // Build a 32x32 = 1,024 chunk region inserting in scrambled order.
+    let b1: RegionBuilder = RegionBuilder.with_capacity(1024u64, 65536u64)
+    let b2: RegionBuilder = RegionBuilder.with_capacity(1024u64, 65536u64)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let idx: u64 = (i * 373u64 + 19u64) & 1023u64
+        let cx: i32 = (idx & 31u64).to_i32() - 16i32
+        let cz: i32 = (idx >> 5u64).to_i32() - 16i32
+        let k: u64 = chunk_key(cx, cz)
+        assert chunk_key_x(k) == cx && chunk_key_z(k) == cz
+        let payload: Vec<u8> = make_pattern(idx % 64u64, (idx & 0xFFu64).to_u8())
+        b1.put(k, payload.view_of())
+        i += 1u64
+    }
+    i = 0u64
+    while i < 1024u64 {
+        let cx: i32 = (i & 31u64).to_i32() - 16i32
+        let cz: i32 = (i >> 5u64).to_i32() - 16i32
+        let payload: Vec<u8> = make_pattern(i % 64u64, (i & 0xFFu64).to_u8())
+        b2.put(chunk_key(cx, cz), payload.view_of())
+        i += 1u64
+    }
+
+    let raw1: Vec<u8> = must_finish_region(move b1)
+    let raw2: Vec<u8> = must_finish_region(move b2)
+    assert std.bytes.eq(raw1.view_of(), raw2.view_of())
+    assert region_count(raw1.view_of()) == 1024u32
+
+    // Verify every single chunk payload.
+    i = 0u64
+    while i < 1024u64 {
+        let cx: i32 = (i & 31u64).to_i32() - 16i32
+        let cz: i32 = (i >> 5u64).to_i32() - 16i32
+        let expected: Vec<u8> = make_pattern(i % 64u64, (i & 0xFFu64).to_u8())
+        let got: Option<[u8]> = region_get(raw1.view_of(), chunk_key(cx, cz))
+        assert got.is_some()
+        if got is .Some(slice) {
+            assert std.bytes.eq(slice, expected.view_of())
+        }
+        i += 1u64
+    }
+
+    // Missing keys return `.None`.
+    assert region_get(raw1.view_of(), chunk_key(16i32, 0i32)).is_none()
+    assert region_get(raw1.view_of(), chunk_key(-17i32, -17i32)).is_none()
+    assert region_get(raw1.view_of(), 0xDEAD_BEEF_CAFE_BABEu64).is_none()
+
+    // Zero-allocation budget probes.
+    let probe_key: u64 = chunk_key(3i32, -7i32)
+    let miss_key: u64 = chunk_key(99i32, 99i32)
+    let acc: u64 = zero_alloc_region_probe(raw1.view_of(), probe_key, miss_key)
+    assert acc > 11024u64
+    assert zero_alloc_region_verify_probe(raw1.view_of())
+
+    // Owned `RegionStore` wrapper.
+    let store_res: Result<RegionStore, SaveError> = try RegionStore.from_bytes(move clone_vec(raw1.view_of()))
+    assert store_res.is_ok()
+    if store_res is .Ok(store) {
+        assert store.count() == 1024u32
+        assert store.get(probe_key).is_some()
+        assert store.get(miss_key).is_none()
+    }
+
+    // Duplicate key rejected by `finish`.
+    let dup: RegionBuilder = RegionBuilder.new()
+    dup.put(42u64, b"a")
+    dup.put(42u64, b"b")
+    let dup_res: Result<Vec<u8>, SaveError> = try dup.finish()
+    assert dup_res is .Err(.DuplicateKey)
+
+    // Corruption detection: payload byte flip, index byte flip, magic flip, truncation.
+    let bad_pay: Vec<u8> = clone_vec(raw1.view_of())
+    let last_idx: u64 = bad_pay.len() - 1u64
+    bad_pay[last_idx] = bad_pay[last_idx] ^ 0x40u8
+    let v_pay: Result<(), SaveError> = try region_verify_all(bad_pay.view_of())
+    assert v_pay is .Err(.BadChecksum)
+    // Negative coordinates wrap to 0xFFFF_FFF0..0xFFFF_FFFF in u32, so (-1, -1) is the maximum u64 key.
+    let max_key: u64 = chunk_key(-1i32, -1i32)
+    assert region_get(bad_pay.view_of(), max_key).is_none()
+    let gc_pay: Result<Option<[u8]>, SaveError> = try region_get_checked(bad_pay.view_of(), max_key)
+    assert gc_pay is .Err(.BadChecksum)
+
+    let bad_idx: Vec<u8> = clone_vec(raw1.view_of())
+    bad_idx[REGION_HEADER_BYTES + 1u64] = bad_idx[REGION_HEADER_BYTES + 1u64] ^ 0x01u8
+    let v_idx: Result<(), SaveError> = try region_verify_all(bad_idx.view_of())
+    assert v_idx is .Err(.BadChecksum)
+
+    let bad_magic: Vec<u8> = clone_vec(raw1.view_of())
+    bad_magic[0u64] = 0x00u8
+    let v_magic: Result<(), SaveError> = try region_verify_all(bad_magic.view_of())
+    assert v_magic is .Err(.BadMagic)
+
+    let v_trunc: Result<(), SaveError> = try region_verify_all(raw1.view_of()[0u64..raw1.len() - 1u64])
+    assert v_trunc is .Err(.Truncated)
+}
+
+// ---------------------------------------------------------------------------
+// SchemaPlan / SchemaMigrator tests
+// ---------------------------------------------------------------------------
+
+test "schema plan linear chain, no-op, gap, overshoot, duplicate, downgrade, and cycle" {
+    let m: SchemaMigrator = SchemaMigrator.new()
+    // Insert out of order to verify deterministic sorting.
+    m.add_step(3u32, 4u32, 304u32)
+    m.add_step(1u32, 2u32, 102u32)
+    m.add_step(2u32, 3u32, 203u32)
+    m.add_step(4u32, 6u32, 406u32)
+
+    let vc: Result<(), SaveError> = try m.validate_chain()
+    assert vc.is_ok()
+
+    // Full chain 1 -> 6.
+    let p_full: SchemaPlan = must_plan(m, 1u32, 6u32)
+    assert p_full.len() == 4u64
+    assert !p_full.is_empty()
+    assert p_full.steps[0u64] == MigrationStep { from_version: 1u32, to_version: 2u32, step_id: 102u32 }
+    assert p_full.steps[1u64] == MigrationStep { from_version: 2u32, to_version: 3u32, step_id: 203u32 }
+    assert p_full.steps[2u64] == MigrationStep { from_version: 3u32, to_version: 4u32, step_id: 304u32 }
+    assert p_full.steps[3u64] == MigrationStep { from_version: 4u32, to_version: 6u32, step_id: 406u32 }
+    assert p_full.step(4u64).is_none()
+
+    // Sub-chain 2 -> 4.
+    let p_sub: SchemaPlan = must_plan(m, 2u32, 4u32)
+    assert p_sub.len() == 2u64
+    assert p_sub.steps[0u64].step_id == 203u32
+    assert p_sub.steps[1u64].step_id == 304u32
+
+    // No-op 3 -> 3.
+    let p_noop: SchemaPlan = must_plan(m, 3u32, 3u32)
+    assert p_noop.is_empty()
+
+    // Overshoot (4 -> 6 skips 5, so 1 -> 5 is unreachable).
+    let p_over: Result<SchemaPlan, SaveError> = try m.plan(1u32, 5u32)
+    assert p_over is .Err(.UnsupportedVersion)
+
+    // Downgrade rejected.
+    let p_down: Result<SchemaPlan, SaveError> = try m.plan(4u32, 2u32)
+    assert p_down is .Err(.UnsupportedVersion)
+
+    // Gap detection.
+    let gap: SchemaMigrator = SchemaMigrator.new()
+    gap.add_step(1u32, 2u32, 1u32)
+    gap.add_step(3u32, 4u32, 2u32)
+    let vg: Result<(), SaveError> = try gap.validate_chain()
+    assert vg is .Err(.UnsupportedVersion)
+    let pg: Result<SchemaPlan, SaveError> = try gap.plan(1u32, 4u32)
+    assert pg is .Err(.UnsupportedVersion)
+    // Local valid segment still plans cleanly when requested directly.
+    let pg_ok: SchemaPlan = must_plan(gap, 3u32, 4u32)
+    assert pg_ok.len() == 1u64
+
+    // Self-loop rejected.
+    let self_loop: [MigrationStep; 1] = [MigrationStep { from_version: 2u32, to_version: 2u32, step_id: 9u32 }]
+    let ps: Result<SchemaPlan, SaveError> = try plan_migration(self_loop, 2u32, 2u32)
+    assert ps is .Err(.UnsupportedVersion)
+
+    // Multi-hop cycle (1 -> 2 -> 3 -> 1) rejected.
+    let cyc: [MigrationStep; 3] = [
+        MigrationStep { from_version: 1u32, to_version: 2u32, step_id: 1u32 },
+        MigrationStep { from_version: 2u32, to_version: 3u32, step_id: 2u32 },
+        MigrationStep { from_version: 3u32, to_version: 1u32, step_id: 3u32 },
+    ]
+    let pc: Result<SchemaPlan, SaveError> = try plan_migration(cyc, 1u32, 3u32)
+    assert pc is .Err(.UnsupportedVersion)
+
+    // Duplicate source version rejected.
+    let dup: [MigrationStep; 2] = [
+        MigrationStep { from_version: 1u32, to_version: 2u32, step_id: 1u32 },
+        MigrationStep { from_version: 1u32, to_version: 3u32, step_id: 2u32 },
+    ]
+    let pd: Result<SchemaPlan, SaveError> = try plan_migration(dup, 1u32, 2u32)
+    assert pd is .Err(.DuplicateKey)
+}
+
+// ---------------------------------------------------------------------------
+// Additional edge-case tests (crafted headers, bounds, and empty compaction)
+// ---------------------------------------------------------------------------
+
+priv fn reseal_blob(mut raw: [u8]) {
+    let hdr_crc: u32 = std.hash.crc32(raw[0u64..BLOB_HDR_CRC_OFF])
+    wire.put_u32_le(mut raw, BLOB_HDR_CRC_OFF, hdr_crc)
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    h.update(raw[0u64..BLOB_DIGEST_OFF])
+    if raw.len() > BLOB_HEADER_BYTES {
+        h.update(raw[BLOB_HEADER_BYTES..raw.len()])
+    }
+    let digest: [u8; 32] = h.finish()
+    let i: u64 = 0u64
+    while i < BLOB_DIGEST_LEN {
+        raw[BLOB_DIGEST_OFF + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn reseal_region(mut raw: [u8], count: u64) {
+    let idx_bytes: u64 = count * REGION_INDEX_STRIDE
+    let idx_crc: u32 = if idx_bytes > 0u64 {
+        std.hash.crc32(raw[REGION_HEADER_BYTES..REGION_HEADER_BYTES + idx_bytes])
+    } else {
+        0u32
+    }
+    wire.put_u32_le(mut raw, 12u64, idx_crc)
+    let hdr_crc: u32 = std.hash.crc32(raw[0u64..REGION_HDR_CRC_OFF])
+    wire.put_u32_le(mut raw, REGION_HDR_CRC_OFF, hdr_crc)
+}
+
+test "blob header validation: unknown flags, reserved bits, raw_len mismatch, inspect_blob" {
+    let base: Vec<u8> = encode_blob(5u64, 2u32, b"abcd", false)
+
+    // Unknown flag bit with valid CRC + BLAKE3 -> BadHeader.
+    let bad_flags: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut bad_flags.view_of_mut(), 12u64, 2u32)
+    reseal_blob(mut bad_flags.view_of_mut())
+    assert (try decode_blob(bad_flags.view_of(), 64u32)) is .Err(.BadHeader)
+    assert (try inspect_blob(bad_flags.view_of())) is .Err(.BadHeader)
+
+    // Non-zero reserved word with valid CRC + BLAKE3 -> BadHeader.
+    let bad_res: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut bad_res.view_of_mut(), 32u64, 1u32)
+    reseal_blob(mut bad_res.view_of_mut())
+    assert (try decode_blob(bad_res.view_of(), 64u32)) is .Err(.BadHeader)
+    assert (try inspect_blob(bad_res.view_of())) is .Err(.BadHeader)
+
+    // Uncompressed frame where raw_len != stored_len with valid CRC + BLAKE3 -> BadHeader.
+    let bad_len: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut bad_len.view_of_mut(), 24u64, 8u32)
+    reseal_blob(mut bad_len.view_of_mut())
+    assert (try decode_blob(bad_len.view_of(), 64u32)) is .Err(.BadHeader)
+
+    // inspect_blob error paths and BlobFrame helpers.
+    assert (try inspect_blob(b"MSAV")) is .Err(.Truncated)
+    assert (try inspect_blob(b"NOPE1234")) is .Err(.BadMagic)
+    assert (try inspect_blob(base.view_of()[0u64..16u64])) is .Err(.Truncated)
+    let ok_hdr: Result<BlobFrame, SaveError> = try inspect_blob(base.view_of())
+    assert ok_hdr.is_ok()
+    if ok_hdr is .Ok(hdr) {
+        assert !hdr.is_compressed()
+        assert hdr.frame_len() == BLOB_HEADER_BYTES + 4u64
+        assert hdr.schema_version == 2u32
+        assert hdr.schema_hash == 5u64
+    }
+}
+
+test "wal empty compaction, past-eof wal_next, and upward len corruption" {
+    let empty_comp: Vec<u8> = wal_compact([], [])
+    let rep_ec: WalReplay = wal_replay(empty_comp.view_of())
+    assert rep_ec.entries.len() == 1u64
+    assert rep_ec.entries[0u64].seq == 0u64
+    assert rep_ec.entries[0u64].kind == WAL_KIND_SNAPSHOT
+    assert rep_ec.entries[0u64].payload.len() == 0u64
+    assert !rep_ec.truncated_tail && !rep_ec.has_corruption
+
+    // `wal_next` past EOF returns BadHeader; at exact EOF returns .None.
+    let at_eof: Result<Option<WalSpan>, SaveError> = try wal_next(empty_comp.view_of(), empty_comp.len())
+    assert at_eof.is_ok()
+    let past_eof: Result<Option<WalSpan>, SaveError> = try wal_next(empty_comp.view_of(), empty_comp.len() + 1u64)
+    assert past_eof is .Err(.BadHeader)
+
+    // Flip `len` MSB in record 1 so claimed length exceeds remaining bytes -> clean stop with truncated_tail.
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 1u16, b"ok")
+    let off1: u64 = log.len()
+    log.append(2u64, 1u16, b"second")
+    let raw: Vec<u8> = log.into_vec()
+    raw[off1 + 3u64] = raw[off1 + 3u64] ^ 0x80u8
+    let rep: WalReplay = wal_replay(raw.view_of())
+    assert rep.entries.len() == 1u64
+    assert rep.valid_bytes == off1
+    assert rep.truncated_tail
+    assert !rep.has_corruption
+    assert rep.corrupt_offset == off1
+}
+
+test "region crafted header, version, flags, unsorted, duplicate, and trailing bytes" {
+    let b: RegionBuilder = RegionBuilder.new()
+    b.put(10u64, b"ten")
+    b.put(20u64, b"twenty")
+    let base: Vec<u8> = must_finish_region(move b)
+
+    // Unsupported version.
+    let bad_ver: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u16_le(mut bad_ver.view_of_mut(), 4u64, 99u16)
+    reseal_region(mut bad_ver.view_of_mut(), 2u64)
+    assert (try region_verify_all(bad_ver.view_of())) is .Err(.UnsupportedVersion)
+    assert region_count(bad_ver.view_of()) == 0u32
+
+    // Non-zero flags.
+    let bad_flags: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u16_le(mut bad_flags.view_of_mut(), 6u64, 1u16)
+    reseal_region(mut bad_flags.view_of_mut(), 2u64)
+    assert (try region_verify_all(bad_flags.view_of())) is .Err(.BadHeader)
+
+    // Unsorted keys with resealed index + header CRC -> BadHeader.
+    let unsorted: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut unsorted.view_of_mut(), REGION_HEADER_BYTES, 30u64)
+    reseal_region(mut unsorted.view_of_mut(), 2u64)
+    assert (try region_verify_all(unsorted.view_of())) is .Err(.BadHeader)
+
+    // Duplicate keys in raw bytes -> DuplicateKey.
+    let dup: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut dup.view_of_mut(), REGION_HEADER_BYTES + 8u64, 10u64)
+    reseal_region(mut dup.view_of_mut(), 2u64)
+    assert (try region_verify_all(dup.view_of())) is .Err(.DuplicateKey)
+
+    // Trailing byte -> BadHeader.
+    let trail: Vec<u8> = clone_vec(base.view_of())
+    trail.push(0u8)
+    assert (try region_verify_all(trail.view_of())) is .Err(.BadHeader)
+    assert region_count(trail.view_of()) == 0u32
+
+    // Short header (< 4 and < 32 bytes).
+    assert (try region_verify_all(b"MS")) is .Err(.Truncated)
+    assert (try region_verify_all(base.view_of()[0u64..20u64])) is .Err(.Truncated)
+    assert region_count(b"MS") == 0u32
+}

@@ -1,0 +1,620 @@
+namespace nbt
+
+// Iterative big-endian Minecraft Java NBT binary encoder and decoder,
+// supporting both named root compounds and 1.20.2+ rootless network NBT,
+// plus gzip (RFC 1952) and zlib (RFC 1950) auto-detection and verification.
+
+priv const MAX_DEFLATE_BLOCKS: u64 = 1_000_000u64
+priv const MAX_SIZE_HINT: u64 = 67_108_864u64
+priv const MAX_NBT_STR_LEN: u64 = 65535u64
+priv const MAX_I32_U32: u32 = 0x7FFF_FFFFu32
+
+@derive(Copy, Eq)
+priv enum RootMode {
+    Named
+    Rootless
+}
+
+@derive(Copy, Eq)
+priv struct DecodeFrame {
+    pub parent: u32
+    pub is_list: bool
+    pub elem_tag: u8
+    pub remaining: u32
+}
+
+@derive(Copy, Eq)
+priv struct EncodeFrame {
+    pub next_child: u32
+    pub is_list: bool
+}
+
+priv fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8u16) | b[at + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32)
+        | (b[at + 1u64].to_u32() << 16u32)
+        | (b[at + 2u64].to_u32() << 8u32)
+        | b[at + 3u64].to_u32()
+}
+
+priv fn read_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56u64)
+        | (b[at + 1u64].to_u64() << 48u64)
+        | (b[at + 2u64].to_u64() << 40u64)
+        | (b[at + 3u64].to_u64() << 32u64)
+        | (b[at + 4u64].to_u64() << 24u64)
+        | (b[at + 5u64].to_u64() << 16u64)
+        | (b[at + 6u64].to_u64() << 8u64)
+        | b[at + 7u64].to_u64()
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn push_u64_be(mut o: std.bytes.Bytes, v: u64) {
+    o.push_u32_be((v >> 32u64).to_u32())
+    o.push_u32_be((v & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn push_u16_be(mut o: std.bytes.Bytes, v: u16) {
+    o.push_byte((v >> 8u16).to_u8())
+    o.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn compute_inflate_hint(body_len: u64, max_raw_bytes: u64) -> u64 {
+    let scaled: u64 = if body_len > 8_388_608u64 { MAX_SIZE_HINT } else { body_len * 8u64 }
+    let min_hint: u64 = if scaled < 256u64 { 256u64 } else { scaled }
+    if max_raw_bytes < min_hint { max_raw_bytes } else { min_hint }
+}
+
+priv fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
+    let c: u32 = cmf.to_u32()
+    let f: u32 = flg.to_u32()
+    (c & 0x0Fu32) == 8u32 && (c >> 4u32) <= 7u32 && (c * 256u32 + f) % 31u32 == 0u32
+}
+
+priv fn decompress_gzip(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtError } {
+    if raw.len() < 18u64 {
+        fail NbtError.Truncated
+    }
+    if raw[0u64] != 0x1Fu8 || raw[1u64] != 0x8Bu8 || raw[2u64] != 8u8 {
+        fail NbtError.BadCompression
+    }
+    let flg: u8 = raw[3u64]
+    if (flg & 0xE0u8) != 0u8 {
+        fail NbtError.BadCompression
+    }
+    let trailer_off: u64 = raw.len() - 8u64
+    let pos: u64 = 10u64
+
+    if (flg & 0x04u8) != 0u8 {
+        if trailer_off - pos < 2u64 {
+            fail NbtError.Truncated
+        }
+        let xlen: u64 = read_u16_le(raw, pos).to_u64()
+        pos += 2u64
+        if trailer_off - pos < xlen {
+            fail NbtError.Truncated
+        }
+        pos += xlen
+    }
+    if (flg & 0x08u8) != 0u8 {
+        let found: bool = false
+        while pos < trailer_off {
+            let b: u8 = raw[pos]
+            pos += 1u64
+            if b == 0u8 {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail NbtError.Truncated
+        }
+    }
+    if (flg & 0x10u8) != 0u8 {
+        let found: bool = false
+        while pos < trailer_off {
+            let b: u8 = raw[pos]
+            pos += 1u64
+            if b == 0u8 {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail NbtError.Truncated
+        }
+    }
+    if (flg & 0x02u8) != 0u8 {
+        if trailer_off - pos < 2u64 {
+            fail NbtError.Truncated
+        }
+        let want_hcrc: u16 = read_u16_le(raw, pos)
+        let got_hcrc: u16 = (std.hash.crc32_from(0u32, raw[0u64..pos]) & 0xFFFFu32).to_u16()
+        if got_hcrc != want_hcrc {
+            fail NbtError.BadChecksum
+        }
+        pos += 2u64
+    }
+
+    let body: [u8] = raw[pos..trailer_off]
+    let expected_crc: u32 = read_u32_le(raw, trailer_off)
+    let expected_isize: u32 = read_u32_le(raw, trailer_off + 4u64)
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: max_raw_bytes,
+        max_blocks: MAX_DEFLATE_BLOCKS,
+        size_hint: compute_inflate_hint(body.len(), max_raw_bytes),
+    }
+    let out: Vec<u8> = try {
+        std.compress.deflate.inflate(body, opts)?
+    } catch {
+        _ => fail NbtError.BadCompression,
+    }
+    let actual_crc: u32 = std.hash.crc32_from(0u32, out.view_of())
+    if actual_crc != expected_crc {
+        fail NbtError.BadChecksum
+    }
+    let actual_isize: u32 = (out.len() & 0xFFFF_FFFFu64).to_u32()
+    if actual_isize != expected_isize {
+        fail NbtError.BadChecksum
+    }
+    out
+}
+
+priv fn decompress_zlib(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtError } {
+    if raw.len() < 6u64 {
+        fail NbtError.Truncated
+    }
+    let cmf: u8 = raw[0u64]
+    let flg: u8 = raw[1u64]
+    if !is_valid_zlib_header(cmf, flg) || (flg & 0x20u8) != 0u8 {
+        fail NbtError.BadCompression
+    }
+    let body_end: u64 = raw.len() - 4u64
+    let body: [u8] = raw[2u64..body_end]
+    let expected_adler: u32 = read_u32_be(raw, body_end)
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: max_raw_bytes,
+        max_blocks: MAX_DEFLATE_BLOCKS,
+        size_hint: compute_inflate_hint(body.len(), max_raw_bytes),
+    }
+    let out: Vec<u8> = try {
+        std.compress.deflate.inflate(body, opts)?
+    } catch {
+        _ => fail NbtError.BadCompression,
+    }
+    let actual_adler: u32 = std.compress.deflate.adler32(out.view_of())
+    if actual_adler != expected_adler {
+        fail NbtError.BadChecksum
+    }
+    out
+}
+
+priv fn read_utf8_span(
+    raw: [u8],
+    mut pos: u64,
+    mut doc: NbtDoc,
+) -> (u64, u32) fails { NbtError } {
+    if raw.len() - pos < 2u64 {
+        fail NbtError.Truncated
+    }
+    let slen: u64 = read_u16_be(raw, pos).to_u64()
+    pos += 2u64
+    if raw.len() - pos < slen {
+        fail NbtError.Truncated
+    }
+    let slice: [u8] = raw[pos..pos + slen]
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { .. } => fail NbtError.BadUtf8,
+    }
+    pos += slen
+    intern_string_bytes(mut doc, slice)
+}
+
+priv fn reserve_node(doc: NbtDoc, max_nodes: u32) fails { NbtError } {
+    if doc.nodes.len() >= max_nodes.to_u64() {
+        fail NbtError.MaxNodes
+    }
+}
+
+priv fn pop_decode_frame(mut stack: Vec<DecodeFrame>) -> bool {
+    (try stack.pop()).is_ok()
+}
+
+priv fn pop_encode_frame(mut stack: Vec<EncodeFrame>) -> bool {
+    (try stack.pop()).is_ok()
+}
+
+priv fn decode_nbt_impl(
+    raw: [u8],
+    mode: RootMode,
+    max_depth: u32,
+    max_nodes: u32,
+) -> NbtDoc fails { NbtError } {
+    let total: u64 = raw.len()
+    if total == 0u64 {
+        fail NbtError.Truncated
+    }
+    let root_tag: u8 = raw[0u64]
+    if root_tag > TAG_LONG_ARRAY {
+        fail NbtError.UnknownTag
+    }
+    if root_tag != TAG_COMPOUND {
+        fail NbtError.InvalidRoot
+    }
+    let pos: u64 = 1u64
+    let doc: NbtDoc = new_empty_doc()
+    match mode {
+        RootMode.Named => {
+            if total - pos < 2u64 {
+                fail NbtError.Truncated
+            }
+            let nlen: u64 = read_u16_be(raw, pos).to_u64()
+            pos += 2u64
+            if total - pos < nlen {
+                fail NbtError.Truncated
+            }
+            let nslice: [u8] = raw[pos..pos + nlen]
+            doc.root_name = try {
+                std.text.from_utf8_slice(nslice)?
+            } catch {
+                std.Malformed { .. } => fail NbtError.BadUtf8,
+            }
+            pos += nlen
+        }
+        RootMode.Rootless => {}
+    }
+    if max_depth == 0u32 {
+        fail NbtError.MaxDepth
+    }
+    reserve_node(doc, max_nodes)?
+    let root_id: u32 = append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
+    doc.root = root_id
+
+    let stack: Vec<DecodeFrame> = Vec.new<DecodeFrame>()
+    stack.push(DecodeFrame {
+        parent: root_id,
+        is_list: false,
+        elem_tag: TAG_END,
+        remaining: 0u32,
+    })
+
+    while stack.len() > 0u64 {
+        let top_idx: u64 = stack.len() - 1u64
+        let is_list: bool = stack[top_idx].is_list
+        let parent: u32 = stack[top_idx].parent
+        let tag: u8 = TAG_END
+        let name_off: u64 = 0u64
+        let name_len: u32 = 0u32
+
+        if is_list {
+            if stack[top_idx].remaining == 0u32 {
+                if !pop_decode_frame(mut stack) { break }
+                continue
+            }
+            tag = stack[top_idx].elem_tag
+            stack[top_idx].remaining -= 1u32
+        } else {
+            if pos >= total {
+                fail NbtError.Truncated
+            }
+            tag = raw[pos]
+            pos += 1u64
+            if tag == TAG_END {
+                if !pop_decode_frame(mut stack) { break }
+                continue
+            }
+            if tag > TAG_LONG_ARRAY {
+                fail NbtError.UnknownTag
+            }
+            let span: (u64, u32) = read_utf8_span(raw, mut pos, mut doc)?
+            name_off = span.0
+            name_len = span.1
+        }
+
+        reserve_node(doc, max_nodes)?
+        let rem: u64 = total - pos
+        let child_id: u32 = 0u32
+
+        if tag == TAG_BYTE {
+            if rem < 1u64 { fail NbtError.Truncated }
+            let v: u64 = sext8(raw[pos]).to_u64()
+            pos += 1u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_BYTE, TAG_END, 0u32, v))
+        } else if tag == TAG_SHORT {
+            if rem < 2u64 { fail NbtError.Truncated }
+            let v: u64 = sext16(read_u16_be(raw, pos)).to_u64()
+            pos += 2u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_SHORT, TAG_END, 0u32, v))
+        } else if tag == TAG_INT {
+            if rem < 4u64 { fail NbtError.Truncated }
+            let v: u64 = sext32(read_u32_be(raw, pos)).to_u64()
+            pos += 4u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_INT, TAG_END, 0u32, v))
+        } else if tag == TAG_LONG {
+            if rem < 8u64 { fail NbtError.Truncated }
+            let v: u64 = read_u64_be(raw, pos)
+            pos += 8u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_LONG, TAG_END, 0u32, v))
+        } else if tag == TAG_FLOAT {
+            if rem < 4u64 { fail NbtError.Truncated }
+            let v: u64 = read_u32_be(raw, pos).to_u64()
+            pos += 4u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_FLOAT, TAG_END, 0u32, v))
+        } else if tag == TAG_DOUBLE {
+            if rem < 8u64 { fail NbtError.Truncated }
+            let v: u64 = read_u64_be(raw, pos)
+            pos += 8u64
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_DOUBLE, TAG_END, 0u32, v))
+        } else if tag == TAG_BYTE_ARRAY {
+            if rem < 4u64 { fail NbtError.Truncated }
+            let raw_len: u32 = read_u32_be(raw, pos)
+            if raw_len > MAX_I32_U32 { fail NbtError.Truncated }
+            pos += 4u64
+            let n: u64 = raw_len.to_u64()
+            if total - pos < n { fail NbtError.Truncated }
+            let off: u64 = doc.bytes.len()
+            if n > 0u64 {
+                doc.bytes.push_bytes(raw[pos..pos + n])
+            }
+            pos += n
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_BYTE_ARRAY, TAG_END, raw_len, off))
+        } else if tag == TAG_STRING {
+            let span: (u64, u32) = read_utf8_span(raw, mut pos, mut doc)?
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_STRING, TAG_END, span.1, span.0))
+        } else if tag == TAG_INT_ARRAY {
+            if rem < 4u64 { fail NbtError.Truncated }
+            let raw_len: u32 = read_u32_be(raw, pos)
+            if raw_len > MAX_I32_U32 { fail NbtError.Truncated }
+            pos += 4u64
+            let n: u64 = raw_len.to_u64()
+            if (total - pos) / 4u64 < n { fail NbtError.Truncated }
+            let off: u64 = doc.ints.len()
+            let i: u64 = 0u64
+            while i < n {
+                doc.ints.push(read_u32_be(raw, pos).to_i32())
+                pos += 4u64
+                i += 1u64
+            }
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_INT_ARRAY, TAG_END, raw_len, off))
+        } else if tag == TAG_LONG_ARRAY {
+            if rem < 4u64 { fail NbtError.Truncated }
+            let raw_len: u32 = read_u32_be(raw, pos)
+            if raw_len > MAX_I32_U32 { fail NbtError.Truncated }
+            pos += 4u64
+            let n: u64 = raw_len.to_u64()
+            if (total - pos) / 8u64 < n { fail NbtError.Truncated }
+            let off: u64 = doc.longs.len()
+            let i: u64 = 0u64
+            while i < n {
+                doc.longs.push(read_u64_be(raw, pos).to_i64())
+                pos += 8u64
+                i += 1u64
+            }
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_LONG_ARRAY, TAG_END, raw_len, off))
+        } else if tag == TAG_LIST {
+            if rem < 5u64 { fail NbtError.Truncated }
+            let etag: u8 = raw[pos]
+            let raw_len: u32 = read_u32_be(raw, pos + 1u64)
+            pos += 5u64
+            if etag > TAG_LONG_ARRAY { fail NbtError.UnknownTag }
+            if raw_len > MAX_I32_U32 { fail NbtError.Truncated }
+            if raw_len > 0u32 && etag == TAG_END { fail NbtError.UnknownTag }
+            if stack.len() >= max_depth.to_u64() { fail NbtError.MaxDepth }
+            let n: u64 = raw_len.to_u64()
+            let nodes_left: u64 = max_nodes.to_u64() - doc.nodes.len() - 1u64
+            if n > nodes_left { fail NbtError.MaxNodes }
+            if n > total - pos { fail NbtError.Truncated }
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_LIST, etag, 0u32, 0u64))
+            link_child_unchecked(mut doc, parent, name_off, name_len, child_id)
+            if raw_len > 0u32 {
+                stack.push(DecodeFrame {
+                    parent: child_id,
+                    is_list: true,
+                    elem_tag: etag,
+                    remaining: raw_len,
+                })
+            }
+            continue
+        } else if tag == TAG_COMPOUND {
+            if stack.len() >= max_depth.to_u64() { fail NbtError.MaxDepth }
+            child_id = append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
+            link_child_unchecked(mut doc, parent, name_off, name_len, child_id)
+            stack.push(DecodeFrame {
+                parent: child_id,
+                is_list: false,
+                elem_tag: TAG_END,
+                remaining: 0u32,
+            })
+            continue
+        } else {
+            fail NbtError.UnknownTag
+        }
+
+        link_child_unchecked(mut doc, parent, name_off, name_len, child_id)
+    }
+
+    doc
+}
+
+/// Decodes a standard uncompressed big-endian NBT payload with a named root `TAG_COMPOUND`.
+pub fn decode_nbt(raw: [u8], max_depth: u32, max_nodes: u32) -> NbtDoc fails { NbtError } {
+    decode_nbt_impl(raw, RootMode.Named, max_depth, max_nodes)?
+}
+
+/// Decodes an uncompressed big-endian NBT payload using the `1.20.2+` rootless network format.
+pub fn decode_nbt_rootless(raw: [u8], max_depth: u32, max_nodes: u32) -> NbtDoc fails { NbtError } {
+    decode_nbt_impl(raw, RootMode.Rootless, max_depth, max_nodes)?
+}
+
+/// Auto-detects gzip (`0x1F 0x8B`), zlib (`0x78 ...` or valid RFC 1950 header), or raw named NBT
+/// (`0x0A`), inflates with a `max_raw_bytes` zip-bomb guard, verifies checksums, and decodes.
+pub fn decode_nbt_auto(
+    raw: [u8],
+    max_raw_bytes: u64,
+    max_depth: u32,
+    max_nodes: u32,
+) -> NbtDoc fails { NbtError } {
+    if raw.len() == 0u64 {
+        fail NbtError.Truncated
+    }
+    if raw[0u64] == TAG_COMPOUND {
+        if raw.len() > max_raw_bytes {
+            fail NbtError.BadCompression
+        }
+        return decode_nbt(raw, max_depth, max_nodes)?
+    }
+    if raw[0u64] == 0x1Fu8 {
+        if raw.len() == 1u64 {
+            fail NbtError.Truncated
+        }
+        if raw[1u64] == 0x8Bu8 {
+            let uncomp: Vec<u8> = decompress_gzip(raw, max_raw_bytes)?
+            return decode_nbt(uncomp.view_of(), max_depth, max_nodes)?
+        }
+        fail NbtError.BadCompression
+    }
+    if raw[0u64] == 0x78u8 || (raw.len() >= 2u64 && is_valid_zlib_header(raw[0u64], raw[1u64])) {
+        let uncomp: Vec<u8> = decompress_zlib(raw, max_raw_bytes)?
+        return decode_nbt(uncomp.view_of(), max_depth, max_nodes)?
+    }
+    fail NbtError.InvalidRoot
+}
+
+priv fn clamp_str_len(len: u64) -> u64 {
+    if len > MAX_NBT_STR_LEN { MAX_NBT_STR_LEN } else { len }
+}
+
+priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(TAG_COMPOUND)
+    match mode {
+        RootMode.Named => {
+            let rraw: [u8] = doc.root_name
+            let rlen: u64 = clamp_str_len(rraw.len())
+            push_u16_be(mut out, rlen.to_u16())
+            if rlen > 0u64 {
+                out.push_bytes(rraw[0u64..rlen])
+            }
+        }
+        RootMode.Rootless => {}
+    }
+
+    let ri: u64 = doc.root.to_u64()
+    if ri >= doc.nodes.len() || doc.nodes[ri].tag != TAG_COMPOUND {
+        out.push_byte(TAG_END)
+        return out.into_vec()
+    }
+
+    let str_pool: [u8] = doc.strings.view_of()
+    let byte_pool: [u8] = doc.bytes.view_of()
+    let stack: Vec<EncodeFrame> = Vec.new<EncodeFrame>()
+    stack.push(EncodeFrame {
+        next_child: doc.nodes[ri].first_child,
+        is_list: false,
+    })
+
+    while stack.len() > 0u64 {
+        let top_idx: u64 = stack.len() - 1u64
+        let next_ch: u32 = stack[top_idx].next_child
+        let is_list: bool = stack[top_idx].is_list
+        if next_ch == NO_NODE {
+            if !is_list {
+                out.push_byte(TAG_END)
+            }
+            if !pop_encode_frame(mut stack) { break }
+            continue
+        }
+        let ch: NbtChild = doc.children[next_ch.to_u64()]
+        stack[top_idx].next_child = ch.next
+        let nd: NbtNode = doc.nodes[ch.node.to_u64()]
+
+        if !is_list {
+            out.push_byte(nd.tag)
+            let nlen: u64 = clamp_str_len(ch.name_len.to_u64())
+            push_u16_be(mut out, nlen.to_u16())
+            if nlen > 0u64 && ch.name_off <= str_pool.len() && nlen <= str_pool.len() - ch.name_off {
+                out.push_bytes(str_pool[ch.name_off..ch.name_off + nlen])
+            }
+        }
+
+        if nd.tag == TAG_BYTE {
+            out.push_byte(nd.data.to_u8())
+        } else if nd.tag == TAG_SHORT {
+            push_u16_be(mut out, nd.data.to_u16())
+        } else if nd.tag == TAG_INT || nd.tag == TAG_FLOAT {
+            out.push_u32_be(nd.data.to_u32())
+        } else if nd.tag == TAG_LONG || nd.tag == TAG_DOUBLE {
+            push_u64_be(mut out, nd.data)
+        } else if nd.tag == TAG_BYTE_ARRAY {
+            let blen: u64 = nd.count.to_u64()
+            out.push_u32_be(nd.count)
+            if blen > 0u64 && nd.data <= byte_pool.len() && blen <= byte_pool.len() - nd.data {
+                out.push_bytes(byte_pool[nd.data..nd.data + blen])
+            }
+        } else if nd.tag == TAG_STRING {
+            let slen: u64 = clamp_str_len(nd.count.to_u64())
+            push_u16_be(mut out, slen.to_u16())
+            if slen > 0u64 && nd.data <= str_pool.len() && slen <= str_pool.len() - nd.data {
+                out.push_bytes(str_pool[nd.data..nd.data + slen])
+            }
+        } else if nd.tag == TAG_INT_ARRAY {
+            let n: u64 = nd.count.to_u64()
+            out.push_u32_be(nd.count)
+            let i: u64 = 0u64
+            while i < n {
+                out.push_u32_be(doc.ints[nd.data + i].to_u32())
+                i += 1u64
+            }
+        } else if nd.tag == TAG_LONG_ARRAY {
+            let n: u64 = nd.count.to_u64()
+            out.push_u32_be(nd.count)
+            let i: u64 = 0u64
+            while i < n {
+                push_u64_be(mut out, doc.longs[nd.data + i].to_u64())
+                i += 1u64
+            }
+        } else if nd.tag == TAG_LIST {
+            let etag: u8 = if nd.count == 0u32 && nd.elem_tag == TAG_END { TAG_END } else { nd.elem_tag }
+            out.push_byte(etag)
+            out.push_u32_be(nd.count)
+            if nd.count > 0u32 {
+                stack.push(EncodeFrame {
+                    next_child: nd.first_child,
+                    is_list: true,
+                })
+            }
+        } else if nd.tag == TAG_COMPOUND {
+            stack.push(EncodeFrame {
+                next_child: nd.first_child,
+                is_list: false,
+            })
+        }
+    }
+
+    out.into_vec()
+}
+
+/// Encodes `doc` as standard uncompressed big-endian Minecraft Java NBT with its `root_name`.
+pub fn encode_nbt(doc: NbtDoc) -> Vec<u8> {
+    encode_nbt_impl(doc, RootMode.Named)
+}
+
+/// Encodes `doc` as uncompressed big-endian `1.20.2+` rootless network NBT.
+pub fn encode_nbt_rootless(doc: NbtDoc) -> Vec<u8> {
+    encode_nbt_impl(doc, RootMode.Rootless)
+}
