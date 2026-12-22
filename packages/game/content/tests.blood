@@ -1772,3 +1772,43 @@ test "adversarial seeded fuzz 256 cases and zero-alloc budget" {
     )
     assert mask == 131071u64
 }
+
+test "config encode_bcfg multiline comment and decode_sync_packet atomicity" {
+    let schema: CfgSchema = CfgSchema.new()
+    schema.add(CfgField {
+        key: "server.a", label: "A", comment: "Line one\nserver.b=999\r\nserver.b=888",
+        scope: CfgScope.Server, kind: CfgKind.Int,
+        min_i: 0i64, max_i: 1000i64, min_f: 0.0f64, max_f: 0.0f64,
+        def_str: "10", choices: Vec.new<str>(),
+    })
+    schema.add(CfgField {
+        key: "server.b", label: "B", comment: "Safe",
+        scope: CfgScope.Server, kind: CfgKind.Int,
+        min_i: 0i64, max_i: 1000i64, min_f: 0.0f64, max_f: 0.0f64,
+        def_str: "20", choices: Vec.new<str>(),
+    })
+    let store: CfgStore = CfgStore.from_schema(schema)
+    let encoded: str = encode_bcfg(schema, store)
+    // Injected comment lines must remain commented out so server.b stays 20 (never 999/888).
+    let reloaded: CfgStore = CfgStore.from_schema(schema)
+    let applied: u32 = decode_bcfg(mut reloaded, schema, encoded)
+    assert applied == 2u32
+    assert reloaded.get_int(schema, "server.b") == .Some(20i64)
+
+    // decode_sync_packet is atomic: truncated second entry must not leave first entry applied.
+    let srv: CfgStore = CfgStore.from_schema(schema)
+    assert srv.set_str(schema, "server.a", "42")
+    assert srv.set_str(schema, "server.b", "77")
+    let pkt: Vec<u8> = encode_sync_packet(schema, srv)
+    let cli: CfgStore = CfgStore.from_schema(schema)
+    assert decode_sync_packet(mut cli, schema, pkt[0u64..pkt.len() - 1u64]) == .Err(.MalformedPacket)
+    assert cli.get_int(schema, "server.a") == .Some(10i64)
+    assert cli.get_int(schema, "server.b") == .Some(20i64)
+
+    // Trailing garbage byte is rejected without mutating store.
+    let with_tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_tail.push_bytes(pkt.view_of())
+    with_tail.push_byte(0xAAu8)
+    assert decode_sync_packet(mut cli, schema, with_tail.view_of()) == .Err(.MalformedPacket)
+    assert cli.get_int(schema, "server.a") == .Some(10i64)
+}

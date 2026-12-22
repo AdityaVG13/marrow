@@ -211,6 +211,10 @@ test "CanonicalKey kinds normalization and xxh64 vectors" {
     // Empty identifiers map to the empty sentinel 0.
     assert canonical_parse_hash("") == 0u64
     assert canonical_parse_hash(":") == 0u64
+    assert canonical_parse_hash("minecraft:") == 0u64
+    assert canonical_parse_hash("mekanism:") == 0u64
+    assert canonical_item_hash("", "") == 0u64
+    assert canonical_item_hash("minecraft", "") == 0u64
     let emp: CanonicalKey = CanonicalKey.empty()
     assert CanonicalKey.is_empty(emp) && !CanonicalKey.is_valid(emp)
     assert !CanonicalKey.is_valid(CanonicalKey.new(RES_KIND_COUNT, want_iron))
@@ -449,4 +453,65 @@ test "MCNT BlockDef to TBL_STATE_PROP linkage round-trip determinism and validat
     let mloc: Vec<u8> = rkt_make_mloc(3u32, 3u32)
     let acc: u64 = rkt_zero_alloc_probe(raw_f, mmdl, mloc, id_hash("rs", "grid"))
     assert acc > 0u64
+}
+
+priv fn rkt_build_mbsp_links(full_blocks: u32, extra_links: u32) -> ContentPackBuilder {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let prop_hashes: Vec<u64> = Vec.with_capacity<u64>(255u64)
+    let pi: u32 = 0u32
+    while pi < 255u32 {
+        let pname: str = "p_${pi}"
+        b.add_state_prop("marrow", pname, "false,true", rkt_prop(PROP_BOOL, 1u8, 2u16, 0u16))
+        prop_hashes.push(id_hash("marrow", pname))
+        pi += 1u32
+    }
+    let all_view: [u64] = prop_hashes.view_of()
+    let bi: u32 = 0u32
+    while bi < full_blocks {
+        b.add_block_with_state_props("marrow", "blk_${bi}", make_block_def(bi), all_view)
+        bi += 1u32
+    }
+    if extra_links > 0u32 {
+        b.add_block_with_state_props("marrow", "blk_extra", make_block_def(full_blocks), all_view[0u64..extra_links.to_u64()])
+    }
+    b
+}
+
+test "MCNT MBSP pool accepts exact 65535 links and rejects overflow without truncation" {
+    // 257 * 255 == 65,535 exact upper bound.
+    let ok_builder: ContentPackBuilder = rkt_build_mbsp_links(257u32, 0u32)
+    let ok_raw: Vec<u8> = match ok_builder.finish_checked() {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert ContentPackView.open(ok_raw.view_of()) is .Ok { .. }
+    assert block_state_prop_count(ok_raw.view_of()) == 257u32
+    let .Some(last_span) = read_block_state_props(ok_raw.view_of(), 256u32) else {
+        assert false
+        return
+    }
+    assert last_span.prop_start == 65280u16
+    assert last_span.prop_count == 255u8
+    assert block_state_prop_at(ok_raw.view_of(), 256u32, 254u8).is_some()
+
+    // 257 * 255 + 1 == 65,536 fails explicitly instead of silently omitting the extra block.
+    let ov_builder: ContentPackBuilder = rkt_build_mbsp_links(257u32, 1u32)
+    assert ov_builder.finish_checked() is .Err(.PropPoolOverflow)
+
+    // Unchecked finish returns empty bytes (rejected by ContentPackView.open), never a truncated pack.
+    let ov_unchecked: Vec<u8> = rkt_build_mbsp_links(257u32, 1u32).finish()
+    assert ov_unchecked.len() == 0u64
+    assert ContentPackView.open(ov_unchecked.view_of()) is .Err(.Truncated)
+
+    // Partial-fit overflow (256 * 255 + 254 = 65,534, leaving 1 slot) also fails when a
+    // 2-link block arrives, even if a 1-link block would fit in the remaining slack.
+    let skip_builder: ContentPackBuilder = rkt_build_mbsp_links(256u32, 254u32)
+    let pair: [u64; 2] = [id_hash("marrow", "p_0"), id_hash("marrow", "p_1")]
+    let single: [u64; 1] = [id_hash("marrow", "p_0")]
+    skip_builder.add_block_with_state_props("marrow", "blk_pair", make_block_def(300u32), pair)
+    skip_builder.add_block_with_state_props("marrow", "blk_single", make_block_def(301u32), single)
+    assert skip_builder.finish_checked() is .Err(.PropPoolOverflow)
 }
