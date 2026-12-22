@@ -1902,8 +1902,10 @@ test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" 
             chunk_unloads: 0u64
             loaded_chunks: Vec.new<(i32, i32, i32)>()
             has_world: true
-            world_checked: true
+            world_status: RhkWorldStatus.Loaded
             dirty: false
+            saved_sf_len: 0u64
+            saved_sf_hash: 0u64
             portbus: RsPortBusSync.new()
             recipes_loaded: false
             tags_loaded: false
@@ -2087,8 +2089,10 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
         chunk_unloads: 0u64
         loaded_chunks: Vec.new<(i32, i32, i32)>()
         has_world: true
-        world_checked: true
+        world_status: RhkWorldStatus.Loaded
         dirty: false
+        saved_sf_len: 0u64
+        saved_sf_hash: 0u64
         portbus: RsPortBusSync.new()
         recipes_loaded: false
         tags_loaded: false
@@ -2394,7 +2398,7 @@ test "rs_v22_portable_grid_exact_meta_and_slot_disambiguation" {
     let lb: RhkLiveBox = rhk_fresh_box(1u64)
     lb.state = move box_st
     lb.has_world = true
-    lb.world_checked = true
+    lb.world_status = RhkWorldStatus.Loaded
     lb.active_handheld_pid = 1u32
     lb.active_handheld_hand = 0u8
     lb.active_handheld_item_hash = pg_hash
@@ -2906,5 +2910,835 @@ test "rs_v28_hud_hidden_and_network_card_ambiguity" {
         }
         assert card_b.bound && card_b.x == 5i32 && card_b.y == 64i32 && card_b.z == 0i32
         on_shutdown()
+    }
+}
+
+@derive(Copy)
+priv struct RlhFaultSaveCfg {
+    pub reject_world_save: bool
+    pub reject_rssf_save: bool
+    pub short_world_second_read: bool
+    pub error_world_read: bool
+    pub drop_absorbed_cfg: bool
+    pub world_save_calls: u64
+    pub rssf_save_calls: u64
+}
+
+priv fn rlh_t_v38_fault_cfg_new() -> std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> {
+    std.sync.Shared.new_mutex<RlhFaultSaveCfg>(RlhFaultSaveCfg {
+        reject_world_save: false
+        reject_rssf_save: false
+        short_world_second_read: false
+        error_world_read: false
+        drop_absorbed_cfg: false
+        world_save_calls: 0u64
+        rssf_save_calls: 0u64
+    })
+}
+
+priv fn rlh_t_v38_copy_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i += 1u64
+    }
+    out
+}
+
+priv layer RlhFaultSave(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    f: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>>,
+): marrow.Save {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let wkey: u64 = rhk_world_blob_key()
+        let reject: bool = std.sync.Shared.with_mutex<RlhFaultSaveCfg, bool>(f, |mut c: RlhFaultSaveCfg| -> bool {
+            if key == wkey {
+                c.world_save_calls += 1u64
+                return c.reject_world_save
+            }
+            if key == RS_SAVE_KEY_EXT_SHORTFALLS {
+                c.rssf_save_calls += 1u64
+                return c.reject_rssf_save
+            }
+            false
+        })
+        if reject {
+            return false
+        }
+        let copy: Vec<u8> = rlh_t_v38_copy_vec(data)
+        std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+            st.save_blobs.insert(key, move copy)
+            st.save_dirty = true
+            true
+        })
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        let wkey: u64 = rhk_world_blob_key()
+        let (err_w, short_w): (bool, bool) = std.sync.Shared.with_mutex<RlhFaultSaveCfg, (bool, bool)>(
+            f,
+            |mut c: RlhFaultSaveCfg| -> (bool, bool) { (c.error_world_read, c.short_world_second_read) },
+        )
+        if key == wkey && err_w {
+            return -2i64
+        }
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(
+            s,
+            |mut st: marrow.SimState| -> Option<Vec<u8>> {
+                if st.save_blobs.get_view(key) is .Some(data) {
+                    .Some(rlh_t_v38_copy_vec(data.view_of()))
+                } else {
+                    .None
+                }
+            },
+        )
+        if found is .Some(data) {
+            let total: u64 = data.len()
+            let n: u64 = if total < out.len() { total } else { out.len() }
+            let i: u64 = 0u64
+            while i < n {
+                out[i] = data[i]
+                i += 1u64
+            }
+            if key == wkey && short_w && total > 0u64 && out.len() >= total {
+                return (total - 1u64).to_i64()
+            }
+            total.to_i64()
+        } else {
+            -1i64
+        }
+    }
+    fn mark_dirty() {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.save_dirty = true
+        })
+    }
+    fn cfg_get(key: str, fallback: str) -> str {
+        if key == RHK_RSSF_ABSORBED_CFG_KEY {
+            let drop: bool = std.sync.Shared.with_mutex<RlhFaultSaveCfg, bool>(f, |mut c: RlhFaultSaveCfg| -> bool {
+                c.drop_absorbed_cfg
+            })
+            if drop {
+                return fallback.clone()
+            }
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, str>(s, |mut st: marrow.SimState| -> str {
+            st.config.lookup(key) ?? fallback.clone()
+        })
+    }
+    fn cfg_set(key: str, val: str) {
+        if key == RHK_RSSF_ABSORBED_CFG_KEY {
+            let drop: bool = std.sync.Shared.with_mutex<RlhFaultSaveCfg, bool>(f, |mut c: RlhFaultSaveCfg| -> bool {
+                c.drop_absorbed_cfg
+            })
+            if drop {
+                return
+            }
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+            st.config.insert(key.clone(), val.clone())
+        })
+    }
+}
+
+priv fn rlh_t_v38_encode_rssf(pairs: [(u64, i64)]) -> Vec<u8> {
+    let n: u64 = pairs.len()
+    let raw: Vec<u8> = Vec.filled<u8>(8u64 + n * 16u64, 0u8)
+    let buf: [u8] = raw.view_of_mut()
+    wire.put_u32_le(mut buf, 0u64, RHK_EXT_SHORTFALLS_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 8u64 + i * 16u64
+        wire.put_u64_le(mut buf, off, pairs[i].0)
+        wire.put_u64_le(mut buf, off + 8u64, pairs[i].1.to_u64())
+        i += 1u64
+    }
+    raw
+}
+
+priv fn rlh_t_v38_blob_snapshot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: u64) -> Vec<u8> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(sim, |mut st: marrow.SimState| -> Vec<u8> {
+        if st.save_blobs.get_view(key) is .Some(data) {
+            rlh_t_v38_copy_vec(data.view_of())
+        } else {
+            Vec.new<u8>()
+        }
+    })
+}
+
+priv fn rlh_t_v38_jei_world() -> RsLiveState {
+    let st: RsLiveState = RsLiveState.new()
+    let _: u32 = RsNodePool.add_controller(mut st.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+    st.world.network_active = true
+    let disk: storage.StorageDisk = storage.StorageDisk.new(10u64, 20u64, storage.KIND_MASK_ITEM, storage.DISK_ITEM_1K)
+    let _ = storage.StorageNetwork.mount_disk(mut st.world.storage, move disk)
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 0i32, RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE)
+    RsWorld.rebuild_network_graph(mut st.world)
+    assert rs_handle_block_interact(mut st, 0i32, 2i32, 64i32, 0i32).is_some()
+    st
+}
+
+test "rs_v38_failed_hydration_preserves_world_and_retries" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg)
+    let pid: u32 = 1u32
+    let _peid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 5.5f64, y: 65.0f64, z: 5.5f64 })
+    let h_grid: u64 = rs_canonical_block_key(RS_GRID, RS_COLOR_DEFAULT_NETWORK).id_hash
+
+    // Build a valid world whose compressed save blob exceeds the 64 KiB initial read buffer.
+    let seed: RsLiveState = RsLiveState.new()
+    let _: u32 = RsNodePool.add_controller(mut seed.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+    assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_GRID, RS_COLOR_LIGHT_BLUE)
+    let hbuf: [u8; 8] = [0u8; 8]
+    let i: u64 = 0u64
+    while i < 7_000u64 {
+        wire.put_u64_le(mut hbuf, 0u64, i + 1u64)
+        let hv: u64 = std.hash.fnv1a(hbuf)
+        let amt: i64 = (hv & 0x3FFF_FFFFu64).to_i64() + 1i64
+        let rk: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, (100u64 + i).to_u32(), (hv & 0xFFFFu64).to_u32())
+        seed.world.overflow_items.push((rk.bits, amt))
+        i += 1u64
+    }
+    let wkey: u64 = rhk_world_blob_key()
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.Save = RlhFaultSave(sim, fcfg) } {
+            reset_rs_live_state()
+            assert rs_hooks_world_save(seed)
+            let orig_blob: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+            assert orig_blob.len() > RHK_INITIAL_LOAD_BUF
+
+            // Inject a short second read during an in-range lazy grid interaction.
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.short_world_second_read = true
+                c.world_save_calls = 0u64
+            })
+            marrow.sim_set_camera_pose(sim, rlh_t_v28_cam(0i32, 5.5f64, 65.0f64, 5.5f64))
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 5i32, 64i32, 5i32, 0u32, pid, h_grid, 0u64, 0u32))
+            assert !on_block_interact()
+            let snap_fail: RsLiveSnapshot = rs_live_state_snapshot()
+            assert snap_fail.present && !snap_fail.has_world && !snap_fail.dirty && snap_fail.node_count == 0u32
+
+            // Block placement and save are both rejected while hydration stays failed.
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 6i32, 64i32, 6i32, 0u32, pid, h_grid, 0u64, 0u32))
+            assert !on_block_place()
+            assert !on_world_save()
+            let writes_during_fail: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.world_save_calls
+            })
+            assert writes_during_fail == 0u64
+
+            // Restore reads and save: retries hydration and preserves the stored blob without overwriting.
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.short_world_second_read = false
+            })
+            assert on_world_save()
+            let writes_after_restore: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.world_save_calls
+            })
+            assert writes_after_restore == 0u64
+            let after_blob: Vec<u8> = rlh_t_v38_blob_snapshot(sim, wkey)
+            assert std.bytes.eq(orig_blob.view_of(), after_blob.view_of())
+
+            // Reset box, fail again, restore, and retry via on_block_interact: loads original 2 nodes + adds grid.
+            reset_rs_live_state()
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.short_world_second_read = true
+            })
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 5i32, 64i32, 5i32, 0u32, pid, h_grid, 0u64, 0u32))
+            assert !on_block_interact()
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.short_world_second_read = false
+            })
+            assert on_block_interact()
+            assert rs_live_state_snapshot().node_count == 3u32
+            assert on_world_save()
+            let chk: RsLiveState = RsLiveState.new()
+            assert rs_hooks_world_load(mut chk)
+            assert chk.world.overflow_items.len() == 7_000u64
+            assert RsNodePool.find_at(chk.world.nodes, 0i32, 0i32, 64i32, 0i32).is_some()
+            assert RsNodePool.find_at(chk.world.nodes, 0i32, 1i32, 64i32, 0i32).is_some()
+            assert RsNodePool.find_at(chk.world.nodes, 0i32, 5i32, 64i32, 5i32).is_some()
+
+            // Non-absent read error (-2) on fresh box also blocks interact and save.
+            reset_rs_live_state()
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.error_world_read = true
+                c.world_save_calls = 0u64
+            })
+            assert !on_world_save()
+            assert !on_block_interact()
+            assert !on_world_save()
+            let err_writes: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.world_save_calls
+            })
+            assert err_writes == 0u64
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_v38_shortfall_save_failure_and_legacy_rssf_migration" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.Save = RlhFaultSave(sim, fcfg) } {
+            // A. New saves persist shortfalls atomically in world envelope tag 24 with zero RSSF writes.
+            reset_rs_live_state()
+            let st_a: RsLiveState = RsLiveState.new()
+            st_a.world.ext_withdrawal_shortfalls.push((iron.bits, 5i64))
+            let _: u64 = rhk_create_live_box(move st_a, true, true)
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = true
+                c.rssf_save_calls = 0u64
+            })
+            assert on_world_save()
+            let rssf_calls_a: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.rssf_save_calls
+            })
+            assert rssf_calls_a == 0u64
+            reset_rs_live_state()
+            assert on_world_load()
+            let got_a: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got_a.len() == 1u64 && rlh_bag_get(got_a.view_of(), iron.bits) == 5i64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_world_save = true
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_world_save = false
+            })
+            assert on_world_save()
+            assert !rs_live_state_snapshot().dirty
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+
+            // B. Legacy RSSF clear rejected after collect (even without absorbed cfg): save fails, dirty kept, retry clears.
+            let clean_b: RsLiveState = RsLiveState.new()
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = false
+                c.drop_absorbed_cfg = false
+            })
+            assert rs_hooks_world_save(clean_b)
+            let legacy_b: Vec<u8> = rlh_t_v38_encode_rssf([(iron.bits, 4i64)])
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy_b.view_of())
+            assert on_world_load()
+            assert rlh_bag_get(rs_hooks_take_external_withdrawal_shortfalls().view_of(), iron.bits) == 4i64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = true
+                c.drop_absorbed_cfg = true
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = false
+                c.drop_absorbed_cfg = false
+            })
+            assert on_world_save()
+            assert !rs_live_state_snapshot().dirty
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+
+            // C. Legacy RSSF clear rejected before collect: reload before retry neither double-counts nor loses.
+            let clean_c: RsLiveState = RsLiveState.new()
+            assert rs_hooks_world_save(clean_c)
+            let legacy_c: Vec<u8> = rlh_t_v38_encode_rssf([(iron.bits, 7i64)])
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy_c.view_of())
+            assert on_world_load()
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = true
+                c.drop_absorbed_cfg = false
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_live_state_snapshot().dirty
+            let got_c: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got_c.len() == 1u64 && rlh_bag_get(got_c.view_of(), iron.bits) == 7i64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = false
+            })
+            assert on_world_save()
+            assert !rs_live_state_snapshot().dirty
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+
+            // D. Legacy RSSF clear rejected after collect with absorbed cfg: reload before retry does not replay.
+            let clean_d: RsLiveState = RsLiveState.new()
+            assert rs_hooks_world_save(clean_d)
+            let legacy_d: Vec<u8> = rlh_t_v38_encode_rssf([(iron.bits, 3i64)])
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy_d.view_of())
+            assert on_world_load()
+            assert rlh_bag_get(rs_hooks_take_external_withdrawal_shortfalls().view_of(), iron.bits) == 3i64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = true
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_live_state_snapshot().dirty
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = false
+            })
+            assert on_world_save()
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_v38_shortfall_no_truncation_and_codec_limit" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg)
+    let count: u64 = RS_MAX_PENDING_DELTAS + 1u64
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.Save = RlhFaultSave(sim, fcfg) } {
+            // 1. Tag 24 bag with 4,097 distinct positive entries round-trips across on_world_save without truncation.
+            reset_rs_live_state()
+            let seed: RsLiveState = RsLiveState.new()
+            let _: u32 = RsNodePool.add_controller(mut seed.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+            let ext_chest: resource.Inventory = resource.Inventory.new(1u64, 64i64)
+            seed.ext_invs.push(move ext_chest)
+            let _ = RsWorld.mount_external_storage(
+                mut seed.world,
+                0i32, 1i32, 64i32, 0i32,
+                RS_COLOR_GRAY,
+                202u32,
+                0u32,
+                0i32,
+                storage.ACCESS_BOTH,
+                seed.ext_invs[0u64],
+            )
+            let expected_sum: i64 = 0i64
+            let i: u64 = 0u64
+            while i < count {
+                let rk: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, (1000u64 + i).to_u32(), 0u32)
+                let amt: i64 = (i + 1u64).to_i64()
+                seed.world.ext_withdrawal_shortfalls.push((rk.bits, amt))
+                expected_sum += amt
+                i += 1u64
+            }
+            assert rs_hooks_world_save(seed)
+            assert on_world_load()
+            // Force a dirty write through on_world_save after flush.
+            let h_ctrl: u64 = rs_canonical_block_key(RS_CONTROLLER, RS_COLOR_DEFAULT_NETWORK).id_hash
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(20u16, 0i32, 4i32, 64i32, 4i32, 0u32, 1u32, h_ctrl, 0u64, 0u32))
+            assert on_block_place()
+            assert on_world_save()
+            reset_rs_live_state()
+            assert on_world_load()
+            let got: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got.len() == count
+            let actual_sum: i64 = 0i64
+            let last_key: u64 = resource.key_new(resource.ResourceKind.Item, (1000u64 + count - 1u64).to_u32(), 0u32).bits
+            let saw_last: bool = false
+            i = 0u64
+            while i < got.len() {
+                actual_sum += got[i].1
+                if got[i].0 == last_key && got[i].1 == count.to_i64() {
+                    saw_last = true
+                }
+                i += 1u64
+            }
+            assert actual_sum == expected_sum && saw_last
+
+            // 2. Legacy RSSF with 4,097 entries also migrates intact into tag 24.
+            let clean: RsLiveState = RsLiveState.new()
+            assert rs_hooks_world_save(clean)
+            let legacy_pairs: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(count)
+            i = 0u64
+            while i < count {
+                let rk: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, (10_000u64 + i).to_u32(), 0u32)
+                legacy_pairs.push((rk.bits, (i + 1u64).to_i64()))
+                i += 1u64
+            }
+            let legacy_raw: Vec<u8> = rlh_t_v38_encode_rssf(legacy_pairs.view_of())
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy_raw.view_of())
+            assert on_world_load()
+            assert on_world_save()
+            reset_rs_live_state()
+            assert on_world_load()
+            let got_leg: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got_leg.len() == count
+
+            // 3. Exceeding RSW_MAX_EXT_SHORTFALLS (65,537) or holding an invalid entry rejects save before writing.
+            let base: RsLiveState = RsLiveState.new()
+            let _: u32 = RsNodePool.add_controller(mut base.world.nodes, 0i32, 9i32, 64i32, 9i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+            base.world.ext_withdrawal_shortfalls.push((iron.bits, 2i64))
+            assert rs_hooks_world_save(base)
+
+            let over: RsLiveState = RsLiveState.new()
+            i = 0u64
+            while i <= RSW_MAX_EXT_SHORTFALLS {
+                let rk: resource.ResourceKey = resource.key_new(
+                    resource.ResourceKind.Item,
+                    (1u64 + (i / 1024u64)).to_u32(),
+                    (i % 1024u64).to_u32(),
+                )
+                over.world.ext_withdrawal_shortfalls.push((rk.bits, 1i64))
+                i += 1u64
+            }
+            let _: u64 = rhk_create_live_box(move over, true, true)
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg, |mut c: RlhFaultSaveCfg| {
+                c.world_save_calls = 0u64
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            let bad_writes: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.world_save_calls
+            })
+            assert bad_writes == 0u64
+
+            let zero_amt: RsLiveState = RsLiveState.new()
+            zero_amt.world.ext_withdrawal_shortfalls.push((iron.bits, 0i64))
+            assert !rs_hooks_world_save(zero_amt)
+            let zero_writes: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.world_save_calls
+            })
+            assert zero_writes == 0u64
+
+            reset_rs_live_state()
+            assert on_world_load()
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert RsNodePool.find_at(bv.state.world.nodes, 0i32, 9i32, 64i32, 9i32).is_some()
+                    rhk_release_live_box(handle, persisted, move bv)
+                },
+                _ => assert false,
+            }
+            assert rlh_bag_get(rs_hooks_take_external_withdrawal_shortfalls().view_of(), iron.bits) == 2i64
+            on_shutdown()
+        }
+    }
+}
+
+test "rs_v38_failed_handheld_writeback_preserves_open_session" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _peid = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.5f64, z: 0.5f64 })
+    let h_cg: u64 = rs_canonical_block_key(RS_CRAFTING_GRID, RS_COLOR_DEFAULT_NETWORK).id_hash
+    let pg_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8)
+    let pg_hash: u64 = pg_ck.id_hash
+    let wg_ck: content.CanonicalKey = rs_canonical_item_key(RS_WIRELESS_GRID)
+    let wg_hash: u64 = wg_ck.id_hash
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_rs_live_state()
+        let seed: RsLiveState = RsLiveState.new()
+        let _: u32 = RsNodePool.add_controller(mut seed.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_WIRELESS_TRANSMITTER, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_CRAFTING_GRID, RS_COLOR_DEFAULT_NETWORK)
+        seed.world.network_active = true
+        let wt: WirelessTerminal = WirelessTerminal.new(.Grid, false)
+        WirelessTerminal.bind(mut wt, 0i32, 1i32, 64i32, 0i32)
+        let _: i64 = WirelessTerminal.charge(mut wt, 1_000i64)
+        let .Some(wg_mid) = rs_intern_wireless_terminal(mut seed.components, wt) else {
+            assert false
+            return
+        }
+        assert component.ComponentInternTable.retain(mut seed.components, wg_mid)
+        assert rs_hooks_world_save(seed)
+        assert on_world_load()
+
+        // Open block CraftingGrid at (2, 64, 0) and place 5 iron in matrix slot 36.
+        marrow.sim_set_camera_pose(sim, rlh_t_v28_cam(0i32, 2.5f64, 64.5f64, 0.5f64))
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 2i32, 64i32, 0i32, 0u32, pid, h_cg, 0u64, 0u32))
+        assert on_block_interact()
+        let prev_sid: u32 = 0u32
+        let prev_srev: u32 = 0u32
+        let prev_state_rev: u32 = 0u32
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                let b_opt: Option<RsScreenBinding> = std.mem.replace(mut bv.state.active_core_binding, Option<RsScreenBinding>.None)
+                match b_opt {
+                    .Some(b) => {
+                        let _: bool = storage.ContainerSession.set_slot(
+                            mut b.session,
+                            36u16,
+                            storage.SlotStack.new(iron.bits, 5i32, 64i32, 0u32),
+                        )
+                        bv.state.rlh_cg_matrix_keys[0u64] = iron.bits
+                        bv.state.active_core_binding = .Some(move b)
+                    },
+                    .None => assert false,
+                }
+                match net.ScreenSessionTable.get(bv.state.sessions, pid.to_u64()) {
+                    .Some(ss) => {
+                        prev_sid = ss.screen_id
+                        prev_srev = ss.revision
+                    },
+                    .None => assert false,
+                }
+                prev_state_rev = bv.state.screen_rev
+                rhk_release_live_box(handle, persisted, move bv)
+            },
+            _ => assert false,
+        }
+        let screens_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.screens.len()
+        })
+
+        // Two identical blank PortableGrid stacks in hotbar slots 0 and 1 -> ambiguous writeback returns FAIL.
+        let pg_stack: marrow.StackHandle = marrow.StackHandle {
+            key: rs_canonical_to_resource_key(pg_ck, component.META_ID_EMPTY)
+            amount: 1i64
+            aux_val: 0u64
+        }
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, pg_stack)
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, pg_stack)
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(35u16, 0i32, 0i32, 0i32, 0i32, 0u32, pid, 0u64, pg_hash, component.META_ID_EMPTY))
+        assert on_item_action() == RS_ACTION_RES_FAIL
+
+        // Also try two identical charged WirelessGrid stacks in hotbar slots 2 and 3 -> returns FAIL.
+        let wg_stack: marrow.StackHandle = marrow.StackHandle {
+            key: rs_canonical_to_resource_key(wg_ck, wg_mid)
+            amount: 1i64
+            aux_val: wg_mid.to_u64()
+        }
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, wg_stack)
+        assert marrow.WorldWrite.set_player_slot(pid, 3u16, wg_stack)
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(35u16, 0i32, 0i32, 0i32, 0i32, 0u32, pid, 0u64, wg_hash, wg_mid))
+        assert on_item_action() == RS_ACTION_RES_FAIL
+
+        // Host opened no new screen, and original CraftingGrid session + matrix + components are untouched.
+        let screens_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.screens.len()
+        })
+        assert screens_after == screens_before
+        match rhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let bv: RhkLiveBox = move slot
+                assert bv.state.active_screen == RsActiveScreen.Grid
+                assert bv.state.grid_kind == RsGridKind.Crafting
+                assert !bv.state.active_screen_wireless
+                assert bv.state.screen_rev == prev_state_rev
+                assert bv.state.active_device_binding.is_none()
+                assert !bv.active_handheld_is_portable
+                assert bv.state.rlh_cg_matrix_keys[0u64] == iron.bits
+                assert component.ComponentInternTable.len(bv.state.components) == 1u64
+                assert component.ComponentInternTable.refcount(bv.state.components, wg_mid) == 2u32
+                match net.ScreenSessionTable.get(bv.state.sessions, pid.to_u64()) {
+                    .Some(ss) => {
+                        assert ss.screen_id == prev_sid
+                        assert ss.revision == prev_srev
+                        assert ss.bx == 2i32 && ss.by == 64i32 && ss.bz == 0i32
+                        assert ss.schema_hash == RS_SCREEN_SCHEMA_BLOCK
+                    },
+                    .None => assert false,
+                }
+                match bv.state.active_core_binding {
+                    .Some(b) => {
+                        assert b.screen == RsCoreScreen.CraftingGrid
+                        assert b.session.slots[36u64].count == 5i32
+                        assert b.session.slots[36u64].item_hash == iron.bits
+                    },
+                    .None => assert false,
+                }
+                rhk_release_live_box(handle, persisted, move bv)
+            },
+            _ => assert false,
+        }
+
+        // Removing the duplicate PortableGrid stack allows writeback and commits the screen switch.
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.stack_handle_empty())
+        marrow.sim_set_event_context(sim, rlh_t_v28_ev(35u16, 0i32, 0i32, 0i32, 0i32, 0u32, pid, 0u64, pg_hash, component.META_ID_EMPTY))
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert rs_live_state_snapshot().active_screen_id == rs_screen_id(RsActiveScreen.PortableGrid)
+        on_shutdown()
+    }
+}
+
+test "rs_v38_jei_reusable_reservation_and_short_extract_rollback" {
+    let x: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 400u32, 0u32)
+    let x1: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 1u32)
+    let x2: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 2u32)
+    let out_item: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 402u32, 0u32)
+    let st: RsLiveState = rlh_t_v38_jei_world()
+    let reuse_x: craft.Ingredient = craft.Ingredient {
+        key_or_tag: x.bits
+        is_tag: false
+        match_meta: true
+        reusable: true
+        count: 1i64
+    }
+    let tag_id: u64 = 0x5555_1234u64
+    craft.TagStore.add_member(mut st.world.tags, tag_id, x.bits)
+    craft.TagStore.build(mut st.world.tags)
+    let reuse_tag: craft.Ingredient = craft.Ingredient {
+        key_or_tag: tag_id
+        is_tag: true
+        match_meta: true
+        reusable: true
+        count: 1i64
+    }
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 901u32, .Shapeless, [reuse_x, craft.Ingredient.item(x.bits, 1i64)], [craft.Output.guaranteed(out_item.bits, 1i64)], "R1")
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 902u32, .Shapeless, [craft.Ingredient.item(x.bits, 1i64), reuse_x], [craft.Output.guaranteed(out_item.bits, 1i64)], "R2")
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 903u32, .Shapeless, [reuse_x, craft.Ingredient.item(x.bits, 2i64)], [craft.Output.guaranteed(out_item.bits, 1i64)], "R3")
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 904u32, .Shapeless, [reuse_tag, craft.Ingredient.item(x.bits, 1i64)], [craft.Output.guaranteed(out_item.bits, 1i64)], "R4")
+    let f1: craft.Ingredient = craft.Ingredient { key_or_tag: x1.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }
+    let f2: craft.Ingredient = craft.Ingredient { key_or_tag: x2.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 905u32, .Shapeless, [f1, f2], [craft.Output.guaranteed(out_item.bits, 1i64)], "R5")
+    craft.RecipeIndex.build(mut st.world.recipes)
+
+    // A/B/E: 1 X available cannot satisfy (1 reusable X + 1 consumed X) in either order or via tag.
+    assert resource.Inventory.insert(mut st.player_inv, x, 1i64, false) == 1i64
+    let rids: [u32; 3] = [901u32, 902u32, 904u32]
+    let ri: u64 = 0u64
+    while ri < 3u64 {
+        let rev: u32 = match st.active_core_binding { .Some(b) => b.session.screen_rev, .None => 0u32 }
+        let res: net.JeiTransferResultS2c = rs_handle_jei_transfer_v2(
+            mut st,
+            net.JeiTransferC2sV2 {
+                player_entity_id: st.local_session_player_id,
+                screen_id: RS_SCREEN_CRAFTING_GRID,
+                screen_rev: rev,
+                recipe_id: rids[ri],
+                category_hash: 0u64,
+                mode: .CraftOne,
+                allow_partial_ghost: false,
+            },
+            0i32, 2.5f64, 64.5f64, 0.5f64,
+        )
+        assert res.status == .MissingIngredients && res.craft_count == 0u32 && !res.changed
+        assert resource.Inventory.count_of(st.player_inv, x, true) == 1i64
+        match st.active_core_binding {
+            .Some(b) => {
+                assert storage.SlotStack.is_empty(b.session.slots[36u64])
+                assert storage.SlotStack.is_empty(b.session.slots[37u64])
+                assert storage.SlotStack.is_empty(b.session.slots[45u64])
+            },
+            .None => assert false,
+        }
+        ri += 1u64
+    }
+
+    // C: 2 X available cannot satisfy (1 reusable X + 2 consumed X).
+    assert resource.Inventory.insert(mut st.player_inv, x, 1i64, false) == 1i64
+    let rev_c: u32 = match st.active_core_binding { .Some(b) => b.session.screen_rev, .None => 0u32 }
+    let res_c: net.JeiTransferResultS2c = rs_handle_jei_transfer_v2(
+        mut st,
+        net.JeiTransferC2sV2 {
+            player_entity_id: st.local_session_player_id,
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev_c,
+            recipe_id: 903u32,
+            category_hash: 0u64,
+            mode: .CraftOne,
+            allow_partial_ghost: false,
+        },
+        0i32, 2.5f64, 64.5f64, 0.5f64,
+    )
+    assert res_c.status == .MissingIngredients && res_c.craft_count == 0u32 && !res_c.changed
+    assert resource.Inventory.count_of(st.player_inv, x, true) == 2i64
+
+    // D: 5 X available satisfies CraftAll of (1 reusable X + 2 consumed X) for 2 batches (1 + 4 = 5).
+    assert storage.StorageNetwork.insert(mut st.world.storage, x, 3i64, false) == 3i64
+    let rev_d: u32 = match st.active_core_binding { .Some(b) => b.session.screen_rev, .None => 0u32 }
+    let res_d: net.JeiTransferResultS2c = rs_handle_jei_transfer_v2(
+        mut st,
+        net.JeiTransferC2sV2 {
+            player_entity_id: st.local_session_player_id,
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev_d,
+            recipe_id: 903u32,
+            category_hash: 0u64,
+            mode: .CraftAll,
+            allow_partial_ghost: false,
+        },
+        0i32, 2.5f64, 64.5f64, 0.5f64,
+    )
+    assert res_d.status == .Ok && res_d.craft_count == 2u32
+    match st.active_core_binding {
+        .Some(b) => {
+            assert b.session.slots[36u64].count == 1i32
+            assert b.session.slots[37u64].count == 4i32
+            assert b.session.slots[45u64].count == 1i32
+        },
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(st.world.storage, x) == 0i64
+    assert resource.Inventory.count_of(st.player_inv, x, true) == 0i64
+
+    // F: Short extraction (two distinct fuzzy keys competing for a single X@1) rolls back before publishing output.
+    let st_p: RsLiveState = rlh_t_v38_jei_world()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st_p.world.recipes, 905u32, .Shapeless, [f1, f2], [craft.Output.guaranteed(out_item.bits, 1i64)], "R5")
+    craft.RecipeIndex.build(mut st_p.world.recipes)
+    assert resource.Inventory.insert(mut st_p.player_inv, x1, 1i64, false) == 1i64
+    let rev_p: u32 = match st_p.active_core_binding { .Some(b) => b.session.screen_rev, .None => 0u32 }
+    let res_p: net.JeiTransferResultS2c = rs_handle_jei_transfer_v2(
+        mut st_p,
+        net.JeiTransferC2sV2 {
+            player_entity_id: st_p.local_session_player_id,
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev_p,
+            recipe_id: 905u32,
+            category_hash: 0u64,
+            mode: .CraftOne,
+            allow_partial_ghost: false,
+        },
+        0i32, 2.5f64, 64.5f64, 0.5f64,
+    )
+    assert res_p.status == .MissingIngredients && res_p.craft_count == 0u32
+    assert resource.Inventory.count_of(st_p.player_inv, x1, true) == 1i64
+    match st_p.active_core_binding {
+        .Some(b) => {
+            assert storage.SlotStack.is_empty(b.session.slots[36u64])
+            assert storage.SlotStack.is_empty(b.session.slots[37u64])
+            assert storage.SlotStack.is_empty(b.session.slots[45u64])
+        },
+        .None => assert false,
+    }
+
+    let st_s: RsLiveState = rlh_t_v38_jei_world()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st_s.world.recipes, 905u32, .Shapeless, [f1, f2], [craft.Output.guaranteed(out_item.bits, 1i64)], "R5")
+    craft.RecipeIndex.build(mut st_s.world.recipes)
+    assert storage.StorageNetwork.insert(mut st_s.world.storage, x1, 1i64, false) == 1i64
+    let rev_s: u32 = match st_s.active_core_binding { .Some(b) => b.session.screen_rev, .None => 0u32 }
+    let res_s: net.JeiTransferResultS2c = rs_handle_jei_transfer_v2(
+        mut st_s,
+        net.JeiTransferC2sV2 {
+            player_entity_id: st_s.local_session_player_id,
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev_s,
+            recipe_id: 905u32,
+            category_hash: 0u64,
+            mode: .CraftOne,
+            allow_partial_ghost: false,
+        },
+        0i32, 2.5f64, 64.5f64, 0.5f64,
+    )
+    assert res_s.status == .MissingIngredients && res_s.craft_count == 0u32
+    assert storage.StorageNetwork.get(st_s.world.storage, x1) == 1i64
+    match st_s.active_core_binding {
+        .Some(b) => {
+            assert storage.SlotStack.is_empty(b.session.slots[36u64])
+            assert storage.SlotStack.is_empty(b.session.slots[37u64])
+            assert storage.SlotStack.is_empty(b.session.slots[45u64])
+        },
+        .None => assert false,
     }
 }

@@ -585,7 +585,6 @@ pub struct RsLiveState {
     priv rlh_player_uuid_map: Map<u64, u32>
     priv rlh_player_uuid_vals: Vec<(u64, u64)>
     priv rlh_ext_debited: Vec<(u64, i64)>
-    priv rlh_ext_shortfalls: Vec<(u64, i64)>
 }
 
 /// Returns `true` when `screen` is one of the 10 device screens in `device_screens.blood`.
@@ -1257,7 +1256,6 @@ pub fn RsLiveState.new() -> RsLiveState {
         rlh_player_uuid_map: Map.new<u64, u32>()
         rlh_player_uuid_vals: Vec.new<(u64, u64)>()
         rlh_ext_debited: Vec.new<(u64, i64)>()
-        rlh_ext_shortfalls: Vec.new<(u64, i64)>()
     }
 }
 
@@ -2533,19 +2531,9 @@ pub fn drain_rs_storage_deltas(mut st: RsLiveState) -> Vec<StorageDelta> {
 }
 
 /// Drains and returns accumulated `(key_bits, amount)` external-storage withdrawal shortfalls
-/// recorded during live syncs and confirmed flushes (including any pending shortfalls still held
-/// on `st.world`), leaving both shortfall bags empty.
+/// recorded during live syncs and confirmed flushes on `st.world`, leaving the bag empty.
 pub fn drain_rs_external_withdrawal_shortfalls(mut st: RsLiveState) -> Vec<(u64, i64)> {
-    rlh_drain_world_shortfalls(mut st)
-    let n: u64 = st.rlh_ext_shortfalls.len()
-    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
-    let i: u64 = 0u64
-    while i < n {
-        out.push(st.rlh_ext_shortfalls[i])
-        i += 1u64
-    }
-    st.rlh_ext_shortfalls.clear()
-    out
+    RsWorld.take_external_withdrawal_shortfalls(mut st.world)
 }
 
 /// Drains and returns accumulated `(key_bits, amount)` physically debited external-storage
@@ -2571,18 +2559,10 @@ pub fn rs_flush_external_storages_confirmed(
     mut shortfalls: Vec<(u64, i64)>,
 ) {
     rlh_flush_ext_storages(mut st)
-    let di: u64 = 0u64
-    while di < st.rlh_ext_debited.len() {
-        rlh_bag_add(mut debited, st.rlh_ext_debited[di].0, st.rlh_ext_debited[di].1)
-        di += 1u64
-    }
+    let _: bool = rlh_merge_shortfalls_into(mut debited, st.rlh_ext_debited.view_of())
     st.rlh_ext_debited.clear()
-    let si: u64 = 0u64
-    while si < st.rlh_ext_shortfalls.len() {
-        rlh_bag_add(mut shortfalls, st.rlh_ext_shortfalls[si].0, st.rlh_ext_shortfalls[si].1)
-        si += 1u64
-    }
-    st.rlh_ext_shortfalls.clear()
+    let world_sf: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut st.world)
+    let _: bool = rlh_merge_shortfalls_into(mut shortfalls, world_sf.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -3134,57 +3114,72 @@ pub fn step_rs_server_tick(mut st: RsLiveState) {
 // Revision-Gated Screen Click Handling
 // ---------------------------------------------------------------------------
 
-priv fn rlh_bag_total(bag: [(u64, i64)]) -> i64 {
-    let sum: i64 = 0i64
-    let i: u64 = 0u64
-    while i < bag.len() {
-        sum = resource.sat_add_i64(sum, bag[i].1)
-        i += 1u64
+priv fn rlh_merge_shortfalls_into(mut dst: Vec<(u64, i64)>, src: [(u64, i64)]) -> bool {
+    if src.len() == 0u64 {
+        return false
     }
-    sum
-}
-
-priv fn rlh_drain_world_shortfalls(mut st: RsLiveState) {
-    let world_sf: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut st.world)
-    let i: u64 = 0u64
-    while i < world_sf.len() {
-        if world_sf[i].1 > 0i64 {
-            rlh_bag_add(mut st.rlh_ext_shortfalls, world_sf[i].0, world_sf[i].1)
+    let added: bool = false
+    if dst.len() <= 16u64 && src.len() <= 16u64 {
+        let i: u64 = 0u64
+        while i < src.len() {
+            if src[i].1 > 0i64 {
+                rlh_bag_add(mut dst, src[i].0, src[i].1)
+                added = true
+            }
+            i += 1u64
         }
-        i += 1u64
+        return added
     }
+    let idx: Map<u64, u64> = Map.new<u64, u64>()
+    let di: u64 = 0u64
+    while di < dst.len() {
+        idx.insert(dst[di].0, di)
+        di += 1u64
+    }
+    let si: u64 = 0u64
+    while si < src.len() {
+        let k: u64 = src[si].0
+        let amt: i64 = src[si].1
+        if amt > 0i64 {
+            match idx.get_cloned(k) {
+                .Some(pos) => {
+                    dst[pos] = (k, resource.sat_add_i64(dst[pos].1, amt))
+                }
+                .None => {
+                    let pos: u64 = dst.len()
+                    dst.push((k, amt))
+                    idx.insert(k, pos)
+                }
+            }
+            added = true
+        }
+        si += 1u64
+    }
+    added
 }
 
 priv fn rlh_flush_ext_storages_tracked(mut st: RsLiveState) -> bool {
-    let before_db: i64 = rlh_bag_total(st.rlh_ext_debited.view_of())
-    let before_sf: i64 = rlh_bag_total(st.rlh_ext_shortfalls.view_of())
-    if st.world.nodes.ext_node.len() > 0u64 {
-        let debited: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
-        let shortfalls: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
-        RsWorld.flush_external_storages_confirmed(
-            mut st.world,
-            mut st.ext_invs.view_of_mut(),
-            mut debited,
-            mut shortfalls,
-        )
-        let di: u64 = 0u64
-        while di < debited.len() {
-            if debited[di].1 > 0i64 {
-                rlh_bag_add(mut st.rlh_ext_debited, debited[di].0, debited[di].1)
-            }
-            di += 1u64
-        }
-        let si: u64 = 0u64
-        while si < shortfalls.len() {
-            if shortfalls[si].1 > 0i64 {
-                rlh_bag_add(mut st.rlh_ext_shortfalls, shortfalls[si].0, shortfalls[si].1)
-            }
-            si += 1u64
-        }
+    if st.world.nodes.ext_node.len() == 0u64 {
+        return false
     }
-    rlh_drain_world_shortfalls(mut st)
-    rlh_bag_total(st.rlh_ext_debited.view_of()) != before_db
-        || rlh_bag_total(st.rlh_ext_shortfalls.view_of()) != before_sf
+    // Swap out existing shortfalls so flush_external_storages_confirmed does not re-scan up to
+    // 65,536 already-recorded keys quadratically, then merge only newly emitted entries back.
+    let existing_sf: Vec<(u64, i64)> = std.mem.replace(
+        mut st.world.ext_withdrawal_shortfalls,
+        Vec.new<(u64, i64)>(),
+    )
+    let debited: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let shortfalls: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    RsWorld.flush_external_storages_confirmed(
+        mut st.world,
+        mut st.ext_invs.view_of_mut(),
+        mut debited,
+        mut shortfalls,
+    )
+    st.world.ext_withdrawal_shortfalls = move existing_sf
+    let db_added: bool = rlh_merge_shortfalls_into(mut st.rlh_ext_debited, debited.view_of())
+    let sf_added: bool = rlh_merge_shortfalls_into(mut st.world.ext_withdrawal_shortfalls, shortfalls.view_of())
+    db_added || sf_added
 }
 
 priv fn rlh_flush_ext_storages(mut st: RsLiveState) {
@@ -3242,15 +3237,13 @@ priv fn rlh_simulate_extract_confirmed(
     if st.world.nodes.ext_node.len() == 0u64 {
         return storage.StorageNetwork.extract(mut st.world.storage, key, amount, match_meta, true)
     }
-    let avail: i64 = RsWorld.simulate_extract_with_external(
+    RsWorld.simulate_extract_with_external(
         mut st.world,
         st.ext_invs.view_of(),
         key,
         amount,
         match_meta,
     )
-    rlh_drain_world_shortfalls(mut st)
-    avail
 }
 
 priv fn rlh_extract_confirmed(
@@ -3266,15 +3259,13 @@ priv fn rlh_extract_confirmed(
         return storage.StorageNetwork.extract(mut st.world.storage, key, amount, match_meta, false)
     }
     rlh_flush_ext_storages(mut st)
-    let taken: i64 = RsWorld.extract_with_external(
+    RsWorld.extract_with_external(
         mut st.world,
         mut st.ext_invs.view_of_mut(),
         key,
         amount,
         match_meta,
     )
-    rlh_drain_world_shortfalls(mut st)
-    taken
 }
 
 priv fn rlh_cycle_redstone_node(mut pool: RsNodePool, node_id: u32) -> bool {
@@ -6897,8 +6888,9 @@ priv fn rlh_find_ingredient_key_for_transfer(
             0i64
         }
         let p_avail: i64 = resource.Inventory.count_of(st.player_inv, rk, ing.match_meta)
-        let used: i64 = if ing.reusable { 0i64 } else { rlh_bag_get(claimed, rk.bits) }
-        if resource.sat_add_i64(s_avail, p_avail) - used >= ing.count {
+        let used: i64 = rlh_bag_get(claimed, rk.bits)
+        let avail: i64 = resource.sat_add_i64(s_avail, p_avail)
+        if avail >= used && avail - used >= ing.count {
             return .Some(rk)
         }
         return .None
@@ -6915,8 +6907,9 @@ priv fn rlh_find_ingredient_key_for_transfer(
                 0i64
             }
             let p_avail: i64 = resource.Inventory.count_of(st.player_inv, rk, ing.match_meta)
-            let used: i64 = if ing.reusable { 0i64 } else { rlh_bag_get(claimed, mk) }
-            if resource.sat_add_i64(s_avail, p_avail) - used >= ing.count {
+            let used: i64 = rlh_bag_get(claimed, mk)
+            let avail: i64 = resource.sat_add_i64(s_avail, p_avail)
+            if avail >= used && avail - used >= ing.count {
                 return .Some(rk)
             }
         }
@@ -7150,6 +7143,11 @@ pub fn rs_handle_jei_transfer_v2(
         let s: u64 = 0u64
         while s < in_len {
             let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
+            if batches > 0i64 && ing.reusable {
+                step_keys[s] = slot_keys[s]
+                s += 1u64
+                continue
+            }
             match rlh_find_ingredient_key_for_transfer(mut st, can_extract_s, ing, step_claimed.view_of()) {
                 .Some(rk) => {
                     if batches > 0i64 && slot_keys[s] != rk.bits {
@@ -7157,9 +7155,7 @@ pub fn rs_handle_jei_transfer_v2(
                         break
                     }
                     step_keys[s] = rk.bits
-                    if !ing.reusable {
-                        rlh_bag_add(mut step_claimed, rk.bits, ing.count)
-                    }
+                    rlh_bag_add(mut step_claimed, rk.bits, ing.count)
                 },
                 .None => {
                     step_ok = false
@@ -7204,7 +7200,10 @@ pub fn rs_handle_jei_transfer_v2(
         return r
     }
 
-    let dirty: u32 = 0u32
+    let taken_s: [i64; 9] = [0i64; 9]
+    let taken_p: [i64; 9] = [0i64; 9]
+    let short_mask: u64 = 0u64
+    let short_count: u8 = 0u8
     let s: u64 = 0u64
     while s < in_len {
         let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
@@ -7221,21 +7220,96 @@ pub fn rs_handle_jei_transfer_v2(
         } else {
             0i64
         }
-        let total_got: i64 = got_s + got_p
-        let sid: u16 = (36u64 + s).to_u16()
-        if total_got > 0i64 {
-            let ih: u64 = rlh_slot_hash_with_meta(st, rk)
-            let mid: u32 = resource.key_meta_hash(rk)
-            let _: bool = storage.ContainerSession.set_slot(
-                mut b.session,
-                sid,
-                storage.SlotStack.new(ih, total_got.to_i32(), 64i32, mid),
-            )
-            st.rlh_cg_matrix_keys[s] = rk.bits
-        } else {
-            let _: bool = storage.ContainerSession.set_slot(mut b.session, sid, storage.SlotStack.empty())
-            st.rlh_cg_matrix_keys[s] = 0u64
+        taken_s[s] = got_s
+        taken_p[s] = got_p
+        if got_s + got_p < need {
+            short_mask = short_mask | (1u64 << s)
+            if short_count < 255u8 {
+                short_count += 1u8
+            }
+            break
         }
+        s += 1u64
+    }
+    if short_mask != 0u64 {
+        let inv_changed: bool = false
+        let ri: u64 = 0u64
+        while ri <= s && ri < in_len {
+            let rrk: resource.ResourceKey = resource.key_from_bits(slot_keys[ri])
+            let rem_p: i64 = taken_p[ri]
+            if rem_p > 0i64 {
+                let back_p: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_p, false)
+                rem_p -= back_p
+                if rem_p > 0i64 {
+                    let back_s: i64 = storage.StorageNetwork.insert(mut st.world.storage, rrk, rem_p, false)
+                    rem_p -= back_s
+                    if back_s > 0i64 {
+                        inv_changed = true
+                    }
+                }
+                if rem_p > 0i64 {
+                    rlh_bag_add(mut st.world.overflow_items, rrk.bits, rem_p)
+                    inv_changed = true
+                }
+            }
+            let rem_s: i64 = taken_s[ri]
+            if rem_s > 0i64 {
+                let back_s2: i64 = storage.StorageNetwork.insert(mut st.world.storage, rrk, rem_s, false)
+                rem_s -= back_s2
+                if rem_s > 0i64 {
+                    let back_p2: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_s, false)
+                    rem_s -= back_p2
+                    if back_p2 > 0i64 {
+                        inv_changed = true
+                    }
+                }
+                if rem_s > 0i64 {
+                    rlh_bag_add(mut st.world.overflow_items, rrk.bits, rem_s)
+                    inv_changed = true
+                }
+            }
+            ri += 1u64
+        }
+        if 45u64 < b.session.slots.len() && !storage.SlotStack.is_empty(b.session.slots[45u64]) {
+            let _: bool = storage.ContainerSession.set_slot(mut b.session, 45u16, storage.SlotStack.empty())
+            rlh_mark_session_dirty(mut b.session, 45u16)
+            inv_changed = true
+        }
+        let any_changed: bool = cleared || inv_changed
+        if any_changed {
+            rlh_sync_player_inv_to_session_front(st, mut b.session)
+            if inv_changed {
+                b.session.screen_rev = rlh_next_rev(b.session.screen_rev)
+            }
+        }
+        let rev: u32 = b.session.screen_rev
+        let dirty_rb: u32 = if any_changed { b.session.dirty_slots.len().to_u32() } else { 0u32 }
+        st.active_core_binding = .Some(move b)
+        rlh_flush_ext_storages(mut st)
+        RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+        rlh_sync_grid_from_storage(mut st)
+        if any_changed {
+            st.screen_rev = rlh_next_rev(st.screen_rev)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+        }
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .MissingIngredients, any_changed, 0u32, dirty_rb, short_mask, short_count)
+        st.last_jei_transfer_status = .Some(r.status)
+        return r
+    }
+    let dirty: u32 = 0u32
+    s = 0u64
+    while s < in_len {
+        let rk: resource.ResourceKey = resource.key_from_bits(slot_keys[s])
+        let need: i64 = slot_counts[s]
+        let sid: u16 = (36u64 + s).to_u16()
+        let ih: u64 = rlh_slot_hash_with_meta(st, rk)
+        let mid: u32 = resource.key_meta_hash(rk)
+        let _: bool = storage.ContainerSession.set_slot(
+            mut b.session,
+            sid,
+            storage.SlotStack.new(ih, need.to_i32(), 64i32, mid),
+        )
+        st.rlh_cg_matrix_keys[s] = rk.bits
         rlh_mark_session_dirty(mut b.session, sid)
         dirty += 1u32
         s += 1u64
@@ -7812,19 +7886,43 @@ pub fn rs_handle_block_place_with_meta(
     true
 }
 
-/// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` using per-stack canonical `MCP1` state interned
-/// in `st.components` at `stack_meta_id` (covering `Wrench`, `PortableGrid`, wireless terminals,
-/// `NetworkCard`, `ConfigurationCard`, `SecurityCard`, `FallbackSecurityCard`, and `Pattern`).
-///
-/// Whenever `meta_changed` is `true`, both `stack_meta_id` and `new_meta_id` remain retained so
-/// the caller can write `new_meta_id` into the held slot before finalizing via
-/// `rs_finish_handheld_meta_transition` (releasing `stack_meta_id` on commit or `new_meta_id`
-/// on write failure).
-pub fn rs_dispatch_hook_item_action_with_meta(
+priv struct RlhStagedHandheldOpen {
+    pub player_id: u64
+    pub opened_screen_id: u32
+    pub pos: world_pool.DimPos
+    pub portable_comp: Option<RsPortableGridComponent>
+}
+
+priv fn rlh_commit_staged_handheld_open(mut st: RsLiveState, move staged: RlhStagedHandheldOpen) {
+    let pid: u64 = staged.player_id
+    if staged.opened_screen_id == RS_SCREEN_PORTABLE_GRID {
+        if pid == st.local_session_player_id {
+            st.selected_device_node = Option<u32>.None
+            if staged.portable_comp is .Some(comp) {
+                RsPortableGridComponent.apply_to_state(comp, mut st.portable_grid_state)
+            }
+        }
+        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.PortableGrid, .Some(staged.pos), true)
+    } else if staged.opened_screen_id == RS_SCREEN_CRAFTING_GRID {
+        if pid == st.local_session_player_id {
+            st.grid_kind = RsGridKind.Crafting
+        }
+        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Grid, .Some(staged.pos), true)
+    } else if staged.opened_screen_id == RS_SCREEN_GRID {
+        if pid == st.local_session_player_id {
+            st.grid_kind = RsGridKind.Normal
+        }
+        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Grid, .Some(staged.pos), true)
+    } else if staged.opened_screen_id == RS_SCREEN_AUTOCRAFTING_MONITOR {
+        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Monitor, .Some(staged.pos), true)
+    }
+}
+
+priv fn rlh_dispatch_hook_item_action_staged(
     mut st: RsLiveState,
     mut frame: [u8],
     stack_meta_id: u32,
-) -> RsHandheldMetaActionResult {
+) -> (RsHandheldMetaActionResult, Option<RlhStagedHandheldOpen>) {
     let pass: RsHandheldMetaActionResult = RsHandheldMetaActionResult {
         base: RsHookItemActionResult {
             handled: false
@@ -7836,7 +7934,7 @@ pub fn rs_dispatch_hook_item_action_with_meta(
         meta_changed: false
     }
     let .Some(ctx) = rs_read_item_action_mailbox(frame) else {
-        return pass
+        return (pass, Option<RlhStagedHandheldOpen>.None)
     }
     let pid: u64 = if ctx.actor_entity != 0u64 { ctx.actor_entity } else { st.local_session_player_id }
     let (actor_hi, actor_lo): (u64, u64) = rlh_resolve_player_uuid(st, pid)
@@ -7853,16 +7951,19 @@ pub fn rs_dispatch_hook_item_action_with_meta(
             }
         }
         let _: bool = rs_write_item_action_result(mut frame, wres.action_res)
-        return RsHandheldMetaActionResult {
-            base: RsHookItemActionResult {
-                handled: wres.action_res != RS_ACTION_RES_PASS
-                action_res: wres.action_res
-                item_id: RS_WRENCH
-                opened_screen_id: 0u32
-            }
-            new_meta_id: stack_meta_id
-            meta_changed: false
-        }
+        return (
+            RsHandheldMetaActionResult {
+                base: RsHookItemActionResult {
+                    handled: wres.action_res != RS_ACTION_RES_PASS
+                    action_res: wres.action_res
+                    item_id: RS_WRENCH
+                    opened_screen_id: 0u32
+                }
+                new_meta_id: stack_meta_id
+                meta_changed: false
+            },
+            Option<RlhStagedHandheldOpen>.None,
+        )
     }
     if rlh_match_portable_grid_hash(ctx.item_hash) is .Some(pg_id) {
         let is_cr: bool = pg_id == RS_CREATIVE_PORTABLE_GRID || ctx.creative
@@ -7893,23 +7994,21 @@ pub fn rs_dispatch_hook_item_action_with_meta(
                     .None => (stack_meta_id, false),
                 }
                 let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
-                return RsHandheldMetaActionResult {
-                    base: RsHookItemActionResult {
-                        handled: true
-                        action_res: RS_ACTION_RES_SUCCESS
-                        item_id: pg_id
-                        opened_screen_id: 0u32
-                    }
-                    new_meta_id: next_id
-                    meta_changed: changed
-                }
+                return (
+                    RsHandheldMetaActionResult {
+                        base: RsHookItemActionResult {
+                            handled: true
+                            action_res: RS_ACTION_RES_SUCCESS
+                            item_id: pg_id
+                            opened_screen_id: 0u32
+                        }
+                        new_meta_id: next_id
+                        meta_changed: changed
+                    },
+                    Option<RlhStagedHandheldOpen>.None,
+                )
             }
         }
-        if pid == st.local_session_player_id {
-            st.selected_device_node = Option<u32>.None
-            RsPortableGridComponent.apply_to_state(comp, mut st.portable_grid_state)
-        }
-        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.PortableGrid, .Some(pos), true)
         let (next_id, changed): (u32, bool) = match rs_intern_portable_grid(mut st.components, comp) {
             .Some(nid) => {
                 if nid == stack_meta_id {
@@ -7924,16 +8023,25 @@ pub fn rs_dispatch_hook_item_action_with_meta(
             .None => (stack_meta_id, false),
         }
         let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
-        return RsHandheldMetaActionResult {
-            base: RsHookItemActionResult {
-                handled: true
-                action_res: RS_ACTION_RES_SUCCESS
-                item_id: pg_id
-                opened_screen_id: RS_SCREEN_PORTABLE_GRID
-            }
-            new_meta_id: next_id
-            meta_changed: changed
+        let staged_pg: RlhStagedHandheldOpen = RlhStagedHandheldOpen {
+            player_id: pid
+            opened_screen_id: RS_SCREEN_PORTABLE_GRID
+            pos: pos
+            portable_comp: .Some(move comp)
         }
+        return (
+            RsHandheldMetaActionResult {
+                base: RsHookItemActionResult {
+                    handled: true
+                    action_res: RS_ACTION_RES_SUCCESS
+                    item_id: pg_id
+                    opened_screen_id: RS_SCREEN_PORTABLE_GRID
+                }
+                new_meta_id: next_id
+                meta_changed: changed
+            },
+            .Some(move staged_pg),
+        )
     }
     let wcg_opt: Option<bool> = rlh_match_wireless_crafting_grid_hash(ctx.item_hash)
     let is_wcg: bool = wcg_opt.is_some()
@@ -7954,21 +8062,45 @@ pub fn rs_dispatch_hook_item_action_with_meta(
     if is_wcg {
         wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, ctx.item_hash)
     }
+    let staged_opt: Option<RlhStagedHandheldOpen> = Option<RlhStagedHandheldOpen>.None
     if mres.base.opened_screen_id == RS_SCREEN_GRID {
-        if is_wcg {
-            if pid == st.local_session_player_id {
-                st.grid_kind = RsGridKind.Crafting
-            }
-            let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Grid, .Some(pos), true)
-            mres.base.opened_screen_id = RS_SCREEN_CRAFTING_GRID
-        } else {
-            if pid == st.local_session_player_id {
-                st.grid_kind = RsGridKind.Normal
-            }
-            let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Grid, .Some(pos), true)
-        }
+        let full_sid: u32 = if is_wcg { RS_SCREEN_CRAFTING_GRID } else { RS_SCREEN_GRID }
+        mres.base.opened_screen_id = full_sid
+        staged_opt = .Some(RlhStagedHandheldOpen {
+            player_id: pid
+            opened_screen_id: full_sid
+            pos: pos
+            portable_comp: Option<RsPortableGridComponent>.None
+        })
     } else if mres.base.opened_screen_id == RS_SCREEN_AUTOCRAFTING_MONITOR {
-        let _: u32 = rlh_open_screen_at(mut st, pid, RsActiveScreen.Monitor, .Some(pos), true)
+        staged_opt = .Some(RlhStagedHandheldOpen {
+            player_id: pid
+            opened_screen_id: RS_SCREEN_AUTOCRAFTING_MONITOR
+            pos: pos
+            portable_comp: Option<RsPortableGridComponent>.None
+        })
+    }
+    (mres, move staged_opt)
+}
+
+/// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` using per-stack canonical `MCP1` state interned
+/// in `st.components` at `stack_meta_id` (covering `Wrench`, `PortableGrid`, wireless terminals,
+/// `NetworkCard`, `ConfigurationCard`, `SecurityCard`, `FallbackSecurityCard`, and `Pattern`).
+///
+/// Whenever `meta_changed` is `true`, both `stack_meta_id` and `new_meta_id` remain retained so
+/// the caller can write `new_meta_id` into the held slot before finalizing via
+/// `rs_finish_handheld_meta_transition` (releasing `stack_meta_id` on commit or `new_meta_id`
+/// on write failure).
+pub fn rs_dispatch_hook_item_action_with_meta(
+    mut st: RsLiveState,
+    mut frame: [u8],
+    stack_meta_id: u32,
+) -> RsHandheldMetaActionResult {
+    let (mres, staged): (RsHandheldMetaActionResult, Option<RlhStagedHandheldOpen>) =
+        rlh_dispatch_hook_item_action_staged(mut st, mut frame, stack_meta_id)
+    match staged {
+        .Some(so) => rlh_commit_staged_handheld_open(mut st, move so),
+        .None => {},
     }
     mres
 }
