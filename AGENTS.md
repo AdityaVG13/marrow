@@ -47,7 +47,7 @@ A task is **not done** until all applicable items below pass against the real co
 
 ## Hard Constraints
 - **Private Blood `--db`:** Pass a unique `--db` path under your temp directory on concurrent `blood` runs to avoid database lock contention.
-- **Portability (`blood 0.0.12` + `0.0.13`):** Follow Section 0 of `site/docs/specs/MARROW_ARCHITECTURE.md` (no `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv` on top-level items and struct fields, `.len()`, `unloaded` for declarative `marrow.blood` manifests).
+- **Portability (`blood 0.0.19`):** Follow Section 0 of `site/docs/specs/MARROW_ARCHITECTURE.md` (no `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv` on top-level items and struct fields, `.len()`, `unloaded` for declarative `marrow.blood` manifests).
 - **Windows `cdylib` safety:** Never call `FreeLibrary` on loaded Blood `--cdylib` modules on Windows; bind with `Arena.global()` in Java FFM and retire shadow-copied handles on hot reload (see `BLD-001`).
 - **Silent headless audio:** Always launch headless Minecraft runs with `ALSOFT_DRIVERS=null` (plus `tutorialStep:none`, `narrator:0`, `soundCategory_master:0.0` in the temp `options.txt`) so hidden runs never play through the user's speakers. When recording audio for a demo clip, use OpenAL Soft's `ALSOFT_DRIVERS=wave` + `ALSOFT_WAVE_OUT=<temp.wav>` (with `soundCategory_master:1.0`, `soundCategory_music:0.0`) and mux into WebM with Opus (still silent on speakers).
 - **PrismLauncher is read-only:** Never edit or delete existing PrismLauncher profiles or saves. Run tests against isolated temporary `--gameDir` folders.
