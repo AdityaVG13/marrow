@@ -11,11 +11,13 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -70,10 +72,27 @@ public final class ProxyItemFactory {
 
     private static final String INTERNAL_ITEM_FACTORY = "com/marrow/hostcore/ProxyItemFactory";
     private static final String MOJANG_WORLD_17 = "net/minecraft/world/World";
+    private static final String MOJANG_ENTITY_17 = "net/minecraft/entity/Entity";
     private static final String MOJANG_LEVEL = "net/minecraft/world/level/Level";
+    private static final String MOJANG_BLOCK_POS = "net/minecraft/core/BlockPos";
+    private static final String MOJANG_VEC3I = "net/minecraft/core/Vec3i";
+    private static final String MOJANG_DIRECTION = "net/minecraft/core/Direction";
+    private static final String MOJANG_ENTITY = "net/minecraft/world/entity/Entity";
+    private static final String MOJANG_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    private static final String MOJANG_PLAYER = "net/minecraft/world/entity/player/Player";
+    private static final String MOJANG_INTERACTION_HAND = "net/minecraft/world/InteractionHand";
+    private static final String MOJANG_ITEM_STACK = "net/minecraft/world/item/ItemStack";
     private static final String MOJANG_USE_ON_CONTEXT = "net/minecraft/world/item/context/UseOnContext";
+    private static final String DESC_BLOCK_POS = "()L" + MOJANG_BLOCK_POS + ";";
+    private static final String DESC_DIRECTION = "()L" + MOJANG_DIRECTION + ";";
+    private static final String DESC_PLAYER = "()L" + MOJANG_PLAYER + ";";
+    private static final String DESC_INTERACTION_HAND = "()L" + MOJANG_INTERACTION_HAND + ";";
+    private static final String DESC_LEVEL = "()L" + MOJANG_LEVEL + ";";
+    private static final String DESC_ITEM_STACK = "()L" + MOJANG_ITEM_STACK + ";";
     private static final MethodType MT_IS_CLIENT = MethodType.methodType(boolean.class, Object.class);
     private static final MethodType MT_GET_LEVEL = MethodType.methodType(Object.class, Object.class);
+    private static final MethodType MT_OBJ_TO_LONG = MethodType.methodType(long.class, Object.class);
+    private static final MethodType MT_OBJ_TO_INT = MethodType.methodType(int.class, Object.class);
     private static final MethodHandle NO_HANDLE = MethodHandles.constant(Object.class, null);
     private static final String[] ARMOR_SLOT_NAMES = { null, "HEAD", "CHEST", "LEGS", "FEET" };
     private static final String[] ARMOR_SUFFIXES = { "_helmet", "_chestplate", "_leggings", "_boots" };
@@ -98,8 +117,46 @@ public final class ProxyItemFactory {
                     return new ConcurrentHashMap<Integer, CachedHandle>();
                 }
             };
+    private static final ClassValue<WeakSymCache<UseOnContextHandles>> UOC_HANDLE_CACHE =
+            new ClassValue<WeakSymCache<UseOnContextHandles>>() {
+                @Override
+                protected WeakSymCache<UseOnContextHandles> computeValue(Class<?> type) {
+                    return new WeakSymCache<UseOnContextHandles>();
+                }
+            };
+    private static final ClassValue<WeakSymCache<BlockPosHandles>> BLOCK_POS_HANDLE_CACHE =
+            new ClassValue<WeakSymCache<BlockPosHandles>>() {
+                @Override
+                protected WeakSymCache<BlockPosHandles> computeValue(Class<?> type) {
+                    return new WeakSymCache<BlockPosHandles>();
+                }
+            };
+    private static final ClassValue<WeakSymCache<MethodHandle>> DIRECTION_HANDLE_CACHE =
+            new ClassValue<WeakSymCache<MethodHandle>>() {
+                @Override
+                protected WeakSymCache<MethodHandle> computeValue(Class<?> type) {
+                    return new WeakSymCache<MethodHandle>();
+                }
+            };
+    private static final ClassValue<WeakSymCache<PlayerHandles>> PLAYER_HANDLE_CACHE =
+            new ClassValue<WeakSymCache<PlayerHandles>>() {
+                @Override
+                protected WeakSymCache<PlayerHandles> computeValue(Class<?> type) {
+                    return new WeakSymCache<PlayerHandles>();
+                }
+            };
+    private static final ClassValue<WeakSymCache<MethodHandle>> ENTITY17_SNEAK_CACHE =
+            new ClassValue<WeakSymCache<MethodHandle>>() {
+                @Override
+                protected WeakSymCache<MethodHandle> computeValue(Class<?> type) {
+                    return new WeakSymCache<MethodHandle>();
+                }
+            };
+    private static final AtomicInteger USE_ON_BIND_COUNT = new AtomicInteger(0);
+    private static final ThreadLocal<UseOnTarget> CURRENT_USE_ON_TARGET = new ThreadLocal<UseOnTarget>();
     private static volatile EnergyProvider energyProvider;
     private static volatile ItemActionHandler itemActionHandler;
+    private static volatile UseOnTargetListener useOnTargetListener;
 
     private static final class CachedHandle {
         final int generation;
@@ -108,6 +165,115 @@ public final class ProxyItemFactory {
         CachedHandle(int generation, MethodHandle handle) {
             this.generation = generation;
             this.handle = handle;
+        }
+    }
+
+    private static final class WeakSymEntry<T> {
+        final WeakReference<SymbolTable> key;
+        final T value;
+
+        WeakSymEntry(SymbolTable key, T value) {
+            this.key = new WeakReference<SymbolTable>(key);
+            this.value = value;
+        }
+    }
+
+    // Per-Class cache keyed by SymbolTable identity with weak references so neither SymbolTable
+    // instances nor dynamically loaded proxy/game classes are retained across reloads.
+    private static final class WeakSymCache<T> {
+        private volatile WeakSymEntry<T> last;
+        private final WeakHashMap<SymbolTable, T> map = new WeakHashMap<SymbolTable, T>(4);
+
+        T get(SymbolTable sym) {
+            WeakSymEntry<T> e = last;
+            if (e != null && e.key.get() == sym) {
+                return e.value;
+            }
+            synchronized (map) {
+                T v = map.get(sym);
+                if (v != null) {
+                    last = new WeakSymEntry<T>(sym, v);
+                }
+                return v;
+            }
+        }
+
+        T putIfAbsent(SymbolTable sym, T value) {
+            synchronized (map) {
+                T existing = map.get(sym);
+                if (existing != null) {
+                    last = new WeakSymEntry<T>(sym, existing);
+                    return existing;
+                }
+                map.put(sym, value);
+                last = new WeakSymEntry<T>(sym, value);
+                return value;
+            }
+        }
+    }
+
+    private static final class UseOnContextHandles {
+        final MethodHandle getClickedPos;
+        final MethodHandle getClickedFace;
+        final MethodHandle getPlayer;
+        final MethodHandle getHand;
+        final MethodHandle getLevel;
+        final MethodHandle getItemInHand;
+        final MethodHandle isSecondaryUseActive;
+
+        UseOnContextHandles(
+                MethodHandle getClickedPos,
+                MethodHandle getClickedFace,
+                MethodHandle getPlayer,
+                MethodHandle getHand,
+                MethodHandle getLevel,
+                MethodHandle getItemInHand,
+                MethodHandle isSecondaryUseActive) {
+            this.getClickedPos = getClickedPos;
+            this.getClickedFace = getClickedFace;
+            this.getPlayer = getPlayer;
+            this.getHand = getHand;
+            this.getLevel = getLevel;
+            this.getItemInHand = getItemInHand;
+            this.isSecondaryUseActive = isSecondaryUseActive;
+        }
+    }
+
+    private static final class BlockPosHandles {
+        static final BlockPosHandles NONE = new BlockPosHandles(NO_HANDLE, NO_HANDLE, NO_HANDLE, NO_HANDLE);
+        final MethodHandle asLong;
+        final MethodHandle getX;
+        final MethodHandle getY;
+        final MethodHandle getZ;
+
+        BlockPosHandles(MethodHandle asLong, MethodHandle getX, MethodHandle getY, MethodHandle getZ) {
+            this.asLong = asLong;
+            this.getX = getX;
+            this.getY = getY;
+            this.getZ = getZ;
+        }
+    }
+
+    private static final class PlayerHandles {
+        final MethodHandle isShiftKeyDown;
+        final MethodHandle getMainHandItem;
+        final MethodHandle getOffhandItem;
+
+        PlayerHandles(MethodHandle isShiftKeyDown, MethodHandle getMainHandItem, MethodHandle getOffhandItem) {
+            this.isShiftKeyDown = isShiftKeyDown;
+            this.getMainHandItem = getMainHandItem;
+            this.getOffhandItem = getOffhandItem;
+        }
+    }
+
+    private static final class ExtractedUseOn {
+        static final ExtractedUseOn EMPTY = new ExtractedUseOn(UseOnTarget.EMPTY, null);
+        final UseOnTarget target;
+        final Object handObject;
+
+        ExtractedUseOn(UseOnTarget target, Object handObject) {
+            this.target = target;
+            this.handObject = handObject;
         }
     }
 
@@ -904,17 +1070,41 @@ public final class ProxyItemFactory {
     }
 
     /**
-     * Installs or clears the {@link SymbolTable} used to bind logical-side ({@code isClientSide} /
-     * {@code isRemote} and {@code UseOnContext.getLevel}) {@link MethodHandle} lookups for {@code mcCode}.
+     * Installs or clears the {@link UseOnTargetListener} invoked on server-side {@code useOn} /
+     * {@code onItemUse} dispatches immediately before {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)}.
+     */
+    public static void setUseOnTargetListener(UseOnTargetListener listener) {
+        useOnTargetListener = listener;
+    }
+
+    /**
+     * Returns the immutable {@link UseOnTarget} currently active on this thread during a
+     * {@code dispatchItemUseOn} or {@code dispatchItemUseOn17} call, or {@code null} otherwise.
+     */
+    public static UseOnTarget currentUseOnTarget() {
+        return CURRENT_USE_ON_TARGET.get();
+    }
+
+    /**
+     * Installs or clears the {@link SymbolTable} used to bind logical-side and
+     * {@code UseOnContext} {@link MethodHandle} lookups for {@code mcCode}.
      */
     public static void setSymbols(int mcCode, SymbolTable symbols) {
         Integer key = Integer.valueOf(mcCode);
         if (symbols == null) {
-            SYMBOLS_BY_VERSION.remove(key);
-        } else {
-            SYMBOLS_BY_VERSION.put(key, symbols);
+            if (SYMBOLS_BY_VERSION.remove(key) != null) {
+                SYMBOLS_GEN.incrementAndGet();
+            }
+            return;
         }
-        SYMBOLS_GEN.incrementAndGet();
+        if (SYMBOLS_BY_VERSION.put(key, symbols) != symbols) {
+            SYMBOLS_GEN.incrementAndGet();
+        }
+    }
+
+    /** Returns the cumulative number of {@code UseOnContext} binding cache misses (tests only). */
+    static int useOnBindCountForTest() {
+        return USE_ON_BIND_COUNT.get();
     }
 
     /** Clears all mutable item registries and callbacks (intended for unit tests). */
@@ -924,6 +1114,9 @@ public final class ProxyItemFactory {
         SYMBOLS_GEN.incrementAndGet();
         energyProvider = null;
         itemActionHandler = null;
+        useOnTargetListener = null;
+        CURRENT_USE_ON_TARGET.remove();
+        USE_ON_BIND_COUNT.set(0);
     }
 
     /** Trampoline: returns true when {@code ITEM_GLINT} is set on {@code defId}. */
@@ -1034,13 +1227,51 @@ public final class ProxyItemFactory {
                 success ? INTERACT_CODE_SUCCESS : INTERACT_CODE_CONSUME, false, tag, expectedType);
     }
 
+    /**
+     * Extracts an immutable {@link UseOnTarget} snapshot from a 1.21.1 or 26.1.2
+     * {@code UseOnContext} using cached {@link SymbolTable}-bound {@link MethodHandle} instances
+     * keyed by {@code sym} identity and runtime class.
+     *
+     * <p>Fails closed with {@code hasHitPos == false} when {@code sym} or {@code useOnContext} is
+     * {@code null}, {@code mcVersion == MC_1_7_10}, or required position symbols are missing or
+     * return {@code null}. Face values follow {@code Direction.get3DDataValue()}
+     * ({@code 0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST}) or {@code -1} when unavailable.
+     */
+    public static UseOnTarget extractUseOnTarget(int mcVersion, SymbolTable sym, Object useOnContext) {
+        return extractUseOnInternal(mcVersion, sym, useOnContext, null, false, null).target;
+    }
+
+    /**
+     * Builds an immutable {@link UseOnTarget} directly from 1.7.10 {@code Item.onItemUse}
+     * coordinates, resolving {@code sneaking} through a cached {@link SymbolTable}-bound
+     * {@code Entity.isSneaking()} handle when both {@code sym} and {@code player} are present.
+     */
+    public static UseOnTarget extractUseOnTarget(
+            SymbolTable sym, Object itemStack, Object player, Object world, int x, int y, int z, int side) {
+        int face = (side >= 0 && side <= 5) ? side : UseOnTarget.FACE_NONE;
+        boolean sneaking = readSneaking17(sym, player);
+        return new UseOnTarget(x, y, z, face, UseOnTarget.HAND_MAIN, sneaking, true, world, player, itemStack);
+    }
+
     /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.useOn}. */
     public static Object dispatchItemUseOn(int defId, Object useOnContext, int tag, Class<?> expectedType) {
-        Object level = resolveContextLevel(useOnContext, tag);
+        SymbolTable sym = SYMBOLS_BY_VERSION.get(Integer.valueOf(tag));
+        UseOnContextHandles uocH = (sym != null && useOnContext != null && tag != MC_1_7_10)
+                ? lookupUocHandles(useOnContext.getClass(), sym)
+                : null;
+        boolean hasMappedLevel = (uocH != null && uocH.getLevel != NO_HANDLE);
+        Object mappedLevel = hasMappedLevel ? invokeObj(uocH.getLevel, useOnContext, "UseOnContext.getLevel") : null;
+        Object level = hasMappedLevel ? mappedLevel : resolveContextLevel(useOnContext, tag);
         if (isClientSide(level, tag)) {
             return null;
         }
-        int flags = invokeItemAction(defId, ACTION_USE_ON, level, null, null, null, useOnContext, 0, 0, 0, -1, tag);
+        ExtractedUseOn extracted = (uocH != null)
+                ? extractUseOnInternal(tag, sym, useOnContext, uocH, hasMappedLevel, mappedLevel)
+                : ExtractedUseOn.EMPTY;
+        UseOnTarget target = extracted.target;
+        int flags = invokeItemUseOn(
+                defId, level, target.player, extracted.handObject, target.itemStack,
+                useOnContext, target.x, target.y, target.z, target.face, tag, target);
         if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
             return null;
         }
@@ -1064,7 +1295,9 @@ public final class ProxyItemFactory {
         if (isClientSide(world, MC_1_7_10)) {
             return false;
         }
-        int flags = invokeItemAction(defId, ACTION_USE_ON, world, player, null, stack, null, x, y, z, side, MC_1_7_10);
+        UseOnTarget target = extractUseOnTarget(
+                SYMBOLS_BY_VERSION.get(Integer.valueOf(MC_1_7_10)), stack, player, world, x, y, z, side);
+        int flags = invokeItemUseOn(defId, world, player, null, stack, null, x, y, z, side, MC_1_7_10, target);
         return MarrowBridge.isInteractCancelled(flags);
     }
 
@@ -1291,6 +1524,393 @@ public final class ProxyItemFactory {
             }
         }
         return null;
+    }
+
+    private static ExtractedUseOn extractUseOnInternal(
+            int mcVersion,
+            SymbolTable sym,
+            Object useOnContext,
+            UseOnContextHandles prebound,
+            boolean hasPreboundLevel,
+            Object preboundLevel) {
+        if (sym == null || useOnContext == null || mcVersion == MC_1_7_10) {
+            return ExtractedUseOn.EMPTY;
+        }
+        UseOnContextHandles uocH = prebound != null ? prebound : lookupUocHandles(useOnContext.getClass(), sym);
+        Object level = hasPreboundLevel
+                ? preboundLevel
+                : (uocH.getLevel != NO_HANDLE ? invokeObj(uocH.getLevel, useOnContext, "UseOnContext.getLevel") : null);
+        Object player = uocH.getPlayer != NO_HANDLE
+                ? invokeObj(uocH.getPlayer, useOnContext, "UseOnContext.getPlayer") : null;
+        Object handObj = uocH.getHand != NO_HANDLE
+                ? invokeObj(uocH.getHand, useOnContext, "UseOnContext.getHand") : null;
+        int hand = (handObj instanceof Enum<?> && ((Enum<?>) handObj).ordinal() == 1)
+                ? UseOnTarget.HAND_OFF : UseOnTarget.HAND_MAIN;
+
+        Object posObj = uocH.getClickedPos != NO_HANDLE
+                ? invokeObj(uocH.getClickedPos, useOnContext, "UseOnContext.getClickedPos") : null;
+        int x = 0;
+        int y = 0;
+        int z = 0;
+        boolean hasHitPos = false;
+        if (posObj != null) {
+            BlockPosHandles bpH = lookupBlockPosHandles(posObj.getClass(), sym);
+            if (bpH.asLong != NO_HANDLE) {
+                try {
+                    long packed = (long) bpH.asLong.invokeExact(posObj);
+                    x = (int) (packed >> 38);
+                    y = (int) ((packed << 52) >> 52);
+                    z = (int) ((packed << 26) >> 38);
+                    hasHitPos = true;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logWarn("BlockPos.asLong", t);
+                }
+            } else if (bpH.getX != NO_HANDLE && bpH.getY != NO_HANDLE && bpH.getZ != NO_HANDLE) {
+                try {
+                    x = (int) bpH.getX.invokeExact(posObj);
+                    y = (int) bpH.getY.invokeExact(posObj);
+                    z = (int) bpH.getZ.invokeExact(posObj);
+                    hasHitPos = true;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logWarn("BlockPos.getXYZ", t);
+                }
+            }
+        }
+
+        int face = UseOnTarget.FACE_NONE;
+        Object dirObj = uocH.getClickedFace != NO_HANDLE
+                ? invokeObj(uocH.getClickedFace, useOnContext, "UseOnContext.getClickedFace") : null;
+        if (dirObj != null) {
+            MethodHandle dirH = lookupDirectionHandle(dirObj.getClass(), sym);
+            if (dirH != NO_HANDLE) {
+                int raw = invokeInt(dirH, dirObj, UseOnTarget.FACE_NONE, "Direction.get3DDataValue");
+                if (raw >= 0 && raw <= 5) {
+                    face = raw;
+                }
+            }
+        }
+
+        PlayerHandles playerH = null;
+        boolean needPlayerSneak = (uocH.isSecondaryUseActive == NO_HANDLE);
+        boolean needPlayerStack = (uocH.getItemInHand == NO_HANDLE);
+        if (player != null && (needPlayerSneak || needPlayerStack)) {
+            playerH = lookupPlayerHandles(player.getClass(), sym);
+        }
+
+        boolean sneaking = false;
+        if (!needPlayerSneak) {
+            sneaking = invokeBool(uocH.isSecondaryUseActive, useOnContext, "UseOnContext.isSecondaryUseActive");
+        } else if (playerH != null && playerH.isShiftKeyDown != NO_HANDLE) {
+            sneaking = invokeBool(playerH.isShiftKeyDown, player, "Entity.isShiftKeyDown");
+        }
+
+        Object itemStack = null;
+        if (!needPlayerStack) {
+            itemStack = invokeObj(uocH.getItemInHand, useOnContext, "UseOnContext.getItemInHand");
+        } else if (playerH != null) {
+            MethodHandle stackH = (hand == UseOnTarget.HAND_OFF) ? playerH.getOffhandItem : playerH.getMainHandItem;
+            if (stackH != NO_HANDLE) {
+                itemStack = invokeObj(stackH, player,
+                        hand == UseOnTarget.HAND_OFF ? "LivingEntity.getOffhandItem" : "LivingEntity.getMainHandItem");
+            }
+        }
+
+        UseOnTarget target = new UseOnTarget(x, y, z, face, hand, sneaking, hasHitPos, level, player, itemStack);
+        return new ExtractedUseOn(target, handObj);
+    }
+
+    private static boolean readSneaking17(SymbolTable sym, Object player) {
+        if (sym == null || player == null) {
+            return false;
+        }
+        WeakSymCache<MethodHandle> cache = ENTITY17_SNEAK_CACHE.get(player.getClass());
+        MethodHandle mh = cache.get(sym);
+        if (mh == null) {
+            USE_ON_BIND_COUNT.incrementAndGet();
+            MethodHandle bound = bindMappedNoArgMethod(
+                    player.getClass(), sym, MOJANG_ENTITY_17, "isSneaking", "()Z",
+                    boolean.class, null, MT_IS_CLIENT);
+            mh = cache.putIfAbsent(sym, bound != null ? bound : NO_HANDLE);
+        }
+        return mh != NO_HANDLE && invokeBool(mh, player, "Entity.isSneaking");
+    }
+
+    private static UseOnContextHandles lookupUocHandles(Class<?> ctxCls, SymbolTable sym) {
+        WeakSymCache<UseOnContextHandles> cache = UOC_HANDLE_CACHE.get(ctxCls);
+        UseOnContextHandles cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
+        }
+        USE_ON_BIND_COUNT.incrementAndGet();
+        UseOnContextHandles bound = new UseOnContextHandles(
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getClickedPos",
+                        DESC_BLOCK_POS, null, MOJANG_BLOCK_POS, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getClickedFace",
+                        DESC_DIRECTION, null, MOJANG_DIRECTION, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getPlayer",
+                        DESC_PLAYER, null, MOJANG_PLAYER, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getHand",
+                        DESC_INTERACTION_HAND, null, MOJANG_INTERACTION_HAND, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getLevel",
+                        DESC_LEVEL, null, MOJANG_LEVEL, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "getItemInHand",
+                        DESC_ITEM_STACK, null, MOJANG_ITEM_STACK, MT_GET_LEVEL)),
+                orNone(bindMappedNoArgMethod(ctxCls, sym, MOJANG_USE_ON_CONTEXT, "isSecondaryUseActive",
+                        "()Z", boolean.class, null, MT_IS_CLIENT)));
+        return cache.putIfAbsent(sym, bound);
+    }
+
+    private static BlockPosHandles lookupBlockPosHandles(Class<?> posCls, SymbolTable sym) {
+        WeakSymCache<BlockPosHandles> cache = BLOCK_POS_HANDLE_CACHE.get(posCls);
+        BlockPosHandles cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
+        }
+        USE_ON_BIND_COUNT.incrementAndGet();
+        MethodHandle asLong = bindMappedNoArgMethod(
+                posCls, sym, MOJANG_BLOCK_POS, "asLong", "()J", long.class, null, MT_OBJ_TO_LONG);
+        BlockPosHandles bound;
+        if (asLong != null) {
+            bound = new BlockPosHandles(asLong, NO_HANDLE, NO_HANDLE, NO_HANDLE);
+        } else {
+            MethodHandle gx = bindBlockPosCoord(posCls, sym, "getX");
+            MethodHandle gy = gx != null ? bindBlockPosCoord(posCls, sym, "getY") : null;
+            MethodHandle gz = gy != null ? bindBlockPosCoord(posCls, sym, "getZ") : null;
+            bound = (gx != null && gy != null && gz != null)
+                    ? new BlockPosHandles(NO_HANDLE, gx, gy, gz)
+                    : BlockPosHandles.NONE;
+        }
+        return cache.putIfAbsent(sym, bound);
+    }
+
+    private static MethodHandle bindBlockPosCoord(Class<?> posCls, SymbolTable sym, String name) {
+        MethodHandle mh = bindMappedNoArgMethod(
+                posCls, sym, MOJANG_BLOCK_POS, name, "()I", int.class, null, MT_OBJ_TO_INT);
+        if (mh != null) {
+            return mh;
+        }
+        return bindMappedNoArgMethod(
+                posCls, sym, MOJANG_VEC3I, name, "()I", int.class, null, MT_OBJ_TO_INT);
+    }
+
+    private static MethodHandle lookupDirectionHandle(Class<?> dirCls, SymbolTable sym) {
+        WeakSymCache<MethodHandle> cache = DIRECTION_HANDLE_CACHE.get(dirCls);
+        MethodHandle cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
+        }
+        USE_ON_BIND_COUNT.incrementAndGet();
+        MethodHandle bound = bindMappedNoArgMethod(
+                dirCls, sym, MOJANG_DIRECTION, "get3DDataValue", "()I", int.class, null, MT_OBJ_TO_INT);
+        return cache.putIfAbsent(sym, orNone(bound));
+    }
+
+    private static PlayerHandles lookupPlayerHandles(Class<?> playerCls, SymbolTable sym) {
+        WeakSymCache<PlayerHandles> cache = PLAYER_HANDLE_CACHE.get(playerCls);
+        PlayerHandles cached = cache.get(sym);
+        if (cached != null) {
+            return cached;
+        }
+        USE_ON_BIND_COUNT.incrementAndGet();
+        MethodHandle shift = bindMappedNoArgMethod(
+                playerCls, sym, MOJANG_ENTITY, "isShiftKeyDown", "()Z", boolean.class, null, MT_IS_CLIENT);
+        if (shift == null) {
+            shift = bindMappedNoArgMethod(
+                    playerCls, sym, MOJANG_PLAYER, "isShiftKeyDown", "()Z", boolean.class, null, MT_IS_CLIENT);
+        }
+        MethodHandle mainItem = bindMappedNoArgMethod(
+                playerCls, sym, MOJANG_LIVING_ENTITY, "getMainHandItem",
+                DESC_ITEM_STACK, null, MOJANG_ITEM_STACK, MT_GET_LEVEL);
+        MethodHandle offItem = bindMappedNoArgMethod(
+                playerCls, sym, MOJANG_LIVING_ENTITY, "getOffhandItem",
+                DESC_ITEM_STACK, null, MOJANG_ITEM_STACK, MT_GET_LEVEL);
+        return cache.putIfAbsent(sym, new PlayerHandles(orNone(shift), orNone(mainItem), orNone(offItem)));
+    }
+
+    private static MethodHandle orNone(MethodHandle mh) {
+        return mh != null ? mh : NO_HANDLE;
+    }
+
+    private static Class<?> resolveStrictMappedOwner(Class<?> runtimeCls, SymbolTable st, String mojangOwner) {
+        String internal = st.findClass(mojangOwner);
+        if (internal == null || internal.isEmpty()) {
+            return null;
+        }
+        String binary = internal.replace('/', '.');
+        try {
+            Class<?> candidate = Class.forName(binary, false, runtimeCls.getClassLoader());
+            return candidate.isAssignableFrom(runtimeCls) ? candidate : null;
+        } catch (ClassNotFoundException ignoredMissing) {
+            if (st.isIdentityMode() && st.findClassExact(mojangOwner) == null) {
+                return runtimeCls;
+            }
+            return null;
+        } catch (LinkageError e) {
+            logWarn("resolveStrictMappedOwner(" + binary + ")", e);
+            return null;
+        }
+    }
+
+    private static MethodHandle bindMappedNoArgMethod(
+            Class<?> runtimeCls,
+            SymbolTable st,
+            String mojangOwner,
+            String mojangName,
+            String mojangDesc,
+            Class<?> requiredPrimitive,
+            String mojangRefReturn,
+            MethodType adaptedType) {
+        String mapped = findMethodName(st, mojangOwner, mojangName, mojangDesc);
+        if (mapped == null) {
+            return null;
+        }
+        Class<?> target = resolveStrictMappedOwner(runtimeCls, st, mojangOwner);
+        if (target == null) {
+            return null;
+        }
+        Class<?> expectedRefReturn = null;
+        if (mojangRefReturn != null) {
+            String retInternal = st.findClass(mojangRefReturn);
+            if (retInternal != null && !retInternal.isEmpty()) {
+                try {
+                    expectedRefReturn = Class.forName(
+                            retInternal.replace('/', '.'), false, runtimeCls.getClassLoader());
+                } catch (ClassNotFoundException ignoredMissing) {
+                    expectedRefReturn = null;
+                } catch (LinkageError e) {
+                    logWarn("bindMappedNoArgMethod(" + retInternal + ")", e);
+                    return null;
+                }
+            }
+        }
+        Method m = findDeclaredNoArgMethod(target, mapped, requiredPrimitive, expectedRefReturn);
+        if (m == null) {
+            return null;
+        }
+        try {
+            if (Modifier.isPublic(m.getModifiers()) && Modifier.isPublic(m.getDeclaringClass().getModifiers())) {
+                return MethodHandles.publicLookup().unreflect(m).asType(adaptedType);
+            }
+            m.setAccessible(true);
+            return MethodHandles.lookup().unreflect(m).asType(adaptedType);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn("bindMappedNoArgMethod(" + m.getDeclaringClass().getName() + "." + m.getName() + ")", t);
+            return null;
+        }
+    }
+
+    private static Method findDeclaredNoArgMethod(
+            Class<?> target, String name, Class<?> requiredPrimitive, Class<?> expectedRefReturn) {
+        Method bridgeFallback = null;
+        Class<?> c = target;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (m.getParameterCount() != 0 || Modifier.isStatic(m.getModifiers()) || !m.getName().equals(name)) {
+                    continue;
+                }
+                Class<?> rt = m.getReturnType();
+                if (requiredPrimitive != null) {
+                    if (rt != requiredPrimitive) {
+                        continue;
+                    }
+                } else {
+                    if (rt == void.class || rt.isPrimitive()) {
+                        continue;
+                    }
+                    if (expectedRefReturn != null && !expectedRefReturn.isAssignableFrom(rt)) {
+                        continue;
+                    }
+                }
+                if (!m.isBridge() && !m.isSynthetic()) {
+                    return m;
+                }
+                if (bridgeFallback == null) {
+                    bridgeFallback = m;
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return bridgeFallback;
+    }
+
+    private static Object invokeObj(MethodHandle mh, Object target, String op) {
+        try {
+            return mh.invokeExact(target);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(op, t);
+            return null;
+        }
+    }
+
+    private static int invokeInt(MethodHandle mh, Object target, int fallback, String op) {
+        try {
+            return (int) mh.invokeExact(target);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(op, t);
+            return fallback;
+        }
+    }
+
+    private static boolean invokeBool(MethodHandle mh, Object target, String op) {
+        try {
+            return (boolean) mh.invokeExact(target);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(op, t);
+            return false;
+        }
+    }
+
+    private static int invokeItemUseOn(
+            int defId, Object level, Object player, Object hand, Object stack,
+            Object useOnContext, int x, int y, int z, int side, int tag, UseOnTarget target) {
+        UseOnTargetListener listener = useOnTargetListener;
+        ItemActionHandler handler = itemActionHandler;
+        long idHash = 0L;
+        if (listener != null || handler != null) {
+            ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+            idHash = def != null ? def.idHash : 0L;
+        }
+        int flags = 0;
+        UseOnTarget prev = CURRENT_USE_ON_TARGET.get();
+        CURRENT_USE_ON_TARGET.set(target);
+        try {
+            if (listener != null) {
+                flags |= listener.onUseOn(defId, idHash, target, useOnContext, tag);
+            }
+            flags |= MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+            if (handler != null) {
+                flags |= handler.onItemAction(new ItemActionEvent(
+                        defId, idHash, ACTION_USE_ON, level, player, hand, stack,
+                        useOnContext, x, y, z, side, tag, target));
+            }
+        } finally {
+            if (prev == null) {
+                CURRENT_USE_ON_TARGET.remove();
+            } else {
+                CURRENT_USE_ON_TARGET.set(prev);
+            }
+        }
+        return flags;
     }
 
     private static int invokeItemAction(
@@ -1606,6 +2226,87 @@ public final class ProxyItemFactory {
         int onItemAction(ItemActionEvent event);
     }
 
+    /**
+     * Callback receiving the extracted {@link UseOnTarget} for a server-side {@code useOn} /
+     * {@code onItemUse} dispatch immediately before {@code MarrowBridge.onHook(HOOK_ITEM_ACTION)} fires.
+     */
+    public interface UseOnTargetListener {
+        /** Returns {@code OUT_*} flags ({@code OUT_CANCEL_INTERACT}, {@code OUT_CANCEL_EVENT}, or {@code 0}). */
+        int onUseOn(int defId, long idHash, UseOnTarget target, Object useOnContext, int versionTag);
+    }
+
+    /**
+     * Immutable target snapshot extracted from a {@code UseOnContext} (1.21.1 / 26.1.2) or
+     * {@code Item.onItemUse} arguments (1.7.10).
+     */
+    public static final class UseOnTarget {
+        /** Main hand index matching {@code InteractionHand.MAIN_HAND.ordinal()}. */
+        public static final int HAND_MAIN = 0;
+        /** Offhand index matching {@code InteractionHand.OFF_HAND.ordinal()}. */
+        public static final int HAND_OFF = 1;
+        /** Sentinel face when no valid clicked face ({@code 0..5}) was resolved. */
+        public static final int FACE_NONE = -1;
+        /** Fail-closed empty target with {@link #hasHitPos} set to {@code false}. */
+        public static final UseOnTarget EMPTY =
+                new UseOnTarget(0, 0, 0, FACE_NONE, HAND_MAIN, false, false, null, null, null);
+
+        public final int x;
+        public final int y;
+        public final int z;
+        /** Clicked face ({@code 0=DOWN, 1=UP, 2=NORTH, 3=SOUTH, 4=WEST, 5=EAST}), or {@code -1}. */
+        public final int face;
+        /** Hand index ({@link #HAND_MAIN} = {@code 0}, {@link #HAND_OFF} = {@code 1}). */
+        public final int hand;
+        public final boolean sneaking;
+        public final boolean hasHitPos;
+        public final Object level;
+        public final Object player;
+        public final Object itemStack;
+
+        public UseOnTarget(
+                int x, int y, int z, int face, int hand, boolean sneaking, boolean hasHitPos,
+                Object level, Object player, Object itemStack) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.face = face;
+            this.hand = hand;
+            this.sneaking = sneaking;
+            this.hasHitPos = hasHitPos;
+            this.level = level;
+            this.player = player;
+            this.itemStack = itemStack;
+        }
+
+        /**
+         * Packs {@code (x, y, z)} into Minecraft's 26/26/12-bit {@code BlockPos.asLong()} and
+         * {@code HF_COMBAT_LOOT_POS64} layout, or {@code 0L} when {@link #hasHitPos} is {@code false}.
+         */
+        public long pos64() {
+            return hasHitPos ? packPos64(x, y, z) : 0L;
+        }
+
+        /** Packs {@code (x, y, z)} into the signed 26-bit X, 26-bit Z, 12-bit Y {@code pos64} layout. */
+        public static long packPos64(int x, int y, int z) {
+            return (((long) x & 0x03FF_FFFFL) << 38)
+                    | (((long) z & 0x03FF_FFFFL) << 12)
+                    | ((long) y & 0x0FFFL);
+        }
+
+        /** Encodes {@code HF_INTERACT_FLAGS} ({@code bit 0 = sneaking}, {@code bit 1 = offhand}). */
+        public int interactFlags() {
+            return (sneaking ? 1 : 0) | ((hand & 1) << 1);
+        }
+
+        @Override
+        public String toString() {
+            return "UseOnTarget{hasHitPos=" + hasHitPos
+                    + ", x=" + x + ", y=" + y + ", z=" + z
+                    + ", face=" + face + ", hand=" + hand
+                    + ", sneaking=" + sneaking + "}";
+        }
+    }
+
     /** Typed receiver for {@link #applyPropertiesToTarget(PropertiesTarget, ItemDef88, int)}. */
     public interface PropertiesTarget {
         void durability(int maxDamage);
@@ -1635,10 +2336,19 @@ public final class ProxyItemFactory {
         public final int z;
         public final int side;
         public final int versionTag;
+        /** Extracted {@link UseOnTarget} for {@link #ACTION_USE_ON} events, or {@code null}. */
+        public final UseOnTarget target;
 
         public ItemActionEvent(
                 int defId, long idHash, int actionKind, Object level, Object player, Object hand,
                 Object stack, Object useOnContext, int x, int y, int z, int side, int versionTag) {
+            this(defId, idHash, actionKind, level, player, hand, stack, useOnContext, x, y, z, side, versionTag, null);
+        }
+
+        public ItemActionEvent(
+                int defId, long idHash, int actionKind, Object level, Object player, Object hand,
+                Object stack, Object useOnContext, int x, int y, int z, int side, int versionTag,
+                UseOnTarget target) {
             this.defId = defId;
             this.idHash = idHash;
             this.actionKind = actionKind;
@@ -1652,6 +2362,7 @@ public final class ProxyItemFactory {
             this.z = z;
             this.side = side;
             this.versionTag = versionTag;
+            this.target = target;
         }
     }
 
@@ -1911,6 +2622,9 @@ public final class ProxyItemFactory {
 
         /** Resolves default verified symbols for {@code mcCode}, overlaid by {@code st} when non-null. */
         public static ItemSymbols forVersion(int mcCode, SymbolTable st) {
+            if (st != null) {
+                setSymbols(mcCode, st);
+            }
             Builder b = new Builder();
             if (mcCode == MC_1_7_10) {
                 b.item = symClass(st, "net/minecraft/item/Item", "adb");

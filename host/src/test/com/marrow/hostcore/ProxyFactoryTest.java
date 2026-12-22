@@ -31,6 +31,8 @@ import com.marrow.hostcore.ProxyItemFactory.ItemSpec;
 import com.marrow.hostcore.ProxyItemFactory.ItemSymbols;
 import com.marrow.hostcore.ProxyItemFactory.PropertiesTarget;
 import com.marrow.hostcore.ProxyItemFactory.ToolSpec;
+import com.marrow.hostcore.ProxyItemFactory.UseOnTarget;
+import com.marrow.hostcore.ProxyItemFactory.UseOnTargetListener;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -103,6 +105,7 @@ public final class ProxyFactoryTest {
             testExplicitMbspDefaultOverridesStateBits(verifier);
             testAxisPlacementFromClickedFace();
             testMc21PatchPlanGbufferHooks(verifier);
+            testUseOnTargetExtractionAndDispatch(verifier);
         } finally {
             resetAll();
         }
@@ -1667,6 +1670,609 @@ public final class ProxyFactoryTest {
         check(item17.a(st, pl, new FakeSideWorld17Custom(false), 0, 64, 0, 1, 0f, 0f, 0f),
                 "1.7.10 SymbolTable-mapped server onItemUse dispatched");
         eq(8, hookHits[0], "1.7.10 mapped server increments hookHits");
+    }
+
+    // -----------------------------------------------------------------------
+    // 20. UseOnContext target extraction, per-SymbolTable caching & dispatch
+    // -----------------------------------------------------------------------
+
+    private static void testUseOnTargetExtractionAndDispatch(Verifier24 verifier) throws Exception {
+        resetAll();
+
+        // 1. Fail-closed on null inputs and 1.7.10 passed to the 3-arg UseOnContext overload.
+        check(!UseOnTarget.EMPTY.hasHitPos, "EMPTY.hasHitPos is false");
+        eq(-1, UseOnTarget.EMPTY.face, "EMPTY.face is -1");
+        eq(0, UseOnTarget.EMPTY.hand, "EMPTY.hand is 0");
+        check(!UseOnTarget.EMPTY.sneaking, "EMPTY.sneaking is false");
+        eq(0L, UseOnTarget.EMPTY.pos64(), "EMPTY.pos64 is 0L");
+        eq(0, UseOnTarget.EMPTY.interactFlags(), "EMPTY.interactFlags is 0");
+        check(!ProxyItemFactory.extractUseOnTarget(MC_26_1_2, null, new FakeUseOnContext()).hasHitPos,
+                "null SymbolTable fails closed");
+        check(!ProxyItemFactory.extractUseOnTarget(MC_26_1_2, SymbolTable.identity(MC_26_1_2), null).hasHitPos,
+                "null UseOnContext fails closed");
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_7_10, SymbolTable.identity(MC_26_1_2), new FakeUseOnContext()).hasHitPos,
+                "MC_1_7_10 fails closed on 3-arg UseOnContext overload");
+
+        // 2. 1.21.1 mapped SymbolTable: mirrors builtin.blood (no UseOnContext.getItemInHand or
+        //    isSecondaryUseActive; resolves stack via LivingEntity.getMainHandItem/getOffhandItem
+        //    and sneak via Entity.isShiftKeyDown; resolves pos via BlockPos.asLong).
+        String uoc121Int = internalName(FakeMappedUoc.class);
+        String bp121Int = internalName(FakeMappedBlockPos.class);
+        String dir121Int = internalName(FakeMappedDirection.class);
+        String ent121Int = internalName(FakeMappedEntity.class);
+        String liv121Int = internalName(FakeMappedLiving.class);
+        String pl121Int = internalName(FakeMappedPlayer.class);
+        String lvl121Int = internalName(FakeSideLevel121Custom.class);
+        String stInt = internalName(FakeItemStack.class);
+        String handInt = internalName(FakeInteractionHand.class);
+
+        SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/Entity", ent121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/LivingEntity", liv121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/level/Level", lvl121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/item/ItemStack", stInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/InteractionHand", handInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "readPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                        "readFace", "()L" + dir121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetPlayer\t()Lnet/minecraft/world/entity/player/Player;",
+                        "readPlayer", "()L" + pl121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetHand\t()Lnet/minecraft/world/InteractionHand;",
+                        "readHand", "()L" + handInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetLevel\t()Lnet/minecraft/world/level/Level;",
+                        "readLevel", "()L" + lvl121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tasLong\t()J", "packed", "()J", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Direction\tget3DDataValue\t()I", "faceIdx", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/entity/Entity\tisShiftKeyDown\t()Z", "shiftDown", "()Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetMainHandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                        "mainStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetOffhandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                        "offStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD)
+        )));
+
+        FakeSideLevel121Custom srv121 = new FakeSideLevel121Custom(false);
+        FakeSideLevel121Custom cli121 = new FakeSideLevel121Custom(true);
+        FakeItemStack wrenchMain = new FakeItemStack(0x1111L, 1);
+        FakeItemStack wrenchOff = new FakeItemStack(0x2222L, 1);
+        FakeMappedPlayer sneakingPlayer = new FakeMappedPlayer(true, wrenchMain, wrenchOff);
+        FakeMappedPlayer standingPlayer = new FakeMappedPlayer(false, wrenchMain, wrenchOff);
+
+        // Negative coords (-17, 64, -3), negative Y (-17, -64, -3), origin (0, 0, 0), and 26/12/26 bounds.
+        int[][] coords = new int[][] {
+            { -17, 64, -3 },
+            { -17, -64, -3 },
+            { 0, 0, 0 },
+            { -33554432, -2048, -33554432 },
+            { 33554431, 2047, 33554431 }
+        };
+        int[] unpacked = new int[3];
+        for (int i = 0; i < coords.length; i++) {
+            int cx = coords[i][0];
+            int cy = coords[i][1];
+            int cz = coords[i][2];
+            FakeMappedUoc ctx = new FakeMappedUoc(
+                    new FakeMappedBlockPos(cx, cy, cz, false),
+                    new FakeMappedDirection(i % 6),
+                    sneakingPlayer,
+                    FakeInteractionHand.MAIN_HAND,
+                    srv121,
+                    null,
+                    false);
+            UseOnTarget t = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, ctx);
+            check(t.hasHitPos, "coord[" + i + "] hasHitPos");
+            eq(cx, t.x, "coord[" + i + "] x");
+            eq(cy, t.y, "coord[" + i + "] y");
+            eq(cz, t.z, "coord[" + i + "] z");
+            HostCoreRuntime.unpackBlockPosLong(t.pos64(), unpacked);
+            eq(cx, unpacked[0], "coord[" + i + "] pos64 roundtrip x");
+            eq(cy, unpacked[1], "coord[" + i + "] pos64 roundtrip y");
+            eq(cz, unpacked[2], "coord[" + i + "] pos64 roundtrip z");
+            check(t.level == srv121, "coord[" + i + "] level");
+            check(t.player == sneakingPlayer, "coord[" + i + "] player");
+            check(t.itemStack == wrenchMain, "coord[" + i + "] main hand stack via LivingEntity");
+            eq(UseOnTarget.HAND_MAIN, t.hand, "coord[" + i + "] main hand");
+            check(t.sneaking, "coord[" + i + "] sneaking true via Entity.isShiftKeyDown");
+            eq(1, t.interactFlags(), "coord[" + i + "] interactFlags == 1 (sneak, main)");
+        }
+
+        // All 6 valid faces (0..5) and invalid faces (-1, 6, 99).
+        for (int f = 0; f <= 5; f++) {
+            FakeMappedUoc ctx = new FakeMappedUoc(
+                    new FakeMappedBlockPos(-17, 64, -3, false),
+                    new FakeMappedDirection(f),
+                    standingPlayer,
+                    FakeInteractionHand.OFF_HAND,
+                    srv121,
+                    null,
+                    false);
+            UseOnTarget t = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, ctx);
+            eq(f, t.face, "1.21.1 face " + f);
+            eq(UseOnTarget.HAND_OFF, t.hand, "1.21.1 offhand " + f);
+            check(!t.sneaking, "1.21.1 sneaking false " + f);
+            eq(2, t.interactFlags(), "1.21.1 interactFlags == 2 (stand, offhand)");
+            check(t.itemStack == wrenchOff, "1.21.1 offhand stack via LivingEntity");
+        }
+        int[] badFaces = new int[] { -1, 6, 99 };
+        for (int i = 0; i < badFaces.length; i++) {
+            FakeMappedUoc ctx = new FakeMappedUoc(
+                    new FakeMappedBlockPos(1, 2, 3, false),
+                    new FakeMappedDirection(badFaces[i]),
+                    sneakingPlayer,
+                    FakeInteractionHand.OFF_HAND,
+                    srv121,
+                    null,
+                    false);
+            UseOnTarget t = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, ctx);
+            check(t.hasHitPos, "bad face still keeps valid pos");
+            eq(UseOnTarget.FACE_NONE, t.face, "out-of-range face " + badFaces[i] + " -> -1");
+            eq(3, t.interactFlags(), "sneak + offhand interactFlags == 3");
+        }
+
+        // 3. Per-SymbolTable caching: steady-state calls perform zero rebinds, and distinct
+        //    SymbolTable instances mapping alternate methods on the SAME class stay isolated.
+        int bindsAfterWarm = ProxyItemFactory.useOnBindCountForTest();
+        FakeMappedUoc warmCtx = new FakeMappedUoc(
+                new FakeMappedBlockPos(-17, 64, -3, false),
+                new FakeMappedDirection(4),
+                sneakingPlayer,
+                FakeInteractionHand.MAIN_HAND,
+                srv121,
+                null,
+                false);
+        for (int i = 0; i < 50; i++) {
+            UseOnTarget t = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, warmCtx);
+            eq(-17, t.x, "cached x");
+            eq(4, t.face, "cached face");
+        }
+        eq(bindsAfterWarm, ProxyItemFactory.useOnBindCountForTest(),
+                "50 repeated extractUseOnTarget calls perform 0 rebinds");
+
+        FakeItemStack directStack = new FakeItemStack(0x3333L, 1);
+        SymbolTable sym121Alt = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/item/ItemStack", stInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "altPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                        "readFace", "()L" + dir121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetItemInHand\t()Lnet/minecraft/world/item/ItemStack;",
+                        "directStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tisSecondaryUseActive\t()Z",
+                        "secondaryUse", "()Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tgetX\t()I", "cx", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tgetY\t()I", "cy", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tgetZ\t()I", "cz", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Direction\tget3DDataValue\t()I", "faceIdx", "()I", SymbolTable.KIND_METHOD)
+        )));
+        FakeMappedUoc altCtx = new FakeMappedUoc(
+                new FakeMappedBlockPos(-17, 64, -3, false),
+                new FakeMappedDirection(2),
+                standingPlayer,
+                FakeInteractionHand.MAIN_HAND,
+                srv121,
+                directStack,
+                true);
+        UseOnTarget altT = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121Alt, altCtx);
+        check(altT.hasHitPos, "alt SymbolTable getX/Y/Z hasHitPos");
+        eq(100, altT.x, "alt SymbolTable reads altPos.cx");
+        eq(-5, altT.y, "alt SymbolTable reads altPos.cy");
+        eq(200, altT.z, "alt SymbolTable reads altPos.cz");
+        eq(2, altT.face, "alt SymbolTable face");
+        check(altT.itemStack == directStack, "alt SymbolTable reads UseOnContext.getItemInHand directly");
+        check(altT.sneaking, "alt SymbolTable reads UseOnContext.isSecondaryUseActive directly");
+        int bindsAfterAlt = ProxyItemFactory.useOnBindCountForTest();
+        check(bindsAfterAlt > bindsAfterWarm, "distinct SymbolTable bound its own handles");
+        // Switch back to sym121 and back to sym121Alt: zero additional binds.
+        eq(-17, ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, warmCtx).x, "switch back to sym121");
+        eq(100, ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121Alt, altCtx).x, "switch back to sym121Alt");
+        eq(bindsAfterAlt, ProxyItemFactory.useOnBindCountForTest(), "switching between cached SymbolTables does not rebind");
+
+        // 4. Vec3i.getX/Y/Z fallback and Player.isShiftKeyDown fallback.
+        SymbolTable symVec3i = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Vec3i", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "readPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetPlayer\t()Lnet/minecraft/world/entity/player/Player;",
+                        "readPlayer", "()L" + pl121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Vec3i\tgetX\t()I", "cx", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Vec3i\tgetY\t()I", "cy", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Vec3i\tgetZ\t()I", "cz", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/entity/player/Player\tisShiftKeyDown\t()Z", "shiftDown", "()Z", SymbolTable.KIND_METHOD)
+        )));
+        UseOnTarget v3t = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symVec3i, warmCtx);
+        check(v3t.hasHitPos, "Vec3i fallback hasHitPos");
+        eq(-17, v3t.x, "Vec3i x");
+        eq(64, v3t.y, "Vec3i y");
+        eq(-3, v3t.z, "Vec3i z");
+        check(v3t.sneaking, "Player.isShiftKeyDown fallback");
+
+        // 5. Missing-symbol, null-return, throwing-asLong, wrong-return-type, and unrelated-class fail-closed checks.
+        SymbolTable symNoPos = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                        "readFace", "()L" + dir121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/Direction\tget3DDataValue\t()I", "faceIdx", "()I", SymbolTable.KIND_METHOD)
+        )));
+        UseOnTarget noPosT = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symNoPos, warmCtx);
+        check(!noPosT.hasHitPos, "missing getClickedPos fails closed with hasHitPos == false");
+        eq(0, noPosT.x, "missing getClickedPos x == 0");
+        eq(4, noPosT.face, "missing getClickedPos still preserves mapped face");
+        check(noPosT.itemStack == null, "missing stack symbols -> null");
+        check(!noPosT.sneaking, "missing sneak symbols -> false");
+        int bindsNoPos = ProxyItemFactory.useOnBindCountForTest();
+        for (int i = 0; i < 10; i++) {
+            check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symNoPos, warmCtx).hasHitPos, "neg-cached");
+        }
+        eq(bindsNoPos, ProxyItemFactory.useOnBindCountForTest(), "missing-symbol negative lookup is cached");
+
+        SymbolTable symPartialXyz = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "readPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tgetX\t()I", "cx", "()I", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tgetY\t()I", "cy", "()I", SymbolTable.KIND_METHOD)
+        )));
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symPartialXyz, warmCtx).hasHitPos,
+                "partial getX/getY without getZ fails closed");
+
+        SymbolTable symWrongRet = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "notAPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tasLong\t()J", "packed", "()J", SymbolTable.KIND_METHOD)
+        )));
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symWrongRet, warmCtx).hasHitPos,
+                "wrong return type on getClickedPos fails closed");
+
+        // Null BlockPos return and throwing BlockPos.asLong().
+        FakeMappedUoc nullPosCtx = new FakeMappedUoc(null, new FakeMappedDirection(1), sneakingPlayer,
+                FakeInteractionHand.MAIN_HAND, srv121, null, false);
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, nullPosCtx).hasHitPos,
+                "null getClickedPos() return fails closed");
+        FakeMappedUoc throwPosCtx = new FakeMappedUoc(new FakeMappedBlockPos(1, 2, 3, true),
+                new FakeMappedDirection(1), sneakingPlayer, FakeInteractionHand.MAIN_HAND, srv121, null, false);
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, throwPosCtx).hasHitPos,
+                "throwing BlockPos.asLong() fails closed");
+
+        // Unrelated runtime class rejected by non-identity SymbolTable.
+        check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, sym121, new FakeUseOnContext()).hasHitPos,
+                "unrelated class rejected against mapped UseOnContext");
+
+        // Missing getOffhandItem must not leak getMainHandItem when hand is OFF_HAND.
+        SymbolTable symNoOff = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/LivingEntity", liv121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/InteractionHand", handInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/item/ItemStack", stInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetPlayer\t()Lnet/minecraft/world/entity/player/Player;",
+                        "readPlayer", "()L" + pl121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetHand\t()Lnet/minecraft/world/InteractionHand;",
+                        "readHand", "()L" + handInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/entity/LivingEntity\tgetMainHandItem\t()Lnet/minecraft/world/item/ItemStack;",
+                        "mainStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD)
+        )));
+        FakeMappedUoc offCtx = new FakeMappedUoc(null, null, sneakingPlayer, FakeInteractionHand.OFF_HAND, srv121, null, false);
+        UseOnTarget noOffT = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symNoOff, offCtx);
+        eq(UseOnTarget.HAND_OFF, noOffT.hand, "offhand detected");
+        check(noOffT.itemStack == null, "missing getOffhandItem does not return main-hand stack");
+
+        // Missing Direction.get3DDataValue fails closed to -1 (does not guess Enum.ordinal()).
+        SymbolTable symNoDir3d = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
+                        "readPos", "()L" + bp121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
+                        "readFace", "()L" + dir121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/core/BlockPos\tasLong\t()J", "packed", "()J", SymbolTable.KIND_METHOD)
+        )));
+        UseOnTarget noDirT = ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symNoDir3d, warmCtx);
+        check(noDirT.hasHitPos, "missing Direction.get3DDataValue keeps hasHitPos");
+        eq(UseOnTarget.FACE_NONE, noDirT.face, "missing Direction.get3DDataValue fails closed to -1");
+
+        // 6. 26.1.2 identity mode (both full UseOnContext and minimal context falling back to player).
+        SymbolTable id26 = SymbolTable.identity(MC_26_1_2);
+        FakeSideLevel26 srv26 = new FakeSideLevel26(false);
+        FakeSideLevel26 cli26 = new FakeSideLevel26(true);
+        FakePlayer26Rich pl26 = new FakePlayer26Rich(true, wrenchMain, wrenchOff);
+        FakeUoc26Rich uoc26 = new FakeUoc26Rich(
+                new FakeBlockPos26(-17, 64, -3), FakeDirection.WEST, pl26,
+                FakeInteractionHand.OFF_HAND, srv26, directStack, true);
+        UseOnTarget t26 = ProxyItemFactory.extractUseOnTarget(MC_26_1_2, id26, uoc26);
+        check(t26.hasHitPos, "26.1.2 hasHitPos");
+        eq(-17, t26.x, "26.1.2 x");
+        eq(64, t26.y, "26.1.2 y");
+        eq(-3, t26.z, "26.1.2 z");
+        eq(4, t26.face, "26.1.2 WEST == 4");
+        eq(UseOnTarget.HAND_OFF, t26.hand, "26.1.2 offhand");
+        check(t26.sneaking, "26.1.2 sneaking");
+        check(t26.itemStack == directStack, "26.1.2 direct getItemInHand");
+        check(t26.level == srv26, "26.1.2 level");
+        check(t26.player == pl26, "26.1.2 player");
+
+        // Minimal 26.1.2 context without getItemInHand or isSecondaryUseActive -> uses player + getX/Y/Z.
+        FakeUoc26Minimal min26 = new FakeUoc26Minimal(
+                new FakeBlockPos26Xyz(-17, 64, -3), FakeDirection.EAST, pl26,
+                FakeInteractionHand.MAIN_HAND, srv26);
+        UseOnTarget tm26 = ProxyItemFactory.extractUseOnTarget(MC_26_1_2, id26, min26);
+        check(tm26.hasHitPos, "26.1.2 minimal hasHitPos");
+        eq(-17, tm26.x, "26.1.2 minimal x");
+        eq(64, tm26.y, "26.1.2 minimal y");
+        eq(-3, tm26.z, "26.1.2 minimal z");
+        eq(5, tm26.face, "26.1.2 EAST == 5");
+        check(tm26.sneaking, "26.1.2 minimal sneak via player.isShiftKeyDown");
+        check(tm26.itemStack == wrenchMain, "26.1.2 minimal stack via player.getMainHandItem");
+
+        // 7. 1.7.10 direct coordinate overload (all 6 faces, invalid side, sneaking via SymbolTable).
+        String ent17Int = internalName(FakeEntity17.class);
+        SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/entity/Entity", ent17Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/entity/Entity\tisSneaking\t()Z", "crouching", "()Z", SymbolTable.KIND_METHOD)
+        )));
+        FakeSideWorld17 w17 = new FakeSideWorld17(false);
+        FakeEntity17 pl17Sneak = new FakeEntity17(true);
+        FakeEntity17 pl17Stand = new FakeEntity17(false);
+        for (int s = 0; s <= 5; s++) {
+            UseOnTarget t17 = ProxyItemFactory.extractUseOnTarget(sym17, wrenchMain, pl17Sneak, w17, -17, 64, -3, s);
+            check(t17.hasHitPos, "1.7.10 hasHitPos");
+            eq(-17, t17.x, "1.7.10 x");
+            eq(64, t17.y, "1.7.10 y");
+            eq(-3, t17.z, "1.7.10 z");
+            eq(s, t17.face, "1.7.10 side " + s);
+            eq(UseOnTarget.HAND_MAIN, t17.hand, "1.7.10 main hand");
+            check(t17.sneaking, "1.7.10 sneaking true");
+            check(t17.level == w17, "1.7.10 world");
+            check(t17.player == pl17Sneak, "1.7.10 player");
+            check(t17.itemStack == wrenchMain, "1.7.10 stack");
+        }
+        check(!ProxyItemFactory.extractUseOnTarget(sym17, wrenchMain, pl17Stand, w17, 0, 0, 0, 1).sneaking,
+                "1.7.10 sneaking false");
+        check(!ProxyItemFactory.extractUseOnTarget(null, wrenchMain, pl17Sneak, w17, 1, 2, 3, 1).sneaking,
+                "1.7.10 null SymbolTable -> sneaking false");
+        eq(UseOnTarget.FACE_NONE,
+                ProxyItemFactory.extractUseOnTarget(sym17, wrenchMain, pl17Stand, w17, 1, 2, 3, 7).face,
+                "1.7.10 invalid side -> -1");
+
+        // 8. End-to-end dispatch through emitted ProxyItem bytecode subclasses (verified via ClassFile.of().verify()).
+        resetAll();
+        ItemDef88 wrenchDef = new ItemDef88(42, "marrow:test_wrench", 0xABCD_1234L, 0, 0, 1, 0, 0,
+                ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL, 0, ItemDef88.ARMOR_NONE,
+                0f, 0f, 1.0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0);
+        ProxyItemFactory.registerItemDef(wrenchDef);
+        ProxyItemFactory.setSymbols(MC_1_21_1, sym121);
+        ProxyItemFactory.setSymbols(MC_26_1_2, id26);
+
+        ItemSymbols s26 = ItemSymbols.forVersion(MC_26_1_2, null).toBuilder()
+                .item(FakeItem.class.getName())
+                .itemProperties(FakeItemProps.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .blockState(FakeBlockState.class.getName())
+                .level(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .interactionHand(FakeInteractionHand.class.getName())
+                .useOnContext(FakeUseOnContext.class.getName())
+                .interactionResult(FakeInteractionResult.class.getName())
+                .build();
+        byte[] b26 = ProxyItemFactory.generate(ItemSpec.builder(MC_26_1_2)
+                .className("com/marrow/generated/UseOnTargetItem_26")
+                .symbols(s26)
+                .build());
+        verify(verifier, "UseOnTargetItem_26", b26);
+        final FakeItem item26 = (FakeItem) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UseOnTargetItem_26", b26)
+                .getConstructor(FakeItemProps.class, int.class)
+                .newInstance(new FakeItemProps(), Integer.valueOf(42));
+
+        ItemSymbols s121 = ItemSymbols.forVersion(MC_1_21_1, null).toBuilder()
+                .armorItem121(FakeArmor121.class.getName())
+                .holder121(FakeHolder121.class.getName())
+                .armorType121(FakeArmorType121.class.getName())
+                .itemProperties(FakeItemProps.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .blockState(FakeBlockState.class.getName())
+                .level(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .interactionHand(FakeInteractionHand.class.getName())
+                .useOnContext(FakeUseOnContext.class.getName())
+                .interactionResult(FakeInteractionResult.class.getName())
+                .interactionResultHolder121(FakeResultHolder121.class.getName())
+                .build();
+        byte[] b121 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_21_1)
+                .kind(ItemKind.ARMOR)
+                .className("com/marrow/generated/UseOnTargetItem_121")
+                .symbols(s121)
+                .build());
+        verify(verifier, "UseOnTargetItem_121", b121);
+        FakeArmor121 item121 = (FakeArmor121) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UseOnTargetItem_121", b121)
+                .getConstructor(FakeHolder121.class, FakeArmorType121.class, FakeItemProps.class, int.class)
+                .newInstance(new FakeHolder121(), new FakeArmorType121(), new FakeItemProps(), Integer.valueOf(42));
+
+        // Passing sym17 to ItemSymbols.forVersion auto-registers it for dispatchItemUseOn17.
+        ItemSymbols s17 = ItemSymbols.forVersion(MC_1_7_10, sym17).toBuilder()
+                .item(FakeItem17.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .block(FakeBlock17.class.getName())
+                .world17(FakeLevel.class.getName())
+                .player(FakePlayer.class.getName())
+                .build();
+        byte[] b17 = ProxyItemFactory.generate(ItemSpec.builder(MC_1_7_10)
+                .className("com/marrow/generated/UseOnTargetItem_17")
+                .symbols(s17)
+                .build());
+        verify(verifier, "UseOnTargetItem_17", b17);
+        FakeItem17 item17 = (FakeItem17) ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.UseOnTargetItem_17", b17)
+                .getConstructor(int.class)
+                .newInstance(Integer.valueOf(42));
+
+        final List<String> order = new ArrayList<String>();
+        final UseOnTarget[] seenListener = new UseOnTarget[1];
+        final UseOnTarget[] seenHook = new UseOnTarget[1];
+        final ItemActionEvent[] seenEvent = new ItemActionEvent[1];
+        final int[] listenerRet = new int[] { OUT_CANCEL_INTERACT };
+        final int[] hookRet = new int[1];
+        final boolean[] throwInListener = new boolean[1];
+        final boolean[] nestedCall = new boolean[1];
+
+        ProxyItemFactory.setUseOnTargetListener(new UseOnTargetListener() {
+            @Override
+            public int onUseOn(int defId, long idHash, UseOnTarget target, Object useOnContext, int versionTag) {
+                order.add("listener");
+                eq(42, defId, "listener defId");
+                eq(0xABCD_1234L, idHash, "listener idHash");
+                seenListener[0] = target;
+                check(ProxyItemFactory.currentUseOnTarget() == target, "currentUseOnTarget active in listener");
+                if (throwInListener[0]) {
+                    throw new IllegalStateException("boom");
+                }
+                return listenerRet[0];
+            }
+        });
+        MarrowBridge.dispatcher = new StubDispatcher() {
+            @Override
+            public int onHook(long hookBit) {
+                if (hookBit == HOOK_ITEM_ACTION) {
+                    order.add("hook");
+                    seenHook[0] = ProxyItemFactory.currentUseOnTarget();
+                    if (nestedCall[0]) {
+                        nestedCall[0] = false;
+                        UseOnTarget outer = ProxyItemFactory.currentUseOnTarget();
+                        FakeUoc26Rich innerCtx = new FakeUoc26Rich(
+                                new FakeBlockPos26(9, 10, 11), FakeDirection.UP, pl26,
+                                FakeInteractionHand.MAIN_HAND, srv26, wrenchMain, false);
+                        item26.useOn(innerCtx);
+                        check(ProxyItemFactory.currentUseOnTarget() == outer, "nested useOn restores outer target");
+                    }
+                }
+                return hookRet[0];
+            }
+        };
+        ProxyItemFactory.setItemActionHandler(new ItemActionHandler() {
+            @Override
+            public int onItemAction(ItemActionEvent ev) {
+                order.add("handler");
+                seenEvent[0] = ev;
+                check(ProxyItemFactory.currentUseOnTarget() == ev.target, "currentUseOnTarget active in handler");
+                return 0;
+            }
+        });
+        MarrowBridge.activeHooksMask = HOOK_ITEM_ACTION;
+
+        // 1.21.1 server useOn: listener -> hook -> handler, single getLevel() read.
+        FakeMappedUoc dispatchCtx121 = new FakeMappedUoc(
+                new FakeMappedBlockPos(-17, 64, -3, false),
+                new FakeMappedDirection(3),
+                sneakingPlayer,
+                FakeInteractionHand.OFF_HAND,
+                srv121,
+                null,
+                false);
+        check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget null before dispatch");
+        check(item121.a(dispatchCtx121) == FakeInteractionResult.SUCCESS,
+                "1.21.1 listener OUT_CANCEL_INTERACT -> SUCCESS");
+        check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget null after dispatch");
+        eq(1, dispatchCtx121.levelCalls, "1.21.1 dispatchItemUseOn calls getLevel() once");
+        check(order.equals(Arrays.asList("listener", "hook", "handler")), "dispatch order listener -> hook -> handler");
+        check(seenListener[0] == seenHook[0], "hook sees same UseOnTarget as listener");
+        eq(-17, seenEvent[0].x, "1.21.1 event x");
+        eq(64, seenEvent[0].y, "1.21.1 event y");
+        eq(-3, seenEvent[0].z, "1.21.1 event z");
+        eq(3, seenEvent[0].side, "1.21.1 event side");
+        check(seenEvent[0].hand == FakeInteractionHand.OFF_HAND, "1.21.1 event hand object");
+        check(seenEvent[0].player == sneakingPlayer, "1.21.1 event player");
+        check(seenEvent[0].stack == wrenchOff, "1.21.1 event stack");
+        check(seenEvent[0].target == seenListener[0], "1.21.1 event.target");
+
+        // 1.21.1 client useOn: skips listener, hook, handler, and getClickedPos.
+        order.clear();
+        FakeMappedUoc clientCtx121 = new FakeMappedUoc(
+                new FakeMappedBlockPos(1, 2, 3, false),
+                new FakeMappedDirection(0),
+                sneakingPlayer,
+                FakeInteractionHand.MAIN_HAND,
+                cli121,
+                null,
+                false);
+        check(item121.a(clientCtx121) == FakeInteractionResult.PASS, "1.21.1 client useOn -> PASS");
+        eq(0, order.size(), "1.21.1 client useOn triggers no callbacks");
+        eq(0, clientCtx121.posCalls, "1.21.1 client useOn does not read getClickedPos");
+
+        // 26.1.2 server useOn with OUT_CANCEL_EVENT -> CONSUME, plus nested call restoration.
+        order.clear();
+        listenerRet[0] = OUT_CANCEL_EVENT;
+        nestedCall[0] = true;
+        check(item26.useOn(uoc26) == FakeInteractionResult.CONSUME,
+                "26.1.2 listener OUT_CANCEL_EVENT -> CONSUME");
+        check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget cleared after nested dispatch");
+
+        // 26.1.2 client useOn skips callbacks.
+        order.clear();
+        FakeUoc26Rich cliUoc26 = new FakeUoc26Rich(
+                new FakeBlockPos26(1, 2, 3), FakeDirection.UP, pl26,
+                FakeInteractionHand.MAIN_HAND, cli26, directStack, false);
+        check(item26.useOn(cliUoc26) == FakeInteractionResult.PASS, "26.1.2 client useOn -> PASS");
+        eq(0, order.size(), "26.1.2 client useOn triggers no callbacks");
+
+        // 1.7.10 server onItemUse forwards UseOnTarget with sneaking resolved via auto-registered sym17.
+        order.clear();
+        listenerRet[0] = OUT_CANCEL_INTERACT;
+        check(item17.a(wrenchMain, pl17Sneak, w17, -17, 64, -3, 5, 0.5f, 0.5f, 0.5f),
+                "1.7.10 onItemUse OUT_CANCEL_INTERACT -> true");
+        check(order.equals(Arrays.asList("listener", "hook", "handler")), "1.7.10 dispatch order");
+        check(seenListener[0].hasHitPos, "1.7.10 target hasHitPos");
+        eq(-17, seenListener[0].x, "1.7.10 target x");
+        eq(64, seenListener[0].y, "1.7.10 target y");
+        eq(-3, seenListener[0].z, "1.7.10 target z");
+        eq(5, seenListener[0].face, "1.7.10 target face");
+        check(seenListener[0].sneaking, "1.7.10 target sneaking");
+        check(ProxyItemFactory.currentUseOnTarget() == null, "1.7.10 currentUseOnTarget cleared");
+
+        // Exception inside listener still clears ThreadLocal currentUseOnTarget.
+        throwInListener[0] = true;
+        boolean caught = false;
+        try {
+            item26.useOn(uoc26);
+        } catch (IllegalStateException expected) {
+            caught = true;
+        }
+        check(caught, "listener exception propagates");
+        check(ProxyItemFactory.currentUseOnTarget() == null, "currentUseOnTarget cleared after exception");
+        throwInListener[0] = false;
+
+        // resetRuntimeStateForTest clears UseOnTargetListener.
+        ProxyItemFactory.resetRuntimeStateForTest();
+        MarrowBridge.activeHooksMask = HOOK_ITEM_ACTION;
+        order.clear();
+        ProxyItemFactory.setItemActionHandler(new ItemActionHandler() {
+            @Override
+            public int onItemAction(ItemActionEvent ev) {
+                order.add("handlerOnly");
+                return 0;
+            }
+        });
+        item26.useOn(uoc26);
+        check(order.equals(Arrays.asList("hook", "handlerOnly")), "resetRuntimeStateForTest clears listener");
+    }
+
+    private static String internalName(Class<?> cls) {
+        return cls.getName().replace('.', '/');
     }
 
     private static final class MvEntry {
@@ -4713,6 +5319,180 @@ public final class ProxyFactoryTest {
     public static class FakeArmorMat17 {}
     public static class FakeArmor17 extends FakeItem17 {
         public FakeArmor17(FakeArmorMat17 m, int r, int t) {}
+    }
+
+    public static class FakeMappedBlockPos {
+        private final int x;
+        private final int y;
+        private final int z;
+        private final boolean explode;
+
+        public FakeMappedBlockPos(int x, int y, int z, boolean explode) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.explode = explode;
+        }
+
+        public long packed() {
+            if (explode) {
+                throw new RuntimeException("asLong boom");
+            }
+            return UseOnTarget.packPos64(x, y, z);
+        }
+
+        public int cx() { return x; }
+        public int cy() { return y; }
+        public int cz() { return z; }
+    }
+
+    public static class FakeMappedDirection {
+        private final int idx;
+        public FakeMappedDirection(int idx) { this.idx = idx; }
+        public int faceIdx() { return idx; }
+    }
+
+    public static class FakeMappedEntity extends FakeLivingEntity {
+        private final boolean shift;
+        public FakeMappedEntity(boolean shift) { this.shift = shift; }
+        public boolean shiftDown() { return shift; }
+    }
+
+    public static class FakeMappedLiving extends FakeMappedEntity {
+        private final FakeItemStack main;
+        private final FakeItemStack off;
+
+        public FakeMappedLiving(boolean shift, FakeItemStack main, FakeItemStack off) {
+            super(shift);
+            this.main = main;
+            this.off = off;
+        }
+
+        public FakeItemStack mainStack() { return main; }
+        public FakeItemStack offStack() { return off; }
+    }
+
+    public static class FakeMappedPlayer extends FakeMappedLiving {
+        public FakeMappedPlayer(boolean shift, FakeItemStack main, FakeItemStack off) {
+            super(shift, main, off);
+        }
+    }
+
+    public static class FakeMappedUoc extends FakeUseOnContext {
+        private final FakeMappedBlockPos pos;
+        private final FakeMappedDirection face;
+        private final FakeMappedPlayer player;
+        private final FakeInteractionHand hand;
+        private final FakeSideLevel121Custom level;
+        private final FakeItemStack stack;
+        private final boolean secondary;
+        public int levelCalls;
+        public int posCalls;
+
+        public FakeMappedUoc(
+                FakeMappedBlockPos pos,
+                FakeMappedDirection face,
+                FakeMappedPlayer player,
+                FakeInteractionHand hand,
+                FakeSideLevel121Custom level,
+                FakeItemStack stack,
+                boolean secondary) {
+            this.pos = pos;
+            this.face = face;
+            this.player = player;
+            this.hand = hand;
+            this.level = level;
+            this.stack = stack;
+            this.secondary = secondary;
+        }
+
+        public FakeMappedBlockPos readPos() { posCalls++; return pos; }
+        public FakeMappedBlockPos altPos() { return new FakeMappedBlockPos(100, -5, 200, false); }
+        public String notAPos() { return "wrong"; }
+        public FakeMappedDirection readFace() { return face; }
+        public FakeMappedPlayer readPlayer() { return player; }
+        public FakeInteractionHand readHand() { return hand; }
+        public FakeSideLevel121Custom readLevel() { levelCalls++; return level; }
+        public FakeItemStack directStack() { return stack; }
+        public boolean secondaryUse() { return secondary; }
+    }
+
+    public static class FakeBlockPos26 {
+        private final long packed;
+        public FakeBlockPos26(int x, int y, int z) { this.packed = UseOnTarget.packPos64(x, y, z); }
+        public long asLong() { return packed; }
+    }
+
+    public static class FakeBlockPos26Xyz {
+        private final int x;
+        private final int y;
+        private final int z;
+        public FakeBlockPos26Xyz(int x, int y, int z) { this.x = x; this.y = y; this.z = z; }
+        public int getX() { return x; }
+        public int getY() { return y; }
+        public int getZ() { return z; }
+    }
+
+    public static class FakePlayer26Rich extends FakePlayer {
+        private final boolean shift;
+        private final FakeItemStack off;
+        public FakePlayer26Rich(boolean shift, FakeItemStack main, FakeItemStack off) {
+            super(main);
+            this.shift = shift;
+            this.off = off;
+        }
+        public boolean isShiftKeyDown() { return shift; }
+        public FakeItemStack getMainHandItem() { return held; }
+        public FakeItemStack getOffhandItem() { return off; }
+    }
+
+    public static class FakeUoc26Rich extends FakeUseOnContext {
+        private final FakeBlockPos26 pos;
+        private final FakeDirection face;
+        private final FakePlayer26Rich player;
+        private final FakeInteractionHand hand;
+        private final FakeSideLevel26 level;
+        private final FakeItemStack stack;
+        private final boolean secondary;
+
+        public FakeUoc26Rich(
+                FakeBlockPos26 pos, FakeDirection face, FakePlayer26Rich player,
+                FakeInteractionHand hand, FakeSideLevel26 level, FakeItemStack stack, boolean secondary) {
+            this.pos = pos; this.face = face; this.player = player;
+            this.hand = hand; this.level = level; this.stack = stack; this.secondary = secondary;
+        }
+        public FakeBlockPos26 getClickedPos() { return pos; }
+        public FakeDirection getClickedFace() { return face; }
+        public FakePlayer26Rich getPlayer() { return player; }
+        public FakeInteractionHand getHand() { return hand; }
+        public FakeSideLevel26 getLevel() { return level; }
+        public FakeItemStack getItemInHand() { return stack; }
+        public boolean isSecondaryUseActive() { return secondary; }
+    }
+
+    public static class FakeUoc26Minimal extends FakeUseOnContext {
+        private final FakeBlockPos26Xyz pos;
+        private final FakeDirection face;
+        private final FakePlayer26Rich player;
+        private final FakeInteractionHand hand;
+        private final FakeSideLevel26 level;
+
+        public FakeUoc26Minimal(
+                FakeBlockPos26Xyz pos, FakeDirection face, FakePlayer26Rich player,
+                FakeInteractionHand hand, FakeSideLevel26 level) {
+            this.pos = pos; this.face = face; this.player = player; this.hand = hand; this.level = level;
+        }
+        public FakeBlockPos26Xyz getClickedPos() { return pos; }
+        public FakeDirection getClickedFace() { return face; }
+        public FakePlayer26Rich getPlayer() { return player; }
+        public FakeInteractionHand getHand() { return hand; }
+        public FakeSideLevel26 getLevel() { return level; }
+    }
+
+    public static class FakeEntity17 extends FakePlayer {
+        private final boolean sneak;
+        public FakeEntity17(boolean sneak) { super(null); this.sneak = sneak; }
+        public boolean crouching() { return sneak; }
     }
 
     private static final class FakeStackCodec implements StackCodec {
