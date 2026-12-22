@@ -499,18 +499,22 @@ public final class MinecraftAdapter17Test {
             checkEq(-10000, lwjgl.locX, "headless Display.setLocation x");
             checkEq(-10000, lwjgl.locY, "headless Display.setLocation y");
 
-            // NO pollControl inside onFrameBegin even when agentEnabled == true!
+            // Pre-HUD onTick polls control so headless startup responds before first HUD draw.
             backend.pollControlCalls.set(0);
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            checkEq(1, backend.pollControlCalls.get(), "1 pre-HUD pollControl call inside onTick");
+
+            // NO pollControl inside onFrameBegin/onHud/onFrameEnd even when agentEnabled == true!
             for (int i = 0; i < 10; i++) {
                 ad.onFrameBegin(mc);
                 ad.onHud(mc, 0.5f, HostAbi.MC_1_7_10);
                 ad.onFrameEnd(mc);
             }
-            checkEq(0, backend.pollControlCalls.get(), "0 pollControl calls inside onFrameBegin/onHud/onFrameEnd");
+            checkEq(1, backend.pollControlCalls.get(), "0 pollControl calls inside onFrameBegin/onHud/onFrameEnd");
 
-            // pollControl runs on onTick when agentEnabled == true.
+            // Once onHud has run on 1.7.10 client, onTick must NOT steal GET /screenshot off FBO 0.
             ad.onTick(mc, HostAbi.MC_1_7_10);
-            checkEq(1, backend.pollControlCalls.get(), "1 pollControl call inside onTick");
+            checkEq(1, backend.pollControlCalls.get(), "0 post-HUD pollControl calls inside onTick on 1.7.10");
         } finally {
             ad.uninstall();
             rt.shutdown();

@@ -29,6 +29,7 @@ import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
@@ -89,6 +90,11 @@ public final class HostCoreIntegrationTest {
             testConcurrentDualDomainRings(tmpRoot);
             testAgentSelfTest();
             testAgentBootInstall17AndShutdown(tmpRoot);
+            testClientTickPollControlGating(tmpRoot);
+            testEnsureServerInitializedAndContentLoaded(tmpRoot);
+            testHostFlagsAndCapsComposition(tmpRoot);
+            testTransformCacheKeySeparation(tmpRoot);
+            testBlockEventDimensionIsolation(tmpRoot);
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -360,10 +366,16 @@ public final class HostCoreIntegrationTest {
         f.set(instance, "renderer-handle");
         checkEq("renderer-handle", f.get(instance), "injected field readable");
 
-        // Changing agent hash invalidates cache.
+        // Changing agent hash invalidates cache for the real stage-scoped key.
         byte[] agentHash2 = Blake3.hash("agent-v2".getBytes(StandardCharsets.UTF_8));
         TransformCache cache2 = rt.openTransformCache(dir.resolve("cache"), agentHash2);
-        check(cache2.get("obf/S", rawClass) == null, "agent hash change invalidates cache");
+        HostCoreAgent.CoreClassTransformer transformer2 = new HostCoreAgent.CoreClassTransformer(
+            HostAbi.MC_1_21_1, false, rt.symbolTable(), rt.patchTable(), cache2, rt.diagnostics()
+        );
+        byte[] patched3 = transformer2.transform(HostCoreIntegrationTest.class.getClassLoader(), "obf/S", null, null, rawClass);
+        check(Arrays.equals(patched1, patched3), "re-transformed bytes match after agent hash change");
+        checkEq(1L, cache2.missCount(), "agent hash change invalidates cache");
+        checkEq(0L, cache2.hitCount(), "no warm hit after agent hash change");
 
         // Corrupt classfile logs TRANSFORM_ERROR instead of throwing.
         byte[] badCls = new byte[32];
@@ -896,6 +908,390 @@ public final class HostCoreIntegrationTest {
         HostCoreAgent.Boot.shutdown();
     }
 
+    private static void testClientTickPollControlGating(Path tmp) throws InterruptedException {
+        // 1.7.10 client: polls pre-HUD, then skips permanently once onHud2d dispatches HOOK_HUD_2D.
+        MockBackend b17 = new MockBackend();
+        b17.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rt17 = new HostCoreRuntime(b17, tmp.resolve("pc-17"), HostAbi.MC_1_7_10, true, true, false);
+        rt17.init();
+        check(!rt17.isHudActive(), "1.7.10 hudActive false before onHud2d");
+        rt17.onClientTick();
+        checkEq(1, b17.pollControlCalls.get(), "1.7.10 pre-HUD tick polls control");
+        rt17.onHud2d(0.5f);
+        check(rt17.isHudActive(), "1.7.10 hudActive true after onHud2d");
+        for (int i = 0; i < 10; i++) {
+            rt17.onClientTick();
+        }
+        checkEq(1, b17.pollControlCalls.get(), "1.7.10 skips pollControl on tick once hudActive");
+
+        // 1.21.1 client: polls pre-HUD, skips immediately after onHud2d, falls back after 500 ms.
+        MockBackend b21 = new MockBackend();
+        b21.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rt21 = new HostCoreRuntime(b21, tmp.resolve("pc-21"), HostAbi.MC_1_21_1, true, true, false);
+        rt21.init();
+        rt21.onClientTick();
+        checkEq(1, b21.pollControlCalls.get(), "1.21.1 pre-HUD tick polls control");
+        rt21.onHud2d(0.5f);
+        rt21.onClientTick();
+        checkEq(1, b21.pollControlCalls.get(), "1.21.1 skips pollControl right after onHud2d");
+
+        long waitStart = System.nanoTime();
+        while (System.nanoTime() - waitStart <= HostCoreRuntime.HUD_POLL_FALLBACK_NANOS + 25_000_000L) {
+            Thread.sleep(25L);
+        }
+        rt21.onClientTick();
+        checkEq(2, b21.pollControlCalls.get(), "1.21.1 falls back to pollControl after 500 ms HUD silence");
+        rt17.onClientTick();
+        checkEq(1, b17.pollControlCalls.get(), "1.7.10 still skips pollControl after 500 ms once hudActive");
+
+        // 1.7.10 client without HOOK_HUD_2D in mask keeps polling on tick.
+        MockBackend bNoHud = new MockBackend();
+        bNoHud.hooksMask = HostAbi.HOOK_CLIENT_TICK;
+        HostCoreRuntime rtNoHud = new HostCoreRuntime(bNoHud, tmp.resolve("pc-nohud"), HostAbi.MC_1_7_10, true, true, false);
+        rtNoHud.init();
+        rtNoHud.onHud2d(0.5f);
+        check(!rtNoHud.isHudActive(), "hudActive stays false when HOOK_HUD_2D is inactive");
+        rtNoHud.onClientTick();
+        checkEq(1, bNoHud.pollControlCalls.get(), "tick still polls control when HOOK_HUD_2D is inactive");
+
+        // Dedicated server always allows pollControl on tick.
+        MockBackend bSrv = new MockBackend();
+        bSrv.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_HUD_2D;
+        HostCoreRuntime rtSrv = new HostCoreRuntime(bSrv, tmp.resolve("pc-srv"), HostAbi.MC_1_7_10, true, true, true);
+        rtSrv.init();
+        rtSrv.onHud2d(0.5f);
+        rtSrv.onClientTick();
+        checkEq(1, bSrv.pollControlCalls.get(), "dedicated server still polls control after onHud2d");
+
+        rt17.shutdown();
+        check(!rt17.isHudActive(), "shutdown clears hudActive");
+        rt21.shutdown();
+        rtNoHud.shutdown();
+        rtSrv.shutdown();
+    }
+
+    private static void testEnsureServerInitializedAndContentLoaded(Path tmp) throws Exception {
+        // 1. Unbound backend returns false.
+        MockBackend unbound = new MockBackend();
+        unbound.bound = false;
+        HostCoreRuntime rtUnbound = new HostCoreRuntime(unbound, tmp.resolve("srv-unbound"), HostAbi.MC_1_21_1, true, false, true);
+        check(!rtUnbound.ensureServerInitialized(), "ensureServerInitialized returns false when unbound");
+        checkEq(0, unbound.initCalls.get(), "unbound backend init not called");
+        rtUnbound.shutdown();
+
+        // 2. Concurrent ensureServerInitialized is thread-safe and idempotent.
+        MockBackend bConc = new MockBackend();
+        bConc.hooksMask = HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_WORLD_LOAD;
+        bConc.lastGlLoader = -1L;
+        final HostCoreRuntime rtConc = new HostCoreRuntime(bConc, tmp.resolve("srv-conc"), HostAbi.MC_1_21_1, true, false, true);
+        int threads = 12;
+        final CountDownLatch start = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicInteger okCount = new AtomicInteger();
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        for (int i = 0; i < threads; i++) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await();
+                        if (rtConc.ensureServerInitialized()) {
+                            okCount.incrementAndGet();
+                        }
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            }).start();
+        }
+        start.countDown();
+        check(done.await(5, TimeUnit.SECONDS), "concurrent ensureServerInitialized finished");
+        if (err.get() != null) {
+            throw new AssertionError("ensureServerInitialized threw", err.get());
+        }
+        checkEq(threads, okCount.get(), "all callers saw true");
+        checkEq(1, bConc.initCalls.get(), "backend.init invoked exactly once");
+        checkEq(0L, bConc.lastGlLoader, "server init passes glLoaderAddr=0");
+        checkEq(bConc.hooksMask, rtConc.activeHooksMask(), "activeHooksMask synced after server init");
+        check(rtConc.ensureServerInitialized(), "repeat ensureServerInitialized returns true");
+        checkEq(1, bConc.initCalls.get(), "repeat ensureServerInitialized does not re-init");
+        rtConc.shutdown();
+        check(!rtConc.ensureServerInitialized(), "ensureServerInitialized returns false after shutdown");
+
+        // 3. Dedicated server auto-initializes before first onServerTick.
+        MockBackend bTick = new MockBackend();
+        bTick.hooksMask = HostAbi.HOOK_SERVER_TICK;
+        final AtomicInteger tickDispatches = new AtomicInteger();
+        bTick.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_SERVER_TICK) {
+                    tickDispatches.incrementAndGet();
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rtTick = new HostCoreRuntime(bTick, tmp.resolve("srv-tick"), HostAbi.MC_26_1_2, true, false, true);
+        check(!rtTick.isInitialized(), "dedicated server starts uninitialized");
+        rtTick.onServerTick();
+        check(rtTick.isInitialized(), "onServerTick initialized dedicated server");
+        checkEq(1, tickDispatches.get(), "first server tick dispatched after auto-init");
+        rtTick.shutdown();
+
+        // 4. ensureContentLoaded parses mounted .clot MCNT before init() while activeHooksMask == 0.
+        Path contentDir = tmp.resolve("srv-content");
+        Files.createDirectories(contentDir);
+        byte[] mcnt = buildSingleItemMcnt("marrow:test_ingot", 32);
+        Path clotFile = contentDir.resolve("content.clot");
+        Files.write(clotFile, buildClotWithMcnt(null, null, mcnt));
+
+        MockBackend bEmpty = new MockBackend();
+        HostCoreRuntime rtEmpty = new HostCoreRuntime(bEmpty, tmp.resolve("srv-empty"), HostAbi.MC_26_1_2, true, false, false);
+        check(!rtEmpty.ensureContentLoaded(), "ensureContentLoaded returns false without mounted clots");
+        rtEmpty.shutdown();
+
+        MockBackend bContent = new MockBackend();
+        bContent.hooksMask = 0L;
+        HostCoreRuntime rtContent = new HostCoreRuntime(bContent, contentDir, HostAbi.MC_26_1_2, true, false, false);
+        checkEq(1, rtContent.mountClots(clotFile.toString()), "mounted content clot");
+        check(!rtContent.isInitialized(), "runtime not initialized yet");
+        checkEq(0L, rtContent.activeHooksMask(), "activeHooksMask still 0");
+        // Calling dispatchIfActive(HOOK_REGISTER_CONTENT) before init still loads MCNT.
+        rtContent.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        check(rtContent.isContentLoaded() && rtContent.hasContentDefs(), "MCNT loaded before init with mask 0");
+        ItemDef88[] defs = rtContent.itemDefs();
+        checkEq(1, defs.length, "1 item def parsed from MCNT");
+        checkEq("marrow:test_ingot", defs[0].id, "parsed item id");
+        checkEq(32, defs[0].maxStack, "parsed item maxStack");
+        check(rtContent.ensureContentLoaded(), "ensureContentLoaded stays true idempotently");
+        rtContent.shutdown();
+    }
+
+    private static void testHostFlagsAndCapsComposition(Path tmp) {
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("flags"), HostAbi.MC_26_1_2, true, true, false);
+        OffHeapRegion frame = rt.hostFrame();
+        frame.putInt(HostAbi.HF_HOST_FLAGS, frame.getInt(HostAbi.HF_HOST_FLAGS) | HostAbi.HOST_FLAG_CORE_GL);
+        frame.putLong(
+            HostAbi.HF_HOST_CAPS_MASK,
+            frame.getLong(HostAbi.HF_HOST_CAPS_MASK) | HostAbi.HCAP_TERRAIN_HOOK | HostAbi.HCAP_MULTIPLAYER
+        );
+
+        check(rt.init(0x1234L), "init succeeded");
+        int expectedFlags = HostAbi.HOST_FLAG_CORE_GL | HostAbi.HOST_FLAG_HEADLESS | HostAbi.HOST_FLAG_AGENT;
+        checkEq(expectedFlags, backend.initFlagsObserved & expectedFlags, "adapter flags preserved on init");
+        long expectedCaps = HostAbi.HCAP_TERRAIN_HOOK | HostAbi.HCAP_MULTIPLAYER
+            | HostAbi.HCAP_JNI_8 | HostAbi.HCAP_PLAYER_INV | HostAbi.HCAP_SOUND_OPENAL;
+        checkEq(expectedCaps, backend.initCapsObserved & expectedCaps, "adapter caps preserved on init");
+
+        // Loading and clearing MCPT1 preserves adapter caps while toggling HCAP_AOT_PATCHES.
+        byte[] mcpt = buildMcpt(Collections.singletonList(
+            new McptSpec("net/minecraft/test/Sample", "compute", "(I)I",
+                "com/marrow/hostcore/HostCoreIntegrationTest$HookSink", "onHead", "(Ljava/lang/Object;I)V",
+                HostAbi.MC_26_1_2, HostAbi.MC_26_1_2, (short) 1,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                McptPatchReader.PatchKind.HEAD_HOOK)
+        ));
+        rt.loadMcptPatches(mcpt);
+        long capsWithMcpt = frame.getLong(HostAbi.HF_HOST_CAPS_MASK);
+        checkEq(expectedCaps | HostAbi.HCAP_AOT_PATCHES, capsWithMcpt & (expectedCaps | HostAbi.HCAP_AOT_PATCHES),
+            "loadMcptPatches keeps adapter caps and sets HCAP_AOT_PATCHES");
+
+        rt.loadMcptPatches(null);
+        long capsCleared = frame.getLong(HostAbi.HF_HOST_CAPS_MASK);
+        checkEq(expectedCaps, capsCleared & expectedCaps, "clearing MCPT1 preserves adapter caps");
+        checkEq(0L, capsCleared & HostAbi.HCAP_AOT_PATCHES, "clearing MCPT1 clears HCAP_AOT_PATCHES");
+        rt.shutdown();
+    }
+
+    private static void testTransformCacheKeySeparation(Path tmp) throws IOException {
+        Path cacheDir = tmp.resolve("shared-cache");
+        byte[] agentHash = Blake3.hash("agent-sep".getBytes(StandardCharsets.UTF_8));
+        byte[] mvmap = buildMvmap(HostAbi.MC_1_7_10,
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT, "net/minecraft/client/Minecraft" }
+            },
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT, "startGame", "()V", "startGame", "()V" }
+            }
+        );
+
+        String[] stages = {
+            HostCoreRuntime.CACHE_STAGE_MC17,
+            HostCoreRuntime.CACHE_STAGE_MC21,
+            HostCoreRuntime.CACHE_STAGE_MC26,
+            HostCoreRuntime.CACHE_STAGE_MCPT
+        };
+        List<byte[]> digests = new ArrayList<byte[]>();
+        List<String> keys = new ArrayList<String>();
+        for (int mode = 0; mode < 4; mode++) {
+            boolean headless = (mode & 1) != 0;
+            boolean server = (mode & 2) != 0;
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("tc-m" + mode), HostAbi.MC_1_7_10, headless, false, server);
+            rt.loadMappings(mvmap);
+            for (int s = 0; s < stages.length; s++) {
+                byte[] d = rt.computeMappingsDigest(stages[s]);
+                for (int prev = 0; prev < digests.size(); prev++) {
+                    check(!Arrays.equals(digests.get(prev), d),
+                        "distinct mappings digest for mode=" + mode + " stage=" + stages[s] + " vs #" + prev);
+                }
+                digests.add(d);
+
+                String k = HostCoreRuntime.cacheKey(stages[s], headless, server, "net/minecraft/client/Minecraft");
+                check(!keys.contains(k), "distinct cacheKey for mode=" + mode + " stage=" + stages[s]);
+                keys.add(k);
+            }
+            rt.shutdown();
+        }
+        // Length-prefixing stage prevents delimiter-injection collisions.
+        check(
+            !HostCoreRuntime.cacheKey("a|h=1", false, false, "X")
+                .equals(HostCoreRuntime.cacheKey("a", true, false, "X")),
+            "length-prefixed stage blocks delimiter collision"
+        );
+
+        // Shared raw TransformCache passed to windowed vs headless Mc17PatchPlan transformers.
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym = SymbolTable.parse(mvmap);
+        TransformCache shared = new TransformCache(cacheDir, agentHash, sym.imageHash(), diag);
+        Mc17PatchPlan windowedPlan = Mc17PatchPlan.resolve(sym, false, false, diag);
+        Mc17PatchPlan headlessPlan = Mc17PatchPlan.resolve(sym, true, false, diag);
+        Mc17PatchPlan.PlanTransformer windowedTx = windowedPlan.createTransformer(shared);
+        Mc17PatchPlan.PlanTransformer headlessTx = headlessPlan.createTransformer(shared);
+        byte[] rawMc = buildVoidMethodCallingDisplayCreate("net/minecraft/client/Minecraft", "startGame");
+
+        byte[] w1 = windowedTx.transform(null, "net/minecraft/client/Minecraft", null, null, rawMc);
+        check(w1 != null && !Arrays.equals(rawMc, w1), "windowed 1.7.10 class patched");
+        checkEq(1L, shared.missCount(), "windowed cold miss");
+        byte[] h1 = headlessTx.transform(null, "net/minecraft/client/Minecraft", null, null, rawMc);
+        check(h1 != null && !Arrays.equals(rawMc, h1), "headless 1.7.10 class patched");
+        checkEq(2L, shared.missCount(), "headless misses instead of reusing windowed entry");
+        check(!Arrays.equals(w1, h1), "headless and windowed patched bytecode differ");
+        byte[] h2 = headlessTx.transform(null, "net/minecraft/client/Minecraft", null, null, rawMc);
+        check(Arrays.equals(h1, h2), "headless repeat hits headless cache entry");
+        checkEq(1L, shared.hitCount(), "headless warm hit");
+        byte[] w2 = windowedTx.transform(null, "net/minecraft/client/Minecraft", null, null, rawMc);
+        check(Arrays.equals(w1, w2), "windowed repeat hits windowed cache entry");
+        checkEq(2L, shared.hitCount(), "windowed warm hit");
+    }
+
+    private static void testBlockEventDimensionIsolation(Path tmp) throws Exception {
+        MockBackend backend = new MockBackend();
+        backend.hooksMask = HostAbi.HOOK_BLOCK_INTERACT | HostAbi.HOOK_CLIENT_TICK;
+        final HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("dim"), HostAbi.MC_1_21_1, true, false, false);
+        rt.init();
+        rt.setClientDimension(0);
+        checkEq(0, rt.clientDimension(), "client dim starts at 0");
+        checkEq(0, rt.hostFrame().getInt(HostAbi.HF_DIMENSION_ID), "HF_DIMENSION_ID starts at 0");
+
+        final CountDownLatch blockEntered = new CountDownLatch(1);
+        final CountDownLatch allowBlockExit = new CountDownLatch(1);
+        final CountDownLatch clientDone = new CountDownLatch(1);
+        final AtomicInteger blockDimStart = new AtomicInteger(999);
+        final AtomicInteger blockDimEnd = new AtomicInteger(999);
+        final AtomicInteger clientTickDim = new AtomicInteger(999);
+        final AtomicBoolean clientUpdatedWhileInside = new AtomicBoolean();
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+
+        backend.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_BLOCK_INTERACT) {
+                    blockDimStart.set(frame.getInt(HostAbi.HF_DIMENSION_ID));
+                    blockEntered.countDown();
+                    try {
+                        allowBlockExit.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        failure.compareAndSet(null, ie);
+                    }
+                    blockDimEnd.set(frame.getInt(HostAbi.HF_DIMENSION_ID));
+                    return 0;
+                }
+                if (hookBit == HostAbi.HOOK_CLIENT_TICK) {
+                    clientTickDim.set(frame.getInt(HostAbi.HF_DIMENSION_ID));
+                }
+                return 0;
+            }
+        };
+
+        Thread serverThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    rt.onBlockEvent(
+                        false, false, WorldEventGate.EV_BLOCK_INTERACT, 1L, -1,
+                        WorldEventGate.packBlockPos(10, 64, 10), 1, 5, 0, 0, false, null
+                    );
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        }, "test-server-dim");
+
+        Thread clientThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (!blockEntered.await(5, TimeUnit.SECONDS)) {
+                        failure.compareAndSet(null, new AssertionError("timed out waiting for block dispatch"));
+                        return;
+                    }
+                    rt.setClientDimension(1);
+                    clientUpdatedWhileInside.set(allowBlockExit.getCount() > 0L);
+                    rt.onClientTick();
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                } finally {
+                    clientDone.countDown();
+                }
+            }
+        }, "test-client-dim");
+
+        serverThread.start();
+        clientThread.start();
+        check(blockEntered.await(5, TimeUnit.SECONDS), "server entered block dispatch");
+        // Wait briefly so clientThread reaches setClientDimension and blocks on eventContextLock.
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
+        while (clientThread.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield();
+        }
+        checkEq(-1, rt.hostFrame().getInt(HostAbi.HF_DIMENSION_ID), "HF_DIMENSION_ID stays -1 during block dispatch");
+        allowBlockExit.countDown();
+
+        serverThread.join(5000L);
+        check(clientDone.await(5, TimeUnit.SECONDS), "client thread completed after release");
+        if (failure.get() != null) {
+            throw new AssertionError("dimension isolation thread failed", failure.get());
+        }
+        check(!clientUpdatedWhileInside.get(), "client setClientDimension blocked until block dispatch exited");
+        checkEq(-1, blockDimStart.get(), "block dispatch entered with dim -1");
+        checkEq(-1, blockDimEnd.get(), "block dispatch exited with dim -1");
+        checkEq(1, clientTickDim.get(), "client tick observed dim 1");
+        checkEq(1, rt.clientDimension(), "clientDimension tracked as 1");
+        checkEq(-1, rt.serverDimension(), "serverDimension tracked as -1");
+        checkEq(1, rt.hostFrame().getInt(HostAbi.HF_DIMENSION_ID), "HF_DIMENSION_ID settled at client dim 1");
+        rt.shutdown();
+
+        // Dedicated server updates HF_DIMENSION_ID directly via setServerDimension and block events.
+        MockBackend bSrv = new MockBackend();
+        bSrv.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
+        HostCoreRuntime rtSrv = new HostCoreRuntime(bSrv, tmp.resolve("dim-srv"), HostAbi.MC_1_21_1, true, false, true);
+        rtSrv.init();
+        rtSrv.setServerDimension(1);
+        checkEq(1, rtSrv.hostFrame().getInt(HostAbi.HF_DIMENSION_ID), "dedicated server publishes server dim");
+        rtSrv.onBlockEvent(
+            false, false, WorldEventGate.EV_BLOCK_INTERACT, 2L, -1,
+            WorldEventGate.packBlockPos(1, 64, 1), 0, 5, 0, 0, false, null
+        );
+        checkEq(-1, rtSrv.serverDimension(), "dedicated server updates serverDimension on block event");
+        checkEq(-1, rtSrv.hostFrame().getInt(HostAbi.HF_DIMENSION_ID), "dedicated server keeps block event dim");
+        rtSrv.shutdown();
+    }
+
     // --- Binary fixture builders matching Blood pack/mappings/patch specs ---
 
     private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] methods) {
@@ -1040,6 +1436,117 @@ public final class HostCoreIntegrationTest {
     }
 
     private static byte[] buildClot(byte[] mvmap, byte[] mcpt) {
+        return buildClotWithMcnt(mvmap, mcpt, null);
+    }
+
+    private static byte[] buildSingleItemMcnt(String id, int maxStack) {
+        byte[] idBytes = id.getBytes(StandardCharsets.UTF_8);
+        int poolOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itemOff = poolOff + idBytes.length;
+        int total = itemOff + ItemDef88.STRIDE;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, idBytes.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, itemOff);
+        Xxh64.putLe32(raw, dirBase + 4, 1);
+        Xxh64.putLe32(raw, dirBase + 8, ItemDef88.STRIDE);
+        System.arraycopy(idBytes, 0, raw, poolOff, idBytes.length);
+        ItemDef88 def = new ItemDef88(
+            0, id, Xxh64.hash(id), 0, idBytes.length,
+            maxStack, 0, 0, ItemDef88.RARITY_COMMON, ItemDef88.ITEM_PLAIN,
+            0, ItemDef88.ARMOR_NONE, 0f, 0f, 0f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0
+        );
+        def.encodeRecord(raw, itemOff);
+        return raw;
+    }
+
+    private static byte[] buildVoidMethodCallingDisplayCreate(String internalName, String methodName) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(bos);
+        d.writeInt(0xCAFEBABE);
+        d.writeShort(0);
+        d.writeShort(50); // Java 6 classfile (1.7.10)
+        d.writeShort(16); // 15 CP entries (1..15)
+        // 1: Utf8 internalName
+        d.writeByte(1); d.writeUTF(internalName);
+        // 2: Class #1
+        d.writeByte(7); d.writeShort(1);
+        // 3: Utf8 java/lang/Object
+        d.writeByte(1); d.writeUTF("java/lang/Object");
+        // 4: Class #3
+        d.writeByte(7); d.writeShort(3);
+        // 5: Utf8 <init>
+        d.writeByte(1); d.writeUTF("<init>");
+        // 6: Utf8 ()V
+        d.writeByte(1); d.writeUTF("()V");
+        // 7: NameAndType #5 #6
+        d.writeByte(12); d.writeShort(5); d.writeShort(6);
+        // 8: Methodref #4 #7
+        d.writeByte(10); d.writeShort(4); d.writeShort(7);
+        // 9: Utf8 methodName
+        d.writeByte(1); d.writeUTF(methodName);
+        // 10: Utf8 Code
+        d.writeByte(1); d.writeUTF("Code");
+        // 11: Utf8 org/lwjgl/opengl/Display
+        d.writeByte(1); d.writeUTF("org/lwjgl/opengl/Display");
+        // 12: Class #11
+        d.writeByte(7); d.writeShort(11);
+        // 13: Utf8 create
+        d.writeByte(1); d.writeUTF("create");
+        // 14: NameAndType #13 #6
+        d.writeByte(12); d.writeShort(13); d.writeShort(6);
+        // 15: Methodref #12 #14
+        d.writeByte(10); d.writeShort(12); d.writeShort(14);
+
+        d.writeShort(0x0021); // public super
+        d.writeShort(2);
+        d.writeShort(4);
+        d.writeShort(0); // interfaces
+        d.writeShort(0); // fields
+        d.writeShort(2); // methods
+
+        // <init>()V
+        d.writeShort(0x0001);
+        d.writeShort(5);
+        d.writeShort(6);
+        d.writeShort(1);
+        d.writeShort(10);
+        d.writeInt(17);
+        d.writeShort(1);
+        d.writeShort(1);
+        d.writeInt(5);
+        d.writeByte(0x2A);
+        d.writeByte(0xB7); d.writeShort(8);
+        d.writeByte(0xB1);
+        d.writeShort(0);
+        d.writeShort(0);
+
+        // methodName()V: invokestatic Display.create()V; return
+        d.writeShort(0x0001);
+        d.writeShort(9);
+        d.writeShort(6);
+        d.writeShort(1);
+        d.writeShort(10);
+        d.writeInt(16);
+        d.writeShort(0);
+        d.writeShort(1);
+        d.writeInt(4);
+        d.writeByte(0xB8); d.writeShort(15);
+        d.writeByte(0xB1);
+        d.writeShort(0);
+        d.writeShort(0);
+
+        d.writeShort(0); // class attributes
+        d.flush();
+        return bos.toByteArray();
+    }
+
+    private static byte[] buildClotWithMcnt(byte[] mvmap, byte[] mcpt, byte[] mcnt) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] header = new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES];
         out.write(header, 0, header.length);
@@ -1078,6 +1585,13 @@ public final class HostCoreIntegrationTest {
             lens[HostCoreRuntime.SECT_DATA_ARENA] = mcpt.length;
             out.write(mcpt, 0, mcpt.length);
         }
+        if (mcnt != null) {
+            pad64(out);
+            offGran[HostCoreRuntime.SECT_CONTENT_DEFS] = out.size() >>> 6;
+            elems[HostCoreRuntime.SECT_CONTENT_DEFS] = 1;
+            lens[HostCoreRuntime.SECT_CONTENT_DEFS] = mcnt.length;
+            out.write(mcnt, 0, mcnt.length);
+        }
         pad64(out);
         byte[] img = out.toByteArray();
         byte[] magic = "CLOTIMG1".getBytes(StandardCharsets.US_ASCII);
@@ -1086,7 +1600,8 @@ public final class HostCoreIntegrationTest {
         Xxh64.putLe32(img, 12, 1);
         HostCoreRuntime.putLe64(img, 16, img.length);
         Xxh64.putLe32(img, 24, 0);
-        Xxh64.putLe32(img, 28, HostCoreRuntime.CLOT_MIN_SECTIONS);
+        int sectCount = mcnt != null ? (HostCoreRuntime.SECT_CONTENT_DEFS + 1) : HostCoreRuntime.CLOT_MIN_SECTIONS;
+        Xxh64.putLe32(img, 28, sectCount);
         for (int i = 0; i < 16; i++) {
             int base = HostCoreRuntime.CLOT_HEADER_BYTES + i * 16;
             Xxh64.putLe32(img, base, offGran[i]);
@@ -1220,7 +1735,11 @@ public final class HostCoreIntegrationTest {
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final Map<String, String> configs = new LinkedHashMap<String, String>();
         final List<String> mountedClots = new CopyOnWriteArrayList<String>();
+        final AtomicInteger initCalls = new AtomicInteger();
+        final AtomicInteger pollControlCalls = new AtomicInteger();
         final AtomicInteger shutdownCalls = new AtomicInteger();
+        volatile int initFlagsObserved;
+        volatile long initCapsObserved;
 
         boolean bound = true;
         int abiVer = HostAbi.ABI_VERSION;
@@ -1257,11 +1776,14 @@ public final class HostCoreIntegrationTest {
 
         @Override
         public int init(long frameAddr, long glLoaderAddr) {
+            initCalls.incrementAndGet();
             this.lastGlLoader = glLoaderAddr;
             HeapRegion frame = findRegion(frameAddr);
             if (frame == null) {
                 return -1;
             }
+            this.initFlagsObserved = frame.getInt(HostAbi.HF_HOST_FLAGS);
+            this.initCapsObserved = frame.getLong(HostAbi.HF_HOST_CAPS_MASK);
             frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, hooksMask);
             return 0;
         }
@@ -1277,7 +1799,7 @@ public final class HostCoreIntegrationTest {
             return nextOutFlags;
         }
 
-        @Override public int pollControl(long frameAddr) { return 0; }
+        @Override public int pollControl(long frameAddr) { pollControlCalls.incrementAndGet(); return 0; }
         @Override public void onResize(long frameAddr, int width, int height) {}
 
         @Override

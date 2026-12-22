@@ -373,6 +373,7 @@ public final class HostCoreAgent {
      * bytecode transform failure is recorded to {@link HostDiagRing}.
      */
     public static final class CoreClassTransformer implements ClassFileTransformer {
+        private final boolean dedicatedServer;
         private final McptLowerer lowerer;
         private final TransformCache cache;
         private final HostDiagRing diag;
@@ -390,6 +391,7 @@ public final class HostCoreAgent {
             HostDiagRing diag
         ) {
             Objects.requireNonNull(symbols, "symbols");
+            this.dedicatedServer = dedicatedServer;
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
             this.lowerer = McptLowerer.compile(
@@ -451,11 +453,14 @@ public final class HostCoreAgent {
                 return null;
             }
             boolean targeted = lowerer.targetsClass(className);
+            String cacheKey = HostCoreRuntime.cacheKey(
+                HostCoreRuntime.CACHE_STAGE_MCPT, false, dedicatedServer, className
+            );
             try {
                 byte[] patched;
                 if (targeted) {
                     if (cache != null) {
-                        byte[] cached = cache.get(className, classfileBuffer);
+                        byte[] cached = cache.get(cacheKey, classfileBuffer);
                         if (cached != null) {
                             transformedCount.incrementAndGet();
                             return cached;
@@ -468,7 +473,7 @@ public final class HostCoreAgent {
                         return null;
                     }
                     if (cache != null) {
-                        byte[] cached = cache.get(className, classfileBuffer);
+                        byte[] cached = cache.get(cacheKey, classfileBuffer);
                         if (cached != null) {
                             transformedCount.incrementAndGet();
                             return cached;
@@ -481,7 +486,7 @@ public final class HostCoreAgent {
                     return null;
                 }
                 if (cache != null) {
-                    cache.put(className, classfileBuffer, patched);
+                    cache.put(cacheKey, classfileBuffer, patched);
                 }
                 transformedCount.incrementAndGet();
                 return patched;
@@ -554,9 +559,12 @@ public final class HostCoreAgent {
             if (!Mc26PatchPlan.isTargetClass(className, dedicatedServer)) {
                 return null;
             }
+            String cacheKey = HostCoreRuntime.cacheKey(
+                HostCoreRuntime.CACHE_STAGE_MC26, false, dedicatedServer, className
+            );
             try {
                 if (cache != null) {
-                    byte[] cached = cache.get(className, classfileBuffer);
+                    byte[] cached = cache.get(cacheKey, classfileBuffer);
                     if (cached != null) {
                         transformedCount.incrementAndGet();
                         return cached;
@@ -568,7 +576,7 @@ public final class HostCoreAgent {
                     return null;
                 }
                 if (cache != null) {
-                    cache.put(className, classfileBuffer, patched);
+                    cache.put(cacheKey, classfileBuffer, patched);
                 }
                 transformedCount.incrementAndGet();
                 return patched;
@@ -671,7 +679,7 @@ public final class HostCoreAgent {
                 runtime.loadMcptPatchesFromMountedClots();
             }
 
-            runtime.loadContentDefsFromMountedClots();
+            runtime.ensureContentLoaded();
 
             byte[] agentDigest = hashAgentJar(agentJar, runtime.diagnostics());
             String cacheDirProp = option("marrow.cache_dir", parsedArgs, "cache_dir");
@@ -683,11 +691,14 @@ public final class HostCoreAgent {
                     runtime.diagnostics().warn("CACHE_BAD_DIR", "Invalid marrow.cache_dir: " + e.getMessage());
                 }
             }
-            TransformCache cache = runtime.openTransformCache(cacheDir, agentDigest);
+            runtime.openTransformCache(cacheDir, agentDigest);
+            TransformCache mcptCache = runtime.openTransformCache(
+                cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MCPT
+            );
 
             final HostCoreRuntime rtRef = runtime;
             CoreClassTransformer transformer = new CoreClassTransformer(
-                mcVersion, server, runtime.symbolTable(), runtime.patchTable(), cache, runtime.diagnostics()
+                mcVersion, server, runtime.symbolTable(), runtime.patchTable(), mcptCache, runtime.diagnostics()
             );
 
             ClassFileTransformer adapterTransformer = null;
@@ -721,7 +732,10 @@ public final class HostCoreAgent {
                     );
                 }
                 if (plan21.targetClassCount() > 0) {
-                    adapterTransformer = plan21.toClassFileTransformer(cache, runtime.diagnostics());
+                    TransformCache mc21Cache = runtime.openTransformCache(
+                        cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC21
+                    );
+                    adapterTransformer = plan21.toClassFileTransformer(mc21Cache, runtime.diagnostics());
                     inst.addTransformer(adapterTransformer, false);
                 }
                 inst.addTransformer(transformer, false);
@@ -763,7 +777,19 @@ public final class HostCoreAgent {
                         return rtRef.encodeHostComponentPatch(dataComponentPatch);
                     }
                 });
-                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, cache, runtime.diagnostics());
+                adapter26.setContentRegistrationListener(new MinecraftAdapter26.ContentRegistrationListener() {
+                    @Override
+                    public void onRegisterContent(HostCoreRuntime rt, ClassLoader loader) {
+                        rt.ensureContentLoaded();
+                        if (rt.isDedicatedServer()) {
+                            rt.ensureServerInitialized();
+                        }
+                    }
+                });
+                TransformCache mc26Cache = runtime.openTransformCache(
+                    cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
+                );
+                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, mc26Cache, runtime.diagnostics());
                 adapterTransformer = planTx;
                 runtime.diagnostics().info(
                     "MC26_PLAN_READY",
@@ -829,7 +855,10 @@ public final class HostCoreAgent {
                     );
                 }
                 if (targetClasses > 0) {
-                    adapterTransformer = plan17.createTransformer(cache);
+                    TransformCache mc17Cache = runtime.openTransformCache(
+                        cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC17
+                    );
+                    adapterTransformer = plan17.createTransformer(mc17Cache);
                     inst.addTransformer(adapterTransformer, false);
                 }
                 inst.addTransformer(transformer, false);
@@ -847,6 +876,10 @@ public final class HostCoreAgent {
             } else {
                 inst.addTransformer(transformer, false);
                 runtime.installIntoBridge();
+            }
+
+            if (server) {
+                runtime.ensureServerInitialized();
             }
 
             final Runnable cleanupRef = adapterCleanup;

@@ -918,9 +918,15 @@ public final class Mc17PatchPlan {
             if (!plan.targetsClass(className)) {
                 return null;
             }
+            String cacheKey = HostCoreRuntime.cacheKey(
+                HostCoreRuntime.CACHE_STAGE_MC17,
+                plan.isHeadless(),
+                plan.isDedicatedServer(),
+                className
+            );
             try {
                 if (cache != null) {
-                    byte[] cached = cache.get(className, classfileBuffer);
+                    byte[] cached = cache.get(cacheKey, classfileBuffer);
                     if (cached != null) {
                         transformedCount.incrementAndGet();
                         return cached;
@@ -932,7 +938,7 @@ public final class Mc17PatchPlan {
                     return null;
                 }
                 if (cache != null) {
-                    cache.put(className, classfileBuffer, patched);
+                    cache.put(cacheKey, classfileBuffer, patched);
                 }
                 transformedCount.incrementAndGet();
                 return patched;

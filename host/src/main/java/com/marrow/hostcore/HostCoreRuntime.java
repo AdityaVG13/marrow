@@ -84,6 +84,25 @@ public final class HostCoreRuntime {
     /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
     public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
 
+    /** Elapsed HUD silence threshold (500 ms) before {@link #onClientTick} falls back to {@code pollControl}. */
+    public static final long HUD_POLL_FALLBACK_NANOS = 500_000_000L;
+
+    /** Default {@link TransformCache} stage tag when callers do not specify a transformer stage. */
+    public static final String CACHE_STAGE_DEFAULT = "default";
+
+    /** {@link TransformCache} stage tag for Minecraft 1.7.10 adapter patches. */
+    public static final String CACHE_STAGE_MC17 = "mc17";
+
+    /** {@link TransformCache} stage tag for Minecraft 1.21.1 adapter patches. */
+    public static final String CACHE_STAGE_MC21 = "mc21";
+
+    /** {@link TransformCache} stage tag for Minecraft 26.1.2 adapter patches. */
+    public static final String CACHE_STAGE_MC26 = "mc26";
+
+    /** {@link TransformCache} stage tag for declarative {@code MCPT1} mod patches. */
+    public static final String CACHE_STAGE_MCPT = "mcpt";
+
+    private static final byte[] CACHE_DIGEST_DOMAIN = { 'M', 'R', 'W', 'M', 'D', 0, 0, 2 };
     private static final long MAX_QUERY_BYTES = 64L * 1024L * 1024L;
     private static final int MAX_DRAIN_PER_CALL = 1024;
     private static final int SCRATCH_CMD_BYTES = 65536;
@@ -172,6 +191,17 @@ public final class HostCoreRuntime {
     private volatile WorldIdMap17 worldIdMap17;
     private volatile Path worldDir;
 
+    private final Object eventContextLock = new Object();
+    private volatile int clientDimensionId;
+    private volatile boolean clientDimensionSet;
+    private volatile int serverDimensionId;
+    private boolean serverDimensionDispatchActive;
+
+    private volatile long lastHudPollNanos;
+    private volatile boolean hudActive;
+    private volatile boolean contentLoaded;
+    private volatile boolean hasContentDefs;
+
     private volatile long activeHooksMask;
     private volatile boolean initialized;
     private volatile boolean shutdownDone;
@@ -232,14 +262,33 @@ public final class HostCoreRuntime {
                         + " dropped=" + rings.serverEvent.dropped()
                 );
             }
+            if (dedicatedServer && !initialized) {
+                ensureServerInitialized();
+            }
             if (hookBit != 0L) {
-                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
-                hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
-                hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, (sneaking ? 1 : 0) | ((handOrdinal & 1) << 1));
-                int out = dispatchIfActive(hookBit);
+                int out;
+                synchronized (eventContextLock) {
+                    serverDimensionId = dimId;
+                    boolean prevActive = serverDimensionDispatchActive;
+                    int prevDim = hostFrame.getInt(HostAbi.HF_DIMENSION_ID);
+                    serverDimensionDispatchActive = true;
+                    try {
+                        hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                        hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
+                        hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, (sneaking ? 1 : 0) | ((handOrdinal & 1) << 1));
+                        out = dispatchIfActive(hookBit);
+                    } finally {
+                        serverDimensionDispatchActive = prevActive;
+                        if (prevActive || !dedicatedServer) {
+                            int restoreDim = (!prevActive && clientDimensionSet) ? clientDimensionId : prevDim;
+                            hostFrame.putInt(HostAbi.HF_DIMENSION_ID, restoreDim);
+                        }
+                    }
+                }
                 drainServerCommands();
                 return out;
             }
+            setServerDimension(dimId);
             return 0;
         }
     };
@@ -327,12 +376,28 @@ public final class HostCoreRuntime {
         hostFrame.putInt(HostAbi.HF_MAGIC, HostAbi.FRAME_MAGIC);
         hostFrame.putInt(HostAbi.HF_ABI_VERSION, HostAbi.ABI_VERSION);
         hostFrame.putInt(HostAbi.HF_MC_VERSION_ID, mcVersion);
-        hostFrame.putInt(HostAbi.HF_HOST_FLAGS, computeHostFlags());
-        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        composeHostFlagsAndCaps();
         hostFrame.putFloat(HostAbi.HF_OUT_FOV_SCALE, 1.0f);
         hostFrame.putShort(HostAbi.HF_BAKE_ICON_CAP, (short) HostAbi.BAKE_ICON_CAP);
         rings.bindToHostFrame(hostFrame);
         hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
+    }
+
+    private void composeHostFlagsAndCaps() {
+        int existingFlags = hostFrame.getInt(HostAbi.HF_HOST_FLAGS);
+        long existingCaps = hostFrame.getLong(HostAbi.HF_HOST_CAPS_MASK);
+        hostFrame.putInt(HostAbi.HF_HOST_FLAGS, existingFlags | computeHostFlags());
+        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, existingCaps | computeHostCaps());
+    }
+
+    private void syncAotPatchesCap() {
+        McptPatchReader.PatchTable pt = this.patchTable;
+        long existingCaps = hostFrame.getLong(HostAbi.HF_HOST_CAPS_MASK);
+        long updated = (existingCaps & ~HostAbi.HCAP_AOT_PATCHES) | computeHostCaps();
+        if (pt == null || pt.isEmpty()) {
+            updated &= ~HostAbi.HCAP_AOT_PATCHES;
+        }
+        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, updated);
     }
 
     private int computeHostFlags() {
@@ -502,6 +567,33 @@ public final class HostCoreRuntime {
         return initInternal(glLoaderAddr, true, nativeSchemaHash);
     }
 
+    /**
+     * Ensures the native runtime is initialized before the first server lifecycle event
+     * (idempotent and thread-safe).
+     *
+     * <p>Dedicated servers skip client initialization hooks, leaving {@code activeHooksMask}
+     * at zero until {@link #init(long)} runs with {@code glLoaderAddr = 0L}. Returns
+     * {@code true} when initialized (or already initialized), and {@code false} if the
+     * runtime has already shut down or the native backend is unbound.
+     */
+    public boolean ensureServerInitialized() {
+        if (initialized) {
+            return true;
+        }
+        if (shutdownDone || !backend.isBound()) {
+            return false;
+        }
+        synchronized (this) {
+            if (initialized) {
+                return true;
+            }
+            if (shutdownDone || !backend.isBound()) {
+                return false;
+            }
+            return init(0L);
+        }
+    }
+
     private boolean initInternal(long glLoaderAddr, boolean hasExplicitHash, long explicitHash) {
         if (shutdownDone) {
             throw new IllegalStateException("HostCoreRuntime has already been shut down");
@@ -517,8 +609,7 @@ public final class HostCoreRuntime {
             return false;
         }
         verifyNativeAbi();
-        hostFrame.putInt(HostAbi.HF_HOST_FLAGS, computeHostFlags());
-        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        composeHostFlagsAndCaps();
         rings.bindToHostFrame(hostFrame);
         synchronized (chunkIngestLock) {
             hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
@@ -536,6 +627,9 @@ public final class HostCoreRuntime {
             hostFrame.putLong(HostAbi.HF_BOOT_US, bootUs);
         }
         initialized = true;
+        if (!hasContentDefs) {
+            contentLoaded = false;
+        }
         syncHooksMask();
         diagRing.info(
             "RUNTIME_INIT",
@@ -645,6 +739,8 @@ public final class HostCoreRuntime {
         Arrays.fill(discoveredClots, null);
         mountedClotCount = 0;
         discoveredClotCount = 0;
+        contentLoaded = false;
+        hasContentDefs = false;
         virtualPack.clear();
         if (paths == null || paths.isEmpty()) {
             return 0;
@@ -834,14 +930,14 @@ public final class HostCoreRuntime {
         if (mcptRaw == null || mcptRaw.length == 0) {
             this.patchTable = McptPatchReader.PatchTable.EMPTY;
             this.mcptDigest = null;
-            hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+            syncAotPatchesCap();
             return this.patchTable;
         }
         try {
             McptPatchReader.PatchTable parsed = McptPatchReader.read(mcptRaw);
             this.patchTable = parsed;
             this.mcptDigest = Blake3.hash(mcptRaw);
-            hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+            syncAotPatchesCap();
             return parsed;
         } catch (IllegalArgumentException e) {
             diagRing.error("MCPT_INVALID", "Failed to parse MCPT1 patch table: " + e.getMessage());
@@ -918,7 +1014,7 @@ public final class HostCoreRuntime {
         McptPatchReader.PatchTable table = new McptPatchReader.PatchTable(merged, totalPoolBytes);
         this.patchTable = table;
         this.mcptDigest = combined.digest();
-        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        syncAotPatchesCap();
         return table;
     }
 
@@ -948,6 +1044,33 @@ public final class HostCoreRuntime {
             this.blockStateProps = ProxyBlockFactory.registerStatePropsFromMcnt(mcntRaw);
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_STATE_PROP_PARSE_FAIL", "Failed parsing MCNT block state props: " + e.getMessage());
+        }
+        this.hasContentDefs = true;
+        this.contentLoaded = true;
+    }
+
+    /**
+     * Ensures mounted {@code .clot} {@code MCNT} content definitions are parsed and published
+     * to {@link ProxyBlockFactory} and {@link ProxyItemFactory}, even before client
+     * initialization populates {@code activeHooksMask} (for example, prior to
+     * {@code BuiltInRegistries.freeze()}).
+     *
+     * <p>Idempotent and thread-safe. Returns {@code true} when an {@code MCNT} section is loaded.
+     */
+    public boolean ensureContentLoaded() {
+        if (contentLoaded) {
+            return hasContentDefs;
+        }
+        synchronized (this) {
+            if (contentLoaded) {
+                return hasContentDefs;
+            }
+            loadContentDefsFromMountedClots();
+            contentLoaded = true;
+            if (hasContentDefs) {
+                syncProxyFactories();
+            }
+            return hasContentDefs;
         }
     }
 
@@ -1029,33 +1152,70 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Opens the persistent {@link TransformCache} keyed by
-     * {@code blake3(name || bytes || agentJar || mappings)} using the active
-     * {@link SymbolTable} and {@code MCPT1} digest.
+     * Opens the persistent {@link TransformCache} for the default stage using the active
+     * {@link SymbolTable}, {@code MCPT1} digest, {@code mcVersion}, {@code headless}, and
+     * {@code dedicatedServer} flags, and stores it on {@link #transformCache()}.
      */
     public TransformCache openTransformCache(Path cacheDir, byte[] agentJarBlake3) {
-        Path dir = cacheDir != null ? cacheDir : TransformCache.defaultCacheDir(gameDir);
-        TransformCache cache = new TransformCache(dir, agentJarBlake3, computeMappingsDigest(), diagRing);
+        TransformCache cache = openTransformCache(cacheDir, agentJarBlake3, CACHE_STAGE_DEFAULT);
         this.transformCache = cache;
         return cache;
     }
 
     /**
-     * Returns the 32-byte mappings digest used to key {@link TransformCache}.
-     * Equals {@code symbolTable.imageHash()} when no {@code MCPT1} patch table is loaded,
-     * and folds in the {@code MCPT1} digest when patches are active so patch changes invalidate cache entries.
+     * Opens a stage-scoped {@link TransformCache} (for example {@code "mc17"}, {@code "mc21"},
+     * {@code "mc26"}, or {@code "mcpt"}) whose key folds in {@code headless},
+     * {@code dedicatedServer}, {@code mcVersion}, {@link SymbolTable}, and {@code MCPT1}.
+     */
+    public TransformCache openTransformCache(Path cacheDir, byte[] agentJarBlake3, String stage) {
+        Path dir = cacheDir != null ? cacheDir : TransformCache.defaultCacheDir(gameDir);
+        return new TransformCache(dir, agentJarBlake3, computeMappingsDigest(stage), diagRing);
+    }
+
+    /**
+     * Returns the 32-byte digest used to key {@link TransformCache} for the default stage.
+     *
+     * @see #computeMappingsDigest(String)
      */
     public byte[] computeMappingsDigest() {
+        return computeMappingsDigest(CACHE_STAGE_DEFAULT);
+    }
+
+    /**
+     * Returns the 32-byte digest used to key {@link TransformCache} for {@code stage}.
+     * Always folds in {@code symbolTable.imageHash()}, the optional {@code MCPT1} digest,
+     * {@code mcVersion}, {@code headless}, {@code dedicatedServer}, and a length-prefixed
+     * transformer stage tag so reusing a game directory across modes or stages never returns
+     * wrong-side cached bytecode.
+     */
+    public byte[] computeMappingsDigest(String stage) {
+        String effectiveStage = stage != null ? stage : "";
+        byte[] stageBytes = effectiveStage.getBytes(StandardCharsets.UTF_8);
         byte[] symHash = symbolTable.imageHash();
         byte[] patchHash = this.mcptDigest;
-        if (patchHash == null) {
-            return symHash;
-        }
         Blake3.Hasher h = new Blake3.Hasher();
+        h.update(CACHE_DIGEST_DOMAIN);
         h.update(symHash);
-        h.update(patchHash);
+        h.updateIntLe(patchHash != null ? patchHash.length : 0);
+        if (patchHash != null) {
+            h.update(patchHash);
+        }
         h.updateIntLe(mcVersion);
+        h.updateIntLe((headless ? 1 : 0) | (dedicatedServer ? 2 : 0));
+        h.updateIntLe(stageBytes.length);
+        h.update(stageBytes);
         return h.digest();
+    }
+
+    /**
+     * Builds an unambiguous {@link TransformCache} lookup name scoped by transformer stage,
+     * {@code headless}, and {@code dedicatedServer} flags so even callers sharing a single
+     * {@link TransformCache} instance across modes or stages never collide.
+     */
+    public static String cacheKey(String stage, boolean headless, boolean dedicatedServer, String internalName) {
+        String s = stage != null ? stage : "";
+        String n = internalName != null ? internalName : "";
+        return s.length() + ":" + s + "|h=" + (headless ? '1' : '0') + "|s=" + (dedicatedServer ? '1' : '0') + "|" + n;
     }
 
     /** Runs one fixed-rate client game tick on the client thread. */
@@ -1063,13 +1223,65 @@ public final class HostCoreRuntime {
         return onClientTick(null, mcVersion);
     }
 
+    /**
+     * Records the client's active dimension ID and publishes it to {@code HF_DIMENSION_ID}
+     * under {@code eventContextLock} so a concurrent server block event dispatch cannot
+     * observe a clobbered dimension.
+     */
+    public void setClientDimension(int dimId) {
+        synchronized (eventContextLock) {
+            this.clientDimensionId = dimId;
+            this.clientDimensionSet = true;
+            if (!serverDimensionDispatchActive) {
+                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+            }
+        }
+    }
+
+    /**
+     * Records the server's active dimension ID without overwriting the client dimension
+     * tracked for client ticks and render passes. On a dedicated server, publishes the
+     * dimension to {@code HF_DIMENSION_ID} when no server event dispatch is active.
+     */
+    public void setServerDimension(int dimId) {
+        synchronized (eventContextLock) {
+            this.serverDimensionId = dimId;
+            if (dedicatedServer && !serverDimensionDispatchActive) {
+                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+            }
+        }
+    }
+
+    /** Returns {@code true} when {@link #onClientTick} may invoke {@code backend.pollControl}. */
+    private boolean shouldPollControlOnClientTick() {
+        if (dedicatedServer) {
+            return true;
+        }
+        if (!hudActive) {
+            return true;
+        }
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            return false;
+        }
+        return (System.nanoTime() - lastHudPollNanos) > HUD_POLL_FALLBACK_NANOS;
+    }
+
+    private int dispatchClientHookWithDimension(long hookBit) {
+        synchronized (eventContextLock) {
+            if (clientDimensionSet) {
+                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+            }
+            return dispatchIfActive(hookBit);
+        }
+    }
+
     /** Runs one fixed-rate client game tick on the client thread. */
     public int onClientTick(Object mc, int versionTag) {
         clientTickCount++;
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
-        int out = dispatchIfActive(HostAbi.HOOK_CLIENT_TICK);
+        int out = dispatchClientHookWithDimension(HostAbi.HOOK_CLIENT_TICK);
         syncClientOutputs(out);
-        if (initialized && agentEnabled) {
+        if (initialized && agentEnabled && shouldPollControlOnClientTick()) {
             int rc = backend.pollControl(hostFrame.address());
             if (rc < 0) {
                 diagRing.warn("POLL_CONTROL_FAIL", "pollControl returned " + rc);
@@ -1089,6 +1301,9 @@ public final class HostCoreRuntime {
 
     /** Runs one fixed-rate server tick on the server thread. */
     public int onServerTick(Object server) {
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
@@ -1114,7 +1329,7 @@ public final class HostCoreRuntime {
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         flushInputToHostFrame();
         flushRenderToHostFrame();
-        int out = dispatchIfActive(HostAbi.HOOK_FRAME_BEGIN);
+        int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
         syncClientOutputs(out);
         drainClientCommands();
         drainSoundQueueIfPlayerAttached();
@@ -1129,7 +1344,7 @@ public final class HostCoreRuntime {
     /** Runs the post-world 3D render hook on the client/render thread. */
     public int onWorldPost(Object target, Object mv, Object proj, int versionTag) {
         flushRenderToHostFrame();
-        int out = dispatchIfActive(HostAbi.HOOK_WORLD_POST);
+        int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
         syncClientOutputs(out);
         return out;
     }
@@ -1143,7 +1358,19 @@ public final class HostCoreRuntime {
     public int onHud2d(Object target, float partialTick, int versionTag) {
         renderFrameSync.setPartialTick(partialTick);
         hostFrame.putFloat(HostAbi.HF_PARTIAL_TICK, partialTick);
-        int out = dispatchIfActive(HostAbi.HOOK_HUD_2D);
+        boolean hudDispatched;
+        int out;
+        synchronized (eventContextLock) {
+            if (clientDimensionSet) {
+                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, clientDimensionId);
+            }
+            hudDispatched = initialized && (activeHooksMask & HostAbi.HOOK_HUD_2D) != 0L;
+            out = dispatchIfActive(HostAbi.HOOK_HUD_2D);
+        }
+        if (hudDispatched) {
+            lastHudPollNanos = System.nanoTime();
+            hudActive = true;
+        }
         syncClientOutputs(out);
         return out;
     }
@@ -1242,6 +1469,9 @@ public final class HostCoreRuntime {
 
     /** Handles world load: loads {@link WorldIdMap17} remap state if present and dispatches {@code HOOK_WORLD_LOAD}. */
     public int onWorldLoad(Path newWorldDir) {
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
         if (newWorldDir != null) {
             Path abs = newWorldDir.toAbsolutePath();
             this.worldDir = abs;
@@ -1273,6 +1503,9 @@ public final class HostCoreRuntime {
 
     /** Handles world save: persists {@link WorldIdMap17} remap state when applicable and dispatches {@code HOOK_WORLD_SAVE}. */
     public int onWorldSave(Path targetWorldDir) {
+        if (dedicatedServer && !initialized) {
+            ensureServerInitialized();
+        }
         Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
         if (dir != null) {
             this.worldDir = dir;
@@ -1353,6 +1586,8 @@ public final class HostCoreRuntime {
             initialized = false;
         }
         activeHooksMask = 0L;
+        hudActive = false;
+        lastHudPollNanos = 0L;
         drainNativeDiag();
         if (bridgeInstalled) {
             uninstallFromBridge();
@@ -1386,6 +1621,12 @@ public final class HostCoreRuntime {
 
     /** Dispatches {@code hookBit} only when set in {@code activeHooksMask}. */
     public int dispatchIfActive(long hookBit) {
+        if (hookBit == HostAbi.HOOK_REGISTER_CONTENT) {
+            ensureContentLoaded();
+            if (dedicatedServer && !initialized) {
+                ensureServerInitialized();
+            }
+        }
         return (activeHooksMask & hookBit) == 0L ? 0 : dispatch(hookBit);
     }
 
@@ -1993,6 +2234,12 @@ public final class HostCoreRuntime {
     public boolean isDedicatedServer() { return dedicatedServer; }
     public boolean isInitialized() { return initialized; }
     public boolean isShutdown() { return shutdownDone; }
+    public boolean isHudActive() { return hudActive; }
+    public long lastHudPollNanos() { return lastHudPollNanos; }
+    public boolean isContentLoaded() { return contentLoaded; }
+    public boolean hasContentDefs() { return hasContentDefs; }
+    public int clientDimension() { return clientDimensionId; }
+    public int serverDimension() { return serverDimensionId; }
     public boolean isBridgeInstalled() { return bridgeInstalled; }
     public long activeHooksMask() { return activeHooksMask; }
     public int lastOutFlags() { return lastOutFlags; }
@@ -2276,23 +2523,34 @@ public final class HostCoreRuntime {
             rt.onServerTick(server);
         }
 
+        private void ensureServerReady() {
+            if (rt.dedicatedServer && !rt.initialized) {
+                rt.ensureServerInitialized();
+            }
+        }
+
         @Override
         public void onPlayerJoin(Object player) {
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
         }
 
         @Override
         public void onPlayerLeave(Object player) {
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
         }
 
         @Override
         public void onNetC2S(Object packet) {
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_NET_C2S);
         }
 
         @Override
         public void onRegisterContent(int tag) {
+            rt.ensureContentLoaded();
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
         }
 
@@ -2303,6 +2561,7 @@ public final class HostCoreRuntime {
             } else if (hookBitIdx == 26) {
                 rt.onWorldSave();
             } else {
+                ensureServerReady();
                 rt.dispatchIfActive(1L << (hookBitIdx & 63));
             }
         }
@@ -2337,11 +2596,15 @@ public final class HostCoreRuntime {
 
         @Override
         public void onRegisterBlocks(ClassLoader loader) {
+            rt.ensureContentLoaded();
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
         }
 
         @Override
         public void onRegisterItems(ClassLoader loader) {
+            rt.ensureContentLoaded();
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
         }
 
@@ -2362,11 +2625,13 @@ public final class HostCoreRuntime {
 
         @Override
         public void onChunkLoad(Object chunk) {
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_CHUNK_LOAD);
         }
 
         @Override
         public void onChunkUnload(Object chunk) {
+            ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_CHUNK_UNLOAD);
         }
 
