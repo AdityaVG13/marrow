@@ -979,6 +979,16 @@ priv struct JhkLiveBox {
     pub last_hist_rect: marrow.Rect
     /// Cached edit-mode banner rectangle (empty when hidden).
     pub last_edit_rect: marrow.Rect
+    /// Cached JEI recipe or DAG modal exclusion rectangle (empty when closed).
+    pub last_modal_rect: marrow.Rect
+    /// Previous `host_screen_open` observed for auto-closing modals on screen exit.
+    pub prev_host_screen_open: bool
+    /// Previous `marrow.Core.gui_screen_id()` observed while `prev_host_screen_open` was `true`.
+    pub prev_host_screen_id: u32
+    /// Previous vanilla container kind observed while `prev_host_screen_open` was `true`.
+    pub prev_host_vanilla_kind: u8
+    /// Previous external center exclusion rectangle observed while `prev_host_screen_open` was `true`.
+    pub prev_center_excl: marrow.Rect
     /// Mouse button bitmask observed on the most recent `on_input()` invocation.
     pub prev_input_mouse_buttons: u32
     /// Mouse button bitmask whose initial press landed inside a JEI overlay or modal rectangle.
@@ -1177,6 +1187,11 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         last_bm_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_hist_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         last_edit_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        last_modal_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        prev_host_screen_open: false
+        prev_host_screen_id: 0u32
+        prev_host_vanilla_kind: JHK_VANILLA_KIND_NONE
+        prev_center_excl: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         prev_input_mouse_buttons: 0u32
         input_mouse_captured_mask: 0u32
         prev_input_scroll_y: 0.0f32
@@ -1452,13 +1467,69 @@ priv fn jhk_cfg_is_falsy(raw: str) -> bool {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn jhk_is_marrow_screen_open() -> bool needs { marrow.Core } {
-    marrow.Core.gui_screen_id() != 0u32
-        || jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_MARROW_SCREEN_OPEN_CFG_KEY, ""))
+priv fn jhk_rect_eq_nonempty(a: marrow.Rect, b: marrow.Rect) -> bool {
+    a.w > 0.0f32 && a.h > 0.0f32
+        && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
 }
 
 @budget(max_heap_allocs: 0)
-priv fn jhk_is_hud_suppressed() -> bool needs { marrow.Core } {
+priv fn jhk_find_external_center_exclusion(
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+) -> marrow.Rect needs { marrow.UiV2 } {
+    let zero: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || !(vw > 0.0f32) || !(vh > 0.0f32) {
+        return zero
+    }
+    let ex_raw: [marrow.Rect; 16] = [zero; 16]
+    let ex_n: u32 = marrow.UiV2.exclusions(mut ex_raw)
+    if ex_n == 0u32 {
+        return zero
+    }
+    let cx: f32 = vw * 0.5f32
+    let cy: f32 = vh * 0.5f32
+    let i: u64 = 0u64
+    while i < ex_n.to_u64() && i < 16u64 {
+        let ex: marrow.Rect = ex_raw[i]
+        if !jhk_rect_eq_nonempty(ex, self_ov)
+            && !jhk_rect_eq_nonempty(ex, self_bm)
+            && !jhk_rect_eq_nonempty(ex, self_modal)
+            && ex.w >= 48.0f32 && ex.h >= 48.0f32
+            && ex.x <= cx && (ex.x + ex.w) >= cx
+            && ex.y <= cy && (ex.y + ex.h) >= cy
+        {
+            return ex
+        }
+        i += 1u64
+    }
+    zero
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_is_marrow_screen_open_with(
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+) -> bool needs { marrow.Core, marrow.UiV2 } {
+    if marrow.Core.gui_screen_id() != 0u32
+        || jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_MARROW_SCREEN_OPEN_CFG_KEY, ""))
+    {
+        return true
+    }
+    // Some Marrow screens (such as Ender IO Alloy Smelter, screen ID 0) report gui_screen_id == 0
+    // while registering a centered HUD exclusion panel.
+    let ext_c: marrow.Rect = jhk_find_external_center_exclusion(self_ov, self_bm, self_modal)
+    ext_c.w > 0.0f32 && ext_c.h > 0.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_is_hud_suppressed_with(
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+) -> bool needs { marrow.Core, marrow.UiV2 } {
     if jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_HUD_HIDDEN_CFG_KEY, ""))
         || jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_MC_PAUSE_SCREEN_CFG_KEY, ""))
     {
@@ -1466,12 +1537,23 @@ priv fn jhk_is_hud_suppressed() -> bool needs { marrow.Core } {
     }
     jhk_cfg_is_falsy(marrow.Core.cfg_get_str(JHK_MC_CONTAINER_SCREEN_CFG_KEY, ""))
         && marrow.Core.gui_screen_open()
-        && !jhk_is_marrow_screen_open()
+        && !jhk_is_marrow_screen_open_with(self_ov, self_bm, self_modal)
 }
 
 @budget(max_heap_allocs: 0)
-priv fn jhk_vanilla_container_kind(host_screen_open: bool) -> u8 needs { marrow.Core } {
-    if !host_screen_open || jhk_is_marrow_screen_open() {
+priv fn jhk_is_hud_suppressed() -> bool needs { marrow.Core, marrow.UiV2 } {
+    let zero: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    jhk_is_hud_suppressed_with(zero, zero, zero)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jhk_vanilla_container_kind_with(
+    host_screen_open: bool,
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+) -> u8 needs { marrow.Core, marrow.UiV2 } {
+    if !host_screen_open || jhk_is_marrow_screen_open_with(self_ov, self_bm, self_modal) {
         return JHK_VANILLA_KIND_NONE
     }
     if jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_MC_CREATIVE_SCREEN_CFG_KEY, "")) {
@@ -1484,9 +1566,14 @@ priv fn jhk_vanilla_container_kind(host_screen_open: bool) -> u8 needs { marrow.
 }
 
 @budget(max_heap_allocs: 0)
-priv fn jhk_is_mc_creative_search(host_screen_open: bool) -> bool needs { marrow.Core } {
+priv fn jhk_is_mc_creative_search_with(
+    host_screen_open: bool,
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+) -> bool needs { marrow.Core, marrow.UiV2 } {
     host_screen_open
-        && !jhk_is_marrow_screen_open()
+        && !jhk_is_marrow_screen_open_with(self_ov, self_bm, self_modal)
         && jhk_cfg_is_truthy(marrow.Core.cfg_get_str(JHK_MC_CREATIVE_SEARCH_CFG_KEY, ""))
 }
 
@@ -4508,6 +4595,68 @@ priv fn jhk_sync_active_screen_id(mut box_val: JhkLiveBox) -> bool needs { marro
     live_open || box_val.snap.screen_open
 }
 
+priv fn jhk_close_modals_on_screen_change(
+    mut box_val: JhkLiveBox,
+    host_screen_open: bool,
+    live_sid: u32,
+    vanilla_kind: u8,
+) -> bool needs { marrow.UiV2 } {
+    let cur_excl: marrow.Rect = if host_screen_open && live_sid == 0u32 {
+        jhk_find_external_center_exclusion(
+            box_val.last_ov_rect,
+            box_val.last_bm_rect,
+            box_val.last_modal_rect,
+        )
+    } else {
+        jhk_empty_rect()
+    }
+    let changed: bool = false
+    if box_val.prev_host_screen_open {
+        let closed: bool = !host_screen_open
+        let switched_id: bool = host_screen_open && live_sid != box_val.prev_host_screen_id
+        let switched_vkind: bool = host_screen_open
+            && live_sid == 0u32
+            && box_val.prev_host_screen_id == 0u32
+            && vanilla_kind != box_val.prev_host_vanilla_kind
+        let switched_excl: bool = host_screen_open
+            && live_sid == 0u32
+            && box_val.prev_host_screen_id == 0u32
+            && box_val.prev_center_excl.w > 0.0f32
+            && cur_excl.w > 0.0f32
+            && (cur_excl.w != box_val.prev_center_excl.w || cur_excl.h != box_val.prev_center_excl.h)
+        if closed || switched_id || switched_vkind || switched_excl {
+            if box_val.state.recipe_modal.visible
+                || box_val.state.dag_modal.visible
+                || box_val.state.active_category_hash != 0u64
+            {
+                close_active_modal(mut box_val.state)
+                box_val.state.active_category_hash = 0u64
+                box_val.recipe_modal_page = 0u32
+                box_val.last_recipe_total_pages = 0u32
+                box_val.last_transfer_missing_mask = 0u64
+                box_val.last_transfer_missing_count = 0u8
+                box_val.last_transfer_recipe_id = 0u32
+                box_val.last_modal_rect = jhk_empty_rect()
+                changed = true
+            }
+            if jhk_dismiss_search_focus(mut box_val) {
+                changed = true
+            }
+        }
+        if !host_screen_open || switched_id || switched_vkind {
+            box_val.prev_center_excl = if host_screen_open { cur_excl } else { jhk_empty_rect() }
+        } else if cur_excl.w > 0.0f32 {
+            box_val.prev_center_excl = cur_excl
+        }
+    } else if host_screen_open {
+        box_val.prev_center_excl = cur_excl
+    }
+    box_val.prev_host_screen_open = host_screen_open
+    box_val.prev_host_screen_id = if host_screen_open { live_sid } else { 0u32 }
+    box_val.prev_host_vanilla_kind = if host_screen_open { vanilla_kind } else { JHK_VANILLA_KIND_NONE }
+    changed
+}
+
 priv fn jhk_close_host_if_no_vanilla_screen(
     host_screen_open: bool,
     other_modal_open: bool,
@@ -4940,6 +5089,10 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.cheat_cfg_key_consumed = false
             box_val.cheat_cfg_key_code = 0u32
             jhk_clear_hud_rects(mut box_val)
+            box_val.prev_host_screen_open = false
+            box_val.prev_host_screen_id = 0u32
+            box_val.prev_host_vanilla_kind = JHK_VANILLA_KIND_NONE
+            box_val.prev_center_excl = jhk_empty_rect()
             jhk_reset_input_trackers(mut box_val)
             jhk_load_config_cfg(mut box_val)
             if box_val.rows_dirty {
@@ -5117,6 +5270,7 @@ priv fn jhk_clear_hud_rects(mut box_val: JhkLiveBox) {
     box_val.last_bm_rect = jhk_empty_rect()
     box_val.last_hist_rect = jhk_empty_rect()
     box_val.last_edit_rect = jhk_empty_rect()
+    box_val.last_modal_rect = jhk_empty_rect()
 }
 
 @budget(max_heap_allocs: 0)
@@ -5352,7 +5506,11 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
             let cn: u32 = marrow.Input.typed_chars(mut cbuf)
             let prev_cn: u32 = box_val.prev_input_typed_len
             let mods: u8 = marrow.Input.mods_mask()
-            let hud_hidden: bool = jhk_is_hud_suppressed()
+            let hud_hidden: bool = jhk_is_hud_suppressed_with(
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
             let in_world: bool = if esc_pressed || esc_falling || !hud_hidden {
                 jhk_is_world_active(box_val)
             } else {
@@ -5364,6 +5522,26 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                 false
             }
             let host_screen_open: bool = in_world && raw_screen_open
+            if !hud_hidden {
+                let in_vkind: u8 = jhk_vanilla_container_kind_with(
+                    host_screen_open,
+                    box_val.last_ov_rect,
+                    box_val.last_bm_rect,
+                    box_val.last_modal_rect,
+                )
+                if jhk_close_modals_on_screen_change(
+                    mut box_val,
+                    host_screen_open,
+                    marrow.Core.gui_screen_id(),
+                    in_vkind,
+                ) {
+                    jhk_capture_snapshot(box_val.state, mut box_val.snap)
+                    box_val.snap_dirty = true
+                    if !persisted {
+                        let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                    }
+                }
+            }
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
 
             if esc_pressed || esc_falling {
@@ -5489,7 +5667,12 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
             )
             if idle_hidden {
                 box_val.input_mouse_captured_mask = 0u32
-                let creative_search_idle: bool = jhk_is_mc_creative_search(host_screen_open)
+                let creative_search_idle: bool = jhk_is_mc_creative_search_with(
+                    host_screen_open,
+                    box_val.last_ov_rect,
+                    box_val.last_bm_rect,
+                    box_val.last_modal_rect,
+                )
                 if host_screen_open
                     && (!creative_search_idle || (mods & JHK_CMD_MOD_MASK) != 0u8)
                     && jhk_input_cfg_key_active(box_val.config, JHK_KB_TOGGLE_OVERLAY, mods, mut box_val.input_tap_seen)
@@ -5516,11 +5699,21 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
             let capturing: bool = box_val.config_screen.open && box_val.config_screen.listening_keybind >= 0i32
             let text_focused: bool = search_visible
                 && (box_val.state.key_focus == KeyFocus.TextInput || box_val.sdk_search_owned)
-            let creative_search_active: bool = jhk_is_mc_creative_search(host_screen_open)
+            let creative_search_active: bool = jhk_is_mc_creative_search_with(
+                host_screen_open,
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
                 && !any_modal
                 && !box_val.config_screen.open
                 && !text_focused
-            let vanilla_kind: u8 = jhk_vanilla_container_kind(host_screen_open)
+            let vanilla_kind: u8 = jhk_vanilla_container_kind_with(
+                host_screen_open,
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
             let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
             let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
             let pointer_in_jei: bool = jhk_point_in_jei_surface(
@@ -5618,6 +5811,32 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
             jhk_sync_local_player_id(mut box_val, in_world)
             let raw_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
             let host_screen_open: bool = in_world && raw_screen_open
+            let hud_hidden: bool = jhk_is_hud_suppressed_with(
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
+            let scr_changed: bool = if !hud_hidden {
+                let tick_vkind: u8 = jhk_vanilla_container_kind_with(
+                    host_screen_open,
+                    box_val.last_ov_rect,
+                    box_val.last_bm_rect,
+                    box_val.last_modal_rect,
+                )
+                jhk_close_modals_on_screen_change(
+                    mut box_val,
+                    host_screen_open,
+                    marrow.Core.gui_screen_id(),
+                    tick_vkind,
+                )
+            } else {
+                false
+            }
+            if scr_changed {
+                box_val.state.last_now_ms = now_ms
+                jhk_capture_snapshot(box_val.state, mut box_val.snap)
+                box_val.snap_dirty = true
+            }
             let check_vcat: bool = box_val.state.state.visible || !box_val.vcat_loaded
             let src_changed: bool = jhk_check_live_sources_dirty(box_val, check_vcat)
             if src_changed {
@@ -5639,7 +5858,6 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
-            let hud_hidden: bool = jhk_is_hud_suppressed()
             let interactive_surface: bool = jhk_is_surface_interactive(
                 box_val.state.state.visible,
                 any_modal,
@@ -5681,7 +5899,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
             let falling: u16 = prev_tick_mask & (cur_mask ^ 0xFFFFu16)
             let cur_cfg_mask: u64 = jhk_read_cfg_keys_mask(box_val.config)
             let cfg_rising: u64 = cur_cfg_mask & (box_val.prev_cfg_keys_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-            let creative_search_active: bool = jhk_is_mc_creative_search(host_screen_open)
+            let creative_search_active: bool = jhk_is_mc_creative_search_with(
+                host_screen_open,
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
                 && !any_modal
                 && !box_val.config_screen.open
                 && box_val.state.key_focus != KeyFocus.TextInput
@@ -5765,7 +5988,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
                 box_val.prev_cfg_keys_mask = cur_cfg_mask
                 box_val.prev_hotbar_keys_mask = cur_hb_mask
                 box_val.prev_edit_keys_mask = cur_edit_mask
-                if !persisted && (mask_changed || hover_cleared || focus_cleared || ipc_changed || src_changed) {
+                if !persisted && (mask_changed || hover_cleared || focus_cleared || ipc_changed || src_changed || scr_changed) {
                     if ipc_profile_changed {
                         let _: bool = jhk_save_profile_blob(box_val.state)
                     }
@@ -7402,6 +7625,63 @@ priv fn jhk_render_hud_frame(
     let hl_slots: Vec<JeiSdkHighlightSlot> = jhk_build_sdk_highlight_slots(box_val.state)
     let out_query: str = box_val.state.state.query.clone()
 
+    let has_hist_act: bool = false
+    let hist_act: LookupHistoryAction = LookupHistoryAction.none()
+    if show_history_strip {
+        box_val.lookup_history.bookmarks_visible = box_val.state.bookmarks_visible
+        let hw: f32 = JHK_PANEL_W
+        let hh: f32 = 96.0f32
+        let hx: f32 = match box_val.lookup_history.side {
+            .Left => JHK_PANEL_MARGIN
+            .Right => jsdk_max_f32(JHK_PANEL_MARGIN, vw - JHK_PANEL_MARGIN - hw)
+        }
+        if has_vanilla_excl {
+            match box_val.lookup_history.side {
+                .Left => {
+                    let max_hw: f32 = vanilla_r.x - JHK_PANEL_MARGIN - JHK_PANEL_MARGIN
+                    hw = jsdk_min_f32(hw, jsdk_max_f32(0.0f32, max_hw))
+                }
+                .Right => {
+                    let min_x: f32 = vanilla_r.x + vanilla_r.w + JHK_PANEL_MARGIN
+                    let max_hw: f32 = (vw - JHK_PANEL_MARGIN) - min_x
+                    hw = jsdk_min_f32(hw, jsdk_max_f32(0.0f32, max_hw))
+                    hx = jsdk_max_f32(min_x, vw - JHK_PANEL_MARGIN - hw)
+                }
+            }
+        }
+        if hw >= 50.0f32 {
+            let hist_bot: f32 = if has_hotbar_excl && hx < hotbar_r.x + hotbar_r.w + JHK_PANEL_MARGIN && hx + hw + JHK_PANEL_MARGIN > hotbar_r.x {
+                jsdk_max_f32(JHK_PANEL_MARGIN, hotbar_r.y - JHK_PANEL_MARGIN)
+            } else {
+                vh - JHK_PANEL_MARGIN
+            }
+            let hy: f32 = jsdk_max_f32(JHK_PANEL_MARGIN, hist_bot - hh - (if bm_visible { 24.0f32 } else { 0.0f32 }))
+            box_val.last_hist_rect = marrow.rect(hx, hy, hw, hh)
+            marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+            hist_act = render_lookup_history_sdk(
+                th,
+                mut box_val.lookup_history,
+                marrow.rect(hx, hy, hw, hh),
+                box_val.config.bg_style == .Background,
+            )
+            marrow.UiV2.pop_layer()
+            has_hist_act = true
+        }
+    }
+
+    if box_val.state.edit_mode {
+        let bw: f32 = 96.0f32
+        let bh: f32 = 16.0f32
+        let bx: f32 = std.f32.floor(jsdk_max_f32(0.0f32, (vw - bw) * 0.5f32))
+        box_val.last_edit_rect = marrow.rect(bx, 4.0f32, bw, bh)
+        marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+        render_edit_mode_banner_sdk(box_val.last_edit_rect)
+        marrow.UiV2.pop_layer()
+    }
+
+    let ex_zero: marrow.Rect = jhk_empty_rect()
+    let ex_before: [marrow.Rect; 16] = [ex_zero; 16]
+    let ex_before_n: u32 = marrow.UiV2.exclusions(mut ex_before)
     let drag_before: bool = !marrow.drag_payload_is_empty(marrow.UiV2.drag_payload())
     let pending_blur: bool = box_val.state.pending_blur_search
     let search_disabled: bool = box_val.config_screen.open
@@ -7570,77 +7850,54 @@ priv fn jhk_render_hud_frame(
         }
     }
 
-    if show_history_strip {
-        box_val.lookup_history.bookmarks_visible = box_val.state.bookmarks_visible
-        let hw: f32 = JHK_PANEL_W
-        let hh: f32 = 96.0f32
-        let hx: f32 = match box_val.lookup_history.side {
-            .Left => JHK_PANEL_MARGIN
-            .Right => jsdk_max_f32(JHK_PANEL_MARGIN, vw - JHK_PANEL_MARGIN - hw)
-        }
-        if has_vanilla_excl {
-            match box_val.lookup_history.side {
-                .Left => {
-                    let max_hw: f32 = vanilla_r.x - JHK_PANEL_MARGIN - JHK_PANEL_MARGIN
-                    hw = jsdk_min_f32(hw, jsdk_max_f32(0.0f32, max_hw))
-                }
-                .Right => {
-                    let min_x: f32 = vanilla_r.x + vanilla_r.w + JHK_PANEL_MARGIN
-                    let max_hw: f32 = (vw - JHK_PANEL_MARGIN) - min_x
-                    hw = jsdk_min_f32(hw, jsdk_max_f32(0.0f32, max_hw))
-                    hx = jsdk_max_f32(min_x, vw - JHK_PANEL_MARGIN - hw)
-                }
+    let rec_modal_rect: marrow.Rect = jhk_empty_rect()
+    if md_view.visible || box_val.state.dag_modal.visible {
+        let ex_after: [marrow.Rect; 16] = [ex_zero; 16]
+        let ex_after_n: u32 = marrow.UiV2.exclusions(mut ex_after)
+        let cx_m: f32 = vw * 0.5f32
+        let cy_m: f32 = vh * 0.5f32
+        let ai: u64 = ex_before_n.to_u64()
+        while ai < ex_after_n.to_u64() && ai < 16u64 {
+            let er: marrow.Rect = ex_after[ai]
+            if !jhk_rect_eq_nonempty(er, rec_ov_rect)
+                && !jhk_rect_eq_nonempty(er, rec_bm_rect)
+                && er.w >= 48.0f32 && er.h >= 48.0f32
+                && er.x <= cx_m && (er.x + er.w) >= cx_m
+                && er.y <= cy_m && (er.y + er.h) >= cy_m
+            {
+                rec_modal_rect = er
+                break
             }
+            ai += 1u64
         }
-        if hw >= 50.0f32 {
-            let hist_bot: f32 = if has_hotbar_excl && hx < hotbar_r.x + hotbar_r.w + JHK_PANEL_MARGIN && hx + hw + JHK_PANEL_MARGIN > hotbar_r.x {
-                jsdk_max_f32(JHK_PANEL_MARGIN, hotbar_r.y - JHK_PANEL_MARGIN)
+    }
+    box_val.last_modal_rect = rec_modal_rect
+
+    if has_hist_act {
+        if hist_act.toggle_bookmarks_clicked {
+            box_val.state.bookmarks_visible = box_val.lookup_history.bookmarks_visible
+            changed = true
+            profile_changed = true
+        }
+        if hist_act.toggle_history_clicked {
+            box_val.config.lookup_history_enabled = box_val.lookup_history.enabled
+            changed = true
+        }
+        if hist_act.clicked_key != 0u64 {
+            let opened: bool = if hist_act.clicked_right {
+                jei_open_uses_for(mut box_val.state, hist_act.clicked_key)
             } else {
-                vh - JHK_PANEL_MARGIN
+                jei_open_recipes_for(mut box_val.state, hist_act.clicked_key)
             }
-            let hy: f32 = jsdk_max_f32(JHK_PANEL_MARGIN, hist_bot - hh - (if bm_visible { 24.0f32 } else { 0.0f32 }))
-            box_val.last_hist_rect = marrow.rect(hx, hy, hw, hh)
-            marrow.UiV2.push_layer(marrow.UiLayer.Bg)
-            let hact: LookupHistoryAction = render_lookup_history_sdk(
-                th,
-                mut box_val.lookup_history,
-                marrow.rect(hx, hy, hw, hh),
-                box_val.config.bg_style == .Background,
-            )
-            marrow.UiV2.pop_layer()
-            if hact.toggle_bookmarks_clicked {
-                box_val.state.bookmarks_visible = box_val.lookup_history.bookmarks_visible
+            if opened {
+                box_val.recipe_modal_page = 0u32
                 changed = true
                 profile_changed = true
             }
-            if hact.toggle_history_clicked {
-                box_val.config.lookup_history_enabled = box_val.lookup_history.enabled
-                changed = true
-            }
-            if hact.clicked_key != 0u64 {
-                let opened: bool = if hact.clicked_right {
-                    jei_open_uses_for(mut box_val.state, hact.clicked_key)
-                } else {
-                    jei_open_recipes_for(mut box_val.state, hact.clicked_key)
-                }
-                if opened {
-                    box_val.recipe_modal_page = 0u32
-                    changed = true
-                    profile_changed = true
-                }
-            }
-            if hact.hovered_key != 0u64 {
-                frame_hovered = hact.hovered_key
-            }
         }
-    }
-
-    if box_val.state.edit_mode {
-        let bw: f32 = 96.0f32
-        let bh: f32 = 16.0f32
-        let bx: f32 = std.f32.floor(jsdk_max_f32(0.0f32, (vw - bw) * 0.5f32))
-        box_val.last_edit_rect = marrow.rect(bx, 4.0f32, bw, bh)
-        render_edit_mode_banner_sdk(box_val.last_edit_rect)
+        if hist_act.hovered_key != 0u64 {
+            frame_hovered = hist_act.hovered_key
+        }
     }
 
     if box_val.config_screen.open {
@@ -7766,6 +8023,23 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
         .Ready { handle, persisted, slot } => {
             let box_val: JhkLiveBox = move slot
             defer jhk_release_live_box(handle, persisted, move box_val)
+            if jhk_is_hud_suppressed_with(
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            ) {
+                let keep_modal: marrow.Rect = box_val.last_modal_rect
+                jhk_clear_hud_rects(mut box_val)
+                box_val.last_modal_rect = keep_modal
+                let cleared_hov: bool = jhk_clear_hover_on_box(mut box_val)
+                if cleared_hov {
+                    box_val.snap_dirty = true
+                    if !persisted {
+                        let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                    }
+                }
+                return
+            }
             jhk_ensure_hydrated(mut box_val)
             let (_, _, _): (u32, u8, bool) = jhk_sync_cheat_cfg_key_consumed(mut box_val)
             box_val.hud_frames += 1u64
@@ -7795,7 +8069,27 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 box_val.in_world = false
             }
             jhk_sync_local_player_id(mut box_val, in_world)
-            let host_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let raw_screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let host_screen_open: bool = in_world && raw_screen_open
+            let vanilla_kind: u8 = jhk_vanilla_container_kind_with(
+                host_screen_open,
+                box_val.last_ov_rect,
+                box_val.last_bm_rect,
+                box_val.last_modal_rect,
+            )
+            if jhk_close_modals_on_screen_change(
+                mut box_val,
+                host_screen_open,
+                marrow.Core.gui_screen_id(),
+                vanilla_kind,
+            ) {
+                any_modal = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
+                jhk_capture_snapshot(box_val.state, mut box_val.snap)
+                box_val.snap_dirty = true
+                if !persisted {
+                    let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+                }
+            }
             let always_show: bool = jhk_read_always_show(box_val.always_show)
             box_val.always_show = always_show
             let idle_hidden: bool = jhk_is_hud_idle_hidden(
@@ -7847,7 +8141,6 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 refresh_visible_rows(mut box_val.state)
                 box_val.rows_dirty = false
             }
-            let vanilla_kind: u8 = jhk_vanilla_container_kind(host_screen_open)
             let (changed, profile_changed): (bool, bool) = jhk_render_hud_frame(mut box_val, vw, vh, cur_tick, mods, host_screen_open, vanilla_kind)
             if profile_changed {
                 box_val.profile_dirty = true
@@ -8342,6 +8635,10 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.cheat_cfg_key_consumed = false
             box_val.cheat_cfg_key_code = 0u32
             jhk_clear_hud_rects(mut box_val)
+            box_val.prev_host_screen_open = false
+            box_val.prev_host_screen_id = 0u32
+            box_val.prev_host_vanilla_kind = JHK_VANILLA_KIND_NONE
+            box_val.prev_center_excl = jhk_empty_rect()
             jhk_reset_input_trackers(mut box_val)
             jhk_load_config_cfg(mut box_val)
             jhk_sync_config_from_state(mut box_val)
