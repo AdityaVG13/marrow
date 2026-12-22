@@ -39,7 +39,7 @@ export const COMING_FROM_LOADERS: DocPage[] = [
           ["@SubscribeEvent / IEventBus", "`hooks: [...]` + `on_*` functions", "Static topological dispatch across 45 typed hooks; zero reflection."],
           ["RegisterMenuScreensEvent", "`kit_vanilla` + `marrow.Ui`", "Immediate-mode, pixel-snapped screens; open with `World.open_screen`."],
           ["IItemHandler / IEnergyStorage", "`resource.Inventory`", "One flat SoA container for items, fluids, and energy with `simulate: bool`."],
-          ["DataComponentType", "`StackHandle.aux_val` + `resource.MetaStore`", "64-bit inline scalar for hot fields; interned TLV bytes for structured data."],
+          ["DataComponentType", "`StackHandle.aux_val` + `component.ComponentInternTable`", "64-bit inline scalar for hot fields; interned canonical `MCP1` `ComponentPatch` bytes for structured data."],
           ["PayloadRegistrar", "`net.PacketRouter` + `net.BitWriter` / `BitReader`", "Explicit direction masks, per-player rate limits, and `DirtyFields` deltas."],
           ["Gradle runClient restart", "`marrow dev` (fast native reload)", "Rebuilds one shadow-copied mod library on save and restores state."],
           ["GameTest / JUnit", "`marrow.SimHost` (`marrow test`)", "Runs all 5 SDK services in memory in under 10 ms with no JVM."],
@@ -276,10 +276,10 @@ pub fn stock_machine(mut inv: resource.Inventory) -> (i64, i64) {
         type: "p",
         text: "To push or pull through a world block face without owning its `Inventory`, call `marrow.World.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)` with a positive delta to insert and a negative delta to extract.",
       },
-      { type: "h2", id: "data-components", text: "6. Item data: DataComponentType to aux_val and MetaStore" },
+      { type: "h2", id: "data-components", text: "6. Item data: DataComponentType to aux_val and ComponentInternTable" },
       {
         type: "p",
-        text: "Marrow splits per-stack data into two fast layers. Single hot 64-bit numbers (stored energy, wear, charge) sit right inside `marrow.StackHandle.aux_val` with zero allocation. Structured key-value payloads encode into canonical sorted TLV bytes via `resource.MetaWriter` and deduplicate inside `resource.MetaStore` behind a 32-bit `meta_hash`.",
+        text: "Marrow splits per-stack data into two fast layers. Single hot 64-bit numbers (stored energy, wear, charge) sit right inside `marrow.StackHandle.aux_val` with zero allocation. Structured key-value payloads live in `component.ComponentPatch`, encode into canonical sorted `MCP1` bytes, and deduplicate inside `component.ComponentInternTable` behind a 32-bit `meta_id` (`META_ID_EMPTY` is `0`).",
       },
       {
         kind: "code-compare",
@@ -300,24 +300,30 @@ int heat = stack.getOrDefault(HEAT.get(), 0);`,
           lang: "blood",
           code: `namespace ember
 
-/// Interns structured metadata into MetaStore and packs its hash into ResourceKey.
-pub fn tag_heated_core(mut store: resource.MetaStore, heat: i64) -> resource.ResourceKey {
-    let w: resource.MetaWriter = resource.MetaWriter.new()
-    resource.MetaWriter.put_i64(mut w, "heat", heat)
-    let bytes: std.bytes.Bytes = resource.MetaWriter.finish(move w)
-    let meta_hash: u32 = resource.MetaStore.intern(mut store, bytes.view_of())
-    resource.key_new(resource.ResourceKind.Item, 305u32, meta_hash)
+/// Interns a canonical MCP1 ComponentPatch and packs its meta_id into ResourceKey.
+pub fn tag_heated_core(mut table: component.ComponentInternTable, heat: i32) -> resource.ResourceKey {
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    let raw: Vec<u8> = component.encode_i32_payload(heat)
+    component.ComponentPatch.set_key(mut patch, "ember:heat", raw.view_of())
+    let meta_id: u32 = match component.ComponentInternTable.intern_patch(mut table, patch) {
+        .Some(id) => id,
+        .None => component.META_ID_EMPTY,
+    }
+    resource.key_new(resource.ResourceKind.Item, 305u32, meta_id)
 }
 
-/// Reads the heat value back from MetaStore (defaulting to 0).
-pub fn read_heat(store: resource.MetaStore, key: resource.ResourceKey) -> i64 {
-    let meta_hash: u32 = (key.bits & 0xFFFF_FFFFu64).to_u32()
-    match resource.MetaStore.get(store, meta_hash) {
-        .Some(raw) => match resource.meta_get_i64(raw, "heat") {
-            .Some(v) => v,
-            .None => 0i64,
+/// Reads the heat value back from ComponentInternTable (defaulting to 0).
+pub fn read_heat(table: component.ComponentInternTable, key: resource.ResourceKey) -> i32 {
+    let meta_id: u32 = resource.key_meta_hash(key)
+    match component.ComponentInternTable.lookup_patch(table, meta_id) {
+        .Some(patch) => match component.ComponentPatch.get_payload(patch, "ember:heat") {
+            .Some(raw) => match component.decode_i32_payload(raw) {
+                .Some(v) => v,
+                .None => 0i32,
+            },
+            .None => 0i32,
         },
-        .None => 0i64,
+        .None => 0i32,
     }
 }`,
         },

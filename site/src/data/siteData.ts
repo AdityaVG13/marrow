@@ -970,7 +970,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 3,
     name: "SDK & Engine Pools",
-    role: "5-service mod SDK, GPU backend (HudFbo, IconBaker, MDI), world mirrors/pools, storage, worldgen, bot, and asset importer.",
+    role: "11-service capability-split mod SDK v2, GPU backend (HudFbo, IconBaker, MDI), world mirrors/pools, storage, worldgen, bot, and asset importer.",
     ceiling: "Depends on Tiers 0..2",
     packages: [
       "marrow", "storage", "progress", "worldgen", "bot", "importer", "gpu",
@@ -1033,7 +1033,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     value: "1,280 / 1,600 E",
     rect: { x: 524, y: 12, w: 232, h: 96 },
     pct: { left: 40.94, top: 1.67, width: 18.13, height: 13.33 },
-    command: "marrow drive tree --filter showcase.hover",
+    command: "marrow drive tree --json",
   },
   {
     id: "machine_panel",
@@ -1041,7 +1041,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     label: "Ember Forge",
     rect: { x: 180, y: 216, w: 432, h: 384 },
     pct: { left: 14.06, top: 30.0, width: 33.75, height: 53.33 },
-    command: "marrow drive tree --filter machine_panel",
+    command: "marrow drive tree --json",
   },
   {
     id: "tab_smelt",
@@ -1068,7 +1068,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     value: "1,280 / 1,600 E",
     rect: { x: 196, y: 264, w: 24, h: 128 },
     pct: { left: 15.31, top: 36.67, width: 1.88, height: 17.78 },
-    command: "marrow drive tree --filter energy_bar",
+    command: "marrow drive tree --json",
   },
   {
     id: "slot_output",
@@ -1093,7 +1093,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     label: "Marrow Inspector",
     rect: { x: 644, y: 152, w: 456, h: 512 },
     pct: { left: 50.31, top: 21.11, width: 35.63, height: 71.11 },
-    command: "marrow drive tree --filter studio.drawer",
+    command: "marrow drive tree --json",
   },
   {
     id: "studio.search",
@@ -1101,7 +1101,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     label: "Filter mods...",
     rect: { x: 656, y: 278, w: 432, h: 36 },
     pct: { left: 51.25, top: 38.61, width: 33.75, height: 5.0 },
-    command: "marrow drive act type studio.search ember",
+    command: "marrow drive act click studio.search",
   },
   {
     id: "studio.spark",
@@ -1110,7 +1110,7 @@ export const AGENT_UI_TREE_NODES: readonly AgentUiTreeNode[] = [
     value: "20 samples",
     rect: { x: 656, y: 548, w: 432, h: 56 },
     pct: { left: 51.25, top: 76.11, width: 33.75, height: 7.78 },
-    command: "marrow drive tree --filter studio.spark",
+    command: "marrow drive tree --json",
   },
 ];
 
@@ -1263,19 +1263,19 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     version: "1.7.10",
     label: "Minecraft 1.7.10 · Java 8",
     runtime: "Java 8 JNI + LWJGL 2",
-    adapter: "host/agent17",
-    status: "Boot & HUD live",
+    adapter: "host-core (--release 8)",
+    status: "10/10 captures live",
     tone: "live",
     mappings: { classes: 70, fields: 101, methods: 105 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
-    note: "Built-in MVMAP table with zero Forge, ASM, or LWJGL3ify. Title-screen HUD live; world parity in build.",
+    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",
   },
   {
     version: "1.21.1",
     label: "Minecraft 1.21.1 · Java 25",
     runtime: "Java 25 FFM + LWJGL 3",
-    adapter: "host/agent",
+    adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
     mappings: { classes: 104, fields: 75, methods: 212 },
@@ -1285,7 +1285,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     version: "26.1.2",
     label: "Minecraft 26.1.2 · Java 25",
     runtime: "Java 25 FFM + LWJGL 3.4.1",
-    adapter: "host/agent",
+    adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
     mappings: { classes: 120, fields: 77, methods: 222 },
