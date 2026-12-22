@@ -1350,9 +1350,56 @@ public final class CrossLangWireTest {
         checkEq(le64(c, p), HostAbi.SHADER_STATE_OFF_STAGE_PROGRAMS, "C7 SHADER_STATE_OFF_STAGE_PROGRAMS"); p += 8;
         checkEq(le64(c, p), HostAbi.HF_DEPTHTEX1_FBO, "C7 HF_DEPTHTEX1_FBO"); p += 8;
         checkEq(0x3CCL, HostAbi.HF_DEPTHTEX1_FBO, "C7 HF_DEPTHTEX1_FBO == 0x3CC");
+        checkEq(le64(c, p), HostAbi.HF_OUT_RIGHT_EXCL_X, "C7 HF_OUT_RIGHT_EXCL_X"); p += 8;
+        checkEq(0x3F8L, HostAbi.HF_OUT_RIGHT_EXCL_X, "C7 HF_OUT_RIGHT_EXCL_X == 0x3F8");
+        checkEq(0L, HostAbi.HF_OUT_RIGHT_EXCL_X & 3L, "C7 HF_OUT_RIGHT_EXCL_X 4-byte aligned");
+        checkEq(HostAbi.HF_DIAG_RING_ADDR + 8L, HostAbi.HF_OUT_RIGHT_EXCL_X, "C7 HF_OUT_RIGHT_EXCL_X follows HF_DIAG_RING_ADDR");
+        check(HostAbi.HF_OUT_RIGHT_EXCL_X + 4L <= HostAbi.HF_BOOT_US, "C7 HF_OUT_RIGHT_EXCL_X fits before HF_BOOT_US");
+        check(HostAbi.HF_OUT_RIGHT_EXCL_X + 4L <= HostAbi.HOST_FRAME_BYTES, "C7 HF_OUT_RIGHT_EXCL_X within HOST_FRAME_BYTES");
+        check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, HostAbi.HF_RENDER_DISTANCE, 4L),
+            "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_RENDER_DISTANCE");
+        check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, HostAbi.HF_DEPTHTEX1_FBO, 4L),
+            "C7 HF_OUT_RIGHT_EXCL_X disjoint from HF_DEPTHTEX1_FBO");
         checkEqHex64(le64(c, p), HostAbi.ABI_SCHEMA_HASH, "C7 wire.ABI_SCHEMA_HASH == HostAbi.ABI_SCHEMA_HASH"); p += 8;
         checkEqHex64(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "C7 ABI_SCHEMA_HASH preserved");
         checkEq(c.length, p, "C7 c7_consts.bin exact size");
+
+        byte[] hfRanges = Files.readAllBytes(ioDir.resolve("c7_hf_excl_ranges.bin"));
+        int rp = 0;
+        long fieldCount = le64(hfRanges, rp); rp += 8;
+        check(fieldCount >= 137L, "C7 canonical HostFrame field count >= 137");
+        for (long i = 0; i < fieldCount; i++) {
+            long off = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
+            long sz = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
+            check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, off, sz),
+                "C7 HF_OUT_RIGHT_EXCL_X disjoint from canonical field #" + i);
+        }
+        long aliasCount = le64(hfRanges, rp); rp += 8;
+        for (long i = 0; i < aliasCount; i++) {
+            long off = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
+            long sz = le32(hfRanges, rp) & 0xFFFFFFFFL; rp += 4;
+            check(!rangesOverlap(HostAbi.HF_OUT_RIGHT_EXCL_X, 4L, off, sz),
+                "C7 HF_OUT_RIGHT_EXCL_X disjoint from alias #" + i);
+        }
+        checkEq(hfRanges.length, rp, "C7 c7_hf_excl_ranges.bin exact size");
+
+        String bloodAbiCanon = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood.txt")), StandardCharsets.UTF_8);
+        String javaAbiCanon = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java.txt")), StandardCharsets.UTF_8);
+        String bloodAbiExt = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_ext.txt")), StandardCharsets.UTF_8);
+        String javaAbiExt = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_ext.txt")), StandardCharsets.UTF_8);
+        String exclDoc = "out_right_excl_x: i32 (exclusive right-edge logical GUI X coordinate; 0 disables; aligned reserved slot 0x3F8..0x3FB, additive).";
+        check(bloodAbiCanon.contains("pub const HF_DIAG_RING_ADDR: u64 = 0x3F0u64\n/// " + exclDoc + "\npub const HF_OUT_RIGHT_EXCL_X: u64 = 0x3F8u64\n"),
+            "C7 emit_blood_abi emits HF_OUT_RIGHT_EXCL_X = 0x3F8u64 after HF_DIAG_RING_ADDR");
+        check(javaAbiCanon.contains("public static final long HF_DIAG_RING_ADDR = 0x3F0L;\n    /** " + exclDoc + " */\n    public static final long HF_OUT_RIGHT_EXCL_X = 0x3F8L;\n"),
+            "C7 emit_java_host_abi emits HF_OUT_RIGHT_EXCL_X = 0x3F8L after HF_DIAG_RING_ADDR");
+        checkEq(1L, countOccurrences(bloodAbiCanon, "pub const HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_blood_abi canonical HF_OUT_RIGHT_EXCL_X count");
+        checkEq(1L, countOccurrences(javaAbiCanon, "public static final long HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_java_host_abi canonical HF_OUT_RIGHT_EXCL_X count");
+        checkEq(1L, countOccurrences(bloodAbiExt, "pub const HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_blood_abi extended schema HF_OUT_RIGHT_EXCL_X count (no duplicate)");
+        checkEq(1L, countOccurrences(javaAbiExt, "public static final long HF_OUT_RIGHT_EXCL_X"),
+            "C7 emit_java_host_abi extended schema HF_OUT_RIGHT_EXCL_X count (no duplicate)");
 
         byte[] mouseBlood = Files.readAllBytes(ioDir.resolve("c7_mouse_blood.bin"));
         byte[] mouseRt = Files.readAllBytes(ioDir.resolve("c7_mouse_rt.bin"));
@@ -2121,8 +2168,39 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_DEPTHTEX1)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STATE_OFF_STAGE_PROGRAMS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.HF_DEPTHTEX1_FBO)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.HF_OUT_RIGHT_EXCL_X)\n");
         s.append("    prim.push_u64_le(mut c7, wire.ABI_SCHEMA_HASH)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_consts.bin\", c7.view_of())?\n");
+        s.append("    let hfr: Vec<u8> = Vec.new<u8>()\n");
+        s.append("    prim.push_u64_le(mut hfr, schema.fields.len())\n");
+        s.append("    let hfi: u64 = 0u64\n");
+        s.append("    while hfi < schema.fields.len() {\n");
+        s.append("        prim.push_u32_le(mut hfr, schema.fields[hfi].offset)\n");
+        s.append("        prim.push_u32_le(mut hfr, schema.fields[hfi].size)\n");
+        s.append("        hfi += 1u64\n");
+        s.append("    }\n");
+        s.append("    prim.push_u64_le(mut hfr, schema.field_aliases.len())\n");
+        s.append("    let hai: u64 = 0u64\n");
+        s.append("    while hai < schema.field_aliases.len() {\n");
+        s.append("        prim.push_u32_le(mut hfr, schema.field_aliases[hai].offset)\n");
+        s.append("        prim.push_u32_le(mut hfr, schema.field_aliases[hai].size)\n");
+        s.append("        hai += 1u64\n");
+        s.append("    }\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_hf_excl_ranges.bin\", hfr.view_of())?\n");
+        s.append("    let ab_canon_s: str = wire.emit_blood_abi(schema)\n");
+        s.append("    let ab_canon_b: [u8] = ab_canon_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood.txt\", ab_canon_b)?\n");
+        s.append("    let aj_canon_s: str = wire.emit_java_host_abi(schema)\n");
+        s.append("    let aj_canon_b: [u8] = aj_canon_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java.txt\", aj_canon_b)?\n");
+        s.append("    let ext7: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("    ext7.fields.push(wire.AbiFieldSpec { name: \"HF_OUT_RIGHT_EXCL_X\", offset: wire.HF_OUT_RIGHT_EXCL_X.to_u32(), size: 4u32, ty: .I32, domain: .Client, since_abi: 2u16, doc: \"out_right_excl_x: i32 (extended schema definition).\" })\n");
+        s.append("    let ab_ext_s: str = wire.emit_blood_abi(ext7)\n");
+        s.append("    let ab_ext_b: [u8] = ab_ext_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_blood_ext.txt\", ab_ext_b)?\n");
+        s.append("    let aj_ext_s: str = wire.emit_java_host_abi(ext7)\n");
+        s.append("    let aj_ext_b: [u8] = aj_ext_s\n");
+        s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_ext.txt\", aj_ext_b)?\n");
         s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");
@@ -2319,6 +2397,23 @@ public final class CrossLangWireTest {
     // -------------------------------------------------------------------------
     // Assertion & mismatch reporting helpers
     // -------------------------------------------------------------------------
+
+    private static boolean rangesOverlap(long startA, long lenA, long startB, long lenB) {
+        return startA < startB + lenB && startA + lenA > startB;
+    }
+
+    private static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        int from = 0;
+        while (true) {
+            int idx = haystack.indexOf(needle, from);
+            if (idx < 0) {
+                return count;
+            }
+            count++;
+            from = idx + needle.length();
+        }
+    }
 
     private static void check(boolean cond, String label) {
         if (cond) {

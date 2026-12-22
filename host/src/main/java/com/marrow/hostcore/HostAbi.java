@@ -472,6 +472,8 @@ public final class HostAbi {
     public static final long HF_SERVER_CMD_RING_ADDR = 0x3E8L;
     /** diag_ring_addr: u64 (native address of structured diagnostics SPSC ring). */
     public static final long HF_DIAG_RING_ADDR = 0x3F0L;
+    /** out_right_excl_x: i32 (exclusive right-edge logical GUI X coordinate; 0 disables; aligned reserved slot 0x3F8..0x3FB, additive). */
+    public static final long HF_OUT_RIGHT_EXCL_X = 0x3F8L;
     /** boot_us: u64 (total loader bootstrap time in microseconds). */
     public static final long HF_BOOT_US = 0x400L;
     /** clot_mmap_us: u64 (.clot pack image memory-map duration in microseconds). */
