@@ -20,7 +20,7 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
     short: "Tools & armor",
     readTime: "6 min",
     summary:
-      "Add the Ember Pickaxe and an energy-shielded Ember Chestplate with marrow/combat, inspect modular 3-part tools, test mining and shield math headlessly, tweak the shield ratio, and compare.",
+      "Add the Ember Pickaxe and an energy-shielded Ember Chestplate with marrow/combat, inspect attribute stacks and powered durability, test mining and shield math headlessly, tweak the shield ratio, and compare.",
     blocks: [
       HOST_BRIDGE_STATUS,
       {
@@ -167,71 +167,55 @@ pub fn absorb_hit(raw_dmg: f32, stored_e: u64) -> combat.MitigationResult {
 pub fn pickaxe_wear(raw_cost: u32, unbreaking_lvl: u32, seed: u64) -> u32 {
     combat.durability_cost(raw_cost, unbreaking_lvl, false, seed)
 }`,
-        disclosureLabel: "Show modular 3-part tool composition (head, handle, binding)",
+        disclosureLabel: "Show attribute stack modifiers & powered durability (combat.AttributeStack)",
         disclosureCode: {
           lang: "blood",
-          label: "ember/modular_gear.blood",
+          label: "ember/gear_attributes.blood",
           code: `namespace ember
 
-/// Custom trait IDs granted by modular Ember tool parts.
-pub const TRAIT_SEARING: u32 = 101u32
-/// Handle trait ID for blaze-forged grips.
-pub const TRAIT_BLAZING: u32 = 102u32
-/// Binding trait ID for reinforced iron collars.
-pub const TRAIT_STEADY: u32 = 103u32
+/// Builds the resolved \`combat.AttributeStack\` for a blaze-forged Ember Pickaxe
+/// with a \`+10%\` mining-speed grip bonus and pickaxe harvest capability.
+pub fn ember_pickaxe_attributes() -> combat.AttributeStack {
+    let stack: combat.AttributeStack = combat.AttributeStack.new()
+    stack.attack_dmg = 5.0f32
+    stack.attack_speed = -2.8f32
+    stack.mining_speed = 9.0f32
+    combat.AttributeStack.add_tool_bits(
+        mut stack,
+        combat.TIER_DIAMOND,
+        combat.TOOL_PICKAXE.to_u16(),
+    )
+    // Blaze-forged grip: 9.0 * (1.0 + 0.1) = 9.9 mining speed.
+    let _: bool = combat.AttributeStack.apply(
+        mut stack,
+        combat.AttrStat.MiningSpeed,
+        combat.AttrOp.MultiplyBase,
+        0.1f64,
+    )
+    combat.AttributeStack.resolve(stack)
+}
 
-/// Composes a 3-part modular pickaxe with overslime buffer and Reinforced II.
-pub fn build_modular_pickaxe() -> combat.ModularToolStats {
-    let head: combat.MaterialPart = combat.MaterialPart {
-        id: 1u32
-        durability: 1400u32
-        mining_speed: 9.0f32
-        attack_dmg: 5.0f32
-        harvest_tier: combat.TIER_DIAMOND
-        handle_dur_mul: 1.0f32
-        handle_spd_mul: 1.0f32
-        handle_atk_mul: 1.0f32
-        head_trait: TRAIT_SEARING
-        handle_trait: 0u32
-        extra_dur: 0i32
-        extra_trait: 0u32
+/// Computes remaining pickaxe durability lost and energy spent after Unbreaking
+/// and powered durability absorption (\`SHIELD_E_PER_DMG\` per absorbed point).
+pub fn powered_pickaxe_wear(
+    raw_cost: u32,
+    unbreaking_lvl: u32,
+    stored_e: u64,
+    seed: u64,
+) -> (u32, u64) {
+    let clamped_e: u64 = if stored_e > CHEST_ENERGY_CAP {
+        CHEST_ENERGY_CAP
+    } else {
+        stored_e
     }
-    let handle: combat.MaterialPart = combat.MaterialPart {
-        id: 2u32
-        durability: 200u32
-        mining_speed: 2.0f32
-        attack_dmg: 1.0f32
-        harvest_tier: combat.TIER_STONE
-        handle_dur_mul: 1.25f32
-        handle_spd_mul: 1.1f32
-        handle_atk_mul: 1.0f32
-        head_trait: 0u32
-        handle_trait: TRAIT_BLAZING
-        extra_dur: 0i32
-        extra_trait: 0u32
-    }
-    let binding: combat.MaterialPart = combat.MaterialPart {
-        id: 3u32
-        durability: 250u32
-        mining_speed: 6.0f32
-        attack_dmg: 2.0f32
-        harvest_tier: combat.TIER_IRON
-        handle_dur_mul: 0.9f32
-        handle_spd_mul: 1.0f32
-        handle_atk_mul: 1.0f32
-        head_trait: 0u32
-        handle_trait: 0u32
-        extra_dur: 200i32
-        extra_trait: TRAIT_STEADY
-    }
-
-    // Durability: floor((1400 + 200) * 1.25) = 2000. Speed: 9.0 * 1.1 = 9.9.
-    // Traits from head, handle, and binding are deduplicated automatically.
-    combat.ModularToolBuilder.new(head, handle, binding)
-        .with_modifier_slots(1u32)
-        .with_overslime(250u32, 250u32)
-        .with_reinforce(2u32)
-        .build()
+    combat.absorb_powered_durability(
+        raw_cost,
+        unbreaking_lvl,
+        false,
+        clamped_e,
+        SHIELD_E_PER_DMG,
+        seed,
+    )
 }`,
         },
       },

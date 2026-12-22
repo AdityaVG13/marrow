@@ -1,0 +1,1009 @@
+namespace runtime
+
+// Generic 256-slot `abi_vtable` dynamic `.bmod` loader, capability-checked
+// service dispatcher, `<game_dir>/mods/` directory scanner, and `.clot`
+// `SECT_BIN_TABLES` native payload extractor.
+
+/// Sliding window in nanoseconds for automatic trap quarantine (60 seconds).
+pub const BMOD_TRAP_WINDOW_NS: u64 = 60_000_000_000u64
+
+/// Number of traps within `BMOD_TRAP_WINDOW_NS` that triggers automatic quarantine.
+pub const BMOD_TRAP_QUARANTINE_LIMIT: u32 = 3u32
+
+/// Little-endian FourCC `"BMOD"` for a generic host-platform embedded `.bmod` subtable.
+pub const FOURCC_BMOD: u32 = 0x444F_4D42u32
+
+/// Little-endian FourCC `"BWIN"` for a Windows embedded `.bmod` subtable.
+pub const FOURCC_BWIN: u32 = 0x4E49_5742u32
+
+/// Little-endian FourCC `"BMAC"` for a macOS embedded `.bmod` subtable.
+pub const FOURCC_BMAC: u32 = 0x4341_4D42u32
+
+/// Little-endian FourCC `"BLNX"` for a Linux embedded `.bmod` subtable.
+pub const FOURCC_BLNX: u32 = 0x584E_4C42u32
+
+/// Runtime C-table flag bit marking a `.bmod` slot as active for service calls.
+pub const BMOD_SLOT_FLAG_ACTIVE: u32 = 1u32 << 0u32
+
+/// Runtime C-table flag bit marking a `.bmod` slot as quarantined.
+pub const BMOD_SLOT_FLAG_QUARANTINED: u32 = 1u32 << 1u32
+
+/// Loader return code: invalid argument, empty/unsafe path, or no free slot.
+pub const LOADER_ERR_INVALID: i32 = -1i32
+
+/// Loader return code: `msys_dyn_load_slot` failed to copy/open the library.
+pub const LOADER_ERR_DLOPEN: i32 = -2i32
+
+/// Loader return code: `BMOD_OP_ABI_VER` trapped or returned an unsupported version.
+pub const LOADER_ERR_ABI: i32 = -3i32
+
+/// Loader return code: `BMOD_OP_EXPORT_VTBL` trapped, returned 0, or returned an invalid size/pointer.
+pub const LOADER_ERR_EXPORT: i32 = -4i32
+
+/// Loader return code: `BmodHeader` failed `abi_vtable.check_bmod_load`.
+pub const LOADER_ERR_HEADER: i32 = -5i32
+
+/// Loader return code: `MarrowServiceVtable` failed construction or `check_service_vtable`.
+pub const LOADER_ERR_VTABLE: i32 = -6i32
+
+/// Loader return code: `BMOD_OP_INIT` trapped or returned a non-zero status.
+pub const LOADER_ERR_INIT: i32 = -7i32
+
+/// Return code from `extract_and_load_clot_bmod` when no matching `.bmod` subtable exists.
+pub const LOADER_ERR_NOT_FOUND: i32 = -1i32
+
+priv const BMOD_MIN_PTR_ADDR: u64 = 4096u64
+priv const BMOD_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const BMOD_CACHE_LEAF: str = ".marrow/cache"
+priv const BMOD_MODS_LEAF: str = "mods"
+priv const BMOD_SVC_CORE_OP_VERSION: u32 = 0u32
+priv const BMOD_OS_LINUX: u8 = 0u8
+priv const BMOD_OS_MACOS: u8 = 1u8
+priv const BMOD_OS_WINDOWS: u8 = 2u8
+
+/// Per-slot runtime state for a dynamically loaded `abi_vtable` `.bmod` library.
+///
+/// Omits `@derive(Copy)` because `vtable_bytes` makes the struct larger than the
+/// inline-copy threshold; access slots by reference through `BmodLoader.slots`.
+pub struct BmodSlot {
+    /// `true` while a validated `.bmod` library is loaded in `dyn_slot`.
+    pub active: bool
+    /// `true` once the slot has been isolated due to a bad header/vtable or repeated traps.
+    pub quarantined: bool
+    /// `true` when hook dispatch is enabled for this slot.
+    pub enabled: bool
+    /// Cumulative count of trapped calls recorded for this slot.
+    pub trap_count: u32
+    /// Validated `wire.HOOK_*` subscription bitmask reported by `BmodHeader.hooks_mask`.
+    pub hooks_mask: u64
+    /// Effective `abi_vtable.SVC_BIT_*` capability bitmask granted to this slot.
+    pub granted_caps: u64
+    /// Mod identifier hash (`xxh64(mod_id, 0)`) from `BmodHeader.mod_id_hash`.
+    pub mod_id_hash: u64
+    /// Backing `msys_dyn_*` slot index (`0..255`).
+    pub dyn_slot: u32
+    /// Little-endian encoded 152-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
+    pub vtable_bytes: [u8; 152]
+    /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
+    pub last_us: u32
+    /// Monotonic timestamps (nanoseconds) of recent traps inside `BMOD_TRAP_WINDOW_NS`.
+    pub trap_window_ns: [u64; 3]
+    /// Number of valid entries currently stored in `trap_window_ns` (`0..=3`).
+    pub trap_window_len: u32
+}
+
+/// 256-slot generic dynamic `.bmod` loader state.
+pub struct BmodLoader {
+    /// Fixed-length 256-slot descriptor table indexed by slot (`0..255`).
+    pub slots: Vec<BmodSlot>
+    /// Directory used by `msys_dyn_load_slot` for shadow-copied dynamic libraries.
+    pub shadow_dir: str
+    /// Opaque host context word passed in `MarrowServiceVtable.host_ctx`.
+    pub host_ctx: u64
+    /// Cached union of `hooks_mask` across all active, enabled, non-quarantined slots.
+    pub active_hooks_mask: u64
+    /// Count of slots currently in `quarantined == true`.
+    pub quarantined_count: u32
+    /// Cumulative count of trapped `.bmod` invocations across all slots.
+    pub total_traps: u64
+    /// Most recent human-readable loader diagnostic message.
+    pub last_error: str
+}
+
+/// Returns a zero-initialized, inactive `BmodSlot`.
+pub fn bmod_slot_empty() -> BmodSlot {
+    BmodSlot {
+        active: false,
+        quarantined: false,
+        enabled: false,
+        trap_count: 0u32,
+        hooks_mask: 0u64,
+        granted_caps: 0u64,
+        mod_id_hash: 0u64,
+        dyn_slot: 0u32,
+        vtable_bytes: [0u8; 152],
+        last_us: 0u32,
+        trap_window_ns: [0u64; 3],
+        trap_window_len: 0u32,
+    }
+}
+
+/// Constructs a `BmodLoader` pre-sized with `256` (`MAX_MOD_SLOTS`) empty slots.
+pub fn BmodLoader.new() -> BmodLoader {
+    let cap: u64 = MAX_MOD_SLOTS.to_u64()
+    let slots: Vec<BmodSlot> = Vec.with_capacity<BmodSlot>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        slots.push(bmod_slot_empty())
+        i += 1u64
+    }
+    BmodLoader {
+        slots: move slots,
+        shadow_dir: DEFAULT_SHADOW_LEAF.clone(),
+        host_ctx: 0u64,
+        active_hooks_mask: 0u64,
+        quarantined_count: 0u32,
+        total_traps: 0u64,
+        last_error: "",
+    }
+}
+
+/// Constructs a `BmodLoader` with `256` empty slots and an explicit shadow-copy directory.
+pub fn BmodLoader.with_shadow_dir(shadow_dir: str) -> BmodLoader {
+    let ldr: BmodLoader = BmodLoader.new()
+    if shadow_dir.len() > 0u64 {
+        ldr.shadow_dir = shadow_dir.clone()
+    }
+    ldr
+}
+
+priv fn loader_path_ok(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > MAX_FS_PATH_BYTES {
+        return false
+    }
+    let raw: [u8] = path
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn loader_host_lib_ext() -> str {
+    let os: u8 = std.os.target_os()
+    if os == BMOD_OS_WINDOWS {
+        ".dll"
+    } else if os == BMOD_OS_MACOS {
+        ".dylib"
+    } else {
+        ".so"
+    }
+}
+
+priv fn loader_host_bmod_ext() -> str {
+    let os: u8 = std.os.target_os()
+    if os == BMOD_OS_WINDOWS {
+        ".bmod.dll"
+    } else if os == BMOD_OS_MACOS {
+        ".bmod.dylib"
+    } else {
+        ".bmod.so"
+    }
+}
+
+priv fn loader_host_fourcc() -> u32 {
+    let os: u8 = std.os.target_os()
+    if os == BMOD_OS_WINDOWS {
+        FOURCC_BWIN
+    } else if os == BMOD_OS_MACOS {
+        FOURCC_BMAC
+    } else if os == BMOD_OS_LINUX {
+        FOURCC_BLNX
+    } else {
+        FOURCC_BMOD
+    }
+}
+
+priv fn loader_hex_prefix_16(digest: [u8; 32]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b: u8 = digest[i]
+        out[i * 2u64] = hex[((b >> 4u8) & 0xFu8).to_u64()]
+        out[i * 2u64 + 1u64] = hex[(b & 0xFu8).to_u64()]
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn loader_clamp_us(t0: u64, t1: u64) -> u32 {
+    let us: u64 = elapsed_us(t0, t1)
+    if us > BMOD_U32_MAX_U64 {
+        0xFFFF_FFFFu32
+    } else {
+        us.to_u32()
+    }
+}
+
+/// Computes the union of `hooks_mask` across all active, enabled, non-quarantined slots.
+pub fn loader_active_hooks_mask(ldr: BmodLoader) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = ldr.slots.len()
+    while i < n {
+        if ldr.slots[i].active && ldr.slots[i].enabled && !ldr.slots[i].quarantined {
+            mask = mask | ldr.slots[i].hooks_mask
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Returns `true` if `slot` is in range and currently active or quarantined in `ldr`.
+pub fn loader_slot_active_or_quarantined(ldr: BmodLoader, slot: u32) -> bool {
+    let idx: u64 = slot.to_u64()
+    if idx >= ldr.slots.len() {
+        return false
+    }
+    ldr.slots[idx].active || ldr.slots[idx].quarantined
+}
+
+/// Returns the first free (`!active && !quarantined`) slot index, or `.None` if full.
+pub fn loader_find_free_slot(ldr: BmodLoader) -> Option<u32> {
+    let i: u64 = 0u64
+    let n: u64 = ldr.slots.len()
+    while i < n {
+        if !ldr.slots[i].active && !ldr.slots[i].quarantined {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes and validates an 88-byte little-endian `BmodHeader` against `allowed_caps`
+/// and `valid_hooks` using `abi_vtable.check_bmod_load`.
+pub fn validate_bmod_header_for_slot(
+    hdr_bytes: [u8],
+    allowed_caps: u64,
+    valid_hooks: u64,
+) -> Result<abi_vtable.BmodHeader, abi_vtable.VtableErr> {
+    let .Some(hdr) = abi_vtable.bmod_header_decode(hdr_bytes) else {
+        return .Err(.Truncated)
+    }
+    let err: abi_vtable.VtableErr = abi_vtable.check_bmod_load(hdr, allowed_caps, valid_hooks)
+    if err != abi_vtable.VtableErr.Ok {
+        return .Err(err)
+    }
+    .Ok(move hdr)
+}
+
+/// Builds and encodes a 152-byte `abi_vtable.MarrowServiceVtable` for `mod_slot`,
+/// nulling (`0`) every `fn_*_call` trampoline whose `SVC_BIT_*` bit is absent from
+/// `granted_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK`.
+///
+/// Returns `.None` if `check_service_vtable` fails (for example when a granted service
+/// supplies a null trampoline pointer) or encoding fails.
+pub fn build_slot_vtable(
+    mod_slot: u32,
+    granted_caps: u64,
+    host_ctx: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+    trampolines: [u64; 11],
+    fn_log_call: u64,
+    fn_alloc_scratch: u64,
+) -> Option<(abi_vtable.MarrowServiceVtable, [u8; 152])> {
+    if mod_slot >= MAX_MOD_SLOTS {
+        return .None
+    }
+    let eff: u64 = granted_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
+    let vt: abi_vtable.MarrowServiceVtable = abi_vtable.vtable_empty()
+    vt.mod_slot = mod_slot
+    vt.granted_caps = eff
+    vt.host_ctx = host_ctx
+    vt.host_caps_mask = host_caps_mask
+    vt.mc_code = mc_code
+    vt.reserved = 0u32
+    vt.fn_core_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_CORE, eff) { trampolines[0u64] } else { 0u64 }
+    vt.fn_input_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_INPUT, eff) { trampolines[1u64] } else { 0u64 }
+    vt.fn_assets_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_ASSETS, eff) { trampolines[2u64] } else { 0u64 }
+    vt.fn_net_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_NET, eff) { trampolines[3u64] } else { 0u64 }
+    vt.fn_admin_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_ADMIN, eff) { trampolines[4u64] } else { 0u64 }
+    vt.fn_ui_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_UI, eff) { trampolines[5u64] } else { 0u64 }
+    vt.fn_gpu_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_GPU, eff) { trampolines[6u64] } else { 0u64 }
+    vt.fn_world_read_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_WORLD_READ, eff) { trampolines[7u64] } else { 0u64 }
+    vt.fn_world_write_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_WORLD_WRITE, eff) { trampolines[8u64] } else { 0u64 }
+    vt.fn_save_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_SAVE, eff) { trampolines[9u64] } else { 0u64 }
+    vt.fn_data_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_DATA, eff) { trampolines[10u64] } else { 0u64 }
+    vt.fn_log_call = if abi_vtable.op_is_allowed(abi_vtable.SVC_CORE, eff) { fn_log_call } else { 0u64 }
+    vt.fn_alloc_scratch = fn_alloc_scratch
+
+    if abi_vtable.check_service_vtable(vt) != abi_vtable.VtableErr.Ok {
+        return .None
+    }
+    let encoded: [u8; 152] = [0u8; 152]
+    if !abi_vtable.vtable_encode(vt, mut encoded) {
+        return .None
+    }
+    .Some((move vt, encoded))
+}
+
+priv fn sync_slot_c_state(slot: u32, active: bool, quarantined: bool, granted_caps: u64) needs { RtC } {
+    let flags: u32 = 0u32
+    if active && !quarantined {
+        flags = flags | BMOD_SLOT_FLAG_ACTIVE
+    }
+    if quarantined {
+        flags = flags | BMOD_SLOT_FLAG_QUARANTINED
+    }
+    let caps: u64 = if active && !quarantined { granted_caps } else { 0u64 }
+    RtC.mrt_slot_caps_set(slot, caps, flags)
+}
+
+/// Immediately isolates `slot`, disables hook dispatch, clears its granted capabilities,
+/// and updates `ldr.quarantined_count` and `ldr.active_hooks_mask`.
+pub fn quarantine_slot(mut ldr: BmodLoader, slot: u32, reason: str) needs { RtC } {
+    let idx: u64 = slot.to_u64()
+    if idx >= ldr.slots.len() {
+        return
+    }
+    let was_q: bool = ldr.slots[idx].quarantined
+    ldr.slots[idx].active = false
+    ldr.slots[idx].enabled = false
+    ldr.slots[idx].quarantined = true
+    ldr.slots[idx].hooks_mask = 0u64
+    ldr.slots[idx].granted_caps = 0u64
+    ldr.slots[idx].vtable_bytes = [0u8; 152]
+    if !was_q {
+        ldr.quarantined_count += 1u32
+    }
+    ldr.last_error = reason.clone()
+    sync_slot_c_state(slot, false, true, 0u64)
+    ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+}
+
+/// Clears quarantine and trap-window state for `slot` so it may be reloaded cleanly.
+pub fn clear_slot_quarantine(mut ldr: BmodLoader, slot: u32) needs { RtC } {
+    let idx: u64 = slot.to_u64()
+    if idx >= ldr.slots.len() {
+        return
+    }
+    if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
+        ldr.quarantined_count -= 1u32
+    }
+    ldr.slots[idx].quarantined = false
+    ldr.slots[idx].trap_window_ns = [0u64; 3]
+    ldr.slots[idx].trap_window_len = 0u32
+    sync_slot_c_state(slot, ldr.slots[idx].active, false, ldr.slots[idx].granted_caps)
+    ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+}
+
+/// Records a trapped call on `slot` at monotonic timestamp `now_ns`.
+///
+/// Automatically quarantines the slot and returns `true` once `3` traps occur within
+/// a rolling 60-second (`BMOD_TRAP_WINDOW_NS`) window.
+pub fn record_slot_trap(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str) -> bool needs { RtC } {
+    let idx: u64 = slot.to_u64()
+    if idx >= ldr.slots.len() {
+        return false
+    }
+    ldr.slots[idx].trap_count += 1u32
+    ldr.total_traps += 1u64
+    ldr.last_error = reason.clone()
+
+    let cutoff: u64 = if now_ns > BMOD_TRAP_WINDOW_NS {
+        now_ns - BMOD_TRAP_WINDOW_NS
+    } else {
+        0u64
+    }
+    let kept: [u64; 3] = [0u64; 3]
+    let klen: u32 = 0u32
+    let old_len: u32 = ldr.slots[idx].trap_window_len
+    let i: u32 = 0u32
+    while i < old_len && i < 3u32 {
+        let ts: u64 = ldr.slots[idx].trap_window_ns[i.to_u64()]
+        if ts >= cutoff && ts <= now_ns {
+            kept[klen.to_u64()] = ts
+            klen += 1u32
+        }
+        i += 1u32
+    }
+    if klen < 3u32 {
+        kept[klen.to_u64()] = now_ns
+        klen += 1u32
+    } else {
+        kept[0u64] = kept[1u64]
+        kept[1u64] = kept[2u64]
+        kept[2u64] = now_ns
+    }
+    ldr.slots[idx].trap_window_ns = kept
+    ldr.slots[idx].trap_window_len = klen
+
+    if klen >= BMOD_TRAP_QUARANTINE_LIMIT {
+        quarantine_slot(mut ldr, slot, "slot ${slot} quarantined after 3 traps in 60s: ${reason}")
+        return true
+    }
+    false
+}
+
+/// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..255`).
+///
+/// Steps: `msys_dyn_load_slot` -> `BMOD_OP_ABI_VER` (`== 1`) -> `BMOD_OP_EXPORT_VTBL`
+/// (88-byte `BmodHeader`) -> `abi_vtable.check_bmod_load` -> build 152-byte
+/// `MarrowServiceVtable` with ungranted trampolines nulled -> `BMOD_OP_INIT`.
+/// Returns `slot` (`>= 0`) on success, or a negative `LOADER_ERR_*` code (quarantining
+/// `slot` and retiring the loaded handle on post-load mismatch or trap).
+pub fn load_bmod_file_into(
+    mut ldr: BmodLoader,
+    slot: u32,
+    path: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= ldr.slots.len() || !loader_path_ok(path) {
+        ldr.last_error = "load_bmod_file: invalid slot or path"
+        return LOADER_ERR_INVALID
+    }
+    let shadow: str = if ldr.shadow_dir.len() > 0u64 {
+        ldr.shadow_dir.clone()
+    } else {
+        DEFAULT_SHADOW_LEAF.clone()
+    }
+    if !loader_path_ok(shadow) {
+        ldr.last_error = "load_bmod_file: invalid shadow_dir"
+        return LOADER_ERR_INVALID
+    }
+
+    let path_bytes: [u8] = path
+    let shadow_bytes: [u8] = shadow
+    let load_rc: i32 = sys.SysC.msys_dyn_load_slot(slot, path_bytes, shadow_bytes)
+    if load_rc != 0i32 {
+        ldr.last_error = "load_bmod_file: msys_dyn_load_slot failed (${load_rc})"
+        return LOADER_ERR_DLOPEN
+    }
+
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let ver_rc: i64 = sys.SysC.msys_dyn_call(slot, wire.BMOD_OP_ABI_VER, 0u64, 0u64, mut trap_buf)
+    if trap_buf[0u64] != 0u8 || ver_rc != abi_vtable.ABI_VTABLE_VERSION.to_i64() {
+        let msg: str = if trap_buf[0u64] != 0u8 {
+            cbuf_to_str(trap_buf)
+        } else {
+            "bmod ABI version mismatch: got ${ver_rc}"
+        }
+        quarantine_slot(mut ldr, slot, msg)
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_ABI
+    }
+
+    let hdr_buf_addr: u64 = RtC.mrt_alloc_zero(abi_vtable.BMOD_HEADER_BYTES)
+    if hdr_buf_addr == 0u64 {
+        quarantine_slot(mut ldr, slot, "bmod header scratch allocation failed")
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_EXPORT
+    }
+    defer RtC.mrt_free(hdr_buf_addr)
+
+    trap_buf[0u64] = 0u8
+    let exp_rc: i64 = sys.SysC.msys_dyn_call(
+        slot,
+        wire.BMOD_OP_EXPORT_VTBL,
+        hdr_buf_addr,
+        abi_vtable.BMOD_HEADER_BYTES,
+        mut trap_buf,
+    )
+    if trap_buf[0u64] != 0u8 || exp_rc <= 0i64 {
+        let msg: str = if trap_buf[0u64] != 0u8 {
+            cbuf_to_str(trap_buf)
+        } else {
+            "bmod BMOD_OP_EXPORT_VTBL failed (${exp_rc})"
+        }
+        quarantine_slot(mut ldr, slot, msg)
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_EXPORT
+    }
+
+    let hdr_bytes: [u8; 88] = [0u8; 88]
+    if exp_rc == abi_vtable.BMOD_HEADER_BYTES.to_i64() {
+        sys.SysC.msys_mem_copy(hdr_buf_addr, mut hdr_bytes)
+    } else if exp_rc.to_u64() >= BMOD_MIN_PTR_ADDR {
+        sys.SysC.msys_mem_copy(exp_rc.to_u64(), mut hdr_bytes)
+    } else {
+        quarantine_slot(mut ldr, slot, "bmod BMOD_OP_EXPORT_VTBL invalid result (${exp_rc})")
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_EXPORT
+    }
+
+    let hdr: abi_vtable.BmodHeader = match validate_bmod_header_for_slot(
+        hdr_bytes,
+        allowed_caps,
+        abi_vtable.VALID_HOOKS_MASK,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let label: str = abi_vtable.vtable_err_name(error)
+            quarantine_slot(mut ldr, slot, "bmod header rejected: ${label}")
+            sys.SysC.msys_dyn_retire_slot(slot)
+            return LOADER_ERR_HEADER
+        },
+    }
+
+    let granted: u64 = hdr.caps_required & allowed_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
+    let tramps: [u64; 11] = [0u64; 11]
+    let si: u32 = 0u32
+    while si < abi_vtable.SVC_COUNT {
+        tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
+        si += 1u32
+    }
+    let built = match build_slot_vtable(
+        slot,
+        granted,
+        ldr.host_ctx,
+        host_caps_mask,
+        mc_code,
+        tramps,
+        0u64,
+        0u64,
+    ) {
+        .Some(pair) => move pair,
+        .None => {
+            quarantine_slot(mut ldr, slot, "bmod service vtable validation failed")
+            sys.SysC.msys_dyn_retire_slot(slot)
+            return LOADER_ERR_VTABLE
+        },
+    }
+    let vt_bytes: [u8; 152] = built.1
+    let vt_addr: u64 = RtC.mrt_vtable_addr(slot)
+    if vt_addr == 0u64 {
+        quarantine_slot(mut ldr, slot, "bmod vtable address unavailable")
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_VTABLE
+    }
+    sys.SysC.msys_mem_write(vt_addr, vt_bytes)
+
+    // Publish active capabilities before BMOD_OP_INIT so on_init may invoke granted services.
+    sync_slot_c_state(slot, true, false, granted)
+    trap_buf[0u64] = 0u8
+    let init_rc: i64 = sys.SysC.msys_dyn_call(slot, wire.BMOD_OP_INIT, frame_addr, vt_addr, mut trap_buf)
+    if trap_buf[0u64] != 0u8 || init_rc != 0i64 {
+        let msg: str = if trap_buf[0u64] != 0u8 {
+            cbuf_to_str(trap_buf)
+        } else {
+            "bmod BMOD_OP_INIT failed (${init_rc})"
+        }
+        quarantine_slot(mut ldr, slot, msg)
+        sys.SysC.msys_dyn_retire_slot(slot)
+        return LOADER_ERR_INIT
+    }
+
+    let idx: u64 = slot.to_u64()
+    if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
+        ldr.quarantined_count -= 1u32
+    }
+    ldr.slots[idx].active = true
+    ldr.slots[idx].quarantined = false
+    ldr.slots[idx].enabled = true
+    ldr.slots[idx].trap_count = 0u32
+    ldr.slots[idx].hooks_mask = hdr.hooks_mask
+    ldr.slots[idx].granted_caps = granted
+    ldr.slots[idx].mod_id_hash = hdr.mod_id_hash
+    ldr.slots[idx].dyn_slot = slot
+    ldr.slots[idx].vtable_bytes = vt_bytes
+    ldr.slots[idx].last_us = 0u32
+    ldr.slots[idx].trap_window_ns = [0u64; 3]
+    ldr.slots[idx].trap_window_len = 0u32
+    ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+    slot.to_i32()
+}
+
+/// Allocates the first free slot (`0..255`) and loads a `.bmod` shared library from `path`.
+///
+/// Returns the assigned slot index (`>= 0`) on success, or a negative `LOADER_ERR_*` code.
+pub fn load_bmod_file(
+    mut ldr: BmodLoader,
+    path: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+) -> i32 needs { sys.SysC, RtC } {
+    let .Some(slot) = loader_find_free_slot(ldr) else {
+        ldr.last_error = "load_bmod_file: all 256 mod slots are occupied"
+        return LOADER_ERR_INVALID
+    }
+    load_bmod_file_into(mut ldr, slot, path, frame_addr, allowed_caps, host_caps_mask, mc_code)
+}
+
+/// Dispatches `hook_bit` to every active, enabled, non-quarantined slot subscribed to it.
+///
+/// Records per-slot `last_us` timing and isolates trapping slots via `record_slot_trap`
+/// (quarantining after 3 traps in 60 seconds). Returns the bitwise OR of `wire.OUT_*` flags.
+pub fn dispatch_hook(
+    mut ldr: BmodLoader,
+    frame_addr: u64,
+    hook_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
+    if hook_bit == 0u64 || (ldr.active_hooks_mask & hook_bit) == 0u64 {
+        return 0u32
+    }
+    let out_flags: u32 = 0u32
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let n: u64 = ldr.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ldr.slots[i].active
+            && ldr.slots[i].enabled
+            && !ldr.slots[i].quarantined
+            && (ldr.slots[i].hooks_mask & hook_bit) != 0u64
+        {
+            let dslot: u32 = ldr.slots[i].dyn_slot
+            trap_buf[0u64] = 0u8
+            let t0: u64 = std.sys.Clock.now()
+            let rc: i64 = sys.SysC.msys_dyn_call(
+                dslot,
+                wire.BMOD_OP_DISPATCH,
+                frame_addr,
+                hook_bit,
+                mut trap_buf,
+            )
+            let t1: u64 = std.sys.Clock.now()
+            ldr.slots[i].last_us = loader_clamp_us(t0, t1)
+            if trap_buf[0u64] != 0u8 {
+                let msg: str = cbuf_to_str(trap_buf)
+                let _q: bool = record_slot_trap(mut ldr, i.to_u32(), t1, msg)
+            } else if rc > 0i64 {
+                out_flags = out_flags | (rc.to_u64() & BMOD_U32_MAX_U64).to_u32()
+            }
+        }
+        i += 1u64
+    }
+    out_flags
+}
+
+/// Retires every active dynamic `.bmod` slot and resets the 256-slot loader table.
+pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
+    let n: u64 = ldr.slots.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ldr.slots[i].active {
+            let dslot: u32 = ldr.slots[i].dyn_slot
+            if sys.SysC.msys_dyn_is_loaded(dslot) != 0i32 {
+                sys.SysC.msys_dyn_retire_slot(dslot)
+            }
+        }
+        ldr.slots[i] = bmod_slot_empty()
+        i += 1u64
+    }
+    ldr.active_hooks_mask = 0u64
+    ldr.quarantined_count = 0u32
+    RtC.mrt_slot_caps_reset_all()
+}
+
+priv fn loader_is_bmod_filename(name: str) -> bool {
+    let raw: [u8] = name
+    prim.has_ext_ci(raw, ".bmod.dll")
+        || prim.has_ext_ci(raw, ".bmod.dylib")
+        || prim.has_ext_ci(raw, ".bmod.so")
+}
+
+/// Returns sorted regular-file names matching `*.{bmod.dll,bmod.dylib,bmod.so}` inside `mods_dir`.
+///
+/// Ignores directories, symlinks, and missing directories cleanly.
+pub fn list_bmod_files_sorted(mods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    if mods_dir.len() == 0u64 {
+        return out
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind == std.sys.FileKind.File && loader_is_bmod_filename(entries[i].name) {
+            out.push(entries[i].name.clone())
+        }
+        i += 1u64
+    }
+    out.sort()
+    out
+}
+
+/// Scans `<game_dir>/mods/*.{bmod.dll,bmod.dylib,bmod.so}` in sorted order and loads
+/// every entry matching the active host OS dynamic-library suffix.
+///
+/// Returns the number of `.bmod` libraries loaded successfully.
+pub fn scan_and_load_mods_dir(
+    mut ldr: BmodLoader,
+    game_dir: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+) -> u32 needs { sys.SysC, std.sys.Fs, RtC } {
+    if game_dir.len() == 0u64 {
+        return 0u32
+    }
+    let mods_dir: str = path_join(game_dir, BMOD_MODS_LEAF)
+    let names: Vec<str> = list_bmod_files_sorted(mods_dir)
+    let host_ext: str = loader_host_bmod_ext()
+    let host_ext_b: [u8] = host_ext
+    let loaded: u32 = 0u32
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nb: [u8] = names[i]
+        if prim.has_ext_ci(nb, host_ext_b) {
+            let full: str = path_join(mods_dir, names[i])
+            let rc: i32 = load_bmod_file(mut ldr, full, frame_addr, allowed_caps, host_caps_mask, mc_code)
+            if rc >= 0i32 {
+                loaded += 1u32
+            }
+        }
+        i += 1u64
+    }
+    loaded
+}
+
+priv fn locate_clot_bmod_subtable(clot_addr: u64, clot_len: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let plat_cc: u32 = loader_host_fourcc()
+    if clot_locate_bin_subtable(clot_addr, clot_len, plat_cc) is .Some(hit) {
+        return .Some(hit)
+    }
+    if plat_cc != FOURCC_BMOD {
+        if clot_locate_bin_subtable(clot_addr, clot_len, FOURCC_BMOD) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+priv fn stream_blake3_region(addr: u64, len: u64) -> [u8; 32] needs { sys.SysC } {
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    let chunk: [u8; 65536] = [0u8; 65536]
+    let off: u64 = 0u64
+    while off < len {
+        let rem: u64 = len - off
+        let take: u64 = if rem < CLOT_STREAM_CHUNK_BYTES { rem } else { CLOT_STREAM_CHUNK_BYTES }
+        sys.SysC.msys_mem_copy(addr + off, mut chunk[0u64..take])
+        hasher.update(chunk[0u64..take])
+        off += take
+    }
+    hasher.finish()
+}
+
+priv fn write_region_to_file_atomic(addr: u64, len: u64, out_path: str) -> bool needs { sys.SysC, std.sys.Fs } {
+    let tmp_path: str = "${out_path}.tmp"
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let chunk: [u8; 65536] = [0u8; 65536]
+    let off: u64 = 0u64
+    let ok: bool = true
+    while off < len {
+        let rem: u64 = len - off
+        let take: u64 = if rem < CLOT_STREAM_CHUNK_BYTES { rem } else { CLOT_STREAM_CHUNK_BYTES }
+        sys.SysC.msys_mem_copy(addr + off, mut chunk[0u64..take])
+        let wrote: bool = try {
+            std.sys.Fs.write_all(fd, chunk[0u64..take])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            ok = false
+            break
+        }
+        off += take
+    }
+    let closed: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok || !closed {
+        let _rm: bool = try {
+            std.sys.Fs.remove(tmp_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        return false
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp_path, out_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _rm_dst: bool = try {
+                std.sys.Fs.remove(out_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            try {
+                std.sys.Fs.rename(tmp_path, out_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+    if !renamed {
+        let _rm_tmp: bool = try {
+            std.sys.Fs.remove(tmp_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    renamed
+}
+
+/// Checks `SECT_BIN_TABLES` of a `.clot` image at `(clot_addr, clot_len)` for a
+/// platform-matching `"BWIN"` / `"BMAC"` / `"BLNX"` (or fallback `"BMOD"`) subtable
+/// and caches it under `cache_dir` as `clot_<clot_slot>_<blake3_16><ext>`.
+///
+/// Reuses an existing cached file when its byte size already matches. Returns `.None`
+/// when no matching subtable exists, inputs are invalid, or caching fails.
+pub fn extract_clot_bmod_from_region(
+    clot_addr: u64,
+    clot_len: u64,
+    clot_slot: u32,
+    cache_dir: str,
+) -> Option<str> needs { sys.SysC, std.sys.Fs } {
+    if clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR || cache_dir.len() == 0u64 {
+        return .None
+    }
+    let .Some((sub_addr, sub_len)) = locate_clot_bmod_subtable(clot_addr, clot_len) else {
+        return .None
+    }
+    if sub_addr == 0u64 || sub_len == 0u64 {
+        return .None
+    }
+    let digest: [u8; 32] = stream_blake3_region(sub_addr, sub_len)
+    let tag: str = loader_hex_prefix_16(digest)
+    let ext: str = loader_host_lib_ext()
+    let fname: str = "clot_${clot_slot}_${tag}${ext}"
+    let out_path: str = path_join(cache_dir, fname)
+
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok {
+        return .None
+    }
+    let already_cached: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(out_path)?
+        st.kind == std.sys.FileKind.File && st.len == sub_len
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !already_cached {
+        if !write_region_to_file_atomic(sub_addr, sub_len, out_path) {
+            return .None
+        }
+    }
+    .Some(move out_path)
+}
+
+/// Checks `SECT_BIN_TABLES` of mounted `clot_slot` (`0..15`) for `"BWIN"` / `"BMAC"` /
+/// `"BLNX"` (or fallback `"BMOD"`), caches the extracted library under `cache_dir`
+/// (typically `<game_dir>/.marrow/cache/`), and loads it into `ldr`.
+///
+/// Returns the assigned mod slot (`>= 0`) on success, `LOADER_ERR_NOT_FOUND` (`-1`) if
+/// no embedded `.bmod` subtable is present, or a negative `LOADER_ERR_*` code on failure.
+pub fn extract_and_load_clot_bmod(
+    mut ldr: BmodLoader,
+    clot_slot: u32,
+    cache_dir: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+) -> i32 needs { sys.SysC, std.sys.Fs, RtC } {
+    if clot_slot >= MAX_MMAP_SLOTS || cache_dir.len() == 0u64 {
+        return LOADER_ERR_NOT_FOUND
+    }
+    let addr: u64 = sys.SysC.msys_mmap_addr(clot_slot)
+    let len: u64 = sys.SysC.msys_mmap_len(clot_slot)
+    if addr == 0u64 || len < CLOT_HEADER_AND_DIR {
+        return LOADER_ERR_NOT_FOUND
+    }
+    let .Some(cached_path) = extract_clot_bmod_from_region(addr, len, clot_slot, cache_dir) else {
+        return LOADER_ERR_NOT_FOUND
+    }
+    load_bmod_file(mut ldr, cached_path, frame_addr, allowed_caps, host_caps_mask, mc_code)
+}
+
+/// Pure capability-checked core of `mrt_svc_dispatch` using `abi_vtable.op_is_allowed`.
+///
+/// Verifies slot bounds, active/quarantine state, capability authorization, and
+/// non-null input/output buffers before dispatching `(svc_id, op)`.
+pub fn svc_dispatch_checked(
+    svc_id: u32,
+    granted_caps: u64,
+    slot_flags: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    let _ctx: u64 = host_ctx
+    if mod_slot >= MAX_MOD_SLOTS {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    let active: bool = (slot_flags & BMOD_SLOT_FLAG_ACTIVE) != 0u32
+    let quarantined: bool = (slot_flags & BMOD_SLOT_FLAG_QUARANTINED) != 0u32
+    if !active || quarantined {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if !abi_vtable.op_is_allowed(svc_id, granted_caps) {
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if (in_len > 0u32 && in_ptr == 0u64) || (out_cap > 0u32 && out_ptr == 0u64) {
+        return abi_vtable.SVC_ERR_BAD_ARG
+    }
+    if svc_id == abi_vtable.SVC_CORE && op == BMOD_SVC_CORE_OP_VERSION {
+        if out_cap > 0u32 && out_cap < 4u32 {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        if out_cap >= 4u32 {
+            let ver_buf: [u8; 4] = [0u8; 4]
+            wire.put_u32_le(mut ver_buf, 0u64, abi_vtable.ABI_VTABLE_VERSION)
+            sys.SysC.msys_mem_write(out_ptr, ver_buf)
+        }
+        return abi_vtable.SVC_ERR_OK
+    }
+    abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Exported C-ABI service dispatch hub invoked by the 11 per-service vtable trampolines.
+///
+/// Re-checks `abi_vtable.op_is_allowed(svc_id, slot.granted_caps)` against the
+/// runtime C-side capability table (avoiding re-entrant acquisition of `RtC.mrt_lock`
+/// while inside `rt_dispatch` or `BMOD_OP_INIT`).
+@export("mrt_svc_dispatch")
+pub fn mrt_svc_dispatch(
+    svc_id: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 {
+    provide { sys.SysC, RtC } {
+        let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
+        let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
+        svc_dispatch_checked(
+            svc_id,
+            granted,
+            flags,
+            host_ctx,
+            mod_slot,
+            op,
+            in_ptr,
+            in_len,
+            out_ptr,
+            out_cap,
+        )
+    }
+}

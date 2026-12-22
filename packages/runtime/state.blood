@@ -18,8 +18,11 @@ pub const LASERIO_MOD_SLOT: u32 = 7u32
 /// Maximum number of runtime mod slots (built-in `0..7` plus dynamic overrides).
 pub const MAX_MOD_SLOTS: u32 = 256u32
 
-/// Maximum `.clot` byte length verified in memory during `marrow_mmap_clot` (`128 MiB`).
-pub const MAX_CLOT_VERIFY_BYTES: u64 = 134217728u64
+/// Stack scratch chunk size in bytes used by streaming `.clot` BLAKE3 verification (`64 KiB`).
+pub const CLOT_STREAM_CHUNK_BYTES: u64 = 65536u64
+
+/// Maximum `SECT_CONTENT_DEFS` byte length copied into heap memory when merging or caching packs (`128 MiB`).
+pub const MAX_CONTENT_SECTION_BYTES: u64 = 134217728u64
 
 /// Maximum single raw string slice length accepted across the C ABI (`1 MiB`).
 pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
@@ -67,6 +70,45 @@ pub shareable extern service RtC {
     fn mrt_free(addr: u64) = "mrt_free"
     /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
     fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
+    /// Returns the 8-byte-aligned off-heap base address of the 152-byte vtable for `slot` (`0..255`).
+    fn mrt_vtable_addr(slot: u32) -> u64 = "mrt_vtable_addr"
+    /// Updates the lock-free capability bitmask and active/quarantine flags for `slot` (`0..255`).
+    fn mrt_slot_caps_set(slot: u32, caps: u64, flags: u32) = "mrt_slot_caps_set"
+    /// Reads the lock-free granted capability bitmask for `slot` (`0..255`).
+    fn mrt_slot_caps_get(slot: u32) -> u64 = "mrt_slot_caps_get"
+    /// Reads the lock-free active/quarantine flag bits for `slot` (`0..255`).
+    fn mrt_slot_flags_get(slot: u32) -> u32 = "mrt_slot_flags_get"
+    /// Zeroes all 256 slot capability masks, flags, and off-heap vtable buffers.
+    fn mrt_slot_caps_reset_all() = "mrt_slot_caps_reset_all"
+    /// Returns the C trampoline function pointer for service group `svc_id` (`0..10`), or `0`.
+    fn mrt_svc_trampoline_addr(svc_id: u32) -> u64 = "mrt_svc_trampoline_addr"
+    /// Initializes or clears the runtime's supplemental OpenGL extension pointers after `msys_gl_init`.
+    fn mrt_gl_init_ext(loader_fn: u64, ok: i32) = "mrt_gl_init_ext"
+    /// Calls `glGetError` when initialized, or returns `0` (`GL_NO_ERROR`).
+    fn mrt_gl_get_error() -> u32 = "mrt_gl_get_error"
+    /// Calls `glViewport(x, y, w, h)` when initialized and dimensions are non-negative.
+    fn mrt_gl_viewport(x: i32, y: i32, w: i32, h: i32) = "mrt_gl_viewport"
+    /// Sets a `float` uniform `name` on `prog` without clobbering `GL_CURRENT_PROGRAM`.
+    fn mrt_gl_uniform1f(prog: u32, name: [u8], val: f32) = "mrt_gl_uniform1f"
+    /// Sets a `vec2` uniform `name` on `prog` without clobbering `GL_CURRENT_PROGRAM`.
+    fn mrt_gl_uniform2f(prog: u32, name: [u8], x: f32, y: f32) = "mrt_gl_uniform2f"
+    /// Blits an arbitrary rectangle between `src_fbo` and `dst_fbo`, preserving bindings and scissor state.
+    fn mrt_gl_blit_fbo(
+        src_fbo: u32,
+        dst_fbo: u32,
+        src_x0: i32,
+        src_y0: i32,
+        src_x1: i32,
+        src_y1: i32,
+        dst_x0: i32,
+        dst_y0: i32,
+        dst_x1: i32,
+        dst_y1: i32,
+        mask: u32,
+        filter: u32,
+    ) = "mrt_gl_blit_fbo"
+    /// Binds `fbo` to `GL_READ_FRAMEBUFFER` and returns the previous binding (or `0` if uninitialized).
+    fn mrt_gl_swap_read_fbo(fbo: u32) -> u32 = "mrt_gl_swap_read_fbo"
 }
 
 /// Compact per-mod metadata snapshot exposed to `marrow.Host` and `QUERY_MOD_LIST_JSON`.
@@ -268,6 +310,8 @@ pub struct RuntimeCore {
     pub host_flags: u32
     /// Absolute path to the Minecraft game directory.
     pub game_dir: str
+    /// Absolute path to the active Minecraft world save directory (for `.msav` persistence).
+    pub world_dir: str
     /// Configured `.clot` path for slot 0 (may be set before `marrow_init`).
     pub clot_path: str
     /// Configured `.clot` paths across slots `0..15` (slot `0` mirrors `clot_path`).
@@ -384,6 +428,16 @@ pub struct RuntimeCore {
     pub prev_target_block_id: u32
     /// Monotonic nanosecond timestamp captured at `HOOK_FRAME_BEGIN` (`0` when unset).
     pub frame_begin_ns: u64
+    /// Live dimension-aware chunk, entity, player, and port mirror (zero `SimState`).
+    pub world_mirror: world_mirror.WorldMirror
+    /// Canonical interned item-component metadata table referenced by mirrored stacks.
+    pub components: component.ComponentInternTable
+    /// 256-slot dirty-mod bitmask driving atomic `.msav` world save commits.
+    pub dirty_saves: save.DirtySaveTracker
+    /// 256-slot in-memory world blob store persisted under `<world_dir>/data/marrow/`.
+    pub save_blobs: WorldSaveBlobs
+    /// Generic 256-slot `abi_vtable` dynamic `.bmod` loader.
+    pub loader: BmodLoader
     /// Active loopback agent control server.
     pub agent: agent.AgentServer
 }
@@ -596,6 +650,7 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         config_flags: 0u32,
         host_flags: 0u32,
         game_dir: "",
+        world_dir: "",
         clot_path: "",
         clot_paths: empty_clot_paths(),
         agent_port_hint: 0u32,
@@ -654,6 +709,11 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         bot_hotbar_key: 0u32,
         prev_target_block_id: 0u32,
         frame_begin_ns: 0u64,
+        world_mirror: world_mirror.WorldMirror.new(),
+        components: component.ComponentInternTable.new(),
+        dirty_saves: save.DirtySaveTracker.new(),
+        save_blobs: WorldSaveBlobs.new(),
+        loader: BmodLoader.new(),
         agent: agent.new_offline("", "26.1.2", "", 0u32),
     }
     core.agent.mod_enabled[EMBER_MOD_SLOT.to_u64()] = false
@@ -1341,7 +1401,7 @@ pub fn sync_bridge_content_pack(mut b: HostBridge) needs { sys.SysC } {
         let len: u64 = b.clot_lens[si]
         if addr != 0u64 && len != 0u64 {
             if clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) is .Some((sec_off, _elem, byte_len)) {
-                if byte_len > 0u64 && byte_len <= MAX_CLOT_VERIFY_BYTES {
+                if byte_len > 0u64 && byte_len <= MAX_CONTENT_SECTION_BYTES {
                     let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
                     sys.SysC.msys_mem_copy(addr + sec_off, mut buf.view_of_mut())
                     if !have_primary {
@@ -1623,7 +1683,7 @@ pub fn compute_active_hooks(
     core: RuntimeCore,
     mods_meta: Vec<ModMeta>,
 ) -> u64 needs { sys.SysC } {
-    let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_FRAME_END | wire.HOOK_INPUT
+    let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_FRAME_END | wire.HOOK_INPUT | wire.HOOK_WORLD_LOAD | wire.HOOK_WORLD_SAVE | core.loader.active_hooks_mask
     let i: u32 = 0u32
     while i < MAX_MOD_SLOTS {
         let idx: u64 = i.to_u64()

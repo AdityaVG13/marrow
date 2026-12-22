@@ -1,0 +1,577 @@
+namespace runtime
+
+// Unit and integration tests for `gl_live.blood` (`LiveGlDispatch`), uncapped
+// 64 KiB streaming `.clot` digest verification (`DigestStream`), `loader.blood`
+// (`BmodLoader`, `BmodHeader` validation, capability-nulled vtables, trap
+// quarantine, `mods/` scanning, `.clot` `SECT_BIN_TABLES` extraction, and
+// `mrt_svc_dispatch`), and `world_live.blood` (`WorldMirror` queries and
+// atomic `.msav` / `.msav.bak` persistence).
+
+priv fn lt_build_multichunk_clot(payload_len: u64) -> Vec<u8> {
+    let data: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+    let i: u64 = 0u64
+    while i < payload_len {
+        data.push(((i * 31u64 + 17u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb, "marrow:big.bin", data.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn lt_build_bin_tables_clot(tag_a: u32, payload_a: [u8], tag_b: u32, payload_b: [u8]) -> Vec<u8> {
+    let count: u32 = if tag_b != 0u32 { 2u32 } else { 1u32 }
+    let dir_end: u64 = 16u64 + count.to_u64() * 16u64
+    let off_a: u32 = dir_end.to_u32()
+    let len_a: u32 = payload_a.len().to_u32()
+    let off_b: u32 = off_a + len_a
+    let len_b: u32 = payload_b.len().to_u32()
+    let bt: std.bytes.Bytes = std.bytes.Bytes.new()
+    bt.push_u32_le(count)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(0u32)
+    bt.push_u32_le(tag_a)
+    bt.push_u32_le(off_a)
+    bt.push_u32_le(len_a)
+    bt.push_u32_le(0u32)
+    if tag_b != 0u32 {
+        bt.push_u32_le(tag_b)
+        bt.push_u32_le(off_b)
+        bt.push_u32_le(len_b)
+        bt.push_u32_le(0u32)
+    }
+    bt.push_bytes(payload_a)
+    if tag_b != 0u32 {
+        bt.push_bytes(payload_b)
+    }
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_bin_tables(mut cb, bt.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn lt_rm_tree_quiet(dir: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lt_make_valid_header(hooks: u64, caps: u64, id_hash: u64) -> [u8; 88] {
+    let hdr: abi_vtable.BmodHeader = abi_vtable.bmod_header_empty()
+    hdr.hooks_mask = hooks
+    hdr.caps_required = caps
+    hdr.mod_id_hash = id_hash
+    hdr.fn_dispatch = 0x1000_0000u64
+    let out: [u8; 88] = [0u8; 88]
+    assert abi_vtable.bmod_header_encode(hdr, mut out)
+    out
+}
+
+test "live_gl_dispatch_no_context_safe_noop" {
+    provide { sys.SysC, RtC, LiveGlDispatch } {
+        let rc: i32 = gl_api.GlDispatch.init(0u64)
+        assert rc < 0i32
+        assert !gl_api.GlDispatch.ready()
+        assert gl_api.GlDispatch.get_error() == gl_api.GL_NO_ERROR
+        let vbuf: [u8; 64] = [0u8; 64]
+        assert gl_api.GlDispatch.vendor_info(mut vbuf) == -1i32
+        assert gl_api.GlDispatch.caps_mask() == 0u32
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.viewport(0i32, 0i32, 320i32, 240i32)
+        gl_api.GlDispatch.set_blend(1i32, gl_api.GL_SRC_ALPHA, gl_api.GL_ONE_MINUS_SRC_ALPHA, gl_api.GL_ONE, gl_api.GL_ZERO)
+        gl_api.GlDispatch.clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        gl_api.GlDispatch.clear_depth(1.0f32)
+        gl_api.GlDispatch.uniform_1i(0u32, "uTex", 0i32)
+        gl_api.GlDispatch.uniform_1f(0u32, "uTime", 1.5f32)
+        gl_api.GlDispatch.uniform_2f(0u32, "uRes", 1280.0f32, 720.0f32)
+        gl_api.GlDispatch.uniform_4f(0u32, "uCol", 1.0f32, 0.5f32, 0.25f32, 1.0f32)
+        assert gl_api.GlDispatch.create_tex2d_array(
+            16i32,
+            16i32,
+            4i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        ) == 0u32
+        let px: [u8; 16] = [0u8; 16]
+        gl_api.GlDispatch.upload_tex2d_array_layer(0u32, 0i32, 2i32, 2i32, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, px)
+        gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
+        gl_api.GlDispatch.blit_fbo(
+            0u32,
+            0u32,
+            0i32,
+            0i32,
+            4i32,
+            4i32,
+            0i32,
+            0i32,
+            4i32,
+            4i32,
+            gl_api.GL_COLOR_BUFFER_BIT,
+            gl_api.GL_NEAREST.to_u32(),
+        )
+        // Rejects offset/length exceeding i64.MAX without wrapping to negative.
+        assert gl_api.GlDispatch.map_buffer_range(
+            1u32,
+            gl_api.GL_ARRAY_BUFFER,
+            0x8000_0000_0000_0000u64,
+            16u64,
+            gl_api.GL_MAP_WRITE_BIT,
+        ) == 0u64
+        assert gl_api.GlDispatch.map_buffer_range(1u32, gl_api.GL_ARRAY_BUFFER, 0u64, 16u64, gl_api.GL_MAP_WRITE_BIT) == 0u64
+        assert gl_api.GlDispatch.unmap_buffer(1u32, gl_api.GL_ARRAY_BUFFER) == 0i32
+        gl_api.GlDispatch.flush_mapped_buffer_range(1u32, gl_api.GL_ARRAY_BUFFER, 0u64, 16u64)
+        assert gl_api.GlDispatch.pbo_begin_read(1u32, 0u32, 0i32, 0i32, 2i32, 2i32) == 0i32
+        assert gl_api.GlDispatch.pbo_map_read(1u32, mut px) == -1i32
+        gl_api.GlDispatch.restore_state()
+    }
+}
+
+test "clot_digest_stream_multichunk_and_tamper" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        // ~200 KiB payload exercises 3 full 64 KiB stack chunks plus a partial tail chunk.
+        let raw: Vec<u8> = lt_build_multichunk_clot(200_000u64)
+        assert raw.len() > CLOT_STREAM_CHUNK_BYTES * 3u64
+
+        let addr: u64 = test_alloc_copy(raw.view_of())
+        defer RtC.mrt_free(addr)
+
+        let hdr: [u8; 320] = [0u8; 320]
+        sys.SysC.msys_mem_copy(addr, mut hdr)
+        assert pack.verify_header_only(hdr, raw.len())
+        assert !pack.verify_header_only(hdr, raw.len() - 1u64)
+        assert stream_verify_clot_digest(addr, hdr, pack.total_bytes(hdr))
+        assert !stream_verify_clot_digest(0u64, hdr, pack.total_bytes(hdr))
+
+        // Flip a byte in the first chunk, middle chunk, and final tail chunk.
+        let offsets: [u64; 3] = [
+            400u64,
+            CLOT_STREAM_CHUNK_BYTES + 1024u64,
+            raw.len() - 7u64,
+        ]
+        let oi: u64 = 0u64
+        while oi < 3u64 {
+            let off: u64 = offsets[oi]
+            let orig: u8 = raw[off]
+            raw_write_u8(addr + off, orig ^ 0x80u8)
+            assert !stream_verify_clot_digest(addr, hdr, pack.total_bytes(hdr))
+            raw_write_u8(addr + off, orig)
+            oi += 1u64
+        }
+        assert stream_verify_clot_digest(addr, hdr, pack.total_bytes(hdr))
+
+        // Also mount from disk via mount_clot_core (zero 128 MiB cap, zero Vec<u8> full copy).
+        let dir: str = test_temp_subdir("lt-stream")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let p: str = path_join(dir, "big.clot")
+        std.sys.Fs.write_atomic(p, raw.view_of())?
+        let pb: [u8] = p
+        let core: RuntimeCore = RuntimeCore.new()
+        let mrc: i64 = mount_clot_core(mut core, 6u32, pb)
+        assert mrc == raw.len().to_i64()
+        assert core.clot_addrs[6u64] != 0u64 && core.clot_lens[6u64] == raw.len()
+        sys.SysC.msys_mmap_close(6u32)
+
+        // Truncated file fails closed with -10.
+        let trunc_p: str = path_join(dir, "trunc.clot")
+        std.sys.Fs.write_atomic(trunc_p, raw.view_of()[0u64..128u64])?
+        let tpb: [u8] = trunc_p
+        assert mount_clot_core(mut core, 6u32, tpb) == -10i64
+    }
+}
+
+test "bmod_loader_header_validation_vtable_nulling_and_quarantine" {
+    provide { sys.SysC, RtC } {
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+
+        let ldr: BmodLoader = BmodLoader.new()
+        assert ldr.slots.len() == 256u64
+        assert ldr.active_hooks_mask == 0u64
+        assert ldr.quarantined_count == 0u32
+
+        let allowed: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI | abi_vtable.SVC_BIT_DATA
+        let hooks: u64 = wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D
+        let valid_bytes: [u8; 88] = lt_make_valid_header(hooks, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI, 0xCAFEu64)
+
+        let ok_hdr = validate_bmod_header_for_slot(valid_bytes, allowed, abi_vtable.VALID_HOOKS_MASK)
+        assert ok_hdr.is_ok()
+
+        // Bad magic.
+        let bad_magic: [u8; 88] = valid_bytes
+        bad_magic[0u64] = 0u8
+        assert validate_bmod_header_for_slot(bad_magic, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e1)
+            && e1 == abi_vtable.VtableErr.BadMagic
+
+        // Bad ABI version.
+        let bad_ver: [u8; 88] = valid_bytes
+        wire.put_u32_le(mut bad_ver, abi_vtable.BMOD_OFF_ABI_VERSION, 99u32)
+        assert validate_bmod_header_for_slot(bad_ver, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e2)
+            && e2 == abi_vtable.VtableErr.BadVersion
+
+        // Bad struct size.
+        let bad_sz: [u8; 88] = valid_bytes
+        wire.put_u32_le(mut bad_sz, abi_vtable.BMOD_OFF_STRUCT_SIZE, 64u32)
+        assert validate_bmod_header_for_slot(bad_sz, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e3)
+            && e3 == abi_vtable.VtableErr.BadSize
+
+        // Non-zero reserved.
+        let bad_res: [u8; 88] = valid_bytes
+        wire.put_u32_le(mut bad_res, abi_vtable.BMOD_OFF_RESERVED, 1u32)
+        assert validate_bmod_header_for_slot(bad_res, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e4)
+            && e4 == abi_vtable.VtableErr.ReservedNonZero
+
+        // Null fn_dispatch.
+        let bad_fn: [u8; 88] = valid_bytes
+        wire.put_u64_le(mut bad_fn, abi_vtable.BMOD_OFF_FN_DISPATCH, 0u64)
+        assert validate_bmod_header_for_slot(bad_fn, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e5)
+            && e5 == abi_vtable.VtableErr.NullDispatch
+
+        // Unknown hook bit (bit 60 outside 0..44).
+        let bad_hook: [u8; 88] = valid_bytes
+        wire.put_u64_le(mut bad_hook, abi_vtable.BMOD_OFF_HOOKS_MASK, 1u64 << 60u64)
+        assert validate_bmod_header_for_slot(bad_hook, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e6)
+            && e6 == abi_vtable.VtableErr.UnknownHooks
+
+        // Denied capability (SVC_BIT_ADMIN requested when not in allowed).
+        let bad_cap: [u8; 88] = lt_make_valid_header(hooks, abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_ADMIN, 0xCAFEu64)
+        assert validate_bmod_header_for_slot(bad_cap, allowed, abi_vtable.VALID_HOOKS_MASK) is .Err(e7)
+            && e7 == abi_vtable.VtableErr.CapsDenied
+
+        // Build 152 B vtable and verify ungranted fn_*_call pointers are strictly nulled.
+        let tramps: [u64; 11] = [0u64; 11]
+        let si: u32 = 0u32
+        while si < abi_vtable.SVC_COUNT {
+            tramps[si.to_u64()] = RtC.mrt_svc_trampoline_addr(si)
+            assert tramps[si.to_u64()] != 0u64
+            si += 1u32
+        }
+        let granted: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        let .Some((vt, vt_bytes)) = build_slot_vtable(
+            3u32,
+            granted,
+            0x1234u64,
+            abi_vtable.SVC_ALL_MASK,
+            wire.MC_26_1_2,
+            tramps,
+            0x9999u64,
+            0u64,
+        ) else {
+            assert false
+            return
+        }
+        assert abi_vtable.vtable_validate_bytes(vt_bytes) == abi_vtable.VtableErr.Ok
+        assert vt.mod_slot == 3u32
+        assert vt.granted_caps == granted
+        assert vt.fn_core_call == tramps[abi_vtable.SVC_CORE.to_u64()]
+        assert vt.fn_ui_call == tramps[abi_vtable.SVC_UI.to_u64()]
+        assert vt.fn_input_call == 0u64
+        assert vt.fn_assets_call == 0u64
+        assert vt.fn_net_call == 0u64
+        assert vt.fn_admin_call == 0u64
+        assert vt.fn_gpu_call == 0u64
+        assert vt.fn_world_read_call == 0u64
+        assert vt.fn_world_write_call == 0u64
+        assert vt.fn_save_call == 0u64
+        assert vt.fn_data_call == 0u64
+        assert vt.fn_log_call == 0x9999u64
+
+        // Null trampoline for a granted service fails closed.
+        let bad_tramps: [u64; 11] = tramps
+        bad_tramps[abi_vtable.SVC_UI.to_u64()] = 0u64
+        assert build_slot_vtable(3u32, granted, 0u64, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2, bad_tramps, 0u64, 0u64).is_none()
+
+        // mrt_svc_dispatch double-checks granted_caps and quarantine state.
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        defer RtC.mrt_free(out_addr)
+        RtC.mrt_slot_caps_set(3u32, granted, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 0u32, 0u64, 0u32, out_addr, 4u32) == abi_vtable.SVC_ERR_OK
+        assert raw_read_u32(out_addr) == abi_vtable.ABI_VTABLE_VERSION
+        assert mrt_svc_dispatch(abi_vtable.SVC_ADMIN, 0u64, 3u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 0u32, 0u64, 4u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 999u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 999u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        // Trap quarantine: 2 traps stay active; traps older than 60s expire; 3 within 60s quarantine.
+        ldr.slots[3u64].active = true
+        ldr.slots[3u64].enabled = true
+        ldr.slots[3u64].hooks_mask = hooks
+        ldr.slots[3u64].granted_caps = granted
+        ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
+
+        assert !record_slot_trap(mut ldr, 3u32, 10_000_000_000u64, "t1")
+        assert !record_slot_trap(mut ldr, 3u32, 20_000_000_000u64, "t2")
+        assert !ldr.slots[3u64].quarantined
+        // Jump > 60s ahead: prior 2 traps age out.
+        assert !record_slot_trap(mut ldr, 3u32, 100_000_000_000u64, "t3-fresh")
+        assert !ldr.slots[3u64].quarantined
+        assert !record_slot_trap(mut ldr, 3u32, 110_000_000_000u64, "t4")
+        assert record_slot_trap(mut ldr, 3u32, 120_000_000_000u64, "t5-boom")
+        assert ldr.slots[3u64].quarantined
+        assert !ldr.slots[3u64].active
+        assert !ldr.slots[3u64].enabled
+        assert ldr.slots[3u64].trap_count == 5u32
+        assert ldr.quarantined_count == 1u32
+        assert ldr.active_hooks_mask == 0u64
+        // Service dispatch now denies the quarantined slot.
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, 0u32, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+
+        // Clear quarantine restores slot eligibility.
+        clear_slot_quarantine(mut ldr, 3u32)
+        assert !ldr.slots[3u64].quarantined
+        assert ldr.quarantined_count == 0u32
+
+        // Missing file load fails cleanly without panicking.
+        assert load_bmod_file(mut ldr, "", 0u64, allowed, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2) == LOADER_ERR_INVALID
+        assert load_bmod_file(
+            mut ldr,
+            "nonexistent_marrow_bmod_file_xyz.bmod.dll",
+            0u64,
+            allowed,
+            abi_vtable.SVC_ALL_MASK,
+            wire.MC_26_1_2,
+        ) == LOADER_ERR_DLOPEN
+    }
+}
+
+test "bmod_loader_scan_sorted_and_clot_extract" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("lt-scan")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let mods_dir: str = path_join(dir, "mods")
+        std.sys.Fs.make_dir_all(path_join(mods_dir, "subdir.bmod.dll"))?
+        std.sys.Fs.write_atomic(path_join(mods_dir, "z_mod.bmod.so"), "x")?
+        std.sys.Fs.write_atomic(path_join(mods_dir, "a_mod.bmod.dll"), "x")?
+        std.sys.Fs.write_atomic(path_join(mods_dir, "m_mod.bmod.dylib"), "x")?
+        std.sys.Fs.write_atomic(path_join(mods_dir, "readme.txt"), "x")?
+        std.sys.Fs.write_atomic(path_join(mods_dir, "plain.dll"), "x")?
+
+        let names: Vec<str> = list_bmod_files_sorted(mods_dir)
+        assert names.len() == 3u64
+        assert names[0u64] == "a_mod.bmod.dll"
+        assert names[1u64] == "m_mod.bmod.dylib"
+        assert names[2u64] == "z_mod.bmod.so"
+
+        // scan_and_load_mods_dir returns 0 on missing dir and skips corrupt dummy files cleanly.
+        let ldr: BmodLoader = BmodLoader.with_shadow_dir(path_join(dir, "shadow"))
+        assert scan_and_load_mods_dir(mut ldr, path_join(dir, "missing"), 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2) == 0u32
+        assert scan_and_load_mods_dir(mut ldr, dir, 0u64, abi_vtable.SVC_ALL_MASK, abi_vtable.SVC_ALL_MASK, wire.MC_26_1_2) == 0u32
+
+        // .clot SECT_BIN_TABLES extraction: host FourCC wins over generic BMOD; fallback to BMOD when absent.
+        let cache_dir: str = path_join(dir, ".marrow/cache")
+        let host_cc: u32 = loader_host_fourcc()
+        let both_clot: Vec<u8> = lt_build_bin_tables_clot(FOURCC_BMOD, "generic-bytes", host_cc, "platform-specific")
+        let both_addr: u64 = test_alloc_copy(both_clot.view_of())
+        defer RtC.mrt_free(both_addr)
+        let .Some(cached_p1) = extract_clot_bmod_from_region(both_addr, both_clot.len(), 2u32, cache_dir) else {
+            assert false
+            return
+        }
+        let read1: Vec<u8> = std.sys.Fs.read(cached_p1)?
+        assert bytes_to_str(read1.view_of()) == "platform-specific"
+        // Second call hits the same cached file path.
+        let .Some(cached_p1_again) = extract_clot_bmod_from_region(both_addr, both_clot.len(), 2u32, cache_dir) else {
+            assert false
+            return
+        }
+        assert cached_p1_again == cached_p1
+
+        let fallback_clot: Vec<u8> = lt_build_bin_tables_clot(FOURCC_BMOD, "fallback-bmod", 0u32, "")
+        let fb_addr: u64 = test_alloc_copy(fallback_clot.view_of())
+        defer RtC.mrt_free(fb_addr)
+        let .Some(cached_p2) = extract_clot_bmod_from_region(fb_addr, fallback_clot.len(), 0u32, cache_dir) else {
+            assert false
+            return
+        }
+        let read2: Vec<u8> = std.sys.Fs.read(cached_p2)?
+        assert bytes_to_str(read2.view_of()) == "fallback-bmod"
+    }
+}
+
+test "world_live_reads_real_world_mirror_blocks_raycast_light_and_slots" {
+    provide { sys.SysC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        let stone: u32 = 1u32
+        let grass: u32 = 2u32
+
+        // Load section (0, 4, 0) covering y = 64..79 with default sky light 15.
+        assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, stone)
+        assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 5i32, 65i32, 5i32, grass)
+        assert world_mirror.set_block_light_at(mut core.world_mirror.chunks, 0i32, 4i32, 64i32, 5i32, 11u8)
+        assert world_mirror.set_sky_light_at(mut core.world_mirror.chunks, 0i32, 4i32, 64i32, 5i32, 14u8)
+        assert world_mirror.set_biome_at(mut core.world_mirror.chunks, 0i32, 5i32, 64i32, 5i32, 27u32)
+
+        assert rt_world_get_block(core, 0i32, 5i32, 64i32, 5i32) == stone
+        assert rt_world_get_block(core, 0i32, 5i32, 65i32, 5i32) == grass
+        assert rt_world_get_block(core, 0i32, 5i32, 66i32, 5i32) == 0u32
+        // Different dimension remains air.
+        assert rt_world_get_block(core, -1i32, 5i32, 64i32, 5i32) == 0u32
+
+        let (bl, sl) = rt_world_light_at(core, 0i32, 4i32, 64i32, 5i32)
+        assert bl == 11u8 && sl == 14u8
+        assert rt_world_biome_at(core, 0i32, 5i32, 64i32, 5i32) == 27u32
+        assert rt_world_sees_sky(core, 0i32, 5i32, 66i32, 5i32)
+        assert world_mirror.set_block_with_opacity(mut core.world_mirror.chunks, 0i32, 5i32, 70i32, 5i32, stone, true)
+        assert !rt_world_sees_sky(core, 0i32, 5i32, 66i32, 5i32)
+
+        // Raycast east from (2.5, 64.5, 5.5) strikes stone at (5, 64, 5) on FACE_WEST.
+        let .Some(hit) = rt_world_raycast(core, 0i32, 2.5f64, 64.5f64, 5.5f64, 1.0f64, 0.0f64, 0.0f64, 10.0f64, false) else {
+            assert false
+            return
+        }
+        assert hit.x == 5i32 && hit.y == 64i32 && hit.z == 5i32
+        assert hit.state_id == stone
+        assert hit.face == world_mirror.FACE_WEST
+
+        // Raycast in opposite direction misses.
+        assert rt_world_raycast(core, 0i32, 2.5f64, 64.5f64, 5.5f64, -1.0f64, 0.0f64, 0.0f64, 10.0f64, false).is_none()
+
+        // Player inventory slot with interned ComponentInternTable metadata.
+        let patch: component.ComponentPatch = component.ComponentPatch.new()
+        patch.set(.Damage, component.encode_i32_payload(5i32).view_of())
+        let .Some(meta_id) = component.ComponentInternTable.intern_patch(mut core.components, patch) else {
+            assert false
+            return
+        }
+        assert meta_id != 0u32
+        let player: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(77u64, 1u64, 2u64, "Steve")
+        assert world_mirror.upsert_player(mut core.world_mirror.players, player)
+        let stack: world_mirror.MirrorStack = world_mirror.MirrorStack {
+            item_hash: 0xDEADu64,
+            count: 16i32,
+            max_stack: 64i32,
+            meta_id: meta_id,
+        }
+        assert world_mirror.set_player_slot(mut core.world_mirror.players, 77u64, 0u8, stack, 1u32)
+        let .Some(got_slot) = rt_world_player_slot(core, 77u64, 0u8) else {
+            assert false
+            return
+        }
+        assert got_slot.item_hash == 0xDEADu64 && got_slot.count == 16i32 && got_slot.meta_id == meta_id
+        assert rt_world_player_slot(core, 999u64, 0u8).is_none()
+
+        // Port mirror slot copy.
+        let ps: [world_mirror.PortSlotDesc; 1] = [
+            world_mirror.port_slot_item(0u16, world_mirror.PORT_DIR_BOTH, 0xBEEFu64, 32i64, 64i64, meta_id),
+        ]
+        assert world_mirror.set_port(mut core.world_mirror.ports, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, 1u32, ps)
+        let out_ports: [world_mirror.PortSlotDesc; 4] = [world_mirror.port_slot_empty(); 4]
+        let copied_n: u32 = rt_world_port_slots(core, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_UP, mut out_ports)
+        assert copied_n == 1u32
+        assert out_ports[0u64].resource_hash == 0xBEEFu64 && out_ports[0u64].amount == 32i64
+    }
+}
+
+test "world_live_save_load_roundtrip_and_backup_recovery" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("lt-save")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let world_dir: str = path_join(dir, "saves/test_world")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let core: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut core, 0u32, "laserio", 10u64, "v1-nodes")
+        assert rt_save_blob_put(mut core, 0u32, "laserio", 20u64, "v1-cards")
+        assert rt_save_blob_put(mut core, 5u32, "jei", 1u64, "bookmarks-1")
+        assert !rt_save_blob_put(mut core, 1u32, "../escape", 1u64, "bad")
+        assert save.DirtySaveTracker.dirty_count(core.dirty_saves) == 2u64
+
+        // Commit 1 (tick 100): creates .msav, clears dirty bits, leaves no .msav.tmp.
+        assert rt_save_world_blobs(mut core, world_dir, 100u64) == 2u32
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+        assert rt_save_world_blobs(mut core, world_dir, 101u64) == 0u32
+
+        let .Some(lp) = save.build_world_save_journal_paths(world_dir, "laserio") else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists(lp.primary)?
+        assert !std.sys.Fs.exists(lp.temp)?
+
+        // Commit 2 (tick 200): rotates tick-100 laserio.msav -> laserio.msav.bak.
+        assert rt_save_blob_put(mut core, 0u32, "laserio", 10u64, "v2-nodes-updated")
+        assert rt_save_world_blobs(mut core, world_dir, 200u64) == 1u32
+        assert std.sys.Fs.exists(lp.primary)?
+        assert std.sys.Fs.exists(lp.backup)?
+        assert !std.sys.Fs.exists(lp.temp)?
+
+        // Round-trip load into a brand new RuntimeCore.
+        let fresh: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut fresh, world_dir, 0u32, "laserio") == WORLD_LOAD_PRIMARY
+        let buf: [u8; 64] = [0u8; 64]
+        let n1: i64 = rt_save_blob_get(fresh, 0u32, 10u64, mut buf)
+        assert n1 == 16i64 && bytes_to_str(buf[0u64..16u64]) == "v2-nodes-updated"
+        let n2: i64 = rt_save_blob_get(fresh, 0u32, 20u64, mut buf)
+        assert n2 == 8i64 && bytes_to_str(buf[0u64..8u64]) == "v1-cards"
+
+        // Full directory scan load recovers jei into another fresh RuntimeCore.
+        let fresh_all: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut fresh_all, world_dir) == 2u32
+
+        // Corrupt primary laserio.msav -> pick_latest_valid_save automatically recovers .msav.bak (tick 100).
+        std.sys.Fs.write_atomic(lp.primary, "corrupted-msav-payload-bytes")?
+        let rec: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blob_slot(mut rec, world_dir, 0u32, "laserio") == WORLD_LOAD_BACKUP
+        let n3: i64 = rt_save_blob_get(rec, 0u32, 10u64, mut buf)
+        assert n3 == 8i64 && bytes_to_str(buf[0u64..8u64]) == "v1-nodes"
+    }
+}
+
+test "world_live_hook_dispatch_save_and_load" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        let dir: str = test_temp_subdir("lt-hook")
+        lt_rm_tree_quiet(dir)
+        defer lt_rm_tree_quiet(dir)
+        let world_dir: str = path_join(dir, "world")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u32(f_addr + wire.HF_MAGIC, wire.FRAME_MAGIC)
+        raw_write_u32(f_addr + wire.HF_ABI_VERSION, wire.ABI_VERSION.to_u32())
+        raw_write_u32(f_addr + wire.HF_MC_VERSION_ID, wire.MC_26_1_2)
+        raw_write_u64(f_addr + wire.HF_WORLD_TIME_TICKS, 500u64)
+
+        rt_shutdown()
+        assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+        assert test_set_cfg(0u64, "world_dir", world_dir) == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let mask: u64 = raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK)
+        assert (mask & wire.HOOK_WORLD_SAVE) != 0u64
+        assert (mask & wire.HOOK_WORLD_LOAD) != 0u64
+
+        // Stage a dirty blob on the live singleton core and flush via HOOK_WORLD_SAVE.
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        assert rt_save_blob_put(mut c0, 2u32, "mekanism", 42u64, "reactor-ok")
+        std.hot.box_put<RuntimeCore>(ch, move c0)
+
+        let _f1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_SAVE)
+
+        // Wipe in-memory bucket and reload via HOOK_WORLD_LOAD.
+        let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        assert !save.DirtySaveTracker.any_dirty(c1.dirty_saves)
+        c1.save_blobs.buckets[2u64].clear()
+        std.hot.box_put<RuntimeCore>(ch, move c1)
+
+        let _f2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD)
+        let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        defer std.hot.box_put<RuntimeCore>(ch, move c2)
+        let buf: [u8; 32] = [0u8; 32]
+        let got: i64 = rt_save_blob_get(c2, 2u32, 42u64, mut buf)
+        assert got == 10i64 && bytes_to_str(buf[0u64..10u64]) == "reactor-ok"
+        assert c2.world_mirror.world_time == 500i64
+    }
+}

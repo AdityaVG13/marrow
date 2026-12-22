@@ -1,5 +1,13 @@
-/* Minimal cross-platform C11 handle table, mutex, and serialization scratch buffer
- * for marrow/runtime. Statically initialized so no DllMain teardown runs on exit. */
+/* Minimal cross-platform C11 handle table, mutex, scratch buffer, 256-slot
+ * bmod service vtable/trampoline backing, and OpenGL extension helpers for
+ * marrow/runtime. Statically initialized so no DllMain teardown runs on exit. */
+
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -9,16 +17,26 @@
 #ifdef _WIN32
 #include <windows.h>
 static SRWLOCK g_mrt_lock = SRWLOCK_INIT;
+#define MRT_GLAPI __stdcall
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 static pthread_mutex_t g_mrt_lock = PTHREAD_MUTEX_INITIALIZER;
+#define MRT_GLAPI
 #endif
 
-#define MRT_SLOT_COUNT 8
-#define MRT_SCRATCH_CAP 65536
+#define MRT_SLOT_COUNT 8u
+#define MRT_SCRATCH_CAP 65536u
+#define MRT_MOD_SLOTS 256u
+#define MRT_VTABLE_WORDS 19u /* 19 * 8 = 152 bytes */
+#define MRT_SVC_COUNT 11u
+#define MRT_SVC_ERR_DENIED (-1)
 
 static uint64_t g_mrt_slots[MRT_SLOT_COUNT];
 static uint8_t g_mrt_scratch[MRT_SCRATCH_CAP];
+static uint64_t g_mrt_vtables[MRT_MOD_SLOTS][MRT_VTABLE_WORDS];
+static uint64_t g_mrt_slot_caps[MRT_MOD_SLOTS];
+static uint32_t g_mrt_slot_flags[MRT_MOD_SLOTS];
 
 void mrt_lock(void) {
 #ifdef _WIN32
@@ -37,7 +55,7 @@ void mrt_unlock(void) {
 }
 
 uint64_t mrt_slot_get(uint32_t idx) {
-    if (idx >= MRT_SLOT_COUNT) return 0;
+    if (idx >= MRT_SLOT_COUNT) return 0u;
     return g_mrt_slots[idx];
 }
 
@@ -55,22 +73,390 @@ uint64_t mrt_scratch_cap(void) {
 }
 
 uint64_t mrt_alloc_zero(uint64_t bytes) {
-    if (bytes == 0) return 0;
+    if (bytes == 0u) return 0u;
 #if UINT64_MAX > SIZE_MAX
-    if (bytes > (uint64_t)SIZE_MAX) return 0;
+    if (bytes > (uint64_t)SIZE_MAX) return 0u;
 #endif
-    void *p = calloc(1, (size_t)bytes);
+    void *p = calloc(1u, (size_t)bytes);
     return (uint64_t)(uintptr_t)p;
 }
 
 void mrt_free(uint64_t addr) {
-    if (addr != 0) free((void *)(uintptr_t)addr);
+    if (addr != 0u) free((void *)(uintptr_t)addr);
 }
 
 void mrt_mem_copy_raw(uint64_t dst_addr, uint64_t src_addr, uint64_t len) {
-    if (dst_addr == 0 || src_addr == 0 || len == 0 || dst_addr == src_addr) return;
+    if (dst_addr == 0u || src_addr == 0u || len == 0u || dst_addr == src_addr) return;
 #if UINT64_MAX > SIZE_MAX
     if (len > (uint64_t)SIZE_MAX) return;
 #endif
     memmove((void *)(uintptr_t)dst_addr, (const void *)(uintptr_t)src_addr, (size_t)len);
+}
+
+/* -------------------------------------------------------------------------
+ * 256-slot vtable backing & lock-free capability double-check state
+ * ------------------------------------------------------------------------- */
+
+uint64_t mrt_vtable_addr(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return 0u;
+    return (uint64_t)(uintptr_t)&g_mrt_vtables[slot][0];
+}
+
+void mrt_slot_caps_set(uint32_t slot, uint64_t caps, uint32_t flags) {
+    if (slot >= MRT_MOD_SLOTS) return;
+    g_mrt_slot_caps[slot] = caps;
+    g_mrt_slot_flags[slot] = flags;
+}
+
+uint64_t mrt_slot_caps_get(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return 0u;
+    return g_mrt_slot_caps[slot];
+}
+
+uint32_t mrt_slot_flags_get(uint32_t slot) {
+    if (slot >= MRT_MOD_SLOTS) return 0u;
+    return g_mrt_slot_flags[slot];
+}
+
+void mrt_slot_caps_reset_all(void) {
+    memset(g_mrt_slot_caps, 0, sizeof(g_mrt_slot_caps));
+    memset(g_mrt_slot_flags, 0, sizeof(g_mrt_slot_flags));
+    memset(g_mrt_vtables, 0, sizeof(g_mrt_vtables));
+}
+
+typedef int32_t (*mrt_svc_dispatch_fn)(
+    uint32_t svc_id,
+    uint64_t host_ctx,
+    uint32_t mod_slot,
+    uint32_t op,
+    uint64_t in_ptr,
+    uint32_t in_len,
+    uint64_t out_ptr,
+    uint32_t out_cap
+);
+
+static mrt_svc_dispatch_fn g_mrt_svc_dispatch = NULL;
+
+static mrt_svc_dispatch_fn mrt_resolve_svc_dispatch(void) {
+    if (g_mrt_svc_dispatch != NULL) {
+        return g_mrt_svc_dispatch;
+    }
+    mrt_svc_dispatch_fn resolved = NULL;
+#ifdef _WIN32
+    HMODULE hm = NULL;
+    if (GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCSTR)(uintptr_t)&mrt_resolve_svc_dispatch,
+        &hm
+    ) && hm != NULL) {
+        FARPROC fp = GetProcAddress(hm, "mrt_svc_dispatch");
+        if (fp != NULL) {
+            memcpy(&resolved, &fp, sizeof(resolved));
+        }
+    }
+#else
+    void *sym = NULL;
+    Dl_info info;
+    if (dladdr((const void *)(uintptr_t)&mrt_resolve_svc_dispatch, &info) != 0 && info.dli_fname != NULL) {
+        void *self = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+        if (self != NULL) {
+            sym = dlsym(self, "mrt_svc_dispatch");
+            (void)dlclose(self);
+        }
+    }
+    if (sym == NULL) {
+        sym = dlsym(RTLD_DEFAULT, "mrt_svc_dispatch");
+    }
+    if (sym != NULL) {
+        memcpy(&resolved, &sym, sizeof(resolved));
+    }
+#endif
+    if (resolved != NULL) {
+        g_mrt_svc_dispatch = resolved;
+    }
+    return resolved;
+}
+
+static int32_t mrt_svc_forward(
+    uint32_t svc_id,
+    uint64_t host_ctx,
+    uint32_t mod_slot,
+    uint32_t op,
+    uint64_t in_ptr,
+    uint32_t in_len,
+    uint64_t out_ptr,
+    uint32_t out_cap
+) {
+    mrt_svc_dispatch_fn fn = mrt_resolve_svc_dispatch();
+    if (fn == NULL) return MRT_SVC_ERR_DENIED;
+    return fn(svc_id, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap);
+}
+
+#define MRT_DEFINE_SVC_TRAMP(ID)                                                      \
+    static int32_t mrt_svc_tramp_##ID(                                                \
+        uint64_t host_ctx, uint32_t mod_slot, uint32_t op,                            \
+        uint64_t in_ptr, uint32_t in_len, uint64_t out_ptr, uint32_t out_cap          \
+    ) {                                                                               \
+        return mrt_svc_forward(ID##u, host_ctx, mod_slot, op, in_ptr, in_len, out_ptr, out_cap); \
+    }
+
+MRT_DEFINE_SVC_TRAMP(0)
+MRT_DEFINE_SVC_TRAMP(1)
+MRT_DEFINE_SVC_TRAMP(2)
+MRT_DEFINE_SVC_TRAMP(3)
+MRT_DEFINE_SVC_TRAMP(4)
+MRT_DEFINE_SVC_TRAMP(5)
+MRT_DEFINE_SVC_TRAMP(6)
+MRT_DEFINE_SVC_TRAMP(7)
+MRT_DEFINE_SVC_TRAMP(8)
+MRT_DEFINE_SVC_TRAMP(9)
+MRT_DEFINE_SVC_TRAMP(10)
+#undef MRT_DEFINE_SVC_TRAMP
+
+typedef int32_t (*mrt_svc_call_fn)(
+    uint64_t, uint32_t, uint32_t, uint64_t, uint32_t, uint64_t, uint32_t
+);
+
+static const mrt_svc_call_fn g_mrt_svc_tramps[MRT_SVC_COUNT] = {
+    mrt_svc_tramp_0,
+    mrt_svc_tramp_1,
+    mrt_svc_tramp_2,
+    mrt_svc_tramp_3,
+    mrt_svc_tramp_4,
+    mrt_svc_tramp_5,
+    mrt_svc_tramp_6,
+    mrt_svc_tramp_7,
+    mrt_svc_tramp_8,
+    mrt_svc_tramp_9,
+    mrt_svc_tramp_10,
+};
+
+uint64_t mrt_svc_trampoline_addr(uint32_t svc_id) {
+    if (svc_id >= MRT_SVC_COUNT) return 0u;
+    uintptr_t addr = 0u;
+    mrt_svc_call_fn fn = g_mrt_svc_tramps[svc_id];
+    memcpy(&addr, &fn, sizeof(addr));
+    return (uint64_t)addr;
+}
+
+/* -------------------------------------------------------------------------
+ * Minimal OpenGL extension helpers for GlDispatch methods absent from sys
+ * (get_error, viewport, uniform_1f, uniform_2f, blit_fbo, read-FBO swap).
+ * ------------------------------------------------------------------------- */
+
+#define MRT_GL_SCISSOR_TEST 0x0C11u
+#define MRT_GL_CURRENT_PROGRAM 0x8B8Du
+#define MRT_GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6u
+#define MRT_GL_READ_FRAMEBUFFER 0x8CA8u
+#define MRT_GL_DRAW_FRAMEBUFFER 0x8CA9u
+#define MRT_GL_READ_FRAMEBUFFER_BINDING 0x8CAAu
+
+typedef void *(*mrt_gl_loader_fn)(const char *name);
+typedef uint32_t (MRT_GLAPI *mrt_gl_get_error_fn)(void);
+typedef void (MRT_GLAPI *mrt_gl_viewport_fn)(int32_t x, int32_t y, int32_t w, int32_t h);
+typedef int32_t (MRT_GLAPI *mrt_gl_get_unif_loc_fn)(uint32_t prog, const char *name);
+typedef void (MRT_GLAPI *mrt_gl_get_integerv_fn)(uint32_t pname, int32_t *data);
+typedef void (MRT_GLAPI *mrt_gl_use_program_fn)(uint32_t prog);
+typedef void (MRT_GLAPI *mrt_gl_uniform1f_fn)(int32_t loc, float v0);
+typedef void (MRT_GLAPI *mrt_gl_uniform2f_fn)(int32_t loc, float v0, float v1);
+typedef void (MRT_GLAPI *mrt_gl_prog_uniform1f_fn)(uint32_t prog, int32_t loc, float v0);
+typedef void (MRT_GLAPI *mrt_gl_prog_uniform2f_fn)(uint32_t prog, int32_t loc, float v0, float v1);
+typedef void (MRT_GLAPI *mrt_gl_bind_fbo_fn)(uint32_t target, uint32_t fbo);
+typedef uint8_t (MRT_GLAPI *mrt_gl_is_enabled_fn)(uint32_t cap);
+typedef void (MRT_GLAPI *mrt_gl_enable_fn)(uint32_t cap);
+typedef void (MRT_GLAPI *mrt_gl_disable_fn)(uint32_t cap);
+typedef void (MRT_GLAPI *mrt_gl_blit_fbo_fn)(
+    int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+    int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+    uint32_t mask, uint32_t filter
+);
+
+typedef struct MrtGlExt {
+    int32_t ready;
+    mrt_gl_get_error_fn GetError;
+    mrt_gl_viewport_fn Viewport;
+    mrt_gl_get_unif_loc_fn GetUniformLocation;
+    mrt_gl_get_integerv_fn GetIntegerv;
+    mrt_gl_use_program_fn UseProgram;
+    mrt_gl_uniform1f_fn Uniform1f;
+    mrt_gl_uniform2f_fn Uniform2f;
+    mrt_gl_prog_uniform1f_fn ProgramUniform1f;
+    mrt_gl_prog_uniform2f_fn ProgramUniform2f;
+    mrt_gl_bind_fbo_fn BindFramebuffer;
+    mrt_gl_is_enabled_fn IsEnabled;
+    mrt_gl_enable_fn Enable;
+    mrt_gl_disable_fn Disable;
+    mrt_gl_blit_fbo_fn BlitFramebuffer;
+} MrtGlExt;
+
+static MrtGlExt g_mrt_gl_ext;
+
+#ifdef _WIN32
+typedef PROC (WINAPI *mrt_wgl_gpa_fn)(LPCSTR name);
+#endif
+
+static void *mrt_gl_resolve(const char *name, mrt_gl_loader_fn user_loader, void *aux, void *ogl) {
+    void *p = NULL;
+    if (user_loader != NULL) {
+        p = user_loader(name);
+        if (p != NULL) return p;
+    }
+#ifdef _WIN32
+    if (aux != NULL) {
+        mrt_wgl_gpa_fn wgl_gpa = NULL;
+        memcpy(&wgl_gpa, &aux, sizeof(wgl_gpa));
+        PROC wp = wgl_gpa(name);
+        uintptr_t v = (uintptr_t)wp;
+        if (v != 0u && v != 1u && v != 2u && v != 3u && v != (uintptr_t)-1) {
+            return (void *)wp;
+        }
+    }
+    if (ogl != NULL) {
+        FARPROC fp = GetProcAddress((HMODULE)ogl, name);
+        if (fp != NULL) return (void *)fp;
+    }
+#else
+    if (aux != NULL) {
+        mrt_gl_loader_fn glx_gpa = NULL;
+        memcpy(&glx_gpa, &aux, sizeof(glx_gpa));
+        p = glx_gpa(name);
+        if (p != NULL) return p;
+    }
+    (void)ogl;
+    p = dlsym(RTLD_DEFAULT, name);
+#endif
+    return p;
+}
+
+void mrt_gl_init_ext(uint64_t loader_fn, int32_t ok) {
+    memset(&g_mrt_gl_ext, 0, sizeof(g_mrt_gl_ext));
+    if (ok == 0) return;
+
+    mrt_gl_loader_fn user_loader = NULL;
+    if (loader_fn != 0u && (uint64_t)(uintptr_t)loader_fn == loader_fn) {
+        uintptr_t addr = (uintptr_t)loader_fn;
+        memcpy(&user_loader, &addr, sizeof(user_loader));
+    }
+    void *aux = NULL;
+    void *ogl = NULL;
+#ifdef _WIN32
+    HMODULE hm = GetModuleHandleA("opengl32.dll");
+    ogl = (void *)hm;
+    if (hm != NULL) {
+        FARPROC wp = GetProcAddress(hm, "wglGetProcAddress");
+        if (wp != NULL) aux = (void *)wp;
+    }
+#elif !defined(__APPLE__)
+    aux = dlsym(RTLD_DEFAULT, "glXGetProcAddressARB");
+#endif
+
+#define MRT_LOAD_GL(field, sym) do {                                   \
+    void *fp_ = mrt_gl_resolve(sym, user_loader, aux, ogl);            \
+    if (fp_ != NULL) memcpy(&g_mrt_gl_ext.field, &fp_, sizeof(fp_));   \
+} while (0)
+    MRT_LOAD_GL(GetError, "glGetError");
+    MRT_LOAD_GL(Viewport, "glViewport");
+    MRT_LOAD_GL(GetUniformLocation, "glGetUniformLocation");
+    MRT_LOAD_GL(GetIntegerv, "glGetIntegerv");
+    MRT_LOAD_GL(UseProgram, "glUseProgram");
+    MRT_LOAD_GL(Uniform1f, "glUniform1f");
+    MRT_LOAD_GL(Uniform2f, "glUniform2f");
+    MRT_LOAD_GL(ProgramUniform1f, "glProgramUniform1f");
+    MRT_LOAD_GL(ProgramUniform2f, "glProgramUniform2f");
+    MRT_LOAD_GL(BindFramebuffer, "glBindFramebuffer");
+    MRT_LOAD_GL(IsEnabled, "glIsEnabled");
+    MRT_LOAD_GL(Enable, "glEnable");
+    MRT_LOAD_GL(Disable, "glDisable");
+    MRT_LOAD_GL(BlitFramebuffer, "glBlitFramebuffer");
+#undef MRT_LOAD_GL
+    g_mrt_gl_ext.ready = 1;
+}
+
+uint32_t mrt_gl_get_error(void) {
+    if (!g_mrt_gl_ext.ready || !g_mrt_gl_ext.GetError) return 0u;
+    return g_mrt_gl_ext.GetError();
+}
+
+void mrt_gl_viewport(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!g_mrt_gl_ext.ready || !g_mrt_gl_ext.Viewport || w < 0 || h < 0) return;
+    g_mrt_gl_ext.Viewport(x, y, w, h);
+}
+
+static int32_t mrt_gl_unif_loc(uint32_t prog, const uint8_t *name, size_t name_len) {
+    if (!g_mrt_gl_ext.ready || !g_mrt_gl_ext.GetUniformLocation) return -1;
+    if (prog == 0u || !name || name_len == 0u || name_len >= 256u) return -1;
+    char buf[256];
+    for (size_t i = 0u; i < name_len; i++) {
+        if (name[i] == 0u) return -1;
+        buf[i] = (char)name[i];
+    }
+    buf[name_len] = '\0';
+    return g_mrt_gl_ext.GetUniformLocation(prog, buf);
+}
+
+void mrt_gl_uniform1f(uint32_t prog, const uint8_t *name, size_t name_len, float val) {
+    int32_t loc = mrt_gl_unif_loc(prog, name, name_len);
+    if (loc < 0) return;
+    if (g_mrt_gl_ext.ProgramUniform1f) {
+        g_mrt_gl_ext.ProgramUniform1f(prog, loc, val);
+    } else if (g_mrt_gl_ext.Uniform1f && g_mrt_gl_ext.UseProgram && g_mrt_gl_ext.GetIntegerv) {
+        int32_t prev = 0;
+        g_mrt_gl_ext.GetIntegerv(MRT_GL_CURRENT_PROGRAM, &prev);
+        uint32_t prev_u = prev > 0 ? (uint32_t)prev : 0u;
+        if (prev_u != prog) g_mrt_gl_ext.UseProgram(prog);
+        g_mrt_gl_ext.Uniform1f(loc, val);
+        if (prev_u != prog) g_mrt_gl_ext.UseProgram(prev_u);
+    }
+}
+
+void mrt_gl_uniform2f(uint32_t prog, const uint8_t *name, size_t name_len, float x, float y) {
+    int32_t loc = mrt_gl_unif_loc(prog, name, name_len);
+    if (loc < 0) return;
+    if (g_mrt_gl_ext.ProgramUniform2f) {
+        g_mrt_gl_ext.ProgramUniform2f(prog, loc, x, y);
+    } else if (g_mrt_gl_ext.Uniform2f && g_mrt_gl_ext.UseProgram && g_mrt_gl_ext.GetIntegerv) {
+        int32_t prev = 0;
+        g_mrt_gl_ext.GetIntegerv(MRT_GL_CURRENT_PROGRAM, &prev);
+        uint32_t prev_u = prev > 0 ? (uint32_t)prev : 0u;
+        if (prev_u != prog) g_mrt_gl_ext.UseProgram(prog);
+        g_mrt_gl_ext.Uniform2f(loc, x, y);
+        if (prev_u != prog) g_mrt_gl_ext.UseProgram(prev_u);
+    }
+}
+
+void mrt_gl_blit_fbo(
+    uint32_t src_fbo, uint32_t dst_fbo,
+    int32_t sx0, int32_t sy0, int32_t sx1, int32_t sy1,
+    int32_t dx0, int32_t dy0, int32_t dx1, int32_t dy1,
+    uint32_t mask, uint32_t filter
+) {
+    if (!g_mrt_gl_ext.ready || !g_mrt_gl_ext.BlitFramebuffer ||
+        !g_mrt_gl_ext.BindFramebuffer || !g_mrt_gl_ext.GetIntegerv) {
+        return;
+    }
+    int32_t prev_read = 0;
+    int32_t prev_draw = 0;
+    g_mrt_gl_ext.GetIntegerv(MRT_GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+    g_mrt_gl_ext.GetIntegerv(MRT_GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
+    uint8_t sc = g_mrt_gl_ext.IsEnabled ? g_mrt_gl_ext.IsEnabled(MRT_GL_SCISSOR_TEST) : 0u;
+    if (sc && g_mrt_gl_ext.Disable) g_mrt_gl_ext.Disable(MRT_GL_SCISSOR_TEST);
+    g_mrt_gl_ext.BindFramebuffer(MRT_GL_READ_FRAMEBUFFER, src_fbo);
+    g_mrt_gl_ext.BindFramebuffer(MRT_GL_DRAW_FRAMEBUFFER, dst_fbo);
+    g_mrt_gl_ext.BlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+    if (sc && g_mrt_gl_ext.Enable) g_mrt_gl_ext.Enable(MRT_GL_SCISSOR_TEST);
+    g_mrt_gl_ext.BindFramebuffer(MRT_GL_READ_FRAMEBUFFER, prev_read > 0 ? (uint32_t)prev_read : 0u);
+    g_mrt_gl_ext.BindFramebuffer(MRT_GL_DRAW_FRAMEBUFFER, prev_draw > 0 ? (uint32_t)prev_draw : 0u);
+}
+
+uint32_t mrt_gl_swap_read_fbo(uint32_t fbo) {
+    if (!g_mrt_gl_ext.ready || !g_mrt_gl_ext.BindFramebuffer || !g_mrt_gl_ext.GetIntegerv) {
+        return 0u;
+    }
+    int32_t prev = 0;
+    g_mrt_gl_ext.GetIntegerv(MRT_GL_READ_FRAMEBUFFER_BINDING, &prev);
+    uint32_t prev_u = prev > 0 ? (uint32_t)prev : 0u;
+    if (prev_u != fbo) {
+        g_mrt_gl_ext.BindFramebuffer(MRT_GL_READ_FRAMEBUFFER, fbo);
+    }
+    return prev_u;
 }

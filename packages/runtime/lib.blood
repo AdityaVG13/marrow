@@ -683,14 +683,16 @@ priv fn dispatch_dynamic_mods(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
-    let out_flags: u32 = 0u32
+    let q_before: u32 = core.loader.quarantined_count
+    let out_flags: u32 = dispatch_hook(mut core.loader, frame_addr, hook_bit)
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let trap_buf: [u8; 256] = [0u8; 256]
-    let mask_dirty: bool = false
+    let mask_dirty: bool = core.loader.quarantined_count != q_before
     let slot: u32 = 0u32
     while slot < MAX_MOD_SLOTS {
         let idx: u64 = slot.to_u64()
-        if sys.SysC.msys_dyn_is_loaded(slot) != 0i32
+        if !loader_slot_active_or_quarantined(core.loader, slot)
+            && sys.SysC.msys_dyn_is_loaded(slot) != 0i32
             && core.agent.mod_enabled[idx]
             && !agent.is_mod_quarantined(core.agent, slot)
             && (core.dyn_hooks[idx] & hook_bit) != 0u64
@@ -1741,16 +1743,31 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
         preload_clot_vfs_scan(mut ctx, core.clot_addrs, core.clot_lens, mut atlas_cache, mut icon_count, mut sprite_count)
     }
 }
-priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i64 needs { sys.SysC, RtC } {
-    mount_clot_core_with_limit(mut core, slot, path_bytes, MAX_CLOT_VERIFY_BYTES)
+/// Streams `[320..total)` of an off-heap `.clot` mapping at `addr` in 64 KiB stack
+/// scratch chunks into `pack.DigestStream` with zero heap allocation and no size cap.
+///
+/// `hdr` must hold the validated 320-byte header and directory prefix (`total >= 320`).
+pub fn stream_verify_clot_digest(addr: u64, hdr: [u8], total: u64) -> bool needs { sys.SysC } {
+    if addr == 0u64 || hdr.len() < CLOT_HEADER_AND_DIR || total < CLOT_HEADER_AND_DIR {
+        return false
+    }
+    if total > std.u64.MAX - addr {
+        return false
+    }
+    let stream: pack.DigestStream = pack.DigestStream.new(hdr)
+    let chunk: [u8; 65536] = [0u8; 65536]
+    let off: u64 = CLOT_HEADER_AND_DIR
+    while off < total {
+        let rem: u64 = total - off
+        let take: u64 = if rem < CLOT_STREAM_CHUNK_BYTES { rem } else { CLOT_STREAM_CHUNK_BYTES }
+        sys.SysC.msys_mem_copy(addr + off, mut chunk[0u64..take])
+        pack.DigestStream.update(mut stream, chunk[0u64..take])
+        off += take
+    }
+    pack.DigestStream.finish(stream)
 }
 
-priv fn mount_clot_core_with_limit(
-    mut core: RuntimeCore,
-    slot: u32,
-    path_bytes: [u8],
-    max_verify_bytes: u64,
-) -> i64 needs { sys.SysC, RtC } {
+priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i64 needs { sys.SysC, RtC } {
     if slot >= MAX_MMAP_SLOTS || path_bytes.len() == 0u64 || path_bytes.len() > MAX_FS_PATH_BYTES {
         core.last_error = "invalid mmap_clot arguments"
         return -1i64
@@ -1791,34 +1808,26 @@ priv fn mount_clot_core_with_limit(
         return -10i64
     }
 
-    if len > max_verify_bytes {
+    let hdr: [u8; 320] = [0u8; 320]
+    sys.SysC.msys_mem_copy(addr, mut hdr)
+    if !pack.verify_header_only(hdr, len) {
+        let hdr_err: str = match pack.verify_header(hdr) {
+            .Ok { .. } => "clot truncated",
+            .Err { error } => clot_error_str(error),
+        }
         sys.SysC.msys_mmap_close(slot)
         set_clot_slot(mut core, slot, 0u64, 0u64)
         clear_clot_path(mut core, slot)
-        core.last_error = "clot exceeds 128 MiB digest verification limit"
-        return -3i64
+        core.last_error = move hdr_err
+        return -11i64
     }
-    let tmp: Vec<u8> = Vec.filled<u8>(len, 0u8)
-    sys.SysC.msys_mem_copy(addr, mut tmp.view_of_mut())
-    match pack.verify_header(tmp.view_of()) {
-        .Ok { .. } => (),
-        .Err { error } => {
-            sys.SysC.msys_mmap_close(slot)
-            set_clot_slot(mut core, slot, 0u64, 0u64)
-            clear_clot_path(mut core, slot)
-            core.last_error = clot_error_str(error)
-            return -11i64
-        },
-    }
-    match pack.verify_digest(tmp.view_of()) {
-        .Ok { .. } => (),
-        .Err { error } => {
-            sys.SysC.msys_mmap_close(slot)
-            set_clot_slot(mut core, slot, 0u64, 0u64)
-            clear_clot_path(mut core, slot)
-            core.last_error = clot_error_str(error)
-            return -12i64
-        },
+    let total: u64 = pack.total_bytes(hdr)
+    if !stream_verify_clot_digest(addr, hdr, total) {
+        sys.SysC.msys_mmap_close(slot)
+        set_clot_slot(mut core, slot, 0u64, 0u64)
+        clear_clot_path(mut core, slot)
+        core.last_error = clot_error_str(pack.ClotError.DigestMismatch)
+        return -12i64
     }
 
     let pstr: str = bytes_to_str(path_bytes)
@@ -2027,6 +2036,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
     if core.game_dir.len() > 0u64 {
         let sd: str = default_shadow_dir(core.game_dir)
+        core.loader.shadow_dir = sd.clone()
         let sd_b: [u8] = sd
         sys.SysC.msys_dyn_sweep_stale(sd_b)
     }
@@ -2048,6 +2058,33 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
             }
         }
         ms += 1u32
+    }
+
+    if core.game_dir.len() > 0u64 {
+        let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
+        let ems: u32 = 0u32
+        while ems < MAX_MMAP_SLOTS {
+            if core.clot_addrs[ems.to_u64()] != 0u64 {
+                let _ex: i32 = extract_and_load_clot_bmod(
+                    mut core.loader,
+                    ems,
+                    cache_dir,
+                    frame_addr,
+                    abi_vtable.SVC_ALL_MASK,
+                    abi_vtable.SVC_ALL_MASK,
+                    core.mc_version,
+                )
+            }
+            ems += 1u32
+        }
+        let _scanned: u32 = scan_and_load_mods_dir(
+            mut core.loader,
+            core.game_dir,
+            frame_addr,
+            abi_vtable.SVC_ALL_MASK,
+            abi_vtable.SVC_ALL_MASK,
+            core.mc_version,
+        )
     }
 
     mods.bloodstream.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
@@ -2140,6 +2177,12 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     if mods.bloodstream.dirty_config {
         save_bcfg(core.game_dir, mut mods.bloodstream)
     }
+    if core.world_dir.len() > 0u64 {
+        let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
+        let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
+        let wdir: str = core.world_dir.clone()
+        let _flushed: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+    }
     if core.gl_ready {
         bloodstream.destroy(mut mods.bloodstream)
         ui.destroy_gpu(mut ctx)
@@ -2155,6 +2198,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
         core.particles.staging.clear()
     }
     clear_particle_queues(mut core)
+    loader_shutdown_all(mut core.loader)
     let s: u32 = 0u32
     while s < MAX_MOD_SLOTS {
         if sys.SysC.msys_dyn_is_loaded(s) != 0i32 {
@@ -2227,6 +2271,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     let t_start: u64 = std.sys.Clock.now()
     core.frame_addr = frame_addr
     sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
+    let _ws_ok: bool = world_mirror.sync_frame_scalars(mut core.world_mirror, core.frame.bytes)
     let live_flags: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_HOST_FLAGS)
     core.host_flags = (core.host_flags & (~wire.HOST_FLAG_SPLASH_DONE)) | (live_flags & wire.HOST_FLAG_SPLASH_DONE)
     mods.bloodstream.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
@@ -2633,6 +2678,18 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
             gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
         }
+    } else if hook_bit == wire.HOOK_WORLD_LOAD {
+        if core.world_dir.len() > 0u64 {
+            let wdir: str = core.world_dir.clone()
+            let _loaded_saves: u32 = rt_load_world_blobs(mut core, wdir)
+        }
+    } else if hook_bit == wire.HOOK_WORLD_SAVE {
+        if core.world_dir.len() > 0u64 {
+            let wt: i64 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
+            let wt_u: u64 = if wt > 0i64 { wt.to_u64() } else { 0u64 }
+            let wdir: str = core.world_dir.clone()
+            let _saved_blobs: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
+        }
     } else if hook_bit == wire.HOOK_FRAME_END {
         if core.agent.quit_requested {
             out_flags = out_flags | wire.OUT_QUIT
@@ -2745,7 +2802,7 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
 }
 
 /// Maps and verifies a `.clot` image into `slot`, returning its mapped byte length or `< 0`
-/// (`-1` invalid args, `-3` file size error or exceeds `MAX_CLOT_VERIFY_BYTES`, `-10` truncated,
+/// (`-1` invalid args, `-3` file size error, `-10` truncated,
 /// `-11` bad header, `-12` digest mismatch).
 pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     sys.SysC,
@@ -2801,7 +2858,7 @@ priv fn clot_slots_merge_content_defs(addrs: [u64; 16], lens: [u64; 16]) -> Vec<
         let len: u64 = lens[s]
         if addr != 0u64 && len != 0u64 {
             if clot_section_bounds(addr, len, pack.SECT_CONTENT_DEFS) is .Some((sec_off, _elem, byte_len)) {
-                if byte_len > 0u64 && byte_len <= MAX_CLOT_VERIFY_BYTES - total_read {
+                if byte_len > 0u64 && byte_len <= MAX_CONTENT_SECTION_BYTES - total_read {
                     total_read += byte_len
                     let raw_buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
                     sys.SysC.msys_mem_copy(addr + sec_off, mut raw_buf.view_of_mut())
@@ -3037,6 +3094,11 @@ priv fn apply_config_inner(
         }
         core.game_dir = val.clone()
         core.config_flags = core.config_flags | (flags & 0xFFFF_FFFFu64).to_u32()
+    } else if key == "world_dir" {
+        if has_ctrl_char(val) || val.len() > MAX_FS_PATH_BYTES {
+            return -2i32
+        }
+        core.world_dir = val.clone()
     } else if key == "clot_path" || key.starts_with("clot_path.") || key.starts_with("clot_path_") {
         let c_slot: u32 = if key == "clot_path" {
             0u32
@@ -3392,8 +3454,8 @@ pub fn c_reload_mod(
     }
 }
 
-/// C ABI #8: Maps and verifies a `.clot` image into `slot`, returning byte length or `< 0`
-/// (fails closed with `-3` above `MAX_CLOT_VERIFY_BYTES`).
+/// C ABI #8: Maps and stream-verifies a `.clot` image of arbitrary size into `slot`
+/// in 64 KiB stack scratch chunks, returning byte length or `< 0`.
 @export("marrow_mmap_clot")
 pub fn c_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 {
     provide {

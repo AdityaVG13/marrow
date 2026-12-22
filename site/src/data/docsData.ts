@@ -1,4 +1,5 @@
 import type { DocGroup, DocPage } from "./docsTypes";
+import { ARCHITECTURE_EXTRA_GUIDES } from "./guides/architectureExtra";
 import { BUILD_GUIDES } from "./guides/build";
 import { COMING_FROM_ECOSYSTEM } from "./guides/comingFromEcosystem";
 import { COMING_FROM_LIBS } from "./guides/comingFromLibs";
@@ -33,6 +34,7 @@ for (const page of [
   ...SYSTEMS_EXTRA_GUIDES,
   ...TEST_SHIP_GUIDES,
   ...DEEP_DIVE_GUIDES,
+  ...ARCHITECTURE_EXTRA_GUIDES,
 ]) {
   bySlug.set(page.slug, page);
 }
@@ -54,6 +56,7 @@ export const DOC_PAGES: DocPage[] = [
     "first-machine",
     "first-ui",
     "first-command",
+    "first-shaderpack-glsl",
   ]),
   ...pick("Coming from", [
     "coming-from-neoforge",
@@ -78,6 +81,7 @@ export const DOC_PAGES: DocPage[] = [
     "first-fluid-gas",
     "first-enchant-effect",
     "first-recipe-loot",
+    "data-components-and-nbt",
   ]),
   ...pick("World", [
     "first-worldgen",
@@ -93,6 +97,8 @@ export const DOC_PAGES: DocPage[] = [
     "first-advancement",
     "first-save-data",
     "first-multiplayer-sync",
+    "vessel-and-aot-patching",
+    "multi-tier-packages",
   ]),
   ...pick("Test & ship", [
     "resources-and-units",

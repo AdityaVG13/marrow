@@ -2683,30 +2683,37 @@ test "maybe_init_gl_zero_loader_retries_cleanly_without_context" {
     }
 }
 
-test "clot_mount_fails_closed_above_verify_limit" {
+test "clot_mount_streams_multichunk_and_rejects_tamper" {
     provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir: str = test_temp_subdir("oversize")
+        let dir: str = test_temp_subdir("stream")
         std.sys.Fs.make_dir_all(dir)?
+        assert CLOT_STREAM_CHUNK_BYTES == 65536u64
+        let raw: Vec<u8> = Vec.with_capacity<u8>(140_000u64)
+        let i: u64 = 0u64
+        while i < 140_000u64 {
+            raw.push((i & 0xFFu64).to_u8())
+            i += 1u64
+        }
         let cb: pack.ClotBuilder = pack.ClotBuilder.new()
-        pack.ClotBuilder.add_asset(mut cb, "marrow:ok.txt", "ok")
-        let raw: Vec<u8> = pack.ClotBuilder.finish(move cb)
-        let p: str = path_join(dir, "small.clot")
-        std.sys.Fs.write_atomic(p, raw.view_of())?
+        pack.ClotBuilder.add_asset(mut cb, "marrow:stream.bin", raw.view_of())
+        let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let p: str = path_join(dir, "stream.clot")
+        std.sys.Fs.write_atomic(p, img.view_of())?
         let pb: [u8] = p
 
         let core: RuntimeCore = RuntimeCore.new()
-        let rc: i64 = mount_clot_core_with_limit(mut core, 7u32, pb, raw.len() - 1u64)
-        assert rc == -3i64
-        assert core.last_error.contains("128 MiB")
-        assert sys.SysC.msys_mmap_addr(7u32) == 0u64
-        assert core.clot_addrs[7u64] == 0u64 && core.clot_lens[7u64] == 0u64
-        assert core.clot_paths[7u64].len() == 0u64
-        assert MAX_CLOT_VERIFY_BYTES == 134217728u64
-
-        // Exact boundary succeeds.
-        let ok_rc: i64 = mount_clot_core_with_limit(mut core, 7u32, pb, raw.len())
-        assert ok_rc == raw.len().to_i64()
+        let ok_rc: i64 = mount_clot_core(mut core, 7u32, pb)
+        assert ok_rc == img.len().to_i64()
+        assert sys.SysC.msys_mmap_addr(7u32) != 0u64
         sys.SysC.msys_mmap_close(7u32)
+
+        // Flip a byte inside the trailing chunk and confirm streaming BLAKE3 rejects it.
+        img[img.len() - 1u64] = img[img.len() - 1u64] ^ 0x01u8
+        std.sys.Fs.write_atomic(p, img.view_of())?
+        let bad_rc: i64 = mount_clot_core(mut core, 7u32, pb)
+        assert bad_rc == -12i64
+        assert core.last_error == "clot digest mismatch"
+        assert sys.SysC.msys_mmap_addr(7u32) == 0u64
     }
 }
 
