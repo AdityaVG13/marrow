@@ -1,7 +1,7 @@
 namespace gpu
 
-// Pure CPU-side unit tests for `mdi_terrain.blood`.
-// Zero `gl_api.GlDispatch` calls so this file runs purely on the CPU under `caps: []`.
+// Pure CPU and `gl_api.MockGlDispatch` unit tests for `mdi_terrain.blood`.
+// Zero `sys.SysC` calls so this file runs purely under `caps: []`.
 
 priv const MT_SENTINEL_BYTE: u8 = 0xA5u8
 
@@ -419,4 +419,151 @@ test "mdi pure hot-path helpers perform zero heap allocations" {
     let res: u64 = mt_zero_alloc_probe(mut p, mut buf)
     assert res > 0u64
     assert p.current_slot() == (64u32 % 3u32).to_u8()
+}
+
+priv fn mt_t_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    want: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == want {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn mt_t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.call_log.clear()
+    })
+}
+
+test "MockGlDispatch: MdiTerrainPipeline Indirect43 triple-buffering, fences, and zero-leak destroy" {
+    let gl43: u32 = MSYS_GL_CAP_MDI | MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX | MSYS_GL_CAP_SYNC_OBJECTS
+    let s = gl_api.mock_gl_with_caps(gl43)
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert !p.init_gpu(0u32)
+        assert !p.init_gpu(MDI_MAX_COMMANDS + 1u32)
+
+        // Allocation failure on create_indirect_buffer leaks zero handles.
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !p.init_gpu(4u32)
+        assert !p.ready && p.indirect_buf == 0u32
+        assert gl_api.mock_gl_is_clean(s)
+
+        assert p.init_gpu(4u32)
+        assert p.ready && p.backend == .Indirect43
+        assert p.indirect_buf != 0u32 && p.indirect_cap_bytes == 4u64 * 16u64 * 3u64
+        assert gl_api.mock_gl_live_count(s) == 1u64
+
+        let cmds: [u8; 48] = [0u8; 48]
+        assert encode_mdi_cmd_le(6u32, 1u32, 0u32, 0u32, mut cmds, 0u64)
+        assert encode_mdi_cmd_le(6u32, 1u32, 6u32, 0u32, mut cmds, 16u64)
+        assert encode_mdi_cmd_le(6u32, 1u32, 12u32, 0u32, mut cmds, 32u64)
+
+        // Run 4 frames with 2 + 1 = 3 cmds per frame; frame 4 retires slot 0 fence.
+        let f: u32 = 0u32
+        while f < 4u32 {
+            assert p.begin_frame() == (f % 3u32).to_u8()
+            assert p.submit_pass(1u32, 0x0004u32, cmds, 2i32) == 2i32
+            assert p.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 1i32
+            // Exceeding remaining slot capacity (1 left < 2 requested) returns 0.
+            assert p.submit_pass(1u32, 0x0004u32, cmds, 2i32) == 0i32
+            assert p.end_frame() == ((f + 1u32) % 3u32).to_u8()
+            f += 1u32
+        }
+        assert p.stats.frames_drawn == 4u64
+        assert p.stats.indirect_calls == 8u64
+        assert p.stats.total_draw_items == 12u64
+        assert p.stats.fence_waits == 1u64
+        assert gl_api.mock_gl_live_count(s) == 4u64 // 1 indirect buffer + 3 active fences
+
+        // Auto-framed single-pass submit retires slot 1 fence.
+        assert p.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 1i32
+        assert p.stats.fence_waits == 2u64
+
+        // Re-init releases the previous buffer and all 3 live fences cleanly.
+        assert p.init_gpu(2u32)
+        assert gl_api.mock_gl_live_count(s) == 1u64
+
+        // Mid-frame destroy_gpu + double destroy_gpu leaves zero live handles and zero double deletes.
+        let _ = p.begin_frame()
+        assert p.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 1i32
+        p.destroy_gpu()
+        p.destroy_gpu()
+        assert !p.ready && p.backend == .Disabled && !p.in_frame && p.indirect_buf == 0u32
+        assert mt_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert mt_t_count_tag(s, .Uniform4f) == 0u64
+        assert mt_t_count_tag(s, .SaveState) == mt_t_count_tag(s, .RestoreState)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "MockGlDispatch: MdiTerrainPipeline GL 3.3/4.1 Core, minimal fallback, uninitialized, and disabled" {
+    let counts: [i32; 2] = [6i32, 12i32]
+    let bad_counts: [i32; 2] = [6i32, -1i32]
+    let offs: [u64; 2] = [0u64, 24u64]
+    let bad_offs: [u64; 2] = [0u64, 26u64]
+    let bases: [i32; 2] = [0i32, 4i32]
+    let cmds: [u8; 16] = [0u8; 16]
+    assert encode_mdi_cmd_le(6u32, 1u32, 0u32, 0u32, mut cmds, 0u64)
+
+    // macOS GL 4.1 / GL 3.3 Core: no MDI, has glMultiDrawElementsBaseVertex.
+    let s41 = gl_api.mock_gl_with_caps(MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX | MSYS_GL_CAP_SYNC_OBJECTS)
+    provide { gl_api.MockGlDispatch(s41) } {
+        let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert p.init_gpu(16u32)
+        assert p.backend == .ElementsBaseVertex32 && p.indirect_buf == 0u32
+        assert gl_api.mock_gl_live_count(s41) == 0u64
+
+        mt_t_clear_log(s41)
+        assert p.submit_elements_pass(1u32, 2u32, 0x0004u32, bad_counts, offs, bases, 2i32) == 0i32
+        assert p.submit_elements_pass(1u32, 2u32, 0x0004u32, counts, bad_offs, bases, 2i32) == 0i32
+        assert mt_t_count_tag(s41, .MultiDrawElementsBaseVertex) == 0u64
+
+        assert p.submit_elements_pass(1u32, 2u32, 0x0004u32, counts, offs, bases, 2i32) == 2i32
+        assert p.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 1i32
+        assert mt_t_count_tag(s41, .MultiDrawElementsBaseVertex) == 1u64
+        assert mt_t_count_tag(s41, .MultiDrawArraysFallback) == 1u64
+        assert mt_t_count_tag(s41, .MultiDrawArraysIndirect) == 0u64
+        p.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s41)
+    gl_api.mock_gl_close(move s41)
+
+    // Minimal GL without MDI or MDEBV: selects MultiDrawFallback41, rejects submit_elements_pass.
+    let s_min = gl_api.mock_gl_with_caps(MSYS_GL_CAP_MULTI_DRAW_ARRAYS)
+    provide { gl_api.MockGlDispatch(s_min) } {
+        let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert p.init_gpu(8u32) && p.backend == .MultiDrawFallback41
+        assert p.submit_elements_pass(1u32, 2u32, 0x0004u32, counts, offs, bases, 2i32) == 0i32
+        assert mt_t_count_tag(s_min, .MultiDrawElementsBaseVertex) == 0u64
+        assert p.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 1i32
+        assert mt_t_count_tag(s_min, .MultiDrawArraysFallback) == 1u64
+        p.destroy_gpu()
+
+        let pd: MdiTerrainPipeline = MdiTerrainPipeline.with_backend(.Disabled)
+        assert !pd.init_gpu(8u32)
+        assert pd.submit_pass(1u32, 0x0004u32, cmds, 1i32) == 0i32
+        assert pd.submit_elements_pass(1u32, 2u32, 0x0004u32, counts, offs, bases, 2i32) == 0i32
+    }
+    assert gl_api.mock_gl_is_clean(s_min)
+    gl_api.mock_gl_close(move s_min)
+
+    // Uninitialized GL context fails init_gpu cleanly.
+    let s_un = gl_api.mock_gl_uninitialized(MSYS_GL_CAP_MDI | MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX)
+    provide { gl_api.MockGlDispatch(s_un) } {
+        let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert !p.init_gpu(8u32) && !p.ready
+    }
+    assert gl_api.mock_gl_is_clean(s_un)
+    gl_api.mock_gl_close(move s_un)
 }

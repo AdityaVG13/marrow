@@ -779,6 +779,24 @@ pub fn ingest_decode_into_padded(
     .Ok(hdr)
 }
 
+@overflow(wrap)
+priv fn ing_wrap_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn ing_wrap_sub(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+priv fn ing_is_pow2(v: u64) -> bool {
+    v > 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+priv fn ing_ring_pos(cursor: u64, cap: u64, is_pow2: bool) -> u64 {
+    if is_pow2 { cursor & (cap - 1u64) } else { cursor % cap }
+}
+
 priv fn ing_ring_read_meta(ring: [u8]) -> Option<(u64, u64, u64)> {
     if ring.len() < INGEST_RING_HEADER_BYTES {
         return .None
@@ -792,10 +810,14 @@ priv fn ing_ring_read_meta(ring: [u8]) -> Option<(u64, u64, u64)> {
     }
     let head: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_HEAD)
     let tail: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_TAIL)
-    if head < tail || (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 {
+    if (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 {
         return .None
     }
-    if head - tail > cap {
+    if ing_is_pow2(cap) {
+        if ing_wrap_sub(head, tail) > cap {
+            return .None
+        }
+    } else if head < tail || head - tail > cap {
         return .None
     }
     .Some((head, tail, cap))
@@ -827,7 +849,7 @@ pub fn ingest_ring_is_valid(ring: [u8]) -> bool {
 /// Returns unread byte count (`head - tail`) in `ring`, or `0` if invalid or empty.
 pub fn ingest_ring_available(ring: [u8]) -> u64 {
     match ing_ring_read_meta(ring) {
-        .Some(m) => m.0 - m.1,
+        .Some(m) => ing_wrap_sub(m.0, m.1),
         .None => 0u64,
     }
 }
@@ -865,17 +887,18 @@ pub fn ingest_ring_push_raw(mut ring: [u8], record: [u8]) -> bool {
     let head: u64 = meta.0
     let tail: u64 = meta.1
     let cap: u64 = meta.2
-    let free: u64 = cap - (head - tail)
+    let is_pow2: bool = ing_is_pow2(cap)
+    let free: u64 = cap - ing_wrap_sub(head, tail)
     if rec_len > cap {
         let dropped: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_DROPPED)
         std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_DROPPED, std.u64.saturating_add(dropped, 1u64))
         return false
     }
-    let pos: u64 = head % cap
+    let pos: u64 = ing_ring_pos(head, cap, is_pow2)
     let rem: u64 = cap - pos
     let need_wrap: bool = rem < rec_len
     let advance: u64 = if need_wrap { rem + rec_len } else { rec_len }
-    if advance > free || head > std.u64.MAX - advance {
+    if advance > free || (!is_pow2 && head > std.u64.MAX - advance) {
         let dropped: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_DROPPED)
         std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_DROPPED, std.u64.saturating_add(dropped, 1u64))
         return false
@@ -894,7 +917,7 @@ pub fn ingest_ring_push_raw(mut ring: [u8], record: [u8]) -> bool {
         ring[dst_off + i] = record[i]
         i += 1u64
     }
-    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_HEAD, head + advance)
+    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_HEAD, ing_wrap_add(head, advance))
     true
 }
 
@@ -908,6 +931,7 @@ pub fn ingest_ring_peek(ring: [u8]) -> IngestPeekResult {
     let head: u64 = meta.0
     let tail: u64 = meta.1
     let cap: u64 = meta.2
+    let is_pow2: bool = ing_is_pow2(cap)
     let wrapped: bool = false
     let step: u64 = 0u64
     while step < 2u64 {
@@ -917,8 +941,8 @@ pub fn ingest_ring_peek(ring: [u8]) -> IngestPeekResult {
             }
             return .Empty
         }
-        let avail: u64 = head - tail
-        let pos: u64 = tail % cap
+        let avail: u64 = ing_wrap_sub(head, tail)
+        let pos: u64 = ing_ring_pos(tail, cap, is_pow2)
         let rem: u64 = cap - pos
         let off: u64 = INGEST_RING_HEADER_BYTES + pos
         let first_word: u32 = std.bytes.load_u32_le(ring, off)
@@ -926,7 +950,7 @@ pub fn ingest_ring_peek(ring: [u8]) -> IngestPeekResult {
             if pos == 0u64 || avail < rem || wrapped {
                 return .Error(.CorruptWrap)
             }
-            tail += rem
+            tail = ing_wrap_add(tail, rem)
             wrapped = true
             step += 1u64
             continue
@@ -947,21 +971,31 @@ pub fn ingest_ring_peek(ring: [u8]) -> IngestPeekResult {
             header: hdr,
             record_offset: off,
             record_len: rec_len,
-            next_tail: tail + rec_len,
+            next_tail: ing_wrap_add(tail, rec_len),
             wrapped: wrapped,
         })
     }
     .Error(.CorruptWrap)
 }
 
-/// Validates and writes a new monotonic `tail` cursor into `ring` (`old_tail <= next_tail <= head`,
-/// 8-byte aligned). Returns `false` without mutating `ring` when invalid.
+/// Validates and writes a new monotonic `tail` cursor into `ring` within `[old_tail, head]`
+/// (modulo `2^64` for power-of-two ring capacities matching `ChunkIngestBridge.java`, 8-byte
+/// aligned). Returns `false` without mutating `ring` when invalid.
 pub fn ingest_ring_commit_tail(mut ring: [u8], next_tail: u64) -> bool {
     let meta: (u64, u64, u64) = match ing_ring_read_meta(ring) {
         .Some(m) => m,
         .None => return false,
     }
-    if next_tail < meta.1 || next_tail > meta.0 || (next_tail & 7u64) != 0u64 {
+    if (next_tail & 7u64) != 0u64 {
+        return false
+    }
+    let head: u64 = meta.0
+    let tail: u64 = meta.1
+    if ing_is_pow2(meta.2) {
+        if ing_wrap_sub(next_tail, tail) > ing_wrap_sub(head, tail) {
+            return false
+        }
+    } else if next_tail < tail || next_tail > head {
         return false
     }
     std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, next_tail)

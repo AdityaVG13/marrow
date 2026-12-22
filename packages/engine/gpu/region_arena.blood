@@ -11,13 +11,24 @@ namespace gpu
 //   uploaded ONLY when `origins_dirty` is set (on section upsert, remove, or fresh UBO creation).
 // - `uRegionCameraRel` receives `vec4(float(double(region_base_x) - cam_x),
 //   float(double(region_base_y) - cam_y), float(double(region_base_z) - cam_z), 0.0)`
-//   computed in `f64` once per visible region per frame via `GlDispatch.uniform_4f`.
+//   computed in `f64` once per visible region per frame via a cached uniform location
+//   (`GlDispatch.query_uniform_loc` once per program, uploaded with `GlDispatch.uniform_4fv`
+//   for zero per-frame uniform name lookups).
 //
 // Tracks up to `64` active regions (`16,384` loaded sections, roughly render distance
 // `22`) with per-slot monotonic `u32` generation stamps rejecting regressions
-// (`generation <= slot_gen`). Pure planning, culling, and UBO/mesh packing entry points
-// require no `gl_api.GlDispatch` capability; GPU lifecycle and draw submission entry points
-// declare `needs { gl_api.GlDispatch }` and never call `provide`.
+// (`generation <= slot_gen`). Empty meshes release any previously occupied slot instead
+// of retaining zero-geometry entries or allocating new GPU buffers. Pure planning, culling,
+// and UBO/mesh packing entry points require no `gl_api.GlDispatch` capability; GPU
+// lifecycle and draw submission entry points declare `needs { gl_api.GlDispatch }` and
+// never call `provide`.
+//
+// State-firewall invariant: dirty VBO/EBO uploads wrap `GlDispatch.update_buffer` in a
+// balanced `save_state` / `restore_state` pair (no draw runs inside, so the 2D baseline
+// is never triggered). Terrain draw entry points (`draw_visible_regions`,
+// `submit_region_plan*`) run inside the caller's outer 3D state scope because
+// `GlDispatch.save_state` activates a post-processing baseline that disables depth test,
+// depth writes, and backface culling, and `GlDispatch` exposes no 3D depth/cull setters.
 
 /// Maximum number of active `8x4x8` terrain regions tracked simultaneously (`64`).
 pub const REGION_ARENA_MAX_REGIONS: u32 = 64u32
@@ -65,6 +76,8 @@ priv const RA_SECTION_COUNT_U64: u64 = 256u64
 priv const RA_ORIGIN_FLOATS: u64 = 1_024u64
 priv const RA_INT32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RA_MAX_REGIONS_U64: u64 = 64u64
+priv const RA_PROG_CACHE_CAP: u64 = 8u64
+priv const RA_PROG_CACHE_MASK: u8 = 7u8
 
 priv const RA_GL_TRIANGLES: u32 = 0x0004u32
 priv const RA_GL_ARRAY_BUFFER: u32 = 0x8892u32
@@ -711,6 +724,26 @@ pub struct TerrainRegionArena {
     pub index_scratch: Vec<u8>,
     /// Cumulative upload byte and stale-generation counters.
     pub upload_stats: TerrainArenaUploadStats,
+    /// Inline cache of linked terrain program handles paired with `prog_cache_locs` (`0` = empty).
+    priv prog_cache_ids: [u32; 8],
+    /// Cached `uRegionCameraRel` uniform locations matching `prog_cache_ids` (`-1` = absent).
+    priv prog_cache_locs: [i32; 8],
+    /// Round-robin eviction cursor in `0..8` for `prog_cache_ids`.
+    priv prog_cache_next: u8,
+}
+
+/// Outcome returned by `TerrainRegionArena.apply_ingest_record` for a validated
+/// `chunk.ChunkIngestRecord` wire payload.
+@derive(Copy, Eq)
+pub enum ArenaIngestAction {
+    /// Record carries non-empty voxel data that the caller should mesh and submit via `upsert_section*`.
+    NeedsMesh,
+    /// `INGEST_OP_UNLOAD_SECTION` or empty `INGEST_OP_UNIFORM` (air) removed `0` or `1` occupied slot.
+    ClearedSection(u32),
+    /// `INGEST_OP_UNLOAD_COLUMN` removed the returned count of occupied slots across all loaded `sy` regions.
+    ClearedColumn(u32),
+    /// Record was ignored because its non-zero generation did not exceed the slot's stored generation.
+    IgnoredStale,
 }
 
 /// Creates an empty `TerrainRegionArena` with `.Auto` backend preference and `default_*_cap`
@@ -739,6 +772,113 @@ pub fn TerrainRegionArena.with_backend(
         vertex_scratch: Vec.new<u8>(),
         index_scratch: Vec.new<u8>(),
         upload_stats: TerrainArenaUploadStats.new(),
+        prog_cache_ids: [0u32; 8],
+        prog_cache_locs: [-1i32; 8],
+        prog_cache_next: 0u8,
+    }
+}
+
+priv fn ra_clear_program_cache(mut arena: TerrainRegionArena) {
+    arena.prog_cache_ids = [0u32; 8]
+    arena.prog_cache_locs = [-1i32; 8]
+    arena.prog_cache_next = 0u8
+}
+
+priv fn ra_find_cached_camera_rel_loc(arena: TerrainRegionArena, prog: u32) -> Option<i32> {
+    if prog == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < RA_PROG_CACHE_CAP {
+        if arena.prog_cache_ids[i] == prog {
+            return .Some(arena.prog_cache_locs[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ra_store_cached_camera_rel_loc(mut arena: TerrainRegionArena, prog: u32, loc: i32) {
+    if prog == 0u32 {
+        return
+    }
+    let empty_slot: u64 = RA_PROG_CACHE_CAP
+    let i: u64 = 0u64
+    while i < RA_PROG_CACHE_CAP {
+        let id: u32 = arena.prog_cache_ids[i]
+        if id == prog {
+            arena.prog_cache_locs[i] = loc
+            return
+        }
+        if id == 0u32 && empty_slot == RA_PROG_CACHE_CAP {
+            empty_slot = i
+        }
+        i += 1u64
+    }
+    let target: u64 = if empty_slot < RA_PROG_CACHE_CAP {
+        empty_slot
+    } else {
+        let evict: u64 = (arena.prog_cache_next & RA_PROG_CACHE_MASK).to_u64()
+        arena.prog_cache_next = (arena.prog_cache_next + 1u8) & RA_PROG_CACHE_MASK
+        evict
+    }
+    arena.prog_cache_ids[target] = prog
+    arena.prog_cache_locs[target] = loc
+}
+
+priv fn ra_resolve_camera_rel_loc(
+    mut arena: TerrainRegionArena,
+    prog: u32,
+) -> i32 needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return -1i32
+    }
+    match ra_find_cached_camera_rel_loc(arena, prog) {
+        .Some(loc) => loc,
+        .None => {
+            let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uRegionCameraRel")
+            ra_store_cached_camera_rel_loc(mut arena, prog, loc)
+            loc
+        },
+    }
+}
+
+priv fn ra_upload_camera_rel_loc(loc: i32, rel: (f32, f32, f32)) needs { gl_api.GlDispatch } {
+    if loc >= 0i32 {
+        let v: [f32; 4] = [rel.0, rel.1, rel.2, 0.0f32]
+        gl_api.GlDispatch.uniform_4fv(loc, v)
+    }
+}
+
+/// Queries and caches the `uRegionCameraRel` uniform location for linked shader program
+/// `prog` once at setup or reload time so subsequent draws perform zero uniform name lookups.
+///
+/// Always refreshes the entry for `prog` so recycled OpenGL program handle IDs stay current.
+/// Returns `-1` when `prog == 0` or the uniform is inactive.
+pub fn TerrainRegionArena.bind_program_gpu(
+    mut arena: TerrainRegionArena,
+    prog: u32,
+) -> i32 needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return -1i32
+    }
+    let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uRegionCameraRel")
+    ra_store_cached_camera_rel_loc(mut arena, prog, loc)
+    loc
+}
+
+/// Clears all cached `(program, uRegionCameraRel location)` entries (for example after
+/// deleting or relinking shader programs). Also called by `init_gpu` and `destroy_gpu`.
+pub fn TerrainRegionArena.invalidate_program_cache(mut arena: TerrainRegionArena) {
+    ra_clear_program_cache(mut arena)
+}
+
+/// Returns the cached `uRegionCameraRel` uniform location for `prog`, or `-1` when uncached
+/// or absent.
+pub fn TerrainRegionArena.cached_camera_rel_loc(arena: TerrainRegionArena, prog: u32) -> i32 {
+    match ra_find_cached_camera_rel_loc(arena, prog) {
+        .Some(loc) => loc,
+        .None => -1i32,
     }
 }
 
@@ -883,6 +1023,13 @@ priv fn ra_upsert_into_region(
             let after: u32 = arena.regions[i].table.active_count
             if after > before {
                 arena.total_active_sections += after - before
+            } else if before > after {
+                let diff: u32 = before - after
+                if arena.total_active_sections >= diff {
+                    arena.total_active_sections -= diff
+                } else {
+                    arena.total_active_sections = 0u32
+                }
             }
             let new_mask: u8 = ra_slot_pass_mask(arena.regions[i].table, slot)
             ra_update_pass_counts(mut arena.regions[i], old_mask, new_mask)
@@ -893,12 +1040,19 @@ priv fn ra_upsert_into_region(
     }
 }
 
+priv fn ra_mesh_is_empty(mesh: chunk.BakedSectionMesh) -> bool {
+    mesh.vertices.is_empty() && mesh.indices.is_empty()
+}
+
 /// Inserts or replaces section `(sx, sy, sz)` with `mesh` inside its owning `8x4x8` region,
 /// acquiring the region lazily if needed (up to `64` active regions).
 ///
-/// Marks the owning region's `origins_dirty` flag so the static region-local `RegionOrigins`
-/// UBO is refreshed on the next sync/draw. Returns `.Some((region_idx, section_slot))` on
-/// success, or `.None` if all `64` region slots are full or the region lacks span space.
+/// When `mesh` is empty (`0` vertices and `0` indices, such as an air or fully occluded
+/// section), releases any previously occupied slot without acquiring a new region and returns
+/// `.None`. Marks the owning region's `origins_dirty` flag so the static region-local
+/// `RegionOrigins` UBO is refreshed on the next sync/draw. Returns
+/// `.Some((region_idx, section_slot))` on non-empty insert/replace, or `.None` if empty, all
+/// `64` region slots are full, or the region lacks span space.
 pub fn TerrainRegionArena.upsert_section(
     mut arena: TerrainRegionArena,
     sx: i32,
@@ -906,6 +1060,10 @@ pub fn TerrainRegionArena.upsert_section(
     sz: i32,
     mesh: chunk.BakedSectionMesh,
 ) -> Option<(u32, u16)> {
+    if ra_mesh_is_empty(mesh) {
+        let _ = TerrainRegionArena.remove_section(mut arena, sx, sy, sz)
+        return .None
+    }
     let rc: (i32, i32, i32) = region_coord_for_section(sx, sy, sz)
     let was_new: bool = TerrainRegionArena.find_region(arena, rc.0, rc.1, rc.2) is .None
     let ridx: u32 = match TerrainRegionArena.acquire_region(mut arena, rc.0, rc.1, rc.2) {
@@ -926,6 +1084,10 @@ pub fn TerrainRegionArena.upsert_section(
 /// Generation-checked variant of `upsert_section` that rejects stale updates where
 /// `generation <= slot_gen` (with `slot_gen` initially `0` for never-written slots) without
 /// acquiring a region slot, mutating geometry spans, or dirtying `RegionOrigins`.
+///
+/// When `mesh` is empty (`0` vertices and `0` indices), delegates to `remove_section_gen` so
+/// any previously occupied slot is released with a tombstone at `generation`, never acquiring
+/// a new region, and returns `.None`.
 pub fn TerrainRegionArena.upsert_section_gen(
     mut arena: TerrainRegionArena,
     sx: i32,
@@ -938,6 +1100,10 @@ pub fn TerrainRegionArena.upsert_section_gen(
     if generation <= slot_gen {
         arena.upload_stats.stale_generations_rejected =
             std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+        return .None
+    }
+    if ra_mesh_is_empty(mesh) {
+        let _ = TerrainRegionArena.remove_section_gen(mut arena, sx, sy, sz, generation)
         return .None
     }
     match TerrainRegionArena.upsert_section(mut arena, sx, sy, sz, mesh) {
@@ -1026,6 +1192,214 @@ pub fn TerrainRegionArena.remove_section_gen(
     ra_remove_from_region(mut arena, ridx, slot, sx, sy, sz, false)
 }
 
+/// Removes all occupied sections in chunk column `(sx, sz)` across every currently active
+/// `8x4x8` region (all loaded `sy` coordinates), resetting each removed slot's generation
+/// stamp to `0`. Returns the number of sections removed.
+pub fn TerrainRegionArena.remove_column(
+    mut arena: TerrainRegionArena,
+    sx: i32,
+    sz: i32,
+) -> u32 {
+    let rx: i32 = ra_floor_div(sx, RA_REGION_DIM_X)
+    let rz: i32 = ra_floor_div(sz, RA_REGION_DIM_Z)
+    let lx: u32 = prim.floor_mod_i32(sx, RA_REGION_DIM_X.to_i32()).to_u32()
+    let lz: u32 = prim.floor_mod_i32(sz, RA_REGION_DIM_Z.to_i32()).to_u32()
+    let removed: u32 = 0u32
+    let n: u64 = arena.regions.len()
+    let ri: u64 = 0u64
+    while ri < n {
+        let matches: bool = arena.regions[ri].active
+            && arena.regions[ri].rx == rx
+            && arena.regions[ri].rz == rz
+        if matches {
+            let ry: i32 = arena.regions[ri].ry
+            let ly: u32 = 0u32
+            while ly < RA_REGION_DIM_Y {
+                let sy64: i64 = ry.to_i64() * RA_REGION_DIM_Y.to_i64() + ly.to_i64()
+                if sy64 >= std.i32.MIN.to_i64() && sy64 <= std.i32.MAX.to_i64() {
+                    let slot: u16 = ((ly << 6u32) | (lz << 3u32) | lx).to_u16()
+                    if ra_remove_from_region(mut arena, ri.to_u32(), slot, sx, sy64.to_i32(), sz, true) {
+                        removed += 1u32
+                    }
+                }
+                ly += 1u32
+            }
+        }
+        ri += 1u64
+    }
+    removed
+}
+
+/// Generation-checked variant of `remove_column` for `chunk.INGEST_OP_UNLOAD_COLUMN`.
+///
+/// For every active region intersecting `(sx, sz)` and each `sy` layer `0..4`, rejects stale
+/// slots where `generation <= slot_gen` (incrementing `stale_generations_rejected` when the
+/// slot was occupied or already tombstoned) and otherwise stores `generation` as a tombstone
+/// and removes any occupied section. Returns the number of sections removed.
+pub fn TerrainRegionArena.remove_column_gen(
+    mut arena: TerrainRegionArena,
+    sx: i32,
+    sz: i32,
+    generation: u32,
+) -> u32 {
+    if generation == 0u32 {
+        arena.upload_stats.stale_generations_rejected =
+            std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+        return 0u32
+    }
+    let rx: i32 = ra_floor_div(sx, RA_REGION_DIM_X)
+    let rz: i32 = ra_floor_div(sz, RA_REGION_DIM_Z)
+    let lx: u32 = prim.floor_mod_i32(sx, RA_REGION_DIM_X.to_i32()).to_u32()
+    let lz: u32 = prim.floor_mod_i32(sz, RA_REGION_DIM_Z.to_i32()).to_u32()
+    let removed: u32 = 0u32
+    let n: u64 = arena.regions.len()
+    let ri: u64 = 0u64
+    while ri < n {
+        let matches: bool = arena.regions[ri].active
+            && arena.regions[ri].rx == rx
+            && arena.regions[ri].rz == rz
+        if matches {
+            let ry: i32 = arena.regions[ri].ry
+            let ly: u32 = 0u32
+            while ly < RA_REGION_DIM_Y {
+                let sy64: i64 = ry.to_i64() * RA_REGION_DIM_Y.to_i64() + ly.to_i64()
+                if sy64 >= std.i32.MIN.to_i64() && sy64 <= std.i32.MAX.to_i64() {
+                    let slot: u16 = ((ly << 6u32) | (lz << 3u32) | lx).to_u16()
+                    let slot_gen: u32 = ra_region_slot_gen(arena.regions[ri], slot)
+                    let slot_u64: u64 = slot.to_u64()
+                    let occ: bool = slot_u64 < arena.regions[ri].table.entries.len()
+                        && arena.regions[ri].table.entries[slot_u64].occupied
+                    if generation <= slot_gen {
+                        if occ || slot_gen > 0u32 {
+                            arena.upload_stats.stale_generations_rejected =
+                                std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+                        }
+                    } else {
+                        ra_region_set_slot_gen(mut arena.regions[ri], slot, generation)
+                        if ra_remove_from_region(mut arena, ri.to_u32(), slot, sx, sy64.to_i32(), sz, false) {
+                            removed += 1u32
+                        }
+                    }
+                }
+                ly += 1u32
+            }
+        }
+        ri += 1u64
+    }
+    removed
+}
+
+/// Applies the slot-reclamation control path of a canonical `chunk.ChunkIngestRecord` wire
+/// record (`INGEST_OP_UNLOAD_SECTION`, `INGEST_OP_UNLOAD_COLUMN`, or empty
+/// `INGEST_OP_UNIFORM` with `state == 0` air) directly to `arena`.
+///
+/// Validates `raw` via `chunk.ingest_parse_header` first and fails closed on malformed input.
+/// Non-zero `generation` values use the generation-checked `*_gen` removal paths (leaving
+/// tombstones); `generation == 0` uses the unconditional removal paths. Non-empty data
+/// records return `.Ok(.NeedsMesh)` without mutating `arena`.
+pub fn TerrainRegionArena.apply_ingest_record(
+    mut arena: TerrainRegionArena,
+    raw: [u8],
+) -> Result<ArenaIngestAction, chunk.IngestError> {
+    let hdr: chunk.ChunkIngestRecord = match chunk.ingest_parse_header(raw) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    if hdr.op_mode == chunk.INGEST_OP_UNLOAD_COLUMN {
+        let removed: u32 = if hdr.generation > 0u32 {
+            TerrainRegionArena.remove_column_gen(mut arena, hdr.sx, hdr.sz, hdr.generation)
+        } else {
+            TerrainRegionArena.remove_column(mut arena, hdr.sx, hdr.sz)
+        }
+        return .Ok(.ClearedColumn(removed))
+    }
+    let clear_single: bool = if hdr.op_mode == chunk.INGEST_OP_UNLOAD_SECTION {
+        true
+    } else if hdr.op_mode == chunk.INGEST_OP_UNIFORM {
+        std.bytes.load_u16_le(raw, chunk.INGEST_HEADER_BYTES) == 0u16
+    } else {
+        false
+    }
+    if clear_single {
+        if hdr.generation > 0u32 {
+            if TerrainRegionArena.find_region_for_section(arena, hdr.sx, hdr.sy, hdr.sz) is .Some(ridx) {
+                let slot: u16 = chunk.region_section_slot(hdr.sx, hdr.sy, hdr.sz)
+                let slot_gen: u32 = ra_region_slot_gen(arena.regions[ridx.to_u64()], slot)
+                if hdr.generation <= slot_gen {
+                    arena.upload_stats.stale_generations_rejected =
+                        std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
+                    return .Ok(.IgnoredStale)
+                }
+            }
+            let removed: bool = TerrainRegionArena.remove_section_gen(
+                mut arena,
+                hdr.sx,
+                hdr.sy,
+                hdr.sz,
+                hdr.generation,
+            )
+            return .Ok(.ClearedSection(if removed { 1u32 } else { 0u32 }))
+        }
+        let removed: bool = TerrainRegionArena.remove_section(mut arena, hdr.sx, hdr.sy, hdr.sz)
+        return .Ok(.ClearedSection(if removed { 1u32 } else { 0u32 }))
+    }
+    .Ok(.NeedsMesh)
+}
+
+/// Releases all active empty CPU-only regions (`table.active_count == 0` with no live GPU
+/// handles). Regions owning GPU buffers or VAOs are skipped so no GL handle can leak; call
+/// `prune_empty_regions_gpu` to reclaim those as well. Returns the number of released regions.
+pub fn TerrainRegionArena.prune_empty_regions(mut arena: TerrainRegionArena) -> u32 {
+    let released: u32 = 0u32
+    let n: u64 = arena.regions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let can_release: bool = if arena.regions.get_view(i) is .Some(r) {
+            r.active
+                && r.table.active_count == 0u32
+                && r.vao == 0u32
+                && r.vbo == 0u32
+                && r.ebo == 0u32
+                && r.origin_ubo == 0u32
+        } else {
+            false
+        }
+        if can_release && TerrainRegionArena.release_region(mut arena, i.to_u32()) {
+            released += 1u32
+        }
+        i += 1u64
+    }
+    released
+}
+
+/// Destroys all OpenGL handles owned by `region_idx` and releases its CPU-side region slot.
+/// Returns `false` if `region_idx` is out of range or inactive.
+pub fn TerrainRegionArena.release_region_gpu(
+    mut arena: TerrainRegionArena,
+    region_idx: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    TerrainRegionArena.destroy_region_gpu(mut arena, region_idx)
+    TerrainRegionArena.release_region(mut arena, region_idx)
+}
+
+/// Destroys OpenGL handles and releases CPU-side region slots for every active region whose
+/// `table.active_count == 0`. Returns the number of reclaimed regions.
+pub fn TerrainRegionArena.prune_empty_regions_gpu(
+    mut arena: TerrainRegionArena,
+) -> u32 needs { gl_api.GlDispatch } {
+    let released: u32 = 0u32
+    let n: u64 = arena.regions.len()
+    let i: u64 = 0u64
+    while i < n {
+        let is_empty: bool = arena.regions[i].active && arena.regions[i].table.active_count == 0u32
+        if is_empty && TerrainRegionArena.release_region_gpu(mut arena, i.to_u32()) {
+            released += 1u32
+        }
+        i += 1u64
+    }
+    released
+}
+
 /// Returns the total estimated GPU buffer bytes across all currently active regions.
 pub fn TerrainRegionArena.vram_bytes(arena: TerrainRegionArena) -> u64 {
     let total: u64 = 0u64
@@ -1040,11 +1414,13 @@ pub fn TerrainRegionArena.vram_bytes(arena: TerrainRegionArena) -> u64 {
     total
 }
 
-/// Initializes the embedded `MdiTerrainPipeline` for up to `max_cmds` draw commands per frame.
+/// Initializes the embedded `MdiTerrainPipeline` for up to `max_cmds` draw commands per frame
+/// and clears any cached shader uniform locations.
 pub fn TerrainRegionArena.init_gpu(
     mut arena: TerrainRegionArena,
     max_cmds: u32,
 ) -> bool needs { gl_api.GlDispatch } {
+    ra_clear_program_cache(mut arena)
     MdiTerrainPipeline.init_gpu(mut arena.pipeline, max_cmds)
 }
 
@@ -1183,11 +1559,15 @@ priv fn ra_upload_spans_raw(
     if i_off > i_cap_b || index_bytes.len() > i_cap_b - i_off {
         return false
     }
-    if !vertex_bytes.is_empty() {
-        gl_api.GlDispatch.update_buffer(vbo, RA_GL_ARRAY_BUFFER, v_off, vertex_bytes)
-    }
-    if !index_bytes.is_empty() {
-        gl_api.GlDispatch.update_buffer(ebo, RA_GL_ELEMENT_ARRAY_BUFFER, i_off, index_bytes)
+    if !vertex_bytes.is_empty() || !index_bytes.is_empty() {
+        gl_api.GlDispatch.save_state()
+        if !vertex_bytes.is_empty() {
+            gl_api.GlDispatch.update_buffer(vbo, RA_GL_ARRAY_BUFFER, v_off, vertex_bytes)
+        }
+        if !index_bytes.is_empty() {
+            gl_api.GlDispatch.update_buffer(ebo, RA_GL_ELEMENT_ARRAY_BUFFER, i_off, index_bytes)
+        }
+        gl_api.GlDispatch.restore_state()
     }
     true
 }
@@ -1229,10 +1609,13 @@ pub fn TerrainRegionArena.upload_section_spans_gpu(
 /// into `arena`'s reusable staging buffers, and uploads strictly the changed byte slices via
 /// `GlDispatch.update_buffer` (never re-uploading the full region VBO or EBO).
 ///
-/// Rejects stale updates where `generation <= slot_gen` with zero GL calls and zero mutation.
-/// Leaves `origins_dirty = true` so the static `RegionOrigins` UBO is uploaded once (coalescing
-/// multiple dirty upserts before the next draw). Rolls back cleanly if GPU allocation or span
-/// reservation fails.
+/// Rejects stale updates where `generation <= slot_gen` and oversized meshes exceeding region
+/// capacity with zero GL calls and zero mutation. When `mesh` is empty (`0` vertices and `0`
+/// indices), delegates to `remove_section_gen` (releasing any previously occupied slot with a
+/// tombstone at `generation` and zero GL calls) and returns `.None`. Wraps non-empty VBO/EBO
+/// uploads in a balanced `save_state` / `restore_state` scope. Leaves `origins_dirty = true` so
+/// the static `RegionOrigins` UBO is uploaded once (coalescing multiple dirty upserts before the
+/// next draw). Rolls back cleanly if GPU allocation or span reservation fails.
 pub fn TerrainRegionArena.upsert_section_gpu(
     mut arena: TerrainRegionArena,
     sx: i32,
@@ -1247,13 +1630,29 @@ pub fn TerrainRegionArena.upsert_section_gpu(
             std.u64.saturating_add(arena.upload_stats.stale_generations_rejected, 1u64)
         return .None
     }
+    if ra_mesh_is_empty(mesh) {
+        let _ = TerrainRegionArena.remove_section_gen(mut arena, sx, sy, sz, generation)
+        return .None
+    }
     let nv: u64 = mesh.vertices.len()
     let ni: u64 = mesh.indices.len()
     if nv > RA_INT32_MAX_U32.to_u64() || ni > RA_INT32_MAX_U32.to_u64() {
         return .None
     }
     let rc: (i32, i32, i32) = region_coord_for_section(sx, sy, sz)
-    let was_new: bool = TerrainRegionArena.find_region(arena, rc.0, rc.1, rc.2) is .None
+    let existing_opt: Option<u32> = TerrainRegionArena.find_region(arena, rc.0, rc.1, rc.2)
+    let was_new: bool = existing_opt is .None
+    let cap_v: u64 = match existing_opt {
+        .Some(er) => arena.regions[er.to_u64()].table.vertex_capacity.to_u64(),
+        .None => std.num.min<u32>(arena.default_vertex_cap, RA_INT32_MAX_U32).to_u64(),
+    }
+    let cap_i: u64 = match existing_opt {
+        .Some(er) => arena.regions[er.to_u64()].table.index_capacity.to_u64(),
+        .None => std.num.min<u32>(arena.default_index_cap, RA_INT32_MAX_U32).to_u64(),
+    }
+    if nv > cap_v || ni > cap_i {
+        return .None
+    }
     let ridx: u32 = match TerrainRegionArena.acquire_region(mut arena, rc.0, rc.1, rc.2) {
         .Some(v) => v,
         .None => return .None,
@@ -1387,8 +1786,12 @@ pub fn TerrainRegionArena.upload_region_origins_gpu(
 }
 
 /// Computes `region_camera_rel` in `f64` for active `region_idx` and uploads
-/// `uRegionCameraRel` on `prog` via a single `GlDispatch.uniform_4f` call (`w = 0.0`).
-/// Returns `false` if `prog == 0`, `region_idx` is inactive/invalid, or coordinates are non-finite.
+/// `uRegionCameraRel` on `prog` (`w = 0.0`).
+///
+/// Uses the cached uniform location via `GlDispatch.use_program` + `GlDispatch.uniform_4fv`
+/// (zero name lookups) whenever `prog` was bound via `bind_program_gpu` or a prior draw,
+/// falling back to `GlDispatch.uniform_4f` only for uncached programs. Returns `false` if
+/// `prog == 0`, `region_idx` is inactive/invalid, or coordinates are non-finite.
 pub fn TerrainRegionArena.set_region_camera_rel_gpu(
     arena: TerrainRegionArena,
     prog: u32,
@@ -1401,23 +1804,41 @@ pub fn TerrainRegionArena.set_region_camera_rel_gpu(
     if prog == 0u32 || i >= arena.regions.len() {
         return false
     }
+    let active: bool = false
+    let rx: i32 = 0i32
+    let ry: i32 = 0i32
+    let rz: i32 = 0i32
     if arena.regions.get_view(i) is .Some(r) {
-        if !r.active {
-            return false
-        }
-        let rel: (f32, f32, f32) = match region_camera_rel(r.rx, r.ry, r.rz, cam_x, cam_y, cam_z) {
-            .Some(v) => v,
-            .None => return false,
-        }
-        gl_api.GlDispatch.uniform_4f(prog, "uRegionCameraRel", rel.0, rel.1, rel.2, 0.0f32)
-        return true
+        active = r.active
+        rx = r.rx
+        ry = r.ry
+        rz = r.rz
     }
-    false
+    if !active {
+        return false
+    }
+    let rel: (f32, f32, f32) = match region_camera_rel(rx, ry, rz, cam_x, cam_y, cam_z) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    match ra_find_cached_camera_rel_loc(arena, prog) {
+        .Some(loc) => {
+            if loc >= 0i32 {
+                gl_api.GlDispatch.use_program(prog)
+                ra_upload_camera_rel_loc(loc, rel)
+            }
+        },
+        .None => {
+            gl_api.GlDispatch.uniform_4f(prog, "uRegionCameraRel", rel.0, rel.1, rel.2, 0.0f32)
+        },
+    }
+    true
 }
 
 /// Synchronizes `region_idx`'s static region-local `RegionOrigins` UBO to slot `6` (uploading
-/// only when dirty), binds it, uploads `uRegionCameraRel` via `uniform_4f` (`f64`-subtracted),
-/// and submits `plan` via `MdiTerrainPipeline.submit_elements_pass`.
+/// only when dirty), binds it, uploads `uRegionCameraRel` via its cached uniform location
+/// (`uniform_4fv`, `f64`-subtracted, zero per-frame name lookups), and submits `plan` via
+/// `MdiTerrainPipeline.submit_elements_pass`.
 pub fn TerrainRegionArena.submit_region_plan_for_program_gpu(
     mut arena: TerrainRegionArena,
     prog: u32,
@@ -1449,7 +1870,9 @@ pub fn TerrainRegionArena.submit_region_plan_for_program_gpu(
     if !TerrainRegionArena.sync_region_origins_gpu(mut arena, region_idx) {
         return 0i32
     }
-    gl_api.GlDispatch.uniform_4f(prog, "uRegionCameraRel", rel.0, rel.1, rel.2, 0.0f32)
+    let loc: i32 = ra_resolve_camera_rel_loc(mut arena, prog)
+    gl_api.GlDispatch.use_program(prog)
+    ra_upload_camera_rel_loc(loc, rel)
     MdiTerrainPipeline.submit_elements_pass(
         mut arena.pipeline,
         vao,
@@ -1549,7 +1972,8 @@ priv fn ra_sort_candidates(mut keys: [u64], mut idxs: [u32], count: u64, descend
 /// For each region with at least one surviving draw:
 /// 1. Uploads its static region-local `4,096 B` `RegionOrigins` UBO ONLY if `origins_dirty` is
 ///    `true` (`0` UBO DMA on camera motion), then binds it to `TERRAIN_ORIGIN_UBO_SLOT` (`6`).
-/// 2. Computes `uRegionCameraRel` in `f64` and emits one `GlDispatch.uniform_4f` call (`w = 0.0`).
+/// 2. Computes `uRegionCameraRel` in `f64` and uploads it via the cached uniform location
+///    (`GlDispatch.uniform_4fv`, `w = 0.0`, zero per-frame uniform name lookups).
 /// 3. Submits one `MdiTerrainPipeline.submit_elements_pass` (`glMultiDrawElementsBaseVertex`).
 pub fn TerrainRegionArena.draw_visible_regions(
     mut arena: TerrainRegionArena,
@@ -1603,6 +2027,8 @@ pub fn TerrainRegionArena.draw_visible_regions(
     ra_sort_candidates(mut keys, mut idxs, cand_count, back_to_front)
 
     let masks: [u8; 256] = [0u8; 256]
+    let prog_bound: bool = false
+    let cam_rel_loc: i32 = -1i32
     let ci: u64 = 0u64
     while ci < cand_count {
         let ridx: u32 = idxs[ci]
@@ -1655,7 +2081,12 @@ pub fn TerrainRegionArena.draw_visible_regions(
         if synced.1 {
             stats.origin_ubos_uploaded += 1u32
         }
-        gl_api.GlDispatch.uniform_4f(prog, "uRegionCameraRel", rel.0, rel.1, rel.2, 0.0f32)
+        if !prog_bound {
+            cam_rel_loc = ra_resolve_camera_rel_loc(mut arena, prog)
+            gl_api.GlDispatch.use_program(prog)
+            prog_bound = true
+        }
+        ra_upload_camera_rel_loc(cam_rel_loc, rel)
         let drawn: i32 = MdiTerrainPipeline.submit_elements_pass(
             mut arena.pipeline,
             vao,
@@ -1688,4 +2119,5 @@ pub fn TerrainRegionArena.destroy_gpu(mut arena: TerrainRegionArena) needs { gl_
         i += 1u64
     }
     MdiTerrainPipeline.destroy_gpu(mut arena.pipeline)
+    ra_clear_program_cache(mut arena)
 }
