@@ -39,6 +39,16 @@ typedef intptr_t GLintptr;
 typedef ptrdiff_t GLsizeiptr;
 typedef int64_t GLint64;
 typedef uint64_t GLuint64;
+typedef struct __GLsync *GLsync;
+
+_Static_assert(
+    sizeof(GLint) == sizeof(int32_t) && sizeof(GLsizei) == sizeof(int32_t),
+    "GLint and GLsizei must be 32-bit"
+);
+_Static_assert(
+    sizeof(GLsync) == sizeof(uintptr_t) && sizeof(uintptr_t) <= sizeof(uint64_t),
+    "GLsync must fit in uint64_t"
+);
 
 #ifdef _WIN32
 #define MSYS_GLAPI __stdcall
@@ -161,6 +171,15 @@ typedef uint64_t GLuint64;
 #define GL_UNIFORM_BUFFER_START 0x8A29u
 #define GL_UNIFORM_BUFFER_SIZE 0x8A2Au
 #define GL_INVALID_INDEX 0xFFFFFFFFu
+#define GL_DRAW_INDIRECT_BUFFER 0x8F3Fu
+#define GL_DRAW_INDIRECT_BUFFER_BINDING 0x8F43u
+
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117u
+#define GL_SYNC_FLUSH_COMMANDS_BIT 0x00000001u
+#define GL_ALREADY_SIGNALED 0x911Au
+#define GL_TIMEOUT_EXPIRED 0x911Bu
+#define GL_CONDITION_SATISFIED 0x911Cu
+#define GL_WAIT_FAILED 0x911Du
 
 #define GL_FRAGMENT_SHADER 0x8B30u
 #define GL_VERTEX_SHADER 0x8B31u
@@ -183,6 +202,13 @@ typedef uint64_t GLuint64;
 #define MSYS_GL_TEX_UNITS 16
 #define MSYS_GL_UBO_SLOTS 8
 #define MSYS_GL_STATE_STACK 4
+#define MSYS_GL_MULTI_STACK 512u
+
+#define MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX (1u << 0)
+#define MSYS_GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT (1u << 1)
+#define MSYS_GL_CAP_BUFFER_STORAGE (1u << 2)
+#define MSYS_GL_CAP_SYNC_OBJECTS (1u << 3)
+#define MSYS_GL_CAP_MULTI_DRAW_ARRAYS (1u << 4)
 
 typedef void *(*msys_loader_fn)(const char *name);
 #ifdef _WIN32
@@ -281,6 +307,10 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *BufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
     void (MSYS_GLAPI *BindBufferBase)(GLenum, GLuint, GLuint);
     void (MSYS_GLAPI *BindBufferRange)(GLenum, GLuint, GLuint, GLintptr, GLsizeiptr);
+    void (MSYS_GLAPI *BufferStorage)(GLenum, GLsizeiptr, const void *, GLbitfield);
+    void *(MSYS_GLAPI *MapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+    void (MSYS_GLAPI *FlushMappedBufferRange)(GLenum, GLintptr, GLsizeiptr);
+    GLboolean (MSYS_GLAPI *UnmapBuffer)(GLenum);
 
     void (MSYS_GLAPI *GenFramebuffers)(GLsizei, GLuint *);
     void (MSYS_GLAPI *DeleteFramebuffers)(GLsizei, const GLuint *);
@@ -301,7 +331,11 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *VertexAttribDivisor)(GLuint, GLuint);
     void (MSYS_GLAPI *DrawArrays)(GLenum, GLint, GLsizei);
     void (MSYS_GLAPI *DrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei);
+    void (MSYS_GLAPI *DrawArraysInstancedBaseInstance)(GLenum, GLint, GLsizei, GLsizei, GLuint);
     void (MSYS_GLAPI *DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
+    void (MSYS_GLAPI *MultiDrawArrays)(GLenum, const GLint *, const GLsizei *, GLsizei);
+    void (MSYS_GLAPI *MultiDrawElementsBaseVertex)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *);
+    void (MSYS_GLAPI *MultiDrawArraysIndirect)(GLenum, const void *, GLsizei, GLsizei);
 
     void (MSYS_GLAPI *GenQueries)(GLsizei, GLuint *);
     void (MSYS_GLAPI *BeginQuery)(GLenum, GLuint);
@@ -309,7 +343,12 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *GetQueryObjectuiv)(GLuint, GLenum, GLuint *);
     void (MSYS_GLAPI *GetQueryObjectui64v)(GLuint, GLenum, GLuint64 *);
 
+    GLsync (MSYS_GLAPI *FenceSync)(GLenum, GLbitfield);
+    GLenum (MSYS_GLAPI *ClientWaitSync)(GLsync, GLbitfield, GLuint64);
+    void (MSYS_GLAPI *DeleteSync)(GLsync);
+
     int ready;
+    int gl_major;
     int is_core_profile;
     int tex_unit_count;
     int num_binary_formats;
@@ -667,6 +706,10 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(BufferSubData);
     LOAD_GL(BindBufferBase);
     LOAD_GL(BindBufferRange);
+    LOAD_GL(BufferStorage);
+    LOAD_GL(MapBufferRange);
+    LOAD_GL(FlushMappedBufferRange);
+    LOAD_GL(UnmapBuffer);
 
     LOAD_GL(GenFramebuffers);
     LOAD_GL(DeleteFramebuffers);
@@ -687,13 +730,21 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(VertexAttribDivisor);
     LOAD_GL(DrawArrays);
     LOAD_GL(DrawArraysInstanced);
+    LOAD_GL(DrawArraysInstancedBaseInstance);
     LOAD_GL(DrawElementsInstanced);
+    LOAD_GL(MultiDrawArrays);
+    LOAD_GL(MultiDrawElementsBaseVertex);
+    LOAD_GL(MultiDrawArraysIndirect);
 
     LOAD_GL(GenQueries);
     LOAD_GL(BeginQuery);
     LOAD_GL(EndQuery);
     LOAD_GL(GetQueryObjectuiv);
     LOAD_GL(GetQueryObjectui64v);
+
+    LOAD_GL(FenceSync);
+    LOAD_GL(ClientWaitSync);
+    LOAD_GL(DeleteSync);
 #if !defined(_WIN32) && !defined(__APPLE__)
     if (egl_mod) {
         dlclose(egl_mod);
@@ -719,6 +770,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     if (major >= 3) {
         g_gl.GetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile_mask);
     }
+    g_gl.gl_major = major > 0 ? (int)major : 0;
     g_gl.is_core_profile = (major >= 3) && ((profile_mask & GL_CONTEXT_CORE_PROFILE_BIT) != 0);
     msys_drain_errors();
 
@@ -2077,4 +2129,319 @@ uint64_t msys_gl_timer_end_ns(void) {
     g_gl.timer_idx = prev;
     g_gl.timer_primed = 1;
     return g_gl.timer_last_ns;
+}
+
+static int msys_has_draw_indirect_target(void) {
+    return g_gl.gl_major >= 4 || g_gl.MultiDrawArraysIndirect != NULL;
+}
+
+uint32_t msys_gl_caps_mask(void) {
+    if (!g_gl.ready) return 0u;
+    uint32_t mask = 0u;
+    if (g_gl.MultiDrawElementsBaseVertex) {
+        mask |= MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX;
+    }
+    if (g_gl.MultiDrawArraysIndirect) {
+        mask |= MSYS_GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT;
+    }
+    if (g_gl.BufferStorage && g_gl.MapBufferRange &&
+        g_gl.FlushMappedBufferRange && g_gl.UnmapBuffer) {
+        mask |= MSYS_GL_CAP_BUFFER_STORAGE;
+    }
+    if (g_gl.FenceSync && g_gl.ClientWaitSync && g_gl.DeleteSync) {
+        mask |= MSYS_GL_CAP_SYNC_OBJECTS;
+    }
+    if (g_gl.MultiDrawArrays) {
+        mask |= MSYS_GL_CAP_MULTI_DRAW_ARRAYS;
+    }
+    return mask;
+}
+
+uint32_t msys_gl_create_indirect_buffer(uint64_t size_bytes) {
+    if (!g_gl.ready || size_bytes == 0u || size_bytes > (uint64_t)PTRDIFF_MAX) return 0u;
+    if (!g_gl.GenBuffers || !g_gl.BindBuffer || !g_gl.BufferData) return 0u;
+    if (!msys_has_draw_indirect_target()) return 0u;
+    GLuint buf = 0u;
+    g_gl.GenBuffers(1, &buf);
+    if (buf == 0u) return 0u;
+    GLint prev = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &prev);
+    }
+    msys_drain_errors();
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, buf);
+    g_gl.BufferData(GL_DRAW_INDIRECT_BUFFER, (GLsizeiptr)size_bytes, NULL, GL_DYNAMIC_DRAW);
+    GLenum err = g_gl.GetError ? g_gl.GetError() : GL_NO_ERROR;
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, msys_u32_id(prev));
+    if (err != GL_NO_ERROR) {
+        if (g_gl.DeleteBuffers) {
+            g_gl.DeleteBuffers(1, &buf);
+        }
+        return 0u;
+    }
+    return buf;
+}
+
+void msys_gl_update_indirect_buffer(uint32_t buf, const uint8_t *data, size_t data_len) {
+    if (!g_gl.ready || buf == 0u || !data || data_len == 0u) return;
+    if (data_len > (size_t)PTRDIFF_MAX) return;
+    if (!g_gl.BindBuffer || !g_gl.BufferSubData) return;
+    if (!msys_has_draw_indirect_target()) return;
+    GLint prev = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &prev);
+    }
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, buf);
+    g_gl.BufferSubData(GL_DRAW_INDIRECT_BUFFER, 0, (GLsizeiptr)data_len, data);
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, msys_u32_id(prev));
+}
+
+int32_t msys_gl_multi_draw_arrays_indirect(
+    uint32_t vao, uint32_t indirect_buf, uint32_t mode,
+    uint64_t offset_bytes, int32_t draw_count, int32_t stride
+) {
+    if (!g_gl.ready || !g_gl.MultiDrawArraysIndirect ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer) {
+        return 0;
+    }
+    if (vao == 0u || indirect_buf == 0u || draw_count <= 0 || stride < 0) return 0;
+    if ((offset_bytes & 3u) != 0u || (stride & 3) != 0) return 0;
+    if ((uint64_t)(uintptr_t)offset_bytes != offset_bytes) return 0;
+
+    uint64_t eff_stride = (stride == 0) ? 16u : (uint64_t)stride;
+    uint64_t span = (uint64_t)(draw_count - 1) * eff_stride;
+    if (offset_bytes > (uint64_t)PTRDIFF_MAX - 16u ||
+        span > (uint64_t)PTRDIFF_MAX - 16u - offset_bytes) {
+        return 0;
+    }
+
+    GLint prev_indirect = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &prev_indirect);
+    }
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect_buf);
+    g_gl.MultiDrawArraysIndirect(
+        (GLenum)mode,
+        (const void *)(uintptr_t)offset_bytes,
+        (GLsizei)draw_count,
+        (GLsizei)stride
+    );
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, msys_u32_id(prev_indirect));
+    return draw_count;
+}
+
+int32_t msys_gl_multi_draw_elements_base_vertex(
+    uint32_t vao, uint32_t ebo, uint32_t mode,
+    const int32_t *counts, size_t counts_len,
+    const uint64_t *indices_u32, size_t indices_u32_len,
+    const int32_t *base_verts, size_t base_verts_len,
+    int32_t draw_count
+) {
+    if (!g_gl.ready || !g_gl.MultiDrawElementsBaseVertex ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer) {
+        return 0;
+    }
+    if (vao == 0u || ebo == 0u || draw_count <= 0) return 0;
+    if (!counts || !indices_u32 || !base_verts) return 0;
+
+    size_t n = (size_t)draw_count;
+    if (counts_len < n || indices_u32_len < n || base_verts_len < n) return 0;
+    if (n > (size_t)PTRDIFF_MAX / sizeof(const void *)) return 0;
+
+    const void *stack_ptrs[MSYS_GL_MULTI_STACK];
+    const void **ptrs = stack_ptrs;
+    if (n <= MSYS_GL_MULTI_STACK) {
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t off = indices_u32[i];
+            if (counts[i] < 0 || (uint64_t)(uintptr_t)off != off ||
+                off > (uint64_t)PTRDIFF_MAX) {
+                return 0;
+            }
+            stack_ptrs[i] = (const void *)(uintptr_t)off;
+        }
+    } else {
+        for (size_t i = 0u; i < n; i++) {
+            uint64_t off = indices_u32[i];
+            if (counts[i] < 0 || (uint64_t)(uintptr_t)off != off ||
+                off > (uint64_t)PTRDIFF_MAX) {
+                return 0;
+            }
+        }
+        ptrs = (const void **)malloc(n * sizeof(const void *));
+        if (!ptrs) return 0;
+        for (size_t i = 0u; i < n; i++) {
+            ptrs[i] = (const void *)(uintptr_t)indices_u32[i];
+        }
+    }
+
+    g_gl.BindVertexArray(vao);
+    g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    g_gl.MultiDrawElementsBaseVertex(
+        (GLenum)mode,
+        (const GLsizei *)counts,
+        GL_UNSIGNED_INT,
+        ptrs,
+        (GLsizei)draw_count,
+        (const GLint *)base_verts
+    );
+
+    if (ptrs != stack_ptrs) {
+        free(ptrs);
+    }
+    return draw_count;
+}
+
+int32_t msys_gl_multi_draw_arrays_fallback(
+    uint32_t vao, uint32_t mode,
+    const uint8_t *cmds_16b, size_t cmds_16b_len,
+    int32_t draw_count
+) {
+    if (!g_gl.ready || !g_gl.BindVertexArray) return 0;
+    if (vao == 0u || !cmds_16b || draw_count <= 0) return 0;
+    if (!g_gl.MultiDrawArrays && !g_gl.DrawArraysInstancedBaseInstance &&
+        !g_gl.DrawArraysInstanced && !g_gl.DrawArrays) {
+        return 0;
+    }
+
+    size_t n = (size_t)draw_count;
+    if (n > cmds_16b_len / 16u) return 0;
+
+    int can_mda = (g_gl.MultiDrawArrays != NULL) ? 1 : 0;
+    int needs_base_inst = 0;
+    int needs_instanced = 0;
+    size_t active = 0u;
+
+    for (size_t i = 0u; i < n; i++) {
+        uint32_t cmd[4];
+        memcpy(cmd, cmds_16b + i * 16u, 16u);
+        if (cmd[0] > (uint32_t)INT32_MAX ||
+            cmd[1] > (uint32_t)INT32_MAX ||
+            cmd[2] > (uint32_t)INT32_MAX) {
+            return 0;
+        }
+        if (cmd[0] == 0u || cmd[1] == 0u) continue;
+        active++;
+        if (cmd[3] != 0u) {
+            can_mda = 0;
+            needs_base_inst = 1;
+        }
+        if (cmd[1] > 1u) {
+            can_mda = 0;
+            needs_instanced = 1;
+        }
+    }
+
+    if (needs_base_inst && !g_gl.DrawArraysInstancedBaseInstance) {
+        return 0;
+    }
+    if (!can_mda && needs_instanced &&
+        !g_gl.DrawArraysInstancedBaseInstance && !g_gl.DrawArraysInstanced) {
+        return 0;
+    }
+    if (active == 0u) return draw_count;
+
+    g_gl.BindVertexArray(vao);
+    if (can_mda) {
+        GLint stack_first[MSYS_GL_MULTI_STACK];
+        GLsizei stack_count[MSYS_GL_MULTI_STACK];
+        size_t batch = 0u;
+        for (size_t i = 0u; i < n; i++) {
+            uint32_t cmd[4];
+            memcpy(cmd, cmds_16b + i * 16u, 16u);
+            if (cmd[0] == 0u || cmd[1] == 0u) continue;
+            stack_first[batch] = (GLint)cmd[2];
+            stack_count[batch] = (GLsizei)cmd[0];
+            batch++;
+            if (batch == MSYS_GL_MULTI_STACK) {
+                g_gl.MultiDrawArrays((GLenum)mode, stack_first, stack_count, (GLsizei)batch);
+                batch = 0u;
+            }
+        }
+        if (batch > 0u) {
+            g_gl.MultiDrawArrays((GLenum)mode, stack_first, stack_count, (GLsizei)batch);
+        }
+    } else if (needs_base_inst) {
+        for (size_t i = 0u; i < n; i++) {
+            uint32_t cmd[4];
+            memcpy(cmd, cmds_16b + i * 16u, 16u);
+            if (cmd[0] == 0u || cmd[1] == 0u) continue;
+            g_gl.DrawArraysInstancedBaseInstance(
+                (GLenum)mode, (GLint)cmd[2], (GLsizei)cmd[0], (GLsizei)cmd[1], (GLuint)cmd[3]
+            );
+        }
+    } else {
+        for (size_t i = 0u; i < n; i++) {
+            uint32_t cmd[4];
+            memcpy(cmd, cmds_16b + i * 16u, 16u);
+            if (cmd[0] == 0u || cmd[1] == 0u) continue;
+            if (cmd[1] == 1u && g_gl.DrawArrays) {
+                g_gl.DrawArrays((GLenum)mode, (GLint)cmd[2], (GLsizei)cmd[0]);
+            } else if (g_gl.DrawArraysInstanced) {
+                g_gl.DrawArraysInstanced(
+                    (GLenum)mode, (GLint)cmd[2], (GLsizei)cmd[0], (GLsizei)cmd[1]
+                );
+            } else {
+                g_gl.DrawArraysInstancedBaseInstance(
+                    (GLenum)mode, (GLint)cmd[2], (GLsizei)cmd[0], (GLsizei)cmd[1], 0u
+                );
+            }
+        }
+    }
+    return draw_count;
+}
+
+uint64_t msys_gl_fence_create(void) {
+    if (!g_gl.ready || !g_gl.FenceSync) return 0u;
+    GLsync sync = g_gl.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0u);
+    if (!sync) return 0u;
+    uintptr_t addr = 0u;
+    memcpy(&addr, &sync, sizeof(addr));
+    return (uint64_t)addr;
+}
+
+int32_t msys_gl_fence_wait(uint64_t fence, uint64_t timeout_ns) {
+    if (!g_gl.ready || fence == 0u || !g_gl.ClientWaitSync) return 0;
+    if ((uint64_t)(uintptr_t)fence != fence) return 0;
+    uintptr_t addr = (uintptr_t)fence;
+    GLsync sync = NULL;
+    memcpy(&sync, &addr, sizeof(sync));
+    GLbitfield flags = (timeout_ns > 0u) ? GL_SYNC_FLUSH_COMMANDS_BIT : 0u;
+    GLenum res = g_gl.ClientWaitSync(sync, flags, (GLuint64)timeout_ns);
+    if (res == GL_ALREADY_SIGNALED || res == GL_CONDITION_SATISFIED) return 1;
+    if (res == GL_TIMEOUT_EXPIRED) return 0;
+    return -1;
+}
+
+void msys_gl_fence_delete(uint64_t fence) {
+    if (!g_gl.ready || fence == 0u || !g_gl.DeleteSync) return;
+    if ((uint64_t)(uintptr_t)fence != fence) return;
+    uintptr_t addr = (uintptr_t)fence;
+    GLsync sync = NULL;
+    memcpy(&sync, &addr, sizeof(sync));
+    g_gl.DeleteSync(sync);
+}
+
+uint32_t msys_gl_create_storage_buffer(uint64_t size_bytes, uint32_t flags) {
+    if (!g_gl.ready || !g_gl.BufferStorage || !g_gl.GenBuffers || !g_gl.BindBuffer) return 0u;
+    if (size_bytes == 0u || size_bytes > (uint64_t)PTRDIFF_MAX) return 0u;
+    GLuint buf = 0u;
+    g_gl.GenBuffers(1, &buf);
+    if (buf == 0u) return 0u;
+    GLint prev = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev);
+    }
+    msys_drain_errors();
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, buf);
+    g_gl.BufferStorage(GL_ARRAY_BUFFER, (GLsizeiptr)size_bytes, NULL, (GLbitfield)flags);
+    GLenum err = g_gl.GetError ? g_gl.GetError() : GL_NO_ERROR;
+    g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(prev));
+    if (err != GL_NO_ERROR) {
+        if (g_gl.DeleteBuffers) {
+            g_gl.DeleteBuffers(1, &buf);
+        }
+        return 0u;
+    }
+    return buf;
 }

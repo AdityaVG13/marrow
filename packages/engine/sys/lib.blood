@@ -10,7 +10,7 @@ namespace sys
 
 /// Low-level C11 platform shim operations backed by `marrow/sys/c/*.c`.
 ///
-/// Slice arguments (`[u8]`, `mut [u8]`, `[f32]`) cross the C ABI as
+/// Slice arguments (`[u8]`, `mut [u8]`, `[f32]`, `[i32]`, `[u64]`) cross the C ABI as
 /// `(ptr, len)` pairs; every C entry point bounds-checks and null-terminates
 /// paths and GLSL identifiers into stack buffers before calling OS or GL APIs.
 pub shareable extern service SysC {
@@ -265,6 +265,94 @@ pub shareable extern service SysC {
     /// Ends the active GPU timer query and returns the most recently completed
     /// elapsed duration in nanoseconds without stalling the pipeline.
     fn msys_gl_timer_end_ns() -> u64 = "msys_gl_timer_end_ns"
+
+    /// Returns a bitmask of optional OpenGL fast-path capabilities resolved by
+    /// `msys_gl_init` (`0` when GL is not initialized): bit 0 =
+    /// `MultiDrawElementsBaseVertex`, bit 1 = `MultiDrawArraysIndirect`,
+    /// bit 2 = `BufferStorage` (with `MapBufferRange`, `FlushMappedBufferRange`,
+    /// and `UnmapBuffer`), bit 3 = `SyncObjects` (`FenceSync`, `ClientWaitSync`,
+    /// `DeleteSync`), bit 4 = `MultiDrawArrays`.
+    fn msys_gl_caps_mask() -> u32 = "msys_gl_caps_mask"
+
+    /// Allocates an uninitialized `GL_DRAW_INDIRECT_BUFFER` (`0x8F3F`) of
+    /// `size_bytes` bytes with `GL_DYNAMIC_DRAW`. Returns `0` when GL is not
+    /// initialized, indirect draw buffers are unavailable, `size_bytes` is `0`
+    /// or exceeds `PTRDIFF_MAX`, or allocation fails.
+    fn msys_gl_create_indirect_buffer(size_bytes: u64) -> u32 = "msys_gl_create_indirect_buffer"
+
+    /// Uploads `data` into indirect draw buffer `buf` at offset `0` on
+    /// `GL_DRAW_INDIRECT_BUFFER` (`0x8F3F`), preserving the prior binding.
+    /// No-op when GL is not initialized, `buf == 0`, indirect buffers are
+    /// unavailable, or `data` is empty or exceeds `PTRDIFF_MAX`.
+    fn msys_gl_update_indirect_buffer(buf: u32, data: [u8]) = "msys_gl_update_indirect_buffer"
+
+    /// Issues `glMultiDrawArraysIndirect` using `vao` and `indirect_buf` at
+    /// 4-byte-aligned `offset_bytes` for `draw_count` commands separated by
+    /// `stride` bytes (`0` for tightly packed 16-byte commands), preserving
+    /// `GL_DRAW_INDIRECT_BUFFER_BINDING`. Returns `0` if unsupported or if any
+    /// argument is invalid, negative, misaligned, or overflows `PTRDIFF_MAX`;
+    /// otherwise draws and returns `draw_count`.
+    fn msys_gl_multi_draw_arrays_indirect(
+        vao: u32,
+        indirect_buf: u32,
+        mode: u32,
+        offset_bytes: u64,
+        draw_count: i32,
+        stride: i32,
+    ) -> i32 = "msys_gl_multi_draw_arrays_indirect"
+
+    /// Issues `glMultiDrawElementsBaseVertex` (`GL_UNSIGNED_INT`) using `vao`
+    /// and element buffer `ebo`. `indices_u32` stores per-draw byte offsets
+    /// into `ebo` (converted via `uintptr_t`). Validates all three slice
+    /// lengths are `>= draw_count`, rejects negative counts or overflowing
+    /// offsets, and works on OpenGL 3.2+ including macOS 4.1 Core. Returns `0`
+    /// if unsupported or invalid, else `draw_count`.
+    fn msys_gl_multi_draw_elements_base_vertex(
+        vao: u32,
+        ebo: u32,
+        mode: u32,
+        counts: [i32],
+        indices_u32: [u64],
+        base_verts: [i32],
+        draw_count: i32,
+    ) -> i32 = "msys_gl_multi_draw_elements_base_vertex"
+
+    /// Executes `draw_count` packed 16-byte `DrawArraysIndirectCommand` records
+    /// (`{count, instanceCount, first, baseInstance}` as `u32[4]`) on `vao` via
+    /// `glMultiDrawArrays` when all active draws have `instanceCount == 1` and
+    /// `baseInstance == 0`, or loops `glDrawArraysInstancedBaseInstance` /
+    /// `glDrawArraysInstanced` / `glDrawArrays` otherwise (for macOS GL 4.1
+    /// compatibility). Returns `0` if unsupported, `cmds_16b.len() < draw_count * 16`,
+    /// or any command field exceeds `INT32_MAX` (or needs `baseInstance` without
+    /// `glDrawArraysInstancedBaseInstance`); otherwise returns `draw_count`.
+    fn msys_gl_multi_draw_arrays_fallback(
+        vao: u32,
+        mode: u32,
+        cmds_16b: [u8],
+        draw_count: i32,
+    ) -> i32 = "msys_gl_multi_draw_arrays_fallback"
+
+    /// Inserts a `GL_SYNC_GPU_COMMANDS_COMPLETE` fence sync object and returns
+    /// its opaque handle as `u64`, or `0` if GL is not initialized, sync
+    /// objects are unsupported, or creation fails.
+    fn msys_gl_fence_create() -> u64 = "msys_gl_fence_create"
+
+    /// Waits on `fence` for up to `timeout_ns` nanoseconds (flushing commands
+    /// when `timeout_ns > 0`). Returns `1` when signaled, `0` on timeout or
+    /// when GL is not initialized or `fence` is `0`/unsupported, and `-1` on
+    /// `GL_WAIT_FAILED`.
+    fn msys_gl_fence_wait(fence: u64, timeout_ns: u64) -> i32 = "msys_gl_fence_wait"
+
+    /// Deletes a fence sync object created by `msys_gl_fence_create` (no-op if
+    /// `fence == 0` or GL is not initialized).
+    fn msys_gl_fence_delete(fence: u64) = "msys_gl_fence_delete"
+
+    /// Allocates an immutable `glBufferStorage` buffer of `size_bytes` bytes
+    /// with `flags` (GL 4.4 Core / `ARB_buffer_storage`), preserving
+    /// `GL_ARRAY_BUFFER_BINDING`. Returns `0` if `glBufferStorage` is
+    /// unsupported, `size_bytes` is `0` or exceeds `PTRDIFF_MAX`, or GL reports
+    /// an error.
+    fn msys_gl_create_storage_buffer(size_bytes: u64, flags: u32) -> u32 = "msys_gl_create_storage_buffer"
 
     // -----------------------------------------------------------------------
     // 256-slot hot-reload dynamic library loader (never calls FreeLibrary)
@@ -718,5 +806,83 @@ test "gl edge counts and unbalanced restore without context" {
             i -= 1i32
         }
         SysC.msys_gl_restore_state()
+    }
+}
+
+test "gl fast-path helpers safe without context and reject bad args" {
+    provide { SysC } {
+        let empty_u8: [u8; 0] = []
+        let short_cmd: [u8; 15] = [0u8; 15]
+        let one_cmd: [u8; 16] = [0u8; 16]
+        let two_cmds: [u8; 32] = [0u8; 32]
+        let counts: [i32; 2] = [6i32, 12i32]
+        let neg_counts: [i32; 2] = [-1i32, 6i32]
+        let indices: [u64; 2] = [0u64, 24u64]
+        let bad_indices: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFFFu64]
+        let base_verts: [i32; 2] = [0i32, 4i32]
+        let short_i32: [i32; 1] = [6i32]
+        let short_u64: [u64; 1] = [0u64]
+
+        // Capability mask must be 0 without a GL context.
+        assert SysC.msys_gl_caps_mask() == 0u32
+
+        // Indirect and immutable storage buffer creation/update bounds.
+        assert SysC.msys_gl_create_indirect_buffer(0u64) == 0u32
+        assert SysC.msys_gl_create_indirect_buffer(64u64) == 0u32
+        assert SysC.msys_gl_create_indirect_buffer(0x8000000000000000u64) == 0u32
+        assert SysC.msys_gl_create_indirect_buffer(0xFFFFFFFFFFFFFFFFu64) == 0u32
+        SysC.msys_gl_update_indirect_buffer(0u32, one_cmd)
+        SysC.msys_gl_update_indirect_buffer(1u32, empty_u8)
+        SysC.msys_gl_update_indirect_buffer(1u32, one_cmd)
+
+        assert SysC.msys_gl_create_storage_buffer(0u64, 0u32) == 0u32
+        assert SysC.msys_gl_create_storage_buffer(64u64, 0x01C2u32) == 0u32
+        assert SysC.msys_gl_create_storage_buffer(0x8000000000000000u64, 0u32) == 0u32
+        assert SysC.msys_gl_create_storage_buffer(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFu32) == 0u32
+
+        // MultiDrawArraysIndirect: unsupported, zero ids, negative, misaligned, overflow.
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, 2i32, 16i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(0u32, 2u32, 4u32, 0u64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 0u32, 4u32, 0u64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, 0i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, -1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, -2147483648i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, 1i32, -4i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, 1i32, 3i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 2u64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0xFFFFFFFFFFFFFFFFu64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0x7FFFFFFFFFFFFFF0u64, 2i32, 16i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_indirect(1u32, 2u32, 4u32, 0u64, 2147483647i32, 16i32) == 0i32
+
+        // MultiDrawElementsBaseVertex: unsupported, zero ids, short slices, negative/overflow.
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, indices, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(0u32, 2u32, 4u32, counts, indices, base_verts, 1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 0u32, 4u32, counts, indices, base_verts, 1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, indices, base_verts, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, indices, base_verts, -1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, short_i32, indices, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, short_u64, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, indices, short_i32, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, neg_counts, indices, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, bad_indices, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex(1u32, 2u32, 4u32, counts, indices, base_verts, 2147483647i32) == 0i32
+
+        // MultiDrawArrays fallback: unsupported, zero vao, short buffer, negative/overflow.
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, two_cmds, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(0u32, 4u32, one_cmd, 1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, empty_u8, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, empty_u8, 1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, short_cmd, 1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, one_cmd, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, one_cmd, -1i32) == 0i32
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, one_cmd, 2147483647i32) == 0i32
+
+        // Fence sync helpers must be null/0-safe without a context.
+        assert SysC.msys_gl_fence_create() == 0u64
+        assert SysC.msys_gl_fence_wait(0u64, 0u64) == 0i32
+        assert SysC.msys_gl_fence_wait(0u64, 1000000u64) == 0i32
+        assert SysC.msys_gl_fence_wait(0x1234u64, 0u64) == 0i32
+        SysC.msys_gl_fence_delete(0u64)
+        SysC.msys_gl_fence_delete(0x1234u64)
     }
 }

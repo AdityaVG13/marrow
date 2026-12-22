@@ -97,6 +97,6 @@ export interface VesselParityRow {
 // Keep FPS fields null until populated from matched idle blood_bench captures.
 export const VESSEL_PARITY_ROWS: VesselParityRow[] = [
   { machine: "Adais", spec: "RTX 5070 Ti", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
-  { machine: "Blade", spec: "i7-12800H", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
+  { machine: "Blade", spec: "RTX 3080 Ti Laptop", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
   { machine: "MacBook Air", spec: "Apple M4", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
 ];
