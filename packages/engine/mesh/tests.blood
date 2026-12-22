@@ -1350,3 +1350,521 @@ test "blockstate hardening variant keys duplicates and multipart edge cases" {
     assert match (try parse_blockstate(s33)) { .Err(MeshError.InvalidBlockstate) => true, _ => false }
 }
 
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests and 256-case seeded fuzz tests
+// (seed 0x6D6172726F77u64). Note: `mesh.BakedVertex` is rigid (no bone fields);
+// skeletal bone weight/index and `BonePaletteUbo` tests live in
+// `packages/engine/gpu/fuzz_tests.blood`.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fz_next_u64(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = st
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn fz_f32(mut rng: u64) -> f32 {
+    let r: u64 = fz_next_u64(mut rng)
+    let m: u64 = r & 15u64
+    if m == 0u64 { std.f32.NAN }
+    else if m == 1u64 { std.f32.INFINITY }
+    else if m == 2u64 { std.f32.NEG_INFINITY }
+    else if m == 3u64 { 0.0f32 }
+    else if m == 4u64 { -0.0f32 }
+    else if m == 5u64 { std.f32.from_bits(0x7F7F_FFFFu32) }
+    else if m == 6u64 { std.f32.from_bits(0xFF7F_FFFFu32) }
+    else if m == 7u64 { std.f32.from_bits(0x0000_0001u32) }
+    else if m == 8u64 { std.f32.from_bits(0x8000_0001u32) }
+    else if m == 9u64 { 1.0f32 }
+    else if m == 10u64 { -1.0f32 }
+    else if m == 11u64 { 1.0e20f32 }
+    else if m == 12u64 { -1.0e20f32 }
+    else { std.f32.from_bits((r >> 16u64).to_u32()) }
+}
+
+priv fn fz_make_vert(x: f32, y: f32, z: f32) -> BakedVertex {
+    BakedVertex {
+        x: x,
+        y: y,
+        z: z,
+        u: 0.0f32,
+        v: 0.0f32,
+        nx: 0.0f32,
+        ny: 1.0f32,
+        nz: 0.0f32,
+        rgba: 0xFFFFFFFFu32,
+        tint: -1i16,
+        face: FACE_UP,
+        shade: 1u8,
+    }
+}
+
+priv fn fz_put_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn fz_mesh_is_valid(m: BakedMesh) -> bool {
+    if m.indices.len() % 3u64 != 0u64 {
+        return false
+    }
+    let b: Aabb = m.bounds
+    if !std.f32.is_finite(b.min_x) || !std.f32.is_finite(b.min_y) || !std.f32.is_finite(b.min_z)
+        || !std.f32.is_finite(b.max_x) || !std.f32.is_finite(b.max_y) || !std.f32.is_finite(b.max_z)
+        || b.min_x > b.max_x || b.min_y > b.max_y || b.min_z > b.max_z
+    {
+        return false
+    }
+    let vi: u64 = 0u64
+    while vi < m.verts.len() {
+        let v: BakedVertex = m.verts[vi]
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z)
+            || !std.f32.is_finite(v.u) || !std.f32.is_finite(v.v)
+            || !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
+        {
+            return false
+        }
+        vi += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < m.indices.len() {
+        if m.indices[ii].to_u64() >= m.verts.len() {
+            return false
+        }
+        ii += 1u64
+    }
+    true
+}
+
+priv fn fz_rejects_mmsh(raw: [u8]) -> bool {
+    match (try decode_mesh(raw)) {
+        .Err(MeshError.InvalidBinary) => true,
+        _ => false,
+    }
+}
+
+test "adversarial MMSH counts bounds NaN Inf degenerate triangles and merge overflow" {
+    // Truncated headers 0..39 bytes all rejected.
+    let hdr: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+    fz_put_u32_le(mut hdr, 0u64, MESH_MAGIC)
+    fz_put_u32_le(mut hdr, 4u64, MESH_FORMAT_VERSION)
+    let len: u64 = 0u64
+    while len < 40u64 {
+        assert fz_rejects_mmsh(hdr.view_of()[0u64..len])
+        len += 1u64
+    }
+    // Empty valid MMSH header decodes cleanly.
+    let empty_dec: BakedMesh = decode_mesh(hdr.view_of())?
+    assert empty_dec.verts.len() == 0u64 && empty_dec.indices.len() == 0u64
+
+    // u32.MAX vertex and index counts (note u32.MAX % 3 == 0) rejected without allocating.
+    let huge_v: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+    fz_put_u32_le(mut huge_v, 0u64, MESH_MAGIC)
+    fz_put_u32_le(mut huge_v, 4u64, MESH_FORMAT_VERSION)
+    fz_put_u32_le(mut huge_v, 8u64, std.u32.MAX)
+    assert fz_rejects_mmsh(huge_v.view_of())
+
+    fz_put_u32_le(mut huge_v, 8u64, 0u32)
+    fz_put_u32_le(mut huge_v, 12u64, std.u32.MAX)
+    assert fz_rejects_mmsh(huge_v.view_of())
+
+    fz_put_u32_le(mut huge_v, 8u64, std.u32.MAX)
+    fz_put_u32_le(mut huge_v, 12u64, std.u32.MAX)
+    assert fz_rejects_mmsh(huge_v.view_of())
+
+    // 0 verts with 3 indices (52 B) and non-multiple-of-3 index counts rejected.
+    let zero_v_tri: Vec<u8> = Vec.filled<u8>(52u64, 0u8)
+    fz_put_u32_le(mut zero_v_tri, 0u64, MESH_MAGIC)
+    fz_put_u32_le(mut zero_v_tri, 4u64, MESH_FORMAT_VERSION)
+    fz_put_u32_le(mut zero_v_tri, 12u64, 3u32)
+    assert fz_rejects_mmsh(zero_v_tri.view_of())
+
+    // Non-finite and inverted header bounds rejected.
+    let bad_bits: [u32; 3] = [0x7FC0_0000u32, 0x7F80_0000u32, 0xFF80_0000u32]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let fslot: u64 = 0u64
+        while fslot < 6u64 {
+            let b: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+            fz_put_u32_le(mut b, 0u64, MESH_MAGIC)
+            fz_put_u32_le(mut b, 4u64, MESH_FORMAT_VERSION)
+            fz_put_u32_le(mut b, 16u64 + fslot * 4u64, bad_bits[bi])
+            assert fz_rejects_mmsh(b.view_of())
+            fslot += 1u64
+        }
+        bi += 1u64
+    }
+    let inv_b: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+    fz_put_u32_le(mut inv_b, 0u64, MESH_MAGIC)
+    fz_put_u32_le(mut inv_b, 4u64, MESH_FORMAT_VERSION)
+    fz_put_u32_le(mut inv_b, 16u64, (2.0f32).to_bits())
+    fz_put_u32_le(mut inv_b, 28u64, (1.0f32).to_bits())
+    assert fz_rejects_mmsh(inv_b.view_of())
+
+    // Valid single-vertex degenerate triangle [0, 0, 0] decodes cleanly.
+    let dm: BakedMesh = empty_mesh()
+    dm.verts.push(fz_make_vert(1.0f32, 2.0f32, 3.0f32))
+    dm.indices.push(0u32)
+    dm.indices.push(0u32)
+    dm.indices.push(0u32)
+    recompute_bounds(mut dm)
+    let raw_dm: Vec<u8> = encode_mesh(dm)
+    let dec_dm: BakedMesh = decode_mesh(raw_dm.view_of())?
+    assert dec_dm.verts.len() == 1u64 && dec_dm.indices.len() == 3u64
+    assert fz_mesh_is_valid(dec_dm)
+
+    // Non-finite vertex floats in all 8 slots (x, y, z, u, v, nx, ny, nz) rejected.
+    let vs: u64 = 0u64
+    while vs < 8u64 {
+        let bk: u64 = 0u64
+        while bk < 3u64 {
+            let bad_v: Vec<u8> = encode_mesh(dm)
+            fz_put_u32_le(mut bad_v, 40u64 + vs * 4u64, bad_bits[bk])
+            assert fz_rejects_mmsh(bad_v.view_of())
+            bk += 1u64
+        }
+        vs += 1u64
+    }
+
+    // Trailing byte and u32.MAX index rejected.
+    let trail: Vec<u8> = encode_mesh(dm)
+    trail.push(0u8)
+    assert fz_rejects_mmsh(trail.view_of())
+
+    let oob_max: Vec<u8> = encode_mesh(dm)
+    fz_put_u32_le(mut oob_max, 80u64, std.u32.MAX)
+    assert fz_rejects_mmsh(oob_max.view_of())
+
+    // Non-multiple-of-3 index count rejected even when byte length matches.
+    let bad_ic: Vec<u8> = Vec.filled<u8>(84u64, 0u8)
+    fz_put_u32_le(mut bad_ic, 0u64, MESH_MAGIC)
+    fz_put_u32_le(mut bad_ic, 4u64, MESH_FORMAT_VERSION)
+    fz_put_u32_le(mut bad_ic, 8u64, 1u32)
+    fz_put_u32_le(mut bad_ic, 12u64, 1u32)
+    assert fz_rejects_mmsh(bad_ic.view_of())
+
+    // compute_bounds skips leading NaN and Inf; returns zero_aabb when all non-finite.
+    let nv: [BakedVertex; 3] = [
+        fz_make_vert(std.f32.NAN, 0.0f32, 0.0f32),
+        fz_make_vert(std.f32.INFINITY, 10.0f32, 0.0f32),
+        fz_make_vert(4.0f32, 5.0f32, 6.0f32),
+    ]
+    let nb: Aabb = compute_bounds(nv)
+    assert nb.min_x == 4.0f32 && nb.max_x == 4.0f32 && nb.min_y == 5.0f32 && nb.max_z == 6.0f32
+    let all_bad: [BakedVertex; 2] = [
+        fz_make_vert(std.f32.NAN, std.f32.NAN, std.f32.NAN),
+        fz_make_vert(std.f32.NEG_INFINITY, 0.0f32, 0.0f32),
+    ]
+    let zb: Aabb = compute_bounds(all_bad)
+    assert zb.min_x == 0.0f32 && zb.max_x == 0.0f32
+
+    // merge_meshes ignores malformed src with u32.MAX index without trapping or mutating dst.
+    let dst: BakedMesh = empty_mesh()
+    dst.verts.push(fz_make_vert(0.0f32, 0.0f32, 0.0f32))
+    let bad_src: BakedMesh = empty_mesh()
+    bad_src.verts.push(fz_make_vert(1.0f32, 0.0f32, 0.0f32))
+    bad_src.indices.push(std.u32.MAX)
+    merge_meshes(mut dst, bad_src)
+    assert dst.verts.len() == 1u64 && dst.indices.len() == 0u64
+
+    // Valid merge_meshes rebases indices properly.
+    let ok_src: BakedMesh = empty_mesh()
+    ok_src.verts.push(fz_make_vert(1.0f32, 0.0f32, 0.0f32))
+    ok_src.verts.push(fz_make_vert(0.0f32, 1.0f32, 0.0f32))
+    ok_src.verts.push(fz_make_vert(0.0f32, 0.0f32, 1.0f32))
+    ok_src.indices.push(0u32)
+    ok_src.indices.push(1u32)
+    ok_src.indices.push(2u32)
+    merge_meshes(mut dst, ok_src)
+    assert dst.verts.len() == 4u64 && dst.indices.len() == 3u64
+    assert dst.indices[0u64] == 1u32 && dst.indices[1u64] == 2u32 && dst.indices[2u64] == 3u32
+}
+
+test "adversarial OBJ model voxel atlas regressions" {
+    // OBJ large finite coordinates (1e20) avoid f32 overflow in Newell normal.
+    let big_obj: BakedMesh = parse_obj("v 0 0 0\nv 1e20 0 0\nv 0 1e20 0\nf 1 2 3\n")?
+    assert fz_mesh_is_valid(big_obj)
+    assert approx(big_obj.verts[0u64].nz, 1.0f32, 1.0e-5f32)
+
+    // OBJ degenerate triangles (identical and collinear) yield finite (0, 0, 0) normal.
+    let deg_obj: BakedMesh = parse_obj("v 1 2 3\nv 2 4 6\nv 3 6 9\nf 1 1 1\nf 1 2 3\n")?
+    assert fz_mesh_is_valid(deg_obj)
+    assert deg_obj.verts[0u64].nx == 0.0f32 && deg_obj.verts[0u64].ny == 0.0f32 && deg_obj.verts[0u64].nz == 0.0f32
+    assert deg_obj.verts[3u64].nx == 0.0f32 && deg_obj.verts[3u64].ny == 0.0f32 && deg_obj.verts[3u64].nz == 0.0f32
+
+    // OBJ rejects NaN, Inf, and garbage in optional v.w and vt.w fields.
+    let bad_objs: [str; 8] = [
+        "v NaN 0 0\n",
+        "v 0 Inf 0\n",
+        "v 0 0 -Inf\n",
+        "v 0 0 0 NaN\n",
+        "v 0 0 0 bogus\n",
+        "vt 0 0 NaN\n",
+        "vt 0 0 inf\n",
+        "v 0 0 0\nf -9999999999 1 1\n",
+    ]
+    let oi: u64 = 0u64
+    while oi < 8u64 {
+        assert match (try parse_obj(bad_objs[oi])) {
+            .Err(MeshError.InvalidObj { .. }) => true,
+            .Err(MeshError.IndexOutOfRange { .. }) => true,
+            _ => false,
+        }
+        oi += 1u64
+    }
+
+    // bake_model_atlased rejects non-finite face.uv, non-finite uv_map, and rescale overflow.
+    let bad_uv_faces: Vec<ModelFace> = Vec.new<ModelFace>()
+    bad_uv_faces.push(ModelFace {
+        face: FACE_UP,
+        uv: .Some([std.f32.NAN, 0.0f32, 16.0f32, 16.0f32]),
+        texture: "block/x",
+        cullface: FACE_NONE,
+        rotation: 0u16,
+        tintindex: -1i16,
+    })
+    let bad_uv_els: Vec<ModelElement> = Vec.new<ModelElement>()
+    bad_uv_els.push(ModelElement { from: [0.0f32; 3], to: [16.0f32; 3], rotation: .None, shade: true, faces: move bad_uv_faces })
+    let bad_uv_m: BlockModel = BlockModel { parent: .None, ambient_occlusion: .None, textures: Map.new<str, str>(), has_elements: true, elements: move bad_uv_els }
+    assert match (try bake_model(bad_uv_m, 0i32, 0i32, false)) { .Err(MeshError.InvalidModel) => true, _ => false }
+
+    let ok_faces: Vec<ModelFace> = Vec.new<ModelFace>()
+    ok_faces.push(ModelFace { face: FACE_UP, uv: .None, texture: "block/x", cullface: FACE_NONE, rotation: 0u16, tintindex: -1i16 })
+    let ok_els: Vec<ModelElement> = Vec.new<ModelElement>()
+    ok_els.push(ModelElement { from: [0.0f32; 3], to: [16.0f32; 3], rotation: .None, shade: true, faces: move ok_faces })
+    let ok_m: BlockModel = BlockModel { parent: .None, ambient_occlusion: .None, textures: Map.new<str, str>(), has_elements: true, elements: move ok_els }
+    let bad_atlas: Map<str, AtlasRect> = Map.new<str, AtlasRect>()
+    bad_atlas.insert("block/x", AtlasRect { id: 1u32, x: 0u32, y: 0u32, w: 16u32, h: 16u32, u0: std.f32.INFINITY, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32 })
+    assert match (try bake_model_atlased(ok_m, 0i32, 0i32, false, bad_atlas)) { .Err(MeshError.InvalidModel) => true, _ => false }
+
+    let ovf_faces: Vec<ModelFace> = Vec.new<ModelFace>()
+    ovf_faces.push(ModelFace { face: FACE_UP, uv: .Some([0.0f32, 0.0f32, 16.0f32, 16.0f32]), texture: "block/x", cullface: FACE_NONE, rotation: 0u16, tintindex: -1i16 })
+    let ovf_els: Vec<ModelElement> = Vec.new<ModelElement>()
+    ovf_els.push(ModelElement {
+        from: [0.0f32; 3],
+        to: [1.0e38f32, 16.0f32, 16.0f32],
+        rotation: .Some(ElementRotation { origin: [0.0f32; 3], axis: AXIS_Z, angle: 89.9f32, rescale: true }),
+        shade: true,
+        faces: move ovf_faces,
+    })
+    let ovf_m: BlockModel = BlockModel { parent: .None, ambient_occlusion: .None, textures: Map.new<str, str>(), has_elements: true, elements: move ovf_els }
+    assert match (try bake_model(ovf_m, 0i32, 0i32, false)) { .Err(MeshError.InvalidModel) => true, _ => false }
+
+    // Blockstate weighted pick with all-zero weights and u32.MAX sum past u32.MAX.
+    let w_applies: Vec<VariantApply> = Vec.new<VariantApply>()
+    w_applies.push(VariantApply { model: "a", x: 0i32, y: 0i32, uvlock: false, weight: 0u32 })
+    w_applies.push(VariantApply { model: "b", x: 0i32, y: 0i32, uvlock: false, weight: 0u32 })
+    let w_vars: Vec<BlockstateVariant> = Vec.new<BlockstateVariant>()
+    w_vars.push(BlockstateVariant { key: "", applies: move w_applies })
+    let w_bs: Blockstate = Blockstate { is_multipart: false, variants: move w_vars, multipart: Vec.new<MultipartCase>() }
+    let picked0: Vec<VariantApply> = eval_blockstate_seeded(w_bs, Map.new<str, str>(), 42u64)
+    assert picked0.len() == 1u64 && picked0[0u64].model == "a"
+
+    let big_applies: Vec<VariantApply> = Vec.new<VariantApply>()
+    big_applies.push(VariantApply { model: "x", x: 0i32, y: 0i32, uvlock: false, weight: std.u32.MAX })
+    big_applies.push(VariantApply { model: "y", x: 0i32, y: 0i32, uvlock: false, weight: std.u32.MAX })
+    let big_vars: Vec<BlockstateVariant> = Vec.new<BlockstateVariant>()
+    big_vars.push(BlockstateVariant { key: "", applies: move big_applies })
+    let big_bs: Blockstate = Blockstate { is_multipart: false, variants: move big_vars, multipart: Vec.new<MultipartCase>() }
+    assert eval_blockstate_seeded(big_bs, Map.new<str, str>(), std.u32.MAX.to_u64())[0u64].model == "y"
+
+    // Voxel: inverted AABB does not overlap; bounds skips invalid; collide_axis returns 0 on non-finite.
+    let inv_box: Aabb = Aabb { min_x: 5.0f32, min_y: 0.0f32, min_z: 0.0f32, max_x: 3.0f32, max_y: 1.0f32, max_z: 1.0f32, tag: 0u16 }
+    let outer_box: Aabb = aabb(0.0f32, 0.0f32, 0.0f32, 10.0f32, 10.0f32, 10.0f32, 0u16)
+    assert !aabb_overlaps(inv_box, outer_box)
+    assert !aabb_overlaps(outer_box, inv_box)
+
+    let vs: VoxelShape = VoxelShape.empty()
+    assert vs.push(Aabb { min_x: std.f32.NAN, min_y: 0.0f32, min_z: 0.0f32, max_x: 1.0f32, max_y: 1.0f32, max_z: 1.0f32, tag: 0u16 })
+    assert vs.push(inv_box)
+    assert vs.push(aabb(2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 1u16))
+    let vb: Aabb = vs.bounds()
+    assert vb.min_x == 2.0f32 && vb.max_x == 5.0f32 && vb.min_y == 3.0f32 && vb.max_z == 7.0f32
+
+    assert collide_axis(vs, outer_box, AXIS_X, std.f32.NAN) == 0.0f32
+    assert collide_axis(vs, outer_box, AXIS_X, std.f32.INFINITY) == 0.0f32
+    assert collide_axis(vs, inv_box, AXIS_X, 1.0f32) == 0.0f32
+
+    // Mutated MaxRectsBin with zero width or overflowing padding returns None without trapping.
+    let bin: MaxRectsBin = MaxRectsBin.new(16u32, 16u32, 0u32, 0u32)?
+    bin.width = 0u32
+    assert bin.insert(1u32, 1u32, 1u32).is_none()
+    bin.width = std.u32.MAX
+    bin.padding = 1u32
+    assert bin.insert(2u32, 1u32, 1u32).is_none()
+}
+
+test "mesh 256-case seeded adversarial fuzz" {
+    let rng: u64 = 0x6D6172726F77u64
+    let mmsh_ok: u64 = 0u64
+    let mmsh_err: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let mode: u64 = fz_next_u64(mut rng) % 4u64
+        if mode == 0u64 {
+            // Raw or semi-valid MMSH blob.
+            let n: u64 = fz_next_u64(mut rng) % 320u64
+            let raw: Vec<u8> = Vec.filled<u8>(n, 0u8)
+            let bi: u64 = 0u64
+            while bi < n {
+                raw[bi] = (fz_next_u64(mut rng) & 0xFFu64).to_u8()
+                bi += 1u64
+            }
+            if n >= 40u64 && (fz_next_u64(mut rng) & 1u64) == 0u64 {
+                fz_put_u32_le(mut raw, 0u64, MESH_MAGIC)
+                fz_put_u32_le(mut raw, 4u64, MESH_FORMAT_VERSION)
+                if (fz_next_u64(mut rng) & 3u64) == 0u64 {
+                    fz_put_u32_le(mut raw, 8u64, std.u32.MAX)
+                    fz_put_u32_le(mut raw, 12u64, std.u32.MAX)
+                }
+            }
+            match (try decode_mesh(raw.view_of())) {
+                .Ok(m) => {
+                    assert fz_mesh_is_valid(m)
+                    assert encode_mesh(m).len() == raw.len()
+                    mmsh_ok += 1u64
+                },
+                .Err(_) => { mmsh_err += 1u64 },
+            }
+        } else if mode == 1u64 {
+            // Structured MMSH with exact size and adversarial float bits / indices.
+            let vc: u64 = fz_next_u64(mut rng) % 6u64
+            let tc: u64 = fz_next_u64(mut rng) % 4u64
+            let ic: u64 = tc * 3u64
+            let raw: Vec<u8> = Vec.filled<u8>(40u64 + vc * 40u64 + ic * 4u64, 0u8)
+            fz_put_u32_le(mut raw, 0u64, MESH_MAGIC)
+            fz_put_u32_le(mut raw, 4u64, MESH_FORMAT_VERSION)
+            fz_put_u32_le(mut raw, 8u64, vc.to_u32())
+            fz_put_u32_le(mut raw, 12u64, ic.to_u32())
+            fz_put_u32_le(mut raw, 16u64, (-10.0f32).to_bits())
+            fz_put_u32_le(mut raw, 20u64, (-10.0f32).to_bits())
+            fz_put_u32_le(mut raw, 24u64, (-10.0f32).to_bits())
+            fz_put_u32_le(mut raw, 28u64, (10.0f32).to_bits())
+            fz_put_u32_le(mut raw, 32u64, (10.0f32).to_bits())
+            fz_put_u32_le(mut raw, 36u64, (10.0f32).to_bits())
+            let vi: u64 = 0u64
+            while vi < vc {
+                let off: u64 = 40u64 + vi * 40u64
+                let s: u64 = 0u64
+                while s < 8u64 {
+                    fz_put_u32_le(mut raw, off + s * 4u64, fz_f32(mut rng).to_bits())
+                    s += 1u64
+                }
+                vi += 1u64
+            }
+            let ii: u64 = 0u64
+            while ii < ic {
+                let pick: u64 = fz_next_u64(mut rng)
+                let idx: u32 = if vc > 0u64 && (pick & 3u64) != 0u64 {
+                    ((pick >> 8u64) % vc).to_u32()
+                } else {
+                    (pick >> 16u64).to_u32()
+                }
+                fz_put_u32_le(mut raw, 40u64 + vc * 40u64 + ii * 4u64, idx)
+                ii += 1u64
+            }
+            match (try decode_mesh(raw.view_of())) {
+                .Ok(m) => {
+                    assert fz_mesh_is_valid(m)
+                    let dst: BakedMesh = empty_mesh()
+                    merge_meshes(mut dst, m)
+                    assert fz_mesh_is_valid(dst)
+                    mmsh_ok += 1u64
+                },
+                .Err(_) => { mmsh_err += 1u64 },
+            }
+        } else if mode == 2u64 {
+            // Adversarial OBJ text and JSON model/blockstate text.
+            let n: u64 = fz_next_u64(mut rng) % 128u64
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+            let alpha: [u8] = b"vtnfgo /0123456789.-+#eE\n\r\t{}[]:,\"\\|NaInFu"
+            let i: u64 = 0u64
+            while i < n {
+                b.push_byte(alpha[fz_next_u64(mut rng) % alpha.len()])
+                i += 1u64
+            }
+            let s: str = b.to_str() ?? ""
+            match (try parse_obj_scene(s)) {
+                .Ok(sc) => assert fz_mesh_is_valid(sc.mesh),
+                .Err(_) => (),
+            }
+            match (try parse_model(s)) {
+                .Ok(bm) => {
+                    let rx: i32 = (fz_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32()
+                    let ry: i32 = (fz_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32()
+                    match (try bake_model(bm, rx, ry, (fz_next_u64(mut rng) & 1u64) != 0u64)) {
+                        .Ok(baked) => assert fz_mesh_is_valid(baked),
+                        .Err(_) => (),
+                    }
+                },
+                .Err(_) => (),
+            }
+            match (try parse_blockstate(s)) {
+                .Ok(bs) => {
+                    let _ = eval_blockstate_seeded(bs, Map.new<str, str>(), fz_next_u64(mut rng))
+                },
+                .Err(_) => (),
+            }
+        } else {
+            // Adversarial VoxelShape, bounds, raycast, collide_axis, nearest_face, and atlas.
+            let shape: VoxelShape = VoxelShape.empty()
+            let cnt: u64 = fz_next_u64(mut rng) % 8u64
+            let k: u64 = 0u64
+            while k < cnt {
+                let bx: Aabb = Aabb {
+                    min_x: fz_f32(mut rng),
+                    min_y: fz_f32(mut rng),
+                    min_z: fz_f32(mut rng),
+                    max_x: fz_f32(mut rng),
+                    max_y: fz_f32(mut rng),
+                    max_z: fz_f32(mut rng),
+                    tag: (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                }
+                let _ = shape.push(bx)
+                k += 1u64
+            }
+            let sb: Aabb = shape.bounds()
+            assert std.f32.is_finite(sb.min_x) && std.f32.is_finite(sb.max_x) && sb.min_x <= sb.max_x
+            assert std.f32.is_finite(sb.min_y) && std.f32.is_finite(sb.max_y) && sb.min_y <= sb.max_y
+            assert std.f32.is_finite(sb.min_z) && std.f32.is_finite(sb.max_z) && sb.min_z <= sb.max_z
+            if raycast_shape(
+                shape,
+                fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng),
+                fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng),
+                fz_f32(mut rng),
+            ) is .Some(hit) {
+                assert std.f32.is_finite(hit.t) && hit.t >= 0.0f32
+                assert hit.face < 6u8
+                assert hit.hit_u >= 0.0f32 && hit.hit_u <= 1.0f32
+                assert hit.hit_v >= 0.0f32 && hit.hit_v <= 1.0f32
+            }
+            let mover: Aabb = Aabb {
+                min_x: fz_f32(mut rng), min_y: fz_f32(mut rng), min_z: fz_f32(mut rng),
+                max_x: fz_f32(mut rng), max_y: fz_f32(mut rng), max_z: fz_f32(mut rng),
+                tag: 0u16,
+            }
+            let cd: f32 = collide_axis(shape, mover, (fz_next_u64(mut rng) & 3u64).to_u8(), fz_f32(mut rng))
+            assert std.f32.is_finite(cd)
+            let nf: u8 = nearest_face(math.v3(fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng)))
+            assert nf < 6u8 || nf == FACE_NONE
+
+            let bw: u32 = ((fz_next_u64(mut rng) % 33u64)).to_u32()
+            let bh: u32 = ((fz_next_u64(mut rng) % 33u64)).to_u32()
+            let pad: u32 = if (fz_next_u64(mut rng) & 7u64) == 0u64 { std.u32.MAX } else { (fz_next_u64(mut rng) % 4u64).to_u32() }
+            let ext: u32 = (fz_next_u64(mut rng) % 4u64).to_u32()
+            let sps: [SpriteSpec; 2] = [
+                SpriteSpec { id: 1u32, w: (fz_next_u64(mut rng) % 20u64).to_u32(), h: (fz_next_u64(mut rng) % 20u64).to_u32() },
+                SpriteSpec { id: 2u32, w: if (fz_next_u64(mut rng) & 7u64) == 0u64 { std.u32.MAX } else { (fz_next_u64(mut rng) % 20u64).to_u32() }, h: 1u32 },
+            ]
+            let _ = try pack_atlas(sps, bw, bh, pad, ext)
+            let _ = try auto_pack(sps, pad, ext, bw)
+        }
+        case_i += 1u64
+    }
+    assert case_i == 256u64 && mmsh_ok > 0u64 && mmsh_err > 0u64
+}

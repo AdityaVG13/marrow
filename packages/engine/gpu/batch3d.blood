@@ -124,6 +124,11 @@ priv const AXIS_COLOR_Y: u32 = 0x40D060FFu32
 priv const AXIS_COLOR_Z: u32 = 0x4080F0FFu32
 priv const CHUNK_SIZE_F64: f64 = 16.0f64
 priv const MAX_CHUNK_RINGS: u64 = 4096u64
+priv const MAX_PREALLOC_INSTANCES: u64 = 1_048_576u64
+priv const MAX_PREALLOC_BEAMS: u64 = 2_097_152u64
+priv const MAX_PREALLOC_PARTICLES: u64 = 4_194_304u64
+priv const MAX_PREALLOC_SECTIONS: u64 = 1_048_576u64
+priv const MAX_ATLAS_GRID_DIM: u32 = 16384u32
 
 /// Converts a canonical `0xRRGGBBAA` color into little-endian `0xAABBGGRR` so
 /// serialized bytes hold `[r, g, b, a]` for normalized `GL_UNSIGNED_BYTE` attributes.
@@ -525,8 +530,12 @@ pub fn MaterialLut.register_hint(
     subsurface: u8,
     flags: u8,
 ) {
+    let idx: u64 = id.to_u64()
+    if idx >= lut.entries.len() {
+        return
+    }
     let em_rgb: u8 = if emissive > 0u8 { 255u8 } else { 0u8 }
-    lut.entries[id.to_u64()] = MaterialHint {
+    lut.entries[idx] = MaterialHint {
         emissive_rgba: [em_rgb, em_rgb, em_rgb, emissive],
         pbr_params: [roughness, metallic, subsurface, flags],
         normal_uv_delta: [0i16, 0i16],
@@ -538,13 +547,18 @@ pub fn MaterialLut.register_hint(
 /// Registers a full 16-byte `MaterialHint` (including colored emissive RGB, normal-map
 /// texel delta, and block-light tint / `F0`) at slot `id` (`0..255`). Zero allocations.
 pub fn MaterialLut.register_hint_full(mut lut: MaterialLut, id: u8, hint: MaterialHint) {
-    lut.entries[id.to_u64()] = hint
+    let idx: u64 = id.to_u64()
+    if idx >= lut.entries.len() {
+        return
+    }
+    lut.entries[idx] = hint
     lut.dirty = true
 }
 
-/// Returns the `MaterialHint` stored at slot `id` (`0..255`).
+/// Returns the `MaterialHint` stored at slot `id` (`0..255`), or `MaterialHint.zero()` if absent.
 pub fn MaterialLut.get(lut: MaterialLut, id: u8) -> MaterialHint {
-    lut.entries[id.to_u64()]
+    let idx: u64 = id.to_u64()
+    if idx < lut.entries.len() { lut.entries[idx] } else { MaterialHint.zero() }
 }
 
 /// Clears `lut.dirty` after uploading `uMatLut` to OpenGL.
@@ -619,8 +633,12 @@ pub fn InstanceBatch.new() -> InstanceBatch {
 }
 
 /// Creates an empty `InstanceBatch` pre-sized to hold `inst_cap` instances without
-/// further heap allocations across `push`, `group`, and `clear`.
+/// further heap allocations across `push`, `group`, and `clear`. Returns an empty
+/// unreserved batch when `inst_cap` is zero or exceeds the pre-allocation ceiling.
 pub fn InstanceBatch.with_capacity(inst_cap: u64) -> InstanceBatch {
+    if inst_cap == 0u64 || inst_cap > MAX_PREALLOC_INSTANCES {
+        return InstanceBatch.new()
+    }
     let byte_cap: u64 = inst_cap * MESH_INSTANCE_BYTES
     InstanceBatch {
         bytes: Vec.with_capacity<u8>(byte_cap),
@@ -654,10 +672,30 @@ priv fn extend_zeros(mut buf: Vec<u8>, n: u64) -> u64 {
     start
 }
 
+priv fn mesh_instance_is_finite(inst: MeshInstance) -> bool {
+    std.f32.is_finite(inst.rel_pos_sx[0])
+        && std.f32.is_finite(inst.rel_pos_sx[1])
+        && std.f32.is_finite(inst.rel_pos_sx[2])
+        && std.f32.is_finite(inst.rel_pos_sx[3])
+        && std.f32.is_finite(inst.quat[0])
+        && std.f32.is_finite(inst.quat[1])
+        && std.f32.is_finite(inst.quat[2])
+        && std.f32.is_finite(inst.quat[3])
+        && std.f32.is_finite(inst.scale_yz[0])
+        && std.f32.is_finite(inst.scale_yz[1])
+}
+
 /// Appends one camera-relative `MeshInstance` tagged with `mesh_id`.
-/// Call `group` before uploading `batch.bytes` and iterating `batch.groups`.
+/// Ignores instances with non-finite transform fields or when the batch is full (`u32.MAX`)
+/// or internally desynchronized. Call `group` before uploading `batch.bytes` and iterating `batch.groups`.
 pub fn InstanceBatch.push_rel(mut batch: InstanceBatch, mesh_id: u32, inst: MeshInstance) {
+    if !mesh_instance_is_finite(inst) || batch.count == std.u32.MAX {
+        return
+    }
     let idx: u64 = batch.count.to_u64()
+    if batch.keys.len() != idx || batch.staging.len() != idx * MESH_INSTANCE_BYTES {
+        return
+    }
     if idx > 0u64 && mesh_id < batch.last_mesh_id {
         batch.sorted = false
     }
@@ -715,8 +753,8 @@ priv fn sift_down_u64(mut a: [u64], start: u64, end: u64) {
     }
 }
 
-priv fn heapsort_u64(mut a: [u64]) {
-    let n: u64 = a.len()
+priv fn heapsort_u64(mut a: [u64], len: u64) {
+    let n: u64 = std.num.min<u64>(a.len(), len)
     if n < 2u64 {
         return
     }
@@ -742,12 +780,13 @@ priv fn heapsort_u64(mut a: [u64]) {
 pub fn InstanceBatch.group(mut batch: InstanceBatch) -> u32 {
     batch.bytes.clear()
     batch.groups.clear()
-    let n: u64 = batch.count.to_u64()
+    let staged: u64 = batch.staging.len() / MESH_INSTANCE_BYTES
+    let n: u64 = std.num.min<u64>(batch.count.to_u64(), std.num.min<u64>(batch.keys.len(), staged))
     if n == 0u64 {
         return 0u32
     }
     if !batch.sorted {
-        heapsort_u64(mut batch.keys.view_of_mut())
+        heapsort_u64(mut batch.keys.view_of_mut(), n)
         batch.sorted = true
         batch.last_mesh_id = (batch.keys[n - 1u64] >> 32u64).to_u32()
     }
@@ -809,7 +848,11 @@ pub fn WireframeBuilder.new() -> WireframeBuilder {
 }
 
 /// Creates an empty `WireframeBuilder` pre-sized for `seg_cap` segments (`seg_cap * 48 B`).
+/// Returns an empty unreserved builder when `seg_cap` is zero or exceeds the pre-allocation ceiling.
 pub fn WireframeBuilder.with_capacity(seg_cap: u64) -> WireframeBuilder {
+    if seg_cap == 0u64 || seg_cap > MAX_PREALLOC_BEAMS {
+        return WireframeBuilder.new()
+    }
     WireframeBuilder {
         bytes: Vec.with_capacity<u8>(seg_cap * BEAM_SEGMENT_BYTES),
         segment_count: 0u32,
@@ -830,8 +873,27 @@ pub fn WireframeBuilder.clear(mut b: WireframeBuilder) {
     b.segment_count = 0u32
 }
 
+priv fn beam_segment_is_finite(seg: BeamSegment) -> bool {
+    std.f32.is_finite(seg.rel_start[0])
+        && std.f32.is_finite(seg.rel_start[1])
+        && std.f32.is_finite(seg.rel_start[2])
+        && std.f32.is_finite(seg.width)
+        && std.f32.is_finite(seg.rel_end[0])
+        && std.f32.is_finite(seg.rel_end[1])
+        && std.f32.is_finite(seg.rel_end[2])
+        && std.f32.is_finite(seg.glow_or_dash)
+}
+
+priv fn vec3_f64_is_finite(v: [f64; 3]) -> bool {
+    std.f64.is_finite(v[0]) && std.f64.is_finite(v[1]) && std.f64.is_finite(v[2])
+}
+
 /// Appends one pre-packed camera-relative `BeamSegment` (`48 B`).
+/// Ignores segments with non-finite fields or when `segment_count` is already `u32.MAX`.
 pub fn WireframeBuilder.push_segment(mut b: WireframeBuilder, seg: BeamSegment) {
+    if !beam_segment_is_finite(seg) || b.segment_count == std.u32.MAX {
+        return
+    }
     let off: u64 = extend_zeros(mut b.bytes, BEAM_SEGMENT_BYTES)
     write_beam_segment_le(mut b.bytes.view_of_mut(), off, seg)
     b.segment_count += 1u32
@@ -911,6 +973,12 @@ pub fn push_line_box(
     rgba: u32,
     width_px: f32,
 ) {
+    if !vec3_f64_is_finite(b.cam_pos) || !std.f32.is_finite(width_px)
+        || !std.f64.is_finite(min_x) || !std.f64.is_finite(min_y) || !std.f64.is_finite(min_z)
+        || !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) || !std.f64.is_finite(max_z)
+    {
+        return
+    }
     let f: u16 = BEAM_PIXEL_WIDTH
     // Bottom ring (4 edges at min_y).
     b.push_line([min_x, min_y, min_z], [max_x, min_y, min_z], rgba, width_px, f)
@@ -942,7 +1010,9 @@ pub fn push_chunk_border(
     rgba: u32,
     width_px: f32,
 ) {
-    if !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y) || max_y <= min_y {
+    if !vec3_f64_is_finite(b.cam_pos) || !std.f32.is_finite(width_px)
+        || !std.f64.is_finite(min_y) || !std.f64.is_finite(max_y) || max_y <= min_y
+    {
         return
     }
     let x0: f64 = chunk_x.to_i64().to_f64() * CHUNK_SIZE_F64
@@ -974,6 +1044,11 @@ pub fn push_axis_gizmo(
     width_px: f32,
 ) {
     let o: [f64; 3] = [origin_x, origin_y, origin_z]
+    if !vec3_f64_is_finite(b.cam_pos) || !vec3_f64_is_finite(o)
+        || !std.f64.is_finite(length) || !std.f32.is_finite(width_px)
+    {
+        return
+    }
     let f: u16 = BEAM_PIXEL_WIDTH
     b.push_line(o, [origin_x + length, origin_y, origin_z], AXIS_COLOR_X, width_px, f)
     b.push_line(o, [origin_x, origin_y + length, origin_z], AXIS_COLOR_Y, width_px, f)
@@ -1203,8 +1278,12 @@ pub fn ParticleRenderer.new() -> ParticleRenderer {
 }
 
 /// Creates an uninitialized `ParticleRenderer` whose `staging` slice is pre-filled for
-/// `inst_cap` packed `32 B` `ParticleInstance` records (`inst_cap * 32 B`).
+/// `inst_cap` packed `32 B` `ParticleInstance` records (`inst_cap * 32 B`). Returns an
+/// empty renderer when `inst_cap` is zero or exceeds the pre-allocation ceiling.
 pub fn ParticleRenderer.with_capacity(inst_cap: u64) -> ParticleRenderer {
+    if inst_cap == 0u64 || inst_cap > MAX_PREALLOC_PARTICLES {
+        return ParticleRenderer.new()
+    }
     ParticleRenderer {
         prog: 0u32,
         vao: 0u32,
@@ -1220,14 +1299,25 @@ pub fn ParticleRenderer.with_capacity(inst_cap: u64) -> ParticleRenderer {
 
 /// Returns how many `32 B` `ParticleInstance` records fit in `pr.staging`.
 pub fn ParticleRenderer.staging_capacity(pr: ParticleRenderer) -> u32 {
-    (pr.staging.len() / PARTICLE_INSTANCE_BYTES).to_u32()
+    let cap: u64 = pr.staging.len() / PARTICLE_INSTANCE_BYTES
+    if cap > std.u32.MAX.to_u64() { std.u32.MAX } else { cap.to_u32() }
 }
 
-/// Sets the particle sprite atlas grid dimensions (`cols x rows`, clamped to `>= 1`)
+priv fn clamp_atlas_grid_dim(v: u32) -> u32 {
+    if v == 0u32 {
+        1u32
+    } else if v > MAX_ATLAS_GRID_DIM {
+        MAX_ATLAS_GRID_DIM
+    } else {
+        v
+    }
+}
+
+/// Sets the particle sprite atlas grid dimensions (`cols x rows`, clamped to `1..=16384`)
 /// for `uParticleAtlasGrid`. Applied automatically on the next `flush_bucket`.
 pub fn ParticleRenderer.set_atlas_grid(mut pr: ParticleRenderer, cols: u32, rows: u32) {
-    let c: u32 = if cols > 0u32 { cols } else { 1u32 }
-    let r: u32 = if rows > 0u32 { rows } else { 1u32 }
+    let c: u32 = clamp_atlas_grid_dim(cols)
+    let r: u32 = clamp_atlas_grid_dim(rows)
     if pr.atlas_cols != c || pr.atlas_rows != r {
         pr.atlas_cols = c
         pr.atlas_rows = r
@@ -1348,13 +1438,13 @@ pub fn ChunkRenderer.new() -> ChunkRenderer {
 }
 
 /// Creates an uninitialized `ChunkRenderer` pre-sized to track `section_cap`
-/// simultaneous chunk sections without further table allocations.
+/// simultaneous chunk sections without further table allocations. Returns an empty
+/// unreserved renderer when `section_cap` is zero or exceeds the pre-allocation ceiling.
 pub fn ChunkRenderer.with_capacity(section_cap: u64) -> ChunkRenderer {
-    let buckets: Vec<u32> = if section_cap > 0u64 {
-        Vec.filled<u32>(chunk_next_pow2(section_cap * 2u64), CHUNK_SLOT_EMPTY)
-    } else {
-        Vec.new<u32>()
+    if section_cap == 0u64 || section_cap > MAX_PREALLOC_SECTIONS {
+        return ChunkRenderer.new()
     }
+    let buckets: Vec<u32> = Vec.filled<u32>(chunk_next_pow2(section_cap * 2u64), CHUNK_SLOT_EMPTY)
     ChunkRenderer {
         prog: 0u32,
         atlas_cols: 1u32,
@@ -1374,11 +1464,11 @@ pub fn ChunkRenderer.section_count(cr: ChunkRenderer) -> u32 {
     cr.live_count
 }
 
-/// Sets the block texture atlas grid dimensions (`cols x rows`, clamped to `>= 1`)
+/// Sets the block texture atlas grid dimensions (`cols x rows`, clamped to `1..=16384`)
 /// for `uChunkAtlasGrid`. Applied automatically on the next `draw_section`.
 pub fn ChunkRenderer.set_atlas_grid(mut cr: ChunkRenderer, cols: u32, rows: u32) {
-    let c: u32 = if cols > 0u32 { cols } else { 1u32 }
-    let r: u32 = if rows > 0u32 { rows } else { 1u32 }
+    let c: u32 = clamp_atlas_grid_dim(cols)
+    let r: u32 = clamp_atlas_grid_dim(rows)
     if cr.atlas_cols != c || cr.atlas_rows != r {
         cr.atlas_cols = c
         cr.atlas_rows = r
@@ -1399,9 +1489,11 @@ priv fn chunk_bucket_find(cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> (bool
         if slot == CHUNK_SLOT_EMPTY {
             return (false, idx, CHUNK_SLOT_EMPTY)
         }
-        let sec: GpuChunkSection = cr.sections[slot.to_u64()]
-        if sec.alive && sec.sx == sx && sec.sy == sy && sec.sz == sz {
-            return (true, idx, slot)
+        if slot.to_u64() < cr.sections.len() {
+            let sec: GpuChunkSection = cr.sections[slot.to_u64()]
+            if sec.alive && sec.sx == sx && sec.sy == sy && sec.sz == sz {
+                return (true, idx, slot)
+            }
         }
         idx = (idx + 1u64) & mask
         steps += 1u64
@@ -1410,23 +1502,37 @@ priv fn chunk_bucket_find(cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> (bool
 }
 
 priv fn chunk_bucket_ensure(mut cr: ChunkRenderer) {
-    let need: u64 = (cr.live_count.to_u64() + 1u64) * 2u64
-    if cr.buckets.len() >= need && cr.buckets.len() >= CHUNK_MIN_BUCKETS {
+    let need_fast: u64 = (cr.live_count.to_u64() + 1u64) * 2u64
+    if cr.buckets.len() >= need_fast && cr.buckets.len() >= CHUNK_MIN_BUCKETS {
         return
     }
+    let n: u64 = cr.sections.len()
+    let alive_count: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < n {
+        if cr.sections[ai].alive {
+            alive_count += 1u64
+        }
+        ai += 1u64
+    }
+    let base_count: u64 = std.num.max<u64>(cr.live_count.to_u64(), alive_count)
+    let need: u64 = std.u64.saturating_add(base_count, 1u64) * 2u64
     let new_cap: u64 = chunk_next_pow2(need)
     let new_buckets: Vec<u32> = Vec.filled<u32>(new_cap, CHUNK_SLOT_EMPTY)
     let mask: u64 = new_cap - 1u64
     let i: u64 = 0u64
-    let n: u64 = cr.sections.len()
     while i < n {
         let sec: GpuChunkSection = cr.sections[i]
         if sec.alive {
             let b: u64 = hash_section_coord(sec.sx, sec.sy, sec.sz) & mask
-            while new_buckets[b] != CHUNK_SLOT_EMPTY {
+            let probes: u64 = 0u64
+            while new_buckets[b] != CHUNK_SLOT_EMPTY && probes < new_cap {
                 b = (b + 1u64) & mask
+                probes += 1u64
             }
-            new_buckets[b] = i.to_u32()
+            if probes < new_cap {
+                new_buckets[b] = i.to_u32()
+            }
         }
         i += 1u64
     }
@@ -1435,6 +1541,9 @@ priv fn chunk_bucket_ensure(mut cr: ChunkRenderer) {
 
 priv fn chunk_bucket_delete(mut cr: ChunkRenderer, hole_init: u64) {
     let cap: u64 = cr.buckets.len()
+    if cap == 0u64 || hole_init >= cap {
+        return
+    }
     let mask: u64 = cap - 1u64
     let hole: u64 = hole_init
     let cur: u64 = (hole + 1u64) & mask
@@ -1442,6 +1551,10 @@ priv fn chunk_bucket_delete(mut cr: ChunkRenderer, hole_init: u64) {
     while steps < cap {
         let slot: u32 = cr.buckets[cur]
         if slot == CHUNK_SLOT_EMPTY {
+            break
+        }
+        if slot.to_u64() >= cr.sections.len() {
+            cr.buckets[cur] = CHUNK_SLOT_EMPTY
             break
         }
         let sec: GpuChunkSection = cr.sections[slot.to_u64()]
@@ -1480,12 +1593,21 @@ priv fn chunk_upsert_slot(mut cr: ChunkRenderer, sec: GpuChunkSection) -> u32 {
         cr.sections[hit.2.to_u64()] = sec
         return hit.2 + 1u32
     }
+    if cr.live_count == std.u32.MAX || cr.sections.len() >= std.u32.MAX.to_u64() {
+        return 0u32
+    }
     chunk_bucket_ensure(mut cr)
     let miss: (bool, u64, u32) = chunk_bucket_find(cr, sec.sx, sec.sy, sec.sz)
-    let recycled: u32 = if cr.free_slots.len() > 0u64 {
-        try { cr.free_slots.pop()? } catch { std.NotFound { .. } => CHUNK_SLOT_EMPTY }
-    } else {
-        CHUNK_SLOT_EMPTY
+    if cr.buckets.len() == 0u64 || miss.1 >= cr.buckets.len() || cr.buckets[miss.1] != CHUNK_SLOT_EMPTY {
+        return 0u32
+    }
+    let recycled: u32 = CHUNK_SLOT_EMPTY
+    while cr.free_slots.len() > 0u64 {
+        let cand: u32 = try { cr.free_slots.pop()? } catch { std.NotFound { .. } => CHUNK_SLOT_EMPTY }
+        if cand != CHUNK_SLOT_EMPTY && cand.to_u64() < cr.sections.len() {
+            recycled = cand
+            break
+        }
     }
     let slot: u32 = if recycled != CHUNK_SLOT_EMPTY {
         cr.sections[recycled.to_u64()] = sec
@@ -1509,7 +1631,9 @@ priv fn chunk_remove_slot(mut cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> O
     let prev: GpuChunkSection = cr.sections[slot.to_u64()]
     cr.sections[slot.to_u64()] = empty_chunk_section()
     cr.free_slots.push(slot)
-    cr.live_count -= 1u32
+    if cr.live_count > 0u32 {
+        cr.live_count -= 1u32
+    }
     chunk_bucket_delete(mut cr, hit.1)
     .Some(prev)
 }

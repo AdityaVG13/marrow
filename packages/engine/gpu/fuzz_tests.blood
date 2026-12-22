@@ -1,0 +1,637 @@
+namespace gpu
+
+// Pure CPU-side adversarial regression tests, 256-case seeded fuzz tests
+// (seed 0x6D6172726F77u64), and zero-allocation budget probes for `marrow/gpu`.
+// Zero `sys.SysC` references so this file runs cleanly under `caps: []` (BLK-001).
+
+@overflow(wrap)
+priv fn fz_next_u64(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = st
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn fz_f32(mut rng: u64) -> f32 {
+    let r: u64 = fz_next_u64(mut rng)
+    let m: u64 = r & 15u64
+    if m == 0u64 { std.f32.NAN }
+    else if m == 1u64 { std.f32.INFINITY }
+    else if m == 2u64 { std.f32.NEG_INFINITY }
+    else if m == 3u64 { 0.0f32 }
+    else if m == 4u64 { -0.0f32 }
+    else if m == 5u64 { std.f32.from_bits(0x7F7F_FFFFu32) }
+    else if m == 6u64 { std.f32.from_bits(0xFF7F_FFFFu32) }
+    else if m == 7u64 { std.f32.from_bits(0x0000_0001u32) }
+    else if m == 8u64 { 1.0f32 }
+    else if m == 9u64 { -1.0f32 }
+    else if m == 10u64 { 1.0e20f32 }
+    else { ((r >> 16u64) & 0xFFFFu64).to_f32() - 32768.0f32 }
+}
+
+priv fn fz_f64(mut rng: u64) -> f64 {
+    let r: u64 = fz_next_u64(mut rng)
+    let m: u64 = r & 15u64
+    if m == 0u64 { std.f64.NAN }
+    else if m == 1u64 { std.f64.INFINITY }
+    else if m == 2u64 { std.f64.NEG_INFINITY }
+    else if m == 3u64 { 0.0f64 }
+    else if m == 4u64 { -0.0f64 }
+    else if m == 5u64 { 1.0e300f64 }
+    else if m == 6u64 { -1.0e300f64 }
+    else if m == 7u64 { 1_000_000.0f64 }
+    else if m == 8u64 { 1.0f64 }
+    else { ((r >> 16u64) & 0xFFFFu64).to_f64() - 32768.0f64 }
+}
+
+priv fn fz_f64_small(mut rng: u64) -> f64 {
+    let r: u64 = fz_next_u64(mut rng)
+    let m: u64 = r & 7u64
+    if m == 0u64 { std.f64.NAN }
+    else if m == 1u64 { std.f64.INFINITY }
+    else if m == 2u64 { std.f64.NEG_INFINITY }
+    else { ((r >> 16u64) & 0xFFu64).to_f64() - 128.0f64 }
+}
+
+priv fn fz_inst_finite(inst: MeshInstance) -> bool {
+    std.f32.is_finite(inst.rel_pos_sx[0])
+        && std.f32.is_finite(inst.rel_pos_sx[1])
+        && std.f32.is_finite(inst.rel_pos_sx[2])
+        && std.f32.is_finite(inst.rel_pos_sx[3])
+        && std.f32.is_finite(inst.quat[0])
+        && std.f32.is_finite(inst.quat[1])
+        && std.f32.is_finite(inst.quat[2])
+        && std.f32.is_finite(inst.quat[3])
+        && std.f32.is_finite(inst.scale_yz[0])
+        && std.f32.is_finite(inst.scale_yz[1])
+}
+
+priv fn fz_seg_finite(seg: BeamSegment) -> bool {
+    std.f32.is_finite(seg.rel_start[0])
+        && std.f32.is_finite(seg.rel_start[1])
+        && std.f32.is_finite(seg.rel_start[2])
+        && std.f32.is_finite(seg.width)
+        && std.f32.is_finite(seg.rel_end[0])
+        && std.f32.is_finite(seg.rel_end[1])
+        && std.f32.is_finite(seg.rel_end[2])
+        && std.f32.is_finite(seg.glow_or_dash)
+}
+
+priv fn fz_make_seg(sx: f32, sy: f32, sz: f32, w: f32, ex: f32, ey: f32, ez: f32, g: f32) -> BeamSegment {
+    BeamSegment {
+        rel_start: [sx, sy, sz],
+        width: w,
+        rel_end: [ex, ey, ez],
+        glow_or_dash: g,
+        rgba_start: 0xFFFFFFFFu32,
+        rgba_end: 0xFFFFFFFFu32,
+        uv_flags: [BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
+    }
+}
+
+priv fn fz_make_sec(sx: i32, sy: i32, sz: i32, quads: u32) -> GpuChunkSection {
+    GpuChunkSection {
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        vbo: 1u32,
+        vao: 2u32,
+        quad_count: quads,
+        byte_capacity: quads.to_u64() * CHUNK_QUAD_BYTES,
+        alive: true,
+    }
+}
+
+test "fuzz BloodUbo BonePaletteUbo ABI packing and skeletal bone bounds" {
+    // Verify canonical std140 UBO constants match wire contract and GLSL declarations.
+    assert wire.UBO_BYTES == 1792u64
+    assert BLOOD_UBO_SLOT == 0u32
+    assert BLOOD_UBO_ALT_SLOT == wire.BLOOD_UBO_BINDING
+    assert BONE_PALETTE_UBO_SLOT == wire.BONE_PALETTE_UBO_BINDING
+    assert BONE_PALETTE_MAX_BONES == 256u64
+    assert BONE_MAT_BYTES == 48u64
+    assert BONE_PALETTE_BYTES == 12288u64
+    assert BONE_PALETTE_BYTES == wire.BONE_PALETTE_BYTES
+    assert BONE_PALETTE_MAX_BONES * BONE_MAT_BYTES == BONE_PALETTE_BYTES
+    assert BONE_PALETTE_ALIGN == 256u64
+    assert BONE_PALETTE_BYTES % BONE_PALETTE_ALIGN == 0u64
+
+    // Pack and read back a 1,792-byte BloodUbo and a 12,288-byte BonePaletteUbo (256 x 48 B).
+    let ubo: Vec<u8> = Vec.filled<u8>(wire.UBO_BYTES, 0u8)
+    let offs: [u64; 24] = [
+        wire.UBO_GBUFFER_MV, wire.UBO_GBUFFER_MV_INV, wire.UBO_GBUFFER_PROJ, wire.UBO_GBUFFER_PROJ_INV,
+        wire.UBO_SHADOW_MV, wire.UBO_SHADOW_PROJ, wire.UBO_SHADOW_MATRIX, wire.UBO_SHADOW_MATRIX_INV,
+        wire.UBO_CAMERA_POS, wire.UBO_PREV_CAMERA_POS, wire.UBO_SCREEN_SIZE, wire.UBO_CLIP_PLANES,
+        wire.UBO_SUN_DIR_WORLD, wire.UBO_SHADOW_LIGHT_DIR_WORLD, wire.UBO_SUN_SCREEN, wire.UBO_WORLD_STATE,
+        wire.UBO_PLAYER_STATE, wire.UBO_SHADOW_PARAMS, wire.UBO_SHADOW_PARAMS2, wire.UBO_CTRL,
+        wire.UBO_SPLIT, wire.UBO_TRANS, wire.UBO_TRANS_RIM, wire.UBO_FX,
+    ]
+    let oi: u64 = 0u64
+    while oi < 24u64 {
+        assert offs[oi] % 16u64 == 0u64
+        wire.put_f32_le(mut ubo.view_of_mut(), offs[oi], (oi + 1u64).to_f32())
+        oi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < 24u64 {
+        assert wire.get_f32_le(ubo.view_of(), offs[ci]) == (ci + 1u64).to_f32()
+        ci += 1u64
+    }
+
+    let bones: Vec<u8> = Vec.filled<u8>(BONE_PALETTE_BYTES, 0u8)
+    let bi: u64 = 0u64
+    while bi < BONE_PALETTE_MAX_BONES {
+        let base: u64 = bi * BONE_MAT_BYTES
+        wire.put_f32_le(mut bones.view_of_mut(), base + 0u64, 1.0f32)
+        wire.put_f32_le(mut bones.view_of_mut(), base + 12u64, bi.to_f32())
+        wire.put_f32_le(mut bones.view_of_mut(), base + 20u64, 1.0f32)
+        wire.put_f32_le(mut bones.view_of_mut(), base + 40u64, 1.0f32)
+        bi += 1u64
+    }
+    assert wire.get_f32_le(bones.view_of(), 255u64 * BONE_MAT_BYTES + 12u64) == 255.0f32
+    assert wire.get_f32_le(bones.view_of(), 255u64 * BONE_MAT_BYTES + 40u64) == 1.0f32
+
+    // GLSL contracts: BonePaletteUbo clamping, zero-weight guard, zero-length beam guard,
+    // and GL_ONE/GL_ONE premultiplied additive particle output remain intact.
+    assert VSH_INSTANCED_MESH.contains("vec4 uBones[768];")
+    assert VSH_INSTANCED_MESH.contains("uint r = min(idx, 255u) * 3u;")
+    assert VSH_INSTANCED_MESH.contains("if (wSum > 1e-6)")
+    assert VSH_BEAM.contains("lenPx > 1e-4")
+    assert VSH_BEAM.contains("segLen > 1e-5")
+    assert FSH_PARTICLE.contains("fragColor = vec4(rgb * col.a, col.a);")
+
+    // Skeletal MeshVertex with zero weights, over-summed weights, and bone_base + joint >= 256.
+    let vbuf: [u8; 32] = [0u8; 32]
+    let v_zero: MeshVertex = MeshVertex {
+        pos: [0.0f32, 1.0f32, 2.0f32],
+        oct_norm_tan: [0i16, 32767i16, 0i16, -32768i16],
+        uv: [0u16, 65535u16],
+        joints: [255u8, 254u8, 128u8, 0u8],
+        weights: [0u8, 0u8, 0u8, 0u8],
+    }
+    write_mesh_vertex_le(mut vbuf, 0u64, v_zero)
+    let .Some(rz) = read_mesh_vertex_le(vbuf, 0u64) else { assert false; return }
+    assert rz.weights[0] == 0u8 && rz.weights[3] == 0u8 && rz.joints[0] == 255u8
+
+    let v_over: MeshVertex = MeshVertex {
+        pos: [1.0f32, 2.0f32, 3.0f32],
+        oct_norm_tan: [10i16, -10i16, 20i16, -20i16],
+        uv: [1u16, 2u16],
+        joints: [255u8, 255u8, 255u8, 255u8],
+        weights: [255u8, 255u8, 255u8, 255u8],
+    }
+    write_mesh_vertex_le(mut vbuf, 0u64, v_over)
+    let .Some(ro) = read_mesh_vertex_le(vbuf, 0u64) else { assert false; return }
+    assert ro.weights[0] == 255u8 && ro.weights[3] == 255u8
+
+    // MeshInstance with bone_base causing bone_base + joint >= 256 (clamped in VSH_INSTANCED_MESH).
+    let base_vals: [u16; 5] = [0u16, 1u16, 255u16, 256u16, 65535u16]
+    let mr: MeshRenderer = MeshRenderer.new()
+    let bvi: u64 = 0u64
+    while bvi < 5u64 {
+        let inst: MeshInstance = MeshInstance.identity()
+        inst.meta = [base_vals[bvi], 65535u16, MESH_FLAG_SKINNED, 0u16]
+        mr.push_rel(1u32, inst)
+        bvi += 1u64
+    }
+    assert mr.batch.group() == 1u32 && mr.count() == 5u32
+    let .Some(last_i) = read_mesh_instance_le(mr.batch.bytes.view_of(), 4u64 * MESH_INSTANCE_BYTES) else { assert false; return }
+    assert last_i.meta[0] == 65535u16 && last_i.meta[1] == 65535u16
+}
+
+test "fuzz gpu capacity overflow NaN Inf transforms zero-length beams and corruption guards" {
+    // with_capacity rejects overflowing and huge sizes without trapping or OOMing.
+    let huge_caps: [u64; 6] = [
+        std.u64.MAX,
+        std.u64.MAX / 2u64,
+        std.u64.MAX / 32u64,
+        std.u64.MAX / 48u64,
+        std.u64.MAX / 64u64,
+        std.u32.MAX.to_u64(),
+    ]
+    let hi: u64 = 0u64
+    while hi < 6u64 {
+        let c: u64 = huge_caps[hi]
+        let ib: InstanceBatch = InstanceBatch.with_capacity(c)
+        assert ib.count == 0u32 && ib.bytes.is_empty()
+        let mr: MeshRenderer = MeshRenderer.with_capacity(c)
+        assert mr.count() == 0u32
+        let wb: WireframeBuilder = WireframeBuilder.with_capacity(c)
+        assert wb.segment_count == 0u32 && wb.bytes.is_empty()
+        let br: BeamRenderer = BeamRenderer.with_capacity(c)
+        assert br.count() == 0u32
+        let pr: ParticleRenderer = ParticleRenderer.with_capacity(c)
+        assert pr.staging_capacity() == 0u32
+        let cr: ChunkRenderer = ChunkRenderer.with_capacity(c)
+        assert cr.section_count() == 0u32
+        hi += 1u64
+    }
+
+    // InstanceBatch drops non-finite MeshInstance in all 10 float slots and f64->f32 overflow.
+    let ib: InstanceBatch = InstanceBatch.with_capacity(4u64)
+    let bad_f: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        let bv: f32 = bad_f[fi]
+        let slot: u64 = 0u64
+        while slot < 10u64 {
+            let inst: MeshInstance = MeshInstance.identity()
+            if slot < 4u64 { inst.rel_pos_sx[slot] = bv }
+            else if slot < 8u64 { inst.quat[slot - 4u64] = bv }
+            else { inst.scale_yz[slot - 8u64] = bv }
+            ib.push_rel(1u32, inst)
+            slot += 1u64
+        }
+        fi += 1u64
+    }
+    ib.push(1u32, MeshInstance.identity(), [1.0e300f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64])
+    ib.push(1u32, MeshInstance.identity(), [std.f64.INFINITY, 0.0f64, 0.0f64], [std.f64.INFINITY, 0.0f64, 0.0f64])
+    assert ib.count == 0u32 && ib.group() == 0u32
+
+    // InstanceBatch count == u32.MAX and desynced count do not trap.
+    ib.push_rel(1u32, MeshInstance.identity())
+    assert ib.count == 1u32
+    ib.count = std.u32.MAX
+    ib.push_rel(1u32, MeshInstance.identity())
+    assert ib.count == std.u32.MAX
+    assert ib.group() == 1u32 && ib.bytes.len() == MESH_INSTANCE_BYTES
+    ib.clear()
+    ib.count = 50u32
+    assert ib.group() == 0u32
+
+    // WireframeBuilder drops non-finite BeamSegment in all 8 float slots and zero-partial boxes.
+    let wb: WireframeBuilder = WireframeBuilder.with_capacity(16u64)
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let bv: f32 = bad_f[bi]
+        wb.push_segment(fz_make_seg(bv, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, bv, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, bv, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, 0.0f32, bv, 1.0f32, 0.0f32, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, 0.0f32, 1.0f32, bv, 0.0f32, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, bv, 0.0f32, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, bv, 0.0f32))
+        wb.push_segment(fz_make_seg(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, bv))
+        bi += 1u64
+    }
+    push_line_box(mut wb, std.f64.NAN, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0xFFFFFFFFu32, 1.0f32)
+    push_line_box(mut wb, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0xFFFFFFFFu32, std.f32.INFINITY)
+    push_axis_gizmo(mut wb, 0.0f64, 0.0f64, 0.0f64, std.f64.NAN, 1.0f32)
+    wb.begin([std.f64.NAN, 0.0f64, 0.0f64])
+    push_chunk_border(mut wb, 0i32, 0i32, 0.0f64, 64.0f64, 0xFFFFFFFFu32, 1.0f32)
+    assert wb.segment_count == 0u32 && wb.bytes.is_empty()
+
+    // Zero-length finite beam packs cleanly with strictly finite fields; u32.MAX segment_count safe.
+    wb.begin([100.0f64, 50.0f64, -25.0f64])
+    wb.push_beam([100.0f64, 50.0f64, -25.0f64], [100.0f64, 50.0f64, -25.0f64], 0.25f32, 2.0f32, 0xFF0000FFu32, 0x00FF00FFu32)
+    assert wb.segment_count == 1u32
+    let .Some(zseg) = read_beam_segment_le(wb.bytes.view_of(), 0u64) else { assert false; return }
+    assert fz_seg_finite(zseg) && zseg.rel_start[0] == zseg.rel_end[0]
+    wb.segment_count = std.u32.MAX
+    wb.push_beam([0.0f64, 0.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64], 0.1f32, 1.0f32, 1u32, 1u32)
+    assert wb.segment_count == std.u32.MAX
+
+    // MaterialLut tolerates cleared/shrunk entries without trapping.
+    let lut: MaterialLut = MaterialLut.new()
+    lut.entries.clear()
+    lut.register_hint(0u8, 10u8, 20u8, 30u8, 40u8, 50u8)
+    lut.register_hint_full(255u8, MaterialHint.zero())
+    assert lut.get(12u8) == MaterialHint.zero()
+    let lut_buf: [u8; 64] = [0u8; 64]
+    assert lut.pack_lut_rgba8_into(mut lut_buf) == 0u64
+    assert lut.pack_lut_rgba8().len() == MAT_LUT_BYTES
+
+    // Atlas grid clamps to 1..=16384 so f32 -> uint in GLSL never wraps or overflows.
+    let pr: ParticleRenderer = ParticleRenderer.new()
+    pr.set_atlas_grid(0u32, std.u32.MAX)
+    assert pr.atlas_cols == 1u32 && pr.atlas_rows == 16384u32
+    let cr: ChunkRenderer = ChunkRenderer.new()
+    cr.set_atlas_grid(std.u32.MAX, 0u32)
+    assert cr.atlas_cols == 16384u32 && cr.atlas_rows == 1u32
+
+    // ChunkRenderer tolerates cleared pub sections without trapping.
+    let _ = chunk_upsert_slot(mut cr, fz_make_sec(1i32, 2i32, 3i32, 4u32))
+    assert cr.has_section(1i32, 2i32, 3i32)
+    cr.sections.clear()
+    assert !cr.has_section(1i32, 2i32, 3i32)
+    assert cr.get_section(1i32, 2i32, 3i32) is .None
+    assert chunk_remove_slot(mut cr, 1i32, 2i32, 3i32) is .None
+
+    // encode_hdr_q3_5 non-finite/extreme and pack_rgba_le involution.
+    assert encode_hdr_q3_5(std.f32.NAN) == 0u8
+    assert encode_hdr_q3_5(std.f32.NEG_INFINITY) == 0u8
+    assert encode_hdr_q3_5(-0.0f32) == 0u8
+    assert encode_hdr_q3_5(std.f32.INFINITY) == 255u8
+    assert encode_hdr_q3_5(std.f32.from_bits(0x7F7F_FFFFu32)) == 255u8
+    assert pack_rgba_le(pack_rgba_le(0xDEADBEEFu32)) == 0xDEADBEEFu32
+
+    // step_transition recovers from NaN / -Inf / negative elapsed without stalling.
+    let tr: TransitionState = TransitionState.new()
+    start_transition(mut tr, 0u32, 1u32, 1.0f32, 1u32)
+    tr.elapsed = std.f32.NAN
+    assert step_transition(mut tr, 0.016f32) == 1.0f32 && !tr.active
+    start_transition(mut tr, 0u32, 1u32, 1.0f32, 1u32)
+    tr.elapsed = std.f32.NEG_INFINITY
+    assert step_transition(mut tr, 0.016f32) == 1.0f32 && !tr.active
+    start_transition(mut tr, 0u32, 1u32, 1.0f32, 1u32)
+    tr.elapsed = -10.0f32
+    let p_neg: f32 = step_transition(mut tr, 0.0f32)
+    assert p_neg == 0.0f32 && tr.elapsed == 0.0f32
+
+    // bloom_dim handles shift >= 32 and non-positive bases without trapping.
+    assert bloom_dim(1024i32, 31u64) == 1i32
+    assert bloom_dim(1024i32, 63u64) == 1i32
+    assert bloom_dim(1024i32, std.u64.MAX - 1u64) == 1i32
+    assert bloom_dim(0i32, 0u64) == 1i32
+    assert bloom_dim(-1i32, 0u64) == 1i32
+    assert bloom_dim(std.i32.MIN, 0u64) == 1i32
+
+    // validate_program_cache_blob rejects u32.MAX and > 64 MiB declared lengths without OOM.
+    let hdr: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    hdr[0] = 'M'
+    hdr[1] = 'G'
+    hdr[2] = 'P'
+    hdr[3] = 'B'
+    wire.put_u32_le(mut hdr.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut hdr.view_of_mut(), 12u64, std.u32.MAX)
+    assert validate_program_cache_blob(hdr.view_of()) is .None
+    wire.put_u32_le(mut hdr.view_of_mut(), 12u64, 67_108_865u32)
+    assert validate_program_cache_blob(hdr.view_of()) is .None
+
+    // ItemIconAtlas recovers from corrupted pub `used` and saturates u64.MAX counters.
+    let ia: ItemIconAtlas = ItemIconAtlas.new()
+    ia.used = 256u16
+    ia.hits = std.u64.MAX
+    ia.misses = std.u64.MAX
+    ia.evictions = std.u64.MAX
+    let (s0, hit0): (u8, bool) = ia.touch(12345u64)
+    assert s0 == 0u8 && !hit0 && ia.used == 1u16 && ia.misses == std.u64.MAX
+    let (s1, hit1): (u8, bool) = ia.touch(12345u64)
+    assert s1 == 0u8 && hit1 && ia.hits == std.u64.MAX
+    ia.used = 0u16
+    let (s2, hit2): (u8, bool) = ia.touch(67890u64)
+    assert s2 == 0u8 && !hit2 && ia.get_slot(12345u64) is .None && ia.get_slot(67890u64) == .Some(0u8)
+    ia.generation = std.u32.MAX
+    ia.invalidate()
+    assert ia.generation == 0u32 && ia.used == 0u16
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fz_zero_alloc_gpu_guard_probe(
+    mut batch: InstanceBatch,
+    mut wb: WireframeBuilder,
+    mut empty_lut: MaterialLut,
+) -> u32 {
+    let bad_inst: MeshInstance = MeshInstance.identity()
+    bad_inst.quat[0] = std.f32.NAN
+    batch.push_rel(1u32, bad_inst)
+    batch.push(2u32, MeshInstance.identity(), [1.0e300f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 0.0f64])
+    wb.push_segment(fz_make_seg(std.f32.INFINITY, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    push_line_box(mut wb, std.f64.NAN, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0xFFFFFFFFu32, 1.0f32)
+    push_axis_gizmo(mut wb, 0.0f64, 0.0f64, 0.0f64, std.f64.NEG_INFINITY, 1.0f32)
+    push_chunk_border(mut wb, 0i32, 0i32, 0.0f64, 64.0f64, 0xFFFFFFFFu32, std.f32.NAN)
+    empty_lut.register_hint(0u8, 1u8, 2u8, 3u8, 4u8, 5u8)
+    let h: MaterialHint = empty_lut.get(0u8)
+    batch.count + wb.segment_count + h.pbr_params[0].to_u32()
+}
+
+test "fuzz gpu rejection and guard paths perform zero heap allocations" {
+    let batch: InstanceBatch = InstanceBatch.with_capacity(8u64)
+    let wb: WireframeBuilder = WireframeBuilder.with_capacity(8u64)
+    let empty_lut: MaterialLut = MaterialLut { entries: Vec.new<MaterialHint>(), dirty: false }
+    assert fz_zero_alloc_gpu_guard_probe(mut batch, mut wb, mut empty_lut) == 0u32
+}
+
+test "gpu 256-case seeded adversarial fuzz" {
+    let rng: u64 = 0x6D6172726F77u64
+    let mr: MeshRenderer = MeshRenderer.with_capacity(64u64)
+    let br: BeamRenderer = BeamRenderer.with_capacity(64u64)
+    let pr: ParticleRenderer = ParticleRenderer.with_capacity(16u64)
+    let cr: ChunkRenderer = ChunkRenderer.with_capacity(32u64)
+    let ia: ItemIconAtlas = ItemIconAtlas.new()
+
+    // Shadow table for ChunkRenderer verification (up to 32 distinct coords).
+    let sh_alive: [bool; 32] = [false; 32]
+    let sh_quads: [u32; 32] = [0u32; 32]
+    let sh_count: u32 = 0u32
+
+    let total_groups: u64 = 0u64
+    let total_segs: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        // 1. InstanceBatch / MeshRenderer with adversarial transforms and bone_base.
+        if (case_i & 15u64) == 0u64 {
+            mr.clear()
+        }
+        let inst: MeshInstance = MeshInstance {
+            rel_pos_sx: [fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng)],
+            quat: [fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng), fz_f32(mut rng)],
+            scale_yz: [fz_f32(mut rng), fz_f32(mut rng)],
+            uv_rect: [
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+            ],
+            rgba_le: fz_next_u64(mut rng).to_u32(),
+            light_mat: [
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+            ],
+            meta: [
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+            ],
+        }
+        let mid: u32 = if (fz_next_u64(mut rng) & 7u64) == 0u64 {
+            fz_next_u64(mut rng).to_u32()
+        } else {
+            (fz_next_u64(mut rng) % 8u64).to_u32()
+        }
+        if (fz_next_u64(mut rng) & 1u64) == 0u64 {
+            mr.push_rel(mid, inst)
+        } else {
+            mr.push(mid, inst, [fz_f64(mut rng), fz_f64(mut rng), fz_f64(mut rng)], [fz_f64(mut rng), fz_f64(mut rng), fz_f64(mut rng)])
+        }
+        let gc: u32 = mr.batch.group()
+        total_groups += gc.to_u64()
+        assert gc.to_u64() == mr.batch.groups.len()
+        assert mr.batch.bytes.len() == mr.count().to_u64() * MESH_INSTANCE_BYTES
+        let gi: u64 = 0u64
+        let sum_inst: u32 = 0u32
+        let prev_mid: u32 = 0u32
+        while gi < mr.batch.groups.len() {
+            let g: MeshDrawGroup = mr.batch.groups[gi]
+            assert g.instance_count > 0u32
+            assert g.byte_offset == sum_inst.to_u64() * MESH_INSTANCE_BYTES
+            if gi > 0u64 {
+                assert g.mesh_id > prev_mid
+            }
+            prev_mid = g.mesh_id
+            sum_inst += g.instance_count
+            gi += 1u64
+        }
+        assert sum_inst == mr.count()
+        let ii: u64 = 0u64
+        while ii < mr.count().to_u64() {
+            let .Some(ri) = read_mesh_instance_le(mr.batch.bytes.view_of(), ii * MESH_INSTANCE_BYTES) else { assert false; return }
+            assert fz_inst_finite(ri)
+            ii += 1u64
+        }
+
+        // 2. WireframeBuilder / BeamRenderer with zero-length beams and NaN/Inf.
+        if (case_i & 15u64) == 0u64 {
+            br.begin([fz_f64_small(mut rng), fz_f64_small(mut rng), fz_f64_small(mut rng)])
+        }
+        let bmode: u64 = fz_next_u64(mut rng) % 5u64
+        if bmode == 0u64 {
+            let p: [f64; 3] = [fz_f64_small(mut rng), fz_f64_small(mut rng), fz_f64_small(mut rng)]
+            br.push_beam(p, p, fz_f32(mut rng), fz_f32(mut rng), fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32())
+        } else if bmode == 1u64 {
+            br.push_beam(
+                [fz_f64(mut rng), fz_f64(mut rng), fz_f64(mut rng)],
+                [fz_f64(mut rng), fz_f64(mut rng), fz_f64(mut rng)],
+                fz_f32(mut rng), fz_f32(mut rng), fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32(),
+            )
+        } else if bmode == 2u64 {
+            br.push_box(
+                fz_f64_small(mut rng), fz_f64_small(mut rng), fz_f64_small(mut rng),
+                fz_f64_small(mut rng), fz_f64_small(mut rng), fz_f64_small(mut rng),
+                fz_next_u64(mut rng).to_u32(), fz_f32(mut rng),
+            )
+        } else if bmode == 3u64 {
+            push_axis_gizmo(
+                mut br.builder,
+                fz_f64_small(mut rng), fz_f64_small(mut rng), fz_f64_small(mut rng),
+                fz_f64_small(mut rng), fz_f32(mut rng),
+            )
+        } else {
+            let y0: f64 = fz_f64_small(mut rng)
+            let y1: f64 = y0 + fz_f64_small(mut rng)
+            push_chunk_border(
+                mut br.builder,
+                fz_next_u64(mut rng).to_u32().to_i32(),
+                fz_next_u64(mut rng).to_u32().to_i32(),
+                y0, y1, fz_next_u64(mut rng).to_u32(), fz_f32(mut rng),
+            )
+        }
+        total_segs += br.count().to_u64()
+        assert br.builder.bytes.len() == br.count().to_u64() * BEAM_SEGMENT_BYTES
+        let si: u64 = 0u64
+        while si < br.count().to_u64() {
+            let .Some(rs) = read_beam_segment_le(br.builder.bytes.view_of(), si * BEAM_SEGMENT_BYTES) else { assert false; return }
+            assert fz_seg_finite(rs)
+            si += 1u64
+        }
+
+        // 3. ParticleRenderer grid clamp and ChunkRenderer shadow-model equivalence.
+        pr.set_atlas_grid(fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32())
+        assert pr.atlas_cols >= 1u32 && pr.atlas_cols <= 16384u32
+        assert pr.atlas_rows >= 1u32 && pr.atlas_rows <= 16384u32
+        assert pr.staging_capacity() == 16u32
+
+        let slot_i: u64 = fz_next_u64(mut rng) % 32u64
+        let csx: i32 = slot_i.to_i32() - 16i32
+        let csy: i32 = (slot_i & 3u64).to_i32() * 100000i32
+        let csz: i32 = -csx * 3i32
+        if (fz_next_u64(mut rng) & 1u64) == 0u64 {
+            let qn: u32 = (fz_next_u64(mut rng) % 4096u64).to_u32() + 1u32
+            let id: u32 = chunk_upsert_slot(mut cr, fz_make_sec(csx, csy, csz, qn))
+            assert id > 0u32
+            if !sh_alive[slot_i] {
+                sh_alive[slot_i] = true
+                sh_count += 1u32
+            }
+            sh_quads[slot_i] = qn
+        } else {
+            let rem: Option<GpuChunkSection> = chunk_remove_slot(mut cr, csx, csy, csz)
+            if sh_alive[slot_i] {
+                assert rem is .Some(_)
+                sh_alive[slot_i] = false
+                sh_quads[slot_i] = 0u32
+                sh_count -= 1u32
+            } else {
+                assert rem is .None
+            }
+        }
+        assert cr.section_count() == sh_count
+        if sh_alive[slot_i] {
+            let .Some(got_s) = cr.get_section(csx, csy, csz) else { assert false; return }
+            assert got_s.quad_count == sh_quads[slot_i]
+        } else {
+            assert !cr.has_section(csx, csy, csz)
+        }
+        let _ = chunk_section_origin_rel(csx, csy, csz, [fz_f64(mut rng), fz_f64(mut rng), fz_f64(mut rng)])
+
+        // 4. ItemIconAtlas LRU & deduplicated bake queue invariants.
+        let iop: u64 = fz_next_u64(mut rng) % 10u64
+        if iop == 0u64 {
+            ia.invalidate()
+            assert ia.used == 0u16 && ia.pending_bake_count() == 0u32
+        } else if iop <= 2u64 {
+            let out: [(u8, u64); 256] = [(0u8, 0u64); 256]
+            let dn: u32 = ia.drain_bake_queue(mut out)
+            assert dn <= 256u32 && !ia.has_pending_bakes()
+            let seen: [bool; 256] = [false; 256]
+            let di: u64 = 0u64
+            while di < dn.to_u64() {
+                let (ds, dk): (u8, u64) = out[di]
+                assert !seen[ds.to_u64()]
+                seen[ds.to_u64()] = true
+                assert ia.get_slot(dk) == .Some(ds)
+                di += 1u64
+            }
+        } else {
+            let key: u64 = fz_next_u64(mut rng) % 320u64
+            let (sl, _): (u8, bool) = ia.touch(key)
+            assert ia.get_slot(key) == .Some(sl)
+            assert ia.used <= 256u16 && ia.pending_bake_count() <= 256u32
+        }
+
+        // 5. Truncated readers with extreme offsets (including u64.MAX).
+        let rlen: u64 = fz_next_u64(mut rng) % 80u64
+        let rbuf: Vec<u8> = Vec.filled<u8>(rlen, (fz_next_u64(mut rng) & 0xFFu64).to_u8())
+        let roff: u64 = if (fz_next_u64(mut rng) & 3u64) == 0u64 {
+            std.u64.MAX - (fz_next_u64(mut rng) % 32u64)
+        } else {
+            fz_next_u64(mut rng) % 96u64
+        }
+        assert read_mesh_vertex_le(rbuf.view_of(), roff).is_some() == (roff <= rlen && rlen - roff >= MESH_VERTEX_BYTES)
+        assert read_mesh_instance_le(rbuf.view_of(), roff).is_some() == (roff <= rlen && rlen - roff >= MESH_INSTANCE_BYTES)
+        assert read_beam_segment_le(rbuf.view_of(), roff).is_some() == (roff <= rlen && rlen - roff >= BEAM_SEGMENT_BYTES)
+        assert read_material_hint_le(rbuf.view_of(), roff).is_some() == (roff <= rlen && rlen - roff >= MATERIAL_HINT_BYTES)
+
+        // 6. Program cache blob validation and cache path traversal safety.
+        let _ = validate_program_cache_blob(rbuf.view_of())
+        let tag_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let tlen: u64 = fz_next_u64(mut rng) % 64u64
+        let talpha: [u8] = b"ab09_-./\\:\x00?*|<> "
+        let ti: u64 = 0u64
+        while ti < tlen {
+            tag_b.push_byte(talpha[fz_next_u64(mut rng) % talpha.len()])
+            ti += 1u64
+        }
+        let tag_s: str = tag_b.to_str() ?? ""
+        let cpath: str = program_cache_path("", fz_next_u64(mut rng), tag_s, "v", "f")
+        assert !cpath.contains("..") && !cpath.contains("/") && !cpath.contains("\\") && !cpath.contains("\0")
+        assert cpath.ends_with(".bin")
+
+        // 7. Transition state always returns finite progress in [0.0, 1.0].
+        let tr: TransitionState = TransitionState.new()
+        start_transition(mut tr, 0u32, 1u32, fz_f32(mut rng), (fz_next_u64(mut rng) % 8u64).to_u32())
+        if (fz_next_u64(mut rng) & 3u64) == 0u64 {
+            tr.elapsed = fz_f32(mut rng)
+        }
+        let prog: f32 = step_transition(mut tr, fz_f32(mut rng))
+        assert std.f32.is_finite(prog) && prog >= 0.0f32 && prog <= 1.0f32
+
+        case_i += 1u64
+    }
+    assert case_i == 256u64 && total_groups > 0u64 && total_segs > 0u64
+    assert cr.section_count() == sh_count && ia.used <= 256u16
+}

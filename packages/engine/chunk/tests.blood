@@ -1422,3 +1422,418 @@ test "seeded remesh kernel exact shading equivalence and zero-alloc budget" {
         si += 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests, 256-case seeded fuzz tests
+// (seed 0x6D6172726F77u64), and zero-allocation budget probe.
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fz_next_u64(mut st: u64) -> u64 {
+    st = st + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = st
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn fz_f64(mut rng: u64) -> f64 {
+    let r: u64 = fz_next_u64(mut rng)
+    let m: u64 = r & 7u64
+    if m == 0u64 { std.f64.NAN }
+    else if m == 1u64 { std.f64.INFINITY }
+    else if m == 2u64 { std.f64.NEG_INFINITY }
+    else if m == 3u64 { 0.0f64 }
+    else if m == 4u64 { 1.0e100f64 }
+    else if m == 5u64 { -1.0e100f64 }
+    else if m == 6u64 { 1000000.0f64 }
+    else { ((r >> 16u64) & 0xFFFFu64).to_f64() - 32768.0f64 }
+}
+
+priv fn fz_quads_valid(quads: [ChunkQuad], stats: MeshStats) -> (bool, u32) {
+    let cs: u32 = 0u32
+    let cc: u32 = 0u32
+    let ct: u32 = 0u32
+    let area: u32 = 0u32
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: ChunkQuad = quads[i]
+        let f: u8 = quad_face(q)
+        let x: u32 = quad_x(q)
+        let y: u32 = quad_y(q)
+        let z: u32 = quad_z(q)
+        let w: u32 = quad_w(q)
+        let h: u32 = quad_h(q)
+        let ly: u8 = quad_layer(q)
+        if f >= FACE_COUNT || x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+            return (false, 0u32)
+        }
+        if w == 0u32 || h == 0u32 || w > SECTION_SIZE || h > SECTION_SIZE || q.light_sky > 15u8 || ly > LAYER_TRANSLUCENT {
+            return (false, 0u32)
+        }
+        if f == FACE_DOWN || f == FACE_SOUTH {
+            if x + w > SECTION_SIZE { return (false, 0u32) }
+        } else if f == FACE_UP || f == FACE_NORTH {
+            if x + h > SECTION_SIZE { return (false, 0u32) }
+        }
+        if f == FACE_NORTH || f == FACE_EAST {
+            if y + w > SECTION_SIZE { return (false, 0u32) }
+        } else if f == FACE_SOUTH || f == FACE_WEST {
+            if y + h > SECTION_SIZE { return (false, 0u32) }
+        }
+        if f == FACE_UP || f == FACE_WEST {
+            if z + w > SECTION_SIZE { return (false, 0u32) }
+        } else if f == FACE_DOWN || f == FACE_EAST {
+            if z + h > SECTION_SIZE { return (false, 0u32) }
+        }
+        if ly == LAYER_SOLID { cs += 1u32 }
+        else if ly == LAYER_CUTOUT { cc += 1u32 }
+        else { ct += 1u32 }
+        area += w * h
+        i += 1u64
+    }
+    let ok: bool = cs == stats.solid && cc == stats.cutout && ct == stats.translucent
+        && (cs + cc + ct).to_u64() == quads.len()
+    (ok, area)
+}
+
+test "adversarial chunk dangling palette rewrite invalid bpe checkerboard and cull NaN" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+
+    // Every invalid bits_per_entry in 0..=255 is rejected fail-closed.
+    let pad: PaddedSection = padded_section_new()
+    let bpe_i: u32 = 0u32
+    while bpe_i < 256u32 {
+        let bpe: u8 = bpe_i.to_u8()
+        let is_ok: bool = bpe == 0u8 || bpe == 1u8 || bpe == 2u8 || bpe == 4u8 || bpe == 8u8 || bpe == 16u8
+        if !is_ok {
+            let bad: ChunkSection = ChunkSection {
+                palette: [1u16],
+                bits_per_entry: bpe,
+                data: Vec.filled<u64>(1024u64, 0u64),
+                non_air_count: 4096u16,
+            }
+            assert !section_is_valid(bad)
+            assert section_get(bad, 0u32, 0u32, 0u32) == 0u16
+            section_set(mut bad, 0u32, 0u32, 0u32, 2u16)
+            assert bad.bits_per_entry == bpe && bad.palette.len() == 1u64
+            padded_section_set(mut pad, 0u32, 0u32, 0u32, 1u16)
+            section_unpack_padded(bad, mut pad)
+            assert pad.non_air_count == 0u16 && padded_section_get(pad, 0u32, 0u32, 0u32) == 0u16
+        }
+        bpe_i += 1u32
+    }
+
+    // Dangling palette index: section_set inserting a new non-air state must NOT flip other
+    // dangling air voxels into the newly inserted state.
+    let dang1: ChunkSection = ChunkSection {
+        palette: [7u16],
+        bits_per_entry: 1u8,
+        data: Vec.filled<u64>(64u64, 1u64),
+        non_air_count: 4032u16,
+    }
+    section_set(mut dang1, 0u32, 0u32, 0u32, 9u16)
+    assert section_is_valid(dang1)
+    assert section_get(dang1, 0u32, 0u32, 0u32) == 9u16
+    assert section_get(dang1, 1u32, 0u32, 0u32) == 7u16
+    assert section_get(dang1, 0u32, 0u32, 4u32) == 0u16 // bit 0 of word 1 was dangling -> stays air
+    assert section_get(dang1, 0u32, 15u32, 12u32) == 0u16
+
+    // Empty indirect palette (bpe = 1, palette = []) must only change the written voxel.
+    let empty_ind: ChunkSection = ChunkSection {
+        palette: Vec.new<u16>(),
+        bits_per_entry: 1u8,
+        data: Vec.filled<u64>(64u64, 0u64),
+        non_air_count: 0u16,
+    }
+    section_set(mut empty_ind, 3u32, 4u32, 5u32, 11u16)
+    assert section_is_valid(empty_ind)
+    assert section_get(empty_ind, 3u32, 4u32, 5u32) == 11u16
+    assert section_get(empty_ind, 0u32, 0u32, 0u32) == 0u16
+    assert section_get(empty_ind, 15u32, 15u32, 15u32) == 0u16
+
+    // 255-entry indirect palette (bpe = 8, no air) with dangling slot 255 promotes cleanly to bpe 16.
+    let p255: Vec<u16> = Vec.with_capacity<u16>(255u64)
+    let pi: u32 = 1u32
+    while pi <= 255u32 {
+        p255.push(pi.to_u16())
+        pi += 1u32
+    }
+    let dang8: ChunkSection = ChunkSection {
+        palette: move p255,
+        bits_per_entry: 8u8,
+        data: Vec.filled<u64>(512u64, 0xFFu64),
+        non_air_count: 3584u16,
+    }
+    section_set(mut dang8, 0u32, 0u32, 0u32, 999u16)
+    assert dang8.bits_per_entry == 16u8 && section_is_valid(dang8)
+    assert section_get(dang8, 0u32, 0u32, 0u32) == 999u16
+    assert section_get(dang8, 1u32, 0u32, 0u32) == 1u16
+    assert section_get(dang8, 8u32, 0u32, 0u32) == 0u16
+
+    // 3D checkerboard (2,048 solid blocks) emits 12,288 faces with 0 culled; out_quads grows from 0.
+    padded_section_clear(mut pad)
+    let y: u32 = 0u32
+    while y < SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < SECTION_SIZE {
+            let x: u32 = 0u32
+            while x < SECTION_SIZE {
+                if ((x ^ y ^ z) & 1u32) == 1u32 {
+                    padded_section_set(mut pad, x, y, z, 1u16)
+                }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let out_c: Vec<ChunkQuad> = Vec.new<ChunkQuad>()
+    let out_g: Vec<ChunkQuad> = Vec.new<ChunkQuad>()
+    let sc: MeshStats = mesh_section_culled(pad, pal, mut out_c)
+    let sg: MeshStats = mesh_section_greedy(pad, pal, mut scratch, mut out_g)
+    assert sc.solid == 12288u32 && sc.culled_faces == 0u32 && out_c.len() == 12288u64
+    assert sg.solid == 12288u32 && sg.culled_faces == 0u32 && out_g.len() == 12288u64
+
+    // Worst-case 24,576 faces (all cutout leaves, no self-cull) grows from empty Vec without trapping.
+    padded_section_fill(mut pad, 3u16, 0u8, 15u8)
+    let out_max: Vec<ChunkQuad> = Vec.new<ChunkQuad>()
+    let sm: MeshStats = mesh_section_culled(pad, pal, mut out_max)
+    assert sm.cutout == 24576u32 && sm.culled_faces == 0u32 && out_max.len() == 24576u64
+
+    // Undersized PaddedSection and GreedyScratch clear stale out_quads and return zero stats.
+    let bad_pad: PaddedSection = PaddedSection {
+        states: Vec.filled<u16>(100u64, 1u16),
+        block_light: Vec.filled<u8>(5832u64, 0u8),
+        sky_light: Vec.filled<u8>(5832u64, 0u8),
+        non_air_count: 100u16,
+    }
+    assert !padded_section_is_valid(bad_pad)
+    let st_bp: MeshStats = mesh_section_culled(bad_pad, pal, mut out_max)
+    assert st_bp.solid == 0u32 && st_bp.cutout == 0u32 && out_max.len() == 0u64
+    assert padded_section_recount(mut bad_pad, pal) == 0u16
+
+    let bad_scratch: GreedyScratch = GreedyScratch { cells: Vec.new<GreedyCell>() }
+    let _ = mesh_section_culled(pad, pal, mut out_max)
+    assert out_max.len() == 24576u64
+    let st_bs: MeshStats = mesh_section_greedy(pad, pal, mut bad_scratch, mut out_max)
+    assert st_bs.cutout == 0u32 && out_max.len() == 0u64
+
+    // section_in_frustum rejects NaN/Inf/1e100 camera and NaN planes (no 0 * Inf = NaN leak).
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(math.HALF_PI, 1.0f32, 1.0f32, 128.0f32),
+        math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, -1.0f32), math.v3(0.0f32, 1.0f32, 0.0f32)),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+    assert !section_in_frustum(fr, 0i32, 0i32, -2i32, std.f64.NAN, 0.0f64, 0.0f64)
+    assert !section_in_frustum(fr, 0i32, 0i32, -2i32, std.f64.INFINITY, 0.0f64, 0.0f64)
+    assert !section_in_frustum(fr, 0i32, 0i32, -2i32, std.f64.NEG_INFINITY, 0.0f64, 0.0f64)
+    assert !section_in_frustum(fr, 0i32, 0i32, 10i32, 1.0e100f64, 0.0f64, 0.0f64)
+    assert !section_in_frustum(fr, 0i32, 0i32, -2i32, 1.0e100f64, 0.0f64, 0.0f64)
+    let nan_fr: math.Frustum = fr
+    nan_fr.planes[0] = math.v4(std.f32.NAN, 0.0f32, 0.0f32, 1.0f32)
+    assert !section_in_frustum(nan_fr, 0i32, 0i32, -2i32, 0.0f64, 0.0f64, 0.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_chunk_adversarial_probe(
+    valid_sec: ChunkSection,
+    bad_bpe_sec: ChunkSection,
+    solid_nb: ChunkSection,
+    info: [BlockRenderInfo],
+    tints: [u32],
+    mut pad: PaddedSection,
+    mut scratch: GreedyScratch,
+    mut out_c: Vec<ChunkQuad>,
+    mut out_g: Vec<ChunkQuad>,
+    fr: math.Frustum,
+    coords: [(i32, i32, i32)],
+    mut out_vis: [u32],
+) -> u32 {
+    let g_oob: u16 = section_get(valid_sec, 16u32, 0u32, std.u32.MAX)
+    let g_bad: u16 = section_get(bad_bpe_sec, 0u32, 0u32, 0u32)
+    let v_ok: u32 = if section_is_valid(valid_sec) && !section_is_valid(bad_bpe_sec) { 1u32 } else { 0u32 }
+    section_unpack_padded(bad_bpe_sec, mut pad)
+    section_unpack_padded(valid_sec, mut pad)
+    section_set_halo_face(mut pad, FACE_DOWN, solid_nb)
+    section_set_halo_face(mut pad, FACE_UP, bad_bpe_sec)
+    section_set_halo_face(mut pad, 99u8, solid_nb)
+    let rc: u16 = padded_section_recount(mut pad, info)
+    let sc: MeshStats = mesh_section_culled_tinted(pad, info, tints, mut out_c)
+    let sg: MeshStats = mesh_section_greedy_tinted(pad, info, tints, mut scratch, mut out_g)
+    let v1: u32 = cull_sections(fr, coords, 0.0f64, 0.0f64, 0.0f64, mut out_vis)
+    let v2: u32 = cull_sections(fr, coords, std.f64.NAN, 1.0e100f64, 0.0f64, mut out_vis)
+    let t: u32 = ctm_tile_index(0xFFu8).to_u32()
+    g_oob.to_u32() + g_bad.to_u32() + v_ok + rc.to_u32() + sc.solid + sg.solid + v1 + v2 + t
+}
+
+test "chunk zero-alloc probe covers adversarial corrupt OOB and NaN paths" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let valid_sec: ChunkSection = section_uniform(3u16)
+    let bad_bpe: ChunkSection = ChunkSection {
+        palette: [1u16],
+        bits_per_entry: 77u8,
+        data: Vec.filled<u64>(64u64, 0u64),
+        non_air_count: 1u16,
+    }
+    let solid_nb: ChunkSection = section_uniform(1u16)
+    let pad: PaddedSection = padded_section_new()
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let out_c: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let out_g: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let short_tints: [u32; 4] = [0xFF0000FFu32; 4]
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(math.HALF_PI, 1.0f32, 1.0f32, 128.0f32),
+        math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, -1.0f32), math.v3(0.0f32, 1.0f32, 0.0f32)),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+    let coords: [(i32, i32, i32); 3] = [(0i32, 0i32, -2i32), (std.i32.MIN, 0i32, std.i32.MAX), (0i32, 0i32, -3i32)]
+    let out_vis: [u32; 1] = [0u32; 1]
+    let acc: u32 = zero_alloc_chunk_adversarial_probe(
+        valid_sec, bad_bpe, solid_nb, pal, short_tints,
+        mut pad, mut scratch, mut out_c, mut out_g, fr, coords, mut out_vis,
+    )
+    assert acc > 0u32
+    assert out_c.len() <= 24576u64 && out_g.len() <= out_c.len()
+}
+
+test "chunk 256-case seeded adversarial fuzz" {
+    let rng: u64 = 0x6D6172726F77u64
+    let base: [BlockRenderInfo; 6] = make_palette()
+    let info: [BlockRenderInfo; 8] = [
+        base[0u64], base[1u64], base[2u64], base[3u64], base[4u64], base[5u64],
+        block_info_uniform(BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_EMISSIVE, 255u8, 65530u16),
+        block_info_uniform(BLOCK_AIR | BLOCK_OPAQUE | BLOCK_FULL_CUBE, LAYER_SOLID, 9u16),
+    ]
+    let pad: PaddedSection = padded_section_new()
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let out_c: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let out_g: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(math.HALF_PI, 1.0f32, 1.0f32, 128.0f32),
+        math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, -1.0f32), math.v3(0.0f32, 1.0f32, 0.0f32)),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+
+    let secs_tested: u64 = 0u64
+    let meshed_tested: u64 = 0u64
+    let culled_tested: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let mode: u64 = fz_next_u64(mut rng) & 3u64
+        if mode == 0u64 {
+            // Malformed ChunkSection (arbitrary bpe, short/long data, oversized/dangling palette).
+            let bpe_pick: u64 = fz_next_u64(mut rng) % 8u64
+            let bpe: u8 = if bpe_pick == 0u64 { 0u8 }
+                else if bpe_pick == 1u64 { 1u8 }
+                else if bpe_pick == 2u64 { 2u8 }
+                else if bpe_pick == 3u64 { 4u8 }
+                else if bpe_pick == 4u64 { 8u8 }
+                else if bpe_pick == 5u64 { 16u8 }
+                else { (fz_next_u64(mut rng) & 0xFFu64).to_u8() }
+            let plen: u64 = fz_next_u64(mut rng) % 265u64
+            let pal_vec: Vec<u16> = Vec.with_capacity<u16>(plen)
+            let pi: u64 = 0u64
+            while pi < plen {
+                let sv: u16 = if (fz_next_u64(mut rng) & 3u64) == 0u64 {
+                    (fz_next_u64(mut rng) & 0xFFFFu64).to_u16()
+                } else {
+                    (fz_next_u64(mut rng) % 12u64).to_u16()
+                }
+                pal_vec.push(sv)
+                pi += 1u64
+            }
+            let dlen: u64 = if (fz_next_u64(mut rng) & 1u64) == 0u64 {
+                fz_next_u64(mut rng) % 1030u64
+            } else {
+                1024u64
+            }
+            let fill_word: u64 = fz_next_u64(mut rng)
+            let sec: ChunkSection = ChunkSection {
+                palette: move pal_vec,
+                bits_per_entry: bpe,
+                data: Vec.filled<u64>(dlen, fill_word),
+                non_air_count: (fz_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+            }
+            let _ = section_get(sec, (fz_next_u64(mut rng) % 20u64).to_u32(), (fz_next_u64(mut rng) % 20u64).to_u32(), (fz_next_u64(mut rng) % 20u64).to_u32())
+            if section_is_valid(sec) {
+                let probe_x: u32 = (fz_next_u64(mut rng) % 16u64).to_u32()
+                let probe_y: u32 = (fz_next_u64(mut rng) % 16u64).to_u32()
+                let probe_z: u32 = (fz_next_u64(mut rng) % 16u64).to_u32()
+                let other_x: u32 = probe_x ^ 1u32
+                let other_before: u16 = section_get(sec, other_x, probe_y, probe_z)
+                let new_st: u16 = (fz_next_u64(mut rng) & 0xFFFFu64).to_u16()
+                section_set(mut sec, probe_x, probe_y, probe_z, new_st)
+                assert section_get(sec, probe_x, probe_y, probe_z) == new_st
+                assert section_get(sec, other_x, probe_y, probe_z) == other_before
+            } else {
+                section_set(mut sec, 0u32, 0u32, 0u32, 1u16)
+            }
+            section_unpack_padded(sec, mut pad)
+            assert pad.non_air_count <= SECTION_VOL.to_u16()
+            section_set_halo_face(mut pad, (fz_next_u64(mut rng) % 8u64).to_u8(), sec)
+            secs_tested += 1u64
+        } else if mode == 1u64 || mode == 2u64 {
+            // Seeded sparse/boundary/OOB-ID section meshed by both culled and greedy meshers.
+            padded_section_clear(mut pad)
+            let writes: u64 = fz_next_u64(mut rng) % 96u64
+            let wi: u64 = 0u64
+            while wi < writes {
+                let rx: u32 = (fz_next_u64(mut rng) % 18u64).to_u32()
+                let ry: u32 = (fz_next_u64(mut rng) % 18u64).to_u32()
+                let rz: u32 = (fz_next_u64(mut rng) % 18u64).to_u32()
+                let st: u16 = if (fz_next_u64(mut rng) & 7u64) == 0u64 {
+                    (fz_next_u64(mut rng) & 0xFFFFu64).to_u16()
+                } else {
+                    (fz_next_u64(mut rng) % 8u64).to_u16()
+                }
+                padded_section_set_padded(mut pad, rx, ry, rz, st)
+                padded_section_set_light(mut pad, rx, ry, rz, (fz_next_u64(mut rng) & 0xFFu64).to_u8(), (fz_next_u64(mut rng) & 0xFFu64).to_u8())
+                wi += 1u64
+            }
+            // Dirty scratch before greedy run to verify full overwrite.
+            scratch.cells[0u64] = GreedyCell { tex_id: 999u16, ao_bits: 0xFFu8, light_sky: 15u8, meta: 1u8, light_blk: 0xFFFFu32, tint_rgba: 0x12345678u32 }
+            let tlen: u64 = fz_next_u64(mut rng) % 16u64
+            let tints: Vec<u32> = Vec.filled<u32>(tlen, (fz_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32())
+            let sc: MeshStats = mesh_section_culled_tinted(pad, info, tints.view_of(), mut out_c)
+            let sg: MeshStats = mesh_section_greedy_tinted(pad, info, tints.view_of(), mut scratch, mut out_g)
+            assert sc.culled_faces == sg.culled_faces
+            assert out_g.len() <= out_c.len()
+            let vc: (bool, u32) = fz_quads_valid(out_c.view_of(), sc)
+            let vg: (bool, u32) = fz_quads_valid(out_g.view_of(), sg)
+            assert vc.0 && vg.0 && vc.1 == vg.1
+            meshed_tested += 1u64
+        } else {
+            // Frustum culling and boundary/capacity truncation with extreme coords and NaN/Inf.
+            let coords: [(i32, i32, i32); 4] = [
+                (fz_next_u64(mut rng).to_u32().to_i32(), fz_next_u64(mut rng).to_u32().to_i32(), fz_next_u64(mut rng).to_u32().to_i32()),
+                (0i32, 0i32, -2i32),
+                (std.i32.MIN, std.i32.MAX, std.i32.MIN),
+                (15i32, 0i32, 15i32),
+            ]
+            let cap: u64 = fz_next_u64(mut rng) % 6u64
+            let vis: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+            let cx: f64 = fz_f64(mut rng)
+            let cy: f64 = fz_f64(mut rng)
+            let cz: f64 = fz_f64(mut rng)
+            let got: u32 = cull_sections(fr, coords, cx, cy, cz, mut vis.view_of_mut())
+            assert got.to_u64() <= cap && got.to_u64() <= 4u64
+            if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) {
+                assert got == 0u32
+            }
+            let _ = pack_pos_face(
+                fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32(),
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+                fz_next_u64(mut rng).to_u32(), fz_next_u64(mut rng).to_u32(),
+                (fz_next_u64(mut rng) & 1u64) != 0u64,
+                (fz_next_u64(mut rng) & 0xFFu64).to_u8(),
+                (fz_next_u64(mut rng) & 2u64) != 0u64,
+            )
+            assert ctm_tile_index((fz_next_u64(mut rng) & 0xFFu64).to_u8()) < CTM_TILE_COUNT
+            culled_tested += 1u64
+        }
+        case_i += 1u64
+    }
+    assert case_i == 256u64 && secs_tested > 0u64 && meshed_tested > 0u64 && culled_tested > 0u64
+}

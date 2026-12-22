@@ -211,29 +211,41 @@ pub fn empty_mesh() -> BakedMesh {
     }
 }
 
-/// Computes the tight axis-aligned bounding box covering `verts`.
-/// Returns a zeroed `Aabb` when `verts` is empty.
+/// Computes the tight axis-aligned bounding box covering finite vertices in `verts`.
+/// Skips vertices with non-finite positions and returns a zeroed `Aabb` when none are finite.
 pub fn compute_bounds(verts: [BakedVertex]) -> Aabb {
-    if verts.len() == 0u64 {
-        return zero_aabb()
-    }
-    let first: BakedVertex = verts[0u64]
-    let min_x: f32 = first.x
-    let min_y: f32 = first.y
-    let min_z: f32 = first.z
-    let max_x: f32 = first.x
-    let max_y: f32 = first.y
-    let max_z: f32 = first.z
-    let i: u64 = 1u64
+    let found: bool = false
+    let min_x: f32 = 0.0f32
+    let min_y: f32 = 0.0f32
+    let min_z: f32 = 0.0f32
+    let max_x: f32 = 0.0f32
+    let max_y: f32 = 0.0f32
+    let max_z: f32 = 0.0f32
+    let i: u64 = 0u64
     while i < verts.len() {
         let v: BakedVertex = verts[i]
-        if v.x < min_x { min_x = v.x }
-        if v.y < min_y { min_y = v.y }
-        if v.z < min_z { min_z = v.z }
-        if v.x > max_x { max_x = v.x }
-        if v.y > max_y { max_y = v.y }
-        if v.z > max_z { max_z = v.z }
+        if std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) {
+            if !found {
+                min_x = v.x
+                min_y = v.y
+                min_z = v.z
+                max_x = v.x
+                max_y = v.y
+                max_z = v.z
+                found = true
+            } else {
+                if v.x < min_x { min_x = v.x }
+                if v.y < min_y { min_y = v.y }
+                if v.z < min_z { min_z = v.z }
+                if v.x > max_x { max_x = v.x }
+                if v.y > max_y { max_y = v.y }
+                if v.z > max_z { max_z = v.z }
+            }
+        }
         i += 1u64
+    }
+    if !found {
+        return zero_aabb()
     }
     Aabb {
         min_x: min_x,
@@ -252,10 +264,25 @@ pub fn recompute_bounds(mut m: BakedMesh) {
 }
 
 /// Appends all vertices and rebased indices from `src` into `dst` and updates `dst.bounds`.
+/// Leaves `dst` unchanged if the combined vertex count would exceed `u32.MAX` or if any index
+/// in `src` is out of range for `src.verts`.
 pub fn merge_meshes(mut dst: BakedMesh, src: BakedMesh) {
-    let base: u32 = dst.verts.len().to_u32()
+    let dst_len: u64 = dst.verts.len()
+    let src_len: u64 = src.verts.len()
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    if dst_len > max_u32 || src_len > max_u32 - dst_len {
+        return
+    }
+    let ci: u64 = 0u64
+    while ci < src.indices.len() {
+        if src.indices[ci].to_u64() >= src_len {
+            return
+        }
+        ci += 1u64
+    }
+    let base: u32 = dst_len.to_u32()
     let vi: u64 = 0u64
-    while vi < src.verts.len() {
+    while vi < src_len {
         dst.verts.push(src.verts[vi])
         vi += 1u64
     }
@@ -319,7 +346,8 @@ priv fn read_f32_le(raw: [u8], at: u64) -> f32 {
 
 /// Decodes and validates a little-endian `MMSH` v1 binary payload into a `BakedMesh`.
 /// Rejects wrong magic, unsupported versions, truncated or trailing bytes, non-triangle
-/// index counts, and out-of-range vertex indices.
+/// index counts, non-finite vertex attributes or bounds, inverted header bounds, and
+/// out-of-range vertex indices.
 pub fn decode_mesh(raw: [u8]) -> BakedMesh fails { MeshError } {
     if raw.len() < MESH_HEADER_BYTES {
         fail MeshError.InvalidBinary
@@ -354,6 +382,12 @@ pub fn decode_mesh(raw: [u8]) -> BakedMesh fails { MeshError } {
         max_z: read_f32_le(raw, 36u64),
         tag: 0u16,
     }
+    if !std.f32.is_finite(bounds.min_x) || !std.f32.is_finite(bounds.min_y) || !std.f32.is_finite(bounds.min_z)
+        || !std.f32.is_finite(bounds.max_x) || !std.f32.is_finite(bounds.max_y) || !std.f32.is_finite(bounds.max_z)
+        || bounds.min_x > bounds.max_x || bounds.min_y > bounds.max_y || bounds.min_z > bounds.max_z
+    {
+        fail MeshError.InvalidBinary
+    }
 
     let verts: Vec<BakedVertex> = Vec.with_capacity<BakedVertex>(vcount)
     let off: u64 = MESH_HEADER_BYTES
@@ -372,6 +406,12 @@ pub fn decode_mesh(raw: [u8]) -> BakedMesh fails { MeshError } {
             tint: std.bytes.load_u16_le(raw, off + 36u64).to_i16(),
             face: raw[off + 38u64],
             shade: raw[off + 39u64],
+        }
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z)
+            || !std.f32.is_finite(v.u) || !std.f32.is_finite(v.v)
+            || !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
+        {
+            fail MeshError.InvalidBinary
         }
         verts.push(v)
         off += MESH_VERTEX_BYTES
