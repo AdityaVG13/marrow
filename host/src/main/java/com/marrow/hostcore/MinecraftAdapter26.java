@@ -223,6 +223,11 @@ public final class MinecraftAdapter26
     private volatile boolean loggedAtlasNotReady;
     private volatile boolean loggedLightmapNotReady;
     private static final double DEFAULT_PLAYER_EYE_HEIGHT = 1.62d;
+    private static final String CLS_SCREEN = "net/minecraft/client/gui/screens/Screen";
+    private static final String CLS_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
+    private static final String CLS_BLOCK_TINT_SOURCE = "net/minecraft/client/color/block/BlockTintSource";
+    private static final String CLS_BLOCK_TINT_SOURCES = "net/minecraft/client/color/block/BlockTintSources";
+    private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
     private volatile boolean splashDone;
     private volatile boolean reloadOverlayActive;
     private volatile boolean quitRequested;
@@ -555,6 +560,15 @@ public final class MinecraftAdapter26
     private volatile long soundsDispatched;
     private final SoundCommandQueue.SoundPlayer soundPlayer = new AdapterSoundPlayer();
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
+    private final ConcurrentHashMap<Integer, Integer> blockMapColorsByDef = new ConcurrentHashMap<Integer, Integer>();
+    private final Object blockColorsLock = new Object();
+    private volatile boolean blockColorsDirty;
+    private volatile SymbolTable blockColorsLastSymbols;
+    private int blockColorsGeneration;
+    private WeakReference<Object> blockColorsAppliedTarget;
+    private WeakReference<SymbolTable> blockColorsUnmappedSymbols;
+    private final Set<Object> appliedBlockColorBlocks =
+        Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
     private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<Integer, Object> registeredEntityTypesByDefId = new ConcurrentHashMap<Integer, Object>();
     private volatile boolean customEffectsFromMcnt;
@@ -794,6 +808,7 @@ public final class MinecraftAdapter26
     private volatile HostWorldActions.ReflectiveItemStackResolver worldActionsResolver;
     private volatile boolean hasPendingDrops;
     private int lastHideGui = -1;
+    private int lastMcPauseScreen = -1;
 
     /** Creates a Minecraft 26.1.2 adapter backed by {@code runtime}. */
     public MinecraftAdapter26(HostCoreRuntime runtime) {
@@ -892,6 +907,8 @@ public final class MinecraftAdapter26
         jeiDefaultHandles = null;
         resetNetPayloadBridge();
         resetKeybindRegistrationState();
+        resetBlockColorRegistrationState();
+        this.lastMcPauseScreen = -1;
         this.mcntKeybindsFromClot = false;
         runtime.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
@@ -1905,6 +1922,7 @@ public final class MinecraftAdapter26
     }
 
     private void handleMinecraftInit(Object mc) throws Throwable {
+        this.lastMcPauseScreen = -1;
         if (mc != null) {
             this.minecraftInstance = mc;
             runtime.setClientInstance(mc);
@@ -1947,6 +1965,7 @@ public final class MinecraftAdapter26
             registerEntityClientRenderersIfNeeded(initCl);
             refreshKeybindsFromMcntIfNeeded();
             maybeRegisterKeybinds(clientHandles, mc, initCl);
+            maybeRegisterBlockColors(mc, initCl);
         }
         publishVanillaRegistryCatalogIfNeeded(initCl);
         lastFrameNs = System.nanoTime();
@@ -2001,12 +2020,14 @@ public final class MinecraftAdapter26
             prevSynthMouseButtons = 0;
         }
         runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, screenOpen ? 1 : 0);
+        syncMcPauseScreen(ch, vanillaScreen);
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out = runtime.onFrameBegin(mc);
         OffHeapRegion frame = runtime.hostFrame();
         forwardVesselBeginFrame(frame);
         runtime.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
-            applyClientControlOutputs(mc, out);
+            applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         } catch (Throwable t) {
             runtime.onShaderFrameEnd();
             throw t;
@@ -2029,16 +2050,20 @@ public final class MinecraftAdapter26
             this.minecraftInstance = mc;
             ClientHandles ch = ensureClientHandles(mc);
             if (ch != null) {
-                Object screen = (!splashDone && ch.mcScreen != null) ? ch.mcScreen.invokeExact(mc) : null;
+                Object screen = ((!splashDone || ch.screenIsPause != null) && ch.mcScreen != null)
+                    ? ch.mcScreen.invokeExact(mc) : null;
                 pollResourceReloadAndSplash(ch, mc, screen);
+                syncMcPauseScreen(ch, screen);
                 maybeRegisterKeybinds(ch, mc, mc.getClass().getClassLoader());
+                maybeRegisterBlockColors(mc, mc.getClass().getClassLoader());
                 maybePopulateCreativeTabsOnTick(ch, mc);
             }
             extractClientPlayerState(mc);
         }
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int pending = consumeFrameOut();
         int out = pending | runtime.onClientTick(mc, HostAbi.MC_26_1_2) | consumeFrameOut();
-        applyClientControlOutputs(mc, out);
+        applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
             prevSynthMouseButtons = 0;
             prevSynthKeyE = false;
@@ -2121,6 +2146,7 @@ public final class MinecraftAdapter26
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
         resetKeybindRegistrationState();
+        resetBlockColorRegistrationState();
         cachedEyeBlockPosLoader = null;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
@@ -2129,6 +2155,7 @@ public final class MinecraftAdapter26
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
         renderThread = null;
         clearUseOnTargetListener26();
         detachVesselSuiteReaders();
@@ -2657,6 +2684,35 @@ public final class MinecraftAdapter26
             if (backend.isBound() && !runtime.isShutdown()) {
                 if (backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0") == 0) {
                     this.lastHideGui = state;
+                }
+            }
+        }
+    }
+
+    private void syncMcPauseScreen(ClientHandles ch, Object screen) {
+        if (ch == null || ch.screenIsPause == null) {
+            return;
+        }
+        boolean paused = false;
+        if (screen != null) {
+            try {
+                paused = (boolean) ch.screenIsPause.invokeExact(screen);
+            } catch (ClassCastException e) {
+                return;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                reportHookError("Screen.isPauseScreen", t);
+                return;
+            }
+        }
+        int state = paused ? 1 : 0;
+        if (state != this.lastMcPauseScreen) {
+            NativeBackend backend = runtime.backend();
+            if (backend.isBound() && !runtime.isShutdown()) {
+                if (backend.setConfig(0L, CFG_UI_MC_PAUSE_SCREEN, paused ? "1" : "0") == 0) {
+                    this.lastMcPauseScreen = state;
                 }
             }
         }
@@ -4705,7 +4761,9 @@ public final class MinecraftAdapter26
         }
         Object activeMc = this.minecraftInstance;
         if (activeMc != null && !runtime.isDedicatedServer()) {
-            maybeRegisterKeybinds(ensureClientHandles(activeMc), activeMc, cl != null ? cl : resolveGameClassLoader());
+            ClassLoader useCl = cl != null ? cl : resolveGameClassLoader();
+            maybeRegisterKeybinds(ensureClientHandles(activeMc), activeMc, useCl);
+            maybeRegisterBlockColors(activeMc, useCl);
         }
     }
 
@@ -5249,6 +5307,7 @@ public final class MinecraftAdapter26
                     registeredBlocksByDef.put(Integer.valueOf(b.defId), blk);
                     registeredBlocksById.put(b.id, blk);
                     defIdByBlock.put(blk, Integer.valueOf(b.defId));
+                    recordBlockTint(b.defId, b.mapColor);
                     nBlk++;
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError) {
@@ -5538,6 +5597,189 @@ public final class MinecraftAdapter26
             keybindsRegisteredSymbols = null;
             keybindsRegisteredSpecs = null;
         }
+    }
+
+    private static int rgbaToOpaqueArgb(int rgba) {
+        return 0xFF000000 | ((rgba >>> 8) & 0x00FFFFFF);
+    }
+
+    private void recordBlockTint(int defId, int mapColor) {
+        if (mapColor == 0) {
+            return;
+        }
+        blockMapColorsByDef.put(Integer.valueOf(defId), Integer.valueOf(mapColor));
+        synchronized (blockColorsLock) {
+            blockColorsGeneration++;
+            blockColorsDirty = true;
+        }
+    }
+
+    private void resetBlockColorRegistrationState() {
+        synchronized (blockColorsLock) {
+            blockColorsAppliedTarget = null;
+            blockColorsUnmappedSymbols = null;
+            appliedBlockColorBlocks.clear();
+            blockColorsLastSymbols = null;
+            blockColorsGeneration++;
+            blockColorsDirty = !blockMapColorsByDef.isEmpty();
+        }
+    }
+
+    private void maybeRegisterBlockColors(Object mc, ClassLoader cl) {
+        if (mc == null || blockMapColorsByDef.isEmpty() || runtime.isDedicatedServer()) {
+            return;
+        }
+        SymbolTable sym = runtime.symbolTable();
+        if (sym == null || (!blockColorsDirty && blockColorsLastSymbols == sym)) {
+            return;
+        }
+        ClassLoader useCl = cl != null ? cl : mc.getClass().getClassLoader();
+        if (useCl == null) {
+            useCl = resolveGameClassLoader();
+        }
+        if (useCl == null) {
+            return;
+        }
+        synchronized (blockColorsLock) {
+            if (blockMapColorsByDef.isEmpty() || (!blockColorsDirty && blockColorsLastSymbols == sym)) {
+                return;
+            }
+            int gen = blockColorsGeneration;
+            boolean done = registerPendingBlockColors26Locked(mc, sym, useCl);
+            if (done && blockColorsGeneration == gen && runtime.symbolTable() == sym) {
+                blockColorsDirty = false;
+                blockColorsLastSymbols = sym;
+            }
+        }
+    }
+
+    private boolean registerPendingBlockColors26Locked(Object mc, SymbolTable sym, ClassLoader cl) {
+        if (blockColorsUnmappedSymbols != null && blockColorsUnmappedSymbols.get() == sym) {
+            return true;
+        }
+        if (sym.findClassExact(CLS_BLOCK_COLORS) == null
+            || sym.findClassExact(Mc26PatchPlan.CLS_BLOCK) == null
+            || sym.findClassExact(CLS_BLOCK_TINT_SOURCE) == null) {
+            blockColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        MethodHandles.Lookup pub = MethodHandles.publicLookup();
+        String getBcDesc = "()L" + CLS_BLOCK_COLORS + ";";
+        MethodHandle mGetBc = sym.findMethodExact(Mc26PatchPlan.CLS_MINECRAFT, "getBlockColors", getBcDesc) != null
+            ? bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_MINECRAFT, "getBlockColors", getBcDesc, false, MT_O_O, false)
+            : null;
+        if (mGetBc == null && sym.findFieldExact(Mc26PatchPlan.CLS_MINECRAFT, "blockColors") != null) {
+            mGetBc = bindGetterPriv(sym, cl, privateLookupFor(sym, cl, Mc26PatchPlan.CLS_MINECRAFT, diag), diag,
+                Mc26PatchPlan.CLS_MINECRAFT, "blockColors", false, MT_O_O);
+        }
+        String regDesc = "(Ljava/util/List;[L" + Mc26PatchPlan.CLS_BLOCK + ";)V";
+        MethodHandle mReg = null;
+        if (sym.findMethodExact(CLS_BLOCK_COLORS, "register", regDesc) != null) {
+            try {
+                mReg = sym.bindMethod(cl, pub, CLS_BLOCK_COLORS, "register", regDesc, false)
+                    .asFixedArity().asType(MT_V_OOO);
+            } catch (RuntimeException e) {
+                logOnceInfo("AD26_BIND_MISS", "Optional method " + CLS_BLOCK_COLORS + ".register" + regDesc + ": " + e.getMessage());
+            }
+        }
+        String constDesc = "(I)L" + CLS_BLOCK_TINT_SOURCE + ";";
+        MethodHandle mConst = (sym.findClassExact(CLS_BLOCK_TINT_SOURCES) != null
+            && sym.findMethodExact(CLS_BLOCK_TINT_SOURCES, "constant", constDesc) != null)
+            ? bindMethod(sym, cl, pub, diag, CLS_BLOCK_TINT_SOURCES, "constant", constDesc, true, MT_O_I, false)
+            : null;
+        Class<?> blkCls = loadClassOpt(sym, cl, Mc26PatchPlan.CLS_BLOCK, diag);
+        Class<?> btsIf = loadClassOpt(sym, cl, CLS_BLOCK_TINT_SOURCE, diag);
+        if (mGetBc == null || mReg == null || blkCls == null || (mConst == null && (btsIf == null || !btsIf.isInterface()))) {
+            blockColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        Object bc;
+        try {
+            bc = mGetBc.invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_BLOCK_COLORS_GET_ERR", "Failed reading Minecraft.blockColors: " + t.getMessage());
+            return true;
+        }
+        if (bc == null) {
+            return false;
+        }
+        if (blockColorsAppliedTarget == null || blockColorsAppliedTarget.get() != bc) {
+            appliedBlockColorBlocks.clear();
+            blockColorsAppliedTarget = new WeakReference<Object>(bc);
+        }
+        Map<Integer, List<Object>> byColor = new LinkedHashMap<Integer, List<Object>>();
+        for (Map.Entry<Integer, Object> e : registeredBlocksByDef.entrySet()) {
+            Integer defId = e.getKey();
+            Object blk = e.getValue();
+            if (defId == null || blk == null || !blkCls.isInstance(blk) || appliedBlockColorBlocks.contains(blk)) {
+                continue;
+            }
+            Integer rgba = blockMapColorsByDef.get(defId);
+            if (rgba == null || rgba.intValue() == 0) {
+                continue;
+            }
+            Integer argb = Integer.valueOf(rgbaToOpaqueArgb(rgba.intValue()));
+            List<Object> bucket = byColor.get(argb);
+            if (bucket == null) {
+                bucket = new ArrayList<Object>();
+                byColor.put(argb, bucket);
+            }
+            bucket.add(blk);
+        }
+        if (byColor.isEmpty()) {
+            return true;
+        }
+        ClassLoader proxyCl = (btsIf != null && btsIf.getClassLoader() != null) ? btsIf.getClassLoader() : cl;
+        MethodHandle mRegFixed = mReg.asFixedArity().asType(MT_V_OOO);
+        int registered = 0;
+        try {
+            for (Map.Entry<Integer, List<Object>> entry : byColor.entrySet()) {
+                final int colorArgb = entry.getKey().intValue();
+                List<Object> bucket = entry.getValue();
+                Object tintSource;
+                if (mConst != null) {
+                    tintSource = mConst.invokeExact(colorArgb);
+                } else {
+                    tintSource = Proxy.newProxyInstance(proxyCl, new Class<?>[] { btsIf }, new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object p, Method method, Object[] args) {
+                            if (method.getDeclaringClass() == Object.class) {
+                                return invokeObjectMethod(p, method, args, "MarrowBlockTintSource");
+                            }
+                            Class<?> rt = method.getReturnType();
+                            if (rt == int.class || rt == Integer.class) {
+                                return Integer.valueOf(colorArgb);
+                            }
+                            if (Set.class.isAssignableFrom(rt)) {
+                                return Collections.emptySet();
+                            }
+                            return null;
+                        }
+                    });
+                }
+                Object arr = Array.newInstance(blkCls, bucket.size());
+                for (int i = 0; i < bucket.size(); i++) {
+                    Array.set(arr, i, bucket.get(i));
+                }
+                mRegFixed.invokeExact(bc, (Object) Collections.singletonList(tintSource), arr);
+                appliedBlockColorBlocks.addAll(bucket);
+                registered += bucket.size();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_BLOCK_COLORS_REG_ERR", "BlockColors.register failed: " + t.getMessage());
+            return true;
+        }
+        if (registered > 0) {
+            diag.info("AD26_BLOCK_COLORS_REGISTERED",
+                "Registered block tint callbacks: blocks=" + registered + " colors=" + byColor.size());
+        }
+        return true;
     }
 
     private void maybePopulateCreativeTabsOnTick(ClientHandles ch, Object mc) {
@@ -5993,7 +6235,10 @@ public final class MinecraftAdapter26
                 return;
             }
             Integer key = Integer.valueOf(metaId);
-            hostPatchByMetaId.put(key, patch);
+            Object prev = hostPatchByMetaId.put(key, patch);
+            if (prev != null && prev != patch) {
+                metaIdByHostPatch.remove(prev, key);
+            }
             metaIdByHostPatch.put(patch, key);
             HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
             if (waResolver != null) {
@@ -6026,19 +6271,27 @@ public final class MinecraftAdapter26
         if (patch == null) {
             return null;
         }
-        syncComponentPatchCacheEpoch();
         ComponentInternBridge bridge = runtime.componentBridge();
-        Integer cached = metaIdByHostPatch.get(patch);
+        long epoch;
+        Integer cached;
+        synchronized (patchCacheEpochLock) {
+            epoch = syncComponentPatchCacheEpochLocked(bridge);
+            cached = metaIdByHostPatch.get(patch);
+        }
         if (cached != null) {
             int cachedId = cached.intValue();
             if (cachedId != ComponentInternBridge.META_ID_EMPTY
                 && cachedId != ComponentInternBridge.META_ID_INVALID) {
                 byte[] bytes = bridge.lookupBytes(cachedId);
-                if (bytes != null) {
+                if (bytes != null && bridge.clearEpoch() == epoch) {
                     return bytes;
                 }
-                metaIdByHostPatch.remove(patch, cached);
-                hostPatchByMetaId.remove(cached, patch);
+                synchronized (patchCacheEpochLock) {
+                    if (syncComponentPatchCacheEpochLocked(bridge) == epoch) {
+                        metaIdByHostPatch.remove(patch, cached);
+                        hostPatchByMetaId.remove(cached, patch);
+                    }
+                }
             }
         }
         ComponentPatchSerializer ser = componentPatchSerializer;
@@ -6072,18 +6325,27 @@ public final class MinecraftAdapter26
         if (patch == null) {
             return ComponentInternBridge.META_ID_EMPTY;
         }
-        syncComponentPatchCacheEpoch();
         ComponentInternBridge bridge = runtime.componentBridge();
-        Integer cached = metaIdByHostPatch.get(patch);
+        long epoch;
+        Integer cached;
+        synchronized (patchCacheEpochLock) {
+            epoch = syncComponentPatchCacheEpochLocked(bridge);
+            cached = metaIdByHostPatch.get(patch);
+        }
         if (cached != null) {
             int cachedId = cached.intValue();
             if (cachedId != ComponentInternBridge.META_ID_EMPTY
                 && cachedId != ComponentInternBridge.META_ID_INVALID
-                && bridge.containsMetaId(cachedId)) {
+                && bridge.containsMetaId(cachedId)
+                && bridge.clearEpoch() == epoch) {
                 return cachedId;
             }
-            metaIdByHostPatch.remove(patch, cached);
-            hostPatchByMetaId.remove(cached, patch);
+            synchronized (patchCacheEpochLock) {
+                if (syncComponentPatchCacheEpochLocked(bridge) == epoch) {
+                    metaIdByHostPatch.remove(patch, cached);
+                    hostPatchByMetaId.remove(cached, patch);
+                }
+            }
         }
         ComponentPatchSerializer ser = componentPatchSerializer;
         int metaId = ComponentInternBridge.META_ID_EMPTY;
@@ -6697,8 +6959,8 @@ public final class MinecraftAdapter26
             & (1L << (code & 63))) != 0L;
     }
 
-    private void dispatchSyntheticKeys(Object mc) {
-        if (marrowScreenOpen) {
+    private void dispatchSyntheticKeys(Object mc, boolean suppressSyntheticInput) {
+        if (suppressSyntheticInput || marrowScreenOpen) {
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
             prevSynthKeyF1 = false;
@@ -6767,6 +7029,10 @@ public final class MinecraftAdapter26
     }
 
     private void applyClientControlOutputs(Object mc, int outFlags) {
+        applyClientControlOutputs(mc, outFlags, false);
+    }
+
+    private void applyClientControlOutputs(Object mc, int outFlags, boolean suppressSyntheticInput) {
         if ((outFlags & HostAbi.OUT_UNGRAB_CURSOR) != 0) {
             setCursorGrab(false);
         } else if ((outFlags & HostAbi.OUT_GRAB_CURSOR) != 0) {
@@ -6776,8 +7042,8 @@ public final class MinecraftAdapter26
         boolean moveOvr = (outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
         int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
         if (moveOvr) {
-            dispatchSyntheticKeys(inst);
-            dispatchSyntheticMouseButtons(inst);
+            dispatchSyntheticKeys(inst, suppressSyntheticInput);
+            dispatchSyntheticMouseButtons(inst, suppressSyntheticInput);
         }
         if ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0) {
             OffHeapRegion frame = runtime.hostFrame();
@@ -6804,8 +7070,8 @@ public final class MinecraftAdapter26
         }
     }
 
-    private void dispatchSyntheticMouseButtons(Object mc) {
-        if (mc == null || marrowScreenOpen) {
+    private void dispatchSyntheticMouseButtons(Object mc, boolean suppressSyntheticInput) {
+        if (mc == null || suppressSyntheticInput || marrowScreenOpen) {
             prevSynthMouseButtons = 0;
             return;
         }
@@ -7380,6 +7646,7 @@ public final class MinecraftAdapter26
         }
         Object screen = ch.mcScreen != null ? ch.mcScreen.invokeExact(mc) : null;
         frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
+        syncMcPauseScreen(ch, screen);
         pollResourceReloadAndSplash(ch, mc, screen);
         if (ch.mcMouseHandler != null && ch.mouseIsGrabbed != null) {
             Object mh = ch.mcMouseHandler.invokeExact(mc);
@@ -10710,11 +10977,12 @@ public final class MinecraftAdapter26
         final int renderLayer;
         final int stateBits;
         final int flags;
+        final int mapColor;
         final double[] shapeBox;
 
         BlockDef(
             int defId, String id, float hardness, float blastRes, int lightLevel,
-            int renderLayer, int stateBits, int flags, double[] shapeBox
+            int renderLayer, int stateBits, int flags, int mapColor, double[] shapeBox
         ) {
             this.defId = defId;
             this.id = id;
@@ -10724,6 +10992,7 @@ public final class MinecraftAdapter26
             this.renderLayer = renderLayer;
             this.stateBits = stateBits;
             this.flags = flags;
+            this.mapColor = mapColor;
             this.shapeBox = shapeBox;
         }
     }
@@ -10811,6 +11080,7 @@ public final class MinecraftAdapter26
                 raw[a + 26] & 0xFF,
                 stateBits,
                 Xxh64.le32(raw, a + 32),
+                Xxh64.le32(raw, a + 44),
                 shapes[i]);
         }
         return out;
@@ -11252,6 +11522,7 @@ public final class MinecraftAdapter26
         final MethodHandle mcLevel;
         final MethodHandle mcPlayer;
         final MethodHandle mcScreen;
+        final MethodHandle screenIsPause;
         final MethodHandle mcOverlay;
         final MethodHandle mcGetOverlay;
         final MethodHandle mcStop;
@@ -11441,6 +11712,9 @@ public final class MinecraftAdapter26
             mcLevel = bindGetter(sym, cl, pub, diag, mc, "level", false, MT_O_O, false);
             mcPlayer = bindGetter(sym, cl, pub, diag, mc, "player", false, MT_O_O, false);
             mcScreen = bindGetter(sym, cl, pub, diag, mc, "screen", false, MT_O_O, false);
+            screenIsPause = sym.findMethodExact(CLS_SCREEN, "isPauseScreen", "()Z") != null
+                ? bindMethod(sym, cl, pub, diag, CLS_SCREEN, "isPauseScreen", "()Z", false, MT_Z_O, false)
+                : null;
             MethodHandles.Lookup mcPriv = privateLookupFor(sym, cl, mc, diag);
             mcOverlay = bindGetter(sym, cl, mcPriv, diag, mc, "overlay", false, MT_O_O, false);
             mcGetOverlay = bindMethod(sym, cl, pub, diag, mc, "getOverlay",

@@ -104,6 +104,7 @@ public final class MinecraftAdapter26Test {
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
             testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
+            testScreenClosePauseBlockColorsAndPatchCache26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -4720,8 +4721,10 @@ public final class MinecraftAdapter26Test {
             check(V46PackLoc26.lastKnown != null && V46PackLoc26.lastKnown.isPresent(),
                 "v46-26: mapped KnownPack populated in PackLocationInfo");
             V46KnownPack26 got = (V46KnownPack26) V46PackLoc26.lastKnown.get();
-            check("marrow".equals(got.ns) && "virtual".equals(got.id) && "1.0".equals(got.ver),
-                "v46-26: KnownPack equals marrow:virtual:1.0");
+            check(ProxyEntityFactory.KNOWN_PACK_NAMESPACE.equals(got.ns)
+                && ProxyEntityFactory.KNOWN_PACK_ID.equals(got.id)
+                && ProxyEntityFactory.KNOWN_PACK_VERSION.equals(got.ver),
+                "v46-26: KnownPack matches ProxyEntityFactory defaults");
         } finally {
             rtKp.shutdown();
         }
@@ -6292,6 +6295,383 @@ public final class MinecraftAdapter26Test {
                 ad.uninstall();
             }
             rt.shutdown();
+        }
+    }
+
+    public static final class PauseScreen26 {
+        public final boolean pause;
+        public PauseScreen26(boolean pause) { this.pause = pause; }
+        public boolean isPauseScreen() { return pause; }
+    }
+
+    public static final class GuardMc26 {
+        public final V11Opt26 options = new V11Opt26();
+        public final V11Win26 win = new V11Win26();
+        public final V15Kb26 keyboardHandler = new V15Kb26(options);
+        public final V15Player26 player = new V15Player26();
+        public PauseScreen26 screen;
+        public V11Win26 getWindow() { return win; }
+    }
+
+    public static final class TintBp26 {
+        public static TintBp26 of() { return new TintBp26(); }
+        public TintBp26 setId(Object k) { return this; }
+    }
+    public static class TintBlock26 {
+        public TintBlock26(TintBp26 p) {}
+    }
+    public static final class TintProxyBlock26 extends TintBlock26 {
+        public final int defId;
+        public TintProxyBlock26(TintBp26 p, int defId) { super(p); this.defId = defId; }
+    }
+    public interface TintSource26 {
+        int color(Object state);
+        int colorInWorld(Object state, Object level, Object pos);
+        Set<Object> relevantProperties();
+    }
+    public static final class TintSources26 {
+        public static int constantCalls;
+        public static TintSource26 constant(final int argb) {
+            constantCalls++;
+            return new TintSource26() {
+                @Override public int color(Object state) { return argb; }
+                @Override public int colorInWorld(Object state, Object level, Object pos) { return argb; }
+                @Override public Set<Object> relevantProperties() { return Collections.emptySet(); }
+            };
+        }
+    }
+    public static final class TintBlockColors26 {
+        public int registerCalls;
+        public final Map<TintBlock26, List<TintSource26>> map =
+            new java.util.IdentityHashMap<TintBlock26, List<TintSource26>>();
+        public void register(List<TintSource26> sources, TintBlock26... blocks) {
+            registerCalls++;
+            for (TintBlock26 b : blocks) {
+                map.put(b, sources);
+            }
+        }
+    }
+    public static final class TintMc26 {
+        public TintBlockColors26 blockColors;
+        public TintBlockColors26 getBlockColors() { return blockColors; }
+    }
+
+    private static void pushCloseScreenCmd26(HostCoreRuntime rt) {
+        byte[] payload = HostCoreRuntime.encodeOpenScreenPayload(0, 0, 0, 0L);
+        byte[] rec = new byte[(int) HostAbi.CMD_HEADER_BYTES + payload.length];
+        rec[0] = (byte) (HostAbi.CMD_OPEN_SCREEN & 0xFF);
+        rec[1] = (byte) ((HostAbi.CMD_OPEN_SCREEN >>> 8) & 0xFF);
+        Xxh64.putLe32(rec, 4, payload.length);
+        System.arraycopy(payload, 0, rec, (int) HostAbi.CMD_HEADER_BYTES, payload.length);
+        check(rt.rings().clientCmd.tryPush(rec), "26 push close CMD_OPEN_SCREEN");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testScreenClosePauseBlockColorsAndPatchCache26(Path tmp) throws Exception {
+        String cMc = GuardMc26.class.getName().replace('.', '/');
+        String cOpt = V11Opt26.class.getName().replace('.', '/');
+        String cWin = V11Win26.class.getName().replace('.', '/');
+        String cKb = V15Kb26.class.getName().replace('.', '/');
+        String cEv = V15KeyEv26.class.getName().replace('.', '/');
+        String cPl = V15Player26.class.getName().replace('.', '/');
+        String cScr = PauseScreen26.class.getName().replace('.', '/');
+        byte[] mvScr = buildV13Mvmap26(
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                { "net/minecraft/client/Options", cOpt },
+                { Mc26PatchPlan.CLS_WINDOW, cWin },
+                { Mc26PatchPlan.CLS_KEYBOARD_HANDLER, cKb },
+                { "net/minecraft/client/input/KeyEvent", cEv },
+                { "net/minecraft/world/entity/player/Player", cPl },
+                { "net/minecraft/client/gui/screens/Screen", cScr },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "options", "options", "L" + cOpt + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "keyboardHandler", "keyboardHandler", "L" + cKb + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "player", "player", "L" + cPl + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "screen", "screen", "L" + cScr + ";" },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "getWindow", "()Lcom/mojang/blaze3d/platform/Window;", "getWindow", "()L" + cWin + ";" },
+                { Mc26PatchPlan.CLS_WINDOW, "handle", "()J", "handle", "()J" },
+                { Mc26PatchPlan.CLS_KEYBOARD_HANDLER, "keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V", "keyPress", "(JIL" + cEv + ";)V" },
+                { "net/minecraft/client/input/KeyEvent", "<init>", "(III)V", "<init>", "(III)V" },
+                { "net/minecraft/client/gui/screens/Screen", "isPauseScreen", "()Z", "isPauseScreen", "()Z" },
+            }
+        );
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_FRAME_BEGIN;
+        final boolean[] closeOnTick = new boolean[1];
+        final boolean[] closeOnFrame = new boolean[1];
+        final int[] tickOut = new int[1];
+        final int[] frameOut = new int[1];
+        final HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("guard26-scr"), HostAbi.MC_26_1_2, true, false, false);
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_CLIENT_TICK) {
+                    if (closeOnTick[0]) {
+                        closeOnTick[0] = false;
+                        pushCloseScreenCmd26(rt);
+                    }
+                    return tickOut[0];
+                }
+                if (hookBit == HostAbi.HOOK_FRAME_BEGIN) {
+                    if (closeOnFrame[0]) {
+                        closeOnFrame[0] = false;
+                        pushCloseScreenCmd26(rt);
+                    }
+                    return frameOut[0];
+                }
+                return 0;
+            }
+        };
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        try {
+            rt.loadMappings(mvScr);
+            rt.init(0L);
+            ad.install();
+            GuardMc26 mc = new GuardMc26();
+            ad.onInit(mc, HostAbi.MC_26_1_2);
+
+            int escWord = InputDpiNormalizer.KEY_ESCAPE >>> 6;
+            long escBit = 1L << (InputDpiNormalizer.KEY_ESCAPE & 63);
+            ad.onOpenScreen(0, 4, 0, 0L, true);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            closeOnTick[0] = true;
+            tickOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check(!ad.isMarrowScreenOpen(), "26 tick CMD_OPEN_SCREEN(0) closed Marrow screen");
+            checkEq(0L, mc.keyboardHandler.events.size(), "26 closing tick suppresses synthetic Escape tap");
+
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            checkEq(2L, mc.keyboardHandler.events.size(), "26 subsequent Escape tap dispatches PRESS + RELEASE");
+
+            ad.onOpenScreen(0, 5, 0, 0L, true);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            tickOut[0] = 0;
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            closeOnFrame[0] = true;
+            frameOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            ad.onFrameBegin(mc);
+            check(!ad.isMarrowScreenOpen(), "26 frame CMD_OPEN_SCREEN(0) closed Marrow screen");
+            checkEq(2L, mc.keyboardHandler.events.size(), "26 closing frame suppresses synthetic Escape tap");
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            frameOut[0] = 0;
+
+            mc.screen = new PauseScreen26(true);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("1".equals(b.configs.get("ui.mc_pause_screen")), "26 pause screen publishes ui.mc_pause_screen=1");
+            int calls = b.setConfigCalls.get();
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            checkEq(calls, b.setConfigCalls.get(), "26 steady pause screen emits 0 extra setConfig calls");
+            mc.screen = new PauseScreen26(false);
+            ad.onTick(mc, HostAbi.MC_26_1_2);
+            check("0".equals(b.configs.get("ui.mc_pause_screen")), "26 non-pause screen publishes ui.mc_pause_screen=0");
+
+            // 2. Patch cache: duplicate reverse-map removal + recycled ID + same-epoch stale eviction.
+            ComponentInternBridge cb = rt.componentBridge();
+            Field fHost = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
+            Field fMeta = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
+            fHost.setAccessible(true);
+            fMeta.setAccessible(true);
+            Map<Integer, Object> hostMap = (Map<Integer, Object>) fHost.get(ad);
+            Map<Object, Integer> metaMap = (Map<Object, Integer>) fMeta.get(ad);
+            Method mCache = MinecraftAdapter26.class.getDeclaredMethod("cacheHostPatch", int.class, Object.class, long.class);
+            Method mEnc = MinecraftAdapter26.class.getDeclaredMethod("encodeComponentPatchReadOnly", Object.class);
+            Method mInt = MinecraftAdapter26.class.getDeclaredMethod("internComponentPatch", Object.class);
+            mCache.setAccessible(true);
+            mEnc.setAccessible(true);
+            mInt.setAccessible(true);
+
+            Object patchA = new Object() { @Override public String toString() { return "patch-alpha-26"; } };
+            Object patchB = new Object() { @Override public String toString() { return "patch-beta-26"; } };
+            int idA = ((Integer) mInt.invoke(ad, patchA)).intValue();
+            long ep0 = cb.clearEpoch();
+            mCache.invoke(ad, Integer.valueOf(idA), patchB, Long.valueOf(ep0));
+            check(hostMap.get(Integer.valueOf(idA)) == patchB, "26 cacheHostPatch replaces host entry with patchB");
+            check(Integer.valueOf(idA).equals(metaMap.get(patchB)), "26 cacheHostPatch inserts patchB reverse entry");
+            check(!metaMap.containsKey(patchA), "26 cacheHostPatch evicts stale reverse entry for prev patchA");
+
+            cb.clear();
+            byte[] otherBytes = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present(
+                    ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(88))));
+            int recycled = cb.internCanonical(otherBytes);
+            checkEq(idA, recycled, "26 bridge recycles metaId after clear");
+            byte[] encB = (byte[]) mEnc.invoke(ad, patchB);
+            check(encB != null && !Arrays.equals(otherBytes, encB),
+                "26 encodeComponentPatchReadOnly rejects recycled ID bytes after clear");
+            int idB = ((Integer) mInt.invoke(ad, patchB)).intValue();
+            check(idB != recycled, "26 internComponentPatch allocates distinct ID after clear instead of recycled ID");
+            cb.clear();
+            int recycled2 = cb.internCanonical(otherBytes);
+            mCache.invoke(ad, Integer.valueOf(recycled2), patchA, Long.valueOf(ep0));
+            check(!metaMap.containsKey(patchA), "26 cacheHostPatch ignores stale epoch insert");
+            int reInternB = ((Integer) mInt.invoke(ad, patchB)).intValue();
+            check(reInternB != recycled2, "26 internComponentPatch after second clear does not return recycled ID");
+
+            long curEp = cb.clearEpoch();
+            Object patchGhost = new Object() { @Override public String toString() { return "patch-ghost-26"; } };
+            mCache.invoke(ad, Integer.valueOf(9999), patchGhost, Long.valueOf(curEp));
+            check(mEnc.invoke(ad, patchGhost) != null, "26 encodeComponentPatchReadOnly encodes ghost patch");
+            check(!metaMap.containsKey(patchGhost) && !hostMap.containsKey(Integer.valueOf(9999)),
+                "26 same-epoch missing entry evicted on read-only miss");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+
+        // 3. BlockColors on 26.1.2 (unmapped no-op, BlockTintSources.constant, and Proxy fallback).
+        String cTmc = TintMc26.class.getName().replace('.', '/');
+        String cReg = W8Reg26.class.getName().replace('.', '/');
+        String cRegs = W8Regs26.class.getName().replace('.', '/');
+        String cId = W8Id26.class.getName().replace('.', '/');
+        String cRk = W8Rk26.class.getName().replace('.', '/');
+        String cBlk = TintBlock26.class.getName().replace('.', '/');
+        String cBp = TintBp26.class.getName().replace('.', '/');
+        String cIp = W8Ip26.class.getName().replace('.', '/');
+        String cBc = TintBlockColors26.class.getName().replace('.', '/');
+        String cBts = TintSource26.class.getName().replace('.', '/');
+        String cBtss = TintSources26.class.getName().replace('.', '/');
+
+        byte[] mcnt = buildMcnt26(
+            new String[] { "tint:purple_a", "tint:purple_b", "tint:plain" }, new String[0]);
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        Xxh64.putLe32(mcnt, blkOff + 0 * 48 + 44, 0x7F3FB2FF);
+        Xxh64.putLe32(mcnt, blkOff + 1 * 48 + 44, 0x7F3FB2FF);
+        Xxh64.putLe32(mcnt, blkOff + 2 * 48 + 44, 0);
+        Path clot = writeClot26(tmp.resolve("tint26.clot"), mcnt);
+
+        String[][] baseCls = {
+            { Mc26PatchPlan.CLS_MINECRAFT, cTmc },
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
+            { "net/minecraft/core/registries/Registries", cRegs },
+            { "net/minecraft/core/Registry", cReg },
+            { "net/minecraft/resources/Identifier", cId },
+            { "net/minecraft/resources/ResourceKey", cRk },
+            { Mc26PatchPlan.CLS_BLOCK, cBlk },
+            { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", cBp },
+            { "net/minecraft/world/item/Item$Properties", cIp },
+        };
+        String[][] baseFld = {
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", "L" + cReg + ";" },
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "ITEM", "ITEM", "L" + cReg + ";" },
+            { "net/minecraft/core/registries/Registries", "BLOCK", "BLOCK", "L" + cRk + ";" },
+            { "net/minecraft/core/registries/Registries", "ITEM", "ITEM", "L" + cRk + ";" },
+        };
+        String[][] baseMtd = {
+            { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)L" + cId + ";" },
+            { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(L" + cId + ";)Z" },
+            { "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;", "create", "(L" + cRk + ";L" + cId + ";)L" + cRk + ";" },
+            { "net/minecraft/core/Registry", "register", "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;", "register", "(L" + cReg + ";L" + cRk + ";Ljava/lang/Object;)Ljava/lang/Object;" },
+            { "net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;", "getKey", "(Ljava/lang/Object;)L" + cId + ";" },
+            { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()L" + cBp + ";" },
+            { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "setId", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "setId", "(Ljava/lang/Object;)L" + cBp + ";" },
+        };
+        byte[] mvUnmapped = buildV13Mvmap26(baseCls, baseFld, baseMtd);
+
+        List<String[]> cList = new ArrayList<String[]>(Arrays.asList(baseCls));
+        cList.add(new String[] { "net/minecraft/client/color/block/BlockColors", cBc });
+        cList.add(new String[] { "net/minecraft/client/color/block/BlockTintSource", cBts });
+        List<String[]> mProxyList = new ArrayList<String[]>(Arrays.asList(baseMtd));
+        mProxyList.add(new String[] { Mc26PatchPlan.CLS_MINECRAFT, "getBlockColors",
+            "()Lnet/minecraft/client/color/block/BlockColors;", "getBlockColors", "()L" + cBc + ";" });
+        mProxyList.add(new String[] { "net/minecraft/client/color/block/BlockColors", "register",
+            "(Ljava/util/List;[Lnet/minecraft/world/level/block/Block;)V", "register", "(Ljava/util/List;[L" + cBlk + ";)V" });
+        byte[] mvProxy = buildV13Mvmap26(cList.toArray(new String[0][]), baseFld, mProxyList.toArray(new String[0][]));
+
+        cList.add(new String[] { "net/minecraft/client/color/block/BlockTintSources", cBtss });
+        List<String[]> mConstList = new ArrayList<String[]>(mProxyList);
+        mConstList.add(new String[] { "net/minecraft/client/color/block/BlockTintSources", "constant",
+            "(I)Lnet/minecraft/client/color/block/BlockTintSource;", "constant", "(I)L" + cBts + ";" });
+        byte[] mvConst = buildV13Mvmap26(cList.toArray(new String[0][]), baseFld, mConstList.toArray(new String[0][]));
+
+        ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
+        Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
+        Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
+        fPcl.setAccessible(true);
+        fPbc.setAccessible(true);
+
+        ProxyBlockFactory.resetRuntimeStateForTest();
+        W8Reg26.reset();
+        W8Id26.failFlaky = false;
+        TintSources26.constantCalls = 0;
+        MockBackend bC = new MockBackend();
+        HostCoreRuntime rtC = new HostCoreRuntime(bC, tmp.resolve("tint26-cli"), HostAbi.MC_26_1_2, true, false, false);
+        MinecraftAdapter26 adC = new MinecraftAdapter26(rtC);
+        adC.install();
+        try {
+            rtC.loadMappings(mvUnmapped);
+            rtC.mountClots(Collections.singletonList(clot));
+            fPcl.set(adC, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+            fPbc.set(adC, TintProxyBlock26.class);
+            adC.onRegisterContent(HostAbi.MC_26_1_2);
+            TintMc26 tmc = new TintMc26();
+            adC.onInit(tmc, HostAbi.MC_26_1_2);
+            check(!bC.configs.containsKey("ui.mc_pause_screen"), "26 unmapped isPauseScreen is no-op");
+            checkEq(0L, TintSources26.constantCalls, "26 unmapped BlockColors is no-op");
+
+            rtC.loadMappings(mvConst);
+            adC.onTick(tmc, HostAbi.MC_26_1_2);
+            checkEq(0L, TintSources26.constantCalls, "26 null blockColors defers registration");
+
+            tmc.blockColors = new TintBlockColors26();
+            adC.onTick(tmc, HostAbi.MC_26_1_2);
+            TintBlock26 bPa = (TintBlock26) W8Reg26.BLOCK.byId.get("tint:purple_a");
+            TintBlock26 bPb = (TintBlock26) W8Reg26.BLOCK.byId.get("tint:purple_b");
+            TintBlock26 bPl = (TintBlock26) W8Reg26.BLOCK.byId.get("tint:plain");
+            check(bPa != null && bPb != null && bPl != null, "26 test blocks registered in W8Reg26");
+            checkEq(1L, tmc.blockColors.registerCalls, "26 same-color blocks grouped into 1 register call");
+            checkEq(1L, TintSources26.constantCalls, "26 uses BlockTintSources.constant when mapped");
+            check(tmc.blockColors.map.containsKey(bPa) && tmc.blockColors.map.containsKey(bPb), "26 dyed blocks registered");
+            check(!tmc.blockColors.map.containsKey(bPl), "26 map_color==0 block skipped");
+            checkEq(1L, tmc.blockColors.map.get(bPa).size(), "26 single tint layer registered");
+            checkEq(0xFF7F3FB2, tmc.blockColors.map.get(bPa).get(0).color(null), "26 BlockTintSource color ARGB");
+            adC.onTick(tmc, HostAbi.MC_26_1_2);
+            checkEq(1L, tmc.blockColors.registerCalls, "26 BlockColors registration is idempotent");
+
+            // Proxy fallback when BlockTintSources.constant is absent (only BlockTintSource interface mapped).
+            tmc.blockColors = new TintBlockColors26();
+            rtC.loadMappings(mvProxy);
+            adC.onTick(tmc, HostAbi.MC_26_1_2);
+            checkEq(1L, tmc.blockColors.registerCalls, "26 Proxy fallback registers BlockTintSource");
+            TintSource26 proxySrc = tmc.blockColors.map.get(bPa).get(0);
+            check(Proxy.isProxyClass(proxySrc.getClass()), "26 fallback creates dynamic Proxy");
+            checkEq(0xFF7F3FB2, proxySrc.color(null), "26 Proxy color ARGB");
+            checkEq(0xFF7F3FB2, proxySrc.colorInWorld(null, null, null), "26 Proxy colorInWorld ARGB");
+            check(proxySrc.relevantProperties() != null && proxySrc.relevantProperties().isEmpty(),
+                "26 Proxy relevantProperties returns empty set");
+        } finally {
+            adC.uninstall();
+            rtC.shutdown();
+            ProxyBlockFactory.resetRuntimeStateForTest();
+        }
+
+        // Dedicated server skips BlockColors.
+        W8Reg26.reset();
+        HostCoreRuntime rtS = new HostCoreRuntime(new MockBackend(), tmp.resolve("tint26-srv"), HostAbi.MC_26_1_2, true, false, true);
+        MinecraftAdapter26 adS = new MinecraftAdapter26(rtS);
+        adS.install();
+        try {
+            rtS.loadMappings(mvConst);
+            rtS.mountClots(Collections.singletonList(clot));
+            fPcl.set(adS, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+            fPbc.set(adS, TintProxyBlock26.class);
+            TintMc26 tmc = new TintMc26();
+            tmc.blockColors = new TintBlockColors26();
+            adS.onRegisterContent(HostAbi.MC_26_1_2);
+            adS.onInit(tmc, HostAbi.MC_26_1_2);
+            checkEq(0L, tmc.blockColors.registerCalls, "26 dedicated server skips BlockColors");
+        } finally {
+            adS.uninstall();
+            rtS.shutdown();
+            ProxyBlockFactory.resetRuntimeStateForTest();
         }
     }
 

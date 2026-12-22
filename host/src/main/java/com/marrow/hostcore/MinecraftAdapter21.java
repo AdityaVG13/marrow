@@ -107,6 +107,7 @@ public final class MinecraftAdapter21
     private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
     private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
     private static final MethodType MT_Z_OO = MethodType.methodType(boolean.class, Object.class, Object.class);
+    private static final MethodType MT_V_OOO = MethodType.methodType(void.class, Object.class, Object.class, Object.class);
 
     /** Default Minecraft near clip plane in blocks. */
     public static final float DEFAULT_NEAR_PLANE = 0.05f;
@@ -190,6 +191,15 @@ public final class MinecraftAdapter21
     private static final String MOJANG_LEVEL_DIRECTORY =
         "net/minecraft/world/level/storage/LevelStorageSource$LevelDirectory";
     private static final String GAME_PROFILE_INTERNAL = "com/mojang/authlib/GameProfile";
+    private static final String MOJANG_SCREEN = "net/minecraft/client/gui/screens/Screen";
+    private static final String MOJANG_BLOCK_COLOR = "net/minecraft/client/color/block/BlockColor";
+    private static final String MOJANG_BLOCK_COLORS = "net/minecraft/client/color/block/BlockColors";
+    private static final String MOJANG_ITEM_COLOR = "net/minecraft/client/color/item/ItemColor";
+    private static final String MOJANG_ITEM_COLORS = "net/minecraft/client/color/item/ItemColors";
+    private static final String DESC_BLOCK_COLOR_GET =
+        "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;I)I";
+    private static final String DESC_ITEM_COLOR_GET = "(Lnet/minecraft/world/item/ItemStack;I)I";
+    private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
     private static final String[] MOVEMENT_KEY_FIELDS = {
         "keyUp", "keyDown", "keyLeft", "keyRight",
         "keyJump", "keyShift", "keySprint", "keyAttack", "keyUse"
@@ -336,6 +346,20 @@ public final class MinecraftAdapter21
     private volatile boolean reloadOverlayActive;
 
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
+    private final ConcurrentHashMap<Integer, Integer> blockMapColorsByDef = new ConcurrentHashMap<Integer, Integer>();
+    private final ConcurrentHashMap<Integer, Object> blockItemByBlockDef = new ConcurrentHashMap<Integer, Object>();
+    private final Object blockColorsLock = new Object();
+    private volatile boolean blockColorsDirty;
+    private volatile SymbolTable blockColorsLastSymbols;
+    private int blockColorsGeneration;
+    private WeakReference<Object> blockColorsAppliedTarget;
+    private WeakReference<SymbolTable> blockColorsUnmappedSymbols;
+    private final Set<Object> appliedBlockColorBlocks =
+        Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+    private WeakReference<Object> itemColorsAppliedTarget;
+    private WeakReference<SymbolTable> itemColorsUnmappedSymbols;
+    private final Set<Object> appliedItemColorItems =
+        Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
     private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<Integer, Object> registeredEntityTypesByDefId = new ConcurrentHashMap<Integer, Object>();
     private volatile boolean customEffectsFromMcnt;
@@ -621,6 +645,7 @@ public final class MinecraftAdapter21
     private volatile HostWorldActions.ReflectiveItemStackResolver worldActionsResolver;
     private volatile boolean hasPendingDrops;
     private int lastHideGui = -1;
+    private int lastMcPauseScreen = -1;
 
     private volatile ClassLoader boundPatchBridgeLoader;
     private final Object patchCacheEpochLock = new Object();
@@ -716,9 +741,11 @@ public final class MinecraftAdapter21
         }
         this.jeiMenuRevisions.clear();
         resetKeybindRegistrationState();
+        resetBlockColorRegistrationState();
         resetNetPayloadBridge();
         this.shaderEnvSyncedThisFrame = false;
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
     }
 
     /** Returns the lazily created {@link HostWorldActions} instance, or {@code null} without mappings. */
@@ -851,6 +878,8 @@ public final class MinecraftAdapter21
         jeiDefaultHandles = null;
         resetNetPayloadBridge();
         resetKeybindRegistrationState();
+        resetBlockColorRegistrationState();
+        this.lastMcPauseScreen = -1;
         this.mcntKeybindsFromClot = false;
         runtime.setShaderDisableListener(null);
         runtime.setShadowPass121Hook(null);
@@ -957,6 +986,7 @@ public final class MinecraftAdapter21
     @Override
     public void onInit(Object mc, int versionTag) {
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
         if (mc != null) {
             this.minecraftInstance = mc;
             runtime.setClientInstance(mc);
@@ -987,6 +1017,7 @@ public final class MinecraftAdapter21
             registerEntityClientRenderersIfNeeded(initCl);
             refreshKeybindsFromMcntIfNeeded();
             maybeRegisterKeybinds(handles != null ? handles : ensureHandlesForLoader(initCl), mc, initCl);
+            maybeRegisterBlockColors(mc, initCl);
         }
         publishVanillaRegistryCatalogIfNeeded(initCl);
     }
@@ -1046,14 +1077,18 @@ public final class MinecraftAdapter21
         if (mc != null) {
             Handles hnd = ensureHandles(mc);
             if (hnd != null) {
-                pollResourceReloadAndSplash(hnd, mc, !splashDone ? readScreen(hnd, mc) : null);
+                Object tickScreen = (!splashDone || hnd.mScreenIsPause != null) ? readScreen(hnd, mc) : null;
+                pollResourceReloadAndSplash(hnd, mc, tickScreen);
+                syncMcPauseScreen(hnd, tickScreen);
                 maybeRegisterKeybinds(hnd, mc, mc.getClass().getClassLoader());
+                maybeRegisterBlockColors(mc, mc.getClass().getClassLoader());
                 maybePopulateCreativeTabsOnTick(hnd, mc);
             }
         }
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int pending = consumeFrameOut();
         int out = pending | runtime.onClientTick(mc, versionTag) | consumeFrameOut();
-        applyClientControlOutputs(mc, out);
+        applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
             if (virtualInputActive) {
                 releaseVirtualInput();
@@ -1084,6 +1119,7 @@ public final class MinecraftAdapter21
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
         resetKeybindRegistrationState();
+        resetBlockColorRegistrationState();
         cachedEyeBlockPosLoader = null;
         resetDirtySectionDedup();
         activeSoundVoices.clear();
@@ -1095,6 +1131,7 @@ public final class MinecraftAdapter21
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
         renderThread = null;
         clearUseOnTargetListener21();
         detachVesselSuiteReaders();
@@ -1148,12 +1185,14 @@ public final class MinecraftAdapter21
         runtime.hostFrame().putInt(
             HostAbi.HF_MC_SCREEN_OPEN,
             (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
+        syncMcPauseScreen(hnd, vanillaScreen);
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out = runtime.onFrameBegin(mc);
         OffHeapRegion frame = runtime.hostFrame();
         forwardVesselBeginFrame(frame);
         runtime.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
-            applyClientControlOutputs(mc, out);
+            applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         } catch (Throwable t) {
             runtime.onShaderFrameEnd();
             throw t;
@@ -1223,6 +1262,7 @@ public final class MinecraftAdapter21
     public void onScreenOverlay(Object screen, Object gfx, int mx, int my, float pt, int tag) {
         runtime.renderFrameSync().setPartialTick(pt);
         runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
+        syncMcPauseScreen(handles, screen);
     }
 
     /**
@@ -2216,6 +2256,7 @@ public final class MinecraftAdapter21
         if (activeMc != null && !runtime.isDedicatedServer()) {
             ClassLoader useCl = regCl != null ? regCl : resolveGameClassLoader();
             maybeRegisterKeybinds(handles != null ? handles : ensureHandles(activeMc), activeMc, useCl);
+            maybeRegisterBlockColors(activeMc, useCl);
         }
     }
 
@@ -4869,6 +4910,7 @@ public final class MinecraftAdapter21
             }
             Object screen = hnd.gMcScreen != null ? hnd.gMcScreen.invokeExact(mc) : null;
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
+            syncMcPauseScreen(hnd, screen);
             pollResourceReloadAndSplash(hnd, mc, screen);
             if (hnd.gMcMouse != null && hnd.mMouseGrabbed != null) {
                 Object mouse = hnd.gMcMouse.invokeExact(mc);
@@ -4894,6 +4936,35 @@ public final class MinecraftAdapter21
             syncTextures(hnd, mc, rfs);
         } catch (Throwable t) {
             handleInvokeError("syncFrameTargetsAndInput", t);
+        }
+    }
+
+    private void syncMcPauseScreen(Handles hnd, Object screen) {
+        if (hnd == null || hnd.mScreenIsPause == null) {
+            return;
+        }
+        boolean paused = false;
+        if (screen != null) {
+            try {
+                paused = (boolean) hnd.mScreenIsPause.invokeExact(screen);
+            } catch (ClassCastException e) {
+                return;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                handleInvokeError("Screen.isPauseScreen", t);
+                return;
+            }
+        }
+        int state = paused ? 1 : 0;
+        if (state != this.lastMcPauseScreen) {
+            NativeBackend backend = runtime.backend();
+            if (backend.isBound() && !runtime.isShutdown()) {
+                if (backend.setConfig(0L, CFG_UI_MC_PAUSE_SCREEN, paused ? "1" : "0") == 0) {
+                    this.lastMcPauseScreen = state;
+                }
+            }
         }
     }
 
@@ -5447,8 +5518,8 @@ public final class MinecraftAdapter21
             & (1L << (code & 63))) != 0L;
     }
 
-    private void applyVirtualMovement(Handles hnd, Object mc, int mf) {
-        if (marrowScreenOpen) {
+    private void applyVirtualMovement(Handles hnd, Object mc, int mf, boolean suppressSyntheticInput) {
+        if (suppressSyntheticInput || marrowScreenOpen) {
             if (virtualInputActive) {
                 releaseVirtualInput();
             }
@@ -5627,6 +5698,10 @@ public final class MinecraftAdapter21
     }
 
     private void applyClientControlOutputs(Object mc, int outFlags) {
+        applyClientControlOutputs(mc, outFlags, false);
+    }
+
+    private void applyClientControlOutputs(Object mc, int outFlags, boolean suppressSyntheticInput) {
         Object inst = mc != null ? mc : minecraftInstance;
         Handles hnd = handles != null ? handles : ensureHandles(inst);
         if (inst == null || hnd == null) {
@@ -5642,7 +5717,7 @@ public final class MinecraftAdapter21
         boolean moveOvr = (outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
         int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
         if (moveOvr) {
-            applyVirtualMovement(hnd, mc, mf);
+            applyVirtualMovement(hnd, mc, mf, suppressSyntheticInput);
         }
         if (!runtime.renderFrameSync().isCameraOverrideActive()
             && ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0)) {
@@ -7103,6 +7178,7 @@ public final class MinecraftAdapter21
                     registeredBlocksByDef.put(Integer.valueOf(b.defId), blk);
                     registeredBlocksById.put(b.id, blk);
                     defIdByBlock.put(blk, Integer.valueOf(b.defId));
+                    recordBlockTint(b.defId, b.mapColor);
                     nBlk++;
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError) {
@@ -7259,6 +7335,7 @@ public final class MinecraftAdapter21
                     }
                     if (isBlockItem) {
                         registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
+                        recordBlockItemTint(blk, it.blockId, item);
                     }
                     registeredItemsById.put(it.id, item);
                     HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
@@ -7419,6 +7496,309 @@ public final class MinecraftAdapter21
             keybindsRegisteredSymbols = null;
             keybindsRegisteredSpecs = null;
         }
+    }
+
+    private static int rgbaToOpaqueArgb(int rgba) {
+        return 0xFF000000 | ((rgba >>> 8) & 0x00FFFFFF);
+    }
+
+    private void recordBlockTint(int defId, int mapColor) {
+        if (mapColor == 0) {
+            return;
+        }
+        blockMapColorsByDef.put(Integer.valueOf(defId), Integer.valueOf(mapColor));
+        markBlockColorsDirty();
+    }
+
+    private void recordBlockItemTint(Object blk, int fallbackBlockId, Object item) {
+        if (item == null) {
+            return;
+        }
+        Integer blkDef = blk != null ? defIdByBlock.get(blk) : null;
+        if (blkDef == null) {
+            blkDef = Integer.valueOf(fallbackBlockId);
+        }
+        if (blockMapColorsByDef.containsKey(blkDef)) {
+            blockItemByBlockDef.put(blkDef, item);
+            markBlockColorsDirty();
+        }
+    }
+
+    private void markBlockColorsDirty() {
+        synchronized (blockColorsLock) {
+            blockColorsGeneration++;
+            blockColorsDirty = true;
+        }
+    }
+
+    private void resetBlockColorRegistrationState() {
+        synchronized (blockColorsLock) {
+            blockColorsAppliedTarget = null;
+            blockColorsUnmappedSymbols = null;
+            appliedBlockColorBlocks.clear();
+            itemColorsAppliedTarget = null;
+            itemColorsUnmappedSymbols = null;
+            appliedItemColorItems.clear();
+            blockColorsLastSymbols = null;
+            blockColorsGeneration++;
+            blockColorsDirty = !blockMapColorsByDef.isEmpty();
+        }
+    }
+
+    private void maybeRegisterBlockColors(Object mc, ClassLoader cl) {
+        if (mc == null || blockMapColorsByDef.isEmpty() || runtime.isDedicatedServer()) {
+            return;
+        }
+        SymbolTable sym = runtime.symbolTable();
+        if (sym == null || (!blockColorsDirty && blockColorsLastSymbols == sym)) {
+            return;
+        }
+        ClassLoader useCl = cl != null ? cl : mc.getClass().getClassLoader();
+        if (useCl == null) {
+            useCl = resolveGameClassLoader();
+        }
+        if (useCl == null) {
+            return;
+        }
+        synchronized (blockColorsLock) {
+            if (blockMapColorsByDef.isEmpty() || (!blockColorsDirty && blockColorsLastSymbols == sym)) {
+                return;
+            }
+            int gen = blockColorsGeneration;
+            boolean blocksDone = registerPendingBlockColors21Locked(mc, sym, useCl);
+            boolean itemsDone = registerPendingItemColors21Locked(mc, sym, useCl);
+            if (blocksDone && itemsDone && blockColorsGeneration == gen && runtime.symbolTable() == sym) {
+                blockColorsDirty = false;
+                blockColorsLastSymbols = sym;
+            }
+        }
+    }
+
+    private boolean registerPendingBlockColors21Locked(Object mc, SymbolTable sym, ClassLoader cl) {
+        if (blockColorsUnmappedSymbols != null && blockColorsUnmappedSymbols.get() == sym) {
+            return true;
+        }
+        if (sym.findClass(MOJANG_BLOCK_COLORS) == null
+            || sym.findClass(MOJANG_BLOCK_COLOR) == null
+            || sym.findClass(MOJANG_BLOCK) == null) {
+            blockColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        String getBcDesc = "()L" + MOJANG_BLOCK_COLORS + ";";
+        MethodHandle mGetBc = sym.findMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getBlockColors", getBcDesc) != null
+            ? bindMethod(cl, sym, Mc21PatchPlan.MOJANG_MINECRAFT, "getBlockColors", getBcDesc, false)
+            : null;
+        if (mGetBc == null && sym.findField(Mc21PatchPlan.MOJANG_MINECRAFT, "blockColors") != null) {
+            mGetBc = bindFieldGetter(cl, sym, Mc21PatchPlan.MOJANG_MINECRAFT, "blockColors", false);
+        }
+        String regDesc = "(L" + MOJANG_BLOCK_COLOR + ";[L" + MOJANG_BLOCK + ";)V";
+        MethodHandle mReg = sym.findMethod(MOJANG_BLOCK_COLORS, "register", regDesc) != null
+            ? bindMethod(cl, sym, MOJANG_BLOCK_COLORS, "register", regDesc, false)
+            : null;
+        Class<?> blkCls = resolveClass(cl, sym, MOJANG_BLOCK);
+        Class<?> bcIf = resolveClass(cl, sym, MOJANG_BLOCK_COLOR);
+        if (mGetBc == null || mReg == null || blkCls == null || bcIf == null || !bcIf.isInterface()) {
+            blockColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        Object bc;
+        try {
+            bc = mGetBc.asType(MT_O_O).invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_BLOCK_COLORS_GET_ERR", "Failed reading Minecraft.blockColors: " + t.getMessage());
+            return true;
+        }
+        if (bc == null) {
+            return false;
+        }
+        if (blockColorsAppliedTarget == null || blockColorsAppliedTarget.get() != bc) {
+            appliedBlockColorBlocks.clear();
+            blockColorsAppliedTarget = new WeakReference<Object>(bc);
+        }
+        Map<Integer, List<Object>> byColor = new LinkedHashMap<Integer, List<Object>>();
+        for (Map.Entry<Integer, Object> e : registeredBlocksByDef.entrySet()) {
+            Integer defId = e.getKey();
+            Object blk = e.getValue();
+            if (defId == null || blk == null || !blkCls.isInstance(blk) || appliedBlockColorBlocks.contains(blk)) {
+                continue;
+            }
+            Integer rgba = blockMapColorsByDef.get(defId);
+            if (rgba == null || rgba.intValue() == 0) {
+                continue;
+            }
+            Integer argb = Integer.valueOf(rgbaToOpaqueArgb(rgba.intValue()));
+            List<Object> bucket = byColor.get(argb);
+            if (bucket == null) {
+                bucket = new ArrayList<Object>();
+                byColor.put(argb, bucket);
+            }
+            bucket.add(blk);
+        }
+        if (byColor.isEmpty()) {
+            return true;
+        }
+        SymbolTable.Entry eGetColor = sym.findMethod(MOJANG_BLOCK_COLOR, "getColor", DESC_BLOCK_COLOR_GET);
+        final String getColorName = eGetColor != null ? eGetColor.name() : null;
+        ClassLoader proxyCl = bcIf.getClassLoader() != null ? bcIf.getClassLoader() : cl;
+        MethodHandle mRegFixed = mReg.asFixedArity().asType(MT_V_OOO);
+        int registered = 0;
+        try {
+            for (Map.Entry<Integer, List<Object>> entry : byColor.entrySet()) {
+                final int colorArgb = entry.getKey().intValue();
+                List<Object> bucket = entry.getValue();
+                Object proxy = Proxy.newProxyInstance(proxyCl, new Class<?>[] { bcIf }, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object p, Method method, Object[] args) {
+                        if (method.getDeclaringClass() == Object.class) {
+                            return invokeObjectMethod(p, method, args, "MarrowBlockColor");
+                        }
+                        if (getColorName != null && !getColorName.equals(method.getName())) {
+                            return Integer.valueOf(-1);
+                        }
+                        int tint = (args != null && args.length >= 4 && args[3] instanceof Integer)
+                            ? ((Integer) args[3]).intValue()
+                            : 0;
+                        return Integer.valueOf(tint == 0 ? colorArgb : -1);
+                    }
+                });
+                Object arr = Array.newInstance(blkCls, bucket.size());
+                for (int i = 0; i < bucket.size(); i++) {
+                    Array.set(arr, i, bucket.get(i));
+                }
+                mRegFixed.invokeExact(bc, proxy, arr);
+                appliedBlockColorBlocks.addAll(bucket);
+                registered += bucket.size();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_BLOCK_COLORS_REG_ERR", "BlockColors.register failed: " + t.getMessage());
+            return true;
+        }
+        if (registered > 0) {
+            diag.info("MC21_BLOCK_COLORS_REGISTERED",
+                "Registered block tint callbacks: blocks=" + registered + " colors=" + byColor.size());
+        }
+        return true;
+    }
+
+    private boolean registerPendingItemColors21Locked(Object mc, SymbolTable sym, ClassLoader cl) {
+        if (itemColorsUnmappedSymbols != null && itemColorsUnmappedSymbols.get() == sym) {
+            return true;
+        }
+        if (sym.findClass(MOJANG_ITEM_COLORS) == null
+            || sym.findClass(MOJANG_ITEM_COLOR) == null
+            || sym.findClass(MOJANG_ITEM_LIKE) == null) {
+            itemColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        MethodHandle mGetIc = sym.findField(Mc21PatchPlan.MOJANG_MINECRAFT, "itemColors") != null
+            ? bindFieldGetter(cl, sym, Mc21PatchPlan.MOJANG_MINECRAFT, "itemColors", false)
+            : null;
+        String getIcDesc = "()L" + MOJANG_ITEM_COLORS + ";";
+        if (mGetIc == null && sym.findMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getItemColors", getIcDesc) != null) {
+            mGetIc = bindMethod(cl, sym, Mc21PatchPlan.MOJANG_MINECRAFT, "getItemColors", getIcDesc, false);
+        }
+        String regDesc = "(L" + MOJANG_ITEM_COLOR + ";[L" + MOJANG_ITEM_LIKE + ";)V";
+        MethodHandle mReg = sym.findMethod(MOJANG_ITEM_COLORS, "register", regDesc) != null
+            ? bindMethod(cl, sym, MOJANG_ITEM_COLORS, "register", regDesc, false)
+            : null;
+        Class<?> itemLikeCls = resolveClass(cl, sym, MOJANG_ITEM_LIKE);
+        Class<?> icIf = resolveClass(cl, sym, MOJANG_ITEM_COLOR);
+        if (mGetIc == null || mReg == null || itemLikeCls == null || icIf == null || !icIf.isInterface()) {
+            itemColorsUnmappedSymbols = new WeakReference<SymbolTable>(sym);
+            return true;
+        }
+        Object ic;
+        try {
+            ic = mGetIc.asType(MT_O_O).invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_ITEM_COLORS_GET_ERR", "Failed reading Minecraft.itemColors: " + t.getMessage());
+            return true;
+        }
+        if (ic == null) {
+            return false;
+        }
+        if (itemColorsAppliedTarget == null || itemColorsAppliedTarget.get() != ic) {
+            appliedItemColorItems.clear();
+            itemColorsAppliedTarget = new WeakReference<Object>(ic);
+        }
+        Map<Integer, List<Object>> byColor = new LinkedHashMap<Integer, List<Object>>();
+        for (Map.Entry<Integer, Integer> e : blockMapColorsByDef.entrySet()) {
+            Integer defId = e.getKey();
+            Integer rgba = e.getValue();
+            if (defId == null || rgba == null || rgba.intValue() == 0) {
+                continue;
+            }
+            Object candidate = blockItemByBlockDef.get(defId);
+            if (candidate == null) {
+                candidate = registeredBlocksByDef.get(defId);
+            }
+            if (candidate == null || !itemLikeCls.isInstance(candidate) || appliedItemColorItems.contains(candidate)) {
+                continue;
+            }
+            Integer argb = Integer.valueOf(rgbaToOpaqueArgb(rgba.intValue()));
+            List<Object> bucket = byColor.get(argb);
+            if (bucket == null) {
+                bucket = new ArrayList<Object>();
+                byColor.put(argb, bucket);
+            }
+            bucket.add(candidate);
+        }
+        if (byColor.isEmpty()) {
+            return true;
+        }
+        SymbolTable.Entry eGetColor = sym.findMethod(MOJANG_ITEM_COLOR, "getColor", DESC_ITEM_COLOR_GET);
+        final String getColorName = eGetColor != null ? eGetColor.name() : null;
+        ClassLoader proxyCl = icIf.getClassLoader() != null ? icIf.getClassLoader() : cl;
+        MethodHandle mRegFixed = mReg.asFixedArity().asType(MT_V_OOO);
+        int registered = 0;
+        try {
+            for (Map.Entry<Integer, List<Object>> entry : byColor.entrySet()) {
+                final int colorArgb = entry.getKey().intValue();
+                List<Object> bucket = entry.getValue();
+                Object proxy = Proxy.newProxyInstance(proxyCl, new Class<?>[] { icIf }, new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object p, Method method, Object[] args) {
+                        if (method.getDeclaringClass() == Object.class) {
+                            return invokeObjectMethod(p, method, args, "MarrowItemColor");
+                        }
+                        if (getColorName != null && !getColorName.equals(method.getName())) {
+                            return Integer.valueOf(-1);
+                        }
+                        int tint = (args != null && args.length >= 2 && args[1] instanceof Integer)
+                            ? ((Integer) args[1]).intValue()
+                            : 0;
+                        return Integer.valueOf(tint == 0 ? colorArgb : -1);
+                    }
+                });
+                Object arr = Array.newInstance(itemLikeCls, bucket.size());
+                for (int i = 0; i < bucket.size(); i++) {
+                    Array.set(arr, i, bucket.get(i));
+                }
+                mRegFixed.invokeExact(ic, proxy, arr);
+                appliedItemColorItems.addAll(bucket);
+                registered += bucket.size();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_ITEM_COLORS_REG_ERR", "ItemColors.register failed: " + t.getMessage());
+            return true;
+        }
+        if (registered > 0) {
+            diag.info("MC21_ITEM_COLORS_REGISTERED",
+                "Registered item tint callbacks: items=" + registered + " colors=" + byColor.size());
+        }
+        return true;
     }
 
     private void maybePopulateCreativeTabsOnTick(Handles hnd, Object mc) {
@@ -8155,7 +8535,10 @@ public final class MinecraftAdapter21
                 return;
             }
             Integer key = Integer.valueOf(metaId);
-            hostPatchByMetaId.put(key, patch);
+            Object prev = hostPatchByMetaId.put(key, patch);
+            if (prev != null && prev != patch) {
+                metaIdByHostPatch.remove(prev, key);
+            }
             metaIdByHostPatch.put(patch, key);
             HostWorldActions.ReflectiveItemStackResolver waResolver = this.worldActionsResolver;
             if (waResolver != null) {
@@ -8188,19 +8571,27 @@ public final class MinecraftAdapter21
         if (patch == null) {
             return null;
         }
-        syncComponentPatchCacheEpoch();
         ComponentInternBridge bridge = runtime.componentBridge();
-        Integer cached = metaIdByHostPatch.get(patch);
+        long epoch;
+        Integer cached;
+        synchronized (patchCacheEpochLock) {
+            epoch = syncComponentPatchCacheEpochLocked(bridge);
+            cached = metaIdByHostPatch.get(patch);
+        }
         if (cached != null) {
             int cachedId = cached.intValue();
             if (cachedId != ComponentInternBridge.META_ID_EMPTY
                 && cachedId != ComponentInternBridge.META_ID_INVALID) {
                 byte[] bytes = bridge.lookupBytes(cachedId);
-                if (bytes != null) {
+                if (bytes != null && bridge.clearEpoch() == epoch) {
                     return bytes;
                 }
-                metaIdByHostPatch.remove(patch, cached);
-                hostPatchByMetaId.remove(cached, patch);
+                synchronized (patchCacheEpochLock) {
+                    if (syncComponentPatchCacheEpochLocked(bridge) == epoch) {
+                        metaIdByHostPatch.remove(patch, cached);
+                        hostPatchByMetaId.remove(cached, patch);
+                    }
+                }
             }
         }
         ComponentMetaCodec codec = componentMetaCodec;
@@ -8242,18 +8633,27 @@ public final class MinecraftAdapter21
         if (patch == null) {
             return ComponentInternBridge.META_ID_EMPTY;
         }
-        syncComponentPatchCacheEpoch();
         ComponentInternBridge bridge = runtime.componentBridge();
-        Integer cached = metaIdByHostPatch.get(patch);
+        long epoch;
+        Integer cached;
+        synchronized (patchCacheEpochLock) {
+            epoch = syncComponentPatchCacheEpochLocked(bridge);
+            cached = metaIdByHostPatch.get(patch);
+        }
         if (cached != null) {
             int cachedId = cached.intValue();
             if (cachedId != ComponentInternBridge.META_ID_EMPTY
                 && cachedId != ComponentInternBridge.META_ID_INVALID
-                && bridge.containsMetaId(cachedId)) {
+                && bridge.containsMetaId(cachedId)
+                && bridge.clearEpoch() == epoch) {
                 return cachedId;
             }
-            metaIdByHostPatch.remove(patch, cached);
-            hostPatchByMetaId.remove(cached, patch);
+            synchronized (patchCacheEpochLock) {
+                if (syncComponentPatchCacheEpochLocked(bridge) == epoch) {
+                    metaIdByHostPatch.remove(patch, cached);
+                    hostPatchByMetaId.remove(cached, patch);
+                }
+            }
         }
         ComponentMetaCodec codec = componentMetaCodec;
         int metaId = ComponentInternBridge.META_ID_EMPTY;
@@ -9614,11 +10014,12 @@ public final class MinecraftAdapter21
         final int renderLayer;
         final int stateBits;
         final int flags;
+        final int mapColor;
         final double[] shapeBox;
 
         BlockDef(
             int defId, String id, float hardness, float blastRes, int lightLevel,
-            int renderLayer, int stateBits, int flags, double[] shapeBox
+            int renderLayer, int stateBits, int flags, int mapColor, double[] shapeBox
         ) {
             this.defId = defId;
             this.id = id;
@@ -9628,6 +10029,7 @@ public final class MinecraftAdapter21
             this.renderLayer = renderLayer;
             this.stateBits = stateBits;
             this.flags = flags;
+            this.mapColor = mapColor;
             this.shapeBox = shapeBox;
         }
     }
@@ -9715,6 +10117,7 @@ public final class MinecraftAdapter21
                 raw[a + 26] & 0xFF,
                 stateBits,
                 Xxh64.le32(raw, a + 32),
+                Xxh64.le32(raw, a + 44),
                 shapes[i]);
         }
         return out;
@@ -9996,6 +10399,7 @@ public final class MinecraftAdapter21
         final MethodHandle gMcLevel;
         final MethodHandle gMcPlayer;
         final MethodHandle gMcScreen;
+        final MethodHandle mScreenIsPause;
         final MethodHandle gMcOverlay;
         final MethodHandle mMcGetOverlay;
         final MethodHandle mMcMainRt;
@@ -10316,6 +10720,9 @@ public final class MinecraftAdapter21
             gMcLevel = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "level", false);
             gMcPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "player", false);
             gMcScreen = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "screen", false), MT_O_O);
+            mScreenIsPause = s.findMethod(MOJANG_SCREEN, "isPauseScreen", "()Z") != null
+                ? adapt(a.bindMethod(cl, s, MOJANG_SCREEN, "isPauseScreen", "()Z", false), MT_Z_O)
+                : null;
             gMcOverlay = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "overlay", false), MT_O_O);
             mMcGetOverlay = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "getOverlay",
                 "()Lnet/minecraft/client/gui/screens/Overlay;", false), MT_O_O);

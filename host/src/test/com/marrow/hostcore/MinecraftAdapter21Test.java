@@ -113,6 +113,7 @@ public final class MinecraftAdapter21Test {
         testPortBusSerializerContractAndBroadcastDedup21();
         testOpaquePortBusRebuildAndResolverEpoch21();
         testCodecMapWrapDropSuppressionAndScreenWorldSwitch21();
+        testScreenClosePauseBlockColorsAndPatchCache21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -4854,9 +4855,9 @@ public final class MinecraftAdapter21Test {
                 check(V46PackLoc21.lastKnown != null && V46PackLoc21.lastKnown.isPresent(),
                     "v46-21: mapped KnownPack populated in PackLocationInfo");
                 V46KnownPack21 got = (V46KnownPack21) V46PackLoc21.lastKnown.get();
-                checkEq("marrow", got.ns, "v46-21: KnownPack namespace");
-                checkEq("virtual", got.id, "v46-21: KnownPack id");
-                checkEq("1.0", got.ver, "v46-21: KnownPack version");
+                checkEq(ProxyEntityFactory.KNOWN_PACK_NAMESPACE, got.ns, "v46-21: KnownPack namespace");
+                checkEq(ProxyEntityFactory.KNOWN_PACK_ID, got.id, "v46-21: KnownPack id");
+                checkEq(ProxyEntityFactory.KNOWN_PACK_VERSION, got.ver, "v46-21: KnownPack version");
             } finally {
                 rtKp.shutdown();
             }
@@ -6776,6 +6777,390 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class PauseScreen21 {
+        public final boolean pause;
+        public PauseScreen21(boolean pause) { this.pause = pause; }
+        public boolean isPauseScreen() { return pause; }
+    }
+
+    public static final class GuardMc21 {
+        public final V11Opt21 options = new V11Opt21();
+        public final V11Win21 win = new V11Win21();
+        public final V15Kb21 keyboardHandler = new V15Kb21(options);
+        public final V15Player21 player = new V15Player21();
+        public PauseScreen21 screen;
+        public V11Win21 getWindow() { return win; }
+    }
+
+    public interface TintItemLike21 {}
+    public static final class TintBp21 { public static TintBp21 of() { return new TintBp21(); } }
+    public static class TintBlock21 implements TintItemLike21 {
+        public TintBlock21(TintBp21 p) {}
+    }
+    public static final class TintProxyBlock21 extends TintBlock21 {
+        public final int defId;
+        public TintProxyBlock21(TintBp21 p, int defId) { super(p); this.defId = defId; }
+    }
+    public static final class TintIp21 { public TintIp21() {} }
+    public static class TintItem21 implements TintItemLike21 {
+        public TintItem21(TintIp21 p) {}
+    }
+    public static final class TintProxyBlockItem21 extends TintItem21 {
+        public final TintBlock21 block;
+        public final int defId;
+        public TintProxyBlockItem21(TintBlock21 b, TintIp21 p, int defId) { super(p); this.block = b; this.defId = defId; }
+    }
+    public static final class TintProxyItem21 extends TintItem21 {
+        public final int defId;
+        public TintProxyItem21(TintIp21 p, int defId) { super(p); this.defId = defId; }
+    }
+    public interface TintBlockColor21 {
+        int getColor(Object state, Object level, Object pos, int tintIndex);
+    }
+    public static final class TintBlockColors21 {
+        public int registerCalls;
+        public final Map<TintBlock21, TintBlockColor21> map = new java.util.IdentityHashMap<TintBlock21, TintBlockColor21>();
+        public void register(TintBlockColor21 color, TintBlock21... blocks) {
+            registerCalls++;
+            for (TintBlock21 b : blocks) {
+                map.put(b, color);
+            }
+        }
+    }
+    public interface TintItemColor21 {
+        int getColor(Object stack, int tintIndex);
+    }
+    public static final class TintItemColors21 {
+        public int registerCalls;
+        public final Map<TintItemLike21, TintItemColor21> map = new java.util.IdentityHashMap<TintItemLike21, TintItemColor21>();
+        public void register(TintItemColor21 color, TintItemLike21... items) {
+            registerCalls++;
+            for (TintItemLike21 it : items) {
+                map.put(it, color);
+            }
+        }
+    }
+    public static final class TintMc21 {
+        public TintBlockColors21 blockColors;
+        private TintItemColors21 itemColors;
+        public TintBlockColors21 getBlockColors() { return blockColors; }
+        public void setItemColors(TintItemColors21 ic) { this.itemColors = ic; }
+        public TintItemColors21 peekItemColors() { return itemColors; }
+    }
+
+    private static void pushCloseScreenCmd21(HostCoreRuntime rt) {
+        byte[] payload = HostCoreRuntime.encodeOpenScreenPayload(0, 0, 0, 0L);
+        byte[] rec = new byte[(int) HostAbi.CMD_HEADER_BYTES + payload.length];
+        rec[0] = (byte) (HostAbi.CMD_OPEN_SCREEN & 0xFF);
+        rec[1] = (byte) ((HostAbi.CMD_OPEN_SCREEN >>> 8) & 0xFF);
+        Xxh64.putLe32(rec, 4, payload.length);
+        System.arraycopy(payload, 0, rec, (int) HostAbi.CMD_HEADER_BYTES, payload.length);
+        check(rt.rings().clientCmd.tryPush(rec), "21 push close CMD_OPEN_SCREEN");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testScreenClosePauseBlockColorsAndPatchCache21() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-guard-");
+        try {
+            // 1. wasMarrowScreenOpen tick/frame snapshot + ui.mc_pause_screen tracking.
+            List<RawEntry> e = new ArrayList<RawEntry>();
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(GuardMc21.class)));
+            e.add(rawClass("net/minecraft/client/Options", iname(V11Opt21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, iname(V11Win21.class)));
+            e.add(rawClass("net/minecraft/client/KeyboardHandler", iname(V15Kb21.class)));
+            e.add(rawClass("net/minecraft/world/entity/player/Player", iname(V15Player21.class)));
+            e.add(rawClass("net/minecraft/client/gui/screens/Screen", iname(PauseScreen21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "options", ldesc(V11Opt21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "keyboardHandler", "keyboardHandler", ldesc(V15Kb21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "player", ldesc(V15Player21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", ldesc(PauseScreen21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow",
+                "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", "getWindow", "()" + ldesc(V11Win21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", "getWindow", "()J"));
+            e.add(rawMethod("net/minecraft/client/KeyboardHandler", "keyPress", "(JIIII)V", "keyPress", "(JIIII)V"));
+            e.add(rawMethod("net/minecraft/client/gui/screens/Screen", "isPauseScreen", "()Z", "isPauseScreen", "()Z"));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_FRAME_BEGIN;
+            final boolean[] closeOnTick = new boolean[1];
+            final boolean[] closeOnFrame = new boolean[1];
+            final int[] tickOut = new int[1];
+            final int[] frameOut = new int[1];
+            final HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("scr"), HostAbi.MC_1_21_1, true, false, false);
+            b.onDispatch = new MockBackend.DispatchCallback() {
+                @Override
+                public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_CLIENT_TICK) {
+                        if (closeOnTick[0]) {
+                            closeOnTick[0] = false;
+                            pushCloseScreenCmd21(rt);
+                        }
+                        return tickOut[0];
+                    }
+                    if (hookBit == HostAbi.HOOK_FRAME_BEGIN) {
+                        if (closeOnFrame[0]) {
+                            closeOnFrame[0] = false;
+                            pushCloseScreenCmd21(rt);
+                        }
+                        return frameOut[0];
+                    }
+                    return 0;
+                }
+            };
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+                rt.init(0L);
+                ad.install();
+                GuardMc21 mc = new GuardMc21();
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+
+                int escWord = InputDpiNormalizer.KEY_ESCAPE >>> 6;
+                long escBit = 1L << (InputDpiNormalizer.KEY_ESCAPE & 63);
+                ad.onOpenScreen(0, 4, 0, 0L, true);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+                closeOnTick[0] = true;
+                tickOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                check(!ad.isMarrowScreenOpen(), "21 tick CMD_OPEN_SCREEN(0) closed Marrow screen");
+                checkEq(0, mc.keyboardHandler.events.size(), "21 closing tick suppresses synthetic Escape tap");
+
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(2, mc.keyboardHandler.events.size(), "21 subsequent Escape tap dispatches PRESS + RELEASE");
+
+                ad.onOpenScreen(0, 5, 0, 0L, true);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+                tickOut[0] = 0;
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+                closeOnFrame[0] = true;
+                frameOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+                ad.onFrameBegin(mc);
+                check(!ad.isMarrowScreenOpen(), "21 frame CMD_OPEN_SCREEN(0) closed Marrow screen");
+                checkEq(2, mc.keyboardHandler.events.size(), "21 closing frame suppresses synthetic Escape tap");
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+                frameOut[0] = 0;
+
+                mc.screen = new PauseScreen21(true);
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq("1", b.configs.get("ui.mc_pause_screen"), "21 pause screen publishes ui.mc_pause_screen=1");
+                int calls = b.setConfigCalls.get();
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(calls, b.setConfigCalls.get(), "21 steady pause screen emits 0 extra setConfig calls");
+                mc.screen = new PauseScreen21(false);
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq("0", b.configs.get("ui.mc_pause_screen"), "21 non-pause screen publishes ui.mc_pause_screen=0");
+                ad.onScreenOverlay(new PauseScreen21(true), null, 0, 0, 0.0f, HostAbi.MC_1_21_1);
+                checkEq("1", b.configs.get("ui.mc_pause_screen"), "21 onScreenOverlay updates ui.mc_pause_screen=1");
+
+                // 2. Patch cache: duplicate reverse-map removal + recycled ID + same-epoch stale eviction.
+                ComponentInternBridge cb = rt.componentBridge();
+                Field fHost = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
+                Field fMeta = MinecraftAdapter21.class.getDeclaredField("metaIdByHostPatch");
+                fHost.setAccessible(true);
+                fMeta.setAccessible(true);
+                Map<Integer, Object> hostMap = (Map<Integer, Object>) fHost.get(ad);
+                Map<Object, Integer> metaMap = (Map<Object, Integer>) fMeta.get(ad);
+                Method mCache = MinecraftAdapter21.class.getDeclaredMethod("cacheHostPatch", int.class, Object.class, long.class);
+                Method mEnc = MinecraftAdapter21.class.getDeclaredMethod("encodeComponentPatchReadOnly", Object.class);
+                Method mInt = MinecraftAdapter21.class.getDeclaredMethod("internComponentPatch", Object.class);
+                mCache.setAccessible(true);
+                mEnc.setAccessible(true);
+                mInt.setAccessible(true);
+
+                Object patchA = new Object() { @Override public String toString() { return "patch-alpha-21"; } };
+                Object patchB = new Object() { @Override public String toString() { return "patch-beta-21"; } };
+                int idA = ((Integer) mInt.invoke(ad, patchA)).intValue();
+                long ep0 = cb.clearEpoch();
+                check(hostMap.get(Integer.valueOf(idA)) == patchA, "21 hostPatchByMetaId stores patchA");
+                checkEq(Integer.valueOf(idA), metaMap.get(patchA), "21 metaIdByHostPatch stores patchA");
+                mCache.invoke(ad, Integer.valueOf(idA), patchB, Long.valueOf(ep0));
+                check(hostMap.get(Integer.valueOf(idA)) == patchB, "21 cacheHostPatch replaces host entry with patchB");
+                checkEq(Integer.valueOf(idA), metaMap.get(patchB), "21 cacheHostPatch inserts patchB reverse entry");
+                check(!metaMap.containsKey(patchA), "21 cacheHostPatch evicts stale reverse entry for prev patchA");
+
+                // Stale-epoch recycled ID must not return recycled bytes or recycled ID.
+                cb.clear();
+                byte[] otherBytes = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                    ComponentInternBridge.ComponentEntry.present(
+                        ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(77))));
+                int recycled = cb.internCanonical(otherBytes);
+                checkEq(idA, recycled, "21 bridge recycles metaId after clear");
+                byte[] encB = (byte[]) mEnc.invoke(ad, patchB);
+                check(encB != null && !Arrays.equals(otherBytes, encB),
+                    "21 encodeComponentPatchReadOnly rejects recycled ID bytes after clear");
+                // Re-populate stale mapping with wrong epoch by clearing again and interning otherBytes.
+                int idB = ((Integer) mInt.invoke(ad, patchB)).intValue();
+                check(idB != recycled, "21 internComponentPatch allocates distinct ID after clear instead of recycled ID");
+                cb.clear();
+                int recycled2 = cb.internCanonical(otherBytes);
+                checkEq(idA, recycled2, "21 second clear recycles first ID");
+                mCache.invoke(ad, Integer.valueOf(recycled2), patchA, Long.valueOf(ep0));
+                check(!metaMap.containsKey(patchA), "21 cacheHostPatch ignores stale epoch insert");
+                int reInternB = ((Integer) mInt.invoke(ad, patchB)).intValue();
+                check(reInternB != recycled2, "21 internComponentPatch after second clear does not return recycled ID");
+
+                // Same-epoch missing entry evicted cleanly.
+                long curEp = cb.clearEpoch();
+                Object patchGhost = new Object() { @Override public String toString() { return "patch-ghost-21"; } };
+                mCache.invoke(ad, Integer.valueOf(9999), patchGhost, Long.valueOf(curEp));
+                check(metaMap.containsKey(patchGhost), "21 ghost entry seeded");
+                byte[] encGhost = (byte[]) mEnc.invoke(ad, patchGhost);
+                check(encGhost != null, "21 encodeComponentPatchReadOnly encodes ghost patch");
+                check(!metaMap.containsKey(patchGhost) && !hostMap.containsKey(Integer.valueOf(9999)),
+                    "21 same-epoch missing entry evicted on read-only miss");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+
+            // 3. BlockColors & ItemColors from MCNT TBL_BLOCK map_color (0xRRGGBBAA -> 0xFFRRGGBB).
+            W8Reg21.reset();
+            byte[] mcnt = buildMcntV1(
+                new String[] { "tint:purple_a", "tint:purple_b", "tint:plain" },
+                new String[] { "tint:purple_a", "tint:plain" },
+                new int[] { ItemDef88.ITEM_BLOCK_ITEM, ItemDef88.ITEM_BLOCK_ITEM },
+                new int[] { 64, 64 },
+                new int[] { 0, 2 });
+            int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+            Xxh64.putLe32(mcnt, blkOff + 0 * 48 + 44, 0x7F3FB2FF);
+            Xxh64.putLe32(mcnt, blkOff + 1 * 48 + 44, 0x7F3FB2FF);
+            Xxh64.putLe32(mcnt, blkOff + 2 * 48 + 44, 0);
+            Path clot = writeClotWithMcnt(tmp.resolve("tint21.clot"), mcnt);
+
+            List<RawEntry> base = new ArrayList<RawEntry>();
+            base.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(TintMc21.class)));
+            base.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(W8Reg21.class)));
+            base.add(rawClass("net/minecraft/core/Registry", iname(W8Reg21.class)));
+            base.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
+            base.add(rawClass("net/minecraft/world/level/ItemLike", iname(TintItemLike21.class)));
+            base.add(rawClass("net/minecraft/world/level/block/Block", iname(TintBlock21.class)));
+            base.add(rawClass("net/minecraft/world/level/block/state/BlockBehaviour$Properties", iname(TintBp21.class)));
+            base.add(rawClass("net/minecraft/world/item/Item", iname(TintItem21.class)));
+            base.add(rawClass("net/minecraft/world/item/Item$Properties", iname(TintIp21.class)));
+            base.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", ldesc(W8Reg21.class)));
+            base.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(W8Reg21.class)));
+            base.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "tryParse", "(Ljava/lang/String;)" + ldesc(W8Rl21.class)));
+            base.add(rawMethod("net/minecraft/core/Registry", "containsKey",
+                "(Lnet/minecraft/resources/ResourceLocation;)Z", "containsKey", "(" + ldesc(W8Rl21.class) + ")Z"));
+            base.add(rawMethod("net/minecraft/core/Registry", "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+                "register", "(" + ldesc(W8Reg21.class) + ldesc(W8Rl21.class) + "Ljava/lang/Object;)Ljava/lang/Object;"));
+            base.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of",
+                "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + ldesc(TintBp21.class)));
+
+            List<RawEntry> withColors = new ArrayList<RawEntry>(base);
+            withColors.add(rawClass("net/minecraft/client/color/block/BlockColor", iname(TintBlockColor21.class)));
+            withColors.add(rawClass("net/minecraft/client/color/block/BlockColors", iname(TintBlockColors21.class)));
+            withColors.add(rawClass("net/minecraft/client/color/item/ItemColor", iname(TintItemColor21.class)));
+            withColors.add(rawClass("net/minecraft/client/color/item/ItemColors", iname(TintItemColors21.class)));
+            withColors.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getBlockColors",
+                "()Lnet/minecraft/client/color/block/BlockColors;", "getBlockColors", "()" + ldesc(TintBlockColors21.class)));
+            withColors.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "itemColors", "itemColors", ldesc(TintItemColors21.class)));
+            withColors.add(rawMethod("net/minecraft/client/color/block/BlockColors", "register",
+                "(Lnet/minecraft/client/color/block/BlockColor;[Lnet/minecraft/world/level/block/Block;)V",
+                "register", "(" + ldesc(TintBlockColor21.class) + "[" + ldesc(TintBlock21.class) + ")V"));
+            withColors.add(rawMethod("net/minecraft/client/color/item/ItemColors", "register",
+                "(Lnet/minecraft/client/color/item/ItemColor;[Lnet/minecraft/world/level/ItemLike;)V",
+                "register", "(" + ldesc(TintItemColor21.class) + "[" + ldesc(TintItemLike21.class) + ")V"));
+
+            ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
+            Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
+            Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
+            Field fPbic = MinecraftAdapter21.class.getDeclaredField("proxyBlockItemClass");
+            Field fPic = MinecraftAdapter21.class.getDeclaredField("proxyItemClass");
+            fPcl.setAccessible(true);
+            fPbc.setAccessible(true);
+            fPbic.setAccessible(true);
+            fPic.setAccessible(true);
+
+            // Unmapped BlockColors/ItemColors is a clean no-op, and loading mapped symbols retries cleanly.
+            MockBackend bC = new MockBackend();
+            HostCoreRuntime rtC = new HostCoreRuntime(bC, tmp.resolve("tint-cli"), HostAbi.MC_1_21_1, true, false, false);
+            MinecraftAdapter21 adC = new MinecraftAdapter21(rtC);
+            try {
+                rtC.loadMappings(buildMvmap(HostAbi.MC_1_21_1, base));
+                rtC.mountClots(Collections.singletonList(clot));
+                fPcl.set(adC, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                fPbc.set(adC, TintProxyBlock21.class);
+                fPbic.set(adC, TintProxyBlockItem21.class);
+                fPic.set(adC, TintProxyItem21.class);
+                adC.onRegisterContent(HostAbi.MC_1_21_1);
+                TintMc21 tmc = new TintMc21();
+                TintBlockColors21 bcObj = new TintBlockColors21();
+                TintItemColors21 icObj = new TintItemColors21();
+                adC.onInit(tmc, HostAbi.MC_1_21_1);
+                checkEq(0, bcObj.registerCalls, "21 unmapped BlockColors is no-op");
+                checkEq(0, icObj.registerCalls, "21 unmapped ItemColors is no-op");
+                check(!bC.configs.containsKey("ui.mc_pause_screen"), "21 unmapped isPauseScreen is no-op");
+
+                // Load color mappings with null blockColors/itemColors -> defers until assigned.
+                rtC.loadMappings(buildMvmap(HostAbi.MC_1_21_1, withColors));
+                adC.onTick(tmc, HostAbi.MC_1_21_1);
+                checkEq(0, bcObj.registerCalls, "21 null blockColors defers registration");
+
+                tmc.blockColors = bcObj;
+                tmc.setItemColors(icObj);
+                adC.onTick(tmc, HostAbi.MC_1_21_1);
+                TintBlock21 bPa = (TintBlock21) W8Reg21.BLOCK.byId.get("tint:purple_a");
+                TintBlock21 bPb = (TintBlock21) W8Reg21.BLOCK.byId.get("tint:purple_b");
+                TintBlock21 bPl = (TintBlock21) W8Reg21.BLOCK.byId.get("tint:plain");
+                TintItem21 iPa = (TintItem21) W8Reg21.ITEM.byId.get("tint:purple_a");
+                TintItem21 iPl = (TintItem21) W8Reg21.ITEM.byId.get("tint:plain");
+                checkEq(1, bcObj.registerCalls, "21 same-color blocks grouped into 1 BlockColors.register call");
+                check(bcObj.map.containsKey(bPa) && bcObj.map.containsKey(bPb), "21 dyed blocks registered");
+                check(!bcObj.map.containsKey(bPl), "21 map_color==0 block skipped");
+                checkEq(0xFF7F3FB2, bcObj.map.get(bPa).getColor(null, null, null, 0), "21 BlockColor tintIndex 0 ARGB");
+                checkEq(-1, bcObj.map.get(bPa).getColor(null, null, null, 1), "21 BlockColor tintIndex 1 returns -1");
+                checkEq(1, icObj.registerCalls, "21 ItemColors.register called once for grouped color");
+                check(icObj.map.containsKey(iPa), "21 dyed block item registered in ItemColors");
+                check(icObj.map.containsKey(bPb), "21 dyed block without BlockItem registered via ItemLike");
+                check(!icObj.map.containsKey(iPl) && !icObj.map.containsKey(bPl), "21 plain item skipped");
+                checkEq(0xFF7F3FB2, icObj.map.get(iPa).getColor(null, 0), "21 ItemColor tintIndex 0 ARGB");
+                checkEq(-1, icObj.map.get(iPa).getColor(null, 1), "21 ItemColor tintIndex 1 returns -1");
+
+                // Subsequent tick is idempotent.
+                adC.onTick(tmc, HostAbi.MC_1_21_1);
+                checkEq(1, bcObj.registerCalls, "21 BlockColors registration is idempotent");
+                checkEq(1, icObj.registerCalls, "21 ItemColors registration is idempotent");
+            } finally {
+                adC.uninstall();
+                rtC.shutdown();
+            }
+
+            // Dedicated server skips BlockColors/ItemColors.
+            W8Reg21.reset();
+            HostCoreRuntime rtS = new HostCoreRuntime(new MockBackend(), tmp.resolve("tint-srv"), HostAbi.MC_1_21_1, true, false, true);
+            MinecraftAdapter21 adS = new MinecraftAdapter21(rtS);
+            try {
+                rtS.loadMappings(buildMvmap(HostAbi.MC_1_21_1, withColors));
+                rtS.mountClots(Collections.singletonList(clot));
+                fPcl.set(adS, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                fPbc.set(adS, TintProxyBlock21.class);
+                fPbic.set(adS, TintProxyBlockItem21.class);
+                fPic.set(adS, TintProxyItem21.class);
+                TintMc21 tmc = new TintMc21();
+                tmc.blockColors = new TintBlockColors21();
+                tmc.setItemColors(new TintItemColors21());
+                adS.onRegisterContent(HostAbi.MC_1_21_1);
+                adS.onInit(tmc, HostAbi.MC_1_21_1);
+                checkEq(0, tmc.blockColors.registerCalls, "21 dedicated server skips BlockColors");
+                checkEq(0, tmc.peekItemColors().registerCalls, "21 dedicated server skips ItemColors");
+            } finally {
+                adS.uninstall();
+                rtS.shutdown();
+            }
+        } finally {
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            ProxyItemFactory.clearItemDefs();
             deleteRecursive(tmp);
         }
     }

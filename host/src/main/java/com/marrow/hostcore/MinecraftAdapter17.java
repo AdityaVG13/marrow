@@ -605,7 +605,9 @@ public final class MinecraftAdapter17 implements
     private volatile HostWorldActions worldActions;
     private volatile HostWorldActions.ReflectiveItemStackResolver worldActionsResolver;
     private volatile boolean hasPendingDrops;
+    private static final String CFG_UI_MC_PAUSE_SCREEN = "ui.mc_pause_screen";
     private int lastHideGui = -1;
+    private int lastMcPauseScreen = -1;
 
     private boolean splashDone;
     private volatile boolean serverFlagSet;
@@ -1060,6 +1062,7 @@ public final class MinecraftAdapter17 implements
         registeringReloadListener = false;
         creativeTabsSyncedWorld = null;
         resetKeybindRegistrationState();
+        this.lastMcPauseScreen = -1;
         rt.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
         clientThread = null;
@@ -1152,6 +1155,7 @@ public final class MinecraftAdapter17 implements
         this.clientThread = Thread.currentThread();
         this.mc = mcInst;
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
         rt.setClientInstance(mcInst);
         ClassLoader cl = mcInst.getClass().getClassLoader();
         this.loader = cl;
@@ -1232,12 +1236,17 @@ public final class MinecraftAdapter17 implements
         if (!rt.isInitialized()) {
             return;
         }
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
+        Object activeMc = mcInst != null ? mcInst : mc;
+        if (activeMc != null && this.h != null && this.h.guiDoesPause != null) {
+            syncMcPauseScreen(readObjField(this.h.mcCurrentScreen, activeMc));
+        }
         pollInput();
         rt.flushInputToHostFrame();
         int pending = consumeFrameOut();
         int queued = pendingClientOutFlags.getAndSet(0);
         int out = pending | queued | rt.onClientTick(mcInst, HostAbi.MC_1_7_10) | consumeFrameOut();
-        applyOut(out);
+        applyOut(out, wasMarrowScreenOpen);
         if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
             if (virtualInputActive) {
                 releaseVirtualInput();
@@ -1262,6 +1271,7 @@ public final class MinecraftAdapter17 implements
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
+        this.lastMcPauseScreen = -1;
         clearUseOnTargetListener17();
         detachVesselSuiteReaders();
         rt.shutdown();
@@ -1332,6 +1342,7 @@ public final class MinecraftAdapter17 implements
             HostAbi.HF_MC_SCREEN_OPEN,
             ((curScr != null && curScr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         syncHideGui(activeMc);
+        syncMcPauseScreen(curScr);
         if (rt.isShaderPackActive()) {
             syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
         }
@@ -1342,12 +1353,13 @@ public final class MinecraftAdapter17 implements
         // HostCoreRuntime.onFrameBegin resets the per-frame wheel latch, flushes input/render,
         // dispatches HOOK_FRAME_BEGIN, syncs client outputs, and drains client commands
         // without calling backend.pollControl.
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out = rt.onFrameBegin(mcInst);
         OffHeapRegion frame = rt.hostFrame();
         forwardVesselBeginFrame(frame);
         rt.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
-            applyOut(out);
+            applyOut(out, wasMarrowScreenOpen);
         } catch (Throwable t) {
             rt.onShaderFrameEnd();
             throw t;
@@ -1738,6 +1750,38 @@ public final class MinecraftAdapter17 implements
         }
     }
 
+    private void syncMcPauseScreen(Object screen) {
+        SymHandles sh = this.h;
+        if (sh == null || sh.guiDoesPause == null) {
+            return;
+        }
+        Object vanilla = (screen != null && screen != cursorScreen) ? screen : null;
+        boolean paused = false;
+        if (vanilla != null) {
+            try {
+                Object v = sh.guiDoesPause.invoke(vanilla);
+                paused = v instanceof Boolean && ((Boolean) v).booleanValue();
+            } catch (ClassCastException e) {
+                return;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                reportInvokeErrorOnce("guiDoesPause", t);
+                return;
+            }
+        }
+        int state = paused ? 1 : 0;
+        if (state != this.lastMcPauseScreen) {
+            NativeBackend backend = rt.backend();
+            if (backend.isBound() && !rt.isShutdown()) {
+                if (backend.setConfig(0L, CFG_UI_MC_PAUSE_SCREEN, paused ? "1" : "0") == 0) {
+                    this.lastMcPauseScreen = state;
+                }
+            }
+        }
+    }
+
     @Override
     public void onWorldPre(Object entityRenderer, float partialTick) {
         this.clientThread = Thread.currentThread();
@@ -2080,6 +2124,7 @@ public final class MinecraftAdapter17 implements
         rt.hostFrame().putInt(
             HostAbi.HF_MC_SCREEN_OPEN,
             ((scr != null && scr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
+        syncMcPauseScreen(scr);
         sampleKeyboardEventChar();
     }
 
@@ -2097,12 +2142,13 @@ public final class MinecraftAdapter17 implements
         if (lastWorldFrame != frameSeq) {
             extractWorld(actualPt >= 0.0f ? actualPt : 0.0f);
         }
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         pollInput();
         rt.flushInputToHostFrame();
         rt.flushRenderToHostFrame();
         checkSplashDone();
         int out = rt.onHud2d(target, actualPt >= 0.0f ? actualPt : 0.0f, HostAbi.MC_1_7_10);
-        applyOut(out);
+        applyOut(out, wasMarrowScreenOpen);
     }
 
     @Override
@@ -3139,8 +3185,8 @@ public final class MinecraftAdapter17 implements
         }
         if (closeFromEscape) {
             rt.flushInputToHostFrame();
-            rt.dispatchIfActive(HostAbi.HOOK_INPUT);
-            if (marrowScreenOpen) {
+            int escOut = rt.dispatchIfActive(HostAbi.HOOK_INPUT);
+            if (marrowScreenOpen && (escOut & HostAbi.OUT_CANCEL_EVENT) == 0) {
                 onOpenScreen(0, 0, 0, 0L, false);
             }
         } else if (marrowScreenOpen && cursorScreenShown && !sawEscapePress) {
@@ -3160,8 +3206,14 @@ public final class MinecraftAdapter17 implements
                         rt.pushClientEventBytes(clientEventScratch, 0, InputDpiNormalizer.EVENT_RECORD_BYTES);
                     }
                     rt.flushInputToHostFrame();
-                    rt.dispatchIfActive(HostAbi.HOOK_INPUT);
-                    onOpenScreen(0, 0, 0, 0L, false);
+                    int escOut = rt.dispatchIfActive(HostAbi.HOOK_INPUT);
+                    if ((escOut & HostAbi.OUT_CANCEL_EVENT) != 0) {
+                        if (marrowScreenOpen) {
+                            setCursorGrab(false);
+                        }
+                    } else if (marrowScreenOpen) {
+                        onOpenScreen(0, 0, 0, 0L, false);
+                    }
                 } else {
                     marrowScreenOpen = false;
                     marrowScreenId = 0;
@@ -3334,6 +3386,10 @@ public final class MinecraftAdapter17 implements
 
     /** Applies native output flags (fog, cursor grab, {@code OUT_CAMERA_OVERRIDE}, movement, angles, quit). */
     public int applyOut(int flags) {
+        return applyOut(flags, false);
+    }
+
+    private int applyOut(int flags, boolean suppressSyntheticInput) {
         Thread ct = this.clientThread;
         if (ct != null && Thread.currentThread() != ct) {
             return applyServerOut(flags);
@@ -3369,7 +3425,7 @@ public final class MinecraftAdapter17 implements
         boolean moveOvr = (effective & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
         int mf = moveOvr ? frame.getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
         if (moveOvr) {
-            applyVirtualMovement(mf);
+            applyVirtualMovement(mf, suppressSyntheticInput);
         }
         if ((effective & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0) {
             applyPlayerAngles(
@@ -3469,8 +3525,8 @@ public final class MinecraftAdapter17 implements
             & (1L << (glfw & 63))) != 0L;
     }
 
-    private void applyVirtualMovement(int mf) {
-        if (marrowScreenOpen) {
+    private void applyVirtualMovement(int mf, boolean suppressSyntheticInput) {
+        if (suppressSyntheticInput || marrowScreenOpen) {
             if (virtualInputActive) {
                 releaseVirtualInput();
             }
@@ -3823,6 +3879,9 @@ public final class MinecraftAdapter17 implements
     private void resetForReplacedServer() {
         clearPendingDrops();
         clearPortBusTracked();
+        if (rt.portStore() != null) {
+            rt.portStore().clearAll();
+        }
         this.appliedPortGenerations.clear();
         this.lastPreLoadedWorldDir = null;
         rt.onServerStop();
@@ -5273,6 +5332,9 @@ public final class MinecraftAdapter17 implements
         if (dir != null && prevDir != null && !dir.equals(prevDir)) {
             clearPendingDrops();
             clearPortBusTracked();
+            if (rt.portStore() != null) {
+                rt.portStore().clearAll();
+            }
         }
         int out = rt.onWorldLoad(dir);
         if (rt.isWorldIdMapLoadFailed()) {
@@ -9740,7 +9802,7 @@ public final class MinecraftAdapter17 implements
         t[0x3B] = 290; t[0x3C] = 291; t[0x3D] = 292; t[0x3E] = 293; t[0x3F] = 294;
         t[0x40] = 295; t[0x41] = 296; t[0x42] = 297; t[0x43] = 298; t[0x44] = 299;
         t[0x57] = 300; t[0x58] = 301;
-        t[0x9D] = 345; t[0xB8] = 346;
+        t[0x9C] = 335; t[0x9D] = 345; t[0xB8] = 346;
         t[0xC7] = 268; t[0xC8] = 265; t[0xC9] = 266;
         t[0xCB] = 263; t[0xCD] = 262;
         t[0xCF] = 269; t[0xD0] = 264; t[0xD1] = 267;
@@ -9777,7 +9839,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle mcCurrentScreen, mcEntityRenderer, mcRenderGlobal, mcGameSettings, mcTimer, mcFramebuffer;
         MethodHandle mcInGameHasFocus, mcTextureMapBlocks, mcDefaultResourcePacks, mcResourceManager;
         MethodHandle mcShutdown, mcSetFocus, mcSetNoFocus, mcDisplayScreen, mcDisplayInGameMenu, mcClickMouse, mcRightClick;
-        MethodHandle guiKeyTyped;
+        MethodHandle guiKeyTyped, guiDoesPause;
         MethodHandle mcGetIntegratedServer, mcGetMinecraft, mcTheMinecraft;
         MethodHandle rgMarkRangeForUpdate, rmReloadResourcePack, rmRegisterReloadListener;
         MethodHandle resLocGetDomain, resLocGetPath, absPackReadMetadata;
@@ -9924,6 +9986,7 @@ public final class MinecraftAdapter17 implements
             mcDisplayScreen = method(cl, MC_MINECRAFT, "displayGuiScreen", "(L" + MC_GUI_SCREEN + ";)V", false);
             mcDisplayInGameMenu = method(cl, MC_MINECRAFT, "displayInGameMenu", "()V", false);
             guiKeyTyped = method(cl, MC_GUI_SCREEN, "keyTyped", "(CI)V", false);
+            guiDoesPause = method(cl, MC_GUI_SCREEN, "doesGuiPauseGame", "()Z", false);
             mcClickMouse = method(cl, MC_MINECRAFT, "func_147116_af", "()V", false);
             mcRightClick = method(cl, MC_MINECRAFT, "func_147121_ag", "()V", false);
             mcGetIntegratedServer = method(

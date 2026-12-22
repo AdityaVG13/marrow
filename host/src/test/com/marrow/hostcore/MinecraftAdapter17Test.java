@@ -196,6 +196,7 @@ public final class MinecraftAdapter17Test {
             testVanillaAtlasIconBinding17(tmpRoot);
             testSameSaveServerReplacementClearsInternsAndTracked17(tmpRoot);
             testTryHarvestBlockDropSuppressionAndBeforeWorldLoad17(tmpRoot);
+            testScreenClosePausePortStoreAndEscape17(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -1981,8 +1982,10 @@ public final class MinecraftAdapter17Test {
         @Override public long mmapClot(long slot, String path) { mounted.add(path); return 4096L; }
         @Override public int reloadMod(long slot, String dll, String shadow) { return 0; }
         final Map<String, String> configs = new LinkedHashMap<String, String>();
+        final AtomicInteger setConfigCalls = new AtomicInteger();
         volatile int failHudHiddenRemaining;
         @Override public int setConfig(long flags, String k, String v) {
+            setConfigCalls.incrementAndGet();
             if ("hud.hidden".equals(k) && failHudHiddenRemaining > 0) {
                 failHudHiddenRemaining--;
                 return -1;
@@ -4512,6 +4515,287 @@ public final class MinecraftAdapter17Test {
                 ad.uninstall();
             }
             rt.shutdown();
+        }
+    }
+
+    public static final class PauseScreen17 {
+        public final boolean pause;
+        public PauseScreen17(boolean pause) { this.pause = pause; }
+        public boolean doesGuiPauseGame() { return pause; }
+    }
+
+    public static final class GuardMc17 {
+        public Object currentScreen;
+        public Object theWorld = new Object();
+        public Object thePlayer = new Object();
+        public int displayInGameMenuCalls;
+        public int displayGuiScreenCalls;
+        public void displayInGameMenu() { displayInGameMenuCalls++; }
+        public void displayGuiScreen(Object s) {
+            this.currentScreen = s;
+            displayGuiScreenCalls++;
+        }
+    }
+
+    private static void pushCloseScreenCmd17(HostCoreRuntime rt) {
+        byte[] payload = HostCoreRuntime.encodeOpenScreenPayload(0, 0, 0, 0L);
+        byte[] rec = new byte[(int) HostAbi.CMD_HEADER_BYTES + payload.length];
+        rec[0] = (byte) (HostAbi.CMD_OPEN_SCREEN & 0xFF);
+        rec[1] = (byte) ((HostAbi.CMD_OPEN_SCREEN >>> 8) & 0xFF);
+        Xxh64.putLe32(rec, 4, payload.length);
+        System.arraycopy(payload, 0, rec, (int) HostAbi.CMD_HEADER_BYTES, payload.length);
+        check(rt.rings().clientCmd.tryPush(rec), "1.7.10 push close CMD_OPEN_SCREEN");
+    }
+
+    private static void testScreenClosePausePortStoreAndEscape17(Path tmpRoot) throws Exception {
+        String cMc = GuardMc17.class.getName().replace('.', '/');
+        String cScr = PauseScreen17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT, cMc },
+                { Mc17PatchPlan.MC_GUI_SCREEN, cScr },
+            },
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT, "currentScreen", "currentScreen", "Ljava/lang/Object;" },
+                { Mc17PatchPlan.MC_MINECRAFT, "theWorld", "theWorld", "Ljava/lang/Object;" },
+                { Mc17PatchPlan.MC_MINECRAFT, "thePlayer", "thePlayer", "Ljava/lang/Object;" },
+            },
+            new String[][] {
+                { Mc17PatchPlan.MC_MINECRAFT, "displayInGameMenu", "()V", "displayInGameMenu", "()V" },
+                { Mc17PatchPlan.MC_MINECRAFT, "displayGuiScreen",
+                    "(L" + Mc17PatchPlan.MC_GUI_SCREEN + ";)V", "displayGuiScreen", "(Ljava/lang/Object;)V" },
+                { Mc17PatchPlan.MC_GUI_SCREEN, "doesGuiPauseGame", "()Z", "doesGuiPauseGame", "()Z" },
+            }
+        );
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_CLIENT_TICK | HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_INPUT;
+        final int[] inputOut = new int[1];
+        final AtomicInteger inputDispatches = new AtomicInteger();
+        final boolean[] closeOnTick = new boolean[1];
+        final boolean[] closeOnFrame = new boolean[1];
+        final int[] tickOut = new int[1];
+        final int[] frameOut = new int[1];
+        final HostCoreRuntime rt = new HostCoreRuntime(
+            b, tmpRoot.resolve("guard-17"), HostAbi.MC_1_7_10, true, false, false);
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_INPUT) {
+                    inputDispatches.incrementAndGet();
+                    return inputOut[0];
+                }
+                if (hookBit == HostAbi.HOOK_CLIENT_TICK) {
+                    if (closeOnTick[0]) {
+                        closeOnTick[0] = false;
+                        pushCloseScreenCmd17(rt);
+                    }
+                    return tickOut[0];
+                }
+                if (hookBit == HostAbi.HOOK_FRAME_BEGIN) {
+                    if (closeOnFrame[0]) {
+                        closeOnFrame[0] = false;
+                        pushCloseScreenCmd17(rt);
+                    }
+                    return frameOut[0];
+                }
+                return 0;
+            }
+        };
+        MinecraftAdapter17 ad = null;
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            ad = new MinecraftAdapter17(rt);
+            FakeLwjgl2 lwjgl = new FakeLwjgl2();
+            ad.setLwjgl2Backend(lwjgl);
+            ad.install();
+            GuardMc17 mc = new GuardMc17();
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+
+            // 1. LWJGL 2 KEY_NUMPADENTER (0x9C) maps to GLFW KPEnter (335).
+            int kpWord = 335 >>> 6;
+            long kpBit = 1L << (335 & 63);
+            lwjgl.keysDown[0x9C] = true;
+            ad.pollInput();
+            check((rt.hostFrame().getLong(HostAbi.HF_KEY_BITMAP + (long) kpWord * 8L) & kpBit) != 0L,
+                "1.7.10 0x9C maps to GLFW KPEnter (335)");
+            lwjgl.keysDown[0x9C] = false;
+            ad.pollInput();
+            check((rt.hostFrame().getLong(HostAbi.HF_KEY_BITMAP + (long) kpWord * 8L) & kpBit) == 0L,
+                "1.7.10 0x9C release clears GLFW KPEnter (335)");
+
+            // 2. HOOK_INPUT OUT_CANCEL_EVENT keeps Marrow screen open on direct Escape press.
+            PauseScreen17 fakeCursor = new PauseScreen17(false);
+            java.lang.reflect.Field fCursor = MinecraftAdapter17.class.getDeclaredField("cursorScreen");
+            fCursor.setAccessible(true);
+            fCursor.set(ad, fakeCursor);
+
+            ad.onOpenScreen(0, 5, 0, 0L, true);
+            check(ad.isMarrowScreenOpen(), "1.7.10 Marrow screen opened");
+            check(mc.currentScreen == fakeCursor, "1.7.10 cursorScreen shown on open");
+
+            inputOut[0] = HostAbi.OUT_CANCEL_EVENT;
+            int beforeIn = inputDispatches.get();
+            lwjgl.keysDown[0x01] = true;
+            ad.pollInput();
+            check(inputDispatches.get() > beforeIn, "1.7.10 Escape dispatches HOOK_INPUT");
+            check(ad.isMarrowScreenOpen(), "1.7.10 OUT_CANCEL_EVENT keeps Marrow screen open on Escape");
+            lwjgl.keysDown[0x01] = false;
+            ad.pollInput();
+
+            inputOut[0] = 0;
+            lwjgl.keysDown[0x01] = true;
+            ad.pollInput();
+            check(!ad.isMarrowScreenOpen(), "1.7.10 uncancelled Escape closes Marrow screen");
+            lwjgl.keysDown[0x01] = false;
+            ad.pollInput();
+
+            // 3. HOOK_INPUT OUT_CANCEL_EVENT restores cursorScreen when vanilla dismisses it without Escape press.
+            ad.onOpenScreen(0, 6, 0, 0L, true);
+            check(mc.currentScreen == fakeCursor, "1.7.10 cursorScreen shown for dismiss test");
+            mc.currentScreen = null;
+            inputOut[0] = HostAbi.OUT_CANCEL_EVENT;
+            beforeIn = inputDispatches.get();
+            ad.pollInput();
+            check(inputDispatches.get() > beforeIn, "1.7.10 dismissed cursorScreen dispatches HOOK_INPUT");
+            check(ad.isMarrowScreenOpen(), "1.7.10 OUT_CANCEL_EVENT keeps Marrow screen open after cursorScreen dismiss");
+            check(mc.currentScreen == fakeCursor, "1.7.10 OUT_CANCEL_EVENT restores cursorScreen");
+
+            mc.currentScreen = null;
+            inputOut[0] = 0;
+            ad.pollInput();
+            check(!ad.isMarrowScreenOpen(), "1.7.10 uncancelled cursorScreen dismiss closes Marrow screen");
+
+            // 4. Closing Marrow screen during onTick / onFrameBegin suppresses same-tick synthetic Escape tap.
+            int escWord = InputDpiNormalizer.KEY_ESCAPE >>> 6;
+            long escBit = 1L << (InputDpiNormalizer.KEY_ESCAPE & 63);
+            mc.currentScreen = null;
+            ad.onOpenScreen(0, 7, 0, 0L, true);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            closeOnTick[0] = true;
+            tickOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            check(!ad.isMarrowScreenOpen(), "1.7.10 tick CMD_OPEN_SCREEN(0) closed Marrow screen");
+            checkEq(0, mc.displayInGameMenuCalls, "1.7.10 closing tick does not leak Escape into pause menu");
+
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            tickOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            checkEq(1, mc.displayInGameMenuCalls, "1.7.10 subsequent Escape tap opens pause menu when closed");
+
+            ad.onOpenScreen(0, 8, 0, 0L, true);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            tickOut[0] = 0;
+            ad.onTick(mc, HostAbi.MC_1_7_10);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, escBit);
+            closeOnFrame[0] = true;
+            frameOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            ad.onFrameBegin(mc);
+            check(!ad.isMarrowScreenOpen(), "1.7.10 frame CMD_OPEN_SCREEN(0) closed Marrow screen");
+            checkEq(1, mc.displayInGameMenuCalls, "1.7.10 closing frame does not leak Escape into pause menu");
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) escWord * 8L, 0L);
+            frameOut[0] = 0;
+
+            // 5. ui.mc_pause_screen tracks GuiScreen.doesGuiPauseGame and ignores cursorScreen.
+            mc.currentScreen = new PauseScreen17(true);
+            ad.onFrameBegin(mc);
+            check("1".equals(b.configs.get("ui.mc_pause_screen")), "1.7.10 pause screen sets ui.mc_pause_screen=1");
+            int cfgCalls = b.setConfigCalls.get();
+            ad.onFrameBegin(mc);
+            checkEq(cfgCalls, b.setConfigCalls.get(), "1.7.10 steady pause screen does not re-emit config");
+            mc.currentScreen = new PauseScreen17(false);
+            ad.onFrameBegin(mc);
+            check("0".equals(b.configs.get("ui.mc_pause_screen")), "1.7.10 non-pause screen sets ui.mc_pause_screen=0");
+            mc.currentScreen = fakeCursor;
+            ad.onFrameBegin(mc);
+            check("0".equals(b.configs.get("ui.mc_pause_screen")), "1.7.10 cursorScreen keeps ui.mc_pause_screen=0");
+            mc.currentScreen = null;
+        } finally {
+            if (ad != null) {
+                ad.uninstall();
+            }
+            rt.shutdown();
+        }
+
+        // 6. Unmapped doesGuiPauseGame leaves ui.mc_pause_screen unset.
+        MockBackend bUn = new MockBackend();
+        HostCoreRuntime rtUn = new HostCoreRuntime(
+            bUn, tmpRoot.resolve("guard-17-un"), HostAbi.MC_1_7_10, true, false, false);
+        MinecraftAdapter17 adUn = null;
+        try {
+            rtUn.loadMappings(buildV13Mvmap17(
+                new String[][] { { Mc17PatchPlan.MC_MINECRAFT, cMc } },
+                new String[][] { { Mc17PatchPlan.MC_MINECRAFT, "currentScreen", "currentScreen", "Ljava/lang/Object;" } },
+                new String[0][]));
+            rtUn.init(0L);
+            adUn = new MinecraftAdapter17(rtUn);
+            adUn.setLwjgl2Backend(new FakeLwjgl2());
+            GuardMc17 mcUn = new GuardMc17();
+            mcUn.currentScreen = new PauseScreen17(true);
+            adUn.onInit(mcUn, HostAbi.MC_1_7_10);
+            adUn.onFrameBegin(mcUn);
+            check(!bUn.configs.containsKey("ui.mc_pause_screen"), "1.7.10 unmapped doesGuiPauseGame is no-op");
+        } finally {
+            if (adUn != null) {
+                adUn.uninstall();
+            }
+            rtUn.shutdown();
+        }
+
+        // 7. portStore cleared on server replacement and on cross-world handleWorldLoad before onWorldLoad.
+        String cSrv = V20Server17.class.getName().replace('.', '/');
+        byte[] mvSrv = buildV13Mvmap17(
+            new String[][] { { "net/minecraft/server/MinecraftServer", cSrv } },
+            new String[][] { { "net/minecraft/server/MinecraftServer", "anvilFile", "anvilFile", "Ljava/io/File;" } },
+            new String[0][]);
+        Path saves = tmpRoot.resolve("portstore-17-saves");
+        Path worldA = saves.resolve("world");
+        Path worldB = saves.resolve("world_b");
+        Files.createDirectories(worldA);
+        Files.createDirectories(worldB);
+        MockBackend bPs = new MockBackend();
+        bPs.hooksMask = HostAbi.HOOK_WORLD_LOAD;
+        final HostCoreRuntime rtPs = new HostCoreRuntime(
+            bPs, worldA, HostAbi.MC_1_7_10, true, false, false);
+        final Boolean[] emptyAtLoad = new Boolean[1];
+        bPs.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_WORLD_LOAD) {
+                    emptyAtLoad[0] = Boolean.valueOf(rtPs.portStore().getPort(0, 2, 64, 3, 0) == null);
+                }
+                return 0;
+            }
+        };
+        try {
+            rtPs.loadMappings(mvSrv);
+            rtPs.init(0L);
+            MinecraftAdapter17 adPs = new MinecraftAdapter17(rtPs);
+            V20Server17 srvA = new V20Server17(saves.toFile());
+            V20Server17 srvB = new V20Server17(saves.toFile());
+
+            adPs.handleWorldLoad(srvA, worldA);
+            rtPs.portStore().syncPortFromLe(0, 2, 64, 3, 0, 1, new byte[0], 0, 0);
+            check(rtPs.portStore().getPort(0, 2, 64, 3, 0) != null, "1.7.10 portStore populated on srvA/worldA");
+
+            // Server replacement clears portStore.
+            adPs.handleWorldLoad(srvB, worldA);
+            check(rtPs.portStore().getPort(0, 2, 64, 3, 0) == null,
+                "1.7.10 resetForReplacedServer clears stale portStore snapshot");
+
+            // Same server switching to a different world directory clears portStore before HOOK_WORLD_LOAD.
+            rtPs.portStore().syncPortFromLe(0, 2, 64, 3, 0, 1, new byte[0], 0, 0);
+            emptyAtLoad[0] = null;
+            adPs.handleWorldLoad(srvB, worldB);
+            check(Boolean.TRUE.equals(emptyAtLoad[0]),
+                "1.7.10 handleWorldLoad clears stale portStore before rt.onWorldLoad");
+            check(rtPs.portStore().getPort(0, 2, 64, 3, 0) == null,
+                "1.7.10 portStore stays empty after switching to worldB");
+        } finally {
+            rtPs.shutdown();
         }
     }
 
