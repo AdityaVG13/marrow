@@ -1235,6 +1235,26 @@ priv fn bab_pjoin_plat(platform: str, base: str, child: str) -> str {
     bytes_to_str_lossy(b)
 }
 
+priv fn bab_strip_win_verbatim_fwd(fwd: str) -> str {
+    if fwd.len() >= 8u64
+        && fwd.starts_with("//?/")
+        && sw_ascii_lower_byte(fwd.byte(4u64)) == 'u'
+        && sw_ascii_lower_byte(fwd.byte(5u64)) == 'n'
+        && sw_ascii_lower_byte(fwd.byte(6u64)) == 'c'
+        && fwd.byte(7u64) == '/'
+    {
+        return "//${fwd[8u64..fwd.len()]}"
+    }
+    if fwd.len() >= 6u64
+        && fwd.starts_with("//?/")
+        && cli_ascii_is_alpha(fwd.byte(4u64))
+        && fwd.byte(5u64) == ':'
+    {
+        return fwd[4u64..fwd.len()].clone()
+    }
+    fwd.clone()
+}
+
 priv fn bab_norm_path_plat(raw: str, platform: str) -> Result<str, str> {
     if bab_contains_nul(raw) {
         return .Err("Path contains NUL byte")
@@ -1243,7 +1263,8 @@ priv fn bab_norm_path_plat(raw: str, platform: str) -> Result<str, str> {
     if work.len() == 0u64 {
         return .Err("Path must be non-empty")
     }
-    let fwd: str = bab_replace_char(work, '\\', '/')
+    let raw_fwd: str = bab_replace_char(work, '\\', '/')
+    let fwd: str = if platform == "win32" { bab_strip_win_verbatim_fwd(raw_fwd) } else { move raw_fwd }
     let root: str = ""
     let rest: str = fwd.clone()
     if platform == "win32" {
@@ -1256,12 +1277,40 @@ priv fn bab_norm_path_plat(raw: str, platform: str) -> Result<str, str> {
             }
             rest = fwd[start..fwd.len()].clone()
         } else if fwd.starts_with("//") {
-            root = "//"
             let start: u64 = 2u64
             while start < fwd.len() && fwd.byte(start) == '/' {
                 start += 1u64
             }
-            rest = fwd[start..fwd.len()].clone()
+            if start >= fwd.len() {
+                root = "//"
+                rest = ""
+            } else {
+                let srv_end: u64 = start
+                while srv_end < fwd.len() && fwd.byte(srv_end) != '/' {
+                    srv_end += 1u64
+                }
+                let srv: str = bab_lower(fwd[start..srv_end])
+                let sh_start: u64 = srv_end
+                while sh_start < fwd.len() && fwd.byte(sh_start) == '/' {
+                    sh_start += 1u64
+                }
+                if sh_start >= fwd.len() {
+                    root = "//${srv}/"
+                    rest = ""
+                } else {
+                    let sh_end: u64 = sh_start
+                    while sh_end < fwd.len() && fwd.byte(sh_end) != '/' {
+                        sh_end += 1u64
+                    }
+                    let sh: str = bab_lower(fwd[sh_start..sh_end])
+                    let tail_start: u64 = sh_end
+                    while tail_start < fwd.len() && fwd.byte(tail_start) == '/' {
+                        tail_start += 1u64
+                    }
+                    root = "//${srv}/${sh}/"
+                    rest = fwd[tail_start..fwd.len()].clone()
+                }
+            }
         } else if fwd.starts_with("/") {
             root = "/"
             rest = fwd[1u64..fwd.len()].clone()
@@ -1317,8 +1366,30 @@ priv fn bab_is_fs_root_norm(norm: str, platform: str) -> bool {
     if norm == "/" || norm == "//" {
         return true
     }
-    if platform == "win32" && norm.len() == 3u64 && cli_ascii_is_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' && norm.byte(2u64) == '/' {
-        return true
+    if platform == "win32" {
+        if norm.len() == 3u64 && cli_ascii_is_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' && norm.byte(2u64) == '/' {
+            return true
+        }
+        if norm.starts_with("//") {
+            let segs: u64 = 0u64
+            let i: u64 = 2u64
+            while i < norm.len() {
+                while i < norm.len() && norm.byte(i) == '/' {
+                    i += 1u64
+                }
+                if i >= norm.len() {
+                    break
+                }
+                segs += 1u64
+                if segs > 2u64 {
+                    return false
+                }
+                while i < norm.len() && norm.byte(i) != '/' {
+                    i += 1u64
+                }
+            }
+            return segs <= 2u64
+        }
     }
     false
 }
@@ -2826,29 +2897,27 @@ pub fn bench_ab_assert_safe_game_dir(
     .Ok(())
 }
 
-/// Returns `true` when `path` normalizes to a filesystem root on `platform` (for example `/` or `C:\`).
+/// Returns `true` when `path` normalizes to a filesystem root on `platform`
+/// (for example `/`, `C:\`, or `\\server\share`).
 priv fn bab_is_fs_root_path(path: str, platform: str) -> bool {
-    let cleaned: str = bab_strip_win_verbatim(path)
-    if cleaned.len() == 0u64 {
-        return false
-    }
-    match bab_norm_path_plat(cleaned, platform) {
+    match bab_norm_path_plat(path, platform) {
         .Ok(norm) => bab_is_fs_root_norm(norm, platform),
         .Err(_) => false,
     }
 }
 
 /// Returns `true` when `candidate` should be protected as a local repository root during `gameDir`
-/// overlap checks. Filesystem roots (`/` or `C:\`) are always excluded here because they would reject
-/// every child `gameDir`; `bench_ab_assert_safe_game_dir` still rejects filesystem-root `gameDir` and
-/// `tempRoot` directly. When `MARROW_REPO_ROOT` is unset (`has_env_repo == false`), `candidate` must
-/// contain `workspace.blood` or `.git` so an arbitrary non-repo working directory is not protected.
+/// overlap checks. Filesystem roots (`/`, `C:\`, or `\\server\share`) are always excluded here
+/// because they would reject every child `gameDir`; `bench_ab_assert_safe_game_dir` still rejects
+/// filesystem-root `gameDir` and `tempRoot` directly. When `MARROW_REPO_ROOT` is unset
+/// (`has_env_repo == false`), `candidate` must contain `workspace.blood` or `.git` so an arbitrary
+/// non-repo working directory is not protected.
 priv fn bab_should_protect_local_repo(
     candidate: str,
     has_env_repo: bool,
     platform: str,
 ) -> bool needs { std.sys.Fs } {
-    let cleaned: str = bab_strip_win_verbatim(candidate)
+    let cleaned: str = if platform == "win32" { bab_strip_win_verbatim(candidate) } else { candidate.clone() }
     if cleaned.len() == 0u64 || bab_is_fs_root_path(cleaned, platform) {
         return false
     }
@@ -2874,9 +2943,9 @@ priv struct BabProtectedRootsInput {
 /// `profile_repo_root` and `bench_root` derived from `local_repo` on the local OS.
 priv fn bab_collect_protected_roots(inp: BabProtectedRootsInput) -> Vec<str> needs { std.sys.Fs } {
     let protected: Vec<str> = [inp.prism_root.clone()]
-    let clean_local: str = bab_strip_win_verbatim(inp.local_repo)
-    let clean_prof: str = bab_strip_win_verbatim(inp.profile_repo_root)
-    let clean_bench: str = bab_strip_win_verbatim(inp.bench_root)
+    let clean_local: str = if inp.platform == "win32" { bab_strip_win_verbatim(inp.local_repo) } else { inp.local_repo.clone() }
+    let clean_prof: str = if inp.platform == "win32" { bab_strip_win_verbatim(inp.profile_repo_root) } else { inp.profile_repo_root.clone() }
+    let clean_bench: str = if inp.platform == "win32" { bab_strip_win_verbatim(inp.bench_root) } else { inp.bench_root.clone() }
     let protect_local: bool = inp.is_local_os && bab_should_protect_local_repo(clean_local, inp.has_env_repo, inp.platform)
     let norm_local: str = if clean_local.len() > 0u64 {
         match bab_norm_path_plat(clean_local, inp.platform) { .Ok(v) => v, .Err(_) => "" }
@@ -2914,7 +2983,11 @@ priv fn bab_collect_protected_roots(inp: BabProtectedRootsInput) -> Vec<str> nee
     }
     if protect_local {
         protected.push(clean_local)
-        let clean_local_bench: str = bab_strip_win_verbatim(inp.local_bench_root)
+        let clean_local_bench: str = if inp.platform == "win32" {
+            bab_strip_win_verbatim(inp.local_bench_root)
+        } else {
+            inp.local_bench_root.clone()
+        }
         if clean_local_bench.len() > 0u64 && !bab_is_fs_root_path(clean_local_bench, inp.platform) {
             protected.push(clean_local_bench)
         }
@@ -8335,6 +8408,36 @@ priv fn bab_scale_hint(plan: BenchAbLaunchPlan) -> str {
     }
 }
 
+priv struct BabAgentReq {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+/// Returns the ordered Marrow agent HTTP requests sent before warmup, sampling, and the
+/// verify screenshot to hide the HUD and hand when `--hide-hud` is enabled.
+priv fn bab_marrow_hide_hud_requests(hide_hud: bool) -> Vec<BabAgentReq> {
+    let out: Vec<BabAgentReq> = Vec.new<BabAgentReq>()
+    if hide_hud {
+        out.push(BabAgentReq {
+            method: "POST"
+            path: "/act"
+            body: "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
+        })
+        out.push(BabAgentReq {
+            method: "POST"
+            path: "/config"
+            body: "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
+        })
+        out.push(BabAgentReq {
+            method: "POST"
+            path: "/wait"
+            body: "{\"frames\":2,\"timeout_ms\":15000}"
+        })
+    }
+    out
+}
+
 priv fn bab_run_marrow_session(
     move child: std.sys.PipeChild,
     plan: BenchAbLaunchPlan,
@@ -8473,6 +8576,13 @@ priv fn bab_run_marrow_session(
         let _rc: u8 = bab_terminate_child(move child, self_pid)
         out.err = .Some("invalid_resolution: actual ${act} != requested ${item.resolution}${hint}")
         return out
+    }
+
+    let hide_reqs: Vec<BabAgentReq> = bab_marrow_hide_hud_requests(opts.hide_hud)
+    let hi: u64 = 0u64
+    while hi < hide_reqs.len() {
+        let _hr = bab_agent_http(ctrl, hide_reqs[hi].method, hide_reqs[hi].path, hide_reqs[hi].body, 20000u32)
+        hi += 1u64
     }
 
     match bab_agent_http(ctrl, "POST", "/wait", "{\"frames\":${opts.warmup},\"timeout_ms\":60000}", 65000u32) {
@@ -11114,7 +11224,7 @@ priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("  --cooldown-sec <sec>          override inter-trial cooldown (default: 180 on air, else 0)")
     out_line("  --interleave                  accepted for compatibility (interleaving is always on)")
     out_line("  --allow-clouds                leave clouds enabled instead of locking renderClouds off")
-    out_line("  --hide-hud                    pass -Dbench.probe.hideHud=true to bench-probe.jar")
+    out_line("  --hide-hud                    hide HUD via bench-probe.jar or Marrow F1 + hud.hidden")
     out_line("  --hide-hand                   pass -Dbench.probe.hideHand=true to bench-probe.jar")
     out_line("")
     out_line("Paths and overrides:")

@@ -807,6 +807,8 @@ priv struct RtIconResolvedRich {
     pub has_gui: bool
     pub gui: RtIconTransform
     pub is_block: bool
+    pub is_flat_parent: bool
+    pub has_custom_loader: bool
     pub block_kind: gpu.IconBlockKind
     pub used_sep: bool
 }
@@ -875,6 +877,8 @@ priv struct RtGlAux {
     /// Lazily indexed vanilla client JAR for resolving `minecraft:*` textures absent from `.clot` VFS.
     pub mc_jar_loaded: bool
     pub mc_jar_loaded_path: str
+    pub mc_jar_fail_frame: u64
+    pub mc_jar_fail_path: str
     pub mc_jar_raw: std.bytes.Bytes
     pub mc_jar_arch: Option<zip.ZipArchive>
     pub mc_jar_idx: zip.ZipIndex
@@ -959,6 +963,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         pending_vanilla_aliases: Vec.new<(u64, u64)>(),
         mc_jar_loaded: false,
         mc_jar_loaded_path: "",
+        mc_jar_fail_frame: 0u64,
+        mc_jar_fail_path: "",
         mc_jar_raw: std.bytes.Bytes.new(),
         mc_jar_arch: .None,
         mc_jar_idx: zip.ZipIndex.empty(),
@@ -1013,6 +1019,8 @@ priv fn rt_gl_aux_ensure_slot() -> u64 needs { RtC } {
 priv fn rt_gl_aux_clear_mc_jar_cache(mut aux: RtGlAux) {
     aux.mc_jar_loaded = false
     aux.mc_jar_loaded_path = ""
+    aux.mc_jar_fail_frame = 0u64
+    aux.mc_jar_fail_path = ""
     aux.mc_jar_raw = std.bytes.Bytes.new()
     aux.mc_jar_arch = .None
     aux.mc_jar_idx = zip.ZipIndex.empty()
@@ -2643,12 +2651,63 @@ priv fn rt_gl_aux_bind_vanilla_alias(
     false
 }
 
-priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.UiContext) -> u32 {
+priv fn rt_gl_aux_alias_is_mapped(ctx: ui.UiContext, alias_key: u64, use_array: bool) -> bool {
+    if use_array {
+        ui.lookup_item_icon_uv_layer(ctx, alias_key) is .Some(_)
+    } else {
+        ctx.icon_slots.lookup(alias_key) is .Some(_)
+    }
+}
+
+priv fn rt_gl_aux_alias_target_in_atlas(aux: RtGlAux, ctx: ui.UiContext, target_key: u64) -> bool {
+    gpu.ItemIconAtlas.get_entry(aux.icon_atlas, target_key) is .Some(_)
+        || ui.lookup_item_icon_uv_layer(ctx, target_key) is .Some(_)
+        || ctx.icon_slots.lookup(target_key) is .Some(_)
+}
+
+priv fn rt_gl_aux_alias_target_confirmed_missing(aux: RtGlAux, ctx: ui.UiContext, target_key: u64) -> bool {
+    target_key != 0u64
+        && gpu.IconBaker.is_missing_cached(aux.icon_baker, target_key)
+        && !rt_gl_aux_alias_target_in_atlas(aux, ctx, target_key)
+        && !gpu.IconBaker.queue_contains(aux.icon_baker, target_key)
+        && !rt_gl_aux_deferred_evict_contains(aux, target_key)
+}
+
+priv fn rt_gl_aux_prune_missing_pending_aliases(mut aux: RtGlAux, ctx: ui.UiContext, use_array: bool) {
+    let n: u64 = aux.pending_vanilla_aliases.len()
+    if n == 0u64 || aux.pending_migrate_ready {
+        return
+    }
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pair: (u64, u64) = aux.pending_vanilla_aliases[i]
+        let alias_key: u64 = pair.0
+        let target_key: u64 = pair.1
+        if rt_gl_aux_alias_is_mapped(ctx, alias_key, use_array) {
+            let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, alias_key)
+        } else if rt_gl_aux_alias_target_confirmed_missing(aux, ctx, target_key) {
+            gpu.IconBaker.mark_missing(mut aux.icon_baker, alias_key)
+        } else {
+            if w != i {
+                aux.pending_vanilla_aliases[w] = pair
+            }
+            w += 1u64
+        }
+        i += 1u64
+    }
+    aux.pending_vanilla_aliases.truncate(w)
+}
+
+priv fn rt_gl_aux_resolve_pending_vanilla_aliases_mode(
+    mut aux: RtGlAux,
+    mut ctx: ui.UiContext,
+    array_bound: bool,
+) -> u32 {
     let n: u64 = aux.pending_vanilla_aliases.len()
     if n == 0u64 || aux.pending_migrate_ready {
         return 0u32
     }
-    let array_bound: bool = rt_gl_aux_is_atlas_bound(aux, ctx)
     let resolved: u32 = 0u32
     let w: u64 = 0u64
     let i: u64 = 0u64
@@ -2656,15 +2715,12 @@ priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.
         let pair: (u64, u64) = aux.pending_vanilla_aliases[i]
         let alias_key: u64 = pair.0
         let target_key: u64 = pair.1
-        let already_mapped: bool = if array_bound {
-            ui.lookup_item_icon_uv_layer(ctx, alias_key) is .Some(_)
-        } else {
-            ctx.icon_slots.lookup(alias_key) is .Some(_)
-        }
-        if already_mapped {
+        if rt_gl_aux_alias_is_mapped(ctx, alias_key, array_bound) {
             let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, alias_key)
         } else if rt_gl_aux_bind_vanilla_alias(mut aux, mut ctx, alias_key, target_key, array_bound) {
             resolved += 1u32
+        } else if rt_gl_aux_alias_target_confirmed_missing(aux, ctx, target_key) {
+            gpu.IconBaker.mark_missing(mut aux.icon_baker, alias_key)
         } else {
             if w != i {
                 aux.pending_vanilla_aliases[w] = pair
@@ -2677,11 +2733,21 @@ priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.
     resolved
 }
 
+priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.UiContext) -> u32 {
+    if aux.pending_vanilla_aliases.len() == 0u64 || aux.pending_migrate_ready {
+        return 0u32
+    }
+    let array_bound: bool = rt_gl_aux_is_atlas_bound(aux, ctx)
+    rt_gl_aux_resolve_pending_vanilla_aliases_mode(mut aux, mut ctx, array_bound)
+}
+
 priv fn rt_gl_aux_requeue_pending_alias_targets(mut aux: RtGlAux, ctx: ui.UiContext) {
-    let n: u64 = aux.pending_vanilla_aliases.len()
-    if n == 0u64 || aux.pending_migrate_ready {
+    if aux.pending_vanilla_aliases.len() == 0u64 || aux.pending_migrate_ready {
         return
     }
+    let array_bound: bool = rt_gl_aux_is_atlas_bound(aux, ctx)
+    rt_gl_aux_prune_missing_pending_aliases(mut aux, ctx, array_bound)
+    let n: u64 = aux.pending_vanilla_aliases.len()
     let seen: Set<u64> = Set.new<u64>()
     let i: u64 = 0u64
     while i < n {
@@ -2690,10 +2756,7 @@ priv fn rt_gl_aux_requeue_pending_alias_targets(mut aux: RtGlAux, ctx: ui.UiCont
         if target_key == 0u64 || !seen.insert(target_key) {
             continue
         }
-        let in_atlas: bool = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, target_key) is .Some(_)
-            || ui.lookup_item_icon_uv_layer(ctx, target_key) is .Some(_)
-            || ctx.icon_slots.lookup(target_key) is .Some(_)
-        if !in_atlas
+        if !rt_gl_aux_alias_target_in_atlas(aux, ctx, target_key)
             && !gpu.IconBaker.queue_contains(aux.icon_baker, target_key)
             && !rt_gl_aux_deferred_evict_contains(aux, target_key)
             && !gpu.IconBaker.is_missing_cached(aux.icon_baker, target_key)
@@ -2733,16 +2796,28 @@ priv fn rt_gl_aux_try_alias_vanilla_icon_status(
     if vkey == 0u64 || vkey == req_key {
         return .None
     }
+    if rt_gl_aux_alias_is_mapped(ctx, req_key, use_array) {
+        rt_gl_aux_remove_pending_alias(mut aux, req_key)
+        let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, req_key)
+        return .Aliased
+    }
     if rt_gl_aux_bind_vanilla_alias(mut aux, mut ctx, req_key, vkey, use_array) {
         rt_gl_aux_remove_pending_alias(mut aux, req_key)
         return .Aliased
     }
-    if rt_gl_aux_record_pending_alias(mut aux, req_key, vkey) {
+    if rt_gl_aux_alias_target_confirmed_missing(aux, ctx, vkey) {
+        rt_gl_aux_remove_pending_alias(mut aux, req_key)
+        gpu.IconBaker.mark_missing(mut aux.icon_baker, req_key)
+        return .None
+    }
+    let recorded: bool = rt_gl_aux_record_pending_alias(mut aux, req_key, vkey)
+    if !recorded {
+        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases_mode(mut aux, mut ctx, use_array)
+        recorded = rt_gl_aux_record_pending_alias(mut aux, req_key, vkey)
+    }
+    if recorded {
         let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, req_key)
-        let in_atlas: bool = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, vkey) is .Some(_)
-            || ui.lookup_item_icon_uv_layer(ctx, vkey) is .Some(_)
-            || ctx.icon_slots.lookup(vkey) is .Some(_)
-        if !in_atlas
+        if !rt_gl_aux_alias_target_in_atlas(aux, ctx, vkey)
             && !gpu.IconBaker.queue_contains(aux.icon_baker, vkey)
             && !rt_gl_aux_deferred_evict_contains(aux, vkey)
             && !gpu.IconBaker.is_missing_cached(aux.icon_baker, vkey)
@@ -3297,6 +3372,8 @@ priv fn rt_icon_clone_rich(src: RtIconResolvedRich) -> RtIconResolvedRich {
         has_gui: src.has_gui,
         gui: src.gui,
         is_block: src.is_block,
+        is_flat_parent: src.is_flat_parent,
+        has_custom_loader: src.has_custom_loader,
         block_kind: src.block_kind,
         used_sep: src.used_sep,
     }
@@ -3361,9 +3438,16 @@ priv fn rt_gl_aux_ensure_mc_jar_loaded(mut aux: RtGlAux, core: RuntimeCore) need
     if aux.mc_jar_loaded && std.bytes.eq(cur_b, loaded_b) {
         return
     }
+    // Limit failed reloads to once per (frame, path) when a live frame index is present,
+    // while leaving frame 0 unthrottled so direct offline lookups recover immediately.
+    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let fail_b: [u8] = aux.mc_jar_fail_path
+    if frame_idx != 0u64 && aux.mc_jar_fail_frame == frame_idx && std.bytes.eq(cur_b, fail_b) {
+        return
+    }
     rt_gl_aux_clear_mc_jar_cache(mut aux)
-    aux.mc_jar_loaded = true
-    aux.mc_jar_loaded_path = core.mc_jar_path.clone()
+    aux.mc_jar_fail_frame = frame_idx
+    aux.mc_jar_fail_path = core.mc_jar_path.clone()
     let jar_data: std.bytes.Bytes = try {
         std.sys.Fs.read_regular_bounded(core.mc_jar_path, RT_MC_JAR_MAX_BYTES)?
     } catch {
@@ -3387,6 +3471,10 @@ priv fn rt_gl_aux_ensure_mc_jar_loaded(mut aux: RtGlAux, core: RuntimeCore) need
     aux.mc_jar_raw = move jar_data
     aux.mc_jar_arch = .Some(move arch)
     aux.mc_jar_idx = move idx
+    aux.mc_jar_loaded = true
+    aux.mc_jar_loaded_path = core.mc_jar_path.clone()
+    aux.mc_jar_fail_frame = 0u64
+    aux.mc_jar_fail_path = ""
 }
 
 priv fn rt_gl_aux_copy_mc_jar_tex(mut aux: RtGlAux, core: RuntimeCore, tex_path: str) -> Option<Vec<u8>> needs {
@@ -3877,7 +3965,8 @@ priv fn rt_icon_try_bake_rich_acc(
             return .Some(move rgba)
         }
     }
-    if !acc.used_sep {
+    let try_flat_layer0: bool = acc.used_sep || (acc.is_flat_parent && !acc.is_block && !acc.has_custom_loader)
+    if !try_flat_layer0 {
         return .None
     }
     let tint: u32 = if tint_rgba == 0u32 { 0xFFFF_FFFFu32 } else { tint_rgba }
@@ -3899,6 +3988,9 @@ priv fn rt_icon_try_bake_rich_acc(
             }
             return .Some(move out)
         }
+    }
+    if !acc.used_sep {
+        return .None
     }
     if acc.is_block {
         let top_keys: [str; 4] = ["top", "up", "end", "panel"]
@@ -3973,7 +4065,11 @@ priv fn rt_icon_resolve_and_bake_node(
         acc.has_gui = true
         acc.gui = arena[ni].gui
     }
+    let loader_b: [u8] = arena[ni].loader
     let is_sep: bool = rt_icon_is_sep_loader(arena[ni].loader.clone())
+    if loader_b.len() > 0u64 && !is_sep {
+        acc.has_custom_loader = true
+    }
     let gui_idx: i32 = arena[ni].gui_idx
     let base_idx: i32 = arena[ni].base_idx
     if is_sep && (gui_idx >= 0i32 || base_idx >= 0i32) {
@@ -3981,9 +4077,11 @@ priv fn rt_icon_resolve_and_bake_node(
             let gui_acc: RtIconResolvedRich = rt_icon_clone_rich(acc)
             gui_acc.used_sep = true
             gui_acc.is_block = false
+            gui_acc.is_flat_parent = false
             gui_acc.has_elements = false
             gui_acc.elements.clear()
             let gui_vis: Vec<u64> = rt_icon_clone_u64_vec(visited)
+            let gui_cache: RtIconTexCache = rt_icon_tex_cache_new()
             if rt_icon_resolve_and_bake_node(
                 mut aux,
                 core,
@@ -3994,7 +4092,7 @@ priv fn rt_icon_resolve_and_bake_node(
                 depth + 1u32,
                 tint_rgba,
                 rtp,
-                mut cache,
+                mut gui_cache,
             ) is .Some(rgba) {
                 return .Some(move rgba)
             }
@@ -4033,6 +4131,7 @@ priv fn rt_icon_resolve_and_bake_node(
         acc.has_elements = true
         acc.elements = rt_icon_clone_elems(arena[ni].elements)
         acc.is_block = true
+        acc.is_flat_parent = false
     }
     let next_ref: str = if arena[ni].parent.len() > 0u64 {
         arena[ni].parent.clone()
@@ -4042,8 +4141,10 @@ priv fn rt_icon_resolve_and_bake_node(
     if next_ref.len() > 0u64 {
         if rt_icon_is_flat_item_parent(next_ref.clone()) && !acc.has_elements {
             acc.is_block = false
+            acc.is_flat_parent = true
         } else if gpu.icon_model_is_block(next_ref.clone()) {
             acc.is_block = true
+            acc.is_flat_parent = false
             acc.block_kind = gpu.icon_block_kind_from_parent(next_ref.clone())
         }
         let vp: str = gpu.icon_res_loc_to_model_path(next_ref)
@@ -4108,7 +4209,6 @@ priv fn rt_gl_aux_try_bake_vfs_model_rich(
 
     let raw_tp: u32 = gpu.icon_sanitize_tile_px(aux.icon_atlas.tile_px)
     let rtp: u32 = if raw_tp > RT_ICON_MODEL_MAX_RASTER_PX { RT_ICON_MODEL_MAX_RASTER_PX } else { raw_tp }
-    let cache: RtIconTexCache = rt_icon_tex_cache_new()
     let ci: u64 = 0u64
     while ci < candidates.len() {
         let vp: str = gpu.icon_res_loc_to_model_path(candidates[ci].clone())
@@ -4135,11 +4235,14 @@ priv fn rt_gl_aux_try_bake_vfs_model_rich(
             has_gui: false,
             gui: rt_icon_default_transform(),
             is_block: ent.kind == gpu.IconEntryKind.Block,
+            is_flat_parent: false,
+            has_custom_loader: false,
             block_kind: gpu.IconBlockKind.CubeAll,
             used_sep: false,
         }
         let visited: Vec<u64> = Vec.new<u64>()
         visited.push(vh)
+        let cache: RtIconTexCache = rt_icon_tex_cache_new()
         if rt_icon_resolve_and_bake_node(
             mut aux,
             core,
@@ -5143,6 +5246,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                 rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                 if !alias_retryable && aux.icon_baker.ready && src_atlas_tex != 0u32 {
                     gpu.IconBaker.mark_missing(mut aux.icon_baker, req_key)
+                    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
                 }
             } else {
                 rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
