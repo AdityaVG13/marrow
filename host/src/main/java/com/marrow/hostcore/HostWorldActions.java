@@ -191,7 +191,9 @@ public final class HostWorldActions {
     private final Object chunkForceLock = new Object();
     private final LinkedHashMap<ChunkForceKey, ChunkForceCommand> pendingChunkForces =
             new LinkedHashMap<ChunkForceKey, ChunkForceCommand>();
-    private int inFlightChunkForces;
+    private final Map<ChunkForceKey, InFlightChunkForce> inFlightChunkForces =
+            new HashMap<ChunkForceKey, InFlightChunkForce>();
+    private long nextChunkForceFlushSeq;
     private long pendingChunkForceClearEpoch;
     private final Object chunkForceOverflowWarnLock = new Object();
     private boolean hasLoggedChunkForceOverflowWarn;
@@ -754,6 +756,16 @@ public final class HostWorldActions {
         }
     }
 
+    private static final class InFlightChunkForce {
+        int count;
+        long latestBatchSeq;
+
+        InFlightChunkForce(long latestBatchSeq) {
+            this.count = 1;
+            this.latestBatchSeq = latestBatchSeq;
+        }
+    }
+
     private enum ChunkForceOutcome {
         APPLIED,
         UNCHANGED,
@@ -1215,8 +1227,35 @@ public final class HostWorldActions {
     /** Returns the number of queued (including in-flight flush) distinct chunk force requests. */
     public int pendingChunkForceCount() {
         synchronized (chunkForceLock) {
-            return pendingChunkForces.size() + inFlightChunkForces;
+            return distinctChunkForceCountLocked();
         }
+    }
+
+    private int distinctChunkForceCountLocked() {
+        int pendingSize = pendingChunkForces.size();
+        int inFlightSize = inFlightChunkForces.size();
+        if (inFlightSize == 0) {
+            return pendingSize;
+        }
+        if (pendingSize == 0) {
+            return inFlightSize;
+        }
+        if (pendingSize <= inFlightSize) {
+            int count = inFlightSize;
+            for (ChunkForceKey key : pendingChunkForces.keySet()) {
+                if (!inFlightChunkForces.containsKey(key)) {
+                    count++;
+                }
+            }
+            return count;
+        }
+        int count = pendingSize;
+        for (ChunkForceKey key : inFlightChunkForces.keySet()) {
+            if (!pendingChunkForces.containsKey(key)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /** Removes all queued chunk force requests and prevents in-flight flushes from requeuing them. */
@@ -3585,13 +3624,13 @@ public final class HostWorldActions {
         int inFlightNow = 0;
         long totalOverflow = 0L;
         synchronized (chunkForceLock) {
-            if (pendingChunkForces.containsKey(key)) {
+            if (pendingChunkForces.containsKey(key) || inFlightChunkForces.containsKey(key)) {
                 pendingChunkForces.put(key, cmd);
                 return true;
             }
             pendingNow = pendingChunkForces.size();
-            inFlightNow = inFlightChunkForces;
-            if (pendingNow + inFlightNow >= MAX_PENDING_CHUNK_FORCES) {
+            inFlightNow = inFlightChunkForces.size();
+            if (distinctChunkForceCountLocked() >= MAX_PENDING_CHUNK_FORCES) {
                 full = true;
                 totalOverflow = pendingChunkForceOverflowCount.incrementAndGet();
             } else {
@@ -3620,23 +3659,54 @@ public final class HostWorldActions {
         if (server == null) {
             return 0;
         }
+        List<ChunkForceKey> batchKeys;
         List<ChunkForceCommand> batch;
         int batchSize;
+        long batchSeq;
         long clearEpoch;
         synchronized (chunkForceLock) {
             if (pendingChunkForces.isEmpty()) {
                 return 0;
             }
             batchSize = pendingChunkForces.size();
+            batchKeys = new ArrayList<ChunkForceKey>(batchSize);
             batch = new ArrayList<ChunkForceCommand>(batchSize);
-            batch.addAll(pendingChunkForces.values());
-            pendingChunkForces.clear();
-            inFlightChunkForces += batchSize;
-            clearEpoch = pendingChunkForceClearEpoch;
+            batchSeq = ++nextChunkForceFlushSeq;
+            boolean registeredAll = false;
+            int registered = 0;
+            try {
+                for (Map.Entry<ChunkForceKey, ChunkForceCommand> entry : pendingChunkForces.entrySet()) {
+                    ChunkForceKey key = entry.getKey();
+                    batchKeys.add(key);
+                    batch.add(entry.getValue());
+                    InFlightChunkForce inflight = inFlightChunkForces.get(key);
+                    if (inflight == null) {
+                        inFlightChunkForces.put(key, new InFlightChunkForce(batchSeq));
+                    } else {
+                        inflight.count++;
+                        inflight.latestBatchSeq = batchSeq;
+                    }
+                    registered++;
+                }
+                pendingChunkForces.clear();
+                clearEpoch = pendingChunkForceClearEpoch;
+                registeredAll = true;
+            } finally {
+                if (!registeredAll) {
+                    for (int i = 0; i < registered; i++) {
+                        ChunkForceKey key = batchKeys.get(i);
+                        InFlightChunkForce inflight = inFlightChunkForces.get(key);
+                        if (inflight != null && --inflight.count <= 0) {
+                            inFlightChunkForces.remove(key);
+                        }
+                    }
+                }
+            }
         }
         int flushed = 0;
         int processed = 0;
-        List<ChunkForceCommand> stillPending = null;
+        boolean[] stillPending = null;
+        int stillPendingCount = 0;
         int overflowCount = 0;
         int overflowDim = 0;
         int overflowCx = 0;
@@ -3668,9 +3738,10 @@ public final class HostWorldActions {
                     processed = i + 1;
                 } else if (outcome == ChunkForceOutcome.UNLOADED) {
                     if (stillPending == null) {
-                        stillPending = new ArrayList<ChunkForceCommand>();
+                        stillPending = new boolean[batchSize];
                     }
-                    stillPending.add(cmd);
+                    stillPending[i] = true;
+                    stillPendingCount++;
                     processed = i + 1;
                 } else {
                     processed = i + 1;
@@ -3678,44 +3749,47 @@ public final class HostWorldActions {
             }
         } finally {
             synchronized (chunkForceLock) {
-                inFlightChunkForces -= batchSize;
+                boolean[] supersededByNewerFlush = null;
+                for (int i = 0; i < batchSize; i++) {
+                    ChunkForceKey key = batchKeys.get(i);
+                    InFlightChunkForce inflight = inFlightChunkForces.get(key);
+                    if (inflight != null) {
+                        if (inflight.latestBatchSeq != batchSeq) {
+                            if (supersededByNewerFlush == null) {
+                                supersededByNewerFlush = new boolean[batchSize];
+                            }
+                            supersededByNewerFlush[i] = true;
+                        }
+                        if (--inflight.count <= 0) {
+                            inFlightChunkForces.remove(key);
+                        }
+                    }
+                }
                 if (pendingChunkForceClearEpoch == clearEpoch) {
                     int remainingUnprocessed = batchSize - processed;
-                    int retainedCount = (stillPending != null ? stillPending.size() : 0) + remainingUnprocessed;
+                    int retainedCount = stillPendingCount + remainingUnprocessed;
                     if (retainedCount > 0) {
                         LinkedHashMap<ChunkForceKey, ChunkForceCommand> merged =
                                 new LinkedHashMap<ChunkForceKey, ChunkForceCommand>();
-                        int newerDistinct = pendingChunkForces.size();
-                        int maxOlder = Math.max(0, MAX_PENDING_CHUNK_FORCES - (newerDistinct + inFlightChunkForces));
-                        int keptOlder = 0;
-                        if (stillPending != null) {
-                            for (int i = 0; i < stillPending.size(); i++) {
-                                ChunkForceCommand cmd = stillPending.get(i);
-                                ChunkForceKey key = new ChunkForceKey(cmd.dim, cmd.cx, cmd.cz);
-                                if (pendingChunkForces.containsKey(key) || merged.containsKey(key)) {
-                                    continue;
-                                }
-                                if (keptOlder < maxOlder) {
-                                    merged.put(key, cmd);
-                                    keptOlder++;
-                                } else {
-                                    overflowDim = cmd.dim;
-                                    overflowCx = cmd.cx;
-                                    overflowCz = cmd.cz;
-                                    totalOverflowAfterRequeue = pendingChunkForceOverflowCount.incrementAndGet();
-                                    overflowCount++;
-                                }
-                            }
-                        }
-                        for (int i = processed; i < batchSize; i++) {
-                            ChunkForceCommand cmd = batch.get(i);
-                            ChunkForceKey key = new ChunkForceKey(cmd.dim, cmd.cx, cmd.cz);
-                            if (pendingChunkForces.containsKey(key) || merged.containsKey(key)) {
+                        int maxNewDistinct =
+                                Math.max(0, MAX_PENDING_CHUNK_FORCES - distinctChunkForceCountLocked());
+                        int addedDistinct = 0;
+                        for (int i = 0; i < batchSize; i++) {
+                            if (i < processed && (stillPending == null || !stillPending[i])) {
                                 continue;
                             }
-                            if (keptOlder < maxOlder) {
+                            ChunkForceKey key = batchKeys.get(i);
+                            if ((supersededByNewerFlush != null && supersededByNewerFlush[i])
+                                    || pendingChunkForces.containsKey(key)
+                                    || merged.containsKey(key)) {
+                                continue;
+                            }
+                            ChunkForceCommand cmd = batch.get(i);
+                            if (inFlightChunkForces.containsKey(key)) {
                                 merged.put(key, cmd);
-                                keptOlder++;
+                            } else if (addedDistinct < maxNewDistinct) {
+                                merged.put(key, cmd);
+                                addedDistinct++;
                             } else {
                                 overflowDim = cmd.dim;
                                 overflowCx = cmd.cx;
@@ -3731,7 +3805,7 @@ public final class HostWorldActions {
                         }
                         if (overflowCount > 0) {
                             pendingAfterRequeue = pendingChunkForces.size();
-                            inFlightAfterRequeue = inFlightChunkForces;
+                            inFlightAfterRequeue = inFlightChunkForces.size();
                         }
                     }
                 }

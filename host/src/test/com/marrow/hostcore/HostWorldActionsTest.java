@@ -39,9 +39,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 /**
@@ -1039,6 +1041,7 @@ public final class HostWorldActionsTest {
         testUnifiedDispatch();
         testDropBatchUnresolvedCapRetention();
         testChunkForce();
+        testChunkForceFullFlushOverwriteAndConcurrency();
         testEntityLifecycle();
 
         System.out.println("[HostWorldActionsTest] passed=" + passed + " failed=" + failed);
@@ -3419,6 +3422,366 @@ public final class HostWorldActionsTest {
         check(caughtFlushVme, "flushPendingChunkForces propagates VirtualMachineError");
         checkEq(2, actQ.pendingChunkForceCount(), "unprocessed entries retained after VME in flush");
         actQ.clearPendingChunkForces();
+    }
+
+    private static void testChunkForceFullFlushOverwriteAndConcurrency() throws Exception {
+        final SymbolTable sym21 = buildSym21WithWorldOps(true, true, true);
+        final ClassLoader cl = loader();
+        final int cap = HostWorldActions.MAX_PENDING_CHUNK_FORCES;
+
+        // 1. Full 4096-entry flush paused on unloaded dimension: overwriting in-flight keys succeeds
+        //    without consuming an extra slot, while a 4097th distinct key is rejected and the newer
+        //    force=false values survive requeue (and in-flight keys are cleared in finally).
+        {
+            final StubModServer srv = new StubModServer();
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            for (int i = 0; i < cap; i++) {
+                if (!act.enqueueChunkForce(ChunkForceCommand.of(1, i, 0, true))) {
+                    check(false, "full-flush enqueue failed at i=" + i);
+                    break;
+                }
+            }
+            checkEq(cap, act.pendingChunkForceCount(), "full-flush initial count is cap");
+
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce = new AtomicBoolean(false);
+            final AtomicInteger flushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            srv.onLevelFor = new Runnable() {
+                @Override
+                public void run() {
+                    if (pausedOnce.compareAndSet(false, true)) {
+                        entered.countDown();
+                        try {
+                            if (!resume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out waiting to resume full flush"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread flushThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        flushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        entered.countDown();
+                    }
+                }
+            }, "hwa-cf-full-flush");
+            flushThread.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), "full flush entered levelFor");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 0, 0, false)),
+                        "overwrite first in-flight key accepted at cap");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 2048, 0, false)),
+                        "overwrite middle in-flight key accepted at cap");
+                checkEq(cap, act.pendingChunkForceCount(), "distinct count remains cap after in-flight overwrites");
+                checkEq(0L, act.pendingChunkForceOverflowCount(), "no overflow on in-flight overwrites");
+                check(!act.enqueueChunkForce(ChunkForceCommand.of(1, cap, 0, true)),
+                        "new 4097th distinct key rejected while full flush is in flight");
+                checkEq(cap, act.pendingChunkForceCount(), "distinct count remains cap after 4097th rejection");
+                checkEq(1L, act.pendingChunkForceOverflowCount(), "overflow incremented for 4097th key");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 2048, 0, true)),
+                        "re-overwrite pending key to true while in flight accepted");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 2048, 0, false)),
+                        "re-overwrite pending key back to false while in flight accepted");
+                checkEq(cap, act.pendingChunkForceCount(), "distinct count remains cap after repeated overwrites");
+            } finally {
+                resume.countDown();
+            }
+            flushThread.join(5000L);
+            srv.onLevelFor = null;
+            check(!flushThread.isAlive(), "full flush thread exited");
+            check(err.get() == null, "full flush thread error: " + err.get());
+            checkEq(0, flushed.get(), "unloaded full flush applied 0 entries");
+            checkEq(cap, act.pendingChunkForceCount(), "all 4096 distinct keys retained after unloaded flush");
+            checkEq(1L, act.pendingChunkForceOverflowCount(), "no requeue overflow after unloaded flush");
+
+            StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
+            srv.putLevel(end);
+            checkEq(cap, act.flushPendingChunkForces(srv), "all 4096 entries applied once end loads");
+            checkEq(0, act.pendingChunkForceCount(), "queue empty after end loads and flushes");
+            checkEq(cap - 2, end.forcedChunks.size(), "two overwritten keys stayed unforced");
+            check(!end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(0, 0))),
+                    "key (0,0) delivered newer force=false");
+            check(!end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(2048, 0))),
+                    "key (2048,0) delivered newer force=false");
+            check(end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(1, 0))),
+                    "untouched key (1,0) delivered force=true");
+            check(end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(cap - 1, 0))),
+                    "untouched key (4095,0) delivered force=true");
+            check(act.enqueueChunkForce(ChunkForceCommand.of(1, cap, 0, true)),
+                    "new key accepted after in-flight set cleared in finally");
+            act.clearPendingChunkForces();
+        }
+
+        // 2. Overlapping concurrent flush (newer Flush B finishes unloaded while older Flush A is paused):
+        //    newer force=false is retained without extra slot usage and is not overwritten when A finishes.
+        {
+            final StubModServer srv = new StubModServer();
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            for (int i = 0; i < cap; i++) {
+                act.enqueueChunkForce(ChunkForceCommand.of(1, i, 0, true));
+            }
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicReference<Thread> aRef = new AtomicReference<Thread>();
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            srv.onLevelFor = new Runnable() {
+                @Override
+                public void run() {
+                    if (Thread.currentThread() == aRef.get() && aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 2)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        act.flushPendingChunkForces(srv);
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-overlap-a1");
+            aRef.set(threadA);
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "overlap case 2: Flush A entered");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 5, 0, false)),
+                        "overlap case 2: overwrite (1,5,0) to false accepted");
+                checkEq(0, act.flushPendingChunkForces(srv),
+                        "overlap case 2: Flush B returns 0 while end unloaded");
+                checkEq(cap, act.pendingChunkForceCount(),
+                        "overlap case 2: count stays cap after Flush B finishes");
+                checkEq(0L, act.pendingChunkForceOverflowCount(),
+                        "overlap case 2: no overflow after Flush B requeues over in-flight A");
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            srv.onLevelFor = null;
+            check(!threadA.isAlive() && err.get() == null, "overlap case 2: Flush A exited cleanly");
+            checkEq(cap, act.pendingChunkForceCount(), "overlap case 2: count stays cap after Flush A finishes");
+            checkEq(0L, act.pendingChunkForceOverflowCount(), "overlap case 2: no overflow after Flush A");
+
+            StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
+            srv.putLevel(end);
+            checkEq(cap, act.flushPendingChunkForces(srv), "overlap case 2: flush applies all 4096");
+            checkEq(cap - 1, end.forcedChunks.size(), "overlap case 2: (1,5,0) stayed unforced");
+            check(!end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(5, 0))),
+                    "overlap case 2: newer Flush B force=false won over older Flush A");
+        }
+
+        // 3. Overlapping concurrent flush (older Flush A finishes unloaded while newer Flush B is paused):
+        //    Flush A must not requeue stale force=true for a key currently in flight in newer Flush B.
+        {
+            final StubModServer srv = new StubModServer();
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            for (int i = 0; i < cap; i++) {
+                act.enqueueChunkForce(ChunkForceCommand.of(1, i, 0, true));
+            }
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final CountDownLatch bEntered = new CountDownLatch(1);
+            final CountDownLatch bResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicBoolean bPaused = new AtomicBoolean(false);
+            final AtomicReference<Thread> aRef = new AtomicReference<Thread>();
+            final AtomicReference<Thread> bRef = new AtomicReference<Thread>();
+            final AtomicInteger bFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            srv.onLevelFor = new Runnable() {
+                @Override
+                public void run() {
+                    Thread cur = Thread.currentThread();
+                    if (cur == aRef.get() && aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 3)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    } else if (cur == bRef.get() && bPaused.compareAndSet(false, true)) {
+                        bEntered.countDown();
+                        try {
+                            if (!bResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush B (case 3)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        act.flushPendingChunkForces(srv);
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-overlap-a2");
+            Thread threadB = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        bFlushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        bEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-overlap-b2");
+            aRef.set(threadA);
+            bRef.set(threadB);
+            threadA.start();
+            StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush A entered");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, 7, 0, false)),
+                        "overlap case 3: overwrite (1,7,0) to false accepted");
+                threadB.start();
+                check(bEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush B entered");
+                aResume.countDown();
+                threadA.join(5000L);
+                check(!threadA.isAlive(), "overlap case 3: Flush A exited before Flush B resumed");
+                checkEq(cap, act.pendingChunkForceCount(),
+                        "overlap case 3: count is 4096 (4095 pending + 1 in-flight B)");
+                checkEq(0L, act.pendingChunkForceOverflowCount(), "overlap case 3: no overflow");
+                srv.putLevel(end);
+            } finally {
+                aResume.countDown();
+                bResume.countDown();
+            }
+            threadB.join(5000L);
+            srv.onLevelFor = null;
+            check(!threadB.isAlive() && err.get() == null, "overlap case 3: Flush B exited cleanly");
+            checkEq(1, bFlushed.get(), "overlap case 3: Flush B applied newer (1,7,0,false)");
+            checkEq(cap - 1, act.pendingChunkForceCount(),
+                    "overlap case 3: 4095 remaining keys pending (stale 7 not requeued)");
+            checkEq(cap - 1, act.flushPendingChunkForces(srv), "overlap case 3: flush remaining 4095");
+            checkEq(0, act.pendingChunkForceCount(), "overlap case 3: queue empty");
+            checkEq(cap - 1, end.forcedChunks.size(), "overlap case 3: (1,7,0) not forced");
+            check(!end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(7, 0))),
+                    "overlap case 3: stale (1,7,0,true) was never requeued");
+        }
+
+        // 4. VirtualMachineError during full flush after in-flight overwrite clears in-flight tracking
+        //    in finally and retains the newer overwritten value without overflow.
+        {
+            final StubModServer srv = new StubModServer();
+            final StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            for (int i = 0; i < cap; i++) {
+                act.enqueueChunkForce(ChunkForceCommand.of(0, i, 0, true));
+            }
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce = new AtomicBoolean(false);
+            final AtomicBoolean caughtOom = new AtomicBoolean(false);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            ow.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (pausedOnce.compareAndSet(false, true)) {
+                        entered.countDown();
+                        try {
+                            if (!resume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming VME flush"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                        throw new OutOfMemoryError("sim full flush oom");
+                    }
+                }
+            };
+            Thread vmeThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        act.flushPendingChunkForces(srv);
+                    } catch (OutOfMemoryError expected) {
+                        caughtOom.set(true);
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        entered.countDown();
+                    }
+                }
+            }, "hwa-cf-vme-flush");
+            vmeThread.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), "vme full flush entered forceChunk");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 1, 0, false)),
+                        "vme full flush overwrite (0,1,0) to false accepted");
+                check(!act.enqueueChunkForce(ChunkForceCommand.of(0, cap, 0, true)),
+                        "vme full flush rejects 4097th key");
+            } finally {
+                resume.countDown();
+            }
+            vmeThread.join(5000L);
+            ow.onForceChunk = null;
+            check(!vmeThread.isAlive() && err.get() == null, "vme full flush thread exited cleanly");
+            check(caughtOom.get(), "vme full flush propagated OutOfMemoryError");
+            checkEq(cap, act.pendingChunkForceCount(), "vme full flush retained 4096 distinct keys");
+            checkEq(1L, act.pendingChunkForceOverflowCount(), "vme full flush had no requeue overflow");
+            checkEq(cap, act.flushPendingChunkForces(srv), "post-vme flush applies all 4096");
+            checkEq(0, act.pendingChunkForceCount(), "post-vme queue empty");
+            checkEq(cap - 1, ow.forcedChunks.size(), "post-vme overwritten key (0,1,0) stayed unforced");
+            check(!ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(1, 0))),
+                    "post-vme key (0,1,0) delivered newer force=false");
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, cap, 0, true)),
+                    "post-vme in-flight tracking cleared so new key is accepted");
+            act.clearPendingChunkForces();
+        }
     }
 
     private static void testEntityLifecycle() throws Exception {
