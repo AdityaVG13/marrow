@@ -1766,6 +1766,48 @@ priv fn try_parse_legacy_lore_list(doc: nbt.NbtDoc, list_node: u32) -> Option<Ve
     .Some(move encoded)
 }
 
+priv fn patch_add_entry_len(total: u64, key_len: u64, payload_len: u64) -> Option<u64> {
+    if key_len == 0u64 || key_len > MAX_KEY_BYTES || payload_len > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let need: u64 = PATCH_ENTRY_HEADER_BYTES + key_len + payload_len
+    if MAX_PATCH_BYTES < total || MAX_PATCH_BYTES - total < need {
+        return .None
+    }
+    .Some(total + need)
+}
+
+priv fn promoted_lore_fits_patch(
+    patch: ComponentPatch,
+    lore_payload_len: u64,
+    has_custom: bool,
+    custom_payload_len: u64,
+) -> bool {
+    let extra_entries: u64 = if has_custom { 2u64 } else { 1u64 }
+    let base_count: u64 = patch.entries.len()
+    if base_count > MAX_PATCH_ENTRIES.to_u64() || MAX_PATCH_ENTRIES.to_u64() - base_count < extra_entries {
+        return false
+    }
+    let total: u64 = PATCH_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < base_count {
+        let plen: u64 = if patch.entries[i].removed { 0u64 } else { patch.entries[i].payload.len() }
+        let .Some(next) = patch_add_entry_len(total, patch.entries[i].key_id.len(), plen) else {
+            return false
+        }
+        total = next
+        i += 1u64
+    }
+    let .Some(with_lore) = patch_add_entry_len(total, KEY_LORE.len(), lore_payload_len) else {
+        return false
+    }
+    if has_custom {
+        patch_add_entry_len(with_lore, KEY_CUSTOM_DATA.len(), custom_payload_len).is_some()
+    } else {
+        true
+    }
+}
+
 priv fn is_numeric_nbt_tag(tag: u8) -> bool {
     tag == nbt.TAG_BYTE
         || tag == nbt.TAG_SHORT
@@ -1784,9 +1826,10 @@ priv fn is_numeric_nbt_tag(tag: u8) -> bool {
 /// Pass an empty `tag_nbt` slice when `ItemStack.stackTagCompound` is absent. Maps `damage`,
 /// `Unbreakable`, `display.Name`, `display.Lore`, `display.color`, `ench`,
 /// `StoredEnchantments` (both numeric and string IDs), `Energy`, `Fluid`, and
-/// `BlockEntityTag`, preserving all remaining keys (including extra `display` sub-keys)
-/// inside canonically sorted `minecraft:custom_data`. Returns `.None` if `tag_nbt` is
-/// malformed, exceeds size/depth/node bounds, or contains trailing bytes.
+/// `BlockEntityTag`, preserving all remaining keys (including extra `display` sub-keys
+/// and `display.Lore` when promoting it alongside other entries would exceed
+/// `MAX_PATCH_BYTES`) inside canonically sorted `minecraft:custom_data`. Returns `.None`
+/// if `tag_nbt` is malformed, exceeds size/depth/node bounds, or contains trailing bytes.
 pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
     let patch: ComponentPatch = ComponentPatch.new()
     if damage != 0i32 {
@@ -1805,6 +1848,8 @@ pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
 
     let custom_doc: nbt.NbtDoc = nbt.NbtDoc.new()
     let has_custom: bool = false
+    let pending_lore_node: u32 = nbt.NO_NODE
+    let pending_lore_bytes: Option<Vec<u8>> = .None
     let root_work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
     let span: (u64, u64) = gather_children(doc, doc.root, true, mut root_work)
     let i: u64 = span.0
@@ -1847,7 +1892,8 @@ pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
                 } else if std.bytes.eq(dkey, "Lore") && dtag == nbt.TAG_LIST {
                     match try_parse_legacy_lore_list(doc, dnid) {
                         .Some(lbytes) => {
-                            ComponentPatch.set_key(mut patch, KEY_LORE, lbytes.view_of())
+                            pending_lore_node = dnid
+                            pending_lore_bytes = .Some(move lbytes)
                             dhandled = true
                         },
                         .None => {},
@@ -1929,9 +1975,35 @@ pub fn from_legacy_1710(damage: i32, tag_nbt: [u8]) -> Option<ComponentPatch> {
         i += 1u64
     }
 
-    if has_custom {
-        let cbytes: Vec<u8> = nbt.encode_nbt(custom_doc)
-        ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
+    match pending_lore_bytes {
+        .Some(lbytes) => {
+            let base_custom: Vec<u8> = if has_custom {
+                nbt.encode_nbt(custom_doc)
+            } else {
+                Vec.new<u8>()
+            }
+            if promoted_lore_fits_patch(patch, lbytes.len(), has_custom, base_custom.len()) {
+                ComponentPatch.set_key(mut patch, KEY_LORE, lbytes.view_of())
+                if has_custom {
+                    ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, base_custom.view_of())
+                }
+            } else {
+                let disp_node: u32 = ensure_display_compound(mut custom_doc)
+                if !copy_nbt_field_into(doc, pending_lore_node, mut custom_doc, disp_node, "Lore") {
+                    return .None
+                }
+                let .Some(cbytes) = encode_compound_canonical(custom_doc, custom_doc.root) else {
+                    return .None
+                }
+                ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
+            }
+        },
+        .None => {
+            if has_custom {
+                let cbytes: Vec<u8> = nbt.encode_nbt(custom_doc)
+                ComponentPatch.set_key(mut patch, KEY_CUSTOM_DATA, cbytes.view_of())
+            }
+        },
     }
 
     .Some(move patch)

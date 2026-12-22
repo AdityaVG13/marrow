@@ -1553,3 +1553,112 @@ test "component_legacy_lore_exact_mcp1_overhead_boundary" {
     assert over_mcp1.len() <= MAX_PATCH_BYTES
     assert is_valid_canonical_patch(over_mcp1.view_of())
 }
+
+priv fn ct_build_lore_nbt_64(
+    last_line_len: u64,
+    with_extra: bool,
+    with_color: bool,
+    reversed: bool,
+) -> Option<(Vec<u8>, Vec<str>)> {
+    let lines: Vec<str> = Vec.with_capacity<str>(64u64)
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let disp: u32 = nbt.NbtDoc.new_compound(mut doc)
+    let lore_list: u32 = nbt.NbtDoc.new_list(mut doc, nbt.TAG_STRING)
+    let i: u32 = 0u32
+    while i < 63u32 {
+        let .Some(s) = ct_make_ascii_str(16380u64) else { return .None }
+        let sn: u32 = nbt.NbtDoc.new_string(mut doc, s)
+        assert nbt.NbtDoc.list_push(mut doc, lore_list, sn)
+        lines.push(move s)
+        i += 1u32
+    }
+    let .Some(last_line) = ct_make_ascii_str(last_line_len) else { return .None }
+    let last_node: u32 = nbt.NbtDoc.new_string(mut doc, last_line)
+    assert nbt.NbtDoc.list_push(mut doc, lore_list, last_node)
+    lines.push(move last_line)
+    if reversed {
+        if with_color {
+            assert nbt.NbtDoc.put_int(mut doc, disp, "color", 0x112233i32) != nbt.NO_NODE
+        }
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, disp, "Zeta", 2i8) != nbt.NO_NODE
+        }
+        assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore_list)
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, disp, "Alpha", 1i8) != nbt.NO_NODE
+            assert nbt.NbtDoc.put_byte(mut doc, doc.root, "z_tag", 9i8) != nbt.NO_NODE
+        }
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, doc.root, "a_tag", 4i8) != nbt.NO_NODE
+        }
+    } else {
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, doc.root, "a_tag", 4i8) != nbt.NO_NODE
+            assert nbt.NbtDoc.put_byte(mut doc, disp, "Alpha", 1i8) != nbt.NO_NODE
+        }
+        assert nbt.NbtDoc.put_child(mut doc, disp, "Lore", lore_list)
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, disp, "Zeta", 2i8) != nbt.NO_NODE
+        }
+        if with_color {
+            assert nbt.NbtDoc.put_int(mut doc, disp, "color", 0x112233i32) != nbt.NO_NODE
+        }
+        assert nbt.NbtDoc.put_child(mut doc, doc.root, "display", disp)
+        if with_extra {
+            assert nbt.NbtDoc.put_byte(mut doc, doc.root, "z_tag", 9i8) != nbt.NO_NODE
+        }
+    }
+    .Some((nbt.encode_nbt(doc), move lines))
+}
+
+test "component_legacy_lore_accounts_for_other_entries_before_promoting" {
+    // 63 * (4 + 16380) + (4 + 16334) + 4 = 1_048_534 (fits alone with 42 B overhead,
+    // but adding minecraft:damage (36 B) exceeds 1 MiB unless lore stays in custom_data).
+    let .Some((raw_nbt, lines)) = ct_build_lore_nbt_64(16334u64, false, false, false) else { assert false; return }
+    assert encode_lore_payload(lines.view_of()).len() == 1_048_534u64
+    let .Some(patch) = from_legacy_1710(1i32, raw_nbt.view_of()) else { assert false; return }
+    assert !patch.has_key(KEY_LORE)
+    assert patch.has_key(KEY_DAMAGE)
+    assert patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(mcp1) = encode_patch_checked(patch) else { assert false; return }
+    assert mcp1.len() <= MAX_PATCH_BYTES
+    assert is_valid_canonical_patch(mcp1.view_of())
+    let (back_dmg, back_nbt): (i32, Vec<u8>) = to_legacy_1710(patch)
+    assert back_dmg == 1i32 && std.bytes.eq(back_nbt.view_of(), raw_nbt.view_of())
+
+    // Exact promoted boundary with damage = 1 (36 B entry): 16334 - 36 = 16298 promotes cleanly.
+    let .Some((fit_nbt, _)) = ct_build_lore_nbt_64(16298u64, false, false, false) else { assert false; return }
+    let .Some(fit_patch) = from_legacy_1710(1i32, fit_nbt.view_of()) else { assert false; return }
+    assert fit_patch.has_key(KEY_LORE) && fit_patch.has_key(KEY_DAMAGE) && !fit_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(fit_mcp1) = encode_patch_checked(fit_patch) else { assert false; return }
+    assert fit_mcp1.len() == MAX_PATCH_BYTES
+
+    // One byte longer (16299) falls back to custom_data and remains encodable.
+    let .Some((over_nbt, _)) = ct_build_lore_nbt_64(16299u64, false, false, false) else { assert false; return }
+    let .Some(over_patch) = from_legacy_1710(1i32, over_nbt.view_of()) else { assert false; return }
+    assert !over_patch.has_key(KEY_LORE) && over_patch.has_key(KEY_DAMAGE) && over_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(over_mcp1) = encode_patch_checked(over_patch) else { assert false; return }
+    assert over_mcp1.len() <= MAX_PATCH_BYTES
+
+    // Later display.color entry (sorted after Lore) also prevents over-limit promotion when damage == 0.
+    let .Some((col_nbt, _)) = ct_build_lore_nbt_64(16334u64, false, true, false) else { assert false; return }
+    let .Some(col_patch) = from_legacy_1710(0i32, col_nbt.view_of()) else { assert false; return }
+    assert !col_patch.has_key(KEY_LORE) && col_patch.has_key(KEY_DYED_COLOR) && col_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(col_mcp1) = encode_patch_checked(col_patch) else { assert false; return }
+    assert col_mcp1.len() <= MAX_PATCH_BYTES
+
+    // Existing custom_data and display sub-keys keep canonical sorted order when lore is demoted.
+    let .Some((fwd_nbt, _)) = ct_build_lore_nbt_64(16300u64, true, false, false) else { assert false; return }
+    let .Some((rev_nbt, _)) = ct_build_lore_nbt_64(16300u64, true, false, true) else { assert false; return }
+    let .Some(fwd_patch) = from_legacy_1710(0i32, fwd_nbt.view_of()) else { assert false; return }
+    let .Some(rev_patch) = from_legacy_1710(0i32, rev_nbt.view_of()) else { assert false; return }
+    assert !fwd_patch.has_key(KEY_LORE) && fwd_patch.has_key(KEY_CUSTOM_DATA)
+    assert !rev_patch.has_key(KEY_LORE) && rev_patch.has_key(KEY_CUSTOM_DATA)
+    let .Some(fwd_mcp1) = encode_patch_checked(fwd_patch) else { assert false; return }
+    let .Some(rev_mcp1) = encode_patch_checked(rev_patch) else { assert false; return }
+    assert fwd_mcp1.len() <= MAX_PATCH_BYTES
+    assert std.bytes.eq(fwd_mcp1.view_of(), rev_mcp1.view_of())
+    let (_, fwd_back): (i32, Vec<u8>) = to_legacy_1710(fwd_patch)
+    assert std.bytes.eq(fwd_back.view_of(), fwd_nbt.view_of())
+}

@@ -5223,6 +5223,13 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert b_live2.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 77i32, cz: -88i32, force: false }
         assert b_live2.pending_chunk_forces[1u64] == PendingChunkForce { dim: -1i32, cx: 77i32, cz: -88i32, force: true }
 
+        // Dual mode off with both legacy command ring addresses zero retains queued entries across flushes.
+        assert !b_live2.ring_routes.is_dual && b_live2.ring_routes.legacy_cmd == 0u64 && b_live2.cmd_ring_addr == 0u64
+        assert rt_flush_pending_chunk_forces(mut b_live2) == 0u64
+        assert b_live2.pending_chunk_forces.len() == 2u64
+        assert b_live2.pending_chunk_forces[0u64] == PendingChunkForce { dim: 0i32, cx: 77i32, cz: -88i32, force: false }
+        assert b_live2.pending_chunk_forces[1u64] == PendingChunkForce { dim: -1i32, cx: 77i32, cz: -88i32, force: true }
+
         // Client-only dual ring retains queued entries without pushing to client_cmd.
         b_live2.ring_routes.is_dual = true
         b_live2.ring_routes.client_cmd = cc
@@ -5291,6 +5298,34 @@ test "world_write_chunk_force_dispatch_coalesce_caps_and_zero_alloc" {
         assert svc_ww_chunk_force(mut b_live5, 0i32, 21i32, 0i32, false)
         assert !svc_ww_chunk_force(mut b_live5, 0i32, 22i32, 0i32, true)
         assert b_live5.pending_chunk_forces.len() == 0u64
+
+        // Unbound non-dual flush preserves staged requests until either legacy command address is bound.
+        let leg_cf: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(leg_cf)
+        let b_leg: HostBridge = HostBridge.new()
+        b_leg.is_headless_sim = false
+        b_leg.frame_addr = in_t_addr
+        assert svc_ww_chunk_force(mut b_leg, 0i32, 5i32, -6i32, true)
+        assert svc_ww_chunk_force(mut b_leg, -1i32, 7i32, 8i32, false)
+        assert rt_flush_pending_chunk_forces(mut b_leg) == 0u64
+        assert b_leg.pending_chunk_forces.len() == 2u64
+        b_leg.cmd_ring_addr = leg_cf
+        assert rt_flush_pending_chunk_forces(mut b_leg) == 2u64
+        assert b_leg.pending_chunk_forces.len() == 0u64
+        let leg_rec: [u8; 48] = [0u8; 48]
+        sys.SysC.msys_mem_copy(leg_cf + wire.RING_DATA_OFF, mut leg_rec)
+        assert wire.get_u16_le(leg_rec, 0u64) == wire.CMD_CHUNK_FORCE && wire.get_u32_le(leg_rec, 4u64) == 16u32
+        assert wire.decode_cmd_chunk_force(leg_rec[8u64..24u64]) == .Some(wire.ChunkForceCmd { dim: 0i32, cx: 5i32, cz: -6i32, force: 1u8 })
+        assert wire.get_u16_le(leg_rec, 24u64) == wire.CMD_CHUNK_FORCE && wire.get_u32_le(leg_rec, 28u64) == 16u32
+        assert wire.decode_cmd_chunk_force(leg_rec[32u64..48u64]) == .Some(wire.ChunkForceCmd { dim: -1i32, cx: 7i32, cz: 8i32, force: 0u8 })
+
+        b_leg.cmd_ring_addr = 0u64
+        assert svc_ww_chunk_force(mut b_leg, 1i32, 9i32, 10i32, true)
+        assert rt_flush_pending_chunk_forces(mut b_leg) == 0u64
+        assert b_leg.pending_chunk_forces.len() == 1u64
+        b_leg.ring_routes.legacy_cmd = leg_cf
+        assert rt_flush_pending_chunk_forces(mut b_leg) == 1u64
+        assert b_leg.pending_chunk_forces.len() == 0u64
 
         // Live staging cap (4096): rejects new distinct keys at capacity while still coalescing existing keys.
         b_live5.ring_routes.server_cmd = 0u64

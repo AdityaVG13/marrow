@@ -1686,3 +1686,145 @@ test "mesh_section_fast_with_mmdl2 rejects overflowing multipart expansion befor
         mut cold_cube, small_sec, tbl, small_pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16, std.u64.MAX,
     ) == .Some(8u32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fmt_m2_budget_core_mesh(
+    mut scratch: MesherScratch,
+    sec: PaddedSection18,
+    tbl: BlockModelTable,
+    pack: Mmdl2Pack,
+    bg: [u32; 256],
+    bf: [u32; 256],
+    bw: [u32; 256],
+) -> u32 {
+    mesh_section_fast_with_mmdl2_core(mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 1u16)
+}
+
+priv fn fmt_m2_make_culled_multipart_pack(full_variants: u64, tail_quads: u64) -> Mmdl2Pack {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let q_tmpl: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 16u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 16u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+    let qi: u64 = 0u64
+    while qi < 1024u64 {
+        pack.quads.push(q_tmpl)
+        qi += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < full_variants {
+        pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1024u16, 1u8 << FACE_UP))
+        vi += 1u64
+    }
+    let total_v: u64 = full_variants
+    if tail_quads > 0u64 {
+        pack.variants.push(Mmdl2Variant.new(1u16, 0u32, tail_quads.to_u16(), 1u8 << FACE_UP))
+        total_v += 1u64
+    }
+    pack.states.push(Mmdl2StateEntry.new(
+        0u32, total_v.to_u16(), FAST_PASS_SOLID, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    pack
+}
+
+test "mesh_section_fast_with_mmdl2 rejects fully culled multipart work overflow" {
+    assert FAST_MAX_SECTION_CANDIDATE_QUADS >= FAST_MAX_SECTION_QUADS
+    assert FAST_MAX_SECTION_CANDIDATE_QUADS < std.u32.MAX.to_u64()
+
+    // 4,096 self-culling cells * 1,024 multipart variants * 1,024 shared quads = 2^32 culled candidates.
+    let huge_pack: Mmdl2Pack = fmt_m2_make_culled_multipart_pack(1024u64, 0u64)
+    let raw: Vec<u8> = match mmdl2_encode(huge_pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert mmdl2_validate(raw.view_of()) is .Ok(_)
+
+    let huge_sec: PaddedSection18 = PaddedSection18.new()
+    huge_sec.fill_all(1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CULL_SELF, 0u8, TINT_WHITE)
+    let tbl: BlockModelTable = fmt_make_table()
+    let bg: [u32; 256] = [TINT_WHITE; 256]
+    let bf: [u32; 256] = [TINT_WHITE; 256]
+    let bw: [u32; 256] = [TINT_WHITE; 256]
+
+    let cold: MesherScratch = MesherScratch.new()
+    let (res_u32, res_opt): (u32, Option<u32>) = fmt_m2_budget_reject_mesh(
+        mut cold, huge_sec, tbl, huge_pack, bg, bf, bw, FAST_MAX_SECTION_QUADS,
+    )
+    assert res_u32 == 0u32
+    assert res_opt.is_none()
+    assert cold.overflowed
+    assert cold.total_quads == 0u32
+    assert cold.culled_faces == 0u32
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        assert cold.cap_bytes[b] == 0u64
+        b += 1u64
+    }
+
+    // Candidate work stays bounded even when the caller raises max_quads to u64::MAX or calls core directly.
+    assert fmt_m2_budget_try_mesh(mut cold, huge_sec, tbl, huge_pack, bg, bf, bw, std.u64.MAX).is_none()
+    assert cold.overflowed && cold.culled_faces == 0u32
+    assert fmt_m2_budget_core_mesh(mut cold, huge_sec, tbl, huge_pack, bg, bf, bw) == 0u32
+    assert cold.overflowed && cold.total_quads == 0u32 && cold.culled_faces == 0u32
+
+    // Exact candidate-work boundary on a single culled cell capped by one opaque cube above it:
+    // FAST_MAX_SECTION_CANDIDATE_QUADS succeeds at exact emitted budget 6, while +1 rejects and
+    // clears warm scratch without growing capacity.
+    let one_sec: PaddedSection18 = PaddedSection18.new()
+    one_sec.set(4i32, 4i32, 4i32, 1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CULL_SELF, 0u8, TINT_WHITE)
+    one_sec.set(4i32, 5i32, 4i32, 1u16, VOXEL_FLAG_OPAQUE_FULL, 0u8, TINT_WHITE)
+    // Subtract 6 candidate faces accounted for the opaque cap cube above the custom cell.
+    let exact_custom: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS - FACE_COUNT.to_u64()
+    let exact_pack: Mmdl2Pack = fmt_m2_make_culled_multipart_pack(exact_custom / 1024u64, exact_custom % 1024u64)
+    let over_pack: Mmdl2Pack = fmt_m2_make_culled_multipart_pack((exact_custom + 1u64) / 1024u64, (exact_custom + 1u64) % 1024u64)
+
+    // Verify per-variant check stops when remaining work is smaller than a variant's quad_count.
+    let single_var_pack: Mmdl2Pack = fmt_m2_make_culled_multipart_pack(1u64, 0u64)
+    let counts: [u64; 28] = [0u64; 28]
+    assert !fm_count_bucket_quads_with_mmdl2(one_sec, tbl, single_var_pack, 0i32, 0i32, 0i32, 6u64, 1029u64, mut counts)
+    assert fm_count_bucket_quads_with_mmdl2(one_sec, tbl, single_var_pack, 0i32, 0i32, 0i32, 6u64, 1030u64, mut counts)
+
+    assert try_mesh_section_fast_with_mmdl2_with_budget(
+        mut cold, one_sec, tbl, exact_pack, bg, bf, bw, 0i32, 0i32, 0i32, 2u16, 6u64,
+    ) == .Some(6u32)
+    assert !cold.overflowed
+    assert cold.culled_faces == exact_custom.to_u32()
+
+    let saved_caps: [u64; 28] = cold.cap_bytes
+    assert fmt_m2_budget_try_mesh(mut cold, one_sec, tbl, over_pack, bg, bf, bw, FAST_MAX_SECTION_QUADS).is_none()
+    assert cold.overflowed && cold.total_quads == 0u32 && cold.culled_faces == 0u32
+    let b2: u64 = 0u64
+    while b2 < FAST_BUCKET_COUNT {
+        assert cold.cap_bytes[b2] == saved_caps[b2]
+        assert cold.buckets[b2].len() == 0u64
+        b2 += 1u64
+    }
+
+    // Empty-variant multipart states still consume 1 unit per variant so they cannot stall.
+    let empty_v_pack: Mmdl2Pack = Mmdl2Pack.new()
+    empty_v_pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let evi: u64 = 0u64
+    while evi < 64u64 {
+        empty_v_pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 0u16, 0u8))
+        evi += 1u64
+    }
+    empty_v_pack.states.push(Mmdl2StateEntry.new(
+        0u32, 64u16, FAST_PASS_SOLID, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    let empty_v_sec: PaddedSection18 = PaddedSection18.new()
+    empty_v_sec.set(2i32, 2i32, 2i32, 1u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    assert !fm_count_bucket_quads_with_mmdl2(empty_v_sec, tbl, empty_v_pack, 0i32, 0i32, 0i32, 0u64, 63u64, mut counts)
+    assert fm_count_bucket_quads_with_mmdl2(empty_v_sec, tbl, empty_v_pack, 0i32, 0i32, 0i32, 0u64, 64u64, mut counts)
+}

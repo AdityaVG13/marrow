@@ -1543,7 +1543,9 @@ priv fn m2_emit_one_quad(
         let culled: bool = (nb_flags & VOXEL_FLAG_OPAQUE_FULL) != 0u8
             || ((self_flags & VOXEL_FLAG_CULL_SELF) != 0u8 && self_id != 0u16 && nb_id == self_id)
         if culled {
-            scratch.culled_faces += 1u32
+            if scratch.culled_faces < std.u32.MAX {
+                scratch.culled_faces += 1u32
+            }
             return false
         }
         if (nb_flags & M2_OCCLUDE_MASK) == 0u8 {
@@ -1637,9 +1639,14 @@ priv fn m2_emit_variant_quads(
     biome: Mmdl2BiomeColor,
     chunk_id: u16,
     mut scratch: MesherScratch,
+    mut remaining_work: u64,
 ) -> u32 {
     let fq: u64 = variant.first_quad.to_u64()
     let qc: u64 = variant.quad_count.to_u64()
+    if !fm_consume_variant_work(pack.quads.len(), fq, qc, mut remaining_work) {
+        scratch.overflowed = true
+        return 0u32
+    }
     if qc == 0u64 || !prim.has_range(pack.quads.len(), fq, qc) {
         return 0u32
     }
@@ -1660,17 +1667,8 @@ priv fn m2_emit_variant_quads(
     emitted
 }
 
-/// Emits custom or non-cube `Mmdl2Quad`s for `state_id` at section-local `(lx, ly, lz)`
-/// (`0..16`) and world coordinate `(world_x, world_y, world_z)` into `scratch`'s matching
-/// `(render_pass, facing)` buckets using explicit sub-block offset bounds.
-///
-/// Applies `cull_face` against `sec`, `XZ`/`XYZ` offsets from `mmdl2_block_offset_*`,
-/// weighted random or multipart variant selection, cardinal shading, biome or constant
-/// tint modulation, and 20-byte `FastTerrainVertex` packing. Does not clear `scratch`;
-/// callers must pre-reserve bucket capacity before invoking under `@budget(max_heap_allocs: 0)`.
-/// Returns the number of quads emitted and refreshes `scratch.ranges` when non-zero.
 @budget(max_heap_allocs: 0)
-pub fn emit_mmdl2_state_quads_with_bounds(
+priv fn m2_emit_state_quads_with_work_budget(
     pack: Mmdl2Pack,
     state_id: u32,
     sec: PaddedSection18,
@@ -1685,6 +1683,7 @@ pub fn emit_mmdl2_state_quads_with_bounds(
     max_v_offset: f32,
     chunk_id: u16,
     mut scratch: MesherScratch,
+    mut remaining_work: u64,
 ) -> u32 {
     if scratch.overflowed || lx >= SECTION_SIZE || ly >= SECTION_SIZE || lz >= SECTION_SIZE {
         return 0u32
@@ -1707,22 +1706,33 @@ pub fn emit_mmdl2_state_quads_with_bounds(
     let emitted: u32 = 0u32
 
     if (state.flags & MMDL2_STATE_MULTIPART) != 0u8 {
-        let i: u64 = 0u64
-        while i < vc {
-            if scratch.overflowed {
-                break
+        if vc > remaining_work {
+            scratch.overflowed = true
+        } else {
+            let i: u64 = 0u64
+            while i < vc {
+                if scratch.overflowed {
+                    break
+                }
+                emitted += m2_emit_variant_quads(
+                    pack, state, pack.variants[fv + i], nether, sec, cur_i,
+                    lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch, mut remaining_work,
+                )
+                i += 1u64
             }
-            emitted += m2_emit_variant_quads(
-                pack, state, pack.variants[fv + i], nether, sec, cur_i,
-                lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
-            )
-            i += 1u64
         }
-    } else if mmdl2_select_variant_index(pack.variants.view_of(), state, world_x, world_y, world_z) is .Some(vi) {
-        emitted = m2_emit_variant_quads(
-            pack, state, pack.variants[vi.to_u64()], nether, sec, cur_i,
-            lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch,
-        )
+    } else if vc > 1u64 && (state.flags & MMDL2_STATE_RANDOM_VARIANT) != 0u8 && vc > remaining_work {
+        scratch.overflowed = true
+    } else {
+        if vc > 1u64 && (state.flags & MMDL2_STATE_RANDOM_VARIANT) != 0u8 {
+            remaining_work -= vc
+        }
+        if mmdl2_select_variant_index(pack.variants.view_of(), state, world_x, world_y, world_z) is .Some(vi) {
+            emitted = m2_emit_variant_quads(
+                pack, state, pack.variants[vi.to_u64()], nether, sec, cur_i,
+                lx, ly, lz, ox, oy, oz, biome, chunk_id, mut scratch, mut remaining_work,
+            )
+        }
     }
 
     if scratch.overflowed {
@@ -1737,6 +1747,41 @@ pub fn emit_mmdl2_state_quads_with_bounds(
         }
     }
     emitted
+}
+
+/// Emits custom or non-cube `Mmdl2Quad`s for `state_id` at section-local `(lx, ly, lz)`
+/// (`0..16`) and world coordinate `(world_x, world_y, world_z)` into `scratch`'s matching
+/// `(render_pass, facing)` buckets using explicit sub-block offset bounds.
+///
+/// Applies `cull_face` against `sec`, `XZ`/`XYZ` offsets from `mmdl2_block_offset_*`,
+/// weighted random or multipart variant selection, cardinal shading, biome or constant
+/// tint modulation, and 20-byte `FastTerrainVertex` packing. Does not clear `scratch` on
+/// success; callers must pre-reserve bucket capacity before invoking under
+/// `@budget(max_heap_allocs: 0)`. Bounds candidate work by `FAST_MAX_SECTION_CANDIDATE_QUADS`,
+/// clearing `scratch` and setting `scratch.overflowed = true` on excess work.
+/// Returns the number of quads emitted and refreshes `scratch.ranges` when non-zero.
+@budget(max_heap_allocs: 0)
+pub fn emit_mmdl2_state_quads_with_bounds(
+    pack: Mmdl2Pack,
+    state_id: u32,
+    sec: PaddedSection18,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    biome: Mmdl2BiomeColor,
+    max_h_offset: f32,
+    max_v_offset: f32,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
+    m2_emit_state_quads_with_work_budget(
+        pack, state_id, sec, lx, ly, lz, world_x, world_y, world_z,
+        biome, max_h_offset, max_v_offset, chunk_id, mut scratch, mut remaining_work,
+    )
 }
 
 /// Emits custom or non-cube `Mmdl2Quad`s for `state_id` into `scratch` using vanilla
@@ -1800,14 +1845,27 @@ pub fn emit_mmdl2_raw_state_quads(
     let nether: bool = (lay.header.flags & MMDL2_PACK_FLAG_NETHER_SHADE) != 0u32
     let emitted: u32 = 0u32
 
+    let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
     let start_v: u64 = fv
     let count_v: u64 = vc
     if (state.flags & MMDL2_STATE_MULTIPART) == 0u8 {
+        if vc > 1u64 && (state.flags & MMDL2_STATE_RANDOM_VARIANT) != 0u8 {
+            if vc > remaining_work {
+                scratch.clear()
+                scratch.overflowed = true
+                return 0u32
+            }
+            remaining_work -= vc
+        }
         let .Some(vi) = m2_select_variant_raw(raw, lay, state, world_x, world_y, world_z) else {
             return 0u32
         }
         start_v = vi.to_u64()
         count_v = 1u64
+    } else if count_v > remaining_work {
+        scratch.clear()
+        scratch.overflowed = true
+        return 0u32
     }
 
     let i: u64 = 0u64
@@ -1818,6 +1876,10 @@ pub fn emit_mmdl2_raw_state_quads(
         if mmdl2_read_variant_at(raw, lay, (start_v + i).to_u32()) is .Some(variant) {
             let fq: u64 = variant.first_quad.to_u64()
             let qc: u64 = variant.quad_count.to_u64()
+            if !fm_consume_variant_work(lay.header.quad_count.to_u64(), fq, qc, mut remaining_work) {
+                scratch.overflowed = true
+                break
+            }
             if prim.has_range(lay.header.quad_count.to_u64(), fq, qc) {
                 let qi: u64 = 0u64
                 while qi < qc {
@@ -1835,6 +1897,12 @@ pub fn emit_mmdl2_raw_state_quads(
                     qi += 1u64
                 }
             }
+        } else {
+            if remaining_work == 0u64 {
+                scratch.overflowed = true
+                break
+            }
+            remaining_work -= 1u64
         }
         i += 1u64
     }

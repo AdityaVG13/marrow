@@ -912,3 +912,73 @@ test "mmdl2 emitters and range refresh guard against u32 vertex overflow" {
     assert scratch.overflowed
     assert scratch.buckets[b_fl].len() == 0u64
 }
+
+test "mmdl2 direct emitters bound candidate work and saturate culled_faces" {
+    let over_variants: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS / 1024u64 + 1u64
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    let q_culled: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 16u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 16u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+    let qi: u64 = 0u64
+    while qi < 1024u64 {
+        pack.quads.push(q_culled)
+        qi += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < over_variants {
+        pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1024u16, 1u8 << FACE_UP))
+        vi += 1u64
+    }
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 1u8 << FACE_UP))
+    // State 0: single-cell multipart exceeding FAST_MAX_SECTION_CANDIDATE_QUADS (all culled).
+    pack.states.push(Mmdl2StateEntry.new(
+        0u32, over_variants.to_u16(), FAST_PASS_SOLID, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    // State 1: single culled quad.
+    pack.states.push(Mmdl2StateEntry.new(
+        over_variants.to_u32(), 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else {
+        assert false
+        return
+    }
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(2i32, 2i32, 2i32, 1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CULL_SELF, 0u8, TINT_WHITE)
+    sec.set(2i32, 3i32, 2i32, 1u16, VOXEL_FLAG_OPAQUE_FULL, 0u8, TINT_WHITE)
+    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: TINT_WHITE,
+        foliage_abgr8: TINT_WHITE,
+        water_abgr8: TINT_WHITE,
+    }
+    let scratch: MesherScratch = MesherScratch.new()
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, biome, 1u16, mut scratch) == 0u32
+    assert scratch.overflowed && scratch.total_quads == 0u32 && scratch.culled_faces == 0u32
+
+    scratch.clear()
+    assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 0u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, biome, 1u16, mut scratch) == 0u32
+    assert scratch.overflowed && scratch.total_quads == 0u32 && scratch.culled_faces == 0u32
+
+    // Direct culled_faces increment saturates at u32::MAX without overflowing.
+    scratch.clear()
+    scratch.culled_faces = std.u32.MAX
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, biome, 1u16, mut scratch) == 0u32
+    assert !scratch.overflowed && scratch.culled_faces == std.u32.MAX
+    assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 1u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, biome, 1u16, mut scratch) == 0u32
+    assert !scratch.overflowed && scratch.culled_faces == std.u32.MAX
+}
