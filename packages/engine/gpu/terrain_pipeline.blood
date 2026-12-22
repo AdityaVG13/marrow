@@ -453,6 +453,8 @@ pub struct VesselTerrainPipeline {
     pub use_mdi: bool,
     /// When `true`, skips `use_program(shader_program)` so an external shader pack stays bound.
     pub shader_pack_override: bool,
+    /// Active `MdiCommandEncoder` command ordering policy (defaults to `PassDistanceFacing`).
+    pub sort_mode: MdiSortMode,
     /// True once `init` succeeded and before `destroy`.
     pub initialized: bool,
     /// Count of active `8x4x8` region slots currently owning tracked sections.
@@ -463,6 +465,8 @@ pub struct VesselTerrainPipeline {
     pub stats: TerrainPipelineStats,
     /// Raw `MdiFrameStats` produced by the most recent `build_mdi_terrain_frame` or encode pass.
     pub last_frame_stats: MdiFrameStats,
+    /// Optional `MMDL2` custom-model pack used by `rebuild_and_upload_budgeted` when non-empty.
+    priv mmdl2_pack: chunk.Mmdl2Pack,
     /// Cached link-time uniform locations for `shader_program`.
     priv locs: VtpUniformLocs,
     /// Single heap-backed `PaddedSection18` staging slot passed into `section_provider`.
@@ -584,6 +588,63 @@ priv fn vtp_empty_bucket_input() -> MdiSectionBucketInput {
 pub fn fast_pos_u16_to_tv20_u16(raw: u16) -> u16 {
     let scaled: u32 = (raw.to_u32() * 32_768u32 + 32_767u32) / 65_535u32
     (scaled + 16_384u32).to_u16()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_checked_section_slot(sx: i32, sy: i32, sz: i32) -> Option<u8> {
+    let slot_u16: u16 = chunk.region_section_slot(sx, sy, sz)
+    if slot_u16 >= VTP_SECTIONS_PER_REGION.to_u16() {
+        .None
+    } else {
+        .Some(slot_u16.to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn vtp_section_origin_i32(coord: i32) -> i32 {
+    coord * 16i32
+}
+
+/// Remaps a section's `24` fast-mesher buckets (`4` passes x `6` cardinal faces) into the
+/// `28`-bucket MDI cull-grid layout (`4` passes x `7` normal slots), copying all `6` facing
+/// buckets to their exact indices `pass * 7 + face` and clearing every `7`th unculled slot
+/// (`pass * 7 + NORMAL_UNASSIGNED`). Returns `false` when any slice is undersized.
+@budget(max_heap_allocs: 0)
+pub fn remap_fast_buckets_24_to_28(
+    src_quad_counts: [u32],
+    src_first_verts: [u32],
+    slice_base_vert: i32,
+    mut dst_quad_counts: [u32],
+    mut dst_base_verts: [i32],
+    mut dst_first_indices: [u32],
+) -> bool {
+    if src_quad_counts.len() < VTP_FAST_BUCKETS
+        || src_first_verts.len() < VTP_FAST_BUCKETS
+        || dst_quad_counts.len() < VTP_GRID_BUCKETS
+        || dst_base_verts.len() < VTP_GRID_BUCKETS
+        || dst_first_indices.len() < VTP_GRID_BUCKETS
+    {
+        return false
+    }
+    let p: u64 = 0u64
+    while p < TERRAIN_RENDER_PASS_COUNT {
+        let f: u64 = 0u64
+        while f < 6u64 {
+            let sb: u64 = p * 6u64 + f
+            let db: u64 = p * 7u64 + f
+            let bv_i64: i64 = slice_base_vert.to_i64() + src_first_verts[sb].to_i64()
+            dst_quad_counts[db] = src_quad_counts[sb]
+            dst_base_verts[db] = std.num.clamp<i64>(bv_i64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+            dst_first_indices[db] = 0u32
+            f += 1u64
+        }
+        let unculled: u64 = p * 7u64 + NORMAL_UNASSIGNED.to_u64()
+        dst_quad_counts[unculled] = 0u32
+        dst_base_verts[unculled] = 0i32
+        dst_first_indices[unculled] = 0u32
+        p += 1u64
+    }
+    true
 }
 
 /// Converts a `20 B` `chunk.FastTerrainVertex` emitted by `mesh_section_fast` into a `20 B`
@@ -712,11 +773,13 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         indirect_cap_bytes: 0u64,
         use_mdi: false,
         shader_pack_override: false,
+        sort_mode: MdiSortMode.PassDistanceFacing,
         initialized: false,
         active_region_count: 0u32,
         active_sections: 0u32,
         stats: TerrainPipelineStats.zero(),
         last_frame_stats: MdiFrameStats.new(),
+        mmdl2_pack: chunk.Mmdl2Pack.new(),
         locs: vtp_empty_locs(),
         section_scratch: move sec_scratch,
         upload_staging: Vec.new<u8>(),
@@ -948,6 +1011,39 @@ pub fn VesselTerrainPipeline.set_camera(
     pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
 }
 
+/// Sets the `MdiCommandEncoder` sort policy used by `render_pass`.
+///
+/// `MdiSortMode.PassDistanceFacing` keeps each render pass contiguous so `pass_batch_range`
+/// indexes it directly. `MdiSortMode.RegionPassFacing` can interleave passes across regions,
+/// so `render_pass` scans `encoder.batches` and filters by `render_pass` without dropping batches.
+pub fn VesselTerrainPipeline.set_sort_mode(
+    mut pipe: VesselTerrainPipeline,
+    mode: MdiSortMode,
+) {
+    pipe.sort_mode = mode
+}
+
+/// Attaches or replaces the optional `MMDL2` custom-model pack used by
+/// `rebuild_and_upload_budgeted`. Passing an empty pack reverts to `chunk.mesh_section_fast`.
+/// Holds no GPU handles and is preserved across `destroy` and `init`.
+pub fn VesselTerrainPipeline.set_mmdl2_pack(
+    mut pipe: VesselTerrainPipeline,
+    move pack: chunk.Mmdl2Pack,
+) {
+    pipe.mmdl2_pack = move pack
+}
+
+/// Clears any attached `MMDL2` custom-model pack so subsequent `rebuild_and_upload_budgeted`
+/// calls use the standard `chunk.mesh_section_fast` path.
+pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
+    pipe.mmdl2_pack = chunk.Mmdl2Pack.new()
+}
+
+/// Returns `true` when a non-empty `MMDL2` custom-model pack is currently attached to `pipe`.
+pub fn VesselTerrainPipeline.has_mmdl2_pack(pipe: VesselTerrainPipeline) -> bool {
+    !pipe.mmdl2_pack.states.is_empty()
+}
+
 /// Marks section `key` dirty in `pipe.scheduler` (immediate lane when `immediate` is `true`
 /// and within `chunk.IMMEDIATE_CHEBYSHEV_RADIUS`, otherwise async). Returns the assigned
 /// monotonic generation, or `0` when the scheduler is full.
@@ -1073,7 +1169,10 @@ pub fn VesselTerrainPipeline.set_section_bypass_flags(
     if ri == VTP_REGION_NONE {
         return false
     }
-    let slot: u64 = chunk.region_section_slot(key.sx, key.sy, key.sz).to_u64()
+    let .Some(slot_u8) = vtp_checked_section_slot(key.sx, key.sy, key.sz) else {
+        return false
+    }
+    let slot: u64 = slot_u8.to_u64()
     if !pipe.regions[ri.to_u64()].sec_tracked[slot] {
         return false
     }
@@ -1727,9 +1826,10 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
     }
 
     let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
-    let slot_u16: u16 = chunk.region_section_slot(key.sx, key.sy, key.sz)
-    let slot_u8: u8 = slot_u16.to_u8()
-    let slot: u64 = slot_u16.to_u64()
+    let .Some(slot_u8) = vtp_checked_section_slot(key.sx, key.sy, key.sz) else {
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let slot: u64 = slot_u8.to_u64()
     let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
     let existing_ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, rkey)
     if existing_ri != VTP_REGION_NONE {
@@ -1832,18 +1932,49 @@ priv fn vtp_is_section_tracked(pipe: VesselTerrainPipeline, key: chunk.SectionKe
     if ri == VTP_REGION_NONE {
         return false
     }
-    let slot: u64 = chunk.region_section_slot(key.sx, key.sy, key.sz).to_u64()
-    pipe.regions[ri.to_u64()].sec_tracked[slot]
+    let .Some(slot_u8) = vtp_checked_section_slot(key.sx, key.sy, key.sz) else {
+        return false
+    }
+    pipe.regions[ri.to_u64()].sec_tracked[slot_u8.to_u64()]
+}
+
+priv fn vtp_mesh_job_section(
+    sec: chunk.PaddedSection18,
+    table: chunk.BlockModelTable,
+    pack: chunk.Mmdl2Pack,
+    key: chunk.SectionKey,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
+    mut scratch: chunk.MesherScratch,
+) -> u32 {
+    let slot: u16 = chunk.region_section_slot(key.sx, key.sy, key.sz)
+    if !pack.states.is_empty() {
+        chunk.mesh_section_fast_with_mmdl2(
+            mut scratch,
+            sec,
+            table,
+            pack,
+            blended_grass,
+            blended_foliage,
+            blended_water,
+            vtp_section_origin_i32(key.sx),
+            vtp_section_origin_i32(key.sy),
+            vtp_section_origin_i32(key.sz),
+            slot,
+        )
+    } else {
+        chunk.mesh_section_fast(sec, table, slot, mut scratch)
+    }
 }
 
 /// Drains all immediate-lane rebuild jobs first (uncapped by `max_jobs` and `UploadBudget`),
 /// then processes up to `max_jobs` async-lane jobs within `pipe.budget`.
 ///
-/// For each job, invokes `section_provider(key, mut dst)` to populate a `PaddedSection18`,
-/// meshes it with `chunk.mesh_section_fast`, computes `chunk.compute_cave_visibility_36bit`,
-/// verifies generation freshness, and uploads `TerrainVertex20` geometry into the owning
-/// `8x4x8` `RegionArena` (handling geometric growth, `ArenaCopyOp` compaction, and freeing
-/// stale slices on empty/all-air sections).
+/// Uses the attached `MMDL2` pack via `chunk.mesh_section_fast_with_mmdl2` (with neutral
+/// white per-column tints) when non-empty, or falls back to `chunk.mesh_section_fast` when
+/// no pack is attached. For explicit per-column blended biome tints or an unattached pack,
+/// call `rebuild_and_upload_budgeted_with_mmdl2`.
 pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted(
     mut pipe: VesselTerrainPipeline,
     cam_sx: i32,
@@ -1851,6 +1982,50 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted(
     cam_sz: i32,
     max_jobs: u32,
     table: chunk.BlockModelTable,
+    section_provider: |chunk.SectionKey, mut chunk.PaddedSection18| -> bool,
+) -> TerrainRebuildStats needs { gl_api.GlDispatch } {
+    let attached: chunk.Mmdl2Pack = std.mem.replace<chunk.Mmdl2Pack>(
+        mut pipe.mmdl2_pack,
+        chunk.Mmdl2Pack.new(),
+    )
+    let white: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let rstats: TerrainRebuildStats = VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
+        mut pipe,
+        cam_sx,
+        cam_sy,
+        cam_sz,
+        max_jobs,
+        table,
+        attached,
+        white,
+        white,
+        white,
+        section_provider,
+    )
+    pipe.mmdl2_pack = move attached
+    rstats
+}
+
+/// Drains all immediate-lane rebuild jobs first (uncapped by `max_jobs` and `UploadBudget`),
+/// then processes up to `max_jobs` async-lane jobs within `pipe.budget`.
+///
+/// For each job, invokes `section_provider(key, mut dst)` to populate a `PaddedSection18`,
+/// meshes it with `chunk.mesh_section_fast_with_mmdl2` when `pack.states` is non-empty (using
+/// `blended_grass`, `blended_foliage`, `blended_water`, and signed world section origin
+/// `(sx * 16, sy * 16, sz * 16)`) or falls back to `chunk.mesh_section_fast` when empty,
+/// computes `chunk.compute_cave_visibility_36bit`, verifies generation freshness, and uploads
+/// `TerrainVertex20` geometry into the owning `8x4x8` `RegionArena`.
+pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
+    mut pipe: VesselTerrainPipeline,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    max_jobs: u32,
+    table: chunk.BlockModelTable,
+    pack: chunk.Mmdl2Pack,
+    blended_grass: [u32; 256],
+    blended_foliage: [u32; 256],
+    blended_water: [u32; 256],
     section_provider: |chunk.SectionKey, mut chunk.PaddedSection18| -> bool,
 ) -> TerrainRebuildStats needs { gl_api.GlDispatch } {
     let rstats: TerrainRebuildStats = TerrainRebuildStats.zero()
@@ -1894,10 +2069,14 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted(
                 ji += 1u64
                 continue
             }
-            let quads: u32 = chunk.mesh_section_fast(
+            let quads: u32 = vtp_mesh_job_section(
                 pipe.section_scratch[0u64],
                 table,
-                chunk.region_section_slot(job.key.sx, job.key.sy, job.key.sz),
+                pack,
+                job.key,
+                blended_grass,
+                blended_foliage,
+                blended_water,
                 mut scratch,
             )
             let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
@@ -1965,10 +2144,14 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted(
             }
             continue
         }
-        let quads: u32 = chunk.mesh_section_fast(
+        let quads: u32 = vtp_mesh_job_section(
             pipe.section_scratch[0u64],
             table,
-            chunk.region_section_slot(job.key.sx, job.key.sy, job.key.sz),
+            pack,
+            job.key,
+            blended_grass,
+            blended_foliage,
+            blended_water,
             mut scratch,
         )
         let bytes: u64 = scratch.total_bytes()
@@ -2141,39 +2324,30 @@ priv fn vtp_populate_grid_slot(
         let slice_bv: i32 = (slice_off / VTP_VERTEX_BYTES.to_u32()).to_i32()
         let src_base: u64 = slot * VTP_FAST_BUCKETS
         let dst_base: u64 = grid_idx * VTP_GRID_BUCKETS
-        let p: u64 = 0u64
-        while p < 3u64 {
+        let _: bool = remap_fast_buckets_24_to_28(
+            reg.bucket_quad_counts.view_of()[src_base..(src_base + VTP_FAST_BUCKETS)],
+            reg.bucket_first_verts.view_of()[src_base..(src_base + VTP_FAST_BUCKETS)],
+            slice_bv,
+            mut bucket_quads[dst_base..(dst_base + VTP_GRID_BUCKETS)],
+            mut bucket_base_verts[dst_base..(dst_base + VTP_GRID_BUCKETS)],
+            mut bucket_first_indices[dst_base..(dst_base + VTP_GRID_BUCKETS)],
+        )
+        let use_sorted_tl: bool = reg.tl_ebo != 0u32 && reg.tl_overflow_sections == 0u32
+        if use_sorted_tl {
             let f: u64 = 0u64
             while f < 6u64 {
-                let sb: u64 = src_base + p * 6u64 + f
-                let db: u64 = dst_base + p * 7u64 + f
-                let qc: u32 = reg.bucket_quad_counts[sb]
-                bucket_quads[db] = qc
-                bucket_base_verts[db] = slice_bv + reg.bucket_first_verts[sb].to_i32()
+                let db: u64 = dst_base + 21u64 + f
+                bucket_quads[db] = 0u32
+                bucket_base_verts[db] = 0i32
                 bucket_first_indices[db] = 0u32
                 f += 1u64
             }
-            p += 1u64
-        }
-        let use_sorted_tl: bool = reg.tl_ebo != 0u32 && reg.tl_overflow_sections == 0u32
-        if use_sorted_tl {
             let tlc: u32 = reg.sec_tl_count[slot]
             if tlc > 0u32 {
                 let db: u64 = dst_base + 21u64 + NORMAL_UNASSIGNED.to_u64()
                 bucket_quads[db] = tlc
                 bucket_base_verts[db] = slice_bv
                 bucket_first_indices[db] = reg.sec_tl_first_idx[slot]
-            }
-        } else {
-            let f: u64 = 0u64
-            while f < 6u64 {
-                let sb: u64 = src_base + 18u64 + f
-                let db: u64 = dst_base + 21u64 + f
-                let qc: u32 = reg.bucket_quad_counts[sb]
-                bucket_quads[db] = qc
-                bucket_base_verts[db] = slice_bv + reg.bucket_first_verts[sb].to_i32()
-                bucket_first_indices[db] = 0u32
-                f += 1u64
             }
         }
     } else {
@@ -2552,12 +2726,121 @@ priv fn vtp_run_sparse_cull(
     let st: MdiFrameStats = MdiCommandEncoder.encode(
         mut pipe.encoder,
         pipe.scratch_inputs.view_of()[0u64..out_n],
-        .PassDistanceFacing,
+        pipe.sort_mode,
         agg_cs,
         pipe.stats.vram_used_bytes,
         pipe.stats.vram_cap_bytes,
     )
     (st, sections_in_pass)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_count_pass_batches(enc: MdiCommandEncoder, pass_u8: u8, total_batches: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_batches {
+        if enc.batches[i].render_pass == pass_u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_build_dense_frame_sorted(
+    mut pipe: VesselTerrainPipeline,
+    frustum_planes: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+) -> MdiFrameStats {
+    let total: u64 = pipe.cull_grid_total
+    let total_b: u64 = total * VTP_GRID_BUCKETS
+    if pipe.sort_mode == .PassDistanceFacing {
+        return build_mdi_terrain_frame(
+            mut pipe.culler,
+            mut pipe.encoder,
+            mut pipe.scratch_inputs.view_of_mut(),
+            pipe.cull_grid,
+            pipe.grid_vis_masks.view_of()[0u64..total],
+            pipe.grid_section_flags.view_of()[0u64..total],
+            pipe.grid_bypass_indices.view_of()[0u64..pipe.grid_bypass_count],
+            pipe.grid_region_ids.view_of()[0u64..total],
+            pipe.grid_slots.view_of()[0u64..total],
+            pipe.grid_region_dist_keys.view_of()[0u64..total],
+            pipe.grid_dist_keys.view_of()[0u64..total],
+            pipe.grid_bucket_quads.view_of()[0u64..total_b],
+            pipe.grid_bucket_base_verts.view_of()[0u64..total_b],
+            pipe.grid_bucket_first_indices.view_of()[0u64..total_b],
+            frustum_planes,
+            cam_x,
+            cam_y,
+            cam_z,
+            pipe.stats.vram_used_bytes,
+            pipe.stats.vram_cap_bytes,
+        )
+    }
+    let cs: CullStats = CaveGraphCuller.cull(
+        mut pipe.culler,
+        pipe.cull_grid,
+        pipe.grid_vis_masks.view_of()[0u64..total],
+        pipe.grid_section_flags.view_of()[0u64..total],
+        pipe.grid_bypass_indices.view_of()[0u64..pipe.grid_bypass_count],
+        frustum_planes,
+        cam_x,
+        cam_y,
+        cam_z,
+    )
+    let out_n: u64 = 0u64
+    let out_cap: u64 = pipe.scratch_inputs.len()
+    let vn: u64 = pipe.culler.visible_count.to_u64()
+    let vi: u64 = 0u64
+    while vi < vn && out_n < out_cap {
+        let sidx: u64 = pipe.culler.out_visible_indices[vi].to_u64()
+        let fmask: u8 = pipe.culler.out_visible_face_masks[vi]
+        let rid: u32 = pipe.grid_region_ids[sidx]
+        let slot: u8 = pipe.grid_slots[sidx]
+        let rdist: u32 = pipe.grid_region_dist_keys[sidx]
+        let sdist: u32 = pipe.grid_dist_keys[sidx]
+        let base_b: u64 = sidx * VTP_GRID_BUCKETS
+        let p: u8 = 0u8
+        while p < 4u8 && out_n < out_cap {
+            let p_base: u64 = base_b + p.to_u64() * 7u64
+            let f: u8 = 0u8
+            while f < 7u8 && out_n < out_cap {
+                if (fmask & (1u8 << f)) != 0u8 {
+                    let bi: u64 = p_base + f.to_u64()
+                    let qc: u32 = pipe.grid_bucket_quads[bi]
+                    if qc > 0u32 {
+                        pipe.scratch_inputs[out_n] = MdiSectionBucketInput {
+                            region_id: rid,
+                            section_slot: slot,
+                            render_pass: p,
+                            facing: f,
+                            first_index: pipe.grid_bucket_first_indices[bi],
+                            quad_count: qc,
+                            base_vertex: pipe.grid_bucket_base_verts[bi],
+                            region_dist_key: rdist,
+                            section_dist_key: sdist,
+                        }
+                        out_n += 1u64
+                    }
+                }
+                f += 1u8
+            }
+            p += 1u8
+        }
+        vi += 1u64
+    }
+    MdiCommandEncoder.encode(
+        mut pipe.encoder,
+        pipe.scratch_inputs.view_of()[0u64..out_n],
+        pipe.sort_mode,
+        cs,
+        pipe.stats.vram_used_bytes,
+        pipe.stats.vram_cap_bytes,
+    )
 }
 
 priv fn vtp_reset_pass_stats(mut pipe: VesselTerrainPipeline) {
@@ -2715,29 +2998,12 @@ pub fn VesselTerrainPipeline.render_pass(
 
     if pipe.cull_grid_dense && pipe.cull_grid_total > 0u64 {
         vtp_update_dense_distances(mut pipe, cam_x, cam_y, cam_z)
-        let total: u64 = pipe.cull_grid_total
-        let total_b: u64 = total * VTP_GRID_BUCKETS
-        frame_stats = build_mdi_terrain_frame(
-            mut pipe.culler,
-            mut pipe.encoder,
-            mut pipe.scratch_inputs.view_of_mut(),
-            pipe.cull_grid,
-            pipe.grid_vis_masks.view_of()[0u64..total],
-            pipe.grid_section_flags.view_of()[0u64..total],
-            pipe.grid_bypass_indices.view_of()[0u64..pipe.grid_bypass_count],
-            pipe.grid_region_ids.view_of()[0u64..total],
-            pipe.grid_slots.view_of()[0u64..total],
-            pipe.grid_region_dist_keys.view_of()[0u64..total],
-            pipe.grid_dist_keys.view_of()[0u64..total],
-            pipe.grid_bucket_quads.view_of()[0u64..total_b],
-            pipe.grid_bucket_base_verts.view_of()[0u64..total_b],
-            pipe.grid_bucket_first_indices.view_of()[0u64..total_b],
+        frame_stats = vtp_build_dense_frame_sorted(
+            mut pipe,
             frustum_planes,
             cam_x,
             cam_y,
             cam_z,
-            pipe.stats.vram_used_bytes,
-            pipe.stats.vram_cap_bytes,
         )
         sections_culled = frame_stats.sections_frustum_culled + frame_stats.sections_graph_culled
         let vi: u64 = 0u64
@@ -2782,10 +3048,27 @@ pub fn VesselTerrainPipeline.render_pass(
     pipe.stats.sections_culled = sections_culled
     pipe.stats.faces_backface_culled = frame_stats.faces_backface_culled
 
-    let range: (u32, u32) = pipe.encoder.pass_batch_range(pass)
-    let first_batch: u64 = range.0.to_u64()
-    let batch_count: u64 = range.1.to_u64()
-    if batch_count == 0u64 || pipe.encoder.cmd_count == 0u32 {
+    let total_batches: u64 = std.num.min<u64>(pipe.encoder.batch_count.to_u64(), pipe.encoder.batches.len())
+    if total_batches == 0u64 || pipe.encoder.cmd_count == 0u32 {
+        return TerrainPipelineStats.copy_of(pipe.stats)
+    }
+    let scan_start: u64 = 0u64
+    let scan_end: u64 = total_batches
+    let matching_batches: u64 = 0u64
+    if pipe.sort_mode == .PassDistanceFacing {
+        let range: (u32, u32) = pipe.encoder.pass_batch_range(pass)
+        scan_start = range.0.to_u64()
+        let r_end: u64 = scan_start + range.1.to_u64()
+        scan_end = if r_end < total_batches { r_end } else { total_batches }
+        if scan_end > scan_start {
+            matching_batches = scan_end - scan_start
+        }
+    } else {
+        // Under RegionPassFacing, pass_batch_range returns (0, 0) because a single pass can
+        // span disjoint region slices; scan all active batches and filter by render_pass.
+        matching_batches = vtp_count_pass_batches(pipe.encoder, pass_u8, total_batches)
+    }
+    if matching_batches == 0u64 {
         return TerrainPipelineStats.copy_of(pipe.stats)
     }
 
@@ -2793,9 +3076,13 @@ pub fn VesselTerrainPipeline.render_pass(
 
     // Update translucent sub-cell index order strictly on the translucent pass.
     if pass == TerrainRenderPass.Translucent {
-        let bi_s: u64 = 0u64
-        while bi_s < batch_count {
-            let batch: MdiDrawBatch = pipe.encoder.batches[first_batch + bi_s]
+        let bi_s: u64 = scan_start
+        while bi_s < scan_end {
+            let batch: MdiDrawBatch = pipe.encoder.batches[bi_s]
+            if batch.render_pass != pass_u8 {
+                bi_s += 1u64
+                continue
+            }
             let rid: u64 = batch.region_id.to_u64()
             if rid < pipe.regions.len() && pipe.regions[rid].tl_ebo != 0u32 && pipe.regions[rid].tl_overflow_sections == 0u32 {
                 let ci: u64 = batch.first_cmd.to_u64()
@@ -2853,9 +3140,13 @@ pub fn VesselTerrainPipeline.render_pass(
     let regions_drawn: u32 = 0u32
     let quads_drawn: u64 = 0u64
     let shared_buf: u32 = pipe.shared_ebo.buf
-    let bi: u64 = 0u64
-    while bi < batch_count {
-        let batch: MdiDrawBatch = pipe.encoder.batches[first_batch + bi]
+    let bi: u64 = scan_start
+    while bi < scan_end {
+        let batch: MdiDrawBatch = pipe.encoder.batches[bi]
+        if batch.render_pass != pass_u8 {
+            bi += 1u64
+            continue
+        }
         let rid: u64 = batch.region_id.to_u64()
         if rid < pipe.regions.len() && batch.cmd_count > 0u32 && pipe.regions[rid].active {
             let vao: u32 = pipe.regions[rid].region_vao
