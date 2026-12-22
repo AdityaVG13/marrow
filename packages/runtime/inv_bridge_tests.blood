@@ -637,3 +637,106 @@ test "inv_bridge v2 PlayerInvSync parity, meta_id integrity, bounds, and empty n
         assert vo1 == wire.CMD_SET_CARRIED && wire.get_i32_le(vp1.view_of(), 0u64) == 0i32 && wire.get_u64_le(vp1.view_of(), 4u64) == 0u64
     }
 }
+
+test "inv_bridge carried cursor resolves icon_uv_layers, extra atlas layers, and shared missing dedup" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ctx.item_tex_w = 2048i32
+    ctx.item_tex_h = 2048i32
+
+    // Array-atlas UV layer registration takes precedence over legacy icon_slots and preserves layer.
+    let key_uv: u64 = 0xACE2_B0C7_E08D_4D4Eu64
+    ui.register_icon_slot(mut ctx, key_uv, 3u16)
+    ui.register_item_icon_uv_layer(mut ctx, key_uv, 2u8, 1024u16, 2048u16, 3072u16, 4096u16)
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 40.0f32, 24.0f32, false, false, 0.0f32)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: key_uv, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    ui.assemble_layers(mut ctx)
+    ui.assemble_layers_48(mut ctx)
+    assert ctx.inst_count == 1u32
+    assert ctx.inst_count_48 == 1u32
+    assert ctx.missing_icons.len() == 0u64
+    let raw40: [u8] = ctx.inst_bytes.view_of()
+    let raw48: [u8] = ctx.inst_bytes_48.view_of()
+    assert raw40[31u64] == ui.FLAG_ITEM_TEX
+    assert raw40[39u64] == 2u8
+    assert wire.get_u16_le(raw40, 16u64) == 1024u16
+    assert wire.get_u16_le(raw40, 18u64) == 2048u16
+    assert wire.get_u16_le(raw40, 20u64) == 3072u16
+    assert wire.get_u16_le(raw40, 22u64) == 4096u16
+    assert raw48[30u64] == 2u8
+    assert raw48[31u64] == ui.FLAG_ITEM_TEX
+
+    // Owned atlas slot >= 256 (slot 289 = layer 1, col 1, row 1 on 32-col 2048x2048 grid).
+    let key_extra: u64 = 0xB2E6_3AF1_F35C_62B1u64
+    ui.register_icon_slot(mut ctx, key_extra, 289u16)
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 16.0f32, 16.0f32, false, false, 0.0f32)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: key_extra, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    ui.assemble_layers(mut ctx)
+    ui.assemble_layers_48(mut ctx)
+    assert ctx.inst_count == 1u32
+    assert ctx.missing_icons.len() == 0u64
+    let ex40: [u8] = ctx.inst_bytes.view_of()
+    let ex48: [u8] = ctx.inst_bytes_48.view_of()
+    assert ex40[31u64] == ui.FLAG_ITEM_TEX
+    assert ex40[39u64] == 1u8
+    assert wire.get_u16_le(ex40, 16u64) == ib_test_norm_uv(64u32, 2048u32)
+    assert wire.get_u16_le(ex40, 18u64) == ib_test_norm_uv(64u32, 2048u32)
+    assert wire.get_u16_le(ex40, 20u64) == ib_test_norm_uv(128u32, 2048u32)
+    assert wire.get_u16_le(ex40, 22u64) == ib_test_norm_uv(128u32, 2048u32)
+    assert ex48[30u64] == 1u8
+
+    // Missing keys recorded by carried cursor deduplicate against ui.draw_item_icon_uv_layer in both orders.
+    let key_miss_a: u64 = 0xF19C_6A40_E1AA_9407u64
+    let key_miss_b: u64 = 0x762F_6ACF_6382_8CE3u64
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 32.0f32, 32.0f32, false, false, 0.0f32)
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: key_miss_a, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    assert !ui.draw_item_icon_uv_layer(mut ctx, key_miss_a, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+    assert !ui.draw_item_icon_uv_layer(mut ctx, key_miss_b, 0xFFFF_FFFFu32, marrow.rect(18.0f32, 0.0f32, 16.0f32, 16.0f32))
+    rt_inv_draw_carried_cursor(mut ctx, RtInvSlot { item_key: key_miss_b, amount: 1i32, max_stack: 64i32, meta_hash: 0u64 })
+    assert ctx.missing_icons.len() == 2u64
+    let drained: Vec<u64> = ui.drain_missing_icons(mut ctx)
+    assert drained.len() == 2u64
+    assert ctx.missing_icons.len() == 0u64
+}
+
+test "inv_bridge sync_into_bridge preserves full 64-bit hashes and count-1 hotbar slots 0..8" {
+    provide { sys.SysC, RtC } {
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        assert inv_addr != 0u64
+        defer RtC.mrt_free(inv_addr)
+
+        let raw: [u8; 1008] = [0u8; 1008]
+        let h_head: u64 = std.hash.xxh64("enderio:enderman_head", 0u64)
+        let h_log: u64 = std.hash.xxh64("minecraft:oak_log", 0u64)
+        let h_grid: u64 = std.hash.xxh64("refinedstorage:crafting_grid", 0u64)
+        let h_trap: u64 = std.hash.xxh64("minecraft:spruce_trapdoor", 0u64)
+        ib_test_write_raw_slot(mut raw, 0u64, h_head, 1i32, 64i32, 0u64)
+        ib_test_write_raw_slot(mut raw, 2u64, h_log, 4i32, 64i32, 0u64)
+        ib_test_write_raw_slot(mut raw, 5u64, h_grid, 1i32, 64i32, 0u64)
+        ib_test_write_raw_slot(mut raw, 8u64, h_trap, 1i32, 64i32, 0u64)
+        sys.SysC.msys_mem_write(inv_addr, raw)
+
+        let frame: [u8; 4096] = [0u8; 4096]
+        let pid: u64 = 58u64
+        wire.put_u64_le(mut frame, wire.HF_PLAYER_INV_ADDR, inv_addr)
+        wire.put_u32_le(mut frame, wire.HF_PLAYER_INV_GEN, 1u32)
+        wire.put_u64_le(mut frame, wire.HF_LOCAL_PLAYER_ENTITY, pid)
+
+        let st: RtInvState = RtInvState.new()
+        let pm: world_mirror.PlayerMirror = world_mirror.PlayerMirror.new()
+        assert rt_inv_sync_into_bridge(frame, mut st, mut pm)
+
+        assert st.slots[0u64].item_key == h_head && st.slots[0u64].amount == 1i32
+        assert st.slots[2u64].item_key == h_log && st.slots[2u64].amount == 4i32
+        assert st.slots[5u64].item_key == h_grid && st.slots[5u64].amount == 1i32
+        assert st.slots[8u64].item_key == h_trap && st.slots[8u64].amount == 1i32
+
+        let .Some(m0) = world_mirror.get_player_slot(pm, pid, 0u8) else { assert false; return }
+        let .Some(m2) = world_mirror.get_player_slot(pm, pid, 2u8) else { assert false; return }
+        let .Some(m5) = world_mirror.get_player_slot(pm, pid, 5u8) else { assert false; return }
+        let .Some(m8) = world_mirror.get_player_slot(pm, pid, 8u8) else { assert false; return }
+        assert m0.item_hash == h_head && m0.count == 1i32 && m0.meta_id == 0u32
+        assert m2.item_hash == h_log && m2.count == 4i32 && m2.meta_id == 0u32
+        assert m5.item_hash == h_grid && m5.count == 1i32 && m5.meta_id == 0u32
+        assert m8.item_hash == h_trap && m8.count == 1i32 && m8.meta_id == 0u32
+    }
+}

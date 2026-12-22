@@ -97,7 +97,6 @@ priv const IB_SWATCH_SIZE_PX: f32 = 12.0f32
 priv const IB_SWATCH_INSET_PX: f32 = 2.0f32
 priv const IB_COLOR_WHITE: u32 = 0xFFFFFFFFu32
 priv const IB_COLOR_SWATCH_RIM: u32 = 0x181A20FFu32
-priv const IB_UV_MAX: u64 = 65535u64
 priv const IB_FRAME_INV_END: u64 = 0x0F4u64
 
 /// Single 24-byte inventory slot record matching `host-core` (`PlayerInvSync.java`).
@@ -345,43 +344,6 @@ priv fn ib_snap_px(v: f32) -> f32 {
     if r == 0.0f32 { 0.0f32 } else { r }
 }
 
-priv fn ib_norm_uv_u16(texel: u32, dim: u32) -> u16 {
-    if dim == 0u32 {
-        return 0u16
-    }
-    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
-    let d: u64 = dim.to_u64()
-    ((clamped * IB_UV_MAX + (d / 2u64)) / d).to_u16()
-}
-
-priv fn ib_item_slot_uv(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u16, u16, u16, u16) {
-    let idx: u32 = (slot_idx % ui.ITEM_ATLAS_SLOTS).to_u32()
-    let col: u32 = idx % ui.ITEM_ATLAS_COLS
-    let row: u32 = idx / ui.ITEM_ATLAS_COLS
-    let dw: u32 = if tex_w > 0i32 { tex_w.to_u32() } else { ui.ITEM_ATLAS_DIM }
-    let dh: u32 = if tex_h > 0i32 { tex_h.to_u32() } else { ui.ITEM_ATLAS_DIM }
-    let x0: u32 = col * ui.ITEM_ICON_CELL
-    let y0: u32 = row * ui.ITEM_ICON_CELL
-    (
-        ib_norm_uv_u16(x0, dw),
-        ib_norm_uv_u16(y0, dh),
-        ib_norm_uv_u16(x0 + ui.ITEM_ICON_CELL, dw),
-        ib_norm_uv_u16(y0 + ui.ITEM_ICON_CELL, dh),
-    )
-}
-
-priv fn ib_record_missing_icon(mut ctx: ui.UiContext, item_key: u64) {
-    let i: u64 = 0u64
-    let n: u64 = ctx.missing_icons.len()
-    while i < n {
-        if ctx.missing_icons[i] == item_key {
-            return
-        }
-        i += 1u64
-    }
-    ctx.missing_icons.push(item_key)
-}
-
 priv fn ib_swatch_palette(item_key: u64) -> (u32, u32, u32) {
     let bucket: u64 = (item_key ^ (item_key >> 17u64) ^ (item_key >> 33u64)) & 7u64
     match bucket {
@@ -413,9 +375,10 @@ priv fn ib_draw_fallback_swatch(mut ctx: ui.UiContext, ox: f32, oy: f32, item_ke
 ///
 /// No-ops when `carried.amount <= 0`, `carried.item_key == 0`, or the pointer position
 /// is non-finite. Otherwise pushes `ui.LAYER_TOOLTIP` (unclipped above container UI),
-/// draws the integer-snapped `16x16` icon at `(ctx.mouse_x - 8, ctx.mouse_y - 8)` from
-/// `ctx.icon_slots` (or a crisp beveled `12x12` pixel swatch when missing), stamps the
-/// exact Minecraft stack count badge when `carried.amount > 1`, and pops the layer.
+/// draws the integer-snapped `16x16` icon at `(ctx.mouse_x - 8, ctx.mouse_y - 8)` via
+/// `ui.draw_item_icon_uv_layer` (resolving `ctx.icon_uv_layers` first, then multi-layer
+/// `ctx.icon_slots`, or drawing a crisp beveled `12x12` pixel swatch when missing),
+/// stamps the exact Minecraft stack count badge when `carried.amount > 1`, and pops the layer.
 pub fn rt_inv_draw_carried_cursor(mut ctx: ui.UiContext, carried: RtInvSlot) {
     if carried.amount <= 0i32
         || carried.item_key == 0u64
@@ -427,28 +390,9 @@ pub fn rt_inv_draw_carried_cursor(mut ctx: ui.UiContext, carried: RtInvSlot) {
     let ox: f32 = ib_snap_px(ctx.mouse_x - IB_CURSOR_HALF_PX)
     let oy: f32 = ib_snap_px(ctx.mouse_y - IB_CURSOR_HALF_PX)
     ui.push_layer(mut ctx, ui.LAYER_TOOLTIP)
-    match ctx.icon_slots.lookup(carried.item_key) {
-        .Some(slot_idx) => {
-            let uv: (u16, u16, u16, u16) = ib_item_slot_uv(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
-            ui.surface(
-                mut ctx,
-                marrow.rect(ox, oy, IB_CURSOR_ICON_PX, IB_CURSOR_ICON_PX),
-                marrow.SurfaceStyle {
-                    mode: marrow.SURF_ITEM_ICON,
-                    rgba0: IB_COLOR_WHITE,
-                    rgba1: 0u32,
-                    radius_px: 0u8,
-                    border_half_px: 0u8,
-                    uv: uv,
-                    aux: (0u8, 0u8, 0u8, 0u8),
-                    flags: 0u8,
-                },
-            )
-        },
-        .None => {
-            ib_record_missing_icon(mut ctx, carried.item_key)
-            ib_draw_fallback_swatch(mut ctx, ox, oy, carried.item_key)
-        },
+    let icon_rect: marrow.Rect = marrow.rect(ox, oy, IB_CURSOR_ICON_PX, IB_CURSOR_ICON_PX)
+    if !ui.draw_item_icon_uv_layer(mut ctx, carried.item_key, IB_COLOR_WHITE, icon_rect) {
+        ib_draw_fallback_swatch(mut ctx, ox, oy, carried.item_key)
     }
     if carried.amount > 1i32 {
         let badge: str = "${carried.amount}"
