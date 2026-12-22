@@ -1650,3 +1650,141 @@ test "recipe_nested_output_depth_cap" {
     assert t_find_rec(rvk, "demo:keep").out_len == 1u8
     assert t_find_rec(rvk, "demo:ok15").out_len == 1u8
 }
+
+priv fn t_nested_ingredient(depth: u64, leaf: str) -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d: u64 = 0u64
+    while d < depth {
+        buf.push_str("{\"ingredient\":")
+        d += 1u64
+    }
+    buf.push_str(leaf)
+    d = 0u64
+    while d < depth {
+        buf.push_byte('}')
+        d += 1u64
+    }
+    buf.into_vec()
+}
+
+test "recipe_nested_ingredient_depth_cap" {
+    let empty_mods: [u64; 1] = [0u64]
+    let empty_mtag: [u8; 1] = [0u8]
+    let leaf: str = "{\"item\":\"minecraft:diamond\"}"
+    let deep16: Vec<u8> = t_nested_ingredient(16u64, leaf)
+    let ok15: Vec<u8> = t_nested_ingredient(15u64, leaf)
+
+    // Shapeless: stone + depth-16 diamond is rejected (never compiled as stone-only).
+    let sl_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    sl_bad.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\",")
+    sl_bad.push_bytes(deep16.view_of())
+    sl_bad.push_str("],\"result\":{\"id\":\"minecraft:beacon\"}}")
+
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    let warns: Vec<str> = Vec.new<str>()
+    let keep_json: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\",\"minecraft:diamond\"],\"result\":{\"id\":\"minecraft:beacon\"}}"
+    assert rc.add_json("demo:keep", keep_json, empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 0u64
+    let slots_before: u64 = rc.slots.len()
+    let atoms_before: u64 = rc.atoms.len()
+    let outs_before: u64 = rc.outputs.len()
+    let shaped_before: u64 = rc.shaped.len()
+
+    assert !rc.add_json("demo:keep", sl_bad.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 1u64
+    assert t_bytes_contains(warns[0u64], "recipe ingredient depth exceeded")
+    assert rc.slots.len() == slots_before
+    assert rc.atoms.len() == atoms_before
+    assert rc.outputs.len() == outs_before
+    assert rc.shaped.len() == shaped_before
+
+    // Alternative array containing an over-depth branch is also rejected.
+    let alt_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    alt_bad.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[[\"minecraft:stone\",")
+    alt_bad.push_bytes(deep16.view_of())
+    alt_bad.push_str("]],\"result\":{\"id\":\"minecraft:beacon\"}}")
+    assert !rc.add_json("demo:alt_bad", alt_bad.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 2u64
+    assert rc.slots.len() == slots_before && rc.atoms.len() == atoms_before
+
+    // Shaped recipe with a valid first key and an over-depth second key is rolled back cleanly.
+    let sh_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    sh_bad.push_str("{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"SD\"],\"key\":{\"S\":\"minecraft:stone\",\"D\":")
+    sh_bad.push_bytes(deep16.view_of())
+    sh_bad.push_str("},\"result\":{\"id\":\"minecraft:beacon\"}}")
+    assert !rc.add_json("demo:sh_bad", sh_bad.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 3u64
+    assert t_bytes_contains(warns[2u64], "recipe ingredient depth exceeded")
+    assert rc.slots.len() == slots_before && rc.atoms.len() == atoms_before && rc.shaped.len() == shaped_before
+
+    // Custom recipe with an over-depth input is rolled back without bumping custom_count.
+    let cu_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    cu_bad.push_str("{\"type\":\"demo:crusher\",\"inputs\":[\"minecraft:stone\",")
+    cu_bad.push_bytes(deep16.view_of())
+    cu_bad.push_str("],\"result\":{\"id\":\"minecraft:beacon\"}}")
+    assert !rc.add_json("demo:cu_bad", cu_bad.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 4u64
+    assert rc.custom_count() == 0u32
+    assert rc.slots.len() == slots_before && rc.atoms.len() == atoms_before
+
+    // Smelting recipe with an over-depth ingredient is rejected.
+    let sm_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    sm_bad.push_str("{\"type\":\"minecraft:smelting\",\"ingredient\":")
+    sm_bad.push_bytes(deep16.view_of())
+    sm_bad.push_str(",\"result\":{\"id\":\"minecraft:beacon\"}}")
+    assert !rc.add_json("demo:sm_bad", sm_bad.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 5u64
+    assert rc.slots.len() == slots_before && rc.atoms.len() == atoms_before && rc.outputs.len() == outs_before
+
+    // 15 wrappers reach depth 15 (< 16) and still compile cleanly with both slots intact.
+    let sl_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    sl_ok.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\",")
+    sl_ok.push_bytes(ok15.view_of())
+    sl_ok.push_str("],\"result\":{\"id\":\"minecraft:beacon\"}}")
+    assert rc.add_json("demo:ok15", sl_ok.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns)
+    assert warns.len() == 5u64
+
+    let mrcp: Vec<u8> = rc.finish()
+    let rv: [u8] = mrcp.view_of()
+    assert verify_mrcp2(rv)
+    assert mrcp2_recipe_count(rv) == 2u32
+    assert t_find_rec(rv, "demo:keep").in_len == 2u8
+    assert t_find_rec(rv, "demo:ok15").in_len == 2u8
+}
+
+test "tag_missing_values_rejected_preserves_existing_and_allows_empty_array" {
+    let warns: Vec<str> = Vec.new<str>()
+    let tc: TagCompiler = TagCompiler.new()
+
+    assert tc.add_json(.Item, "demo:metals", "{\"values\":[\"minecraft:iron_ingot\"]}", mut warns)
+    assert warns.len() == 0u64
+
+    // Malformed overlay omitting `values` must warn, return false, and leave iron intact.
+    assert !tc.add_json(.Item, "demo:metals", "{\"replace\":true}", mut warns)
+    assert warns.len() == 1u64
+    assert t_bytes_contains(warns[0u64], "tag missing values array")
+
+    // Empty object without `values` must also be rejected without creating a tag.
+    assert !tc.add_json(.Item, "demo:phantom", "{}", mut warns)
+    assert warns.len() == 2u64
+
+    // Explicit `replace: true` with an empty `values` array remains valid and clears the tag.
+    assert tc.add_json(.Item, "demo:cleared", "{\"values\":[\"minecraft:gold_ingot\"]}", mut warns)
+    assert tc.add_json(.Item, "demo:cleared", "{\"replace\":true,\"values\":[]}", mut warns)
+    assert warns.len() == 2u64
+
+    // Explicit additive `values: []` remains valid and defines an empty tag without warnings.
+    assert tc.add_json(.Item, "demo:empty_ok", "{\"values\":[]}", mut warns)
+    assert warns.len() == 2u64
+
+    let mtag: Vec<u8> = tc.finish(mut warns)
+    let mv: [u8] = mtag.view_of()
+    assert verify_mtag(mv)
+    assert tag_has(mv, .Item, id_hash("demo:metals"), id_hash("minecraft:iron_ingot"))
+    assert tag_member_count(mv, .Item, id_hash("demo:metals")) == 1u32
+    assert !tag_exists(mv, .Item, id_hash("demo:phantom"))
+    assert tag_exists(mv, .Item, id_hash("demo:cleared"))
+    assert tag_is_empty(mv, .Item, id_hash("demo:cleared"))
+    assert tag_exists(mv, .Item, id_hash("demo:empty_ok"))
+    assert tag_is_empty(mv, .Item, id_hash("demo:empty_ok"))
+}

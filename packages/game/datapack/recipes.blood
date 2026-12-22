@@ -1052,22 +1052,31 @@ priv fn rc_push_custom_atom(cur: std.json.Cursor, count: u32, mut out: Vec<Ingre
     }
 }
 
+@derive(Copy, Eq)
+priv enum RcIngredientParse {
+    /// Parsed without emitting a custom or extra-bearing atom.
+    Plain,
+    /// Parsed and emitted at least one custom or extra-bearing atom.
+    HasCustom,
+    /// Nested ingredient wrapper or array depth reached `RC_MAX_ING_DEPTH`.
+    DepthExceeded,
+}
+
 /// Parses a `1.21.1` object, `26.1.2` string/array, or fluid/sized ingredient into atoms.
-/// Returns `true` when at least one `Custom` atom was emitted.
 priv fn rc_parse_ingredient(
     cur: std.json.Cursor,
     depth: u64,
     default_count: u32,
     mut out: Vec<IngredientAtom>,
-) -> bool {
+) -> RcIngredientParse {
     if depth >= RC_MAX_ING_DEPTH {
-        return false
+        return .DepthExceeded
     }
-    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Plain }
     if kind is .Str {
-        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return false }
+        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return .Plain }
         let sb: [u8] = s
-        if sb.len() == 0u64 { return false }
+        if sb.len() == 0u64 { return .Plain }
         if sb[0u64] == '#' {
             let body: [u8] = sb[1u64..sb.len()]
             if body.len() > 0u64 {
@@ -1088,7 +1097,7 @@ priv fn rc_parse_ingredient(
                 count: default_count,
             })
         }
-        return false
+        return .Plain
     }
     if kind is .Array {
         let it: std.json.Cursor = cur
@@ -1098,13 +1107,15 @@ priv fn rc_parse_ingredient(
             match el_opt {
                 .None => break,
                 .Some(el) => {
-                    if rc_parse_ingredient(el, depth + 1u64, default_count, mut out) {
-                        has_custom = true
+                    match rc_parse_ingredient(el, depth + 1u64, default_count, mut out) {
+                        .Plain => {},
+                        .HasCustom => { has_custom = true },
+                        .DepthExceeded => return .DepthExceeded,
                     }
                 },
             }
         }
-        return has_custom
+        return if has_custom { .HasCustom } else { .Plain }
     }
     if kind is .Object {
         let it: std.json.Cursor = cur
@@ -1159,11 +1170,11 @@ priv fn rc_parse_ingredient(
             }
         }
         if fcount == 0u64 {
-            return false
+            return .Plain
         }
         if has_type {
             rc_push_custom_atom(cur, cnt, mut out)
-            return true
+            return .HasCustom
         }
         if has_nested && !has_item && !has_tag && !has_fluid {
             if (try { cur.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(inner) {
@@ -1179,7 +1190,7 @@ priv fn rc_parse_ingredient(
                 pad: 0u16,
                 count: cnt,
             })
-            return has_extra
+            return if has_extra { .HasCustom } else { .Plain }
         }
         if has_tag {
             let tb: [u8] = tag_s
@@ -1193,7 +1204,7 @@ priv fn rc_parse_ingredient(
                     count: cnt,
                 })
             }
-            return has_extra
+            return if has_extra { .HasCustom } else { .Plain }
         }
         if has_fluid {
             out.push(IngredientAtom {
@@ -1203,12 +1214,12 @@ priv fn rc_parse_ingredient(
                 pad: 0u16,
                 count: cnt,
             })
-            return has_extra
+            return if has_extra { .HasCustom } else { .Plain }
         }
         rc_push_custom_atom(cur, cnt, mut out)
-        return true
+        return .HasCustom
     }
-    false
+    .Plain
 }
 
 priv fn rc_chance_to_q16(c: std.json.Cursor) -> u16 {
@@ -1528,9 +1539,18 @@ priv fn rc_push_slot(
     cur: std.json.Cursor,
     slot_idx: u8,
     slot_flags: u8,
+    mut depth_exceeded: bool,
 ) -> (bool, bool) {
     let aoff: u64 = atoms.len()
-    let has_custom: bool = rc_parse_ingredient(cur, 0u64, 1u32, mut atoms)
+    let has_custom: bool = match rc_parse_ingredient(cur, 0u64, 1u32, mut atoms) {
+        .Plain => false,
+        .HasCustom => true,
+        .DepthExceeded => {
+            depth_exceeded = true
+            atoms.truncate(aoff)
+            return (false, false)
+        },
+    }
     let alen: u64 = atoms.len() - aoff
     if alen == 0u64 {
         return (false, has_custom)
@@ -1542,6 +1562,19 @@ priv fn rc_push_slot(
         flags: slot_flags,
     })
     (true, has_custom)
+}
+
+priv fn rc_rollback_staged(
+    mut c: RecipeCompiler,
+    in_off: u32,
+    atoms_off: u64,
+    out_off: u32,
+    shaped_off: u64,
+) {
+    c.slots.truncate(in_off.to_u64())
+    c.atoms.truncate(atoms_off)
+    c.outputs.truncate(out_off.to_u64())
+    c.shaped.truncate(shaped_off)
 }
 
 priv fn rc_is_rs2_recoloring(ty: [u8]) -> bool {
@@ -1708,6 +1741,7 @@ priv fn rc_compile_shaped_grid(
     mut shaped: Vec<ShapedPattern>,
     mut has_custom_ing: bool,
     mut need_payload: bool,
+    mut ing_depth_exceeded: bool,
     mut warnings: Vec<str>,
 ) -> Option<u32> {
     let pat_opt: Option<std.json.Cursor> = try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
@@ -1820,8 +1854,14 @@ priv fn rc_compile_shaped_grid(
                         .Some(ep) => {
                             let prev_local: u32 = key_slots[ep]
                             let aoff: u64 = atoms.len()
-                            let hc: bool = rc_parse_ingredient(kf.value, 0u64, 1u32, mut atoms)
-                            if hc { has_custom_ing = true; need_payload = true }
+                            match rc_parse_ingredient(kf.value, 0u64, 1u32, mut atoms) {
+                                .Plain => {},
+                                .HasCustom => { has_custom_ing = true; need_payload = true },
+                                .DepthExceeded => {
+                                    ing_depth_exceeded = true
+                                    return .None
+                                },
+                            }
                             let alen: u64 = atoms.len() - aoff
                             if alen > 0u64 {
                                 slots[in_off.to_u64() + prev_local.to_u64()] = RecipeIngredientSlot {
@@ -1834,7 +1874,10 @@ priv fn rc_compile_shaped_grid(
                         },
                         .None => {
                             if next_local < 254u8 {
-                                let res: (bool, bool) = rc_push_slot(mut slots, mut atoms, kf.value, next_local, 0u8)
+                                let res: (bool, bool) = rc_push_slot(mut slots, mut atoms, kf.value, next_local, 0u8, mut ing_depth_exceeded)
+                                if ing_depth_exceeded {
+                                    return .None
+                                }
                                 if res.1 { has_custom_ing = true; need_payload = true }
                                 if res.0 {
                                     key_chars.push(sym)
@@ -1970,6 +2013,7 @@ pub fn RecipeCompiler.add_json(
     let shaped_idx: u32 = NO_SHAPED_PATTERN
     let has_custom_ing: bool = false
     let need_payload: bool = rkind == .Custom
+    let ing_depth_exceeded: bool = false
     let output_depth_exceeded: bool = false
     let payload_extra: std.bytes.Bytes = std.bytes.Bytes.new()
 
@@ -1985,14 +2029,21 @@ pub fn RecipeCompiler.add_json(
             .None => try { root.opt_field("input")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None },
         }
         if ing_opt is .Some(ic) {
-            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, sidx, 0u8)
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, sidx, 0u8, mut ing_depth_exceeded)
             if res.1 { has_custom_ing = true }
             if res.0 { sidx += 1u8 }
         }
-        if (try { root.opt_field("dye")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
-            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, dc, sidx, 0u8)
-            if res.1 { has_custom_ing = true }
-            if res.0 { sidx += 1u8 }
+        if !ing_depth_exceeded {
+            if (try { root.opt_field("dye")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(dc) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, dc, sidx, 0u8, mut ing_depth_exceeded)
+                if res.1 { has_custom_ing = true }
+                if res.0 { sidx += 1u8 }
+            }
+        }
+        if ing_depth_exceeded {
+            rc_rollback_staged(mut c, in_off, atoms_off, out_off, shaped_off)
+            warnings.push(dp_concat("recipe ingredient depth exceeded in ", recipe_id))
+            return false
         }
         if sidx == 0u8 {
             warnings.push(dp_concat("rs2 recoloring recipe missing ingredients: ", recipe_id))
@@ -2014,7 +2065,7 @@ pub fn RecipeCompiler.add_json(
         }
         let sidx: u8 = 0u8
         if (try { root.opt_field("sources")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(sc) {
-            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, sc, sidx, 0u8)
+            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, sc, sidx, 0u8, mut ing_depth_exceeded)
             if res.1 { has_custom_ing = true }
             if res.0 { sidx += 1u8 }
         } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
@@ -2034,15 +2085,22 @@ pub fn RecipeCompiler.add_json(
             })
             sidx += 1u8
         }
-        if (try { root.opt_field("part")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(pc) {
-            let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, pc, sidx, 0u8)
-            if res.1 { has_custom_ing = true }
-            if res.0 { sidx += 1u8 }
-        } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
-            let part_suffix: str = if is_fluid { "_fluid_storage_part" } else { "_storage_part" }
-            let part_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, tier_idx), part_suffix)
-            rc_push_single_item_slot(mut c.slots, mut c.atoms, part_id, sidx, 0u8)
-            sidx += 1u8
+        if !ing_depth_exceeded {
+            if (try { root.opt_field("part")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(pc) {
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, pc, sidx, 0u8, mut ing_depth_exceeded)
+                if res.1 { has_custom_ing = true }
+                if res.0 { sidx += 1u8 }
+            } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
+                let part_suffix: str = if is_fluid { "_fluid_storage_part" } else { "_storage_part" }
+                let part_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, tier_idx), part_suffix)
+                rc_push_single_item_slot(mut c.slots, mut c.atoms, part_id, sidx, 0u8)
+                sidx += 1u8
+            }
+        }
+        if ing_depth_exceeded {
+            rc_rollback_staged(mut c, in_off, atoms_off, out_off, shaped_off)
+            warnings.push(dp_concat("recipe ingredient depth exceeded in ", recipe_id))
+            return false
         }
         if sidx == 0u8 {
             warnings.push(dp_concat("rs2 storage upgrade missing sources or target tier: ", recipe_id))
@@ -2084,8 +2142,13 @@ pub fn RecipeCompiler.add_json(
                 mut c.shaped,
                 mut has_custom_ing,
                 mut need_payload,
+                mut ing_depth_exceeded,
                 mut warnings,
             ) else {
+                rc_rollback_staged(mut c, in_off, atoms_off, out_off, shaped_off)
+                if ing_depth_exceeded {
+                    warnings.push(dp_concat("recipe ingredient depth exceeded in ", recipe_id))
+                }
                 return false
             }
             shaped_idx = idx
@@ -2131,8 +2194,13 @@ pub fn RecipeCompiler.add_json(
                 mut c.shaped,
                 mut has_custom_ing,
                 mut need_payload,
+                mut ing_depth_exceeded,
                 mut warnings,
             ) else {
+                rc_rollback_staged(mut c, in_off, atoms_off, out_off, shaped_off)
+                if ing_depth_exceeded {
+                    warnings.push(dp_concat("recipe ingredient depth exceeded in ", recipe_id))
+                }
                 return false
             }
             shaped_idx = idx
@@ -2152,7 +2220,8 @@ pub fn RecipeCompiler.add_json(
                             .None => break,
                             .Some(el) => {
                                 if sidx < 255u8 {
-                                    let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8)
+                                    let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8, mut ing_depth_exceeded)
+                                    if ing_depth_exceeded { break }
                                     if res.1 { has_custom_ing = true; need_payload = true }
                                     if res.0 { sidx += 1u8 }
                                 }
@@ -2161,53 +2230,65 @@ pub fn RecipeCompiler.add_json(
                     }
                 }
             }
-            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+            if !ing_depth_exceeded {
+                if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                    rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+                }
             }
         },
         .Smelting | .Blasting | .Smoking | .CampfireCooking => {
             if (try { root.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ic) {
-                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8)
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8, mut ing_depth_exceeded)
                 if res.1 { has_custom_ing = true; need_payload = true }
             }
-            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+            if !ing_depth_exceeded {
+                if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                    rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+                }
             }
         },
         .Stonecutting => {
             if (try { root.opt_field("ingredient")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ic) {
-                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8)
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ic, 0u8, 0u8, mut ing_depth_exceeded)
                 if res.1 { has_custom_ing = true; need_payload = true }
             }
-            let out_before: u64 = c.outputs.len()
-            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
-            }
-            // Support `1.20` stonecutting top-level `count` when `result` was a bare string.
-            if c.outputs.len() > out_before {
-                if (try { root.opt_field("count")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(cc) {
-                    let top_cnt: u32 = dp_cursor_as_u32_clamped(cc, 1u32)
-                    if top_cnt > 1u32 && c.outputs[out_before].count == 1u32 {
-                        c.outputs[out_before].count = top_cnt
+            if !ing_depth_exceeded {
+                let out_before: u64 = c.outputs.len()
+                if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                    rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+                }
+                // Support `1.20` stonecutting top-level `count` when `result` was a bare string.
+                if c.outputs.len() > out_before {
+                    if (try { root.opt_field("count")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(cc) {
+                        let top_cnt: u32 = dp_cursor_as_u32_clamped(cc, 1u32)
+                        if top_cnt > 1u32 && c.outputs[out_before].count == 1u32 {
+                            c.outputs[out_before].count = top_cnt
+                        }
                     }
                 }
             }
         },
         .SmithingTransform | .SmithingTrim => {
             if (try { root.opt_field("template")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(tc) {
-                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, tc, 0u8, SLOT_FLAG_OPTIONAL)
+                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, tc, 0u8, SLOT_FLAG_OPTIONAL, mut ing_depth_exceeded)
                 if res.1 { has_custom_ing = true; need_payload = true }
             }
-            if (try { root.opt_field("base")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(bc) {
-                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, bc, 1u8, 0u8)
-                if res.1 { has_custom_ing = true; need_payload = true }
+            if !ing_depth_exceeded {
+                if (try { root.opt_field("base")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(bc) {
+                    let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, bc, 1u8, 0u8, mut ing_depth_exceeded)
+                    if res.1 { has_custom_ing = true; need_payload = true }
+                }
             }
-            if (try { root.opt_field("addition")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ac) {
-                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ac, 2u8, SLOT_FLAG_OPTIONAL)
-                if res.1 { has_custom_ing = true; need_payload = true }
+            if !ing_depth_exceeded {
+                if (try { root.opt_field("addition")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(ac) {
+                    let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, ac, 2u8, SLOT_FLAG_OPTIONAL, mut ing_depth_exceeded)
+                    if res.1 { has_custom_ing = true; need_payload = true }
+                }
             }
-            if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+            if !ing_depth_exceeded {
+                if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
+                    rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
+                }
             }
             if rkind == .SmithingTrim {
                 if (try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(_) {
@@ -2253,15 +2334,18 @@ pub fn RecipeCompiler.add_json(
                                         .None => break,
                                         .Some(el) => {
                                             if sidx < 255u8 {
-                                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8)
+                                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, el, sidx, 0u8, mut ing_depth_exceeded)
+                                                if ing_depth_exceeded { break }
                                                 if res.1 { has_custom_ing = true }
                                                 if res.0 { sidx += 1u8 }
                                             }
                                         },
                                     }
                                 }
+                                if ing_depth_exceeded { break }
                             } else if sidx < 255u8 {
-                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, f.value, sidx, 0u8)
+                                let res: (bool, bool) = rc_push_slot(mut c.slots, mut c.atoms, f.value, sidx, 0u8, mut ing_depth_exceeded)
+                                if ing_depth_exceeded { break }
                                 if res.1 { has_custom_ing = true }
                                 if res.0 { sidx += 1u8 }
                             }
@@ -2269,8 +2353,14 @@ pub fn RecipeCompiler.add_json(
                             if sidx < 255u8 {
                                 let def_cnt: u32 = if is_transmute && std.bytes.eq(k, "material") { mat_min_count } else { 1u32 }
                                 let aoff: u64 = c.atoms.len()
-                                let hc: bool = rc_parse_ingredient(f.value, 0u64, def_cnt, mut c.atoms)
-                                if hc { has_custom_ing = true }
+                                match rc_parse_ingredient(f.value, 0u64, def_cnt, mut c.atoms) {
+                                    .Plain => {},
+                                    .HasCustom => { has_custom_ing = true },
+                                    .DepthExceeded => {
+                                        ing_depth_exceeded = true
+                                        break
+                                    },
+                                }
                                 let alen: u64 = c.atoms.len() - aoff
                                 if alen > 0u64 {
                                     c.slots.push(RecipeIngredientSlot {
@@ -2292,12 +2382,18 @@ pub fn RecipeCompiler.add_json(
                                     match sf_opt {
                                         .None => break,
                                         .Some(sf) => {
-                                            if rc_parse_ingredient(sf.value, 0u64, 1u32, mut c.atoms) {
-                                                has_custom_ing = true
+                                            match rc_parse_ingredient(sf.value, 0u64, 1u32, mut c.atoms) {
+                                                .Plain => {},
+                                                .HasCustom => { has_custom_ing = true },
+                                                .DepthExceeded => {
+                                                    ing_depth_exceeded = true
+                                                    break
+                                                },
                                             }
                                         },
                                     }
                                 }
+                                if ing_depth_exceeded { break }
                                 let alen: u64 = c.atoms.len() - aoff
                                 if alen > 0u64 {
                                     c.slots.push(RecipeIngredientSlot {
@@ -2318,19 +2414,20 @@ pub fn RecipeCompiler.add_json(
                     },
                 }
             }
-            if !output_depth_exceeded {
+            if !ing_depth_exceeded && !output_depth_exceeded {
                 c.custom_n += 1u32
             }
         },
     }
     }
 
-    if output_depth_exceeded {
-        c.slots.truncate(in_off.to_u64())
-        c.atoms.truncate(atoms_off)
-        c.outputs.truncate(out_off.to_u64())
-        c.shaped.truncate(shaped_off)
-        warnings.push(dp_concat("recipe output depth exceeded in ", recipe_id))
+    if ing_depth_exceeded || output_depth_exceeded {
+        rc_rollback_staged(mut c, in_off, atoms_off, out_off, shaped_off)
+        if ing_depth_exceeded {
+            warnings.push(dp_concat("recipe ingredient depth exceeded in ", recipe_id))
+        } else {
+            warnings.push(dp_concat("recipe output depth exceeded in ", recipe_id))
+        }
         return false
     }
 

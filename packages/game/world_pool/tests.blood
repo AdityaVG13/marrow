@@ -273,10 +273,11 @@ test "insert lookup duplicate rejection and cross dimension isolation" {
     assert dirty_out.len() == 32u64
     assert WorldPool.drain_dirty(mut pool, mut dirty_out) == 0u32
 
-    // Generation wrap skips 0 so the invalid sentinel is never produced.
-    assert next_gen(1u32) == 2u32
-    assert next_gen(std.u32.MAX) == 1u32
-    assert next_gen(0u32) == 1u32
+    // Generation advance skips 0 and stops at std.u32.MAX so exhausted slots retire.
+    assert next_gen(0u32) == .Some(1u32)
+    assert next_gen(1u32) == .Some(2u32)
+    assert next_gen(std.u32.MAX - 1u32) == .Some(std.u32.MAX)
+    assert next_gen(std.u32.MAX).is_none()
 }
 
 test "sparse set handle stability under 500 interleaved inserts and swap removes" {
@@ -921,4 +922,97 @@ test "zero allocation budget on hot path queries" {
         DimPos.new(0i32, std.i32.MAX, std.i32.MAX, std.i32.MAX),
     )
     assert acc > 0u64
+}
+
+test "exhausted slot generation retires instead of wrapping on remove and clear" {
+    // 1. Advancing from MAX - 1 to MAX still recycles the slot; removing at MAX retires it.
+    let pool: WorldPool = WorldPool.new()
+    let p0: DimPos = DimPos.new(0i32, 1i32, 2i32, 3i32)
+    let .Some((h_first, _)) = WorldPool.insert(mut pool, p0, 10u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_first.slot == 0u32 && h_first.gen == 1u32
+
+    let near_max: u32 = std.u32.MAX - 1u32
+    pool.sparse_gen[0u64] = near_max
+    let h_near: WorldHandle = WorldHandle { slot: 0u32, gen: near_max }
+    assert WorldPool.remove(mut pool, h_near).is_some()
+    assert pool.free_slots.len() == 1u64
+    assert pool.sparse_gen[0u64] == std.u32.MAX
+
+    let .Some((h_max, _)) = WorldPool.insert(mut pool, p0, 20u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_max.slot == 0u32 && h_max.gen == std.u32.MAX
+    assert WorldPool.is_alive(pool, h_max)
+    assert !WorldPool.is_alive(pool, h_near)
+
+    assert WorldPool.remove(mut pool, h_max).is_some()
+    assert pool.sparse_dense[0u64] == std.u32.MAX
+    assert pool.sparse_gen[0u64] == std.u32.MAX
+    assert pool.free_slots.len() == 0u64
+    assert !WorldPool.is_alive(pool, h_first)
+    assert !WorldPool.is_alive(pool, h_near)
+    assert !WorldPool.is_alive(pool, h_max)
+    assert WorldPool.dense_of(pool, h_first).is_none()
+    assert WorldPool.dense_of(pool, h_max).is_none()
+    assert WorldPool.remove(mut pool, h_max).is_none()
+    assert pool.free_slots.len() == 0u64
+
+    let .Some((h_fresh, _)) = WorldPool.insert(mut pool, p0, 30u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_fresh.slot == 1u32 && h_fresh.gen == 1u32
+    assert WorldPool.count(pool) == 1u32
+    assert WorldPool.get_at(pool, p0) == .Some(h_fresh)
+    assert WorldPool.kind_of(pool, h_fresh) == .Some(30u16)
+    assert !WorldPool.is_alive(pool, h_first)
+    assert !WorldPool.is_alive(pool, h_max)
+
+    // 2. clear retires MAX-generation live slots while recycling non-exhausted slots.
+    let p2: WorldPool = WorldPool.new()
+    let pos_a: DimPos = DimPos.new(0i32, 10i32, 0i32, 0i32)
+    let pos_b: DimPos = DimPos.new(0i32, 11i32, 0i32, 0i32)
+    let .Some((ha0, _)) = WorldPool.insert(mut p2, pos_a, 1u16, 0u16) else {
+        assert false
+        return
+    }
+    let .Some((hb0, _)) = WorldPool.insert(mut p2, pos_b, 2u16, 0u16) else {
+        assert false
+        return
+    }
+    let sa: u64 = ha0.slot.to_u64()
+    p2.sparse_gen[sa] = std.u32.MAX
+    let ha_max: WorldHandle = WorldHandle { slot: ha0.slot, gen: std.u32.MAX }
+
+    WorldPool.clear(mut p2)
+    assert WorldPool.count(p2) == 0u32
+    assert p2.sparse_dense[sa] == std.u32.MAX
+    assert p2.sparse_gen[sa] == std.u32.MAX
+    assert p2.free_slots.len() == 1u64
+    assert p2.free_slots[0u64] == hb0.slot
+    assert !WorldPool.is_alive(p2, ha0)
+    assert !WorldPool.is_alive(p2, ha_max)
+    assert !WorldPool.is_alive(p2, hb0)
+
+    let .Some((h_reused, _)) = WorldPool.insert(mut p2, pos_a, 3u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_reused.slot == hb0.slot && h_reused.gen == 2u32
+    let .Some((h_new, _)) = WorldPool.insert(mut p2, pos_b, 4u16, 0u16) else {
+        assert false
+        return
+    }
+    assert h_new.slot != ha0.slot && h_new.slot != hb0.slot && h_new.gen == 1u32
+    assert !WorldPool.is_alive(p2, ha0)
+    assert !WorldPool.is_alive(p2, ha_max)
+
+    // Subsequent clear must not re-add the already-retired slot.
+    WorldPool.clear(mut p2)
+    assert p2.free_slots.len() == 2u64
+    assert p2.free_slots[0u64] != ha0.slot && p2.free_slots[1u64] != ha0.slot
 }

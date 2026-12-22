@@ -40,7 +40,8 @@ priv const MAX_LIVE_ENTRIES: u64 = 0xFFFF_FFFEu64
 /// Generational sparse-set handle identifying a placed entry in a `WorldPool`.
 ///
 /// The `slot` indexes the sparse indirection table and `gen` increments on every removal
-/// (skipping `0`) so stale handles from removed entries never alias recycled slots.
+/// (retiring the slot at `std.u32.MAX` instead of wrapping) so stale handles from removed
+/// entries never alias recycled slots.
 @derive(Copy, Eq, Ord, Hash)
 pub struct WorldHandle {
     /// Index into `WorldPool.sparse_dense` (`std.u32.MAX` for the invalid sentinel).
@@ -245,10 +246,23 @@ pub fn swap_pop_bool(mut col: Vec<bool>, sw: RemoveSwap) {
     swap_pop<bool>(mut col, sw)
 }
 
-@overflow(wrap)
-priv fn next_gen(gen: u32) -> u32 {
-    let g: u32 = gen + 1u32
-    if g == 0u32 { 1u32 } else { g }
+priv fn next_gen(gen: u32) -> Option<u32> {
+    if gen == std.u32.MAX {
+        .None
+    } else if gen == 0u32 {
+        .Some(1u32)
+    } else {
+        .Some(gen + 1u32)
+    }
+}
+
+priv fn retire_sparse_slot(mut pool: WorldPool, slot: u32) {
+    let su: u64 = slot.to_u64()
+    pool.sparse_dense[su] = INVALID_DENSE
+    if next_gen(pool.sparse_gen[su]) is .Some(ng) {
+        pool.sparse_gen[su] = ng
+        pool.free_slots.push(slot)
+    }
 }
 
 priv fn next_pow2(n: u64) -> u64 {
@@ -297,11 +311,11 @@ priv fn zero_chunk() -> DimChunk {
 /// Dimension-aware spatial SoA pool pairing a generational sparse-set with an open-addressed
 /// `DimPos -> sparse_slot` index and deduplicated dirty-chunk tracking.
 pub struct WorldPool {
-    /// Sparse table mapping `sparse_slot -> dense_idx` (`std.u32.MAX` when free).
+    /// Sparse table mapping `sparse_slot -> dense_idx` (`std.u32.MAX` when free or retired).
     pub sparse_dense: Vec<u32>
     /// Sparse table holding the current generation per `sparse_slot` (always non-zero).
     pub sparse_gen: Vec<u32>
-    /// Free list of recycled `sparse_slot` indices ready for reuse.
+    /// Free list of recycled `sparse_slot` indices ready for reuse (excludes retired slots).
     pub free_slots: Vec<u32>
     /// Dense column mapping `dense_idx -> sparse_slot`.
     pub dense_to_sparse: Vec<u32>
@@ -607,13 +621,13 @@ pub fn WorldPool.insert(
 /// Removes `handle` by swap-removing its dense row and bumping its sparse slot generation.
 ///
 /// Surviving `WorldHandle` values remain valid and immediately map to their updated dense
-/// indices. Returns `.None` if `handle` is not alive.
+/// indices. Slots at generation `std.u32.MAX` are permanently retired instead of returned
+/// to `free_slots`. Returns `.None` if `handle` is not alive.
 pub fn WorldPool.remove(mut pool: WorldPool, handle: WorldHandle) -> Option<RemoveSwap> {
     let .Some(dense_idx) = WorldPool.dense_of(pool, handle) else {
         return .None
     }
     let dense_u: u64 = dense_idx.to_u64()
-    let su: u64 = handle.slot.to_u64()
     let pos: DimPos = pool.dense_pos[dense_u]
     let removed_kind: u16 = pool.dense_kind[dense_u]
 
@@ -639,9 +653,7 @@ pub fn WorldPool.remove(mut pool: WorldPool, handle: WorldHandle) -> Option<Remo
     let _: u16 = pop_copy<u16>(mut pool.dense_flags, 0u16)
     let _: WorldHandle = pop_copy<WorldHandle>(mut pool.dense_mb_root, WORLD_HANDLE_INVALID)
 
-    pool.sparse_dense[su] = INVALID_DENSE
-    pool.sparse_gen[su] = next_gen(pool.sparse_gen[su])
-    pool.free_slots.push(handle.slot)
+    retire_sparse_slot(mut pool, handle.slot)
 
     .Some(RemoveSwap {
         removed_dense: dense_idx,
@@ -759,16 +771,14 @@ pub fn WorldPool.drain_dirty(mut pool: WorldPool, mut out: Vec<DimChunk>) -> u32
 /// Removes all live entries and pending dirty chunks while retaining buffer capacity.
 ///
 /// Generations of all previously live sparse slots are bumped so every handle issued before
-/// `clear` remains stale across subsequent inserts.
+/// `clear` remains stale across subsequent inserts. Slots already at generation `std.u32.MAX`
+/// are permanently retired instead of returned to `free_slots`.
 pub fn WorldPool.clear(mut pool: WorldPool) {
     let n: u64 = pool.dense_to_sparse.len()
     let i: u64 = 0u64
     while i < n {
         let s: u32 = pool.dense_to_sparse[i]
-        let su: u64 = s.to_u64()
-        pool.sparse_dense[su] = INVALID_DENSE
-        pool.sparse_gen[su] = next_gen(pool.sparse_gen[su])
-        pool.free_slots.push(s)
+        retire_sparse_slot(mut pool, s)
         i += 1u64
     }
     pool.dense_to_sparse.clear()
