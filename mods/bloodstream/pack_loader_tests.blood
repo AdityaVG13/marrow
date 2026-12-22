@@ -1243,12 +1243,14 @@ test "optional smoke test compiles local PrismLauncher shaderpacks when present"
                 let bc0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
                 let bd0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth)
                 assert PassGraphRuntime.execute_with_targets(mut rt, u, 42u32, 100u32, 101u32, false)
-                // 1 host seed blit plus 1 alt->main sync per persistent (!clear) odd-parity colortex1..15.
+                // 1 host seed blit plus 1 alt->main sync per live persistent (!clear) odd-parity colortex1..15.
                 let expected_sync: u64 = 0u64
                 let sc_i: u64 = 1u64
                 while sc_i < 16u64 {
+                    let sbit: u16 = 1u16 << sc_i.to_u16()
                     if !rt.colortex_clear[sc_i].clear
-                        && (rt.last_flip_state & (1u16 << sc_i.to_u16())) != 0u16
+                        && (rt.last_flip_state & sbit) != 0u16
+                        && (rt.fs_overwritten_before_read_mask & sbit) == 0u16
                         && rt.pool.alt_tex[sc_i] != 0u32
                         && rt.pool.main_tex[sc_i] != 0u32
                     {
@@ -1702,12 +1704,14 @@ test "multi-pass synthetic shaderpack prepare+composite+composite1+final with cu
         assert u.sun_position.y > 90.0f32 && u.moon_position.y < -90.0f32
 
         let u1f_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f)
+        let u1fv_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1fv)
         let bc_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
         let bd_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth)
         assert PassGraphRuntime.execute_with_targets(mut rt, u, 42u32, 100u32, 101u32, false)
         assert rt.last_passes_executed == 4u32
         assert rt.last_seeded_color && rt.last_seeded_depth
-        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f) >= u1f_before + 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f) == u1f_before
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1fv) >= u1fv_before + 2u64
         // 1 host seed blit + 1 feedback-avoided copy-back blit for composite1 colortex0.
         assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc_before + 2u64
         assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) >= bd_before + 1u64
@@ -1971,7 +1975,7 @@ test "PassGraphRuntime evaluates custom uniforms, legacy gaux clear persistence,
     pl_add_text(mut w, "shaders/world0/composite.fsh", "#version 330 core\n#define KEEP_MASK\nconst bool gaux3Clear = false;\nconst bool gaux1MipmapEnabled = true;\n#ifdef KEEP_MASK\nconst bool colortex2Clear = true;\n#else\nconst bool colortex2Clear = false;\n#endif\nuniform sampler2D colortex4;\nuniform sampler2D colortex6;\nuniform vec2 texelSize;\nuniform float pixelSizeX;\nuniform int framemod8;\nuniform float picked;\nuniform float dayMixer;\nuniform float sm;\nuniform float projY;\n${db46}\nvoid main() { gl_FragData[0] = texture(colortex4, texelSize); gl_FragData[1] = texture(colortex6, vec2(pixelSizeX)); }\n", false)
 
     pl_add_text(mut w, "shaders/world0/composite1.vsh", vsh, false)
-    pl_add_text(mut w, "shaders/world0/composite1.fsh", "#version 330 core\nuniform sampler2D colortex6;\n${db0}\nvoid main() { gl_FragData[0] = texture(colortex6, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/world0/composite1.fsh", "#version 330 core\nconst bool gaux1MipmapEnabled = true;\nuniform sampler2D colortex4;\nuniform sampler2D colortex6;\n${db0}\nvoid main() { gl_FragData[0] = texture(colortex4, vec2(0.5)) + texture(colortex6, vec2(0.5)); }\n", false)
 
     pl_add_text(mut w, "shaders/world0/final.vsh", vsh, false)
     pl_add_text(mut w, "shaders/world0/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture(colortex0, vec2(0.5)); }\n", false)
@@ -2214,4 +2218,353 @@ test "optional live-shader-v2 regression verifies MakeUp, Complementary, Bliss, 
     if cr_opt is .Some(_) { found_packs += 1u32; checked_packs += 1u32 }
     if bl_opt is .Some(_) { found_packs += 1u32; checked_packs += 1u32 }
     assert checked_packs == found_packs && found_packs <= 4u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pl_zero_alloc_eval_cu_probe(mut rt: PassGraphRuntime, frame: gpu.StdUniformFrame) -> f32 {
+    pr_eval_custom_uniforms(mut rt, frame)
+    if rt.custom_uniform_vals.len() > 0u64 {
+        rt.custom_uniform_vals[rt.custom_uniform_vals.len() - 1u64][0]
+    } else {
+        0.0f32
+    }
+}
+
+priv fn pl_build_msfu_packet(frame: gpu.StdUniformFrame) -> [u8; 992] {
+    let pkt: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_MAGIC, gpu.MSFU_MAGIC)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_VERSION, gpu.MSFU_VERSION)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_FIELD_COUNT, gpu.MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_TOTAL_BYTES, gpu.MSFU_TOTAL_BYTES.to_u32())
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_FLAGS, gpu.MSFU_FLAG_HAS_PREVIOUS)
+    let _ = gpu.pack_std_uniform_frame_std140(frame, mut pkt[gpu.MSFU_OFF_STD_UBO..gpu.MSFU_OFF_EXT_BASE])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_CAMERA_POS_F64, frame.camera_position_f64[0])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 8u64, frame.camera_position_f64[1])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_CAMERA_POS_F64 + 16u64, frame.camera_position_f64[2])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64, frame.previous_camera_position_f64[0])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 8u64, frame.previous_camera_position_f64[1])
+    wire.put_f64_le(mut pkt, gpu.MSFU_OFF_EXT_PREV_CAMERA_POS_F64 + 16u64, frame.previous_camera_position_f64[2])
+    wire.put_f32_le(mut pkt, gpu.MSFU_OFF_EXT_SCREEN_BRIGHTNESS, frame.screen_brightness)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_HELD_ITEM_ID, frame.held_item_id)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_HELD_BLOCK_LIGHT, frame.held_block_light_value)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_HELD_ITEM_ID_2, frame.held_item_id2)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_HELD_BLOCK_LIGHT_2, frame.held_block_light_value2)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_MOON_PHASE, if frame.moon_phase >= 0i32 { frame.moon_phase } else { 0i32 })
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_DIMENSION_ID, frame.dimension_id)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_PAD0, 0i32)
+    pkt
+}
+
+test "activate_zip_pack_gpu syncs disambiguated -2 slug so subsequent frames do zero recompiles" {
+    let raw: Vec<u8> = pl_build_sample_pack_zip("")
+    let st: BloodstreamState = BloodstreamState.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    assert register_zip_pack(mut st, "Demo", "dir_a/Demo.zip", raw.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+    assert st.zip_packs[0u64].id == "demo"
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    provide { gl_api.MockGlDispatch(s), std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("dir_b")?
+        std.sys.Fs.write_atomic("dir_b/demo.zip", raw.view_of())?
+        let opts: ShaderPackOptions = ShaderPackOptions.new()
+        let act = activate_zip_pack_gpu(mut st, "Demo", "dir_b/demo.zip", raw.view_of(), 0i32, opts, CoreUpgradeConfig.default_330(), 640u32, 360u32)
+        assert act == .Ok(1u32)
+        assert st.zip_packs[1u64].id == "demo-2"
+        assert st.pass_rt.pack_id == "demo-2"
+        assert st.active_zip_pack == .Some(1u32)
+        if st.active_compiled_pack is .Some(cp) {
+            assert cp.meta.id == "demo-2"
+        } else {
+            assert false
+        }
+
+        // Frame 1 and Frame 2 via on_world_post must NOT recompile programs or reset frames_executed.
+        let comp0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram)
+        let _ = on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        let live_after_f1: u64 = gl_api.mock_gl_live_count(s)
+        let _ = on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram) == comp0
+        assert gl_api.mock_gl_live_count(s) == live_after_f1
+        assert st.pass_rt.frames_executed == 2u64
+
+        // Re-applying via activate_shaderpack_path_gpu preserves -2 slug and leaks zero GL handles.
+        let opts2: ShaderPackOptions = ShaderPackOptions.new()
+        let react = activate_shaderpack_path_gpu(mut st, "Demo", "dir_b/demo.zip", 0i32, opts2, CoreUpgradeConfig.default_330(), 640u32, 360u32)
+        assert react == .Ok(1u32)
+        assert st.zip_packs[1u64].id == "demo-2"
+        assert st.pass_rt.pack_id == "demo-2"
+        let comp1: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram)
+        let _ = on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        let _ = on_world_post(mut st, mut g, frame, 0u32, 100u32, 101u32)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram) == comp1
+        assert gl_api.mock_gl_live_count(s) == live_after_f1
+        assert st.pass_rt.frames_executed == 2u64
+        PassGraphRuntime.destroy(mut st.pass_rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "PassGraphRuntime steady state: zero-alloc custom uniform eval, MSFU round-trip, slot-1 seed, depthtex1, and 36-pass bounds" {
+    // 1. Non-zero primary gbuffer color slot (DRAWBUFFERS:1) + prepare + MSFU + zero-alloc eval.
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("uniform.float.sm_rain = smooth(7, rainStrength, 2.0, 2.0)\n")
+    props.push_str("uniform.float.sm_anon = smooth(wetness, 1.0, 1.0)\n")
+    props.push_str("uniform.float.sb_copy = screenBrightness\n")
+    props.push_str("uniform.int.held_copy = heldItemId\n")
+    props.push_str("uniform.int.dim_copy = dimensionId\n")
+    props.push_str("uniform.float.combined = sm_rain + sm_anon + sb_copy\n")
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    let db17: str = pl_block_comment("DRAWBUFFERS:17")
+    pl_add_text(mut w, "shaders/prepare.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 330 core\nconst bool colortex1Clear = false;\nconst bool colortex7Clear = false;\n${db17}\nvoid main() { gl_FragData[0] = vec4(0.1); gl_FragData[1] = vec4(0.2); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.fsh", "#version 330 core\n${db1}\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+    pl_add_text(mut w, "shaders/deferred.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/deferred.fsh", "#version 330 core\nuniform sampler2D colortex1;\nuniform sampler2D depthtex0;\nuniform sampler2D depthtex1;\nuniform ivec2 eyeBrightnessSmooth;\n${db1}\nvoid main() { gl_FragData[0] = texture(colortex1, vec2(0.5)) + texture(depthtex0, vec2(0.5)) + texture(depthtex1, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 330 core\nconst bool colortex1MipmapEnabled = true;\nuniform sampler2D colortex1;\nvoid main() { gl_FragColor = texture(colortex1, vec2(0.5)); }\n", false)
+    let raw_zip: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("Slot1", "shaderpacks/Slot1.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 64u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "eyeBrightnessSmooth", 11i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "sb_copy", 12i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "held_copy", 13i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "dim_copy", 14i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "viewWidth", 15i32)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 640u32, 360u32) is .Ok(_)
+        assert rt.primary_gbuf_color_slot == 1i8 && !rt.gbuf_writes_colortex0 && !rt.post_gbuf_reads_c0_first
+        // Both colortex1 and colortex7 are overwritten full-screen by prepare before being read.
+        assert (rt.fs_overwritten_before_read_mask & 2u16) != 0u16
+        assert (rt.fs_overwritten_before_read_mask & 128u16) != 0u16
+        // Smooth slots pre-registered during init.
+        assert rt.smooth_ids.len() == 2u64
+
+        // Zero-allocation custom-uniform evaluation check.
+        let sf0: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf0.rain_strength = 0.5f32
+        sf0.wetness = 0.25f32
+        sf0.screen_brightness = 0.75f32
+        let _: f32 = pl_zero_alloc_eval_cu_probe(mut rt, sf0)
+        sf0.rain_strength = 1.0f32
+        let _: f32 = pl_zero_alloc_eval_cu_probe(mut rt, sf0)
+
+        // MSFU round-trip & invalid packet rejection.
+        let bad_pkt: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        assert !pr_apply_msfu_bytes(mut rt, bad_pkt)
+        let mf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        mf.screen_brightness = 0.85f32
+        mf.held_item_id = 50i32
+        mf.dimension_id = -1i32
+        mf.eye_brightness_smooth = [128i32, 240i32]
+        let pkt: [u8; 992] = pl_build_msfu_packet(mf)
+        assert pr_apply_msfu_bytes(mut rt, pkt)
+        assert rt.msfu_pending && rt.dimension_id == -1i32
+
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 500u32, 501u32, false)
+        assert !rt.msfu_pending
+        assert rt.last_seeded_color && rt.last_seeded_depth
+        assert rt.pool.depthtex[0] != 0u32 && rt.pool.depthtex[1] != 0u32
+
+        // Verify MSFU extended values flowed into custom uniforms.
+        let saw_sb: bool = false
+        let saw_held: bool = false
+        let saw_dim: bool = false
+        let ui: u64 = 0u64
+        while ui < rt.custom_uniforms.len() {
+            if rt.custom_uniforms[ui].name == "sb_copy" {
+                assert std.f32.abs(rt.custom_uniform_vals[ui][0] - 0.85f32) < 1.0e-5f32
+                saw_sb = true
+            } else if rt.custom_uniforms[ui].name == "held_copy" {
+                assert rt.custom_uniform_vals[ui][0] == 50.0f32
+                saw_held = true
+            } else if rt.custom_uniforms[ui].name == "dim_copy" {
+                assert rt.custom_uniform_vals[ui][0] == -1.0f32
+                saw_dim = true
+            }
+            ui += 1u64
+        }
+        assert saw_sb && saw_held && saw_dim
+
+        // Steady-state frame 2: 0 QueryUniformLoc, 0 Uniform1f, 0 Uniform1i, 0 CreateMrtFbo,
+        // 0 GetError, 1 BlitColor (colortex1 seed only), 2 BlitDepth (depthtex0 + depthtex1), 1 mipmap.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+        })
+        assert PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 500u32, 501u32, false)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.QueryUboIndex) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1i) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CreateMrtFbo) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CreateFbo) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.GetError) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.GenerateMipmap2d) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform2iv) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1fv) >= 1u64
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+
+    // 2. 36-pass synthetic graph (35 composite + 1 final): only composite20 requests mipmaps on colortex0;
+    //    dead feedback-avoided copy-back on colortex3 in composite25 is skipped.
+    let w36: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w36, "shaders/shaders.properties", "flip.composite25.colortex3 = false\n", false)
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    let db03: str = pl_block_comment("DRAWBUFFERS:03")
+    let k: u32 = 0u32
+    while k < 35u32 {
+        let sname: str = if k == 0u32 { "composite" } else { "composite${k}" }
+        pl_add_text(mut w36, "shaders/${sname}.vsh", vsh, false)
+        let fsrc: str = if k == 20u32 {
+            "#version 330 core\nconst bool colortex0MipmapEnabled = true;\nuniform sampler2D colortex0;\n${db0}\nvoid main() { gl_FragData[0] = texture(colortex0, vec2(0.5)); }\n"
+        } else if k == 25u32 {
+            "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D colortex3;\n${db03}\nvoid main() { gl_FragData[0] = texture(colortex0, vec2(0.5)); gl_FragData[1] = texture(colortex3, vec2(0.5)); }\n"
+        } else {
+            "#version 330 core\nuniform sampler2D colortex0;\n${db0}\nvoid main() { gl_FragData[0] = texture(colortex0, vec2(0.5)); }\n"
+        }
+        pl_add_text(mut w36, "shaders/${sname}.fsh", fsrc, false)
+        k += 1u32
+    }
+    pl_add_text(mut w36, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w36, "shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture(colortex0, vec2(0.5)); }\n", false)
+    let z36: Vec<u8> = w36.finish()
+    let cp36: CompiledZipPack = match compile_zip_pack("Big36", "shaderpacks/Big36.zip", z36.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s36 = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s36)
+    let rt36: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s36) } {
+        assert PassGraphRuntime.init(mut rt36, cp36, 320u32, 180u32) is .Ok(_)
+        assert rt36.passes.len() == 36u64
+        let u36: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert PassGraphRuntime.execute_with_targets(mut rt36, u36, 0u32, 900u32, 901u32, false)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s36, |mut st: gl_api.MockGlState| {
+            st.call_log.clear()
+        })
+        assert PassGraphRuntime.execute_with_targets(mut rt36, u36, 0u32, 900u32, 901u32, false)
+        assert rt36.last_passes_executed == 36u32
+        assert pl_count_gl_calls(s36, gl_api.GlCallTag.QueryUniformLoc) == 0u64
+        assert pl_count_gl_calls(s36, gl_api.GlCallTag.Uniform1f) == 0u64
+        assert pl_count_gl_calls(s36, gl_api.GlCallTag.CreateMrtFbo) == 0u64
+        // Only 1 mipmap (before composite20), not 35; only 1 blit (host seed; dead colortex3 feedback copy skipped).
+        assert pl_count_gl_calls(s36, gl_api.GlCallTag.GenerateMipmap2d) == 1u64
+        assert pl_count_gl_calls(s36, gl_api.GlCallTag.BlitColor) == 1u64
+        PassGraphRuntime.destroy(mut rt36)
+    }
+    assert gl_api.mock_gl_is_clean(s36)
+}
+priv fn pl_assert_real_pack_steady(
+    path: str,
+    zbytes: [u8],
+    want_gbuf_slot: i8,
+    max_mips: u64,
+    max_blits: u64,
+) -> bool {
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let pack: CompiledZipPack = match compile_zip_pack("", path, zbytes, 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => return false,
+    }
+    let s = gl_api.mock_gl_new()
+    let pid: u32 = 1u32
+    while pid <= 256u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "viewWidth", 10i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "frameTime", 11i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "eyeBrightness", 12i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "eyeBrightnessSmooth", 13i32)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    let ok: bool = false
+    provide { gl_api.MockGlDispatch(s) } {
+        if PassGraphRuntime.init(mut rt, pack, 1280u32, 720u32) is .Ok(_) {
+            let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+            u.view_width = 1280.0f32
+            u.view_height = 720.0f32
+            u.aspect_ratio = 1280.0f32 / 720.0f32
+            u.world_time = 4500i32
+            u.frame_time = 0.016f32
+            let ok1: bool = PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 100u32, 101u32, false)
+            std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+                st.call_log.clear()
+            })
+            u.frame_counter = 2i32
+            let ok2: bool = PassGraphRuntime.execute_with_targets(mut rt, u, 0u32, 100u32, 101u32, false)
+            let qloc: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUniformLoc)
+            let qubo: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.QueryUboIndex)
+            let u1f: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f)
+            let u1i: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1i)
+            let u1fv: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1fv)
+            let u2iv: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform2iv)
+            let cfbo: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.CreateMrtFbo)
+            let mip: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.GenerateMipmap2d)
+            let bc: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
+            ok = ok1 && ok2
+                && rt.primary_gbuf_color_slot == want_gbuf_slot
+                && rt.last_seeded_color && rt.last_seeded_depth
+                && qloc == 0u64 && qubo == 0u64
+                && u1f == 0u64 && u1i == 0u64
+                && cfbo == 0u64
+                && u1fv > 0u64 && u2iv > 0u64
+                && mip <= max_mips && bc <= max_blits
+            PassGraphRuntime.destroy(mut rt)
+        }
+    }
+    let clean: bool = gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+    ok && clean
+}
+
+test "optional live-shader-v3 steady-state zero-lookup and bounded copy/mipmap counts when present" {
+    let base: str = "C:/Users/Lukem/AppData/Local/Temp/opencode/live-shader-v3/gamedir/shaderpacks"
+    let b_bsl: Option<Vec<u8>> = provide { std.sys.SystemFs } { try { .Some(std.sys.Fs.read("${base}/BSL_v10.1.1.zip")?) } catch { std.sys.IoError { .. } => .None } }
+    let b_cr: Option<Vec<u8>> = provide { std.sys.SystemFs } { try { .Some(std.sys.Fs.read("${base}/ComplementaryReimagined_r5.9.3.zip")?) } catch { std.sys.IoError { .. } => .None } }
+    let b_mu: Option<Vec<u8>> = provide { std.sys.SystemFs } { try { .Some(std.sys.Fs.read("${base}/MakeUp-UltraFast-9.6b.zip")?) } catch { std.sys.IoError { .. } => .None } }
+    let b_bl: Option<Vec<u8>> = provide { std.sys.SystemFs } { try { .Some(std.sys.Fs.read("${base}/Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip")?) } catch { std.sys.IoError { .. } => .None } }
+    let found: u32 = 0u32
+    let checked: u32 = 0u32
+    if b_bsl is .Some(v) {
+        found += 1u32
+        if pl_assert_real_pack_steady("BSL_v10.1.1.zip", v.view_of(), 0i8, 4u64, 3u64) { checked += 1u32 }
+    }
+    if b_cr is .Some(v) {
+        found += 1u32
+        if pl_assert_real_pack_steady("ComplementaryReimagined_r5.9.3.zip", v.view_of(), 0i8, 4u64, 5u64) { checked += 1u32 }
+    }
+    if b_mu is .Some(v) {
+        found += 1u32
+        if pl_assert_real_pack_steady("MakeUp-UltraFast-9.6b.zip", v.view_of(), 1i8, 2u64, 4u64) { checked += 1u32 }
+    }
+    if b_bl is .Some(v) {
+        found += 1u32
+        if pl_assert_real_pack_steady("Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip", v.view_of(), 1i8, 2u64, 4u64) { checked += 1u32 }
+    }
+    assert checked == found && found <= 4u32
 }

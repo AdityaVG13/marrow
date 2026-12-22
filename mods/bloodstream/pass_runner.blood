@@ -108,7 +108,8 @@ priv struct PrCustomUniform {
     pub kind: u8
     pub is_uniform: bool
     pub is_last_def: bool
-    pub ops: Vec<PrCuOp>
+    pub op_start: u32
+    pub op_len: u32
 }
 
 @derive(Copy, Eq)
@@ -144,6 +145,68 @@ priv fn pr_cu_comp(val: PrCuVal, c: u8) -> f64 {
     } else {
         0.0f64
     }
+}
+
+priv fn pr_f32_to_i32_sat(x: f32) -> i32 {
+    if !std.f32.is_finite(x) {
+        return if std.f32.is_nan(x) { 0i32 } else if x > 0.0f32 { 2147483647i32 } else { -2147483648i32 }
+    }
+    if x >= 2147483648.0f32 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f32 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn pr_f64_to_i32_sat(x: f64) -> i32 {
+    if !std.f64.is_finite(x) {
+        return if std.f64.is_nan(x) { 0i32 } else if x > 0.0f64 { 2147483647i32 } else { -2147483648i32 }
+    }
+    if x >= 2147483647.0f64 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f64 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn pr_sanitize_finite_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn pr_sanitize_pos_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) && x > 0.0f32 { x } else { fallback }
+}
+
+priv fn pr_clamp_light_i32(v: i32) -> i32 {
+    if v < 0i32 { 0i32 } else if v > 240i32 { 240i32 } else { v }
+}
+
+priv fn pr_sanitize_std_frame(mut f: gpu.StdUniformFrame, fallback_w: u32, fallback_h: u32) {
+    let fw: f32 = if fallback_w > 0u32 { fallback_w.to_f32() } else { 1.0f32 }
+    let fh: f32 = if fallback_h > 0u32 { fallback_h.to_f32() } else { 1.0f32 }
+    f.view_width = pr_sanitize_pos_f32(f.view_width, fw)
+    f.view_height = pr_sanitize_pos_f32(f.view_height, fh)
+    f.aspect_ratio = pr_sanitize_pos_f32(f.aspect_ratio, f.view_width / f.view_height)
+    f.frame_time = pr_sanitize_pos_f32(f.frame_time, 1.0f32 / 60.0f32)
+    f.frame_time_counter = pr_sanitize_finite_f32(f.frame_time_counter, 0.0f32)
+    f.near = pr_sanitize_pos_f32(f.near, 0.05f32)
+    let raw_far: f32 = pr_sanitize_pos_f32(f.far, 256.0f32)
+    f.far = if raw_far > f.near { raw_far } else { f.near + 1.0f32 }
+    f.rain_strength = pr_sanitize_finite_f32(f.rain_strength, 0.0f32)
+    f.wetness = pr_sanitize_finite_f32(f.wetness, 0.0f32)
+    f.night_vision = pr_sanitize_finite_f32(f.night_vision, 0.0f32)
+    f.blindness = pr_sanitize_finite_f32(f.blindness, 0.0f32)
+    f.darkness_factor = pr_sanitize_finite_f32(f.darkness_factor, 0.0f32)
+    f.thunder_strength = pr_sanitize_finite_f32(f.thunder_strength, 0.0f32)
+    f.screen_brightness = pr_sanitize_finite_f32(f.screen_brightness, 0.5f32)
+    f.center_depth_smooth = pr_sanitize_finite_f32(f.center_depth_smooth, 1.0f32)
+    f.alpha_test_ref = pr_sanitize_finite_f32(f.alpha_test_ref, 0.1f32)
+    f.eye_brightness = [pr_clamp_light_i32(f.eye_brightness[0]), pr_clamp_light_i32(f.eye_brightness[1])]
+    f.eye_brightness_smooth = [pr_clamp_light_i32(f.eye_brightness_smooth[0]), pr_clamp_light_i32(f.eye_brightness_smooth[1])]
 }
 
 priv fn pr_cu_skip_ws(raw: [u8], mut p: PrCuParser) {
@@ -305,6 +368,13 @@ priv fn pr_cu_lookup_builtin(name: str) -> u32 {
     else if name == "maxPlayerHealth" { 34u32 }
     else if name == "biome_precipitation" { 35u32 }
     else if name == "screenBrightness" { 36u32 }
+    else if name == "heldItemId" { 37u32 }
+    else if name == "heldBlockLightValue" { 38u32 }
+    else if name == "heldItemId2" { 39u32 }
+    else if name == "heldBlockLightValue2" { 40u32 }
+    else if name == "thunderStrength" { 41u32 }
+    else if name == "dimensionId" { 42u32 }
+    else if name == "entityId" { 43u32 }
     else { 0u32 }
 }
 
@@ -398,6 +468,8 @@ priv fn pr_cu_parse_primary(
             p.pos += 1u64
             p.depth += 1u32
             let argc: u32 = 0u32
+            let first_arg_const: bool = false
+            let first_arg_val: f64 = 0.0f64
             pr_cu_skip_ws(raw, mut p)
             if p.pos < n && raw[p.pos] != ')' {
                 loop {
@@ -405,7 +477,12 @@ priv fn pr_cu_parse_primary(
                         p.ok = false
                         break
                     }
+                    let arg_op_start: u64 = ops.len()
                     pr_cu_parse_or(raw, defs, mut p, mut ops)
+                    if argc == 0u32 && ops.len() == arg_op_start + 1u64 && ops[arg_op_start].tag == PR_CU_OP_CONST {
+                        first_arg_const = true
+                        first_arg_val = ops[arg_op_start].val
+                    }
                     argc += 1u32
                     if !p.ok {
                         break
@@ -429,6 +506,8 @@ priv fn pr_cu_parse_primary(
             if fn_id == PR_CU_FN_SMOOTH && argc == 3u32 {
                 extra_val = p.next_anon_smooth.to_f64()
                 p.next_anon_smooth -= 1i32
+            } else if fn_id == PR_CU_FN_SMOOTH && argc == 4u32 {
+                extra_val = if first_arg_const { first_arg_val } else { -1.0e12f64 }
             }
             ops.push(PrCuOp { tag: PR_CU_OP_CALL, a: fn_id, b: argc, val: extra_val })
             return
@@ -611,7 +690,31 @@ priv fn pr_cu_parse_type(ty: str) -> Option<u8> {
     else { .None }
 }
 
-priv fn pr_parse_custom_uniforms(extras: [glsl.PropEntry]) -> Vec<PrCustomUniform> {
+priv fn pr_preregister_smooth_key(
+    key: i32,
+    mut ids: Vec<i32>,
+    mut vals: Vec<f32>,
+    mut inited: Vec<bool>,
+) {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == key {
+            return
+        }
+        i += 1u64
+    }
+    ids.push(key)
+    vals.push(0.0f32)
+    inited.push(false)
+}
+
+priv fn pr_parse_custom_uniforms(
+    extras: [glsl.PropEntry],
+    mut all_ops: Vec<PrCuOp>,
+    mut smooth_ids: Vec<i32>,
+    mut smooth_vals: Vec<f32>,
+    mut smooth_inited: Vec<bool>,
+) -> Vec<PrCustomUniform> {
     let out: Vec<PrCustomUniform> = Vec.new<PrCustomUniform>()
     let next_anon: i32 = -1i32
     let i: u64 = 0u64
@@ -642,9 +745,9 @@ priv fn pr_parse_custom_uniforms(extras: [glsl.PropEntry]) -> Vec<PrCustomUnifor
                             next_anon_smooth: next_anon,
                             ok: true,
                         }
-                        let ops: Vec<PrCuOp> = Vec.new<PrCuOp>()
+                        let op_start: u64 = all_ops.len()
                         if expr_bytes.len() > 0u64 {
-                            pr_cu_parse_or(expr_bytes, out.view_of(), mut parser, mut ops)
+                            pr_cu_parse_or(expr_bytes, out.view_of(), mut parser, mut all_ops)
                             pr_cu_skip_ws(expr_bytes, mut parser)
                             if parser.pos != expr_bytes.len() {
                                 parser.ok = false
@@ -653,14 +756,33 @@ priv fn pr_parse_custom_uniforms(extras: [glsl.PropEntry]) -> Vec<PrCustomUnifor
                             parser.ok = false
                         }
                         next_anon = parser.next_anon_smooth
-                        if parser.ok && ops.len() > 0u64 {
+                        let op_len: u64 = all_ops.len() - op_start
+                        if parser.ok && op_len > 0u64 {
+                            let si: u64 = op_start
+                            while si < all_ops.len() {
+                                let sop: PrCuOp = all_ops[si]
+                                if sop.tag == PR_CU_OP_CALL && sop.a == PR_CU_FN_SMOOTH {
+                                    if sop.b == 3u32 || (sop.b == 4u32 && sop.val > -1.0e11f64) {
+                                        pr_preregister_smooth_key(
+                                            pr_f64_to_i32_sat(sop.val),
+                                            mut smooth_ids,
+                                            mut smooth_vals,
+                                            mut smooth_inited,
+                                        )
+                                    }
+                                }
+                                si += 1u64
+                            }
                             out.push(PrCustomUniform {
                                 name: move uname,
                                 kind: kind,
                                 is_uniform: is_uni,
                                 is_last_def: true,
-                                ops: move ops,
+                                op_start: op_start.to_u32(),
+                                op_len: op_len.to_u32(),
                             })
+                        } else {
+                            all_ops.truncate(op_start)
                         }
                     }
                 }
@@ -723,7 +845,10 @@ priv fn pr_cu_eval_builtin(frame: gpu.StdUniformFrame, bid: u32, comp: u32) -> P
         else if bid == 18u32 { pr_cu_scalar(frame.near.to_f64()) }
         else if bid == 19u32 { pr_cu_scalar(frame.far.to_f64()) }
         else if bid == 20u32 { pr_cu_scalar(frame.is_eye_in_water.to_f64()) }
-        else if bid == 21u32 { pr_cu_scalar((((frame.world_day % 8i32) + 8i32) % 8i32).to_f64()) }
+        else if bid == 21u32 {
+            let mp: i32 = if frame.moon_phase >= 0i32 { frame.moon_phase % 8i32 } else { ((frame.world_day % 8i32) + 8i32) % 8i32 }
+            pr_cu_scalar(mp.to_f64())
+        }
         else if bid == 22u32 { pr_cu_vec(frame.sun_position.x.to_f64(), frame.sun_position.y.to_f64(), frame.sun_position.z.to_f64(), 0.0f64, 3u8) }
         else if bid == 23u32 { pr_cu_vec(frame.moon_position.x.to_f64(), frame.moon_position.y.to_f64(), frame.moon_position.z.to_f64(), 0.0f64, 3u8) }
         else if bid == 24u32 { pr_cu_vec(frame.shadow_light_position.x.to_f64(), frame.shadow_light_position.y.to_f64(), frame.shadow_light_position.z.to_f64(), 0.0f64, 3u8) }
@@ -738,7 +863,14 @@ priv fn pr_cu_eval_builtin(frame: gpu.StdUniformFrame, bid: u32, comp: u32) -> P
         else if bid == 33u32 { pr_cu_scalar(1.0f64) }
         else if bid == 34u32 { pr_cu_scalar(20.0f64) }
         else if bid == 35u32 { pr_cu_scalar(1.0f64) }
-        else if bid == 36u32 { pr_cu_scalar(0.5f64) }
+        else if bid == 36u32 { pr_cu_scalar(frame.screen_brightness.to_f64()) }
+        else if bid == 37u32 { pr_cu_scalar(frame.held_item_id.to_f64()) }
+        else if bid == 38u32 { pr_cu_scalar(frame.held_block_light_value.to_f64()) }
+        else if bid == 39u32 { pr_cu_scalar(frame.held_item_id2.to_f64()) }
+        else if bid == 40u32 { pr_cu_scalar(frame.held_block_light_value2.to_f64()) }
+        else if bid == 41u32 { pr_cu_scalar(frame.thunder_strength.to_f64()) }
+        else if bid == 42u32 { pr_cu_scalar(frame.dimension_id.to_f64()) }
+        else if bid == 43u32 { pr_cu_scalar(-1.0f64) }
         else { pr_cu_scalar(0.0f64) }
     if comp < 4u32 {
         pr_cu_scalar(pr_cu_comp(full, comp.to_u8()))
@@ -889,7 +1021,7 @@ priv fn pr_cu_eval_call(
     }
     if fn_id == PR_CU_FN_SMOOTH {
         if ac == 4u64 {
-            let key: i32 = args[0u64].v[0u64].to_i32()
+            let key: i32 = pr_f64_to_i32_sat(args[0u64].v[0u64])
             let r: f64 = pr_cu_smooth_step(
                 key,
                 args[1u64].v[0u64],
@@ -902,7 +1034,7 @@ priv fn pr_cu_eval_call(
             )
             return pr_cu_scalar(r)
         } else if ac == 3u64 {
-            let key: i32 = anon_smooth.to_i32()
+            let key: i32 = pr_f64_to_i32_sat(anon_smooth)
             let r: f64 = pr_cu_smooth_step(
                 key,
                 args[0u64].v[0u64],
@@ -1059,10 +1191,12 @@ priv fn pr_eval_custom_uniforms(mut rt: PassGraphRuntime, frame: gpu.StdUniformF
     let ui: u64 = 0u64
     while ui < n {
         let sp: u64 = 0u64
-        let oi: u64 = 0u64
-        let ops_len: u64 = rt.custom_uniforms[ui].ops.len()
-        while oi < ops_len {
-            let op: PrCuOp = rt.custom_uniforms[ui].ops[oi]
+        let op_start: u64 = rt.custom_uniforms[ui].op_start.to_u64()
+        let op_end: u64 = op_start + rt.custom_uniforms[ui].op_len.to_u64()
+        let total_ops: u64 = rt.custom_uniform_ops.len()
+        let oi: u64 = op_start
+        while oi < op_end && oi < total_ops {
+            let op: PrCuOp = rt.custom_uniform_ops[oi]
             if op.tag == PR_CU_OP_CONST {
                 if sp < 96u64 {
                     stack[sp] = pr_cu_scalar(op.val)
@@ -1170,24 +1304,28 @@ priv fn pr_eval_custom_uniforms(mut rt: PassGraphRuntime, frame: gpu.StdUniformF
 
 priv fn pr_upload_pass_custom_uniforms(
     prog: u32,
-    locs: [(u32, i32)],
+    uidxs: [u32],
+    locs: [i32],
+    start: u64,
+    count: u64,
     defs: [PrCustomUniform],
     vals: [[f32; 4]],
 ) needs { gl_api.GlDispatch } {
-    if prog == 0u32 || locs.len() == 0u64 {
+    if prog == 0u32 || count == 0u64 {
         return
     }
-    let i: u64 = 0u64
-    while i < locs.len() {
-        let uidx: u64 = locs[i].0.to_u64()
-        let loc: i32 = locs[i].1
+    let end: u64 = start + count
+    let i: u64 = start
+    while i < end && i < uidxs.len() && i < locs.len() {
+        let uidx: u64 = uidxs[i].to_u64()
+        let loc: i32 = locs[i]
         if loc >= 0i32 && uidx < defs.len() && uidx < vals.len() {
             let kind: u8 = defs[uidx].kind
             let v: [f32; 4] = vals[uidx]
             if kind == PR_CU_TY_FLOAT {
-                gl_api.GlDispatch.uniform_1f(prog, defs[uidx].name, v[0])
+                gpu.upload_cached_uniform_1f(loc, v[0])
             } else if kind == PR_CU_TY_INT {
-                gpu.upload_cached_uniform_1i(loc, v[0].to_i32())
+                gpu.upload_cached_uniform_1i(loc, pr_f32_to_i32_sat(v[0]))
             } else if kind == PR_CU_TY_BOOL {
                 gpu.upload_cached_uniform_1i(loc, if v[0] != 0.0f32 { 1i32 } else { 0i32 })
             } else if kind == PR_CU_TY_VEC2 {
@@ -1376,7 +1514,7 @@ priv fn pr_scan_const_mipmaps_and_clears(
 
 priv fn pr_scan_active_mipmaps_and_clears(
     pack: CompiledZipPack,
-) -> (gpu.MipmapConfig, [gpu.BufferClearSpec; 16]) {
+) -> (gpu.MipmapConfig, [gpu.BufferClearSpec; 16], u16, Vec<u16>) {
     let mipmaps: gpu.MipmapConfig = gpu.MipmapConfig.empty()
     let clears: [gpu.BufferClearSpec; 16] = [gpu.BufferClearSpec.default_colortex(); 16]
     if pack.graph.consts.generate_shadow_mipmap {
@@ -1392,24 +1530,95 @@ priv fn pr_scan_active_mipmaps_and_clears(
         )
         ei += 1u64
     }
+    let props_mip_mask: u16 = mipmaps.colortex_mask
     let eff_ver: u16 = if pack.upgrade_cfg.target_version == 0u16 {
         CORE_GLSL_DEFAULT_VERSION
     } else {
         pack.upgrade_cfg.target_version
     }
+    let graph_pass_mips: Vec<u16> = Vec.with_capacity<u16>(pack.graph.passes.len())
     let pi: u64 = 0u64
     while pi < pack.graph.passes.len() {
+        let pmip: gpu.MipmapConfig = gpu.MipmapConfig.empty()
         let av: str = pl_filter_active_glsl(pack.graph.passes[pi].vertex_src, eff_ver)
         let af: str = pl_filter_active_glsl(pack.graph.passes[pi].fragment_src, eff_ver)
-        pr_scan_const_mipmaps_and_clears(av, mut mipmaps, mut clears)
-        pr_scan_const_mipmaps_and_clears(af, mut mipmaps, mut clears)
+        pr_scan_const_mipmaps_and_clears(av, mut pmip, mut clears)
+        pr_scan_const_mipmaps_and_clears(af, mut pmip, mut clears)
         if pack.graph.passes[pi].geometry_src is .Some(gs) {
             let ag: str = pl_filter_active_glsl(gs, eff_ver)
-            pr_scan_const_mipmaps_and_clears(ag, mut mipmaps, mut clears)
+            pr_scan_const_mipmaps_and_clears(ag, mut pmip, mut clears)
         }
+        mipmaps.colortex_mask = mipmaps.colortex_mask | pmip.colortex_mask
+        mipmaps.shadow_depth_mask = mipmaps.shadow_depth_mask | pmip.shadow_depth_mask
+        mipmaps.shadow_color_mask = mipmaps.shadow_color_mask | pmip.shadow_color_mask
+        graph_pass_mips.push(pmip.colortex_mask)
         pi += 1u64
     }
-    (mipmaps, clears)
+    (mipmaps, clears, props_mip_mask, move graph_pass_mips)
+}
+
+priv fn pr_find_graph_pass_mip(pack: CompiledZipPack, graph_mips: [u16], stage: str, hint: u64) -> u16 {
+    if hint < pack.graph.passes.len() && hint < graph_mips.len() && pack.graph.passes[hint].stage == stage {
+        return graph_mips[hint]
+    }
+    let i: u64 = 0u64
+    while i < pack.graph.passes.len() && i < graph_mips.len() {
+        if pack.graph.passes[i].stage == stage {
+            return graph_mips[i]
+        }
+        i += 1u64
+    }
+    0u16
+}
+
+priv fn pr_is_colortex_write_unblended(pass: CompiledPassGpu, colortex_idx: u8) -> bool {
+    let base_blended: bool = match pass.blend {
+        .Some(bl) => bl.enabled,
+        .None => false,
+    }
+    if pass.buffer_blends.len() == 0u64 {
+        return !base_blended
+    }
+    let slot_i: u8 = 0u8
+    while slot_i < 8u8 {
+        if pass.bindings.write_targets[slot_i.to_u64()].active
+            && pass.bindings.write_targets[slot_i.to_u64()].colortex_idx == colortex_idx
+        {
+            let bi: u64 = 0u64
+            while bi < pass.buffer_blends.len() {
+                if pass.buffer_blends[bi].buf_slot == slot_i.to_u32() {
+                    return !pass.buffer_blends[bi].enabled
+                }
+                bi += 1u64
+            }
+            return !base_blended
+        }
+        slot_i += 1u8
+    }
+    !base_blended
+}
+
+priv fn pr_flush_dirty_mipmaps(
+    pool: gpu.TargetPool,
+    mipmaps: gpu.MipmapConfig,
+    need_main: u16,
+    need_alt: u16,
+    mut dirty_main: u16,
+    mut dirty_alt: u16,
+) needs { gl_api.GlDispatch } {
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        if (need_main & bit) != 0u16 {
+            let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, false)
+            dirty_main = dirty_main & (0xFFFFu16 ^ bit)
+        }
+        if (need_alt & bit) != 0u16 {
+            let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, true)
+            dirty_alt = dirty_alt & (0xFFFFu16 ^ bit)
+        }
+        c += 1u8
+    }
 }
 
 priv fn pr_upgrade_mipmapped_colortex_filters(
@@ -1487,27 +1696,7 @@ priv fn pr_colortex_override_stage_matches(rule_stage: str, pass_stage: str, kin
     }
 }
 
-priv fn pr_regen_cleared_mipmaps(
-    pool: gpu.TargetPool,
-    mipmaps: gpu.MipmapConfig,
-    cleared_mask: u16,
-    both_sides: bool,
-) needs { gl_api.GlDispatch } {
-    let todo: u16 = cleared_mask & mipmaps.colortex_mask
-    if todo == 0u16 {
-        return
-    }
-    let c: u8 = 1u8
-    while c < 16u8 {
-        if (todo & (1u16 << c.to_u16())) != 0u16 {
-            let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, false)
-            if both_sides && pool.alt_tex[c.to_u64()] != 0u32 {
-                let _: bool = gpu.generate_colortex_mipmap(pool, mipmaps, c, true)
-            }
-        }
-        c += 1u8
-    }
-}
+
 
 /// Cached link-time sampler uniform or UBO binding entry for `CompiledPassGpu`.
 @derive(Eq)
@@ -1649,11 +1838,27 @@ pub struct PassGraphRuntime {
     priv colortex_clear: [gpu.BufferClearSpec; 16]
     priv aux_cleared_once: bool
     priv custom_uniforms: Vec<PrCustomUniform>
+    priv custom_uniform_ops: Vec<PrCuOp>
     priv custom_uniform_vals: Vec<[f32; 4]>
-    priv pass_custom_uniform_locs: Vec<Vec<(u32, i32)>>
+    priv pass_cu_uidxs: Vec<u32>
+    priv pass_cu_locs: Vec<i32>
+    priv pass_cu_ranges: Vec<(u32, u32)>
     priv smooth_ids: Vec<i32>
     priv smooth_vals: Vec<f32>
     priv smooth_inited: Vec<bool>
+    priv pass_mipmap_req_mask: Vec<u16>
+    priv pass_live_out_mask: Vec<u16>
+    priv fs_overwritten_before_read_mask: u16
+    priv dirty_mip_main: u16
+    priv dirty_mip_alt: u16
+    priv dirty_mip_shadow: bool
+    priv primary_gbuf_color_slot: i8
+    priv gbuf_writes_colortex0: bool
+    priv post_gbuf_reads_c0_first: bool
+    priv scratch_layout_units: Vec<u32>
+    priv msfu_frame: Option<gpu.StdUniformFrame>
+    priv msfu_pending: bool
+    priv dimension_id: i32
 }
 
 /// Creates an empty, uninitialized `PassGraphRuntime` with zero OpenGL handles.
@@ -1693,7 +1898,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         prev_mv: math.m4_identity(),
         prev_proj: math.m4_identity(),
         smooth_wetness: 0.0f32,
-        smooth_eye_block: 0.0f32,
+        smooth_eye_block: 240.0f32,
         smooth_eye_sky: 240.0f32,
         elapsed_time_sec: 0.0f32,
         has_final_pass: false,
@@ -1701,11 +1906,27 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         colortex_clear: [gpu.BufferClearSpec.default_colortex(); 16],
         aux_cleared_once: false,
         custom_uniforms: Vec.new<PrCustomUniform>(),
+        custom_uniform_ops: Vec.new<PrCuOp>(),
         custom_uniform_vals: Vec.new<[f32; 4]>(),
-        pass_custom_uniform_locs: Vec.new<Vec<(u32, i32)>>(),
+        pass_cu_uidxs: Vec.new<u32>(),
+        pass_cu_locs: Vec.new<i32>(),
+        pass_cu_ranges: Vec.new<(u32, u32)>(),
         smooth_ids: Vec.new<i32>(),
         smooth_vals: Vec.new<f32>(),
         smooth_inited: Vec.new<bool>(),
+        pass_mipmap_req_mask: Vec.new<u16>(),
+        pass_live_out_mask: Vec.new<u16>(),
+        fs_overwritten_before_read_mask: 0u16,
+        dirty_mip_main: 0u16,
+        dirty_mip_alt: 0u16,
+        dirty_mip_shadow: false,
+        primary_gbuf_color_slot: 0i8,
+        gbuf_writes_colortex0: false,
+        post_gbuf_reads_c0_first: false,
+        scratch_layout_units: Vec.new<u32>(),
+        msfu_frame: .None,
+        msfu_pending: false,
+        dimension_id: 0i32,
     }
 }
 
@@ -1772,7 +1993,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.prev_mv = math.m4_identity()
     rt.prev_proj = math.m4_identity()
     rt.smooth_wetness = 0.0f32
-    rt.smooth_eye_block = 0.0f32
+    rt.smooth_eye_block = 240.0f32
     rt.smooth_eye_sky = 240.0f32
     rt.elapsed_time_sec = 0.0f32
     rt.has_final_pass = false
@@ -1780,11 +2001,27 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.colortex_clear = [gpu.BufferClearSpec.default_colortex(); 16]
     rt.aux_cleared_once = false
     rt.custom_uniforms = Vec.new<PrCustomUniform>()
+    rt.custom_uniform_ops.clear()
     rt.custom_uniform_vals = Vec.new<[f32; 4]>()
-    rt.pass_custom_uniform_locs = Vec.new<Vec<(u32, i32)>>()
+    rt.pass_cu_uidxs.clear()
+    rt.pass_cu_locs.clear()
+    rt.pass_cu_ranges.clear()
     rt.smooth_ids.clear()
     rt.smooth_vals.clear()
     rt.smooth_inited.clear()
+    rt.pass_mipmap_req_mask.clear()
+    rt.pass_live_out_mask.clear()
+    rt.fs_overwritten_before_read_mask = 0u16
+    rt.dirty_mip_main = 0u16
+    rt.dirty_mip_alt = 0u16
+    rt.dirty_mip_shadow = false
+    rt.primary_gbuf_color_slot = 0i8
+    rt.gbuf_writes_colortex0 = false
+    rt.post_gbuf_reads_c0_first = false
+    rt.scratch_layout_units.clear()
+    rt.msfu_frame = .None
+    rt.msfu_pending = false
+    rt.dimension_id = 0i32
 }
 
 priv fn cstr_bytes_to_str(buf: [u8]) -> str {
@@ -2524,7 +2761,7 @@ pub fn PassGraphRuntime.init(
         tai += 1u64
     }
 
-    let (mipmaps, clear_specs): (gpu.MipmapConfig, [gpu.BufferClearSpec; 16]) = pr_scan_active_mipmaps_and_clears(pack)
+    let (mipmaps, clear_specs, props_mip_mask, graph_pass_mips): (gpu.MipmapConfig, [gpu.BufferClearSpec; 16], u16, Vec<u16>) = pr_scan_active_mipmaps_and_clears(pack)
     if !pr_upgrade_mipmapped_colortex_filters(mut rt.pool, mipmaps) {
         return fail_rt_init(mut rt, StageDiagnostic {
             stage: "",
@@ -2534,7 +2771,17 @@ pub fn PassGraphRuntime.init(
             message: "failed to allocate mipmapped colortex render targets",
         })
     }
-    let custom_uniforms: Vec<PrCustomUniform> = pr_parse_custom_uniforms(pack.graph.props.extras.view_of())
+    let custom_uniform_ops: Vec<PrCuOp> = Vec.new<PrCuOp>()
+    let custom_uniforms: Vec<PrCustomUniform> = pr_parse_custom_uniforms(
+        pack.graph.props.extras.view_of(),
+        mut custom_uniform_ops,
+        mut rt.smooth_ids,
+        mut rt.smooth_vals,
+        mut rt.smooth_inited,
+    )
+    let primary_gbuf_color_slot: i8 = 0i8
+    let primary_gbuf_prio: u8 = 0u8
+    let gbuf_writes_c0: bool = false
     let default_shadow_pcf: bool = shadow_pcf
     let declared_buf: Vec<gpu.DeclaredSampler> = Vec.new<gpu.DeclaredSampler>()
     let truncated_mrt: u32 = 0u32
@@ -2634,17 +2881,19 @@ pub fn PassGraphRuntime.init(
         if !bplan.writes_backbuffer && !bplan.writes_shadow_color {
             phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
         }
-        let cu_locs: Vec<(u32, i32)> = Vec.new<(u32, i32)>()
+        let cu_range_start: u32 = rt.pass_cu_locs.len().to_u32()
         let cui: u64 = 0u64
         while cui < custom_uniforms.len() {
             if custom_uniforms[cui].is_uniform && custom_uniforms[cui].is_last_def {
                 let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, custom_uniforms[cui].name)
                 if loc >= 0i32 {
-                    cu_locs.push((cui.to_u32(), loc))
+                    rt.pass_cu_uidxs.push(cui.to_u32())
+                    rt.pass_cu_locs.push(loc)
                 }
             }
             cui += 1u64
         }
+        let cu_range_len: u32 = rt.pass_cu_locs.len().to_u32() - cu_range_start
 
         let pass_fbo: u32 = 0u32
         let owns_fbo: bool = false
@@ -2745,7 +2994,49 @@ pub fn PassGraphRuntime.init(
             custom_binds: move custom_binds,
             colortex_custom_overrides: colortex_overrides,
         })
-        rt.pass_custom_uniform_locs.push(move cu_locs)
+        rt.pass_cu_ranges.push((cu_range_start, cu_range_len))
+        let rmask: u16 = rt.passes[pi].bindings.read_main_mask | rt.passes[pi].bindings.read_alt_mask
+        let mut_mip_req: u16 = pr_find_graph_pass_mip(pack, graph_pass_mips.view_of(), pack.passes[pi].stage, pi)
+            | (props_mip_mask & rmask)
+        let down_rmask: u16 = rmask & mipmaps.colortex_mask
+        if down_rmask != 0u16 {
+            let dc: u8 = 0u8
+            while dc < 16u8 {
+                let dbit: u16 = 1u16 << dc.to_u16()
+                if (down_rmask & dbit) != 0u16 {
+                    let pw: u32 = rt.pool.widths[dc.to_u64()]
+                    let ph: u32 = rt.pool.heights[dc.to_u64()]
+                    if (pw > 0u32 && tw < pw) || (ph > 0u32 && th < ph) {
+                        mut_mip_req = mut_mip_req | dbit
+                    }
+                }
+                dc += 1u8
+            }
+        }
+        rt.pass_mipmap_req_mask.push(mut_mip_req & mipmaps.colortex_mask)
+        if pack.passes[pi].kind == .Gbuffers && pack.passes[pi].draw_buffer_count > 0u8 {
+            let prio: u8 = if pack.passes[pi].stage == "gbuffers_terrain" { 4u8 }
+                else if pack.passes[pi].stage == "gbuffers_basic" { 3u8 }
+                else if pack.passes[pi].stage == "gbuffers_textured" { 2u8 }
+                else if pack.passes[pi].stage == "gbuffers_textured_lit" { 1u8 }
+                else { 0u8 }
+            if prio > primary_gbuf_prio {
+                let slot0: i8 = pack.passes[pi].draw_buffers[0u64]
+                if slot0 >= 0i8 && slot0 < 16i8 {
+                    primary_gbuf_prio = prio
+                    primary_gbuf_color_slot = slot0
+                    let wc0: bool = false
+                    let dbi: u8 = 0u8
+                    while dbi < pack.passes[pi].draw_buffer_count && dbi < 8u8 {
+                        if pack.passes[pi].draw_buffers[dbi.to_u64()] == 0i8 {
+                            wc0 = true
+                        }
+                        dbi += 1u8
+                    }
+                    gbuf_writes_c0 = wc0
+                }
+            }
+        }
         pi += 1u64
     }
 
@@ -2793,8 +3084,105 @@ pub fn PassGraphRuntime.init(
         cu_vals.push([0.0f32; 4])
         cvi += 1u64
     }
+    // Precompute fullscreen overwrite-before-read mask (for skipping dead persistent
+    // end-of-frame alt->main copies when !geom_done) and backward pass liveness mask
+    // (for skipping dead feedback-avoided copy-back blits).
+    let np: u64 = rt.passes.len()
+    let seen_touch: u16 = 0u16
+    let overwritten_first: u16 = 0u16
+    let post_seen_c0: bool = false
+    let post_reads_c0_first: bool = false
+    let fi: u64 = 0u64
+    while fi < np {
+        if rt.passes[fi].is_fullscreen && !rt.passes[fi].bindings.writes_shadow_color {
+            let rm: u16 = rt.passes[fi].bindings.read_main_mask | rt.passes[fi].bindings.read_alt_mask
+            let wm: u16 = rt.passes[fi].bindings.write_main_mask | rt.passes[fi].bindings.write_alt_mask
+            let pkind: glsl.PassKind = rt.passes[fi].kind
+            if !post_seen_c0 && (pkind == .Deferred || pkind == .Composite || pkind == .Final) {
+                if (rm & 1u16) != 0u16 {
+                    post_seen_c0 = true
+                    post_reads_c0_first = true
+                } else if (wm & 1u16) != 0u16 {
+                    post_seen_c0 = true
+                }
+            }
+            let c: u8 = 1u8
+            while c < 16u8 {
+                let bit: u16 = 1u16 << c.to_u16()
+                if (seen_touch & bit) == 0u16 && ((rm | wm) & bit) != 0u16 {
+                    seen_touch = seen_touch | bit
+                    if (rm & bit) == 0u16 && (wm & bit) != 0u16 {
+                        let pw: u32 = rt.pool.widths[c.to_u64()]
+                        let ph: u32 = rt.pool.heights[c.to_u64()]
+                        if rt.passes[fi].target_w >= pw
+                            && rt.passes[fi].target_h >= ph
+                            && pr_is_colortex_write_unblended(rt.passes[fi], c)
+                        {
+                            overwritten_first = overwritten_first | bit
+                        }
+                    }
+                }
+                c += 1u8
+            }
+        }
+        fi += 1u64
+    }
+    let live_out: Vec<u16> = Vec.with_capacity<u16>(np)
+    let li0: u64 = 0u64
+    while li0 < np {
+        live_out.push(0u16)
+        li0 += 1u64
+    }
+    let live_now: u16 = if !has_final_pass { 1u16 } else { 0u16 }
+    let lc: u8 = 1u8
+    while lc < 16u8 {
+        let bit: u16 = 1u16 << lc.to_u16()
+        if !clear_specs[lc.to_u64()].clear && (overwritten_first & bit) == 0u16 {
+            live_now = live_now | bit
+        }
+        lc += 1u8
+    }
+    let bi: u64 = np
+    while bi > 0u64 {
+        bi -= 1u64
+        if rt.passes[bi].is_fullscreen && !rt.passes[bi].bindings.writes_shadow_color {
+            live_out[bi] = live_now
+            let rm: u16 = rt.passes[bi].bindings.read_main_mask | rt.passes[bi].bindings.read_alt_mask
+            let wm: u16 = rt.passes[bi].bindings.write_main_mask | rt.passes[bi].bindings.write_alt_mask
+            let full_kill: u16 = 0u16
+            let kc: u8 = 0u8
+            while kc < 16u8 {
+                let bit: u16 = 1u16 << kc.to_u16()
+                if (wm & bit) != 0u16 {
+                    let pw: u32 = rt.pool.widths[kc.to_u64()]
+                    let ph: u32 = rt.pool.heights[kc.to_u64()]
+                    if rt.passes[bi].target_w >= pw
+                        && rt.passes[bi].target_h >= ph
+                        && pr_is_colortex_write_unblended(rt.passes[bi], kc)
+                    {
+                        full_kill = full_kill | bit
+                    }
+                }
+                kc += 1u8
+            }
+            live_now = (live_now & (0xFFFFu16 ^ full_kill)) | rm
+        }
+    }
+
     rt.custom_uniforms = move custom_uniforms
+    rt.custom_uniform_ops = move custom_uniform_ops
     rt.custom_uniform_vals = move cu_vals
+    rt.pass_live_out_mask = move live_out
+    rt.fs_overwritten_before_read_mask = overwritten_first
+    rt.dirty_mip_main = 0u16
+    rt.dirty_mip_alt = 0u16
+    rt.dirty_mip_shadow = mipmaps.shadow_depth_mask != 0u8 || mipmaps.shadow_color_mask != 0u8
+    rt.primary_gbuf_color_slot = primary_gbuf_color_slot
+    rt.gbuf_writes_colortex0 = gbuf_writes_c0
+    rt.post_gbuf_reads_c0_first = post_reads_c0_first
+    rt.msfu_frame = .None
+    rt.msfu_pending = false
+    rt.dimension_id = pack.graph.dim_id
     rt.ready = true
     rt.pack_id = pack.meta.id.clone()
     rt.target_version = pack.meta.target_version
@@ -2868,7 +3256,8 @@ priv fn bind_aux_pass_reads(
     let di: u8 = 0u8
     while di < 3u8 {
         if (plan.depth_mask & (1u8 << di)) != 0u8 {
-            let tex: u32 = gpu.TargetPool.depthtex_tex(pool, di)
+            let raw_tex: u32 = gpu.TargetPool.depthtex_tex(pool, di)
+            let tex: u32 = if raw_tex != 0u32 { raw_tex } else if di > 0u8 { gpu.TargetPool.depthtex_tex(pool, 0u8) } else { 0u32 }
             if tex != 0u32 {
                 gl_api.GlDispatch.bind_tex2d(UNIT_DEPTHTEX_BASE + di.to_u32(), tex)
             }
@@ -2999,6 +3388,21 @@ pub fn PassGraphRuntime.mark_gbuffers_bound(mut rt: PassGraphRuntime) {
     rt.host_gbuffers_bound = true
 }
 
+/// Decodes a `992`-byte `"MSFU"` binary frame-uniform packet via
+/// `gpu.parse_msfu_uniforms` and stages it on `rt` for the next
+/// `execute_with_targets` call (preserving `f64` camera positions,
+/// `screenBrightness`, held-item fields, `moonPhase`, and `dimensionId`).
+/// Returns `false` without modifying `rt` when the packet is truncated or invalid.
+pub fn pr_apply_msfu_bytes(mut rt: PassGraphRuntime, raw: [u8]) -> bool {
+    let .Some((frame, dim_id)) = gpu.parse_msfu_uniforms(raw) else {
+        return false
+    }
+    rt.msfu_frame = .Some(frame)
+    rt.msfu_pending = true
+    rt.dimension_id = dim_id
+    true
+}
+
 /// Uploads `uniforms` into `IrisUniforms` and executes every fullscreen pass
 /// (`.ShadowComp`, `.Prepare`, `.Deferred`, `.Composite`, `.Final`) in topological order,
 /// unbinding temporary shadow sampler objects and restoring OpenGL state on exit.
@@ -3032,7 +3436,18 @@ pub fn PassGraphRuntime.execute_with_targets(
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
 
-    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
+    let std_frame: gpu.StdUniformFrame = if rt.msfu_pending {
+        rt.msfu_pending = false
+        match rt.msfu_frame {
+            .Some(mf) => mf,
+            .None => gpu.StdUniformFrame.from_iris(uniforms),
+        }
+    } else {
+        let f0: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
+        f0.dimension_id = rt.dimension_id
+        f0
+    }
+    pr_sanitize_std_frame(mut std_frame, rt.view_w, rt.view_h)
     if std_frame.frame_time_counter == 0.0f32 && std_frame.frame_time > 0.0f32 && std.f32.is_finite(std_frame.frame_time) {
         rt.elapsed_time_sec += std_frame.frame_time
         if rt.elapsed_time_sec >= 3600.0f32 {
@@ -3059,8 +3474,8 @@ pub fn PassGraphRuntime.execute_with_targets(
             && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
         {
             std_frame.eye_brightness_smooth = [
-                std.f32.floor(rt.smooth_eye_block + 0.5f32).to_i32(),
-                std.f32.floor(rt.smooth_eye_sky + 0.5f32).to_i32(),
+                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(rt.smooth_eye_block + 0.5f32))),
+                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(rt.smooth_eye_sky + 0.5f32))),
             ]
         }
     } else {
@@ -3104,51 +3519,92 @@ pub fn PassGraphRuntime.execute_with_targets(
     }
 
     let geom_done: bool = host_geometry_bound || rt.host_gbuffers_bound
+    if geom_done || rt.host_shadow_bound {
+        if rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8 {
+            rt.dirty_mip_shadow = true
+        }
+        rt.dirty_mip_main = rt.dirty_mip_main | rt.mipmaps.colortex_mask
+        rt.dirty_mip_alt = rt.dirty_mip_alt | rt.mipmaps.colortex_mask
+    }
     rt.last_seeded_color = false
     rt.last_seeded_depth = false
-    let did_shadow_mipmap: bool = false
     let did_host_seed: bool = false
     let did_initial_aux_clear: bool = false
     if !geom_done && !rt.aux_cleared_once {
         let cleared0: u16 = gpu.TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, 1u16, true)
-        pr_regen_cleared_mipmaps(rt.pool, rt.mipmaps, cleared0, true)
+        let cm0: u16 = cleared0 & rt.mipmaps.colortex_mask
+        rt.dirty_mip_main = rt.dirty_mip_main | cm0
+        rt.dirty_mip_alt = rt.dirty_mip_alt | cm0
         rt.aux_cleared_once = true
         did_initial_aux_clear = true
     }
     let pre_seed_written_mask: u16 = 0u16
     let active_shadow_mask: u8 = 0u8
-    let active_layout_units: Vec<u32> = Vec.new<u32>()
+    rt.scratch_layout_units.clear()
     let executed: u32 = 0u32
     let i: u64 = 0u64
     while i < rt.passes.len() {
         if rt.passes[i].is_fullscreen {
             let pkind: glsl.PassKind = rt.passes[i].kind
-            if !did_shadow_mipmap
+            if rt.dirty_mip_shadow
                 && rt.pool.allocated_shadow_mask != 0u8
                 && (rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8)
             {
                 let _: u32 = gpu.generate_shadow_mipmaps(rt.pool, rt.mipmaps)
-                did_shadow_mipmap = true
+                rt.dirty_mip_shadow = false
             }
             let is_post_gbuf: bool = pkind == .Deferred || pkind == .Composite || pkind == .Final
             if !did_host_seed && !geom_done && is_post_gbuf
                 && (main_color != 0u32 || main_depth != 0u32 || main_fbo != 0u32)
             {
-                let c0_alt: bool = (rt.passes[i].bindings.flip_state_before & 1u16) != 0u16
-                let (sc, d_blits): (bool, u32) = gpu.TargetPool.seed_from_main_to_side(
+                let fb_before: u16 = rt.passes[i].bindings.flip_state_before
+                let use_alt_slot: bool = rt.primary_gbuf_color_slot > 0i8 && !rt.gbuf_writes_colortex0
+                let seed_slot: u8 = if use_alt_slot { rt.primary_gbuf_color_slot.to_u8() } else { 0u8 }
+                let seed_bit: u16 = 1u16 << seed_slot.to_u16()
+                let seed_alt: bool = (fb_before & seed_bit) != 0u16
+                let (sc, d_blits): (bool, u32) = gpu.TargetPool.seed_from_main_to_slot(
                     mut rt.pool,
                     main_fbo,
                     main_color,
                     main_depth,
                     rt.view_w,
                     rt.view_h,
-                    c0_alt,
+                    seed_slot,
+                    seed_alt,
                 )
-                rt.last_seeded_color = sc
-                rt.last_seeded_depth = d_blits > 0u32
+                let seeded_c0: bool = !use_alt_slot && sc
                 if sc {
-                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, c0_alt && rt.pool.alt_tex[0] != 0u32)
+                    pre_seed_written_mask = pre_seed_written_mask | seed_bit
+                    let actual_alt: bool = seed_alt && rt.pool.alt_tex[seed_slot.to_u64()] != 0u32
+                    let dm: u16 = seed_bit & rt.mipmaps.colortex_mask
+                    if actual_alt {
+                        rt.dirty_mip_alt = rt.dirty_mip_alt | dm
+                    } else {
+                        rt.dirty_mip_main = rt.dirty_mip_main | dm
+                    }
+                    if use_alt_slot && rt.post_gbuf_reads_c0_first && (rt.pool.main_tex[0] != 0u32 || rt.pool.alt_tex[0] != 0u32) {
+                        let c0_alt: bool = (fb_before & 1u16) != 0u16 && rt.pool.alt_tex[0] != 0u32
+                        let src_s: u32 = gpu.TargetPool.ensure_colortex_fbo(mut rt.pool, seed_slot, actual_alt)
+                        let dst_0: u32 = gpu.TargetPool.ensure_colortex_fbo(mut rt.pool, 0u8, c0_alt)
+                        if src_s != 0u32 && dst_0 != 0u32 {
+                            let sw0: i32 = rt.pool.widths[seed_slot.to_u64()].to_i32()
+                            let sh0: i32 = rt.pool.heights[seed_slot.to_u64()].to_i32()
+                            let dw0: i32 = rt.pool.widths[0].to_i32()
+                            let dh0: i32 = rt.pool.heights[0].to_i32()
+                            let lin0: i32 = if sw0 != dw0 || sh0 != dh0 { 1i32 } else { 0i32 }
+                            gl_api.GlDispatch.blit_color(src_s, dst_0, sw0, sh0, dw0, dh0, lin0)
+                            seeded_c0 = true
+                            let dm0: u16 = 1u16 & rt.mipmaps.colortex_mask
+                            if c0_alt {
+                                rt.dirty_mip_alt = rt.dirty_mip_alt | dm0
+                            } else {
+                                rt.dirty_mip_main = rt.dirty_mip_main | dm0
+                            }
+                        }
+                    }
                 }
+                rt.last_seeded_color = sc || seeded_c0
+                rt.last_seeded_depth = d_blits > 0u32
                 if !did_initial_aux_clear {
                     let cleared_f: u16 = gpu.TargetPool.clear_aux_colortex(
                         mut rt.pool,
@@ -3156,12 +3612,24 @@ pub fn PassGraphRuntime.execute_with_targets(
                         pre_seed_written_mask | 1u16,
                         false,
                     )
-                    pr_regen_cleared_mipmaps(rt.pool, rt.mipmaps, cleared_f, false)
+                    let cmf: u16 = cleared_f & rt.mipmaps.colortex_mask
+                    rt.dirty_mip_main = rt.dirty_mip_main | cmf
+                    rt.dirty_mip_alt = rt.dirty_mip_alt | cmf
                 }
                 did_host_seed = true
             }
 
             let plan: gpu.PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
+            if i < rt.pass_mipmap_req_mask.len() {
+                let mreq: u16 = rt.pass_mipmap_req_mask[i]
+                if mreq != 0u16 {
+                    let need_m: u16 = mreq & plan.read_main_mask & rt.dirty_mip_main
+                    let need_a: u16 = mreq & plan.read_alt_mask & rt.dirty_mip_alt
+                    if need_m != 0u16 || need_a != 0u16 {
+                        pr_flush_dirty_mipmaps(rt.pool, rt.mipmaps, need_m, need_a, mut rt.dirty_mip_main, mut rt.dirty_mip_alt)
+                    }
+                }
+            }
             let final_fbo: u32 = if main_fbo == 0u32 && main_color != 0u32 && rt.pool.seed_src_fbo != 0u32 {
                 rt.pool.seed_src_fbo
             } else {
@@ -3180,14 +3648,18 @@ pub fn PassGraphRuntime.execute_with_targets(
                 rt.shadow_sampler_raw,
                 rt.shadow_sampler_pcf,
                 mut active_shadow_mask,
-                mut active_layout_units,
+                mut rt.scratch_layout_units,
             )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
             gpu.PassUniformCache.upload_frame_for_program(rt.passes[i].uniform_locs, rt.passes[i].program, std_frame)
-            if i < rt.pass_custom_uniform_locs.len() {
+            if i < rt.pass_cu_ranges.len() {
+                let rng: (u32, u32) = rt.pass_cu_ranges[i]
                 pr_upload_pass_custom_uniforms(
                     rt.passes[i].program,
-                    rt.pass_custom_uniform_locs[i].view_of(),
+                    rt.pass_cu_uidxs.view_of(),
+                    rt.pass_cu_locs.view_of(),
+                    rng.0.to_u64(),
+                    rng.1.to_u64(),
                     rt.custom_uniforms.view_of(),
                     rt.custom_uniform_vals.view_of(),
                 )
@@ -3226,23 +3698,44 @@ pub fn PassGraphRuntime.execute_with_targets(
                 }
             }
             if !plan.writes_backbuffer {
-                if plan.feedback_avoided_mask != 0u16 {
-                    let fb_c: u8 = 0u8
-                    while fb_c < 16u8 {
-                        let bit: u16 = 1u16 << fb_c.to_u16()
-                        if (plan.feedback_avoided_mask & bit) != 0u16 {
-                            let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
-                            if gpu.TargetPool.copy_colortex_side_rect(mut rt.pool, fb_c, !cur_alt, rt.passes[i].target_w, rt.passes[i].target_h) {
-                                let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, fb_c, cur_alt)
-                            }
+                if plan.writes_shadow_color {
+                    if (plan.shadow_write_mask & rt.mipmaps.shadow_color_mask) != 0u8 {
+                        rt.dirty_mip_shadow = true
+                    }
+                } else {
+                    let fb_mask: u16 = plan.feedback_avoided_mask
+                    let non_fb: u16 = 0xFFFFu16 ^ fb_mask
+                    let mm: u16 = rt.mipmaps.colortex_mask
+                    rt.dirty_mip_main = rt.dirty_mip_main | (plan.write_main_mask & non_fb & mm)
+                    rt.dirty_mip_alt = rt.dirty_mip_alt | (plan.write_alt_mask & non_fb & mm)
+                    if fb_mask != 0u16 {
+                        let live_mask: u16 = if geom_done || i >= rt.pass_live_out_mask.len() {
+                            0xFFFFu16
+                        } else {
+                            rt.pass_live_out_mask[i]
                         }
-                        fb_c += 1u8
+                        let fb_c: u8 = 0u8
+                        while fb_c < 16u8 {
+                            let bit: u16 = 1u16 << fb_c.to_u16()
+                            if (fb_mask & bit) != 0u16 && (live_mask & bit) != 0u16 {
+                                let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
+                                if gpu.TargetPool.copy_colortex_side_rect(mut rt.pool, fb_c, !cur_alt, rt.passes[i].target_w, rt.passes[i].target_h) {
+                                    if (mm & bit) != 0u16 {
+                                        if cur_alt {
+                                            rt.dirty_mip_alt = rt.dirty_mip_alt | bit
+                                        } else {
+                                            rt.dirty_mip_main = rt.dirty_mip_main | bit
+                                        }
+                                    }
+                                }
+                            }
+                            fb_c += 1u8
+                        }
+                    }
+                    if !did_host_seed {
+                        pre_seed_written_mask = pre_seed_written_mask | plan.write_main_mask | plan.write_alt_mask
                     }
                 }
-                if !did_host_seed && !plan.writes_shadow_color {
-                    pre_seed_written_mask = pre_seed_written_mask | plan.write_main_mask | plan.write_alt_mask
-                }
-                let _: u32 = gpu.generate_pass_write_mipmaps(rt.pool, rt.mipmaps, plan)
             }
             executed += 1u32
         }
@@ -3262,6 +3755,7 @@ pub fn PassGraphRuntime.execute_with_targets(
 
     // Preserve persistent (`colortexNClear = false`) buffers with odd end-of-frame flip
     // parity by syncing `alt -> main` so next frame's static `flip_state = 0` reads stay fresh.
+    // Skip buffers overwritten full-screen before being read on the next frame when !geom_done.
     if executed > 0u32 && rt.last_flip_state != 0u16 {
         let pc: u8 = 0u8
         while pc < 16u8 {
@@ -3270,18 +3764,19 @@ pub fn PassGraphRuntime.execute_with_targets(
             if (pc > 0u8 || geom_done)
                 && !rt.colortex_clear[pi_u].clear
                 && (rt.last_flip_state & bit) != 0u16
+                && (geom_done || (rt.fs_overwritten_before_read_mask & bit) == 0u16)
                 && rt.pool.alt_tex[pi_u] != 0u32
                 && rt.pool.main_tex[pi_u] != 0u32
             {
                 if gpu.TargetPool.copy_colortex_side(mut rt.pool, pc, true) {
-                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, pc, false)
+                    rt.dirty_mip_main = rt.dirty_mip_main | (bit & rt.mipmaps.colortex_mask)
                 }
             }
             pc += 1u8
         }
     }
 
-    unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout_units)
+    unbind_active_shadow_samplers(mut active_shadow_mask, mut rt.scratch_layout_units)
     gl_api.GlDispatch.use_program(0u32)
     rt.prev_mv = std_frame.gbuffer_model_view
     rt.prev_proj = std_frame.gbuffer_projection
@@ -3382,8 +3877,8 @@ pub fn build_iris_uniforms_from_frame(frame_bytes: [u8], view_w: u32, view_h: u3
         u.is_eye_in_water = if wire.get_u32_le(frame_bytes, wire.HF_EYE_IN_WATER) != 0u32 { 1i32 } else { 0i32 }
     }
     if flen >= wire.HF_EYE_SKY_LIGHT + 4u64 {
-        let bl_raw: i32 = wire.get_i32_le(frame_bytes, wire.HF_EYE_BLOCK_LIGHT)
-        let sl_raw: i32 = wire.get_i32_le(frame_bytes, wire.HF_EYE_SKY_LIGHT)
+        let bl_raw: i32 = pr_clamp_light_i32(wire.get_i32_le(frame_bytes, wire.HF_EYE_BLOCK_LIGHT))
+        let sl_raw: i32 = pr_clamp_light_i32(wire.get_i32_le(frame_bytes, wire.HF_EYE_SKY_LIGHT))
         u.eye_brightness = [bl_raw, sl_raw]
         u.eye_brightness_smooth = u.eye_brightness
     }
@@ -3446,6 +3941,11 @@ pub fn activate_zip_pack_gpu(
     }
     let meta_copy: ZipPackMeta = clone_zip_pack_meta(compiled.meta)
     let slot: u32 = upsert_zip_meta(mut st, move meta_copy)
+    if slot.to_u64() < st.zip_packs.len() {
+        let canonical_id: str = st.zip_packs[slot.to_u64()].id.clone()
+        compiled.meta.id = canonical_id.clone()
+        st.pass_rt.pack_id = move canonical_id
+    }
     st.zip_target_version = compiled.meta.target_version
     st.zip_options = ShaderPackOptions.cloned(opts)
     st.zip_options.profile = compiled.profile.clone()
@@ -3516,6 +4016,11 @@ pub fn activate_shaderpack_path_gpu(
     }
     let meta_copy: ZipPackMeta = clone_zip_pack_meta(compiled.meta)
     let slot: u32 = upsert_zip_meta(mut st, move meta_copy)
+    if slot.to_u64() < st.zip_packs.len() {
+        let canonical_id: str = st.zip_packs[slot.to_u64()].id.clone()
+        compiled.meta.id = canonical_id.clone()
+        st.pass_rt.pack_id = move canonical_id
+    }
     st.zip_target_version = compiled.meta.target_version
     st.zip_options = ShaderPackOptions.cloned(opts)
     st.zip_options.profile = compiled.profile.clone()

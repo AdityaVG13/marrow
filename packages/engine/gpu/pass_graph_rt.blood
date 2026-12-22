@@ -677,8 +677,8 @@ pub fn IrisUniformBlock.defaults() -> IrisUniformBlock {
         aspect_ratio: 1.0f32,
         near: 0.05f32,
         far: 256.0f32,
-        eye_brightness: [0i32, 240i32],
-        eye_brightness_smooth: [0i32, 240i32],
+        eye_brightness: [240i32, 240i32],
+        eye_brightness_smooth: [240i32, 240i32],
         center_depth_smooth: 1.0f32,
         fog_color: zero3,
         sky_color: zero3,
@@ -1956,6 +1956,23 @@ pub fn TargetPool.seed_from_main_to_side(
     src_h: u32,
     colortex0_is_alt: bool,
 ) -> (bool, u32) needs { gl_api.GlDispatch } {
+    TargetPool.seed_from_main_to_slot(mut pool, src_fbo, main_color, main_depth, src_w, src_h, 0u8, colortex0_is_alt)
+}
+
+/// Blits the host's live scene color into `colortex[color_slot]` on the requested ping-pong
+/// side (`color_is_alt`, skipping integer formats) and depth into all allocated
+/// `depthtex0..2` inside a balanced `save_state` / `restore_state` firewall. Pass
+/// `color_slot >= 16` to seed depth only. Returns `(blitted_color, depth_blit_count)`.
+pub fn TargetPool.seed_from_main_to_slot(
+    mut pool: TargetPool,
+    src_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    src_w: u32,
+    src_h: u32,
+    color_slot: u8,
+    color_is_alt: bool,
+) -> (bool, u32) needs { gl_api.GlDispatch } {
     if (src_fbo == 0u32 && main_color == 0u32 && main_depth == 0u32)
         || pool.view_w == 0u32
         || pool.view_h == 0u32
@@ -1963,9 +1980,12 @@ pub fn TargetPool.seed_from_main_to_side(
     {
         return (false, 0u32)
     }
-    let use_alt0: bool = colortex0_is_alt && pool.alt_tex[0] != 0u32
-    let target_c0: u32 = if use_alt0 { pool.alt_tex[0] } else { pool.main_tex[0] }
-    let want_color: bool = target_c0 != 0u32 && (src_fbo != 0u32 || main_color != 0u32)
+    let has_slot: bool = color_slot < 16u8
+    let si: u64 = if has_slot { color_slot.to_u64() } else { 0u64 }
+    let use_alt: bool = has_slot && color_is_alt && pool.alt_tex[si] != 0u32
+    let target_c: u32 = if !has_slot { 0u32 } else if use_alt { pool.alt_tex[si] } else { pool.main_tex[si] }
+    let slot_is_int: bool = has_slot && colortex_format_upload_info(pool.formats[si]).2
+    let want_color: bool = target_c != 0u32 && !slot_is_int && (src_fbo != 0u32 || main_color != 0u32)
     let has_any_depth_dst: bool = (pool.depthtex[0] != 0u32 && pool.depth_fbo[0] != 0u32)
         || (pool.depthtex[1] != 0u32 && pool.depth_fbo[1] != 0u32)
         || (pool.depthtex[2] != 0u32 && pool.depth_fbo[2] != 0u32)
@@ -1995,13 +2015,13 @@ pub fn TargetPool.seed_from_main_to_side(
 
     let did_color: bool = false
     if want_color {
-        let dst_c0_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, 0u8, use_alt0)
-        if dst_c0_fbo != 0u32 {
-            let dw: i32 = if pool.widths[0] > 0u32 { pool.widths[0].to_i32() } else { pool.view_w.to_i32() }
-            let dh: i32 = if pool.heights[0] > 0u32 { pool.heights[0].to_i32() } else { pool.view_h.to_i32() }
+        let dst_c_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, color_slot, use_alt)
+        if dst_c_fbo != 0u32 {
+            let dw: i32 = if pool.widths[si] > 0u32 { pool.widths[si].to_i32() } else { pool.view_w.to_i32() }
+            let dh: i32 = if pool.heights[si] > 0u32 { pool.heights[si].to_i32() } else { pool.view_h.to_i32() }
             if dw > 0i32 && dh > 0i32 {
                 let linear: i32 = if sw != dw || sh != dh { 1i32 } else { 0i32 }
-                gl_api.GlDispatch.blit_color(read_fbo, dst_c0_fbo, sw, sh, dw, dh, linear)
+                gl_api.GlDispatch.blit_color(read_fbo, dst_c_fbo, sw, sh, dw, dh, linear)
                 did_color = true
             }
         }
@@ -2659,8 +2679,8 @@ pub fn StdUniformFrame.defaults() -> StdUniformFrame {
         shadow_angle: 0.25f32,
         fog_start: 192.0f32,
         fog_end: 256.0f32,
-        eye_brightness: [0i32, 240i32],
-        eye_brightness_smooth: [0i32, 240i32],
+        eye_brightness: [240i32, 240i32],
+        eye_brightness_smooth: [240i32, 240i32],
         screen_brightness: 0.5f32,
         held_item_id: 0i32,
         held_block_light_value: 0i32,
@@ -3356,6 +3376,24 @@ pub struct PassUniformCache {
     pub loc_eye_brightness: i32,
     /// Cached uniform location for `eyeBrightnessSmooth` (`ivec2`, `-1` when absent).
     pub loc_eye_brightness_smooth: i32,
+    /// Cached uniform location for `texelSize` (`vec2`, `-1` when absent).
+    pub loc_texel_size: i32,
+    /// Cached uniform location for `screenBrightness` (`float`, `-1` when absent).
+    pub loc_screen_brightness: i32,
+    /// Cached uniform location for `thunderStrength` (`float`, `-1` when absent).
+    pub loc_thunder_strength: i32,
+    /// Cached uniform location for `heldItemId` (`int`, `-1` when absent).
+    pub loc_held_item_id: i32,
+    /// Cached uniform location for `heldBlockLightValue` (`int`, `-1` when absent).
+    pub loc_held_block_light_value: i32,
+    /// Cached uniform location for `heldItemId2` (`int`, `-1` when absent).
+    pub loc_held_item_id2: i32,
+    /// Cached uniform location for `heldBlockLightValue2` (`int`, `-1` when absent).
+    pub loc_held_block_light_value2: i32,
+    /// Cached uniform location for `dimensionId` (`int`, `-1` when absent).
+    pub loc_dimension_id: i32,
+    /// Cached uniform location for `entityId` (`int`, `-1` when absent).
+    pub loc_entity_id: i32,
     /// `true` when at least one per-frame matrix/vector/int uniform location is `>= 0`.
     pub has_frame_uniforms: bool,
     /// `true` when at least one per-frame bare `float` uniform location is `>= 0`.
@@ -3425,6 +3463,15 @@ pub fn PassUniformCache.empty() -> PassUniformCache {
         loc_alpha_test_ref: -1i32,
         loc_eye_brightness: -1i32,
         loc_eye_brightness_smooth: -1i32,
+        loc_texel_size: -1i32,
+        loc_screen_brightness: -1i32,
+        loc_thunder_strength: -1i32,
+        loc_held_item_id: -1i32,
+        loc_held_block_light_value: -1i32,
+        loc_held_item_id2: -1i32,
+        loc_held_block_light_value2: -1i32,
+        loc_dimension_id: -1i32,
+        loc_entity_id: -1i32,
         has_frame_uniforms: false,
         has_float_uniforms: false,
         custom_locs: Vec.new<i32>(),
@@ -3499,6 +3546,15 @@ pub fn PassUniformCache.query_for_program(
     c.loc_alpha_test_ref = gl_api.GlDispatch.query_uniform_loc(prog, "alphaTestRef")
     c.loc_eye_brightness = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightness")
     c.loc_eye_brightness_smooth = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightnessSmooth")
+    c.loc_texel_size = gl_api.GlDispatch.query_uniform_loc(prog, "texelSize")
+    c.loc_screen_brightness = gl_api.GlDispatch.query_uniform_loc(prog, "screenBrightness")
+    c.loc_thunder_strength = gl_api.GlDispatch.query_uniform_loc(prog, "thunderStrength")
+    c.loc_held_item_id = gl_api.GlDispatch.query_uniform_loc(prog, "heldItemId")
+    c.loc_held_block_light_value = gl_api.GlDispatch.query_uniform_loc(prog, "heldBlockLightValue")
+    c.loc_held_item_id2 = gl_api.GlDispatch.query_uniform_loc(prog, "heldItemId2")
+    c.loc_held_block_light_value2 = gl_api.GlDispatch.query_uniform_loc(prog, "heldBlockLightValue2")
+    c.loc_dimension_id = gl_api.GlDispatch.query_uniform_loc(prog, "dimensionId")
+    c.loc_entity_id = gl_api.GlDispatch.query_uniform_loc(prog, "entityId")
     c.has_frame_uniforms = c.loc_gbuffer_model_view >= 0i32
         || c.loc_gbuffer_model_view_inv >= 0i32
         || c.loc_gbuffer_projection >= 0i32
@@ -3525,6 +3581,15 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_world_day >= 0i32
         || c.loc_is_eye_in_water >= 0i32
         || c.loc_moon_phase >= 0i32
+        || c.loc_eye_brightness >= 0i32
+        || c.loc_eye_brightness_smooth >= 0i32
+        || c.loc_texel_size >= 0i32
+        || c.loc_held_item_id >= 0i32
+        || c.loc_held_block_light_value >= 0i32
+        || c.loc_held_item_id2 >= 0i32
+        || c.loc_held_block_light_value2 >= 0i32
+        || c.loc_dimension_id >= 0i32
+        || c.loc_entity_id >= 0i32
     c.has_float_uniforms = c.loc_view_width >= 0i32
         || c.loc_view_height >= 0i32
         || c.loc_aspect_ratio >= 0i32
@@ -3548,6 +3613,8 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_marrow_fog_end >= 0i32
         || c.loc_marrow_fog_scale >= 0i32
         || c.loc_alpha_test_ref >= 0i32
+        || c.loc_screen_brightness >= 0i32
+        || c.loc_thunder_strength >= 0i32
     c
 }
 
@@ -3579,6 +3646,14 @@ pub fn PassUniformCache.upload_fullscreen_matrices(c: PassUniformCache) needs { 
     }
 }
 
+priv fn pgr_sanitize_finite_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn pgr_sanitize_pos_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) && x > 0.0f32 { x } else { fallback }
+}
+
 /// Uploads a single `i32` uniform or sampler unit to cached location `loc` on the
 /// currently bound program via `GlDispatch.uniform_1iv`. No-op when `loc < 0`.
 pub fn upload_cached_uniform_1i(loc: i32, val: i32) needs { gl_api.GlDispatch } {
@@ -3587,6 +3662,16 @@ pub fn upload_cached_uniform_1i(loc: i32, val: i32) needs { gl_api.GlDispatch } 
     }
     let buf: [i32; 1] = [val]
     gl_api.GlDispatch.uniform_1iv(loc, buf)
+}
+
+/// Uploads a single `f32` uniform to cached location `loc` on the currently bound
+/// program via `GlDispatch.uniform_1fv` (zero string lookup). No-op when `loc < 0`.
+pub fn upload_cached_uniform_1f(loc: i32, val: f32) needs { gl_api.GlDispatch } {
+    if loc < 0i32 {
+        return
+    }
+    let buf: [f32; 1] = [val]
+    gl_api.GlDispatch.uniform_1fv(loc, buf)
 }
 
 priv fn pgr_upload_vec3(loc: i32, v: math.V3) needs { gl_api.GlDispatch } {
@@ -3598,8 +3683,8 @@ priv fn pgr_upload_vec3(loc: i32, v: math.V3) needs { gl_api.GlDispatch } {
 }
 
 /// Uploads every active cached per-frame standard uniform in `c` to the currently
-/// bound program using `uniform_1iv`, `uniform_2fv`, `uniform_3fv`, `uniform_4fv`,
-/// and `uniform_mat4fv` with zero string lookups.
+/// bound program using `uniform_1iv`, `uniform_2iv`, `uniform_2fv`, `uniform_3fv`,
+/// `uniform_4fv`, and `uniform_mat4fv` with zero string lookups.
 pub fn PassUniformCache.upload_frame(
     c: PassUniformCache,
     frame: StdUniformFrame,
@@ -3653,9 +3738,17 @@ pub fn PassUniformCache.upload_frame(
         let ec: [f32; 4] = [frame.entity_color.x, frame.entity_color.y, frame.entity_color.z, frame.entity_color.w]
         gl_api.GlDispatch.uniform_4fv(c.loc_entity_color, ec)
     }
-    if c.loc_view_size >= 0i32 {
-        let vs: [f32; 2] = [frame.view_width, frame.view_height]
-        gl_api.GlDispatch.uniform_2fv(c.loc_view_size, vs)
+    if c.loc_view_size >= 0i32 || c.loc_texel_size >= 0i32 {
+        let vw: f32 = pgr_sanitize_pos_f32(frame.view_width, 1.0f32)
+        let vh: f32 = pgr_sanitize_pos_f32(frame.view_height, 1.0f32)
+        if c.loc_view_size >= 0i32 {
+            let vs: [f32; 2] = [vw, vh]
+            gl_api.GlDispatch.uniform_2fv(c.loc_view_size, vs)
+        }
+        if c.loc_texel_size >= 0i32 {
+            let ts: [f32; 2] = [1.0f32 / vw, 1.0f32 / vh]
+            gl_api.GlDispatch.uniform_2fv(c.loc_texel_size, ts)
+        }
     }
     upload_cached_uniform_1i(c.loc_frame_counter, frame.frame_counter)
     upload_cached_uniform_1i(c.loc_world_time, frame.world_time)
@@ -3663,6 +3756,18 @@ pub fn PassUniformCache.upload_frame(
     upload_cached_uniform_1i(c.loc_is_eye_in_water, frame.is_eye_in_water)
     let moon_p: i32 = pgr_resolve_moon_phase(frame)
     upload_cached_uniform_1i(c.loc_moon_phase, moon_p)
+    if c.loc_eye_brightness >= 0i32 {
+        gl_api.GlDispatch.uniform_2iv(c.loc_eye_brightness, frame.eye_brightness)
+    }
+    if c.loc_eye_brightness_smooth >= 0i32 {
+        gl_api.GlDispatch.uniform_2iv(c.loc_eye_brightness_smooth, frame.eye_brightness_smooth)
+    }
+    upload_cached_uniform_1i(c.loc_held_item_id, frame.held_item_id)
+    upload_cached_uniform_1i(c.loc_held_block_light_value, frame.held_block_light_value)
+    upload_cached_uniform_1i(c.loc_held_item_id2, frame.held_item_id2)
+    upload_cached_uniform_1i(c.loc_held_block_light_value2, frame.held_block_light_value2)
+    upload_cached_uniform_1i(c.loc_dimension_id, frame.dimension_id)
+    upload_cached_uniform_1i(c.loc_entity_id, -1i32)
 }
 
 /// Resolves `(start, end, scale, density)` for legacy `marrow_Fog` (`gl_Fog`) uniforms.
@@ -3703,36 +3808,46 @@ pub fn PassUniformCache.upload_frame_for_program(
     if !c.has_float_uniforms || prog == 0u32 {
         return
     }
-    if c.loc_view_width >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "viewWidth", frame.view_width) }
-    if c.loc_view_height >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "viewHeight", frame.view_height) }
-    if c.loc_aspect_ratio >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "aspectRatio", frame.aspect_ratio) }
-    if c.loc_frame_time >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "frameTime", frame.frame_time) }
-    if c.loc_frame_time_counter >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "frameTimeCounter", frame.frame_time_counter) }
-    if c.loc_near >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "near", frame.near) }
-    if c.loc_far >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "far", frame.far) }
-    if c.loc_rain_strength >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "rainStrength", frame.rain_strength) }
-    if c.loc_wetness >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "wetness", frame.wetness) }
-    if c.loc_night_vision >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "nightVision", frame.night_vision) }
-    if c.loc_blindness >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "blindness", frame.blindness) }
-    if c.loc_darkness_factor >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "darknessFactor", frame.darkness_factor) }
-    if c.loc_sun_angle >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "sunAngle", frame.sun_angle) }
-    if c.loc_shadow_angle >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "shadowAngle", frame.shadow_angle) }
-    if c.loc_eye_altitude >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "eyeAltitude", frame.eye_altitude) }
-    if c.loc_center_depth_smooth >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "centerDepthSmooth", frame.center_depth_smooth) }
-    if c.loc_fog_start >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogStart", frame.fog_start) }
-    if c.loc_fog_end >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogEnd", frame.fog_end) }
+    let vw: f32 = pgr_sanitize_pos_f32(frame.view_width, 1.0f32)
+    let vh: f32 = pgr_sanitize_pos_f32(frame.view_height, 1.0f32)
+    let aspect: f32 = pgr_sanitize_pos_f32(frame.aspect_ratio, vw / vh)
+    let ft: f32 = pgr_sanitize_pos_f32(frame.frame_time, 1.0f32 / 60.0f32)
+    let ftc: f32 = pgr_sanitize_finite_f32(frame.frame_time_counter, 0.0f32)
+    let near_v: f32 = pgr_sanitize_pos_f32(frame.near, 0.05f32)
+    let raw_far: f32 = pgr_sanitize_pos_f32(frame.far, 256.0f32)
+    let far_v: f32 = if raw_far > near_v { raw_far } else { near_v + 1.0f32 }
+    upload_cached_uniform_1f(c.loc_view_width, vw)
+    upload_cached_uniform_1f(c.loc_view_height, vh)
+    upload_cached_uniform_1f(c.loc_aspect_ratio, aspect)
+    upload_cached_uniform_1f(c.loc_frame_time, ft)
+    upload_cached_uniform_1f(c.loc_frame_time_counter, ftc)
+    upload_cached_uniform_1f(c.loc_near, near_v)
+    upload_cached_uniform_1f(c.loc_far, far_v)
+    upload_cached_uniform_1f(c.loc_rain_strength, pgr_sanitize_finite_f32(frame.rain_strength, 0.0f32))
+    upload_cached_uniform_1f(c.loc_wetness, pgr_sanitize_finite_f32(frame.wetness, 0.0f32))
+    upload_cached_uniform_1f(c.loc_night_vision, pgr_sanitize_finite_f32(frame.night_vision, 0.0f32))
+    upload_cached_uniform_1f(c.loc_blindness, pgr_sanitize_finite_f32(frame.blindness, 0.0f32))
+    upload_cached_uniform_1f(c.loc_darkness_factor, pgr_sanitize_finite_f32(frame.darkness_factor, 0.0f32))
+    upload_cached_uniform_1f(c.loc_sun_angle, pgr_sanitize_finite_f32(frame.sun_angle, 0.25f32))
+    upload_cached_uniform_1f(c.loc_shadow_angle, pgr_sanitize_finite_f32(frame.shadow_angle, 0.25f32))
+    upload_cached_uniform_1f(c.loc_eye_altitude, pgr_sanitize_finite_f32(frame.eye_altitude, 64.0f32))
+    upload_cached_uniform_1f(c.loc_center_depth_smooth, pgr_sanitize_finite_f32(frame.center_depth_smooth, 1.0f32))
+    upload_cached_uniform_1f(c.loc_fog_start, pgr_sanitize_finite_f32(frame.fog_start, 0.0f32))
+    upload_cached_uniform_1f(c.loc_fog_end, pgr_sanitize_finite_f32(frame.fog_end, far_v))
     if c.loc_marrow_fog_density >= 0i32
         || c.loc_marrow_fog_start >= 0i32
         || c.loc_marrow_fog_end >= 0i32
         || c.loc_marrow_fog_scale >= 0i32
     {
         let fog: (f32, f32, f32, f32) = resolve_marrow_fog_params(frame)
-        if c.loc_marrow_fog_density >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.density", fog.3) }
-        if c.loc_marrow_fog_start >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.start", fog.0) }
-        if c.loc_marrow_fog_end >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.end", fog.1) }
-        if c.loc_marrow_fog_scale >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.scale", fog.2) }
+        upload_cached_uniform_1f(c.loc_marrow_fog_density, fog.3)
+        upload_cached_uniform_1f(c.loc_marrow_fog_start, fog.0)
+        upload_cached_uniform_1f(c.loc_marrow_fog_end, fog.1)
+        upload_cached_uniform_1f(c.loc_marrow_fog_scale, fog.2)
     }
-    if c.loc_alpha_test_ref >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "alphaTestRef", frame.alpha_test_ref) }
+    upload_cached_uniform_1f(c.loc_alpha_test_ref, pgr_sanitize_finite_f32(frame.alpha_test_ref, 0.1f32))
+    upload_cached_uniform_1f(c.loc_screen_brightness, pgr_sanitize_finite_f32(frame.screen_brightness, 0.5f32))
+    upload_cached_uniform_1f(c.loc_thunder_strength, pgr_sanitize_finite_f32(frame.thunder_strength, 0.0f32))
 }
 
 priv fn pgr_f32_to_i32_sat(x: f32) -> i32 {
@@ -3975,17 +4090,13 @@ pub fn compile_custom_uniform_props(props_src: str) -> Result<glsl.CustomUniform
 /// `IrisUniformBlock`). Other fields retain their `glsl.ExprBuiltins.defaults()` values.
 pub fn build_expr_builtins(frame: StdUniformFrame) -> glsl.ExprBuiltins {
     let b: glsl.ExprBuiltins = glsl.ExprBuiltins.defaults()
-    b.viewWidth = frame.view_width
-    b.viewHeight = frame.view_height
-    b.aspectRatio = if frame.aspect_ratio > 0.0f32 && std.f32.is_finite(frame.aspect_ratio) {
-        frame.aspect_ratio
-    } else if frame.view_height > 0.0f32 {
-        frame.view_width / frame.view_height
-    } else {
-        frame.aspect_ratio
-    }
-    b.frameTime = frame.frame_time
-    b.frameTimeCounter = frame.frame_time_counter
+    let vw: f32 = pgr_sanitize_pos_f32(frame.view_width, 1.0f32)
+    let vh: f32 = pgr_sanitize_pos_f32(frame.view_height, 1.0f32)
+    b.viewWidth = vw
+    b.viewHeight = vh
+    b.aspectRatio = pgr_sanitize_pos_f32(frame.aspect_ratio, vw / vh)
+    b.frameTime = pgr_sanitize_pos_f32(frame.frame_time, 1.0f32 / 60.0f32)
+    b.frameTimeCounter = pgr_sanitize_finite_f32(frame.frame_time_counter, 0.0f32)
     b.frameCounter = frame.frame_counter
     b.worldTime = frame.world_time
     b.worldDay = frame.world_day
@@ -4001,8 +4112,10 @@ pub fn build_expr_builtins(frame: StdUniformFrame) -> glsl.ExprBuiltins {
     b.isEyeInWater = frame.is_eye_in_water
     b.is_in_water = frame.is_eye_in_water == 1i32
     b.is_in_lava = frame.is_eye_in_water == 2i32
-    b.near = frame.near
-    b.far = frame.far
+    let near_v: f32 = pgr_sanitize_pos_f32(frame.near, 0.05f32)
+    let raw_far: f32 = pgr_sanitize_pos_f32(frame.far, 256.0f32)
+    b.near = near_v
+    b.far = if raw_far > near_v { raw_far } else { near_v + 1.0f32 }
     b.cameraPosition = [frame.camera_position.x, frame.camera_position.y, frame.camera_position.z]
     b.previousCameraPosition = [frame.previous_camera_position.x, frame.previous_camera_position.y, frame.previous_camera_position.z]
     b.sunPosition = [frame.sun_position.x, frame.sun_position.y, frame.sun_position.z]
@@ -4102,9 +4215,7 @@ pub fn PassUniformCache.upload_custom_uniforms(
             let ev: glsl.EvaluatedUniform = state.outputs[i]
             match ev.kind {
                 .Float => {
-                    if cu_prog.uniforms.get_view(i) is .Some(m) {
-                        gl_api.GlDispatch.uniform_1f(prog, m.name, ev.value[0])
-                    }
+                    upload_cached_uniform_1f(loc, pgr_sanitize_finite_f32(ev.value[0], 0.0f32))
                 },
                 .Int => {
                     let iv: [i32; 1] = [pgr_f32_to_i32_sat(ev.value[0])]
