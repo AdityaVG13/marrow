@@ -1,0 +1,779 @@
+namespace graph
+
+/// Sentinel component ID indicating a node has not been assigned to any active component.
+pub const COMP_NONE: u32 = 0xFFFFFFFFu32
+
+/// Directed edge record passed to `CsrGraph` construction routines.
+@derive(Copy, Eq)
+pub struct CsrEdge {
+    /// Source node index.
+    pub src: u32
+    /// Destination node index.
+    pub dst: u32
+    /// Edge weight or transfer capacity.
+    pub w: u32
+    /// Application-defined edge flag bitmask.
+    pub flags: u16
+}
+
+priv fn resize_fill_u32(mut v: Vec<u32>, len: u64, fill: u32) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn resize_fill_u16(mut v: Vec<u16>, len: u64, fill: u16) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn resize_fill_i32(mut v: Vec<i32>, len: u64, fill: i32) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < len {
+        v.push(fill)
+        i += 1u64
+    }
+}
+
+priv fn pop_u32(mut v: Vec<u32>) -> u32 {
+    try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+}
+
+priv fn pop_u16(mut v: Vec<u16>) -> u16 {
+    try { v.pop()? } catch { std.NotFound { .. } => 0u16 }
+}
+
+@overflow(wrap)
+priv fn inc_wrap_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Compressed Sparse Row (CSR) directed graph with cached BFS connected components.
+pub struct CsrGraph {
+    /// Row start offsets (`node_count + 1` elements); outgoing edges of `u` live in `row_ptr[u]..row_ptr[u + 1]`.
+    pub row_ptr: Vec<u32>
+    /// Destination node index for each CSR edge.
+    pub col_idx: Vec<u32>
+    /// Weight or transfer capacity for each CSR edge.
+    pub edge_w: Vec<u32>
+    /// Flag bitmask for each CSR edge.
+    pub edge_flags: Vec<u16>
+    /// Connected component ID per node (`COMP_NONE` if inactive or not yet computed).
+    pub comp_id: Vec<u32>
+    /// Number of connected components populated by the most recent component pass.
+    pub comp_count: u32
+}
+
+/// Creates an empty `CsrGraph`.
+pub fn CsrGraph.new() -> CsrGraph {
+    let rp: Vec<u32> = Vec.new<u32>()
+    rp.push(0u32)
+    CsrGraph {
+        row_ptr: move rp
+        col_idx: Vec.new<u32>()
+        edge_w: Vec.new<u32>()
+        edge_flags: Vec.new<u16>()
+        comp_id: Vec.new<u32>()
+        comp_count: 0u32
+    }
+}
+
+/// Returns the number of vertices in `g`.
+pub fn CsrGraph.node_count(g: CsrGraph) -> u32 {
+    let n: u64 = g.row_ptr.len()
+    if n == 0u64 { 0u32 } else { (n - 1u64).to_u32() }
+}
+
+/// Returns the number of directed edges in `g`.
+pub fn CsrGraph.edge_count(g: CsrGraph) -> u32 {
+    g.col_idx.len().to_u32()
+}
+
+/// Rebuilds `g` from an unsorted edge slice in `O(V + E)` using counting sort.
+/// Out-of-bounds edges (`src >= node_count` or `dst >= node_count`) are ignored.
+/// Reuses the capacity of `g`'s buffers and `cursor_scratch`.
+pub fn CsrGraph.rebuild_with_scratch(
+    mut g: CsrGraph,
+    node_count: u32,
+    edges: [CsrEdge],
+    mut cursor_scratch: Vec<u32>,
+) {
+    let n: u64 = node_count.to_u64()
+    resize_fill_u32(mut g.row_ptr, n + 1u64, 0u32)
+
+    let m: u64 = edges.len()
+    let i: u64 = 0u64
+    while i < m {
+        let e: CsrEdge = edges[i]
+        if e.src < node_count && e.dst < node_count {
+            g.row_ptr[e.src.to_u64() + 1u64] += 1u32
+        }
+        i += 1u64
+    }
+
+    let r: u64 = 1u64
+    while r <= n {
+        g.row_ptr[r] += g.row_ptr[r - 1u64]
+        r += 1u64
+    }
+
+    let total: u64 = g.row_ptr[n].to_u64()
+    cursor_scratch.clear()
+    let c: u64 = 0u64
+    while c < n {
+        cursor_scratch.push(g.row_ptr[c])
+        c += 1u64
+    }
+
+    resize_fill_u32(mut g.col_idx, total, 0u32)
+    resize_fill_u32(mut g.edge_w, total, 0u32)
+    resize_fill_u16(mut g.edge_flags, total, 0u16)
+
+    let k: u64 = 0u64
+    while k < m {
+        let e: CsrEdge = edges[k]
+        if e.src < node_count && e.dst < node_count {
+            let su: u64 = e.src.to_u64()
+            let at: u64 = cursor_scratch[su].to_u64()
+            cursor_scratch[su] += 1u32
+            g.col_idx[at] = e.dst
+            g.edge_w[at] = e.w
+            g.edge_flags[at] = e.flags
+        }
+        k += 1u64
+    }
+
+    resize_fill_u32(mut g.comp_id, n, COMP_NONE)
+    g.comp_count = 0u32
+}
+
+/// Builds a new `CsrGraph` from unsorted `edges` in `O(V + E)` time.
+pub fn CsrGraph.from_edges(node_count: u32, edges: [CsrEdge]) -> CsrGraph {
+    let g: CsrGraph = CsrGraph.new()
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(node_count.to_u64())
+    CsrGraph.rebuild_with_scratch(mut g, node_count, edges, mut scratch)
+    g
+}
+
+/// Computes connected components in `g` using iterative BFS over nodes where `active[u] != 0`.
+/// Inactive nodes receive `COMP_NONE`. Pass an empty `active` slice to include all nodes.
+pub fn CsrGraph.compute_components_masked(
+    mut g: CsrGraph,
+    active: [u8],
+    mut queue: Vec<u32>,
+) {
+    let n: u32 = CsrGraph.node_count(g)
+    let nu: u64 = n.to_u64()
+    let use_mask: bool = active.len() >= nu && active.len() > 0u64
+    resize_fill_u32(mut g.comp_id, nu, COMP_NONE)
+    g.comp_count = 0u32
+
+    let start: u32 = 0u32
+    while start < n {
+        let su: u64 = start.to_u64()
+        let is_ok: bool = !use_mask || active[su] != 0u8
+        if is_ok && g.comp_id[su] == COMP_NONE {
+            let cid: u32 = g.comp_count
+            g.comp_count += 1u32
+            g.comp_id[su] = cid
+            queue.clear()
+            queue.push(start)
+            let head: u64 = 0u64
+            while head < queue.len() {
+                let u: u32 = queue[head]
+                head += 1u64
+                let lo: u64 = g.row_ptr[u.to_u64()].to_u64()
+                let hi: u64 = g.row_ptr[u.to_u64() + 1u64].to_u64()
+                let ei: u64 = lo
+                while ei < hi {
+                    let v: u32 = g.col_idx[ei]
+                    let vu: u64 = v.to_u64()
+                    if vu < nu && g.comp_id[vu] == COMP_NONE {
+                        if !use_mask || active[vu] != 0u8 {
+                            g.comp_id[vu] = cid
+                            queue.push(v)
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+        }
+        start += 1u32
+    }
+}
+
+/// Computes connected components for all nodes in `g` using iterative BFS.
+pub fn CsrGraph.compute_components(mut g: CsrGraph) {
+    let n: u64 = CsrGraph.node_count(g).to_u64()
+    let empty_mask: Vec<u8> = Vec.new<u8>()
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    CsrGraph.compute_components_masked(mut g, empty_mask.view_of(), mut queue)
+}
+
+/// Returns the half-open index range `(start, end)` of `node`'s outgoing edges inside `col_idx`.
+/// Returns `(0, 0)` when `node` is out of bounds.
+pub fn CsrGraph.neighbors_range(g: CsrGraph, node: u32) -> (u32, u32) {
+    let n: u32 = CsrGraph.node_count(g)
+    if node >= n {
+        return (0u32, 0u32)
+    }
+    let u: u64 = node.to_u64()
+    (g.row_ptr[u], g.row_ptr[u + 1u64])
+}
+
+/// Computes shortest hop distances from `start` up to `max_hops` using iterative BFS, reusing `queue`.
+/// Unreachable nodes (or nodes farther than `max_hops`) receive `-1`.
+pub fn CsrGraph.bfs_distances_with_queue(
+    g: CsrGraph,
+    start: u32,
+    max_hops: i32,
+    mut dist: Vec<i32>,
+    mut queue: Vec<u32>,
+) {
+    let n: u32 = CsrGraph.node_count(g)
+    let nu: u64 = n.to_u64()
+    resize_fill_i32(mut dist, nu, -1i32)
+    if start >= n || max_hops < 0i32 {
+        return
+    }
+    dist[start.to_u64()] = 0i32
+    queue.clear()
+    queue.push(start)
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u: u32 = queue[head]
+        head += 1u64
+        let du: i32 = dist[u.to_u64()]
+        if du < max_hops {
+            let lo: u64 = g.row_ptr[u.to_u64()].to_u64()
+            let hi: u64 = g.row_ptr[u.to_u64() + 1u64].to_u64()
+            let ei: u64 = lo
+            while ei < hi {
+                let v: u32 = g.col_idx[ei]
+                let vu: u64 = v.to_u64()
+                if vu < nu && dist[vu] == -1i32 {
+                    dist[vu] = du + 1i32
+                    queue.push(v)
+                }
+                ei += 1u64
+            }
+        }
+    }
+}
+
+/// Computes shortest hop distances from `start` up to `max_hops` using iterative BFS.
+/// Unreachable nodes (or nodes farther than `max_hops`) receive `-1`.
+pub fn CsrGraph.bfs_distances(g: CsrGraph, start: u32, max_hops: i32, mut dist: Vec<i32>) {
+    let queue: Vec<u32> = Vec.with_capacity<u32>(CsrGraph.node_count(g).to_u64())
+    CsrGraph.bfs_distances_with_queue(g, start, max_hops, mut dist, mut queue)
+}
+
+/// Dynamic undirected network graph with chunk-load masking and lazy single-pass CSR rebuilds.
+///
+/// Nodes placed in a chunk start active unless that chunk was explicitly unloaded via
+/// `set_chunk_loaded(..., false)`. Unloading a chunk masks its nodes and edges out of the compiled
+/// `CsrGraph` without deleting their `node_data` payloads or edge definitions, so reloading the
+/// chunk deterministically restores the exact subgraph.
+pub struct GridManager {
+    /// Compiled CSR graph built from currently live, loaded nodes and edges.
+    pub csr: CsrGraph
+    /// Spatial lookup mapping `(dim, pos) -> node_id` and per-chunk membership.
+    pub spatial: ChunkSpatialIndex
+    /// Set of chunks currently marked explicitly unloaded (stored as `(dim, pack_pos)` keys in a flat hash table).
+    pub unloaded_occ: Vec<u8>
+    /// Dimension keys for `unloaded_occ`.
+    pub unloaded_dim: Vec<i32>
+    /// Packed chunk keys for `unloaded_occ`.
+    pub unloaded_chunk: Vec<u64>
+    /// Number of explicitly unloaded chunks tracked.
+    pub unloaded_count: u32
+    /// Liveness flag per node slot (`0` free, `1` alive).
+    pub node_alive: Vec<u8>
+    /// Generational counter per node slot to invalidate stale edges in `O(1)` on removal.
+    pub node_gen: Vec<u32>
+    /// Dimension ID per node slot.
+    pub node_dim: Vec<i32>
+    /// Packed block position per node slot.
+    pub node_pos: Vec<u64>
+    /// Cached loaded mask per node slot (`1` loaded, `0` unloaded).
+    pub node_loaded: Vec<u8>
+    /// Application payload preserved across chunk unload and reload cycles.
+    pub node_data: Vec<u32>
+    /// Recycled node slot indices.
+    pub free_nodes: Vec<u32>
+    /// Number of currently alive nodes.
+    pub alive_count: u32
+    /// Undirected edge endpoint `a` array.
+    pub edge_a: Vec<u32>
+    /// Undirected edge endpoint `b` array.
+    pub edge_b: Vec<u32>
+    /// Generation of endpoint `a` when the edge was inserted.
+    pub edge_ga: Vec<u32>
+    /// Generation of endpoint `b` when the edge was inserted.
+    pub edge_gb: Vec<u32>
+    /// Weight or transfer capacity per undirected edge.
+    pub edge_w: Vec<u32>
+    /// Flag bitmask per undirected edge.
+    pub edge_flags: Vec<u16>
+    /// Reusable directed edge staging buffer for CSR rebuilds.
+    pub scratch_edges: Vec<CsrEdge>
+    /// Reusable active-node mask buffer for CSR component computation.
+    pub scratch_active: Vec<u8>
+    /// Reusable cursor buffer for counting sort.
+    pub scratch_cursor: Vec<u32>
+    /// Reusable BFS queue for component computation.
+    pub scratch_queue: Vec<u32>
+    /// Reusable chunk-slot collection buffer for chunk unload/load transitions.
+    pub scratch_slots: Vec<u32>
+    /// `true` when topology or chunk masking changed since the last `rebuild_if_dirty`.
+    pub dirty: bool
+    /// Monotonically incremented each time `rebuild_if_dirty` actually rebuilds `csr`.
+    pub generation: u64
+}
+
+priv fn unloaded_rehash(mut gm: GridManager, new_cap: u64) {
+    let cap: u64 = if new_cap < 8u64 { 8u64 } else { new_cap }
+    let mask: u64 = cap - 1u64
+    let n_occ: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let n_dim: Vec<i32> = Vec.filled<i32>(cap, 0i32)
+    let n_ck: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let old: u64 = gm.unloaded_occ.len()
+    let i: u64 = 0u64
+    while i < old {
+        if gm.unloaded_occ[i] != 0u8 {
+            let d: i32 = gm.unloaded_dim[i]
+            let ck: u64 = gm.unloaded_chunk[i]
+            let s: u64 = hash_chunk(d, ck) & mask
+            while n_occ[s] != 0u8 {
+                s = (s + 1u64) & mask
+            }
+            n_occ[s] = 1u8
+            n_dim[s] = d
+            n_ck[s] = ck
+        }
+        i += 1u64
+    }
+    gm.unloaded_occ = move n_occ
+    gm.unloaded_dim = move n_dim
+    gm.unloaded_chunk = move n_ck
+}
+
+priv fn unloaded_contains(gm: GridManager, dim: i32, ck: u64) -> bool {
+    let cap: u64 = gm.unloaded_occ.len()
+    if cap == 0u64 || gm.unloaded_count == 0u32 {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let s: u64 = hash_chunk(dim, ck) & mask
+    while gm.unloaded_occ[s] != 0u8 {
+        if gm.unloaded_dim[s] == dim && gm.unloaded_chunk[s] == ck {
+            return true
+        }
+        s = (s + 1u64) & mask
+    }
+    false
+}
+
+priv fn unloaded_insert(mut gm: GridManager, dim: i32, ck: u64) -> bool {
+    if unloaded_contains(gm, dim, ck) {
+        return false
+    }
+    let cap: u64 = gm.unloaded_occ.len()
+    if (gm.unloaded_count.to_u64() + 1u64) * 10u64 > cap * 7u64 {
+        unloaded_rehash(mut gm, if cap == 0u64 { 8u64 } else { cap << 1u64 })
+    }
+    let cur_cap: u64 = gm.unloaded_occ.len()
+    let mask: u64 = cur_cap - 1u64
+    let s: u64 = hash_chunk(dim, ck) & mask
+    while gm.unloaded_occ[s] != 0u8 {
+        s = (s + 1u64) & mask
+    }
+    gm.unloaded_occ[s] = 1u8
+    gm.unloaded_dim[s] = dim
+    gm.unloaded_chunk[s] = ck
+    gm.unloaded_count += 1u32
+    true
+}
+
+priv fn unloaded_remove(mut gm: GridManager, dim: i32, ck: u64) -> bool {
+    let cap: u64 = gm.unloaded_occ.len()
+    if cap == 0u64 || gm.unloaded_count == 0u32 {
+        return false
+    }
+    let mask: u64 = cap - 1u64
+    let s: u64 = hash_chunk(dim, ck) & mask
+    while gm.unloaded_occ[s] != 0u8 {
+        if gm.unloaded_dim[s] == dim && gm.unloaded_chunk[s] == ck {
+            let hole: u64 = s
+            let cur: u64 = (hole + 1u64) & mask
+            while gm.unloaded_occ[cur] != 0u8 {
+                let home: u64 = hash_chunk(gm.unloaded_dim[cur], gm.unloaded_chunk[cur]) & mask
+                let dist_cur: u64 = (cur + cap - home) & mask
+                let dist_hole: u64 = (hole + cap - home) & mask
+                if dist_hole < dist_cur {
+                    gm.unloaded_dim[hole] = gm.unloaded_dim[cur]
+                    gm.unloaded_chunk[hole] = gm.unloaded_chunk[cur]
+                    gm.unloaded_occ[hole] = 1u8
+                    hole = cur
+                }
+                cur = (cur + 1u64) & mask
+            }
+            gm.unloaded_occ[hole] = 0u8
+            gm.unloaded_count -= 1u32
+            return true
+        }
+        s = (s + 1u64) & mask
+    }
+    false
+}
+
+priv fn swap_remove_edge(mut gm: GridManager, idx: u64) {
+    let last: u64 = gm.edge_a.len() - 1u64
+    let la: u32 = pop_u32(mut gm.edge_a)
+    let lb: u32 = pop_u32(mut gm.edge_b)
+    let lga: u32 = pop_u32(mut gm.edge_ga)
+    let lgb: u32 = pop_u32(mut gm.edge_gb)
+    let lw: u32 = pop_u32(mut gm.edge_w)
+    let lf: u16 = pop_u16(mut gm.edge_flags)
+    if idx < last {
+        gm.edge_a[idx] = la
+        gm.edge_b[idx] = lb
+        gm.edge_ga[idx] = lga
+        gm.edge_gb[idx] = lgb
+        gm.edge_w[idx] = lw
+        gm.edge_flags[idx] = lf
+    }
+}
+
+/// Allocates a new `GridManager` with initial capacity reserved for `initial_cap` nodes.
+pub fn GridManager.new(initial_cap: u64) -> GridManager {
+    let chunks_hint: u64 = if initial_cap < 16u64 { 4u64 } else { initial_cap / 16u64 + 1u64 }
+    GridManager {
+        csr: CsrGraph.new()
+        spatial: ChunkSpatialIndex.new(chunks_hint)
+        unloaded_occ: Vec.filled<u8>(8u64, 0u8)
+        unloaded_dim: Vec.filled<i32>(8u64, 0i32)
+        unloaded_chunk: Vec.filled<u64>(8u64, 0u64)
+        unloaded_count: 0u32
+        node_alive: Vec.with_capacity<u8>(initial_cap)
+        node_gen: Vec.with_capacity<u32>(initial_cap)
+        node_dim: Vec.with_capacity<i32>(initial_cap)
+        node_pos: Vec.with_capacity<u64>(initial_cap)
+        node_loaded: Vec.with_capacity<u8>(initial_cap)
+        node_data: Vec.with_capacity<u32>(initial_cap)
+        free_nodes: Vec.new<u32>()
+        alive_count: 0u32
+        edge_a: Vec.with_capacity<u32>(initial_cap * 2u64)
+        edge_b: Vec.with_capacity<u32>(initial_cap * 2u64)
+        edge_ga: Vec.with_capacity<u32>(initial_cap * 2u64)
+        edge_gb: Vec.with_capacity<u32>(initial_cap * 2u64)
+        edge_w: Vec.with_capacity<u32>(initial_cap * 2u64)
+        edge_flags: Vec.with_capacity<u16>(initial_cap * 2u64)
+        scratch_edges: Vec.with_capacity<CsrEdge>(initial_cap * 4u64)
+        scratch_active: Vec.with_capacity<u8>(initial_cap)
+        scratch_cursor: Vec.with_capacity<u32>(initial_cap)
+        scratch_queue: Vec.with_capacity<u32>(initial_cap)
+        scratch_slots: Vec.with_capacity<u32>(64u64)
+        dirty: false
+        generation: 0u64
+    }
+}
+
+/// Inserts a node at `(dim, pos)` carrying `data` and returns its node slot ID.
+/// If a node already exists at `(dim, pos)`, its `data` is updated and its existing ID is returned.
+pub fn GridManager.add_node(mut gm: GridManager, dim: i32, pos: u64, data: u32) -> u32 {
+    match ChunkSpatialIndex.get(gm.spatial, dim, pos) {
+        .Some(existing) => {
+            let eu: u64 = existing.to_u64()
+            if eu < gm.node_alive.len() && gm.node_alive[eu] != 0u8 {
+                gm.node_data[eu] = data
+                return existing
+            }
+        }
+        .None => {}
+    }
+    let ck: u64 = pos_chunk(pos)
+    let is_loaded: u8 = if unloaded_contains(gm, dim, ck) { 0u8 } else { 1u8 }
+    let id: u32 = if gm.free_nodes.len() > 0u64 {
+        let slot: u32 = pop_u32(mut gm.free_nodes)
+        let su: u64 = slot.to_u64()
+        gm.node_alive[su] = 1u8
+        gm.node_dim[su] = dim
+        gm.node_pos[su] = pos
+        gm.node_loaded[su] = is_loaded
+        gm.node_data[su] = data
+        slot
+    } else {
+        let slot: u32 = gm.node_alive.len().to_u32()
+        gm.node_alive.push(1u8)
+        gm.node_gen.push(0u32)
+        gm.node_dim.push(dim)
+        gm.node_pos.push(pos)
+        gm.node_loaded.push(is_loaded)
+        gm.node_data.push(data)
+        slot
+    }
+    let _: Option<u32> = ChunkSpatialIndex.insert(mut gm.spatial, dim, pos, id)
+    if is_loaded != 0u8 {
+        let (cx, cz) = unpack_chunk(ck)
+        ChunkSpatialIndex.mark_chunk_loaded(mut gm.spatial, dim, cx, cz, true)
+    }
+    gm.alive_count += 1u32
+    gm.dirty = true
+    id
+}
+
+/// Removes `node` in `O(1)` time, returning its stored payload or `.None` if invalid/already removed.
+/// Incident edges are invalidated via generation bump and compacted during the next rebuild.
+pub fn GridManager.remove_node(mut gm: GridManager, node: u32) -> Option<u32> {
+    let nu: u64 = node.to_u64()
+    if nu >= gm.node_alive.len() || gm.node_alive[nu] == 0u8 {
+        return .None
+    }
+    let data: u32 = gm.node_data[nu]
+    let dim: i32 = gm.node_dim[nu]
+    let pos: u64 = gm.node_pos[nu]
+    gm.node_alive[nu] = 0u8
+    gm.node_loaded[nu] = 0u8
+    gm.node_gen[nu] = inc_wrap_u32(gm.node_gen[nu])
+    gm.free_nodes.push(node)
+    let _: Option<u32> = ChunkSpatialIndex.remove(mut gm.spatial, dim, pos)
+    gm.alive_count -= 1u32
+    gm.dirty = true
+    .Some(data)
+}
+
+/// Returns the live node ID at `(dim, pos)`, or `.None` if empty.
+pub fn GridManager.node_at(gm: GridManager, dim: i32, pos: u64) -> Option<u32> {
+    ChunkSpatialIndex.get(gm.spatial, dim, pos)
+}
+
+/// Returns `true` if `node` refers to a currently live node.
+pub fn GridManager.is_node_alive(gm: GridManager, node: u32) -> bool {
+    let nu: u64 = node.to_u64()
+    nu < gm.node_alive.len() && gm.node_alive[nu] != 0u8
+}
+
+/// Returns `true` if `node` is alive and its containing chunk is currently loaded.
+pub fn GridManager.is_node_loaded(gm: GridManager, node: u32) -> bool {
+    let nu: u64 = node.to_u64()
+    nu < gm.node_alive.len() && gm.node_alive[nu] != 0u8 && gm.node_loaded[nu] != 0u8
+}
+
+/// Returns the stored payload for `node` (even while its chunk is unloaded), or `.None` if dead.
+pub fn GridManager.node_data(gm: GridManager, node: u32) -> Option<u32> {
+    let nu: u64 = node.to_u64()
+    if nu < gm.node_alive.len() && gm.node_alive[nu] != 0u8 {
+        .Some(gm.node_data[nu])
+    } else {
+        .None
+    }
+}
+
+/// Updates the stored payload for a live `node`. Returns `false` if `node` is dead or out of bounds.
+pub fn GridManager.set_node_data(mut gm: GridManager, node: u32, data: u32) -> bool {
+    let nu: u64 = node.to_u64()
+    if nu < gm.node_alive.len() && gm.node_alive[nu] != 0u8 {
+        gm.node_data[nu] = data
+        true
+    } else {
+        false
+    }
+}
+
+/// Adds an undirected edge between `a` and `b` with weight `w` and `flags`.
+/// Self-loops and dead/out-of-bounds endpoints are rejected and return `false`.
+pub fn GridManager.add_edge(mut gm: GridManager, a: u32, b: u32, w: u32, flags: u16) -> bool {
+    if a == b || !GridManager.is_node_alive(gm, a) || !GridManager.is_node_alive(gm, b) {
+        return false
+    }
+    gm.edge_a.push(a)
+    gm.edge_b.push(b)
+    gm.edge_ga.push(gm.node_gen[a.to_u64()])
+    gm.edge_gb.push(gm.node_gen[b.to_u64()])
+    gm.edge_w.push(w)
+    gm.edge_flags.push(flags)
+    gm.dirty = true
+    true
+}
+
+/// Removes all undirected edges connecting `a` and `b`. Returns `true` if at least one was removed.
+pub fn GridManager.remove_edge(mut gm: GridManager, a: u32, b: u32) -> bool {
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < gm.edge_a.len() {
+        let ea: u32 = gm.edge_a[i]
+        let eb: u32 = gm.edge_b[i]
+        if (ea == a && eb == b) || (ea == b && eb == a) {
+            swap_remove_edge(mut gm, i)
+            removed = true
+        } else {
+            i += 1u64
+        }
+    }
+    if removed {
+        gm.dirty = true
+    }
+    removed
+}
+
+/// Connects `node` with an undirected edge to every existing 6-cardinal neighbor in its dimension.
+/// Returns the number of edges added.
+pub fn GridManager.link_neighbors_6(mut gm: GridManager, node: u32, w: u32, flags: u16) -> u32 {
+    if !GridManager.is_node_alive(gm, node) {
+        return 0u32
+    }
+    let dim: i32 = gm.node_dim[node.to_u64()]
+    let pos: u64 = gm.node_pos[node.to_u64()]
+    let found: [u64; 6] = [0u64; 6]
+    let cnt: u32 = ChunkSpatialIndex.each_neighbor_6(gm.spatial, dim, pos, mut found)
+    let added: u32 = 0u32
+    let i: u32 = 0u32
+    while i < cnt {
+        let nb: u32 = dir_slot_val(found[i.to_u64()])
+        if GridManager.add_edge(mut gm, node, nb, w, flags) {
+            added += 1u32
+        }
+        i += 1u32
+    }
+    added
+}
+
+/// Marks chunk `(dim, cx, cz)` as loaded or unloaded without removing any node data or edges.
+/// Marks the grid dirty only when the chunk's loaded state actually toggles and affects live nodes.
+pub fn GridManager.set_chunk_loaded(mut gm: GridManager, dim: i32, cx: i32, cz: i32, loaded: bool) {
+    let ck: u64 = pack_chunk(cx, cz)
+    let changed: bool = if loaded {
+        unloaded_remove(mut gm, dim, ck)
+    } else {
+        unloaded_insert(mut gm, dim, ck)
+    }
+    ChunkSpatialIndex.mark_chunk_loaded(mut gm.spatial, dim, cx, cz, loaded)
+    if !changed {
+        return
+    }
+    ChunkSpatialIndex.collect_chunk_slots(gm.spatial, dim, cx, cz, mut gm.scratch_slots)
+    let flag: u8 = if loaded { 1u8 } else { 0u8 }
+    let i: u64 = 0u64
+    let n: u64 = gm.scratch_slots.len()
+    let touched: bool = false
+    while i < n {
+        let node: u64 = gm.scratch_slots[i].to_u64()
+        if node < gm.node_alive.len() && gm.node_alive[node] != 0u8 && gm.node_loaded[node] != flag {
+            gm.node_loaded[node] = flag
+            touched = true
+        }
+        i += 1u64
+    }
+    if touched {
+        gm.dirty = true
+    }
+}
+
+/// Returns `true` when chunk `(dim, cx, cz)` is not explicitly unloaded.
+pub fn GridManager.is_chunk_loaded(gm: GridManager, dim: i32, cx: i32, cz: i32) -> bool {
+    !unloaded_contains(gm, dim, pack_chunk(cx, cz))
+}
+
+/// Marks the grid dirty so the next `rebuild_if_dirty` call recompiles `csr`.
+pub fn GridManager.mark_dirty(mut gm: GridManager) {
+    gm.dirty = true
+}
+
+/// Rebuilds `csr` and connected components strictly once when `dirty` is `true`.
+///
+/// Compacts stale edges referencing removed nodes, skips edges touching unloaded chunks, updates
+/// `csr.comp_id` / `csr.comp_count`, clears `dirty`, increments `generation`, and returns `true`.
+/// Returns `false` immediately with zero work when `dirty` is `false`.
+pub fn GridManager.rebuild_if_dirty(mut gm: GridManager) -> bool {
+    if !gm.dirty {
+        return false
+    }
+    let slots: u64 = gm.node_alive.len()
+    gm.scratch_active.clear()
+    let i: u64 = 0u64
+    while i < slots {
+        let act: u8 = if gm.node_alive[i] != 0u8 && gm.node_loaded[i] != 0u8 { 1u8 } else { 0u8 }
+        gm.scratch_active.push(act)
+        i += 1u64
+    }
+
+    gm.scratch_edges.clear()
+    let ei: u64 = 0u64
+    while ei < gm.edge_a.len() {
+        let a: u32 = gm.edge_a[ei]
+        let b: u32 = gm.edge_b[ei]
+        let au: u64 = a.to_u64()
+        let bu: u64 = b.to_u64()
+        let valid_a: bool = au < slots && gm.node_alive[au] != 0u8 && gm.edge_ga[ei] == gm.node_gen[au]
+        let valid_b: bool = bu < slots && gm.node_alive[bu] != 0u8 && gm.edge_gb[ei] == gm.node_gen[bu]
+        if !valid_a || !valid_b {
+            swap_remove_edge(mut gm, ei)
+        } else {
+            if gm.node_loaded[au] != 0u8 && gm.node_loaded[bu] != 0u8 {
+                let w: u32 = gm.edge_w[ei]
+                let f: u16 = gm.edge_flags[ei]
+                gm.scratch_edges.push(CsrEdge { src: a, dst: b, w: w, flags: f })
+                gm.scratch_edges.push(CsrEdge { src: b, dst: a, w: w, flags: f })
+            }
+            ei += 1u64
+        }
+    }
+
+    CsrGraph.rebuild_with_scratch(mut gm.csr, slots.to_u32(), gm.scratch_edges.view_of(), mut gm.scratch_cursor)
+    CsrGraph.compute_components_masked(mut gm.csr, gm.scratch_active.view_of(), mut gm.scratch_queue)
+    gm.dirty = false
+    gm.generation += 1u64
+    true
+}
+
+/// Returns the number of currently alive nodes (including those in unloaded chunks).
+pub fn GridManager.node_count(gm: GridManager) -> u32 {
+    gm.alive_count
+}
+
+/// Returns the total allocated node slot table length (including recycled free slots).
+pub fn GridManager.slot_count(gm: GridManager) -> u32 {
+    gm.node_alive.len().to_u32()
+}
+
+/// Returns the connected component ID of `node`, or `COMP_NONE` if dead, unloaded, or out of bounds.
+pub fn GridManager.component_of(gm: GridManager, node: u32) -> u32 {
+    let nu: u64 = node.to_u64()
+    if nu >= gm.csr.comp_id.len() {
+        return COMP_NONE
+    }
+    gm.csr.comp_id[nu]
+}
+
+/// Returns the total number of active connected components in the compiled `csr`.
+pub fn GridManager.component_count(gm: GridManager) -> u32 {
+    gm.csr.comp_count
+}
+
+/// Returns `true` when `a` and `b` belong to the same active connected component.
+pub fn GridManager.same_component(gm: GridManager, a: u32, b: u32) -> bool {
+    let ca: u32 = GridManager.component_of(gm, a)
+    if ca == COMP_NONE {
+        return false
+    }
+    ca == GridManager.component_of(gm, b)
+}
+
+/// Returns `true` if `gm` has uncompiled edits awaiting `rebuild_if_dirty`.
+pub fn GridManager.is_dirty(gm: GridManager) -> bool {
+    gm.dirty
+}
+
+/// Returns the rebuild generation counter (incremented once per executed rebuild).
+pub fn GridManager.generation(gm: GridManager) -> u64 {
+    gm.generation
+}

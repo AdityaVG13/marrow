@@ -134,6 +134,121 @@ priv fn parse_side(src: str, mut pos: u64, line: u32) -> Side fails { ManifestEr
     }
 }
 
+priv fn parse_pkg_kind(src: str, mut pos: u64, line: u32) -> PkgKind fails { ManifestError } {
+    let variant: str = read_dot_variant(src, mut pos, line)?
+    match pkg_kind_from_name(variant) {
+        .Some(k) => k,
+        .None => fail ManifestError.Syntax { line: line },
+    }
+}
+
+priv fn hex_val(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u64())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a' + 10u8).to_u64())
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A' + 10u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn read_u64_lit(src: str, mut pos: u64, line: u32) -> u64 fails { ManifestError } {
+    let n: u64 = src.len()
+    if pos >= n {
+        fail ManifestError.Syntax { line: line }
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    if src.byte(pos) == '0' && pos + 1u64 < n && (src.byte(pos + 1u64) == 'x' || src.byte(pos + 1u64) == 'X') {
+        pos += 2u64
+        while pos < n {
+            let c: u8 = src.byte(pos)
+            if c == '_' {
+                pos += 1u64
+            } else {
+                match hex_val(c) {
+                    .Some(d) => {
+                        if val > 0x0FFF_FFFF_FFFF_FFFFu64 {
+                            fail ManifestError.Syntax { line: line }
+                        }
+                        val = (val << 4u32) | d
+                        digits += 1u64
+                        pos += 1u64
+                    },
+                    .None => break,
+                }
+            }
+        }
+    } else {
+        while pos < n {
+            let c: u8 = src.byte(pos)
+            if c == '_' {
+                if digits == 0u64 {
+                    fail ManifestError.Syntax { line: line }
+                }
+                pos += 1u64
+            } else if c >= '0' && c <= '9' {
+                let d: u64 = (c - '0').to_u64()
+                if val > 1844674407370955161u64 || (val == 1844674407370955161u64 && d > 5u64) {
+                    fail ManifestError.Syntax { line: line }
+                }
+                val = val * 10u64 + d
+                digits += 1u64
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if digits == 0u64 {
+        fail ManifestError.Syntax { line: line }
+    }
+    if pos < n && is_ident_start(src.byte(pos)) {
+        let suffix: str = read_ident(src, mut pos)
+        if suffix != "u64" && suffix != "u32" {
+            fail ManifestError.Syntax { line: line }
+        }
+    }
+    val
+}
+
+priv fn push_str_list(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        push_quoted_str(mut b, xs[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+priv fn push_deps_list(mut b: std.bytes.Bytes, xs: Vec<DepSpec>) {
+    b.push_byte('[')
+    let j: u64 = 0u64
+    while j < xs.len() {
+        if j > 0u64 {
+            b.push_str(", ")
+        }
+        let dep: DepSpec = clone_dep(xs[j])
+        if dep.req.len() == 0u64 || dep.req == "*" {
+            push_quoted_str(mut b, dep.id)
+        } else {
+            b.push_str("Dep { id: ")
+            push_quoted_str(mut b, dep.id)
+            b.push_str(", req: ")
+            push_quoted_str(mut b, dep.req)
+            b.push_str(" }")
+        }
+        j += 1u64
+    }
+    b.push_byte(']')
+}
+
 priv fn parse_str_list(src: str, mut pos: u64, mut line: u32) -> Vec<str> fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let out: Vec<str> = []
@@ -288,10 +403,12 @@ priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> f
 
 /// Parses a `marrow.blood` manifest data literal into a `ModManifest`.
 ///
-/// Accepts `//` comments, optional commas, arbitrary whitespace, LF/CRLF line
-/// endings, and an optional leading UTF-8 BOM. `id` and `version` are required;
-/// `name` defaults to `id`, `side` defaults to `Side.Both`, and `caps`, `hooks`,
-/// `mc`, and `deps` default to empty.
+/// Accepts `Mod`, `Library`, `Kit`, and `Pack` top-level headings (plus an
+/// optional `kind` field defaulting to `PkgKind.Mod` for `Mod`), `//` comments,
+/// optional commas, arbitrary whitespace, LF/CRLF line endings, and an optional
+/// leading UTF-8 BOM. `id` and `version` are required; `name` defaults to `id`,
+/// `side` defaults to `Side.Both`, and all remaining optional fields default to
+/// empty (or `0` for `allow_caps`).
 pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let pos: u64 = 0u64
     let line: u32 = 1u32
@@ -301,7 +418,15 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     skip_trivia(src, mut pos, mut line)
     let start_line: u32 = line
     let head: str = read_ident(src, mut pos)
-    if head != "Mod" {
+    let head_kind: PkgKind = if head == "Mod" {
+        PkgKind.Mod
+    } else if head == "Library" {
+        PkgKind.Library
+    } else if head == "Kit" {
+        PkgKind.Kit
+    } else if head == "Pack" {
+        PkgKind.Pack
+    } else {
         fail ManifestError.Syntax { line: start_line }
     }
     skip_trivia(src, mut pos, mut line)
@@ -315,6 +440,15 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let caps_mask: u64 = 0u64
     let hooks_mask: u64 = 0u64
     let deps: Vec<DepSpec> = []
+    let kind: PkgKind = head_kind
+    let provides: Vec<str> = []
+    let optional_deps: Vec<DepSpec> = []
+    let breaks: Vec<DepSpec> = []
+    let license: str = ""
+    let authors: Vec<str> = []
+    let repo: str = ""
+    let exports: Vec<str> = []
+    let allow_caps: u64 = 0u64
 
     let has_id: bool = false
     let has_name: bool = false
@@ -324,6 +458,15 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let has_caps: bool = false
     let has_hooks: bool = false
     let has_deps: bool = false
+    let has_kind: bool = false
+    let has_provides: bool = false
+    let has_optional_deps: bool = false
+    let has_breaks: bool = false
+    let has_license: bool = false
+    let has_authors: bool = false
+    let has_repo: bool = false
+    let has_exports: bool = false
+    let has_allow_caps: bool = false
 
     loop {
         skip_trivia(src, mut pos, mut line)
@@ -391,6 +534,64 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
             }
             deps = parse_deps_list(src, mut pos, mut line)?
             has_deps = true
+        } else if key == "kind" {
+            if has_kind {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            let parsed_kind: PkgKind = parse_pkg_kind(src, mut pos, line)?
+            if head != "Mod" && parsed_kind != head_kind {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            kind = parsed_kind
+            has_kind = true
+        } else if key == "provides" {
+            if has_provides {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            provides = parse_str_list(src, mut pos, mut line)?
+            has_provides = true
+        } else if key == "optional_deps" {
+            if has_optional_deps {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            optional_deps = parse_deps_list(src, mut pos, mut line)?
+            has_optional_deps = true
+        } else if key == "breaks" {
+            if has_breaks {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            breaks = parse_deps_list(src, mut pos, mut line)?
+            has_breaks = true
+        } else if key == "license" {
+            if has_license {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            license = read_string(src, mut pos, line)?
+            has_license = true
+        } else if key == "authors" {
+            if has_authors {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            authors = parse_str_list(src, mut pos, mut line)?
+            has_authors = true
+        } else if key == "repo" {
+            if has_repo {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            repo = read_string(src, mut pos, line)?
+            has_repo = true
+        } else if key == "exports" {
+            if has_exports {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            exports = parse_str_list(src, mut pos, mut line)?
+            has_exports = true
+        } else if key == "allow_caps" {
+            if has_allow_caps {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            allow_caps = parse_caps_list(src, mut pos, mut line)?
+            has_allow_caps = true
         } else {
             fail ManifestError.Syntax { line: field_line }
         }
@@ -428,13 +629,23 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
         caps_mask: caps_mask
         hooks_mask: hooks_mask
         deps: move deps
+        kind: kind
+        provides: move provides
+        optional_deps: move optional_deps
+        breaks: move breaks
+        license: license
+        authors: move authors
+        repo: repo
+        exports: move exports
+        allow_caps: allow_caps
     }
 }
 
 /// Formats a `ModManifest` as a canonical `marrow.blood` data literal suitable for round-tripping.
 pub fn format_manifest(m: ModManifest) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    b.push_str("Mod {\n    id: ")
+    b.push_str(pkg_kind_name(m.kind))
+    b.push_str(" {\n    id: ")
     push_quoted_str(mut b, m.id)
     b.push_str("\n    name: ")
     push_quoted_str(mut b, m.name)
@@ -443,38 +654,47 @@ pub fn format_manifest(m: ModManifest) -> str {
     b.push_str("\n    side: .")
     b.push_str(side_name(m.side))
 
-    b.push_str("\n    mc: [")
-    let i: u64 = 0u64
-    while i < m.mc.len() {
-        if i > 0u64 {
-            b.push_str(", ")
-        }
-        push_quoted_str(mut b, m.mc[i])
-        i += 1u64
-    }
-    b.push_str("]\n    caps: ")
+    b.push_str("\n    mc: ")
+    push_str_list(mut b, m.mc)
+    b.push_str("\n    caps: ")
     b.push_str(format_caps(m.caps_mask))
     b.push_str("\n    hooks: ")
     b.push_str(format_hooks(m.hooks_mask))
 
-    b.push_str("\n    deps: [")
-    let j: u64 = 0u64
-    while j < m.deps.len() {
-        if j > 0u64 {
-            b.push_str(", ")
-        }
-        let dep: DepSpec = clone_dep(m.deps[j])
-        if dep.req.len() == 0u64 || dep.req == "*" {
-            push_quoted_str(mut b, dep.id)
-        } else {
-            b.push_str("Dep { id: ")
-            push_quoted_str(mut b, dep.id)
-            b.push_str(", req: ")
-            push_quoted_str(mut b, dep.req)
-            b.push_str(" }")
-        }
-        j += 1u64
+    b.push_str("\n    deps: ")
+    push_deps_list(mut b, m.deps)
+    if m.provides.len() > 0u64 {
+        b.push_str("\n    provides: ")
+        push_str_list(mut b, m.provides)
     }
-    b.push_str("]\n}\n")
+    if m.optional_deps.len() > 0u64 {
+        b.push_str("\n    optional_deps: ")
+        push_deps_list(mut b, m.optional_deps)
+    }
+    if m.breaks.len() > 0u64 {
+        b.push_str("\n    breaks: ")
+        push_deps_list(mut b, m.breaks)
+    }
+    if m.license.len() > 0u64 {
+        b.push_str("\n    license: ")
+        push_quoted_str(mut b, m.license)
+    }
+    if m.authors.len() > 0u64 {
+        b.push_str("\n    authors: ")
+        push_str_list(mut b, m.authors)
+    }
+    if m.repo.len() > 0u64 {
+        b.push_str("\n    repo: ")
+        push_quoted_str(mut b, m.repo)
+    }
+    if m.exports.len() > 0u64 {
+        b.push_str("\n    exports: ")
+        push_str_list(mut b, m.exports)
+    }
+    if m.allow_caps != 0u64 {
+        b.push_str("\n    allow_caps: ")
+        b.push_str(format_caps(m.allow_caps))
+    }
+    b.push_str("\n}\n")
     finish_utf8(b)
 }

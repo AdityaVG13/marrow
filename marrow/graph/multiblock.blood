@@ -1,0 +1,646 @@
+namespace graph
+
+/// Block role: empty air space.
+pub const ROLE_EMPTY: u8 = 0u8
+
+/// Block role: structural outer edge or corner frame block.
+pub const ROLE_FRAME: u8 = 1u8
+
+/// Block role: solid outer face casing block.
+pub const ROLE_WALL: u8 = 2u8
+
+/// Block role: structural glass outer face block.
+pub const ROLE_GLASS: u8 = 3u8
+
+/// Block role: I/O port or valve block.
+pub const ROLE_VALVE: u8 = 4u8
+
+/// Block role: functional interior module (e.g., fuel assembly, rotor, or coil).
+pub const ROLE_INTERIOR: u8 = 5u8
+
+/// Block role: primary multiblock controller block.
+pub const ROLE_CONTROLLER: u8 = 6u8
+
+/// Validation succeeded.
+pub const MB_OK: u32 = 0u32
+
+/// Starting coordinate was out of volume bounds or not a structural shell/body block.
+pub const MB_ERR_EMPTY_START: u32 = 1u32
+
+/// Detected bounding box was smaller than the configured minimum dimensions.
+pub const MB_ERR_TOO_SMALL: u32 = 2u32
+
+/// Detected bounding box exceeded the configured maximum dimensions.
+pub const MB_ERR_TOO_LARGE: u32 = 3u32
+
+/// A corner or edge block violated `MbSpec.frame_mask`.
+pub const MB_ERR_BAD_FRAME: u32 = 4u32
+
+/// An outer face block violated `MbSpec.wall_mask`.
+pub const MB_ERR_BAD_WALL: u32 = 5u32
+
+/// A strict interior block violated `MbSpec.interior_mask`.
+pub const MB_ERR_BAD_INTERIOR: u32 = 6u32
+
+/// Fewer `ROLE_VALVE` blocks were present than `MbSpec.min_valves`.
+pub const MB_ERR_MISSING_VALVE: u32 = 7u32
+
+/// Fewer `ROLE_CONTROLLER` blocks were present than `MbSpec.min_controllers`.
+pub const MB_ERR_MISSING_CONTROLLER: u32 = 8u32
+
+/// Input volume dimensions were zero or `roles` had fewer elements than `size_x * size_y * size_z`.
+pub const MB_ERR_INVALID_VOLUME: u32 = 9u32
+
+/// Returns the single-bit mask (`1 << role`) for a `ROLE_*` constant, or `0` if `>= 7`.
+pub fn role_bit(role: u8) -> u8 {
+    if role <= ROLE_CONTROLLER {
+        1u8 << role
+    } else {
+        0u8
+    }
+}
+
+/// Computes the flat YZX index into a multiblock role volume of size `(size_x, size_y, size_z)`.
+pub fn mb_index(lx: u32, ly: u32, lz: u32, size_x: u32, size_z: u32) -> u64 {
+    (ly.to_u64() * size_z.to_u64() + lz.to_u64()) * size_x.to_u64() + lx.to_u64()
+}
+
+/// Rule specification for validating a 3D axis-aligned rectangular multiblock.
+@derive(Copy, Eq)
+pub struct MbSpec {
+    /// Minimum inclusive X side length.
+    pub min_x: u32
+    /// Minimum inclusive Y side length.
+    pub min_y: u32
+    /// Minimum inclusive Z side length.
+    pub min_z: u32
+    /// Maximum inclusive X side length.
+    pub max_x: u32
+    /// Maximum inclusive Y side length.
+    pub max_y: u32
+    /// Maximum inclusive Z side length.
+    pub max_z: u32
+    /// Bitmask of roles permitted on the 8 corners and 12 edges.
+    pub frame_mask: u8
+    /// Bitmask of roles permitted on the 6 outer faces (excluding corners/edges).
+    pub wall_mask: u8
+    /// Bitmask of roles permitted strictly inside the bounding box.
+    pub interior_mask: u8
+    /// Minimum required number of `ROLE_VALVE` blocks.
+    pub min_valves: u32
+    /// Minimum required number of `ROLE_CONTROLLER` blocks.
+    pub min_controllers: u32
+}
+
+/// Returns a standard hollow framed multiblock spec (e.g. dynamic tank or induction casing).
+///
+/// Corners and edges require `ROLE_FRAME`; faces accept `FRAME`, `WALL`, `GLASS`, `VALVE`, or
+/// `CONTROLLER`; strict interior blocks must be `ROLE_EMPTY`.
+pub fn MbSpec.hollow_framed(min_size: u32, max_size: u32) -> MbSpec {
+    let wall: u8 = role_bit(ROLE_FRAME)
+        | role_bit(ROLE_WALL)
+        | role_bit(ROLE_GLASS)
+        | role_bit(ROLE_VALVE)
+        | role_bit(ROLE_CONTROLLER)
+    MbSpec {
+        min_x: min_size
+        min_y: min_size
+        min_z: min_size
+        max_x: max_size
+        max_y: max_size
+        max_z: max_size
+        frame_mask: role_bit(ROLE_FRAME)
+        wall_mask: wall
+        interior_mask: role_bit(ROLE_EMPTY)
+        min_valves: 0u32
+        min_controllers: 0u32
+    }
+}
+
+/// Returns a hollow framed spec that permits both `ROLE_EMPTY` and `ROLE_INTERIOR` modules inside
+/// (e.g. fission reactor or steam turbine).
+pub fn MbSpec.hollow_framed_interior(min_size: u32, max_size: u32) -> MbSpec {
+    let s: MbSpec = MbSpec.hollow_framed(min_size, max_size)
+    s.interior_mask = role_bit(ROLE_EMPTY) | role_bit(ROLE_INTERIOR)
+    s
+}
+
+/// Returns a solid rectangular multiblock spec (e.g. capacitor bank) where every cell is structural.
+pub fn MbSpec.solid(min_size: u32, max_size: u32) -> MbSpec {
+    let body: u8 = role_bit(ROLE_FRAME)
+        | role_bit(ROLE_WALL)
+        | role_bit(ROLE_GLASS)
+        | role_bit(ROLE_VALVE)
+        | role_bit(ROLE_INTERIOR)
+        | role_bit(ROLE_CONTROLLER)
+    MbSpec {
+        min_x: min_size
+        min_y: min_size
+        min_z: min_size
+        max_x: max_size
+        max_y: max_size
+        max_z: max_size
+        frame_mask: body
+        wall_mask: body
+        interior_mask: body
+        min_valves: 0u32
+        min_controllers: 0u32
+    }
+}
+
+/// Result produced by `MultiblockSolver.validate`, reporting exact failing block coordinates.
+@derive(Copy, Eq)
+pub struct MbResult {
+    /// `true` when the structure is valid.
+    pub valid: bool
+    /// Inclusive minimum world X coordinate.
+    pub min_x: i32
+    /// Inclusive minimum world Y coordinate.
+    pub min_y: i32
+    /// Inclusive minimum world Z coordinate.
+    pub min_z: i32
+    /// Inclusive maximum world X coordinate.
+    pub max_x: i32
+    /// Inclusive maximum world Y coordinate.
+    pub max_y: i32
+    /// Inclusive maximum world Z coordinate.
+    pub max_z: i32
+    /// Total bounding-box volume (`sx * sy * sz`).
+    pub volume: u32
+    /// Strict interior volume (`(sx - 2) * (sy - 2) * (sz - 2)`, or `0` if any side `< 3`).
+    pub interior_vol: u32
+    /// Count of `ROLE_VALVE` blocks inside the bounding box.
+    pub valve_count: u32
+    /// Status code (`MB_OK` on success, `MB_ERR_*` on failure).
+    pub err_code: u32
+    /// Exact world X coordinate of the first invalid block when `valid` is `false`.
+    pub err_x: i32
+    /// Exact world Y coordinate of the first invalid block when `valid` is `false`.
+    pub err_y: i32
+    /// Exact world Z coordinate of the first invalid block when `valid` is `false`.
+    pub err_z: i32
+}
+
+priv fn mb_err(
+    code: u32,
+    ex: i32,
+    ey: i32,
+    ez: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> MbResult {
+    MbResult {
+        valid: false
+        min_x: min_x
+        min_y: min_y
+        min_z: min_z
+        max_x: max_x
+        max_y: max_y
+        max_z: max_z
+        volume: 0u32
+        interior_vol: 0u32
+        valve_count: 0u32
+        err_code: code
+        err_x: ex
+        err_y: ey
+        err_z: ez
+    }
+}
+
+/// Reusable iterative BFS validator for 3D rectangular multiblocks.
+pub struct MultiblockSolver {
+    /// Generation-stamped visited array to avoid clearing the full volume between probes.
+    pub visited: Vec<u32>
+    /// Current BFS visit stamp.
+    pub stamp: u32
+    /// Reusable flat-index BFS queue.
+    pub queue: Vec<u32>
+}
+
+/// Creates a new `MultiblockSolver` with empty scratch buffers.
+pub fn MultiblockSolver.new() -> MultiblockSolver {
+    MultiblockSolver {
+        visited: Vec.new<u32>()
+        stamp: 0u32
+        queue: Vec.new<u32>()
+    }
+}
+
+priv fn prepare_visited(mut s: MultiblockSolver, total: u64) -> u32 {
+    if s.visited.len() < total {
+        let cur: u64 = s.visited.len()
+        let i: u64 = cur
+        while i < total {
+            s.visited.push(0u32)
+            i += 1u64
+        }
+    }
+    if s.stamp == 0xFFFFFFFFu32 {
+        let i: u64 = 0u64
+        let n: u64 = s.visited.len()
+        while i < n {
+            s.visited[i] = 0u32
+            i += 1u64
+        }
+        s.stamp = 1u32
+    } else {
+        s.stamp += 1u32
+    }
+    s.stamp
+}
+
+/// Probes a pure YZX role array starting from world coordinate `(start_x, start_y, start_z)`.
+///
+/// The array covers `[origin_x, origin_x + size_x) x [origin_y, origin_y + size_y) x
+/// [origin_z, origin_z + size_z)` indexed by `mb_index(lx, ly, lz, size_x, size_z)`.
+pub fn MultiblockSolver.validate(
+    mut solver: MultiblockSolver,
+    spec: MbSpec,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    roles: [u8],
+    start_x: i32,
+    start_y: i32,
+    start_z: i32,
+) -> MbResult {
+    if size_x == 0u32 || size_y == 0u32 || size_z == 0u32 {
+        return mb_err(MB_ERR_INVALID_VOLUME, start_x, start_y, start_z, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    let total: u64 = size_x.to_u64() * size_y.to_u64() * size_z.to_u64()
+    if roles.len() < total || total > 0xFFFFFFFFu64 {
+        return mb_err(MB_ERR_INVALID_VOLUME, start_x, start_y, start_z, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32)
+    }
+    if start_x < origin_x || start_y < origin_y || start_z < origin_z {
+        return mb_err(MB_ERR_EMPTY_START, start_x, start_y, start_z, start_x, start_y, start_z, start_x, start_y, start_z)
+    }
+    let slx_i: i64 = start_x.to_i64() - origin_x.to_i64()
+    let sly_i: i64 = start_y.to_i64() - origin_y.to_i64()
+    let slz_i: i64 = start_z.to_i64() - origin_z.to_i64()
+    if slx_i >= size_x.to_i64() || sly_i >= size_y.to_i64() || slz_i >= size_z.to_i64() {
+        return mb_err(MB_ERR_EMPTY_START, start_x, start_y, start_z, start_x, start_y, start_z, start_x, start_y, start_z)
+    }
+    let slx: u32 = slx_i.to_u32()
+    let sly: u32 = sly_i.to_u32()
+    let slz: u32 = slz_i.to_u32()
+
+    let bfs_mask: u8 = (spec.frame_mask | spec.wall_mask | spec.interior_mask) & (0xFFu8 ^ role_bit(ROLE_EMPTY))
+    let start_idx: u64 = mb_index(slx, sly, slz, size_x, size_z)
+    let start_role: u8 = roles[start_idx]
+    if start_role == ROLE_EMPTY || (role_bit(start_role) & bfs_mask) == 0u8 {
+        return mb_err(MB_ERR_EMPTY_START, start_x, start_y, start_z, start_x, start_y, start_z, start_x, start_y, start_z)
+    }
+
+    let mark: u32 = prepare_visited(mut solver, total)
+    solver.visited[start_idx] = mark
+    solver.queue.clear()
+    solver.queue.push(start_idx.to_u32())
+
+    let min_lx: u32 = slx
+    let min_ly: u32 = sly
+    let min_lz: u32 = slz
+    let max_lx: u32 = slx
+    let max_ly: u32 = sly
+    let max_lz: u32 = slz
+
+    let plane: u64 = size_x.to_u64() * size_z.to_u64()
+    let sx_u64: u64 = size_x.to_u64()
+    let head: u64 = 0u64
+    while head < solver.queue.len() {
+        let cur: u64 = solver.queue[head].to_u64()
+        head += 1u64
+        let cy: u32 = (cur / plane).to_u32()
+        let rem: u64 = cur - cy.to_u64() * plane
+        let cz: u32 = (rem / sx_u64).to_u32()
+        let cx: u32 = (rem - cz.to_u64() * sx_u64).to_u32()
+
+        let d: u8 = 0u8
+        while d < DIR_COUNT {
+            let nxi: i64 = cx.to_i64() + dir_dx(d).to_i64()
+            let nyi: i64 = cy.to_i64() + dir_dy(d).to_i64()
+            let nzi: i64 = cz.to_i64() + dir_dz(d).to_i64()
+            if nxi >= 0i64 && nyi >= 0i64 && nzi >= 0i64 {
+                let nx: u32 = nxi.to_u32()
+                let ny: u32 = nyi.to_u32()
+                let nz: u32 = nzi.to_u32()
+                if nx < size_x && ny < size_y && nz < size_z {
+                    let ni: u64 = mb_index(nx, ny, nz, size_x, size_z)
+                    if solver.visited[ni] != mark {
+                        let nr: u8 = roles[ni]
+                        if nr != ROLE_EMPTY && (role_bit(nr) & bfs_mask) != 0u8 {
+                            solver.visited[ni] = mark
+                            if nx < min_lx { min_lx = nx }
+                            if ny < min_ly { min_ly = ny }
+                            if nz < min_lz { min_lz = nz }
+                            if nx > max_lx { max_lx = nx }
+                            if ny > max_ly { max_ly = ny }
+                            if nz > max_lz { max_lz = nz }
+                            let span_x: u32 = max_lx - min_lx + 1u32
+                            let span_y: u32 = max_ly - min_ly + 1u32
+                            let span_z: u32 = max_lz - min_lz + 1u32
+                            if span_x > spec.max_x || span_y > spec.max_y || span_z > spec.max_z {
+                                return mb_err(
+                                    MB_ERR_TOO_LARGE,
+                                    origin_x + nx.to_i32(),
+                                    origin_y + ny.to_i32(),
+                                    origin_z + nz.to_i32(),
+                                    origin_x + min_lx.to_i32(),
+                                    origin_y + min_ly.to_i32(),
+                                    origin_z + min_lz.to_i32(),
+                                    origin_x + max_lx.to_i32(),
+                                    origin_y + max_ly.to_i32(),
+                                    origin_z + max_lz.to_i32(),
+                                )
+                            }
+                            solver.queue.push(ni.to_u32())
+                        }
+                    }
+                }
+            }
+            d += 1u8
+        }
+    }
+
+    let w_min_x: i32 = origin_x + min_lx.to_i32()
+    let w_min_y: i32 = origin_y + min_ly.to_i32()
+    let w_min_z: i32 = origin_z + min_lz.to_i32()
+    let w_max_x: i32 = origin_x + max_lx.to_i32()
+    let w_max_y: i32 = origin_y + max_ly.to_i32()
+    let w_max_z: i32 = origin_z + max_lz.to_i32()
+
+    let span_x: u32 = max_lx - min_lx + 1u32
+    let span_y: u32 = max_ly - min_ly + 1u32
+    let span_z: u32 = max_lz - min_lz + 1u32
+    if span_x > spec.max_x || span_y > spec.max_y || span_z > spec.max_z {
+        return mb_err(MB_ERR_TOO_LARGE, start_x, start_y, start_z, w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z)
+    }
+    if span_x < spec.min_x || span_y < spec.min_y || span_z < spec.min_z {
+        return mb_err(MB_ERR_TOO_SMALL, start_x, start_y, start_z, w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z)
+    }
+
+    // Validate every cell inside the detected rectangular bounding box.
+    let valves: u32 = 0u32
+    let controllers: u32 = 0u32
+    let ly: u32 = min_ly
+    while ly <= max_ly {
+        let on_y: u32 = if ly == min_ly || ly == max_ly { 1u32 } else { 0u32 }
+        let lz: u32 = min_lz
+        while lz <= max_lz {
+            let on_z: u32 = if lz == min_lz || lz == max_lz { 1u32 } else { 0u32 }
+            let lx: u32 = min_lx
+            while lx <= max_lx {
+                let on_x: u32 = if lx == min_lx || lx == max_lx { 1u32 } else { 0u32 }
+                let boundary_axes: u32 = on_x + on_y + on_z
+                let r: u8 = roles[mb_index(lx, ly, lz, size_x, size_z)]
+                let rb: u8 = role_bit(r)
+                if boundary_axes >= 2u32 {
+                    if (rb & spec.frame_mask) == 0u8 {
+                        return mb_err(
+                            MB_ERR_BAD_FRAME,
+                            origin_x + lx.to_i32(),
+                            origin_y + ly.to_i32(),
+                            origin_z + lz.to_i32(),
+                            w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z,
+                        )
+                    }
+                } else if boundary_axes == 1u32 {
+                    if (rb & spec.wall_mask) == 0u8 {
+                        return mb_err(
+                            MB_ERR_BAD_WALL,
+                            origin_x + lx.to_i32(),
+                            origin_y + ly.to_i32(),
+                            origin_z + lz.to_i32(),
+                            w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z,
+                        )
+                    }
+                } else if (rb & spec.interior_mask) == 0u8 {
+                    return mb_err(
+                        MB_ERR_BAD_INTERIOR,
+                        origin_x + lx.to_i32(),
+                        origin_y + ly.to_i32(),
+                        origin_z + lz.to_i32(),
+                        w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z,
+                    )
+                }
+                if r == ROLE_VALVE {
+                    valves += 1u32
+                } else if r == ROLE_CONTROLLER {
+                    controllers += 1u32
+                }
+                lx += 1u32
+            }
+            lz += 1u32
+        }
+        ly += 1u32
+    }
+
+    if valves < spec.min_valves {
+        return mb_err(MB_ERR_MISSING_VALVE, start_x, start_y, start_z, w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z)
+    }
+    if controllers < spec.min_controllers {
+        return mb_err(MB_ERR_MISSING_CONTROLLER, start_x, start_y, start_z, w_min_x, w_min_y, w_min_z, w_max_x, w_max_y, w_max_z)
+    }
+
+    let vol: u32 = span_x * span_y * span_z
+    let ivol: u32 = if span_x >= 3u32 && span_y >= 3u32 && span_z >= 3u32 {
+        (span_x - 2u32) * (span_y - 2u32) * (span_z - 2u32)
+    } else {
+        0u32
+    }
+    MbResult {
+        valid: true
+        min_x: w_min_x
+        min_y: w_min_y
+        min_z: w_min_z
+        max_x: w_max_x
+        max_y: w_max_y
+        max_z: w_max_z
+        volume: vol
+        interior_vol: ivol
+        valve_count: valves
+        err_code: MB_OK
+        err_x: 0i32
+        err_y: 0i32
+        err_z: 0i32
+    }
+}
+
+/// Active multiblock registry providing `O(1)` block containment lookup and incremental
+/// invalidation on member block break or spanning chunk unload.
+pub struct MbPool {
+    /// Dimension ID per registered multiblock slot.
+    pub dims: Vec<i32>
+    /// Stored validation result (bounding box and counts) per slot.
+    pub results: Vec<MbResult>
+    /// Liveness flag per slot (`0` free, `1` active).
+    pub alive: Vec<u8>
+    /// Recycled slot IDs.
+    pub free_ids: Vec<u32>
+    /// Spatial index mapping every owned `(dim, pos)` block to its multiblock slot ID.
+    pub spatial: ChunkSpatialIndex
+    /// Reusable buffer for chunk invalidation queries.
+    pub scratch: Vec<u32>
+    /// Number of currently active multiblocks.
+    pub active_count: u32
+}
+
+priv fn mb_pop_u32(mut v: Vec<u32>) -> u32 {
+    try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+}
+
+/// Allocates an empty `MbPool`.
+pub fn MbPool.new() -> MbPool {
+    MbPool {
+        dims: Vec.new<i32>()
+        results: Vec.new<MbResult>()
+        alive: Vec.new<u8>()
+        free_ids: Vec.new<u32>()
+        spatial: ChunkSpatialIndex.new(16u64)
+        scratch: Vec.with_capacity<u32>(64u64)
+        active_count: 0u32
+    }
+}
+
+/// Registers a valid `MbResult` in `dim`, returning its slot ID.
+/// Returns `.None` if `res.valid` is `false` or any block in its bounding box is already owned.
+pub fn MbPool.register(mut pool: MbPool, dim: i32, res: MbResult) -> Option<u32> {
+    if !res.valid || res.min_x > res.max_x || res.min_y > res.max_y || res.min_z > res.max_z {
+        return .None
+    }
+    // Reject overlapping structures before mutating the pool.
+    let y: i32 = res.min_y
+    while y <= res.max_y {
+        let z: i32 = res.min_z
+        while z <= res.max_z {
+            let x: i32 = res.min_x
+            while x <= res.max_x {
+                if ChunkSpatialIndex.get(pool.spatial, dim, pack_pos(x, y, z)).is_some() {
+                    return .None
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+
+    let id: u32 = if pool.free_ids.len() > 0u64 {
+        let slot: u32 = mb_pop_u32(mut pool.free_ids)
+        let su: u64 = slot.to_u64()
+        pool.dims[su] = dim
+        pool.results[su] = res
+        pool.alive[su] = 1u8
+        slot
+    } else {
+        let slot: u32 = pool.alive.len().to_u32()
+        pool.dims.push(dim)
+        pool.results.push(res)
+        pool.alive.push(1u8)
+        slot
+    }
+
+    let iy: i32 = res.min_y
+    while iy <= res.max_y {
+        let iz: i32 = res.min_z
+        while iz <= res.max_z {
+            let ix: i32 = res.min_x
+            while ix <= res.max_x {
+                let _: Option<u32> = ChunkSpatialIndex.insert(mut pool.spatial, dim, pack_pos(ix, iy, iz), id)
+                ix += 1i32
+            }
+            iz += 1i32
+        }
+        iy += 1i32
+    }
+    pool.active_count += 1u32
+    .Some(id)
+}
+
+/// Removes active multiblock `id` and clears all of its owned block entries.
+/// Returns `true` if `id` was active and removed.
+pub fn MbPool.unregister(mut pool: MbPool, id: u32) -> bool {
+    let iu: u64 = id.to_u64()
+    if iu >= pool.alive.len() || pool.alive[iu] == 0u8 {
+        return false
+    }
+    let dim: i32 = pool.dims[iu]
+    let res: MbResult = pool.results[iu]
+    let y: i32 = res.min_y
+    while y <= res.max_y {
+        let z: i32 = res.min_z
+        while z <= res.max_z {
+            let x: i32 = res.min_x
+            while x <= res.max_x {
+                let _: Option<u32> = ChunkSpatialIndex.remove(mut pool.spatial, dim, pack_pos(x, y, z))
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    pool.alive[iu] = 0u8
+    pool.free_ids.push(id)
+    pool.active_count -= 1u32
+    true
+}
+
+/// Returns the active multiblock ID owning `(dim, pos)` in `O(1)` time, or `.None`.
+pub fn MbPool.lookup(pool: MbPool, dim: i32, pos: u64) -> Option<u32> {
+    ChunkSpatialIndex.get(pool.spatial, dim, pos)
+}
+
+/// Returns the stored `MbResult` for active multiblock `id`, or `.None` if inactive.
+pub fn MbPool.get(pool: MbPool, id: u32) -> Option<MbResult> {
+    let iu: u64 = id.to_u64()
+    if iu < pool.alive.len() && pool.alive[iu] != 0u8 {
+        .Some(pool.results[iu])
+    } else {
+        .None
+    }
+}
+
+/// Invalidates whichever active multiblock contains `(dim, pos)` and returns its ID, or `.None`.
+pub fn MbPool.on_block_broken(mut pool: MbPool, dim: i32, pos: u64) -> Option<u32> {
+    let .Some(id) = ChunkSpatialIndex.get(pool.spatial, dim, pos) else {
+        return .None
+    }
+    let _: bool = MbPool.unregister(mut pool, id)
+    .Some(id)
+}
+
+/// Invalidates every active multiblock touching chunk `(dim, cx, cz)`.
+/// Clears `out_invalidated`, appends each unique invalidated ID, and returns the count removed.
+pub fn MbPool.on_chunk_unloaded(
+    mut pool: MbPool,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut out_invalidated: Vec<u32>,
+) -> u32 {
+    out_invalidated.clear()
+    ChunkSpatialIndex.collect_chunk_slots(pool.spatial, dim, cx, cz, mut pool.scratch)
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = pool.scratch.len()
+    while i < n {
+        let id: u32 = pool.scratch[i]
+        if MbPool.unregister(mut pool, id) {
+            out_invalidated.push(id)
+            count += 1u32
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns the number of currently active multiblocks in `pool`.
+pub fn MbPool.len(pool: MbPool) -> u32 {
+    pool.active_count
+}

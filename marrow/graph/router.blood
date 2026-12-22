@@ -1,0 +1,452 @@
+namespace graph
+
+/// Total number of bundled conduit and redstone color channels (`0..15`).
+pub const CHANNEL_COUNT: u32 = 16u32
+
+/// Endpoint transfer mode: disabled / disconnected.
+pub const MODE_NONE: u8 = 0u8
+
+/// Endpoint transfer mode: insert into the adjacent inventory.
+pub const MODE_IN: u8 = 1u8
+
+/// Endpoint transfer mode: extract from the adjacent inventory.
+pub const MODE_OUT: u8 = 2u8
+
+/// Endpoint transfer mode: both insert and extract.
+pub const MODE_BOTH: u8 = 3u8
+
+/// Maximum redstone signal strength on a single channel (`0..15`).
+pub const REDSTONE_MAX: u8 = 15u8
+
+/// Conduit endpoint attached to a specific face of a graph node.
+@derive(Copy, Eq)
+pub struct Endpoint {
+    /// Owning graph node index.
+    pub node: u32
+    /// Cardinal face direction (`DIR_DOWN..DIR_EAST`).
+    pub face: u8
+    /// Color channel index (`0..15`).
+    pub channel: u8
+    /// Transfer mode (`MODE_NONE`, `MODE_IN`, `MODE_OUT`, or `MODE_BOTH`).
+    pub mode: u8
+    /// Insert priority (higher values receive before lower values).
+    pub priority: i16
+    /// When `true`, fairly rotates among eligible inserts sharing the same priority tier.
+    pub round_robin: bool
+    /// When `true`, permits routing back into the same `(node, face)` attachment.
+    pub self_feed: bool
+    /// When `false`, the endpoint is ignored during routing.
+    pub enabled: bool
+}
+
+/// 16-channel priority + round-robin conduit router for bundled item/fluid/energy networks.
+pub struct ChannelRouter {
+    /// Registered conduit endpoints.
+    pub endpoints: Vec<Endpoint>
+    /// CSR offsets into `sorted_inserts` for channels `0..15` (`17` entries).
+    pub chan_ptr: [u32; 17]
+    /// Endpoint indices of insert-capable endpoints, grouped by channel and sorted by descending priority.
+    pub sorted_inserts: Vec<u32>
+    /// Per-extractor round-robin cursor (parallel to `endpoints`).
+    pub rr_cursor: Vec<u32>
+    /// Scratch buffer used while sorting channel insert lists during `rebuild`.
+    pub scratch_keys: Vec<u64>
+}
+
+/// Creates an empty `ChannelRouter`.
+pub fn ChannelRouter.new() -> ChannelRouter {
+    ChannelRouter {
+        endpoints: Vec.new<Endpoint>()
+        chan_ptr: [0u32; 17]
+        sorted_inserts: Vec.new<u32>()
+        rr_cursor: Vec.new<u32>()
+        scratch_keys: Vec.new<u64>()
+    }
+}
+
+/// Appends `ep` to the router and returns its zero-based endpoint index.
+/// Call `ChannelRouter.rebuild` after mutating endpoints before planning routes.
+pub fn ChannelRouter.add_endpoint(mut r: ChannelRouter, ep: Endpoint) -> u32 {
+    let idx: u32 = r.endpoints.len().to_u32()
+    r.endpoints.push(ep)
+    r.rr_cursor.push(0u32)
+    idx
+}
+
+/// Replaces the endpoint stored at `idx`. Returns `false` if `idx` is out of bounds.
+/// Call `ChannelRouter.rebuild` after mutating endpoints before planning routes.
+pub fn ChannelRouter.set_endpoint(mut r: ChannelRouter, idx: u32, ep: Endpoint) -> bool {
+    let iu: u64 = idx.to_u64()
+    if iu >= r.endpoints.len() {
+        return false
+    }
+    r.endpoints[iu] = ep
+    true
+}
+
+/// Resets the round-robin cursor for `extract_idx` to `0`.
+pub fn ChannelRouter.reset_cursor(mut r: ChannelRouter, extract_idx: u32) {
+    let iu: u64 = extract_idx.to_u64()
+    if iu < r.rr_cursor.len() {
+        r.rr_cursor[iu] = 0u32
+    }
+}
+
+/// Removes all endpoints and resets the compiled channel tables, preserving buffer capacity.
+pub fn ChannelRouter.clear(mut r: ChannelRouter) {
+    r.endpoints.clear()
+    r.sorted_inserts.clear()
+    r.rr_cursor.clear()
+    let i: u64 = 0u64
+    while i < 17u64 {
+        r.chan_ptr[i] = 0u32
+        i += 1u64
+    }
+}
+
+priv fn can_insert(ep: Endpoint) -> bool {
+    ep.mode == MODE_IN || ep.mode == MODE_BOTH
+}
+
+priv fn can_extract(ep: Endpoint) -> bool {
+    ep.mode == MODE_OUT || ep.mode == MODE_BOTH
+}
+
+priv fn is_eligible_target(ext: Endpoint, ins: Endpoint) -> bool {
+    if !ins.enabled || !can_insert(ins) {
+        return false
+    }
+    if !ext.self_feed && ins.node == ext.node && ins.face == ext.face {
+        return false
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn advance_cursor_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+/// Rebuilds the per-channel sorted insert tables in descending `priority` order with deterministic
+/// ascending endpoint-index tie-breaking.
+pub fn ChannelRouter.rebuild(mut r: ChannelRouter) {
+    r.scratch_keys.clear()
+    let n: u64 = r.endpoints.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ep: Endpoint = r.endpoints[i]
+        if ep.enabled && can_insert(ep) && ep.channel.to_u32() < CHANNEL_COUNT {
+            // Invert i16 priority into ascending u16 rank: +32767 -> 0, -32768 -> 65535.
+            let inv_prio: u64 = (32767i32 - ep.priority.to_i32()).to_u64() & 0xFFFFu64
+            let ch: u64 = ep.channel.to_u64() & 0xFu64
+            let key: u64 = (ch << 48u64) | (inv_prio << 32u64) | (i & 0xFFFFFFFFu64)
+            r.scratch_keys.push(key)
+        }
+        i += 1u64
+    }
+    r.scratch_keys.sort()
+
+    let c: u64 = 0u64
+    while c < 17u64 {
+        r.chan_ptr[c] = 0u32
+        c += 1u64
+    }
+    r.sorted_inserts.clear()
+
+    let kn: u64 = r.scratch_keys.len()
+    let k: u64 = 0u64
+    while k < kn {
+        let key: u64 = r.scratch_keys[k]
+        let ch: u64 = (key >> 48u64) & 0xFu64
+        let ep_idx: u32 = (key & 0xFFFFFFFFu64).to_u32()
+        r.chan_ptr[ch + 1u64] += 1u32
+        r.sorted_inserts.push(ep_idx)
+        k += 1u64
+    }
+
+    let p: u64 = 1u64
+    while p < 17u64 {
+        r.chan_ptr[p] += r.chan_ptr[p - 1u64]
+        p += 1u64
+    }
+}
+
+/// Plans ordered insert targets for `extract_idx` with strictly zero heap allocations.
+///
+/// Writes up to `out_insert_indices.len()` endpoint indices respecting:
+/// 1. Same channel (`0..15`) and `enabled == true`.
+/// 2. Strict descending `priority` tiers.
+/// 3. Fair round-robin rotation among eligible targets inside each equal-priority tier when
+///    `round_robin == true` (skipping ineligible endpoints before computing the rotation offset).
+/// 4. `self_feed` suppression when `ext.self_feed == false` and `(node, face)` matches.
+///
+/// Advances `rr_cursor[extract_idx]` by `1` whenever `round_robin` is enabled and at least one
+/// eligible target exists. Returns the number of target indices written.
+pub fn ChannelRouter.plan_routes(
+    mut r: ChannelRouter,
+    extract_idx: u32,
+    mut out_insert_indices: [u32],
+) -> u32 {
+    let eu: u64 = extract_idx.to_u64()
+    if eu >= r.endpoints.len() {
+        return 0u32
+    }
+    let ext: Endpoint = r.endpoints[eu]
+    if !ext.enabled || !can_extract(ext) || ext.channel.to_u32() >= CHANNEL_COUNT {
+        return 0u32
+    }
+    let ch: u64 = ext.channel.to_u64()
+    let ch_lo: u64 = r.chan_ptr[ch].to_u64()
+    let ch_hi: u64 = r.chan_ptr[ch + 1u64].to_u64()
+    let cap: u64 = out_insert_indices.len()
+    let written: u64 = 0u64
+    let cursor: u32 = r.rr_cursor[eu]
+    let total_eligible: u32 = 0u32
+
+    let tier_lo: u64 = ch_lo
+    while tier_lo < ch_hi && written < cap {
+        let tier_prio: i16 = r.endpoints[r.sorted_inserts[tier_lo].to_u64()].priority
+        let tier_hi: u64 = tier_lo + 1u64
+        while tier_hi < ch_hi && r.endpoints[r.sorted_inserts[tier_hi].to_u64()].priority == tier_prio {
+            tier_hi += 1u64
+        }
+
+        if !ext.round_robin {
+            let j: u64 = tier_lo
+            while j < tier_hi && written < cap {
+                let ins_idx: u32 = r.sorted_inserts[j]
+                if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                    out_insert_indices[written] = ins_idx
+                    written += 1u64
+                    total_eligible += 1u32
+                }
+                j += 1u64
+            }
+        } else {
+            // Count eligible entries in this equal-priority tier for exact fairness.
+            let elig: u32 = 0u32
+            let j: u64 = tier_lo
+            while j < tier_hi {
+                let ins_idx: u32 = r.sorted_inserts[j]
+                if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                    elig += 1u32
+                }
+                j += 1u64
+            }
+            if elig > 0u32 {
+                let start_rank: u32 = cursor % elig
+                // Pass 1: emit eligible entries with rank >= start_rank.
+                let rank: u32 = 0u32
+                let p1: u64 = tier_lo
+                while p1 < tier_hi && written < cap {
+                    let ins_idx: u32 = r.sorted_inserts[p1]
+                    if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                        if rank >= start_rank {
+                            out_insert_indices[written] = ins_idx
+                            written += 1u64
+                        }
+                        rank += 1u32
+                    }
+                    p1 += 1u64
+                }
+                // Pass 2: emit eligible entries with rank < start_rank.
+                let rank2: u32 = 0u32
+                let p2: u64 = tier_lo
+                while p2 < tier_hi && written < cap && rank2 < start_rank {
+                    let ins_idx: u32 = r.sorted_inserts[p2]
+                    if is_eligible_target(ext, r.endpoints[ins_idx.to_u64()]) {
+                        out_insert_indices[written] = ins_idx
+                        written += 1u64
+                        rank2 += 1u32
+                    }
+                    p2 += 1u64
+                }
+                total_eligible += elig
+            }
+        }
+        tier_lo = tier_hi
+    }
+
+    if ext.round_robin && total_eligible > 0u32 && written > 0u64 {
+        r.rr_cursor[eu] = advance_cursor_u32(cursor)
+    }
+    written.to_u32()
+}
+
+/// Cycle-safe 16-channel bundled redstone signal evaluator over a `CsrGraph`.
+///
+/// Combines per-node emitted inputs (`0..15`) via per-channel OR-max across each connected
+/// component in strictly one pass, never feeding outputs back into inputs so cyclic conduit
+/// graphs always terminate instantaneously.
+pub struct RedstoneNet {
+    /// Number of node slots allocated (`inputs.len() == node_count * 16`).
+    pub node_cap: u32
+    /// Number of component slots allocated (`comp_out.len() == comp_cap * 16`).
+    pub comp_cap: u32
+    /// Flat per-node emitted strengths indexed by `node * 16 + channel`.
+    pub inputs: Vec<u8>
+    /// Flat per-component resolved strengths indexed by `comp * 16 + channel`.
+    pub comp_out: Vec<u8>
+    /// Per-component 16-bit mask where bit `c` is set iff channel `c` strength is non-zero.
+    pub comp_mask: Vec<u16>
+}
+
+/// Allocates a `RedstoneNet` pre-sized for `node_count` nodes and `comp_count` components.
+pub fn RedstoneNet.new(node_count: u32, comp_count: u32) -> RedstoneNet {
+    let nc: u64 = node_count.to_u64()
+    let cc: u64 = comp_count.to_u64()
+    RedstoneNet {
+        node_cap: node_count
+        comp_cap: comp_count
+        inputs: Vec.filled<u8>(nc * 16u64, 0u8)
+        comp_out: Vec.filled<u8>(cc * 16u64, 0u8)
+        comp_mask: Vec.filled<u16>(cc, 0u16)
+    }
+}
+
+/// Grows or resets `rn` capacity so it can hold at least `node_count` nodes and `comp_count` components.
+pub fn RedstoneNet.ensure_capacity(mut rn: RedstoneNet, node_count: u32, comp_count: u32) {
+    if node_count > rn.node_cap {
+        let want: u64 = node_count.to_u64() * 16u64
+        while rn.inputs.len() < want {
+            rn.inputs.push(0u8)
+        }
+        rn.node_cap = node_count
+    }
+    if comp_count > rn.comp_cap {
+        let want_out: u64 = comp_count.to_u64() * 16u64
+        while rn.comp_out.len() < want_out {
+            rn.comp_out.push(0u8)
+        }
+        let want_mask: u64 = comp_count.to_u64()
+        while rn.comp_mask.len() < want_mask {
+            rn.comp_mask.push(0u16)
+        }
+        rn.comp_cap = comp_count
+    }
+}
+
+/// Sets the emitted redstone signal for `(node, channel)`, clamping `strength` to `0..15`.
+/// Out-of-bounds `node` or `channel >= 16` calls are ignored.
+pub fn RedstoneNet.set_input(mut rn: RedstoneNet, node: u32, channel: u8, strength: u8) {
+    if node >= rn.node_cap || channel.to_u32() >= CHANNEL_COUNT {
+        return
+    }
+    let clamped: u8 = if strength > REDSTONE_MAX { REDSTONE_MAX } else { strength }
+    rn.inputs[node.to_u64() * 16u64 + channel.to_u64()] = clamped
+}
+
+/// Clears all emitted node inputs to `0` with zero heap allocations.
+pub fn RedstoneNet.clear_inputs(mut rn: RedstoneNet) {
+    let i: u64 = 0u64
+    let n: u64 = rn.inputs.len()
+    while i < n {
+        rn.inputs[i] = 0u8
+        i += 1u64
+    }
+}
+
+/// Evaluates all 16 channels across `g`'s connected components in a single linear pass.
+///
+/// Performs strictly zero heap allocations when `rn.comp_cap >= g.comp_count`.
+pub fn RedstoneNet.evaluate(mut rn: RedstoneNet, g: CsrGraph) {
+    let cc: u32 = g.comp_count
+    if cc > rn.comp_cap {
+        RedstoneNet.ensure_capacity(mut rn, rn.node_cap, cc)
+    }
+    let cap_u64: u64 = rn.comp_cap.to_u64()
+    let ci: u64 = 0u64
+    while ci < cap_u64 {
+        rn.comp_mask[ci] = 0u16
+        let base: u64 = ci * 16u64
+        let ch: u64 = 0u64
+        while ch < 16u64 {
+            rn.comp_out[base + ch] = 0u8
+            ch += 1u64
+        }
+        ci += 1u64
+    }
+
+    let g_nodes: u64 = g.comp_id.len()
+    let r_nodes: u64 = rn.node_cap.to_u64()
+    let n: u64 = if g_nodes < r_nodes { g_nodes } else { r_nodes }
+    let u: u64 = 0u64
+    while u < n {
+        let cid: u32 = g.comp_id[u]
+        if cid < cc {
+            let in_base: u64 = u * 16u64
+            let out_base: u64 = cid.to_u64() * 16u64
+            let mask: u16 = rn.comp_mask[cid.to_u64()]
+            let ch: u64 = 0u64
+            while ch < 16u64 {
+                let v: u8 = rn.inputs[in_base + ch]
+                if v > rn.comp_out[out_base + ch] {
+                    rn.comp_out[out_base + ch] = v
+                }
+                if v > 0u8 {
+                    mask = mask | (1u16 << ch.to_u16())
+                }
+                ch += 1u64
+            }
+            rn.comp_mask[cid.to_u64()] = mask
+        }
+        u += 1u64
+    }
+}
+
+/// Returns the resolved signal strength (`0..15`) for `(comp_id, channel)`, or `0` if out of range.
+pub fn RedstoneNet.read_component(rn: RedstoneNet, comp_id: u32, channel: u8) -> u8 {
+    if comp_id >= rn.comp_cap || channel.to_u32() >= CHANNEL_COUNT {
+        return 0u8
+    }
+    rn.comp_out[comp_id.to_u64() * 16u64 + channel.to_u64()]
+}
+
+/// Returns the resolved 16-channel signal array `[u8; 16]` for `comp_id`, or all zeros if out of range.
+pub fn RedstoneNet.read_component_bundle(rn: RedstoneNet, comp_id: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    if comp_id >= rn.comp_cap {
+        return out
+    }
+    let base: u64 = comp_id.to_u64() * 16u64
+    let ch: u64 = 0u64
+    while ch < 16u64 {
+        out[ch] = rn.comp_out[base + ch]
+        ch += 1u64
+    }
+    out
+}
+
+/// Returns the 16-bit active channel mask for `comp_id`, or `0` if out of range.
+pub fn RedstoneNet.component_mask(rn: RedstoneNet, comp_id: u32) -> u16 {
+    if comp_id >= rn.comp_cap {
+        return 0u16
+    }
+    rn.comp_mask[comp_id.to_u64()]
+}
+
+/// Returns the resolved signal strength observed by `node` on `channel`, or `0` if inactive/out of range.
+pub fn RedstoneNet.read_node(rn: RedstoneNet, g: CsrGraph, node: u32, channel: u8) -> u8 {
+    let nu: u64 = node.to_u64()
+    if nu >= g.comp_id.len() {
+        return 0u8
+    }
+    let cid: u32 = g.comp_id[nu]
+    if cid == COMP_NONE {
+        return 0u8
+    }
+    RedstoneNet.read_component(rn, cid, channel)
+}
+
+/// Returns the 16-bit active channel mask observed by `node`, or `0` if inactive/out of range.
+pub fn RedstoneNet.node_mask(rn: RedstoneNet, g: CsrGraph, node: u32) -> u16 {
+    let nu: u64 = node.to_u64()
+    if nu >= g.comp_id.len() {
+        return 0u16
+    }
+    let cid: u32 = g.comp_id[nu]
+    if cid == COMP_NONE {
+        return 0u16
+    }
+    RedstoneNet.component_mask(rn, cid)
+}

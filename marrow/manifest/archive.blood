@@ -1,0 +1,195 @@
+namespace manifest
+
+/// Canonical format tag for source-only `.marrow` package archives.
+pub const MARROW_ARCHIVE_MAGIC: str = "MRWPKG01"
+
+/// Maximum number of ZIP entries permitted inside a `.marrow` package archive.
+pub const MAX_ARCHIVE_ENTRIES: u32 = 4096u32
+
+/// Maximum total declared uncompressed size (`64 MiB`) for a `.marrow` archive.
+pub const MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
+
+/// Maximum uncompressed size (`1 MiB`) permitted for `marrow.blood` inside an archive.
+pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
+
+/// Maximum DEFLATE expansion ratio permitted when reading `marrow.blood`.
+pub const MAX_ARCHIVE_RATIO: u32 = 100u32
+
+priv const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn ends_with_ci(name: [u8], suffix_lower: [u8]) -> bool {
+    let n: u64 = name.len()
+    let m: u64 = suffix_lower.len()
+    if n < m {
+        return false
+    }
+    let off: u64 = n - m
+    let i: u64 = 0u64
+    while i < m {
+        if ascii_lower(name[off + i]) != suffix_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_versioned_so_ext(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    let base: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < n {
+        if name[scan] == '/' {
+            base = scan + 1u64
+        }
+        scan += 1u64
+    }
+    if n - base < 5u64 {
+        return false
+    }
+    let i: u64 = base
+    while i + 4u64 <= n {
+        if name[i] == '.'
+            && ascii_lower(name[i + 1u64]) == 's'
+            && ascii_lower(name[i + 2u64]) == 'o'
+            && name[i + 3u64] == '.'
+        {
+            let tail: u64 = i + 4u64
+            if tail < n {
+                let all_ver: bool = true
+                let has_digit: bool = false
+                let k: u64 = tail
+                while k < n {
+                    let c: u8 = name[k]
+                    if c >= '0' && c <= '9' {
+                        has_digit = true
+                    } else if c != '.' {
+                        all_ver = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if all_ver && has_digit {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `name` carries a forbidden precompiled binary extension
+/// (`.dll`, `.so`, `.so.<ver>`, `.dylib`, `.exe`, `.class`, `.jar`, or `.wasm`),
+/// compared ASCII case-insensitively.
+pub fn has_forbidden_binary_ext(name: [u8]) -> bool {
+    ends_with_ci(name, ".dll")
+        || ends_with_ci(name, ".so")
+        || has_versioned_so_ext(name)
+        || ends_with_ci(name, ".dylib")
+        || ends_with_ci(name, ".exe")
+        || ends_with_ci(name, ".class")
+        || ends_with_ci(name, ".jar")
+        || ends_with_ci(name, ".wasm")
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_to_utf8_or_err(raw: [u8]) -> str fails { ManifestError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        b.push_bytes(raw)
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ManifestError.Syntax { line: 0u32 },
+    }
+}
+
+/// Validates a source-only `MRWPKG01` `.marrow` ZIP archive and returns its parsed
+/// root `marrow.blood` manifest.
+///
+/// Opens `raw` via `zip.open_zip` with bounded entry count and uncompressed size,
+/// rejects unsafe/traversal paths, non-UTF-8 or duplicate entry names, Unix symlinks,
+/// encrypted entries, and precompiled binaries (`.dll`, `.so`, `.so.<ver>`, `.dylib`,
+/// `.exe`, `.class`, `.jar`, `.wasm`). Extracts and parses the root `marrow.blood`
+/// entry (checking CRC-32 and expansion ratio).
+///
+/// Fails with `ManifestError.MissingField { line: 0 }` when `marrow.blood` is absent,
+/// `ManifestError.Syntax { line: 0 }` for malformed/disallowed archives, or the exact
+/// `ManifestError` returned by `parse_manifest`.
+pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError } {
+    let arch: zip.ZipArchive = try {
+        zip.open_zip(raw, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)?
+    } catch {
+        _ => fail ManifestError.Syntax { line: 0u32 },
+    }
+
+    let seen: Set<str> = Set.new<str>()
+    let manifest_idx: Option<u64> = .None
+    let n: u64 = arch.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arch.entries[i]
+        if e.is_symlink || (e.flags & ZIP_FLAG_ENCRYPTED) != 0u16 {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let name: [u8] = zip.entry_name(raw, e)
+        if !zip.is_safe_rel_path(name) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let k: u64 = 0u64
+        while k < name.len() {
+            if name[k] == 0x7Fu8 {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
+            k += 1u64
+        }
+        if !e.is_dir && has_forbidden_binary_ext(name) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let name_str: str = bytes_to_utf8_or_err(name)?
+        if seen.contains(name_str) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let _ins: bool = seen.insert(move name_str)
+        if !e.is_dir && bytes_eq_slice(name, "marrow.blood") {
+            manifest_idx = .Some(i)
+        }
+        i += 1u64
+    }
+
+    let idx: u64 = match manifest_idx {
+        .Some(v) => v,
+        .None => fail ManifestError.MissingField { line: 0u32 },
+    }
+
+    let manifest_bytes: Vec<u8> = try {
+        zip.read_entry(raw, arch.entries[idx], MAX_MANIFEST_BYTES, MAX_ARCHIVE_RATIO)?
+    } catch {
+        _ => fail ManifestError.Syntax { line: 0u32 },
+    }
+    let manifest_src: str = bytes_to_utf8_or_err(manifest_bytes.view_of())?
+    parse_manifest(manifest_src)?
+}

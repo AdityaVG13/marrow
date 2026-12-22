@@ -1,0 +1,1015 @@
+namespace bcfg
+
+// Canonical, zero-dependency, pure-Blood reader and writer for `.bcfg`, `.properties`,
+// Minecraft `options.txt`, and a flat TOML subset (Tier 0, `caps: []`).
+//
+// Features:
+// - Ordered key-value map (`BcfgDoc`) preserving insertion order across updates/removals.
+// - Optional `[section]` headers flattened to `section.key` (e.g. `[render]` + `exposure = 1.2`
+//   -> `"render.exposure"`).
+// - `#`, `//`, and `;` comments (ignored on read; optional `header` emitted on write).
+// - `=` and `:` separators (`options.txt` and `server.properties` compatibility).
+// - Quoted string values (`"..."` with `\"`, `\\`, `\n`, `\r`, `\t`).
+// - UTF-8 BOM stripping and LF/CRLF line endings.
+// - Zero panics on arbitrary malformed lines: `parse_strict` returns line-numbered `BcfgError`;
+//   lenient `parse` skips bad lines and records diagnostics in `doc.warnings`.
+// - Zero-allocation scalar parsers for booleans, hex `u32` (`#RRGGBB`, `#RRGGBBAA`, `0x...`),
+//   and signed `i64` values.
+
+/// Magnitude of `i64.MIN` (`2^63`), used for overflow-free decimal parsing.
+priv const I64_MIN_MAG: u64 = 9223372036854775808u64
+
+/// Maximum positive `i64` (`2^63 - 1`), used for overflow-free decimal parsing.
+priv const I64_MAX_MAG: u64 = 9223372036854775807u64
+
+/// Ordering mode used when encoding a `BcfgDoc` to text.
+@derive(Copy, Eq)
+pub enum EncodeOrder {
+    /// Emit entries in their stored insertion order (and sections in first-seen order when grouped).
+    Insertion
+    /// Emit entries and sections in canonical ascending lexicographical byte order.
+    Sorted
+}
+
+/// Syntax error returned by `parse_strict` and recorded in `BcfgDoc.warnings` by lenient `parse`.
+@derive(Eq)
+pub struct BcfgError {
+    /// 1-based source line number where the syntax error occurred.
+    pub line: u64
+    /// Human-readable description of the syntax error.
+    pub msg: str
+}
+
+/// A single ordered key-value entry stored in a `BcfgDoc`.
+@derive(Eq)
+pub struct BcfgEntry {
+    /// Flattened configuration key (for example `"render.exposure"`).
+    pub key: str
+    /// Unescaped UTF-8 string value associated with `key`.
+    pub value: str
+}
+
+/// Ordered key-value configuration document with optional header comment and parse warnings.
+pub struct BcfgDoc {
+    /// Optional header comment emitted at the top of encoded output when non-empty.
+    ///
+    /// Lines are split on `'\n'` (with trailing `'\r'` stripped). Lines already starting with
+    /// `'#'` are emitted verbatim; empty lines emit `'#'`; all other lines are prefixed with `"# "`.
+    pub header: str
+    /// Entries stored in insertion order (updating an existing key preserves its index).
+    pub entries: Vec<BcfgEntry>
+    /// Non-fatal diagnostics collected when reading with lenient `parse`.
+    pub warnings: Vec<BcfgError>
+}
+
+/// Creates a new empty `BcfgDoc`.
+pub fn BcfgDoc.new() -> BcfgDoc {
+    BcfgDoc {
+        header: ""
+        entries: []
+        warnings: []
+    }
+}
+
+/// Sets the optional header comment emitted at the top of encoded output.
+pub fn BcfgDoc.set_header(mut doc: BcfgDoc, header: str) {
+    doc.header = header.clone()
+}
+
+/// Returns the number of key-value entries stored in `doc`.
+pub fn BcfgDoc.len(doc: BcfgDoc) -> u64 {
+    doc.entries.len()
+}
+
+/// Returns `true` when `doc` contains no key-value entries.
+pub fn BcfgDoc.is_empty(doc: BcfgDoc) -> bool {
+    doc.entries.len() == 0u64
+}
+
+/// Removes all entries and warnings from `doc`, preserving `header`.
+pub fn BcfgDoc.clear(mut doc: BcfgDoc) {
+    doc.entries.clear()
+    doc.warnings.clear()
+}
+
+/// Returns the index of `key` in `doc.entries`, or `.None` when absent.
+priv fn find_key_index(doc: BcfgDoc, key: str) -> Option<u64> {
+    let n = doc.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if doc.entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Inserts or updates `key` with `val`, preserving insertion order when `key` already exists.
+pub fn BcfgDoc.set(mut doc: BcfgDoc, key: str, val: str) {
+    if find_key_index(doc, key) is .Some(idx) {
+        doc.entries[idx].value = val.clone()
+        return
+    }
+    doc.entries.push(BcfgEntry {
+        key: key.clone()
+        value: val.clone()
+    })
+}
+
+/// Inserts or updates `key` with the canonical base-10 string form of `val`.
+pub fn BcfgDoc.set_i64(mut doc: BcfgDoc, key: str, val: i64) {
+    let s: str = ""
+    std.text.push_i64(mut s, val)
+    doc.set(key, s)
+}
+
+/// Inserts or updates `key` with the canonical shortest round-trip string form of `val`.
+///
+/// Normalizes `-0.0` to `"0.0"`, `NaN` to `"NaN"`, `+inf` to `"inf"`, and `-inf` to `"-inf"`.
+pub fn BcfgDoc.set_f64(mut doc: BcfgDoc, key: str, val: f64) {
+    if std.f64.is_nan(val) {
+        doc.set(key, "NaN")
+        return
+    }
+    if std.f64.is_infinite(val) {
+        if val < 0.0f64 {
+            doc.set(key, "-inf")
+        } else {
+            doc.set(key, "inf")
+        }
+        return
+    }
+    let clean: f64 = if val == 0.0f64 { 0.0f64 } else { val }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, clean)
+    doc.set(key, s)
+}
+
+/// Inserts or updates `key` with `"true"` or `"false"`.
+pub fn BcfgDoc.set_bool(mut doc: BcfgDoc, key: str, val: bool) {
+    doc.set(key, if val { "true" } else { "false" })
+}
+
+/// Returns `true` when `doc` contains an entry for `key`.
+pub fn BcfgDoc.has(doc: BcfgDoc, key: str) -> bool {
+    find_key_index(doc, key) is .Some(_)
+}
+
+/// Returns a cloned value for `key`, or `.None` when `key` is absent.
+pub fn BcfgDoc.get(doc: BcfgDoc, key: str) -> Option<str> {
+    if find_key_index(doc, key) is .Some(idx) {
+        return .Some(doc.entries[idx].value.clone())
+    }
+    .None
+}
+
+/// Returns the value for `key`, or a clone of `default` when absent.
+pub fn BcfgDoc.get_or(doc: BcfgDoc, key: str, default: str) -> str {
+    if find_key_index(doc, key) is .Some(idx) {
+        return doc.entries[idx].value.clone()
+    }
+    default.clone()
+}
+
+/// Parses `key` as a signed 64-bit integer, returning `default` when absent or invalid.
+pub fn BcfgDoc.get_i64_or(doc: BcfgDoc, key: str, default: i64) -> i64 {
+    if find_key_index(doc, key) is .Some(idx) {
+        if parse_i64_scalar(doc.entries[idx].value) is .Some(v) {
+            return v
+        }
+    }
+    default
+}
+
+/// Parses `key` as a signed 64-bit integer (falling back to `default`), clamped to `[lo, hi]`.
+///
+/// Reversed bounds (`lo > hi`) are swapped before clamping.
+pub fn BcfgDoc.get_i64_clamped(doc: BcfgDoc, key: str, default: i64, lo: i64, hi: i64) -> i64 {
+    let min_v = if lo <= hi { lo } else { hi }
+    let max_v = if lo <= hi { hi } else { lo }
+    let v = doc.get_i64_or(key, default)
+    if v < min_v {
+        min_v
+    } else if v > max_v {
+        max_v
+    } else {
+        v
+    }
+}
+
+/// Parses `key` as a finite 64-bit float, returning `default` when absent, invalid, `NaN`, or infinite.
+pub fn BcfgDoc.get_f64_or(doc: BcfgDoc, key: str, default: f64) -> f64 {
+    if find_key_index(doc, key) is .Some(idx) {
+        if parse_f64_scalar(doc.entries[idx].value) is .Some(v) {
+            return v
+        }
+    }
+    default
+}
+
+/// Parses `key` as a finite 64-bit float (falling back to `default`), clamped to `[lo, hi]`.
+///
+/// Non-finite parsed values (`NaN`, `inf`, `-inf`) fall back to `default` before clamping.
+/// Reversed bounds (`lo > hi`) are swapped before clamping. If `v` is still non-finite (for
+/// example a `NaN` fallback), it is returned unchanged.
+pub fn BcfgDoc.get_f64_clamped(doc: BcfgDoc, key: str, default: f64, lo: f64, hi: f64) -> f64 {
+    let v = doc.get_f64_or(key, default)
+    if !std.f64.is_finite(v) {
+        return v
+    }
+    let min_v = if lo <= hi { lo } else { hi }
+    let max_v = if lo <= hi { hi } else { lo }
+    if v < min_v {
+        min_v
+    } else if v > max_v {
+        max_v
+    } else {
+        v
+    }
+}
+
+/// Parses `key` as a boolean via `parse_bool_scalar`, returning `default` when absent or invalid.
+pub fn BcfgDoc.get_bool_or(doc: BcfgDoc, key: str, default: bool) -> bool {
+    if find_key_index(doc, key) is .Some(idx) {
+        if parse_bool_scalar(doc.entries[idx].value) is .Some(v) {
+            return v
+        }
+    }
+    default
+}
+
+/// Parses `key` as a `u32` hex literal via `parse_hex_u32_scalar`, returning `default` when absent or invalid.
+pub fn BcfgDoc.get_hex_u32_or(doc: BcfgDoc, key: str, default: u32) -> u32 {
+    if find_key_index(doc, key) is .Some(idx) {
+        if parse_hex_u32_scalar(doc.entries[idx].value) is .Some(v) {
+            return v
+        }
+    }
+    default
+}
+
+/// Removes `key` from `doc` while preserving the relative order of remaining entries.
+///
+/// Returns `true` if the key was present and removed, or `false` otherwise.
+pub fn BcfgDoc.remove(mut doc: BcfgDoc, key: str) -> bool {
+    if find_key_index(doc, key) is .Some(idx) {
+        let _ = try {
+            let removed = doc.entries.remove(idx)?
+            let _ = removed
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        return true
+    }
+    false
+}
+
+/// Returns all keys in `doc` starting with `prefix`, preserving stored insertion order.
+pub fn BcfgDoc.keys_with_prefix(doc: BcfgDoc, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = doc.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if std.text.starts_with(doc.entries[i].key, prefix) {
+            out.push(doc.entries[i].key.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` when `b` is horizontal ASCII whitespace (`' '`, `'\t'`, `'\x0B'`, `'\x0C'`, `'\r'`).
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8 || b == '\r'
+}
+
+/// Returns `true` when `b` is ASCII whitespace (including `'\n'`).
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Advances `from` past leading ASCII whitespace within `b[from..to]`.
+priv fn skip_ws_left(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && is_ascii_ws(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Retreats `to` past trailing ASCII whitespace within `b[from..to]`.
+priv fn skip_ws_right(b: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && is_ascii_ws(b[i - 1u64]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Advances `from` past horizontal ASCII whitespace within `b[from..to]`.
+priv fn skip_hws_left(b: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && is_horiz_ws(b[i]) {
+        i += 1u64
+    }
+    i
+}
+
+/// Retreats `to` past horizontal ASCII whitespace within `b[from..to]`.
+priv fn skip_hws_right(b: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && is_horiz_ws(b[i - 1u64]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Lowercases an ASCII uppercase byte without allocating.
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Returns `true` when `b[from..to]` matches lowercase ASCII literal `lit` case-insensitively.
+priv fn eq_ascii_ci(b: [u8], from: u64, to: u64, lit: [u8]) -> bool {
+    let len = to - from
+    if len != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if lower_ascii(b[from + i]) != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a boolean scalar (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`, ASCII case-insensitive).
+///
+/// Ignores surrounding ASCII whitespace and performs zero heap allocations.
+pub fn parse_bool_scalar(raw: str) -> Option<bool> {
+    let b: [u8] = raw
+    let lo = skip_ws_left(b, 0u64, b.len())
+    let hi = skip_ws_right(b, lo, b.len())
+    let len = hi - lo
+    if len == 1u64 {
+        let c = b[lo]
+        if c == '1' {
+            return .Some(true)
+        }
+        if c == '0' {
+            return .Some(false)
+        }
+        return .None
+    }
+    if len == 2u64 {
+        if eq_ascii_ci(b, lo, hi, "on") {
+            return .Some(true)
+        }
+        if eq_ascii_ci(b, lo, hi, "no") {
+            return .Some(false)
+        }
+        return .None
+    }
+    if len == 3u64 {
+        if eq_ascii_ci(b, lo, hi, "yes") {
+            return .Some(true)
+        }
+        if eq_ascii_ci(b, lo, hi, "off") {
+            return .Some(false)
+        }
+        return .None
+    }
+    if len == 4u64 && eq_ascii_ci(b, lo, hi, "true") {
+        return .Some(true)
+    }
+    if len == 5u64 && eq_ascii_ci(b, lo, hi, "false") {
+        return .Some(false)
+    }
+    .None
+}
+
+/// Decodes one ASCII hexadecimal digit (`0-9`, `a-f`, `A-F`) into `0..=15`.
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u32() + 10u32)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u32() + 10u32)
+    }
+    .None
+}
+
+/// Parses a `u32` hexadecimal literal in `#RRGGBB`, `#RRGGBBAA`, or `0x...` (`0X...`) form.
+///
+/// `#RRGGBB` is packed as canonical `0xRRGGBBFF` (opaque alpha) to match `marrow/theme`.
+/// `#RRGGBBAA` is packed directly as `0xRRGGBBAA`. `0x...` accepts 1 to 8 hex digits as an
+/// unsigned 32-bit integer without alpha expansion. Ignores surrounding ASCII whitespace and
+/// performs zero heap allocations.
+pub fn parse_hex_u32_scalar(raw: str) -> Option<u32> {
+    let b: [u8] = raw
+    let lo = skip_ws_left(b, 0u64, b.len())
+    let hi = skip_ws_right(b, lo, b.len())
+    let len = hi - lo
+    if len == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    let is_hash = false
+    if b[lo] == '#' {
+        is_hash = true
+        start = lo + 1u64
+        let digits = hi - start
+        if digits != 6u64 && digits != 8u64 {
+            return .None
+        }
+    } else if len >= 3u64 && b[lo] == '0' && (b[lo + 1u64] == 'x' || b[lo + 1u64] == 'X') {
+        start = lo + 2u64
+        let digits = hi - start
+        if digits == 0u64 || digits > 8u64 {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i = start
+    while i < hi {
+        let .Some(d) = hex_nibble(b[i]) else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    if is_hash && hi - start == 6u64 {
+        return .Some((acc << 8u32) | 0xFFu32)
+    }
+    .Some(acc)
+}
+
+/// Parses a signed base-10 64-bit integer scalar with optional leading `+` or `-`.
+///
+/// Ignores surrounding ASCII whitespace, rejects overflow, and performs zero heap allocations.
+pub fn parse_i64_scalar(raw: str) -> Option<i64> {
+    let b: [u8] = raw
+    let lo = skip_ws_left(b, 0u64, b.len())
+    let hi = skip_ws_right(b, lo, b.len())
+    if lo >= hi {
+        return .None
+    }
+    let neg = false
+    let i = lo
+    if b[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if b[i] == '+' {
+        i += 1u64
+    }
+    if i >= hi {
+        return .None
+    }
+    let limit = if neg { I64_MIN_MAG } else { I64_MAX_MAG }
+    let mag: u64 = 0u64
+    while i < hi {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if mag > (limit - d) / 10u64 {
+            return .None
+        }
+        mag = mag * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if mag == I64_MIN_MAG {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        return .Some(-mag.to_i64())
+    }
+    .Some(mag.to_i64())
+}
+
+/// Parses a finite 64-bit floating-point scalar, returning `.None` on invalid input, `NaN`, or infinity.
+pub fn parse_f64_scalar(raw: str) -> Option<f64> {
+    let b: [u8] = raw
+    let lo = skip_ws_left(b, 0u64, b.len())
+    let hi = skip_ws_right(b, lo, b.len())
+    if lo >= hi {
+        return .None
+    }
+    let v = try {
+        std.num.parse_f64_bytes(b[lo..hi])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Converts a byte subslice known to lie on UTF-8 boundaries into an owned `str`.
+priv fn slice_to_str(raw: [u8], from: u64, to: u64) -> str {
+    if from >= to {
+        return ""
+    }
+    try {
+        std.bytes.to_str(raw[from..to])?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw[from..to]),
+    }
+}
+
+/// Converts an accumulated `std.bytes.Bytes` buffer into an owned `str`.
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+/// Returns `true` when `raw[at..end]` begins with a `#`, `;`, or `//` comment marker.
+priv fn starts_comment(raw: [u8], at: u64, end: u64) -> bool {
+    if at >= end {
+        return false
+    }
+    let c = raw[at]
+    c == '#' || c == ';' || (c == '/' && at + 1u64 < end && raw[at + 1u64] == '/')
+}
+
+/// Returns `true` when `raw[from..to]` is a syntactically valid key or section identifier.
+priv fn is_valid_ident(raw: [u8], from: u64, to: u64) -> bool {
+    if from >= to {
+        return false
+    }
+    if raw[from] == '.' || raw[to - 1u64] == '.' {
+        return false
+    }
+    let prev_dot = false
+    let i = from
+    while i < to {
+        let c = raw[i]
+        if c <= 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
+            return false
+        }
+        if c == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Joins `section` and `raw_key` with `'.'` when `section` is non-empty.
+priv fn join_section_key(section: str, raw: [u8], k_from: u64, k_to: u64) -> str {
+    let sb: [u8] = section
+    if sb.len() == 0u64 {
+        return slice_to_str(raw, k_from, k_to)
+    }
+    let out = std.bytes.Bytes.with_capacity(sb.len() + 1u64 + (k_to - k_from))
+    out.push_bytes(sb)
+    out.push_byte('.')
+    out.push_bytes(raw[k_from..k_to])
+    bytes_to_str(out)
+}
+
+/// Decodes a double-quoted value starting at `raw[v_from] == '"'` and validates trailing text.
+priv fn parse_quoted_value(raw: [u8], v_from: u64, end: u64, line_no: u64) -> Result<str, BcfgError> {
+    let out = std.bytes.Bytes.with_capacity(end - v_from)
+    let i = v_from + 1u64
+    while i < end {
+        let c = raw[i]
+        if c == '"' {
+            let tail = skip_hws_left(raw, i + 1u64, end)
+            if tail < end && !starts_comment(raw, tail, end) {
+                return .Err(BcfgError {
+                    line: line_no
+                    msg: "unexpected trailing characters after quoted string"
+                })
+            }
+            return .Ok(bytes_to_str(out))
+        }
+        if c == '\\' {
+            if i + 1u64 >= end {
+                return .Err(BcfgError {
+                    line: line_no
+                    msg: "unterminated escape sequence in quoted string"
+                })
+            }
+            let nx = raw[i + 1u64]
+            if nx == '"' {
+                out.push_byte('"')
+            } else if nx == '\\' {
+                out.push_byte('\\')
+            } else if nx == 'n' {
+                out.push_byte('\n')
+            } else if nx == 'r' {
+                out.push_byte('\r')
+            } else if nx == 't' {
+                out.push_byte('\t')
+            } else {
+                return .Err(BcfgError {
+                    line: line_no
+                    msg: "unknown escape sequence in quoted string"
+                })
+            }
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    .Err(BcfgError {
+        line: line_no
+        msg: "unterminated quoted string"
+    })
+}
+
+/// Parses a single line slice `raw[line_from..line_to]`, updating `doc` or `section`.
+priv fn parse_line(mut doc: BcfgDoc, mut section: str, raw: [u8], line_from: u64, line_to: u64, line_no: u64) -> Option<BcfgError> {
+    let start = skip_hws_left(raw, line_from, line_to)
+    let end = skip_hws_right(raw, start, line_to)
+    if start >= end || starts_comment(raw, start, end) {
+        return .None
+    }
+    if raw[start] == '[' {
+        let close = end
+        let j = start + 1u64
+        while j < end {
+            if raw[j] == ']' {
+                close = j
+                break
+            }
+            j += 1u64
+        }
+        if close == end {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "unclosed section header"
+            })
+        }
+        let tail = skip_hws_left(raw, close + 1u64, end)
+        if tail < end && !starts_comment(raw, tail, end) {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "unexpected trailing characters after section header"
+            })
+        }
+        let s_from = skip_hws_left(raw, start + 1u64, close)
+        let s_to = skip_hws_right(raw, s_from, close)
+        if s_from >= s_to {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "empty section header"
+            })
+        }
+        if !is_valid_ident(raw, s_from, s_to) {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "invalid section header name"
+            })
+        }
+        section = slice_to_str(raw, s_from, s_to)
+        return .None
+    }
+    let sep = end
+    let k = start
+    while k < end {
+        let c = raw[k]
+        if c == '=' || c == ':' {
+            sep = k
+            break
+        }
+        k += 1u64
+    }
+    if sep == end {
+        return .Some(BcfgError {
+            line: line_no
+            msg: "missing '=' or ':' separator"
+        })
+    }
+    let k_to = skip_hws_right(raw, start, sep)
+    if start >= k_to {
+        return .Some(BcfgError {
+            line: line_no
+            msg: "empty key"
+        })
+    }
+    if !is_valid_ident(raw, start, k_to) {
+        return .Some(BcfgError {
+            line: line_no
+            msg: "invalid key name"
+        })
+    }
+    let v_from = skip_hws_left(raw, sep + 1u64, end)
+    let val: str = if v_from < end && raw[v_from] == '"' {
+        match parse_quoted_value(raw, v_from, end, line_no) {
+            .Ok(decoded) => decoded,
+            .Err(err) => return .Some(err),
+        }
+    } else {
+        slice_to_str(raw, v_from, end)
+    }
+    let full_key = join_section_key(section, raw, start, k_to)
+    doc.set(full_key, val)
+    .None
+}
+
+/// Shared streaming line loop backing both `parse` and `parse_strict`.
+priv fn parse_core(src: str, strict: bool) -> Result<BcfgDoc, BcfgError> {
+    let raw: [u8] = src
+    let n = raw.len()
+    let pos: u64 = 0u64
+    if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    let doc = BcfgDoc.new()
+    let section: str = ""
+    let line_no: u64 = 1u64
+    while pos < n {
+        let line_from = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let line_to = pos
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        if line_to > line_from && raw[line_to - 1u64] == '\r' {
+            line_to -= 1u64
+        }
+        if parse_line(mut doc, mut section, raw, line_from, line_to, line_no) is .Some(err) {
+            if strict {
+                return .Err(err)
+            }
+            doc.warnings.push(err)
+        }
+        line_no += 1u64
+    }
+    .Ok(doc)
+}
+
+/// Parses `.bcfg`, `.properties`, or `options.txt` text leniently without panicking.
+///
+/// Malformed lines are skipped (leaving the active `[section]` unchanged) and recorded in
+/// `doc.warnings`. Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
+pub fn parse(src: str) -> BcfgDoc {
+    match parse_core(src, false) {
+        .Ok(doc) => doc,
+        .Err(_) => BcfgDoc.new(),
+    }
+}
+
+/// Parses `.bcfg`, `.properties`, or `options.txt` text strictly, failing on the first bad line.
+///
+/// Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
+pub fn parse_strict(src: str) -> BcfgDoc fails { BcfgError } {
+    match parse_core(src, true) {
+        .Ok(doc) => doc,
+        .Err(err) => fail err,
+    }
+}
+
+/// Returns `true` when `val` must be double-quoted and escaped to round-trip losslessly.
+priv fn needs_quoting(val: str) -> bool {
+    let b: [u8] = val
+    let n = b.len()
+    if n == 0u64 {
+        return false
+    }
+    if is_horiz_ws(b[0u64]) || is_horiz_ws(b[n - 1u64]) || b[0u64] == '"' {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+        if c == '\n' || c == '\r' || c == '\t' || c == '\\' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Appends `val` to `out`, double-quoting and escaping `\"`, `\\`, `\n`, `\r`, `\t` when needed.
+priv fn write_value(mut out: std.bytes.Bytes, val: str) {
+    if !needs_quoting(val) {
+        out.push_str(val)
+        return
+    }
+    let b: [u8] = val
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Appends `doc.header` lines prefixed with `# ` (preserving existing `#` prefixes).
+priv fn write_header(mut out: std.bytes.Bytes, header: str) {
+    let b: [u8] = header
+    let n = b.len()
+    if n == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let from = pos
+        while pos < n && b[pos] != '\n' {
+            pos += 1u64
+        }
+        let to = pos
+        if pos < n && b[pos] == '\n' {
+            pos += 1u64
+        }
+        if to > from && b[to - 1u64] == '\r' {
+            to -= 1u64
+        }
+        if from >= to {
+            out.push_byte('#')
+        } else if b[from] == '#' {
+            out.push_bytes(b[from..to])
+        } else {
+            out.push_str("# ")
+            out.push_bytes(b[from..to])
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Finds the byte index of the last `'.'` that splits `key` into a valid `(section, subkey)` pair.
+priv fn split_section_dot(key: str) -> Option<u64> {
+    let b: [u8] = key
+    let n = b.len()
+    if n < 3u64 {
+        return .None
+    }
+    let i = n - 1u64
+    while i > 0u64 {
+        if b[i] == '.' {
+            if is_valid_ident(b, 0u64, i) && is_valid_ident(b, i + 1u64, n) {
+                return .Some(i)
+            }
+            return .None
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Returns entry indices `[0, n)` ordered according to `order`.
+priv fn ordered_indices(doc: BcfgDoc, order: EncodeOrder) -> Vec<u64> {
+    let n = doc.entries.len()
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        i += 1u64
+    }
+    if order == .Sorted {
+        idxs.sort_by(|a, b| std.text.cmp(doc.entries[a].key, doc.entries[b].key))
+    }
+    idxs
+}
+
+/// Encodes `doc` into canonical `.bcfg` text (grouped under `[section]` headers, sorted by key).
+pub fn encode(doc: BcfgDoc) -> str {
+    encode_with(doc, true, .Sorted)
+}
+
+/// Encodes `doc` into `.bcfg` text using `key = value` lines.
+///
+/// When `grouped` is `true`, root (dotless) entries are emitted first and dotted `section.key`
+/// entries are grouped under unique `[section]` headers separated by blank lines.
+pub fn encode_with(doc: BcfgDoc, grouped: bool, order: EncodeOrder) -> str {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, doc.header)
+    let idxs = ordered_indices(doc, order)
+    if !grouped {
+        let i: u64 = 0u64
+        while i < idxs.len() {
+            let e = doc.entries[idxs[i]]
+            out.push_str(e.key)
+            out.push_str(" = ")
+            write_value(mut out, e.value)
+            out.push_byte('\n')
+            i += 1u64
+        }
+        return bytes_to_str(out)
+    }
+    let emitted_any = false
+    let i: u64 = 0u64
+    while i < idxs.len() {
+        let e = doc.entries[idxs[i]]
+        if split_section_dot(e.key) is .None {
+            out.push_str(e.key)
+            out.push_str(" = ")
+            write_value(mut out, e.value)
+            out.push_byte('\n')
+            emitted_any = true
+        }
+        i += 1u64
+    }
+    let sections: Vec<str> = []
+    let j: u64 = 0u64
+    while j < idxs.len() {
+        let k = doc.entries[idxs[j]].key
+        if split_section_dot(k) is .Some(dot) {
+            let kb: [u8] = k
+            let sec = slice_to_str(kb, 0u64, dot)
+            let seen = false
+            let s: u64 = 0u64
+            while s < sections.len() {
+                if sections[s] == sec {
+                    seen = true
+                    break
+                }
+                s += 1u64
+            }
+            if !seen {
+                sections.push(sec)
+            }
+        }
+        j += 1u64
+    }
+    if order == .Sorted {
+        sections.sort_by(|a, b| std.text.cmp(a, b))
+    }
+    let s: u64 = 0u64
+    while s < sections.len() {
+        let sec = sections[s]
+        if emitted_any {
+            out.push_byte('\n')
+        }
+        out.push_byte('[')
+        out.push_str(sec)
+        out.push_str("]\n")
+        emitted_any = true
+        let m: u64 = 0u64
+        while m < idxs.len() {
+            let e = doc.entries[idxs[m]]
+            if split_section_dot(e.key) is .Some(dot) {
+                let kb: [u8] = e.key
+                let sb: [u8] = sec
+                if dot == sb.len() && std.slice.eq(kb[0u64..dot], sb) {
+                    out.push_bytes(kb[dot + 1u64..kb.len()])
+                    out.push_str(" = ")
+                    write_value(mut out, e.value)
+                    out.push_byte('\n')
+                }
+            }
+            m += 1u64
+        }
+        s += 1u64
+    }
+    bytes_to_str(out)
+}
+
+/// Encodes `doc` as flat `key=value` lines suitable for Minecraft `server.properties`.
+///
+/// Preserves entry insertion order and emits `doc.header` when non-empty. Values containing
+/// leading/trailing whitespace, leading `'"'`, backslashes, or `\n`/`\r`/`\t` are quoted so
+/// they round-trip losslessly through `parse`.
+pub fn encode_properties(doc: BcfgDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    write_header(mut out, doc.header)
+    let i: u64 = 0u64
+    while i < doc.entries.len() {
+        let e = doc.entries[i]
+        out.push_str(e.key)
+        out.push_byte('=')
+        write_value(mut out, e.value)
+        out.push_byte('\n')
+        i += 1u64
+    }
+    bytes_to_str(out)
+}

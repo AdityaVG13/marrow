@@ -415,3 +415,458 @@ test "package DAG checker enforces strict tier ordering" {
     let short_tiers: [u32; 2] = [0u32, 0u32]
     assert !check_package_dag(names, short_tiers, [])
 }
+
+priv fn validate_err_of(m: ModManifest) -> Option<ManifestError> {
+    try {
+        validate_dep_reqs(m)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn lock_v2_err_of(src: str) -> Option<ManifestError> {
+    try {
+        let _entries: Vec<LockEntryV2> = parse_lockfile_v2(src)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn archive_err_of(raw: [u8]) -> Option<ManifestError> {
+    try {
+        let _m: ModManifest = validate_marrow_archive(raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_audit_and_ext(old_c: u64, new_c: u64, a: [u8], b: [u8]) -> u64 {
+    let diff: u64 = audit_upgrade_caps(old_c, new_c)
+    let ba: u64 = if has_forbidden_binary_ext(a) { 1u64 } else { 0u64 }
+    let bb: u64 = if has_forbidden_binary_ext(b) { 2u64 } else { 0u64 }
+    diff + ba + bb
+}
+
+priv fn patch_all_bytes(mut data: Vec<u8>, needle: [u8], repl: [u8]) -> u64 {
+    let n: u64 = data.len()
+    let m: u64 = needle.len()
+    if m == 0u64 || m != repl.len() || n < m {
+        return 0u64
+    }
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i + m <= n {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < m {
+            if data[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            let k: u64 = 0u64
+            while k < m {
+                data[i + k] = repl[k]
+                k += 1u64
+            }
+            hits += 1u64
+            i += m
+        } else {
+            i += 1u64
+        }
+    }
+    hits
+}
+
+priv fn build_zip_with_extra(manifest_src: str, extra_name: str, extra_data: [u8], compress: bool) -> Vec<u8> fails { zip.ZipError } {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("marrow.blood", manifest_src, compress)?
+    if extra_name.len() > 0u64 {
+        w.add_file(extra_name, extra_data, compress)?
+    }
+    w.finish()
+}
+
+test "pkg kind parsing helpers and defaults" {
+    assert pkg_kind_name(PkgKind.Mod) == "Mod"
+    assert pkg_kind_name(PkgKind.Library) == "Library"
+    assert pkg_kind_name(PkgKind.Kit) == "Kit"
+    assert pkg_kind_name(PkgKind.Pack) == "Pack"
+    assert pkg_kind_to_u8(PkgKind.Mod) == 0u8
+    assert pkg_kind_to_u8(PkgKind.Library) == 1u8
+    assert pkg_kind_to_u8(PkgKind.Kit) == 2u8
+    assert pkg_kind_to_u8(PkgKind.Pack) == 3u8
+    assert pkg_kind_from_name("Mod") == .Some(PkgKind.Mod)
+    assert pkg_kind_from_name(".Library") == .Some(PkgKind.Library)
+    assert pkg_kind_from_name("Kit") == .Some(PkgKind.Kit)
+    assert pkg_kind_from_name(".Pack") == .Some(PkgKind.Pack)
+    assert pkg_kind_from_name("..Mod") == .None
+    assert pkg_kind_from_name("Plugin") == .None
+
+    let m_def: ModManifest = parse_manifest("Mod { id: \"a\", version: \"0.1.0\" }")?
+    assert m_def.kind == PkgKind.Mod
+
+    let m_lib: ModManifest = parse_manifest("Library { id: \"core_lib\", version: \"1.0.0\" }")?
+    assert m_lib.kind == PkgKind.Library
+    assert format_manifest(m_lib).starts_with("Library {")
+
+    let m_kit: ModManifest = parse_manifest("Kit { id: \"studio\", version: \"0.2.0\" }")?
+    assert m_kit.kind == PkgKind.Kit
+
+    let m_pack: ModManifest = parse_manifest("Pack { id: \"my_pack\", version: \"1.0.0\" }")?
+    assert m_pack.kind == PkgKind.Pack
+
+    let m_field: ModManifest = parse_manifest("Mod { id: \"b\", version: \"0.1.0\", kind: .Kit }")?
+    assert m_field.kind == PkgKind.Kit
+
+    let m_same: ModManifest = parse_manifest("Library { id: \"c\", version: \"0.1.0\", kind: .Library }")?
+    assert m_same.kind == PkgKind.Library
+
+    assert parse_err_of("Library { id: \"x\", version: \"0.1.0\", kind: .Pack }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod { id: \"x\", version: \"0.1.0\", kind: .Bogus }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod { id: \"x\", version: \"0.1.0\", kind: .Mod, kind: .Mod }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Plugin { id: \"x\", version: \"0.1.0\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+}
+
+test "extended manifest fields parse clone and round trip" {
+    let src: str = "Pack {\n    id: \"demo_pack\"\n    name: \"Demo Pack\"\n    version: \"1.2.3\"\n    license: \"MIT\"\n    authors: [\"Alice\", \"Bob\"]\n    repo: \"https://github.com/Hona/marrow\"\n    provides: [\"logistics.energy@1\", \"ui.hud@2\"]\n    deps: [Dep { id: \"studio\", req: \"^0.1.0\" }]\n    optional_deps: [\"vitals\", Dep { id: \"optic\", req: \">=0.1.0, <0.3.0\" }]\n    breaks: [Dep { id: \"legacy\", req: \"<2.0.0\" }]\n    exports: [\"demo.EnergyGrid\", \"demo_api\"]\n    allow_caps: [.Fs, .NetRaw]\n}\n"
+    let m: ModManifest = parse_manifest(src)?
+    assert m.kind == PkgKind.Pack
+    assert m.license == "MIT"
+    assert m.authors.len() == 2u64
+    assert m.authors[0u64] == "Alice"
+    assert m.authors[1u64] == "Bob"
+    assert m.repo == "https://github.com/Hona/marrow"
+    assert m.provides.len() == 2u64
+    assert m.provides[0u64] == "logistics.energy@1"
+    assert m.optional_deps.len() == 2u64
+    assert m.optional_deps[0u64].id == "vitals"
+    assert m.optional_deps[0u64].req == "*"
+    assert m.optional_deps[1u64].id == "optic"
+    assert m.optional_deps[1u64].req == ">=0.1.0, <0.3.0"
+    assert m.breaks.len() == 1u64
+    assert m.breaks[0u64].id == "legacy"
+    assert m.breaks[0u64].req == "<2.0.0"
+    assert m.exports.len() == 2u64
+    assert m.exports[0u64] == "demo.EnergyGrid"
+    assert m.allow_caps == (CAP_FS | CAP_NET_RAW)
+
+    let cloned: ModManifest = clone_manifest(m)
+    assert cloned.kind == PkgKind.Pack
+    assert cloned.license == "MIT"
+    assert cloned.authors.len() == 2u64
+    assert cloned.provides.len() == 2u64
+    assert cloned.optional_deps.len() == 2u64
+    assert cloned.breaks.len() == 1u64
+    assert cloned.exports.len() == 2u64
+    assert cloned.repo == "https://github.com/Hona/marrow"
+    assert cloned.allow_caps == (CAP_FS | CAP_NET_RAW)
+
+    let formatted: str = format_manifest(cloned)
+    let rt: ModManifest = parse_manifest(formatted)?
+    assert rt.kind == PkgKind.Pack
+    assert rt.license == "MIT"
+    assert rt.authors.len() == 2u64
+    assert rt.provides.len() == 2u64
+    assert rt.optional_deps.len() == 2u64
+    assert rt.breaks.len() == 1u64
+    assert rt.exports.len() == 2u64
+    assert rt.repo == "https://github.com/Hona/marrow"
+    assert rt.allow_caps == (CAP_FS | CAP_NET_RAW)
+    assert format_manifest(rt) == formatted
+
+    // Minimal Mod manifest stays byte-clean with no empty optional v2 keys emitted.
+    let min_m: ModManifest = parse_manifest("Mod { id: \"min\", version: \"0.1.0\" }")?
+    let min_fmt: str = format_manifest(min_m)
+    assert !min_fmt.contains("license:")
+    assert !min_fmt.contains("allow_caps:")
+    assert !min_fmt.contains("provides:")
+    assert min_m.allow_caps == 0u64
+    assert min_m.license == ""
+    assert min_m.repo == ""
+    assert min_m.authors.len() == 0u64
+    assert min_m.provides.len() == 0u64
+    assert min_m.optional_deps.len() == 0u64
+    assert min_m.breaks.len() == 0u64
+    assert min_m.exports.len() == 0u64
+
+    // Duplicate optional fields and unknown cap in allow_caps are rejected.
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", license: \"MIT\", license: \"ISC\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod { id: \"x\", version: \"1.0.0\", allow_caps: [.Unknown] }") == .Some(ManifestError.UnknownCap { line: 1u32 })
+}
+
+test "validate_dep_reqs enforces strict semver and req expressions" {
+    let good: ModManifest = parse_manifest("Mod {\n    id: \"ok\"\n    version: \"1.2.3-beta.1+build.4\"\n    deps: [Dep { id: \"a\", req: \"^1.0.0\" }, \"b\"]\n    optional_deps: [Dep { id: \"c\", req: \">=0.2.0, <0.5.0\" }, Dep { id: \"d\", req: \"~1.2\" }]\n    breaks: [Dep { id: \"e\", req: \"<1.0.0 || >=3.0.0\" }]\n}")?
+    assert validate_err_of(good) == .None
+
+    let bad_ver: ModManifest = parse_manifest("Mod { id: \"x\", version: \"1.0\" }")?
+    assert validate_err_of(bad_ver) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    let bad_v_prefix: ModManifest = parse_manifest("Mod { id: \"x\", version: \"v1.0.0\" }")?
+    assert validate_err_of(bad_v_prefix) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    let empty_ver: ModManifest = ModManifest {
+        id: "x", name: "x", version: "", side: Side.Both,
+        mc: [], caps_mask: 0u64, hooks_mask: 0u64, deps: [],
+    }
+    assert validate_err_of(empty_ver) == .Some(ManifestError.MissingField { line: 0u32 })
+
+    let bad_dep: ModManifest = parse_manifest("Mod { id: \"x\", version: \"1.0.0\", deps: [Dep { id: \"a\", req: \">>1.0\" }] }")?
+    assert validate_err_of(bad_dep) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    let bad_opt: ModManifest = parse_manifest("Mod { id: \"x\", version: \"1.0.0\", optional_deps: [Dep { id: \"a\", req: \"not-a-req\" }] }")?
+    assert validate_err_of(bad_opt) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    let bad_brk: ModManifest = parse_manifest("Mod { id: \"x\", version: \"1.0.0\", breaks: [Dep { id: \"a\", req: \"^\" }] }")?
+    assert validate_err_of(bad_brk) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    let empty_dep_id: ModManifest = ModManifest {
+        id: "x", name: "x", version: "1.0.0", side: Side.Both,
+        mc: [], caps_mask: 0u64, hooks_mask: 0u64,
+        deps: [DepSpec { id: "", req: "*" }],
+    }
+    assert validate_err_of(empty_dep_id) == .Some(ManifestError.MissingField { line: 0u32 })
+}
+
+test "lockfile v2 encode parse round trip and error checks" {
+    let empty: Vec<LockEntryV2> = []
+    let empty_txt: str = encode_lockfile_v2(empty)
+    assert empty_txt.contains("format_version: 2")
+    assert parse_lockfile_count(empty_txt) == 0u32
+    let empty_rt: Vec<LockEntryV2> = parse_lockfile_v2(empty_txt)?
+    assert empty_rt.len() == 0u64
+
+    let h1: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h2: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let e0: LockEntryV2 = LockEntryV2 {
+        id: "core_lib"
+        version: "0.4.0"
+        kind: PkgKind.Library
+        blake3_hex: h1.clone()
+        caps_mask: 0u64
+        hooks_mask: 0u64
+        deps: []
+    }
+    let e1: LockEntryV2 = LockEntryV2 {
+        id: "studio"
+        version: "1.0.0"
+        kind: PkgKind.Kit
+        blake3_hex: ""
+        caps_mask: CAP_HUD
+        hooks_mask: HOOK_HUD_2D
+        deps: ["core_lib"]
+    }
+    let e2: LockEntryV2 = LockEntryV2 {
+        id: "siphon"
+        version: "0.2.1"
+        kind: PkgKind.Mod
+        blake3_hex: h2.clone()
+        caps_mask: CAP_GEN | CAP_NET
+        hooks_mask: HOOK_SERVER_TICK | HOOK_NET_S2C
+        deps: ["core_lib", "studio"]
+    }
+    let e3: LockEntryV2 = LockEntryV2 {
+        id: "pack_root"
+        version: "1.0.0"
+        kind: PkgKind.Pack
+        blake3_hex: ""
+        caps_mask: 0u64
+        hooks_mask: 0u64
+        deps: ["siphon"]
+    }
+    let e2_copy: LockEntryV2 = clone_lock_entry_v2(e2)
+    assert e2_copy.id == "siphon" && e2_copy.blake3_hex == h2 && e2_copy.deps.len() == 2u64
+
+    let entries: Vec<LockEntryV2> = [move e0, move e1, move e2, move e3]
+    let encoded: str = encode_lockfile_v2(entries)
+    assert parse_lockfile_count(encoded) == 4u32
+    let parsed: Vec<LockEntryV2> = parse_lockfile_v2(encoded)?
+    assert parsed.len() == 4u64
+    assert parsed[0u64].id == "core_lib"
+    assert parsed[0u64].kind == PkgKind.Library
+    assert parsed[0u64].blake3_hex == h1
+    assert parsed[1u64].kind == PkgKind.Kit
+    assert parsed[1u64].caps_mask == CAP_HUD
+    assert parsed[1u64].hooks_mask == HOOK_HUD_2D
+    assert parsed[1u64].deps.len() == 1u64
+    assert parsed[2u64].id == "siphon"
+    assert parsed[2u64].version == "0.2.1"
+    assert parsed[2u64].kind == PkgKind.Mod
+    assert parsed[2u64].blake3_hex == h2
+    assert parsed[2u64].caps_mask == (CAP_GEN | CAP_NET)
+    assert parsed[2u64].hooks_mask == (HOOK_SERVER_TICK | HOOK_NET_S2C)
+    assert parsed[2u64].deps.len() == 2u64
+    assert parsed[3u64].kind == PkgKind.Pack
+    assert encode_lockfile_v2(parsed) == encoded
+
+    // Minimal hand-written v2 lockfile without summary fields or slot.
+    let minimal: str = "// hand-written\r\nLock {\r\n    format_version: 2,\r\n    mods: [LockedMod { id: \"a\", version: \"1.0.0\" }]\r\n}\r\n"
+    let min_parsed: Vec<LockEntryV2> = parse_lockfile_v2(minimal)?
+    assert min_parsed.len() == 1u64
+    assert min_parsed[0u64].kind == PkgKind.Mod
+    assert min_parsed[0u64].caps_mask == 0u64
+
+    // Rejects v1, missing fields, mismatched summaries, duplicates, and u64 overflow.
+    assert lock_v2_err_of("Lock { format_version: 1, mods: [] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { mods: [] }") == .Some(ManifestError.MissingField { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2 }") == .Some(ManifestError.MissingField { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mod_count: 1, mods: [] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, union_caps_mask: 0x1u64, mods: [] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, union_hooks_mask: 0x1u64, mods: [] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\" }, LockedMod { id: \"a\", version: \"2.0.0\" }] }") == .Some(ManifestError.DuplicateId { mod_idx: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\" }] }") == .Some(ManifestError.MissingField { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 0x1_0000_0000_0000_0000u64 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [LockedMod { id: \"a\", version: \"1.0.0\", caps_mask: 18446744073709551616 }] }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert lock_v2_err_of("Lock { format_version: 2, mods: [] } junk") == .Some(ManifestError.Syntax { line: 1u32 })
+}
+
+test "capability firewall enforces non-transitive approval and upgrade escalation" {
+    assert HOST_CAP_UNAPPROVED == 1u8
+    assert ESCALATION == 2u8
+
+    let app: ModManifest = parse_manifest("Mod { id: \"app\", version: \"1.0.0\", caps: [.Hud, .Host], deps: [\"helper_lib\"] }")?
+    let helper: ModManifest = parse_manifest("Library { id: \"helper_lib\", version: \"1.0.0\", caps: [.Fs, .WorldRead], deps: [\"net_kit\"] }")?
+    let kit: ModManifest = parse_manifest("Kit { id: \"net_kit\", version: \"1.0.0\", caps: [.NetRaw, .Process] }")?
+    // A Pack manifest in the list cannot silently approve itself; only root_allow_caps counts.
+    let rogue_pack: ModManifest = parse_manifest("Pack { id: \"pack\", version: \"1.0.0\", allow_caps: [.Fs, .NetRaw, .Process] }")?
+
+    let pack: Vec<ModManifest> = [move app, move helper, move kit, move rogue_pack]
+
+    // With root_allow_caps == 0, helper_lib and net_kit are blocked; app is innocent.
+    let v_none: Vec<CapViolation> = audit_pack_caps(pack, 0u64)
+    assert v_none.len() == 2u64
+    assert v_none[0u64].pkg_id == "helper_lib"
+    assert v_none[0u64].kind == HOST_CAP_UNAPPROVED
+    assert v_none[0u64].requested_caps == (CAP_FS | CAP_WORLD_READ)
+    assert v_none[0u64].denied_caps == CAP_FS
+    assert v_none[1u64].pkg_id == "net_kit"
+    assert v_none[1u64].kind == HOST_CAP_UNAPPROVED
+    assert v_none[1u64].requested_caps == (CAP_NET_RAW | CAP_PROCESS)
+    assert v_none[1u64].denied_caps == (CAP_NET_RAW | CAP_PROCESS)
+
+    let v0_copy: CapViolation = clone_cap_violation(v_none[0u64])
+    assert v0_copy.pkg_id == "helper_lib" && v0_copy.denied_caps == CAP_FS
+
+    // Approving .Fs and .Process leaves only .NetRaw on net_kit denied.
+    let v_partial: Vec<CapViolation> = audit_pack_caps(pack, CAP_FS | CAP_PROCESS)
+    assert v_partial.len() == 1u64
+    assert v_partial[0u64].pkg_id == "net_kit"
+    assert v_partial[0u64].denied_caps == CAP_NET_RAW
+
+    // Approving all requested host caps passes cleanly.
+    let v_all: Vec<CapViolation> = audit_pack_caps(pack, CAP_FS | CAP_NET_RAW | CAP_PROCESS)
+    assert v_all.len() == 0u64
+
+    // Upgrade escalation checks.
+    assert audit_upgrade_caps(CAP_HUD, CAP_HUD) == 0u64
+    assert audit_upgrade_caps(CAP_HUD | CAP_INPUT, CAP_HUD) == 0u64
+    assert audit_upgrade_caps(CAP_HUD, CAP_HUD | CAP_NET) == CAP_NET
+    assert audit_upgrade_caps(CAP_HUD, CAP_HUD | CAP_FS | CAP_PROCESS) == (CAP_FS | CAP_PROCESS)
+    assert audit_upgrade_caps(0u64, CAP_RENDER) == CAP_RENDER
+    assert audit_upgrade_caps(CAP_RENDER, 0u64) == 0u64
+
+    // Zero-allocation budget check on upgrade audit and extension check.
+    let z: u64 = zero_alloc_audit_and_ext(CAP_HUD, CAP_HUD | CAP_NET, "evil.DLL", "src/lib.blood")
+    assert z == (CAP_NET + 1u64)
+}
+
+test "marrow archive validator accepts source archives and rejects binaries and traversal" {
+    assert MARROW_ARCHIVE_MAGIC == "MRWPKG01"
+    let good_manifest: str = "Library {\n    id: \"math_extra\"\n    version: \"0.3.0\"\n    license: \"MIT\"\n    exports: [\"math_extra.Vec\"]\n}\n"
+
+    // Valid source + asset archive (both Stored and DEFLATE).
+    let w_stored: zip.ZipWriter = zip.ZipWriter.new()
+    w_stored.add_file("marrow.blood", good_manifest, false)?
+    w_stored.add_file("package.blood", "Package { name: \"math_extra\", caps: [] }\n", false)?
+    w_stored.add_file("lib.blood", "namespace math_extra\n", false)?
+    w_stored.add_file("LICENSE", "MIT", false)?
+    w_stored.add_file("assets/sound.ogg", "OggS", false)?
+    w_stored.add_file("data/foo.json", "{}", false)?
+    w_stored.add_file("docs/lib.so.txt", "note", false)?
+    w_stored.add_file("src/console.blood", "namespace c\n", false)?
+    let raw_stored: Vec<u8> = w_stored.finish()
+    let m_stored: ModManifest = validate_marrow_archive(raw_stored.view_of())?
+    assert m_stored.id == "math_extra"
+    assert m_stored.kind == PkgKind.Library
+    assert m_stored.license == "MIT"
+
+    let w_def: zip.ZipWriter = zip.ZipWriter.new()
+    w_def.add_file("marrow.blood", good_manifest, true)?
+    w_def.add_file("src/main.blood", "namespace math_extra\npub fn one() -> u64 { 1u64 }\n", true)?
+    let raw_def: Vec<u8> = w_def.finish()
+    let m_def: ModManifest = validate_marrow_archive(raw_def.view_of())?
+    assert m_def.id == "math_extra"
+
+    // Missing marrow.blood -> MissingField.
+    let w_no_man: zip.ZipWriter = zip.ZipWriter.new()
+    w_no_man.add_file("lib.blood", "namespace x\n", false)?
+    assert archive_err_of(w_no_man.finish().view_of()) == .Some(ManifestError.MissingField { line: 0u32 })
+
+    // Invalid manifest syntax propagates parse line.
+    let bad_man_zip: Vec<u8> = build_zip_with_extra("Mod {\n    id: \"x\"\n    version: \"1.0.0\"\n    caps: [.Nope]\n}", "", [], false)?
+    assert archive_err_of(bad_man_zip.view_of()) == .Some(ManifestError.UnknownCap { line: 4u32 })
+
+    // Corrupt / empty archive -> Syntax.
+    assert archive_err_of([]) == .Some(ManifestError.Syntax { line: 0u32 })
+    assert archive_err_of("not a zip archive") == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Forbidden precompiled binary extensions (including mixed case and versioned .so).
+    let bad_names: [str; 11] = [
+        "native/payload.dll",
+        "native/PAYLOAD.DLL",
+        "native/libfoo.so",
+        "native/libfoo.so.1",
+        "native/libfoo.SO.1.2.3",
+        "native/libfoo.dylib",
+        "bin/tool.exe",
+        "classes/Main.class",
+        "libs/helper.jar",
+        "libs/Helper.Jar",
+        "mod/module.wasm",
+    ]
+    let bi: u64 = 0u64
+    while bi < bad_names.len() {
+        let z_bad: Vec<u8> = build_zip_with_extra(good_manifest, bad_names[bi], "MZ", false)?
+        assert archive_err_of(z_bad.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+        bi += 1u64
+    }
+
+    // Path traversal (../evil.txt) patched into an otherwise valid ZIP.
+    let z_trav: Vec<u8> = build_zip_with_extra(good_manifest, "xx/evil.txt", "boom", false)?
+    let hits: u64 = patch_all_bytes(mut z_trav, "xx/evil.txt", "../evil.txt")
+    assert hits == 2u64
+    let _opened: zip.ZipArchive = zip.open_zip(z_trav.view_of(), 64u32, 65536u64)?
+    assert archive_err_of(z_trav.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Backslash path separator rejected.
+    let z_bs: Vec<u8> = build_zip_with_extra(good_manifest, "aa/bb.txt", "x", false)?
+    assert patch_all_bytes(mut z_bs, "aa/bb.txt", "aa\\bb.txt") == 2u64
+    assert archive_err_of(z_bs.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Absolute path rejected.
+    let z_abs: Vec<u8> = build_zip_with_extra(good_manifest, "ab/cd.txt", "x", false)?
+    assert patch_all_bytes(mut z_abs, "ab/cd.txt", "/abcd.txt") == 2u64
+    assert archive_err_of(z_abs.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Duplicate entry name rejected.
+    let w_dup: zip.ZipWriter = zip.ZipWriter.new()
+    w_dup.add_file("marrow.blood", good_manifest, false)?
+    w_dup.add_file("a.txt", "1", false)?
+    w_dup.add_file("b.txt", "2", false)?
+    let z_dup: Vec<u8> = w_dup.finish()
+    assert patch_all_bytes(mut z_dup, "b.txt", "a.txt") == 2u64
+    assert archive_err_of(z_dup.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+
+    // Unix symlink entry (0xA1FF in upper 16 bits of Central Directory ext_attrs) rejected.
+    let z_sym: Vec<u8> = build_zip_with_extra(good_manifest, "link.txt", "target", false)?
+    // Default ext_attrs written by ZipWriter is 0x81A4_0000 LE (00 00 A4 81).
+    let sym_hits: u64 = patch_all_bytes(mut z_sym, [0x00u8, 0x00u8, 0xA4u8, 0x81u8], [0x00u8, 0x00u8, 0xFFu8, 0xA1u8])
+    assert sym_hits >= 1u64
+    assert archive_err_of(z_sym.view_of()) == .Some(ManifestError.Syntax { line: 0u32 })
+}

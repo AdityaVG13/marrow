@@ -1,0 +1,865 @@
+namespace graph
+
+// Deterministic SplitMix64 PRNG for property tests.
+@overflow(wrap)
+priv fn rng_next(mut state: [u64; 1]) -> u64 {
+    state[0u64] = state[0u64] + 0x9E3779B97F4A7C15u64
+    let z: u64 = state[0u64]
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn rng_range(mut state: [u64; 1], bound: u64) -> u64 {
+    if bound == 0u64 { 0u64 } else { rng_next(mut state) % bound }
+}
+
+priv fn make_ep(
+    node: u32,
+    face: u8,
+    channel: u8,
+    mode: u8,
+    priority: i16,
+    rr: bool,
+    sf: bool,
+    enabled: bool,
+) -> Endpoint {
+    Endpoint {
+        node: node
+        face: face
+        channel: channel
+        mode: mode
+        priority: priority
+        round_robin: rr
+        self_feed: sf
+        enabled: enabled
+    }
+}
+
+priv fn fill_hollow_framed(
+    mut roles: Vec<u8>,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+) {
+    let ly: u32 = 0u32
+    while ly < sy {
+        let on_y: u32 = if ly == 0u32 || ly + 1u32 == sy { 1u32 } else { 0u32 }
+        let lz: u32 = 0u32
+        while lz < sz {
+            let on_z: u32 = if lz == 0u32 || lz + 1u32 == sz { 1u32 } else { 0u32 }
+            let lx: u32 = 0u32
+            while lx < sx {
+                let on_x: u32 = if lx == 0u32 || lx + 1u32 == sx { 1u32 } else { 0u32 }
+                let axes: u32 = on_x + on_y + on_z
+                let role: u8 = if axes >= 2u32 {
+                    ROLE_FRAME
+                } else if axes == 1u32 {
+                    ROLE_WALL
+                } else {
+                    ROLE_EMPTY
+                }
+                roles[mb_index(bx + lx, by + ly, bz + lz, size_x, size_z)] = role
+                lx += 1u32
+            }
+            lz += 1u32
+        }
+        ly += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    spatial: ChunkSpatialIndex,
+    mut router: ChannelRouter,
+    mut rn: RedstoneNet,
+    g: CsrGraph,
+    mut nb_out: [u64; 6],
+    mut route_out: [u32],
+    query_pos: u64,
+    border_pos: u64,
+    ext_idx: u32,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < 32u32 {
+        match ChunkSpatialIndex.get(spatial, 0i32, query_pos) {
+            .Some(v) => { acc += v.to_u64() }
+            .None => {}
+        }
+        let n1: u32 = ChunkSpatialIndex.each_neighbor_6(spatial, 0i32, query_pos, mut nb_out)
+        let n2: u32 = ChunkSpatialIndex.each_neighbor_6(spatial, 0i32, border_pos, mut nb_out)
+        let rw: u32 = ChannelRouter.plan_routes(mut router, ext_idx, mut route_out)
+        RedstoneNet.evaluate(mut rn, g)
+        let sig: u8 = RedstoneNet.read_node(rn, g, 0u32, 3u8)
+        acc += (n1 + n2 + rw).to_u64() + sig.to_u64()
+        i += 1u32
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 1. Packed positions & cardinal directions
+// ---------------------------------------------------------------------------
+
+test "pos_directions_and_pack_extremes" {
+    assert GRAPH_VERSION == 1u32
+    assert dir_dx(DIR_DOWN) == 0i32 && dir_dy(DIR_DOWN) == -1i32 && dir_dz(DIR_DOWN) == 0i32
+    assert dir_dx(DIR_UP) == 0i32 && dir_dy(DIR_UP) == 1i32 && dir_dz(DIR_UP) == 0i32
+    assert dir_dx(DIR_NORTH) == 0i32 && dir_dy(DIR_NORTH) == 0i32 && dir_dz(DIR_NORTH) == -1i32
+    assert dir_dx(DIR_SOUTH) == 0i32 && dir_dy(DIR_SOUTH) == 0i32 && dir_dz(DIR_SOUTH) == 1i32
+    assert dir_dx(DIR_WEST) == -1i32 && dir_dy(DIR_WEST) == 0i32 && dir_dz(DIR_WEST) == 0i32
+    assert dir_dx(DIR_EAST) == 1i32 && dir_dy(DIR_EAST) == 0i32 && dir_dz(DIR_EAST) == 0i32
+    assert dir_dx(99u8) == 0i32 && dir_dy(99u8) == 0i32 && dir_dz(99u8) == 0i32
+
+    let d: u8 = 0u8
+    let all_bits: u8 = 0u8
+    while d < DIR_COUNT {
+        let opp: u8 = dir_opposite(d)
+        assert dir_opposite(opp) == d
+        assert dir_dx(d) + dir_dx(opp) == 0i32
+        assert dir_dy(d) + dir_dy(opp) == 0i32
+        assert dir_dz(d) + dir_dz(opp) == 0i32
+        all_bits = all_bits | dir_bit(d)
+        d += 1u8
+    }
+    assert all_bits == 0x3Fu8
+    assert dir_bit(6u8) == 0u8
+    assert dir_opposite(7u8) == 7u8
+
+    // Exact Minecraft BlockPos.asLong bit placement for (-1, -1, -1) and extremes.
+    assert pack_pos(-1i32, -1i32, -1i32) == 0xFFFFFFFFFFFFFFFFu64
+    assert pack_pos(0i32, 0i32, 0i32) == 0u64
+    assert pack_pos(1i32, 0i32, 0i32) == (1u64 << 38u64)
+    assert pack_pos(0i32, 0i32, 1i32) == (1u64 << 12u64)
+    assert pack_pos(0i32, 1i32, 0i32) == 1u64
+
+    let xs: [i32; 7] = [-33554432i32, -33000000i32, -17i32, -1i32, 0i32, 123456i32, 33554431i32]
+    let ys: [i32; 6] = [-2048i32, -64i32, -1i32, 0i32, 320i32, 2047i32]
+    let zs: [i32; 7] = [-33554432i32, -33000000i32, -16i32, -1i32, 0i32, 987654i32, 33554431i32]
+    let ix: u64 = 0u64
+    while ix < 7u64 {
+        let iy: u64 = 0u64
+        while iy < 6u64 {
+            let iz: u64 = 0u64
+            while iz < 7u64 {
+                let x: i32 = xs[ix]
+                let y: i32 = ys[iy]
+                let z: i32 = zs[iz]
+                let p: u64 = pack_pos(x, y, z)
+                let (ux, uy, uz) = unpack_pos(p)
+                assert ux == x && uy == y && uz == z
+                iz += 1u64
+            }
+            iy += 1u64
+        }
+        ix += 1u64
+    }
+
+    // Offset & chunk floor division across negative boundaries.
+    let p0: u64 = pack_pos(0i32, 0i32, 0i32)
+    let (wx, wy, wz) = unpack_pos(offset_pos(p0, DIR_WEST))
+    assert wx == -1i32 && wy == 0i32 && wz == 0i32
+    let (cx0, cz0) = unpack_chunk(pos_chunk(pack_pos(-1i32, 64i32, -16i32)))
+    assert cx0 == -1i32 && cz0 == -1i32
+    let (cx1, cz1) = unpack_chunk(pos_chunk(pack_pos(-17i32, -64i32, 16i32)))
+    assert cx1 == -2i32 && cz1 == 1i32
+    let (cx2, cz2) = unpack_chunk(pack_chunk(-123456i32, 654321i32))
+    assert cx2 == -123456i32 && cz2 == 654321i32
+
+    assert hash_pos(0i32, p0) != hash_pos(1i32, p0)
+    assert hash_pos(0i32, p0) != hash_pos(0i32, pack_pos(1i32, 0i32, 0i32))
+}
+
+// ---------------------------------------------------------------------------
+// 2. ChunkSpatialIndex: 20k scale, borders, and 300-case randomized property test
+// ---------------------------------------------------------------------------
+
+test "spatial_20k_and_chunk_border_neighbors" {
+    let idx: ChunkSpatialIndex = ChunkSpatialIndex.new(16u64)
+    let n: u32 = 20000u32
+    let i: u32 = 0u32
+    while i < n {
+        let x: i32 = (i % 100u32).to_i32() - 50i32
+        let z: i32 = ((i / 100u32) % 100u32).to_i32() - 50i32
+        let y: i32 = (i / 10000u32).to_i32() + 64i32
+        let prev: Option<u32> = ChunkSpatialIndex.insert(mut idx, 0i32, pack_pos(x, y, z), i)
+        assert prev.is_none()
+        i += 1u32
+    }
+    assert ChunkSpatialIndex.len(idx) == n
+    assert ChunkSpatialIndex.chunk_count(idx) > 40u32
+
+    // Verify dimension isolation.
+    assert ChunkSpatialIndex.get(idx, 1i32, pack_pos(0i32, 64i32, 0i32)).is_none()
+
+    // Verify all 20,000 entries and chunk-border neighbor query at (-1, 64, 0).
+    let j: u32 = 0u32
+    while j < n {
+        let x: i32 = (j % 100u32).to_i32() - 50i32
+        let z: i32 = ((j / 100u32) % 100u32).to_i32() - 50i32
+        let y: i32 = (j / 10000u32).to_i32() + 64i32
+        match ChunkSpatialIndex.get(idx, 0i32, pack_pos(x, y, z)) {
+            .Some(v) => { assert v == j }
+            .None => { assert false }
+        }
+        j += 1u32
+    }
+
+    // Check chunk-border 6-neighbors at x = 15, y = 64, z = 15 (touches 4 chunks!).
+    let nb: [u64; 6] = [0u64; 6]
+    let cnt: u32 = ChunkSpatialIndex.each_neighbor_6(idx, 0i32, pack_pos(15i32, 64i32, 15i32), mut nb)
+    // UP, NORTH, SOUTH, WEST, EAST exist (DOWN y=63 does not).
+    assert cnt == 5u32
+    assert dir_slot_dir(nb[0u64]) == DIR_UP
+    assert dir_slot_dir(nb[4u64]) == DIR_EAST
+
+    // Mark chunk (0, 0) loaded, collect its slots (16 * 16 * 2 = 512), then unload (entries remain!).
+    ChunkSpatialIndex.mark_chunk_loaded(mut idx, 0i32, 0i32, 0i32, true)
+    assert ChunkSpatialIndex.is_chunk_loaded(idx, 0i32, 0i32, 0i32)
+    let slots: Vec<u32> = Vec.new<u32>()
+    ChunkSpatialIndex.collect_chunk_slots(idx, 0i32, 0i32, 0i32, mut slots)
+    assert slots.len() == 512u64
+    ChunkSpatialIndex.mark_chunk_loaded(mut idx, 0i32, 0i32, 0i32, false)
+    assert !ChunkSpatialIndex.is_chunk_loaded(idx, 0i32, 0i32, 0i32)
+    assert ChunkSpatialIndex.len(idx) == n
+
+    // Delete every odd entry and verify remaining even entries survived backward-shift deletion.
+    let k: u32 = 1u32
+    while k < n {
+        let x: i32 = (k % 100u32).to_i32() - 50i32
+        let z: i32 = ((k / 100u32) % 100u32).to_i32() - 50i32
+        let y: i32 = (k / 10000u32).to_i32() + 64i32
+        let rem: Option<u32> = ChunkSpatialIndex.remove(mut idx, 0i32, pack_pos(x, y, z))
+        assert rem is .Some(_)
+        k += 2u32
+    }
+    assert ChunkSpatialIndex.len(idx) == n / 2u32
+
+    let m: u32 = 0u32
+    while m < n {
+        let x: i32 = (m % 100u32).to_i32() - 50i32
+        let z: i32 = ((m / 100u32) % 100u32).to_i32() - 50i32
+        let y: i32 = (m / 10000u32).to_i32() + 64i32
+        let got: Option<u32> = ChunkSpatialIndex.get(idx, 0i32, pack_pos(x, y, z))
+        if m % 2u32 == 0u32 {
+            match got {
+                .Some(v) => { assert v == m }
+                .None => { assert false }
+            }
+        } else {
+            assert got.is_none()
+        }
+        m += 1u32
+    }
+
+    // Remove remaining even entries and confirm all unloaded empty buckets are evicted.
+    let e: u32 = 0u32
+    while e < n {
+        let x: i32 = (e % 100u32).to_i32() - 50i32
+        let z: i32 = ((e / 100u32) % 100u32).to_i32() - 50i32
+        let y: i32 = (e / 10000u32).to_i32() + 64i32
+        let rem: Option<u32> = ChunkSpatialIndex.remove(mut idx, 0i32, pack_pos(x, y, z))
+        assert rem is .Some(_)
+        e += 2u32
+    }
+    assert ChunkSpatialIndex.len(idx) == 0u32
+    assert ChunkSpatialIndex.chunk_count(idx) == 0u32
+
+    // Re-insert across negative chunk border (-16, 0, -1) and (-17, 0, -1) + (-16, 0, 0).
+    let p_neg: u64 = pack_pos(-16i32, 0i32, -1i32)
+    assert ChunkSpatialIndex.insert(mut idx, -1i32, p_neg, 1u32).is_none()
+    assert ChunkSpatialIndex.insert(mut idx, -1i32, offset_pos(p_neg, DIR_WEST), 2u32).is_none()
+    assert ChunkSpatialIndex.insert(mut idx, -1i32, offset_pos(p_neg, DIR_SOUTH), 3u32).is_none()
+    let ncnt: u32 = ChunkSpatialIndex.each_neighbor_6(idx, -1i32, p_neg, mut nb)
+    assert ncnt == 2u32
+    assert dir_slot_dir(nb[0u64]) == DIR_SOUTH && dir_slot_val(nb[0u64]) == 3u32
+    assert dir_slot_dir(nb[1u64]) == DIR_WEST && dir_slot_val(nb[1u64]) == 2u32
+}
+
+test "spatial_random_300_cases_vs_reference" {
+    let seed: [u64; 1] = [0xC0FFEE123456789Au64]
+    let case_i: u32 = 0u32
+    while case_i < 300u32 {
+        let idx: ChunkSpatialIndex = ChunkSpatialIndex.new(1u64)
+        // Universe of 36 coordinates spanning 2 dims x 3 chunk ranges x negative borders.
+        let univ_n: u64 = 36u64
+        let ref_present: Vec<u8> = Vec.filled<u8>(univ_n, 0u8)
+        let ref_val: Vec<u32> = Vec.filled<u32>(univ_n, 0u32)
+        let ref_dim: Vec<i32> = Vec.with_capacity<i32>(univ_n)
+        let ref_pos: Vec<u64> = Vec.with_capacity<u64>(univ_n)
+        let ref_len: u32 = 0u32
+
+        let u: u64 = 0u64
+        while u < univ_n {
+            let dim: i32 = if u < 18u64 { 0i32 } else { -1i32 }
+            let local: i32 = (u % 18u64).to_i32()
+            let x: i32 = (local % 6i32) * 8i32 - 20i32
+            let z: i32 = (local / 6i32) * 16i32 - 17i32
+            let y: i32 = (local % 3i32) - 1i32
+            ref_dim.push(dim)
+            ref_pos.push(pack_pos(x, y, z))
+            u += 1u64
+        }
+
+        let step: u32 = 0u32
+        while step < 80u32 {
+            let op: u64 = rng_range(mut seed, 4u64)
+            let slot: u64 = rng_range(mut seed, univ_n)
+            let d: i32 = ref_dim[slot]
+            let p: u64 = ref_pos[slot]
+            if op == 0u64 || op == 1u64 {
+                let val: u32 = (rng_next(mut seed) & 0xFFFFu64).to_u32()
+                let prev: Option<u32> = ChunkSpatialIndex.insert(mut idx, d, p, val)
+                if ref_present[slot] != 0u8 {
+                    match prev {
+                        .Some(pv) => { assert pv == ref_val[slot] }
+                        .None => { assert false }
+                    }
+                } else {
+                    assert prev.is_none()
+                    ref_present[slot] = 1u8
+                    ref_len += 1u32
+                }
+                ref_val[slot] = val
+            } else if op == 2u64 {
+                let rem: Option<u32> = ChunkSpatialIndex.remove(mut idx, d, p)
+                if ref_present[slot] != 0u8 {
+                    match rem {
+                        .Some(rv) => { assert rv == ref_val[slot] }
+                        .None => { assert false }
+                    }
+                    ref_present[slot] = 0u8
+                    ref_len -= 1u32
+                } else {
+                    assert rem.is_none()
+                }
+            } else {
+                let (cx, cz) = unpack_chunk(pos_chunk(p))
+                let ld: bool = (rng_next(mut seed) & 1u64) == 0u64
+                ChunkSpatialIndex.mark_chunk_loaded(mut idx, d, cx, cz, ld)
+                assert ChunkSpatialIndex.is_chunk_loaded(idx, d, cx, cz) == ld
+            }
+            step += 1u32
+        }
+
+        assert ChunkSpatialIndex.len(idx) == ref_len
+        let v: u64 = 0u64
+        while v < univ_n {
+            let got: Option<u32> = ChunkSpatialIndex.get(idx, ref_dim[v], ref_pos[v])
+            if ref_present[v] != 0u8 {
+                match got {
+                    .Some(gv) => { assert gv == ref_val[v] }
+                    .None => { assert false }
+                }
+            } else {
+                assert got.is_none()
+            }
+            v += 1u64
+        }
+        case_i += 1u32
+    }
+    assert case_i == 300u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. DisjointSet, CsrGraph & GridManager (10k chain + 300 random chunk edits)
+// ---------------------------------------------------------------------------
+
+test "dsu_csr_grid_10k_chain_and_chunk_split" {
+    // DisjointSet: 100,000-node chain with zero recursion/stack overflow.
+    let big: u32 = 100000u32
+    let dsu: DisjointSet = DisjointSet.new(big)
+    let i: u32 = 0u32
+    while i + 1u32 < big {
+        assert DisjointSet.union(mut dsu, i, i + 1u32)
+        i += 1u32
+    }
+    assert DisjointSet.set_count(dsu) == 1u32
+    assert DisjointSet.connected(mut dsu, 0u32, big - 1u32)
+    assert !DisjointSet.union(mut dsu, 0u32, big - 1u32)
+
+    // CsrGraph: unsorted edges + bfs_distances max_hops + neighbors_range.
+    let edges: Vec<CsrEdge> = Vec.new<CsrEdge>()
+    edges.push(CsrEdge { src: 2u32, dst: 3u32, w: 10u32, flags: 1u16 })
+    edges.push(CsrEdge { src: 0u32, dst: 1u32, w: 20u32, flags: 2u16 })
+    edges.push(CsrEdge { src: 1u32, dst: 2u32, w: 30u32, flags: 3u16 })
+    edges.push(CsrEdge { src: 3u32, dst: 4u32, w: 40u32, flags: 4u16 })
+    edges.push(CsrEdge { src: 99u32, dst: 0u32, w: 1u32, flags: 0u16 })
+    let cg: CsrGraph = CsrGraph.from_edges(5u32, edges.view_of())
+    assert CsrGraph.node_count(cg) == 5u32
+    assert CsrGraph.edge_count(cg) == 4u32
+    let (r0, r1) = CsrGraph.neighbors_range(cg, 1u32)
+    assert r1 - r0 == 1u32 && cg.col_idx[r0.to_u64()] == 2u32 && cg.edge_w[r0.to_u64()] == 30u32
+    let dist: Vec<i32> = Vec.new<i32>()
+    CsrGraph.bfs_distances(cg, 0u32, 2i32, mut dist)
+    assert dist[0u64] == 0i32 && dist[1u64] == 1i32 && dist[2u64] == 2i32
+    assert dist[3u64] == -1i32 && dist[4u64] == -1i32
+
+    // GridManager: 10,000-node cable chain across 625 chunks.
+    let chain_n: u32 = 10000u32
+    let gm: GridManager = GridManager.new(chain_n.to_u64())
+    let k: u32 = 0u32
+    while k < chain_n {
+        let id: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(k.to_i32(), 64i32, 0i32), 100000u32 + k)
+        assert id == k
+        if k > 0u32 {
+            assert GridManager.add_edge(mut gm, k - 1u32, k, 500u32, 1u16)
+        }
+        k += 1u32
+    }
+    assert GridManager.is_dirty(gm)
+    assert GridManager.generation(gm) == 0u64
+    assert GridManager.rebuild_if_dirty(mut gm)
+    assert !GridManager.is_dirty(gm)
+    assert GridManager.generation(gm) == 1u64
+    // Second rebuild while clean is a no-op.
+    assert !GridManager.rebuild_if_dirty(mut gm)
+    assert GridManager.generation(gm) == 1u64
+    assert GridManager.component_count(gm) == 1u32
+    assert GridManager.same_component(gm, 0u32, chain_n - 1u32)
+
+    // Unload middle chunk (cx = 300, covering x = 4800..4815) -> splits chain into 2 components!
+    GridManager.set_chunk_loaded(mut gm, 0i32, 300i32, 0i32, false)
+    assert GridManager.rebuild_if_dirty(mut gm)
+    assert GridManager.component_count(gm) == 2u32
+    assert !GridManager.same_component(gm, 0u32, chain_n - 1u32)
+    assert GridManager.same_component(gm, 0u32, 4799u32)
+    assert GridManager.same_component(gm, 4816u32, chain_n - 1u32)
+    assert GridManager.component_of(gm, 4805u32) == COMP_NONE
+    // Payload inside unloaded chunk is preserved (no loss/dupe!).
+    match GridManager.node_data(gm, 4805u32) {
+        .Some(v) => { assert v == 104805u32 }
+        .None => { assert false }
+    }
+
+    // Reload middle chunk -> deterministically re-merges back to 1 component.
+    GridManager.set_chunk_loaded(mut gm, 0i32, 300i32, 0i32, true)
+    assert GridManager.rebuild_if_dirty(mut gm)
+    assert GridManager.component_count(gm) == 1u32
+    assert GridManager.same_component(gm, 0u32, chain_n - 1u32)
+}
+
+test "grid_manager_300_random_chunk_edits_determinism" {
+    let seed: [u64; 1] = [0xDEADBEEF55AA1234u64]
+    let case_i: u32 = 0u32
+    while case_i < 300u32 {
+        let gm: GridManager = GridManager.new(32u64)
+        let cap_n: u64 = 24u64
+        let alive: Vec<u8> = Vec.filled<u8>(cap_n, 0u8)
+        let slot_of: Vec<u32> = Vec.filled<u32>(cap_n, COMP_NONE)
+        let data_of: Vec<u32> = Vec.filled<u32>(cap_n, 0u32)
+        // 4 chunks along X: cx in 0..4, 6 nodes per chunk.
+        let chunk_loaded: [u8; 4] = [1u8; 4]
+        let adj: Vec<u8> = Vec.filled<u8>(cap_n * cap_n, 0u8)
+
+        let step: u32 = 0u32
+        while step < 70u32 {
+            let op: u64 = rng_range(mut seed, 5u64)
+            if op == 0u64 {
+                let u: u64 = rng_range(mut seed, cap_n)
+                if alive[u] == 0u8 {
+                    let cx: i32 = (u / 6u64).to_i32()
+                    let lx: i32 = (u % 6u64).to_i32()
+                    let payload: u32 = (case_i * 100u32) + step
+                    let sid: u32 = GridManager.add_node(mut gm, 0i32, pack_pos(cx * 16i32 + lx, 10i32, 0i32), payload)
+                    alive[u] = 1u8
+                    slot_of[u] = sid
+                    data_of[u] = payload
+                }
+            } else if op == 1u64 {
+                let u: u64 = rng_range(mut seed, cap_n)
+                if alive[u] != 0u8 {
+                    let sid: u32 = slot_of[u]
+                    let rem: Option<u32> = GridManager.remove_node(mut gm, sid)
+                    match rem {
+                        .Some(rv) => { assert rv == data_of[u] }
+                        .None => { assert false }
+                    }
+                    alive[u] = 0u8
+                    slot_of[u] = COMP_NONE
+                    let v: u64 = 0u64
+                    while v < cap_n {
+                        adj[u * cap_n + v] = 0u8
+                        adj[v * cap_n + u] = 0u8
+                        v += 1u64
+                    }
+                }
+            } else if op == 2u64 {
+                let a: u64 = rng_range(mut seed, cap_n)
+                let b: u64 = rng_range(mut seed, cap_n)
+                if a != b && alive[a] != 0u8 && alive[b] != 0u8 && adj[a * cap_n + b] == 0u8 {
+                    assert GridManager.add_edge(mut gm, slot_of[a], slot_of[b], 10u32, 0u16)
+                    adj[a * cap_n + b] = 1u8
+                    adj[b * cap_n + a] = 1u8
+                }
+            } else if op == 3u64 {
+                let a: u64 = rng_range(mut seed, cap_n)
+                let b: u64 = rng_range(mut seed, cap_n)
+                if a != b && adj[a * cap_n + b] != 0u8 {
+                    assert GridManager.remove_edge(mut gm, slot_of[a], slot_of[b])
+                    adj[a * cap_n + b] = 0u8
+                    adj[b * cap_n + a] = 0u8
+                }
+            } else {
+                let cx: u64 = rng_range(mut seed, 4u64)
+                let next_ld: bool = chunk_loaded[cx] == 0u8
+                chunk_loaded[cx] = if next_ld { 1u8 } else { 0u8 }
+                GridManager.set_chunk_loaded(mut gm, 0i32, cx.to_i32(), 0i32, next_ld)
+            }
+            if step % 15u32 == 0u32 {
+                let _: bool = GridManager.rebuild_if_dirty(mut gm)
+            }
+            step += 1u32
+        }
+
+        let _: bool = GridManager.rebuild_if_dirty(mut gm)
+
+        // Compare active component connectivity against reference DisjointSet.
+        let ref_dsu: DisjointSet = DisjointSet.new(cap_n.to_u32())
+        let a: u64 = 0u64
+        while a < cap_n {
+            let ca: u64 = a / 6u64
+            if alive[a] != 0u8 {
+                match GridManager.node_data(gm, slot_of[a]) {
+                    .Some(dv) => { assert dv == data_of[a] }
+                    .None => { assert false }
+                }
+                if chunk_loaded[ca] == 0u8 {
+                    assert GridManager.component_of(gm, slot_of[a]) == COMP_NONE
+                } else {
+                    assert GridManager.component_of(gm, slot_of[a]) != COMP_NONE
+                    let b: u64 = a + 1u64
+                    while b < cap_n {
+                        if alive[b] != 0u8 && chunk_loaded[b / 6u64] != 0u8 && adj[a * cap_n + b] != 0u8 {
+                            let _: bool = DisjointSet.union(mut ref_dsu, a.to_u32(), b.to_u32())
+                        }
+                        b += 1u64
+                    }
+                }
+            }
+            a += 1u64
+        }
+
+        let x: u64 = 0u64
+        while x < cap_n {
+            if alive[x] != 0u8 && chunk_loaded[x / 6u64] != 0u8 {
+                let y: u64 = x + 1u64
+                while y < cap_n {
+                    if alive[y] != 0u8 && chunk_loaded[y / 6u64] != 0u8 {
+                        let same_gm: bool = GridManager.same_component(gm, slot_of[x], slot_of[y])
+                        let same_ref: bool = DisjointSet.connected(mut ref_dsu, x.to_u32(), y.to_u32())
+                        assert same_gm == same_ref
+                    }
+                    y += 1u64
+                }
+            }
+            x += 1u64
+        }
+
+        // Unload everything and reload everything: every single component_id must match exactly!
+        let snap: Vec<u32> = Vec.with_capacity<u32>(cap_n)
+        let s: u64 = 0u64
+        while s < cap_n {
+            snap.push(if alive[s] != 0u8 { GridManager.component_of(gm, slot_of[s]) } else { COMP_NONE })
+            s += 1u64
+        }
+        let c: i32 = 0i32
+        while c < 4i32 {
+            GridManager.set_chunk_loaded(mut gm, 0i32, c, 0i32, false)
+            c += 1i32
+        }
+        let _: bool = GridManager.rebuild_if_dirty(mut gm)
+        assert GridManager.component_count(gm) == 0u32
+        let c2: i32 = 0i32
+        while c2 < 4i32 {
+            GridManager.set_chunk_loaded(mut gm, 0i32, c2, 0i32, chunk_loaded[c2.to_u64()] != 0u8)
+            c2 += 1i32
+        }
+        let _: bool = GridManager.rebuild_if_dirty(mut gm)
+        let s2: u64 = 0u64
+        while s2 < cap_n {
+            if alive[s2] != 0u8 {
+                assert GridManager.component_of(gm, slot_of[s2]) == snap[s2]
+                match GridManager.node_data(gm, slot_of[s2]) {
+                    .Some(dv) => { assert dv == data_of[s2] }
+                    .None => { assert false }
+                }
+            }
+            s2 += 1u64
+        }
+        case_i += 1u32
+    }
+    assert case_i == 300u32
+}
+
+// ---------------------------------------------------------------------------
+// 4. MultiblockSolver & MbPool
+// ---------------------------------------------------------------------------
+
+test "multiblock_hollow_3_and_18_errors_and_solid" {
+    let solver: MultiblockSolver = MultiblockSolver.new()
+    let spec: MbSpec = MbSpec.hollow_framed(3u32, 18u32)
+
+    // Valid 3x3x3 at negative origin with 1 valve, 1 glass, 1 controller.
+    let v3: Vec<u8> = Vec.filled<u8>(27u64, ROLE_EMPTY)
+    fill_hollow_framed(mut v3, 3u32, 3u32, 3u32, 0u32, 0u32, 0u32, 3u32, 3u32, 3u32)
+    v3[mb_index(1u32, 1u32, 0u32, 3u32, 3u32)] = ROLE_VALVE
+    v3[mb_index(1u32, 1u32, 2u32, 3u32, 3u32)] = ROLE_GLASS
+    v3[mb_index(0u32, 1u32, 1u32, 3u32, 3u32)] = ROLE_CONTROLLER
+    let r3: MbResult = MultiblockSolver.validate(mut solver, spec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -9i32, 61i32, -20i32)
+    assert r3.valid && r3.err_code == MB_OK
+    assert r3.min_x == -10i32 && r3.max_x == -8i32
+    assert r3.volume == 27u32 && r3.interior_vol == 1u32 && r3.valve_count == 1u32
+
+    // Missing corner (2, 2, 2) -> exact world (-8, 62, -18).
+    v3[mb_index(2u32, 2u32, 2u32, 3u32, 3u32)] = ROLE_EMPTY
+    let rc: MbResult = MultiblockSolver.validate(mut solver, spec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -10i32, 60i32, -20i32)
+    assert !rc.valid && rc.err_code == MB_ERR_BAD_FRAME
+    assert rc.err_x == -8i32 && rc.err_y == 62i32 && rc.err_z == -18i32
+    v3[mb_index(2u32, 2u32, 2u32, 3u32, 3u32)] = ROLE_FRAME
+
+    // Missing edge frame (1, 0, 2) -> exact world (-9, 60, -18).
+    v3[mb_index(1u32, 0u32, 2u32, 3u32, 3u32)] = ROLE_WALL
+    let rf: MbResult = MultiblockSolver.validate(mut solver, spec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -10i32, 60i32, -20i32)
+    assert !rf.valid && rf.err_code == MB_ERR_BAD_FRAME
+    assert rf.err_x == -9i32 && rf.err_y == 60i32 && rf.err_z == -18i32
+    v3[mb_index(1u32, 0u32, 2u32, 3u32, 3u32)] = ROLE_FRAME
+
+    // Missing wall face (1, 2, 1) -> exact world (-9, 62, -19).
+    v3[mb_index(1u32, 2u32, 1u32, 3u32, 3u32)] = ROLE_EMPTY
+    let rw: MbResult = MultiblockSolver.validate(mut solver, spec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -10i32, 60i32, -20i32)
+    assert !rw.valid && rw.err_code == MB_ERR_BAD_WALL
+    assert rw.err_x == -9i32 && rw.err_y == 62i32 && rw.err_z == -19i32
+    v3[mb_index(1u32, 2u32, 1u32, 3u32, 3u32)] = ROLE_WALL
+
+    // Non-hollow interior (1, 1, 1) -> exact world (-9, 61, -19).
+    v3[mb_index(1u32, 1u32, 1u32, 3u32, 3u32)] = ROLE_WALL
+    let ri: MbResult = MultiblockSolver.validate(mut solver, spec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -10i32, 60i32, -20i32)
+    assert !ri.valid && ri.err_code == MB_ERR_BAD_INTERIOR
+    assert ri.err_x == -9i32 && ri.err_y == 61i32 && ri.err_z == -19i32
+
+    // Reactor spec allows ROLE_INTERIOR inside.
+    let rspec: MbSpec = MbSpec.hollow_framed_interior(3u32, 18u32)
+    v3[mb_index(1u32, 1u32, 1u32, 3u32, 3u32)] = ROLE_INTERIOR
+    let rr: MbResult = MultiblockSolver.validate(mut solver, rspec, -10i32, 60i32, -20i32, 3u32, 3u32, 3u32, v3.view_of(), -10i32, 60i32, -20i32)
+    assert rr.valid
+
+    // Valid 18x18x18 hollow framed tank inside a 20x20x20 volume with 4 valves.
+    let v18: Vec<u8> = Vec.filled<u8>(8000u64, ROLE_EMPTY)
+    fill_hollow_framed(mut v18, 20u32, 20u32, 20u32, 1u32, 1u32, 1u32, 18u32, 18u32, 18u32)
+    v18[mb_index(5u32, 5u32, 1u32, 20u32, 20u32)] = ROLE_VALVE
+    v18[mb_index(6u32, 5u32, 1u32, 20u32, 20u32)] = ROLE_VALVE
+    v18[mb_index(7u32, 5u32, 1u32, 20u32, 20u32)] = ROLE_VALVE
+    v18[mb_index(8u32, 5u32, 1u32, 20u32, 20u32)] = ROLE_VALVE
+    let r18: MbResult = MultiblockSolver.validate(mut solver, spec, 0i32, 0i32, 0i32, 20u32, 20u32, 20u32, v18.view_of(), 5u32.to_i32(), 5u32.to_i32(), 1i32)
+    assert r18.valid && r18.volume == 5832u32 && r18.interior_vol == 4096u32 && r18.valve_count == 4u32
+
+    // Undersized 2x3x3 rejected, and required valve/controller checks fire.
+    let v2: Vec<u8> = Vec.filled<u8>(18u64, ROLE_FRAME)
+    let ru: MbResult = MultiblockSolver.validate(mut solver, spec, 0i32, 0i32, 0i32, 2u32, 3u32, 3u32, v2.view_of(), 0i32, 0i32, 0i32)
+    assert !ru.valid && ru.err_code == MB_ERR_TOO_SMALL
+    let req_spec: MbSpec = MbSpec.hollow_framed(3u32, 18u32)
+    req_spec.min_valves = 5u32
+    let rmv: MbResult = MultiblockSolver.validate(mut solver, req_spec, 0i32, 0i32, 0i32, 20u32, 20u32, 20u32, v18.view_of(), 1i32, 1i32, 1i32)
+    assert !rmv.valid && rmv.err_code == MB_ERR_MISSING_VALVE
+    req_spec.min_valves = 4u32
+    req_spec.min_controllers = 1u32
+    let rmc: MbResult = MultiblockSolver.validate(mut solver, req_spec, 0i32, 0i32, 0i32, 20u32, 20u32, 20u32, v18.view_of(), 1i32, 1i32, 1i32)
+    assert !rmc.valid && rmc.err_code == MB_ERR_MISSING_CONTROLLER
+
+    // Oversized: attach a frame block at x = 19 -> span 19 > max 18.
+    v18[mb_index(19u32, 1u32, 1u32, 20u32, 20u32)] = ROLE_FRAME
+    let ro: MbResult = MultiblockSolver.validate(mut solver, spec, 0i32, 0i32, 0i32, 20u32, 20u32, 20u32, v18.view_of(), 1i32, 1i32, 1i32)
+    assert !ro.valid && ro.err_code == MB_ERR_TOO_LARGE
+    assert ro.err_x == 19i32 && ro.err_y == 1i32 && ro.err_z == 1i32
+
+    // Solid capacitor bank 4x3x3 and missing interior rejection.
+    let sspec: MbSpec = MbSpec.solid(1u32, 10u32)
+    let vs: Vec<u8> = Vec.filled<u8>(36u64, ROLE_WALL)
+    let rs: MbResult = MultiblockSolver.validate(mut solver, sspec, 14i32, 0i32, 0i32, 4u32, 3u32, 3u32, vs.view_of(), 14i32, 0i32, 0i32)
+    assert rs.valid && rs.volume == 36u32 && rs.interior_vol == 2u32
+    vs[mb_index(2u32, 1u32, 1u32, 4u32, 3u32)] = ROLE_EMPTY
+    let rs_bad: MbResult = MultiblockSolver.validate(mut solver, sspec, 14i32, 0i32, 0i32, 4u32, 3u32, 3u32, vs.view_of(), 14i32, 0i32, 0i32)
+    assert !rs_bad.valid && rs_bad.err_code == MB_ERR_BAD_INTERIOR
+    assert rs_bad.err_x == 16i32 && rs_bad.err_y == 1i32 && rs_bad.err_z == 1i32
+
+    // MbPool: register spanning chunk border (x=14..17 spans cx=0 and cx=1), lookup, overlap, break, unload.
+    let pool: MbPool = MbPool.new()
+    let id1_opt: Option<u32> = MbPool.register(mut pool, 0i32, rs)
+    let .Some(id1) = id1_opt else { assert false; return }
+    assert MbPool.len(pool) == 1u32
+    assert MbPool.register(mut pool, 0i32, rs).is_none()
+    match MbPool.lookup(pool, 0i32, pack_pos(16i32, 1i32, 1i32)) {
+        .Some(found) => { assert found == id1 }
+        .None => { assert false }
+    }
+    let broken: Option<u32> = MbPool.on_block_broken(mut pool, 0i32, pack_pos(14i32, 0i32, 0i32))
+    assert broken is .Some(_)
+    assert MbPool.len(pool) == 0u32
+    assert MbPool.lookup(pool, 0i32, pack_pos(16i32, 1i32, 1i32)).is_none()
+
+    let .Some(id2) = MbPool.register(mut pool, 0i32, rs) else { assert false; return }
+    let inv: Vec<u32> = Vec.new<u32>()
+    let inv_cnt: u32 = MbPool.on_chunk_unloaded(mut pool, 0i32, 1i32, 0i32, mut inv)
+    assert inv_cnt == 1u32 && inv.len() == 1u64 && inv[0u64] == id2
+    assert MbPool.len(pool) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. ChannelRouter: priority, 1000-tick RR fairness, self_feed, 16 channels
+// ---------------------------------------------------------------------------
+
+test "channel_router_priority_rr_self_feed_and_16_channels" {
+    let r: ChannelRouter = ChannelRouter.new()
+    let ext: u32 = ChannelRouter.add_endpoint(mut r, make_ep(0u32, DIR_NORTH, 2u8, MODE_BOTH, 10i16, true, false, true))
+    let low: u32 = ChannelRouter.add_endpoint(mut r, make_ep(1u32, DIR_UP, 2u8, MODE_IN, -32768i16, false, false, true))
+    let mid_a: u32 = ChannelRouter.add_endpoint(mut r, make_ep(2u32, DIR_UP, 2u8, MODE_IN, 10i16, false, false, true))
+    let mid_b: u32 = ChannelRouter.add_endpoint(mut r, make_ep(3u32, DIR_UP, 2u8, MODE_IN, 10i16, false, false, true))
+    let mid_c: u32 = ChannelRouter.add_endpoint(mut r, make_ep(4u32, DIR_UP, 2u8, MODE_IN, 10i16, false, false, true))
+    let high: u32 = ChannelRouter.add_endpoint(mut r, make_ep(5u32, DIR_UP, 2u8, MODE_IN, 32767i16, false, false, true))
+    let disabled: u32 = ChannelRouter.add_endpoint(mut r, make_ep(6u32, DIR_UP, 2u8, MODE_IN, 32767i16, false, false, false))
+    let same_node_other_face: u32 = ChannelRouter.add_endpoint(mut r, make_ep(0u32, DIR_SOUTH, 2u8, MODE_IN, -5i16, false, false, true))
+    let other_ch: u32 = ChannelRouter.add_endpoint(mut r, make_ep(7u32, DIR_UP, 3u8, MODE_IN, 32767i16, false, false, true))
+    let _: u32 = disabled
+    let _: u32 = other_ch
+    ChannelRouter.rebuild(mut r)
+
+    let out: [u32; 8] = [0u32; 8]
+    let counts: [u32; 3] = [0u32; 3]
+    let tick: u32 = 0u32
+    while tick < 999u32 {
+        let got: u32 = ChannelRouter.plan_routes(mut r, ext, mut out)
+        // high + (mid_a, mid_b, mid_c) + same_node_other_face + low = 6 (ext excluded by self_feed=false).
+        assert got == 6u32
+        assert out[0u64] == high
+        assert out[4u64] == same_node_other_face
+        assert out[5u64] == low
+        if out[1u64] == mid_a {
+            counts[0u64] += 1u32
+        } else if out[1u64] == mid_b {
+            counts[1u64] += 1u32
+        } else if out[1u64] == mid_c {
+            counts[2u64] += 1u32
+        } else {
+            assert false
+        }
+        tick += 1u32
+    }
+    // Exact 1:1:1 fairness even with self_feed endpoint present in the same priority tier!
+    assert counts[0u64] == 333u32 && counts[1u64] == 333u32 && counts[2u64] == 333u32
+
+    // 4-way exact fairness over 1,000 ticks (250 each).
+    let r4: ChannelRouter = ChannelRouter.new()
+    let e4: u32 = ChannelRouter.add_endpoint(mut r4, make_ep(10u32, DIR_EAST, 0u8, MODE_OUT, 0i16, true, false, true))
+    let t0: u32 = ChannelRouter.add_endpoint(mut r4, make_ep(11u32, DIR_WEST, 0u8, MODE_IN, 0i16, false, false, true))
+    let t1: u32 = ChannelRouter.add_endpoint(mut r4, make_ep(12u32, DIR_WEST, 0u8, MODE_IN, 0i16, false, false, true))
+    let t2: u32 = ChannelRouter.add_endpoint(mut r4, make_ep(13u32, DIR_WEST, 0u8, MODE_IN, 0i16, false, false, true))
+    let t3: u32 = ChannelRouter.add_endpoint(mut r4, make_ep(14u32, DIR_WEST, 0u8, MODE_IN, 0i16, false, false, true))
+    ChannelRouter.rebuild(mut r4)
+    let c4: [u32; 4] = [0u32; 4]
+    let k: u32 = 0u32
+    while k < 1000u32 {
+        let got: u32 = ChannelRouter.plan_routes(mut r4, e4, mut out)
+        assert got == 4u32
+        if out[0u64] == t0 { c4[0u64] += 1u32 }
+        else if out[0u64] == t1 { c4[1u64] += 1u32 }
+        else if out[0u64] == t2 { c4[2u64] += 1u32 }
+        else if out[0u64] == t3 { c4[3u64] += 1u32 }
+        else { assert false }
+        k += 1u32
+    }
+    assert c4[0u64] == 250u32 && c4[1u64] == 250u32 && c4[2u64] == 250u32 && c4[3u64] == 250u32
+
+    // Enable self_feed -> ext is now included in the route list.
+    assert ChannelRouter.set_endpoint(mut r, ext, make_ep(0u32, DIR_NORTH, 2u8, MODE_BOTH, 10i16, false, true, true))
+    ChannelRouter.rebuild(mut r)
+    let got_sf: u32 = ChannelRouter.plan_routes(mut r, ext, mut out)
+    assert got_sf == 7u32
+    assert out[1u64] == ext
+
+    // 16-channel isolation.
+    let r16: ChannelRouter = ChannelRouter.new()
+    let ch: u8 = 0u8
+    while ch < 16u8 {
+        let _: u32 = ChannelRouter.add_endpoint(mut r16, make_ep(ch.to_u32(), DIR_UP, ch, MODE_OUT, 0i16, false, false, true))
+        let _: u32 = ChannelRouter.add_endpoint(mut r16, make_ep(ch.to_u32() + 100u32, DIR_DOWN, ch, MODE_IN, 0i16, false, false, true))
+        ch += 1u8
+    }
+    ChannelRouter.rebuild(mut r16)
+    let ch2: u32 = 0u32
+    while ch2 < 16u32 {
+        let got: u32 = ChannelRouter.plan_routes(mut r16, ch2 * 2u32, mut out)
+        assert got == 1u32 && out[0u64] == ch2 * 2u32 + 1u32
+        ch2 += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. RedstoneNet: 16-channel OR-max & cyclic termination + zero-alloc budget
+// ---------------------------------------------------------------------------
+
+test "redstone_net_cyclic_and_zero_alloc_budget" {
+    // Component A: 4-node cycle (0-1-2-3-0) + self-loop on 0. Component B: isolated node 4.
+    let edges: Vec<CsrEdge> = Vec.new<CsrEdge>()
+    edges.push(CsrEdge { src: 0u32, dst: 1u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 1u32, dst: 0u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 1u32, dst: 2u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 2u32, dst: 1u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 2u32, dst: 3u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 3u32, dst: 2u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 3u32, dst: 0u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 0u32, dst: 3u32, w: 1u32, flags: 0u16 })
+    edges.push(CsrEdge { src: 0u32, dst: 0u32, w: 1u32, flags: 0u16 })
+    let g: CsrGraph = CsrGraph.from_edges(5u32, edges.view_of())
+    CsrGraph.compute_components(mut g)
+    assert g.comp_count == 2u32
+
+    let rn: RedstoneNet = RedstoneNet.new(5u32, 2u32)
+    RedstoneNet.set_input(mut rn, 0u32, 3u8, 7u8)
+    RedstoneNet.set_input(mut rn, 2u32, 3u8, 12u8)
+    RedstoneNet.set_input(mut rn, 3u32, 15u8, 99u8)
+    RedstoneNet.set_input(mut rn, 4u32, 3u8, 5u8)
+    RedstoneNet.evaluate(mut rn, g)
+
+    assert RedstoneNet.read_node(rn, g, 1u32, 3u8) == 12u8
+    assert RedstoneNet.read_node(rn, g, 1u32, 15u8) == 15u8
+    assert RedstoneNet.read_node(rn, g, 1u32, 0u8) == 0u8
+    assert RedstoneNet.read_node(rn, g, 4u32, 3u8) == 5u8
+    assert RedstoneNet.node_mask(rn, g, 1u32) == ((1u16 << 3u16) | (1u16 << 15u16))
+    let bundle: [u8; 16] = RedstoneNet.read_component_bundle(rn, g.comp_id[0u64])
+    assert bundle[3u64] == 12u8 && bundle[15u64] == 15u8
+
+    // Clearing inputs drops cycle output immediately to 0 (no self-latching).
+    RedstoneNet.clear_inputs(mut rn)
+    RedstoneNet.evaluate(mut rn, g)
+    assert RedstoneNet.read_node(rn, g, 1u32, 3u8) == 0u8
+    assert RedstoneNet.node_mask(rn, g, 1u32) == 0u16
+
+    // Zero-allocation budget check covering spatial.get, each_neighbor_6, plan_routes, RedstoneNet.evaluate.
+    let spatial: ChunkSpatialIndex = ChunkSpatialIndex.new(8u64)
+    let qpos: u64 = pack_pos(5i32, 64i32, 5i32)
+    let bpos: u64 = pack_pos(15i32, 64i32, 15i32)
+    let _: Option<u32> = ChunkSpatialIndex.insert(mut spatial, 0i32, qpos, 11u32)
+    let _: Option<u32> = ChunkSpatialIndex.insert(mut spatial, 0i32, offset_pos(qpos, DIR_EAST), 12u32)
+    let _: Option<u32> = ChunkSpatialIndex.insert(mut spatial, 0i32, bpos, 21u32)
+    let _: Option<u32> = ChunkSpatialIndex.insert(mut spatial, 0i32, offset_pos(bpos, DIR_EAST), 22u32)
+
+    let router: ChannelRouter = ChannelRouter.new()
+    let ext: u32 = ChannelRouter.add_endpoint(mut router, make_ep(0u32, DIR_UP, 0u8, MODE_OUT, 0i16, true, false, true))
+    let _: u32 = ChannelRouter.add_endpoint(mut router, make_ep(1u32, DIR_DOWN, 0u8, MODE_IN, 5i16, false, false, true))
+    let _: u32 = ChannelRouter.add_endpoint(mut router, make_ep(2u32, DIR_DOWN, 0u8, MODE_IN, 5i16, false, false, true))
+    ChannelRouter.rebuild(mut router)
+
+    RedstoneNet.set_input(mut rn, 0u32, 3u8, 9u8)
+    let nb_out: [u64; 6] = [0u64; 6]
+    let route_out: [u32; 4] = [0u32; 4]
+    let total: u64 = zero_alloc_hot_paths(spatial, mut router, mut rn, g, mut nb_out, mut route_out, qpos, bpos, ext)
+    assert total == 32u64 * (11u64 + 1u64 + 1u64 + 2u64 + 9u64)
+}

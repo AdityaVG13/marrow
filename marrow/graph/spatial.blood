@@ -1,0 +1,481 @@
+namespace graph
+
+priv const MIN_BUCKET_CAP: u64 = 8u64
+priv const MIN_OUTER_CAP: u64 = 8u64
+
+priv fn next_pow2_u64(n: u64, min_cap: u64) -> u64 {
+    let cap: u64 = min_cap
+    while cap < n && cap < 0x4000000000000000u64 {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn needs_grow(count: u32, cap: u64) -> bool {
+    if cap == 0u64 {
+        return true
+    }
+    (count.to_u64() + 1u64) * 10u64 > cap * 7u64
+}
+
+priv fn pop_u32_or(mut v: Vec<u32>, fallback: u32) -> u32 {
+    try { v.pop()? } catch { std.NotFound { .. } => fallback }
+}
+
+/// Per-chunk open-addressed hash table storing `pos -> dense_slot` with backward-shift deletion.
+pub struct ChunkBucket {
+    /// Occupancy flag per slot (`0` empty, `1` occupied).
+    pub occ: Vec<u8>
+    /// Packed block position per slot.
+    pub keys: Vec<u64>
+    /// Dense slot payload per slot.
+    pub vals: Vec<u32>
+    /// Number of occupied entries inside this chunk bucket.
+    pub count: u32
+    /// Whether this chunk is currently marked loaded.
+    pub loaded: bool
+}
+
+priv fn bucket_empty() -> ChunkBucket {
+    ChunkBucket {
+        occ: Vec.new<u8>()
+        keys: Vec.new<u64>()
+        vals: Vec.new<u32>()
+        count: 0u32
+        loaded: false
+    }
+}
+
+priv fn bucket_rehash(mut b: ChunkBucket, new_cap: u64) {
+    let cap: u64 = next_pow2_u64(new_cap, MIN_BUCKET_CAP)
+    let mask: u64 = cap - 1u64
+    let new_occ: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let new_keys: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let new_vals: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+
+    let old_cap: u64 = b.occ.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if b.occ[i] != 0u8 {
+            let k: u64 = b.keys[i]
+            let v: u32 = b.vals[i]
+            let slot: u64 = mix_u64(k) & mask
+            while new_occ[slot] != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            new_occ[slot] = 1u8
+            new_keys[slot] = k
+            new_vals[slot] = v
+        }
+        i += 1u64
+    }
+    b.occ = move new_occ
+    b.keys = move new_keys
+    b.vals = move new_vals
+}
+
+priv fn bucket_get(b: ChunkBucket, pos: u64) -> Option<u32> {
+    let cap: u64 = b.occ.len()
+    if cap == 0u64 || b.count == 0u32 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = mix_u64(pos) & mask
+    while b.occ[slot] != 0u8 {
+        if b.keys[slot] == pos {
+            return .Some(b.vals[slot])
+        }
+        slot = (slot + 1u64) & mask
+    }
+    .None
+}
+
+priv fn bucket_insert(mut b: ChunkBucket, pos: u64, val: u32) -> Option<u32> {
+    let cap: u64 = b.occ.len()
+    if cap > 0u64 && b.count > 0u32 {
+        let mask: u64 = cap - 1u64
+        let probe: u64 = mix_u64(pos) & mask
+        while b.occ[probe] != 0u8 {
+            if b.keys[probe] == pos {
+                let prev: u32 = b.vals[probe]
+                b.vals[probe] = val
+                return .Some(prev)
+            }
+            probe = (probe + 1u64) & mask
+        }
+    }
+    if needs_grow(b.count, cap) {
+        let grow_to: u64 = if cap == 0u64 { MIN_BUCKET_CAP } else { cap << 1u64 }
+        bucket_rehash(mut b, grow_to)
+    }
+    let cur_cap: u64 = b.occ.len()
+    let mask: u64 = cur_cap - 1u64
+    let slot: u64 = mix_u64(pos) & mask
+    while b.occ[slot] != 0u8 {
+        slot = (slot + 1u64) & mask
+    }
+    b.occ[slot] = 1u8
+    b.keys[slot] = pos
+    b.vals[slot] = val
+    b.count += 1u32
+    .None
+}
+
+priv fn bucket_remove(mut b: ChunkBucket, pos: u64) -> Option<u32> {
+    let cap: u64 = b.occ.len()
+    if cap == 0u64 || b.count == 0u32 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = mix_u64(pos) & mask
+    while b.occ[slot] != 0u8 {
+        if b.keys[slot] == pos {
+            let removed: u32 = b.vals[slot]
+            // Backward-shift deletion preserves probe invariants with zero tombstones.
+            let hole: u64 = slot
+            let cur: u64 = (hole + 1u64) & mask
+            while b.occ[cur] != 0u8 {
+                let home: u64 = mix_u64(b.keys[cur]) & mask
+                let dist_cur: u64 = (cur + cap - home) & mask
+                let dist_hole: u64 = (hole + cap - home) & mask
+                if dist_hole < dist_cur {
+                    b.keys[hole] = b.keys[cur]
+                    b.vals[hole] = b.vals[cur]
+                    b.occ[hole] = 1u8
+                    hole = cur
+                }
+                cur = (cur + 1u64) & mask
+            }
+            b.occ[hole] = 0u8
+            b.count -= 1u32
+            return .Some(removed)
+        }
+        slot = (slot + 1u64) & mask
+    }
+    .None
+}
+
+priv fn bucket_clear_for_reuse(mut b: ChunkBucket) {
+    let cap: u64 = b.occ.len()
+    let i: u64 = 0u64
+    while i < cap {
+        b.occ[i] = 0u8
+        i += 1u64
+    }
+    b.count = 0u32
+    b.loaded = false
+}
+
+/// Dimension- and chunk-bucketed open-addressed spatial index mapping `(dim, pos) -> dense_slot`.
+///
+/// Uses backward-shift deletion on both the outer chunk directory and inner per-chunk tables so
+/// probe chains never degrade from tombstones, and supports fast chunk-level iteration and
+/// loaded-state tracking without deleting unloaded entries.
+pub struct ChunkSpatialIndex {
+    /// Outer directory occupancy flags (`0` empty, `1` occupied).
+    pub dir_occ: Vec<u8>
+    /// Outer directory dimension ID per slot.
+    pub dir_dim: Vec<i32>
+    /// Outer directory packed chunk key per slot.
+    pub dir_chunk: Vec<u64>
+    /// Outer directory handle into `buckets` per slot.
+    pub dir_bucket: Vec<u32>
+    /// Pool of per-chunk hash buckets.
+    pub buckets: Vec<ChunkBucket>
+    /// Free list of recycled bucket indices inside `buckets`.
+    pub free_buckets: Vec<u32>
+    /// Number of active chunk buckets in the outer directory.
+    pub active_chunks: u32
+    /// Total number of `(dim, pos) -> slot` entries across all chunks.
+    pub total_entries: u32
+}
+
+/// Creates an empty `ChunkSpatialIndex` sized for approximately `initial_chunks` chunks.
+pub fn ChunkSpatialIndex.new(initial_chunks: u64) -> ChunkSpatialIndex {
+    let want: u64 = if initial_chunks == 0u64 {
+        MIN_OUTER_CAP
+    } else {
+        next_pow2_u64((initial_chunks * 10u64) / 7u64 + 1u64, MIN_OUTER_CAP)
+    }
+    ChunkSpatialIndex {
+        dir_occ: Vec.filled<u8>(want, 0u8)
+        dir_dim: Vec.filled<i32>(want, 0i32)
+        dir_chunk: Vec.filled<u64>(want, 0u64)
+        dir_bucket: Vec.filled<u32>(want, 0u32)
+        buckets: Vec.with_capacity<ChunkBucket>(if initial_chunks > 0u64 { initial_chunks } else { 4u64 })
+        free_buckets: Vec.new<u32>()
+        active_chunks: 0u32
+        total_entries: 0u32
+    }
+}
+
+priv fn dir_rehash(mut idx: ChunkSpatialIndex, new_cap: u64) {
+    let cap: u64 = next_pow2_u64(new_cap, MIN_OUTER_CAP)
+    let mask: u64 = cap - 1u64
+    let new_occ: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let new_dim: Vec<i32> = Vec.filled<i32>(cap, 0i32)
+    let new_chunk: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let new_bucket: Vec<u32> = Vec.filled<u32>(cap, 0u32)
+
+    let old_cap: u64 = idx.dir_occ.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if idx.dir_occ[i] != 0u8 {
+            let d: i32 = idx.dir_dim[i]
+            let ck: u64 = idx.dir_chunk[i]
+            let bh: u32 = idx.dir_bucket[i]
+            let slot: u64 = hash_chunk(d, ck) & mask
+            while new_occ[slot] != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            new_occ[slot] = 1u8
+            new_dim[slot] = d
+            new_chunk[slot] = ck
+            new_bucket[slot] = bh
+        }
+        i += 1u64
+    }
+    idx.dir_occ = move new_occ
+    idx.dir_dim = move new_dim
+    idx.dir_chunk = move new_chunk
+    idx.dir_bucket = move new_bucket
+}
+
+priv fn dir_find_slot(idx: ChunkSpatialIndex, dim: i32, ck: u64) -> Option<u64> {
+    let cap: u64 = idx.dir_occ.len()
+    if cap == 0u64 || idx.active_chunks == 0u32 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = hash_chunk(dim, ck) & mask
+    while idx.dir_occ[slot] != 0u8 {
+        if idx.dir_dim[slot] == dim && idx.dir_chunk[slot] == ck {
+            return .Some(slot)
+        }
+        slot = (slot + 1u64) & mask
+    }
+    .None
+}
+
+priv fn dir_find_or_create_bucket(mut idx: ChunkSpatialIndex, dim: i32, ck: u64) -> u32 {
+    match dir_find_slot(idx, dim, ck) {
+        .Some(slot) => { return idx.dir_bucket[slot] }
+        .None => {}
+    }
+    let cap: u64 = idx.dir_occ.len()
+    if needs_grow(idx.active_chunks, cap) {
+        let grow_to: u64 = if cap == 0u64 { MIN_OUTER_CAP } else { cap << 1u64 }
+        dir_rehash(mut idx, grow_to)
+    }
+    let bh: u32 = if idx.free_buckets.len() > 0u64 {
+        let reused: u32 = pop_u32_or(mut idx.free_buckets, 0u32)
+        bucket_clear_for_reuse(mut idx.buckets[reused.to_u64()])
+        reused
+    } else {
+        let fresh: u32 = idx.buckets.len().to_u32()
+        idx.buckets.push(bucket_empty())
+        fresh
+    }
+    let cur_cap: u64 = idx.dir_occ.len()
+    let mask: u64 = cur_cap - 1u64
+    let slot: u64 = hash_chunk(dim, ck) & mask
+    while idx.dir_occ[slot] != 0u8 {
+        slot = (slot + 1u64) & mask
+    }
+    idx.dir_occ[slot] = 1u8
+    idx.dir_dim[slot] = dim
+    idx.dir_chunk[slot] = ck
+    idx.dir_bucket[slot] = bh
+    idx.active_chunks += 1u32
+    bh
+}
+
+priv fn dir_evict_slot(mut idx: ChunkSpatialIndex, found_slot: u64) {
+    let cap: u64 = idx.dir_occ.len()
+    let mask: u64 = cap - 1u64
+    let bh: u32 = idx.dir_bucket[found_slot]
+    bucket_clear_for_reuse(mut idx.buckets[bh.to_u64()])
+    idx.free_buckets.push(bh)
+
+    let hole: u64 = found_slot
+    let cur: u64 = (hole + 1u64) & mask
+    while idx.dir_occ[cur] != 0u8 {
+        let home: u64 = hash_chunk(idx.dir_dim[cur], idx.dir_chunk[cur]) & mask
+        let dist_cur: u64 = (cur + cap - home) & mask
+        let dist_hole: u64 = (hole + cap - home) & mask
+        if dist_hole < dist_cur {
+            idx.dir_dim[hole] = idx.dir_dim[cur]
+            idx.dir_chunk[hole] = idx.dir_chunk[cur]
+            idx.dir_bucket[hole] = idx.dir_bucket[cur]
+            idx.dir_occ[hole] = 1u8
+            hole = cur
+        }
+        cur = (cur + 1u64) & mask
+    }
+    idx.dir_occ[hole] = 0u8
+    idx.active_chunks -= 1u32
+}
+
+/// Inserts or replaces the mapping `(dim, pos) -> dense_slot`.
+/// Returns `.Some(previous_slot)` when overwriting an existing entry, or `.None` when newly inserted.
+pub fn ChunkSpatialIndex.insert(mut idx: ChunkSpatialIndex, dim: i32, pos: u64, dense_slot: u32) -> Option<u32> {
+    let ck: u64 = pos_chunk(pos)
+    let bh: u32 = dir_find_or_create_bucket(mut idx, dim, ck)
+    let prev: Option<u32> = bucket_insert(mut idx.buckets[bh.to_u64()], pos, dense_slot)
+    if prev.is_none() {
+        idx.total_entries += 1u32
+    }
+    prev
+}
+
+/// Removes `(dim, pos)` from the index using backward-shift deletion.
+/// Returns `.Some(removed_slot)` if present, or `.None` if absent.
+/// Empty chunk buckets that are also unloaded are automatically evicted and recycled.
+pub fn ChunkSpatialIndex.remove(mut idx: ChunkSpatialIndex, dim: i32, pos: u64) -> Option<u32> {
+    let ck: u64 = pos_chunk(pos)
+    let .Some(dslot) = dir_find_slot(idx, dim, ck) else {
+        return .None
+    }
+    let bh: u64 = idx.dir_bucket[dslot].to_u64()
+    let removed: Option<u32> = bucket_remove(mut idx.buckets[bh], pos)
+    if removed.is_some() {
+        idx.total_entries -= 1u32
+        if idx.buckets[bh].count == 0u32 && !idx.buckets[bh].loaded {
+            dir_evict_slot(mut idx, dslot)
+        }
+    }
+    removed
+}
+
+/// Looks up the dense slot stored at `(dim, pos)` with zero heap allocations.
+pub fn ChunkSpatialIndex.get(idx: ChunkSpatialIndex, dim: i32, pos: u64) -> Option<u32> {
+    let ck: u64 = pos_chunk(pos)
+    let .Some(dslot) = dir_find_slot(idx, dim, ck) else {
+        return .None
+    }
+    let bh: u64 = idx.dir_bucket[dslot].to_u64()
+    bucket_get(idx.buckets[bh], pos)
+}
+
+/// Returns the total number of stored `(dim, pos)` entries across all dimensions and chunks.
+pub fn ChunkSpatialIndex.len(idx: ChunkSpatialIndex) -> u32 {
+    idx.total_entries
+}
+
+/// Returns the number of currently tracked chunk buckets (occupied or marked loaded).
+pub fn ChunkSpatialIndex.chunk_count(idx: ChunkSpatialIndex) -> u32 {
+    idx.active_chunks
+}
+
+/// Sets the loaded flag for chunk `(dim, cx, cz)` without discarding stored entries.
+/// Unloaded chunks with zero remaining entries are evicted and recycled.
+pub fn ChunkSpatialIndex.mark_chunk_loaded(
+    mut idx: ChunkSpatialIndex,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    loaded: bool,
+) {
+    let ck: u64 = pack_chunk(cx, cz)
+    if loaded {
+        let bh: u32 = dir_find_or_create_bucket(mut idx, dim, ck)
+        idx.buckets[bh.to_u64()].loaded = true
+    } else {
+        match dir_find_slot(idx, dim, ck) {
+            .Some(dslot) => {
+                let bh: u64 = idx.dir_bucket[dslot].to_u64()
+                idx.buckets[bh].loaded = false
+                if idx.buckets[bh].count == 0u32 {
+                    dir_evict_slot(mut idx, dslot)
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Returns `true` when chunk `(dim, cx, cz)` is currently marked loaded.
+pub fn ChunkSpatialIndex.is_chunk_loaded(idx: ChunkSpatialIndex, dim: i32, cx: i32, cz: i32) -> bool {
+    let ck: u64 = pack_chunk(cx, cz)
+    let .Some(dslot) = dir_find_slot(idx, dim, ck) else {
+        return false
+    }
+    idx.buckets[idx.dir_bucket[dslot].to_u64()].loaded
+}
+
+/// Clears `out` and appends every dense slot stored inside chunk `(dim, cx, cz)`.
+pub fn ChunkSpatialIndex.collect_chunk_slots(
+    idx: ChunkSpatialIndex,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    let ck: u64 = pack_chunk(cx, cz)
+    let .Some(dslot) = dir_find_slot(idx, dim, ck) else {
+        return
+    }
+    let bh: u64 = idx.dir_bucket[dslot].to_u64()
+    let cap: u64 = idx.buckets[bh].occ.len()
+    let i: u64 = 0u64
+    while i < cap {
+        if idx.buckets[bh].occ[i] != 0u8 {
+            out.push(idx.buckets[bh].vals[i])
+        }
+        i += 1u64
+    }
+}
+
+/// Probes all 6 cardinal neighbors of `(dim, pos)` with zero heap allocations.
+///
+/// Writes each found neighbor as `pack_dir_slot(dir, slot)` into `out_dirs_and_slots` in
+/// ascending direction order (`DIR_DOWN..DIR_EAST`) and returns the number of entries written.
+pub fn ChunkSpatialIndex.each_neighbor_6(
+    idx: ChunkSpatialIndex,
+    dim: i32,
+    pos: u64,
+    mut out_dirs_and_slots: [u64; 6],
+) -> u32 {
+    let (x, y, z) = unpack_pos(pos)
+    let lx: i32 = x & 15i32
+    let lz: i32 = z & 15i32
+    let written: u32 = 0u32
+
+    // Interior fast path: all 6 neighbors live in the same chunk bucket.
+    if lx > 0i32 && lx < 15i32 && lz > 0i32 && lz < 15i32 {
+        let ck: u64 = pack_chunk(block_to_chunk(x), block_to_chunk(z))
+        let .Some(dslot) = dir_find_slot(idx, dim, ck) else {
+            return 0u32
+        }
+        let bh: u64 = idx.dir_bucket[dslot].to_u64()
+        let d: u8 = 0u8
+        while d < DIR_COUNT {
+            let np: u64 = pack_pos(x + dir_dx(d), y + dir_dy(d), z + dir_dz(d))
+            match bucket_get(idx.buckets[bh], np) {
+                .Some(slot) => {
+                    out_dirs_and_slots[written.to_u64()] = pack_dir_slot(d, slot)
+                    written += 1u32
+                }
+                .None => {}
+            }
+            d += 1u8
+        }
+        return written
+    }
+
+    // Border path: resolve across adjacent chunks when crossing a 16-block boundary.
+    let d: u8 = 0u8
+    while d < DIR_COUNT {
+        let np: u64 = pack_pos(x + dir_dx(d), y + dir_dy(d), z + dir_dz(d))
+        match ChunkSpatialIndex.get(idx, dim, np) {
+            .Some(slot) => {
+                out_dirs_and_slots[written.to_u64()] = pack_dir_slot(d, slot)
+                written += 1u32
+            }
+            .None => {}
+        }
+        d += 1u8
+    }
+    written
+}
