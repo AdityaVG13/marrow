@@ -65,6 +65,10 @@ try {
   Get-ChildItem -Path $sdkDir -Directory -Recurse -Filter "build" -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
+  Write-Host "Running marrow sdk install into $sdkDir..."
+  & $dest sdk install --from $repo --dest $sdkDir
+  if ($LASTEXITCODE -ne 0) { throw "marrow sdk install failed" }
+
   $dllTmp = Join-Path $tmp "marrow.dll"
   $dllDest = Join-Path $libDir "marrow.dll"
   $dllInstalled = $false
@@ -86,9 +90,11 @@ try {
 
   $agentInstalled = $false
   $javacPath = $null
-  if ($env:JAVA_HOME) {
-    $candidate = Join-Path $env:JAVA_HOME "bin\javac.exe"
-    if (Test-Path $candidate) { $javacPath = $candidate }
+  foreach ($javaRoot in @($env:MARROW_JDK25_HOME, $env:JAVA_HOME)) {
+    if ($javaRoot -and -not $javacPath) {
+      $candidate = Join-Path $javaRoot "bin\javac.exe"
+      if (Test-Path $candidate) { $javacPath = $candidate }
+    }
   }
   if (-not $javacPath) {
     $javacCmd = Get-Command javac -ErrorAction SilentlyContinue
@@ -112,24 +118,26 @@ try {
   }
 
   if ($javaMajor -ge 25) {
-    Write-Host "Building Java host agent (marrow-agent.jar)..."
-    $hostBuild = Join-Path $repo "host\build.ps1"
+    Write-Host "Building unified Java host agent (marrow-agent-core.jar + marrow-bridge-core.jar)..."
+    $hostBuild = Join-Path $repo "host\src\build-core.ps1"
     $psExe = (Get-Process -Id $PID).Path
-    & $psExe -NoProfile -ExecutionPolicy Bypass -File $hostBuild
-    $builtAgent = Join-Path $repo "host\build\marrow-agent.jar"
-    $builtBridge = Join-Path $repo "host\build\marrow-bridge.jar"
-    if ($LASTEXITCODE -eq 0 -and (Test-Path $builtAgent)) {
-      Copy-Item -Force $builtAgent (Join-Path $libDir "marrow-agent.jar")
-      if (Test-Path $builtBridge) {
-        Copy-Item -Force $builtBridge (Join-Path $libDir "marrow-bridge.jar")
+    try {
+      & $psExe -NoProfile -ExecutionPolicy Bypass -File $hostBuild
+      $builtAgent = Join-Path $repo "host\build\marrow-agent-core.jar"
+      $builtBridge = Join-Path $repo "host\build\marrow-bridge-core.jar"
+      if ($LASTEXITCODE -eq 0 -and (Test-Path $builtAgent) -and (Test-Path $builtBridge)) {
+        Copy-Item -Force $builtAgent (Join-Path $libDir "marrow-agent-core.jar")
+        Copy-Item -Force $builtBridge (Join-Path $libDir "marrow-bridge-core.jar")
+        $agentInstalled = $true
+      } else {
+        Write-Warning "Could not build marrow-agent-core.jar and marrow-bridge-core.jar. Build them later with: `"$sdkDir\host\src\build-core.ps1`" and copy host\build\marrow-agent-core.jar and host\build\marrow-bridge-core.jar to `"$libDir`"."
       }
-      $agentInstalled = $true
-    } else {
-      Write-Warning "Could not build marrow-agent.jar. Build it later with: `"$sdkDir\host\build.ps1`" and copy host\build\marrow-agent.jar to `"$libDir`"."
+    } catch {
+      Write-Warning "Could not build marrow-agent-core.jar and marrow-bridge-core.jar: $($_.Exception.Message)"
     }
   } else {
     $foundDesc = if ($javaMajor -gt 0) { "JDK $javaMajor" } else { "none" }
-    Write-Warning "JDK 25 not found (detected: $foundDesc); skipped marrow-agent.jar. Install JDK 25, run `"$sdkDir\host\build.ps1`", and copy host\build\marrow-agent.jar to `"$libDir`"."
+    Write-Warning "JDK 25 not found (detected: $foundDesc); skipped marrow-agent-core.jar and marrow-bridge-core.jar. Install JDK 25, run `"$sdkDir\host\src\build-core.ps1`", and copy host\build\marrow-agent-core.jar and host\build\marrow-bridge-core.jar to `"$libDir`"."
   }
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -148,7 +156,7 @@ try {
   Write-Host "Installed $ver"
   Write-Host "  CLI: $dest"
   Write-Host "  SDK: $sdkDir"
-  Write-Host "  Lib: $libDir (marrow.dll: $(if ($dllInstalled) { 'installed' } else { 'skipped' }), marrow-agent.jar: $(if ($agentInstalled) { 'installed' } else { 'skipped' }))"
+  Write-Host "  Lib: $libDir (marrow.dll: $(if ($dllInstalled) { 'installed' } else { 'skipped' }), marrow-agent-core.jar + marrow-bridge-core.jar: $(if ($agentInstalled) { 'installed' } else { 'skipped' }))"
   Write-Host "Run 'marrow doctor' to verify your environment."
 } finally {
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp

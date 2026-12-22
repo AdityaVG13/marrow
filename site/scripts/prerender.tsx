@@ -44,6 +44,7 @@ const CLI_COMMANDS = [
   "parity",
   "snapshot",
   "sdk",
+  "gen-200-mods",
   "docs",
   "arena-init",
   "launch-plan",

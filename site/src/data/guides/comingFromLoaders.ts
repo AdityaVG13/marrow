@@ -415,7 +415,7 @@ test "send_toggle queues payload in SimHost" {
     short: "Coming from Fabric",
     readTime: "5 min",
     summary:
-      "Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 5-service SDK.",
+      "Translate Fabric entrypoints, fabric.mod.json, Registry.register, HUD and tick callbacks, 81,000-droplet Transfer API math, and networking into Marrow's 11-service capability-split SDK v2.",
     blocks: [
       {
         type: "p",
@@ -423,7 +423,7 @@ test "send_toggle queues payload in SimHost" {
       },
       {
         type: "p",
-        text: "If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against five focused services (`Host`, `Ui`, `World`, `Data`, `Gpu`) and get built-in live reload without restarting Minecraft.",
+        text: "If you like Fabric because it stays small and explicit, Marrow will feel familiar right away. Marrow even shares Fabric Transfer API's exact **81,000** fluid units per bucket. Instead of separate Fabric API modules and Loom/Mixin glue, you write against Marrow's 11-service capability-split SDK v2 (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`) and get built-in live reload without restarting Minecraft.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -440,19 +440,25 @@ test "send_toggle queues payload in SimHost" {
           ["Loom + IDE hotswap", "`marrow dev` (fast native reload)", "Rebuilds one shadow-copied mod library on save and restores serialized state."],
         ],
       },
-      { type: "h2", id: "five-services", text: "1. The five services in marrow" },
+      { type: "h2", id: "sdk-v2-services", text: "1. The 11-service capability-split SDK v2" },
       {
         type: "p",
-        text: "Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in one of five services imported from `marrow`. Declare only the services a function calls inside `needs { ... }`:",
+        text: "Instead of hunting across dozens of Fabric API callback interfaces, every runtime capability lives in Marrow's 11-service capability-split SDK v2 imported from `marrow`. Declare only the services a function calls inside `needs { ... }` so read-only queries never gain write or admin access (legacy `Host`, `Ui`, `World`, `Data`, and `Gpu` aliases remain in `marrow` for older examples; new mods should use these 11 split services):",
       },
       {
         type: "list",
         items: [
-          "`marrow.Host`: frame index, `dt`, player position and angles, key/mouse input, slash commands, targeted networking, assets, config, logs, and mod inspection.",
-          "`marrow.Ui`: 8 starter widgets (`panel`, `tab`, `button`, `slider`, `toggle`, `text`, `input`, `plot`) plus 12 low-level primitives (`surface`, `slot`, `item`, layers, clips, tooltips).",
-          "`marrow.World`: dimension-aware blocks, raycasts, redstone, weather (`rain`, `thunder`, `time01`), chunk forcing, storage ports, players, entities, save blobs, audio, and particles.",
-          "`marrow.Data`: read-only lookups over the fused `.clot` pack (`find_block`, `find_item`, `find_fluid`, `tag_has`, `recipe_count`, `localize`).",
-          "`marrow.Gpu`: viewport size, `set_fov`, detached `set_camera`, dynamic textures, instanced 3D meshes, beams, dirty chunks, and PBR material hints.",
+          "`marrow.Core`: always-granted timing, Minecraft version, host capabilities, logging, mod metadata, and deterministic RNG seed queries.",
+          "`marrow.Input`: keyboard, pointer, scroll, typed characters, and active modifier key queries.",
+          "`marrow.Assets`: read-only `.clot` pack asset reads, localization lookup, and asset existence probes.",
+          "`marrow.Net`: framed channel messaging across server, player, and chunk-tracking scopes.",
+          "`marrow.Admin`: privileged host command execution, weather, world time, and server broadcast control.",
+          "`marrow.UiV2`: capability-safe 2D UI service with 16 kit primitives plus clip, layer, tooltip, and composition helpers.",
+          "`marrow.GpuV2`: rendering, viewport, FOV and camera overrides, textures, instanced meshes, skeletal bones, particles, lines, and beams.",
+          "`marrow.WorldRead`: read-only dimension-aware world queries, raycasts, lighting, entity bounds, player lists, and inventory slot reads.",
+          "`marrow.WorldWrite`: mutating world, entity, damage, sound, player inventory, storage transfer, chunk-section dirtying, and screen operations.",
+          "`marrow.Save`: per-world opaque blob persistence, dirty marking, and string configuration reads and writes.",
+          "`marrow.DataV2`: read-only tag membership, recipe count, definition ID lookup, and canonical identifier hash lookup.",
         ],
       },
       { type: "h2", id: "manifest-and-entry", text: "2. Manifest and entrypoints" },
@@ -1131,7 +1137,7 @@ pub fn apply_optics(zooming: bool) -> str needs { marrow.Host, marrow.Gpu } {
         type: "callout",
         tone: "warn",
         title: "Add one canonical hook instead of monkey-patching",
-        text: "If your mod genuinely needs a Minecraft touchpoint outside the 45 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to `host/` (`host/agent/com/marrow/host/MarrowAgent.java` for `1.21.1` and `26.1.2`, and `host/agent17/` for `1.7.10`), assign the next free bit (`45..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 5-service SDK. Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
+        text: "If your mod genuinely needs a Minecraft touchpoint outside the 45 existing hooks, do not bolt on an ad-hoc bytecode patch or third-party Mixin loader. Add **one** canonical hook to `host/` (`host/agent/com/marrow/host/MarrowAgent.java` for `1.21.1` and `26.1.2`, and `host/agent17/` for `1.7.10`), assign the next free bit (`45..63`) in `packages/core/wire` and `packages/core/manifest`, and expose any payload through the 11-service capability-split SDK v2. Every mod gets the same conflict-free contract, and `host/` absorbs future Minecraft update churn once for everyone.",
       },
     ],
   },

@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type KeyboardEvent } from "react";
-import { SITE_COUNTS, TIER_DAG_LAYERS } from "../data/siteData";
+import { TIER_DAG_LAYERS } from "../data/siteData";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { StatusTag } from "./StatusTag";
@@ -185,9 +185,7 @@ export function ArchitectureTierBeat() {
             T{selected.tier} · {selected.name}
           </h3>
           <p className="bench-card-desc" style={{ marginTop: 6, marginBottom: 16 }}>
-            {selected.tier === 5
-              ? selected.role.replace("(25 commands)", `(${SITE_COUNTS.cliCommands} commands)`)
-              : selected.role}
+            {selected.role}
           </p>
 
           <dl className="bench-kv" style={{ margin: "0 0 18px" }}>

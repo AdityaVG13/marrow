@@ -41,16 +41,11 @@ const RAW_TIER_BY_ID = new Map<number, TierMeta>(TIER_META.map((tm) => [tm.tier,
 const ORDERED_TIER_META: readonly TierMeta[] = FALLBACK_TIER_META.map((fb) => {
   const raw = RAW_TIER_BY_ID.get(fb.tier);
   if (!raw) return fb;
-  const rawDesc = raw.desc?.trim() ?? "";
-  const desc =
-    fb.tier === 3 && rawDesc.includes("5-service")
-      ? fb.desc
-      : rawDesc || fb.desc;
   return {
     tier: fb.tier,
     short: raw.short?.trim() || fb.short,
     label: raw.label?.trim() || fb.label,
-    desc,
+    desc: raw.desc?.trim() || fb.desc,
   };
 });
 

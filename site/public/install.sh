@@ -55,6 +55,9 @@ for d in packages kits mods examples cli host; do
 done
 find "$SDK_DIR" -type d -name build -prune -exec rm -rf {} +
 
+echo "Running marrow sdk install into $SDK_DIR..."
+"$DEST" sdk install --from "$REPO_DIR" --dest "$SDK_DIR"
+
 RT_INSTALLED="skipped"
 RT_TMP="$TMP_DIR/$RT_LIB_NAME"
 echo "Building native runtime ($RT_LIB_NAME)..."
@@ -67,7 +70,9 @@ else
 fi
 
 AGENT_INSTALLED="skipped"
-if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
+if [ -n "${MARROW_JDK25_HOME:-}" ] && [ -x "$MARROW_JDK25_HOME/bin/javac" ]; then
+  JAVAC_BIN="$MARROW_JDK25_HOME/bin/javac"
+elif [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac" ]; then
   JAVAC_BIN="$JAVA_HOME/bin/javac"
 elif command -v javac >/dev/null 2>&1; then
   JAVAC_BIN="$(command -v javac)"
@@ -84,15 +89,13 @@ if [ -n "$JAVAC_BIN" ]; then
 fi
 
 if [ "$JAVA_MAJOR" -ge 25 ] && command -v bash >/dev/null 2>&1; then
-  echo "Building Java host agent (marrow-agent.jar)..."
-  if bash "$REPO_DIR/host/build.sh" && [ -f "$REPO_DIR/host/build/marrow-agent.jar" ]; then
-    cp "$REPO_DIR/host/build/marrow-agent.jar" "$LIB_DIR/marrow-agent.jar"
-    if [ -f "$REPO_DIR/host/build/marrow-bridge.jar" ]; then
-      cp "$REPO_DIR/host/build/marrow-bridge.jar" "$LIB_DIR/marrow-bridge.jar"
-    fi
+  echo "Building unified Java host agent (marrow-agent-core.jar + marrow-bridge-core.jar)..."
+  if bash "$REPO_DIR/host/src/build-core.sh" && [ -f "$REPO_DIR/host/build/marrow-agent-core.jar" ] && [ -f "$REPO_DIR/host/build/marrow-bridge-core.jar" ]; then
+    cp "$REPO_DIR/host/build/marrow-agent-core.jar" "$LIB_DIR/marrow-agent-core.jar"
+    cp "$REPO_DIR/host/build/marrow-bridge-core.jar" "$LIB_DIR/marrow-bridge-core.jar"
     AGENT_INSTALLED="installed"
   else
-    echo "warning: could not build marrow-agent.jar. Build it later with \"$SDK_DIR/host/build.sh\" and copy host/build/marrow-agent.jar to \"$LIB_DIR\"." >&2
+    echo "warning: could not build marrow-agent-core.jar and marrow-bridge-core.jar. Build them later with \"$SDK_DIR/host/src/build-core.sh\" and copy host/build/marrow-agent-core.jar and host/build/marrow-bridge-core.jar to \"$LIB_DIR\"." >&2
   fi
 else
   if [ "$JAVA_MAJOR" -gt 0 ]; then
@@ -100,7 +103,7 @@ else
   else
     FOUND_DESC="none"
   fi
-  echo "warning: JDK 25 (with bash) not found (detected: $FOUND_DESC); skipped marrow-agent.jar. Install JDK 25, run \"$SDK_DIR/host/build.sh\", and copy host/build/marrow-agent.jar to \"$LIB_DIR\"." >&2
+  echo "warning: JDK 25 (with bash) not found (detected: $FOUND_DESC); skipped marrow-agent-core.jar and marrow-bridge-core.jar. Install JDK 25, run \"$SDK_DIR/host/src/build-core.sh\", and copy host/build/marrow-agent-core.jar and host/build/marrow-bridge-core.jar to \"$LIB_DIR\"." >&2
 fi
 
 case ":${PATH:-}:" in
@@ -122,5 +125,5 @@ esac
 echo "Installed $("$DEST" --version)"
 echo "  CLI: $DEST"
 echo "  SDK: $SDK_DIR"
-echo "  Lib: $LIB_DIR ($RT_LIB_NAME: $RT_INSTALLED, marrow-agent.jar: $AGENT_INSTALLED)"
+echo "  Lib: $LIB_DIR ($RT_LIB_NAME: $RT_INSTALLED, marrow-agent-core.jar + marrow-bridge-core.jar: $AGENT_INSTALLED)"
 echo "Run 'marrow doctor' to verify your environment."

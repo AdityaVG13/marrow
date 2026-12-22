@@ -70,7 +70,7 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/wire/lib.blood (HOOK_ACTIVE_COUNT), packages/core/pack/lib.blood (MAX_SECTIONS),
 // and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 27,
+  cliCommands: 31,
   workspacePackages: 84,
   hooks: 45,
   clotSections: 16,
@@ -96,18 +96,31 @@ export const COMING_FROM_LINKS: readonly ComingFromLink[] = [
 
 export const SAMPLE_MOD_CODE = `namespace coords
 
-/// Draws the player's current block coordinates on the HUD.
-pub fn on_hud(label: Option<str>) needs { marrow.Host, marrow.Ui } {
-    let title: str = match label {
-        .Some(v) => v,
-        .None => "Position",
+/// Runs once per client tick.
+pub fn on_client_tick() -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    if tick == 0u64 {
+        return false
     }
-    let p: marrow.Vec3d = marrow.Host.pos()
-    let r: marrow.Rect = marrow.rect(16.0f32, 16.0f32, 196.0f32, 48.0f32)
-    if marrow.Ui.panel("coords", title, r) {
-        let s: str = "\${p.x.to_i64()}, \${p.y.to_i64()}, \${p.z.to_i64()}"
-        marrow.Ui.text("xyz", s, 26.0f32, 44.0f32, 0xF2F2EFFFu32)
-    }
+    marrow.Core.log(marrow.LogLevel.Info, "coords: tick")
+    true
+}
+
+/// Draws a sharp Minecraft-style HUD plate and label.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2 } {
+    let _tick: u64 = marrow.Core.tick()
+    let panel: marrow.Rect = marrow.rect(16.0f32, 16.0f32, 160.0f32, 32.0f32)
+    marrow.UiV2.surface(panel, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: 0x100A12D8u32
+        rgba1: 0x100A12D8u32
+        radius_px: 0u8
+        border_half_px: 2u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: marrow.SURF_FLAG_BORDER
+    })
+    marrow.UiV2.glyph_run("coords.lbl", "ready", 24.0f32, 26.0f32, 0u8, 1.0f32, 0xFAFAFAFFu32, marrow.GLYPH_FLAG_SHADOW)
 }`;
 
 export const SAMPLE_PACKAGE_CODE = `Package {
@@ -987,7 +1000,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 5,
     name: "Tooling & Kits",
-    role: "Single native CLI (27 commands), headless agent/MCP driver, vanilla stone UI kit, and studio inspector kit.",
+    role: `Single native CLI (${SITE_COUNTS.cliCommands} commands), headless agent/MCP driver, vanilla stone UI kit, and studio inspector kit.`,
     ceiling: "Depends on Tiers 0..4",
     packages: ["agent", "kit_studio", "kit_vanilla", "cli"],
   },
