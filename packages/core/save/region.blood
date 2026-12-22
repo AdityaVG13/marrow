@@ -305,13 +305,23 @@ pub fn region_count(raw: [u8]) -> u32 {
     }
 }
 
-/// Looks up `key` inside `raw` in `O(log N)` time with zero heap allocations, verifying the header
-/// and the matched entry's CRC-32 checksum.
-///
-/// Returns `.None` when the header is valid and `key` is absent, or fails with `SaveError` on
-/// truncation, bad magic, corrupt header/bounds, or payload CRC-32 mismatch.
-pub fn region_get_checked(raw: [u8], key: u64) -> Option<[u8]> from { raw } fails { SaveError } {
-    let hdr: RegionHeader = parse_region_header(raw)?
+priv fn verify_region_index_crc(raw: [u8], hdr: RegionHeader) fails { SaveError } {
+    let index_bytes: u64 = hdr.count.to_u64() * REGION_INDEX_STRIDE
+    let actual_idx_crc: u32 = if index_bytes > 0u64 {
+        std.hash.crc32(raw[REGION_HEADER_BYTES..REGION_HEADER_BYTES + index_bytes])
+    } else {
+        0u32
+    }
+    if actual_idx_crc != hdr.index_crc32 {
+        fail SaveError.BadChecksum
+    }
+}
+
+priv fn region_get_verified_index(
+    raw: [u8],
+    hdr: RegionHeader,
+    key: u64,
+) -> Option<[u8]> from { raw } fails { SaveError } {
     let n: u64 = hdr.count.to_u64()
     if n == 0u64 {
         return .None
@@ -373,12 +383,27 @@ pub fn region_get_checked(raw: [u8], key: u64) -> Option<[u8]> from { raw } fail
     .Some(slice)
 }
 
-/// Looks up `key` inside `raw` in `O(log N)` time with zero heap allocations, borrowing directly
-/// from `raw`.
+/// Looks up `key` inside raw `MSRG` bytes with zero heap allocations, verifying the header,
+/// SoA index CRC-32, and matched entry's CRC-32 checksum.
 ///
-/// Verifies the header and matched entry's CRC-32; returns `.None` if `key` is absent or if the
-/// archive header, entry bounds, or payload checksum are invalid. Use `region_get_checked` to
-/// distinguish missing keys from corruption.
+/// Returns `.None` when the header and index are valid and `key` is absent, or fails with
+/// `SaveError` on truncation, bad magic, corrupt header/bounds, or index/payload CRC-32 mismatch.
+/// Use `RegionStore.get` for repeated `O(log N)` lookups on an already verified archive.
+pub fn region_get_checked(raw: [u8], key: u64) -> Option<[u8]> from { raw } fails { SaveError } {
+    let hdr: RegionHeader = parse_region_header(raw)?
+    if hdr.count == 0u32 {
+        return .None
+    }
+    verify_region_index_crc(raw, hdr)?
+    region_get_verified_index(raw, hdr, key)?
+}
+
+/// Looks up `key` inside `raw` with zero heap allocations, borrowing directly from `raw`.
+///
+/// Verifies the header, SoA index CRC-32, and matched entry's CRC-32; returns `.None` if `key` is
+/// absent or if the archive header, index, entry bounds, or payload checksum are invalid. Use
+/// `region_get_checked` to distinguish missing keys from corruption, or `RegionStore.get` for
+/// repeated `O(log N)` lookups on a verified archive.
 pub fn region_get(raw: [u8], key: u64) -> Option<[u8]> from { raw } {
     let res: Result<Option<[u8]>, SaveError> = try region_get_checked(raw, key)
     match res {
@@ -398,14 +423,7 @@ pub fn region_verify_all(raw: [u8]) fails { SaveError } {
     let hdr: RegionHeader = parse_region_header(raw)?
     let n: u64 = hdr.count.to_u64()
     let index_bytes: u64 = n * REGION_INDEX_STRIDE
-    let actual_idx_crc: u32 = if index_bytes > 0u64 {
-        std.hash.crc32(raw[REGION_HEADER_BYTES..REGION_HEADER_BYTES + index_bytes])
-    } else {
-        0u32
-    }
-    if actual_idx_crc != hdr.index_crc32 {
-        fail SaveError.BadChecksum
-    }
+    verify_region_index_crc(raw, hdr)?
 
     let off_base: u64 = REGION_HEADER_BYTES + 8u64 * n
     let len_base: u64 = REGION_HEADER_BYTES + 16u64 * n
@@ -460,7 +478,23 @@ pub fn RegionStore.count(store: RegionStore) -> u32 {
 
 /// Looks up `key` in the `RegionStore` in `O(log N)` time, borrowing directly from the store buffer.
 pub fn RegionStore.get(store: RegionStore, key: u64) -> Option<[u8]> from { store } {
-    region_get(store.data.view_of(), key)
+    let raw: [u8] = store.data.view_of()
+    let hdr_res: Result<RegionHeader, SaveError> = try parse_region_header(raw)
+    let hdr: RegionHeader = match hdr_res {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            return .None
+        },
+    }
+    let res: Result<Option<[u8]>, SaveError> = try region_get_verified_index(raw, hdr, key)
+    match res {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _ = error
+            .None
+        },
+    }
 }
 
 /// Re-verifies every header, index, and entry checksum inside the `RegionStore`.
