@@ -1,9 +1,20 @@
-import { createContext, useCallback, useContext, useEffect, useState, type AnchorHTMLAttributes, type MouseEvent, type ReactNode, type Ref } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type AnchorHTMLAttributes, type MouseEvent, type ReactNode, type Ref } from "react";
+
+export interface NavigateOptions {
+  replace?: boolean;
+  preserveScroll?: boolean;
+}
+
+interface LocationState {
+  path: string;
+  hash: string;
+  preserveScroll?: boolean;
+}
 
 interface RouterState {
   path: string;
   hash: string;
-  navigate: (to: string, opts?: { replace?: boolean }) => void;
+  navigate: (to: string, opts?: NavigateOptions) => void;
 }
 
 const RouterCtx = createContext<RouterState>({
@@ -27,7 +38,7 @@ function normalizePath(raw: string): { path: string; hash: string; url: string }
 }
 
 export function RouterProvider({ initialUrl, children }: { initialUrl?: string; children: ReactNode }) {
-  const [loc, setLoc] = useState<{ path: string; hash: string }>(() => {
+  const [loc, setLoc] = useState<LocationState>(() => {
     if (initialUrl) {
       const { path, hash } = normalizePath(initialUrl);
       return { path, hash };
@@ -38,6 +49,7 @@ export function RouterProvider({ initialUrl, children }: { initialUrl?: string; 
     }
     return { path: "/", hash: "" };
   });
+  const locRef = useRef<LocationState>(loc);
 
   const scrollToHash = useCallback((hash: string) => {
     if (!hash || typeof document === "undefined") return;
@@ -49,36 +61,54 @@ export function RouterProvider({ initialUrl, children }: { initialUrl?: string; 
   }, []);
 
   const navigate = useCallback(
-    (to: string, opts?: { replace?: boolean }) => {
+    (to: string, opts?: NavigateOptions) => {
       if (typeof window === "undefined") return;
       const next = normalizePath(to);
-      const samePath = next.path === loc.path;
-      if (opts?.replace) window.history.replaceState(null, "", next.url);
-      else window.history.pushState(null, "", next.url);
-      setLoc({ path: next.path, hash: next.hash });
-      if (next.hash) {
-        scrollToHash(next.hash);
-      } else if (!samePath) {
-        window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+      const prev = locRef.current;
+      const samePath = next.path === prev.path;
+      const sameHash = next.hash === prev.hash;
+      const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+      if (opts?.replace) {
+        if (currentUrl !== next.url) {
+          window.history.replaceState(null, "", next.url);
+        }
+      } else {
+        window.history.pushState(null, "", next.url);
+      }
+      if (!samePath || !sameHash) {
+        const nextLoc: LocationState = opts?.preserveScroll
+          ? { path: next.path, hash: next.hash, preserveScroll: true }
+          : { path: next.path, hash: next.hash };
+        locRef.current = nextLoc;
+        setLoc(nextLoc);
+      }
+      if (!opts?.preserveScroll) {
+        if (next.hash) {
+          scrollToHash(next.hash);
+        } else if (!samePath) {
+          window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+        }
       }
     },
-    [loc.path, scrollToHash]
+    [scrollToHash]
   );
 
   useEffect(() => {
     const onPop = () => {
       const { path, hash } = normalizePath(window.location.pathname + window.location.search + window.location.hash);
-      setLoc({ path, hash });
+      const next: LocationState = { path, hash };
+      locRef.current = next;
+      setLoc((prev) => (prev.path === path && prev.hash === hash ? prev : next));
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
   useEffect(() => {
-    if (loc.hash) scrollToHash(loc.hash);
-  }, [loc.hash, scrollToHash]);
+    if (loc.hash && !loc.preserveScroll) scrollToHash(loc.hash);
+  }, [loc.hash, loc.preserveScroll, scrollToHash]);
 
-  return <RouterCtx.Provider value={{ ...loc, navigate }}>{children}</RouterCtx.Provider>;
+  return <RouterCtx.Provider value={{ path: loc.path, hash: loc.hash, navigate }}>{children}</RouterCtx.Provider>;
 }
 
 export function useRoute() {

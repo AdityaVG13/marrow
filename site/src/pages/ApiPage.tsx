@@ -94,22 +94,20 @@ function parseQueryParams(routePath: string): URLSearchParams {
   return new URLSearchParams();
 }
 
-function replaceApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }) {
-  if (typeof window === "undefined") return;
-  let url = "/api/";
+function buildApiUrl(next: { pkg?: string; tier?: number | null; hash?: string }): string {
   if (next.hash) {
-    url = `/api/#${next.hash}`;
-  } else if (next.pkg && next.pkg !== "all") {
-    url = next.pkg === "marrow" && next.tier == null ? "/api/" : `/api/?pkg=${encodeURIComponent(next.pkg)}`;
-  } else if (next.tier != null) {
-    url = `/api/?tier=${next.tier}`;
-  } else if (next.pkg === "all") {
-    url = "/api/?pkg=all";
+    return `/api/#${next.hash}`;
   }
-  const current = window.location.pathname + window.location.search + window.location.hash;
-  if (current !== url) {
-    window.history.replaceState(null, "", url);
+  if (next.pkg && next.pkg !== "all") {
+    return next.pkg === "marrow" && next.tier == null ? "/api/" : `/api/?pkg=${encodeURIComponent(next.pkg)}`;
   }
+  if (next.tier != null) {
+    return `/api/?tier=${next.tier}`;
+  }
+  if (next.pkg === "all") {
+    return "/api/?pkg=all";
+  }
+  return "/api/";
 }
 
 function formatKindBreakdown(meta: PkgStat): string {
@@ -306,7 +304,14 @@ function SymbolCard({
 }
 
 export function ApiPage() {
-  const { path: routePath, hash: routeHash } = useRoute();
+  const { path: routePath, hash: routeHash, navigate } = useRoute();
+
+  const replaceApiUrl = useCallback(
+    (next: { pkg?: string; tier?: number | null; hash?: string }) => {
+      navigate(buildApiUrl(next), { replace: true, preserveScroll: true });
+    },
+    [navigate]
+  );
 
   // Deterministic SSR initial state: default package "marrow" is synchronously seeded.
   const [pkg, setPkg] = useState<string>("marrow");
@@ -476,10 +481,13 @@ export function ApiPage() {
 
   useEffect(() => {
     if (window.location.pathname === "/api") {
-      window.history.replaceState(null, "", `/api/${window.location.search}${window.location.hash}`);
+      navigate(`/api/${window.location.search}${window.location.hash}`, {
+        replace: true,
+        preserveScroll: true,
+      });
     }
     syncFromLocation(routePath, routeHash || window.location.hash);
-  }, [routePath, routeHash, syncFromLocation]);
+  }, [routePath, routeHash, syncFromLocation, navigate]);
 
   useEffect(() => {
     const onHashOrPop = () => syncFromLocation(window.location.pathname + window.location.search, window.location.hash);
@@ -765,7 +773,7 @@ export function ApiPage() {
         cardsRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     },
-    [expandTier, selectedTier]
+    [expandTier, selectedTier, replaceApiUrl]
   );
 
   const selectTier = useCallback(
@@ -788,7 +796,7 @@ export function ApiPage() {
         replaceApiUrl({ pkg, tier: null });
       }
     },
-    [selectedTier, expandTier, pkg]
+    [selectedTier, expandTier, pkg, replaceApiUrl]
   );
 
   const jumpToSymbol = useCallback(
@@ -809,19 +817,22 @@ export function ApiPage() {
       setMissingAnchorId(null);
       replaceApiUrl({ hash: symbolId });
     },
-    [selectedTier, expandTier]
+    [selectedTier, expandTier, replaceApiUrl]
   );
 
-  const handleAnchor = useCallback((symbolId: string) => {
-    replaceApiUrl({ hash: symbolId });
-    setHighlightedId(symbolId);
-    setMissingAnchorId(null);
-    const el = document.getElementById(symbolId);
-    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      navigator.clipboard.writeText(`${window.location.origin}/api/#${symbolId}`).catch(() => {});
-    }
-  }, []);
+  const handleAnchor = useCallback(
+    (symbolId: string) => {
+      replaceApiUrl({ hash: symbolId });
+      setHighlightedId(symbolId);
+      setMissingAnchorId(null);
+      const el = document.getElementById(symbolId);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(`${window.location.origin}/api/#${symbolId}`).catch(() => {});
+      }
+    },
+    [replaceApiUrl]
+  );
 
   const handleToggleExpand = useCallback((id: string) => {
     setExpanded((e) => ({ ...e, [id]: !e[id] }));
