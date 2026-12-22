@@ -4341,7 +4341,8 @@ public final class MinecraftAdapter21Test {
     }
     public static final class V29Rk21 {
         public String id = "minecraft:overworld";
-        public String a() { return id; }
+        public int locCalls;
+        public String a() { locCalls++; return id; }
     }
     public static final class V29Level21 {
         public V29Rk21 rk = new V29Rk21();
@@ -4454,6 +4455,43 @@ public final class MinecraftAdapter21Test {
                 check(lmp.readLightmapEnvKey(0.5f, k1) && k0[0] != k1[0], "21 darkness alters lightmap key");
                 mc.r.skyFlash = 1;
                 check(!lmp.readLightmapEnvKey(0.5f, k1), "21 skyFlash > 0 fails open");
+                mc.r.skyFlash = 0;
+                V29Rk21 customDimA = new V29Rk21();
+                customDimA.id = "marrow:custom_dim_a";
+                mc.r.rk = customDimA;
+                long[] kd0 = new long[1];
+                long[] kd1 = new long[1];
+                check(lmp.readLightmapEnvKey(0.5f, kd0), "21 lightmap key valid for custom dim A");
+                checkEq(1, customDimA.locCalls, "21 custom dim A location resolved once on first read");
+                check(lmp.readLightmapEnvKey(0.5f, kd1) && kd0[0] == kd1[0],
+                    "21 repeated custom dim A read reuses cached dim ID");
+                checkEq(1, customDimA.locCalls, "21 repeated custom dim A read skips location lookup");
+                V29Rk21 customDimB = new V29Rk21();
+                customDimB.id = "marrow:custom_dim_b";
+                mc.r.rk = customDimB;
+                check(lmp.readLightmapEnvKey(0.5f, kd1) && kd0[0] != kd1[0],
+                    "21 switching ResourceKey identity recomputes dim ID");
+                checkEq(1, customDimB.locCalls, "21 custom dim B location resolved once");
+
+                // normalizeStateBits preserves all 9 builtin state bits, clears STATE_FACING under STATE_FACING_6, and strips unknown bits.
+                Method normSb = MinecraftAdapter21.class.getDeclaredMethod("normalizeStateBits", int.class);
+                normSb.setAccessible(true);
+                int allNoFacing4 = ProxyBlockFactory.STATE_LIT
+                    | ProxyBlockFactory.STATE_TIER
+                    | ProxyBlockFactory.STATE_AXIS
+                    | ProxyBlockFactory.STATE_OPEN
+                    | ProxyBlockFactory.STATE_POWERED
+                    | ProxyBlockFactory.STATE_WATERLOGGED
+                    | ProxyBlockFactory.STATE_ACTIVE
+                    | ProxyBlockFactory.STATE_FACING_6;
+                checkEq(allNoFacing4,
+                    ((Integer) normSb.invoke(null, Integer.valueOf(allNoFacing4 | ProxyBlockFactory.STATE_FACING | 0xFFFFFE00))).intValue(),
+                    "21 normalizeStateBits preserves STATE_TIER/AXIS/OPEN/ACTIVE, drops STATE_FACING with STATE_FACING_6, strips high bits");
+                int extraOnly = ProxyBlockFactory.STATE_AXIS | ProxyBlockFactory.STATE_OPEN
+                    | ProxyBlockFactory.STATE_ACTIVE | ProxyBlockFactory.STATE_TIER | ProxyBlockFactory.STATE_FACING;
+                checkEq(extraOnly,
+                    ((Integer) normSb.invoke(null, Integer.valueOf(extraOnly))).intValue(),
+                    "21 normalizeStateBits retains STATE_FACING when STATE_FACING_6 is clear");
 
                 final int[] fb = { 0 };
                 suite.registerSubsystem("v29-21-l", new VesselSuite.LifecycleListener() {

@@ -4806,8 +4806,12 @@ public final class MinecraftAdapter26
     private static int normalizeStateBits(int sb) {
         int m = sb & (ProxyBlockFactory.STATE_FACING
             | ProxyBlockFactory.STATE_LIT
+            | ProxyBlockFactory.STATE_TIER
+            | ProxyBlockFactory.STATE_AXIS
+            | ProxyBlockFactory.STATE_OPEN
             | ProxyBlockFactory.STATE_POWERED
             | ProxyBlockFactory.STATE_WATERLOGGED
+            | ProxyBlockFactory.STATE_ACTIVE
             | ProxyBlockFactory.STATE_FACING_6);
         return (m & ProxyBlockFactory.STATE_FACING_6) != 0 ? (m & ~ProxyBlockFactory.STATE_FACING) : m;
     }

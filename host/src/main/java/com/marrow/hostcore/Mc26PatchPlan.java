@@ -83,6 +83,10 @@ public final class Mc26PatchPlan {
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
+    public static final String CLS_DEFAULT_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
+    public static final String CLS_MENU_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/MenuTooltipPositioner";
 
     // Commonly referenced vanilla 26.1.2 method descriptors.
     public static final String DESC_MC_INIT = "(Lnet/minecraft/client/main/GameConfig;)V";
@@ -165,6 +169,7 @@ public final class Mc26PatchPlan {
         "([L" + CLS_REPOSITORY_SOURCE + ";)V";
     public static final String DESC_PERFORM_PREFIXED_COMMAND =
         "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V";
+    public static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
 
     /** Runtime side where a hook is installed. */
     public enum Domain {
@@ -241,6 +246,7 @@ public final class Mc26PatchPlan {
     private static final List<MethodHook> PACK_REPOSITORY_HOOKS;
     private static final MethodHook COMMANDS_HOOK;
     private static final List<MethodHook> GBUFFER_HOOKS;
+    private static final List<MethodHook> TOOLTIP_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
@@ -665,13 +671,26 @@ public final class Mc26PatchPlan {
         gbufferList.add(gbCloudsTail);
         GBUFFER_HOOKS = Collections.unmodifiableList(gbufferList);
 
+        // Client-only bootstrap tooltip width clamp hooks on DefaultTooltipPositioner and
+        // MenuTooltipPositioner.positionTooltip. Kept outside ALL_SPECS so ALL_SPECS stays 1-to-1 with Bridge26.
+        MethodHook ttDefault = MethodHook.headFilterIntArg0(
+            "positionTooltip", DESC_POSITION_TOOLTIP,
+            BRIDGE_OWNER, "clampTooltipScreenWidth", "(I)I");
+        MethodHook ttMenu = MethodHook.headFilterIntArg0(
+            "positionTooltip", DESC_POSITION_TOOLTIP,
+            BRIDGE_OWNER, "clampTooltipScreenWidth", "(I)I");
+        appendHook(hooksByOwner, CLS_DEFAULT_TOOLTIP_POSITIONER, ttDefault);
+        appendHook(hooksByOwner, CLS_MENU_TOOLTIP_POSITIONER, ttMenu);
+        appendHook(bridgeHooksByOwner, CLS_DEFAULT_TOOLTIP_POSITIONER, ttDefault);
+        appendHook(bridgeHooksByOwner, CLS_MENU_TOOLTIP_POSITIONER, ttMenu);
+        List<MethodHook> tooltipList = new ArrayList<MethodHook>(2);
+        tooltipList.add(ttDefault);
+        tooltipList.add(ttMenu);
+        TOOLTIP_HOOKS = Collections.unmodifiableList(tooltipList);
+
         // Shared bootstrap command dispatch hook on Commands.performPrefixedCommand (verified against
         // minecraft-26.1.2-client.jar), reusing the existing MarrowBridge.onCommandExec callback
         // shared with 1.7.10 and 1.21.1. Kept outside ALL_SPECS so ALL_SPECS stays 1-to-1 with Bridge26.
-        // Client tooltip width clamp HEAD_FILTER hooks (DefaultTooltipPositioner and MenuTooltipPositioner
-        // positionTooltip(IIIIII)Lorg/joml/Vector2ic; -> MarrowBridge.clampTooltipScreenWidth(I)I) wait
-        // on W25-GBUF-LIVE-TERRAIN adding MarrowBridge.clampTooltipScreenWidth to avoid NoSuchMethodError
-        // at runtime (mappings landed in 9f0ecad).
         COMMANDS_HOOK = MethodHook.head(
             "performPrefixedCommand", DESC_PERFORM_PREFIXED_COMMAND,
             BRIDGE_OWNER, "onCommandExec", "(Ljava/lang/Object;Ljava/lang/String;I)V",
@@ -895,6 +914,20 @@ public final class Mc26PatchPlan {
             && ("onGbufferPhase".equals(hook.targetName)
                 || "onGbufferRenderType".equals(hook.targetName)
                 || "shouldSkipVanillaClouds".equals(hook.targetName));
+    }
+
+    /** Returns the client-only bootstrap {@code MarrowBridge} tooltip clamp hooks (kept outside {@link #allSpecs()}). */
+    public static List<MethodHook> tooltipHooks() {
+        return TOOLTIP_HOOKS;
+    }
+
+    /** Returns {@code true} when {@code hook} is one of the client-only bootstrap tooltip clamp hooks. */
+    public static boolean isTooltipHook(MethodHook hook) {
+        return hook != null
+            && hook.point == Point.HEAD_FILTER_INT_ARG0
+            && BRIDGE_OWNER.equals(hook.targetOwner)
+            && "clampTooltipScreenWidth".equals(hook.targetName)
+            && "(I)I".equals(hook.targetDesc);
     }
 
     /**

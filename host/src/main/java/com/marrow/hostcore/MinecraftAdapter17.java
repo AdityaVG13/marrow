@@ -4070,13 +4070,21 @@ public final class MinecraftAdapter17 implements
             Object chObj = (sh.c17GetChannel != null && sh.c17GetChannel.type().parameterType(0).isInstance(packet))
                 ? invokeObj0(sh.c17GetChannel, packet)
                 : null;
-            String channel = chObj instanceof String ? (String) chObj : null;
+            String rawChannel = chObj instanceof String ? (String) chObj : null;
+            String channel = VanillaJeiTransferBridge.fromLegacy17WireChannel(rawChannel);
             if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)
                 || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
                 Object dataObj = invokeObj0(sh.c17GetData, packet);
                 byte[] data = HostCoreRuntime.extractRawPayloadBytes(dataObj);
                 if (data != null) {
-                    handleJeiCustomPayloadWithSender(null, 0L, false, channel, data, 0, data.length);
+                    if (!VanillaJeiTransferBridge.isValidLegacy17C2sFrame(rawChannel, data)) {
+                        diag.warn(
+                            "MC17_NET_C2S_INVALID_FRAME",
+                            "Rejected C17 JEI payload channel='" + rawChannel + "' len=" + data.length
+                        );
+                    } else {
+                        handleJeiCustomPayloadWithSender(null, 0L, false, channel, data, 0, data.length);
+                    }
                 }
             }
         }
@@ -4292,8 +4300,25 @@ public final class MinecraftAdapter17 implements
                 diag.warn("MC17_NET_S2C_NO_CONN", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " has null net handler");
                 return false;
             }
+            String wireChannel = VanillaJeiTransferBridge.toLegacy17WireChannel(channel);
+            if (wireChannel == null || payload == null || off < 0 || len < 0
+                || off > payload.length - len
+                || len > VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES) {
+                diag.warn(
+                    "MC17_NET_S2C_INVALID_FRAME",
+                    "Dropped S2C payload channel='" + channel + "' len=" + len + ": invalid 1.7.10 S3F frame"
+                );
+                return false;
+            }
             byte[] copy = Arrays.copyOfRange(payload, off, off + len);
-            Object pkt = sh.s3fCustomPayloadCtor.invoke(channel, copy);
+            if (!VanillaJeiTransferBridge.isValidLegacy17S2cFrame(wireChannel, copy)) {
+                diag.warn(
+                    "MC17_NET_S2C_INVALID_FRAME",
+                    "Dropped S2C payload wireChannel='" + wireChannel + "' len=" + copy.length + ": invalid 1.7.10 S3F frame"
+                );
+                return false;
+            }
+            Object pkt = sh.s3fCustomPayloadCtor.invoke(wireChannel, copy);
             sh.netSendPacket.invoke(handler, pkt);
             return true;
         } catch (Throwable t) {

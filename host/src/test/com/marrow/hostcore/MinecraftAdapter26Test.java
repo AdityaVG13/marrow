@@ -143,7 +143,9 @@ public final class MinecraftAdapter26Test {
             Mc26PatchPlan.CLS_SKY_RENDERER,
             Mc26PatchPlan.CLS_CLOUD_RENDERER,
             Mc26PatchPlan.CLS_PACK_REPOSITORY,
-            Mc26PatchPlan.CLS_COMMANDS
+            Mc26PatchPlan.CLS_COMMANDS,
+            Mc26PatchPlan.CLS_DEFAULT_TOOLTIP_POSITIONER,
+            Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER
         ));
         check(Mc26PatchPlan.targetClasses().containsAll(expectedOwners), "all expected vanilla 26.1.2 owners present");
 
@@ -174,6 +176,45 @@ public final class MinecraftAdapter26Test {
         check(!serverTargets.contains(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER), "server plan excludes ChunkSectionsToRender");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_SKY_RENDERER), "server plan excludes SkyRenderer");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_CLOUD_RENDERER), "server plan excludes CloudRenderer");
+        check(!serverTargets.contains(Mc26PatchPlan.CLS_DEFAULT_TOOLTIP_POSITIONER),
+            "server plan excludes DefaultTooltipPositioner");
+        check(!serverTargets.contains(Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER),
+            "server plan excludes MenuTooltipPositioner");
+        checkEq(2, Mc26PatchPlan.tooltipHooks().size(), "Mc26PatchPlan declares 2 client-only tooltip clamp hooks");
+        for (MethodHook th : Mc26PatchPlan.tooltipHooks()) {
+            check(Mc26PatchPlan.isTooltipHook(th)
+                && "positionTooltip".equals(th.methodName)
+                && Mc26PatchPlan.DESC_POSITION_TOOLTIP.equals(th.methodDesc),
+                "tooltip hook targets positionTooltip -> clampTooltipScreenWidth");
+        }
+        checkEq(1, Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_DEFAULT_TOOLTIP_POSITIONER, false, false, false).size(),
+            "DefaultTooltipPositioner has 1 client tooltip hook");
+        checkEq(1, Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER, false, false, false).size(),
+            "MenuTooltipPositioner has 1 client tooltip hook");
+        check(Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_DEFAULT_TOOLTIP_POSITIONER, true, false, false).isEmpty(),
+            "DefaultTooltipPositioner has 0 dedicated-server hooks");
+        check(Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER, true, false, false).isEmpty(),
+            "MenuTooltipPositioner has 0 dedicated-server hooks");
+
+        // normalizeStateBits preserves all 9 builtin state bits, clears STATE_FACING under STATE_FACING_6, and strips unknown bits.
+        Method normSb26 = MinecraftAdapter26.class.getDeclaredMethod("normalizeStateBits", int.class);
+        normSb26.setAccessible(true);
+        int allNoFacing4 = ProxyBlockFactory.STATE_LIT
+            | ProxyBlockFactory.STATE_TIER
+            | ProxyBlockFactory.STATE_AXIS
+            | ProxyBlockFactory.STATE_OPEN
+            | ProxyBlockFactory.STATE_POWERED
+            | ProxyBlockFactory.STATE_WATERLOGGED
+            | ProxyBlockFactory.STATE_ACTIVE
+            | ProxyBlockFactory.STATE_FACING_6;
+        checkEq(allNoFacing4,
+            ((Integer) normSb26.invoke(null, Integer.valueOf(allNoFacing4 | ProxyBlockFactory.STATE_FACING | 0xFFFFFE00))).intValue(),
+            "26 normalizeStateBits preserves STATE_TIER/AXIS/OPEN/ACTIVE, drops STATE_FACING with STATE_FACING_6, strips high bits");
+        int extraOnly = ProxyBlockFactory.STATE_AXIS | ProxyBlockFactory.STATE_OPEN
+            | ProxyBlockFactory.STATE_ACTIVE | ProxyBlockFactory.STATE_TIER | ProxyBlockFactory.STATE_FACING;
+        checkEq(extraOnly,
+            ((Integer) normSb26.invoke(null, Integer.valueOf(extraOnly))).intValue(),
+            "26 normalizeStateBits retains STATE_FACING when STATE_FACING_6 is clear");
         checkEq(7, Mc26PatchPlan.gbufferHooks().size(), "Mc26PatchPlan declares 7 client-only gbuffer hooks (incl. cloud veto)");
         List<MethodHook> cloudHooks = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CLOUD_RENDERER, false, false, false);
         checkEq(3, cloudHooks.size(), "CloudRenderer has HEAD_VETO + 2 gbuffer hooks");
@@ -347,6 +388,9 @@ public final class MinecraftAdapter26Test {
                         } else if (Mc26PatchPlan.isGbufferHook(dh)) {
                             check(Mc26PatchPlan.isGbufferHook(bh),
                                 "G-buffer hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
+                        } else if (Mc26PatchPlan.isTooltipHook(dh)) {
+                            check(Mc26PatchPlan.isTooltipHook(bh),
+                                "Tooltip hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
                         } else {
                             check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
                                 "direct hook targets ADAPTER_OWNER: " + dh.targetName);
@@ -2658,6 +2702,35 @@ public final class MinecraftAdapter26Test {
                 }
             }
             checkEq(7, gbMatched, "all 7 real 26.1.2 gbuffer hooks matched individually");
+
+            // Verify both real 26.1.2 tooltip positioner classes patch cleanly with clampTooltipScreenWidth.
+            String[] ttOwners = {
+                Mc26PatchPlan.CLS_DEFAULT_TOOLTIP_POSITIONER,
+                Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER
+            };
+            int ttMatched = 0;
+            for (String ttOwner : ttOwners) {
+                byte[] orig = origByOwner.get(ttOwner);
+                check(orig != null, "real 26.1.2 jar contains " + ttOwner);
+                if (orig == null) {
+                    continue;
+                }
+                for (MethodHook h : Mc26PatchPlan.hooksFor(ttOwner, false, false, false)) {
+                    if (!Mc26PatchPlan.isTooltipHook(h)) {
+                        continue;
+                    }
+                    byte[] single = ClassFilePatcherV2.patch(orig, Collections.singletonList(h));
+                    check(single != null && single.length > orig.length,
+                        "single tooltip hook patches " + ttOwner + "." + h.methodName);
+                    if (single != null) {
+                        check(readConstantPoolMethodRefs(single).contains(
+                            Mc26PatchPlan.BRIDGE_OWNER + ".clampTooltipScreenWidth(I)I"),
+                            ttOwner + " references MarrowBridge.clampTooltipScreenWidth(I)I");
+                    }
+                    ttMatched++;
+                }
+            }
+            checkEq(2, ttMatched, "both real 26.1.2 tooltip clamp hooks matched individually");
 
             // Patch every target class with the full client/combined hook list and verify with ClassFile.of().verify().
             for (Map.Entry<String, byte[]> e : origByOwner.entrySet()) {

@@ -242,7 +242,17 @@ public final class MinecraftAdapter17Test {
         SymbolTable optTable = buildMvmap(HostAbi.MC_1_7_10, optEntries);
         Mc17PatchPlan optPlan = Mc17PatchPlan.resolve(optTable, false, false, new HostDiagRing());
         checkEq(6, optPlan.totalResolvedHooks(), "6 optional overlay hooks resolved (incl. sortAndRender gbuffer head/tail)");
-        checkEq(6, optPlan.optionalUnresolved().size(), "6 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer + cloud veto)");
+        checkEq(8, optPlan.optionalUnresolved().size(), "8 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer + cloud veto + drawHoveringText tooltip head/tail)");
+        boolean optMissTtHead = false;
+        boolean optMissTtTail = false;
+        for (Mc17PatchPlan.HookSpec u : optPlan.optionalUnresolved()) {
+            if ("guiScreen.drawHoveringText.tooltipHead".equals(u.id)) {
+                optMissTtHead = true;
+            } else if ("guiScreen.drawHoveringText.tooltipTail".equals(u.id)) {
+                optMissTtTail = true;
+            }
+        }
+        check(optMissTtHead && optMissTtTail, "minimal overlay leaves both drawHoveringText tooltip hooks unresolved");
 
         // Real builtin 1.7.10 MVMAP resolves all 6 optional G-buffer hooks plus renderClouds HEAD_VETO on RenderGlobal.
         int gbufferResolved17 = 0;
@@ -268,6 +278,28 @@ public final class MinecraftAdapter17Test {
             "1.7.10 rg.renderClouds.skipVanilla HEAD_VETO ordered strictly before rg.renderClouds.gbufferHead");
         check(!serverPlan.targetsClass(real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL)),
             "dedicated server excludes RenderGlobal gbuffer hooks");
+
+        // Real builtin 1.7.10 MVMAP resolves optional GuiScreen.drawHoveringText tooltip HEAD/TAIL hooks.
+        int ttHeadIdx17 = -1;
+        int ttTailIdx17 = -1;
+        for (int i = 0; i < specs17.size(); i++) {
+            Mc17PatchPlan.HookSpec s = specs17.get(i);
+            if ("guiScreen.drawHoveringText.tooltipHead".equals(s.id) && s.isResolved()
+                && s.methodHook.point == ClassFilePatcherV2.Point.HEAD
+                && "onTooltip17Head".equals(s.methodHook.targetName)
+                && "(Ljava/lang/Object;)V".equals(s.methodHook.targetDesc)) {
+                ttHeadIdx17 = i;
+            } else if ("guiScreen.drawHoveringText.tooltipTail".equals(s.id) && s.isResolved()
+                && s.methodHook.point == ClassFilePatcherV2.Point.TAIL
+                && "onTooltip17Tail".equals(s.methodHook.targetName)
+                && "(Ljava/lang/Object;)V".equals(s.methodHook.targetDesc)) {
+                ttTailIdx17 = i;
+            }
+        }
+        check(ttHeadIdx17 >= 0 && ttTailIdx17 > ttHeadIdx17,
+            "1.7.10 client plan resolves GuiScreen.drawHoveringText tooltip HEAD before TAIL");
+        check(!serverPlan.targetsClass(real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN)),
+            "dedicated server excludes GuiScreen tooltip hooks");
 
         // PlanTransformer uses TransformCache and ignores java/ classes.
         TransformCache cache = new TransformCache(
@@ -316,6 +348,10 @@ public final class MinecraftAdapter17Test {
                 check(patched != null && patched.length > orig.length, "patched " + runtimeCls);
                 checkEq(50, u16(patched, 6), runtimeCls + " patched major == 50");
                 check(containsAscii(patched, Mc17PatchPlan.BRIDGE_CLASS), runtimeCls + " references MarrowBridge");
+                if (runtimeCls.equals(real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN))) {
+                    check(containsAscii(patched, "onTooltip17Head"), "GuiScreen calls onTooltip17Head");
+                    check(containsAscii(patched, "onTooltip17Tail"), "GuiScreen calls onTooltip17Tail");
+                }
                 patchedFramedMap.put(runtimeCls.replace('/', '.'), patched);
 
                 if (verifier != null) {
@@ -2465,9 +2501,15 @@ public final class MinecraftAdapter17Test {
             p.openContainer = wb;
             ad.onPlayerJoin(p);
 
-            // C17 custom payload transfer (v1 compat 22 B) moves 2 planks into grid slot 1 and emits 48 B S2C.
+            // C17 custom payload transfer uses the <=20-char 1.7.10 wire alias; overlong/oversized C17 frames are rejected.
             byte[] c2sV1 = new VanillaJeiTransferBridge.JeiTransferC2s(11L, 1, 0, 77, false).encode();
             ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, c2sV1));
+            check(wb.inventorySlots.get(1).stack == null, "1.7.10 C17 rejects 22-char canonical channel name");
+            check(hasDiag(rt.diagnostics(), "MC17_NET_C2S_INVALID_FRAME"), "1.7.10 C17 logs MC17_NET_C2S_INVALID_FRAME for overlong channel");
+            ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.CHANNEL_LEGACY_17,
+                new byte[VanillaJeiTransferBridge.LEGACY_17_MAX_C2S_PAYLOAD_BYTES + 1]));
+            check(wb.inventorySlots.get(1).stack == null, "1.7.10 C17 rejects 32767 B payload");
+            ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.CHANNEL_LEGACY_17, c2sV1));
             check(wb.inventorySlots.get(1).stack != null, "1.7.10 grid slot 1 filled");
             checkEq(2, wb.inventorySlots.get(1).stack.stackSize, "1.7.10 grid slot 1 count == 2");
             checkEq(6, wb.inventorySlots.get(10).stack.stackSize, "1.7.10 inv slot 10 decremented to 6");
@@ -2491,6 +2533,21 @@ public final class MinecraftAdapter17Test {
             checkEq(200, ad.handleJeiUtilityPayload(p, healJut, 0, healJut.length).statusCode,
                 "1.7.10 JUT1 allowed 200 for OP level 2");
             check(p.health == 20.0f, "1.7.10 OP heal restored health to 20.0");
+
+            // C17 wire alias for utility channel routes JUT1; 32-byte JUT2 decodes via dispatchJeiUtility.
+            p.health = 10.0f;
+            ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17, healJut));
+            check(p.health == 20.0f, "1.7.10 C17 utility wire alias routes JUT1");
+            p.health = 10.0f;
+            ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17,
+                new byte[VanillaJeiTransferBridge.LEGACY_17_MAX_C2S_PAYLOAD_BYTES + 1]));
+            check(p.health == 10.0f, "1.7.10 C17 utility wire alias rejects 32767 B payload");
+            p.opLevel = 0;
+            byte[] jut2 = new VanillaJeiTransferBridge.CheatGiveRequest(
+                0, Xxh64.hash("minecraft:planks"), 0, 4, VanillaJeiTransferBridge.CheatGiveTarget.INVENTORY, 0).encode();
+            checkEq(403, ad.handleJeiUtilityPayload(p, jut2, 0, jut2.length).statusCode,
+                "1.7.10 JUT2 (32 B) denied 403 for non-OP player");
+            p.opLevel = 2;
 
             // Off-thread transfer defers until onServerTick on server thread.
             ad.onServerTick(new Object());
@@ -2811,8 +2868,22 @@ public final class MinecraftAdapter17Test {
             check(rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
                 "1.7.10 dedicated sendNetS2c routes via NetHandlerPlayServer");
             checkEq(1L, victim.playerNetServerHandler.sent.size(), "1.7.10 S3FPacketCustomPayload delivered");
-            check(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(victim.playerNetServerHandler.sent.get(0).channel),
-                "1.7.10 S3F channel matches");
+            check(VanillaJeiTransferBridge.CHANNEL_LEGACY_17.equals(victim.playerNetServerHandler.sent.get(0).channel),
+                "1.7.10 S3F translates recipe_transfer to 1.7.10 wire alias");
+            check(rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.UTILITY_CHANNEL, pkt),
+                "1.7.10 dedicated sendNetS2c routes utility channel");
+            check(VanillaJeiTransferBridge.UTILITY_CHANNEL_LEGACY_17.equals(victim.playerNetServerHandler.sent.get(1).channel),
+                "1.7.10 S3F translates jei_utility to 1.7.10 wire alias");
+            check(!rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.CHANNEL_LEGACY_17, pkt),
+                "1.7.10 dedicated sendNetS2c rejects reserved wire alias as canonical input");
+            check(hasDiag(rtDed.diagnostics(), "MC17_NET_S2C_INVALID_FRAME"),
+                "1.7.10 S3F logs MC17_NET_S2C_INVALID_FRAME for reserved alias");
+            check(rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL,
+                new byte[VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES]),
+                "1.7.10 dedicated sendNetS2c accepts max 65535 B S3F payload");
+            check(!rtDed.sendNetS2c(77L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL,
+                new byte[VanillaJeiTransferBridge.LEGACY_17_MAX_PAYLOAD_BYTES + 1]),
+                "1.7.10 dedicated sendNetS2c rejects 65536 B S3F payload");
 
             byte[] spoof = new VanillaJeiTransferBridge.JeiTransferC2sV2(
                 77L, 1, 0, 0, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();

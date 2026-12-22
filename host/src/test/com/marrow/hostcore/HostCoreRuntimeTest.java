@@ -1488,6 +1488,7 @@ public final class HostCoreRuntimeTest {
         volatile byte[] clotSectionResponse;
         volatile String rejectConfigKey;
         volatile int rejectConfigRc = -2;
+        volatile Runnable onDispatch;
 
         @Override public String backendName() { return "mock"; }
         @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
@@ -1513,6 +1514,10 @@ public final class HostCoreRuntimeTest {
         @Override public void shutdown() {}
         @Override public int dispatch(long frameAddr, long hookBit) {
             dispatchedHooks.add(Long.valueOf(hookBit));
+            Runnable cb = onDispatch;
+            if (cb != null) {
+                cb.run();
+            }
             return nextDispatchRc;
         }
         @Override public int pollControl(long frameAddr) { return 0; }
@@ -1746,10 +1751,55 @@ public final class HostCoreRuntimeTest {
                 checkEq(2, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "next frame dispatches HOOK_WORLD_GBUFFER again");
                 rt.onShaderFrameEnd();
 
+                // Draw-scoped swap: HOOK_WORLD_GBUFFER must still fire on first non-shadow stage entry
+                // strictly before beginStage (while hasRenderedGbufferThisFrame is false), never late on exit/worldPost.
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC] = 19;
+                rt.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+                rt.shaderGbufferBridge().setDrawScopedSwap(true);
+                final int[] progDuringDispatch = new int[] { -1 };
+                b.onDispatch = new Runnable() {
+                    @Override public void run() {
+                        Long last = b.dispatchedHooks.get(b.dispatchedHooks.size() - 1);
+                        if (last.longValue() == HostAbi.HOOK_WORLD_GBUFFER) {
+                            progDuringDispatch[0] = rt.shaderGbufferBridge().getActiveStageProgram();
+                        }
+                    }
+                };
+                try {
+                    rt.onShaderFrameBegin(rt.hostFrame().address());
+                    check(rt.shaderGbufferBridge().isDrawScopedSwap(), "draw-scoped swap enabled");
+                    check(!rt.shaderGbufferBridge().hasRenderedGbufferThisFrame(), "no gbuffer draw yet before stage entry");
+                    rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+                    checkEq(2, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "draw-scoped shadow stage skips HOOK_WORLD_GBUFFER");
+                    rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+                    checkEq(3, countHook(b, HostAbi.HOOK_WORLD_GBUFFER),
+                        "draw-scoped first non-shadow stage entry dispatches HOOK_WORLD_GBUFFER before any draw");
+                    checkEq(0, progDuringDispatch[0],
+                        "HOOK_WORLD_GBUFFER fired strictly before ShaderGbufferBridge.beginStage");
+                    checkEq(19, rt.shaderGbufferBridge().getActiveStageProgram(),
+                        "beginStage activated skybasic program after HOOK_WORLD_GBUFFER");
+                    rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+                    rt.onWorldPost();
+                    checkEq(3, countHook(b, HostAbi.HOOK_WORLD_GBUFFER),
+                        "stage exit and onWorldPost do not re-dispatch HOOK_WORLD_GBUFFER");
+                    rt.onShaderFrameEnd();
+
+                    // Frame with no geometry stage entry never fires a late HOOK_WORLD_GBUFFER on STAGE_NONE or onWorldPost.
+                    rt.onShaderFrameBegin(rt.hostFrame().address());
+                    rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+                    rt.onWorldPost();
+                    checkEq(3, countHook(b, HostAbi.HOOK_WORLD_GBUFFER),
+                        "STAGE_NONE and onWorldPost never dispatch late HOOK_WORLD_GBUFFER");
+                    rt.onShaderFrameEnd();
+                } finally {
+                    b.onDispatch = null;
+                    rt.shaderGbufferBridge().clearDrawScopedSwapOverride();
+                }
+
                 // Disabled again -> 0 extra dispatches.
                 rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
                 MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, true);
-                checkEq(2, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "disabling shaders stops HOOK_WORLD_GBUFFER");
+                checkEq(3, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "disabling shaders stops HOOK_WORLD_GBUFFER");
 
                 // 10c. HOOK_WORLD_GBUFFER skipped when bit is absent from activeHooksMask even if shaders enabled.
                 MockBackend bNoHook = new MockBackend();
@@ -1842,11 +1892,51 @@ public final class HostCoreRuntimeTest {
                     buildJup1Packet(1, 5), 0, VanillaJeiTransferBridge.UTILITY_PKT_BYTES, new Object(), null, null, tcl);
                 checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, deniedOff.statusCode,
                     "JUP1 returns 403 when jei.cheat_mode is false");
+                byte[] jut2 = new VanillaJeiTransferBridge.CheatGiveRequest(
+                    0, 0x12345678L, 7, 16, VanillaJeiTransferBridge.CheatGiveTarget.INVENTORY, 0).encode();
+                VanillaJeiTransferBridge.UtilityResult jut2Off = rt.dispatchJeiUtility(
+                    jut2, 0, jut2.length, new Object(), null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, jut2Off.statusCode,
+                    "JUT2 (32 B) returns 403 when jei.cheat_mode is false");
+                check(jut2Off.action == VanillaJeiTransferBridge.UtilityAction.GIVE_ITEM,
+                    "JUT2 decodes to UtilityAction.GIVE_ITEM");
                 rt.setJeiCheatEnabled(true);
                 VanillaJeiTransferBridge.UtilityResult deniedNoPerm = rt.dispatchJeiUtility(
                     jut, 0, jut.length, new Object(), null, null, tcl);
                 checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, deniedNoPerm.statusCode,
                     "JUT1 returns 403 when player lacks OP level 2 / unmapped permissions");
+                // Valid JUT2 at non-zero offset with HOTBAR_SLOT decodes cleanly (503 on null player, 403 without OP).
+                byte[] jut2Hotbar = new VanillaJeiTransferBridge.CheatGiveRequest(
+                    0, 0x99887766L, 3, 2, VanillaJeiTransferBridge.CheatGiveTarget.HOTBAR_SLOT, 4).encode();
+                byte[] paddedJut2 = new byte[jut2Hotbar.length + 5];
+                System.arraycopy(jut2Hotbar, 0, paddedJut2, 3, jut2Hotbar.length);
+                VanillaJeiTransferBridge.UtilityResult jut2NoPlayer = rt.dispatchJeiUtility(
+                    paddedJut2, 3, VanillaJeiTransferBridge.UTILITY_GIVE_EX_BYTES, null, null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, jut2NoPlayer.statusCode,
+                    "JUT2 (32 B, offset 3) decodes cleanly before null-player 503");
+                check(jut2NoPlayer.action == VanillaJeiTransferBridge.UtilityAction.GIVE_ITEM,
+                    "JUT2 HOTBAR_SLOT decodes to UtilityAction.GIVE_ITEM");
+                VanillaJeiTransferBridge.UtilityResult jut2NoPerm = rt.dispatchJeiUtility(
+                    paddedJut2, 3, VanillaJeiTransferBridge.UTILITY_GIVE_EX_BYTES, new Object(), null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, jut2NoPerm.statusCode,
+                    "JUT2 (32 B) returns 403 when player lacks OP level 2 / unmapped permissions");
+                // Malformed 32-byte JUT2 (bad magic and reserved byte non-zero) returns 400.
+                byte[] badJut2Magic = jut2.clone();
+                badJut2Magic[0] ^= 0x01;
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST,
+                    rt.dispatchJeiUtility(badJut2Magic, 0, badJut2Magic.length, new Object(), null, null, tcl).statusCode,
+                    "JUT2 bad magic returns 400");
+                byte[] badJut2Res = jut2.clone();
+                badJut2Res[9] = 1;
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST,
+                    rt.dispatchJeiUtility(badJut2Res, 0, badJut2Res.length, new Object(), null, null, tcl).statusCode,
+                    "JUT2 non-zero reserved byte returns 400");
+                byte[] badJut2Count = jut2.clone();
+                Xxh64.putLe32(badJut2Count, 24, VanillaJeiTransferBridge.MAX_GIVE_COUNT + 1);
+                Xxh64.putLe32(badJut2Count, 28, 0);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST,
+                    rt.dispatchJeiUtility(badJut2Count, 0, badJut2Count.length, new Object(), null, null, tcl).statusCode,
+                    "JUT2 count above MAX_GIVE_COUNT returns 400");
             } finally {
                 rt.shutdown();
             }
@@ -2482,6 +2572,33 @@ public final class HostCoreRuntimeTest {
                     "removed include clear retried and succeeded");
                 check(bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX),
                     "default.json re-sent after include removal succeeded");
+
+                // Restoring the exact same include/default.json bytes after clear re-sends include then unchanged default.json.
+                bf.configOrder.clear();
+                rm.entries.put("minecraft:font/include/default.json", incV3);
+                rtf.onResourceReloadComplete();
+                int idxRestInc = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                int idxRestDef = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX);
+                check(idxRestInc >= 0 && idxRestDef > idxRestInc,
+                    "restoring cleared include/default.json re-sends unchanged default.json after include");
+
+                // Positive non-zero rc also does not cache include hash and retries on next reload.
+                bf.configOrder.clear();
+                bf.rejectConfigKey = HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX;
+                bf.rejectConfigRc = 1;
+                rm.entries.put("minecraft:font/include/default.json",
+                    "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":8}}]}".getBytes(StandardCharsets.UTF_8));
+                rtf.onResourceReloadComplete();
+                check(!bf.configOrder.contains(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX),
+                    "skipped default.json re-send when include write returned positive non-zero rc");
+                bf.rejectConfigKey = null;
+                bf.rejectConfigRc = -2;
+                bf.configOrder.clear();
+                rtf.onResourceReloadComplete();
+                check(bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX) >= 0
+                    && bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX)
+                        > bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "positive non-zero rc did not cache include hash; retried include then default.json");
             } finally {
                 rtf.shutdown();
             }
@@ -2734,11 +2851,27 @@ public final class HostCoreRuntimeTest {
                 checkEq(1, counts[1], "onChunkUnload delivered to VesselSuite");
                 checkEq(1, counts[2], "onSectionDirty delivered to VesselSuite");
 
-                // rightExclusionX syncs from HF_OUT_RIGHT_EXCL_X (clamped >= 0) and resets to 0 on uninstallFromBridge.
+                // rightExclusionX syncs from HF_OUT_RIGHT_EXCL_X (clamped >= 0) only while mcScreenOpen or drawerOpen,
+                // resets to 0 when both are closed, and resets to 0 on uninstallFromBridge.
                 rt.installIntoBridge();
+                rt.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, 0);
+                rt.hostFrame().putInt(HostAbi.HF_DRAWER_OPEN, 0);
                 rt.hostFrame().putInt(HostAbi.HF_OUT_RIGHT_EXCL_X, 940);
                 rt.syncClientOutputs(0);
-                checkEq(940, MarrowBridge.rightExclusionX, "syncClientOutputs forwards HF_OUT_RIGHT_EXCL_X");
+                checkEq(0, MarrowBridge.rightExclusionX,
+                    "syncClientOutputs forces rightExclusionX to 0 when !mcScreenOpen && !drawerOpen");
+                rt.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, 1);
+                rt.syncClientOutputs(0);
+                checkEq(940, MarrowBridge.rightExclusionX,
+                    "syncClientOutputs forwards HF_OUT_RIGHT_EXCL_X when mcScreenOpen");
+                rt.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, 0);
+                rt.syncClientOutputs(0);
+                checkEq(0, MarrowBridge.rightExclusionX,
+                    "syncClientOutputs resets stale rightExclusionX to 0 when screen closes");
+                rt.hostFrame().putInt(HostAbi.HF_DRAWER_OPEN, 1);
+                rt.syncClientOutputs(0);
+                checkEq(940, MarrowBridge.rightExclusionX,
+                    "syncClientOutputs forwards HF_OUT_RIGHT_EXCL_X when drawerOpen");
                 rt.hostFrame().putInt(HostAbi.HF_OUT_RIGHT_EXCL_X, -25);
                 rt.syncClientOutputs(0);
                 checkEq(0, MarrowBridge.rightExclusionX, "syncClientOutputs clamps negative HF_OUT_RIGHT_EXCL_X to 0");

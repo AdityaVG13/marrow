@@ -2965,13 +2965,6 @@ public final class HostCoreRuntime {
         flushRenderToHostFrame();
         if (gbufferBridge.isEnabled()) {
             syncShaderUniforms();
-            if (!worldGbufferDispatchedThisFrame
-                && gbufferBridge.isDrawScopedSwap()
-                && gbufferBridge.hasRenderedGbufferThisFrame()
-                && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
-                worldGbufferDispatchedThisFrame = true;
-                dispatch(HostAbi.HOOK_WORLD_GBUFFER);
-            }
         }
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
         syncClientOutputs(out);
@@ -4275,7 +4268,12 @@ public final class HostCoreRuntime {
         }
         if (bridgeInstalled) {
             BridgeAdapter.syncFogAndMask(hostFrame.getInt(HostAbi.HF_OUT_FOG_RGBA), activeHooksMask);
-            BridgeAdapter.setRightExclusionX(Math.max(0, hostFrame.getInt(HostAbi.HF_OUT_RIGHT_EXCL_X)));
+            boolean mcScreenOpen = hostFrame.getInt(HostAbi.HF_MC_SCREEN_OPEN) != 0;
+            boolean drawerOpen = hostFrame.getInt(HostAbi.HF_DRAWER_OPEN) != 0;
+            int rightExcl = (mcScreenOpen || drawerOpen)
+                ? Math.max(0, hostFrame.getInt(HostAbi.HF_OUT_RIGHT_EXCL_X))
+                : 0;
+            BridgeAdapter.setRightExclusionX(rightExcl);
         }
     }
 
@@ -4637,19 +4635,13 @@ public final class HostCoreRuntime {
         try {
             if (stage == ShaderGbufferBridge.STAGE_NONE) {
                 gbufferBridge.endStage();
-                if (!worldGbufferDispatchedThisFrame
-                    && gbufferBridge.isDrawScopedSwap()
-                    && gbufferBridge.hasRenderedGbufferThisFrame()
-                    && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
-                    worldGbufferDispatchedThisFrame = true;
-                    dispatch(HostAbi.HOOK_WORLD_GBUFFER);
-                }
             } else {
                 syncShaderUniforms();
+                // Dispatch HOOK_WORLD_GBUFFER before beginStage on the first non-shadow stage so
+                // native first-bind clears and .Prepare passes run before any geometry draws.
                 if (!worldGbufferDispatchedThisFrame
                     && stage >= ShaderGbufferBridge.STAGE_GBUFFERS_BASIC
                     && stage <= ShaderGbufferBridge.MAX_STAGE_ID
-                    && (!gbufferBridge.isDrawScopedSwap() || gbufferBridge.hasRenderedGbufferThisFrame())
                     && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
                     worldGbufferDispatchedThisFrame = true;
                     dispatch(HostAbi.HOOK_WORLD_GBUFFER);
@@ -6220,9 +6212,13 @@ public final class HostCoreRuntime {
     }
 
     /**
-     * Decodes a {@code JUT1} (24 B) or {@code JUP1} (36 B) JEI utility payload and executes it through
-     * {@link VanillaJeiTransferBridge#executeUtility} respecting {@link #isJeiCheatEnabled()} and the
-     * fail-closed OP level 2 / Creative gate.
+     * Decodes a {@code JUT1} (24 B), {@code JUT2} (32 B), or {@code JUP1} (36 B) JEI utility payload
+     * and executes it through {@link VanillaJeiTransferBridge#executeUtility} respecting
+     * {@link #isJeiCheatEnabled()} and the fail-closed OP level 2 / Creative gate.
+     *
+     * <p>{@code JUT2} payloads decode through {@link VanillaJeiTransferBridge.UtilityRequest#decodeJut2},
+     * preserving {@code key}, {@code count}, and {@code metaId} (dropping {@code kind}, {@code target},
+     * and {@code hotbarSlot} until {@link VanillaJeiTransferBridge.UtilityOps} supports extended placement).
      */
     public VanillaJeiTransferBridge.UtilityResult dispatchJeiUtility(
         byte[] payload,
@@ -6237,6 +6233,8 @@ public final class HostCoreRuntime {
         try {
             if (len == VanillaJeiTransferBridge.UTILITY_PKT_BYTES) {
                 req = VanillaJeiTransferBridge.UtilityEnvelope.decode(payload, off, len).request;
+            } else if (len == VanillaJeiTransferBridge.UTILITY_GIVE_EX_BYTES) {
+                req = VanillaJeiTransferBridge.UtilityRequest.decodeJut2(payload, off, len);
             } else if (len == VanillaJeiTransferBridge.UTILITY_PACKET_BYTES) {
                 req = VanillaJeiTransferBridge.UtilityRequest.decodeJut1(payload, off, len);
             } else {

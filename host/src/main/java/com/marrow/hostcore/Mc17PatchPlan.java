@@ -716,13 +716,18 @@ public final class Mc17PatchPlan {
             "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(0)));
 
-        // Optional tooltip width clamp hooks on GuiScreen.drawHoveringText(Ljava/util/List;II)V
-        // (mapped in builtin.blood by 9f0ecad, preserving TRACKED_CLASSES == 16): HEAD ->
-        // MarrowBridge.onTooltip17Head(Ljava/lang/Object;)V and TAIL ->
-        // MarrowBridge.onTooltip17Tail(Ljava/lang/Object;)V with Arg.ALOAD_0. Deferred until
-        // W25-GBUF-LIVE-TERRAIN adds both methods to MarrowBridge (ProxyFactoryTest verifies every
-        // emitted MarrowBridge signature exists under SymbolTable.identity, and MinecraftAdapter17Test
-        // asserts optionalUnresolved().size() == 6 -> update to 8 when enabling).
+        // 13. Optional tooltip width clamp hooks on GuiScreen.drawHoveringText(Ljava/util/List;II)V
+        // (preserving TRACKED_CLASSES == 16).
+        list.add(head(
+            "guiScreen.drawHoveringText.tooltipHead", MC_GUI_SCREEN, "drawHoveringText",
+            "(Ljava/util/List;II)V", true, true,
+            "onTooltip17Head", "(Ljava/lang/Object;)V",
+            Arg.ALOAD_0));
+        list.add(tail(
+            "guiScreen.drawHoveringText.tooltipTail", MC_GUI_SCREEN, "drawHoveringText",
+            "(Ljava/util/List;II)V", true, true,
+            "onTooltip17Tail", "(Ljava/lang/Object;)V",
+            Arg.ALOAD_0));
 
         return list;
     }

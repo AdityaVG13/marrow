@@ -1313,6 +1313,8 @@ public final class MinecraftAdapter21
             && getRain != null && getThunder != null && getGammaOpt != null && getOptVal != null
             && getNvHolder != null && getDarkHolder != null && hasEffect != null && getSkyFlash != null;
         return new VesselSuite.LightmapKeyProvider() {
+            private volatile CachedDimId cachedDim;
+
             @Override
             public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
                 if (!ready || !Float.isFinite(partialTick) || outEnvKey1 == null || outEnvKey1.length < 1) {
@@ -1334,11 +1336,21 @@ public final class MinecraftAdapter21
                         return false;
                     }
                     Object rk = getDim.invokeExact(lvl);
-                    Object loc = rk != null ? getRkLoc.invokeExact(rk) : null;
-                    if (loc == null) {
+                    if (rk == null) {
                         return false;
                     }
-                    int dim = encodeDimId(loc.toString());
+                    final int dim;
+                    CachedDimId cd = cachedDim;
+                    if (cd != null && cd.key == rk) {
+                        dim = cd.dimId;
+                    } else {
+                        Object loc = getRkLoc.invokeExact(rk);
+                        if (loc == null) {
+                            return false;
+                        }
+                        dim = encodeDimId(loc.toString());
+                        cachedDim = new CachedDimId(rk, dim);
+                    }
                     long worldTime = (long) getDayTime.invokeExact(lvl);
                     float pt = Math.max(0.0f, Math.min(1.0f, partialTick));
                     float rain = (float) getRain.invokeExact(lvl, pt);
@@ -6143,11 +6155,25 @@ public final class MinecraftAdapter21
         return mSetVal.invoke(state, prop, val);
     }
 
+    private static final class CachedDimId {
+        final Object key;
+        final int dimId;
+
+        CachedDimId(Object key, int dimId) {
+            this.key = key;
+            this.dimId = dimId;
+        }
+    }
+
     private static int normalizeStateBits(int sb) {
         int m = sb & (ProxyBlockFactory.STATE_FACING
             | ProxyBlockFactory.STATE_LIT
+            | ProxyBlockFactory.STATE_TIER
+            | ProxyBlockFactory.STATE_AXIS
+            | ProxyBlockFactory.STATE_OPEN
             | ProxyBlockFactory.STATE_POWERED
             | ProxyBlockFactory.STATE_WATERLOGGED
+            | ProxyBlockFactory.STATE_ACTIVE
             | ProxyBlockFactory.STATE_FACING_6);
         return (m & ProxyBlockFactory.STATE_FACING_6) != 0 ? (m & ~ProxyBlockFactory.STATE_FACING) : m;
     }
