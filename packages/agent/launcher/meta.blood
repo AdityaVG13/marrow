@@ -10,13 +10,13 @@ priv const MAX_REQUIRES: u64 = 256u64
 
 /// Resolved standalone vanilla Minecraft launch metadata and relative library paths.
 pub struct LaunchPlan {
-    /// Minecraft version string (for example `"1.21.1"` or `"26.1.2"`).
+    /// Minecraft version string (for example `"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
     pub mc_version: str,
     /// Fully qualified vanilla main class (for example `"net.minecraft.client.main.Main"`).
     pub main_class: str,
-    /// Mojang asset index identifier (for example `"17"` or `"30"`).
+    /// Mojang asset index identifier (for example `"1.7.10"`, `"17"`, or `"30"`).
     pub asset_index: str,
-    /// Required or suggested LWJGL 3 version from `requires` (empty if absent).
+    /// Required or suggested LWJGL 2 or LWJGL 3 version from `requires` (empty if absent).
     pub lwjgl_version: str,
     /// Deduplicated Maven-relative library JAR paths under `<prism_root>/libraries/`.
     pub classpath_rel: Vec<str>,
@@ -632,24 +632,45 @@ priv fn parse_libraries(
     }
 }
 
-priv fn infer_lwjgl_version_from_paths(paths: [str]) -> str {
-    let prefix: [u8] = "org/lwjgl/lwjgl/"
+priv fn extract_version_after_prefix(raw: [u8], prefix: [u8]) -> Option<str> {
     let pn: u64 = prefix.len()
+    if raw.len() <= pn || !http.eq_ascii_ci(raw[0u64..pn], prefix) {
+        return .None
+    }
+    let j: u64 = pn
+    while j < raw.len() && raw[j] != '/' {
+        j += 1u64
+    }
+    if j <= pn || j >= raw.len() {
+        return .None
+    }
+    let first: u8 = raw[pn]
+    if first < '0' || first > '9' {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(raw[pn..j]))
+}
+
+priv fn infer_lwjgl_version_from_paths(paths: [str]) -> str {
+    let lwjgl3_prefix: [u8] = "org/lwjgl/lwjgl/"
+    let lwjgl2_prefix: [u8] = "org/lwjgl/lwjgl/lwjgl/"
+    let lwjgl2_fallback: str = ""
     let i: u64 = 0u64
     while i < paths.len() {
         let raw: [u8] = paths[i]
-        if raw.len() > pn && http.eq_ascii_ci(raw[0u64..pn], prefix) {
-            let j: u64 = pn
-            while j < raw.len() && raw[j] != '/' {
-                j += 1u64
-            }
-            if j > pn && j < raw.len() {
-                return std.text.from_utf8_lossy(raw[pn..j])
+        match extract_version_after_prefix(raw, lwjgl3_prefix) {
+            .Some(v) => return v,
+            .None => {},
+        }
+        if lwjgl2_fallback.len() == 0u64 {
+            match extract_version_after_prefix(raw, lwjgl2_prefix) {
+                .Some(v) => lwjgl2_fallback = move v,
+                .None => {},
             }
         }
         i += 1u64
     }
-    ""
+    lwjgl2_fallback
 }
 
 /// Parses a standalone vanilla PrismLauncher (`net.minecraft/<ver>.json`) or Mojang
@@ -658,7 +679,7 @@ priv fn infer_lwjgl_version_from_paths(paths: [str]) -> str {
 /// Extracts `version` (or Mojang `id`), `mainClass`, `assetIndex.id`, `mainJar`,
 /// filtered `libraries` (evaluating `rules`, `natives`, and native classifier arch tags),
 /// and the `requires` LWJGL version (falling back to an inline `org/lwjgl/lwjgl/<ver>/`
-/// path when `requires` is absent). Fails with `InvalidJson` on syntax or trailing-token
+/// or LWJGL 2 `org/lwjgl/lwjgl/lwjgl/<ver>/` path when `requires` is absent). Fails with `InvalidJson` on syntax or trailing-token
 /// errors, `InvalidType` on wrong JSON kinds, `MissingField` if `mainClass` is absent or
 /// empty, and `InvalidCoordinate` on unsafe `mainClass` names, malformed Maven
 /// coordinates, or unsafe artifact paths.
@@ -771,7 +792,7 @@ priv fn merge_lwjgl_plan(parsed: LaunchPlan, mut plan: LaunchPlan) {
     }
 }
 
-/// Parses a PrismLauncher LWJGL 3 metadata document (`org.lwjgl3/<ver>.json`) via
+/// Parses a PrismLauncher LWJGL 2 (`org.lwjgl/<ver>.json`) or LWJGL 3 (`org.lwjgl3/<ver>.json`) metadata document via
 /// `std.json.Cursor` and appends matching platform JARs and native JARs into `plan`.
 ///
 /// Updates `plan.lwjgl_version` when the document declares a non-empty `version`,
@@ -858,9 +879,11 @@ priv fn u32_to_str(v: u32) -> str {
 /// optional `--quickPlaySingleplayer` world name.
 ///
 /// The returned vector begins with JVM flags (starting with
-/// `--enable-native-access=ALL-UNNAMED`), followed by `-cp <classpath>`,
-/// `plan.main_class`, and vanilla Minecraft client arguments. The `java` executable path
-/// itself is omitted so callers pass it directly as the spawn binary.
+/// `--enable-native-access=ALL-UNNAMED` on modern Java versions), followed by
+/// `-cp <classpath>`, `plan.main_class`, and vanilla Minecraft client arguments.
+/// For Minecraft `1.7.10` (Java 8 and LWJGL 2), omits `--enable-native-access=ALL-UNNAMED`
+/// and macOS `-XstartOnFirstThread`, and appends `--userProperties {}`. The `java`
+/// executable path itself is omitted so callers pass it directly as the spawn binary.
 pub fn build_java_argv_for_os(
     plan: LaunchPlan,
     os: OsKind,
@@ -880,9 +903,12 @@ pub fn build_java_argv_for_os(
     let libs_dir: str = join_path_str(prism_root, "libraries", path_sep)
     let assets_dir: str = join_path_str(prism_root, "assets", path_sep)
 
-    let argv: Vec<str> = Vec.with_capacity<str>(32u64)
-    argv.push("--enable-native-access=ALL-UNNAMED")
-    if os is .Macos {
+    let is_1710: bool = is_mc_1_7_10(plan.mc_version)
+    let argv: Vec<str> = Vec.with_capacity<str>(34u64)
+    if !is_1710 {
+        argv.push("--enable-native-access=ALL-UNNAMED")
+    }
+    if (os is .Macos) && !is_1710 {
         argv.push("-XstartOnFirstThread")
     }
     if agent_jar.len() > 0u64 {
@@ -945,6 +971,10 @@ pub fn build_java_argv_for_os(
     argv.push("0")
     argv.push("--uuid")
     argv.push("00000000-0000-0000-0000-000000000000")
+    if is_1710 {
+        argv.push("--userProperties")
+        argv.push("{}")
+    }
     argv.push("--userType")
     argv.push("legacy")
     argv.push("--width")

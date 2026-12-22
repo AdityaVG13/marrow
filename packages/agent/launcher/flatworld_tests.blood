@@ -439,3 +439,138 @@ test "flatworld_quiet_capture_rule_options_1_21_1_and_26_1_2" {
 
     assert fw_zero_alloc_rule_options() == 7u64
 }
+priv fn fw_assert_1_7_10_fields(doc: nbt.NbtDoc, cfg: ArenaConfig, want_feedback: str) {
+    assert doc.root_name == ""
+    let data: u32 = fw_field(doc, doc.root, "Data")
+    assert nbt.NbtDoc.tag_of(doc, data) == nbt.TAG_COMPOUND
+
+    assert fw_i64(doc, data, "version", nbt.TAG_INT) == 19133i64
+    assert fw_str(doc, data, "LevelName") == cfg.name
+    assert fw_str(doc, data, "generatorName") == "flat"
+    assert fw_i64(doc, data, "generatorVersion", nbt.TAG_INT) == 0i64
+    assert fw_str(doc, data, "generatorOptions") == "2;7,2x3,2;1;"
+    assert fw_i64(doc, data, "RandomSeed", nbt.TAG_LONG) == cfg.seed
+    assert fw_i64(doc, data, "MapFeatures", nbt.TAG_BYTE) == 0i64
+
+    assert fw_i64(doc, data, "GameType", nbt.TAG_INT) == cfg.game_type.to_i64()
+    assert fw_i64(doc, data, "hardcore", nbt.TAG_BYTE) == 0i64
+    let want_cmd: i64 = if cfg.allow_commands { 1i64 } else { 0i64 }
+    assert fw_i64(doc, data, "allowCommands", nbt.TAG_BYTE) == want_cmd
+
+    assert fw_i64(doc, data, "DayTime", nbt.TAG_LONG) == cfg.day_time
+    assert fw_i64(doc, data, "Time", nbt.TAG_LONG) == 0i64
+    assert fw_i64(doc, data, "LastPlayed", nbt.TAG_LONG) == 0i64
+    assert fw_i64(doc, data, "SizeOnDisk", nbt.TAG_LONG) == 0i64
+
+    assert fw_i64(doc, data, "raining", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "rainTime", nbt.TAG_INT) == 1_000_000i64
+    assert fw_i64(doc, data, "thundering", nbt.TAG_BYTE) == 0i64
+    assert fw_i64(doc, data, "thunderTime", nbt.TAG_INT) == 1_000_000i64
+
+    assert fw_i64(doc, data, "SpawnX", nbt.TAG_INT) == cfg.spawn_x.to_i64()
+    assert fw_i64(doc, data, "SpawnY", nbt.TAG_INT) == cfg.spawn_y.to_i64()
+    assert fw_i64(doc, data, "SpawnZ", nbt.TAG_INT) == cfg.spawn_z.to_i64()
+    assert fw_i64(doc, data, "initialized", nbt.TAG_BYTE) == 0i64
+
+    let rules: u32 = fw_field(doc, data, "GameRules")
+    assert fw_str(doc, rules, "doDaylightCycle") == "false"
+    assert fw_str(doc, rules, "doMobSpawning") == "false"
+    assert fw_str(doc, rules, "doWeatherCycle") == "false"
+    assert fw_str(doc, rules, "commandBlockOutput") == "false"
+    assert fw_str(doc, rules, "sendCommandFeedback") == want_feedback
+
+    // Post-1.7.10 tags must be omitted in the legacy Anvil schema.
+    assert nbt.NbtDoc.get_field(doc, data, "DataVersion") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "WorldGenSettings") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "Version") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "DataPacks") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "DragonFight") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "spawn") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "difficulty_settings") is .None
+    assert nbt.NbtDoc.get_field(doc, data, "Difficulty") is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fw_zero_alloc_1_7_10_check(v17: str, v121: str) -> u64 {
+    let acc: u64 = 0u64
+    if is_mc_1_7_10(v17) {
+        acc += 1u64
+    }
+    if !is_mc_1_7_10(v121) {
+        acc += 2u64
+    }
+    if !uses_split_saved_data(DATA_VERSION_1_7_10) {
+        acc += 4u64
+    }
+    acc
+}
+
+test "flatworld_1_7_10_roundtrip_and_determinism" {
+    let cfg: ArenaConfig = ArenaConfig.default_1_7_10()
+    assert cfg.mc_version == "1.7.10"
+    assert cfg.data_version == 0i32
+    assert cfg.seed == 0x6D6172726F77i64
+    assert cfg.day_time == 6000i64
+    assert cfg.spawn_x == 0i32 && cfg.spawn_y == 4i32 && cfg.spawn_z == 0i32
+    assert cfg.game_type == 1i32
+    assert cfg.allow_commands
+    assert FLAT_GENERATOR_OPTIONS_1_7_10 == "2;7,2x3,2;1;"
+
+    let a: Vec<u8> = build_arena_level_dat(cfg)
+    let b: Vec<u8> = build_arena_level_dat_1_7_10(cfg)
+    let c: Vec<u8> = build_arena_level_dat(cfg)
+    assert std.bytes.eq(a.view_of(), b.view_of())
+    assert std.bytes.eq(a.view_of(), c.view_of())
+    fw_assert_gzip_header(a.view_of())
+
+    let doc: nbt.NbtDoc = fw_decode(a.view_of())
+    fw_assert_1_7_10_fields(doc, cfg, "false")
+
+    let files: Vec<ArenaFile> = build_arena_world_files(cfg)
+    assert files.len() == 1u64
+    assert files[0u64].rel_path == "level.dat"
+    assert std.bytes.eq(files[0u64].bytes.view_of(), a.view_of())
+
+    // Even if data_version is accidentally set >= 4772, 1.7.10 never emits split 26.1.x files.
+    let stale_dv: ArenaConfig = ArenaConfig.default_1_7_10()
+    stale_dv.data_version = DATA_VERSION_26_1_2
+    let stale_files: Vec<ArenaFile> = build_arena_world_files(stale_dv)
+    assert stale_files.len() == 1u64
+    assert std.bytes.eq(stale_files[0u64].bytes.view_of(), a.view_of())
+
+    // Optional sendCommandFeedback override works on 1.7.10.
+    let fb_on: ArenaRuleOptions = ArenaRuleOptions {
+        send_command_feedback: .Some(true),
+        show_advancement_messages: .Some(false),
+    }
+    let gz_fb: Vec<u8> = build_arena_level_dat_with_rules(cfg, fb_on)
+    let doc_fb: nbt.NbtDoc = fw_decode(gz_fb.view_of())
+    fw_assert_1_7_10_fields(doc_fb, cfg, "true")
+
+    // Custom fields and corrupt CRC-32 trailer rejection.
+    let custom: ArenaConfig = ArenaConfig.default_1_7_10()
+    custom.name = "sunset_1710"
+    custom.seed = -1i64
+    custom.day_time = 12250i64
+    custom.spawn_x = -8i32
+    custom.spawn_y = 6i32
+    custom.spawn_z = 16i32
+    custom.game_type = 0i32
+    custom.allow_commands = false
+    let gz_custom: Vec<u8> = build_arena_level_dat_1_7_10(custom)
+    assert !std.bytes.eq(gz_custom.view_of(), a.view_of())
+    let doc_custom: nbt.NbtDoc = fw_decode(gz_custom.view_of())
+    fw_assert_1_7_10_fields(doc_custom, custom, "false")
+
+    let n: u64 = gz_custom.len()
+    gz_custom[n - 8u64] = gz_custom[n - 8u64] ^ 0x01u8
+    let crc_err: Option<nbt.NbtError> = try {
+        let _: nbt.NbtDoc = nbt.decode_nbt_auto(gz_custom.view_of(), MAX_DECODE_BYTES, MAX_DECODE_DEPTH, MAX_DECODE_NODES)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert crc_err is .Some(.BadChecksum)
+
+    assert fw_zero_alloc_1_7_10_check("1.7.10", "1.21.1") == 7u64
+}

@@ -10,6 +10,7 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -23,10 +24,40 @@
 #define MSYS_JNICALL
 #endif
 
+/* Note: In standard C jni.h, native methods take `JNIEnv *env` where
+ * `JNIEnv` is `const struct JNINativeInterface_ *`. Here `JNIEnv` is
+ * kept as the single pointer passed in register 0 to preserve all 10
+ * existing export signatures untouched. */
 typedef void *JNIEnv;
+typedef void *jobject;
 typedef void *jclass;
+typedef void *jbyteArray;
 typedef int64_t jlong;
 typedef int32_t jint;
+typedef jint jsize;
+typedef int8_t jbyte;
+typedef uint8_t jboolean;
+
+/* Standard JNINativeInterface_ function-table slot indices (JNI 1.1-1.4+).
+ * Note: slot 229 is NewDirectByteBuffer; GetDirectBufferAddress is slot 230. */
+#define MSYS_JNI_IDX_EXCEPTION_CLEAR 17u
+#define MSYS_JNI_IDX_GET_ARRAY_LENGTH 171u
+#define MSYS_JNI_IDX_GET_BYTE_ARRAY_REGION 200u
+#define MSYS_JNI_IDX_EXCEPTION_CHECK 228u
+#define MSYS_JNI_IDX_GET_DIRECT_BUFFER_ADDRESS 230u
+
+#define MSYS_JNI_STACK_BUF_BYTES 4096u
+#define MSYS_JNI_MAX_PATH_BYTES 4096u
+#define MSYS_JNI_MAX_KEY_BYTES 4096u
+#define MSYS_JNI_MAX_VAL_BYTES (1024u * 1024u)
+
+typedef void (MSYS_JNICALL *msys_jni_env_exception_clear_fn)(JNIEnv env);
+typedef jsize (MSYS_JNICALL *msys_jni_env_get_array_len_fn)(JNIEnv env, jbyteArray arr);
+typedef void (MSYS_JNICALL *msys_jni_env_get_byte_region_fn)(
+    JNIEnv env, jbyteArray arr, jsize start, jsize len, jbyte *buf
+);
+typedef jboolean (MSYS_JNICALL *msys_jni_env_exception_check_fn)(JNIEnv env);
+typedef void *(MSYS_JNICALL *msys_jni_env_get_direct_addr_fn)(JNIEnv env, jobject buf);
 
 typedef int32_t (*msys_jni_abi_version_fn)(void);
 typedef int32_t (*msys_jni_init_fn)(uint64_t frame_addr, uint64_t gl_loader);
@@ -39,8 +70,19 @@ typedef int32_t (*msys_jni_thread_enter_fn)(void);
 typedef void (*msys_jni_thread_leave_fn)(void);
 typedef int32_t (*msys_jni_last_trap_fn)(void);
 
+typedef int64_t (*msys_jni_mmap_clot_fn)(uint64_t slot, uint64_t path_ptr, uint64_t path_len);
+typedef int32_t (*msys_jni_reload_mod_fn)(
+    uint64_t slot, uint64_t dll_ptr, uint64_t dll_len, uint64_t shadow_ptr, uint64_t shadow_len
+);
+typedef int32_t (*msys_jni_set_config_fn)(
+    uint64_t flags, uint64_t key_ptr, uint64_t key_len, uint64_t val_ptr, uint64_t val_len
+);
+
 _Static_assert(sizeof(void (*)(void)) == sizeof(uintptr_t), "function pointer size mismatch");
 _Static_assert(sizeof(void *) == sizeof(uintptr_t), "object pointer size mismatch");
+_Static_assert(sizeof(uintptr_t) <= sizeof(uint64_t), "pointer wider than uint64_t");
+_Static_assert(sizeof(jbyte) == 1, "jbyte size mismatch");
+_Static_assert(sizeof(jboolean) == 1, "jboolean size mismatch");
 
 typedef struct MsysJniCbs {
     msys_jni_abi_version_fn abi_version;
@@ -55,13 +97,24 @@ typedef struct MsysJniCbs {
     msys_jni_last_trap_fn last_trap;
 } MsysJniCbs;
 
-static MsysJniCbs g_jni_cbs;
+typedef struct MsysJniExtCbs {
+    msys_jni_mmap_clot_fn mmap_clot;
+    msys_jni_reload_mod_fn reload_mod;
+    msys_jni_set_config_fn set_config;
+} MsysJniExtCbs;
+
 /* 0 = unprobed, 1 = updating/probing, 2 = ready. */
 #ifdef _WIN32
-static volatile LONG g_jni_state = 0;
+typedef volatile LONG msys_jni_state_t;
 #else
-static int g_jni_state = 0;
+typedef int msys_jni_state_t;
 #endif
+
+static MsysJniCbs g_jni_cbs;
+static msys_jni_state_t g_jni_state = 0;
+
+static MsysJniExtCbs g_jni_ext_cbs;
+static msys_jni_state_t g_jni_ext_state = 0;
 
 static void msys_jni_yield(void) {
 #ifdef _WIN32
@@ -71,29 +124,29 @@ static void msys_jni_yield(void) {
 #endif
 }
 
-static int msys_jni_state_load(void) {
+static int msys_jni_state_load(msys_jni_state_t *state) {
 #ifdef _WIN32
-    return (int)InterlockedCompareExchange(&g_jni_state, 0, 0);
+    return (int)InterlockedCompareExchange(state, 0, 0);
 #else
-    return __atomic_load_n(&g_jni_state, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(state, __ATOMIC_ACQUIRE);
 #endif
 }
 
-static int msys_jni_state_cas(int expected, int desired) {
+static int msys_jni_state_cas(msys_jni_state_t *state, int expected, int desired) {
 #ifdef _WIN32
-    return InterlockedCompareExchange(&g_jni_state, (LONG)desired, (LONG)expected) == (LONG)expected;
+    return InterlockedCompareExchange(state, (LONG)desired, (LONG)expected) == (LONG)expected;
 #else
     return __atomic_compare_exchange_n(
-        &g_jni_state, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
+        state, &expected, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE
     );
 #endif
 }
 
-static void msys_jni_state_release_ready(void) {
+static void msys_jni_state_release_ready(msys_jni_state_t *state) {
 #ifdef _WIN32
-    InterlockedExchange(&g_jni_state, 2);
+    InterlockedExchange(state, 2);
 #else
-    __atomic_store_n(&g_jni_state, 2, __ATOMIC_RELEASE);
+    __atomic_store_n(state, 2, __ATOMIC_RELEASE);
 #endif
 }
 
@@ -128,12 +181,32 @@ void msys_register_jni_cbs(
     msys_assign_fn(&next.last_trap, last_trap);
 
     for (;;) {
-        int cur = msys_jni_state_load();
-        if (cur != 1 && msys_jni_state_cas(cur, 1)) break;
+        int cur = msys_jni_state_load(&g_jni_state);
+        if (cur != 1 && msys_jni_state_cas(&g_jni_state, cur, 1)) break;
         msys_jni_yield();
     }
     g_jni_cbs = next;
-    msys_jni_state_release_ready();
+    msys_jni_state_release_ready(&g_jni_state);
+}
+
+void msys_jni_register_ext(
+    uint64_t mmap_clot,
+    uint64_t reload_mod,
+    uint64_t set_config
+) {
+    MsysJniExtCbs next;
+    memset(&next, 0, sizeof(next));
+    msys_assign_fn(&next.mmap_clot, mmap_clot);
+    msys_assign_fn(&next.reload_mod, reload_mod);
+    msys_assign_fn(&next.set_config, set_config);
+
+    for (;;) {
+        int cur = msys_jni_state_load(&g_jni_ext_state);
+        if (cur != 1 && msys_jni_state_cas(&g_jni_ext_state, cur, 1)) break;
+        msys_jni_yield();
+    }
+    g_jni_ext_cbs = next;
+    msys_jni_state_release_ready(&g_jni_ext_state);
 }
 
 static void *msys_self_sym(const char *name) {
@@ -163,9 +236,9 @@ static void *msys_self_sym(const char *name) {
 
 static void msys_jni_ensure(void) {
     for (;;) {
-        int cur = msys_jni_state_load();
+        int cur = msys_jni_state_load(&g_jni_state);
         if (cur == 2) return;
-        if (cur == 0 && msys_jni_state_cas(0, 1)) break;
+        if (cur == 0 && msys_jni_state_cas(&g_jni_state, 0, 1)) break;
         msys_jni_yield();
     }
     MsysJniCbs resolved;
@@ -186,7 +259,108 @@ static void msys_jni_ensure(void) {
     RESOLVE(last_trap, "blood_cdylib_last_trap");
 #undef RESOLVE
     g_jni_cbs = resolved;
-    msys_jni_state_release_ready();
+    msys_jni_state_release_ready(&g_jni_state);
+}
+
+static void msys_jni_ext_ensure(void) {
+    for (;;) {
+        int cur = msys_jni_state_load(&g_jni_ext_state);
+        if (cur == 2) return;
+        if (cur == 0 && msys_jni_state_cas(&g_jni_ext_state, 0, 1)) break;
+        msys_jni_yield();
+    }
+    MsysJniExtCbs resolved;
+    memset(&resolved, 0, sizeof(resolved));
+#define RESOLVE_EXT(field, sym) do { \
+    void *sym_ptr = msys_self_sym(sym); \
+    if (sym_ptr) memcpy(&resolved.field, &sym_ptr, sizeof(resolved.field)); \
+} while (0)
+    RESOLVE_EXT(mmap_clot, "marrow_mmap_clot");
+    RESOLVE_EXT(reload_mod, "marrow_reload_mod");
+    RESOLVE_EXT(set_config, "marrow_set_config");
+#undef RESOLVE_EXT
+    g_jni_ext_cbs = resolved;
+    msys_jni_state_release_ready(&g_jni_ext_state);
+}
+
+static int msys_jni_load_fn(JNIEnv env, size_t idx, void *dst, size_t dst_size) {
+    if (!env || dst_size != sizeof(void *)) return 0;
+    const void *const *vtable = NULL;
+    memcpy(&vtable, env, sizeof(vtable));
+    if (!vtable) return 0;
+    const void *entry = vtable[idx];
+    if (!entry) return 0;
+    memcpy(dst, &entry, sizeof(entry));
+    return 1;
+}
+
+static int msys_jni_clear_exception(JNIEnv env) {
+    msys_jni_env_exception_check_fn check = NULL;
+    if (!msys_jni_load_fn(env, MSYS_JNI_IDX_EXCEPTION_CHECK, &check, sizeof(check))) {
+        return 0;
+    }
+    if (!check(env)) return 0;
+    msys_jni_env_exception_clear_fn clear = NULL;
+    if (msys_jni_load_fn(env, MSYS_JNI_IDX_EXCEPTION_CLEAR, &clear, sizeof(clear))) {
+        clear(env);
+    }
+    return 1;
+}
+
+/* Copies a Java byte[] into stack_buf (or heap when len > stack_cap).
+ * Avoids pinning JVM heap arrays across runtime calls. When arr is NULL
+ * or empty and allow_empty is non-zero, writes (0, 0) and returns 0.
+ * Caller must pass *out_heap to free() after use. */
+static int msys_jni_copy_bytes(
+    JNIEnv env,
+    jbyteArray arr,
+    size_t max_len,
+    int allow_empty,
+    uint8_t *stack_buf,
+    size_t stack_cap,
+    uint8_t **out_heap,
+    uint64_t *out_ptr,
+    uint64_t *out_len
+) {
+    *out_heap = NULL;
+    *out_ptr = 0u;
+    *out_len = 0u;
+    if (!arr) return allow_empty ? 0 : -1;
+
+    msys_jni_env_get_array_len_fn get_len = NULL;
+    if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_ARRAY_LENGTH, &get_len, sizeof(get_len))) {
+        return -1;
+    }
+    jsize raw_len = get_len(env, arr);
+    if (msys_jni_clear_exception(env)) return -1;
+    if (raw_len < 0) return -1;
+    if (raw_len == 0) return allow_empty ? 0 : -1;
+
+    size_t len = (size_t)raw_len;
+    if (len > max_len) return -1;
+
+    msys_jni_env_get_byte_region_fn get_region = NULL;
+    if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_BYTE_ARRAY_REGION, &get_region, sizeof(get_region))) {
+        return -1;
+    }
+
+    uint8_t *dst = stack_buf;
+    if (len > stack_cap) {
+        dst = (uint8_t *)malloc(len);
+        if (!dst) return -1;
+        *out_heap = dst;
+    }
+
+    get_region(env, arr, 0, raw_len, (jbyte *)dst);
+    if (msys_jni_clear_exception(env)) {
+        free(*out_heap);
+        *out_heap = NULL;
+        return -1;
+    }
+
+    *out_ptr = (uint64_t)(uintptr_t)dst;
+    *out_len = (uint64_t)len;
+    return 0;
 }
 
 MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_abiVersion(JNIEnv env, jclass cls) {
@@ -274,4 +448,118 @@ MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_lastTrap(JN
     msys_jni_ensure();
     msys_jni_last_trap_fn fn = g_jni_cbs.last_trap;
     return fn ? fn() : 0;
+}
+
+MSYS_JNIEXPORT jlong MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_directBufferAddress(
+    JNIEnv env, jclass cls, jobject buf
+) {
+    (void)cls;
+    if (!env || !buf) return 0;
+    msys_jni_env_get_direct_addr_fn get_addr = NULL;
+    if (!msys_jni_load_fn(env, MSYS_JNI_IDX_GET_DIRECT_BUFFER_ADDRESS, &get_addr, sizeof(get_addr))) {
+        return 0;
+    }
+    void *addr = get_addr(env, buf);
+    return (jlong)(uintptr_t)addr;
+}
+
+MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_mmapClot(
+    JNIEnv env, jclass cls, jint slot, jbyteArray pathUtf8
+) {
+    (void)cls;
+    if (!env || slot < 0 || !pathUtf8) return -1;
+    msys_jni_ext_ensure();
+    msys_jni_mmap_clot_fn fn = g_jni_ext_cbs.mmap_clot;
+    if (!fn) return -1;
+
+    uint8_t path_buf[MSYS_JNI_STACK_BUF_BYTES];
+    uint8_t *path_heap = NULL;
+    uint64_t path_ptr = 0u;
+    uint64_t path_len = 0u;
+    if (msys_jni_copy_bytes(
+        env, pathUtf8, MSYS_JNI_MAX_PATH_BYTES, 0,
+        path_buf, sizeof(path_buf), &path_heap, &path_ptr, &path_len
+    ) != 0) {
+        return -1;
+    }
+
+    int64_t rc = fn((uint64_t)slot, path_ptr, path_len);
+    free(path_heap);
+    if (rc < (int64_t)INT32_MIN) return -1;
+    if (rc > (int64_t)INT32_MAX) return INT32_MAX;
+    return (jint)rc;
+}
+
+MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_reloadMod(
+    JNIEnv env, jclass cls, jint slot, jbyteArray dllUtf8, jbyteArray shadowUtf8
+) {
+    (void)cls;
+    if (!env || slot < 0 || !dllUtf8) return -1;
+    msys_jni_ext_ensure();
+    msys_jni_reload_mod_fn fn = g_jni_ext_cbs.reload_mod;
+    if (!fn) return -1;
+
+    uint8_t dll_buf[MSYS_JNI_STACK_BUF_BYTES];
+    uint8_t shadow_buf[MSYS_JNI_STACK_BUF_BYTES];
+    uint8_t *dll_heap = NULL;
+    uint8_t *shadow_heap = NULL;
+    uint64_t dll_ptr = 0u;
+    uint64_t dll_len = 0u;
+    uint64_t shadow_ptr = 0u;
+    uint64_t shadow_len = 0u;
+    if (msys_jni_copy_bytes(
+        env, dllUtf8, MSYS_JNI_MAX_PATH_BYTES, 0,
+        dll_buf, sizeof(dll_buf), &dll_heap, &dll_ptr, &dll_len
+    ) != 0) {
+        return -1;
+    }
+    if (msys_jni_copy_bytes(
+        env, shadowUtf8, MSYS_JNI_MAX_PATH_BYTES, 1,
+        shadow_buf, sizeof(shadow_buf), &shadow_heap, &shadow_ptr, &shadow_len
+    ) != 0) {
+        free(dll_heap);
+        return -1;
+    }
+
+    int32_t rc = fn((uint64_t)slot, dll_ptr, dll_len, shadow_ptr, shadow_len);
+    free(shadow_heap);
+    free(dll_heap);
+    return (jint)rc;
+}
+
+MSYS_JNIEXPORT jint MSYS_JNICALL Java_com_marrow_bridge_MarrowNative_setConfig(
+    JNIEnv env, jclass cls, jbyteArray keyUtf8, jbyteArray valUtf8
+) {
+    (void)cls;
+    if (!env || !keyUtf8) return -1;
+    msys_jni_ext_ensure();
+    msys_jni_set_config_fn fn = g_jni_ext_cbs.set_config;
+    if (!fn) return -1;
+
+    uint8_t key_buf[MSYS_JNI_STACK_BUF_BYTES];
+    uint8_t val_buf[MSYS_JNI_STACK_BUF_BYTES];
+    uint8_t *key_heap = NULL;
+    uint8_t *val_heap = NULL;
+    uint64_t key_ptr = 0u;
+    uint64_t key_len = 0u;
+    uint64_t val_ptr = 0u;
+    uint64_t val_len = 0u;
+    if (msys_jni_copy_bytes(
+        env, keyUtf8, MSYS_JNI_MAX_KEY_BYTES, 0,
+        key_buf, sizeof(key_buf), &key_heap, &key_ptr, &key_len
+    ) != 0) {
+        return -1;
+    }
+    if (msys_jni_copy_bytes(
+        env, valUtf8, MSYS_JNI_MAX_VAL_BYTES, 1,
+        val_buf, sizeof(val_buf), &val_heap, &val_ptr, &val_len
+    ) != 0) {
+        free(key_heap);
+        return -1;
+    }
+
+    int32_t rc = fn(0u, key_ptr, key_len, val_ptr, val_len);
+    free(val_heap);
+    free(key_heap);
+    return (jint)rc;
 }
