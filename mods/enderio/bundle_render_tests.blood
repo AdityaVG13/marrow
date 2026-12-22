@@ -587,3 +587,228 @@ test "ebr_edge_cases_angles_player_filter_and_removed_bundle" {
     let ovf_b: StaffBlinkTarget = solve_staff_blink_target(s, 0i32, 1.0e308f64, 0.0f64, 0.0f64, -90.0f64, 0.0f64, 0.0f64, 1.0e308f64, std.f64.INFINITY, STAFF_DEFAULT_CONE_COS, 7u64, 8u64, false)
     assert ovf_b.kind == .None && std.f64.is_finite(ovf_b.x)
 }
+
+priv fn ebr_t_build_mmdl_cube(block_id: str, model_id: str, tex_key: str, sprite_id: str, render_type: u8) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(256u64)
+    let bs_off: u32 = 48u32 + 64u32
+    let tex_off: u32 = bs_off + 24u32
+    let disp_off: u32 = tex_off + 24u32
+    let var_off: u32 = disp_off
+    // Header (48 B)
+    w.push_u32_le(0x4C444D4Du32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32) // mc
+    w.push_u32_le(1u32) // bc
+    w.push_u32_le(1u32) // tc
+    w.push_u32_le(0u32) // dc
+    w.push_u32_le(1u32) // vc
+    w.push_u32_le(1u32) // flags = METADATA
+    w.push_u32_le(bs_off)
+    w.push_u32_le(tex_off)
+    w.push_u32_le(disp_off)
+    w.push_u32_le(var_off)
+    // ModelRecord (64 B)
+    w.push_u64_le(content.id_hash_full(model_id))
+    w.push_u64_le(0u64)
+    w.push_u32_le(0u32) // tex_off
+    w.push_u32_le(0u32) // display_off
+    w.push_u16_le(1u16) // tex_len
+    w.push_u16_le(0u16) // display_len
+    w.push_u16_le(1u16) // element_count
+    w.push_u8(render_type)
+    w.push_u8(0u8) // flags
+    let zi: u64 = 0u64
+    while zi < 8u64 {
+        w.push_u32_le(0u32)
+        zi += 1u64
+    }
+    // BlockstateRecord (24 B)
+    w.push_u64_le(content.id_hash_full(block_id))
+    w.push_u32_le(0u32) // variant_off
+    w.push_u32_le(1u32) // variant_len
+    w.push_u32_le(0u32) // multipart_off
+    w.push_u32_le(0u32) // multipart_len
+    // ModelTexture (24 B)
+    w.push_u64_le(std.hash.xxh64(tex_key, 0u64))
+    w.push_u64_le(content.id_hash_full(sprite_id))
+    w.push_u8(0u8) // flags
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        w.push_u8(0u8)
+        pi += 1u64
+    }
+    // BlockstateVariant (32 B)
+    w.push_u64_le(std.hash.xxh64("", 0u64))
+    w.push_u64_le(content.id_hash_full(model_id))
+    w.push_u64_le(0u64)
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16)
+    w.push_u16_le(1u16)
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+test "ebr_facade_palette_mmdl_uv_sampling_and_buckets" {
+    let pal: EioFacadeSkinPalette = EioFacadeSkinPalette.new()
+    let k_stone: content.CanonicalKey = content.CanonicalKey.block("minecraft", "stone")
+    let sid1: u16 = EioFacadeSkinPalette.intern(mut pal, k_stone)
+    let sid2: u16 = EioFacadeSkinPalette.intern(mut pal, k_stone)
+    assert sid1 == 1u16 && sid2 == 1u16
+    assert EioFacadeSkinPalette.lookup_key(pal, 0u16) is .None
+    assert EioFacadeSkinPalette.lookup_key(pal, sid1) == .Some(k_stone)
+
+    let mmdl: Vec<u8> = ebr_t_build_mmdl_cube("minecraft:stone", "minecraft:block/stone", "all", "minecraft:block/stone", 0u8)
+    let stone_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.25f32, 0.5f32, 0.375f32, 0.625f32)
+    let sprites: [EioSpriteUvEntry; 1] = [EioSpriteUvEntry {
+        sprite_hash: content.id_hash_full("minecraft:block/stone"),
+        uv: stone_uv,
+    }]
+    let .Some((fuv, rt)) = eio_resolve_facade_face_uvs(mmdl.view_of(), k_stone, sprites, mesh.SpriteUv.full()) else {
+        assert false
+        return
+    }
+    assert rt == 0u8
+    assert fuv.faces[mesh.FACE_NORTH.to_u64()].u0 == 0.25f32
+
+    let vb_o: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let vb_c: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let vb_t: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let (qo, bo): (u32, u8) = emit_painted_facade_v32(mut vb_o, mut vb_c, mut vb_t, fuv, FACADE_FLAG_STANDARD, 0u8, mesh.FACE_MASK_ALL, 1u8)
+    assert qo == 6u32 && bo == EIO_FACADE_BUCKET_OPAQUE && mesh.Vertex32Builder.vertex_count(vb_o) == 24u64
+    let (qt, bt): (u32, u8) = emit_painted_facade_v32(mut vb_o, mut vb_c, mut vb_t, fuv, FACADE_FLAG_TRANSPARENT, 0u8, mesh.FACE_MASK_ALL, 1u8)
+    assert qt == 6u32 && bt == EIO_FACADE_BUCKET_TRANSLUCENT && mesh.Vertex32Builder.vertex_count(vb_t) == 24u64
+    let (qc, bc): (u32, u8) = emit_painted_facade_v32(mut vb_o, mut vb_c, mut vb_t, fuv, FACADE_FLAG_STANDARD, 1u8, mesh.FACE_MASK_ALL, 1u8)
+    assert qc == 6u32 && bc == EIO_FACADE_BUCKET_CUTOUT && mesh.Vertex32Builder.vertex_count(vb_c) == 24u64
+    assert eio_facade_blast_resistance(FACADE_FLAG_HARDENED, 6.0f32) == EIO_FACADE_HARDENED_BLAST_RES
+    assert eio_facade_blast_resistance(FACADE_FLAG_STANDARD, 6.0f32) == 6.0f32
+}
+
+test "ebr_capbank_ctm47_enchanter_book_tank_liquid_and_io_overlay" {
+    // 1. 47-tile CTM CapBank neighbor mask & interior face culling.
+    let pool: CapacitorBankPool = CapacitorBankPool.new(4u64)
+    let p0: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let p1: world_pool.DimPos = world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32)
+    let _ = CapacitorBankPool.place_at(mut pool, p0, .Vibrant, 1_000_000i64)
+    assert capbank_face_neighbor_mask_8(pool, p0, .Vibrant, mesh.FACE_SOUTH) == 0u8
+    assert capbank_face_ctm_tile(0u8) == mesh.ctm_47_tile_index(0u8)
+    let _ = CapacitorBankPool.place_at(mut pool, p1, .Vibrant, 1_000_000i64)
+    let m_south: u8 = capbank_face_neighbor_mask_8(pool, p0, .Vibrant, mesh.FACE_SOUTH)
+    assert m_south == mesh.CTM_E
+    assert capbank_face_ctm_tile(m_south) == mesh.ctm_47_tile_index(mesh.CTM_E)
+
+    let sheet: mesh.SpriteUv = mesh.SpriteUv.full()
+    let t0: mesh.SpriteUv = ctm_47_tile_uv(sheet, 0u8)
+    let t1: mesh.SpriteUv = ctm_47_tile_uv(sheet, 1u8)
+    assert t1.u0 > t0.u0 && t1.v0 == t0.v0
+
+    let vb_cb: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    // East face is occluded by p1 (5 visible faces) + 1 south gauge bar quad = 6 quads.
+    let q_cb: u32 = emit_capbank_member_v32(
+        pool, p0, .Vibrant, sheet, sheet, mesh.FACE_MASK_SOUTH, 0.5f32, 1u8, 2u8, mut vb_cb,
+    )
+    assert q_cb == 6u32 && mesh.Vertex32Builder.vertex_count(vb_cb) == 24u64
+
+    // 2. 3D Enchanter floating book (12 quads) across all 4 facings.
+    let vb_bk: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let q_bk: u32 = emit_enchanter_book_v32(mesh.FACE_NORTH, 1.0f32, 0.25f32, sheet, sheet, 3u8, 4u8, mut vb_bk)
+    assert q_bk == 12u32 && mesh.Vertex32Builder.vertex_count(vb_bk) == 48u64
+    let vi: u64 = 0u64
+    while vi < mesh.Vertex32Builder.vertex_count(vb_bk) {
+        let .Some(v) = mesh.read_vertex32_le(vb_bk.verts.view_of(), vi * mesh.VERTEX32_BYTES) else {
+            assert false
+            return
+        }
+        assert std.f32.is_finite(v.pos[0]) && std.f32.is_finite(v.pos[1]) && std.f32.is_finite(v.pos[2])
+        vi += 1u64
+    }
+
+    // 3. Dynamic Fluid Tank liquid box (empty, half liquid bottom-up, half gas top-down).
+    let vb_tk: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_fluid_tank_liquid_v32(0.0f32, false, sheet, 5u8, mut vb_tk) == 0u32
+    assert emit_fluid_tank_liquid_v32(-1.0f32, false, sheet, 5u8, mut vb_tk) == 0u32
+    assert emit_fluid_tank_liquid_v32(0.5f32, false, sheet, 5u8, mut vb_tk) == 6u32
+    assert emit_fluid_tank_liquid_v32(0.5f32, true, sheet, 5u8, mut vb_tk) == 6u32
+    assert mesh.Vertex32Builder.vertex_count(vb_tk) == 48u64
+
+    // 4. 6-face machine `io_overlay` emitter skips `.None`/`.Default` and emits configured faces.
+    let cfg: u32 = io_config_set(io_config_set(io_config_default(), graph.DIR_NORTH, .Pull), graph.DIR_UP, .Push)
+    let vb_io: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert emit_machine_io_overlay_v32(cfg, sheet, sheet, sheet, sheet, 6u8, mut vb_io) == 2u32
+    assert std.bytes.eq(eio_conduit_sprite_path(COND_ENERGY, COND_TIER_BASIC, false), "enderio:block/conduit/energy")
+    assert std.bytes.eq(eio_conduit_sprite_path(COND_REDSTONE, 0u8, true), "enderio:block/conduit/redstone_active")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ebr_t_zero_alloc_mmdl_ctm_probe(
+    mmdl: [u8],
+    stone_hash: u64,
+    sprites: [EioSpriteUvEntry],
+    pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+) -> u64 {
+    let acc: u64 = 0u64
+    if eio_mmdl_resolve_block_faces(mmdl, stone_hash) is .Some(r) {
+        acc += r.resolved_mask.to_u64() + r.render_type.to_u64()
+    }
+    let tk: content.CanonicalKey = content.CanonicalKey.block("minecraft", "stone")
+    if eio_resolve_facade_face_uvs(mmdl, tk, sprites, mesh.SpriteUv.full()) is .Some((fuv, rt)) {
+        acc += (fuv.faces[0].u0 * 100.0f32).to_u64() + rt.to_u64()
+    }
+    let m8: u8 = capbank_face_neighbor_mask_8(pool, pos, .Vibrant, mesh.FACE_SOUTH)
+    let tile: u8 = capbank_face_ctm_tile(m8)
+    let uv: mesh.SpriteUv = ctm_47_tile_uv(mesh.SpriteUv.full(), tile)
+    acc + tile.to_u64() + (uv.u1 * 100.0f32).to_u64()
+}
+
+test "ebr_textured_bundle_v32_painted_instances_and_zero_alloc" {
+    let sheet: mesh.SpriteUv = mesh.SpriteUv.full()
+    let stone_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.25f32, 0.5f32, 0.5f32, 0.75f32)
+    let uvs: EioConduitAtlasUvs = EioConduitAtlasUvs {
+        energy: [sheet; 4],
+        fluid: [sheet; 4],
+        item: [sheet; 4],
+        redstone: sheet,
+        redstone_active: sheet,
+        fallback: sheet,
+    }
+    let wt_b: ConduitWorld = ConduitWorld.new(2u64)
+    let p_b: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut wt_b, 0i32, p_b, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut wt_b, 0i32, p_b, COND_ITEM, COND_TIER_ENHANCED)
+    let b: ConduitBundle = wt_b.bundles[0u64]
+    let vb_all: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let qa: u32 = emit_conduit_bundle_v32_textured(b, uvs, 0xFFu8, 1u8, mut vb_all)
+    let vb_e: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    let qe: u32 = emit_conduit_bundle_v32_textured(b, uvs, COND_BIT_ENERGY, 1u8, mut vb_e)
+    assert qa == 12u32 && qe == 6u32
+
+    // Painted facade instance stamps real target block UV rect and white tint.
+    let w: ConduitWorld = ConduitWorld.new(4u64)
+    let pos: u64 = graph.pack_pos(3i32, 64i32, -2i32)
+    let _: Option<u32> = ConduitWorld.add_conduit(mut w, 0i32, pos, COND_ENERGY, COND_TIER_BASIC)
+    let pal: EioFacadeSkinPalette = EioFacadeSkinPalette.new()
+    let sid: u16 = EioFacadeSkinPalette.intern(mut pal, content.CanonicalKey.block("minecraft", "stone"))
+    assert ConduitWorld.set_facade(mut w, 0i32, pos, sid, FACADE_FLAG_STANDARD)
+    let mmdl: Vec<u8> = ebr_t_build_mmdl_cube("minecraft:stone", "minecraft:block/stone", "all", "minecraft:block/stone", 0u8)
+    let sprites: [EioSpriteUvEntry; 1] = [EioSpriteUvEntry {
+        sprite_hash: content.id_hash_full("minecraft:block/stone"),
+        uv: stone_uv,
+    }]
+    let out_buf: [u8; 256] = [0u8; 256]
+    let cnt: u32 = emit_conduit_bundle_instances_with_facades(
+        mut out_buf, w, 0i32, 0.0f64, 64.0f64, 0.0f64, 0xFFu8, false, pal, mmdl.view_of(), sprites,
+    )
+    assert cnt == 1u32
+    let .Some(inst) = read_bundle_mesh_instance_le(out_buf, 0u64) else {
+        assert false
+        return
+    }
+    assert inst.meta[3] == FACADE_SHAPE_TAG
+    assert inst.uv_rect[0] > 16000u16 && inst.uv_rect[0] < 16600u16
+    assert inst.rgba_le == bundle_pack_rgba_le(0xFFFF_FFFFu32)
+
+    let cb_pool: CapacitorBankPool = CapacitorBankPool.new(2u64)
+    let cp: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let _ = CapacitorBankPool.place_at(mut cb_pool, cp, .Vibrant, 0i64)
+    assert ebr_t_zero_alloc_mmdl_ctm_probe(mmdl.view_of(), content.id_hash_full("minecraft:stone"), sprites, cb_pool, cp) > 0u64
+}

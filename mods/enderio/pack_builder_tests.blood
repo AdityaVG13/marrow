@@ -392,7 +392,37 @@ test "epb_machine_and_conduit_blockstates_are_vanilla_safe" {
     epb_t_assert_facing_only(raw, "assets/enderio/blockstates/crafter.json", "enderio:block/crafter")
     epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/painting_machine.json", "enderio:block/painting_machine", "enderio:block/painting_machine_active")
     epb_t_assert_facing_lit(raw, "assets/enderio/blockstates/impulse_hopper.json", "enderio:block/impulse_hopper", "enderio:block/impulse_hopper_active")
-    epb_t_assert_facing_only(raw, "assets/enderio/blockstates/enchanter.json", "enderio:block/enchanter")
+    // `enchanter` multipart pairs `enchanter_plinth` with `enchanter_book_mounted` across 4 facings.
+    let enc_raw: [u8] = match pack.lookup_asset(raw, "assets/enderio/blockstates/enchanter.json") {
+        .Some(d) => d,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let enc_bs: mesh.Blockstate = epb_t_parse_blockstate_ok(enc_raw)
+    assert enc_bs.is_multipart
+    let edi: u64 = 0u64
+    while edi < 4u64 {
+        let eprops: Map<str, str> = Map.new<str, str>()
+        eprops.insert("facing", dirs[edi].clone())
+        let eapp: Vec<mesh.VariantApply> = mesh.eval_blockstate(enc_bs, eprops)
+        assert eapp.len() == 2u64
+        let saw_plinth: bool = false
+        let saw_book: bool = false
+        let eai: u64 = 0u64
+        while eai < eapp.len() {
+            assert eapp[eai].y == rots[edi]
+            if eapp[eai].model == "enderio:block/enchanter_plinth" {
+                saw_plinth = true
+            } else if eapp[eai].model == "enderio:block/enchanter_book_mounted" {
+                saw_book = true
+            }
+            eai += 1u64
+        }
+        assert saw_plinth && saw_book
+        edi += 1u64
+    }
 
     // Both `conduit` and `conduit_bundle` point at the empty model with zero baked quads.
     let c_bs_want: str = "{\"variants\":{\"\":{\"model\":\"enderio:block/conduit_empty\"}}}"
@@ -522,9 +552,19 @@ test "epb_client_items_cover_every_registered_item_and_no_shadowing" {
             wb.push_str("item/")
             wb.push_bytes(rel)
         }
-        wb.push_str("\"}}")
-        let want: str = wb.to_str()?
-        epb_t_assert_asset_str(raw, ap, want)
+        if item.category == content.ITEM_BUCKET {
+            let .Some(got_raw) = pack.lookup_asset(raw, ap) else {
+                assert false
+                return
+            }
+            assert epb_t_is_valid_json_object(got_raw)
+            assert epb_t_contains(got_raw, "\"tints\":[{\"type\":\"minecraft:constant\",\"value\":-1},{\"type\":\"minecraft:constant\",\"value\":")
+            assert epb_t_contains(got_raw, wb.to_str()?)
+        } else {
+            wb.push_str("\"}}")
+            let want: str = wb.to_str()?
+            epb_t_assert_asset_str(raw, ap, want)
+        }
         i += 1u32
     }
     assert block_items == EIO_BLOCK_ITEM_COUNT
@@ -558,8 +598,8 @@ test "epb_exhaustive_vfs_scan_valid_json_no_loaders_no_textures" {
     let raw: [u8] = clot.view_of()
 
     let n: u64 = pack.asset_count(raw).to_u64()
-    // 1 pack.mcmeta + 14 blockstates + 10 block models + 9 item models + 124 client item defs = 158.
-    assert n == 34u64 + EIO_ITEM_COUNT.to_u64()
+    // 1 pack.mcmeta + 14 blockstates + 16 block models + 20 item models + 124 client item defs = 175.
+    assert n == 51u64 + EIO_ITEM_COUNT.to_u64()
 
     let sec: [u8] = pack.section_slice(raw, pack.SECT_ASSET_VFS)
     let arena: [u8] = pack.section_slice(raw, pack.SECT_DATA_ARENA)
@@ -631,7 +671,70 @@ test "epb_exhaustive_vfs_scan_valid_json_no_loaders_no_textures" {
     }
 
     assert bs_count == 14u64
-    assert bm_count == 10u64
-    assert im_count == 9u64
+    assert bm_count == 16u64
+    assert im_count == 20u64
     assert item_def_count == EIO_ITEM_COUNT.to_u64()
+}
+
+test "epb_11_tinted_buckets_io_overlays_enchanter_book_and_mrcp_section" {
+    let clot: Vec<u8> = build_enderio_mcnt_clot()
+    let raw: [u8] = clot.view_of()
+
+    // All 11 fluid buckets have 2-layer vanilla item models with `layer0` bucket + `layer1` still fluid.
+    let fluids: [str; 11] = [
+        "nutrient_distillation", "dew_of_the_void", "vapor_of_levity", "hootch",
+        "rocket_fuel", "fire_water", "xp_juice", "liquid_sunshine",
+        "liquid_darkness", "cloud_seed", "cloud_seed_concentrated",
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let mb: std.bytes.Bytes = std.bytes.Bytes.new()
+        mb.push_str("assets/enderio/models/item/")
+        mb.push_str(fluids[i])
+        mb.push_str("_bucket.json")
+        let mp: str = mb.to_str()?
+        let .Some(mraw) = pack.lookup_asset(raw, mp) else {
+            assert false
+            return
+        }
+        let bm: mesh.BlockModel = epb_t_parse_model_ok(mraw)
+        assert bm.parent == .Some("minecraft:item/generated")
+        assert bm.textures.get("layer0")? == "minecraft:item/bucket"
+        assert epb_t_contains(mraw, "_still\"")
+        i += 1u64
+    }
+
+    // All 4 io_overlay models parse cleanly and reference upstream `enderio:block/overlay/*.png`.
+    let modes: [str; 4] = ["pull", "push", "push_pull", "disabled"]
+    let mi: u64 = 0u64
+    while mi < 4u64 {
+        let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+        ob.push_str("assets/enderio/models/block/io_overlay_")
+        ob.push_str(modes[mi])
+        ob.push_str(".json")
+        let op: str = ob.to_str()?
+        let .Some(oraw) = pack.lookup_asset(raw, op) else {
+            assert false
+            return
+        }
+        let om: mesh.BlockModel = epb_t_parse_model_ok(oraw)
+        assert om.elements.len() == 1u64
+        assert epb_t_contains(oraw, "enderio:block/overlay/")
+        mi += 1u64
+    }
+
+    // `enchanter_book_mounted.json` has 4 open-book elements.
+    let .Some(bk_raw) = pack.lookup_asset(raw, "assets/enderio/models/block/enchanter_book_mounted.json") else {
+        assert false
+        return
+    }
+    let bk_m: mesh.BlockModel = epb_t_parse_model_ok(bk_raw)
+    assert bk_m.elements.len() == 4u64
+
+    // `build_enderio_mcnt_clot_with_recipes` attaches `SECT_RECIPE_GRAPH` (11) cleanly.
+    let mrcp: Vec<u8> = build_enderio_core_mrcp()
+    let full: Vec<u8> = build_enderio_mcnt_clot_with_recipes(mrcp.view_of(), EIO_RECIPE_CORE_COUNT)
+    assert pack.verify_digest(full.view_of()).is_ok()
+    assert pack.section_elem_count(full.view_of(), pack.SECT_RECIPE_GRAPH) == EIO_RECIPE_CORE_COUNT
+    assert std.bytes.eq(pack.section_slice(full.view_of(), pack.SECT_RECIPE_GRAPH), mrcp.view_of())
 }

@@ -598,3 +598,274 @@ test "gl_api_state_queries_zero_alloc" {
     let st: MockGlState = MockGlState.new()
     check_zero_alloc_queries(st)
 }
+
+test "gl_api_create_mrt_fbo_validation_and_recording" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        let empty: [u32; 0] = []
+        let zeros: [u32; 3] = [0u32, 0u32, 0u32]
+        let too_many: [u32; 9] = [1u32; 9]
+        let gapped: [u32; 4] = [0u32, 11u32, 0u32, 33u32]
+        let eight: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+
+        // Uninitialized context fails closed without recording.
+        assert GlDispatch.create_mrt_fbo(gapped, 0u32, 0i32) == 0u32
+        assert GlDispatch.init(0u64) == 0i32
+
+        // Invalid arguments fail closed and must not consume fail_next_alloc.
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.create_mrt_fbo(empty, 0u32, 0i32) == 0u32
+        assert GlDispatch.create_mrt_fbo(zeros, 0u32, 0i32) == 0u32
+        assert GlDispatch.create_mrt_fbo(too_many, 99u32, 1i32) == 0u32
+        assert GlDispatch.create_mrt_fbo(gapped, 0u32, 0i32) == 0u32
+
+        // Gapped color attachments without depth.
+        let f_gap: u32 = GlDispatch.create_mrt_fbo(gapped, 0u32, 0i32)
+        assert f_gap != 0u32
+
+        // Depth-only MRT FBO with packed depth-stencil.
+        let f_depth: u32 = GlDispatch.create_mrt_fbo(empty, 77u32, 1i32)
+        assert f_depth != 0u32 && f_depth != f_gap
+
+        // Full 8 color attachments with depth-only attachment.
+        let f_full: u32 = GlDispatch.create_mrt_fbo(eight, 88u32, 0i32)
+        assert f_full != 0u32 && f_full != f_depth
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.live_fbos.len() == 3u64
+            assert st.mrt_fbos.len() == 3u64
+            assert st.mrt_fbos[0u64].fbo == f_gap
+            assert st.mrt_fbos[0u64].color_count == 4u32
+            assert st.mrt_fbos[0u64].color_tex[0u64] == 0u32
+            assert st.mrt_fbos[0u64].color_tex[1u64] == 11u32
+            assert st.mrt_fbos[0u64].color_tex[2u64] == 0u32
+            assert st.mrt_fbos[0u64].color_tex[3u64] == 33u32
+            assert st.mrt_fbos[0u64].depth_tex == 0u32
+            assert !st.mrt_fbos[0u64].is_depth_stencil
+
+            assert st.mrt_fbos[1u64].fbo == f_depth
+            assert st.mrt_fbos[1u64].color_count == 0u32
+            assert st.mrt_fbos[1u64].depth_tex == 77u32
+            assert st.mrt_fbos[1u64].is_depth_stencil
+
+            assert st.mrt_fbos[2u64].fbo == f_full
+            assert st.mrt_fbos[2u64].color_count == 8u32
+            assert st.mrt_fbos[2u64].color_tex[7u64] == 8u32
+            assert st.mrt_fbos[2u64].depth_tex == 88u32
+            assert !st.mrt_fbos[2u64].is_depth_stencil
+            assert st.call_log[0u64] == GlCallTag.CreateMrtFbo
+        })
+
+        GlDispatch.delete_fbo(f_gap)
+        GlDispatch.delete_fbo(f_depth)
+        GlDispatch.delete_fbo(f_full)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_shadow_samplers_and_state_restore" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        assert GlDispatch.create_shadow_sampler(1i32) == 0u32
+        GlDispatch.bind_sampler_unit(0u32, 5u32)
+        GlDispatch.delete_sampler(5u32)
+        assert GlDispatch.init(0u64) == 0i32
+
+        let s_raw: u32 = GlDispatch.create_shadow_sampler(0i32)
+        let s_pcf: u32 = GlDispatch.create_shadow_sampler(1i32)
+        assert s_raw != 0u32 && s_pcf != 0u32 && s_raw != s_pcf
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.create_shadow_sampler(1i32) == 0u32
+
+        GlDispatch.bind_sampler_unit(2u32, s_raw)
+        GlDispatch.bind_sampler_unit(16u32, s_pcf)
+        GlDispatch.bind_sampler_unit(1023u32, s_pcf)
+        GlDispatch.bind_sampler_unit(1024u32, s_pcf)
+
+        GlDispatch.save_state()
+        GlDispatch.bind_sampler_unit(2u32, s_pcf)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_samplers[2u64] == s_pcf
+        })
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_samplers[2u64] == s_raw
+            assert st.live_samplers.len() == 2u64
+            assert MockGlState.live_count(st) == 2u64
+            assert st.created_samplers.len() == 2u64
+            assert st.created_samplers[0u64].sampler == s_raw && !st.created_samplers[0u64].compare_pcf
+            assert st.created_samplers[1u64].sampler == s_pcf && st.created_samplers[1u64].compare_pcf
+            // 3 valid pre-save (2, 16, 1023) + 1 valid in-save (2); 1024 was rejected.
+            assert st.sampler_binds.len() == 4u64
+            assert st.sampler_binds[1u64].unit == 16u32 && st.sampler_binds[1u64].sampler == s_pcf
+            assert st.sampler_binds[2u64].unit == 1023u32
+        })
+
+        // Deleting 0 is a safe no-op; deleting bound sampler clears its tracked slot.
+        GlDispatch.delete_sampler(0u32)
+        GlDispatch.delete_sampler(s_raw)
+        GlDispatch.delete_sampler(s_raw)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_samplers[2u64] == 0u32
+            assert st.double_deletes == 1u64
+            st.double_deletes = 0u64
+        })
+        GlDispatch.delete_sampler(s_pcf)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_uniform_queries_and_vector_uploads" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        let i_one: [i32; 1] = [7i32]
+        assert GlDispatch.query_uniform_loc(1u32, "uTex") == -1i32
+        assert GlDispatch.query_ubo_index(1u32, "FrameUbo") == -1i32
+        GlDispatch.uniform_1iv(0i32, i_one)
+        assert GlDispatch.init(0u64) == 0i32
+
+        let err: [u8; 32] = [0u8; 32]
+        let p1: u32 = GlDispatch.compile_program("v", "f", mut err)
+        let p2: u32 = GlDispatch.compile_program("v", "f", mut err)
+        assert p1 != 0u32 && p2 != 0u32
+
+        mock_gl_set_uniform_loc(s, p1, "uShared", 0i32)
+        mock_gl_set_ubo_index(s, p1, "uShared", 3i32)
+        mock_gl_set_uniform_loc(s, p1, "uNeg", -5i32)
+        mock_gl_set_uniform_loc(s, p2, "uShared", 9i32)
+        let max_ident: [u8; 255] = [97u8; 255]
+        let max_nul: [u8; 256] = [97u8; 256]
+        max_nul[255u64] = 0u8
+        let too_long: [u8; 256] = [97u8; 256]
+        mock_gl_set_uniform_loc(s, p1, max_ident, 12i32)
+        mock_gl_set_uniform_loc(s, p1, too_long, 13i32)
+
+        assert GlDispatch.query_uniform_loc(0u32, "uShared") == -1i32
+        assert GlDispatch.query_uniform_loc(999u32, "uShared") == -1i32
+        assert GlDispatch.query_uniform_loc(p1, "") == -1i32
+        assert GlDispatch.query_uniform_loc(p1, [0u8, 65u8]) == -1i32
+        assert GlDispatch.query_uniform_loc(p1, too_long) == -1i32
+        assert GlDispatch.query_uniform_loc(p1, max_nul) == 12i32
+        assert GlDispatch.query_uniform_loc(p1, [117u8, 83u8, 104u8, 97u8, 114u8, 101u8, 100u8, 0u8, 88u8]) == 0i32
+        assert GlDispatch.query_ubo_index(p1, "uShared") == 3i32
+        assert GlDispatch.query_uniform_loc(p1, "uMissing") == -1i32
+        assert GlDispatch.query_uniform_loc(p1, "uNeg") == -1i32
+        assert GlDispatch.query_uniform_loc(p2, "uShared") == 9i32
+
+        // Overwriting a slot updates subsequent lookups; deleting invalidates the program.
+        mock_gl_set_uniform_loc(s, p2, "uShared", 4i32)
+        assert GlDispatch.query_uniform_loc(p2, "uShared") == 4i32
+        GlDispatch.delete_program(p2)
+        assert GlDispatch.query_uniform_loc(p2, "uShared") == -1i32
+
+        // Rejected vector/matrix uploads: negative loc, empty, or partial components.
+        let empty_i: [i32; 0] = []
+        let empty_f: [f32; 0] = []
+        let f1: [f32; 1] = [1.0f32]
+        let f2: [f32; 2] = [1.0f32, 2.0f32]
+        let f3: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+        let f5: [f32; 5] = [1.0f32; 5]
+        let f15: [f32; 15] = [1.0f32; 15]
+        GlDispatch.uniform_1iv(-1i32, i_one)
+        GlDispatch.uniform_1iv(0i32, empty_i)
+        GlDispatch.uniform_2fv(-1i32, f2)
+        GlDispatch.uniform_2fv(0i32, empty_f)
+        GlDispatch.uniform_2fv(0i32, f1)
+        GlDispatch.uniform_2fv(0i32, f3)
+        GlDispatch.uniform_3fv(0i32, f2)
+        GlDispatch.uniform_4fv(0i32, f5)
+        GlDispatch.uniform_mat4fv(0i32, f15)
+
+        // Accepted uploads across all 5 widths (including multi-element arrays).
+        let iv: [i32; 3] = [2i32, -4i32, 6i32]
+        let v2: [f32; 2] = [1.5f32, 2.5f32]
+        let v3: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+        let v4: [f32; 4] = [0.25f32, 0.5f32, 0.75f32, 1.0f32]
+        let m4: [f32; 32] = [0.0f32; 32]
+        m4[0u64] = 1.0f32
+        m4[16u64] = 2.0f32
+        GlDispatch.uniform_1iv(0i32, iv)
+        GlDispatch.uniform_2fv(1i32, v2)
+        GlDispatch.uniform_3fv(2i32, v3)
+        GlDispatch.uniform_4fv(3i32, v4)
+        GlDispatch.uniform_mat4fv(4i32, m4)
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            // 7 valid queries while ready and live (including uMissing and uNeg).
+            assert st.name_queries.len() == 7u64
+            assert st.name_queries[1u64].name == "uShared" && st.name_queries[1u64].result == 0i32 && !st.name_queries[1u64].is_ubo
+            assert st.name_queries[2u64].name == "uShared" && st.name_queries[2u64].result == 3i32 && st.name_queries[2u64].is_ubo
+            assert st.name_queries[3u64].name == "uMissing" && st.name_queries[3u64].result == -1i32
+
+            assert st.uniform_uploads.len() == 5u64
+            assert st.uniform_uploads[0u64].kind == MockUniformKind.Int1v
+            assert st.uniform_uploads[0u64].loc == 0i32 && st.uniform_uploads[0u64].elem_count == 3i32
+            assert st.uniform_uploads[0u64].ints[1u64] == -4i32
+            assert st.uniform_uploads[1u64].kind == MockUniformKind.Float2v && st.uniform_uploads[1u64].elem_count == 1i32
+            assert st.uniform_uploads[2u64].kind == MockUniformKind.Float3v && st.uniform_uploads[2u64].elem_count == 2i32
+            assert st.uniform_uploads[2u64].floats[5u64] == 6.0f32
+            assert st.uniform_uploads[3u64].kind == MockUniformKind.Float4v && st.uniform_uploads[3u64].elem_count == 1i32
+            assert st.uniform_uploads[4u64].kind == MockUniformKind.Mat4v && st.uniform_uploads[4u64].elem_count == 2i32
+            assert st.uniform_uploads[4u64].floats[16u64] == 2.0f32
+        })
+
+        GlDispatch.delete_program(p1)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "gl_api_copy_fbo_to_tex2d_array_and_ui_vao_48" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, 1u32, 0i32, 0i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.create_ui_vao_48(1u32) == 0u32
+        assert GlDispatch.init(0u64) == 0i32
+
+        let dst: u32 = GlDispatch.create_tex2d_array(64i32, 64i32, 4i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE)
+        let vbo: u32 = GlDispatch.create_buffer(192u64, GL_STREAM_DRAW)
+        assert dst != 0u32 && vbo != 0u32
+
+        // Reject zero dst, negative coordinates/layer, non-positive dims, and i32 overflow.
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, 0u32, 0i32, 0i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, -1i32, 0i32, dst, 0i32, 0i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, -1i32, dst, 0i32, 0i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, -1i32, 0i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, 0i32, -1i32, 0i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, 0i32, 0i32, -1i32, 8i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, 0i32, 0i32, 0i32, 0i32, 8i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, 0i32, 0i32, 0i32, 8i32, 0i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, std.i32.MAX, 0i32, dst, 0i32, 0i32, 0i32, 1i32, 1i32) == -1i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 0i32, 0i32, dst, 0i32, std.i32.MAX, 0i32, 1i32, 1i32) == -1i32
+
+        // Accept default framebuffer (0) and non-zero source framebuffer.
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(0u32, 4i32, 8i32, dst, 2i32, 16i32, 24i32, 32i32, 16i32) == 0i32
+        assert GlDispatch.copy_fbo_to_tex2d_array_layer(5u32, 0i32, 0i32, dst, 0i32, 0i32, 0i32, 64i32, 64i32) == 0i32
+
+        // create_ui_vao_48 rejects vbo == 0 without consuming fail_next_alloc.
+        mock_gl_fail_next_alloc(s)
+        assert GlDispatch.create_ui_vao_48(0u32) == 0u32
+        assert GlDispatch.create_ui_vao_48(vbo) == 0u32
+        let vao48: u32 = GlDispatch.create_ui_vao_48(vbo)
+        assert vao48 != 0u32
+
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.fbo_copies.len() == 2u64
+            let c0: MockFboCopyRecord = st.fbo_copies[0u64]
+            assert c0.src_fbo == 0u32 && c0.sx == 4i32 && c0.sy == 8i32
+            assert c0.dst_tex_array == dst && c0.layer == 2i32
+            assert c0.dx == 16i32 && c0.dy == 24i32 && c0.w == 32i32 && c0.h == 16i32
+            assert st.fbo_copies[1u64].src_fbo == 5u32
+            assert st.live_vaos.contains(vao48)
+            assert st.call_log[st.call_log.len() - 1u64] == GlCallTag.CreateUiVao48
+        })
+
+        GlDispatch.delete_vao(vao48)
+        GlDispatch.delete_buffer(vbo)
+        GlDispatch.delete_tex2d(dst)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}

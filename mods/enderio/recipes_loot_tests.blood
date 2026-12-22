@@ -512,3 +512,201 @@ test "enderio_recipes_loot_sag_parity_and_edge_cases" {
     assert sag_scale_recipe_outputs(recipes, iron_ri, ball, mut empty_s) == 0u32
     assert sag_scale_recipe_outputs(recipes, iron_ri, ball, mut one_s) == 1u32
 }
+
+priv fn erl_t_push_dp_mrcp2_single(
+    recipe_id: str,
+    serializer: str,
+    energy: u32,
+    duration: u32,
+    exp: f32,
+    payload_json: str,
+) -> Vec<u8> {
+    let rid_h: u64 = content.id_hash_full(recipe_id)
+    let typ_h: u64 = content.id_hash_full(serializer)
+    let pay_b: [u8] = payload_json
+    let out: prim.ByteWriter = prim.ByteWriter.with_capacity(256u64 + pay_b.len())
+    // Header (64 B)
+    out.push_u32_le(0x3243524Du32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(1u32) // rn
+    out.push_u32_le(0u32) // sln
+    out.push_u32_le(0u32) // an
+    out.push_u32_le(0u32) // on
+    out.push_u32_le(0u32) // shn
+    out.push_u32_le(0u32) // okn
+    out.push_u32_le(0u32) // oen
+    out.push_u32_le(0u32) // ikn
+    out.push_u32_le(0u32) // ien
+    out.push_u32_le(pay_b.len().to_u32()) // pln
+    out.push_u32_le(2u32) // flags = HAS_PAYLOADS
+    out.push_u32_le(prim.MC_CODE_1_21_1)
+    out.push_u32_le(64u32) // header size
+    out.push_u32_le((64u64 + 56u64 + 8u64).to_u32()) // payload_off (2 empty CSR offset arrays = 8 B)
+    // RecipeRecord (56 B)
+    out.push_u64_le(rid_h)
+    out.push_u64_le(typ_h)
+    out.push_u32_le(0u32) // in_off
+    out.push_u32_le(0u32) // out_off
+    out.push_u32_le(0xFFFF_FFFFu32) // shaped_idx
+    out.push_u32_le(duration)
+    out.push_u32_le(energy)
+    out.push_u32_le(std.f32.to_bits(exp))
+    out.push_u32_le(0u32) // payload_off
+    out.push_u32_le(pay_b.len().to_u32())
+    out.push_u8(9u8) // Custom
+    out.push_u8(0u8) // in_len
+    out.push_u8(0u8) // out_len
+    out.push_u8(1u8) // REC_FLAG_HAS_PAYLOAD
+    out.push_u32_le(0u32) // group_hash_lo
+    // Empty output/input CSR offset sentinels (0, 0).
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(pay_b)
+    out.into_vec()
+}
+
+test "enderio_recipes_canonical_keys_mrcp_v2_mtag_and_souls" {
+    // `eio_item_key` and `eio_fluid_key` match `content.CanonicalKey` directly.
+    let ck_iron: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+    assert eio_item_key(ID_MC_IRON_INGOT).bits == content.canonical_to_resource_key_bits(ck_iron, 0u32).unwrap_or(0u64)
+    let ck_sil: content.CanonicalKey = content.CanonicalKey.item("enderio", "silicon")
+    assert eio_item_key(ID_ITEM_SILICON).bits == content.canonical_to_resource_key_bits(ck_sil, 0u32).unwrap_or(0u64)
+    let ck_water: content.CanonicalKey = content.CanonicalKey.fluid("minecraft", "water")
+    assert eio_fluid_key(ID_FLUID_WATER).bits == content.canonical_to_resource_key_bits(ck_water, 0u32).unwrap_or(0u64)
+    assert eio_soul_entity_hash_from_meta(META_SOUL_ENDERMAN) == content.id_hash_full("minecraft:enderman")
+    assert eio_soul_entity_hash_from_meta(META_SOUL_ANY) == 0u64
+
+    // Round-trip `build_enderio_core_mrcp` (128B craft.MrcpBuilder format) into `EioRecipeTables`.
+    let core_blob: Vec<u8> = build_enderio_core_mrcp()
+    assert eio_mrcp_is_valid(core_blob.view_of())
+    let t_core: EioRecipeTables = EioRecipeTables.new()
+    assert load_enderio_mrcp_into(core_blob.view_of(), mut t_core) == .Some(EIO_RECIPE_CORE_COUNT)
+    EioRecipeTables.finalize(mut t_core)
+    assert t_core.total_loaded == EIO_RECIPE_CORE_COUNT
+    assert craft.RecipeIndex.recipe_count(t_core.index) == EIO_RECIPE_CORE_COUNT
+    assert t_core.alloy_meta.len() == EIO_RECIPE_ALLOY_COUNT.to_u64()
+    assert t_core.sag_meta.len() == EIO_RECIPE_SAG_COUNT.to_u64()
+    assert t_core.slicing.len() == EIO_RECIPE_SLICE_COUNT.to_u64()
+    assert t_core.soul_binding.len() == EIO_RECIPE_SOUL_COUNT.to_u64()
+    assert t_core.fermenting.len() == EIO_RECIPE_VAT_COUNT.to_u64()
+
+    // Decode `datapack` 64-byte `MRC2` custom JSON payloads across Ender IO serializers.
+    let t: EioRecipeTables = EioRecipeTables.new()
+    let b_alloy: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:alloy_smelting/test",
+        "enderio:alloy_smelting",
+        6400u32,
+        0u32,
+        0.3f32,
+        "{\"type\":\"enderio:alloy_smelting\",\"energy\":6400,\"experience\":0.3,\"is_smelting\":true}",
+    )
+    let b_sag: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:sag_milling/test",
+        "enderio:sag_milling",
+        2400u32,
+        0u32,
+        0.0f32,
+        "{\"type\":\"enderio:sag_milling\",\"energy\":2400,\"bonus\":\"chance_only\"}",
+    )
+    let b_ench: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:enchanting/fire_prot",
+        "enderio:enchanting",
+        0u32,
+        0u32,
+        0.0f32,
+        "{\"type\":\"enderio:enchanting\",\"enchantment\":\"minecraft:fire_protection\",\"cost_multiplier\":2,\"input\":{\"item\":\"minecraft:magma_cream\",\"count\":16}}",
+    )
+    let b_soul: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:soulbinding/player_token",
+        "enderio:soul_binding",
+        12800u32,
+        0u32,
+        0.0f32,
+        "{\"type\":\"enderio:soul_binding\",\"energy\":12800,\"experience\":5,\"entity_type\":\"minecraft:villager\",\"input\":{\"item\":\"enderio:dark_steel_grinding_ball\"},\"output\":{\"id\":\"enderio:player_token\",\"count\":1}}",
+    )
+    let b_tank: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:tank/empty_xp",
+        "enderio:tank",
+        0u32,
+        0u32,
+        0.0f32,
+        "{\"type\":\"enderio:tank\",\"mode\":\"empty\",\"fluid\":{\"tag\":\"c:experience\",\"amount\":250},\"input\":{\"item\":\"minecraft:experience_bottle\"},\"output\":{\"id\":\"minecraft:glass_bottle\",\"count\":1}}",
+    )
+    let b_vat: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:fermenting/sunshine",
+        "enderio:vat_fermenting",
+        0u32,
+        200u32,
+        0.0f32,
+        "{\"type\":\"enderio:vat_fermenting\",\"ticks\":200,\"input\":{\"tag\":\"minecraft:water\",\"amount\":1000},\"left_reagent\":\"enderio:natural_lights\",\"right_reagent\":\"enderio:sunflower\",\"output\":{\"id\":\"enderio:fluid_liquid_sunshine_still\",\"amount\":1000}}",
+    )
+    let b_weather: Vec<u8> = erl_t_push_dp_mrcp2_single(
+        "enderio:weather/rain",
+        "enderio:weather_change",
+        0u32,
+        0u32,
+        0.0f32,
+        "{\"type\":\"enderio:weather_change\",\"mode\":\"rain\",\"fluid\":{\"id\":\"enderio:fluid_cloud_seed_still\",\"amount\":1000}}",
+    )
+    assert eio_mrcp_is_valid(b_alloy.view_of())
+    assert load_enderio_mrcp_into(b_alloy.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_sag.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_ench.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_soul.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_tank.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_vat.view_of(), mut t) == .Some(1u32)
+    assert load_enderio_mrcp_into(b_weather.view_of(), mut t) == .Some(1u32)
+    EioRecipeTables.finalize(mut t)
+
+    assert t.alloy_meta[0u64].is_smelting && t.alloy_meta[0u64].energy == 6400i64
+    assert t.sag_meta[0u64].bonus_mode == .ChanceOnly
+    assert t.enchanting[0u64].enchantment_hash == content.id_hash_full("minecraft:fire_protection")
+    assert t.enchanting[0u64].cost_multiplier == 2i32 && t.enchanting[0u64].input_count == 16i64
+    assert t.soul_binding[0u64].xp_levels == 5i32
+    assert t.soul_binding[0u64].entity_hash == content.id_hash_full("minecraft:villager")
+    assert !t.tank[0u64].is_fill && t.tank[0u64].fluid_is_tag && t.tank[0u64].fluid_mb == 250i64
+    assert t.fermenting[0u64].ticks == 200u32 && t.fermenting[0u64].output_fluid_mb == 1000i64
+    assert t.weather_change[0u64].weather_mode == EIO_WEATHER_RAIN
+
+    // Corrupt/truncated MRCP blobs return `.None` cleanly.
+    assert !eio_mrcp_is_valid([0u8; 8])
+    assert load_enderio_mrcp_into([0u8; 8], mut t) is .None
+
+    // `MTAG` v1 loader round-trip.
+    let tag_h: u64 = content.id_hash_full("c:ingots/iron")
+    let mem_h: u64 = content.id_hash_full("minecraft:iron_ingot")
+    let mw: prim.ByteWriter = prim.ByteWriter.with_capacity(80u64)
+    mw.push_u32_le(0x4741544Du32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32) // 1 tag
+    mw.push_u32_le(1u32) // 1 member
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(1u32)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(0u32)
+    mw.push_u64_le(tag_h)
+    mw.push_u32_le(0u32)
+    mw.push_u32_le(1u32)
+    mw.push_u64_le(mem_h)
+    let mtag: Vec<u8> = mw.into_vec()
+    assert eio_mtag_tag_count(mtag.view_of()) == 1u32
+
+    // `.clot` loader ingests `MTAG` (slot 10), `MRC2` (slot 11), and `eio_soul` JSONs (VFS).
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mtag.view_of())
+    cb.set_section_bytes(pack.SECT_RECIPE_GRAPH, 1u32, b_soul.view_of())
+    cb.add_asset("data/enderio/eio_soul/spawner/minecraft_squid.json", "{\"type\":\"entity_type\",\"entity\":\"minecraft:squid\",\"power\":10000}")
+    let clot_raw: Vec<u8> = cb.finish()
+    let tc: EioRecipeTables = EioRecipeTables.new()
+    assert load_enderio_clot_recipes(clot_raw.view_of(), mut tc) == 1u32
+    assert craft.TagStore.has(tc.tags, tag_h, mem_h)
+    let .Some(sq) = EioRecipeTables.find_soul_by_entity(tc, content.id_hash_full("minecraft:squid"), EIO_SOUL_KIND_SPAWNER) else {
+        assert false
+        return
+    }
+    assert sq.power == 10000i64
+}

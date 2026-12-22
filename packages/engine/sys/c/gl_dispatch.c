@@ -3592,14 +3592,14 @@ void msys_gl_delete_fbo(uint32_t fbo) {
 
 uint32_t msys_gl_create_mrt_fbo(
     const uint32_t *color_tex,
-    uint32_t color_count,
+    size_t color_count,
     uint32_t depth_tex,
     int32_t is_depth_stencil
 ) {
-    if (!g_gl.ready || color_count > (uint32_t)MSYS_GL_MAX_DRAW_BUFFERS) return 0u;
+    if (!g_gl.ready || color_count > (size_t)MSYS_GL_MAX_DRAW_BUFFERS) return 0u;
     if (color_count > 0u && !color_tex) return 0u;
     int has_attachment = (depth_tex != 0u) ? 1 : 0;
-    for (uint32_t i = 0u; i < color_count; i++) {
+    for (size_t i = 0u; i < color_count; i++) {
         if (color_tex[i] != 0u) {
             has_attachment = 1;
             break;
@@ -3632,7 +3632,7 @@ uint32_t msys_gl_create_mrt_fbo(
     if (err == GL_NO_ERROR) {
         GLenum draw_bufs[MSYS_GL_MAX_DRAW_BUFFERS];
         GLenum first_color_att = GL_NONE;
-        for (uint32_t i = 0u; i < color_count; i++) {
+        for (size_t i = 0u; i < color_count; i++) {
             if (color_tex[i] != 0u) {
                 GLenum att = GL_COLOR_ATTACHMENT0 + (GLenum)i;
                 g_gl.FramebufferTexture2D(

@@ -21,6 +21,10 @@ priv const MOCK_I32_MAX_U64: u64 = 2147483647u64
 priv const MOCK_VENDOR_STR: str = "Marrow Mock | MockGlDispatch | 4.6.0"
 priv const MOCK_ALLOC_FAIL_LOG: str = "mock: injected allocation failure"
 priv const MOCK_MAP_BASE_ADDR: u64 = 0x1000_0000u64
+priv const MOCK_MAX_DRAW_BUFFERS: u64 = 8u64
+priv const MOCK_TRACKED_SAMPLER_UNITS: u64 = 16u64
+priv const MOCK_MAX_SAMPLER_UNITS: u32 = 1024u32
+priv const MOCK_MAX_IDENT_LEN: u64 = 255u64
 
 /// Ordered tag identifying each `GlDispatch` method recorded in `MockGlState.call_log`.
 @derive(Copy, Eq)
@@ -69,6 +73,20 @@ pub enum GlCallTag {
     Uniform4f,
     /// `GlDispatch.uniform_mat4`
     UniformMat4,
+    /// `GlDispatch.query_uniform_loc`
+    QueryUniformLoc,
+    /// `GlDispatch.query_ubo_index`
+    QueryUboIndex,
+    /// `GlDispatch.uniform_1iv`
+    Uniform1iv,
+    /// `GlDispatch.uniform_2fv`
+    Uniform2fv,
+    /// `GlDispatch.uniform_3fv`
+    Uniform3fv,
+    /// `GlDispatch.uniform_4fv`
+    Uniform4fv,
+    /// `GlDispatch.uniform_mat4fv`
+    UniformMat4fv,
     /// `GlDispatch.create_tex2d`
     CreateTex2d,
     /// `GlDispatch.upload_tex2d`
@@ -79,12 +97,22 @@ pub enum GlCallTag {
     CreateTex2dArray,
     /// `GlDispatch.upload_tex2d_array_layer`
     UploadTex2dArrayLayer,
+    /// `GlDispatch.copy_fbo_to_tex2d_array_layer`
+    CopyFboToTex2dArrayLayer,
     /// `GlDispatch.bind_tex2d`
     BindTex2d,
     /// `GlDispatch.delete_tex2d`
     DeleteTex2d,
+    /// `GlDispatch.create_shadow_sampler`
+    CreateShadowSampler,
+    /// `GlDispatch.delete_sampler`
+    DeleteSampler,
+    /// `GlDispatch.bind_sampler_unit`
+    BindSamplerUnit,
     /// `GlDispatch.create_fbo`
     CreateFbo,
+    /// `GlDispatch.create_mrt_fbo`
+    CreateMrtFbo,
     /// `GlDispatch.bind_fbo`
     BindFbo,
     /// `GlDispatch.delete_fbo`
@@ -127,6 +155,8 @@ pub enum GlCallTag {
     DeleteVao,
     /// `GlDispatch.create_ui_vao`
     CreateUiVao,
+    /// `GlDispatch.create_ui_vao_48`
+    CreateUiVao48,
     /// `GlDispatch.create_beam_vao`
     CreateBeamVao,
     /// `GlDispatch.create_mesh_vao`
@@ -212,12 +242,123 @@ pub struct SavedGlState {
     pub viewport_h: i32,
 }
 
+/// Recorded attachment descriptor for a successful `GlDispatch.create_mrt_fbo` call.
+@derive(Copy, Eq)
+pub struct MockMrtFboRecord {
+    /// Allocated framebuffer handle.
+    pub fbo: u32,
+    /// Color attachment texture handles in slot order (`0` denotes a `GL_NONE` gap).
+    pub color_tex: [u32; 8],
+    /// Number of color slots provided (`0..=8`).
+    pub color_count: u32,
+    /// Optional depth attachment texture handle (`0` when absent).
+    pub depth_tex: u32,
+    /// Whether `depth_tex` was attached as `GL_DEPTH_STENCIL_ATTACHMENT`.
+    pub is_depth_stencil: bool,
+}
+
+/// Recorded creation descriptor for a successful `GlDispatch.create_shadow_sampler` call.
+@derive(Copy, Eq)
+pub struct MockSamplerRecord {
+    /// Allocated sampler object handle.
+    pub sampler: u32,
+    /// Whether hardware PCF comparison (`compare_pcf != 0`) was requested.
+    pub compare_pcf: bool,
+}
+
+/// Recorded validated sampler binding from `GlDispatch.bind_sampler_unit` (`unit < 1024`).
+@derive(Copy, Eq)
+pub struct MockSamplerBind {
+    /// Target texture unit index (`0..1023`).
+    pub unit: u32,
+    /// Bound sampler handle (`0` unbinds).
+    pub sampler: u32,
+}
+
+/// Configured `(prog, name) -> slot` mapping used by `query_uniform_loc` and `query_ubo_index`.
+pub struct MockNameSlot {
+    /// Linked program handle that owns `name`.
+    pub prog: u32,
+    /// Exact GLSL identifier (up to 255 bytes, truncated before any NUL byte).
+    pub name: str,
+    /// Returned uniform location or uniform block index (`< 0` reports missing).
+    pub slot: i32,
+}
+
+/// Recorded validated `query_uniform_loc` or `query_ubo_index` invocation.
+pub struct MockNameQuery {
+    /// Queried program handle.
+    pub prog: u32,
+    /// Extracted identifier name (up to 255 bytes, before any NUL byte).
+    pub name: str,
+    /// Value returned to the caller (`>= 0` when found, else `-1`).
+    pub result: i32,
+    /// `true` for `query_ubo_index`, `false` for `query_uniform_loc`.
+    pub is_ubo: bool,
+}
+
+/// Kind of vector or matrix uniform upload recorded by `MockGlDispatch`.
+@derive(Copy, Eq)
+pub enum MockUniformKind {
+    /// `GlDispatch.uniform_1iv` (1 `i32` per element).
+    Int1v,
+    /// `GlDispatch.uniform_2fv` (2 `f32` per element).
+    Float2v,
+    /// `GlDispatch.uniform_3fv` (3 `f32` per element).
+    Float3v,
+    /// `GlDispatch.uniform_4fv` (4 `f32` per element).
+    Float4v,
+    /// `GlDispatch.uniform_mat4fv` (16 `f32` per element, column-major).
+    Mat4v,
+}
+
+/// Recorded validated uniform upload from `uniform_1iv`, `uniform_2fv`,
+/// `uniform_3fv`, `uniform_4fv`, or `uniform_mat4fv`.
+pub struct MockUniformUpload {
+    /// Uniform kind identifying component width and payload vector.
+    pub kind: MockUniformKind,
+    /// Target uniform location (`>= 0`).
+    pub loc: i32,
+    /// Logical vector or matrix count (`scalar_len / comps`).
+    pub elem_count: i32,
+    /// Copied `i32` scalar payload for `Int1v` (empty for float/matrix uploads).
+    pub ints: Vec<i32>,
+    /// Copied `f32` scalar payload for float/matrix uploads (empty for `Int1v`).
+    pub floats: Vec<f32>,
+}
+
+/// Recorded validated framebuffer-to-texture-array copy from
+/// `GlDispatch.copy_fbo_to_tex2d_array_layer`.
+@derive(Copy, Eq)
+pub struct MockFboCopyRecord {
+    /// Source framebuffer handle (`0` for the default framebuffer).
+    pub src_fbo: u32,
+    /// Source rectangle X origin in pixels.
+    pub sx: i32,
+    /// Source rectangle Y origin in pixels.
+    pub sy: i32,
+    /// Destination `GL_TEXTURE_2D_ARRAY` handle.
+    pub dst_tex_array: u32,
+    /// Destination array slice index.
+    pub layer: i32,
+    /// Destination rectangle X origin in pixels.
+    pub dx: i32,
+    /// Destination rectangle Y origin in pixels.
+    pub dy: i32,
+    /// Copy width in pixels.
+    pub w: i32,
+    /// Copy height in pixels.
+    pub h: i32,
+}
+
 /// Mutable state recorded and enforced by `MockGlDispatch`.
 pub struct MockGlState {
     /// Currently allocated shader program handles.
     pub live_programs: Set<u32>,
     /// Currently allocated texture handles (2D and 2D array).
     pub live_textures: Set<u32>,
+    /// Currently allocated sampler object handles.
+    pub live_samplers: Set<u32>,
     /// Currently allocated framebuffer handles.
     pub live_fbos: Set<u32>,
     /// Currently allocated renderbuffer handles.
@@ -256,6 +397,8 @@ pub struct MockGlState {
     pub bound_fbo: u32,
     /// Currently bound shader program handle (`0` is unbound).
     pub bound_program: u32,
+    /// Currently bound sampler handles for tracked texture units `0..15` (`0` is unbound).
+    pub bound_samplers: [u32; 16],
     /// Active viewport X origin in pixels.
     pub viewport_x: i32,
     /// Active viewport Y origin in pixels.
@@ -288,8 +431,26 @@ pub struct MockGlState {
     pub cache_saved: u64,
     /// Cumulative cached calls issued counter.
     pub cache_issued: u64,
+    /// Recorded creation descriptors for every successful `create_mrt_fbo` call.
+    pub mrt_fbos: Vec<MockMrtFboRecord>,
+    /// Recorded creation descriptors for every successful `create_shadow_sampler` call.
+    pub created_samplers: Vec<MockSamplerRecord>,
+    /// Recorded validated sampler bindings from `bind_sampler_unit` (`unit < 1024`).
+    pub sampler_binds: Vec<MockSamplerBind>,
+    /// Configured `(prog, name) -> location` mappings returned by `query_uniform_loc`.
+    pub uniform_locs: Vec<MockNameSlot>,
+    /// Configured `(prog, name) -> block_index` mappings returned by `query_ubo_index`.
+    pub ubo_indices: Vec<MockNameSlot>,
+    /// Recorded validated `query_uniform_loc` and `query_ubo_index` calls.
+    pub name_queries: Vec<MockNameQuery>,
+    /// Recorded validated vector and matrix uniform uploads.
+    pub uniform_uploads: Vec<MockUniformUpload>,
+    /// Recorded validated framebuffer-to-texture-array copies.
+    pub fbo_copies: Vec<MockFboCopyRecord>,
     /// Internal stack of saved state snapshots.
     priv state_stack: Vec<SavedGlState>,
+    /// Internal stack of saved tracked sampler bindings (`0..15`) paired with `state_stack`.
+    priv sampler_stack: Vec<[u32; 16]>,
     /// PBO handle with an in-flight asynchronous read (`0` when none).
     priv pending_pbo: u32,
     /// Expected byte length for the in-flight PBO read.
@@ -307,6 +468,7 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
     MockGlState {
         live_programs: Set.new<u32>(),
         live_textures: Set.new<u32>(),
+        live_samplers: Set.new<u32>(),
         live_fbos: Set.new<u32>(),
         live_rbos: Set.new<u32>(),
         live_buffers: Set.new<u32>(),
@@ -326,6 +488,7 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         blend_dst_alpha: GL_ZERO,
         bound_fbo: 0u32,
         bound_program: 0u32,
+        bound_samplers: [0u32; 16],
         viewport_x: 0i32,
         viewport_y: 0i32,
         viewport_w: 0i32,
@@ -342,7 +505,16 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         cache_enabled: true,
         cache_saved: 0u64,
         cache_issued: 0u64,
+        mrt_fbos: Vec.new<MockMrtFboRecord>(),
+        created_samplers: Vec.new<MockSamplerRecord>(),
+        sampler_binds: Vec.new<MockSamplerBind>(),
+        uniform_locs: Vec.new<MockNameSlot>(),
+        ubo_indices: Vec.new<MockNameSlot>(),
+        name_queries: Vec.new<MockNameQuery>(),
+        uniform_uploads: Vec.new<MockUniformUpload>(),
+        fbo_copies: Vec.new<MockFboCopyRecord>(),
         state_stack: Vec.new<SavedGlState>(),
+        sampler_stack: Vec.new<[u32; 16]>(),
         pending_pbo: 0u32,
         pending_pbo_bytes: 0u64,
     }
@@ -357,10 +529,11 @@ pub fn MockGlState.uninitialized(caps_mask: u32) -> MockGlState {
 }
 
 /// Returns the total number of currently live (un-deleted) OpenGL objects
-/// across programs, textures, FBOs, RBOs, buffers, VAOs, and fences.
+/// across programs, textures, samplers, FBOs, RBOs, buffers, VAOs, and fences.
 pub fn MockGlState.live_count(st: MockGlState) -> u64 {
     st.live_programs.len()
         + st.live_textures.len()
+        + st.live_samplers.len()
         + st.live_fbos.len()
         + st.live_rbos.len()
         + st.live_buffers.len()
@@ -453,6 +626,156 @@ pub fn mock_gl_is_balanced(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>)
 pub fn mock_gl_is_clean(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> bool {
     std.sync.Shared.with_mutex<MockGlState, bool>(s, |mut st: MockGlState| -> bool {
         MockGlState.is_clean(st)
+    })
+}
+
+/// Registers or updates the uniform location returned by `query_uniform_loc`
+/// for `(prog, name)` on shared mock state `s`. Ignores empty or oversized
+/// (`> 255` byte) names.
+pub fn mock_gl_set_uniform_loc(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    prog: u32,
+    name: [u8],
+    loc: i32,
+) {
+    let (ok, ident): (bool, str) = extract_ident_str(name)
+    if !ok {
+        return
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        upsert_name_slot(mut st.uniform_locs, prog, ident, loc)
+    })
+}
+
+/// Registers or updates the uniform block index returned by `query_ubo_index`
+/// for `(prog, name)` on shared mock state `s`. Ignores empty or oversized
+/// (`> 255` byte) names.
+pub fn mock_gl_set_ubo_index(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    prog: u32,
+    name: [u8],
+    index: i32,
+) {
+    let (ok, ident): (bool, str) = extract_ident_str(name)
+    if !ok {
+        return
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        upsert_name_slot(mut st.ubo_indices, prog, ident, index)
+    })
+}
+
+priv fn extract_ident_str(name: [u8]) -> (bool, str) {
+    if name.len() == 0u64 {
+        return (false, "")
+    }
+    let n: u64 = 0u64
+    while n < name.len() && name[n] != 0u8 {
+        if n >= MOCK_MAX_IDENT_LEN {
+            return (false, "")
+        }
+        n += 1u64
+    }
+    if n == 0u64 {
+        return (false, "")
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(name[i])
+        i += 1u64
+    }
+    (true, std.text.from_utf8_lossy(buf.view_of()))
+}
+
+priv fn upsert_name_slot(mut slots: Vec<MockNameSlot>, prog: u32, name: str, slot: i32) {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].prog == prog && slots[i].name == name {
+            slots[i].slot = slot
+            return
+        }
+        i += 1u64
+    }
+    slots.push(MockNameSlot { prog: prog, name: name.clone(), slot: slot })
+}
+
+priv fn lookup_name_slot(slots: Vec<MockNameSlot>, prog: u32, name: str) -> i32 {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].prog == prog && slots[i].name == name {
+            let slot: i32 = slots[i].slot
+            return if slot >= 0i32 { slot } else { -1i32 }
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn record_name_query(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    tag: GlCallTag,
+    is_ubo: bool,
+    prog: u32,
+    name: [u8],
+) -> i32 {
+    let (ok, ident): (bool, str) = extract_ident_str(name)
+    std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+        st.call_log.push(tag)
+        if !st.is_ready || prog == 0u32 || !st.live_programs.contains(prog) || !ok {
+            return -1i32
+        }
+        let res: i32 = if is_ubo {
+            lookup_name_slot(st.ubo_indices, prog, ident)
+        } else {
+            lookup_name_slot(st.uniform_locs, prog, ident)
+        }
+        st.name_queries.push(MockNameQuery {
+            prog: prog,
+            name: ident,
+            result: res,
+            is_ubo: is_ubo,
+        })
+        res
+    })
+}
+
+priv fn record_uniform_fv(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    tag: GlCallTag,
+    kind: MockUniformKind,
+    comps: u64,
+    loc: i32,
+    vals: [f32],
+) {
+    let valid_args: bool = loc >= 0i32
+        && vals.len() > 0u64
+        && (vals.len() % comps) == 0u64
+        && (vals.len() / comps) <= MOCK_I32_MAX_U64
+    let elem_count: i32 = if valid_args { (vals.len() / comps).to_i32() } else { 0i32 }
+    let copy: Vec<f32> = if valid_args {
+        let out: Vec<f32> = Vec.with_capacity<f32>(vals.len())
+        let i: u64 = 0u64
+        while i < vals.len() {
+            out.push(vals[i])
+            i += 1u64
+        }
+        out
+    } else {
+        Vec.new<f32>()
+    }
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.call_log.push(tag)
+        if !st.is_ready || !valid_args {
+            return
+        }
+        st.uniform_uploads.push(MockUniformUpload {
+            kind: kind,
+            loc: loc,
+            elem_count: elem_count,
+            ints: Vec.new<i32>(),
+            floats: copy.clone(),
+        })
     })
 }
 
@@ -636,6 +959,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 viewport_h: st.viewport_h,
             }
             st.state_stack.push(snap)
+            st.sampler_stack.push(st.bound_samplers)
             st.state_depth = st.state_stack.len().to_u32()
             if st.state_depth > st.max_state_depth {
                 st.max_state_depth = st.state_depth
@@ -675,6 +999,12 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.viewport_y = popped.viewport_y
             st.viewport_w = popped.viewport_w
             st.viewport_h = popped.viewport_h
+            let popped_samplers: [u32; 16] = try {
+                st.sampler_stack.pop()?
+            } catch {
+                std.NotFound { .. } => [0u32; 16]
+            }
+            st.bound_samplers = popped_samplers
         })
     }
 
@@ -826,6 +1156,59 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn query_uniform_loc(prog: u32, name: [u8]) -> i32 {
+        record_name_query(s, GlCallTag.QueryUniformLoc, false, prog, name)
+    }
+
+    fn query_ubo_index(prog: u32, name: [u8]) -> i32 {
+        record_name_query(s, GlCallTag.QueryUboIndex, true, prog, name)
+    }
+
+    fn uniform_1iv(loc: i32, vals: [i32]) {
+        let valid_args: bool = loc >= 0i32 && vals.len() > 0u64 && vals.len() <= MOCK_I32_MAX_U64
+        let elem_count: i32 = if valid_args { vals.len().to_i32() } else { 0i32 }
+        let copy: Vec<i32> = if valid_args {
+            let out: Vec<i32> = Vec.with_capacity<i32>(vals.len())
+            let i: u64 = 0u64
+            while i < vals.len() {
+                out.push(vals[i])
+                i += 1u64
+            }
+            out
+        } else {
+            Vec.new<i32>()
+        }
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.Uniform1iv)
+            if !st.is_ready || !valid_args {
+                return
+            }
+            st.uniform_uploads.push(MockUniformUpload {
+                kind: MockUniformKind.Int1v,
+                loc: loc,
+                elem_count: elem_count,
+                ints: copy.clone(),
+                floats: Vec.new<f32>(),
+            })
+        })
+    }
+
+    fn uniform_2fv(loc: i32, vals: [f32]) {
+        record_uniform_fv(s, GlCallTag.Uniform2fv, MockUniformKind.Float2v, 2u64, loc, vals)
+    }
+
+    fn uniform_3fv(loc: i32, vals: [f32]) {
+        record_uniform_fv(s, GlCallTag.Uniform3fv, MockUniformKind.Float3v, 3u64, loc, vals)
+    }
+
+    fn uniform_4fv(loc: i32, vals: [f32]) {
+        record_uniform_fv(s, GlCallTag.Uniform4fv, MockUniformKind.Float4v, 4u64, loc, vals)
+    }
+
+    fn uniform_mat4fv(loc: i32, vals: [f32]) {
+        record_uniform_fv(s, GlCallTag.UniformMat4fv, MockUniformKind.Mat4v, 16u64, loc, vals)
+    }
+
     // --- Textures ---
 
     fn create_tex2d(w: i32, h: i32, _internal_fmt: u32, _fmt: u32, _ty: u32, _filter: i32, _wrap: i32) -> u32 {
@@ -883,6 +1266,49 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn copy_fbo_to_tex2d_array_layer(
+        src_fbo: u32,
+        sx: i32,
+        sy: i32,
+        dst_tex_array: u32,
+        layer: i32,
+        dx: i32,
+        dy: i32,
+        w: i32,
+        h: i32,
+    ) -> i32 {
+        let args_ok: bool = dst_tex_array != 0u32
+            && sx >= 0i32
+            && sy >= 0i32
+            && layer >= 0i32
+            && dx >= 0i32
+            && dy >= 0i32
+            && w > 0i32
+            && h > 0i32
+            && sx <= std.i32.MAX - w
+            && sy <= std.i32.MAX - h
+            && dx <= std.i32.MAX - w
+            && dy <= std.i32.MAX - h
+        std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+            st.call_log.push(GlCallTag.CopyFboToTex2dArrayLayer)
+            if !st.is_ready || !args_ok {
+                return -1i32
+            }
+            st.fbo_copies.push(MockFboCopyRecord {
+                src_fbo: src_fbo,
+                sx: sx,
+                sy: sy,
+                dst_tex_array: dst_tex_array,
+                layer: layer,
+                dx: dx,
+                dy: dy,
+                w: w,
+                h: h,
+            })
+            0i32
+        })
+    }
+
     fn bind_tex2d(_unit: u32, _tex: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BindTex2d)
@@ -901,6 +1327,55 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn create_shadow_sampler(compare_pcf: i32) -> u32 {
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateShadowSampler)
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_samplers.insert(id)
+                st.created_samplers.push(MockSamplerRecord {
+                    sampler: id,
+                    compare_pcf: compare_pcf != 0i32,
+                })
+            }
+            id
+        })
+    }
+
+    fn delete_sampler(sampler: u32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.DeleteSampler)
+            if !st.is_ready || sampler == 0u32 {
+                return
+            }
+            if !remove_u32(mut st.live_samplers, sampler) {
+                st.double_deletes += 1u64
+            } else {
+                let u: u64 = 0u64
+                while u < MOCK_TRACKED_SAMPLER_UNITS {
+                    if st.bound_samplers[u] == sampler {
+                        st.bound_samplers[u] = 0u32
+                    }
+                    u += 1u64
+                }
+            }
+        })
+    }
+
+    fn bind_sampler_unit(unit: u32, sampler: u32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.BindSamplerUnit)
+            if !st.is_ready || unit >= MOCK_MAX_SAMPLER_UNITS {
+                return
+            }
+            let u: u64 = unit.to_u64()
+            if u < MOCK_TRACKED_SAMPLER_UNITS {
+                st.bound_samplers[u] = sampler
+            }
+            st.sampler_binds.push(MockSamplerBind { unit: unit, sampler: sampler })
+        })
+    }
+
     // --- Framebuffers and renderbuffers ---
 
     fn create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 {
@@ -912,6 +1387,42 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_fbos.insert(id)
+            }
+            id
+        })
+    }
+
+    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 {
+        let count: u64 = color_tex.len()
+        let count_ok: bool = count <= MOCK_MAX_DRAW_BUFFERS
+        let slots: [u32; 8] = [0u32; 8]
+        let has_attachment: bool = depth_tex != 0u32
+        if count_ok {
+            let i: u64 = 0u64
+            while i < count {
+                let tex: u32 = color_tex[i]
+                slots[i] = tex
+                if tex != 0u32 {
+                    has_attachment = true
+                }
+                i += 1u64
+            }
+        }
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateMrtFbo)
+            if !count_ok || !has_attachment {
+                return 0u32
+            }
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_fbos.insert(id)
+                st.mrt_fbos.push(MockMrtFboRecord {
+                    fbo: id,
+                    color_tex: slots,
+                    color_count: count.to_u32(),
+                    depth_tex: depth_tex,
+                    is_depth_stencil: is_depth_stencil != 0i32,
+                })
             }
             id
         })
@@ -1160,6 +1671,20 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateUiVao)
             if vbo == 0u32 {
+                return 0u32
+            }
+            let id: u32 = alloc_handle_u32(mut st)
+            if id != 0u32 {
+                let _: bool = st.live_vaos.insert(id)
+            }
+            id
+        })
+    }
+
+    fn create_ui_vao_48(inst_vbo: u32) -> u32 {
+        std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
+            st.call_log.push(GlCallTag.CreateUiVao48)
+            if inst_vbo == 0u32 {
                 return 0u32
             }
             let id: u32 = alloc_handle_u32(mut st)
