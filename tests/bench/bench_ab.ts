@@ -38,7 +38,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { cpus, freemem, hostname, totalmem } from "node:os";
+import { cpus, freemem, homedir, hostname, tmpdir, totalmem } from "node:os";
 import path, { basename, dirname, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { comparePngFiles } from "../e2e/snapshot.ts";
@@ -71,12 +71,17 @@ export const PROTOCOL_DEFAULTS = {
   gc: "g1" as GcMode,
 } as const;
 
+// Matches mods/vessel/marrow.blood deps (10 real Vessel modules).
 export const VESSEL_PERF_SUITE: readonly string[] = [
+  "ferrite",
+  "dynamicfps",
+  "badopt",
+  "c2me",
   "perf_terrain",
   "perf_batch",
-  "perf_memory",
+  "hudcache",
+  "entitycull",
   "perf_startup",
-  "perf_cull",
   "perf_sim",
 ] as const;
 
@@ -171,9 +176,30 @@ export const MEDIAN_METRIC_KEYS = [
 
 const REQUIRED_SCHEMA_MEDIAN_KEYS = MEDIAN_METRIC_KEYS.filter((k) => k !== "draw_calls_per_frame");
 
-const SCRIPT_DIR = dirname(resolve(import.meta.path));
+const SCRIPT_DIR = resolve(import.meta.dir ?? dirname(resolve(import.meta.path)));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..", "..");
 export const DEFAULT_RECEIPT_PATH = join(SCRIPT_DIR, "receipts", "vessel_ab_parity.json");
+
+const IS_WIN = process.platform === "win32";
+const IS_DARWIN = process.platform === "darwin";
+const ENV_PRISM_OVERRIDE = process.env.MARROW_PRISM_DIR || process.env.PRISM_ROOT || "";
+const WIN_APPDATA = IS_WIN
+  ? process.env.APPDATA || path.win32.join(homedir(), "AppData", "Roaming")
+  : "C:\\Users\\Default\\AppData\\Roaming";
+const WIN_TEMP = IS_WIN ? process.env.TEMP || process.env.TMP || tmpdir() : "C:\\Windows\\Temp";
+const WIN_REPO = IS_WIN ? process.env.MARROW_REPO_ROOT || REPO_ROOT : "C:\\src\\blood-shaders";
+const WIN_PRISM = IS_WIN && ENV_PRISM_OVERRIDE ? ENV_PRISM_OVERRIDE : path.win32.join(WIN_APPDATA, "PrismLauncher");
+const MAC_HOME = IS_DARWIN ? process.env.HOME || homedir() : "/Users/hona";
+const MAC_TEMP = (IS_DARWIN ? process.env.TMPDIR || tmpdir() : "/tmp").replace(/\/+$/, "") || "/tmp";
+const MAC_REPO = IS_DARWIN
+  ? process.env.MARROW_REPO_ROOT || REPO_ROOT
+  : process.env.MARROW_AIR_REPO_ROOT || path.posix.join(MAC_HOME, "repos", "blood-shaders");
+const MAC_PRISM =
+  IS_DARWIN && ENV_PRISM_OVERRIDE
+    ? ENV_PRISM_OVERRIDE
+    : path.posix.join(MAC_HOME, "Library", "Application Support", "PrismLauncher");
+
+export const HOMEBREW_JAVA25_MAC = "/opt/homebrew/opt/openjdk@25/bin/java";
 
 export interface MachineProfile {
   machine: MachineId;
@@ -205,10 +231,10 @@ export const MACHINE_PROFILES: Readonly<Record<MachineId, MachineProfile>> = {
     gpuLabel: "NVIDIA GeForce RTX 5070 Ti",
     glVersion: "4.6.0 NVIDIA 617.42",
     javaVersion: "25.0.1+8-LTS",
-    prismRoot: "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
-    tempRoot: "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-ab",
-    benchRoot: "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
-    repoRoot: "C:\\Users\\Lukem\\code\\blood-shaders",
+    prismRoot: WIN_PRISM,
+    tempRoot: path.win32.join(WIN_TEMP, "opencode", "marrow-ab"),
+    benchRoot: path.win32.join(WIN_REPO, "bench"),
+    repoRoot: WIN_REPO,
     defaultResolutions: ["1920x1080", "3440x1440"],
     cooldownSec: 0,
     fanless: false,
@@ -222,20 +248,20 @@ export const MACHINE_PROFILES: Readonly<Record<MachineId, MachineProfile>> = {
     platform: "win32",
     arch: "x64",
     osLabel: "Windows 11 x86_64",
-    gpuLabel: "Intel Iris Xe Graphics",
+    gpuLabel: "NVIDIA GeForce RTX 3080 Ti Laptop",
     glVersion: null,
     javaVersion: null,
-    prismRoot: "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
-    tempRoot: "C:\\tmp\\marrow-ab",
-    benchRoot: "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
-    repoRoot: "C:\\Users\\Lukem\\code\\blood-shaders",
+    prismRoot: WIN_PRISM,
+    tempRoot: path.win32.join(WIN_TEMP, "opencode", "marrow-ab"),
+    benchRoot: path.win32.join(WIN_REPO, "bench"),
+    repoRoot: WIN_REPO,
     defaultResolutions: ["1920x1080"],
     cooldownSec: 0,
     fanless: false,
     nativeLibName: "marrow.dll",
     javaExeName: "java.exe",
     cpSep: ";",
-    notes: "Headless Windows laptop worker (Intel Iris Xe); keep chat/notification apps stopped during runs.",
+    notes: "Headless Windows laptop worker (RTX 3080 Ti Laptop); keep chat/notification apps stopped during runs.",
   },
   air: {
     machine: "air",
@@ -245,10 +271,10 @@ export const MACHINE_PROFILES: Readonly<Record<MachineId, MachineProfile>> = {
     gpuLabel: "Apple M4 (10-core GPU, fanless)",
     glVersion: "Apple OpenGL 4.1-over-Metal",
     javaVersion: null,
-    prismRoot: "/Users/hona/Library/Application Support/PrismLauncher",
-    tempRoot: "/tmp/opencode/marrow-ab",
-    benchRoot: "/Users/hona/code/blood-shaders/bench",
-    repoRoot: "/Users/hona/code/blood-shaders",
+    prismRoot: MAC_PRISM,
+    tempRoot: path.posix.join(MAC_TEMP, "opencode", "marrow-ab"),
+    benchRoot: path.posix.join(MAC_REPO, "bench"),
+    repoRoot: MAC_REPO,
     defaultResolutions: ["1920x1080"],
     cooldownSec: 180,
     fanless: true,
@@ -367,7 +393,7 @@ export const ARMS: Readonly<Record<ArmId, ArmSpec>> = {
     perfSuite: VESSEL_PERF_SUITE,
     targetMachines: ALL_MACHINES,
     blocker: null,
-    purpose: "Standalone Marrow 1.21.1 + 6-mod Vessel perf suite (target: >= 0.95x Arm D FPS).",
+    purpose: "Standalone Marrow 1.21.1 + 10-mod Vessel perf suite (target: >= 0.95x Arm D FPS).",
   },
   D: {
     id: "D",
@@ -775,6 +801,8 @@ export interface LaunchPlan {
   gameArgs: string[];
   env: Record<string, string>;
   optionsTxt: string;
+  bloodstreamPackIndex: number;
+  marrowBcfg: string;
   stagedMods: { name: string; sourcePath: string | null; expectedSha256Prefix: string | null }[];
   forbiddenModPatterns: string[];
   command: string[];
@@ -1114,14 +1142,91 @@ function quoteArg(arg: string, platform: "win32" | "darwin"): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-function javaPathForSlot(profile: MachineProfile, slot: "java25" | "java21" | "java8", explicit?: string | null): string {
+const BLOODSTREAM_PACK_INDICES: Readonly<Record<string, number>> = {
+  off: 0,
+  "0": 0,
+  "complementary reimagined": 1,
+  "complementary shaders - reimagined": 1,
+  "complementary-reimagined": 1,
+  "complementary unbound": 2,
+  "complementary shaders - unbound": 2,
+  "complementary-unbound": 2,
+  bsl: 3,
+  "bsl shaders": 3,
+  "bsl-shaders": 3,
+  "makeup ultra fast": 7,
+  "makeup - ultra fast": 7,
+  "makeup-ultra-fast": 7,
+};
+
+export function resolveBloodstreamPackIndex(packName: string | null): number {
+  if (!packName) return 0;
+  const trimmed = packName.trim();
+  if (!trimmed) return 0;
+  const lower = trimmed.toLowerCase();
+  const mapped = BLOODSTREAM_PACK_INDICES[lower];
+  if (mapped !== undefined) return mapped;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number.parseInt(trimmed, 10);
+    if (n >= 0 && n <= 30) return n;
+  }
+  throw new Error(`Unknown Bloodstream pack name/index: "${packName}"`);
+}
+
+/**
+ * Render `<gameDir>/config/marrow.bcfg` consumed by `packages/runtime/state.blood`
+ * (`bloodstream.decode_config`). Routes `-Dmarrow.perf.enabled`,
+ * `-Dmarrow.bloodstream.enabled`, and `-Dmarrow.bloodstream.pack` into `marrow.bcfg`
+ * until `marrow_set_config` system-property forwarding lands.
+ * Unshaded arms explicitly write `active_pack=0` and `bloodstream.pack=0` (off)
+ * because `mods/bloodstream` defaults to preset 1 when no config file exists.
+ */
+export function renderMarrowBcfg(opts: {
+  perfEnabled: boolean;
+  bloodstreamEnabled: boolean;
+  shaderPack: string | null;
+}): string {
+  const packIdx = opts.bloodstreamEnabled ? resolveBloodstreamPackIndex(opts.shaderPack) : 0;
+  const packLabel = opts.bloodstreamEnabled && opts.shaderPack ? opts.shaderPack : "off";
+  return [
+    "# Generated by tests/bench/bench_ab.ts for <gameDir>/config/marrow.bcfg.",
+    "# Runtime reads active_pack via bloodstream.decode_config; -Dmarrow.* JVM properties",
+    "# are not yet forwarded via marrow_set_config. active_pack=0 disables Bloodstream.",
+    `# requested_pack=${packLabel}`,
+    `active_pack=${packIdx}`,
+    `bloodstream.enabled=${opts.bloodstreamEnabled ? "true" : "false"}`,
+    `bloodstream.pack=${packIdx}`,
+    `marrow.perf.enabled=${opts.perfEnabled ? "true" : "false"}`,
+    "marrow.perf.idle=false",
+    "",
+  ].join("\n");
+}
+
+function javaPathForSlot(
+  profile: MachineProfile,
+  slot: "java25" | "java21" | "java8",
+  explicit?: string | null,
+  prismRootOverride?: string
+): string {
   if (explicit) return explicit;
+  const prismRoot = prismRootOverride ?? profile.prismRoot;
   const runtimeDir =
     slot === "java25" ? "java-runtime-epsilon" : slot === "java21" ? "java-runtime-delta" : "java-runtime-alpha";
   if (profile.platform === "darwin") {
-    return pJoin("darwin", profile.prismRoot, "java", runtimeDir, "jre.bundle", "Contents", "Home", "bin", "java");
+    const prismJava = pJoin("darwin", prismRoot, "java", runtimeDir, "jre.bundle", "Contents", "Home", "bin", "java");
+    if (process.platform === "darwin") {
+      if (existsSync(prismJava)) return prismJava;
+      if (slot === "java25") {
+        if (existsSync(HOMEBREW_JAVA25_MAC)) return HOMEBREW_JAVA25_MAC;
+        if (process.env.JAVA_HOME) {
+          const homeJava = pJoin("darwin", process.env.JAVA_HOME, "bin", "java");
+          if (existsSync(homeJava)) return homeJava;
+        }
+      }
+    }
+    return prismJava;
   }
-  return pJoin("win32", profile.prismRoot, "java", runtimeDir, "bin", "java.exe");
+  return pJoin("win32", prismRoot, "java", runtimeDir, "bin", "java.exe");
 }
 
 interface PrismRule {
@@ -1347,10 +1452,11 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     (plat === "win32" && process.platform === "win32") ||
     (plat === "darwin" && process.platform === "darwin");
 
-  const prismRoot = opts.prismRoot ?? (isLocalOs && process.env.PRISM_ROOT ? process.env.PRISM_ROOT : profile.prismRoot);
+  const envPrism = process.env.MARROW_PRISM_DIR || process.env.PRISM_ROOT;
+  const prismRoot = opts.prismRoot ?? (isLocalOs && envPrism ? envPrism : profile.prismRoot);
   const tempRoot = opts.tempRoot ?? profile.tempRoot;
-  const benchRoot = profile.benchRoot;
-  const repoRoot = profile.repoRoot;
+  const repoRoot = isLocalOs && process.env.MARROW_REPO_ROOT ? process.env.MARROW_REPO_ROOT : profile.repoRoot;
+  const benchRoot = isLocalOs && process.env.MARROW_REPO_ROOT ? pJoin(plat, repoRoot, "bench") : profile.benchRoot;
   const detectedLocal = detectLocalMachine();
   const isSameMachine =
     opts.prismRoot !== null && opts.prismRoot !== undefined
@@ -1394,7 +1500,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
   const nativesDir = pJoin(plat, gameDir, "natives");
   const assetsDir = pJoin(plat, prismRoot, "assets");
   const libsDir = pJoin(plat, prismRoot, "libraries");
-  const javaExe = javaPathForSlot(profile, arm.javaSlot, opts.javaExe);
+  const javaExe = javaPathForSlot(profile, arm.javaSlot, opts.javaExe, prismRoot);
 
   const defaultAgentJar = pJoin(plat, isSameMachine && existsSync(join(REPO_ROOT, "host", "build", "marrow-agent.jar")) ? REPO_ROOT : repoRoot, "host", "build", "marrow-agent.jar");
   const agentJar = opts.agentJar ?? defaultAgentJar;
@@ -1467,23 +1573,34 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     jvmArgs.push("-XstartOnFirstThread");
   }
 
+  const bloodstreamPackIndex = arm.marrowBloodstream ? resolveBloodstreamPackIndex(shaderPack) : 0;
+  const marrowBcfg = renderMarrowBcfg({
+    perfEnabled: arm.marrowPerfEnabled,
+    bloodstreamEnabled: arm.marrowBloodstream,
+    shaderPack,
+  });
+
   if (arm.driver === "marrow") {
     jvmArgs.push(`-javaagent:${agentJar}`);
     if (arm.javaSlot !== "java8") {
       jvmArgs.push("--enable-native-access=ALL-UNNAMED");
     }
+    // Note: -Dmarrow.perf.enabled, -Dmarrow.bloodstream.enabled, and -Dmarrow.bloodstream.pack
+    // are not yet forwarded by host via marrow_set_config; bench_ab writes the equivalent
+    // settings into <gameDir>/config/marrow.bcfg (which runtime reads at boot).
     jvmArgs.push(
       `-Dmarrow.gamedir=${gameDir}`,
       "-Dmarrow.agent=true",
       `-Dmarrow.perf.enabled=${arm.marrowPerfEnabled ? "true" : "false"}`,
       "-Dmarrow.perf.idle=false",
+      `-Dmarrow.bloodstream.enabled=${arm.marrowBloodstream ? "true" : "false"}`,
+      `-Dmarrow.bloodstream.pack=${arm.marrowBloodstream && shaderPack ? shaderPack : "0"}`,
       `-Dmarrow.dll=${marrowDll}`,
       `-Dmarrow.clot=${clotPath}`
     );
-    if (arm.marrowBloodstream) {
-      jvmArgs.push("-Dmarrow.bloodstream.enabled=true");
-      if (shaderPack) jvmArgs.push(`-Dmarrow.bloodstream.pack=${shaderPack}`);
-    }
+    warnings.push(
+      "-Dmarrow.perf.enabled, -Dmarrow.bloodstream.enabled, and -Dmarrow.bloodstream.pack are not yet forwarded via marrow_set_config; staging <gameDir>/config/marrow.bcfg instead."
+    );
   } else {
     const trialJsonPath = pJoin(plat, gameDir, "trial.json");
     const verifyPngPath = pJoin(plat, gameDir, "verify.png");
@@ -1641,6 +1758,8 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     gameArgs,
     env,
     optionsTxt,
+    bloodstreamPackIndex,
+    marrowBcfg,
     stagedMods,
     forbiddenModPatterns: arm.forbiddenModPatterns.map((p) => p.source),
     command,
@@ -2517,6 +2636,11 @@ async function runSingleTrial(
     copyWorldReadOnly(plan.worldSource, dstWorld);
     writeFileSync(join(gameDir, "options.txt"), plan.optionsTxt, "ascii");
     writeEmptyServersDat(join(gameDir, "servers.dat"));
+    if (arm.driver === "marrow") {
+      const cfgDir = join(gameDir, "config");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(join(cfgDir, "marrow.bcfg"), plan.marrowBcfg, "ascii");
+    }
 
     if (plan.stagedMods.length > 0) {
       const modsDir = join(gameDir, "mods");
@@ -3104,20 +3228,20 @@ function runSelfTest(): number {
   });
 
   check("path_safety_and_mod_isolation", () => {
-    const tempWin = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-ab";
+    const tempWin = "C:\\Users\\example\\AppData\\Local\\Temp\\opencode\\marrow-ab";
     const protWin = [
-      "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher",
-      "C:\\Users\\Lukem\\code\\blood-shaders\\bench",
-      "C:\\Users\\Lukem\\code\\blood-shaders",
+      "C:\\Users\\example\\AppData\\Roaming\\PrismLauncher",
+      "C:\\Users\\example\\code\\blood-shaders\\bench",
+      "C:\\Users\\example\\code\\blood-shaders",
     ];
     assertSafeIsolatedGameDir(`${tempWin}\\run-1\\trial-a`, tempWin, protWin, "win32");
 
     const mustRejectWin = [
       tempWin,
       "C:\\",
-      "C:\\Users\\Lukem\\AppData\\Roaming\\PrismLauncher\\instances\\Bloodstream 1.21.1\\minecraft",
-      "c:\\users\\lukem\\appdata\\roaming\\prismlauncher\\x",
-      "C:\\Users\\Lukem\\code\\blood-shaders\\bench\\mc-run",
+      "C:\\Users\\example\\AppData\\Roaming\\PrismLauncher\\instances\\Bloodstream 1.21.1\\minecraft",
+      "c:\\users\\example\\appdata\\roaming\\prismlauncher\\x",
+      "C:\\Users\\example\\code\\blood-shaders\\bench\\mc-run",
       `${tempWin}\\..\\..\\escaped`,
       `${tempWin}\\bad\0dir`,
     ];
@@ -3132,11 +3256,11 @@ function runSelfTest(): number {
     }
 
     const tempPosix = "/tmp/opencode/marrow-ab";
-    const protPosix = ["/Users/hona/Library/Application Support/PrismLauncher", "/Users/hona/code/blood-shaders/bench"];
+    const protPosix = ["/Users/example/Library/Application Support/PrismLauncher", "/Users/example/repos/blood-shaders/bench"];
     assertSafeIsolatedGameDir("/tmp/opencode/marrow-ab/run-1/t0", tempPosix, protPosix, "darwin");
     let threwPosix = false;
     try {
-      assertSafeIsolatedGameDir("/Users/hona/Library/Application Support/PrismLauncher/x", tempPosix, protPosix, "darwin");
+      assertSafeIsolatedGameDir("/Users/example/Library/Application Support/PrismLauncher/x", tempPosix, protPosix, "darwin");
     } catch {
       threwPosix = true;
     }
@@ -3218,7 +3342,23 @@ function runSelfTest(): number {
         count++;
       }
     }
-    return `${count}/33 machine x arm dry-run plans valid`;
+    // Verify unshaded Arms A/B/C/D explicitly set bloodstream.pack=0 (off) and active_pack=0.
+    for (const unshaded of ["A", "B", "C", "D"] as ArmId[]) {
+      const p = buildLaunchPlan({ machine: "adais", arm: unshaded, width: 1920, height: 1080 });
+      assert(p.bloodstreamPackIndex === 0, `Arm ${unshaded} bloodstreamPackIndex must be 0`);
+      assert(p.marrowBcfg.includes("active_pack=0\n"), `Arm ${unshaded} marrow.bcfg must set active_pack=0`);
+      assert(p.marrowBcfg.includes("bloodstream.pack=0\n"), `Arm ${unshaded} marrow.bcfg must set bloodstream.pack=0`);
+    }
+    assert(resolveBloodstreamPackIndex("Complementary Reimagined") === 1, "Complementary Reimagined must map to 1");
+    assert(resolveBloodstreamPackIndex("BSL") === 3, "BSL must map to 3");
+    assert(resolveBloodstreamPackIndex("MakeUp Ultra Fast") === 7, "MakeUp Ultra Fast must map to 7");
+    assert(VESSEL_PERF_SUITE.includes("ferrite") && VESSEL_PERF_SUITE.includes("entitycull"), "VESSEL_PERF_SUITE must include ferrite and entitycull");
+    assert(!VESSEL_PERF_SUITE.includes("perf_memory") && !VESSEL_PERF_SUITE.includes("perf_cull"), "VESSEL_PERF_SUITE must not include nonexistent perf_memory/perf_cull");
+    assert(VESSEL_PERF_SUITE.length === 10, `VESSEL_PERF_SUITE must match 10 Vessel modules, got ${VESSEL_PERF_SUITE.length}`);
+    assert(MACHINE_PROFILES.blade.gpuLabel.includes("RTX 3080 Ti Laptop"), "blade GPU label must be RTX 3080 Ti Laptop");
+    assert(!MACHINE_PROFILES.air.repoRoot.includes("/code/blood-shaders"), "air repoRoot must not point to /code/blood-shaders");
+    assert(HOMEBREW_JAVA25_MAC === "/opt/homebrew/opt/openjdk@25/bin/java", "Homebrew Java 25 fallback path mismatch");
+    return `${count}/33 machine x arm dry-run plans + marrow.bcfg + Vessel 10-mod wiring valid`;
   });
 
   check("summarize_markdown_render", () => {
@@ -3312,6 +3452,8 @@ function printDryRun(plan: LaunchPlan, asJson: boolean): void {
   console.log(plan.commandString);
   console.log("\n--- Pinned options.txt ---");
   process.stdout.write(plan.optionsTxt);
+  console.log("\n--- Staged config/marrow.bcfg ---");
+  process.stdout.write(plan.marrowBcfg);
 }
 
 function nextArg(argv: string[], idx: number, flag: string): string {

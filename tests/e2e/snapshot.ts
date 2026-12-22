@@ -66,10 +66,10 @@ export const DEFAULT_AMPLIFY = 5;
 
 const E2E_DIR = dirname(resolve(import.meta.path));
 const REPO_ROOT = resolve(E2E_DIR, "..", "..");
-const TEMP_BASE =
-  process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
-    : join(tmpdir(), "opencode");
+const TEMP_BASE = join(
+  process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
+  "opencode"
+);
 
 export const DEFAULT_DIFF_DIR = join(TEMP_BASE, "marrow-e2e-diffs");
 

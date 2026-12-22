@@ -1,22 +1,23 @@
 $ErrorActionPreference = "Stop"
-$Agent17Dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$Agent17Dir = $PSScriptRoot
 $HostDir = Split-Path -Parent $Agent17Dir
 $BuildDir = Join-Path $Agent17Dir "build"
 
-$JdkBin = "C:\Users\Lukem\AppData\Roaming\PrismLauncher\java\java-runtime-epsilon\bin"
-if (-not (Test-Path (Join-Path $JdkBin "javac.exe"))) {
+$PrismRoot = if ($env:MARROW_PRISM_DIR) { $env:MARROW_PRISM_DIR } elseif ($env:APPDATA) { Join-Path $env:APPDATA "PrismLauncher" } else { "" }
+$JdkBin = if ($PrismRoot) { Join-Path $PrismRoot "java\java-runtime-epsilon\bin" } else { "" }
+if (-not $JdkBin -or -not (Test-Path (Join-Path $JdkBin "javac.exe"))) {
     if ($env:JAVA_HOME) { $JdkBin = Join-Path $env:JAVA_HOME "bin" } else { $JdkBin = "" }
 }
 $Javac = if ($JdkBin) { Join-Path $JdkBin "javac.exe" } else { "javac" }
 $Java = if ($JdkBin) { Join-Path $JdkBin "java.exe" } else { "java" }
 $Jar = if ($JdkBin) { Join-Path $JdkBin "jar.exe" } else { "jar" }
 
-$McJar = if ($env:MARROW_MC_1710_JAR) { $env:MARROW_MC_1710_JAR } else {
-    "C:\Users\Lukem\AppData\Roaming\PrismLauncher\libraries\com\mojang\minecraft\1.7.10\minecraft-1.7.10-client.jar"
-}
-$LibsDir = if ($env:MARROW_PRISM_LIBS) { $env:MARROW_PRISM_LIBS } else {
-    "C:\Users\Lukem\AppData\Roaming\PrismLauncher\libraries"
-}
+$McJar = if ($env:MARROW_MC_1710_JAR) { $env:MARROW_MC_1710_JAR } elseif ($PrismRoot) {
+    Join-Path $PrismRoot "libraries\com\mojang\minecraft\1.7.10\minecraft-1.7.10-client.jar"
+} else { "" }
+$LibsDir = if ($env:MARROW_PRISM_LIBS) { $env:MARROW_PRISM_LIBS } elseif ($PrismRoot) {
+    Join-Path $PrismRoot "libraries"
+} else { "" }
 
 if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
 $BridgeClasses = Join-Path $BuildDir "classes-bridge17"
@@ -61,7 +62,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $TestWork = Join-Path $BuildDir "test-work"
 New-Item -ItemType Directory -Force -Path $TestWork | Out-Null
-$McArg = if (Test-Path $McJar) { $McJar } else { "" }
+$McArg = if ($McJar -and (Test-Path $McJar)) { $McJar } else { "" }
 & $Java -ea -cp "$BridgeJar;$AgentJar;$Test8Classes" com.marrow.host17.Host17SelfTest $TestWork $McArg
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -22,7 +22,8 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
 | `--seed <N\|0xHEX>` / `--cases <n>` | `0x6D6172726F77` / `285` | PRNG/world seed (`120265299357559`) and default case count for `prop_suite.ts` and `run_props.ps1` (`run.ts` defaults `--cases` to `260`) |
 | `--require-runtime` / `--require-cli` | off | Fail instead of reporting `pending_runtime` / `pending_cli` |
 | `--marrow-dll <path>` / `--marrow-exe <path>` / `--clot <path>` | auto | Override discovered native runtime, CLI binary, or fused pack image |
-| `--strict-workspace` | off (`on` in `full`) | Fail instead of reporting `pending_wave` for packages with check-refused tests |
+| `--strict-workspace` | on | Kept for compatibility; check-refused Blood tests always fail with status `refused` and exit code `1` |
+| `--dry-run` | off | Resolve the MC launch plan without launching Minecraft |
 | `--keep-temp` / `--json` | off | Retain isolated temp folders or print JSON output |
 
 ## Snapshot Workflow
@@ -35,7 +36,7 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
    ```sh
    bun tests/e2e/run.ts --tier mc --versions 26.1.2,1.21.1,1.7.10 --headless --threshold 0.015
    ```
-3. On mismatch, inspect the 5× amplified diff PNG written to `C:\Users\Lukem\AppData\Local\Temp\opencode\marrow-e2e-diffs\` (or compare two files directly with `bun tests/e2e/snapshot.ts compare <actual.png> <expected.png>`).
+3. On mismatch, inspect the 5× amplified diff PNG written to `%TEMP%\opencode\marrow-e2e-diffs\` (or compare two files directly with `bun tests/e2e/snapshot.ts compare <actual.png> <expected.png>`).
 
 ## Standalone Entry Points
 
@@ -68,8 +69,8 @@ Common commands:
 ```sh
 bun tests/e2e/mod_parity.ts --list
 bun tests/e2e/mod_parity.ts --self-test
-bun tests/e2e/mod_parity.ts --check-missing C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref
-bun tests/e2e/mod_parity.ts --compare C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref C:\Users\Lukem\AppData\Local\Temp\opencode\parity-marrow --out-report C:\Users\Lukem\AppData\Local\Temp\opencode\parity-report.json --strict
+bun tests/e2e/mod_parity.ts --check-missing %TEMP%\opencode\parity-ref
+bun tests/e2e/mod_parity.ts --compare %TEMP%\opencode\parity-ref %TEMP%\opencode\parity-marrow --out-report %TEMP%\opencode\parity-report.json --strict
 bun tests/e2e/mod_parity.ts --crop-only frame.png 272,140,544,404 crop.png
 ```
 
@@ -77,10 +78,10 @@ When a compiled `marrow` CLI binary is present, `mod_parity.ts` runs `marrow dif
 
 ### Capturing Upstream Reference Frames
 
-Capture upstream NeoForge screenshots into an isolated, untracked temp folder (for example `C:\Users\Lukem\AppData\Local\Temp\opencode\parity-ref\<id>.png`). Never commit upstream reference PNGs to the repository, and keep PrismLauncher profiles read-only. Match `parity_cases.json` `defaults.options` (`1280x720`, `guiScale:2`, `renderClouds:false`, `bobView:false`, `fov:70`, `soundCategory_master:0.0`), launch with `ALSOFT_DRIVERS=null`, teleport to each case's `(x, y, z, yaw, pitch)` in player-feet coordinates, and save `<id>.png` (or `<mod>/<id>.png`).
+Capture upstream NeoForge screenshots into an isolated, untracked temp folder (for example `%TEMP%\opencode\parity-ref\<id>.png`). Never commit upstream reference PNGs to the repository, and keep PrismLauncher profiles read-only. Match `parity_cases.json` `defaults.options` (`1280x720`, `guiScale:2`, `renderClouds:false`, `bobView:false`, `fov:70`, `soundCategory_master:0.0`), launch with `ALSOFT_DRIVERS=null`, teleport to each case's `(x, y, z, yaw, pitch)` in player-feet coordinates, and save `<id>.png` (or `<mod>/<id>.png`).
 
 ## Safety & Isolation
 
-- `PrismLauncher` is strictly read-only; each Minecraft version boots inside an isolated temp `--gameDir` under `C:\Users\Lukem\AppData\Local\Temp\opencode\marrow-e2e-<ver>\`.
+- `PrismLauncher` is strictly read-only; each Minecraft version boots inside an isolated temp `--gameDir` under `%TEMP%\opencode\marrow-e2e-<ver>\`.
 - Every `blood test` run uses a private `--db` path under temp.
 - `NativeE2eTest.java` loads `marrow.dll` inside `Arena.global()` and never unloads it on Windows.

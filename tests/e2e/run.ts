@@ -22,7 +22,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   DEFAULT_VERSIONS,
@@ -57,17 +57,18 @@ const HOST_BUILD = join(HOST_DIR, "build");
 const REPORT_PATH = join(E2E_DIR, "report.json");
 // Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
 const CANONICAL_SEED = 0x6d6172726f77;
-const TEMP_BASE =
-  process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
-    : join(tmpdir(), "opencode");
+const TEMP_BASE = join(
+  process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
+  "opencode"
+);
 
 const DEFAULT_PRISM_DIR =
-  process.platform === "win32"
-    ? join(process.env.APPDATA ?? "C:\\Users\\Lukem\\AppData\\Roaming", "PrismLauncher")
+  process.env.MARROW_PRISM_DIR ||
+  (process.platform === "win32"
+    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher")
     : process.platform === "darwin"
-      ? join(process.env.HOME ?? "", "Library", "Application Support", "PrismLauncher")
-      : join(process.env.HOME ?? "", ".local", "share", "PrismLauncher");
+      ? join(process.env.HOME ?? homedir(), "Library", "Application Support", "PrismLauncher")
+      : join(process.env.HOME ?? homedir(), ".local", "share", "PrismLauncher"));
 
 function findBlood(): { exe: string; stdStore: string } {
   const isWin = process.platform === "win32";
@@ -146,12 +147,12 @@ function printUsage(): void {
       "  --cases <n>             property test case count (min: 12, default: 260)",
       "  --require-runtime       fail instead of reporting pending_runtime",
       "  --require-cli           fail instead of reporting pending_cli",
-      "  --strict-workspace      fail on check-refused Blood tests (default in full)",
+      "  --strict-workspace      fail on check-refused Blood tests (default: on; refused tests always fail)",
       "  --marrow-dll <path>     override marrow native library path (alias: --dll)",
       "  --marrow-exe <path>     override marrow CLI executable path",
       "  --clot <path>           override fused .clot pack path",
       "  --keep-temp             retain isolated temp directories",
-      "  --dry-run               resolve MC launch plan without launching",
+      "  --dry-run               resolve MC launch plan without launching (default: off)",
       "  --json                  print JSON report to stdout",
       "  -h, --help              show this help",
     ].join("\n")
@@ -270,7 +271,7 @@ function isUnrelatedLoadRefusal(output: string, pkgRel: string): string | null {
   return parts.slice(0, 2).join("/");
 }
 
-function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
+function runUnitSuites(_strictWorkspace = true): ReportRow[] {
   const { exe, stdStore } = findBlood();
   if (!existsSync(exe)) {
     return [{
@@ -370,19 +371,19 @@ function runUnitSuites(strictWorkspace: boolean): ReportRow[] {
           elapsed_ms: res.elapsedMs,
           detail: `${passed}/${total} passed${isolatedNote}`,
         });
-      } else if (summary && summary.failed === 0 && summary.refused > 0 && !strictWorkspace) {
+      } else if (summary && summary.failed === 0 && summary.refused > 0) {
         const firstRef = combined.split(/\r?\n/).find((l) => /refused |rejected /i.test(l)) ?? "";
         rows.push({
           version: "core",
           scenario: label,
-          status: "pending_wave",
+          status: "refused",
           boot_ms: null,
           fps: null,
-          traps: 0,
+          traps: null,
           mae_pct: null,
           diff_path: null,
           elapsed_ms: res.elapsedMs,
-          detail: `${summary.passed}/${summary.picked} passed, ${summary.refused} refused (rerun with --strict-workspace to fail): ${firstRef.slice(0, 140)}`,
+          detail: `${summary.passed}/${summary.picked} passed, ${summary.refused} refused (never downgraded to pending_wave): ${firstRef.slice(0, 140)}${isolatedNote}`,
         });
       } else {
         const firstErr =
@@ -695,13 +696,13 @@ async function main(): Promise<void> {
   let cases = 260;
   let requireRuntime = false;
   let requireCli = false;
-  let strictWorkspace = false;
+  let strictWorkspace = true;
   let marrowDllArg: string | null = null;
   let marrowExeArg: string | null = null;
   let clotArg: string | null = null;
   let keepTemp = false;
   let asJson = false;
-  let dryRunMc = false;
+  let dryRun = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
@@ -737,7 +738,7 @@ async function main(): Promise<void> {
     else if (a === "--marrow-exe") marrowExeArg = nextArg(args, i++, a);
     else if (a === "--clot") clotArg = nextArg(args, i++, a);
     else if (a === "--keep-temp") keepTemp = true;
-    else if (a === "--dry-run") dryRunMc = true;
+    else if (a === "--dry-run") dryRun = true;
     else if (a === "--json") asJson = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -756,7 +757,7 @@ async function main(): Promise<void> {
   };
 
   if (want("unit")) {
-    rows.push(...runUnitSuites(strictWorkspace || tier === "full"));
+    rows.push(...runUnitSuites(strictWorkspace));
   }
 
   if (headless && !process.env.MARROW_CAPTURE_AUDIO) {
@@ -847,13 +848,13 @@ async function main(): Promise<void> {
       width: 1280,
       height: 720,
       timeoutSec: 120,
-      dryRun: tier === "fast" || dryRunMc,
+      dryRun,
       marrowDll,
       clotPath: clotArg,
       agentJar,
       javaExe,
       prismDir: DEFAULT_PRISM_DIR,
-      requireRuntime: requireRuntime && tier !== "fast" && !dryRunMc,
+      requireRuntime: requireRuntime && !dryRun,
       keepTemp,
     });
     rows.push(...mcRows);
@@ -863,10 +864,10 @@ async function main(): Promise<void> {
     total: rows.length,
     pass: rows.filter((r) => r.status === "pass").length,
     fail: rows.filter((r) => r.status === "fail").length,
+    refused: rows.filter((r) => r.status === "refused").length,
     pending_runtime: rows.filter((r) => r.status === "pending_runtime").length,
     pending_cli: rows.filter((r) => r.status === "pending_cli").length,
     pending_baseline: rows.filter((r) => r.status === "pending_baseline").length,
-    pending_wave: rows.filter((r) => r.status === "pending_wave").length,
     pending_standalone_1_7_10: rows.filter((r) => r.status === "pending_standalone_1_7_10").length,
     dry_run: rows.filter((r) => r.status === "dry_run").length,
     skipped: rows.filter((r) => r.status === "skipped").length,
@@ -901,12 +902,12 @@ async function main(): Promise<void> {
   } else {
     console.log(`## Marrow E2E Report (tier: ${tier}, seed: ${seedHex})`);
     console.log(
-      `pass=${summary.pass} fail=${summary.fail} dry_run=${summary.dry_run} pending_runtime=${summary.pending_runtime} pending_cli=${summary.pending_cli} pending_wave=${summary.pending_wave} skipped=${summary.skipped} | report=${basename(REPORT_PATH)}\n`
+      `pass=${summary.pass} fail=${summary.fail} refused=${summary.refused} dry_run=${summary.dry_run} pending_runtime=${summary.pending_runtime} pending_cli=${summary.pending_cli} skipped=${summary.skipped} | report=${basename(REPORT_PATH)}\n`
     );
     printMarkdown(rows);
   }
 
-  process.exit(summary.fail === 0 ? 0 : 1);
+  process.exit(summary.fail === 0 && summary.refused === 0 ? 0 : 1);
 }
 
 main().catch((err) => {

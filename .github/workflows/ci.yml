@@ -1,0 +1,1146 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-gate:
+    name: Hygiene gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify repository hygiene rules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8 = [System.Text.UTF8Encoding]::new($false, $false)
+          $root = (Get-Location).Path
+          $files = @(git -c core.quotepath=false ls-files)
+          if ($LASTEXITCODE -ne 0) {
+            throw "git ls-files failed with exit code $LASTEXITCODE"
+          }
+          if ($files.Count -eq 0) {
+            throw "git ls-files returned zero tracked files"
+          }
+
+          $emDash = [char]0x2014
+          $lukemRe = [regex]::new('(?i)c:[\\/]+users[\\/]+' + 'luk' + 'em')
+          $freeLibRe = [regex]::new('\bFree' + 'Library\s*\(')
+          $siteLedgerRe = [regex]::new('\b(?:BLK|BLD)-')
+          $letMutRe = [regex]::new('\blet\s+mut\b')
+          $blockCommentRe = [regex]::new('/\*')
+          $stripBloodRe = [regex]::new('//[^\r\n]*|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''')
+          $stripCRe = [regex]::new('(?s)//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''')
+          $skipTextExt = [regex]::new('(?i)\.(webp|webm|png|woff2?|ttf|otf|ico|jpg|jpeg|gif|pdf|jar|dll|exe|so|dylib|zip|gz|tar|tgz|7z|rar|mp4|mp3|m4a|mvid|clot|marrow|gbin|pdb|lib|exp|o|obj|a|air|metallib|pyc|class)$')
+          $forbiddenExt = [regex]::new('(?i)\.(dll|exe|so|dylib|jar|zip|pdb|lib|exp|o|obj|a|clot|marrow|gbin|mp4|mp3|m4a|mvid|tar|gz|tgz|7z|rar|air|metallib|pyc|class|log)$')
+          $forbiddenDir = [regex]::new('(?i)(^|/)(node_modules|pack-noise|\.toolchain|\.marrow)/|^site/dist/')
+          $demoName = 'bloodstream-demo.mp4'
+
+          $stripEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+            param($m)
+            return [regex]::Replace($m.Value, '[^\r\n]', ' ')
+          }
+
+          $counts = [ordered]@{
+            em_dash = 0
+            hardcoded_user_path = 0
+            free_library = 0
+            site_ledger_leak = 0
+            forbidden_demo_mp4 = 0
+            blood_let_mut = 0
+            blood_block_comment = 0
+            forbidden_binary_or_dir = 0
+          }
+          $violations = [System.Collections.Generic.List[string]]::new()
+
+          function Add-Violation([string]$rule, [string]$msg) {
+            $counts[$rule]++
+            $violations.Add("[$rule] $msg")
+          }
+
+          function Get-LineNumber([string]$text, [int]$index) {
+            if ($index -le 0) { return 1 }
+            return ($text.Substring(0, $index).Split("`n")).Count
+          }
+
+          foreach ($rel in $files) {
+            if ($forbiddenDir.IsMatch($rel)) {
+              Add-Violation 'forbidden_binary_or_dir' "$rel (forbidden tracked directory)"
+            }
+            if ($rel -match '(?i)^site/public/media/.*bloodstream-demo\.mp4$') {
+              Add-Violation 'forbidden_demo_mp4' "$rel (legacy demo MP4 must not live in site/public/media/)"
+            } elseif ($forbiddenExt.IsMatch($rel)) {
+              Add-Violation 'forbidden_binary_or_dir' "$rel (forbidden binary, archive, or build artifact)"
+            } elseif ($rel -match '(?i)\.png$' -and $rel -notmatch '^tests/e2e/snapshots/') {
+              Add-Violation 'forbidden_binary_or_dir' "$rel (PNG outside tests/e2e/snapshots/)"
+            }
+
+            if ($skipTextExt.IsMatch($rel)) {
+              continue
+            }
+
+            $full = Join-Path $root $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              continue
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($full)
+            if ([Array]::IndexOf($bytes, [byte]0) -ge 0) {
+              continue
+            }
+            $text = $utf8.GetString($bytes)
+
+            if ($text.IndexOf($emDash) -ge 0) {
+              $pos = $text.IndexOf($emDash)
+              while ($pos -ge 0) {
+                $ln = Get-LineNumber $text $pos
+                Add-Violation 'em_dash' "${rel}:${ln}: contains forbidden em dash (U+2014)"
+                $pos = $text.IndexOf($emDash, $pos + 1)
+              }
+            }
+
+            foreach ($m in $lukemRe.Matches($text)) {
+              $ln = Get-LineNumber $text $m.Index
+              Add-Violation 'hardcoded_user_path' "${rel}:${ln}: hardcoded local user path"
+            }
+
+            if ($rel.StartsWith('site/src/')) {
+              foreach ($m in $siteLedgerRe.Matches($text)) {
+                $ln = Get-LineNumber $text $m.Index
+                Add-Violation 'site_ledger_leak' "${rel}:${ln}: internal ledger identifier ($($m.Value)) leaked into site/src/"
+              }
+            }
+
+            if ($rel -match '(?i)\.(c|h)$') {
+              $cleanC = $stripCRe.Replace($text, $stripEvaluator)
+              foreach ($m in $freeLibRe.Matches($cleanC)) {
+                $ln = Get-LineNumber $cleanC $m.Index
+                Add-Violation 'free_library' "${rel}:${ln}: forbidden unload call in C source (BLD-001)"
+              }
+            } elseif ($rel -match '(?i)\.blood$') {
+              $cleanBlood = $stripBloodRe.Replace($text, $stripEvaluator)
+              foreach ($m in $freeLibRe.Matches($cleanBlood)) {
+                $ln = Get-LineNumber $cleanBlood $m.Index
+                Add-Violation 'free_library' "${rel}:${ln}: forbidden unload call in Blood source (BLD-001)"
+              }
+              foreach ($m in $letMutRe.Matches($cleanBlood)) {
+                $ln = Get-LineNumber $cleanBlood $m.Index
+                Add-Violation 'blood_let_mut' "${rel}:${ln}: forbidden 'let mut' in Blood source (let is mutable by default)"
+              }
+              foreach ($m in $blockCommentRe.Matches($cleanBlood)) {
+                $ln = Get-LineNumber $cleanBlood $m.Index
+                Add-Violation 'blood_block_comment' "${rel}:${ln}: forbidden block comment opener in Blood source (use //)"
+              }
+            }
+          }
+
+          $mediaDir = Join-Path $root 'site/public/media'
+          if (Test-Path -LiteralPath $mediaDir -PathType Container) {
+            Get-ChildItem -LiteralPath $mediaDir -Recurse -File -Filter $demoName | ForEach-Object {
+              Add-Violation 'forbidden_demo_mp4' "$($_.FullName) (present on disk)"
+            }
+          }
+
+          Write-Host "Scanned $($files.Count) tracked files."
+          foreach ($kv in $counts.GetEnumerator()) {
+            Write-Host ("  {0,-26} {1}" -f $kv.Key, $kv.Value)
+          }
+
+          if ($violations.Count -gt 0) {
+            foreach ($v in $violations) {
+              Write-Host "::error::$v"
+            }
+            Write-Error "Hygiene gate failed with $($violations.Count) violation(s)."
+            exit 1
+          }
+          Write-Host "Hygiene gate passed."
+
+  c11-shim:
+    name: C11 shim (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check C11 shims (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            echo "::error::clang not found on PATH."
+            exit 1
+          fi
+          clang --version
+          shopt -s nullglob
+          files=(packages/engine/sys/c/*.c packages/runtime/c/*.c)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No C shim files matched packages/engine/sys/c/*.c or packages/runtime/c/*.c."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "Checking $f"
+            clang -std=c11 -Wall -Wextra -Wshadow -Werror -fsyntax-only "$f"
+          done
+
+      - name: Syntax-check C11 shims (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clang = $null
+          $cmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if ($cmd) { $clang = $cmd.Source }
+          if (-not $clang -and (Test-Path 'C:\Program Files\LLVM\bin\clang.exe')) {
+            $clang = 'C:\Program Files\LLVM\bin\clang.exe'
+          }
+          if (-not $clang) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            if (Test-Path $vswhere) {
+              $vs = & $vswhere -latest -products * -property installationPath
+              if ($vs) {
+                $cand = Join-Path $vs 'VC\Tools\Llvm\x64\bin\clang.exe'
+                if (Test-Path $cand) { $clang = $cand }
+              }
+            }
+          }
+          if (-not $clang) {
+            Write-Host "::error::clang.exe not found on PATH, Program Files\\LLVM, or Visual Studio."
+            exit 1
+          }
+          & $clang --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $files = @(
+            Get-ChildItem -Path 'packages/engine/sys/c/*.c' -File
+            Get-ChildItem -Path 'packages/runtime/c/*.c' -File
+          )
+          if ($files.Count -eq 0) {
+            Write-Host "::error::No C shim files matched."
+            exit 1
+          }
+          foreach ($f in $files) {
+            Write-Host "Checking $($f.FullName) (plain)"
+            & $clang -std=c11 -Wall -Wextra -Wshadow -Werror -fsyntax-only $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Checking $($f.FullName) (-DWIN32_LEAN_AND_MEAN -DNOMINMAX)"
+            & $clang -std=c11 -Wall -Wextra -Wshadow -Werror -DWIN32_LEAN_AND_MEAN -DNOMINMAX -fsyntax-only $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  host-java:
+    name: Host Java (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      ALSOFT_DRIVERS: "null"
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin JDK 8
+        id: java8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          # Adoptium Temurin 8 ships x64 macOS builds (run under Rosetta 2 on macos-15 arm64).
+          architecture: x64
+
+      - name: Set up Temurin JDK 25
+        id: java25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Build and test host (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File host/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test host (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash host/build.sh
+
+      - name: Build and test host/agent17 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          JAVA_8_HOME: ${{ steps.java8.outputs.path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File host/agent17/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $java8 = Join-Path $env:JAVA_8_HOME 'bin\java.exe'
+          $buildDir = 'host/agent17/build'
+          $bridgeJar = Join-Path $buildDir 'marrow-bridge17.jar'
+          $agentJar = Join-Path $buildDir 'marrow-agent17.jar'
+          $test8Classes = Join-Path $buildDir 'classes-test8'
+          $work8 = Join-Path $buildDir 'test-work-jdk8'
+          $smoke8 = Join-Path $buildDir 'smoke-game-jdk8'
+          New-Item -ItemType Directory -Force -Path $work8, $smoke8 | Out-Null
+
+          & $java8 -ea -cp "$bridgeJar;$agentJar;$test8Classes" com.marrow.host17.Host17SelfTest $work8 ""
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $java8 "-javaagent:$agentJar" "-Dmarrow.gamedir=$smoke8" -cp $test8Classes com.marrow.host17.Host17SelfTest --agent-smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test host/agent17 (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          JAVA_8_HOME: ${{ steps.java8.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [ -f host/agent17/build.sh ]; then
+            bash host/agent17/build.sh
+          else
+            BUILD_DIR="host/agent17/build"
+            rm -rf "$BUILD_DIR"
+            mkdir -p "$BUILD_DIR/classes-bridge17" "$BUILD_DIR/classes-agent17/META-INF" \
+              "$BUILD_DIR/classes-test8" "$BUILD_DIR/classes-test25" \
+              "$BUILD_DIR/test-work" "$BUILD_DIR/smoke-game"
+
+            BRIDGE_SRC=(host/bridge/com/marrow/bridge/MarrowBridge.java)
+            while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < <(find host/agent17/com/marrow/bridge -name '*.java' | sort)
+            javac --release 8 -Xlint:all,-options -Werror -d "$BUILD_DIR/classes-bridge17" "${BRIDGE_SRC[@]}"
+            jar --create --file "$BUILD_DIR/marrow-bridge17.jar" -C "$BUILD_DIR/classes-bridge17" .
+
+            AGENT_SRC=()
+            while IFS= read -r f; do AGENT_SRC+=("$f"); done < <(find host/agent17/com/marrow/host17 -name '*.java' | sort)
+            javac --release 8 -Xlint:all,-options -Werror -cp "$BUILD_DIR/marrow-bridge17.jar" -d "$BUILD_DIR/classes-agent17" "${AGENT_SRC[@]}"
+            cp "$BUILD_DIR/marrow-bridge17.jar" "$BUILD_DIR/classes-agent17/META-INF/marrow-bridge17.jar"
+            cat > "$BUILD_DIR/MANIFEST.MF" <<'EOF'
+          Manifest-Version: 1.0
+          Premain-Class: com.marrow.host17.MarrowAgent17
+          Agent-Class: com.marrow.host17.MarrowAgent17
+          Can-Retransform-Classes: true
+          Can-Redefine-Classes: true
+
+          EOF
+            jar --create --file "$BUILD_DIR/marrow-agent17.jar" --manifest "$BUILD_DIR/MANIFEST.MF" -C "$BUILD_DIR/classes-agent17" .
+
+            javac --release 8 -Xlint:all,-options -Werror \
+              -cp "$BUILD_DIR/marrow-bridge17.jar:$BUILD_DIR/marrow-agent17.jar" \
+              -d "$BUILD_DIR/classes-test8" \
+              host/agent17/test/com/marrow/host17/Host17SelfTest.java
+
+            java -ea -cp "$BUILD_DIR/marrow-bridge17.jar:$BUILD_DIR/marrow-agent17.jar:$BUILD_DIR/classes-test8" \
+              com.marrow.host17.Host17SelfTest "$BUILD_DIR/test-work" ""
+            java "-javaagent:$BUILD_DIR/marrow-agent17.jar" "-Dmarrow.gamedir=$BUILD_DIR/smoke-game" \
+              -cp "$BUILD_DIR/classes-test8" com.marrow.host17.Host17SelfTest --agent-smoke
+
+            javac --release 25 -Xlint:all -Werror \
+              -cp "$BUILD_DIR/marrow-bridge17.jar:$BUILD_DIR/marrow-agent17.jar" \
+              -d "$BUILD_DIR/classes-test25" \
+              host/agent17/test/com/marrow/host17/Host17Verify25.java
+            java -ea -cp "$BUILD_DIR/marrow-bridge17.jar:$BUILD_DIR/marrow-agent17.jar:$BUILD_DIR/classes-test25" \
+              com.marrow.host17.Host17Verify25 "$RUNNER_TEMP/absent-1.7.10.jar" "$RUNNER_TEMP/absent-libs" \
+              "$BUILD_DIR/marrow-bridge17.jar" "$BUILD_DIR/marrow-agent17.jar"
+          fi
+
+          mkdir -p host/agent17/build/test-work-jdk8 host/agent17/build/smoke-game-jdk8
+          "$JAVA_8_HOME/bin/java" -ea \
+            -cp "host/agent17/build/marrow-bridge17.jar:host/agent17/build/marrow-agent17.jar:host/agent17/build/classes-test8" \
+            com.marrow.host17.Host17SelfTest host/agent17/build/test-work-jdk8 ""
+          "$JAVA_8_HOME/bin/java" "-javaagent:host/agent17/build/marrow-agent17.jar" \
+            "-Dmarrow.gamedir=host/agent17/build/smoke-game-jdk8" \
+            -cp host/agent17/build/classes-test8 com.marrow.host17.Host17SelfTest --agent-smoke
+
+      - name: Build and test host/probe (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File host/probe/build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test host/probe (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          JAVA_8_HOME: ${{ steps.java8.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [ -f host/probe/build.sh ]; then
+            bash host/probe/build.sh
+            exit 0
+          fi
+
+          BUILD_DIR="host/build"
+          PROBE_CLASSES="$BUILD_DIR/classes-probe"
+          TEST_CLASSES="$BUILD_DIR/classes-probe-test"
+          SMOKE_DIR="$BUILD_DIR/probe-smoke"
+          PROBE_JAR="$BUILD_DIR/bench-probe.jar"
+          rm -rf "$PROBE_CLASSES" "$TEST_CLASSES" "$SMOKE_DIR" "$PROBE_JAR"
+          mkdir -p "$PROBE_CLASSES" "$TEST_CLASSES" "$SMOKE_DIR/src/org/lwjgl/glfw" "$SMOKE_DIR/cls" "$SMOKE_DIR/modsrc/org.lwjgl.glfw/org/lwjgl/glfw" "$SMOKE_DIR/mods"
+
+          LOC=$(wc -l < host/probe/BenchProbeAgent.java | tr -d ' ')
+          echo "BenchProbeAgent.java LOC: $LOC (limit < 250)"
+          if [ "$LOC" -ge 250 ]; then
+            echo "::error::BenchProbeAgent.java LOC limit exceeded: $LOC >= 250"
+            exit 1
+          fi
+
+          javac --release 8 -Xlint:all,-options -Werror -d "$PROBE_CLASSES" host/probe/BenchProbeAgent.java
+          cat > "$BUILD_DIR/PROBE-MANIFEST.MF" <<'EOF'
+          Manifest-Version: 1.0
+          Premain-Class: com.marrow.probe.BenchProbeAgent
+          Agent-Class: com.marrow.probe.BenchProbeAgent
+          Can-Retransform-Classes: true
+
+          EOF
+          jar --create --file "$PROBE_JAR" --manifest "$BUILD_DIR/PROBE-MANIFEST.MF" -C "$PROBE_CLASSES" .
+
+          javac --release 25 -Xlint:all -Werror -cp "$PROBE_JAR" -d "$TEST_CLASSES" host/probe/BenchProbeSelfTest.java
+          java -ea -cp "$PROBE_JAR:$TEST_CLASSES" com.marrow.probe.BenchProbeSelfTest "$BUILD_DIR"
+
+          cat > "$SMOKE_DIR/src/org/lwjgl/glfw/GLFW.java" <<'EOF'
+          package org.lwjgl.glfw;
+          public final class GLFW {
+              public static int swaps;
+              public static void glfwSwapBuffers(long window) { swaps++; }
+              public static void glfwGetFramebufferSize(long window, int[] w, int[] h) { w[0] = 1920; h[0] = 1080; }
+          }
+          EOF
+          cat > "$SMOKE_DIR/src/ProbeSmoke.java" <<'EOF'
+          public final class ProbeSmoke {
+              public static void main(String[] args) throws Exception {
+                  Class<?> hook = Class.forName("com.marrow.probe.BenchProbeAgent$Hook");
+                  if (hook.getClassLoader() != null) throw new AssertionError("Hook not on bootstrap classloader");
+                  for (int i = 0; i < 50; i++) org.lwjgl.glfw.GLFW.glfwSwapBuffers(42L);
+                  throw new AssertionError("Expected bench-probe.jar to exit via System.exit(0)");
+              }
+          }
+          EOF
+          javac --release 8 -Xlint:all,-options -Werror -d "$SMOKE_DIR/cls" \
+            "$SMOKE_DIR/src/org/lwjgl/glfw/GLFW.java" "$SMOKE_DIR/src/ProbeSmoke.java"
+
+          smoke_idx=0
+          for rt in java "$JAVA_8_HOME/bin/java"; do
+            smoke_idx=$((smoke_idx + 1))
+            trial="$SMOKE_DIR/trial-${smoke_idx}.json"
+            out=$("$rt" "-javaagent:$PROBE_JAR" -Dbench.probe.warmup=3 -Dbench.probe.frames=5 \
+              -Dbench.probe.width=640 -Dbench.probe.height=480 "-Dbench.probe.out=$trial" \
+              -Dbench.probe.quit=true -cp "$SMOKE_DIR/cls" ProbeSmoke)
+            echo "$out" | grep -q '\[BenchProbe\] splash_done'
+            grep -Eq '"gl_width":[[:space:]]*1920' "$trial"
+            grep -Eq '"gl_height":[[:space:]]*1080' "$trial"
+          done
+
+          echo "module org.lwjgl.glfw { exports org.lwjgl.glfw; }" > "$SMOKE_DIR/modsrc/org.lwjgl.glfw/module-info.java"
+          cat > "$SMOKE_DIR/modsrc/org.lwjgl.glfw/org/lwjgl/glfw/GLFW.java" <<'EOF'
+          package org.lwjgl.glfw;
+          public final class GLFW {
+              public static void glfwSwapBuffers(long window) {}
+              public static void glfwGetFramebufferSize(long window, int[] w, int[] h) { w[0] = 2560; h[0] = 1440; }
+              public static void main(String[] args) { for (int i = 0; i < 20; i++) glfwSwapBuffers(7L); throw new AssertionError("expected exit"); }
+          }
+          EOF
+          javac --release 21 -d "$SMOKE_DIR/mods/org.lwjgl.glfw" \
+            "$SMOKE_DIR/modsrc/org.lwjgl.glfw/module-info.java" \
+            "$SMOKE_DIR/modsrc/org.lwjgl.glfw/org/lwjgl/glfw/GLFW.java"
+          java "-javaagent:$PROBE_JAR" -Dbench.probe.warmup=1 -Dbench.probe.frames=3 \
+            "-Dbench.probe.out=$SMOKE_DIR/trial-jpms.json" -Dbench.probe.quit=true \
+            --module-path "$SMOKE_DIR/mods" -m org.lwjgl.glfw/org.lwjgl.glfw.GLFW
+          grep -Eq '"gl_width":[[:space:]]*2560' "$SMOKE_DIR/trial-jpms.json"
+          grep -Eq '"gl_height":[[:space:]]*1440' "$SMOKE_DIR/trial-jpms.json"
+
+  blood-workspace:
+    name: Blood workspace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      ALSOFT_DRIVERS: "null"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ext: tar.gz
+            cli_name: marrow
+            lib_name: libmarrow.so
+            default_version: "0.0.13"
+            toolchain_dir: .toolchain/blood
+          - os: macos-15
+            target: macos-arm64
+            ext: tar.gz
+            cli_name: marrow
+            lib_name: libmarrow.dylib
+            default_version: "0.0.13"
+            toolchain_dir: .toolchain/blood
+          - os: windows-latest
+            target: windows-x86_64
+            ext: zip
+            cli_name: marrow.exe
+            lib_name: marrow.dll
+            default_version: "0.0.12"
+            toolchain_dir: .toolchain/blood-win
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Blood toolchain config
+        id: blood-cfg
+        shell: pwsh
+        env:
+          CFG_REPO: ${{ vars.BLOOD_REPO }}
+          CFG_VER_GLOBAL: ${{ vars.BLOOD_VERSION }}
+          CFG_VER_LINUX: ${{ vars.BLOOD_VERSION_LINUX }}
+          CFG_VER_MACOS: ${{ vars.BLOOD_VERSION_MACOS }}
+          CFG_VER_WINDOWS: ${{ vars.BLOOD_VERSION_WINDOWS }}
+          CFG_URL_GLOBAL: ${{ vars.BLOOD_URL }}
+          CFG_URL_LINUX: ${{ vars.BLOOD_URL_LINUX }}
+          CFG_URL_MACOS: ${{ vars.BLOOD_URL_MACOS }}
+          CFG_URL_WINDOWS: ${{ vars.BLOOD_URL_WINDOWS }}
+          DEFAULT_VER: ${{ matrix.default_version }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = if ($env:CFG_REPO) { $env:CFG_REPO.Trim() } else { 'anomalyco/blood-private' }
+          $verOs = switch ($env:TARGET) {
+            'linux-x86_64' { $env:CFG_VER_LINUX }
+            'macos-arm64' { $env:CFG_VER_MACOS }
+            'windows-x86_64' { $env:CFG_VER_WINDOWS }
+          }
+          $ver = if ($verOs) { $verOs.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { $env:DEFAULT_VER }
+          $ver = $ver.TrimStart('v')
+
+          $urlOs = switch ($env:TARGET) {
+            'linux-x86_64' { $env:CFG_URL_LINUX }
+            'macos-arm64' { $env:CFG_URL_MACOS }
+            'windows-x86_64' { $env:CFG_URL_WINDOWS }
+          }
+          $url = if ($urlOs) { $urlOs.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
+          if ($url) {
+            $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', $env:EXT)
+            $sha = [System.BitConverter]::ToString(
+              [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
+            ).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+            $cacheKey = "url-$ver-$sha"
+          } else {
+            $repoSlug = $repo.Replace('/', '_')
+            $cacheKey = "gh-$repoSlug-$ver-$($env:TARGET)"
+          }
+
+          "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "has_url=$(if ($url) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cache_key=$cacheKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.toolchain_dir }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood-cfg.outputs.cache_key }}
+
+      - name: Install Linux OpenGL link library
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libGL.so ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libgl-dev
+          fi
+          clang --version
+
+      - name: Download Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          BLOOD_REPO: ${{ steps.blood-cfg.outputs.repo }}
+          BLOOD_VERSION: ${{ steps.blood-cfg.outputs.version }}
+          CFG_URL_GLOBAL: ${{ vars.BLOOD_URL }}
+          CFG_URL_LINUX: ${{ vars.BLOOD_URL_LINUX }}
+          CFG_URL_MACOS: ${{ vars.BLOOD_URL_MACOS }}
+          CFG_URL_WINDOWS: ${{ vars.BLOOD_URL_WINDOWS }}
+          BLOOD_RELEASE_TOKEN: ${{ secrets.BLOOD_RELEASE_TOKEN }}
+          BLOOD_SHA256: ${{ vars.BLOOD_SHA256 }}
+          BLOOD_SHA256_LINUX: ${{ vars.BLOOD_SHA256_LINUX }}
+          BLOOD_SHA256_MACOS: ${{ vars.BLOOD_SHA256_MACOS }}
+          BLOOD_SHA256_WINDOWS: ${{ vars.BLOOD_SHA256_WINDOWS }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          TOOLCHAIN_DIR: ${{ matrix.toolchain_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:BLOOD_VERSION
+          $asset = "blood-$ver-$($env:TARGET).$($env:EXT)"
+          $urlOs = switch ($env:TARGET) {
+            'linux-x86_64' { $env:CFG_URL_LINUX }
+            'macos-arm64' { $env:CFG_URL_MACOS }
+            'windows-x86_64' { $env:CFG_URL_WINDOWS }
+          }
+          $url = if ($urlOs) { $urlOs.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
+          if ($url) {
+            $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', $env:EXT)
+          }
+
+          $dlDir = Join-Path $env:RUNNER_TEMP 'blood-dl'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'blood-stage'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dlDir, $stageDir, $env:TOOLCHAIN_DIR
+          New-Item -ItemType Directory -Force -Path $dlDir, $stageDir | Out-Null
+          $archive = Join-Path $dlDir $asset
+
+          if ($url) {
+            Write-Host "Downloading Blood $ver ($($env:TARGET)) from configured BLOOD_URL..."
+            $curlArgs = @('-fsSL', '--retry', '3', '-o', $archive)
+            if ($env:BLOOD_RELEASE_TOKEN) {
+              $curlArgs += @('-H', "Authorization: Bearer $($env:BLOOD_RELEASE_TOKEN)")
+            }
+            $curlArgs += $url
+            $curlBin = if ($IsWindows) { 'curl.exe' } else { 'curl' }
+            & $curlBin @curlArgs
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Failed to download Blood toolchain from configured BLOOD_URL for $asset."
+              exit 1
+            }
+          } elseif ($env:BLOOD_RELEASE_TOKEN) {
+            Write-Host "Downloading $asset from $($env:BLOOD_REPO) release v$ver..."
+            $env:GH_TOKEN = $env:BLOOD_RELEASE_TOKEN
+            & gh release download "v$ver" -R $env:BLOOD_REPO -p $asset -D $dlDir --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Failed to download $asset from $($env:BLOOD_REPO)@v$ver. Verify secrets.BLOOD_RELEASE_TOKEN, vars.BLOOD_REPO, vars.BLOOD_VERSION, or supply vars.BLOOD_URL."
+              exit 1
+            }
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            & gh release download "v$ver" -R $env:BLOOD_REPO -p 'SHA256SUMS.txt' -D $dlDir --clobber 2>$null
+            $sumsEc = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($sumsEc -eq 0 -and (Test-Path (Join-Path $dlDir 'SHA256SUMS.txt'))) {
+              $matchLine = Get-Content (Join-Path $dlDir 'SHA256SUMS.txt') | Where-Object { $_ -match ([regex]::Escape($asset) + '$') } | Select-Object -First 1
+              if ($matchLine) {
+                $expected = ($matchLine.Trim() -split '\s+')[0].ToLowerInvariant()
+                $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                  Write-Host "::error::SHA-256 mismatch for ${asset}: expected $expected, got $actual."
+                  exit 1
+                }
+                Write-Host "Verified SHA-256 for $asset."
+              }
+            }
+          } else {
+            Write-Host "::error::Blood toolchain is not configured. Set secrets.BLOOD_RELEASE_TOKEN (contents: read on $($env:BLOOD_REPO)) or vars.BLOOD_URL (plus optional vars.BLOOD_VERSION / vars.BLOOD_REPO)."
+            exit 1
+          }
+
+          $shaOs = switch ($env:TARGET) {
+            'linux-x86_64' { $env:BLOOD_SHA256_LINUX }
+            'macos-arm64' { $env:BLOOD_SHA256_MACOS }
+            'windows-x86_64' { $env:BLOOD_SHA256_WINDOWS }
+          }
+          $pinnedSha = if ($shaOs) { $shaOs.Trim() } elseif ($env:BLOOD_SHA256) { $env:BLOOD_SHA256.Trim() } else { '' }
+          if ($pinnedSha) {
+            $expected = $pinnedSha.ToLowerInvariant()
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              Write-Host "::error::SHA-256 mismatch against configured BLOOD_SHA256 for $($env:TARGET): expected $expected, got $actual."
+              exit 1
+            }
+            Write-Host "Verified SHA-256 for $asset against configured variable."
+          }
+
+          if ($env:EXT -eq 'zip') {
+            Expand-Archive -Path $archive -DestinationPath $stageDir -Force
+          } else {
+            & tar -xzf $archive -C $stageDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          New-Item -ItemType Directory -Force -Path $env:TOOLCHAIN_DIR | Out-Null
+          $topEntries = @(Get-ChildItem -LiteralPath $stageDir -Force)
+          if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer -and -not (Test-Path (Join-Path $stageDir 'bin/blood')) -and -not (Test-Path (Join-Path $stageDir 'bin/blood.exe'))) {
+            Get-ChildItem -LiteralPath $topEntries[0].FullName -Force | Move-Item -Destination $env:TOOLCHAIN_DIR
+          } else {
+            Get-ChildItem -LiteralPath $stageDir -Force | Move-Item -Destination $env:TOOLCHAIN_DIR
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dlDir, $stageDir
+
+      - name: Activate Blood toolchain
+        shell: pwsh
+        env:
+          TOOLCHAIN_DIR: ${{ matrix.toolchain_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tcAbs = (Resolve-Path $env:TOOLCHAIN_DIR).Path
+          $exeName = if ($IsWindows) { 'blood.exe' } else { 'blood' }
+          $candidates = @(
+            (Join-Path $tcAbs "bin/$exeName"),
+            (Join-Path $tcAbs $exeName)
+          )
+          $bloodBin = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $bloodBin) {
+            $found = Get-ChildItem -LiteralPath $tcAbs -Recurse -Depth 3 -File -Filter $exeName | Select-Object -First 1
+            if ($found) { $bloodBin = $found.FullName }
+          }
+          if (-not $bloodBin) {
+            Write-Host "::error::Could not locate $exeName inside $tcAbs."
+            exit 1
+          }
+          if (-not $IsWindows) {
+            & chmod +x $bloodBin
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $stdCandidates = @(
+            (Join-Path $tcAbs 'share/blood/std-store'),
+            (Join-Path $tcAbs 'std-store')
+          )
+          $stdStore = $stdCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Container } | Select-Object -First 1
+
+          $bloodDb = Join-Path $env:RUNNER_TEMP 'blood-db'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $bloodDb
+
+          (Split-Path -Parent $bloodBin) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "MARROW_BLOOD=$bloodBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BLOOD_DB=$bloodDb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($stdStore) {
+            "BLOOD_STD_STORE=$stdStore" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "BLOOD_STD_STORE=$stdStore"
+          }
+          Write-Host "MARROW_BLOOD=$bloodBin"
+          & $bloodBin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build marrow CLI
+        shell: pwsh
+        env:
+          CLI_NAME: ${{ matrix.cli_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path $env:RUNNER_TEMP 'bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $outCli = Join-Path $binDir $env:CLI_NAME
+          & $env:MARROW_BLOOD --no-color --db $env:BLOOD_DB build cli.main --opt=2 -o $outCli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $outCli -PathType Leaf)) {
+            Write-Host "::error::Expected CLI binary at $outCli was not produced."
+            exit 1
+          }
+          if (-not $IsWindows) {
+            & chmod +x $outCli
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "MARROW_BIN=$outCli" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $outCli --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run marrow check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:MARROW_BIN check .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Select-String -Quiet -SimpleMatch '--strict-wiring' -Path 'cli/cmd_new_check.blood', 'cli/main.blood') {
+            & $env:MARROW_BIN check . --strict-wiring
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "::notice::marrow check --strict-wiring is not yet supported in cli; DAG check passed."
+          }
+
+      - name: Run Blood workspace tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wsText = Get-Content -Raw -Encoding utf8 'workspace.blood'
+          $members = @([regex]::Matches($wsText, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+          if ($members.Count -eq 0) {
+            Write-Host "::error::No workspace members parsed from workspace.blood."
+            exit 1
+          }
+
+          # Explicit BLK-001 allowlist (shared-workspace FFI tests refused because package.blood declares ffi.symbols: []).
+          # Remove entries once Phase 1 closes BLK-001.
+          $blk001Allow = @{
+            'packages/engine/gpu' = @(
+              'gpu.retarget_transition swaps handles mid-sweep without stale double swap',
+              'gpu.init_gpu fails safely without GL context and guards no-op cleanly',
+              'gpu.capture_png guards invalid dims and non-ready pipeline'
+            )
+            'packages/engine/ui' = @(
+              'ui.live ui layer and headless gpu guards'
+            )
+          }
+
+          $summaryRe = [regex]::new('picked=(\d+)\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)')
+          $refusedLineRe = [regex]::new('^refused ([^:]+):')
+          $testDeclRe = [regex]::new('(?m)^\s*test\s+"')
+
+          $totalPassed = 0
+          $totalPicked = 0
+          $totalRefusedAllowed = 0
+          $failures = [System.Collections.Generic.List[string]]::new()
+
+          foreach ($pkg in $members) {
+            if (-not (Test-Path -LiteralPath $pkg -PathType Container)) {
+              $failures.Add("${pkg}: workspace member directory missing")
+              continue
+            }
+            $hasTests = $false
+            foreach ($bf in (Get-ChildItem -LiteralPath $pkg -Recurse -File -Filter '*.blood')) {
+              if ($testDeclRe.IsMatch((Get-Content -Raw -Encoding utf8 $bf.FullName))) {
+                $hasTests = $true
+                break
+              }
+            }
+            if (-not $hasTests) {
+              Write-Host "[skip] $pkg (0 test blocks)"
+              continue
+            }
+
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $raw = & $env:MARROW_BLOOD --no-color --db $env:BLOOD_DB test $pkg 2>&1
+            $ec = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+
+            $lines = @($raw | ForEach-Object { $_.ToString() })
+            $combined = $lines -join "`n"
+            $sm = $summaryRe.Match($combined)
+            if (-not $sm.Success) {
+              Write-Host "::group::FAIL $pkg (exit $ec, no summary)"
+              $lines | ForEach-Object { Write-Host $_ }
+              Write-Host "::endgroup::"
+              $failures.Add("${pkg}: exit=$ec without blood test summary")
+              continue
+            }
+
+            $picked = [int]$sm.Groups[1].Value
+            $passed = [int]$sm.Groups[3].Value
+            $failed = [int]$sm.Groups[4].Value
+            $refused = [int]$sm.Groups[6].Value
+            $totalPicked += $picked
+            $totalPassed += $passed
+
+            if ($picked -eq 0) {
+              $failures.Add("${pkg}: picked=0 despite declared test blocks")
+              continue
+            }
+            if ($failed -gt 0) {
+              Write-Host "::group::FAIL $pkg ($passed/$picked passed, $failed failed)"
+              $lines | ForEach-Object { Write-Host $_ }
+              Write-Host "::endgroup::"
+              $failures.Add("${pkg}: $failed failed test(s)")
+              continue
+            }
+            if ($refused -eq 0) {
+              if ($ec -ne 0) {
+                Write-Host "::group::FAIL $pkg (exit $ec with 0 failed/refused)"
+                $lines | ForEach-Object { Write-Host $_ }
+                Write-Host "::endgroup::"
+                $failures.Add("${pkg}: non-zero exit=$ec")
+                continue
+              }
+              if ($blk001Allow.ContainsKey($pkg)) {
+                Write-Host "::notice::BLK-001 resolved for $pkg (0 refused); remove it from ci.yml allowlist."
+              }
+              Write-Host "[pass] $pkg ($passed/$picked)"
+              continue
+            }
+
+            if (-not $blk001Allow.ContainsKey($pkg)) {
+              Write-Host "::group::FAIL $pkg (unexpected $refused refusal(s))"
+              $lines | ForEach-Object { Write-Host $_ }
+              Write-Host "::endgroup::"
+              $failures.Add("${pkg}: $refused unexpected refusal(s) (not in BLK-001 allowlist)")
+              continue
+            }
+
+            $allowed = @($blk001Allow[$pkg])
+            $refusedNames = @()
+            foreach ($line in $lines) {
+              $rm = $refusedLineRe.Match($line.TrimStart())
+              if ($rm.Success) {
+                $refusedNames += $rm.Groups[1].Value.Trim()
+              }
+            }
+            $refusedNames = @($refusedNames | Select-Object -Unique)
+            $unexpected = @($refusedNames | Where-Object { $_ -notin $allowed })
+
+            if ($refusedNames.Count -ne $refused -or $unexpected.Count -gt 0 -or $refused -gt $allowed.Count) {
+              Write-Host "::group::FAIL $pkg (refusal mismatch against BLK-001)"
+              Write-Host "refused_count=$refused parsed_names=$($refusedNames -join '; ') unexpected=$($unexpected -join '; ')"
+              $lines | ForEach-Object { Write-Host $_ }
+              Write-Host "::endgroup::"
+              $failures.Add("${pkg}: refusal mismatch (count=$refused, unexpected=$($unexpected -join ', '))")
+              continue
+            }
+
+            $totalRefusedAllowed += $refused
+            Write-Host "[pass] $pkg ($passed/$picked, $refused allowed BLK-001 refusal(s))"
+          }
+
+          Write-Host "Workspace tests summary: passed=$totalPassed picked=$totalPicked allowed_blk001_refused=$totalRefusedAllowed failures=$($failures.Count)"
+          if ($failures.Count -gt 0) {
+            foreach ($f in $failures) {
+              Write-Host "::error::$f"
+            }
+            exit 1
+          }
+
+      - name: Run marrow prop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:MARROW_BIN prop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build runtime shared library
+        shell: pwsh
+        env:
+          LIB_NAME: ${{ matrix.lib_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $libDir = Join-Path $env:RUNNER_TEMP 'lib'
+          New-Item -ItemType Directory -Force -Path $libDir | Out-Null
+          $outLib = Join-Path $libDir $env:LIB_NAME
+          & $env:MARROW_BLOOD --no-color --db $env:BLOOD_DB build runtime --cdylib --opt=2 -o $outLib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $outLib -PathType Leaf)) {
+            Write-Host "::error::Expected runtime cdylib at $outLib was not produced."
+            exit 1
+          }
+          "MARROW_LIB=$outLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Built $outLib ($((Get-Item $outLib).Length) bytes)"
+
+      - name: Verify exported runtime symbols
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lib = $env:MARROW_LIB
+          $expectedJni = @(
+            'Java_com_marrow_bridge_MarrowNative_abiVersion',
+            'Java_com_marrow_bridge_MarrowNative_init',
+            'Java_com_marrow_bridge_MarrowNative_shutdown',
+            'Java_com_marrow_bridge_MarrowNative_dispatch',
+            'Java_com_marrow_bridge_MarrowNative_onResize',
+            'Java_com_marrow_bridge_MarrowNative_pollControl',
+            'Java_com_marrow_bridge_MarrowNative_query',
+            'Java_com_marrow_bridge_MarrowNative_threadEnter',
+            'Java_com_marrow_bridge_MarrowNative_threadLeave',
+            'Java_com_marrow_bridge_MarrowNative_lastTrap',
+            'Java_com_marrow_bridge_MarrowNative_directBufferAddress',
+            'Java_com_marrow_bridge_MarrowNative_mmapClot',
+            'Java_com_marrow_bridge_MarrowNative_reloadMod',
+            'Java_com_marrow_bridge_MarrowNative_setConfig'
+          )
+          $expectedMarrow = @(
+            'marrow_abi_version',
+            'marrow_init',
+            'marrow_shutdown',
+            'marrow_dispatch',
+            'marrow_on_resize',
+            'marrow_poll_control',
+            'marrow_reload_mod',
+            'marrow_mmap_clot',
+            'marrow_query',
+            'marrow_set_config'
+          )
+
+          $symbols = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+
+          if ($IsWindows) {
+            $readobj = $null
+            $cmd = Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $readobj = $cmd.Source }
+            if (-not $readobj -and (Test-Path 'C:\Program Files\LLVM\bin\llvm-readobj.exe')) {
+              $readobj = 'C:\Program Files\LLVM\bin\llvm-readobj.exe'
+            }
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+            $vs = if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath } else { $null }
+            if (-not $readobj -and $vs) {
+              $cand = Join-Path $vs 'VC\Tools\Llvm\x64\bin\llvm-readobj.exe'
+              if (Test-Path $cand) { $readobj = $cand }
+            }
+
+            if ($readobj) {
+              Write-Host "Inspecting exports with $readobj --coff-exports"
+              $lines = & $readobj --coff-exports $lib
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              foreach ($line in $lines) {
+                if ($line -match '^\s*Name:\s*(\S+)') {
+                  [void]$symbols.Add($Matches[1])
+                }
+              }
+            } else {
+              $dumpbin = (Get-Command dumpbin.exe -ErrorAction SilentlyContinue)?.Source
+              if (-not $dumpbin -and $vs) {
+                $found = Get-ChildItem -Path (Join-Path $vs 'VC\Tools\MSVC') -Recurse -Filter 'dumpbin.exe' -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+                if ($found) { $dumpbin = $found.FullName }
+              }
+              if (-not $dumpbin) {
+                Write-Host "::error::Neither llvm-readobj.exe nor dumpbin.exe found to inspect Windows DLL exports."
+                exit 1
+              }
+              Write-Host "Inspecting exports with $dumpbin /NOLOGO /EXPORTS"
+              $lines = & $dumpbin /NOLOGO /EXPORTS $lib
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              foreach ($line in $lines) {
+                if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)') {
+                  [void]$symbols.Add($Matches[1])
+                }
+              }
+            }
+          } elseif ($IsMacOS) {
+            Write-Host "Inspecting exports with nm -gU"
+            $lines = & nm -gU $lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($line in $lines) {
+              $parts = $line.Trim() -split '\s+'
+              if ($parts.Count -ge 2) {
+                $sym = $parts[-1]
+                if ($sym.StartsWith('_')) { $sym = $sym.Substring(1) }
+                [void]$symbols.Add($sym)
+              }
+            }
+          } else {
+            Write-Host "Inspecting exports with nm -gD --defined-only"
+            $lines = & nm -gD --defined-only $lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($line in $lines) {
+              $parts = $line.Trim() -split '\s+'
+              if ($parts.Count -ge 2) {
+                $sym = ($parts[-1] -split '@')[0]
+                [void]$symbols.Add($sym)
+              }
+            }
+          }
+
+          $actualJni = @($symbols | Where-Object { $_.StartsWith('Java_com_marrow_bridge_MarrowNative_') } | Sort-Object)
+          $actualMarrow = @($symbols | Where-Object { $_.StartsWith('marrow_') } | Sort-Object)
+
+          $missingJni = @($expectedJni | Where-Object { $_ -notin $actualJni })
+          $extraJni = @($actualJni | Where-Object { $_ -notin $expectedJni })
+          $missingMarrow = @($expectedMarrow | Where-Object { $_ -notin $actualMarrow })
+          $extraMarrow = @($actualMarrow | Where-Object { $_ -notin $expectedMarrow })
+
+          Write-Host "Exported JNI symbols: $($actualJni.Count)/14"
+          Write-Host "Exported marrow_* symbols: $($actualMarrow.Count)/10"
+
+          $ok = $true
+          if ($missingJni.Count -gt 0 -or $extraJni.Count -gt 0 -or $actualJni.Count -ne 14) {
+            Write-Host "::error::JNI export mismatch (found $($actualJni.Count)/14). Missing: [$($missingJni -join ', ')] Extra: [$($extraJni -join ', ')]"
+            $ok = $false
+          }
+          if ($missingMarrow.Count -gt 0 -or $extraMarrow.Count -gt 0 -or $actualMarrow.Count -ne 10) {
+            Write-Host "::error::marrow_* export mismatch (found $($actualMarrow.Count)/10). Missing: [$($missingMarrow -join ', ')] Extra: [$($extraMarrow -join ', ')]"
+            $ok = $false
+          }
+          if (-not $ok) { exit 1 }
+          Write-Host "All 14 JNI + 10 marrow_* exported symbols verified."
+
+      - name: Upload Linux marrow CLI for site-check
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: marrow-cli-linux-x86_64
+          path: ${{ runner.temp }}/bin/marrow
+          retention-days: 1
+          if-no-files-found: error
+
+  site-check:
+    name: Site check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs:
+      - blood-workspace
+    if: ${{ always() && !cancelled() && needs.blood-workspace.result != 'skipped' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux marrow CLI artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: marrow-cli-linux-x86_64
+          path: ${{ runner.temp }}/bin
+
+      - name: Verify marrow CLI availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLI_PATH="$RUNNER_TEMP/bin/marrow"
+          if [ ! -f "$CLI_PATH" ]; then
+            echo "::error::Missing marrow CLI artifact from blood-workspace (ubuntu-latest). site/scripts/gen_docs.ts requires marrow docs --json --site-schema."
+            exit 1
+          fi
+          chmod +x "$CLI_PATH"
+          echo "MARROW_BIN=$CLI_PATH" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$CLI_PATH" --version
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        working-directory: site
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      - name: Generate API docs and receipts
+        working-directory: site
+        shell: bash
+        run: bun run gen:docs
+
+      - name: Type-check site
+        working-directory: site
+        shell: bash
+        run: ./node_modules/.bin/tsc --noEmit
+
+      - name: Build and prerender site
+        working-directory: site
+        shell: bash
+        run: bun run build
+
+      - name: Validate dist with deploy dry-run
+        working-directory: site
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/deploy.ts --self-test
+          bun scripts/deploy.ts --dry-run

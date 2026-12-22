@@ -843,6 +843,10 @@ function buildRtx5070TiReceipt(existingPath: string, preserve: boolean) {
   return {
     ...(existing ?? {}),
     ...baseMeta("rtx5070ti_fps"),
+    status: "legacy_pre_vessel_prototype_placeholder",
+    comparable_to_iris_deferred_shadows: false,
+    harness_caveat:
+      "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
     hardware: {
       machine: "adais (Windows 11 x86_64)",
       gpu: gpuInfo.renderer ?? existingHw?.gpu ?? "NVIDIA GeForce RTX 5070 Ti",
@@ -919,6 +923,10 @@ function buildM4AirReceipt(existingPath: string, preserve: boolean) {
   return {
     ...(existing ?? {}),
     ...baseMeta("m4_air_fps"),
+    status: "legacy_pre_vessel_prototype_placeholder",
+    comparable_to_iris_deferred_shadows: false,
+    harness_caveat:
+      "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
     hardware: {
       machine: "Apple MacBook Air 13-inch (Mac16,12), fanless",
       soc_gpu: "Apple M4, 10-core GPU",
@@ -1014,7 +1022,7 @@ function buildM4AirReceipt(existingPath: string, preserve: boolean) {
             iris_avg_fps: mellow.iris_fps,
             speedup_vs_iris: mellow.speedup_vs_iris,
             explanation:
-              "Iris runs Mellow faster in sustained pulse because Mellow uses minimal clouds/shadows while Bloodstream's pulse profile runs the full HDR + 4-level Karis Kawase bloom + 0.5x 3D clouds + 2048x2048 shadow pipeline on every pack.",
+              "Iris runs Mellow faster in sustained pulse; Mellow is a lightweight pack while Bloodstream executes a single-pass LDR post-process grading preset (no shadow map or MRT G-buffers).",
           }
         : null,
       packs: comb.map((p) => ({
@@ -1465,11 +1473,16 @@ function buildBundleSizesReceipt(prismRoot: string, existingPath: string, preser
     "NeoForge runtime_libraries excludes the installer JAR (reported separately) so download comparisons do not double-count.",
     "Marrow runtime/agent/clot entries report status='pending_build' until compiled or fused; re-running extract_baselines.ts auto-populates exact byte sizes.",
     "Current v4 shaders/*.blood raw sum on disk may differ slightly from the Dec 21 v3 BENCHMARK_REPORT.md total (122,971 B); both are recorded.",
+    "shader_packs_top30 compares Modrinth GLSL shaderpack source files and LUT/noise textures against 28-float Bloodstream grading presets, not equivalent shader programs.",
   ];
 
   return {
     ...(existing ?? {}),
     ...baseMeta("bundle_sizes"),
+    status: "legacy_pre_vessel_prototype_placeholder",
+    comparable_to_iris_deferred_shadows: false,
+    harness_caveat:
+      "Captured inside NeoForge + Sodium + ImmediatelyFast + FerriteCore + ModernFix comparing a 28-float post-process grading filter against full multi-pass Iris shaderpacks.",
     ...(preserve && existing?.repo_head !== undefined ? { repo_head: existing.repo_head } : {}),
     notes: preserve && Array.isArray(existing?.notes) && existing.notes.length > 0 ? existing.notes : defaultNotes,
     loaders: {
@@ -1478,6 +1491,9 @@ function buildBundleSizesReceipt(prismRoot: string, existingPath: string, preser
       cleanroom_0_6_11_alpha: cleanroomEntry,
     },
     shader_packs_top30: {
+      comparable_to_iris_deferred_shadows: false,
+      comparison_caveat:
+        "Compares Modrinth GLSL shaderpack source files (10,395 GLSL files plus LUT/noise textures) against 28-float Bloodstream grading presets, not equivalent shader programs.",
       source_file: relRepo(zipMetricsPath),
       modrinth_zip_count: top30Count,
       modrinth_compressed_bytes: top30Compressed,

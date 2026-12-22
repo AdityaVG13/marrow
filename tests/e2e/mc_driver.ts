@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import {
@@ -90,17 +90,18 @@ export const DEFAULT_VERSIONS: McVersion[] = ["26.1.2", "1.21.1"];
 const E2E_DIR = dirname(resolve(import.meta.path));
 const REPO_ROOT = resolve(E2E_DIR, "..", "..");
 const SNAPSHOTS_DIR = join(E2E_DIR, "snapshots");
-const TEMP_BASE =
-  process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
-    : join(tmpdir(), "opencode");
+const TEMP_BASE = join(
+  process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
+  "opencode"
+);
 
 const DEFAULT_PRISM_DIR =
-  process.platform === "win32"
-    ? join(process.env.APPDATA ?? "C:\\Users\\Lukem\\AppData\\Roaming", "PrismLauncher")
+  process.env.MARROW_PRISM_DIR ||
+  (process.platform === "win32"
+    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher")
     : process.platform === "darwin"
-      ? join(process.env.HOME ?? "", "Library", "Application Support", "PrismLauncher")
-      : join(process.env.HOME ?? "", ".local", "share", "PrismLauncher");
+      ? join(process.env.HOME ?? homedir(), "Library", "Application Support", "PrismLauncher")
+      : join(process.env.HOME ?? homedir(), ".local", "share", "PrismLauncher"));
 
 const VERSION_IDS: Record<McVersion, number> = {
   "1.7.10": 10710,

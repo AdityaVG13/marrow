@@ -57,10 +57,10 @@ export interface PropSuiteOptions {
 
 const E2E_DIR = dirname(resolve(import.meta.path));
 const REPO_ROOT = resolve(E2E_DIR, "..", "..");
-const TEMP_BASE =
-  process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
-    : join(tmpdir(), "opencode");
+const TEMP_BASE = join(
+  process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
+  "opencode"
+);
 
 // Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
 const CANONICAL_SEED = 0x6d6172726f77;
@@ -148,19 +148,9 @@ const PACKAGE_TIERS: Record<string, number> = {
   agent: 4,
   kit_studio: 4,
   kit_vanilla: 4,
+  mui: 4,
   cli: 4,
-  // Tier 5: mods and examples (acyclic intra-tier mod deps permitted)
-  bloodstream: 5,
-  vitals: 5,
-  optic: 5,
-  probe: 5,
-  siphon: 5,
-  ember: 5,
-  mekanism: 5,
-  enderio: 5,
-  refinedstorage: 5,
-  jei: 5,
-  // Tier 6: native fused runtime
+  // Tier 6: native fused runtime (Tier 5 mods/examples are derived directly from workspace.blood)
   runtime: 6,
 };
 
@@ -368,8 +358,10 @@ function runWorkspaceDagAudit(): PropCheckResult {
   const violations: string[] = [];
   const modNodes = new Set<string>();
   const modAdj = new Map<string, string[]>();
-  let checked = 0;
+  const memberTiers = new Map<string, number>();
+  const parsed: { rel: string; pkgName: string; isMod: boolean; pkgTier: number; depNames: string[] }[] = [];
 
+  // Pass 1: parse all workspace.blood members and classify their tier before checking edges.
   for (const rel of memberMatches) {
     if (!isMarrowWorkspaceRel(rel)) continue;
     const pkgPath = join(REPO_ROOT, rel, "package.blood");
@@ -386,6 +378,11 @@ function runWorkspaceDagAudit(): PropCheckResult {
       violations.push(`unclassified tier for ${rel} (${pkgName})`);
       continue;
     }
+    if (memberTiers.has(pkgName)) {
+      violations.push(`duplicate workspace package name: ${pkgName} (${rel})`);
+      continue;
+    }
+    memberTiers.set(pkgName, pkgTier);
     if (isMod) {
       modNodes.add(pkgName);
     }
@@ -399,9 +396,18 @@ function runWorkspaceDagAudit(): PropCheckResult {
     }
 
     const depNames = [...src.matchAll(/Dep\s*\{[^}]*name\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
+    parsed.push({ rel, pkgName, isMod, pkgTier, depNames });
+  }
+
+  // Pass 2: validate every dependency edge against the full workspace member tier map.
+  let checked = 0;
+  for (const { pkgName, isMod, pkgTier, depNames } of parsed) {
     for (const dep of depNames) {
-      const depTier = PACKAGE_TIERS[dep];
-      if (depTier === undefined) continue;
+      const depTier = memberTiers.get(dep);
+      if (depTier === undefined) {
+        violations.push(`unknown or external dep in ${pkgName}: ${dep}`);
+        continue;
+      }
       if (pkgTier === 5 && depTier === 5 && isMod) {
         const list = modAdj.get(pkgName) ?? [];
         list.push(dep);

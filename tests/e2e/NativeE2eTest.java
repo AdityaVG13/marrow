@@ -189,9 +189,11 @@ public final class NativeE2eTest {
 
     public static void main(String[] args) throws Exception {
         Path dll = null, clot = null, marrowExe = null, bloodExe = null, stdStore = null, modsDir = null, jsonOut = null;
-        Path workDir = Path.of(isWin()
-            ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-native-e2e"
-            : System.getProperty("java.io.tmpdir") + "/opencode/marrow-native-e2e");
+        String tmpBase = System.getenv("TEMP");
+        if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getenv("TMP");
+        if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getenv("TMPDIR");
+        if (tmpBase == null || tmpBase.isEmpty()) tmpBase = System.getProperty("java.io.tmpdir");
+        Path workDir = Path.of(tmpBase, "opencode", "marrow-native-e2e");
         boolean requireRuntime = false;
         boolean compileModsOnly = false;
         boolean asJson = false;

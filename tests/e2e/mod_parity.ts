@@ -178,10 +178,10 @@ interface CompareOptions {
 const E2E_DIR = dirname(resolve(import.meta.path));
 const REPO_ROOT = resolve(E2E_DIR, "..", "..");
 export const DEFAULT_CASES_PATH = join(E2E_DIR, "parity_cases.json");
-const TEMP_BASE =
-  process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
-    : join(tmpdir(), "opencode");
+const TEMP_BASE = join(
+  process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
+  "opencode"
+);
 export const DEFAULT_DIFF_DIR = join(TEMP_BASE, "marrow-parity-diffs");
 export const CANONICAL_SEED = 0x6d6172726f77;
 const CASE_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;

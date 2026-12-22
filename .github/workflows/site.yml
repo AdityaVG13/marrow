@@ -1,0 +1,251 @@
+name: Site Deploy
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+
+concurrency:
+  group: site-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    name: Build and deploy marrowmc.com
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ALSOFT_DRIVERS: "null"
+      TARGET: linux-x86_64
+      TOOLCHAIN_DIR: .toolchain/blood
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Blood toolchain config
+        id: blood-cfg
+        shell: pwsh
+        env:
+          CFG_REPO: ${{ vars.BLOOD_REPO }}
+          CFG_VER_GLOBAL: ${{ vars.BLOOD_VERSION }}
+          CFG_VER_LINUX: ${{ vars.BLOOD_VERSION_LINUX }}
+          CFG_URL_GLOBAL: ${{ vars.BLOOD_URL }}
+          CFG_URL_LINUX: ${{ vars.BLOOD_URL_LINUX }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = if ($env:CFG_REPO) { $env:CFG_REPO.Trim() } else { 'anomalyco/blood-private' }
+          $ver = if ($env:CFG_VER_LINUX) { $env:CFG_VER_LINUX.Trim() } elseif ($env:CFG_VER_GLOBAL) { $env:CFG_VER_GLOBAL.Trim() } else { '0.0.13' }
+          $ver = $ver.TrimStart('v')
+          $url = if ($env:CFG_URL_LINUX) { $env:CFG_URL_LINUX.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
+          if ($url) {
+            $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', 'tar.gz')
+            $sha = [System.BitConverter]::ToString(
+              [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($url))
+            ).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+            $cacheKey = "url-$ver-$sha"
+          } else {
+            $repoSlug = $repo.Replace('/', '_')
+            $cacheKey = "gh-$repoSlug-$ver-$($env:TARGET)"
+          }
+          "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "cache_key=$cacheKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TOOLCHAIN_DIR }}
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ steps.blood-cfg.outputs.cache_key }}
+
+      - name: Install Linux OpenGL link library
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /usr/lib/x86_64-linux-gnu/libGL.so ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libgl-dev
+          fi
+
+      - name: Download Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          BLOOD_REPO: ${{ steps.blood-cfg.outputs.repo }}
+          BLOOD_VERSION: ${{ steps.blood-cfg.outputs.version }}
+          CFG_URL_GLOBAL: ${{ vars.BLOOD_URL }}
+          CFG_URL_LINUX: ${{ vars.BLOOD_URL_LINUX }}
+          BLOOD_RELEASE_TOKEN: ${{ secrets.BLOOD_RELEASE_TOKEN }}
+          BLOOD_SHA256: ${{ vars.BLOOD_SHA256 }}
+          BLOOD_SHA256_LINUX: ${{ vars.BLOOD_SHA256_LINUX }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:BLOOD_VERSION
+          $asset = "blood-$ver-$($env:TARGET).tar.gz"
+          $url = if ($env:CFG_URL_LINUX) { $env:CFG_URL_LINUX.Trim() } elseif ($env:CFG_URL_GLOBAL) { $env:CFG_URL_GLOBAL.Trim() } else { '' }
+          if ($url) {
+            $url = $url.Replace('{version}', $ver).Replace('{target}', $env:TARGET).Replace('{ext}', 'tar.gz')
+          }
+
+          $dlDir = Join-Path $env:RUNNER_TEMP 'blood-dl'
+          $stageDir = Join-Path $env:RUNNER_TEMP 'blood-stage'
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dlDir, $stageDir, $env:TOOLCHAIN_DIR
+          New-Item -ItemType Directory -Force -Path $dlDir, $stageDir | Out-Null
+          $archive = Join-Path $dlDir $asset
+
+          if ($url) {
+            Write-Host "Downloading Blood $ver ($($env:TARGET)) from configured BLOOD_URL..."
+            $curlArgs = @('-fsSL', '--retry', '3', '-o', $archive)
+            if ($env:BLOOD_RELEASE_TOKEN) {
+              $curlArgs += @('-H', "Authorization: Bearer $($env:BLOOD_RELEASE_TOKEN)")
+            }
+            $curlArgs += $url
+            & curl @curlArgs
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Failed to download Blood toolchain from configured BLOOD_URL for $asset."
+              exit 1
+            }
+          } elseif ($env:BLOOD_RELEASE_TOKEN) {
+            Write-Host "Downloading $asset from $($env:BLOOD_REPO) release v$ver..."
+            $env:GH_TOKEN = $env:BLOOD_RELEASE_TOKEN
+            & gh release download "v$ver" -R $env:BLOOD_REPO -p $asset -D $dlDir --clobber
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Failed to download $asset from $($env:BLOOD_REPO)@v$ver."
+              exit 1
+            }
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            & gh release download "v$ver" -R $env:BLOOD_REPO -p 'SHA256SUMS.txt' -D $dlDir --clobber 2>$null
+            $sumsEc = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($sumsEc -eq 0 -and (Test-Path (Join-Path $dlDir 'SHA256SUMS.txt'))) {
+              $matchLine = Get-Content (Join-Path $dlDir 'SHA256SUMS.txt') | Where-Object { $_ -match ([regex]::Escape($asset) + '$') } | Select-Object -First 1
+              if ($matchLine) {
+                $expected = ($matchLine.Trim() -split '\s+')[0].ToLowerInvariant()
+                $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                  Write-Host "::error::SHA-256 mismatch for ${asset}: expected $expected, got $actual."
+                  exit 1
+                }
+              }
+            }
+          } else {
+            Write-Host "::error::Blood toolchain is not configured (required to build marrow CLI for site/scripts/gen_docs.ts). Set secrets.BLOOD_RELEASE_TOKEN or vars.BLOOD_URL."
+            exit 1
+          }
+
+          $pinnedSha = if ($env:BLOOD_SHA256_LINUX) { $env:BLOOD_SHA256_LINUX.Trim() } elseif ($env:BLOOD_SHA256) { $env:BLOOD_SHA256.Trim() } else { '' }
+          if ($pinnedSha) {
+            $expected = $pinnedSha.ToLowerInvariant()
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              Write-Host "::error::SHA-256 mismatch against configured BLOOD_SHA256: expected $expected, got $actual."
+              exit 1
+            }
+            Write-Host "Verified SHA-256 for $asset against configured variable."
+          }
+
+          & tar -xzf $archive -C $stageDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $env:TOOLCHAIN_DIR | Out-Null
+          $topEntries = @(Get-ChildItem -LiteralPath $stageDir -Force)
+          if ($topEntries.Count -eq 1 -and $topEntries[0].PSIsContainer -and -not (Test-Path (Join-Path $stageDir 'bin/blood'))) {
+            Get-ChildItem -LiteralPath $topEntries[0].FullName -Force | Move-Item -Destination $env:TOOLCHAIN_DIR
+          } else {
+            Get-ChildItem -LiteralPath $stageDir -Force | Move-Item -Destination $env:TOOLCHAIN_DIR
+          }
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dlDir, $stageDir
+
+      - name: Build marrow CLI for API docs generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC_ABS="$(cd "$TOOLCHAIN_DIR" && pwd)"
+          BLOOD_BIN=""
+          for cand in "$TC_ABS/bin/blood" "$TC_ABS/blood"; do
+            if [ -f "$cand" ]; then
+              BLOOD_BIN="$cand"
+              break
+            fi
+          done
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "::error::Could not locate blood binary inside $TC_ABS."
+            exit 1
+          fi
+          chmod +x "$BLOOD_BIN"
+          for sc in "$TC_ABS/share/blood/std-store" "$TC_ABS/std-store"; do
+            if [ -d "$sc" ]; then
+              export BLOOD_STD_STORE="$sc"
+              break
+            fi
+          done
+          mkdir -p "$RUNNER_TEMP/bin"
+          rm -rf "$RUNNER_TEMP/blood-db"
+          "$BLOOD_BIN" --no-color --db "$RUNNER_TEMP/blood-db" build cli.main --opt=2 -o "$RUNNER_TEMP/bin/marrow"
+          chmod +x "$RUNNER_TEMP/bin/marrow"
+          echo "MARROW_BIN=$RUNNER_TEMP/bin/marrow" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        working-directory: site
+        shell: bash
+        run: bun install --frozen-lockfile
+
+      - name: Generate API docs and receipts
+        working-directory: site
+        shell: bash
+        run: bun run gen:docs
+
+      - name: Type-check site
+        working-directory: site
+        shell: bash
+        run: ./node_modules/.bin/tsc --noEmit
+
+      - name: Build and prerender site
+        working-directory: site
+        shell: bash
+        run: bun run build
+
+      - name: Validate dist before deploy
+        working-directory: site
+        shell: bash
+        run: bun scripts/deploy.ts --dry-run
+
+      - name: Check Cloudflare deployment credentials
+        id: cf-creds
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "can_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy site/dist to Cloudflare Workers
+        if: steps.cf-creds.outputs.can_deploy == 'true'
+        working-directory: site
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'marrowmc' }}
+        run: bun scripts/deploy.ts --deploy --dist dist
+
+      - name: Skip deploy when Cloudflare secrets are unset
+        if: steps.cf-creds.outputs.can_deploy != 'true'
+        shell: bash
+        run: |
+          echo "::notice::Skipping Cloudflare Workers deploy because secrets.CLOUDFLARE_API_TOKEN and/or secrets.CLOUDFLARE_ACCOUNT_ID are not set."
