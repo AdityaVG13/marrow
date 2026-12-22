@@ -3479,3 +3479,580 @@ test "TargetPool.allocate_gpu clears shadowtex0 and shadowtex1 and restores FBO 
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+priv const PGR_SPY_BIND_FBO: u8 = 1u8
+priv const PGR_SPY_VIEWPORT: u8 = 2u8
+priv const PGR_SPY_CLEAR_DEPTH: u8 = 3u8
+priv const PGR_SPY_CLEAR_COLOR: u8 = 4u8
+priv const PGR_SPY_DRAW_FS: u8 = 5u8
+
+@derive(Copy, Eq)
+priv struct PgrTSpyEvent {
+    priv tag: u8,
+    priv a: u32,
+    priv b: i32,
+    priv c: i32,
+}
+
+priv fn pgr_t_spy_push(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+    ev: PgrTSpyEvent,
+) {
+    std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, ()>(log, |mut xs: Vec<PgrTSpyEvent>| {
+        xs.push(ev)
+    })
+}
+
+priv fn pgr_t_spy_clear(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+) {
+    std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, ()>(log, |mut xs: Vec<PgrTSpyEvent>| {
+        xs.clear()
+    })
+}
+
+priv fn pgr_t_spy_assert_clears_skip_viewport(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+    want_depth_clears: u64,
+    want_color_clears: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+        let dc: u64 = 0u64
+        let cc: u64 = 0u64
+        let one_bits: u32 = 1.0f32.to_bits()
+        let i: u64 = 0u64
+        while i < xs.len() {
+            let e: PgrTSpyEvent = xs[i]
+            if e.tag == PGR_SPY_VIEWPORT {
+                return false
+            }
+            if e.tag == PGR_SPY_BIND_FBO && (e.b > 0i32 || e.c > 0i32) {
+                return false
+            }
+            if e.tag == PGR_SPY_CLEAR_DEPTH {
+                if e.a != one_bits {
+                    return false
+                }
+                dc += 1u64
+            }
+            if e.tag == PGR_SPY_CLEAR_COLOR {
+                cc += 1u64
+            }
+            i += 1u64
+        }
+        dc == want_depth_clears && cc == want_color_clears
+    })
+}
+
+priv fn pgr_t_spy_bound_fbo_at_clear_depth(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+    ordinal: u64,
+) -> u32 {
+    std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, u32>(log, |mut xs: Vec<PgrTSpyEvent>| -> u32 {
+        let cur_fbo: u32 = 0u32
+        let seen: u64 = 0u64
+        let i: u64 = 0u64
+        while i < xs.len() {
+            let e: PgrTSpyEvent = xs[i]
+            if e.tag == PGR_SPY_BIND_FBO {
+                cur_fbo = e.a
+            } else if e.tag == PGR_SPY_CLEAR_DEPTH {
+                if seen == ordinal {
+                    return cur_fbo
+                }
+                seen += 1u64
+            }
+            i += 1u64
+        }
+        0u32
+    })
+}
+
+priv layer PgrSpyGl(
+    s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    log: std.sync.Shared<std.sync.Mutex<Vec<PgrTSpyEvent>>>,
+): gl_api.GlDispatch {
+    fn init(loader_fn: u64) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.init(loader_fn) } }
+    fn ready() -> bool { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.ready() } }
+    fn caps_mask() -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.caps_mask() } }
+    fn get_error() -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.get_error() } }
+    fn vendor_info(mut out: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.vendor_info(mut out) } }
+    fn save_state() { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.save_state() } }
+    fn restore_state() { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.restore_state() } }
+    fn viewport(x: i32, y: i32, w: i32, h: i32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_VIEWPORT, a: 0u32, b: w, c: h })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.viewport(x, y, w, h) }
+    }
+    fn set_blend(enabled: i32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.set_blend(enabled, src_rgb, dst_rgb, src_alpha, dst_alpha) } }
+    fn set_depth_state(test_enabled: i32, write_mask: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.set_depth_state(test_enabled, write_mask) } }
+    fn set_draw_buffer_blend(buf_slot: u32, enabled: i32, src_rgb: u32, dst_rgb: u32, src_a: u32, dst_a: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.set_draw_buffer_blend(buf_slot, enabled, src_rgb, dst_rgb, src_a, dst_a) } }
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_CLEAR_COLOR, a: 0u32, b: 0i32, c: 0i32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.clear_color(r, g, b, a) }
+    }
+    fn clear_depth(depth: f32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_CLEAR_DEPTH, a: depth.to_bits(), b: 0i32, c: 0i32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.clear_depth(depth) }
+    }
+    fn compile_program(vsh: [u8], fsh: [u8], mut err_out: [u8]) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.compile_program(vsh, fsh, mut err_out) } }
+    fn compile_program_geom(vsh: [u8], gsh: [u8], fsh: [u8], mut log_out: [u8]) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.compile_program_geom(vsh, gsh, fsh, mut log_out) } }
+    fn get_prog_binary(prog: u32, mut fmt_out: [u8], mut bin_out: [u8]) -> i64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.get_prog_binary(prog, mut fmt_out, mut bin_out) } }
+    fn load_prog_binary(fmt: u32, bin: [u8]) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.load_prog_binary(fmt, bin) } }
+    fn delete_program(prog: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_program(prog) } }
+    fn use_program(prog: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.use_program(prog) } }
+    fn bind_ubo_block(prog: u32, name: [u8], binding: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_ubo_block(prog, name, binding) } }
+    fn uniform_1i(prog: u32, name: [u8], val: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1i(prog, name, val) } }
+    fn uniform_1f(prog: u32, name: [u8], val: f32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1f(prog, name, val) } }
+    fn uniform_2f(prog: u32, name: [u8], x: f32, y: f32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_2f(prog, name, x, y) } }
+    fn uniform_4f(prog: u32, name: [u8], x: f32, y: f32, z: f32, w: f32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_4f(prog, name, x, y, z, w) } }
+    fn uniform_mat4(prog: u32, name: [u8], transpose: bool, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_mat4(prog, name, transpose, vals) } }
+    fn query_uniform_loc(prog: u32, name: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.query_uniform_loc(prog, name) } }
+    fn query_ubo_index(prog: u32, name: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.query_ubo_index(prog, name) } }
+    fn uniform_1iv(loc: i32, vals: [i32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1iv(loc, vals) } }
+    fn uniform_2iv(loc: i32, vals: [i32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_2iv(loc, vals) } }
+    fn uniform_1fv(loc: i32, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_1fv(loc, vals) } }
+    fn uniform_2fv(loc: i32, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_2fv(loc, vals) } }
+    fn uniform_3fv(loc: i32, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_3fv(loc, vals) } }
+    fn uniform_4fv(loc: i32, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_4fv(loc, vals) } }
+    fn uniform_mat4fv(loc: i32, vals: [f32]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.uniform_mat4fv(loc, vals) } }
+    fn create_tex2d(w: i32, h: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_tex2d(w, h, internal_fmt, fmt, ty, filter, wrap) } }
+    fn create_depth_tex2d(w: i32, h: i32, internal_fmt: u32, linear: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_depth_tex2d(w, h, internal_fmt, linear) } }
+    fn generate_mipmap_2d(tex: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.generate_mipmap_2d(tex) } }
+    fn upload_tex2d(tex: u32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.upload_tex2d(tex, w, h, fmt, ty, pixels) } }
+    fn sub_tex2d(tex: u32, x: i32, y: i32, w: i32, h: i32, rgba: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.sub_tex2d(tex, x, y, w, h, rgba) } }
+    fn create_tex2d_array(w: i32, h: i32, layers: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_tex2d_array(w, h, layers, internal_fmt, fmt, ty, filter, wrap) } }
+    fn upload_tex2d_array_layer(tex: u32, layer: i32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.upload_tex2d_array_layer(tex, layer, w, h, fmt, ty, pixels) } }
+    fn copy_fbo_to_tex2d_array_layer(src_fbo: u32, sx: i32, sy: i32, dst_tex_array: u32, layer: i32, dx: i32, dy: i32, w: i32, h: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.copy_fbo_to_tex2d_array_layer(src_fbo, sx, sy, dst_tex_array, layer, dx, dy, w, h) } }
+    fn bind_tex2d(unit: u32, tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d(unit, tex) } }
+    fn bind_tex2d_array(unit: u32, tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d_array(unit, tex) } }
+    fn delete_tex2d(tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_tex2d(tex) } }
+    fn create_shadow_sampler(compare_pcf: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_shadow_sampler(compare_pcf) } }
+    fn delete_sampler(sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_sampler(sampler) } }
+    fn bind_sampler_unit(unit: u32, sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_sampler_unit(unit, sampler) } }
+    fn create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_fbo(color0, color1, color2, depth) } }
+    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mrt_fbo(color_tex, depth_tex, is_depth_stencil) } }
+    fn bind_fbo(fbo: u32, w: i32, h: i32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_BIND_FBO, a: fbo, b: w, c: h })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_fbo(fbo, w, h) }
+    }
+    fn delete_fbo(fbo: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_fbo(fbo) } }
+    fn create_depth_rbo(w: i32, h: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_depth_rbo(w, h) } }
+    fn delete_rbo(rbo: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_rbo(rbo) } }
+    fn attach_fbo_depth_stencil_rbo(fbo: u32, rbo: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.attach_fbo_depth_stencil_rbo(fbo, rbo) } }
+    fn blit_fbo(src_fbo: u32, dst_fbo: u32, src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32, dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32, mask: u32, filter: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_fbo(src_fbo, dst_fbo, src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter) } }
+    fn blit_depth(src_fbo: u32, dst_fbo: u32, w: i32, h: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_depth(src_fbo, dst_fbo, w, h) } }
+    fn blit_color(src_fbo: u32, dst_fbo: u32, sw: i32, sh: i32, dw: i32, dh: i32, linear: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, sw, sh, dw, dh, linear) } }
+    fn create_buffer(size: u64, usage: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_buffer(size, usage) } }
+    fn update_buffer(buf: u32, target: u32, off: u64, data: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.update_buffer(buf, target, off, data) } }
+    fn bind_ubo_base(binding: u32, buf: u32, off: u64, size: u64) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_ubo_base(binding, buf, off, size) } }
+    fn create_indirect_buffer(size_bytes: u64) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_indirect_buffer(size_bytes) } }
+    fn update_indirect_buffer(buf: u32, data: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.update_indirect_buffer(buf, data) } }
+    fn create_storage_buffer(size_bytes: u64, flags: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_storage_buffer(size_bytes, flags) } }
+    fn delete_buffer(buf: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_buffer(buf) } }
+    fn map_buffer_range(buf: u32, target: u32, offset: u64, length: u64, access: u32) -> u64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.map_buffer_range(buf, target, offset, length, access) } }
+    fn unmap_buffer(buf: u32, target: u32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.unmap_buffer(buf, target) } }
+    fn flush_mapped_buffer_range(buf: u32, target: u32, offset: u64, length: u64) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.flush_mapped_buffer_range(buf, target, offset, length) } }
+    fn copy_buffer_sub_data(src_buf: u32, dst_buf: u32, src_off: u64, dst_off: u64, size: u64) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.copy_buffer_sub_data(src_buf, dst_buf, src_off, dst_off, size) } }
+    fn create_vao() -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_vao() } }
+    fn delete_vao(vao: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_vao(vao) } }
+    fn create_ui_vao(vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_ui_vao(vbo) } }
+    fn create_ui_vao_48(inst_vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_ui_vao_48(inst_vbo) } }
+    fn create_beam_vao(inst_vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_beam_vao(inst_vbo) } }
+    fn create_mesh_vao(vert_vbo: u32, idx_ebo: u32, inst_vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mesh_vao(vert_vbo, idx_ebo, inst_vbo) } }
+    fn create_particle_vao(inst_vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_particle_vao(inst_vbo) } }
+    fn create_chunk_vao(quad_vbo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_chunk_vao(quad_vbo) } }
+    fn create_terrain_region_vao(vbo: u32, ebo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_terrain_region_vao(vbo, ebo) } }
+    fn create_terrain_vertex20_vao(vbo: u32, ebo: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_terrain_vertex20_vao(vbo, ebo) } }
+    fn draw_fullscreen(vao: u32) {
+        pgr_t_spy_push(log, PgrTSpyEvent { tag: PGR_SPY_DRAW_FS, a: vao, b: 0i32, c: 0i32 })
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_fullscreen(vao) }
+    }
+    fn draw_fullscreen_blended(vao: u32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_fullscreen_blended(vao, src_rgb, dst_rgb, src_alpha, dst_alpha) } }
+    fn draw_ui_instanced(vao: u32, vbo: u32, instances: [u8], count: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_ui_instanced(vao, vbo, instances, count) } }
+    fn draw_beams_instanced(prog: u32, vao: u32, inst_vbo: u32, data: [u8], count: u32, ubo_buf: u32, additive: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_beams_instanced(prog, vao, inst_vbo, data, count, ubo_buf, additive) } }
+    fn draw_meshes_instanced(prog: u32, vao: u32, idx_count: u32, inst_vbo: u32, inst_data: [u8], inst_count: u32, ubo_buf: u32, bone_ubo_buf: u32, atlas_tex: u32, mat_lut_tex: u32, lightmap_tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_meshes_instanced(prog, vao, idx_count, inst_vbo, inst_data, inst_count, ubo_buf, bone_ubo_buf, atlas_tex, mat_lut_tex, lightmap_tex) } }
+    fn draw_particles_instanced(prog: u32, vao: u32, inst_vbo: u32, data: [u8], count: u32, ubo_buf: u32, atlas_tex: u32, blend_mode: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_particles_instanced(prog, vao, inst_vbo, data, count, ubo_buf, atlas_tex, blend_mode) } }
+    fn draw_chunk_quads(prog: u32, vao: u32, quad_count: u32, ubo_buf: u32, atlas_tex: u32, origin_x: f32, origin_y: f32, origin_z: f32, pass: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.draw_chunk_quads(prog, vao, quad_count, ubo_buf, atlas_tex, origin_x, origin_y, origin_z, pass) } }
+    fn multi_draw_arrays_indirect(vao: u32, indirect_buf: u32, mode: u32, offset_bytes: u64, draw_count: i32, stride: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.multi_draw_arrays_indirect(vao, indirect_buf, mode, offset_bytes, draw_count, stride) } }
+    fn multi_draw_elements_indirect(vao: u32, ebo: u32, indirect_buf: u32, mode: u32, index_type: u32, offset_bytes: u64, draw_count: i32, stride: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.multi_draw_elements_indirect(vao, ebo, indirect_buf, mode, index_type, offset_bytes, draw_count, stride) } }
+    fn multi_draw_arrays_fallback(vao: u32, mode: u32, cmds_16b: [u8], draw_count: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.multi_draw_arrays_fallback(vao, mode, cmds_16b, draw_count) } }
+    fn multi_draw_elements_base_vertex(vao: u32, ebo: u32, mode: u32, counts: [i32], indices_u32: [u64], base_verts: [i32], draw_count: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.multi_draw_elements_base_vertex(vao, ebo, mode, counts, indices_u32, base_verts, draw_count) } }
+    fn fence_create() -> u64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.fence_create() } }
+    fn fence_wait(fence: u64, timeout_ns: u64) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.fence_wait(fence, timeout_ns) } }
+    fn fence_delete(fence: u64) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.fence_delete(fence) } }
+    fn read_pbo_rgba8(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.read_pbo_rgba8(fbo, x, y, w, h, mut out) } }
+    fn pbo_begin_read(pbo: u32, fbo: u32, x: i32, y: i32, w: i32, h: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.pbo_begin_read(pbo, fbo, x, y, w, h) } }
+    fn pbo_map_read(pbo: u32, mut out: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.pbo_map_read(pbo, mut out) } }
+    fn read_pixels_sync(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.read_pixels_sync(fbo, x, y, w, h, mut out) } }
+    fn timer_begin() { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.timer_begin() } }
+    fn timer_end_ns() -> u64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.timer_end_ns() } }
+    fn cache_invalidate() { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.cache_invalidate() } }
+    fn cache_calls_saved() -> u64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.cache_calls_saved() } }
+    fn cache_calls_issued() -> u64 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.cache_calls_issued() } }
+    fn cache_reset_stats() { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.cache_reset_stats() } }
+    fn cache_set_enabled(enabled: i32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.cache_set_enabled(enabled) } }
+}
+
+test "TargetPool clears newly allocated depthtex0..2 and shadowtex0..1 to 1.0 without viewport writes" {
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    provide { PgrSpyGl(s, log) } {
+        let prev_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            320i32,
+            240i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let prev_cols: [u32; 1] = [prev_tex]
+        let prev_fbo: u32 = gl_api.GlDispatch.create_mrt_fbo(prev_cols, 0u32, 0i32)
+        gl_api.GlDispatch.bind_fbo(prev_fbo, 320i32, 240i32)
+        gl_api.GlDispatch.viewport(17i32, 29i32, 320i32, 240i32)
+        gl_api.GlDispatch.set_depth_state(1i32, 0i32)
+
+        // 1. All 3 scene depth targets + both shadow depth targets: 5 clears to 1.0 inside 1 save/restore, 0 viewport writes.
+        let plan_all: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_all.view_w = 1280u32
+        plan_all.view_h = 720u32
+        plan_all.depth_mask = glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT | glsl.DEPTH_TEX2_BIT
+        plan_all.shadow_res = 1024u32
+        plan_all.shadow_mask = glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT
+        let pool: TargetPool = TargetPool.new()
+        let sv0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        let rs0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.RestoreState)
+        let ds0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SetDepthState)
+        pgr_t_spy_clear(log)
+        assert TargetPool.allocate_gpu(mut pool, plan_all)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 5u64, 0u64)
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 0u64) == pool.depth_fbo[0]
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 1u64) == pool.depth_fbo[1]
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 2u64) == pool.depth_fbo[2]
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 3u64) == pool.shadow_fbo
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv0 + 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.RestoreState) == rs0 + 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SetDepthState) == ds0 + 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        TargetPool.destroy_gpu(mut pool)
+
+        // 2. depthtex0 only on allocate_gpu (1 clear), then ensure_gbuffer_depth clears only newly created depthtex1.
+        let plan_d0: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_d0.view_w = 640u32
+        plan_d0.view_h = 360u32
+        plan_d0.depth_mask = glsl.DEPTH_TEX0_BIT
+        plan_d0.main_mask = 0x09u16
+        plan_d0.alt_mask = 0x08u16
+        plan_d0.widths[0] = 640u32
+        plan_d0.heights[0] = 360u32
+        plan_d0.widths[3] = 320u32
+        plan_d0.heights[3] = 180u32
+        pgr_t_spy_clear(log)
+        assert TargetPool.allocate_gpu(mut pool, plan_d0)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 1u64, 0u64)
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 0u64) == pool.depth_fbo[0]
+
+        pgr_t_spy_clear(log)
+        let sv1: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 1u64, 0u64)
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 0u64) == pool.depth_fbo[1]
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv1 + 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+
+        // Repeated ensure_gbuffer_depth is a zero-clear, zero-save no-op.
+        pgr_t_spy_clear(log)
+        let sv2: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 0u64, 0u64)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv2
+
+        // 3. clear_aux_colortex clears half-res colortex3 main + alt without touching viewport.
+        let specs: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+        pgr_t_spy_clear(log)
+        let cleared: u16 = TargetPool.clear_aux_colortex(mut pool, specs, 1u16, true)
+        assert cleared == 0x08u16
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 0u64, 2u64)
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        TargetPool.destroy_gpu(mut pool)
+
+        // 4. ensure_gbuffer_depth clears both depthtex0 and depthtex1 when neither existed.
+        let plan_none: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_none.view_w = 320u32
+        plan_none.view_h = 180u32
+        plan_none.main_mask = 1u16
+        plan_none.widths[0] = 320u32
+        plan_none.heights[0] = 180u32
+        assert TargetPool.allocate_gpu(mut pool, plan_none)
+        pgr_t_spy_clear(log)
+        let sv3: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        assert TargetPool.ensure_gbuffer_depth(mut pool, true)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 2u64, 0u64)
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 0u64) == pool.depth_fbo[0]
+        assert pgr_t_spy_bound_fbo_at_clear_depth(log, 1u64) == pool.depth_fbo[1]
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv3 + 1u64
+        TargetPool.destroy_gpu(mut pool)
+
+        gl_api.GlDispatch.delete_fbo(prev_fbo)
+        gl_api.GlDispatch.delete_tex2d(prev_tex)
+    }
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime half-res size.buffer viewport, full-res restore, resize, and GL_NONE draw buffers" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+    let f_half: str = "#version 330 core\nlayout(location = 1) out vec4 o1;\nvoid main() { o1 = vec4(1.0); }\n"
+    let f_full: str = "#version 330 core\nuniform sampler2D colortex3;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex3, vec2(0.5)); }\n"
+    let f_fin: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    // composite writes slot 0 = GL_NONE (-1), slot 1 = colortex3 (half-res 0.5 0.5).
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, f_half,
+        [-1i8, 3i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        0u16, 0x08u16, 0u16, 0u8, 0u8,
+    ))
+    // composite1 writes full-res colortex0 after the half-res pass.
+    passes.push(pgr_t_make_pass_src(
+        "composite1", .Composite, vsh, f_full,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x08u16, 0x01u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, f_fin,
+        [-1i8; 8], 0u8,
+        0x01u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties("size.buffer.colortex3 = 0.5 0.5\n"),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x09u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { PgrSpyGl(s, log) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 1280u32, 720u32, CompileGraphOpts.core_330())
+        assert rt.pool.widths[3] == 640u32 && rt.pool.heights[3] == 360u32
+        assert rt.pool.widths[0] == 1280u32 && rt.pool.heights[0] == 720u32
+
+        let c0_i: u64 = rt.find_pass("composite") ?? 99u64
+        let c1_i: u64 = rt.find_pass("composite1") ?? 99u64
+        let fn_i: u64 = rt.find_pass("final") ?? 99u64
+        assert c0_i < rt.pass_count() && c1_i < rt.pass_count() && fn_i < rt.pass_count()
+        assert rt.passes[c0_i].viewport_w == 640u32 && rt.passes[c0_i].viewport_h == 360u32
+        assert rt.passes[c1_i].viewport_w == 1280u32 && rt.passes[c1_i].viewport_h == 720u32
+        assert rt.passes[fn_i].viewport_w == 1280u32 && rt.passes[fn_i].viewport_h == 720u32
+
+        // MRT FBO for composite preserves the GL_NONE (0) gap at draw-buffer slot 0.
+        let fbo_half: u32 = rt.passes[c0_i].fbo
+        let fbo_full: u32 = rt.passes[c1_i].fbo
+        let c3_tex: u32 = rt.pool.main_tex[3]
+        let mrt_gap_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(
+            s,
+            |mut st: gl_api.MockGlState| -> bool {
+                let i: u64 = 0u64
+                while i < st.mrt_fbos.len() {
+                    if st.mrt_fbos[i].fbo == fbo_half {
+                        return st.mrt_fbos[i].color_count == 2u32
+                            && st.mrt_fbos[i].color_tex[0] == 0u32
+                            && st.mrt_fbos[i].color_tex[1] == c3_tex
+                    }
+                    i += 1u64
+                }
+                false
+            },
+        )
+        assert mrt_gap_ok
+
+        // build_mrt_layout skips an unallocated alt slot (th == 0) when picking viewport size.
+        let bp_unalloc: PassBindingPlan = PassBindingPlan.empty()
+        bp_unalloc.write_slot_count = 2u8
+        bp_unalloc.write_targets[0] = TargetBinding { colortex_idx: 0u8, is_alt: true, active: true }
+        bp_unalloc.write_targets[1] = TargetBinding { colortex_idx: 3u8, is_alt: false, active: true }
+        let lay_unalloc: MrtAttachmentLayout = build_mrt_layout(rt.pool, bp_unalloc, false, 1280u32, 720u32)
+        assert lay_unalloc.colors[0] == 0u32 && lay_unalloc.colors[1] == c3_tex
+        assert lay_unalloc.viewport_w == 640u32 && lay_unalloc.viewport_h == 360u32
+
+        // Execute frame and verify exact (fbo, w, h) before each draw, plus caller viewport restore.
+        gl_api.GlDispatch.viewport(11i32, 22i32, 800i32, 600i32)
+        pgr_t_spy_clear(log)
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(99u32))
+        assert stats.fullscreen_draws == 3u32
+        let draws_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(
+            log,
+            |mut xs: Vec<PgrTSpyEvent>| -> bool {
+                let cur_fbo: u32 = 0u32
+                let cur_w: i32 = 0i32
+                let cur_h: i32 = 0i32
+                let draw_idx: u32 = 0u32
+                let i: u64 = 0u64
+                while i < xs.len() {
+                    let e: PgrTSpyEvent = xs[i]
+                    if e.tag == PGR_SPY_BIND_FBO {
+                        cur_fbo = e.a
+                        if e.b > 0i32 && e.c > 0i32 {
+                            cur_w = e.b
+                            cur_h = e.c
+                        }
+                    } else if e.tag == PGR_SPY_VIEWPORT {
+                        cur_w = e.b
+                        cur_h = e.c
+                    } else if e.tag == PGR_SPY_DRAW_FS {
+                        if draw_idx == 0u32 && !(cur_fbo == fbo_half && cur_w == 640i32 && cur_h == 360i32) {
+                            return false
+                        }
+                        if draw_idx == 1u32 && !(cur_fbo == fbo_full && cur_w == 1280i32 && cur_h == 720i32) {
+                            return false
+                        }
+                        if draw_idx == 2u32 && !(cur_fbo == 99u32 && cur_w == 1280i32 && cur_h == 720i32) {
+                            return false
+                        }
+                        draw_idx += 1u32
+                    }
+                    i += 1u64
+                }
+                draw_idx == 3u32
+            },
+        )
+        assert draws_ok
+        let caller_vp_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(
+            s,
+            |mut st: gl_api.MockGlState| -> bool {
+                st.viewport_x == 11i32 && st.viewport_y == 22i32 && st.viewport_w == 800i32 && st.viewport_h == 600i32
+            },
+        )
+        assert caller_vp_ok
+
+        // Resize to 1920x1080: half-res colortex3 becomes 960x540 and resized depthtex0 clears to 1.0 without viewport writes.
+        pgr_t_spy_clear(log)
+        assert PassGraphRuntime.resize(mut rt, 1920u32, 1080u32)
+        assert pgr_t_spy_assert_clears_skip_viewport(log, 1u64, 0u64)
+        assert rt.pool.widths[3] == 960u32 && rt.pool.heights[3] == 540u32
+        assert rt.passes[c0_i].viewport_w == 960u32 && rt.passes[c0_i].viewport_h == 540u32
+        assert rt.passes[c1_i].viewport_w == 1920u32 && rt.passes[c1_i].viewport_h == 1080u32
+        assert rt.passes[fn_i].viewport_w == 1920u32 && rt.passes[fn_i].viewport_h == 1080u32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    std.sync.Shared.release_mutex(move log)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime.compile_graph uses stage-aware DefaultVertexFormat vertex layouts" {
+    let f_gb: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let v_ent: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() {\n    vec2 uv = gl_MultiTexCoord0.xy;\n    vec2 lm = gl_MultiTexCoord1.xy;\n    ivec2 ov = vaUV1;\n    vec3 n = gl_Normal + mc_Entity.xyz;\n    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex + vec4(uv, lm) * 0.0 + vec4(vec2(ov), 0.0, 0.0) * 0.0 + gl_Color * 0.0 + vec4(n, 0.0) * 0.0;\n}\n"
+    let v_ter: str = "#version 120\nvoid main() {\n    gl_Position = ftransform() + vec4(gl_Normal, 0.0) * 0.0 + gl_MultiTexCoord1 * 0.0 + gl_Color * 0.0;\n}\n"
+    let v_part: str = "#version 120\nvoid main() {\n    gl_Position = gl_Vertex + vec4(gl_MultiTexCoord0.xy, gl_MultiTexCoord1.xy) * 0.0 + gl_Color * 0.0;\n}\n"
+    let v_cloud: str = "#version 120\nvoid main() {\n    gl_Position = ftransform() + vec4(gl_Normal, 0.0) * 0.0 + gl_Color * 0.0 + gl_MultiTexCoord0 * 0.0;\n}\n"
+    let v_skyb: str = "#version 120\nvoid main() {\n    gl_Position = ftransform() + gl_Color * 0.0;\n}\n"
+    let v_skyt: str = "#version 120\nvoid main() {\n    gl_Position = ftransform() + gl_MultiTexCoord0 * 0.0 + gl_Color * 0.0;\n}\n"
+    let v_line: str = "#version 120\nvoid main() {\n    gl_Position = ftransform() + vec4(gl_Normal, 0.0) * 0.0 + gl_Color * 0.0;\n}\n"
+    let v_fin: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let f_fin: str = "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+
+    let db0: [i8; 8] = [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8]
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src("gbuffers_terrain", .Gbuffers, v_ter, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_entities", .Gbuffers, v_ent, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_hand", .Gbuffers, v_ent, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_block", .Gbuffers, v_ent, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_clouds", .Gbuffers, v_cloud, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_weather", .Gbuffers, v_part, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_skybasic", .Gbuffers, v_skyb, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_skytextured", .Gbuffers, v_skyt, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("gbuffers_line", .Gbuffers, v_line, f_gb, db0, 1u8, 0u16, 1u16, 0u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("final", .Final, v_fin, f_fin, [-1i8; 8], 0u8, 1u16, 0u16, 0u16, 0u8, 0u8))
+
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 1u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s = gl_api.mock_gl_new()
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 640u32, 360u32, CompileGraphOpts.core_330())
+
+        let i_ter: u64 = rt.find_pass("gbuffers_terrain") ?? 99u64
+        let i_ent: u64 = rt.find_pass("gbuffers_entities") ?? 99u64
+        let i_hnd: u64 = rt.find_pass("gbuffers_hand") ?? 99u64
+        let i_blk: u64 = rt.find_pass("gbuffers_block") ?? 99u64
+        let i_cld: u64 = rt.find_pass("gbuffers_clouds") ?? 99u64
+        let i_wth: u64 = rt.find_pass("gbuffers_weather") ?? 99u64
+        let i_skb: u64 = rt.find_pass("gbuffers_skybasic") ?? 99u64
+        let i_skt: u64 = rt.find_pass("gbuffers_skytextured") ?? 99u64
+        let i_lin: u64 = rt.find_pass("gbuffers_line") ?? 99u64
+
+        // Terrain keeps BLOCK layout (3=ivec2 aLightmap, 4=aNormal) and chunkOffset.
+        assert rt.passes[i_ter].upgraded_vsh.contains("layout(location = 3) in ivec2 aLightmap;")
+        assert rt.passes[i_ter].upgraded_vsh.contains("layout(location = 4) in vec3 aNormal;")
+        assert rt.passes[i_ter].upgraded_vsh.contains("chunkOffset")
+
+        // entities / hand / block use NEW_ENTITY layout (3=ivec2 aOverlay, 4=ivec2 aLightmap, 5=aNormal, 9=mc_Entity).
+        let ent_ids: [u64; 3] = [i_ent, i_hnd, i_blk]
+        let ei: u64 = 0u64
+        while ei < 3u64 {
+            let src: str = rt.passes[ent_ids[ei]].upgraded_vsh.clone()
+            assert src.contains("layout(location = 3) in ivec2 aOverlay;")
+            assert src.contains("layout(location = 4) in ivec2 aLightmap;")
+            assert src.contains("layout(location = 5) in vec3 aNormal;")
+            assert src.contains("layout(location = 9) in vec4 mc_Entity;")
+            assert !src.contains("chunkOffset")
+            ei += 1u64
+        }
+
+        // clouds: 0=Pos, 1=UV0, 2=Color, 3=Normal.
+        assert rt.passes[i_cld].upgraded_vsh.contains("layout(location = 1) in vec2 aUv;")
+        assert rt.passes[i_cld].upgraded_vsh.contains("layout(location = 2) in vec4 aColor;")
+        assert rt.passes[i_cld].upgraded_vsh.contains("layout(location = 3) in vec3 aNormal;")
+        assert !rt.passes[i_cld].upgraded_vsh.contains("chunkOffset")
+
+        // weather (Particle): 0=Pos, 1=UV0, 2=Color, 3=ivec2 Lightmap.
+        assert rt.passes[i_wth].upgraded_vsh.contains("layout(location = 1) in vec2 aUv;")
+        assert rt.passes[i_wth].upgraded_vsh.contains("layout(location = 2) in vec4 aColor;")
+        assert rt.passes[i_wth].upgraded_vsh.contains("layout(location = 3) in ivec2 aLightmap;")
+        assert !rt.passes[i_wth].upgraded_vsh.contains("chunkOffset")
+
+        // skybasic: 0=Pos, 1=Color.
+        assert rt.passes[i_skb].upgraded_vsh.contains("layout(location = 0) in vec3 aPosition;")
+        assert rt.passes[i_skb].upgraded_vsh.contains("layout(location = 1) in vec4 aColor;")
+        assert !rt.passes[i_skb].upgraded_vsh.contains("chunkOffset")
+
+        // skytextured: 0=Pos, 1=UV0, 2=Color.
+        assert rt.passes[i_skt].upgraded_vsh.contains("layout(location = 1) in vec2 aUv;")
+        assert rt.passes[i_skt].upgraded_vsh.contains("layout(location = 2) in vec4 aColor;")
+        assert !rt.passes[i_skt].upgraded_vsh.contains("chunkOffset")
+
+        // line: 0=Pos, 1=Color, 2=Normal.
+        assert rt.passes[i_lin].upgraded_vsh.contains("layout(location = 1) in vec4 aColor;")
+        assert rt.passes[i_lin].upgraded_vsh.contains("layout(location = 2) in vec3 aNormal;")
+        assert !rt.passes[i_lin].upgraded_vsh.contains("chunkOffset")
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

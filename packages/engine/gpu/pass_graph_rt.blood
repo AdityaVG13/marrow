@@ -1523,6 +1523,8 @@ pub fn ensure_gbuffer_alloc_plan(mut plan: TargetAllocPlan) {
 
 /// Allocates `depthtex0` and `depthtex1` (plus their helper `depth_fbo` wrappers) inside `pool`
 /// when missing, without disturbing any already-allocated `colortex` or `shadow` targets.
+/// Newly created depth textures are cleared to `1.0f32` inside `save_state`/`restore_state`
+/// without altering the active viewport so they never start at `0.0` before the first frame.
 /// Returns `true` when both `depthtex0` and `depthtex1` are live after the call.
 pub fn TargetPool.ensure_gbuffer_depth(
     mut pool: TargetPool,
@@ -1532,27 +1534,36 @@ pub fn TargetPool.ensure_gbuffer_depth(
         return false
     }
     let one_depth: u64 = pgr_tex_bytes(pool.view_w, pool.view_h, DEPTH_TARGET_BPP)
+    let created_mask: u8 = 0u8
+    let ok: bool = true
     let i: u64 = 0u64
     while i < 2u64 {
         if pool.depthtex[i] == 0u32 {
             let dtex: u32 = pgr_create_depth_tex_fmt(pool.view_w, pool.view_h, use_depth32f, false)
             if dtex == 0u32 {
-                return false
+                ok = false
+                break
             }
             let no_colors: [u32; 0] = []
             let dfbo: u32 = gl_api.GlDispatch.create_mrt_fbo(no_colors, dtex, 0i32)
             if dfbo == 0u32 {
                 gl_api.GlDispatch.delete_tex2d(dtex)
-                return false
+                ok = false
+                break
             }
+            let dbit: u8 = 1u8 << i.to_u8()
             pool.depthtex[i] = dtex
             pool.depth_fbo[i] = dfbo
-            pool.allocated_depth_mask = pool.allocated_depth_mask | (1u8 << i.to_u8())
+            pool.allocated_depth_mask = pool.allocated_depth_mask | dbit
             pool.vram_bytes = std.u64.saturating_add(pool.vram_bytes, one_depth)
+            created_mask = created_mask | dbit
         }
         i += 1u64
     }
-    true
+    if created_mask != 0u8 {
+        let _: bool = pgr_clear_depth_targets(pool, created_mask, false)
+    }
+    ok
 }
 
 /// Lazily creates and caches the primary geometry framebuffer (`pool.gbuffer_fbo`) attaching
@@ -1606,17 +1617,41 @@ pub fn TargetPool.allocate_gpu_ex(
     )
 }
 
-priv fn pgr_clear_shadow_depth(pool: TargetPool, sr: i32) -> bool needs { gl_api.GlDispatch } {
-    let has_s0: bool = pool.shadow_fbo != 0u32 && pool.shadowtex[0] != 0u32
-    let has_s1: bool = pool.shadowtex[1] != 0u32
-    if (!has_s0 && !has_s1) || sr <= 0i32 {
+priv fn pgr_clear_depth_targets(
+    pool: TargetPool,
+    depth_mask: u8,
+    clear_shadow: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    let dmask: u8 = depth_mask & PGR_DEPTH_VALID_MASK
+    let has_depth: bool = false
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let dbit: u8 = 1u8 << di.to_u8()
+        if (dmask & dbit) != 0u8 && pool.depth_fbo[di] != 0u32 && pool.depthtex[di] != 0u32 {
+            has_depth = true
+        }
+        di += 1u64
+    }
+    let has_s0: bool = clear_shadow && pool.shadow_fbo != 0u32 && pool.shadowtex[0] != 0u32
+    let has_s1: bool = clear_shadow && pool.shadowtex[1] != 0u32
+    if !has_depth && !has_s0 && !has_s1 {
         return true
     }
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
     gl_api.GlDispatch.set_depth_state(0i32, 1i32)
+    // Pass (0, 0) to skip glViewport updates during clears so GL 4.1 indexed viewports stay intact.
+    di = 0u64
+    while di < 3u64 {
+        let dbit: u8 = 1u8 << di.to_u8()
+        if (dmask & dbit) != 0u8 && pool.depth_fbo[di] != 0u32 && pool.depthtex[di] != 0u32 {
+            gl_api.GlDispatch.bind_fbo(pool.depth_fbo[di], 0i32, 0i32)
+            gl_api.GlDispatch.clear_depth(1.0f32)
+        }
+        di += 1u64
+    }
     if has_s0 {
-        gl_api.GlDispatch.bind_fbo(pool.shadow_fbo, sr, sr)
+        gl_api.GlDispatch.bind_fbo(pool.shadow_fbo, 0i32, 0i32)
         gl_api.GlDispatch.clear_depth(1.0f32)
     }
     if has_s1 {
@@ -1625,7 +1660,7 @@ priv fn pgr_clear_shadow_depth(pool: TargetPool, sr: i32) -> bool needs { gl_api
         if s1_fbo == 0u32 {
             return false
         }
-        gl_api.GlDispatch.bind_fbo(s1_fbo, sr, sr)
+        gl_api.GlDispatch.bind_fbo(s1_fbo, 0i32, 0i32)
         gl_api.GlDispatch.clear_depth(1.0f32)
         gl_api.GlDispatch.delete_fbo(s1_fbo)
     }
@@ -1637,9 +1672,9 @@ priv fn pgr_clear_shadow_depth(pool: TargetPool, sr: i32) -> bool needs { gl_api
 /// `depth_opts.hardware_pcf` (linear filtering on `shadowtex0..1`). Depth and shadow
 /// textures are created via `GlDispatch.create_depth_tex2d` with white `[1, 1, 1, 1]`
 /// `GL_CLAMP_TO_BORDER` borders so out-of-frustum lookups read lit `1.0`. Any newly
-/// allocated `shadowtex0` and `shadowtex1` targets are cleared to `1.0f32` inside
-/// `save_state`/`restore_state` with depth writes enabled so unrendered shadow maps
-/// sample as unshadowed rather than `0.0`.
+/// allocated `depthtex0..2`, `shadowtex0`, and `shadowtex1` targets are cleared to `1.0f32`
+/// inside a single `save_state`/`restore_state` with depth writes enabled and no viewport
+/// mutation so unrendered depth and shadow maps start at far `1.0` rather than `0.0`.
 pub fn TargetPool.allocate_gpu_with_depth_opts(
     mut pool: TargetPool,
     plan: TargetAllocPlan,
@@ -1756,10 +1791,11 @@ pub fn TargetPool.allocate_gpu_with_depth_opts(
                 return false
             }
         }
-        if !pgr_clear_shadow_depth(pool, sr.to_i32()) {
-            TargetPool.destroy_gpu(mut pool)
-            return false
-        }
+    }
+    let clear_shadow: bool = plan.shadow_mask != 0u8 && plan.shadow_res > 0u32
+    if !pgr_clear_depth_targets(pool, plan.depth_mask, clear_shadow) {
+        TargetPool.destroy_gpu(mut pool)
+        return false
     }
 
     if pool.iris_ubo == 0u32 {
@@ -2026,7 +2062,8 @@ pub fn TargetPool.clear_aux_colortex(
                 if pool.main_tex[i] != 0u32 {
                     let fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, false)
                     if fbo != 0u32 {
-                        gl_api.GlDispatch.bind_fbo(fbo, w, h)
+                        // glClear ignores glViewport; pass (0, 0) to leave the viewport untouched.
+                        gl_api.GlDispatch.bind_fbo(fbo, 0i32, 0i32)
                         gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
                         cleared_mask = cleared_mask | bit
                     }
@@ -2034,7 +2071,7 @@ pub fn TargetPool.clear_aux_colortex(
                 if pool.alt_tex[i] != 0u32 {
                     let afbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, true)
                     if afbo != 0u32 {
-                        gl_api.GlDispatch.bind_fbo(afbo, w, h)
+                        gl_api.GlDispatch.bind_fbo(afbo, 0i32, 0i32)
                         gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
                         cleared_mask = cleared_mask | bit
                     }
@@ -4620,13 +4657,13 @@ pub fn build_mrt_layout(
             colors[s.to_u64()] = th
             if th != 0u32 {
                 color_end = s + 1u8
-            }
-            if !found_size && !bplan.writes_shadow_color && b.colortex_idx < 16u8 {
-                let ci: u64 = b.colortex_idx.to_u64()
-                if pool.widths[ci] > 0u32 && pool.heights[ci] > 0u32 {
-                    vw = pool.widths[ci]
-                    vh = pool.heights[ci]
-                    found_size = true
+                if !found_size && !bplan.writes_shadow_color && b.colortex_idx < 16u8 {
+                    let ci: u64 = b.colortex_idx.to_u64()
+                    if pool.widths[ci] > 0u32 && pool.heights[ci] > 0u32 {
+                        vw = pool.widths[ci]
+                        vh = pool.heights[ci]
+                        found_size = true
+                    }
                 }
             }
         }
@@ -6811,7 +6848,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
 /// Compiles `graph` into OpenGL Core shader programs and allocates lazy render targets
 /// for `(view_w, view_h)`.
 ///
-/// Runs `glsl.upgrade_to_core` on every vertex, fragment, and optional geometry stage,
+/// Runs `glsl.upgrade_to_core_for_stage` on every vertex, fragment, and optional geometry stage,
 /// binds extracted `layout(binding = N)` and declared sampler uniforms once at link time
 /// (zero per-frame string lookups), parses `colortexNClear` / `colortexNClearColor`
 /// directives, and optionally generates a deterministic procedural `noisetex`.
@@ -6920,7 +6957,7 @@ pub fn PassGraphRuntime.compile_graph(
                 strip_layout_binding: opts.strip_layout_binding,
                 is_fullscreen_pass: is_fs,
             }
-            let v_res: glsl.UpgradeResult = glsl.upgrade_to_core(pass.vertex_src, .Vertex, uopts)
+            let v_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(pass.vertex_src, pass.stage, .Vertex, uopts)
             v_res.source = finalize_upgraded_glsl_core(v_res.source, .Vertex, is_fs, opts.target_glsl_version)
             let f_uopts: glsl.UpgradeOpts = glsl.UpgradeOpts {
                 target_version: opts.target_glsl_version,
@@ -6928,7 +6965,7 @@ pub fn PassGraphRuntime.compile_graph(
                 strip_layout_binding: opts.strip_layout_binding,
                 is_fullscreen_pass: false,
             }
-            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core(pass.fragment_src, .Fragment, f_uopts)
+            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(pass.fragment_src, pass.stage, .Fragment, f_uopts)
             f_res.source = finalize_upgraded_glsl_core(f_res.source, .Fragment, false, opts.target_glsl_version)
 
             let wi: u64 = 0u64
@@ -6953,7 +6990,7 @@ pub fn PassGraphRuntime.compile_graph(
                     strip_layout_binding: opts.strip_layout_binding,
                     is_fullscreen_pass: false,
                 }
-                let g_res: glsl.UpgradeResult = glsl.upgrade_to_core(gsrc, .Geometry, g_uopts)
+                let g_res: glsl.UpgradeResult = glsl.upgrade_to_core_for_stage(gsrc, pass.stage, .Geometry, g_uopts)
                 wi = 0u64
                 while wi < g_res.warnings.len() {
                     rt.warnings.push(g_res.warnings[wi].clone())
