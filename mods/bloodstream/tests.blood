@@ -1647,6 +1647,11 @@ priv fn bs_t_assert_all_zero_124(buf: [u8; 124]) {
 }
 
 @budget(max_heap_allocs: 0)
+priv fn zero_alloc_wants_vanilla_clouds_suppressed(st: BloodstreamState) -> bool {
+    bs_wants_vanilla_clouds_suppressed(st)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn zero_alloc_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     bs_export_shader_state_wire(st)
 }
@@ -1775,40 +1780,46 @@ test "bs_export_shader_state_wire packs 124B LE layout for off, active, preceden
 test "bs_apply_msfu_config_hex validates, stores, preserves prior on failure, and is zero-alloc" {
     let st: BloodstreamState = BloodstreamState.new()
     assert !bs_has_pending_msfu(st)
+    assert !st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 0i32
     assert !bs_apply_msfu_config_hex(mut st, "")
     assert !bs_apply_msfu_config_hex(mut st, "deadbeef")
     assert !bs_has_pending_msfu(st)
+    assert !st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 0i32
 
     let pkt1: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 5i32)
     let hex1: str = std.enc.hex_str(pkt1)
     assert hex1.len() == 1984u64
     assert zero_alloc_apply_msfu_config_hex(mut st, hex1)
     assert bs_has_pending_msfu(st)
+    assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == -1i32
     let stored1: [u8; 992] = bs_pending_msfu_bytes(st)
     assert std.bytes.eq(stored1, pkt1)
     let .Some((_, dim1)) = gpu.parse_msfu_uniforms(stored1) else { assert false; return }
     assert dim1 == -1i32
 
-    // Bad magic or bad version returns false and preserves pkt1.
+    // Bad magic or bad version returns false and preserves pkt1 on st and pass_rt.
     let bad_pkt: [u8; 992] = pkt1
     wire.put_u32_le(mut bad_pkt, gpu.MSFU_OFF_MAGIC, 0x1234_5678u32)
     let bad_hex: str = std.enc.hex_str(bad_pkt)
     assert !zero_alloc_apply_msfu_config_hex(mut st, bad_hex)
     assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt1)
+    assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == -1i32
 
     let bad_ver: [u8; 992] = pkt1
     wire.put_u16_le(mut bad_ver, gpu.MSFU_OFF_VERSION, 2u16)
     assert !bs_apply_msfu_config_hex(mut st, std.enc.hex_str(bad_ver))
     assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt1)
+    assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == -1i32
 
-    // Uppercase hex with a new dimension succeeds and replaces pkt1.
+    // Uppercase hex with a new dimension succeeds and replaces pkt1 on st and pass_rt.
     let pkt2: [u8; 992] = bs_t_make_valid_msfu_pkt(1i32, 2i32)
     let hex2_upper: str = std.enc.hex_str_in(pkt2, std.enc.Case.Upper)
     assert zero_alloc_apply_msfu_config_hex(mut st, hex2_upper)
+    assert st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 1i32
     let .Some((_, dim2)) = gpu.parse_msfu_uniforms(bs_pending_msfu_bytes(st)) else { assert false; return }
     assert dim2 == 1i32
 
-    // destroy() clears the stored MSFU packet.
+    // destroy() clears the stored MSFU packet and pass_rt staging state.
     let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
     defer gl_api.mock_gl_close(move mock)
     provide { gl_api.MockGlDispatch(mock) } {
@@ -1816,6 +1827,7 @@ test "bs_apply_msfu_config_hex validates, stores, preserves prior on failure, an
     }
     assert gl_api.mock_gl_is_clean(mock)
     assert !bs_has_pending_msfu(st)
+    assert !st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 0i32
     assert wire.get_u32_le(bs_pending_msfu_bytes(st), gpu.MSFU_OFF_MAGIC) == 0u32
 }
 
@@ -2223,4 +2235,189 @@ test "drawer pins ZIP packs right below Off, resets scroll on open/new scan, and
         })
         assert v2_layer_ok
     }
+}
+priv fn bs_t_make_zip_with_props(props: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: [u8] = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: [u8] = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let pbytes: [u8] = props
+    try {
+        w.add_file("shaders/final.vsh", vsh, false)?
+        w.add_file("shaders/final.fsh", fsh, false)?
+        if pbytes.len() > 0u64 {
+            w.add_file("shaders/shaders.properties", pbytes, false)?
+        }
+    } catch {
+        _e => assert false,
+    }
+    w.finish()
+}
+
+test "bs_wants_vanilla_clouds_suppressed and wire flag bit 3 track parsed clouds = off with zero allocs" {
+    assert BS_SHADER_FLAG_SUPPRESS_CLOUDS == 8u8
+    assert BS_SHADER_FLAG_SUPPRESS_CLOUDS == (1u8 << 3u8)
+
+    let st: BloodstreamState = BloodstreamState.new()
+    assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+    assert (zero_alloc_export_shader_state_wire(st)[1u64] & BS_SHADER_FLAG_SUPPRESS_CLOUDS) == 0u8
+
+    // Built-in preset stays false.
+    st.active_pack = 3u32
+    assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+    assert zero_alloc_export_shader_state_wire(st)[1u64] == 0u8
+    st.active_pack = 0u32
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+
+    // Compiled CPU-only pack with clouds = off stays false until pass_rt.ready is true.
+    let zip_off: Vec<u8> = bs_t_make_zip_with_props("clouds = off\n")
+    assert load_and_select_zip_pack(mut st, "VanillaCloudsPack", "shaderpacks/VanillaCloudsPack.zip", zip_off.view_of(), 0i32, opts, cfg) is .Ok(_)
+    assert !st.pass_rt.ready
+    assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+    assert zero_alloc_export_shader_state_wire(st)[1u64] == 0u8
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        // Active ready pack with clouds = off sets suppression and wire byte 1 bit 3.
+        assert activate_zip_pack_gpu(mut st, "VanillaCloudsPack", "shaderpacks/VanillaCloudsPack.zip", zip_off.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        assert st.pass_rt.ready
+        assert zero_alloc_wants_vanilla_clouds_suppressed(st)
+        let w_off: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert w_off.len() == BS_SHADER_STATE_WIRE_BYTES
+        assert w_off[0u64] == 1u8
+        assert w_off[1u64] == BS_SHADER_FLAG_SUPPRESS_CLOUDS
+
+        // Switching to a built-in preset or Off clears suppression even before teardown.
+        select_pack_logical(mut st, 2u32, true, true)
+        assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+        assert zero_alloc_export_shader_state_wire(st)[1u64] == 0u8
+        select_pack_logical(mut st, 0u32, true, true)
+        assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+        assert zero_alloc_export_shader_state_wire(st)[1u64] == 0u8
+
+        // clouds = default, fast, fancy, and absent all stay false (and never depend on pack name).
+        let non_off_cases: [(str, str); 4] = [
+            ("NoCloudsDefault", "clouds = default\n"),
+            ("NoCloudsFast", "clouds = fast\n"),
+            ("NoCloudsFancy", "clouds = fancy\n"),
+            ("NoCloudsAbsent", ""),
+        ]
+        let i: u64 = 0u64
+        while i < non_off_cases.len() {
+            let (name, props): (str, str) = non_off_cases[i]
+            let z: Vec<u8> = bs_t_make_zip_with_props(props)
+            assert activate_zip_pack_gpu(mut st, name, "shaderpacks/${name}.zip", z.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+            assert st.pass_rt.ready
+            assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+            let w_on: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+            assert w_on[0u64] == 1u8
+            assert w_on[1u64] == 0u8
+            i += 1u64
+        }
+
+        // Re-activating clouds = off toggles byte 1 bit 3 back on.
+        assert activate_zip_pack_gpu(mut st, "VanillaCloudsPack", "shaderpacks/VanillaCloudsPack.zip", zip_off.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        assert zero_alloc_wants_vanilla_clouds_suppressed(st)
+        assert zero_alloc_export_shader_state_wire(st)[1u64] == BS_SHADER_FLAG_SUPPRESS_CLOUDS
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+    assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
+}
+
+test "on_world_post replays pending MSFU into pass_rt across activation and clears pending flag" {
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let st: BloodstreamState = BloodstreamState.new()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("mc/shaderpacks")?
+        std.sys.Fs.write_atomic("mc/shaderpacks/MsfuPack.zip", raw_zip.view_of())?
+        let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        assert register_zip_pack(mut st, "MsfuPack", "mc/shaderpacks/MsfuPack.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        assert select_zip_pack(mut st, 0u32, true)
+
+        // Apply MSFU before on_world_post initializes pass_rt (init clears rt.msfu_pending,
+        // so on_world_post must replay st.pending_msfu_bytes before execute_with_targets).
+        let pkt_nether: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 3i32)
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_nether))
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending && st.pass_rt.dimension_id == -1i32
+
+        let _: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready
+        assert !bs_has_pending_msfu(st)
+        assert !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == -1i32
+
+        // Applying a second MSFU packet while ready flows into the next execution.
+        let pkt_end: [u8; 992] = bs_t_make_valid_msfu_pkt(1i32, 6i32)
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_end))
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending && st.pass_rt.dimension_id == 1i32
+        let _: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !bs_has_pending_msfu(st)
+        assert !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == 1i32
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "on_hud_ui registers HUD exclusion rect only when drawer is open" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    let st: BloodstreamState = BloodstreamState.new()
+    let ctx: ui.UiContext = ui.UiContext.new()
+
+    // Closed drawer pushes zero exclusions.
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert ui.exclusions(ctx).count == 0u32
+    assert ctx.popover_rects.len() == 0u64
+
+    // Open drawer at 1280x720 (2x) pushes one exclusion rect matching drawer bounds.
+    st.drawer_open = true
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    let ex2 = ui.exclusions(ctx)
+    assert ex2.count == 1u32
+    assert near_f32(ex2.rects[0u64].x, 902.0f32, 0.01f32)
+    assert near_f32(ex2.rects[0u64].y, 10.0f32, 0.01f32)
+    assert near_f32(ex2.rects[0u64].w, 368.0f32, 0.01f32)
+    assert near_f32(ex2.rects[0u64].h, 682.0f32, 0.01f32)
+    assert ctx.popover_rects.len() >= 1u64
+
+    // Open drawer at 640x360 (1x) updates the exclusion rect to logical bounds.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    let ex1 = ui.exclusions(ctx)
+    assert ex1.count == 1u32
+    assert near_f32(ex1.rects[0u64].x, 451.0f32, 0.01f32)
+    assert near_f32(ex1.rects[0u64].y, 5.0f32, 0.01f32)
+    assert near_f32(ex1.rects[0u64].w, 184.0f32, 0.01f32)
+    assert near_f32(ex1.rects[0u64].h, 341.0f32, 0.01f32)
+
+    // Closing the drawer removes the exclusion rect on the next frame.
+    st.drawer_open = false
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert ui.exclusions(ctx).count == 0u32
 }

@@ -2060,6 +2060,10 @@ pub fn on_world_post(
                 }
             }
         }
+        if bs_has_pending_msfu(st) {
+            let _: bool = pr_apply_msfu_bytes(mut st.pass_rt, st.pending_msfu_bytes)
+            st.has_pending_msfu = false
+        }
         let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
         let uses_wrap_zip: bool = main_fbo == 0u32 && main_color != 0u32
         let target_fbo_zip: u32 = if uses_wrap_zip && g.wrap_fbo != 0u32 { g.wrap_fbo } else { main_fbo }
@@ -3245,6 +3249,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         return .None
     }
     ui.push_popover_rect(mut ctx, drawer_r)
+    ui.register_exclusion(mut ctx, drawer_r)
 
     let inner_x: f32 = px + s * 5.0f32
     let inner_w: f32 = drawer_w - s * 10.0f32
@@ -3378,6 +3383,23 @@ pub const BS_SHADER_STATE_WIRE_BYTES: u64 = 124u64
 /// Dense stage-program table length matching `ShaderGbufferBridge.STAGE_TABLE_SIZE`.
 pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
 
+/// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active external `.zip` shaderpack
+/// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`).
+pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = 8u8
+
+/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
+/// and its parsed `shaders/shaders.properties` sets `clouds = off`.
+/// Performs zero heap allocations.
+pub fn bs_wants_vanilla_clouds_suppressed(st: BloodstreamState) -> bool {
+    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
+        return false
+    }
+    match st.active_compiled_pack {
+        .Some(cp) => cp.graph.props.clouds == glsl.CloudsMode.Off,
+        .None => false,
+    }
+}
+
 priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
     if v > 0x7FFF_FFFFu32 { 0i32 } else { v.to_i32() }
 }
@@ -3412,7 +3434,7 @@ priv fn bs_stage_wire_index(stage: str) -> u64 {
 
 /// Packs Bloodstream's active external `.zip` shaderpack GPU state into the canonical
 /// `124`-byte little-endian `QUERY_SHADER_STATE` wire layout:
-/// `enabled: u8` (`0`), `flags: u8` (`1`, reserved `0`), `shadow_res: u16` (`2..4`),
+/// `enabled: u8` (`0`), `flags: u8` (`1`, bit 3 = `BS_SHADER_FLAG_SUPPRESS_CLOUDS`), `shadow_res: u16` (`2..4`),
 /// `gbuffer_fbo: i32` (`4..8`), `shadow_fbo: i32` (`8..12`), `depthtex1: i32` (`12..16`),
 /// and `stage_programs[27]: i32` (`16..124`, indexed by `ShaderGbufferBridge.STAGE_*`).
 ///
@@ -3425,7 +3447,11 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
         return out
     }
     out[0u64] = 1u8
-    out[1u64] = 0u8
+    out[1u64] = if bs_wants_vanilla_clouds_suppressed(st) {
+        BS_SHADER_FLAG_SUPPRESS_CLOUDS
+    } else {
+        0u8
+    }
     let sres_u16: u16 = if st.pass_rt.pool.shadow_res > 0xFFFFu32 {
         0xFFFFu16
     } else {
@@ -3468,10 +3494,12 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
 }
 
 /// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
-/// (`1,984` hexadecimal ASCII characters) and stores the decoded bytes on `st` for
-/// forwarding into `pass_runner`. Returns `false` without mutating any previously stored
-/// packet when `hex` has the wrong length, contains a non-hex byte, or fails
-/// `gpu.parse_msfu_uniforms` header/payload validation. Performs zero heap allocations.
+/// (`1,984` hexadecimal ASCII characters), stages it onto `st.pass_rt` via
+/// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `on_world_post`
+/// replays them if `pass_rt` initializes or resizes before execution. Returns `false`
+/// without mutating any previously stored packet or `st.pass_rt` when `hex` has the
+/// wrong length, contains a non-hex byte, or fails `gpu.parse_msfu_uniforms`
+/// header/payload validation. Performs zero heap allocations.
 pub fn bs_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
     let raw: [u8] = hex
     if raw.len() != gpu.MSFU_TOTAL_BYTES * 2u64 {
@@ -3485,7 +3513,7 @@ pub fn bs_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
         decoded[i] = (hi << 4u8) | lo
         i += 1u64
     }
-    if gpu.parse_msfu_uniforms(decoded) is .None {
+    if !pr_apply_msfu_bytes(mut st.pass_rt, decoded) {
         return false
     }
     st.pending_msfu_bytes = decoded
