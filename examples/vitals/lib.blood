@@ -8,6 +8,13 @@ pub const WINDOW_FRAMES: u32 = 120u32
 /// Exact serialized byte length of `VitalsState` for live hot reload.
 pub const SERIALIZED_BYTES: u32 = 516u32
 
+/// Configuration key enabling the `XYZ: <x> / <y> / <z>` coordinate line beneath
+/// the Vitals summary (`"true"` / `"1"`, default `false`).
+pub const SHOW_COORDS_CFG_KEY: str = "vitals.show_coords"
+
+priv const FLAG_SHOW_COORDS: u32 = 1u32 << 5u32
+priv const MAX_COORD_BLOCK: f64 = 30000000.0f64
+
 priv const STATE_MAGIC: u32 = 0x56544C31u32
 priv const WARMUP_FRAMES: u32 = 4u32
 priv const COL_TEXT: u32 = 0xF0F2F7FFu32
@@ -40,16 +47,100 @@ pub struct VitalsState {
     pub boot_us: u64
     /// Number of initial warmup frames skipped before recording into `samples_ms`.
     pub warmup_frames: u32
+    /// Whether the `XYZ: <x> / <y> / <z>` coordinate line renders when in-world (`false` by default).
+    pub show_coords: bool = false
+    /// Whether `last_pos` reflects an active in-world player position (`false` on menus).
+    pub in_world: bool = false
+    /// Most recent world-space player position supplied via `set_coords` for SDK v2 HUD rendering.
+    pub last_pos: marrow.Vec3d
 }
 
-/// Creates a visible, collapsed `VitalsState` with an empty sample ring.
+/// Creates a visible, collapsed `VitalsState` with an empty sample ring and `show_coords = false`.
 pub fn VitalsState.new() -> VitalsState {
     VitalsState {
         visible: true, expanded: false, samples_ms: [0.0f32; 120],
         sample_head: 0u32, sample_count: 0u32, fps_ewma: 0.0f32,
         p95_ms: 0.0f32, p1_low_fps: 0.0f32, boot_us: 0u64,
-        warmup_frames: 0u32,
+        warmup_frames: 0u32, show_coords: false, in_world: false,
+        last_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
     }
+}
+
+priv fn eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn parse_bool_cfg(raw: str) -> bool {
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    trimmed == "1"
+        || eq_ascii_icase(b, "true")
+        || eq_ascii_icase(b, "on")
+        || eq_ascii_icase(b, "yes")
+}
+
+priv fn pos_is_finite(pos: marrow.Vec3d) -> bool {
+    std.f64.is_finite(pos.x) && std.f64.is_finite(pos.y) && std.f64.is_finite(pos.z)
+}
+
+priv fn floor_coord_i64(v: f64) -> i64 {
+    if !std.f64.is_finite(v) { return 0i64 }
+    let clamped: f64 = if v < -MAX_COORD_BLOCK {
+        -MAX_COORD_BLOCK
+    } else if v > MAX_COORD_BLOCK {
+        MAX_COORD_BLOCK
+    } else {
+        v
+    }
+    std.f64.floor(clamped).to_i64()
+}
+
+/// Formats a world-space position into the crisp Minecraft block-coordinate line
+/// `"XYZ: <x> / <y> / <z>"` using floored integer coordinates clamped to `[-30000000, 30000000]`.
+pub fn format_coords(pos: marrow.Vec3d) -> str {
+    "XYZ: ${floor_coord_i64(pos.x)} / ${floor_coord_i64(pos.y)} / ${floor_coord_i64(pos.z)}"
+}
+
+/// Updates the cached in-world flag and player position on `st`. Performs zero heap allocations.
+pub fn set_coords(mut st: VitalsState, in_world: bool, pos: marrow.Vec3d) {
+    if in_world && pos_is_finite(pos) {
+        st.in_world = true
+        st.last_pos = pos
+    } else {
+        st.in_world = false
+        st.last_pos = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }
+}
+
+/// Loads `SHOW_COORDS_CFG_KEY` (`"vitals.show_coords"`) from `marrow.Host.cfg` when set.
+pub fn load_config(mut st: VitalsState) needs { marrow.Host } {
+    let raw: str = marrow.Host.cfg(SHOW_COORDS_CFG_KEY, "")
+    if raw.len() > 0u64 {
+        st.show_coords = parse_bool_cfg(raw)
+    }
+}
+
+priv fn resolve_host_coords(mut st: VitalsState) -> Option<marrow.Vec3d> needs { marrow.Host } {
+    load_config(mut st)
+    if !st.show_coords {
+        return .None
+    }
+    let pos: marrow.Vec3d = marrow.Host.pos()
+    if !pos_is_finite(pos) {
+        return .None
+    }
+    let active: bool = st.in_world
+        || marrow.Host.world_time() > 0i64
+        || pos.x != 0.0f64
+        || pos.y != 0.0f64
+        || pos.z != 0.0f64
+    if active { .Some(pos) } else { .None }
 }
 
 priv fn clamp_count(c: u32) -> u32 {
@@ -283,15 +374,20 @@ priv fn collect_top_mods(mods: u32, mut top_slot: [u32; 4], mut top_us: [u32; 4]
 /// card via `marrow.Ui` (used by `SimHost` tests and generic `marrow.Ui` hosts).
 pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
     if !st.visible { return }
+    let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let mods: u32 = marrow.Host.mod_count()
     let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
     let unit: str = if mods == 1u32 { "mod" } else { "mods" }
     let summary: str = "${round_u32(st.fps_ewma)} FPS · ${fmt_tenths(ms_avg)} ms · ${mods} ${unit}"
 
-    let _: bool = marrow.Ui.panel("vitals.capsule", "", marrow.rect(8.0f32, 8.0f32, 224.0f32, 22.0f32))
+    let plate_h: f32 = if coords_opt is .Some(_) { 34.0f32 } else { 22.0f32 }
+    let _: bool = marrow.Ui.panel("vitals.capsule", "", marrow.rect(8.0f32, 8.0f32, 224.0f32, plate_h))
     marrow.Ui.text("vitals.summary", summary, 14.0f32, 15.0f32, COL_TEXT)
     if marrow.Ui.button("vitals.more", if st.expanded { "[-]" } else { "[+]" }, marrow.rect(200.0f32, 10.0f32, 28.0f32, 18.0f32)) {
         st.expanded = !st.expanded
+    }
+    if coords_opt is .Some(pos) {
+        marrow.Ui.text("vitals.coords", format_coords(pos), 14.0f32, 27.0f32, COL_TEXT_STATS)
     }
     if !st.expanded { return }
 
@@ -299,24 +395,28 @@ pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
     let top_us: [u32; 4] = [0u32; 4]
     let top_n: u64 = collect_top_mods(mods, mut top_slot, mut top_us)
 
-    let _: bool = marrow.Ui.panel("vitals.card", "", marrow.rect(8.0f32, 34.0f32, 240.0f32, 86.0f32 + top_n.to_f32() * 14.0f32))
+    let card_y: f32 = 8.0f32 + plate_h + 4.0f32
+    let _: bool = marrow.Ui.panel("vitals.card", "", marrow.rect(8.0f32, card_y, 240.0f32, 86.0f32 + top_n.to_f32() * 14.0f32))
     let ordered: [f32; 120] = [0.0f32; 120]
     let n: u64 = collect_ordered_samples(st, mut ordered)
-    marrow.Ui.plot("vitals.spark", ordered[0u64..n], marrow.rect(14.0f32, 40.0f32, 228.0f32, 38.0f32), fps_color(st))
+    marrow.Ui.plot("vitals.spark", ordered[0u64..n], marrow.rect(14.0f32, card_y + 6.0f32, 228.0f32, 38.0f32), fps_color(st))
 
     let boot: str = format_boot_us(st.boot_us)
-    marrow.Ui.text("vitals.stats", "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}", 14.0f32, 86.0f32, COL_TEXT_STATS)
+    marrow.Ui.text("vitals.stats", "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}", 14.0f32, card_y + 52.0f32, COL_TEXT_STATS)
     for r in 0u64..top_n {
         let id: str = marrow.Host.mod_id(top_slot[r])
         let label: str = if id.is_empty() { "slot ${top_slot[r]}" } else { id }
-        marrow.Ui.text("vitals.mod.${r}", "${label} · ${top_us[r]} µs", 14.0f32, 106.0f32 + r.to_f32() * 14.0f32, if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC })
+        marrow.Ui.text("vitals.mod.${r}", "${label} · ${top_us[r]} µs", 14.0f32, card_y + 72.0f32 + r.to_f32() * 14.0f32, if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC })
     }
 }
 
 /// Draws the tight, auto-sized Jade/F3-style multi-color HUD plate directly onto
 /// `ui.UiContext` on the integer pixel grid (no rounded corners, no toggle switch).
+/// When `vitals.show_coords` (`st.show_coords`) is `false` or the client is not in-world,
+/// the rendered plate and nodes stay byte-identical to the single-line summary.
 pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host } {
     if !st.visible { return }
+    let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let s: f32 = ui.ui_scale(ctx)
     let mods: u32 = marrow.Host.mod_count()
     let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
@@ -337,13 +437,27 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     let pad_x: f32 = s * 5.0f32
     let gap: f32 = s * 3.0f32
     let plate_w: f32 = std.f32.floor(pad_x + text_w + gap + chip_w + s * 3.0f32 + 0.5f32)
-    let plate_h: f32 = 15.0f32 * s
+    let top_h: f32 = 15.0f32 * s
+    let plate_h: f32 = top_h
+    let coords_str: str = ""
+    let coords_w: f32 = 0.0f32
+    let coords_step: f32 = 0.0f32
+    let show_line: bool = false
+    if coords_opt is .Some(pos) {
+        coords_str = format_coords(pos)
+        coords_w = ui.measure_text(coords_str, s)
+        let need_w: f32 = std.f32.floor(pad_x + coords_w + pad_x + 0.5f32)
+        if need_w > plate_w { plate_w = need_w }
+        coords_step = snap_px(11.0f32 * s)
+        plate_h = snap_px(top_h + coords_step)
+        show_line = true
+    }
     let px: f32 = 8.0f32
     let py: f32 = 8.0f32
 
     let _: bool = ui.panel(mut ctx, "vitals.capsule", "", marrow.rect(px, py, plate_w, plate_h))
     let tx: f32 = px + pad_x
-    let ty: f32 = std.f32.floor(py + (plate_h - ui.FONT_CAP_H * s) * 0.5f32 + 0.5f32)
+    let ty: f32 = std.f32.floor(py + (top_h - ui.FONT_CAP_H * s) * 0.5f32 + 0.5f32)
     ui.draw_text_shadow(mut ctx, fps_str, tx, ty, s, fps_color(st))
     ui.draw_text_shadow(mut ctx, sep_str, tx + w_fps, ty, s, COL_SEP)
     ui.draw_text_shadow(mut ctx, ms_str, tx + w_fps + w_sep, ty, s, COL_TEXT)
@@ -351,11 +465,21 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     ui.draw_text_shadow(mut ctx, mod_str, tx + w_fps + w_sep + w_ms + w_sep, ty, s, COL_TEXT_SEC)
     ui.record_text_node(mut ctx, "vitals.summary", summary, marrow.rect(tx, ty, text_w, ui.FONT_LINE_H * s))
 
-    let chip_x: f32 = tx + text_w + gap
+    let chip_x: f32 = if show_line {
+        snap_px(px + plate_w - s * 3.0f32 - chip_w)
+    } else {
+        tx + text_w + gap
+    }
     let chip_y: f32 = py + s * 2.0f32
-    let chip_h: f32 = plate_h - s * 4.0f32
+    let chip_h: f32 = top_h - s * 4.0f32
     if ui.compact_button(mut ctx, "vitals.more", chip, marrow.rect(chip_x, chip_y, chip_w, chip_h)) {
         st.expanded = !st.expanded
+    }
+    if show_line {
+        let cy: f32 = snap_px(ty + coords_step)
+        let cx_snap: f32 = snap_px(tx)
+        ui.draw_text_shadow(mut ctx, coords_str, cx_snap, cy, s, COL_TEXT_STATS)
+        ui.record_text_node(mut ctx, "vitals.coords", coords_str, marrow.rect(cx_snap, cy, snap_px(coords_w), snap_px(ui.FONT_LINE_H * s)))
     }
     if !st.expanded { return }
 
@@ -419,6 +543,7 @@ pub fn serialize(st: VitalsState, mut out: [u8]) -> u32 {
     let flags: u32 = (if st.visible { 1u32 } else { 0u32 })
         | (if st.expanded { 2u32 } else { 0u32 })
         | ((warmup & 0x7u32) << 2u32)
+        | (if st.show_coords { FLAG_SHOW_COORDS } else { 0u32 })
     std.bytes.store_u32_le_slice(mut out, 0u64, STATE_MAGIC)
     std.bytes.store_u32_le_slice(mut out, 4u64, flags)
     std.bytes.store_u32_le_slice(mut out, 8u64, st.sample_head % WINDOW_FRAMES)
@@ -437,6 +562,7 @@ pub fn deserialize(mut st: VitalsState, data: [u8]) {
     let flags: u32 = std.bytes.load_u32_le(data, 4u64)
     st.visible = (flags & 1u32) != 0u32
     st.expanded = (flags & 2u32) != 0u32
+    st.show_coords = (flags & FLAG_SHOW_COORDS) != 0u32
     st.sample_head = std.bytes.load_u32_le(data, 8u64) % WINDOW_FRAMES
     st.sample_count = clamp_count(std.bytes.load_u32_le(data, 12u64))
     let raw_warmup: u32 = (flags >> 2u32) & 0x7u32
@@ -807,4 +933,75 @@ test "vitals_sparkline_contiguous_zero_gaps_and_exact_boot_and_percentiles" {
         assert prev_end == ix + iw
     }
     marrow.sim_close(move sim)
+}
+
+test "vitals_show_coords_default_off_byte_identical_and_in_world_line" {
+    assert format_coords(marrow.Vec3d { x: 12.9f64, y: 64.0f64, z: -0.2f64 }) == "XYZ: 12 / 64 / -1"
+    assert format_coords(marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }) == "XYZ: 0 / 0 / 0"
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 12.9f64, y: 64.0f64, z: -0.2f64 }
+        s.world_time = 200i64
+    })
+
+    // Default show_coords == false emits identical bytes with or without coordinates.
+    let st_off: VitalsState = VitalsState.new()
+    assert !st_off.show_coords
+    record_frame(mut st_off, 1.0f32 / 60.0f32)
+    let ctx_off: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_off, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx_off, "vitals")
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st_off, mut ctx_off) }
+    ui.assemble_layers(mut ctx_off)
+    assert ctx_off.nodes.len() == 3u64
+    assert ctx_off.nodes[0u64].bounds.h == 15.0f32
+
+    // Compare byte-for-byte against a title-screen host (world_time == 0, pos == origin).
+    let sim_menu = marrow.sim_new()
+    defer marrow.sim_close(move sim_menu)
+    let st_menu: VitalsState = VitalsState.new()
+    record_frame(mut st_menu, 1.0f32 / 60.0f32)
+    let ctx_menu: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_menu, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx_menu, "vitals")
+    provide { marrow.SimHost(sim_menu) } { on_hud_ui(mut st_menu, mut ctx_menu) }
+    ui.assemble_layers(mut ctx_menu)
+    assert std.bytes.eq(ctx_off.inst_bytes.view_of(), ctx_menu.inst_bytes.view_of())
+
+    // Title-screen host stays single-line even when vitals.show_coords is true.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_menu, |mut s: marrow.SimState| {
+        let _ = s.config.insert(SHOW_COORDS_CFG_KEY.clone(), "true")
+    })
+    let ctx_menu_on: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_menu_on, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx_menu_on, "vitals")
+    provide { marrow.SimHost(sim_menu) } { on_hud_ui(mut st_menu, mut ctx_menu_on) }
+    ui.assemble_layers(mut ctx_menu_on)
+    assert st_menu.show_coords
+    assert std.bytes.eq(ctx_menu_on.inst_bytes.view_of(), ctx_menu.inst_bytes.view_of())
+
+    // Enabling via vitals.show_coords config key adds XYZ line beneath summary on the same plate.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(SHOW_COORDS_CFG_KEY.clone(), "true")
+    })
+    let ctx_on: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_on, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx_on, "vitals")
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st_off, mut ctx_on) }
+    assert st_off.show_coords
+    assert ctx_on.nodes.len() == 4u64
+    assert ctx_on.nodes[0u64].bounds.h == 26.0f32
+    assert ctx_on.nodes[3u64].id == "mod:vitals/vitals.coords"
+    assert ctx_on.nodes[3u64].label == "XYZ: 12 / 64 / -1"
+    assert ctx_on.nodes[3u64].bounds.y > ctx_on.nodes[1u64].bounds.y
+    assert_ctx_sharp_and_snapped(mut ctx_on)
+
+    // Serialize/deserialize round-trips show_coords in bit 5 while preserving SERIALIZED_BYTES == 516.
+    let buf: [u8; 516] = [0u8; 516]
+    assert serialize(st_off, mut buf) == SERIALIZED_BYTES
+    let restored: VitalsState = VitalsState.new()
+    deserialize(mut restored, buf)
+    assert restored.show_coords
 }

@@ -2,8 +2,9 @@ namespace ember
 
 // Standalone SDK v2 entrypoints for Ember (`caps: [.Machine, .Render, .Hud, .Input, .Gen, .WorldRead, .WorldWrite]`).
 //
-// Depends strictly on SDK-closure packages (`marrow`, `bcfg`) plus `format_rgba_hex`
-// (`std.bytes` only). `on_hud_2d()` is exposed under its canonical 0-arg hook name;
+// Provides the Ember `F10` panel, interactive `EmberForge` `176x166` GUI, slash
+// particle submission, and advancement unlock toast helpers over SDK v2 services.
+// `on_hud_2d()` is exposed under its canonical 0-arg hook name;
 // `on_init_v2()`, `on_server_tick_v2()`, and `on_client_tick_v2()` carry the `_v2`
 // suffix until `W4-RUNTIME-EVICT-BUILTINS` removes `packages/runtime`'s calls to
 // legacy 1-arg `on_init`, `on_server_tick`, and `on_client_tick`.
@@ -218,4 +219,629 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
         }
     }
     render_hud_v2(st)
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Ember Forge GUI (`176x166`, `storage.ContainerSession` + `UiV2`)
+// ---------------------------------------------------------------------------
+
+/// Screen identifier passed to `marrow.WorldWrite.open_screen` when opening an `ember:forge` block.
+pub const EMBER_FORGE_SCREEN_ID: u16 = 1u16
+
+/// Canonical width in logical pixels of the interactive Ember Forge container panel (`176`).
+pub const FORGE_GUI_W: f32 = 176.0f32
+
+/// Canonical height in logical pixels of the interactive Ember Forge container panel (`166`).
+pub const FORGE_GUI_H: f32 = 166.0f32
+
+/// `ContainerSession` slot index for the Ember Forge raw ore input slot (`0`).
+pub const FORGE_GUI_SLOT_INPUT: u16 = 0u16
+
+/// `ContainerSession` slot index for the Ember Forge fuel slot (`1`).
+pub const FORGE_GUI_SLOT_FUEL: u16 = 1u16
+
+/// `ContainerSession` slot index for the take-only Ember Forge output slot (`2`).
+pub const FORGE_GUI_SLOT_OUTPUT: u16 = 2u16
+
+/// First `ContainerSession` slot index of the 36-slot player inventory (`3..=38`).
+pub const FORGE_GUI_SLOT_INV_START: u16 = 3u16
+
+/// Total slot count in an Ember Forge `ContainerSession` (`3` machine + `36` player = `39`).
+pub const FORGE_GUI_TOTAL_SLOTS: u16 = 39u16
+
+/// Default burn ticks granted per consumed fuel item in `consume_forge_fuel_tick` (`80`, one smelt).
+pub const FORGE_FUEL_BURN_TICKS: u32 = 80u32
+
+priv const FORGE_GRP_INPUT: u8 = 0u8
+priv const FORGE_GRP_FUEL: u8 = 1u8
+priv const FORGE_GRP_OUTPUT: u8 = 2u8
+priv const FORGE_GRP_PLAYER_MAIN: u8 = 3u8
+priv const FORGE_GRP_PLAYER_HOTBAR: u8 = 4u8
+
+/// Maximum number of 32-byte particle instances packed per `flush_ember_particles` draw call (`128`).
+pub const EMBER_SLASH_MAX_PACK: u64 = 128u64
+
+priv const TOAST_MIN_W: f32 = 160.0f32
+priv const TOAST_H: f32 = 32.0f32
+priv const TOAST_BG: u32 = 0x1B1D24ECu32
+priv const TOAST_BORDER: u32 = 0x555B66FFu32
+priv const TOAST_SLOT_BG: u32 = 0x101218FFu32
+priv const TOAST_COL_TASK: u32 = 0xFFFF55FFu32
+priv const TOAST_COL_GOAL: u32 = 0x55FFFFFFu32
+priv const TOAST_COL_CHALLENGE: u32 = 0xD955FFFFu32
+
+/// Per-frame player permissions passed to `render_forge_gui_v2` for `storage.apply_click`.
+@derive(Copy, Eq)
+pub struct ForgeGuiOptions {
+    /// Whether the interacting player is in creative mode (enables middle-click clone).
+    pub is_creative: bool = false
+    /// Whether the interacting player is within container reach of the opened forge block.
+    pub can_reach: bool = true
+}
+
+/// Interactive screen state binding an opened `ember:forge` block to its `storage.ContainerSession`.
+pub struct EmberForgeScreen {
+    /// Whether the player currently has the Ember Forge screen open.
+    pub open: bool
+    /// Authoritative container session holding `input`, `fuel`, `output`, and `36` player slots.
+    pub session: storage.ContainerSession
+    /// Remaining burn ticks on the active fuel item driving the `14x14` flame gauge (`0` when cold).
+    pub fuel_burn: u32
+    /// Total burn ticks of the active fuel item (`0` when no fuel item has been ignited).
+    pub fuel_burn_max: u32
+    /// Most recently clicked `ContainerSession` slot index, or `-1` when none fired.
+    pub last_clicked_slot: i32
+    /// Most recent `storage.apply_click` status outcome (`.Applied` before any click).
+    pub last_click_status: storage.ClickStatus
+}
+
+/// Builds a fresh 39-slot `storage.ContainerSession` for an `ember:forge` block
+/// (`input`, `fuel`, take-only `output`, `27` player main, `9` player hotbar) with
+/// standard Minecraft furnace shift-click routing rules.
+pub fn new_forge_container_session(
+    player_entity_id: u64,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> storage.ContainerSession {
+    let s: storage.ContainerSession = storage.ContainerSession.new(
+        player_entity_id,
+        EMBER_FORGE_SCREEN_ID.to_u32(),
+        dim,
+        bx,
+        by,
+        bz,
+    )
+    let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineInput, FORGE_GRP_INPUT, 56i16, 17i16, 0i32, 0u64)
+    let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineFuel, FORGE_GRP_FUEL, 56i16, 53i16, 0i32, 0u64)
+    let _: u16 = storage.ContainerSession.add_slot(mut s, .MachineOutput, FORGE_GRP_OUTPUT, 116i16, 34i16, 0i32, 0u64)
+
+    let row: i16 = 0i16
+    while row < 3i16 {
+        let col: i16 = 0i16
+        while col < 9i16 {
+            let _: u16 = storage.ContainerSession.add_slot(
+                mut s,
+                .PlayerMain,
+                FORGE_GRP_PLAYER_MAIN,
+                8i16 + col * 18i16,
+                84i16 + row * 18i16,
+                0i32,
+                0u64,
+            )
+            col += 1i16
+        }
+        row += 1i16
+    }
+    let hc: i16 = 0i16
+    while hc < 9i16 {
+        let _: u16 = storage.ContainerSession.add_slot(
+            mut s,
+            .PlayerHotbar,
+            FORGE_GRP_PLAYER_HOTBAR,
+            8i16 + hc * 18i16,
+            142i16,
+            0i32,
+            0u64,
+        )
+        hc += 1i16
+    }
+
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_OUTPUT, FORGE_GRP_PLAYER_HOTBAR, 0u8, true)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_OUTPUT, FORGE_GRP_PLAYER_MAIN, 1u8, true)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_INPUT, FORGE_GRP_PLAYER_MAIN, 0u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_INPUT, FORGE_GRP_PLAYER_HOTBAR, 1u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_FUEL, FORGE_GRP_PLAYER_MAIN, 0u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_FUEL, FORGE_GRP_PLAYER_HOTBAR, 1u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_MAIN, FORGE_GRP_INPUT, 0u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_MAIN, FORGE_GRP_FUEL, 1u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_MAIN, FORGE_GRP_PLAYER_HOTBAR, 2u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_HOTBAR, FORGE_GRP_INPUT, 0u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_HOTBAR, FORGE_GRP_FUEL, 1u8, false)
+    storage.ContainerSession.add_rule(mut s, FORGE_GRP_PLAYER_HOTBAR, FORGE_GRP_PLAYER_MAIN, 2u8, false)
+    s
+}
+
+/// Creates a closed `EmberForgeScreen` backed by an empty 39-slot `ContainerSession`.
+pub fn EmberForgeScreen.new() -> EmberForgeScreen {
+    EmberForgeScreen {
+        open: false
+        session: new_forge_container_session(0u64, 0i32, 0i32, 0i32, 0i32)
+        fuel_burn: 0u32
+        fuel_burn_max: 0u32
+        last_clicked_slot: -1i32
+        last_click_status: .Applied
+    }
+}
+
+priv fn v2_res_to_slot_stack(rs: resource.ResourceStack) -> storage.SlotStack {
+    if rs.amount <= 0i64 || rs.key.bits == 0u64 {
+        return storage.SlotStack.empty()
+    }
+    let lim: i32 = FORGE_ITEM_LIMIT.to_i32()
+    let cnt: i32 = if rs.amount > FORGE_ITEM_LIMIT { lim } else { rs.amount.to_i32() }
+    storage.SlotStack.new(rs.key.bits, cnt, lim, 0u32)
+}
+
+priv fn v2_slot_stack_to_res(ss: storage.SlotStack) -> resource.ResourceStack {
+    if storage.SlotStack.is_empty(ss) {
+        return resource.stack_empty()
+    }
+    resource.ResourceStack {
+        key: resource.key_from_bits(ss.item_hash)
+        amount: ss.count.to_i64()
+    }
+}
+
+priv fn v2_slot_stack_to_item_view(ss: storage.SlotStack) -> marrow.ItemView {
+    if storage.SlotStack.is_empty(ss) {
+        return marrow.item_view_empty()
+    }
+    let id_str: str = if ss.item_hash == emberite_ore_key().bits || ss.item_hash == emberite_ore_id() {
+        "ember:emberite_ore"
+    } else if ss.item_hash == ingot_key().bits || ss.item_hash == ingot_id() {
+        "ember:ingot"
+    } else if ss.item_hash == blade_id() {
+        "ember:blade"
+    } else if ss.item_hash == ember_core_id() {
+        "ember:ember_core"
+    } else if ss.item_hash == content.id_hash("minecraft", "coal") {
+        "minecraft:coal"
+    } else {
+        "ember:item_${ss.item_hash}"
+    }
+    marrow.ItemView {
+        id: move id_str
+        nbt_hash: ss.meta_id.to_u64()
+        count: ss.count.to_u32()
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: ss.item_hash
+        count_i64: ss.count.to_i64()
+    }
+}
+
+/// Copies `forge`'s input and output stacks into `session` slots `FORGE_GUI_SLOT_INPUT`
+/// and `FORGE_GUI_SLOT_OUTPUT`.
+pub fn sync_forge_to_session(forge: EmberForge, mut session: storage.ContainerSession) {
+    let _: bool = storage.ContainerSession.set_slot(
+        mut session,
+        FORGE_GUI_SLOT_INPUT,
+        v2_res_to_slot_stack(EmberForge.input_stack(forge)),
+    )
+    let _: bool = storage.ContainerSession.set_slot(
+        mut session,
+        FORGE_GUI_SLOT_OUTPUT,
+        v2_res_to_slot_stack(EmberForge.output_stack(forge)),
+    )
+}
+
+/// Writes `session`'s input and output slots back into `forge.inv`.
+pub fn sync_session_to_forge(session: storage.ContainerSession, mut forge: EmberForge) {
+    let in_ss: storage.SlotStack = storage.ContainerSession.get_slot(session, FORGE_GUI_SLOT_INPUT)
+    let out_ss: storage.SlotStack = storage.ContainerSession.get_slot(session, FORGE_GUI_SLOT_OUTPUT)
+    resource.Inventory.set(mut forge.inv, SLOT_INPUT, v2_slot_stack_to_res(in_ss))
+    resource.Inventory.set(mut forge.inv, SLOT_OUTPUT, v2_slot_stack_to_res(out_ss))
+}
+
+/// Maps a `marrow.SlotAction` emitted by `kit_vanilla.mc_slot_sdk` into a
+/// `(storage.SlotAction, param)` pair ready for `storage.apply_click`.
+pub fn map_forge_slot_action(act: marrow.SlotAction) -> Option<(storage.SlotAction, i32)> {
+    match act {
+        .None => .None,
+        .PickupAll => .Some((.PickupLeft, 0i32)),
+        .PickupHalf => .Some((.PickupRight, 0i32)),
+        .PlaceAll => .Some((.PickupLeft, 0i32)),
+        .PlaceOne => .Some((.PickupRight, 0i32)),
+        .QuickMove => .Some((.QuickMove, 0i32)),
+        .HotbarSwap { bar_slot } => .Some((.SwapHotbar, bar_slot.to_i32())),
+        .Drop { full_stack } => if full_stack { .Some((.ThrowAll, 0i32)) } else { .Some((.ThrowOne, 0i32)) },
+        .Clone => .Some((.CloneCreative, 0i32)),
+        .PickupAllMatching => .Some((.PickupAll, 0i32)),
+        .QuickCraft { drag_mode, slot_count: _ } => .Some((.QuickCraft, drag_mode.to_i32())),
+    }
+}
+
+/// Opens the interactive Ember Forge screen for `player_id` at `(dim, bx, by, bz)`,
+/// creating a fresh 39-slot `ContainerSession` synced from `forge` and invoking
+/// `marrow.WorldWrite.open_screen`. Returns `true` when the host accepted the screen.
+pub fn open_ember_forge_screen(
+    mut screen: EmberForgeScreen,
+    forge: EmberForge,
+    player_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool needs { marrow.WorldWrite } {
+    if !marrow.WorldWrite.open_screen(player_id, EMBER_FORGE_SCREEN_ID, dim, bx, by, bz) {
+        return false
+    }
+    let session: storage.ContainerSession = new_forge_container_session(player_id.to_u64(), dim, bx, by, bz)
+    sync_forge_to_session(forge, mut session)
+    screen.session = move session
+    screen.open = true
+    screen.last_clicked_slot = -1i32
+    screen.last_click_status = .Applied
+    true
+}
+
+/// Verifies that `(dim, bx, by, bz)` holds `forge_state_id` (when non-zero) via
+/// `marrow.WorldRead.get_block`, then calls `open_ember_forge_screen`.
+pub fn open_ember_forge_at_block(
+    mut screen: EmberForgeScreen,
+    forge: EmberForge,
+    player_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    forge_state_id: u32,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if forge_state_id == 0u32 || marrow.WorldRead.get_block(dim, bx, by, bz) != forge_state_id {
+        return false
+    }
+    open_ember_forge_screen(mut screen, forge, player_id, dim, bx, by, bz)
+}
+
+/// Closes `screen` so subsequent `render_forge_gui_v2` calls emit no UI primitives.
+pub fn close_ember_forge_screen(mut screen: EmberForgeScreen) {
+    screen.open = false
+}
+
+/// Advances fuel combustion by one tick for `screen`, igniting one item from
+/// `FORGE_GUI_SLOT_FUEL` when `fuel_burn == 0`, an input stack is waiting, and
+/// `forge` has room for `FORGE_ENERGY_PER_TICK`. Feeds `FORGE_ENERGY_PER_TICK`
+/// into `forge` while burning and returns `true` when burning.
+pub fn consume_forge_fuel_tick(mut screen: EmberForgeScreen, mut forge: EmberForge) -> bool {
+    if screen.fuel_burn == 0u32 {
+        let fuel: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL)
+        let input: storage.SlotStack = storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT)
+        if !storage.SlotStack.is_empty(fuel)
+            && !storage.SlotStack.is_empty(input)
+            && EmberForge.energy_stored(forge) + FORGE_ENERGY_PER_TICK <= FORGE_ENERGY_CAP
+        {
+            let next_fuel: storage.SlotStack = if fuel.count > 1i32 {
+                storage.SlotStack.new(fuel.item_hash, fuel.count - 1i32, fuel.max_stack, fuel.meta_id)
+            } else {
+                storage.SlotStack.empty()
+            }
+            let _: bool = storage.ContainerSession.set_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, next_fuel)
+            screen.fuel_burn = FORGE_FUEL_BURN_TICKS
+            screen.fuel_burn_max = FORGE_FUEL_BURN_TICKS
+        }
+    }
+    if screen.fuel_burn > 0u32 {
+        screen.fuel_burn -= 1u32
+        let _: i64 = EmberForge.insert_energy(mut forge, FORGE_ENERGY_PER_TICK)
+        true
+    } else {
+        screen.fuel_burn_max = 0u32
+        false
+    }
+}
+
+/// Renders the interactive `176x166` Ember Forge GUI via `marrow.UiV2` and `kit_vanilla`
+/// when `screen.open` is `true` (input slot, fuel slot, `26x26` take-only output slot,
+/// `14x14` flame gauge, `22x16` progress arrow, and `36` player inventory slots; all
+/// integer-snapped with `radius_px == 0`).
+///
+/// Routes any triggered slot gesture through `storage.apply_click` and syncs changed
+/// machine slots back into `forge`. Returns `true` when drawn, `false` when closed.
+pub fn render_forge_gui_v2(
+    mut screen: EmberForgeScreen,
+    mut forge: EmberForge,
+    th: kit_vanilla.VanillaTheme,
+    opts: ForgeGuiOptions,
+) -> bool needs { marrow.UiV2 } {
+    if !screen.open {
+        return false
+    }
+    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let ox: f32 = kit_vanilla.snap_px(if vw > FORGE_GUI_W { (vw - FORGE_GUI_W) * 0.5f32 } else { 0.0f32 })
+    let oy: f32 = kit_vanilla.snap_px(if vh > FORGE_GUI_H { (vh - FORGE_GUI_H) * 0.5f32 } else { 0.0f32 })
+    let panel_r: marrow.Rect = marrow.rect(ox, oy, FORGE_GUI_W, FORGE_GUI_H)
+    kit_vanilla.container_panel_sdk(th, "ember.forge.panel", "Ember Forge", panel_r)
+
+    let in_view: marrow.ItemView = v2_slot_stack_to_item_view(
+        storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT),
+    )
+    let fuel_view: marrow.ItemView = v2_slot_stack_to_item_view(
+        storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL),
+    )
+    let out_view: marrow.ItemView = v2_slot_stack_to_item_view(
+        storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_OUTPUT),
+    )
+
+    let in_act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(
+        th,
+        "ember.forge.slot_input",
+        in_view,
+        0u8,
+        marrow.rect(ox + 55.0f32, oy + 16.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+    )
+    let fuel_act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(
+        th,
+        "ember.forge.slot_fuel",
+        fuel_view,
+        0u8,
+        marrow.rect(ox + 55.0f32, oy + 52.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE),
+    )
+    let out_act: marrow.SlotAction = kit_vanilla.mc_slot_sdk(
+        th,
+        "ember.forge.slot_output",
+        out_view,
+        0u8,
+        marrow.rect(ox + 111.0f32, oy + 29.0f32, kit_vanilla.SLOT_LARGE_SIZE, kit_vanilla.SLOT_LARGE_SIZE),
+    )
+
+    let burn01: f32 = if screen.fuel_burn_max > 0u32 {
+        math.clamp01(screen.fuel_burn.to_f32() / screen.fuel_burn_max.to_f32())
+    } else {
+        let energy: i64 = EmberForge.energy_stored(forge)
+        if energy > 0i64 && FORGE_ENERGY_CAP > 0i64 {
+            math.clamp01(energy.to_f32() / FORGE_ENERGY_CAP.to_f32())
+        } else {
+            0.0f32
+        }
+    }
+    let progress01: f32 = if forge.total_ticks > 0u32 {
+        math.clamp01(forge.progress.to_f32() / forge.total_ticks.to_f32())
+    } else {
+        0.0f32
+    }
+    kit_vanilla.burn_flame_gauge(th, "ember.forge.flame", burn01, ox + 57.0f32, oy + 36.0f32)
+    kit_vanilla.furnace_progress_arrow(th, "ember.forge.arrow", progress01, ox + 79.0f32, oy + 34.0f32)
+
+    let player_views: Vec<marrow.ItemView> = Vec.with_capacity<marrow.ItemView>(kit_vanilla.INV_SLOT_COUNT)
+    let pi: u64 = 0u64
+    while pi < kit_vanilla.INV_SLOT_COUNT {
+        let sid: u16 = FORGE_GUI_SLOT_INV_START + pi.to_u16()
+        player_views.push(v2_slot_stack_to_item_view(storage.ContainerSession.get_slot(screen.session, sid)))
+        pi += 1u64
+    }
+    let (inv_idx, inv_act): (i32, marrow.SlotAction) = kit_vanilla.mc_player_inventory_sdk(
+        th,
+        ox + 7.0f32,
+        oy + 72.0f32,
+        player_views.view_of(),
+    )
+
+    let hit_slot: i32 = -1i32
+    let hit_act: marrow.SlotAction = .None
+    if in_act != .None {
+        hit_slot = FORGE_GUI_SLOT_INPUT.to_i32()
+        hit_act = in_act
+    } else if fuel_act != .None {
+        hit_slot = FORGE_GUI_SLOT_FUEL.to_i32()
+        hit_act = fuel_act
+    } else if out_act != .None {
+        hit_slot = FORGE_GUI_SLOT_OUTPUT.to_i32()
+        hit_act = out_act
+    } else if inv_idx >= 0i32 && inv_act != .None {
+        hit_slot = FORGE_GUI_SLOT_INV_START.to_i32() + inv_idx
+        hit_act = inv_act
+    }
+
+    if hit_slot >= 0i32 {
+        if map_forge_slot_action(hit_act) is .Some((st_act, param)) {
+            let rev: u32 = screen.session.screen_rev
+            let res: storage.ClickResult = storage.apply_click(
+                mut screen.session,
+                rev,
+                hit_slot,
+                st_act,
+                param,
+                opts.is_creative,
+                opts.can_reach,
+            )
+            screen.last_clicked_slot = hit_slot
+            screen.last_click_status = res.status
+            if res.changed {
+                sync_session_to_forge(screen.session, mut forge)
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Live slash particle spawning, stepping, and GPU submission
+// ---------------------------------------------------------------------------
+
+/// Spawns an Ember Blade slash arc into `particles` tinted with `st.slash_rgba`
+/// (configured via `/ember color <hex>`). Returns the number of spawned particles.
+/// Performs zero heap allocations when `particles` is pre-allocated.
+pub fn spawn_ember_slash_particles(
+    st: EmberV2State,
+    mut particles: particle.ParticlePool,
+    mut rng: u64,
+    origin: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+    is_crit: bool,
+) -> u32 {
+    let cfg: BladeConfig = BladeConfig.default()
+    cfg.slash_rgba = st.slash_rgba
+    let out: AttackOutcome = on_attack(
+        cfg,
+        1.0f32,
+        is_crit,
+        0.0f32,
+        0.0f32,
+        origin,
+        yaw,
+        pitch,
+        mut particles,
+        mut rng,
+    )
+    out.particles_spawned.to_u32()
+}
+
+/// Advances live Ember particles in `particles` by `dt_s` seconds (ignoring
+/// non-positive or non-finite steps). Performs zero heap allocations.
+pub fn step_ember_particles(mut particles: particle.ParticlePool, dt_s: f32) {
+    if dt_s > 0.0f32 && std.f32.is_finite(dt_s) {
+        particle.ParticlePool.step(mut particles, dt_s)
+    }
+}
+
+/// Packs up to `EMBER_SLASH_MAX_PACK` live additive particles from `particles`
+/// relative to `cam` into a stack buffer and submits the 32-byte instance records
+/// via `marrow.GpuV2.particles_draw`. Returns the submitted instance count.
+pub fn flush_ember_particles(
+    particles: particle.ParticlePool,
+    cam: marrow.Vec3d,
+) -> u32 needs { marrow.GpuV2 } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let count: u32 = particle.pack_instances(
+        particles,
+        cam.x,
+        cam.y,
+        cam.z,
+        particle.BLEND_ADDITIVE,
+        mut buf,
+    )
+    if count == 0u32 {
+        return 0u32
+    }
+    let byte_len: u64 = count.to_u64() * particle.PARTICLE_INSTANCE_BYTES
+    if marrow.GpuV2.particles_draw(particle.BLEND_ADDITIVE, buf[0u64..byte_len]) {
+        count
+    } else {
+        0u32
+    }
+}
+
+/// Spawns a slash arc tinted with `st.slash_rgba` (configured via `/ember color <hex>`)
+/// and immediately submits live additive particles relative to `cam` through
+/// `marrow.GpuV2.particles_draw`. Returns the submitted instance count.
+pub fn emit_ember_slash_particles(
+    st: EmberV2State,
+    mut particles: particle.ParticlePool,
+    mut rng: u64,
+    origin: marrow.Vec3d,
+    yaw: f32,
+    pitch: f32,
+    is_crit: bool,
+    cam: marrow.Vec3d,
+) -> u32 needs { marrow.GpuV2 } {
+    let _: u32 = spawn_ember_slash_particles(st, mut particles, mut rng, origin, yaw, pitch, is_crit)
+    flush_ember_particles(particles, cam)
+}
+
+// ---------------------------------------------------------------------------
+// Advancement unlock toast (`progress` + `marrow.UiV2`)
+// ---------------------------------------------------------------------------
+
+priv fn toast_frame_header(frame: progress.AdvFrame) -> (str, u32) {
+    match frame {
+        .Task => ("Advancement Made!", TOAST_COL_TASK),
+        .Goal => ("Goal Reached!", TOAST_COL_GOAL),
+        .Challenge => ("Challenge Complete!", TOAST_COL_CHALLENGE),
+    }
+}
+
+/// Renders a crisp top-right Minecraft advancement unlock toast via `marrow.UiV2`
+/// for `node_idx` in `tree` (`radius_px == 0`, hard 1px pixel border, `Mojangles`
+/// text on `font_page = 0` with 1px drop shadow).
+///
+/// Returns `false` and emits no primitives when `node_idx` is absent or has
+/// `show_toast == false`. When `title` is empty, resolves the label via
+/// `format_quest_toast` (falling back to `"Advancement #${node.id}"`).
+pub fn toast_advancement(
+    tree: progress.AdvTree,
+    node_idx: u32,
+    title: str,
+    icon: marrow.ItemView,
+) -> bool needs { marrow.UiV2 } {
+    let .Some(node) = tree.get(node_idx) else {
+        return false
+    }
+    if !node.show_toast {
+        return false
+    }
+    let (header, accent): (str, u32) = toast_frame_header(node.frame)
+    let resolved_title: str = if title.len() > 0u64 {
+        title.clone()
+    } else {
+        match format_quest_toast(tree, node_idx) {
+            .Some(lbl) => lbl,
+            .None => "Advancement #${node.id}",
+        }
+    }
+    let hdr_w: f32 = marrow.UiV2.measure_text(header, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    let ttl_w: f32 = marrow.UiV2.measure_text(resolved_title, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    let text_w: f32 = if hdr_w >= ttl_w { hdr_w } else { ttl_w }
+    let need_w: f32 = kit_vanilla.snap_px(30.0f32 + text_w + 8.0f32)
+    let pw: f32 = if need_w > TOAST_MIN_W { need_w } else { TOAST_MIN_W }
+    let ph: f32 = TOAST_H
+    let (vw, _vh): (f32, f32) = marrow.UiV2.viewport()
+    let px: f32 = kit_vanilla.snap_px(if vw > pw + 8.0f32 { vw - pw - 8.0f32 } else { 4.0f32 })
+    let py: f32 = 8.0f32
+    let plate_r: marrow.Rect = marrow.rect(px, py, pw, ph)
+
+    marrow.UiV2.surface(plate_r, v2_style(TOAST_BG, TOAST_BORDER))
+    let slot_r: marrow.Rect = marrow.rect(px + 7.0f32, py + 7.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+    marrow.UiV2.surface(slot_r, v2_style(TOAST_SLOT_BG, accent))
+    if icon.count > 0u32 || icon.id.len() > 0u64 {
+        marrow.UiV2.item("ember.toast.icon", icon, marrow.rect(px + 8.0f32, py + 8.0f32, 16.0f32, 16.0f32))
+    }
+    marrow.UiV2.glyph_run("ember.toast.header", header, px + 30.0f32, py + 7.0f32, 0u8, 1.0f32, accent, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("ember.toast.title", resolved_title, px + 30.0f32, py + 18.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.r#region("ember.toast.plate", plate_r, true)
+    true
+}
+
+/// Pops the oldest pending toast from `prog` via `progress.PlayerProgress.drain_toasts`
+/// and renders it with `toast_advancement`, preserving any remaining queued toasts in
+/// FIFO order. Returns `true` when a toast was rendered.
+pub fn toast_next_unlocked(
+    tree: progress.AdvTree,
+    mut prog: progress.PlayerProgress,
+    icon: marrow.ItemView,
+) -> bool needs { marrow.UiV2 } {
+    if prog.toasts.len() == 0u64 {
+        return false
+    }
+    let pending: Vec<u32> = Vec.new<u32>()
+    progress.PlayerProgress.drain_toasts(mut prog, mut pending)
+    let shown: bool = false
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let idx: u32 = pending[i]
+        if !shown {
+            if toast_advancement(tree, idx, "", icon) {
+                shown = true
+            }
+        } else {
+            prog.toasts.push(idx)
+        }
+        i += 1u64
+    }
+    shown
 }

@@ -126,3 +126,72 @@ test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
     })
     assert spark_ok
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_set_coords(mut st: VitalsState, pos: marrow.Vec3d) {
+    set_coords(mut st, true, pos)
+}
+
+test "vitals_v2_show_coords_toggle_and_same_plate_layout" {
+    let sim_base: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_base)
+    let sim_cfg_off: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_cfg_off)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: -42.3f64, y: 71.8f64, z: 128.0f64 }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_base, |mut s: marrow.SimState| { s.dt = 0.016f32 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_cfg_off, |mut s: marrow.SimState| { s.dt = 0.016f32 })
+
+    let st_a: VitalsState = VitalsState.new()
+    let inp_a: VitalsV2Input = VitalsV2Input.new()
+    provide { marrow.SimHostV2(sim_base) } { render_hud_v2_at(mut st_a, mut inp_a, .None) }
+
+    // Default show_coords == false with in-world coordinates stays identical to title screen.
+    let st_b: VitalsState = VitalsState.new()
+    let inp_b: VitalsV2Input = VitalsV2Input.new()
+    v2t_budget_set_coords(mut st_b, pos)
+    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b, mut inp_b) }
+
+    let cnt_a: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_base, |mut s: marrow.SimState| -> u64 { s.surfaces.len() * 100u64 + s.glyphs.len() })
+    let cnt_b: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_cfg_off, |mut s: marrow.SimState| -> u64 { s.surfaces.len() * 100u64 + s.glyphs.len() })
+    assert cnt_a == cnt_b
+
+    // Load vitals.show_coords = "true" via Save; title screen (.None) still suppresses coords.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_cfg_off, |mut s: marrow.SimState| {
+        let _ = s.config.insert(SHOW_COORDS_CFG_KEY.clone(), "true")
+    })
+    marrow.sim_advance_frame(sim_cfg_off)
+    provide { marrow.SimHostV2(sim_cfg_off) } {
+        load_config_v2(mut st_b)
+        render_hud_v2_at(mut st_b, mut inp_b, .None)
+    }
+    assert st_b.show_coords
+    let cnt_menu: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim_cfg_off, |mut s: marrow.SimState| -> u64 { s.glyphs.len() })
+    assert cnt_menu == 2u64
+
+    // In-world with show_coords == true draws XYZ beneath summary on the exact same 1px-bordered plate.
+    marrow.sim_advance_frame(sim_cfg_off)
+    provide { marrow.SimHostV2(sim_cfg_off) } { render_hud_v2(mut st_b, mut inp_b) }
+    let coords_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_cfg_off, |mut s: marrow.SimState| -> bool {
+        // Still exactly 2 surfaces: outer plate + [+] chip (no separate second plate).
+        if s.surfaces.len() != 2u64 || s.glyphs.len() != 3u64 {
+            return false
+        }
+        let (_l, plate_r, plate_st) = s.surfaces[0u64]
+        if plate_st.radius_px != 0u8 || plate_st.border_half_px != 2u8 || (plate_st.flags & marrow.SURF_FLAG_BORDER) == 0u8 {
+            return false
+        }
+        if !v2t_whole(plate_r.x) || !v2t_whole(plate_r.y) || !v2t_whole(plate_r.w) || !v2t_whole(plate_r.h) || plate_r.h <= 18.0f32 {
+            return false
+        }
+        let g_sum = s.glyphs[0u64]
+        let g_xyz = s.glyphs[2u64]
+        g_xyz.id == "vitals.coords"
+            && g_xyz.content == "XYZ: -43 / 71 / 128"
+            && g_xyz.font_page == 0u8
+            && g_xyz.x == g_sum.x
+            && g_xyz.y > g_sum.y
+            && g_xyz.y < plate_r.y + plate_r.h
+    })
+    assert coords_ok
+}

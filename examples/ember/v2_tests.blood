@@ -102,3 +102,298 @@ test "ember_v2_f10_panel_and_zero_alloc_ticks" {
     })
     assert hud_ok
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_particle_tick(
+    st: EmberV2State,
+    mut pool: particle.ParticlePool,
+    mut rng: u64,
+    mut out_buf: [u8; 4096],
+) -> u32 {
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 1.5f64, z: 0.0f64 }
+    let _: u32 = spawn_ember_slash_particles(st, mut pool, mut rng, origin, 0.0f32, 0.0f32, false)
+    step_ember_particles(mut pool, TICK_DT_S)
+    particle.pack_instances(pool, 0.0f64, 1.5f64, -2.0f64, particle.BLEND_ADDITIVE, mut out_buf)
+}
+
+test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 })
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1921i32
+        s.viewport_h = 1081i32
+    })
+
+    let forge: EmberForge = EmberForge.new()
+    let _: i64 = EmberForge.insert_input(mut forge, emberite_ore_key(), 4i64)
+    let _: i64 = EmberForge.insert_energy(mut forge, 1600i64)
+    let recipes: craft.RecipeIndex = build_recipe_index()
+    let _: ForgeTick = EmberForge.tick(mut forge, recipes)
+
+    let screen: EmberForgeScreen = EmberForgeScreen.new()
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let opts: ForgeGuiOptions = ForgeGuiOptions {}
+
+    // Closed screen emits nothing.
+    let drawn_closed: bool = provide { marrow.SimHostV2(sim) } {
+        render_forge_gui_v2(mut screen, mut forge, th, opts)
+    }
+    assert !drawn_closed
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+
+    // Opening at a non-forge block returns false; opening on a matching ember:forge block opens.
+    provide { marrow.SimHostV2(sim) } {
+        assert !open_ember_forge_at_block(mut screen, forge, 1u32, 0i32, 2i32, 64i32, 2i32, 42u32)
+        marrow.WorldWrite.set_block(0i32, 2i32, 64i32, 2i32, 42u32)
+        assert open_ember_forge_at_block(mut screen, forge, 1u32, 0i32, 2i32, 64i32, 2i32, 42u32)
+    }
+    assert screen.open
+    assert screen.session.defs.len() == FORGE_GUI_TOTAL_SLOTS.to_u64()
+    assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT).count == 4i32
+
+    // Place 2 coal into player inventory slot 0 and 1 output ingot via fuel tick test setup.
+    let coal_hash: u64 = content.id_hash("minecraft", "coal")
+    let _: bool = storage.ContainerSession.set_slot(
+        mut screen.session,
+        FORGE_GUI_SLOT_FUEL,
+        storage.SlotStack.new(coal_hash, 2i32, 64i32, 0u32),
+    )
+    assert consume_forge_fuel_tick(mut screen, mut forge)
+    assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL).count == 1i32
+    assert screen.fuel_burn == FORGE_FUEL_BURN_TICKS - 1u32
+
+    let drawn_open: bool = provide { marrow.SimHostV2(sim) } {
+        render_forge_gui_v2(mut screen, mut forge, th, opts)
+    }
+    assert drawn_open
+
+    let gui_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[i]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            i += 1u64
+        }
+        let saw_panel: bool = false
+        let saw_flame: bool = false
+        let saw_arrow: bool = false
+        let saw_input: bool = false
+        let saw_fuel: bool = false
+        let saw_output: bool = false
+        let inv_slots: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            let n = s.tree[ti]
+            if n.id == "ember.forge.panel" && n.bounds.w == 176.0f32 && n.bounds.h == 166.0f32 && v2t_whole(n.bounds.x) && v2t_whole(n.bounds.y) {
+                saw_panel = true
+            }
+            if n.id == "ember.forge.flame" && n.bounds.w == 14.0f32 && n.bounds.h == 14.0f32 {
+                saw_flame = true
+            }
+            if n.id == "ember.forge.arrow" && n.bounds.w == 22.0f32 && n.bounds.h == 16.0f32 {
+                saw_arrow = true
+            }
+            if n.id == "ember.forge.slot_input" { saw_input = true }
+            if n.id == "ember.forge.slot_fuel" { saw_fuel = true }
+            if n.id == "ember.forge.slot_output" { saw_output = true }
+            if n.id.starts_with("inv_") { inv_slots += 1u64 }
+            ti += 1u64
+        }
+        saw_panel && saw_flame && saw_arrow && saw_input && saw_fuel && saw_output && inv_slots == 36u64
+    })
+    assert gui_ok
+
+    // Out-of-reach click is rejected without mutating forge inventory.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = render_forge_gui_v2(mut screen, mut forge, th, ForgeGuiOptions { is_creative: false, can_reach: false })
+    }
+    assert screen.last_click_status == .OutOfReach
+    assert EmberForge.input_stack(forge).amount == 4i64
+
+    // Shift-clicking input slot moves 4 emberite ore into player inventory and syncs back to forge.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_input", marrow.SlotAction.QuickMove)
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = render_forge_gui_v2(mut screen, mut forge, th, opts)
+    }
+    assert screen.last_clicked_slot == FORGE_GUI_SLOT_INPUT.to_i32()
+    assert screen.last_click_status == .Applied
+    assert EmberForge.input_stack(forge).amount == 0i64
+    assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INV_START).count == 4i32
+
+    // Take-only output slot refuses placing a carried stack into it.
+    let carried_before: i32 = 2i32
+    screen.session.carried = storage.SlotStack.new(ingot_key().bits, carried_before, 64i32, 0u32)
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slot_action(sim, "ember.forge.slot_output", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        let _: bool = render_forge_gui_v2(mut screen, mut forge, th, opts)
+    }
+    assert screen.last_click_status == .NoChange
+    assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_OUTPUT).count == 0i32
+    assert screen.session.carried.count == carried_before
+
+    close_ember_forge_screen(mut screen)
+    assert !screen.open
+}
+
+test "ember_v2_slash_particles_respect_color_and_zero_alloc_tick" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: EmberV2State = EmberV2State.new()
+    let origin: marrow.Vec3d = marrow.Vec3d { x: 2.0f64, y: 65.5f64, z: -1.0f64 }
+    let cam: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 66.0f64, z: -4.0f64 }
+
+    let pool_a: particle.ParticlePool = particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
+    let rng_a: u64 = 0x1234_5678u64
+    let cnt_a: u32 = provide { marrow.SimHostV2(sim) } {
+        emit_ember_slash_particles(st, mut pool_a, mut rng_a, origin, 45.0f32, 0.0f32, false, cam)
+    }
+    assert cnt_a == DEFAULT_PARTICLE_COUNT.to_u32()
+
+    provide { marrow.SimHostV2(sim) } {
+        assert apply_ember_color_v2(mut st, "/ember color #38BDF8")
+    }
+    let pool_b: particle.ParticlePool = particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
+    let rng_b: u64 = 0x1234_5678u64
+    let cnt_b: u32 = provide { marrow.SimHostV2(sim) } {
+        emit_ember_slash_particles(st, mut pool_b, mut rng_b, origin, 45.0f32, 0.0f32, false, cam)
+    }
+    assert cnt_b == DEFAULT_PARTICLE_COUNT.to_u32()
+
+    let colors_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if s.particle_draws.len() != 2u64 {
+            return false
+        }
+        let ba = s.particle_draws[0u64]
+        let bb = s.particle_draws[1u64]
+        if ba.blend != particle.BLEND_ADDITIVE || bb.blend != particle.BLEND_ADDITIVE {
+            return false
+        }
+        if ba.instances_32b.len() != cnt_a.to_u64() * 32u64 || bb.instances_32b.len() != cnt_b.to_u64() * 32u64 {
+            return false
+        }
+        let ra = particle.read_instance_le(ba.instances_32b.view_of(), 0u64)
+        let rb = particle.read_instance_le(bb.instances_32b.view_of(), 0u64)
+        match (ra, rb) {
+            (.Some(ia), .Some(ib)) => ia.rgba_le == particle.pack_rgba_le(DEFAULT_SLASH_RGBA)
+                && ib.rgba_le == particle.pack_rgba_le(0x38BDF8FFu32)
+                && ia.rel_x == ib.rel_x
+                && ia.rel_y == ib.rel_y
+                && ia.rel_z == ib.rel_z,
+            _ => false,
+        }
+    })
+    assert colors_ok
+
+    // Zero heap allocations for particle spawn + step + pack hot tick.
+    let pool_hot: particle.ParticlePool = particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
+    let rng_hot: u64 = 0xCAFE_BABEu64
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let packed: u32 = v2t_budget_particle_tick(st, mut pool_hot, mut rng_hot, mut scratch)
+    assert packed == DEFAULT_PARTICLE_COUNT.to_u32()
+    // Stepping past max lifetime drains pool to zero.
+    let step_i: u32 = 0u32
+    while step_i < 20u32 {
+        step_ember_particles(mut pool_hot, TICK_DT_S)
+        step_i += 1u32
+    }
+    assert pool_hot.alive_count == 0u32
+}
+
+test "ember_v2_toast_advancement_sharp_plate_and_queue" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let tree: progress.AdvTree = build_quest_tree()
+    let prog: progress.PlayerProgress = progress.PlayerProgress.new(2u64)
+    let icon: marrow.ItemView = marrow.ItemView {
+        id: "ember:blade"
+        nbt_hash: 0u64
+        count: 1u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: blade_id()
+        count_i64: 1i64
+    }
+
+    // Empty queue and invalid node index emit nothing.
+    provide { marrow.SimHostV2(sim) } {
+        assert !toast_advancement(tree, 99u32, "", marrow.item_view_empty())
+        assert !toast_next_unlocked(tree, mut prog, marrow.item_view_empty())
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
+
+    // Crafting ember:blade unlocks First Spark and queues its toast.
+    assert on_item_crafted(tree, mut prog, blade_id(), 100u64) == 1u32
+    assert prog.toasts.len() == 1u64
+    provide { marrow.SimHostV2(sim) } {
+        assert toast_next_unlocked(tree, mut prog, icon)
+    }
+    assert prog.toasts.len() == 0u64
+
+    let toast_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        if s.surfaces.len() != 2u64 || s.item_draws.len() != 1u64 {
+            return false
+        }
+        let (_l0, r0, st0) = s.surfaces[0u64]
+        let (_l1, r1, st1) = s.surfaces[1u64]
+        if st0.radius_px != 0u8 || st0.border_half_px != 2u8 || (st0.flags & marrow.SURF_FLAG_BORDER) == 0u8 {
+            return false
+        }
+        if st1.radius_px != 0u8 || st1.border_half_px != 2u8 {
+            return false
+        }
+        if !v2t_whole(r0.x) || !v2t_whole(r0.y) || !v2t_whole(r0.w) || !v2t_whole(r0.h) || r0.h != 32.0f32 {
+            return false
+        }
+        if !v2t_whole(r1.x) || !v2t_whole(r1.y) {
+            return false
+        }
+        let saw_hdr: bool = false
+        let saw_ttl: bool = false
+        let gi: u64 = 0u64
+        while gi < s.glyphs.len() {
+            let g = s.glyphs[gi]
+            if g.id == "ember.toast.header" && g.content == "Advancement Made!" && g.font_page == 0u8 {
+                saw_hdr = true
+            }
+            if g.id == "ember.toast.title" && g.content == "First Spark (+25 XP)" && g.font_page == 0u8 {
+                saw_ttl = true
+            }
+            gi += 1u64
+        }
+        saw_hdr && saw_ttl
+    })
+    assert toast_ok
+
+    // Silent node (show_toast == false) emits nothing; queued Goal node preserves FIFO order.
+    let silent: progress.AdvNode = progress.AdvNode.task(99u32, content.id_hash("ember", "silent_node"), 1u8)
+    silent.show_toast = false
+    let silent_idx: u32 = tree.add(silent)
+    prog.ensure_len(3u64)
+    prog.toasts.push(silent_idx)
+    prog.toasts.push(ADV_KILN_MASTER)
+    prog.toasts.push(ADV_FIRST_SPARK)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        assert !toast_advancement(tree, silent_idx, "", marrow.item_view_empty())
+        assert toast_next_unlocked(tree, mut prog, marrow.item_view_empty())
+    }
+    assert prog.toasts.len() == 1u64 && prog.toasts[0u64] == ADV_FIRST_SPARK
+    let goal_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.glyphs.len() == 2u64
+            && s.glyphs[0u64].content == "Goal Reached!"
+            && s.glyphs[1u64].content == "Kiln Master (+100 XP)"
+    })
+    assert goal_ok
+}

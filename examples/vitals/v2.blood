@@ -180,12 +180,28 @@ pub fn draw_sparkline_v2(id: str, samples: [f32], r: marrow.Rect, rgba: u32) nee
     marrow.UiV2.r#region(id, sr, false)
 }
 
+/// Loads `SHOW_COORDS_CFG_KEY` (`"vitals.show_coords"`) from `marrow.Save.cfg_get`
+/// when present. Kept separate from `on_hud_2d` so the standalone `.Hud2d` hook stays
+/// strictly within `vitals/marrow.blood`'s `[.Hud, .Input]` capability sandbox.
+pub fn load_config_v2(mut st: VitalsState) needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(SHOW_COORDS_CFG_KEY, "")
+    if raw.len() > 0u64 {
+        st.show_coords = parse_bool_cfg(raw)
+    }
+}
+
 /// Renders the sharp top-left Jade/F3-style Vitals HUD plate and optional expanded
 /// 120-frame sparkline card through `marrow.UiV2`. Never fabricates timings when
 /// `st.fps_ewma` is unmeasured (`0` or non-finite).
-pub fn render_hud_v2(
+///
+/// When `st.show_coords` is `true` and `coords` is `.Some(pos)` with finite values,
+/// renders `XYZ: <x> / <y> / <z>` in `Mojangles` (`font_page = 0`) beneath the summary
+/// line on the exact same sharp 1px-bordered translucent plate. When `st.show_coords`
+/// is `false` (default) or `coords` is `.None`, emits the exact single-line plate.
+pub fn render_hud_v2_at(
     mut st: VitalsState,
     mut inp: VitalsV2Input,
+    coords: Option<marrow.Vec3d>,
 ) needs { marrow.Core, marrow.UiV2, marrow.Input } {
     let mouse_left: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
     let clicked_left: bool = mouse_left && !inp.prev_mouse_left
@@ -212,19 +228,45 @@ pub fn render_hud_v2(
     let pad_x: f32 = 6.0f32
     let gap: f32 = 6.0f32
     let plate_w: f32 = snap_px(pad_x + text_w + gap + chip_w + pad_x)
-    let plate_h: f32 = snap_px(if lh + 8.0f32 >= 18.0f32 { lh + 8.0f32 } else { 18.0f32 })
+    let top_h: f32 = snap_px(if lh + 8.0f32 >= 18.0f32 { lh + 8.0f32 } else { 18.0f32 })
+    let plate_h: f32 = top_h
+    let coords_str: str = ""
+    let show_line: bool = false
+    if st.show_coords {
+        if coords is .Some(pos) {
+            if pos_is_finite(pos) {
+                coords_str = format_coords(pos)
+                let coords_w: f32 = snap_px(marrow.UiV2.measure_text(coords_str, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+                let need_w: f32 = snap_px(pad_x + coords_w + pad_x)
+                if need_w > plate_w {
+                    plate_w = need_w
+                }
+                plate_h = snap_px(top_h + snap_px(lh + 3.0f32))
+                show_line = true
+            }
+        }
+    }
     let px: f32 = 8.0f32
     let py: f32 = 8.0f32
     let plate_r: marrow.Rect = marrow.rect(px, py, plate_w, plate_h)
 
     marrow.UiV2.surface(plate_r, v2_surface_style(V2_COL_PLATE_BG, V2_COL_PLATE_BORDER))
-    let ty: f32 = snap_px(py + (plate_h - lh) * 0.5f32)
+    let ty: f32 = snap_px(py + (top_h - lh) * 0.5f32)
     marrow.UiV2.glyph_run("vitals.summary", summary, px + pad_x, ty, 0u8, 1.0f32, if has_fps { fps_color(st) } else { COL_TEXT_SEC }, marrow.GLYPH_FLAG_SHADOW)
 
-    let chip_r: marrow.Rect = marrow.rect(px + pad_x + text_w + gap, py + 2.0f32, chip_w, plate_h - 4.0f32)
+    let chip_x: f32 = if show_line {
+        snap_px(px + plate_w - pad_x - chip_w)
+    } else {
+        px + pad_x + text_w + gap
+    }
+    let chip_r: marrow.Rect = marrow.rect(chip_x, py + 2.0f32, chip_w, top_h - 4.0f32)
     let chip_hov: bool = marrow.UiV2.hit_test(chip_r)
     marrow.UiV2.surface(chip_r, v2_surface_style(if chip_hov { V2_COL_CHIP_HOVER } else { V2_COL_CHIP_BG }, V2_COL_CHIP_BORDER))
     marrow.UiV2.glyph_run("vitals.more", chip, chip_r.x + 3.0f32, ty, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    if show_line {
+        let cy: f32 = snap_px(ty + lh + 3.0f32)
+        marrow.UiV2.glyph_run("vitals.coords", coords_str, px + pad_x, cy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
+    }
     marrow.UiV2.r#region("vitals.plate", plate_r, true)
     if chip_hov && clicked_left {
         st.expanded = !st.expanded
@@ -270,6 +312,15 @@ pub fn render_hud_v2(
         r += 1u64
     }
     marrow.UiV2.r#region("vitals.card", card_r, true)
+}
+
+/// Renders the Vitals HUD via `marrow.UiV2` using `st.last_pos` when `st.in_world` is `true`.
+pub fn render_hud_v2(
+    mut st: VitalsState,
+    mut inp: VitalsV2Input,
+) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    let coords: Option<marrow.Vec3d> = if st.in_world { .Some(st.last_pos) } else { .None }
+    render_hud_v2_at(mut st, mut inp, coords)
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint invoked by fused `.bmod` shims.
