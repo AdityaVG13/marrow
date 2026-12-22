@@ -128,6 +128,8 @@ public final class VirtualPackV2 {
     private static final String PFX_TAGS_ITEMS = "tags/items/";
     private static final String COLON_NEOFORGE = "neoforge:";
     private static final String COLON_FORGE = "forge:";
+    private static final String KEY_FABRIC_LOAD_CONDITIONS = "fabric:load_conditions";
+    private static final String KEY_QUILT_LOAD_CONDITIONS = "quilt:load_conditions";
     private static final int SD_KIND_NONE = 0;
     private static final int SD_KIND_RECIPE = 1;
     private static final int SD_KIND_ADVANCEMENT = 2;
@@ -352,6 +354,7 @@ public final class VirtualPackV2 {
     private static final int MAX_LEGACY_TEX_CACHE_ENTRIES = 16384;
     private static final int MAX_LEGACY_SOUNDS_CACHE_ENTRIES = 1024;
     private static final String PATH_SOUNDS_JSON = "sounds.json";
+    private static final byte[] SFX_SOUNDS_JSON_BYTES = PATH_SOUNDS_JSON.getBytes(StandardCharsets.UTF_8);
     private static final String PFX_SOUNDS = "sounds/";
     private static final String SFX_OGG = ".ogg";
     private static final String SOUND_TYPE_FILE = "file";
@@ -1350,6 +1353,7 @@ public final class VirtualPackV2 {
         String colonPrefix = isServerData ? null : (namespace + ":");
         Slot[] snap = idx.slots;
         PublishedSlots pub = isServerData ? null : idx.published;
+        boolean legacyTex = !isServerData && isExtendedLegacyTextureEnabled();
         for (int i = 0; i < matches.size(); i++) {
             String rel = matches.get(i);
             byte[] data;
@@ -1359,6 +1363,10 @@ public final class VirtualPackV2 {
             } else if (idx.mergedBlocksAtlas != null
                 && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(rel)) {
                 data = idx.mergedBlocksAtlas.clone();
+            } else if (legacyTex && isLegacyPluralTextureMcmeta(rel)) {
+                String basePngPath = rel.substring(0, rel.length() - SFX_MCMETA.length());
+                LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
+                data = readLegacyTextureHitBytes(target, true);
             } else {
                 data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
                 if (data != null) {
@@ -1378,7 +1386,35 @@ public final class VirtualPackV2 {
 
     /** Returns sorted, deduplicated relative resource paths in {@code assets/} or {@code data/}. */
     public List<String> listPaths(boolean isServerData, String namespace, String prefix) {
-        return matchPaths(ensureIndex(), isServerData, namespace, prefix);
+        IndexSnapshot idx = ensureIndex();
+        List<String> matches = matchPaths(idx, isServerData, namespace, prefix);
+        if (isServerData || matches.isEmpty() || !isExtendedLegacyTextureEnabled()) {
+            return matches;
+        }
+        PublishedSlots pub = idx.published;
+        List<String> filtered = null;
+        for (int i = 0; i < matches.size(); i++) {
+            String rel = matches.get(i);
+            if (isLegacyPluralTextureMcmeta(rel) && !legacyPluralMcmetaExists(pub, namespace, rel)) {
+                if (filtered == null) {
+                    filtered = new ArrayList<String>(matches.size() - 1);
+                    for (int j = 0; j < i; j++) {
+                        filtered.add(matches.get(j));
+                    }
+                }
+                continue;
+            }
+            if (filtered != null) {
+                filtered.add(rel);
+            }
+        }
+        return filtered != null ? filtered : matches;
+    }
+
+    private static boolean legacyPluralMcmetaExists(PublishedSlots pub, String namespace, String mcmetaPath) {
+        String basePngPath = mcmetaPath.substring(0, mcmetaPath.length() - SFX_MCMETA.length());
+        LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
+        return legacyTextureHitExists(target, true);
     }
 
     /** Returns the number of malformed/unsafe VFS path entries skipped while building the index. */
@@ -2664,6 +2700,10 @@ public final class VirtualPackV2 {
         Set<String> knownItemNamespaces,
         Set<String> vfsItemTags
     ) {
+        if (root.fields.containsKey(KEY_FABRIC_LOAD_CONDITIONS)
+            || root.fields.containsKey(KEY_QUILT_LOAD_CONDITIONS)) {
+            return true;
+        }
         if (isNonMinecraftNamespaced(root.getString("type"))) {
             return true;
         }
@@ -5350,6 +5390,9 @@ public final class VirtualPackV2 {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
         final ConcurrentHashMap<String, byte[]> legacySoundsJsonCache = new ConcurrentHashMap<String, byte[]>();
+        final Object legacySoundsLock = new Object();
+        volatile boolean legacySoundsReady;
+        volatile boolean legacySoundsTruncated;
         final Object modelEdgeLock = new Object();
         final Map<String, String> committedModelEdges = new HashMap<String, String>();
         final ConcurrentHashMap<LegacyCacheKey, LegacyTextureHit> legacyTextureCache =
@@ -6811,124 +6854,256 @@ public final class VirtualPackV2 {
             return raw;
         }
         ConcurrentHashMap<String, byte[]> cache = pub.legacySoundsJsonCache;
-        byte[] cached = cache.get(namespace);
-        if (cached != null) {
-            return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+        if (pub.legacySoundsReady) {
+            byte[] cached = cache.get(namespace);
+            if (cached != null) {
+                return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+            }
+            if (!pub.legacySoundsTruncated) {
+                return raw;
+            }
         }
-        byte[] filtered = filterLegacySoundsJson(pub.slots, namespace, raw);
-        if (cache.size() < MAX_LEGACY_SOUNDS_CACHE_ENTRIES) {
-            cache.putIfAbsent(namespace, filtered != null ? filtered : MODEL_UNMODIFIED);
+        synchronized (pub.legacySoundsLock) {
+            if (pub.legacySoundsReady) {
+                byte[] cached = cache.get(namespace);
+                if (cached != null) {
+                    return cached == MODEL_UNMODIFIED ? raw : cached.clone();
+                }
+                if (!pub.legacySoundsTruncated) {
+                    return raw;
+                }
+            }
+            Map<String, byte[]> filteredAll = filterAllLegacySoundsJson(pub.slots);
+            if (!pub.legacySoundsReady) {
+                boolean truncated = false;
+                for (Map.Entry<String, byte[]> e : filteredAll.entrySet()) {
+                    if (cache.size() >= MAX_LEGACY_SOUNDS_CACHE_ENTRIES) {
+                        truncated = true;
+                        break;
+                    }
+                    cache.putIfAbsent(e.getKey(), e.getValue());
+                }
+                pub.legacySoundsTruncated = truncated;
+                pub.legacySoundsReady = true;
+            }
+            byte[] filtered = filteredAll.get(namespace);
+            if (filtered == null || filtered == MODEL_UNMODIFIED) {
+                return raw;
+            }
+            return filtered.clone();
         }
-        return filtered != null ? filtered.clone() : raw;
     }
 
-    private static byte[] filterLegacySoundsJson(Slot[] snap, String namespace, byte[] raw) {
-        JsonObj root = parseJsonObj(raw);
-        if (root == null || root.fields.isEmpty()) {
-            return null;
-        }
-        LinkedHashMap<String, JsonObj> keptEvents = new LinkedHashMap<String, JsonObj>();
-        LinkedHashMap<String, List<JsonVal>> keptSounds = new LinkedHashMap<String, List<JsonVal>>();
-        LinkedHashMap<String, JsonVal> passthrough = new LinkedHashMap<String, JsonVal>();
-        Set<String> droppedEvents = new HashSet<String>();
-        boolean changed = false;
+    private static final class LegacySoundsFile {
+        final String namespace;
+        final JsonObj root;
+        final LinkedHashMap<String, JsonObj> keptEvents = new LinkedHashMap<String, JsonObj>();
+        final LinkedHashMap<String, List<JsonVal>> keptSounds = new LinkedHashMap<String, List<JsonVal>>();
+        final LinkedHashMap<String, JsonVal> passthrough = new LinkedHashMap<String, JsonVal>();
+        boolean changed;
 
-        for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
-            String eventKey = e.getKey();
-            JsonVal val = e.getValue();
-            if (!(val instanceof JsonObj)) {
-                passthrough.put(eventKey, val);
+        LegacySoundsFile(String namespace, JsonObj root) {
+            this.namespace = namespace;
+            this.root = root;
+        }
+    }
+
+    private static final class LegacySoundNode {
+        final String fqId;
+        final LegacySoundsFile file;
+        final String eventKey;
+        final List<JsonVal> sounds;
+
+        LegacySoundNode(String fqId, LegacySoundsFile file, String eventKey, List<JsonVal> sounds) {
+            this.fqId = fqId;
+            this.file = file;
+            this.eventKey = eventKey;
+            this.sounds = sounds;
+        }
+    }
+
+    private static TreeSet<String> collectLegacySoundsNamespaces(Slot[] snap) {
+        TreeSet<String> namespaces = new TreeSet<String>();
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        int suffixLen = SFX_SOUNDS_JSON_BYTES.length;
+        long minLen = (long) (suffixLen + 2);
+        for (int si = 0; si < MAX_SLOTS; si++) {
+            Slot s = snap[si];
+            if (s == null || s.count == 0) {
                 continue;
             }
-            JsonObj evObj = (JsonObj) val;
-            JsonVal soundsVal = evObj.get("sounds");
-            if (!(soundsVal instanceof JsonArr)) {
-                passthrough.put(eventKey, val);
-                continue;
-            }
-            JsonArr soundsArr = (JsonArr) soundsVal;
-            List<JsonVal> kept = new ArrayList<JsonVal>(soundsArr.items.size());
-            for (int i = 0; i < soundsArr.items.size(); i++) {
-                JsonVal item = soundsArr.items.get(i);
-                if (isLegacySoundEntryValid(snap, namespace, item, droppedEvents)) {
-                    kept.add(item);
+            long arenaLen = s.arenaLength();
+            for (int i = 0; i < s.count; i++) {
+                long pOff = s.pathOffAt(i);
+                long pLen = s.pathLenAt(i);
+                if (pLen < minLen || pLen > MAX_PATH_BYTES
+                    || Long.compareUnsigned(pOff, arenaLen) > 0
+                    || Long.compareUnsigned(pLen, arenaLen - pOff) > 0) {
+                    continue;
+                }
+                if (!s.pathEquals(pOff + pLen - suffixLen, SFX_SOUNDS_JSON_BYTES)) {
+                    continue;
+                }
+                byte[] rawPath = s.copySlice(pOff, (int) pLen);
+                byte sep = rawPath[rawPath.length - suffixLen - 1];
+                if (sep != '/' && sep != ':') {
+                    continue;
+                }
+                String key;
+                try {
+                    key = decoder.reset().decode(ByteBuffer.wrap(rawPath)).toString();
+                } catch (CharacterCodingException e) {
+                    continue;
+                }
+                int nsEnd = key.length() - suffixLen - 1;
+                String ns;
+                if (sep == '/') {
+                    if (!key.startsWith(PFX_ASSETS) || nsEnd <= PFX_ASSETS.length()) {
+                        continue;
+                    }
+                    ns = key.substring(PFX_ASSETS.length(), nsEnd);
                 } else {
-                    changed = true;
+                    ns = key.substring(0, nsEnd);
+                }
+                if (isSafeNamespace(ns)) {
+                    namespaces.add(ns);
                 }
             }
-            if (kept.isEmpty()) {
-                changed = true;
-                droppedEvents.add(namespace + ":" + eventKey);
-            } else {
-                keptEvents.put(eventKey, evObj);
-                keptSounds.put(eventKey, kept);
+        }
+        return namespaces;
+    }
+
+    private static Map<String, byte[]> filterAllLegacySoundsJson(Slot[] snap) {
+        TreeSet<String> namespaces = collectLegacySoundsNamespaces(snap);
+        Map<String, byte[]> results = new HashMap<String, byte[]>(Math.max(4, namespaces.size() * 2));
+        if (namespaces.isEmpty()) {
+            return results;
+        }
+        List<LegacySoundsFile> files = new ArrayList<LegacySoundsFile>(namespaces.size());
+        LinkedHashMap<String, LegacySoundNode> globalKeptSounds = new LinkedHashMap<String, LegacySoundNode>();
+        Set<String> droppedEvents = new HashSet<String>();
+
+        for (String ns : namespaces) {
+            byte[] raw = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PATH_SOUNDS_JSON);
+            if (raw == null || raw.length == 0) {
+                continue;
+            }
+            JsonObj root = parseJsonObj(raw);
+            if (root == null || root.fields.isEmpty()) {
+                results.put(ns, MODEL_UNMODIFIED);
+                continue;
+            }
+            LegacySoundsFile file = new LegacySoundsFile(ns, root);
+            for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
+                String eventKey = e.getKey();
+                JsonVal val = e.getValue();
+                if (!(val instanceof JsonObj)) {
+                    file.passthrough.put(eventKey, val);
+                    continue;
+                }
+                JsonObj evObj = (JsonObj) val;
+                JsonVal soundsVal = evObj.get("sounds");
+                if (!(soundsVal instanceof JsonArr)) {
+                    file.passthrough.put(eventKey, val);
+                    continue;
+                }
+                JsonArr soundsArr = (JsonArr) soundsVal;
+                List<JsonVal> kept = new ArrayList<JsonVal>(soundsArr.items.size());
+                for (int i = 0; i < soundsArr.items.size(); i++) {
+                    JsonVal item = soundsArr.items.get(i);
+                    if (isLegacySoundEntryValid(snap, ns, item, droppedEvents)) {
+                        kept.add(item);
+                    } else {
+                        file.changed = true;
+                    }
+                }
+                String fqId = ns + ":" + eventKey;
+                if (kept.isEmpty()) {
+                    file.changed = true;
+                    droppedEvents.add(fqId);
+                } else {
+                    file.keptEvents.put(eventKey, evObj);
+                    file.keptSounds.put(eventKey, kept);
+                    globalKeptSounds.put(fqId, new LegacySoundNode(fqId, file, eventKey, kept));
+                }
+            }
+            files.add(file);
+        }
+
+        if (removeLegacySoundCycles(globalKeptSounds)) {
+            Iterator<Map.Entry<String, LegacySoundNode>> it = globalKeptSounds.entrySet().iterator();
+            while (it.hasNext()) {
+                LegacySoundNode node = it.next().getValue();
+                if (node.sounds.isEmpty()) {
+                    it.remove();
+                    node.file.keptSounds.remove(node.eventKey);
+                    node.file.keptEvents.remove(node.eventKey);
+                    node.file.changed = true;
+                    droppedEvents.add(node.fqId);
+                }
             }
         }
 
-        if (removeLegacySameFileSoundCycles(namespace, keptSounds)) {
-            changed = true;
-            Iterator<Map.Entry<String, List<JsonVal>>> it = keptSounds.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<String, List<JsonVal>> e = it.next();
-                if (e.getValue().isEmpty()) {
-                    String evKey = e.getKey();
-                    it.remove();
-                    keptEvents.remove(evKey);
-                    droppedEvents.add(namespace + ":" + evKey);
-                }
-            }
-        }
-        if (!changed) {
-            return null;
-        }
-        if (!droppedEvents.isEmpty() && !keptSounds.isEmpty()) {
+        if (!droppedEvents.isEmpty() && !globalKeptSounds.isEmpty()) {
             boolean progress = true;
             while (progress) {
                 progress = false;
-                Iterator<Map.Entry<String, List<JsonVal>>> it = keptSounds.entrySet().iterator();
+                Iterator<Map.Entry<String, LegacySoundNode>> it = globalKeptSounds.entrySet().iterator();
                 while (it.hasNext()) {
-                    Map.Entry<String, List<JsonVal>> e = it.next();
-                    List<JsonVal> list = e.getValue();
+                    LegacySoundNode node = it.next().getValue();
+                    List<JsonVal> list = node.sounds;
                     for (int i = list.size() - 1; i >= 0; i--) {
-                        LegacySoundRef ref = parseLegacySoundRef(namespace, list.get(i));
+                        LegacySoundRef ref = parseLegacySoundRef(node.file.namespace, list.get(i));
                         if (ref == null || (ref.isEvent && droppedEvents.contains(ref.namespace + ":" + ref.path))) {
                             list.remove(i);
+                            node.file.changed = true;
                         }
                     }
                     if (list.isEmpty()) {
-                        String evKey = e.getKey();
                         it.remove();
-                        keptEvents.remove(evKey);
-                        droppedEvents.add(namespace + ":" + evKey);
+                        node.file.keptSounds.remove(node.eventKey);
+                        node.file.keptEvents.remove(node.eventKey);
+                        node.file.changed = true;
+                        droppedEvents.add(node.fqId);
                         progress = true;
                     }
                 }
             }
         }
 
-        JsonObj out = new JsonObj();
-        for (Map.Entry<String, JsonVal> e : root.fields.entrySet()) {
-            String eventKey = e.getKey();
-            if (passthrough.containsKey(eventKey)) {
-                out.put(eventKey, passthrough.get(eventKey));
+        for (int fi = 0; fi < files.size(); fi++) {
+            LegacySoundsFile file = files.get(fi);
+            if (!file.changed) {
+                results.put(file.namespace, MODEL_UNMODIFIED);
                 continue;
             }
-            JsonObj origEv = keptEvents.get(eventKey);
-            if (origEv == null) {
-                continue;
+            JsonObj out = new JsonObj();
+            for (Map.Entry<String, JsonVal> e : file.root.fields.entrySet()) {
+                String eventKey = e.getKey();
+                if (file.passthrough.containsKey(eventKey)) {
+                    out.put(eventKey, file.passthrough.get(eventKey));
+                    continue;
+                }
+                JsonObj origEv = file.keptEvents.get(eventKey);
+                if (origEv == null) {
+                    continue;
+                }
+                List<JsonVal> list = file.keptSounds.get(eventKey);
+                JsonArr newArr = new JsonArr();
+                for (int i = 0; i < list.size(); i++) {
+                    newArr.add(list.get(i));
+                }
+                JsonObj newEv = new JsonObj();
+                for (Map.Entry<String, JsonVal> fe : origEv.fields.entrySet()) {
+                    newEv.put(fe.getKey(), "sounds".equals(fe.getKey()) ? newArr : fe.getValue());
+                }
+                out.put(eventKey, newEv);
             }
-            List<JsonVal> list = keptSounds.get(eventKey);
-            JsonArr newArr = new JsonArr();
-            for (int i = 0; i < list.size(); i++) {
-                newArr.add(list.get(i));
-            }
-            JsonObj newEv = new JsonObj();
-            for (Map.Entry<String, JsonVal> fe : origEv.fields.entrySet()) {
-                newEv.put(fe.getKey(), "sounds".equals(fe.getKey()) ? newArr : fe.getValue());
-            }
-            out.put(eventKey, newEv);
+            results.put(file.namespace, serializeJson(out));
         }
-        return serializeJson(out);
+        return results;
     }
 
     private static final class LegacySoundRef {
@@ -6982,56 +7157,57 @@ public final class VirtualPackV2 {
         return new LegacySoundRef(sNs, sSub, isEvent);
     }
 
-    private static boolean removeLegacySameFileSoundCycles(
-        String namespace,
-        LinkedHashMap<String, List<JsonVal>> keptSounds
-    ) {
-        if (keptSounds.isEmpty()) {
+    private static boolean removeLegacySoundCycles(LinkedHashMap<String, LegacySoundNode> globalKeptSounds) {
+        if (globalKeptSounds.isEmpty()) {
             return false;
         }
         final Integer visiting = Integer.valueOf(1);
         final Integer visited = Integer.valueOf(2);
-        Map<String, Integer> state = new HashMap<String, Integer>(keptSounds.size() * 2);
-        List<String> nodeStack = new ArrayList<String>();
+        Map<String, Integer> state = new HashMap<String, Integer>(globalKeptSounds.size() * 2);
+        List<LegacySoundNode> nodeStack = new ArrayList<LegacySoundNode>();
         List<Integer> indexStack = new ArrayList<Integer>();
         boolean removed = false;
 
-        for (String start : keptSounds.keySet()) {
-            if (state.containsKey(start)) {
+        for (LegacySoundNode start : globalKeptSounds.values()) {
+            if (state.containsKey(start.fqId)) {
                 continue;
             }
-            state.put(start, visiting);
+            state.put(start.fqId, visiting);
             nodeStack.add(start);
             indexStack.add(Integer.valueOf(0));
             while (!nodeStack.isEmpty()) {
                 int top = nodeStack.size() - 1;
-                String cur = nodeStack.get(top);
+                LegacySoundNode cur = nodeStack.get(top);
                 int idx = indexStack.get(top).intValue();
-                List<JsonVal> list = keptSounds.get(cur);
+                List<JsonVal> list = cur.sounds;
                 if (idx >= list.size()) {
-                    state.put(cur, visited);
+                    state.put(cur.fqId, visited);
                     nodeStack.remove(top);
                     indexStack.remove(top);
                     continue;
                 }
-                LegacySoundRef ref = parseLegacySoundRef(namespace, list.get(idx));
-                if (ref != null && ref.isEvent && namespace.equals(ref.namespace)
-                    && keptSounds.containsKey(ref.path)) {
-                    Integer targetState = state.get(ref.path);
-                    if (visiting.equals(targetState)) {
-                        list.remove(idx);
-                        removed = true;
+                LegacySoundRef ref = parseLegacySoundRef(cur.file.namespace, list.get(idx));
+                if (ref != null && ref.isEvent) {
+                    String targetFq = ref.namespace + ":" + ref.path;
+                    LegacySoundNode target = globalKeptSounds.get(targetFq);
+                    if (target != null) {
+                        Integer targetState = state.get(targetFq);
+                        if (visiting.equals(targetState)) {
+                            list.remove(idx);
+                            cur.file.changed = true;
+                            removed = true;
+                            continue;
+                        }
+                        indexStack.set(top, Integer.valueOf(idx + 1));
+                        if (targetState == null) {
+                            state.put(targetFq, visiting);
+                            nodeStack.add(target);
+                            indexStack.add(Integer.valueOf(0));
+                        }
                         continue;
                     }
-                    indexStack.set(top, Integer.valueOf(idx + 1));
-                    if (targetState == null) {
-                        state.put(ref.path, visiting);
-                        nodeStack.add(ref.path);
-                        indexStack.add(Integer.valueOf(0));
-                    }
-                } else {
-                    indexStack.set(top, Integer.valueOf(idx + 1));
                 }
+                indexStack.set(top, Integer.valueOf(idx + 1));
             }
         }
         return removed;

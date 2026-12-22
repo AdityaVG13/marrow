@@ -73,6 +73,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
 
 import static com.marrow.hostcore.HostAbi.HOOK_BLOCK_BREAK;
@@ -129,6 +131,8 @@ public final class ProxyFactoryTest {
             testCollisionBox17EmptyVsFallback(verifier);
             testCreativeTabDefIdZeroRoutesToTools();
             testMsh2EmbeddedBlockIndexBounds();
+            testShapeCacheReloadDoesNotRetainStaleGeometry();
+            testSoundBufferInvalidationOnReplaceAndPackReload();
         } finally {
             resetAll();
         }
@@ -8118,5 +8122,466 @@ public final class ProxyFactoryTest {
         putU32Le(emptyZeroStrideBlk0, 72, 0);
         expectIllegalArgMcnt(emptyZeroStrideBlk0,
                 "empty TBL_BLOCK with stride 0 rejects embedded MSH2 block 0");
+    }
+
+    private static byte[] buildTwoBlockCollisionMsh2(int b0MaxQ, int b1MaxQ) {
+        int entries = 2;
+        int boxes = 2;
+        int bodyLen = 16 + entries * 16 + boxes * 12;
+        byte[] out = new byte[bodyLen + 4];
+        putU32Le(out, 0, Msh2ShapeReader.MAGIC);
+        putU16Le(out, 4, Msh2ShapeReader.VERSION);
+        putU16Le(out, 6, 0);
+        putU32Le(out, 8, entries);
+        putU32Le(out, 12, boxes);
+        for (int i = 0; i < 2; i++) {
+            int rec = 16 + i * 16;
+            putU32Le(out, rec, i);
+            putU16Le(out, rec + 4, Msh2ShapeReader.STATE_DEFAULT);
+            out[rec + 6] = (byte) Msh2ShapeReader.COLLISION;
+            out[rec + 7] = 0;
+            putU32Le(out, rec + 8, i);
+            putU32Le(out, rec + 12, 1);
+        }
+        int p0 = 16 + entries * 16;
+        putU16Le(out, p0, 0); putU16Le(out, p0 + 2, 0); putU16Le(out, p0 + 4, 0);
+        putU16Le(out, p0 + 6, b0MaxQ); putU16Le(out, p0 + 8, b0MaxQ); putU16Le(out, p0 + 10, b0MaxQ);
+        int p1 = p0 + 12;
+        putU16Le(out, p1, 0); putU16Le(out, p1 + 2, 0); putU16Le(out, p1 + 4, 0);
+        putU16Le(out, p1 + 6, b1MaxQ); putU16Le(out, p1 + 8, b1MaxQ); putU16Le(out, p1 + 10, b1MaxQ);
+        CRC32 crc = new CRC32();
+        crc.update(out, 0, bodyLen);
+        putU32Le(out, bodyLen, (int) crc.getValue());
+        return out;
+    }
+
+    private static void testShapeCacheReloadDoesNotRetainStaleGeometry() throws Exception {
+        resetAll();
+        try {
+            // 1. Concurrent setShapeReader reload while Thread A is paused mid-build for block 0.
+            final Msh2ShapeReader oldReader = Msh2ShapeReader.parse(buildTwoBlockCollisionMsh2(16, 32));
+            final Msh2ShapeReader newReader = Msh2ShapeReader.parse(buildTwoBlockCollisionMsh2(48, 32));
+            final CountDownLatch enteredOldBuild = new CountDownLatch(1);
+            final CountDownLatch allowOldBuildFinish = new CountDownLatch(1);
+            final AtomicInteger oldBlock0Builds = new AtomicInteger();
+            final AtomicInteger newBlock0Builds = new AtomicInteger();
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            final AtomicReference<Object> workerResult = new AtomicReference<Object>();
+
+            ProxyBlockFactory.setShapeReader(oldReader);
+            ProxyBlockFactory.setShapeBuilder(new ShapeBuilder() {
+                @Override public Object empty() { return new FakeVoxelShape(new double[0][]); }
+                @Override public Object box(double[] b) {
+                    if (Math.abs(b[3] - 0.25) < 1e-6 && oldBlock0Builds.incrementAndGet() == 1) {
+                        enteredOldBuild.countDown();
+                        try {
+                            if (!allowOldBuildFinish.await(10L, TimeUnit.SECONDS)) {
+                                throw new AssertionError("timed out waiting to finish old shape build");
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    } else if (Math.abs(b[3] - 0.75) < 1e-6) {
+                        newBlock0Builds.incrementAndGet();
+                    }
+                    return new FakeVoxelShape(new double[][] { b.clone() });
+                }
+                @Override public Object union(Object a, Object b) { return a; }
+            });
+
+            Thread worker = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        workerResult.set(ProxyBlockFactory.resolveShape(
+                                null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1));
+                    } catch (Throwable t) {
+                        workerErr.set(t);
+                    }
+                }
+            }, "shape-cache-reload-test");
+            worker.start();
+            check(enteredOldBuild.await(10L, TimeUnit.SECONDS), "worker entered old shape build");
+
+            // Reload reader and resolve block 1 so the current cache epoch advances before worker finishes.
+            ProxyBlockFactory.setShapeReader(newReader);
+            FakeVoxelShape blk1 = (FakeVoxelShape) ProxyBlockFactory.resolveShape(
+                    null, 1, null, Msh2ShapeReader.COLLISION, MC_1_21_1);
+            approx(0.5, blk1.boxes[0][3], "block 1 resolves on new epoch");
+
+            allowOldBuildFinish.countDown();
+            worker.join(10000L);
+            check(!worker.isAlive(), "worker exited cleanly");
+            check(workerErr.get() == null, "worker threw no error: " + workerErr.get());
+            check(workerResult.get() != null, "worker returned old shape");
+
+            FakeVoxelShape afterReload = (FakeVoxelShape) ProxyBlockFactory.resolveShape(
+                    null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1);
+            approx(0.75, afterReload.boxes[0][3], "block 0 returns new collision shape after reload");
+            eq(1, newBlock0Builds.get(), "new block 0 built once");
+            FakeVoxelShape cached = (FakeVoxelShape) ProxyBlockFactory.resolveShape(
+                    null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1);
+            check(cached == afterReload, "subsequent lookup hits new epoch cache");
+            eq(1, newBlock0Builds.get(), "cached new block 0 not rebuilt");
+
+            // 2. Concurrent setShapeBuilder reload while worker is paused mid-build.
+            final CountDownLatch enteredBuilder = new CountDownLatch(1);
+            final CountDownLatch allowBuilder = new CountDownLatch(1);
+            final AtomicReference<Throwable> builderErr = new AtomicReference<Throwable>();
+            ProxyBlockFactory.setShapeBuilder(new ShapeBuilder() {
+                @Override public Object empty() { return "old-empty"; }
+                @Override public Object box(double[] b) {
+                    if (Math.abs(b[3] - 0.75) < 1e-6) {
+                        enteredBuilder.countDown();
+                        try {
+                            allowBuilder.await(10L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    return "old-builder-shape";
+                }
+                @Override public Object union(Object a, Object b) { return a; }
+            });
+            Thread bWorker = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        ProxyBlockFactory.resolveShape(null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1);
+                    } catch (Throwable t) {
+                        builderErr.set(t);
+                    }
+                }
+            }, "shape-builder-reload-test");
+            bWorker.start();
+            check(enteredBuilder.await(10L, TimeUnit.SECONDS), "builder worker paused");
+            ProxyBlockFactory.setShapeBuilder(new ShapeBuilder() {
+                @Override public Object empty() { return "new-empty"; }
+                @Override public Object box(double[] b) { return "new-builder-shape"; }
+                @Override public Object union(Object a, Object b) { return a; }
+            });
+            allowBuilder.countDown();
+            bWorker.join(10000L);
+            check(builderErr.get() == null, "builder worker threw no error: " + builderErr.get());
+            eq("new-builder-shape",
+                    String.valueOf(ProxyBlockFactory.resolveShape(null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1)),
+                    "setShapeBuilder does not retain stale shape from in-flight build");
+        } finally {
+            resetAll();
+        }
+    }
+
+    private static final class RecordingOpenAlBackend implements SoundCommandQueue.OpenAlBackend {
+        boolean hasContext = true;
+        int nextSourceId = 1;
+        int nextBufferId = 1;
+        int genBufferCalls;
+        final Set<Integer> liveBuffers = new LinkedHashSet<Integer>();
+        final Set<Integer> deletedBuffers = new LinkedHashSet<Integer>();
+        final Map<Integer, byte[]> uploadedByBuffer = new HashMap<Integer, byte[]>();
+        final Map<Integer, Integer> sourceBuffer = new HashMap<Integer, Integer>();
+        final Map<Integer, Integer> sourceState = new HashMap<Integer, Integer>();
+
+        private void requireCtx() {
+            if (!hasContext) {
+                throw new AssertionError("OpenAL called without active context");
+            }
+        }
+
+        @Override public boolean hasCurrentContext() { return hasContext; }
+
+        @Override public int genSource() {
+            requireCtx();
+            int id = nextSourceId++;
+            sourceBuffer.put(Integer.valueOf(id), Integer.valueOf(0));
+            sourceState.put(Integer.valueOf(id), Integer.valueOf(SoundCommandQueue.AL_INITIAL));
+            return id;
+        }
+
+        @Override public void deleteSource(int source) {
+            requireCtx();
+            sourceBuffer.remove(Integer.valueOf(source));
+            sourceState.remove(Integer.valueOf(source));
+        }
+
+        @Override public int genBuffer() {
+            requireCtx();
+            genBufferCalls++;
+            int id = nextBufferId++;
+            liveBuffers.add(Integer.valueOf(id));
+            return id;
+        }
+
+        @Override public void deleteBuffer(int buffer) {
+            requireCtx();
+            for (Integer attached : sourceBuffer.values()) {
+                if (attached.intValue() == buffer) {
+                    throw new AssertionError("deleted buffer " + buffer + " while still attached");
+                }
+            }
+            liveBuffers.remove(Integer.valueOf(buffer));
+            deletedBuffers.add(Integer.valueOf(buffer));
+        }
+
+        @Override public void bufferData(int buffer, int format, ByteBuffer pcm, int sampleRate) {
+            requireCtx();
+            byte[] copy = new byte[pcm.remaining()];
+            pcm.duplicate().get(copy);
+            uploadedByBuffer.put(Integer.valueOf(buffer), copy);
+        }
+
+        @Override public void sourcei(int source, int param, int value) {
+            requireCtx();
+            if (param == SoundCommandQueue.AL_BUFFER) {
+                sourceBuffer.put(Integer.valueOf(source), Integer.valueOf(value));
+            }
+        }
+
+        @Override public void sourcef(int source, int param, float value) { requireCtx(); }
+        @Override public void source3f(int source, int param, float v1, float v2, float v3) { requireCtx(); }
+
+        @Override public void sourcePlay(int source) {
+            requireCtx();
+            sourceState.put(Integer.valueOf(source), Integer.valueOf(SoundCommandQueue.AL_PLAYING));
+        }
+
+        @Override public void sourceStop(int source) {
+            requireCtx();
+            sourceState.put(Integer.valueOf(source), Integer.valueOf(SoundCommandQueue.AL_STOPPED));
+        }
+
+        @Override public int getSourcei(int source, int param) {
+            requireCtx();
+            if (param == SoundCommandQueue.AL_SOURCE_STATE) {
+                Integer st = sourceState.get(Integer.valueOf(source));
+                return st != null ? st.intValue() : SoundCommandQueue.AL_STOPPED;
+            }
+            return 0;
+        }
+
+        @Override public int getError() {
+            requireCtx();
+            return SoundCommandQueue.AL_NO_ERROR;
+        }
+    }
+
+    private static void eqResult(
+            SoundCommandQueue.DispatchResult expected, SoundCommandQueue.DispatchResult actual, String msg) {
+        check(expected == actual, msg + " (expected=" + expected + ", actual=" + actual + ")");
+    }
+
+    private static SoundCommandQueue.SoundCommand oggCmd(long hash, long voiceId, boolean stop) {
+        int flags = stop ? SoundCommandQueue.SOUND_STOP : 0;
+        return new SoundCommandQueue.SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, flags, hash, voiceId,
+                SoundCommandQueue.CATEGORY_MASTER, 0f, 0f, 0f, 1f, 1f, true, false, false, stop);
+    }
+
+    private static byte[][] buildSimpleVfsPair(String[] paths, String[] contents) {
+        int n = paths.length;
+        final long[] hashes = new long[n];
+        byte[][] pathBytes = new byte[n][];
+        byte[][] dataBytes = new byte[n][];
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            pathBytes[i] = paths[i].getBytes(StandardCharsets.UTF_8);
+            dataBytes[i] = contents[i].getBytes(StandardCharsets.UTF_8);
+            hashes[i] = Xxh64.hash(pathBytes[i], 0, pathBytes[i].length, 0L);
+            order[i] = Integer.valueOf(i);
+        }
+        Arrays.sort(order, new Comparator<Integer>() {
+            @Override public int compare(Integer a, Integer b) {
+                int c = Long.compareUnsigned(hashes[a.intValue()], hashes[b.intValue()]);
+                return c != 0 ? c : Integer.compare(a.intValue(), b.intValue());
+            }
+        });
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        int[] pOffs = new int[n];
+        long[] dOffs = new long[n];
+        for (int i = 0; i < n; i++) {
+            int idx = order[i].intValue();
+            pOffs[i] = arenaOut.size();
+            arenaOut.write(pathBytes[idx], 0, pathBytes[idx].length);
+            dOffs[i] = arenaOut.size();
+            arenaOut.write(dataBytes[idx], 0, dataBytes[idx].length);
+        }
+        while ((arenaOut.size() & 63) != 0) {
+            arenaOut.write(0);
+        }
+        byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+        for (int i = 0; i < n; i++) {
+            int idx = order[i].intValue();
+            HostCoreRuntime.putLe64(vfs, i * 8, hashes[idx]);
+            Xxh64.putLe32(vfs, 8 * n + i * 4, pOffs[i]);
+            Xxh64.putLe32(vfs, 12 * n + i * 4, pathBytes[idx].length);
+            HostCoreRuntime.putLe64(vfs, 16 * n + i * 8, dOffs[i]);
+            Xxh64.putLe32(vfs, 24 * n + i * 4, dataBytes[idx].length);
+            Xxh64.putLe32(vfs, 28 * n + i * 4, 0);
+        }
+        return new byte[][] { vfs, arenaOut.toByteArray() };
+    }
+
+    private static void testSoundBufferInvalidationOnReplaceAndPackReload() throws Exception {
+        RecordingOpenAlBackend al = new RecordingOpenAlBackend();
+        SoundCommandQueue.MinecraftSoundDispatcher disp = SoundCommandQueue.MinecraftSoundDispatcher.forOpenAl(al, null);
+        SoundCommandQueue.OpenAlSourcePool pool = disp.getOpenAlPool();
+        disp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                return SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, encodedBytes);
+            }
+        });
+
+        // 1. Replacing registered PCM retires the old buffer safely while active voices finish.
+        long pcmHash = Xxh64.hash("demo:sounds/pcm.ogg");
+        byte[] pcmBytes1 = new byte[] { 11, 12, 13, 14 };
+        byte[] pcmBytes2 = new byte[] { 21, 22, 23, 24 };
+        disp.registerPcmAsset(pcmHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, pcmBytes1));
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, disp.dispatch(oggCmd(pcmHash, 1L, false)), "play pcm v1");
+        int buf1 = al.nextBufferId - 1;
+        check(Arrays.equals(pcmBytes1, al.uploadedByBuffer.get(Integer.valueOf(buf1))), "buf1 has pcm v1");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, disp.dispatch(oggCmd(pcmHash, 2L, false)), "play pcm v1 cached");
+        eq(1, al.genBufferCalls, "second play reuses cached buf1");
+
+        disp.registerPcmAsset(pcmHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, pcmBytes2));
+        check(!pool.hasCachedBuffer(pcmHash), "pcm replacement invalidates cached hash");
+        eq(1, pool.pendingDeleteBufferCount(), "active buf1 deferred to pendingDeleteBuffers");
+        check(al.liveBuffers.contains(Integer.valueOf(buf1)), "active buf1 remains alive");
+
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, disp.dispatch(oggCmd(pcmHash, 3L, false)), "play pcm v2");
+        int buf2 = al.nextBufferId - 1;
+        check(buf2 != buf1, "replacement allocates new OpenAL buffer");
+        check(Arrays.equals(pcmBytes2, al.uploadedByBuffer.get(Integer.valueOf(buf2))), "buf2 has pcm v2");
+        check(al.liveBuffers.contains(Integer.valueOf(buf1)), "buf1 still alive while voices 1 and 2 play");
+
+        disp.dispatch(oggCmd(pcmHash, 1L, true));
+        check(al.liveBuffers.contains(Integer.valueOf(buf1)), "buf1 still alive while voice 2 plays");
+        disp.dispatch(oggCmd(pcmHash, 2L, true));
+        check(al.deletedBuffers.contains(Integer.valueOf(buf1)), "buf1 deleted once all voices detach");
+        eq(0, pool.pendingDeleteBufferCount(), "pending delete drained after detach");
+        disp.dispatch(oggCmd(pcmHash, 3L, true));
+
+        // 2. Replacing raw encoded audio invalidates and deletes after stopped source reclamation.
+        long rawHash = Xxh64.hash("demo:sounds/raw.ogg");
+        byte[] raw1 = new byte[] { 31, 32 };
+        byte[] raw2 = new byte[] { 41, 42 };
+        disp.registerAudioAsset(rawHash, raw1);
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, disp.dispatch(oggCmd(rawHash, 4L, false)), "play raw v1");
+        int rawBuf1 = al.nextBufferId - 1;
+        int rawSrc1 = 0;
+        for (Map.Entry<Integer, Integer> e : al.sourceBuffer.entrySet()) {
+            if (e.getValue().intValue() == rawBuf1) {
+                rawSrc1 = e.getKey().intValue();
+                break;
+            }
+        }
+        check(rawSrc1 != 0, "found source attached to rawBuf1");
+        disp.registerAudioAsset(rawHash, raw2);
+        eq(1, pool.pendingDeleteBufferCount(), "rawBuf1 deferred while playing");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, disp.dispatch(oggCmd(rawHash, 5L, false)), "play raw v2");
+        int rawBuf2 = al.nextBufferId - 1;
+        check(Arrays.equals(raw2, al.uploadedByBuffer.get(Integer.valueOf(rawBuf2))), "rawBuf2 has decoded raw v2");
+        al.sourceState.put(Integer.valueOf(rawSrc1), Integer.valueOf(SoundCommandQueue.AL_STOPPED));
+        eq(1, disp.reclaimStoppedSources(), "stopped raw source reclaimed");
+        check(al.deletedBuffers.contains(Integer.valueOf(rawBuf1)), "rawBuf1 deleted on reclaim");
+        disp.dispatch(oggCmd(rawHash, 5L, true));
+
+        // 3. Replacing without a current OpenAL context does not invoke AL10 until context returns.
+        al.hasContext = false;
+        disp.registerPcmAsset(pcmHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 51, 52 }));
+        eq(1, pool.pendingDeleteBufferCount(), "buf2 queued for deletion without AL context");
+        check(!al.deletedBuffers.contains(Integer.valueOf(buf2)), "buf2 not deleted while no AL context");
+        al.hasContext = true;
+        disp.reclaimStoppedSources();
+        check(al.deletedBuffers.contains(Integer.valueOf(buf2)), "buf2 deleted once AL context returns");
+        eq(0, pool.pendingDeleteBufferCount(), "pending deletes empty after context flush");
+
+        // 4. Concurrent replacement during resolution cannot cache stale PCM.
+        final long raceHash = Xxh64.hash("demo:sounds/race.ogg");
+        final byte[] staleBytes = new byte[] { 61, 62 };
+        final byte[] freshBytes = new byte[] { 71, 72 };
+        final CountDownLatch enteredResolve = new CountDownLatch(1);
+        final CountDownLatch allowResolve = new CountDownLatch(1);
+        final AtomicReference<Throwable> resolveErr = new AtomicReference<Throwable>();
+        disp.setPcmAssetResolver(new SoundCommandQueue.PcmAssetResolver() {
+            @Override public SoundCommandQueue.PcmAudio resolvePcm(long assetHash, String resolvedId) {
+                if (assetHash == raceHash) {
+                    enteredResolve.countDown();
+                    try {
+                        allowResolve.await(10L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, staleBytes);
+                }
+                return null;
+            }
+        });
+        Thread rWorker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    disp.dispatch(oggCmd(raceHash, 6L, false));
+                } catch (Throwable t) {
+                    resolveErr.set(t);
+                }
+            }
+        }, "sound-replace-race-test");
+        rWorker.start();
+        check(enteredResolve.await(10L, TimeUnit.SECONDS), "resolver paused");
+        disp.registerPcmAsset(raceHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshBytes));
+        allowResolve.countDown();
+        rWorker.join(10000L);
+        check(resolveErr.get() == null, "resolver worker threw no error: " + resolveErr.get());
+        int raceBuf = al.nextBufferId - 1;
+        check(Arrays.equals(freshBytes, al.uploadedByBuffer.get(Integer.valueOf(raceBuf))),
+                "concurrent replacement uploads fresh PCM instead of stale");
+        disp.shutdown();
+
+        // 5. indexVirtualPack invalidates replaced and removed pack hashes while keeping unrelated assets.
+        VirtualPackV2 vp = new VirtualPackV2(MC_26_1_2);
+        byte[][] packV1 = buildSimpleVfsPair(
+                new String[] { "assets/demo/sounds/hum.ogg", "assets/demo/sounds/gone.ogg" },
+                new String[] { "v1", "g1" });
+        vp.mountSlot(0, packV1[0], packV1[1]);
+
+        RecordingOpenAlBackend alPack = new RecordingOpenAlBackend();
+        SoundCommandQueue.MinecraftSoundDispatcher packDisp = SoundCommandQueue.MinecraftSoundDispatcher.bind(
+                SymbolTable.identity(MC_26_1_2), ProxyFactoryTest.class.getClassLoader(),
+                MethodHandles.publicLookup(), null, vp, alPack, null);
+        packDisp.setOggDecoder(new SoundCommandQueue.OggDecoder() {
+            @Override public SoundCommandQueue.PcmAudio decode(byte[] encodedBytes) {
+                return SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, encodedBytes);
+            }
+        });
+        long stayHash = Xxh64.hash("other:stay");
+        packDisp.registerPcmAsset(stayHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, new byte[] { 81, 82 }));
+        long humHash = Xxh64.hash("demo:sounds/hum.ogg");
+        long goneHash = Xxh64.hash("demo:sounds/gone.ogg");
+
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, packDisp.dispatch(oggCmd(stayHash, 10L, false)), "play stay");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, packDisp.dispatch(oggCmd(humHash, 11L, false)), "play hum v1");
+        int humBuf1 = alPack.nextBufferId - 1;
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, packDisp.dispatch(oggCmd(goneHash, 12L, false)), "play gone");
+        int goneBuf = alPack.nextBufferId - 1;
+        packDisp.dispatch(oggCmd(goneHash, 12L, true));
+
+        byte[][] packV2 = buildSimpleVfsPair(
+                new String[] { "assets/demo/sounds/hum.ogg" },
+                new String[] { "v2" });
+        vp.mountSlot(0, packV2[0], packV2[1]);
+        packDisp.indexVirtualPack(vp);
+
+        check(packDisp.getOpenAlPool().hasCachedBuffer(stayHash), "unrelated registered asset stays cached");
+        check(!packDisp.getOpenAlPool().hasCachedBuffer(humHash), "reloaded pack sound invalidated");
+        check(!packDisp.getOpenAlPool().hasCachedBuffer(goneHash), "removed pack sound invalidated");
+        check(alPack.deletedBuffers.contains(Integer.valueOf(goneBuf)), "unattached removed pack buffer deleted");
+        check(alPack.liveBuffers.contains(Integer.valueOf(humBuf1)), "active humBuf1 retained while voice 11 plays");
+        eqResult(SoundCommandQueue.DispatchResult.FAILED, packDisp.dispatch(oggCmd(goneHash, 13L, false)),
+                "removed pack sound does not replay stale buffer");
+        eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, packDisp.dispatch(oggCmd(humHash, 14L, false)), "play hum v2");
+        int humBuf2 = alPack.nextBufferId - 1;
+        check(Arrays.equals("v2".getBytes(StandardCharsets.UTF_8), alPack.uploadedByBuffer.get(Integer.valueOf(humBuf2))),
+                "hum v2 uploads replacement bytes");
+        packDisp.dispatch(oggCmd(humHash, 11L, true));
+        check(alPack.deletedBuffers.contains(Integer.valueOf(humBuf1)), "humBuf1 deleted after voice 11 stops");
+        packDisp.shutdown();
     }
 }

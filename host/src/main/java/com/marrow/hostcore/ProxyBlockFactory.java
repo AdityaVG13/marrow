@@ -197,10 +197,24 @@ public final class ProxyBlockFactory {
     // never retain their parent loader and distinct loaders never share StringRepresentable enums.
     private static final Map<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>> ENUM_CACHE =
             new WeakHashMap<ClassLoader, ConcurrentHashMap<String, WeakReference<Class<?>>>>();
-    private static final ConcurrentHashMap<Long, Object> SHAPE_CACHE =
-            new ConcurrentHashMap<Long, Object>();
+    private static final class ShapeCacheEpoch {
+        final int bridgeGen;
+        final int msh2Gen;
+        final ConcurrentHashMap<Long, Object> map = new ConcurrentHashMap<Long, Object>();
+
+        ShapeCacheEpoch(int bridgeGen, int msh2Gen) {
+            this.bridgeGen = bridgeGen;
+            this.msh2Gen = msh2Gen;
+        }
+
+        boolean matches(int bridgeGen, int msh2Gen) {
+            return this.bridgeGen == bridgeGen && this.msh2Gen == msh2Gen;
+        }
+    }
+
+    private static final Object SHAPE_CACHE_LOCK = new Object();
     private static final AtomicInteger MSH2_GENERATION = new AtomicInteger(1);
-    private static volatile int cachedShapeGen = 0;
+    private static volatile ShapeCacheEpoch shapeCacheEpoch = new ShapeCacheEpoch(0, 0);
 
     private static volatile Msh2ShapeReader shapeReader;
     private static volatile PortMirrorContainer.Store portStore;
@@ -1772,8 +1786,33 @@ public final class ProxyBlockFactory {
     /** Installs the active {@link Msh2ShapeReader} and invalidates the compound shape cache. */
     public static void setShapeReader(Msh2ShapeReader reader) {
         shapeReader = reader;
-        MSH2_GENERATION.incrementAndGet();
-        SHAPE_CACHE.clear();
+        rotateShapeCache();
+    }
+
+    private static void rotateShapeCache() {
+        synchronized (SHAPE_CACHE_LOCK) {
+            int msh2Gen = MSH2_GENERATION.incrementAndGet();
+            shapeCacheEpoch = new ShapeCacheEpoch(MarrowBridge.shapeGeneration, msh2Gen);
+        }
+    }
+
+    private static ShapeCacheEpoch currentShapeCacheEpoch() {
+        ShapeCacheEpoch epoch = shapeCacheEpoch;
+        int bridgeGen = MarrowBridge.shapeGeneration;
+        int msh2Gen = MSH2_GENERATION.get();
+        if (epoch.matches(bridgeGen, msh2Gen)) {
+            return epoch;
+        }
+        synchronized (SHAPE_CACHE_LOCK) {
+            epoch = shapeCacheEpoch;
+            bridgeGen = MarrowBridge.shapeGeneration;
+            msh2Gen = MSH2_GENERATION.get();
+            if (!epoch.matches(bridgeGen, msh2Gen)) {
+                epoch = new ShapeCacheEpoch(bridgeGen, msh2Gen);
+                shapeCacheEpoch = epoch;
+            }
+            return epoch;
+        }
     }
 
     /** Returns the installed {@link Msh2ShapeReader}, or {@code null} when unset. */
@@ -1799,7 +1838,7 @@ public final class ProxyBlockFactory {
     /** Installs an optional builder turning block-space boxes into runtime {@code VoxelShape} objects. */
     public static void setShapeBuilder(ShapeBuilder builder) {
         shapeBuilder = builder;
-        SHAPE_CACHE.clear();
+        rotateShapeCache();
     }
 
     /** Installs an optional placement handler for {@code getStateForPlacement}. */
@@ -1846,7 +1885,6 @@ public final class ProxyBlockFactory {
         synchronized (ENUM_CACHE) {
             ENUM_CACHE.clear();
         }
-        SHAPE_CACHE.clear();
         shapeReader = null;
         portStore = null;
         propertyResolver = null;
@@ -1858,7 +1896,7 @@ public final class ProxyBlockFactory {
         fluidHandler = null;
         tileEntityFactory17 = null;
         cachedTileClass17 = null;
-        MSH2_GENERATION.incrementAndGet();
+        rotateShapeCache();
     }
 
     // -----------------------------------------------------------------------
@@ -2129,11 +2167,8 @@ public final class ProxyBlockFactory {
 
     /** Trampoline invoked by {@code ProxyBlock.getShape} and {@code getCollisionShape}. */
     public static Object resolveShape(Object block, int defId, Object state, int channel, int tag) {
-        int gen = MarrowBridge.shapeGeneration ^ MSH2_GENERATION.get();
-        if (gen != cachedShapeGen) {
-            SHAPE_CACHE.clear();
-            cachedShapeGen = gen;
-        }
+        ShapeCacheEpoch epoch = currentShapeCacheEpoch();
+        ConcurrentHashMap<Long, Object> cache = epoch.map;
         int stateKey = Msh2ShapeReader.STATE_DEFAULT;
         int face = Msh2ShapeReader.FACE_NORTH;
         if (state != null) {
@@ -2150,14 +2185,17 @@ public final class ProxyBlockFactory {
                 | ((stateKey & 0xFFFFL) << 16)
                 | ((clampedFace & 0xFL) << 8)
                 | (channel & 0xFFL);
-        Object cached = SHAPE_CACHE.get(Long.valueOf(key));
+        Long cacheKey = Long.valueOf(key);
+        Object cached = cache.get(cacheKey);
         if (cached != null) {
             return cached;
         }
         double[][] boxes = resolveShapeBoxes(defId, stateKey, clampedFace, channel);
         Object built = buildVoxelShape(block, boxes, tag);
-        if (built != null && SHAPE_CACHE.size() < 65536) {
-            Object prev = SHAPE_CACHE.putIfAbsent(Long.valueOf(key), built);
+        if (built != null
+                && epoch.matches(MarrowBridge.shapeGeneration, MSH2_GENERATION.get())
+                && cache.size() < 65536) {
+            Object prev = cache.putIfAbsent(cacheKey, built);
             if (prev != null) {
                 return prev;
             }

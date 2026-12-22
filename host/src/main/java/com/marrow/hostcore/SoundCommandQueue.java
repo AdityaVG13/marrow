@@ -12,7 +12,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.WeakHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -776,6 +778,7 @@ public final class SoundCommandQueue {
         private final LinkedHashMap<Long, Integer> bufferCache;
         private final Set<Integer> pendingDeleteBuffers = new LinkedHashSet<Integer>();
         private long useSeq;
+        private long bufferEpoch;
         private long evictedCount;
         private long reclaimedCount;
         private boolean shutdown;
@@ -880,6 +883,60 @@ public final class SoundCommandQueue {
         public boolean hasCachedBuffer(long assetHash) {
             synchronized (lock) {
                 return !shutdown && bufferCache.containsKey(Long.valueOf(assetHash));
+            }
+        }
+
+        long bufferEpoch() {
+            synchronized (lock) {
+                return bufferEpoch;
+            }
+        }
+
+        boolean invalidateBuffer(long assetHash) {
+            synchronized (lock) {
+                if (shutdown) {
+                    return false;
+                }
+                bufferEpoch++;
+                Integer removed = bufferCache.remove(Long.valueOf(assetHash));
+                if (removed == null) {
+                    return false;
+                }
+                pendingDeleteBuffers.add(removed);
+                if (backend.hasCurrentContext()) {
+                    flushPendingDeleteBuffersLocked();
+                }
+                return true;
+            }
+        }
+
+        int invalidateBuffers(Collection<Long> assetHashes) {
+            if (assetHashes == null || assetHashes.isEmpty()) {
+                return 0;
+            }
+            synchronized (lock) {
+                if (shutdown) {
+                    return 0;
+                }
+                bufferEpoch++;
+                if (bufferCache.isEmpty()) {
+                    return 0;
+                }
+                int invalidated = 0;
+                for (Long key : assetHashes) {
+                    if (key == null) {
+                        continue;
+                    }
+                    Integer removed = bufferCache.remove(key);
+                    if (removed != null) {
+                        pendingDeleteBuffers.add(removed);
+                        invalidated++;
+                    }
+                }
+                if (invalidated > 0 && backend.hasCurrentContext()) {
+                    flushPendingDeleteBuffersLocked();
+                }
+                return invalidated;
             }
         }
 
@@ -1010,6 +1067,19 @@ public final class SoundCommandQueue {
          * or by uploading {@code pcm} into a newly generated OpenAL buffer.
          */
         public DispatchResult play(SoundCommand cmd, PcmAudio pcm) {
+            return playInternal(cmd, pcm, false, false, 0L);
+        }
+
+        DispatchResult playIfCached(SoundCommand cmd) {
+            return playInternal(cmd, null, true, false, 0L);
+        }
+
+        DispatchResult playIfEpochMatches(SoundCommand cmd, PcmAudio pcm, long expectedEpoch) {
+            return playInternal(cmd, pcm, false, true, expectedEpoch);
+        }
+
+        private DispatchResult playInternal(
+                SoundCommand cmd, PcmAudio pcm, boolean requireCached, boolean checkEpoch, long expectedEpoch) {
             if (cmd == null) {
                 return DispatchResult.FAILED;
             }
@@ -1025,6 +1095,12 @@ public final class SoundCommandQueue {
                 if (!backend.hasCurrentContext()) {
                     logInfo(diag, "SOUND_NO_CONTEXT", "Skipping OpenAL play: no current ALC context");
                     return DispatchResult.DROPPED_NO_CONTEXT;
+                }
+                if (requireCached && !bufferCache.containsKey(Long.valueOf(cmd.soundHash))) {
+                    return null;
+                }
+                if (checkEpoch && bufferEpoch != expectedEpoch) {
+                    return null;
                 }
                 try {
                     reclaimStoppedLocked();
@@ -1824,6 +1900,8 @@ public final class SoundCommandQueue {
         private final ConcurrentHashMap<Long, String> soundIdsByHash = new ConcurrentHashMap<Long, String>();
         private final ConcurrentHashMap<Long, PcmAudio> registeredPcm = new ConcurrentHashMap<Long, PcmAudio>();
         private final ConcurrentHashMap<Long, byte[]> registeredRawAssets = new ConcurrentHashMap<Long, byte[]>();
+        private final Object packIndexLock = new Object();
+        private final Map<VirtualPackV2, Set<Long>> indexedPackHashes = new WeakHashMap<VirtualPackV2, Set<Long>>();
 
         private final Object mcVoiceLock = new Object();
         private final LinkedHashMap<Long, Object> trackedMcVoices =
@@ -1969,6 +2047,9 @@ public final class SoundCommandQueue {
         public void registerPcmAsset(long assetHash, PcmAudio pcm) {
             Objects.requireNonNull(pcm, "pcm");
             registeredPcm.put(Long.valueOf(assetHash), pcm);
+            if (openAlPool != null) {
+                openAlPool.invalidateBuffer(assetHash);
+            }
         }
 
         /** Sets a dynamic resolver for pre-decoded {@link PcmAudio} buffers. */
@@ -1990,6 +2071,9 @@ public final class SoundCommandQueue {
                 throw new IllegalArgumentException("Audio asset exceeds limit: " + encodedBytes.length);
             }
             registeredRawAssets.put(Long.valueOf(assetHash), encodedBytes.clone());
+            if (openAlPool != null) {
+                openAlPool.invalidateBuffer(assetHash);
+            }
         }
 
         /** Sets a custom raw audio asset loader (queried before {@link VirtualPackV2}). */
@@ -2011,28 +2095,48 @@ public final class SoundCommandQueue {
                 return 0;
             }
             int added = 0;
-            for (String ns : pack.getNamespaces(false)) {
-                List<String> paths = pack.listPaths(ns, "sounds/");
-                for (int i = 0; i < paths.size(); i++) {
-                    String rel = paths.get(i);
-                    String colonId = ns + ":" + rel;
-                    String fullKey = "assets/" + ns + "/" + rel;
-                    soundIdsByHash.put(Long.valueOf(Xxh64.hash(colonId)), colonId);
-                    soundIdsByHash.put(Long.valueOf(Xxh64.hash(fullKey)), colonId);
-                    added++;
-                }
-                byte[] soundsJson = pack.getResource(ns, "sounds.json");
-                if (soundsJson != null && soundsJson.length > 0) {
-                    List<String> keys = scanTopLevelJsonKeys(new String(soundsJson, StandardCharsets.UTF_8));
-                    for (int i = 0; i < keys.size(); i++) {
-                        String key = keys.get(i);
-                        if (!key.isEmpty()) {
-                            String eventId = key.indexOf(':') >= 0 ? key : (ns + ":" + key);
-                            soundIdsByHash.put(Long.valueOf(Xxh64.hash(eventId)), eventId);
-                            added++;
+            Set<Long> nextHashes = new HashSet<Long>();
+            Set<Long> affected;
+            synchronized (packIndexLock) {
+                for (String ns : pack.getNamespaces(false)) {
+                    List<String> paths = pack.listPaths(ns, "sounds/");
+                    for (int i = 0; i < paths.size(); i++) {
+                        String rel = paths.get(i);
+                        String colonId = ns + ":" + rel;
+                        String fullKey = "assets/" + ns + "/" + rel;
+                        Long colonHash = Long.valueOf(Xxh64.hash(colonId));
+                        Long fullHash = Long.valueOf(Xxh64.hash(fullKey));
+                        soundIdsByHash.put(colonHash, colonId);
+                        soundIdsByHash.put(fullHash, colonId);
+                        nextHashes.add(colonHash);
+                        nextHashes.add(fullHash);
+                        added++;
+                    }
+                    byte[] soundsJson = pack.getResource(ns, "sounds.json");
+                    if (soundsJson != null && soundsJson.length > 0) {
+                        List<String> keys = scanTopLevelJsonKeys(new String(soundsJson, StandardCharsets.UTF_8));
+                        for (int i = 0; i < keys.size(); i++) {
+                            String key = keys.get(i);
+                            if (!key.isEmpty()) {
+                                String eventId = key.indexOf(':') >= 0 ? key : (ns + ":" + key);
+                                Long eventHash = Long.valueOf(Xxh64.hash(eventId));
+                                soundIdsByHash.put(eventHash, eventId);
+                                nextHashes.add(eventHash);
+                                added++;
+                            }
                         }
                     }
                 }
+                affected = new HashSet<Long>(nextHashes);
+                Set<Long> previous = nextHashes.isEmpty()
+                        ? indexedPackHashes.remove(pack)
+                        : indexedPackHashes.put(pack, nextHashes);
+                if (previous != null) {
+                    affected.addAll(previous);
+                }
+            }
+            if (openAlPool != null && !affected.isEmpty()) {
+                openAlPool.invalidateBuffers(affected);
             }
             return added;
         }
@@ -2271,8 +2375,20 @@ public final class SoundCommandQueue {
                     return DispatchResult.FAILED;
                 }
             }
-            if (openAlPool.hasCachedBuffer(cmd.soundHash)) {
-                return openAlPool.play(cmd, null);
+            for (int attempt = 0; attempt < 4; attempt++) {
+                DispatchResult cached = openAlPool.playIfCached(cmd);
+                if (cached != null) {
+                    return cached;
+                }
+                long epoch = openAlPool.bufferEpoch();
+                PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
+                if (pcm == null) {
+                    return DispatchResult.FAILED;
+                }
+                DispatchResult played = openAlPool.playIfEpochMatches(cmd, pcm, epoch);
+                if (played != null) {
+                    return played;
+                }
             }
             PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
             if (pcm == null) {

@@ -67,6 +67,9 @@ public final class VirtualPackV2Test {
             testWorldgenFeatureValidationAndTags();
             testPlacedFeatureVanillaTargetResolution();
             testVanillaRecipeSynthesisIntegration();
+            testCrossNamespaceSoundCyclesAndPruning();
+            testFabricAndQuiltConditionalRecipeDeferral();
+            testLegacy17TextureListingMcmetaIsolation();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -5919,6 +5922,283 @@ public final class VirtualPackV2Test {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         }
         checksPassed++;
+    }
+
+    private static void testCrossNamespaceSoundCyclesAndPruning() {
+        String alphaRaw = "{\"ping\":{\"sounds\":[{\"name\":\"beta:pong\",\"type\":\"event\"}]}}";
+        String betaRaw = "{\"pong\":{\"sounds\":[{\"name\":\"alpha:ping\",\"type\":\"event\"}]}}";
+        String extOnlyRaw = "{  \"ext\":{\"sounds\":[{\"name\":\"minecraft:random.pop\",\"type\":\"event\"}]}  }";
+        String keep1Raw = "{  \"a\":{\"sounds\":[{\"name\":\"keep2:b\",\"type\":\"event\"}]}  }";
+        String dag1Raw = "{  \"top\":{\"sounds\":[{\"name\":\"dag2:l\",\"type\":\"event\"},{\"name\":\"dag3:r\",\"type\":\"event\"}]}  }";
+        String dag2Raw = "{  \"l\":{\"sounds\":[{\"name\":\"dag4:leaf\",\"type\":\"event\"}]}  }";
+        String dag3Raw = "{  \"r\":{\"sounds\":[{\"name\":\"dag4:leaf\",\"type\":\"event\"}]}  }";
+        String dag4Raw = "{  \"leaf\":{\"sounds\":[\"ok\"]}  }";
+        String shadWinRaw = "{  \"b\":{\"sounds\":[\"ok\"]}  }";
+        String shadRefRaw = "{  \"a\":{\"sounds\":[{\"name\":\"shad:b\",\"type\":\"event\"}]}  }";
+
+        VfsSection slot0 = buildVfs(
+            entry("assets/alpha/sounds.json", alphaRaw),
+            entry("assets/beta/sounds.json", betaRaw),
+            entry("assets/c1/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"c2:b\",\"type\":\"event\"}]}}"),
+            entry("assets/c2/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"c3:c\",\"type\":\"event\"}]}}"),
+            entry("assets/c3/sounds.json", "{\"c\":{\"sounds\":[{\"name\":\"c1:a\",\"type\":\"event\"}]}}"),
+            entry("assets/tail/sounds.json", "{\"t\":{\"sounds\":[{\"name\":\"c1:a\",\"type\":\"event\"}]}}"),
+            entry("assets/m1/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"M2:b\",\"type\":\"event\"}]}}"),
+            entry("assets/m2/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"M1:a\",\"type\":\"event\"}]}}"),
+            entry("k1:sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"k2:b\",\"type\":\"event\"}]}}"),
+            entry("assets/keep1/sounds.json", keep1Raw),
+            entry("assets/keep2/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"keep1:a\",\"type\":\"event\"},\"ok\"]}}"),
+            entry("assets/keep2/sounds/ok.ogg", "OggS-k2"),
+            entry("assets/keepa/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"keepb:b\",\"type\":\"event\"},\"ok\"]}}"),
+            entry("assets/keepa/sounds/ok.ogg", "OggS-ka"),
+            entry("assets/keepb/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"keepa:a\",\"type\":\"event\"}]}}"),
+            entry("assets/ref1/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"ref2:b\",\"type\":\"event\"}]}}"),
+            entry("assets/ref2/sounds.json", "{\"b\":{\"sounds\":[\"missing\"]}}"),
+            entry("assets/refp1/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"refp2:dead\",\"type\":\"event\"},\"ok\"]}}"),
+            entry("assets/refp1/sounds/ok.ogg", "OggS-rp1"),
+            entry("assets/refp2/sounds.json", "{\"dead\":{\"sounds\":[\"missing\"]}}"),
+            entry("assets/ext1/sounds.json", "{\"a\":{\"sounds\":[{\"name\":\"ext2:b\",\"type\":\"event\"},"
+                + "{\"name\":\"minecraft:random.pop\",\"type\":\"event\"},"
+                + "{\"name\":\"unmounted:chirp\",\"type\":\"event\"}]}}"),
+            entry("assets/ext2/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"ext1:a\",\"type\":\"event\"}]}}"),
+            entry("assets/extonly/sounds.json", extOnlyRaw),
+            entry("assets/dag1/sounds.json", dag1Raw),
+            entry("assets/dag2/sounds.json", dag2Raw),
+            entry("assets/dag3/sounds.json", dag3Raw),
+            entry("assets/dag4/sounds.json", dag4Raw),
+            entry("assets/dag4/sounds/ok.ogg", "OggS-dag4"),
+            entry("assets/shad/sounds.json", shadWinRaw),
+            entry("assets/shad/sounds/ok.ogg", "OggS-shad"),
+            entry("assets/shad2/sounds.json", shadRefRaw)
+        );
+        VfsSection slot1 = buildVfs(
+            entry("assets/k2/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"k1:a\",\"type\":\"event\"}]}}"),
+            entry("assets/shad/sounds.json", "{\"b\":{\"sounds\":[{\"name\":\"shad2:a\",\"type\":\"event\"}]}}")
+        );
+
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VirtualPackV2 vp17Rev = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp17.mountSlot(0, slot0.vfs, slot0.arena);
+        vp17.mountSlot(1, slot1.vfs, slot1.arena);
+        vp17Rev.mountSlot(0, slot0.vfs, slot0.arena);
+        vp17Rev.mountSlot(1, slot1.vfs, slot1.arena);
+        vp21.mountSlot(0, slot0.vfs, slot0.arena);
+        vp21.mountSlot(1, slot1.vfs, slot1.arena);
+        vp26.mountSlot(0, slot0.vfs, slot0.arena);
+        vp26.mountSlot(1, slot1.vfs, slot1.arena);
+
+        checkStr("{}", vp17.getResource(false, "alpha", "sounds.json"), "1.7.10 strips alpha side of cross-ns cycle");
+        checkStr("{}", vp17.getResource(false, "beta", "sounds.json"), "1.7.10 strips beta side of cross-ns cycle");
+        checkStr("{}", vp17Rev.getResource(false, "beta", "sounds.json"), "querying beta first still strips beta");
+        checkStr("{}", vp17Rev.getResource(false, "alpha", "sounds.json"), "querying beta first still strips alpha");
+        checkStr(alphaRaw, vp17.getRaw("assets/alpha/sounds.json"), "getRaw keeps alpha untouched");
+        checkStr(betaRaw, vp17.getRaw("assets/beta/sounds.json"), "getRaw keeps beta untouched");
+        checkStr(alphaRaw, vp21.getResource(false, "alpha", "sounds.json"), "1.21.1 keeps alpha untouched");
+        checkStr(betaRaw, vp26.getResource(false, "beta", "sounds.json"), "26.1.2 keeps beta untouched");
+
+        final Map<String, String> listedAlpha = new LinkedHashMap<String, String>();
+        vp17.listResources(false, "alpha", "sounds.json", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                listedAlpha.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("{}", listedAlpha.get("sounds.json"), "listResources filters cross-ns sound cycle");
+
+        checkStr("{}", vp17.getResource(false, "c1", "sounds.json"), "3-ns cycle c1 dropped");
+        checkStr("{}", vp17.getResource(false, "c2", "sounds.json"), "3-ns cycle c2 dropped");
+        checkStr("{}", vp17.getResource(false, "c3", "sounds.json"), "3-ns cycle c3 dropped");
+        checkStr("{}", vp17.getResource(false, "tail", "sounds.json"), "incoming tail into 3-ns cycle dropped");
+
+        checkStr("{}", vp17.getResource(false, "m1", "sounds.json"), "mixed-case cross-ns cycle m1 dropped");
+        checkStr("{}", vp17.getResource(false, "m2", "sounds.json"), "mixed-case cross-ns cycle m2 dropped");
+
+        checkStr("{}", vp17.getResource(false, "k1", "sounds.json"), "colon-form cross-slot cycle k1 dropped");
+        checkStr("{}", vp17.getResource(false, "k2", "sounds.json"), "assets-form cross-slot cycle k2 dropped");
+
+        checkStr(keep1Raw, vp17.getResource(false, "keep1", "sounds.json"), "keep1 preserved when keep2 keeps valid file");
+        String keep2Out = new String(vp17.getResource(false, "keep2", "sounds.json"), StandardCharsets.UTF_8);
+        check(keep2Out.contains("\"b\"") && keep2Out.contains("\"ok\"") && !keep2Out.contains("keep1:a"),
+            "keep2 drops back-edge and retains ok: " + keep2Out);
+
+        String keepaOut = new String(vp17.getResource(false, "keepa", "sounds.json"), StandardCharsets.UTF_8);
+        check(keepaOut.contains("\"a\"") && keepaOut.contains("\"ok\"") && !keepaOut.contains("keepb:b"),
+            "keepa drops pruned peer keepb:b and retains ok: " + keepaOut);
+        checkStr("{}", vp17.getResource(false, "keepb", "sounds.json"), "keepb becomes empty and is dropped");
+
+        checkStr("{}", vp17.getResource(false, "ref1", "sounds.json"), "cross-ns alias to emptied later ns pruned");
+        checkStr("{}", vp17.getResource(false, "ref2", "sounds.json"), "emptied target ns dropped");
+
+        String refp1Out = new String(vp17.getResource(false, "refp1", "sounds.json"), StandardCharsets.UTF_8);
+        check(refp1Out.contains("\"a\"") && refp1Out.contains("\"ok\"") && !refp1Out.contains("refp2:dead"),
+            "refp1 removes dead cross-ns alias and retains ok: " + refp1Out);
+        checkStr("{}", vp17.getResource(false, "refp2", "sounds.json"), "refp2 dropped");
+
+        String ext1Out = new String(vp17.getResource(false, "ext1", "sounds.json"), StandardCharsets.UTF_8);
+        check(!ext1Out.contains("ext2:b")
+            && ext1Out.contains("minecraft:random.pop")
+            && ext1Out.contains("unmounted:chirp"),
+            "ext1 drops cycle peer while keeping external targets: " + ext1Out);
+        checkStr("{}", vp17.getResource(false, "ext2", "sounds.json"), "ext2 dropped");
+        checkStr(extOnlyRaw, vp17.getResource(false, "extonly", "sounds.json"), "external-only target kept byte-for-byte");
+
+        checkStr(dag1Raw, vp17.getResource(false, "dag1", "sounds.json"), "cross-ns DAG dag1 preserved");
+        checkStr(dag2Raw, vp17.getResource(false, "dag2", "sounds.json"), "cross-ns DAG dag2 preserved");
+        checkStr(dag3Raw, vp17.getResource(false, "dag3", "sounds.json"), "cross-ns DAG dag3 preserved");
+        checkStr(dag4Raw, vp17.getResource(false, "dag4", "sounds.json"), "cross-ns DAG dag4 preserved");
+
+        checkStr(shadWinRaw, vp17.getResource(false, "shad", "sounds.json"), "winning slot0 shad suppresses slot1 cycle");
+        checkStr(shadRefRaw, vp17.getResource(false, "shad2", "sounds.json"), "shad2 preserved when winning shad is acyclic");
+
+        // Unmounting slot0's valid shad exposes slot1's cycling shad on the new snapshot.
+        VirtualPackV2 vpShadow = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VfsSection shadOnly = buildVfs(entry("assets/shad2/sounds.json", shadRefRaw));
+        vpShadow.mountSlot(0, shadOnly.vfs, shadOnly.arena);
+        vpShadow.mountSlot(1, slot1.vfs, slot1.arena);
+        checkStr("{}", vpShadow.getResource(false, "shad", "sounds.json"), "exposed slot1 shad cycles with shad2");
+        checkStr("{}", vpShadow.getResource(false, "shad2", "sounds.json"), "shad2 cycles with exposed slot1 shad");
+    }
+
+    private static void testFabricAndQuiltConditionalRecipeDeferral() {
+        String fabRecipe = "{"
+            + "\"fabric:load_conditions\":[{\"condition\":\"fabric:all_mods_loaded\",\"values\":[\"absent_mod\"]}],"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1}"
+            + "}";
+        String quiltRecipe = "{"
+            + "\"quilt:load_conditions\":[{\"id\":\"quilt:any_mod_loaded\",\"values\":[\"absent_mod\"]}],"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1}"
+            + "}";
+        String fabPlural = "{"
+            + "\"fabric:load_conditions\":[],"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1}"
+            + "}";
+        String quiltNull = "{"
+            + "\"quilt:load_conditions\":null,"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1}"
+            + "}";
+        String plainRecipe = "{"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1}"
+            + "}";
+        String nestedCustomData = "{"
+            + "\"type\":\"minecraft:crafting_shapeless\","
+            + "\"ingredients\":[{\"item\":\"minecraft:stick\"}],"
+            + "\"result\":{\"id\":\"minecraft:torch\",\"count\":1,"
+            + "\"components\":{\"minecraft:custom_data\":{\"fabric:load_conditions\":\"opaque\"}}}"
+            + "}";
+
+        VfsSection slot0 = buildVfs(
+            entry("data/demo/recipe/fab.json", fabRecipe),
+            entry("data/demo/recipe/quilt.json", quiltRecipe),
+            entry("data/demo/recipes/fab_old.json", fabPlural),
+            entry("data/demo/recipe/quilt_null.json", quiltNull),
+            entry("data/demo/recipe/plain.json", plainRecipe),
+            entry("data/demo/recipe/nested.json", nestedCustomData)
+        );
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountSlot(0, slot0.vfs, slot0.arena);
+
+        String[] deferred = { "recipe/fab.json", "recipe/quilt.json", "recipes/fab_old.json", "recipe/quilt_null.json" };
+        for (String rel : deferred) {
+            check(vp21.getResource(true, "demo", rel) == null, "conditional recipe deferred: " + rel);
+            check(!vp21.resourceExists(true, "demo", rel), "conditional recipe hidden from resourceExists: " + rel);
+            check(vp21.getRaw("data/demo/" + rel) != null, "conditional recipe preserved in getRaw: " + rel);
+        }
+        checkStr(fabRecipe, vp21.getRaw("data/demo/recipe/fab.json"), "fabric recipe raw bytes intact");
+        checkStr(quiltRecipe, vp21.getRaw("data/demo/recipe/quilt.json"), "quilt recipe raw bytes intact");
+        checkStr(plainRecipe, vp21.getResource(true, "demo", "recipe/plain.json"), "plain recipe served");
+        checkStr(nestedCustomData, vp21.getResource(true, "demo", "recipe/nested.json"), "nested custom_data key allowed");
+        checkEq(4, vp21.deferredServerDataCount(), "4 conditional recipes deferred");
+
+        List<String> paths = vp21.listPaths(true, "demo", "recipe/");
+        checkEq(Arrays.asList("recipe/nested.json", "recipe/plain.json"), paths, "listPaths omits deferred recipes");
+        final List<String> listed = new ArrayList<String>();
+        vp21.listResources(true, "demo", "recipe/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                listed.add(rel);
+            }
+        });
+        checkEq(Arrays.asList("recipe/nested.json", "recipe/plain.json"), listed, "listResources omits deferred recipes");
+
+        check(!VirtualPackV2.isSafeVanillaServerData("data/demo/recipe/fab.json", fabRecipe.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData rejects fabric:load_conditions");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/demo/recipe/quilt.json", quiltRecipe.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData rejects quilt:load_conditions");
+        check(VirtualPackV2.isSafeVanillaServerData("data/demo/recipe/plain.json", plainRecipe.getBytes(StandardCharsets.UTF_8)),
+            "isSafeVanillaServerData accepts plain recipe");
+    }
+
+    private static void testLegacy17TextureListingMcmetaIsolation() {
+        VfsSection slot0 = buildVfs(
+            entry("assets/demo/textures/items/a.png", "s0-a"),
+            entry("assets/demo/textures/blocks/b.png", "s0-b"),
+            entry("assets/demo/textures/items/both.png", "s0-both-png"),
+            entry("assets/demo/textures/items/both.png.mcmeta", "s0-both-meta"),
+            entry("assets/demo/textures/items/orphan_s0.png.mcmeta", "s0-orphan-meta"),
+            entry("assets/demo/textures/items/flat.png.mcmeta", "stale-plural-meta"),
+            entry("assets/demo/textures/item/flat.png", "flat-png"),
+            entry("assets/demo/textures/item/flat.png.mcmeta", "flat-meta"),
+            entry("assets/demo/textures/items/flat_static.png.mcmeta", "stale-flat-static-meta"),
+            entry("assets/demo/textures/item/flat_static.png", "flat-static-png")
+        );
+        VfsSection slot1 = buildVfs(
+            entry("assets/demo/textures/items/a.png", "s1-a"),
+            entry("assets/demo/textures/items/a.png.mcmeta", "s1-a-meta"),
+            entry("assets/demo/textures/blocks/b.png", "s1-b"),
+            entry("assets/demo/textures/blocks/b.png.mcmeta", "s1-b-meta"),
+            entry("assets/demo/textures/items/both.png", "s1-both-png"),
+            entry("assets/demo/textures/items/both.png.mcmeta", "s1-both-meta"),
+            entry("assets/demo/textures/items/s1_anim.png", "s1-anim-png"),
+            entry("assets/demo/textures/items/s1_anim.png.mcmeta", "s1-anim-meta"),
+            entry("assets/demo/textures/items/orphan_s0.png", "s1-orphan-png"),
+            entry("assets/demo/textures/items/ghost.png.mcmeta", "ghost-meta")
+        );
+
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountSlot(0, slot0.vfs, slot0.arena);
+        vp17.mountSlot(1, slot1.vfs, slot1.arena);
+
+        final Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp17.listResources(false, "demo", "textures/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                listed.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("s0-a", listed.get("textures/items/a.png"), "1.7.10 listResources emits slot0 a.png");
+        check(!listed.containsKey("textures/items/a.png.mcmeta"), "1.7.10 listResources omits slot1 a.png.mcmeta");
+        checkEq("s0-b", listed.get("textures/blocks/b.png"), "1.7.10 listResources emits slot0 b.png");
+        check(!listed.containsKey("textures/blocks/b.png.mcmeta"), "1.7.10 listResources omits slot1 b.png.mcmeta");
+        checkEq("s0-both-meta", listed.get("textures/items/both.png.mcmeta"), "1.7.10 listResources emits slot0 both.png.mcmeta");
+        checkEq("s1-anim-meta", listed.get("textures/items/s1_anim.png.mcmeta"), "1.7.10 listResources emits slot1 s1_anim.png.mcmeta");
+        checkEq("s1-orphan-png", listed.get("textures/items/orphan_s0.png"), "1.7.10 listResources emits slot1 orphan_s0.png");
+        check(!listed.containsKey("textures/items/orphan_s0.png.mcmeta"), "1.7.10 listResources omits slot0 orphan mcmeta");
+        check(!listed.containsKey("textures/items/ghost.png.mcmeta"), "1.7.10 listResources omits ghost mcmeta");
+        checkEq("flat-meta", listed.get("textures/items/flat.png.mcmeta"), "1.7.10 listResources emits winning singular PNG sidecar");
+        check(!listed.containsKey("textures/items/flat_static.png.mcmeta"), "1.7.10 listResources omits orphan plural mcmeta for static singular PNG");
+
+        List<String> paths = vp17.listPaths(false, "demo", "textures/");
+        checkEq(new ArrayList<String>(listed.keySet()), paths, "1.7.10 listPaths matches listResources keys");
+        check(vp17.listPaths(false, "demo", "textures/items/a.png.mcmeta").isEmpty(),
+            "1.7.10 exact listPaths omits orphaned slot1 mcmeta");
+        checkEq(Collections.singletonList("textures/items/both.png.mcmeta"),
+            vp17.listPaths(false, "demo", "textures/items/both.png.mcmeta"),
+            "1.7.10 exact listPaths retains matched slot0 mcmeta");
+
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountSlot(0, slot0.vfs, slot0.arena);
+        vp21.mountSlot(1, slot1.vfs, slot1.arena);
+        check(vp21.listPaths(false, "demo", "textures/items/").contains("textures/items/a.png.mcmeta"),
+            "1.21.1 listPaths keeps independent slot1 mcmeta");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
