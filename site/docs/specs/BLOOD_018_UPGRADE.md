@@ -46,25 +46,25 @@ Because `blood-0.0.18-linux-x86_64.tar.gz` is already published, `vps` skips Sta
 
 ```bash
 # 1. On vps (linux-x86_64 with blood 0.0.18 installed):
-git -C /tmp/blood-private checkout v0.0.18
-sh /tmp/blood-private/tools/stage-bootstrap-ws.sh /tmp/bws
-(cd /tmp/bws && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db /tmp/k2-emit \
-  build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o /tmp/win-ir/blood)
+git -C <blood-private> checkout v0.0.18
+sh <blood-private>/tools/stage-bootstrap-ws.sh <temp>/bws
+(cd <temp>/bws && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 blood --db <temp>/k2-emit \
+  build --emit-ir --target x86_64-pc-windows-msvc blood.drive.main -o <temp>/win-ir/blood)
 ```
 
 ```powershell
 # 2. On adais (windows-x86_64, inside VS2022 VsDevShell -Arch amd64 with LLVM clang + lld-link):
-Get-ChildItem C:\temp\win-ir\blood -Filter *.ll | ForEach-Object -Parallel {
+Get-ChildItem <temp>\win-ir\blood -Filter *.ll | ForEach-Object -Parallel {
   clang.exe -c -O2 -Wno-override-module -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc $_.FullName -o "$($_.FullName).obj"
 }
 lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:CONSOLE /STACK:8388608 /NODEFAULTLIB:libcmt /OPT:REF /OPT:SAFEICF /DEBUG:NONE `
-  /OUT:C:\temp\blood-b0.exe C:\temp\win-ir\blood\*.obj C:\temp\win-ir\blood\*.res `
+  /OUT:<temp>\blood-b0.exe <temp>\win-ir\blood\*.obj <temp>\win-ir\blood\*.res `
   kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
 # Self-host B1 + sealed K2 std-store from local blood-private@v0.0.18 checkout and package ZIP:
-C:\temp\blood-b0.exe --db C:\temp\s1 build blood.drive.main --target x86_64-pc-windows-msvc -o C:\temp\b1\blood.exe
-C:\temp\b1\blood.exe --db C:\temp\s2 build bdev.main -o C:\temp\b1\bdev.exe
-C:\temp\b1\blood.exe build --std-store C:\temp\b1\std-store
-pwsh -NoProfile -File tools/install/package-windows.ps1 -Version 0.0.18 -BloodExe C:\temp\b1\blood.exe -BdevExe C:\temp\b1\bdev.exe -StdStoreDir C:\temp\b1\std-store -OutDir C:\temp\dist
+<temp>\blood-b0.exe --db <temp>\s1 build blood.drive.main --target x86_64-pc-windows-msvc -o <temp>\b1\blood.exe
+<temp>\b1\blood.exe --db <temp>\s2 build bdev.main -o <temp>\b1\bdev.exe
+<temp>\b1\blood.exe build --std-store <temp>\b1\std-store
+pwsh -NoProfile -File tools/install/package-windows.ps1 -Version 0.0.18 -BloodExe <temp>\b1\blood.exe -BdevExe <temp>\b1\bdev.exe -StdStoreDir <temp>\b1\std-store -OutDir <temp>\dist
 ```
 
 ---
@@ -243,10 +243,10 @@ These are doc/line comments only and do not block `0.0.18` compilation:
 ```bash
 # Run concurrently on air (macos-arm64) and vps (linux-x86_64):
 OS_ARCH=$( [ "$(uname -s)" = "Darwin" ] && echo "macos-arm64" || echo "linux-x86_64" )
-gh release download v0.0.18 -R anomalyco/blood-private -p "blood-0.0.18-${OS_ARCH}.tar.gz" -p "SHA256SUMS.txt" -D /tmp/blood-018 --clobber
-(cd /tmp/blood-018 && grep "blood-0.0.18-${OS_ARCH}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
+gh release download v0.0.18 -R anomalyco/blood-private -p "blood-0.0.18-${OS_ARCH}.tar.gz" -p "SHA256SUMS.txt" -D <temp>/blood-018 --clobber
+(cd <temp>/blood-018 && grep "blood-0.0.18-${OS_ARCH}.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -)
 rm -rf .toolchain/blood && mkdir -p .toolchain/blood
-tar -xzf "/tmp/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 -C .toolchain/blood
+tar -xzf "<temp>/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 -C .toolchain/blood
 .toolchain/blood/bin/blood --version   # expect: blood 0.0.18
 ```
 
