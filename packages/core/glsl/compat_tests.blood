@@ -200,17 +200,18 @@ test "compat vertex builtins and conditional declarations" {
     assert !res.source.contains("attribute ")
     assert !res.source.contains("varying ")
     assert res.source.contains("layout(location = 0) in vec3 aPosition;")
-    assert res.source.contains("layout(location = 1) in vec2 aUv;")
-    assert res.source.contains("layout(location = 2) in vec2 aLightmap;")
-    assert res.source.contains("layout(location = 3) in vec4 aColor;")
+    assert res.source.contains("layout(location = 1) in vec4 aColor;")
+    assert res.source.contains("layout(location = 2) in vec2 aUv;")
+    assert res.source.contains("layout(location = 3) in ivec2 aLightmap;")
     assert res.source.contains("layout(location = 4) in vec3 aNormal;")
+    assert res.source.contains("uniform vec3 chunkOffset;")
     assert res.source.contains("uniform mat4 marrow_mvp;")
     assert res.source.contains("vUv = vec4(aUv, 0.0, 1.0).xy;")
-    assert res.source.contains("vLm = vec4(aLightmap, 0.0, 1.0).xy;")
+    assert res.source.contains("vLm = vec4(vec2(aLightmap), 0.0, 1.0).xy;")
     assert res.source.contains("vCol = aColor;")
     assert res.source.contains("vNrm = aNormal + mc_Entity.xyz;")
-    assert res.source.contains("vec4 p = marrow_mvp * vec4(aPosition, 1.0);")
-    assert res.source.contains("gl_Position = (marrow_mvp * vec4(aPosition, 1.0)) + p * 0.0;")
+    assert res.source.contains("vec4 p = marrow_mvp * vec4(aPosition + chunkOffset, 1.0);")
+    assert res.source.contains("gl_Position = (marrow_mvp * vec4(aPosition + chunkOffset, 1.0)) + p * 0.0;")
     assert !res.source.contains("marrow_QuadPos")
 
     // Only emit declarations that are actually referenced.
@@ -502,10 +503,11 @@ test "compat geometry passes gbuffers_terrain and shadow keep vertex attributes"
 
     let rg: UpgradeResult = upgrade_to_core(gbuf, .Vertex, tc_opts(330u16, true, false))
     assert rg.source.contains("layout(location = 0) in vec3 aPosition;")
-    assert rg.source.contains("layout(location = 1) in vec2 aUv;")
-    assert rg.source.contains("layout(location = 2) in vec2 aLightmap;")
-    assert rg.source.contains("layout(location = 3) in vec4 aColor;")
+    assert rg.source.contains("layout(location = 1) in vec4 aColor;")
+    assert rg.source.contains("layout(location = 2) in vec2 aUv;")
+    assert rg.source.contains("layout(location = 3) in ivec2 aLightmap;")
     assert rg.source.contains("layout(location = 4) in vec3 aNormal;")
+    assert rg.source.contains("uniform vec3 chunkOffset;")
     assert rg.source.contains("uniform mat4 marrow_TextureMatrix[8];")
     assert !rg.source.contains("gl_VertexID")
     assert !rg.source.contains("marrow_QuadPos")
@@ -631,7 +633,7 @@ test "compat legacy geometry fragment builtins shadow2d variants and extensions"
     assert rv.source.contains("// marrow-compat: stripped #extension GL_ARB_draw_buffers : enable")
     assert rv.source.contains("// marrow-compat: stripped #extension GL_ARB_uniform_buffer_object : enable")
     assert rv.source.contains("#extension GL_ARB_gpu_shader5 : enable")
-    assert rv.source.contains("layout(location = 2) in vec2 aLightmap;")
+    assert rv.source.contains("layout(location = 3) in ivec2 aLightmap;")
     assert rv.source.contains("layout(location = 10) in float aFogCoord;")
     assert rv.source.contains("out vec4 marrow_FrontColor;")
     assert rv.source.contains("out vec4 marrow_BackColor;")
@@ -721,4 +723,325 @@ test "compat inject_alpha_test handles funcs leading block comments and idempote
     // Fragment shader without a location-0 color output is left unchanged for comparison funcs.
     let depth_only: str = "#version 330 core\nvoid main() {}\n"
     assert inject_alpha_test(depth_only, gt_t) == depth_only
+}
+
+/// Zero-allocation budget probe for layout-aware vertex attribute and stage lookups.
+@budget(max_heap_allocs: 0)
+priv fn tc_layout_lookup_zero_alloc() -> u32 {
+    let acc: u32 = 0u32
+    let l1: GbufferVertexLayout = gbuffer_vertex_layout_for_stage("gbuffers_terrain")
+    let l2: GbufferVertexLayout = gbuffer_vertex_layout_for_stage("gbuffers_entities")
+    let l3: GbufferVertexLayout = gbuffer_vertex_layout_for_bridge_id(STAGE_ID_GBUFFERS_CLOUDS)
+    let l4: GbufferVertexLayout = gbuffer_vertex_layout_for_bridge_id(STAGE_ID_GBUFFERS_WEATHER)
+    if lookup_vertex_attr_location_for_layout(l1, "vaUV2") is .Some(v) { acc += v }
+    if lookup_vertex_attr_location_for_layout(l2, "vaUV1") is .Some(v) { acc += v }
+    if lookup_vertex_attr_location_for_layout(l2, "vaNormal") is .Some(v) { acc += v }
+    if lookup_vertex_attr_location_for_layout(l2, "mc_Entity") is .Some(v) { acc += v }
+    if lookup_vertex_attr_location_for_layout(l3, "gl_Normal") is .Some(v) { acc += v }
+    if lookup_vertex_attr_location_for_layout(l4, "gl_Color") is .Some(v) { acc += v }
+    if gbuffer_vertex_layout_uses_int_uv(l1) { acc += 1u32 }
+    if gbuffer_vertex_layout_uses_chunk_offset(l1) { acc += 1u32 }
+    acc
+}
+
+/// Returns the 11-bit occupancy mask across all canonical vertex attributes for `layout`.
+priv fn tc_layout_occupancy_mask(layout: GbufferVertexLayout) -> u32 {
+    let names: [str; 11] = [
+        "aPosition", "aUv", "aLightmap", "aColor", "aNormal",
+        "mc_Entity", "mc_midTexCoord", "at_tangent", "at_midBlock",
+        "aOverlay", "aFogCoord",
+    ]
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 11u64 {
+        match lookup_vertex_attr_location_for_layout(layout, names[i]) {
+            .Some(loc) => {
+                assert loc < GLSL_ATTR_LOC_COUNT
+                let bit: u32 = 1u32 << loc
+                assert (mask & bit) == 0u32
+                mask = mask | bit
+            },
+            .None => assert false,
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Counts non-overlapping occurrences of `needle` in `hay`.
+priv fn tc_count_substr(hay: str, needle: str) -> u64 {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 || nn > hn {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= hn - nn {
+        if starts_at(hb, i, needle) {
+            count += 1u64
+            i += nn
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+test "compat vanilla vertex layouts are disjoint permutations and match DefaultVertexFormat" {
+    let layouts: [GbufferVertexLayout; 10] = [
+        .Block,
+        .PositionColorTexLightmap,
+        .NewEntity,
+        .Particle,
+        .Clouds,
+        .SkyBasic,
+        .SkyTextured,
+        .Lines,
+        .PositionTexLightmapColor,
+        .LegacyGl,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert tc_layout_occupancy_mask(layouts[i]) == 0x7FFu32
+        i += 1u64
+    }
+
+    // 1.21.1 BLOCK / 26.1.2 BLOCK (0..3): 0=Pos, 1=Color, 2=UV0, 3=UV2 (ivec2), 4=Normal.
+    assert lookup_vertex_attr_location_for_layout(.Block, "vaPosition") == .Some(0u32)
+    assert lookup_vertex_attr_location_for_layout(.Block, "vaColor") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.Block, "vaUV0") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.Block, "vaUV2") == .Some(3u32)
+    assert lookup_vertex_attr_location_for_layout(.Block, "vaNormal") == .Some(4u32)
+    assert lookup_vertex_attr_location_for_layout(.Block, "mc_Entity") == .Some(5u32)
+    assert gbuffer_vertex_layout_uses_int_uv(.Block)
+    assert gbuffer_vertex_layout_uses_chunk_offset(.Block)
+
+    // PositionColorTexLightmap matches BLOCK slots without chunkOffset on gl_Vertex.
+    assert lookup_vertex_attr_location_for_layout(.PositionColorTexLightmap, "vaUV2") == .Some(3u32)
+    assert gbuffer_vertex_layout_uses_int_uv(.PositionColorTexLightmap)
+    assert !gbuffer_vertex_layout_uses_chunk_offset(.PositionColorTexLightmap)
+
+    // NEW_ENTITY / ENTITY: 0=Pos, 1=Color, 2=UV0, 3=UV1 (ivec2), 4=UV2 (ivec2), 5=Normal, 9=mc_Entity.
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaPosition") == .Some(0u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaColor") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaUV0") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaUV1") == .Some(3u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaUV2") == .Some(4u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "vaNormal") == .Some(5u32)
+    assert lookup_vertex_attr_location_for_layout(.NewEntity, "mc_Entity") == .Some(9u32)
+    assert gbuffer_vertex_layout_uses_int_uv(.NewEntity)
+    assert !gbuffer_vertex_layout_uses_chunk_offset(.NewEntity)
+
+    // PARTICLE: 0=Pos, 1=UV0, 2=Color, 3=UV2 (ivec2).
+    assert lookup_vertex_attr_location_for_layout(.Particle, "vaUV0") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.Particle, "vaColor") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.Particle, "vaUV2") == .Some(3u32)
+
+    // CLOUDS (POSITION_TEX_COLOR_NORMAL): 0=Pos, 1=UV0, 2=Color, 3=Normal.
+    assert lookup_vertex_attr_location_for_layout(.Clouds, "vaUV0") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.Clouds, "vaColor") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.Clouds, "vaNormal") == .Some(3u32)
+
+    // SKY_BASIC (POSITION / POSITION_COLOR / POSITION_COLOR_LIGHTMAP): 0=Pos, 1=Color, 2=UV2.
+    assert lookup_vertex_attr_location_for_layout(.SkyBasic, "vaColor") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.SkyBasic, "vaUV2") == .Some(2u32)
+
+    // SKY_TEXTURED (POSITION_TEX / POSITION_TEX_COLOR): 0=Pos, 1=UV0, 2=Color.
+    assert lookup_vertex_attr_location_for_layout(.SkyTextured, "vaUV0") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.SkyTextured, "vaColor") == .Some(2u32)
+
+    // LINES (POSITION_COLOR_NORMAL): 0=Pos, 1=Color, 2=Normal.
+    assert lookup_vertex_attr_location_for_layout(.Lines, "vaColor") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.Lines, "vaNormal") == .Some(2u32)
+
+    // POSITION_TEX_LIGHTMAP_COLOR: 0=Pos, 1=UV0, 2=UV2, 3=Color.
+    assert lookup_vertex_attr_location_for_layout(.PositionTexLightmapColor, "vaUV0") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.PositionTexLightmapColor, "vaUV2") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.PositionTexLightmapColor, "vaColor") == .Some(3u32)
+
+    // LegacyGl keeps float vec2 UV1/UV2 and GLSL_ATTR_LOC_* indices.
+    assert !gbuffer_vertex_layout_uses_int_uv(.LegacyGl)
+    assert !gbuffer_vertex_layout_uses_chunk_offset(.LegacyGl)
+    assert lookup_vertex_attr_location_for_layout(.LegacyGl, "vaUV0") == .Some(1u32)
+    assert lookup_vertex_attr_location_for_layout(.LegacyGl, "vaUV2") == .Some(2u32)
+    assert lookup_vertex_attr_location_for_layout(.LegacyGl, "vaColor") == .Some(3u32)
+
+    // Stage name and bridge ID lookup parity across all 27 bridge slots.
+    let sid: u32 = 0u32
+    while sid < STAGE_ID_TABLE_SIZE {
+        if bridge_id_to_stage_name(sid) is .Some(sname) {
+            assert gbuffer_vertex_layout_for_bridge_id(sid) == gbuffer_vertex_layout_for_stage(sname)
+        }
+        sid += 1u32
+    }
+    assert gbuffer_vertex_layout_for_stage("gbuffers_terrain") == .Block
+    assert gbuffer_vertex_layout_for_stage("gbuffers_water") == .Block
+    assert gbuffer_vertex_layout_for_stage("shadow") == .Block
+    assert gbuffer_vertex_layout_for_stage("shadow_entities") == .NewEntity
+    assert gbuffer_vertex_layout_for_stage("gbuffers_entities") == .NewEntity
+    assert gbuffer_vertex_layout_for_stage("gbuffers_hand") == .NewEntity
+    assert gbuffer_vertex_layout_for_stage("gbuffers_block") == .NewEntity
+    assert gbuffer_vertex_layout_for_stage("gbuffers_clouds") == .Clouds
+    assert gbuffer_vertex_layout_for_stage("gbuffers_weather") == .Particle
+    assert gbuffer_vertex_layout_for_stage("gbuffers_particles") == .Particle
+    assert gbuffer_vertex_layout_for_stage("gbuffers_skybasic") == .SkyBasic
+    assert gbuffer_vertex_layout_for_stage("gbuffers_skytextured") == .SkyTextured
+    assert gbuffer_vertex_layout_for_stage("gbuffers_basic") == .SkyBasic
+    assert gbuffer_vertex_layout_for_stage("gbuffers_line") == .Lines
+    assert gbuffer_vertex_layout_for_stage("gbuffers_damagedblock") == .PositionColorTexLightmap
+    assert gbuffer_vertex_layout_for_stage("composite") == .LegacyGl
+    assert gbuffer_vertex_layout_for_stage("final") == .LegacyGl
+
+    // Zero-alloc check: 3 + 3 + 5 + 9 + 3 + 2 + 1 + 1 = 27.
+    assert tc_layout_lookup_zero_alloc() == 27u32
+}
+
+test "compat stage layouts emit exact locations, ivec2 UV1/UV2, and avoid mc_Entity collision" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // NEW_ENTITY with mc_Entity + gl_Normal + gl_MultiTexCoord1 + vaUV1 + gl_Color + gl_MultiTexCoord0.
+    let ent_src: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() {\n    vec2 uv = gl_MultiTexCoord0.xy;\n    vec2 lm = (gl_TextureMatrix[1] * gl_MultiTexCoord1).xy;\n    ivec2 ov = vaUV1;\n    vec3 n = normalize(gl_NormalMatrix * gl_Normal) + mc_Entity.xyz;\n    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex + vec4(uv, lm) * 0.0 + vec4(vec2(ov), 0.0, 0.0) * 0.0 + gl_Color * 0.0 + vec4(n, 0.0) * 0.0;\n}\n"
+    let re: UpgradeResult = upgrade_to_core_for_stage(ent_src, "gbuffers_entities", .Vertex, opts)
+    assert re.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert re.source.contains("layout(location = 1) in vec4 aColor;")
+    assert re.source.contains("layout(location = 2) in vec2 aUv;")
+    assert re.source.contains("layout(location = 3) in ivec2 aOverlay;")
+    assert re.source.contains("layout(location = 4) in ivec2 aLightmap;")
+    assert re.source.contains("layout(location = 5) in vec3 aNormal;")
+    assert re.source.contains("layout(location = 9) in vec4 mc_Entity;")
+    assert !re.source.contains("layout(location = 5) in vec4 mc_Entity;")
+    assert re.source.contains("vec4(vec2(aLightmap), 0.0, 1.0)")
+    assert re.source.contains("ivec2 ov = aOverlay;")
+    assert !re.source.contains("ivec2(aOverlay)")
+    // Non-block entity stage must not add chunkOffset to gl_Vertex.
+    assert re.source.contains("marrow_mvp * vec4(aPosition, 1.0)")
+    assert !re.source.contains("chunkOffset")
+    // gl_NormalMatrix derives from active marrow_ModelViewMatrix (never dead zero uniform mat3).
+    assert re.source.contains("uniform mat4 marrow_ModelViewMatrix;")
+    assert re.source.contains("#define marrow_NormalMatrix transpose(inverse(mat3(marrow_ModelViewMatrix)))")
+    assert !re.source.contains("uniform mat3 marrow_NormalMatrix;")
+    assert !upgrade_to_core_for_stage(re.source, "gbuffers_entities", .Vertex, opts).changed
+
+    // PARTICLE (weather / particles): 0=Pos, 1=UV0, 2=Color, 3=ivec2 UV2.
+    let part_src: str = "#version 120\nvoid main() {\n    vec2 lm = gl_MultiTexCoord1.xy / 240.0;\n    gl_Position = gl_Vertex + vec4(gl_MultiTexCoord0.xy, lm) + gl_Color;\n}\n"
+    let rp: UpgradeResult = upgrade_to_core_for_stage(part_src, "gbuffers_weather", .Vertex, opts)
+    assert rp.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rp.source.contains("layout(location = 1) in vec2 aUv;")
+    assert rp.source.contains("layout(location = 2) in vec4 aColor;")
+    assert rp.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert rp.source.contains("vec4(vec2(aLightmap), 0.0, 1.0).xy / 240.0")
+    assert !rp.source.contains("chunkOffset")
+
+    // CLOUDS: 0=Pos, 1=UV0, 2=Color, 3=Normal.
+    let cl_src: str = "#version 120\nvoid main() { gl_Position = ftransform() + vec4(gl_Normal, 0.0) + gl_Color + gl_MultiTexCoord0; }\n"
+    let rc: UpgradeResult = upgrade_to_core_for_stage(cl_src, "gbuffers_clouds", .Vertex, opts)
+    assert rc.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rc.source.contains("layout(location = 1) in vec2 aUv;")
+    assert rc.source.contains("layout(location = 2) in vec4 aColor;")
+    assert rc.source.contains("layout(location = 3) in vec3 aNormal;")
+    assert rc.source.contains("(marrow_mvp * vec4(aPosition, 1.0))")
+    assert !rc.source.contains("chunkOffset")
+
+    // SKY_BASIC: 0=Pos, 1=Color.
+    let sb_src: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_Color * 0.0; }\n"
+    let rsb: UpgradeResult = upgrade_to_core_for_stage(sb_src, "gbuffers_skybasic", .Vertex, opts)
+    assert rsb.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rsb.source.contains("layout(location = 1) in vec4 aColor;")
+    assert !rsb.source.contains("chunkOffset")
+
+    // SKY_TEXTURED: 0=Pos, 1=UV0, 2=Color.
+    let st_src: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_MultiTexCoord0 * 0.0 + gl_Color * 0.0; }\n"
+    let rst: UpgradeResult = upgrade_to_core_for_stage(st_src, "gbuffers_skytextured", .Vertex, opts)
+    assert rst.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rst.source.contains("layout(location = 1) in vec2 aUv;")
+    assert rst.source.contains("layout(location = 2) in vec4 aColor;")
+
+    // LINES: 0=Pos, 1=Color, 2=Normal.
+    let ln_src: str = "#version 130\nvoid main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(vaPosition + vaNormal, 1.0) + vaColor * 0.0; }\n"
+    let rln: UpgradeResult = upgrade_to_core_for_stage(ln_src, "gbuffers_line", .Vertex, opts)
+    assert rln.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rln.source.contains("layout(location = 1) in vec4 aColor;")
+    assert rln.source.contains("layout(location = 2) in vec3 aNormal;")
+    assert rln.source.contains("uniform mat4 marrow_ModelViewMatrix;")
+    assert rln.source.contains("uniform mat4 marrow_ProjectionMatrix;")
+
+    // Explicit LegacyGl keeps float vec2 aLightmap/aOverlay and GLSL_ATTR_LOC_* order.
+    let leg_src: str = "#version 120\nvoid main() { ivec2 l = vaUV2; ivec2 o = vaUV1; gl_Position = gl_Vertex + gl_MultiTexCoord0 + gl_MultiTexCoord1 + gl_Color + vec4(gl_Normal, 0.0) + vec4(vec2(l + o), 0.0, 0.0); }\n"
+    let rleg: UpgradeResult = upgrade_to_core_with_layout(leg_src, .Vertex, opts, .LegacyGl)
+    assert rleg.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rleg.source.contains("layout(location = 1) in vec2 aUv;")
+    assert rleg.source.contains("layout(location = 2) in vec2 aLightmap;")
+    assert rleg.source.contains("layout(location = 3) in vec4 aColor;")
+    assert rleg.source.contains("layout(location = 4) in vec3 aNormal;")
+    assert rleg.source.contains("layout(location = 9) in vec2 aOverlay;")
+    assert rleg.source.contains("ivec2(aLightmap)")
+    assert rleg.source.contains("ivec2(aOverlay)")
+    assert rleg.source.contains("vec4(aPosition, 1.0)")
+    assert !rleg.source.contains("chunkOffset")
+
+    // vaUV2 declared alongside gl_MultiTexCoord1 is aliased to aLightmap without duplicate location 3.
+    let dup_lm: str = "#version 150\nin ivec2 vaUV2;\nvoid main() { vec2 a = vec2(vaUV2) + gl_MultiTexCoord1.xy; gl_Position = vec4(a, 0.0, 1.0); }\n"
+    let rdlm: UpgradeResult = upgrade_to_core_with_layout(dup_lm, .Vertex, opts, .Block)
+    assert rdlm.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert !rdlm.source.contains("in ivec2 vaUV2;")
+    assert rdlm.source.contains("vec2(aLightmap) + vec4(vec2(aLightmap), 0.0, 1.0).xy")
+    assert tc_count_substr(rdlm.source, "layout(location = 3)") == 1u64
+}
+
+test "compat chunkOffset: gl_Vertex adds it in Block, vaPosition never double-adds, fullscreen stays clean" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Legacy gl_Vertex and ftransform() in Block add chunkOffset and synthesize one uniform.
+    let leg_ter: str = "#version 120\nvoid main() { vec4 v = gl_ModelViewMatrix * gl_Vertex; gl_Position = ftransform() + v * 0.0; }\n"
+    let r1: UpgradeResult = upgrade_to_core_for_stage(leg_ter, "gbuffers_terrain", .Vertex, opts)
+    assert tc_count_substr(r1.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r1.source.contains("marrow_ModelViewMatrix * vec4(aPosition + chunkOffset, 1.0)")
+    assert r1.source.contains("(marrow_mvp * vec4(aPosition + chunkOffset, 1.0))")
+    assert !upgrade_to_core_for_stage(r1.source, "gbuffers_terrain", .Vertex, opts).changed
+
+    // 2. Iris 1.17+ vaPosition + chunkOffset (declared) must NOT double-add or duplicate chunkOffset.
+    let iris_decl: str = "#version 150\nin vec3 vaPosition;\nin ivec2 vaUV2;\nuniform vec3 chunkOffset;\nvoid main() { vec3 p = vaPosition + chunkOffset; gl_Position = vec4(p + vec3(vec2(vaUV2), 0.0), 1.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(iris_decl, .Vertex, opts, .Block)
+    assert r2.source.contains("layout(location = 0) in vec3 vaPosition;")
+    assert r2.source.contains("layout(location = 3) in ivec2 vaUV2;")
+    assert tc_count_substr(r2.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r2.source.contains("vec3 p = vaPosition + chunkOffset;")
+    assert !r2.source.contains("chunkOffset + chunkOffset")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Iris vaPosition + chunkOffset (undeclared) synthesizes aPosition and one chunkOffset, no double-add.
+    let iris_undecl: str = "#version 150\nvoid main() { vec3 p = vaPosition + chunkOffset; ivec2 lm = vaUV2; gl_Position = vec4(p + vec3(vec2(lm), 0.0), 1.0); }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(iris_undecl, .Vertex, opts, .Block)
+    assert r3.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert r3.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert tc_count_substr(r3.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r3.source.contains("vec3 p = aPosition + chunkOffset;")
+    assert r3.source.contains("ivec2 lm = aLightmap;")
+    assert !r3.source.contains("chunkOffset + chunkOffset")
+
+    // 4. Existing uniform vec3 chunkOffset + gl_Vertex does not emit a duplicate uniform.
+    let both_src: str = "#version 120\nuniform vec3 chunkOffset;\nvoid main() { gl_Position = gl_Vertex; }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(both_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r4.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r4.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+
+    // 5. marrow_chunk_offset aliases to the active uniform vec3 chunkOffset.
+    let alias_src: str = "#version 150\nvoid main() { gl_Position = vec4(vaPosition + marrow_chunk_offset, 1.0); }\n"
+    let r5: UpgradeResult = upgrade_to_core_with_layout(alias_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r5.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r5.source.contains("aPosition + chunkOffset")
+    assert !r5.source.contains("marrow_chunk_offset")
+
+    // 6. Fullscreen composite pass ignores Block layout and never injects chunkOffset or aPosition.
+    let fs_opts: UpgradeOpts = tc_opts(410u16, true, true)
+    let fs_src: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let rfs: UpgradeResult = upgrade_to_core_with_layout(fs_src, .Vertex, fs_opts, .Block)
+    assert rfs.source.contains("#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))")
+    assert !rfs.source.contains("chunkOffset")
+    assert !rfs.source.contains("aPosition")
+    assert !rfs.source.contains("aLightmap")
+    assert rfs.source.contains("(marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0))")
 }

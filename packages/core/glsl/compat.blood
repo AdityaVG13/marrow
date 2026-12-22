@@ -69,21 +69,225 @@ pub const GLSL_ATTR_LOC_FOG_COORD: u32 = 10u32
 /// Total number of canonical vertex attribute slots assigned by `upgrade_to_core` (`0..=10`).
 pub const GLSL_ATTR_LOC_COUNT: u32 = 11u32
 
+/// Vanilla Minecraft `DefaultVertexFormat` attribute binding profile for geometry passes.
+///
+/// OpenGL Core 3.3+ requires `layout(location = N)` indices and integer vs float input types
+/// (`ivec2` for `glVertexAttribIPointer` `short2` UV1/UV2, `vec*` for `glVertexAttribPointer`)
+/// to match the sequential index (`0, 1, 2, ...`) enabled by `VertexFormat.setupBufferState`
+/// (`1.21.1`) and `VertexArrayCache` (`26.1.2`).
+@derive(Copy, Eq)
+pub enum GbufferVertexLayout {
+    /// Vanilla `DefaultVertexFormat.BLOCK` (`0=Position vec3`, `1=Color vec4`, `2=UV0 vec2`,
+    /// `3=UV2 ivec2`, `4=Normal vec3`; `26.1.2` `BLOCK` matches slots `0..=3` without `Normal`).
+    /// Adds per-section `chunkOffset` to legacy `gl_Vertex` and `ftransform()`, while keeping
+    /// `vaPosition` raw so Iris-style `vaPosition + chunkOffset` shaders do not double-offset.
+    Block,
+    /// Vanilla `POSITION_COLOR_TEX_LIGHTMAP` and non-chunk `BLOCK` draws (`0=Position vec3`,
+    /// `1=Color vec4`, `2=UV0 vec2`, `3=UV2 ivec2`, `4=Normal vec3`) without adding `chunkOffset`
+    /// to `gl_Vertex` (used for `gbuffers_damagedblock`, `gbuffers_beaconbeam`, `gbuffers_text`).
+    PositionColorTexLightmap,
+    /// Vanilla `NEW_ENTITY` (`1.21.1`) / `ENTITY` (`26.1.2`): `0=Position vec3`, `1=Color vec4`,
+    /// `2=UV0 vec2`, `3=UV1 ivec2`, `4=UV2 ivec2`, `5=Normal vec3`. Places `mc_Entity` at slot `9`
+    /// so it does not collide with `Normal` at slot `5`.
+    NewEntity,
+    /// Vanilla `PARTICLE` (`1.21.1` / `26.1.2`, also used for rain and snow): `0=Position vec3`,
+    /// `1=UV0 vec2`, `2=Color vec4`, `3=UV2 ivec2`.
+    Particle,
+    /// Vanilla `POSITION_TEX_COLOR_NORMAL` (`1.21.1` clouds): `0=Position vec3`, `1=UV0 vec2`,
+    /// `2=Color vec4`, `3=Normal vec3`.
+    Clouds,
+    /// Vanilla `POSITION`, `POSITION_COLOR`, and `POSITION_COLOR_LIGHTMAP` (sky, stars, sunrise,
+    /// leash, basic untextured): `0=Position vec3`, `1=Color vec4`, `2=UV2 ivec2`.
+    SkyBasic,
+    /// Vanilla `POSITION_TEX` and `POSITION_TEX_COLOR` (sun, moon, end sky, glint, textured):
+    /// `0=Position vec3`, `1=UV0 vec2`, `2=Color vec4`.
+    SkyTextured,
+    /// Vanilla `POSITION_COLOR_NORMAL` (lines): `0=Position vec3`, `1=Color vec4`,
+    /// `2=Normal vec3` (`26.1.2` appends `LineWidth` at slot `3`).
+    Lines,
+    /// Vanilla `POSITION_TEX_LIGHTMAP_COLOR`: `0=Position vec3`, `1=UV0 vec2`, `2=UV2 ivec2`,
+    /// `3=Color vec4`.
+    PositionTexLightmapColor,
+    /// Legacy Marrow / `1.7.10` canonical order (`GLSL_ATTR_LOC_*`: `0=Position`, `1=UV0`,
+    /// `2=UV2 vec2`, `3=Color`, `4=Normal`, `9=UV1 vec2`) using float `vec2` lightmap/overlay
+    /// attributes and no `chunkOffset` addition on `gl_Vertex`.
+    LegacyGl,
+}
+
+/// Resolved disjoint vertex attribute slot table and semantics for one `GbufferVertexLayout`.
+@derive(Copy, Eq)
+priv struct CompatAttrSlots {
+    priv pos: u32,
+    priv uv0: u32,
+    priv lightmap: u32,
+    priv color: u32,
+    priv normal: u32,
+    priv mc_entity: u32,
+    priv mc_mid_tex: u32,
+    priv at_tangent: u32,
+    priv at_mid_block: u32,
+    priv uv1: u32,
+    priv fog_coord: u32,
+    priv int_uv: bool,
+    priv uses_chunk_offset: bool,
+}
+
+/// Returns the disjoint `0..=10` attribute slot mapping and flags for `layout`.
+priv fn compat_layout_slots(layout: GbufferVertexLayout) -> CompatAttrSlots {
+    match layout {
+        .Block => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            uv0: 2u32,
+            lightmap: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: true,
+        },
+        .PositionColorTexLightmap => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            uv0: 2u32,
+            lightmap: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .NewEntity => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            uv0: 2u32,
+            uv1: 3u32,
+            lightmap: 4u32,
+            normal: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            mc_entity: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .Particle | .SkyTextured => CompatAttrSlots {
+            pos: 0u32,
+            uv0: 1u32,
+            color: 2u32,
+            lightmap: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .Clouds => CompatAttrSlots {
+            pos: 0u32,
+            uv0: 1u32,
+            color: 2u32,
+            normal: 3u32,
+            lightmap: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .SkyBasic => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            lightmap: 2u32,
+            uv0: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .Lines => CompatAttrSlots {
+            pos: 0u32,
+            color: 1u32,
+            normal: 2u32,
+            uv0: 3u32,
+            lightmap: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .PositionTexLightmapColor => CompatAttrSlots {
+            pos: 0u32,
+            uv0: 1u32,
+            lightmap: 2u32,
+            color: 3u32,
+            normal: 4u32,
+            mc_entity: 5u32,
+            mc_mid_tex: 6u32,
+            at_tangent: 7u32,
+            at_mid_block: 8u32,
+            uv1: 9u32,
+            fog_coord: 10u32,
+            int_uv: true,
+            uses_chunk_offset: false,
+        },
+        .LegacyGl => CompatAttrSlots {
+            pos: GLSL_ATTR_LOC_POSITION,
+            uv0: GLSL_ATTR_LOC_UV0,
+            lightmap: GLSL_ATTR_LOC_LIGHTMAP,
+            color: GLSL_ATTR_LOC_COLOR,
+            normal: GLSL_ATTR_LOC_NORMAL,
+            mc_entity: GLSL_ATTR_LOC_MC_ENTITY,
+            mc_mid_tex: GLSL_ATTR_LOC_MC_MID_TEX_COORD,
+            at_tangent: GLSL_ATTR_LOC_AT_TANGENT,
+            at_mid_block: GLSL_ATTR_LOC_AT_MID_BLOCK,
+            uv1: GLSL_ATTR_LOC_UV1,
+            fog_coord: GLSL_ATTR_LOC_FOG_COORD,
+            int_uv: false,
+            uses_chunk_offset: false,
+        },
+    }
+}
+
 /// Byte-slice lookup mapping a canonical OptiFine/Iris/Marrow vertex attribute name to its
-/// deterministic `layout(location = N)` index.
-priv fn compat_vertex_attr_loc(id: [u8]) -> Option<u32> {
+/// deterministic `layout(location = N)` index under `slots`.
+priv fn compat_vertex_attr_loc_in(slots: CompatAttrSlots, id: [u8]) -> Option<u32> {
     if compat_bytes_eq(id, "aPosition")
         || compat_bytes_eq(id, "gl_Vertex")
         || compat_bytes_eq(id, "marrow_Vertex")
         || compat_bytes_eq(id, "vaPosition")
     {
-        .Some(GLSL_ATTR_LOC_POSITION)
+        .Some(slots.pos)
     } else if compat_bytes_eq(id, "aUv")
         || compat_bytes_eq(id, "gl_MultiTexCoord0")
         || compat_bytes_eq(id, "marrow_MultiTexCoord0")
         || compat_bytes_eq(id, "vaUV0")
     {
-        .Some(GLSL_ATTR_LOC_UV0)
+        .Some(slots.uv0)
     } else if compat_bytes_eq(id, "aLightmap")
         || compat_bytes_eq(id, "gl_MultiTexCoord1")
         || compat_bytes_eq(id, "gl_MultiTexCoord2")
@@ -91,31 +295,31 @@ priv fn compat_vertex_attr_loc(id: [u8]) -> Option<u32> {
         || compat_bytes_eq(id, "marrow_MultiTexCoord2")
         || compat_bytes_eq(id, "vaUV2")
     {
-        .Some(GLSL_ATTR_LOC_LIGHTMAP)
+        .Some(slots.lightmap)
     } else if compat_bytes_eq(id, "aColor")
         || compat_bytes_eq(id, "gl_Color")
         || compat_bytes_eq(id, "marrow_Color")
         || compat_bytes_eq(id, "vaColor")
     {
-        .Some(GLSL_ATTR_LOC_COLOR)
+        .Some(slots.color)
     } else if compat_bytes_eq(id, "aNormal")
         || compat_bytes_eq(id, "gl_Normal")
         || compat_bytes_eq(id, "marrow_Normal")
         || compat_bytes_eq(id, "vaNormal")
     {
-        .Some(GLSL_ATTR_LOC_NORMAL)
+        .Some(slots.normal)
     } else if compat_bytes_eq(id, "mc_Entity") {
-        .Some(GLSL_ATTR_LOC_MC_ENTITY)
+        .Some(slots.mc_entity)
     } else if compat_bytes_eq(id, "mc_midTexCoord") {
-        .Some(GLSL_ATTR_LOC_MC_MID_TEX_COORD)
+        .Some(slots.mc_mid_tex)
     } else if compat_bytes_eq(id, "at_tangent") {
-        .Some(GLSL_ATTR_LOC_AT_TANGENT)
+        .Some(slots.at_tangent)
     } else if compat_bytes_eq(id, "at_midBlock") {
-        .Some(GLSL_ATTR_LOC_AT_MID_BLOCK)
+        .Some(slots.at_mid_block)
     } else if compat_bytes_eq(id, "aOverlay") || compat_bytes_eq(id, "vaUV1") {
-        .Some(GLSL_ATTR_LOC_UV1)
+        .Some(slots.uv1)
     } else if compat_bytes_eq(id, "aFogCoord") || compat_bytes_eq(id, "gl_FogCoord") {
-        .Some(GLSL_ATTR_LOC_FOG_COORD)
+        .Some(slots.fog_coord)
     } else {
         .None
     }
@@ -123,12 +327,140 @@ priv fn compat_vertex_attr_loc(id: [u8]) -> Option<u32> {
 
 /// Maps a canonical OptiFine, Iris, or Marrow vertex attribute identifier (such as
 /// `"gl_Vertex"`, `"vaPosition"`, `"mc_Entity"`, `"at_tangent"`, or `"at_midBlock"`)
-/// to its deterministic `GLSL_ATTR_LOC_*` index, or `.None` for custom attributes.
+/// to its `layout(location = N)` index under `layout`, or `.None` for custom attributes.
+///
+/// Performs zero heap allocations.
+pub fn lookup_vertex_attr_location_for_layout(layout: GbufferVertexLayout, name: str) -> Option<u32> {
+    let raw: [u8] = name
+    compat_vertex_attr_loc_in(compat_layout_slots(layout), raw)
+}
+
+/// Maps a canonical OptiFine, Iris, or Marrow vertex attribute identifier to its legacy
+/// `GLSL_ATTR_LOC_*` index (`GbufferVertexLayout.LegacyGl`), or `.None` for custom attributes.
 ///
 /// Performs zero heap allocations.
 pub fn lookup_vertex_attr_location(name: str) -> Option<u32> {
-    let raw: [u8] = name
-    compat_vertex_attr_loc(raw)
+    lookup_vertex_attr_location_for_layout(.LegacyGl, name)
+}
+
+/// Returns `true` when `layout` binds `UV1`/`UV2` via `glVertexAttribIPointer` (`ivec2`).
+///
+/// Performs zero heap allocations.
+pub fn gbuffer_vertex_layout_uses_int_uv(layout: GbufferVertexLayout) -> bool {
+    compat_layout_slots(layout).int_uv
+}
+
+/// Returns `true` when `layout` adds `chunkOffset` to legacy `gl_Vertex` and `ftransform()`.
+///
+/// Performs zero heap allocations.
+pub fn gbuffer_vertex_layout_uses_chunk_offset(layout: GbufferVertexLayout) -> bool {
+    compat_layout_slots(layout).uses_chunk_offset
+}
+
+/// Returns the vanilla `GbufferVertexLayout` matching an OptiFine/Iris shaderpass stage name
+/// (such as `"gbuffers_terrain"`, `"gbuffers_entities"`, `"gbuffers_clouds"`, or `"shadow"`).
+///
+/// Returns `GbufferVertexLayout.LegacyGl` for fullscreen or unrecognized stage names.
+/// Performs zero heap allocations.
+pub fn gbuffer_vertex_layout_for_stage(stage: str) -> GbufferVertexLayout {
+    let raw: [u8] = stage
+    if compat_bytes_eq(raw, "shadow")
+        || compat_bytes_eq(raw, "shadow_solid")
+        || compat_bytes_eq(raw, "shadow_cutout")
+        || compat_bytes_eq(raw, "shadow_water")
+        || compat_bytes_eq(raw, "gbuffers_terrain")
+        || compat_bytes_eq(raw, "gbuffers_terrain_solid")
+        || compat_bytes_eq(raw, "gbuffers_terrain_cutout")
+        || compat_bytes_eq(raw, "gbuffers_terrain_cutout_mip")
+        || compat_bytes_eq(raw, "gbuffers_water")
+    {
+        .Block
+    } else if compat_bytes_eq(raw, "gbuffers_damagedblock")
+        || compat_bytes_eq(raw, "gbuffers_beaconbeam")
+        || compat_bytes_eq(raw, "gbuffers_text")
+    {
+        .PositionColorTexLightmap
+    } else if compat_bytes_eq(raw, "shadow_entities")
+        || compat_bytes_eq(raw, "shadow_block")
+        || compat_bytes_eq(raw, "gbuffers_block")
+        || compat_bytes_eq(raw, "gbuffers_block_translucent")
+        || compat_bytes_eq(raw, "gbuffers_entities")
+        || compat_bytes_eq(raw, "gbuffers_entities_glowing")
+        || compat_bytes_eq(raw, "gbuffers_entities_translucent")
+        || compat_bytes_eq(raw, "gbuffers_item")
+        || compat_bytes_eq(raw, "gbuffers_hand")
+        || compat_bytes_eq(raw, "gbuffers_hand_water")
+        || compat_bytes_eq(raw, "gbuffers_spidereyes")
+    {
+        .NewEntity
+    } else if compat_bytes_eq(raw, "gbuffers_weather")
+        || compat_bytes_eq(raw, "gbuffers_particles")
+        || compat_bytes_eq(raw, "gbuffers_particles_translucent")
+        || compat_bytes_eq(raw, "gbuffers_textured_lit")
+    {
+        .Particle
+    } else if compat_bytes_eq(raw, "gbuffers_clouds") {
+        .Clouds
+    } else if compat_bytes_eq(raw, "gbuffers_skybasic")
+        || compat_bytes_eq(raw, "gbuffers_basic")
+        || compat_bytes_eq(raw, "gbuffers_lightning")
+    {
+        .SkyBasic
+    } else if compat_bytes_eq(raw, "gbuffers_skytextured")
+        || compat_bytes_eq(raw, "gbuffers_textured")
+        || compat_bytes_eq(raw, "gbuffers_armor_glint")
+    {
+        .SkyTextured
+    } else if compat_bytes_eq(raw, "gbuffers_line") {
+        .Lines
+    } else {
+        .LegacyGl
+    }
+}
+
+/// Returns the vanilla `GbufferVertexLayout` for a canonical host bridge `STAGE_ID_*` value,
+/// or `GbufferVertexLayout.LegacyGl` for `STAGE_ID_NONE` and unassigned IDs.
+///
+/// Performs zero heap allocations.
+pub fn gbuffer_vertex_layout_for_bridge_id(stage_id: u32) -> GbufferVertexLayout {
+    if stage_id == STAGE_ID_SHADOW
+        || stage_id == STAGE_ID_SHADOW_SOLID
+        || stage_id == STAGE_ID_SHADOW_CUTOUT
+        || stage_id == STAGE_ID_SHADOW_WATER
+        || stage_id == STAGE_ID_GBUFFERS_TERRAIN
+        || stage_id == STAGE_ID_GBUFFERS_WATER
+    {
+        .Block
+    } else if stage_id == STAGE_ID_GBUFFERS_DAMAGEDBLOCK
+        || stage_id == STAGE_ID_GBUFFERS_BEACONBEAM
+    {
+        .PositionColorTexLightmap
+    } else if stage_id == STAGE_ID_SHADOW_ENTITIES
+        || stage_id == STAGE_ID_GBUFFERS_BLOCK
+        || stage_id == STAGE_ID_GBUFFERS_ITEM
+        || stage_id == STAGE_ID_GBUFFERS_ENTITIES
+        || stage_id == STAGE_ID_GBUFFERS_HAND
+        || stage_id == STAGE_ID_GBUFFERS_HAND_WATER
+    {
+        .NewEntity
+    } else if stage_id == STAGE_ID_GBUFFERS_WEATHER
+        || stage_id == STAGE_ID_GBUFFERS_TEXTURED_LIT
+    {
+        .Particle
+    } else if stage_id == STAGE_ID_GBUFFERS_CLOUDS {
+        .Clouds
+    } else if stage_id == STAGE_ID_GBUFFERS_BASIC
+        || stage_id == STAGE_ID_GBUFFERS_SKYBASIC
+    {
+        .SkyBasic
+    } else if stage_id == STAGE_ID_GBUFFERS_SKYTEXTURED
+        || stage_id == STAGE_ID_GBUFFERS_TEXTURED
+        || stage_id == STAGE_ID_GBUFFERS_ARMOR_GLINT
+    {
+        .SkyTextured
+    } else {
+        .LegacyGl
+    }
 }
 
 /// Programmable GLSL shader stage passed to `upgrade_to_core`.
@@ -196,6 +528,7 @@ priv struct CompatState {
     priv has_any_draw_buf: bool,
     priv strip_layout_binding: bool,
     priv is_fullscreen_pass: bool,
+    priv slots: CompatAttrSlots,
     priv rename_texture_to: str,
     priv uses_legacy_attr_mask: u16,
     priv alias_attr_to_synth_mask: u16,
@@ -230,6 +563,7 @@ priv struct CompatState {
     priv need_entity_id: bool,
     priv need_block_entity_id: bool,
     priv need_current_item_id: bool,
+    priv need_chunk_offset: bool,
     priv need_mvp: bool,
     priv need_mvp_inv: bool,
     priv need_mv: bool,
@@ -553,6 +887,8 @@ priv const CD_MARROW_NORMAL: u32 = 1u32 << 16u32
 priv const CD_ENTITY_ID: u32 = 1u32 << 17u32
 priv const CD_BLOCK_ENTITY_ID: u32 = 1u32 << 18u32
 priv const CD_CURRENT_ITEM_ID: u32 = 1u32 << 19u32
+priv const CD_CHUNK_OFFSET: u32 = 1u32 << 20u32
+priv const CD_MARROW_CHUNK_OFFSET: u32 = 1u32 << 21u32
 
 /// Bitmask indices for tracked `MC_*` preprocessor macros in `CompatPrescan`.
 priv const CM_VERSION: u16 = 1u16 << 0u16
@@ -675,6 +1011,10 @@ priv fn compat_tracked_decl_bit(id: [u8]) -> u32 {
         CD_BLOCK_ENTITY_ID
     } else if compat_bytes_eq(id, "currentRenderedItemId") {
         CD_CURRENT_ITEM_ID
+    } else if compat_bytes_eq(id, "chunkOffset") {
+        CD_CHUNK_OFFSET
+    } else if compat_bytes_eq(id, "marrow_chunk_offset") {
+        CD_MARROW_CHUNK_OFFSET
     } else {
         0u32
     }
@@ -733,7 +1073,7 @@ priv fn compat_scan_directive_mc_refs(raw: [u8], start: u64, end: u64, mut ref_m
 /// 3. Tracked identifiers explicitly declared as uniforms, attributes, locals, or parameters.
 /// 4. Exact-type `va*` declarations that collide with a referenced legacy built-in attribute.
 /// 5. Referenced `MC_*` compatibility macros that lack a top-level `#ifndef`/`#define` guard.
-priv fn compat_prescan(raw: [u8], stage: GlslStage) -> CompatPrescan {
+priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPrescan {
     let n: u64 = raw.len()
     let p: u64 = 0u64
     let at_line_start: bool = true
@@ -896,6 +1236,8 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage) -> CompatPrescan {
                             decl_va_exact = decl_va_exact | (1u16 << 0u16)
                         } else if compat_bytes_eq(id, "vaUV0") && cur_type_tag == 2u8 {
                             decl_va_exact = decl_va_exact | (1u16 << 1u16)
+                        } else if compat_bytes_eq(id, "vaUV2") && ((int_uv && cur_type_tag == 4u8) || (!int_uv && cur_type_tag == 2u8)) {
+                            decl_va_exact = decl_va_exact | (1u16 << 2u16)
                         } else if compat_bytes_eq(id, "vaColor") && cur_type_tag == 3u8 {
                             decl_va_exact = decl_va_exact | (1u16 << 3u16)
                         } else if compat_bytes_eq(id, "vaNormal") && cur_type_tag == 1u8 {
@@ -1609,7 +1951,12 @@ priv fn compat_try_rewrite_ftransform(
         st.body.push_str("(marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0))")
     } else {
         st.need_pos = true
-        st.body.push_str("(marrow_mvp * vec4(aPosition, 1.0))")
+        if st.slots.uses_chunk_offset {
+            st.need_chunk_offset = true
+            st.body.push_str("(marrow_mvp * vec4(aPosition + chunkOffset, 1.0))")
+        } else {
+            st.body.push_str("(marrow_mvp * vec4(aPosition, 1.0))")
+        }
     }
     .Some(rp + 1u64)
 }
@@ -1740,6 +2087,7 @@ priv fn compat_try_rewrite_builtin_uniform(id: [u8], mut st: CompatState) -> boo
         true
     } else if compat_bytes_eq(id, "gl_NormalMatrix") {
         st.need_normal_mat = true
+        st.need_mv = true
         st.body.push_str("marrow_NormalMatrix")
         true
     } else if compat_bytes_eq(id, "gl_TextureMatrix") {
@@ -1836,14 +2184,16 @@ priv fn compat_try_decorate_vertex_attr(
         return .None
     }
     let var_id: [u8] = raw[vs..ve]
-    let loc: u32 = compat_vertex_attr_loc(var_id)?
+    let loc: u32 = compat_vertex_attr_loc_in(st.slots, var_id)?
 
     // When a shader declares both `attribute vec3 vaPosition;` (etc.) and uses `gl_Vertex`
     // in the same vertex shader, alias it onto the synthesized `aPosition` to avoid duplicate
     // `layout(location = N)` declarations on strict Core-profile drivers.
     if !st.is_fullscreen_pass {
+        let int_uv: bool = st.slots.int_uv
         let aliased: bool = (compat_bytes_eq(var_id, "vaPosition") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 0u16)) != 0u16)
             || (compat_bytes_eq(var_id, "vaUV0") && compat_bytes_eq(ty_id, "vec2") && (st.alias_attr_to_synth_mask & (1u16 << 1u16)) != 0u16)
+            || (compat_bytes_eq(var_id, "vaUV2") && ((int_uv && compat_bytes_eq(ty_id, "ivec2")) || (!int_uv && compat_bytes_eq(ty_id, "vec2"))) && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16)
             || (compat_bytes_eq(var_id, "vaColor") && compat_bytes_eq(ty_id, "vec4") && (st.alias_attr_to_synth_mask & (1u16 << 3u16)) != 0u16)
             || (compat_bytes_eq(var_id, "vaNormal") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16)
         if aliased {
@@ -1992,12 +2342,23 @@ priv fn compat_rewrite_ident(
         }
         if compat_bytes_eq(id, "normalMatrix") && (st.declared_ident_mask & CD_NORMAL_MAT) == 0u32 {
             st.need_normal_mat = true
+            st.need_mv = true
             st.body.push_str("marrow_NormalMatrix")
             return ident_end
         }
         if compat_bytes_eq(id, "textureMatrix") && (st.declared_ident_mask & CD_TEXTURE_MAT) == 0u32 {
             st.need_tex_mat = true
             st.body.push_str("marrow_TextureMatrix[0]")
+            return ident_end
+        }
+        if compat_bytes_eq(id, "chunkOffset") && (st.declared_ident_mask & CD_CHUNK_OFFSET) == 0u32 {
+            st.need_chunk_offset = true
+            st.body.push_bytes(id)
+            return ident_end
+        }
+        if compat_bytes_eq(id, "marrow_chunk_offset") && (st.declared_ident_mask & CD_MARROW_CHUNK_OFFSET) == 0u32 {
+            st.need_chunk_offset = true
+            st.body.push_str("chunkOffset")
             return ident_end
         }
     }
@@ -2034,7 +2395,12 @@ priv fn compat_rewrite_ident(
                     st.body.push_str("vec4(marrow_QuadPos, 0.0, 1.0)")
                 } else {
                     st.need_pos = true
-                    st.body.push_str("vec4(aPosition, 1.0)")
+                    if st.slots.uses_chunk_offset {
+                        st.need_chunk_offset = true
+                        st.body.push_str("vec4(aPosition + chunkOffset, 1.0)")
+                    } else {
+                        st.body.push_str("vec4(aPosition, 1.0)")
+                    }
                 }
                 return ident_end
             }
@@ -2082,17 +2448,32 @@ priv fn compat_rewrite_ident(
                 || (compat_bytes_eq(id, "marrow_MultiTexCoord2") && (st.declared_ident_mask & CD_MARROW_UV2) == 0u32)
             {
                 st.need_lightmap = true
-                st.body.push_str("vec4(aLightmap, 0.0, 1.0)")
+                if st.slots.int_uv {
+                    st.body.push_str("vec4(vec2(aLightmap), 0.0, 1.0)")
+                } else {
+                    st.body.push_str("vec4(aLightmap, 0.0, 1.0)")
+                }
                 return ident_end
             }
-            if compat_bytes_eq(id, "vaUV2") && (st.declared_ident_mask & CD_VA_UV2) == 0u32 {
+            if compat_bytes_eq(id, "vaUV2")
+                && ((st.declared_ident_mask & CD_VA_UV2) == 0u32
+                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16))
+            {
                 st.need_lightmap = true
-                st.body.push_str("ivec2(aLightmap)")
+                if st.slots.int_uv || (st.declared_ident_mask & CD_VA_UV2) != 0u32 {
+                    st.body.push_str("aLightmap")
+                } else {
+                    st.body.push_str("ivec2(aLightmap)")
+                }
                 return ident_end
             }
             if compat_bytes_eq(id, "vaUV1") && (st.declared_ident_mask & CD_VA_UV1) == 0u32 {
                 st.need_overlay = true
-                st.body.push_str("ivec2(aOverlay)")
+                if st.slots.int_uv {
+                    st.body.push_str("aOverlay")
+                } else {
+                    st.body.push_str("ivec2(aOverlay)")
+                }
                 return ident_end
             }
             if compat_bytes_eq(id, "gl_Color")
@@ -2413,26 +2794,27 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
         if st.need_quad_pos {
             d.push_str("#define marrow_QuadPos vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2))\n")
         }
+        let uv_int_ty: str = if st.slots.int_uv { "ivec2" } else { "vec2" }
         if st.need_pos {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_POSITION, "vec3", "aPosition")
+            compat_push_attr_decl(mut d, st.slots.pos, "vec3", "aPosition")
         }
         if st.need_uv {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_UV0, "vec2", "aUv")
+            compat_push_attr_decl(mut d, st.slots.uv0, "vec2", "aUv")
         }
         if st.need_lightmap {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_LIGHTMAP, "vec2", "aLightmap")
+            compat_push_attr_decl(mut d, st.slots.lightmap, uv_int_ty, "aLightmap")
         }
         if st.need_color {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_COLOR, "vec4", "aColor")
+            compat_push_attr_decl(mut d, st.slots.color, "vec4", "aColor")
         }
         if st.need_normal {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_NORMAL, "vec3", "aNormal")
+            compat_push_attr_decl(mut d, st.slots.normal, "vec3", "aNormal")
         }
         if st.need_overlay {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_UV1, "vec2", "aOverlay")
+            compat_push_attr_decl(mut d, st.slots.uv1, uv_int_ty, "aOverlay")
         }
         if st.need_fog_coord {
-            compat_push_attr_decl(mut d, GLSL_ATTR_LOC_FOG_COORD, "float", "aFogCoord")
+            compat_push_attr_decl(mut d, st.slots.fog_coord, "float", "aFogCoord")
         }
         if st.need_front_color {
             d.push_str("out vec4 marrow_FrontColor;\n")
@@ -2460,6 +2842,9 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     if st.need_current_item_id && (st.declared_ident_mask & CD_CURRENT_ITEM_ID) == 0u32 {
         d.push_str("uniform int currentRenderedItemId;\n")
     }
+    if st.need_chunk_offset && (st.declared_ident_mask & CD_CHUNK_OFFSET) == 0u32 {
+        d.push_str("uniform vec3 chunkOffset;\n")
+    }
 
     if st.need_mvp {
         d.push_str("uniform mat4 marrow_mvp;\n")
@@ -2480,7 +2865,7 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
         d.push_str("uniform mat4 marrow_ProjectionMatrixInverse;\n")
     }
     if st.need_normal_mat {
-        d.push_str("uniform mat3 marrow_NormalMatrix;\n")
+        d.push_str("#define marrow_NormalMatrix transpose(inverse(mat3(marrow_ModelViewMatrix)))\n")
     }
     if st.need_tex_mat {
         if st.stage is .Vertex && st.is_fullscreen_pass {
@@ -2519,24 +2904,24 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     d
 }
 
-/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`).
+/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`)
+/// using the explicit vanilla vertex attribute binding profile `layout`.
 ///
-/// Rewrites legacy `#version` headers (prepending one when missing), strips obsolete Core-profile
-/// `#extension` directives (`GL_ARB_shader_texture_lod`, `GL_ARB_explicit_attrib_location`,
-/// `GL_EXT_gpu_shader4`) while keeping `GL_ARB_derivative_control` with a note when needed,
-/// optionally strips `layout(binding = N)` qualifiers on samplers and UBOs into `bindings`,
-/// lowers legacy `attribute`/`varying` qualifiers and fixed-function built-ins (including the
-/// `gl_VertexID` fullscreen triangle bridge covering `[0, 1]^2` when `opts.is_fullscreen_pass` is `true`), wraps
-/// `shadow2D*` calls in `vec4(...)`, rewrites `gl_FragColor`/`gl_FragData[k]` to
-/// `layout(location = k) out vec4 marrow_frag<k>;`, and renames legacy `uniform sampler* texture;`
-/// declarations so they do not shadow `texture(...)`. Comments, string literals, `#line`
-/// directives, and unrelated identifiers sharing a substring are preserved untouched.
-pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> UpgradeResult {
+/// Fullscreen passes (`opts.is_fullscreen_pass == true`) always synthesize `marrow_QuadPos` from
+/// `gl_VertexID` regardless of `layout`.
+pub fn upgrade_to_core_with_layout(
+    src: str,
+    stage: GlslStage,
+    opts: UpgradeOpts,
+    layout: GbufferVertexLayout,
+) -> UpgradeResult {
     let orig_raw: [u8] = src
     let raw: [u8] = strip_bom(orig_raw)
     let warnings: Vec<str> = Vec.new<str>()
     let target: u16 = compat_resolve_target(opts.target_version, mut warnings)
-    let scan: CompatPrescan = compat_prescan(raw, stage)
+    let eff_layout: GbufferVertexLayout = if opts.is_fullscreen_pass { .LegacyGl } else { layout }
+    let slots: CompatAttrSlots = compat_layout_slots(eff_layout)
+    let scan: CompatPrescan = compat_prescan(raw, stage, slots.int_uv)
 
     let st: CompatState = CompatState {
         stage: stage,
@@ -2545,6 +2930,7 @@ pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> Upgrade
         has_any_draw_buf: compat_has_any_draw_buf(opts.draw_buffers),
         strip_layout_binding: opts.strip_layout_binding,
         is_fullscreen_pass: opts.is_fullscreen_pass,
+        slots: slots,
         rename_texture_to: move scan.rename_texture_to,
         uses_legacy_attr_mask: scan.uses_legacy_attr_mask,
         alias_attr_to_synth_mask: scan.alias_attr_to_synth_mask,
@@ -2579,6 +2965,7 @@ pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> Upgrade
         need_entity_id: false,
         need_block_entity_id: false,
         need_current_item_id: false,
+        need_chunk_offset: false,
         need_mvp: false,
         need_mvp_inv: false,
         need_mv: false,
@@ -2637,6 +3024,28 @@ pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> Upgrade
         changed: changed,
         warnings: move st.warnings,
     }
+}
+
+/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`),
+/// choosing the vanilla `GbufferVertexLayout` from `stage_name` via `gbuffer_vertex_layout_for_stage`.
+pub fn upgrade_to_core_for_stage(
+    src: str,
+    stage_name: str,
+    stage: GlslStage,
+    opts: UpgradeOpts,
+) -> UpgradeResult {
+    upgrade_to_core_with_layout(src, stage, opts, gbuffer_vertex_layout_for_stage(stage_name))
+}
+
+/// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`).
+///
+/// Uses `GbufferVertexLayout.Block` (matching vanilla `DefaultVertexFormat.BLOCK`: `0=Position`,
+/// `1=Color`, `2=UV0`, `3=ivec2 UV2`, `4=Normal`, with `chunkOffset` added to legacy `gl_Vertex`
+/// and `ftransform()`) for geometry vertex passes. Pass `upgrade_to_core_with_layout` or
+/// `upgrade_to_core_for_stage` when targeting another vanilla vertex format such as `NewEntity`,
+/// `Particle`, `Clouds`, `SkyBasic`, `SkyTextured`, `Lines`, or `LegacyGl`.
+pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> UpgradeResult {
+    upgrade_to_core_with_layout(src, stage, opts, .Block)
 }
 
 /// Scans an upgraded Core-profile fragment shader for the variable name declared at
@@ -2830,7 +3239,7 @@ pub fn inject_alpha_test(src: str, alpha_test: PassAlphaTest) -> str {
         _ => "",
     }
 
-    let scan: CompatPrescan = compat_prescan(raw, .Fragment)
+    let scan: CompatPrescan = compat_prescan(raw, .Fragment, false)
     let need_uni: bool = !is_never && (scan.declared_ident_mask & CD_ALPHA_TEST_REF) == 0u32
     let ins: u64 = if need_uni { compat_find_header_insert_pos(raw) } else { 0u64 }
 
