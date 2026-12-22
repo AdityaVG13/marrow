@@ -1,0 +1,568 @@
+namespace thermo
+
+/// Sentinel identifier representing an empty fluid tank or chemical slot.
+pub const FLUID_EMPTY: u32 = 0u32
+
+/// Canonical fluid droplet count per bucket (divisible by `2, 3, 4, 5, 9, 10, 1000`).
+pub const DROPLETS_PER_BUCKET: i64 = 81_000i64
+
+/// Canonical fluid droplet count per millibucket (`1 / 1000` bucket).
+pub const DROPLETS_PER_MB: i64 = 81i64
+
+/// Fixed number of chemical species slots in `ChemicalMix`.
+pub const CHEM_SLOTS: u64 = 8u64
+
+/// Fixed-point parts-per-million scale used by `RadiationField` decay rates.
+pub const RAD_SCALE_PPM: i64 = 1_000_000i64
+
+/// Number of simulation ticks per real-time hour at 20 TPS.
+pub const TICKS_PER_HOUR: i64 = 72_000i64
+
+/// Structure-of-Arrays pool of fluid tanks and connecting pipes.
+///
+/// Equalization balances fill fractions (`amount / capacity`) while strictly
+/// conserving `sum(amount)` and never mixing distinct non-empty `fluid_id`s.
+pub struct FluidPool {
+    /// Tank capacity in droplets (`>= 0`).
+    pub capacity: Vec<i64>
+    /// Current fluid volume in droplets (`0..=capacity`).
+    pub amount: Vec<i64>
+    /// Fluid identifier (`FLUID_EMPTY` whenever `amount == 0`).
+    pub fluid_id: Vec<u32>
+    /// Maximum flow rate per tick in droplets for each tank (`>= 0`).
+    pub flow_rate: Vec<i64>
+    /// First endpoint tank index per pipe link.
+    pub edge_a: Vec<u32>
+    /// Second endpoint tank index per pipe link.
+    pub edge_b: Vec<u32>
+    /// Per-link transfer cap (`0` defers to the endpoint tanks' `flow_rate`).
+    pub edge_rate: Vec<i64>
+}
+
+/// Creates an empty `FluidPool`.
+pub fn FluidPool.new() -> FluidPool {
+    FluidPool.with_capacity(0u64, 0u64)
+}
+
+/// Creates an empty `FluidPool` with pre-reserved tank and pipe storage.
+pub fn FluidPool.with_capacity(cap_tanks: u64, cap_edges: u64) -> FluidPool {
+    FluidPool {
+        capacity: Vec.with_capacity<i64>(cap_tanks)
+        amount: Vec.with_capacity<i64>(cap_tanks)
+        fluid_id: Vec.with_capacity<u32>(cap_tanks)
+        flow_rate: Vec.with_capacity<i64>(cap_tanks)
+        edge_a: Vec.with_capacity<u32>(cap_edges)
+        edge_b: Vec.with_capacity<u32>(cap_edges)
+        edge_rate: Vec.with_capacity<i64>(cap_edges)
+    }
+}
+
+/// Appends a tank and returns its index.
+pub fn FluidPool.add_tank(
+    mut p: FluidPool,
+    capacity: i64,
+    amount: i64,
+    fluid_id: u32,
+    flow_rate: i64,
+) -> u32 {
+    let idx: u32 = p.capacity.len().to_u32()
+    let cap: i64 = max_i64(0i64, capacity)
+    let amt: i64 = min_i64(cap, max_i64(0i64, amount))
+    let fid: u32 = if amt == 0i64 || fluid_id == FLUID_EMPTY {
+        amt = 0i64
+        FLUID_EMPTY
+    } else {
+        fluid_id
+    }
+    p.capacity.push(cap)
+    p.amount.push(amt)
+    p.fluid_id.push(fid)
+    p.flow_rate.push(max_i64(0i64, flow_rate))
+    idx
+}
+
+/// Connects tanks `a` and `b` with a bidirectional pipe link (`rate == 0` uses tank rates).
+pub fn FluidPool.add_link(mut p: FluidPool, a: u32, b: u32, rate: i64) {
+    let n: u64 = p.capacity.len()
+    if a == b || a.to_u64() >= n || b.to_u64() >= n {
+        return
+    }
+    p.edge_a.push(a)
+    p.edge_b.push(b)
+    p.edge_rate.push(max_i64(0i64, rate))
+}
+
+/// Inserts up to `amount` of `fluid_id` into tank `idx`, returning the accepted volume.
+pub fn FluidPool.insert(mut p: FluidPool, idx: u32, fluid_id: u32, amount: i64) -> i64 {
+    let i: u64 = idx.to_u64()
+    if i >= p.capacity.len() || fluid_id == FLUID_EMPTY || amount <= 0i64 {
+        return 0i64
+    }
+    if p.amount[i] > 0i64 && p.fluid_id[i] != fluid_id {
+        return 0i64
+    }
+    let space: i64 = max_i64(0i64, p.capacity[i] - p.amount[i])
+    let moved: i64 = min_i64(amount, space)
+    if moved > 0i64 {
+        p.amount[i] = p.amount[i] + moved
+        p.fluid_id[i] = fluid_id
+    }
+    moved
+}
+
+/// Extracts up to `amount` from tank `idx` (`FLUID_EMPTY` matches any fluid).
+pub fn FluidPool.extract(mut p: FluidPool, idx: u32, fluid_id: u32, amount: i64) -> i64 {
+    let i: u64 = idx.to_u64()
+    if i >= p.capacity.len() || amount <= 0i64 || p.amount[i] <= 0i64 {
+        return 0i64
+    }
+    if fluid_id != FLUID_EMPTY && p.fluid_id[i] != fluid_id {
+        return 0i64
+    }
+    let moved: i64 = min_i64(amount, p.amount[i])
+    p.amount[i] = p.amount[i] - moved
+    if p.amount[i] == 0i64 {
+        p.fluid_id[i] = FLUID_EMPTY
+    }
+    moved
+}
+
+/// Equalizes tanks `a` and `b` by fill fraction up to `max_rate` (and both tanks' `flow_rate`).
+///
+/// Returns signed droplets transferred from `a` to `b`.
+pub fn FluidPool.equalize_pair(mut p: FluidPool, a: u32, b: u32, max_rate: i64) -> i64 {
+    let n: u64 = p.capacity.len()
+    let ia: u64 = a.to_u64()
+    let ib: u64 = b.to_u64()
+    if a == b || ia >= n || ib >= n || max_rate <= 0i64 {
+        return 0i64
+    }
+    let ca: i64 = p.capacity[ia]
+    let cb: i64 = p.capacity[ib]
+    if ca <= 0i64 || cb <= 0i64 {
+        return 0i64
+    }
+    let aa: i64 = p.amount[ia]
+    let ab: i64 = p.amount[ib]
+    let fa: u32 = if aa > 0i64 { p.fluid_id[ia] } else { FLUID_EMPTY }
+    let fb: u32 = if ab > 0i64 { p.fluid_id[ib] } else { FLUID_EMPTY }
+    if fa == FLUID_EMPTY && fb == FLUID_EMPTY {
+        return 0i64
+    }
+    if fa != FLUID_EMPTY && fb != FLUID_EMPTY && fa != fb {
+        return 0i64
+    }
+    let fid: u32 = if fa != FLUID_EMPTY { fa } else { fb }
+    let lim: i64 = min_i64(max_rate, min_i64(p.flow_rate[ia], p.flow_rate[ib]))
+    if lim <= 0i64 {
+        return 0i64
+    }
+    let total_u: u64 = aa.to_u64() + ab.to_u64()
+    let cap_u: u64 = ca.to_u64() + cb.to_u64()
+    let target_a: i64 = mul_div_u64(total_u, ca.to_u64(), cap_u).to_i64()
+    if aa > target_a {
+        let moved: i64 = min_i64(aa - target_a, min_i64(lim, min_i64(aa, cb - ab)))
+        if moved <= 0i64 {
+            return 0i64
+        }
+        p.amount[ia] = aa - moved
+        p.amount[ib] = ab + moved
+        p.fluid_id[ia] = if p.amount[ia] == 0i64 { FLUID_EMPTY } else { fid }
+        p.fluid_id[ib] = fid
+        moved
+    } else if target_a > aa {
+        let moved: i64 = min_i64(target_a - aa, min_i64(lim, min_i64(ab, ca - aa)))
+        if moved <= 0i64 {
+            return 0i64
+        }
+        p.amount[ib] = ab - moved
+        p.amount[ia] = aa + moved
+        p.fluid_id[ib] = if p.amount[ib] == 0i64 { FLUID_EMPTY } else { fid }
+        p.fluid_id[ia] = fid
+        -moved
+    } else {
+        0i64
+    }
+}
+
+/// Runs `ticks` passes of pairwise pipe equalization with zero heap allocations.
+pub fn FluidPool.step_network(mut p: FluidPool, ticks: u32) {
+    let m: u64 = p.edge_a.len()
+    let tick: u32 = 0u32
+    while tick < ticks {
+        let e: u64 = 0u64
+        while e < m {
+            let er: i64 = p.edge_rate[e]
+            let lim: i64 = if er > 0i64 { er } else { I64_MAX }
+            let _: i64 = FluidPool.equalize_pair(mut p, p.edge_a[e], p.edge_b[e], lim)
+            e += 1u64
+        }
+        tick += 1u32
+    }
+}
+
+/// Returns total fluid stored across all tanks (`FLUID_EMPTY` matches every fluid).
+pub fn FluidPool.total_of(p: FluidPool, fluid_id: u32) -> i64 {
+    let n: u64 = p.amount.len()
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        if fluid_id == FLUID_EMPTY || p.fluid_id[i] == fluid_id {
+            sum = sat_add_i64(sum, p.amount[i])
+        }
+        i += 1u64
+    }
+    sum
+}
+
+/// Fixed-capacity 8-species chemical mixture (`Copy`, zero heap allocations).
+@derive(Copy, Eq)
+pub struct ChemicalMix {
+    /// Species identifier per slot (`FLUID_EMPTY` when unused).
+    pub ids: [u32; 8]
+    /// Quantity per slot in droplets (`>= 0`).
+    pub amounts: [i64; 8]
+}
+
+/// Returns an empty `ChemicalMix`.
+pub fn ChemicalMix.empty() -> ChemicalMix {
+    ChemicalMix {
+        ids: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        amounts: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    }
+}
+
+/// Returns the stored amount of `species_id` in `m`.
+pub fn ChemicalMix.amount_of(m: ChemicalMix, species_id: u32) -> i64 {
+    if species_id == FLUID_EMPTY {
+        return 0i64
+    }
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        if m.ids[i] == species_id {
+            return m.amounts[i]
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Returns the sum of all species quantities in `m`.
+pub fn ChemicalMix.total(m: ChemicalMix) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        if m.ids[i] != FLUID_EMPTY {
+            sum = sat_add_i64(sum, m.amounts[i])
+        }
+        i += 1u64
+    }
+    sum
+}
+
+/// Inserts up to `amount` of `species_id` into `m`, returning the accepted amount.
+pub fn ChemicalMix.insert(mut m: ChemicalMix, species_id: u32, amount: i64) -> i64 {
+    if species_id == FLUID_EMPTY || amount <= 0i64 {
+        return 0i64
+    }
+    let free: u64 = CHEM_SLOTS
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        if m.ids[i] == species_id {
+            let space: i64 = I64_MAX - m.amounts[i]
+            let add: i64 = min_i64(amount, space)
+            m.amounts[i] = m.amounts[i] + add
+            return add
+        }
+        if free == CHEM_SLOTS && m.ids[i] == FLUID_EMPTY {
+            free = i
+        }
+        i += 1u64
+    }
+    if free < CHEM_SLOTS {
+        m.ids[free] = species_id
+        m.amounts[free] = amount
+        amount
+    } else {
+        0i64
+    }
+}
+
+/// Extracts up to `amount` of `species_id` from `m`, returning the extracted amount.
+pub fn ChemicalMix.extract(mut m: ChemicalMix, species_id: u32, amount: i64) -> i64 {
+    if species_id == FLUID_EMPTY || amount <= 0i64 {
+        return 0i64
+    }
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        if m.ids[i] == species_id {
+            let take: i64 = min_i64(amount, m.amounts[i])
+            m.amounts[i] = m.amounts[i] - take
+            if m.amounts[i] == 0i64 {
+                m.ids[i] = FLUID_EMPTY
+            }
+            return take
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Moves as much of `src` as fits into `dst`, leaving overflow in `src`.
+pub fn ChemicalMix.merge(mut dst: ChemicalMix, mut src: ChemicalMix) {
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        let id: u32 = src.ids[i]
+        let amt: i64 = src.amounts[i]
+        if id != FLUID_EMPTY && amt > 0i64 {
+            let moved: i64 = ChemicalMix.insert(mut dst, id, amt)
+            src.amounts[i] = amt - moved
+            if src.amounts[i] == 0i64 {
+                src.ids[i] = FLUID_EMPTY
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Converts up to `max_amount` of `from_id` into `to_id` (1:1) when `temp_mk`
+/// crosses `threshold_mk` (`>=` if `above`, `<=` otherwise).
+pub fn ChemicalMix.phase_change(
+    mut m: ChemicalMix,
+    from_id: u32,
+    to_id: u32,
+    temp_mk: i64,
+    threshold_mk: i64,
+    above: bool,
+    max_amount: i64,
+) -> i64 {
+    if from_id == FLUID_EMPTY || to_id == FLUID_EMPTY || from_id == to_id || max_amount <= 0i64 {
+        return 0i64
+    }
+    let triggered: bool = if above { temp_mk >= threshold_mk } else { temp_mk <= threshold_mk }
+    if !triggered {
+        return 0i64
+    }
+    let from_idx: u64 = CHEM_SLOTS
+    let to_idx: u64 = CHEM_SLOTS
+    let free_idx: u64 = CHEM_SLOTS
+    let i: u64 = 0u64
+    while i < CHEM_SLOTS {
+        if m.ids[i] == from_id {
+            from_idx = i
+        } else if m.ids[i] == to_id {
+            to_idx = i
+        } else if free_idx == CHEM_SLOTS && m.ids[i] == FLUID_EMPTY {
+            free_idx = i
+        }
+        i += 1u64
+    }
+    if from_idx == CHEM_SLOTS || m.amounts[from_idx] <= 0i64 {
+        return 0i64
+    }
+    let avail: i64 = m.amounts[from_idx]
+    let want: i64 = min_i64(avail, max_amount)
+    if to_idx < CHEM_SLOTS {
+        let space: i64 = I64_MAX - m.amounts[to_idx]
+        want = min_i64(want, space)
+        if want <= 0i64 {
+            return 0i64
+        }
+        m.amounts[from_idx] = avail - want
+        if m.amounts[from_idx] == 0i64 {
+            m.ids[from_idx] = FLUID_EMPTY
+        }
+        m.amounts[to_idx] = m.amounts[to_idx] + want
+        want
+    } else if want == avail {
+        m.ids[from_idx] = to_id
+        want
+    } else if free_idx < CHEM_SLOTS {
+        m.amounts[from_idx] = avail - want
+        m.ids[free_idx] = to_id
+        m.amounts[free_idx] = want
+        want
+    } else {
+        0i64
+    }
+}
+
+priv fn pop_i32(mut v: Vec<i32>) {
+    let _: i32 = try { v.pop()? } catch { std.NotFound { .. } => 0i32 }
+}
+
+priv fn pop_i64(mut v: Vec<i64>) {
+    let _: i64 = try { v.pop()? } catch { std.NotFound { .. } => 0i64 }
+}
+
+priv fn pop_u64(mut v: Vec<u64>) {
+    let _: u64 = try { v.pop()? } catch { std.NotFound { .. } => 0u64 }
+}
+
+priv fn decay_value(val: i64, keep_ppm: i64, ticks: u32) -> i64 {
+    let cur: i64 = val
+    let t: u32 = 0u32
+    while t < ticks && cur > 0i64 {
+        cur = mul_div_i64(cur, keep_ppm, RAD_SCALE_PPM)
+        t += 1u32
+    }
+    cur
+}
+
+/// Sparse per-chunk radiation field and entity dose accumulator.
+pub struct RadiationField {
+    /// Dimension ID per active irradiated chunk.
+    pub dim: Vec<i32>
+    /// Chunk X coordinate per active irradiated chunk.
+    pub cx: Vec<i32>
+    /// Chunk Z coordinate per active irradiated chunk.
+    pub cz: Vec<i32>
+    /// Radiation level in micro-Sieverts per hour per active chunk.
+    pub micro_sv_per_hr: Vec<i64>
+    /// Tracked entity IDs with non-zero accumulated dose.
+    pub entity_id: Vec<u64>
+    /// Accumulated entity dose in nano-Sieverts (`1_000 nSv = 1 uSv`).
+    pub entity_dose_nsv: Vec<i64>
+}
+
+/// Creates an empty `RadiationField`.
+pub fn RadiationField.new() -> RadiationField {
+    RadiationField {
+        dim: Vec.new<i32>()
+        cx: Vec.new<i32>()
+        cz: Vec.new<i32>()
+        micro_sv_per_hr: Vec.new<i64>()
+        entity_id: Vec.new<u64>()
+        entity_dose_nsv: Vec.new<i64>()
+    }
+}
+
+/// Returns the number of currently tracked irradiated chunks.
+pub fn RadiationField.chunk_count(f: RadiationField) -> u64 {
+    f.dim.len()
+}
+
+/// Returns the radiation level in `uSv/hr` at `(dim, cx, cz)`.
+pub fn RadiationField.get_chunk(f: RadiationField, dim: i32, cx: i32, cz: i32) -> i64 {
+    let i: u64 = 0u64
+    let n: u64 = f.dim.len()
+    while i < n {
+        if f.dim[i] == dim && f.cx[i] == cx && f.cz[i] == cz {
+            return f.micro_sv_per_hr[i]
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Adds `delta_usv_hr` (`> 0`) of radiation to chunk `(dim, cx, cz)`.
+pub fn RadiationField.emit(mut f: RadiationField, dim: i32, cx: i32, cz: i32, delta_usv_hr: i64) {
+    if delta_usv_hr <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    let n: u64 = f.dim.len()
+    while i < n {
+        if f.dim[i] == dim && f.cx[i] == cx && f.cz[i] == cz {
+            f.micro_sv_per_hr[i] = sat_add_i64(f.micro_sv_per_hr[i], delta_usv_hr)
+            return
+        }
+        i += 1u64
+    }
+    f.dim.push(dim)
+    f.cx.push(cx)
+    f.cz.push(cz)
+    f.micro_sv_per_hr.push(delta_usv_hr)
+}
+
+/// Applies fixed-point exponential decay (`keep_ppm / 1_000_000` per tick) and prunes zero chunks.
+pub fn RadiationField.step_decay(mut f: RadiationField, keep_ppm: i64, ticks: u32) {
+    let kp: i64 = min_i64(RAD_SCALE_PPM, max_i64(0i64, keep_ppm))
+    if ticks == 0u32 || kp == RAD_SCALE_PPM {
+        return
+    }
+    let i: u64 = 0u64
+    while i < f.micro_sv_per_hr.len() {
+        let next: i64 = decay_value(f.micro_sv_per_hr[i], kp, ticks)
+        if next <= 0i64 {
+            let last: u64 = f.micro_sv_per_hr.len() - 1u64
+            if i != last {
+                f.dim[i] = f.dim[last]
+                f.cx[i] = f.cx[last]
+                f.cz[i] = f.cz[last]
+                f.micro_sv_per_hr[i] = f.micro_sv_per_hr[last]
+            }
+            pop_i32(mut f.dim)
+            pop_i32(mut f.cx)
+            pop_i32(mut f.cz)
+            pop_i64(mut f.micro_sv_per_hr)
+        } else {
+            f.micro_sv_per_hr[i] = next
+            i += 1u64
+        }
+    }
+}
+
+/// Accumulates radiation dose (in nano-Sieverts) for `eid` standing in `(dim, cx, cz)` for `ticks`.
+pub fn RadiationField.expose_entity(
+    mut f: RadiationField,
+    eid: u64,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    ticks: u32,
+) -> i64 {
+    let rate: i64 = RadiationField.get_chunk(f, dim, cx, cz)
+    let add_nsv: i64 = mul_div_i64(rate, sat_mul_i64(ticks.to_i64(), 1_000i64), TICKS_PER_HOUR)
+    let i: u64 = 0u64
+    let n: u64 = f.entity_id.len()
+    while i < n {
+        if f.entity_id[i] == eid {
+            f.entity_dose_nsv[i] = sat_add_i64(f.entity_dose_nsv[i], add_nsv)
+            return f.entity_dose_nsv[i]
+        }
+        i += 1u64
+    }
+    if add_nsv > 0i64 {
+        f.entity_id.push(eid)
+        f.entity_dose_nsv.push(add_nsv)
+    }
+    add_nsv
+}
+
+/// Returns the accumulated dose in nano-Sieverts for `eid`.
+pub fn RadiationField.entity_dose(f: RadiationField, eid: u64) -> i64 {
+    let i: u64 = 0u64
+    let n: u64 = f.entity_id.len()
+    while i < n {
+        if f.entity_id[i] == eid {
+            return f.entity_dose_nsv[i]
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Decays tracked entity doses by `keep_ppm / 1_000_000` per tick and prunes zero entries.
+pub fn RadiationField.decay_entities(mut f: RadiationField, keep_ppm: i64, ticks: u32) {
+    let kp: i64 = min_i64(RAD_SCALE_PPM, max_i64(0i64, keep_ppm))
+    if ticks == 0u32 || kp == RAD_SCALE_PPM {
+        return
+    }
+    let i: u64 = 0u64
+    while i < f.entity_dose_nsv.len() {
+        let next: i64 = decay_value(f.entity_dose_nsv[i], kp, ticks)
+        if next <= 0i64 {
+            let last: u64 = f.entity_dose_nsv.len() - 1u64
+            if i != last {
+                f.entity_id[i] = f.entity_id[last]
+                f.entity_dose_nsv[i] = f.entity_dose_nsv[last]
+            }
+            pop_u64(mut f.entity_id)
+            pop_i64(mut f.entity_dose_nsv)
+        } else {
+            f.entity_dose_nsv[i] = next
+            i += 1u64
+        }
+    }
+}

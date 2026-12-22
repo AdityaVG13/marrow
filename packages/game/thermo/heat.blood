@@ -1,0 +1,262 @@
+namespace thermo
+
+/// Sentinel `insulation` value disabling ambient heat exchange on a node.
+pub const INSULATION_PERFECT: i64 = I64_MAX
+
+/// Contiguous Structure-of-Arrays thermal network with stability-clamped diffusion.
+///
+/// Each node tracks a sub-milli-Kelvin remainder internally so insulated networks
+/// conserve `total_energy_j()` exactly across arbitrary tick counts when nodes stay
+/// strictly below `TEMP_MAX_MK`.
+pub struct HeatGrid {
+    /// Node temperature in milli-Kelvin (`[TEMP_ZERO_MK, TEMP_MAX_MK]`).
+    pub temp_mk: Vec<i64>
+    /// Heat capacity in Joules per Kelvin (`>= 1`).
+    pub capacity_j_per_k: Vec<i64>
+    /// Inverse thermal conduction (thermal resistance, `>= 1`).
+    pub inv_conduction: Vec<i64>
+    /// Extra thermal resistance to ambient (`INSULATION_PERFECT` disables loss).
+    pub insulation: Vec<i64>
+    /// Ambient sink temperature in milli-Kelvin.
+    pub ambient_mk: Vec<i64>
+    /// Pending net heat delta in Joules, folded into `temp_mk` during `step`.
+    pub delta_j: Vec<i64>
+    /// First endpoint node index per conductive edge.
+    pub edge_a: Vec<u32>
+    /// Second endpoint node index per conductive edge.
+    pub edge_b: Vec<u32>
+    /// Conductance scale per edge (`>= 0`).
+    pub edge_conductance: Vec<i64>
+    priv rem_mj: Vec<i64>
+    priv degree: Vec<u32>
+}
+
+/// Creates an empty `HeatGrid`.
+pub fn HeatGrid.new() -> HeatGrid {
+    HeatGrid.with_capacity(0u64, 0u64)
+}
+
+/// Creates an empty `HeatGrid` with pre-reserved storage for `cap_nodes` and `cap_edges`.
+pub fn HeatGrid.with_capacity(cap_nodes: u64, cap_edges: u64) -> HeatGrid {
+    HeatGrid {
+        temp_mk: Vec.with_capacity<i64>(cap_nodes)
+        capacity_j_per_k: Vec.with_capacity<i64>(cap_nodes)
+        inv_conduction: Vec.with_capacity<i64>(cap_nodes)
+        insulation: Vec.with_capacity<i64>(cap_nodes)
+        ambient_mk: Vec.with_capacity<i64>(cap_nodes)
+        delta_j: Vec.with_capacity<i64>(cap_nodes)
+        edge_a: Vec.with_capacity<u32>(cap_edges)
+        edge_b: Vec.with_capacity<u32>(cap_edges)
+        edge_conductance: Vec.with_capacity<i64>(cap_edges)
+        rem_mj: Vec.with_capacity<i64>(cap_nodes)
+        degree: Vec.with_capacity<u32>(cap_nodes)
+    }
+}
+
+/// Returns the number of nodes in `g`.
+pub fn HeatGrid.node_count(g: HeatGrid) -> u32 {
+    g.temp_mk.len().to_u32()
+}
+
+/// Returns the number of conductive links in `g`.
+pub fn HeatGrid.edge_count(g: HeatGrid) -> u32 {
+    g.edge_a.len().to_u32()
+}
+
+/// Appends a thermal node and returns its index.
+pub fn HeatGrid.add_node(
+    mut g: HeatGrid,
+    temp_mk: i64,
+    capacity_j_per_k: i64,
+    inv_conduction: i64,
+    insulation: i64,
+    ambient_mk: i64,
+) -> u32 {
+    let idx: u32 = g.temp_mk.len().to_u32()
+    g.temp_mk.push(clamp_temp_mk(temp_mk))
+    g.capacity_j_per_k.push(max_i64(1i64, capacity_j_per_k))
+    g.inv_conduction.push(max_i64(1i64, inv_conduction))
+    g.insulation.push(max_i64(0i64, insulation))
+    g.ambient_mk.push(clamp_temp_mk(ambient_mk))
+    g.delta_j.push(0i64)
+    g.rem_mj.push(0i64)
+    g.degree.push(0u32)
+    idx
+}
+
+/// Connects nodes `a` and `b` with an undirected conductive link.
+pub fn HeatGrid.add_link(mut g: HeatGrid, a: u32, b: u32, conductance: i64) {
+    let n: u64 = g.temp_mk.len()
+    let ia: u64 = a.to_u64()
+    let ib: u64 = b.to_u64()
+    if a == b || ia >= n || ib >= n {
+        return
+    }
+    g.edge_a.push(a)
+    g.edge_b.push(b)
+    g.edge_conductance.push(max_i64(0i64, conductance))
+    g.degree[ia] = g.degree[ia] + 1u32
+    g.degree[ib] = g.degree[ib] + 1u32
+}
+
+/// Queues `joules` of heat into node `idx` (negative values remove heat).
+pub fn HeatGrid.inject_heat_j(mut g: HeatGrid, idx: u32, joules: i64) {
+    let i: u64 = idx.to_u64()
+    if i >= g.delta_j.len() {
+        return
+    }
+    g.delta_j[i] = sat_add_i64(g.delta_j[i], joules)
+}
+
+/// Sets node `idx` directly to `temp_mk` and clears its sub-milli-Kelvin remainder.
+pub fn HeatGrid.set_temp_mk(mut g: HeatGrid, idx: u32, temp_mk: i64) {
+    let i: u64 = idx.to_u64()
+    if i >= g.temp_mk.len() {
+        return
+    }
+    g.temp_mk[i] = clamp_temp_mk(temp_mk)
+    g.rem_mj[i] = 0i64
+}
+
+priv fn effective_cap_u64(ca: u64, cb: u64) -> u64 {
+    let sum: u64 = if cb > U64_MAX - ca {
+        return min_u64(ca, cb)
+    } else {
+        ca + cb
+    }
+    mul_div_u64(ca, cb, sum)
+}
+
+priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
+    if dj == 0i64 {
+        return
+    }
+    let cap: u64 = g.capacity_j_per_k[i].to_u64()
+    let cur_t: i64 = g.temp_mk[i]
+    let cur_rem: u64 = g.rem_mj[i].to_u64()
+    if dj > 0i64 {
+        let total_mj: U128 = add_u128_u64(mul_u64_wide(dj.to_u64(), 1_000u64), cur_rem)
+        let dm: DivModU64 = div_mod_u128_u64(total_mj, cap)
+        let max_inc: u64 = (TEMP_MAX_MK - cur_t).to_u64()
+        if dm.q >= max_inc {
+            g.temp_mk[i] = TEMP_MAX_MK
+            g.rem_mj[i] = 0i64
+        } else {
+            g.temp_mk[i] = cur_t + dm.q.to_i64()
+            g.rem_mj[i] = dm.r.to_i64()
+        }
+    } else {
+        let sub_mj: U128 = mul_u64_wide(abs_i64_u64(dj), 1_000u64)
+        let dm: DivModU64 = div_mod_u128_u64(sub_mj, cap)
+        let drop_t: u64 = dm.q
+        let new_rem: u64 = 0u64
+        if dm.r <= cur_rem {
+            new_rem = cur_rem - dm.r
+        } else {
+            drop_t = if drop_t == U64_MAX { U64_MAX } else { drop_t + 1u64 }
+            new_rem = cur_rem + (cap - dm.r)
+        }
+        let avail_t: u64 = cur_t.to_u64()
+        if drop_t > avail_t {
+            g.temp_mk[i] = TEMP_ZERO_MK
+            g.rem_mj[i] = 0i64
+        } else {
+            g.temp_mk[i] = cur_t - drop_t.to_i64()
+            g.rem_mj[i] = new_rem.to_i64()
+        }
+    }
+}
+
+/// Advances the thermal simulation by `ticks` ticks with zero heap allocations.
+///
+/// Edge and ambient transfers are clamped by the degree-scaled equilibrating flow
+/// so stiff nodes never overshoot equilibrium or drop below `TEMP_ZERO_MK`.
+pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
+    let n: u64 = g.temp_mk.len()
+    let m: u64 = g.edge_a.len()
+    let tick: u32 = 0u32
+    while tick < ticks {
+        let e: u64 = 0u64
+        while e < m {
+            let cond: i64 = g.edge_conductance[e]
+            if cond > 0i64 {
+                let ia: u64 = g.edge_a[e].to_u64()
+                let ib: u64 = g.edge_b[e].to_u64()
+                let dt: i64 = g.temp_mk[ia] - g.temp_mk[ib]
+                if dt != 0i64 {
+                    let abs_dt: u64 = abs_i64_u64(dt)
+                    let r_pair: i64 = sat_add_i64(g.inv_conduction[ia], g.inv_conduction[ib])
+                    let denom: i64 = sat_mul_i64(r_pair, 1_000i64)
+                    let raw: u64 = mul_div_u64(abs_dt, cond.to_u64(), denom.to_u64())
+                    if raw > 0u64 {
+                        let da: u64 = g.degree[ia].to_u64() + (if g.insulation[ia] < INSULATION_PERFECT { 1u64 } else { 0u64 })
+                        let db: u64 = g.degree[ib].to_u64() + (if g.insulation[ib] < INSULATION_PERFECT { 1u64 } else { 0u64 })
+                        let d_max: u64 = if da > db { da } else { db }
+                        let c_eff: u64 = effective_cap_u64(g.capacity_j_per_k[ia].to_u64(), g.capacity_j_per_k[ib].to_u64())
+                        let eq_j: u64 = mul_div_u64(abs_dt, c_eff, 1_000u64) / d_max
+                        let mag_u: u64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64))
+                        let mag: i64 = mag_u.to_i64()
+                        if mag > 0i64 {
+                            let flow: i64 = if dt > 0i64 { mag } else { -mag }
+                            g.delta_j[ia] = sat_sub_i64(g.delta_j[ia], flow)
+                            g.delta_j[ib] = sat_add_i64(g.delta_j[ib], flow)
+                        }
+                    }
+                }
+            }
+            e += 1u64
+        }
+        let i: u64 = 0u64
+        while i < n {
+            let ins: i64 = g.insulation[i]
+            if ins < INSULATION_PERFECT {
+                let dt_amb: i64 = g.temp_mk[i] - g.ambient_mk[i]
+                if dt_amb != 0i64 {
+                    let abs_dt: u64 = abs_i64_u64(dt_amb)
+                    let denom: i64 = sat_add_i64(g.inv_conduction[i], ins)
+                    let raw: u64 = abs_dt / denom.to_u64()
+                    if raw > 0u64 {
+                        let d_eff: u64 = g.degree[i].to_u64() + 1u64
+                        let eq_j: u64 = mul_div_u64(abs_dt, g.capacity_j_per_k[i].to_u64(), 1_000u64) / d_eff
+                        let mag: i64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64)).to_i64()
+                        if mag > 0i64 {
+                            let loss: i64 = if dt_amb > 0i64 { mag } else { -mag }
+                            g.delta_j[i] = sat_sub_i64(g.delta_j[i], loss)
+                        }
+                    }
+                }
+            }
+            let dj: i64 = g.delta_j[i]
+            g.delta_j[i] = 0i64
+            apply_node_delta(mut g, i, dj)
+            i += 1u64
+        }
+        tick += 1u32
+    }
+}
+
+/// Returns total thermal energy across all nodes (including pending `delta_j`) in Joules.
+pub fn HeatGrid.total_energy_j(g: HeatGrid) -> i64 {
+    let n: u64 = g.temp_mk.len()
+    let total_j: i64 = 0i64
+    let carry_mj: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let t: u64 = g.temp_mk[i].to_u64()
+        let c: u64 = g.capacity_j_per_k[i].to_u64()
+        let rem: u64 = g.rem_mj[i].to_u64()
+        let total_mj: U128 = add_u128_u64(mul_u64_wide(t, c), rem)
+        let dm: DivModU64 = div_mod_u128_u64(total_mj, 1_000u64)
+        let node_j: i64 = if dm.q >= I64_MAX_U64 { I64_MAX } else { dm.q.to_i64() }
+        total_j = sat_add_i64(total_j, node_j)
+        total_j = sat_add_i64(total_j, g.delta_j[i])
+        carry_mj += dm.r
+        if carry_mj >= 1_000u64 {
+            let extra: u64 = carry_mj / 1_000u64
+            carry_mj = carry_mj % 1_000u64
+            total_j = sat_add_i64(total_j, extra.to_i64())
+        }
+        i += 1u64
+    }
+    total_j
+}

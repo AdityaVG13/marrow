@@ -1,0 +1,324 @@
+namespace thermo
+
+// Deterministic SplitMix64 PRNG for seeded stability and conservation tests.
+@overflow(wrap)
+priv fn rng_next(mut st: [u64; 1]) -> u64 {
+    st[0u64] = st[0u64] + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = st[0u64]
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn rng_range(mut st: [u64; 1], bound: u64) -> u64 {
+    if bound <= 1u64 { 0u64 } else { rng_next(mut st) % bound }
+}
+
+priv fn transfer_cap(avail: i64, dst: i64, dst_cap: i64) -> i64 {
+    let space: i64 = if dst_cap > dst { dst_cap - dst } else { 0i64 }
+    if avail < space { avail } else { space }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_step(
+    mut hg: HeatGrid,
+    mut fp: FluidPool,
+    mut rx: FissionReactor,
+    mut bl: Boiler,
+    mut tb: Turbine,
+) -> i64 {
+    HeatGrid.step(mut hg, 4u32)
+    FluidPool.step_network(mut fp, 4u32)
+    FissionReactor.step(mut rx)
+    Boiler.step(mut bl)
+    let e: i64 = Turbine.step(mut tb)
+    sat_add_i64(HeatGrid.total_energy_j(hg), sat_add_i64(FluidPool.total_of(fp, FLUID_EMPTY), e))
+}
+
+test "fixed_point_math_and_temp_conversions" {
+    assert THERMO_VERSION == 1u32
+    assert celsius_to_mk(0i64) == 273_150i64
+    assert celsius_to_mk(100i64) == TEMP_BOIL_WATER_MK
+    assert celsius_to_mk(-273i64) == 150i64
+    assert celsius_to_mk(-500i64) == TEMP_ZERO_MK
+    assert celsius_to_mk(10_000_000i64) == TEMP_MAX_MK
+    assert mk_to_celsius(273_150i64) == 0i64
+    assert mk_to_celsius(TEMP_BOIL_WATER_MK) == 100i64
+    assert mk_to_celsius(0i64) == -273i64
+    assert clamp_temp_mk(-1i64) == TEMP_ZERO_MK
+    assert clamp_temp_mk(100_000_000_000i64) == TEMP_MAX_MK
+    assert sat_add_i64(I64_MAX, 42i64) == I64_MAX
+    assert sat_add_i64(I64_MIN, -42i64) == I64_MIN
+    assert sat_sub_i64(I64_MIN, 1i64) == I64_MIN
+    assert sat_sub_i64(I64_MAX, -1i64) == I64_MAX
+    // Exact 128-bit intermediate (10^20 > I64_MAX) and boundary cases.
+    assert mul_div_i64(100_000_000_000i64, 1_000_000_000i64, 1_000i64) == 100_000_000_000_000_000i64
+    assert mul_div_i64(I64_MAX, I64_MAX, I64_MAX) == I64_MAX
+    assert mul_div_i64(I64_MAX, -I64_MAX, I64_MAX) == -I64_MAX
+    assert mul_div_i64(I64_MIN, I64_MAX, I64_MAX) == I64_MIN
+    assert mul_div_i64(I64_MIN, -1i64, 1i64) == I64_MAX
+    assert mul_div_i64(I64_MAX, I64_MAX, 2i64) == I64_MAX
+    assert mul_div_i64(I64_MAX, -I64_MAX, 2i64) == I64_MIN
+    assert mul_div_i64(123i64, 456i64, 0i64) == 0i64
+}
+
+test "heat_insulated_conservation_and_extreme_stability" {
+    // 100 seeded cases including stiff conductances and extreme temperatures (10^8 K input).
+    let seed: u64 = 1u64
+    while seed <= 100u64 {
+        let rng: [u64; 1] = [seed * 0x517C_C1B7u64]
+        let g: HeatGrid = HeatGrid.with_capacity(8u64, 16u64)
+        let n: u32 = 2u32 + rng_range(mut rng, 7u64).to_u32()
+        let lo_t: i64 = TEMP_MAX_MK
+        let hi_t: i64 = TEMP_ZERO_MK
+        let i: u32 = 0u32
+        while i < n {
+            let t: i64 = if i == 0u32 && (seed % 5u64 == 0u64) {
+                100_000_000_000i64
+            } else {
+                rng_range(mut rng, (TEMP_MAX_MK + 1i64).to_u64()).to_i64()
+            }
+            let cap: i64 = 1i64 + rng_range(mut rng, 1_000_000_000u64).to_i64()
+            let inv: i64 = 1i64 + rng_range(mut rng, 100u64).to_i64()
+            let _: u32 = HeatGrid.add_node(mut g, t, cap, inv, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+            let ct: i64 = clamp_temp_mk(t)
+            if ct < lo_t { lo_t = ct }
+            if ct > hi_t { hi_t = ct }
+            i += 1u32
+        }
+        let edges: u32 = n + rng_range(mut rng, 10u64).to_u32()
+        let e: u32 = 0u32
+        while e < edges {
+            let a: u32 = rng_range(mut rng, n.to_u64()).to_u32()
+            let b: u32 = rng_range(mut rng, n.to_u64()).to_u32()
+            let cond: i64 = 1i64 + rng_range(mut rng, 1_000_000_000_000u64).to_i64()
+            HeatGrid.add_link(mut g, a, b, cond)
+            e += 1u32
+        }
+        let e0: i64 = HeatGrid.total_energy_j(g)
+        HeatGrid.step(mut g, 25u32)
+        let e1: i64 = HeatGrid.total_energy_j(g)
+        assert e0 == e1
+        i = 0u32
+        while i < n {
+            let ti: i64 = g.temp_mk[i.to_u64()]
+            assert ti >= TEMP_ZERO_MK && ti <= TEMP_MAX_MK
+            assert ti >= lo_t && ti <= hi_t
+            i += 1u32
+        }
+        seed += 1u64
+    }
+    // Non-insulated node cools monotonically toward ambient without overshooting.
+    let cool: HeatGrid = HeatGrid.new()
+    let c0: u32 = HeatGrid.add_node(mut cool, 800_000i64, 10i64, 1i64, 0i64, TEMP_AMBIENT_MK)
+    HeatGrid.inject_heat_j(mut cool, c0, 500i64)
+    HeatGrid.step(mut cool, 200u32)
+    assert cool.temp_mk[0u64] >= TEMP_AMBIENT_MK
+    assert cool.temp_mk[0u64] < 800_000i64
+}
+
+test "fluid_mass_conservation_and_no_cross_mixing" {
+    let p: FluidPool = FluidPool.with_capacity(5u64, 6u64)
+    let t0: u32 = FluidPool.add_tank(mut p, DROPLETS_PER_BUCKET * 2i64, DROPLETS_PER_BUCKET, 1u32, 10_000i64)
+    let t1: u32 = FluidPool.add_tank(mut p, DROPLETS_PER_BUCKET, 0i64, FLUID_EMPTY, 10_000i64)
+    let t2: u32 = FluidPool.add_tank(mut p, DROPLETS_PER_BUCKET, 27_000i64, 1u32, 10_000i64)
+    let t3: u32 = FluidPool.add_tank(mut p, DROPLETS_PER_BUCKET, 50_000i64, 2u32, 10_000i64)
+    FluidPool.add_link(mut p, t0, t1, 0i64)
+    FluidPool.add_link(mut p, t1, t2, 0i64)
+    FluidPool.add_link(mut p, t2, t3, 0i64)
+    assert FluidPool.insert(mut p, t3, 1u32, 100i64) == 0i64
+    let f1_before: i64 = FluidPool.total_of(p, 1u32)
+    let f2_before: i64 = FluidPool.total_of(p, 2u32)
+    FluidPool.step_network(mut p, 40u32)
+    assert FluidPool.total_of(p, 1u32) == f1_before
+    assert FluidPool.total_of(p, 2u32) == f2_before
+    assert p.fluid_id[3u64] == 2u32 && p.amount[3u64] == 50_000i64
+    // t0 has 2x capacity of t1, so it settles at ~2x volume (108_000 -> 54_000, 27_000, 27_000).
+    assert p.amount[0u64] == 54_000i64
+    assert p.amount[1u64] == 27_000i64
+    assert p.amount[2u64] == 27_000i64
+    let drained: i64 = FluidPool.extract(mut p, t3, 2u32, 100_000i64)
+    assert drained == 50_000i64 && p.fluid_id[3u64] == FLUID_EMPTY
+}
+
+test "chemical_mix_operations_and_phase_change" {
+    let a: ChemicalMix = ChemicalMix.empty()
+    let b: ChemicalMix = ChemicalMix.empty()
+    let s: u32 = 1u32
+    while s <= 8u32 {
+        assert ChemicalMix.insert(mut a, s, 100i64) == 100i64
+        s += 1u32
+    }
+    // 9th distinct species is rejected while existing species still stack.
+    assert ChemicalMix.insert(mut a, 9u32, 50i64) == 0i64
+    assert ChemicalMix.insert(mut a, 3u32, 25i64) == 25i64
+    assert ChemicalMix.amount_of(a, 3u32) == 125i64
+    // Partial conversion into a new species when full returns 0; full conversion reuses slot.
+    assert ChemicalMix.phase_change(mut a, 1u32, 9u32, 400_000i64, TEMP_BOIL_WATER_MK, true, 50i64) == 0i64
+    assert ChemicalMix.phase_change(mut a, 1u32, 9u32, 300_000i64, TEMP_BOIL_WATER_MK, true, 100i64) == 0i64
+    assert ChemicalMix.phase_change(mut a, 1u32, 9u32, 400_000i64, TEMP_BOIL_WATER_MK, true, 100i64) == 100i64
+    assert ChemicalMix.amount_of(a, 1u32) == 0i64 && ChemicalMix.amount_of(a, 9u32) == 100i64
+    assert ChemicalMix.extract(mut a, 9u32, 100i64) == 100i64
+    assert ChemicalMix.insert(mut b, 2u32, 40i64) == 40i64
+    assert ChemicalMix.insert(mut b, 10u32, 60i64) == 60i64
+    assert ChemicalMix.insert(mut b, 11u32, 70i64) == 70i64
+    let before: i64 = ChemicalMix.total(a) + ChemicalMix.total(b)
+    ChemicalMix.merge(mut a, mut b)
+    assert ChemicalMix.total(a) + ChemicalMix.total(b) == before
+    assert ChemicalMix.amount_of(a, 2u32) == 140i64
+    assert ChemicalMix.amount_of(a, 10u32) == 60i64
+    assert ChemicalMix.amount_of(b, 11u32) == 70i64
+}
+
+test "reactor_boiler_turbine_water_and_sodium_loops" {
+    // Water-cooled closed loop: reactor -> turbine -> reactor.
+    let wr: FissionReactor = FissionReactor.new(2u32, COOLANT_WATER)
+    let wt: Turbine = Turbine.new(4u32, 2u32, 2u32, 2u32, 1u32)
+    wr.fuel = 50_000i64
+    wr.burn_rate_target = 100i64
+    wr.coolant = 500_000i64
+    wr.active = true
+    let w_total0: i64 = wr.coolant + wr.heated_coolant + wt.steam + wt.condensed_water
+    let t: u32 = 0u32
+    while t < 30u32 {
+        FissionReactor.step(mut wr)
+        let mv1: i64 = transfer_cap(wr.heated_coolant, wt.steam, wt.steam_cap)
+        wr.heated_coolant -= mv1
+        wt.steam += mv1
+        let _: i64 = Turbine.step(mut wt)
+        let mv2: i64 = transfer_cap(wt.condensed_water, wr.coolant, wr.coolant_cap)
+        wt.condensed_water -= mv2
+        wr.coolant += mv2
+        t += 1u32
+    }
+    assert wr.coolant + wr.heated_coolant + wt.steam + wt.condensed_water == w_total0
+    assert wr.fuel + wr.waste == 50_000i64
+    assert wt.total_energy > 0i64 && wt.rpm > 0i64
+    assert !wr.melted_down && wr.damage_bps == 0i64
+
+    // Sodium-cooled closed loop: reactor -> boiler -> turbine -> boiler -> reactor.
+    let sr: FissionReactor = FissionReactor.new(2u32, COOLANT_SODIUM)
+    let sb: Boiler = Boiler.new(2u32)
+    let st: Turbine = Turbine.new(4u32, 2u32, 2u32, 2u32, 1u32)
+    sr.fuel = 50_000i64
+    sr.burn_rate_target = 100i64
+    sr.coolant = 500_000i64
+    sb.water = 500_000i64
+    sr.active = true
+    let na0: i64 = sr.coolant + sr.heated_coolant + sb.superheated_sodium + sb.cooled_sodium
+    let h2o0: i64 = sb.water + sb.steam + st.steam + st.condensed_water
+    t = 0u32
+    while t < 30u32 {
+        FissionReactor.step(mut sr)
+        let m1: i64 = transfer_cap(sr.heated_coolant, sb.superheated_sodium, sb.heated_sodium_cap)
+        sr.heated_coolant -= m1
+        sb.superheated_sodium += m1
+        Boiler.step(mut sb)
+        let m2: i64 = transfer_cap(sb.cooled_sodium, sr.coolant, sr.coolant_cap)
+        sb.cooled_sodium -= m2
+        sr.coolant += m2
+        let m3: i64 = transfer_cap(sb.steam, st.steam, st.steam_cap)
+        sb.steam -= m3
+        st.steam += m3
+        let _: i64 = Turbine.step(mut st)
+        let m4: i64 = transfer_cap(st.condensed_water, sb.water, sb.water_cap)
+        st.condensed_water -= m4
+        sb.water += m4
+        t += 1u32
+    }
+    assert sr.coolant + sr.heated_coolant + sb.superheated_sodium + sb.cooled_sodium == na0
+    assert sb.water + sb.steam + st.steam + st.condensed_water == h2o0
+    assert sr.fuel + sr.waste == 50_000i64
+    assert st.total_energy > 0i64 && !sr.melted_down
+}
+
+test "reactor_dry_coolant_meltdown_and_scram" {
+    let r: FissionReactor = FissionReactor.new(1u32, COOLANT_WATER)
+    r.fuel = 100_000i64
+    r.burn_rate_target = 1_000i64
+    r.active = true
+    let t: u32 = 0u32
+    while t < 50u32 && !r.melted_down {
+        FissionReactor.step(mut r)
+        t += 1u32
+    }
+    assert r.melted_down && r.damage_bps == DAMAGE_MAX_BPS && !r.active && r.scram
+    let fuel_at_melt: i64 = r.fuel
+    FissionReactor.reset_scram(mut r)
+    assert r.scram
+    FissionReactor.step(mut r)
+    assert r.fuel == fuel_at_melt
+
+    // Auto-SCRAM stops a dry reactor before damage occurs.
+    let safe: FissionReactor = FissionReactor.new(1u32, COOLANT_WATER)
+    safe.fuel = 10_000i64
+    safe.burn_rate_target = 200i64
+    safe.scram_temp_mk = 600_000i64
+    safe.active = true
+    t = 0u32
+    while t < 20u32 {
+        FissionReactor.step(mut safe)
+        t += 1u32
+    }
+    assert safe.scram && !safe.active && !safe.melted_down && safe.damage_bps == 0i64
+    safe.temp_mk = TEMP_AMBIENT_MK
+    FissionReactor.reset_scram(mut safe)
+    assert !safe.scram
+    FissionReactor.trigger_scram(mut safe)
+    assert safe.scram && !safe.active
+}
+
+test "evap_tower_height_clamp_and_concentration" {
+    let low: EvapTower = EvapTower.new(1u32, 320_000i64)
+    let tall: EvapTower = EvapTower.new(99u32, 320_000i64)
+    assert low.height == EVAP_MIN_HEIGHT && tall.height == EVAP_MAX_HEIGHT
+    low.input = 1_000_000i64
+    tall.input = 1_000_000i64
+    tall.heater_j_per_tick = 10_000i64
+    let t: u32 = 0u32
+    while t < 20u32 {
+        let _: i64 = EvapTower.step(mut low)
+        let _: i64 = EvapTower.step(mut tall)
+        t += 1u32
+    }
+    assert low.output > 0i64 && tall.output > low.output
+    assert low.input + low.output * low.ratio == 1_000_000i64
+    assert tall.input + tall.output * tall.ratio == 1_000_000i64
+}
+
+test "radiation_field_decay_prune_and_entity_dose" {
+    let rf: RadiationField = RadiationField.new()
+    RadiationField.emit(mut rf, 0i32, 1i32, -2i32, 72_000i64)
+    RadiationField.emit(mut rf, 0i32, 1i32, -2i32, 72_000i64)
+    RadiationField.emit(mut rf, 1i32, 0i32, 0i32, 10i64)
+    assert RadiationField.chunk_count(rf) == 2u64
+    assert RadiationField.get_chunk(rf, 0i32, 1i32, -2i32) == 144_000i64
+    let dose: i64 = RadiationField.expose_entity(mut rf, 42u64, 0i32, 1i32, -2i32, 10u32)
+    assert dose == 20_000i64 && RadiationField.entity_dose(rf, 42u64) == 20_000i64
+    RadiationField.step_decay(mut rf, 500_000i64, 4u32)
+    assert RadiationField.chunk_count(rf) == 1u64
+    assert RadiationField.get_chunk(rf, 0i32, 1i32, -2i32) == 9_000i64
+    RadiationField.step_decay(mut rf, 500_000i64, 20u32)
+    assert RadiationField.chunk_count(rf) == 0u64
+    RadiationField.decay_entities(mut rf, 500_000i64, 30u32)
+    assert RadiationField.entity_dose(rf, 42u64) == 0i64 && rf.entity_id.len() == 0u64
+}
+
+test "zero_alloc_hot_paths" {
+    let hg: HeatGrid = HeatGrid.with_capacity(2u64, 1u64)
+    let h0: u32 = HeatGrid.add_node(mut hg, 500_000i64, 1_000i64, 2i64, 10i64, TEMP_AMBIENT_MK)
+    let h1: u32 = HeatGrid.add_node(mut hg, 300_000i64, 1_000i64, 2i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut hg, h0, h1, 100i64)
+    let fp: FluidPool = FluidPool.with_capacity(2u64, 1u64)
+    let f0: u32 = FluidPool.add_tank(mut fp, DROPLETS_PER_BUCKET, 40_000i64, 1u32, 5_000i64)
+    let f1: u32 = FluidPool.add_tank(mut fp, DROPLETS_PER_BUCKET, 10_000i64, 1u32, 5_000i64)
+    FluidPool.add_link(mut fp, f0, f1, 0i64)
+    let rx: FissionReactor = FissionReactor.new(1u32, COOLANT_WATER)
+    rx.fuel = 1_000i64; rx.burn_rate_target = 10i64; rx.coolant = 50_000i64; rx.active = true
+    let bl: Boiler = Boiler.new(1u32)
+    bl.water = 50_000i64; Boiler.inject_heat_j(mut bl, 100_000i64)
+    let tb: Turbine = Turbine.new(4u32, 1u32, 1u32, 1u32, 1u32)
+    tb.steam = 20_000i64
+    let out: i64 = zero_alloc_hot_step(mut hg, mut fp, mut rx, mut bl, mut tb)
+    assert out > 0i64
+}
