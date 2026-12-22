@@ -1661,12 +1661,12 @@ priv fn pr_scan_active_mipmaps_and_clears(
     let pi: u64 = 0u64
     while pi < pack.graph.passes.len() {
         let pmip: gpu.MipmapConfig = gpu.MipmapConfig.empty()
-        let av: str = pl_filter_active_glsl(pack.graph.passes[pi].vertex_src, eff_ver)
-        let af: str = pl_filter_active_glsl(pack.graph.passes[pi].fragment_src, eff_ver)
+        let av: str = pl_filter_active_glsl_with_env(pack.graph.passes[pi].vertex_src, eff_ver, pack.mc_version, pack.os_tag)
+        let af: str = pl_filter_active_glsl_with_env(pack.graph.passes[pi].fragment_src, eff_ver, pack.mc_version, pack.os_tag)
         pr_scan_const_mipmaps_and_clears(av, mut pmip, mut clears)
         pr_scan_const_mipmaps_and_clears(af, mut pmip, mut clears)
         if pack.graph.passes[pi].geometry_src is .Some(gs) {
-            let ag: str = pl_filter_active_glsl(gs, eff_ver)
+            let ag: str = pl_filter_active_glsl_with_env(gs, eff_ver, pack.mc_version, pack.os_tag)
             pr_scan_const_mipmaps_and_clears(ag, mut pmip, mut clears)
         }
         mipmaps.colortex_mask = mipmaps.colortex_mask | pmip.colortex_mask
@@ -1891,6 +1891,13 @@ pub struct CompiledPassGpu {
     pub colortex_custom_overrides: [i16; 16]
 }
 
+@derive(Copy, Eq)
+priv enum PrVariantResult {
+    ReuseParent,
+    Linked(u64),
+    Failed,
+}
+
 priv struct PrGeomLayoutVariant {
     priv source_pass_index: u32
     priv layout: glsl.GbufferVertexLayout
@@ -1908,6 +1915,15 @@ priv struct PrCuState {
     priv smooth_ids: Vec<i32>
     priv smooth_vals: Vec<f32>
     priv smooth_inited: Vec<bool>
+    priv base_smooth_ids: Vec<i32>
+    priv base_smooth_vals: Vec<f32>
+    priv base_smooth_inited: Vec<bool>
+    priv provisional_vals: Vec<[f32; 4]>
+    priv scratch_smooth_ids: Vec<i32>
+    priv scratch_smooth_vals: Vec<f32>
+    priv scratch_smooth_inited: Vec<bool>
+    priv has_eval_frame: bool
+    priv eval_frame: gpu.StdUniformFrame
 }
 
 priv fn pr_clone_cu_vals(src: [[f32; 4]]) -> Vec<[f32; 4]> {
@@ -1961,6 +1977,15 @@ priv fn pr_cu_state_clone(
         smooth_ids: pr_clone_i32_vec(smooth_ids),
         smooth_vals: pr_clone_f32_vec(smooth_vals),
         smooth_inited: pr_clone_bool_vec(smooth_inited),
+        base_smooth_ids: pr_clone_i32_vec(smooth_ids),
+        base_smooth_vals: pr_clone_f32_vec(smooth_vals),
+        base_smooth_inited: pr_clone_bool_vec(smooth_inited),
+        provisional_vals: pr_clone_cu_vals(vals),
+        scratch_smooth_ids: pr_clone_i32_vec(smooth_ids),
+        scratch_smooth_vals: pr_clone_f32_vec(smooth_vals),
+        scratch_smooth_inited: pr_clone_bool_vec(smooth_inited),
+        has_eval_frame: false,
+        eval_frame: gpu.StdUniformFrame.defaults(),
     }
 }
 
@@ -1975,6 +2000,9 @@ priv fn pr_copy_cu_vals_in_place(src: [[f32; 4]], mut dst: Vec<[f32; 4]>) {
         dst.push(src[i])
         i += 1u64
     }
+    if dst.len() > src.len() {
+        dst.truncate(src.len())
+    }
 }
 
 priv fn pr_copy_i32_in_place(src: [i32], mut dst: Vec<i32>) {
@@ -1987,6 +2015,9 @@ priv fn pr_copy_i32_in_place(src: [i32], mut dst: Vec<i32>) {
     while i < src.len() {
         dst.push(src[i])
         i += 1u64
+    }
+    if dst.len() > src.len() {
+        dst.truncate(src.len())
     }
 }
 
@@ -2001,6 +2032,9 @@ priv fn pr_copy_f32_in_place(src: [f32], mut dst: Vec<f32>) {
         dst.push(src[i])
         i += 1u64
     }
+    if dst.len() > src.len() {
+        dst.truncate(src.len())
+    }
 }
 
 priv fn pr_copy_bool_in_place(src: [bool], mut dst: Vec<bool>) {
@@ -2014,6 +2048,96 @@ priv fn pr_copy_bool_in_place(src: [bool], mut dst: Vec<bool>) {
         dst.push(src[i])
         i += 1u64
     }
+    if dst.len() > src.len() {
+        dst.truncate(src.len())
+    }
+}
+
+priv fn pr_m4_bits_eq(a: math.M4, b: math.M4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if a.m[i].to_bits() != b.m[i].to_bits() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pr_v3_bits_eq(a: math.V3, b: math.V3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+priv fn pr_v4_bits_eq(a: math.V4, b: math.V4) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+}
+
+priv fn pr_std_frame_bits_eq(a: gpu.StdUniformFrame, b: gpu.StdUniformFrame) -> bool {
+    pr_m4_bits_eq(a.gbuffer_model_view, b.gbuffer_model_view)
+        && pr_m4_bits_eq(a.gbuffer_model_view_inverse, b.gbuffer_model_view_inverse)
+        && pr_m4_bits_eq(a.gbuffer_projection, b.gbuffer_projection)
+        && pr_m4_bits_eq(a.gbuffer_projection_inverse, b.gbuffer_projection_inverse)
+        && pr_m4_bits_eq(a.gbuffer_previous_model_view, b.gbuffer_previous_model_view)
+        && pr_m4_bits_eq(a.gbuffer_previous_projection, b.gbuffer_previous_projection)
+        && pr_m4_bits_eq(a.shadow_model_view, b.shadow_model_view)
+        && pr_m4_bits_eq(a.shadow_projection, b.shadow_projection)
+        && pr_m4_bits_eq(a.shadow_model_view_inverse, b.shadow_model_view_inverse)
+        && pr_m4_bits_eq(a.shadow_projection_inverse, b.shadow_projection_inverse)
+        && pr_v3_bits_eq(a.sun_position, b.sun_position)
+        && pr_v3_bits_eq(a.moon_position, b.moon_position)
+        && pr_v3_bits_eq(a.shadow_light_position, b.shadow_light_position)
+        && pr_v3_bits_eq(a.up_position, b.up_position)
+        && pr_v3_bits_eq(a.camera_position, b.camera_position)
+        && pr_v3_bits_eq(a.previous_camera_position, b.previous_camera_position)
+        && pr_v4_bits_eq(a.entity_color, b.entity_color)
+        && pr_v3_bits_eq(a.fog_color, b.fog_color)
+        && pr_v3_bits_eq(a.sky_color, b.sky_color)
+        && a.view_width.to_bits() == b.view_width.to_bits()
+        && a.view_height.to_bits() == b.view_height.to_bits()
+        && a.aspect_ratio.to_bits() == b.aspect_ratio.to_bits()
+        && a.alpha_test_ref.to_bits() == b.alpha_test_ref.to_bits()
+        && a.frame_time.to_bits() == b.frame_time.to_bits()
+        && a.frame_time_counter.to_bits() == b.frame_time_counter.to_bits()
+        && a.frame_counter == b.frame_counter
+        && a.world_time == b.world_time
+        && a.world_day == b.world_day
+        && a.is_eye_in_water == b.is_eye_in_water
+        && a.eye_altitude.to_bits() == b.eye_altitude.to_bits()
+        && a.rain_strength.to_bits() == b.rain_strength.to_bits()
+        && a.wetness.to_bits() == b.wetness.to_bits()
+        && a.near.to_bits() == b.near.to_bits()
+        && a.far.to_bits() == b.far.to_bits()
+        && a.center_depth_smooth.to_bits() == b.center_depth_smooth.to_bits()
+        && a.night_vision.to_bits() == b.night_vision.to_bits()
+        && a.blindness.to_bits() == b.blindness.to_bits()
+        && a.darkness_factor.to_bits() == b.darkness_factor.to_bits()
+        && a.sun_angle.to_bits() == b.sun_angle.to_bits()
+        && a.shadow_angle.to_bits() == b.shadow_angle.to_bits()
+        && a.fog_start.to_bits() == b.fog_start.to_bits()
+        && a.fog_end.to_bits() == b.fog_end.to_bits()
+        && a.eye_brightness[0] == b.eye_brightness[0]
+        && a.eye_brightness[1] == b.eye_brightness[1]
+        && a.eye_brightness_smooth[0] == b.eye_brightness_smooth[0]
+        && a.eye_brightness_smooth[1] == b.eye_brightness_smooth[1]
+        && a.screen_brightness.to_bits() == b.screen_brightness.to_bits()
+        && a.held_item_id == b.held_item_id
+        && a.held_block_light_value == b.held_block_light_value
+        && a.held_item_id2 == b.held_item_id2
+        && a.held_block_light_value2 == b.held_block_light_value2
+        && a.thunder_strength.to_bits() == b.thunder_strength.to_bits()
+        && a.moon_phase == b.moon_phase
+        && a.dimension_id == b.dimension_id
+        && a.camera_position_f64[0].to_bits() == b.camera_position_f64[0].to_bits()
+        && a.camera_position_f64[1].to_bits() == b.camera_position_f64[1].to_bits()
+        && a.camera_position_f64[2].to_bits() == b.camera_position_f64[2].to_bits()
+        && a.previous_camera_position_f64[0].to_bits() == b.previous_camera_position_f64[0].to_bits()
+        && a.previous_camera_position_f64[1].to_bits() == b.previous_camera_position_f64[1].to_bits()
+        && a.previous_camera_position_f64[2].to_bits() == b.previous_camera_position_f64[2].to_bits()
 }
 
 priv fn pr_sync_cu_from_box(mut rt: PassGraphRuntime) {
@@ -2056,7 +2180,6 @@ priv fn pr_ensure_cu_eval_in_box(
     mut gate: PrStageGate,
 ) {
     if rt.custom_uniforms.len() == 0u64
-        || gate.custom_uniforms_eval_done
         || rt.stage_gate_handle == 0u64
         || rt.cu_state_handle == 0u64
     {
@@ -2064,17 +2187,80 @@ priv fn pr_ensure_cu_eval_in_box(
     }
     match std.hot.try_box_claim<PrCuState>(rt.cu_state_handle) {
         .Claimed { value } => {
+            let same_frame: bool = gate.custom_uniforms_eval_done
+                && value.has_eval_frame
+                && pr_std_frame_bits_eq(value.eval_frame, frame)
+            if !same_frame {
+                pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.smooth_ids)
+                pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.smooth_vals)
+                pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.smooth_inited)
+                pr_eval_custom_uniforms_into(
+                    rt.custom_uniforms.view_of(),
+                    rt.custom_uniform_ops.view_of(),
+                    frame,
+                    mut value.vals,
+                    mut value.smooth_ids,
+                    mut value.smooth_vals,
+                    mut value.smooth_inited,
+                )
+                value.eval_frame = pr_copy_std_frame(frame)
+                value.has_eval_frame = true
+                gate.custom_uniforms_eval_done = true
+            }
+            let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(rt.cu_state_handle, move value)
+        }
+        .Busy => {}
+        .Invalid => {}
+    }
+}
+
+priv fn pr_eval_cu_provisional_in_box(
+    rt: PassGraphRuntime,
+    frame: gpu.StdUniformFrame,
+) -> bool {
+    if rt.custom_uniforms.len() == 0u64 || rt.cu_state_handle == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<PrCuState>(rt.cu_state_handle) {
+        .Claimed { value } => {
+            pr_copy_cu_vals_in_place(value.vals.view_of(), mut value.provisional_vals)
+            pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.scratch_smooth_ids)
+            pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.scratch_smooth_vals)
+            pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.scratch_smooth_inited)
             pr_eval_custom_uniforms_into(
                 rt.custom_uniforms.view_of(),
                 rt.custom_uniform_ops.view_of(),
                 frame,
-                mut value.vals,
-                mut value.smooth_ids,
-                mut value.smooth_vals,
-                mut value.smooth_inited,
+                mut value.provisional_vals,
+                mut value.scratch_smooth_ids,
+                mut value.scratch_smooth_vals,
+                mut value.scratch_smooth_inited,
             )
             let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(rt.cu_state_handle, move value)
-            gate.custom_uniforms_eval_done = true
+            true
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
+priv fn pr_finish_cu_frame(cu_h: u64, commit: bool) {
+    if cu_h == 0u64 {
+        return
+    }
+    match std.hot.try_box_claim<PrCuState>(cu_h) {
+        .Claimed { value } => {
+            if commit && value.has_eval_frame {
+                pr_copy_i32_in_place(value.smooth_ids.view_of(), mut value.base_smooth_ids)
+                pr_copy_f32_in_place(value.smooth_vals.view_of(), mut value.base_smooth_vals)
+                pr_copy_bool_in_place(value.smooth_inited.view_of(), mut value.base_smooth_inited)
+            } else if !commit {
+                pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.smooth_ids)
+                pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.smooth_vals)
+                pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.smooth_inited)
+            }
+            value.has_eval_frame = false
+            let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(cu_h, move value)
         }
         .Busy => {}
         .Invalid => {}
@@ -2087,13 +2273,12 @@ priv fn pr_ensure_cu_eval_mut(mut rt: PassGraphRuntime, frame: gpu.StdUniformFra
     }
     if rt.stage_gate_handle != 0u64 && rt.cu_state_handle != 0u64 {
         let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
-        if gate.custom_uniforms_eval_done {
-            pr_sync_cu_from_box(mut rt)
-            return
-        }
+        let was_done: bool = gate.custom_uniforms_eval_done
         pr_ensure_cu_eval_in_box(rt, frame, mut gate)
-        if gate.custom_uniforms_eval_done {
+        if !was_done && gate.custom_uniforms_eval_done {
             pr_gate_write(rt.stage_gate_handle, gate)
+        }
+        if gate.custom_uniforms_eval_done {
             pr_sync_cu_from_box(mut rt)
             return
         }
@@ -2109,6 +2294,7 @@ priv fn pr_upload_pass_cu_live(
     prog: u32,
     start: u64,
     count: u64,
+    use_provisional: bool,
 ) needs { gl_api.GlDispatch } {
     if prog == 0u32 || count == 0u64 {
         return
@@ -2116,15 +2302,27 @@ priv fn pr_upload_pass_cu_live(
     if rt.cu_state_handle != 0u64 {
         match std.hot.try_box_claim<PrCuState>(rt.cu_state_handle) {
             .Claimed { value } => {
-                pr_upload_pass_custom_uniforms(
-                    prog,
-                    rt.pass_cu_uidxs.view_of(),
-                    rt.pass_cu_locs.view_of(),
-                    start,
-                    count,
-                    rt.custom_uniforms.view_of(),
-                    value.vals.view_of(),
-                )
+                if use_provisional {
+                    pr_upload_pass_custom_uniforms(
+                        prog,
+                        rt.pass_cu_uidxs.view_of(),
+                        rt.pass_cu_locs.view_of(),
+                        start,
+                        count,
+                        rt.custom_uniforms.view_of(),
+                        value.provisional_vals.view_of(),
+                    )
+                } else {
+                    pr_upload_pass_custom_uniforms(
+                        prog,
+                        rt.pass_cu_uidxs.view_of(),
+                        rt.pass_cu_locs.view_of(),
+                        start,
+                        count,
+                        rt.custom_uniforms.view_of(),
+                        value.vals.view_of(),
+                    )
+                }
                 let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(rt.cu_state_handle, move value)
                 return
             }
@@ -2432,6 +2630,7 @@ pub struct PassGraphRuntime {
     priv colortex_fbo_main: [u32; 16]
     priv colortex_fbo_alt: [u32; 16]
     priv geom_layout_variants: Vec<PrGeomLayoutVariant>
+    priv failed_geom_layout_variants: Vec<(u32, glsl.GbufferVertexLayout)>
     priv stage_gate_handle: u64
     priv cu_state_handle: u64
     priv cu_eval_done_frame: bool
@@ -2533,6 +2732,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         colortex_fbo_main: [0u32; 16],
         colortex_fbo_alt: [0u32; 16],
         geom_layout_variants: Vec.new<PrGeomLayoutVariant>(),
+        failed_geom_layout_variants: Vec.new<(u32, glsl.GbufferVertexLayout)>(),
         stage_gate_handle: 0u64,
         cu_state_handle: 0u64,
         cu_eval_done_frame: false,
@@ -2706,6 +2906,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.terrain_stage_linked = false
     rt.pass_owns_program.clear()
     rt.geom_layout_variants = Vec.new<PrGeomLayoutVariant>()
+    rt.failed_geom_layout_variants = Vec.new<(u32, glsl.GbufferVertexLayout)>()
     rt.pass_has_alpha_ref.clear()
     rt.pass_alpha_ref.clear()
     rt.pass_mv_alias_loc.clear()
@@ -3606,6 +3807,16 @@ priv fn pr_pack_checked_layout_variant(
     false
 }
 
+priv fn pr_record_failed_layout_variant(
+    mut rt: PassGraphRuntime,
+    source_pass_index: u32,
+    layout: glsl.GbufferVertexLayout,
+) {
+    if !pr_has_variant_key(rt.failed_geom_layout_variants, source_pass_index, layout) {
+        rt.failed_geom_layout_variants.push((source_pass_index, layout))
+    }
+}
+
 priv fn pr_resolve_stage_program_and_alpha(
     rt: PassGraphRuntime,
     stage: str,
@@ -3622,6 +3833,9 @@ priv fn pr_resolve_stage_program_and_alpha(
                     rt.geom_layout_variants[vi].program,
                     rt.geom_layout_variants[vi].uniform_locs.loc_alpha_test_ref,
                 )
+            }
+            if pr_has_variant_key(rt.failed_geom_layout_variants, pass_idx.to_u32(), req_layout) {
+                return (0u32, -1i32)
             }
         }
     }
@@ -3641,38 +3855,50 @@ priv fn pr_ensure_geom_layout_variant(
     mut wants_noise: bool,
     mut need_std_ubo: bool,
     mut geom_failed: u32,
-) -> Option<u64> needs { gl_api.GlDispatch } {
+) -> PrVariantResult needs { gl_api.GlDispatch } {
     if pidx >= pack.passes.len()
         || pidx >= rt.passes.len()
         || pack.passes[pidx].is_fullscreen
         || rt.passes[pidx].program == 0u32
     {
-        return .None
+        return .Failed
     }
     let pidx_u32: u32 = pidx.to_u32()
     if pr_find_geom_layout_variant(rt.geom_layout_variants, pidx_u32, req_layout) is .Some(existing) {
-        return .Some(existing)
+        return .Linked(existing)
+    }
+    if pr_has_variant_key(rt.failed_geom_layout_variants, pidx_u32, req_layout) {
+        return .Failed
     }
     if pr_has_variant_key(checked_keys, pidx_u32, req_layout) {
-        return .None
+        return .ReuseParent
     }
     checked_keys.push((pidx_u32, req_layout))
 
-    let v_src_opt: Option<str> = if find_geometry_layout_variant(pack, pidx_u32, req_layout) is .Some(cvi) {
-        .Some(pack.geometry_layout_variants[cvi.to_u64()].vertex.source.clone())
+    let v_src: str = if find_geometry_layout_variant(pack, pidx_u32, req_layout) is .Some(cvi) {
+        pack.geometry_layout_variants[cvi.to_u64()].vertex.source.clone()
     } else if !pr_pack_checked_layout_variant(pack, pidx_u32, req_layout) {
         match upgrade_geometry_vertex_for_layout(pack, pidx_u32, stage_label, req_layout) {
-            .Ok(up) => .Some(up.source.clone()),
-            .Err(_) => .None,
+            .Ok(up) => up.source.clone(),
+            .Err(diag) => {
+                let trimmed: str = pr_trim_single_line_err(diag.message)
+                rt.init_logs.push("bloodstream: geometry stage '${stage_label}' layout variant failed to upgrade (disabling stage): ${trimmed}")
+                geom_failed += 1u32
+                pr_record_failed_layout_variant(mut rt, pidx_u32, req_layout)
+                return .Failed
+            },
         }
     } else {
-        .None
+        return .ReuseParent
     }
-    let .Some(v_src) = v_src_opt else {
-        return .None
+    if v_src == pack.passes[pidx].vertex.source {
+        return .ReuseParent
     }
-    if v_src.is_empty() || v_src == pack.passes[pidx].vertex.source {
-        return .None
+    if v_src.is_empty() {
+        rt.init_logs.push("bloodstream: geometry stage '${stage_label}' layout variant has empty vertex source (disabling stage)")
+        geom_failed += 1u32
+        pr_record_failed_layout_variant(mut rt, pidx_u32, req_layout)
+        return .Failed
     }
 
     let err_buf: [u8; 2048] = [0u8; 2048]
@@ -3693,9 +3919,10 @@ priv fn pr_ensure_geom_layout_variant(
         let raw_log: str = cstr_bytes_to_str(err_buf)
         let diag: StageDiagnostic = parse_gl_info_log_diagnostic(pack.passes[pidx], raw_log)
         let trimmed: str = pr_trim_single_line_err(if raw_log.is_empty() { diag.message } else { raw_log })
-        rt.init_logs.push("bloodstream: geometry stage '${stage_label}' layout variant failed to compile (using parent): ${trimmed}")
+        rt.init_logs.push("bloodstream: geometry stage '${stage_label}' layout variant failed to compile (disabling stage): ${trimmed}")
         geom_failed += 1u32
-        return .None
+        pr_record_failed_layout_variant(mut rt, pidx_u32, req_layout)
+        return .Failed
     }
 
     declared_buf.clear()
@@ -3765,7 +3992,7 @@ priv fn pr_ensure_geom_layout_variant(
         cu_range_start: v_cu_start,
         cu_range_len: v_cu_len,
     })
-    .Some(rt.geom_layout_variants.len() - 1u64)
+    .Linked(rt.geom_layout_variants.len() - 1u64)
 }
 
 priv fn pr_find_linked_geom_pass(passes: Vec<CompiledPassGpu>, stage: str) -> Option<u64> {
@@ -4432,10 +4659,11 @@ pub fn PassGraphRuntime.init(
         if glsl.bridge_id_to_stage_name(sid) is .Some(sname) {
             if pr_resolve_linked_geom_pass(rt.passes, sname) is .Some(pidx) {
                 let slot_prog: u32 = rt.passes[pidx].program
+                let slot_idx: i32 = pidx.to_i32()
                 let req_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(sname)
                 let src_layout: glsl.GbufferVertexLayout = glsl.gbuffer_vertex_layout_for_stage(rt.passes[pidx].stage)
                 if rt.passes[pidx].stage != sname && req_layout != src_layout {
-                    if pr_ensure_geom_layout_variant(
+                    match pr_ensure_geom_layout_variant(
                         mut rt,
                         pack,
                         pidx,
@@ -4448,13 +4676,17 @@ pub fn PassGraphRuntime.init(
                         mut wants_noise,
                         mut need_std_ubo,
                         mut geom_failed,
-                    ) is .Some(vi)
-                    {
-                        slot_prog = rt.geom_layout_variants[vi].program
+                    ) {
+                        .Linked(vi) => slot_prog = rt.geom_layout_variants[vi].program,
+                        .ReuseParent => {},
+                        .Failed => {
+                            slot_prog = 0u32
+                            slot_idx = -1i32
+                        },
                     }
                 }
                 resolved_progs[sid.to_u64()] = slot_prog
-                resolved_idxs[sid.to_u64()] = pidx.to_i32()
+                resolved_idxs[sid.to_u64()] = slot_idx
             }
         }
         sid += 1u32
@@ -4631,7 +4863,15 @@ pub fn PassGraphRuntime.init(
             rt.smooth_inited.view_of(),
         )) {
             .Ok(ch) => ch,
-            .Err(_) => 0u64,
+            .Err(_) => {
+                return fail_rt_init(mut rt, StageDiagnostic {
+                    stage: "",
+                    shader_kind: "runtime",
+                    file: pack.meta.path.clone(),
+                    line: 0u32,
+                    message: "failed to allocate shared custom uniform state slot",
+                })
+            },
         }
     } else {
         rt.cu_state_handle = 0u64
@@ -4671,7 +4911,15 @@ pub fn PassGraphRuntime.init(
     rt.colortex_fbo_alt = [0u32; 16]
     rt.stage_gate_handle = match std.hot.try_box_new_shared<PrStageGate>(pr_stage_gate_new()) {
         .Ok(gh) => gh,
-        .Err(_) => 0u64,
+        .Err(_) => {
+            return fail_rt_init(mut rt, StageDiagnostic {
+                stage: "",
+                shader_kind: "runtime",
+                file: pack.meta.path.clone(),
+                line: 0u32,
+                message: "failed to allocate shared stage gate slot",
+            })
+        },
     }
     rt.dimension_id = pack.graph.dim_id
     rt.ready = true
@@ -4970,17 +5218,20 @@ priv fn pr_run_pre_gbuffer_passes(
     if !has_pre {
         return
     }
-    if pre_frame_opt is .Some(pf_cu) {
-        pr_ensure_cu_eval_in_box(rt, pf_cu, mut gate)
-    }
+    let use_provisional_cu: bool = false
     let std_frame: gpu.StdUniformFrame = match pre_frame_opt {
         .Some(pf) => pf,
         .None => {
             let d0: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
             d0.dimension_id = rt.dimension_id
-            pr_sanitize_std_frame(mut d0, rt.view_w, rt.view_h)
+            let _ = pr_finalize_std_frame_preview(rt, false, false, mut d0)
             d0
         },
+    }
+    if pre_frame_opt.is_some() {
+        pr_ensure_cu_eval_in_box(rt, std_frame, mut gate)
+    } else if !gate.custom_uniforms_eval_done && rt.custom_uniforms.len() > 0u64 {
+        use_provisional_cu = pr_eval_cu_provisional_in_box(rt, std_frame)
     }
     let dirty_shadow: bool = (rt.dirty_mip_shadow && !gate.shadow_mip_flushed)
         || gate.dirty_mip_shadow
@@ -5032,7 +5283,7 @@ priv fn pr_run_pre_gbuffer_passes(
                 gpu.PassUniformCache.upload_frame_for_program(rt.passes[i].uniform_locs, rt.passes[i].program, std_frame)
                 if i < rt.pass_cu_ranges.len() {
                     let rng: (u32, u32) = rt.pass_cu_ranges[i]
-                    pr_upload_pass_cu_live(rt, rt.passes[i].program, rng.0.to_u64(), rng.1.to_u64())
+                    pr_upload_pass_cu_live(rt, rt.passes[i].program, rng.0.to_u64(), rng.1.to_u64(), use_provisional_cu)
                 }
                 if rt.passes[i].buffer_blends.len() > 0u64 {
                     if rt.passes[i].blend is .Some(bl) && bl.enabled {
@@ -5231,6 +5482,10 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
     let .Some(i) = found else {
         return false
     }
+    let (bind_prog, alpha_loc): (u32, i32) = pr_resolve_stage_program_and_alpha(rt, stage, i)
+    if bind_prog == 0u32 {
+        return false
+    }
     let is_shadow: bool = rt.passes[i].kind == .Shadow
     let is_translucent: bool = !is_shadow && pr_is_translucent_water_stage(stage)
     pr_run_bind_preamble(rt, is_shadow, is_translucent)
@@ -5262,7 +5517,6 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
         mut active_mask,
         mut active_layout,
     )
-    let (bind_prog, alpha_loc): (u32, i32) = pr_resolve_stage_program_and_alpha(rt, stage, i)
     gl_api.GlDispatch.use_program(bind_prog)
     if i < rt.pass_has_alpha_ref.len()
         && rt.pass_has_alpha_ref[i]
@@ -5332,6 +5586,9 @@ pub fn pr_resolve_stage_fbo(rt: PassGraphRuntime, stage: str) -> u32 {
         return 0u32
     }
     if pr_resolve_linked_geom_pass(rt.passes, stage) is .Some(idx) {
+        if pr_resolve_stage_program_and_alpha(rt, stage, idx).0 == 0u32 {
+            return 0u32
+        }
         if rt.passes[idx].fbo != 0u32 {
             rt.passes[idx].fbo
         } else if rt.passes[idx].kind == .Gbuffers {
@@ -5626,7 +5883,7 @@ priv fn pr_upload_one_geometry_program(
         }
     }
     if cu_len > 0u64 {
-        pr_upload_pass_cu_live(rt, prog, cu_start, cu_len)
+        pr_upload_pass_cu_live(rt, prog, cu_start, cu_len, false)
     }
     true
 }
@@ -5717,7 +5974,10 @@ pub fn pr_upload_geometry_frame_uniforms(
     tex_matrices: [math.M4; 8],
 ) -> u32 needs { gl_api.GlDispatch } {
     let safe_frame: gpu.StdUniformFrame = pr_copy_std_frame(frame)
-    pr_sanitize_std_frame(mut safe_frame, rt.view_w, rt.view_h)
+    let has_f64_cam: bool = safe_frame.camera_position_f64[0] != 0.0f64
+        || safe_frame.camera_position_f64[1] != 0.0f64
+        || safe_frame.camera_position_f64[2] != 0.0f64
+    let _ = pr_finalize_std_frame_preview(rt, true, has_f64_cam, mut safe_frame)
     pr_upload_geometry_frame_uniforms_inner(mut rt, safe_frame, tex_matrices, true)
 }
 
@@ -5881,30 +6141,112 @@ priv fn pr_resolve_pregeom_frame(rt: PassGraphRuntime) -> Option<gpu.StdUniformF
             return .None
         }
     }
-    pr_sanitize_std_frame(mut mf, rt.view_w, rt.view_h)
-    if pr_is_identity_mat4(mf.shadow_model_view) {
-        let saved_sun_ang: f32 = mf.sun_angle
-        let saved_sh_ang: f32 = mf.shadow_angle
-        let cx: f64 = if from_msfu && std.f64.is_finite(mf.camera_position_f64[0]) { mf.camera_position_f64[0] } else { mf.camera_position.x.to_f64() }
-        let cy: f64 = if from_msfu && std.f64.is_finite(mf.camera_position_f64[1]) { mf.camera_position_f64[1] } else { mf.camera_position.y.to_f64() }
-        let cz: f64 = if from_msfu && std.f64.is_finite(mf.camera_position_f64[2]) { mf.camera_position_f64[2] } else { mf.camera_position.z.to_f64() }
+    let _ = pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, mut mf)
+    .Some(mf)
+}
+
+priv fn pr_finalize_std_frame_preview(
+    rt: PassGraphRuntime,
+    preserve_explicit_angles: bool,
+    use_f64_cam: bool,
+    mut std_frame: gpu.StdUniformFrame,
+) -> (f32, f32, f32, f32) {
+    pr_sanitize_std_frame(mut std_frame, rt.view_w, rt.view_h)
+    let base_elapsed: f32 = if !std.f32.is_finite(rt.elapsed_time_sec) || rt.elapsed_time_sec < 0.0f32 {
+        0.0f32
+    } else {
+        rt.elapsed_time_sec
+    }
+    let next_elapsed_out: f32 = base_elapsed
+    if std_frame.frame_time_counter == 0.0f32 && std_frame.frame_time > 0.0f32 && std.f32.is_finite(std_frame.frame_time) {
+        let next_elapsed: f64 = base_elapsed.to_f64() + std_frame.frame_time.to_f64()
+        let wrapped_elapsed: f64 = next_elapsed - std.f64.floor(next_elapsed / 3600.0f64) * 3600.0f64
+        next_elapsed_out = pr_sanitize_f64_to_f32(wrapped_elapsed, 0.0f32)
+        std_frame.frame_time_counter = next_elapsed_out
+    }
+    let next_wet: f32 = std_frame.wetness
+    let next_eye_b: f32 = std_frame.eye_brightness_smooth[0].to_f32()
+    let next_eye_s: f32 = std_frame.eye_brightness_smooth[1].to_f32()
+    if rt.has_prev_frame {
+        if pr_is_identity_mat4(std_frame.gbuffer_previous_model_view) {
+            std_frame.gbuffer_previous_model_view = rt.prev_mv
+        }
+        if pr_is_identity_mat4(std_frame.gbuffer_previous_projection) {
+            std_frame.gbuffer_previous_projection = rt.prev_proj
+        }
+        let dt_s: f32 = std_frame.frame_time
+        let wet_hl: f32 = if std_frame.rain_strength > rt.smooth_wetness { rt.wetness_halflife } else { rt.dryness_halflife }
+        next_wet = pr_smooth_toward(rt.smooth_wetness, std_frame.rain_strength, dt_s, wet_hl)
+        if std.f32.abs(std_frame.wetness - std_frame.rain_strength) < 1.0e-5f32 {
+            std_frame.wetness = next_wet
+        }
+        next_eye_b = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
+        next_eye_s = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
+        if std_frame.eye_brightness_smooth[0] == std_frame.eye_brightness[0]
+            && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
+        {
+            std_frame.eye_brightness_smooth = [
+                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_b + 0.5f32))),
+                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_s + 0.5f32))),
+            ]
+        }
+    }
+    let cam_x64: f64 = if use_f64_cam && std.f64.is_finite(std_frame.camera_position_f64[0]) {
+        std_frame.camera_position_f64[0]
+    } else {
+        std_frame.camera_position.x.to_f64()
+    }
+    let cam_y64: f64 = if use_f64_cam && std.f64.is_finite(std_frame.camera_position_f64[1]) {
+        std_frame.camera_position_f64[1]
+    } else {
+        std_frame.camera_position.y.to_f64()
+    }
+    let cam_z64: f64 = if use_f64_cam && std.f64.is_finite(std_frame.camera_position_f64[2]) {
+        std_frame.camera_position_f64[2]
+    } else {
+        std_frame.camera_position.z.to_f64()
+    }
+    if pr_is_identity_mat4(std_frame.shadow_model_view) {
+        let saved_sun_ang: f32 = std_frame.sun_angle
+        let saved_sh_ang: f32 = std_frame.shadow_angle
         gpu.StdUniformFrame.update_celestial_and_shadow(
-            mut mf,
+            mut std_frame,
             rt.sun_path_rotation,
             rt.shadow_distance,
             rt.pool.shadow_res,
-            cx,
-            cy,
-            cz,
+            cam_x64,
+            cam_y64,
+            cam_z64,
         )
-        if from_msfu && std.f32.is_finite(saved_sun_ang) && saved_sun_ang != 0.0f32 {
-            mf.sun_angle = saved_sun_ang
+        if preserve_explicit_angles && std.f32.is_finite(saved_sun_ang) && saved_sun_ang != 0.0f32 {
+            std_frame.sun_angle = saved_sun_ang
         }
-        if from_msfu && std.f32.is_finite(saved_sh_ang) && saved_sh_ang != 0.0f32 {
-            mf.shadow_angle = saved_sh_ang
+        if preserve_explicit_angles && std.f32.is_finite(saved_sh_ang) && saved_sh_ang != 0.0f32 {
+            std_frame.shadow_angle = saved_sh_ang
         }
+    } else if !preserve_explicit_angles
+        || !std.f32.is_finite(std_frame.sun_angle)
+        || (std_frame.sun_angle == 0.0f32 && std_frame.shadow_angle == 0.0f32)
+    {
+        let cel_ang: (math.V3, math.V3, math.V3, math.V3, f32, f32) = gpu.compute_celestial_positions(
+            std_frame.world_time,
+            rt.sun_path_rotation,
+            std_frame.gbuffer_model_view,
+        )
+        std_frame.sun_angle = cel_ang.4
+        std_frame.shadow_angle = cel_ang.5
     }
-    .Some(mf)
+    std_frame.sun_position = pr_sanitize_v3(std_frame.sun_position)
+    std_frame.moon_position = pr_sanitize_v3(std_frame.moon_position)
+    std_frame.shadow_light_position = pr_sanitize_v3(std_frame.shadow_light_position)
+    std_frame.up_position = pr_sanitize_v3(std_frame.up_position)
+    std_frame.sun_angle = pr_sanitize_finite_f32(std_frame.sun_angle, 0.0f32)
+    std_frame.shadow_angle = pr_sanitize_finite_f32(std_frame.shadow_angle, 0.0f32)
+    std_frame.shadow_model_view = pr_sanitize_m4(std_frame.shadow_model_view)
+    std_frame.shadow_projection = pr_sanitize_m4(std_frame.shadow_projection)
+    std_frame.shadow_model_view_inverse = pr_sanitize_m4(std_frame.shadow_model_view_inverse)
+    std_frame.shadow_projection_inverse = pr_sanitize_m4(std_frame.shadow_projection_inverse)
+    (next_elapsed_out, next_wet, next_eye_b, next_eye_s)
 }
 
 /// Decodes a \`992\`-byte \`"MSFU"\` binary frame-uniform packet via
@@ -6008,6 +6350,8 @@ pub fn PassGraphRuntime.execute_with_targets(
         rt.host_shadow_bound = false
         rt.host_gbuffers_bound = false
         rt.cu_eval_done_frame = false
+        pr_finish_cu_frame(rt.cu_state_handle, false)
+        pr_sync_cu_from_box(mut rt)
         pr_reset_gate_per_frame(rt.stage_gate_handle)
         return false
     }
@@ -6042,99 +6386,12 @@ pub fn PassGraphRuntime.execute_with_targets(
         pr_merge_host_frame_over_unpopulated_msfu(mut std_frame, uniforms)
         rt.msfu_geom_uploaded = false
     }
-    pr_sanitize_std_frame(mut std_frame, rt.view_w, rt.view_h)
-    if !std.f32.is_finite(rt.elapsed_time_sec) || rt.elapsed_time_sec < 0.0f32 {
-        rt.elapsed_time_sec = 0.0f32
-    }
-    if std_frame.frame_time_counter == 0.0f32 && std_frame.frame_time > 0.0f32 && std.f32.is_finite(std_frame.frame_time) {
-        let next_elapsed: f64 = rt.elapsed_time_sec.to_f64() + std_frame.frame_time.to_f64()
-        let wrapped_elapsed: f64 = next_elapsed - std.f64.floor(next_elapsed / 3600.0f64) * 3600.0f64
-        rt.elapsed_time_sec = pr_sanitize_f64_to_f32(wrapped_elapsed, 0.0f32)
-        std_frame.frame_time_counter = rt.elapsed_time_sec
-    }
-    if rt.has_prev_frame {
-        if pr_is_identity_mat4(std_frame.gbuffer_previous_model_view) {
-            std_frame.gbuffer_previous_model_view = rt.prev_mv
-        }
-        if pr_is_identity_mat4(std_frame.gbuffer_previous_projection) {
-            std_frame.gbuffer_previous_projection = rt.prev_proj
-        }
-        let dt_s: f32 = std_frame.frame_time
-        let wet_hl: f32 = if std_frame.rain_strength > rt.smooth_wetness { rt.wetness_halflife } else { rt.dryness_halflife }
-        rt.smooth_wetness = pr_smooth_toward(rt.smooth_wetness, std_frame.rain_strength, dt_s, wet_hl)
-        if std.f32.abs(std_frame.wetness - std_frame.rain_strength) < 1.0e-5f32 {
-            std_frame.wetness = rt.smooth_wetness
-        }
-        rt.smooth_eye_block = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
-        rt.smooth_eye_sky = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
-        if std_frame.eye_brightness_smooth[0] == std_frame.eye_brightness[0]
-            && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
-        {
-            std_frame.eye_brightness_smooth = [
-                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(rt.smooth_eye_block + 0.5f32))),
-                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(rt.smooth_eye_sky + 0.5f32))),
-            ]
-        }
-    } else {
-        rt.smooth_wetness = std_frame.wetness
-        rt.smooth_eye_block = std_frame.eye_brightness_smooth[0].to_f32()
-        rt.smooth_eye_sky = std_frame.eye_brightness_smooth[1].to_f32()
-    }
-    let cam_x64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[0]) {
-        std_frame.camera_position_f64[0]
-    } else {
-        std_frame.camera_position.x.to_f64()
-    }
-    let cam_y64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[1]) {
-        std_frame.camera_position_f64[1]
-    } else {
-        std_frame.camera_position.y.to_f64()
-    }
-    let cam_z64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[2]) {
-        std_frame.camera_position_f64[2]
-    } else {
-        std_frame.camera_position.z.to_f64()
-    }
-    if pr_is_identity_mat4(std_frame.shadow_model_view) {
-        let saved_sun_ang: f32 = std_frame.sun_angle
-        let saved_sh_ang: f32 = std_frame.shadow_angle
-        gpu.StdUniformFrame.update_celestial_and_shadow(
-            mut std_frame,
-            rt.sun_path_rotation,
-            rt.shadow_distance,
-            rt.pool.shadow_res,
-            cam_x64,
-            cam_y64,
-            cam_z64,
-        )
-        if from_msfu && std.f32.is_finite(saved_sun_ang) && saved_sun_ang != 0.0f32 {
-            std_frame.sun_angle = saved_sun_ang
-        }
-        if from_msfu && std.f32.is_finite(saved_sh_ang) && saved_sh_ang != 0.0f32 {
-            std_frame.shadow_angle = saved_sh_ang
-        }
-    } else if !from_msfu
-        || !std.f32.is_finite(std_frame.sun_angle)
-        || (std_frame.sun_angle == 0.0f32 && std_frame.shadow_angle == 0.0f32)
-    {
-        let cel_ang: (math.V3, math.V3, math.V3, math.V3, f32, f32) = gpu.compute_celestial_positions(
-            std_frame.world_time,
-            rt.sun_path_rotation,
-            std_frame.gbuffer_model_view,
-        )
-        std_frame.sun_angle = cel_ang.4
-        std_frame.shadow_angle = cel_ang.5
-    }
-    std_frame.sun_position = pr_sanitize_v3(std_frame.sun_position)
-    std_frame.moon_position = pr_sanitize_v3(std_frame.moon_position)
-    std_frame.shadow_light_position = pr_sanitize_v3(std_frame.shadow_light_position)
-    std_frame.up_position = pr_sanitize_v3(std_frame.up_position)
-    std_frame.sun_angle = pr_sanitize_finite_f32(std_frame.sun_angle, 0.0f32)
-    std_frame.shadow_angle = pr_sanitize_finite_f32(std_frame.shadow_angle, 0.0f32)
-    std_frame.shadow_model_view = pr_sanitize_m4(std_frame.shadow_model_view)
-    std_frame.shadow_projection = pr_sanitize_m4(std_frame.shadow_projection)
-    std_frame.shadow_model_view_inverse = pr_sanitize_m4(std_frame.shadow_model_view_inverse)
-    std_frame.shadow_projection_inverse = pr_sanitize_m4(std_frame.shadow_projection_inverse)
+    let (next_elapsed, next_wet, next_eye_b, next_eye_s): (f32, f32, f32, f32) =
+        pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, mut std_frame)
+    rt.elapsed_time_sec = next_elapsed
+    rt.smooth_wetness = next_wet
+    rt.smooth_eye_block = next_eye_b
+    rt.smooth_eye_sky = next_eye_s
     if rt.custom_uniforms.len() > 0u64 {
         pr_ensure_cu_eval_mut(mut rt, std_frame)
     }
@@ -6144,6 +6401,8 @@ pub fn PassGraphRuntime.execute_with_targets(
         rt.host_shadow_bound = false
         rt.host_gbuffers_bound = false
         rt.cu_eval_done_frame = false
+        pr_finish_cu_frame(rt.cu_state_handle, false)
+        pr_sync_cu_from_box(mut rt)
         return false
     }
     if rt.std_ubo != 0u32 {
@@ -6172,7 +6431,7 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.last_seeded_depth = false
     let did_host_seed: bool = false
     let did_initial_aux_clear: bool = false
-    if !geom_done && !rt.aux_cleared_once {
+    if !geom_done && !rt.aux_cleared_once && !pre_gbuf_done {
         let cleared0: u16 = gpu.TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, 1u16, true)
         let cm0: u16 = cleared0 & rt.mipmaps.colortex_mask
         rt.dirty_mip_main = rt.dirty_mip_main | cm0
@@ -6256,7 +6515,7 @@ pub fn PassGraphRuntime.execute_with_targets(
                 }
                 rt.last_seeded_color = sc || seeded_c0
                 rt.last_seeded_depth = d_blits > 0u32
-                if !did_initial_aux_clear {
+                if !did_initial_aux_clear && !pre_gbuf_done {
                     let cleared_f: u16 = gpu.TargetPool.clear_aux_colortex(
                         mut rt.pool,
                         rt.colortex_clear,
@@ -6435,6 +6694,8 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
     rt.cu_eval_done_frame = false
+    pr_finish_cu_frame(rt.cu_state_handle, true)
+    pr_sync_cu_from_box(mut rt)
     rt.last_passes_executed = executed
     rt.frames_executed += 1u64
     true
