@@ -218,7 +218,9 @@ pub fn push_instance(mut buf: std.bytes.Bytes, inst: UiInstance) {
 }
 
 priv struct TooltipLine {
+    /// Legacy-formatted tooltip line text.
     pub text: str
+    /// Default canonical `0xRRGGBBAA` color for the line.
     pub rgba: u32
 }
 
@@ -323,12 +325,17 @@ pub struct UiContext {
     priv layer_clip_floor: [u8; 16]
     priv layer_clip_saved: [u8; 16]
     priv layer_clip_depth_saved: [u8; 16]
+    priv layer_clip_overflow_saved: [u16; 16]
+    priv layer_clip_empty_saved: [u16; 16]
     priv layer_depth: u8
+    priv layer_overflow: u16
     priv current_layer: u8
     priv clips: [marrow.Rect; 32]
     priv clip_count: u8
     priv clip_stack: [u8; 48]
     priv clip_depth: u8
+    priv clip_overflow: u16
+    priv clip_empty_depth: u16
     priv current_clip: u8
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
@@ -395,12 +402,17 @@ pub fn UiContext.new() -> UiContext {
         layer_clip_floor: lfloor
         layer_clip_saved: [0u8; 16]
         layer_clip_depth_saved: [1u8; 16]
+        layer_clip_overflow_saved: [0u16; 16]
+        layer_clip_empty_saved: [0u16; 16]
         layer_depth: 1u8
+        layer_overflow: 0u16
         current_layer: LAYER_BASE
         clips: [default_clip; 32]
         clip_count: 1u8
         clip_stack: [0u8; 48]
         clip_depth: 1u8
+        clip_overflow: 0u16
+        clip_empty_depth: 0u16
         current_clip: 0u8
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
@@ -537,7 +549,7 @@ pub fn begin_frame(
     ctx.mouse_right_clicked = false
     ctx.mouse_double_clicked = false
     ctx.shift_down = false
-    ctx.scroll_y = scroll_y
+    ctx.scroll_y = if std.f32.is_finite(scroll_y) { scroll_y } else { 0.0f32 }
     ctx.owner_mod = ""
     if !mdown {
         ctx.active_id = ""
@@ -558,7 +570,10 @@ pub fn begin_frame(
     ctx.layer_clip_floor[0u64] = 1u8
     ctx.layer_clip_saved[0u64] = 0u8
     ctx.layer_clip_depth_saved[0u64] = 1u8
+    ctx.layer_clip_overflow_saved[0u64] = 0u16
+    ctx.layer_clip_empty_saved[0u64] = 0u16
     ctx.layer_depth = 1u8
+    ctx.layer_overflow = 0u16
     ctx.current_layer = LAYER_BASE
 
     ctx.nodes.clear()
@@ -566,6 +581,7 @@ pub fn begin_frame(
     ctx.hovered_item = .None
     ctx.missing_icons.clear()
     ctx.missing_icon_set.clear()
+    ctx.last_tooltip_rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
     ctx.tooltip_active = false
     ctx.tooltip_lines.clear()
     layout.ExclusionSet.clear(mut ctx.excl)
@@ -589,6 +605,8 @@ pub fn begin_frame(
     }
     ctx.clip_count = 1u8
     ctx.clip_depth = 1u8
+    ctx.clip_overflow = 0u16
+    ctx.clip_empty_depth = 0u16
     ctx.current_clip = 0u8
 }
 
@@ -620,17 +638,26 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
     let clamped: u8 = if layer > LAYER_TOOLTIP { LAYER_TOOLTIP } else { layer }
     let d: u64 = ctx.layer_depth.to_u64()
     if d >= MAX_LAYER_DEPTH {
+        if ctx.layer_overflow < 60000u16 {
+            ctx.layer_overflow += 1u16
+        }
         return
     }
     ctx.layer_stack[d] = clamped
     ctx.layer_clip_saved[d] = ctx.current_clip
     ctx.layer_clip_depth_saved[d] = ctx.clip_depth
+    ctx.layer_clip_overflow_saved[d] = ctx.clip_overflow
+    ctx.layer_clip_empty_saved[d] = ctx.clip_empty_depth
+    ctx.clip_overflow = 0u16
     if clamped >= LAYER_POPOVER {
         if ctx.clip_depth.to_u64() < MAX_CLIP_STACK {
             ctx.clip_stack[ctx.clip_depth.to_u64()] = 0u8
             ctx.clip_depth += 1u8
         }
         ctx.current_clip = 0u8
+        ctx.clip_empty_depth = 0u16
+    } else if ctx.clip_empty_depth > ctx.clip_depth.to_u16() {
+        ctx.clip_empty_depth = ctx.clip_depth.to_u16()
     }
     ctx.layer_clip_floor[d] = ctx.clip_depth
     ctx.layer_depth += 1u8
@@ -640,12 +667,18 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
 /// Pops the current Z-layer and restores the previous layer and active clip slot.
 /// Popping the root `LAYER_BASE` entry is a safe no-op.
 pub fn pop_layer(mut ctx: UiContext) {
+    if ctx.layer_overflow > 0u16 {
+        ctx.layer_overflow -= 1u16
+        return
+    }
     if ctx.layer_depth <= 1u8 {
         return
     }
     ctx.layer_depth -= 1u8
     let popped: u64 = ctx.layer_depth.to_u64()
     ctx.clip_depth = ctx.layer_clip_depth_saved[popped]
+    ctx.clip_overflow = ctx.layer_clip_overflow_saved[popped]
+    ctx.clip_empty_depth = ctx.layer_clip_empty_saved[popped]
     ctx.current_clip = ctx.layer_clip_saved[popped]
     ctx.current_layer = ctx.layer_stack[(ctx.layer_depth - 1u8).to_u64()]
 }
@@ -683,11 +716,18 @@ pub fn assemble_layers(mut ctx: UiContext) {
 /// in the 32-entry per-frame clip table (so popped clips stay valid for already
 /// queued instances in the single draw call), and returns its clip index.
 pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
+    let cur: marrow.Rect = effective_clip(ctx)
+    let clipped: marrow.Rect = intersect_rect(cur, r)
+    let is_empty: bool = !(clipped.w > 0.0f32 && clipped.h > 0.0f32)
     if ctx.clip_depth.to_u64() >= MAX_CLIP_STACK {
+        if ctx.clip_overflow < 60000u16 {
+            ctx.clip_overflow += 1u16
+        }
+        if is_empty && ctx.clip_empty_depth == 0u16 {
+            ctx.clip_empty_depth = ctx.clip_depth.to_u16() + ctx.clip_overflow
+        }
         return ctx.current_clip
     }
-    let cur: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
-    let clipped: marrow.Rect = intersect_rect(cur, r)
     let next_idx: u8 = if ctx.clip_count.to_u64() < MAX_CLIPS {
         let idx: u8 = ctx.clip_count
         ctx.clips[idx.to_u64()] = clipped
@@ -696,19 +736,32 @@ pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
     } else {
         ctx.current_clip
     }
+    let stored: marrow.Rect = ctx.clips[next_idx.to_u64()]
+    let stored_empty: bool = !(stored.w > 0.0f32 && stored.h > 0.0f32)
     ctx.clip_stack[ctx.clip_depth.to_u64()] = next_idx
     ctx.clip_depth += 1u8
     ctx.current_clip = next_idx
+    if is_empty && !stored_empty && ctx.clip_empty_depth == 0u16 {
+        ctx.clip_empty_depth = ctx.clip_depth.to_u16()
+    }
     next_idx
 }
 
 /// Restores the previous scissor clip rectangle. Popping past the root clip
 /// (or the active layer's clip floor) is a safe no-op.
 pub fn pop_clip(mut ctx: UiContext) {
-    let floor: u8 = ctx.layer_clip_floor[(ctx.layer_depth - 1u8).to_u64()]
-    if ctx.clip_depth > floor {
-        ctx.clip_depth -= 1u8
-        ctx.current_clip = ctx.clip_stack[(ctx.clip_depth - 1u8).to_u64()]
+    if ctx.clip_overflow > 0u16 {
+        ctx.clip_overflow -= 1u16
+    } else {
+        let floor: u8 = ctx.layer_clip_floor[(ctx.layer_depth - 1u8).to_u64()]
+        if ctx.clip_depth > floor {
+            ctx.clip_depth -= 1u8
+            ctx.current_clip = ctx.clip_stack[(ctx.clip_depth - 1u8).to_u64()]
+        }
+    }
+    let vdepth: u16 = ctx.clip_depth.to_u16() + ctx.clip_overflow
+    if ctx.clip_empty_depth > vdepth {
+        ctx.clip_empty_depth = 0u16
     }
 }
 
@@ -752,8 +805,11 @@ pub fn find_node_bounds(ctx: UiContext, id: str) -> Option<marrow.Rect> {
 
 /// Returns `true` when the pointer lies inside `r` and inside the active clip rect.
 pub fn is_hovered(ctx: UiContext, r: marrow.Rect) -> bool {
-    let active: marrow.Rect = intersect_rect(r, ctx.clips[ctx.current_clip.to_u64()])
-    if active.w <= 0.0f32 || active.h <= 0.0f32 {
+    if !std.f32.is_finite(ctx.mouse_x) || !std.f32.is_finite(ctx.mouse_y) {
+        return false
+    }
+    let active: marrow.Rect = intersect_rect(r, effective_clip(ctx))
+    if !(active.w > 0.0f32 && active.h > 0.0f32) {
         return false
     }
     ctx.mouse_x >= active.x
@@ -763,17 +819,22 @@ pub fn is_hovered(ctx: UiContext, r: marrow.Rect) -> bool {
 }
 
 /// Emits a filled rounded rectangle instance using canonical `0xRRGGBBAA` color `rgba`.
+/// Snaps edges to whole logical pixels when `radius_px == 0`.
 pub fn rect_fill(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8) {
-    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+    if !is_valid_rect(r) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let dr: marrow.Rect = snap_if_sharp(r, radius_px)
+    if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) {
         return
     }
     emit_inst(
         mut ctx,
         UiInstance {
-            x: r.x
-            y: r.y
-            w: r.w
-            h: r.h
+            x: dr.x
+            y: dr.y
+            w: dr.w
+            h: dr.h
             u0: 0u16
             v0: 0u16
             u1: 0u16
@@ -793,17 +854,22 @@ pub fn rect_fill(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8) {
 }
 
 /// Emits a hairline rounded border instance using canonical `0xRRGGBBAA` color `rgba`.
+/// Snaps edges to whole logical pixels when `radius_px == 0`.
 pub fn rect_border(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8, border_px: u8) {
-    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || border_px == 0u8 || (rgba & 0xFFu32) == 0u32 {
+    if !is_valid_rect(r) || border_px == 0u8 || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let dr: marrow.Rect = snap_if_sharp(r, radius_px)
+    if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) {
         return
     }
     emit_inst(
         mut ctx,
         UiInstance {
-            x: r.x
-            y: r.y
-            w: r.w
-            h: r.h
+            x: dr.x
+            y: dr.y
+            w: dr.w
+            h: dr.h
             u0: 0u16
             v0: 0u16
             u1: 0u16
@@ -827,32 +893,125 @@ pub fn rect_border(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8,
 // ---------------------------------------------------------------------------
 
 priv fn max_f32(a: f32, b: f32) -> f32 {
-    if a >= b { a } else { b }
-}
-
-priv fn min_f32(a: f32, b: f32) -> f32 {
-    if a <= b { a } else { b }
-}
-
-priv fn intersect_rect(a: marrow.Rect, b: marrow.Rect) -> marrow.Rect {
-    let x0: f32 = max_f32(a.x, b.x)
-    let y0: f32 = max_f32(a.y, b.y)
-    let x1: f32 = min_f32(a.x + max_f32(a.w, 0.0f32), b.x + max_f32(b.w, 0.0f32))
-    let y1: f32 = min_f32(a.y + max_f32(a.h, 0.0f32), b.y + max_f32(b.h, 0.0f32))
-    marrow.Rect {
-        x: x0
-        y: y0
-        w: max_f32(x1 - x0, 0.0f32)
-        h: max_f32(y1 - y0, 0.0f32)
+    if a >= b {
+        a
+    } else if b >= b {
+        b
+    } else {
+        a
     }
 }
 
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a <= b {
+        a
+    } else if b <= b {
+        b
+    } else {
+        a
+    }
+}
+
+priv fn is_valid_rect(r: marrow.Rect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+        && r.w > 0.0f32
+        && r.h > 0.0f32
+        && std.f32.is_finite(r.x + r.w)
+        && std.f32.is_finite(r.y + r.h)
+}
+
+priv fn sanitize_rect(r: marrow.Rect) -> marrow.Rect {
+    if !std.f32.is_finite(r.x)
+        || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.w)
+        || !std.f32.is_finite(r.h)
+    {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    let w: f32 = if r.w > 0.0f32 { r.w } else { 0.0f32 }
+    let h: f32 = if r.h > 0.0f32 { r.h } else { 0.0f32 }
+    marrow.Rect { x: r.x, y: r.y, w, h }
+}
+
+priv fn snap_if_sharp(r: marrow.Rect, radius_px: u8) -> marrow.Rect {
+    if radius_px == 0u8 {
+        snap_rect(r)
+    } else {
+        r
+    }
+}
+
+priv fn sanitize_anchor(v: f32, limit: f32) -> f32 {
+    if std.f32.is_finite(v) {
+        v
+    } else if v > 0.0f32 {
+        limit
+    } else {
+        0.0f32
+    }
+}
+
+priv fn effective_clip(ctx: UiContext) -> marrow.Rect {
+    if ctx.clip_empty_depth != 0u16 {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    ctx.clips[ctx.current_clip.to_u64()]
+}
+
+priv fn intersect_rect(a: marrow.Rect, b: marrow.Rect) -> marrow.Rect {
+    if !is_valid_rect(a) || !is_valid_rect(b) {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    let ax0: f64 = a.x.to_f64()
+    let ay0: f64 = a.y.to_f64()
+    let ax1: f64 = ax0 + a.w.to_f64()
+    let ay1: f64 = ay0 + a.h.to_f64()
+    let bx0: f64 = b.x.to_f64()
+    let by0: f64 = b.y.to_f64()
+    let bx1: f64 = bx0 + b.w.to_f64()
+    let by1: f64 = by0 + b.h.to_f64()
+    let x0: f64 = if ax0 >= bx0 { ax0 } else { bx0 }
+    let y0: f64 = if ay0 >= by0 { ay0 } else { by0 }
+    let x1: f64 = if ax1 <= bx1 { ax1 } else { bx1 }
+    let y1: f64 = if ay1 <= by1 { ay1 } else { by1 }
+    if !(x1 > x0) || !(y1 > y0) {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    let w: f32 = (x1 - x0).to_f32()
+    let h: f32 = (y1 - y0).to_f32()
+    if !(w > 0.0f32 && h > 0.0f32) {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
+    marrow.Rect { x: x0.to_f32(), y: y0.to_f32(), w, h }
+}
+
 priv fn rect_visible(ctx: UiContext, r: marrow.Rect) -> bool {
-    let inter: marrow.Rect = intersect_rect(r, ctx.clips[ctx.current_clip.to_u64()])
+    let inter: marrow.Rect = intersect_rect(r, effective_clip(ctx))
     inter.w > 0.0f32 && inter.h > 0.0f32
 }
 
 priv fn emit_inst(mut ctx: UiContext, inst: UiInstance) {
+    if ctx.clip_empty_depth != 0u16 {
+        return
+    }
+    if ctx.current_clip != 0u8 {
+        let active_c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
+        if !(active_c.w > 0.0f32 && active_c.h > 0.0f32) {
+            return
+        }
+    }
+    if !std.f32.is_finite(inst.x)
+        || !std.f32.is_finite(inst.y)
+        || !std.f32.is_finite(inst.w)
+        || !std.f32.is_finite(inst.h)
+        || !(inst.w > 0.0f32)
+        || !(inst.h > 0.0f32)
+    {
+        return
+    }
     let l: u8 = ctx.current_layer
     if l == LAYER_BG {
         push_instance(mut ctx.layer_bg, inst)
@@ -903,7 +1062,8 @@ priv fn record_node(
     focused: bool,
     bounds: marrow.Rect,
 ) {
-    let vis: bool = rect_visible(ctx, bounds)
+    let safe_bounds: marrow.Rect = sanitize_rect(bounds)
+    let vis: bool = rect_visible(ctx, safe_bounds)
     let safe_val: f32 = if std.f32.is_finite(value) { value } else { 0.0f32 }
     ctx.nodes.push(UiNode {
         id: full_id.clone()
@@ -915,7 +1075,7 @@ priv fn record_node(
         enabled: true
         focused
         visible: vis
-        bounds
+        bounds: safe_bounds
     })
 }
 
@@ -979,10 +1139,17 @@ priv fn snap_px(v: f32) -> f32 {
 }
 
 priv fn snap_rect(r: marrow.Rect) -> marrow.Rect {
+    if !std.f32.is_finite(r.x)
+        || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.w)
+        || !std.f32.is_finite(r.h)
+    {
+        return marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+    }
     let x: f32 = snap_px(r.x)
     let y: f32 = snap_px(r.y)
-    let w: f32 = max_f32(snap_px(r.w), 0.0f32)
-    let h: f32 = max_f32(snap_px(r.h), 0.0f32)
+    let w: f32 = if r.w > 0.0f32 { max_f32(snap_px(r.w), 0.0f32) } else { 0.0f32 }
+    let h: f32 = if r.h > 0.0f32 { max_f32(snap_px(r.h), 0.0f32) } else { 0.0f32 }
     marrow.Rect { x, y, w, h }
 }
 
@@ -992,7 +1159,12 @@ priv fn clamp_border_u8(v: f32) -> u8 {
 }
 
 priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
-    if !(scale > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+    if !(scale > 0.0f32)
+        || !std.f32.is_finite(scale)
+        || !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || (rgba & 0xFFu32) == 0u32
+    {
         return
     }
     let packed: u32 = pack_rgba_le(rgba)
@@ -1050,7 +1222,12 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
 /// Renders UTF-8 proportional bitmap text at `(x, y)` with a crisp hard `scale`-px
 /// offset dark drop shadow (`#0E0F12`, matching `rgba` alpha) on the pixel grid.
 pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
-    if !(scale > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+    if !(scale > 0.0f32)
+        || !std.f32.is_finite(scale)
+        || !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || (rgba & 0xFFu32) == 0u32
+    {
         return
     }
     let sx: f32 = snap_px(x)
@@ -1063,17 +1240,19 @@ pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale:
 /// Truncates UTF-8 string `s` to fit within `max_w` pixels at `scale`, appending
 /// `...` when shortened. Returns `s` unchanged when it already fits.
 pub fn truncate_text(s: str, max_w: f32, scale: f32) -> str {
-    if !(scale > 0.0f32) || !(max_w > 0.0f32) {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) || !(max_w > 0.0f32) {
         return ""
     }
     if measure_text(s, scale) <= max_w {
         return s.clone()
     }
     let ell_w: f32 = measure_text("...", scale)
-    if max_w <= ell_w {
+    if max_w < ell_w {
+        return ""
+    }
+    if max_w == ell_w {
         return "..."
     }
-    let budget: f32 = max_w - ell_w
     let raw: [u8] = s
     let acc: f32 = 0.0f32
     let cut: u64 = 0u64
@@ -1084,11 +1263,11 @@ pub fn truncate_text(s: str, max_w: f32, scale: f32) -> str {
             break
         }
         let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-        let adv: f32 = glyph_advance(slot) * scale
-        if acc + adv > budget {
+        let next_acc: f32 = acc + glyph_advance(slot)
+        if next_acc * scale + ell_w > max_w {
             break
         }
-        acc += adv
+        acc = next_acc
         let next_i: u64 = i + (if step > 0u64 { step } else { 1u64 })
         cut = next_i
         i = next_i
@@ -1284,7 +1463,7 @@ pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -
         rect_fill(mut ctx, sr, 0xFFFFFF1Eu32, 0u8)
     }
     let s: f32 = ui_scale(ctx)
-    if label.len() > 0u64 {
+    if sr.w > 0.0f32 && sr.h > 0.0f32 && label.len() > 0u64 {
         let tw: f32 = measure_text(label, s)
         let tx: f32 = snap_px(sr.x + (sr.w - tw) * 0.5f32)
         let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
@@ -1299,11 +1478,23 @@ pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -
 /// multi-color text already painted directly with `draw_text_shadow`).
 pub fn record_text_node(mut ctx: UiContext, id: str, content: str, bounds: marrow.Rect) {
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let vis: bool = if bounds.w > 0.0f32 {
-        rect_visible(ctx, bounds)
+    let finite: bool = std.f32.is_finite(bounds.x)
+        && std.f32.is_finite(bounds.y)
+        && std.f32.is_finite(bounds.w)
+        && std.f32.is_finite(bounds.h)
+    let safe_bounds: marrow.Rect = sanitize_rect(bounds)
+    let vis: bool = if !finite || bounds.w < 0.0f32 || bounds.h < 0.0f32 {
+        false
+    } else if safe_bounds.w > 0.0f32 {
+        rect_visible(ctx, safe_bounds)
     } else {
-        let c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
-        c.w > 0.0f32 && c.h > 0.0f32 && bounds.x >= c.x && bounds.x <= c.x + c.w && bounds.y >= c.y && bounds.y <= c.y + c.h
+        let c: marrow.Rect = effective_clip(ctx)
+        c.w > 0.0f32
+            && c.h > 0.0f32
+            && safe_bounds.x >= c.x
+            && safe_bounds.x <= c.x + c.w
+            && safe_bounds.y >= c.y
+            && safe_bounds.y <= c.y + c.h
     }
     ctx.nodes.push(UiNode {
         id: full_id
@@ -1315,7 +1506,7 @@ pub fn record_text_node(mut ctx: UiContext, id: str, content: str, bounds: marro
         enabled: true
         focused: false
         visible: vis
-        bounds
+        bounds: safe_bounds
     })
 }
 
@@ -1466,38 +1657,40 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
     let s: f32 = ui_scale(ctx)
 
-    let draw_r: marrow.Rect = if active {
-        sr
-    } else {
-        marrow.Rect {
-            x: sr.x
-            y: sr.y + s
-            w: sr.w
-            h: max_f32(sr.h - s, 1.0f32)
-        }
-    }
-    let spr: u32 = if active { theme.SPR_TAB_TOP_DARK_ON } else { theme.SPR_TAB_TOP_DARK_OFF }
-    draw_nine_slice_scaled(mut ctx, spr, draw_r, s, false, 0xFFFFFFFFu32)
-    if !active && hovered && draw_r.w > s * 4.0f32 && draw_r.h > s * 3.0f32 {
-        rect_fill(
-            mut ctx,
-            marrow.Rect { x: draw_r.x + s * 2.0f32, y: draw_r.y + s * 2.0f32, w: draw_r.w - s * 4.0f32, h: draw_r.h - s * 3.0f32 },
-            0xFFFFFF14u32,
-            0u8,
-        )
-    }
-    if label.len() > 0u64 {
-        let tw: f32 = measure_text(label, s)
-        let tx: f32 = snap_px(max_f32(draw_r.x + s * 2.0f32, draw_r.x + (draw_r.w - tw) * 0.5f32))
-        let ty: f32 = snap_px(draw_r.y + (draw_r.h - FONT_CAP_H * s) * 0.5f32)
-        let col: u32 = if active {
-            0xFFFFFFFFu32
-        } else if hovered {
-            MC_TEXT_HOVER
+    if sr.w > 0.0f32 && sr.h > 0.0f32 {
+        let draw_r: marrow.Rect = if active {
+            sr
         } else {
-            MC_TEXT_SEC
+            marrow.Rect {
+                x: sr.x
+                y: sr.y + s
+                w: sr.w
+                h: max_f32(sr.h - s, 1.0f32)
+            }
         }
-        draw_text_shadow(mut ctx, label, tx, ty, s, col)
+        let spr: u32 = if active { theme.SPR_TAB_TOP_DARK_ON } else { theme.SPR_TAB_TOP_DARK_OFF }
+        draw_nine_slice_scaled(mut ctx, spr, draw_r, s, false, 0xFFFFFFFFu32)
+        if !active && hovered && draw_r.w > s * 4.0f32 && draw_r.h > s * 3.0f32 {
+            rect_fill(
+                mut ctx,
+                marrow.Rect { x: draw_r.x + s * 2.0f32, y: draw_r.y + s * 2.0f32, w: draw_r.w - s * 4.0f32, h: draw_r.h - s * 3.0f32 },
+                0xFFFFFF14u32,
+                0u8,
+            )
+        }
+        if label.len() > 0u64 {
+            let tw: f32 = measure_text(label, s)
+            let tx: f32 = snap_px(max_f32(draw_r.x + s * 2.0f32, draw_r.x + (draw_r.w - tw) * 0.5f32))
+            let ty: f32 = snap_px(draw_r.y + (draw_r.h - FONT_CAP_H * s) * 0.5f32)
+            let col: u32 = if active {
+                0xFFFFFFFFu32
+            } else if hovered {
+                MC_TEXT_HOVER
+            } else {
+                MC_TEXT_SEC
+            }
+            draw_text_shadow(mut ctx, label, tx, ty, s, col)
+        }
     }
     record_node(
         mut ctx,
@@ -1562,8 +1755,11 @@ priv fn slider_impl(
 ) -> f32 {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let min_v: f32 = if lo <= hi { lo } else { hi }
-    let max_v: f32 = if lo <= hi { hi } else { lo }
+    let slo: f32 = if std.f32.is_finite(lo) { lo } else { 0.0f32 }
+    let shi: f32 = if std.f32.is_finite(hi) { hi } else { 0.0f32 }
+    let min_v: f32 = if slo <= shi { slo } else { shi }
+    let max_v: f32 = if slo <= shi { shi } else { slo }
+    let span64: f64 = max_v.to_f64() - min_v.to_f64()
     let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
@@ -1574,20 +1770,19 @@ priv fn slider_impl(
     let dragging: bool = ctx.active_id == full_id && ctx.mouse_down
     let next: f32 = if consume_slider(mut ctx, full_id) is .Some(ov) {
         math.clamp_f32(ov, min_v, max_v)
-    } else if dragging {
-        let t: f32 = if sr.w > 0.0f32 {
-            math.clamp01((ctx.mouse_x - sr.x) / sr.w)
+    } else if dragging && std.f32.is_finite(ctx.mouse_x) {
+        let t: f64 = if sr.w > 0.0f32 {
+            math.clamp_f64((ctx.mouse_x.to_f64() - sr.x.to_f64()) / sr.w.to_f64(), 0.0f64, 1.0f64)
         } else {
-            0.0f32
+            0.0f64
         }
-        math.clamp_f32(min_v + (max_v - min_v) * t, min_v, max_v)
+        math.clamp_f32((min_v.to_f64() + span64 * t).to_f32(), min_v, max_v)
     } else {
         math.clamp_f32(val, min_v, max_v)
     }
 
-    let span: f32 = max_v - min_v
-    let norm: f32 = if span > 0.0f32 {
-        math.clamp01((next - min_v) / span)
+    let norm: f32 = if span64 > 0.0f64 {
+        math.clamp01(((next.to_f64() - min_v.to_f64()) / span64).to_f32())
     } else {
         0.0f32
     }
@@ -1707,6 +1902,10 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
 }
 
 priv fn text_impl(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgba: u32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        record_text_node(mut ctx, id, content, marrow.Rect { x: 0.0f32, y: 0.0f32, w: -1.0f32, h: -1.0f32 })
+        return
+    }
     let s: f32 = ui_scale(ctx)
     let sx: f32 = snap_px(x)
     let sy: f32 = snap_px(y)
@@ -1714,6 +1913,36 @@ priv fn text_impl(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgb
     let bounds: marrow.Rect = marrow.Rect { x: sx, y: sy, w: tw, h: FONT_LINE_H * s }
     draw_text_shadow(mut ctx, content, sx, sy, s, rgba)
     record_text_node(mut ctx, id, content, bounds)
+}
+
+priv fn visible_input_tail(s: str, max_w: f32, scale: f32) -> str {
+    if s.len() == 0u64 || !(max_w > 0.0f32) || !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return ""
+    }
+    if measure_text(s, scale) <= max_w {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let pos: u64 = raw.len()
+    let acc: f32 = 0.0f32
+    while pos > 0u64 {
+        let prev: u64 = text.utf8_prev_boundary(raw, pos)
+        if prev >= pos {
+            break
+        }
+        let b: u8 = raw[prev]
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        let (slot, _step): (u32, u64) = decode_utf8_glyph(raw[0u64..pos], prev)
+        let next_acc: f32 = acc + glyph_advance(slot)
+        if next_acc * scale > max_w {
+            break
+        }
+        acc = next_acc
+        pos = prev
+    }
+    s[pos..raw.len()].clone()
 }
 
 priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: marrow.Rect) -> str {
@@ -1759,29 +1988,44 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
         w: max_f32(sr.w - s * 4.0f32, 0.0f32)
         h: max_f32(sr.h - s * 2.0f32, 0.0f32)
     }
-    let _: u8 = push_clip(mut ctx, inner)
-    let tx: f32 = sr.x + pad_x
-    let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
-    if next.len() > 0u64 {
-        draw_text_shadow(mut ctx, next, tx, ty, s, MC_TEXT_PRIMARY)
-    } else if placeholder.len() > 0u64 && !focused {
-        draw_text_shadow(mut ctx, placeholder, tx, ty, s, MC_TEXT_MUTED)
+    if inner.w > 0.0f32 && inner.h > 0.0f32 {
+        let _: u8 = push_clip(mut ctx, inner)
+        let tx: f32 = sr.x + pad_x
+        let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+        let avail_w: f32 = max_f32(inner.x + inner.w - tx, 0.0f32)
+        let text_budget: f32 = if focused { max_f32(avail_w - s, 0.0f32) } else { avail_w }
+        let drawn_w: f32 = 0.0f32
+        if next.len() > 0u64 {
+            let shown: str = visible_input_tail(next, text_budget, s)
+            if shown.len() > 0u64 {
+                drawn_w = measure_text(shown, s)
+                draw_text_shadow(mut ctx, shown, tx, ty, s, MC_TEXT_PRIMARY)
+            }
+        } else if placeholder.len() > 0u64 && !focused {
+            let shown_ph: str = truncate_text(placeholder, avail_w, s)
+            if shown_ph.len() > 0u64 {
+                draw_text_shadow(mut ctx, shown_ph, tx, ty, s, MC_TEXT_MUTED)
+            }
+        }
+        if focused && avail_w >= s {
+            let max_cx: f32 = inner.x + inner.w - s
+            let caret_x: f32 = min_f32(snap_px(tx + drawn_w), max_cx)
+            let caret_h: f32 = min_f32(FONT_CAP_H * s + s * 2.0f32, inner.h)
+            let caret_y: f32 = math.clamp_f32(ty - s, inner.y, inner.y + inner.h - caret_h)
+            rect_fill(
+                mut ctx,
+                marrow.Rect {
+                    x: caret_x
+                    y: caret_y
+                    w: s
+                    h: caret_h
+                },
+                MC_TEXT_PRIMARY,
+                0u8,
+            )
+        }
+        pop_clip(mut ctx)
     }
-    if focused {
-        let caret_x: f32 = snap_px(tx + measure_text(next, s))
-        rect_fill(
-            mut ctx,
-            marrow.Rect {
-                x: caret_x
-                y: ty - s
-                w: s
-                h: FONT_CAP_H * s + s * 2.0f32
-            },
-            MC_TEXT_PRIMARY,
-            0u8,
-        )
-    }
-    pop_clip(mut ctx)
 
     record_node(mut ctx, full_id, marrow.UiRole.Input, next, 0.0f32, false, focused, sr)
     next
@@ -1827,7 +2071,7 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
     }
 
     if has_finite && iw > 0.0f32 && ih > 0.0f32 {
-        let span: f32 = max_v - min_v
+        let span: f64 = max_v.to_f64() - min_v.to_f64()
         let bars: u64 = if n <= MAX_PLOT_BARS { n } else { MAX_PLOT_BARS }
         let bars_f: f32 = bars.to_f32()
         let slot_w: f32 = iw / bars_f
@@ -1837,8 +2081,8 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
             let si: u64 = (bi * n) / bars
             let raw_v: f32 = samples[si]
             let v: f32 = if std.f32.is_finite(raw_v) { raw_v } else { min_v }
-            let t: f32 = if span > 1.0e-6f32 {
-                math.clamp01((v - min_v) / span)
+            let t: f32 = if span > 1.0e-6f64 {
+                math.clamp01(((v.to_f64() - min_v.to_f64()) / span).to_f32())
             } else {
                 0.5f32
             }
@@ -1976,7 +2220,7 @@ pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
 
     let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 1.0f32 }
     let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 1.0f32 }
-    let gs: f32 = if ctx.gui_scale > 0.0f32 { ctx.gui_scale } else { 1.0f32 }
+    let gs: f32 = if ctx.gui_scale > 0.0f32 && std.f32.is_finite(ctx.gui_scale) { ctx.gui_scale } else { 1.0f32 }
     sys.SysC.msys_gl_uniform4f(ctx.prog, "uViewport", vw, vh, gs, 0.0f32)
 
     let n_clips: u64 = ctx.clip_count.to_u64()
@@ -2132,9 +2376,10 @@ pub fn encode_tree_json(ctx: UiContext) -> str {
 /// Emits a sharp quad, crisp border, 9-slice sprite, tiled sprite, item icon,
 /// outer drop shadow, or radial cooldown sweep described by `style`.
 pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
-    if !(r.w > 0.0f32) || !(r.h > 0.0f32) {
+    if !is_valid_rect(r) {
         return
     }
+    let dr: marrow.Rect = snap_if_sharp(r, style.radius_px)
     let border_px: u8 = if style.border_half_px == 0u8 {
         0u8
     } else if style.border_half_px < 2u8 {
@@ -2144,6 +2389,9 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
     }
     let has_border: bool = (style.flags & marrow.SURF_FLAG_BORDER) != 0u8 && border_px > 0u8
     if style.mode == marrow.SURF_SOLID_RECT {
+        if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) {
+            return
+        }
         let is_grad: bool = style.rgba1 != 0u32 && style.rgba1 != style.rgba0
         if (style.rgba0 & 0xFFu32) != 0u32 || (is_grad && (style.rgba1 & 0xFFu32) != 0u32) {
             let fl: u8 = if is_grad { FLAG_GRADIENT_V } else { 0u8 }
@@ -2151,10 +2399,10 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
             emit_inst(
                 mut ctx,
                 UiInstance {
-                    x: r.x
-                    y: r.y
-                    w: r.w
-                    h: r.h
+                    x: dr.x
+                    y: dr.y
+                    w: dr.w
+                    h: dr.h
                     u0: 0u16
                     v0: 0u16
                     u1: 0u16
@@ -2174,7 +2422,7 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
         }
         if has_border {
             let bcol: u32 = if style.rgba1 != 0u32 { style.rgba1 } else { style.rgba0 }
-            rect_border(mut ctx, r, bcol, style.radius_px, border_px)
+            rect_border(mut ctx, dr, bcol, style.radius_px, border_px)
         }
         return
     }
@@ -2200,14 +2448,17 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
     } else {
         0u8
     }
+    if !(dr.w > 0.0f32) || !(dr.h > 0.0f32) {
+        return
+    }
     let final_flags: u8 = if has_border { inst_flags | FLAG_BORDER } else { inst_flags }
     emit_inst(
         mut ctx,
         UiInstance {
-            x: r.x
-            y: r.y
-            w: r.w
-            h: r.h
+            x: dr.x
+            y: dr.y
+            w: dr.w
+            h: dr.h
             u0: style.uv.0
             v0: style.uv.1
             u1: style.uv.2
@@ -2239,8 +2490,12 @@ pub fn glyph_run(
     _flags: u8,
 ) {
     let sc: f32 = if scale > 0.0f32 && std.f32.is_finite(scale) { scale } else { 1.0f32 }
-    draw_text_raw(mut ctx, content, x, y, sc, rgba)
     let full_id: str = qualify_id(ctx.owner_mod, id)
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+        return
+    }
+    draw_text_raw(mut ctx, content, x, y, sc, rgba)
     let bounds: marrow.Rect = marrow.Rect {
         x
         y
@@ -2269,12 +2524,13 @@ priv fn item_view_dur01(stack: marrow.ItemView) -> f32 {
 /// Renders a cached item, block, or fluid icon with durability, count, and cooldown
 /// overlays (without a slot frame) and records a `marrow.UiRole.Slot` node.
 pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let key: u64 = item_view_key(stack)
-    if key != 0u64 {
-        draw_item_contents(mut ctx, key, stack.count.to_i64(), item_view_dur01(stack), stack.cooldown01, r, r)
+    if key != 0u64 && sr.w > 0.0f32 && sr.h > 0.0f32 {
+        draw_item_contents(mut ctx, key, stack.count.to_i64(), item_view_dur01(stack), stack.cooldown01, sr, sr)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, stack.count.to_f32(), false, false, r)
+    record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, stack.count.to_f32(), false, false, sr)
 }
 
 /// Tags a named layout, screenshot, or semantic region and optionally registers a HUD exclusion rect.
@@ -2376,8 +2632,13 @@ pub fn begin_tooltip_rect(mut ctx: UiContext, id: str, w: f32, h: f32) -> marrow
     let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 1.0e6f32 }
     let tw: f32 = if w > 0.0f32 && std.f32.is_finite(w) { w } else { 0.0f32 }
     let th: f32 = if h > 0.0f32 && std.f32.is_finite(h) { h } else { 0.0f32 }
+    let ax: f32 = sanitize_anchor(ctx.mouse_x, vw)
+    let ay: f32 = sanitize_anchor(ctx.mouse_y, vh)
     let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, vw, vh)
-    let placed_l: layout.Rect = layout.place_tooltip(screen, ctx.mouse_x, ctx.mouse_y, tw, th, TOOLTIP_CURSOR_PAD)
+    let placed_l: layout.Rect = layout.clamp_inside(
+        layout.snap_rect(layout.place_tooltip(screen, ax, ay, tw, th, TOOLTIP_CURSOR_PAD)),
+        screen,
+    )
     let placed: marrow.Rect = marrow.Rect {
         x: placed_l.x
         y: placed_l.y

@@ -31,12 +31,61 @@ pub fn clone_lock_entry_v2(e: LockEntryV2) -> LockEntryV2 {
     }
 }
 
+/// Returns `true` if `hex` is a canonical 64-byte lowercase ASCII hex BLAKE3-256 digest.
+pub fn is_valid_blake3_hex(hex: [u8]) -> bool {
+    if hex.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let c: u8 = hex[i]
+        let ok: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Verifies `data` against a canonical 64-byte lowercase hex BLAKE3-256 digest in
+/// constant time with zero heap allocations.
+///
+/// Returns `false` if `expected_hex` is empty, truncated, overlong, uppercase,
+/// contains non-hex characters, or does not match `std.hash.blake3(data)`.
+pub fn verify_blake3_hex(data: [u8], expected_hex: [u8]) -> bool {
+    if !is_valid_blake3_hex(expected_hex) {
+        return false
+    }
+    let digest: [u8; 32] = std.hash.blake3(data)
+    let actual_hex: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let byte: u8 = digest[i]
+        let hi: u8 = (byte >> 4u8) & 0xFu8
+        let lo: u8 = byte & 0xFu8
+        actual_hex[i * 2u64] = if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) }
+        actual_hex[i * 2u64 + 1u64] = if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) }
+        i += 1u64
+    }
+    std.crypto.ct_eq(actual_hex, expected_hex)
+}
+
 priv fn validate_dep_list(deps: Vec<DepSpec>) fails { ManifestError } {
+    let seen: Set<str> = Set.new<str>()
     let i: u64 = 0u64
     while i < deps.len() {
-        if deps[i].id.len() == 0u64 {
+        let did: str = deps[i].id
+        if did.len() == 0u64 {
             fail ManifestError.MissingField { line: 0u32 }
         }
+        if !is_safe_pkg_id(did) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        if seen.contains(did) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let _ins: bool = seen.insert(did.clone())
         try {
             let _req: semver.VersionReq = semver.parse_req(deps[i].req)?
         } catch {
@@ -46,12 +95,19 @@ priv fn validate_dep_list(deps: Vec<DepSpec>) fails { ManifestError } {
     }
 }
 
-/// Validates that `m.version` is a strict SemVer 2.0.0 version and that every
-/// requirement in `m.deps`, `m.optional_deps`, and `m.breaks` parses with
-/// `semver.parse_req` (and carries a non-empty dependency identifier).
+/// Validates that `m.id` is a safe package identifier, `m.version` is a strict
+/// SemVer 2.0.0 version, and every requirement in `m.deps`, `m.optional_deps`,
+/// and `m.breaks` carries a unique, safe identifier and parses with
+/// `semver.parse_req` (with no overlap between `m.deps` and `m.optional_deps`).
 ///
 /// Reports `line: 0` because `ModManifest` does not retain source line numbers.
 pub fn validate_dep_reqs(m: ModManifest) fails { ManifestError } {
+    if m.id.len() == 0u64 {
+        fail ManifestError.MissingField { line: 0u32 }
+    }
+    if !is_safe_pkg_id(m.id) {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
     if m.version.len() == 0u64 {
         fail ManifestError.MissingField { line: 0u32 }
     }
@@ -63,6 +119,21 @@ pub fn validate_dep_reqs(m: ModManifest) fails { ManifestError } {
     validate_dep_list(m.deps)?
     validate_dep_list(m.optional_deps)?
     validate_dep_list(m.breaks)?
+    if m.deps.len() > 0u64 && m.optional_deps.len() > 0u64 {
+        let req_ids: Set<str> = Set.new<str>()
+        let ri: u64 = 0u64
+        while ri < m.deps.len() {
+            let _ins: bool = req_ids.insert(m.deps[ri].id.clone())
+            ri += 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < m.optional_deps.len() {
+            if req_ids.contains(m.optional_deps[oi].id) {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
+            oi += 1u64
+        }
+    }
 }
 
 /// Encodes `entries` as a deterministic `marrow.lock` v2 data literal preserving
@@ -118,7 +189,12 @@ pub fn encode_lockfile_v2(entries: Vec<LockEntryV2>) -> str {
     finish_utf8(b)
 }
 
-priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV2 fails { ManifestError } {
+priv fn parse_locked_mod_v2(
+    src: str,
+    mut pos: u64,
+    mut line: u32,
+    expected_slot: u64,
+) -> LockEntryV2 fails { ManifestError } {
     let entry_line: u32 = line
     let head: str = read_ident(src, mut pos)
     if head != "LockedMod" {
@@ -127,6 +203,7 @@ priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV
     skip_trivia(src, mut pos, mut line)
     expect_byte(src, mut pos, line, '{')?
 
+    let slot_val: u64 = 0u64
     let id: str = ""
     let version: str = ""
     let kind: PkgKind = PkgKind.Mod
@@ -143,6 +220,14 @@ priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV
     let has_caps: bool = false
     let has_hooks: bool = false
     let has_deps: bool = false
+
+    let slot_line: u32 = entry_line
+    let id_line: u32 = entry_line
+    let ver_line: u32 = entry_line
+    let blake3_line: u32 = entry_line
+    let caps_line: u32 = entry_line
+    let hooks_line: u32 = entry_line
+    let deps_line: u32 = entry_line
 
     loop {
         skip_trivia(src, mut pos, mut line)
@@ -166,19 +251,22 @@ priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV
             if has_slot {
                 fail ManifestError.Syntax { line: field_line }
             }
-            let _slot: u64 = read_u64_lit(src, mut pos, line)?
+            slot_val = read_u64_lit(src, mut pos, line)?
+            slot_line = field_line
             has_slot = true
         } else if key == "id" {
             if has_id {
                 fail ManifestError.Syntax { line: field_line }
             }
             id = read_string(src, mut pos, line)?
+            id_line = field_line
             has_id = true
         } else if key == "version" {
             if has_version {
                 fail ManifestError.Syntax { line: field_line }
             }
             version = read_string(src, mut pos, line)?
+            ver_line = field_line
             has_version = true
         } else if key == "kind" {
             if has_kind {
@@ -191,24 +279,28 @@ priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV
                 fail ManifestError.Syntax { line: field_line }
             }
             blake3_hex = read_string(src, mut pos, line)?
+            blake3_line = field_line
             has_blake3 = true
         } else if key == "caps_mask" {
             if has_caps {
                 fail ManifestError.Syntax { line: field_line }
             }
             caps_mask = read_u64_lit(src, mut pos, line)?
+            caps_line = field_line
             has_caps = true
         } else if key == "hooks_mask" {
             if has_hooks {
                 fail ManifestError.Syntax { line: field_line }
             }
             hooks_mask = read_u64_lit(src, mut pos, line)?
+            hooks_line = field_line
             has_hooks = true
         } else if key == "deps" {
             if has_deps {
                 fail ManifestError.Syntax { line: field_line }
             }
             deps = parse_str_list(src, mut pos, mut line)?
+            deps_line = field_line
             has_deps = true
         } else {
             fail ManifestError.Syntax { line: field_line }
@@ -216,19 +308,55 @@ priv fn parse_locked_mod_v2(src: str, mut pos: u64, mut line: u32) -> LockEntryV
         consume_opt_comma(src, mut pos, mut line)
     }
 
-    if !has_id || id.len() == 0u64 {
+    if has_slot && slot_val != expected_slot {
+        fail ManifestError.Syntax { line: slot_line }
+    }
+    if !has_id {
         fail ManifestError.MissingField { line: entry_line }
     }
-    let id_i: u64 = 0u64
-    while id_i < id.len() {
-        let ch: u8 = id.byte(id_i)
-        if ch <= 0x20u8 || ch == 0x7Fu8 {
-            fail ManifestError.Syntax { line: entry_line }
+    if id.len() == 0u64 {
+        fail ManifestError.MissingField { line: id_line }
+    }
+    if !is_safe_pkg_id(id) {
+        fail ManifestError.Syntax { line: id_line }
+    }
+    if !has_version {
+        fail ManifestError.MissingField { line: entry_line }
+    }
+    if version.len() == 0u64 {
+        fail ManifestError.MissingField { line: ver_line }
+    }
+    try {
+        let _ver: semver.Version = semver.parse_version(version)?
+    } catch {
+        _ => fail ManifestError.Syntax { line: ver_line },
+    }
+    if blake3_hex.len() != 0u64 && !is_valid_blake3_hex(blake3_hex) {
+        fail ManifestError.Syntax { line: blake3_line }
+    }
+    if has_unknown_caps(caps_mask) {
+        fail ManifestError.UnknownCap { line: caps_line }
+    }
+    if has_unknown_hooks(hooks_mask) {
+        fail ManifestError.Syntax { line: hooks_line }
+    }
+    if deps.len() > 0u64 {
+        let seen_deps: Set<str> = Set.new<str>()
+        let di: u64 = 0u64
+        while di < deps.len() {
+            let dep_id: str = deps[di]
+            if dep_id.len() == 0u64 {
+                fail ManifestError.MissingField { line: deps_line }
+            }
+            if !is_safe_pkg_id(dep_id) {
+                fail ManifestError.Syntax { line: deps_line }
+            }
+            if seen_deps.contains(dep_id) {
+                fail ManifestError.Syntax { line: deps_line }
+            }
+            let _ins: bool = seen_deps.insert(dep_id.clone())
+            di += 1u64
         }
-        id_i += 1u64
-    }
-    if !has_version || version.len() == 0u64 {
-        fail ManifestError.MissingField { line: entry_line }
     }
 
     LockEntryV2 {
@@ -254,7 +382,8 @@ priv fn parse_locked_mods_list(src: str, mut pos: u64, mut line: u32) -> Vec<Loc
             pos += 1u64
             break
         }
-        let entry: LockEntryV2 = parse_locked_mod_v2(src, mut pos, mut line)?
+        let expected_slot: u64 = out.len()
+        let entry: LockEntryV2 = parse_locked_mod_v2(src, mut pos, mut line, expected_slot)?
         out.push(move entry)
         consume_opt_comma(src, mut pos, mut line)
     }
@@ -263,8 +392,10 @@ priv fn parse_locked_mods_list(src: str, mut pos: u64, mut line: u32) -> Vec<Loc
 
 /// Parses a `marrow.lock` v2 data literal into its ordered `LockEntryV2` list.
 ///
-/// Requires `format_version: 2`, a `mods` list, unique package identifiers, and
-/// non-empty `id` and `version` fields on every entry. When `mod_count`,
+/// Requires `format_version: 2`, a `mods` list, unique safe package identifiers,
+/// strict SemVer 2.0.0 `version` strings, valid 64-character lowercase hex (or
+/// empty) `blake3_hex` digests, assigned capability/hook bitmasks, unique safe
+/// non-self `deps`, and matching `slot` indices when present. When `mod_count`,
 /// `union_hooks_mask`, or `union_caps_mask` are present, verifies they match the
 /// parsed entries.
 pub fn parse_lockfile_v2(src: str) -> Vec<LockEntryV2> fails { ManifestError } {
@@ -383,6 +514,13 @@ pub fn parse_lockfile_v2(src: str) -> Vec<LockEntryV2> fails { ManifestError } {
             fail ManifestError.DuplicateId { mod_idx: i.to_u32() }
         }
         let _ins: bool = seen.insert(entries[i].id.clone())
+        let di: u64 = 0u64
+        while di < entries[i].deps.len() {
+            if entries[i].deps[di] == entries[i].id {
+                fail ManifestError.Cycle { mod_idx: i.to_u32() }
+            }
+            di += 1u64
+        }
         actual_hooks = actual_hooks | entries[i].hooks_mask
         actual_caps = actual_caps | entries[i].caps_mask
         i += 1u64

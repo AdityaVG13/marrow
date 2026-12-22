@@ -19,13 +19,17 @@ priv fn skip_trivia(src: str, mut pos: u64, mut line: u32) {
             pos += 1u64
         } else if c == '\n' {
             pos += 1u64
-            line += 1u32
+            if line < 0xFFFF_FFFFu32 {
+                line += 1u32
+            }
         } else if c == '\r' {
             pos += 1u64
             if pos < n && src.byte(pos) == '\n' {
                 pos += 1u64
             }
-            line += 1u32
+            if line < 0xFFFF_FFFFu32 {
+                line += 1u32
+            }
         } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
             pos += 2u64
             while pos < n && src.byte(pos) != '\n' && src.byte(pos) != '\r' {
@@ -166,6 +170,9 @@ priv fn read_u64_lit(src: str, mut pos: u64, line: u32) -> u64 fails { ManifestE
         while pos < n {
             let c: u8 = src.byte(pos)
             if c == '_' {
+                if digits == 0u64 {
+                    fail ManifestError.Syntax { line: line }
+                }
                 pos += 1u64
             } else {
                 match hex_val(c) {
@@ -207,7 +214,11 @@ priv fn read_u64_lit(src: str, mut pos: u64, line: u32) -> u64 fails { ManifestE
     }
     if pos < n && is_ident_start(src.byte(pos)) {
         let suffix: str = read_ident(src, mut pos)
-        if suffix != "u64" && suffix != "u32" {
+        if suffix == "u32" {
+            if val > 0xFFFF_FFFFu64 {
+                fail ManifestError.Syntax { line: line }
+            }
+        } else if suffix != "u64" {
             fail ManifestError.Syntax { line: line }
         }
     }
@@ -367,6 +378,9 @@ priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails
     if !has_id || dep_id.len() == 0u64 {
         fail ManifestError.MissingField { line: dep_line }
     }
+    if !is_safe_pkg_id(dep_id) {
+        fail ManifestError.Syntax { line: dep_line }
+    }
     if dep_req.len() == 0u64 {
         dep_req = "*"
     }
@@ -376,6 +390,7 @@ priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails
 priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> fails { ManifestError } {
     expect_byte(src, mut pos, line, '[')?
     let out: Vec<DepSpec> = []
+    let seen: Set<str> = Set.new<str>()
     loop {
         skip_trivia(src, mut pos, mut line)
         if pos >= src.len() {
@@ -391,9 +406,21 @@ priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> f
             if dep_id.len() == 0u64 {
                 fail ManifestError.MissingField { line: item_line }
             }
+            if !is_safe_pkg_id(dep_id) {
+                fail ManifestError.Syntax { line: item_line }
+            }
+            if seen.contains(dep_id) {
+                fail ManifestError.Syntax { line: item_line }
+            }
+            let _ins: bool = seen.insert(dep_id.clone())
             out.push(DepSpec { id: dep_id, req: "*" })
         } else {
+            let item_line: u32 = line
             let spec: DepSpec = parse_dep_struct(src, mut pos, mut line)?
+            if seen.contains(spec.id) {
+                fail ManifestError.Syntax { line: item_line }
+            }
+            let _ins: bool = seen.insert(spec.id.clone())
             out.push(move spec)
         }
         consume_opt_comma(src, mut pos, mut line)
@@ -468,6 +495,10 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     let has_exports: bool = false
     let has_allow_caps: bool = false
 
+    let id_line: u32 = start_line
+    let version_line: u32 = start_line
+    let opt_deps_line: u32 = start_line
+
     loop {
         skip_trivia(src, mut pos, mut line)
         if pos >= src.len() {
@@ -491,6 +522,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
                 fail ManifestError.Syntax { line: field_line }
             }
             id = read_string(src, mut pos, line)?
+            id_line = field_line
             has_id = true
         } else if key == "name" {
             if has_name {
@@ -503,6 +535,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
                 fail ManifestError.Syntax { line: field_line }
             }
             version = read_string(src, mut pos, line)?
+            version_line = field_line
             has_version = true
         } else if key == "side" {
             if has_side {
@@ -555,6 +588,7 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
                 fail ManifestError.Syntax { line: field_line }
             }
             optional_deps = parse_deps_list(src, mut pos, mut line)?
+            opt_deps_line = field_line
             has_optional_deps = true
         } else if key == "breaks" {
             if has_breaks {
@@ -602,19 +636,38 @@ pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
     if pos < src.len() {
         fail ManifestError.Syntax { line: line }
     }
-    if !has_id || id.len() == 0u64 {
+    if !has_id {
         fail ManifestError.MissingField { line: start_line }
     }
-    let id_i: u64 = 0u64
-    while id_i < id.len() {
-        let ch: u8 = id.byte(id_i)
-        if ch <= 0x20u8 || ch == 0x7Fu8 {
-            fail ManifestError.Syntax { line: start_line }
+    if id.len() == 0u64 {
+        fail ManifestError.MissingField { line: id_line }
+    }
+    if !is_safe_pkg_id(id) {
+        fail ManifestError.Syntax { line: id_line }
+    }
+    if !has_version {
+        fail ManifestError.MissingField { line: start_line }
+    }
+    if version.len() == 0u64 {
+        fail ManifestError.MissingField { line: version_line }
+    }
+    if has_ctrl_or_ws(version) {
+        fail ManifestError.Syntax { line: version_line }
+    }
+    if deps.len() > 0u64 && optional_deps.len() > 0u64 {
+        let req_ids: Set<str> = Set.new<str>()
+        let ri: u64 = 0u64
+        while ri < deps.len() {
+            let _ins: bool = req_ids.insert(deps[ri].id.clone())
+            ri += 1u64
         }
-        id_i += 1u64
-    }
-    if !has_version || version.len() == 0u64 {
-        fail ManifestError.MissingField { line: start_line }
+        let oi: u64 = 0u64
+        while oi < optional_deps.len() {
+            if req_ids.contains(optional_deps[oi].id) {
+                fail ManifestError.Syntax { line: opt_deps_line }
+            }
+            oi += 1u64
+        }
     }
     if !has_name {
         name = id.clone()

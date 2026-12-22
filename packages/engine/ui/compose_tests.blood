@@ -1,0 +1,718 @@
+namespace ui
+
+// Pure non-SysC regression and hardening tests for `compose.blood`, `lib.blood`,
+// and `shader.blood` (scissor clip/layer stacks, tooltip clamping, item slots,
+// UTF-8 input caret/truncation, NaN/Inf/negative rects, radius_px == 0 snapping,
+// and zero-allocation hot-path budget).
+
+priv fn ct_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn ct_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.floor(v) == v
+}
+
+priv fn ct_inst_rect(raw: [u8], idx: u64) -> marrow.Rect {
+    let base: u64 = idx * UI_INSTANCE_BYTES
+    marrow.Rect {
+        x: wire.get_f32_le(raw, base)
+        y: wire.get_f32_le(raw, base + 4u64)
+        w: wire.get_f32_le(raw, base + 8u64)
+        h: wire.get_f32_le(raw, base + 12u64)
+    }
+}
+
+priv fn ct_inst_radius(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn ct_inst_clip(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 30u64]
+}
+
+priv fn ct_inst_flags(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn ct_assert_all_finite_instances(mut ctx: UiContext) {
+    assemble_layers(mut ctx)
+    assert ctx.inst_bytes.len() == ctx.inst_count.to_u64() * UI_INSTANCE_BYTES
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let i: u64 = 0u64
+    while i < ctx.inst_count.to_u64() {
+        let r: marrow.Rect = ct_inst_rect(raw, i)
+        assert std.f32.is_finite(r.x) && std.f32.is_finite(r.y)
+        assert std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+        assert r.w > 0.0f32 && r.h > 0.0f32
+        assert ct_inst_clip(raw, i).to_u64() < MAX_CLIPS
+        i += 1u64
+    }
+}
+
+priv fn ct_assert_all_finite_nodes(ctx: UiContext) {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[i].bounds
+        assert std.f32.is_finite(b.x) && std.f32.is_finite(b.y)
+        assert std.f32.is_finite(b.w) && std.f32.is_finite(b.h)
+        assert b.w >= 0.0f32 && b.h >= 0.0f32
+        assert std.f32.is_finite(ctx.nodes[i].value)
+        i += 1u64
+    }
+}
+
+test "compose audit clip stack overflow underflow and empty intersection" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+
+    // Extra pop_clip calls past root are safe no-ops.
+    pop_clip(mut ctx)
+    pop_clip(mut ctx)
+    let box_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32)
+    assert is_hovered(ctx, box_r)
+
+    // Disjoint intersection when clip_count < MAX_CLIPS suppresses hover, visibility, and emission.
+    let _c_left: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32))
+    let c_empty: u8 = push_clip(mut ctx, marrow.rect(100.0f32, 100.0f32, 50.0f32, 50.0f32))
+    assert c_empty == 2u8
+    assert !is_hovered(ctx, box_r)
+    let before_empty: u32 = ctx.inst_count
+    rect_fill(mut ctx, box_r, COLOR_CRIMSON, 0u8)
+    assert ctx.inst_count == before_empty
+    record_text_node(mut ctx, "hidden_txt", "hi", marrow.rect(20.0f32, 20.0f32, 0.0f32, 0.0f32))
+    assert !ctx.nodes[ctx.nodes.len() - 1u64].visible
+    pop_clip(mut ctx)
+    assert is_hovered(ctx, box_r)
+    pop_clip(mut ctx)
+
+    // NaN and negative clip rects yield empty clips without poisoning hover state.
+    let _c_nan: u8 = push_clip(mut ctx, marrow.rect(nan, 0.0f32, 50.0f32, 50.0f32))
+    assert !is_hovered(ctx, box_r)
+    rect_fill(mut ctx, box_r, COLOR_CRIMSON, 0u8)
+    assert ctx.inst_count == before_empty
+    pop_clip(mut ctx)
+    let _c_neg: u8 = push_clip(mut ctx, marrow.rect(10.0f32, 10.0f32, -20.0f32, 20.0f32))
+    assert !is_hovered(ctx, box_r)
+    pop_clip(mut ctx)
+    assert is_hovered(ctx, box_r)
+
+    // Exhaust all 32 clip slots with non-empty clips, then push a disjoint clip.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    let fill_i: u32 = 0u32
+    while fill_i < 31u32 {
+        let ci: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32))
+        assert ci == (1u32 + fill_i).to_u8()
+        pop_clip(mut ctx)
+        fill_i += 1u32
+    }
+    let sat_empty: u8 = push_clip(mut ctx, marrow.rect(500.0f32, 500.0f32, 50.0f32, 50.0f32))
+    assert sat_empty == 0u8
+    assert !is_hovered(ctx, box_r)
+    rect_fill(mut ctx, box_r, COLOR_CRIMSON, 0u8)
+    assert ctx.inst_count == 0u32
+    // Popover resets empty-clip override, then pop_layer restores it.
+    push_layer(mut ctx, LAYER_POPOVER)
+    assert is_hovered(ctx, box_r)
+    rect_fill(mut ctx, box_r, COLOR_HEALTHY, 0u8)
+    assert ctx.inst_count == 1u32
+    pop_layer(mut ctx)
+    assert !is_hovered(ctx, box_r)
+    rect_fill(mut ctx, box_r, COLOR_CRIMSON, 0u8)
+    assert ctx.inst_count == 1u32
+    pop_clip(mut ctx)
+    assert is_hovered(ctx, box_r)
+
+    // Overflow MAX_CLIP_STACK (48): balanced pops do not pop valid parent clips prematurely.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    let outside_r: marrow.Rect = marrow.rect(150.0f32, 150.0f32, 20.0f32, 20.0f32)
+    let _c_outer: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32))
+    let p_i: u32 = 0u32
+    while p_i < 46u32 {
+        let ci: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 80.0f32, 80.0f32))
+        assert ci.to_u64() < MAX_CLIPS
+        p_i += 1u32
+    }
+    // Depth is now 48 (MAX_CLIP_STACK). Push 1 non-empty, 1 disjoint, 1 non-empty past cap.
+    let _ov1: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 60.0f32, 60.0f32))
+    assert is_hovered(ctx, box_r)
+    let _ov2: u8 = push_clip(mut ctx, outside_r)
+    assert !is_hovered(ctx, box_r)
+    let _ov3: u8 = push_clip(mut ctx, box_r)
+    assert !is_hovered(ctx, box_r)
+    pop_clip(mut ctx)
+    assert !is_hovered(ctx, box_r)
+    pop_clip(mut ctx)
+    assert is_hovered(ctx, box_r)
+    pop_clip(mut ctx)
+    // All 3 overflow clips popped; the 46 inner pushes still hold slot 31, not slot 1.
+    rect_fill(mut ctx, box_r, COLOR_SURF1, 0u8)
+    assemble_layers(mut ctx)
+    assert ct_inst_clip(ctx.inst_bytes.view_of(), 0u64) == 31u8
+    let q_i: u32 = 0u32
+    while q_i < 47u32 {
+        pop_clip(mut ctx)
+        q_i += 1u32
+    }
+    pop_clip(mut ctx)
+    rect_fill(mut ctx, box_r, COLOR_SURF2, 0u8)
+    assemble_layers(mut ctx)
+    assert ct_inst_clip(ctx.inst_bytes.view_of(), 1u64) == 0u8
+}
+
+test "compose audit layer stack overflow underflow and clip preservation" {
+    assert LAYER_COUNT == 5u64
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+
+    pop_layer(mut ctx)
+    pop_layer(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+
+    // Out-of-range layer clamps to LAYER_TOOLTIP.
+    push_layer(mut ctx, 255u8)
+    assert current_layer(ctx) == LAYER_TOOLTIP
+    pop_layer(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+
+    let c1: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 40.0f32, 40.0f32))
+    assert c1 == 1u8
+    // Fill MAX_LAYER_DEPTH (16): root BASE + 14 BG + 1 POPOVER.
+    let i: u32 = 0u32
+    while i < 14u32 {
+        push_layer(mut ctx, LAYER_BG)
+        i += 1u32
+    }
+    push_layer(mut ctx, LAYER_POPOVER)
+    assert current_layer(ctx) == LAYER_POPOVER
+
+    // Push 5 overflow layers; current_layer stays pinned at LAYER_POPOVER.
+    let ov: u32 = 0u32
+    while ov < 5u32 {
+        push_layer(mut ctx, LAYER_TOOLTIP)
+        assert current_layer(ctx) == LAYER_POPOVER
+        ov += 1u32
+    }
+    // Popping the 5 overflow layers must not pop the 15th valid POPOVER layer.
+    let pv: u32 = 0u32
+    while pv < 5u32 {
+        pop_layer(mut ctx)
+        assert current_layer(ctx) == LAYER_POPOVER
+        pv += 1u32
+    }
+    pop_layer(mut ctx)
+    assert current_layer(ctx) == LAYER_BG
+    let r: u32 = 0u32
+    while r < 20u32 {
+        pop_layer(mut ctx)
+        r += 1u32
+    }
+    assert current_layer(ctx) == LAYER_BASE
+    // Clip c1 is restored intact after unwinding the layer stack.
+    rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 10.0f32, 10.0f32), COLOR_CRIMSON, 0u8)
+    assemble_layers(mut ctx)
+    assert ct_inst_clip(ctx.inst_bytes.view_of(), 0u64) == 1u8
+
+    // Child LAYER_BASE inherits an overflowed empty clip and cannot pop past its floor.
+    let k: u32 = 0u32
+    while k < 46u32 {
+        let _: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 40.0f32, 40.0f32))
+        k += 1u32
+    }
+    let _: u8 = push_clip(mut ctx, marrow.rect(200.0f32, 200.0f32, 20.0f32, 20.0f32))
+    assert !is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+    push_layer(mut ctx, LAYER_BASE)
+    pop_clip(mut ctx)
+    assert !is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+    pop_layer(mut ctx)
+    pop_clip(mut ctx)
+    assert is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, 20.0f32, 20.0f32))
+
+    // begin_frame resets leftover overflow counters cleanly.
+    let m: u32 = 0u32
+    while m < 25u32 {
+        push_layer(mut ctx, LAYER_DRAG)
+        m += 1u32
+    }
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    assert current_layer(ctx) == LAYER_BASE
+    push_layer(mut ctx, LAYER_POPOVER)
+    assert current_layer(ctx) == LAYER_POPOVER
+    pop_layer(mut ctx)
+    assert current_layer(ctx) == LAYER_BASE
+}
+
+test "compose audit begin_tooltip clamping multiline and degenerate viewports" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+    let ctx: UiContext = UiContext.new()
+
+    // Zero viewport emits zero tooltip instances and zeros last_tooltip_rect.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Seed", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assert ctx.last_tooltip_rect.w > 0.0f32
+
+    begin_frame(mut ctx, 0i32, 0i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    assert ctx.last_tooltip_rect.w == 0.0f32 && ctx.last_tooltip_rect.h == 0.0f32
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Hidden", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assert layer_inst_count(ctx, LAYER_TOOLTIP) == 0u32
+    assert ctx.last_tooltip_rect.w == 0.0f32 && ctx.last_tooltip_rect.h == 0.0f32
+
+    // Empty tooltip resets last_tooltip_rect.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "One", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assert ctx.last_tooltip_rect.w > 0.0f32
+    begin_tooltip(mut ctx)
+    end_tooltip(mut ctx)
+    assert ctx.last_tooltip_rect.w == 0.0f32 && ctx.last_tooltip_rect.h == 0.0f32
+
+    // NaN, +Inf, and -Inf anchors stay finite, snapped, and clamped inside [0, vw] x [0, vh].
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, nan, nan, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "NaN anchor", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let tn: marrow.Rect = ctx.last_tooltip_rect
+    assert ct_whole(tn.x) && ct_whole(tn.y) && ct_whole(tn.w) && ct_whole(tn.h)
+    assert tn.x >= 0.0f32 && tn.y >= 0.0f32 && tn.x + tn.w <= 320.0f32 && tn.y + tn.h <= 200.0f32
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, pinf, ninf, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Inf anchor", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let ti: marrow.Rect = ctx.last_tooltip_rect
+    assert ct_whole(ti.x) && ct_whole(ti.y)
+    assert ct_approx(ti.x + ti.w, 320.0f32, 0.01f32) || ti.x + ti.w <= 320.0f32
+    assert ti.x >= 0.0f32 && ti.y >= 0.0f32 && ti.y + ti.h <= 200.0f32
+
+    // Oversized tooltip clamps strictly inside a tiny 60x20 viewport.
+    begin_frame(mut ctx, 60i32, 20i32, 1.0f32, 30.0f32, 10.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "An extraordinarily long tooltip title line", 0xFFFFFFFFu32)
+    push_tooltip_line(mut ctx, "Second line", 0xFFFFFFFFu32)
+    push_tooltip_line(mut ctx, "Third line", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let ts: marrow.Rect = ctx.last_tooltip_rect
+    assert ts.x == 0.0f32 && ts.y == 0.0f32 && ts.w == 60.0f32 && ts.h == 20.0f32
+
+    // Embedded newline expands tooltip height by FONT_LINE_H and fractional cursor snaps.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 100.3f32, 50.7f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "LineA", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let r_one: marrow.Rect = ctx.last_tooltip_rect
+    assert ct_whole(r_one.x) && ct_whole(r_one.y)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "LineA\nLineB", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let r_two: marrow.Rect = ctx.last_tooltip_rect
+    assert ct_approx(r_two.h - r_one.h, FONT_LINE_H, 0.01f32)
+
+    // begin_tooltip_rect clamps oversized and sanitizes NaN/Inf/negative sizes.
+    begin_frame(mut ctx, 120i32, 80i32, 1.0f32, 110.4f32, 70.6f32, false, false, 0.0f32)
+    let b1: marrow.Rect = begin_tooltip_rect(mut ctx, "big", 200.0f32, 150.0f32)
+    assert b1.x == 0.0f32 && b1.y == 0.0f32 && b1.w == 120.0f32 && b1.h == 80.0f32
+    assert ctx.nodes[ctx.nodes.len() - 1u64].role == marrow.UiRole.Tooltip
+    pop_layer(mut ctx)
+    let b2: marrow.Rect = begin_tooltip_rect(mut ctx, "bad", nan, -5.0f32)
+    assert b2.w == 0.0f32 && b2.h == 0.0f32 && b2.x >= 0.0f32 && b2.y >= 0.0f32
+    pop_layer(mut ctx)
+
+    // end_tooltip at full layer stack preserves caller's top layer.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 40.0f32, 40.0f32, false, false, 0.0f32)
+    let li: u32 = 0u32
+    while li < 15u32 {
+        push_layer(mut ctx, LAYER_POPOVER)
+        li += 1u32
+    }
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Full stack", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assert current_layer(ctx) == LAYER_POPOVER
+}
+
+test "compose audit item_slot and slot UiRole.Slot and edge cases" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ctx: UiContext = UiContext.new()
+    register_icon_slot(mut ctx, 0u64, 1u16)
+    register_icon_slot(mut ctx, 99u64, ITEM_ATLAS_SLOTS)
+    register_icon_slot(mut ctx, 42u64, 3u16)
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 5.0f32, 5.0f32, true, true, 0.0f32)
+    // Invalid NaN/Inf/negative/zero rects emit 0 instances, do not hover, and do not request icons.
+    let e_nan: SlotEvent = item_slot(mut ctx, "s_nan", 77u64, 64i64, 0.5f32, 0.5f32, marrow.rect(nan, 0.0f32, 18.0f32, 18.0f32), true)
+    let e_neg: SlotEvent = item_slot(mut ctx, "s_neg", 78u64, 64i64, 0.5f32, 0.5f32, marrow.rect(0.0f32, 0.0f32, -18.0f32, 18.0f32), false)
+    let e_zero: SlotEvent = item_slot(mut ctx, "s_zero", 79u64, 64i64, 0.5f32, 0.5f32, marrow.rect(0.0f32, 0.0f32, 0.0f32, 18.0f32), true)
+    let e_inf: SlotEvent = item_slot(mut ctx, "s_inf", 80u64, 64i64, 0.5f32, 0.5f32, marrow.rect(pinf, 0.0f32, 18.0f32, 18.0f32), true)
+    assert !e_nan.hovered && !e_neg.hovered && !e_zero.hovered && !e_inf.hovered
+    assert ctx.inst_count == 0u32
+    assert ctx.missing_icons.len() == 0u64
+    assert ctx.hovered_ingredient == 0u64
+    assert ctx.nodes.len() == 4u64
+    let ni: u64 = 0u64
+    while ni < 4u64 {
+        assert ctx.nodes[ni].role == marrow.UiRole.Slot
+        assert !ctx.nodes[ni].visible
+        ni += 1u64
+    }
+
+    // item() with NaN and negative rects also emits 0 instances.
+    let st: marrow.ItemView = marrow.ItemView {
+        id: "minecraft:stone"
+        nbt_hash: 0u64
+        count: 64u32
+        max_damage: 100u32
+        damage: 25u32
+        cooldown01: 0.5f32
+        glint: false
+        is_fluid: false
+    }
+    item(mut ctx, "it_nan", st, marrow.rect(nan, 0.0f32, 16.0f32, 16.0f32))
+    item(mut ctx, "it_neg", st, marrow.rect(0.0f32, 0.0f32, -5.0f32, 16.0f32))
+    assert ctx.inst_count == 0u32
+
+    // Partially offscreen slot (-10, -10, 18, 18) hovers at (5, 5) but not at (-5, 5).
+    let off_r: marrow.Rect = marrow.rect(-10.0f32, -10.0f32, 18.0f32, 18.0f32)
+    let e_in: SlotEvent = item_slot(mut ctx, "s_off", 42u64, 1i64, nan, pinf, off_r, true)
+    assert e_in.hovered && ctx.hovered_ingredient == 42u64
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, -5.0f32, 5.0f32, false, false, 0.0f32)
+    let e_out: SlotEvent = item_slot(mut ctx, "s_off", 42u64, std.i64.MIN, 0.0f32, 0.0f32, off_r, true)
+    assert !e_out.hovered && ctx.hovered_ingredient == 0u64
+
+    // Fractional rect snaps to whole pixels with radius_px == 0.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 15.0f32, 25.0f32, false, false, 0.0f32)
+    let _e_frac: SlotEvent = item_slot(mut ctx, "s_frac", 42u64, 1i64, 0.5f32, 0.25f32, marrow.rect(10.3f32, 20.7f32, 18.0f32, 18.0f32), false)
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let ii: u64 = 0u64
+    while ii < ctx.inst_count.to_u64() {
+        let ir: marrow.Rect = ct_inst_rect(raw, ii)
+        assert ct_inst_radius(raw, ii) == 0u8
+        assert ct_whole(ir.x) && ct_whole(ir.y) && ct_whole(ir.w) && ct_whole(ir.h)
+        ii += 1u64
+    }
+    let json: str = encode_tree_json(ctx)
+    assert json.contains("\"role\":\"slot\"")
+
+    // slot() gesture actions and hovered_ingredient() update.
+    let sl_r: marrow.Rect = marrow.rect(40.0f32, 40.0f32, 18.0f32, 18.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    assert slot(mut ctx, "sl_a", st, sl_r) == marrow.SlotAction.PickupAll
+    assert hovered_ingredient(ctx) is .Some(_)
+    set_shift_down(mut ctx, true)
+    assert slot(mut ctx, "sl_b", st, sl_r) == marrow.SlotAction.QuickMove
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_right_click(mut ctx, true)
+    assert slot(mut ctx, "sl_c", st, sl_r) == marrow.SlotAction.PickupHalf
+    assert slot(mut ctx, "sl_bad", st, marrow.rect(nan, 0.0f32, 18.0f32, 18.0f32)) == marrow.SlotAction.None
+    ct_assert_all_finite_nodes(ctx)
+}
+
+test "compose audit input_placeholder utf8 caret truncation and clip hygiene" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ctx: UiContext = UiContext.new()
+
+    // truncate_text respects narrow budgets (< ellipsis width returns "") and non-finite scale.
+    let ell_w: f32 = measure_text("...", 1.0f32)
+    assert truncate_text("Hello", ell_w - 0.5f32, 1.0f32) == ""
+    assert truncate_text("Hello", ell_w, 1.0f32) == "..."
+    assert truncate_text("Hello", 100.0f32, pinf) == ""
+    assert truncate_text("Hello", 100.0f32, nan) == ""
+    assert truncate_text("Hello", nan, 1.0f32) == ""
+    let u_src: str = "café → ★ 🔥 end"
+    let w_step: f32 = 0.0f32
+    while w_step <= 90.0f32 {
+        let cut: str = truncate_text(u_src, w_step, 1.0f32)
+        assert measure_text(cut, 1.0f32) <= w_step + 0.001f32
+        w_step += 3.0f32
+    }
+
+    // Empty, tiny, negative, and NaN input rects emit 0 glyphs/carets and spend 0 clip slots.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _r0: str = input_placeholder(mut ctx, "i0", "abc", "ph", marrow.rect(nan, 10.0f32, 100.0f32, 20.0f32))
+    let _r1: str = input_placeholder(mut ctx, "i1", "abc", "ph", marrow.rect(10.0f32, 10.0f32, -20.0f32, 20.0f32))
+    let _r2: str = input_placeholder(mut ctx, "i2", "abc", "ph", marrow.rect(10.0f32, 10.0f32, 0.0f32, 20.0f32))
+    assert ctx.inst_count == 0u32
+    let _r3: str = input_placeholder(mut ctx, "i3", "abc", "ph", marrow.rect(10.0f32, 10.0f32, 4.0f32, 20.0f32))
+    let next_c: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32))
+    assert next_c == 1u8
+    pop_clip(mut ctx)
+
+    // Overflowing UTF-8 value in a narrow focused box preserves full string and keeps caret inside.
+    let box_r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 50.0f32, 20.0f32)
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    let long_u: str = "alpha café beta → ★ 🔥 omega"
+    let out_u: str = input_placeholder(mut ctx, "search", long_u, "Search...", box_r)
+    assert out_u == long_u
+    assert ctx.focused_id == "search"
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    // Last emitted instance is the focused caret rect (flags == 0, w == 1).
+    let last_r: marrow.Rect = ct_inst_rect(raw, ctx.inst_count.to_u64() - 1u64)
+    assert ct_inst_flags(raw, ctx.inst_count.to_u64() - 1u64) == 0u8
+    assert last_r.w == 1.0f32
+    assert last_r.x >= 12.0f32 && last_r.x + last_r.w <= 58.0f32
+    assert last_r.y >= 11.0f32 && last_r.y + last_r.h <= 29.0f32
+
+    // Sequential UTF-8 inject_text shortening (backspace-style) moves caret accurately and clears.
+    inject_text(mut ctx, "search", "café")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    let s1: str = input_placeholder(mut ctx, "search", long_u, "Search...", marrow.rect(10.0f32, 10.0f32, 140.0f32, 20.0f32))
+    assert s1 == "café"
+    assemble_layers(mut ctx)
+    let cx1: f32 = ct_inst_rect(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64() - 1u64).x
+    let expect_cx1: f32 = 13.0f32 + measure_text("café", 1.0f32)
+    assert ct_approx(cx1, expect_cx1, 0.01f32)
+
+    inject_text(mut ctx, "search", "")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    let s2: str = input_placeholder(mut ctx, "search", s1, "Search...", marrow.rect(10.0f32, 10.0f32, 140.0f32, 20.0f32))
+    assert s2 == ""
+    assemble_layers(mut ctx)
+    let cx2: f32 = ct_inst_rect(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64() - 1u64).x
+    assert ct_approx(cx2, 13.0f32, 0.01f32)
+
+    // Unfocused narrow box truncates long UTF-8 placeholder within inner width.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 300.0f32, 250.0f32, true, true, 0.0f32)
+    let _s3: str = input_placeholder(mut ctx, "search", "", "Search → café shaders...", marrow.rect(10.0f32, 10.0f32, 42.0f32, 20.0f32))
+    assert ctx.focused_id == ""
+    ct_assert_all_finite_instances(mut ctx)
+    let tj: str = encode_tree_json(ctx)
+    assert is_valid_json_balanced(tj)
+}
+
+test "compose audit nan inf negative rects and widget hygiene" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+    let huge: f32 = 3.0e38f32
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 400i32, 300i32, nan, 10.0f32, 10.0f32, true, true, nan)
+    assert ct_approx(ctx.gui_scale, 1.0f32, 0.001f32)
+    assert ctx.scroll_y == 0.0f32
+
+    // Regression: NaN rect origin must never intersect root clip and return hovered.
+    assert !is_hovered(ctx, marrow.rect(nan, 0.0f32, 100.0f32, 100.0f32))
+    assert !is_hovered(ctx, marrow.rect(0.0f32, nan, 100.0f32, 100.0f32))
+    assert !is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, nan, 100.0f32))
+    assert !is_hovered(ctx, marrow.rect(pinf, 0.0f32, 100.0f32, 100.0f32))
+    assert !is_hovered(ctx, marrow.rect(ninf, 0.0f32, pinf, 100.0f32))
+    assert !is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, -50.0f32, 50.0f32))
+
+    let bad_nan: marrow.Rect = marrow.rect(nan, nan, 80.0f32, 30.0f32)
+    let bad_inf: marrow.Rect = marrow.rect(pinf, ninf, 80.0f32, 30.0f32)
+    let bad_neg: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 80.0f32, -10.0f32)
+    let bad_ovf: marrow.Rect = marrow.rect(huge, 0.0f32, huge, 30.0f32)
+
+    rect_fill(mut ctx, bad_nan, COLOR_CRIMSON, 0u8)
+    rect_fill(mut ctx, bad_inf, COLOR_CRIMSON, 4u8)
+    rect_fill(mut ctx, bad_neg, COLOR_CRIMSON, 0u8)
+    rect_fill(mut ctx, bad_ovf, COLOR_CRIMSON, 0u8)
+    rect_border(mut ctx, bad_nan, COLOR_CRIMSON, 0u8, 1u8)
+    rect_border(mut ctx, bad_inf, COLOR_CRIMSON, 4u8, 1u8)
+    draw_gradient_rect(mut ctx, bad_nan, COLOR_CRIMSON, COLOR_INDIGO, 0u8)
+    draw_shadow(mut ctx, bad_nan, 0u8, 4.0f32, COLOR_CRIMSON)
+    draw_nine_slice(mut ctx, theme.SPR_PANEL_DARK, bad_nan, 0xFFFFFFFFu32)
+    draw_nine_slice_scaled(mut ctx, theme.SPR_PANEL_DARK, bad_nan, pinf, true, 0xFFFFFFFFu32)
+    draw_tiled_rect(mut ctx, theme.SPR_ARROW_FILL, bad_nan, 0.5f32, false, 0xFFFFFFFFu32)
+    draw_rich_text(mut ctx, "bad", nan, 10.0f32, 1.0f32, 0xFFFFFFFFu32, false)
+    draw_text_shadow(mut ctx, "bad", nan, 10.0f32, 1.0f32, 0xFFFFFFFFu32)
+    draw_text_shadow(mut ctx, "bad", 10.0f32, 10.0f32, pinf, 0xFFFFFFFFu32)
+    surface(
+        mut ctx,
+        bad_nan,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: COLOR_CRIMSON
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    text(mut ctx, "t_nan", "nope", nan, 10.0f32, COLOR_TEXT)
+    glyph_run(mut ctx, "g_nan", "nope", nan, 10.0f32, 0u8, 1.0f32, COLOR_TEXT, 0u8)
+
+    // Widgets with NaN origin or negative height must not teleport or emit sprites/labels.
+    assert !button(mut ctx, "b_nan", "Bad", bad_nan)
+    assert !tab(mut ctx, "tab_neg", "Tab", false, bad_neg)
+    assert !tab(mut ctx, "tab_nan", "Tab", false, bad_nan)
+    assert !compact_button(mut ctx, "cb_nan", "[+]", bad_nan)
+    let _p: bool = panel(mut ctx, "p_nan", "Title", bad_nan)
+    let _tg: bool = toggle(mut ctx, "tg_nan", "Opt", false, bad_nan)
+    let (lr_c, lr_h): (bool, bool) = list_row(mut ctx, "lr_nan", "Row", "1", true, bad_nan)
+    assert !lr_c && !lr_h
+    hud_plate(mut ctx, bad_nan)
+    inset_well(mut ctx, bad_nan)
+    scrollbar(mut ctx, bad_nan, 0i32, 5i32, 20i32)
+    let ext_pts: [f32; 2] = [-huge, huge]
+    plot(mut ctx, "pl_nan", ext_pts, bad_nan, COLOR_HEALTHY)
+    assert ctx.inst_count == 0u32
+
+    // Slider with NaN/Inf bounds always returns a finite value.
+    let sr: marrow.Rect = marrow.rect(10.0f32, 50.0f32, 100.0f32, 20.0f32)
+    assert std.f32.is_finite(slider(mut ctx, "s_hi_nan", "S", 0.5f32, 0.0f32, nan, sr))
+    assert std.f32.is_finite(slider(mut ctx, "s_lo_nan", "S", 0.5f32, nan, 10.0f32, sr))
+    assert std.f32.is_finite(slider(mut ctx, "s_inf", "S", 0.5f32, ninf, pinf, sr))
+    assert std.f32.is_finite(slider(mut ctx, "s_huge", "S", 0.0f32, -huge, huge, sr))
+
+    // register_exclusion rejects NaN/Inf/negative rects.
+    register_exclusion(mut ctx, bad_nan)
+    register_exclusion(mut ctx, bad_inf)
+    register_exclusion(mut ctx, bad_neg)
+    assert layout.ExclusionSet.len(exclusions(ctx)) == 0u32
+
+    // NaN mouse never hovers a valid rect.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, nan, nan, true, true, 0.0f32)
+    assert !is_hovered(ctx, marrow.rect(0.0f32, 0.0f32, 400.0f32, 300.0f32))
+    assert !button(mut ctx, "b_ok", "Ok", marrow.rect(0.0f32, 0.0f32, 100.0f32, 30.0f32))
+    ct_assert_all_finite_instances(mut ctx)
+    ct_assert_all_finite_nodes(ctx)
+    let json: str = encode_tree_json(ctx)
+    assert is_valid_json_balanced(json)
+}
+
+test "compose audit radius_px zero pixel snapping vs rounded" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let frac: marrow.Rect = marrow.rect(10.3f32, 20.7f32, 30.2f32, 40.8f32)
+
+    rect_fill(mut ctx, frac, COLOR_CRIMSON, 0u8)
+    rect_border(mut ctx, frac, COLOR_INDIGO, 0u8, 1u8)
+    draw_gradient_rect(mut ctx, frac, COLOR_CRIMSON, COLOR_INDIGO, 0u8)
+    surface(
+        mut ctx,
+        frac,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: COLOR_HEALTHY
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    // Sub-half-pixel sharp rect snaps to zero width and emits nothing.
+    rect_fill(mut ctx, marrow.rect(10.3f32, 20.7f32, 0.2f32, 10.0f32), COLOR_CRIMSON, 0u8)
+    assert ctx.inst_count == 4u32
+
+    // Rounded rects (radius_px > 0) keep exact fractional coordinates.
+    rect_fill(mut ctx, frac, COLOR_CRIMSON, 4u8)
+    rect_border(mut ctx, frac, COLOR_INDIGO, 4u8, 1u8)
+    draw_gradient_rect(mut ctx, frac, COLOR_CRIMSON, COLOR_INDIGO, 4u8)
+    assert ctx.inst_count == 7u32
+
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let r: marrow.Rect = ct_inst_rect(raw, i)
+        assert ct_inst_radius(raw, i) == 0u8
+        assert r.x == 10.0f32 && r.y == 21.0f32 && r.w == 30.0f32 && r.h == 41.0f32
+        i += 1u64
+    }
+    while i < 7u64 {
+        let r: marrow.Rect = ct_inst_rect(raw, i)
+        assert ct_inst_radius(raw, i) == 4u8
+        assert ct_approx(r.x, 10.3f32, 0.001f32) && ct_approx(r.y, 20.7f32, 0.001f32)
+        i += 1u64
+    }
+
+    // Collapsed 9-slice with fractional origin snaps to contiguous whole pixels summing to 5x20.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_nine_slice(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(10.4f32, 20.6f32, 5.0f32, 20.0f32), 0xFFFFFFFFu32)
+    assemble_layers(mut ctx)
+    let rn: [u8] = ctx.inst_bytes.view_of()
+    let area: f32 = 0.0f32
+    let ni: u64 = 0u64
+    while ni < ctx.inst_count.to_u64() {
+        let qr: marrow.Rect = ct_inst_rect(rn, ni)
+        assert ct_inst_radius(rn, ni) == 0u8
+        assert ct_whole(qr.x) && ct_whole(qr.y) && ct_whole(qr.w) && ct_whole(qr.h)
+        area += qr.w * qr.h
+        ni += 1u64
+    }
+    assert ct_approx(area, 100.0f32, 0.01f32)
+
+    // Tiled rect (horizontal & vertical) and rich text snap to whole pixels.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_tiled_rect(mut ctx, theme.SPR_ARROW_FILL, marrow.rect(10.4f32, 20.6f32, 24.0f32, 17.0f32), 0.33f32, false, 0xFFFFFFFFu32)
+    draw_tiled_rect(mut ctx, theme.SPR_FLAME_FILL, marrow.rect(40.4f32, 20.6f32, 14.0f32, 14.0f32), 0.33f32, true, 0xFFFFFFFFu32)
+    draw_rich_text(mut ctx, "A", 10.3f32, 20.7f32, 1.0f32, 0xFFFFFFFFu32, false)
+    assemble_layers(mut ctx)
+    let rt: [u8] = ctx.inst_bytes.view_of()
+    assert ctx.inst_count == 3u32
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let tr: marrow.Rect = ct_inst_rect(rt, ti)
+        assert ct_whole(tr.x) && ct_whole(tr.y) && ct_whole(tr.w) && ct_whole(tr.h)
+        ti += 1u64
+    }
+    let gr: marrow.Rect = ct_inst_rect(rt, 2u64)
+    assert gr.x == 10.0f32 && gr.y == 21.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_hot_compose_and_stacks(mut ctx: UiContext, nan: f32) -> bool {
+    let r: marrow.Rect = marrow.rect(10.3f32, 20.7f32, 48.0f32, 32.0f32)
+    let bad: marrow.Rect = marrow.rect(nan, 0.0f32, 20.0f32, 20.0f32)
+    let h: bool = is_hovered(ctx, r)
+    let _hb: bool = is_hovered(ctx, bad)
+    let li: u32 = 0u32
+    while li < 20u32 {
+        push_layer(mut ctx, LAYER_POPOVER)
+        li += 1u32
+    }
+    let ci: u32 = 0u32
+    while ci < 52u32 {
+        let _: u8 = push_clip(mut ctx, r)
+        ci += 1u32
+    }
+    let _: u8 = push_clip(mut ctx, marrow.rect(300.0f32, 300.0f32, 10.0f32, 10.0f32))
+    rect_fill(mut ctx, r, COLOR_CRIMSON, 0u8)
+    pop_clip(mut ctx)
+    rect_fill(mut ctx, r, COLOR_SURF1, 0u8)
+    rect_fill(mut ctx, bad, COLOR_CRIMSON, 0u8)
+    rect_border(mut ctx, r, COLOR_BORDER, 0u8, 1u8)
+    draw_gradient_rect(mut ctx, r, COLOR_SURF1, COLOR_SURF2, 0u8)
+    draw_shadow(mut ctx, r, 0u8, 3.0f32, 0x00000060u32)
+    draw_nine_slice(mut ctx, theme.SPR_PANEL_DARK, r, 0xFFFFFFFFu32)
+    draw_tiled_rect(mut ctx, theme.SPR_ARROW_FILL, r, 0.5f32, false, 0xFFFFFFFFu32)
+    register_exclusion(mut ctx, r)
+    register_exclusion(mut ctx, bad)
+    let pi: u32 = 0u32
+    while pi < 56u32 {
+        pop_clip(mut ctx)
+        pi += 1u32
+    }
+    let pl: u32 = 0u32
+    while pl < 24u32 {
+        pop_layer(mut ctx)
+        pl += 1u32
+    }
+    assemble_layers(mut ctx)
+    h
+}
+
+test "compose audit zero alloc hot path budget" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 20.0f32, 30.0f32, false, false, 0.0f32)
+    assert ct_hot_compose_and_stacks(mut ctx, nan)
+    assert current_layer(ctx) == LAYER_BASE
+    assert ctx.inst_count > 0u32
+    assert ctx.inst_bytes.len() == ctx.inst_count.to_u64() * UI_INSTANCE_BYTES
+}

@@ -16,6 +16,18 @@ pub const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
 pub const MAX_ARCHIVE_RATIO: u32 = 100u32
 
 priv const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const ZIP_FLAG_DATA_DESC: u16 = 0x0008u16
+priv const ZIP_FLAG_STRONG_ENC: u16 = 0x0040u16
+priv const ZIP_METHOD_STORED: u16 = 0u16
+priv const ZIP_METHOD_DEFLATE: u16 = 8u16
+priv const ZIP_SIG_LOCAL: u32 = 0x0403_4B50u32
+priv const ZIP_LOCAL_HDR_LEN: u64 = 30u64
+priv const ZIP_CD_HDR_LEN: u64 = 46u64
+priv const ZIP64_SENTINEL_U32: u32 = 0xFFFF_FFFFu32
+priv const UNIX_MODE_MASK: u32 = 0xF000u32
+priv const UNIX_MODE_DIR: u32 = 0x4000u32
+priv const UNIX_MODE_REG: u32 = 0x8000u32
+priv const U64_MAX_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 priv fn ascii_lower(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' {
@@ -89,30 +101,203 @@ priv fn has_versioned_so_ext(name: [u8]) -> bool {
 
 /// Returns `true` if `name` carries a forbidden precompiled binary extension
 /// (`.dll`, `.so`, `.so.<ver>`, `.dylib`, `.exe`, `.class`, `.jar`, or `.wasm`),
-/// compared ASCII case-insensitively.
+/// compared ASCII case-insensitively after trimming trailing `.` and `' '` bytes
+/// (which Windows strips on extraction).
 pub fn has_forbidden_binary_ext(name: [u8]) -> bool {
-    ends_with_ci(name, ".dll")
-        || ends_with_ci(name, ".so")
-        || has_versioned_so_ext(name)
-        || ends_with_ci(name, ".dylib")
-        || ends_with_ci(name, ".exe")
-        || ends_with_ci(name, ".class")
-        || ends_with_ci(name, ".jar")
-        || ends_with_ci(name, ".wasm")
+    let end: u64 = name.len()
+    while end > 0u64 && (name[end - 1u64] == '.' || name[end - 1u64] == ' ') {
+        end -= 1u64
+    }
+    let trimmed: [u8] = name[0u64..end]
+    ends_with_ci(trimmed, ".dll")
+        || ends_with_ci(trimmed, ".so")
+        || has_versioned_so_ext(trimmed)
+        || ends_with_ci(trimmed, ".dylib")
+        || ends_with_ci(trimmed, ".exe")
+        || ends_with_ci(trimmed, ".class")
+        || ends_with_ci(trimmed, ".jar")
+        || ends_with_ci(trimmed, ".wasm")
 }
 
-priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
+priv fn is_safe_archive_path(name: [u8]) -> bool {
+    if !zip.is_safe_rel_path(name) {
         return false
     }
+    let n: u64 = name.len()
+    let seg_start: u64 = 0u64
     let i: u64 = 0u64
-    while i < a.len() {
-        if a[i] != b[i] {
+    while i < n {
+        let c: u8 = name[i]
+        if c == 0x7Fu8 || c == ':' {
             return false
+        }
+        if c == '/' {
+            if i == seg_start {
+                return false
+            }
+            let last: u8 = name[i - 1u64]
+            if last == '.' || last == ' ' {
+                return false
+            }
+            seg_start = i + 1u64
         }
         i += 1u64
     }
+    if seg_start < n {
+        let tail_last: u8 = name[n - 1u64]
+        if tail_last == '.' || tail_last == ' ' {
+            return false
+        }
+    }
     true
+}
+
+priv fn normalize_archive_key(name: [u8], is_dir: bool) -> str {
+    let end: u64 = if is_dir && name.len() > 0u64 && name[name.len() - 1u64] == '/' {
+        name.len() - 1u64
+    } else {
+        name.len()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        b.push_byte(ascii_lower(name[i]))
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn validate_entry_limits_and_lfh(
+    raw: [u8],
+    e: zip.ZipEntry,
+    cd_name: [u8],
+    min_cd_off: u64,
+) -> u64 fails { ManifestError } {
+    if e.is_symlink || (e.flags & (ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG_ENC)) != 0u16 {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if e.method != ZIP_METHOD_STORED && e.method != ZIP_METHOD_DEFLATE {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    let unix_mode: u32 = (e.ext_attrs >> 16u32) & UNIX_MODE_MASK
+    if unix_mode != 0u32 {
+        if e.is_dir {
+            if unix_mode != UNIX_MODE_DIR {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
+        } else if unix_mode != UNIX_MODE_REG {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+    }
+    if e.is_dir {
+        if e.comp_size != 0u64 || e.uncomp_size != 0u64 {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+    } else if e.method == ZIP_METHOD_STORED {
+        if e.comp_size != e.uncomp_size {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+    }
+    if e.uncomp_size > 0u64 {
+        let ratio: u64 = MAX_ARCHIVE_RATIO.to_u64()
+        if e.comp_size == 0u64 {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        if e.comp_size <= U64_MAX_VAL / ratio && e.uncomp_size > e.comp_size * ratio {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+    }
+
+    let loff: u64 = e.local_hdr_off
+    if loff > min_cd_off || min_cd_off - loff < ZIP_LOCAL_HDR_LEN {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if wire.get_u32_le(raw, loff) != ZIP_SIG_LOCAL {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    let l_flags: u16 = wire.get_u16_le(raw, loff + 6u64)
+    let l_method: u16 = wire.get_u16_le(raw, loff + 8u64)
+    let l_crc: u32 = wire.get_u32_le(raw, loff + 14u64)
+    let l_comp32: u32 = wire.get_u32_le(raw, loff + 18u64)
+    let l_uncomp32: u32 = wire.get_u32_le(raw, loff + 22u64)
+    let l_name_len: u64 = wire.get_u16_le(raw, loff + 26u64).to_u64()
+    let l_extra_len: u64 = wire.get_u16_le(raw, loff + 28u64).to_u64()
+
+    if (l_flags & (ZIP_FLAG_ENCRYPTED | ZIP_FLAG_STRONG_ENC)) != 0u16 {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if (l_flags & ZIP_FLAG_DATA_DESC) != (e.flags & ZIP_FLAG_DATA_DESC) {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if l_method != e.method {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if l_comp32 == ZIP64_SENTINEL_U32 || l_uncomp32 == ZIP64_SENTINEL_U32 {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if (e.flags & ZIP_FLAG_DATA_DESC) == 0u16 {
+        if l_crc != e.crc32 || l_comp32.to_u64() != e.comp_size || l_uncomp32.to_u64() != e.uncomp_size {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+    }
+    let var_len: u64 = l_name_len + l_extra_len
+    if var_len > min_cd_off - loff - ZIP_LOCAL_HDR_LEN {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    if l_name_len != cd_name.len() {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    let l_name: [u8] = raw[loff + ZIP_LOCAL_HDR_LEN..loff + ZIP_LOCAL_HDR_LEN + l_name_len]
+    if !bytes_eq(l_name, cd_name) {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    let data_off: u64 = loff + ZIP_LOCAL_HDR_LEN + var_len
+    if e.comp_size > min_cd_off - data_off {
+        fail ManifestError.Syntax { line: 0u32 }
+    }
+    data_off + e.comp_size
+}
+
+priv fn sort_u64_asc(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u64(mut xs, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = xs[end]
+        xs[end] = xs[0u64]
+        xs[0u64] = tmp
+        sift_down_u64(mut xs, 0u64, end)
+    }
+}
+
+priv fn sift_down_u64(mut xs: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = if xs[root] < xs[left] { left } else { root }
+        let right: u64 = left + 1u64
+        if right < end && xs[swap_idx] < xs[right] {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = xs[root]
+        xs[root] = xs[swap_idx]
+        xs[swap_idx] = tmp
+        root = swap_idx
+    }
 }
 
 priv fn bytes_to_utf8_or_err(raw: [u8]) -> str fails { ManifestError } {
@@ -131,14 +316,18 @@ priv fn bytes_to_utf8_or_err(raw: [u8]) -> str fails { ManifestError } {
 /// root `marrow.blood` manifest.
 ///
 /// Opens `raw` via `zip.open_zip` with bounded entry count and uncompressed size,
-/// rejects unsafe/traversal paths, non-UTF-8 or duplicate entry names, Unix symlinks,
-/// encrypted entries, and precompiled binaries (`.dll`, `.so`, `.so.<ver>`, `.dylib`,
-/// `.exe`, `.class`, `.jar`, `.wasm`). Extracts and parses the root `marrow.blood`
-/// entry (checking CRC-32 and expansion ratio).
+/// verifies Local File Header parity, expansion ratio, and non-overlapping payload
+/// spans for every entry, rejects prepended polyglot bytes, unsafe/traversal paths,
+/// Windows-ambiguous trailing dots/spaces or colons, non-UTF-8 or case-insensitively
+/// duplicate entry names, file/directory path collisions, Unix symlinks and special
+/// files, encrypted or unsupported entries, and precompiled binaries (`.dll`, `.so`,
+/// `.so.<ver>`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`). Extracts, parses, and
+/// SemVer-validates the root `marrow.blood` entry (checking CRC-32 and expansion
+/// ratio).
 ///
 /// Fails with `ManifestError.MissingField { line: 0 }` when `marrow.blood` is absent,
 /// `ManifestError.Syntax { line: 0 }` for malformed/disallowed archives, or the exact
-/// `ManifestError` returned by `parse_manifest`.
+/// `ManifestError` returned by `parse_manifest` / `validate_dep_reqs`.
 pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError } {
     let arch: zip.ZipArchive = try {
         zip.open_zip(raw, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES)?
@@ -146,38 +335,89 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
         _ => fail ManifestError.Syntax { line: 0u32 },
     }
 
-    let seen: Set<str> = Set.new<str>()
-    let manifest_idx: Option<u64> = .None
     let n: u64 = arch.entries.len()
+    let min_cd_off: u64 = raw.len()
+    let mi: u64 = 0u64
+    while mi < n {
+        let e: zip.ZipEntry = arch.entries[mi]
+        if e.name_off < ZIP_CD_HDR_LEN {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let cd_rec_off: u64 = e.name_off - ZIP_CD_HDR_LEN
+        if cd_rec_off < min_cd_off {
+            min_cd_off = cd_rec_off
+        }
+        mi += 1u64
+    }
+
+    let seen_entries: Set<str> = Set.new<str>()
+    let seen_parents: Set<str> = Set.new<str>()
+    let file_keys: Vec<str> = Vec.with_capacity<str>(n)
+    let span_keys: Vec<u64> = Vec.with_capacity<u64>(n)
+    let span_ends: Vec<u64> = Vec.with_capacity<u64>(n)
+    let manifest_idx: Option<u64> = .None
     let i: u64 = 0u64
     while i < n {
         let e: zip.ZipEntry = arch.entries[i]
-        if e.is_symlink || (e.flags & ZIP_FLAG_ENCRYPTED) != 0u16 {
-            fail ManifestError.Syntax { line: 0u32 }
-        }
         let name: [u8] = zip.entry_name(raw, e)
-        if !zip.is_safe_rel_path(name) {
+        let data_end: u64 = validate_entry_limits_and_lfh(raw, e, name, min_cd_off)?
+        span_keys.push((e.local_hdr_off << 16u32) | i)
+        span_ends.push(data_end)
+        if !is_safe_archive_path(name) {
             fail ManifestError.Syntax { line: 0u32 }
-        }
-        let k: u64 = 0u64
-        while k < name.len() {
-            if name[k] == 0x7Fu8 {
-                fail ManifestError.Syntax { line: 0u32 }
-            }
-            k += 1u64
         }
         if !e.is_dir && has_forbidden_binary_ext(name) {
             fail ManifestError.Syntax { line: 0u32 }
         }
-        let name_str: str = bytes_to_utf8_or_err(name)?
-        if seen.contains(name_str) {
+        let _valid_utf8: str = bytes_to_utf8_or_err(name)?
+        let norm: str = normalize_archive_key(name, e.is_dir)
+        if norm.len() == 0u64 || seen_entries.contains(norm) {
             fail ManifestError.Syntax { line: 0u32 }
         }
-        let _ins: bool = seen.insert(move name_str)
-        if !e.is_dir && bytes_eq_slice(name, "marrow.blood") {
-            manifest_idx = .Some(i)
+        let _ins_e: bool = seen_entries.insert(norm.clone())
+        let scan: u64 = 0u64
+        while scan < norm.len() {
+            if norm.byte(scan) == '/' {
+                let parent: str = norm[0u64..scan].clone()
+                if !seen_parents.contains(parent) {
+                    let _ins_p: bool = seen_parents.insert(move parent)
+                }
+            }
+            scan += 1u64
+        }
+        if !e.is_dir {
+            file_keys.push(move norm)
+            if bytes_eq(name, "marrow.blood") {
+                manifest_idx = .Some(i)
+            }
         }
         i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < file_keys.len() {
+        if seen_parents.contains(file_keys[fi]) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        fi += 1u64
+    }
+
+    if n > 0u64 {
+        sort_u64_asc(mut span_keys)
+        let first_start: u64 = span_keys[0u64] >> 16u32
+        if first_start != 0u64 {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let prev_end: u64 = span_ends[span_keys[0u64] & 0xFFFFu64]
+        let si: u64 = 1u64
+        while si < n {
+            let cur_start: u64 = span_keys[si] >> 16u32
+            if cur_start < prev_end {
+                fail ManifestError.Syntax { line: 0u32 }
+            }
+            prev_end = span_ends[span_keys[si] & 0xFFFFu64]
+            si += 1u64
+        }
     }
 
     let idx: u64 = match manifest_idx {
@@ -191,5 +431,7 @@ pub fn validate_marrow_archive(raw: [u8]) -> ModManifest fails { ManifestError }
         _ => fail ManifestError.Syntax { line: 0u32 },
     }
     let manifest_src: str = bytes_to_utf8_or_err(manifest_bytes.view_of())?
-    parse_manifest(manifest_src)?
+    let parsed: ModManifest = parse_manifest(manifest_src)?
+    validate_dep_reqs(parsed)?
+    parsed
 }

@@ -2079,3 +2079,194 @@ test "sync_bridge_mod_timings_copies_last_us_and_traps_zero_alloc" {
         assert core.agent.mod_ids[0u64] == "sentinel"
     }
 }
+
+test "raw_ring_wrap_around_and_packet_head_of_line" {
+    provide { sys.SysC, RtC } {
+        let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+        defer RtC.mrt_free(cmd_addr)
+        let pkt_addr: u64 = RtC.mrt_alloc_zero(wire.PACKET_HALF_BYTES)
+        defer RtC.mrt_free(pkt_addr)
+
+        // Null and out-of-range wrapped cursors are rejected without mutation.
+        let empty: [u8; 0] = []
+        assert !raw_cmd_push(0u64, wire.CMD_CHAT, 0u16, empty)
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, wire.CMD_RING_DATA_BYTES)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "x")
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 0u64)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, wire.CMD_RING_DATA_BYTES)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "x")
+
+        // CmdRing wrap at tail == 16 writes CMD_WRAP with flags = 0, payload_len = 0,
+        // places the record at offset 0, and stores write_off = 24 in [0, data_bytes).
+        let tail16: u64 = wire.CMD_RING_DATA_BYTES - 16u64
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail16)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, tail16)
+        assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 3u16, "wrap-cmd-1")
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail16) == wire.CMD_WRAP
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail16 + 2u64) == 0u16
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail16 + 4u64) == 0u32
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 24u64
+        match test_pop_cmd(cmd_addr) {
+            .Some((op, fl, body)) => assert op == wire.CMD_CHAT && fl == 3u16 && body == "wrap-cmd-1",
+            .None => assert false,
+        }
+        assert raw_read_u64(cmd_addr + wire.RING_READ_OFF) == 24u64
+
+        // CmdRing wrap rejection when r == 0 or step >= r leaves write_off and tail untouched.
+        let tail8: u64 = wire.CMD_RING_DATA_BYTES - 8u64
+        raw_write_u32(cmd_addr + wire.RING_DATA_OFF + tail8, 0x1234_5678u32)
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail8)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 0u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "a")
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == tail8
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8) == 0x1234_5678u32
+        // Exact-fit at tail8 (step == 8) also rejects when r == 0 (next_w == r).
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, empty)
+        // With r == 16, step == 16 still rejects; empty exact-fit succeeds and wraps write_off to 0.
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 16u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "a")
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8) == 0x1234_5678u32
+        assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 9u16, empty)
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail8) == wire.CMD_CHAT
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 0u64
+
+        // CmdRing wrap at tail8 succeeds when r == 24 (> step 16), and non-wrap rejects w + step >= r.
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, tail8)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 24u64)
+        assert raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, "z")
+        assert raw_read_u16(cmd_addr + wire.RING_DATA_OFF + tail8) == wire.CMD_WRAP
+        assert raw_read_u32(cmd_addr + wire.RING_DATA_OFF + tail8 + 4u64) == 0u32
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 16u64
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, empty)
+
+        // PacketArena half-ring: null and out-of-range cursors rejected.
+        let ch_a: u64 = 0xAAAA_1111_2222_3333u64
+        let ch_b: u64 = 0xBBBB_4444_5555_6666u64
+        assert !raw_packet_push(0u64, ch_a, 1u32, empty)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, wire.PACKET_RING_DATA_BYTES)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
+        assert !raw_packet_push(pkt_addr, ch_a, 1u32, "x")
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 0u64)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, wire.PACKET_RING_DATA_BYTES)
+        assert !raw_packet_push(pkt_addr, ch_a, 1u32, "x")
+
+        // PacketArena wrap rejection at tail == 16 leaves sentinel slot untouched.
+        let ptail16: u64 = wire.PACKET_RING_DATA_BYTES - 16u64
+        raw_write_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64, 0xCAFE_BABEu32)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail16)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 0u64)
+        assert !raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
+        assert !raw_packet_push(pkt_addr, ch_a, 11u32, empty)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 24u64)
+        assert !raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == 0xCAFE_BABEu32
+
+        // Wrap write emits PACKET_WRAP_LEN sentinel with zeroed chan/sender; pop is head-of-line.
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail16)
+        assert raw_packet_push(pkt_addr, ch_a, 11u32, "hi-wrap")
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + ptail16) == 0u64
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 8u64) == 0u32
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == wire.PACKET_WRAP_LEN
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 24u64
+        assert raw_packet_push(pkt_addr, ch_b, 22u32, "second")
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 48u64
+
+        let out: [u8; 16] = [0u8; 16]
+        assert raw_packet_pop_channel(pkt_addr, ch_b, mut out) is .None
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == ptail16
+        match raw_packet_pop_channel(pkt_addr, ch_a, mut out) {
+            .Some((sender, plen)) => assert sender == 11u32 && plen == 7u32 && bytes_to_str(out[0u64..7u64]) == "hi-wrap",
+            .None => assert false,
+        }
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 24u64
+        match raw_packet_pop_channel(pkt_addr, ch_b, mut out) {
+            .Some((sender, plen)) => assert sender == 22u32 && plen == 6u32 && bytes_to_str(out[0u64..6u64]) == "second",
+            .None => assert false,
+        }
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 48u64
+
+        // PacketArena exact-fit at tail == 16 wraps both write_off and read_off to 0.
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, ptail16)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, ptail16)
+        assert raw_packet_push(pkt_addr, ch_a, 33u32, empty)
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 0u64
+        assert raw_read_u32(pkt_addr + wire.RING_DATA_OFF + ptail16 + 12u64) == 0u32
+        match raw_packet_pop_channel(pkt_addr, ch_a, mut out) {
+            .Some((sender, plen)) => assert sender == 33u32 && plen == 0u32,
+            .None => assert false,
+        }
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 0u64
+    }
+}
+
+test "runtime_host_key_mods_world_guards_and_clot_min_sections" {
+    provide { sys.SysC, RtC } {
+        // RuntimeHost.key_mods maps Right Alt (346) to MOD_ALT and L/R Super (343/347) to MOD_SUPER.
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.keys_down = bitmap_set(mut b.keys_down, 346u32, true)
+        std.hot.box_put<HostBridge>(bh, move b)
+        provide { RuntimeHost(bh) } { assert marrow.Host.key_mods() == marrow.MOD_ALT }
+
+        b = std.hot.box_take<HostBridge>(bh)
+        b.keys_down = bitmap_set(mut b.keys_down, 346u32, false)
+        b.keys_down = bitmap_set(mut b.keys_down, 343u32, true)
+        std.hot.box_put<HostBridge>(bh, move b)
+        provide { RuntimeHost(bh) } { assert marrow.Host.key_mods() == marrow.MOD_SUPER }
+
+        b = std.hot.box_take<HostBridge>(bh)
+        b.keys_down = bitmap_set(mut b.keys_down, 343u32, false)
+        b.keys_down = bitmap_set(mut b.keys_down, 347u32, true)
+        b.key_mods = marrow.MOD_SHIFT
+        std.hot.box_put<HostBridge>(bh, move b)
+        provide { RuntimeHost(bh) } { assert marrow.Host.key_mods() == (marrow.MOD_SHIFT | marrow.MOD_SUPER) }
+
+        // rt_sees_sky clamps lower Y at -2048 so i32::MIN returns promptly.
+        let st: marrow.SimState = marrow.SimState.new()
+        let di: u64 = rt_ensure_dim_idx(mut st, 0i32)
+        st.dims[di].blocks.insert(marrow.pack_block_pos(50i32, 319i32, 50i32), 1u32)
+        st.dims[di].blocks.insert(marrow.pack_block_pos(52i32, -2048i32, 52i32), 2u32)
+        st.dims[di].blocks.insert(marrow.pack_block_pos(20i32, 20i32, 20i32), 33u32)
+        assert rt_sees_sky(st, 0i32, 50i32, 319i32, 50i32)
+        assert !rt_sees_sky(st, 0i32, 50i32, 318i32, 50i32)
+        assert !rt_sees_sky(st, 0i32, 50i32, std.i32.MIN, 50i32)
+        assert rt_sees_sky(st, 0i32, 51i32, std.i32.MIN, 51i32)
+        assert !rt_sees_sky(st, 0i32, 52i32, -2049i32, 52i32)
+        assert rt_sees_sky(st, 0i32, 52i32, -2048i32, 52i32)
+
+        // rt_raycast rejects non-finite or out-of-range origins and overflowing dir len_sq.
+        let zd: f64 = 0.0f64
+        let nand: f64 = zd / zd
+        let infd: f64 = 1.0f64 / zd
+        let ninfd: f64 = -1.0f64 / zd
+        let fwd: marrow.Vec3d = marrow.Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }
+        let c: marrow.Vec3d = marrow.Vec3d { x: 18.5f64, y: 20.5f64, z: 20.5f64 }
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: nand, y: 0.0f64, z: 0.0f64 }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 0.0f64, y: infd, z: 0.0f64 }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: ninfd }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 1.0e9f64, y: 0.0f64, z: 0.0f64 }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 0.0f64, y: -1.0e9f64, z: 0.0f64 }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0e12f64 }, fwd, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, c, marrow.Vec3d { x: 1.0e200f64, y: 0.0f64, z: 0.0f64 }, 10.0f32) is .None
+        assert rt_raycast(st, 0i32, marrow.Vec3d { x: 9.99e8f64, y: 0.0f64, z: 0.0f64 }, fwd, 10.0f32) is .None
+        match rt_raycast(st, 0i32, c, fwd, 5.0f32) {
+            .Some(h) => assert h.block_id == 33u32 && h.x == 20i32 && h.y == 20i32 && h.z == 20i32,
+            .None => assert false,
+        }
+
+        // clot_section_bounds rejects sect_count < 10 (matching pack.verify_header).
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, "assets/t/a.txt", "ok")
+        let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+        let addr: u64 = test_alloc_copy(img.view_of())
+        defer RtC.mrt_free(addr)
+        assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .Some(_)
+        raw_write_u32(addr + 28u64, 9u32)
+        assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .None
+        raw_write_u32(addr + 28u64, 0u32)
+        assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .None
+        raw_write_u32(addr + 28u64, 17u32)
+        assert clot_section_bounds(addr, img.len(), pack.SECT_ASSET_VFS) is .None
+    }
+}

@@ -61,30 +61,57 @@ priv fn heap_pop(mut heap: Vec<u32>, mods: Vec<ModManifest>) -> Option<u32> {
 ///
 /// Dependencies always precede the mods that require them, and ties among ready
 /// mods are always broken by ascending `id` so `.clot` builds are byte-identical.
-/// Fails on duplicate mod IDs, missing dependencies, dependency cycles, or
-/// privileged host capabilities when `allow_host_caps` is `false`.
+/// Fails on empty/invalid or duplicate mod IDs, unknown capability or hook bits,
+/// missing dependencies, dependency cycles, or privileged host capabilities when
+/// `allow_host_caps` is `false`.
 pub fn solve_topo(mods: Vec<ModManifest>, allow_host_caps: bool) -> Vec<u32> fails { ManifestError } {
+    let allowed: u64 = if allow_host_caps { CAP_HOST_MASK } else { 0u64 }
+    solve_topo_with_allow_caps(mods, allowed)?
+}
+
+/// Computes a deterministic lexicographic Kahn topological ordering of `mods`,
+/// authorizing only the privileged host capability bits present in `root_allow_caps`.
+///
+/// Ignores each manifest's own `allow_caps` field so neither a dependency nor an
+/// embedded `.Pack` manifest can escalate privileges. Unassigned capability bits
+/// outside `CAP_VALID_MASK` always fail with `ManifestError.UnknownCap`, and
+/// unassigned hook bits outside `HOOK_VALID_MASK` fail with `ManifestError.Syntax`.
+pub fn solve_topo_with_allow_caps(mods: Vec<ModManifest>, root_allow_caps: u64) -> Vec<u32> fails { ManifestError } {
     let n: u64 = mods.len()
     let id_to_idx: Map<str, u32> = Map.new<str, u32>()
 
     let i: u64 = 0u64
     while i < n {
-        let existing: Option<u32> = id_to_idx.lookup(mods[i].id)
+        let mid: str = mods[i].id
+        if mid.len() == 0u64 {
+            fail ManifestError.MissingField { line: 0u32 }
+        }
+        if !is_safe_pkg_id(mid) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        let existing: Option<u32> = id_to_idx.lookup(mid)
         if existing.is_some() {
             fail ManifestError.DuplicateId { mod_idx: i.to_u32() }
         }
-        id_to_idx.insert(mods[i].id.clone(), i.to_u32())
+        id_to_idx.insert(mid.clone(), i.to_u32())
         i += 1u64
     }
 
-    if !allow_host_caps {
-        let c: u64 = 0u64
-        while c < n {
-            if has_host_caps(mods[c].caps_mask) {
-                fail ManifestError.HostCapDenied { mod_idx: c.to_u32() }
-            }
-            c += 1u64
+    let allowed_host: u64 = root_allow_caps & CAP_HOST_MASK
+    let c: u64 = 0u64
+    while c < n {
+        let cm: u64 = mods[c].caps_mask
+        if has_unknown_caps(cm) {
+            fail ManifestError.UnknownCap { line: 0u32 }
         }
+        let denied_host: u64 = (cm & CAP_HOST_MASK) & (~allowed_host)
+        if denied_host != 0u64 {
+            fail ManifestError.HostCapDenied { mod_idx: c.to_u32() }
+        }
+        if has_unknown_hooks(mods[c].hooks_mask) {
+            fail ManifestError.Syntax { line: 0u32 }
+        }
+        c += 1u64
     }
 
     let in_degree: Vec<u32> = Vec.filled<u32>(n, 0u32)

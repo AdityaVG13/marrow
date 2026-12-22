@@ -30,6 +30,7 @@ priv const SLOT_MODS: u32 = 2u32
 priv const SLOT_BRIDGE: u32 = 3u32
 
 priv const CLOT_HEADER_AND_DIR: u64 = 320u64
+priv const CLOT_MIN_SECTIONS: u64 = 10u64
 priv const CLOT_DIR_ENTRY_BYTES: u64 = 16u64
 priv const CLOT_ALIGN_SHIFT: u64 = 6u64
 priv const CLOT_ASSET_STRIDE: u64 = 32u64
@@ -951,6 +952,18 @@ pub fn raw_write_f64(addr: u64, v: f64) needs { sys.SysC } {
 }
 
 /// Pushes a single framed command directly into the off-heap `CmdRing` at `ring_addr`.
+///
+/// Uses wrapped byte offsets in `[0, wire.CMD_RING_DATA_BYTES)` (`[0, data_bytes)`) for
+/// `RING_WRITE_OFF` and `RING_READ_OFF`, matching `host/NativeRuntime.java` (`drainCommands`).
+/// Unlike `wire.cmd_push`, which stores monotonic offsets and sets `CMD_WRAP` `payload_len`
+/// to `tail - wire.CMD_HEADER_BYTES`, this writes `CMD_WRAP` with `flags = 0` and
+/// `payload_len = 0` when an 8-byte-aligned record crosses the tail (and at least
+/// `wire.CMD_HEADER_BYTES` remain), then places the record at data offset `0`.
+///
+/// Reserves `write_off == read_off` for empty, rejecting any push whose next offset would
+/// equal or pass `read_off`. A record ending flush at `data_bytes` omits `CMD_WRAP` and
+/// wraps `write_off` to `0`. Returns `false` without mutating the ring on a null `ring_addr`,
+/// oversized payload, out-of-range cursor (`>= data_bytes`), or insufficient free space.
 pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
     if ring_addr == 0u64 || payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
         return false
@@ -994,6 +1007,19 @@ pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> b
 }
 
 /// Pushes a single framed packet into one 128 KiB half-ring (`c2s` or `s2c`) of `PacketArena`.
+///
+/// Uses the wrapped byte-offset convention in `[0, wire.PACKET_RING_DATA_BYTES)`
+/// (`[0, data_bytes)`) shared with `raw_cmd_push` and `host/NativeRuntime.java` (unlike
+/// `wire.packet_push`, which stores monotonic offsets). Reserves `write_off == read_off` for
+/// empty, rejecting any push whose next offset would equal or pass `read_off`.
+///
+/// When an 8-byte-aligned packet crosses the tail and at least `wire.PACKET_HEADER_BYTES`
+/// (16 bytes) remain, writes a zeroed sentinel header with `payload_len = wire.PACKET_WRAP_LEN`
+/// at `write_off` before placing the packet at data offset `0`. When fewer than 16 bytes
+/// remain, no sentinel header is written. A packet ending flush at `data_bytes` omits the
+/// sentinel and wraps `write_off` to `0`. Returns `false` without mutating the half-ring on a
+/// null `half_addr`, oversized payload, out-of-range cursor (`>= data_bytes`), or insufficient
+/// free space.
 pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8]) -> bool needs { sys.SysC } {
     if half_addr == 0u64 || payload.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
         return false
@@ -1036,6 +1062,16 @@ pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8
 
 /// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
 /// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
+///
+/// Uses the wrapped byte-offset convention in `[0, wire.PACKET_RING_DATA_BYTES)`
+/// (`[0, data_bytes)`) shared with `raw_packet_push`, `raw_cmd_push`, and
+/// `host/NativeRuntime.java`. Skips `wire.PACKET_WRAP_LEN` sentinel headers by resetting the
+/// scan offset to `0` (up to 4 iterations per call).
+///
+/// Head-of-line: checks only the head packet and never scans past unrelated channels. If the
+/// head packet belongs to a different channel, returns `.None` without advancing
+/// `RING_READ_OFF` (even after skipping a wrap sentinel), so later queued packets for
+/// `want_channel` stay blocked until the head packet is drained.
 pub fn raw_packet_pop_channel(
     half_addr: u64,
     want_channel: u64,
@@ -1108,7 +1144,7 @@ pub fn clot_section_bounds(clot_addr: u64, clot_len: u64, sect_idx: u64) -> Opti
         return .None
     }
     let sect_count: u64 = raw_read_u32(clot_addr + 28u64).to_u64()
-    if sect_count > pack.MAX_SECTIONS || sect_idx >= sect_count {
+    if sect_count < CLOT_MIN_SECTIONS || sect_count > pack.MAX_SECTIONS || sect_idx >= sect_count {
         return .None
     }
     let total: u64 = raw_read_u64(clot_addr + 16u64)
