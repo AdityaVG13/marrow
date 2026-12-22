@@ -3232,3 +3232,123 @@ test "TargetPool.seed_from_main_to_slot seeds non-zero colortex slot and depth t
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+test "gbuffer TargetPool helpers allocate depth0/depth1 and full-res MRT FBO cleanly" {
+    let plan: TargetAllocPlan = TargetAllocPlan.empty()
+    plan.view_w = 640u32
+    plan.view_h = 360u32
+    plan.main_mask = 0x05u16
+    plan.widths[0] = 640u32
+    plan.heights[0] = 360u32
+    plan.widths[2] = 320u32
+    plan.heights[2] = 180u32
+    plan.scales[2] = (0.5f32, 0.5f32)
+
+    let plan_gb: TargetAllocPlan = TargetAllocPlan.empty()
+    plan_gb.view_w = 640u32
+    plan_gb.view_h = 360u32
+    ensure_gbuffer_alloc_plan(mut plan_gb)
+    assert plan_gb.main_mask == 1u16
+    assert plan_gb.depth_mask == (glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT)
+    assert plan_gb.widths[0] == 640u32 && plan_gb.heights[0] == 360u32
+    let vram_once: u64 = plan_gb.vram_bytes
+    ensure_gbuffer_alloc_plan(mut plan_gb)
+    assert plan_gb.vram_bytes == vram_once
+
+    let s = gl_api.mock_gl_new()
+    let pool: TargetPool = TargetPool.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert TargetPool.allocate_gpu(mut pool, plan)
+        let orig_c0: u32 = pool.main_tex[0]
+        assert pool.depthtex[0] == 0u32 && pool.depthtex[1] == 0u32
+        assert TargetPool.ensure_gbuffer_depth(mut pool, false)
+        assert pool.main_tex[0] == orig_c0
+        assert pool.depthtex[0] != 0u32 && pool.depthtex[1] != 0u32
+        let fbo: u32 = TargetPool.ensure_gbuffer_fbo(mut pool)
+        assert fbo != 0u32
+        assert TargetPool.ensure_gbuffer_fbo(mut pool) == fbo
+        // Half-res colortex2 must not be attached into the full-res gbuffer FBO.
+        let rec_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let i: u64 = 0u64
+            while i < st.mrt_fbos.len() {
+                if st.mrt_fbos[i].fbo == fbo {
+                    return st.mrt_fbos[i].color_count == 1u32
+                        && st.mrt_fbos[i].color_tex[0] == orig_c0
+                        && st.mrt_fbos[i].depth_tex == pool.depthtex[0]
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert rec_ok
+        TargetPool.destroy_gpu(mut pool)
+        assert pool.gbuffer_fbo == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassUniformCache caches marrow_TextureMatrix[8] and geometry matrices with zero lookup on upload" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let err_buf: [u8; 64] = [0u8; 64]
+        let p_geom: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        let p_idx0: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        let p_fs: u32 = gl_api.GlDispatch.compile_program("vs", "fs", mut err_buf)
+        assert p_geom != 0u32 && p_idx0 != 0u32 && p_fs != 0u32
+
+        gl_api.mock_gl_set_uniform_loc(s, p_geom, "marrow_TextureMatrix", 70i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_geom, "marrow_ModelViewMatrix", 71i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_geom, "marrow_ProjectionMatrix", 72i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_geom, "marrow_mvp", 73i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_geom, "marrow_ModelViewMatrixInverse", 74i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_idx0, "marrow_TextureMatrix[0]", 80i32)
+        gl_api.mock_gl_set_uniform_loc(s, p_fs, "marrow_TextureMatrix", 90i32)
+
+        let cg: PassUniformCache = PassUniformCache.query_for_program(p_geom, false)
+        assert cg.loc_texture_matrix == 70i32
+        assert cg.loc_model_view_matrix == 71i32
+        assert cg.loc_projection_matrix == 72i32
+        assert cg.loc_mvp == 73i32
+        assert cg.loc_model_view_matrix_inv == 74i32
+        assert PassUniformCache.has_geometry_matrices(cg)
+
+        let cg_copy: PassUniformCache = PassUniformCache.cloned(cg)
+        assert cg_copy.loc_texture_matrix == 70i32 && cg_copy.loc_mvp == 73i32
+
+        let c0: PassUniformCache = PassUniformCache.query_for_program(p_idx0, false)
+        assert c0.loc_texture_matrix == 80i32
+
+        // Fullscreen passes use `const mat4 marrow_TextureMatrix[8]` and skip querying it.
+        let cfs: PassUniformCache = PassUniformCache.query_for_program(p_fs, true)
+        assert cfs.loc_texture_matrix == -1i32
+
+        let q_before: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc)
+        gl_api.GlDispatch.use_program(p_geom)
+        let mats: [math.M4; 8] = [math.m4_identity(); 8]
+        mats[1].m[0] = 0.00390625f32
+        PassUniformCache.upload_texture_matrices(cg_copy, mats)
+        let id: math.M4 = math.m4_identity()
+        PassUniformCache.upload_geometry_matrices(cg_copy, id, id, id, id)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) == q_before
+
+        let tm_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut st: gl_api.MockGlState| -> bool {
+            let i: u64 = 0u64
+            while i < st.uniform_uploads.len() {
+                let up: gl_api.MockUniformUpload = st.uniform_uploads[i]
+                if up.loc == 70i32 && up.elem_count == 8i32 && up.floats.len() == 128u64 && up.floats[16u64] == 0.00390625f32 {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert tm_ok
+
+        gl_api.GlDispatch.delete_program(p_geom)
+        gl_api.GlDispatch.delete_program(p_idx0)
+        gl_api.GlDispatch.delete_program(p_fs)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

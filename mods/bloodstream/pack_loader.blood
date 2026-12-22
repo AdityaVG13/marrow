@@ -2164,15 +2164,7 @@ priv fn pl_strip_directive_comments(raw: [u8]) -> (str, bool) {
 
 priv fn pl_seed_builtin_pp_macros(mut env: Map<str, str>, eff_ver: u16) {
     let ver_u: u16 = if eff_ver < CORE_GLSL_DEFAULT_VERSION { CORE_GLSL_DEFAULT_VERSION } else { eff_ver }
-    env.insert("MC_VERSION", "12101")
-    env.insert("MC_GL_VERSION", "${ver_u}")
-    env.insert("MC_GLSL_VERSION", "${ver_u}")
-    env.insert("MC_RENDER_QUALITY", "1.0")
-    env.insert("MC_SHADOW_QUALITY", "1.0")
-    env.insert("MC_HAND_DEPTH", "0.125")
-    env.insert("MC_NORMAL_MAP", "1")
-    env.insert("MC_SPECULAR_MAP", "1")
-    env.insert("GL_core_profile", "1")
+    glsl.seed_builtin_macros(mut env, glsl.BuiltinMacroConfig.defaults(12101u32, ver_u.to_u32()))
 }
 
 priv fn pl_is_simple_numeric_or_bool(val: str) -> bool {
@@ -2671,6 +2663,7 @@ priv fn pl_refresh_graph_active_directives(mut graph: glsl.CompiledPassGraph, ef
     if gpu.parse_shadow_hw_filter_props(graph.props) is .Some(hwf) {
         new_consts.shadow_hardware_filtering = hwf
     }
+    pl_apply_shadow_prop_overrides(graph.props, mut new_consts)
     graph.colortex_formats = new_consts.colortex_formats
     graph.consts = move new_consts
     graph.used_colortex_mask = used_colortex
@@ -3118,6 +3111,9 @@ priv fn upgrade_compiled_graph(
             .Ok(u) => move u,
             .Err(d) => return .Err(move d),
         }
+        if graph.passes[pi].alpha_test is .Some(at_spec) {
+            f_up.source = glsl.inject_alpha_test(f_up.source, at_spec)
+        }
         upgraded_stages += 1u32
 
         let g_up: Option<UpgradedStage> = .None
@@ -3277,6 +3273,112 @@ priv fn upgrade_compiled_graph(
         buffer_objects: move buffer_objects,
         pass_scales: move pass_scales,
     })
+}
+
+priv fn pl_apply_shadow_prop_overrides(props: glsl.ShaderProps, mut out: glsl.ConstDirectives) {
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let k: str = props.extras[i].key
+        let v: str = props.extras[i].value.trim()
+        if k == "shadowMapResolution" {
+            if parse_u64_opt(v) is .Some(n) && n > 0u64 && n <= 16_384u64 {
+                out.shadow_map_resolution = n.to_i32()
+            }
+        } else if k == "shadowDistance" {
+            if parse_finite_f32_opt(v) is .Some(fv) && fv > 0.0f32 {
+                out.shadow_distance = fv
+            }
+        } else if k == "sunPathRotation" {
+            if parse_finite_f32_opt(v) is .Some(fv) {
+                out.sun_path_rotation = fv
+            }
+        } else if k == "shadowIntervalSize" {
+            if parse_finite_f32_opt(v) is .Some(fv) && fv > 0.0f32 {
+                out.shadow_interval_size = fv
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Summary of discovered concrete geometry passes and canonical 22-slot
+/// `ShaderGbufferBridge` stage resolution for a compiled shaderpack.
+@derive(Copy, Eq)
+pub struct GeometryStageSummary {
+    /// Total concrete `.Shadow` and `.Gbuffers` passes discovered in the pack.
+    pub unique_passes: u32
+    /// Number of concrete `.Shadow` passes discovered in the pack.
+    pub shadow_passes: u32
+    /// Number of concrete `.Gbuffers` passes discovered in the pack.
+    pub gbuffer_passes: u32
+    /// Number of canonical `ShaderGbufferBridge` bridge slots (`1..=5`, `10..=26`) resolved.
+    pub resolved_bridge_stages: u32
+    /// Number of resolved bridge slots matched directly by a concrete pass.
+    pub exact_bridge_stages: u32
+    /// Number of resolved bridge slots inherited through the OptiFine/Iris fallback chain.
+    pub fallback_bridge_stages: u32
+}
+
+/// Resolves `stage` to its concrete backing pass index in `pack.passes` using the canonical
+/// `glsl.stage_fallback_name` inheritance chain, or `.None` when no ancestor is present.
+pub fn resolve_geometry_pass_index(pack: CompiledZipPack, stage: str) -> Option<u32> {
+    let cur: str = stage.clone()
+    let hops: u32 = 0u32
+    while hops < 16u32 {
+        let i: u64 = 0u64
+        while i < pack.passes.len() {
+            let k: glsl.PassKind = pack.passes[i].kind
+            if (k == .Shadow || k == .Gbuffers) && pack.passes[i].stage == cur {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+        match glsl.stage_fallback_name(cur) {
+            .Some(parent) => cur = move parent,
+            .None => return .None,
+        }
+        hops += 1u32
+    }
+    .None
+}
+
+/// Summarizes concrete geometry passes and canonical `ShaderGbufferBridge` (`0..=26`)
+/// resolution counts for `pack`.
+pub fn summarize_geometry_stages(pack: CompiledZipPack) -> GeometryStageSummary {
+    let sh_cnt: u32 = 0u32
+    let gb_cnt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < pack.passes.len() {
+        if pack.passes[i].kind == .Shadow {
+            sh_cnt += 1u32
+        } else if pack.passes[i].kind == .Gbuffers {
+            gb_cnt += 1u32
+        }
+        i += 1u64
+    }
+    let exact_cnt: u32 = 0u32
+    let fb_cnt: u32 = 0u32
+    let sid: u32 = 1u32
+    while sid < glsl.STAGE_ID_TABLE_SIZE {
+        if glsl.bridge_id_to_stage_name(sid) is .Some(sname) {
+            if resolve_geometry_pass_index(pack, sname) is .Some(pidx) {
+                if pack.passes[pidx.to_u64()].stage == sname {
+                    exact_cnt += 1u32
+                } else {
+                    fb_cnt += 1u32
+                }
+            }
+        }
+        sid += 1u32
+    }
+    GeometryStageSummary {
+        unique_passes: sh_cnt + gb_cnt,
+        shadow_passes: sh_cnt,
+        gbuffer_passes: gb_cnt,
+        resolved_bridge_stages: exact_cnt + fb_cnt,
+        exact_bridge_stages: exact_cnt,
+        fallback_bridge_stages: fb_cnt,
+    }
 }
 
 /// Compiles an OptiFine/Iris shaderpack `.zip` archive via `glsl.compile_shaderpack_zip`

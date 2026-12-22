@@ -323,6 +323,8 @@ pub struct TargetPool {
     pub vram_bytes: u64,
     /// Lazy single-attachment FBO wrapping `main_tex[0]` for host-color seed blits (`0` until used).
     pub colortex0_fbo: u32,
+    /// Lazy MRT framebuffer attaching full-resolution `colortex0..N` and `depthtex0` (`0` until used).
+    pub gbuffer_fbo: u32,
     /// Cached wrapper FBO around bare host textures when `src_fbo == 0` (`0` until used).
     pub seed_src_fbo: u32,
     /// Host color texture attached to `seed_src_fbo` (never deleted by `TargetPool`).
@@ -361,6 +363,7 @@ pub fn TargetPool.new() -> TargetPool {
         allocated_shadow_mask: 0u8,
         vram_bytes: 0u64,
         colortex0_fbo: 0u32,
+        gbuffer_fbo: 0u32,
         seed_src_fbo: 0u32,
         seed_src_color: 0u32,
         seed_src_depth: 0u32,
@@ -1457,6 +1460,10 @@ pub fn TargetPool.destroy_gpu(mut pool: TargetPool) needs { gl_api.GlDispatch } 
         gl_api.GlDispatch.delete_fbo(pool.colortex0_fbo)
         pool.colortex0_fbo = 0u32
     }
+    if pool.gbuffer_fbo != 0u32 {
+        gl_api.GlDispatch.delete_fbo(pool.gbuffer_fbo)
+        pool.gbuffer_fbo = 0u32
+    }
     if pool.seed_src_fbo != 0u32 {
         gl_api.GlDispatch.delete_fbo(pool.seed_src_fbo)
         pool.seed_src_fbo = 0u32
@@ -1476,6 +1483,103 @@ pub fn TargetPool.destroy_gpu(mut pool: TargetPool) needs { gl_api.GlDispatch } 
     pool.allocated_depth_mask = 0u8
     pool.allocated_shadow_mask = 0u8
     pool.vram_bytes = 0u64
+}
+
+/// Ensures `plan` includes `depthtex0`, `depthtex1`, and at least `colortex0` when
+/// geometry gbuffer rendering is enabled, updating the VRAM accounting fields for any
+/// newly added targets.
+pub fn ensure_gbuffer_alloc_plan(mut plan: TargetAllocPlan) {
+    if plan.view_w == 0u32 || plan.view_h == 0u32 {
+        return
+    }
+    let want_depth: u8 = glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT
+    let missing_depth: u8 = want_depth & (0xFFu8 ^ plan.depth_mask)
+    if missing_depth != 0u8 {
+        let one_depth: u64 = pgr_tex_bytes(plan.view_w, plan.view_h, DEPTH_TARGET_BPP)
+        let added_depth: u64 = 0u64
+        if (missing_depth & glsl.DEPTH_TEX0_BIT) != 0u8 {
+            added_depth = std.u64.saturating_add(added_depth, one_depth)
+        }
+        if (missing_depth & glsl.DEPTH_TEX1_BIT) != 0u8 {
+            added_depth = std.u64.saturating_add(added_depth, one_depth)
+        }
+        plan.depth_mask = plan.depth_mask | missing_depth
+        plan.depth_vram_bytes = std.u64.saturating_add(plan.depth_vram_bytes, added_depth)
+        plan.vram_bytes = std.u64.saturating_add(plan.vram_bytes, added_depth)
+    }
+    if plan.main_mask == 0u16 {
+        let fmt: u16 = if plan.formats[0u64] == 0u16 { glsl.FMT_RGBA8 } else { plan.formats[0u64] }
+        plan.main_mask = 1u16
+        plan.formats[0u64] = fmt
+        plan.scales[0u64] = (1.0f32, 1.0f32)
+        plan.is_relative[0u64] = true
+        plan.widths[0u64] = plan.view_w
+        plan.heights[0u64] = plan.view_h
+        let c0_bytes: u64 = pgr_tex_bytes(plan.view_w, plan.view_h, colortex_format_bpp(fmt))
+        plan.colortex_vram_bytes = std.u64.saturating_add(plan.colortex_vram_bytes, c0_bytes)
+        plan.vram_bytes = std.u64.saturating_add(plan.vram_bytes, c0_bytes)
+    }
+}
+
+/// Allocates `depthtex0` and `depthtex1` (plus their helper `depth_fbo` wrappers) inside `pool`
+/// when missing, without disturbing any already-allocated `colortex` or `shadow` targets.
+/// Returns `true` when both `depthtex0` and `depthtex1` are live after the call.
+pub fn TargetPool.ensure_gbuffer_depth(
+    mut pool: TargetPool,
+    use_depth32f: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    if pool.view_w == 0u32 || pool.view_h == 0u32 {
+        return false
+    }
+    let one_depth: u64 = pgr_tex_bytes(pool.view_w, pool.view_h, DEPTH_TARGET_BPP)
+    let i: u64 = 0u64
+    while i < 2u64 {
+        if pool.depthtex[i] == 0u32 {
+            let dtex: u32 = pgr_create_depth_tex_fmt(pool.view_w, pool.view_h, use_depth32f, false)
+            if dtex == 0u32 {
+                return false
+            }
+            let no_colors: [u32; 0] = []
+            let dfbo: u32 = gl_api.GlDispatch.create_mrt_fbo(no_colors, dtex, 0i32)
+            if dfbo == 0u32 {
+                gl_api.GlDispatch.delete_tex2d(dtex)
+                return false
+            }
+            pool.depthtex[i] = dtex
+            pool.depth_fbo[i] = dfbo
+            pool.allocated_depth_mask = pool.allocated_depth_mask | (1u8 << i.to_u8())
+            pool.vram_bytes = std.u64.saturating_add(pool.vram_bytes, one_depth)
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Lazily creates and caches the primary geometry framebuffer (`pool.gbuffer_fbo`) attaching
+/// all allocated full-resolution `colortex0..7` `main` textures plus `depthtex0`.
+/// Returns `0` when no full-resolution color or depth attachment is allocated or creation fails.
+pub fn TargetPool.ensure_gbuffer_fbo(mut pool: TargetPool) -> u32 needs { gl_api.GlDispatch } {
+    if pool.gbuffer_fbo != 0u32 {
+        return pool.gbuffer_fbo
+    }
+    let colors: [u32; 8] = [0u32; 8]
+    let color_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let tex: u32 = pool.main_tex[i]
+        if tex != 0u32 && pool.widths[i] == pool.view_w && pool.heights[i] == pool.view_h {
+            colors[i] = tex
+            color_end = i + 1u64
+        }
+        i += 1u64
+    }
+    let depth_tex: u32 = pool.depthtex[0u64]
+    if color_end == 0u64 && depth_tex == 0u32 {
+        return 0u32
+    }
+    let fbo: u32 = gl_api.GlDispatch.create_mrt_fbo(colors[0u64..color_end], depth_tex, 0i32)
+    pool.gbuffer_fbo = fbo
+    fbo
 }
 
 /// Allocates the exact OpenGL textures and helper FBOs described by `plan` (no-op returning
@@ -3274,6 +3378,14 @@ pub struct PassUniformCache {
     pub loc_projection_matrix: i32,
     /// Cached uniform location for `marrow_mvp` (`-1` when absent).
     pub loc_mvp: i32,
+    /// Cached uniform location for `marrow_ModelViewMatrixInverse` (`-1` when absent).
+    pub loc_model_view_matrix_inv: i32,
+    /// Cached uniform location for `marrow_ProjectionMatrixInverse` (`-1` when absent).
+    pub loc_projection_matrix_inv: i32,
+    /// Cached uniform location for `marrow_mvp_inv` (`-1` when absent).
+    pub loc_mvp_inv: i32,
+    /// Cached uniform location for `marrow_TextureMatrix[8]` (`-1` when absent).
+    pub loc_texture_matrix: i32,
     /// Cached uniform location for `gbufferModelView` (`-1` when absent).
     pub loc_gbuffer_model_view: i32,
     /// Cached uniform location for `gbufferModelViewInverse` (`-1` when absent).
@@ -3412,6 +3524,10 @@ pub fn PassUniformCache.empty() -> PassUniformCache {
         loc_model_view_matrix: -1i32,
         loc_projection_matrix: -1i32,
         loc_mvp: -1i32,
+        loc_model_view_matrix_inv: -1i32,
+        loc_projection_matrix_inv: -1i32,
+        loc_mvp_inv: -1i32,
+        loc_texture_matrix: -1i32,
         loc_gbuffer_model_view: -1i32,
         loc_gbuffer_model_view_inv: -1i32,
         loc_gbuffer_projection: -1i32,
@@ -3490,10 +3606,19 @@ pub fn PassUniformCache.query_for_program(
     if prog == 0u32 {
         return c
     }
-    if is_fullscreen {
-        c.loc_model_view_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ModelViewMatrix")
-        c.loc_projection_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ProjectionMatrix")
-        c.loc_mvp = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_mvp")
+    c.loc_model_view_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ModelViewMatrix")
+    c.loc_projection_matrix = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ProjectionMatrix")
+    c.loc_mvp = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_mvp")
+    if !is_fullscreen {
+        c.loc_model_view_matrix_inv = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ModelViewMatrixInverse")
+        c.loc_projection_matrix_inv = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_ProjectionMatrixInverse")
+        c.loc_mvp_inv = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_mvp_inv")
+        let tm_loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "marrow_TextureMatrix")
+        c.loc_texture_matrix = if tm_loc >= 0i32 {
+            tm_loc
+        } else {
+            gl_api.GlDispatch.query_uniform_loc(prog, "marrow_TextureMatrix[0]")
+        }
     }
     c.loc_gbuffer_model_view = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferModelView")
     c.loc_gbuffer_model_view_inv = gl_api.GlDispatch.query_uniform_loc(prog, "gbufferModelViewInverse")
@@ -3616,6 +3741,158 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_screen_brightness >= 0i32
         || c.loc_thunder_strength >= 0i32
     c
+}
+
+/// Returns a deep copy of `c` including its cached custom uniform locations.
+pub fn PassUniformCache.cloned(c: PassUniformCache) -> PassUniformCache {
+    let clocs: Vec<i32> = Vec.with_capacity<i32>(c.custom_locs.len())
+    let i: u64 = 0u64
+    while i < c.custom_locs.len() {
+        clocs.push(c.custom_locs[i])
+        i += 1u64
+    }
+    let out: PassUniformCache = PassUniformCache.empty()
+    out.ubo_std_uniforms = c.ubo_std_uniforms
+    out.ubo_iris_uniforms = c.ubo_iris_uniforms
+    out.loc_model_view_matrix = c.loc_model_view_matrix
+    out.loc_projection_matrix = c.loc_projection_matrix
+    out.loc_mvp = c.loc_mvp
+    out.loc_model_view_matrix_inv = c.loc_model_view_matrix_inv
+    out.loc_projection_matrix_inv = c.loc_projection_matrix_inv
+    out.loc_mvp_inv = c.loc_mvp_inv
+    out.loc_texture_matrix = c.loc_texture_matrix
+    out.loc_gbuffer_model_view = c.loc_gbuffer_model_view
+    out.loc_gbuffer_model_view_inv = c.loc_gbuffer_model_view_inv
+    out.loc_gbuffer_projection = c.loc_gbuffer_projection
+    out.loc_gbuffer_projection_inv = c.loc_gbuffer_projection_inv
+    out.loc_gbuffer_prev_model_view = c.loc_gbuffer_prev_model_view
+    out.loc_gbuffer_prev_projection = c.loc_gbuffer_prev_projection
+    out.loc_shadow_model_view = c.loc_shadow_model_view
+    out.loc_shadow_projection = c.loc_shadow_projection
+    out.loc_shadow_model_view_inv = c.loc_shadow_model_view_inv
+    out.loc_shadow_projection_inv = c.loc_shadow_projection_inv
+    out.loc_sun_position = c.loc_sun_position
+    out.loc_moon_position = c.loc_moon_position
+    out.loc_shadow_light_position = c.loc_shadow_light_position
+    out.loc_up_position = c.loc_up_position
+    out.loc_camera_position = c.loc_camera_position
+    out.loc_prev_camera_position = c.loc_prev_camera_position
+    out.loc_fog_color = c.loc_fog_color
+    out.loc_sky_color = c.loc_sky_color
+    out.loc_entity_color = c.loc_entity_color
+    out.loc_view_size = c.loc_view_size
+    out.loc_frame_counter = c.loc_frame_counter
+    out.loc_world_time = c.loc_world_time
+    out.loc_world_day = c.loc_world_day
+    out.loc_is_eye_in_water = c.loc_is_eye_in_water
+    out.loc_moon_phase = c.loc_moon_phase
+    out.loc_view_width = c.loc_view_width
+    out.loc_view_height = c.loc_view_height
+    out.loc_aspect_ratio = c.loc_aspect_ratio
+    out.loc_frame_time = c.loc_frame_time
+    out.loc_frame_time_counter = c.loc_frame_time_counter
+    out.loc_near = c.loc_near
+    out.loc_far = c.loc_far
+    out.loc_rain_strength = c.loc_rain_strength
+    out.loc_wetness = c.loc_wetness
+    out.loc_night_vision = c.loc_night_vision
+    out.loc_blindness = c.loc_blindness
+    out.loc_darkness_factor = c.loc_darkness_factor
+    out.loc_sun_angle = c.loc_sun_angle
+    out.loc_shadow_angle = c.loc_shadow_angle
+    out.loc_eye_altitude = c.loc_eye_altitude
+    out.loc_center_depth_smooth = c.loc_center_depth_smooth
+    out.loc_fog_start = c.loc_fog_start
+    out.loc_fog_end = c.loc_fog_end
+    out.loc_marrow_fog_color = c.loc_marrow_fog_color
+    out.loc_marrow_fog_density = c.loc_marrow_fog_density
+    out.loc_marrow_fog_start = c.loc_marrow_fog_start
+    out.loc_marrow_fog_end = c.loc_marrow_fog_end
+    out.loc_marrow_fog_scale = c.loc_marrow_fog_scale
+    out.loc_alpha_test_ref = c.loc_alpha_test_ref
+    out.loc_eye_brightness = c.loc_eye_brightness
+    out.loc_eye_brightness_smooth = c.loc_eye_brightness_smooth
+    out.loc_texel_size = c.loc_texel_size
+    out.loc_screen_brightness = c.loc_screen_brightness
+    out.loc_thunder_strength = c.loc_thunder_strength
+    out.loc_held_item_id = c.loc_held_item_id
+    out.loc_held_block_light_value = c.loc_held_block_light_value
+    out.loc_held_item_id2 = c.loc_held_item_id2
+    out.loc_held_block_light_value2 = c.loc_held_block_light_value2
+    out.loc_dimension_id = c.loc_dimension_id
+    out.loc_entity_id = c.loc_entity_id
+    out.has_frame_uniforms = c.has_frame_uniforms
+    out.has_float_uniforms = c.has_float_uniforms
+    out.custom_locs = move clocs
+    out.has_custom_uniforms = c.has_custom_uniforms
+    out
+}
+
+/// Returns `true` when `c` has at least one active geometry compatibility matrix or
+/// `marrow_TextureMatrix[8]` uniform location.
+pub fn PassUniformCache.has_geometry_matrices(c: PassUniformCache) -> bool {
+    c.loc_texture_matrix >= 0i32
+        || c.loc_model_view_matrix >= 0i32
+        || c.loc_projection_matrix >= 0i32
+        || c.loc_mvp >= 0i32
+        || c.loc_model_view_matrix_inv >= 0i32
+        || c.loc_projection_matrix_inv >= 0i32
+        || c.loc_mvp_inv >= 0i32
+}
+
+/// Uploads `marrow_TextureMatrix[8]` (8 column-major `4x4` matrices, `128` floats) to
+/// `c.loc_texture_matrix` on the currently bound program via `GlDispatch.uniform_mat4fv`
+/// with zero heap allocations. No-op when `c.loc_texture_matrix < 0`.
+pub fn PassUniformCache.upload_texture_matrices(
+    c: PassUniformCache,
+    mats: [math.M4; 8],
+) needs { gl_api.GlDispatch } {
+    if c.loc_texture_matrix < 0i32 {
+        return
+    }
+    let flat: [f32; 128] = [0.0f32; 128]
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        let base: u64 = mi * 16u64
+        let k: u64 = 0u64
+        while k < 16u64 {
+            flat[base + k] = mats[mi].m[k]
+            k += 1u64
+        }
+        mi += 1u64
+    }
+    gl_api.GlDispatch.uniform_mat4fv(c.loc_texture_matrix, flat)
+}
+
+/// Uploads geometry compatibility matrices (`marrow_ModelViewMatrix`, `marrow_ProjectionMatrix`,
+/// `marrow_mvp`, and their inverses) to cached locations on the currently bound program.
+pub fn PassUniformCache.upload_geometry_matrices(
+    c: PassUniformCache,
+    mv: math.M4,
+    proj: math.M4,
+    mv_inv: math.M4,
+    proj_inv: math.M4,
+) needs { gl_api.GlDispatch } {
+    if c.loc_model_view_matrix >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_model_view_matrix, mv.m)
+    }
+    if c.loc_projection_matrix >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_projection_matrix, proj.m)
+    }
+    if c.loc_mvp >= 0i32 {
+        let mvp: math.M4 = math.m4_mul(proj, mv)
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_mvp, mvp.m)
+    }
+    if c.loc_model_view_matrix_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_model_view_matrix_inv, mv_inv.m)
+    }
+    if c.loc_projection_matrix_inv >= 0i32 {
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_projection_matrix_inv, proj_inv.m)
+    }
+    if c.loc_mvp_inv >= 0i32 {
+        let mvp_inv: math.M4 = math.m4_mul(mv_inv, proj_inv)
+        gl_api.GlDispatch.uniform_mat4fv(c.loc_mvp_inv, mvp_inv.m)
+    }
 }
 
 /// Returns `true` when `c` has at least one active fullscreen compatibility matrix location.

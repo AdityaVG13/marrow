@@ -18,6 +18,19 @@ priv const PR_GL_LINEAR: i32 = 0x2601i32
 priv const PR_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
 priv const PR_GL_REPEAT: i32 = 0x2901i32
 priv const PR_GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703i32
+priv const PR_MAX_TRIM_LOG_BYTES: u64 = 240u64
+
+/// Number of dense `stage_programs` slots aligned with `glsl.STAGE_ID_TABLE_SIZE` (`27`).
+pub const PR_STAGE_TABLE_SIZE: u64 = 27u64
+
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: gbuffer geometry pipeline is active and ready.
+pub const PR_FLAG_GBUFFER_READY: u8 = 1u8
+
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: shadow geometry program and `shadow_fbo` are ready.
+pub const PR_FLAG_SHADOW_READY: u8 = 2u8
+
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: `depthtex1` depth snapshot texture is allocated.
+pub const PR_FLAG_DEPTHTEX1_READY: u8 = 4u8
 
 // Custom `uniform.*` / `variable.*` bytecode evaluator (parsed once in `init`, zero per-frame
 // string parsing or heap allocation, matching OptiFine/Iris `shaders.properties` expressions).
@@ -1856,8 +1869,40 @@ pub struct PassGraphRuntime {
     priv gbuf_writes_colortex0: bool
     priv post_gbuf_reads_c0_first: bool
     priv scratch_layout_units: Vec<u32>
+    /// Explicit opt-in guard enabling live `gbuffers_*` and `shadow` stage export (default `false`).
+    /// Preserved across `destroy` and `init` so callers or config can toggle it before pack load.
+    pub gbuffers_enabled: bool
+    /// `true` only when `ready`, `gbuffers_enabled`, `gbuffers_terrain` linked, and `gbuffer_fbo > 0`.
+    pub gbuffer_ready: bool
+    /// Bitmask of active geometry readiness flags (`PR_FLAG_*`).
+    pub gbuffer_flags: u8
+    /// Primary geometry framebuffer handle attaching `colortex0..N` and `depthtex0` (`0` when absent).
+    pub gbuffer_fbo: u32
+    /// Active shadow framebuffer handle (`0` when absent).
+    pub shadow_fbo: u32
+    /// Active pre-translucent depth snapshot texture handle `depthtex1` (`0` when absent).
+    pub depthtex1: u32
+    /// Exported linked OpenGL program handles indexed by `glsl.STAGE_ID_*` (`0..=26`).
+    /// All entries stay `0` unless `gbuffer_ready` is `true`.
+    pub stage_programs: [u32; 27]
+    /// Shadow texel snapping interval from `shadowIntervalSize` (default `2.0`).
+    pub shadow_interval_size: f32
+    /// Whether hardware PCF shadow filtering (`shadowHardwareFiltering`) is enabled.
+    pub shadow_hardware_filtering: bool
+    /// Single-line `INFO` messages recorded when optional geometry stages fall back during `init`.
+    pub init_logs: Vec<str>
+    /// Number of optional geometry stages that failed GL compile/link and fell back during `init`.
+    pub geom_failed_stages: u32
+    priv resolved_stage_programs: [u32; 27]
+    priv resolved_stage_pass_idx: [i32; 27]
+    priv terrain_stage_linked: bool
+    priv pass_owns_program: Vec<bool>
+    priv pass_has_alpha_ref: Vec<bool>
+    priv pass_alpha_ref: Vec<f32>
+    priv tex_matrices: [math.M4; 8]
     priv msfu_frame: Option<gpu.StdUniformFrame>
     priv msfu_pending: bool
+    priv msfu_geom_uploaded: bool
     priv dimension_id: i32
 }
 
@@ -1924,25 +1969,60 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         gbuf_writes_colortex0: false,
         post_gbuf_reads_c0_first: false,
         scratch_layout_units: Vec.new<u32>(),
+        gbuffers_enabled: false,
+        gbuffer_ready: false,
+        gbuffer_flags: 0u8,
+        gbuffer_fbo: 0u32,
+        shadow_fbo: 0u32,
+        depthtex1: 0u32,
+        stage_programs: [0u32; 27],
+        shadow_interval_size: 2.0f32,
+        shadow_hardware_filtering: false,
+        init_logs: Vec.new<str>(),
+        geom_failed_stages: 0u32,
+        resolved_stage_programs: [0u32; 27],
+        resolved_stage_pass_idx: [-1i32; 27],
+        terrain_stage_linked: false,
+        pass_owns_program: Vec.new<bool>(),
+        pass_has_alpha_ref: Vec.new<bool>(),
+        pass_alpha_ref: Vec.new<f32>(),
+        tex_matrices: [math.m4_identity(); 8],
         msfu_frame: .None,
         msfu_pending: false,
+        msfu_geom_uploaded: false,
         dimension_id: 0i32,
     }
 }
 
 /// Releases all OpenGL programs, owned pass FBOs, shadow samplers, fullscreen VAO, and `pool` resources.
 /// Safe to call repeatedly or before `init`. Preserves `rt.last_error`.
+priv fn pr_contains_u32(xs: [u32], val: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
+    let deleted_progs: Vec<u32> = Vec.with_capacity<u32>(rt.passes.len())
+    let deleted_fbos: Vec<u32> = Vec.with_capacity<u32>(rt.passes.len())
     let i: u64 = 0u64
     while i < rt.passes.len() {
         let prog: u32 = rt.passes[i].program
         let fbo: u32 = rt.passes[i].fbo
-        let owns: bool = rt.passes[i].owns_fbo
-        if prog != 0u32 {
+        let owns_fbo: bool = rt.passes[i].owns_fbo
+        let owns_prog: bool = if i < rt.pass_owns_program.len() { rt.pass_owns_program[i] } else { true }
+        if prog != 0u32 && owns_prog && !pr_contains_u32(deleted_progs.view_of(), prog) {
             gl_api.GlDispatch.delete_program(prog)
+            deleted_progs.push(prog)
         }
-        if owns && fbo != 0u32 {
+        if owns_fbo && fbo != 0u32 && !pr_contains_u32(deleted_fbos.view_of(), fbo) {
             gl_api.GlDispatch.delete_fbo(fbo)
+            deleted_fbos.push(fbo)
         }
         i += 1u64
     }
@@ -2019,8 +2099,25 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.gbuf_writes_colortex0 = false
     rt.post_gbuf_reads_c0_first = false
     rt.scratch_layout_units.clear()
+    rt.gbuffer_ready = false
+    rt.gbuffer_flags = 0u8
+    rt.gbuffer_fbo = 0u32
+    rt.shadow_fbo = 0u32
+    rt.depthtex1 = 0u32
+    rt.stage_programs = [0u32; 27]
+    rt.shadow_interval_size = 2.0f32
+    rt.shadow_hardware_filtering = false
+    rt.init_logs.clear()
+    rt.geom_failed_stages = 0u32
+    rt.resolved_stage_programs = [0u32; 27]
+    rt.resolved_stage_pass_idx = [-1i32; 27]
+    rt.terrain_stage_linked = false
+    rt.pass_owns_program.clear()
+    rt.pass_has_alpha_ref.clear()
+    rt.pass_alpha_ref.clear()
     rt.msfu_frame = .None
     rt.msfu_pending = false
+    rt.msfu_geom_uploaded = false
     rt.dimension_id = 0i32
 }
 
@@ -2638,6 +2735,180 @@ priv fn fail_rt_init(mut rt: PassGraphRuntime, move diag: StageDiagnostic) -> Re
     .Err(move diag)
 }
 
+priv fn pr_trim_single_line_err(raw: str) -> str {
+    let bytes: [u8] = raw.trim()
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return "compile/link failed"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n > PR_MAX_TRIM_LOG_BYTES { PR_MAX_TRIM_LOG_BYTES + 3u64 } else { n })
+    let i: u64 = 0u64
+    let prev_ws: bool = false
+    while i < n && out.len() < PR_MAX_TRIM_LOG_BYTES {
+        let c: u8 = bytes[i]
+        if c == 10u8 || c == 13u8 || c == 9u8 || c == 32u8 {
+            if !prev_ws && out.len() > 0u64 {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else if c >= 0x20u8 && c != 0x7Fu8 {
+            out.push_byte(c)
+            prev_ws = false
+        }
+        i += 1u64
+    }
+    if i < n {
+        out.push_str("...")
+    }
+    let res: str = std.text.from_utf8_lossy(out.view_of()).trim().clone()
+    if res.is_empty() { "compile/link failed" } else { move res }
+}
+
+priv fn pr_opt_geom_matches(a: Option<UpgradedStage>, b: Option<UpgradedStage>) -> bool {
+    match a {
+        .None => match b {
+            .None => true,
+            .Some(bs) => bs.source.is_empty(),
+        },
+        .Some(ast) => match b {
+            .None => ast.source.is_empty(),
+            .Some(bs) => {
+                if ast.source.is_empty() && bs.source.is_empty() {
+                    true
+                } else {
+                    !ast.file_path.is_empty()
+                        && ast.file_path == bs.file_path
+                        && ast.source == bs.source
+                }
+            },
+        },
+    }
+}
+
+priv fn pr_find_matching_compiled_pass(
+    pack: CompiledZipPack,
+    passes: Vec<CompiledPassGpu>,
+    owns_prog: Vec<bool>,
+    pi: u64,
+) -> Option<u64> {
+    let vp: str = pack.passes[pi].vertex.file_path
+    let fp: str = pack.passes[pi].fragment.file_path
+    if vp.is_empty() || fp.is_empty() {
+        return .None
+    }
+    let vs: str = pack.passes[pi].vertex.source
+    let fs: str = pack.passes[pi].fragment.source
+    let is_fs: bool = pack.passes[pi].is_fullscreen
+    let j: u64 = 0u64
+    while j < passes.len() && j < pi {
+        let is_owner: bool = if j < owns_prog.len() { owns_prog[j] } else { true }
+        if is_owner
+            && passes[j].program != 0u32
+            && pack.passes[j].is_fullscreen == is_fs
+            && pack.passes[j].vertex.file_path == vp
+            && pack.passes[j].fragment.file_path == fp
+            && pack.passes[j].vertex.source == vs
+            && pack.passes[j].fragment.source == fs
+            && pr_opt_geom_matches(pack.passes[j].geometry, pack.passes[pi].geometry)
+        {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn pr_clone_cached_bindings(xs: Vec<CachedPassBinding>) -> Vec<CachedPassBinding> {
+    let out: Vec<CachedPassBinding> = Vec.with_capacity<CachedPassBinding>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(CachedPassBinding {
+            name: xs[i].name.clone(),
+            slot: xs[i].slot,
+            is_ubo: xs[i].is_ubo,
+            is_shadow_compare: xs[i].is_shadow_compare,
+            cached_loc: xs[i].cached_loc,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn pr_clone_layout_shadows(xs: Vec<LayoutShadowUnit>) -> Vec<LayoutShadowUnit> {
+    let out: Vec<LayoutShadowUnit> = Vec.with_capacity<LayoutShadowUnit>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn pr_clone_custom_binds(xs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn pr_find_linked_geom_pass(passes: Vec<CompiledPassGpu>, stage: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < passes.len() {
+        let k: glsl.PassKind = passes[i].kind
+        if (k == .Shadow || k == .Gbuffers) && passes[i].program != 0u32 && passes[i].stage == stage {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pr_resolve_linked_geom_pass(passes: Vec<CompiledPassGpu>, stage: str) -> Option<u64> {
+    let cur: str = stage.clone()
+    let hops: u32 = 0u32
+    while hops < 16u32 {
+        if pr_find_linked_geom_pass(passes, cur) is .Some(idx) {
+            return .Some(idx)
+        }
+        match glsl.stage_fallback_name(cur) {
+            .Some(parent) => cur = move parent,
+            .None => return .None,
+        }
+        hops += 1u32
+    }
+    .None
+}
+
+priv fn pr_sync_geometry_exports(mut rt: PassGraphRuntime) {
+    let ready: bool = rt.ready && rt.gbuffers_enabled && rt.terrain_stage_linked && rt.gbuffer_fbo > 0u32
+    rt.gbuffer_ready = ready
+    if ready {
+        rt.stage_programs = rt.resolved_stage_programs
+        let flags: u8 = PR_FLAG_GBUFFER_READY
+        if rt.stage_programs[glsl.STAGE_ID_SHADOW.to_u64()] > 0u32 && rt.shadow_fbo > 0u32 {
+            flags = flags | PR_FLAG_SHADOW_READY
+        }
+        if rt.depthtex1 > 0u32 {
+            flags = flags | PR_FLAG_DEPTHTEX1_READY
+        }
+        rt.gbuffer_flags = flags
+    } else {
+        rt.stage_programs = [0u32; 27]
+        rt.gbuffer_flags = 0u8
+    }
+}
+
+priv fn pr_flush_init_logs_to_state(mut st: BloodstreamState) {
+    let i: u64 = 0u64
+    while i < st.pass_rt.init_logs.len() {
+        bs_as_push_log(mut st, BS_AS_LOG_INFO, st.pass_rt.init_logs[i].clone())
+        i += 1u64
+    }
+}
+
 /// Initializes `rt` for `pack` at viewport `(view_w, view_h)`: allocates render targets via
 /// `gpu.TargetPool.allocate_gpu`, compiles and links every pass's upgraded GLSL Core program,
 /// applies preserved `layout(binding = N)` and standard sampler/UBO bindings, and creates
@@ -2686,7 +2957,19 @@ pub fn PassGraphRuntime.init(
         .Some(v) => v,
         .None => pack.graph.consts.shadow_hardware_filtering,
     }
+    let has_any_gbuffer: bool = false
+    let gi_scan: u64 = 0u64
+    while gi_scan < pack.passes.len() {
+        if pack.passes[gi_scan].kind == .Gbuffers {
+            has_any_gbuffer = true
+            break
+        }
+        gi_scan += 1u64
+    }
     let alloc_plan: gpu.TargetAllocPlan = gpu.compute_allocation_plan(pack.graph, view_w, view_h)
+    if rt.gbuffers_enabled && has_any_gbuffer {
+        gpu.ensure_gbuffer_alloc_plan(mut alloc_plan)
+    }
     ensure_feedback_alt_targets(mut alloc_plan, pack.passes)
     if !gpu.TargetPool.allocate_gpu_with_depth_opts(
         mut rt.pool,
@@ -2791,34 +3074,81 @@ pub fn PassGraphRuntime.init(
     let has_prev_phase: bool = false
     let prev_phase_kind: glsl.PassKind = .Shadow
     let phase_written_mask: u16 = 0u16
+    let compiled_total: u32 = 0u32
+    let geom_failed: u32 = 0u32
+    let terrain_explicitly_failed: bool = false
+    let last_geom_diag: Option<StageDiagnostic> = .None
     let pi: u64 = 0u64
     while pi < pack.passes.len() {
-        let err_buf: [u8; 2048] = [0u8; 2048]
-        let prog: u32 = match pack.passes[pi].geometry {
-            .Some(gs) if !gs.source.is_empty() => gl_api.GlDispatch.compile_program_geom(
-                pack.passes[pi].vertex.source,
-                gs.source,
-                pack.passes[pi].fragment.source,
-                mut err_buf,
-            ),
-            _ => gl_api.GlDispatch.compile_program(
-                pack.passes[pi].vertex.source,
-                pack.passes[pi].fragment.source,
-                mut err_buf,
-            ),
+        let is_geom_pass: bool = pack.passes[pi].kind == .Shadow || pack.passes[pi].kind == .Gbuffers
+        let reused_idx: Option<u64> = pr_find_matching_compiled_pass(pack, rt.passes, rt.pass_owns_program, pi)
+        let prog: u32 = 0u32
+        let owns_prog: bool = true
+        if reused_idx is .Some(prev_i) {
+            prog = rt.passes[prev_i].program
+            owns_prog = false
+        } else {
+            let err_buf: [u8; 2048] = [0u8; 2048]
+            prog = match pack.passes[pi].geometry {
+                .Some(gs) if !gs.source.is_empty() => gl_api.GlDispatch.compile_program_geom(
+                    pack.passes[pi].vertex.source,
+                    gs.source,
+                    pack.passes[pi].fragment.source,
+                    mut err_buf,
+                ),
+                _ => gl_api.GlDispatch.compile_program(
+                    pack.passes[pi].vertex.source,
+                    pack.passes[pi].fragment.source,
+                    mut err_buf,
+                ),
+            }
+            if prog == 0u32 {
+                let raw_log: str = cstr_bytes_to_str(err_buf)
+                let diag: StageDiagnostic = parse_gl_info_log_diagnostic(pack.passes[pi], raw_log)
+                if is_geom_pass {
+                    let stg_name: str = pack.passes[pi].stage.clone()
+                    let trimmed: str = pr_trim_single_line_err(if raw_log.is_empty() { diag.message } else { raw_log })
+                    rt.init_logs.push("bloodstream: geometry stage '${stg_name}' failed to compile (falling back): ${trimmed}")
+                    geom_failed += 1u32
+                    if stg_name == "gbuffers_terrain" {
+                        terrain_explicitly_failed = true
+                    }
+                    last_geom_diag = .Some(move diag)
+                    rt.passes.push(CompiledPassGpu {
+                        stage: move stg_name,
+                        kind: pack.passes[pi].kind,
+                        is_fullscreen: false,
+                        program: 0u32,
+                        fbo: 0u32,
+                        owns_fbo: false,
+                        bindings: gpu.PassBindingPlan.empty(),
+                        target_w: 0u32,
+                        target_h: 0u32,
+                        blend: .None,
+                        buffer_blends: Vec.new<gpu.BufferBlendSlot>(),
+                        applied_bindings: Vec.new<StrippedBinding>(),
+                        cached_bindings: Vec.new<CachedPassBinding>(),
+                        uniform_locs: gpu.PassUniformCache.empty(),
+                        shadow_raw_mask: 0u8,
+                        shadow_pcf_mask: 0u8,
+                        layout_shadow_units: Vec.new<LayoutShadowUnit>(),
+                        truncated_mrt: false,
+                        uses_noisetex: false,
+                        custom_binds: Vec.new<(u32, u32)>(),
+                        colortex_custom_overrides: [-1i16; 16],
+                    })
+                    rt.pass_owns_program.push(false)
+                    rt.pass_has_alpha_ref.push(false)
+                    rt.pass_alpha_ref.push(0.0f32)
+                    rt.pass_cu_ranges.push((rt.pass_cu_locs.len().to_u32(), 0u32))
+                    rt.pass_mipmap_req_mask.push(0u16)
+                    pi += 1u64
+                    continue
+                }
+                return fail_rt_init(mut rt, move diag)
+            }
         }
-        if prog == 0u32 {
-            let raw_log: str = cstr_bytes_to_str(err_buf)
-            let diag: StageDiagnostic = parse_gl_info_log_diagnostic(pack.passes[pi], raw_log)
-            return fail_rt_init(mut rt, move diag)
-        }
-
-        declared_buf.clear()
-        gpu.scan_declared_samplers(pack.passes[pi].vertex.source, mut declared_buf)
-        if pack.passes[pi].geometry is .Some(gs_scan) && !gs_scan.source.is_empty() {
-            gpu.scan_declared_samplers(gs_scan.source, mut declared_buf)
-        }
-        gpu.scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
+        compiled_total += 1u32
 
         let bplan: gpu.PassBindingPlan = copy_pass_binding_plan(pack.passes[pi].bindings)
         let stripped: Vec<StrippedBinding> = clone_stripped_bindings(pack.passes[pi].uniform_bindings)
@@ -2829,71 +3159,114 @@ pub fn PassGraphRuntime.init(
         let pass_uses_noise: bool = false
         let custom_binds: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
         let colortex_overrides: [i16; 16] = [-1i16; 16]
-        let ucache: gpu.PassUniformCache = apply_program_bindings(
-            prog,
-            pack.passes[pi].stage,
-            pack.passes[pi].kind,
-            pack.passes[pi].is_fullscreen,
-            bplan,
-            stripped,
-            declared_buf.view_of(),
-            rt.custom_textures.view_of(),
-            default_shadow_pcf,
-            mut cached_bindings,
-            mut layout_shadows,
-            mut shadow_raw_mask,
-            mut shadow_pcf_mask,
-            mut pass_uses_noise,
-            mut custom_binds,
-            mut colortex_overrides,
-        )
-        if pass_uses_noise {
-            wants_noise = true
-        }
-        if ucache.ubo_std_uniforms >= 0i32 {
-            need_std_ubo = true
-        }
-        if bplan.writes_backbuffer || pack.passes[pi].kind == .Final {
-            has_final_pass = true
-        }
-        last_flip_state = bplan.flip_state_after
-        if !has_prev_phase || pack.passes[pi].kind != prev_phase_kind {
-            has_prev_phase = true
-            prev_phase_kind = pack.passes[pi].kind
-            phase_written_mask = 0u16
-        }
-        // Apply custom colortexN overrides strictly within their matching stage phase and only
-        // before an earlier pass in that phase writes to the same colortexN buffer.
-        let ovi: u64 = 0u64
-        while ovi < rt.custom_textures.len() {
-            if rt.custom_textures[ovi].tex != 0u32
-                && pr_colortex_override_stage_matches(rt.custom_textures[ovi].stage, pack.passes[pi].stage, pack.passes[pi].kind)
-            {
-                if colortex_index_for_name(rt.custom_textures[ovi].sampler) is .Some(cidx) && ovi <= 32767u64 {
-                    let cbit: u16 = 1u16 << cidx.to_u16()
-                    if (phase_written_mask & cbit) == 0u16 {
-                        colortex_overrides[cidx.to_u64()] = ovi.to_i16()
+        let ucache: gpu.PassUniformCache = gpu.PassUniformCache.empty()
+        let cu_range_start: u32 = rt.pass_cu_locs.len().to_u32()
+        let cu_range_len: u32 = 0u32
+
+        if reused_idx is .Some(prev_i) {
+            cached_bindings = pr_clone_cached_bindings(rt.passes[prev_i].cached_bindings)
+            layout_shadows = pr_clone_layout_shadows(rt.passes[prev_i].layout_shadow_units)
+            shadow_raw_mask = rt.passes[prev_i].shadow_raw_mask
+            shadow_pcf_mask = rt.passes[prev_i].shadow_pcf_mask
+            pass_uses_noise = rt.passes[prev_i].uses_noisetex
+            custom_binds = pr_clone_custom_binds(rt.passes[prev_i].custom_binds)
+            colortex_overrides = rt.passes[prev_i].colortex_custom_overrides
+            ucache = gpu.PassUniformCache.cloned(rt.passes[prev_i].uniform_locs)
+            if prev_i < rt.pass_cu_ranges.len() {
+                cu_range_start = rt.pass_cu_ranges[prev_i].0
+                cu_range_len = rt.pass_cu_ranges[prev_i].1
+            }
+            if pass_uses_noise {
+                wants_noise = true
+            }
+            if ucache.ubo_std_uniforms >= 0i32 {
+                need_std_ubo = true
+            }
+            if bplan.writes_backbuffer || pack.passes[pi].kind == .Final {
+                has_final_pass = true
+            }
+            last_flip_state = bplan.flip_state_after
+            if !has_prev_phase || pack.passes[pi].kind != prev_phase_kind {
+                has_prev_phase = true
+                prev_phase_kind = pack.passes[pi].kind
+                phase_written_mask = 0u16
+            }
+            if !bplan.writes_backbuffer && !bplan.writes_shadow_color {
+                phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
+            }
+        } else {
+            declared_buf.clear()
+            gpu.scan_declared_samplers(pack.passes[pi].vertex.source, mut declared_buf)
+            if pack.passes[pi].geometry is .Some(gs_scan) && !gs_scan.source.is_empty() {
+                gpu.scan_declared_samplers(gs_scan.source, mut declared_buf)
+            }
+            gpu.scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
+
+            ucache = apply_program_bindings(
+                prog,
+                pack.passes[pi].stage,
+                pack.passes[pi].kind,
+                pack.passes[pi].is_fullscreen,
+                bplan,
+                stripped,
+                declared_buf.view_of(),
+                rt.custom_textures.view_of(),
+                default_shadow_pcf,
+                mut cached_bindings,
+                mut layout_shadows,
+                mut shadow_raw_mask,
+                mut shadow_pcf_mask,
+                mut pass_uses_noise,
+                mut custom_binds,
+                mut colortex_overrides,
+            )
+            if pass_uses_noise {
+                wants_noise = true
+            }
+            if ucache.ubo_std_uniforms >= 0i32 {
+                need_std_ubo = true
+            }
+            if bplan.writes_backbuffer || pack.passes[pi].kind == .Final {
+                has_final_pass = true
+            }
+            last_flip_state = bplan.flip_state_after
+            if !has_prev_phase || pack.passes[pi].kind != prev_phase_kind {
+                has_prev_phase = true
+                prev_phase_kind = pack.passes[pi].kind
+                phase_written_mask = 0u16
+            }
+            // Apply custom colortexN overrides strictly within their matching stage phase and only
+            // before an earlier pass in that phase writes to the same colortexN buffer.
+            let ovi: u64 = 0u64
+            while ovi < rt.custom_textures.len() {
+                if rt.custom_textures[ovi].tex != 0u32
+                    && pr_colortex_override_stage_matches(rt.custom_textures[ovi].stage, pack.passes[pi].stage, pack.passes[pi].kind)
+                {
+                    if colortex_index_for_name(rt.custom_textures[ovi].sampler) is .Some(cidx) && ovi <= 32767u64 {
+                        let cbit: u16 = 1u16 << cidx.to_u16()
+                        if (phase_written_mask & cbit) == 0u16 {
+                            colortex_overrides[cidx.to_u64()] = ovi.to_i16()
+                        }
                     }
                 }
+                ovi += 1u64
             }
-            ovi += 1u64
-        }
-        if !bplan.writes_backbuffer && !bplan.writes_shadow_color {
-            phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
-        }
-        let cu_range_start: u32 = rt.pass_cu_locs.len().to_u32()
-        let cui: u64 = 0u64
-        while cui < custom_uniforms.len() {
-            if custom_uniforms[cui].is_uniform && custom_uniforms[cui].is_last_def {
-                let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, custom_uniforms[cui].name)
-                if loc >= 0i32 {
-                    rt.pass_cu_uidxs.push(cui.to_u32())
-                    rt.pass_cu_locs.push(loc)
+            if !bplan.writes_backbuffer && !bplan.writes_shadow_color {
+                phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
+            }
+            let cui: u64 = 0u64
+            while cui < custom_uniforms.len() {
+                if custom_uniforms[cui].is_uniform && custom_uniforms[cui].is_last_def {
+                    let loc: i32 = gl_api.GlDispatch.query_uniform_loc(prog, custom_uniforms[cui].name)
+                    if loc >= 0i32 {
+                        rt.pass_cu_uidxs.push(cui.to_u32())
+                        rt.pass_cu_locs.push(loc)
+                    }
                 }
+                cui += 1u64
             }
-            cui += 1u64
+            cu_range_len = rt.pass_cu_locs.len().to_u32() - cu_range_start
         }
-        let cu_range_len: u32 = rt.pass_cu_locs.len().to_u32() - cu_range_start
 
         let pass_fbo: u32 = 0u32
         let owns_fbo: bool = false
@@ -2936,7 +3309,9 @@ pub fn PassGraphRuntime.init(
                 if layout.has_attachment {
                     let fbo: u32 = gpu.create_mrt_fbo_from_layout(layout)
                     if fbo == 0u32 {
-                        gl_api.GlDispatch.delete_program(prog)
+                        if owns_prog {
+                            gl_api.GlDispatch.delete_program(prog)
+                        }
                         return fail_rt_init(mut rt, StageDiagnostic {
                             stage: pack.passes[pi].stage.clone(),
                             shader_kind: "runtime",
@@ -2994,6 +3369,14 @@ pub fn PassGraphRuntime.init(
             custom_binds: move custom_binds,
             colortex_custom_overrides: colortex_overrides,
         })
+        rt.pass_owns_program.push(owns_prog)
+        if pack.passes[pi].alpha_test is .Some(at_p) && at_p.func != .Off && at_p.func != .Always && std.f32.is_finite(at_p.reference) {
+            rt.pass_has_alpha_ref.push(true)
+            rt.pass_alpha_ref.push(at_p.reference)
+        } else {
+            rt.pass_has_alpha_ref.push(false)
+            rt.pass_alpha_ref.push(0.0f32)
+        }
         rt.pass_cu_ranges.push((cu_range_start, cu_range_len))
         let rmask: u16 = rt.passes[pi].bindings.read_main_mask | rt.passes[pi].bindings.read_alt_mask
         let mut_mip_req: u16 = pr_find_graph_pass_mip(pack, graph_pass_mips.view_of(), pack.passes[pi].stage, pi)
@@ -3038,6 +3421,20 @@ pub fn PassGraphRuntime.init(
             }
         }
         pi += 1u64
+    }
+
+    if compiled_total == 0u32 {
+        let fail_diag: StageDiagnostic = match last_geom_diag {
+            .Some(d) => move d,
+            .None => StageDiagnostic {
+                stage: "",
+                shader_kind: "runtime",
+                file: pack.meta.path.clone(),
+                line: 0u32,
+                message: "no shader stages compiled successfully",
+            },
+        }
+        return fail_rt_init(mut rt, move fail_diag)
     }
 
     rt.uses_noisetex = wants_noise
@@ -3180,8 +3577,56 @@ pub fn PassGraphRuntime.init(
     rt.primary_gbuf_color_slot = primary_gbuf_color_slot
     rt.gbuf_writes_colortex0 = gbuf_writes_c0
     rt.post_gbuf_reads_c0_first = post_reads_c0_first
+    // Populate canonical 27-slot geometry stage table aligned with `glsl.STAGE_ID_*`
+    // using the OptiFine/Iris fallback chain over linked programs.
+    let resolved_progs: [u32; 27] = [0u32; 27]
+    let resolved_idxs: [i32; 27] = [-1i32; 27]
+    let sid: u32 = 1u32
+    while sid < glsl.STAGE_ID_TABLE_SIZE {
+        if glsl.bridge_id_to_stage_name(sid) is .Some(sname) {
+            if pr_resolve_linked_geom_pass(rt.passes, sname) is .Some(pidx) {
+                resolved_progs[sid.to_u64()] = rt.passes[pidx].program
+                resolved_idxs[sid.to_u64()] = pidx.to_i32()
+            }
+        }
+        sid += 1u32
+    }
+    let terrain_sid: u64 = glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()
+    let terrain_linked: bool = !terrain_explicitly_failed && resolved_progs[terrain_sid] > 0u32
+
+    let gbuf_fbo: u32 = 0u32
+    if pr_find_linked_geom_pass(rt.passes, "gbuffers_terrain") is .Some(ti) && rt.passes[ti].fbo != 0u32 {
+        gbuf_fbo = rt.passes[ti].fbo
+    } else if resolved_idxs[terrain_sid] >= 0i32 && rt.passes[resolved_idxs[terrain_sid].to_u64()].fbo != 0u32 {
+        gbuf_fbo = rt.passes[resolved_idxs[terrain_sid].to_u64()].fbo
+    } else if pr_find_linked_geom_pass(rt.passes, "gbuffers_basic") is .Some(bi_gb) && rt.passes[bi_gb].fbo != 0u32 {
+        gbuf_fbo = rt.passes[bi_gb].fbo
+    } else {
+        let gbi: u64 = 0u64
+        while gbi < rt.passes.len() {
+            if rt.passes[gbi].kind == .Gbuffers && rt.passes[gbi].program != 0u32 && rt.passes[gbi].fbo != 0u32 {
+                gbuf_fbo = rt.passes[gbi].fbo
+                break
+            }
+            gbi += 1u64
+        }
+    }
+    if gbuf_fbo == 0u32 && rt.gbuffers_enabled && terrain_linked {
+        gbuf_fbo = gpu.TargetPool.ensure_gbuffer_fbo(mut rt.pool)
+    }
+
+    rt.resolved_stage_programs = resolved_progs
+    rt.resolved_stage_pass_idx = resolved_idxs
+    rt.terrain_stage_linked = terrain_linked
+    rt.gbuffer_fbo = gbuf_fbo
+    rt.shadow_fbo = rt.pool.shadow_fbo
+    rt.depthtex1 = rt.pool.depthtex[1u64]
+    rt.shadow_interval_size = pack.graph.consts.shadow_interval_size
+    rt.shadow_hardware_filtering = shadow_pcf
+    rt.geom_failed_stages = geom_failed
     rt.msfu_frame = .None
     rt.msfu_pending = false
+    rt.msfu_geom_uploaded = false
     rt.dimension_id = pack.graph.dim_id
     rt.ready = true
     rt.pack_id = pack.meta.id.clone()
@@ -3198,6 +3643,7 @@ pub fn PassGraphRuntime.init(
     rt.last_passes_executed = 0u32
     rt.frames_executed = 0u64
     rt.last_error = ""
+    pr_sync_geometry_exports(mut rt)
     .Ok(())
 }
 
@@ -3335,44 +3781,58 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
     if !rt.ready || !gl_api.GlDispatch.ready() {
         return false
     }
-    let i: u64 = 0u64
-    while i < rt.passes.len() {
-        if rt.passes[i].stage == stage {
-            let plan: gpu.PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
-            if rt.passes[i].fbo != 0u32 {
-                gl_api.GlDispatch.bind_fbo(rt.passes[i].fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
-            }
-            gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
-            bind_pass_custom_and_noise_reads(rt, i)
-            let active_mask: u8 = if rt.pool.allocated_shadow_mask != 0u8 { 0x0Fu8 } else { 0u8 }
-            let active_layout: Vec<u32> = Vec.new<u32>()
-            bind_aux_pass_reads(
-                rt.pool,
-                plan,
-                rt.passes[i].shadow_raw_mask,
-                rt.passes[i].shadow_pcf_mask,
-                rt.passes[i].layout_shadow_units.view_of(),
-                rt.shadow_sampler_raw,
-                rt.shadow_sampler_pcf,
-                mut active_mask,
-                mut active_layout,
-            )
-            gl_api.GlDispatch.use_program(rt.passes[i].program)
-            if rt.passes[i].blend is .Some(bl) {
-                if bl.enabled {
-                    gl_api.GlDispatch.set_blend(1i32, bl.src_rgb.to_u32(), bl.dst_rgb.to_u32(), bl.src_alpha.to_u32(), bl.dst_alpha.to_u32())
-                } else {
-                    gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
-                }
-            }
-            if rt.passes[i].buffer_blends.len() > 0u64 {
-                gpu.apply_buffer_blends(rt.passes[i].buffer_blends.view_of())
-            }
-            return true
+    let found: Option<u64> = .None
+    let si_scan: u64 = 0u64
+    while si_scan < rt.passes.len() {
+        if rt.passes[si_scan].stage == stage && rt.passes[si_scan].program != 0u32 {
+            found = .Some(si_scan)
+            break
         }
-        i += 1u64
+        si_scan += 1u64
     }
-    false
+    if found.is_none() && rt.gbuffer_ready {
+        found = pr_resolve_linked_geom_pass(rt.passes, stage)
+    }
+    let .Some(i) = found else {
+        return false
+    }
+    let plan: gpu.PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
+    if rt.passes[i].fbo != 0u32 {
+        gl_api.GlDispatch.bind_fbo(rt.passes[i].fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
+    }
+    gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
+    bind_pass_custom_and_noise_reads(rt, i)
+    let active_mask: u8 = if rt.pool.allocated_shadow_mask != 0u8 { 0x0Fu8 } else { 0u8 }
+    let active_layout: Vec<u32> = Vec.new<u32>()
+    bind_aux_pass_reads(
+        rt.pool,
+        plan,
+        rt.passes[i].shadow_raw_mask,
+        rt.passes[i].shadow_pcf_mask,
+        rt.passes[i].layout_shadow_units.view_of(),
+        rt.shadow_sampler_raw,
+        rt.shadow_sampler_pcf,
+        mut active_mask,
+        mut active_layout,
+    )
+    gl_api.GlDispatch.use_program(rt.passes[i].program)
+    if i < rt.pass_has_alpha_ref.len()
+        && rt.pass_has_alpha_ref[i]
+        && rt.passes[i].uniform_locs.loc_alpha_test_ref >= 0i32
+    {
+        gpu.upload_cached_uniform_1f(rt.passes[i].uniform_locs.loc_alpha_test_ref, rt.pass_alpha_ref[i])
+    }
+    if rt.passes[i].blend is .Some(bl) {
+        if bl.enabled {
+            gl_api.GlDispatch.set_blend(1i32, bl.src_rgb.to_u32(), bl.dst_rgb.to_u32(), bl.src_alpha.to_u32(), bl.dst_alpha.to_u32())
+        } else {
+            gl_api.GlDispatch.set_blend(0i32, 0u32, 0u32, 0u32, 0u32)
+        }
+    }
+    if rt.passes[i].buffer_blends.len() > 0u64 {
+        gpu.apply_buffer_blends(rt.passes[i].buffer_blends.view_of())
+    }
+    true
 }
 
 /// Records that the host directly bound and rendered `.Shadow` geometry passes for
@@ -3393,14 +3853,239 @@ pub fn PassGraphRuntime.mark_gbuffers_bound(mut rt: PassGraphRuntime) {
 /// `execute_with_targets` call (preserving `f64` camera positions,
 /// `screenBrightness`, held-item fields, `moonPhase`, and `dimensionId`).
 /// Returns `false` without modifying `rt` when the packet is truncated or invalid.
+/// Enables or disables live geometry stage export (`gbuffers_*` and `shadow`) on `rt`.
+/// When `enabled` is `false` (default), `rt.stage_programs` stays all zeros and
+/// `rt.gbuffer_ready` is `false` so callers remain in safe composite-only mode.
+/// When `enabled` is `true`, `rt.stage_programs` is populated immediately if `rt.ready`,
+/// `gbuffers_terrain` linked, and `rt.gbuffer_fbo > 0`.
+pub fn pr_set_gbuffers_enabled(mut rt: PassGraphRuntime, enabled: bool) {
+    rt.gbuffers_enabled = enabled
+    pr_sync_geometry_exports(mut rt)
+}
+
+/// Returns the exported 27-slot `stage_programs` table indexed by `glsl.STAGE_ID_*`.
+/// All entries are `0` when `rt.gbuffer_ready` is `false`.
+pub fn pr_export_stage_programs(rt: PassGraphRuntime) -> [u32; 27] {
+    rt.stage_programs
+}
+
+/// Resolves the active linked OpenGL program handle for geometry stage `stage`
+/// (including sub-stages such as `gbuffers_terrain_cutout_mip` and `gbuffers_line`)
+/// via the canonical `glsl.stage_fallback_name` chain, returning `0` when `rt.gbuffer_ready`
+/// is `false` or no linked backing stage exists.
+pub fn pr_resolve_stage_program(rt: PassGraphRuntime, stage: str) -> u32 {
+    if !rt.ready || !rt.gbuffer_ready {
+        return 0u32
+    }
+    if pr_resolve_linked_geom_pass(rt.passes, stage) is .Some(idx) {
+        rt.passes[idx].program
+    } else {
+        0u32
+    }
+}
+
+/// Stores the 8 column-major `marrow_TextureMatrix[8]` matrices used by
+/// `pr_upload_geometry_frame_uniforms` during frame execution.
+pub fn pr_set_texture_matrices(mut rt: PassGraphRuntime, mats: [math.M4; 8]) {
+    rt.tex_matrices = mats
+}
+
+/// Ensures `depthtex0`, `depthtex1`, and `gbuffer_fbo` are allocated via `TargetPool`
+/// when `rt.gbuffers_enabled` is enabled after `PassGraphRuntime.init`.
+/// Returns `true` when `rt.gbuffer_ready` is active after the update.
+pub fn pr_ensure_gbuffer_targets(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffers_enabled || !gl_api.GlDispatch.ready() {
+        pr_sync_geometry_exports(mut rt)
+        return rt.gbuffer_ready
+    }
+    let had_depth0: bool = rt.pool.depthtex[0u64] != 0u32
+    let need_depth: u8 = (glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT) & (0xFFu8 ^ rt.pool.allocated_depth_mask)
+    if need_depth != 0u8 {
+        if gpu.TargetPool.ensure_gbuffer_depth(mut rt.pool, false) {
+            gpu.ensure_gbuffer_alloc_plan(mut rt.alloc_plan)
+        }
+    }
+    if (!had_depth0 || rt.gbuffer_fbo == 0u32) && rt.terrain_stage_linked && rt.pool.depthtex[0u64] != 0u32 {
+        let pool_fbo: u32 = gpu.TargetPool.ensure_gbuffer_fbo(mut rt.pool)
+        if pool_fbo != 0u32 {
+            rt.gbuffer_fbo = pool_fbo
+        }
+    }
+    rt.shadow_fbo = rt.pool.shadow_fbo
+    rt.depthtex1 = rt.pool.depthtex[1u64]
+    pr_sync_geometry_exports(mut rt)
+    rt.gbuffer_ready
+}
+
+priv fn pr_upload_geometry_frame_uniforms_inner(
+    mut rt: PassGraphRuntime,
+    frame: gpu.StdUniformFrame,
+    tex_matrices: [math.M4; 8],
+    standalone: bool,
+) -> u32 needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
+    if standalone {
+        let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(frame)
+        let _ = gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT)
+        if rt.std_ubo != 0u32 {
+            let sbuf: [u8; 896] = [0u8; 896]
+            if gpu.pack_std_uniform_frame_std140(frame, mut sbuf) {
+                gl_api.GlDispatch.update_buffer(rt.std_ubo, PR_GL_UNIFORM_BUFFER, 0u64, sbuf)
+                gl_api.GlDispatch.bind_ubo_base(gpu.STD_UNIFORM_UBO_SLOT, rt.std_ubo, 0u64, gpu.STD_UNIFORM_UBO_BYTES)
+            }
+        }
+    }
+    let seen: [u32; 64] = [0u32; 64]
+    let seen_len: u64 = 0u64
+    let updated: u32 = 0u32
+    let saved: bool = false
+    let i: u64 = 0u64
+    while i < rt.passes.len() {
+        if !rt.passes[i].is_fullscreen && rt.passes[i].program != 0u32 {
+            let prog: u32 = rt.passes[i].program
+            if !pr_contains_u32(seen[0u64..seen_len], prog) {
+                if seen_len < 64u64 {
+                    seen[seen_len] = prog
+                    seen_len += 1u64
+                }
+                let cu_len: u64 = if i < rt.pass_cu_ranges.len() { rt.pass_cu_ranges[i].1.to_u64() } else { 0u64 }
+                let has_alpha: bool = i < rt.pass_has_alpha_ref.len()
+                    && rt.pass_has_alpha_ref[i]
+                    && rt.passes[i].uniform_locs.loc_alpha_test_ref >= 0i32
+                let has_any: bool = rt.passes[i].uniform_locs.has_frame_uniforms
+                    || rt.passes[i].uniform_locs.has_float_uniforms
+                    || gpu.PassUniformCache.has_geometry_matrices(rt.passes[i].uniform_locs)
+                    || cu_len > 0u64
+                    || has_alpha
+                if has_any {
+                    if standalone && !saved {
+                        gl_api.GlDispatch.save_state()
+                        saved = true
+                    }
+                    gl_api.GlDispatch.use_program(prog)
+                    gpu.PassUniformCache.upload_frame_for_program(rt.passes[i].uniform_locs, prog, frame)
+                    if has_alpha {
+                        gpu.upload_cached_uniform_1f(rt.passes[i].uniform_locs.loc_alpha_test_ref, rt.pass_alpha_ref[i])
+                    }
+                    gpu.PassUniformCache.upload_texture_matrices(rt.passes[i].uniform_locs, tex_matrices)
+                    if rt.passes[i].kind == .Shadow {
+                        gpu.PassUniformCache.upload_geometry_matrices(
+                            rt.passes[i].uniform_locs,
+                            frame.shadow_model_view,
+                            frame.shadow_projection,
+                            frame.shadow_model_view_inverse,
+                            frame.shadow_projection_inverse,
+                        )
+                    } else {
+                        gpu.PassUniformCache.upload_geometry_matrices(
+                            rt.passes[i].uniform_locs,
+                            frame.gbuffer_model_view,
+                            frame.gbuffer_projection,
+                            frame.gbuffer_model_view_inverse,
+                            frame.gbuffer_projection_inverse,
+                        )
+                    }
+                    if cu_len > 0u64 {
+                        let cu_start: u64 = rt.pass_cu_ranges[i].0.to_u64()
+                        pr_upload_pass_custom_uniforms(
+                            prog,
+                            rt.pass_cu_uidxs.view_of(),
+                            rt.pass_cu_locs.view_of(),
+                            cu_start,
+                            cu_len,
+                            rt.custom_uniforms.view_of(),
+                            rt.custom_uniform_vals.view_of(),
+                        )
+                    }
+                    updated += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+    if saved {
+        gl_api.GlDispatch.restore_state()
+    } else if updated > 0u32 {
+        gl_api.GlDispatch.use_program(0u32)
+    }
+    updated
+}
+
+/// Pre-uploads `frame` (`StdUniformFrame`) and `tex_matrices` (`marrow_TextureMatrix[8]`)
+/// to the UBOs and every unique active geometry program in `rt` using cached link-time
+/// uniform locations (zero per-frame `query_uniform_loc` calls and zero heap allocations).
+/// Returns the number of unique geometry programs updated.
+pub fn pr_upload_geometry_frame_uniforms(
+    mut rt: PassGraphRuntime,
+    frame: gpu.StdUniformFrame,
+    tex_matrices: [math.M4; 8],
+) -> u32 needs { gl_api.GlDispatch } {
+    pr_upload_geometry_frame_uniforms_inner(mut rt, frame, tex_matrices, true)
+}
+
 pub fn pr_apply_msfu_bytes(mut rt: PassGraphRuntime, raw: [u8]) -> bool {
     let .Some((frame, dim_id)) = gpu.parse_msfu_uniforms(raw) else {
         return false
     }
     rt.msfu_frame = .Some(frame)
     rt.msfu_pending = true
+    rt.msfu_geom_uploaded = false
     rt.dimension_id = dim_id
     true
+}
+
+/// Decodes a `992`-byte `MSFU` packet via `pr_apply_msfu_bytes` and, when `rt` is ready,
+/// immediately uploads the decoded frame to `IrisUniforms`/`StdUniforms` UBOs and all
+/// active geometry programs via `pr_upload_geometry_frame_uniforms`. Keeps the packet
+/// staged so the matching `execute_with_targets` call consumes it for fullscreen passes.
+/// Returns `false` without mutating `rt` when `raw` is truncated or invalid.
+pub fn pr_apply_msfu_bytes_gpu(
+    mut rt: PassGraphRuntime,
+    raw: [u8],
+) -> bool needs { gl_api.GlDispatch } {
+    if !pr_apply_msfu_bytes(mut rt, raw) {
+        return false
+    }
+    if rt.ready && gl_api.GlDispatch.ready() {
+        if rt.msfu_frame is .Some(mf0) {
+            let mf: gpu.StdUniformFrame = mf0
+            pr_sanitize_std_frame(mut mf, rt.view_w, rt.view_h)
+            if rt.gbuffer_ready {
+                let _ = pr_upload_geometry_frame_uniforms_inner(mut rt, mf, rt.tex_matrices, true)
+                rt.msfu_geom_uploaded = true
+            } else {
+                let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(mf)
+                let _ = gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT)
+                if rt.std_ubo != 0u32 {
+                    let sbuf: [u8; 896] = [0u8; 896]
+                    if gpu.pack_std_uniform_frame_std140(mf, mut sbuf) {
+                        gl_api.GlDispatch.update_buffer(rt.std_ubo, PR_GL_UNIFORM_BUFFER, 0u64, sbuf)
+                        gl_api.GlDispatch.bind_ubo_base(gpu.STD_UNIFORM_UBO_SLOT, rt.std_ubo, 0u64, gpu.STD_UNIFORM_UBO_BYTES)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Applies optional `992`-byte `MSFU` packet `msfu_raw` (when non-empty) via
+/// `pr_apply_msfu_bytes` and immediately runs `PassGraphRuntime.execute_with_targets`.
+pub fn pr_execute_with_msfu(
+    mut rt: PassGraphRuntime,
+    msfu_raw: [u8],
+    uniforms: gpu.IrisUniformBlock,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    host_geometry_bound: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    if msfu_raw.len() > 0u64 {
+        let _ = pr_apply_msfu_bytes(mut rt, msfu_raw)
+    }
+    PassGraphRuntime.execute_with_targets(mut rt, uniforms, main_fbo, main_color, main_depth, host_geometry_bound)
 }
 
 /// Uploads `uniforms` into `IrisUniforms` and executes every fullscreen pass
@@ -3436,10 +4121,14 @@ pub fn PassGraphRuntime.execute_with_targets(
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
 
+    let from_msfu: bool = false
     let std_frame: gpu.StdUniformFrame = if rt.msfu_pending {
         rt.msfu_pending = false
         match rt.msfu_frame {
-            .Some(mf) => mf,
+            .Some(mf) => {
+                from_msfu = true
+                mf
+            },
             .None => gpu.StdUniformFrame.from_iris(uniforms),
         }
     } else {
@@ -3483,17 +4172,43 @@ pub fn PassGraphRuntime.execute_with_targets(
         rt.smooth_eye_block = std_frame.eye_brightness_smooth[0].to_f32()
         rt.smooth_eye_sky = std_frame.eye_brightness_smooth[1].to_f32()
     }
+    let cam_x64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[0]) {
+        std_frame.camera_position_f64[0]
+    } else {
+        std_frame.camera_position.x.to_f64()
+    }
+    let cam_y64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[1]) {
+        std_frame.camera_position_f64[1]
+    } else {
+        std_frame.camera_position.y.to_f64()
+    }
+    let cam_z64: f64 = if from_msfu && std.f64.is_finite(std_frame.camera_position_f64[2]) {
+        std_frame.camera_position_f64[2]
+    } else {
+        std_frame.camera_position.z.to_f64()
+    }
     if pr_is_identity_mat4(std_frame.shadow_model_view) {
+        let saved_sun_ang: f32 = std_frame.sun_angle
+        let saved_sh_ang: f32 = std_frame.shadow_angle
         gpu.StdUniformFrame.update_celestial_and_shadow(
             mut std_frame,
             rt.sun_path_rotation,
             rt.shadow_distance,
             rt.pool.shadow_res,
-            std_frame.camera_position.x.to_f64(),
-            std_frame.camera_position.y.to_f64(),
-            std_frame.camera_position.z.to_f64(),
+            cam_x64,
+            cam_y64,
+            cam_z64,
         )
-    } else {
+        if from_msfu && std.f32.is_finite(saved_sun_ang) && saved_sun_ang != 0.0f32 {
+            std_frame.sun_angle = saved_sun_ang
+        }
+        if from_msfu && std.f32.is_finite(saved_sh_ang) && saved_sh_ang != 0.0f32 {
+            std_frame.shadow_angle = saved_sh_ang
+        }
+    } else if !from_msfu
+        || !std.f32.is_finite(std_frame.sun_angle)
+        || (std_frame.sun_angle == 0.0f32 && std_frame.shadow_angle == 0.0f32)
+    {
         let cel_ang: (math.V3, math.V3, math.V3, math.V3, f32, f32) = gpu.compute_celestial_positions(
             std_frame.world_time,
             rt.sun_path_rotation,
@@ -3517,6 +4232,11 @@ pub fn PassGraphRuntime.execute_with_targets(
             gl_api.GlDispatch.bind_ubo_base(gpu.STD_UNIFORM_UBO_SLOT, rt.std_ubo, 0u64, gpu.STD_UNIFORM_UBO_BYTES)
         }
     }
+
+    if rt.gbuffer_ready && !rt.msfu_geom_uploaded {
+        let _ = pr_upload_geometry_frame_uniforms_inner(mut rt, std_frame, rt.tex_matrices, false)
+    }
+    rt.msfu_geom_uploaded = false
 
     let geom_done: bool = host_geometry_bound || rt.host_gbuffers_bound
     if geom_done || rt.host_shadow_bound {
@@ -3939,6 +4659,7 @@ pub fn activate_zip_pack_gpu(
         quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
         return .Err(move diag)
     }
+    pr_flush_init_logs_to_state(mut st)
     let meta_copy: ZipPackMeta = clone_zip_pack_meta(compiled.meta)
     let slot: u32 = upsert_zip_meta(mut st, move meta_copy)
     if slot.to_u64() < st.zip_packs.len() {
@@ -4014,6 +4735,7 @@ pub fn activate_shaderpack_path_gpu(
         quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
         return .Err(move diag)
     }
+    pr_flush_init_logs_to_state(mut st)
     let meta_copy: ZipPackMeta = clone_zip_pack_meta(compiled.meta)
     let slot: u32 = upsert_zip_meta(mut st, move meta_copy)
     if slot.to_u64() < st.zip_packs.len() {
