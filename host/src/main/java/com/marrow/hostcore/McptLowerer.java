@@ -1,0 +1,3268 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ClassFilePatcherV2.Arg;
+import com.marrow.hostcore.ClassFilePatcherV2.InjectField;
+import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import com.marrow.hostcore.ClassFilePatcherV2.Point;
+import com.marrow.hostcore.McptPatchReader.PatchEntry;
+import com.marrow.hostcore.McptPatchReader.PatchKind;
+import com.marrow.hostcore.McptPatchReader.PatchTable;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Pure Java 8 {@code MCPT1} to {@link ClassFilePatcherV2} lowering compiler and
+ * bytecode applier covering all eight {@link PatchKind} variants with
+ * {@link SymbolTable} ({@code MVMAP}) resolution and zero deferred patch kinds.
+ *
+ * <p>Lowering mapping by {@link PatchKind}:
+ * <ul>
+ *   <li>{@link PatchKind#HEAD_HOOK}: {@link MethodHook#head}.</li>
+ *   <li>{@link PatchKind#HEAD_VETO}: {@link MethodHook#headVeto}.</li>
+ *   <li>{@link PatchKind#TAIL_HOOK}: {@link MethodHook#tail}.</li>
+ *   <li>{@link PatchKind#REPLACE_FIELD_TABLE}: {@link MethodHook#headVeto} for
+ *       boolean/int-category helpers, or an unconditional head-return replacement
+ *       for {@code void} helpers (passing {@code this} and target parameters so the
+ *       original neighbor table loop is skipped), or a non-null reference head-veto
+ *       for reference-returning helpers.</li>
+ *   <li>{@link PatchKind#DEDUPLICATE_RETURN}: emits {@code invokestatic} to the
+ *       helper (plus {@code checkcast} when narrowing from
+ *       {@code Ljava/lang/Object;} or another wider reference type to a specific
+ *       class or array return) immediately before every {@code areturn}.</li>
+ *   <li>{@link PatchKind#LAZY_FIELD_INIT}: for method descriptors, emits a
+ *       {@link MethodHook#headVeto} (boolean/int helper) or a non-null-checked
+ *       head-veto returning the cached object (with optional {@code checkcast}) and
+ *       falling through on {@code null}; for field descriptors, redirects matching
+ *       {@code getstatic}/{@code getfield} reads outside {@code <clinit>} to the
+ *       helper (with optional {@code checkcast}).</li>
+ *   <li>{@link PatchKind#INJECT_CACHED_FIELD}: emits synthetic {@code public
+ *       transient} fields via {@link InjectField}; when targeting
+ *       {@value #CACHED_RENDERER_FIELD}, emits both {@value #CACHED_RENDERER_FIELD}
+ *       ({@code Ljava/lang/Object;}) and {@value #RENDERER_EPOCH_FIELD} ({@code I}).</li>
+ *   <li>{@link PatchKind#REDIRECT_INVOKE}: resolves the callee via {@code MVMAP}
+ *       and emits {@link MethodHook#redirectInvoke} for every matching
+ *       {@code invokevirtual}, {@code invokestatic}, or {@code invokeinterface}
+ *       call site discovered via fast constant-pool pre-filtering.</li>
+ * </ul>
+ *
+ * <p>Instances are immutable and safe for concurrent use across classloader threads.
+ */
+public final class McptLowerer {
+    /** Canonical synthetic cached-renderer reference field name. */
+    public static final String CACHED_RENDERER_FIELD = "marrow$cachedRenderer";
+
+    /** Descriptor for {@link #CACHED_RENDERER_FIELD}. */
+    public static final String CACHED_RENDERER_DESC = "Ljava/lang/Object;";
+
+    /** Canonical companion reload-invalidation epoch field name. */
+    public static final String RENDERER_EPOCH_FIELD = "marrow$rendererEpoch";
+
+    /** Descriptor for {@link #RENDERER_EPOCH_FIELD}. */
+    public static final String RENDERER_EPOCH_DESC = "I";
+
+    /** Access flags applied to injected instance cached fields. */
+    public static final int CACHED_FIELD_ACCESS =
+        ClassFilePatcherV2.ACC_PUBLIC | ClassFilePatcherV2.ACC_TRANSIENT | ClassFilePatcherV2.ACC_SYNTHETIC;
+
+    /** Diagnostic code when a required patch owner is missing from {@code MVMAP}. */
+    public static final String DIAG_OWNER_UNRESOLVED = "PATCH_OWNER_UNRESOLVED";
+
+    /** Diagnostic code when an optional patch owner is missing from {@code MVMAP}. */
+    public static final String DIAG_OWNER_OPTIONAL_MISS = "PATCH_OWNER_OPTIONAL_MISS";
+
+    /** Diagnostic code when a required patch method is missing from {@code MVMAP}. */
+    public static final String DIAG_METHOD_UNRESOLVED = "PATCH_METHOD_UNRESOLVED";
+
+    /** Diagnostic code when an optional patch method is missing from {@code MVMAP}. */
+    public static final String DIAG_METHOD_OPTIONAL_MISS = "PATCH_METHOD_OPTIONAL_MISS";
+
+    /** Diagnostic code when a required patch field is missing from {@code MVMAP}. */
+    public static final String DIAG_FIELD_UNRESOLVED = "PATCH_FIELD_UNRESOLVED";
+
+    /** Diagnostic code when an optional patch field is missing from {@code MVMAP}. */
+    public static final String DIAG_FIELD_OPTIONAL_MISS = "PATCH_FIELD_OPTIONAL_MISS";
+
+    /** Diagnostic code when target and helper argument slots or categories disagree. */
+    public static final String DIAG_ARG_MISMATCH = "PATCH_ARG_MISMATCH";
+
+    /** Diagnostic code when a descriptor is malformed or incompatible with the patch kind. */
+    public static final String DIAG_DESC_MISMATCH = "PATCH_DESC_MISMATCH";
+
+    /** Diagnostic code when a patch targets an unsupported member such as {@code <init>}. */
+    public static final String DIAG_INVALID_TARGET = "PATCH_INVALID_TARGET";
+
+    /** Diagnostic code when a lower-priority redirect shadows an equal call-site target. */
+    public static final String DIAG_REDIRECT_CONFLICT = "PATCH_REDIRECT_CONFLICT";
+
+    private static final String OBJECT_DESC = "Ljava/lang/Object;";
+    private static final String OBJECT_INTERNAL = "java/lang/Object";
+
+    private static final int CLASS_MAGIC = 0xCAFEBABE;
+    private static final int MAX_U2 = 65535;
+    private static final int MAX_CODE_LEN = 65535;
+
+    private static final int CP_UTF8 = 1;
+    private static final int CP_INTEGER = 3;
+    private static final int CP_FLOAT = 4;
+    private static final int CP_LONG = 5;
+    private static final int CP_DOUBLE = 6;
+    private static final int CP_CLASS = 7;
+    private static final int CP_STRING = 8;
+    private static final int CP_FIELDREF = 9;
+    private static final int CP_METHODREF = 10;
+    private static final int CP_INTERFACE_METHODREF = 11;
+    private static final int CP_NAME_AND_TYPE = 12;
+    private static final int CP_METHOD_HANDLE = 15;
+    private static final int CP_METHOD_TYPE = 16;
+    private static final int CP_DYNAMIC = 17;
+    private static final int CP_INVOKE_DYNAMIC = 18;
+    private static final int CP_MODULE = 19;
+    private static final int CP_PACKAGE = 20;
+
+    private static final int OP_ILOAD = 0x15;
+    private static final int OP_LLOAD = 0x16;
+    private static final int OP_FLOAD = 0x17;
+    private static final int OP_DLOAD = 0x18;
+    private static final int OP_ALOAD = 0x19;
+    private static final int OP_WIDE = 0xC4;
+
+    private static final char CAT_INT = 'I';
+    private static final char CAT_LONG = 'J';
+    private static final char CAT_FLOAT = 'F';
+    private static final char CAT_DOUBLE = 'D';
+    private static final char CAT_REF = 'A';
+
+    private static final Comparator<PatchEntry> BY_PRIORITY = new Comparator<PatchEntry>() {
+        @Override
+        public int compare(PatchEntry a, PatchEntry b) {
+            return Short.compare(a.priority, b.priority);
+        }
+    };
+
+    private static final Comparator<PrioritizedHook> HOOK_BY_PRIORITY = new Comparator<PrioritizedHook>() {
+        @Override
+        public int compare(PrioritizedHook a, PrioritizedHook b) {
+            int c = Short.compare(a.priority, b.priority);
+            return c != 0 ? c : Integer.compare(a.order, b.order);
+        }
+    };
+
+    private static final Comparator<ReturnDedup> DEDUP_BY_PRIORITY = new Comparator<ReturnDedup>() {
+        @Override
+        public int compare(ReturnDedup a, ReturnDedup b) {
+            return Short.compare(a.priority, b.priority);
+        }
+    };
+
+    private static final Comparator<HeadReturnVeto> HEAD_VETO_BY_PRIORITY = new Comparator<HeadReturnVeto>() {
+        @Override
+        public int compare(HeadReturnVeto a, HeadReturnVeto b) {
+            return Short.compare(a.priority, b.priority);
+        }
+    };
+
+    private static final Comparator<FieldGetRedirect> FIELD_REDIR_BY_PRIORITY = new Comparator<FieldGetRedirect>() {
+        @Override
+        public int compare(FieldGetRedirect a, FieldGetRedirect b) {
+            return Short.compare(a.priority, b.priority);
+        }
+    };
+
+    private static final Comparator<ResolvedRedirect> REDIR_BY_PRIORITY = new Comparator<ResolvedRedirect>() {
+        @Override
+        public int compare(ResolvedRedirect a, ResolvedRedirect b) {
+            return Short.compare(a.priority, b.priority);
+        }
+    };
+
+    private final int mcVersion;
+    private final boolean dedicatedServer;
+    private final Map<String, LoweredOwner> owners;
+    private final Map<String, List<ResolvedRedirect>> redirectsByOwner;
+    private final List<ResolvedRedirect> allRedirects;
+    private final int activeEntryCount;
+    private final int unresolvedCount;
+    private final int skippedCount;
+    private final HostDiagRing diag;
+
+    private McptLowerer(
+            int mcVersion,
+            boolean dedicatedServer,
+            Map<String, LoweredOwner> owners,
+            Map<String, List<ResolvedRedirect>> redirectsByOwner,
+            List<ResolvedRedirect> allRedirects,
+            int activeEntryCount,
+            int unresolvedCount,
+            int skippedCount,
+            HostDiagRing diag) {
+        this.mcVersion = mcVersion;
+        this.dedicatedServer = dedicatedServer;
+        this.owners = owners;
+        this.redirectsByOwner = redirectsByOwner;
+        this.allRedirects = allRedirects;
+        this.activeEntryCount = activeEntryCount;
+        this.unresolvedCount = unresolvedCount;
+        this.skippedCount = skippedCount;
+        this.diag = diag;
+    }
+
+    /** Lowered {@link PatchKind#DEDUPLICATE_RETURN} rewrite inserted before every {@code areturn}. */
+    public static final class ReturnDedup {
+        public final String methodName;
+        public final String methodDesc;
+        public final String helperClass;
+        public final String helperMethod;
+        public final String helperDesc;
+        public final String checkcastInternal;
+        public final short priority;
+        public final boolean reloadScoped;
+
+        ReturnDedup(
+                String methodName, String methodDesc,
+                String helperClass, String helperMethod, String helperDesc,
+                String checkcastInternal, short priority, boolean reloadScoped) {
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.helperClass = helperClass;
+            this.helperMethod = helperMethod;
+            this.helperDesc = helperDesc;
+            this.checkcastInternal = checkcastInternal;
+            this.priority = priority;
+            this.reloadScoped = reloadScoped;
+        }
+
+        @Override
+        public String toString() {
+            return "ReturnDedup{" + methodName + methodDesc + " -> " + helperClass + "."
+                + helperMethod + helperDesc
+                + (checkcastInternal != null ? " checkcast " + checkcastInternal : "") + "}";
+        }
+    }
+
+    /** Head-return-veto strategy used by {@link HeadReturnVeto}. */
+    public enum HeadReturnMode {
+        /** Replaces a {@code void} method body with the helper call followed by {@code return}. */
+        UNCONDITIONAL_VOID,
+        /** Invokes a reference-returning helper at entry, returning non-null results early and falling through on {@code null}. */
+        NON_NULL_REF
+    }
+
+    /** Lowered head-return-veto transform for {@code void} {@code ReplaceFieldTable} and reference {@code LazyFieldInit}. */
+    public static final class HeadReturnVeto {
+        public final String methodName;
+        public final String methodDesc;
+        public final HeadReturnMode mode;
+        public final String helperClass;
+        public final String helperMethod;
+        public final String helperDesc;
+        public final String helperReturnInternal;
+        public final String checkcastInternal;
+        public final boolean isStaticTarget;
+        public final boolean passThis;
+        public final boolean passArgs;
+        public final boolean hasTrailingInt;
+        public final int trailingInt;
+        public final short priority;
+        private final Arg[] args;
+        final int argSlots;
+
+        HeadReturnVeto(
+                String methodName, String methodDesc, HeadReturnMode mode,
+                String helperClass, String helperMethod, String helperDesc,
+                String helperReturnInternal, String checkcastInternal,
+                boolean isStaticTarget, boolean passThis, boolean passArgs,
+                boolean hasTrailingInt, int trailingInt, short priority,
+                Arg[] args, int argSlots) {
+            this.methodName = methodName;
+            this.methodDesc = methodDesc;
+            this.mode = mode;
+            this.helperClass = helperClass;
+            this.helperMethod = helperMethod;
+            this.helperDesc = helperDesc;
+            this.helperReturnInternal = helperReturnInternal;
+            this.checkcastInternal = checkcastInternal;
+            this.isStaticTarget = isStaticTarget;
+            this.passThis = passThis;
+            this.passArgs = passArgs;
+            this.hasTrailingInt = hasTrailingInt;
+            this.trailingInt = trailingInt;
+            this.priority = priority;
+            this.args = args.clone();
+            this.argSlots = argSlots;
+        }
+
+        /** Returns a defensive copy of the {@link Arg} list forwarded to the helper. */
+        public Arg[] args() {
+            return args.clone();
+        }
+
+        @Override
+        public String toString() {
+            return "HeadReturnVeto{mode=" + mode + ", " + methodName + methodDesc + " -> "
+                + helperClass + "." + helperMethod + helperDesc
+                + (checkcastInternal != null ? " checkcast " + checkcastInternal : "") + "}";
+        }
+    }
+
+    /** Lowered field-read redirect for field-targeted {@link PatchKind#LAZY_FIELD_INIT}. */
+    public static final class FieldGetRedirect {
+        public final String fieldOwner;
+        public final String fieldName;
+        public final String fieldDesc;
+        public final boolean isStaticField;
+        public final String helperClass;
+        public final String helperMethod;
+        public final String helperDesc;
+        public final String checkcastInternal;
+        public final short priority;
+
+        FieldGetRedirect(
+                String fieldOwner, String fieldName, String fieldDesc, boolean isStaticField,
+                String helperClass, String helperMethod, String helperDesc,
+                String checkcastInternal, short priority) {
+            this.fieldOwner = fieldOwner;
+            this.fieldName = fieldName;
+            this.fieldDesc = fieldDesc;
+            this.isStaticField = isStaticField;
+            this.helperClass = helperClass;
+            this.helperMethod = helperMethod;
+            this.helperDesc = helperDesc;
+            this.checkcastInternal = checkcastInternal;
+            this.priority = priority;
+        }
+
+        @Override
+        public String toString() {
+            return "FieldGetRedirect{" + (isStaticField ? "getstatic " : "getfield ")
+                + fieldOwner + "." + fieldName + ":" + fieldDesc + " -> "
+                + helperClass + "." + helperMethod + helperDesc + "}";
+        }
+    }
+
+    /** Resolved {@link PatchKind#REDIRECT_INVOKE} callee rule matched across loaded classes. */
+    public static final class ResolvedRedirect {
+        public final String calleeOwner;
+        public final String calleeName;
+        public final String calleeDesc;
+        public final String helperClass;
+        public final String helperMethod;
+        public final String helperDesc;
+        public final boolean staticOnly;
+        public final int calleeParamSlots;
+        public final int helperParamSlots;
+        public final boolean firstHelperParamIsRef;
+        public final short priority;
+        final String key;
+
+        ResolvedRedirect(
+                String calleeOwner, String calleeName, String calleeDesc,
+                String helperClass, String helperMethod, String helperDesc,
+                boolean staticOnly, int calleeParamSlots, int helperParamSlots,
+                boolean firstHelperParamIsRef, short priority) {
+            this.calleeOwner = calleeOwner;
+            this.calleeName = calleeName;
+            this.calleeDesc = calleeDesc;
+            this.helperClass = helperClass;
+            this.helperMethod = helperMethod;
+            this.helperDesc = helperDesc;
+            this.staticOnly = staticOnly;
+            this.calleeParamSlots = calleeParamSlots;
+            this.helperParamSlots = helperParamSlots;
+            this.firstHelperParamIsRef = firstHelperParamIsRef;
+            this.priority = priority;
+            this.key = calleeOwner + "\0" + calleeName + "\0" + calleeDesc;
+        }
+
+        boolean compatibleWithInvoke(boolean hasReceiver) {
+            if (staticOnly && hasReceiver) {
+                return false;
+            }
+            int expected = calleeParamSlots + (hasReceiver ? 1 : 0);
+            if (helperParamSlots != expected) {
+                return false;
+            }
+            return !hasReceiver || firstHelperParamIsRef;
+        }
+
+        @Override
+        public String toString() {
+            return "ResolvedRedirect{" + calleeOwner + "." + calleeName + calleeDesc
+                + " -> " + helperClass + "." + helperMethod + helperDesc + "}";
+        }
+    }
+
+    private static final class PrioritizedHook {
+        final MethodHook hook;
+        final short priority;
+        final int order;
+
+        PrioritizedHook(MethodHook hook, short priority, int order) {
+            this.hook = hook;
+            this.priority = priority;
+            this.order = order;
+        }
+    }
+
+    /** Immutable lowered transform plan ready to inspect or apply to a single classfile. */
+    public static final class ClassPlan {
+        /** Shared empty plan producing no bytecode changes. */
+        public static final ClassPlan EMPTY = new ClassPlan(
+            "",
+            Collections.<PrioritizedHook>emptyList(),
+            Collections.<MethodHook>emptyList(),
+            Collections.<InjectField>emptyList(),
+            Collections.<ReturnDedup>emptyList(),
+            Collections.<HeadReturnVeto>emptyList(),
+            Collections.<FieldGetRedirect>emptyList());
+
+        private final String runtimeClassName;
+        private final List<PrioritizedHook> prioritizedHooks;
+        private final List<MethodHook> hooks;
+        private final List<InjectField> fields;
+        private final List<ReturnDedup> returnDedups;
+        private final List<HeadReturnVeto> headReturnVetos;
+        private final List<FieldGetRedirect> fieldGetRedirects;
+
+        ClassPlan(
+                String runtimeClassName,
+                List<PrioritizedHook> prioritizedHooks,
+                List<MethodHook> hooks,
+                List<InjectField> fields,
+                List<ReturnDedup> returnDedups,
+                List<HeadReturnVeto> headReturnVetos,
+                List<FieldGetRedirect> fieldGetRedirects) {
+            this.runtimeClassName = runtimeClassName;
+            this.prioritizedHooks = prioritizedHooks;
+            this.hooks = hooks;
+            this.fields = fields;
+            this.returnDedups = returnDedups;
+            this.headReturnVetos = headReturnVetos;
+            this.fieldGetRedirects = fieldGetRedirects;
+        }
+
+        /** Returns the runtime (obfuscated or identity) JVM internal class name. */
+        public String runtimeClassName() {
+            return runtimeClassName;
+        }
+
+        /** Returns all lowered {@link ClassFilePatcherV2.MethodHook} operations in priority order. */
+        public List<MethodHook> hooks() {
+            return hooks;
+        }
+
+        /** Returns all lowered synthetic {@link ClassFilePatcherV2.InjectField} declarations. */
+        public List<InjectField> fields() {
+            return fields;
+        }
+
+        /** Returns all lowered {@link PatchKind#DEDUPLICATE_RETURN} rewrites. */
+        public List<ReturnDedup> returnDedups() {
+            return returnDedups;
+        }
+
+        /** Returns all lowered {@link HeadReturnVeto} transforms. */
+        public List<HeadReturnVeto> headReturnVetos() {
+            return headReturnVetos;
+        }
+
+        /** Returns all lowered {@link FieldGetRedirect} transforms. */
+        public List<FieldGetRedirect> fieldGetRedirects() {
+            return fieldGetRedirects;
+        }
+
+        /** Returns {@code true} when this plan contains zero transforms. */
+        public boolean isEmpty() {
+            return hooks.isEmpty()
+                && fields.isEmpty()
+                && returnDedups.isEmpty()
+                && headReturnVetos.isEmpty()
+                && fieldGetRedirects.isEmpty();
+        }
+
+        /**
+         * Applies this lowered plan to {@code classBytes}.
+         *
+         * @return the modified classfile bytes, or {@code null} when nothing changed.
+         */
+        public byte[] apply(byte[] classBytes) {
+            if (classBytes == null || isEmpty()) {
+                return null;
+            }
+            byte[] cur = classBytes;
+            boolean changed = false;
+
+            if (headReturnVetos.isEmpty()) {
+                if (!returnDedups.isEmpty() || !fieldGetRedirects.isEmpty()) {
+                    byte[] body = BytecodeRewriter.apply(
+                        cur, Collections.<HeadReturnVeto>emptyList(), returnDedups, fieldGetRedirects);
+                    if (body != null) {
+                        cur = body;
+                        changed = true;
+                    }
+                }
+                if (!hooks.isEmpty() || !fields.isEmpty()) {
+                    byte[] patched = ClassFilePatcherV2.patch(cur, hooks, fields);
+                    if (patched != null) {
+                        cur = patched;
+                        changed = true;
+                    }
+                }
+                return changed ? cur : null;
+            }
+
+            List<HeadReturnVeto> uncondVoids = new ArrayList<HeadReturnVeto>(headReturnVetos.size());
+            List<HeadReturnVeto> refVetos = new ArrayList<HeadReturnVeto>(headReturnVetos.size());
+            Map<String, Short> earliestRefVetoPrio = new HashMap<String, Short>();
+            for (int i = 0; i < headReturnVetos.size(); i++) {
+                HeadReturnVeto hv = headReturnVetos.get(i);
+                if (hv.mode == HeadReturnMode.UNCONDITIONAL_VOID) {
+                    uncondVoids.add(hv);
+                } else {
+                    refVetos.add(hv);
+                    String mk = methodKey(hv.methodName, hv.methodDesc);
+                    Short prev = earliestRefVetoPrio.get(mk);
+                    if (prev == null || hv.priority < prev.shortValue()) {
+                        earliestRefVetoPrio.put(mk, Short.valueOf(hv.priority));
+                    }
+                }
+            }
+
+            // Pass 1: unconditional void body replacements, ARETURN dedups, and field-get redirects.
+            if (!uncondVoids.isEmpty() || !returnDedups.isEmpty() || !fieldGetRedirects.isEmpty()) {
+                byte[] body = BytecodeRewriter.apply(cur, uncondVoids, returnDedups, fieldGetRedirects);
+                if (body != null) {
+                    cur = body;
+                    changed = true;
+                }
+            }
+
+            if (refVetos.isEmpty()) {
+                if (!hooks.isEmpty() || !fields.isEmpty()) {
+                    byte[] patched = ClassFilePatcherV2.patch(cur, hooks, fields);
+                    if (patched != null) {
+                        cur = patched;
+                        changed = true;
+                    }
+                }
+                return changed ? cur : null;
+            }
+
+            // Partition HEAD/HEAD_VETO hooks around non-null reference head vetoes so
+            // earlier-priority head hooks run outside the veto and tail hooks stay skipped on veto.
+            List<MethodHook> innerHooks = new ArrayList<MethodHook>(prioritizedHooks.size());
+            List<MethodHook> outerHeadHooks = new ArrayList<MethodHook>();
+            for (int i = 0; i < prioritizedHooks.size(); i++) {
+                PrioritizedHook ph = prioritizedHooks.get(i);
+                Point pt = ph.hook.point;
+                if (pt == Point.HEAD || pt == Point.HEAD_VETO) {
+                    Short cutoff = earliestRefVetoPrio.get(methodKey(ph.hook.methodName, ph.hook.methodDesc));
+                    if (cutoff != null && ph.priority <= cutoff.shortValue()) {
+                        outerHeadHooks.add(ph.hook);
+                        continue;
+                    }
+                }
+                innerHooks.add(ph.hook);
+            }
+
+            // Pass 2: inner hooks, tail hooks, redirects, and injected fields.
+            if (!innerHooks.isEmpty() || !fields.isEmpty()) {
+                byte[] patched = ClassFilePatcherV2.patch(cur, innerHooks, fields);
+                if (patched != null) {
+                    cur = patched;
+                    changed = true;
+                }
+            }
+
+            // Pass 3: non-null reference head-veto prologues.
+            byte[] withVetos = BytecodeRewriter.apply(
+                cur, refVetos, Collections.<ReturnDedup>emptyList(), Collections.<FieldGetRedirect>emptyList());
+            if (withVetos != null) {
+                cur = withVetos;
+                changed = true;
+            }
+
+            // Pass 4: outer HEAD/HEAD_VETO hooks running before the non-null reference head veto.
+            if (!outerHeadHooks.isEmpty()) {
+                byte[] patchedOuter = ClassFilePatcherV2.patch(cur, outerHeadHooks, null);
+                if (patchedOuter != null) {
+                    cur = patchedOuter;
+                    changed = true;
+                }
+            }
+
+            return changed ? cur : null;
+        }
+    }
+
+    private static final class OwnerBuilder {
+        final List<PrioritizedHook> hooks = new ArrayList<PrioritizedHook>(4);
+        final List<InjectField> fields = new ArrayList<InjectField>(2);
+        final Set<String> seenFieldKeys = new HashSet<String>(4);
+        final List<ReturnDedup> returnDedups = new ArrayList<ReturnDedup>(2);
+        final List<HeadReturnVeto> headReturnVetos = new ArrayList<HeadReturnVeto>(2);
+        final List<FieldGetRedirect> fieldGetRedirects = new ArrayList<FieldGetRedirect>(2);
+        final Set<String> seenFieldRedirKeys = new HashSet<String>(4);
+        final Set<String> replacedMethods = new HashSet<String>(2);
+
+        void addField(InjectField field) {
+            if (seenFieldKeys.add(field.name + "\0" + field.desc)) {
+                fields.add(field);
+            }
+        }
+
+        boolean isEmpty() {
+            return hooks.isEmpty()
+                && fields.isEmpty()
+                && returnDedups.isEmpty()
+                && headReturnVetos.isEmpty()
+                && fieldGetRedirects.isEmpty();
+        }
+
+        LoweredOwner freeze(String runtimeOwner) {
+            if (hooks.size() > 1) {
+                Collections.sort(hooks, HOOK_BY_PRIORITY);
+            }
+            if (returnDedups.size() > 1) {
+                Collections.sort(returnDedups, DEDUP_BY_PRIORITY);
+            }
+            if (headReturnVetos.size() > 1) {
+                Collections.sort(headReturnVetos, HEAD_VETO_BY_PRIORITY);
+            }
+            if (fieldGetRedirects.size() > 1) {
+                Collections.sort(fieldGetRedirects, FIELD_REDIR_BY_PRIORITY);
+            }
+            List<MethodHook> plainHooks = new ArrayList<MethodHook>(hooks.size());
+            for (int i = 0; i < hooks.size(); i++) {
+                plainHooks.add(hooks.get(i).hook);
+            }
+            ClassPlan staticPlan = new ClassPlan(
+                runtimeOwner,
+                Collections.unmodifiableList(new ArrayList<PrioritizedHook>(hooks)),
+                Collections.unmodifiableList(plainHooks),
+                Collections.unmodifiableList(new ArrayList<InjectField>(fields)),
+                Collections.unmodifiableList(new ArrayList<ReturnDedup>(returnDedups)),
+                Collections.unmodifiableList(new ArrayList<HeadReturnVeto>(headReturnVetos)),
+                Collections.unmodifiableList(new ArrayList<FieldGetRedirect>(fieldGetRedirects)));
+            Set<String> replaced = replacedMethods.isEmpty()
+                ? Collections.<String>emptySet()
+                : Collections.unmodifiableSet(new HashSet<String>(replacedMethods));
+            return new LoweredOwner(staticPlan, replaced);
+        }
+    }
+
+    private static final class LoweredOwner {
+        final ClassPlan staticPlan;
+        final Set<String> replacedMethods;
+
+        LoweredOwner(ClassPlan staticPlan, Set<String> replacedMethods) {
+            this.staticPlan = staticPlan;
+            this.replacedMethods = replacedMethods;
+        }
+    }
+
+    private static final class BuiltArgs {
+        final Arg[] args;
+        final int argSlots;
+        final boolean passThis;
+        final boolean passArgs;
+        final boolean hasTrailingInt;
+        final int trailingInt;
+
+        BuiltArgs(
+                Arg[] args, int argSlots,
+                boolean passThis, boolean passArgs,
+                boolean hasTrailingInt, int trailingInt) {
+            this.args = args;
+            this.argSlots = argSlots;
+            this.passThis = passThis;
+            this.passArgs = passArgs;
+            this.hasTrailingInt = hasTrailingInt;
+            this.trailingInt = trailingInt;
+        }
+    }
+
+    /**
+     * Compiles and resolves all active {@code MCPT1} entries for {@code mcVersion}
+     * against {@code symbols}. Missing required symbols are logged to {@code diag}
+     * (never silently ignored).
+     */
+    public static McptLowerer compile(
+            int mcVersion,
+            boolean dedicatedServer,
+            SymbolTable symbols,
+            PatchTable patches,
+            HostDiagRing diag) {
+        return compile(mcVersion, dedicatedServer, false, symbols, patches, diag);
+    }
+
+    /**
+     * Compiles and resolves all active {@code MCPT1} entries for {@code mcVersion}
+     * against {@code symbols}.
+     *
+     * @param strict when {@code true}, throws {@link IllegalStateException} if any
+     *               non-optional entry fails {@link SymbolTable} resolution or
+     *               descriptor validation.
+     */
+    public static McptLowerer compile(
+            int mcVersion,
+            boolean dedicatedServer,
+            boolean strict,
+            SymbolTable symbols,
+            PatchTable patches,
+            HostDiagRing diag) {
+        Objects.requireNonNull(symbols, "symbols");
+        PatchTable table = patches != null ? patches : PatchTable.EMPTY;
+        List<PatchEntry> active = new ArrayList<PatchEntry>(table.filterForMc(mcVersion));
+        if (active.size() > 1) {
+            Collections.sort(active, BY_PRIORITY);
+        }
+
+        Compiler compiler = new Compiler(mcVersion, dedicatedServer, strict, symbols, diag);
+        for (int i = 0; i < active.size(); i++) {
+            compiler.lowerEntry(active.get(i));
+        }
+        return compiler.finish();
+    }
+
+    /** Returns the packed Minecraft version code this lowerer targets. */
+    public int mcVersion() {
+        return mcVersion;
+    }
+
+    /** Returns {@code true} when compiled for a dedicated server distribution. */
+    public boolean isDedicatedServer() {
+        return dedicatedServer;
+    }
+
+    /** Returns the number of distinct runtime owner classes with owner-scoped transforms. */
+    public int targetClassCount() {
+        return owners.size();
+    }
+
+    /** Returns the number of resolved {@link PatchKind#REDIRECT_INVOKE} call-site rules. */
+    public int redirectCount() {
+        return allRedirects.size();
+    }
+
+    /** Returns the total count of active, successfully lowered {@code MCPT1} entries across all 8 kinds. */
+    public int activeEntryCount() {
+        return activeEntryCount;
+    }
+
+    /** Returns the count of entries whose target owner, method, or field was missing from {@code MVMAP}. */
+    public int unresolvedCount() {
+        return unresolvedCount;
+    }
+
+    /** Returns the count of entries skipped due to side filtering, validation mismatch, or conflict. */
+    public int skippedCount() {
+        return skippedCount;
+    }
+
+    /** Returns {@code true} when {@code runtimeInternalName} has at least one owner-scoped transform. */
+    public boolean targetsClass(String runtimeInternalName) {
+        return runtimeInternalName != null && owners.containsKey(runtimeInternalName);
+    }
+
+    /** Returns {@code true} when at least one {@link PatchKind#REDIRECT_INVOKE} rule is active. */
+    public boolean hasGlobalRedirects() {
+        return !allRedirects.isEmpty();
+    }
+
+    /** Returns {@code true} when {@code runtimeInternalName} has owner-scoped patches or global redirects exist. */
+    public boolean mayTransformClass(String runtimeInternalName) {
+        return runtimeInternalName != null && (owners.containsKey(runtimeInternalName) || !allRedirects.isEmpty());
+    }
+
+    /** Returns all resolved {@link PatchKind#REDIRECT_INVOKE} rules in ascending priority order. */
+    public List<ResolvedRedirect> redirects() {
+        return allRedirects;
+    }
+
+    /**
+     * Produces the complete lowered {@link ClassPlan} for {@code runtimeInternalName}.
+     * When {@code classBytes} is non-null and global {@link PatchKind#REDIRECT_INVOKE}
+     * rules are active, performs a fast constant-pool pre-filter and scans matching
+     * methods to emit exact {@link MethodHook#redirectInvoke} hooks.
+     */
+    public ClassPlan lower(String runtimeInternalName, byte[] classBytes) {
+        if (runtimeInternalName == null || runtimeInternalName.isEmpty()) {
+            return ClassPlan.EMPTY;
+        }
+        LoweredOwner owner = owners.get(runtimeInternalName);
+        Set<String> replaced = owner != null ? owner.replacedMethods : Collections.<String>emptySet();
+
+        List<PrioritizedHook> redirectHooks = Collections.emptyList();
+        if (classBytes != null && !redirectsByOwner.isEmpty()) {
+            redirectHooks = scanRedirectHooks(runtimeInternalName, classBytes, replaced);
+        }
+
+        if (owner == null) {
+            if (redirectHooks.isEmpty()) {
+                return ClassPlan.EMPTY;
+            }
+            List<MethodHook> plain = new ArrayList<MethodHook>(redirectHooks.size());
+            for (int i = 0; i < redirectHooks.size(); i++) {
+                plain.add(redirectHooks.get(i).hook);
+            }
+            return new ClassPlan(
+                runtimeInternalName,
+                Collections.unmodifiableList(redirectHooks),
+                Collections.unmodifiableList(plain),
+                Collections.<InjectField>emptyList(),
+                Collections.<ReturnDedup>emptyList(),
+                Collections.<HeadReturnVeto>emptyList(),
+                Collections.<FieldGetRedirect>emptyList());
+        }
+
+        if (redirectHooks.isEmpty()) {
+            return owner.staticPlan;
+        }
+
+        ClassPlan base = owner.staticPlan;
+        List<PrioritizedHook> merged = new ArrayList<PrioritizedHook>(base.prioritizedHooks.size() + redirectHooks.size());
+        merged.addAll(base.prioritizedHooks);
+        merged.addAll(redirectHooks);
+        Collections.sort(merged, HOOK_BY_PRIORITY);
+        List<MethodHook> plain = new ArrayList<MethodHook>(merged.size());
+        for (int i = 0; i < merged.size(); i++) {
+            plain.add(merged.get(i).hook);
+        }
+        return new ClassPlan(
+            runtimeInternalName,
+            Collections.unmodifiableList(merged),
+            Collections.unmodifiableList(plain),
+            base.fields,
+            base.returnDedups,
+            base.headReturnVetos,
+            base.fieldGetRedirects);
+    }
+
+    /**
+     * Lowers and applies all matching transforms for {@code runtimeInternalName}
+     * to {@code classBytes}.
+     *
+     * @return the modified classfile bytes, or {@code null} when unchanged.
+     */
+    public byte[] transform(String runtimeInternalName, byte[] classBytes) {
+        if (classBytes == null || !mayTransformClass(runtimeInternalName)) {
+            return null;
+        }
+        ClassPlan plan = lower(runtimeInternalName, classBytes);
+        return plan.isEmpty() ? null : plan.apply(classBytes);
+    }
+
+    /**
+     * Returns {@code true} when a {@code checkcast} is required to narrow a helper's
+     * reference return descriptor (such as {@code Ljava/lang/Object;}) to a more
+     * specific class or array return descriptor.
+     */
+    public static boolean needsCheckcast(String helperReturnDesc, String targetReturnDesc) {
+        if (!isRefDesc(helperReturnDesc) || !isRefDesc(targetReturnDesc)) {
+            return false;
+        }
+        if (OBJECT_DESC.equals(targetReturnDesc) || targetReturnDesc.equals(helperReturnDesc)) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Converts a reference field descriptor ({@code Lfoo/Bar;} or {@code [I}) to a JVM internal name. */
+    public static String refDescToInternal(String refDesc) {
+        if (!isRefDesc(refDesc)) {
+            throw new IllegalArgumentException("not a reference descriptor: " + refDesc);
+        }
+        if (refDesc.charAt(0) == '[') {
+            return refDesc;
+        }
+        return refDesc.substring(1, refDesc.length() - 1);
+    }
+
+    /** Extracts the return-type descriptor substring from a validated JVM method descriptor. */
+    public static String returnDescriptor(String methodDesc) {
+        if (methodDesc == null) {
+            throw new IllegalArgumentException("null method descriptor");
+        }
+        int close = methodDesc.indexOf(')');
+        if (close <= 0 || methodDesc.charAt(0) != '(' || close + 1 >= methodDesc.length()) {
+            throw new IllegalArgumentException("invalid method descriptor: " + methodDesc);
+        }
+        return methodDesc.substring(close + 1);
+    }
+
+    private List<PrioritizedHook> scanRedirectHooks(
+            String runtimeClassName, byte[] classBytes, Set<String> replacedMethods) {
+        if (classBytes.length < 24 || u32(classBytes, 0) != CLASS_MAGIC) {
+            return Collections.emptyList();
+        }
+        ConstantPool cp = ConstantPool.parse(classBytes, 8);
+        Map<Integer, ResolvedRedirect> cpIndexToRedirect = cp.matchRedirectMethodRefs(redirectsByOwner, runtimeClassName);
+        if (cpIndexToRedirect.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        int pos = cp.endOffset;
+        require(classBytes, pos, 6);
+        pos += 6; // access_flags, this_class, super_class
+        require(classBytes, pos, 2);
+        int ifCount = u16(classBytes, pos);
+        pos += 2;
+        require(classBytes, pos, ifCount * 2);
+        pos += ifCount * 2;
+        pos = skipMembers(classBytes, pos); // fields
+
+        require(classBytes, pos, 2);
+        int methodCount = u16(classBytes, pos);
+        pos += 2;
+
+        List<PrioritizedHook> out = Collections.emptyList();
+        int order = 1_000_000;
+        for (int i = 0; i < methodCount; i++) {
+            require(classBytes, pos, 8);
+            int mNameIdx = u16(classBytes, pos + 2);
+            int mDescIdx = u16(classBytes, pos + 4);
+            int mAttrCount = u16(classBytes, pos + 6);
+            pos += 8;
+
+            String mName = null;
+            String mDesc = null;
+            boolean methodReplaced = false;
+            for (int a = 0; a < mAttrCount; a++) {
+                require(classBytes, pos, 6);
+                int aNameIdx = u16(classBytes, pos);
+                int aLen = u32(classBytes, pos + 2);
+                pos += 6;
+                if (aLen < 0) {
+                    throw new IllegalArgumentException("negative attribute length");
+                }
+                require(classBytes, pos, aLen);
+                if (!methodReplaced && "Code".equals(cp.utf8(aNameIdx))) {
+                    if (mName == null) {
+                        mName = cp.utf8(mNameIdx);
+                        mDesc = cp.utf8(mDescIdx);
+                        if (replacedMethods.contains(methodKey(mName, mDesc))) {
+                            methodReplaced = true;
+                        }
+                    }
+                    if (!methodReplaced && aLen >= 12) {
+                        int codeLen = u32(classBytes, pos + 4);
+                        if (codeLen > 0 && codeLen <= MAX_CODE_LEN && 8 + codeLen <= aLen) {
+                            int codeStart = pos + 8;
+                            Map<String, ResolvedRedirect> matched = scanCodeForRedirects(
+                                classBytes, codeStart, codeLen, cpIndexToRedirect, runtimeClassName, mName, mDesc);
+                            if (!matched.isEmpty()) {
+                                if (out.isEmpty()) {
+                                    out = new ArrayList<PrioritizedHook>(matched.size());
+                                }
+                                for (ResolvedRedirect r : matched.values()) {
+                                    MethodHook hook = MethodHook.redirectInvoke(
+                                        mName, mDesc,
+                                        r.calleeOwner, r.calleeName, r.calleeDesc,
+                                        r.helperClass, r.helperMethod, r.helperDesc);
+                                    out.add(new PrioritizedHook(hook, r.priority, order++));
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += aLen;
+            }
+        }
+        return out;
+    }
+
+    private Map<String, ResolvedRedirect> scanCodeForRedirects(
+            byte[] b, int codeStart, int codeLen,
+            Map<Integer, ResolvedRedirect> cpIndexToRedirect,
+            String owner, String mName, String mDesc) {
+        Map<String, ResolvedRedirect> matched = Collections.emptyMap();
+        Set<String> rejected = null;
+        int pc = 0;
+        while (pc < codeLen) {
+            int op = b[codeStart + pc] & 0xFF;
+            int len = instructionLength(b, codeStart, codeLen, pc, op);
+            if (pc + len > codeLen) {
+                throw new IllegalArgumentException("truncated opcode 0x" + Integer.toHexString(op) + " at pc=" + pc);
+            }
+            if (op == 0xB6 || op == 0xB8 || op == 0xB9) {
+                int cpIdx = u16(b, codeStart + pc + 1);
+                ResolvedRedirect r = cpIndexToRedirect.get(Integer.valueOf(cpIdx));
+                if (r != null && (rejected == null || !rejected.contains(r.key))) {
+                    boolean hasReceiver = op == 0xB6 || op == 0xB9;
+                    if (!r.compatibleWithInvoke(hasReceiver)) {
+                        String msg = "Redirect invoke mismatch in " + owner + "." + mName + mDesc
+                            + " calling " + r.calleeOwner + "." + r.calleeName + r.calleeDesc
+                            + " (opcode 0x" + Integer.toHexString(op) + ") -> "
+                            + r.helperClass + "." + r.helperMethod + r.helperDesc;
+                        logWarn(diag, DIAG_ARG_MISMATCH, msg);
+                        if (rejected == null) {
+                            rejected = new HashSet<String>(2);
+                        }
+                        rejected.add(r.key);
+                        if (!matched.isEmpty()) {
+                            matched.remove(r.key);
+                        }
+                    } else if (!matched.containsKey(r.key)) {
+                        if (matched.isEmpty()) {
+                            matched = new LinkedHashMap<String, ResolvedRedirect>(4);
+                        }
+                        matched.put(r.key, r);
+                    }
+                }
+            }
+            pc += len;
+        }
+        return matched;
+    }
+
+    private static final class Compiler {
+        final int mcVersion;
+        final boolean dedicatedServer;
+        final boolean strict;
+        final SymbolTable symbols;
+        final HostDiagRing diag;
+
+        final Map<String, OwnerBuilder> owners = new HashMap<String, OwnerBuilder>();
+        final Map<String, List<ResolvedRedirect>> redirectsByOwner = new HashMap<String, List<ResolvedRedirect>>();
+        final Map<String, ResolvedRedirect> seenRedirects = new HashMap<String, ResolvedRedirect>();
+        final List<ResolvedRedirect> allRedirects = new ArrayList<ResolvedRedirect>();
+
+        int hookOrder;
+        int activeCount;
+        int unresolvedCount;
+        int skippedCount;
+
+        Compiler(int mcVersion, boolean dedicatedServer, boolean strict, SymbolTable symbols, HostDiagRing diag) {
+            this.mcVersion = mcVersion;
+            this.dedicatedServer = dedicatedServer;
+            this.strict = strict;
+            this.symbols = symbols;
+            this.diag = diag;
+        }
+
+        void lowerEntry(PatchEntry e) {
+            boolean clientOnly = e.hasFlag(McptPatchReader.FLAG_CLIENT_ONLY);
+            boolean serverOnly = e.hasFlag(McptPatchReader.FLAG_SERVER_ONLY);
+            if ((dedicatedServer && clientOnly) || (!dedicatedServer && serverOnly)) {
+                skippedCount++;
+                return;
+            }
+
+            boolean optional = e.hasFlag(McptPatchReader.FLAG_OPTIONAL);
+            boolean isStatic = e.hasFlag(McptPatchReader.FLAG_STATIC_TARGET);
+            String runtimeOwner = symbols.findClass(e.owner);
+            if (runtimeOwner == null || runtimeOwner.isEmpty()) {
+                unresolvedCount++;
+                reportMissing(optional, DIAG_OWNER_OPTIONAL_MISS, DIAG_OWNER_UNRESOLVED,
+                    "Patch owner unmapped for mc=" + mcVersion + ": " + e.owner);
+                return;
+            }
+
+            switch (e.kind) {
+                case HEAD_HOOK:
+                    lowerHeadOrTail(e, runtimeOwner, isStatic, optional, Point.HEAD);
+                    return;
+                case HEAD_VETO:
+                    lowerHeadVeto(e, runtimeOwner, isStatic, optional);
+                    return;
+                case TAIL_HOOK:
+                    lowerHeadOrTail(e, runtimeOwner, isStatic, optional, Point.TAIL);
+                    return;
+                case REPLACE_FIELD_TABLE:
+                    lowerReplaceFieldTable(e, runtimeOwner, isStatic, optional);
+                    return;
+                case DEDUPLICATE_RETURN:
+                    lowerDeduplicateReturn(e, runtimeOwner, optional);
+                    return;
+                case LAZY_FIELD_INIT:
+                    lowerLazyFieldInit(e, runtimeOwner, isStatic, optional);
+                    return;
+                case INJECT_CACHED_FIELD:
+                    lowerInjectCachedField(e, runtimeOwner, isStatic, optional);
+                    return;
+                case REDIRECT_INVOKE:
+                    lowerRedirectInvoke(e, runtimeOwner, isStatic, optional);
+                    return;
+            }
+            throw new IllegalStateException("Unhandled MCPT1 PatchKind: " + e.kind);
+        }
+
+        private void lowerHeadOrTail(
+                PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional, Point point) {
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            BuiltArgs built = buildHookArgs(e, isStatic, method[1], optional, false);
+            if (built == null) {
+                return;
+            }
+            MethodHook hook = point == Point.HEAD
+                ? MethodHook.head(method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, built.args)
+                : MethodHook.tail(method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, built.args);
+            owner(runtimeOwner).hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+            activeCount++;
+        }
+
+        private void lowerHeadVeto(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH, "Invalid HEAD_VETO helper descriptor: " + e.helperDesc);
+                return;
+            }
+            String helperRet = returnDescriptor(e.helperDesc);
+            if (!isIntCategory(helperRet)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "HEAD_VETO helper must return boolean/int-category for " + e.owner + "." + e.member
+                        + ", got " + helperRet);
+                return;
+            }
+            BuiltArgs built = buildHookArgs(e, isStatic, method[1], optional, false);
+            if (built == null) {
+                return;
+            }
+            MethodHook hook = MethodHook.headVeto(
+                method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, built.args);
+            owner(runtimeOwner).hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+            activeCount++;
+        }
+
+        private void lowerReplaceFieldTable(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            String mName = method[0];
+            String mDesc = method[1];
+            if ("<init>".equals(mName) || "<clinit>".equals(mName)) {
+                reportInvalid(optional, DIAG_INVALID_TARGET,
+                    "REPLACE_FIELD_TABLE cannot target " + e.owner + "." + mName);
+                return;
+            }
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid REPLACE_FIELD_TABLE helper descriptor: " + e.helperDesc);
+                return;
+            }
+            BuiltArgs built = buildHookArgs(e, isStatic, mDesc, optional, true);
+            if (built == null) {
+                return;
+            }
+            String helperRet = returnDescriptor(e.helperDesc);
+            String methodRet = returnDescriptor(mDesc);
+            OwnerBuilder ob = owner(runtimeOwner);
+
+            if (isIntCategory(helperRet)) {
+                MethodHook hook = MethodHook.headVeto(
+                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, built.args);
+                ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+                activeCount++;
+                return;
+            }
+            if ("V".equals(helperRet)) {
+                if (!"V".equals(methodRet)) {
+                    reportInvalid(optional, DIAG_DESC_MISMATCH,
+                        "REPLACE_FIELD_TABLE void helper requires void target method for "
+                            + e.owner + "." + e.member + mDesc);
+                    return;
+                }
+                ob.headReturnVetos.add(new HeadReturnVeto(
+                    mName, mDesc, HeadReturnMode.UNCONDITIONAL_VOID,
+                    e.helperClass, e.helperMethod, e.helperDesc,
+                    null, null,
+                    isStatic, built.passThis, built.passArgs,
+                    built.hasTrailingInt, built.trailingInt, e.priority,
+                    built.args, built.argSlots));
+                ob.replacedMethods.add(methodKey(mName, mDesc));
+                activeCount++;
+                return;
+            }
+            if (isRefDesc(helperRet) && isRefDesc(methodRet)) {
+                String cast = needsCheckcast(helperRet, methodRet) ? refDescToInternal(methodRet) : null;
+                ob.headReturnVetos.add(new HeadReturnVeto(
+                    mName, mDesc, HeadReturnMode.NON_NULL_REF,
+                    e.helperClass, e.helperMethod, e.helperDesc,
+                    refDescToInternal(helperRet), cast,
+                    isStatic, built.passThis, built.passArgs,
+                    built.hasTrailingInt, built.trailingInt, e.priority,
+                    built.args, built.argSlots));
+                activeCount++;
+                return;
+            }
+            reportInvalid(optional, DIAG_DESC_MISMATCH,
+                "Incompatible REPLACE_FIELD_TABLE return types for " + e.owner + "." + e.member
+                    + ": helper=" + helperRet + ", target=" + methodRet);
+        }
+
+        private void lowerDeduplicateReturn(PatchEntry e, String runtimeOwner, boolean optional) {
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            String mName = method[0];
+            String mDesc = method[1];
+            String methodRet = returnDescriptor(mDesc);
+            if (!isRefDesc(methodRet)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "DEDUPLICATE_RETURN requires reference return type on " + e.owner + "." + e.member
+                        + mDesc + ", got " + methodRet);
+                return;
+            }
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid DEDUPLICATE_RETURN helper descriptor: " + e.helperDesc);
+                return;
+            }
+            char[] helperParams = paramCategories(e.helperDesc);
+            String helperRet = returnDescriptor(e.helperDesc);
+            if (helperParams.length != 1 || helperParams[0] != CAT_REF || !isRefDesc(helperRet)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "DEDUPLICATE_RETURN helper must accept and return a single reference, got " + e.helperDesc);
+                return;
+            }
+            String cast = needsCheckcast(helperRet, methodRet) ? refDescToInternal(methodRet) : null;
+            owner(runtimeOwner).returnDedups.add(new ReturnDedup(
+                mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc,
+                cast, e.priority, e.hasFlag(McptPatchReader.FLAG_RELOAD_SCOPED)));
+            activeCount++;
+        }
+
+        private void lowerLazyFieldInit(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid LAZY_FIELD_INIT helper descriptor: " + e.helperDesc);
+                return;
+            }
+            if (!e.desc.startsWith("(")) {
+                lowerLazyFieldRead(e, runtimeOwner, isStatic, optional);
+                return;
+            }
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            String mName = method[0];
+            String mDesc = method[1];
+            if ("<init>".equals(mName)) {
+                reportInvalid(optional, DIAG_INVALID_TARGET,
+                    "LAZY_FIELD_INIT cannot target constructor " + e.owner + ".<init>");
+                return;
+            }
+            BuiltArgs built = buildHookArgs(e, isStatic, mDesc, optional, false);
+            if (built == null) {
+                return;
+            }
+            String helperRet = returnDescriptor(e.helperDesc);
+            String methodRet = returnDescriptor(mDesc);
+            OwnerBuilder ob = owner(runtimeOwner);
+
+            if (isIntCategory(helperRet)) {
+                MethodHook hook = MethodHook.headVeto(
+                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, built.args);
+                ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
+                activeCount++;
+                return;
+            }
+            if (isRefDesc(helperRet) && isRefDesc(methodRet)) {
+                String cast = needsCheckcast(helperRet, methodRet) ? refDescToInternal(methodRet) : null;
+                ob.headReturnVetos.add(new HeadReturnVeto(
+                    mName, mDesc, HeadReturnMode.NON_NULL_REF,
+                    e.helperClass, e.helperMethod, e.helperDesc,
+                    refDescToInternal(helperRet), cast,
+                    isStatic, built.passThis, built.passArgs,
+                    built.hasTrailingInt, built.trailingInt, e.priority,
+                    built.args, built.argSlots));
+                activeCount++;
+                return;
+            }
+            reportInvalid(optional, DIAG_DESC_MISMATCH,
+                "Incompatible LAZY_FIELD_INIT return types for " + e.owner + "." + e.member
+                    + ": helper=" + helperRet + ", target=" + methodRet);
+        }
+
+        private void lowerLazyFieldRead(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            if (!isValidFieldDesc(e.desc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid LAZY_FIELD_INIT field descriptor on " + e.owner + "." + e.member + ": " + e.desc);
+                return;
+            }
+            SymbolTable.Entry mapped = symbols.findField(e.owner, e.member);
+            if (mapped == null) {
+                unresolvedCount++;
+                reportMissing(optional, DIAG_FIELD_OPTIONAL_MISS, DIAG_FIELD_UNRESOLVED,
+                    "Field unmapped: " + e.owner + "." + e.member);
+                return;
+            }
+            String fName = mapped.name();
+            String fDesc = nonEmpty(mapped.desc()) ? mapped.desc() : HostCoreAgent.remapDescriptor(e.desc, symbols);
+            if (!isValidFieldDesc(fDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid remapped LAZY_FIELD_INIT field descriptor on " + e.owner + "." + e.member + ": " + fDesc);
+                return;
+            }
+            char[] helperParams = paramCategories(e.helperDesc);
+            if (isStatic) {
+                if (helperParams.length != 0) {
+                    reportInvalid(optional, DIAG_ARG_MISMATCH,
+                        "Static LAZY_FIELD_INIT field helper must take 0 args for "
+                            + e.owner + "." + e.member + ", got " + e.helperDesc);
+                    return;
+                }
+            } else {
+                if (helperParams.length != 1 || helperParams[0] != CAT_REF) {
+                    reportInvalid(optional, DIAG_ARG_MISMATCH,
+                        "Instance LAZY_FIELD_INIT field helper must take 1 reference receiver for "
+                            + e.owner + "." + e.member + ", got " + e.helperDesc);
+                    return;
+                }
+            }
+            String helperRet = returnDescriptor(e.helperDesc);
+            if (!helperRet.equals(fDesc) && !(isRefDesc(helperRet) && isRefDesc(fDesc))) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "LAZY_FIELD_INIT field helper return mismatch for " + e.owner + "." + e.member
+                        + ": helper=" + helperRet + ", field=" + fDesc);
+                return;
+            }
+            String cast = needsCheckcast(helperRet, fDesc) ? refDescToInternal(fDesc) : null;
+            OwnerBuilder ob = owner(runtimeOwner);
+            String key = fName + "\0" + fDesc + "\0" + isStatic;
+            if (!ob.seenFieldRedirKeys.add(key)) {
+                skippedCount++;
+                logWarn(diag, DIAG_REDIRECT_CONFLICT,
+                    "Duplicate LAZY_FIELD_INIT field redirect ignored: " + runtimeOwner + "." + fName + ":" + fDesc);
+                return;
+            }
+            ob.fieldGetRedirects.add(new FieldGetRedirect(
+                runtimeOwner, fName, fDesc, isStatic,
+                e.helperClass, e.helperMethod, e.helperDesc, cast, e.priority));
+            activeCount++;
+        }
+
+        private void lowerInjectCachedField(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            if (!isValidFieldDesc(e.desc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid INJECT_CACHED_FIELD descriptor on " + e.owner + "." + e.member + ": " + e.desc);
+                return;
+            }
+            String fDesc = HostCoreAgent.remapDescriptor(e.desc, symbols);
+            if (!isValidFieldDesc(fDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid remapped INJECT_CACHED_FIELD descriptor on " + e.owner + "." + e.member + ": " + fDesc);
+                return;
+            }
+            int access = isStatic
+                ? (CACHED_FIELD_ACCESS | ClassFilePatcherV2.ACC_STATIC)
+                : CACHED_FIELD_ACCESS;
+            OwnerBuilder ob = owner(runtimeOwner);
+            ob.addField(InjectField.of(access, e.member, fDesc));
+            if (CACHED_RENDERER_FIELD.equals(e.member)) {
+                ob.addField(InjectField.of(access, RENDERER_EPOCH_FIELD, RENDERER_EPOCH_DESC));
+            }
+            activeCount++;
+        }
+
+        private void lowerRedirectInvoke(PatchEntry e, String runtimeOwner, boolean isStatic, boolean optional) {
+            String[] method = resolveMethod(e, optional);
+            if (method == null) {
+                return;
+            }
+            String calleeName = method[0];
+            String calleeDesc = method[1];
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid REDIRECT_INVOKE helper descriptor: " + e.helperDesc);
+                return;
+            }
+            int calleeSlots = ClassFilePatcherV2.descriptorParamSlots(calleeDesc);
+            int helperSlots = ClassFilePatcherV2.descriptorParamSlots(e.helperDesc);
+            char[] helperParams = paramCategories(e.helperDesc);
+            char[] calleeParams = paramCategories(calleeDesc);
+            boolean firstIsRef = helperParams.length > 0 && helperParams[0] == CAT_REF;
+
+            boolean matchesStatic = helperSlots == calleeSlots && categoriesEqual(calleeParams, 0, helperParams, 0, calleeParams.length);
+            boolean matchesVirtual = helperSlots == calleeSlots + 1 && firstIsRef
+                && categoriesEqual(calleeParams, 0, helperParams, 1, calleeParams.length);
+
+            if (isStatic ? !matchesStatic : (!matchesVirtual && !matchesStatic)) {
+                reportInvalid(optional, DIAG_ARG_MISMATCH,
+                    "REDIRECT_INVOKE arg mismatch for " + e.owner + "." + e.member + calleeDesc
+                        + " -> " + e.helperClass + "." + e.helperMethod + e.helperDesc);
+                return;
+            }
+
+            String calleeRet = returnDescriptor(calleeDesc);
+            String helperRet = returnDescriptor(e.helperDesc);
+            if (!calleeRet.equals(helperRet) && !(isRefDesc(calleeRet) && isRefDesc(helperRet))) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "REDIRECT_INVOKE return mismatch for " + e.owner + "." + e.member + calleeDesc
+                        + ": helper=" + helperRet + ", callee=" + calleeRet);
+                return;
+            }
+
+            ResolvedRedirect rr = new ResolvedRedirect(
+                runtimeOwner, calleeName, calleeDesc,
+                e.helperClass, e.helperMethod, e.helperDesc,
+                isStatic, calleeSlots, helperSlots, firstIsRef, e.priority);
+            if (seenRedirects.containsKey(rr.key)) {
+                skippedCount++;
+                logWarn(diag, DIAG_REDIRECT_CONFLICT,
+                    "Duplicate REDIRECT_INVOKE ignored (kept higher priority): "
+                        + runtimeOwner + "." + calleeName + calleeDesc);
+                return;
+            }
+            seenRedirects.put(rr.key, rr);
+            allRedirects.add(rr);
+            List<ResolvedRedirect> bucket = redirectsByOwner.get(runtimeOwner);
+            if (bucket == null) {
+                bucket = new ArrayList<ResolvedRedirect>(2);
+                redirectsByOwner.put(runtimeOwner, bucket);
+            }
+            bucket.add(rr);
+            activeCount++;
+        }
+
+        private String[] resolveMethod(PatchEntry e, boolean optional) {
+            if (!isValidMethodDesc(e.desc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid method descriptor for " + e.owner + "." + e.member + ": " + e.desc);
+                return null;
+            }
+            SymbolTable.Entry mapped = symbols.findMethod(e.owner, e.member, e.desc);
+            if (mapped == null) {
+                unresolvedCount++;
+                reportMissing(optional, DIAG_METHOD_OPTIONAL_MISS, DIAG_METHOD_UNRESOLVED,
+                    "Method unmapped: " + e.owner + "." + e.member + e.desc);
+                return null;
+            }
+            String mName = mapped.name();
+            String mDesc = nonEmpty(mapped.desc()) ? mapped.desc() : HostCoreAgent.remapDescriptor(e.desc, symbols);
+            if (!isValidMethodDesc(mDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid remapped method descriptor for " + e.owner + "." + e.member + ": " + mDesc);
+                return null;
+            }
+            return new String[] { mName, mDesc };
+        }
+
+        private BuiltArgs buildHookArgs(
+                PatchEntry e, boolean isStatic, String methodDesc, boolean optional, boolean allowDefaultThisAndArgs) {
+            if (!isValidMethodDesc(e.helperDesc)) {
+                reportInvalid(optional, DIAG_DESC_MISMATCH,
+                    "Invalid helper descriptor for " + e.owner + "." + e.member + ": " + e.helperDesc);
+                return null;
+            }
+            boolean passThis = e.hasFlag(McptPatchReader.FLAG_PASS_THIS);
+            boolean passArgs = e.hasFlag(McptPatchReader.FLAG_PASS_ARGS);
+            BuiltArgs attempt = tryBuildArgs(isStatic, methodDesc, e.helperDesc, passThis, passArgs);
+            if (attempt != null) {
+                return attempt;
+            }
+            if (allowDefaultThisAndArgs && !passThis && !passArgs) {
+                attempt = tryBuildArgs(isStatic, methodDesc, e.helperDesc, !isStatic, true);
+                if (attempt != null) {
+                    return attempt;
+                }
+            }
+            int needSlots = ClassFilePatcherV2.descriptorParamSlots(e.helperDesc);
+            int haveSlots = countSlots(Arg.argsForParams(isStatic, methodDesc, passThis, passArgs));
+            reportInvalid(optional, DIAG_ARG_MISMATCH,
+                "Arg mismatch for " + e.owner + "." + e.member + methodDesc
+                    + " -> " + e.helperClass + "." + e.helperMethod + e.helperDesc
+                    + " (have " + haveSlots + " slots, need " + needSlots + ")");
+            return null;
+        }
+
+        private BuiltArgs tryBuildArgs(
+                boolean isStatic, String methodDesc, String helperDesc, boolean passThis, boolean passArgs) {
+            Arg[] base = Arg.argsForParams(isStatic, methodDesc, passThis, passArgs);
+            char[] baseCats = argCategories(isStatic, methodDesc, passThis, passArgs);
+            char[] needCats = paramCategories(helperDesc);
+            int baseSlots = countSlots(base);
+            int needSlots = ClassFilePatcherV2.descriptorParamSlots(helperDesc);
+            if (baseSlots == needSlots && categoriesEqual(baseCats, 0, needCats, 0, baseCats.length)) {
+                return new BuiltArgs(base, baseSlots, passThis, passArgs, false, 0);
+            }
+            if (baseSlots + 1 == needSlots
+                    && needCats.length == baseCats.length + 1
+                    && needCats[needCats.length - 1] == CAT_INT
+                    && endsWithExactIntParam(helperDesc)
+                    && categoriesEqual(baseCats, 0, needCats, 0, baseCats.length)) {
+                Arg[] extended = Arrays.copyOf(base, base.length + 1);
+                extended[base.length] = Arg.intConst(mcVersion);
+                return new BuiltArgs(extended, needSlots, passThis, passArgs, true, mcVersion);
+            }
+            return null;
+        }
+
+        private OwnerBuilder owner(String runtimeOwner) {
+            OwnerBuilder ob = owners.get(runtimeOwner);
+            if (ob == null) {
+                ob = new OwnerBuilder();
+                owners.put(runtimeOwner, ob);
+            }
+            return ob;
+        }
+
+        private void reportMissing(boolean optional, String optCode, String reqCode, String msg) {
+            if (optional) {
+                logInfo(diag, optCode, msg);
+            } else {
+                logWarn(diag, reqCode, msg);
+                if (strict) {
+                    throw new IllegalStateException(msg);
+                }
+            }
+        }
+
+        private void reportInvalid(boolean optional, String code, String msg) {
+            skippedCount++;
+            if (optional) {
+                logInfo(diag, code, msg);
+            } else {
+                logWarn(diag, code, msg);
+                if (strict) {
+                    throw new IllegalStateException(msg);
+                }
+            }
+        }
+
+        McptLowerer finish() {
+            Map<String, LoweredOwner> frozenOwners = owners.isEmpty()
+                ? Collections.<String, LoweredOwner>emptyMap()
+                : new HashMap<String, LoweredOwner>(owners.size() * 2);
+            for (Map.Entry<String, OwnerBuilder> kv : owners.entrySet()) {
+                if (!kv.getValue().isEmpty()) {
+                    frozenOwners.put(kv.getKey(), kv.getValue().freeze(kv.getKey()));
+                }
+            }
+            Map<String, List<ResolvedRedirect>> frozenRedirects = redirectsByOwner.isEmpty()
+                ? Collections.<String, List<ResolvedRedirect>>emptyMap()
+                : new HashMap<String, List<ResolvedRedirect>>(redirectsByOwner.size() * 2);
+            for (Map.Entry<String, List<ResolvedRedirect>> kv : redirectsByOwner.entrySet()) {
+                List<ResolvedRedirect> list = kv.getValue();
+                if (list.size() > 1) {
+                    Collections.sort(list, REDIR_BY_PRIORITY);
+                }
+                frozenRedirects.put(kv.getKey(), Collections.unmodifiableList(list));
+            }
+            if (allRedirects.size() > 1) {
+                Collections.sort(allRedirects, REDIR_BY_PRIORITY);
+            }
+            return new McptLowerer(
+                mcVersion,
+                dedicatedServer,
+                Collections.unmodifiableMap(frozenOwners),
+                Collections.unmodifiableMap(frozenRedirects),
+                Collections.unmodifiableList(allRedirects),
+                activeCount,
+                unresolvedCount,
+                skippedCount,
+                diag);
+        }
+    }
+
+    private static void logInfo(HostDiagRing diag, String code, String msg) {
+        if (diag != null) {
+            diag.info(code, msg);
+        }
+    }
+
+    private static void logWarn(HostDiagRing diag, String code, String msg) {
+        if (diag != null) {
+            diag.warn(code, msg);
+        } else {
+            System.err.println("[Marrow] [" + code + "] " + msg);
+        }
+    }
+
+    private static boolean nonEmpty(String s) {
+        return s != null && !s.isEmpty();
+    }
+
+    private static String methodKey(String name, String desc) {
+        return name + "\0" + desc;
+    }
+
+    private static int countSlots(Arg[] args) {
+        int total = 0;
+        for (int i = 0; i < args.length; i++) {
+            total += args[i].stackSlots();
+        }
+        return total;
+    }
+
+    private static boolean isIntCategory(String desc) {
+        if (desc.length() != 1) {
+            return false;
+        }
+        char c = desc.charAt(0);
+        return c == 'Z' || c == 'B' || c == 'C' || c == 'S' || c == 'I';
+    }
+
+    private static boolean isRefDesc(String desc) {
+        if (desc == null || desc.length() < 2) {
+            return false;
+        }
+        char c = desc.charAt(0);
+        if (c == '[') {
+            return isValidFieldDesc(desc);
+        }
+        return c == 'L' && desc.charAt(desc.length() - 1) == ';' && desc.length() >= 3;
+    }
+
+    private static boolean isValidFieldDesc(String desc) {
+        if (desc == null || desc.isEmpty()) {
+            return false;
+        }
+        return skipFieldDesc(desc, 0) == desc.length();
+    }
+
+    private static boolean isValidMethodDesc(String desc) {
+        if (desc == null || desc.length() < 3 || desc.charAt(0) != '(') {
+            return false;
+        }
+        int i = 1;
+        int len = desc.length();
+        while (i < len && desc.charAt(i) != ')') {
+            int next = skipFieldDesc(desc, i);
+            if (next < 0) {
+                return false;
+            }
+            i = next;
+        }
+        if (i >= len || desc.charAt(i) != ')') {
+            return false;
+        }
+        int retStart = i + 1;
+        if (retStart >= len) {
+            return false;
+        }
+        if (desc.charAt(retStart) == 'V') {
+            return retStart + 1 == len;
+        }
+        return skipFieldDesc(desc, retStart) == len;
+    }
+
+    private static int skipFieldDesc(String s, int i) {
+        int len = s.length();
+        if (i >= len) {
+            return -1;
+        }
+        char c = s.charAt(i);
+        if (c == 'B' || c == 'C' || c == 'D' || c == 'F' || c == 'I' || c == 'J' || c == 'S' || c == 'Z') {
+            return i + 1;
+        }
+        if (c == '[') {
+            int dims = 0;
+            while (i < len && s.charAt(i) == '[') {
+                dims++;
+                i++;
+                if (dims > 255) {
+                    return -1;
+                }
+            }
+            return skipFieldDesc(s, i);
+        }
+        if (c == 'L') {
+            int semi = s.indexOf(';', i + 1);
+            if (semi <= i + 1) {
+                return -1;
+            }
+            return semi + 1;
+        }
+        return -1;
+    }
+
+    private static char categoryOf(char c) {
+        switch (c) {
+            case 'B':
+            case 'C':
+            case 'I':
+            case 'S':
+            case 'Z':
+                return CAT_INT;
+            case 'J':
+                return CAT_LONG;
+            case 'F':
+                return CAT_FLOAT;
+            case 'D':
+                return CAT_DOUBLE;
+            case 'L':
+            case '[':
+                return CAT_REF;
+            default:
+                throw new IllegalArgumentException("unexpected descriptor char: " + c);
+        }
+    }
+
+    private static char[] paramCategories(String methodDesc) {
+        int close = methodDesc.indexOf(')');
+        int count = 0;
+        int i = 1;
+        while (i < close) {
+            count++;
+            i = skipFieldDesc(methodDesc, i);
+        }
+        char[] out = new char[count];
+        int k = 0;
+        i = 1;
+        while (i < close) {
+            out[k++] = categoryOf(methodDesc.charAt(i));
+            i = skipFieldDesc(methodDesc, i);
+        }
+        return out;
+    }
+
+    private static char[] argCategories(boolean isStatic, String methodDesc, boolean passThis, boolean passArgs) {
+        boolean includeThis = !isStatic && passThis;
+        char[] params = passArgs ? paramCategories(methodDesc) : new char[0];
+        if (!includeThis) {
+            return params;
+        }
+        char[] out = new char[params.length + 1];
+        out[0] = CAT_REF;
+        System.arraycopy(params, 0, out, 1, params.length);
+        return out;
+    }
+
+    private static boolean categoriesEqual(char[] a, int aOff, char[] b, int bOff, int len) {
+        if (aOff + len > a.length || bOff + len > b.length) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            if (a[aOff + i] != b[bOff + i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean endsWithExactIntParam(String methodDesc) {
+        int close = methodDesc.indexOf(')');
+        int lastStart = -1;
+        int i = 1;
+        while (i < close) {
+            lastStart = i;
+            i = skipFieldDesc(methodDesc, i);
+        }
+        return lastStart == close - 1 && methodDesc.charAt(lastStart) == 'I';
+    }
+
+    // --- Pure Java 8 JVMS-4.1 rewriter for transforms outside ClassFilePatcherV2.Point ---
+
+    private static final class BytecodeRewriter {
+        private static final class Instr {
+            final int oldPc;
+            final int oldLen;
+            final int op;
+            int newSlotPc;
+            int newInstrPc;
+            int replaceMethodRef;
+            int replaceCheckcast;
+            List<byte[]> before;
+
+            Instr(int oldPc, int oldLen, int op) {
+                this.oldPc = oldPc;
+                this.oldLen = oldLen;
+                this.op = op;
+            }
+        }
+
+        private static final class LeadingStackFrame {
+            final int pc;
+            final int objectClassIdx;
+
+            LeadingStackFrame(int pc, int objectClassIdx) {
+                this.pc = pc;
+                this.objectClassIdx = objectClassIdx;
+            }
+        }
+
+        static byte[] apply(
+                byte[] classBytes,
+                List<HeadReturnVeto> headVetos,
+                List<ReturnDedup> returnDedups,
+                List<FieldGetRedirect> fieldRedirects) {
+            if (headVetos.isEmpty() && returnDedups.isEmpty() && fieldRedirects.isEmpty()) {
+                return null;
+            }
+            if (classBytes.length < 24 || u32(classBytes, 0) != CLASS_MAGIC) {
+                throw new IllegalArgumentException("invalid classfile header");
+            }
+            int minor = u16(classBytes, 4);
+            int major = u16(classBytes, 6);
+            ConstantPool cp = ConstantPool.parse(classBytes, 8);
+            int pos = cp.endOffset;
+            int midStart = pos;
+            require(classBytes, pos, 6);
+            pos += 6; // access_flags, this_class, super_class
+            require(classBytes, pos, 2);
+            int ifCount = u16(classBytes, pos);
+            pos += 2;
+            require(classBytes, pos, ifCount * 2);
+            pos += ifCount * 2;
+            pos = skipMembers(classBytes, pos); // fields
+            int midLen = pos - midStart;
+
+            Map<String, List<HeadReturnVeto>> hvByMethod = indexHeadVetos(headVetos);
+            Map<String, List<ReturnDedup>> rdByMethod = indexReturnDedups(returnDedups);
+            Map<Integer, FieldGetRedirect> cpFieldRedirects = fieldRedirects.isEmpty()
+                ? Collections.<Integer, FieldGetRedirect>emptyMap()
+                : cp.matchFieldRefs(fieldRedirects);
+
+            require(classBytes, pos, 2);
+            int methodCount = u16(classBytes, pos);
+            pos += 2;
+
+            ByteArrayOutputStream methodsOut = new ByteArrayOutputStream(Math.max(64, classBytes.length - pos));
+            DataOutputStream mdos = new DataOutputStream(methodsOut);
+            boolean modified = false;
+
+            try {
+                mdos.writeShort(methodCount);
+                for (int i = 0; i < methodCount; i++) {
+                    require(classBytes, pos, 8);
+                    int mFlags = u16(classBytes, pos);
+                    int mNameIdx = u16(classBytes, pos + 2);
+                    int mDescIdx = u16(classBytes, pos + 4);
+                    int mAttrCount = u16(classBytes, pos + 6);
+                    pos += 8;
+
+                    String mName = cp.utf8(mNameIdx);
+                    String mDesc = cp.utf8(mDescIdx);
+                    String mk = methodKey(mName, mDesc);
+                    List<HeadReturnVeto> mHeadVetos = hvByMethod.get(mk);
+                    List<ReturnDedup> mDedups = rdByMethod.get(mk);
+                    boolean scanFields = !cpFieldRedirects.isEmpty() && !"<clinit>".equals(mName);
+                    boolean wantMethod = mHeadVetos != null || mDedups != null || scanFields;
+
+                    mdos.writeShort(mFlags);
+                    mdos.writeShort(mNameIdx);
+                    mdos.writeShort(mDescIdx);
+                    mdos.writeShort(mAttrCount);
+
+                    for (int a = 0; a < mAttrCount; a++) {
+                        require(classBytes, pos, 6);
+                        int aNameIdx = u16(classBytes, pos);
+                        int aLen = u32(classBytes, pos + 2);
+                        pos += 6;
+                        if (aLen < 0) {
+                            throw new IllegalArgumentException("negative attribute length");
+                        }
+                        require(classBytes, pos, aLen);
+                        if (wantMethod && "Code".equals(cp.utf8(aNameIdx))) {
+                            byte[] patchedCode = patchCodeAttr(
+                                classBytes, pos, aLen, cp, major, mFlags, mName, mDesc,
+                                mHeadVetos, mDedups, scanFields ? cpFieldRedirects : null);
+                            if (patchedCode != null) {
+                                mdos.writeShort(aNameIdx);
+                                mdos.writeInt(patchedCode.length);
+                                mdos.write(patchedCode);
+                                modified = true;
+                            } else {
+                                mdos.writeShort(aNameIdx);
+                                mdos.writeInt(aLen);
+                                mdos.write(classBytes, pos, aLen);
+                            }
+                        } else {
+                            mdos.writeShort(aNameIdx);
+                            mdos.writeInt(aLen);
+                            mdos.write(classBytes, pos, aLen);
+                        }
+                        pos += aLen;
+                    }
+                }
+                int tailStart = pos;
+                pos = skipAttributes(classBytes, pos);
+                int tailLen = pos - tailStart;
+                if (pos != classBytes.length) {
+                    throw new IllegalArgumentException("trailing bytes in classfile: " + (classBytes.length - pos));
+                }
+                if (!modified) {
+                    return null;
+                }
+
+                ByteArrayOutputStream out = new ByteArrayOutputStream(classBytes.length + 256);
+                DataOutputStream dos = new DataOutputStream(out);
+                dos.writeInt(CLASS_MAGIC);
+                dos.writeShort(minor);
+                dos.writeShort(major);
+                cp.writeTo(dos);
+                dos.write(classBytes, midStart, midLen);
+                dos.write(methodsOut.toByteArray());
+                dos.write(classBytes, tailStart, tailLen);
+                dos.flush();
+                return out.toByteArray();
+            } catch (IOException e) {
+                throw new IllegalStateException("unexpected IO error while rewriting classfile", e);
+            }
+        }
+
+        private static byte[] patchCodeAttr(
+                byte[] b, int base, int attrLen, ConstantPool cp, int major,
+                int methodFlags, String methodName, String methodDesc,
+                List<HeadReturnVeto> headVetos, List<ReturnDedup> dedups,
+                Map<Integer, FieldGetRedirect> cpFieldRedirects) throws IOException {
+            if (attrLen < 12) {
+                throw new IllegalArgumentException("truncated Code attribute");
+            }
+            boolean isStaticMethod = (methodFlags & ClassFilePatcherV2.ACC_STATIC) != 0;
+            int entryLocals = ClassFilePatcherV2.entryParamSlots(isStaticMethod, methodDesc);
+
+            if (headVetos != null) {
+                for (int i = 0; i < headVetos.size(); i++) {
+                    HeadReturnVeto hv = headVetos.get(i);
+                    if (hv.mode == HeadReturnMode.UNCONDITIONAL_VOID) {
+                        if ("<init>".equals(methodName) || "<clinit>".equals(methodName)) {
+                            throw new IllegalArgumentException("cannot replace body of " + methodName);
+                        }
+                        verifyStaticFlag(hv, isStaticMethod, methodName, methodDesc);
+                        return encodeUnconditionalVoidBody(hv, cp, entryLocals);
+                    }
+                }
+            }
+
+            int maxStack = u16(b, base);
+            int maxLocals = u16(b, base + 2);
+            int codeLen = u32(b, base + 4);
+            if (codeLen < 0 || codeLen > MAX_CODE_LEN || 8 + codeLen > attrLen) {
+                throw new IllegalArgumentException("invalid Code length: " + codeLen);
+            }
+            int codeStart = base + 8;
+
+            List<Instr> instrs = decodeInstructions(b, codeStart, codeLen);
+            if (instrs.isEmpty()) {
+                return null;
+            }
+
+            boolean anyModified = false;
+            int headPeakStack = 0;
+            int newMaxLocals = Math.max(maxLocals, entryLocals);
+
+            ByteArrayOutputStream prologueOut = null;
+            List<LeadingStackFrame> leadingFrames = Collections.emptyList();
+            if (headVetos != null && !headVetos.isEmpty()) {
+                prologueOut = new ByteArrayOutputStream(headVetos.size() * 16);
+                leadingFrames = new ArrayList<LeadingStackFrame>(headVetos.size());
+                for (int i = 0; i < headVetos.size(); i++) {
+                    HeadReturnVeto hv = headVetos.get(i);
+                    verifyStaticFlag(hv, isStaticMethod, methodName, methodDesc);
+                    emitHeadVetoArgs(prologueOut, hv, cp);
+                    int mr = cp.addMethodref(hv.helperClass, hv.helperMethod, hv.helperDesc);
+                    prologueOut.write(0xB8); // invokestatic
+                    prologueOut.write((mr >>> 8) & 0xFF);
+                    prologueOut.write(mr & 0xFF);
+                    prologueOut.write(0x59); // dup
+                    int checkcastIdx = hv.checkcastInternal != null ? cp.addClass(hv.checkcastInternal) : 0;
+                    int ifnullDelta = checkcastIdx != 0 ? 7 : 4;
+                    prologueOut.write(0xC6); // ifnull
+                    prologueOut.write((ifnullDelta >>> 8) & 0xFF);
+                    prologueOut.write(ifnullDelta & 0xFF);
+                    if (checkcastIdx != 0) {
+                        prologueOut.write(0xC0); // checkcast
+                        prologueOut.write((checkcastIdx >>> 8) & 0xFF);
+                        prologueOut.write(checkcastIdx & 0xFF);
+                    }
+                    prologueOut.write(0xB0); // areturn
+                    int popPc = prologueOut.size();
+                    if (popPc >= MAX_CODE_LEN) {
+                        throw new IllegalArgumentException("head veto prologue exceeds 65535 bytes");
+                    }
+                    prologueOut.write(0x57); // pop
+                    int retClassIdx = cp.addClass(hv.helperReturnInternal != null ? hv.helperReturnInternal : OBJECT_INTERNAL);
+                    leadingFrames.add(new LeadingStackFrame(popPc, retClassIdx));
+                    headPeakStack = Math.max(headPeakStack, Math.max(hv.argSlots, 2));
+                    newMaxLocals = Math.max(newMaxLocals, maxArgLocalEnd(hv));
+                    anyModified = true;
+                }
+            }
+
+            List<byte[]> dedupSnippets = null;
+            if (dedups != null && !dedups.isEmpty()) {
+                dedupSnippets = new ArrayList<byte[]>(dedups.size());
+                for (int i = 0; i < dedups.size(); i++) {
+                    ReturnDedup rd = dedups.get(i);
+                    ByteArrayOutputStream sn = new ByteArrayOutputStream(6);
+                    int mr = cp.addMethodref(rd.helperClass, rd.helperMethod, rd.helperDesc);
+                    sn.write(0xB8); // invokestatic
+                    sn.write((mr >>> 8) & 0xFF);
+                    sn.write(mr & 0xFF);
+                    if (rd.checkcastInternal != null) {
+                        int cc = cp.addClass(rd.checkcastInternal);
+                        sn.write(0xC0); // checkcast
+                        sn.write((cc >>> 8) & 0xFF);
+                        sn.write(cc & 0xFF);
+                    }
+                    dedupSnippets.add(sn.toByteArray());
+                }
+            }
+
+            boolean[] validPc = new boolean[codeLen + 1];
+            validPc[codeLen] = true;
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                validPc[ins.oldPc] = true;
+                if (ins.op == 0xB0 && dedupSnippets != null) {
+                    ins.before = dedupSnippets;
+                    anyModified = true;
+                } else if ((ins.op == 0xB2 || ins.op == 0xB4) && cpFieldRedirects != null) {
+                    int cpIdx = u16(b, codeStart + ins.oldPc + 1);
+                    FieldGetRedirect fr = cpFieldRedirects.get(Integer.valueOf(cpIdx));
+                    if (fr != null && fr.isStaticField == (ins.op == 0xB2)) {
+                        ins.replaceMethodRef = cp.addMethodref(fr.helperClass, fr.helperMethod, fr.helperDesc);
+                        ins.replaceCheckcast = fr.checkcastInternal != null ? cp.addClass(fr.checkcastInternal) : 0;
+                        anyModified = true;
+                    }
+                }
+            }
+
+            if (!anyModified) {
+                return null;
+            }
+
+            byte[] prologueBytes = prologueOut != null ? prologueOut.toByteArray() : new byte[0];
+            int[] slotMap = new int[codeLen + 1];
+            int[] instrMap = new int[codeLen + 1];
+            int cur = advanceCode(0, prologueBytes.length);
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                ins.newSlotPc = cur;
+                slotMap[ins.oldPc] = cur;
+                if (ins.before != null) {
+                    for (int s = 0; s < ins.before.size(); s++) {
+                        cur = advanceCode(cur, ins.before.get(s).length);
+                    }
+                }
+                ins.newInstrPc = cur;
+                instrMap[ins.oldPc] = cur;
+                cur = advanceCode(cur, relocatedLen(ins, cur));
+            }
+            int newCodeLen = cur;
+            slotMap[codeLen] = newCodeLen;
+            instrMap[codeLen] = newCodeLen;
+
+            int newMaxStack = Math.max(maxStack, headPeakStack);
+            if (newMaxStack > MAX_U2) {
+                throw new IllegalArgumentException("max_stack overflow: " + newMaxStack);
+            }
+            if (newMaxLocals > MAX_U2) {
+                throw new IllegalArgumentException("max_locals overflow: " + newMaxLocals);
+            }
+
+            ByteArrayOutputStream codeOut = new ByteArrayOutputStream(newCodeLen);
+            if (prologueBytes.length > 0) {
+                codeOut.write(prologueBytes);
+            }
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                if (ins.before != null) {
+                    for (int s = 0; s < ins.before.size(); s++) {
+                        codeOut.write(ins.before.get(s));
+                    }
+                }
+                emitRelocated(codeOut, b, codeStart + ins.oldPc, ins, slotMap, validPc, codeLen);
+            }
+            byte[] newCode = codeOut.toByteArray();
+            if (newCode.length != newCodeLen) {
+                throw new IllegalStateException("code length mismatch: " + newCode.length + " vs " + newCodeLen);
+            }
+
+            int pos = codeStart + codeLen;
+            int end = base + attrLen;
+            if (pos + 2 > end) {
+                throw new IllegalArgumentException("truncated exception table count");
+            }
+            int exCount = u16(b, pos);
+            pos += 2;
+            if (pos + exCount * 8 > end) {
+                throw new IllegalArgumentException("truncated exception table");
+            }
+
+            ByteArrayOutputStream attrOut = new ByteArrayOutputStream(attrLen + Math.max(0, newCodeLen - codeLen) + 64);
+            DataOutputStream dos = new DataOutputStream(attrOut);
+            dos.writeShort(newMaxStack);
+            dos.writeShort(newMaxLocals);
+            dos.writeInt(newCodeLen);
+            dos.write(newCode);
+            dos.writeShort(exCount);
+            for (int e = 0; e < exCount; e++) {
+                int sp = u16(b, pos);
+                int ep = u16(b, pos + 2);
+                int hp = u16(b, pos + 4);
+                int ct = u16(b, pos + 6);
+                pos += 8;
+                if (sp > ep) {
+                    throw new IllegalArgumentException("invalid exception table range: " + sp + ".." + ep);
+                }
+                dos.writeShort(mapTargetPc(slotMap, validPc, sp, codeLen));
+                dos.writeShort(mapPcAllowEnd(slotMap, validPc, ep, codeLen));
+                dos.writeShort(mapTargetPc(slotMap, validPc, hp, codeLen));
+                dos.writeShort(ct);
+            }
+
+            if (pos + 2 > end) {
+                throw new IllegalArgumentException("truncated Code sub-attributes count");
+            }
+            int subCount = u16(b, pos);
+            pos += 2;
+            boolean hasSmt = false;
+            if (major >= 50) {
+                int scan = pos;
+                for (int s = 0; s < subCount; s++) {
+                    if (scan + 6 > end) {
+                        throw new IllegalArgumentException("truncated Code sub-attribute header");
+                    }
+                    String sn = cp.utf8(u16(b, scan));
+                    int sl = u32(b, scan + 2);
+                    scan += 6;
+                    if (sl < 0 || scan + sl > end) {
+                        throw new IllegalArgumentException("truncated Code sub-attribute body");
+                    }
+                    if ("StackMapTable".equals(sn)) {
+                        hasSmt = true;
+                        break;
+                    }
+                    scan += sl;
+                }
+            }
+            boolean emitSyntheticSmt = !leadingFrames.isEmpty() && major >= 51 && !hasSmt;
+            if (subCount + (emitSyntheticSmt ? 1 : 0) > MAX_U2) {
+                throw new IllegalArgumentException("Code sub-attribute count overflow");
+            }
+            dos.writeShort(subCount + (emitSyntheticSmt ? 1 : 0));
+            for (int s = 0; s < subCount; s++) {
+                if (pos + 6 > end) {
+                    throw new IllegalArgumentException("truncated Code sub-attribute header");
+                }
+                int saNameIdx = u16(b, pos);
+                int saLen = u32(b, pos + 2);
+                pos += 6;
+                if (saLen < 0 || pos + saLen > end) {
+                    throw new IllegalArgumentException("truncated Code sub-attribute body");
+                }
+                String saName = cp.utf8(saNameIdx);
+                if ("LineNumberTable".equals(saName)) {
+                    byte[] remapped = remapLineNumbers(b, pos, saLen, instrMap, validPc, codeLen);
+                    dos.writeShort(saNameIdx);
+                    dos.writeInt(remapped.length);
+                    dos.write(remapped);
+                } else if ("LocalVariableTable".equals(saName) || "LocalVariableTypeTable".equals(saName)) {
+                    byte[] remapped = remapLocalVars(b, pos, saLen, slotMap, validPc, codeLen);
+                    dos.writeShort(saNameIdx);
+                    dos.writeInt(remapped.length);
+                    dos.write(remapped);
+                } else if (major >= 50 && "StackMapTable".equals(saName)) {
+                    byte[] remapped = remapStackMapTable(
+                        b, pos, saLen, slotMap, instrMap, validPc, codeLen, leadingFrames);
+                    dos.writeShort(saNameIdx);
+                    dos.writeInt(remapped.length);
+                    dos.write(remapped);
+                } else {
+                    dos.writeShort(saNameIdx);
+                    dos.writeInt(saLen);
+                    dos.write(b, pos, saLen);
+                }
+                pos += saLen;
+            }
+            if (emitSyntheticSmt) {
+                byte[] smt = buildLeadingStackMapTable(leadingFrames);
+                dos.writeShort(cp.addUtf8("StackMapTable"));
+                dos.writeInt(smt.length);
+                dos.write(smt);
+            }
+            if (pos != end) {
+                throw new IllegalArgumentException("trailing bytes in Code attribute: " + (end - pos));
+            }
+            dos.flush();
+            return attrOut.toByteArray();
+        }
+
+        private static byte[] encodeUnconditionalVoidBody(
+                HeadReturnVeto hv, ConstantPool cp, int entryLocals) throws IOException {
+            ByteArrayOutputStream code = new ByteArrayOutputStream(16);
+            emitHeadVetoArgs(code, hv, cp);
+            int mr = cp.addMethodref(hv.helperClass, hv.helperMethod, hv.helperDesc);
+            code.write(0xB8); // invokestatic
+            code.write((mr >>> 8) & 0xFF);
+            code.write(mr & 0xFF);
+            code.write(0xB1); // return
+            byte[] codeBytes = code.toByteArray();
+            if (codeBytes.length > MAX_CODE_LEN) {
+                throw new IllegalArgumentException("replacement body exceeds 65535 bytes");
+            }
+            int newMaxLocals = Math.max(entryLocals, maxArgLocalEnd(hv));
+            if (newMaxLocals > MAX_U2) {
+                throw new IllegalArgumentException("max_locals overflow: " + newMaxLocals);
+            }
+            ByteArrayOutputStream attr = new ByteArrayOutputStream(12 + codeBytes.length);
+            DataOutputStream dos = new DataOutputStream(attr);
+            dos.writeShort(hv.argSlots);
+            dos.writeShort(newMaxLocals);
+            dos.writeInt(codeBytes.length);
+            dos.write(codeBytes);
+            dos.writeShort(0); // exception_table_length
+            dos.writeShort(0); // attributes_count
+            dos.flush();
+            return attr.toByteArray();
+        }
+
+        private static void verifyStaticFlag(
+                HeadReturnVeto hv, boolean actualStatic, String methodName, String methodDesc) {
+            if (hv.isStaticTarget != actualStatic) {
+                throw new IllegalArgumentException(
+                    "static modifier mismatch for " + methodName + methodDesc
+                        + ": patch expects static=" + hv.isStaticTarget + ", classfile has static=" + actualStatic);
+            }
+        }
+
+        private static int maxArgLocalEnd(HeadReturnVeto hv) {
+            Arg[] args = hv.args();
+            int max = 0;
+            for (int i = 0; i < args.length; i++) {
+                int slot = args[i].localSlot();
+                if (slot >= 0) {
+                    int end = slot + args[i].slotWidth();
+                    if (end > max) {
+                        max = end;
+                    }
+                }
+            }
+            return max;
+        }
+
+        private static void emitHeadVetoArgs(ByteArrayOutputStream out, HeadReturnVeto hv, ConstantPool cp) {
+            int slot = 0;
+            if (!hv.isStaticTarget) {
+                if (hv.passThis) {
+                    emitLoad(out, OP_ALOAD, 0);
+                }
+                slot = 1;
+            }
+            if (hv.passArgs) {
+                String desc = hv.methodDesc;
+                int close = desc.indexOf(')');
+                int i = 1;
+                while (i < close) {
+                    char c = desc.charAt(i);
+                    switch (c) {
+                        case 'B':
+                        case 'C':
+                        case 'I':
+                        case 'S':
+                        case 'Z':
+                            emitLoad(out, OP_ILOAD, slot);
+                            slot += 1;
+                            break;
+                        case 'J':
+                            emitLoad(out, OP_LLOAD, slot);
+                            slot += 2;
+                            break;
+                        case 'F':
+                            emitLoad(out, OP_FLOAD, slot);
+                            slot += 1;
+                            break;
+                        case 'D':
+                            emitLoad(out, OP_DLOAD, slot);
+                            slot += 2;
+                            break;
+                        case 'L':
+                        case '[':
+                            emitLoad(out, OP_ALOAD, slot);
+                            slot += 1;
+                            break;
+                        default:
+                            throw new IllegalArgumentException("bad method descriptor: " + desc);
+                    }
+                    i = skipFieldDesc(desc, i);
+                }
+            }
+            if (hv.hasTrailingInt) {
+                emitIntConst(out, hv.trailingInt, cp);
+            }
+        }
+
+        private static void emitLoad(ByteArrayOutputStream out, int op, int slot) {
+            if (slot <= 3) {
+                out.write(0x1A + (op - OP_ILOAD) * 4 + slot);
+            } else if (slot <= 255) {
+                out.write(op);
+                out.write(slot);
+            } else {
+                out.write(OP_WIDE);
+                out.write(op);
+                out.write((slot >>> 8) & 0xFF);
+                out.write(slot & 0xFF);
+            }
+        }
+
+        private static void emitIntConst(ByteArrayOutputStream out, int value, ConstantPool cp) {
+            if (value >= -1 && value <= 5) {
+                out.write(0x03 + value);
+            } else if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) {
+                out.write(0x10);
+                out.write(value & 0xFF);
+            } else if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) {
+                out.write(0x11);
+                out.write((value >>> 8) & 0xFF);
+                out.write(value & 0xFF);
+            } else {
+                int idx = cp.addInteger(value);
+                if (idx <= 255) {
+                    out.write(0x12);
+                    out.write(idx);
+                } else {
+                    out.write(0x13);
+                    out.write((idx >>> 8) & 0xFF);
+                    out.write(idx & 0xFF);
+                }
+            }
+        }
+
+        private static Map<String, List<HeadReturnVeto>> indexHeadVetos(List<HeadReturnVeto> list) {
+            if (list.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            Map<String, List<HeadReturnVeto>> map = new HashMap<String, List<HeadReturnVeto>>(list.size() * 2);
+            for (int i = 0; i < list.size(); i++) {
+                HeadReturnVeto hv = list.get(i);
+                String k = methodKey(hv.methodName, hv.methodDesc);
+                List<HeadReturnVeto> bucket = map.get(k);
+                if (bucket == null) {
+                    bucket = new ArrayList<HeadReturnVeto>(2);
+                    map.put(k, bucket);
+                }
+                bucket.add(hv);
+            }
+            return map;
+        }
+
+        private static Map<String, List<ReturnDedup>> indexReturnDedups(List<ReturnDedup> list) {
+            if (list.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            Map<String, List<ReturnDedup>> map = new HashMap<String, List<ReturnDedup>>(list.size() * 2);
+            for (int i = 0; i < list.size(); i++) {
+                ReturnDedup rd = list.get(i);
+                String k = methodKey(rd.methodName, rd.methodDesc);
+                List<ReturnDedup> bucket = map.get(k);
+                if (bucket == null) {
+                    bucket = new ArrayList<ReturnDedup>(2);
+                    map.put(k, bucket);
+                }
+                bucket.add(rd);
+            }
+            return map;
+        }
+
+        private static List<Instr> decodeInstructions(byte[] b, int codeStart, int codeLen) {
+            List<Instr> list = new ArrayList<Instr>(Math.max(4, codeLen / 2));
+            int pc = 0;
+            while (pc < codeLen) {
+                int op = b[codeStart + pc] & 0xFF;
+                int len = instructionLength(b, codeStart, codeLen, pc, op);
+                if (pc + len > codeLen) {
+                    throw new IllegalArgumentException("truncated opcode 0x" + Integer.toHexString(op) + " at pc=" + pc);
+                }
+                list.add(new Instr(pc, len, op));
+                pc += len;
+            }
+            return list;
+        }
+
+        private static int relocatedLen(Instr ins, int newInstrPc) {
+            if (ins.replaceMethodRef != 0) {
+                return ins.replaceCheckcast != 0 ? 6 : 3;
+            }
+            if (ins.op == 0xAA || ins.op == 0xAB) {
+                int oldPad = 3 - (ins.oldPc & 3);
+                int newPad = 3 - (newInstrPc & 3);
+                return 1 + newPad + (ins.oldLen - 1 - oldPad);
+            }
+            return ins.oldLen;
+        }
+
+        private static void emitRelocated(
+                ByteArrayOutputStream out, byte[] b, int absPos, Instr ins,
+                int[] slotMap, boolean[] validPc, int codeLen) {
+            if (ins.replaceMethodRef != 0) {
+                out.write(0xB8); // invokestatic
+                out.write((ins.replaceMethodRef >>> 8) & 0xFF);
+                out.write(ins.replaceMethodRef & 0xFF);
+                if (ins.replaceCheckcast != 0) {
+                    out.write(0xC0); // checkcast
+                    out.write((ins.replaceCheckcast >>> 8) & 0xFF);
+                    out.write(ins.replaceCheckcast & 0xFF);
+                }
+                return;
+            }
+            int op = ins.op;
+            if ((op >= 0x99 && op <= 0xA8) || op == 0xC6 || op == 0xC7) {
+                int delta = s16(b, absPos + 1);
+                int newTarget = mapBranchPc(slotMap, validPc, (long) ins.oldPc + delta, codeLen);
+                int newDelta = newTarget - ins.newInstrPc;
+                if (newDelta < Short.MIN_VALUE || newDelta > Short.MAX_VALUE) {
+                    throw new IllegalArgumentException("s16 branch overflow at pc=" + ins.oldPc + ": " + newDelta);
+                }
+                out.write(op);
+                out.write((newDelta >>> 8) & 0xFF);
+                out.write(newDelta & 0xFF);
+                return;
+            }
+            if (op == 0xC8 || op == 0xC9) {
+                int delta = u32(b, absPos + 1);
+                int newTarget = mapBranchPc(slotMap, validPc, (long) ins.oldPc + delta, codeLen);
+                out.write(op);
+                writeI32(out, newTarget - ins.newInstrPc);
+                return;
+            }
+            if (op == 0xAA) {
+                int oldPad = 3 - (ins.oldPc & 3);
+                int newPad = 3 - (ins.newInstrPc & 3);
+                int p = absPos + 1 + oldPad;
+                int defOff = u32(b, p);
+                int low = u32(b, p + 4);
+                int high = u32(b, p + 8);
+                int count = high - low + 1;
+                out.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    out.write(0);
+                }
+                writeI32(out, mapBranchPc(slotMap, validPc, (long) ins.oldPc + defOff, codeLen) - ins.newInstrPc);
+                writeI32(out, low);
+                writeI32(out, high);
+                int q = p + 12;
+                for (int k = 0; k < count; k++) {
+                    int j = u32(b, q + k * 4);
+                    writeI32(out, mapBranchPc(slotMap, validPc, (long) ins.oldPc + j, codeLen) - ins.newInstrPc);
+                }
+                return;
+            }
+            if (op == 0xAB) {
+                int oldPad = 3 - (ins.oldPc & 3);
+                int newPad = 3 - (ins.newInstrPc & 3);
+                int p = absPos + 1 + oldPad;
+                int defOff = u32(b, p);
+                int npairs = u32(b, p + 4);
+                out.write(op);
+                for (int k = 0; k < newPad; k++) {
+                    out.write(0);
+                }
+                writeI32(out, mapBranchPc(slotMap, validPc, (long) ins.oldPc + defOff, codeLen) - ins.newInstrPc);
+                writeI32(out, npairs);
+                int q = p + 8;
+                for (int k = 0; k < npairs; k++) {
+                    writeI32(out, u32(b, q + k * 8));
+                    int j = u32(b, q + k * 8 + 4);
+                    writeI32(out, mapBranchPc(slotMap, validPc, (long) ins.oldPc + j, codeLen) - ins.newInstrPc);
+                }
+                return;
+            }
+            out.write(b, absPos, ins.oldLen);
+        }
+
+        private static byte[] remapLineNumbers(
+                byte[] b, int pos, int len, int[] instrMap, boolean[] validPc, int codeLen) throws IOException {
+            if (len < 2) {
+                throw new IllegalArgumentException("truncated LineNumberTable");
+            }
+            int count = u16(b, pos);
+            if (2 + count * 4 != len) {
+                throw new IllegalArgumentException("bad LineNumberTable length");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(len);
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeShort(count);
+            for (int i = 0; i < count; i++) {
+                int sp = u16(b, pos + 2 + i * 4);
+                int ln = u16(b, pos + 4 + i * 4);
+                dos.writeShort(mapTargetPc(instrMap, validPc, sp, codeLen));
+                dos.writeShort(ln);
+            }
+            dos.flush();
+            return out.toByteArray();
+        }
+
+        private static byte[] remapLocalVars(
+                byte[] b, int pos, int len, int[] slotMap, boolean[] validPc, int codeLen) throws IOException {
+            if (len < 2) {
+                throw new IllegalArgumentException("truncated LocalVariableTable");
+            }
+            int count = u16(b, pos);
+            if (2 + count * 10 != len) {
+                throw new IllegalArgumentException("bad LocalVariableTable length");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(len);
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeShort(count);
+            for (int i = 0; i < count; i++) {
+                int o = pos + 2 + i * 10;
+                int sp = u16(b, o);
+                int lvLen = u16(b, o + 2);
+                if (sp + lvLen > codeLen) {
+                    throw new IllegalArgumentException("LocalVariableTable entry out of bounds: " + sp + "+" + lvLen);
+                }
+                int nsp = mapPcAllowEnd(slotMap, validPc, sp, codeLen);
+                int nep = mapPcAllowEnd(slotMap, validPc, sp + lvLen, codeLen);
+                dos.writeShort(nsp);
+                dos.writeShort(nep - nsp);
+                dos.writeShort(u16(b, o + 4));
+                dos.writeShort(u16(b, o + 6));
+                dos.writeShort(u16(b, o + 8));
+            }
+            dos.flush();
+            return out.toByteArray();
+        }
+
+        private static void writeSameLocals1Object(DataOutputStream dos, int delta, int classIdx) throws IOException {
+            if (delta < 0 || delta > MAX_U2) {
+                throw new IllegalArgumentException("invalid StackMapTable delta: " + delta);
+            }
+            if (delta <= 63) {
+                dos.writeByte(64 + delta);
+            } else {
+                dos.writeByte(247);
+                dos.writeShort(delta);
+            }
+            dos.writeByte(7); // Object_variable_info
+            dos.writeShort(classIdx);
+        }
+
+        private static byte[] buildLeadingStackMapTable(List<LeadingStackFrame> frames) throws IOException {
+            if (frames.size() > MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable entry overflow");
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(2 + frames.size() * 6);
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeShort(frames.size());
+            int prev = -1;
+            for (int i = 0; i < frames.size(); i++) {
+                LeadingStackFrame f = frames.get(i);
+                int delta = prev < 0 ? f.pc : (f.pc - prev - 1);
+                writeSameLocals1Object(dos, delta, f.objectClassIdx);
+                prev = f.pc;
+            }
+            dos.flush();
+            return out.toByteArray();
+        }
+
+        private static byte[] remapStackMapTable(
+                byte[] b, int pos, int len,
+                int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen,
+                List<LeadingStackFrame> leadingFrames) throws IOException {
+            if (len < 2) {
+                throw new IllegalArgumentException("truncated StackMapTable");
+            }
+            int end = pos + len;
+            int numEntries = u16(b, pos);
+            int p = pos + 2;
+            int totalEntries = leadingFrames.size() + numEntries;
+            if (totalEntries > MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable entry overflow: " + totalEntries);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(len + leadingFrames.size() * 6 + numEntries * 2);
+            DataOutputStream dos = new DataOutputStream(out);
+            dos.writeShort(totalEntries);
+
+            int prevNew = -1;
+            for (int i = 0; i < leadingFrames.size(); i++) {
+                LeadingStackFrame f = leadingFrames.get(i);
+                int delta = prevNew < 0 ? f.pc : (f.pc - prevNew - 1);
+                writeSameLocals1Object(dos, delta, f.objectClassIdx);
+                prevNew = f.pc;
+            }
+
+            int prevOld = -1;
+            for (int i = 0; i < numEntries; i++) {
+                if (p >= end) {
+                    throw new IllegalArgumentException("truncated StackMapTable frame " + i);
+                }
+                int tag = b[p++] & 0xFF;
+                int oldDelta;
+                if (tag <= 63) {
+                    oldDelta = tag;
+                } else if (tag <= 127) {
+                    oldDelta = tag - 64;
+                } else if (tag == 247 || (tag >= 248 && tag <= 255)) {
+                    if (p + 2 > end) {
+                        throw new IllegalArgumentException("truncated StackMapTable delta");
+                    }
+                    oldDelta = u16(b, p);
+                    p += 2;
+                } else {
+                    throw new IllegalArgumentException("reserved StackMapTable frame_type: " + tag);
+                }
+
+                int oldOffset = (i == 0) ? oldDelta : (prevOld + oldDelta + 1);
+                int newOffset = mapTargetPc(slotMap, validPc, oldOffset, codeLen);
+                int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
+                if (newDelta < 0 || newDelta > MAX_U2) {
+                    throw new IllegalArgumentException("invalid remapped StackMapTable delta: " + newDelta);
+                }
+                prevOld = oldOffset;
+                prevNew = newOffset;
+
+                if (tag <= 63) {
+                    if (newDelta <= 63) {
+                        dos.writeByte(newDelta);
+                    } else {
+                        dos.writeByte(251);
+                        dos.writeShort(newDelta);
+                    }
+                } else if (tag <= 127) {
+                    if (newDelta <= 63) {
+                        dos.writeByte(64 + newDelta);
+                    } else {
+                        dos.writeByte(247);
+                        dos.writeShort(newDelta);
+                    }
+                    p = copyVerifType(b, p, end, dos, instrMap, validPc, codeLen);
+                } else if (tag == 247) {
+                    dos.writeByte(247);
+                    dos.writeShort(newDelta);
+                    p = copyVerifType(b, p, end, dos, instrMap, validPc, codeLen);
+                } else if (tag >= 248 && tag <= 251) {
+                    dos.writeByte(tag);
+                    dos.writeShort(newDelta);
+                } else if (tag >= 252 && tag <= 254) {
+                    dos.writeByte(tag);
+                    dos.writeShort(newDelta);
+                    int k = tag - 251;
+                    for (int j = 0; j < k; j++) {
+                        p = copyVerifType(b, p, end, dos, instrMap, validPc, codeLen);
+                    }
+                } else {
+                    dos.writeByte(255);
+                    dos.writeShort(newDelta);
+                    if (p + 2 > end) {
+                        throw new IllegalArgumentException("truncated full_frame locals");
+                    }
+                    int nLocals = u16(b, p);
+                    p += 2;
+                    dos.writeShort(nLocals);
+                    for (int j = 0; j < nLocals; j++) {
+                        p = copyVerifType(b, p, end, dos, instrMap, validPc, codeLen);
+                    }
+                    if (p + 2 > end) {
+                        throw new IllegalArgumentException("truncated full_frame stack");
+                    }
+                    int nStack = u16(b, p);
+                    p += 2;
+                    dos.writeShort(nStack);
+                    for (int j = 0; j < nStack; j++) {
+                        p = copyVerifType(b, p, end, dos, instrMap, validPc, codeLen);
+                    }
+                }
+            }
+            if (p != end) {
+                throw new IllegalArgumentException("trailing bytes in StackMapTable: " + (end - p));
+            }
+            dos.flush();
+            return out.toByteArray();
+        }
+
+        private static int copyVerifType(
+                byte[] b, int p, int end, DataOutputStream dos,
+                int[] instrMap, boolean[] validPc, int codeLen) throws IOException {
+            if (p >= end) {
+                throw new IllegalArgumentException("truncated verification_type_info");
+            }
+            int vt = b[p++] & 0xFF;
+            dos.writeByte(vt);
+            if (vt <= 6) {
+                return p;
+            }
+            if (vt == 7) {
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated Object_variable_info");
+                }
+                dos.writeShort(u16(b, p));
+                return p + 2;
+            }
+            if (vt == 8) {
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated Uninitialized_variable_info");
+                }
+                dos.writeShort(mapTargetPc(instrMap, validPc, u16(b, p), codeLen));
+                return p + 2;
+            }
+            throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);
+        }
+
+        private static int advanceCode(int cur, int delta) {
+            if (delta < 0 || delta > MAX_CODE_LEN - cur) {
+                throw new IllegalArgumentException("patched code exceeds 65535 bytes");
+            }
+            return cur + delta;
+        }
+
+        private static int mapBranchPc(int[] map, boolean[] validPc, long pc, int codeLen) {
+            if (pc < 0L || pc >= (long) codeLen || !validPc[(int) pc]) {
+                throw new IllegalArgumentException("invalid branch target pc=" + pc + " (codeLen=" + codeLen + ")");
+            }
+            return map[(int) pc];
+        }
+
+        private static int mapTargetPc(int[] map, boolean[] validPc, int pc, int codeLen) {
+            if (pc < 0 || pc >= codeLen || !validPc[pc]) {
+                throw new IllegalArgumentException("invalid table pc=" + pc + " (codeLen=" + codeLen + ")");
+            }
+            return map[pc];
+        }
+
+        private static int mapPcAllowEnd(int[] map, boolean[] validPc, int pc, int codeLen) {
+            if (pc < 0 || pc > codeLen || !validPc[pc]) {
+                throw new IllegalArgumentException("invalid range pc=" + pc + " (codeLen=" + codeLen + ")");
+            }
+            return map[pc];
+        }
+    }
+
+    private static final class ConstantPool {
+        private final byte[] orig;
+        private final int origStart;
+        final int endOffset;
+        private int nextIndex;
+        private final ByteArrayOutputStream appended = new ByteArrayOutputStream();
+        private final Map<Integer, String> utf8ByIdx = new HashMap<Integer, String>();
+        private final Map<String, Integer> utf8Cache = new HashMap<String, Integer>();
+        private final Map<Integer, Integer> intCache = new HashMap<Integer, Integer>();
+        private final Map<Integer, Integer> classNameIdx = new HashMap<Integer, Integer>();
+        private final Map<String, Integer> classCache = new HashMap<String, Integer>();
+        private final Map<Integer, int[]> natRef = new HashMap<Integer, int[]>();
+        private final Map<String, Integer> natCache = new HashMap<String, Integer>();
+        private final Map<Integer, int[]> memberRef = new HashMap<Integer, int[]>();
+        private final Map<String, Integer> methodCache = new HashMap<String, Integer>();
+
+        private ConstantPool(byte[] b, int countOffset) {
+            require(b, countOffset, 2);
+            int count = u16(b, countOffset);
+            if (count < 1) {
+                throw new IllegalArgumentException("invalid constant_pool_count: " + count);
+            }
+            this.orig = b;
+            this.origStart = countOffset + 2;
+            int p = this.origStart;
+            for (int i = 1; i < count; i++) {
+                require(b, p, 1);
+                int tag = b[p++] & 0xFF;
+                switch (tag) {
+                    case CP_UTF8: {
+                        require(b, p, 2);
+                        int len = u16(b, p);
+                        p += 2;
+                        require(b, p, len);
+                        String s = decodeMutf8(b, p, len);
+                        Integer idx = Integer.valueOf(i);
+                        utf8ByIdx.put(idx, s);
+                        if (!utf8Cache.containsKey(s)) {
+                            utf8Cache.put(s, idx);
+                        }
+                        p += len;
+                        break;
+                    }
+                    case CP_INTEGER: {
+                        require(b, p, 4);
+                        Integer iv = Integer.valueOf(u32(b, p));
+                        if (!intCache.containsKey(iv)) {
+                            intCache.put(iv, Integer.valueOf(i));
+                        }
+                        p += 4;
+                        break;
+                    }
+                    case CP_FLOAT:
+                        require(b, p, 4);
+                        p += 4;
+                        break;
+                    case CP_LONG:
+                    case CP_DOUBLE:
+                        require(b, p, 8);
+                        if (i + 1 >= count) {
+                            throw new IllegalArgumentException("truncated CP_LONG/DOUBLE at index " + i);
+                        }
+                        p += 8;
+                        i++;
+                        break;
+                    case CP_CLASS:
+                        require(b, p, 2);
+                        classNameIdx.put(Integer.valueOf(i), Integer.valueOf(u16(b, p)));
+                        p += 2;
+                        break;
+                    case CP_STRING:
+                    case CP_METHOD_TYPE:
+                    case CP_MODULE:
+                    case CP_PACKAGE:
+                        require(b, p, 2);
+                        p += 2;
+                        break;
+                    case CP_FIELDREF:
+                    case CP_METHODREF:
+                    case CP_INTERFACE_METHODREF:
+                        require(b, p, 4);
+                        memberRef.put(Integer.valueOf(i), new int[] { tag, u16(b, p), u16(b, p + 2) });
+                        p += 4;
+                        break;
+                    case CP_NAME_AND_TYPE:
+                        require(b, p, 4);
+                        natRef.put(Integer.valueOf(i), new int[] { u16(b, p), u16(b, p + 2) });
+                        p += 4;
+                        break;
+                    case CP_METHOD_HANDLE:
+                        require(b, p, 3);
+                        p += 3;
+                        break;
+                    case CP_DYNAMIC:
+                    case CP_INVOKE_DYNAMIC:
+                        require(b, p, 4);
+                        p += 4;
+                        break;
+                    default:
+                        throw new IllegalArgumentException("unknown CP tag " + tag + " at index " + i);
+                }
+            }
+            this.endOffset = p;
+            this.nextIndex = count;
+            for (Map.Entry<Integer, Integer> e : classNameIdx.entrySet()) {
+                String nm = utf8ByIdx.get(e.getValue());
+                if (nm != null && !classCache.containsKey(nm)) {
+                    classCache.put(nm, e.getKey());
+                }
+            }
+            for (Map.Entry<Integer, int[]> e : natRef.entrySet()) {
+                int[] v = e.getValue();
+                String nm = utf8ByIdx.get(Integer.valueOf(v[0]));
+                String ds = utf8ByIdx.get(Integer.valueOf(v[1]));
+                if (nm != null && ds != null) {
+                    String k = nm + "\0" + ds;
+                    if (!natCache.containsKey(k)) {
+                        natCache.put(k, e.getKey());
+                    }
+                }
+            }
+            for (Map.Entry<Integer, int[]> e : memberRef.entrySet()) {
+                int[] v = e.getValue();
+                if (v[0] == CP_METHODREF) {
+                    Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
+                    int[] nt = natRef.get(Integer.valueOf(v[2]));
+                    if (cn != null && nt != null) {
+                        String own = utf8ByIdx.get(cn);
+                        String nm = utf8ByIdx.get(Integer.valueOf(nt[0]));
+                        String ds = utf8ByIdx.get(Integer.valueOf(nt[1]));
+                        if (own != null && nm != null && ds != null) {
+                            String k = own + "\0" + nm + "\0" + ds;
+                            if (!methodCache.containsKey(k)) {
+                                methodCache.put(k, e.getKey());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        static ConstantPool parse(byte[] b, int countOffset) {
+            return new ConstantPool(b, countOffset);
+        }
+
+        String utf8(int idx) {
+            String s = utf8ByIdx.get(Integer.valueOf(idx));
+            if (s == null) {
+                throw new IllegalArgumentException("missing CP_UTF8 at index " + idx);
+            }
+            return s;
+        }
+
+        Map<Integer, ResolvedRedirect> matchRedirectMethodRefs(
+                Map<String, List<ResolvedRedirect>> redirectsByOwner, String currentClassName) {
+            boolean anyOwnerPresent = false;
+            for (String owner : redirectsByOwner.keySet()) {
+                if (classCache.containsKey(owner)) {
+                    anyOwnerPresent = true;
+                    break;
+                }
+            }
+            if (!anyOwnerPresent) {
+                return Collections.emptyMap();
+            }
+            Map<Integer, ResolvedRedirect> out = Collections.emptyMap();
+            for (Map.Entry<Integer, int[]> e : memberRef.entrySet()) {
+                int[] v = e.getValue();
+                if (v[0] != CP_METHODREF && v[0] != CP_INTERFACE_METHODREF) {
+                    continue;
+                }
+                Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
+                if (cn == null) {
+                    continue;
+                }
+                String own = utf8ByIdx.get(cn);
+                List<ResolvedRedirect> candidates = own != null ? redirectsByOwner.get(own) : null;
+                if (candidates == null) {
+                    continue;
+                }
+                int[] nt = natRef.get(Integer.valueOf(v[2]));
+                if (nt == null) {
+                    continue;
+                }
+                String nm = utf8ByIdx.get(Integer.valueOf(nt[0]));
+                String ds = utf8ByIdx.get(Integer.valueOf(nt[1]));
+                if (nm == null || ds == null) {
+                    continue;
+                }
+                for (int i = 0; i < candidates.size(); i++) {
+                    ResolvedRedirect r = candidates.get(i);
+                    if (r.calleeName.equals(nm) && r.calleeDesc.equals(ds)
+                            && !r.helperClass.equals(currentClassName)) {
+                        if (out.isEmpty()) {
+                            out = new HashMap<Integer, ResolvedRedirect>(4);
+                        }
+                        out.put(e.getKey(), r);
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        Map<Integer, FieldGetRedirect> matchFieldRefs(List<FieldGetRedirect> redirects) {
+            Map<Integer, FieldGetRedirect> out = Collections.emptyMap();
+            for (Map.Entry<Integer, int[]> e : memberRef.entrySet()) {
+                int[] v = e.getValue();
+                if (v[0] != CP_FIELDREF) {
+                    continue;
+                }
+                Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
+                int[] nt = natRef.get(Integer.valueOf(v[2]));
+                if (cn == null || nt == null) {
+                    continue;
+                }
+                String own = utf8ByIdx.get(cn);
+                String nm = utf8ByIdx.get(Integer.valueOf(nt[0]));
+                String ds = utf8ByIdx.get(Integer.valueOf(nt[1]));
+                if (own == null || nm == null || ds == null) {
+                    continue;
+                }
+                for (int i = 0; i < redirects.size(); i++) {
+                    FieldGetRedirect fr = redirects.get(i);
+                    if (fr.fieldOwner.equals(own) && fr.fieldName.equals(nm) && fr.fieldDesc.equals(ds)) {
+                        if (out.isEmpty()) {
+                            out = new HashMap<Integer, FieldGetRedirect>(4);
+                        }
+                        out.put(e.getKey(), fr);
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+
+        private int allocIndex() {
+            if (nextIndex > MAX_U2) {
+                throw new IllegalArgumentException("constant pool overflow");
+            }
+            return nextIndex++;
+        }
+
+        int addUtf8(String s) {
+            Integer existing = utf8Cache.get(s);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            ByteArrayOutputStream enc = new ByteArrayOutputStream(s.length() + 2);
+            DataOutputStream dos = new DataOutputStream(enc);
+            try {
+                dos.writeUTF(s);
+                dos.flush();
+            } catch (IOException e) {
+                throw new IllegalArgumentException("CP_UTF8 encoding failed (string too long)", e);
+            }
+            byte[] encoded = enc.toByteArray();
+            int idx = allocIndex();
+            appended.write(CP_UTF8);
+            appended.write(encoded, 0, encoded.length);
+            Integer idxObj = Integer.valueOf(idx);
+            utf8ByIdx.put(idxObj, s);
+            utf8Cache.put(s, idxObj);
+            return idx;
+        }
+
+        int addInteger(int value) {
+            Integer key = Integer.valueOf(value);
+            Integer existing = intCache.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int idx = allocIndex();
+            appended.write(CP_INTEGER);
+            writeI32(appended, value);
+            intCache.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int addClass(String internalName) {
+            Integer existing = classCache.get(internalName);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int utfIdx = addUtf8(internalName);
+            int idx = allocIndex();
+            appended.write(CP_CLASS);
+            appended.write((utfIdx >>> 8) & 0xFF);
+            appended.write(utfIdx & 0xFF);
+            classCache.put(internalName, Integer.valueOf(idx));
+            return idx;
+        }
+
+        private int addNameAndType(String name, String desc) {
+            String key = name + "\0" + desc;
+            Integer existing = natCache.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int nIdx = addUtf8(name);
+            int dIdx = addUtf8(desc);
+            int idx = allocIndex();
+            appended.write(CP_NAME_AND_TYPE);
+            appended.write((nIdx >>> 8) & 0xFF);
+            appended.write(nIdx & 0xFF);
+            appended.write((dIdx >>> 8) & 0xFF);
+            appended.write(dIdx & 0xFF);
+            natCache.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int addMethodref(String owner, String name, String desc) {
+            String key = owner + "\0" + name + "\0" + desc;
+            Integer existing = methodCache.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int cIdx = addClass(owner);
+            int ntIdx = addNameAndType(name, desc);
+            int idx = allocIndex();
+            appended.write(CP_METHODREF);
+            appended.write((cIdx >>> 8) & 0xFF);
+            appended.write(cIdx & 0xFF);
+            appended.write((ntIdx >>> 8) & 0xFF);
+            appended.write(ntIdx & 0xFF);
+            methodCache.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        void writeTo(DataOutputStream dos) throws IOException {
+            dos.writeShort(nextIndex);
+            dos.write(orig, origStart, endOffset - origStart);
+            if (appended.size() > 0) {
+                appended.writeTo(dos);
+            }
+        }
+
+        private static String decodeMutf8(byte[] b, int off, int len) {
+            boolean ascii = true;
+            for (int i = 0; i < len; i++) {
+                if ((b[off + i] & 0x80) != 0) {
+                    ascii = false;
+                    break;
+                }
+            }
+            if (ascii) {
+                return new String(b, off, len, StandardCharsets.ISO_8859_1);
+            }
+            try {
+                DataInputStream dis = new DataInputStream(new ByteArrayInputStream(b, off - 2, len + 2));
+                return dis.readUTF();
+            } catch (IOException e) {
+                throw new IllegalArgumentException("invalid modified UTF-8 in constant pool", e);
+            }
+        }
+    }
+
+    private static int skipMembers(byte[] b, int pos) {
+        require(b, pos, 2);
+        int count = u16(b, pos);
+        pos += 2;
+        for (int i = 0; i < count; i++) {
+            require(b, pos, 6);
+            pos += 6;
+            pos = skipAttributes(b, pos);
+        }
+        return pos;
+    }
+
+    private static int skipAttributes(byte[] b, int pos) {
+        require(b, pos, 2);
+        int count = u16(b, pos);
+        pos += 2;
+        for (int i = 0; i < count; i++) {
+            require(b, pos, 6);
+            int len = u32(b, pos + 2);
+            pos += 6;
+            if (len < 0) {
+                throw new IllegalArgumentException("negative attribute length");
+            }
+            require(b, pos, len);
+            pos += len;
+        }
+        return pos;
+    }
+
+    private static int instructionLength(byte[] b, int base, int codeLen, int pc, int op) {
+        if (op <= 0x0F) {
+            return 1;
+        }
+        if (op == 0x10 || op == 0x12) {
+            return 2;
+        }
+        if (op == 0x11 || op == 0x13 || op == 0x14) {
+            return 3;
+        }
+        if (op >= 0x15 && op <= 0x19) {
+            return 2;
+        }
+        if (op >= 0x1A && op <= 0x35) {
+            return 1;
+        }
+        if (op >= 0x36 && op <= 0x3A) {
+            return 2;
+        }
+        if (op >= 0x3B && op <= 0x83) {
+            return 1;
+        }
+        if (op == 0x84) {
+            return 3;
+        }
+        if (op >= 0x85 && op <= 0x98) {
+            return 1;
+        }
+        if (op >= 0x99 && op <= 0xA8) {
+            return 3;
+        }
+        if (op == 0xA9) {
+            return 2;
+        }
+        if (op == 0xAA) {
+            int pad = 3 - (pc & 3);
+            int p = pc + 1 + pad;
+            if (p + 12 > codeLen) {
+                throw new IllegalArgumentException("truncated tableswitch at " + pc);
+            }
+            int low = u32(b, base + p + 4);
+            int high = u32(b, base + p + 8);
+            if (high < low) {
+                throw new IllegalArgumentException("invalid tableswitch bounds at " + pc);
+            }
+            long total = 1L + pad + 12L + ((long) high - (long) low + 1L) * 4L;
+            if (total > codeLen - pc) {
+                throw new IllegalArgumentException("tableswitch out of bounds at " + pc);
+            }
+            return (int) total;
+        }
+        if (op == 0xAB) {
+            int pad = 3 - (pc & 3);
+            int p = pc + 1 + pad;
+            if (p + 8 > codeLen) {
+                throw new IllegalArgumentException("truncated lookupswitch at " + pc);
+            }
+            int npairs = u32(b, base + p + 4);
+            if (npairs < 0) {
+                throw new IllegalArgumentException("invalid lookupswitch npairs at " + pc);
+            }
+            long total = 1L + pad + 8L + (long) npairs * 8L;
+            if (total > codeLen - pc) {
+                throw new IllegalArgumentException("lookupswitch out of bounds at " + pc);
+            }
+            return (int) total;
+        }
+        if (op >= 0xAC && op <= 0xB1) {
+            return 1;
+        }
+        if (op >= 0xB2 && op <= 0xB8) {
+            return 3;
+        }
+        if (op == 0xB9 || op == 0xBA) {
+            return 5;
+        }
+        if (op == 0xBB || op == 0xBD) {
+            return 3;
+        }
+        if (op == 0xBC) {
+            return 2;
+        }
+        if (op == 0xBE || op == 0xBF) {
+            return 1;
+        }
+        if (op == 0xC0 || op == 0xC1) {
+            return 3;
+        }
+        if (op == 0xC2 || op == 0xC3) {
+            return 1;
+        }
+        if (op == OP_WIDE) {
+            if (pc + 1 >= codeLen) {
+                throw new IllegalArgumentException("truncated wide at " + pc);
+            }
+            int sub = b[base + pc + 1] & 0xFF;
+            if (sub == 0x84) {
+                return 6;
+            }
+            if ((sub >= 0x15 && sub <= 0x19) || (sub >= 0x36 && sub <= 0x3A) || sub == 0xA9) {
+                return 4;
+            }
+            throw new IllegalArgumentException("invalid wide sub-opcode 0x" + Integer.toHexString(sub) + " at pc=" + pc);
+        }
+        if (op == 0xC5) {
+            return 4;
+        }
+        if (op == 0xC6 || op == 0xC7) {
+            return 3;
+        }
+        if (op == 0xC8 || op == 0xC9) {
+            return 5;
+        }
+        throw new IllegalArgumentException("unsupported opcode 0x" + Integer.toHexString(op) + " at pc=" + pc);
+    }
+
+    private static void require(byte[] b, int pos, int len) {
+        if (pos < 0 || len < 0 || pos > b.length - len) {
+            throw new IllegalArgumentException("truncated classfile at offset " + pos + " (need " + len + ")");
+        }
+    }
+
+    private static int u16(byte[] b, int p) {
+        return ((b[p] & 0xFF) << 8) | (b[p + 1] & 0xFF);
+    }
+
+    private static int s16(byte[] b, int p) {
+        return (short) u16(b, p);
+    }
+
+    private static int u32(byte[] b, int p) {
+        return ((b[p] & 0xFF) << 24)
+            | ((b[p + 1] & 0xFF) << 16)
+            | ((b[p + 2] & 0xFF) << 8)
+            | (b[p + 3] & 0xFF);
+    }
+
+    private static void writeI32(ByteArrayOutputStream out, int v) {
+        out.write((v >>> 24) & 0xFF);
+        out.write((v >>> 16) & 0xFF);
+        out.write((v >>> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+}
