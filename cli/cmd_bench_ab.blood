@@ -82,7 +82,7 @@ pub const BENCH_AB_IGNORE_MAX_CPU_PCT: f64 = 0.5f64
 /// Canonical `mods_sha256` key storing the active `.clot` pack SHA-256 digest for Marrow arms.
 pub const BENCH_AB_CLOT_DIGEST_KEY: str = "marrow.clot"
 
-/// Sentinel `mods_sha256` value for `BENCH_AB_CLOT_DIGEST_KEY` recording explicit Arm B `.clot`
+/// Sentinel `mods_sha256` value for `BENCH_AB_CLOT_DIGEST_KEY` recording explicit Marrow `.clot`
 /// pack absence, distinct from a missing key in legacy checkpoints whose prior pack state is unknown.
 pub const BENCH_AB_CLOT_NONE: str = "none"
 
@@ -4866,13 +4866,23 @@ priv fn bab_run_ps_capture(args: Vec<str>) -> CmdResult needs { std.sys.Env, std
     }
 }
 
+priv const BAB_POSIX_FILTER_MIN_WINDOW_MS: u64 = 2050u64
+
+priv fn bab_posix_filter_min_window_ms(sample_ms: u64) -> u64 {
+    if sample_ms < BAB_POSIX_FILTER_MIN_WINDOW_MS {
+        BAB_POSIX_FILTER_MIN_WINDOW_MS
+    } else {
+        sample_ms
+    }
+}
+
 priv struct BabPosixDeltaRow {
     pub pid: u64
     pub name: str
     pub lstart: str
     pub lstart_valid: bool
     pub cpu_ns: Option<u64>
-    pub has_frac: bool
+    pub res_ns: u64
 }
 
 priv fn bab_next_ws_token(s: str, start: u64) -> Option<(str, u64)> {
@@ -4968,6 +4978,13 @@ priv fn bab_is_valid_lstart_tokens(toks: [str]) -> bool {
 }
 
 priv fn bab_parse_posix_cpu_time_ns(tok: str) -> Option<(u64, bool)> {
+    match bab_parse_posix_cpu_time_with_res_ns(tok) {
+        .Some((ns, res_ns)) => .Some((ns, res_ns < 1000000000u64)),
+        .None => .None,
+    }
+}
+
+priv fn bab_parse_posix_cpu_time_with_res_ns(tok: str) -> Option<(u64, u64)> {
     let t: str = tok.trim()
     if t.len() == 0u64 {
         return .None
@@ -4998,7 +5015,7 @@ priv fn bab_parse_posix_cpu_time_ns(tok: str) -> Option<(u64, bool)> {
         .None => (),
     }
     let frac_ns: u64 = 0u64
-    let has_frac: bool = false
+    let res_ns: u64 = 1000000000u64
     let hms: str = rest.clone()
     match bab_find_substr(rest, ".", 0u64) {
         .Some(dot) => {
@@ -5015,14 +5032,16 @@ priv fn bab_parse_posix_cpu_time_ns(tok: str) -> Option<(u64, bool)> {
             match bab_parse_u64_digits(frac_str) {
                 .Some(fv) => {
                     let scaled: u64 = fv
+                    let unit: u64 = 1u64
                     let pad: u64 = 9u64 - frac_str.len()
                     let pi: u64 = 0u64
                     while pi < pad {
                         scaled *= 10u64
+                        unit *= 10u64
                         pi += 1u64
                     }
                     frac_ns = scaled
-                    has_frac = true
+                    res_ns = unit
                     hms = rest[0u64..dot].clone()
                 },
                 .None => return .None,
@@ -5067,7 +5086,7 @@ priv fn bab_parse_posix_cpu_time_ns(tok: str) -> Option<(u64, bool)> {
     if total_secs > 10000000000u64 {
         return .None
     }
-    .Some((total_secs * 1000000000u64 + frac_ns, has_frac))
+    .Some((total_secs * 1000000000u64 + frac_ns, res_ns))
 }
 
 priv fn bab_parse_posix_delta_line(line: str) -> Option<BabPosixDeltaRow> {
@@ -5108,7 +5127,7 @@ priv fn bab_parse_posix_delta_line(line: str) -> Option<BabPosixDeltaRow> {
             lstart: ""
             lstart_valid: false
             cpu_ns: .None
-            has_frac: false
+            res_ns: 1000000000u64
         })
     }
     let comm: str = t[cur..t.len()].trim()
@@ -5129,12 +5148,12 @@ priv fn bab_parse_posix_delta_line(line: str) -> Option<BabPosixDeltaRow> {
             lstart: ""
             lstart_valid: false
             cpu_ns: .None
-            has_frac: false
+            res_ns: 1000000000u64
         })
     }
-    let (cpu_ns, has_frac): (Option<u64>, bool) = match bab_parse_posix_cpu_time_ns(time_tok) {
-        .Some((ns, hf)) => (.Some(ns), hf),
-        .None => (.None, false),
+    let (cpu_ns, res_ns): (Option<u64>, u64) = match bab_parse_posix_cpu_time_with_res_ns(time_tok) {
+        .Some((ns, rns)) => (.Some(ns), rns),
+        .None => (.None, 1000000000u64),
     }
     .Some(BabPosixDeltaRow {
         pid: pid
@@ -5142,7 +5161,7 @@ priv fn bab_parse_posix_delta_line(line: str) -> Option<BabPosixDeltaRow> {
         lstart: "${dow} ${mon} ${day} ${tod} ${year}"
         lstart_valid: true
         cpu_ns: cpu_ns
-        has_frac: has_frac
+        res_ns: res_ns
     })
 }
 
@@ -5223,15 +5242,32 @@ priv fn bab_compute_posix_delta_samples(
                                     .Some(c0) => {
                                         if c1 >= c0 {
                                             let delta_ns: u64 = c1 - c0
-                                            let coarse_zero: bool = delta_ns == 0u64
-                                                && !rows0[j].has_frac
-                                                && !rows1[i].has_frac
-                                                && elapsed_ns < 1000000000u64
-                                            if !coarse_zero {
+                                            let res_ns: u64 = if rows0[j].res_ns > rows1[i].res_ns {
+                                                rows0[j].res_ns
+                                            } else {
+                                                rows1[i].res_ns
+                                            }
+                                            let max_u64: u64 = 18446744073709551615u64
+                                            let upper_delta_ns: u64 = if delta_ns > max_u64 - res_ns {
+                                                max_u64
+                                            } else {
+                                                delta_ns + res_ns
+                                            }
+                                            // Truncation or rounding of two samples can mask up to 1 counter tick (res_ns).
+                                            // Leave cpu_pct unknown (-1.0) whenever precision cannot certify CPU <= 0.5%.
+                                            let strictly_above_half: bool = if BENCH_AB_IGNORE_MAX_CPU_PCT == 0.5f64 {
+                                                delta_ns > 92233720368547758u64 || delta_ns * 200u64 > elapsed_ns
+                                            } else {
+                                                (delta_ns.to_f64() / elapsed_ns.to_f64()) * 100.0f64 > BENCH_AB_IGNORE_MAX_CPU_PCT
+                                            }
+                                            let upper_exceeds_half: bool = if BENCH_AB_IGNORE_MAX_CPU_PCT == 0.5f64 {
+                                                upper_delta_ns > 92233720368547758u64 || upper_delta_ns * 200u64 > elapsed_ns
+                                            } else {
+                                                let up_pct: f64 = (upper_delta_ns.to_f64() / elapsed_ns.to_f64()) * 100.0f64
+                                                !std.f64.is_finite(up_pct) || up_pct > BENCH_AB_IGNORE_MAX_CPU_PCT
+                                            }
+                                            if strictly_above_half || !upper_exceeds_half {
                                                 let pct: f64 = (delta_ns.to_f64() / elapsed_ns.to_f64()) * 100.0f64
-                                                // Guard 0.5% (1/200) boundary against float rounding downward.
-                                                let strictly_above_half: bool = BENCH_AB_IGNORE_MAX_CPU_PCT == 0.5f64
-                                                    && (delta_ns > 92233720368547758u64 || delta_ns * 200u64 > elapsed_ns)
                                                 if std.f64.is_finite(pct) && pct >= 0.0f64 {
                                                     cpu_pct = if strictly_above_half && pct <= BENCH_AB_IGNORE_MAX_CPU_PCT {
                                                         BENCH_AB_IGNORE_MAX_CPU_PCT + 0.01f64
@@ -5935,7 +5971,7 @@ pub fn bench_ab_sample_idle_state_with(
     if take_posix_delta {
         let posix_t1_ns: u64 = std.sys.Clock.now()
         let elapsed_now: u64 = if posix_t1_ns > posix_t0_ns { posix_t1_ns - posix_t0_ns } else { 0u64 }
-        let min_win_ms: u64 = if sample_ms < 250u64 { 250u64 } else { sample_ms }
+        let min_win_ms: u64 = bab_posix_filter_min_window_ms(sample_ms)
         let target_ns: u64 = min_win_ms * 1000000u64
         if elapsed_now < target_ns {
             let rem_ms: u64 = (target_ns - elapsed_now + 999999u64) / 1000000u64
@@ -8597,6 +8633,114 @@ priv fn bab_preserve_failed_trial_logs(
     }
 }
 
+priv struct BabStagedClot {
+    pub effective_clot_arg: str
+    pub digest_entry_value: str
+}
+
+priv fn bab_stage_trial_clot(
+    arm: BenchAbArm,
+    clot_arg: str,
+    require_present: bool,
+    missing_label: str,
+    game_dir: str,
+    pinned_clot: Option<str>,
+) -> Result<BabStagedClot, str> needs { std.sys.Fs } {
+    let staged_path: str = bab_resolve_clot_abs(pjoin(game_dir, ".marrow-staged-pack.clot"), true)
+    let absent_path: str = bab_resolve_clot_abs(pjoin(game_dir, ".marrow-no-pack.clot"), true)
+    fs_remove_quiet(staged_path)
+    fs_remove_quiet(absent_path)
+    let an: str = bench_ab_arm_name(arm)
+    let pin_state_opt: Option<BabClotState> = match pinned_clot {
+        .Some(p) => .Some(bab_classify_clot_value(.Some(p.clone()))),
+        .None => .None,
+    }
+    if clot_arg.len() > 0u64 && fs_exists(clot_arg) {
+        if !fs_mkdir_all(game_dir) {
+            return .Err("Failed to create trial game directory for Arm ${an} staged .clot: ${game_dir}")
+        }
+        if !bab_copy_file(clot_arg, staged_path) {
+            fs_remove_quiet(staged_path)
+            return .Err("Failed to stage Arm ${an} .clot copy from ${clot_arg} to ${staged_path}")
+        }
+        let digest: str = match bab_sha256_file_hex(staged_path) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                fs_remove_quiet(staged_path)
+                return .Err(move e)
+            },
+        }
+        match pin_state_opt {
+            .Some(.Digest(want)) => {
+                if bab_lower(digest) != want {
+                    fs_remove_quiet(staged_path)
+                    return .Err("Arm ${an} staged .clot SHA-256 mismatch: expected \"${want}\", got \"${digest}\" (source may have changed mid-run).")
+                }
+            },
+            .Some(.Absent) => {
+                fs_remove_quiet(staged_path)
+                return .Err("Arm ${an} .clot appeared mid-run: expected \"${BENCH_AB_CLOT_NONE}\", found ${clot_arg} (SHA-256 \"${digest}\").")
+            },
+            .Some(.Unknown) => {
+                fs_remove_quiet(staged_path)
+                return .Err("Invalid pinned Arm ${an} .clot state: empty value.")
+            },
+            .None => (),
+        }
+        return .Ok(BabStagedClot {
+            effective_clot_arg: move staged_path
+            digest_entry_value: move digest
+        })
+    }
+    if require_present {
+        return .Err("${missing_label} missing: ${clot_arg}")
+    }
+    match pin_state_opt {
+        .Some(.Digest(want)) => {
+            return .Err("Arm ${an} .clot disappeared mid-run: expected SHA-256 \"${want}\", missing ${clot_arg}.")
+        },
+        .Some(.Unknown) => {
+            return .Err("Invalid pinned Arm ${an} .clot state: empty value.")
+        },
+        .Some(.Absent) => (),
+        .None => (),
+    }
+    .Ok(BabStagedClot {
+        effective_clot_arg: move absent_path
+        digest_entry_value: BENCH_AB_CLOT_NONE
+    })
+}
+
+priv fn bab_rewrite_jvm_clot_arg(argv: [str], effective_clot_path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(argv.len() + 1u64)
+    let seen_cp: bool = false
+    let replaced: bool = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let arg: str = argv[i]
+        if !seen_cp && (arg == "-cp" || arg == "-classpath") {
+            if !replaced {
+                out.push("-Dmarrow.clot=${effective_clot_path}")
+                replaced = true
+            }
+            seen_cp = true
+            out.push(arg.clone())
+        } else if !seen_cp && arg.starts_with("-Dmarrow.clot=") {
+            if !replaced {
+                out.push("-Dmarrow.clot=${effective_clot_path}")
+                replaced = true
+            }
+        } else {
+            out.push(arg.clone())
+        }
+        i += 1u64
+    }
+    if !replaced {
+        out.push("-Dmarrow.clot=${effective_clot_path}")
+    }
+    out
+}
+
 priv fn bab_run_single_trial(
     item: BenchAbScheduleItem,
     opts: BenchAbOptions,
@@ -8606,6 +8750,20 @@ priv fn bab_run_single_trial(
     archive_dir: str,
     idle: BenchAbIdleSample,
     runtime_ov: Option<BenchAbRuntimeOverride>,
+) -> BabTrialOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, .None)
+}
+
+priv fn bab_run_single_trial_pinned(
+    item: BenchAbScheduleItem,
+    opts: BenchAbOptions,
+    machine: BenchAbMachine,
+    run_id: str,
+    mut arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+    archive_dir: str,
+    idle: BenchAbIdleSample,
+    runtime_ov: Option<BenchAbRuntimeOverride>,
+    pinned_clot: Option<str>,
 ) -> BabTrialOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(machine)
     let arm: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
@@ -8705,6 +8863,7 @@ priv fn bab_run_single_trial(
     if fail_err is .None && !fs_exists(plan.world_source) {
         fail_err = .Some("Read-only world save missing: ${plan.world_source}")
     }
+    let effective_clot_arg: Option<str> = .None
     if fail_err is .None {
         if arm.driver == BenchAbDriver.Marrow {
             let agent_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
@@ -8715,17 +8874,16 @@ priv fn bab_run_single_trial(
                 fail_err = .Some("marrow-agent-core.jar missing: ${agent_arg}")
             } else if !fs_exists(dll_arg) {
                 fail_err = .Some("${profile.native_lib_name} missing: ${dll_arg}")
-            } else if use_arm_b_clot && !fs_exists(clot_arg) {
-                fail_err = .Some("Arm B .clot missing: ${clot_arg}")
-            } else if !use_arm_b_clot && opts.clot_path is .Some(_) && !fs_exists(clot_arg) {
-                fail_err = .Some("pack.clot missing: ${clot_arg}")
-            } else if fs_exists(clot_arg) {
-                match bab_sha256_file_hex(clot_arg) {
-                    .Ok(digest) => mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move digest }),
+            } else {
+                let req_clot: bool = use_arm_b_clot || opts.clot_path is .Some(_)
+                let miss_lbl: str = if use_arm_b_clot { "Arm B .clot" } else { "pack.clot" }
+                match bab_stage_trial_clot(arm.id, clot_arg, req_clot, miss_lbl, game_dir, bab_clone_opt_str(pinned_clot)) {
+                    .Ok(staged) => {
+                        effective_clot_arg = .Some(move staged.effective_clot_arg)
+                        mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move staged.digest_entry_value })
+                    },
                     .Err(e) => { fail_err = .Some(move e) },
                 }
-            } else if arm.id == BenchAbArm.B {
-                mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE })
             }
         } else {
             let probe_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
@@ -8836,11 +8994,15 @@ priv fn bab_run_single_trial(
         let stderr_log: str = pjoin(game_dir, "stderr.log")
         let trial_env: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env(bab_current_process_env_entries(), plat, opts.no_dgpu)
         let cmd: std.sys.Command = std.sys.command(plan.java_exe)
-        let argv_rest: Vec<str> = Vec.with_capacity<str>(if plan.command.len() > 0u64 { plan.command.len() - 1u64 } else { 0u64 })
+        let raw_rest: Vec<str> = Vec.with_capacity<str>(if plan.command.len() > 0u64 { plan.command.len() - 1u64 } else { 0u64 })
         let ci: u64 = 1u64
         while ci < plan.command.len() {
-            argv_rest.push(plan.command[ci].clone())
+            raw_rest.push(plan.command[ci].clone())
             ci += 1u64
+        }
+        let argv_rest: Vec<str> = match effective_clot_arg {
+            .Some(cp) => bab_rewrite_jvm_clot_arg(raw_rest.view_of(), cp),
+            .None => move raw_rest,
         }
         cmd.args = move argv_rest
         cmd.cwd = game_dir.clone()
@@ -9188,79 +9350,141 @@ priv fn bab_cell_any_ok_trial(trials: Vec<BenchAbTrialRecord>) -> bool {
     false
 }
 
-priv fn bab_resolve_expected_arm_b_clot_state(
-    arms: [BenchAbArm],
-    opts: BenchAbOptions,
-) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
-    let has_arm_b: bool = false
-    let abi: u64 = 0u64
-    while abi < arms.len() {
-        if arms[abi] == BenchAbArm.B {
-            has_arm_b = true
-            break
-        }
-        abi += 1u64
-    }
-    if !has_arm_b {
-        return .Ok(.None)
-    }
+priv fn bab_resolve_default_clot_path() -> str needs { std.sys.Fs, std.sys.Env } {
     let local_repo: str = bab_find_repo_root()
     let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
-    let default_clot: str = if fs_exists(pjoin(local_repo, "dist/pack.clot")) {
+    if fs_exists(pjoin(local_repo, "dist/pack.clot")) {
         pjoin(local_repo, "dist/pack.clot")
     } else if env_repo.len() > 0u64 {
         pjoin(env_repo, "dist/pack.clot")
     } else {
         pjoin(local_repo, "dist/pack.clot")
     }
-    let raw_b: str = match opts.clot_arm_b {
-        .Some(p) => p.clone(),
-        .None => match opts.clot_path {
-            .Some(p) => p.clone(),
-            .None => default_clot,
-        },
-    }
-    let abs_b: str = bab_resolve_clot_abs(raw_b, true)
-    if fs_exists(abs_b) {
-        match bab_sha256_file_hex(abs_b) {
-            .Ok(d) => .Ok(.Some(move d)),
-            .Err(e) => .Err("Failed to hash Arm B .clot (${abs_b}): ${e}"),
+}
+
+priv fn bab_resolve_single_clot_pin(
+    raw_path: str,
+    explicit_label: Option<str>,
+    hash_label: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let abs_p: str = bab_resolve_clot_abs(raw_path, true)
+    if fs_exists(abs_p) {
+        match bab_sha256_file_hex(abs_p) {
+            .Ok(d) => .Ok(move d),
+            .Err(e) => .Err("Failed to hash ${hash_label} (${abs_p}): ${e}"),
         }
-    } else if opts.clot_arm_b is .Some(_) {
-        .Err("Arm B .clot missing: ${abs_b}")
-    } else if opts.clot_path is .Some(_) {
-        .Err("pack.clot missing: ${abs_b}")
     } else {
-        .Ok(.Some(BENCH_AB_CLOT_NONE))
+        match explicit_label {
+            .Some(lbl) => .Err("${lbl} missing: ${abs_p}"),
+            .None => .Ok(BENCH_AB_CLOT_NONE),
+        }
+    }
+}
+
+priv fn bab_resolve_expected_marrow_clot_states(
+    arms: [BenchAbArm],
+    opts: BenchAbOptions,
+) -> Result<(Option<str>, Option<str>), str> needs { std.sys.Fs, std.sys.Env } {
+    let has_arm_b: bool = false
+    let has_other_marrow: bool = false
+    let ai: u64 = 0u64
+    while ai < arms.len() {
+        let a: BenchAbArm = arms[ai]
+        if a == BenchAbArm.B {
+            has_arm_b = true
+        } else if bench_ab_arm_spec(a).driver == BenchAbDriver.Marrow {
+            has_other_marrow = true
+        }
+        ai += 1u64
+    }
+    if !has_arm_b && !has_other_marrow {
+        return .Ok((.None, .None))
+    }
+    let default_clot: str = bab_resolve_default_clot_path()
+    let pin_b: Option<str> = if has_arm_b {
+        let (raw_b, exp_lbl): (str, Option<str>) = match opts.clot_arm_b {
+            .Some(p) => (p.clone(), .Some("Arm B .clot")),
+            .None => match opts.clot_path {
+                .Some(p) => (p.clone(), .Some("pack.clot")),
+                .None => (default_clot.clone(), .None),
+            },
+        }
+        match bab_resolve_single_clot_pin(raw_b, exp_lbl, "Arm B .clot") {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        }
+    } else {
+        .None
+    }
+    let pin_other: Option<str> = if has_other_marrow {
+        let (raw_o, exp_lbl): (str, Option<str>) = match opts.clot_path {
+            .Some(p) => (p.clone(), .Some("pack.clot")),
+            .None => (default_clot, .None),
+        }
+        match bab_resolve_single_clot_pin(raw_o, exp_lbl, "pack.clot") {
+            .Ok(s) => .Some(move s),
+            .Err(e) => return .Err(move e),
+        }
+    } else {
+        .None
+    }
+    .Ok((pin_b, pin_other))
+}
+
+priv fn bab_resolve_expected_arm_b_clot_state(
+    arms: [BenchAbArm],
+    opts: BenchAbOptions,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    match bab_resolve_expected_marrow_clot_states(arms, opts) {
+        .Ok((pin_b, _)) => .Ok(pin_b),
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn bab_pinned_clot_for_arm(
+    arm: BenchAbArm,
+    pinned_arm_b: Option<str>,
+    pinned_other_marrow: Option<str>,
+) -> Option<str> {
+    if arm == BenchAbArm.B {
+        bab_clone_opt_str(pinned_arm_b)
+    } else if bench_ab_arm_spec(arm).driver == BenchAbDriver.Marrow {
+        bab_clone_opt_str(pinned_other_marrow)
+    } else {
+        .None
     }
 }
 
 priv fn bab_merge_cell_mods_sha256(
     arm: BenchAbArm,
-    pinned_arm_b_clot: Option<str>,
+    pinned_clot: Option<str>,
     existing: Vec<BenchAbEnvEntry>,
     existing_has_ok: bool,
     trial_is_ok: bool,
     incoming: Vec<BenchAbEnvEntry>,
 ) -> Result<Vec<BenchAbEnvEntry>, str> {
-    if arm == BenchAbArm.B {
-        if !trial_is_ok {
-            return .Ok(bab_clone_env_entries(existing))
-        }
+    if !trial_is_ok {
+        return .Ok(bab_clone_env_entries(existing))
+    }
+    if bench_ab_arm_spec(arm).driver == BenchAbDriver.Marrow {
+        let an: str = bench_ab_arm_name(arm)
         let next_state: BabClotState = bab_classify_clot_value(bab_env_get(incoming, BENCH_AB_CLOT_DIGEST_KEY))
-        match pinned_arm_b_clot {
+        match pinned_clot {
             .Some(pin_raw) => {
                 let pin_state: BabClotState = bab_classify_clot_value(.Some(pin_raw.clone()))
                 if !bab_clot_state_eq(pin_state, next_state) {
-                    return .Err("Arm B .clot state changed mid-run: expected \"${bab_clot_state_label(pin_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
+                    return .Err("Arm ${an} .clot state changed mid-run: expected \"${bab_clot_state_label(pin_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
                 }
             },
             .None => (),
         }
+        if next_state is .Unknown {
+            return .Err("Arm ${an} trial succeeded without recording \"${BENCH_AB_CLOT_DIGEST_KEY}\" state in mods_sha256.")
+        }
         if existing_has_ok {
             let prev_state: BabClotState = bab_classify_clot_value(bab_env_get(existing, BENCH_AB_CLOT_DIGEST_KEY))
             if !bab_clot_state_eq(prev_state, next_state) {
-                return .Err("Arm B .clot state changed between trials: prior cell recorded \"${bab_clot_state_label(prev_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
+                return .Err("Arm ${an} .clot state changed between trials: prior cell recorded \"${bab_clot_state_label(prev_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
             }
         }
         if incoming.len() > 0u64 {
@@ -9268,28 +9492,17 @@ priv fn bab_merge_cell_mods_sha256(
         }
         return .Ok(bab_clone_env_entries(existing))
     }
-    if !trial_is_ok {
-        return .Ok(bab_clone_env_entries(existing))
-    }
     if incoming.len() > 0u64 {
-        if existing_has_ok {
-            let prev_opt: Option<str> = bab_env_get(existing, BENCH_AB_CLOT_DIGEST_KEY)
-            let next_opt: Option<str> = bab_env_get(incoming, BENCH_AB_CLOT_DIGEST_KEY)
-            match (prev_opt, next_opt) {
-                (.Some(prev_v), .Some(next_v)) => {
-                    if bab_lower(prev_v.trim()) != bab_lower(next_v.trim()) {
-                        return .Err("Arm ${bench_ab_arm_name(arm)} .clot state changed between trials: prior cell recorded \"${prev_v}\", got \"${next_v}\"; refusing to relabel prior trials.")
-                    }
-                },
-                _ => (),
-            }
-        }
         return .Ok(bab_clone_env_entries(incoming))
     }
     .Ok(bab_clone_env_entries(existing))
 }
 
-priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
+priv fn bab_collect_discarded_marrow_resume_warnings(
+    raw_json: str,
+    check_arm_b: bool,
+    check_other_marrow: bool,
+) -> Vec<str> {
     let warns: Vec<str> = Vec.new<str>()
     let rec: BenchAbReceipt = match bab_parse_receipt_for_summary(raw_json) {
         .Ok(r) => move r,
@@ -9297,7 +9510,13 @@ priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
     }
     let ci: u64 = 0u64
     while ci < rec.arms.len() {
-        if rec.arms[ci].arm == BenchAbArm.B {
+        let a: BenchAbArm = rec.arms[ci].arm
+        let should_check: bool = if a == BenchAbArm.B {
+            check_arm_b
+        } else {
+            check_other_marrow && bench_ab_arm_spec(a).driver == BenchAbDriver.Marrow
+        }
+        if should_check {
             let ok_cnt: u64 = 0u64
             let ti: u64 = 0u64
             while ti < rec.arms[ci].trials.len() {
@@ -9308,7 +9527,8 @@ priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
             }
             if ok_cnt > 0u64 {
                 if bab_classify_clot_value(bab_env_get(rec.arms[ci].mods_sha256, BENCH_AB_CLOT_DIGEST_KEY)) is .Unknown {
-                    warns.push("Resume checkpoint Arm B cell (${rec.arms[ci].requested_res}) has no \"${BENCH_AB_CLOT_DIGEST_KEY}\" state in mods_sha256; discarding ${ok_cnt} unverified trial(s) so Arm B reruns.")
+                    let an: str = bench_ab_arm_name(a)
+                    warns.push("Resume checkpoint Arm ${an} cell (${rec.arms[ci].requested_res}) has no \"${BENCH_AB_CLOT_DIGEST_KEY}\" state in mods_sha256; discarding ${ok_cnt} unverified trial(s) so Arm ${an} reruns.")
                 }
             }
         }
@@ -9317,10 +9537,72 @@ priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
     warns
 }
 
+priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
+    bab_collect_discarded_marrow_resume_warnings(raw_json, true, false)
+}
+
+priv fn bab_check_marrow_resume_clot_state(
+    arm: BenchAbArm,
+    got_state: BabClotState,
+    want_raw: Option<str>,
+) -> Result<bool, str> {
+    let an: str = bench_ab_arm_name(arm)
+    let want_state: BabClotState = bab_classify_expected_clot(want_raw)
+    match (got_state, want_state) {
+        (.Digest(got), .Digest(want)) => {
+            if got != want {
+                .Err("Resume checkpoint Arm ${an} .clot SHA-256 mismatch: checkpoint is \"${got}\", expected \"${want}\".")
+            } else {
+                .Ok(true)
+            }
+        },
+        (.Absent, .Absent) => .Ok(true),
+        (.Unknown, .Absent) => .Ok(false),
+        (.Unknown, .Digest(_)) => {
+            .Err("Resume checkpoint Arm ${an} cell is missing \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest in mods_sha256; cannot reuse retained Arm ${an} trials.")
+        },
+        (.Absent, .Digest(want)) => {
+            .Err("Resume checkpoint Arm ${an} cell recorded no .clot pack (\"${BENCH_AB_CLOT_NONE}\"), expected SHA-256 \"${want}\".")
+        },
+        (.Digest(_), .Absent) => {
+            .Err("Resume checkpoint Arm ${an} cell recorded a \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest, but no readable Arm ${an} .clot pack was found for this run.")
+        },
+        (_, .Unknown) => {
+            .Err("Invalid expected Arm ${an} .clot state: empty value.")
+        },
+    }
+}
+
+priv fn bab_load_resume_checkpoint_with_clot(
+    raw_json: str,
+    expect: BenchAbResumeExpect,
+    has_default_clot_expect: bool,
+    default_clot_sha256: Option<str>,
+    schedule: [BenchAbScheduleItem],
+) -> Result<BenchAbResumeState, str> {
+    let rstate: BenchAbResumeState = bench_ab_load_resume_checkpoint(raw_json, expect, schedule)?
+    if !has_default_clot_expect {
+        return .Ok(move rstate)
+    }
+    let rec: BenchAbReceipt = bab_parse_receipt_for_summary(raw_json)?
+    let ci: u64 = 0u64
+    while ci < rec.arms.len() {
+        let a: BenchAbArm = rec.arms[ci].arm
+        if a != BenchAbArm.B && bench_ab_arm_spec(a).driver == BenchAbDriver.Marrow {
+            if bab_cell_any_ok_trial(rec.arms[ci].trials) {
+                let got_state: BabClotState = bab_classify_clot_value(bab_env_get(rec.arms[ci].mods_sha256, BENCH_AB_CLOT_DIGEST_KEY))
+                let _keep: bool = bab_check_marrow_resume_clot_state(a, got_state, bab_clone_opt_str(default_clot_sha256))?
+            }
+        }
+        ci += 1u64
+    }
+    .Ok(move rstate)
+}
+
 /// Validates and loads a `--resume` partial checkpoint JSON against `expect` and `schedule`.
 /// Checks schema, `status == "partial"`, machine, resolutions, arms, runs, display scale,
 /// render distance, cloud toggle, exact scheduled cells, and trial indices.
-/// Retains only `status == "ok"` trials so failed trials (and legacy Arm B cells with missing
+/// Retains only `status == "ok"` trials so failed trials (and legacy Marrow cells with missing
 /// `marrow.clot` state when no pack is active) are cleanly re-executed.
 pub fn bench_ab_load_resume_checkpoint(
     raw_json: str,
@@ -9473,34 +9755,18 @@ pub fn bench_ab_load_resume_checkpoint(
         let cell_mods: Vec<BenchAbEnvEntry> = entry.mods_sha256
         let cell_actual_res: Option<str> = entry.actual_gl_res
         let cell_status: str = entry.status
-        if entry.arm == BenchAbArm.B && ok_trials.len() > 0u64 {
+        if spec.driver == BenchAbDriver.Marrow && ok_trials.len() > 0u64 {
             let got_state: BabClotState = bab_classify_clot_value(bab_env_get(cell_mods, BENCH_AB_CLOT_DIGEST_KEY))
-            let want_state: BabClotState = bab_classify_expected_clot(bab_clone_opt_str(expect.arm_b_clot_sha256))
-            match (got_state, want_state) {
-                (.Digest(got), .Digest(want)) => {
-                    if got != want {
-                        return .Err("Resume checkpoint Arm B .clot SHA-256 mismatch: checkpoint is \"${got}\", expected \"${want}\".")
-                    }
-                },
-                (.Absent, .Absent) => (),
-                (.Unknown, .Absent) => {
-                    ok_trials.clear()
-                    cell_mods = Vec.new<BenchAbEnvEntry>()
-                    cell_actual_res = .None
-                    cell_status = "pending"
-                },
-                (.Unknown, .Digest(_)) => {
-                    return .Err("Resume checkpoint Arm B cell is missing \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest in mods_sha256; cannot reuse retained Arm B trials.")
-                },
-                (.Absent, .Digest(want)) => {
-                    return .Err("Resume checkpoint Arm B cell recorded no .clot pack (\"${BENCH_AB_CLOT_NONE}\"), expected SHA-256 \"${want}\".")
-                },
-                (.Digest(_), .Absent) => {
-                    return .Err("Resume checkpoint Arm B cell recorded a \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest, but no readable Arm B .clot pack was found for this run.")
-                },
-                (_, .Unknown) => {
-                    return .Err("Invalid expected Arm B .clot state: empty value.")
-                },
+            let keep: bool = if entry.arm == BenchAbArm.B {
+                bab_check_marrow_resume_clot_state(entry.arm, got_state, bab_clone_opt_str(expect.arm_b_clot_sha256))?
+            } else {
+                !(got_state is .Unknown)
+            }
+            if !keep {
+                ok_trials.clear()
+                cell_mods = Vec.new<BenchAbEnvEntry>()
+                cell_actual_res = .None
+                cell_status = "pending"
             }
         }
         if ok_trials.len() == 0u64 {
@@ -9779,6 +10045,7 @@ priv service BabRunHooks {
         archive_dir: str,
         idle: BenchAbIdleSample,
         runtime_ov: Option<BenchAbRuntimeOverride>,
+        pinned_clot: Option<str>,
     ) -> BabTrialOutcome
     fn read_git_head(repo_root: str) -> (str, bool)
     fn probe_host(machine: BenchAbMachine, sample_java: str) -> BenchAbHostInfo
@@ -9803,8 +10070,9 @@ priv layer BabLiveRunHooks: BabRunHooks needs { std.sys.Stdio, std.sys.Fs, std.s
         archive_dir: str,
         idle: BenchAbIdleSample,
         runtime_ov: Option<BenchAbRuntimeOverride>,
+        pinned_clot: Option<str>,
     ) -> BabTrialOutcome {
-        bab_run_single_trial(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov)
+        bab_run_single_trial_pinned(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov, pinned_clot)
     }
     fn read_git_head(repo_root: str) -> (str, bool) {
         bab_read_local_git_head(repo_root)
@@ -9883,7 +10151,7 @@ priv fn bab_execute_run_with(
         psi += 1u64
     }
 
-    let pinned_arm_b_clot: Option<str> = match bab_resolve_expected_arm_b_clot_state(arms.view_of(), opts) {
+    let (pinned_arm_b_clot, pinned_marrow_clot): (Option<str>, Option<str>) = match bab_resolve_expected_marrow_clot_states(arms.view_of(), opts) {
         .Ok(st) => move st,
         .Err(e) => {
             err_line("Error: ${e}")
@@ -9915,15 +10183,24 @@ priv fn bab_execute_run_with(
                 hide_hand: opts.hide_hand
                 arm_b_clot_sha256: bab_clone_opt_str(pinned_arm_b_clot)
             }
-            let rstate: BenchAbResumeState = match bench_ab_load_resume_checkpoint(raw_partial, expect, schedule.view_of()) {
+            let has_marrow_pin: bool = pinned_marrow_clot is .Some(_)
+            let rstate: BenchAbResumeState = match bab_load_resume_checkpoint_with_clot(
+                raw_partial,
+                expect,
+                has_marrow_pin,
+                bab_clone_opt_str(pinned_marrow_clot),
+                schedule.view_of(),
+            ) {
                 .Ok(st) => move st,
                 .Err(e) => {
                     err_line("Error: ${e}")
                     return 2i32
                 },
             }
-            if pinned_arm_b_clot == .Some(BENCH_AB_CLOT_NONE) {
-                let resume_warns: Vec<str> = bab_collect_discarded_arm_b_resume_warnings(raw_partial)
+            let warn_b: bool = pinned_arm_b_clot == .Some(BENCH_AB_CLOT_NONE)
+            let warn_other: bool = pinned_marrow_clot == .Some(BENCH_AB_CLOT_NONE)
+            if warn_b || warn_other {
+                let resume_warns: Vec<str> = bab_collect_discarded_marrow_resume_warnings(raw_partial, warn_b, warn_other)
                 let rwi: u64 = 0u64
                 while rwi < resume_warns.len() {
                     let rw: str = resume_warns[rwi].clone()
@@ -10136,7 +10413,10 @@ priv fn bab_execute_run_with(
             out_line("[bench-ab] [${item.schedule_index + 1u32}/${schedule.len()}] Running ${item.tag}...")
         }
         let ov: Option<BenchAbRuntimeOverride> = bab_find_override(paired.overrides, item.arm)
-        let outcome: BabTrialOutcome = BabRunHooks.run_trial(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov)
+        let pinned_for_arm: Option<str> = bab_pinned_clot_for_arm(item.arm, pinned_arm_b_clot, pinned_marrow_clot)
+        let outcome: BabTrialOutcome = BabRunHooks.run_trial(
+            item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov, bab_clone_opt_str(pinned_for_arm),
+        )
         last_trial_end_ns = std.sys.Clock.now()
         resumed_last_wall = .None
         let wi2: u64 = 0u64
@@ -10169,7 +10449,7 @@ priv fn bab_execute_run_with(
         let trial_is_ok: bool = outcome.trial.status == "ok"
         match bab_merge_cell_mods_sha256(
             item.arm,
-            bab_clone_opt_str(pinned_arm_b_clot),
+            bab_clone_opt_str(pinned_for_arm),
             cells[cidx].mods_sha256,
             existing_has_ok,
             trial_is_ok,

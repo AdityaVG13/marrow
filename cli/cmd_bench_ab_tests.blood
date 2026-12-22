@@ -933,6 +933,7 @@ priv layer BabFakeRunHooks(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>)
         _archive_dir: str,
         _idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
+        _pinned_clot: Option<str>,
     ) -> BabTrialOutcome {
         let should_fail: bool = std.sync.Shared.with_mutex(st) { mut s =>
             s.executed_tags.push(item.tag.clone())
@@ -972,6 +973,8 @@ priv layer BabFakeRunHooks(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>)
         }
         let mods: Vec<BenchAbEnvEntry> = if item.arm == BenchAbArm.D {
             [BenchAbEnvEntry { key: "sodium-neoforge-0.6.13+mc1.21.1.jar", value: "7acd7af2ef75ec88000000000000000000000000000000000000000000000000" }]
+        } else if spec.driver == BenchAbDriver.Marrow {
+            [BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE }]
         } else {
             Vec.new<BenchAbEnvEntry>()
         }
@@ -1320,7 +1323,9 @@ test "bench_ab_checkpoint_resume_lifecycle_and_cooldown" {
             .Ok(o) => move o,
             .Err(_) => { assert false; return },
         }
-        let rce1: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+        let empty_repo_c: str = pjoin(scratch, "empty-repo-c")
+        assert fs_mkdir_all(empty_repo_c)
+        let rce1: i32 = provide { BabTestEnv("", "", empty_repo_c.clone(), "adais"), BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
             bab_execute_run_with(opts_e1, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], out_err)
         }
         assert rce1 == 1i32
@@ -1339,7 +1344,7 @@ test "bench_ab_checkpoint_resume_lifecycle_and_cooldown" {
             .Ok(o) => move o,
             .Err(_) => { assert false; return },
         }
-        let rce2: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+        let rce2: i32 = provide { BabTestEnv("", "", empty_repo_c, "adais"), BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
             bab_execute_run_with(opts_e2, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], out_err)
         }
         assert rce2 == 0i32
@@ -1582,6 +1587,7 @@ priv layer BabCustomIdleHooks(sample_conflicts: Vec<str>, sample_warnings: Vec<s
         _archive_dir: str,
         idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
+        _pinned_clot: Option<str>,
     ) -> BabTrialOutcome {
         BabTrialOutcome {
             trial: bab_make_empty_trial(item, idle, .None, "3.4.1")
@@ -1891,6 +1897,7 @@ priv layer BabIgnoreRunHooks: BabRunHooks {
         _archive_dir: str,
         idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
+        _pinned_clot: Option<str>,
     ) -> BabTrialOutcome {
         let tr: BenchAbTrialRecord = bab_test_make_trial("ok", 120.0f64, 8.3f64, .None, "25.0.1", "3.4.1")
         tr.trial_index = item.trial_index
@@ -2311,10 +2318,12 @@ priv layer BabArmBTestHooks(st: std.sync.Shared<std.sync.Mutex<BabArmBTestState>
         _archive_dir: str,
         _idle: BenchAbIdleSample,
         _runtime_ov: Option<BenchAbRuntimeOverride>,
+        _pinned_clot: Option<str>,
     ) -> BabTrialOutcome {
+        let spec_pre: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
         let digest_opt: Option<str> = std.sync.Shared.with_mutex(st) { mut s =>
             s.executed_tags.push(item.tag.clone())
-            if item.arm == BenchAbArm.B {
+            if spec_pre.driver == BenchAbDriver.Marrow {
                 let idx: u64 = s.arm_b_calls
                 s.arm_b_calls += 1u64
                 if idx < s.arm_b_digests.len() { .Some(s.arm_b_digests[idx].clone()) } else { .None }
@@ -2367,9 +2376,10 @@ priv fn bab_test_take_arm_b_tags(st: std.sync.Shared<std.sync.Mutex<BabArmBTestS
     }
 }
 
-priv fn bab_test_make_arm_b_receipt(
+priv fn bab_test_make_marrow_arm_receipt(
+    marrow_arm: BenchAbArm,
     include_arm_a: bool,
-    arm_b_mods: Vec<BenchAbEnvEntry>,
+    arm_mods: Vec<BenchAbEnvEntry>,
     runs_per_cell: u32,
     expected_trials: u64,
 ) -> BenchAbReceipt {
@@ -2397,14 +2407,14 @@ priv fn bab_test_make_arm_b_receipt(
     tr_b.actual_gl_res = .Some("1920x1080")
     tr_b.verify_png_path = .None
     tr_b.verify_png_written = false
-    let spec_b: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.B)
+    let spec_b: BenchAbArmSpec = bench_ab_arm_spec(marrow_arm)
     arms.push(BenchAbArmEntry {
-        arm: BenchAbArm.B, machine: BenchAbMachine.Adais
+        arm: marrow_arm, machine: BenchAbMachine.Adais
         label: spec_b.label, short_label: spec_b.short_label, mc_version: "1.21.1", loader: spec_b.loader
         world: spec_b.world, gc: "g1", heap_mb: 4096u32
         shader_pack: .None, requested_res: "1920x1080", actual_gl_res: if runs_per_cell == 1u32 { .Some("1920x1080") } else { .None }
         status: if runs_per_cell == 1u32 { "complete" } else { "partial" }, blocker: .None
-        mods_sha256: bab_clone_env_entries(arm_b_mods), expected_mods: Vec.new<str>()
+        mods_sha256: bab_clone_env_entries(arm_mods), expected_mods: Vec.new<str>()
         median: if runs_per_cell == 1u32 { bench_ab_aggregate_trials([tr_b.clone()], true) } else { bench_ab_empty_median() }
         trials: [move tr_b]
     })
@@ -2427,6 +2437,15 @@ priv fn bab_test_make_arm_b_receipt(
         }
         hosts: Vec.new<BenchAbHostInfo>(), arms: move arms
     }
+}
+
+priv fn bab_test_make_arm_b_receipt(
+    include_arm_a: bool,
+    arm_b_mods: Vec<BenchAbEnvEntry>,
+    runs_per_cell: u32,
+    expected_trials: u64,
+) -> BenchAbReceipt {
+    bab_test_make_marrow_arm_receipt(BenchAbArm.B, include_arm_a, arm_b_mods, runs_per_cell, expected_trials)
 }
 
 test "bench_ab_audit_v19_hardening_regressions" {
@@ -2503,20 +2522,24 @@ test "bench_ab_audit_v19_hardening_regressions" {
     assert bab_parse_posix_cpu_time_ns("-0:01.00") is .None
     assert bab_parse_posix_cpu_time_ns("") is .None
 
-    let ps_s0: str = "  101 Wed Dec  3 01:00:00 2026 00:00:10 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.000 deno\n  106 Wed Dec 23 02:00:00 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:10.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n"
-    let ps_s1: str = "  101 Wed Dec  3 01:00:00 2026 00:00:15 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.02 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.03 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.0252 deno\n  106 Wed Dec 23 02:00:01 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:09.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 bun\n  110 Wed Dec 23 02:00:04 2026 0:00.00 deno\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n"
+    let ps_s0: str = "  101 Wed Dec  3 01:00:00 2026 00:00:10 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.000 deno\n  106 Wed Dec 23 02:00:00 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:10.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n  112 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n"
+    let ps_s1: str = "  101 Wed Dec  3 01:00:00 2026 00:00:15 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.02 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.03 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.0252 deno\n  106 Wed Dec 23 02:00:01 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:09.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 bun\n  110 Wed Dec 23 02:00:04 2026 0:00.00 deno\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n  112 Wed Dec 23 02:00:00 2026 0:12.01 /opt/homebrew/bin/bun\n"
     let (ds, derr): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
         CmdResult { code: 0u8, stdout: ps_s0, stderr: "" },
         CmdResult { code: 0u8, stdout: ps_s1, stderr: "" },
         5000000000u64,
     )
     assert derr is .None
+    // PID 102 (GNU 1s counter, 0 delta over 5s -> up to 20% hidden) fails closed as unknown (-1.0).
+    // PID 103 (BSD 0.01s counter, 0.02s delta over 5s -> up to 0.03s = 0.6% hidden) fails closed as unknown (-1.0).
+    // PID 112 (BSD 0.01s counter, 0.01s delta over 5s -> upper bound 0.02s = 0.4% <= 0.5%) is certified idle.
     let (dc, di): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(ds.view_of(), 1u64, empty.view_of(), true)
-    assert di.len() == 2u64
-    assert str_vec_contains(di, "node (pid 102, cpu 0.0%)")
-    assert str_vec_contains(di, "bun (pid 103, cpu 0.4%)")
-    assert dc.len() == 9u64
+    assert di.len() == 1u64
+    assert str_vec_contains(di, "bun (pid 112, cpu 0.2%)")
+    assert dc.len() == 11u64
     assert str_vec_contains(dc, "node (pid 101)")
+    assert str_vec_contains(dc, "node (pid 102)")
+    assert str_vec_contains(dc, "bun (pid 103)")
     assert str_vec_contains(dc, "bun (pid 104)")
     assert str_vec_contains(dc, "deno (pid 105)")
     assert str_vec_contains(dc, "deno (pid 106)")
@@ -2525,6 +2548,45 @@ test "bench_ab_audit_v19_hardening_regressions" {
     assert str_vec_contains(dc, "bun (pid 109)")
     assert str_vec_contains(dc, "deno (pid 110)")
     assert str_vec_contains(dc, "node (pid 111)")
+    assert ds[1u64].pid == 102u64 && ds[1u64].cpu_pct < 0.0f64
+    assert ds[2u64].pid == 103u64 && ds[2u64].cpu_pct < 0.0f64
+
+    // Explicit counter-precision bounds: GNU 1s over 5s/199s -> unknown, 200s -> 0.0%;
+    // BSD 0.01s over 0.5s/1.99s -> unknown, 2.0s/2.1s -> 0.0%; 1-tick delta over 4.0s -> 0.25%, 3.9s -> unknown.
+    assert bab_posix_filter_min_window_ms(50u64) == 2050u64
+    assert bab_posix_filter_min_window_ms(1000u64) == 2050u64
+    assert bab_posix_filter_min_window_ms(2050u64) == 2050u64
+    assert bab_posix_filter_min_window_ms(5000u64) == 5000u64
+    let gnu_10: CmdResult = CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 00:00:10 node\n", stderr: "" }
+    let (g5, _ge5): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(gnu_10, gnu_10, 5000000000u64)
+    assert g5.len() == 1u64 && g5[0u64].cpu_pct < 0.0f64
+    let (g199, _ge199): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(gnu_10, gnu_10, 199000000000u64)
+    assert g199.len() == 1u64 && g199[0u64].cpu_pct < 0.0f64
+    let (g200, _ge200): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(gnu_10, gnu_10, 200000000000u64)
+    assert g200.len() == 1u64 && g200[0u64].cpu_pct == 0.0f64
+    let bsd_00: CmdResult = CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" }
+    let bsd_01: CmdResult = CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.01 node\n", stderr: "" }
+    let (b05, _be05): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_00, 500000000u64)
+    assert b05.len() == 1u64 && b05[0u64].cpu_pct < 0.0f64
+    let (b199, _be199): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_00, 1990000000u64)
+    assert b199.len() == 1u64 && b199[0u64].cpu_pct < 0.0f64
+    let (b200, _be200): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_00, 2000000000u64)
+    assert b200.len() == 1u64 && b200[0u64].cpu_pct == 0.0f64
+    let (b210, _be210): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_00, 2100000000u64)
+    assert b210.len() == 1u64 && b210[0u64].cpu_pct == 0.0f64
+    let (bt39, _bte39): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_01, 3900000000u64)
+    assert bt39.len() == 1u64 && bt39[0u64].cpu_pct < 0.0f64
+    let (bt40, _bte40): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(bsd_00, bsd_01, 4000000000u64)
+    assert bt40.len() == 1u64 && bt40[0u64].cpu_pct > 0.24f64 && bt40[0u64].cpu_pct < 0.26f64
+    let dec_1: CmdResult = CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.0 node\n", stderr: "" }
+    let (d5, _de5): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(dec_1, dec_1, 5000000000u64)
+    assert d5.len() == 1u64 && d5[0u64].cpu_pct < 0.0f64
+    let (mix, _emix): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" },
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 00:00:00 node\n", stderr: "" },
+        5000000000u64,
+    )
+    assert mix.len() == 1u64 && mix[0u64].cpu_pct < 0.0f64
 
     // elapsed_ns == 0 fails closed for every process.
     let (ds0, derr0): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
@@ -2649,8 +2711,36 @@ test "bench_ab_audit_v19_hardening_regressions" {
         .Ok(kept) => assert bab_env_get(kept, BENCH_AB_CLOT_DIGEST_KEY) == .Some("aaaa1111"),
         .Err(_) => assert false,
     }
-    // Non-Arm-B drift across ok trials is also rejected.
-    assert bab_merge_cell_mods_sha256(BenchAbArm.C, .None, m_aaaa, true, true, m_bbbb) is .Err(_)
+    // All Marrow arms enforce explicit absence, pin checks, and comparison before empty-input branch.
+    let other_marrow: [BenchAbArm; 4] = [BenchAbArm.C, BenchAbArm.E, BenchAbArm.G, BenchAbArm.J]
+    let omi: u64 = 0u64
+    while omi < 4u64 {
+        let ma: BenchAbArm = other_marrow[omi]
+        assert bab_merge_cell_mods_sha256(ma, .Some(BENCH_AB_CLOT_NONE), m_none, true, true, m_none) is .Ok(_)
+        assert bab_merge_cell_mods_sha256(ma, .Some(BENCH_AB_CLOT_NONE), m_none, true, true, m_aaaa) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .Some("aaaa1111"), m_aaaa, true, true, m_none) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .Some("aaaa1111"), m_aaaa, true, true, m_empty) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_aaaa, true, true, m_bbbb) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_aaaa, true, true, m_empty) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_empty, true, true, m_aaaa) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_none, true, true, m_aaaa) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_aaaa, true, true, m_none) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_empty, true, true, m_empty) is .Err(_)
+        assert bab_merge_cell_mods_sha256(ma, .None, m_empty, false, true, m_empty) is .Err(_)
+        omi += 1u64
+    }
+    // Rewrite JVM -Dmarrow.clot= replaces only before -cp, collapses duplicates, and leaves game args untouched.
+    let rw_in: [str; 7] = ["-Xmx4G", "-Dmarrow.clot=/orig/a.clot", "-Dmarrow.clot=/orig/b.clot", "-cp", "mc.jar", "Main", "-Dmarrow.clot=game-arg"]
+    let rw_out: Vec<str> = bab_rewrite_jvm_clot_arg(rw_in, "/priv/.marrow-staged-pack.clot")
+    assert rw_out.len() == 6u64
+    assert rw_out[1u64] == "-Dmarrow.clot=/priv/.marrow-staged-pack.clot"
+    assert rw_out[2u64] == "-cp"
+    assert rw_out[5u64] == "-Dmarrow.clot=game-arg"
+    let rw_ins_in: [str; 4] = ["-Xmx4G", "-cp", "mc.jar", "Main"]
+    let rw_ins_out: Vec<str> = bab_rewrite_jvm_clot_arg(rw_ins_in, "/priv/.marrow-no-pack.clot")
+    assert rw_ins_out.len() == 5u64
+    assert rw_ins_out[1u64] == "-Dmarrow.clot=/priv/.marrow-no-pack.clot"
+    assert rw_ins_out[2u64] == "-cp"
 
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
         assert bab_resolve_clot_abs("\\\\?\\D:\\packs\\bare.clot", true) == "D:\\packs\\bare.clot"
@@ -2807,7 +2897,7 @@ test "bench_ab_audit_v19_hardening_regressions" {
             .Ok(o) => move o,
             .Err(_) => { assert false; return },
         }
-        let rc_drift: i32 = provide { BabTestEnv("", "", empty_repo, "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_drift) } {
+        let rc_drift: i32 = provide { BabTestEnv("", "", empty_repo.clone(), "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_drift) } {
             bab_execute_run_with(opts_drift, BenchAbMachine.Adais, [BenchAbArm.B], ["1920x1080"], out_drift)
         }
         assert rc_drift == 1i32
@@ -2815,6 +2905,157 @@ test "bench_ab_audit_v19_hardening_regressions" {
         let drift_part_raw: str = fs_read_text(part_drift) ?? ""
         assert drift_part_raw.contains("\"marrow.clot\": \"${pack_sha}\"")
         assert !drift_part_raw.contains("ffffffff")
+
+        // Arm C legacy checkpoint without marrow.clot discards & reruns Arm C and records "none";
+        // Arm C mid-run pack appearance ("none" -> digest) is rejected without relabeling prior trial.
+        let sched_c: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.C], ["1920x1080"], 2u32, .None) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        let rec_c_legacy: str = bench_ab_format_receipt_json(bab_test_make_marrow_arm_receipt(BenchAbArm.C, false, m_empty, 2u32, 2u64))
+        let rec_c_none: str = bench_ab_format_receipt_json(bab_test_make_marrow_arm_receipt(BenchAbArm.C, false, m_none, 2u32, 2u64))
+        let rec_c_dig: str = bench_ab_format_receipt_json(bab_test_make_marrow_arm_receipt(BenchAbArm.C, false, m_aaaa, 2u32, 2u64))
+        let exp_c: BenchAbResumeExpect = BenchAbResumeExpect {
+            machine: BenchAbMachine.Adais, arms: [BenchAbArm.C], resolutions: ["1920x1080"]
+            runs: 2u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+            hide_hud: false, hide_hand: false, arm_b_clot_sha256: .None
+        }
+        match bench_ab_load_resume_checkpoint(rec_c_legacy, exp_c, sched_c.view_of()) {
+            .Ok(st) => assert st.completed_trials == 0u64 && st.cells[0u64].trials.len() == 0u64,
+            .Err(_) => assert false,
+        }
+        match bab_load_resume_checkpoint_with_clot(rec_c_legacy, exp_c, true, .Some(BENCH_AB_CLOT_NONE), sched_c.view_of()) {
+            .Ok(st) => assert st.completed_trials == 0u64 && st.cells[0u64].trials.len() == 0u64,
+            .Err(_) => assert false,
+        }
+        assert bab_load_resume_checkpoint_with_clot(rec_c_legacy, exp_c, true, .Some("aaaa1111"), sched_c.view_of()) is .Err(_)
+        assert bab_load_resume_checkpoint_with_clot(rec_c_none, exp_c, true, .Some("aaaa1111"), sched_c.view_of()) is .Err(_)
+        assert bab_load_resume_checkpoint_with_clot(rec_c_dig, exp_c, true, .Some(BENCH_AB_CLOT_NONE), sched_c.view_of()) is .Err(_)
+        match bab_load_resume_checkpoint_with_clot(rec_c_none, exp_c, true, .Some(BENCH_AB_CLOT_NONE), sched_c.view_of()) {
+            .Ok(st) => assert st.completed_trials == 1u64,
+            .Err(_) => assert false,
+        }
+        assert bab_collect_discarded_marrow_resume_warnings(rec_c_legacy, false, true).len() == 1u64
+        assert bab_collect_discarded_marrow_resume_warnings(rec_c_none, false, true).len() == 0u64
+
+        let c_leg_part: str = pjoin(scratch, "c-legacy.partial.json")
+        let c_leg_out: str = pjoin(scratch, "c-legacy-out.json")
+        let rec_c_leg_1: str = bench_ab_format_receipt_json(bab_test_make_marrow_arm_receipt(BenchAbArm.C, true, m_empty, 1u32, 2u64))
+        assert fs_write_text(c_leg_part, rec_c_leg_1)
+        let st_c_leg: std.sync.Shared<std.sync.Mutex<BabArmBTestState>> = std.sync.Shared.new_mutex<BabArmBTestState>(BabArmBTestState {
+            executed_tags: Vec.new<str>()
+            arm_b_digests: [BENCH_AB_CLOT_NONE]
+            arm_b_calls: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st_c_leg)
+        let opts_c_leg: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,C", "--machine", "adais", "--runs", "1", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", pjoin(scratch, "tmp"), "--resume", c_leg_part, "--out", c_leg_out.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_c_leg: i32 = provide { BabTestEnv("", "", empty_repo.clone(), "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_c_leg) } {
+            bab_execute_run_with(opts_c_leg, BenchAbMachine.Adais, [BenchAbArm.A, BenchAbArm.C], ["1920x1080"], c_leg_out)
+        }
+        assert rc_c_leg == 0i32
+        let tags_c_leg: Vec<str> = bab_test_take_arm_b_tags(st_c_leg)
+        assert tags_c_leg.len() == 1u64 && tags_c_leg[0u64] == "t0-C-1920x1080"
+        let c_leg_final: str = fs_read_text(c_leg_out) ?? ""
+        assert c_leg_final.contains("\"marrow.clot\": \"none\"")
+
+        let c_drift_out: str = pjoin(scratch, "c-drift-out.json")
+        let c_drift_part: str = bench_ab_partial_receipt_path(c_drift_out)
+        let st_c_drift: std.sync.Shared<std.sync.Mutex<BabArmBTestState>> = std.sync.Shared.new_mutex<BabArmBTestState>(BabArmBTestState {
+            executed_tags: Vec.new<str>()
+            arm_b_digests: [BENCH_AB_CLOT_NONE, pack_sha.clone()]
+            arm_b_calls: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st_c_drift)
+        let opts_c_drift: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", "adais", "--runs", "2", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", pjoin(scratch, "tmp"), "--out", c_drift_out.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_c_drift: i32 = provide { BabTestEnv("", "", empty_repo.clone(), "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_c_drift) } {
+            bab_execute_run_with(opts_c_drift, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], c_drift_out)
+        }
+        assert rc_c_drift == 1i32
+        assert !fs_exists(c_drift_out)
+        let c_drift_raw: str = fs_read_text(c_drift_part) ?? ""
+        assert c_drift_raw.contains("\"marrow.clot\": \"none\"")
+        assert !c_drift_raw.contains(pack_sha)
+
+        // Private staged .clot copy isolates trial from post-stage overwrite, checks pin, and isolates absence.
+        let stage_src: str = pjoin(scratch, "stage-src.clot")
+        let stage_gd: str = pjoin(scratch, "stage-gd")
+        assert fs_mkdir_all(stage_gd)
+        assert fs_write_text(stage_src, "pack-payload-X")
+        let sha_x: str = match bab_sha256_file_hex(stage_src) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        let staged_copy_path: str = match bab_stage_trial_clot(BenchAbArm.B, stage_src, true, "Arm B .clot", stage_gd, .Some(bab_upper(sha_x))) {
+            .Ok(sc) => {
+                assert sc.digest_entry_value == sha_x
+                assert sc.effective_clot_arg != bab_resolve_clot_abs(stage_src, true)
+                assert sc.effective_clot_arg.ends_with(".marrow-staged-pack.clot")
+                assert fs_exists(sc.effective_clot_arg)
+                sc.effective_clot_arg
+            },
+            .Err(_) => { assert false; return },
+        }
+        // Replacing the original source with Y after staging leaves the private staged copy holding X.
+        assert fs_write_text(stage_src, "pack-payload-Y")
+        assert (fs_read_text(staged_copy_path) ?? "") == "pack-payload-X"
+        // Re-staging against pin X after source was replaced with Y fails and removes the staged copy.
+        assert bab_stage_trial_clot(BenchAbArm.B, stage_src, true, "Arm B .clot", stage_gd, .Some(sha_x.clone())) is .Err(_)
+        assert !fs_exists(staged_copy_path)
+        // Re-staging when pin is "none" fails (pack appeared mid-run).
+        assert bab_stage_trial_clot(BenchAbArm.C, stage_src, false, "pack.clot", stage_gd, .Some(BENCH_AB_CLOT_NONE)) is .Err(_)
+        // Absent pack stages to a non-existent path inside game_dir and records "none" for every Marrow arm.
+        let missing_src: str = pjoin(scratch, "never-created.clot")
+        let absent_arg: str = match bab_stage_trial_clot(BenchAbArm.C, missing_src, false, "pack.clot", stage_gd, .Some(BENCH_AB_CLOT_NONE)) {
+            .Ok(sc) => {
+                assert sc.digest_entry_value == BENCH_AB_CLOT_NONE
+                assert sc.effective_clot_arg.ends_with(".marrow-no-pack.clot")
+                assert !fs_exists(sc.effective_clot_arg)
+                sc.effective_clot_arg
+            },
+            .Err(_) => { assert false; return },
+        }
+        assert fs_write_text(missing_src, "late-drop")
+        assert !fs_exists(absent_arg)
+        // Missing pack with pinned digest fails (disappeared mid-run).
+        let gone_src: str = pjoin(scratch, "gone.clot")
+        assert bab_stage_trial_clot(BenchAbArm.B, gone_src, false, "pack.clot", stage_gd, .Some(sha_x.clone())) is .Err(_)
+        // Missing pack when explicitly required fails.
+        assert bab_stage_trial_clot(BenchAbArm.B, gone_src, true, "Arm B .clot", stage_gd, .None) is .Err(_)
+
+        // bab_resolve_expected_marrow_clot_states pins both Arm B and other Marrow arms independently.
+        let opts_bc: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "B,C", "--machine", "adais", "--runs", "1",
+            "--clot-arm-b", stage_src.clone(), "--out", pjoin(scratch, "bc.json"),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let sha_y: str = match bab_sha256_file_hex(stage_src) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        let bc_res: Result<(Option<str>, Option<str>), str> = provide { BabTestEnv("", "", empty_repo, "adais") } {
+            bab_resolve_expected_marrow_clot_states([BenchAbArm.B, BenchAbArm.C], opts_bc)
+        }
+        match bc_res {
+            .Ok((pb, pc)) => {
+                assert pb == .Some(sha_y)
+                assert pc == .Some(BENCH_AB_CLOT_NONE)
+            },
+            .Err(_) => assert false,
+        }
 
         // Failed trial log preservation copies stdout.log, stderr.log, and logs/latest.log into <out_dir>/failed-logs/<trial_id>/.
         let fake_gd: str = pjoin(scratch, "fake-gd")

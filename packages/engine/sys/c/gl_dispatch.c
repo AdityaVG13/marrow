@@ -146,6 +146,7 @@ _Static_assert(
 #define GL_VENDOR 0x1F00u
 #define GL_RENDERER 0x1F01u
 #define GL_VERSION 0x1F02u
+#define GL_EXTENSIONS 0x1F03u
 
 #define GL_BLEND_DST_RGB 0x80C8u
 #define GL_BLEND_SRC_RGB 0x80C9u
@@ -156,6 +157,7 @@ _Static_assert(
 
 #define GL_DEPTH_STENCIL_ATTACHMENT 0x821Au
 #define GL_MAJOR_VERSION 0x821Bu
+#define GL_NUM_EXTENSIONS 0x821Du
 #define GL_PROGRAM_BINARY_RETRIEVABLE_HINT 0x8257u
 #define GL_PROGRAM_BINARY_LENGTH 0x8741u
 #define GL_NUM_PROGRAM_BINARY_FORMATS 0x87FEu
@@ -290,6 +292,7 @@ static void *msys_linux_egl_sym(const char *name, void **egl_mod_inout) {
 
 typedef struct MsysGlProcs {
     const GLubyte *(MSYS_GLAPI *GetString)(GLenum);
+    const GLubyte *(MSYS_GLAPI *GetStringi)(GLenum, GLuint);
     GLenum (MSYS_GLAPI *GetError)(void);
     void (MSYS_GLAPI *GetIntegerv)(GLenum, GLint *);
     void (MSYS_GLAPI *GetBooleanv)(GLenum, GLboolean *);
@@ -311,6 +314,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *BlendFuncSeparatei)(GLuint, GLenum, GLenum, GLenum, GLenum);
     void (MSYS_GLAPI *BlendEquation)(GLenum);
     void (MSYS_GLAPI *BlendEquationSeparate)(GLenum, GLenum);
+    void (MSYS_GLAPI *BlendEquationi)(GLuint, GLenum);
     void (MSYS_GLAPI *BlendEquationSeparatei)(GLuint, GLenum, GLenum);
     void (MSYS_GLAPI *DepthMask)(GLboolean);
     void (MSYS_GLAPI *DepthFunc)(GLenum);
@@ -435,9 +439,11 @@ typedef struct MsysGlProcs {
     int gl_major;
     int is_core_profile;
     int alpha_test_supported;
+    int indexed_blend_eq_supported;
     int mrt_fbo_created;
     int tex_unit_count;
     int draw_buffer_count;
+    int hw_draw_buffer_count;
     int num_binary_formats;
     uint64_t indexed_dirty_mask;
     GLuint empty_vao;
@@ -821,6 +827,29 @@ static int msys_should_save_indexed(uint64_t sbit, int force_indexed) {
     return 0;
 }
 
+static int msys_has_indexed_blend_eq(void) {
+    return g_gl.indexed_blend_eq_supported != 0 &&
+           g_gl.GetIntegeri_v != NULL &&
+           (g_gl.BlendEquationSeparatei != NULL || g_gl.BlendEquationi != NULL);
+}
+
+static int msys_can_set_blend_eq_indexed_all(const GLint *rgb_i, const GLint *a_i, int cnt) {
+    if (g_gl.BlendEquationSeparatei != NULL) return 1;
+    if (g_gl.BlendEquationi == NULL) return 0;
+    for (int bi = 0; bi < cnt; bi++) {
+        if (rgb_i[bi] != a_i[bi]) return 0;
+    }
+    return 1;
+}
+
+static void msys_set_blend_eq_indexed(GLuint buf, GLenum rgb, GLenum alpha) {
+    if (g_gl.BlendEquationSeparatei != NULL) {
+        g_gl.BlendEquationSeparatei(buf, rgb, alpha);
+    } else if (g_gl.BlendEquationi != NULL && rgb == alpha) {
+        g_gl.BlendEquationi(buf, rgb);
+    }
+}
+
 static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
     if (g_state_depth <= 0 || g_state_overflow > 0 || !g_gl.ready) return;
     MsysGlState *st = msys_state_at(g_state_depth - 1);
@@ -1150,7 +1179,7 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
                 st->blend_eq_rgb = (GLint)g_gl_cache.blend_eq_rgb;
                 st->blend_eq_a = (GLint)g_gl_cache.blend_eq_alpha;
                 st->blend_eq_indexed = 0u;
-            } else if (g_gl.GetIntegeri_v && g_gl.BlendEquationSeparatei &&
+            } else if (msys_has_indexed_blend_eq() &&
                        msys_should_save_indexed(MSYS_GLS_BLEND_EQ, force_indexed)) {
                 int cnt = g_gl.draw_buffer_count;
                 if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
@@ -1169,7 +1198,8 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
                 st->draw_buffer_count = cnt;
                 st->blend_eq_rgb = st->blend_eq_rgb_i[0];
                 st->blend_eq_a = st->blend_eq_a_i[0];
-                if (active && all_eq && st->blend_eq_rgb > 0 && st->blend_eq_a > 0) {
+                int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+                if (active && all_eq && covers_all_hw && st->blend_eq_rgb > 0 && st->blend_eq_a > 0) {
                     g_gl_cache.blend_eq_rgb = (GLenum)st->blend_eq_rgb;
                     g_gl_cache.blend_eq_alpha = (GLenum)st->blend_eq_a;
                     g_gl_cache.valid_mask |= MSYS_GLC_BLEND_EQ;
@@ -1742,7 +1772,7 @@ static void msys_cache_blend_eq_separate(GLenum mode_rgb, GLenum mode_alpha) {
 }
 
 static void msys_cache_blend_eq_add_all_scoped(void) {
-    if (!g_gl.ready || !g_gl.GetIntegeri_v || !g_gl.BlendEquationSeparatei) return;
+    if (!g_gl.ready || !msys_has_indexed_blend_eq()) return;
     int active = msys_cache_active();
     int tracked = (g_state_depth > 0 && g_state_overflow == 0);
     int had_saved = 0;
@@ -1762,27 +1792,38 @@ static void msys_cache_blend_eq_add_all_scoped(void) {
     if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
     const MsysGlState *st = tracked ? msys_state_at(g_state_depth - 1) : NULL;
     int use_saved = (!had_saved && st != NULL && st->blend_eq_indexed && st->draw_buffer_count == cnt);
-    int changed_any = 0;
+    GLint cur_rgb[MSYS_GL_MAX_DRAW_BUFFERS];
+    GLint cur_a[MSYS_GL_MAX_DRAW_BUFFERS];
     for (int bi = 0; bi < cnt; bi++) {
         GLint er = (GLint)GL_FUNC_ADD;
         GLint ea = (GLint)GL_FUNC_ADD;
         if (use_saved) {
             er = st->blend_eq_rgb_i[bi];
             ea = st->blend_eq_a_i[bi];
-        } else if (!active) {
+        } else if (!active && g_gl.BlendEquationSeparatei != NULL) {
             er = 0;
             ea = 0;
         } else {
             g_gl.GetIntegeri_v(GL_BLEND_EQUATION_RGB, (GLuint)bi, &er);
             g_gl.GetIntegeri_v(GL_BLEND_EQUATION_ALPHA, (GLuint)bi, &ea);
         }
-        if ((GLenum)er != GL_FUNC_ADD || (GLenum)ea != GL_FUNC_ADD) {
-            g_gl.BlendEquationSeparatei((GLuint)bi, GL_FUNC_ADD, GL_FUNC_ADD);
+        cur_rgb[bi] = er;
+        cur_a[bi] = ea;
+    }
+    if (!msys_can_set_blend_eq_indexed_all(cur_rgb, cur_a, cnt)) {
+        msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
+        return;
+    }
+    int changed_any = 0;
+    for (int bi = 0; bi < cnt; bi++) {
+        if ((GLenum)cur_rgb[bi] != GL_FUNC_ADD || (GLenum)cur_a[bi] != GL_FUNC_ADD) {
+            msys_set_blend_eq_indexed((GLuint)bi, GL_FUNC_ADD, GL_FUNC_ADD);
             g_gl_cache.calls_issued++;
             changed_any = 1;
         }
     }
-    if (active) {
+    // Only mark the global cache uniform when every hardware draw buffer was covered.
+    if (active && g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt) {
         g_gl_cache.blend_eq_rgb = GL_FUNC_ADD;
         g_gl_cache.blend_eq_alpha = GL_FUNC_ADD;
         g_gl_cache.valid_mask |= MSYS_GLC_BLEND_EQ;
@@ -2166,6 +2207,58 @@ static void *msys_resolve_proc(
     return NULL;
 }
 
+static int msys_gl_parse_version_major(const char *ver) {
+    if (!ver || ver[0] < '0' || ver[0] > '9') return 0;
+    int v = 0;
+    const char *p = ver;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 1000) return 0;
+        v = v * 10 + (int)(*p - '0');
+        p++;
+    }
+    return *p == '.' ? v : 0;
+}
+
+static int msys_gl_has_extension(const MsysGlProcs *gl, const char *ext_name) {
+    if (!gl || !ext_name || ext_name[0] == '\0') return 0;
+    size_t nlen = strlen(ext_name);
+    if (gl->gl_major >= 3 && gl->GetStringi && gl->GetIntegerv) {
+        GLint num_ext = 0;
+        gl->GetIntegerv(GL_NUM_EXTENSIONS, &num_ext);
+        GLenum err = gl->GetError ? gl->GetError() : GL_NO_ERROR;
+        msys_drain_errors_with(gl->GetError);
+        if (err == GL_NO_ERROR && num_ext > 0) {
+            for (GLint i = 0; i < num_ext; i++) {
+                const char *e = (const char *)gl->GetStringi(GL_EXTENSIONS, (GLuint)i);
+                if (e && strcmp(e, ext_name) == 0) {
+                    msys_drain_errors_with(gl->GetError);
+                    return 1;
+                }
+            }
+            msys_drain_errors_with(gl->GetError);
+            return 0;
+        }
+        if (gl->is_core_profile) {
+            return 0;
+        }
+    }
+    if (!gl->is_core_profile && gl->GetString) {
+        const char *exts = (const char *)gl->GetString(GL_EXTENSIONS);
+        msys_drain_errors_with(gl->GetError);
+        if (!exts) return 0;
+        const char *p = exts;
+        while (*p != '\0') {
+            while (*p == ' ') p++;
+            const char *start = p;
+            while (*p != '\0' && *p != ' ') p++;
+            if ((size_t)(p - start) == nlen && memcmp(start, ext_name, nlen) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 #define LOAD_GL(field) do { \
     void *sym_ptr = msys_resolve_proc("gl" #field, user_loader, glfw_loader, gl_mod); \
     memcpy(&next.field, &sym_ptr, sizeof(next.field)); \
@@ -2251,6 +2344,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
 #endif
 
     LOAD_GL(GetString);
+    LOAD_GL(GetStringi);
     LOAD_GL(GetError);
     LOAD_GL(GetIntegerv);
     LOAD_GL(GetBooleanv);
@@ -2272,6 +2366,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(BlendFuncSeparatei);
     LOAD_GL(BlendEquation);
     LOAD_GL(BlendEquationSeparate);
+    LOAD_GL(BlendEquationi);
     LOAD_GL(BlendEquationSeparatei);
     LOAD_GL(DepthMask);
     LOAD_GL(DepthFunc);
@@ -2391,6 +2486,15 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(FenceSync);
     LOAD_GL(ClientWaitSync);
     LOAD_GL(DeleteSync);
+
+    void (MSYS_GLAPI *blend_eq_i_arb)(GLuint, GLenum) = NULL;
+    void (MSYS_GLAPI *blend_eq_sep_i_arb)(GLuint, GLenum, GLenum) = NULL;
+    {
+        void *sym_i = msys_resolve_proc("glBlendEquationiARB", user_loader, glfw_loader, gl_mod);
+        void *sym_si = msys_resolve_proc("glBlendEquationSeparateiARB", user_loader, glfw_loader, gl_mod);
+        memcpy(&blend_eq_i_arb, &sym_i, sizeof(blend_eq_i_arb));
+        memcpy(&blend_eq_sep_i_arb, &sym_si, sizeof(blend_eq_sep_i_arb));
+    }
 #if !defined(_WIN32) && !defined(__APPLE__)
     if (egl_mod) {
         dlclose(egl_mod);
@@ -2404,13 +2508,17 @@ int32_t msys_gl_init(uint64_t loader_fn) {
         return -2;
     }
 
-    if (next.GetString(GL_VERSION) == NULL) {
+    const char *ver_str = (const char *)next.GetString(GL_VERSION);
+    if (ver_str == NULL) {
         return -1;
     }
 
     msys_drain_errors_with(next.GetError);
     GLint major = 0, profile_mask = 0;
     next.GetIntegerv(GL_MAJOR_VERSION, &major);
+    if (major <= 0) {
+        major = (GLint)msys_gl_parse_version_major(ver_str);
+    }
     if (major >= 3) {
         next.GetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile_mask);
     }
@@ -2430,6 +2538,36 @@ int32_t msys_gl_init(uint64_t loader_fn) {
         next.alpha_test_supported = -1;
     }
 
+    {
+        // Gate indexed blend equations on desktop GL 4.0+ or GL_ARB_draw_buffers_blend
+        // so non-null GLX dispatch stubs on older contexts fall back to the global path.
+        int is_gles = (strncmp(ver_str, "OpenGL ES", 9u) == 0) ? 1 : 0;
+        int has_core_40 = (!is_gles && next.gl_major >= 4) ? 1 : 0;
+        int has_arb_dbb = msys_gl_has_extension(&next, "GL_ARB_draw_buffers_blend");
+        if (has_core_40) {
+            if (!next.BlendEquationSeparatei && has_arb_dbb) {
+                next.BlendEquationSeparatei = blend_eq_sep_i_arb;
+            }
+            if (!next.BlendEquationi && has_arb_dbb) {
+                next.BlendEquationi = blend_eq_i_arb;
+            }
+            next.indexed_blend_eq_supported =
+                (next.GetIntegeri_v != NULL &&
+                 (next.BlendEquationSeparatei != NULL || next.BlendEquationi != NULL)) ? 1 : 0;
+        } else if (has_arb_dbb) {
+            // Prefer ARB entry points below GL 4.0; never trust un-suffixed core 4.0 stubs.
+            next.BlendEquationSeparatei = blend_eq_sep_i_arb;
+            next.BlendEquationi = blend_eq_i_arb;
+            next.indexed_blend_eq_supported =
+                (next.GetIntegeri_v != NULL &&
+                 (next.BlendEquationSeparatei != NULL || next.BlendEquationi != NULL)) ? 1 : 0;
+        } else {
+            next.BlendEquationSeparatei = NULL;
+            next.BlendEquationi = NULL;
+            next.indexed_blend_eq_supported = 0;
+        }
+    }
+
     GLint max_units = 16;
     next.GetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
     if (max_units <= 0) max_units = 13;
@@ -2439,6 +2577,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     GLint max_db = 1;
     next.GetIntegerv(GL_MAX_DRAW_BUFFERS, &max_db);
     if (max_db <= 0) max_db = 1;
+    next.hw_draw_buffer_count = (int)max_db;
     if (max_db > MSYS_GL_MAX_DRAW_BUFFERS) max_db = MSYS_GL_MAX_DRAW_BUFFERS;
     next.draw_buffer_count = (int)max_db;
     msys_drain_errors_with(next.GetError);
@@ -2924,7 +3063,7 @@ void msys_gl_restore_state(void) {
         }
         if ((dirty & MSYS_GLS_BLEND_EQ) != 0u) {
             int used_indexed = 0;
-            if (st->blend_eq_indexed && g_gl.BlendEquationSeparatei && st->draw_buffer_count > 1) {
+            if (st->blend_eq_indexed && msys_has_indexed_blend_eq() && st->draw_buffer_count > 1) {
                 int cnt = st->draw_buffer_count;
                 if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
                 int all_eq = 1;
@@ -2935,10 +3074,14 @@ void msys_gl_restore_state(void) {
                         break;
                     }
                 }
-                if (!all_eq || (!g_gl.BlendEquationSeparate && !g_gl.BlendEquation)) {
+                // Preserve unsaved draw-buffer slots (>= cnt) by avoiding a global broadcast
+                // whenever GL_MAX_DRAW_BUFFERS exceeds the saved snapshot count.
+                int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+                int can_indexed = msys_can_set_blend_eq_indexed_all(st->blend_eq_rgb_i, st->blend_eq_a_i, cnt);
+                if (can_indexed && (!all_eq || !covers_all_hw || (!g_gl.BlendEquationSeparate && !g_gl.BlendEquation))) {
                     for (int bi = 0; bi < cnt; bi++) {
                         if (st->blend_eq_rgb_i[bi] > 0 && st->blend_eq_a_i[bi] > 0) {
-                            g_gl.BlendEquationSeparatei(
+                            msys_set_blend_eq_indexed(
                                 (GLuint)bi, (GLenum)st->blend_eq_rgb_i[bi], (GLenum)st->blend_eq_a_i[bi]
                             );
                             g_gl_cache.calls_issued++;
@@ -4664,54 +4807,63 @@ void msys_gl_draw_fullscreen_blended(
     GLint prev_eq_alpha_i[MSYS_GL_MAX_DRAW_BUFFERS];
     GLint prev_eq_rgb = (GLint)GL_FUNC_ADD;
     GLint prev_eq_alpha = (GLint)GL_FUNC_ADD;
-    int use_indexed_eq = (g_gl.draw_buffer_count > 1 && g_gl.GetIntegeri_v && g_gl.BlendEquationSeparatei);
+    int use_indexed_eq = (g_gl.draw_buffer_count > 1 && msys_has_indexed_blend_eq());
     if (g_state_depth > 0 && g_state_overflow == 0) {
         if (use_indexed_eq) {
             msys_cache_blend_eq_add_all_scoped();
         } else {
             msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
         }
-    } else if (use_indexed_eq) {
-        int cnt = g_gl.draw_buffer_count;
-        if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
-        int changed_any = 0;
-        for (int bi = 0; bi < cnt; bi++) {
-            GLint er = (GLint)GL_FUNC_ADD;
-            GLint ea = (GLint)GL_FUNC_ADD;
-            g_gl.GetIntegeri_v(GL_BLEND_EQUATION_RGB, (GLuint)bi, &er);
-            g_gl.GetIntegeri_v(GL_BLEND_EQUATION_ALPHA, (GLuint)bi, &ea);
-            prev_eq_rgb_i[bi] = er;
-            prev_eq_alpha_i[bi] = ea;
-            if ((GLenum)er != GL_FUNC_ADD || (GLenum)ea != GL_FUNC_ADD) {
-                g_gl.BlendEquationSeparatei((GLuint)bi, GL_FUNC_ADD, GL_FUNC_ADD);
+    } else {
+        if (use_indexed_eq) {
+            int cnt = g_gl.draw_buffer_count;
+            if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
+            for (int bi = 0; bi < cnt; bi++) {
+                GLint er = (GLint)GL_FUNC_ADD;
+                GLint ea = (GLint)GL_FUNC_ADD;
+                g_gl.GetIntegeri_v(GL_BLEND_EQUATION_RGB, (GLuint)bi, &er);
+                g_gl.GetIntegeri_v(GL_BLEND_EQUATION_ALPHA, (GLuint)bi, &ea);
+                prev_eq_rgb_i[bi] = er;
+                prev_eq_alpha_i[bi] = ea;
+            }
+            if (!msys_can_set_blend_eq_indexed_all(prev_eq_rgb_i, prev_eq_alpha_i, cnt)) {
+                use_indexed_eq = 0;
+            } else {
+                int changed_any = 0;
+                for (int bi = 0; bi < cnt; bi++) {
+                    if ((GLenum)prev_eq_rgb_i[bi] != GL_FUNC_ADD || (GLenum)prev_eq_alpha_i[bi] != GL_FUNC_ADD) {
+                        msys_set_blend_eq_indexed((GLuint)bi, GL_FUNC_ADD, GL_FUNC_ADD);
+                        g_gl_cache.calls_issued++;
+                        changed_any = 1;
+                    }
+                }
+                if (changed_any) {
+                    manual_restore_eq_cnt = cnt;
+                }
+            }
+        }
+        if (!use_indexed_eq && (g_gl.BlendEquationSeparate || g_gl.BlendEquation)) {
+            int have_prev = 0;
+            if (g_gl.GetIntegerv) {
+                g_gl.GetIntegerv(GL_BLEND_EQUATION_RGB, &prev_eq_rgb);
+                if (g_gl.BlendEquationSeparate) {
+                    g_gl.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_alpha);
+                } else {
+                    prev_eq_alpha = prev_eq_rgb;
+                }
+                have_prev = 1;
+            }
+            if (!have_prev || (GLenum)prev_eq_rgb != GL_FUNC_ADD || (GLenum)prev_eq_alpha != GL_FUNC_ADD) {
+                if (g_gl.BlendEquationSeparate) {
+                    g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                } else {
+                    g_gl.BlendEquation(GL_FUNC_ADD);
+                }
                 g_gl_cache.calls_issued++;
-                changed_any = 1;
-            }
-        }
-        if (changed_any) {
-            manual_restore_eq_cnt = cnt;
-        }
-    } else if (g_gl.BlendEquationSeparate || g_gl.BlendEquation) {
-        int have_prev = 0;
-        if (g_gl.GetIntegerv) {
-            g_gl.GetIntegerv(GL_BLEND_EQUATION_RGB, &prev_eq_rgb);
-            if (g_gl.BlendEquationSeparate) {
-                g_gl.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &prev_eq_alpha);
-            } else {
-                prev_eq_alpha = prev_eq_rgb;
-            }
-            have_prev = 1;
-        }
-        if (!have_prev || (GLenum)prev_eq_rgb != GL_FUNC_ADD || (GLenum)prev_eq_alpha != GL_FUNC_ADD) {
-            if (g_gl.BlendEquationSeparate) {
-                g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-            } else {
-                g_gl.BlendEquation(GL_FUNC_ADD);
-            }
-            g_gl_cache.calls_issued++;
-            g_gl.indexed_dirty_mask &= ~MSYS_GLS_BLEND_EQ;
-            if (have_prev && prev_eq_rgb > 0 && prev_eq_alpha > 0) {
-                manual_restore_eq = 1;
+                g_gl.indexed_dirty_mask &= ~MSYS_GLS_BLEND_EQ;
+                if (have_prev && prev_eq_rgb > 0 && prev_eq_alpha > 0) {
+                    manual_restore_eq = 1;
+                }
             }
         }
     }
@@ -4724,7 +4876,7 @@ void msys_gl_draw_fullscreen_blended(
             GLint ea = prev_eq_alpha_i[bi];
             if ((GLenum)er != GL_FUNC_ADD || (GLenum)ea != GL_FUNC_ADD) {
                 if (er > 0 && ea > 0) {
-                    g_gl.BlendEquationSeparatei((GLuint)bi, (GLenum)er, (GLenum)ea);
+                    msys_set_blend_eq_indexed((GLuint)bi, (GLenum)er, (GLenum)ea);
                     g_gl_cache.calls_issued++;
                 } else {
                     g_gl_cache.valid_mask &= ~MSYS_GLC_BLEND_EQ;
