@@ -3599,12 +3599,13 @@ public final class HostWorldActionsTest {
                     "overlap case 2: newer Flush B force=false won over older Flush A");
         }
 
-        // 3. Overlapping concurrent flush (older Flush A finishes unloaded while newer Flush B is paused):
-        //    Flush A must not requeue stale force=true for a key currently in flight in newer Flush B.
+        // 3. Per-key serialization across overlapping concurrent flushes: Flush B leaves in-flight
+        //    key (1,7,0) pending for Flush A while concurrently claiming distinct key (1,cap-1,0).
+        //    Flush A exits unloaded before Flush B resumes without restoring stale force=true.
         {
             final StubModServer srv = new StubModServer();
             final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
-            for (int i = 0; i < cap; i++) {
+            for (int i = 0; i < cap - 1; i++) {
                 act.enqueueChunkForce(ChunkForceCommand.of(1, i, 0, true));
             }
             final CountDownLatch aEntered = new CountDownLatch(1);
@@ -3616,6 +3617,7 @@ public final class HostWorldActionsTest {
             final AtomicReference<Thread> aRef = new AtomicReference<Thread>();
             final AtomicReference<Thread> bRef = new AtomicReference<Thread>();
             final AtomicInteger bFlushed = new AtomicInteger(-1);
+            final AtomicInteger bLevelCalls = new AtomicInteger(0);
             final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
             srv.onLevelFor = new Runnable() {
                 @Override
@@ -3631,15 +3633,18 @@ public final class HostWorldActionsTest {
                             Thread.currentThread().interrupt();
                             err.set(e);
                         }
-                    } else if (cur == bRef.get() && bPaused.compareAndSet(false, true)) {
-                        bEntered.countDown();
-                        try {
-                            if (!bResume.await(5L, TimeUnit.SECONDS)) {
-                                err.set(new AssertionError("timed out resuming Flush B (case 3)"));
+                    } else if (cur == bRef.get()) {
+                        bLevelCalls.incrementAndGet();
+                        if (bPaused.compareAndSet(false, true)) {
+                            bEntered.countDown();
+                            try {
+                                if (!bResume.await(5L, TimeUnit.SECONDS)) {
+                                    err.set(new AssertionError("timed out resuming Flush B (case 3)"));
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                err.set(e);
                             }
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            err.set(e);
                         }
                     }
                 }
@@ -3682,14 +3687,18 @@ public final class HostWorldActionsTest {
                 check(aEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush A entered");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, 7, 0, false)),
                         "overlap case 3: overwrite (1,7,0) to false accepted");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(1, cap - 1, 0, true)),
+                        "overlap case 3: distinct key (1,cap-1,0) accepted at cap");
+                check(!act.enqueueChunkForce(ChunkForceCommand.of(1, cap, 0, true)),
+                        "overlap case 3: 4097th distinct key rejected");
                 threadB.start();
-                check(bEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush B entered");
+                check(bEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush B entered for distinct key");
                 aResume.countDown();
                 threadA.join(5000L);
                 check(!threadA.isAlive(), "overlap case 3: Flush A exited before Flush B resumed");
                 checkEq(cap, act.pendingChunkForceCount(),
                         "overlap case 3: count is 4096 (4095 pending + 1 in-flight B)");
-                checkEq(0L, act.pendingChunkForceOverflowCount(), "overlap case 3: no overflow");
+                checkEq(1L, act.pendingChunkForceOverflowCount(), "overlap case 3: no requeue overflow");
                 srv.putLevel(end);
             } finally {
                 aResume.countDown();
@@ -3698,14 +3707,17 @@ public final class HostWorldActionsTest {
             threadB.join(5000L);
             srv.onLevelFor = null;
             check(!threadB.isAlive() && err.get() == null, "overlap case 3: Flush B exited cleanly");
-            checkEq(1, bFlushed.get(), "overlap case 3: Flush B applied newer (1,7,0,false)");
+            checkEq(1, bLevelCalls.get(), "overlap case 3: Flush B touched only the 1 distinct key");
+            checkEq(1, bFlushed.get(), "overlap case 3: Flush B applied distinct (1,cap-1,0,true)");
             checkEq(cap - 1, act.pendingChunkForceCount(),
-                    "overlap case 3: 4095 remaining keys pending (stale 7 not requeued)");
+                    "overlap case 3: 4095 remaining keys pending");
             checkEq(cap - 1, act.flushPendingChunkForces(srv), "overlap case 3: flush remaining 4095");
             checkEq(0, act.pendingChunkForceCount(), "overlap case 3: queue empty");
             checkEq(cap - 1, end.forcedChunks.size(), "overlap case 3: (1,7,0) not forced");
             check(!end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(7, 0))),
-                    "overlap case 3: stale (1,7,0,true) was never requeued");
+                    "overlap case 3: stale (1,7,0,true) was never restored");
+            check(end.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(cap - 1, 0))),
+                    "overlap case 3: distinct (1,cap-1,0) stayed forced");
         }
 
         // 4. VirtualMachineError during full flush after in-flight overwrite clears in-flight tracking
@@ -3781,6 +3793,279 @@ public final class HostWorldActionsTest {
             check(act.enqueueChunkForce(ChunkForceCommand.of(0, cap, 0, true)),
                     "post-vme in-flight tracking cleared so new key is accepted");
             act.clearPendingChunkForces();
+        }
+
+        // 5. Loaded chunk toggle ordering: Flush A pauses before applying force=true, newer force=false
+        //    is enqueued and Flush B runs. Flush B leaves force=false pending and returns 0 without
+        //    blocking; when Flush A resumes, it applies true then drains false so final state is false.
+        {
+            final StubModServer srv = new StubModServer();
+            final StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, 5, 0, true)), "case 5: enqueue true");
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicInteger aFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            ow.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 5)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        aFlushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-loaded-order-a");
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "case 5: Flush A paused before apply");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 5, 0, false)), "case 5: enqueue false");
+                checkEq(0, act.flushPendingChunkForces(srv),
+                        "case 5: Flush B defers in-flight key and returns 0 without blocking");
+                checkEq(0, ow.forceHistory.size(), "case 5: Flush B did not apply force=false ahead of A");
+                checkEq(1, act.pendingChunkForceCount(), "case 5: newer force=false remains tracked");
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            ow.onForceChunk = null;
+            check(!threadA.isAlive() && err.get() == null, "case 5: Flush A exited cleanly: " + err.get());
+            checkEq(2, aFlushed.get(), "case 5: Flush A applied true then drained deferred false");
+            checkEq(0, act.pendingChunkForceCount(), "case 5: queue empty after Flush A finished");
+            checkEq(2, ow.forceHistory.size(), "case 5: exactly 2 ordered forceChunk calls");
+            check(ow.forceHistory.get(0).force, "case 5: first call was true");
+            check(!ow.forceHistory.get(1).force, "case 5: second call was false");
+            check(!ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(5, 0))),
+                    "case 5: final state reflects force=false");
+        }
+
+        // 6. Loaded dim mixed batch: Flush B applies distinct key immediately while deferring in-flight
+        //    overwrite to Flush A, and multiple toggles coalesce into one follow-up apply.
+        {
+            final StubModServer srv = new StubModServer();
+            final StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, true)), "case 6: enqueue (10,0,true)");
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicReference<Thread> aRef = new AtomicReference<Thread>();
+            final AtomicInteger aFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            ow.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (Thread.currentThread() == aRef.get() && aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 6)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        aFlushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-loaded-mixed-a");
+            aRef.set(threadA);
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "case 6: Flush A paused");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, false)), "case 6: toggle (10,0) false");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 11, 0, true)), "case 6: enqueue (11,0,true)");
+                checkEq(1, act.flushPendingChunkForces(srv), "case 6: Flush B applied only distinct (11,0)");
+                check(ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(11, 0))),
+                        "case 6: (11,0) already forced by Flush B");
+                check(!ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(10, 0))),
+                        "case 6: (10,0) untouched while Flush A paused");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, true)), "case 6: toggle (10,0) true");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, false)), "case 6: toggle (10,0) false");
+                checkEq(0, act.flushPendingChunkForces(srv), "case 6: Flush C defers coalesced (10,0)");
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            ow.onForceChunk = null;
+            check(!threadA.isAlive() && err.get() == null, "case 6: Flush A exited cleanly: " + err.get());
+            checkEq(2, aFlushed.get(), "case 6: Flush A applied true then single coalesced false");
+            checkEq(0, act.pendingChunkForceCount(), "case 6: queue empty");
+            check(!ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(10, 0))),
+                    "case 6: (10,0) final state is false");
+            check(ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(11, 0))),
+                    "case 6: (11,0) final state is true");
+        }
+
+        // 7. clearPendingChunkForces cancels a pre-clear deferred flush request so a post-clear
+        //    enqueue waits for an explicit post-clear flush, and a non-VM failure in pass 1 does not
+        //    drop a deferred follow-up in pass 2.
+        {
+            final StubModServer srv = new StubModServer();
+            final StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, 20, 0, true)), "case 7a: enqueue true");
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicInteger aFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            ow.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 7a)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        aFlushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-clear-epoch-a");
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "case 7a: Flush A paused");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 20, 0, false)), "case 7a: enqueue pre-clear false");
+                checkEq(0, act.flushPendingChunkForces(srv), "case 7a: pre-clear Flush B deferred");
+                act.clearPendingChunkForces();
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 20, 0, false)),
+                        "case 7a: enqueue post-clear false without flushing");
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            ow.onForceChunk = null;
+            check(!threadA.isAlive() && err.get() == null, "case 7a: Flush A exited cleanly: " + err.get());
+            checkEq(1, aFlushed.get(), "case 7a: pre-clear flush request canceled by clearPendingChunkForces");
+            checkEq(1, act.pendingChunkForceCount(), "case 7a: post-clear enqueue remains pending");
+            checkEq(1, act.flushPendingChunkForces(srv), "case 7a: explicit flush delivers post-clear false");
+            check(!ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(20, 0))),
+                    "case 7a: post-clear false applied");
+        }
+        {
+            final StubModServer srv = new StubModServer();
+            final StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            ow.throwOnForceCx = 40;
+            final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, cl, null);
+            check(act.enqueueChunkForce(ChunkForceCommand.of(0, 40, 0, true)), "case 7b: enqueue throwing true");
+            final CountDownLatch aEntered = new CountDownLatch(1);
+            final CountDownLatch aResume = new CountDownLatch(1);
+            final AtomicBoolean aPaused = new AtomicBoolean(false);
+            final AtomicInteger aFlushed = new AtomicInteger(-1);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            ow.onForceChunk = new Runnable() {
+                @Override
+                public void run() {
+                    if (aPaused.compareAndSet(false, true)) {
+                        aEntered.countDown();
+                        try {
+                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                                err.set(new AssertionError("timed out resuming Flush A (case 7b)"));
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.set(e);
+                        }
+                    }
+                }
+            };
+            Thread threadA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        aFlushed.set(act.flushPendingChunkForces(srv));
+                    } catch (Throwable t) {
+                        err.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        aEntered.countDown();
+                    }
+                }
+            }, "hwa-cf-throw-followup-a");
+            threadA.start();
+            try {
+                check(aEntered.await(5L, TimeUnit.SECONDS), "case 7b: Flush A paused on throwing pass");
+                check(act.enqueueChunkForce(ChunkForceCommand.of(0, 40, 0, true)), "case 7b: enqueue retry true");
+                checkEq(0, act.flushPendingChunkForces(srv), "case 7b: Flush B deferred follow-up");
+                ow.onForceChunk = new Runnable() {
+                    @Override
+                    public void run() {
+                        ow.throwOnForceCx = Integer.MIN_VALUE;
+                    }
+                };
+            } finally {
+                aResume.countDown();
+            }
+            threadA.join(5000L);
+            ow.onForceChunk = null;
+            ow.throwOnForceCx = Integer.MIN_VALUE;
+            check(!threadA.isAlive() && err.get() == null, "case 7b: Flush A exited cleanly: " + err.get());
+            checkEq(1, aFlushed.get(), "case 7b: pass 1 threw and pass 2 delivered deferred follow-up");
+            checkEq(0, act.pendingChunkForceCount(), "case 7b: queue empty");
+            check(ow.forcedChunks.contains(Long.valueOf(StubModLevel.chunkKey(40, 0))),
+                    "case 7b: pass 2 forced (40,0)");
         }
     }
 

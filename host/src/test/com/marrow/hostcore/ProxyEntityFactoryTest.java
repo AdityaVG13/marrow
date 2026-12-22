@@ -342,12 +342,14 @@ public final class ProxyEntityFactoryTest {
 
     public static final class FakeBootstrapGate {
         public static final AtomicBoolean attributesBound = new AtomicBoolean(false);
+        public static final AtomicInteger defaultAttrsClinitAttempts = new AtomicInteger(0);
         public static final AtomicBoolean defaultAttrsClinitRan = new AtomicBoolean(false);
         public static final AtomicBoolean attrsClinitRan = new AtomicBoolean(false);
         public static final AtomicInteger mobCreateAttrsCalls = new AtomicInteger(0);
 
         public static void reset() {
             attributesBound.set(false);
+            defaultAttrsClinitAttempts.set(0);
             defaultAttrsClinitRan.set(false);
             attrsClinitRan.set(false);
             mobCreateAttrsCalls.set(0);
@@ -386,6 +388,7 @@ public final class ProxyEntityFactoryTest {
         private static final Map<Object, Object> SUPPLIERS = initSuppliers();
 
         private static Map<Object, Object> initSuppliers() {
+            FakeBootstrapGate.defaultAttrsClinitAttempts.incrementAndGet();
             if (!FakeBootstrapGate.attributesBound.get()) {
                 throw new IllegalStateException(
                         "Trying to access unbound value 'ResourceKey[minecraft:attribute / minecraft:max_health]'");
@@ -507,6 +510,7 @@ public final class ProxyEntityFactoryTest {
     public static final class FakeRegistries {
         public static FakeResKey ENTITY_TYPE = new FakeResKey(null, FakeResLoc.parseLoc("minecraft:entity_type"));
         public static FakeResKey MOB_EFFECT = new FakeResKey(null, FakeResLoc.parseLoc("minecraft:mob_effect"));
+        public static FakeResKey ATTRIBUTE = new FakeResKey(null, FakeResLoc.parseLoc("minecraft:attribute"));
     }
 
     public interface FakeRegistry {
@@ -529,8 +533,18 @@ public final class ProxyEntityFactoryTest {
     public static final class FakeRegistryImpl implements FakeRegistry {
         private final FakeResKey key;
         private final Map<Object, Object> map = new LinkedHashMap<Object, Object>();
+        @SuppressWarnings("unused")
+        private boolean frozen;
+        public volatile Runnable onPutEntry;
 
-        FakeRegistryImpl(FakeResKey key) { this.key = key; }
+        FakeRegistryImpl(FakeResKey key) { this(key, false); }
+
+        FakeRegistryImpl(FakeResKey key, boolean frozen) {
+            this.key = key;
+            this.frozen = frozen;
+        }
+
+        void setFrozen(boolean frozen) { this.frozen = frozen; }
 
         @Override
         public boolean hasId(FakeResLoc id) {
@@ -544,7 +558,13 @@ public final class ProxyEntityFactoryTest {
         public FakeResKey regKey() { return key; }
 
         @Override
-        public void putEntry(Object k, Object v) { map.put(k, v); }
+        public void putEntry(Object k, Object v) {
+            Runnable hook = this.onPutEntry;
+            if (hook != null) {
+                hook.run();
+            }
+            map.put(k, v);
+        }
 
         @Override
         public Map<Object, Object> entries() { return map; }
@@ -589,10 +609,22 @@ public final class ProxyEntityFactoryTest {
     public static final class FakeBuiltInRegistries {
         public static FakeRegistryImpl ENTITIES = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
         public static FakeRegistryImpl EFFECTS = new FakeRegistryImpl(FakeRegistries.MOB_EFFECT);
+        public static FakeRegistryImpl ATTRIBUTES = new FakeRegistryImpl(FakeRegistries.ATTRIBUTE, true);
 
         static void reset() {
             ENTITIES = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
             EFFECTS = new FakeRegistryImpl(FakeRegistries.MOB_EFFECT);
+            ATTRIBUTES = new FakeRegistryImpl(FakeRegistries.ATTRIBUTE, true);
+        }
+    }
+
+    public static final class FakeBuiltInRegistriesIdentity {
+        public static FakeRegistryImpl ENTITY_TYPE = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
+        public static FakeRegistryImpl ATTRIBUTE = new FakeRegistryImpl(FakeRegistries.ATTRIBUTE, false);
+
+        static void reset(boolean frozen) {
+            ENTITY_TYPE = new FakeRegistryImpl(FakeRegistries.ENTITY_TYPE);
+            ATTRIBUTE = new FakeRegistryImpl(FakeRegistries.ATTRIBUTE, frozen);
         }
     }
 
@@ -1017,6 +1049,7 @@ public final class ProxyEntityFactoryTest {
         testStockAgentAutoInstallsDefaultAttributesTransformer();
         testDefaultAttributesLateCallbackRespectsRestoredWrapper();
         testRegisterEntitiesModernDefersUntilDefaultAttributesClinitAndFlush();
+        testRegisterEntitiesModernSkipsUnpatchedDefaultAttributesWithoutClinit();
         testRegisterNoopClientRenderersModern();
         testRegisterMobEffectsModern121And26();
         testEffectWireIdResolutionAndCollisions();
@@ -1816,6 +1849,8 @@ public final class ProxyEntityFactoryTest {
 
         addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE", "ENTITIES", "");
         addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", "EFFECTS", "");
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ATTRIBUTE", "ATTRIBUTES", "");
+        addField(e, "net/minecraft/core/MappedRegistry", "frozen", "frozen", "Z");
         addField(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", suppliersFieldName, "Ljava/util/Map;");
         if (includeRegistriesField) {
             addField(e, ProxyEntityFactory.MOJANG_REGISTRIES, "ENTITY_TYPE", "ENTITY_TYPE", "");
@@ -2735,6 +2770,318 @@ public final class ProxyEntityFactoryTest {
             FakeBootstrapGate.reset();
         }
     }
+    private static void testRegisterEntitiesModernSkipsUnpatchedDefaultAttributesWithoutClinit() throws Exception {
+        final ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        final String gatedBin = FakeDefaultAttributesGated.class.getName();
+        final String gatedInt = internalName(FakeDefaultAttributesGated.class);
+        final byte[] rawGated = readClassBytes(parent, FakeDefaultAttributesGated.class);
+        final MarrowBridge.DefaultAttributesWrapper savedWrapper = MarrowBridge.defaultAttributesWrapper;
+        final EntityDef robit = new EntityDef(
+                21, "mekanism:robit_guard", Xxh64.hash("mekanism:robit_guard"), 0, 0,
+                0.6f, 0.8f, 0.4f, 24.0f, 0.35f, 4.0f, 3.0f, 32, 1, 1, 0, 0);
+        int[] codes = new int[] { MC_1_21_1, MC_26_1_2 };
+        boolean[] useRk = new boolean[] { false, true };
+        String[] versions = new String[] { "1.21.1", "26.1.2" };
+        Path tmpRoot = Files.createTempDirectory("marrow-pef-unpatched-");
+        try {
+            for (int v = 0; v < codes.length; v++) {
+                // 1. Pre-loaded uninitialized unpatched DefaultAttributes BEFORE transformer install,
+                //    both with and without a transformer created afterward, with ATTRIBUTE unmapped.
+                for (int withTx = 0; withTx < 2; withTx++) {
+                    ProxyEntityFactory.resetForTest();
+                    MarrowBridge.setDefaultAttributesWrapper(null);
+                    FakeBuiltInRegistries.reset();
+                    FakeBootstrapGate.reset();
+                    SymbolTable sym = buildGatedModernSymbols(
+                            codes[v], FakeDefaultAttributesGated.class, FakeAttributesGated.class, useRk[v]);
+                    ChildFirstSingleLoader loader = new ChildFirstSingleLoader(parent, gatedBin, rawGated);
+                    Class<?> preloaded = Class.forName(gatedBin, false, loader);
+                    check(preloaded.getClassLoader() == loader, "preloaded unpatched class in child loader");
+                    if (withTx == 1) {
+                        ClassFileTransformer lateTx = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+                        check(lateTx != null, "late transformer created");
+                    }
+                    RegisteredEntity[] reg = ProxyEntityFactory.registerEntitiesModern(
+                            codes[v], sym, loader, Collections.singletonList(robit));
+                    eq(0, reg.length, "unpatched preloaded skips registration mc=" + codes[v] + " tx=" + withTx);
+                    check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                            "unpatched preloaded records diagnostic mc=" + codes[v] + " tx=" + withTx);
+                    eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                            "unpatched preloaded did not enter <clinit> mc=" + codes[v] + " tx=" + withTx);
+                    check(!FakeBootstrapGate.defaultAttrsClinitRan.get(),
+                            "unpatched preloaded did not finish <clinit> mc=" + codes[v] + " tx=" + withTx);
+                    check(!FakeBootstrapGate.attrsClinitRan.get(),
+                            "unpatched preloaded did not initialize Attributes mc=" + codes[v] + " tx=" + withTx);
+                    eq(0, FakeBootstrapGate.mobCreateAttrsCalls.get(),
+                            "unpatched preloaded did not call createMobAttributes mc=" + codes[v] + " tx=" + withTx);
+                    eq(0, FakeBuiltInRegistries.ENTITIES.entries().size(),
+                            "unpatched preloaded left ENTITY_TYPE empty mc=" + codes[v] + " tx=" + withTx);
+
+                    FakeBootstrapGate.attributesBound.set(true);
+                    Class<?> initCls = Class.forName(gatedBin, true, loader);
+                    eq(1, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                            "unpatched class initialized cleanly after binding mc=" + codes[v] + " tx=" + withTx);
+                    eq("cow_attrs", initCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                            "unpatched class stayed unpoisoned for vanilla use mc=" + codes[v] + " tx=" + withTx);
+                }
+
+                // 2. Active stock agent with pre-loaded uninitialized DefaultAttributes: transient
+                //    transformer never fires, and registration skips without poisoning <clinit>.
+                ProxyEntityFactory.resetForTest();
+                MarrowBridge.setDefaultAttributesWrapper(null);
+                FakeBuiltInRegistries.reset();
+                FakeBootstrapGate.reset();
+                HostCoreAgent.Boot.shutdown();
+                final List<ClassFileTransformer> live = new CopyOnWriteArrayList<ClassFileTransformer>();
+                Instrumentation recInst = (Instrumentation) Proxy.newProxyInstance(
+                        parent, new Class<?>[] { Instrumentation.class }, new InvocationHandler() {
+                            @Override
+                            public Object invoke(Object proxy, Method method, Object[] args) {
+                                String name = method.getName();
+                                if ("addTransformer".equals(name) && args != null && args.length >= 1) {
+                                    live.add((ClassFileTransformer) args[0]);
+                                    return null;
+                                }
+                                if ("removeTransformer".equals(name) && args != null && args.length >= 1) {
+                                    return Boolean.valueOf(live.remove((ClassFileTransformer) args[0]));
+                                }
+                                return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                            }
+                        });
+                Path gameDir = tmpRoot.resolve("agent-" + versions[v]);
+                Files.createDirectories(gameDir);
+                try {
+                    TransformingSingleLoader loader = new TransformingSingleLoader(parent, gatedBin, rawGated, live);
+                    Class<?> preloaded = Class.forName(gatedBin, false, loader);
+                    check(preloaded.getClassLoader() == loader, "agent test preloaded before install");
+                    HostCoreAgent.Boot.install(recInst, "mc=" + versions[v] + ",headless=true", null, gameDir);
+                    SymbolTable sym = buildGatedModernSymbols(
+                            codes[v], FakeDefaultAttributesGated.class, FakeAttributesGated.class, useRk[v]);
+                    RegisteredEntity[] reg = ProxyEntityFactory.registerEntitiesModern(
+                            codes[v], sym, loader, Collections.singletonList(robit));
+                    eq(0, reg.length, "agent preloaded unpatched skips registration mc=" + versions[v]);
+                    check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                            "agent preloaded unpatched records diagnostic mc=" + versions[v]);
+                    eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                            "agent preloaded unpatched did not enter <clinit> mc=" + versions[v]);
+                    FakeBootstrapGate.attributesBound.set(true);
+                    Class<?> initCls = Class.forName(gatedBin, true, loader);
+                    eq("cow_attrs", initCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                            "agent preloaded unpatched initializes cleanly after binding mc=" + versions[v]);
+                } finally {
+                    HostCoreAgent.Boot.shutdown();
+                }
+
+                // 3. BuiltInRegistries.ATTRIBUTE mapped and unfrozen (or null) blocks probing;
+                //    once bound and frozen, probing runs cleanly.
+                ProxyEntityFactory.resetForTest();
+                MarrowBridge.setDefaultAttributesWrapper(null);
+                FakeBuiltInRegistries.reset();
+                FakeBuiltInRegistries.ATTRIBUTES.setFrozen(false);
+                FakeBootstrapGate.reset();
+                SymbolTable symWithAttr = buildRegModernSymbols(
+                        codes[v], FakeDefaultAttributesGated.class, "SUPPLIERS", false, useRk[v]);
+                ChildFirstSingleLoader unfrozenLoader = new ChildFirstSingleLoader(parent, gatedBin, rawGated);
+                Class.forName(gatedBin, false, unfrozenLoader);
+                eq(0, ProxyEntityFactory.registerEntitiesModern(
+                        codes[v], symWithAttr, unfrozenLoader, Collections.singletonList(robit)).length,
+                        "unfrozen ATTRIBUTE skips unpatched probe mc=" + codes[v]);
+                check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                        "unfrozen ATTRIBUTE records REG_ENT_DEFAULT_ATTRS_UNPATCHED mc=" + codes[v]);
+                eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                        "unfrozen ATTRIBUTE did not touch <clinit> mc=" + codes[v]);
+
+                ProxyEntityFactory.resetForTest();
+                FakeBuiltInRegistries.ATTRIBUTES = null;
+                eq(0, ProxyEntityFactory.registerEntitiesModern(
+                        codes[v], symWithAttr, unfrozenLoader, Collections.singletonList(robit)).length,
+                        "null ATTRIBUTE skips unpatched probe mc=" + codes[v]);
+                eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                        "null ATTRIBUTE did not touch <clinit> mc=" + codes[v]);
+
+                ProxyEntityFactory.resetForTest();
+                FakeBuiltInRegistries.reset();
+                FakeBuiltInRegistries.ATTRIBUTES.setFrozen(true);
+                FakeBootstrapGate.attributesBound.set(true);
+                eq(0, ProxyEntityFactory.registerEntitiesModern(
+                        codes[v], symWithAttr, unfrozenLoader, Collections.singletonList(robit)).length,
+                        "frozen ATTRIBUTE probes immutable unpatched class and rejects mc=" + codes[v]);
+                check(hasDiag("REG_ENT_SUPPLIERS_IMMUTABLE"),
+                        "frozen ATTRIBUTE reaches REG_ENT_SUPPLIERS_IMMUTABLE mc=" + codes[v]);
+                eq(1, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                        "frozen ATTRIBUTE initialized unpatched class cleanly mc=" + codes[v]);
+                check(FakeBootstrapGate.defaultAttrsClinitRan.get(),
+                        "frozen ATTRIBUTE <clinit> completed mc=" + codes[v]);
+            }
+
+            // 4. 26.1.2 identity SymbolTable resolves BuiltInRegistries.ATTRIBUTE and MappedRegistry.frozen.
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            FakeBuiltInRegistriesIdentity.reset(false);
+            FakeBootstrapGate.reset();
+            List<RawEntry> idEntries = new ArrayList<RawEntry>();
+            addClass(idEntries, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMobGated.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY, internalName(FakeEntityFactory.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_MOB_CATEGORY, internalName(FakeMobCategory.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_LEVEL, internalName(FakeLevel.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_REGISTRY, internalName(FakeRegistry.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES,
+                    internalName(FakeBuiltInRegistriesIdentity.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_IDENTIFIER, internalName(FakeResLoc.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_RESOURCE_KEY, internalName(FakeResKey.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_REGISTRIES, internalName(FakeRegistries.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, gatedInt);
+            addClass(idEntries, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
+            addClass(idEntries, ProxyEntityFactory.MOJANG_ATTRIBUTES, internalName(FakeAttributesGated.class));
+            SymbolTable sym26Id = SymbolTable.parse(buildMvmap(MC_26_1_2, idEntries));
+            ChildFirstSingleLoader idLoader = new ChildFirstSingleLoader(parent, gatedBin, rawGated);
+            Class.forName(gatedBin, false, idLoader);
+            eq(0, ProxyEntityFactory.registerEntitiesModern(
+                    MC_26_1_2, sym26Id, idLoader, Collections.singletonList(robit)).length,
+                    "26.1.2 identity unfrozen ATTRIBUTE skips unpatched probe");
+            check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                    "26.1.2 identity unfrozen ATTRIBUTE records diagnostic");
+            eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                    "26.1.2 identity unfrozen ATTRIBUTE did not touch <clinit>");
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistriesIdentity.reset(true);
+            FakeBootstrapGate.attributesBound.set(true);
+            eq(0, ProxyEntityFactory.registerEntitiesModern(
+                    MC_26_1_2, sym26Id, idLoader, Collections.singletonList(robit)).length,
+                    "26.1.2 identity frozen ATTRIBUTE probes immutable unpatched class");
+            check(hasDiag("REG_ENT_SUPPLIERS_IMMUTABLE"),
+                    "26.1.2 identity frozen ATTRIBUTE reaches REG_ENT_SUPPLIERS_IMMUTABLE");
+
+            // 5. Patched class awaiting <clinit> with cleared bridge wrapper must not trigger <clinit>.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            SymbolTable symPatched = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer tx = ProxyEntityFactory.createDefaultAttributesTransformer(symPatched);
+            TransformingSingleLoader patchedLoader = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(tx));
+            Class.forName(gatedBin, false, patchedLoader);
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            eq(0, ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symPatched, patchedLoader, Collections.singletonList(robit)).length,
+                    "patched class with inactive wrapper skips registration");
+            check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                    "patched class with inactive wrapper records diagnostic");
+            eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                    "patched class with inactive wrapper did not touch <clinit>");
+            FakeBootstrapGate.attributesBound.set(true);
+            Class<?> recoveredPatched = Class.forName(gatedBin, true, patchedLoader);
+            eq("cow_attrs", recoveredPatched.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "patched class with inactive wrapper initializes cleanly after binding");
+
+            // 6. Cross-loader isolation: wrapping DefaultAttributes in loader A never allows probing
+            //    an unpatched DefaultAttributes with the same binary name in loader B.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            SymbolTable symIso = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txA = ProxyEntityFactory.createDefaultAttributesTransformer(symIso);
+            TransformingSingleLoader loaderA = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txA));
+            FakeBootstrapGate.attributesBound.set(true);
+            Class<?> clsA = Class.forName(gatedBin, true, loaderA);
+            eq("cow_attrs", clsA.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "loader A wrapped cleanly");
+            FakeBootstrapGate.reset();
+            ChildFirstSingleLoader loaderB = new ChildFirstSingleLoader(parent, gatedBin, rawGated);
+            Class<?> clsB = Class.forName(gatedBin, false, loaderB);
+            check(clsA != clsB, "loader A and loader B define distinct classes");
+            eq(0, ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symIso, loaderB, Collections.singletonList(robit)).length,
+                    "loader B unpatched class skipped despite loader A being wrapped");
+            check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                    "loader B records REG_ENT_DEFAULT_ATTRS_UNPATCHED");
+            eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                    "loader B unpatched class did not enter <clinit>");
+            FakeBootstrapGate.attributesBound.set(true);
+            Class.forName(gatedBin, true, loaderB);
+            eq("cow_attrs", clsB.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "loader B initializes cleanly after binding");
+
+            // 7. Latched concurrent race: wrapper cleared between defer check and post-register queue
+            //    does not probe suppliersField or poison <clinit>.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            final SymbolTable symRace = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesGated.class, FakeAttributesGated.class, false);
+            ClassFileTransformer txRace = ProxyEntityFactory.createDefaultAttributesTransformer(symRace);
+            final TransformingSingleLoader raceLoader = new TransformingSingleLoader(
+                    parent, gatedBin, rawGated, Collections.singletonList(txRace));
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicReference<RegisteredEntity[]> raceOut = new AtomicReference<RegisteredEntity[]>();
+            final AtomicReference<Throwable> raceErr = new AtomicReference<Throwable>();
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = new Runnable() {
+                @Override
+                public void run() {
+                    entered.countDown();
+                    try {
+                        if (!resume.await(5L, TimeUnit.SECONDS)) {
+                            raceErr.set(new AssertionError("timed out waiting for wrapper clear race"));
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        raceErr.set(e);
+                    }
+                }
+            };
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        raceOut.set(ProxyEntityFactory.registerEntitiesModern(
+                                MC_1_21_1, symRace, raceLoader, Collections.singletonList(robit)));
+                    } catch (Throwable t) {
+                        raceErr.set(t);
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                    } finally {
+                        entered.countDown();
+                    }
+                }
+            }, "pef-wrapper-clear-race");
+            worker.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), "race worker reached registry putEntry");
+                MarrowBridge.setDefaultAttributesWrapper(null);
+            } finally {
+                resume.countDown();
+            }
+            worker.join(5000L);
+            FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
+            check(!worker.isAlive() && raceErr.get() == null, "race worker finished cleanly: " + raceErr.get());
+            check(raceOut.get() != null && raceOut.get().length == 0,
+                    "race worker aborted publication after wrapper cleared");
+            check(hasDiag("REG_ENT_DEFAULT_ATTRS_UNPATCHED"),
+                    "race worker recorded REG_ENT_DEFAULT_ATTRS_UNPATCHED");
+            eq(0, FakeBootstrapGate.defaultAttrsClinitAttempts.get(),
+                    "race worker did not trigger <clinit> after wrapper cleared");
+            FakeBootstrapGate.attributesBound.set(true);
+            Class<?> raceCls = Class.forName(gatedBin, true, raceLoader);
+            eq("cow_attrs", raceCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                    "race class initializes cleanly after binding");
+        } finally {
+            HostCoreAgent.Boot.shutdown();
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBuiltInRegistriesIdentity.reset(false);
+            FakeBootstrapGate.reset();
+            MarrowBridge.setDefaultAttributesWrapper(savedWrapper);
+            deleteRecursive(tmpRoot);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private static void testSortedEffectWireIdsPublishedToActiveAdapters() throws Exception {
         ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
@@ -3582,6 +3929,8 @@ public final class ProxyEntityFactoryTest {
         addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
         addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, internalName(FakeAttributes.class));
         addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE", "ENTITIES", "");
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ATTRIBUTE", "ATTRIBUTES", "");
+        addField(e, "net/minecraft/core/MappedRegistry", "frozen", "frozen", "Z");
         addField(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", suppliersFieldName, "Ljava/util/Map;");
         addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MAX_HEALTH", "fMaxHp", "");
         addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MOVEMENT_SPEED", "fSpeed", "");
@@ -3629,6 +3978,8 @@ public final class ProxyEntityFactoryTest {
         addClass(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, internalName(defaultAttrsCls));
         addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
         addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE", "ENTITIES", "");
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ATTRIBUTE", "ATTRIBUTES", "");
+        addField(e, "net/minecraft/core/MappedRegistry", "frozen", "frozen", "Z");
         addField(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", suppliersFieldName, "Ljava/util/Map;");
         addMethod(e, idMojang, "parse", "(Ljava/lang/String;)L" + idMojang + ";", "parseLoc", "");
         addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "containsKey", "(L" + idMojang + ";)Z", "hasId", "");
