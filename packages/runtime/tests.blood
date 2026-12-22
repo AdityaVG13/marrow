@@ -16118,3 +16118,252 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
     }
 }
 
+priv fn v253_assert_split(raw: [u8], expected: [str]) {
+    let .Some(got) = rt_split_block_state_registry_lines(raw) else {
+        assert false
+        return
+    }
+    assert got.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert got[i] == expected[i]
+        i += 1u64
+    }
+}
+
+test "v253_shader_block_states_region_split_lines" {
+    let empty: [str; 0] = []
+    v253_assert_split("", empty)
+    v253_assert_split("\n", empty)
+    v253_assert_split("\r\n", empty)
+
+    let one: [str; 1] = ["minecraft:air"]
+    v253_assert_split("minecraft:air", one)
+    v253_assert_split("minecraft:air\n", one)
+    v253_assert_split("minecraft:air\r\n", one)
+
+    let three: [str; 3] = [
+        "minecraft:air",
+        "minecraft:water[level=0]",
+        "minecraft:oak_leaves[distance=1]",
+    ]
+    v253_assert_split("minecraft:air\nminecraft:water[level=0]\nminecraft:oak_leaves[distance=1]", three)
+    v253_assert_split("minecraft:air\nminecraft:water[level=0]\nminecraft:oak_leaves[distance=1]\n", three)
+    v253_assert_split("minecraft:air\r\nminecraft:water[level=0]\r\nminecraft:oak_leaves[distance=1]\r\n", three)
+
+    let mid: [str; 3] = ["minecraft:air", "", "minecraft:stone"]
+    v253_assert_split("minecraft:air\n\nminecraft:stone\n", mid)
+    v253_assert_split("minecraft:air\r\n\r\nminecraft:stone\r\n", mid)
+
+    let dbl: [str; 3] = ["minecraft:air", "minecraft:stone", ""]
+    v253_assert_split("minecraft:air\nminecraft:stone\n\n", dbl)
+    v253_assert_split("minecraft:air\r\nminecraft:stone\r\n\r\n", dbl)
+
+    let lead: [str; 2] = ["", "minecraft:stone"]
+    v253_assert_split("\nminecraft:stone", lead)
+
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    assert rt_split_block_state_registry_lines(bad_utf8).is_none()
+}
+
+test "v253_shader_block_states_region_config_lifecycle_and_lut" {
+    assert wire.ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            ensure_slots()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream = bloodstream.BloodstreamState.new()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            // 1. Pre-init empty and malformed descriptors fail closed safely.
+            assert test_set_cfg(0u64, "shader.block_states_region", "") == 0i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "not-a-region") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "0:16") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "16:0") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "16:16777217") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "16:4:0") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", ":4") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "4:") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "-1:4") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "+1:4") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", " 1:4") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "0x10:4") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "18446744073709551615:1") == -2i32
+            assert test_set_cfg(0u64, "shader.block_states_region", "18446744073709551614:2") == -2i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+
+            // 2. Publish real off-heap LF-delimited buffer before rt_init; freeing before rt_init stays safe.
+            let payload1: str = "minecraft:air\nminecraft:water[level=0]\nminecraft:oak_leaves[distance=1]\n"
+            let p1_bytes: [u8] = payload1
+            let p1: u64 = test_alloc_copy(p1_bytes)
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p1}:${p1_bytes.len()}") == 0i32
+            RtC.mrt_free(p1)
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 6i64
+
+            // 3. Activate a shaderpack later and verify QUERY_SHADER_BLOCK_ENTITY_LUT rebakes without re-publishing.
+            let dir: str = test_temp_subdir("v253-bsr")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            std.sys.Fs.write_atomic(path_join(sh_dir, "block.properties"), "block.20000=minecraft:water\nblock.10018=minecraft:oak_leaves\n")?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "gbuffers_terrain.fsh"), fsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.vsh"), vsh)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "final.fsh"), fsh)?
+
+            let c_gl: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c_gl, false)
+            assert c_gl.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c_gl)
+
+            let m_act: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let act = bloodstream.activate_shaderpack_path_gpu(
+                mut m_act.bloodstream,
+                "v253-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                128u32,
+                72u32,
+            )
+            assert act is .Ok(_)
+            std.hot.box_put<BuiltinMods>(mh, move m_act)
+
+            let lut1: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut1.len() == 6u64
+            assert wire.get_u16_le(lut1.view_of(), 0u64) == 0u16
+            assert wire.get_u16_le(lut1.view_of(), 2u64) == 20000u16
+            assert wire.get_u16_le(lut1.view_of(), 4u64) == 10018u16
+
+            // 4. Malformed descriptor and invalid UTF-8 fail closed without clobbering existing LUT.
+            assert test_set_cfg(0u64, "shader.block_states_region", "bad") == -2i32
+            let bad_utf8: [u8; 3] = [0x80u8, 0xFFu8, 0x0Au8]
+            let p_bad: u64 = test_alloc_copy(bad_utf8)
+            defer RtC.mrt_free(p_bad)
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p_bad}:3") == -2i32
+            let lut_keep: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut_keep.len() == 6u64
+            assert wire.get_u16_le(lut_keep.view_of(), 2u64) == 20000u16
+            assert wire.get_u16_le(lut_keep.view_of(), 4u64) == 10018u16
+
+            // 5. CRLF and middle empty line preserve dense index alignment.
+            let payload2: str = "minecraft:air\r\n\r\nminecraft:water[level=0]\r\nminecraft:oak_leaves[distance=1]\r\n"
+            let p2_bytes: [u8] = payload2
+            let p2: u64 = test_alloc_copy(p2_bytes)
+            defer RtC.mrt_free(p2)
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p2}:${p2_bytes.len()}") == 0i32
+            let lut2: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut2.len() == 8u64
+            assert wire.get_u16_le(lut2.view_of(), 0u64) == 0u16
+            assert wire.get_u16_le(lut2.view_of(), 2u64) == 0u16
+            assert wire.get_u16_le(lut2.view_of(), 4u64) == 20000u16
+            assert wire.get_u16_le(lut2.view_of(), 6u64) == 10018u16
+
+            // 6. Clearing with "" removes the LUT cleanly; single-LF payload also yields empty LUT.
+            assert test_set_cfg(0u64, "shader.block_states_region", "") == 0i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+            let p_nl: u64 = test_alloc_copy("\n")
+            defer RtC.mrt_free(p_nl)
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p_nl}:1") == 0i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+            let b_nl: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_nl.config.lookup("shader.block_states_region") == .Some("")
+            std.hot.box_put<HostBridge>(bh, move b_nl)
+
+            // 7. Shadowed dynamic/fused bloodstream keeps shader host active and updates LUT;
+            // disabling the dynamic slot gates both application and query.
+            let p3: u64 = test_alloc_copy(p1_bytes)
+            defer RtC.mrt_free(p3)
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+            let h_aux: u64 = rt_gl_aux_ensure_slot()
+            let aux0: RtGlAux = std.hot.box_take<RtGlAux>(h_aux)
+            let prev_mask: u8 = aux0.builtin_shadowed_mask
+            aux0.builtin_shadowed_mask = prev_mask | 1u8
+            std.hot.box_put<RtGlAux>(h_aux, move aux0)
+            let c_sh: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let prev_en0: bool = c_sh.agent.mod_enabled[0u64]
+            let prev_ids_len: u64 = c_sh.agent.mod_ids.len()
+            while c_sh.agent.mod_ids.len() <= dslot {
+                c_sh.agent.mod_ids.push("")
+            }
+            let prev_id: str = c_sh.agent.mod_ids[dslot].clone()
+            let prev_end: bool = c_sh.agent.mod_enabled[dslot]
+            c_sh.agent.mod_enabled[0u64] = false
+            c_sh.agent.mod_ids[dslot] = "bloodstream"
+            c_sh.agent.mod_enabled[dslot] = true
+            assert !builtin_active(c_sh, 0u32)
+            assert rt_bloodstream_shader_host_active(c_sh)
+            std.hot.box_put<RuntimeCore>(ch, move c_sh)
+
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p3}:${p1_bytes.len()}") == 0i32
+            let lut_sh: Vec<u8> = test_bytes_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64)
+            assert lut_sh.len() == 6u64
+            assert wire.get_u16_le(lut_sh.view_of(), 2u64) == 20000u16
+
+            let c_off: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_off.agent.mod_enabled[dslot] = false
+            assert !rt_bloodstream_shader_host_active(c_off)
+            std.hot.box_put<RuntimeCore>(ch, move c_off)
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p2}:${p2_bytes.len()}") == 0i32
+
+            let c_rst: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_rst.agent.mod_enabled[0u64] = prev_en0
+            c_rst.agent.mod_ids[dslot] = prev_id
+            c_rst.agent.mod_ids.truncate(prev_ids_len)
+            c_rst.agent.mod_enabled[dslot] = prev_end
+            std.hot.box_put<RuntimeCore>(ch, move c_rst)
+            let aux1: RtGlAux = std.hot.box_take<RtGlAux>(h_aux)
+            aux1.builtin_shadowed_mask = prev_mask
+            std.hot.box_put<RtGlAux>(h_aux, move aux1)
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 6i64
+
+            // 8. rt_shutdown clears registry and cached descriptor so re-init never reads freed memory.
+            let p_tmp: u64 = test_alloc_copy(p1_bytes)
+            assert test_set_cfg(0u64, "shader.block_states_region", "${p_tmp}:${p1_bytes.len()}") == 0i32
+            rt_shutdown()
+            RtC.mrt_free(p_tmp)
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 0i64
+
+            // 9. Descriptor stored directly in b.config before rt_init replays cleanly once.
+            rt_shutdown()
+            let b_pre: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_pre.config.insert("shader.block_states_region", "${p3}:${p1_bytes.len()}")
+            std.hot.box_put<HostBridge>(bh, move b_pre)
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert rt_query(QUERY_SHADER_BLOCK_ENTITY_LUT, 0u64, 0u64, 0u64) == 6i64
+
+            assert wire.ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+            let hbuf: u64 = RtC.mrt_alloc_zero(8u64)
+            defer RtC.mrt_free(hbuf)
+            assert rt_query(wire.QUERY_ABI_SCHEMA_HASH, 0u64, hbuf, 8u64) == 8i64
+            assert raw_read_u64(hbuf) == 0xDDF946659267068Cu64
+        }
+    }
+}
+

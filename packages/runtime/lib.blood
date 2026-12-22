@@ -12,6 +12,8 @@ priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
 priv const RT_SERVER_EVENT_DRAIN_LIMIT: u32 = 4096u32
 priv const RT_MAX_BLOCK_EVENTS_PER_TICK: u32 = 64u32
 priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
+priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
+priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
@@ -3191,6 +3193,7 @@ priv fn drain_agent_actions(
         let cv: str = configs[cfg_i].value.clone()
         let want_reload: bool = core.initialized
             && ck != CFG_SHADER_MSFU_HEX
+            && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
             && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, mut mods, 0u64, move ck, move cv)
@@ -6287,6 +6290,16 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     if shader_host_on && !builtin_active(core, 0u32) {
         rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
     }
+    if shader_host_on
+        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream) == 0u64
+    {
+        if b.config.lookup(CFG_SHADER_BLOCK_STATES_REGION) is .Some(raw_bsr) {
+            if raw_bsr.len() > 0u64 {
+                let _ok_bsr: bool = rt_apply_shader_block_states_region(core, mut mods, raw_bsr)
+            }
+        }
+    }
     apply_pending_mc_fonts(core)
     core.ui_icons_dirty = true
     core.initialized = true
@@ -6364,6 +6377,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         gpu.MeshRenderer.clear(mut core.meshes)
         core.particles.staging.clear()
     }
+    bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
     clear_particle_queues(mut core)
     worker_pool_shutdown()
     loader_shutdown_all(mut core.loader)
@@ -6472,6 +6486,9 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.screen_open = false
     b.active_screen_id = 0u32
     b.mods = default_mod_metas()
+    if b.config.lookup(CFG_SHADER_BLOCK_STATES_REGION).is_some() {
+        b.config.insert(CFG_SHADER_BLOCK_STATES_REGION.clone(), "")
+    }
 }
 
 /// Dispatches a single lifecycle or frame hook bit against built-in and dynamic mods.
@@ -8516,6 +8533,7 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         } else {
             let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
             let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let _rebaked: bool = bloodstream.bs_rebake_block_entity_lut(mut mods.bloodstream)
             let need: u64 = bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream)
             if need == 0u64 {
                 std.hot.box_put<BuiltinMods>(mh, move mods)
@@ -8533,6 +8551,77 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
     } else {
         -1i64
     }
+}
+
+priv fn rt_split_block_state_registry_lines(raw: [u8]) -> Option<Vec<str>> {
+    let n: u64 = raw.len()
+    if n > SHADER_BLOCK_STATES_REGION_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+        return .None
+    }
+    let end: u64 = n
+    if end > 0u64 && raw[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > 0u64 && raw[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+    }
+    if end == 0u64 {
+        return .Some(Vec.new<str>())
+    }
+    let count: u64 = 1u64
+    let ci: u64 = 0u64
+    while ci < end {
+        if raw[ci] == '\n' {
+            count += 1u64
+        }
+        ci += 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= end {
+        if i == end || raw[i] == '\n' {
+            let line_end: u64 = i
+            if line_end > start && raw[line_end - 1u64] == '\r' {
+                line_end -= 1u64
+            }
+            if line_end == start {
+                out.push("")
+            } else {
+                out.push(std.text.from_utf8_lossy(raw[start..line_end]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn rt_apply_shader_block_states_region(
+    core: RuntimeCore,
+    mut mods: BuiltinMods,
+    val: str,
+) -> bool needs { sys.SysC, RtC } {
+    if val.len() == 0u64 {
+        bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
+        return true
+    }
+    let .Some((addr, len)) = rt_parse_ring_desc(val) else {
+        return false
+    }
+    if len > SHADER_BLOCK_STATES_REGION_MAX_BYTES {
+        return false
+    }
+    if !rt_bloodstream_shader_host_active(core) {
+        return true
+    }
+    let raw_buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    sys.SysC.msys_mem_copy(addr, mut raw_buf.view_of_mut())
+    let .Some(states) = rt_split_block_state_registry_lines(raw_buf.view_of()) else {
+        return false
+    }
+    bloodstream.bs_set_block_state_registry(mut mods.bloodstream, states.view_of())
+    true
 }
 
 priv fn apply_config_inner(
@@ -8701,6 +8790,19 @@ priv fn apply_config_inner(
             let _bs_ok: bool = bloodstream.bs_apply_msfu_config_hex(mut mods.bloodstream, val)
         }
         return rc
+    } else if key == CFG_SHADER_BLOCK_STATES_REGION {
+        if val.len() == 0u64 {
+            bloodstream.bs_clear_block_state_registry(mut mods.bloodstream)
+        } else {
+            if !rt_apply_shader_block_states_region(core, mut mods, val) {
+                return -2i32
+            }
+            if rt_bloodstream_shader_host_active(core)
+                && bloodstream.bs_block_entity_lut_byte_len(mods.bloodstream) == 0u64
+            {
+                val = ""
+            }
+        }
     } else if key == CFG_BLOODSTREAM_GEOM_DRAWN {
         let .Some(drawn) = parse_bool_cfg(val) else {
             return -2i32
@@ -9002,6 +9104,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     defer std.hot.box_put<BuiltinMods>(mh, move mods)
     let want_reload: bool = core.initialized
         && key != CFG_SHADER_MSFU_HEX
+        && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core, mut mods, flags, move key, move val)
