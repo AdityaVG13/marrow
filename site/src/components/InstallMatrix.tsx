@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { getInstallCommand, type McVersion, type OsId } from "../data/siteData";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
-import { CodeBlock } from "./Primitives";
+import { highlightCode } from "../lib/highlight";
+import { CopyButton } from "./Primitives";
 
 const VERSIONS: McVersion[] = ["1.21.1", "26.1.2"];
 const OSES: { id: OsId; label: string }[] = [
@@ -22,7 +23,7 @@ export function InstallMatrix() {
     else setOs("win");
   }, []);
 
-  const { cmd, label } = getInstallCommand(mc, os);
+  const active = getInstallCommand(mc, os);
 
   return (
     <div className="install-block">
@@ -60,7 +61,27 @@ export function InstallMatrix() {
         </div>
       </div>
 
-      <CodeBlock code={cmd} lang="shell" label={label} />
+      <div className="code-wrap">
+        <div className="code-bar">
+          <span className="code-lang">{active.label}</span>
+          <CopyButton text={active.cmd} />
+        </div>
+        <div className="code-stack">
+          {OSES.map((o) => {
+            const entry = getInstallCommand(mc, o.id);
+            const isActive = o.id === os;
+            return (
+              <pre
+                key={o.id}
+                className={`code-pre ${isActive ? "" : "is-hidden"}`}
+                aria-hidden={!isActive || undefined}
+              >
+                <code dangerouslySetInnerHTML={{ __html: highlightCode(entry.cmd, "shell") }} />
+              </pre>
+            );
+          })}
+        </div>
+      </div>
 
       <div className="install-foot">
         <span>Installs <code>marrow</code> to <code>~/.local/bin</code> on your PATH. Requires Blood. Standalone 1.7.10 is planned.</span>

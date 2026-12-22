@@ -126,6 +126,8 @@ export function HeroComparator() {
               className="stage-media"
               src="/media/bloodstream-demo.mp4"
               poster="/media/bloodstream-poster.webp"
+              width={1280}
+              height={720}
               muted={muted}
               autoPlay
               loop
@@ -160,6 +162,8 @@ export function HeroComparator() {
               className="stage-media is-toast-cropped"
               src={VANILLA_LOOK.src}
               alt="Vanilla Minecraft sunset"
+              width={1280}
+              height={720}
               decoding="async"
               fetchPriority="high"
               draggable={false}
@@ -172,6 +176,8 @@ export function HeroComparator() {
                 className="stage-media is-toast-cropped"
                 src={right.src}
                 alt={`Minecraft sunset with ${right.name}`}
+                width={1280}
+                height={720}
                 decoding="async"
                 fetchPriority="high"
                 draggable={false}
@@ -230,7 +236,7 @@ export function HeroComparator() {
             ))}
           </div>
         ) : (
-          <span className="stage-caption">Placeholder: pre-Marrow prototype capture (replacing before release)</span>
+          <span className="stage-caption">Pre-Marrow prototype capture</span>
         )}
       </div>
     </div>

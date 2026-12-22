@@ -17,6 +17,8 @@ export function BenchPanel() {
   const activeRow = group.rows.find((r) => r.pack === selectedPack) ?? group.rows[0];
   const maxFps = Math.max(...group.rows.flatMap((r) => [r.marrow, r.iris]));
   const maxTickUs = Math.max(...TICK_BARS.map((b) => b.us));
+  const maxRows = Math.max(...FPS_GROUPS.map((g) => g.rows.length));
+  const padCount = Math.max(0, maxRows - group.rows.length);
 
   const onSelectGroup = (id: string) => {
     setGroupId(id);
@@ -63,7 +65,9 @@ export function BenchPanel() {
                   <span className="is-muted">{fmtFps(activeRow.iris)} FPS</span>
                   <span className="bench-fps-sep">on Iris</span>
                 </p>
-                {activeRow.note && <p className="bench-pack-note">{activeRow.note}</p>}
+                <p className={`bench-pack-note ${activeRow.note ? "" : "is-empty"}`} aria-hidden={!activeRow.note || undefined}>
+                  {activeRow.note ?? "\u00A0"}
+                </p>
               </div>
             </div>
 
@@ -126,6 +130,12 @@ export function BenchPanel() {
                   </button>
                 );
               })}
+              {Array.from({ length: padCount }, (_, i) => (
+                <div key={`pad-${i}`} className="bench-bar-row bench-bar-spacer" aria-hidden="true">
+                  <div className="bench-bar-head"><span>\u00A0</span></div>
+                  <div className="bench-tracks"><div className="bench-rail" /><div className="bench-rail" /></div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -204,31 +214,40 @@ export function BenchPanel() {
         </article>
 
         <article className="bench-card">
-          <span className="bench-kicker">Live reload</span>
+          <span className="bench-kicker">Live reload on save</span>
           <div className="bench-stat bench-stat-tight tnum">
             <span>292</span>
             <span className="bench-stat-unit">ms</span>
           </div>
           <p className="bench-card-desc">
-            Save a file to compile and swap a mod while the world stays running.
+            Built straight into Marrow. Fabric and NeoForge rely on IDE hotswapping and manual reloads.
           </p>
 
           <dl className="bench-viz bench-kv">
             <div className="bench-kv-row">
-              <dt>Incremental rebuild</dt>
-              <dd className="tnum">292 ms</dd>
+              <dt>
+                <span className="is-strong">Marrow</span>
+                <span className="bench-mini-meta">marrow dev</span>
+              </dt>
+              <dd className="is-ok tnum">Native · 292 ms</dd>
             </div>
             <div className="bench-kv-row">
-              <dt>Fuse 200 mods</dt>
-              <dd className="tnum">0.57 ms</dd>
+              <dt>
+                <span>Fabric</span>
+                <span className="bench-mini-meta">IDE hotswap</span>
+              </dt>
+              <dd className="is-muted">Not built in</dd>
             </div>
             <div className="bench-kv-row">
-              <dt>Warm pack load</dt>
-              <dd className="tnum">51.2 µs</dd>
+              <dt>
+                <span>NeoForge</span>
+                <span className="bench-mini-meta">IDE hotswap</span>
+              </dt>
+              <dd className="is-muted">Not built in</dd>
             </div>
           </dl>
 
-          <p className="bench-card-foot">Windows x64 · Measured on Marrow</p>
+          <p className="bench-card-foot">Windows x64 · No debugger or restart · Measured on Marrow</p>
         </article>
       </div>
 

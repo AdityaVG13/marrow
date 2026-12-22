@@ -7,7 +7,7 @@ const INITIAL_MANIFEST = `Mod {
     name: "Compass & Waypoints"
     version: "0.2.0"
     side: .Client
-    mc: ["1.7.10", "1.21.1", "26.1.2"]
+    mc: ["1.21.1", "26.1.2"]
     caps: [.Hud, .Input, .Render]
     deps: []
 }`;
@@ -104,7 +104,7 @@ ${arms}
       <div className="pg-head">
         <h1 className="docs-h1">Manifest &amp; .clot playground</h1>
         <p className="sec-sub">
-          Inspect the 10 aligned sections of a packed <span className="mono">.clot</span> image, or edit a{" "}
+          Inspect the {CLOT_SECTIONS.length} core aligned sections of a 16-slot packed <span className="mono">.clot</span> image, or edit a{" "}
           <span className="mono">marrow.blood</span> manifest to see its bitmasks update live.
         </p>
       </div>
@@ -155,20 +155,31 @@ ${arms}
               ))}
             </div>
 
-            <div className="tray pg-sect-detail">
-              <div className="pg-sect-row">
-                <div className="pg-bar-tags">
-                  <strong className="mono">SECT_{activeSect.name}</strong>
-                  <StatusTag>{activeSect.offsetHex}</StatusTag>
-                  <StatusTag tone="ink">{activeSect.elems}</StatusTag>
-                </div>
-                <span className="mono tnum pg-bar-meta">
-                  {activeSect.bytes.toLocaleString()} B ({((activeSect.bytes / totalBytes) * 100).toFixed(1)}%)
-                </span>
-              </div>
-              <ShareBar pct={(activeSect.bytes / totalBytes) * 100} />
-              <p className="pg-sect-desc">{activeSect.desc}</p>
-              <div className="mono pg-sect-rec">{activeSect.record}</div>
+            <div className="tray pg-sect-stack">
+              {CLOT_SECTIONS.map((s) => {
+                const isCur = s.id === activeSect.id;
+                return (
+                  <div
+                    key={s.id}
+                    className={`pg-sect-detail ${isCur ? "" : "is-hidden"}`}
+                    aria-hidden={!isCur || undefined}
+                  >
+                    <div className="pg-sect-row">
+                      <div className="pg-bar-tags">
+                        <strong className="mono">SECT_{s.name}</strong>
+                        <StatusTag>{s.offsetHex}</StatusTag>
+                        <StatusTag tone="ink">{s.elems}</StatusTag>
+                      </div>
+                      <span className="mono tnum pg-bar-meta">
+                        {s.bytes.toLocaleString()} B ({((s.bytes / totalBytes) * 100).toFixed(1)}%)
+                      </span>
+                    </div>
+                    <ShareBar pct={(s.bytes / totalBytes) * 100} />
+                    <p className="pg-sect-desc">{s.desc}</p>
+                    <div className="mono pg-sect-rec">{s.record}</div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </section>

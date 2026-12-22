@@ -50,7 +50,10 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   return (
     <button type="button" className="copy-btn" data-copied={copied} onClick={onCopy} aria-label={copied ? "Copied" : label}>
       {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-      <span>{copied ? "Copied" : label}</span>
+      <span className="copy-btn-lbl">
+        <span className={copied ? "is-hidden" : undefined}>{label}</span>
+        <span className={copied ? undefined : "is-hidden"} aria-hidden={!copied}>Copied</span>
+      </span>
     </button>
   );
 }
@@ -74,8 +77,8 @@ export function CodeBlock({
 }) {
   const [tabIdx, setTabIdx] = useState(0);
   const [open, setOpen] = useState(false);
+  const hasTabs = Boolean(tabs && tabs.length > 1);
   const active = tabs && tabs.length > 0 ? tabs[tabIdx] ?? tabs[0] : { label: label ?? lang, lang, code: code ?? "" };
-  const html = highlightCode(active.code, active.lang);
 
   return (
     <div className="code-block-outer">
@@ -104,9 +107,24 @@ export function CodeBlock({
             <CopyButton text={active.code} />
           </div>
         )}
-        <pre className="code-pre">
-          <code dangerouslySetInnerHTML={{ __html: html }} />
-        </pre>
+        {hasTabs && tabs ? (
+          <div className="code-stack">
+            {tabs.map((t, i) => (
+              <pre
+                key={t.label}
+                className={`code-pre ${i === tabIdx ? "" : "is-hidden"}`}
+                aria-hidden={i !== tabIdx || undefined}
+                tabIndex={i === tabIdx ? undefined : -1}
+              >
+                <code dangerouslySetInnerHTML={{ __html: highlightCode(t.code, t.lang) }} />
+              </pre>
+            ))}
+          </div>
+        ) : (
+          <pre className="code-pre">
+            <code dangerouslySetInnerHTML={{ __html: highlightCode(active.code, active.lang) }} />
+          </pre>
+        )}
       </div>
       {disclosureLabel && disclosureCode && (
         <div>

@@ -121,13 +121,13 @@ export interface CapDef {
 
 export const CAP_DEFS: CapDef[] = [
   { id: "Render", bit: 0, group: "engine", service: "marrow.Gpu", desc: "FOV, camera override, textures, instanced meshes, and lines." },
-  { id: "WorldRead", bit: 1, group: "engine", service: "marrow.Sim", desc: "Read block state IDs and dimension metadata." },
-  { id: "WorldWrite", bit: 2, group: "engine", service: "marrow.Sim", desc: "Queue block updates onto the 64 KiB CmdRing." },
+  { id: "WorldRead", bit: 1, group: "engine", service: "marrow.World", desc: "Read block state IDs and dimension metadata." },
+  { id: "WorldWrite", bit: 2, group: "engine", service: "marrow.World", desc: "Queue block updates onto the 64 KiB CmdRing." },
   { id: "Input", bit: 3, group: "engine", service: "marrow.Host", desc: "Read keys, pointer coordinates, scroll deltas, and cursor grab." },
   { id: "Hud", bit: 4, group: "engine", service: "marrow.Ui", desc: "Emit 2D HUD panels, controls, and semantic UI tree nodes." },
   { id: "Assets", bit: 5, group: "engine", service: "marrow.Host", desc: "Borrow read-only slices from .clot ASSET_VFS." },
   { id: "Net", bit: 6, group: "engine", service: "marrow.Host", desc: "Send and receive framed packets over PacketArena / blood:raw." },
-  { id: "Gen", bit: 7, group: "engine", service: "marrow.Sim", desc: "Emit chunk column heights, biomes, and ores during generation." },
+  { id: "Gen", bit: 7, group: "engine", service: "marrow.World", desc: "Emit chunk column heights, biomes, and ores during generation." },
   { id: "Machine", bit: 8, group: "engine", service: "marrow.World", desc: "Register data-driven machine pools, storage ports, and transport graphs." },
   { id: "Host", bit: 9, group: "engine", service: "marrow.Host", desc: "Inspect, toggle, and hot-reload sibling mod slots." },
   { id: "Fs", bit: 16, group: "host", service: "std.sys.Fs", desc: "Direct filesystem access outside config/marrow.bcfg." },

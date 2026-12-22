@@ -146,9 +146,9 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
               {isPending ? (
                 <PendingSlot kind={demo.kind} label={before.label} />
               ) : demo.kind === "video" ? (
-                <video ref={leftRef} src={beforeSrc} poster={before.poster} playsInline muted loop preload="metadata" />
+                <video ref={leftRef} src={beforeSrc} poster={before.poster} width={1280} height={720} playsInline muted loop preload="metadata" />
               ) : (
-                <img src={beforeSrc} alt={before.alt ?? before.label} loading="lazy" />
+                <img src={beforeSrc} alt={before.alt ?? before.label} width={1280} height={720} loading="lazy" />
               )}
             </div>
             <div className="demo-pane-foot">
@@ -162,9 +162,9 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
               {isPending ? (
                 <PendingSlot kind={demo.kind} label={after.label} />
               ) : demo.kind === "video" ? (
-                <video ref={rightRef} src={afterSrc} poster={after.poster} playsInline muted loop preload="metadata" />
+                <video ref={rightRef} src={afterSrc} poster={after.poster} width={1280} height={720} playsInline muted loop preload="metadata" />
               ) : (
-                <img src={afterSrc} alt={after.alt ?? after.label} loading="lazy" />
+                <img src={afterSrc} alt={after.alt ?? after.label} width={1280} height={720} loading="lazy" />
               )}
             </div>
             <div className="demo-pane-foot">
@@ -206,9 +206,9 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
           {isPending ? (
             <PendingSlot kind={demo.kind} label={label} />
           ) : demo.kind === "video" ? (
-            <video src={mediaSrc} poster={demo.poster} controls playsInline muted loop preload="metadata" />
+            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted loop preload="metadata" />
           ) : (
-            <img src={mediaSrc} alt={demo.alt ?? label} loading="lazy" />
+            <img src={mediaSrc} alt={demo.alt ?? label} width={1280} height={720} loading="lazy" />
           )}
         </div>
 

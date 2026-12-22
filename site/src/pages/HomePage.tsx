@@ -28,8 +28,7 @@ export function HomePage() {
           <div className="hero-copy">
             <h1 className="hero-title">The modern mod loader for Minecraft.</h1>
             <p className="hero-sub">
-              Instant startup, higher frame rates, and live reload on save. Built in Blood. Write a mod once and run it
-              across 1.21.1 and 26.1.2.
+              Higher frame rates, faster ticks, and native live reload on save. Unlike Fabric and NeoForge, no IDE debugger or game restart is required. Built in Blood for 1.21.1 and 26.1.2.
             </p>
             <div className="hero-actions">
               <Link href="/docs/first-mod" className="btn btn-primary">
@@ -59,6 +58,8 @@ export function HomePage() {
                   <img
                     src={shot.src}
                     alt={shot.alt}
+                    width={1280}
+                    height={720}
                     decoding="async"
                     className={shot.cropToast ? "is-toast-cropped" : undefined}
                   />
@@ -78,7 +79,7 @@ export function HomePage() {
           <div className="code-copy">
             <h2 className="sec-title">A real mod in twelve lines.</h2>
             <p className="sec-sub">
-              Only ask for the services you use. Save to reload live, and run tests without opening Minecraft.
+              Only ask for the services you use. Save to reload live instead of restarting Minecraft, and run tests without opening the game.
             </p>
             <Link href="/docs/first-mod" className="text-link">
               <span>Write your first mod</span>
@@ -112,9 +113,14 @@ export function HomePage() {
               </div>
               <CopyButton text={activeCode} />
             </div>
-            <pre className="code-pre">
-              <code dangerouslySetInnerHTML={{ __html: highlightBlood(activeCode) }} />
-            </pre>
+            <div className="code-stack">
+              <pre className={`code-pre ${codeTab === "mod" ? "" : "is-hidden"}`} aria-hidden={codeTab !== "mod" || undefined}>
+                <code dangerouslySetInnerHTML={{ __html: highlightBlood(SAMPLE_MOD_CODE) }} />
+              </pre>
+              <pre className={`code-pre ${codeTab === "test" ? "" : "is-hidden"}`} aria-hidden={codeTab !== "test" || undefined}>
+                <code dangerouslySetInnerHTML={{ __html: highlightBlood(SAMPLE_TEST_CODE) }} />
+              </pre>
+            </div>
           </div>
         </div>
       </section>
