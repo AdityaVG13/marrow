@@ -1912,6 +1912,7 @@ priv struct PrGeomLayoutVariant {
 
 priv struct PrCuState {
     priv vals: Vec<[f32; 4]>
+    priv base_vals: Vec<[f32; 4]>
     priv smooth_ids: Vec<i32>
     priv smooth_vals: Vec<f32>
     priv smooth_inited: Vec<bool>
@@ -1974,6 +1975,7 @@ priv fn pr_cu_state_clone(
 ) -> PrCuState {
     PrCuState {
         vals: pr_clone_cu_vals(vals),
+        base_vals: pr_clone_cu_vals(vals),
         smooth_ids: pr_clone_i32_vec(smooth_ids),
         smooth_vals: pr_clone_f32_vec(smooth_vals),
         smooth_inited: pr_clone_bool_vec(smooth_inited),
@@ -2191,6 +2193,7 @@ priv fn pr_ensure_cu_eval_in_box(
                 && value.has_eval_frame
                 && pr_std_frame_bits_eq(value.eval_frame, frame)
             if !same_frame {
+                pr_copy_cu_vals_in_place(value.base_vals.view_of(), mut value.vals)
                 pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.smooth_ids)
                 pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.smooth_vals)
                 pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.smooth_inited)
@@ -2223,7 +2226,7 @@ priv fn pr_eval_cu_provisional_in_box(
     }
     match std.hot.try_box_claim<PrCuState>(rt.cu_state_handle) {
         .Claimed { value } => {
-            pr_copy_cu_vals_in_place(value.vals.view_of(), mut value.provisional_vals)
+            pr_copy_cu_vals_in_place(value.base_vals.view_of(), mut value.provisional_vals)
             pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.scratch_smooth_ids)
             pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.scratch_smooth_vals)
             pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.scratch_smooth_inited)
@@ -2251,13 +2254,20 @@ priv fn pr_finish_cu_frame(cu_h: u64, commit: bool) {
     match std.hot.try_box_claim<PrCuState>(cu_h) {
         .Claimed { value } => {
             if commit && value.has_eval_frame {
+                pr_copy_cu_vals_in_place(value.vals.view_of(), mut value.base_vals)
                 pr_copy_i32_in_place(value.smooth_ids.view_of(), mut value.base_smooth_ids)
                 pr_copy_f32_in_place(value.smooth_vals.view_of(), mut value.base_smooth_vals)
                 pr_copy_bool_in_place(value.smooth_inited.view_of(), mut value.base_smooth_inited)
             } else if !commit {
+                pr_copy_cu_vals_in_place(value.base_vals.view_of(), mut value.vals)
                 pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.smooth_ids)
                 pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.smooth_vals)
                 pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.smooth_inited)
+                pr_copy_cu_vals_in_place(value.base_vals.view_of(), mut value.provisional_vals)
+                pr_copy_i32_in_place(value.base_smooth_ids.view_of(), mut value.scratch_smooth_ids)
+                pr_copy_f32_in_place(value.base_smooth_vals.view_of(), mut value.scratch_smooth_vals)
+                pr_copy_bool_in_place(value.base_smooth_inited.view_of(), mut value.scratch_smooth_inited)
+                value.eval_frame = gpu.StdUniformFrame.defaults()
             }
             value.has_eval_frame = false
             let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(cu_h, move value)
@@ -2344,9 +2354,12 @@ priv fn pr_upload_pass_cu_live(
 priv struct PrStageGate {
     priv aux_cleared_once: bool
     priv pre_gbuf_done: bool
+    priv deferred_done: bool
     priv depthtex1_copied: bool
     priv custom_uniforms_eval_done: bool
     priv uploaded_msfu_epoch: u64
+    priv pre_gbuf_msfu_epoch: u64
+    priv pre_gbuf_geom_seq: u64
     priv frame_gen: u64
     priv dirty_mip_main: u16
     priv dirty_mip_alt: u16
@@ -2360,9 +2373,12 @@ priv fn pr_stage_gate_new() -> PrStageGate {
     PrStageGate {
         aux_cleared_once: false,
         pre_gbuf_done: false,
+        deferred_done: false,
         depthtex1_copied: false,
         custom_uniforms_eval_done: false,
         uploaded_msfu_epoch: 0u64,
+        pre_gbuf_msfu_epoch: 0u64,
+        pre_gbuf_geom_seq: 0u64,
         frame_gen: 0u64,
         dirty_mip_main: 0u16,
         dirty_mip_alt: 0u16,
@@ -2377,9 +2393,12 @@ priv fn pr_gate_copy(src: PrStageGate) -> PrStageGate {
     PrStageGate {
         aux_cleared_once: src.aux_cleared_once,
         pre_gbuf_done: src.pre_gbuf_done,
+        deferred_done: src.deferred_done,
         depthtex1_copied: src.depthtex1_copied,
         custom_uniforms_eval_done: src.custom_uniforms_eval_done,
         uploaded_msfu_epoch: src.uploaded_msfu_epoch,
+        pre_gbuf_msfu_epoch: src.pre_gbuf_msfu_epoch,
+        pre_gbuf_geom_seq: src.pre_gbuf_geom_seq,
         frame_gen: src.frame_gen,
         dirty_mip_main: src.dirty_mip_main,
         dirty_mip_alt: src.dirty_mip_alt,
@@ -2424,8 +2443,12 @@ priv fn pr_reset_gate_per_frame(h: u64) {
     }
     let g: PrStageGate = pr_gate_read(h)
     g.pre_gbuf_done = false
+    g.deferred_done = false
     g.depthtex1_copied = false
     g.custom_uniforms_eval_done = false
+    g.uploaded_msfu_epoch = 0u64
+    g.pre_gbuf_msfu_epoch = 0u64
+    g.pre_gbuf_geom_seq = 0u64
     g.dirty_mip_main = 0u16
     g.dirty_mip_alt = 0u16
     g.dirty_mip_shadow = false
@@ -2464,6 +2487,31 @@ priv fn pr_mark_gate_msfu_uploaded(h: u64, epoch: u64) {
 priv fn pr_clear_geom_uploaded_frame(mut rt: PassGraphRuntime) {
     rt.geom_uploaded_frame = .None
     rt.geom_uploaded_frame_gen = 0u64
+}
+
+priv fn pr_clear_per_frame_rt_state(mut rt: PassGraphRuntime, clear_msfu_pending: bool) {
+    rt.host_shadow_bound = false
+    rt.host_gbuffers_bound = false
+    rt.shadow_bound_msfu_epoch = 0u64
+    rt.shadow_bound_geom_seq = 0u64
+    rt.cu_eval_done_frame = false
+    if clear_msfu_pending {
+        rt.msfu_pending = false
+    }
+    rt.msfu_geom_uploaded = false
+    pr_clear_geom_uploaded_frame(mut rt)
+    pr_finish_cu_frame(rt.cu_state_handle, false)
+    pr_sync_cu_from_box(mut rt)
+}
+
+/// Resets unfinished per-frame gate flags, host geometry-bound markers, staged frame inputs,
+/// and provisional custom-uniform buffers on `rt`, and advances `frame_gen` so a frame started
+/// after an aborted frame (where `execute_with_targets` did not run) clears its targets and
+/// runs `.ShadowComp`/`.Prepare` once. Preserves persistent GPU resources, lazy helper FBOs,
+/// `aux_cleared_once`, committed custom-uniform smoothing, and `last_host_iris`/`msfu_frame`.
+pub fn reset_frame_gate(mut rt: PassGraphRuntime) {
+    pr_clear_per_frame_rt_state(mut rt, true)
+    pr_reset_gate_per_frame(rt.stage_gate_handle)
 }
 
 priv fn pr_sync_from_gate(mut rt: PassGraphRuntime) {
@@ -2653,6 +2701,9 @@ pub struct PassGraphRuntime {
     priv msfu_epoch: u64
     priv geom_uploaded_frame: Option<gpu.StdUniformFrame>
     priv geom_uploaded_frame_gen: u64
+    priv geom_upload_seq: u64
+    priv shadow_bound_msfu_epoch: u64
+    priv shadow_bound_geom_seq: u64
     priv last_host_iris: Option<gpu.IrisUniformBlock>
     priv dimension_id: i32
 }
@@ -2757,13 +2808,14 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         msfu_epoch: 0u64,
         geom_uploaded_frame: .None,
         geom_uploaded_frame_gen: 0u64,
+        geom_upload_seq: 0u64,
+        shadow_bound_msfu_epoch: 0u64,
+        shadow_bound_geom_seq: 0u64,
         last_host_iris: .None,
         dimension_id: 0i32,
     }
 }
 
-/// Releases all OpenGL programs, owned pass FBOs, shadow samplers, fullscreen VAO, and `pool` resources.
-/// Safe to call repeatedly or before `init`. Preserves `rt.last_error`.
 priv fn pr_contains_u32(xs: [u32], val: u32) -> bool {
     let i: u64 = 0u64
     while i < xs.len() {
@@ -2775,7 +2827,68 @@ priv fn pr_contains_u32(xs: [u32], val: u32) -> bool {
     false
 }
 
+/// Unbinds active shaderpack GL bindings (shadow samplers, Iris/Std UBO slots, auxiliary
+/// texture units `16..=31`, indexed draw-buffer blend `0..7` plus scalar blend, active texture
+/// unit `0`, program `0`, and framebuffer `0` without altering the viewport) when GPU
+/// resources were allocated, deletes all owned OpenGL
+/// programs, pass FBOs, shadow samplers, textures, buffers, fullscreen VAO, and `pool`
+/// resources, and resets runtime state (including `frames_executed`). Safe to call repeatedly
+/// or before `init`. Preserves `rt.last_error`, `rt.gbuffers_enabled`, and `rt.tex_matrices`.
 pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
+    let had_gpu: bool = rt.ready
+        || rt.passes.len() > 0u64
+        || rt.geom_layout_variants.len() > 0u64
+        || rt.shadow_sampler_pcf != 0u32
+        || rt.shadow_sampler_raw != 0u32
+        || rt.noise_tex != 0u32
+        || rt.custom_textures.len() > 0u64
+        || rt.std_ubo != 0u32
+        || rt.alpha_one_prog != 0u32
+        || rt.fs_vao != 0u32
+        || rt.gbuffer_fbo != 0u32
+        || rt.shadow_fbo != 0u32
+        || rt.depthtex1 != 0u32
+        || rt.pool.allocated_main_mask != 0u16
+        || rt.pool.allocated_alt_mask != 0u16
+        || rt.pool.allocated_depth_mask != 0u8
+        || rt.pool.allocated_shadow_mask != 0u8
+        || rt.pool.iris_ubo != 0u32
+        || rt.pool.shadow_fbo != 0u32
+        || rt.pool.colortex0_fbo != 0u32
+        || rt.pool.gbuffer_fbo != 0u32
+        || rt.pool.seed_src_fbo != 0u32
+        || rt.stage_gate_handle != 0u64
+    if had_gpu && gl_api.GlDispatch.ready() {
+        if rt.shadow_sampler_pcf != 0u32 || rt.shadow_sampler_raw != 0u32 || rt.passes.len() > 0u64 {
+            pr_unbind_shadow_samplers_unchecked(rt)
+        }
+        if rt.pool.iris_ubo != 0u32 {
+            gl_api.GlDispatch.bind_ubo_base(gpu.IRIS_UBO_SLOT, 0u32, 0u64, 0u64)
+        }
+        if rt.std_ubo != 0u32 {
+            gl_api.GlDispatch.bind_ubo_base(gpu.STD_UNIFORM_UBO_SLOT, 0u32, 0u64, 0u64)
+        }
+        if rt.pool.allocated_depth_mask != 0u8
+            || rt.pool.allocated_shadow_mask != 0u8
+            || rt.noise_tex != 0u32
+            || rt.custom_textures.len() > 0u64
+        {
+            let tu: u32 = UNIT_DEPTHTEX_BASE
+            while tu <= UNIT_CUSTOM_MAX {
+                gl_api.GlDispatch.bind_tex2d(tu, 0u32)
+                tu += 1u32
+            }
+        }
+        let bi: u32 = 0u32
+        while bi < 8u32 {
+            let _: i32 = gl_api.GlDispatch.set_draw_buffer_blend(bi, 0i32, PR_GL_ONE, PR_GL_ZERO, PR_GL_ONE, PR_GL_ZERO)
+            bi += 1u32
+        }
+        gl_api.GlDispatch.set_blend(0i32, PR_GL_ONE, PR_GL_ZERO, PR_GL_ONE, PR_GL_ZERO)
+        gl_api.GlDispatch.bind_tex2d(0u32, 0u32)
+        gl_api.GlDispatch.use_program(0u32)
+        gl_api.GlDispatch.bind_fbo(0u32, 0i32, 0i32)
+    }
     let deleted_progs: Vec<u32> = Vec.with_capacity<u32>(rt.passes.len())
     let deleted_fbos: Vec<u32> = Vec.with_capacity<u32>(rt.passes.len())
     let i: u64 = 0u64
@@ -2870,6 +2983,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.passes = Vec.new<CompiledPassGpu>()
     rt.truncated_mrt_passes = 0u32
     rt.last_passes_executed = 0u32
+    rt.frames_executed = 0u64
     rt.sun_path_rotation = 0.0f32
     rt.shadow_distance = 160.0f32
     rt.wetness_halflife = 600.0f32
@@ -2934,6 +3048,9 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.msfu_geom_uploaded = false
     rt.msfu_epoch = 0u64
     pr_clear_geom_uploaded_frame(mut rt)
+    rt.geom_upload_seq = 0u64
+    rt.shadow_bound_msfu_epoch = 0u64
+    rt.shadow_bound_geom_seq = 0u64
     rt.last_host_iris = .None
     rt.dimension_id = 0i32
 }
@@ -4094,6 +4211,8 @@ priv fn pr_clear_geometry_exports(mut rt: PassGraphRuntime) {
     rt.stage_fbos = [0u32; 27]
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.shadow_bound_msfu_epoch = 0u64
+    rt.shadow_bound_geom_seq = 0u64
     pr_clear_geom_uploaded_frame(mut rt)
 }
 
@@ -4925,6 +5044,9 @@ pub fn PassGraphRuntime.init(
     rt.msfu_geom_uploaded = false
     rt.msfu_epoch = 0u64
     pr_clear_geom_uploaded_frame(mut rt)
+    rt.geom_upload_seq = 0u64
+    rt.shadow_bound_msfu_epoch = 0u64
+    rt.shadow_bound_geom_seq = 0u64
     rt.last_host_iris = .None
     rt.colortex_fbo_main = [0u32; 16]
     rt.colortex_fbo_alt = [0u32; 16]
@@ -5071,12 +5193,7 @@ priv fn bind_aux_pass_reads(
     }
 }
 
-/// Unbinds shadow sampler objects from the fixed raw (`19..20`) and PCF (`23..24`)
-/// shadow texture units plus any explicit `layout(binding)` shadow units on `rt`.
-pub fn PassGraphRuntime.unbind_shadow_samplers(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
-    if !rt.ready || !gl_api.GlDispatch.ready() {
-        return
-    }
+priv fn pr_unbind_shadow_samplers_unchecked(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
     let full_mask: u8 = 0x0Fu8
     let extra: Vec<u32> = Vec.new<u32>()
     unbind_active_shadow_samplers(mut full_mask, mut extra)
@@ -5089,6 +5206,15 @@ pub fn PassGraphRuntime.unbind_shadow_samplers(rt: PassGraphRuntime) needs { gl_
         }
         pi += 1u64
     }
+}
+
+/// Unbinds shadow sampler objects from the fixed raw (`19..20`) and PCF (`23..24`)
+/// shadow texture units plus any explicit `layout(binding)` shadow units on `rt`.
+pub fn PassGraphRuntime.unbind_shadow_samplers(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
+    if !rt.ready || !gl_api.GlDispatch.ready() {
+        return
+    }
+    pr_unbind_shadow_samplers_unchecked(rt)
 }
 
 priv fn pr_is_translucent_water_stage(stage: str) -> bool {
@@ -5157,28 +5283,25 @@ priv fn pr_clear_colortex_cached(
     while idx < 16u8 {
         let i: u64 = idx.to_u64()
         let bit: u16 = 1u16 << idx.to_u16()
-        if (rt.pool.main_tex[i] != 0u32 || rt.pool.alt_tex[i] != 0u32)
-            && (force_all || rt.colortex_clear[i].clear)
-        {
+        let has_main: bool = rt.pool.main_tex[i] != 0u32
+        let has_alt: bool = rt.pool.alt_tex[i] != 0u32
+        if (has_main || has_alt) && (force_all || rt.colortex_clear[i].clear) {
             let w: i32 = if rt.pool.widths[i] > 0u32 { rt.pool.widths[i].to_i32() } else { rt.pool.view_w.to_i32() }
             let h: i32 = if rt.pool.heights[i] > 0u32 { rt.pool.heights[i].to_i32() } else { rt.pool.view_h.to_i32() }
             if w > 0i32 && h > 0i32 {
                 let sp: gpu.BufferClearSpec = rt.colortex_clear[i]
-                if rt.pool.main_tex[i] != 0u32 {
-                    let fbo: u32 = pr_get_or_create_colortex_fbo(rt, mut gate, i, false)
-                    if fbo != 0u32 {
+                let fbo: u32 = if has_main { pr_get_or_create_colortex_fbo(rt, mut gate, i, false) } else { 0u32 }
+                let afbo: u32 = if has_alt { pr_get_or_create_colortex_fbo(rt, mut gate, i, true) } else { 0u32 }
+                if (!has_main || fbo != 0u32) && (!has_alt || afbo != 0u32) {
+                    if has_main {
                         gl_api.GlDispatch.bind_fbo(fbo, 0i32, 0i32)
                         gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
-                        cleared_mask = cleared_mask | bit
                     }
-                }
-                if rt.pool.alt_tex[i] != 0u32 {
-                    let afbo: u32 = pr_get_or_create_colortex_fbo(rt, mut gate, i, true)
-                    if afbo != 0u32 {
+                    if has_alt {
                         gl_api.GlDispatch.bind_fbo(afbo, 0i32, 0i32)
                         gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
-                        cleared_mask = cleared_mask | bit
                     }
+                    cleared_mask = cleared_mask | bit
                 }
             }
         }
@@ -5210,25 +5333,30 @@ priv fn pr_prepare_gbuffer_clear_state(
     }
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
+    let expected: u16 = gpu.TargetPool.aux_clear_todo_mask(rt.pool, rt.colortex_clear, 0u16, true)
     let cleared: u16 = pr_clear_colortex_cached(rt, mut gate, true, true)
     let cm: u16 = cleared & rt.mipmaps.colortex_mask
     rt.dirty_mip_main = rt.dirty_mip_main | cm
     rt.dirty_mip_alt = rt.dirty_mip_alt | cm
-    rt.aux_cleared_once = true
-    gate.aux_cleared_once = true
+    if (cleared & expected) == expected {
+        rt.aux_cleared_once = true
+        gate.aux_cleared_once = true
+    }
     pr_gate_write(rt.stage_gate_handle, gate)
 }
 
-priv fn pr_run_pre_gbuffer_passes(
+priv fn pr_run_phase_passes(
     rt: PassGraphRuntime,
     mut gate: PrStageGate,
     pre_frame_opt: Option<gpu.StdUniformFrame>,
+    run_deferred: bool,
 ) needs { gl_api.GlDispatch } {
     let has_pre: bool = false
     let scan: u64 = 0u64
     while scan < rt.passes.len() {
         let pk: glsl.PassKind = rt.passes[scan].kind
-        if rt.passes[scan].is_fullscreen && (pk == .ShadowComp || pk == .Prepare) {
+        let want: bool = if run_deferred { pk == .Deferred } else { pk == .ShadowComp || pk == .Prepare }
+        if rt.passes[scan].is_fullscreen && want {
             has_pre = true
             break
         }
@@ -5243,7 +5371,7 @@ priv fn pr_run_pre_gbuffer_passes(
         .None => {
             let d0: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
             d0.dimension_id = rt.dimension_id
-            let _ = pr_finalize_std_frame_preview(rt, false, false, mut d0)
+            let _ = pr_finalize_std_frame_preview(rt, false, false, false, mut d0)
             d0
         },
     }
@@ -5262,7 +5390,8 @@ priv fn pr_run_pre_gbuffer_passes(
     let i: u64 = 0u64
     while i < rt.passes.len() {
         let pkind: glsl.PassKind = rt.passes[i].kind
-        if rt.passes[i].is_fullscreen && (pkind == .ShadowComp || pkind == .Prepare) {
+        let want_p: bool = if run_deferred { pkind == .Deferred } else { pkind == .ShadowComp || pkind == .Prepare }
+        if rt.passes[i].is_fullscreen && want_p {
             if dirty_shadow
                 && rt.pool.allocated_shadow_mask != 0u8
                 && (rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8)
@@ -5441,13 +5570,18 @@ priv fn pr_run_bind_preamble(
         if need_pre_gbuf {
             pr_clear_depth_slots(rt.pool, true, true)
             let force_all: bool = !gate.aux_cleared_once && !rt.aux_cleared_once
+            let expected: u16 = gpu.TargetPool.aux_clear_todo_mask(rt.pool, rt.colortex_clear, 0u16, force_all)
             let cleared: u16 = pr_clear_colortex_cached(rt, mut gate, true, force_all)
             let cm: u16 = cleared & rt.mipmaps.colortex_mask
             gate.dirty_mip_main = gate.dirty_mip_main | cm
             gate.dirty_mip_alt = gate.dirty_mip_alt | cm
-            gate.aux_cleared_once = true
-            pr_run_pre_gbuffer_passes(rt, mut gate, pre_frame)
+            if force_all && (cleared & expected) == expected {
+                gate.aux_cleared_once = true
+            }
+            pr_run_phase_passes(rt, mut gate, pre_frame, false)
             gate.pre_gbuf_done = true
+            gate.pre_gbuf_msfu_epoch = rt.msfu_epoch
+            gate.pre_gbuf_geom_seq = rt.geom_upload_seq
             gate_dirty = true
         }
         gl_api.GlDispatch.restore_state()
@@ -5463,16 +5597,225 @@ priv fn pr_run_bind_preamble(
     }
 }
 
-/// Prepares the G-buffer frame before the first geometry draw when \`gbuffers_enabled\` and
-/// \`gbuffer_ready\` are active: uploads pending MSFU frame uniforms, clears \`depthtex0\`/\`depthtex1\`
-/// to \`1.0\` and configured \`colortex0..15\` targets (forcing all aux buffers on first use), and
-/// runs \`.ShadowComp\` and \`.Prepare\` passes once per frame. Returns \`true\` when active.
+/// Binds active shaderpack read textures for geometry (`gbuffers_*`) stages onto canonical
+/// Iris texture units `>= 4`, leaving vanilla units `0..3` (`Sampler0..2`) untouched:
+/// `colortex4..15` (`4..15`, tracking flip parity across completed `.ShadowComp`/`.Prepare`/`.Deferred` phases and custom overrides),
+/// `depthtex0..2` (`16..18`), `shadowtex0..1` raw (`19..20` + `shadow_sampler_raw`) and PCF
+/// (`23..24` + `shadow_sampler_pcf`), `shadowcolor0..1` (`21..22`), `noisetex` (`25`), and
+/// `.Gbuffers` explicit `layout_shadow_units` and `custom_binds` with `unit >= 4`.
+/// Safe no-op when `rt` or `GlDispatch` is inactive.
+pub fn pr_bind_gbuffer_read_samplers(rt: PassGraphRuntime) needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
+        return
+    }
+    let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+    let cur_flip: u16 = 0u16
+    let colortex_ov: [i16; 16] = [-1i16; 16]
+    let pi: u64 = 0u64
+    while pi < rt.passes.len() {
+        let pk: glsl.PassKind = rt.passes[pi].kind
+        if rt.passes[pi].is_fullscreen {
+            if (gate.pre_gbuf_done && (pk == .ShadowComp || pk == .Prepare))
+                || (gate.deferred_done && pk == .Deferred)
+            {
+                cur_flip = cur_flip ^ rt.passes[pi].bindings.flip_mask
+            }
+        } else if pk == .Gbuffers && rt.passes[pi].program != 0u32 {
+            let ci_scan: u64 = 4u64
+            while ci_scan < 16u64 {
+                if colortex_ov[ci_scan] < 0i16 && rt.passes[pi].colortex_custom_overrides[ci_scan] >= 0i16 {
+                    colortex_ov[ci_scan] = rt.passes[pi].colortex_custom_overrides[ci_scan]
+                }
+                ci_scan += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    let ci: u64 = 4u64
+    while ci < 16u64 {
+        let ov: i16 = colortex_ov[ci]
+        if ov >= 0i16 {
+            let idx: u64 = ov.to_u64()
+            if idx < rt.custom_textures.len() && rt.custom_textures[idx].tex != 0u32 {
+                gl_api.GlDispatch.bind_tex2d(ci.to_u32(), rt.custom_textures[idx].tex)
+                ci += 1u64
+                continue
+            }
+        }
+        let use_alt: bool = (cur_flip & (1u16 << ci.to_u16())) != 0u16
+        let tex: u32 = gpu.TargetPool.colortex_tex(rt.pool, ci.to_u8(), use_alt)
+        let eff_tex: u32 = if tex != 0u32 { tex } else { rt.pool.main_tex[ci] }
+        if eff_tex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(ci.to_u32(), eff_tex)
+        }
+        ci += 1u64
+    }
+    let di: u8 = 0u8
+    while di < 3u8 {
+        let raw_d: u32 = gpu.TargetPool.depthtex_tex(rt.pool, di)
+        let dtex: u32 = if raw_d != 0u32 { raw_d } else if di > 0u8 { gpu.TargetPool.depthtex_tex(rt.pool, 0u8) } else { 0u32 }
+        if dtex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(UNIT_DEPTHTEX_BASE + di.to_u32(), dtex)
+        }
+        di += 1u8
+    }
+    let si: u8 = 0u8
+    while si < 2u8 {
+        let stex: u32 = gpu.TargetPool.shadowtex_tex(rt.pool, si)
+        if stex != 0u32 {
+            let raw_unit: u32 = UNIT_SHADOWTEX_BASE + si.to_u32()
+            gl_api.GlDispatch.bind_tex2d(raw_unit, stex)
+            if rt.shadow_sampler_raw != 0u32 {
+                gl_api.GlDispatch.bind_sampler_unit(raw_unit, rt.shadow_sampler_raw)
+            }
+            let pcf_unit: u32 = UNIT_SHADOWTEX_PCF_BASE + si.to_u32()
+            gl_api.GlDispatch.bind_tex2d(pcf_unit, stex)
+            if rt.shadow_sampler_pcf != 0u32 {
+                gl_api.GlDispatch.bind_sampler_unit(pcf_unit, rt.shadow_sampler_pcf)
+            }
+        }
+        let sctex: u32 = gpu.TargetPool.shadowcolor_tex(rt.pool, si)
+        if sctex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(UNIT_SHADOWCOLOR_BASE + si.to_u32(), sctex)
+        }
+        si += 1u8
+    }
+    if rt.noise_tex != 0u32 {
+        gl_api.GlDispatch.bind_tex2d(UNIT_NOISETEX, rt.noise_tex)
+    }
+    let pi2: u64 = 0u64
+    while pi2 < rt.passes.len() {
+        if rt.passes[pi2].kind == .Gbuffers && rt.passes[pi2].program != 0u32 {
+            let li: u64 = 0u64
+            while li < rt.passes[pi2].layout_shadow_units.len() {
+                let lsu: LayoutShadowUnit = rt.passes[pi2].layout_shadow_units[li]
+                if lsu.unit >= 4u32 {
+                    let stex: u32 = gpu.TargetPool.shadowtex_tex(rt.pool, lsu.shadow_idx)
+                    if stex != 0u32 {
+                        gl_api.GlDispatch.bind_tex2d(lsu.unit, stex)
+                        let sh: u32 = if lsu.is_pcf { rt.shadow_sampler_pcf } else { rt.shadow_sampler_raw }
+                        if sh != 0u32 {
+                            gl_api.GlDispatch.bind_sampler_unit(lsu.unit, sh)
+                        }
+                    }
+                }
+                li += 1u64
+            }
+            let bi: u64 = 0u64
+            while bi < rt.passes[pi2].custom_binds.len() {
+                let unit: u32 = rt.passes[pi2].custom_binds[bi].0
+                let idx: u64 = rt.passes[pi2].custom_binds[bi].1.to_u64()
+                if unit >= 4u32 && idx < rt.custom_textures.len() && rt.custom_textures[idx].tex != 0u32 {
+                    gl_api.GlDispatch.bind_tex2d(unit, rt.custom_textures[idx].tex)
+                }
+                bi += 1u64
+            }
+        }
+        pi2 += 1u64
+    }
+}
+
+/// Runs fullscreen `.Deferred` passes once per frame inside a `save_state`/`restore_state`
+/// firewall before translucent geometry (such as `gbuffers_water`), then re-binds canonical
+/// geometry read samplers on units `>= 4`. Later calls in the same frame and the matching
+/// `execute_with_targets` call skip `.Deferred` until the frame gate resets. Returns `true`
+/// when active (including when `.Deferred` already ran or the pack has no `.Deferred` passes).
+pub fn pr_run_deferred_before_water(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
+        return false
+    }
+    pr_sync_from_gate(mut rt)
+    let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+    if gate.deferred_done {
+        return true
+    }
+    let has_def: bool = false
+    let di: u64 = 0u64
+    while di < rt.passes.len() {
+        if rt.passes[di].is_fullscreen && rt.passes[di].kind == .Deferred {
+            has_def = true
+            break
+        }
+        di += 1u64
+    }
+    if has_def {
+        let pre_frame: Option<gpu.StdUniformFrame> = pr_resolve_pregeom_frame(rt)
+        gl_api.GlDispatch.save_state()
+        gate.dirty_mip_main = gate.dirty_mip_main | rt.mipmaps.colortex_mask
+        gate.dirty_mip_alt = gate.dirty_mip_alt | rt.mipmaps.colortex_mask
+        pr_run_phase_passes(rt, mut gate, pre_frame, true)
+        gl_api.GlDispatch.restore_state()
+    }
+    gate.deferred_done = true
+    pr_gate_write(rt.stage_gate_handle, gate)
+    pr_sync_from_gate(mut rt)
+    if has_def {
+        pr_bind_gbuffer_read_samplers(rt)
+    }
+    true
+}
+
+/// Prepares the G-buffer frame before the first geometry draw when `gbuffers_enabled` and
+/// `gbuffer_ready` are active: uploads pending MSFU frame uniforms, clears `depthtex0`/`depthtex1`
+/// to `1.0` and configured `colortex0..15` targets (forcing all aux buffers on first use), and
+/// runs `.ShadowComp` and `.Prepare` passes once per frame.
+///
+/// Repeated calls within the same frame (with no intervening MSFU packet, geometry-frame
+/// upload, or `reset_frame_gate`) skip the preamble. If a prior frame aborted without calling
+/// `execute_with_targets` and a newer MSFU packet or geometry-frame upload has since been
+/// staged, the unfinished gate and provisional custom-uniform state are automatically reset
+/// while keeping the newly staged frame, committed smoothing, and persistent targets intact.
+/// Returns `true` when active.
 pub fn PassGraphRuntime.begin_gbuffer_frame(mut rt: PassGraphRuntime) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
         return false
     }
+    if rt.stage_gate_handle != 0u64 {
+        let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+        if gate.pre_gbuf_done {
+            let new_msfu: bool = rt.msfu_pending
+                && rt.msfu_epoch != 0u64
+                && rt.msfu_epoch != gate.pre_gbuf_msfu_epoch
+            let has_fresh_geom: bool = rt.geom_uploaded_frame.is_some()
+                && rt.geom_uploaded_frame_gen == gate.frame_gen
+            let new_geom: bool = has_fresh_geom
+                && rt.geom_upload_seq != 0u64
+                && rt.geom_upload_seq != gate.pre_gbuf_geom_seq
+            if new_msfu || new_geom {
+                let keep_msfu_uploaded: bool = new_msfu
+                    && (rt.msfu_geom_uploaded || gate.uploaded_msfu_epoch == rt.msfu_epoch)
+                let keep_shadow: bool = rt.host_shadow_bound
+                    && (rt.shadow_bound_msfu_epoch > gate.pre_gbuf_msfu_epoch
+                        || rt.shadow_bound_geom_seq > gate.pre_gbuf_geom_seq)
+                let saved_shadow_msfu: u64 = rt.shadow_bound_msfu_epoch
+                let saved_shadow_geom: u64 = rt.shadow_bound_geom_seq
+                let saved_geom: Option<gpu.StdUniformFrame> = match rt.geom_uploaded_frame {
+                    .Some(gf) if new_geom => .Some(pr_copy_std_frame(gf)),
+                    _ => .None,
+                }
+                reset_frame_gate(mut rt)
+                if new_msfu {
+                    rt.msfu_pending = true
+                    if keep_msfu_uploaded {
+                        rt.msfu_geom_uploaded = true
+                        pr_mark_gate_msfu_uploaded(rt.stage_gate_handle, rt.msfu_epoch)
+                    }
+                }
+                if saved_geom is .Some(gf_keep) {
+                    rt.geom_uploaded_frame = .Some(pr_copy_std_frame(gf_keep))
+                    rt.geom_uploaded_frame_gen = pr_gate_read(rt.stage_gate_handle).frame_gen
+                }
+                if keep_shadow {
+                    rt.host_shadow_bound = true
+                    rt.shadow_bound_msfu_epoch = saved_shadow_msfu
+                    rt.shadow_bound_geom_seq = saved_shadow_geom
+                }
+            }
+        }
+    }
     pr_run_bind_preamble(rt, false, false)
     pr_sync_from_gate(mut rt)
+    pr_bind_gbuffer_read_samplers(rt)
     true
 }
 
@@ -5561,6 +5904,8 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
 pub fn PassGraphRuntime.mark_shadow_bound(mut rt: PassGraphRuntime) {
     if rt.gbuffers_enabled && rt.gbuffer_ready {
         rt.host_shadow_bound = true
+        rt.shadow_bound_msfu_epoch = rt.msfu_epoch
+        rt.shadow_bound_geom_seq = rt.geom_upload_seq
         pr_sync_from_gate(mut rt)
     }
 }
@@ -5999,10 +6344,11 @@ pub fn pr_upload_geometry_frame_uniforms(
     let has_f64_cam: bool = safe_frame.camera_position_f64[0] != 0.0f64
         || safe_frame.camera_position_f64[1] != 0.0f64
         || safe_frame.camera_position_f64[2] != 0.0f64
-    let _ = pr_finalize_std_frame_preview(rt, true, has_f64_cam, mut safe_frame)
+    let _ = pr_finalize_std_frame_preview(rt, true, has_f64_cam, false, mut safe_frame)
     let updated: u32 = pr_upload_geometry_frame_uniforms_inner(mut rt, safe_frame, tex_matrices, true)
     rt.geom_uploaded_frame = .Some(pr_copy_std_frame(safe_frame))
     rt.geom_uploaded_frame_gen = pr_gate_read(rt.stage_gate_handle).frame_gen
+    rt.geom_upload_seq = std.u64.saturating_add(rt.geom_upload_seq, 1u64)
     updated
 }
 
@@ -6173,7 +6519,7 @@ priv fn pr_resolve_pregeom_frame(rt: PassGraphRuntime) -> Option<gpu.StdUniformF
             return .None
         }
     }
-    let _ = pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, mut mf)
+    let _ = pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, from_msfu, mut mf)
     .Some(mf)
 }
 
@@ -6181,6 +6527,7 @@ priv fn pr_finalize_std_frame_preview(
     rt: PassGraphRuntime,
     preserve_explicit_angles: bool,
     use_f64_cam: bool,
+    preserve_eye_smooth: bool,
     mut std_frame: gpu.StdUniformFrame,
 ) -> (f32, f32, f32, f32) {
     pr_sanitize_std_frame(mut std_frame, rt.view_w, rt.view_h)
@@ -6197,8 +6544,18 @@ priv fn pr_finalize_std_frame_preview(
         std_frame.frame_time_counter = next_elapsed_out
     }
     let next_wet: f32 = std_frame.wetness
-    let next_eye_b: f32 = std_frame.eye_brightness_smooth[0].to_f32()
-    let next_eye_s: f32 = std_frame.eye_brightness_smooth[1].to_f32()
+    let has_explicit_eye_smooth: bool = preserve_eye_smooth
+        && (std_frame.eye_brightness_smooth[0] != 0i32 || std_frame.eye_brightness_smooth[1] != 0i32)
+    let next_eye_b: f32 = if has_explicit_eye_smooth {
+        std_frame.eye_brightness_smooth[0].to_f32()
+    } else {
+        std_frame.eye_brightness[0].to_f32()
+    }
+    let next_eye_s: f32 = if has_explicit_eye_smooth {
+        std_frame.eye_brightness_smooth[1].to_f32()
+    } else {
+        std_frame.eye_brightness[1].to_f32()
+    }
     if rt.has_prev_frame {
         if pr_is_identity_mat4(std_frame.gbuffer_previous_model_view) {
             std_frame.gbuffer_previous_model_view = rt.prev_mv
@@ -6212,16 +6569,27 @@ priv fn pr_finalize_std_frame_preview(
         if std.f32.abs(std_frame.wetness - std_frame.rain_strength) < 1.0e-5f32 {
             std_frame.wetness = next_wet
         }
-        next_eye_b = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
-        next_eye_s = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
-        if std_frame.eye_brightness_smooth[0] == std_frame.eye_brightness[0]
-            && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
-        {
-            std_frame.eye_brightness_smooth = [
-                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_b + 0.5f32))),
-                pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_s + 0.5f32))),
-            ]
+        if !preserve_eye_smooth {
+            next_eye_b = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
+            next_eye_s = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
+            if std_frame.eye_brightness_smooth[0] == std_frame.eye_brightness[0]
+                && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
+            {
+                std_frame.eye_brightness_smooth = [
+                    pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_b + 0.5f32))),
+                    pr_clamp_light_i32(pr_f32_to_i32_sat(std.f32.floor(next_eye_s + 0.5f32))),
+                ]
+            }
+        } else {
+            next_eye_b = std_frame.eye_brightness_smooth[0].to_f32()
+            next_eye_s = std_frame.eye_brightness_smooth[1].to_f32()
         }
+    } else if !preserve_eye_smooth
+        && std_frame.eye_brightness_smooth[0] == 0i32
+        && std_frame.eye_brightness_smooth[1] == 0i32
+        && (std_frame.eye_brightness[0] != 0i32 || std_frame.eye_brightness[1] != 0i32)
+    {
+        std_frame.eye_brightness_smooth = [std_frame.eye_brightness[0], std_frame.eye_brightness[1]]
     }
     let cam_x64: f64 = if use_f64_cam && std.f64.is_finite(std_frame.camera_position_f64[0]) {
         std_frame.camera_position_f64[0]
@@ -6380,17 +6748,14 @@ pub fn PassGraphRuntime.execute_with_targets(
     host_geometry_bound: bool,
 ) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !gl_api.GlDispatch.ready() {
-        rt.host_shadow_bound = false
-        rt.host_gbuffers_bound = false
-        rt.cu_eval_done_frame = false
-        pr_clear_geom_uploaded_frame(mut rt)
-        pr_finish_cu_frame(rt.cu_state_handle, false)
-        pr_sync_cu_from_box(mut rt)
+        pr_clear_per_frame_rt_state(mut rt, false)
         pr_reset_gate_per_frame(rt.stage_gate_handle)
         return false
     }
     let gate_h: u64 = rt.stage_gate_handle
-    let pre_gbuf_done: bool = pr_gate_read(gate_h).pre_gbuf_done
+    let gate_snap: PrStageGate = pr_gate_read(gate_h)
+    let pre_gbuf_done: bool = gate_snap.pre_gbuf_done
+    let deferred_done: bool = gate_snap.deferred_done
     pr_sync_from_gate(mut rt)
     defer pr_reset_gate_per_frame(gate_h)
     gl_api.GlDispatch.save_state()
@@ -6420,8 +6785,12 @@ pub fn PassGraphRuntime.execute_with_targets(
         pr_merge_host_frame_over_unpopulated_msfu(mut std_frame, uniforms)
         rt.msfu_geom_uploaded = false
     }
+    let prev_elapsed: f32 = rt.elapsed_time_sec
+    let prev_wet: f32 = rt.smooth_wetness
+    let prev_eye_b: f32 = rt.smooth_eye_block
+    let prev_eye_s: f32 = rt.smooth_eye_sky
     let (next_elapsed, next_wet, next_eye_b, next_eye_s): (f32, f32, f32, f32) =
-        pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, mut std_frame)
+        pr_finalize_std_frame_preview(rt, from_msfu, from_msfu, from_msfu, mut std_frame)
     rt.elapsed_time_sec = next_elapsed
     rt.smooth_wetness = next_wet
     rt.smooth_eye_block = next_eye_b
@@ -6432,12 +6801,11 @@ pub fn PassGraphRuntime.execute_with_targets(
     let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(std_frame)
     if !gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT) {
         rt.last_error = "failed to upload IrisUniforms UBO"
-        rt.host_shadow_bound = false
-        rt.host_gbuffers_bound = false
-        rt.cu_eval_done_frame = false
-        pr_clear_geom_uploaded_frame(mut rt)
-        pr_finish_cu_frame(rt.cu_state_handle, false)
-        pr_sync_cu_from_box(mut rt)
+        rt.elapsed_time_sec = prev_elapsed
+        rt.smooth_wetness = prev_wet
+        rt.smooth_eye_block = prev_eye_b
+        rt.smooth_eye_sky = prev_eye_s
+        pr_clear_per_frame_rt_state(mut rt, false)
         return false
     }
     if rt.std_ubo != 0u32 {
@@ -6467,10 +6835,20 @@ pub fn PassGraphRuntime.execute_with_targets(
     let did_host_seed: bool = false
     let did_initial_aux_clear: bool = false
     if !geom_done && !rt.aux_cleared_once && !pre_gbuf_done {
+        let expected0: u16 = gpu.TargetPool.aux_clear_todo_mask(rt.pool, rt.colortex_clear, 1u16, true)
         let cleared0: u16 = gpu.TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, 1u16, true)
         let cm0: u16 = cleared0 & rt.mipmaps.colortex_mask
         rt.dirty_mip_main = rt.dirty_mip_main | cm0
         rt.dirty_mip_alt = rt.dirty_mip_alt | cm0
+        if (cleared0 & expected0) != expected0 {
+            rt.last_error = "failed to clear auxiliary colortex targets"
+            rt.elapsed_time_sec = prev_elapsed
+            rt.smooth_wetness = prev_wet
+            rt.smooth_eye_block = prev_eye_b
+            rt.smooth_eye_sky = prev_eye_s
+            pr_clear_per_frame_rt_state(mut rt, false)
+            return false
+        }
         rt.aux_cleared_once = true
         pr_mark_gate_aux_cleared(gate_h)
         did_initial_aux_clear = true
@@ -6485,6 +6863,10 @@ pub fn PassGraphRuntime.execute_with_targets(
             let pkind: glsl.PassKind = rt.passes[i].kind
             // Gate pre-gbuffer passes strictly on PrStageGate.pre_gbuf_done; geom_done governs host seeding.
             if pre_gbuf_done && (pkind == .ShadowComp || pkind == .Prepare) {
+                i += 1u64
+                continue
+            }
+            if deferred_done && pkind == .Deferred {
                 i += 1u64
                 continue
             }
@@ -6551,15 +6933,28 @@ pub fn PassGraphRuntime.execute_with_targets(
                 rt.last_seeded_color = sc || seeded_c0
                 rt.last_seeded_depth = d_blits > 0u32
                 if !did_initial_aux_clear && !pre_gbuf_done {
+                    let aux_skip: u16 = pre_seed_written_mask | 1u16
+                    let expected_f: u16 = gpu.TargetPool.aux_clear_todo_mask(rt.pool, rt.colortex_clear, aux_skip, false)
                     let cleared_f: u16 = gpu.TargetPool.clear_aux_colortex(
                         mut rt.pool,
                         rt.colortex_clear,
-                        pre_seed_written_mask | 1u16,
+                        aux_skip,
                         false,
                     )
                     let cmf: u16 = cleared_f & rt.mipmaps.colortex_mask
                     rt.dirty_mip_main = rt.dirty_mip_main | cmf
                     rt.dirty_mip_alt = rt.dirty_mip_alt | cmf
+                    if (cleared_f & expected_f) != expected_f {
+                        unbind_active_shadow_samplers(mut active_shadow_mask, mut rt.scratch_layout_units)
+                        gl_api.GlDispatch.use_program(0u32)
+                        rt.last_error = "failed to clear auxiliary colortex targets"
+                        rt.elapsed_time_sec = prev_elapsed
+                        rt.smooth_wetness = prev_wet
+                        rt.smooth_eye_block = prev_eye_b
+                        rt.smooth_eye_sky = prev_eye_s
+                        pr_clear_per_frame_rt_state(mut rt, false)
+                        return false
+                    }
                 }
                 did_host_seed = true
             }
@@ -6728,6 +7123,8 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.has_prev_frame = true
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    rt.shadow_bound_msfu_epoch = 0u64
+    rt.shadow_bound_geom_seq = 0u64
     rt.cu_eval_done_frame = false
     pr_clear_geom_uploaded_frame(mut rt)
     pr_finish_cu_frame(rt.cu_state_handle, true)

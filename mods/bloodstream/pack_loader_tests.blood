@@ -4032,6 +4032,8 @@ priv const PL_SPY_DRAW_FS: u8 = 2u8
 priv const PL_SPY_BLIT_COLOR: u8 = 3u8
 priv const PL_SPY_BIND_FBO: u8 = 4u8
 priv const PL_SPY_USE_PROGRAM: u8 = 5u8
+priv const PL_SPY_BIND_TEX2D: u8 = 6u8
+priv const PL_SPY_BIND_SAMPLER: u8 = 7u8
 
 @derive(Copy, Eq)
 priv struct PlSpyEvent {
@@ -4043,12 +4045,14 @@ priv struct PlSpyEvent {
 priv struct PlSpyState {
     priv events: Vec<PlSpyEvent>
     priv fail_vsh_substr: str
+    priv fail_fbo_tex: u32
 }
 
 priv fn pl_spy_new() -> std.sync.Shared<std.sync.Mutex<PlSpyState>> {
     std.sync.Shared.new_mutex<PlSpyState>(PlSpyState {
         events: Vec.new<PlSpyEvent>(),
         fail_vsh_substr: "",
+        fail_fbo_tex: 0u32,
     })
 }
 
@@ -4257,14 +4261,40 @@ priv layer PlSpyGl(
     fn create_tex2d_array(w: i32, h: i32, layers: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_tex2d_array(w, h, layers, internal_fmt, fmt, ty, filter, wrap) } }
     fn upload_tex2d_array_layer(tex: u32, layer: i32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.upload_tex2d_array_layer(tex, layer, w, h, fmt, ty, pixels) } }
     fn copy_fbo_to_tex2d_array_layer(src_fbo: u32, sx: i32, sy: i32, dst_tex_array: u32, layer: i32, dx: i32, dy: i32, w: i32, h: i32) -> i32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.copy_fbo_to_tex2d_array_layer(src_fbo, sx, sy, dst_tex_array, layer, dx, dy, w, h) } }
-    fn bind_tex2d(unit: u32, tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d(unit, tex) } }
+    fn bind_tex2d(unit: u32, tex: u32) {
+        pl_spy_push(spy, PL_SPY_BIND_TEX2D, unit, tex)
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d(unit, tex) }
+    }
     fn bind_tex2d_array(unit: u32, tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_tex2d_array(unit, tex) } }
     fn delete_tex2d(tex: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_tex2d(tex) } }
     fn create_shadow_sampler(compare_pcf: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_shadow_sampler(compare_pcf) } }
     fn delete_sampler(sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.delete_sampler(sampler) } }
-    fn bind_sampler_unit(unit: u32, sampler: u32) { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_sampler_unit(unit, sampler) } }
-    fn create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_fbo(color0, color1, color2, depth) } }
-    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 { provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mrt_fbo(color_tex, depth_tex, is_depth_stencil) } }
+    fn bind_sampler_unit(unit: u32, sampler: u32) {
+        pl_spy_push(spy, PL_SPY_BIND_SAMPLER, unit, sampler)
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_sampler_unit(unit, sampler) }
+    }
+    fn create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 {
+        let blocked: bool = std.sync.Shared.with_mutex<PlSpyState, bool>(spy, |mut st: PlSpyState| -> bool {
+            st.fail_fbo_tex != 0u32 && (color0 == st.fail_fbo_tex || color1 == st.fail_fbo_tex || color2 == st.fail_fbo_tex)
+        })
+        if blocked {
+            return 0u32
+        }
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_fbo(color0, color1, color2, depth) }
+    }
+    fn create_mrt_fbo(color_tex: [u32], depth_tex: u32, is_depth_stencil: i32) -> u32 {
+        let fail_tex: u32 = std.sync.Shared.with_mutex<PlSpyState, u32>(spy, |mut st: PlSpyState| -> u32 { st.fail_fbo_tex })
+        if fail_tex != 0u32 {
+            let ci: u64 = 0u64
+            while ci < color_tex.len() {
+                if color_tex[ci] == fail_tex {
+                    return 0u32
+                }
+                ci += 1u64
+            }
+        }
+        provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.create_mrt_fbo(color_tex, depth_tex, is_depth_stencil) }
+    }
     fn bind_fbo(fbo: u32, w: i32, h: i32) {
         pl_spy_push(spy, PL_SPY_BIND_FBO, fbo, 0u32)
         provide { gl_api.MockGlDispatch(s) } { gl_api.GlDispatch.bind_fbo(fbo, w, h) }
@@ -5023,6 +5053,865 @@ test "standalone geometry uniform upload is retained for prepare until completio
         assert pl_count_int_upload(s, 200i32 + p_prep, 320i32) == 1u64
         assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
         assert PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+@budget(max_heap_allocs: 0)
+priv fn pl_zero_alloc_reset_frame_gate(mut rt: PassGraphRuntime) {
+    reset_frame_gate(mut rt)
+}
+
+priv fn pl_inspect_cu_state(rt: PassGraphRuntime) -> (bool, f32, f32, f32, f32, bool) {
+    if rt.cu_state_handle == 0u64 {
+        return (false, 0.0f32, 0.0f32, 0.0f32, 0.0f32, false)
+    }
+    match std.hot.try_box_claim<PrCuState>(rt.cu_state_handle) {
+        .Claimed { value } => {
+            let has_ev: bool = value.has_eval_frame
+            let v0: f32 = if value.vals.len() > 0u64 { value.vals[0u64][0u64] } else { -1.0f32 }
+            let pv0: f32 = if value.provisional_vals.len() > 0u64 { value.provisional_vals[0u64][0u64] } else { -1.0f32 }
+            let sm0: f32 = if value.smooth_vals.len() > 0u64 { value.smooth_vals[0u64] } else { -1.0f32 }
+            let sc0: f32 = if value.scratch_smooth_vals.len() > 0u64 { value.scratch_smooth_vals[0u64] } else { -1.0f32 }
+            let sci0: bool = value.scratch_smooth_inited.len() > 0u64 && value.scratch_smooth_inited[0u64]
+            let _: Option<PrCuState> = std.hot.try_box_put<PrCuState>(rt.cu_state_handle, move value)
+            (has_ev, v0, pv0, sm0, sc0, sci0)
+        }
+        .Busy => (false, -2.0f32, -2.0f32, -2.0f32, -2.0f32, false),
+        .Invalid => (false, -3.0f32, -3.0f32, -3.0f32, -3.0f32, false),
+    }
+}
+
+priv fn pl_call_log_len(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut ms: gl_api.MockGlState| -> u64 {
+        ms.call_log.len()
+    })
+}
+
+priv fn pl_clear_mock_logs(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+        ms.call_log.clear()
+        ms.uniform_uploads.clear()
+    })
+}
+
+priv fn pl_spy_has_event(
+    spy: view std.sync.Shared<std.sync.Mutex<PlSpyState>>,
+    tag: u8,
+    a: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<PlSpyState, bool>(spy, |mut st: PlSpyState| -> bool {
+        let i: u64 = 0u64
+        while i < st.events.len() {
+            if st.events[i].tag == tag && st.events[i].a == a {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "reset_frame_gate and begin_gbuffer_frame recover after aborted frames without duplicate same-frame runs" {
+    let empty_rt: PassGraphRuntime = PassGraphRuntime.new()
+    pl_zero_alloc_reset_frame_gate(mut empty_rt)
+    assert !empty_rt.ready && !empty_rt.host_shadow_bound && !empty_rt.host_gbuffers_bound
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("uniform.float.wtCu = worldTime\n")
+    props.push_str("uniform.float.smTime = smooth(1, worldTime, 1.0, 1.0)\n")
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+    let v_lit: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_MultiTexCoord0 * 0.0 + gl_Color * 0.0; }\n"
+    let f_use: str = "#version 120\nuniform int worldTime;\nuniform float wtCu;\nuniform float smTime;\nvoid main() { gl_FragData[0] = vec4(float(worldTime) * 0.0 + wtCu, smTime, 0.0, 1.0); }\n"
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    pl_add_text(mut w, "shaders/prepare.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 120\n${db1}\nuniform int worldTime;\nuniform float wtCu;\nuniform float smTime;\nvoid main() { gl_FragData[0] = vec4(float(worldTime) * 0.0 + wtCu, smTime, 0.0, 1.0); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_textured_lit.vsh", v_lit, false)
+    pl_add_text(mut w, "shaders/gbuffers_textured_lit.fsh", f_use, false)
+    pl_add_text(mut w, "shaders/gbuffers_water.vsh", v_lit, false)
+    pl_add_text(mut w, "shaders/gbuffers_water.fsh", f_use, false)
+    pl_add_text(mut w, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/final.fsh", f_use, false)
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("AbortGate", "shaderpacks/AbortGate.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 128u32 {
+        let base: i32 = pid.to_i32()
+        gl_api.mock_gl_set_uniform_loc(s, pid, "worldTime", 200i32 + base)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "wtCu", 600i32 + base)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "smTime", 800i32 + base)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    let mv: math.M4 = math.m4_translate(math.v3(1.0f32, 2.0f32, 3.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    let id_mats: [math.M4; 8] = [math.m4_identity(); 8]
+
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert rt.gbuffer_ready
+        let p_prep: i32 = PassGraphRuntime.find_pass_program(rt, "prepare").to_i32()
+        let p_fin: i32 = PassGraphRuntime.find_pass_program(rt, "final").to_i32()
+        assert p_prep > 0i32 && p_fin > 0i32
+
+        // Provisional default-frame preamble (no commit yet): duplicate call is a no-op,
+        // and reset_frame_gate clears provisional buffers while keeping aux_cleared_once.
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 2u64
+        let cc0: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) == cc0
+        let cu_prov = pl_inspect_cu_state(rt)
+        assert !cu_prov.0 && cu_prov.5
+        let gen0: u64 = pr_gate_read(rt.stage_gate_handle).frame_gen
+        pl_zero_alloc_reset_frame_gate(mut rt)
+        let g_after0: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+        assert !g_after0.pre_gbuf_done && g_after0.aux_cleared_once && g_after0.frame_gen != gen0
+        let cu_cleared = pl_inspect_cu_state(rt)
+        assert !cu_cleared.0 && std.f32.abs(cu_cleared.2) < 1.0e-5f32 && !cu_cleared.5
+
+        // Frame 1: complete execution at worldTime 100 commits wtCu = 100 and smTime = 100.
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        let u1: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u1.gbuffer_model_view = mv
+        u1.gbuffer_projection = proj
+        u1.world_time = 100i32
+        u1.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u1, 1u32, 0u32, 0u32, true)
+        assert rt.last_passes_executed == 1u32
+
+        // Frame 2: upload worldTime 500, run begin_gbuffer_frame twice (same frame -> 1 draw),
+        // mark shadow/gbuffer bound, copy depthtex1, then abort without execute_with_targets.
+        let sf2: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf2.gbuffer_model_view = mv
+        sf2.gbuffer_projection = proj
+        sf2.world_time = 500i32
+        sf2.frame_counter = 2i32
+        sf2.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf2, id_mats) > 0u32
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 500i32) == 1u64
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_water")
+        PassGraphRuntime.mark_shadow_bound(mut rt)
+        PassGraphRuntime.mark_gbuffers_bound(mut rt)
+        assert pr_gate_read(rt.stage_gate_handle).depthtex1_copied
+        let gen2: u64 = pr_gate_read(rt.stage_gate_handle).frame_gen
+
+        // Explicit reset_frame_gate discards frame 2 and restores committed frame 1 state (100).
+        pl_zero_alloc_reset_frame_gate(mut rt)
+        let g2: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+        assert !g2.pre_gbuf_done && !g2.depthtex1_copied && !g2.custom_uniforms_eval_done
+        assert g2.aux_cleared_once && g2.frame_gen != gen2
+        assert !rt.host_shadow_bound && !rt.host_gbuffers_bound && !rt.cu_eval_done_frame
+        assert !rt.msfu_pending && !rt.msfu_geom_uploaded && rt.geom_uploaded_frame.is_none()
+        let cu2 = pl_inspect_cu_state(rt)
+        assert !cu2.0
+        assert std.f32.abs(cu2.1 - 100.0f32) < 1.0e-5f32
+        assert std.f32.abs(cu2.2 - 100.0f32) < 1.0e-5f32
+        assert std.f32.abs(cu2.3 - 100.0f32) < 1.0e-3f32
+        assert std.f32.abs(cu2.4 - 100.0f32) < 1.0e-3f32
+
+        // Frame 3: Prepare re-runs once, smoothing steps from committed 100 (not aborted 500),
+        // and cleared host_gbuffers_bound allows host color seeding when host_geometry_bound = false.
+        let exp_f3: f32 = pr_smooth_toward(100.0f32, 200.0f32, 1.0f32, 1.0f32)
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 100i32) == 1u64
+        let u3: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u3.gbuffer_model_view = mv
+        u3.gbuffer_projection = proj
+        u3.world_time = 200i32
+        u3.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u3, 1u32, 700u32, 701u32, false)
+        assert rt.last_passes_executed == 1u32
+        assert rt.last_seeded_color
+        assert std.f32.abs((pl_last_float_upload(s, 800i32 + p_fin) ?? -1.0f32) - exp_f3) < 1.0e-2f32
+
+        // Frame 4 -> abort -> Frame 5: begin_gbuffer_frame auto-detects newer standalone upload
+        // without calling reset_frame_gate, preserves sf5 (300), and steps from exp_f3.
+        let sf4: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf4.gbuffer_model_view = mv
+        sf4.gbuffer_projection = proj
+        sf4.world_time = 900i32
+        sf4.frame_counter = 10i32
+        sf4.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf4, id_mats) > 0u32
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_water")
+        PassGraphRuntime.mark_shadow_bound(mut rt)
+        PassGraphRuntime.mark_gbuffers_bound(mut rt)
+
+        let exp_f5: f32 = pr_smooth_toward(exp_f3, 300.0f32, 1.0f32, 1.0f32)
+        let sf5: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf5.gbuffer_model_view = mv
+        sf5.gbuffer_projection = proj
+        sf5.world_time = 300i32
+        sf5.frame_counter = 11i32
+        sf5.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf5, id_mats) > 0u32
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 2u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 300i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 300.0f32) < 1.0e-5f32
+        assert std.f32.abs((pl_last_float_upload(s, 800i32 + p_prep) ?? -1.0f32) - exp_f5) < 1.0e-2f32
+        assert !rt.host_gbuffers_bound && !rt.host_shadow_bound
+        assert !pr_gate_read(rt.stage_gate_handle).depthtex1_copied
+        // Second call within frame 5 must NOT re-run Prepare.
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        let u5: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u5.gbuffer_model_view = mv
+        u5.gbuffer_projection = proj
+        u5.world_time = 300i32
+        u5.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u5, 1u32, 0u32, 0u32, true)
+        assert rt.last_passes_executed == 1u32
+
+        // Frame 6 (MSFU 1100) -> abort -> Frame 7 (MSFU 400): auto-resets and runs Prepare with 400.
+        let sf6: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf6.gbuffer_model_view = mv
+        sf6.gbuffer_projection = proj
+        sf6.world_time = 1100i32
+        sf6.frame_counter = 20i32
+        sf6.frame_time = 1.0f32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf6))
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        // Duplicate call in frame 6 does not reset.
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 0u64
+
+        let sf7: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf7.gbuffer_model_view = mv
+        sf7.gbuffer_projection = proj
+        sf7.world_time = 400i32
+        sf7.frame_counter = 21i32
+        sf7.frame_time = 1.0f32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf7))
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 400i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 400.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+
+        // Frame 7 aborts -> Frame 8 (standalone upload 500): stale MSFU 400 is cleared, 500 runs.
+        let sf8: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf8.gbuffer_model_view = mv
+        sf8.gbuffer_projection = proj
+        sf8.world_time = 500i32
+        sf8.frame_counter = 22i32
+        sf8.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf8, id_mats) > 0u32
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert !rt.msfu_pending
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 500i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 500.0f32) < 1.0e-5f32
+
+        // Frame 8 aborts -> Frame 9: shadow bound after Frame 9 upload is preserved across auto-reset.
+        let sf9: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf9.gbuffer_model_view = mv
+        sf9.gbuffer_projection = proj
+        sf9.world_time = 600i32
+        sf9.frame_counter = 23i32
+        sf9.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf9, id_mats) > 0u32
+        PassGraphRuntime.mark_shadow_bound(mut rt)
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert rt.host_shadow_bound
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 600i32) == 1u64
+
+        // Frame 9 aborts -> Frame 10: repeated upload with identical frame fields still recovers.
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf9, id_mats) > 0u32
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert !rt.host_shadow_bound
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+
+        // Frame 10 aborts -> Frame 11: immediate GPU MSFU (700) triggers auto-reset cleanly
+        // without re-uploading geometry matrices that were just uploaded.
+        let sf11: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf11.gbuffer_model_view = mv
+        sf11.gbuffer_projection = proj
+        sf11.world_time = 700i32
+        sf11.frame_counter = 24i32
+        sf11.frame_time = 1.0f32
+        assert pr_apply_msfu_bytes_gpu(mut rt, pl_build_msfu_packet(sf11))
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 700i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 700.0f32) < 1.0e-5f32
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.UniformMat4fv) == 0u64
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "PassGraphRuntime destroy and re-init reset GL bindings and runtime fields across pack switch" {
+    let wa: zip.ZipWriter = zip.ZipWriter.new()
+    let props_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    props_a.push_str("uniform.float.smTime = smooth(1, worldTime, 10.0, 10.0)\n")
+    pl_add_text(mut wa, "shaders/shaders.properties", std.text.from_utf8_lossy(props_a.view_of()), true)
+    let v_lit_a: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() {\n    vec2 uv = gl_MultiTexCoord0.xy;\n    vec2 lm = gl_MultiTexCoord1.xy / 240.0;\n    ivec2 ov = vaUV1;\n    gl_Position = ftransform() + vec4(uv, lm) * 0.0 + vec4(vec2(ov), 0.0, 0.0) * 0.0 + gl_Color * 0.0 + vec4(gl_Normal + mc_Entity.xyz, 0.0) * 0.0;\n}\n"
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db01: str = pl_block_comment("DRAWBUFFERS:01")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    pl_add_text(mut wa, "shaders/shadow.vsh", v_lit_a, false)
+    pl_add_text(mut wa, "shaders/shadow.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+    pl_add_text(mut wa, "shaders/gbuffers_textured_lit.vsh", v_lit_a, false)
+    pl_add_text(mut wa, "shaders/gbuffers_textured_lit.fsh", "#version 120\nconst bool colortex1Clear = false;\n${db01}\nuniform sampler2D noisetex;\nuniform float smTime;\nvoid main() { gl_FragData[0] = vec4(smTime, 0.0, 0.0, 1.0) + texture2D(noisetex, vec2(0.5)) * 0.0; gl_FragData[1] = vec4(0.5); }\n", false)
+    pl_add_text(mut wa, "shaders/composite.vsh", v_fs, false)
+    pl_add_text(mut wa, "shaders/composite.fsh", "#version 330 core\n${db0}\nlayout(binding = 5) uniform sampler2D shadowtex0;\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nout vec4 fragColor;\nvoid main() { fragColor = texelFetch(colortex0, ivec2(0), 0) + texelFetch(colortex1, ivec2(0), 0) + texelFetch(shadowtex0, ivec2(0), 0); }\n", false)
+    pl_add_text(mut wa, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut wa, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nuniform float smTime;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)) + vec4(smTime * 0.0); }\n", false)
+    let raw_a: Vec<u8> = wa.finish()
+
+    let wb: zip.ZipWriter = zip.ZipWriter.new()
+    let props_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    props_b.push_str("uniform.float.smTime = smooth(1, worldTime, 10.0, 10.0)\n")
+    pl_add_text(mut wb, "shaders/shaders.properties", std.text.from_utf8_lossy(props_b.view_of()), true)
+    pl_add_text(mut wb, "shaders/gbuffers_terrain.vsh", v_fs, false)
+    pl_add_text(mut wb, "shaders/gbuffers_terrain.fsh", "#version 120\n${db0}\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+    pl_add_text(mut wb, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut wb, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nuniform float smTime;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)) + vec4(smTime * 0.0); }\n", false)
+    let raw_b: Vec<u8> = wb.finish()
+
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp_a: CompiledZipPack = match compile_zip_pack("PackAlpha", "shaderpacks/PackAlpha.zip", raw_a.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let cp_b: CompiledZipPack = match compile_zip_pack("PackBeta", "shaderpacks/PackBeta.zip", raw_b.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let spy = pl_spy_new()
+    defer std.sync.Shared.release_mutex<PlSpyState>(move spy)
+    let pid: u32 = 1u32
+    while pid <= 256u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "smTime", 900i32 + pid.to_i32())
+        pid += 1u32
+    }
+    // Fail the optional NewEntity variant during PackAlpha init so failed_geom_layout_variants is populated.
+    std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| {
+        ps.fail_vsh_substr = "layout(location = 3) in ivec2 aOverlay;"
+    })
+
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    let mv: math.M4 = math.m4_translate(math.v3(1.0f32, 2.0f32, 3.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    let id_mats: [math.M4; 8] = [math.m4_identity(); 8]
+
+    provide { PlSpyGl(s, spy) } {
+        assert PassGraphRuntime.init(mut rt, cp_a, 320u32, 180u32) is .Ok(_)
+        assert rt.ready && rt.gbuffer_ready
+        assert rt.failed_geom_layout_variants.len() > 0u64
+
+        let u_a: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u_a.gbuffer_model_view = mv
+        u_a.gbuffer_projection = proj
+        u_a.world_time = 8000i32
+        u_a.rain_strength = 1.0f32
+        u_a.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u_a, 1u32, 0u32, 0u32, false)
+        assert PassGraphRuntime.execute_with_targets(mut rt, u_a, 1u32, 0u32, 0u32, false)
+        assert rt.frames_executed == 2u64
+        assert rt.last_host_iris.is_some()
+        assert rt.aux_cleared_once
+        assert rt.has_prev_frame
+        assert rt.smooth_wetness > 0.0f32
+        assert rt.elapsed_time_sec > 0.0f32
+
+        // Stage pending MSFU (with non-zero dimension), standalone upload, and aborted-frame bindings.
+        let sf_a: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf_a.gbuffer_model_view = mv
+        sf_a.gbuffer_projection = proj
+        sf_a.world_time = 9000i32
+        sf_a.dimension_id = -1i32
+        let pkt_a: [u8; 992] = pl_build_msfu_packet(sf_a)
+        assert pr_apply_msfu_bytes_gpu(mut rt, pkt_a)
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf_a, id_mats) > 0u32
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_terrain")
+        PassGraphRuntime.mark_shadow_bound(mut rt)
+        PassGraphRuntime.mark_gbuffers_bound(mut rt)
+
+        // Bind external sentinel FBO, program, sampler, and viewport so we prove explicit
+        // unbind calls (not only delete_* side effects) reset them without changing viewport.
+        gl_api.GlDispatch.viewport(0i32, 0i32, 640i32, 360i32)
+        gl_api.GlDispatch.bind_fbo(9999u32, 0i32, 0i32)
+        gl_api.GlDispatch.use_program(9999u32)
+        gl_api.GlDispatch.bind_sampler_unit(5u32, rt.shadow_sampler_raw)
+        gl_api.GlDispatch.set_blend(1i32, 1u32, 1u32, 1u32, 1u32)
+        let _: i32 = gl_api.GlDispatch.set_draw_buffer_blend(2u32, 1i32, 1u32, 1u32, 1u32, 1u32)
+        pl_clear_mock_logs(s)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.draw_buffer_blends.clear() })
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+
+        PassGraphRuntime.destroy(mut rt)
+
+        assert pl_bound_fbo(s) == 0u32
+        assert pl_bound_prog(s) == 0u32
+        let vp_and_samp_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let blends_ok: bool = ms.draw_buffer_blends.len() == 8u64 && !ms.blend_enabled
+            let bi: u64 = 0u64
+            while bi < ms.draw_buffer_blends.len() {
+                if ms.draw_buffer_blends[bi].buf_slot != bi.to_u32() || ms.draw_buffer_blends[bi].enabled {
+                    blends_ok = false
+                }
+                bi += 1u64
+            }
+            ms.viewport_w == 640i32 && ms.bound_samplers[5u64] == 0u32 && blends_ok
+        })
+        assert vp_and_samp_ok
+        assert pl_spy_has_event(spy, PL_SPY_BIND_FBO, 0u32)
+        assert pl_spy_has_event(spy, PL_SPY_USE_PROGRAM, 0u32)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BindFbo) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.UseProgram) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BindTex2d) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BindSamplerUnit) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BindUboBase) >= 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.SetDrawBufferBlend) == 8u64
+
+        assert !rt.ready && rt.pack_id.is_empty() && rt.target_version == 0u16
+        assert rt.view_w == 0u32 && rt.view_h == 0u32
+        assert rt.frames_executed == 0u64 && rt.last_passes_executed == 0u32
+        assert !rt.last_seeded_color && !rt.last_seeded_depth
+        assert !rt.host_shadow_bound && !rt.host_gbuffers_bound
+        assert !rt.aux_cleared_once && !rt.has_prev_frame
+        assert rt.smooth_wetness == 0.0f32 && rt.elapsed_time_sec == 0.0f32
+        assert rt.last_flip_state == 0u16
+        assert rt.passes.len() == 0u64 && rt.geom_layout_variants.len() == 0u64
+        assert rt.failed_geom_layout_variants.len() == 0u64
+        assert rt.last_host_iris.is_none() && rt.msfu_frame.is_none()
+        assert !rt.msfu_pending && !rt.msfu_geom_uploaded && rt.msfu_epoch == 0u64
+        assert rt.geom_uploaded_frame.is_none() && rt.geom_uploaded_frame_gen == 0u64
+        assert rt.geom_upload_seq == 0u64 && rt.shadow_bound_msfu_epoch == 0u64 && rt.shadow_bound_geom_seq == 0u64
+        assert rt.dimension_id == 0i32
+        assert rt.smooth_ids.len() == 0u64 && rt.smooth_vals.len() == 0u64 && rt.smooth_inited.len() == 0u64
+        assert rt.stage_gate_handle == 0u64 && rt.cu_state_handle == 0u64 && !rt.cu_eval_done_frame
+        assert rt.noise_tex == 0u32 && rt.std_ubo == 0u32 && rt.fs_vao == 0u32
+        assert rt.shadow_sampler_pcf == 0u32 && rt.shadow_sampler_raw == 0u32
+        assert rt.pool.allocated_main_mask == 0u16 && rt.pool.allocated_alt_mask == 0u16
+        assert rt.pool.allocated_depth_mask == 0u8 && rt.pool.allocated_shadow_mask == 0u8
+        assert rt.pool.vram_bytes == 0u64 && rt.pool.iris_ubo == 0u32
+        let si: u64 = 0u64
+        while si < 27u64 {
+            assert rt.stage_programs[si] == 0u32 && rt.stage_fbos[si] == 0u32
+            assert rt.resolved_stage_programs[si] == 0u32 && rt.resolved_stage_fbos[si] == 0u32
+            assert rt.resolved_stage_pass_idx[si] == -1i32
+            si += 1u64
+        }
+        assert rt.gbuffers_enabled
+        assert gl_api.mock_gl_is_clean(s)
+
+        // Second destroy on an already-destroyed runtime emits zero GL calls.
+        let len_before_dup: u64 = pl_call_log_len(s)
+        PassGraphRuntime.destroy(mut rt)
+        assert pl_call_log_len(s) == len_before_dup
+
+        // Re-init with PackBeta: no leaked smoothing, history, failed variants, or frame count.
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| {
+            ps.fail_vsh_substr = ""
+        })
+        assert PassGraphRuntime.init(mut rt, cp_b, 400u32, 200u32) is .Ok(_)
+        assert rt.ready && rt.frames_executed == 0u64
+        assert rt.failed_geom_layout_variants.len() == 0u64
+        assert rt.last_host_iris.is_none() && rt.msfu_frame.is_none()
+        assert rt.dimension_id == 0i32 && rt.smooth_wetness == 0.0f32 && rt.elapsed_time_sec == 0.0f32
+        let p_fin_b: i32 = PassGraphRuntime.find_pass_program(rt, "final").to_i32()
+        assert p_fin_b > 0i32
+        let u_b: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u_b.gbuffer_model_view = mv
+        u_b.gbuffer_projection = proj
+        u_b.world_time = 200i32
+        u_b.frame_time = 1.0f32
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.execute_with_targets(mut rt, u_b, 1u32, 0u32, 0u32, true)
+        assert rt.frames_executed == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 900i32 + p_fin_b) ?? -1.0f32) - 200.0f32) < 1.0e-3f32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+test "execute_with_targets aborts and retries when auxiliary colortex alt FBO clear fails" {
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+
+    // Pack 1: colortex1Clear = false with feedback read/write so both main and alt sides are allocated.
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w1, "shaders/composite.vsh", v_fs, false)
+    pl_add_text(mut w1, "shaders/composite.fsh", "#version 120\nconst bool colortex1Clear = false;\n${db1}\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)) + texture2D(colortex1, vec2(0.5)); }\n", false)
+    pl_add_text(mut w1, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w1, "shaders/final.fsh", "#version 120\n${db0}\nuniform sampler2D colortex1;\nvoid main() { gl_FragColor = texture2D(colortex1, vec2(0.5)); }\n", false)
+    let raw1: Vec<u8> = w1.finish()
+
+    // Pack 2: colortex1Clear = true with feedback read/write to exercise the per-frame post-seed clear site.
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut w2, "shaders/composite.vsh", v_fs, false)
+    pl_add_text(mut w2, "shaders/composite.fsh", "#version 120\n${db1}\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)) + texture2D(colortex1, vec2(0.5)); }\n", false)
+    pl_add_text(mut w2, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w2, "shaders/final.fsh", "#version 120\n${db0}\nuniform sampler2D colortex1;\nvoid main() { gl_FragColor = texture2D(colortex1, vec2(0.5)); }\n", false)
+    let raw2: Vec<u8> = w2.finish()
+
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp1: CompiledZipPack = match compile_zip_pack("AuxClearInit", "shaderpacks/AuxClearInit.zip", raw1.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let cp2: CompiledZipPack = match compile_zip_pack("AuxClearFrame", "shaderpacks/AuxClearFrame.zip", raw2.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let spy = pl_spy_new()
+    defer std.sync.Shared.release_mutex<PlSpyState>(move spy)
+    let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+    u.frame_time = 1.0f32
+
+    provide { PlSpyGl(s, spy) } {
+        // Case A: initial force_all = true clear site with colortex1Clear = false and failing alt FBO.
+        let rt1: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.init(mut rt1, cp1, 160u32, 90u32) is .Ok(_)
+        assert !rt1.colortex_clear[1u64].clear
+        assert rt1.pool.main_tex[1u64] != 0u32 && rt1.pool.alt_tex[1u64] != 0u32
+        let alt1: u32 = rt1.pool.alt_tex[1u64]
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.fail_fbo_tex = alt1 })
+        pl_clear_mock_logs(s)
+        assert !PassGraphRuntime.execute_with_targets(mut rt1, u, 1u32, 100u32, 101u32, false)
+        assert !rt1.aux_cleared_once
+        assert !pr_gate_read(rt1.stage_gate_handle).aux_cleared_once
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 0u64
+        assert rt1.frames_executed == 0u64 && rt1.elapsed_time_sec == 0.0f32
+        assert gl_api.mock_gl_is_balanced(s)
+
+        // Allow alt FBO creation on the retry frame: initialization completes and draws run.
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.fail_fbo_tex = 0u32 })
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.execute_with_targets(mut rt1, u, 1u32, 100u32, 101u32, false)
+        assert rt1.aux_cleared_once
+        assert pr_gate_read(rt1.stage_gate_handle).aux_cleared_once
+        assert rt1.frames_executed == 1u64 && rt1.last_passes_executed == 2u32
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 2u64
+        assert gl_api.mock_gl_is_balanced(s)
+        PassGraphRuntime.destroy(mut rt1)
+
+        // Case B: per-frame post-seed clear site (aux_cleared_once already true) with colortex1Clear = true.
+        let rt2: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.init(mut rt2, cp2, 160u32, 90u32) is .Ok(_)
+        assert rt2.colortex_clear[1u64].clear
+        assert rt2.pool.main_tex[1u64] != 0u32 && rt2.pool.alt_tex[1u64] != 0u32
+        rt2.aux_cleared_once = true
+        pr_mark_gate_aux_cleared(rt2.stage_gate_handle)
+        let alt2: u32 = rt2.pool.alt_tex[1u64]
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.fail_fbo_tex = alt2 })
+        pl_clear_mock_logs(s)
+        assert !PassGraphRuntime.execute_with_targets(mut rt2, u, 1u32, 100u32, 101u32, false)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 0u64
+        assert rt2.frames_executed == 0u64
+        assert gl_api.mock_gl_is_balanced(s)
+
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.fail_fbo_tex = 0u32 })
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.execute_with_targets(mut rt2, u, 1u32, 100u32, 101u32, false)
+        assert rt2.frames_executed == 1u64 && rt2.last_passes_executed == 2u32
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 2u64
+        assert gl_api.mock_gl_is_balanced(s)
+        PassGraphRuntime.destroy(mut rt2)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+priv fn pl_spy_has_pair(
+    spy: view std.sync.Shared<std.sync.Mutex<PlSpyState>>,
+    tag: u8,
+    a: u32,
+    b: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<PlSpyState, bool>(spy, |mut st: PlSpyState| -> bool {
+        let i: u64 = 0u64
+        while i < st.events.len() {
+            if st.events[i].tag == tag && st.events[i].a == a && st.events[i].b == b {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn pl_spy_any_unit_below(
+    spy: view std.sync.Shared<std.sync.Mutex<PlSpyState>>,
+    limit: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<PlSpyState, bool>(spy, |mut st: PlSpyState| -> bool {
+        let i: u64 = 0u64
+        while i < st.events.len() {
+            let t: u8 = st.events[i].tag
+            if (t == PL_SPY_BIND_TEX2D || t == PL_SPY_BIND_SAMPLER) && st.events[i].a < limit {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "pr_bind_gbuffer_read_samplers binds units >= 4 and pr_run_deferred_before_water runs once" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db17: str = pl_block_comment("DRAWBUFFERS:17")
+    let db14: str = pl_block_comment("DRAWBUFFERS:14")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    pl_add_text(mut w, "shaders/shadow.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/shadow.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+    pl_add_text(mut w, "shaders/prepare.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 120\n${db17}\nvoid main() { gl_FragData[0] = vec4(0.2); gl_FragData[1] = vec4(0.4, 0.6, 1.0, 1.0); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_skybasic.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/gbuffers_skybasic.fsh", "#version 120\n${db1}\nuniform sampler2D gaux4;\nvoid main() { gl_FragData[0] = texture2D(gaux4, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.fsh", "#version 330 core\n${db0}\nlayout(binding = 10) uniform sampler2D shadowtex0;\nuniform sampler2D noisetex;\nuniform sampler2D gaux1;\nout vec4 fragColor;\nvoid main() { fragColor = texelFetch(shadowtex0, ivec2(0), 0) + texelFetch(noisetex, ivec2(0), 0) + texelFetch(gaux1, ivec2(0), 0); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_water.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/gbuffers_water.fsh", "#version 120\n${db1}\nuniform sampler2D gaux1;\nuniform sampler2D depthtex1;\nvoid main() { gl_FragData[0] = texture2D(gaux1, vec2(0.5)) + texture2D(depthtex1, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/deferred.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/deferred.fsh", "#version 120\n${db14}\nuniform sampler2D colortex0;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); gl_FragData[1] = vec4(0.5); }\n", false)
+    pl_add_text(mut w, "shaders/composite.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/composite.fsh", "#version 120\n${db0}\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex1, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 120\n${db0}\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n", false)
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("GbufSamplers", "shaderpacks/GbufSamplers.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let spy = pl_spy_new()
+    defer std.sync.Shared.release_mutex<PlSpyState>(move spy)
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+
+    provide { PlSpyGl(s, spy) } {
+        assert !pr_run_deferred_before_water(mut rt)
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert rt.ready && rt.gbuffer_ready
+
+        // Attach a borrowed custom texture (owns_tex = false) on colortex8 override, unit 26,
+        // and unit 1 (which must be ignored so vanilla Sampler0..2 stay untouched).
+        rt.custom_textures.push(gpu.CustomTextureSlot {
+            stage: "gbuffers",
+            sampler: "uCustom",
+            tex: 7777u32,
+            owns_tex: false,
+        })
+        let ter_i: u64 = 0u64
+        while ter_i < rt.passes.len() && rt.passes[ter_i].stage != "gbuffers_terrain" {
+            ter_i += 1u64
+        }
+        assert ter_i < rt.passes.len()
+        rt.passes[ter_i].colortex_custom_overrides[8u64] = 0i16
+        rt.passes[ter_i].custom_binds.push((26u32, 0u32))
+        rt.passes[ter_i].custom_binds.push((1u32, 0u32))
+
+        let c7_alt: u32 = rt.pool.alt_tex[7u64]
+        let c4_main: u32 = rt.pool.main_tex[4u64]
+        let c4_alt: u32 = rt.pool.alt_tex[4u64]
+        let d0: u32 = rt.pool.depthtex[0u64]
+        let d1: u32 = rt.pool.depthtex[1u64]
+        let sh0: u32 = rt.pool.shadowtex[0u64]
+        let ntex: u32 = rt.noise_tex
+        assert c7_alt != 0u32 && c4_main != 0u32 && c4_alt != 0u32 && d0 != 0u32 && d1 != 0u32 && sh0 != 0u32 && ntex != 0u32
+
+        // begin_gbuffer_frame runs Prepare (flipping colortex7 -> alt, leaving colortex4 -> main)
+        // and then binds pack read samplers outside restore_state().
+        pl_clear_mock_logs(s)
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 7u32, c7_alt)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 4u32, c4_main)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 8u32, 7777u32)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 16u32, d0)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 17u32, d1)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 19u32, sh0)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 23u32, sh0)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 25u32, ntex)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 26u32, 7777u32)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 10u32, sh0)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_SAMPLER, 19u32, rt.shadow_sampler_raw)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_SAMPLER, 23u32, rt.shadow_sampler_pcf)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_SAMPLER, 10u32, rt.shadow_sampler_raw)
+        assert gl_api.mock_gl_is_balanced(s)
+
+        // Direct call touches zero texture/sampler units below 4.
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+        pr_bind_gbuffer_read_samplers(rt)
+        assert !pl_spy_any_unit_below(spy, 4u32)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 7u32, c7_alt)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 4u32, c4_main)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 26u32, 7777u32)
+
+        // pr_run_deferred_before_water executes .Deferred strictly once (flipping colortex4 -> alt)
+        // and re-binds samplers >= 4.
+        pl_clear_mock_logs(s)
+        std.sync.Shared.with_mutex<PlSpyState, ()>(spy, |mut ps: PlSpyState| { ps.events.clear() })
+        assert pr_run_deferred_before_water(mut rt)
+        assert pr_gate_read(rt.stage_gate_handle).deferred_done
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 7u32, c7_alt)
+        assert pl_spy_has_pair(spy, PL_SPY_BIND_TEX2D, 4u32, c4_alt)
+        assert gl_api.mock_gl_is_balanced(s)
+
+        // Second call in the same frame is a no-op.
+        pl_clear_mock_logs(s)
+        assert pr_run_deferred_before_water(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 0u64
+
+        // execute_with_targets skips both Prepare and already-run Deferred (runs composite + final = 2).
+        pl_clear_mock_logs(s)
+        assert PassGraphRuntime.execute_with_targets(mut rt, u, 1u32, 0u32, 0u32, true)
+        assert rt.last_passes_executed == 2u32
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 2u64
+        assert !pr_gate_read(rt.stage_gate_handle).deferred_done
+
+        // reset_frame_gate clears deferred_done after an aborted frame.
+        assert pr_run_deferred_before_water(mut rt)
+        assert pr_gate_read(rt.stage_gate_handle).deferred_done
+        reset_frame_gate(mut rt)
+        assert !pr_gate_read(rt.stage_gate_handle).deferred_done
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "eye_brightness_smooth seeds from eye_brightness on first frame and preserves MSFU values" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    pl_add_text(mut w, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 120\n${db0}\nuniform ivec2 eyeBrightnessSmooth;\nvoid main() { gl_FragColor = vec4(vec2(eyeBrightnessSmooth) / 240.0, 0.0, 1.0); }\n", false)
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("EyeSeed", "shaderpacks/EyeSeed.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let mv: math.M4 = math.m4_translate(math.v3(1.0f32, 2.0f32, 3.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+
+    provide { gl_api.MockGlDispatch(s) } {
+        // Case A: non-MSFU first frame seeds smooth_eye_* and eye_brightness_smooth from eye_brightness.
+        assert PassGraphRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        let u1: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u1.gbuffer_model_view = mv
+        u1.gbuffer_projection = proj
+        u1.eye_brightness = [16i32, 240i32]
+        u1.eye_brightness_smooth = [0i32, 0i32]
+        u1.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u1, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_block - 16.0f32) < 1.0e-3f32
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo1: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(g1) = gpu.unpack_iris_uniforms_std140(ubo1.view_of()) else { assert false; return }
+        assert g1.eye_brightness_smooth[0] == 16i32 && g1.eye_brightness_smooth[1] == 240i32
+
+        // Frame 2 non-MSFU smooths toward [0, 0] from seeded [16, 240].
+        let u2: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u2.gbuffer_model_view = mv
+        u2.gbuffer_projection = proj
+        u2.eye_brightness = [0i32, 0i32]
+        u2.eye_brightness_smooth = [0i32, 0i32]
+        u2.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        let ubo2: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(g2) = gpu.unpack_iris_uniforms_std140(ubo2.view_of()) else { assert false; return }
+        assert g2.eye_brightness_smooth[1] > 0i32 && g2.eye_brightness_smooth[1] < 240i32
+        PassGraphRuntime.destroy(mut rt)
+
+        // Case B: MSFU eye_brightness_smooth is preserved even when equal to eye_brightness and rt.smooth_eye_sky == 0.
+        assert PassGraphRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        let sf1: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf1.gbuffer_model_view = mv
+        sf1.gbuffer_projection = proj
+        sf1.eye_brightness = [0i32, 240i32]
+        sf1.eye_brightness_smooth = [0i32, 240i32]
+        sf1.frame_time = 1.0f32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf1))
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo_m1: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gm1) = gpu.unpack_iris_uniforms_std140(ubo_m1.view_of()) else { assert false; return }
+        assert gm1.eye_brightness_smooth[0] == 0i32 && gm1.eye_brightness_smooth[1] == 240i32
+
+        rt.smooth_eye_sky = 0.0f32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf1))
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        let ubo_m2: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gm2) = gpu.unpack_iris_uniforms_std140(ubo_m2.view_of()) else { assert false; return }
+        assert gm2.eye_brightness_smooth[0] == 0i32 && gm2.eye_brightness_smooth[1] == 240i32
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+
+        // Case C: MSFU first frame with [0, 0] smooth seeds rt.smooth_eye_sky from eye_brightness while keeping UBO [0, 0].
+        PassGraphRuntime.destroy(mut rt)
+        assert PassGraphRuntime.init(mut rt, cp, 160u32, 90u32) is .Ok(_)
+        let sf_cold: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf_cold.gbuffer_model_view = mv
+        sf_cold.gbuffer_projection = proj
+        sf_cold.eye_brightness = [0i32, 240i32]
+        sf_cold.eye_brightness_smooth = [0i32, 0i32]
+        sf_cold.frame_time = 1.0f32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf_cold))
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, false)
+        assert std.f32.abs(rt.smooth_eye_sky - 240.0f32) < 1.0e-3f32
+        let ubo_mc: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(gmc) = gpu.unpack_iris_uniforms_std140(ubo_mc.view_of()) else { assert false; return }
+        assert gmc.eye_brightness_smooth[0] == 0i32 && gmc.eye_brightness_smooth[1] == 0i32
 
         PassGraphRuntime.destroy(mut rt)
     }
