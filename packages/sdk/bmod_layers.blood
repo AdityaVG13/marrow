@@ -26,6 +26,8 @@ pub const BMOD_DYN_INIT_BYTES: u64 = 256u64
 /// Encoded byte length of `SurfaceStyle` in little-endian wire format (`24` bytes).
 pub const SURFACE_STYLE_WIRE_BYTES: u64 = 24u64
 
+priv const ITEM_VIEW_FIXED_WIRE_BYTES: u64 = 46u64
+
 /// Pure transport service invoked by all 11 `Bmod*Layer` proxy layers.
 ///
 /// Keeping this boundary as a `shareable service` leaves `packages/sdk` pure
@@ -179,6 +181,8 @@ priv fn bmod_wr_item_view(mut w: prim.ByteWriter, stack: ItemView) {
     w.push_f32_le(stack.cooldown01)
     w.push_u8(bool_byte(stack.glint))
     w.push_u8(bool_byte(stack.is_fluid))
+    w.push_u64_le(stack.key)
+    w.push_i64_le(stack.count_i64)
 }
 
 priv fn bmod_rd_item_view(mut r: prim.ByteReader) -> Option<ItemView> {
@@ -190,6 +194,8 @@ priv fn bmod_rd_item_view(mut r: prim.ByteReader) -> Option<ItemView> {
     let .Some(cooldown01) = r.read_f32_le() else { return .None }
     let .Some(glint_b) = r.read_u8() else { return .None }
     let .Some(fluid_b) = r.read_u8() else { return .None }
+    let .Some(key) = r.read_u64_le() else { return .None }
+    let .Some(count_i64) = r.read_i64_le() else { return .None }
     .Some(ItemView {
         id: move id
         nbt_hash
@@ -199,13 +205,15 @@ priv fn bmod_rd_item_view(mut r: prim.ByteReader) -> Option<ItemView> {
         cooldown01
         glint: byte_bool(glint_b)
         is_fluid: byte_bool(fluid_b)
+        key
+        count_i64
     })
 }
 
-/// Encodes an `ItemView` into a little-endian byte buffer (`u32 id_len`, UTF-8 bytes, fixed fields).
+/// Encodes an `ItemView` into a little-endian byte buffer (`u32 id_len`, UTF-8 bytes, fixed fields including `key` and `count_i64`).
 pub fn encode_item_view(stack: ItemView) -> Vec<u8> {
     let raw: [u8] = stack.id
-    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(30u64 + raw.len())
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(ITEM_VIEW_FIXED_WIRE_BYTES + raw.len())
     bmod_wr_item_view(mut w, stack)
     w.into_vec()
 }
@@ -258,7 +266,7 @@ pub fn encode_opt_item_view_resp(val: Option<ItemView>) -> Vec<u8> {
         },
         .Some(item) => {
             let raw: [u8] = item.id
-            let w: prim.ByteWriter = prim.ByteWriter.with_capacity(31u64 + raw.len())
+            let w: prim.ByteWriter = prim.ByteWriter.with_capacity(1u64 + ITEM_VIEW_FIXED_WIRE_BYTES + raw.len())
             w.push_u8(1u8)
             bmod_wr_item_view(mut w, item)
             w.into_vec()
@@ -708,6 +716,7 @@ priv fn bmod_mod_info_empty(slot: u32) -> ModInfo {
         traps: 0u32
         enabled: false
         last_us: 0u32
+        is_builtin: false
     }
 }
 
@@ -1090,7 +1099,7 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         }
         let id_b: [u8] = id
         let st_b: [u8] = stack.id
-        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(50u64 + id_b.len() + st_b.len())
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(20u64 + ITEM_VIEW_FIXED_WIRE_BYTES + id_b.len() + st_b.len())
         wr_str_field(mut w, id)
         bmod_wr_item_view(mut w, stack)
         bmod_wr_rect(mut w, r)
@@ -1207,7 +1216,7 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         }
         let id_b: [u8] = id
         let st_b: [u8] = stack.id
-        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(50u64 + id_b.len() + st_b.len())
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(20u64 + ITEM_VIEW_FIXED_WIRE_BYTES + id_b.len() + st_b.len())
         wr_str_field(mut w, id)
         bmod_wr_item_view(mut w, stack)
         bmod_wr_rect(mut w, r)
@@ -1220,7 +1229,7 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         }
         let id_b: [u8] = id
         let st_b: [u8] = stack.id
-        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(51u64 + id_b.len() + st_b.len())
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(21u64 + ITEM_VIEW_FIXED_WIRE_BYTES + id_b.len() + st_b.len())
         wr_str_field(mut w, id)
         bmod_wr_item_view(mut w, stack)
         bmod_wr_rect(mut w, r)
@@ -1363,6 +1372,26 @@ pub layer BmodUiLayer(ctx: VtableCallCtx): UiV2 needs { VtableInvoker } {
         }
         let req: Vec<u8> = encode_str_pair_req(id, text)
         bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_TOOLTIP, req.view_of())
+    }
+    fn scroll_offset(id: str, area: Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return 0.0f32
+        }
+        let req: Vec<u8> = encode_ui_scroll_offset_req(id, area, content_h, view_h, step_px)
+        bmod_call_f32(ctx, abi_vtable.SVC_UI, OP_UI_SCROLL_OFFSET, req.view_of())
+    }
+    fn set_scroll_offset(id: str, y: f32) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return
+        }
+        let req: Vec<u8> = encode_ui_set_scroll_offset_req(id, y)
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_SET_SCROLL_OFFSET, req.view_of())
+    }
+    fn capture_mouse() {
+        if !bmod_can_call(ctx, abi_vtable.SVC_UI) {
+            return
+        }
+        bmod_call_void(ctx, abi_vtable.SVC_UI, OP_UI_CAPTURE_MOUSE, "")
     }
 }
 

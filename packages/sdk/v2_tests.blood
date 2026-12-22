@@ -561,3 +561,317 @@ test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
     let .Some((tid2, _, tfp, tv, tsy, tt2)) = decode_ui_tiled_req(buf) else { assert false; return }
     assert tid2 == 4u32 && tfp == 10.0f32 && tv && tsy == 2.0f32 && tt2 == 0xAABB_CCDDu32
 }
+// ---------------------------------------------------------------------------
+// 5. UiV2 scroll_offset, capture_mouse, ItemView, SURF_FLAG_BORDER_ONLY,
+//    UiRole.Toggle post-click state, ModInfo.is_builtin, and new codecs
+// ---------------------------------------------------------------------------
+
+test "sdk_v2_scroll_offset_retention_wheel_and_capture" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    let area: Rect = rect(10.0f32, 20.0f32, 200.0f32, 100.0f32)
+    let outer: Rect = rect(0.0f32, 0.0f32, 300.0f32, 300.0f32)
+    let nan_f: f32 = 0.0f32 / 0.0f32
+    let pos_inf: f32 = 1.0f32 / 0.0f32
+    let neg_inf: f32 = -1.0f32 / 0.0f32
+
+    // Invalid and non-positive values clamp to 0.0 and remove retained entries.
+    provide { SimHostV2(s) } {
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        UiV2.set_scroll_offset("list", -12.0f32)
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        UiV2.set_scroll_offset("list", nan_f)
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        UiV2.set_scroll_offset("list", pos_inf)
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        UiV2.set_scroll_offset("list", neg_inf)
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        UiV2.set_scroll_offset("list", 40.0f32)
+        UiV2.set_scroll_offset("other", 15.0f32)
+    }
+
+    // Retained across sim_advance_frame; capture_mouse starts false, flips true, resets on advance.
+    let cap_before: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.mouse_captured && st.scroll_offsets.len() == 2u64
+    })
+    assert cap_before
+
+    provide { SimHostV2(s) } {
+        UiV2.capture_mouse()
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { st.mouse_captured })
+
+    sim_advance_frame(s)
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        !st.mouse_captured && st.scroll_offsets.len() == 2u64
+    })
+
+    // Non-hovered pointer does not scroll or consume wheel delta.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 500.0f32
+        st.pointer_y = 500.0f32
+        st.scroll = -2.0f32
+    })
+    provide { SimHostV2(s) } {
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 40.0f32
+        assert UiV2.scroll_offset("other", area, 300.0f32, 100.0f32, 20.0f32) == 15.0f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.scroll == -2.0f32 && !st.mouse_captured
+    })
+
+    // Hovered wheel down (-2.0 * 20 = +40) moves 40 -> 80, consumes st.scroll, and captures mouse.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 50.0f32
+        st.pointer_y = 50.0f32
+    })
+    provide { SimHostV2(s) } {
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 80.0f32
+        // Outer scroll area on the same frame sees consumed delta (0.0).
+        assert UiV2.scroll_offset("outer", outer, 500.0f32, 100.0f32, 20.0f32) == 0.0f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.scroll == 0.0f32 && st.mouse_captured
+    })
+
+    // Wheel up at top (0.0) leaves delta unconsumed so outer container scrolls.
+    sim_advance_frame(s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 50.0f32
+        st.pointer_y = 50.0f32
+        st.scroll = 1.0f32
+    })
+    provide { SimHostV2(s) } {
+        UiV2.set_scroll_offset("list", 0.0f32)
+        UiV2.set_scroll_offset("outer", 60.0f32)
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 0.0f32
+        assert UiV2.scroll_offset("outer", outer, 500.0f32, 100.0f32, 20.0f32) == 40.0f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { st.scroll == 0.0f32 })
+
+    // Clipped-out or zero-size area does not scroll or consume delta; shrinking content clamps down.
+    sim_advance_frame(s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 50.0f32
+        st.pointer_y = 50.0f32
+        st.scroll = -1.0f32
+    })
+    provide { SimHostV2(s) } {
+        UiV2.set_scroll_offset("list", 180.0f32)
+        UiV2.push_clip(rect(0.0f32, 0.0f32, 5.0f32, 5.0f32))
+        assert UiV2.scroll_offset("list", area, 300.0f32, 100.0f32, 20.0f32) == 180.0f32
+        UiV2.pop_clip()
+        assert UiV2.scroll_offset("list", rect(50.0f32, 50.0f32, 0.0f32, 100.0f32), 300.0f32, 100.0f32, 20.0f32) == 180.0f32
+        // Shrink content_h so max_off = 50; retained offset clamps down to 50 and bottom wheel is unconsumed.
+        assert UiV2.scroll_offset("list", area, 150.0f32, 100.0f32, 20.0f32) == 50.0f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { st.scroll == -1.0f32 })
+
+    // Content fitting in viewport clamps to 0.0 and removes entry.
+    provide { SimHostV2(s) } {
+        assert UiV2.scroll_offset("list", area, 80.0f32, 100.0f32, 20.0f32) == 0.0f32
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.scroll_offsets.lookup("list").is_none()
+    })
+
+    // Map capacity cap (SIM_MAX_SCROLL_OFFSETS = 256): 257th new ID is ignored, existing IDs update.
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.scroll_offsets = Map.new<str, f32>()
+    })
+    provide { SimHostV2(s) } {
+        let i: u64 = 0u64
+        while i < SIM_MAX_SCROLL_OFFSETS {
+            UiV2.set_scroll_offset("k.${i}", 10.0f32)
+            i += 1u64
+        }
+        UiV2.set_scroll_offset("k.overflow", 25.0f32)
+        UiV2.set_scroll_offset("k.0", 33.0f32)
+    }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.scroll_offsets.len() == SIM_MAX_SCROLL_OFFSETS
+            && st.scroll_offsets.lookup("k.overflow").is_none()
+            && st.scroll_offsets.lookup("k.0") == .Some(33.0f32)
+    })
+}
+
+test "sdk_v2_item_view_toggle_surface_flag_mod_info_and_scroll_codecs" {
+    // SURF_FLAG_BORDER_ONLY is a non-zero u8 bit disjoint from all existing SURF_FLAG_* bits.
+    let existing_surf_flags: u8 = SURF_FLAG_BORDER
+        | SURF_FLAG_GLINT
+        | SURF_FLAG_GRAD_H
+        | SURF_FLAG_ITALIC
+        | SURF_FLAG_TILE_CENTER
+    assert SURF_FLAG_BORDER_ONLY != 0u8
+    assert (SURF_FLAG_BORDER_ONLY & existing_surf_flags) == 0u8
+    let border_only_style: SurfaceStyle = SurfaceStyle {
+        mode: SURF_SOLID_RECT
+        rgba0: 0u32
+        rgba1: 0xFFFF_FFFFu32
+        radius_px: 0u8
+        border_half_px: 2u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: SURF_FLAG_BORDER | SURF_FLAG_BORDER_ONLY
+    }
+    assert (border_only_style.flags & SURF_FLAG_BORDER_ONLY) != 0u8
+
+    // New UiV2 opcodes and request codecs.
+    assert op_count_for_service(abi_vtable.SVC_UI) == 32u32
+    assert OP_UI_SCROLL_OFFSET == 0x051Eu32
+    assert OP_UI_SET_SCROLL_OFFSET == 0x051Fu32
+    assert OP_UI_CAPTURE_MOUSE == 0x0520u32
+
+    let sr: Rect = rect(4.0f32, 8.0f32, 120.0f32, 64.0f32)
+    let sc_b: Vec<u8> = encode_ui_scroll_offset_req("mods", sr, 400.0f32, 64.0f32, 18.0f32)
+    let .Some((sid, sarea, sch, svh, sstep)) = decode_ui_scroll_offset_req(sc_b.view_of()) else {
+        assert false
+        return
+    }
+    assert sid == "mods" && sarea.x == 4.0f32 && sarea.h == 64.0f32 && sch == 400.0f32 && svh == 64.0f32 && sstep == 18.0f32
+    let sc_slice: [u8] = sc_b.view_of()
+    assert decode_ui_scroll_offset_req(sc_slice[0u64..sc_slice.len() - 1u64]).is_none()
+
+    let ss_b: Vec<u8> = encode_ui_set_scroll_offset_req("mods", 72.5f32)
+    assert decode_ui_set_scroll_offset_req(ss_b.view_of()) == .Some(("mods", 72.5f32))
+    let ss_slice: [u8] = ss_b.view_of()
+    assert decode_ui_set_scroll_offset_req(ss_slice[0u64..ss_slice.len() - 1u64]).is_none()
+
+    // ModInfo.is_builtin defaults to false, encodes into reserved byte 25, and survives mod_toggle.
+    let mi_def: ModInfo = ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 2u64, traps: 0u32, enabled: true, last_us: 5u32 }
+    assert !mi_def.is_builtin
+    let mi_bi: ModInfo = ModInfo { slot: 1u32, caps_mask: 3u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 9u32, is_builtin: true }
+    let mbuf: [u8; 32] = [0u8; 32]
+    assert encode_mod_info(mut mbuf, mi_bi)
+    assert mbuf[25u64] == 1u8
+    assert decode_mod_info(mbuf) == .Some(mi_bi)
+    // Legacy encoder zero byte at offset 25 decodes is_builtin = false.
+    mbuf[25u64] = 0u8
+    let .Some(mi_legacy) = decode_mod_info(mbuf) else { assert false; return }
+    assert !mi_legacy.is_builtin
+
+    // ItemView defaulted key and count_i64 + clone preservation.
+    let iv_def: ItemView = ItemView {
+        id: "minecraft:iron_ingot"
+        nbt_hash: 0u64
+        count: 16u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+    }
+    assert iv_def.key == 0u64 && iv_def.count_i64 == 0i64
+    let iv_key_only: ItemView = ItemView {
+        id: ""
+        nbt_hash: 0u64
+        count: 0u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: 0xDEAD_BEEF_1234_5678u64
+        count_i64: 5_000_000_000i64
+    }
+    let iv_copy: ItemView = item_view_clone(iv_key_only)
+    assert iv_copy.key == 0xDEAD_BEEF_1234_5678u64 && iv_copy.count_i64 == 5_000_000_000i64
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    defer sim_close(move s)
+
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.mods.push(mi_bi)
+        st.pointer_x = 12.0f32
+        st.pointer_y = 12.0f32
+        st.focused_id = "tog.focus_only"
+    })
+    sim_click(s, "tog.on")
+    sim_click(s, "tog.off")
+    sim_click(s, "tog.dis")
+
+    provide { SimHost(s) } {
+        Host.mod_toggle(0u32, false)
+        assert !Host.mod_info(0u32).enabled && Host.mod_info(0u32).is_builtin
+    }
+
+    provide { SimHostV2(s) } {
+        assert Core.mod_meta(0u32).is_builtin
+        assert !Core.mod_meta(9u32).is_builtin
+
+        // Slot occupancy: key != 0 with empty id & count == 0 publishes hovered_ingredient.
+        let slot_r: Rect = rect(8.0f32, 8.0f32, 18.0f32, 18.0f32)
+        let _ = UiV2.slot_ex("sl.empty", item_view_empty(), slot_r, 0u8)
+        assert UiV2.hovered_ingredient().is_none()
+        let _ = UiV2.slot_ex("sl.muted", iv_key_only, slot_r, SLOT_FLAG_NO_HOVER_PUBLISH)
+        assert UiV2.hovered_ingredient().is_none()
+        let _ = UiV2.slot_ex("sl.keyed", iv_key_only, slot_r, 0u8)
+        let .Some(hov) = UiV2.hovered_ingredient() else { assert false; return }
+        assert hov.key == 0xDEAD_BEEF_1234_5678u64 && hov.count_i64 == 5_000_000_000i64
+
+        // UiRole.Toggle post-click checked state flips on click-on and click-off, ignores focus.
+        let tr: Rect = rect(100.0f32, 10.0f32, 20.0f32, 20.0f32)
+        let i_on: Interaction = UiV2.sense_ex("tog.on", UiRole.Toggle, "On", 0.0f32, false, true, tr)
+        assert i_on.clicked
+        let i_off: Interaction = UiV2.sense_ex("tog.off", UiRole.Toggle, "Off", 1.0f32, true, true, tr)
+        assert i_off.clicked
+        let i_dis: Interaction = UiV2.sense_ex("tog.dis", UiRole.Toggle, "Dis", 1.0f32, true, false, tr)
+        assert !i_dis.clicked
+        let _ = UiV2.sense_ex("tog.focus_only", UiRole.Toggle, "Foc", 0.0f32, false, true, tr)
+        let _ = UiV2.sense_ex("tog.stay_on", UiRole.Toggle, "Stay", 1.0f32, true, true, tr)
+    }
+
+    let tree_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let checked_on: bool = false
+        let checked_off: bool = true
+        let checked_dis: bool = false
+        let checked_foc: bool = true
+        let checked_stay: bool = false
+        let val_on: f32 = -1.0f32
+        let val_off: f32 = -1.0f32
+        let i: u64 = 0u64
+        while i < st.tree.len() {
+            let n: UiNode = st.tree[i]
+            if n.id == "tog.on" { checked_on = n.checked; val_on = n.value }
+            else if n.id == "tog.off" { checked_off = n.checked; val_off = n.value }
+            else if n.id == "tog.dis" { checked_dis = n.checked }
+            else if n.id == "tog.focus_only" { checked_foc = n.checked }
+            else if n.id == "tog.stay_on" { checked_stay = n.checked }
+            i += 1u64
+        }
+        checked_on && val_on == 1.0f32 && !checked_off && val_off == 0.0f32 && checked_dis && !checked_foc && checked_stay
+    })
+    assert tree_ok
+
+    // Legacy SimHost.slot also treats key-only ItemView as occupied.
+    sim_advance_frame(s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = 12.0f32
+        st.pointer_y = 12.0f32
+        st.focused_id = "tog.focus_only"
+    })
+    provide { SimHost(s) } {
+        let _ = Ui.slot("sl.legacy", iv_key_only, rect(8.0f32, 8.0f32, 18.0f32, 18.0f32))
+        assert Ui.hovered_ingredient() is .Some(_)
+    }
+    // Check count_i64-only occupancy on a fresh frame.
+    sim_advance_frame(s)
+    let iv_count64: ItemView = ItemView {
+        id: ""
+        nbt_hash: 0u64
+        count: 0u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: 0u64
+        count_i64: 99i64
+    }
+    provide { SimHostV2(s) } {
+        let _ = UiV2.slot("sl.c64", iv_count64, rect(8.0f32, 8.0f32, 18.0f32, 18.0f32))
+        let .Some(h64) = UiV2.hovered_ingredient() else { assert false; return }
+        assert h64.count_i64 == 99i64
+    }
+}

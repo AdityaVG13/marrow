@@ -214,6 +214,12 @@ pub const OP_UI_POP_LAYER: u32 = 0x051Bu32
 pub const OP_UI_BEGIN_TOOLTIP: u32 = 0x051Cu32
 /// Opcode for `UiV2.tooltip`.
 pub const OP_UI_TOOLTIP: u32 = 0x051Du32
+/// Opcode for `UiV2.scroll_offset`.
+pub const OP_UI_SCROLL_OFFSET: u32 = 0x051Eu32
+/// Opcode for `UiV2.set_scroll_offset`.
+pub const OP_UI_SET_SCROLL_OFFSET: u32 = 0x051Fu32
+/// Opcode for `UiV2.capture_mouse`.
+pub const OP_UI_CAPTURE_MOUSE: u32 = 0x0520u32
 
 // --- Service 6: GpuV2 (abi_vtable.SVC_GPU) ---
 
@@ -328,7 +334,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         2u32 => 3u32,
         3u32 => 4u32,
         4u32 => 4u32,
-        5u32 => 29u32,
+        5u32 => 32u32,
         6u32 => 9u32,
         7u32 => 11u32,
         8u32 => 11u32,
@@ -617,7 +623,7 @@ pub fn decode_vec3d(src: [u8]) -> Option<Vec3d> {
     rd_vec3d_at(src, 0u64)
 }
 
-/// Encodes `info` into `out` (`MOD_INFO_WIRE_BYTES` = `32` bytes).
+/// Encodes `info` into `out` (`MOD_INFO_WIRE_BYTES` = `32` bytes; byte `25` carries `is_builtin`).
 pub fn encode_mod_info(mut out: [u8], info: ModInfo) -> bool {
     if !prim.has_range(out.len(), 0u64, MOD_INFO_WIRE_BYTES) {
         return false
@@ -627,14 +633,14 @@ pub fn encode_mod_info(mut out: [u8], info: ModInfo) -> bool {
     wire.put_u64_le(mut out, 12u64, info.hooks_mask)
     wire.put_u32_le(mut out, 20u64, info.traps)
     out[24u64] = bool_byte(info.enabled)
-    out[25u64] = 0u8
+    out[25u64] = bool_byte(info.is_builtin)
     out[26u64] = 0u8
     out[27u64] = 0u8
     wire.put_u32_le(mut out, 28u64, info.last_us)
     true
 }
 
-/// Decodes a `ModInfo` from `src` (`MOD_INFO_WIRE_BYTES` = `32` bytes).
+/// Decodes a `ModInfo` from `src` (`MOD_INFO_WIRE_BYTES` = `32` bytes; byte `25` carries `is_builtin`).
 pub fn decode_mod_info(src: [u8]) -> Option<ModInfo> {
     if !prim.has_range(src.len(), 0u64, MOD_INFO_WIRE_BYTES) {
         return .None
@@ -646,6 +652,7 @@ pub fn decode_mod_info(src: [u8]) -> Option<ModInfo> {
         traps: wire.get_u32_le(src, 20u64)
         enabled: byte_bool(src[24u64])
         last_us: wire.get_u32_le(src, 28u64)
+        is_builtin: byte_bool(src[25u64])
     })
 }
 
@@ -1570,6 +1577,52 @@ pub fn decode_net_recv_resp(src: [u8]) -> Option<Option<(u32, u32, Vec<u8>)>> {
     .Some(.Some((sender_id, total_len, copy_slice_to_vec(slice))))
 }
 
+/// Encodes a `UiV2.scroll_offset(id, area, content_h, view_h, step_px)` request.
+pub fn encode_ui_scroll_offset_req(
+    id: str,
+    area: Rect,
+    content_h: f32,
+    view_h: f32,
+    step_px: f32,
+) -> Vec<u8> {
+    let raw: [u8] = id
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(32u64 + raw.len())
+    wr_str_field(mut w, id)
+    bmod_wr_rect(mut w, area)
+    w.push_f32_le(content_h)
+    w.push_f32_le(view_h)
+    w.push_f32_le(step_px)
+    w.into_vec()
+}
+
+/// Decodes a `UiV2.scroll_offset` request `(id, area, content_h, view_h, step_px)` from `src`.
+pub fn decode_ui_scroll_offset_req(src: [u8]) -> Option<(str, Rect, f32, f32, f32)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(id) = rd_str_field(mut r) else { return .None }
+    let .Some(area) = bmod_rd_rect(mut r) else { return .None }
+    let .Some(content_h) = r.read_f32_le() else { return .None }
+    let .Some(view_h) = r.read_f32_le() else { return .None }
+    let .Some(step_px) = r.read_f32_le() else { return .None }
+    .Some((move id, area, content_h, view_h, step_px))
+}
+
+/// Encodes a `UiV2.set_scroll_offset(id, y)` request.
+pub fn encode_ui_set_scroll_offset_req(id: str, y: f32) -> Vec<u8> {
+    let raw: [u8] = id
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + raw.len())
+    wr_str_field(mut w, id)
+    w.push_f32_le(y)
+    w.into_vec()
+}
+
+/// Decodes a `UiV2.set_scroll_offset` request `(id, y)` from `src`.
+pub fn decode_ui_set_scroll_offset_req(src: [u8]) -> Option<(str, f32)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(id) = rd_str_field(mut r) else { return .None }
+    let .Some(y) = r.read_f32_le() else { return .None }
+    .Some((move id, y))
+}
+
 // ---------------------------------------------------------------------------
 // Internal SimHostV2 helpers (reusing `sim_host.blood` state and helpers)
 // ---------------------------------------------------------------------------
@@ -1704,12 +1757,22 @@ priv fn sim_sense_locked(
     let held: bool = hovered && (st.mouse_buttons & 1u32) != 0u32
     let focused: bool = enabled && !st.focused_id.is_empty() && st.focused_id == id
     let hms: u32 = if hovered { st.hover_ms } else { 0u32 }
+    let node_checked: bool = if role == UiRole.Toggle {
+        if clicked { !checked } else { checked }
+    } else {
+        checked || clicked || focused
+    }
+    let node_value: f32 = if role == UiRole.Toggle && clicked {
+        if node_checked { 1.0f32 } else { 0.0f32 }
+    } else {
+        value
+    }
     st.tree.push(UiNode {
         id: id.clone()
         role
         label: label.clone()
-        value
-        checked: checked || clicked || focused
+        value: node_value
+        checked: node_checked
         bounds: r
     })
     Interaction { hovered, held, clicked, right_clicked, double_clicked, focused, hover_ms: hms }
@@ -1718,7 +1781,7 @@ priv fn sim_sense_locked(
 priv fn sim_slot_locked(mut st: SimState, id: str, stack: ItemView, r: Rect, flags: u8) -> SlotAction {
     let hovered: bool = is_widget_hovered(st, id, r)
     let publish_hover: bool = (flags & SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
-    if hovered && publish_hover && (!stack.id.is_empty() || stack.count > 0u32) {
+    if hovered && publish_hover && item_view_is_occupied(stack) {
         st.hovered_ingredient = .Some(item_view_clone(stack))
     }
     let act: SlotAction = if st.slot_actions.remove(id) is .Some(forced) {
@@ -1802,7 +1865,7 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             if idx < st.mods.len() {
                 st.mods[idx]
             } else {
-                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
+                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32, is_builtin: false }
             }
         })
     }
@@ -2282,6 +2345,41 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
             let _: Rect = sim_place_tooltip_locked(mut st, id, text, w, h)
             pop_layer_locked(mut st)
+        })
+    }
+    fn scroll_offset(id: str, area: Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            let ch: f64 = sim_clamp_scroll(content_h).to_f64()
+            let vh: f64 = sim_clamp_scroll(view_h).to_f64()
+            let step: f64 = sim_clamp_scroll(step_px).to_f64()
+            let max_off: f64 = if ch > vh { ch - vh } else { 0.0f64 }
+            let cur: f32 = sim_clamp_scroll(st.scroll_offsets.lookup(id) ?? 0.0f32)
+            let prev: f32 = sim_clamp_scroll(math.clamp_f64(cur.to_f64(), 0.0f64, max_off).to_f32())
+            let next: f32 = prev
+            let hovered: bool = rect_is_finite(area)
+                && area.w > 0.0f32
+                && area.h > 0.0f32
+                && is_widget_hovered(st, id, area)
+            if hovered && std.f32.is_finite(st.scroll) && st.scroll != 0.0f32 {
+                st.mouse_captured = true
+                let candidate: f64 = prev.to_f64() - st.scroll.to_f64() * step
+                next = sim_clamp_scroll(math.clamp_f64(candidate, 0.0f64, max_off).to_f32())
+                if next != prev {
+                    st.scroll = 0.0f32
+                }
+            }
+            sim_set_scroll_offset_locked(mut st, id, next)
+            next
+        })
+    }
+    fn set_scroll_offset(id: str, y: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            sim_set_scroll_offset_locked(mut st, id, y)
+        })
+    }
+    fn capture_mouse() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.mouse_captured = true
         })
     }
 

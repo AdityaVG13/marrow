@@ -27,6 +27,7 @@ priv const SIM_KEY_RIGHT_SUPER: u32 = 347u32
 priv const SIM_MAX_STEP_NS: f64 = 1.0e18f64
 priv const SIM_TOOLTIP_PAD: f32 = 12.0f32
 priv const SIM_TOOLTIP_MARGIN: f32 = 4.0f32
+priv const SIM_MAX_SCROLL_OFFSETS: u64 = 256u64
 
 /// Packs integer world block coordinates `(x, y, z)` into a single `u64` map key
 /// matching Minecraft's 26-bit X, 26-bit Z, 12-bit Y `BlockPos` bit layout.
@@ -794,6 +795,10 @@ pub struct SimState {
     pub drag_slots: Vec<u32>
     /// Synthetic text-edit widget IDs that submit on the current frame (cleared on frame advance).
     pub submitted_inputs: Set<str>
+    /// Retained vertical scroll offsets keyed by widget ID (persists across `sim_advance_frame`).
+    pub scroll_offsets: Map<str, f32>
+    /// True when `UiV2.capture_mouse` or a hovered wheel scroll captured the mouse this frame (reset on frame advance).
+    pub mouse_captured: bool
     /// Recorded skeletal bone palette uploads emitted via `GpuV2.bones_upload` (cleared on frame advance).
     pub bone_uploads: Vec<BoneUpload>
     /// Recorded particle batches emitted via `GpuV2.particles_draw` (cleared on frame advance).
@@ -914,6 +919,8 @@ pub fn SimState.new() -> SimState {
         drag_payload: drag_payload_none()
         drag_slots: Vec.new<u32>()
         submitted_inputs: Set.new<str>()
+        scroll_offsets: Map.new<str, f32>()
+        mouse_captured: false
         bone_uploads: Vec.new<BoneUpload>()
         particle_draws: Vec.new<ParticleDrawBatch>()
         volumetric_beams: Vec.new<BeamDrawCall>()
@@ -1210,6 +1217,30 @@ priv fn is_widget_hovered(st: SimState, id: str, r: Rect) -> bool {
     point_in_rect(st.pointer_x, st.pointer_y, clipped)
 }
 
+priv fn item_view_is_occupied(stack: ItemView) -> bool {
+    !stack.id.is_empty() || stack.key != 0u64 || stack.count > 0u32 || stack.count_i64 > 0i64
+}
+
+priv fn sim_clamp_scroll(offset: f32) -> f32 {
+    if !std.f32.is_finite(offset) || !(offset > 0.0f32) {
+        0.0f32
+    } else {
+        offset
+    }
+}
+
+priv fn sim_set_scroll_offset_locked(mut st: SimState, id: str, y: f32) {
+    let clean: f32 = sim_clamp_scroll(y)
+    if clean == 0.0f32 {
+        let _: Option<f32> = st.scroll_offsets.remove(id)
+        return
+    }
+    if st.scroll_offsets.lookup(id) is .None && st.scroll_offsets.len() >= SIM_MAX_SCROLL_OFFSETS {
+        return
+    }
+    st.scroll_offsets.insert(id.clone(), clean)
+}
+
 priv fn push_layer_locked(mut st: SimState, layer: UiLayer) {
     st.layer_stack.push((st.current_layer, st.current_clip))
     st.layer_clip_depths.push(st.clip_stack.len())
@@ -1378,7 +1409,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
             if idx < st.mods.len() {
                 st.mods[idx]
             } else {
-                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
+                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32, is_builtin: false }
             }
         })
     }
@@ -1404,6 +1435,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
                     traps: info.traps
                     enabled: on
                     last_us: info.last_us
+                    is_builtin: info.is_builtin
                 }
             }
         })
@@ -1662,7 +1694,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, 
     fn slot(id: str, stack: ItemView, r: Rect) -> SlotAction {
         std.sync.Shared.with_mutex<SimState, SlotAction>(s, |mut st: SimState| -> SlotAction {
             let hovered: bool = is_widget_hovered(st, id, r)
-            if hovered && (!stack.id.is_empty() || stack.count > 0u32) {
+            if hovered && item_view_is_occupied(stack) {
                 st.hovered_ingredient = .Some(item_view_clone(stack))
             }
             let act: SlotAction = if st.slot_actions.remove(id) is .Some(forced) {
@@ -2709,7 +2741,7 @@ pub fn sim_add_tag(s: std.sync.Shared<std.sync.Mutex<SimState>>, tag_hash: u64, 
 
 /// Advances the simulation by one frame: increments `frame`, advances `time_ns` by `dt`,
 /// clears single-frame taps, typed characters, pending clicks, emitted UI trees/draws/stacks,
-/// hovered ingredient, and per-frame GPU draw lists, and resets `scroll` to `0.0`.
+/// hovered ingredient, `mouse_captured`, and per-frame GPU draw lists, and resets `scroll` to `0.0`.
 pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.frame += 1u64
@@ -2749,6 +2781,7 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.bone_uploads.clear()
         st.particle_draws.clear()
         st.volumetric_beams.clear()
+        st.mouse_captured = false
         st.scroll = 0.0f32
     })
 }
