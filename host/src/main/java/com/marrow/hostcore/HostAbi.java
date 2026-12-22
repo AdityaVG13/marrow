@@ -163,6 +163,16 @@ public final class HostAbi {
     public static final int SHADER_STAGE_FBOS_COUNT = 27;
     /** Exact byte size of one QUERY_SHADER_STAGE_FBOS payload (27 * 4 = 108). */
     public static final int SHADER_STAGE_FBOS_BYTES = 108;
+    /** Terrain draw pass bit 0: opaque solid pass. */
+    public static final int TERRAIN_PASS_BIT_SOLID = 1;
+    /** Terrain draw pass bit 1: unmipped cutout pass. */
+    public static final int TERRAIN_PASS_BIT_CUTOUT = 2;
+    /** Terrain draw pass bit 2: mipped cutout pass. */
+    public static final int TERRAIN_PASS_BIT_CUTOUT_MIPPED = 4;
+    /** Terrain draw pass bit 3: alpha-blended translucent pass. */
+    public static final int TERRAIN_PASS_BIT_TRANSLUCENT = 8;
+    /** Terrain draw pass bit 4: tripwire pass. */
+    public static final int TERRAIN_PASS_BIT_TRIPWIRE = 16;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -478,6 +488,8 @@ public final class HostAbi {
     public static final long HF_DIAG_RING_ADDR = 0x3F0L;
     /** out_right_excl_x: i32 (exclusive right-edge logical GUI X coordinate; 0 disables; aligned reserved slot 0x3F8..0x3FB, additive). */
     public static final long HF_OUT_RIGHT_EXCL_X = 0x3F8L;
+    /** terrain_draw_pass_mask: u32 (bitmask of active terrain render passes for HOOK_TERRAIN_DRAW; aligned reserved slot 0x3FC..0x3FF, additive). */
+    public static final long HF_TERRAIN_DRAW_PASS_MASK = 0x3FCL;
     /** boot_us: u64 (total loader bootstrap time in microseconds). */
     public static final long HF_BOOT_US = 0x400L;
     /** clot_mmap_us: u64 (.clot pack image memory-map duration in microseconds). */
