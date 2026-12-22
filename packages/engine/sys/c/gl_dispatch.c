@@ -1779,7 +1779,7 @@ static void msys_cache_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboole
     if (tracked) {
         const MsysGlState *pre = msys_state_at(g_state_depth - 1);
         had_saved = (pre->saved_mask & MSYS_GLS_COLOR_MASK) != 0ull ? 1 : 0;
-        msys_state_save_slot(MSYS_GLS_COLOR_MASK);
+        msys_state_save_slot_ex(MSYS_GLS_COLOR_MASK, 1);
     }
     GLboolean nr = r ? GL_TRUE : GL_FALSE;
     GLboolean ng = g ? GL_TRUE : GL_FALSE;
@@ -1898,7 +1898,7 @@ static void msys_cache_blend_eq_separate(GLenum mode_rgb, GLenum mode_alpha) {
     if (tracked) {
         const MsysGlState *pre = msys_state_at(g_state_depth - 1);
         had_saved = (pre->saved_mask & MSYS_GLS_BLEND_EQ) != 0ull ? 1 : 0;
-        msys_state_save_slot(MSYS_GLS_BLEND_EQ);
+        msys_state_save_slot_ex(MSYS_GLS_BLEND_EQ, 1);
     }
     if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_BLEND_EQ) != 0u &&
@@ -4089,6 +4089,24 @@ void msys_gl_delete_buffer(uint32_t buf) {
     g_gl.DeleteBuffers(1, &buf);
 }
 
+static void msys_upload_stream_buffer(
+    GLenum target, GLuint buf, const uint8_t *data, size_t data_len
+) {
+    if (!data || data_len == 0u || data_len > (size_t)PTRDIFF_MAX || !g_gl.BufferData) return;
+    GLsizeiptr stream_cap = msys_stream_buf_size(buf);
+    if (stream_cap > 0 && (uint64_t)data_len <= (uint64_t)stream_cap &&
+        g_gl.BufferSubData) {
+        /* Orphan GL_STREAM_DRAW storage at its tracked capacity before writing
+         * from offset 0 so the driver allocates fresh backing instead of
+         * stalling on an in-flight draw, without shrinking the VBO. */
+        g_gl.BufferData(target, stream_cap, NULL, GL_STREAM_DRAW);
+        g_gl.BufferSubData(target, 0, (GLsizeiptr)data_len, data);
+        return;
+    }
+    g_gl.BufferData(target, (GLsizeiptr)data_len, data, GL_STREAM_DRAW);
+    msys_stream_buf_set_size_if_tracked(buf, (GLsizeiptr)data_len);
+}
+
 void msys_gl_update_buffer(
     uint32_t buf, uint32_t target, uint64_t off,
     const uint8_t *data, size_t data_len
@@ -4106,12 +4124,8 @@ void msys_gl_update_buffer(
         if (stream_cap > 0 && (uint64_t)data_len <= (uint64_t)stream_cap) {
             /* Orphan GL_STREAM_DRAW backing storage on offset-0 uploads so the
              * driver does not stall waiting on an in-flight draw of this VBO. */
-            if ((uint64_t)data_len == (uint64_t)stream_cap) {
-                g_gl.BufferData(t, stream_cap, data, GL_STREAM_DRAW);
-            } else {
-                g_gl.BufferData(t, stream_cap, NULL, GL_STREAM_DRAW);
-                g_gl.BufferSubData(t, 0, (GLsizeiptr)data_len, data);
-            }
+            g_gl.BufferData(t, stream_cap, NULL, GL_STREAM_DRAW);
+            g_gl.BufferSubData(t, 0, (GLsizeiptr)data_len, data);
             return;
         }
     }
@@ -5276,8 +5290,7 @@ void msys_gl_draw_ui_instanced(
     if (draw_count == 0u) return;
 
     msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)vbo);
-    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, instances, GL_STREAM_DRAW);
-    msys_stream_buf_set_size_if_tracked((GLuint)vbo, (GLsizeiptr)bytes);
+    msys_upload_stream_buffer(GL_ARRAY_BUFFER, (GLuint)vbo, instances, bytes);
 
     msys_cache_set_cap(GL_BLEND, GL_TRUE);
     msys_cache_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -5357,8 +5370,7 @@ void msys_gl_draw_beams_instanced(
     msys_cache_blend_func(GL_SRC_ALPHA, dst);
 
     msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
-    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
-    msys_stream_buf_set_size_if_tracked((GLuint)inst_vbo, (GLsizeiptr)bytes);
+    msys_upload_stream_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo, data, bytes);
     if (ubo_buf != 0u) {
         msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
@@ -5492,8 +5504,7 @@ void msys_gl_draw_meshes_instanced(
     msys_cache_set_cap(GL_BLEND, GL_FALSE);
 
     msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
-    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, inst_data, GL_STREAM_DRAW);
-    msys_stream_buf_set_size_if_tracked((GLuint)inst_vbo, (GLsizeiptr)bytes);
+    msys_upload_stream_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo, inst_data, bytes);
     if (ubo_buf != 0u) {
         msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
@@ -5596,8 +5607,7 @@ void msys_gl_draw_particles_instanced(
     }
 
     msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
-    g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
-    msys_stream_buf_set_size_if_tracked((GLuint)inst_vbo, (GLsizeiptr)bytes);
+    msys_upload_stream_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo, data, bytes);
     if (ubo_buf != 0u) {
         msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
