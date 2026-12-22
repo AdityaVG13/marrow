@@ -166,8 +166,10 @@ public final class VanillaPortBusBridge {
         new LinkedHashMap<EndpointKey, TrackedEndpoint>();
     private final AtomicLong errorCount = new AtomicLong();
     private final AtomicLong indeterminateCount = new AtomicLong();
+    private static final int INDETERMINATE_ALL_SLOTS = -1;
     private final ReferenceQueue<Object> indeterminateQueue = new ReferenceQueue<Object>();
-    private final Set<WeakIdentityKey> indeterminateContainers = new HashSet<WeakIdentityKey>();
+    private final Map<WeakIdentityKey, IndeterminateState> indeterminateContainers =
+        new HashMap<WeakIdentityKey, IndeterminateState>();
     private volatile DeltaListener deltaListener;
 
     // -------------------------------------------------------------------------
@@ -498,6 +500,7 @@ public final class VanillaPortBusBridge {
         public final long fingerprint;
         private final int[] accessibleSlots;
         private final List<SlotSnapshot> slots;
+        private final boolean lootReadsSkipped;
 
         ContainerSummary(
             boolean present,
@@ -513,6 +516,25 @@ public final class VanillaPortBusBridge {
             int accessMask,
             long fingerprint
         ) {
+            this(present, proxySkipped, sided, face, totalSlots, maxStackLimit, accessibleSlots,
+                slots, nonEmptyAccessibleSlots, totalItemCount, accessMask, fingerprint, false);
+        }
+
+        private ContainerSummary(
+            boolean present,
+            boolean proxySkipped,
+            boolean sided,
+            int face,
+            int totalSlots,
+            int maxStackLimit,
+            int[] accessibleSlots,
+            List<SlotSnapshot> slots,
+            int nonEmptyAccessibleSlots,
+            long totalItemCount,
+            int accessMask,
+            long fingerprint,
+            boolean lootReadsSkipped
+        ) {
             this.present = present;
             this.proxySkipped = proxySkipped;
             this.sided = sided;
@@ -526,6 +548,7 @@ public final class VanillaPortBusBridge {
             this.totalItemCount = totalItemCount;
             this.accessMask = accessMask;
             this.fingerprint = fingerprint;
+            this.lootReadsSkipped = lootReadsSkipped;
         }
 
         static ContainerSummary absent(int face, boolean proxySkipped) {
@@ -1256,7 +1279,7 @@ public final class VanillaPortBusBridge {
                                 slotsTouched++;
                             } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
                                 indeterminate = true;
-                                markIndeterminate(container);
+                                markIndeterminate(container, slot);
                             }
                             errored = true;
                             aborted = true;
@@ -1308,7 +1331,7 @@ public final class VanillaPortBusBridge {
                                 slotsTouched++;
                             } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
                                 indeterminate = true;
-                                markIndeterminate(container);
+                                markIndeterminate(container, slot);
                             }
                             errored = true;
                             aborted = true;
@@ -1514,7 +1537,7 @@ public final class VanillaPortBusBridge {
                             slotsTouched++;
                         } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
                             indeterminate = true;
-                            markIndeterminate(container);
+                            markIndeterminate(container, slot);
                         }
                         errored = true;
                         aborted = true;
@@ -1649,6 +1672,15 @@ public final class VanillaPortBusBridge {
      * {@link ComponentInternBridge}.
      */
     public ContainerSummary querySummary(Object container, int face, boolean readOnlyMeta) {
+        ContainerSummary summary = querySummaryInternal(container, face, readOnlyMeta);
+        return summary != null ? summary : ContainerSummary.absent(face, false);
+    }
+
+    /**
+     * Returns {@code null} when reading a present container throws, distinguishing transient read
+     * failures from confirmed absence or proxy replacement.
+     */
+    private ContainerSummary querySummaryInternal(Object container, int face, boolean readOnlyMeta) {
         if (!isValidFace(face) || container == null) {
             return ContainerSummary.absent(face, false);
         }
@@ -1703,11 +1735,11 @@ public final class VanillaPortBusBridge {
             long fp = computeFingerprint(face, totalSlots, list);
             return new ContainerSummary(
                 true, false, sidedFace, face, totalSlots, containerMax,
-                accessible, list, nonEmpty, totalItems, accessMask, fp);
+                accessible, list, nonEmpty, totalItems, accessMask, fp, skipLootReads);
         } catch (Throwable t) {
             rethrowIfFatal(t);
             recordError(DIAG_INVOKE_ERROR, "querySummary(face=" + face + ") failed: " + t);
-            return ContainerSummary.absent(face, false);
+            return null;
         }
     }
 
@@ -1728,13 +1760,28 @@ public final class VanillaPortBusBridge {
      */
     public InventoryDelta pollEndpoint(EndpointKey key, Object container) {
         Objects.requireNonNull(key, "key");
-        boolean absent = (container == null || ops.isProxy(container) || isMarrowProxy(container));
-        ContainerSummary summary = absent ? null : querySummary(container, key.face);
-        if (summary != null && !summary.present) {
-            summary = null;
+        boolean absent;
+        try {
+            absent = (container == null || ops.isProxy(container) || isMarrowProxy(container));
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            recordError(DIAG_INVOKE_ERROR, "pollEndpoint(face=" + key.face + ") proxy check failed: " + t);
+            return null;
         }
-        if (summary != null) {
-            clearIndeterminate(container);
+        ContainerSummary summary;
+        if (absent) {
+            summary = null;
+        } else {
+            summary = querySummaryInternal(container, key.face, false);
+            if (summary == null) {
+                return null;
+            }
+            if (!summary.present) {
+                summary = null;
+            }
+        }
+        if (summary != null && !summary.lootReadsSkipped) {
+            clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
         }
 
         InventoryDelta delta = null;
@@ -1833,6 +1880,7 @@ public final class VanillaPortBusBridge {
             } catch (Throwable t) {
                 rethrowIfFatal(t);
                 recordError(DIAG_INVOKE_ERROR, "ContainerResolver failed for " + key + ": " + t);
+                continue;
             }
             InventoryDelta d = pollEndpoint(key, cont);
             if (d != null) {
@@ -1856,13 +1904,28 @@ public final class VanillaPortBusBridge {
                 return false;
             }
         }
-        boolean absent = (container == null || ops.isProxy(container) || isMarrowProxy(container));
-        ContainerSummary summary = absent ? null : querySummary(container, key.face);
-        if (summary != null && !summary.present) {
-            summary = null;
+        boolean absent;
+        try {
+            absent = (container == null || ops.isProxy(container) || isMarrowProxy(container));
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            recordError(DIAG_INVOKE_ERROR, "refreshTrackedBaseline(face=" + key.face + ") proxy check failed: " + t);
+            return false;
         }
-        if (summary != null) {
-            clearIndeterminate(container);
+        ContainerSummary summary;
+        if (absent) {
+            summary = null;
+        } else {
+            summary = querySummaryInternal(container, key.face, false);
+            if (summary == null) {
+                return false;
+            }
+            if (!summary.present) {
+                summary = null;
+            }
+        }
+        if (summary != null && !summary.lootReadsSkipped) {
+            clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
         }
         synchronized (trackerLock) {
             TrackedEndpoint prev = tracked.get(key);
@@ -2084,6 +2147,50 @@ public final class VanillaPortBusBridge {
         }
     }
 
+    private static final class IndeterminateState {
+        boolean allSlots;
+        final BitSet slots = new BitSet();
+
+        void mark(int slot) {
+            if (slot == INDETERMINATE_ALL_SLOTS || slot < 0) {
+                allSlots = true;
+                slots.clear();
+            } else if (!allSlots) {
+                slots.set(slot);
+            }
+        }
+
+        boolean clearCovered(int[] coveredSlots, int totalSlots) {
+            if (allSlots) {
+                if (totalSlots <= 0 || coveredSlots == null || coveredSlots.length < totalSlots) {
+                    return false;
+                }
+                BitSet seen = new BitSet(totalSlots);
+                for (int i = 0; i < coveredSlots.length; i++) {
+                    int s = coveredSlots[i];
+                    if (s >= 0 && s < totalSlots) {
+                        seen.set(s);
+                    }
+                }
+                if (seen.cardinality() >= totalSlots) {
+                    allSlots = false;
+                    slots.clear();
+                    return true;
+                }
+                return false;
+            }
+            if (coveredSlots != null) {
+                for (int i = 0; i < coveredSlots.length; i++) {
+                    int s = coveredSlots[i];
+                    if (s >= 0) {
+                        slots.clear(s);
+                    }
+                }
+            }
+            return slots.isEmpty();
+        }
+    }
+
     private void expungeStaleIndeterminateLocked() {
         Reference<?> ref;
         while ((ref = indeterminateQueue.poll()) != null) {
@@ -2091,14 +2198,20 @@ public final class VanillaPortBusBridge {
         }
     }
 
-    private void markIndeterminate(Object container) {
+    private void markIndeterminate(Object container, int slot) {
         indeterminateCount.incrementAndGet();
         if (container == null) {
             return;
         }
         synchronized (trackerLock) {
             expungeStaleIndeterminateLocked();
-            indeterminateContainers.add(new WeakIdentityKey(container, indeterminateQueue));
+            WeakIdentityKey lookup = new WeakIdentityKey(container, null);
+            IndeterminateState state = indeterminateContainers.get(lookup);
+            if (state == null) {
+                state = new IndeterminateState();
+                indeterminateContainers.put(new WeakIdentityKey(container, indeterminateQueue), state);
+            }
+            state.mark(slot);
         }
     }
 
@@ -2111,7 +2224,29 @@ public final class VanillaPortBusBridge {
             if (indeterminateContainers.isEmpty()) {
                 return false;
             }
-            return indeterminateContainers.contains(new WeakIdentityKey(container, null));
+            return indeterminateContainers.containsKey(new WeakIdentityKey(container, null));
+        }
+    }
+
+    private boolean clearIndeterminateCovered(Object container, int[] coveredSlots, int totalSlots) {
+        if (container == null) {
+            return false;
+        }
+        synchronized (trackerLock) {
+            expungeStaleIndeterminateLocked();
+            if (indeterminateContainers.isEmpty()) {
+                return false;
+            }
+            WeakIdentityKey lookup = new WeakIdentityKey(container, null);
+            IndeterminateState state = indeterminateContainers.get(lookup);
+            if (state == null) {
+                return false;
+            }
+            if (state.clearCovered(coveredSlots, totalSlots)) {
+                indeterminateContainers.remove(lookup);
+                return true;
+            }
+            return false;
         }
     }
 
@@ -2124,7 +2259,7 @@ public final class VanillaPortBusBridge {
             if (indeterminateContainers.isEmpty()) {
                 return false;
             }
-            return indeterminateContainers.remove(new WeakIdentityKey(container, null));
+            return indeterminateContainers.remove(new WeakIdentityKey(container, null)) != null;
         }
     }
 

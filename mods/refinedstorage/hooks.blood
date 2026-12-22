@@ -120,6 +120,7 @@ priv const RHK_PLAYER_LIST_CAP: u64 = 256u64
 priv const RHK_PLAYER_MAIN_SLOTS: u16 = 27u16
 priv const RHK_PLAYER_HOTBAR_SLOTS: u16 = 9u16
 priv const RHK_PLAYER_OFFHAND_SLOT: u16 = 40u16
+priv const RHK_NO_PLAYER_SLOT: u16 = 0xFFFFu16
 priv const RHK_CLOT_SEC_CONTENT: u8 = 10u8
 priv const RHK_CLOT_SEC_RECIPES: u8 = 11u8
 priv const RHK_CLOT_MAX_BYTES: u64 = 32u64 * 1024u64 * 1024u64
@@ -536,6 +537,8 @@ priv struct RhkLiveBox {
     pub active_handheld_meta_id: u32
     /// `true` while an `MCP1`-backed `PortableGrid` opened via live `on_item_action` is active.
     pub active_handheld_is_portable: bool
+    /// Recorded hotbar or offhand slot index for the open `PortableGrid` (`RHK_NO_PLAYER_SLOT` when unknown).
+    pub active_handheld_slot: u16
 }
 
 priv enum RhkLiveClaim {
@@ -582,6 +585,7 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         active_handheld_item_hash: 0u64
         active_handheld_meta_id: 0u32
         active_handheld_is_portable: false
+        active_handheld_slot: RHK_NO_PLAYER_SLOT
     }
 }
 
@@ -723,6 +727,7 @@ priv fn rhk_create_live_box(move next_state: RsLiveState, has_world: bool, dirty
         active_handheld_item_hash: 0u64
         active_handheld_meta_id: 0u32
         active_handheld_is_portable: false
+        active_handheld_slot: RHK_NO_PLAYER_SLOT
     }
     let new_h: u64 = match std.hot.try_box_new_shared<RhkLiveBox>(move fresh) {
         .Ok(val) => val,
@@ -773,6 +778,7 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     active_handheld_item_hash: 0u64
                     active_handheld_meta_id: 0u32
                     active_handheld_is_portable: false
+                    active_handheld_slot: RHK_NO_PLAYER_SLOT
                 }
                 let _: Option<RhkLiveBox> = std.hot.try_box_put<RhkLiveBox>(h, move updated)
                 return next_gen
@@ -1553,15 +1559,42 @@ priv fn rhk_event_player_pos(st: RsLiveState) -> (i32, f64, f64, f64) needs { ma
     (st.local_player_dim, st.local_player_x, st.local_player_y, st.local_player_z)
 }
 
-priv fn rhk_update_player_handheld_meta(
+priv fn rhk_slot_matches_handheld(
+    pid: u32,
+    slot: u16,
+    item_hash: u64,
+    folded_base: u64,
+    expected_meta: u32,
+) -> Option<marrow.StackHandle> needs { marrow.WorldRead } {
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+    if marrow.stack_handle_is_empty(sh) {
+        return .None
+    }
+    let base_match: bool = sh.key.bits == item_hash
+        || (folded_base != 0u64 && resource.key_base(sh.key).bits == folded_base)
+    if !base_match {
+        return .None
+    }
+    let sh_meta: u32 = if resource.key_is_valid(sh.key) && resource.key_meta_hash(sh.key) != 0u32 {
+        resource.key_meta_hash(sh.key)
+    } else {
+        (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    }
+    if sh_meta != expected_meta {
+        return .None
+    }
+    .Some(sh)
+}
+
+priv fn rhk_find_player_handheld_slot(
     pid: u32,
     hand: u8,
     item_hash: u64,
-    old_meta: u32,
-    new_meta: u32,
-) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if pid == 0u32 || item_hash == 0u64 || old_meta == new_meta || !rhk_host_has_player(pid) {
-        return false
+    expected_meta: u32,
+    preferred_slot: u16,
+) -> Option<(u16, marrow.StackHandle)> needs { marrow.WorldRead } {
+    if pid == 0u32 || item_hash == 0u64 || !rhk_host_has_player(pid) {
+        return .None
     }
     let folded_base: u64 = content.canonical_to_resource_key_bits(
         content.CanonicalKey.new(content.RES_KIND_ITEM, item_hash),
@@ -1569,36 +1602,62 @@ priv fn rhk_update_player_handheld_meta(
     ) ?? 0u64
     let start: u16 = if hand == 1u8 { RHK_PLAYER_OFFHAND_SLOT } else { 0u16 }
     let end: u16 = if hand == 1u8 { RHK_PLAYER_OFFHAND_SLOT + 1u16 } else { RHK_PLAYER_HOTBAR_SLOTS }
+    if preferred_slot >= start && preferred_slot < end {
+        if rhk_slot_matches_handheld(pid, preferred_slot, item_hash, folded_base, expected_meta) is .Some(sh) {
+            return .Some((preferred_slot, sh))
+        }
+    }
+    let match_count: u16 = 0u16
+    let found_slot: u16 = RHK_NO_PLAYER_SLOT
+    let found_sh: marrow.StackHandle = marrow.stack_handle_empty()
     let s: u16 = start
     while s < end {
-        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
-        if !marrow.stack_handle_is_empty(sh) {
-            let base_match: bool = sh.key.bits == item_hash
-                || (folded_base != 0u64 && resource.key_base(sh.key).bits == folded_base)
-            let sh_meta: u32 = if resource.key_is_valid(sh.key) && resource.key_meta_hash(sh.key) != 0u32 {
-                resource.key_meta_hash(sh.key)
-            } else {
-                (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+        if rhk_slot_matches_handheld(pid, s, item_hash, folded_base, expected_meta) is .Some(sh) {
+            match_count += 1u16
+            if match_count > 1u16 {
+                return .None
             }
-            if base_match && (old_meta == 0u32 || sh_meta == old_meta) {
-                let next_key: resource.ResourceKey = if resource.key_is_valid(sh.key) {
-                    resource.key_with_meta(sh.key, new_meta)
-                } else {
-                    sh.key
-                }
-                let next_sh: marrow.StackHandle = marrow.StackHandle {
-                    key: next_key
-                    amount: sh.amount
-                    aux_val: new_meta.to_u64()
-                }
-                if marrow.WorldWrite.set_player_slot(pid, s, next_sh) {
-                    return true
-                }
-            }
+            found_slot = s
+            found_sh = sh
         }
         s += 1u16
     }
-    false
+    if match_count == 1u16 {
+        .Some((found_slot, found_sh))
+    } else {
+        .None
+    }
+}
+
+priv fn rhk_update_player_handheld_meta(
+    pid: u32,
+    hand: u8,
+    item_hash: u64,
+    old_meta: u32,
+    new_meta: u32,
+    preferred_slot: u16,
+) -> Option<u16> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if old_meta == new_meta {
+        return .None
+    }
+    let .Some((slot, sh)) = rhk_find_player_handheld_slot(pid, hand, item_hash, old_meta, preferred_slot) else {
+        return .None
+    }
+    let next_key: resource.ResourceKey = if resource.key_is_valid(sh.key) {
+        resource.key_with_meta(sh.key, new_meta)
+    } else {
+        sh.key
+    }
+    let next_sh: marrow.StackHandle = marrow.StackHandle {
+        key: next_key
+        amount: sh.amount
+        aux_val: new_meta.to_u64()
+    }
+    if marrow.WorldWrite.set_player_slot(pid, slot, next_sh) {
+        .Some(slot)
+    } else {
+        .None
+    }
 }
 
 priv fn rhk_save_active_handheld_if_portable(mut box_val: RhkLiveBox) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -1625,14 +1684,15 @@ priv fn rhk_save_active_handheld_if_portable(mut box_val: RhkLiveBox) needs { ma
                 let _: bool = component.ComponentInternTable.release(mut box_val.state.components, next_id)
             }
         } else {
-            let wrote: bool = rhk_update_player_handheld_meta(
+            let updated_slot: Option<u16> = rhk_update_player_handheld_meta(
                 box_val.active_handheld_pid,
                 box_val.active_handheld_hand,
                 box_val.active_handheld_item_hash,
                 prev,
                 next_id,
+                box_val.active_handheld_slot,
             )
-            if wrote {
+            if updated_slot.is_some() {
                 if prev != component.META_ID_EMPTY {
                     let _: bool = component.ComponentInternTable.release(mut box_val.state.components, prev)
                 }
@@ -1644,6 +1704,7 @@ priv fn rhk_save_active_handheld_if_portable(mut box_val: RhkLiveBox) needs { ma
         }
     }
     box_val.active_handheld_is_portable = false
+    box_val.active_handheld_slot = RHK_NO_PLAYER_SLOT
 }
 
 priv fn rhk_close_active_screen(mut box_val: RhkLiveBox) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
@@ -1669,6 +1730,7 @@ priv fn rhk_close_active_screen(mut box_val: RhkLiveBox) -> bool needs { marrow.
         }
         box_val.ui_state.pending_close_screen = false
         box_val.active_handheld_is_portable = false
+        box_val.active_handheld_slot = RHK_NO_PLAYER_SLOT
         rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
         let _: bool = marrow.WorldWrite.close_screen()
         box_val.dirty = true
@@ -2662,20 +2724,33 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                     mut frame,
                     live.meta_id,
                 )
+                let preferred_slot: u16 = if box_val.active_handheld_is_portable
+                    && box_val.active_handheld_pid == actor.to_u32()
+                    && box_val.active_handheld_hand == live.hand
+                    && box_val.active_handheld_item_hash == live.item_hash
+                    && box_val.active_handheld_meta_id == live.meta_id
+                {
+                    box_val.active_handheld_slot
+                } else {
+                    RHK_NO_PLAYER_SLOT
+                }
                 let effective_meta: u32 = if mres.meta_changed { mres.new_meta_id } else { live.meta_id }
                 let meta_committed: bool = false
+                let written_slot: u16 = RHK_NO_PLAYER_SLOT
                 if mres.meta_changed {
                     let is_pg: bool = mres.base.item_id == RS_PORTABLE_GRID
                         || mres.base.item_id == RS_CREATIVE_PORTABLE_GRID
-                    let wrote: bool = rhk_update_player_handheld_meta(
+                    let updated_slot: Option<u16> = rhk_update_player_handheld_meta(
                         actor.to_u32(),
                         live.hand,
                         live.item_hash,
                         live.meta_id,
                         mres.new_meta_id,
+                        preferred_slot,
                     )
-                    if wrote {
+                    if updated_slot is .Some(ws) {
                         meta_committed = true
+                        written_slot = ws
                         if is_pg && live.meta_id != component.META_ID_EMPTY {
                             let _: bool = component.ComponentInternTable.release(mut box_val.state.components, live.meta_id)
                         }
@@ -2690,13 +2765,28 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
                     box_val.ui_state.overlay = RsGuiSdkOverlay.None
                     box_val.prev_esc_down = false
                     if mres.base.opened_screen_id == RS_SCREEN_PORTABLE_GRID {
+                        let open_slot: u16 = if written_slot != RHK_NO_PLAYER_SLOT {
+                            written_slot
+                        } else if rhk_find_player_handheld_slot(
+                            actor.to_u32(),
+                            live.hand,
+                            live.item_hash,
+                            effective_meta,
+                            preferred_slot,
+                        ) is .Some((fs, _)) {
+                            fs
+                        } else {
+                            RHK_NO_PLAYER_SLOT
+                        }
                         box_val.active_handheld_pid = actor.to_u32()
                         box_val.active_handheld_hand = live.hand
                         box_val.active_handheld_item_hash = live.item_hash
                         box_val.active_handheld_meta_id = effective_meta
                         box_val.active_handheld_is_portable = true
+                        box_val.active_handheld_slot = open_slot
                     } else {
                         box_val.active_handheld_is_portable = false
+                        box_val.active_handheld_slot = RHK_NO_PLAYER_SLOT
                     }
                     let _: bool = marrow.WorldWrite.open_screen(
                         actor.to_u32(),

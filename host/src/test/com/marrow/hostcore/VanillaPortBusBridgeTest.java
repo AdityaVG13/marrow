@@ -2433,8 +2433,12 @@ public final class VanillaPortBusBridgeTest {
         int setCalls;
         boolean inPlaceCopy;
         boolean throwOnGet;
+        int throwOnGetSlot = -1;
         int throwOnGetAfterSet = -1;
         int failSetSlot = -1;
+        boolean sided;
+        int[][] faceSlots;
+        boolean pendingLootTable;
         boolean storeBeforeThrow;
         boolean throwOnceOnSet;
         boolean restoreReturnsNull;
@@ -2450,12 +2454,18 @@ public final class VanillaPortBusBridgeTest {
 
         @Override public boolean isProxy(Object o) { return false; }
         @Override public Object resolveContainer(Object l, int x, int y, int z) { return null; }
-        @Override public boolean isSided(Object c) { return false; }
+        @Override public boolean isSided(Object c) { return sided; }
         @Override public int getContainerSize(Object c) { return slots.length; }
-        @Override public int[] getSlotsForFace(Object c, int f) { return null; }
+        @Override public int[] getSlotsForFace(Object c, int f) {
+            if (!sided || faceSlots == null || f < 0 || f >= faceSlots.length) {
+                return null;
+            }
+            return faceSlots[f];
+        }
+        @Override public boolean hasPendingLootTable(Object c) { return pendingLootTable; }
         @Override public Object getItem(Object c, int s) {
             getCalls++;
-            if (throwOnGet || (throwOnGetAfterSet >= 0 && setCalls >= throwOnGetAfterSet)) {
+            if (throwOnGet || s == throwOnGetSlot || (throwOnGetAfterSet >= 0 && setCalls >= throwOnGetAfterSet)) {
                 throw new IllegalStateException("simulated getItem failure");
             }
             return slots[s];
@@ -2613,15 +2623,114 @@ public final class VanillaPortBusBridgeTest {
         br.pollEndpoint(ep, chest);
         TransferResult rr = br.insertItem(ep, chest, "minecraft:iron_ingot", 0, 4L, false, true);
         check(rr.indeterminate && br.needsResync(chest), "re-read failure marks indeterminate");
-        br.pollEndpoint(ep, chest);
+        InventoryDelta failDelta = br.pollEndpoint(ep, chest);
+        check(failDelta == null, "pollEndpoint while unreadable emits no REMOVED delta");
+        check(br.isTracked(ep), "endpoint remains tracked during unreadable poll");
         check(br.needsResync(chest), "pollEndpoint while still unreadable keeps needsResync true");
         or.throwOnGetAfterSet = -1;
         or.failSetSlot = -1;
         or.slots[0] = new ObfStack(or.iron, 4);
         InventoryDelta resyncDelta = br.pollEndpoint(ep, chest);
-        check(resyncDelta != null && !br.needsResync(chest), "successful pollEndpoint resyncs and clears needsResync");
+        check(resyncDelta != null && resyncDelta.kind == InventoryDelta.Kind.MODIFIED && !br.needsResync(chest),
+            "successful pollEndpoint resyncs with MODIFIED and clears needsResync");
         TransferResult afterResync = br.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 2L, false, true);
         eq(2L, afterResync.moved, "transfers resume after resync");
         eq(6, or.slots[0].count, "slot now 6 after resumed transfer");
+
+        // 8. Transient getItem throw on a populated chest preserves baseline (no REMOVED or ADDED).
+        final ReconcileOps ot = new ReconcileOps(2);
+        ot.slots[0] = new ObfStack(ot.iron, 12);
+        final VanillaPortBusBridge bt = new VanillaPortBusBridge(ot);
+        final List<InventoryDelta> observed = new ArrayList<InventoryDelta>();
+        bt.setDeltaListener(new DeltaListener() {
+            @Override
+            public void onInventoryDelta(InventoryDelta delta) {
+                observed.add(delta);
+            }
+        });
+        EndpointKey epT = new EndpointKey(0, 4, 5, 6, VanillaPortBusBridge.FACE_UP);
+        InventoryDelta initT = bt.pollEndpoint(epT, chest);
+        check(initT != null && initT.kind == InventoryDelta.Kind.ADDED, "initial populated poll emits ADDED");
+        long fpT = bt.endpointFingerprint(epT);
+        long genT = bt.endpointGeneration(epT);
+        ot.throwOnGet = true;
+        check(!bt.querySummary(chest, VanillaPortBusBridge.FACE_UP).present, "querySummary reports absent on throw");
+        check(bt.pollEndpoint(epT, chest) == null, "transient getItem throw emits no REMOVED delta");
+        check(bt.isTracked(epT), "populated endpoint stays tracked after transient getItem throw");
+        eq(genT, bt.endpointGeneration(epT), "generation unchanged after transient getItem throw");
+        eq(fpT, bt.endpointFingerprint(epT), "fingerprint unchanged after transient getItem throw");
+        check(!bt.refreshTrackedBaseline(epT, chest), "refreshTrackedBaseline skips baseline removal on throw");
+        check(bt.isTracked(epT), "populated endpoint stays tracked after failed refreshTrackedBaseline");
+        List<InventoryDelta> bulkThrow = bt.pollAllTracked(new ContainerResolver() {
+            @Override
+            public Object resolve(EndpointKey k) {
+                throw new IllegalStateException("simulated resolver failure");
+            }
+        });
+        eq(0, bulkThrow.size(), "pollAllTracked resolver throw emits no REMOVED delta");
+        check(bt.isTracked(epT), "endpoint stays tracked after resolver throw");
+        ot.throwOnGet = false;
+        check(bt.pollEndpoint(epT, chest) == null, "recovery poll with unchanged contents emits no ADDED/MODIFIED");
+        eq(genT, bt.endpointGeneration(epT), "generation unchanged on recovery poll");
+        eq(1, observed.size(), "listener saw only initial ADDED across transient throw");
+        InventoryDelta remT = bt.pollEndpoint(epT, null);
+        check(remT != null && remT.kind == InventoryDelta.Kind.REMOVED, "confirmed null container emits REMOVED");
+        check(!bt.isTracked(epT), "confirmed null container untracks endpoint");
+        eq(2, observed.size(), "listener saw ADDED then REMOVED only");
+
+        // 9. Sided furnace: indeterminate write on UP slot 0 is not cleared by polling NORTH/DOWN or loot skip.
+        ReconcileOps of = new ReconcileOps(3);
+        of.sided = true;
+        of.faceSlots = new int[6][];
+        of.faceSlots[VanillaPortBusBridge.FACE_DOWN] = new int[] { 2 };
+        of.faceSlots[VanillaPortBusBridge.FACE_UP] = new int[] { 0 };
+        of.faceSlots[VanillaPortBusBridge.FACE_NORTH] = new int[] { 1 };
+        of.faceSlots[VanillaPortBusBridge.FACE_SOUTH] = new int[] { 1 };
+        of.faceSlots[VanillaPortBusBridge.FACE_WEST] = new int[] { 1 };
+        of.faceSlots[VanillaPortBusBridge.FACE_EAST] = new int[] { 1 };
+        Object furnace = new Object();
+        of.failSetSlot = 0;
+        of.throwOnGetAfterSet = 1;
+        VanillaPortBusBridge bf = new VanillaPortBusBridge(of);
+        EndpointKey fUp = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_UP);
+        EndpointKey fNorth = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_NORTH);
+        EndpointKey fDown = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_DOWN);
+        check(bf.pollEndpoint(fUp, furnace) != null, "furnace UP initial ADDED");
+        check(bf.pollEndpoint(fNorth, furnace) != null, "furnace NORTH initial ADDED");
+        check(bf.pollEndpoint(fDown, furnace) != null, "furnace DOWN initial ADDED");
+        TransferResult fFail = bf.insertItem(fUp, furnace, "minecraft:iron_ingot", 0, 3L, false, true);
+        check(fFail.indeterminate && bf.needsResync(furnace), "furnace slot 0 write failure marks indeterminate");
+        // Allow reading fuel slot 1 and output slot 2 while slot 0 remains unreadable.
+        of.throwOnGetAfterSet = -1;
+        of.throwOnGetSlot = 0;
+        of.failSetSlot = -1;
+        of.slots[1] = new ObfStack(of.iron, 2);
+        InventoryDelta northDelta = bf.pollEndpoint(fNorth, furnace);
+        check(northDelta != null && northDelta.kind == InventoryDelta.Kind.MODIFIED, "NORTH still sees fuel update");
+        check(bf.needsResync(furnace), "polling NORTH (slot 1) must NOT clear indeterminate slot 0");
+        of.slots[1] = new ObfStack(of.iron, 5);
+        check(bf.refreshTrackedBaseline(fNorth, furnace), "refreshTrackedBaseline on NORTH refreshes slot 1");
+        check(bf.needsResync(furnace), "refreshTrackedBaseline on NORTH must NOT clear indeterminate slot 0");
+        check(bf.pollEndpoint(fDown, furnace) == null, "DOWN unchanged");
+        check(bf.needsResync(furnace), "polling DOWN (slot 2) must NOT clear indeterminate slot 0");
+        TransferResult blockedNorth = bf.insertItem(furnace, VanillaPortBusBridge.FACE_NORTH, "minecraft:iron_ingot", 0, 1L, false, true);
+        check(blockedNorth.indeterminate && blockedNorth.moved == 0L, "NORTH transfer stays paused while slot 0 indeterminate");
+        TransferResult blockedUp = bf.insertItem(furnace, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 1L, false, true);
+        check(blockedUp.indeterminate && blockedUp.moved == 0L, "UP transfer stays paused while slot 0 indeterminate");
+        check(bf.pollEndpoint(fUp, furnace) == null, "polling unreadable UP returns null without REMOVED");
+        check(bf.isTracked(fUp) && bf.needsResync(furnace), "UP stays tracked and indeterminate while slot 0 throws");
+        // Pending loot table skips slot reads, so it must not clear indeterminate state either.
+        of.throwOnGetSlot = -1;
+        of.pendingLootTable = true;
+        check(bf.pollEndpoint(fUp, furnace) == null, "pending loot UP poll leaves baseline unchanged");
+        check(bf.needsResync(furnace), "pending loot UP poll must NOT clear indeterminate slot 0");
+        of.pendingLootTable = false;
+        of.slots[0] = new ObfStack(of.iron, 3);
+        InventoryDelta upRecovered = bf.pollEndpoint(fUp, furnace);
+        check(upRecovered != null && upRecovered.kind == InventoryDelta.Kind.MODIFIED, "readable UP poll emits MODIFIED");
+        check(!bf.needsResync(furnace), "readable UP poll covering slot 0 clears needsResync");
+        TransferResult resumed = bf.insertItem(furnace, VanillaPortBusBridge.FACE_NORTH, "minecraft:iron_ingot", 0, 1L, false, true);
+        eq(1L, resumed.moved, "NORTH transfer resumes after slot 0 resync");
+        eq(6, of.slots[1].count, "fuel slot now 6 after resumed transfer");
     }
 }

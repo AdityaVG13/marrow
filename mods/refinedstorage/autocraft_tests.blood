@@ -1859,7 +1859,65 @@ test "rs_v16_pattern_slot_swap_no_transmutation" {
     assert storage.StorageNetwork.available(w.storage, rk_log) == 3i64
     assert rat_count(w, rk_dblock) == 0i64
 
+    // Output-only edit on explicit recipe_id 888 (1 log -> 4 planks edited to 1 log -> 1 plank)
+    // must reject reserved plan and fail/refund running and queued tasks (no underfilled completion).
+    let spec_p1_id: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec_p1_id.recipe_id = 888u32
+    spec_p1_id.inputs.push(RsPatternEntry.resource(0u8, ck_log, 0u32, 1i64))
+    spec_p1_id.outputs.push(RsPatternEntry.resource(0u8, ck_plank, 0u32, 1i64))
+    let .Some(raw_p1_id) = rs_encode_pattern_mcp1(spec_p1_id) else { assert false; return }
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_p_id.view_of()).is_some()
+    let p_out_res: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    assert p_out_res.ok && p_out_res.steps[0u64].recipe_id == 888u32
+    let p_out_run: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    let .Some(tid_out_run) = RsWorld.start_autocraft(mut w, p_out_run) else { assert false; return }
+    let p_out_q: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    let .Some(tid_out_q) = RsWorld.enqueue_autocraft(mut w, p_out_q) else { assert false; return }
+    assert storage.StorageNetwork.available(w.storage, rk_log) == 0i64
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_p1_id.view_of()).is_some()
+    assert RsWorld.crafter_resolved_recipe_id(w, 0u64, 0u64) == 888u32
+    assert RsWorld.start_autocraft(mut w, p_out_res).is_none()
+    assert RsWorld.step_autocrafts(mut w) == 0u32
+    let .Some(idx_orun) = RsWorld.find_task_index(w, tid_out_run) else { assert false; return }
+    let .Some(idx_oq) = RsWorld.find_task_index(w, tid_out_q) else { assert false; return }
+    assert w.active_tasks[idx_orun].state == craft.TaskState.Failed
+    assert w.active_tasks[idx_oq].state == craft.TaskState.Failed
+    assert rat_count(w, rk_log) == 3i64
+    assert storage.StorageNetwork.available(w.storage, rk_log) == 3i64
+    assert rat_count(w, rk_plank) == 0i64
+
+    // Byproduct-only edit on explicit recipe_id 888 is also rejected; identical reinstall still passes.
+    let ck_stick: content.CanonicalKey = content.CanonicalKey.item("minecraft", "stick")
+    let spec_pb_id: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec_pb_id.recipe_id = 888u32
+    spec_pb_id.inputs.push(RsPatternEntry.resource(0u8, ck_log, 0u32, 1i64))
+    spec_pb_id.outputs.push(RsPatternEntry.resource(0u8, ck_plank, 0u32, 4i64))
+    spec_pb_id.byproducts.push(RsPatternEntry.resource(0u8, ck_stick, 0u32, 1i64))
+    let .Some(raw_pb_id) = rs_encode_pattern_mcp1(spec_pb_id) else { assert false; return }
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_pb_id.view_of()).is_some()
+    let p_byp: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    assert p_byp.ok
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_p_id.view_of()).is_some()
+    assert RsWorld.start_autocraft(mut w, p_byp).is_none()
+    assert rat_count(w, rk_log) == 3i64
+    assert storage.StorageNetwork.available(w.storage, rk_log) == 3i64
+
+    // Unchanged explicit recipe_id 888 still succeeds after identical reinstall (plus speed upgrade).
+    let p_ok_888: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    assert p_ok_888.ok
+    let up_spd: UpgradeSet = UpgradeSet.empty()
+    up_spd.speed = 1u8
+    assert RsWorld.apply_node_upgrades(mut w, crafter, up_spd)
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_p_id.view_of()).is_some()
+    let .Some(tid_ok_888) = RsWorld.start_autocraft(mut w, p_ok_888) else { assert false; return }
+    assert RsWorld.step_autocrafts(mut w) == 1u32
+    let .Some(idx_ok_888) = RsWorld.find_task_index(w, tid_ok_888) else { assert false; return }
+    assert w.active_tasks[idx_ok_888].state == craft.TaskState.Completed
+    assert rat_count(w, rk_plank) == 4i64
+    assert rat_count(w, rk_log) == 2i64
+
     // Colliding explicit recipe_id across two slots with differing definitions keeps both distinct.
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_d_id.view_of()).is_some()
     assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 1u64, raw_p_id.view_of()).is_some()
     let s0_rid: u32 = RsWorld.crafter_resolved_recipe_id(w, 0u64, 0u64)
     let s1_rid: u32 = RsWorld.crafter_resolved_recipe_id(w, 0u64, 1u64)
@@ -1912,12 +1970,55 @@ test "rs_v16_external_storage_concurrent_edit_reconciles" {
     assert storage.StorageNetwork.get(w.storage, iron) == 7i64
     assert storage.StorageNetwork.get(w.storage, cobble) == 3i64
 
-    // Concurrent physical drain exceeding pending extraction clamps at 0.
-    assert storage.StorageNetwork.extract(mut w.storage, iron, 3i64, true, false) == 3i64
-    assert resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false) == 6i64
+    // Atomic network extraction debits physical inventory immediately so two withdrawals conserve 7 iron.
+    assert RsWorld.simulate_extract_with_external(mut w, einv, iron, 3i64, true) == 3i64
+    let net_taken: i64 = RsWorld.extract_with_external(mut w, mut einv, iron, 3i64, true)
+    let direct_taken: i64 = resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false)
     let _: i64 = RsWorld.step_io_nodes(mut w, mut einv)
-    assert resource.Inventory.count_of(einv[0u64], iron, true) == 0i64
+    let chest_rem: i64 = resource.Inventory.count_of(einv[0u64], iron, true)
+    assert net_taken == 3i64 && direct_taken == 4i64 && chest_rem == 0i64
+    assert chest_rem + net_taken + direct_taken == 7i64
     assert storage.StorageNetwork.get(w.storage, iron) == 0i64
+
+    // Reverse ordering: direct drain of 6 first, then atomic network extraction takes only remaining 1.
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    let direct2: i64 = resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false)
+    assert RsWorld.simulate_extract_with_external(mut w, einv, iron, 3i64, true) == 1i64
+    let net2: i64 = RsWorld.extract_with_external(mut w, mut einv, iron, 3i64, true)
+    let chest2: i64 = resource.Inventory.count_of(einv[0u64], iron, true)
+    assert direct2 == 6i64 && net2 == 1i64 && chest2 == 0i64
+    assert chest2 + net2 + direct2 == 7i64
+    assert storage.StorageNetwork.get(w.storage, iron) == 0i64
+
+    // Deferred network extract followed by concurrent physical drain reports exact confirmed debit + shortfall.
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    let req3: i64 = storage.StorageNetwork.extract(mut w.storage, iron, 3i64, true, false)
+    let direct3: i64 = resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false)
+    let debited3: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let short3: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    RsWorld.flush_external_storages_confirmed(mut w, mut einv, mut debited3, mut short3)
+    let conf3: i64 = rsw_bag_get(debited3.view_of(), iron.bits)
+    let sf3: i64 = rsw_bag_get(short3.view_of(), iron.bits)
+    let chest3: i64 = resource.Inventory.count_of(einv[0u64], iron, true)
+    assert req3 == 3i64 && direct3 == 6i64 && conf3 == 1i64 && sf3 == 2i64 && conf3 + sf3 == req3
+    assert chest3 == 0i64 && chest3 + conf3 + direct3 == 7i64
+    assert storage.StorageNetwork.get(w.storage, iron) == 0i64
+
+    // Syncing before flushing also captures the 2-unit shortfall without silently dropping it.
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    let req4: i64 = storage.StorageNetwork.extract(mut w.storage, iron, 3i64, true, false)
+    let direct4: i64 = resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false)
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    let _: i64 = RsWorld.step_io_nodes(mut w, mut einv)
+    let short4: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut w)
+    let sf4: i64 = rsw_bag_get(short4.view_of(), iron.bits)
+    let chest4: i64 = resource.Inventory.count_of(einv[0u64], iron, true)
+    assert req4 == 3i64 && direct4 == 6i64 && sf4 == 2i64
+    assert chest4 == 0i64 && chest4 + (req4 - sf4) + direct4 == 7i64
+    assert RsWorld.take_external_withdrawal_shortfalls(mut w).len() == 0u64
 }
 
 test "rs_v16_fuzzy_crafting_and_export_preserve_metadata" {

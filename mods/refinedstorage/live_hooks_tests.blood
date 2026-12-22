@@ -1913,6 +1913,7 @@ test "rs_live_hooks_crafter_6mode_acm_clicks_portable_refcount_and_color_masks" 
             active_handheld_item_hash: pg_hash
             active_handheld_meta_id: mid
             active_handheld_is_portable: true
+            active_handheld_slot: RHK_NO_PLAYER_SLOT
         }
         rhk_save_active_handheld_if_portable(mut live_box)
         assert component.ComponentInternTable.refcount(live_box.state.components, mid) == 1u32
@@ -2097,6 +2098,7 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
         active_handheld_item_hash: pg_hash
         active_handheld_meta_id: old_id
         active_handheld_is_portable: true
+        active_handheld_slot: RHK_NO_PLAYER_SLOT
     }
 
     provide { marrow.SimHostV2(sim) } {
@@ -2292,5 +2294,131 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
     marrow.sim_push_packet(gsim, ch_ghost, gpid.to_u32(), gbytes.view_of())
     provide { marrow.SimHostV2(gsim) } {
         assert rs_drain_jei_c2s_channels(mut gst, 0i32, 0.5f64, 64.5f64, 0.5f64) == 1u32
+    }
+}
+
+test "rs_v22_portable_grid_exact_meta_and_slot_disambiguation" {
+    let pg_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8)
+    let pg_hash: u64 = pg_ck.id_hash
+    let pg_blank_key: resource.ResourceKey = rs_canonical_to_resource_key(pg_ck, component.META_ID_EMPTY)
+
+    // 1. Slot 0 holds a configured grid; slot 1 holds a blank grid (meta_id == 0).
+    // Sneak-binding the blank grid must update slot 1 only and leave slot 0 intact.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHostV2(sim) } {
+        reset_rs_live_state()
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 2i32, RS_CONTROLLER, RS_COLOR_GRAY)
+        let cfg: RsPortableGridComponent = RsPortableGridComponent.new(false)
+        cfg.energy = 777i64
+        let .Some(cfg_id) = rs_intern_portable_grid(mut seed.components, cfg) else { assert false; return }
+        assert rs_hooks_world_save(seed)
+        assert on_world_load()
+
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: rs_canonical_to_resource_key(pg_ck, cfg_id)
+            amount: 1i64
+            aux_val: cfg_id.to_u64()
+        })
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, marrow.StackHandle {
+            key: pg_blank_key
+            amount: 1i64
+            aux_val: 0u64
+        })
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            hook_id: 35u16
+            face: world_pool.FACE_UP
+            hand: 0u8
+            flags: RHK_EV_FLAG_SNEAK
+            dim: 0i32
+            x: 2i32
+            y: 64i32
+            z: 2i32
+            cx: 0i32
+            cz: 0i32
+            player_id: 1u32
+            block_state_id: 0u32
+            meta_id: component.META_ID_EMPTY
+            damage: 0.0f32
+            block_hash: 0u64
+            item_hash: pg_hash
+        })
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        let s0_after: u32 = resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 0u16).key)
+        let s1_after: u32 = resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 1u16).key)
+        assert s0_after == cfg_id
+        assert s1_after != component.META_ID_EMPTY && s1_after != cfg_id
+        assert on_world_save()
+        let chk: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut chk)
+        assert component.ComponentInternTable.refcount(chk.components, cfg_id) == 1u32
+        assert component.ComponentInternTable.refcount(chk.components, s1_after) == 1u32
+        assert component.ComponentInternTable.len(chk.components) == 2u64
+        let .Some(s0_comp) = rs_lookup_portable_grid(chk.components, cfg_id) else { assert false; return }
+        assert s0_comp.energy == 777i64 && !s0_comp.bound
+        let .Some(s1_comp) = rs_lookup_portable_grid(chk.components, s1_after) else { assert false; return }
+        assert s1_comp.bound && s1_comp.target_x == 2i32 && s1_comp.target_y == 64i32 && s1_comp.target_z == 2i32
+
+        // 2. Two blank grids (meta_id == 0) in slots 2 and 3 with no recorded active slot -> reject ambiguous write (zero leak).
+        assert marrow.WorldWrite.set_player_slot(1u32, 2u16, marrow.StackHandle {
+            key: pg_blank_key
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(1u32, 3u16, marrow.StackHandle {
+            key: pg_blank_key
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert on_item_action() == RS_ACTION_RES_SUCCESS
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 0u16).key) == cfg_id
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 1u16).key) == s1_after
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 2u16).key) == component.META_ID_EMPTY
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 3u16).key) == component.META_ID_EMPTY
+        assert on_world_save()
+        let chk2: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut chk2)
+        assert component.ComponentInternTable.refcount(chk2.components, cfg_id) == 1u32
+        assert component.ComponentInternTable.refcount(chk2.components, s1_after) == 1u32
+        assert component.ComponentInternTable.len(chk2.components) == 2u64
+        on_shutdown()
+    }
+
+    // 3. Recorded active_handheld_slot prefers that exact slot even when two slots share the same meta_id.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let _peid2 = marrow.sim_add_player(sim2, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let box_st: RsLiveState = RsLiveState.new()
+    let lb: RhkLiveBox = rhk_fresh_box(1u64)
+    lb.state = move box_st
+    lb.has_world = true
+    lb.world_checked = true
+    lb.active_handheld_pid = 1u32
+    lb.active_handheld_hand = 0u8
+    lb.active_handheld_item_hash = pg_hash
+    lb.active_handheld_meta_id = component.META_ID_EMPTY
+    lb.active_handheld_is_portable = true
+    lb.active_handheld_slot = 4u16
+    lb.state.portable_grid_state.energy = 420i64
+    provide { marrow.SimHostV2(sim2) } {
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: pg_blank_key
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(1u32, 4u16, marrow.StackHandle {
+            key: pg_blank_key
+            amount: 1i64
+            aux_val: 0u64
+        })
+        rhk_save_active_handheld_if_portable(mut lb)
+        assert resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 0u16).key) == component.META_ID_EMPTY
+        let saved_id: u32 = resource.key_meta_hash(marrow.WorldRead.player_slot_get(1u32, 4u16).key)
+        assert saved_id != component.META_ID_EMPTY
+        assert lb.active_handheld_meta_id == saved_id
+        assert lb.active_handheld_slot == RHK_NO_PLAYER_SLOT
+        assert component.ComponentInternTable.refcount(lb.state.components, saved_id) == 1u32
     }
 }
