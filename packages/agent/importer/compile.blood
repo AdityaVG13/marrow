@@ -574,6 +574,86 @@ priv fn pack_and_attach_sprites(
     }
 }
 
+priv fn split_item_model_canon(canon: [u8]) -> Option<(u64, u64, u64)> {
+    let n: u64 = canon.len()
+    if !starts_with_bytes(canon, "assets/") {
+        return .None
+    }
+    let ns_start: u64 = 7u64
+    let ns_end: u64 = ns_start
+    while ns_end < n && canon[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    // Require non-empty `<ns>`, `"/models/item/"` (13 B), non-empty `<id>`, and `".json"` (5 B).
+    if ns_end == ns_start || ns_end + 18u64 >= n {
+        return .None
+    }
+    let id_start: u64 = ns_end + 13u64
+    let id_end: u64 = n - 5u64
+    if !std.bytes.eq(canon[ns_end..id_start], "/models/item/") {
+        return .None
+    }
+    if !std.bytes.eq(canon[id_end..n], ".json") {
+        return .None
+    }
+    .Some((ns_end, id_start, id_end))
+}
+
+priv fn plan_contains_canon(entries: [PlannedEntry], target: [u8]) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let cmp: i32 = bytes_cmp(entries[mid].canon, target)
+        if cmp == 0i32 {
+            return true
+        }
+        if cmp < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn synthesize_missing_client_item_defs(entries: [PlannedEntry], mut clot: pack.ClotBuilder) {
+    let item_path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    let model_ref: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(144u64)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind == .Model {
+            let canon: [u8] = entries[i].canon
+            match split_item_model_canon(canon) {
+                .None => (),
+                .Some(parts) => {
+                    let ns: [u8] = canon[7u64..parts.0]
+                    let id: [u8] = canon[parts.1..parts.2]
+                    item_path.clear()
+                    item_path.push_str("assets/")
+                    item_path.push_bytes(ns)
+                    item_path.push_str("/items/")
+                    item_path.push_bytes(id)
+                    item_path.push_str(".json")
+                    if !plan_contains_canon(entries, item_path.view_of()) {
+                        model_ref.clear()
+                        model_ref.push_bytes(ns)
+                        model_ref.push_str(":item/")
+                        model_ref.push_bytes(id)
+                        body.clear()
+                        body.push_str("{\"model\":{\"type\":\"minecraft:model\",\"model\":")
+                        push_json_escaped(mut body, model_ref.view_of())
+                        body.push_str("}}")
+                        clot.add_asset(bytes_to_str_lossy(item_path), body.view_of())
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+}
+
 /// Compiles allowed runtime assets from `zip_bytes` into a deterministic,
 /// BLAKE3-256-verified `.clot` image along with `THIRD_PARTY_LICENSES.md` and an `ImportReport`.
 ///
@@ -581,9 +661,13 @@ priv fn pack_and_attach_sprites(
 /// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
 /// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
 ///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
-/// - Prefers `src/generated/` / `src/generated_resources/` over `src/main/` for colliding
-///   non-mergeable assets (such as `blockstates/*.json` and `models/*.json`).
+/// - Prefers `src/generated/`, `src/generated_resources/`, `src/generated-client/`, and
+///   `src/generated-data/` over `src/main/` for colliding non-mergeable assets (such as
+///   `blockstates/*.json` and `models/*.json`).
 /// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
+/// - Synthesizes minimal vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`)
+///   for each included `assets/<ns>/models/item/<id>.json` when not already present in the VFS,
+///   without altering archive entry reconciliation counts in `ImportReport`.
 /// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
 ///   are packed into one or more DEFLATE-compressed PNG atlas pages (`ATLAS_PNG_PATH` or
 ///   `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) in `SECT_ASSET_VFS` (`4`) with
@@ -748,6 +832,8 @@ pub fn compile_archive_to_clot(
         }
         i += 1u64
     }
+
+    synthesize_missing_client_item_defs(plan.entries.view_of(), mut clot)
 
     let atlas_dims: (u32, u32) = pack_and_attach_sprites(
         mut clot,

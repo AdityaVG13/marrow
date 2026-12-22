@@ -31,40 +31,10 @@ pub fn parse_control_json(raw: str) -> Option<ControlInfo> {
     } catch {
         std.json.Bad { .. } => return .None,
     }
-    if !is_valid_bearer_token(token) {
+    if !is_valid_http_bearer_token(token) {
         return .None
     }
     .Some(ControlInfo { port: port_u64.to_u32(), token: move token })
-}
-
-priv fn is_valid_bearer_token(token: str) -> bool {
-    if token.len() == 0u64 {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < token.len() {
-        let c: u8 = token.byte(i)
-        if c < 33u8 || c == 127u8 {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn drv_is_valid_http_target(s: str) -> bool {
-    if s.len() == 0u64 || s.byte(0u64) != '/' {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < s.len() {
-        let c: u8 = s.byte(i)
-        if c <= 32u8 || c == 127u8 {
-            return false
-        }
-        i += 1u64
-    }
-    true
 }
 
 priv fn default_game_dir() -> str needs { std.sys.Env } {
@@ -85,46 +55,6 @@ priv struct HttpResp {
     pub body: Vec<u8>
 }
 
-priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
-    let n: u64 = buf.len()
-    let i: u64 = 0u64
-    while i + 3u64 < n {
-        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
-            return .Some((i, i + 4u64))
-        }
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j + 1u64 < n {
-        if buf[j] == 10u8 && buf[j + 1u64] == 10u8 {
-            return .Some((j, j + 2u64))
-        }
-        j += 1u64
-    }
-    .None
-}
-
-priv fn parse_http_status(header: [u8]) -> u32 {
-    let n: u64 = header.len()
-    let i: u64 = 0u64
-    while i < n && header[i] != ' ' && header[i] != 10u8 && header[i] != 13u8 {
-        i += 1u64
-    }
-    while i < n && header[i] == ' ' {
-        i += 1u64
-    }
-    let code: u32 = 0u32
-    let digits: u32 = 0u32
-    while i < n && digits < 3u32 {
-        let c: u8 = header[i]
-        if c < '0' || c > '9' { break }
-        code = code * 10u32 + (c - '0').to_u32()
-        digits += 1u32
-        i += 1u64
-    }
-    if digits == 3u32 { code } else { 0u32 }
-}
-
 priv fn http_local_request(
     port: u32,
     token: str,
@@ -134,64 +64,17 @@ priv fn http_local_request(
     max_resp: u64,
     timeout_ms: u32,
 ) -> Result<HttpResp, str> needs { sys.SysC } {
-    if !is_valid_bearer_token(token) {
-        return .Err("invalid bearer token in control.json")
-    }
-    if !drv_is_valid_http_target(path) {
-        return .Err("invalid HTTP request target")
-    }
-    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + path.len() + body.len())
-    req.push_str(method)
-    req.push_byte(' ')
-    req.push_str(path)
-    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
-    req.push_u64(port.to_u64())
-    req.push_str("\r\nAuthorization: Bearer ")
-    req.push_str(token)
-    req.push_str("\r\nConnection: close\r\n")
-    if method == "POST" || body.len() > 0u64 {
-        req.push_str("Content-Type: application/json\r\nContent-Length: ")
-        req.push_u64(body.len())
-        req.push_str("\r\n")
-    }
-    req.push_str("\r\n")
-    if body.len() > 0u64 {
-        req.push_str(body)
-    }
-
-    let cap: u64 = if max_resp < 4096u64 { 4096u64 } else { max_resp }
-    let rbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
-    let dst: [u8] = rbuf.slice_mut(0u64, cap)
-    let got: i32 = sys.SysC.msys_http_get_local(port, req.view_of(), mut dst, timeout_ms)
-    if got < 0i32 {
-        if got == -2i32 {
-            return .Err("cannot connect to 127.0.0.1:${port} (is Minecraft running with --agent?)")
-        } else if got == -3i32 {
-            return .Err("failed to send HTTP request to 127.0.0.1:${port}")
-        } else if got == -4i32 {
-            return .Err("timed out waiting for response from 127.0.0.1:${port}")
-        }
-        return .Err("local HTTP error ${got}")
-    }
-    let got_u: u64 = got.to_u64()
-    if got_u > cap {
-        return .Err("local HTTP response exceeded buffer capacity")
-    }
-    let raw: [u8] = rbuf.view_of()[0u64..got_u]
-    match find_header_end(raw) {
-        .Some((hdr_end, body_start)) => {
-            let status: u32 = parse_http_status(raw[0u64..hdr_end])
-            let blen: u64 = got_u - body_start
-            let out: Vec<u8> = Vec.with_capacity<u8>(blen)
-            let k: u64 = 0u64
-            while k < blen {
-                out.push(raw[body_start + k])
-                k += 1u64
-            }
-            .Ok(HttpResp { status: status, body: move out })
+    http_local_request_strict(
+        LocalHttpRequest {
+            port: port,
+            token: token.clone(),
+            method: method.clone(),
+            path: path.clone(),
+            body: body.clone(),
         },
-        .None => .Err("malformed HTTP response (${got_u} bytes, missing header terminator)"),
-    }
+        max_resp,
+        timeout_ms,
+    )
 }
 
 priv fn load_control(game_dir: str) -> Result<ControlInfo, str> needs { std.sys.Fs } {
@@ -1245,15 +1128,75 @@ priv fn cmd_mcp(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
 }
 
 test "cli_mcp_and_drive_hardening" {
-    // Reject tokens containing CR, LF, space, or control bytes.
+    // Reject tokens containing CR, LF, space, DEL, non-ASCII, or any ASCII control byte.
+    assert parse_control_json("{\"port\": 9000, \"token\": \"!~tok_09-\"}") is .Some(_)
     assert parse_control_json("{\"port\": 9000, \"token\": \"tok\\r\\nX-Bad: 1\"}") is .None
     assert parse_control_json("{\"port\": 9000, \"token\": \"tok with space\"}") is .None
     assert parse_control_json("{\"port\": 9000, \"token\": \"tok\\n\"}") is .None
-    assert drv_is_valid_http_target("/state")
-    assert drv_is_valid_http_target("/logs?since=10")
-    assert !drv_is_valid_http_target("http://evil/")
-    assert !drv_is_valid_http_target("/state HTTP/1.1")
-    assert !drv_is_valid_http_target("/state\r\nX-Bad: 1")
+    assert parse_control_json("{\"port\": 9000, \"token\": \"tok\\t\"}") is .None
+    assert parse_control_json("{\"port\": 9000, \"token\": \"tok\\b\"}") is .None
+    assert parse_control_json("{\"port\": 9000, \"token\": \"tok\\f\"}") is .None
+    let hex: [u8] = "0123456789abcdef"
+    let ctl: u8 = 0u8
+    while ctl < 32u8 {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"port\": 9000, \"token\": \"a\\u00")
+        jb.push_byte(hex[(ctl / 16u8).to_u64()])
+        jb.push_byte(hex[(ctl % 16u8).to_u64()])
+        jb.push_str("b\"}")
+        assert parse_control_json(bytes_to_str_lossy(jb)) is .None
+        ctl += 1u8
+    }
+    assert parse_control_json("{\"port\": 9000, \"token\": \"a\\u007fb\"}") is .None
+    let raw_ctls: [u8; 6] = [0x00u8, 0x07u8, 0x09u8, 0x0Au8, 0x1Fu8, 0x7Fu8]
+    let rci: u64 = 0u64
+    while rci < 6u64 {
+        let rb: std.bytes.Bytes = std.bytes.Bytes.new()
+        rb.push_str("{\"port\": 9000, \"token\": \"a")
+        rb.push_byte(raw_ctls[rci])
+        rb.push_str("b\"}")
+        assert parse_control_json(bytes_to_str_lossy(rb)) is .None
+        rci += 1u64
+    }
+    let non_ascii_tok: std.bytes.Bytes = std.bytes.Bytes.new()
+    non_ascii_tok.push_str("{\"port\": 9000, \"token\": \"a")
+    non_ascii_tok.push_byte(0xC3u8)
+    non_ascii_tok.push_byte(0xA9u8)
+    non_ascii_tok.push_str("b\"}")
+    assert parse_control_json(bytes_to_str_lossy(non_ascii_tok)) is .None
+    let long_tok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CLI_HTTP_MAX_TOKEN_BYTES + 64u64)
+    long_tok.push_str("{\"port\": 9000, \"token\": \"")
+    let lti: u64 = 0u64
+    while lti <= CLI_HTTP_MAX_TOKEN_BYTES {
+        long_tok.push_byte('a')
+        lti += 1u64
+    }
+    long_tok.push_str("\"}")
+    assert parse_control_json(bytes_to_str_lossy(long_tok)) is .None
+
+    // Shared strict origin-form target validation and HTTP/1.1 framing parity with `agent`.
+    assert is_valid_http_target("/state")
+    assert is_valid_http_target("/logs?since=10")
+    assert !is_valid_http_target("http://evil/")
+    assert !is_valid_http_target("/state HTTP/1.1")
+    assert !is_valid_http_target("/state\r\nX-Bad: 1")
+    assert !is_valid_http_target("/state#frag")
+    let del_target: std.bytes.Bytes = std.bytes.Bytes.new()
+    del_target.push_str("/state")
+    del_target.push_byte(0x7Fu8)
+    assert !is_valid_http_target(bytes_to_str_lossy(del_target))
+
+    assert build_strict_http_local_request(LocalHttpRequest {
+        port: 9000u32, token: "ok_tok", method: "POST", path: "/act", body: "{}",
+    }) is .Ok { .. }
+    assert build_strict_http_local_request(LocalHttpRequest {
+        port: 9000u32, token: "ok_tok", method: "GET", path: "/state#frag", body: "",
+    }) is .Err { .. }
+    assert parse_strict_http_response("HTTP/1.1 200 OK\nContent-Length: 2\n\n{}") is .Err { .. }
+    assert parse_strict_http_response("HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n") is .Err { .. }
+    assert parse_strict_http_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") is .Err { .. }
+    assert parse_strict_http_response("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na") is .Err { .. }
+    assert parse_strict_http_response("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}") is .Err { .. }
 
     // Validate slider values as RFC 8259 JSON numbers.
     assert is_valid_json_number("0")
