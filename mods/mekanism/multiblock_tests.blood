@@ -1,0 +1,702 @@
+namespace mekanism
+
+// Unit, regression, persistence, and `@budget(max_heap_allocs: 0)` tests for all 8 Mekanism
+// 10.8.0 multiblocks, WasteBarrel, MekMbPool chunk freezing, and FormulaicAssemblicator.
+
+priv fn mbt_make_hollow_shell(sx: u32, sy: u32, sz: u32, interior_role: u8) -> Vec<u8> {
+    let total: u64 = sx.to_u64() * sy.to_u64() * sz.to_u64()
+    let roles: Vec<u8> = Vec.filled<u8>(total, graph.ROLE_EMPTY)
+    let y: u32 = 0u32
+    while y < sy {
+        let on_y: u32 = if y == 0u32 || y + 1u32 == sy { 1u32 } else { 0u32 }
+        let z: u32 = 0u32
+        while z < sz {
+            let on_z: u32 = if z == 0u32 || z + 1u32 == sz { 1u32 } else { 0u32 }
+            let x: u32 = 0u32
+            while x < sx {
+                let on_x: u32 = if x == 0u32 || x + 1u32 == sx { 1u32 } else { 0u32 }
+                let axes: u32 = on_x + on_y + on_z
+                let r: u8 = if axes >= 2u32 {
+                    graph.ROLE_FRAME
+                } else if axes == 1u32 {
+                    if x == 1u32 && y == 1u32 && z == 0u32 {
+                        graph.ROLE_VALVE
+                    } else if x == 1u32 && y == 1u32 && z + 1u32 == sz {
+                        graph.ROLE_CONTROLLER
+                    } else {
+                        graph.ROLE_GLASS
+                    }
+                } else {
+                    interior_role
+                }
+                roles[graph.mb_index(x, y, z, sx, sz)] = r
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    roles
+}
+
+priv fn mbt_make_res(min_x: i32, min_y: i32, min_z: i32, sx: u32, sy: u32, sz: u32, valves: u32) -> graph.MbResult {
+    let ivol: u32 = if sx >= 3u32 && sy >= 3u32 && sz >= 3u32 {
+        (sx - 2u32) * (sy - 2u32) * (sz - 2u32)
+    } else {
+        0u32
+    }
+    graph.MbResult {
+        valid: true,
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: min_x + (sx - 1u32).to_i32(),
+        max_y: min_y + (sy - 1u32).to_i32(),
+        max_z: min_z + (sz - 1u32).to_i32(),
+        volume: sx * sy * sz,
+        interior_vol: ivol,
+        valve_count: valves,
+        err_code: graph.MB_OK,
+        err_x: 0i32,
+        err_y: 0i32,
+        err_z: 0i32,
+    }
+}
+
+priv fn mbt_build_sample_recipes() -> craft.RecipeIndex {
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let plank: u64 = item_key(101u32).bits
+    let cobble: u64 = item_key(102u32).bits
+    let iron: u64 = item_key(103u32).bits
+    let redstone: u64 = item_key(104u32).bits
+    let stick: u64 = item_key(105u32).bits
+    let piston: u64 = item_key(201u32).bits
+    let torch: u64 = item_key(202u32).bits
+    let coal: u64 = item_key(106u32).bits
+
+    // Recipe 1: shaped 3x3 Piston (3 planks, 4 cobble, 1 iron, 1 redstone).
+    let piston_ins: [craft.Ingredient; 9] = [
+        craft.Ingredient.item(plank, 1i64),
+        craft.Ingredient.item(plank, 1i64),
+        craft.Ingredient.item(plank, 1i64),
+        craft.Ingredient.item(cobble, 1i64),
+        craft.Ingredient.item(iron, 1i64),
+        craft.Ingredient.item(cobble, 1i64),
+        craft.Ingredient.item(cobble, 1i64),
+        craft.Ingredient.item(redstone, 1i64),
+        craft.Ingredient.item(cobble, 1i64),
+    ]
+    let piston_outs: [craft.Output; 1] = [craft.Output.guaranteed(piston, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut idx, 1u32, .Shaped, piston_ins, piston_outs, "piston")
+
+    // Recipe 2: shapeless 4 torches (1 coal + 1 stick).
+    let torch_ins: [craft.Ingredient; 2] = [
+        craft.Ingredient.item(coal, 1i64),
+        craft.Ingredient.item(stick, 1i64),
+    ]
+    let torch_outs: [craft.Output; 1] = [craft.Output.guaranteed(torch, 4i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut idx, 2u32, .Shapeless, torch_ins, torch_outs, "torch")
+
+    craft.RecipeIndex.build(mut idx)
+    idx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mbt_zero_alloc_hot_paths(mut mat: InductionMatrix, mut fus: FusionReactor) -> (i64, i64) {
+    let moved: i64 = 0i64
+    let gen: i64 = 0i64
+    let i: u32 = 0u32
+    while i < 16u32 {
+        InductionMatrix.begin_tick(mut mat)
+        moved += InductionMatrix.insert(mut mat, 50_000i64)
+        moved += InductionMatrix.extract(mut mat, 25_000i64)
+        gen += FusionReactor.step(mut fus)
+        i += 1u32
+    }
+    (moved, gen)
+}
+
+test "dynamic_tank_validation_io_and_codec" {
+    let pool: MekMbPool = MekMbPool.new()
+    let shell: Vec<u8> = mbt_make_hollow_shell(3u32, 3u32, 3u32, graph.ROLE_EMPTY)
+    let res: graph.MbResult = MekMbPool.validate(
+        mut pool,
+        .DynamicTank,
+        10i32, 64i32, -5i32,
+        3u32, 3u32, 3u32,
+        shell.view_of(),
+        10i32, 64i32, -5i32,
+    )
+    assert res.valid
+    assert res.volume == 27u32
+    assert res.valve_count == 1u32
+
+    let tank: DynamicTank = DynamicTank.new(0i32, res)
+    // 27 * 350,000 mB * 81 droplets/mB = 765,450,000 droplets.
+    assert tank.capacity == 27i64 * 350_000i64 * 81i64
+    assert tank.record.min_corner == graph.pack_pos(10i32, 64i32, -5i32)
+
+    let added_w: i64 = DynamicTank.insert_fluid(mut tank, FLUID_WATER, 81_000i64)
+    assert added_w == 81_000i64
+    // Cannot mix chemical or a second fluid while holding water.
+    assert DynamicTank.insert_chemical(mut tank, CHEM_HYDROGEN, 81i64) == 0i64
+    assert DynamicTank.insert_fluid(mut tank, FLUID_BRINE, 81i64) == 0i64
+    assert DynamicTank.resource_key(tank) == fluid_key(FLUID_WATER)
+
+    // Save/load round-trip preserves exact state and negative min_corner.
+    let blob: Vec<u8> = DynamicTank.encode_blob(tank, true)
+    let hdr_res = try save.inspect_blob(blob.view_of())
+    let hdr_ok: bool = match hdr_res {
+        .Ok { value } => value.schema_hash == MEK_TANK_SCHEMA_HASH && value.schema_version == MEK_TANK_SCHEMA_VERSION,
+        .Err { .. } => false,
+    }
+    assert hdr_ok
+    let dec_tank_res = try DynamicTank.decode_blob(blob.view_of(), 65_536u32)
+    let dec_tank_ok: bool = match dec_tank_res {
+        .Ok { value } => value == tank,
+        .Err { .. } => false,
+    }
+    assert dec_tank_ok
+
+    // Drain water, then switch cleanly to a chemical.
+    assert DynamicTank.extract_fluid(mut tank, FLUID_WATER, 100_000i64) == 81_000i64
+    assert tank.content_kind == TANK_CONTENT_EMPTY
+    assert DynamicTank.insert_chemical(mut tank, CHEM_POLONIUM, 16_200i64) == 16_200i64
+    assert tank.content_kind == TANK_CONTENT_CHEMICAL
+    assert DynamicTank.extract_chemical(mut tank, CHEM_POLONIUM, 8_100i64) == 8_100i64
+    assert tank.amount == 8_100i64
+
+    // Zero valves blocks valve insert/extract.
+    let no_valve: DynamicTank = DynamicTank.new(0i32, mbt_make_res(0i32, 0i32, 0i32, 3u32, 3u32, 3u32, 0u32))
+    assert DynamicTank.insert_fluid(mut no_valve, FLUID_WATER, 81i64) == 0i64
+}
+
+test "boiler_and_turbine_closed_loop_and_freeze" {
+    let b_res: graph.MbResult = mbt_make_res(0i32, 64i32, 0i32, 4u32, 5u32, 4u32, 2u32)
+    let boiler: BoilerWrap = BoilerWrap.new(0i32, b_res, 4u32)
+    assert BoilerWrap.insert_water(mut boiler, 810_000i64) == 810_000i64
+    assert BoilerWrap.insert_superheated_sodium(mut boiler, 400_000i64) == 400_000i64
+    let steam: i64 = BoilerWrap.step(mut boiler)
+    assert steam > 0i64
+    // Exact conservation of water + steam and superheated + cooled sodium.
+    assert boiler.inner.water + boiler.inner.steam == 810_000i64
+    assert boiler.inner.superheated_sodium + boiler.inner.cooled_sodium == 400_000i64
+
+    let t_res: graph.MbResult = mbt_make_res(10i32, 64i32, 0i32, 5u32, 6u32, 5u32, 2u32)
+    let turbine: TurbineWrap = TurbineWrap.new(0i32, t_res, 8u32, 4u32, 4u32, 4u32, 2u32)
+    let moved: i64 = BoilerWrap.extract_steam(mut boiler, steam)
+    assert TurbineWrap.insert_steam(mut turbine, moved) == moved
+    let gen: i64 = TurbineWrap.step(mut turbine)
+    assert gen > 0i64
+    assert turbine.stored_energy == gen
+    // Closed-loop water return: steam + condensed_water == moved.
+    assert turbine.inner.steam + turbine.inner.condensed_water == moved
+    let out_e: i64 = TurbineWrap.extract_energy(mut turbine, gen / 2i64)
+    assert out_e == gen / 2i64
+
+    // Freezing stops stepping without clearing water/steam/energy.
+    let saved_w: i64 = boiler.inner.water
+    let saved_e: i64 = turbine.stored_energy
+    MbRecord.set_frozen(mut boiler.record, true)
+    MbRecord.set_frozen(mut turbine.record, true)
+    assert BoilerWrap.step(mut boiler) == 0i64
+    assert TurbineWrap.step(mut turbine) == 0i64
+    assert boiler.inner.water == saved_w
+    assert turbine.stored_energy == saved_e
+}
+
+test "fission_scram_logic_and_meltdown_radiation" {
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let f_res: graph.MbResult = mbt_make_res(32i32, 64i32, 48i32, 5u32, 6u32, 5u32, 2u32)
+    let reactor: FissionWrap = FissionWrap.new(0i32, f_res, 4u32, 2u32, thermo.COOLANT_WATER)
+    // Control rods (2) cap max burn rate below raw 4 fuel assemblies.
+    assert FissionWrap.max_burn_rate(reactor) == 2i64 * 81_000i64
+    FissionWrap.set_burn_rate(mut reactor, 10i64 * 81_000i64)
+    assert reactor.inner.burn_rate_target == 2i64 * 81_000i64
+
+    // Logic reports insufficient fuel before loading.
+    assert FissionWrap.logic_outputs(reactor).insufficient_fuel
+
+    assert FissionWrap.insert_fuel(mut reactor, 405_000i64) == 405_000i64
+    assert FissionWrap.insert_coolant(mut reactor, 50_000_000i64) == 50_000_000i64
+    FissionWrap.set_burn_rate(mut reactor, 810i64)
+    assert FissionWrap.set_active(mut reactor, true)
+    let lo1: FissionLogicOut = FissionWrap.step(mut reactor, mut rad)
+    assert lo1.activation
+    assert reactor.inner.fuel + reactor.inner.waste == 405_000i64
+    assert reactor.inner.coolant + reactor.inner.heated_coolant == 50_000_000i64
+    assert thermo.RadiationField.get_chunk(rad, 0i32, 2i32, 3i32) == 0i64
+
+    // Manual SCRAM halts burn and can be reset before meltdown.
+    FissionWrap.trigger_scram(mut reactor)
+    assert reactor.inner.scram
+    assert !FissionWrap.set_active(mut reactor, true)
+    let fuel_before: i64 = reactor.inner.fuel
+    let _: FissionLogicOut = FissionWrap.step(mut reactor, mut rad)
+    assert reactor.inner.fuel == fuel_before
+    FissionWrap.reset_scram(mut reactor)
+    assert !reactor.inner.scram
+
+    // Auto-SCRAM on logic temperature alert trips cleanly without melting down.
+    let safe_r: FissionWrap = FissionWrap.new(0i32, f_res, 2u32, 2u32, thermo.COOLANT_SODIUM)
+    safe_r.auto_scram_on_logic = true
+    safe_r.temp_alert_mk = 600_000i64
+    assert FissionWrap.insert_fuel(mut safe_r, 81_000i64) == 81_000i64
+    FissionWrap.set_burn_rate(mut safe_r, 1_000i64)
+    assert FissionWrap.set_active(mut safe_r, true)
+    let _: FissionLogicOut = FissionWrap.step(mut safe_r, mut rad)
+    assert safe_r.inner.scram
+    assert !safe_r.inner.melted_down
+
+    // Dry high-burn run triggers meltdown and emits radiation exactly once into chunk (2, 3).
+    let hot_r: FissionWrap = FissionWrap.new(0i32, f_res, 4u32, 4u32, thermo.COOLANT_WATER)
+    assert FissionWrap.insert_fuel(mut hot_r, 81_000i64) == 81_000i64
+    FissionWrap.set_burn_rate(mut hot_r, 8_100i64)
+    assert FissionWrap.set_active(mut hot_r, true)
+    let t: u32 = 0u32
+    while t < 50u32 && !hot_r.inner.melted_down {
+        let _: FissionLogicOut = FissionWrap.step(mut hot_r, mut rad)
+        t += 1u32
+    }
+    assert hot_r.inner.melted_down
+    assert hot_r.meltdown_emitted
+    let spilled: i64 = thermo.RadiationField.get_chunk(rad, 0i32, 2i32, 3i32)
+    assert spilled >= FISSION_MELTDOWN_BASE_RAD
+    assert FissionWrap.logic_outputs(hot_r).damage
+    // Subsequent step must not double-emit radiation.
+    let _: FissionLogicOut = FissionWrap.step(mut hot_r, mut rad)
+    assert thermo.RadiationField.get_chunk(rad, 0i32, 2i32, 3i32) == spilled
+}
+
+test "evap_tower_brine_and_lithium" {
+    let res: graph.MbResult = mbt_make_res(0i32, 64i32, 0i32, 3u32, 10u32, 3u32, 2u32)
+    let evap: EvapWrap = EvapWrap.new(0i32, res, thermo.TEMP_AMBIENT_MK, .WaterToBrine)
+    assert EvapWrap.insert_input(mut evap, FLUID_LAVA, 8_100i64) == 0i64
+    assert EvapWrap.insert_input(mut evap, FLUID_WATER, 810_000i64) == 810_000i64
+    // Cannot switch mode while non-empty.
+    assert !EvapWrap.set_mode(mut evap, .BrineToLithium)
+    EvapWrap.set_solar_panels(mut evap, 4u8)
+    EvapWrap.set_heater_j(mut evap, 5_000i64)
+    let produced: i64 = 0i64
+    let i: u32 = 0u32
+    while i < 10u32 {
+        produced += EvapWrap.step(mut evap, true)
+        i += 1u32
+    }
+    assert produced > 0i64
+    // Exact 10:1 conservation: water + 10 * brine == initial.
+    assert evap.inner.input + evap.inner.output * 10i64 == 810_000i64
+
+    // Feed brine into a second tower for lithium.
+    let li_evap: EvapWrap = EvapWrap.new(0i32, res, thermo.TEMP_AMBIENT_MK, .BrineToLithium)
+    let brine: i64 = EvapWrap.extract_output(mut evap, produced)
+    assert EvapWrap.insert_input(mut li_evap, FLUID_BRINE, brine) == brine
+    EvapWrap.set_heater_j(mut li_evap, 20_000i64)
+    let li_out: i64 = 0i64
+    i = 0u32
+    while i < 20u32 {
+        li_out += EvapWrap.step(mut li_evap, false)
+        i += 1u32
+    }
+    assert li_out > 0i64
+    assert li_evap.inner.input + li_evap.inner.output * 10i64 == brine
+}
+
+test "fusion_ignition_modes_and_issue_7957_retention" {
+    let pool: MekMbPool = MekMbPool.new()
+    let shell: Vec<u8> = mbt_make_hollow_shell(5u32, 5u32, 5u32, graph.ROLE_EMPTY)
+    let res: graph.MbResult = MekMbPool.validate(
+        mut pool,
+        .FusionReactor,
+        14i32, 64i32, 14i32,
+        5u32, 5u32, 5u32,
+        shell.view_of(),
+        14i32, 64i32, 14i32,
+    )
+    assert res.valid
+
+    let fus: FusionReactor = FusionReactor.new(0i32, res)
+    // Injection rate clamps to [0..=98] and rounds down to even.
+    FusionReactor.set_injection_rate(mut fus, 99u8)
+    assert fus.injection_rate == 98u8
+    FusionReactor.set_injection_rate(mut fus, 11u8)
+    assert fus.injection_rate == 10u8
+
+    // Cannot ignite without both hohlraum and sufficient laser energy.
+    assert !FusionReactor.try_ignite(mut fus)
+    assert FusionReactor.load_hohlraum(mut fus)
+    let _: i64 = FusionReactor.receive_laser_j(mut fus, FUSION_IGNITION_LASER_J - 1i64)
+    assert !FusionReactor.try_ignite(mut fus)
+    let _: i64 = FusionReactor.receive_laser_j(mut fus, 1i64)
+    assert FusionReactor.try_ignite(mut fus)
+    assert fus.ignited
+    assert !fus.hohlraum_loaded
+    assert fus.laser_energy_j == 0i64
+    assert fus.plasma_temp_mk >= FUSION_IGNITION_TEMP_MK
+
+    // Air-cooled direct E/t with D + T.
+    assert FusionReactor.insert_deuterium(mut fus, 100i64 * 81i64) == 8_100i64
+    assert FusionReactor.insert_tritium(mut fus, 100i64 * 81i64) == 8_100i64
+    let gen: i64 = FusionReactor.step(mut fus)
+    assert gen == 10i64 * FUSION_ENERGY_PER_MB_DT
+    assert fus.deuterium == 95i64 * 81i64
+    assert fus.tritium == 95i64 * 81i64
+
+    // Issue #7957: FROZEN_UNLOADED preserves ignited, fuel, and plasma_temp_mk.
+    let .Some(rec_id) = MekMbPool.register(mut pool, .FusionReactor, 0i32, res, 0u32) else {
+        assert false
+        return
+    }
+    let saved_temp: i64 = fus.plasma_temp_mk
+    let saved_energy: i64 = fus.energy
+    let saved_d: i64 = fus.deuterium
+    // Spans chunks (0,0), (1,0), (0,1), (1,1). Unload (1,0) -> frozen.
+    assert MekMbPool.on_chunk_loaded(mut pool, 0i32, 1i32, 0i32, false) == 1u32
+    MekMbPool.sync_record(pool, rec_id, mut fus.record)
+    assert MbRecord.is_frozen(fus.record)
+    let k: u32 = 0u32
+    while k < 200u32 {
+        assert FusionReactor.step(mut fus) == 0i64
+        k += 1u32
+    }
+    assert fus.ignited
+    assert fus.plasma_temp_mk == saved_temp
+    assert fus.energy == saved_energy
+    assert fus.deuterium == saved_d
+
+    // Unloading a second chunk keeps it frozen; reloading only (1,0) keeps it frozen.
+    assert MekMbPool.on_chunk_loaded(mut pool, 0i32, 0i32, 1i32, false) == 0u32
+    assert MekMbPool.on_chunk_loaded(mut pool, 0i32, 1i32, 0i32, true) == 0u32
+    assert MekMbPool.is_frozen(pool, rec_id)
+    // Reloading (0,1) unfreezes; reactor continues burning seamlessly.
+    assert MekMbPool.on_chunk_loaded(mut pool, 0i32, 0i32, 1i32, true) == 1u32
+    MekMbPool.sync_record(pool, rec_id, mut fus.record)
+    assert !MbRecord.is_frozen(fus.record)
+
+    // Issue #7957: save/load round-trip preserves ignited, plasma_temp_mk, and fuel.
+    let blob: Vec<u8> = FusionReactor.encode_blob(fus, false)
+    let loaded_res = try FusionReactor.decode_blob(blob.view_of(), 65_536u32)
+    let loaded: FusionReactor = match loaded_res {
+        .Ok { value } => value,
+        .Err { .. } => {
+            assert false
+            fus
+        }
+    }
+    assert loaded == fus
+    assert loaded.ignited
+    assert FusionReactor.step(mut loaded) > 0i64
+
+    // Water-cooled mode boils steam instead of direct E/t.
+    FusionReactor.set_water_cooled(mut loaded, true)
+    assert FusionReactor.insert_water(mut loaded, 10_000_000i64) == 10_000_000i64
+    let water_gen: i64 = FusionReactor.step(mut loaded)
+    assert water_gen == 0i64
+    assert loaded.last_steam_gen > 0i64
+    assert loaded.steam == loaded.last_steam_gen
+}
+
+test "sps_exact_1000_to_1_ratio_and_coil_scaling" {
+    let pool: MekMbPool = MekMbPool.new()
+    let shell: Vec<u8> = mbt_make_hollow_shell(7u32, 7u32, 7u32, graph.ROLE_EMPTY)
+    let res: graph.MbResult = MekMbPool.validate(
+        mut pool,
+        .Sps,
+        0i32, 64i32, 0i32,
+        7u32, 7u32, 7u32,
+        shell.view_of(),
+        0i32, 64i32, 0i32,
+    )
+    assert res.valid
+
+    // 1 coil = 200M E/t -> 500 mB polonium/t -> 2 ticks per 1 mB antimatter.
+    let s1: Sps = Sps.new(0i32, res, 1u32)
+    assert Sps.insert_polonium(mut s1, 3_000i64 * 81i64) == 3_000i64 * 81i64
+    assert Sps.insert_energy(mut s1, 1_200_000_000i64) == 1_200_000_000i64
+    assert Sps.step(mut s1) == 0i64
+    assert s1.progress_pol_mb == 500i64
+    assert Sps.step(mut s1) == 81i64
+    assert s1.antimatter == 81i64
+    assert s1.total_polonium_used == 1_000i64 * 81i64
+    assert s1.total_antimatter_made == 81i64
+
+    // 2 coils = 400M E/t -> 1 mB antimatter per tick (2x faster than 1 coil).
+    let s2: Sps = Sps.new(0i32, res, 2u32)
+    assert Sps.insert_polonium(mut s2, 3_000i64 * 81i64) == 3_000i64 * 81i64
+    assert Sps.insert_energy(mut s2, 1_200_000_000i64) == 1_200_000_000i64
+    assert Sps.step(mut s2) == 81i64
+    assert Sps.step(mut s2) == 81i64
+    assert Sps.step(mut s2) == 81i64
+    assert s2.polonium == 0i64
+    assert s2.antimatter == 3i64 * 81i64
+    assert s2.total_polonium_used == s2.total_antimatter_made * 1_000i64
+    assert Sps.extract_antimatter(mut s2, 100i64) == 100i64
+}
+
+test "induction_matrix_tiers_and_issue_7970_preservation" {
+    let res: graph.MbResult = mbt_make_res(0i32, 64i32, 0i32, 5u32, 5u32, 5u32, 2u32)
+    assert res.interior_vol == 27u32
+    let mat: InductionMatrix = InductionMatrix.new(0i32, res)
+    assert InductionMatrix.set_components(mut mat, [1u32, 1u32, 1u32, 1u32], [1u32, 1u32, 1u32, 1u32])
+    let expected_cap: i64 = INDUCTION_CELL_BASIC_CAP
+        + INDUCTION_CELL_ADVANCED_CAP
+        + INDUCTION_CELL_ELITE_CAP
+        + INDUCTION_CELL_ULTIMATE_CAP
+    let expected_rate: i64 = INDUCTION_PROVIDER_BASIC_RATE
+        + INDUCTION_PROVIDER_ADVANCED_RATE
+        + INDUCTION_PROVIDER_ELITE_RATE
+        + INDUCTION_PROVIDER_ULTIMATE_RATE
+    assert mat.energy_cap == expected_cap
+    assert mat.transfer_cap == expected_rate
+
+    // Transfer cap enforces per-tick limit.
+    let pushed: i64 = InductionMatrix.insert(mut mat, expected_rate * 2i64)
+    assert pushed == expected_rate
+    assert InductionMatrix.insert(mut mat, 100i64) == 0i64
+
+    // Issue #7970: adding/removing cells preserves stored energy clamped to new capacity.
+    mat.energy = 10_000_000_000i64
+    assert InductionMatrix.add_cell(mut mat, .Basic, 1u32)
+    assert mat.energy == 10_000_000_000i64
+    // Shrink to a single Basic cell (3.2 G E) -> energy clamped to 3.2 G E, NOT zeroed.
+    assert InductionMatrix.set_components(mut mat, [1u32, 0u32, 0u32, 0u32], [1u32, 0u32, 0u32, 0u32])
+    assert mat.energy == INDUCTION_CELL_BASIC_CAP
+    // Reform with 2 Basic cells (6.4 G E) -> preserves all 3.2 G E.
+    let big_res: graph.MbResult = mbt_make_res(0i32, 64i32, 0i32, 6u32, 6u32, 6u32, 2u32)
+    assert InductionMatrix.reform(mut mat, 0i32, big_res, [2u32, 0u32, 0u32, 0u32], [1u32, 0u32, 0u32, 0u32])
+    assert mat.energy == INDUCTION_CELL_BASIC_CAP
+    // Removing both cells drops capacity to 0 and clamps energy to 0 cleanly.
+    assert InductionMatrix.remove_cell(mut mat, .Basic, 2u32)
+    assert mat.energy == 0i64
+    // Rejects exceeding interior volume.
+    assert !InductionMatrix.add_cell(mut mat, .Ultimate, 100u32)
+}
+
+test "waste_barrel_decay_no_leak_and_break_spill" {
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let barrel: WasteBarrel = WasteBarrel.new()
+    // Rejects non-radioactive chemical.
+    assert WasteBarrel.insert(mut barrel, CHEM_HYDROGEN, 8_100i64) == 0i64
+    assert WasteBarrel.insert(mut barrel, CHEM_SPENT_NUCLEAR_WASTE, 10i64 * 81i64) == 810i64
+    // Cannot extract spent nuclear waste.
+    assert WasteBarrel.extract(mut barrel, 81i64) == 0i64
+    // Decay reduces stored waste without leaking any radiation.
+    let decayed: i64 = WasteBarrel.step(mut barrel, WASTE_BARREL_DECAY_INTERVAL * 3u32)
+    assert decayed == 3i64 * 81i64
+    assert barrel.amount == 7i64 * 81i64
+    assert thermo.RadiationField.chunk_count(rad) == 0u64
+
+    // Breaking emits full remaining 7 mB of spent nuclear waste (10,000 uSv/hr per mB = 70,000).
+    let spilled: i64 = WasteBarrel.on_break(mut barrel, 0i32, 16i32, 32i32, mut rad)
+    assert spilled == 70_000i64
+    assert thermo.RadiationField.get_chunk(rad, 0i32, 1i32, 2i32) == 70_000i64
+    assert barrel.amount == 0i64
+    assert barrel.chem_id == CHEM_EMPTY
+    // Second break emits nothing.
+    assert WasteBarrel.on_break(mut barrel, 0i32, 16i32, 32i32, mut rad) == 0i64
+}
+
+test "formulaic_assemblicator_craft_stock_control_and_codec" {
+    let recipes: craft.RecipeIndex = mbt_build_sample_recipes()
+    let plank: resource.ResourceKey = item_key(101u32)
+    let cobble: resource.ResourceKey = item_key(102u32)
+    let iron: resource.ResourceKey = item_key(103u32)
+    let redstone: resource.ResourceKey = item_key(104u32)
+    let dirt: resource.ResourceKey = item_key(999u32)
+    let piston: resource.ResourceKey = item_key(201u32)
+
+    let asm: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    // Wrong shape is rejected.
+    let bad_grid: [u64; 9] = [
+        plank.bits, cobble.bits, plank.bits,
+        cobble.bits, iron.bits, cobble.bits,
+        cobble.bits, redstone.bits, cobble.bits,
+    ]
+    assert !FormulaicAssemblicator.set_formula(mut asm, bad_grid, recipes)
+    assert !asm.has_formula
+
+    // Valid piston 3x3 grid binds recipe 1.
+    let grid: [u64; 9] = [
+        plank.bits, plank.bits, plank.bits,
+        cobble.bits, iron.bits, cobble.bits,
+        cobble.bits, redstone.bits, cobble.bits,
+    ]
+    assert FormulaicAssemblicator.set_formula(mut asm, grid, recipes)
+    assert asm.has_formula
+    assert asm.formula_recipe_id == 1u32
+
+    // Stock control rejects unrelated items and caps each ingredient to its reserved slots (2 * grid count).
+    FormulaicAssemblicator.set_stock_control(mut asm, true)
+    assert FormulaicAssemblicator.insert_input(mut asm, dirt, 64i64, false) == 0i64
+    // Planks appear 3 times in grid -> 6 reserved slots -> max 6 * 64 = 384.
+    assert FormulaicAssemblicator.insert_input(mut asm, plank, 1_000i64, false) == 384i64
+    // Remaining slots for cobble, iron, redstone are still open!
+    assert FormulaicAssemblicator.insert_input(mut asm, cobble, 16i64, false) == 16i64
+    assert FormulaicAssemblicator.insert_input(mut asm, iron, 4i64, false) == 4i64
+    assert FormulaicAssemblicator.insert_input(mut asm, redstone, 4i64, false) == 4i64
+
+    // Manual craft consumes 3 planks, 4 cobble, 1 iron, 1 redstone and yields 1 piston.
+    assert FormulaicAssemblicator.craft_once(mut asm, recipes)
+    assert asm.crafts_completed == 1u64
+    assert resource.Inventory.count_of(asm.outputs, piston, false) == 1i64
+    assert resource.Inventory.count_of(asm.inputs, plank, false) == 381i64
+
+    // Auto-mode consumes energy over ticks_per_craft and crafts.
+    FormulaicAssemblicator.set_auto_mode(mut asm, true)
+    assert !FormulaicAssemblicator.step(mut asm, recipes)
+    assert asm.progress == 0u32
+    let _: i64 = FormulaicAssemblicator.insert_energy(mut asm, ASM_DEFAULT_ENERGY_CAP)
+    let crafted: bool = false
+    let t: u32 = 0u32
+    while t < asm.ticks_per_craft {
+        if FormulaicAssemblicator.step(mut asm, recipes) {
+            crafted = true
+        }
+        t += 1u32
+    }
+    assert crafted
+    assert asm.crafts_completed == 2u64
+    assert resource.Inventory.count_of(asm.outputs, piston, false) == 2i64
+
+    // Save/load round-trip preserves formula, stock_control, auto_mode, energy, and inventories.
+    let blob: Vec<u8> = FormulaicAssemblicator.encode_blob(asm, true)
+    let dec_asm_res = try FormulaicAssemblicator.decode_blob(blob.view_of(), 65_536u32)
+    let ok: bool = match dec_asm_res {
+        .Ok { value } => {
+            value.has_formula
+                && value.formula_recipe_id == 1u32
+                && value.stock_control
+                && value.auto_mode
+                && value.crafts_completed == 2u64
+                && resource.Inventory.count_of(value.outputs, piston, false) == 2i64
+                && resource.Inventory.count_of(value.inputs, plank, false) == 378i64
+        }
+        .Err { .. } => false,
+    }
+    assert ok
+}
+
+test "encode_all_multiblocks_round_trip_and_zero_alloc_budget" {
+    let snap: MultiblockSnapshot = MultiblockSnapshot.new()
+    let tank: DynamicTank = DynamicTank.new(0i32, mbt_make_res(0i32, 64i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    let _: i64 = DynamicTank.insert_fluid(mut tank, FLUID_WATER, 81_000i64)
+    snap.tanks.push(tank)
+    snap.boilers.push(BoilerWrap.new(0i32, mbt_make_res(10i32, 64i32, 0i32, 4u32, 5u32, 4u32, 1u32), 2u32))
+    snap.turbines.push(TurbineWrap.new(0i32, mbt_make_res(20i32, 64i32, 0i32, 5u32, 6u32, 5u32, 1u32), 8u32, 4u32, 4u32, 4u32, 2u32))
+    snap.fissions.push(FissionWrap.new(0i32, mbt_make_res(30i32, 64i32, 0i32, 5u32, 6u32, 5u32, 1u32), 4u32, 4u32, thermo.COOLANT_WATER))
+    snap.evaps.push(EvapWrap.new(0i32, mbt_make_res(40i32, 64i32, 0i32, 3u32, 8u32, 3u32, 1u32), thermo.TEMP_AMBIENT_MK, .WaterToBrine))
+
+    let fus: FusionReactor = FusionReactor.new(0i32, mbt_make_res(50i32, 64i32, 0i32, 5u32, 5u32, 5u32, 1u32))
+    let _: bool = FusionReactor.load_hohlraum(mut fus)
+    let _: i64 = FusionReactor.receive_laser_j(mut fus, FUSION_IGNITION_LASER_J)
+    let _: bool = FusionReactor.try_ignite(mut fus)
+    let _: i64 = FusionReactor.insert_dt_fuel(mut fus, 100i64 * 81i64)
+    snap.fusions.push(fus)
+
+    snap.sps_list.push(Sps.new(0i32, mbt_make_res(60i32, 64i32, 0i32, 7u32, 7u32, 7u32, 1u32), 2u32))
+
+    let mat: InductionMatrix = InductionMatrix.new(0i32, mbt_make_res(70i32, 64i32, 0i32, 4u32, 4u32, 4u32, 1u32))
+    let _: bool = InductionMatrix.add_cell(mut mat, .Basic, 1u32)
+    let _: bool = InductionMatrix.add_provider(mut mat, .Basic, 1u32)
+    let _: i64 = InductionMatrix.insert(mut mat, 50_000i64)
+    snap.matrices.push(mat)
+
+    let barrel: WasteBarrel = WasteBarrel.new()
+    let _: i64 = WasteBarrel.insert(mut barrel, CHEM_NUCLEAR_WASTE, 810i64)
+    snap.barrels.push(barrel)
+
+    let raw_blob: Vec<u8> = encode_all_multiblocks(snap, true)
+    let dec_all_res = try decode_all_multiblocks(raw_blob.view_of(), 1_048_576u32)
+    let dec_ok: bool = match dec_all_res {
+        .Ok { value } => {
+            value.tanks.len() == 1u64
+                && value.tanks[0u64] == snap.tanks[0u64]
+                && value.boilers.len() == 1u64
+                && value.boilers[0u64] == snap.boilers[0u64]
+                && value.turbines.len() == 1u64
+                && value.turbines[0u64] == snap.turbines[0u64]
+                && value.fissions.len() == 1u64
+                && value.fissions[0u64] == snap.fissions[0u64]
+                && value.evaps.len() == 1u64
+                && value.evaps[0u64] == snap.evaps[0u64]
+                && value.fusions.len() == 1u64
+                && value.fusions[0u64].ignited
+                && value.sps_list.len() == 1u64
+                && value.matrices.len() == 1u64
+                && value.matrices[0u64].energy == 50_000i64
+                && value.barrels.len() == 1u64
+                && value.barrels[0u64] == snap.barrels[0u64]
+        }
+        .Err { .. } => false,
+    }
+    assert dec_ok
+
+    // Corrupting a payload byte fails BLAKE3 checksum verification.
+    let bad: Vec<u8> = raw_blob.clone()
+    let last_i: u64 = bad.len() - 1u64
+    bad[last_i] = bad[last_i] ^ 0xFFu8
+    let bad_res = try decode_all_multiblocks(bad.view_of(), 1_048_576u32)
+    let rejected: bool = match bad_res {
+        .Ok { .. } => false,
+        .Err { .. } => true,
+    }
+    assert rejected
+
+    // Zero-allocation budget check on InductionMatrix.insert/extract and FusionReactor.step.
+    let (moved, gen): (i64, i64) = mbt_zero_alloc_hot_paths(mut mat, mut fus)
+    assert moved > 0i64
+    assert gen > 0i64
+}
+
+test "pool_lookup_min_corner_break_and_extras" {
+    let pool: MekMbPool = MekMbPool.new()
+    let res: graph.MbResult = mbt_make_res(-4i32, 60i32, -2i32, 3u32, 4u32, 3u32, 1u32)
+    let .Some(rid) = MekMbPool.register(mut pool, .Boiler, 0i32, res, 7u32) else {
+        assert false
+        return
+    }
+    assert MekMbPool.len(pool) == 1u32
+    let mc: u64 = graph.pack_pos(-4i32, 60i32, -2i32)
+    assert MekMbPool.find_by_min_corner(pool, 0i32, mc) == .Some(rid)
+    assert MekMbPool.lookup_block(pool, 0i32, -3i32, 61i32, -1i32) == .Some(rid)
+
+    // HeatGrid exchange transfers heat into boiler safely without negative Kelvin.
+    let hg: thermo.HeatGrid = thermo.HeatGrid.new()
+    let node: u32 = thermo.HeatGrid.add_node(mut hg, 900_000i64, 10_000i64, 1i64, thermo.INSULATION_PERFECT, thermo.TEMP_AMBIENT_MK)
+    let boiler: BoilerWrap = BoilerWrap.new(0i32, res, 2u32)
+    let pulled: i64 = BoilerWrap.exchange_with_heat_grid(mut boiler, mut hg, node)
+    assert pulled > 0i64
+    assert boiler.inner.stored_heat_j == pulled
+    thermo.HeatGrid.step(mut hg, 1u32)
+    assert hg.temp_mk[0u64] < 900_000i64 && hg.temp_mk[0u64] >= thermo.TEMP_ZERO_MK
+
+    // Excess waste logic output triggers at >= 75%.
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let fis: FissionWrap = FissionWrap.new(0i32, res, 1u32, 1u32, thermo.COOLANT_WATER)
+    fis.inner.waste_cap = 1_000i64
+    fis.inner.waste = 800i64
+    assert FissionWrap.logic_outputs(fis).excess_waste
+    fis.auto_scram_on_logic = true
+    let _: FissionLogicOut = FissionWrap.step(mut fis, mut rad)
+    assert fis.inner.scram
+
+    // Shapeless torch recipe works in any grid cell placement, and upgrades scale ticks.
+    let recipes: craft.RecipeIndex = mbt_build_sample_recipes()
+    let asm: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    let torch_grid: [u64; 9] = [
+        item_key(106u32).bits, 0u64, 0u64,
+        0u64, 0u64, 0u64,
+        0u64, 0u64, item_key(105u32).bits,
+    ]
+    assert FormulaicAssemblicator.set_formula(mut asm, torch_grid, recipes)
+    assert asm.formula_recipe_id == 2u32
+    let u: UpgradeCounts = UpgradeCounts.none()
+    u.speed = 4u8
+    FormulaicAssemblicator.set_upgrades(mut asm, u)
+    assert asm.ticks_per_craft < ASM_DEFAULT_TICKS_PER_CRAFT
+
+    // Breaking unregisters from spatial lookup cleanly.
+    assert MekMbPool.on_block_broken(mut pool, 0i32, -4i32, 60i32, -2i32) == .Some(rid)
+    assert MekMbPool.len(pool) == 0u32
+    assert MekMbPool.lookup_block(pool, 0i32, -3i32, 61i32, -1i32) == .None
+}

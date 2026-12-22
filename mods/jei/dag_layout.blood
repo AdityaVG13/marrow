@@ -1,0 +1,724 @@
+namespace jei
+
+// Clean-room 4-pass layered DAG layout (Sugiyama-style) shared by the JEI
+// recipe-tree graph modal and autocraft preview views.
+//
+// Pass 1: Iterative 3-color DFS detects and reverses back-edges (drops self-loops).
+// Pass 2: Kahn topological pass assigns longest-path layers from roots.
+// Pass 3: Four alternating top-down and bottom-up barycenter sweeps reduce crossings.
+// Pass 4: Centered integer-pixel coordinate assignment guarantees zero node overlap.
+
+/// Input node descriptor supplied to `layout_dag`.
+@derive(Copy)
+pub struct DagNodeIn {
+    /// Caller-assigned node identifier copied verbatim into `DagNodePos`.
+    pub id: u32
+    /// Desired node box width in logical pixels (non-finite or negative values clamp to `0`).
+    pub width: f32
+    /// Desired node box height in logical pixels (non-finite or negative values clamp to `0`).
+    pub height: f32
+}
+
+/// Directed edge from `src` to `dst` referencing `DagNodeIn.id` values.
+@derive(Copy, Eq)
+pub struct DagEdgeIn {
+    /// Source node identifier (placed on an earlier layer than `dst` when acyclic).
+    pub src: u32
+    /// Destination node identifier.
+    pub dst: u32
+}
+
+/// Computed integer-snapped placement for a single node in `DagLayoutOut`.
+@derive(Copy)
+pub struct DagNodePos {
+    /// Caller-assigned node identifier from the matching `DagNodeIn`.
+    pub id: u32
+    /// Zero-based longest-path layer index (`0` for root/source nodes).
+    pub layer: u32
+    /// Zero-based position of this node within its layer after crossing reduction.
+    pub order: u32
+    /// Integer-snapped left edge X coordinate in logical pixels (`>= 0`).
+    pub x: f32
+    /// Integer-snapped top edge Y coordinate in logical pixels (`>= 0`).
+    pub y: f32
+    /// Sanitized non-negative node width in logical pixels.
+    pub w: f32
+    /// Sanitized non-negative node height in logical pixels.
+    pub h: f32
+}
+
+/// Result returned by `layout_dag`.
+pub struct DagLayoutOut {
+    /// Placed nodes in the same index order as the input `nodes` slice.
+    pub nodes: Vec<DagNodePos>
+    /// Bounding width enclosing all placed nodes, in whole pixels.
+    pub total_w: f32
+    /// Bounding height enclosing all placed nodes, in whole pixels.
+    pub total_h: f32
+    /// Total number of layers (`0` when `nodes` is empty).
+    pub layer_count: u32
+    /// `true` when at least one self-loop or directed cycle was broken during Pass 1.
+    pub had_cycle: bool
+}
+
+/// Converts a `DagNodePos` into a `layout.Rect`.
+pub fn DagNodePos.to_rect(p: DagNodePos) -> layout.Rect {
+    layout.rect(p.x, p.y, p.w, p.h)
+}
+
+priv fn dl_nonneg_finite(x: f32) -> f32 {
+    if std.f32.is_finite(x) && x > 0.0f32 {
+        x
+    } else {
+        0.0f32
+    }
+}
+
+priv fn dl_ceil_nonneg(x: f32) -> f32 {
+    std.f32.ceil(dl_nonneg_finite(x))
+}
+
+priv fn dl_pop_u32(mut v: Vec<u32>) -> u32 {
+    try { v.pop()? } catch { std.NotFound { .. } => 0u32 }
+}
+
+priv fn dl_pop_u64(mut v: Vec<u64>) -> u64 {
+    try { v.pop()? } catch { std.NotFound { .. } => 0u64 }
+}
+
+priv fn dl_pair_lt(a0: u32, a1: u32, b0: u32, b1: u32) -> bool {
+    if a0 != b0 { a0 < b0 } else { a1 < b1 }
+}
+
+priv fn dl_sort_u32_pairs(mut k0: Vec<u32>, mut k1: Vec<u32>) {
+    let n: u64 = k0.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+        let root: u64 = start
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= n {
+                break
+            }
+            let best: u64 = root
+            if dl_pair_lt(k0[best], k1[best], k0[left], k1[left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < n && dl_pair_lt(k0[best], k1[best], k0[right], k1[right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let t0: u32 = k0[root]
+            let t1: u32 = k1[root]
+            k0[root] = k0[best]
+            k1[root] = k1[best]
+            k0[best] = t0
+            k1[best] = t1
+            root = best
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let t0: u32 = k0[0u64]
+        let t1: u32 = k1[0u64]
+        k0[0u64] = k0[end]
+        k1[0u64] = k1[end]
+        k0[end] = t0
+        k1[end] = t1
+        let root: u64 = 0u64
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= end {
+                break
+            }
+            let best: u64 = root
+            if dl_pair_lt(k0[best], k1[best], k0[left], k1[left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < end && dl_pair_lt(k0[best], k1[best], k0[right], k1[right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let s0: u32 = k0[root]
+            let s1: u32 = k1[root]
+            k0[root] = k0[best]
+            k1[root] = k1[best]
+            k0[best] = s0
+            k1[best] = s1
+            root = best
+        }
+        end -= 1u64
+    }
+}
+
+priv fn dl_dedup_sorted_pairs(mut k0: Vec<u32>, mut k1: Vec<u32>) -> u64 {
+    let n: u64 = k0.len()
+    if n <= 1u64 {
+        return n
+    }
+    let w: u64 = 1u64
+    let i: u64 = 1u64
+    while i < n {
+        if k0[i] != k0[w - 1u64] || k1[i] != k1[w - 1u64] {
+            k0[w] = k0[i]
+            k1[w] = k1[i]
+            w += 1u64
+        }
+        i += 1u64
+    }
+    while k0.len() > w {
+        let _: u32 = dl_pop_u32(mut k0)
+        let _: u32 = dl_pop_u32(mut k1)
+    }
+    w
+}
+
+priv fn dl_find_first_id(sorted_ids: [u32], sorted_idxs: [u32], target: u32) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted_ids.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if sorted_ids[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < sorted_ids.len() && sorted_ids[lo] == target {
+        .Some(sorted_idxs[lo])
+    } else {
+        .None
+    }
+}
+
+priv fn dl_build_csr(n: u64, src: [u32], dst: [u32]) -> (Vec<u64>, Vec<u32>) {
+    let m: u64 = src.len()
+    let off: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    let i: u64 = 0u64
+    while i < m {
+        let u: u64 = src[i].to_u64()
+        off[u + 1u64] = off[u + 1u64] + 1u64
+        i += 1u64
+    }
+    let u: u64 = 0u64
+    while u < n {
+        off[u + 1u64] = off[u + 1u64] + off[u]
+        u += 1u64
+    }
+    let cursor: Vec<u64> = Vec.with_capacity<u64>(n)
+    u = 0u64
+    while u < n {
+        cursor.push(off[u])
+        u += 1u64
+    }
+    let out: Vec<u32> = Vec.filled<u32>(m, 0u32)
+    i = 0u64
+    while i < m {
+        let su: u64 = src[i].to_u64()
+        let pos: u64 = cursor[su]
+        out[pos] = dst[i]
+        cursor[su] = pos + 1u64
+        i += 1u64
+    }
+    (off, out)
+}
+
+priv fn dl_layer_node_lt(a: u32, b: u32, bary: [f64], old_ord: [u32]) -> bool {
+    let ai: u64 = a.to_u64()
+    let bi: u64 = b.to_u64()
+    let ba: f64 = bary[ai]
+    let bb: f64 = bary[bi]
+    if ba != bb {
+        ba < bb
+    } else if old_ord[ai] != old_ord[bi] {
+        old_ord[ai] < old_ord[bi]
+    } else {
+        a < b
+    }
+}
+
+priv fn dl_sort_layer_slice(
+    mut layer_nodes: Vec<u32>,
+    base: u64,
+    count: u64,
+    bary: [f64],
+    old_ord: [u32],
+) {
+    if count <= 1u64 {
+        return
+    }
+    let start: u64 = count / 2u64
+    loop {
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+        let root: u64 = start
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= count {
+                break
+            }
+            let best: u64 = root
+            if dl_layer_node_lt(layer_nodes[base + best], layer_nodes[base + left], bary, old_ord) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < count && dl_layer_node_lt(layer_nodes[base + best], layer_nodes[base + right], bary, old_ord) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let tmp: u32 = layer_nodes[base + root]
+            layer_nodes[base + root] = layer_nodes[base + best]
+            layer_nodes[base + best] = tmp
+            root = best
+        }
+    }
+    let end: u64 = count - 1u64
+    while end > 0u64 {
+        let tmp: u32 = layer_nodes[base]
+        layer_nodes[base] = layer_nodes[base + end]
+        layer_nodes[base + end] = tmp
+        let root: u64 = 0u64
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= end {
+                break
+            }
+            let best: u64 = root
+            if dl_layer_node_lt(layer_nodes[base + best], layer_nodes[base + left], bary, old_ord) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < end && dl_layer_node_lt(layer_nodes[base + best], layer_nodes[base + right], bary, old_ord) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let sw: u32 = layer_nodes[base + root]
+            layer_nodes[base + root] = layer_nodes[base + best]
+            layer_nodes[base + best] = sw
+            root = best
+        }
+        end -= 1u64
+    }
+}
+
+priv fn dl_max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+/// Computes a deterministic, integer-snapped, overlap-free layered DAG layout.
+///
+/// Edges referencing unknown node IDs are ignored. Self-loops and cyclic back-edges
+/// are detected and broken iteratively (`had_cycle = true`) so this function always
+/// terminates without recursion. When `top_down` is `true`, layers flow downward along
+/// Y and siblings are centered along X; when `false`, layers flow rightward along X and
+/// siblings are centered along Y.
+pub fn layout_dag(
+    nodes: [DagNodeIn],
+    edges: [DagEdgeIn],
+    h_gap: f32,
+    v_gap: f32,
+    top_down: bool,
+) -> DagLayoutOut {
+    let n: u64 = nodes.len()
+    if n == 0u64 {
+        return DagLayoutOut {
+            nodes: Vec.new<DagNodePos>()
+            total_w: 0.0f32
+            total_h: 0.0f32
+            layer_count: 0u32
+            had_cycle: false
+        }
+    }
+
+    let hg: f32 = dl_ceil_nonneg(h_gap)
+    let vg: f32 = dl_ceil_nonneg(v_gap)
+
+    // Build sorted `(id, input_idx)` index for deterministic O(log n) edge lookup.
+    // Ties keep the lowest `input_idx` so duplicate IDs map edges consistently.
+    let sorted_ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let sorted_idxs: Vec<u32> = Vec.with_capacity<u32>(n)
+    let w_san: Vec<f32> = Vec.with_capacity<f32>(n)
+    let h_san: Vec<f32> = Vec.with_capacity<f32>(n)
+    let w_ceil: Vec<f32> = Vec.with_capacity<f32>(n)
+    let h_ceil: Vec<f32> = Vec.with_capacity<f32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let nd: DagNodeIn = nodes[i]
+        sorted_ids.push(nd.id)
+        sorted_idxs.push(i.to_u32())
+        let ws: f32 = dl_nonneg_finite(nd.width)
+        let hs: f32 = dl_nonneg_finite(nd.height)
+        w_san.push(ws)
+        h_san.push(hs)
+        w_ceil.push(std.f32.ceil(ws))
+        h_ceil.push(std.f32.ceil(hs))
+        i += 1u64
+    }
+    dl_sort_u32_pairs(mut sorted_ids, mut sorted_idxs)
+
+    // Filter edges to known nodes and drop self-loops (marking `had_cycle`).
+    let had_cycle: bool = false
+    let raw_u: Vec<u32> = Vec.with_capacity<u32>(edges.len())
+    let raw_v: Vec<u32> = Vec.with_capacity<u32>(edges.len())
+    let ids_v: [u32] = sorted_ids.view_of()
+    let idxs_v: [u32] = sorted_idxs.view_of()
+    i = 0u64
+    while i < edges.len() {
+        let e: DagEdgeIn = edges[i]
+        if dl_find_first_id(ids_v, idxs_v, e.src) is .Some(su) {
+            if dl_find_first_id(ids_v, idxs_v, e.dst) is .Some(sv) {
+                if su == sv {
+                    had_cycle = true
+                } else {
+                    raw_u.push(su)
+                    raw_v.push(sv)
+                }
+            }
+        }
+        i += 1u64
+    }
+    dl_sort_u32_pairs(mut raw_u, mut raw_v)
+    let raw_m: u64 = dl_dedup_sorted_pairs(mut raw_u, mut raw_v)
+
+    // Pass 1: Iterative 3-color DFS to detect and reverse back-edges.
+    // Reversing every DFS back-edge ensures finish(src) > finish(dst) on every
+    // remaining edge, guaranteeing a strictly acyclic directed graph.
+    let (raw_off, raw_dst): (Vec<u64>, Vec<u32>) = dl_build_csr(n, raw_u.view_of(), raw_v.view_of())
+    let color: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let is_back: Vec<u8> = Vec.filled<u8>(raw_m, 0u8)
+    let stack_u: Vec<u32> = Vec.with_capacity<u32>(n)
+    let stack_e: Vec<u64> = Vec.with_capacity<u64>(n)
+    let start: u64 = 0u64
+    while start < n {
+        if color[start] == 0u8 {
+            color[start] = 1u8
+            stack_u.push(start.to_u32())
+            stack_e.push(raw_off[start])
+            while stack_u.len() > 0u64 {
+                let top: u64 = stack_u.len() - 1u64
+                let u: u64 = stack_u[top].to_u64()
+                let ei: u64 = stack_e[top]
+                if ei < raw_off[u + 1u64] {
+                    stack_e[top] = ei + 1u64
+                    let v: u64 = raw_dst[ei].to_u64()
+                    let cv: u8 = color[v]
+                    if cv == 1u8 {
+                        had_cycle = true
+                        is_back[ei] = 1u8
+                    } else if cv == 0u8 {
+                        color[v] = 1u8
+                        stack_u.push(v.to_u32())
+                        stack_e.push(raw_off[v])
+                    }
+                } else {
+                    color[u] = 2u8
+                    let _: u32 = dl_pop_u32(mut stack_u)
+                    let _: u64 = dl_pop_u64(mut stack_e)
+                }
+            }
+        }
+        start += 1u64
+    }
+
+    let dag_u: Vec<u32> = Vec.with_capacity<u32>(raw_m)
+    let dag_v: Vec<u32> = Vec.with_capacity<u32>(raw_m)
+    let u: u64 = 0u64
+    while u < n {
+        let ei: u64 = raw_off[u]
+        let eend: u64 = raw_off[u + 1u64]
+        while ei < eend {
+            let v: u32 = raw_dst[ei]
+            if is_back[ei] != 0u8 {
+                dag_u.push(v)
+                dag_v.push(u.to_u32())
+            } else {
+                dag_u.push(u.to_u32())
+                dag_v.push(v)
+            }
+            ei += 1u64
+        }
+        u += 1u64
+    }
+    dl_sort_u32_pairs(mut dag_u, mut dag_v)
+    let _: u64 = dl_dedup_sorted_pairs(mut dag_u, mut dag_v)
+
+    let (fwd_off, fwd_dst): (Vec<u64>, Vec<u32>) = dl_build_csr(n, dag_u.view_of(), dag_v.view_of())
+    let (rev_off, rev_dst): (Vec<u64>, Vec<u32>) = dl_build_csr(n, dag_v.view_of(), dag_u.view_of())
+
+    // Pass 2: Longest-path topological layer assignment via Kahn's algorithm.
+    let indeg: Vec<u64> = Vec.with_capacity<u64>(n)
+    let layer: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    u = 0u64
+    while u < n {
+        let d: u64 = rev_off[u + 1u64] - rev_off[u]
+        indeg.push(d)
+        if d == 0u64 {
+            queue.push(u.to_u32())
+        }
+        u += 1u64
+    }
+    let head: u64 = 0u64
+    let max_layer: u32 = 0u32
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head += 1u64
+        let next_l: u32 = layer[cur] + 1u32
+        let ei: u64 = fwd_off[cur]
+        let eend: u64 = fwd_off[cur + 1u64]
+        while ei < eend {
+            let nxt: u64 = fwd_dst[ei].to_u64()
+            if next_l > layer[nxt] {
+                layer[nxt] = next_l
+                if next_l > max_layer {
+                    max_layer = next_l
+                }
+            }
+            let rem: u64 = indeg[nxt] - 1u64
+            indeg[nxt] = rem
+            if rem == 0u64 {
+                queue.push(nxt.to_u32())
+            }
+            ei += 1u64
+        }
+    }
+    if head < n {
+        had_cycle = true
+    }
+    let layer_count: u32 = max_layer + 1u32
+    let lc: u64 = layer_count.to_u64()
+
+    // Group nodes into per-layer CSR arrays in deterministic input order.
+    let layer_off: Vec<u64> = Vec.filled<u64>(lc + 1u64, 0u64)
+    u = 0u64
+    while u < n {
+        let l: u64 = layer[u].to_u64()
+        layer_off[l + 1u64] = layer_off[l + 1u64] + 1u64
+        u += 1u64
+    }
+    let l: u64 = 0u64
+    while l < lc {
+        layer_off[l + 1u64] = layer_off[l + 1u64] + layer_off[l]
+        l += 1u64
+    }
+    let layer_cur: Vec<u64> = Vec.with_capacity<u64>(lc)
+    l = 0u64
+    while l < lc {
+        layer_cur.push(layer_off[l])
+        l += 1u64
+    }
+    let layer_nodes: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let order: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    u = 0u64
+    while u < n {
+        let lu: u64 = layer[u].to_u64()
+        let pos: u64 = layer_cur[lu]
+        layer_nodes[pos] = u.to_u32()
+        order[u] = (pos - layer_off[lu]).to_u32()
+        layer_cur[lu] = pos + 1u64
+        u += 1u64
+    }
+
+    // Pass 3: 4-sweep alternating top-down / bottom-up barycenter crossing minimization.
+    if layer_count > 1u32 {
+        let bary: Vec<f64> = Vec.filled<f64>(n, 0.0f64)
+        let old_ord: Vec<u32> = Vec.filled<u32>(n, 0u32)
+        let sweep: u32 = 0u32
+        while sweep < 4u32 {
+            if (sweep & 1u32) == 0u32 {
+                // Top-down: sort each layer by average order of predecessors.
+                let li: u32 = 1u32
+                while li < layer_count {
+                    let base: u64 = layer_off[li.to_u64()]
+                    let cnt: u64 = layer_off[li.to_u64() + 1u64] - base
+                    if cnt > 1u64 {
+                        let k: u64 = 0u64
+                        while k < cnt {
+                            let nu: u64 = layer_nodes[base + k].to_u64()
+                            let sum: f64 = 0.0f64
+                            let deg: u64 = 0u64
+                            let ei: u64 = rev_off[nu]
+                            let eend: u64 = rev_off[nu + 1u64]
+                            while ei < eend {
+                                let p: u64 = rev_dst[ei].to_u64()
+                                if layer[p] < li {
+                                    sum = sum + order[p].to_f64()
+                                    deg += 1u64
+                                }
+                                ei += 1u64
+                            }
+                            old_ord[nu] = order[nu]
+                            bary[nu] = if deg > 0u64 {
+                                sum / deg.to_f64()
+                            } else {
+                                order[nu].to_f64()
+                            }
+                            k += 1u64
+                        }
+                        dl_sort_layer_slice(mut layer_nodes, base, cnt, bary.view_of(), old_ord.view_of())
+                        k = 0u64
+                        while k < cnt {
+                            order[layer_nodes[base + k].to_u64()] = k.to_u32()
+                            k += 1u64
+                        }
+                    }
+                    li += 1u32
+                }
+            } else {
+                // Bottom-up: sort each layer by average order of successors.
+                let li: u32 = layer_count - 2u32
+                loop {
+                    let base: u64 = layer_off[li.to_u64()]
+                    let cnt: u64 = layer_off[li.to_u64() + 1u64] - base
+                    if cnt > 1u64 {
+                        let k: u64 = 0u64
+                        while k < cnt {
+                            let nu: u64 = layer_nodes[base + k].to_u64()
+                            let sum: f64 = 0.0f64
+                            let deg: u64 = 0u64
+                            let ei: u64 = fwd_off[nu]
+                            let eend: u64 = fwd_off[nu + 1u64]
+                            while ei < eend {
+                                let ch: u64 = fwd_dst[ei].to_u64()
+                                if layer[ch] > li {
+                                    sum = sum + order[ch].to_f64()
+                                    deg += 1u64
+                                }
+                                ei += 1u64
+                            }
+                            old_ord[nu] = order[nu]
+                            bary[nu] = if deg > 0u64 {
+                                sum / deg.to_f64()
+                            } else {
+                                order[nu].to_f64()
+                            }
+                            k += 1u64
+                        }
+                        dl_sort_layer_slice(mut layer_nodes, base, cnt, bary.view_of(), old_ord.view_of())
+                        k = 0u64
+                        while k < cnt {
+                            order[layer_nodes[base + k].to_u64()] = k.to_u32()
+                            k += 1u64
+                        }
+                    }
+                    if li == 0u32 {
+                        break
+                    }
+                    li -= 1u32
+                }
+            }
+            sweep += 1u32
+        }
+    }
+
+    // Pass 4: Centered integer-pixel coordinate assignment with zero overlap.
+    let layer_span: Vec<f32> = Vec.filled<f32>(lc, 0.0f32)
+    let layer_thick: Vec<f32> = Vec.filled<f32>(lc, 0.0f32)
+    let sib_gap: f32 = if top_down { hg } else { vg }
+    let lay_gap: f32 = if top_down { vg } else { hg }
+    let max_span: f32 = 0.0f32
+    l = 0u64
+    while l < lc {
+        let base: u64 = layer_off[l]
+        let cnt: u64 = layer_off[l + 1u64] - base
+        if cnt > 0u64 {
+            let span: f32 = 0.0f32
+            let thick: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < cnt {
+                let nu: u64 = layer_nodes[base + k].to_u64()
+                if k > 0u64 {
+                    span = span + sib_gap
+                }
+                if top_down {
+                    span = span + w_ceil[nu]
+                    thick = dl_max_f32(thick, h_ceil[nu])
+                } else {
+                    span = span + h_ceil[nu]
+                    thick = dl_max_f32(thick, w_ceil[nu])
+                }
+                k += 1u64
+            }
+            layer_span[l] = span
+            layer_thick[l] = thick
+            max_span = dl_max_f32(max_span, span)
+        }
+        l += 1u64
+    }
+
+    let node_x: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let node_y: Vec<f32> = Vec.filled<f32>(n, 0.0f32)
+    let lay_cursor: f32 = 0.0f32
+    l = 0u64
+    while l < lc {
+        let base: u64 = layer_off[l]
+        let cnt: u64 = layer_off[l + 1u64] - base
+        if cnt > 0u64 {
+            let sib_cursor: f32 = std.f32.floor((max_span - layer_span[l]) * 0.5f32)
+            let thick: f32 = layer_thick[l]
+            let k: u64 = 0u64
+            while k < cnt {
+                let nu: u64 = layer_nodes[base + k].to_u64()
+                if top_down {
+                    node_x[nu] = sib_cursor
+                    node_y[nu] = lay_cursor + std.f32.floor((thick - h_ceil[nu]) * 0.5f32)
+                    sib_cursor = sib_cursor + w_ceil[nu] + hg
+                } else {
+                    node_x[nu] = lay_cursor + std.f32.floor((thick - w_ceil[nu]) * 0.5f32)
+                    node_y[nu] = sib_cursor
+                    sib_cursor = sib_cursor + h_ceil[nu] + vg
+                }
+                k += 1u64
+            }
+            lay_cursor = lay_cursor + thick
+        }
+        if l + 1u64 < lc {
+            lay_cursor = lay_cursor + lay_gap
+        }
+        l += 1u64
+    }
+
+    let out_nodes: Vec<DagNodePos> = Vec.with_capacity<DagNodePos>(n)
+    u = 0u64
+    while u < n {
+        out_nodes.push(DagNodePos {
+            id: nodes[u].id
+            layer: layer[u]
+            order: order[u]
+            x: node_x[u]
+            y: node_y[u]
+            w: w_san[u]
+            h: h_san[u]
+        })
+        u += 1u64
+    }
+
+    let total_w: f32 = if top_down { max_span } else { lay_cursor }
+    let total_h: f32 = if top_down { lay_cursor } else { max_span }
+    DagLayoutOut {
+        nodes: out_nodes
+        total_w: total_w
+        total_h: total_h
+        layer_count: layer_count
+        had_cycle: had_cycle
+    }
+}

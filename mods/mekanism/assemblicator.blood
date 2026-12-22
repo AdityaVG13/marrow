@@ -1,0 +1,642 @@
+namespace mekanism
+
+// Unofficial clean-room Blood simulation rewrite inspired by mekanism/Mekanism 10.8.0 (MIT).
+// Not affiliated with, sponsored by, or endorsed by Aidan C. Brady or the Mekanism team.
+//
+// Formulaic Assemblicator: 3x3 crafting formula bound to `craft.RecipeIndex`, 18-slot input
+// buffer + 6-slot output buffer (`resource.Inventory`), stock-control slot reservation,
+// auto-mode powered crafting, upgrade scaling, and `save.BlobFrame` persistence.
+
+/// Number of cells in the 3x3 crafting formula grid (`9`).
+pub const ASM_GRID_SLOTS: u64 = 9u64
+
+/// Number of slots in the Formulaic Assemblicator input buffer (`18`).
+pub const ASM_INPUT_SLOTS: u64 = 18u64
+
+/// Number of slots in the Formulaic Assemblicator output buffer (`6`).
+pub const ASM_OUTPUT_SLOTS: u64 = 6u64
+
+/// Default per-slot stack limit for input and output inventories (`64`).
+pub const ASM_DEFAULT_STACK_LIMIT: i64 = 64i64
+
+/// Default internal energy capacity (`16,000 E`).
+pub const ASM_DEFAULT_ENERGY_CAP: i64 = 16_000i64
+
+/// Default energy consumed per active auto-craft tick (`40 E/t`).
+pub const ASM_DEFAULT_ENERGY_PER_TICK: i64 = 40i64
+
+/// Default ticks required per auto-craft operation (`40`).
+pub const ASM_DEFAULT_TICKS_PER_CRAFT: u32 = 40u32
+
+/// Sentinel `formula_recipe_id` when no recipe is bound.
+pub const ASM_NO_RECIPE: u32 = 0xFFFF_FFFFu32
+
+/// `save.BlobFrame` schema fingerprint for `FormulaicAssemblicator` (`"MEKASM01"`).
+pub const ASM_SCHEMA_HASH: u64 = 0x4D45_4B41_534D_3031u64
+
+/// `save.BlobFrame` schema version for `FormulaicAssemblicator`.
+pub const ASM_SCHEMA_VERSION: u32 = 1u32
+
+priv const ASM_MAGIC_U32: u32 = 0x4D53_414Du32
+priv const ASM_MAX_DISTINCT_INGS: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Internal helpers (prefixed `asm_`)
+// ---------------------------------------------------------------------------
+
+priv fn asm_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn asm_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn asm_grid_has_non_empty(grid: [u64; 9]) -> bool {
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        if grid[i] != 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn asm_grid_count_key(grid: [u64; 9], key: u64) -> i64 {
+    let c: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        if grid[i] == key {
+            c += 1i64
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn asm_recipe_matches_grid(grid: [u64; 9], r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
+    let is_grid_kind: bool = match r.kind {
+        .Shaped => true,
+        .Shapeless => true,
+        _ => false,
+    }
+    if !is_grid_kind || r.in_len == 0u16 || r.out_len == 0u16 {
+        return false
+    }
+    let off: u64 = r.in_off.to_u64()
+    let len: u64 = r.in_len.to_u64()
+    // Exact 3x3 positional match for 9-slot shaped recipes.
+    if r.kind == .Shaped && len == ASM_GRID_SLOTS {
+        let i: u64 = 0u64
+        while i < ASM_GRID_SLOTS {
+            let ing: craft.Ingredient = recipes.ingredients[off + i]
+            if ing.is_tag {
+                return false
+            }
+            let expected: u64 = if ing.count > 0i64 { ing.key_or_tag } else { 0u64 }
+            if grid[i] != expected {
+                return false
+            }
+            if expected != 0u64 && ing.count != 1i64 {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+
+    // Multiset match for shapeless recipes and compact shaped recipes (`in_len != 9`).
+    let keys: [u64; 16] = [0u64; 16]
+    let counts: [i64; 16] = [0i64; 16]
+    let n_keys: u64 = 0u64
+    let i: u64 = 0u64
+    while i < len {
+        let ing: craft.Ingredient = recipes.ingredients[off + i]
+        if ing.is_tag {
+            return false
+        }
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let found: u64 = ASM_MAX_DISTINCT_INGS
+            let k: u64 = 0u64
+            while k < n_keys {
+                if keys[k] == ing.key_or_tag {
+                    found = k
+                    break
+                }
+                k += 1u64
+            }
+            if found < ASM_MAX_DISTINCT_INGS {
+                counts[found] = thermo.sat_add_i64(counts[found], ing.count)
+            } else if n_keys < ASM_MAX_DISTINCT_INGS {
+                keys[n_keys] = ing.key_or_tag
+                counts[n_keys] = ing.count
+                n_keys += 1u64
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    if n_keys == 0u64 {
+        return false
+    }
+    let total_expected: i64 = 0i64
+    let k: u64 = 0u64
+    while k < n_keys {
+        if asm_grid_count_key(grid, keys[k]) != counts[k] {
+            return false
+        }
+        total_expected = thermo.sat_add_i64(total_expected, counts[k])
+        k += 1u64
+    }
+    let total_grid: i64 = 0i64
+    i = 0u64
+    while i < ASM_GRID_SLOTS {
+        if grid[i] != 0u64 {
+            total_grid += 1i64
+        }
+        i += 1u64
+    }
+    total_grid == total_expected
+}
+
+priv fn asm_outputs_fit(outputs: resource.Inventory, r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
+    let sim_k: [u64; 6] = [0u64; 6]
+    let sim_a: [i64; 6] = [0i64; 6]
+    let sim_l: [i64; 6] = [0i64; 6]
+    let s: u64 = 0u64
+    while s < ASM_OUTPUT_SLOTS {
+        sim_k[s] = outputs.keys[s]
+        sim_a[s] = outputs.amounts[s]
+        sim_l[s] = outputs.limits[s]
+        s += 1u64
+    }
+    let off: u64 = r.out_off.to_u64()
+    let len: u64 = r.out_len.to_u64()
+    let oi: u64 = 0u64
+    while oi < len {
+        let o: craft.Output = recipes.outputs[off + oi]
+        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+            let rem: i64 = o.count
+            // Pass 1: merge into matching stacks.
+            s = 0u64
+            while s < ASM_OUTPUT_SLOTS && rem > 0i64 {
+                if sim_k[s] == o.key && sim_a[s] < sim_l[s] {
+                    let take: i64 = asm_min_i64(rem, sim_l[s] - sim_a[s])
+                    sim_a[s] = sim_a[s] + take
+                    rem -= take
+                }
+                s += 1u64
+            }
+            // Pass 2: fill empty slots.
+            s = 0u64
+            while s < ASM_OUTPUT_SLOTS && rem > 0i64 {
+                if sim_k[s] == 0u64 && sim_l[s] > 0i64 {
+                    let take: i64 = asm_min_i64(rem, sim_l[s])
+                    sim_k[s] = o.key
+                    sim_a[s] = take
+                    rem -= take
+                }
+                s += 1u64
+            }
+            if rem > 0i64 {
+                return false
+            }
+        }
+        oi += 1u64
+    }
+    true
+}
+
+priv fn asm_inputs_satisfy(inputs: resource.Inventory, r: craft.RecipeDef, recipes: craft.RecipeIndex) -> bool {
+    let keys: [u64; 16] = [0u64; 16]
+    let consumed: [i64; 16] = [0i64; 16]
+    let reused: [i64; 16] = [0i64; 16]
+    let n_keys: u64 = 0u64
+    let off: u64 = r.in_off.to_u64()
+    let len: u64 = r.in_len.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        let ing: craft.Ingredient = recipes.ingredients[off + i]
+        if ing.is_tag {
+            return false
+        }
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let found: u64 = ASM_MAX_DISTINCT_INGS
+            let k: u64 = 0u64
+            while k < n_keys {
+                if keys[k] == ing.key_or_tag {
+                    found = k
+                    break
+                }
+                k += 1u64
+            }
+            if found == ASM_MAX_DISTINCT_INGS {
+                if n_keys >= ASM_MAX_DISTINCT_INGS {
+                    return false
+                }
+                found = n_keys
+                keys[found] = ing.key_or_tag
+                n_keys += 1u64
+            }
+            if ing.reusable {
+                reused[found] = asm_max_i64(reused[found], ing.count)
+            } else {
+                consumed[found] = thermo.sat_add_i64(consumed[found], ing.count)
+            }
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < n_keys {
+        let need: i64 = thermo.sat_add_i64(consumed[k], reused[k])
+        let have: i64 = resource.Inventory.count_of(inputs, resource.key_from_bits(keys[k]), false)
+        if have < need {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// FormulaicAssemblicator
+// ---------------------------------------------------------------------------
+
+/// Mekanism Formulaic Assemblicator automating 3x3 crafting recipes from `craft.RecipeIndex`.
+pub struct FormulaicAssemblicator {
+    /// 18-slot input item buffer.
+    pub inputs: resource.Inventory,
+    /// 6-slot output item buffer.
+    pub outputs: resource.Inventory,
+    /// 3x3 encoded crafting formula (`resource.ResourceKey.bits`, `0` = empty cell).
+    pub formula_grid: [u64; 9],
+    /// `true` when `formula_grid` is bound to a valid recipe in `formula_recipe_id`.
+    pub has_formula: bool,
+    /// Bound `craft.RecipeDef.id` (`ASM_NO_RECIPE` when unbound).
+    pub formula_recipe_id: u32,
+    /// When `true`, reserves each input slot `s` for `formula_grid[s % 9]` and rejects extras.
+    pub stock_control: bool,
+    /// When `true`, `step` automatically consumes energy and crafts whenever inputs/outputs allow.
+    pub auto_mode: bool,
+    /// Stored electrical energy in canonical `E`.
+    pub energy: i64,
+    /// Maximum electrical energy capacity in `E`.
+    pub energy_cap: i64,
+    /// Electrical energy consumed per tick while auto-crafting (`E/t`).
+    pub energy_per_tick: i64,
+    /// Accumulated ticks toward the current auto-craft operation.
+    pub progress: u32,
+    /// Total ticks required per auto-craft operation (`>= 1`).
+    pub ticks_per_craft: u32,
+    /// Installed machine upgrades (Speed and Energy scale `ticks_per_craft`, draw, and cap).
+    pub upgrades: UpgradeCounts,
+    /// Total crafts completed since creation.
+    pub crafts_completed: u64,
+}
+
+/// Constructs an empty `FormulaicAssemblicator` with 18 input slots and 6 output slots.
+pub fn FormulaicAssemblicator.new() -> FormulaicAssemblicator {
+    FormulaicAssemblicator {
+        inputs: resource.Inventory.new(ASM_INPUT_SLOTS, ASM_DEFAULT_STACK_LIMIT),
+        outputs: resource.Inventory.new(ASM_OUTPUT_SLOTS, ASM_DEFAULT_STACK_LIMIT),
+        formula_grid: [0u64; 9],
+        has_formula: false,
+        formula_recipe_id: ASM_NO_RECIPE,
+        stock_control: false,
+        auto_mode: false,
+        energy: 0i64,
+        energy_cap: ASM_DEFAULT_ENERGY_CAP,
+        energy_per_tick: ASM_DEFAULT_ENERGY_PER_TICK,
+        progress: 0u32,
+        ticks_per_craft: ASM_DEFAULT_TICKS_PER_CRAFT,
+        upgrades: UpgradeCounts.none(),
+        crafts_completed: 0u64,
+    }
+}
+
+/// Applies `u` (clamped) and updates `energy_cap`, `energy_per_tick`, and `ticks_per_craft`.
+pub fn FormulaicAssemblicator.set_upgrades(mut a: FormulaicAssemblicator, u: UpgradeCounts) {
+    let cu: UpgradeCounts = UpgradeCounts.clamped(u)
+    a.upgrades = cu
+    a.energy_cap = upgrade_max_energy(ASM_DEFAULT_ENERGY_CAP, cu)
+    a.energy_per_tick = upgrade_energy_per_tick(ASM_DEFAULT_ENERGY_PER_TICK, cu)
+    a.ticks_per_craft = upgrade_ticks(ASM_DEFAULT_TICKS_PER_CRAFT.to_i32(), cu).to_u32()
+    if a.energy > a.energy_cap {
+        a.energy = a.energy_cap
+    }
+}
+
+/// Encodes a 3x3 crafting `grid` by finding a matching `.Shaped` or `.Shapeless` recipe in `recipes`.
+/// Returns `true` and updates `a` on match, or `false` leaving `a` unchanged.
+pub fn FormulaicAssemblicator.set_formula(
+    mut a: FormulaicAssemblicator,
+    grid: [u64; 9],
+    recipes: craft.RecipeIndex,
+) -> bool {
+    if !asm_grid_has_non_empty(grid) {
+        return false
+    }
+    let n: u64 = recipes.recipes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let r: craft.RecipeDef = recipes.recipes[i]
+        if asm_recipe_matches_grid(grid, r, recipes) {
+            a.formula_grid = grid
+            a.has_formula = true
+            a.formula_recipe_id = r.id
+            a.progress = 0u32
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Clears the encoded crafting formula and resets progress.
+pub fn FormulaicAssemblicator.clear_formula(mut a: FormulaicAssemblicator) {
+    a.formula_grid = [0u64; 9]
+    a.has_formula = false
+    a.formula_recipe_id = ASM_NO_RECIPE
+    a.progress = 0u32
+}
+
+/// Enables or disables stock-control mode.
+pub fn FormulaicAssemblicator.set_stock_control(mut a: FormulaicAssemblicator, enabled: bool) {
+    a.stock_control = enabled
+}
+
+/// Enables or disables automatic powered crafting mode.
+pub fn FormulaicAssemblicator.set_auto_mode(mut a: FormulaicAssemblicator, enabled: bool) {
+    a.auto_mode = enabled
+    if !enabled {
+        a.progress = 0u32
+    }
+}
+
+/// Returns the `ResourceKey.bits` reserved for input `slot` (`0..18`) under stock control,
+/// or `0` if `slot` is out of range, unbound, or `stock_control` is disabled.
+pub fn FormulaicAssemblicator.reserved_slot_key(a: FormulaicAssemblicator, slot: u64) -> u64 {
+    if !a.stock_control || !a.has_formula || slot >= ASM_INPUT_SLOTS {
+        return 0u64
+    }
+    a.formula_grid[slot % ASM_GRID_SLOTS]
+}
+
+/// Inserts up to `amount` of `key` into the 18-slot input buffer.
+///
+/// When `stock_control` and `has_formula` are both `true`, only slots whose paired formula
+/// cell (`slot % 9`) matches `key.bits` accept the item, preventing one ingredient from
+/// flooding the buffer or unrelated items from entering.
+pub fn FormulaicAssemblicator.insert_input(
+    mut a: FormulaicAssemblicator,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !resource.key_is_valid(key) || amount <= 0i64 {
+        return 0i64
+    }
+    if !a.stock_control || !a.has_formula {
+        return resource.Inventory.insert(mut a.inputs, key, amount, simulate)
+    }
+    let remaining: i64 = amount
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS && remaining > 0i64 {
+        if a.formula_grid[s % ASM_GRID_SLOTS] == key.bits {
+            let moved: i64 = resource.Inventory.insert_at(mut a.inputs, s, key, remaining, simulate)
+            remaining -= moved
+        }
+        s += 1u64
+    }
+    amount - remaining
+}
+
+/// Extracts up to `amount` matching `key` from the 6-slot output buffer.
+pub fn FormulaicAssemblicator.extract_output(
+    mut a: FormulaicAssemblicator,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    resource.Inventory.extract(mut a.outputs, key, amount, false, simulate)
+}
+
+/// Inserts up to `amount` `E` into the assemblicator's energy buffer.
+pub fn FormulaicAssemblicator.insert_energy(mut a: FormulaicAssemblicator, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let space: i64 = asm_max_i64(0i64, a.energy_cap - a.energy)
+    let moved: i64 = asm_min_i64(amount, space)
+    a.energy += moved
+    moved
+}
+
+/// Returns `true` when the bound formula recipe exists, all ingredients are available,
+/// and all guaranteed outputs fit in the 6-slot output buffer.
+pub fn FormulaicAssemblicator.can_craft(a: FormulaicAssemblicator, recipes: craft.RecipeIndex) -> bool {
+    if !a.has_formula || a.formula_recipe_id == ASM_NO_RECIPE {
+        return false
+    }
+    let .Some(r_idx) = craft.RecipeIndex.find_by_id(recipes, a.formula_recipe_id) else {
+        return false
+    }
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    asm_inputs_satisfy(a.inputs, r, recipes) && asm_outputs_fit(a.outputs, r, recipes)
+}
+
+/// Executes one craft of the bound formula, consuming inputs and depositing outputs.
+/// Returns `true` if the craft succeeded, or `false` without mutating inventories.
+pub fn FormulaicAssemblicator.craft_once(mut a: FormulaicAssemblicator, recipes: craft.RecipeIndex) -> bool {
+    if !a.has_formula || a.formula_recipe_id == ASM_NO_RECIPE {
+        return false
+    }
+    let .Some(r_idx) = craft.RecipeIndex.find_by_id(recipes, a.formula_recipe_id) else {
+        return false
+    }
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    if !asm_inputs_satisfy(a.inputs, r, recipes) || !asm_outputs_fit(a.outputs, r, recipes) {
+        return false
+    }
+    let in_off: u64 = r.in_off.to_u64()
+    let in_len: u64 = r.in_len.to_u64()
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = recipes.ingredients[in_off + i]
+        if !ing.reusable && ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let _: i64 = resource.Inventory.extract(
+                mut a.inputs,
+                resource.key_from_bits(ing.key_or_tag),
+                ing.count,
+                false,
+                false,
+            )
+        }
+        i += 1u64
+    }
+    let out_off: u64 = r.out_off.to_u64()
+    let out_len: u64 = r.out_len.to_u64()
+    let oi: u64 = 0u64
+    while oi < out_len {
+        let o: craft.Output = recipes.outputs[out_off + oi]
+        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+            let _: i64 = resource.Inventory.insert(
+                mut a.outputs,
+                resource.key_from_bits(o.key),
+                o.count,
+                false,
+            )
+        }
+        oi += 1u64
+    }
+    a.crafts_completed += 1u64
+    true
+}
+
+/// Advances the assemblicator by one tick in `auto_mode`, consuming `energy_per_tick`
+/// and returning `true` on the tick a craft completes.
+pub fn FormulaicAssemblicator.step(mut a: FormulaicAssemblicator, recipes: craft.RecipeIndex) -> bool {
+    if !a.auto_mode || !a.has_formula {
+        a.progress = 0u32
+        return false
+    }
+    if !FormulaicAssemblicator.can_craft(a, recipes) {
+        a.progress = 0u32
+        return false
+    }
+    if a.energy < a.energy_per_tick {
+        return false
+    }
+    a.energy -= a.energy_per_tick
+    a.progress += 1u32
+    let need_ticks: u32 = if a.ticks_per_craft == 0u32 { 1u32 } else { a.ticks_per_craft }
+    if a.progress >= need_ticks {
+        a.progress = 0u32
+        return FormulaicAssemblicator.craft_once(mut a, recipes)
+    }
+    false
+}
+
+/// Encodes `a` (including formula, flags, upgrades, and serialized inventories) into a `save.BlobFrame`.
+pub fn FormulaicAssemblicator.encode_blob(a: FormulaicAssemblicator, compress: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(ASM_MAGIC_U32)
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        out.push_u64_le(a.formula_grid[i])
+        i += 1u64
+    }
+    mb_push_bool(mut out, a.has_formula)
+    out.push_u32_le(a.formula_recipe_id)
+    mb_push_bool(mut out, a.stock_control)
+    mb_push_bool(mut out, a.auto_mode)
+    mb_push_i64_le(mut out, a.energy)
+    mb_push_i64_le(mut out, a.energy_cap)
+    mb_push_i64_le(mut out, a.energy_per_tick)
+    out.push_u32_le(a.progress)
+    out.push_u32_le(a.ticks_per_craft)
+    out.push_byte(a.upgrades.speed)
+    out.push_byte(a.upgrades.energy)
+    out.push_byte(a.upgrades.gas)
+    out.push_byte(a.upgrades.filter)
+    out.push_byte(a.upgrades.muffling)
+    out.push_byte(a.upgrades.anchor)
+    out.push_byte(a.upgrades.stone_gen)
+    out.push_byte(0u8)
+    out.push_u64_le(a.crafts_completed)
+
+    let in_bin: Vec<u8> = resource.Inventory.serialize_bin(a.inputs)
+    out.push_u32_le(in_bin.len().to_u32())
+    out.push_bytes(in_bin.view_of())
+    let out_bin: Vec<u8> = resource.Inventory.serialize_bin(a.outputs)
+    out.push_u32_le(out_bin.len().to_u32())
+    out.push_bytes(out_bin.view_of())
+    save.encode_blob(ASM_SCHEMA_HASH, ASM_SCHEMA_VERSION, out.view_of(), compress)
+}
+
+/// Decodes and validates a `FormulaicAssemblicator` from a `save.BlobFrame`.
+pub fn FormulaicAssemblicator.decode_blob(raw: [u8], max_raw_len: u32) -> FormulaicAssemblicator fails { save.SaveError } {
+    let dec: save.DecodedBlob = save.decode_blob(raw, max_raw_len)?
+    if dec.schema_hash != ASM_SCHEMA_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if dec.schema_version != ASM_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let buf: [u8] = dec.payload.view_of()
+    // 4 magic + 72 grid + 1 has + 4 rid + 2 flags + 24 energy + 8 ticks + 8 upgrades/pad + 8 crafts = 131, plus 4+4 len.
+    mb_need_bytes(buf, 0u64, 131u64)?
+    if wire.get_u32_le(buf, 0u64) != ASM_MAGIC_U32 {
+        fail save.SaveError.BadMagic
+    }
+    let grid: [u64; 9] = [0u64; 9]
+    let i: u64 = 0u64
+    while i < ASM_GRID_SLOTS {
+        grid[i] = wire.get_u64_le(buf, 4u64 + i * 8u64)
+        i += 1u64
+    }
+    let has_formula: bool = mb_read_bool(buf, 76u64)?
+    let rid: u32 = wire.get_u32_le(buf, 77u64)
+    let stock_ctrl: bool = mb_read_bool(buf, 81u64)?
+    let auto_mode: bool = mb_read_bool(buf, 82u64)?
+    let energy: i64 = mb_read_i64_le(buf, 83u64)
+    let energy_cap: i64 = mb_read_i64_le(buf, 91u64)
+    let ept: i64 = mb_read_i64_le(buf, 99u64)
+    let progress: u32 = wire.get_u32_le(buf, 107u64)
+    let tpc: u32 = wire.get_u32_le(buf, 111u64)
+    let upg: UpgradeCounts = UpgradeCounts.clamped(UpgradeCounts {
+        speed: buf[115u64],
+        energy: buf[116u64],
+        gas: buf[117u64],
+        filter: buf[118u64],
+        muffling: buf[119u64],
+        anchor: buf[120u64],
+        stone_gen: buf[121u64],
+    })
+    if buf[122u64] != 0u8 || energy < 0i64 || energy_cap < 0i64 || ept < 0i64 || energy > energy_cap {
+        fail save.SaveError.BadHeader
+    }
+    let crafts: u64 = wire.get_u64_le(buf, 123u64)
+
+    let pos: u64 = 131u64
+    mb_need_bytes(buf, pos, 4u64)?
+    let in_len: u64 = wire.get_u32_le(buf, pos).to_u64()
+    pos += 4u64
+    mb_need_bytes(buf, pos, in_len)?
+    let .Some(inputs) = resource.Inventory.deserialize_bin(buf[pos..pos + in_len]) else {
+        fail save.SaveError.BadHeader
+    }
+    pos += in_len
+    mb_need_bytes(buf, pos, 4u64)?
+    let out_len: u64 = wire.get_u32_le(buf, pos).to_u64()
+    pos += 4u64
+    mb_need_bytes(buf, pos, out_len)?
+    let .Some(outputs) = resource.Inventory.deserialize_bin(buf[pos..pos + out_len]) else {
+        fail save.SaveError.BadHeader
+    }
+    pos += out_len
+    if pos != buf.len() {
+        fail save.SaveError.BadHeader
+    }
+    if resource.Inventory.slot_count(inputs) != ASM_INPUT_SLOTS || resource.Inventory.slot_count(outputs) != ASM_OUTPUT_SLOTS {
+        fail save.SaveError.BadHeader
+    }
+    FormulaicAssemblicator {
+        inputs: move inputs,
+        outputs: move outputs,
+        formula_grid: grid,
+        has_formula: has_formula,
+        formula_recipe_id: rid,
+        stock_control: stock_ctrl,
+        auto_mode: auto_mode,
+        energy: energy,
+        energy_cap: energy_cap,
+        energy_per_tick: ept,
+        progress: progress,
+        ticks_per_craft: if tpc == 0u32 { 1u32 } else { tpc },
+        upgrades: upg,
+        crafts_completed: crafts,
+    }
+}
