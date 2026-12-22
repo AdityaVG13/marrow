@@ -267,14 +267,23 @@ public final class VanillaJeiTransferBridge {
             new int[] {FURNACE_INPUT_SLOT, FURNACE_FUEL_SLOT},
             0, 0, 3, 38, 39, false
         ),
-        /** {@code BrewingStandMenu}: bottles 0..2, ingredient 3, blaze 4, inv 5..40. */
+        /** {@code BrewingStandMenu} (1.21.1 / 26.1.2): bottles 0..2, ingredient 3, blaze 4, inv 5..40. */
         BREWING_STAND(
             "net/minecraft/world/inventory/BrewingStandMenu",
-            "net/minecraft/inventory/ContainerBrewingStand",
+            null,
             "minecraft:brewing",
             -1,
             new int[] {0, 1, 2, BREWING_INGREDIENT_SLOT, BREWING_BLAZE_SLOT},
             0, 0, 5, 40, 41, false
+        ),
+        /** {@code ContainerBrewingStand} (1.7.10, no blaze slot): bottles 0..2, ingredient 3, inv 4..39. */
+        BREWING_STAND_17(
+            null,
+            "net/minecraft/inventory/ContainerBrewingStand",
+            "minecraft:brewing",
+            -1,
+            new int[] {0, 1, 2, BREWING_INGREDIENT_SLOT},
+            0, 0, 4, 39, 40, false
         ),
         /** {@code StonecutterMenu}: input 0, result 1, inv 2..37. */
         STONECUTTER(
@@ -498,6 +507,11 @@ public final class VanillaJeiTransferBridge {
                         return SlotRole.INGREDIENT;
                     }
                     return slotIndex == BREWING_BLAZE_SLOT ? SlotRole.BLAZE_POWDER : SlotRole.OTHER;
+                case BREWING_STAND_17:
+                    if (slotIndex >= BREWING_BOTTLE_FIRST && slotIndex <= BREWING_BOTTLE_LAST) {
+                        return SlotRole.BOTTLE;
+                    }
+                    return slotIndex == BREWING_INGREDIENT_SLOT ? SlotRole.INGREDIENT : SlotRole.OTHER;
                 case STONECUTTER:
                     return slotIndex == STONECUTTER_INPUT_SLOT ? SlotRole.MACHINE_INPUT : SlotRole.OTHER;
                 case SMITHING:
@@ -561,7 +575,8 @@ public final class VanillaJeiTransferBridge {
             if (symbols != null) {
                 for (int i = 0; i < all.length; i++) {
                     VanillaMenuLayout layout = all[i];
-                    if (matchesMapped(symbols, layout.canonicalModern, internal)) {
+                    if (layout.canonicalModern != null
+                        && matchesMapped(symbols, layout.canonicalModern, internal)) {
                         return layout;
                     }
                     if (layout.canonicalLegacy17 != null
@@ -2140,10 +2155,14 @@ public final class VanillaJeiTransferBridge {
             return fail(JeiTransferStatus.INVALID_REQUEST, mode, curRev);
         }
 
+        int[] dirtySlots = new int[tracked.length];
+        SlotSnapshot[] dirtyOrig = new SlotSnapshot[tracked.length];
         int dirtyCount = 0;
         for (int i = 0; i < tracked.length; i++) {
             int s = tracked[i];
             if (!sameSlotState(ops, orig[s], next[s])) {
+                dirtySlots[dirtyCount] = s;
+                dirtyOrig[dirtyCount] = orig[s];
                 dirtyCount++;
             }
         }
@@ -2154,23 +2173,21 @@ public final class VanillaJeiTransferBridge {
                 st, mode, false, craftCount, 0, firstMissing, missingMask, ghostMask, missingCount, curRev);
         }
 
-        int[] written = new int[dirtyCount];
-        int writtenCount = 0;
-        boolean broadcastNeeded = false;
+        int attemptedCount = 0;
         try {
-            for (int i = 0; i < tracked.length; i++) {
-                int s = tracked[i];
+            for (int i = 0; i < dirtyCount; i++) {
+                int s = dirtySlots[i];
                 SimSlot dst = next[s];
-                if (!sameSlotState(ops, orig[s], dst)) {
-                    ops.writeSlot(s, dst.isEmpty() ? null : dst.template, dst.count);
-                    written[writtenCount++] = s;
-                    broadcastNeeded = true;
-                }
+                // Record the attempted slot before calling writeSlot so a partial post-write
+                // failure (for example setItem succeeds and setChanged throws) still rolls back
+                // slot s in reverse order and broadcasts the restored state.
+                attemptedCount = i + 1;
+                ops.writeSlot(s, dst.isEmpty() ? null : dst.template, dst.count);
             }
         } catch (RuntimeException | Error ex) {
-            for (int i = writtenCount - 1; i >= 0; i--) {
-                int s = written[i];
-                SlotSnapshot prev = orig[s];
+            for (int i = attemptedCount - 1; i >= 0; i--) {
+                int s = dirtySlots[i];
+                SlotSnapshot prev = dirtyOrig[i];
                 try {
                     ops.writeSlot(s, prev.isEmpty() ? null : prev, prev.count);
                 } catch (Throwable rb) {
@@ -2179,8 +2196,9 @@ public final class VanillaJeiTransferBridge {
                         "Failed rolling back slot " + s + " after commit error: " + rb);
                 }
             }
-            error(diag, "VXFER_COMMIT_FAIL", "JEI transfer commit failed after " + writtenCount + " writes: " + ex);
-            if (broadcastNeeded) {
+            error(diag, "VXFER_COMMIT_FAIL",
+                "JEI transfer commit failed after " + attemptedCount + " attempted writes: " + ex);
+            if (attemptedCount > 0) {
                 try {
                     ops.broadcastChanges();
                 } catch (Throwable bc) {

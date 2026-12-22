@@ -228,6 +228,10 @@ public final class JniNativeBackend implements NativeBackend {
 
     private final List<JniOffHeapRegion> allocations = new ArrayList<JniOffHeapRegion>();
     private final AtomicBoolean bound = new AtomicBoolean();
+    private long lifecycleGeneration;
+    private boolean shuttingDown;
+    private boolean closed;
+    volatile Runnable beforePublishHookForTest;
     private volatile long fallbackFenceWord;
 
     public JniNativeBackend() {}
@@ -266,8 +270,20 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public boolean bind(String absDllPath) {
+        final long gen;
+        synchronized (allocations) {
+            if (closed || shuttingDown) {
+                return false;
+            }
+            gen = lifecycleGeneration;
+        }
         boolean ok = MarrowNative.loadLibrary(absDllPath);
-        this.bound.set(ok);
+        synchronized (allocations) {
+            if (closed || shuttingDown || lifecycleGeneration != gen) {
+                return false;
+            }
+            this.bound.set(ok);
+        }
         return ok;
     }
 
@@ -290,12 +306,17 @@ public final class JniNativeBackend implements NativeBackend {
                 "Allocation exceeds direct ByteBuffer limit: bytes=" + bytes + " align=" + align
             );
         }
+        final long gen;
         synchronized (allocations) {
+            if (closed || shuttingDown) {
+                throw new IllegalStateException("JniNativeBackend is shut down");
+            }
             if (allocations.size() >= MAX_ALLOCATIONS) {
                 throw new IllegalStateException(
                     "JniNativeBackend allocation limit reached (" + MAX_ALLOCATIONS + ")"
                 );
             }
+            gen = lifecycleGeneration;
         }
 
         ByteBuffer raw = ByteBuffer.allocateDirect((int) total);
@@ -313,7 +334,14 @@ public final class JniNativeBackend implements NativeBackend {
         ByteBuffer view = slice.slice().order(ByteOrder.LITTLE_ENDIAN);
 
         JniOffHeapRegion region = new JniOffHeapRegion(raw, view, alignedAddr, (int) bytes);
+        Runnable hook = this.beforePublishHookForTest;
+        if (hook != null) {
+            hook.run();
+        }
         synchronized (allocations) {
+            if (closed || shuttingDown || lifecycleGeneration != gen) {
+                throw new IllegalStateException("JniNativeBackend shut down during allocation");
+            }
             if (allocations.size() >= MAX_ALLOCATIONS) {
                 throw new IllegalStateException(
                     "JniNativeBackend allocation limit reached (" + MAX_ALLOCATIONS + ")"
@@ -336,7 +364,13 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public void shutdown() {
-        boolean wasBound = bound.getAndSet(false) && MarrowNative.loaded;
+        final boolean wasBound;
+        synchronized (allocations) {
+            lifecycleGeneration++;
+            shuttingDown = true;
+            closed = true;
+            wasBound = bound.getAndSet(false) && MarrowNative.loaded;
+        }
         try {
             if (wasBound) {
                 MarrowNative.shutdown();
@@ -349,6 +383,8 @@ public final class JniNativeBackend implements NativeBackend {
         } finally {
             synchronized (allocations) {
                 allocations.clear();
+                shuttingDown = false;
+                lifecycleGeneration++;
             }
         }
     }

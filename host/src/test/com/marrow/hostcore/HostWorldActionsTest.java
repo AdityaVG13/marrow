@@ -235,6 +235,8 @@ public final class HostWorldActionsTest {
         public final StubModResKey dimKey;
         public final List<StubModEntity> spawned = new ArrayList<StubModEntity>();
         public boolean rejectSpawn;
+        public int rejectOnAddCall = -1;
+        public int addCalls;
 
         public StubModLevel(StubModResKey dimKey) {
             this.dimKey = dimKey;
@@ -245,7 +247,8 @@ public final class HostWorldActionsTest {
         }
 
         public boolean addEntity(StubModEntity e) {
-            if (rejectSpawn) {
+            addCalls++;
+            if (rejectSpawn || (rejectOnAddCall > 0 && addCalls == rejectOnAddCall)) {
                 return false;
             }
             spawned.add(e);
@@ -360,7 +363,13 @@ public final class HostWorldActionsTest {
             return overworld;
         }
 
+        public Runnable onLevelFor;
+
         public StubModServerLevel levelFor(StubModResKey key) {
+            Runnable cb = this.onLevelFor;
+            if (cb != null) {
+                cb.run();
+            }
             return byKey.get(key);
         }
 
@@ -730,6 +739,7 @@ public final class HostWorldActionsTest {
         testDropItemsMetadataAndFailClosed();
         testDropItemsProxyItemDefAndRegistry();
         testDropItemsRetryQueueAndOverflow();
+        testDropItemsAuditFixes();
         testTeleport121();
         testTeleport26();
         testTeleport17();
@@ -1218,6 +1228,173 @@ public final class HostWorldActionsTest {
         checkEq(1L, act.pendingOverflowCount(), "overflow count == 1");
         act.clearPendingDrops();
         checkEq(0, act.pendingDropCount(), "cleared");
+    }
+
+    private static void testDropItemsAuditFixes() throws Exception {
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        StubModItem stone = new StubModItem("minecraft:stone", 64);
+        StubModItem dirt = new StubModItem("minecraft:dirt", 64);
+        StubModItem card = new StubModItem("laserio:card_item", 64);
+        long stoneHash = Xxh64.hash("minecraft:stone");
+        long dirtHash = Xxh64.hash("minecraft:dirt");
+        long cardHash = Xxh64.hash("laserio:card_item");
+        long stoneKey = HostWorldActions.packItemKey(stoneHash, 0);
+        long dirtKey = HostWorldActions.packItemKey(dirtHash, 0);
+
+        // 1a. Cached MCP1 patch fallback when ModernComponentSerializer has no bound HostPatchBridge.
+        ComponentInternBridge bridge = new ComponentInternBridge();
+        int metaId = bridge.internPatch(Arrays.asList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(7))));
+        int otherMetaId = bridge.internPatch(Arrays.asList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(9))));
+        check(metaId != 0 && otherMetaId != 0 && metaId != otherMetaId, "distinct interned metaIds");
+
+        Map<String, Optional<Object>> cachedEntries = new HashMap<String, Optional<Object>>();
+        cachedEntries.put(ComponentInternBridge.KEY_DAMAGE, Optional.<Object>of(Integer.valueOf(7)));
+        StubModPatch cachedPatch = new StubModPatch(cachedEntries);
+
+        ReflectiveItemStackResolver fallbackRes = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), bridge, ModernComponentSerializer.INSTANCE, null, null);
+        fallbackRes.registerItem("laserio:card_item", card);
+        fallbackRes.registerHostPatch(metaId, cachedPatch);
+        // Also pre-register an unknown metaId (never interned in bridge); must remain rejected.
+        int unknownMetaId = metaId ^ 0x55555;
+        if (unknownMetaId == 0 || unknownMetaId == metaId || unknownMetaId == otherMetaId) {
+            unknownMetaId = 0x1234567;
+        }
+        fallbackRes.registerHostPatch(unknownMetaId, cachedPatch);
+
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+        HostWorldActions actMeta = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), fallbackRes, null);
+
+        byte[] pCard130 = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1, HostWorldActions.packItemKey(cardHash, metaId), 130L);
+        check(actMeta.handleDropItems(srv, pCard130, 0, pCard130.length), "cached MCP1 fallback spawns 130");
+        checkEq(3, ow.spawned.size(), "cached MCP1 fallback spawned 3 chunks");
+        for (int i = 0; i < 3; i++) {
+            StubModStack st = ((StubModItemEntity) ow.spawned.get(i)).stack;
+            check(st.appliedPatch == cachedPatch, "cached MCP1 patch applied to chunk " + i);
+        }
+
+        ow.spawned.clear();
+        byte[] pOther = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1, HostWorldActions.packItemKey(cardHash, otherMetaId), 1L);
+        check(!actMeta.handleDropItems(srv, pOther, 0, pOther.length), "uncached metaId still rejected");
+        checkEq(0, ow.spawned.size(), "uncached metaId spawned 0");
+
+        byte[] pUnknown = HostWorldActions.encodeDropItems(
+                0, 0, 1, 64, 1, HostWorldActions.packItemKey(cardHash, unknownMetaId), 1L);
+        check(!actMeta.handleDropItems(srv, pUnknown, 0, pUnknown.length), "unknown metaId rejected despite cached entry");
+        checkEq(0, ow.spawned.size(), "unknown metaId spawned 0");
+
+        // 1b. Atomic split-drop tracking: 65 (64 + 1) failing on 2nd entity requeues only 1.
+        ReflectiveItemStackResolver res = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);
+        res.registerItem("minecraft:stone", stone);
+        res.registerItem("minecraft:dirt", dirt);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+
+        ow.spawned.clear();
+        ow.addCalls = 0;
+        ow.rejectOnAddCall = 2;
+        byte[] p65 = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2, stoneKey, 65L);
+        check(act.handleDropItems(srv, p65, 0, p65.length), "partial 65 drop returns true after queuing remainder");
+        checkEq(1, ow.spawned.size(), "first chunk (64) spawned");
+        checkEq(64, ((StubModItemEntity) ow.spawned.get(0)).stack.count, "first chunk count == 64");
+        checkEq(1, act.pendingDropCount(), "only remainder queued");
+
+        ow.rejectOnAddCall = -1;
+        checkEq(1, act.flushPendingDrops(srv), "flush spawns remaining 1");
+        checkEq(0, act.pendingDropCount(), "queue empty after remainder flush");
+        checkEq(2, ow.spawned.size(), "total 2 entities spawned (no duplication)");
+        checkEq(1, ((StubModItemEntity) ow.spawned.get(1)).stack.count, "second chunk count == 1");
+        checkEq(0L, act.failedFlushCount(), "no failed flush on partial recovery");
+
+        // Multi-entry partial drop [stone 65, dirt 10] failing on 2nd entity requeues [stone 1, dirt 10].
+        ow.spawned.clear();
+        ow.addCalls = 0;
+        ow.rejectOnAddCall = 2;
+        byte[] pMulti = HostWorldActions.encodeDropItems(
+                0, 0, 2, 64, 2, new long[] { stoneKey, dirtKey }, new long[] { 65L, 10L });
+        check(act.handleDropItems(srv, pMulti, 0, pMulti.length), "multi partial queued");
+        checkEq(1, ow.spawned.size(), "multi spawned stone 64");
+        checkEq(1, act.pendingDropCount(), "multi remainder queued");
+        ow.rejectOnAddCall = -1;
+        checkEq(1, act.flushPendingDrops(srv), "multi flush completed");
+        checkEq(3, ow.spawned.size(), "multi total 3 entities");
+        checkEq(1, ((StubModItemEntity) ow.spawned.get(1)).stack.count, "multi remainder stone 1");
+        checkEq(10, ((StubModItemEntity) ow.spawned.get(2)).stack.count, "multi remainder dirt 10");
+
+        // Failure on 1st entity spawns 0, returns false, and does not queue.
+        ow.spawned.clear();
+        ow.rejectSpawn = true;
+        check(!act.handleDropItems(srv, p65, 0, p65.length), "first-entity failure returns false");
+        checkEq(0, ow.spawned.size(), "first-entity failure spawned 0");
+        checkEq(0, act.pendingDropCount(), "first-entity failure not queued");
+        ow.rejectSpawn = false;
+
+        // Partial drop during flushPendingDrops (queued while unloaded) requeues only remainder 1.
+        StubModServer srvPartial = new StubModServer();
+        check(act.handleDropItems(srvPartial, p65, 0, p65.length), "queue 65 while unloaded");
+        StubModServerLevel owPartial = new StubModServerLevel(StubModLevel.OW);
+        owPartial.rejectOnAddCall = 2;
+        srvPartial.putLevel(owPartial);
+        checkEq(0, act.flushPendingDrops(srvPartial), "partial flush returns 0 completed");
+        checkEq(1, owPartial.spawned.size(), "partial flush spawned 64");
+        checkEq(1, act.pendingDropCount(), "partial flush kept remainder queued");
+        checkEq(0L, act.failedFlushCount(), "partial flush not discarded");
+        owPartial.rejectOnAddCall = -1;
+        checkEq(1, act.flushPendingDrops(srvPartial), "second flush spawns remaining 1");
+        checkEq(2, owPartial.spawned.size(), "partial flush total 2 entities");
+        checkEq(1, ((StubModItemEntity) owPartial.spawned.get(1)).stack.count, "partial flush remainder == 1");
+        checkEq(0, act.pendingDropCount(), "partial flush queue empty");
+
+        // 1c. In-flight flush capacity reservation prevents concurrent enqueue from crowding out 256 queued drops.
+        final HostWorldActions actCap = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        final StubModServer srvCap = new StubModServer();
+        long expectedSum = 0L;
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS; i++) {
+            int cnt = (i % 63) + 1; // 1..63 (never 64)
+            expectedSum += cnt;
+            byte[] drop = HostWorldActions.encodeDropItems(1, 0, i, 64, 0, stoneKey, cnt);
+            check(actCap.handleDropItems(srvCap, drop, 0, drop.length), "cap enqueue #" + i);
+        }
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actCap.pendingDropCount(), "cap at 256");
+
+        final AtomicBoolean injectedAttempted = new AtomicBoolean(false);
+        final AtomicBoolean intruderAccepted = new AtomicBoolean(true);
+        final AtomicLong observedPendingDuringFlush = new AtomicLong(-1L);
+        final byte[] intruder = HostWorldActions.encodeDropItems(1, 0, 999, 64, 0, stoneKey, 64L);
+        srvCap.onLevelFor = new Runnable() {
+            @Override
+            public void run() {
+                if (injectedAttempted.compareAndSet(false, true)) {
+                    observedPendingDuringFlush.set(actCap.pendingDropCount());
+                    intruderAccepted.set(actCap.handleDropItems(null, intruder, 0, intruder.length));
+                }
+            }
+        };
+        checkEq(0, actCap.flushPendingDrops(srvCap), "unloaded flush returns 0");
+        srvCap.onLevelFor = null;
+        check(injectedAttempted.get(), "concurrent enqueue attempted mid-flush");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, observedPendingDuringFlush.get(), "in-flight count visible mid-flush");
+        check(!intruderAccepted.get(), "257th enqueue rejected while 256 in flight");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actCap.pendingDropCount(), "all 256 original drops retained");
+        checkEq(1L, actCap.pendingOverflowCount(), "only intruder counted as overflow (zero requeue drops)");
+
+        StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
+        srvCap.putLevel(end);
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actCap.flushPendingDrops(srvCap), "all 256 originals flushed");
+        checkEq(0, actCap.pendingDropCount(), "queue empty after flushing 256");
+        long actualSum = 0L;
+        for (int i = 0; i < end.spawned.size(); i++) {
+            int c = ((StubModItemEntity) end.spawned.get(i)).stack.count;
+            check(c != 64, "intruder drop never evicted an original");
+            actualSum += c;
+        }
+        checkEq(expectedSum, actualSum, "exact sum of all 256 original drops preserved");
     }
 
     private static void testTeleport121() throws Exception {

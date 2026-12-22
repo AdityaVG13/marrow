@@ -191,7 +191,7 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerWorkbench", null), "1.7 ContainerWorkbench");
         checkEq(VanillaMenuLayout.INVENTORY, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerPlayer", null), "1.7 ContainerPlayer");
         checkEq(VanillaMenuLayout.FURNACE, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerFurnace", null), "1.7 ContainerFurnace");
-        checkEq(VanillaMenuLayout.BREWING_STAND, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerBrewingStand", null), "1.7 ContainerBrewingStand");
+        checkEq(VanillaMenuLayout.BREWING_STAND_17, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerBrewingStand", null), "1.7 ContainerBrewingStand");
         checkEq(VanillaMenuLayout.ANVIL, VanillaMenuLayout.classifyInternalName("net/minecraft/inventory/ContainerRepair", null), "1.7 ContainerRepair");
         checkEq(null, VanillaMenuLayout.classifyInternalName("net/minecraft/world/inventory/ChestMenu", id26), "unknown ChestMenu");
         checkEq(null, VanillaMenuLayout.classify(null, id26), "null menu");
@@ -206,18 +206,22 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthCraftingSub(), sym21), "mapped subclass");
         checkEq(null, VanillaMenuLayout.classify(new SynthUnknownMenu(), sym21), "unmapped class");
 
+        String mappedBrew17 = SynthUnknownMenu.class.getName().replace('.', '/');
         SymbolTable sym17 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
-            clsEntry("net/minecraft/inventory/ContainerWorkbench", mappedWb17)
+            clsEntry("net/minecraft/inventory/ContainerWorkbench", mappedWb17),
+            clsEntry("net/minecraft/inventory/ContainerBrewingStand", mappedBrew17)
         )));
         checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthLegacyWorkbench(), sym17), "mapped 1.7 workbench");
+        checkEq(VanillaMenuLayout.BREWING_STAND_17, VanillaMenuLayout.classify(new SynthUnknownMenu(), sym17), "mapped 1.7 brewing stand");
 
-        // Verify exact slot ranges and disjointness across all 10 layouts.
+        // Verify exact slot ranges and disjointness across all 11 layouts.
         checkLayout(VanillaMenuLayout.CRAFTING, 0, new int[] {1, 2, 3, 4, 5, 6, 7, 8, 9}, 3, 3, 10, 45);
         checkLayout(VanillaMenuLayout.INVENTORY, 0, new int[] {1, 2, 3, 4}, 2, 2, 9, 44);
         checkLayout(VanillaMenuLayout.FURNACE, 2, new int[] {0, 1}, 0, 0, 3, 38);
         checkLayout(VanillaMenuLayout.BLAST_FURNACE, 2, new int[] {0, 1}, 0, 0, 3, 38);
         checkLayout(VanillaMenuLayout.SMOKER, 2, new int[] {0, 1}, 0, 0, 3, 38);
         checkLayout(VanillaMenuLayout.BREWING_STAND, -1, new int[] {0, 1, 2, 3, 4}, 0, 0, 5, 40);
+        checkLayout(VanillaMenuLayout.BREWING_STAND_17, -1, new int[] {0, 1, 2, 3}, 0, 0, 4, 39);
         checkLayout(VanillaMenuLayout.STONECUTTER, 1, new int[] {0}, 0, 0, 2, 37);
         checkLayout(VanillaMenuLayout.SMITHING, 3, new int[] {0, 1, 2}, 0, 0, 4, 39);
         checkLayout(VanillaMenuLayout.ANVIL, 2, new int[] {0, 1}, 0, 0, 3, 38);
@@ -226,6 +230,10 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(SlotRole.BOTTLE, VanillaMenuLayout.BREWING_STAND.slotRole(0), "brew bottle 0");
         checkEq(SlotRole.INGREDIENT, VanillaMenuLayout.BREWING_STAND.slotRole(3), "brew ingredient");
         checkEq(SlotRole.BLAZE_POWDER, VanillaMenuLayout.BREWING_STAND.slotRole(4), "brew blaze");
+        checkEq(SlotRole.BOTTLE, VanillaMenuLayout.BREWING_STAND_17.slotRole(0), "1.7 brew bottle 0");
+        checkEq(SlotRole.INGREDIENT, VanillaMenuLayout.BREWING_STAND_17.slotRole(3), "1.7 brew ingredient");
+        checkEq(SlotRole.PLAYER_MAIN, VanillaMenuLayout.BREWING_STAND_17.slotRole(4), "1.7 brew slot 4 is player main");
+        checkEq(SlotRole.PLAYER_HOTBAR, VanillaMenuLayout.BREWING_STAND_17.slotRole(31), "1.7 brew slot 31 is hotbar");
         checkEq(SlotRole.FUEL, VanillaMenuLayout.FURNACE.slotRole(1), "furnace fuel");
         checkEq(SlotRole.TEMPLATE, VanillaMenuLayout.SMITHING.slotRole(0), "smithing template");
         checkEq(SlotRole.PLAYER_MAIN, VanillaMenuLayout.CRAFTING.slotRole(10), "craft main start");
@@ -779,12 +787,23 @@ public final class VanillaJeiTransferBridgeTest {
                 }).status,
             "duplicate target rejected");
 
-        // Menu too small (e.g. legacy 40-slot ContainerBrewingStand vs 41-slot BrewingStandMenu).
+        // Modern 41-slot BrewingStandMenu rejects 40 slots; legacy 1.7.10 ContainerBrewingStand
+        // uses BREWING_STAND_17 (40 slots, inputs 0..3, inv 4..39) and rejects 39 slots or slot 4 input.
         FakeMenuOps smallBrew = new FakeMenuOps(40, 0);
         checkEq(JeiTransferStatus.INVALID_TARGET,
             VanillaJeiTransferBridge.executeTransfer(smallBrew, VanillaMenuLayout.BREWING_STAND,
                 TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false), one).status,
-            "small menu rejected");
+            "modern 41-slot brew rejects 40-slot menu");
+        FakeMenuOps tinyBrew17 = new FakeMenuOps(39, 0);
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(tinyBrew17, VanillaMenuLayout.BREWING_STAND_17,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false), one).status,
+            "legacy 40-slot brew rejects 39-slot menu");
+        checkEq(JeiTransferStatus.INVALID_TARGET,
+            VanillaJeiTransferBridge.executeTransfer(smallBrew, VanillaMenuLayout.BREWING_STAND_17,
+                TransferRequest.of(1, TransferMode.CRAFT_ONE, 0, 0, false),
+                new RecipeSlot[] { RecipeSlot.forMenuSlot(4, ITEM_BLAZE, 1) }).status,
+            "legacy 40-slot brew rejects slot 4 blaze target (player inv)");
 
         // Unpickable incompatible item in slot 1.
         ops.set(1, SlotSnapshot.of(ITEM_DIRT, 1, 64));
@@ -835,6 +854,44 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(1, ops.broadcastCalls, "broadcast called after rollback");
         check(diag.size() > 0, "diagnostic logged");
         checkEq("VXFER_COMMIT_FAIL", diag.snapshot().get(0).code(), "diag code");
+
+        // Post-write failure on the VERY FIRST write (simulates setItem succeeding and setChanged throwing).
+        FakeMenuOps post1 = new FakeMenuOps(46, 12);
+        post1.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 1, 64));
+        SlotSnapshot[] beforePost1 = post1.snapshotAll();
+        post1.failAfterWriteCall = 1;
+        boolean threwPost1 = false;
+        try {
+            VanillaJeiTransferBridge.executeTransfer(
+                post1, VanillaMenuLayout.CRAFTING, TransferRequest.of(71, TransferMode.CRAFT_ONE, 1, 1, false),
+                new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) });
+        } catch (IllegalStateException expected) {
+            threwPost1 = true;
+        }
+        check(threwPost1, "post-write failure on 1st write rethrown");
+        checkSnapshotsEqual(beforePost1, post1.snapshotAll(), "1st-write post-mutation slot rolled back (no dupe)");
+        checkEq(1, post1.broadcastCalls, "broadcast called after 1st-write post-mutation rollback");
+
+        // Post-write failure on 2nd write rolls back attempted slots in reverse order (slot 2 then slot 1).
+        FakeMenuOps post2 = new FakeMenuOps(46, 13);
+        post2.set(10, SlotSnapshot.of(ITEM_OAK_PLANKS, 4, 64));
+        SlotSnapshot[] beforePost2 = post2.snapshotAll();
+        post2.failAfterWriteCall = 2;
+        boolean threwPost2 = false;
+        try {
+            VanillaJeiTransferBridge.executeTransfer(
+                post2, VanillaMenuLayout.CRAFTING, TransferRequest.of(72, TransferMode.CRAFT_ONE, 2, 1, false),
+                new RecipeSlot[] {
+                    RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1),
+                    RecipeSlot.exact(1, ITEM_OAK_PLANKS, 1)
+                });
+        } catch (IllegalStateException expected) {
+            threwPost2 = true;
+        }
+        check(threwPost2, "post-write failure on 2nd write rethrown");
+        checkSnapshotsEqual(beforePost2, post2.snapshotAll(), "2nd-write post-mutation slots rolled back");
+        checkEq(1, post2.broadcastCalls, "broadcast called after 2nd-write rollback");
+        checkEq(Arrays.asList(1, 2, 2, 1), post2.writeOrder, "rollback restores attempted slots in reverse order");
     }
 
     private static void testMassConservationAllMenuTypes() {
@@ -888,6 +945,27 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(1, bops.readSlot(3).count, "nether wart 3");
         checkEq(10, bops.readSlot(4).count, "blaze preserved");
         checkEq(bm, bops.massMap(), "brewing mass conserved");
+
+        // 4b. Legacy 1.7.10 ContainerBrewingStand (40 slots, no blaze slot, inv 4..39)
+        FakeMenuOps b17 = new FakeMenuOps(40, 0);
+        b17.slotCaps.put(0, 1);
+        b17.slotCaps.put(1, 1);
+        b17.slotCaps.put(2, 1);
+        b17.set(4, SlotSnapshot.of(ITEM_POTION, 1, 1)); // first player main slot in 1.7.10
+        b17.set(39, SlotSnapshot.of(ITEM_NETHER_WART, 8, 64)); // last hotbar slot in 1.7.10
+        Map<String, Long> b17m = b17.massMap();
+        TransferResult b17r = VanillaJeiTransferBridge.executeTransfer(
+            b17, VanillaMenuLayout.BREWING_STAND_17, TransferRequest.of(103, TransferMode.CRAFT_ONE, 0, 0, false),
+            new RecipeSlot[] {
+                RecipeSlot.exact(0, ITEM_POTION, 1),
+                RecipeSlot.exact(3, ITEM_NETHER_WART, 1)
+            });
+        checkEq(JeiTransferStatus.OK, b17r.status, "1.7 brewing 40-slot ok");
+        checkEq(1, b17.readSlot(0).count, "1.7 bottle 0");
+        checkEq(1, b17.readSlot(3).count, "1.7 ingredient 3");
+        check(b17.readSlot(4).isEmpty(), "1.7 player inv slot 4 consumed");
+        checkEq(7, b17.readSlot(39).count, "1.7 hotbar slot 39 decremented");
+        checkEq(b17m, b17.massMap(), "1.7 brewing mass conserved");
 
         // 5. StonecutterMenu
         assertSingleMenuTransfer(VanillaMenuLayout.STONECUTTER, 38, 2,
@@ -1102,9 +1180,16 @@ public final class VanillaJeiTransferBridgeTest {
     public static final class MockModSlot {
         public MockModStack stack = MockModStack.EMPTY;
         public int changedCount;
+        public int throwOnSetChangedCount;
         public MockModStack getItem() { return stack; }
         public void set(MockModStack s) { this.stack = s; }
-        public void setChanged() { changedCount++; }
+        public void setChanged() {
+            changedCount++;
+            if (throwOnSetChangedCount > 0) {
+                throwOnSetChangedCount--;
+                throw new IllegalStateException("Injected setChanged failure");
+            }
+        }
         public int getMaxStackSize() { return 64; }
         public boolean mayPlace(MockModStack s) { return true; }
         public boolean mayPickup(MockModPlayer p) { return true; }
@@ -1278,6 +1363,24 @@ public final class VanillaJeiTransferBridgeTest {
         check(menu.slots.get(2).stack.isEmpty(), "mystery relic cleared from slot 2");
         checkEq("mod:mystery_relic", menu.slots.get(12).stack.id, "mystery relic preserved in player inv (not voided!)");
         checkEq(1, menu.broadcasts, "broadcastChanges invoked");
+
+        // Reflective post-write failure: set() succeeds on empty slot 1, then setChanged() throws.
+        MockModMenu rbMenu = new MockModMenu(46);
+        rbMenu.slots.get(10).stack = new MockModStack("minecraft:oak_planks", 1, 64, "tagA");
+        rbMenu.slots.get(1).throwOnSetChangedCount = 1;
+        ReflectiveMenuOps rbOps = new ReflectiveMenuOps(handles, rbMenu, player, resolver, 2, diag);
+        boolean rbThrew = false;
+        try {
+            VanillaJeiTransferBridge.executeTransfer(
+                rbOps, VanillaMenuLayout.CRAFTING, TransferRequest.of(2, TransferMode.CRAFT_ONE, 1, 1, false),
+                new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 1) }, diag);
+        } catch (IllegalStateException expected) {
+            rbThrew = true;
+        }
+        check(rbThrew, "reflective setChanged throw propagated");
+        check(rbMenu.slots.get(1).stack.isEmpty(), "reflective slot 1 restored to empty after setChanged throw");
+        checkEq(1, rbMenu.slots.get(10).stack.count, "reflective slot 10 preserved (no dupe)");
+        checkEq(1, rbMenu.broadcasts, "reflective broadcastChanges called after rollback");
 
         // Reflective utility ops: survival non-OP denied, then OP succeeds.
         menu.carried = new MockModStack("minecraft:dirt", 4, 64, "");
@@ -1547,6 +1650,8 @@ public final class VanillaJeiTransferBridgeTest {
         int writeCalls;
         int broadcastCalls;
         int failOnWriteCall = -1;
+        int failAfterWriteCall = -1;
+        final List<Integer> writeOrder = new ArrayList<Integer>();
 
         FakeMenuOps(int size, int rev) {
             this(size, rev, 64);
@@ -1591,6 +1696,7 @@ public final class VanillaJeiTransferBridgeTest {
         @Override public boolean mayPickup(int slotIndex) { return !blockedPickup.contains(slotIndex); }
         @Override public void writeSlot(int slotIndex, SlotSnapshot template, int count) {
             writeCalls++;
+            writeOrder.add(Integer.valueOf(slotIndex));
             if (failOnWriteCall > 0 && writeCalls == failOnWriteCall) {
                 throw new IllegalStateException("Injected commit write failure");
             }
@@ -1598,6 +1704,9 @@ public final class VanillaJeiTransferBridgeTest {
                 slots[slotIndex] = SlotSnapshot.EMPTY;
             } else {
                 slots[slotIndex] = new SlotSnapshot(template.itemHash, count, template.maxStack, template.metaId, template.hostToken);
+            }
+            if (failAfterWriteCall > 0 && writeCalls == failAfterWriteCall) {
+                throw new IllegalStateException("Injected post-write setChanged failure");
             }
         }
         @Override public void broadcastChanges() { broadcastCalls++; }

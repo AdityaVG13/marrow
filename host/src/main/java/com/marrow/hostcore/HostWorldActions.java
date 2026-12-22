@@ -140,6 +140,8 @@ public final class HostWorldActions {
 
     private final Object pendingLock = new Object();
     private final Deque<DropItemsCommand> pendingDrops = new ArrayDeque<DropItemsCommand>();
+    private int inFlightPendingDrops;
+    private long pendingClearEpoch;
 
     private final AtomicLong pendingOverflowCount = new AtomicLong();
     private final AtomicLong failedFlushCount = new AtomicLong();
@@ -382,10 +384,10 @@ public final class HostWorldActions {
         return itemResolver;
     }
 
-    /** Returns the number of queued drop commands waiting for their target level to load. */
+    /** Returns the number of queued (including in-flight flush) drop commands awaiting spawn. */
     public int pendingDropCount() {
         synchronized (pendingLock) {
-            return pendingDrops.size();
+            return pendingDrops.size() + inFlightPendingDrops;
         }
     }
 
@@ -393,6 +395,7 @@ public final class HostWorldActions {
     public void clearPendingDrops() {
         synchronized (pendingLock) {
             pendingDrops.clear();
+            pendingClearEpoch++;
         }
     }
 
@@ -728,7 +731,42 @@ public final class HostWorldActions {
         return handleDropItems(server, cmd);
     }
 
-    /** Executes or queues a decoded {@link DropItemsCommand}. */
+    private static final class PlannedDropChunk {
+        final int entryIndex;
+        final int count;
+        final Object stack;
+
+        PlannedDropChunk(int entryIndex, int count, Object stack) {
+            this.entryIndex = entryIndex;
+            this.count = count;
+            this.stack = stack;
+        }
+    }
+
+    private static final class SpawnOutcome {
+        static final SpawnOutcome ALL_SPAWNED = new SpawnOutcome(true, null);
+        static final SpawnOutcome NONE_SPAWNED = new SpawnOutcome(false, null);
+
+        final boolean complete;
+        final DropItemsCommand remainder;
+
+        private SpawnOutcome(boolean complete, DropItemsCommand remainder) {
+            this.complete = complete;
+            this.remainder = remainder;
+        }
+
+        static SpawnOutcome partial(DropItemsCommand remainder) {
+            return new SpawnOutcome(false, remainder);
+        }
+    }
+
+    /**
+     * Executes or queues a decoded {@link DropItemsCommand}.
+     *
+     * <p>When a split drop spawns at least one entity before a subsequent entity fails, only the
+     * unspawned remainder is queued for retry on {@link #flushPendingDrops(Object)} so callers never
+     * duplicate already-spawned stacks or lose remaining items.
+     */
     public boolean handleDropItems(Object server, DropItemsCommand cmd) {
         if (cmd == null) {
             return false;
@@ -744,60 +782,112 @@ public final class HostWorldActions {
         if (level == null) {
             return enqueuePendingDrop(cmd);
         }
-        return spawnDropInLevel(sh, level, cmd);
+        SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd);
+        if (outcome.complete) {
+            return true;
+        }
+        if (outcome.remainder != null) {
+            if (enqueuePendingDrop(outcome.remainder)) {
+                diag.warn("HWA_DROP_PARTIAL_REQUEUE",
+                        "Partial CMD_DROP_ITEMS spawn dim=" + cmd.dim
+                                + "; queued remaining entries=" + outcome.remainder.stackCount());
+                return true;
+            }
+            diag.warn("HWA_DROP_PARTIAL_OVERFLOW",
+                    "Partial CMD_DROP_ITEMS spawn dim=" + cmd.dim
+                            + "; pending queue full, remainder dropped entries="
+                            + outcome.remainder.stackCount());
+            return false;
+        }
+        return false;
     }
 
     /**
      * Attempts to spawn queued drop commands whose target dimension is now loaded on {@code server}.
      *
-     * <p>Commands whose target dimension is still unloaded remain queued. Commands whose target
-     * dimension is loaded but whose item/metadata resolution or spawn fails are discarded so they
-     * cannot block the queue indefinitely.
+     * <p>Detached commands stay reserved against {@link #MAX_PENDING_DROPS} until flush completes so
+     * concurrent enqueues cannot crowd out earlier accepted drops on requeue. Commands whose target
+     * dimension is still unloaded, or that partially spawn a split drop, remain queued (with only the
+     * unspawned remainder kept on partial progress). Commands whose target dimension is loaded but
+     * spawn zero entities due to resolution or spawn failure are discarded so they cannot block the
+     * queue indefinitely.
      *
-     * @return number of queued drop commands successfully spawned.
+     * @return number of queued drop commands completely spawned.
      */
     public int flushPendingDrops(Object server) {
         if (server == null) {
             return 0;
         }
         List<DropItemsCommand> batch;
+        int batchSize;
+        long clearEpoch;
         synchronized (pendingLock) {
             if (pendingDrops.isEmpty()) {
                 return 0;
             }
-            batch = new ArrayList<DropItemsCommand>(pendingDrops.size());
+            batchSize = pendingDrops.size();
+            batch = new ArrayList<DropItemsCommand>(batchSize);
             while (!pendingDrops.isEmpty()) {
                 batch.add(pendingDrops.pollFirst());
             }
+            inFlightPendingDrops += batchSize;
+            clearEpoch = pendingClearEpoch;
         }
-        ServerHandles sh = ensureServerHandles(server);
         int flushed = 0;
+        int processed = 0;
         List<DropItemsCommand> stillPending = null;
-        for (int i = 0; i < batch.size(); i++) {
-            DropItemsCommand cmd = batch.get(i);
-            Object level = resolveServerLevel(sh, server, cmd.dim);
-            if (level == null) {
-                if (stillPending == null) {
-                    stillPending = new ArrayList<DropItemsCommand>();
-                }
-                stillPending.add(cmd);
-            } else if (spawnDropInLevel(sh, level, cmd)) {
-                flushed++;
-            } else {
-                failedFlushCount.incrementAndGet();
-                diag.warn("HWA_DROP_FLUSH_FAIL",
-                        "Discarded pending CMD_DROP_ITEMS after spawn failure dim=" + cmd.dim);
-            }
-        }
-        if (stillPending != null) {
-            synchronized (pendingLock) {
-                for (int i = stillPending.size() - 1; i >= 0; i--) {
-                    if (pendingDrops.size() < MAX_PENDING_DROPS) {
-                        pendingDrops.addFirst(stillPending.get(i));
+        try {
+            ServerHandles sh = ensureServerHandles(server);
+            for (int i = 0; i < batchSize; i++) {
+                DropItemsCommand cmd = batch.get(i);
+                Object level = resolveServerLevel(sh, server, cmd.dim);
+                if (level == null) {
+                    if (stillPending == null) {
+                        stillPending = new ArrayList<DropItemsCommand>();
+                    }
+                    stillPending.add(cmd);
+                } else {
+                    SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd);
+                    if (outcome.complete) {
+                        flushed++;
+                    } else if (outcome.remainder != null) {
+                        if (stillPending == null) {
+                            stillPending = new ArrayList<DropItemsCommand>();
+                        }
+                        stillPending.add(outcome.remainder);
+                        diag.warn("HWA_DROP_PARTIAL_REQUEUE",
+                                "Partial pending CMD_DROP_ITEMS spawn dim=" + cmd.dim
+                                        + "; requeuing remaining entries=" + outcome.remainder.stackCount());
                     } else {
-                        pendingOverflowCount.incrementAndGet();
-                        diag.warn("HWA_DROP_QUEUE_FULL",
-                                "Pending drop queue overflow while requeuing cap=" + MAX_PENDING_DROPS);
+                        failedFlushCount.incrementAndGet();
+                        diag.warn("HWA_DROP_FLUSH_FAIL",
+                                "Discarded pending CMD_DROP_ITEMS after spawn failure dim=" + cmd.dim);
+                    }
+                }
+                processed = i + 1;
+            }
+        } finally {
+            synchronized (pendingLock) {
+                inFlightPendingDrops -= batchSize;
+                if (pendingClearEpoch == clearEpoch) {
+                    if (processed < batchSize) {
+                        if (stillPending == null) {
+                            stillPending = new ArrayList<DropItemsCommand>(batchSize - processed);
+                        }
+                        for (int i = processed; i < batchSize; i++) {
+                            stillPending.add(batch.get(i));
+                        }
+                    }
+                    if (stillPending != null) {
+                        for (int i = stillPending.size() - 1; i >= 0; i--) {
+                            if (pendingDrops.size() + inFlightPendingDrops < MAX_PENDING_DROPS) {
+                                pendingDrops.addFirst(stillPending.get(i));
+                            } else {
+                                pendingOverflowCount.incrementAndGet();
+                                diag.warn("HWA_DROP_QUEUE_FULL",
+                                        "Pending drop queue overflow while requeuing cap=" + MAX_PENDING_DROPS);
+                            }
+                        }
                     }
                 }
             }
@@ -807,7 +897,7 @@ public final class HostWorldActions {
 
     private boolean enqueuePendingDrop(DropItemsCommand cmd) {
         synchronized (pendingLock) {
-            if (pendingDrops.size() >= MAX_PENDING_DROPS) {
+            if (pendingDrops.size() + inFlightPendingDrops >= MAX_PENDING_DROPS) {
                 pendingOverflowCount.incrementAndGet();
                 diag.warn("HWA_DROP_QUEUE_FULL",
                         "Rejected CMD_DROP_ITEMS: pending queue full cap=" + MAX_PENDING_DROPS);
@@ -818,17 +908,17 @@ public final class HostWorldActions {
         }
     }
 
-    private boolean spawnDropInLevel(ServerHandles sh, Object level, DropItemsCommand cmd) {
+    private SpawnOutcome spawnDropInLevel(ServerHandles sh, Object level, DropItemsCommand cmd) {
         if (sh == null || level == null) {
-            return false;
+            return SpawnOutcome.NONE_SPAWNED;
         }
         if (sh.itemEntityCtor == null || sh.levelSpawnEntity == null) {
             logOnceWarn("HWA_DROP_UNBOUND",
                     "Cannot spawn item drops: ItemEntity ctor or level spawn method unbound for mc=" + mcVersion);
-            return false;
+            return SpawnOutcome.NONE_SPAWNED;
         }
         // Build and split every stack atomically before spawning any entity.
-        List<Object> stacksToSpawn = new ArrayList<Object>(cmd.stackCount());
+        List<PlannedDropChunk> chunksToSpawn = new ArrayList<PlannedDropChunk>(cmd.stackCount());
         int totalEntities = 0;
         for (int i = 0; i < cmd.stackCount(); i++) {
             DropStack entry = cmd.stack(i);
@@ -839,14 +929,14 @@ public final class HostWorldActions {
                 diag.warn("HWA_DROP_RESOLVE_FAIL",
                         "Rejected CMD_DROP_ITEMS: failed resolving key=0x" + Long.toHexString(entry.keyBits)
                                 + " id28=" + entry.id28 + " metaId=0x" + Integer.toHexString(entry.metaId));
-                return false;
+                return SpawnOutcome.NONE_SPAWNED;
             }
             int maxStack = readMaxStackSize(sh, first);
             long needed = (amount + (long) maxStack - 1L) / (long) maxStack;
             if (needed > MAX_ENTITIES_PER_DROP || totalEntities + needed > MAX_ENTITIES_PER_DROP) {
                 diag.warn("HWA_DROP_ENTITY_CAP",
                         "Rejected CMD_DROP_ITEMS: split requires > " + MAX_ENTITIES_PER_DROP + " entities");
-                return false;
+                return SpawnOutcome.NONE_SPAWNED;
             }
             int desiredFirst = (int) Math.min(amount, maxStack);
             if (desiredFirst != probeCount) {
@@ -855,11 +945,11 @@ public final class HostWorldActions {
                     if (first == null) {
                         diag.warn("HWA_DROP_RESIZE_FAIL",
                                 "Rejected CMD_DROP_ITEMS: failed resizing initial stack to " + desiredFirst);
-                        return false;
+                        return SpawnOutcome.NONE_SPAWNED;
                     }
                 }
             }
-            stacksToSpawn.add(first);
+            chunksToSpawn.add(new PlannedDropChunk(i, desiredFirst, first));
             totalEntities++;
             long remaining = amount - desiredFirst;
             while (remaining > 0L) {
@@ -868,23 +958,53 @@ public final class HostWorldActions {
                 if (next == null) {
                     diag.warn("HWA_DROP_SPLIT_FAIL",
                             "Rejected CMD_DROP_ITEMS: failed resolving split chunk count=" + chunk);
-                    return false;
+                    return SpawnOutcome.NONE_SPAWNED;
                 }
-                stacksToSpawn.add(next);
+                chunksToSpawn.add(new PlannedDropChunk(i, chunk, next));
                 totalEntities++;
                 remaining -= chunk;
             }
         }
 
         double[] vel = cmd.velPacked != 0 ? unpackVelocity(cmd.velPacked) : null;
-        boolean allSpawned = true;
-        for (int i = 0; i < stacksToSpawn.size(); i++) {
-            Object stack = stacksToSpawn.get(i);
-            if (!spawnSingleItemEntity(sh, level, cmd.x, cmd.y, cmd.z, stack, vel)) {
-                allSpawned = false;
+        int spawnedCount = 0;
+        for (int i = 0; i < chunksToSpawn.size(); i++) {
+            PlannedDropChunk chunk = chunksToSpawn.get(i);
+            if (spawnSingleItemEntity(sh, level, cmd.x, cmd.y, cmd.z, chunk.stack, vel)) {
+                spawnedCount++;
+            } else {
+                if (spawnedCount == 0) {
+                    return SpawnOutcome.NONE_SPAWNED;
+                }
+                long[] failedByEntry = new long[cmd.stackCount()];
+                for (int j = i; j < chunksToSpawn.size(); j++) {
+                    PlannedDropChunk rem = chunksToSpawn.get(j);
+                    failedByEntry[rem.entryIndex] += rem.count;
+                }
+                return SpawnOutcome.partial(buildRemainderCommand(cmd, failedByEntry));
             }
         }
-        return allSpawned;
+        return SpawnOutcome.ALL_SPAWNED;
+    }
+
+    private static DropItemsCommand buildRemainderCommand(DropItemsCommand cmd, long[] failedByEntry) {
+        int remainingEntries = 0;
+        for (int i = 0; i < failedByEntry.length; i++) {
+            if (failedByEntry[i] > 0L) {
+                remainingEntries++;
+            }
+        }
+        DropStack[] remStacks = new DropStack[remainingEntries];
+        int k = 0;
+        for (int i = 0; i < failedByEntry.length; i++) {
+            long rem = failedByEntry[i];
+            if (rem > 0L) {
+                DropStack orig = cmd.stack(i);
+                remStacks[k++] = new DropStack(orig.keyBits, orig.kind, orig.id28, orig.metaId, rem);
+            }
+        }
+        return new DropItemsCommand(
+                cmd.dim, cmd.velPacked, cmd.pos64, cmd.blockX, cmd.blockY, cmd.blockZ, remStacks);
     }
 
     private Object resolveStackSafe(long keyBits, int id28, int count, int metaId) {
@@ -1993,6 +2113,13 @@ public final class HostWorldActions {
                                     + Integer.toHexString(metaId));
                     return null;
                 }
+                // When the serializer has no bound HostPatchBridge, decodeStack succeeds with
+                // null hostStack and hostPatch; fall back to the exact cached host patch for this
+                // already-validated metaId before failing closed.
+                Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+                if (cachedPatch != null) {
+                    return applyCachedModernPatch(rh, item, count, metaId, cachedPatch);
+                }
                 diag.error("HWA_META_NO_HOST_PATCH",
                         "Rejecting drop with metaId=0x" + Integer.toHexString(metaId)
                                 + ": serializer produced neither hostStack nor hostPatch");
@@ -2001,18 +2128,23 @@ public final class HostWorldActions {
 
             Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
             if (cachedPatch != null) {
-                Object stack = instantiateBareStack(rh, item, count, 0);
-                if (stack != null && applyModernPatch(rh, stack, cachedPatch)) {
-                    return stack;
-                }
-                diag.error("HWA_META_CACHED_PATCH_FAIL",
-                        "Failed applying cached DataComponentPatch for metaId=0x" + Integer.toHexString(metaId));
-                return null;
+                return applyCachedModernPatch(rh, item, count, metaId, cachedPatch);
             }
 
             diag.error("HWA_META_NO_SERIALIZER",
                     "Rejecting drop with metaId=0x" + Integer.toHexString(metaId)
                             + ": no ModernComponentSerializer or cached host patch");
+            return null;
+        }
+
+        private Object applyCachedModernPatch(
+                ResolverHandles rh, Object item, int count, int metaId, Object cachedPatch) {
+            Object stack = instantiateBareStack(rh, item, count, 0);
+            if (stack != null && applyModernPatch(rh, stack, cachedPatch)) {
+                return stack;
+            }
+            diag.error("HWA_META_CACHED_PATCH_FAIL",
+                    "Failed applying cached DataComponentPatch for metaId=0x" + Integer.toHexString(metaId));
             return null;
         }
 

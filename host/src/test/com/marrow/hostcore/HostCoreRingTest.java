@@ -56,6 +56,7 @@ public final class HostCoreRingTest {
         testRuntimeHostFrameBindingsAndChunkIngest(backend);
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
+        testJniAllocationPausedDuringShutdown();
         testCursorWrapBoundsAndJniHardening(feature, backend);
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
@@ -611,6 +612,62 @@ public final class HostCoreRingTest {
         checkEq(2, jni.trackedAllocationCount(), "tracked count after 2 allocs");
         jni.shutdown();
         checkEq(0, jni.trackedAllocationCount(), "tracked count cleared on shutdown");
+    }
+
+    private static void testJniAllocationPausedDuringShutdown() throws Exception {
+        final JniNativeBackend jni = new JniNativeBackend();
+        OffHeapRegion pre = jni.allocAligned(128L, 64L);
+        check(pre != null, "pre-shutdown allocation succeeded");
+        checkEq(1, jni.trackedAllocationCount(), "pre-shutdown tracked count == 1");
+
+        final CountDownLatch paused = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicReference<Throwable> thrown = new AtomicReference<Throwable>();
+        jni.beforePublishHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                paused.countDown();
+                try {
+                    resume.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+
+        Thread allocThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    jni.allocAligned(256L, 64L);
+                } catch (Throwable t) {
+                    thrown.set(t);
+                }
+            }
+        }, "jni-alloc-race-test");
+        allocThread.start();
+        try {
+            check(paused.await(5L, TimeUnit.SECONDS), "allocator paused before publish");
+            jni.shutdown();
+            checkEq(0, jni.trackedAllocationCount(), "shutdown cleared existing allocations");
+        } finally {
+            resume.countDown();
+        }
+        allocThread.join(5_000L);
+        check(!allocThread.isAlive(), "allocator thread exited");
+        check(thrown.get() instanceof IllegalStateException, "paused allocation rejected after shutdown");
+        checkEq(0, jni.trackedAllocationCount(), "paused allocation never appended after shutdown");
+
+        jni.beforePublishHookForTest = null;
+        boolean postRejected = false;
+        try {
+            jni.allocAligned(64L, 64L);
+        } catch (IllegalStateException expected) {
+            postRejected = true;
+        }
+        check(postRejected, "post-shutdown allocation rejected");
+        checkEq(0, jni.trackedAllocationCount(), "post-shutdown tracked count stays 0");
+        check(!jni.bind("nonexistent-marrow-lib.dll"), "bind after shutdown returns false");
     }
 
     private static void testMarrowBridgeSmoke() {
