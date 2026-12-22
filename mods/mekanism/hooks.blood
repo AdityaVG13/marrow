@@ -899,13 +899,50 @@ priv fn mhk_res_key_to_port(k: resource.ResourceKey) -> (u64, u32) {
     (k.bits, resource.key_meta_hash(k))
 }
 
-priv fn mhk_port_to_res_key(resource_hash: u64, meta_id: u32) -> resource.ResourceKey {
+priv fn mhk_port_to_res_key_for_kind(
+    resource_hash: u64,
+    meta_id: u32,
+    raw_kind: resource.ResourceKind,
+) -> resource.ResourceKey {
+    if resource_hash == 0u64 {
+        return resource.key_empty()
+    }
+    if mmh_is_raw_canonical_hash(resource_hash, meta_id) {
+        let id28: u32 = content.canonical_fold_id28(resource_hash)
+        return resource.key_new(raw_kind, id28, meta_id)
+    }
     let base: resource.ResourceKey = resource.key_from_bits(resource_hash)
     if meta_id != 0u32 && resource.key_meta_hash(base) == 0u32 {
         resource.key_with_meta(base, meta_id)
     } else {
         base
     }
+}
+
+priv fn mhk_port_to_res_key(resource_hash: u64, meta_id: u32) -> resource.ResourceKey {
+    mhk_port_to_res_key_for_kind(resource_hash, meta_id, .Item)
+}
+
+priv fn mhk_canonical_item_hash_for(mut st: MekModState, bits: u64, meta_id: u32) -> (u64, u32) {
+    if bits == 0u64 {
+        return (0u64, 0u32)
+    }
+    if mmh_is_raw_canonical_hash(bits, meta_id) {
+        mmh_state_record_canonical_item_hash(mut st, bits)
+        return (bits, meta_id)
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(bits)
+    let eff_meta: u32 = if meta_id != 0u32 { meta_id } else { resource.key_meta_hash(rk) }
+    if resource.key_kind_raw(rk) == 0u8 && resource.key_id(rk) != 0u32 {
+        mmh_seed_canonical_item_hashes(mut st)
+        let resolved: u64 = mmh_state_lookup_canonical_item_bits(st, rk)
+        return (resolved, eff_meta)
+    }
+    (bits, eff_meta)
+}
+
+priv fn mhk_item_key_to_port(mut st: MekModState, k: resource.ResourceKey) -> (u64, u32) {
+    mhk_canonical_item_hash_for(mut st, k.bits, resource.key_meta_hash(k))
 }
 
 priv fn mhk_energy_target_id(nb: marrow.PortView) -> (u64, u32) {
@@ -1938,7 +1975,7 @@ priv fn mhk_pull_nb_fluid(
     if !mhk_nb_allows_extract(src) {
         return false
     }
-    let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
+    let rk: resource.ResourceKey = mhk_port_to_res_key_for_kind(src.resource_hash, src.meta_id, .Fluid)
     let want_u: i64 = mhk_insert_block_fluid(mut live.state, bk, payload, pos, rk, src.amount, true, false)
     if want_u <= 0i64 {
         return false
@@ -2444,7 +2481,7 @@ priv fn mhk_pull_nb_chem(
     if !mhk_nb_allows_extract(src) {
         return false
     }
-    let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
+    let rk: resource.ResourceKey = mhk_port_to_res_key_for_kind(src.resource_hash, src.meta_id, .Chemical)
     let want_mb: i64 = mhk_insert_block_chem(mut live.state, bk, payload, pos, rk, src.amount, true, false)
     if want_mb <= 0i64 {
         return false
@@ -2485,7 +2522,7 @@ priv fn mhk_push_nb_item(
             let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[pu], s)
             if !resource.stack_is_empty(stk) {
                 let want: i64 = mhk_min_i64(stk.amount, MHK_PORT_MAX_ITEMS)
-                let (rh, mid): (u64, u32) = mhk_res_key_to_port(stk.key)
+                let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
                 let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, want, true)
                 if sim > 0i64 {
                     let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[pu], s, sim, false)
@@ -2521,7 +2558,7 @@ priv fn mhk_push_nb_item(
         if avail <= 0i64 {
             return false
         }
-        let (rh, mid): (u64, u32) = mhk_res_key_to_port(rk)
+        let (rh, mid): (u64, u32) = mhk_item_key_to_port(mut st, rk)
         let sim: i64 = marrow.WorldWrite.port_insert(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, nb.face, marrow.PORT_DOMAIN_ITEM, rh, mid, avail, true)
         if sim <= 0i64 {
             return false
@@ -2594,6 +2631,9 @@ priv fn mhk_pull_nb_item(
     if !mhk_nb_allows_extract(src) {
         return false
     }
+    if mmh_is_raw_canonical_hash(src.resource_hash, src.meta_id) {
+        mmh_state_record_canonical_item_hash(mut live.state, src.resource_hash)
+    }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src.resource_hash, src.meta_id)
     let can_fit: i64 = mhk_insert_block_item(mut live.state, bk, payload, pm, rk, src.amount, true, false)
     if can_fit <= 0i64 {
@@ -2636,12 +2676,15 @@ priv fn mhk_insert_block_any(
     if domain == marrow.PORT_DOMAIN_ENERGY {
         mhk_insert_block_energy(mut st, bk, payload, pos, amount, simulate, uncapped)
     } else if domain == marrow.PORT_DOMAIN_FLUID {
-        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        let rk: resource.ResourceKey = mhk_port_to_res_key_for_kind(resource_hash, meta_id, .Fluid)
         mhk_insert_block_fluid(mut st, bk, payload, pos, rk, amount, simulate, uncapped)
     } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
-        let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
+        let rk: resource.ResourceKey = mhk_port_to_res_key_for_kind(resource_hash, meta_id, .Chemical)
         mhk_insert_block_chem(mut st, bk, payload, pos, rk, amount, simulate, uncapped)
     } else if domain == marrow.PORT_DOMAIN_ITEM {
+        if mmh_is_raw_canonical_hash(resource_hash, meta_id) {
+            mmh_state_record_canonical_item_hash(mut st, resource_hash)
+        }
         let rk: resource.ResourceKey = mhk_port_to_res_key(resource_hash, meta_id)
         mhk_insert_block_item(mut st, bk, payload, pm, rk, amount, simulate, uncapped)
     } else {
@@ -2692,7 +2735,11 @@ priv fn mhk_relay_transporter_item(
         return false
     }
     let want: i64 = mhk_min_i64(src_view.amount, rate)
+    if mmh_is_raw_canonical_hash(src_view.resource_hash, src_view.meta_id) {
+        mmh_state_record_canonical_item_hash(mut st, src_view.resource_hash)
+    }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src_view.resource_hash, src_view.meta_id)
+    let (out_hash, out_mid): (u64, u32) = mhk_canonical_item_hash_for(mut st, src_view.resource_hash, src_view.meta_id)
     let wn: u64 = st.world_pool.dense_pos.len()
     let scanned: u64 = 0u64
     let du: u64 = 0u64
@@ -2739,24 +2786,59 @@ priv fn mhk_relay_transporter_item(
                                 } else {
                                     let nb2: marrow.PortView = marrow.WorldRead.port_query_neighbor(tpos.dim, tpos.x, tpos.y, tpos.z, f2, marrow.PORT_DOMAIN_ITEM)
                                     if mhk_nb_allows_insert(nb2) {
-                                        let moved: i64 = marrow.WorldWrite.port_transfer(
-                                            src_pos.dim,
-                                            src_pos.x,
-                                            src_pos.y,
-                                            src_pos.z,
-                                            src_view.face,
-                                            nb2_pos.dim,
-                                            nb2_pos.x,
-                                            nb2_pos.y,
-                                            nb2_pos.z,
-                                            nb2.face,
-                                            marrow.PORT_DOMAIN_ITEM,
-                                            src_view.resource_hash,
-                                            src_view.meta_id,
-                                            want,
-                                        )
-                                        if moved > 0i64 {
-                                            return true
+                                        if out_hash == src_view.resource_hash && out_mid == src_view.meta_id {
+                                            let moved: i64 = marrow.WorldWrite.port_transfer(
+                                                src_pos.dim,
+                                                src_pos.x,
+                                                src_pos.y,
+                                                src_pos.z,
+                                                src_view.face,
+                                                nb2_pos.dim,
+                                                nb2_pos.x,
+                                                nb2_pos.y,
+                                                nb2_pos.z,
+                                                nb2.face,
+                                                marrow.PORT_DOMAIN_ITEM,
+                                                out_hash,
+                                                out_mid,
+                                                want,
+                                            )
+                                            if moved > 0i64 {
+                                                return true
+                                            }
+                                        } else {
+                                            let sim: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, want, true)
+                                            let can_put: i64 = mhk_min_i64(sim, want)
+                                            if can_put > 0i64 {
+                                                let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, can_put, false)
+                                                if got > 0i64 {
+                                                    let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, got, false)
+                                                    if acc < got {
+                                                        let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, got - acc, false)
+                                                    }
+                                                    if acc > 0i64 {
+                                                        return true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if !nb2.present && out_hash != 0u64 && resource.key_kind(rk) == .Some(.Item) {
+                                        let opp2: u8 = graph.dir_opposite(f2)
+                                        let dst_rk: resource.ResourceKey = resource.key_from_bits(out_hash)
+                                        let sim_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, want, true)
+                                        let can_put: i64 = mhk_min_i64(if sim_tr.moved > 0i64 { sim_tr.moved } else { 0i64 }, want)
+                                        if can_put > 0i64 {
+                                            let got: i64 = marrow.WorldWrite.port_extract(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, can_put, false)
+                                            if got > 0i64 {
+                                                let put_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, got, false)
+                                                let put: i64 = mhk_min_i64(if put_tr.moved > 0i64 { put_tr.moved } else { 0i64 }, got)
+                                                if put < got {
+                                                    let _: i64 = marrow.WorldWrite.port_insert(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, src_view.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, got - put, false)
+                                                }
+                                                if put > 0i64 {
+                                                    return true
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2785,7 +2867,11 @@ priv fn mhk_relay_self_transporter_item(
     }
     let self_key: marrow.PortEndpointKey = marrow.port_endpoint_key(src_pos.dim, src_pos.x, src_pos.y, src_pos.z, face, marrow.PORT_DOMAIN_ITEM)
     let want: i64 = mhk_min_i64(src_view.amount, rate)
+    if mmh_is_raw_canonical_hash(src_view.resource_hash, src_view.meta_id) {
+        mmh_state_record_canonical_item_hash(mut st, src_view.resource_hash)
+    }
     let rk: resource.ResourceKey = mhk_port_to_res_key(src_view.resource_hash, src_view.meta_id)
+    let (out_hash, out_mid): (u64, u32) = mhk_canonical_item_hash_for(mut st, src_view.resource_hash, src_view.meta_id)
     let wn: u64 = st.world_pool.dense_pos.len()
     let scanned: u64 = 0u64
     let du: u64 = 0u64
@@ -2831,16 +2917,34 @@ priv fn mhk_relay_self_transporter_item(
                             } else {
                                 let nb2: marrow.PortView = marrow.WorldRead.port_query_neighbor(tpos.dim, tpos.x, tpos.y, tpos.z, f2, marrow.PORT_DOMAIN_ITEM)
                                 if mhk_nb_allows_insert(nb2) {
-                                    let sim: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, want, true)
+                                    let sim: i64 = mhk_min_i64(marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, want, true), want)
                                     if sim > 0i64 {
                                         if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - sim) {
                                             return false
                                         }
-                                        let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, src_view.resource_hash, src_view.meta_id, sim, false)
+                                        let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, sim, false)
                                         if acc < sim {
                                             let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - acc)
                                         }
                                         return acc > 0i64
+                                    }
+                                } else if !nb2.present && out_hash != 0u64 && resource.key_kind(rk) == .Some(.Item) {
+                                    let opp2: u8 = graph.dir_opposite(f2)
+                                    let dst_rk: resource.ResourceKey = resource.key_from_bits(out_hash)
+                                    let sim_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, want, true)
+                                    let sim: i64 = mhk_min_i64(if sim_tr.moved > 0i64 { sim_tr.moved } else { 0i64 }, want)
+                                    if sim > 0i64 {
+                                        if !mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - sim) {
+                                            return false
+                                        }
+                                        let put_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, sim, false)
+                                        let put: i64 = mhk_min_i64(if put_tr.moved > 0i64 { put_tr.moved } else { 0i64 }, sim)
+                                        if put < sim {
+                                            let _: bool = mhk_sync_self_port_amount(self_key, src_view.resource_hash, src_view.meta_id, src_view.amount - put)
+                                        }
+                                        if put > 0i64 {
+                                            return true
+                                        }
                                     }
                                 }
                             }
@@ -2851,6 +2955,198 @@ priv fn mhk_relay_self_transporter_item(
             }
         }
         du += 1u64
+    }
+    false
+}
+
+priv fn mhk_inv_has_any_item(inv: resource.Inventory) -> bool {
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let s: u64 = 0u64
+    while s < slots {
+        if !resource.stack_is_empty(resource.Inventory.get(inv, s)) {
+            return true
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn mhk_push_nb_item_storage(
+    mut st: MekModState,
+    payload: u32,
+    nb_pos: world_pool.DimPos,
+    opp_face: u8,
+) -> bool needs { marrow.WorldWrite } {
+    let pu: u64 = payload.to_u64()
+    if pu >= st.machines.output_inv.len() || !mhk_inv_has_any_item(st.machines.output_inv[pu]) {
+        return false
+    }
+    let slots: u64 = resource.Inventory.slot_count(st.machines.output_inv[pu])
+    let s: u64 = 0u64
+    while s < slots {
+        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[pu], s)
+        if !resource.stack_is_empty(stk) {
+            let want: i64 = mhk_min_i64(stk.amount, MHK_PORT_MAX_ITEMS)
+            let (rh, _mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
+            if rh != 0u64 {
+                let dst_rk: resource.ResourceKey = resource.key_from_bits(rh)
+                let sim_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, opp_face, dst_rk, want, true)
+                let can_put: i64 = mhk_min_i64(if sim_tr.moved > 0i64 { sim_tr.moved } else { 0i64 }, want)
+                if can_put > 0i64 {
+                    let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[pu], s, can_put, false)
+                    if ex.amount > 0i64 {
+                        let put_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z, opp_face, dst_rk, ex.amount, false)
+                        let put: i64 = mhk_min_i64(if put_tr.moved > 0i64 { put_tr.moved } else { 0i64 }, ex.amount)
+                        if put < ex.amount {
+                            let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[pu], s, stk.key, ex.amount - put, false)
+                        }
+                        if put > 0i64 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn mhk_relay_machine_out_via_transporter(
+    mut st: MekModState,
+    src_node: u32,
+    tx_dense: u32,
+    tx_pos: world_pool.DimPos,
+    tx_face: u8,
+    fmode: u8,
+    nb_h: world_pool.WorldHandle,
+    nb_pos: world_pool.DimPos,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if (world_pool.SidePortTable.get_kind_mask(st.ports, tx_dense, tx_face) & MEK_PORT_MASK_ITEM) == 0u8 {
+        return false
+    }
+    let .Some(m_d) = world_pool.WorldPool.dense_of(st.world_pool, nb_h) else {
+        return false
+    }
+    let mdu: u64 = m_d.to_u64()
+    if mdu >= st.world_pool.dense_kind.len()
+        || mdu >= st.world_payload.len()
+        || mek_block_kind_from_u16(st.world_pool.dense_kind[mdu]) != .Some(.Machine)
+    {
+        return false
+    }
+    let m_idx: u64 = st.world_payload[mdu].to_u64()
+    if m_idx >= st.machines.output_inv.len() || !mhk_inv_has_any_item(st.machines.output_inv[m_idx]) {
+        return false
+    }
+    let opp: u8 = graph.dir_opposite(tx_face)
+    if world_pool.SidePortTable.is_wrench_disabled(st.ports, m_d, opp)
+        || (world_pool.SidePortTable.get_kind_mask(st.ports, m_d, opp) & MEK_PORT_MASK_ITEM) == 0u8
+    {
+        return false
+    }
+    let m_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, m_d, opp)
+    let t_pm: world_pool.PortMode = world_pool.SidePortTable.get_mode(st.ports, tx_dense, tx_face)
+    let can_pull: bool = (fmode == TX_FACE_PULL && m_pm != .Disabled)
+        || (world_pool.PortMode.can_output(m_pm) && world_pool.PortMode.can_input(t_pm))
+    if !can_pull {
+        return false
+    }
+    let tx_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, tx_dense, tx_face)
+    if tx_rs != world_pool.REDSTONE_IGNORE
+        && !world_pool.redstone_allows(tx_rs, marrow.WorldRead.redstone_get(tx_pos.dim, tx_pos.x, tx_pos.y, tx_pos.z) > 0u8)
+    {
+        return false
+    }
+    let m_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, m_d, opp)
+    if m_rs != world_pool.REDSTONE_IGNORE
+        && !world_pool.redstone_allows(m_rs, marrow.WorldRead.redstone_get(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z) > 0u8)
+    {
+        return false
+    }
+    if m_idx < st.machines.redstone_mode.len() {
+        let brm: u8 = st.machines.redstone_mode[m_idx]
+        if brm != world_pool.REDSTONE_IGNORE
+            && !world_pool.redstone_allows(brm, marrow.WorldRead.redstone_get(nb_pos.dim, nb_pos.x, nb_pos.y, nb_pos.z) > 0u8)
+        {
+            return false
+        }
+    }
+    let rate: i64 = tx_transporter_pull_stack(mhk_tx_tier_of(st.transmitters, src_node))
+    if rate <= 0i64 {
+        return false
+    }
+    let slots: u64 = resource.Inventory.slot_count(st.machines.output_inv[m_idx])
+    let s: u64 = 0u64
+    while s < slots {
+        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[m_idx], s)
+        if !resource.stack_is_empty(stk) {
+            let want: i64 = mhk_min_i64(stk.amount, rate)
+            let (out_hash, out_mid): (u64, u32) = mhk_item_key_to_port(mut st, stk.key)
+            let wn: u64 = st.world_pool.dense_pos.len()
+            let scanned: u64 = 0u64
+            let du: u64 = 0u64
+            while du < wn && du < st.world_pool.dense_kind.len() && du < st.world_payload.len() && scanned < MHK_PORT_TX_SCAN_LIMIT {
+                if mek_block_kind_from_u16(st.world_pool.dense_kind[du]) == .Some(.Transmitter) {
+                    let dst_node: u32 = st.world_payload[du]
+                    if dst_node == src_node
+                        || (mhk_tx_kind_of(st.transmitters, dst_node) == .Some(.LogisticalTransporter)
+                            && TransmitterGrid.same_cluster(st.transmitters, src_node, dst_node))
+                    {
+                        scanned += 1u64
+                        let tpos: world_pool.DimPos = st.world_pool.dense_pos[du]
+                        let tdense: u32 = du.to_u32()
+                        let f2: u8 = 0u8
+                        while f2 < world_pool.FACE_COUNT {
+                            let acc2: u8 = mhk_tx_face_access(st, tdense, dst_node, f2)
+                            if (acc2 & marrow.PORT_ACCESS_EXTRACT) != 0u8 {
+                                if world_pool.DimPos.offset(tpos, f2) is .Some(nb2_pos) {
+                                    if nb2_pos != nb_pos && world_pool.WorldPool.get_at(st.world_pool, nb2_pos).is_none() {
+                                        let nb2: marrow.PortView = marrow.WorldRead.port_query_neighbor(tpos.dim, tpos.x, tpos.y, tpos.z, f2, marrow.PORT_DOMAIN_ITEM)
+                                        if mhk_nb_allows_insert(nb2) {
+                                            let sim: i64 = mhk_min_i64(marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, want, true), want)
+                                            if sim > 0i64 {
+                                                let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, sim, false)
+                                                if ex.amount > 0i64 {
+                                                    let acc: i64 = marrow.WorldWrite.port_insert(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, nb2.face, marrow.PORT_DOMAIN_ITEM, out_hash, out_mid, ex.amount, false)
+                                                    if acc < ex.amount {
+                                                        let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - acc, false)
+                                                    }
+                                                    if acc > 0i64 {
+                                                        return true
+                                                    }
+                                                }
+                                            }
+                                        } else if !nb2.present && out_hash != 0u64 {
+                                            let opp2: u8 = graph.dir_opposite(f2)
+                                            let dst_rk: resource.ResourceKey = resource.key_from_bits(out_hash)
+                                            let sim_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, want, true)
+                                            let can_put: i64 = mhk_min_i64(if sim_tr.moved > 0i64 { sim_tr.moved } else { 0i64 }, want)
+                                            if can_put > 0i64 {
+                                                let ex: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[m_idx], s, can_put, false)
+                                                if ex.amount > 0i64 {
+                                                    let put_tr: marrow.TransferResult = marrow.WorldWrite.storage_transfer(nb2_pos.dim, nb2_pos.x, nb2_pos.y, nb2_pos.z, opp2, dst_rk, ex.amount, false)
+                                                    let put: i64 = mhk_min_i64(if put_tr.moved > 0i64 { put_tr.moved } else { 0i64 }, ex.amount)
+                                                    if put < ex.amount {
+                                                        let _: i64 = resource.Inventory.insert_at(mut st.machines.output_inv[m_idx], s, stk.key, ex.amount - put, false)
+                                                    }
+                                                    if put > 0i64 {
+                                                        return true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            f2 += 1u8
+                        }
+                    }
+                }
+                du += 1u64
+            }
+        }
+        s += 1u64
     }
     false
 }
@@ -3155,7 +3451,16 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                     }
                     if !world_pool.SidePortTable.is_wrench_disabled(live.state.ports, dense, face) {
                         if world_pool.DimPos.offset(pos, face) is .Some(nb_pos) {
-                            if world_pool.WorldPool.get_at(live.state.world_pool, nb_pos).is_none() {
+                            if world_pool.WorldPool.get_at(live.state.world_pool, nb_pos) is .Some(nb_h) {
+                                if bk == .Transmitter && mhk_tx_kind_of(live.state.transmitters, payload) == .Some(.LogisticalTransporter) {
+                                    let fmode: u8 = TransmitterGrid.face_mode(live.state.transmitters, payload, face)
+                                    if fmode != TX_FACE_PUSH && fmode != TX_FACE_NONE {
+                                        if mhk_relay_machine_out_via_transporter(mut live.state, payload, dense, pos, face, fmode, nb_h, nb_pos) {
+                                            moved_ops += 1u32
+                                        }
+                                    }
+                                }
+                            } else {
                                 let rs_mode: u8 = world_pool.SidePortTable.get_redstone_mode(live.state.ports, dense, face)
                                 let powered: bool = if rs_mode == world_pool.REDSTONE_IGNORE {
                                     false
@@ -3209,6 +3514,13 @@ pub fn MekLiveState.step_port_bus(mut live: MekLiveState) -> u32 needs { marrow.
                                                     if pulled {
                                                         moved_ops += 1u32
                                                     }
+                                                }
+                                            } else if bk == .Machine
+                                                && dom == marrow.PORT_DOMAIN_ITEM
+                                                && (acc & marrow.PORT_ACCESS_EXTRACT) != 0u8
+                                            {
+                                                if mhk_push_nb_item_storage(mut live.state, payload, nb_pos, graph.dir_opposite(face)) {
+                                                    moved_ops += 1u32
                                                 }
                                             }
                                         }
@@ -3265,30 +3577,42 @@ priv fn mhk_stack_handle_to_slot(sh: marrow.StackHandle) -> storage.SlotStack {
     }
     let cnt: i32 = if sh.amount > MHK_I32_MAX_I64 { MHK_I32_MAX_I64.to_i32() } else { sh.amount.to_i32() }
     let max_s: i32 = if cnt > 64i32 { cnt } else { 64i32 }
-    let meta: u32 = if sh.aux_val != 0u64 { (sh.aux_val & 0xFFFF_FFFFu64).to_u32() } else { resource.key_meta_hash(sh.key) }
+    let meta: u32 = if sh.aux_val != 0u64 {
+        (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    } else if mmh_is_raw_canonical_hash(sh.key.bits, 0u32) {
+        0u32
+    } else {
+        resource.key_meta_hash(sh.key)
+    }
     storage.SlotStack.new(sh.key.bits, cnt, max_s, meta)
 }
 
-priv fn mhk_slot_stack_to_handle(ss: storage.SlotStack) -> marrow.StackHandle {
+priv fn mhk_slot_stack_to_handle(mut st: MekModState, ss: storage.SlotStack) -> marrow.StackHandle {
     if storage.SlotStack.is_empty(ss) {
         return marrow.stack_handle_empty()
     }
+    let (wire_bits, wire_meta): (u64, u32) = mhk_canonical_item_hash_for(mut st, ss.item_hash, ss.meta_id)
     marrow.StackHandle {
-        key: resource.key_from_bits(ss.item_hash),
+        key: resource.key_from_bits(wire_bits),
         amount: ss.count.to_i64(),
-        aux_val: ss.meta_id.to_u64(),
+        aux_val: wire_meta.to_u64(),
     }
 }
 
-priv fn mhk_res_to_stack_handle(key_bits: u64, amount: i64) -> marrow.StackHandle {
+priv fn mhk_res_to_stack_handle(mut st: MekModState, key_bits: u64, amount: i64) -> marrow.StackHandle {
     if key_bits == 0u64 || amount <= 0i64 {
         return marrow.stack_handle_empty()
     }
-    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    let raw_meta: u32 = if mmh_is_raw_canonical_hash(key_bits, 0u32) {
+        0u32
+    } else {
+        resource.key_meta_hash(resource.key_from_bits(key_bits))
+    }
+    let (wire_bits, wire_meta): (u64, u32) = mhk_canonical_item_hash_for(mut st, key_bits, raw_meta)
     marrow.StackHandle {
-        key: rk,
+        key: resource.key_from_bits(wire_bits),
         amount: amount,
-        aux_val: resource.key_meta_hash(rk).to_u64(),
+        aux_val: wire_meta.to_u64(),
     }
 }
 
@@ -3398,6 +3722,10 @@ pub fn mek_sync_player_inv_snapshot(mut st: MekModState, player_id: u32) -> u32 
         let (nk, na): (u64, i64) = if marrow.stack_handle_is_empty(sh) {
             (0u64, 0i64)
         } else {
+            let aux_m: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+            if mmh_is_raw_canonical_hash(sh.key.bits, aux_m) {
+                mmh_state_record_canonical_item_hash(mut st, sh.key.bits)
+            }
             (sh.key.bits, sh.amount)
         }
         if st.ui.player_inv_keys[i] != nk || st.ui.player_inv_amounts[i] != na {
@@ -3430,16 +3758,21 @@ pub fn mek_apply_player_slot_write(mut st: MekModState, player_id: u32) -> u32 n
                 st.ui.player_inv_keys[i] = ss.item_hash
                 st.ui.player_inv_amounts[i] = ss.count.to_i64()
             }
-            if marrow.WorldWrite.set_player_slot(player_id, mhk_ui_inv_to_player_slot(i), mhk_slot_stack_to_handle(ss)) {
+            let sh: marrow.StackHandle = mhk_slot_stack_to_handle(mut st, ss)
+            if marrow.WorldWrite.set_player_slot(player_id, mhk_ui_inv_to_player_slot(i), sh) {
                 written += 1u32
             }
             i += 1u64
         }
-        let _: bool = marrow.WorldWrite.set_carried(player_id, mhk_slot_stack_to_handle(st.ui.active_session.carried))
+        let carried_ss: storage.SlotStack = st.ui.active_session.carried
+        let carried_sh: marrow.StackHandle = mhk_slot_stack_to_handle(mut st, carried_ss)
+        let _: bool = marrow.WorldWrite.set_carried(player_id, carried_sh)
     } else {
         let i: u64 = 0u64
         while i < MHK_PLAYER_INV_SLOTS {
-            let sh: marrow.StackHandle = mhk_res_to_stack_handle(st.ui.player_inv_keys[i], st.ui.player_inv_amounts[i])
+            let pk: u64 = st.ui.player_inv_keys[i]
+            let pa: i64 = st.ui.player_inv_amounts[i]
+            let sh: marrow.StackHandle = mhk_res_to_stack_handle(mut st, pk, pa)
             if marrow.WorldWrite.set_player_slot(player_id, mhk_ui_inv_to_player_slot(i), sh) {
                 written += 1u32
             }
@@ -3629,6 +3962,8 @@ pub struct MekLiveState {
     priv key_held_mask: u16,
     priv last_key_pressed_mask: u16,
     priv last_held_item_hash: u64,
+    priv lava_block_state: u32,
+    priv lava_block_state_mask: u16,
 }
 
 /// Creates a fresh empty `MekLiveState`.
@@ -3721,6 +4056,8 @@ pub fn MekLiveState.new() -> MekLiveState {
         key_held_mask: 0u16,
         last_key_pressed_mask: 0u16,
         last_held_item_hash: 0u64,
+        lava_block_state: 0u32,
+        lava_block_state_mask: 0u16,
     }
 }
 
@@ -3728,11 +4065,39 @@ pub fn MekLiveState.new() -> MekLiveState {
 /// when present.
 pub fn MekLiveState.init(mut live: MekLiveState) needs { marrow.Core, marrow.DataV2 } {
     let _tick: u64 = marrow.Core.tick()
-    if marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "stone")) is .Some(sid) {
+    let blk_tbl: u8 = content.TBL_BLOCK.to_u8()
+    if marrow.DataV2.find_def_id(blk_tbl, content.id_hash("minecraft", "stone")) is .Some(sid) {
         live.chunk_gen_stone_state = sid
     }
-    if marrow.DataV2.find_def_id(content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "deepslate")) is .Some(did) {
+    if marrow.DataV2.find_def_id(blk_tbl, content.id_hash("minecraft", "deepslate")) is .Some(did) {
         live.chunk_gen_deepslate_state = did
+    }
+    let lava_hash: u64 = content.id_hash("minecraft", "lava")
+    if marrow.DataV2.find_def_id(blk_tbl, lava_hash) is .Some(lid) {
+        live.lava_block_state = lid
+        let mask: u16 = 1u16
+        let off: u32 = 1u32
+        while off < 16u32 && lid <= std.u32.MAX - off {
+            if marrow.DataV2.canonical_hash(blk_tbl, lid + off) == .Some(lava_hash) {
+                mask = mask | (1u16 << off.to_u16())
+            }
+            off += 1u32
+        }
+        live.lava_block_state_mask = mask
+    }
+    mmh_seed_canonical_item_hashes(mut live.state)
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.DataV2.read_clot_section(content.SECT_CONTENT_DEFS.to_u8(), mut probe)
+    if total > 0i64 && total <= 16_777_216i64 {
+        let nu: u64 = total.to_u64()
+        let buf: Vec<u8> = Vec.with_capacity<u8>(nu)
+        while buf.len() < nu {
+            buf.push(0u8)
+        }
+        let got: i64 = marrow.DataV2.read_clot_section(content.SECT_CONTENT_DEFS.to_u8(), mut buf.view_of_mut())
+        if got == total {
+            mmh_state_record_canonical_mcnt(mut live.state, buf.view_of())
+        }
     }
     live.initialized = true
 }
@@ -5004,6 +5369,60 @@ pub fn MekLiveState.flush_pending_spilled_loaded(mut live: MekLiveState) -> u32 
     dropped
 }
 
+priv fn mhk_is_lava_block_state(live: MekLiveState, state_id: u32) -> bool {
+    if live.lava_block_state == 0u32 || state_id < live.lava_block_state {
+        return false
+    }
+    let off: u32 = state_id - live.lava_block_state
+    off < 16u32 && (live.lava_block_state_mask & (1u16 << off.to_u16())) != 0u16
+}
+
+priv fn mhk_step_heat_gen_passive_lava(mut live: MekLiveState) -> bool needs { marrow.WorldRead } {
+    if live.lava_block_state == 0u32 || live.lava_block_state_mask == 0u16 {
+        return false
+    }
+    let generated_any: bool = false
+    let n: u64 = live.state.machines.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        if !live.state.machines.is_factory[m]
+            && live.state.machines.kind[m] == .HeatGen
+            && live.state.machines.energy[m] < live.state.machines.energy_cap[m]
+        {
+            let dim: i32 = live.state.machines.dim[m]
+            let pos: world_pool.DimPos = world_pool.DimPos.new(
+                dim,
+                live.state.machines.pos_x[m],
+                live.state.machines.pos_y[m],
+                live.state.machines.pos_z[m],
+            )
+            let adj_lava: i64 = 0i64
+            let f: u8 = 0u8
+            while f < world_pool.FACE_COUNT {
+                if world_pool.DimPos.offset(pos, f) is .Some(np) {
+                    let cx: i32 = prim.floor_div_i32(np.x, 16i32)
+                    let cz: i32 = prim.floor_div_i32(np.z, 16i32)
+                    if marrow.WorldRead.is_loaded(dim, cx, cz) {
+                        if mhk_is_lava_block_state(live, marrow.WorldRead.get_block(dim, np.x, np.y, np.z)) {
+                            adj_lava += 1i64
+                        }
+                    }
+                }
+                f += 1u8
+            }
+            if adj_lava > 0i64 {
+                let added: i64 = MekMachinePool.insert_energy(mut live.state.machines, m, adj_lava * 10i64)
+                if added > 0i64 {
+                    live.state.machines.active[m] = true
+                    generated_any = true
+                }
+            }
+        }
+        m += 1u64
+    }
+    generated_any
+}
+
 /// Advances all Mekanism server-side subsystems by one deterministic tick.
 pub fn MekLiveState.tick_server(mut live: MekLiveState) -> u64 {
     mek_on_server_tick(mut live.state)
@@ -5954,75 +6373,77 @@ pub fn MekLiveState.net_c2s(mut live: MekLiveState) -> u32 needs { marrow.Net } 
             },
         }
     }
-    let ch_xfer: u64 = marrow.channel_hash(MEK_JEI_RECIPE_TRANSFER_CHANNEL)
-    let ch_res: u64 = marrow.channel_hash(MEK_JEI_TRANSFER_RESULT_CHANNEL)
-    loop {
-        match marrow.Net.recv(ch_xfer, mut buf) {
-            .None => break,
-            .Some((sender_id, n)) => {
-                let nu: u64 = n.to_u64()
-                if nu > 0u64 && nu <= MHK_JEI_MAX_PKT_BYTES
-                    && live.state.active_screen == .Assemblicator
-                    && live.state.ui.has_active_session
-                    && !live.pending_player_inv_flush
-                    && mhk_sender_matches_active(live.state, sender_id)
-                {
-                    if mhk_select_idx(live.state.assemblicators.len(), live.state.selected_id) is .Some(aidx) {
-                        let raw: [u8] = buf[0u64..nu]
-                        if assemblicator_decode_jei_transfer(raw) is .Some(pkt) {
-                            if pkt.player_entity_id == sender_id.to_u64() {
-                                let _: u32 = mek_ensure_recipes(mut live.state)
-                                let use_full: bool = craft.RecipeIndex.find_by_id(live.state.recipe_index.index, pkt.recipe_id).is_some()
-                                let res_opt: Option<net.JeiTransferResultS2c> = if use_full {
-                                    assemblicator_handle_jei_transfer_packet(
-                                        mut live.state.assemblicators[aidx],
-                                        mut live.state.ui.active_session,
-                                        raw,
-                                        live.state.recipe_index.index,
-                                        live.state.recipe_index.item_tags,
-                                    )
-                                } else {
-                                    assemblicator_handle_jei_transfer_packet(
-                                        mut live.state.assemblicators[aidx],
-                                        mut live.state.ui.active_session,
-                                        raw,
-                                        live.state.recipes,
-                                        live.state.recipe_index.item_tags,
-                                    )
-                                }
-                                if res_opt is .Some(res) {
-                                    let raw_res: Vec<u8> = assemblicator_encode_jei_result(res)
-                                    let _: bool = marrow.Net.send_player(sender_id, ch_res, raw_res.view_of())
-                                    live.net_screen_rev = live.state.ui.active_session.screen_rev
-                                    if res.dirty_count > 0u32 {
-                                        let ps: u64 = 0u64
-                                        while ps < MHK_PLAYER_INV_SLOTS {
-                                            let ss: storage.SlotStack = storage.ContainerSession.get_slot(live.state.ui.active_session, ASM_SLOT_PLAYER_START + ps.to_u16())
-                                            if storage.SlotStack.is_empty(ss) {
-                                                live.state.ui.player_inv_keys[ps] = 0u64
-                                                live.state.ui.player_inv_amounts[ps] = 0i64
-                                            } else {
-                                                live.state.ui.player_inv_keys[ps] = ss.item_hash
-                                                live.state.ui.player_inv_amounts[ps] = ss.count.to_i64()
-                                            }
-                                            ps += 1u64
-                                        }
-                                        live.pending_player_inv_flush = true
-                                        live.pending_player_inv_pid = sender_id
-                                        live.dirty = true
+    if live.state.active_screen == .Assemblicator
+        && live.state.ui.has_active_session
+        && !live.pending_player_inv_flush
+    {
+        let ch_xfer: u64 = marrow.channel_hash(MEK_JEI_RECIPE_TRANSFER_CHANNEL)
+        let ch_res: u64 = marrow.channel_hash(MEK_JEI_TRANSFER_RESULT_CHANNEL)
+        while !live.pending_player_inv_flush {
+            match marrow.Net.recv(ch_xfer, mut buf) {
+                .None => break,
+                .Some((sender_id, n)) => {
+                    let nu: u64 = n.to_u64()
+                    if nu > 0u64 && nu <= MHK_JEI_MAX_PKT_BYTES
+                        && mhk_sender_matches_active(live.state, sender_id)
+                    {
+                        if mhk_select_idx(live.state.assemblicators.len(), live.state.selected_id) is .Some(aidx) {
+                            let raw: [u8] = buf[0u64..nu]
+                            if assemblicator_decode_jei_transfer(raw) is .Some(pkt) {
+                                if pkt.player_entity_id == sender_id.to_u64() {
+                                    let _: u32 = mek_ensure_recipes(mut live.state)
+                                    let use_full: bool = craft.RecipeIndex.find_by_id(live.state.recipe_index.index, pkt.recipe_id).is_some()
+                                    let res_opt: Option<net.JeiTransferResultS2c> = if use_full {
+                                        assemblicator_handle_jei_transfer_packet(
+                                            mut live.state.assemblicators[aidx],
+                                            mut live.state.ui.active_session,
+                                            raw,
+                                            live.state.recipe_index.index,
+                                            live.state.recipe_index.item_tags,
+                                        )
+                                    } else {
+                                        assemblicator_handle_jei_transfer_packet(
+                                            mut live.state.assemblicators[aidx],
+                                            mut live.state.ui.active_session,
+                                            raw,
+                                            live.state.recipes,
+                                            live.state.recipe_index.item_tags,
+                                        )
                                     }
-                                    if res.status == .Ok || res.status == .PartialGhost || res.status == .NoChange {
-                                        applied += 1u32
-                                        live.net_c2s_applied = live.net_c2s_applied + 1u64
-                                        live.last_jei_transfers += 1u32
-                                        live.dirty = true
+                                    if res_opt is .Some(res) {
+                                        let raw_res: Vec<u8> = assemblicator_encode_jei_result(res)
+                                        let _: bool = marrow.Net.send_player(sender_id, ch_res, raw_res.view_of())
+                                        live.net_screen_rev = live.state.ui.active_session.screen_rev
+                                        if res.dirty_count > 0u32 {
+                                            let ps: u64 = 0u64
+                                            while ps < MHK_PLAYER_INV_SLOTS {
+                                                let ss: storage.SlotStack = storage.ContainerSession.get_slot(live.state.ui.active_session, ASM_SLOT_PLAYER_START + ps.to_u16())
+                                                if storage.SlotStack.is_empty(ss) {
+                                                    live.state.ui.player_inv_keys[ps] = 0u64
+                                                    live.state.ui.player_inv_amounts[ps] = 0i64
+                                                } else {
+                                                    live.state.ui.player_inv_keys[ps] = ss.item_hash
+                                                    live.state.ui.player_inv_amounts[ps] = ss.count.to_i64()
+                                                }
+                                                ps += 1u64
+                                            }
+                                            live.pending_player_inv_flush = true
+                                            live.pending_player_inv_pid = sender_id
+                                            live.dirty = true
+                                        }
+                                        if res.status == .Ok || res.status == .PartialGhost || res.status == .NoChange {
+                                            applied += 1u32
+                                            live.net_c2s_applied = live.net_c2s_applied + 1u64
+                                            live.last_jei_transfers += 1u32
+                                            live.dirty = true
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-            },
+                },
+            }
         }
     }
     let ch_ghost: u64 = marrow.channel_hash(MEK_JEI_GHOST_SET_CHANNEL)
@@ -8909,8 +9330,13 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
             mhk_flush_pending_player_inv(mut live)
             let prev_spilled: u64 = live.state.transmitters.pending_spilled.len()
             let tick: u64 = MekLiveState.tick_server(mut live)
+            let lava_gen: bool = mhk_step_heat_gen_passive_lava(mut live)
             let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
             let moved: u32 = MekLiveState.step_port_bus(mut live)
+            mmh_refresh_open_session_machine_slots(mut live.state)
+            if lava_gen {
+                live.dirty = true
+            }
             let (dropped, spilled_changed): (u32, bool) = mhk_flush_pending_spilled_loaded(mut live)
             let prev_ov: u64 = live.overflow_uninterned_mcp1.len()
             let (mcp_dropped, mcp_changed): (u32, bool) = mhk_flush_pending_mcp1_loaded(mut live)
@@ -8994,6 +9420,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             }
             if live.state.active_screen != .None {
                 let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid_u32)
+                mmh_refresh_open_session_machine_slots(mut live.state)
                 live.last_tp_selected_idx = live.state.ui.teleporter_selected_idx
             }
             let qio_variant: Option<MekGuiSdkVariant> = if live.state.active_screen != .None {

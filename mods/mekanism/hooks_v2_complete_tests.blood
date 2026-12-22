@@ -1218,3 +1218,70 @@ test "mek_on_hud_2d_escape_calls_worldwrite_close_screen" {
         on_shutdown()
     }
 }
+
+test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_register_def(sim, content.TBL_BLOCK.to_u8(), content.id_hash("minecraft", "lava"), 500u32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+
+    let ch_xfer: u64 = marrow.channel_hash(MEK_JEI_RECIPE_TRANSFER_CHANNEL)
+    let jpkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: 1u64
+        screen_id: 1u32
+        screen_rev: 0u32
+        recipe_id: 9001u32
+        category_hash: 0u64
+        mode: .CraftOne
+        allow_partial_ghost: true
+    }
+    let bw: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    net.encode_jei_transfer_c2s_v2(jpkt, mut bw)
+    let pkt_view: [u8] = net.BitWriter.flush_view(mut bw)
+
+    marrow.sim_set_active_mod_slot(sim, 8u16)
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // 1. With no screen open, on_net_c2s must NOT consume "marrow:recipe_transfer".
+        marrow.sim_push_packet(sim, ch_xfer, pid, pkt_view)
+        assert !on_net_c2s()
+        let probe: [u8; 64] = [0u8; 64]
+        assert marrow.Net.recv(ch_xfer, mut probe) is .Some(_)
+
+        // 2. With a non-Assemblicator machine screen open, on_net_c2s must NOT consume it.
+        let h_box: u64 = mhk_load_handle()
+        assert h_box != 0u64
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert MekLiveState.place_block(mut live, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+            assert MekLiveState.place_block(mut live, "mekanismgenerators:heat_generator", 0i32, 0i32, 64i32, 5i32)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+        mhvt_interact_ev(sim, 0i32, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        assert mek_live_active_screen() == .Machine
+        marrow.sim_push_packet(sim, ch_xfer, pid, pkt_view)
+        assert !on_net_c2s()
+        assert marrow.Net.recv(ch_xfer, mut probe) is .Some(_)
+
+        // 3. Passive adjacent-lava heat generation on HeatGen (including negative X chunk neighbor).
+        marrow.WorldWrite.set_block(0i32, -1i32, 64i32, 5i32, 500u32)
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 5i32, 500u32)
+        let _: u64 = on_server_tick()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let .Some(hg) = find_machine_at(value.state, 0i32, 64i32, 5i32) else { assert false; return }
+            assert value.state.machines.active[hg]
+            assert value.state.machines.energy[hg] == 20i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+        } else {
+            assert false
+        }
+        on_shutdown()
+    }
+}

@@ -764,3 +764,90 @@ test "end_to_end_closed_loop_factory_conservation" {
     )
     assert dur == 20i32 && fe == 200i64 && gas == 200i64 && pm == CHEM_PIGMENT_ORANGE.to_i64()
 }
+
+test "mek_f5_heat_gen_solid_fuel_lava_bucket_and_raw_xxh64_inputs" {
+    let recipes: craft.RecipeIndex = build_mekanism_recipe_index()
+    let env: MekEnv = MekEnv.default()
+    let pool: MekMachinePool = MekMachinePool.new()
+
+    // 1. HeatGen burns raw 64-bit XXH64 coal and folded charcoal without wasting extra fuel.
+    let hg_coal: u64 = MekMachinePool.add_machine(mut pool, .HeatGen, .Basic, false, 0i32, 64i32, 0i32)
+    let raw_coal: u64 = content.id_hash(MC_NS, "coal")
+    assert resource.Inventory.insert_at(mut pool.input_inv[hg_coal], 0u64, resource.key_from_bits(raw_coal), 2i64, false) == 2i64
+    step_all(mut pool, recipes, env)
+    assert pool.active[hg_coal]
+    assert pool.energy[hg_coal] == 40i64
+    assert pool.fuel_ticks_rem[hg_coal] == 1_599i32
+    assert resource.Inventory.get(pool.input_inv[hg_coal], 0u64).amount == 1i64
+
+    // Next tick does not consume the second coal while burning.
+    step_all(mut pool, recipes, env)
+    assert pool.energy[hg_coal] == 80i64
+    assert resource.Inventory.get(pool.input_inv[hg_coal], 0u64).amount == 1i64
+
+    // HeatGen matches raw 64-bit XXH64 charcoal (even when top nibble >= 8) and burns via ingress key.
+    let hg_char: u64 = MekMachinePool.add_machine(mut pool, .HeatGen, .Basic, false, 1i32, 64i32, 0i32)
+    let raw_charcoal: u64 = content.id_hash(MC_NS, "charcoal")
+    assert fac_heat_gen_solid_fuel(raw_charcoal) == .Some((1_600i32, 40i64))
+    let char_rk: resource.ResourceKey = mhk_port_to_res_key(raw_charcoal, 0u32)
+    assert resource.Inventory.insert_at(mut pool.input_inv[hg_char], 0u64, char_rk, 1i64, false) == 1i64
+    step_all(mut pool, recipes, env)
+    assert pool.energy[hg_char] == 40i64 && resource.Inventory.get(pool.input_inv[hg_char], 0u64).amount == 0i64
+
+    // HeatGen does not consume solid fuel when already at full energy capacity.
+    pool.fuel_ticks_rem[hg_char] = 0i32
+    pool.energy[hg_char] = pool.energy_cap[hg_char]
+    assert resource.Inventory.insert_at(mut pool.input_inv[hg_char], 0u64, char_rk, 1i64, false) == 1i64
+    step_all(mut pool, recipes, env)
+    assert resource.Inventory.get(pool.input_inv[hg_char], 0u64).amount == 1i64
+
+    // 2. HeatGen empties raw 64-bit XXH64 lava_bucket into 1000 mB lava + empty bucket, and burns 10 mB/t.
+    let hg_lava: u64 = MekMachinePool.add_machine(mut pool, .HeatGen, .Basic, false, 2i32, 64i32, 0i32)
+    let raw_lb: u64 = content.id_hash(MC_NS, "lava_bucket")
+    assert fac_key_matches_exact(recipe_mc_key("lava_bucket"), raw_lb, false)
+    let lb_rk: resource.ResourceKey = mhk_port_to_res_key(raw_lb, 0u32)
+    assert resource.Inventory.insert_at(mut pool.input_inv[hg_lava], 0u64, lb_rk, 1i64, false) == 1i64
+    step_all(mut pool, recipes, env)
+    assert pool.active[hg_lava]
+    assert pool.energy[hg_lava] == 80i64
+    assert pool.fluid_in_key[hg_lava] == fluid_key(FLUID_LAVA).bits
+    assert pool.fluid_in_mb[hg_lava] == 990i64
+    assert resource.Inventory.get(pool.input_inv[hg_lava], 0u64).amount == 0i64
+    let out_bkt: resource.ResourceStack = resource.Inventory.get(pool.output_inv[hg_lava], 0u64)
+    assert out_bkt.key.bits == recipe_mc_key("bucket") && out_bkt.amount == 1i64
+
+    // Blocked output slot prevents consuming lava_bucket (no bucket voiding).
+    let hg_blk: u64 = MekMachinePool.add_machine(mut pool, .HeatGen, .Basic, false, 3i32, 64i32, 0i32)
+    assert resource.Inventory.insert_at(mut pool.output_inv[hg_blk], 0u64, recipe_item_key(MC_NS, "cobblestone"), 64i64, false) == 64i64
+    assert resource.Inventory.insert_at(mut pool.input_inv[hg_blk], 0u64, lb_rk, 1i64, false) == 1i64
+    step_all(mut pool, recipes, env)
+    assert resource.Inventory.get(pool.input_inv[hg_blk], 0u64).amount == 1i64
+    assert pool.fluid_in_mb[hg_blk] == 0i64
+
+    // 3. BioGen burns raw 64-bit XXH64 mekanism:bio_fuel (direct when key_is_valid, plus folded ingress).
+    let bg: u64 = MekMachinePool.add_machine(mut pool, .BioGen, .Basic, false, 4i32, 64i32, 0i32)
+    let raw_bio: u64 = content.id_hash(MEK_NS, "bio_fuel")
+    assert fac_key_matches_exact(recipe_mek_key("bio_fuel"), raw_bio, false)
+    let bio_rk: resource.ResourceKey = if resource.key_is_valid(resource.key_from_bits(raw_bio)) {
+        resource.key_from_bits(raw_bio)
+    } else {
+        mhk_port_to_res_key(raw_bio, 0u32)
+    }
+    assert resource.Inventory.insert_at(mut pool.input_inv[bg], 0u64, bio_rk, 1i64, false) == 1i64
+    step_all(mut pool, recipes, env)
+    assert pool.active[bg] && pool.energy[bg] == 140i64 && pool.fuel_ticks_rem[bg] == 99i32
+    assert resource.Inventory.get(pool.input_inv[bg], 0u64).amount == 0i64
+
+    // 4. EnrichmentChamber processes raw 64-bit XXH64 coal into enriched_carbon.
+    let enr: u64 = MekMachinePool.add_machine(mut pool, .EnrichmentChamber, .Basic, false, 5i32, 64i32, 0i32)
+    pool.energy[enr] = 10_000i64
+    assert resource.Inventory.insert_at(mut pool.input_inv[enr], 0u64, resource.key_from_bits(raw_coal), 1i64, false) == 1i64
+    let t: u32 = 0u32
+    while t < 205u32 {
+        step_all(mut pool, recipes, env)
+        t += 1u32
+    }
+    assert resource.Inventory.get(pool.input_inv[enr], 0u64).amount == 0i64
+    let enr_out: resource.ResourceStack = resource.Inventory.get(pool.output_inv[enr], 0u64)
+    assert enr_out.key.bits == recipe_mek_key("enriched_carbon") && enr_out.amount == 1i64
+}

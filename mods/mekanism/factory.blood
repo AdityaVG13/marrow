@@ -690,6 +690,71 @@ pub fn MekMachinePool.new() -> MekMachinePool {
     }
 }
 
+priv fn fac_default_machine_side_cfg(kind: MekMachineKind) -> u32 {
+    let cfg: u32 = 0u32
+    let f: u8 = 0u8
+    while f < world_pool.FACE_COUNT {
+        let mode: SideMode = match kind {
+            .SolarGen | .WindGen => .Output,
+            .HeatGen | .BioGen | .GasBurningGen => .InputOutput,
+            _ => if f == world_pool.FACE_EAST { .Output } else { .Input },
+        }
+        cfg = set_side_mode(cfg, f, mode)
+        f += 1u8
+    }
+    cfg
+}
+
+priv fn fac_heat_gen_solid_fuel(bits: u64) -> Option<(i32, i64)> {
+    if fac_key_matches_exact(recipe_mc_key("coal"), bits, false)
+        || fac_key_matches_exact(recipe_mc_key("charcoal"), bits, false)
+    {
+        .Some((1_600i32, 40i64))
+    } else if fac_key_matches_exact(recipe_mc_key("coal_block"), bits, false)
+        || fac_key_matches_exact(recipe_mek_key("block_charcoal"), bits, false)
+    {
+        .Some((16_000i32, 40i64))
+    } else if fac_key_matches_exact(recipe_mc_key("blaze_rod"), bits, false) {
+        .Some((2_400i32, 60i64))
+    } else {
+        .None
+    }
+}
+
+priv fn fac_prime_heat_gen_fuel(mut pool: MekMachinePool, m: u64) {
+    if m >= pool.kind.len() || pool.is_factory[m] || pool.kind[m] != .HeatGen {
+        return
+    }
+    let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], 0u64)
+    if resource.stack_is_empty(st) {
+        return
+    }
+    let lava_k: u64 = fluid_key(FLUID_LAVA).bits
+    if fac_key_matches_exact(recipe_mc_key("lava_bucket"), st.key.bits, false) {
+        let bucket_rk: resource.ResourceKey = recipe_item_key(MC_NS, "bucket")
+        let can_tank: bool = (pool.fluid_in_key[m] == 0u64 || pool.fluid_in_key[m] == lava_k)
+            && pool.fluid_in_cap[m] - pool.fluid_in_mb[m] >= 1_000i64
+        if can_tank && resource.Inventory.insert_at(mut pool.output_inv[m], 0u64, bucket_rk, 1i64, true) == 1i64 {
+            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], 0u64, 1i64, false)
+            if ex.amount == 1i64 {
+                let _ins: i64 = MekMachinePool.insert_fluid_in(mut pool, m, lava_k, 1_000i64)
+                let _bk: i64 = resource.Inventory.insert_at(mut pool.output_inv[m], 0u64, bucket_rk, 1i64, false)
+            }
+        }
+        return
+    }
+    let has_lava: bool = pool.fluid_in_key[m] == lava_k && pool.fluid_in_mb[m] >= 10i64
+    if pool.fuel_ticks_rem[m] <= 0i32 && !has_lava && pool.energy[m] < pool.energy_cap[m] {
+        if fac_heat_gen_solid_fuel(st.key.bits) is .Some((ticks, fe_t)) {
+            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], 0u64, 1i64, false)
+            if ex.amount == 1i64 {
+                pool.fuel_ticks_rem[m] = ticks
+                pool.fuel_fe_per_tick[m] = fe_t
+            }
+        }
+    }
+}
+
 /// Returns the number of machines stored in `pool`.
 pub fn MekMachinePool.len(pool: MekMachinePool) -> u64 {
     pool.kind.len()
@@ -716,7 +781,7 @@ pub fn MekMachinePool.add_machine_in_dim(
     pool.is_factory.push(factory_flag)
     pool.auto_sort.push(false)
     pool.upgrades.push(UpgradeCounts.none())
-    pool.side_cfg.push(0u32)
+    pool.side_cfg.push(fac_default_machine_side_cfg(kind))
     pool.pos_x.push(x)
     pool.pos_y.push(y)
     pool.pos_z.push(z)
@@ -1401,7 +1466,11 @@ priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, e
             }
         },
         .HeatGen => {
-            if pool.energy[m] < cap {
+            fac_prime_heat_gen_fuel(mut pool, m)
+            if pool.fuel_ticks_rem[m] > 0i32 {
+                pool.fuel_ticks_rem[m] = pool.fuel_ticks_rem[m] - 1i32
+                gen = if pool.fuel_fe_per_tick[m] > 0i64 { pool.fuel_fe_per_tick[m] } else { 40i64 }
+            } else if pool.energy[m] < cap {
                 let lava_k: u64 = fluid_key(FLUID_LAVA).bits
                 if pool.fluid_in_key[m] == lava_k && pool.fluid_in_mb[m] >= 10i64 {
                     let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, 10i64)
@@ -1412,7 +1481,7 @@ priv fn step_generator(mut pool: MekMachinePool, m: u64, kind: MekMachineKind, e
         .BioGen => {
             if pool.fuel_ticks_rem[m] <= 0i32 && pool.energy[m] < cap {
                 let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], 0u64)
-                if !resource.stack_is_empty(st) && resource.key_base(st.key).bits == recipe_mek_key("bio_fuel") {
+                if !resource.stack_is_empty(st) && fac_key_matches_exact(recipe_mek_key("bio_fuel"), st.key.bits, false) {
                     let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], 0u64, 1i64, false)
                     pool.fuel_ticks_rem[m] = 100i32
                 }
@@ -1519,6 +1588,13 @@ priv fn fac_tag_slices_match_bits(
     if !allow_folded_hash {
         return false
     }
+    let has_low: bool = (key_bits & 0xFFFF_FFFFu64) != 0u64
+    if has_low {
+        let folded_item: u64 = content.canonical_fold_id28(key_bits).to_u64() << 32u64
+        if fac_bsearch_u64(slice, folded_item).is_some() {
+            return true
+        }
+    }
     let cand_id: u32 = resource.key_id(rk)
     if cand_id == 0u32 {
         return false
@@ -1599,6 +1675,9 @@ priv fn fac_mtag_matches_bits(
     let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
     let base_bits: u64 = resource.key_base(rk).bits
     let cand_id: u32 = resource.key_id(rk)
+    let raw_item: bool = res_kind == content.RES_KIND_ITEM && !match_meta && (key_bits & 0xFFFF_FFFFu64) != 0u64
+    let raw_fold_id: u32 = if raw_item { content.canonical_fold_id28(key_bits) } else { 0u32 }
+    let raw_fold_bits: u64 = raw_fold_id.to_u64() << 32u64
     if res_kind == content.RES_KIND_ITEM {
         if factory_ingredient_matches_tag(mrecipes.item_tags, tag_hash, key_bits, match_meta) {
             return true
@@ -1629,6 +1708,7 @@ priv fn fac_mtag_matches_bits(
                         if mh == key_bits
                             || (!match_meta && mh == base_bits)
                             || (cand_id != 0u32 && content.canonical_fold_id28(mh) == cand_id)
+                            || (raw_item && (mh == raw_fold_bits || content.canonical_fold_id28(mh) == raw_fold_id))
                         {
                             return true
                         }
@@ -1660,17 +1740,12 @@ priv fn fac_atom_matches_bits(
     }
     let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
     let expected_legacy: u8 = fac_res_kind_to_legacy(atom.res_kind)
-    if expected_legacy == 255u8 || resource.key_kind_raw(rk) != expected_legacy {
+    let is_raw_item_hash: bool = expected_legacy == 0u8 && (key_bits & 0xFFFF_FFFFu64) != 0u64
+    if expected_legacy == 255u8 || (resource.key_kind_raw(rk) != expected_legacy && !is_raw_item_hash) {
         return false
     }
     if !atom.is_tag {
-        if atom.key_bits == key_bits {
-            return true
-        }
-        if !match_meta && atom.key_bits == resource.key_base(rk).bits {
-            return true
-        }
-        return false
+        return fac_key_matches_exact(atom.key_bits, key_bits, match_meta)
     }
     fac_mtag_matches_bits(mrecipes, atom.res_kind, atom.id_hash, key_bits, match_meta)
 }
@@ -1749,9 +1824,43 @@ priv fn fac_key_matches_exact(expected_bits: u64, cand_bits: u64, match_meta: bo
         return true
     }
     if !match_meta {
-        resource.key_base(resource.key_from_bits(cand_bits)).bits == resource.key_base(resource.key_from_bits(expected_bits)).bits
-    } else {
-        false
+        let exp_rk: resource.ResourceKey = resource.key_from_bits(expected_bits)
+        let cand_rk: resource.ResourceKey = resource.key_from_bits(cand_bits)
+        if resource.key_base(cand_rk).bits == resource.key_base(exp_rk).bits {
+            return true
+        }
+        // Accept raw 64-bit XXH64 canonical item hashes against meta-free folded item keys.
+        if resource.key_kind_raw(exp_rk) == 0u8
+            && resource.key_meta_hash(exp_rk) == 0u32
+            && resource.key_meta_hash(cand_rk) != 0u32
+        {
+            let folded_bits: u64 = content.canonical_fold_id28(cand_bits).to_u64() << 32u64
+            if folded_bits == expected_bits {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn fac_extract_inv_exact(
+    mut inv: resource.Inventory,
+    key_bits: u64,
+    match_meta: bool,
+    need: i64,
+) {
+    let rem: i64 = need
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let s: u64 = 0u64
+    while s < lim_s && rem > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        if st.amount > 0i64 && fac_key_matches_exact(key_bits, st.key.bits, match_meta) {
+            let take: i64 = if st.amount < rem { st.amount } else { rem }
+            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut inv, s, take, false)
+            rem -= ex.amount
+        }
+        s += 1u64
     }
 }
 
@@ -2458,7 +2567,7 @@ priv fn lane_consume_inputs_tags(
                     }
                     first_item_seen = true
                 } else if !ing.reusable {
-                    let _ex: i64 = resource.Inventory.extract(mut pool.input_inv[m], rk, ing.count, ing.match_meta, false)
+                    fac_extract_inv_exact(mut pool.input_inv[m], ing.key_or_tag, ing.match_meta, ing.count)
                 }
             } else if kind_raw == 1u8 && !ing.reusable {
                 let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
@@ -2979,7 +3088,7 @@ priv fn fac_lane_consume_inputs_index(
                     }
                     first_item_seen = true
                 } else if !ing.reusable {
-                    let _ex: i64 = resource.Inventory.extract(mut pool.input_inv[m], rk, ing.count, ing.match_meta, false)
+                    fac_extract_inv_exact(mut pool.input_inv[m], ing.key_or_tag, ing.match_meta, ing.count)
                 }
             } else if kind_raw == 1u8 && !ing.reusable {
                 let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)

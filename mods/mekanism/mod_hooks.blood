@@ -933,6 +933,125 @@ pub struct MekModState {
     pub miner_drop_keys: Vec<u64>,
     /// Cached redstone output strength (`0..=15`) aligned with `qio_nodes` for `QioRedstoneAdapter`.
     pub qio_adapter_signals: Vec<u8>,
+    priv canonical_item_hashes: Map<u32, u64>,
+    priv canonical_item_hashes_seeded: bool,
+}
+
+priv const MMH_CANONICAL_VANILLA_ITEMS: [str; 115] = [
+    "ancient_debris", "apple", "baked_potato", "barrel", "basalt", "blackstone",
+    "blaze_powder", "blaze_rod", "bone", "bone_meal", "book", "bookshelf", "bread",
+    "brown_mushroom", "bucket", "carrot", "charcoal", "chest", "clay", "clay_ball",
+    "coal", "coal_block", "coal_ore", "cobbled_deepslate", "cobblestone",
+    "copper_ingot", "copper_ore", "cracked_stone_bricks", "crafting_table",
+    "crimson_nylium", "deepslate_coal_ore", "deepslate_copper_ore",
+    "deepslate_diamond_ore", "deepslate_emerald_ore", "deepslate_gold_ore",
+    "deepslate_iron_ore", "deepslate_lapis_ore", "deepslate_redstone_ore",
+    "diamond", "diamond_ore", "dirt", "emerald", "emerald_ore", "ender_pearl",
+    "experience_bottle", "furnace", "gilded_blackstone", "glass", "glowstone",
+    "glowstone_dust", "gold_ingot", "gold_nugget", "gold_ore", "gravel",
+    "gunpowder", "hopper", "iron_bars", "iron_ingot", "iron_nugget", "iron_ore",
+    "jukebox", "lapis_lazuli", "lapis_ore", "lava_bucket", "melon", "melon_slice",
+    "mossy_cobblestone", "mossy_stone_bricks", "mycelium", "nether_gold_ore",
+    "nether_quartz_ore", "netherite_boots", "netherite_chestplate",
+    "netherite_helmet", "netherite_ingot", "netherite_leggings",
+    "netherite_scrap", "netherrack", "note_block", "oak_door", "oak_fence_gate",
+    "oak_log", "oak_planks", "oak_sapling", "oak_slab", "obsidian", "piston",
+    "podzol", "potato", "prismarine", "prismarine_shard", "pumpkin", "quartz",
+    "quartz_block", "raw_copper", "raw_gold", "raw_iron", "red_mushroom",
+    "red_sand", "red_sandstone", "redstone", "redstone_block", "redstone_ore",
+    "sand", "sandstone", "stick", "stone", "stone_bricks", "string", "sugar_cane",
+    "torch", "water_bucket", "wheat", "wheat_seeds", "white_wool",
+]
+
+priv fn mmh_is_raw_canonical_hash(resource_hash: u64, meta_id: u32) -> bool {
+    if resource_hash == 0u64 {
+        return false
+    }
+    let kind_raw: u8 = (resource_hash >> 60u64).to_u8()
+    if kind_raw >= 8u8 {
+        return true
+    }
+    let lo: u32 = (resource_hash & 0xFFFF_FFFFu64).to_u32()
+    if lo != 0u32 && lo != meta_id {
+        return true
+    }
+    let id28: u32 = ((resource_hash >> 32u64) & 0x0FFF_FFFFu64).to_u32()
+    id28 == 0u32
+}
+
+priv fn mmh_record_canonical_item_hash(mut map: Map<u32, u64>, raw_hash: u64) {
+    if raw_hash == 0u64 {
+        return
+    }
+    let id28: u32 = content.canonical_fold_id28(raw_hash)
+    if map.lookup(id28) != .Some(raw_hash) {
+        map.insert(id28, raw_hash)
+    }
+}
+
+priv fn mmh_record_canonical_mcnt(mut map: Map<u32, u64>, raw: [u8]) {
+    if raw.len() == 0u64 {
+        return
+    }
+    let ic: u32 = content.count_of(raw, content.TBL_ITEM)
+    let i: u32 = 0u32
+    while i < ic {
+        if content.item_at(raw, i) is .Some(idef) {
+            mmh_record_canonical_item_hash(mut map, idef.id_hash)
+        }
+        i += 1u32
+    }
+    let bc: u32 = content.count_of(raw, content.TBL_BLOCK)
+    let b: u32 = 0u32
+    while b < bc {
+        if content.block_at(raw, b) is .Some(bdef) {
+            mmh_record_canonical_item_hash(mut map, bdef.id_hash)
+        }
+        b += 1u32
+    }
+}
+
+priv fn mmh_seed_canonical_item_hashes(mut st: MekModState) {
+    if st.canonical_item_hashes_seeded {
+        return
+    }
+    st.canonical_item_hashes_seeded = true
+    let pack_bytes: Vec<u8> = build_mekanism_content_pack()
+    mmh_record_canonical_mcnt(mut st.canonical_item_hashes, pack_bytes.view_of())
+    let i: u64 = 0u64
+    while i < MMH_CANONICAL_VANILLA_ITEMS.len() {
+        mmh_record_canonical_item_hash(
+            mut st.canonical_item_hashes,
+            content.id_hash(MC_NS, MMH_CANONICAL_VANILLA_ITEMS[i]),
+        )
+        i += 1u64
+    }
+}
+
+priv fn mmh_state_record_canonical_item_hash(mut st: MekModState, raw_hash: u64) {
+    mmh_record_canonical_item_hash(mut st.canonical_item_hashes, raw_hash)
+}
+
+priv fn mmh_state_record_canonical_mcnt(mut st: MekModState, raw: [u8]) {
+    mmh_record_canonical_mcnt(mut st.canonical_item_hashes, raw)
+}
+
+priv fn mmh_state_lookup_canonical_item_bits(st: MekModState, key: resource.ResourceKey) -> u64 {
+    mmh_lookup_canonical_item_bits(st.canonical_item_hashes, key)
+}
+
+priv fn mmh_lookup_canonical_item_bits(map: Map<u32, u64>, key: resource.ResourceKey) -> u64 {
+    if key.bits == 0u64 || resource.key_kind_raw(key) != 0u8 {
+        return key.bits
+    }
+    let id28: u32 = resource.key_id(key)
+    if id28 == 0u32 {
+        return key.bits
+    }
+    match map.lookup(id28) {
+        .Some(raw_h) => raw_h,
+        .None => key.bits,
+    }
 }
 
 priv fn mmh_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
@@ -1646,6 +1765,8 @@ pub fn MekModState.new() -> MekModState {
         miner_out_invs: Vec.new<resource.Inventory>(),
         miner_drop_keys: Vec.new<u64>(),
         qio_adapter_signals: Vec.new<u8>(),
+        canonical_item_hashes: Map.new<u32, u64>(),
+        canonical_item_hashes_seeded: false,
     }
 }
 
@@ -2427,12 +2548,18 @@ pub fn mek_sync_cube_face_port(mut st: MekModState, idx: u64, face: u8) {
     let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, d, face, mask, pm)
 }
 
-priv fn mmh_apply_default_machine_ports(mut st: MekModState, dense: u32, kind: MekMachineKind) {
-    let pmode: world_pool.PortMode = if machine_is_generator(kind) { .Output } else { .Input }
+priv fn mmh_apply_default_machine_ports(mut st: MekModState, midx: u64, dense: u32, kind: MekMachineKind) {
+    let cfg: u32 = fac_default_machine_side_cfg(kind)
+    let energy_only: bool = kind == .SolarGen || kind == .WindGen
     let f: u8 = 0u8
     while f < world_pool.FACE_COUNT {
-        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, MEK_PORT_MASK_ENERGY, pmode)
+        let sm: SideMode = get_side_mode(cfg, f)
+        let (pm, mask): (world_pool.PortMode, u8) = mmh_side_mode_to_port(sm, energy_only)
+        let _: bool = world_pool.SidePortTable.set_mode(mut st.ports, dense, f, mask, pm)
         f += 1u8
+    }
+    if midx < st.machines.side_cfg.len() {
+        st.machines.side_cfg[midx] = cfg
     }
 }
 
@@ -2634,7 +2761,7 @@ priv fn mmh_find_infusion_conversion(recipes: craft.RecipeIndex, item_bits: u64)
         let r: craft.RecipeDef = recipes.recipes[r_idx]
         if r.in_len == 1u16 && r.out_len == 1u16 {
             let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
-            if !ing.is_tag && ing.key_or_tag == item_bits && ing.count > 0i64 {
+            if !ing.is_tag && fac_key_matches_exact(ing.key_or_tag, item_bits, ing.match_meta) && ing.count > 0i64 {
                 let out: craft.Output = recipes.outputs[r.out_off.to_u64()]
                 if out.count > 0i64 && resource.key_kind_raw(resource.key_from_bits(out.key)) == 2u8 {
                     return .Some((ing.count, out.key, out.count))
@@ -2669,6 +2796,8 @@ priv fn mmh_step_live_machines_pre(mut pool: MekMachinePool, recipes: craft.Reci
                     }
                 }
             }
+        } else if !pool.is_factory[m] && pool.kind[m] == .HeatGen {
+            fac_prime_heat_gen_fuel(mut pool, m)
         }
         m += 1u64
     }
@@ -3541,7 +3670,7 @@ pub fn mek_on_block_place(mut st: MekModState, block_id: str, dim: i32, x: i32, 
                 return false
             }
             st.machines.handles[midx] = h
-            mmh_apply_default_machine_ports(mut st, dense, kind)
+            mmh_apply_default_machine_ports(mut st, midx, dense, kind)
             true
         },
         .EnergyCube { tier } => {
@@ -6329,6 +6458,8 @@ pub fn mek_on_server_tick(mut st: MekModState) {
         }
         ri += 1u64
     }
+
+    mmh_refresh_open_session_machine_slots(mut st)
 }
 
 /// Runs one client-side tick, closing the active Mekanism screen when `KEY_ESCAPE` is tapped.
@@ -6983,17 +7114,39 @@ priv fn mmh_slot_stack_for_def(sess: storage.ContainerSession, slot_id: u16, stk
     storage.SlotStack.new(stk.key.bits, cnt, max_s, resource.key_meta_hash(stk.key))
 }
 
+priv fn mmh_slot_stack_for_state(
+    canon_map: Map<u32, u64>,
+    sess: storage.ContainerSession,
+    slot_id: u16,
+    stk: resource.ResourceStack,
+) -> storage.SlotStack {
+    let ss: storage.SlotStack = mmh_slot_stack_for_def(sess, slot_id, stk)
+    if storage.SlotStack.is_empty(ss) {
+        return ss
+    }
+    if mmh_is_raw_canonical_hash(stk.key.bits, ss.meta_id) {
+        return ss
+    }
+    let wire_bits: u64 = mmh_lookup_canonical_item_bits(canon_map, stk.key)
+    storage.SlotStack.new(wire_bits, ss.count, ss.max_stack, ss.meta_id)
+}
+
+priv fn mmh_sync_slot_if_changed(mut sess: storage.ContainerSession, slot_id: u16, next: storage.SlotStack) {
+    let cur: storage.SlotStack = storage.ContainerSession.get_slot(sess, slot_id)
+    if cur.item_hash != next.item_hash
+        || cur.count != next.count
+        || cur.max_stack != next.max_stack
+        || cur.meta_id != next.meta_id
+    {
+        let _: bool = storage.ContainerSession.set_slot(mut sess, slot_id, next)
+    }
+}
+
 priv fn mmh_res_stack_from_slot(ss: storage.SlotStack) -> resource.ResourceStack {
     if storage.SlotStack.is_empty(ss) {
         return resource.stack_empty()
     }
-    let base: resource.ResourceKey = resource.key_from_bits(ss.item_hash)
-    let rk: resource.ResourceKey = if ss.meta_id != 0u32 && resource.key_meta_hash(base) == 0u32 {
-        resource.key_with_meta(base, ss.meta_id)
-    } else {
-        base
-    }
-    resource.stack_new(rk, ss.count.to_i64())
+    resource.stack_new(mhk_port_to_res_key(ss.item_hash, ss.meta_id), ss.count.to_i64())
 }
 
 priv fn mmh_return_stack_to_player_inv(mut st: MekModState, stack: storage.SlotStack) {
@@ -7044,7 +7197,7 @@ priv fn mmh_return_session_carried(mut st: MekModState) {
     }
 }
 
-priv fn mmh_pull_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
+priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, include_asm_grid: bool) {
     match scr {
         .Core(sid) => {
             if sid == .Factory {
@@ -7057,66 +7210,68 @@ priv fn mmh_pull_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                         let os_s: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[idx], i)
                         let is_slot: u16 = i.to_u16()
                         let os_slot: u16 = lanes.to_u16() + i.to_u16()
-                        let is_ss: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, is_slot, is_s)
-                        let os_ss: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, os_slot, os_s)
-                        let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, is_slot, is_ss)
-                        let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, os_slot, os_ss)
+                        let is_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, is_slot, is_s)
+                        let os_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, os_slot, os_s)
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, is_slot, is_ss)
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, os_slot, os_ss)
                         i += 1u64
                     }
                 }
-                mek_sync_player_inv_into_session(mut st.ui.active_session, .Factory, lanes, st.ui.player_inv_keys, st.ui.player_inv_amounts)
-            } else {
-                if sid == .EnergyCube {
-                    let idx: u64 = mmh_select_idx(st.energy_cubes.cubes.len(), st.selected_id)
-                    if idx != MMH_INDEX_NONE {
-                        let (chg_opt, _, dis_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(.EnergyCube)
-                        if chg_opt is .Some(cs) {
-                            let s: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, cs, resource.Inventory.get(st.energy_cubes.charge_inv[idx], 0u64))
-                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, cs, s)
-                        }
-                        if dis_opt is .Some(ds) {
-                            let s: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, ds, resource.Inventory.get(st.energy_cubes.charge_inv[idx], 1u64))
-                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, ds, s)
-                        }
+            } else if sid == .EnergyCube {
+                let idx: u64 = mmh_select_idx(st.energy_cubes.cubes.len(), st.selected_id)
+                if idx != MMH_INDEX_NONE {
+                    let (chg_opt, _, dis_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(.EnergyCube)
+                    if chg_opt is .Some(cs) {
+                        let s: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, cs, resource.Inventory.get(st.energy_cubes.charge_inv[idx], 0u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, cs, s)
                     }
-                } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
-                    let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
-                    if idx != MMH_INDEX_NONE {
-                        let (in_opt, ex_opt, out_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(sid)
-                        if in_opt is .Some(is_idx) {
-                            let in_ss: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, is_idx, resource.Inventory.get(st.machines.input_inv[idx], 0u64))
-                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, is_idx, in_ss)
-                        }
-                        if ex_opt is .Some(ex_idx) {
-                            let ex_ss: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, ex_idx, resource.Inventory.get(st.machines.input_inv[idx], 1u64))
-                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, ex_idx, ex_ss)
-                        }
-                        if out_opt is .Some(out_idx) {
-                            let out_ss: storage.SlotStack = mmh_slot_stack_for_def(st.ui.active_session, out_idx, resource.Inventory.get(st.machines.output_inv[idx], 0u64))
-                            let _: bool = storage.ContainerSession.set_slot(mut st.ui.active_session, out_idx, out_ss)
-                        }
+                    if dis_opt is .Some(ds) {
+                        let s: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, ds, resource.Inventory.get(st.energy_cubes.charge_inv[idx], 1u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, ds, s)
                     }
                 }
-                mek_sync_player_inv_into_session(mut st.ui.active_session, sid, 0u8, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+            } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
+                let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
+                if idx != MMH_INDEX_NONE {
+                    let (in_opt, ex_opt, out_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(sid)
+                    if in_opt is .Some(is_idx) {
+                        let in_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, is_idx, resource.Inventory.get(st.machines.input_inv[idx], 0u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, is_idx, in_ss)
+                    }
+                    if ex_opt is .Some(ex_idx) {
+                        let ex_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, ex_idx, resource.Inventory.get(st.machines.input_inv[idx], 1u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, ex_idx, ex_ss)
+                    }
+                    if out_opt is .Some(out_idx) {
+                        let out_ss: storage.SlotStack = mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, out_idx, resource.Inventory.get(st.machines.output_inv[idx], 0u64))
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, out_idx, out_ss)
+                    }
+                }
             }
         },
         .Ext(ek) => match ek {
-            .ThermoelectricBoiler => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 0u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
-            .ThermalEvaporation => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 4u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
-            .InductionMatrix => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 2u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
-            .Sps => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 0u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
             .FormulaicAssemblicator => {
                 let aidx: u64 = mmh_select_idx(st.assemblicators.len(), st.selected_id)
                 if aidx != MMH_INDEX_NONE {
-                    mek_ext_sync_assemblicator_to_session(st.assemblicators[aidx], mut st.ui.active_session)
+                    if include_asm_grid {
+                        mek_ext_sync_assemblicator_to_session(st.assemblicators[aidx], mut st.ui.active_session)
+                    } else {
+                        let ai: u64 = 0u64
+                        while ai < 18u64 {
+                            let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].inputs, ai)
+                            let sid_s: u16 = MSE_ASM_SLOT_STOCK_START + ai.to_u16()
+                            mmh_sync_slot_if_changed(mut st.ui.active_session, sid_s, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_s, rs))
+                            ai += 1u64
+                        }
+                        let ao: u64 = 0u64
+                        while ao < 6u64 {
+                            let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].outputs, ao)
+                            let sid_o: u16 = MSE_ASM_SLOT_OUT_START + ao.to_u16()
+                            mmh_sync_slot_if_changed(mut st.ui.active_session, sid_o, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_o, rs))
+                            ao += 1u64
+                        }
+                    }
                 }
-                mmh_sync_player_inv_to_ext(mut st.ui.active_session, MSE_ASM_SLOT_PLAYER_START, st.ui.player_inv_keys, st.ui.player_inv_amounts)
-            },
-            .Teleporter | .PortableTeleporter | .QuantumEntangloporter | .LogisticalSorter => {
-                mmh_sync_player_inv_to_ext(mut st.ui.active_session, 1u16, st.ui.player_inv_keys, st.ui.player_inv_amounts)
-            },
-            .ModificationStation => {
-                mmh_sync_player_inv_to_ext(mut st.ui.active_session, 2u16, st.ui.player_inv_keys, st.ui.player_inv_amounts)
             },
             .Robit => {
                 mmh_ensure_robit_aux(mut st, 0i32)
@@ -7124,8 +7279,41 @@ priv fn mmh_pull_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                 if ridx != MMH_INDEX_NONE {
                     mek_ext_sync_robit_to_session(st.robits[ridx], st.robit_aux[ridx], mut st.ui.active_session)
                 }
-                mmh_sync_player_inv_to_ext(mut st.ui.active_session, MSE_ROBIT_SLOT_PLAYER_START, st.ui.player_inv_keys, st.ui.player_inv_amounts)
             },
+            _ => {},
+        },
+    }
+}
+
+priv fn mmh_refresh_open_session_machine_slots(mut st: MekModState) {
+    if !st.ui.has_active_session {
+        return
+    }
+    if st.ui.active_screen_ref is .Some(scr) {
+        mmh_pull_active_machine_slots(mut st, scr, false)
+    }
+}
+
+priv fn mmh_pull_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
+    mmh_pull_active_machine_slots(mut st, scr, true)
+    match scr {
+        .Core(sid) => {
+            let lanes: u8 = if sid == .Factory { st.ui.active_session_lanes } else { 0u8 }
+            mek_sync_player_inv_into_session(mut st.ui.active_session, sid, lanes, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+        },
+        .Ext(ek) => match ek {
+            .ThermoelectricBoiler => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 0u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
+            .ThermalEvaporation => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 4u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
+            .InductionMatrix => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 2u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
+            .Sps => mmh_sync_player_inv_to_ext(mut st.ui.active_session, 0u16, st.ui.player_inv_keys, st.ui.player_inv_amounts),
+            .FormulaicAssemblicator => mmh_sync_player_inv_to_ext(mut st.ui.active_session, MSE_ASM_SLOT_PLAYER_START, st.ui.player_inv_keys, st.ui.player_inv_amounts),
+            .Teleporter | .PortableTeleporter | .QuantumEntangloporter | .LogisticalSorter => {
+                mmh_sync_player_inv_to_ext(mut st.ui.active_session, 1u16, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+            },
+            .ModificationStation => {
+                mmh_sync_player_inv_to_ext(mut st.ui.active_session, 2u16, st.ui.player_inv_keys, st.ui.player_inv_amounts)
+            },
+            .Robit => mmh_sync_player_inv_to_ext(mut st.ui.active_session, MSE_ROBIT_SLOT_PLAYER_START, st.ui.player_inv_keys, st.ui.player_inv_amounts),
         },
     }
 }

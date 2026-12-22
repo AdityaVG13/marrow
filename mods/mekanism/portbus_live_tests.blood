@@ -836,3 +836,133 @@ test "mek_portbus_player_inv_sync_and_slot_clicks" {
     }
     assert marrow.stack_handle_is_empty(mpbt_sim_player_cursor(sim, pid))
 }
+
+test "mek_f5_canonical_xxh64_bridge_top_nibble_zero_and_storage_transfer" {
+    // 1. mhk_port_to_res_key folds raw 64-bit XXH64 with top nibble 0x0 and preserves meta_id.
+    let raw_top0: u64 = 0x0ABC_DEF0_1234_5678u64
+    let want_id28: u32 = content.canonical_fold_id28(raw_top0)
+    assert mhk_port_to_res_key(raw_top0, 0u32) == resource.key_new(.Item, want_id28, 0u32)
+    assert mhk_port_to_res_key(raw_top0, 42u32) == resource.key_new(.Item, want_id28, 42u32)
+    let raw_top_f: u64 = 0xF123_4567_89AB_CDEFu64
+    assert mhk_port_to_res_key(raw_top_f, 9u32) == resource.key_new(.Item, content.canonical_fold_id28(raw_top_f), 9u32)
+    // Folded keys (with or without matching meta_id) and wrong-domain fluid keys remain intact.
+    let folded_meta: resource.ResourceKey = mpbt_item_key(201u32, 42u32)
+    assert mhk_port_to_res_key(folded_meta.bits, 42u32) == folded_meta
+    assert mhk_port_to_res_key(mpbt_item_key(201u32, 0u32).bits, 0u32) == mpbt_item_key(201u32, 0u32)
+    assert mhk_port_to_res_key(fluid_key(FLUID_WATER).bits, 0u32) == fluid_key(FLUID_WATER)
+
+    // 2. mhk_stack_handle_to_slot does not leak low 32 bits of raw XXH64 into meta_id when aux_val == 0.
+    let ss_raw: storage.SlotStack = mhk_stack_handle_to_slot(marrow.StackHandle {
+        key: resource.key_from_bits(raw_top0),
+        amount: 4i64,
+        aux_val: 0u64,
+    })
+    assert ss_raw.item_hash == raw_top0 && ss_raw.meta_id == 0u32
+
+    // 3. mhk_slot_stack_to_handle emits canonical 64-bit XXH64 for known items and preserves synthetic folded keys.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let live: MekLiveState = MekLiveState.new()
+    let steel_folded: u64 = recipe_mek_key("ingot_steel")
+    let steel_raw: u64 = content.id_hash(MEK_NS, "ingot_steel")
+    let sh_steel: marrow.StackHandle = mhk_slot_stack_to_handle(mut live.state, storage.SlotStack.new(steel_folded, 3i32, 64i32, 0u32))
+    assert sh_steel.key.bits == steel_raw && sh_steel.amount == 3i64 && sh_steel.aux_val == 0u64
+    let sh_synth: marrow.StackHandle = mhk_slot_stack_to_handle(mut live.state, storage.SlotStack.new(folded_meta.bits, 2i32, 64i32, 42u32))
+    assert sh_synth.key.bits == folded_meta.bits && sh_synth.aux_val == 42u64
+
+    // 4. PortBus push & transporter relay emit canonical 64-bit XXH64 for folded recipe keys.
+    assert MekLiveState.place_block(mut live, "mekanism:energized_smelter", 0i32, 0i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 1i32, 64i32, 0i32)
+    assert resource.Inventory.insert_at(mut live.state.machines.output_inv[0u64], 0u64, resource.key_from_bits(steel_folded), 6i64, false) == 6i64
+    assert marrow.sim_port_register_full(
+        sim,
+        marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM),
+        MPBT_SLOT_NEIGHBOR,
+        marrow.PORT_ACCESS_INSERT,
+        0u64,
+        0u32,
+        0i64,
+        64i64,
+        0u32,
+    )
+
+    // 5. Vanilla chest storage_transfer delivery via mhk_relay_transporter_item (with partial-fit rollback).
+    assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 10i32, 64i32, 0i32)
+    let .Some(tx_chest) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(10i32, 64i32, 0i32)) else { assert false; return }
+    assert TransmitterGrid.set_face_mode(mut live.state.transmitters, tx_chest, graph.DIR_WEST, TX_FACE_PULL)
+    assert TransmitterGrid.set_face_mode(mut live.state.transmitters, tx_chest, graph.DIR_EAST, TX_FACE_PUSH)
+    let copper: resource.ResourceKey = mpbt_item_key(103u32, 0u32)
+    assert marrow.sim_port_register_full(
+        sim,
+        marrow.port_endpoint_key(0i32, 9i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM),
+        MPBT_SLOT_NEIGHBOR,
+        marrow.PORT_ACCESS_BOTH,
+        copper.bits,
+        0u32,
+        10i64,
+        64i64,
+        0u32,
+    )
+    // Chest at (11, 64, 0) accepts up to 4 items on WEST face (1 slot, limit 4).
+    marrow.sim_add_storage_port(sim, 0i32, 11i32, 64i32, 0i32, prim.FACE_BIT_WEST, MEK_PORT_MASK_ITEM, 1u64, 4i64)
+
+    // 6. Direct machine -> transporter -> vanilla chest storage_transfer with TX_FACE_PULL.
+    assert MekLiveState.place_block(mut live, "mekanism:energized_smelter", 0i32, 20i32, 64i32, 0i32)
+    assert MekLiveState.place_block(mut live, "mekanism:basic_logistical_transporter", 0i32, 21i32, 64i32, 0i32)
+    let .Some(tx_mchest) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(21i32, 64i32, 0i32)) else { assert false; return }
+    assert TransmitterGrid.set_face_mode(mut live.state.transmitters, tx_mchest, graph.DIR_WEST, TX_FACE_PULL)
+    assert TransmitterGrid.set_face_mode(mut live.state.transmitters, tx_mchest, graph.DIR_EAST, TX_FACE_PUSH)
+    assert resource.Inventory.insert_at(mut live.state.machines.output_inv[1u64], 0u64, copper, 7i64, false) == 7i64
+    marrow.sim_add_storage_port(sim, 0i32, 22i32, 64i32, 0i32, prim.FACE_BIT_WEST, MEK_PORT_MASK_ITEM, 1u64, 64i64)
+
+    marrow.sim_set_active_mod_slot(sim, MPBT_SLOT_MEK)
+    provide { marrow.SimHostV2(sim) } {
+        let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+        let _: u32 = MekLiveState.step_port_bus(mut live)
+    }
+    // Basic LogisticalTransporter rate limit is 1 item/tick, with canonical 64-bit XXH64 hash.
+    let steel_tick1: marrow.PortView = mpbt_expect_port(sim, 0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert steel_tick1.amount == 1i64 && steel_tick1.resource_hash == steel_raw
+
+    let stp: u32 = 0u32
+    while stp < 8u32 {
+        provide { marrow.SimHostV2(sim) } {
+            let _: u32 = MekLiveState.step_port_bus(mut live)
+        }
+        stp += 1u32
+    }
+
+    let steel_sink: marrow.PortView = mpbt_expect_port(sim, 0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert steel_sink.amount == 6i64 && steel_sink.resource_hash == steel_raw
+    assert resource.Inventory.get(live.state.machines.output_inv[0u64], 0u64).amount == 0i64
+
+    let copper_src: marrow.PortView = mpbt_expect_port(sim, 0i32, 9i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    assert copper_src.amount == 6i64
+    let (chest1_amt, chest2_amt): (i64, i64) = std.sync.Shared.with_mutex<marrow.SimState, (i64, i64)>(
+        sim,
+        |mut s: marrow.SimState| -> (i64, i64) {
+            (
+                resource.Inventory.count_of(s.storage_ports[0u64].inv, copper, false),
+                resource.Inventory.count_of(s.storage_ports[1u64].inv, copper, false),
+            )
+        },
+    )
+    assert chest1_amt == 4i64
+    assert chest2_amt == 7i64 && resource.Inventory.get(live.state.machines.output_inv[1u64], 0u64).amount == 0i64
+
+    // 7. mhk_relay_transporter_item never pushes wrong-domain fluid key into a storage_transfer chest.
+    let .Some(tx_c) = TransmitterGrid.node_at(live.state.transmitters, 0i32, graph.pack_pos(10i32, 64i32, 0i32)) else { assert false; return }
+    marrow.sim_add_storage_port(sim, 0i32, 10i32, 65i32, 0i32, prim.FACE_BIT_DOWN, 0xFFu8, 1u64, 64i64)
+    let bad_view: marrow.PortView = marrow.port_view_empty()
+    bad_view.present = true
+    bad_view.face = mesh.FACE_EAST
+    bad_view.domain = marrow.PORT_DOMAIN_ITEM
+    bad_view.access = marrow.PORT_ACCESS_BOTH
+    bad_view.owner_mod_slot = MPBT_SLOT_NEIGHBOR
+    bad_view.resource_hash = fluid_key(FLUID_WATER).bits
+    bad_view.amount = 5i64
+    bad_view.capacity = 64i64
+    provide { marrow.SimHostV2(sim) } {
+        assert !mhk_relay_transporter_item(mut live.state, tx_c, world_pool.DimPos.new(0i32, 9i32, 64i32, 0i32), bad_view, 5i64)
+    }
+}

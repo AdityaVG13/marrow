@@ -1625,3 +1625,88 @@ test "mek_on_world_load preserves all 7 MTLV companion pools and clears stale ro
     assert loaded.cardboard_boxes.len() == 0u64
     assert loaded.robit_aux.len() == 0u64
 }
+
+test "mek_f5_default_ports_tx_pull_raw_infusant_and_session_refresh" {
+    let st: MekModState = MekModState.new()
+    mmh_ensure_recipes(mut st)
+
+    // 1. Default machine side_cfg and ports expose item/fluid/chem/energy masks + EAST output face.
+    assert mek_on_block_place(mut st, "mekanism:enrichment_chamber", 0i32, 0i32, 64i32, 0i32)
+    let .Some(enr_idx) = find_machine_at(st, 0i32, 64i32, 0i32) else { assert false; return }
+    assert get_side_mode(st.machines.side_cfg[enr_idx], world_pool.FACE_EAST) == .Output
+    assert get_side_mode(st.machines.side_cfg[enr_idx], world_pool.FACE_WEST) == .Input
+    assert get_side_mode(st.machines.side_cfg[enr_idx], world_pool.FACE_NORTH) == .Input
+    let .Some((_, enr_h)) = find_block_at(st, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(enr_d) = world_pool.WorldPool.dense_of(st.world_pool, enr_h) else { assert false; return }
+    assert world_pool.SidePortTable.get_kind_mask(st.ports, enr_d, world_pool.FACE_EAST) == MEK_PORT_MASK_ALL
+    assert world_pool.SidePortTable.get_mode(st.ports, enr_d, world_pool.FACE_EAST) == .Output
+
+    // Non-generator EAST output face does not dump FE into an adjacent UniversalCable.
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 0i32)
+    st.machines.energy[enr_idx] = 4_000i64
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    mek_step_port_transfers(mut st)
+    assert st.machines.energy[enr_idx] == 4_000i64
+
+    // 2. HeatGen defaults to InputOutput on all faces, exports FE, and never pulls FE back from a cable.
+    assert mek_on_block_place(mut st, "mekanismgenerators:heat_generator", 0i32, 0i32, 64i32, 10i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_universal_cable", 0i32, 1i32, 64i32, 10i32)
+    let .Some(hg_idx) = find_machine_at(st, 0i32, 64i32, 10i32) else { assert false; return }
+    assert get_side_mode(st.machines.side_cfg[hg_idx], world_pool.FACE_EAST) == .InputOutput
+    st.machines.energy[hg_idx] = 1_000i64
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    mek_step_port_transfers(mut st)
+    mek_step_port_transfers(mut st)
+    assert st.machines.energy[hg_idx] == 0i64
+
+    // 3. TX_FACE_PULL LogisticalTransporter pulls from an adjacent machine's .Input face output_inv.
+    assert mek_on_block_place(mut st, "mekanism:energized_smelter", 0i32, 10i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:ultimate_logistical_transporter", 0i32, 10i32, 64i32, -1i32)
+    assert mek_on_block_place(mut st, "mekanism:crusher", 0i32, 10i32, 64i32, -2i32)
+    let .Some(sm_idx) = find_machine_at(st, 10i32, 64i32, 0i32) else { assert false; return }
+    let .Some(cr_idx) = find_machine_at(st, 10i32, 64i32, -2i32) else { assert false; return }
+    let .Some(tx_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(10i32, 64i32, -1i32)) else { assert false; return }
+    let iron_ingot: resource.ResourceKey = recipe_item_key(MC_NS, "iron_ingot")
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[sm_idx], 0u64, recipe_item_key(MC_NS, "iron_ore"), 3i64, false) == 3i64
+    assert resource.Inventory.insert_at(mut st.machines.output_inv[sm_idx], 0u64, iron_ingot, 5i64, false) == 5i64
+    // With default TX_FACE_NORMAL facing smelter's NORTH (.Input), nothing is pulled.
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    mek_step_port_transfers(mut st)
+    assert resource.Inventory.get(st.machines.output_inv[sm_idx], 0u64).amount == 5i64
+    // Setting transporter's SOUTH face to TX_FACE_PULL extracts output_inv without touching input_inv.
+    assert TransmitterGrid.set_face_mode(mut st.transmitters, tx_n, graph.DIR_SOUTH, TX_FACE_PULL)
+    let tk: u32 = 0u32
+    while tk < 10u32 {
+        mek_on_server_tick(mut st)
+        tk += 1u32
+    }
+    assert resource.Inventory.get(st.machines.output_inv[sm_idx], 0u64).amount == 0i64
+    assert resource.Inventory.get(st.machines.input_inv[sm_idx], 0u64).amount == 3i64
+    assert resource.Inventory.count_of(st.machines.input_inv[cr_idx], iron_ingot, false) == 5i64
+
+    // 4. Raw 64-bit XXH64 infusant and input work in MetallurgicInfuser via mmh_step_live_machines_pre + tick.
+    assert mek_on_block_place(mut st, "mekanism:metallurgic_infuser", 0i32, 20i32, 64i32, 0i32)
+    let .Some(inf_idx) = find_machine_at(st, 20i32, 64i32, 0i32) else { assert false; return }
+    st.machines.energy[inf_idx] = 10_000i64
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[inf_idx], 0u64, resource.key_from_bits(content.id_hash(MC_NS, "iron_ingot")), 1i64, false) == 1i64
+    assert resource.Inventory.insert_at(mut st.machines.input_inv[inf_idx], MMH_SLOT_EXTRA, resource.key_from_bits(content.id_hash(MC_NS, "redstone")), 1i64, false) == 1i64
+    mmh_step_live_machines_pre(mut st.machines, st.recipe_index.index)
+    assert resource.Inventory.get(st.machines.input_inv[inf_idx], MMH_SLOT_EXTRA).amount == 0i64
+    assert st.machines.chem_in_key[inf_idx] == chemical_key(CHEM_REDSTONE).bits && st.machines.chem_in_mb[inf_idx] == 10i64
+
+    // 5. Open machine session refreshes newly crafted outputs on mek_on_server_tick without clobbering carried.
+    st.ui.active_player_id = 1u64
+    assert on_block_interact_ex(mut st, 1u64, 0i32, 20.5f64, 64.0f64, 0.5f64, 0i32, 20i32, 64i32, 0i32).is_some()
+    let (_, _, out_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(.MetallurgicInfuser)
+    let .Some(out_slot) = out_opt else { assert false; return }
+    let cursor_key: u64 = item_key(999u32).bits
+    st.ui.active_session.carried = storage.SlotStack.new(cursor_key, 7i32, 64i32, 0u32)
+    let ti: u32 = 0u32
+    while ti < 205u32 {
+        mek_on_server_tick(mut st)
+        ti += 1u32
+    }
+    let out_ss: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, out_slot)
+    assert out_ss.item_hash == recipe_mek_key("alloy_infused") && out_ss.count == 1i32
+    assert st.ui.active_session.carried.item_hash == cursor_key && st.ui.active_session.carried.count == 7i32
+}
