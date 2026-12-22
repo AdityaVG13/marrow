@@ -1,0 +1,288 @@
+namespace progress
+
+/// Visual border style used when displaying an advancement or quest node.
+@derive(Copy, Eq)
+pub enum AdvFrame {
+    /// Standard square frame for routine progression steps.
+    Task,
+    /// Rounded frame for notable mid-tier goals.
+    Goal,
+    /// Ornate spiked frame for difficult or endgame challenges.
+    Challenge,
+}
+
+/// Rule governing how many criteria bits must be granted to complete an `AdvNode`.
+@derive(Copy, Eq)
+pub enum ReqMode {
+    /// Every criterion bit in `0..criteria_count` must be set.
+    All,
+    /// At least one criterion bit in `0..criteria_count` must be set.
+    Any,
+}
+
+/// Immutable definition of a single advancement or quest node inside an `AdvTree`.
+@derive(Copy, Eq)
+pub struct AdvNode {
+    /// Dense numeric identifier assigned to this advancement or quest node.
+    pub id: u32,
+    /// Stable 64-bit hash of the canonical resource identifier (for example `namespace:path`).
+    pub id_hash: u64,
+    /// Number of active parent node indices stored in `parents[0..parent_count]` (`0..=4`).
+    pub parent_count: u8,
+    /// Up to four parent node indices in the owning `AdvTree` (unused tail entries are `0`).
+    pub parents: [u32; 4],
+    /// Number of criteria bits required by this node (valid range `1..=64`).
+    pub criteria_count: u8,
+    /// Whether all criteria (`ReqMode.All`) or any single criterion (`ReqMode.Any`) completes the node.
+    pub req_mode: ReqMode,
+    /// Display frame style used by advancement and quest renderers.
+    pub frame: AdvFrame,
+    /// Registry item identifier displayed as the node icon.
+    pub icon_item: u32,
+    /// Experience points awarded when the node's reward is claimed.
+    pub xp_reward: u32,
+    /// When `true`, the node stays hidden until its parents are done or the node itself is done.
+    pub hidden_until_parent: bool,
+    /// When `true`, transitioning `incomplete -> complete` pushes this node onto the toast queue.
+    pub show_toast: bool,
+    /// When `true`, completing this node is eligible for chat announcement.
+    pub announce_chat: bool,
+    /// Quest chapter or advancement tab grouping identifier.
+    pub chapter_id: u16,
+    /// Signed horizontal layout coordinate inside the chapter or tab.
+    pub pos_x: i16,
+    /// Signed vertical layout coordinate inside the chapter or tab.
+    pub pos_y: i16,
+}
+
+/// Flat-storage directed acyclic graph of advancement and quest `AdvNode` definitions.
+pub struct AdvTree {
+    /// Dense node table indexed by `node_idx: u32`.
+    pub nodes: Vec<AdvNode>,
+}
+
+/// Creates a default `AdvFrame.Task` root node with `ReqMode.All` and toasts enabled.
+pub fn AdvNode.task(id: u32, id_hash: u64, criteria_count: u8) -> AdvNode {
+    AdvNode {
+        id: id,
+        id_hash: id_hash,
+        parent_count: 0u8,
+        parents: [0u32; 4],
+        criteria_count: criteria_count,
+        req_mode: .All,
+        frame: .Task,
+        icon_item: 0u32,
+        xp_reward: 0u32,
+        hidden_until_parent: false,
+        show_toast: true,
+        announce_chat: false,
+        chapter_id: 0u16,
+        pos_x: 0i16,
+        pos_y: 0i16,
+    }
+}
+
+/// Creates an empty `AdvTree`.
+pub fn AdvTree.new() -> AdvTree {
+    AdvTree { nodes: Vec.new<AdvNode>() }
+}
+
+/// Creates an empty `AdvTree` with pre-allocated capacity for `cap` nodes.
+pub fn AdvTree.with_capacity(cap: u64) -> AdvTree {
+    AdvTree { nodes: Vec.with_capacity<AdvNode>(cap) }
+}
+
+/// Returns the number of nodes registered in `tree`.
+pub fn AdvTree.len(tree: AdvTree) -> u64 {
+    tree.nodes.len()
+}
+
+/// Returns `true` when `tree` contains no nodes.
+pub fn AdvTree.is_empty(tree: AdvTree) -> bool {
+    tree.nodes.len() == 0u64
+}
+
+/// Appends `node` to `tree` and returns its dense `node_idx`.
+pub fn AdvTree.add(mut tree: AdvTree, node: AdvNode) -> u32 {
+    let idx: u32 = tree.nodes.len().to_u32()
+    tree.nodes.push(node)
+    idx
+}
+
+/// Returns the node at `node_idx`, or `.None` when `node_idx` is out of bounds.
+pub fn AdvTree.get(tree: AdvTree, node_idx: u32) -> Option<AdvNode> {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() {
+        return .None
+    }
+    .Some(tree.nodes[idx])
+}
+
+/// Returns the first `node_idx` whose `AdvNode.id` matches `id`, or `.None`.
+pub fn AdvTree.find_by_id(tree: AdvTree, id: u32) -> Option<u32> {
+    let n: u64 = tree.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if tree.nodes[i].id == id {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the first `node_idx` whose `AdvNode.id_hash` matches `id_hash`, or `.None`.
+pub fn AdvTree.find_by_hash(tree: AdvTree, id_hash: u64) -> Option<u32> {
+    let n: u64 = tree.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if tree.nodes[i].id_hash == id_hash {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Computes a deterministic Kahn topological ordering of `tree` using flat CSR adjacency.
+///
+/// Parents always precede their children. Returns `.None` if any node has `parent_count > 4`,
+/// references an out-of-bounds parent index, or participates in a dependency cycle.
+pub fn AdvTree.topo_order(tree: AdvTree) -> Option<Vec<u32>> {
+    let n: u64 = tree.nodes.len()
+    if n == 0u64 {
+        return .Some(Vec.new<u32>())
+    }
+    let in_deg: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let out_deg: Vec<u32> = Vec.filled<u32>(n, 0u32)
+
+    let i: u64 = 0u64
+    while i < n {
+        let node: AdvNode = tree.nodes[i]
+        let pc: u64 = node.parent_count.to_u64()
+        if pc > MAX_PARENTS {
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < pc {
+            let p: u64 = node.parents[k].to_u64()
+            if p >= n {
+                return .None
+            }
+            in_deg[i] = in_deg[i] + 1u32
+            out_deg[p] = out_deg[p] + 1u32
+            k += 1u64
+        }
+        i += 1u64
+    }
+
+    let offsets: Vec<u64> = Vec.filled<u64>(n + 1u64, 0u64)
+    let cursor: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let running: u64 = 0u64
+    i = 0u64
+    while i < n {
+        offsets[i] = running
+        cursor[i] = running
+        running += out_deg[i].to_u64()
+        i += 1u64
+    }
+    offsets[n] = running
+
+    let edges: Vec<u32> = Vec.filled<u32>(running, 0u32)
+    i = 0u64
+    while i < n {
+        let node: AdvNode = tree.nodes[i]
+        let pc: u64 = node.parent_count.to_u64()
+        let k: u64 = 0u64
+        while k < pc {
+            let p: u64 = node.parents[k].to_u64()
+            let slot: u64 = cursor[p]
+            edges[slot] = i.to_u32()
+            cursor[p] = slot + 1u64
+            k += 1u64
+        }
+        i += 1u64
+    }
+
+    let queue: Vec<u32> = Vec.with_capacity<u32>(n)
+    i = 0u64
+    while i < n {
+        if in_deg[i] == 0u32 {
+            queue.push(i.to_u32())
+        }
+        i += 1u64
+    }
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head += 1u64
+        let edge_idx: u64 = offsets[cur]
+        let edge_end: u64 = offsets[cur + 1u64]
+        while edge_idx < edge_end {
+            let child: u64 = edges[edge_idx].to_u64()
+            let rem: u32 = in_deg[child] - 1u32
+            in_deg[child] = rem
+            if rem == 0u32 {
+                queue.push(child.to_u32())
+            }
+            edge_idx += 1u64
+        }
+    }
+
+    if queue.len() != n {
+        return .None
+    }
+    .Some(move queue)
+}
+
+/// Returns `true` when `tree` is a valid acyclic DAG using Kahn's algorithm.
+///
+/// Rejects cycles (including self-loops), `parent_count > 4`, and out-of-bounds parent indices.
+pub fn AdvTree.validate_acyclic(tree: AdvTree) -> bool {
+    AdvTree.topo_order(tree).is_some()
+}
+
+/// Returns `true` when `node_idx` exists and all of its declared parent nodes are complete.
+///
+/// Zero-allocation. Root nodes (`parent_count == 0`) are always unlocked. Out-of-bounds node
+/// indices, `parent_count > 4`, or parents outside `done_bits` return `false`.
+pub fn is_unlocked(tree: AdvTree, done_bits: [u8], node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    let node: AdvNode = tree.nodes[idx]
+    let pc: u64 = node.parent_count.to_u64()
+    if pc > MAX_PARENTS {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < pc {
+        let p: u64 = node.parents[k].to_u64()
+        if p >= done_bits.len() || done_bits[p] == 0u8 {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `node_idx` should be displayed given per-node completion flags `done_bits`.
+///
+/// Zero-allocation. Non-hidden nodes are visible whenever `node_idx` is in bounds. Nodes with
+/// `hidden_until_parent` set become visible once already complete or once `is_unlocked` is `true`.
+pub fn is_visible(tree: AdvTree, done_bits: [u8], node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() {
+        return false
+    }
+    let node: AdvNode = tree.nodes[idx]
+    if !node.hidden_until_parent {
+        return true
+    }
+    if idx < done_bits.len() && done_bits[idx] != 0u8 {
+        return true
+    }
+    is_unlocked(tree, done_bits, node_idx)
+}

@@ -27,43 +27,44 @@ const ROUTES: RouteSpec[] = [
   {
     url: "/",
     outFile: "index.html",
-    title: "Marrow — Stop staring at loading bars.",
-    description: "Marrow fuses your Blood mods into one memory-mapped .clot — one binary, zero Mixin, Minecraft 1.7.10 to 26.1.2.",
-    ogImage: "/media/rtx-sunset-comp.webp",
+    title: "Marrow — The modern mod loader for Minecraft.",
+    description:
+      "Instant startup, higher frame rates, and live reload on save. Built in Blood — write a mod once and run it across 1.7.10, 1.21.1, and 26.1.2.",
+    ogImage: "/media/bloodstream-poster.webp",
   },
   {
     url: "/docs",
     outFile: "docs/index.html",
     title: "Docs — Marrow",
-    description: "Quickstart guides for building capability-safe, sub-second hot-reloading Minecraft mods in Blood.",
-    ogImage: "/media/rtx-sunset-solas.webp",
+    description: "Build, test, and run fast Minecraft mods written in Blood.",
+    ogImage: "/media/bloodstream-poster.webp",
   },
   ...DOC_PAGES.map((doc) => ({
     url: `/docs/${doc.slug}`,
     outFile: `docs/${doc.slug}/index.html`,
     title: `${doc.title} — Marrow Docs`,
     description: doc.summary,
-    ogImage: "/media/rtx-sunset-comp.webp",
+    ogImage: "/media/bloodstream-poster.webp",
   })),
   {
     url: "/api",
     outFile: "api/index.html",
-    title: "SDK Reference — Marrow",
-    description: "Searchable API reference for Marrow's 5-service Blood SDK (Host, Ui, Gpu, Sim, SimHost) and Tier 0–2 packages.",
+    title: "API Reference — Marrow",
+    description: "Searchable API reference for Marrow's Blood SDK and runtime packages.",
     ogImage: "/media/rtx-drawer.webp",
   },
   {
     url: "/playground",
     outFile: "playground/index.html",
     title: "Playground — Marrow",
-    description: "Interactive .clot section inspector, marrow.blood manifest editor, and live generated_dispatch.blood emitter.",
-    ogImage: "/media/rtx-sweep-diagonal.webp",
+    description: "Inspect .clot sections and edit marrow.blood manifests.",
+    ogImage: "/media/rtx-sunset-solas.webp",
   },
   {
     url: "/404",
     outFile: "404.html",
     title: "Not Found — Marrow",
-    description: "This chunk hasn't generated yet.",
+    description: "Page not found.",
     ogImage: "/media/rtx-night-solas.webp",
   },
 ];
@@ -74,23 +75,18 @@ function escapeAttr(s: string): string {
 
 function buildLlmsTxt(): string {
   const docsList = DOC_PAGES.map((d) => `- [${d.title}](${ORIGIN}/docs/${d.slug}): ${d.summary}`).join("\n");
-  const pkgList = API_PACKAGES.map((p) => `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols, ${p.origin}): ${p.summary}`).join("\n");
+  const pkgList = API_PACKAGES.map((p) => `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols): ${p.summary}`).join("\n");
   return `# Marrow (${ORIGIN})
 
-> Bare-metal, capability-safe Minecraft mod loader, fused pack compiler, and agent-first headless driver written in Blood. One native core and a thin Java host run the same Blood mods across Minecraft 1.7.10, 1.21.1, and 26.1.2 on Windows, macOS, and Linux.
+> Standalone mod loader for vanilla Minecraft 1.7.10, 1.21.1, and 26.1.2. No Forge, NeoForge, Fabric, or Mixin required. Instant startup, higher frame rates, and live reload on save.
 
-## Public Vocabulary
-- **Marrow**: The loader, CLI (\`marrow\`), public Blood SDK (\`namespace marrow\`), and 10-function C ABI (\`marrow_*\`).
-- **Bloodstream**: Flagship shader mod delivering 30 \`.blood\` shader packs across 1.7.10, 1.21.1, and 26.1.2.
-- **\`.clot\`**: Immutable, BLAKE3-256 verified, 64-byte-aligned, \`mmap\`-mounted fused pack image.
-- **\`.marrow\` / \`marrow.blood\` / \`marrow.lock\`**: Single mod artifact, declarative manifest, and deterministic lockfile.
-
-## 5-Service Public SDK (\`marrow/sdk\`)
-1. \`Host\` — frame, time, position, input, command ring, zero-copy messaging, assets, config, logging, mod lifecycle.
-2. \`Ui\` — 8 immediate-mode SDF primitives (panel, tab, button, slider, toggle, text, input, plot); every call emits a semantic UI tree node.
-3. \`Gpu\` — viewport, FOV, detached camera, shader pack switching, uniform knobs, rain, time01.
+## Public SDK (\`marrow/sdk\`)
+Four runtime services plus the \`SimHost\` test layer:
+1. \`Host\` — frame, time, position (\`Vec3d\`), input, commands, messaging, assets, config, logging, mod lifecycle.
+2. \`Ui\` — 8 immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) emitting a semantic UI tree.
+3. \`Gpu\` — viewport, FOV, camera override, shader pack switching, uniform knobs, rain, time01.
 4. \`Sim\` — seed, block read/write, chunk column & ore emission, SoA MachineWorld factory nodes.
-5. \`SimHost\` — deterministic in-memory test host implementing Host, Ui, Gpu, and Sim with zero JVM.
+5. \`SimHost\` — deterministic in-memory test layer implementing Host, Ui, Gpu, and Sim without a JVM.
 
 ## Guides
 ${docsList}
@@ -98,14 +94,13 @@ ${docsList}
 ## Packages (${API_ITEMS.length} documented items)
 ${pkgList}
 
-## Verified Measurements (Ryzen 9 9950X3D + RTX 5070 Ti, Apple M4 Air)
-- Blood incremental \`--dev\` hot-reload build: 315 ms (cold \`--opt=2\`: 0.99 s; full \`bshader_core\` 10,923 LOC: 1.42 s, 796.5 KiB).
-- Java 25 FFM \`critical(false)\`: 13.3 ns/call (3-pointer HostFrame crossing: 17.0 ns/call). Java 21 LWJGL \`JNI.invokePPPI\`: 22.2 ns/call.
-- 1 MiB \`.clot\` \`mmap\` (\`MapViewOfFile\`): 18.2 us (0.018 ms).
-- Warm 200-mod Marrow boot target (modeled until receipt): < 1 ms loader mount / ~3.8-12 ms with GPU upload.
-- Real PrismLauncher startup baselines: Bloodstream 1.21.1 (5 JARs) 15.19 s title (shader prewarm 39.5 ms); Distantly Optimized 26.1.2 (26 JARs) 24.0 s; IE-Expert-GTNH 1.7.10 (151 JARs) 46.00 s; ATM10: To the Sky 1.21.1 (330 JARs) 45.80 s title + 33.56 s world = 79.36 s; Enigmatica 2: Expert 1.12.2 (273 JARs) 95.00 s.
-- RTX 5070 Ti 1080p rd=12 (4-mod stack): Comp. Reimagined 910.3 vs Iris 400.8 FPS (2.27x); 3440x1440 rd=12: 473.9 vs 174.2 FPS (2.72x).
-- Apple M4 Air 1080p rd=12 (fanless, cool idle): Comp. Reimagined 158.4 vs Iris 57.2 FPS (2.8x); 30/30 top packs run vs Iris 15/30; 58.7 KiB zipped vs 77.8 MB (1,294x smaller). Caveat: on #09 Mellow sustained v3 M4, Iris was 77.6 vs 59.9 FPS (0.77x).
+## Verified Measurements
+- Native CLI (\`marrow.exe\`, 922.6 KiB, Windows x64): 200-mod fuse 0.57 ms (36.5 KiB \`.clot\`), warm \`.clot\` mmap 32.6 us (+21.1 us BLAKE3), asset lookup 11.6 ns, incremental hot reload 292 ms, 10k-node SoA tick 28.8 us (0 B alloc, 7,500 edges) vs OpenJDK 25 HashMap<Long, BlockEntity> 393.3 us (246.2 KB/tick, 10,256 edges; direct-ref OOP 166.4 us, 0.8 B/tick).
+- RTX 5070 Ti 1080p rd=12 (vs Iris on legacy MC 1.21.1 baseline): MakeUp UltraFast 1,212.3 vs 750.9 FPS (1.61x), Comp. Reimagined 910.3 vs 400.8 FPS (2.27x), Comp. Unbound 892.2 vs 365.4 FPS (2.44x), BSL 807.2 vs 441.6 FPS (1.83x).
+- RTX 5070 Ti 3440x1440 rd=12 (3440x1421 actual framebuffer): MakeUp UltraFast 665.7 vs 271.4 FPS (2.45x), Comp. Reimagined 473.9 vs 174.2 FPS (2.72x), Comp. Unbound 463.7 vs 166.9 FPS (2.78x), BSL 430.8 vs 196.2 FPS (2.20x).
+- Apple M4 Air 1080p rd=12 (fanless, cool idle): Comp. Reimagined 158.4 vs 57.2 FPS (2.77x); 30/30 top packs run vs Iris 15/30 on macOS OpenGL 4.1. Caveat: on sustained 2560x1664 Mellow, Iris led 77.6 vs 59.9 FPS (0.77x).
+- PrismLauncher startup logs: Bloodstream 1.21.1 (5 JARs) 15.19 s title; Distantly Optimized 26.1.2 (24 JARs + 179 nested) 24.00 s; IE-Expert-GTNH 1.7.10 (146 JARs) 40.19 s FML; ATM10: Sky 1.21.1 (329 JARs) 45.80 s title / 79.36 s in-game; Enigmatica 2: Expert 1.12.2 (271 JARs) 96.12 s.
+- Loader size on disk: marrow-agent.jar 42.2 KiB vs Fabric+API+Iris+Sodium 10.53 MiB vs NeoForge+Iris+Sodium 18.27 MiB.
 
 ## Routes
 - ${ORIGIN}/
@@ -135,7 +130,7 @@ async function main() {
   for (const route of ROUTES) {
     const appHtml = render(route.url);
     const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + route.url;
-    const ogImg = ORIGIN + (route.ogImage ?? "/media/rtx-sunset-comp.webp");
+    const ogImg = ORIGIN + (route.ogImage ?? "/media/bloodstream-poster.webp");
     const metaTags = [
       `<link rel="canonical" href="${escapeAttr(canonical)}" />`,
       `<meta property="og:type" content="website" />`,
@@ -164,7 +159,6 @@ async function main() {
 
   await rm(SSR_DIR, { recursive: true, force: true });
 
-  // Verify dist assets
   const demo = Bun.file(join(DIST_DIR, "media", "bloodstream-demo.mp4"));
   if (!(await demo.exists())) {
     throw new Error("Missing required dist/media/bloodstream-demo.mp4!");

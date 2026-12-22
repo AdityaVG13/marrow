@@ -1,0 +1,574 @@
+namespace progress
+
+priv fn make_node(
+    id: u32,
+    parent_count: u8,
+    parents: [u32; 4],
+    criteria_count: u8,
+    req_mode: ReqMode,
+    frame: AdvFrame,
+) -> AdvNode {
+    AdvNode {
+        id: id,
+        id_hash: mix_u64(id.to_u64() + 1u64),
+        parent_count: parent_count,
+        parents: parents,
+        criteria_count: criteria_count,
+        req_mode: req_mode,
+        frame: frame,
+        icon_item: id + 100u32,
+        xp_reward: id * 10u32,
+        hidden_until_parent: false,
+        show_toast: true,
+        announce_chat: frame == .Challenge,
+        chapter_id: 1u16,
+        pos_x: (id * 2u32).to_i16(),
+        pos_y: id.to_i16(),
+    }
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn must_decode(raw: [u8], max_bytes: u32) -> (PlayerProgress, StatTable) {
+    let res: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress(raw, max_bytes)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            (PlayerProgress.new(0u64), StatTable.new())
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_probe(
+    tree: AdvTree,
+    done_bits: [u8],
+    stats: StatTable,
+    hit_key: u64,
+    miss_key: u64,
+    zero_key: u64,
+) -> i64 {
+    let acc: i64 = 0i64
+    let i: u32 = 0u32
+    while i.to_u64() < tree.len() {
+        if is_unlocked(tree, done_bits, i) {
+            acc += 1i64
+        }
+        if is_visible(tree, done_bits, i) {
+            acc += 10i64
+        }
+        i += 1u32
+    }
+    if is_unlocked(tree, done_bits, 999u32) || is_visible(tree, done_bits, 999u32) {
+        acc += 100000i64
+    }
+    acc += stats.get(hit_key)
+    acc += stats.get(miss_key)
+    acc += stats.get(zero_key)
+    acc
+}
+
+test "dag vanilla chain, 4-parent diamond quest DAG, and cycle rejection" {
+    // Empty tree is valid.
+    let empty: AdvTree = AdvTree.new()
+    assert empty.is_empty()
+    assert empty.validate_acyclic()
+    assert !is_unlocked(empty, [], 0u32)
+    assert !is_visible(empty, [], 0u32)
+
+    // Vanilla linear chain: 0 -> 1 -> 2 -> 3.
+    let chain: AdvTree = AdvTree.with_capacity(4u64)
+    let r0: AdvNode = AdvNode.task(10u32, 0xA0u64, 1u8)
+    assert chain.add(r0) == 0u32
+    assert chain.add(make_node(11u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task)) == 1u32
+    assert chain.add(make_node(12u32, 1u8, [1u32, 0u32, 0u32, 0u32], 1u8, .All, .Goal)) == 2u32
+    assert chain.add(make_node(13u32, 1u8, [2u32, 0u32, 0u32, 0u32], 1u8, .All, .Challenge)) == 3u32
+    assert chain.validate_acyclic()
+    assert chain.len() == 4u64
+    assert chain.find_by_id(12u32) == .Some(2u32)
+    assert chain.find_by_id(99u32).is_none()
+    assert chain.find_by_hash(0xA0u64) == .Some(0u32)
+    assert chain.get(4u32).is_none()
+
+    if chain.topo_order() is .Some(order) {
+        assert order.len() == 4u64
+        assert order[0u64] == 0u32 && order[1u64] == 1u32 && order[2u64] == 2u32 && order[3u64] == 3u32
+    } else {
+        assert false
+    }
+
+    // 4-parent diamond quest DAG: 0 -> {1, 2, 3, 4} -> 5.
+    let dag: AdvTree = AdvTree.new()
+    let _: u32 = dag.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = dag.add(make_node(1u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = dag.add(make_node(2u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = dag.add(make_node(3u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = dag.add(make_node(4u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = dag.add(make_node(5u32, 4u8, [1u32, 2u32, 3u32, 4u32], 1u8, .All, .Challenge))
+    assert dag.validate_acyclic()
+
+    let done: [u8; 6] = [0u8; 6]
+    assert is_unlocked(dag, done, 0u32)
+    assert !is_unlocked(dag, done, 1u32)
+    assert !is_unlocked(dag, done, 5u32)
+    done[0u64] = 1u8
+    assert is_unlocked(dag, done, 1u32) && is_unlocked(dag, done, 4u32)
+    done[1u64] = 1u8
+    done[2u64] = 1u8
+    done[3u64] = 1u8
+    assert !is_unlocked(dag, done, 5u32)
+    done[4u64] = 1u8
+    assert is_unlocked(dag, done, 5u32)
+
+    // Self-loop rejected.
+    let self_loop: AdvTree = AdvTree.new()
+    let _: u32 = self_loop.add(make_node(0u32, 1u8, [0u32; 4], 1u8, .All, .Task))
+    assert !self_loop.validate_acyclic()
+
+    // 3-node cycle with an unrelated valid root rejected.
+    let cyc: AdvTree = AdvTree.new()
+    let _: u32 = cyc.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = cyc.add(make_node(1u32, 1u8, [3u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = cyc.add(make_node(2u32, 1u8, [1u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let _: u32 = cyc.add(make_node(3u32, 1u8, [2u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert !cyc.validate_acyclic()
+
+    // Out-of-bounds parent rejected.
+    let oob: AdvTree = AdvTree.new()
+    let _: u32 = oob.add(make_node(0u32, 1u8, [7u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert !oob.validate_acyclic()
+
+    // parent_count > 4 rejected cleanly in both validate_acyclic and is_unlocked.
+    let bad_pc: AdvTree = AdvTree.new()
+    let _: u32 = bad_pc.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = bad_pc.add(make_node(1u32, 5u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    assert !bad_pc.validate_acyclic()
+    let small_done: [u8; 2] = [1u8, 0u8]
+    assert !is_unlocked(bad_pc, small_done, 1u32)
+}
+
+test "criteria All vs Any, single-fire transition, revoke + re-grant, 64-bit, and idempotent reward" {
+    let tree: AdvTree = AdvTree.new()
+    // Node 0: All of 3 criteria, show_toast = true.
+    let _: u32 = tree.add(make_node(0u32, 0u8, [0u32; 4], 3u8, .All, .Task))
+    // Node 1: Any of 2 criteria, show_toast = true.
+    let _: u32 = tree.add(make_node(1u32, 0u8, [0u32; 4], 2u8, .Any, .Goal))
+    // Node 2: All of 1 criterion, show_toast = false (silent).
+    let silent: AdvNode = make_node(2u32, 0u8, [0u32; 4], 1u8, .All, .Task)
+    silent.show_toast = false
+    let _: u32 = tree.add(silent)
+    // Node 3: All of 64 criteria (exercises highest bit without shift overflow).
+    let _: u32 = tree.add(make_node(3u32, 0u8, [0u32; 4], 64u8, .All, .Challenge))
+
+    let prog: PlayerProgress = PlayerProgress.new(4u64)
+    assert prog.completed_count() == 0u64
+    assert prog.percent_bps() == 0u32
+    assert PlayerProgress.new(0u64).percent_bps() == 0u32
+
+    // Cannot claim reward before done.
+    assert !prog.claim_reward(0u32)
+    assert !prog.is_reward_claimed(0u32)
+
+    // Out-of-bounds criterion and node indices are ignored.
+    assert !prog.grant_criterion(tree, 0u32, 3u8, 10u64)
+    assert !prog.grant_criterion(tree, 99u32, 0u8, 10u64)
+    assert !prog.grant_criterion(tree, 3u32, 64u8, 10u64)
+
+    // ReqMode.All requires all 3 bits; fires strictly once on the final bit.
+    assert !prog.grant_criterion(tree, 0u32, 0u8, 100u64)
+    assert !prog.grant_criterion(tree, 0u32, 0u8, 101u64)
+    assert !prog.grant_criterion(tree, 0u32, 2u8, 102u64)
+    assert prog.has_criterion(0u32, 0u8) && !prog.has_criterion(0u32, 1u8)
+    assert !prog.is_done(0u32)
+    assert prog.grant_criterion(tree, 0u32, 1u8, 150u64)
+    assert prog.is_done(0u32)
+    assert prog.completed_tick[0u64] == 150u64
+    // Re-granting after completion must NOT fire again, update tick, or add a toast.
+    assert !prog.grant_criterion(tree, 0u32, 1u8, 999u64)
+    assert !prog.grant_all(tree, 0u32, 999u64)
+    assert prog.completed_tick[0u64] == 150u64
+    assert prog.toasts.len() == 1u64
+    assert prog.percent_bps() == 2500u32
+
+    // Reward claim is strictly idempotent (even across revoke + re-grant!).
+    assert prog.claim_reward(0u32)
+    assert prog.is_reward_claimed(0u32)
+    assert !prog.claim_reward(0u32)
+    assert prog.revoke_criterion(tree, 0u32, 1u8)
+    assert !prog.is_done(0u32)
+    assert prog.completed_tick[0u64] == 0u64
+    assert prog.is_reward_claimed(0u32)
+    assert !prog.revoke_criterion(tree, 0u32, 1u8)
+    assert prog.grant_criterion(tree, 0u32, 1u8, 200u64)
+    assert prog.is_done(0u32)
+    assert prog.completed_tick[0u64] == 200u64
+    assert !prog.claim_reward(0u32)
+
+    // ReqMode.Any completes on first bit, stays complete when one of two bits is revoked.
+    assert prog.grant_criterion(tree, 1u32, 1u8, 300u64)
+    assert !prog.grant_criterion(tree, 1u32, 0u8, 301u64)
+    assert prog.completed_tick[1u64] == 300u64
+    assert !prog.revoke_criterion(tree, 1u32, 1u8)
+    assert prog.is_done(1u32)
+    assert prog.revoke_criterion(tree, 1u32, 0u8)
+    assert !prog.is_done(1u32)
+    assert prog.grant_all(tree, 1u32, 350u64)
+    assert prog.criteria_mask[1u64] == 3u64
+    assert prog.is_done(1u32)
+
+    // Silent node does not enqueue a toast.
+    let toasts_before_silent: u64 = prog.toasts.len()
+    assert prog.grant_criterion(tree, 2u32, 0u8, 400u64)
+    assert prog.toasts.len() == toasts_before_silent
+
+    // 64-criterion node: bit 63 alone does not satisfy All; grant_all fills all 64 bits.
+    assert !prog.grant_criterion(tree, 3u32, 63u8, 500u64)
+    assert prog.has_criterion(3u32, 63u8)
+    assert prog.grant_all(tree, 3u32, 501u64)
+    assert prog.criteria_mask[3u64] == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert prog.completed_count() == 4u64
+    assert prog.percent_bps() == 10000u32
+
+    // revoke_all clears mask, done, tick, keeps reward_claimed.
+    assert prog.claim_reward(3u32)
+    assert prog.revoke_all(3u32)
+    assert !prog.revoke_all(3u32)
+    assert prog.criteria_mask[3u64] == 0u64
+    assert !prog.is_done(3u32)
+    assert prog.is_reward_claimed(3u32)
+    assert prog.completed_count() == 3u64
+    assert prog.percent_bps() == 7500u32
+
+    // ensure_len grows with zeroed incomplete slots and ignores smaller lengths.
+    prog.ensure_len(2u64)
+    assert prog.len() == 4u64
+    prog.ensure_len(6u64)
+    assert prog.len() == 6u64 && !prog.is_done(5u32) && !prog.is_reward_claimed(5u32)
+
+    // Invalid criteria_count (0 and 65) never completes or traps.
+    let bad_tree: AdvTree = AdvTree.new()
+    let _: u32 = bad_tree.add(make_node(0u32, 0u8, [0u32; 4], 0u8, .Any, .Task))
+    let _: u32 = bad_tree.add(make_node(1u32, 0u8, [0u32; 4], 65u8, .All, .Task))
+    let bp: PlayerProgress = PlayerProgress.new(2u64)
+    assert !bp.grant_criterion(bad_tree, 0u32, 0u8, 1u64)
+    assert !bp.grant_all(bad_tree, 0u32, 1u64)
+    assert !bp.grant_criterion(bad_tree, 1u32, 0u8, 1u64)
+    assert !bp.grant_all(bad_tree, 1u32, 1u64)
+}
+
+test "hidden_until_parent visibility, trigger matcher, and toast queue drain" {
+    let tree: AdvTree = AdvTree.new()
+    let _: u32 = tree.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let hidden_child: AdvNode = make_node(1u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Goal)
+    hidden_child.hidden_until_parent = true
+    let _: u32 = tree.add(hidden_child)
+    let visible_child: AdvNode = make_node(2u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task)
+    let _: u32 = tree.add(visible_child)
+    let secret_self: AdvNode = make_node(3u32, 1u8, [2u32, 0u32, 0u32, 0u32], 1u8, .All, .Challenge)
+    secret_self.hidden_until_parent = true
+    let _: u32 = tree.add(secret_self)
+
+    let prog: PlayerProgress = PlayerProgress.new(4u64)
+    assert is_visible(tree, prog.done.view_of(), 0u32)
+    assert !is_visible(tree, prog.done.view_of(), 1u32)
+    assert is_visible(tree, prog.done.view_of(), 2u32)
+    assert !is_unlocked(tree, prog.done.view_of(), 2u32)
+    assert !is_visible(tree, prog.done.view_of(), 3u32)
+
+    // Completing a hidden node directly (without parent) makes it visible.
+    assert prog.grant_criterion(tree, 3u32, 0u8, 10u64)
+    assert is_visible(tree, prog.done.view_of(), 3u32)
+    assert !is_unlocked(tree, prog.done.view_of(), 3u32)
+
+    // Trigger matcher supports exact hash and wildcard (0).
+    let rules: [TriggerRule; 3] = [
+        TriggerRule { kind: 1u16, target_hash: 0xDEADu64, node_idx: 0u32, crit_bit: 0u8 },
+        TriggerRule { kind: 1u16, target_hash: 0u64, node_idx: 2u32, crit_bit: 0u8 },
+        TriggerRule { kind: 2u16, target_hash: 0xBEEFu64, node_idx: 1u32, crit_bit: 0u8 },
+    ]
+    assert match_triggers(tree, rules, mut prog, 1u16, 0xCAFEu64, 20u64) == 1u32
+    assert prog.is_done(2u32) && !prog.is_done(0u32)
+    assert !is_visible(tree, prog.done.view_of(), 1u32)
+    assert match_triggers(tree, rules, mut prog, 1u16, 0xDEADu64, 30u64) == 1u32
+    assert is_visible(tree, prog.done.view_of(), 1u32)
+    assert is_unlocked(tree, prog.done.view_of(), 1u32)
+
+    // Drain toasts in FIFO order: 3, 2, 0.
+    let drained: Vec<u32> = Vec.new<u32>()
+    prog.drain_toasts(mut drained)
+    assert drained.len() == 3u64
+    assert drained[0u64] == 3u32 && drained[1u64] == 2u32 && drained[2u64] == 0u32
+    assert prog.toasts.len() == 0u64
+
+    // Second drain is a no-op.
+    prog.drain_toasts(mut drained)
+    assert drained.len() == 3u64
+
+    // Standalone ToastQueue FIFO check.
+    let tq: ToastQueue = ToastQueue.new()
+    assert tq.is_empty()
+    tq.push(7u32)
+    tq.push(8u32)
+    assert tq.len() == 2u64
+    let qout: Vec<u32> = Vec.new<u32>()
+    tq.drain(mut qout)
+    assert tq.is_empty()
+    assert qout.len() == 2u64 && qout[0u64] == 7u32 && qout[1u64] == 8u32
+}
+
+test "StatTable key packing, saturation, rehash, dirty tracking, and zero key" {
+    let k_zero: u64 = stat_key(STAT_MINED, 0u64)
+    assert k_zero == 0u64
+    assert stat_key_cat(k_zero) == STAT_MINED
+    assert stat_key_target(k_zero) == 0u64
+
+    let k_max_target: u64 = stat_key(STAT_CUSTOM, 0x00FF_FFFF_FFFF_FFFFu64)
+    assert stat_key_cat(k_max_target) == STAT_CUSTOM
+    assert stat_key_target(k_max_target) == 0x00FF_FFFF_FFFF_FFFFu64
+
+    // All category constants are distinct.
+    assert STAT_MINED == 0u8 && STAT_CRAFTED == 1u8 && STAT_USED == 2u8
+    assert STAT_BROKEN == 3u8 && STAT_PICKED_UP == 4u8 && STAT_DROPPED == 5u8
+    assert STAT_KILLED == 6u8 && STAT_KILLED_BY == 7u8 && STAT_CUSTOM == 8u8
+
+    let st: StatTable = StatTable.new()
+    assert st.is_empty()
+    assert st.get(k_zero) == 0i64
+    assert st.add(k_zero, 0i64) == 0i64
+    assert st.is_empty()
+    assert st.dirty_count() == 0u64
+
+    // Key 0 works without colliding with empty buckets.
+    assert st.add(k_zero, 5i64) == 5i64
+    assert st.get(k_zero) == 5i64
+    assert st.dirty_count() == 1u64
+    st.set(k_zero, 5i64)
+    assert st.dirty_count() == 1u64
+    st.clear_dirty()
+    assert st.dirty_count() == 0u64
+
+    // Positive saturation at I64_MAX.
+    let k_pos: u64 = stat_key(STAT_KILLED, 42u64)
+    st.set(k_pos, I64_MAX - 10i64)
+    assert st.dirty_count() == 1u64
+    assert st.add(k_pos, 50i64) == I64_MAX
+    assert st.get(k_pos) == I64_MAX
+    st.clear_dirty()
+    // Adding more at I64_MAX does not change value or mark dirty.
+    assert st.add(k_pos, 1i64) == I64_MAX
+    assert st.dirty_count() == 0u64
+
+    // Negative saturation at I64_MIN.
+    let k_neg: u64 = stat_key(STAT_KILLED_BY, 9u64)
+    st.set(k_neg, I64_MIN + 3i64)
+    assert st.add(k_neg, -99i64) == I64_MIN
+    assert st.get(k_neg) == I64_MIN
+    st.clear_dirty()
+    assert st.add(k_neg, -1i64) == I64_MIN
+    assert st.dirty_count() == 0u64
+
+    // Insert 200 distinct keys to force multiple rehashes and preserve dirty counts.
+    let i: u64 = 1u64
+    while i <= 200u64 {
+        let k: u64 = stat_key(STAT_CRAFTED, i * 17u64)
+        let _: i64 = st.add(k, i.to_i64())
+        i += 1u64
+    }
+    assert st.dirty_count() == 200u64
+    assert st.len() == 203u64
+    assert st.get(k_zero) == 5i64
+    assert st.get(k_pos) == I64_MAX
+    assert st.get(k_neg) == I64_MIN
+    i = 1u64
+    while i <= 200u64 {
+        assert st.get(stat_key(STAT_CRAFTED, i * 17u64)) == i.to_i64()
+        i += 1u64
+    }
+    assert st.get(stat_key(STAT_DROPPED, 12345u64)) == 0i64
+}
+
+test "codec BlobFrame round-trip, determinism, bit-flip rejection, and invalid payloads" {
+    let tree: AdvTree = AdvTree.new()
+    let _: u32 = tree.add(make_node(0u32, 0u8, [0u32; 4], 4u8, .All, .Task))
+    let _: u32 = tree.add(make_node(1u32, 1u8, [0u32, 0u32, 0u32, 0u32], 2u8, .Any, .Goal))
+    let _: u32 = tree.add(make_node(2u32, 0u8, [0u32; 4], 64u8, .All, .Challenge))
+
+    let prog: PlayerProgress = PlayerProgress.new(3u64)
+    let _: bool = prog.grant_all(tree, 0u32, 420u64)
+    let _: bool = prog.claim_reward(0u32)
+    let _: bool = prog.grant_criterion(tree, 1u32, 1u8, 840u64)
+    let _: bool = prog.grant_criterion(tree, 2u32, 63u8, 900u64)
+
+    let stats_a: StatTable = StatTable.new()
+    let _: i64 = stats_a.add(stat_key(STAT_MINED, 0u64), 12i64)
+    let _: i64 = stats_a.add(stat_key(STAT_CUSTOM, 777u64), I64_MIN)
+    let _: i64 = stats_a.add(stat_key(STAT_KILLED, 5u64), I64_MAX)
+    let _: i64 = stats_a.add(stat_key(STAT_USED, 3u64), -1i64)
+    stats_a.set(stat_key(STAT_BROKEN, 9u64), 4i64)
+    stats_a.set(stat_key(STAT_BROKEN, 9u64), 0i64)
+
+    // Same stats inserted in opposite order must produce byte-identical frames.
+    let stats_b: StatTable = StatTable.new()
+    let _: i64 = stats_b.add(stat_key(STAT_USED, 3u64), -1i64)
+    let _: i64 = stats_b.add(stat_key(STAT_KILLED, 5u64), I64_MAX)
+    let _: i64 = stats_b.add(stat_key(STAT_CUSTOM, 777u64), I64_MIN)
+    let _: i64 = stats_b.add(stat_key(STAT_MINED, 0u64), 12i64)
+
+    let encoded_a: Vec<u8> = encode_progress(prog, stats_a)
+    let encoded_b: Vec<u8> = encode_progress(prog, stats_b)
+    assert std.bytes.eq(encoded_a.view_of(), encoded_b.view_of())
+
+    // Inspect outer save.BlobFrame metadata.
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(encoded_a.view_of())
+    assert hdr_res.is_ok()
+    if hdr_res is .Ok(hdr) {
+        assert hdr.schema_hash == PROGRESS_SCHEMA_HASH
+        assert hdr.schema_version == PROGRESS_SCHEMA_VERSION
+    }
+
+    // Round-trip decode verifies exact fields and clean dirty_count.
+    let pair: (PlayerProgress, StatTable) = must_decode(encoded_a.view_of(), 4096u32)
+    let dp: PlayerProgress = move pair.0
+    let ds: StatTable = move pair.1
+    assert dp.len() == 3u64
+    assert dp.criteria_mask[0u64] == 0xFu64 && dp.done[0u64] == 1u8 && dp.completed_tick[0u64] == 420u64
+    assert dp.reward_claimed[0u64] == 1u8
+    assert dp.criteria_mask[1u64] == 2u64 && dp.done[1u64] == 1u8 && dp.completed_tick[1u64] == 840u64
+    assert dp.reward_claimed[1u64] == 0u8
+    assert dp.criteria_mask[2u64] == (1u64 << 63u64) && dp.done[2u64] == 0u8
+    assert dp.toasts.len() == 2u64 && dp.toasts[0u64] == 0u32 && dp.toasts[1u64] == 1u32
+    assert ds.dirty_count() == 0u64
+    assert ds.len() == 4u64
+    assert ds.get(stat_key(STAT_MINED, 0u64)) == 12i64
+    assert ds.get(stat_key(STAT_CUSTOM, 777u64)) == I64_MIN
+    assert ds.get(stat_key(STAT_KILLED, 5u64)) == I64_MAX
+    assert ds.get(stat_key(STAT_USED, 3u64)) == -1i64
+    assert ds.get(stat_key(STAT_BROKEN, 9u64)) == 0i64
+
+    // Empty progress + stats round-trip.
+    let empty_raw: Vec<u8> = encode_progress(PlayerProgress.new(0u64), StatTable.new())
+    let empty_pair: (PlayerProgress, StatTable) = must_decode(empty_raw.view_of(), 64u32)
+    assert empty_pair.0.len() == 0u64 && empty_pair.1.is_empty()
+
+    // max_bytes bomb guard rejects tight limit.
+    let too_big: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress(encoded_a.view_of(), 16u32)
+    assert too_big is .Err(.TooLarge)
+
+    // Every single byte flip across the entire encoded BlobFrame fails with BadMagic or BadChecksum.
+    let total_len: u64 = encoded_a.len()
+    let byte_i: u64 = 0u64
+    while byte_i < total_len {
+        let mut_copy: Vec<u8> = clone_bytes(encoded_a.view_of())
+        mut_copy[byte_i] = mut_copy[byte_i] ^ 0x01u8
+        let res: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress(mut_copy.view_of(), 4096u32)
+        if byte_i < 8u64 {
+            assert res is .Err(.BadMagic)
+        } else {
+            assert res is .Err(.BadChecksum)
+        }
+        byte_i += 1u64
+    }
+
+    // Crafted valid BlobFrames with wrong schema hash, wrong version, and bad inner payload.
+    let wrong_hash: Vec<u8> = save.encode_blob(0x1234u64, PROGRESS_SCHEMA_VERSION, b"MPRG", false)
+    assert (try decode_progress(wrong_hash.view_of(), 1024u32)) is .Err(.BadHeader)
+
+    let wrong_ver: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, 99u32, b"MPRG", false)
+    assert (try decode_progress(wrong_ver.view_of(), 1024u32)) is .Err(.UnsupportedVersion)
+
+    let bad_magic: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, b"NOPE", false)
+    assert (try decode_progress(bad_magic.view_of(), 1024u32)) is .Err(.BadMagic)
+
+    let short_hdr: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, b"MPRG1234", false)
+    assert (try decode_progress(short_hdr.view_of(), 1024u32)) is .Err(.Truncated)
+
+    // Duplicate stat key inside valid outer BlobFrame -> DuplicateKey.
+    let dup_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup_buf.push_bytes([0x4Du8, 0x50u8, 0x52u8, 0x47u8])
+    dup_buf.push_u32_le(0u32)
+    dup_buf.push_u32_le(0u32)
+    dup_buf.push_u32_le(2u32)
+    dup_buf.push_u32_le(0u32)
+    dup_buf.push_u64_le(7u64)
+    dup_buf.push_u64_le(7u64)
+    dup_buf.push_u64_le(1u64)
+    dup_buf.push_u64_le(2u64)
+    let dup_frame: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, dup_buf.view_of(), false)
+    assert (try decode_progress(dup_frame.view_of(), 1024u32)) is .Err(.DuplicateKey)
+
+    // Unsorted stat keys -> BadHeader.
+    let uns_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    uns_buf.push_bytes([0x4Du8, 0x50u8, 0x52u8, 0x47u8])
+    uns_buf.push_u32_le(0u32)
+    uns_buf.push_u32_le(0u32)
+    uns_buf.push_u32_le(2u32)
+    uns_buf.push_u32_le(0u32)
+    uns_buf.push_u64_le(9u64)
+    uns_buf.push_u64_le(3u64)
+    uns_buf.push_u64_le(1u64)
+    uns_buf.push_u64_le(2u64)
+    let uns_frame: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, uns_buf.view_of(), false)
+    assert (try decode_progress(uns_frame.view_of(), 1024u32)) is .Err(.BadHeader)
+
+    // Out-of-bounds toast index -> BadHeader.
+    let toast_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    toast_buf.push_bytes([0x4Du8, 0x50u8, 0x52u8, 0x47u8])
+    toast_buf.push_u32_le(0u32)
+    toast_buf.push_u32_le(1u32)
+    toast_buf.push_u32_le(0u32)
+    toast_buf.push_u32_le(0u32)
+    toast_buf.push_u32_le(0u32)
+    let toast_frame: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, toast_buf.view_of(), false)
+    assert (try decode_progress(toast_frame.view_of(), 1024u32)) is .Err(.BadHeader)
+
+    // Invalid done byte (> 1) -> BadHeader.
+    let flag_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    flag_buf.push_bytes([0x4Du8, 0x50u8, 0x52u8, 0x47u8])
+    flag_buf.push_u32_le(1u32)
+    flag_buf.push_u32_le(0u32)
+    flag_buf.push_u32_le(0u32)
+    flag_buf.push_u32_le(0u32)
+    flag_buf.push_u64_le(0u64)
+    flag_buf.push_u64_le(0u64)
+    flag_buf.push_byte(2u8)
+    flag_buf.push_byte(0u8)
+    let flag_frame: Vec<u8> = save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, flag_buf.view_of(), false)
+    assert (try decode_progress(flag_frame.view_of(), 1024u32)) is .Err(.BadHeader)
+}
+
+test "zero-alloc budget probe for is_unlocked, is_visible, and StatTable.get" {
+    let tree: AdvTree = AdvTree.new()
+    let _: u32 = tree.add(make_node(0u32, 0u8, [0u32; 4], 1u8, .All, .Task))
+    let _: u32 = tree.add(make_node(1u32, 1u8, [0u32, 0u32, 0u32, 0u32], 1u8, .All, .Task))
+    let h: AdvNode = make_node(2u32, 1u8, [1u32, 0u32, 0u32, 0u32], 1u8, .All, .Goal)
+    h.hidden_until_parent = true
+    let _: u32 = tree.add(h)
+
+    let prog: PlayerProgress = PlayerProgress.new(3u64)
+    let _: bool = prog.grant_criterion(tree, 0u32, 0u8, 1u64)
+
+    let stats: StatTable = StatTable.new()
+    let hit: u64 = stat_key(STAT_PICKED_UP, 55u64)
+    let miss: u64 = stat_key(STAT_PICKED_UP, 99u64)
+    let zero: u64 = stat_key(STAT_MINED, 0u64)
+    let _: i64 = stats.add(hit, 1000i64)
+    let _: i64 = stats.add(zero, 234i64)
+
+    // Node 0: unlocked (+1) + visible (+10). Node 1: unlocked (+1) + visible (+10). Node 2: locked + hidden (+0).
+    // Stats: hit (+1000) + miss (+0) + zero (+234) = 1256.
+    let res: i64 = zero_alloc_hot_probe(tree, prog.done.view_of(), stats, hit, miss, zero)
+    assert res == 1256i64
+
+    // Also verify zero-alloc on an empty (unallocated) StatTable.
+    let empty_stats: StatTable = StatTable.new()
+    let res2: i64 = zero_alloc_hot_probe(tree, prog.done.view_of(), empty_stats, hit, miss, zero)
+    assert res2 == 22i64
+}

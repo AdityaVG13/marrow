@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DOC_PAGES } from "../data/docsData";
-import { SHOWCASE_MODS, SUNSET_LOOKS } from "../data/siteData";
 import { API_ITEMS } from "../generated/apiDocs";
 import { useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
@@ -16,7 +15,7 @@ interface CmdItem {
 }
 
 export function CommandPalette() {
-  const { paletteOpen, setPaletteOpen, setDrawerOpen, setRightLook } = useStore();
+  const { paletteOpen, setPaletteOpen, setStageMode, requestPlayDemo } = useStore();
   const { navigate } = useRoute();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -32,34 +31,21 @@ export function CommandPalette() {
 
   const items = useMemo<CmdItem[]>(() => {
     const close = () => setPaletteOpen(false);
-    const list: CmdItem[] = [
+    return [
       { id: "go-home", label: "Home", group: "Pages", hint: "/", run: () => { navigate("/"); close(); } },
-      { id: "go-docs", label: "Documentation", group: "Pages", hint: "/docs", run: () => { navigate("/docs/quickstart"); close(); } },
-      { id: "go-api", label: "SDK & API Reference", group: "Pages", hint: "/api", run: () => { navigate("/api"); close(); } },
-      { id: "go-pg", label: "Playground (.clot & manifest)", group: "Pages", hint: "/playground", run: () => { navigate("/playground"); close(); } },
-      { id: "go-install", label: "Jump to Install Matrix", group: "Actions", hint: "#install", run: () => { navigate("/#install"); close(); } },
-      { id: "go-bench", label: "Jump to Benchmarks", group: "Actions", hint: "#benchmarks", run: () => { navigate("/#benchmarks"); close(); } },
-      { id: "act-drawer", label: "Toggle B shader drawer", group: "Actions", hint: "B", run: () => { close(); setDrawerOpen((v) => !v); } },
-      ...DOC_PAGES.map((d) => ({
+      { id: "go-docs", label: "Quickstart", group: "Docs", hint: "/docs/quickstart", run: () => { navigate("/docs/quickstart"); close(); } },
+      { id: "go-api", label: "API reference", group: "Pages", hint: "/api", run: () => { navigate("/api"); close(); } },
+      { id: "go-pg", label: "Playground", group: "Pages", hint: "/playground", run: () => { navigate("/playground"); close(); } },
+      { id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", run: () => { navigate("/#benchmarks"); close(); } },
+      { id: "go-install", label: "Install", group: "Home", hint: "#install", run: () => { navigate("/#install"); close(); } },
+      { id: "act-video", label: "Watch demo video", group: "Actions", run: () => { navigate("/"); requestPlayDemo(); close(); } },
+      { id: "act-compare", label: "Compare shaders", group: "Actions", run: () => { setStageMode("compare"); navigate("/"); close(); } },
+      { id: "go-gh", label: "GitHub repository", group: "External", run: () => { window.open("https://github.com/Hona/marrow", "_blank", "noopener,noreferrer"); close(); } },
+      ...DOC_PAGES.filter((d) => d.slug !== "quickstart").map((d) => ({
         id: `doc-${d.slug}`,
         label: d.title,
         group: "Docs",
-        hint: d.readTime,
         run: () => { navigate(`/docs/${d.slug}`); close(); },
-      })),
-      ...SUNSET_LOOKS.map((l) => ({
-        id: `look-${l.id}`,
-        label: `Preview shader: ${l.name}`,
-        group: "Shaders",
-        hint: l.fps1080 ?? "RTX",
-        run: () => { setRightLook(l.id, true); navigate("/"); close(); },
-      })),
-      ...SHOWCASE_MODS.map((m) => ({
-        id: `mod-${m.id}`,
-        label: `${m.name} — ${m.tagline}`,
-        group: "Mods",
-        hint: m.keybind,
-        run: () => { navigate("/#showcase"); close(); },
       })),
       ...API_ITEMS.map((a) => ({
         id: `api-${a.id}`,
@@ -69,13 +55,14 @@ export function CommandPalette() {
         run: () => { navigate(`/api#${encodeURIComponent(a.id)}`); close(); },
       })),
     ];
-    return list;
-  }, [navigate, setDrawerOpen, setPaletteOpen, setRightLook]);
+  }, [navigate, requestPlayDemo, setPaletteOpen, setStageMode]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return items.slice(0, 12);
-    return items.filter((it) => (it.label + " " + it.group + " " + (it.hint ?? "")).toLowerCase().includes(q)).slice(0, 18);
+    if (!q) return items.slice(0, 10);
+    return items
+      .filter((it) => (it.label + " " + it.group + " " + (it.hint ?? "")).toLowerCase().includes(q))
+      .slice(0, 16);
   }, [items, query]);
 
   useEffect(() => {
@@ -99,13 +86,20 @@ export function CommandPalette() {
 
   return (
     <div className="cmd-scrim" onClick={() => setPaletteOpen(false)} role="presentation">
-      <div className="cmd-dialog" role="dialog" aria-label="Command palette" onClick={(e) => e.stopPropagation()} onKeyDown={onKeyDown}>
+      <div
+        className="cmd-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={onKeyDown}
+      >
         <div className="cmd-input-row">
-          <IconSearch size={14} style={{ color: "var(--fg-3)" }} />
+          <IconSearch size={14} className="cmd-search-icon" />
           <input
             ref={inputRef}
             className="cmd-input"
-            placeholder="Jump to a guide, API symbol, shader, or action…"
+            placeholder="Search docs, API symbols, or actions…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -126,9 +120,9 @@ export function CommandPalette() {
                 onMouseEnter={() => setSelected(idx)}
                 onClick={it.run}
               >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.label}</span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {it.hint && <span className="mono" style={{ fontSize: 11, color: "var(--fg-3)" }}>{it.hint}</span>}
+                <span className="cmd-item-label">{it.label}</span>
+                <span className="cmd-item-meta">
+                  {it.hint && <span className="mono cmd-item-hint">{it.hint}</span>}
                   <StatusTag>{it.group}</StatusTag>
                 </span>
               </button>

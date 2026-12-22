@@ -1,0 +1,285 @@
+namespace progress
+
+/// Stat category for mined blocks.
+pub const STAT_MINED: u8 = 0u8
+
+/// Stat category for crafted items.
+pub const STAT_CRAFTED: u8 = 1u8
+
+/// Stat category for used items or tools.
+pub const STAT_USED: u8 = 2u8
+
+/// Stat category for broken tools or armor.
+pub const STAT_BROKEN: u8 = 3u8
+
+/// Stat category for picked-up items.
+pub const STAT_PICKED_UP: u8 = 4u8
+
+/// Stat category for dropped items.
+pub const STAT_DROPPED: u8 = 5u8
+
+/// Stat category for entities killed by the player.
+pub const STAT_KILLED: u8 = 6u8
+
+/// Stat category for entities that killed the player.
+pub const STAT_KILLED_BY: u8 = 7u8
+
+/// Stat category for custom gameplay statistics.
+pub const STAT_CUSTOM: u8 = 8u8
+
+priv const STAT_CAT_SHIFT: u64 = 56u64
+priv const STAT_TARGET_MASK: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+priv const STAT_SLOT_EMPTY: u8 = 0u8
+priv const STAT_SLOT_OCCUPIED: u8 = 1u8
+priv const STAT_SLOT_DIRTY: u8 = 2u8
+
+/// Packs an 8-bit stat category and a 56-bit target identifier into a canonical `u64` stat key.
+pub fn stat_key(cat: u8, target_id: u64) -> u64 {
+    (cat.to_u64() << STAT_CAT_SHIFT) | (target_id & STAT_TARGET_MASK)
+}
+
+/// Extracts the 8-bit stat category from a packed `u64` stat key.
+pub fn stat_key_cat(key: u64) -> u8 {
+    (key >> STAT_CAT_SHIFT).to_u8()
+}
+
+/// Extracts the 56-bit target identifier from a packed `u64` stat key.
+pub fn stat_key_target(key: u64) -> u64 {
+    key & STAT_TARGET_MASK
+}
+
+/// Open-addressed Structure-of-Arrays store mapping packed `u64` stat keys to saturating `i64` counters.
+///
+/// Uses an explicit per-slot state byte so all 64-bit keys (including `0`) are valid without
+/// sentinel collisions. `get` is strictly zero-allocation.
+pub struct StatTable {
+    priv keys: Vec<u64>,
+    priv values: Vec<i64>,
+    priv flags: Vec<u8>,
+    priv count: u64,
+    priv dirty: u64,
+}
+
+/// Creates an empty `StatTable` without allocating backing buckets until the first non-zero write.
+pub fn StatTable.new() -> StatTable {
+    StatTable {
+        keys: Vec.new<u64>(),
+        values: Vec.new<i64>(),
+        flags: Vec.new<u8>(),
+        count: 0u64,
+        dirty: 0u64,
+    }
+}
+
+/// Creates an empty `StatTable` pre-sized to store at least `expected_keys` entries without rehashing.
+pub fn StatTable.with_capacity(expected_keys: u64) -> StatTable {
+    if expected_keys == 0u64 {
+        return StatTable.new()
+    }
+    let needed: u64 = (expected_keys * 10u64 + 6u64) / 7u64 + 1u64
+    let cap: u64 = next_pow2_min16(needed)
+    StatTable {
+        keys: Vec.filled<u64>(cap, 0u64),
+        values: Vec.filled<i64>(cap, 0i64),
+        flags: Vec.filled<u8>(cap, STAT_SLOT_EMPTY),
+        count: 0u64,
+        dirty: 0u64,
+    }
+}
+
+/// Returns the number of stored stat entries in `table`.
+pub fn StatTable.len(table: StatTable) -> u64 {
+    table.count
+}
+
+/// Returns `true` when no stat entries are stored in `table`.
+pub fn StatTable.is_empty(table: StatTable) -> bool {
+    table.count == 0u64
+}
+
+/// Returns the number of distinct stat keys modified since creation or the last `clear_dirty`.
+pub fn StatTable.dirty_count(table: StatTable) -> u64 {
+    table.dirty
+}
+
+/// Clears all dirty flags and resets `dirty_count` to `0`.
+pub fn StatTable.clear_dirty(mut table: StatTable) {
+    let cap: u64 = table.flags.len()
+    let clear_mask: u8 = ~STAT_SLOT_DIRTY
+    let i: u64 = 0u64
+    while i < cap {
+        table.flags[i] = table.flags[i] & clear_mask
+        i += 1u64
+    }
+    table.dirty = 0u64
+}
+
+priv fn stat_find_slot(table: StatTable, key: u64) -> Option<u64> {
+    let cap: u64 = table.keys.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = mix_u64(key) & mask
+    let step: u64 = 0u64
+    while step < cap {
+        let f: u8 = table.flags[slot]
+        if (f & STAT_SLOT_OCCUPIED) == 0u8 {
+            return .None
+        }
+        if table.keys[slot] == key {
+            return .Some(slot)
+        }
+        slot = (slot + 1u64) & mask
+        step += 1u64
+    }
+    .None
+}
+
+priv fn stat_rehash(mut table: StatTable, new_cap: u64) {
+    let new_keys: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let new_values: Vec<i64> = Vec.filled<i64>(new_cap, 0i64)
+    let new_flags: Vec<u8> = Vec.filled<u8>(new_cap, STAT_SLOT_EMPTY)
+    let mask: u64 = new_cap - 1u64
+    let old_cap: u64 = table.keys.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let f: u8 = table.flags[i]
+        if (f & STAT_SLOT_OCCUPIED) != 0u8 {
+            let k: u64 = table.keys[i]
+            let slot: u64 = mix_u64(k) & mask
+            while (new_flags[slot] & STAT_SLOT_OCCUPIED) != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            new_keys[slot] = k
+            new_values[slot] = table.values[i]
+            new_flags[slot] = f
+        }
+        i += 1u64
+    }
+    table.keys = move new_keys
+    table.values = move new_values
+    table.flags = move new_flags
+}
+
+priv fn stat_maybe_grow(mut table: StatTable) {
+    let cap: u64 = table.keys.len()
+    if cap == 0u64 {
+        stat_rehash(mut table, 16u64)
+        return
+    }
+    if (table.count + 1u64) * 10u64 > cap * 7u64 {
+        stat_rehash(mut table, next_pow2_min16(cap * 2u64))
+    }
+}
+
+priv fn stat_insert_unchecked(mut table: StatTable, key: u64, value: i64, slot_flags: u8) {
+    stat_maybe_grow(mut table)
+    let mask: u64 = table.keys.len() - 1u64
+    let slot: u64 = mix_u64(key) & mask
+    while (table.flags[slot] & STAT_SLOT_OCCUPIED) != 0u8 {
+        slot = (slot + 1u64) & mask
+    }
+    table.keys[slot] = key
+    table.values[slot] = value
+    table.flags[slot] = slot_flags
+    table.count += 1u64
+}
+
+/// Inserts a freshly decoded `(key, value)` pair without marking the entry dirty.
+priv fn stat_insert_clean(mut table: StatTable, key: u64, value: i64) {
+    if value == 0i64 {
+        return
+    }
+    stat_insert_unchecked(mut table, key, value, STAT_SLOT_OCCUPIED)
+}
+
+/// Returns the current counter value for `key`, or `0` when absent. Zero-allocation.
+pub fn StatTable.get(table: StatTable, key: u64) -> i64 {
+    if stat_find_slot(table, key) is .Some(slot) {
+        return table.values[slot]
+    }
+    0i64
+}
+
+/// Adds `delta` to `key` using saturating `i64` arithmetic and returns the resulting value.
+///
+/// Marks the key dirty only when the stored value changes. Adding `0` is a non-allocating no-op.
+pub fn StatTable.add(mut table: StatTable, key: u64, delta: i64) -> i64 {
+    if delta == 0i64 {
+        return StatTable.get(table, key)
+    }
+    if stat_find_slot(table, key) is .Some(slot) {
+        let prev: i64 = table.values[slot]
+        let next: i64 = sat_add_i64(prev, delta)
+        if next != prev {
+            table.values[slot] = next
+            if (table.flags[slot] & STAT_SLOT_DIRTY) == 0u8 {
+                table.flags[slot] = table.flags[slot] | STAT_SLOT_DIRTY
+                table.dirty += 1u64
+            }
+        }
+        return next
+    }
+    stat_insert_unchecked(mut table, key, delta, STAT_SLOT_OCCUPIED | STAT_SLOT_DIRTY)
+    table.dirty += 1u64
+    delta
+}
+
+/// Sets the counter for `key` to `value`, marking the key dirty only when its value changes.
+pub fn StatTable.set(mut table: StatTable, key: u64, value: i64) {
+    if stat_find_slot(table, key) is .Some(slot) {
+        if table.values[slot] != value {
+            table.values[slot] = value
+            if (table.flags[slot] & STAT_SLOT_DIRTY) == 0u8 {
+                table.flags[slot] = table.flags[slot] | STAT_SLOT_DIRTY
+                table.dirty += 1u64
+            }
+        }
+        return
+    }
+    if value == 0i64 {
+        return
+    }
+    stat_insert_unchecked(mut table, key, value, STAT_SLOT_OCCUPIED | STAT_SLOT_DIRTY)
+    table.dirty += 1u64
+}
+
+@derive(Copy, Eq)
+priv struct StatEntry {
+    /// Packed stat key.
+    pub key: u64,
+    /// Stored stat counter value.
+    pub value: i64,
+}
+
+priv fn cmp_stat_entry(a: StatEntry, b: StatEntry) -> Ordering {
+    if a.key < b.key {
+        return Ordering.Less
+    }
+    if a.key > b.key {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+/// Collects all occupied non-zero stat entries sorted by ascending `key` for deterministic encoding.
+priv fn stat_collect_sorted(table: StatTable) -> Vec<StatEntry> {
+    let out: Vec<StatEntry> = Vec.with_capacity<StatEntry>(table.count)
+    let cap: u64 = table.keys.len()
+    let i: u64 = 0u64
+    while i < cap {
+        if (table.flags[i] & STAT_SLOT_OCCUPIED) != 0u8 && table.values[i] != 0i64 {
+            out.push(StatEntry { key: table.keys[i], value: table.values[i] })
+        }
+        i += 1u64
+    }
+    let n: u64 = out.len()
+    if n > 1u64 {
+        let slice: [StatEntry] = out.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut slice, |x: StatEntry, y: StatEntry| -> Ordering {
+            cmp_stat_entry(x, y)
+        })
+    }
+    out
+}

@@ -1,22 +1,22 @@
 import { Link } from "../lib/router";
+import { LogoMark } from "./LogoMark";
 
 export function Footer() {
   return (
     <footer className="footer">
       <div className="wrap footer-inner">
         <div className="footer-left">
-          <span style={{ color: "var(--fg)", fontWeight: 500 }}>marrowmc.com</span>
-          <span>·</span>
+          <LogoMark size={14} />
+          <span className="footer-brand">Marrow</span>
           <span>MIT</span>
-          <span>·</span>
-          <span>Built in Blood</span>
-          <span>·</span>
-          <span>MC 1.7.10 · 1.21.1 · 26.1.2</span>
         </div>
         <div className="footer-links">
           <Link href="/docs">Docs</Link>
           <Link href="/api">API</Link>
           <Link href="/playground">Playground</Link>
+          <a href="https://github.com/Hona/marrow" target="_blank" rel="noreferrer">
+            GitHub
+          </a>
           <a href="/llms.txt">llms.txt</a>
         </div>
       </div>

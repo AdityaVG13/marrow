@@ -6,55 +6,44 @@ import { Keycap } from "./Primitives";
 
 export function TopNav() {
   const { path } = useRoute();
-  const { setDrawerOpen, setPaletteOpen, beats, bpm } = useStore();
+  const { setPaletteOpen } = useStore();
 
   const isDocs = path === "/docs" || path.startsWith("/docs/");
 
   return (
     <header className="topnav">
       <div className="wrap topnav-inner">
-        <div className="brand-group">
-          <LogoMark />
-          <Link href="/" className="brand-link">
-            <span>Marrow</span>
-          </Link>
-          {beats > 0 && (
-            <span className="brand-beat tnum" aria-live="polite">
-              {bpm} bpm · 0 traps
-            </span>
-          )}
-        </div>
+        <Link href="/" className="brand-link" aria-label="Marrow home">
+          <LogoMark size={18} />
+          <span>Marrow</span>
+        </Link>
 
-        <nav className="nav-links" aria-label="Primary">
-          <Link href="/docs" className="nav-link" data-active={isDocs || undefined}>
-            Docs
-          </Link>
-          <Link href="/api" className="nav-link" data-active={path === "/api" || undefined}>
-            API
-          </Link>
-          <Link href="/playground" className="nav-link" data-active={path === "/playground" || undefined}>
-            Playground
-          </Link>
-        </nav>
+        <div className="nav-right">
+          <nav className="nav-links" aria-label="Primary">
+            <Link href="/docs" className="nav-link" data-active={isDocs || undefined}>
+              Docs
+            </Link>
+            <Link href="/api" className="nav-link" data-active={path === "/api" || undefined}>
+              API
+            </Link>
+            <a
+              href="https://github.com/Hona/marrow"
+              target="_blank"
+              rel="noreferrer"
+              className="nav-link"
+            >
+              GitHub
+            </a>
+          </nav>
 
-        <div className="nav-actions">
           <button
             type="button"
-            className="nav-drawer-btn kbd-btn"
-            onClick={() => setDrawerOpen((v) => !v)}
-            title="Open shader drawer (B)"
-          >
-            <Keycap>B</Keycap>
-            <span className="nav-drawer-label">Drawer</span>
-          </button>
-          <button
-            type="button"
-            className="nav-search kbd-btn"
+            className="nav-search"
             onClick={() => setPaletteOpen(true)}
-            aria-label="Search site"
+            aria-label="Search (Cmd+K)"
+            title="Search (⌘K)"
           >
             <IconSearch size={13} />
-            <span className="nav-search-text">Search</span>
             <Keycap>⌘K</Keycap>
           </button>
         </div>

@@ -42,7 +42,7 @@ function parseManifestClient(src: string) {
 }
 
 export function PlaygroundPage() {
-  const [sectId, setSectId] = useState<number>(4); // ASSET_VFS default
+  const [sectId, setSectId] = useState<number>(4);
   const [manifest, setManifest] = useState(INITIAL_MANIFEST);
   const [hooks, setHooks] = useState<string[]>(["HOOK_INIT", "HOOK_FRAME_BEGIN", "HOOK_HUD_2D"]);
 
@@ -102,31 +102,27 @@ ${arms}
   return (
     <div className="wrap">
       <div className="pg-head">
-        <p className="sec-eyebrow">
-          <span className="dot" />
-          <span>Interactive sandbox</span>
-        </p>
-        <h1 className="docs-h1">.clot &amp; manifest playground</h1>
+        <h1 className="docs-h1">Manifest &amp; .clot playground</h1>
         <p className="sec-sub">
-          Inspect the 10 aligned sections of a fused <span className="mono">.clot</span> image, then edit a <span className="mono">marrow.blood</span> manifest to watch its exact bitmasks and dispatch code update live.
+          Inspect the 10 aligned sections of a packed <span className="mono">.clot</span> image, or edit a{" "}
+          <span className="mono">marrow.blood</span> manifest to see its bitmasks update live.
         </p>
       </div>
 
       <div className="pg-stack">
-        {/* 1. .clot section inspector */}
         <section className="bench">
           <div className="bench-bar">
-            <span style={{ fontWeight: 500, fontSize: 13 }}>
-              pack.clot layout <span className="mono" style={{ color: "var(--fg-3)", fontWeight: 400 }}>(example 200-mod image · {(totalBytes / 1024).toFixed(1)} KiB)</span>
+            <span className="pg-bar-title">
+              pack.clot layout <span className="mono pg-bar-meta">(example · {(totalBytes / 1024).toFixed(1)} KiB)</span>
             </span>
-            <div style={{ display: "inline-flex", gap: 6 }}>
-              <StatusTag>magic CLOTIMG1</StatusTag>
+            <div className="pg-bar-tags">
+              <StatusTag>CLOTIMG1</StatusTag>
               <StatusTag>BLAKE3-256</StatusTag>
               <StatusTag tone="ink">64 B aligned</StatusTag>
             </div>
           </div>
 
-          <div style={{ padding: 16, display: "grid", gap: 14 }}>
+          <div className="pg-sect-body">
             <div className="clot-map" role="tablist" aria-label=".clot sections">
               <div className="clot-seg is-header" style={{ width: "2.2%" }} title="Header 64 B + Directory 256 B" />
               {CLOT_SECTIONS.map((s) => (
@@ -154,36 +150,33 @@ ${arms}
                   data-active={sectId === s.id}
                   onClick={() => setSectId(s.id)}
                 >
-                  {s.id} {s.name}
+                  {s.name}
                 </button>
               ))}
             </div>
 
-            <div className="tray" style={{ padding: 14, display: "grid", gap: 10 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8 }}>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <strong className="mono" style={{ fontSize: 14 }}>SECT_{activeSect.name}</strong>
+            <div className="tray pg-sect-detail">
+              <div className="pg-sect-row">
+                <div className="pg-bar-tags">
+                  <strong className="mono">SECT_{activeSect.name}</strong>
                   <StatusTag>{activeSect.offsetHex}</StatusTag>
                   <StatusTag tone="ink">{activeSect.elems}</StatusTag>
                 </div>
-                <span className="mono tnum" style={{ fontSize: 12, color: "var(--fg-2)" }}>
+                <span className="mono tnum pg-bar-meta">
                   {activeSect.bytes.toLocaleString()} B ({((activeSect.bytes / totalBytes) * 100).toFixed(1)}%)
                 </span>
               </div>
               <ShareBar pct={(activeSect.bytes / totalBytes) * 100} />
-              <p style={{ margin: 0, fontSize: 13, color: "var(--fg-2)" }}>{activeSect.desc}</p>
-              <div className="mono" style={{ fontSize: 11.5, color: "var(--fg-3)", background: "var(--code-bg)", padding: "8px 10px", borderRadius: 4 }}>
-                {activeSect.record}
-              </div>
+              <p className="pg-sect-desc">{activeSect.desc}</p>
+              <div className="mono pg-sect-rec">{activeSect.record}</div>
             </div>
           </div>
         </section>
 
-        {/* 2. Live marrow.blood editor + generated_dispatch.blood */}
         <section className="bench">
           <div className="bench-bar">
-            <span style={{ fontWeight: 500, fontSize: 13 }}>Live manifest &amp; dispatch emitter</span>
-            <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+            <span className="pg-bar-title">Manifest &amp; dispatch preview</span>
+            <div className="pg-bar-tags">
               <StatusTag>caps 0x{parsed.mask.toString(16).toUpperCase().padStart(8, "0")}</StatusTag>
               <StatusTag>hooks 0x{hooksMask.toString(16).toUpperCase().padStart(5, "0")}</StatusTag>
               <StatusTag tone={parsed.unknownCaps.length ? "danger" : parsed.hasHost ? "warn" : "ok"}>
@@ -197,9 +190,9 @@ ${arms}
           </div>
 
           <div className="pg-editor-grid">
-            <div className="toy-left">
+            <div className="pg-editor-left">
               <div className="code-bar">
-                <span className="code-lang">marrow.blood (editable)</span>
+                <span className="code-lang">marrow.blood</span>
                 <button type="button" className="whisper" onClick={() => setManifest(INITIAL_MANIFEST)}>
                   Reset
                 </button>
@@ -211,10 +204,8 @@ ${arms}
                 onChange={(e) => setManifest(e.target.value)}
                 aria-label="Editable marrow.blood manifest"
               />
-              <div style={{ padding: "10px 12px", background: "var(--tray)", boxShadow: "inset 0 1px 0 var(--line-weak)" }}>
-                <div className="mono" style={{ fontSize: 10.5, color: "var(--fg-3)", marginBottom: 6 }}>
-                  Subscribed hooks (sets UNION_HOOKS_MASK)
-                </div>
+              <div className="pg-hooks">
+                <div className="pg-hooks-lbl">Subscribed hooks</div>
                 <div className="whispers">
                   {HOOK_DEFS.map((h) => (
                     <button
@@ -231,7 +222,7 @@ ${arms}
               </div>
             </div>
 
-            <div style={{ padding: 0, background: "var(--code-bg)" }}>
+            <div className="pg-editor-right">
               <CodeBlock code={generated} lang="blood" label="generated_dispatch.blood" />
             </div>
           </div>

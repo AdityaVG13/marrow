@@ -1,38 +1,20 @@
-import { useEffect, useState } from "react";
-import { useStore } from "../lib/store";
-
-export function LogoMark({ size = 22 }: { size?: number }) {
-  const { pulseLogo } = useStore();
-  const [pulsing, setPulsing] = useState(false);
-
-  useEffect(() => {
-    if (!pulsing) return;
-    const t = window.setTimeout(() => setPulsing(false), 390);
-    return () => window.clearTimeout(t);
-  }, [pulsing]);
-
-  const handleClick = () => {
-    setPulsing(false);
-    requestAnimationFrame(() => setPulsing(true));
-    pulseLogo();
-  };
-
+export function LogoMark({ size = 18 }: { size?: number }) {
   return (
-    <button
-      type="button"
-      className="logomark-btn"
-      data-pulsing={pulsing}
-      onClick={handleClick}
-      aria-label="Marrow mark — click for a heartbeat pulse"
-      title="Tap to check Marrow's pulse"
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="logomark"
     >
-      <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true">
-        <path d="M14 2.5L24.2 8.2L14 13.9L3.8 8.2L14 2.5Z" fill="#f2f2ef" />
-        <path d="M3.8 9.8L12.9 15V25L3.8 19.8V9.8Z" fill="#b4b5ae" />
-        <path d="M24.2 9.8L15.1 15V25L24.2 19.8V9.8Z" fill="#70716c" />
-        <path d="M14 7.7L16.1 11.2C16.6 12.1 16 13.2 14.9 13.2H13.1C12 13.2 11.4 12.1 11.9 11.2L14 7.7Z" fill="var(--ink)" />
-        <path d="M14 14.6V25.5" stroke="var(--ink)" strokeWidth="1.8" strokeLinecap="round" />
-      </svg>
-    </button>
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M3.5 2H20.5C21.3284 2 22 2.67157 22 3.5V20.5C22 21.3284 21.3284 22 20.5 22H3.5C2.67157 22 2 21.3284 2 20.5V3.5C2 2.67157 2.67157 2 3.5 2ZM6 6V18H18V6H6Z"
+        fill="#f2f2ef"
+      />
+      <rect x="9" y="9" width="6" height="6" fill="#dc1f3a" />
+    </svg>
   );
 }

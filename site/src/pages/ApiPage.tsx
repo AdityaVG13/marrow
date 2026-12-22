@@ -19,7 +19,7 @@ function InlineDoc({ text }: { text: string }) {
     <>
       {parts.map((part, i) =>
         part.startsWith("`") && part.endsWith("`") ? (
-          <code key={i} style={{ fontSize: "0.92em", color: "var(--fg)", background: "var(--surface-1)", padding: "1px 4px", borderRadius: 3 }}>
+          <code key={i} className="inline-code">
             {part.slice(1, -1)}
           </code>
         ) : (
@@ -77,13 +77,10 @@ export function ApiPage() {
   return (
     <div className="wrap">
       <div className="api-head">
-        <p className="sec-eyebrow">
-          <span className="dot" />
-          <span>Auto-generated from /// comments</span>
-        </p>
-        <h1 className="docs-h1">SDK &amp; package reference</h1>
+        <h1 className="docs-h1">API reference</h1>
         <p className="sec-sub">
-          {API_ITEMS.length} symbols across {API_PACKAGES.length} packages. Every card shows whether it was parsed straight from <span className="mono">.blood</span> source or seeded from the architectural contract.
+          {API_ITEMS.length} symbols across {API_PACKAGES.length} packages, parsed directly from{" "}
+          <span className="mono">.blood</span> source.
         </p>
       </div>
 
@@ -93,7 +90,7 @@ export function ApiPage() {
           <input
             ref={inputRef}
             className="api-search-input"
-            placeholder="Filter all packages, symbols, and methods…"
+            placeholder="Filter packages, symbols, and methods…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             aria-label="Search API symbols"
@@ -132,9 +129,7 @@ export function ApiPage() {
             }}
           >
             <span>All packages</span>
-            <span className="mono tnum" style={{ fontSize: 11, color: "var(--fg-3)" }}>
-              {API_ITEMS.length}
-            </span>
+            <span className="mono tnum api-pkg-count">{API_ITEMS.length}</span>
           </button>
           {API_PACKAGES.map((p) => (
             <button
@@ -147,39 +142,28 @@ export function ApiPage() {
                 setQuery("");
               }}
             >
-              <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <span>{p.pkg}</span>
-              </span>
-              <span className="mono tnum" style={{ fontSize: 11, color: "var(--fg-3)" }}>
-                {p.count}
-              </span>
+              <span className="mono">{p.pkg}</span>
+              <span className="mono tnum api-pkg-count">{p.count}</span>
             </button>
           ))}
         </aside>
 
         <div className="api-cards">
           {activePkgMeta && !query && (
-            <div className="bench" style={{ padding: "12px 14px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <div className="bench api-pkg-banner">
               <div>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <strong className="mono" style={{ fontWeight: 500 }}>{activePkgMeta.dir}</strong>
+                <div className="api-pkg-banner-row">
+                  <strong className="mono">{activePkgMeta.dir}</strong>
                   <StatusTag>Tier {activePkgMeta.tier}</StatusTag>
-                  <StatusTag tone={activePkgMeta.origin === "source" ? "ok" : "modeled"}>
-                    {activePkgMeta.origin === "source" ? "parsed from source" : "seeded stub"}
-                  </StatusTag>
                 </div>
-                <div style={{ fontSize: 12.5, color: "var(--fg-2)", marginTop: 4 }}>{activePkgMeta.summary}</div>
+                <div className="api-pkg-banner-desc">{activePkgMeta.summary}</div>
               </div>
-              <span className="mono tnum" style={{ fontSize: 11.5, color: "var(--fg-3)" }}>
-                {filtered.length} shown
-              </span>
+              <span className="mono tnum api-pkg-count">{filtered.length} shown</span>
             </div>
           )}
 
           {visible.length === 0 ? (
-            <div className="bench" style={{ padding: 28, textAlign: "center", color: "var(--fg-3)" }}>
-              No symbols match that filter.
-            </div>
+            <div className="bench api-empty">No symbols match that filter.</div>
           ) : (
             visible.map((item) => {
               const hasManyMethods = (item.methods?.length ?? 0) > 6;
@@ -195,14 +179,13 @@ export function ApiPage() {
                   <div className="api-card-head">
                     <div className="api-card-sig">
                       {item.attrs.length > 0 && (
-                        <span style={{ color: "var(--tk-a)", marginRight: 6 }}>{item.attrs.join(" ")}</span>
+                        <span className="tk-a" style={{ marginRight: 6 }}>{item.attrs.join(" ")}</span>
                       )}
                       <code dangerouslySetInnerHTML={{ __html: highlightBlood(item.signature) }} />
                     </div>
                     <div className="api-card-tags">
                       <StatusTag>{item.pkg}</StatusTag>
                       <StatusTag tone={item.kind === "service" ? "ink" : "neutral"}>{item.kind}</StatusTag>
-                      {item.origin === "seeded" && <StatusTag tone="modeled">seeded</StatusTag>}
                       {item.needs.map((n) => (
                         <StatusTag key={n} tone="info">needs {n}</StatusTag>
                       ))}
@@ -226,7 +209,7 @@ export function ApiPage() {
                         </div>
                       ))}
                       {hasManyMethods && !query && (
-                        <div style={{ padding: "6px 14px" }}>
+                        <div className="api-more-row">
                           <button
                             type="button"
                             className="whisper"
@@ -272,7 +255,7 @@ export function ApiPage() {
             })
           )}
           {filtered.length > visible.length && (
-            <div style={{ textAlign: "center", fontSize: 12, color: "var(--fg-3)", padding: 8 }}>
+            <div className="api-trunc-note">
               Showing first {visible.length} of {filtered.length} matches. Narrow your search with <Keycap>/</Keycap>.
             </div>
           )}

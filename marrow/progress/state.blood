@@ -1,0 +1,324 @@
+namespace progress
+
+/// Standalone FIFO queue of pending advancement or quest toast node indices.
+pub struct ToastQueue {
+    /// Queued node indices waiting to be presented to the player.
+    pub items: Vec<u32>,
+}
+
+/// Creates an empty `ToastQueue`.
+pub fn ToastQueue.new() -> ToastQueue {
+    ToastQueue { items: Vec.new<u32>() }
+}
+
+/// Returns the number of queued toast node indices.
+pub fn ToastQueue.len(q: ToastQueue) -> u64 {
+    q.items.len()
+}
+
+/// Returns `true` when no toast notifications are queued.
+pub fn ToastQueue.is_empty(q: ToastQueue) -> bool {
+    q.items.len() == 0u64
+}
+
+/// Enqueues `node_idx` at the back of the toast queue.
+pub fn ToastQueue.push(mut q: ToastQueue, node_idx: u32) {
+    q.items.push(node_idx)
+}
+
+/// Appends all queued node indices into `out` in FIFO order and clears `q`.
+pub fn ToastQueue.drain(mut q: ToastQueue, mut out: Vec<u32>) {
+    let n: u64 = q.items.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(q.items[i])
+        i += 1u64
+    }
+    q.items.clear()
+}
+
+/// Declarative rule mapping an in-game trigger event to one advancement criterion bit.
+@derive(Copy, Eq)
+pub struct TriggerRule {
+    /// Trigger event category identifier (for example inventory change or entity kill).
+    pub kind: u16,
+    /// Expected target identifier hash, or `0` to match any target of `kind`.
+    pub target_hash: u64,
+    /// Owning node index in the `AdvTree`.
+    pub node_idx: u32,
+    /// Criterion bit index (`0..criteria_count`) granted when this rule matches.
+    pub crit_bit: u8,
+}
+
+/// Structure-of-Arrays per-player progression state paired with a FIFO toast queue.
+pub struct PlayerProgress {
+    /// Per-node bitmask of satisfied criteria (`bit i` corresponds to criterion `i`).
+    pub criteria_mask: Vec<u64>,
+    /// Per-node completion flag (`0` = incomplete, `1` = complete).
+    pub done: Vec<u8>,
+    /// Per-node server tick when the node transitioned to complete (`0` while incomplete).
+    pub completed_tick: Vec<u64>,
+    /// Per-node idempotent reward-claim latch (`0` = unclaimed, `1` = claimed).
+    pub reward_claimed: Vec<u8>,
+    /// FIFO queue of node indices awaiting a toast notification.
+    pub toasts: Vec<u32>,
+}
+
+/// Creates a zero-initialized `PlayerProgress` sized for `node_count` nodes.
+pub fn PlayerProgress.new(node_count: u64) -> PlayerProgress {
+    PlayerProgress {
+        criteria_mask: Vec.filled<u64>(node_count, 0u64),
+        done: Vec.filled<u8>(node_count, 0u8),
+        completed_tick: Vec.filled<u64>(node_count, 0u64),
+        reward_claimed: Vec.filled<u8>(node_count, 0u8),
+        toasts: Vec.new<u32>(),
+    }
+}
+
+/// Returns the number of node slots tracked by `prog`.
+pub fn PlayerProgress.len(prog: PlayerProgress) -> u64 {
+    prog.done.len()
+}
+
+/// Extends `prog` with zeroed incomplete slots when `node_count` exceeds its current length.
+pub fn PlayerProgress.ensure_len(mut prog: PlayerProgress, node_count: u64) {
+    while prog.criteria_mask.len() < node_count {
+        prog.criteria_mask.push(0u64)
+    }
+    while prog.done.len() < node_count {
+        prog.done.push(0u8)
+    }
+    while prog.completed_tick.len() < node_count {
+        prog.completed_tick.push(0u64)
+    }
+    while prog.reward_claimed.len() < node_count {
+        prog.reward_claimed.push(0u8)
+    }
+}
+
+priv fn prog_slot_valid(prog: PlayerProgress, idx: u64) -> bool {
+    idx < prog.done.len()
+        && idx < prog.criteria_mask.len()
+        && idx < prog.completed_tick.len()
+        && idx < prog.reward_claimed.len()
+}
+
+priv fn mask_satisfies(node: AdvNode, raw_mask: u64) -> bool {
+    let valid_mask: u64 = criteria_full_mask(node.criteria_count)
+    if valid_mask == 0u64 {
+        return false
+    }
+    let masked: u64 = raw_mask & valid_mask
+    match node.req_mode {
+        .All => masked == valid_mask,
+        .Any => masked != 0u64,
+    }
+}
+
+/// Returns `true` when `node_idx` is in bounds and currently marked complete.
+pub fn PlayerProgress.is_done(prog: PlayerProgress, node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    idx < prog.done.len() && prog.done[idx] != 0u8
+}
+
+/// Returns `true` when `crit_bit` (`0..64`) is currently set on `node_idx`.
+pub fn PlayerProgress.has_criterion(prog: PlayerProgress, node_idx: u32, crit_bit: u8) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= prog.criteria_mask.len() || crit_bit >= MAX_CRITERIA {
+        return false
+    }
+    (prog.criteria_mask[idx] & (1u64 << crit_bit.to_u64())) != 0u64
+}
+
+/// Returns `true` when the reward for `node_idx` has already been claimed.
+pub fn PlayerProgress.is_reward_claimed(prog: PlayerProgress, node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    idx < prog.reward_claimed.len() && prog.reward_claimed[idx] != 0u8
+}
+
+/// Grants `crit_bit` on `node_idx` at `tick`, respecting `AdvNode.req_mode`.
+///
+/// Returns `true` strictly on the `incomplete -> complete` transition, recording `completed_tick`
+/// and pushing `node_idx` onto `toasts` once when `show_toast` is `true`. Out-of-bounds indices,
+/// invalid `criteria_count` (`0` or `> 64`), and `crit_bit >= criteria_count` return `false`.
+pub fn PlayerProgress.grant_criterion(
+    mut prog: PlayerProgress,
+    tree: AdvTree,
+    node_idx: u32,
+    crit_bit: u8,
+    tick: u64,
+) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() || !prog_slot_valid(prog, idx) {
+        return false
+    }
+    let node: AdvNode = tree.nodes[idx]
+    if node.criteria_count == 0u8 || node.criteria_count > MAX_CRITERIA || crit_bit >= node.criteria_count {
+        return false
+    }
+    let updated: u64 = prog.criteria_mask[idx] | (1u64 << crit_bit.to_u64())
+    prog.criteria_mask[idx] = updated
+    if prog.done[idx] != 0u8 {
+        return false
+    }
+    if mask_satisfies(node, updated) {
+        prog.done[idx] = 1u8
+        prog.completed_tick[idx] = tick
+        if node.show_toast {
+            prog.toasts.push(node_idx)
+        }
+        return true
+    }
+    false
+}
+
+/// Revokes `crit_bit` on `node_idx` and re-evaluates completion against `AdvNode.req_mode`.
+///
+/// Returns `true` when `done` transitions `complete -> incomplete` (clearing `completed_tick`).
+/// Preserves `reward_claimed` so revoked and re-earned nodes cannot double-grant rewards.
+pub fn PlayerProgress.revoke_criterion(
+    mut prog: PlayerProgress,
+    tree: AdvTree,
+    node_idx: u32,
+    crit_bit: u8,
+) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() || !prog_slot_valid(prog, idx) {
+        return false
+    }
+    let node: AdvNode = tree.nodes[idx]
+    if node.criteria_count == 0u8 || node.criteria_count > MAX_CRITERIA || crit_bit >= node.criteria_count {
+        return false
+    }
+    let updated: u64 = prog.criteria_mask[idx] & (~(1u64 << crit_bit.to_u64()))
+    prog.criteria_mask[idx] = updated
+    if prog.done[idx] != 0u8 && !mask_satisfies(node, updated) {
+        prog.done[idx] = 0u8
+        prog.completed_tick[idx] = 0u64
+        return true
+    }
+    false
+}
+
+/// Grants every criterion bit in `0..criteria_count` for `node_idx` at `tick`.
+///
+/// Returns `true` strictly on the `incomplete -> complete` transition, recording `completed_tick`
+/// and pushing `node_idx` onto `toasts` once when `show_toast` is `true`.
+pub fn PlayerProgress.grant_all(
+    mut prog: PlayerProgress,
+    tree: AdvTree,
+    node_idx: u32,
+    tick: u64,
+) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= tree.nodes.len() || !prog_slot_valid(prog, idx) {
+        return false
+    }
+    let node: AdvNode = tree.nodes[idx]
+    if node.criteria_count == 0u8 || node.criteria_count > MAX_CRITERIA {
+        return false
+    }
+    prog.criteria_mask[idx] = criteria_full_mask(node.criteria_count)
+    if prog.done[idx] != 0u8 {
+        return false
+    }
+    prog.done[idx] = 1u8
+    prog.completed_tick[idx] = tick
+    if node.show_toast {
+        prog.toasts.push(node_idx)
+    }
+    true
+}
+
+/// Clears all criteria bits, completion flag, and `completed_tick` for `node_idx`.
+///
+/// Returns `true` when `done` transitions `complete -> incomplete`. Preserves `reward_claimed`
+/// so a previously claimed reward can never be claimed a second time.
+pub fn PlayerProgress.revoke_all(mut prog: PlayerProgress, node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if !prog_slot_valid(prog, idx) {
+        return false
+    }
+    let was_done: bool = prog.done[idx] != 0u8
+    prog.criteria_mask[idx] = 0u64
+    prog.done[idx] = 0u8
+    prog.completed_tick[idx] = 0u64
+    was_done
+}
+
+/// Claims the reward for `node_idx` at most once and only when `node_idx` is complete.
+///
+/// Returns `true` only on the single `unclaimed -> claimed` transition while `done[node_idx] != 0`.
+pub fn PlayerProgress.claim_reward(mut prog: PlayerProgress, node_idx: u32) -> bool {
+    let idx: u64 = node_idx.to_u64()
+    if idx >= prog.done.len() || idx >= prog.reward_claimed.len() {
+        return false
+    }
+    if prog.done[idx] == 0u8 || prog.reward_claimed[idx] != 0u8 {
+        return false
+    }
+    prog.reward_claimed[idx] = 1u8
+    true
+}
+
+/// Appends all queued toast node indices into `out` in FIFO order and clears `prog.toasts`.
+pub fn PlayerProgress.drain_toasts(mut prog: PlayerProgress, mut out: Vec<u32>) {
+    let n: u64 = prog.toasts.len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(prog.toasts[i])
+        i += 1u64
+    }
+    prog.toasts.clear()
+}
+
+/// Returns the number of nodes currently marked complete in `prog`.
+pub fn PlayerProgress.completed_count(prog: PlayerProgress) -> u64 {
+    let n: u64 = prog.done.len()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if prog.done[i] != 0u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns overall completion percentage in basis points (`0..=10000`, `0` when empty).
+pub fn PlayerProgress.percent_bps(prog: PlayerProgress) -> u32 {
+    let total: u64 = prog.done.len()
+    if total == 0u64 {
+        return 0u32
+    }
+    let done: u64 = PlayerProgress.completed_count(prog)
+    ((done * BPS_FULL) / total).to_u32()
+}
+
+/// Evaluates `rules` against `(kind, target_hash)` and grants each matching criterion at `tick`.
+///
+/// A rule with `target_hash == 0` matches any target of the same `kind`. Returns the number of
+/// nodes that transitioned `incomplete -> complete` during this dispatch.
+pub fn match_triggers(
+    tree: AdvTree,
+    rules: [TriggerRule],
+    mut prog: PlayerProgress,
+    kind: u16,
+    target_hash: u64,
+    tick: u64,
+) -> u32 {
+    let n: u64 = rules.len()
+    let completed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let rule: TriggerRule = rules[i]
+        if rule.kind == kind && (rule.target_hash == 0u64 || rule.target_hash == target_hash) {
+            if PlayerProgress.grant_criterion(mut prog, tree, rule.node_idx, rule.crit_bit, tick) {
+                completed += 1u32
+            }
+        }
+        i += 1u64
+    }
+    completed
+}

@@ -1,50 +1,42 @@
-import { BeamDiagram } from "../components/BeamDiagram";
+import { useState } from "react";
 import { BenchPanel } from "../components/BenchPanel";
-import { CapFirewall } from "../components/CapFirewall";
-import { DagMap } from "../components/DagMap";
 import { HeroComparator } from "../components/HeroComparator";
-import { HeroDots } from "../components/HeroDots";
 import { IconArrowRight } from "../components/Icons";
 import { InstallMatrix } from "../components/InstallMatrix";
-import { ModToy } from "../components/ModToy";
-import { Keycap } from "../components/Primitives";
-import { Showcase } from "../components/Showcase";
+import { CopyButton } from "../components/Primitives";
+import { GALLERY_SHOTS, SAMPLE_MOD_CODE, SAMPLE_TEST_CODE } from "../data/siteData";
+import { highlightBlood } from "../lib/highlight";
 import { Link } from "../lib/router";
 import { useStore } from "../lib/store";
 
 export function HomePage() {
-  const { setDrawerOpen } = useStore();
+  const { requestPlayDemo } = useStore();
+  const [codeTab, setCodeTab] = useState<"mod" | "test">("mod");
+
+  const activeCode = codeTab === "mod" ? SAMPLE_MOD_CODE : SAMPLE_TEST_CODE;
+
+  const onWatchDemo = () => {
+    requestPlayDemo();
+    const el = document.getElementById("demo");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
 
   return (
     <>
-      {/* 1. Hero + Real-Frame Hairline Comparator + Docked Boot Race */}
       <section className="hero">
-        <HeroDots />
         <div className="wrap">
-          <div className="hero-head">
-            <h1 className="hero-title">
-              Stop staring at loading bars<span className="accent-dot">.</span>
-            </h1>
+          <div className="hero-copy">
+            <h1 className="hero-title">The modern mod loader for Minecraft.</h1>
             <p className="hero-sub">
-              Marrow fuses your Blood mods into one memory-mapped <span className="mono">.clot</span> — one binary, zero Mixin, Minecraft{" "}
-              <span className="tnum">1.7.10</span> to <span className="tnum">26.1.2</span>.
+              Instant startup, higher frame rates, and live reload on save. Built in Blood — write a mod once and run it
+              across 1.7.10, 1.21.1, and 26.1.2.
             </p>
-            <div className="hero-ctas">
-              <a href="#install" className="btn btn-primary">
-                Install
-              </a>
-              <Link href="/docs/quickstart" className="btn">
-                <span>Read the 60s guide</span>
-                <IconArrowRight size={13} />
+            <div className="hero-actions">
+              <Link href="/docs/quickstart" className="btn btn-primary">
+                Get started
               </Link>
-              <button
-                type="button"
-                className="hero-hint kbd-btn"
-                onClick={() => setDrawerOpen(true)}
-              >
-                <span>Press</span>
-                <Keycap>B</Keycap>
-                <span>for shader drawer</span>
+              <button type="button" className="btn" onClick={onWatchDemo}>
+                Watch demo
               </button>
             </div>
           </div>
@@ -53,146 +45,97 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* 2. Progressive-Disclosure Mod + Hot-Reload & Trap Firewall Toy */}
-      <section className="sec" id="mods">
+      <section className="sec" id="gallery">
         <div className="wrap">
           <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>01 · 5-service SDK</span>
-              </p>
-              <h2 className="sec-title">
-                Wait, how tiny is a <em>real</em> mod?
-              </h2>
-              <p className="sec-sub">
-                Start with eleven lines of Blood. Switch a preset to watch a 315 ms incremental reload — or trip the trap firewall without crashing the world.
-              </p>
-            </div>
+            <h2 className="sec-title">In game.</h2>
+            <p className="sec-sub">Real captures from Minecraft 1.21.1 on an RTX 5070 Ti.</p>
           </div>
-          <ModToy />
+
+          <div className="gallery-grid">
+            {GALLERY_SHOTS.map((shot) => (
+              <figure key={shot.id} className="gallery-item">
+                <div className="gallery-frame">
+                  <img
+                    src={shot.src}
+                    alt={shot.alt}
+                    decoding="async"
+                    className={shot.cropToast ? "is-toast-cropped" : undefined}
+                  />
+                </div>
+                <figcaption className="gallery-cap">
+                  <strong>{shot.title}</strong>
+                  <span>{shot.caption}</span>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
         </div>
       </section>
 
-      {/* 3. 9-Hop vs 1-Beam Diagram */}
-      <section className="sec" id="architecture">
-        <div className="wrap">
-          <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>02 · Zero pass-the-parcel</span>
-              </p>
-              <h2 className="sec-title">Stop passing the parcel.</h2>
-              <p className="sec-sub">
-                Legacy loaders unpack, rewrite, reflect, and re-parse on every boot. Marrow maps one image once and shoots straight across a 17 ns off-heap frame.
-              </p>
-            </div>
-          </div>
-          <BeamDiagram />
-        </div>
-      </section>
-
-      {/* 4. Built with Marrow Showcase */}
-      <section className="sec" id="showcase">
-        <div className="wrap">
-          <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>03 · Built with Marrow</span>
-              </p>
-              <h2 className="sec-title">Five first-party mods, one binary.</h2>
-              <p className="sec-sub">
-                Shaders, telemetry, zoom, live inspection, and 10,000-node factories — all compiled from the exact same public SDK.
-              </p>
-            </div>
-          </div>
-          <Showcase />
-        </div>
-      </section>
-
-      {/* 5. Capability Firewall Playground */}
-      <section className="sec" id="security">
-        <div className="wrap">
-          <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>04 · Deny by default</span>
-              </p>
-              <h2 className="sec-title">A HUD mod can&apos;t read your disk.</h2>
-              <p className="sec-sub">
-                Every mod starts with <span className="mono">caps: []</span>. Host syscalls are refused at compile time unless you explicitly grant them.
-              </p>
-            </div>
-            <Link href="/playground" className="btn btn-sm btn-ghost">
-              <span>Full playground</span>
-              <IconArrowRight size={12} />
+      <section className="sec" id="code">
+        <div className="wrap code-split">
+          <div className="code-copy">
+            <h2 className="sec-title">A real mod in twelve lines.</h2>
+            <p className="sec-sub">
+              Only ask for the services you use. Save to reload live, and run tests without opening Minecraft.
+            </p>
+            <Link href="/docs/first-mod" className="text-link">
+              <span>Write your first mod</span>
+              <IconArrowRight size={13} />
             </Link>
           </div>
-          <CapFirewall />
+
+          <div className="code-wrap">
+            <div className="code-bar">
+              <div className="whispers" role="tablist" aria-label="Code example">
+                <button
+                  type="button"
+                  role="tab"
+                  className="whisper"
+                  aria-selected={codeTab === "mod"}
+                  data-active={codeTab === "mod"}
+                  onClick={() => setCodeTab("mod")}
+                >
+                  Mod
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className="whisper"
+                  aria-selected={codeTab === "test"}
+                  data-active={codeTab === "test"}
+                  onClick={() => setCodeTab("test")}
+                >
+                  Test
+                </button>
+              </div>
+              <CopyButton text={activeCode} />
+            </div>
+            <pre className="code-pre">
+              <code dangerouslySetInnerHTML={{ __html: highlightBlood(activeCode) }} />
+            </pre>
+          </div>
         </div>
       </section>
 
-      {/* 6. Honest Benchmarks */}
       <section className="sec" id="benchmarks">
         <div className="wrap">
           <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>05 · Measurements</span>
-              </p>
-              <h2 className="sec-title">Honest numbers, caveats included.</h2>
-              <p className="sec-sub">
-                Captured on real hardware logs. Unmeasured targets are hatched and labeled <span className="mono">modeled</span> until backed by a JSON receipt.
-              </p>
-            </div>
+            <h2 className="sec-title">Measured on real hardware.</h2>
+            <p className="sec-sub">Every number below comes from a real run, with caveats included.</p>
           </div>
           <BenchPanel />
         </div>
       </section>
 
-      {/* 7. Install & Version Matrix */}
-      <section className="sec" id="install">
+      <section className="sec sec-end" id="install">
         <div className="wrap">
           <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>06 · Install</span>
-              </p>
-              <h2 className="sec-title">Pick your era. Paste one line.</h2>
-              <p className="sec-sub">
-                One native CLI plus a thin Java host adapter. Zero ASM JAR, zero Mixin, zero edits to your vanilla files.
-              </p>
-            </div>
+            <h2 className="sec-title">Start in one minute.</h2>
+            <p className="sec-sub">Standalone mod loader for vanilla Minecraft 1.7.10, 1.21.1, and 26.1.2. No Forge, NeoForge, Fabric, or Mixin required.</p>
           </div>
           <InstallMatrix />
-        </div>
-      </section>
-
-      {/* 8. Strict-DAG Package Map */}
-      <section className="sec sec-tight" id="packages">
-        <div className="wrap">
-          <div className="sec-head">
-            <div>
-              <p className="sec-eyebrow">
-                <span className="dot" />
-                <span>07 · Strict DAG</span>
-              </p>
-              <h2 className="sec-title">Zero circular dependencies.</h2>
-              <p className="sec-sub">
-                Plain one-word packages arranged in five tiers. Dependencies only ever point downward.
-              </p>
-            </div>
-            <Link href="/api" className="btn btn-sm btn-ghost">
-              <span>Browse API reference</span>
-              <IconArrowRight size={12} />
-            </Link>
-          </div>
-          <DagMap />
         </div>
       </section>
     </>

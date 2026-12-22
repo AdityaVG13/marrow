@@ -1,0 +1,233 @@
+namespace progress
+
+// Inner binary payload wrapped inside a `save.BlobFrame` (`MSAV1`, CRC-32 + BLAKE3-256 + DEFLATE):
+//   Header (20 bytes, all little-endian):
+//     0x00..0x04  magic        [u8; 4]   "MPRG"
+//     0x04..0x08  node_count   u32 LE    number of tracked advancement/quest nodes N
+//     0x08..0x0C  toast_count  u32 LE    number of pending toast node indices T
+//     0x0C..0x10  stat_count   u32 LE    number of non-zero stat entries S (strictly ascending keys)
+//     0x10..0x14  flags        u32 LE    reserved, must be 0
+//   Node SoA arrays (N * 18 bytes):
+//     criteria_mask   [u64 LE; N]
+//     completed_tick  [u64 LE; N]
+//     done            [u8; N]            each byte is 0 or 1
+//     reward_claimed  [u8; N]            each byte is 0 or 1
+//   Toast queue (T * 4 bytes):
+//     toasts          [u32 LE; T]        each index satisfies `< N`
+//   Sorted stat SoA arrays (S * 16 bytes):
+//     stat_keys       [u64 LE; S]        strictly ascending packed `u64` keys
+//     stat_values     [i64 LE; S]        two's-complement counters
+
+/// Schema version recorded in `save.BlobFrame` headers emitted by `encode_progress`.
+pub const PROGRESS_SCHEMA_VERSION: u32 = 1u32
+
+/// 64-bit schema fingerprint (`"MRPROGV1"`) recorded in `save.BlobFrame` headers.
+pub const PROGRESS_SCHEMA_HASH: u64 = 0x4D52_5052_4F47_5631u64
+
+priv const PAYLOAD_HEADER_BYTES: u64 = 20u64
+priv const NODE_RECORD_BYTES: u64 = 18u64
+priv const TOAST_RECORD_BYTES: u64 = 4u64
+priv const STAT_RECORD_BYTES: u64 = 16u64
+
+priv fn has_payload_magic(raw: [u8]) -> bool {
+    raw.len() >= 4u64
+        && raw[0u64] == 0x4Du8
+        && raw[1u64] == 0x50u8
+        && raw[2u64] == 0x52u8
+        && raw[3u64] == 0x47u8
+}
+
+/// Encodes `prog` and `stats` into a deterministic, checksummed `save.BlobFrame`.
+///
+/// Stats are emitted sorted by ascending `u64` key (omitting zero entries) so insertion order
+/// does not affect output bytes. The outer frame carries an IEEE CRC-32 header checksum, a
+/// BLAKE3-256 digest over header and payload, and raw DEFLATE compression when smaller.
+pub fn encode_progress(prog: PlayerProgress, stats: StatTable) -> Vec<u8> {
+    let n: u64 = prog.done.len()
+    assert prog.criteria_mask.len() == n
+    assert prog.completed_tick.len() == n
+    assert prog.reward_claimed.len() == n
+    let t: u64 = prog.toasts.len()
+    let sorted_stats: Vec<StatEntry> = stat_collect_sorted(stats)
+    let s: u64 = sorted_stats.len()
+    assert n <= U32_MAX_U64 && t <= U32_MAX_U64 && s <= U32_MAX_U64
+
+    let total: u64 = PAYLOAD_HEADER_BYTES
+        + n * NODE_RECORD_BYTES
+        + t * TOAST_RECORD_BYTES
+        + s * STAT_RECORD_BYTES
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+
+    buf.push_bytes([0x4Du8, 0x50u8, 0x52u8, 0x47u8])
+    buf.push_u32_le(n.to_u32())
+    buf.push_u32_le(t.to_u32())
+    buf.push_u32_le(s.to_u32())
+    buf.push_u32_le(0u32)
+
+    let i: u64 = 0u64
+    while i < n {
+        buf.push_u64_le(prog.criteria_mask[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        buf.push_u64_le(prog.completed_tick[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        let d: u8 = if prog.done[i] != 0u8 { 1u8 } else { 0u8 }
+        buf.push_byte(d)
+        i += 1u64
+    }
+    i = 0u64
+    while i < n {
+        let r: u8 = if prog.reward_claimed[i] != 0u8 { 1u8 } else { 0u8 }
+        buf.push_byte(r)
+        i += 1u64
+    }
+    i = 0u64
+    while i < t {
+        assert prog.toasts[i].to_u64() < n
+        buf.push_u32_le(prog.toasts[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < s {
+        buf.push_u64_le(sorted_stats[i].key)
+        i += 1u64
+    }
+    i = 0u64
+    while i < s {
+        buf.push_u64_le(sorted_stats[i].value.to_u64())
+        i += 1u64
+    }
+
+    save.encode_blob(PROGRESS_SCHEMA_HASH, PROGRESS_SCHEMA_VERSION, buf.view_of(), true)
+}
+
+/// Decodes and authenticates a `save.BlobFrame` produced by `encode_progress`.
+///
+/// Enforces `max_bytes` before inflating the payload (decompression-bomb guard), verifies header
+/// CRC-32 and BLAKE3-256 integrity, checks schema identity and version, validates exact payload
+/// length, boolean flag bytes, toast bounds, and strictly ascending stat keys. Returned stats
+/// start clean with `dirty_count() == 0`.
+pub fn decode_progress(raw: [u8], max_bytes: u32) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    if blob.schema_hash != PROGRESS_SCHEMA_HASH {
+        fail save.SaveError.BadHeader
+    }
+    if blob.schema_version != PROGRESS_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+
+    let p: [u8] = blob.payload.view_of()
+    if p.len() < 4u64 {
+        fail save.SaveError.Truncated
+    }
+    if !has_payload_magic(p) {
+        fail save.SaveError.BadMagic
+    }
+    if p.len() < PAYLOAD_HEADER_BYTES {
+        fail save.SaveError.Truncated
+    }
+
+    let node_count: u64 = std.bytes.load_u32_le(p, 4u64).to_u64()
+    let toast_count: u64 = std.bytes.load_u32_le(p, 8u64).to_u64()
+    let stat_count: u64 = std.bytes.load_u32_le(p, 12u64).to_u64()
+    let flags: u32 = std.bytes.load_u32_le(p, 16u64)
+    if flags != 0u32 {
+        fail save.SaveError.BadHeader
+    }
+
+    let expected: u64 = PAYLOAD_HEADER_BYTES
+        + node_count * NODE_RECORD_BYTES
+        + toast_count * TOAST_RECORD_BYTES
+        + stat_count * STAT_RECORD_BYTES
+    if p.len() < expected {
+        fail save.SaveError.Truncated
+    }
+    if p.len() > expected {
+        fail save.SaveError.BadHeader
+    }
+
+    let criteria_mask: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let completed_tick: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let done: Vec<u8> = Vec.with_capacity<u8>(node_count)
+    let reward_claimed: Vec<u8> = Vec.with_capacity<u8>(node_count)
+    let toasts: Vec<u32> = Vec.with_capacity<u32>(toast_count)
+
+    let off: u64 = PAYLOAD_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < node_count {
+        criteria_mask.push(std.bytes.load_u64_le(p, off))
+        off += 8u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < node_count {
+        completed_tick.push(std.bytes.load_u64_le(p, off))
+        off += 8u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < node_count {
+        let b: u8 = p[off]
+        if b > 1u8 {
+            fail save.SaveError.BadHeader
+        }
+        done.push(b)
+        off += 1u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < node_count {
+        let b: u8 = p[off]
+        if b > 1u8 {
+            fail save.SaveError.BadHeader
+        }
+        reward_claimed.push(b)
+        off += 1u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < toast_count {
+        let tid: u32 = std.bytes.load_u32_le(p, off)
+        if tid.to_u64() >= node_count {
+            fail save.SaveError.BadHeader
+        }
+        toasts.push(tid)
+        off += 4u64
+        i += 1u64
+    }
+
+    let keys_off: u64 = off
+    let vals_off: u64 = off + stat_count * 8u64
+    let stats: StatTable = StatTable.with_capacity(stat_count)
+    let prev_key: u64 = 0u64
+    i = 0u64
+    while i < stat_count {
+        let k: u64 = std.bytes.load_u64_le(p, keys_off + i * 8u64)
+        if i > 0u64 {
+            if k == prev_key {
+                fail save.SaveError.DuplicateKey
+            }
+            if k < prev_key {
+                fail save.SaveError.BadHeader
+            }
+        }
+        prev_key = k
+        let v: i64 = std.bytes.load_u64_le(p, vals_off + i * 8u64).to_i64()
+        stat_insert_clean(mut stats, k, v)
+        i += 1u64
+    }
+
+    let prog: PlayerProgress = PlayerProgress {
+        criteria_mask: move criteria_mask,
+        done: move done,
+        completed_tick: move completed_tick,
+        reward_claimed: move reward_claimed,
+        toasts: move toasts,
+    }
+    (move prog, move stats)
+}

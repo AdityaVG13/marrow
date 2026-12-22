@@ -1,6 +1,5 @@
 /**
  * Lightweight zero-dependency syntax highlighter for Blood, shell, JSON, and C.
- * Uses the Anomaly tk-* token classes (adapted from blood/site/src/highlight.ts).
  */
 
 type Role = "k" | "s" | "n" | "t" | "f" | "a" | "c" | "p";
@@ -28,10 +27,11 @@ const SHELL_RULES: [RegExp, Role | null][] = [
   [/#[^\n]*/y, "c"],
   [/"(?:\\.|[^"\\\n])*"?|'(?:[^'\\\n]|\\.)*'?/y, "s"],
   [/--?[a-zA-Z0-9_-]+/y, "a"],
-  [/\b(?:marrow|blood|curl|irm|iex|brew|bun|npx|java|cd|cat|mkdir|export|set)\b/y, "k"],
+  [/(?:\.\\marrow\.exe|\.\/marrow)\b/y, "k"],
+  [/\b(?:git|marrow|blood|curl|brew|bun|npx|java|cd|cat|mkdir|export|set)\b/y, "k"],
   [/\b\d+(?:\.\d+)*\b/y, "n"],
   [/[|&;><=()]/y, "p"],
-  [/[A-Za-z0-9_./:-]+/y, null],
+  [/[A-Za-z0-9_./\\:-]+/y, null],
 ];
 
 const JSON_RULES: [RegExp, Role | null][] = [

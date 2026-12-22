@@ -40,7 +40,7 @@ const MARROW_DIR = join(REPO_DIR, "marrow");
 const OUT_DIR = join(SITE_DIR, "src", "generated");
 
 const PACKAGES: { dir: string; pkg: string; namespace: string; tier: number; summary: string }[] = [
-  { dir: "sdk", pkg: "marrow", namespace: "marrow", tier: 1, summary: "Public 5-service mod SDK and deterministic SimHost test layer." },
+  { dir: "sdk", pkg: "marrow", namespace: "marrow", tier: 1, summary: "Public 4-service mod SDK (Host, Ui, Gpu, Sim) and SimHost test layer." },
   { dir: "wire", pkg: "wire", namespace: "wire", tier: 0, summary: "Zero-copy HostFrame (4,096 B), SPSC rings, hook bits, and little-endian codecs." },
   { dir: "pack", pkg: "pack", namespace: "pack", tier: 0, summary: "Deterministic .clot fused pack builder (BLAKE3-256) and zero-alloc mmap reader." },
   { dir: "manifest", pkg: "manifest", namespace: "manifest", tier: 0, summary: "marrow.blood parser, capability bitmaps, Kahn topological solver, and dispatch emitter." },

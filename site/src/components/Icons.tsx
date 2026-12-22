@@ -65,19 +65,20 @@ export function IconPause({ size = 12, ...p }: P) {
   );
 }
 
-export function IconReplay({ size = 13, ...p }: P) {
+export function IconVolume({ size = 13, ...p }: P) {
   return (
     <svg {...base(size)} {...p}>
-      <path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L2.5 6.7" />
-      <path d="M2.5 3.3v3.4h3.4" />
+      <path d="M2.5 6.2H5.2L8.5 3.4V12.6L5.2 9.8H2.5V6.2Z" />
+      <path d="M11 5.6C11.9 6.3 12.4 7.1 12.4 8C12.4 8.9 11.9 9.7 11 10.4" />
     </svg>
   );
 }
 
-export function IconClose({ size = 14, ...p }: P) {
+export function IconVolumeOff({ size = 13, ...p }: P) {
   return (
     <svg {...base(size)} {...p}>
-      <path d="M4 4l8 8M12 4l-8 8" />
+      <path d="M2.5 6.2H5.2L8.5 3.4V12.6L5.2 9.8H2.5V6.2Z" />
+      <path d="M11 6L14 10M14 6L11 10" />
     </svg>
   );
 }
@@ -94,14 +95,6 @@ export function IconArrowRight({ size = 13, ...p }: P) {
   return (
     <svg {...base(size)} {...p}>
       <path d="M3 8h10M9 4l4 4-4 4" />
-    </svg>
-  );
-}
-
-export function IconSpark({ size = 13, ...p }: P) {
-  return (
-    <svg {...base(size)} {...p}>
-      <path d="M8.5 2L3.8 8.8H8L7.5 14L12.2 7.2H8L8.5 2Z" />
     </svg>
   );
 }

@@ -2,27 +2,8 @@ import { useState, type ReactNode } from "react";
 import { highlightCode, type CodeLang } from "../lib/highlight";
 import { IconCheck, IconChevron, IconCopy } from "./Icons";
 
-export function SvgPatterns() {
-  return (
-    <svg className="svg-defs" aria-hidden="true">
-      <defs>
-        <pattern id="marrow-dm" width="6" height="6" patternUnits="userSpaceOnUse">
-          <rect x="2" y="2" width="1.5" height="1.5" fill="rgba(242,242,239,0.22)" />
-        </pattern>
-        <pattern id="marrow-hatch" width="6" height="6" patternUnits="userSpaceOnUse">
-          <path d="M-1,1 l2,-2 M0,6 l6,-6 M5,7 l2,-2" stroke="rgba(242,242,239,0.28)" strokeWidth="0.9" />
-        </pattern>
-      </defs>
-    </svg>
-  );
-}
-
-export function Keycap({ children, pressed }: { children: ReactNode; pressed?: boolean }) {
-  return (
-    <kbd className="kbd" data-pressed={pressed || undefined}>
-      {children}
-    </kbd>
-  );
+export function Keycap({ children }: { children: ReactNode }) {
+  return <kbd className="kbd">{children}</kbd>;
 }
 
 export type TagTone = "neutral" | "ink" | "ok" | "warn" | "danger" | "info" | "modeled";
@@ -36,17 +17,38 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   const [copied, setCopied] = useState(false);
 
   const onCopy = async () => {
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard blocked in non-HTTPS contexts
     }
   };
 
   return (
-    <button type="button" className="copy-btn" data-copied={copied} onClick={onCopy} aria-label={label}>
+    <button type="button" className="copy-btn" data-copied={copied} onClick={onCopy} aria-label={copied ? "Copied" : label}>
       {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
       <span>{copied ? "Copied" : label}</span>
     </button>
@@ -124,35 +126,6 @@ export function CodeBlock({
           )}
         </div>
       )}
-    </div>
-  );
-}
-
-export function DataBar({
-  pct,
-  tone = "ink",
-  height = 14,
-  dotHeadroom = true,
-  hatch = false,
-  minPx = 2,
-}: {
-  pct: number;
-  tone?: "ink" | "muted" | "warn" | "modeled" | "hatched";
-  height?: number;
-  dotHeadroom?: boolean;
-  hatch?: boolean;
-  minPx?: number;
-}) {
-  const clamped = Math.max(0, Math.min(100, pct));
-  const widthStyle = clamped === 0 ? "0%" : `max(${minPx}px, ${clamped.toFixed(2)}%)`;
-  return (
-    <div className="databar" style={{ height }}>
-      {(dotHeadroom || hatch) && (
-        <svg className="databar-svg" aria-hidden="true" preserveAspectRatio="none">
-          <rect width="100%" height="100%" fill={hatch ? "url(#marrow-hatch)" : "url(#marrow-dm)"} />
-        </svg>
-      )}
-      <div className={`databar-fill is-${tone}`} style={{ width: widthStyle }} />
     </div>
   );
 }
