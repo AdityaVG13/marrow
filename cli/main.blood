@@ -41,6 +41,8 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n")
     b.push_str("  diff-png <a> <b> [--out-diff <p>] [--json]    compare PNGs (MAE %, RMSE, 5x crimson diff)\n")
     b.push_str("  docs [--root <d>] [--symbol <s>] [--json]     extract /// API docs as text or JSON\n")
+    b.push_str("  capture-docs [--slug <s>] [--out <d>] [--list] capture docs DemoStage media and encode web\n")
+    b.push_str("  encode-web <in> -o <out.webp|out.webm>        encode PNG/MP4 with Pareto WebP/VP9 flags\n")
     b.push_str("  gen-pack --count <N> -o <dir> [--seed <N>]    generate deterministic 4-layer acyclic pack\n")
     b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
     b.push_str("  tree [mods-dir] [--json]                      print resolved mod dependency tree\n\n")
@@ -104,6 +106,10 @@ priv fn run_cli() -> u8 needs {
         return cmd_diff_png(args)
     } else if cmd == "docs" {
         return cmd_docs(args)
+    } else if cmd == "capture-docs" {
+        return cmd_capture_docs(args)
+    } else if cmd == "encode-web" {
+        return cmd_encode_web(args)
     } else if cmd == "gen-pack" {
         return cmd_gen_pack(args)
     } else if cmd == "doctor" {
@@ -829,4 +835,201 @@ test "cli_import_assets_parsing_and_json" {
         std.json.Bad { .. } => false,
     }
     assert valid_json
+}
+
+test "cli_capture_plan_ffmpeg_and_manifest" {
+    // 1. Valid capture plan parsing.
+    let sample: str = "{\"version\":1,\"default_out_dir\":\"site/public/media/docs\",\"seed\":42,\"guides_total\":28,\"demo_stages_total\":2,\"captures\":[{\"slug\":\"quickstart\",\"id\":\"title\",\"demo_index\":1,\"mode\":\"single\",\"pane\":\"single\",\"kind\":\"image\",\"seed\":42,\"out_rel\":\"site/public/media/docs/quickstart-title.webp\",\"target_path\":null,\"requires\":\"core_hud\",\"label\":\"Title\",\"note\":\"\",\"steps\":[{\"method\":\"POST\",\"path\":\"/wait\",\"body\":{\"frames\":20}},{\"method\":\"GET\",\"path\":\"/screenshot?stage=final\",\"save\":\"raw\"}]},{\"slug\":\"first-weapon\",\"id\":\"crimson\",\"kind\":\"video\",\"out_rel\":\"site/public/media/docs/first-weapon-crimson.webm\",\"requires\":\"video_record\",\"steps\":[{\"method\":\"POST\",\"path\":\"/record/start\",\"body\":{\"pace\":\"fixed_step\",\"fps\":60,\"out_path\":\"$$RAW_OUT\"}},{\"method\":\"POST\",\"path\":\"/record/stop\",\"body\":{}}]}]}"
+    let parsed_ok: bool = match parse_capture_plan(sample) {
+        .Ok { value } => {
+            value.version == 1u32
+                && value.seed == 42u64
+                && value.guides_total == 28u32
+                && value.captures.len() == 2u64
+                && value.captures[0u64].slug == "quickstart"
+                && value.captures[0u64].id == "title"
+                && value.captures[0u64].kind == CaptureKind.Image
+                && value.captures[0u64].requires_tier == CaptureRequires.CoreHud
+                && value.captures[0u64].steps.len() == 2u64
+                && value.captures[0u64].steps[0u64].method == "POST"
+                && value.captures[0u64].steps[0u64].path == "/wait"
+                && value.captures[0u64].steps[0u64].body_json == "{\"frames\":20}"
+                && value.captures[0u64].steps[1u64].save == "raw"
+                && value.captures[1u64].kind == CaptureKind.Video
+                && value.captures[1u64].requires_tier == CaptureRequires.VideoRecord
+                && value.captures[1u64].seed == 42u64
+                && capture_target_path(value.captures[0u64], DEFAULT_CAPTURE_OUT_DIR) == "site/public/media/docs/quickstart-title.webp"
+                && capture_target_path(value.captures[0u64], "tmp/out") == "tmp/out/quickstart-title.webp"
+                && capture_raw_path(value.captures[0u64], "tmp/out", true) == "tmp/out/quickstart-title.raw.png"
+                && capture_raw_path(value.captures[1u64], "tmp/out", false) == "tmp/out/first-weapon-crimson.mp4"
+        },
+        .Err { .. } => false,
+    }
+    assert parsed_ok
+
+    // 2. Reject malformed plans, duplicates, empty steps, and traversal paths.
+    assert parse_capture_plan("not json") is .Err
+    assert parse_capture_plan("{\"captures\":[]} trailing") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"../evil\",\"id\":\"a\",\"kind\":\"image\",\"out_rel\":\"a.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]}]}") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"image\",\"out_rel\":\"../x.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]}]}") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"gif\",\"out_rel\":\"a.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]}]}") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"image\",\"out_rel\":\"a.webp\",\"requires\":\"core_hud\",\"steps\":[]}]}") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"image\",\"out_rel\":\"a.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"DELETE\",\"path\":\"/state\"}]}]}") is .Err
+    assert parse_capture_plan("{\"captures\":[{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"image\",\"out_rel\":\"a.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]},{\"slug\":\"a\",\"id\":\"b\",\"kind\":\"image\",\"out_rel\":\"a2.webp\",\"requires\":\"core_hud\",\"steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]}]}") is .Err
+
+    // 3. Path safety and $$RAW_OUT substitution.
+    assert is_safe_ffmpeg_path("out/frame.png")
+    assert !is_safe_ffmpeg_path("")
+    assert !is_safe_ffmpeg_path("-malicious.png")
+    assert is_safe_rel_path("site/public/media/docs/a.webp")
+    assert !is_safe_rel_path("/abs/a.webp")
+    assert !is_safe_rel_path("C:/abs/a.webp")
+    assert !is_safe_rel_path("site/../a.webp")
+
+    let sub: str = substitute_raw_out_placeholder(
+        "{\"pace\":\"fixed_step\",\"out_path\":\"$$RAW_OUT\"}",
+        "C:\\tmp\\clip.mp4",
+    )
+    assert sub == "{\"pace\":\"fixed_step\",\"out_path\":\"C:\\\\tmp\\\\clip.mp4\"}"
+    let sub_def: str = substitute_raw_out_placeholder("", "out/a.mp4")
+    assert sub_def.contains("\"out_path\":\"out/a.mp4\"")
+    assert sub_def.contains("\"pace\":\"fixed_step\"")
+
+    // 4. Pareto-frontier ffmpeg WebP and VP9 WebM argv builders.
+    let webp: Vec<str> = build_webp_ffmpeg_argv("in.png", "out.webp")
+    assert webp.len() == 13u64
+    assert webp[0u64] == "-hide_banner"
+    assert webp[4u64] == "-i"
+    assert webp[5u64] == "in.png"
+    assert webp[6u64] == "-c:v"
+    assert webp[7u64] == "libwebp"
+    assert webp[8u64] == "-quality"
+    assert webp[9u64] == "88"
+    assert webp[10u64] == "-compression_level"
+    assert webp[11u64] == "6"
+    assert webp[12u64] == "out.webp"
+    assert build_webp_ffmpeg_argv("-bad.png", "out.webp").is_empty()
+    assert build_webp_ffmpeg_argv("in.png", "-bad.webp").is_empty()
+
+    let vp9: Vec<str> = build_vp9_ffmpeg_argv("in.mp4", "out.webm")
+    assert vp9.len() == 20u64
+    assert vp9[6u64] == "-an"
+    assert vp9[7u64] == "-c:v"
+    assert vp9[8u64] == "libvpx-vp9"
+    assert vp9[9u64] == "-crf"
+    assert vp9[10u64] == "28"
+    assert vp9[11u64] == "-b:v"
+    assert vp9[12u64] == "0"
+    assert vp9[13u64] == "-row-mt"
+    assert vp9[14u64] == "1"
+    assert vp9[15u64] == "-deadline"
+    assert vp9[16u64] == "good"
+    assert vp9[17u64] == "-pix_fmt"
+    assert vp9[18u64] == "yuv420p"
+    assert vp9[19u64] == "out.webm"
+    assert build_vp9_ffmpeg_argv("-bad.mp4", "out.webm").is_empty()
+
+    assert build_encode_web_argv("a.png", "b.WEBP") is .Ok
+    assert build_encode_web_argv("a.mp4", "b.webm") is .Ok
+    assert build_encode_web_argv("a.png", "b.jpg") is .Err
+    assert build_encode_web_argv("-a.png", "b.webp") is .Err
+
+    // 4b. VP9 WebM with silent OpenAL Soft WAV audio muxing (Opus 96k).
+    let vp9_a: Vec<str> = build_vp9_with_audio_ffmpeg_argv("in.mp4", "out.webm", "sfx.wav")
+    assert vp9_a.len() == 26u64
+    assert vp9_a[4u64] == "-i"
+    assert vp9_a[5u64] == "in.mp4"
+    assert vp9_a[6u64] == "-i"
+    assert vp9_a[7u64] == "sfx.wav"
+    assert vp9_a[8u64] == "-c:v"
+    assert vp9_a[9u64] == "libvpx-vp9"
+    assert vp9_a[20u64] == "-c:a"
+    assert vp9_a[21u64] == "libopus"
+    assert vp9_a[22u64] == "-b:a"
+    assert vp9_a[23u64] == "96k"
+    assert vp9_a[24u64] == "-shortest"
+    assert vp9_a[25u64] == "out.webm"
+    assert build_vp9_with_audio_ffmpeg_argv("in.mp4", "out.webm", "-bad.wav").is_empty()
+    assert build_encode_web_argv_with_audio("a.mp4", "b.webm", "sfx.wav") is .Ok
+    assert build_encode_web_argv_with_audio("a.png", "b.webp", "sfx.wav") is .Err
+    assert build_encode_web_argv_with_audio("a.mp4", "b.webm", "-bad.wav") is .Err
+
+    // 5. Manifest upsert, deterministic sorting, JSON formatting, and round-trip parse.
+    let items: Vec<CaptureManifestItem> = Vec.new<CaptureManifestItem>()
+    upsert_manifest_item(mut items, CaptureManifestItem {
+        slug: "quickstart",
+        id: "title",
+        kind: CaptureKind.Image,
+        seed: 42u64,
+        requires_tier: CaptureRequires.CoreHud,
+        out_rel: "site/public/media/docs/quickstart-title.webp",
+        file: "site/public/media/docs/quickstart-title.webp",
+        raw_file: "",
+        status: "captured",
+        encoded: true,
+        bytes: 12345u64,
+        blake3: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        captured_at: "2026-12-22T00:00:00Z",
+    })
+    upsert_manifest_item(mut items, CaptureManifestItem {
+        slug: "first-weapon",
+        id: "crimson",
+        kind: CaptureKind.Video,
+        seed: 42u64,
+        requires_tier: CaptureRequires.VideoRecord,
+        out_rel: "site/public/media/docs/first-weapon-crimson.webm",
+        file: "site/public/media/docs/first-weapon-crimson.mp4",
+        raw_file: "site/public/media/docs/first-weapon-crimson.mp4",
+        status: "raw_only",
+        encoded: false,
+        bytes: 99999u64,
+        blake3: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        captured_at: "2026-12-22T00:01:00Z",
+    })
+    // Upsert replaces existing quickstart/title.
+    upsert_manifest_item(mut items, CaptureManifestItem {
+        slug: "quickstart",
+        id: "title",
+        kind: CaptureKind.Image,
+        seed: 42u64,
+        requires_tier: CaptureRequires.CoreHud,
+        out_rel: "site/public/media/docs/quickstart-title.webp",
+        file: "site/public/media/docs/quickstart-title.webp",
+        raw_file: "",
+        status: "captured",
+        encoded: true,
+        bytes: 11111u64,
+        blake3: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        captured_at: "2026-12-22T00:02:00Z",
+    })
+    assert items.len() == 2u64
+
+    let mjson: str = format_capture_manifest_json("site/public/media/docs", "2026-12-22T00:02:00Z", items)
+    assert mjson.contains("\"version\": 1")
+    assert mjson.contains("\"total\": 2")
+    assert mjson.contains("\"captured\": 1")
+    assert mjson.contains("\"raw_only\": 1")
+    assert mjson.contains("\"pending\": 0")
+
+    let jc: std.json.Cursor = std.json.Cursor.new(mjson)
+    let valid_json: bool = try {
+        let _r: [u8] = jc.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
+
+    let rt_ok: bool = match parse_capture_manifest(mjson) {
+        .Ok { value } => {
+            value.len() == 2u64
+                && value[0u64].slug == "first-weapon"
+                && value[0u64].status == "raw_only"
+                && value[1u64].slug == "quickstart"
+                && value[1u64].bytes == 11111u64
+                && value[1u64].encoded
+        },
+        .Err { .. } => false,
+    }
+    assert rt_ok
 }

@@ -398,17 +398,18 @@ test "decode_rejects_malformed_inputs" {
         assert t_is_malformed(o.view_of())
     }
 
-    // Bad bit depth (1, 4, 16), bad color type (1, 5, 7), bad comp/filter/interlace.
-    let bad_hdrs: [(u8, u8, u8, u8, u8); 9] = [
-        (1u8, 0u8, 0u8, 0u8, 0u8),
-        (4u8, 0u8, 0u8, 0u8, 0u8),
-        (16u8, 6u8, 0u8, 0u8, 0u8),
+    // Invalid bit depth (0, 3, 4 on RGB, 16 on indexed), bad color type (1, 5, 7), bad comp/filter/interlace.
+    let bad_hdrs: [(u8, u8, u8, u8, u8); 10] = [
+        (0u8, 0u8, 0u8, 0u8, 0u8),
+        (3u8, 0u8, 0u8, 0u8, 0u8),
+        (4u8, 2u8, 0u8, 0u8, 0u8),
+        (16u8, 3u8, 0u8, 0u8, 0u8),
         (8u8, 1u8, 0u8, 0u8, 0u8),
         (8u8, 5u8, 0u8, 0u8, 0u8),
         (8u8, 7u8, 0u8, 0u8, 0u8),
         (8u8, 6u8, 1u8, 0u8, 0u8),
         (8u8, 6u8, 0u8, 1u8, 0u8),
-        (8u8, 6u8, 0u8, 0u8, 1u8),
+        (8u8, 6u8, 0u8, 0u8, 2u8),
     ]
     for hspec in bad_hdrs {
         let o: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -659,4 +660,683 @@ test "downsample_box2x_rgba8_cases" {
     let ds: RgbaImage = downsample_box2x_rgba8(2u32, 2u32, [40u8, 80u8])
     assert ds.width == 1u32 && ds.height == 1u32
     t_assert_bytes_eq(ds.pixels.view_of(), [10u8, 20u8, 0u8, 0u8])
+}
+
+priv fn t_build_png_raw(
+    w: u32,
+    h: u32,
+    bd: u8,
+    ct: u8,
+    interlace: u8,
+    raw_filtered: [u8],
+    plte: [u8],
+    trns: [u8],
+) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut o)
+    let ihdr: Vec<u8> = t_ihdr(w, h, bd, ct, 0u8, 0u8, interlace)
+    t_chunk(mut o, b"IHDR", ihdr.view_of())
+    if plte.len() > 0u64 {
+        t_chunk(mut o, b"PLTE", plte)
+    }
+    if trns.len() > 0u64 {
+        t_chunk(mut o, b"tRNS", trns)
+    }
+    let z: Vec<u8> = t_zlib_stored(raw_filtered)
+    t_chunk(mut o, b"IDAT", z.view_of())
+    t_chunk(mut o, b"IEND", [])
+    o.into_vec()
+}
+
+priv fn t_build_packed_png(
+    w: u32,
+    h: u32,
+    bd: u8,
+    ct: u8,
+    rows: [u8],
+    filters: [u8],
+    plte: [u8],
+    trns: [u8],
+) -> Vec<u8> {
+    let ch: u64 = color_type_channels(ct)
+    let rb: u64 = packed_row_bytes(w.to_u64(), ch, bd)
+    let bpp: u64 = filter_bpp(ch, bd)
+    let filtered: Vec<u8> = t_filter_rows(rows, rb, h.to_u64(), bpp, filters)
+    t_build_png_raw(w, h, bd, ct, 0u8, filtered.view_of(), plte, trns)
+}
+
+priv fn t_build_adam7_rgba8(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let x0_tbl: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let dx_tbl: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let y0_tbl: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dy_tbl: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    let all_filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in 0..7u64 {
+        let x0: u64 = x0_tbl[p]
+        let dx: u64 = dx_tbl[p]
+        let y0: u64 = y0_tbl[p]
+        let dy: u64 = dy_tbl[p]
+        let pw: u64 = if wu > x0 { (wu - x0 + dx - 1u64) / dx } else { 0u64 }
+        let ph: u64 = if hu > y0 { (hu - y0 + dy - 1u64) / dy } else { 0u64 }
+        if pw == 0u64 || ph == 0u64 {
+            continue
+        }
+        let rows: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pw * ph * 4u64)
+        let filts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ph)
+        for py in 0..ph {
+            filts.push_byte(((p + py) % 5u64).to_u8())
+            let sy: u64 = y0 + py * dy
+            for px in 0..pw {
+                let sx: u64 = x0 + px * dx
+                let si: u64 = (sy * wu + sx) * 4u64
+                rows.push_bytes(rgba[si..si + 4u64])
+            }
+        }
+        let pf: Vec<u8> = t_filter_rows(rows.view_of(), pw * 4u64, ph, 4u64, filts.view_of())
+        all_filtered.push_bytes(pf.view_of())
+    }
+    t_build_png_raw(w, h, 8u8, 6u8, 1u8, all_filtered.view_of(), [], [])
+}
+
+priv fn t_build_adam7_sub8(w: u32, h: u32, bd: u8, ct: u8, samples: [u8], plte: [u8], trns: [u8]) -> Vec<u8> {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let bdu: u64 = bd.to_u64()
+    let ppb: u64 = 8u64 / bdu
+    let x0_tbl: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let dx_tbl: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let y0_tbl: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dy_tbl: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    let all_filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in 0..7u64 {
+        let x0: u64 = x0_tbl[p]
+        let dx: u64 = dx_tbl[p]
+        let y0: u64 = y0_tbl[p]
+        let dy: u64 = dy_tbl[p]
+        let pw: u64 = if wu > x0 { (wu - x0 + dx - 1u64) / dx } else { 0u64 }
+        let ph: u64 = if hu > y0 { (hu - y0 + dy - 1u64) / dy } else { 0u64 }
+        if pw == 0u64 || ph == 0u64 {
+            continue
+        }
+        let rb: u64 = (pw * bdu + 7u64) / 8u64
+        let rows: Vec<u8> = Vec.filled<u8>(ph * rb, 0u8)
+        let filts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ph)
+        for py in 0..ph {
+            filts.push_byte(((p + py * 3u64) % 5u64).to_u8())
+            let sy: u64 = y0 + py * dy
+            for px in 0..pw {
+                let sx: u64 = x0 + px * dx
+                let s: u8 = samples[sy * wu + sx]
+                let shift: u8 = (8u64 - bdu - (px % ppb) * bdu).to_u8()
+                let bi: u64 = py * rb + px / ppb
+                rows[bi] = rows[bi] | (s << shift)
+            }
+        }
+        let pf: Vec<u8> = t_filter_rows(rows.view_of(), rb, ph, 1u64, filts.view_of())
+        all_filtered.push_bytes(pf.view_of())
+    }
+    t_build_png_raw(w, h, bd, ct, 1u8, all_filtered.view_of(), plte, trns)
+}
+
+priv fn t_build_adam7_rgba16(w: u32, h: u32, rgba16_be: [u8]) -> Vec<u8> {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = h.to_u64()
+    let x0_tbl: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let dx_tbl: [u64; 7] = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let y0_tbl: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let dy_tbl: [u64; 7] = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+    let all_filtered: std.bytes.Bytes = std.bytes.Bytes.new()
+    for p in 0..7u64 {
+        let x0: u64 = x0_tbl[p]
+        let dx: u64 = dx_tbl[p]
+        let y0: u64 = y0_tbl[p]
+        let dy: u64 = dy_tbl[p]
+        let pw: u64 = if wu > x0 { (wu - x0 + dx - 1u64) / dx } else { 0u64 }
+        let ph: u64 = if hu > y0 { (hu - y0 + dy - 1u64) / dy } else { 0u64 }
+        if pw == 0u64 || ph == 0u64 {
+            continue
+        }
+        let rows: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pw * ph * 8u64)
+        let filts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ph)
+        for py in 0..ph {
+            filts.push_byte(((p + py * 2u64) % 5u64).to_u8())
+            let sy: u64 = y0 + py * dy
+            for px in 0..pw {
+                let sx: u64 = x0 + px * dx
+                let si: u64 = (sy * wu + sx) * 8u64
+                rows.push_bytes(rgba16_be[si..si + 8u64])
+            }
+        }
+        let pf: Vec<u8> = t_filter_rows(rows.view_of(), pw * 8u64, ph, 8u64, filts.view_of())
+        all_filtered.push_bytes(pf.view_of())
+    }
+    t_build_png_raw(w, h, 16u8, 6u8, 1u8, all_filtered.view_of(), [], [])
+}
+
+test "decode_sub8_indexed_plte_and_trns" {
+    // 1-bit indexed (5x2): row bits MSB-first with trailing 3 padding bits forced to 1.
+    // Row 0: [1, 0, 1, 1, 0] + pad 111 = 0b1011_0111 = 0xb7
+    // Row 1: [0, 1, 0, 0, 1] + pad 111 = 0b0100_1111 = 0x4f
+    let pal1: [u8; 6] = [10u8, 20u8, 30u8, 200u8, 150u8, 50u8]
+    let trns1: [u8; 1] = [0u8]
+    let p1: Vec<u8> = t_build_packed_png(5u32, 2u32, 1u8, 3u8, [0xb7u8, 0x4fu8], [1u8, 4u8], pal1, trns1)
+    assert decode_png_reason(p1.view_of()) == "ok"
+    let d1: RgbaImage = decode_png_rgba8(p1.view_of())?
+    let exp1: [u8; 40] = [
+        200u8, 150u8, 50u8, 255u8, 10u8, 20u8, 30u8, 0u8, 200u8, 150u8, 50u8, 255u8,
+        200u8, 150u8, 50u8, 255u8, 10u8, 20u8, 30u8, 0u8,
+        10u8, 20u8, 30u8, 0u8, 200u8, 150u8, 50u8, 255u8, 10u8, 20u8, 30u8, 0u8,
+        10u8, 20u8, 30u8, 0u8, 200u8, 150u8, 50u8, 255u8,
+    ]
+    t_assert_bytes_eq(d1.pixels.view_of(), exp1)
+
+    // 2-bit indexed (5x1): [3, 2, 1, 0, 2] + 6 padding bits (0b11_11_11) -> [0xe4, 0xbf].
+    let pal2: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let trns2: [u8; 2] = [11u8, 128u8]
+    let p2: Vec<u8> = t_build_packed_png(5u32, 1u32, 2u8, 3u8, [0xe4u8, 0xbfu8], [1u8], pal2, trns2)
+    let d2: RgbaImage = decode_png_rgba8(p2.view_of())?
+    let exp2: [u8; 20] = [
+        10u8, 11u8, 12u8, 255u8, 7u8, 8u8, 9u8, 255u8, 4u8, 5u8, 6u8, 128u8,
+        1u8, 2u8, 3u8, 11u8, 7u8, 8u8, 9u8, 255u8,
+    ]
+    t_assert_bytes_eq(d2.pixels.view_of(), exp2)
+
+    // 4-bit indexed (3x2) with 3-entry PLTE; trailing low nibble is 0xf (out of range if mistakenly read!).
+    let pal4: [u8; 9] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let trns4: [u8; 2] = [0u8, 77u8]
+    // Row 0: [0, 1, 2] + pad 0xf -> [0x01, 0x2f]
+    // Row 1: [2, 0, 1] + pad 0xf -> [0x20, 0x1f]
+    let p4: Vec<u8> = t_build_packed_png(3u32, 2u32, 4u8, 3u8, [0x01u8, 0x2fu8, 0x20u8, 0x1fu8], [1u8, 3u8], pal4, trns4)
+    let d4: RgbaImage = decode_png_rgba8(p4.view_of())?
+    let exp4: [u8; 24] = [
+        255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 77u8, 0u8, 0u8, 255u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 77u8,
+    ]
+    t_assert_bytes_eq(d4.pixels.view_of(), exp4)
+
+    // Out-of-range active nibble (3 >= 3) rejected with specific reason.
+    let bad_p4: Vec<u8> = t_build_packed_png(2u32, 1u32, 4u8, 3u8, [0x03u8], [0u8], pal4, [])
+    assert decode_png_reason(bad_p4.view_of()) == "palette index out of range"
+    assert t_is_malformed(bad_p4.view_of())
+
+    // Missing PLTE for 4-bit indexed rejected.
+    let no_plte4: Vec<u8> = t_build_packed_png(2u32, 1u32, 4u8, 3u8, [0x00u8], [0u8], [], [])
+    assert decode_png_reason(no_plte4.view_of()) == "missing PLTE"
+}
+
+test "decode_grayscale_1_2_4_16_bit_and_trns" {
+    // 1-bit grayscale (4x1): [0, 1, 1, 0] + pad 1111 = 0x6f.
+    let g1: Vec<u8> = t_build_packed_png(4u32, 1u32, 1u8, 0u8, [0x6fu8], [0u8], [], [0u8, 1u8])
+    let dg1: RgbaImage = decode_png_rgba8(g1.view_of())?
+    let eg1: [u8; 16] = [
+        0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8,
+        255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 255u8,
+    ]
+    t_assert_bytes_eq(dg1.pixels.view_of(), eg1)
+
+    // tRNS=255 does NOT match 1-bit raw sample 1.
+    let g1_nomatch: Vec<u8> = t_build_packed_png(2u32, 1u32, 1u8, 0u8, [0x40u8], [0u8], [], [0u8, 255u8])
+    let dg1n: RgbaImage = decode_png_rgba8(g1_nomatch.view_of())?
+    assert dg1n.pixels[7] == 255u8
+
+    // 2-bit grayscale (4x1): [0, 1, 2, 3] = 0b00_01_10_11 = 0x1b, tRNS=2.
+    let g2: Vec<u8> = t_build_packed_png(4u32, 1u32, 2u8, 0u8, [0x1bu8], [0u8], [], [0u8, 2u8])
+    let dg2: RgbaImage = decode_png_rgba8(g2.view_of())?
+    let eg2: [u8; 16] = [
+        0u8, 0u8, 0u8, 255u8, 85u8, 85u8, 85u8, 255u8,
+        170u8, 170u8, 170u8, 0u8, 255u8, 255u8, 255u8, 255u8,
+    ]
+    t_assert_bytes_eq(dg2.pixels.view_of(), eg2)
+
+    // 4-bit grayscale (16x1): all 16 values 0..15 -> v * 17, tRNS=7, filter Sub.
+    let g4_rows: [u8; 8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8]
+    let g4: Vec<u8> = t_build_packed_png(16u32, 1u32, 4u8, 0u8, g4_rows, [1u8], [], [0u8, 7u8])
+    let dg4: RgbaImage = decode_png_rgba8(g4.view_of())?
+    for v in 0..16u64 {
+        let gv: u8 = (v * 17u64).to_u8()
+        let av: u8 = if v == 7u64 { 0u8 } else { 255u8 }
+        assert dg4.pixels[v * 4u64] == gv
+        assert dg4.pixels[v * 4u64 + 1u64] == gv
+        assert dg4.pixels[v * 4u64 + 2u64] == gv
+        assert dg4.pixels[v * 4u64 + 3u64] == av
+    }
+
+    // 16-bit grayscale (3x2, bpp=2): tRNS=0x1234 matches 0x1234 only, NOT 0x1235.
+    let g16_rows: [u8; 12] = [
+        0x00u8, 0xffu8, 0x12u8, 0x34u8, 0x12u8, 0x35u8,
+        0x80u8, 0x7fu8, 0xffu8, 0x00u8, 0xffu8, 0xffu8,
+    ]
+    let g16: Vec<u8> = t_build_packed_png(3u32, 2u32, 16u8, 0u8, g16_rows, [1u8, 4u8], [], [0x12u8, 0x34u8])
+    let dg16: RgbaImage = decode_png_rgba8(g16.view_of())?
+    let eg16: [u8; 24] = [
+        0x00u8, 0x00u8, 0x00u8, 255u8, 0x12u8, 0x12u8, 0x12u8, 0u8, 0x12u8, 0x12u8, 0x12u8, 255u8,
+        0x80u8, 0x80u8, 0x80u8, 255u8, 0xffu8, 0xffu8, 0xffu8, 255u8, 0xffu8, 0xffu8, 0xffu8, 255u8,
+    ]
+    t_assert_bytes_eq(dg16.pixels.view_of(), eg16)
+}
+
+test "decode_16bit_rgb_ga_rgba_and_trns" {
+    // 16-bit RGB (2x2, bpp=6) with 6-byte tRNS key (0x1001, 0x2002, 0x3003).
+    let rgb16: [u8; 24] = [
+        0x10u8, 0x01u8, 0x20u8, 0x02u8, 0x30u8, 0x03u8,
+        0x10u8, 0x01u8, 0x20u8, 0x02u8, 0x30u8, 0x04u8,
+        0xabu8, 0xcdu8, 0x00u8, 0xffu8, 0xffu8, 0x00u8,
+        0x7fu8, 0x80u8, 0x80u8, 0x7fu8, 0x01u8, 0xfeu8,
+    ]
+    let p_rgb: Vec<u8> = t_build_packed_png(
+        2u32, 2u32, 16u8, 2u8, rgb16, [1u8, 4u8], [], [0x10u8, 0x01u8, 0x20u8, 0x02u8, 0x30u8, 0x03u8],
+    )
+    let d_rgb: RgbaImage = decode_png_rgba8(p_rgb.view_of())?
+    let e_rgb: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0u8,
+        0x10u8, 0x20u8, 0x30u8, 255u8,
+        0xabu8, 0x00u8, 0xffu8, 255u8,
+        0x7fu8, 0x80u8, 0x01u8, 255u8,
+    ]
+    t_assert_bytes_eq(d_rgb.pixels.view_of(), e_rgb)
+
+    // 16-bit Gray+Alpha (2x2, bpp=4).
+    let ga16: [u8; 16] = [
+        0x11u8, 0xffu8, 0x00u8, 0xffu8,
+        0x22u8, 0x00u8, 0x7fu8, 0x80u8,
+        0x33u8, 0x44u8, 0xffu8, 0x00u8,
+        0xeeu8, 0x11u8, 0xc0u8, 0x01u8,
+    ]
+    let p_ga: Vec<u8> = t_build_packed_png(2u32, 2u32, 16u8, 4u8, ga16, [2u8, 3u8], [], [])
+    let d_ga: RgbaImage = decode_png_rgba8(p_ga.view_of())?
+    let e_ga: [u8; 16] = [
+        0x11u8, 0x11u8, 0x11u8, 0x00u8,
+        0x22u8, 0x22u8, 0x22u8, 0x7fu8,
+        0x33u8, 0x33u8, 0x33u8, 0xffu8,
+        0xeeu8, 0xeeu8, 0xeeu8, 0xc0u8,
+    ]
+    t_assert_bytes_eq(d_ga.pixels.view_of(), e_ga)
+
+    // 16-bit RGBA (2x2, bpp=8).
+    let rgba16: [u8; 32] = [
+        0x01u8, 0xffu8, 0x02u8, 0xeeu8, 0x03u8, 0xddu8, 0x04u8, 0xccu8,
+        0x10u8, 0x99u8, 0x20u8, 0x88u8, 0x30u8, 0x77u8, 0x40u8, 0x66u8,
+        0xf0u8, 0x00u8, 0xe0u8, 0x11u8, 0xd0u8, 0x22u8, 0x00u8, 0xffu8,
+        0x55u8, 0xaau8, 0x66u8, 0xbbu8, 0x77u8, 0xccu8, 0xffu8, 0x00u8,
+    ]
+    let p_rgba: Vec<u8> = t_build_packed_png(2u32, 2u32, 16u8, 6u8, rgba16, [1u8, 4u8], [], [])
+    let d_rgba: RgbaImage = decode_png_rgba8(p_rgba.view_of())?
+    let e_rgba: [u8; 16] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8,
+        0x10u8, 0x20u8, 0x30u8, 0x40u8,
+        0xf0u8, 0xe0u8, 0xd0u8, 0x00u8,
+        0x55u8, 0x66u8, 0x77u8, 0xffu8,
+    ]
+    t_assert_bytes_eq(d_rgba.pixels.view_of(), e_rgba)
+}
+
+test "decode_adam7_interlaced_sizes_and_formats" {
+    let dims: [(u32, u32); 6] = [
+        (1u32, 1u32),
+        (3u32, 5u32),
+        (1u32, 8u32),
+        (8u32, 1u32),
+        (16u32, 16u32),
+        (17u32, 19u32),
+    ]
+    for dm in dims {
+        let w: u32 = dm.0
+        let h: u32 = dm.1
+        let n: u64 = w.to_u64() * h.to_u64()
+        let px: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+        for i in 0..n {
+            px.push_byte(((i * 37u64 + 13u64) & 0xffu64).to_u8())
+            px.push_byte(((i * 91u64 + 7u64) & 0xffu64).to_u8())
+            px.push_byte(((i * 151u64 + 29u64) & 0xffu64).to_u8())
+            px.push_byte(((i * 53u64 + 199u64) & 0xffu64).to_u8())
+        }
+        let png: Vec<u8> = t_build_adam7_rgba8(w, h, px.view_of())
+        let dec: RgbaImage = decode_png_rgba8(png.view_of())?
+        assert dec.width == w
+        assert dec.height == h
+        t_assert_bytes_eq(dec.pixels.view_of(), px.view_of())
+    }
+
+    // Adam7 4-bit indexed with tRNS on 17x19 (exercises sub-byte packing + empty/odd pass widths).
+    let pal: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    for k in 0..16u64 {
+        pal.push_byte(((k * 17u64) & 0xffu64).to_u8())
+        pal.push_byte(((k * 43u64 + 10u64) & 0xffu64).to_u8())
+        pal.push_byte(((255u64 - k * 15u64) & 0xffu64).to_u8())
+    }
+    let trns: [u8; 4] = [0u8, 60u8, 120u8, 180u8]
+    let samples: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64 * 19u64)
+    let exp_idx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64 * 19u64 * 4u64)
+    let pv: [u8] = pal.view_of()
+    for y in 0..19u64 {
+        for x in 0..17u64 {
+            let s: u64 = (x * 5u64 + y * 11u64 + x * y) & 0x0fu64
+            samples.push_byte(s.to_u8())
+            exp_idx.push_byte(pv[s * 3u64])
+            exp_idx.push_byte(pv[s * 3u64 + 1u64])
+            exp_idx.push_byte(pv[s * 3u64 + 2u64])
+            exp_idx.push_byte(if s < 4u64 { trns[s] } else { 255u8 })
+        }
+    }
+    let p_a7_idx: Vec<u8> = t_build_adam7_sub8(17u32, 19u32, 4u8, 3u8, samples.view_of(), pv, trns)
+    let d_a7_idx: RgbaImage = decode_png_rgba8(p_a7_idx.view_of())?
+    t_assert_bytes_eq(d_a7_idx.pixels.view_of(), exp_idx.view_of())
+
+    // Adam7 1-bit grayscale with tRNS on 3x5.
+    let g1_s: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64)
+    let exp_g1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(60u64)
+    for i in 0..15u64 {
+        let bit: u8 = ((i * 7u64 + 1u64) & 1u64).to_u8()
+        g1_s.push_byte(bit)
+        let gv: u8 = bit * 255u8
+        let av: u8 = if bit == 1u8 { 0u8 } else { 255u8 }
+        exp_g1.push_byte(gv)
+        exp_g1.push_byte(gv)
+        exp_g1.push_byte(gv)
+        exp_g1.push_byte(av)
+    }
+    let p_a7_g1: Vec<u8> = t_build_adam7_sub8(3u32, 5u32, 1u8, 0u8, g1_s.view_of(), [], [0u8, 1u8])
+    let d_a7_g1: RgbaImage = decode_png_rgba8(p_a7_g1.view_of())?
+    t_assert_bytes_eq(d_a7_g1.pixels.view_of(), exp_g1.view_of())
+
+    // Adam7 16-bit RGBA on 3x5.
+    let px16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64 * 8u64)
+    let exp16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(15u64 * 4u64)
+    for i in 0..15u64 {
+        for c in 0..4u64 {
+            let hi: u8 = ((i * 29u64 + c * 61u64 + 5u64) & 0xffu64).to_u8()
+            let lo: u8 = ((i * 17u64 + c * 113u64 + 200u64) & 0xffu64).to_u8()
+            px16.push_byte(hi)
+            px16.push_byte(lo)
+            exp16.push_byte(hi)
+        }
+    }
+    let p_a7_16: Vec<u8> = t_build_adam7_rgba16(3u32, 5u32, px16.view_of())
+    let d_a7_16: RgbaImage = decode_png_rgba8(p_a7_16.view_of())?
+    t_assert_bytes_eq(d_a7_16.pixels.view_of(), exp16.view_of())
+
+    // Spurious extra filter byte for empty Adam7 pass on 1x1 must be rejected.
+    let bad_a7: Vec<u8> = t_build_png_raw(1u32, 1u32, 8u8, 0u8, 1u8, [0u8, 42u8, 0u8], [], [])
+    assert decode_png_reason(bad_a7.view_of()) == "unexpected decompressed length"
+}
+
+test "decode_invalid_combos_and_reasons" {
+    let valid: Vec<u8> = encode_png_rgba8(1u32, 1u32, [10u8, 20u8, 30u8, 40u8], false)
+    assert decode_png_reason(valid.view_of()) == "ok"
+    assert decode_png_reason([]) == "truncated"
+    assert decode_png_reason([0x89u8, 0x50u8, 0x4eu8]) == "truncated"
+    assert decode_png_reason([0x00u8, 0x50u8, 0x4eu8, 0x47u8]) == "bad signature"
+    assert decode_png_reason(valid.view_of()[0..15]) == "truncated"
+
+    let bad_crc: Vec<u8> = valid.slice(0u64, valid.len())
+    bad_crc[29u64] = bad_crc[29u64] ^ 0x01u8
+    assert decode_png_reason(bad_crc.view_of()) == "bad crc"
+
+    let z_dummy: Vec<u8> = t_zlib_stored([0u8])
+    let bad_combos: [(u8, u8, str); 10] = [
+        (1u8, 2u8, "unsupported bit_depth=1 for color_type=2"),
+        (2u8, 2u8, "unsupported bit_depth=2 for color_type=2"),
+        (4u8, 2u8, "unsupported bit_depth=4 for color_type=2"),
+        (16u8, 3u8, "unsupported bit_depth=16 for color_type=3"),
+        (1u8, 4u8, "unsupported bit_depth=1 for color_type=4"),
+        (2u8, 4u8, "unsupported bit_depth=2 for color_type=4"),
+        (4u8, 4u8, "unsupported bit_depth=4 for color_type=4"),
+        (1u8, 6u8, "unsupported bit_depth=1 for color_type=6"),
+        (2u8, 6u8, "unsupported bit_depth=2 for color_type=6"),
+        (4u8, 6u8, "unsupported bit_depth=4 for color_type=6"),
+    ]
+    for c in bad_combos {
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_sig(mut o)
+        let ih: Vec<u8> = t_ihdr(1u32, 1u32, c.0, c.1, 0u8, 0u8, 0u8)
+        t_chunk(mut o, b"IHDR", ih.view_of())
+        t_chunk(mut o, b"IDAT", z_dummy.view_of())
+        t_chunk(mut o, b"IEND", [])
+        assert decode_png_reason(o.view_of()) == c.2
+        assert t_is_malformed(o.view_of())
+    }
+
+    let bad_single: [(u8, u8, u8, u8, u8, str); 6] = [
+        (3u8, 0u8, 0u8, 0u8, 0u8, "unsupported bit_depth=3"),
+        (32u8, 6u8, 0u8, 0u8, 0u8, "unsupported bit_depth=32"),
+        (8u8, 5u8, 0u8, 0u8, 0u8, "unsupported color_type=5"),
+        (8u8, 6u8, 1u8, 0u8, 0u8, "unsupported compression=1"),
+        (8u8, 6u8, 0u8, 1u8, 0u8, "unsupported filter_method=1"),
+        (8u8, 6u8, 0u8, 0u8, 2u8, "unsupported interlace=2"),
+    ]
+    for s in bad_single {
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_sig(mut o)
+        let ih: Vec<u8> = t_ihdr(1u32, 1u32, s.0, s.1, s.2, s.3, s.4)
+        t_chunk(mut o, b"IHDR", ih.view_of())
+        t_chunk(mut o, b"IDAT", z_dummy.view_of())
+        t_chunk(mut o, b"IEND", [])
+        assert decode_png_reason(o.view_of()) == s.5
+    }
+
+    // Specific chunk, zlib, inflate, adler32, and filter reasons.
+    let ih1: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
+    let bad_inf: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut bad_inf)
+    t_chunk(mut bad_inf, b"IHDR", ih1.view_of())
+    // Valid zlib header 0x78 0x01, invalid deflate block header BTYPE=3 (0x07), dummy adler32.
+    t_chunk(mut bad_inf, b"IDAT", [0x78u8, 0x01u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    t_chunk(mut bad_inf, b"IEND", [])
+    assert decode_png_reason(bad_inf.view_of()) == "inflate failed"
+
+    let z_ok: Vec<u8> = t_zlib_stored([0u8, 42u8])
+    let z_bad_adler: Vec<u8> = z_ok.slice(0u64, z_ok.len())
+    z_bad_adler[z_bad_adler.len() - 1u64] = z_bad_adler[z_bad_adler.len() - 1u64] ^ 0x01u8
+    let p_adler: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut p_adler)
+    t_chunk(mut p_adler, b"IHDR", ih1.view_of())
+    t_chunk(mut p_adler, b"IDAT", z_bad_adler.view_of())
+    t_chunk(mut p_adler, b"IEND", [])
+    assert decode_png_reason(p_adler.view_of()) == "adler32 mismatch"
+
+    let p_flt: Vec<u8> = t_build_png_raw(1u32, 1u32, 8u8, 0u8, 0u8, [5u8, 42u8], [], [])
+    assert decode_png_reason(p_flt.view_of()) == "bad scanline filter"
+
+    let p_no_iend: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut p_no_iend)
+    t_chunk(mut p_no_iend, b"IHDR", ih1.view_of())
+    t_chunk(mut p_no_iend, b"IDAT", z_ok.view_of())
+    assert decode_png_reason(p_no_iend.view_of()) == "missing IEND"
+
+    let p_no_idat: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut p_no_idat)
+    t_chunk(mut p_no_idat, b"IHDR", ih1.view_of())
+    t_chunk(mut p_no_idat, b"IEND", [])
+    assert decode_png_reason(p_no_idat.view_of()) == "missing IDAT"
+
+    // Truncated Adler-32 trailer (only 2 bytes after valid DEFLATE block).
+    let z_short_adler: Vec<u8> = z_ok.slice(0u64, z_ok.len() - 2u64)
+    let p_sa: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut p_sa)
+    t_chunk(mut p_sa, b"IHDR", ih1.view_of())
+    t_chunk(mut p_sa, b"IDAT", z_short_adler.view_of())
+    t_chunk(mut p_sa, b"IEND", [])
+    assert decode_png_reason(p_sa.view_of()) == "truncated"
+
+    // Missing IHDR (signature only) and invalid dimensions.
+    assert decode_png_reason([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]) == "missing IHDR"
+    let z0: Vec<u8> = encode_png_rgba8(0u32, 0u32, [], false)
+    assert decode_png_reason(z0.view_of()) == "invalid dimensions"
+}
+
+test "decode_zlib_window_bits_0_to_7_and_reject_8" {
+    let raw: [u8; 2] = [0u8, 99u8]
+    let adler: u32 = std.compress.deflate.adler32(raw)
+    let ih1: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
+    for cinfo in 0..8u32 {
+        let cmf: u32 = (cinfo << 4u32) | 8u32
+        let rem: u32 = (cmf * 256u32) % 31u32
+        let flg: u32 = if rem == 0u32 { 0u32 } else { 31u32 - rem }
+        let z: std.bytes.Bytes = std.bytes.Bytes.new()
+        z.push_byte(cmf.to_u8())
+        z.push_byte(flg.to_u8())
+        z.push_byte(0x01u8)
+        z.push_u16_le(2u16)
+        z.push_u16_le(~2u16)
+        z.push_bytes(raw)
+        z.push_u32_be(adler)
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_sig(mut o)
+        t_chunk(mut o, b"IHDR", ih1.view_of())
+        t_chunk(mut o, b"IDAT", z.view_of())
+        t_chunk(mut o, b"IEND", [])
+        let dec: RgbaImage = decode_png_rgba8(o.view_of())?
+        t_assert_bytes_eq(dec.pixels.view_of(), [99u8, 99u8, 99u8, 255u8])
+    }
+    // cinfo=8 (cmf=0x88) is invalid per RFC 1950 even with valid FCHECK.
+    let bad_cmf: u32 = 0x88u32
+    let bad_flg: u32 = 31u32 - ((bad_cmf * 256u32) % 31u32)
+    let bz: std.bytes.Bytes = std.bytes.Bytes.new()
+    bz.push_byte(bad_cmf.to_u8())
+    bz.push_byte(bad_flg.to_u8())
+    bz.push_byte(0x01u8)
+    bz.push_u16_le(2u16)
+    bz.push_u16_le(~2u16)
+    bz.push_bytes(raw)
+    bz.push_u32_be(adler)
+    let bo: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut bo)
+    t_chunk(mut bo, b"IHDR", ih1.view_of())
+    t_chunk(mut bo, b"IDAT", bz.view_of())
+    t_chunk(mut bo, b"IEND", [])
+    assert decode_png_reason(bo.view_of()) == "bad zlib header"
+}
+
+test "decode_reference_zlib_fixtures" {
+    // 1. 7x5 4-bit indexed PNG (10-entry PLTE + 4-entry tRNS, wbits=12, all 5 filters),
+    //    encoded with Bun node:zlib and cross-checked bit-for-bit against ffmpeg.
+    let ref_idx4_png: [u8; 149] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8, 5u8, 4u8, 3u8, 0u8, 0u8, 0u8, 123u8, 180u8, 235u8,
+        235u8, 0u8, 0u8, 0u8, 30u8, 80u8, 76u8, 84u8, 69u8, 10u8, 20u8, 30u8, 200u8, 10u8, 50u8, 40u8,
+        220u8, 80u8, 15u8, 60u8, 240u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 128u8, 128u8,
+        128u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 37u8, 16u8, 152u8, 200u8, 0u8, 0u8, 0u8, 4u8, 116u8,
+        82u8, 78u8, 83u8, 0u8, 64u8, 192u8, 250u8, 85u8, 155u8, 39u8, 22u8, 0u8, 0u8, 0u8, 34u8, 73u8,
+        68u8, 65u8, 84u8, 72u8, 199u8, 99u8, 16u8, 41u8, 48u8, 155u8, 192u8, 152u8, 185u8, 39u8, 102u8, 63u8,
+        211u8, 106u8, 239u8, 173u8, 1u8, 204u8, 241u8, 59u8, 67u8, 118u8, 176u8, 172u8, 142u8, 217u8, 26u8, 5u8,
+        0u8, 114u8, 68u8, 9u8, 202u8, 19u8, 11u8, 168u8, 66u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8,
+        68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let d_idx4: RgbaImage = decode_png_rgba8(ref_idx4_png)?
+    assert d_idx4.width == 7u32 && d_idx4.height == 5u32
+    assert d_idx4.pixels.len() == 140u64
+    assert std.hash.crc32_from(0u32, d_idx4.pixels.view_of()) == 0xbeb4_e191u32
+
+    // 2. 3x4 16-bit RGBA PNG (all 5 filters, bpp=8), cross-checked against ffmpeg rgba64be >> 8.
+    let ref_rgba16_png: [u8; 150] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 4u8, 16u8, 6u8, 0u8, 0u8, 0u8, 27u8, 189u8, 89u8,
+        68u8, 0u8, 0u8, 0u8, 93u8, 73u8, 68u8, 65u8, 84u8, 120u8, 218u8, 99u8, 224u8, 57u8, 193u8, 202u8,
+        176u8, 133u8, 129u8, 161u8, 190u8, 255u8, 166u8, 95u8, 116u8, 59u8, 187u8, 102u8, 189u8, 208u8, 171u8, 233u8,
+        219u8, 162u8, 248u8, 130u8, 234u8, 25u8, 13u8, 255u8, 158u8, 225u8, 190u8, 248u8, 49u8, 184u8, 190u8, 89u8,
+        208u8, 51u8, 250u8, 50u8, 187u8, 38u8, 3u8, 140u8, 102u8, 82u8, 53u8, 61u8, 206u8, 45u8, 251u8, 49u8,
+        152u8, 1u8, 66u8, 183u8, 52u8, 192u8, 248u8, 204u8, 1u8, 126u8, 130u8, 98u8, 83u8, 146u8, 150u8, 57u8,
+        132u8, 40u8, 115u8, 24u8, 87u8, 252u8, 89u8, 118u8, 224u8, 138u8, 114u8, 135u8, 241u8, 143u8, 63u8, 69u8,
+        141u8, 0u8, 241u8, 163u8, 37u8, 9u8, 94u8, 1u8, 107u8, 242u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8,
+        78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let d_rgba16: RgbaImage = decode_png_rgba8(ref_rgba16_png)?
+    assert d_rgba16.width == 3u32 && d_rgba16.height == 4u32
+    assert d_rgba16.pixels.len() == 48u64
+    assert std.hash.crc32_from(0u32, d_rgba16.pixels.view_of()) == 0x9a63_98fdu32
+
+    // 3. 11x7 Adam7 4-bit indexed PNG (PLTE+tRNS, wbits=10), cross-checked against ffmpeg.
+    let ref_adam7_png: [u8; 182] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 11u8, 0u8, 0u8, 0u8, 7u8, 4u8, 3u8, 0u8, 0u8, 1u8, 91u8, 71u8, 154u8,
+        248u8, 0u8, 0u8, 0u8, 30u8, 80u8, 76u8, 84u8, 69u8, 10u8, 20u8, 30u8, 200u8, 10u8, 50u8, 40u8,
+        220u8, 80u8, 15u8, 60u8, 240u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8, 128u8, 128u8,
+        128u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 37u8, 16u8, 152u8, 200u8, 0u8, 0u8, 0u8, 4u8, 116u8,
+        82u8, 78u8, 83u8, 0u8, 64u8, 192u8, 250u8, 85u8, 155u8, 39u8, 22u8, 0u8, 0u8, 0u8, 67u8, 73u8,
+        68u8, 65u8, 84u8, 40u8, 207u8, 99u8, 96u8, 99u8, 108u8, 96u8, 82u8, 99u8, 96u8, 118u8, 186u8, 207u8,
+        194u8, 166u8, 192u8, 146u8, 178u8, 39u8, 141u8, 161u8, 133u8, 77u8, 131u8, 161u8, 48u8, 210u8, 128u8, 49u8,
+        248u8, 88u8, 56u8, 211u8, 163u8, 132u8, 5u8, 204u8, 127u8, 63u8, 234u8, 48u8, 26u8, 166u8, 237u8, 57u8,
+        22u8, 179u8, 155u8, 41u8, 131u8, 201u8, 173u8, 65u8, 37u8, 129u8, 153u8, 91u8, 114u8, 129u8, 80u8, 215u8,
+        127u8, 0u8, 196u8, 226u8, 17u8, 239u8, 35u8, 166u8, 1u8, 11u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8,
+        78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let d_adam7: RgbaImage = decode_png_rgba8(ref_adam7_png)?
+    assert d_adam7.width == 11u32 && d_adam7.height == 7u32
+    assert d_adam7.pixels.len() == 308u64
+    assert std.hash.crc32_from(0u32, d_adam7.pixels.view_of()) == 0x8f5f_d4f2u32
+
+    // 4. 3x2 16-bit RGB PNG with tRNS=(0x1234, 0x5678, 0x9abc), cross-checked against WIC.
+    let ref_rgb16_png: [u8; 120] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 2u8, 16u8, 2u8, 0u8, 0u8, 0u8, 66u8, 134u8, 45u8,
+        14u8, 0u8, 0u8, 0u8, 6u8, 116u8, 82u8, 78u8, 83u8, 18u8, 52u8, 86u8, 120u8, 154u8, 188u8, 137u8,
+        228u8, 78u8, 230u8, 0u8, 0u8, 0u8, 45u8, 73u8, 68u8, 65u8, 84u8, 120u8, 218u8, 99u8, 16u8, 50u8,
+        9u8, 171u8, 152u8, 181u8, 71u8, 200u8, 20u8, 68u8, 50u8, 48u8, 48u8, 252u8, 255u8, 207u8, 192u8, 248u8,
+        255u8, 127u8, 3u8, 67u8, 253u8, 255u8, 53u8, 231u8, 38u8, 153u8, 52u8, 50u8, 165u8, 167u8, 187u8, 184u8,
+        204u8, 218u8, 3u8, 0u8, 34u8, 46u8, 16u8, 64u8, 197u8, 155u8, 8u8, 51u8, 0u8, 0u8, 0u8, 0u8,
+        73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let d_rgb16: RgbaImage = decode_png_rgba8(ref_rgb16_png)?
+    let exp_rgb16: [u8; 24] = [
+        0x12u8, 0x56u8, 0x9au8, 0u8,   0x12u8, 0x56u8, 0x9au8, 255u8, 0x00u8, 0x00u8, 0xffu8, 255u8,
+        0xffu8, 0x80u8, 0x7fu8, 255u8, 0xabu8, 0x12u8, 0x00u8, 255u8, 0x12u8, 0x56u8, 0x9au8, 255u8,
+    ]
+    t_assert_bytes_eq(d_rgb16.pixels.view_of(), exp_rgb16)
+
+    // 5. 5x3 Adam7 2-bit grayscale PNG with tRNS=2 and 2 trailing zero padding bytes inside IDAT.
+    let ref_gray2_png: [u8; 96] = [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 3u8, 2u8, 0u8, 0u8, 0u8, 1u8, 67u8, 234u8, 178u8,
+        19u8, 0u8, 0u8, 0u8, 2u8, 116u8, 82u8, 78u8, 83u8, 0u8, 2u8, 152u8, 157u8, 172u8, 20u8, 0u8,
+        0u8, 0u8, 25u8, 73u8, 68u8, 65u8, 84u8, 120u8, 218u8, 99u8, 96u8, 96u8, 100u8, 96u8, 110u8, 96u8,
+        81u8, 96u8, 40u8, 96u8, 44u8, 96u8, 220u8, 120u8, 30u8, 0u8, 12u8, 250u8, 3u8, 11u8, 0u8, 0u8,
+        113u8, 57u8, 19u8, 86u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8,
+    ]
+    let d_gray2: RgbaImage = decode_png_rgba8(ref_gray2_png)?
+    assert d_gray2.width == 5u32 && d_gray2.height == 3u32
+    assert std.hash.crc32_from(0u32, d_gray2.pixels.view_of()) == 0xdb98_25cdu32
+}
+
+test "encode_png_rgba8_compressed_roundtrip_and_shrinks" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let n: u64 = w.to_u64() * h.to_u64()
+    let px: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let band: u8 = ((y / 8u64) * 30u64).to_u8()
+            let stripe: u8 = if (x / 16u64) % 2u64 == 0u64 { 200u8 } else { 40u8 }
+            px.push_byte(band)
+            px.push_byte(stripe)
+            px.push_byte(128u8)
+            px.push_byte(255u8)
+        }
+    }
+    let stored: Vec<u8> = encode_png_rgba8(w, h, px.view_of(), false)
+    let comp: Vec<u8> = encode_png_rgba8_compressed(w, h, px.view_of(), false)
+    assert comp.len() < stored.len() / 2u64
+    let dec: RgbaImage = decode_png_rgba8(comp.view_of())?
+    t_assert_bytes_eq(dec.pixels.view_of(), px.view_of())
+
+    // flip_y round-trip and 0x0 empty safety.
+    let flipped: Vec<u8> = encode_png_rgba8_compressed(2u32, 2u32, [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ], true)
+    let df: RgbaImage = decode_png_rgba8(flipped.view_of())?
+    t_assert_bytes_eq(df.pixels.view_of(), [
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+    ])
+    // Incompressible 1x1 falls back to stored DEFLATE (never larger than encode_png_rgba8).
+    let tiny_s: Vec<u8> = encode_png_rgba8(1u32, 1u32, [12u8, 34u8, 56u8, 78u8], false)
+    let tiny_c: Vec<u8> = encode_png_rgba8_compressed(1u32, 1u32, [12u8, 34u8, 56u8, 78u8], false)
+    assert tiny_c.len() <= tiny_s.len()
+    let dt: RgbaImage = decode_png_rgba8(tiny_c.view_of())?
+    t_assert_bytes_eq(dt.pixels.view_of(), [12u8, 34u8, 56u8, 78u8])
+
+    let z0: Vec<u8> = encode_png_rgba8_compressed(0u32, 0u32, [], false)
+    assert t_is_malformed(z0.view_of())
 }

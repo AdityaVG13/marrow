@@ -1,0 +1,876 @@
+namespace laserio
+
+// Comprehensive unit tests for `beams.blood`, `shapes.blood`, `gui.blood`, and `defs.blood`.
+// Private helpers use the `lt_` prefix to avoid merge collisions.
+
+priv fn lt_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn lt_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && lt_approx(v, std.f32.round(v), 0.0001f32)
+}
+
+priv fn lt_read_f32_le(raw: [u8], off: u64) -> f32 {
+    wire.get_f32_le(raw, off)
+}
+
+priv fn lt_assert_zero_radius_and_snapped(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    assert count > 0u64
+    assert raw.len() == count * ui.UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * ui.UI_INSTANCE_BYTES
+        assert raw[base + 28u64] == 0u8
+        assert lt_is_whole_px(lt_read_f32_le(raw, base))
+        assert lt_is_whole_px(lt_read_f32_le(raw, base + 4u64))
+        i += 1u64
+    }
+}
+
+priv fn lt_has_node(ctx: ui.UiContext, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lt_node_idx(ctx: ui.UiContext, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lt_make_ctx(w: i32, h: i32, scale: f32) -> ui.UiContext {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, w, h, scale, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_budget_emit_link_beam(mut out: [u8], link: BeamLink, cam: [f64; 3], count: u64) -> u32 {
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        total += emit_link_beam(mut out, i * BEAM_DUAL_BYTES, link, cam, i.to_f32(), false)
+        i += 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_budget_emit_frame(mut batch: BeamBatch, links: [BeamLink], cam: [f64; 3]) -> u32 {
+    let empty_cards: Vec<CardFaceBeam> = Vec.new<CardFaceBeam>()
+    let empty_adv: Vec<AdvQuantumBeam> = Vec.new<AdvQuantumBeam>()
+    emit_laser_beam_frame(
+        mut batch,
+        links,
+        empty_cards.view_of(),
+        empty_adv.view_of(),
+        cam,
+        120u64,
+        0.5f32,
+        true,
+    )
+}
+
+test "beams emit 48-byte dual-core halo and core with default red and depth test" {
+    assert gpu.BEAM_SEGMENT_BYTES == 48u64
+    assert BEAM_DUAL_BYTES == 96u64
+    assert BEAM_DEFAULT_RED_RGBA == 0xFF2020FFu32
+
+    let buf: Vec<u8> = Vec.filled<u8>(BEAM_DUAL_BYTES, 0u8)
+    let link: BeamLink = BeamLink.from_blocks(
+        1u32,
+        1000000i32,
+        65i32,
+        0i32,
+        2u32,
+        1000006i32,
+        65i32,
+        0i32,
+        BEAM_DEFAULT_RED_RGBA,
+        0u8,
+        BEAM_NO_CHANNEL_TINT,
+        false,
+    )
+    let cam: [f64; 3] = [1000000.0f64, 65.0f64, 0.0f64]
+    let written: u32 = emit_link_beam(mut buf.view_of_mut(), 0u64, link, cam, 10.0f32, false)
+    assert written == 2u32
+
+    let .Some(halo) = gpu.read_beam_segment_le(buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    let .Some(core) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+
+    // Camera-relative f64 -> f32 subtraction stays exact at 1,000,000 blocks.
+    assert lt_approx(halo.rel_start[0], 0.5f32, 0.0001f32)
+    assert lt_approx(halo.rel_end[0], 6.5f32, 0.0001f32)
+    assert lt_approx(core.rel_start[0], 0.5f32, 0.0001f32)
+    assert lt_approx(core.rel_end[0], 6.5f32, 0.0001f32)
+
+    // Dual-core: wider translucent halo + narrower bright additive HDR core, zero xray flag.
+    assert lt_approx(halo.width, BEAM_LINK_HALO_WIDTH, 0.0001f32)
+    assert lt_approx(core.width, BEAM_LINK_CORE_WIDTH, 0.0001f32)
+    assert core.width < halo.width
+    assert core.glow_or_dash > halo.glow_or_dash
+    assert (halo.uv_flags[0] & gpu.BEAM_XRAY_DASH) == 0u16
+    assert (core.uv_flags[0] & gpu.BEAM_XRAY_DASH) == 0u16
+    assert (core.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) != 0u16
+    assert (halo.uv_flags[0] & gpu.BEAM_ADDITIVE_HDR) == 0u16
+    assert core.rgba_start == gpu.pack_rgba_le(BEAM_DEFAULT_RED_RGBA)
+    let halo_a: u32 = (halo.rgba_start >> 24u32) & 0xFFu32
+    let core_a: u32 = (core.rgba_start >> 24u32) & 0xFFu32
+    assert halo_a > 0u32 && halo_a < core_a
+}
+
+test "beams honor zero alpha skip, wrench boost, 16 channel tints, and connector widths" {
+    assert effective_beam_alpha(0xFF202000u32, 128u8, false) == 0u8
+    assert effective_beam_alpha(0xFF202000u32, 128u8, true) == 128u8
+    assert effective_beam_alpha(0xFF2020C0u32, 200u8, true) == 255u8
+
+    let buf: Vec<u8> = Vec.filled<u8>(BEAM_DUAL_BYTES, 0u8)
+    let cam: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+    let hidden: BeamLink = BeamLink.from_blocks(0u32, 0i32, 0i32, 0i32, 1u32, 4i32, 0i32, 0i32, 0x00FF8800u32, 96u8, BEAM_NO_CHANNEL_TINT, true)
+    assert emit_link_beam(mut buf.view_of_mut(), 0u64, hidden, cam, 0.0f32, false) == 0u32
+    assert emit_link_beam(mut buf.view_of_mut(), 0u64, hidden, cam, 0.0f32, true) == 2u32
+
+    let .Some(halo) = gpu.read_beam_segment_le(buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert lt_approx(halo.width, BEAM_CONNECTOR_HALO_WIDTH, 0.0001f32)
+
+    // Verify all 16 channel tints are distinct and apply when channel_tint < 16.
+    let c0: u8 = 0u8
+    while c0 < 16u8 {
+        let col0: u32 = channel_beam_rgba(c0)
+        assert (col0 & 0xFFu32) == 0xFFu32
+        let c1: u8 = c0 + 1u8
+        while c1 < 16u8 {
+            assert col0 != channel_beam_rgba(c1)
+            c1 += 1u8
+        }
+        let tinted: BeamLink = BeamLink.from_blocks(0u32, 0i32, 0i32, 0i32, 1u32, 2i32, 0i32, 0i32, 0x112233FFu32, 0u8, c0, false)
+        assert emit_link_beam(mut buf.view_of_mut(), 0u64, tinted, cam, 0.0f32, false) == 2u32
+        let .Some(core) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+        assert core.rgba_start == gpu.pack_rgba_le(col0)
+        c0 += 1u8
+    }
+
+    // Undersized buffer returns 0 without trapping.
+    let tiny: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    assert emit_link_beam(mut tiny.view_of_mut(), 0u64, hidden, cam, 0.0f32, true) == 0u32
+}
+
+test "card sub-beams, dimming, scroll direction, and connector adv quantum pulse" {
+    let buf: Vec<u8> = Vec.filled<u8>(BEAM_DUAL_BYTES, 0u8)
+    let cam: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+
+    // Item Extract (mode 1) uses green outer + channel 3 inner, scrolls inward.
+    let ext: CardFaceBeam = CardFaceBeam {
+        node_pos: [0.0f64, 0.0f64, 0.0f64],
+        face: mesh.FACE_EAST,
+        slot: 4u8,
+        card_kind: 1u8,
+        card_mode: 1u8,
+        channel: 3u8,
+        rs_channel: 9u8,
+        enabled: true,
+        reach: 0.3125f32,
+    }
+    assert emit_card_sub_beam(mut buf.view_of_mut(), 0u64, ext, cam, 4.0f32) == 2u32
+    let .Some(ext_halo) = gpu.read_beam_segment_le(buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    let .Some(ext_core) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+    assert ext_halo.rgba_start == gpu.pack_rgba_le(0x00FF00FFu32)
+    assert ext_core.rgba_start == gpu.pack_rgba_le(channel_beam_rgba(3u8))
+
+    // Item Insert (mode 0) scrolls in the opposite direction.
+    let ins: CardFaceBeam = ext
+    ins.card_mode = 0u8
+    assert emit_card_sub_beam(mut buf.view_of_mut(), 0u64, ins, cam, 4.0f32) == 2u32
+    let .Some(ins_core) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+    assert ins_core.uv_flags[1] != ext_core.uv_flags[1]
+
+    // Disabled Sensor uses rs_channel 9 and dims RGB by 4x.
+    let sens: CardFaceBeam = ext
+    sens.card_mode = 3u8
+    sens.enabled = false
+    assert emit_card_sub_beam(mut buf.view_of_mut(), 0u64, sens, cam, 4.0f32) == 2u32
+    let .Some(sens_halo) = gpu.read_beam_segment_le(buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert sens_halo.rgba_start == gpu.pack_rgba_le(0x003F00FFu32)
+
+    // Empty card emits nothing.
+    let empty_c: CardFaceBeam = ext
+    empty_c.card_kind = 0u8
+    assert emit_card_sub_beam(mut buf.view_of_mut(), 0u64, empty_c, cam, 0.0f32) == 0u32
+
+    // Adv quantum pulse oscillates smoothly between 0.0625 and 0.125 over 80 ticks.
+    assert lt_approx(adv_quantum_pulse_scale(0u64, 0.0f32), 0.0625f32, 0.0002f32)
+    assert lt_approx(adv_quantum_pulse_scale(40u64, 0.0f32), 0.125f32, 0.0002f32)
+    assert lt_approx(adv_quantum_pulse_scale(80u64, 0.0f32), 0.0625f32, 0.0002f32)
+
+    let adv_off: AdvQuantumBeam = AdvQuantumBeam { block_pos: [2.0f64, 64.0f64, 2.0f64], facing: mesh.FACE_DOWN, rgba: BEAM_DEFAULT_RED_RGBA, wrench_alpha: 0u8, has_partner: false }
+    assert emit_adv_quantum_beam(mut buf.view_of_mut(), 0u64, adv_off, cam, 0u64, 0.0f32, false) == 0u32
+    let cube_buf: Vec<u8> = Vec.filled<u8>(gpu.MESH_INSTANCE_BYTES, 0u8)
+    assert !emit_adv_quantum_cube(mut cube_buf.view_of_mut(), 0u64, adv_off, cam, 0u64, 0.0f32)
+
+    let adv_on: AdvQuantumBeam = adv_off
+    adv_on.has_partner = true
+    assert emit_adv_quantum_beam(mut buf.view_of_mut(), 0u64, adv_on, cam, 0u64, 0.0f32, false) == 2u32
+    let .Some(c0_seg) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+    assert emit_adv_quantum_beam(mut buf.view_of_mut(), 0u64, adv_on, cam, 40u64, 0.0f32, false) == 2u32
+    let .Some(c40_seg) = gpu.read_beam_segment_le(buf.view_of(), 48u64) else {
+        assert false
+        return
+    }
+    assert c40_seg.glow_or_dash > c0_seg.glow_or_dash
+    assert emit_adv_quantum_cube(mut cube_buf.view_of_mut(), 0u64, adv_on, cam, 40u64, 0.0f32)
+    let .Some(cube) = gpu.read_mesh_instance_le(cube_buf.view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert lt_approx(cube.rel_pos_sx[3], 0.125f32, 0.0002f32)
+    assert lt_approx(cube.rel_pos_sx[1], 64.75f32, 0.0002f32)
+
+    // Wrench selection box emits 12 wireframe edges.
+    let wb: gpu.WireframeBuilder = gpu.WireframeBuilder.with_capacity(12u64)
+    wb.begin(cam)
+    emit_wrench_selection_box(mut wb, [0.0f64, 65.0f64, 0.0f64], true)
+    assert wb.segment_count == 12u32
+}
+
+test "emit_link_beam and beam frame pass zero-alloc budget and deduplicate undirected edges" {
+    let link: BeamLink = BeamLink.from_blocks(1u32, 0i32, 64i32, 0i32, 2u32, 5i32, 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false)
+    let cam: [f64; 3] = [0.0f64, 64.0f64, 0.0f64]
+    let out: Vec<u8> = Vec.filled<u8>(1000u64 * BEAM_DUAL_BYTES, 0u8)
+    let segs: u32 = lt_budget_emit_link_beam(mut out.view_of_mut(), link, cam, 1000u64)
+    assert segs == 2000u32
+
+    // 5,000 undirected pairs stored both ways (10,000 input entries) -> 5,000 dual beams = 10,000 segments = 480,000 B.
+    let links: Vec<BeamLink> = Vec.with_capacity<BeamLink>(10000u64)
+    let i: u32 = 0u32
+    while i < 5000u32 {
+        links.push(BeamLink.from_blocks(i, i.to_i32(), 64i32, 0i32, i + 1u32, i.to_i32() + 1i32, 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false))
+        links.push(BeamLink.from_blocks(i + 1u32, i.to_i32() + 1i32, 64i32, 0i32, i, i.to_i32(), 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false))
+        i += 1u32
+    }
+    let batch: BeamBatch = BeamBatch.with_capacity(10000u64)
+    let emitted: u32 = lt_budget_emit_frame(mut batch, links.view_of(), cam)
+    assert emitted == 10000u32
+    assert batch.used_bytes() == 480000u64
+    assert batch.active_slice().len() == 480000u64
+}
+
+test "shapes raycast hits exact laser node core and all 6 tagged arm plates" {
+    let bare: mesh.VoxelShape = laser_node_shape(0u8)
+    assert bare.len() == 1u32
+    assert bare.boxes[0u64].tag == SHAPE_TAG_NODE_CORE
+
+    let full: mesh.VoxelShape = laser_node_shape(SHAPE_ALL_ARMS_MASK)
+    assert full.len() == 7u32
+
+    // Raycast directly inward toward each of the 6 arm plates from outside the unit cube.
+    let .Some(h_down) = mesh.raycast_shape(full, 0.5f32, -0.5f32, 0.5f32, 0.0f32, 1.0f32, 0.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_down.tag == SHAPE_TAG_ARM_DOWN
+    assert resolve_node_hit_face(h_down, false) == mesh.FACE_DOWN
+    assert resolve_node_hit_face(h_down, true) == mesh.FACE_DOWN
+
+    let .Some(h_up) = mesh.raycast_shape(full, 0.5f32, 1.5f32, 0.5f32, 0.0f32, -1.0f32, 0.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_up.tag == SHAPE_TAG_ARM_UP
+    assert resolve_node_hit_face(h_up, false) == mesh.FACE_UP
+
+    let .Some(h_north) = mesh.raycast_shape(full, 0.5f32, 0.5f32, -0.5f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_north.tag == SHAPE_TAG_ARM_NORTH
+    assert resolve_node_hit_face(h_north, false) == mesh.FACE_NORTH
+
+    let .Some(h_south) = mesh.raycast_shape(full, 0.5f32, 0.5f32, 1.5f32, 0.0f32, 0.0f32, -1.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_south.tag == SHAPE_TAG_ARM_SOUTH
+    assert resolve_node_hit_face(h_south, false) == mesh.FACE_SOUTH
+
+    let .Some(h_west) = mesh.raycast_shape(full, -0.5f32, 0.5f32, 0.5f32, 1.0f32, 0.0f32, 0.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_west.tag == SHAPE_TAG_ARM_WEST
+    assert resolve_node_hit_face(h_west, false) == mesh.FACE_WEST
+
+    let .Some(h_east) = mesh.raycast_shape(full, 1.5f32, 0.5f32, 0.5f32, -1.0f32, 0.0f32, 0.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_east.tag == SHAPE_TAG_ARM_EAST
+    assert resolve_node_hit_face(h_east, false) == mesh.FACE_EAST
+
+    // Hitting the core outside the arm footprint (pixel 4, 4 on north face) hits tag 0 and flips when sneaking.
+    let .Some(h_core) = mesh.raycast_shape(full, 4.0f32 / 16.0f32, 4.0f32 / 16.0f32, -0.5f32, 0.0f32, 0.0f32, 1.0f32, 3.0f32) else {
+        assert false
+        return
+    }
+    assert h_core.tag == SHAPE_TAG_NODE_CORE
+    assert resolve_node_hit_face(h_core, false) == mesh.FACE_NORTH
+    assert resolve_node_hit_face(h_core, true) == mesh.FACE_SOUTH
+
+    // Connector and Advanced Connector both have 15 cuboids with mounting lip and centered crystal.
+    let cache: LaserShapeCache = LaserShapeCache.new()
+    let dir: u8 = 0u8
+    while dir < 6u8 {
+        let cs: mesh.VoxelShape = laser_connector_shape(dir)
+        let as_: mesh.VoxelShape = laser_connector_adv_shape(dir)
+        let cached: mesh.VoxelShape = cache.connector_for(dir)
+        assert cs.len() == SHAPE_CONNECTOR_BOX_COUNT
+        assert as_.len() == SHAPE_CONNECTOR_BOX_COUNT
+        assert cached.len() == SHAPE_CONNECTOR_BOX_COUNT
+        let crystal: mesh.Aabb = cs.boxes[14u64]
+        assert crystal.tag == SHAPE_TAG_CONN_CRYSTAL
+        assert lt_approx((crystal.min_x + crystal.max_x) * 0.5f32, 0.5f32, 0.0001f32)
+        assert lt_approx((crystal.min_y + crystal.max_y) * 0.5f32, 0.5f32, 0.0001f32)
+        assert lt_approx((crystal.min_z + crystal.max_z) * 0.5f32, 0.5f32, 0.0001f32)
+        dir += 1u8
+    }
+    let north_bounds: mesh.Aabb = laser_connector_shape(mesh.FACE_NORTH).bounds()
+    assert lt_approx(north_bounds.min_z, -2.0f32 / 16.0f32, 0.0001f32)
+
+    // Sub-beam stop clips cleanly to a full cube (0.3125) and a recessed bottom slab (0.8125).
+    let full_cube: mesh.VoxelShape = mesh.VoxelShape.full_cube()
+    assert lt_approx(adjacent_face_stop_t(full_cube, mesh.FACE_DOWN, 4u8), 0.3125f32, 0.001f32)
+    let bot_slab: mesh.VoxelShape = mesh.VoxelShape.from_box(mesh.aabb_pixels(0.0f32, 0.0f32, 0.0f32, 16.0f32, 8.0f32, 16.0f32, 0u16))
+    assert lt_approx(adjacent_face_stop_t(bot_slab, mesh.FACE_DOWN, 4u8), 0.8125f32, 0.001f32)
+}
+
+test "all 5 kits/vanilla GUI screens render with radius_px 0 and complete semantic nodes" {
+    let empty_keys: [u64; 36] = [0u64; 36]
+    let empty_amts: [i64; 36] = [0i64; 36]
+    let themes: [theme.ThemeMode; 3] = [theme.ThemeMode.Light, theme.ThemeMode.Dark, theme.ThemeMode.HighContrast]
+
+    // 1. Node screen (all 3 themes + docked CardHolder).
+    let ti: u64 = 0u64
+    while ti < 3u64 {
+        let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.from_mode(themes[ti])
+        let ctx: ui.UiContext = lt_make_ctx(480i32, 270i32, if ti == 1u64 { 2.0f32 } else { 1.0f32 })
+        let st: NodeScreenState = NodeScreenState.empty()
+        st.holder_docked = true
+        st.face_card_counts[2u64] = 3u8
+        st.face_adj_icons[2u64] = 42u64
+        st.card_slots[0u64] = GuiSlotItem { item_key: 100u64, amount: 1i64, is_mb: false }
+        let act: GuiAction = draw_node_screen(mut ctx, th, mut st, empty_keys, empty_amts)
+        assert act.kind == GuiActionKind.None
+        assert lt_has_node(ctx, "mod:laserio/node_panel")
+        assert lt_has_node(ctx, "mod:laserio/node_tab_0")
+        assert lt_has_node(ctx, "mod:laserio/node_tab_5")
+        assert lt_has_node(ctx, "mod:laserio/node_slot_0")
+        assert lt_has_node(ctx, "mod:laserio/node_slot_8")
+        assert lt_has_node(ctx, "mod:laserio/node_oc_slot")
+        assert lt_has_node(ctx, "mod:laserio/node_settings")
+        assert lt_has_node(ctx, "mod:laserio/node_particles")
+        assert lt_has_node(ctx, "mod:laserio/holder_drawer")
+        assert lt_has_node(ctx, "mod:laserio/holder_drawer_slot_14")
+        assert lt_has_node(ctx, "mod:laserio/inv_35")
+        lt_assert_zero_radius_and_snapped(mut ctx)
+        ti += 1u64
+    }
+
+    // 2. Card screen: all 4 modes on Item (with inline filter + docked holder), plus Energy & Redstone.
+    let th_dark: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+    let mode: u8 = 0u8
+    while mode < 4u8 {
+        let ctx: ui.UiContext = lt_make_ctx(640i32, 360i32, 1.0f32)
+        let st: CardScreenState = CardScreenState.for_kind(GUI_CARD_ITEM)
+        st.mode = mode
+        st.holder_docked = true
+        st.filter_kind = GUI_FILTER_COUNT
+        st.show_inline_filter = true
+        st.inline_filter_slots[0u64] = GuiSlotItem { item_key: 7u64, amount: 250i64, is_mb: true }
+        let _: GuiAction = draw_card_screen(mut ctx, th_dark, mut st, empty_keys, empty_amts)
+        assert lt_has_node(ctx, "mod:laserio/card_back")
+        assert lt_has_node(ctx, "mod:laserio/card_mode")
+        assert lt_has_node(ctx, "mod:laserio/card_sneaky")
+        assert lt_has_node(ctx, "mod:laserio/card_channel")
+        assert lt_has_node(ctx, "mod:laserio/card_rs_mode")
+        assert lt_has_node(ctx, "mod:laserio/card_rs_channel")
+        assert lt_has_node(ctx, "mod:laserio/card_filter_slot")
+        assert lt_has_node(ctx, "mod:laserio/card_oc_slot")
+        assert lt_has_node(ctx, "mod:laserio/card_inline_slot_14")
+        if mode == 0u8 {
+            assert lt_has_node(ctx, "mod:laserio/card_priority_inc")
+        } else if mode == 1u8 {
+            assert lt_has_node(ctx, "mod:laserio/card_rr")
+            assert lt_has_node(ctx, "mod:laserio/card_exact")
+            assert lt_has_node(ctx, "mod:laserio/card_amt_inc")
+            assert lt_has_node(ctx, "mod:laserio/card_rate_inc")
+        } else if mode == 2u8 {
+            assert lt_has_node(ctx, "mod:laserio/card_regulate")
+            assert lt_has_node(ctx, "mod:laserio/card_exact")
+        } else {
+            assert lt_has_node(ctx, "mod:laserio/card_and_mode")
+            assert lt_has_node(ctx, "mod:laserio/card_exact")
+        }
+        lt_assert_zero_radius_and_snapped(mut ctx)
+        mode += 1u8
+    }
+
+    // CardEnergy omits filter/overclocker slots yet still docks CardHolder (#258).
+    let ctx_e: ui.UiContext = lt_make_ctx(640i32, 360i32, 1.0f32)
+    let st_e: CardScreenState = CardScreenState.for_kind(GUI_CARD_ENERGY)
+    st_e.holder_docked = true
+    let _: GuiAction = draw_card_screen(mut ctx_e, th_dark, mut st_e, empty_keys, empty_amts)
+    assert !lt_has_node(ctx_e, "mod:laserio/card_filter_slot")
+    assert !lt_has_node(ctx_e, "mod:laserio/card_oc_slot")
+    assert lt_has_node(ctx_e, "mod:laserio/holder_drawer")
+    assert lt_has_node(ctx_e, "mod:laserio/card_insert_limit_inc")
+    lt_assert_zero_radius_and_snapped(mut ctx_e)
+
+    // CardRedstone Input & Output modes.
+    let ctx_rs: ui.UiContext = lt_make_ctx(640i32, 360i32, 1.0f32)
+    let st_rs: CardScreenState = CardScreenState.for_kind(GUI_CARD_REDSTONE)
+    st_rs.mode = 0u8
+    let _: GuiAction = draw_card_screen(mut ctx_rs, th_dark, mut st_rs, empty_keys, empty_amts)
+    assert lt_has_node(ctx_rs, "mod:laserio/card_rs_thresh_inc")
+    assert lt_has_node(ctx_rs, "mod:laserio/card_rs_comparator")
+    lt_assert_zero_radius_and_snapped(mut ctx_rs)
+
+    let ctx_rso: ui.UiContext = lt_make_ctx(640i32, 360i32, 1.0f32)
+    st_rs.mode = 1u8
+    let _: GuiAction = draw_card_screen(mut ctx_rso, th_dark, mut st_rs, empty_keys, empty_amts)
+    assert lt_has_node(ctx_rso, "mod:laserio/card_rs_strong")
+    assert lt_has_node(ctx_rso, "mod:laserio/card_rs_logic")
+    lt_assert_zero_radius_and_snapped(mut ctx_rso)
+
+    // 3. Filter screens: Basic, Count (Allow locked), Mod, Tag, DataNbt.
+    let empty_entries: Vec<str> = Vec.new<str>()
+    let ctx_fc: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    let st_fc: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_COUNT)
+    st_fc.allow_list = false
+    st_fc.from_card = true
+    st_fc.slots[0u64] = GuiSlotItem { item_key: 55u64, amount: 250i64, is_mb: true }
+    let _: GuiAction = draw_filter_screen(mut ctx_fc, kit_vanilla.VanillaTheme.light(), mut st_fc, empty_entries.view_of(), empty_keys, empty_amts)
+    assert st_fc.allow_list
+    assert lt_has_node(ctx_fc, "mod:laserio/filter_back")
+    assert lt_has_node(ctx_fc, "mod:laserio/filter_slot_0")
+    assert lt_has_node(ctx_fc, "mod:laserio/filter_slot_14")
+    assert lt_has_node(ctx_fc, "mod:laserio/filter_match_nbt")
+    let .Some(allow_idx) = lt_node_idx(ctx_fc, "mod:laserio/filter_allow") else {
+        assert false
+        return
+    }
+    assert !ctx_fc.nodes[allow_idx].enabled
+    lt_assert_zero_radius_and_snapped(mut ctx_fc)
+
+    let tag_entries: Vec<str> = Vec.new<str>()
+    let ei: u32 = 0u32
+    while ei < 14u32 {
+        tag_entries.push("#minecraft:ingots")
+        ei += 1u32
+    }
+    let ctx_ft: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    let st_ft: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_TAG)
+    st_ft.selected_idx = 0i32
+    let _: GuiAction = draw_filter_screen(mut ctx_ft, th_dark, mut st_ft, tag_entries.view_of(), empty_keys, empty_amts)
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_inspect_slot")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_list_well")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_row_0")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_row_10")
+    assert !lt_has_node(ctx_ft, "mod:laserio/filter_row_11")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_entry_input")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_add")
+    assert lt_has_node(ctx_ft, "mod:laserio/filter_next_page")
+    lt_assert_zero_radius_and_snapped(mut ctx_ft)
+
+    // 4. Card Holder screen.
+    let ctx_h: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    let st_h: HolderScreenState = HolderScreenState.empty()
+    st_h.auto_pickup = true
+    let _: GuiAction = draw_holder_screen(mut ctx_h, th_dark, mut st_h, empty_keys, empty_amts)
+    assert lt_has_node(ctx_h, "mod:laserio/holder_panel")
+    assert lt_has_node(ctx_h, "mod:laserio/holder_slot_0")
+    assert lt_has_node(ctx_h, "mod:laserio/holder_slot_14")
+    assert lt_has_node(ctx_h, "mod:laserio/holder_auto_pickup")
+    lt_assert_zero_radius_and_snapped(mut ctx_h)
+
+    // 5. Connector screen (Adv with partner + injected slider update + wrench HUD plate).
+    let ctx_c: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    ui.inject_slider(mut ctx_c, "mod:laserio/conn_slider_g", 200.0f32)
+    ui.inject_text(mut ctx_c, "mod:laserio/conn_hex_input", "#FFC820FF")
+    let st_c: ConnectorScreenState = ConnectorScreenState.default_node()
+    st_c.is_connector = true
+    st_c.is_advanced = true
+    st_c.local_link_count = 3u32
+    st_c.has_partner = true
+    st_c.partner_dim = "the_nether"
+    st_c.partner_x = 12i32
+    st_c.partner_y = 66i32
+    st_c.partner_z = -4i32
+    let _: GuiAction = draw_connector_screen(mut ctx_c, th_dark, mut st_c)
+    assert st_c.green == 200u8
+    assert st_c.hex_input == "#FFC820FF"
+    assert lt_has_node(ctx_c, "mod:laserio/conn_slider_r")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_slider_w")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_apply")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_default")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_link_status")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_partner_status")
+    assert lt_has_node(ctx_c, "mod:laserio/conn_unlink")
+    draw_wrench_hud_plate(mut ctx_c, "the_nether", 12i32, 66i32, -4i32)
+    assert lt_has_node(ctx_c, "mod:laserio/wrench_partner_hud")
+    lt_assert_zero_radius_and_snapped(mut ctx_c)
+
+    // Unified card math helpers.
+    assert card_min_tick_speed(0u8) == 20u16
+    assert card_min_tick_speed(4u8) == 1u16
+    assert card_max_extract_amt(GUI_CARD_ITEM, 0u8) == 8i64
+    assert card_max_extract_amt(GUI_CARD_ITEM, 4u8) == 64i64
+    assert card_max_extract_amt(GUI_CARD_FLUID, 4u8) == 40000i64
+    assert card_max_extract_amt(GUI_CARD_CHEMICAL, 4u8) == 240000i64
+    assert stepper_delta_for_mods(StepperMods { shift: false, ctrl: false, is_mb: false }) == 1i64
+    assert stepper_delta_for_mods(StepperMods { shift: true, ctrl: false, is_mb: false }) == 10i64
+    assert stepper_delta_for_mods(StepperMods { shift: false, ctrl: true, is_mb: false }) == 64i64
+    assert stepper_delta_for_mods(StepperMods { shift: true, ctrl: true, is_mb: false }) == 640i64
+    assert stepper_delta_for_mods(StepperMods { shift: true, ctrl: true, is_mb: true }) == 10000i64
+}
+
+test "MCNT content defs, loot tables, procedural 16x16 sprites, and clot verify_digest pass" {
+    let packed: LaserContentPack = build_laserio_pack()
+    let mcnt: [u8] = packed.mcnt.view_of()
+    let clot: [u8] = packed.clot.view_of()
+
+    match content.verify_digest(mcnt) {
+        .Ok { value } => { let _ = value },
+        .Err { error } => {
+            let _ = error
+            assert false
+        },
+    }
+    assert content.count_of(mcnt, content.TBL_BLOCK) == LASERIO_BLOCK_COUNT
+    assert content.count_of(mcnt, content.TBL_ITEM) == LASERIO_ITEM_COUNT
+    assert content.count_of(mcnt, content.TBL_CREATIVE_TAB) == 1u32
+    assert content.count_of(mcnt, content.TBL_STATE_PROP) == 1u32
+
+    let .Some(node_def) = content.find_block(mcnt, content.id_hash("laserio", "laser_node")) else {
+        assert false
+        return
+    }
+    assert (node_def.flags & content.BLK_SUB_BOX_SHAPE) != 0u32
+    assert (node_def.flags & content.BLK_WATERLOGGABLE) != 0u32
+    assert (node_def.flags & content.BLK_EMITS_REDSTONE) != 0u32
+    assert node_def.render_layer == content.RENDER_CUTOUT
+
+    let .Some(conn_def) = content.find_block(mcnt, content.id_hash("laserio", "laser_connector")) else {
+        assert false
+        return
+    }
+    assert (conn_def.state_bits & content.STATE_FACING) != 0u16
+    assert content.find_block(mcnt, content.id_hash("laserio", "laser_connector_advanced")) is .Some(_)
+
+    let .Some(wrench) = content.find_item(mcnt, content.id_hash("laserio", "laser_wrench")) else {
+        assert false
+        return
+    }
+    assert wrench.max_stack == 1u16
+    let .Some(chip) = content.find_item(mcnt, content.id_hash("laserio", "logic_chip")) else {
+        assert false
+        return
+    }
+    assert chip.max_stack == 64u16
+    let .Some(chem) = content.find_item(mcnt, content.id_hash("laserio", "card_chemical")) else {
+        assert false
+        return
+    }
+    assert chem.max_stack == 1u16
+    assert content.find_item(mcnt, content.id_hash("laserio", "filter_nbt")) is .Some(_)
+
+    // Self-drop loot tables return exact 1 drop for all 3 blocks.
+    let bid: u32 = LASERIO_ID_NODE
+    while bid <= LASERIO_ID_CONNECTOR_ADV {
+        let lt: content.LootTable = build_block_loot_table(bid)
+        let out_ids: [u32; 4] = [0u32; 4]
+        let out_cnt: [u32; 4] = [0u32; 4]
+        let n: u32 = content.roll_loot(lt, bid.to_u64() * 97u64, 0u8, false, 0.0f32, 0.0f32, mut out_ids, mut out_cnt)
+        assert n == 1u32
+        assert out_ids[0u64] == bid
+        assert out_cnt[0u64] == 1u32
+        bid += 1u32
+    }
+
+    // Clot digest passes, 64-byte aligned, tamper fails, and embedded MCNT/models/locale verify.
+    match pack.verify_digest(clot) {
+        .Ok { value } => { let _ = value },
+        .Err { error } => {
+            let _ = error
+            assert false
+        },
+    }
+    assert pack.total_bytes(clot) % 64u64 == 0u64
+    assert pack.mod_count(clot) == 1u32
+
+    let embedded_mcnt: [u8] = content.clot_content_defs(clot)
+    assert std.bytes.eq(embedded_mcnt, mcnt)
+
+    // Models pack holds 3 baked MMSH meshes with valid magic.
+    assert packed.baked_model_count == 3u32
+    let mp: [u8] = content.clot_models_pack(clot)
+    assert wire.get_u32_le(mp, 0u64) == LASERIO_MODELS_PACK_MAGIC
+    assert wire.get_u32_le(mp, 4u64) == 3u32
+    let m0_len: u64 = wire.get_u32_le(mp, 12u64).to_u64()
+    assert m0_len > 0u64
+    let m0_ok: bool = try {
+        let bm: mesh.BakedMesh = mesh.decode_mesh(mp[16u64..(16u64 + m0_len)])?
+        bm.verts.len() > 0u64 && bm.indices.len() > 0u64
+    } catch {
+        mesh.MeshError.InvalidBinary => false,
+        mesh.MeshError.InvalidInput => false,
+        mesh.MeshError.InvalidJson => false,
+        mesh.MeshError.InvalidModel => false,
+        mesh.MeshError.TextureCycle => false,
+        mesh.MeshError.InvalidBlockstate => false,
+        mesh.MeshError.InvalidObj { .. } => false,
+        mesh.MeshError.IndexOutOfRange { .. } => false,
+        mesh.MeshError.AtlasOverflow => false,
+    }
+    assert m0_ok
+
+    // Blockstates parse cleanly.
+    let bs_ok: bool = try {
+        let bs: mesh.Blockstate = mesh.parse_blockstate(blockstate_json(LASERIO_ID_CONNECTOR))?
+        !bs.is_multipart && bs.variants.len() == 6u64
+    } catch {
+        mesh.MeshError.InvalidBlockstate => false,
+        mesh.MeshError.InvalidJson => false,
+        mesh.MeshError.InvalidModel => false,
+        mesh.MeshError.TextureCycle => false,
+        mesh.MeshError.InvalidObj { .. } => false,
+        mesh.MeshError.IndexOutOfRange { .. } => false,
+        mesh.MeshError.InvalidBinary => false,
+        mesh.MeshError.AtlasOverflow => false,
+        mesh.MeshError.InvalidInput => false,
+    }
+    assert bs_ok
+
+    // Localization MLOC lookup.
+    let loc: [u8] = content.clot_localization(clot)
+    assert text.locale_count(loc) >= 30u32
+    let .Some(node_name) = text.locale_get(loc, "block.laserio.laser_node") else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(node_name, "Laser Node")
+    let .Some(card_name) = text.locale_get(loc, "item.laserio.card_item") else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(card_name, "Item Card")
+
+    // Procedural 16x16 RGBA8 texture + PNG round-trip.
+    let .Some(tex_hdr) = pack.lookup_tex_header(clot, "laserio:block/laser_node") else {
+        assert false
+        return
+    }
+    assert tex_hdr.width == 16u32 && tex_hdr.height == 16u32 && tex_hdr.channels == 4u32
+    let .Some(tex_px) = pack.tex_pixels(clot, tex_hdr) else {
+        assert false
+        return
+    }
+    assert tex_px.len() == LASERIO_TEX_BYTES
+    let .Some(png_bytes) = pack.lookup_asset(clot, "assets/laserio/textures/block/laser_node.png") else {
+        assert false
+        return
+    }
+    let png_match: bool = try {
+        let dec: image.RgbaImage = image.decode_png_rgba8(png_bytes)?
+        dec.width == 16u32 && dec.height == 16u32 && std.bytes.eq(dec.pixels.view_of(), tex_px)
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    assert png_match
+
+    // Tampering a single byte fails pack.verify_digest.
+    let bad: Vec<u8> = build_laserio_clot()
+    let last: u64 = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0xFFu8
+    match pack.verify_digest(bad.view_of()) {
+        .Ok { value } => {
+            let _ = value
+            assert false
+        },
+        .Err { error } => assert error == pack.ClotError.DigestMismatch,
+    }
+
+    // Section 1.3 asset deny-list check.
+    assert is_allowed_upstream_asset_path("src/main/resources/assets/laserio/textures/block/laser_node.png")
+    assert is_allowed_upstream_asset_path("src/main/resources/assets/laserio/textures/gui/buttons/allowlisttrue.png")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/textures/gui/laser_node.png")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/textures/book/entries/basics1.png")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/patchouli_books/laseriobook/book.json")
+    assert !is_allowed_upstream_asset_path("CREDITS.txt")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/lang/pt_br.json")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/lang/zh_cn.json")
+    assert !is_allowed_upstream_asset_path("src/main/resources/assets/laserio/textures/item/dire.png")
+    assert !is_allowed_upstream_asset_path("src/generated/resources/data/c/tags/item/wrenches.json")
+    assert !is_allowed_upstream_asset_path("src/generated/resources/data/laserio/recipe/my_book_recipe_shapeless.json")
+    assert !is_allowed_upstream_asset_path("../escape.png")
+    assert !is_allowed_upstream_asset_path("assets\\laserio\\x.png")
+
+    // Verify all 23 procedural 16x16 sprites are 1,024 B with visible pixels and distinct block art.
+    let si: u32 = 0u32
+    while si < LASERIO_TEX_COUNT {
+        let sp: Vec<u8> = make_sprite_rgba8(si)
+        assert sp.len() == LASERIO_TEX_BYTES
+        let has_opaque: bool = false
+        let pi: u64 = 3u64
+        while pi < sp.len() {
+            if sp[pi] > 0u8 {
+                has_opaque = true
+                break
+            }
+            pi += 4u64
+        }
+        assert has_opaque
+        si += 1u32
+    }
+    let s_node: Vec<u8> = make_sprite_rgba8(SPR_IDX_LASER_NODE)
+    let s_conn: Vec<u8> = make_sprite_rgba8(SPR_IDX_LASER_CONNECTOR)
+    let s_adv: Vec<u8> = make_sprite_rgba8(SPR_IDX_LASER_CONNECTOR_ADV)
+    assert !std.bytes.eq(s_node.view_of(), s_conn.view_of())
+    assert !std.bytes.eq(s_conn.view_of(), s_adv.view_of())
+    assert encode_sprite_png(SPR_IDX_CARD_ITEM).len() > 32u64
+}
+
+test "GUI pointer interactions, remaining filter variants, and gui_scale 2.0 stay sharp" {
+    let empty_keys: [u64; 36] = [0u64; 36]
+    let empty_amts: [i64; 36] = [0i64; 36]
+    let empty_entries: Vec<str> = Vec.new<str>()
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Measure exact widget bounds on NodeScreen (480x270 -> panel at x=152, y=45).
+    let probe: ui.UiContext = lt_make_ctx(480i32, 270i32, 1.0f32)
+    let nst: NodeScreenState = NodeScreenState.empty()
+    nst.card_slots[0u64] = GuiSlotItem { item_key: 77u64, amount: 1i64, is_mb: false }
+    let _: GuiAction = draw_node_screen(mut probe, th, mut nst, empty_keys, empty_amts)
+    let .Some(slot0_r) = ui.find_node_bounds(probe, "mod:laserio/node_slot_0") else {
+        assert false
+        return
+    }
+    let .Some(tab5_r) = ui.find_node_bounds(probe, "mod:laserio/node_tab_5") else {
+        assert false
+        return
+    }
+
+    // Right-clicking occupied node_slot_0 emits OpenCard(0).
+    let rc: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut rc, 480i32, 270i32, 1.0f32, slot0_r.x + 4.0f32, slot0_r.y + 4.0f32, false, false, 0.0f32)
+    ui.set_right_click(mut rc, true)
+    let open_act: GuiAction = draw_node_screen(mut rc, th, mut nst, empty_keys, empty_amts)
+    assert open_act.kind == GuiActionKind.OpenCard
+    assert open_act.index == 0u32
+
+    // Clicking node_tab_5 selects EAST face (5).
+    let tc: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut tc, 480i32, 270i32, 1.0f32, tab5_r.x + 4.0f32, tab5_r.y + 4.0f32, true, true, 0.0f32)
+    let tab_act: GuiAction = draw_node_screen(mut tc, th, mut nst, empty_keys, empty_amts)
+    assert tab_act.kind == GuiActionKind.SelectFace
+    assert nst.active_face == mesh.FACE_EAST
+
+    // Clicking card_mode cycles Insert (0) -> Extract (1).
+    let cst: CardScreenState = CardScreenState.for_kind(GUI_CARD_ITEM)
+    let cprobe: ui.UiContext = lt_make_ctx(640i32, 360i32, 1.0f32)
+    let _: GuiAction = draw_card_screen(mut cprobe, th, mut cst, empty_keys, empty_amts)
+    let .Some(mode_r) = ui.find_node_bounds(cprobe, "mod:laserio/card_mode") else {
+        assert false
+        return
+    }
+    let cc: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut cc, 640i32, 360i32, 1.0f32, mode_r.x + 4.0f32, mode_r.y + 4.0f32, true, true, 0.0f32)
+    let m_act: GuiAction = draw_card_screen(mut cc, th, mut cst, empty_keys, empty_amts)
+    assert m_act.kind == GuiActionKind.CardConfigChanged
+    assert cst.mode == 1u8
+
+    // Remaining filter variants: Basic, Mod, DataNbt + Connector at gui_scale 2.0.
+    let f_basic: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_BASIC)
+    let ctx_fb: ui.UiContext = lt_make_ctx(480i32, 320i32, 2.0f32)
+    let _: GuiAction = draw_filter_screen(mut ctx_fb, th, mut f_basic, empty_entries.view_of(), empty_keys, empty_amts)
+    assert lt_has_node(ctx_fb, "mod:laserio/filter_slot_14")
+    lt_assert_zero_radius_and_snapped(mut ctx_fb)
+
+    let f_mod: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_MOD)
+    let ctx_fm: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    let _: GuiAction = draw_filter_screen(mut ctx_fm, th, mut f_mod, empty_entries.view_of(), empty_keys, empty_amts)
+    assert !lt_has_node(ctx_fm, "mod:laserio/filter_match_nbt")
+    lt_assert_zero_radius_and_snapped(mut ctx_fm)
+
+    let f_nbt: FilterScreenState = FilterScreenState.for_kind(GUI_FILTER_NBT)
+    let ctx_fn: ui.UiContext = lt_make_ctx(480i32, 320i32, 1.0f32)
+    let _: GuiAction = draw_filter_screen(mut ctx_fn, th, mut f_nbt, empty_entries.view_of(), empty_keys, empty_amts)
+    assert lt_has_node(ctx_fn, "mod:laserio/filter_entry_input")
+    lt_assert_zero_radius_and_snapped(mut ctx_fn)
+
+    // Connector Reset button restores BEAM_DEFAULT_RED_RGBA at gui_scale 2.0.
+    let kst: ConnectorScreenState = ConnectorScreenState.default_node()
+    kst.red = 10u8
+    kst.green = 20u8
+    kst.blue = 30u8
+    let kprobe: ui.UiContext = lt_make_ctx(480i32, 320i32, 2.0f32)
+    let _: GuiAction = draw_connector_screen(mut kprobe, th, mut kst)
+    let .Some(rst_r) = ui.find_node_bounds(kprobe, "mod:laserio/conn_default") else {
+        assert false
+        return
+    }
+    lt_assert_zero_radius_and_snapped(mut kprobe)
+
+    let kc: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut kc, 480i32, 320i32, 2.0f32, rst_r.x + 4.0f32, rst_r.y + 4.0f32, true, true, 0.0f32)
+    let rst_act: GuiAction = draw_connector_screen(mut kc, th, mut kst)
+    assert rst_act.kind == GuiActionKind.ResetColor
+    assert kst.rgba() == BEAM_DEFAULT_RED_RGBA
+
+    // All 5 card sub-beam colors are distinct opaque domain hues.
+    assert card_kind_beam_rgba(1u8) == 0x00FF00FFu32
+    assert card_kind_beam_rgba(2u8) == 0x0000FFFFu32
+    assert card_kind_beam_rgba(3u8) == 0xFFFF00FFu32
+    assert card_kind_beam_rgba(4u8) == 0xFF0000FFu32
+    assert card_kind_beam_rgba(5u8) == 0xFF00FFFFu32
+}

@@ -1,0 +1,1733 @@
+namespace cli
+
+// Subcommands:
+//   - `marrow capture-docs [--slug <name>] [--out site/public/media/docs] [--game-dir <dir>] [--encode-webp] [--list] [--json]`
+//   - `marrow encode-web <in.png|in.mp4> -o <out.webp|out.webm> [--json]`
+
+/// Default path to the headless docs media capture plan relative to the repo root.
+pub const DEFAULT_CAPTURE_PLAN_PATH: str = "tests/e2e/capture_plan.json"
+
+/// Default destination directory for docs media outputs and `manifest.json`.
+pub const DEFAULT_CAPTURE_OUT_DIR: str = "site/public/media/docs"
+
+/// Default WebP quality factor on the quality-vs-size Pareto frontier (`0..=100`).
+pub const CAPTURE_WEBP_QUALITY: u8 = 88u8
+
+/// Default libwebp compression level (`0..=6`, higher is smaller and slower).
+pub const CAPTURE_WEBP_COMPRESSION_LEVEL: u8 = 6u8
+
+/// Default VP9 constant-rate factor (`0..=63`, lower is higher quality).
+pub const CAPTURE_VP9_CRF: u8 = 28u8
+
+/// Default VP9 deadline mode passed to `libvpx-vp9`.
+pub const CAPTURE_VP9_DEADLINE: str = "good"
+
+/// Default Opus audio bitrate used when muxing a silent WAV track into WebM.
+pub const CAPTURE_OPUS_BITRATE: str = "96k"
+
+priv const CAPTURE_MAX_ENTRIES: u64 = 1024u64
+priv const CAPTURE_MAX_STEPS: u64 = 256u64
+priv const CAPTURE_MAX_TOKEN_LEN: u64 = 128u64
+priv const CAPTURE_DEFAULT_TIMEOUT_MS: u32 = 15000u32
+priv const CAPTURE_WAIT_TIMEOUT_MS: u32 = 30000u32
+priv const CAPTURE_SHOT_MAX_RESP: u64 = 16777216u64
+priv const CAPTURE_TEXT_MAX_RESP: u64 = 1048576u64
+
+/// Media format produced by a single capture plan entry.
+@derive(Copy, Eq)
+pub enum CaptureKind {
+    /// Still frame captured via `GET /screenshot` (PNG -> WebP).
+    Image,
+    /// Clip captured via `POST /record/start` and `POST /record/stop` (MP4 -> VP9 WebM).
+    Video,
+}
+
+/// Minimum host capability tier required to execute a capture entry.
+@derive(Copy, Eq)
+pub enum CaptureRequires {
+    /// Requires only the standalone core runtime, HUD, and screenshot hook.
+    CoreHud,
+    /// Requires the gameplay content bridge (blocks, items, entities, commands, worlds).
+    ContentBridge,
+    /// Requires headless fixed-step frame recording (`/record/start` and `/record/stop`).
+    VideoRecord,
+}
+
+/// One ordered HTTP request sent to the authenticated `marrow/agent` loopback server.
+pub struct CaptureStep {
+    /// HTTP verb (`"GET"` or `"POST"`).
+    pub method: str
+    /// Request target starting with `'/'` (for example `"/act"` or `"/screenshot?stage=final"`).
+    pub path: str
+    /// Raw RFC 8259 JSON body for `POST` requests, or empty for `GET`.
+    pub body_json: str
+    /// Optional artifact save role: `""`, `"raw"`, or `"poster"`.
+    pub save: str
+    /// Optional HTTP request timeout override in milliseconds (`0` uses the default).
+    pub timeout_ms: u32
+}
+
+/// One concrete media capture item declared in `tests/e2e/capture_plan.json`.
+pub struct CaptureEntry {
+    /// Guide slug matching `site/src/data/docsData.ts`.
+    pub slug: str
+    /// Capture identifier unique within `slug`.
+    pub id: str
+    /// 1-based index of the `DemoStage` block within the guide.
+    pub demo_index: u32
+    /// Stage layout mode (`"single"` or `"compare"`).
+    pub mode: str
+    /// Pane within the stage (`"single"`, `"before"`, or `"after"`).
+    pub pane: str
+    /// Output media kind (`Image` or `Video`).
+    pub kind: CaptureKind
+    /// Deterministic world seed recorded for reproducibility.
+    pub seed: u64
+    /// Target repository-relative web asset path (`site/public/media/docs/<slug>-<id>.webp|webm`).
+    pub out_rel: str
+    /// Optional legacy or upstream `targetPath` recorded in the guide (`""` when absent).
+    pub target_path: str
+    /// Minimum host capability tier needed to run this capture.
+    pub requires_tier: CaptureRequires
+    /// Short human-readable label for the captured frame or clip.
+    pub label: str
+    /// Optional operator note (for example a hot-reloaded constant required for an `after` pane).
+    pub note: str
+    /// Ordered HTTP requests executed against the agent server.
+    pub steps: Vec<CaptureStep>
+}
+
+/// Parsed representation of `tests/e2e/capture_plan.json`.
+pub struct CapturePlan {
+    /// Schema version (currently `1`).
+    pub version: u32
+    /// Default destination directory declared by the plan.
+    pub default_out_dir: str
+    /// Default world seed declared by the plan.
+    pub seed: u64
+    /// Total number of docs guides audited by the plan.
+    pub guides_total: u32
+    /// Total number of `DemoStage` blocks across all audited guides.
+    pub demo_stages_total: u32
+    /// Ordered list of all planned media captures.
+    pub captures: Vec<CaptureEntry>
+}
+
+/// One persisted record inside `<out>/manifest.json`.
+pub struct CaptureManifestItem {
+    /// Guide slug.
+    pub slug: str
+    /// Capture identifier unique within `slug`.
+    pub id: str
+    /// Media kind (`Image` or `Video`).
+    pub kind: CaptureKind
+    /// Deterministic seed used during capture.
+    pub seed: u64
+    /// Capability tier required to produce this item.
+    pub requires_tier: CaptureRequires
+    /// Target web-encoded relative path from the capture plan.
+    pub out_rel: str
+    /// Path of the primary written file (web asset when encoded, else raw file).
+    pub file: str
+    /// Path of the raw PNG/MP4 file if kept, or `""` when cleaned up.
+    pub raw_file: str
+    /// Status string: `"captured"`, `"raw_only"`, or `"pending"`.
+    pub status: str
+    /// `true` when `file` is a Pareto-encoded `.webp` or `.webm` asset.
+    pub encoded: bool
+    /// Byte length of `file` on disk (`0` when pending).
+    pub bytes: u64
+    /// Lowercase 64-character BLAKE3-256 hex digest of `file` (`""` when pending).
+    pub blake3: str
+    /// RFC 3339 UTC timestamp when this record was written.
+    pub captured_at: str
+}
+
+/// Returns the canonical lowercase string label for `kind`.
+pub fn capture_kind_name(kind: CaptureKind) -> str {
+    match kind {
+        CaptureKind.Image => "image",
+        CaptureKind.Video => "video",
+    }
+}
+
+/// Parses a capture kind string (`"image"` or `"video"`).
+pub fn parse_capture_kind(raw: str) -> Option<CaptureKind> {
+    if raw == "image" {
+        .Some(CaptureKind.Image)
+    } else if raw == "video" {
+        .Some(CaptureKind.Video)
+    } else {
+        .None
+    }
+}
+
+/// Returns the canonical string label for `req`.
+pub fn capture_requires_name(req: CaptureRequires) -> str {
+    match req {
+        CaptureRequires.CoreHud => "core_hud",
+        CaptureRequires.ContentBridge => "content_bridge",
+        CaptureRequires.VideoRecord => "video_record",
+    }
+}
+
+/// Parses a requirement tier string (`"core_hud"`, `"content_bridge"`, or `"video_record"`).
+pub fn parse_capture_requires(raw: str) -> Option<CaptureRequires> {
+    if raw == "core_hud" {
+        .Some(CaptureRequires.CoreHud)
+    } else if raw == "content_bridge" {
+        .Some(CaptureRequires.ContentBridge)
+    } else if raw == "video_record" {
+        .Some(CaptureRequires.VideoRecord)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `path` is safe to pass as an `ffmpeg` input or output argument:
+/// non-empty, does not start with `'-'` (blocking option injection), and contains no NUL, CR, or LF.
+pub fn is_safe_ffmpeg_path(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 || path.byte(0u64) == '-' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path.byte(i)
+        if c == 0u8 || c == 10u8 || c == 13u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `path` is a safe relative file path with no leading separator,
+/// leading dash, drive prefix, control bytes, or `..` traversal segment.
+pub fn is_safe_rel_path(path: str) -> bool {
+    if !is_safe_ffmpeg_path(path) {
+        return false
+    }
+    let n: u64 = path.len()
+    let first: u8 = path.byte(0u64)
+    if first == '/' || first == '\\' {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_sep: bool = i == n || path.byte(i) == '/' || path.byte(i) == '\\'
+        if i < n && path.byte(i) == ':' {
+            return false
+        }
+        if at_sep {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cap_is_safe_token(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > CAPTURE_MAX_TOKEN_LEN {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cap_is_safe_http_path(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 || p.byte(0u64) != '/' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = p.byte(i)
+        if c <= 32u8 || c == 127u8 {
+            return false
+        }
+        if i + 1u64 < n && c == '.' && p.byte(i + 1u64) == '.' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cap_has_trailing_bytes(raw: [u8], offset: u64) -> bool {
+    let i: u64 = offset
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c != ' ' && c != 9u8 && c != 10u8 && c != 13u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cap_opt_str_or_null(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => "",
+        .Some(fc) => {
+            if fc.kind()? == .Null {
+                ""
+            } else {
+                fc.as_str()?
+            }
+        },
+    }
+}
+
+priv fn cap_parse_step(sc: std.json.Cursor) -> Result<CaptureStep, str> {
+    let method: str = try {
+        if sc.kind()? != .Object {
+            return .Err("capture step must be a JSON object")
+        }
+        sc.field("method")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture step missing valid string 'method'"),
+    }
+    if method != "GET" && method != "POST" {
+        return .Err("capture step method must be GET or POST (got '${method}')")
+    }
+    let path: str = try {
+        sc.field("path")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture step missing valid string 'path'"),
+    }
+    if !cap_is_safe_http_path(path) {
+        return .Err("capture step has unsafe HTTP path '${path}'")
+    }
+    let body_json: str = try {
+        match sc.opt_field("body")? {
+            .None => "",
+            .Some(bc) => {
+                if bc.kind()? == .Null {
+                    ""
+                } else {
+                    let raw_slice: [u8] = bc.raw()?
+                    slice_to_str_lossy(raw_slice)
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err("capture step has malformed 'body' JSON"),
+    }
+    let save: str = try {
+        cap_opt_str_or_null(sc, "save")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture step has invalid 'save' field"),
+    }
+    if save.len() > 0u64 && save != "raw" && save != "poster" {
+        return .Err("capture step 'save' must be 'raw' or 'poster' (got '${save}')")
+    }
+    let timeout_u64: u64 = try {
+        sc.u64_or("timeout_ms", 0u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture step has invalid 'timeout_ms'"),
+    }
+    let timeout_ms: u32 = if timeout_u64 > 600000u64 { 600000u32 } else { timeout_u64.to_u32() }
+    .Ok(CaptureStep {
+        method: move method,
+        path: move path,
+        body_json: move body_json,
+        save: move save,
+        timeout_ms: timeout_ms,
+    })
+}
+
+priv fn cap_parse_entry(ec: std.json.Cursor, default_seed: u64) -> Result<CaptureEntry, str> {
+    let is_obj: bool = try {
+        ec.kind()? == .Object
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry is malformed JSON"),
+    }
+    if !is_obj {
+        return .Err("capture entry must be a JSON object")
+    }
+    let slug: str = try {
+        ec.field("slug")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry missing string 'slug'"),
+    }
+    if !cap_is_safe_token(slug) {
+        return .Err("capture entry has unsafe slug '${slug}'")
+    }
+    let id: str = try {
+        ec.field("id")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}' missing string 'id'"),
+    }
+    if !cap_is_safe_token(id) {
+        return .Err("capture entry '${slug}' has unsafe id '${id}'")
+    }
+    let kind_str: str = try {
+        ec.field("kind")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' missing string 'kind'"),
+    }
+    let kind: CaptureKind = match parse_capture_kind(kind_str) {
+        .Some(k) => k,
+        .None => return .Err("capture entry '${slug}/${id}' has invalid kind '${kind_str}'"),
+    }
+    let req_str: str = try {
+        ec.field("requires")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' missing string 'requires'"),
+    }
+    let requires_tier: CaptureRequires = match parse_capture_requires(req_str) {
+        .Some(r) => r,
+        .None => return .Err("capture entry '${slug}/${id}' has invalid requires '${req_str}'"),
+    }
+    let out_rel: str = try {
+        ec.field("out_rel")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' missing string 'out_rel'"),
+    }
+    if !is_safe_rel_path(out_rel) {
+        return .Err("capture entry '${slug}/${id}' has unsafe out_rel '${out_rel}'")
+    }
+    let seed: u64 = try {
+        ec.u64_or("seed", default_seed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'seed'"),
+    }
+    let demo_idx_u64: u64 = try {
+        ec.u64_or("demo_index", 1u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'demo_index'"),
+    }
+    let mode: str = try {
+        ec.str_or("mode", "single")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'mode'"),
+    }
+    let pane: str = try {
+        ec.str_or("pane", "single")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'pane'"),
+    }
+    let target_path: str = try {
+        cap_opt_str_or_null(ec, "target_path")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'target_path'"),
+    }
+    let label: str = try {
+        cap_opt_str_or_null(ec, "label")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'label'"),
+    }
+    let note: str = try {
+        cap_opt_str_or_null(ec, "note")?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has invalid 'note'"),
+    }
+
+    let steps_c: std.json.Cursor = try {
+        let sc: std.json.Cursor = ec.field("steps")?
+        if sc.kind()? != .Array {
+            return .Err("capture entry '${slug}/${id}' field 'steps' must be an array")
+        }
+        sc
+    } catch {
+        std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' missing array 'steps'"),
+    }
+    let steps: Vec<CaptureStep> = Vec.new<CaptureStep>()
+    let siter: std.json.Cursor = steps_c
+    loop {
+        if steps.len() >= CAPTURE_MAX_STEPS {
+            return .Err("capture entry '${slug}/${id}' exceeds ${CAPTURE_MAX_STEPS} steps")
+        }
+        let next_s: Option<std.json.Cursor> = try {
+            siter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("capture entry '${slug}/${id}' has malformed 'steps' array"),
+        }
+        match next_s {
+            .None => break,
+            .Some(el) => {
+                match cap_parse_step(el) {
+                    .Ok { value } => steps.push(move value),
+                    .Err { error } => return .Err("capture entry '${slug}/${id}': ${error}"),
+                }
+            },
+        }
+    }
+    if steps.is_empty() {
+        return .Err("capture entry '${slug}/${id}' must contain at least one step")
+    }
+
+    .Ok(CaptureEntry {
+        slug: move slug,
+        id: move id,
+        demo_index: demo_idx_u64.to_u32(),
+        mode: move mode,
+        pane: move pane,
+        kind: kind,
+        seed: seed,
+        out_rel: move out_rel,
+        target_path: move target_path,
+        requires_tier: requires_tier,
+        label: move label,
+        note: move note,
+        steps: move steps,
+    })
+}
+
+/// Parses and validates a `capture_plan.json` document using `std.json.Cursor`.
+/// Rejects malformed JSON, trailing bytes, unsafe paths, unknown kinds/tiers,
+/// empty step lists, and duplicate `(slug, id)` pairs.
+pub fn parse_capture_plan(raw: str) -> Result<CapturePlan, str> {
+    let bytes: [u8] = raw
+    let chk: std.json.Cursor = std.json.Cursor.new(bytes)
+    let root_ok: bool = try {
+        let k: std.json.Kind = chk.kind()?
+        if k != .Object {
+            false
+        } else {
+            chk.skip_value()?
+            !cap_has_trailing_bytes(bytes, chk.offset())
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in capture plan"),
+    }
+    if !root_ok {
+        return .Err("capture plan must be a single JSON object with no trailing data")
+    }
+
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let version_u64: u64 = try {
+        c.u64_or("version", 1u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan has invalid 'version'"),
+    }
+    if version_u64 == 0u64 || version_u64 > 100u64 {
+        return .Err("unsupported capture plan version ${version_u64}")
+    }
+    let default_out_dir: str = try {
+        c.str_or("default_out_dir", DEFAULT_CAPTURE_OUT_DIR)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan has invalid 'default_out_dir'"),
+    }
+    let seed: u64 = try {
+        c.u64_or("seed", 42u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan has invalid 'seed'"),
+    }
+    let guides_total: u64 = try {
+        c.u64_or("guides_total", 0u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan has invalid 'guides_total'"),
+    }
+    let demo_stages_total: u64 = try {
+        c.u64_or("demo_stages_total", 0u64)?
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan has invalid 'demo_stages_total'"),
+    }
+
+    let arr_c: std.json.Cursor = try {
+        let ac: std.json.Cursor = c.field("captures")?
+        if ac.kind()? != .Array {
+            return .Err("capture plan 'captures' must be an array")
+        }
+        ac
+    } catch {
+        std.json.Bad { .. } => return .Err("capture plan missing 'captures' array"),
+    }
+
+    let captures: Vec<CaptureEntry> = Vec.new<CaptureEntry>()
+    let iter: std.json.Cursor = arr_c
+    loop {
+        if captures.len() >= CAPTURE_MAX_ENTRIES {
+            return .Err("capture plan exceeds ${CAPTURE_MAX_ENTRIES} entries")
+        }
+        let next_e: Option<std.json.Cursor> = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("capture plan has malformed 'captures' array"),
+        }
+        match next_e {
+            .None => break,
+            .Some(el) => {
+                match cap_parse_entry(el, seed) {
+                    .Ok { value } => {
+                        let k: u64 = 0u64
+                        while k < captures.len() {
+                            if captures[k].slug == value.slug && captures[k].id == value.id {
+                                return .Err("duplicate capture entry '${value.slug}/${value.id}'")
+                            }
+                            k += 1u64
+                        }
+                        captures.push(move value)
+                    },
+                    .Err { error } => return .Err(move error),
+                }
+            },
+        }
+    }
+
+    .Ok(CapturePlan {
+        version: version_u64.to_u32(),
+        default_out_dir: move default_out_dir,
+        seed: seed,
+        guides_total: guides_total.to_u32(),
+        demo_stages_total: demo_stages_total.to_u32(),
+        captures: move captures,
+    })
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argument list for encoding an image into WebP:
+/// `-c:v libwebp -quality 88 -compression_level 6`.
+/// Returns an empty `Vec<str>` if either path fails `is_safe_ffmpeg_path`.
+pub fn build_webp_ffmpeg_argv(in_path: str, out_path: str) -> Vec<str> {
+    if !is_safe_ffmpeg_path(in_path) || !is_safe_ffmpeg_path(out_path) {
+        return []
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(16u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(in_path.clone())
+    args.push("-c:v")
+    args.push("libwebp")
+    args.push("-quality")
+    args.push(fmt_u64(CAPTURE_WEBP_QUALITY.to_u64()))
+    args.push("-compression_level")
+    args.push(fmt_u64(CAPTURE_WEBP_COMPRESSION_LEVEL.to_u64()))
+    args.push(out_path.clone())
+    args
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argument list for encoding a video into VP9 WebM:
+/// `-c:v libvpx-vp9 -crf 28 -b:v 0 -row-mt 1 -deadline good` (silent `-an`).
+/// Returns an empty `Vec<str>` if either path fails `is_safe_ffmpeg_path`.
+pub fn build_vp9_ffmpeg_argv(in_path: str, out_path: str) -> Vec<str> {
+    build_vp9_with_audio_ffmpeg_argv(in_path, out_path, "")
+}
+
+/// Builds the Pareto-frontier `ffmpeg` argument list for VP9 WebM, optionally muxing
+/// a silent OpenAL Soft WAV track (`-i <audio_path> -c:a libopus -b:a 96k -shortest`).
+/// When `audio_path` is empty, emits `-an`. Returns an empty `Vec<str>` if any path is unsafe.
+pub fn build_vp9_with_audio_ffmpeg_argv(in_path: str, out_path: str, audio_path: str) -> Vec<str> {
+    if !is_safe_ffmpeg_path(in_path) || !is_safe_ffmpeg_path(out_path) {
+        return []
+    }
+    let has_audio: bool = audio_path.len() > 0u64
+    if has_audio && !is_safe_ffmpeg_path(audio_path) {
+        return []
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(26u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+    args.push("-i")
+    args.push(in_path.clone())
+    if has_audio {
+        args.push("-i")
+        args.push(audio_path.clone())
+    } else {
+        args.push("-an")
+    }
+    args.push("-c:v")
+    args.push("libvpx-vp9")
+    args.push("-crf")
+    args.push(fmt_u64(CAPTURE_VP9_CRF.to_u64()))
+    args.push("-b:v")
+    args.push("0")
+    args.push("-row-mt")
+    args.push("1")
+    args.push("-deadline")
+    args.push(CAPTURE_VP9_DEADLINE.clone())
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    if has_audio {
+        args.push("-c:a")
+        args.push("libopus")
+        args.push("-b:a")
+        args.push(CAPTURE_OPUS_BITRATE.clone())
+        args.push("-shortest")
+    }
+    args.push(out_path.clone())
+    args
+}
+
+/// Selects the Pareto-frontier `ffmpeg` argv for `in_path -> out_path` based on
+/// the lowercase output extension (`.webp` or `.webm`), with no audio track.
+pub fn build_encode_web_argv(in_path: str, out_path: str) -> Result<Vec<str>, str> {
+    build_encode_web_argv_with_audio(in_path, out_path, "")
+}
+
+/// Selects the Pareto-frontier `ffmpeg` argv for `in_path -> out_path`, optionally
+/// muxing `audio_path` (WAV) via Opus into `.webm`. Rejects `audio_path` for `.webp`.
+pub fn build_encode_web_argv_with_audio(
+    in_path: str,
+    out_path: str,
+    audio_path: str,
+) -> Result<Vec<str>, str> {
+    if !is_safe_ffmpeg_path(in_path) {
+        return .Err("unsafe input path '${in_path}' (must be non-empty, no leading '-', no control bytes)")
+    }
+    if !is_safe_ffmpeg_path(out_path) {
+        return .Err("unsafe output path '${out_path}' (must be non-empty, no leading '-', no control bytes)")
+    }
+    if audio_path.len() > 0u64 && !is_safe_ffmpeg_path(audio_path) {
+        return .Err("unsafe audio path '${audio_path}' (must be non-empty, no leading '-', no control bytes)")
+    }
+    let lower_out: str = ascii_lower_str(out_path)
+    if lower_out.ends_with(".webp") {
+        if audio_path.len() > 0u64 {
+            return .Err("--audio is only supported for .webm outputs (got '${out_path}')")
+        }
+        .Ok(build_webp_ffmpeg_argv(in_path, out_path))
+    } else if lower_out.ends_with(".webm") {
+        .Ok(build_vp9_with_audio_ffmpeg_argv(in_path, out_path, audio_path))
+    } else {
+        .Err("unsupported output extension for '${out_path}' (expected .webp or .webm)")
+    }
+}
+
+/// Returns the resolved web output path for `entry` under `out_dir`.
+pub fn capture_target_path(entry: CaptureEntry, out_dir: str) -> str {
+    if out_dir.len() == 0u64 || out_dir == DEFAULT_CAPTURE_OUT_DIR {
+        entry.out_rel.clone()
+    } else {
+        pjoin(out_dir, pbase(entry.out_rel))
+    }
+}
+
+/// Returns the intermediate or unencoded raw output path for `entry` under `out_dir`.
+pub fn capture_raw_path(entry: CaptureEntry, out_dir: str, staged: bool) -> str {
+    let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
+    let ext: str = match entry.kind {
+        CaptureKind.Image => if staged { ".raw.png" } else { ".png" },
+        CaptureKind.Video => if staged { ".raw.mp4" } else { ".mp4" },
+    }
+    let name: str = entry.slug.clone()
+    name.push("-")
+    name.push(entry.id)
+    name.push(ext)
+    pjoin(dir, name)
+}
+
+/// Substitutes every `$RAW_OUT` placeholder in `body_json` with the JSON-escaped `raw_path`.
+/// When `body_json` is empty, builds a default `POST /record/start` payload targeting `raw_path`.
+pub fn substitute_raw_out_placeholder(body_json: str, raw_path: str) -> str {
+    if body_json.len() == 0u64 {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + raw_path.len())
+        jb.push_str("{\"pace\":\"fixed_step\",\"fps\":60,\"codec\":\"mp4\",\"stage\":\"final\",\"crf\":18,\"out_path\":")
+        json_push_str(mut jb, raw_path)
+        jb.push_byte('}')
+        return bytes_to_str_lossy(jb)
+    }
+    let needle: str = "$$RAW_OUT"
+    let nlen: u64 = needle.len()
+    let blen: u64 = body_json.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + raw_path.len() + 16u64)
+    let i: u64 = 0u64
+    while i < blen {
+        if i + nlen <= blen && body_json[i..i + nlen] == needle {
+            json_esc_into(mut out, raw_path)
+            i += nlen
+        } else {
+            out.push_byte(body_json.byte(i))
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn cap_clone_manifest_item(it: CaptureManifestItem) -> CaptureManifestItem {
+    CaptureManifestItem {
+        slug: it.slug.clone(),
+        id: it.id.clone(),
+        kind: it.kind,
+        seed: it.seed,
+        requires_tier: it.requires_tier,
+        out_rel: it.out_rel.clone(),
+        file: it.file.clone(),
+        raw_file: it.raw_file.clone(),
+        status: it.status.clone(),
+        encoded: it.encoded,
+        bytes: it.bytes,
+        blake3: it.blake3.clone(),
+        captured_at: it.captured_at.clone(),
+    }
+}
+
+/// Inserts `item` into `items`, replacing any existing entry with the same `(slug, id)`.
+pub fn upsert_manifest_item(mut items: Vec<CaptureManifestItem>, move item: CaptureManifestItem) {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].slug == item.slug && items[i].id == item.id {
+            items[i] = move item
+            return
+        }
+        i += 1u64
+    }
+    items.push(move item)
+}
+
+priv fn cap_manifest_item_less(a: CaptureManifestItem, b: CaptureManifestItem) -> bool {
+    if a.slug != b.slug {
+        a.slug < b.slug
+    } else {
+        a.id < b.id
+    }
+}
+
+priv fn cap_sorted_manifest_items(items: Vec<CaptureManifestItem>) -> Vec<CaptureManifestItem> {
+    let out: Vec<CaptureManifestItem> = Vec.with_capacity<CaptureManifestItem>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(cap_clone_manifest_item(items[i]))
+        i += 1u64
+    }
+    // Simple insertion sort; manifest length is tiny (<= CAPTURE_MAX_ENTRIES).
+    let j: u64 = 1u64
+    while j < out.len() {
+        let cur: CaptureManifestItem = cap_clone_manifest_item(out[j])
+        let pos: u64 = j
+        while pos > 0u64 && cap_manifest_item_less(cur, out[pos - 1u64]) {
+            out[pos] = cap_clone_manifest_item(out[pos - 1u64])
+            pos -= 1u64
+        }
+        out[pos] = move cur
+        j += 1u64
+    }
+    out
+}
+
+/// Formats `items` as deterministic, indented RFC 8259 JSON for `<out>/manifest.json`.
+pub fn format_capture_manifest_json(
+    out_dir: str,
+    updated_at: str,
+    items: Vec<CaptureManifestItem>,
+) -> str {
+    let sorted: Vec<CaptureManifestItem> = cap_sorted_manifest_items(items)
+    let captured: u64 = 0u64
+    let raw_only: u64 = 0u64
+    let pending: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if sorted[i].status == "captured" {
+            captured += 1u64
+        } else if sorted[i].status == "raw_only" {
+            raw_only += 1u64
+        } else {
+            pending += 1u64
+        }
+        i += 1u64
+    }
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + sorted.len() * 256u64)
+    b.push_str("{\n")
+    b.push_str("  \"version\": 1,\n")
+    b.push_str("  \"out_dir\": ")
+    json_push_str(mut b, out_dir)
+    b.push_str(",\n  \"updated_at\": ")
+    json_push_str(mut b, updated_at)
+    b.push_str(",\n  \"total\": ")
+    b.push_u64(sorted.len())
+    b.push_str(",\n  \"captured\": ")
+    b.push_u64(captured)
+    b.push_str(",\n  \"raw_only\": ")
+    b.push_u64(raw_only)
+    b.push_str(",\n  \"pending\": ")
+    b.push_u64(pending)
+    b.push_str(",\n  \"items\": [")
+    if sorted.len() > 0u64 {
+        b.push_byte('\n')
+    }
+    let j: u64 = 0u64
+    while j < sorted.len() {
+        let it_slug: str = sorted[j].slug.clone()
+        b.push_str("    {\n")
+        b.push_str("      \"slug\": ")
+        json_push_str(mut b, it_slug)
+        b.push_str(",\n      \"id\": ")
+        json_push_str(mut b, sorted[j].id)
+        b.push_str(",\n      \"kind\": ")
+        json_push_str(mut b, capture_kind_name(sorted[j].kind))
+        b.push_str(",\n      \"seed\": ")
+        b.push_u64(sorted[j].seed)
+        b.push_str(",\n      \"requires\": ")
+        json_push_str(mut b, capture_requires_name(sorted[j].requires_tier))
+        b.push_str(",\n      \"out_rel\": ")
+        json_push_str(mut b, sorted[j].out_rel)
+        b.push_str(",\n      \"file\": ")
+        json_push_str(mut b, sorted[j].file)
+        b.push_str(",\n      \"raw_file\": ")
+        json_push_str(mut b, sorted[j].raw_file)
+        b.push_str(",\n      \"status\": ")
+        json_push_str(mut b, sorted[j].status)
+        b.push_str(",\n      \"encoded\": ")
+        b.push_str(if sorted[j].encoded { "true" } else { "false" })
+        b.push_str(",\n      \"bytes\": ")
+        b.push_u64(sorted[j].bytes)
+        b.push_str(",\n      \"blake3\": ")
+        json_push_str(mut b, sorted[j].blake3)
+        b.push_str(",\n      \"captured_at\": ")
+        json_push_str(mut b, sorted[j].captured_at)
+        b.push_str("\n    }")
+        if j + 1u64 < sorted.len() {
+            b.push_byte(',')
+        }
+        b.push_byte('\n')
+        j += 1u64
+    }
+    if sorted.len() > 0u64 {
+        b.push_str("  ]\n")
+    } else {
+        b.push_str("]\n")
+    }
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Parses an existing `<out>/manifest.json` file back into a list of `CaptureManifestItem`.
+pub fn parse_capture_manifest(raw: str) -> Result<Vec<CaptureManifestItem>, str> {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_c: std.json.Cursor = try {
+        if c.kind()? != .Object {
+            return .Err("manifest root must be a JSON object")
+        }
+        let ac: std.json.Cursor = c.field("items")?
+        if ac.kind()? != .Array {
+            return .Err("manifest 'items' must be an array")
+        }
+        ac
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid manifest JSON"),
+    }
+    let out: Vec<CaptureManifestItem> = Vec.new<CaptureManifestItem>()
+    let iter: std.json.Cursor = arr_c
+    loop {
+        if out.len() >= CAPTURE_MAX_ENTRIES {
+            return .Err("manifest exceeds ${CAPTURE_MAX_ENTRIES} items")
+        }
+        let next_el: Option<std.json.Cursor> = try {
+            iter.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed manifest 'items' array"),
+        }
+        match next_el {
+            .None => break,
+            .Some(el) => {
+                let item: CaptureManifestItem = try {
+                    let slug: str = el.field("slug")?.as_str()?
+                    let id: str = el.field("id")?.as_str()?
+                    let kind_s: str = el.field("kind")?.as_str()?
+                    let kind: CaptureKind = match parse_capture_kind(kind_s) {
+                        .Some(k) => k,
+                        .None => return .Err("manifest item '${slug}/${id}' has invalid kind"),
+                    }
+                    let req_s: str = el.str_or("requires", "core_hud")?
+                    let requires_tier: CaptureRequires = match parse_capture_requires(req_s) {
+                        .Some(r) => r,
+                        .None => return .Err("manifest item '${slug}/${id}' has invalid requires"),
+                    }
+                    let seed: u64 = el.u64_or("seed", 42u64)?
+                    let out_rel: str = el.str_or("out_rel", "")?
+                    let file: str = el.str_or("file", "")?
+                    let raw_file: str = el.str_or("raw_file", "")?
+                    let status: str = el.str_or("status", "pending")?
+                    let encoded: bool = el.bool_or("encoded", false)?
+                    let fbytes: u64 = el.u64_or("bytes", 0u64)?
+                    let blake3: str = el.str_or("blake3", "")?
+                    let captured_at: str = el.str_or("captured_at", "")?
+                    CaptureManifestItem {
+                        slug: move slug,
+                        id: move id,
+                        kind: kind,
+                        seed: seed,
+                        requires_tier: requires_tier,
+                        out_rel: move out_rel,
+                        file: move file,
+                        raw_file: move raw_file,
+                        status: move status,
+                        encoded: encoded,
+                        bytes: fbytes,
+                        blake3: move blake3,
+                        captured_at: move captured_at,
+                    }
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed manifest item"),
+                }
+                out.push(move item)
+            },
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn cap_find_ffmpeg() -> str needs { std.sys.Env, std.sys.Fs } {
+    let bin: str = if is_win() { "ffmpeg.exe" } else { "ffmpeg" }
+    match std.sys.which(bin, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => found,
+        .None => bin,
+    }
+}
+
+priv fn cap_file_blake3_hex(path: str) -> str needs { std.sys.Fs } {
+    match fs_read_bytes(path) {
+        .Some(data) => {
+            let digest: [u8; 32] = std.hash.blake3(data.view_of())
+            fmt_hex_bytes(digest)
+        },
+        .None => "",
+    }
+}
+
+priv fn cap_pad_right(mut b: std.bytes.Bytes, s: str, width: u64) {
+    b.push_str(s)
+    let len: u64 = s.len()
+    let i: u64 = len
+    while i < width {
+        b.push_byte(' ')
+        i += 1u64
+    }
+}
+
+priv fn cap_matches_filter(
+    entry: CaptureEntry,
+    slug_filter: str,
+    id_filter: str,
+    req_filter: str,
+) -> bool {
+    if slug_filter.len() > 0u64 && entry.slug != slug_filter {
+        return false
+    }
+    if id_filter.len() > 0u64 && entry.id != id_filter {
+        return false
+    }
+    if req_filter.len() > 0u64 && capture_requires_name(entry.requires_tier) != req_filter {
+        return false
+    }
+    true
+}
+
+priv fn cap_first_err_line(stderr: str) -> str {
+    let trimmed: str = stderr.trim()
+    if trimmed.len() == 0u64 {
+        return "ffmpeg returned non-zero status"
+    }
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let c: u8 = trimmed.byte(i)
+        if c == 10u8 || c == 13u8 {
+            return trimmed[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    trimmed
+}
+
+priv fn cap_run_ffmpeg_encode(
+    ffmpeg_bin: str,
+    in_path: str,
+    out_path: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    cap_run_ffmpeg_encode_audio(ffmpeg_bin, in_path, out_path, "")
+}
+
+priv fn cap_run_ffmpeg_encode_audio(
+    ffmpeg_bin: str,
+    in_path: str,
+    out_path: str,
+    audio_path: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if !fs_exists(in_path) {
+        return .Err("input file not found: ${in_path}")
+    }
+    if audio_path.len() > 0u64 && !fs_exists(audio_path) {
+        return .Err("audio file not found: ${audio_path}")
+    }
+    let argv: Vec<str> = match build_encode_web_argv_with_audio(in_path, out_path, audio_path) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    let parent: str = pparent(out_path)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create output directory '${parent}'")
+    }
+    let res: CmdResult = run_cmd_capture(ffmpeg_bin, argv, "")
+    if res.code != 0u8 {
+        if res.code == 127u8 {
+            return .Err("ffmpeg not found on PATH (install ffmpeg with libwebp and libvpx-vp9)")
+        }
+        let reason: str = cap_first_err_line(res.stderr)
+        return .Err("ffmpeg failed (exit ${res.code}): ${reason}")
+    }
+    if !fs_exists(out_path) {
+        return .Err("ffmpeg exited 0 but did not create '${out_path}'")
+    }
+    .Ok(())
+}
+
+priv fn cap_wait_record_drain(
+    ci: ControlInfo,
+) needs { std.sys.Clock, sys.SysC } {
+    let attempt: u64 = 0u64
+    while attempt < 20u64 {
+        let resp_res: Result<HttpResp, str> = http_local_request(
+            ci.port,
+            ci.token,
+            "GET",
+            "/record/status",
+            "",
+            CAPTURE_TEXT_MAX_RESP,
+            5000u32,
+        )
+        match resp_res {
+            .Ok { value } => {
+                if value.status >= 200u32 && value.status < 300u32 {
+                    let body: str = slice_to_str_lossy(value.body.view_of())
+                    let c: std.json.Cursor = std.json.Cursor.new(body)
+                    let state: str = try {
+                        c.str_or("state", "idle")?
+                    } catch {
+                        std.json.Bad { .. } => "idle",
+                    }
+                    if state != "draining" && state != "recording" {
+                        return
+                    }
+                }
+            },
+            .Err { .. } => return,
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+        attempt += 1u64
+    }
+}
+
+priv fn cap_best_effort_stop_record(ci: ControlInfo) needs { sys.SysC } {
+    let _ = http_local_request(
+        ci.port,
+        ci.token,
+        "POST",
+        "/record/stop",
+        "{}",
+        CAPTURE_TEXT_MAX_RESP,
+        5000u32,
+    )
+}
+
+priv fn cap_poster_path(entry: CaptureEntry, out_dir: str, staged: bool) -> str {
+    let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
+    let name: str = entry.slug.clone()
+    name.push("-")
+    name.push(entry.id)
+    name.push(if staged { "-poster.raw.png" } else { "-poster.png" })
+    pjoin(dir, name)
+}
+
+priv fn cap_execute_entry(
+    ci: ControlInfo,
+    entry: CaptureEntry,
+    out_dir: str,
+    encode_web: bool,
+    keep_raw: bool,
+    ffmpeg_bin: str,
+    audio_path: str,
+) -> Result<CaptureManifestItem, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let web_out: str = capture_target_path(entry, out_dir)
+    let raw_out: str = capture_raw_path(entry, out_dir, encode_web)
+    let parent: str = pparent(raw_out)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return .Err("failed to create output directory '${parent}'")
+    }
+
+    let rec_started: bool = false
+    let rec_stopped: bool = false
+    let saved_raw: bool = false
+    let poster_raw: str = ""
+
+    let si: u64 = 0u64
+    while si < entry.steps.len() {
+        let method: str = entry.steps[si].method.clone()
+        let path: str = entry.steps[si].path.clone()
+        let save_role: str = entry.steps[si].save.clone()
+        let is_shot: bool = method == "GET" && path.starts_with("/screenshot")
+        let is_wait: bool = method == "POST" && path == "/wait"
+        let is_rec_start: bool = method == "POST" && path == "/record/start"
+        let is_rec_stop: bool = method == "POST" && path == "/record/stop"
+
+        let body: str = if is_rec_start {
+            substitute_raw_out_placeholder(entry.steps[si].body_json, raw_out)
+        } else {
+            entry.steps[si].body_json.clone()
+        }
+        let max_resp: u64 = if is_shot { CAPTURE_SHOT_MAX_RESP } else { CAPTURE_TEXT_MAX_RESP }
+        let timeout_ms: u32 = if entry.steps[si].timeout_ms > 0u32 {
+            entry.steps[si].timeout_ms
+        } else if is_wait {
+            CAPTURE_WAIT_TIMEOUT_MS
+        } else {
+            CAPTURE_DEFAULT_TIMEOUT_MS
+        }
+
+        let resp: HttpResp = match http_local_request(ci.port, ci.token, method, path, body, max_resp, timeout_ms) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                if rec_started && !rec_stopped {
+                    cap_best_effort_stop_record(ci)
+                }
+                return .Err("step ${si + 1u64} (${method} ${path}) failed: ${error}")
+            },
+        }
+
+        if resp.status < 200u32 || resp.status >= 300u32 {
+            if rec_started && !rec_stopped {
+                cap_best_effort_stop_record(ci)
+            }
+            let msg: str = slice_to_str_lossy(resp.body.view_of())
+            return .Err("step ${si + 1u64} (${method} ${path}) HTTP ${resp.status}: ${msg}")
+        }
+
+        if is_rec_start {
+            rec_started = true
+        } else if is_rec_stop {
+            rec_stopped = true
+            let sbody: str = slice_to_str_lossy(resp.body.view_of())
+            let sc: std.json.Cursor = std.json.Cursor.new(sbody)
+            let state: str = try {
+                sc.str_or("state", "idle")?
+            } catch {
+                std.json.Bad { .. } => "idle",
+            }
+            if state == "draining" {
+                cap_wait_record_drain(ci)
+            }
+        } else if is_shot {
+            if save_role == "poster" {
+                let pp: str = cap_poster_path(entry, out_dir, encode_web)
+                if !fs_write_bytes(pp, resp.body.view_of()) {
+                    if rec_started && !rec_stopped {
+                        cap_best_effort_stop_record(ci)
+                    }
+                    return .Err("failed to write poster PNG '${pp}'")
+                }
+                poster_raw = move pp
+            } else if save_role == "raw" || (save_role.len() == 0u64 && entry.kind == CaptureKind.Image) {
+                if !fs_write_bytes(raw_out, resp.body.view_of()) {
+                    if rec_started && !rec_stopped {
+                        cap_best_effort_stop_record(ci)
+                    }
+                    return .Err("failed to write raw PNG '${raw_out}'")
+                }
+                saved_raw = true
+            }
+        }
+        si += 1u64
+    }
+
+    if rec_started && !rec_stopped {
+        cap_best_effort_stop_record(ci)
+    }
+
+    if entry.kind == CaptureKind.Image && !saved_raw {
+        return .Err("no GET /screenshot step produced raw PNG for '${entry.slug}/${entry.id}'")
+    }
+    if entry.kind == CaptureKind.Video && !fs_exists(raw_out) {
+        return .Err("recording finished but raw video '${raw_out}' was not written by agent")
+    }
+
+    if encode_web && poster_raw.len() > 0u64 {
+        let dir: str = if out_dir.len() == 0u64 { DEFAULT_CAPTURE_OUT_DIR } else { out_dir }
+        let pweb_name: str = entry.slug.clone()
+        pweb_name.push("-")
+        pweb_name.push(entry.id)
+        pweb_name.push("-poster.webp")
+        let pweb: str = pjoin(dir, pweb_name)
+        match cap_run_ffmpeg_encode(ffmpeg_bin, poster_raw, pweb) {
+            .Ok { .. } => {
+                if !keep_raw {
+                    fs_remove_quiet(poster_raw)
+                }
+            },
+            .Err { .. } => (),
+        }
+    }
+
+    let now_rfc: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    if encode_web {
+        let mux_audio: str = if entry.kind == CaptureKind.Video { audio_path } else { "" }
+        match cap_run_ffmpeg_encode_audio(ffmpeg_bin, raw_out, web_out, mux_audio) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        let sz: u64 = fs_file_size(web_out)
+        let b3: str = cap_file_blake3_hex(web_out)
+        let kept_raw: str = if keep_raw { raw_out.clone() } else { "" }
+        if !keep_raw {
+            fs_remove_quiet(raw_out)
+        }
+        return .Ok(CaptureManifestItem {
+            slug: entry.slug.clone(),
+            id: entry.id.clone(),
+            kind: entry.kind,
+            seed: entry.seed,
+            requires_tier: entry.requires_tier,
+            out_rel: entry.out_rel.clone(),
+            file: move web_out,
+            raw_file: move kept_raw,
+            status: "captured",
+            encoded: true,
+            bytes: sz,
+            blake3: move b3,
+            captured_at: move now_rfc,
+        })
+    }
+
+    let raw_sz: u64 = fs_file_size(raw_out)
+    let raw_b3: str = cap_file_blake3_hex(raw_out)
+    .Ok(CaptureManifestItem {
+        slug: entry.slug.clone(),
+        id: entry.id.clone(),
+        kind: entry.kind,
+        seed: entry.seed,
+        requires_tier: entry.requires_tier,
+        out_rel: entry.out_rel.clone(),
+        file: raw_out.clone(),
+        raw_file: move raw_out,
+        status: "raw_only",
+        encoded: false,
+        bytes: raw_sz,
+        blake3: move raw_b3,
+        captured_at: move now_rfc,
+    })
+}
+
+priv fn cap_print_capture_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow capture-docs [options]")
+    out_line("  --list                       list planned captures and captured/pending status")
+    out_line("  --slug <name>                filter to one docs guide slug")
+    out_line("  --id <name>                  filter to one capture id")
+    out_line("  --requires <tier>            filter by core_hud, content_bridge, or video_record")
+    out_line("  --plan <path>                capture plan JSON (default: tests/e2e/capture_plan.json)")
+    out_line("  --out <dir>                  output directory (default: site/public/media/docs)")
+    out_line("  --game-dir <dir>             game directory holding .marrow/control.json")
+    out_line("  --encode-webp                encode outputs with ffmpeg (WebP q88 / VP9 crf28)")
+    out_line("  --audio <path.wav>           mux silent OpenAL Soft WAV into WebM via Opus 96k")
+    out_line("  --keep-raw                   retain raw PNG/MP4 files after encoding")
+    out_line("  --json                       emit machine-readable JSON output")
+    out_line("")
+    out_line("headless audio (never plays through host speakers):")
+    out_line("  silent default: ALSOFT_DRIVERS=null (options.txt: tutorialStep:none, narrator:0, soundCategory_master:0.0)")
+    out_line("  record wav:     ALSOFT_DRIVERS=wave ALSOFT_WAVE_OUT=<path.wav> (soundCategory_master:1.0, soundCategory_music:0.0)")
+}
+
+priv fn cap_print_encode_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow encode-web <in.png|in.mp4> -o <out.webp|out.webm> [--audio <path.wav>] [--json]")
+    out_line("  .webp  -c:v libwebp -quality 88 -compression_level 6")
+    out_line("  .webm  -an -c:v libvpx-vp9 -crf 28 -b:v 0 -row-mt 1 -deadline good -pix_fmt yuv420p")
+    out_line("  audio  with --audio <path.wav>: -i <path.wav> -c:a libopus -b:a 96k -shortest (WebM only)")
+    out_line("  tip    capture silently with ALSOFT_DRIVERS=wave ALSOFT_WAVE_OUT=<path.wav> (default ALSOFT_DRIVERS=null)")
+}
+
+priv fn cmd_capture_docs(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let plan_path: str = DEFAULT_CAPTURE_PLAN_PATH
+    let out_dir: str = DEFAULT_CAPTURE_OUT_DIR
+    let game_dir: str = default_game_dir()
+    let audio_path: str = ""
+    let slug_filter: str = ""
+    let id_filter: str = ""
+    let req_filter: str = ""
+    let do_list: bool = false
+    let encode_web: bool = false
+    let keep_raw: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            cap_print_capture_usage()
+            return 0u8
+        } else if a == "--list" {
+            do_list = true
+        } else if a == "--encode-webp" || a == "--encode-webm" || a == "--encode" {
+            encode_web = true
+        } else if a == "--keep-raw" {
+            keep_raw = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--slug" && i + 1u64 < args.len() {
+            i += 1u64
+            slug_filter = args[i].clone()
+        } else if a == "--id" && i + 1u64 < args.len() {
+            i += 1u64
+            id_filter = args[i].clone()
+        } else if a == "--requires" && i + 1u64 < args.len() {
+            i += 1u64
+            req_filter = args[i].clone()
+        } else if a == "--plan" && i + 1u64 < args.len() {
+            i += 1u64
+            plan_path = args[i].clone()
+        } else if (a == "--out" || a == "-o") && i + 1u64 < args.len() {
+            i += 1u64
+            out_dir = args[i].clone()
+        } else if a == "--game-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--audio" && i + 1u64 < args.len() {
+            i += 1u64
+            audio_path = args[i].clone()
+        } else {
+            err_line("error: unknown or incomplete option '${a}' (run `marrow capture-docs --help`)")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if req_filter.len() > 0u64 && parse_capture_requires(req_filter) is .None {
+        err_line("error: invalid --requires '${req_filter}' (expected core_hud, content_bridge, or video_record)")
+        return 2u8
+    }
+
+    let plan_raw: str = match fs_read_text(plan_path) {
+        .Some(txt) => move txt,
+        .None => {
+            err_line("error: capture plan not found at '${plan_path}'")
+            return 1u8
+        },
+    }
+    let plan: CapturePlan = match parse_capture_plan(plan_raw) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+
+    let matched_idx: Vec<u64> = Vec.new<u64>()
+    let mi: u64 = 0u64
+    while mi < plan.captures.len() {
+        if cap_matches_filter(plan.captures[mi], slug_filter, id_filter, req_filter) {
+            matched_idx.push(mi)
+        }
+        mi += 1u64
+    }
+
+    if matched_idx.is_empty() && (slug_filter.len() > 0u64 || id_filter.len() > 0u64 || req_filter.len() > 0u64) {
+        err_line("error: no captures matched filter (slug='${slug_filter}', id='${id_filter}', requires='${req_filter}')")
+        return 2u8
+    }
+
+    if do_list {
+        let captured: u64 = 0u64
+        let pending: u64 = 0u64
+        let k: u64 = 0u64
+        while k < matched_idx.len() {
+            let idx: u64 = matched_idx[k]
+            let target: str = capture_target_path(plan.captures[idx], out_dir)
+            if fs_exists(target) && fs_file_size(target) > 0u64 {
+                captured += 1u64
+            } else {
+                pending += 1u64
+            }
+            k += 1u64
+        }
+
+        if as_json {
+            let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + matched_idx.len() * 200u64)
+            jb.push_str("{\"ok\":true,\"plan\":")
+            json_push_str(mut jb, plan_path)
+            jb.push_str(",\"out_dir\":")
+            json_push_str(mut jb, out_dir)
+            jb.push_str(",\"guides_total\":")
+            jb.push_u64(plan.guides_total.to_u64())
+            jb.push_str(",\"demo_stages_total\":")
+            jb.push_u64(plan.demo_stages_total.to_u64())
+            jb.push_str(",\"total\":")
+            jb.push_u64(matched_idx.len())
+            jb.push_str(",\"captured\":")
+            jb.push_u64(captured)
+            jb.push_str(",\"pending\":")
+            jb.push_u64(pending)
+            jb.push_str(",\"captures\":[")
+            let j: u64 = 0u64
+            while j < matched_idx.len() {
+                let idx: u64 = matched_idx[j]
+                let target: str = capture_target_path(plan.captures[idx], out_dir)
+                let exists_ok: bool = fs_exists(target) && fs_file_size(target) > 0u64
+                if j > 0u64 {
+                    jb.push_byte(',')
+                }
+                jb.push_str("{\"slug\":")
+                json_push_str(mut jb, plan.captures[idx].slug)
+                jb.push_str(",\"id\":")
+                json_push_str(mut jb, plan.captures[idx].id)
+                jb.push_str(",\"kind\":")
+                json_push_str(mut jb, capture_kind_name(plan.captures[idx].kind))
+                jb.push_str(",\"mode\":")
+                json_push_str(mut jb, plan.captures[idx].mode)
+                jb.push_str(",\"pane\":")
+                json_push_str(mut jb, plan.captures[idx].pane)
+                jb.push_str(",\"seed\":")
+                jb.push_u64(plan.captures[idx].seed)
+                jb.push_str(",\"requires\":")
+                json_push_str(mut jb, capture_requires_name(plan.captures[idx].requires_tier))
+                jb.push_str(",\"steps\":")
+                jb.push_u64(plan.captures[idx].steps.len())
+                jb.push_str(",\"out_rel\":")
+                json_push_str(mut jb, plan.captures[idx].out_rel)
+                jb.push_str(",\"target\":")
+                json_push_str(mut jb, target)
+                jb.push_str(",\"status\":")
+                json_push_str(mut jb, if exists_ok { "captured" } else { "pending" })
+                jb.push_byte('}')
+                j += 1u64
+            }
+            jb.push_str("]}")
+            out_line(bytes_to_str_lossy(jb))
+            return 0u8
+        }
+
+        let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + matched_idx.len() * 110u64)
+        tb.push_str("plan: ")
+        tb.push_str(plan_path)
+        tb.push_str(" (")
+        tb.push_u64(matched_idx.len())
+        tb.push_str(" captures, ")
+        tb.push_u64(plan.demo_stages_total.to_u64())
+        tb.push_str(" demo stages, ")
+        tb.push_u64(plan.guides_total.to_u64())
+        tb.push_str(" guides)\nout:  ")
+        tb.push_str(out_dir)
+        tb.push_str(" | captured: ")
+        tb.push_u64(captured)
+        tb.push_str(" | pending: ")
+        tb.push_u64(pending)
+        tb.push_str("\n\n")
+        cap_pad_right(mut tb, "STATUS", 10u64)
+        cap_pad_right(mut tb, "KIND", 7u64)
+        cap_pad_right(mut tb, "REQUIRES", 16u64)
+        cap_pad_right(mut tb, "SLUG", 24u64)
+        cap_pad_right(mut tb, "ID", 16u64)
+        tb.push_str("OUT\n")
+        let j: u64 = 0u64
+        while j < matched_idx.len() {
+            let idx: u64 = matched_idx[j]
+            let target: str = capture_target_path(plan.captures[idx], out_dir)
+            let exists_ok: bool = fs_exists(target) && fs_file_size(target) > 0u64
+            cap_pad_right(mut tb, if exists_ok { "captured" } else { "pending" }, 10u64)
+            cap_pad_right(mut tb, capture_kind_name(plan.captures[idx].kind), 7u64)
+            cap_pad_right(mut tb, capture_requires_name(plan.captures[idx].requires_tier), 16u64)
+            cap_pad_right(mut tb, plan.captures[idx].slug, 24u64)
+            cap_pad_right(mut tb, plan.captures[idx].id, 16u64)
+            tb.push_str(target)
+            tb.push_byte('\n')
+            j += 1u64
+        }
+        out_bytes(tb.view_of())
+        return 0u8
+    }
+
+    // Live capture run: load control.json first.
+    let ci: ControlInfo = match load_control(game_dir) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+
+    let ffmpeg_bin: str = if encode_web { cap_find_ffmpeg() } else { "" }
+    let manifest_path: str = pjoin(out_dir, "manifest.json")
+    let manifest_items: Vec<CaptureManifestItem> = match fs_read_text(manifest_path) {
+        .Some(raw_m) => match parse_capture_manifest(raw_m) {
+            .Ok { value } => move value,
+            .Err { .. } => Vec.new<CaptureManifestItem>(),
+        },
+        .None => Vec.new<CaptureManifestItem>(),
+    }
+
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let res_json: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: u64 = 0u64
+    while r < matched_idx.len() {
+        let idx: u64 = matched_idx[r]
+        let slug: str = plan.captures[idx].slug.clone()
+        let cid: str = plan.captures[idx].id.clone()
+        if r > 0u64 {
+            res_json.push_byte(',')
+        }
+        match cap_execute_entry(ci, plan.captures[idx], out_dir, encode_web, keep_raw, ffmpeg_bin, audio_path) {
+            .Ok { value } => {
+                ok_count += 1u64
+                res_json.push_str("{\"slug\":")
+                json_push_str(mut res_json, slug)
+                res_json.push_str(",\"id\":")
+                json_push_str(mut res_json, cid)
+                res_json.push_str(",\"ok\":true,\"status\":")
+                json_push_str(mut res_json, value.status)
+                res_json.push_str(",\"file\":")
+                json_push_str(mut res_json, value.file)
+                res_json.push_str(",\"bytes\":")
+                res_json.push_u64(value.bytes)
+                res_json.push_str(",\"blake3\":")
+                json_push_str(mut res_json, value.blake3)
+                res_json.push_byte('}')
+                if !as_json {
+                    out_line("ok   ${slug}/${cid} -> ${value.file} (${value.bytes} B)")
+                }
+                upsert_manifest_item(mut manifest_items, move value)
+            },
+            .Err { error } => {
+                fail_count += 1u64
+                res_json.push_str("{\"slug\":")
+                json_push_str(mut res_json, slug)
+                res_json.push_str(",\"id\":")
+                json_push_str(mut res_json, cid)
+                res_json.push_str(",\"ok\":false,\"error\":")
+                json_push_str(mut res_json, error)
+                res_json.push_byte('}')
+                if !as_json {
+                    err_line("fail ${slug}/${cid}: ${error}")
+                }
+            },
+        }
+        r += 1u64
+    }
+
+    let manifest_written: bool = if ok_count > 0u64 {
+        let updated_at: str = std.time.format_rfc3339(std.sys.Clock.wall())
+        let mjson: str = format_capture_manifest_json(out_dir, updated_at, manifest_items)
+        fs_write_text(manifest_path, mjson)
+    } else {
+        true
+    }
+    if !manifest_written {
+        err_line("error: failed to write '${manifest_path}'")
+        fail_count += 1u64
+    }
+
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + res_json.len())
+        jb.push_str("{\"ok\":")
+        jb.push_str(if fail_count == 0u64 { "true" } else { "false" })
+        jb.push_str(",\"manifest\":")
+        json_push_str(mut jb, manifest_path)
+        jb.push_str(",\"succeeded\":")
+        jb.push_u64(ok_count)
+        jb.push_str(",\"failed\":")
+        jb.push_u64(fail_count)
+        jb.push_str(",\"results\":[")
+        jb.push_str(bytes_to_str_lossy(res_json))
+        jb.push_str("]}")
+        out_line(bytes_to_str_lossy(jb))
+    } else if ok_count > 0u64 && manifest_written {
+        out_line("updated ${manifest_path} (${ok_count} ok, ${fail_count} failed)")
+    }
+
+    if fail_count == 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_encode_web(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+} {
+    let in_path: str = ""
+    let out_path: str = ""
+    let audio_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            cap_print_encode_usage()
+            return 0u8
+        } else if a == "--json" {
+            as_json = true
+        } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
+            i += 1u64
+            out_path = args[i].clone()
+        } else if a == "--audio" && i + 1u64 < args.len() {
+            i += 1u64
+            audio_path = args[i].clone()
+        } else if in_path.len() == 0u64 {
+            in_path = move a
+        } else {
+            err_line("error: unexpected argument '${a}' (run `marrow encode-web --help`)")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if in_path.len() == 0u64 || out_path.len() == 0u64 {
+        cap_print_encode_usage()
+        return 2u8
+    }
+
+    let in_sz: u64 = if fs_exists(in_path) { fs_file_size(in_path) } else { 0u64 }
+    let ffmpeg_bin: str = cap_find_ffmpeg()
+    match cap_run_ffmpeg_encode_audio(ffmpeg_bin, in_path, out_path, audio_path) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 1u8
+        },
+    }
+
+    let out_sz: u64 = fs_file_size(out_path)
+    let b3: str = cap_file_blake3_hex(out_path)
+    let pct: f64 = if in_sz > 0u64 {
+        (out_sz.to_f64() * 100.0f64) / in_sz.to_f64()
+    } else {
+        100.0f64
+    }
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        jb.push_str("{\"ok\":true,\"in\":")
+        json_push_str(mut jb, in_path)
+        jb.push_str(",\"out\":")
+        json_push_str(mut jb, out_path)
+        jb.push_str(",\"in_bytes\":")
+        jb.push_u64(in_sz)
+        jb.push_str(",\"out_bytes\":")
+        jb.push_u64(out_sz)
+        jb.push_str(",\"ratio_pct\":")
+        json_push_f64(mut jb, pct, 2u8)
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, b3)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line("encoded ${out_path} (${out_sz} B, ${fmt_f64_2(pct)}% of ${in_sz} B, blake3=${b3[0u64..16u64]})")
+    }
+    0u8
+}

@@ -1,0 +1,1565 @@
+namespace laserio
+
+// Authentic Minecraft-native `kits/vanilla` immediate-mode screens for LaserIO.
+//
+// Implements all 5 screen families (`LaserNode`, `Card`, `Filter`, `CardHolder`,
+// and `Connector` / `NodeSettings`) plus the docked `5x3` `CardHolder` drawer
+// and the `LaserWrench` cross-dimension crosshair HUD plate. Every surface snaps
+// to the integer logical pixel grid with sharp pixel edges (`radius_px = 0`) and
+// stepped-notch 9-slice stone/slate art (zero rounded web cards or pill switches).
+//
+// Private helpers in this file use the `lg_` prefix to avoid merge collisions.
+
+/// Standard logical width of `LaserNodeScreen`, `CardScreen`, and `ConnectorScreen` (`176`).
+pub const GUI_PANEL_W: f32 = 176.0f32
+
+/// Standard logical height of `LaserNodeScreen`, `CardScreen`, and `ConnectorScreen` (`181`).
+pub const GUI_PANEL_H: f32 = 181.0f32
+
+/// Logical height of compact grid filter screens (`Basic`, `Count`, `Mod`) and `CardHolderScreen` (`166`).
+pub const GUI_COMPACT_H: f32 = 166.0f32
+
+/// Logical width of list filter screens (`Tag` and `DataNbt`, `200`).
+pub const GUI_LIST_FILTER_W: f32 = 200.0f32
+
+/// Logical height of list filter screens (`Tag` and `DataNbt`, `254`).
+pub const GUI_LIST_FILTER_H: f32 = 254.0f32
+
+/// Logical width of the docked `5x3` `CardHolder` side drawer (`96` offset, `94` panel).
+pub const GUI_DRAWER_W: f32 = 94.0f32
+
+/// Logical height of the docked `5x3` `CardHolder` side drawer (`94`).
+pub const GUI_DRAWER_H: f32 = 94.0f32
+
+/// Number of card slots in each `LaserNode` face `3x3` grid (`9`).
+pub const GUI_NODE_CARD_SLOTS: u64 = 9u64
+
+/// Number of ghost slots in `FilterBasic`, `FilterCount`, and `FilterMod` (`5x3 = 15`).
+pub const GUI_FILTER_SLOTS: u64 = 15u64
+
+/// Number of visible rows per page in `FilterTag` and `FilterNBT` list wells (`11`).
+pub const GUI_FILTER_PAGE_ROWS: u64 = 11u64
+
+/// Number of storage slots in `CardHolder` (`5x3 = 15`).
+pub const GUI_HOLDER_SLOTS: u64 = 15u64
+
+/// Screen-family card kind tag: item card (`1`).
+pub const GUI_CARD_ITEM: u8 = 1u8
+/// Screen-family card kind tag: fluid card (`2`).
+pub const GUI_CARD_FLUID: u8 = 2u8
+/// Screen-family card kind tag: energy card (`3`).
+pub const GUI_CARD_ENERGY: u8 = 3u8
+/// Screen-family card kind tag: redstone card (`4`).
+pub const GUI_CARD_REDSTONE: u8 = 4u8
+/// Screen-family card kind tag: chemical card (`5`).
+pub const GUI_CARD_CHEMICAL: u8 = 5u8
+
+/// Screen-family filter kind tag: basic (`1`).
+pub const GUI_FILTER_BASIC: u8 = 1u8
+/// Screen-family filter kind tag: counting (`2`).
+pub const GUI_FILTER_COUNT: u8 = 2u8
+/// Screen-family filter kind tag: tag (`3`).
+pub const GUI_FILTER_TAG: u8 = 3u8
+/// Screen-family filter kind tag: mod namespace (`4`).
+pub const GUI_FILTER_MOD: u8 = 4u8
+/// Screen-family filter kind tag: data / NBT (`5`).
+pub const GUI_FILTER_NBT: u8 = 5u8
+
+priv const LG_MOD_ID: str = "laserio"
+priv const LG_WHITE: u32 = 0xFFFFFFFFu32
+priv const LG_BLACK: u32 = 0x000000FFu32
+priv const LG_DOT_ACTIVE: u32 = 0x55FF55FFu32
+priv const LG_DOT_ADJ: u32 = 0xFFCC44FFu32
+priv const LG_GHOST_TINT: u32 = 0x80C8FF28u32
+priv const LG_PREVIEW_BG: u32 = 0x101218FFu32
+priv const LG_PREVIEW_DIV: u32 = 0x555A66FFu32
+priv const LG_SWATCH_BORDER: u32 = 0x14161BFFu32
+priv const LG_MIN_PRIORITY: i16 = -4096i16
+priv const LG_MAX_PRIORITY: i16 = 4096i16
+priv const LG_MAX_TICK_SPEED: u16 = 1200u16
+
+/// Identifies one of the 5 LaserIO Minecraft-native GUI screen families.
+@derive(Copy, Eq)
+pub enum LaserScreenKind {
+    /// `LaserNode` 6-face tab + `3x3` card grid screen.
+    Node,
+    /// Unified card configuration screen for all 5 card types.
+    Card,
+    /// Filter configuration screen (`Basic`, `Count`, `Tag`, `Mod`, `DataNbt`).
+    Filter,
+    /// Portable `5x3` `CardHolder` inventory screen.
+    CardHolder,
+    /// `LaserNode` beam color settings and `LaserConnector` / `LaserConnectorAdv` screen.
+    Connector,
+}
+
+/// Discrete semantic interaction emitted by any `draw_*_screen` call (at most one per frame).
+@derive(Copy, Eq)
+pub enum GuiActionKind {
+    /// No interactive widget was triggered this frame.
+    None,
+    /// Navigate back to the owning `LaserNodeScreen` (from `Card` or `Connector` settings).
+    BackToNode,
+    /// Navigate back to the owning `CardScreen` (from `Filter`).
+    BackToCard,
+    /// Open `ConnectorScreen` / `LaserNodeSettingsScreen` from `LaserNodeScreen`.
+    OpenSettings,
+    /// Select face tab `index` (`0..5`, `DOWN..EAST`) on `LaserNodeScreen`.
+    SelectFace,
+    /// Toggle `show_particles` on the active `LaserNode`.
+    ToggleParticles,
+    /// Primary click on a node card slot (`0..8`) or overclocker slot (`9`).
+    ClickNodeSlot,
+    /// Shift-click on a node card slot (`0..8`) or overclocker slot (`9`).
+    ShiftClickNodeSlot,
+    /// Right-click on an occupied node card slot (`0..8`) to open its `CardScreen`.
+    OpenCard,
+    /// Click on a docked or standalone `CardHolder` slot (`0..14`).
+    ClickHolderSlot,
+    /// Toggle `CardHolder` active vacuum pickup mode.
+    ToggleHolderAutoPickup,
+    /// Right-click the card's embedded filter slot to open its `FilterScreen`.
+    OpenFilter,
+    /// Click the card's filter slot (`index = 0`) or overclocker slot (`index = 1`).
+    ClickCardSubSlot,
+    /// Any card parameter changed (caller reads updated `CardScreenState`).
+    CardConfigChanged,
+    /// Click on a ghost filter slot (`0..14`, or `15` for inspect slot); `flag` is right-click.
+    ClickFilterSlot,
+    /// Filter allow/deny or match-NBT toggle changed.
+    FilterFlagsChanged,
+    /// Add the current `input_text` entry to a `Tag` or `DataNbt` filter.
+    FilterAddEntry,
+    /// Remove the currently selected entry (`index`) from a `Tag` or `DataNbt` filter.
+    FilterRemoveEntry,
+    /// Clear all entries in a `Tag` or `DataNbt` filter.
+    FilterClearEntries,
+    /// Apply the edited RGBA + wrench alpha color to the connected network.
+    ApplyColor,
+    /// Reset color sliders to the default LaserIO beam color.
+    ResetColor,
+    /// Sever the paired `LaserConnectorAdv` cross-dimension link.
+    UnlinkPartner,
+}
+
+/// Action record returned from every LaserIO screen renderer.
+@derive(Copy, Eq)
+pub struct GuiAction {
+    /// Action discriminant triggered this frame.
+    pub kind: GuiActionKind,
+    /// Associated slot, face, or list index (`0` when unused).
+    pub index: u32,
+    /// Secondary boolean payload (for example `true` on right-click).
+    pub flag: bool,
+    /// Secondary signed delta payload (for example stepper increment).
+    pub delta: i64,
+}
+
+/// Returns a no-op `GuiAction` (`GuiActionKind.None`).
+pub fn GuiAction.none() -> GuiAction {
+    GuiAction { kind: GuiActionKind.None, index: 0u32, flag: false, delta: 0i64 }
+}
+
+/// Lightweight display snapshot for one inventory or ghost slot rendered by `gui.blood`.
+@derive(Copy, Eq)
+pub struct GuiSlotItem {
+    /// Interned resource/item key (`0` means empty slot, independent of `amount`).
+    pub item_key: u64,
+    /// Displayed stack count or exact millibuckets (may be `0` or `< 1000` on ghost slots).
+    pub amount: i64,
+    /// `true` when `amount` represents millibuckets (fluids or chemicals).
+    pub is_mb: bool,
+}
+
+/// Returns an empty `GuiSlotItem` (`item_key == 0`).
+pub fn GuiSlotItem.empty() -> GuiSlotItem {
+    GuiSlotItem { item_key: 0u64, amount: 0i64, is_mb: false }
+}
+
+/// View state for `LaserNodeScreen` (`9` card slots + `1` overclocker slot + `6` face tabs).
+@derive(Eq)
+pub struct NodeScreenState {
+    /// Active face tab (`0..5`, `DOWN..EAST`).
+    pub active_face: u8,
+    /// Installed card count per face (`0..9`) for tab indicator dots.
+    pub face_card_counts: [u8; 6],
+    /// Non-zero icon key of the adjacent block on each face (`0` when air).
+    pub face_adj_icons: [u64; 6],
+    /// `3x3` card slots for `active_face` (`0..8`).
+    pub card_slots: [GuiSlotItem; 9],
+    /// Face `OverclockerNode` slot (`max 8`).
+    pub overclocker_slot: GuiSlotItem,
+    /// Whether transit micro-particles are enabled on this node.
+    pub show_particles: bool,
+    /// Whether a carried `CardHolder` drawer is docked to the left edge.
+    pub holder_docked: bool,
+    /// Auto-pickup toggle state of the docked `CardHolder`.
+    pub holder_auto_pickup: bool,
+    /// `5x3` slots displayed inside the docked `CardHolder` drawer.
+    pub holder_slots: [GuiSlotItem; 15],
+}
+
+/// Returns a clean default `NodeScreenState` focused on `mesh.FACE_NORTH`.
+pub fn NodeScreenState.empty() -> NodeScreenState {
+    NodeScreenState {
+        active_face: mesh.FACE_NORTH,
+        face_card_counts: [0u8; 6],
+        face_adj_icons: [0u64; 6],
+        card_slots: [GuiSlotItem.empty(); 9],
+        overclocker_slot: GuiSlotItem.empty(),
+        show_particles: true,
+        holder_docked: false,
+        holder_auto_pickup: false,
+        holder_slots: [GuiSlotItem.empty(); 15],
+    }
+}
+
+/// View state for the unified `CardScreen` covering all 5 card domains.
+@derive(Eq)
+pub struct CardScreenState {
+    /// Card domain (`GUI_CARD_ITEM..GUI_CARD_CHEMICAL`, `1..5`).
+    pub card_kind: u8,
+    /// Mode (`0` Insert/Input, `1` Extract/Output, `2` Stock, `3` Sensor).
+    pub mode: u8,
+    /// Resource channel (`0..15`).
+    pub channel: u8,
+    /// Redstone channel (`0..15`).
+    pub rs_channel: u8,
+    /// Redstone gating mode (`0` Ignored, `1` Low, `2` High).
+    pub rs_mode: u8,
+    /// Sneaky target face override (`-1` Default, `0..5` `DOWN..EAST`).
+    pub sneaky_face: i8,
+    /// Round-robin mode (`0` False, `1` True, `2` Enforced).
+    pub round_robin: u8,
+    /// Installed `OverclockerCard` count (`0..4`).
+    pub overclockers: u8,
+    /// Exact quantity match toggle.
+    pub exact: bool,
+    /// `Stock` surplus-regulation toggle.
+    pub regulate: bool,
+    /// `Sensor` boolean combinator (`false` = OR, `true` = AND).
+    pub and_mode: bool,
+    /// `CardRedstone` output strength (`false` = Weak, `true` = Strong).
+    pub rs_strong: bool,
+    /// `CardRedstone` input comparator read toggle.
+    pub rs_comparator: bool,
+    /// `CardRedstone` output logic (`0` Normal, `1` Complement, `2` Invert).
+    pub rs_output_logic: u8,
+    /// `CardRedstone` input minimum threshold (`0..15`).
+    pub rs_threshold: u8,
+    /// `CardEnergy` insert/stock/sensor limit percentage (`0..100`).
+    pub insert_limit_pct: u8,
+    /// `CardEnergy` extract reserve percentage (`0..100`).
+    pub extract_limit_pct: u8,
+    /// `Insert` priority (`-4096..4096`).
+    pub priority: i16,
+    /// Transfer period in ticks (`card_min_tick_speed(oc)..1200`).
+    pub tick_speed: u16,
+    /// Transfer amount per cycle (items, `mB`, or `FE`).
+    pub extract_amt: i64,
+    /// Installed filter archetype (`0` none, `1..5` `GUI_FILTER_*`).
+    pub filter_kind: u8,
+    /// Display snapshot for the embedded filter slot (`0`).
+    pub filter_slot: GuiSlotItem,
+    /// Display snapshot for the embedded `OverclockerCard` slot (`1`).
+    pub oc_slot: GuiSlotItem,
+    /// Inline filter allow (`true`) vs deny (`false`) flag when `show_inline_filter` is `true`.
+    pub inline_allow: bool,
+    /// Inline filter match-data toggle.
+    pub inline_match_nbt: bool,
+    /// Shows the compact `5x3` inline filter panel for `Basic`, `Count`, or `Mod` filters.
+    pub show_inline_filter: bool,
+    /// Inline `5x3` ghost filter slots.
+    pub inline_filter_slots: [GuiSlotItem; 15],
+    /// `true` when opened from inside a `LaserNodeScreen` (shows `<--` return tab).
+    pub from_node: bool,
+    /// Whether Ctrl modifier is currently held (scales numeric steppers).
+    pub ctrl_down: bool,
+    /// Whether a carried `CardHolder` drawer is docked (supported on all 5 card types).
+    pub holder_docked: bool,
+    /// Auto-pickup toggle state of the docked `CardHolder`.
+    pub holder_auto_pickup: bool,
+    /// `5x3` slots for the docked `CardHolder`.
+    pub holder_slots: [GuiSlotItem; 15],
+}
+
+/// Returns a default `CardScreenState` configured for `card_kind` (`1..5`).
+pub fn CardScreenState.for_kind(card_kind: u8) -> CardScreenState {
+    let default_amt: i64 = if card_kind == GUI_CARD_FLUID {
+        5000i64
+    } else if card_kind == GUI_CARD_CHEMICAL {
+        15000i64
+    } else if card_kind == GUI_CARD_ENERGY {
+        1000000i64
+    } else {
+        1i64
+    }
+    let default_speed: u16 = if card_kind == GUI_CARD_ENERGY { 1u16 } else { 20u16 }
+    CardScreenState {
+        card_kind,
+        mode: 0u8,
+        channel: 0u8,
+        rs_channel: 0u8,
+        rs_mode: 0u8,
+        sneaky_face: -1i8,
+        round_robin: 0u8,
+        overclockers: 0u8,
+        exact: false,
+        regulate: false,
+        and_mode: false,
+        rs_strong: false,
+        rs_comparator: false,
+        rs_output_logic: 0u8,
+        rs_threshold: 0u8,
+        insert_limit_pct: 100u8,
+        extract_limit_pct: 0u8,
+        priority: 0i16,
+        tick_speed: default_speed,
+        extract_amt: default_amt,
+        filter_kind: 0u8,
+        filter_slot: GuiSlotItem.empty(),
+        oc_slot: GuiSlotItem.empty(),
+        inline_allow: true,
+        inline_match_nbt: false,
+        show_inline_filter: false,
+        inline_filter_slots: [GuiSlotItem.empty(); 15],
+        from_node: true,
+        ctrl_down: false,
+        holder_docked: false,
+        holder_auto_pickup: false,
+        holder_slots: [GuiSlotItem.empty(); 15],
+    }
+}
+
+/// View state for all 5 `FilterScreen` variants (`Basic`, `Count`, `Tag`, `Mod`, `DataNbt`).
+pub struct FilterScreenState {
+    /// Filter archetype (`GUI_FILTER_BASIC..GUI_FILTER_NBT`, `1..5`).
+    pub filter_kind: u8,
+    /// `true` = Allow list, `false` = Deny list (forced `true` on `FilterCount`).
+    pub allow_list: bool,
+    /// `true` = compare canonical `MetaStore` component/NBT data.
+    pub match_nbt: bool,
+    /// `true` when opened from inside a `CardScreen` (shows `<--` return tab).
+    pub from_card: bool,
+    /// `5x3` (`15`-slot) ghost resource slots (`Basic`, `Count`, `Mod`).
+    pub slots: [GuiSlotItem; 15],
+    /// Single ghost inspect slot (`Tag` and `DataNbt`).
+    pub inspect_slot: GuiSlotItem,
+    /// Zero-based page index for `Tag` and `DataNbt` (`11` rows per page).
+    pub page: u32,
+    /// Selected entry index across the full list (`-1` when none).
+    pub selected_idx: i32,
+    /// Current manual tag or `key=value` predicate input text.
+    pub input_text: str,
+}
+
+/// Returns a clean default `FilterScreenState` for `filter_kind` (`1..5`).
+pub fn FilterScreenState.for_kind(filter_kind: u8) -> FilterScreenState {
+    FilterScreenState {
+        filter_kind,
+        allow_list: true,
+        match_nbt: false,
+        from_card: false,
+        slots: [GuiSlotItem.empty(); 15],
+        inspect_slot: GuiSlotItem.empty(),
+        page: 0u32,
+        selected_idx: -1i32,
+        input_text: "",
+    }
+}
+
+/// View state for the standalone `CardHolderScreen` (`5x3` = `15` slots + auto-pickup toggle).
+@derive(Eq)
+pub struct HolderScreenState {
+    /// `5x3` storage slots (up to `64` identical cards/filters/overclockers each).
+    pub slots: [GuiSlotItem; 15],
+    /// `true` when active inventory vacuum mode is enabled.
+    pub auto_pickup: bool,
+}
+
+/// Returns an empty `HolderScreenState`.
+pub fn HolderScreenState.empty() -> HolderScreenState {
+    HolderScreenState {
+        slots: [GuiSlotItem.empty(); 15],
+        auto_pickup: false,
+    }
+}
+
+/// View state for `LaserNodeSettingsScreen` and `ConnectorScreen` (`LaserConnector` / `Adv`).
+pub struct ConnectorScreenState {
+    /// `true` when opened on a `LaserConnector` or `LaserConnectorAdv`.
+    pub is_connector: bool,
+    /// `true` when opened on a `LaserConnectorAdv` (shows partner footer + `Unlink`).
+    pub is_advanced: bool,
+    /// `true` when opened from `LaserNodeScreen` (shows `<--` return tab).
+    pub from_node: bool,
+    /// Red channel (`0..255`).
+    pub red: u8,
+    /// Green channel (`0..255`).
+    pub green: u8,
+    /// Blue channel (`0..255`).
+    pub blue: u8,
+    /// Base beam alpha (`0..255`).
+    pub alpha: u8,
+    /// Extra alpha boost while holding `LaserWrench` (`0..255`).
+    pub wrench_alpha: u8,
+    /// Current `#RRGGBBAA` hex text input value.
+    pub hex_input: str,
+    /// Number of active local links within `8` blocks.
+    pub local_link_count: u32,
+    /// `true` when `LaserConnectorAdv` is paired with a remote partner.
+    pub has_partner: bool,
+    /// Dimension path of the paired `LaserConnectorAdv` (for example `"the_nether"`).
+    pub partner_dim: str,
+    /// Partner block X coordinate.
+    pub partner_x: i32,
+    /// Partner block Y coordinate.
+    pub partner_y: i32,
+    /// Partner block Z coordinate.
+    pub partner_z: i32,
+}
+
+/// Returns a default `ConnectorScreenState` initialized to `BEAM_DEFAULT_RED_RGBA`.
+pub fn ConnectorScreenState.default_node() -> ConnectorScreenState {
+    ConnectorScreenState {
+        is_connector: false,
+        is_advanced: false,
+        from_node: true,
+        red: 255u8,
+        green: 32u8,
+        blue: 32u8,
+        alpha: 255u8,
+        wrench_alpha: 0u8,
+        hex_input: "#FF2020FF",
+        local_link_count: 0u32,
+        has_partner: false,
+        partner_dim: "",
+        partner_x: 0i32,
+        partner_y: 0i32,
+        partner_z: 0i32,
+    }
+}
+
+/// Returns the packed `0xRRGGBBAA` beam color represented by `state`'s RGBA sliders.
+pub fn ConnectorScreenState.rgba(state: ConnectorScreenState) -> u32 {
+    (state.red.to_u32() << 24u32)
+        | (state.green.to_u32() << 16u32)
+        | (state.blue.to_u32() << 8u32)
+        | state.alpha.to_u32()
+}
+
+/// Returns `true` when `card_kind` supports an embedded filter slot (`Item`, `Fluid`, `Chemical`).
+pub fn card_supports_filter(card_kind: u8) -> bool {
+    card_kind == GUI_CARD_ITEM || card_kind == GUI_CARD_FLUID || card_kind == GUI_CARD_CHEMICAL
+}
+
+/// Returns `true` when `card_kind` supports `OverclockerCard` upgrades (`Item`, `Fluid`, `Chemical`).
+pub fn card_supports_overclocker(card_kind: u8) -> bool {
+    card_supports_filter(card_kind)
+}
+
+/// Returns the minimum allowed `tick_speed` for `overclockers` (`0..4`): `max(20 - 5 * oc, 1)`.
+pub fn card_min_tick_speed(overclockers: u8) -> u16 {
+    let oc: i32 = if overclockers > 4u8 { 4i32 } else { overclockers.to_i32() }
+    let ticks: i32 = 20i32 - 5i32 * oc
+    if ticks < 1i32 { 1u16 } else { ticks.to_u16() }
+}
+
+/// Returns the maximum allowed `extract_amt` per transfer for `card_kind` and `overclockers` (`0..4`).
+pub fn card_max_extract_amt(card_kind: u8, overclockers: u8) -> i64 {
+    let oc: i64 = if overclockers > 4u8 { 4i64 } else { overclockers.to_i64() }
+    if card_kind == GUI_CARD_ITEM {
+        let v: i64 = oc * 16i64
+        if v < 8i64 { 8i64 } else { v }
+    } else if card_kind == GUI_CARD_FLUID {
+        let v: i64 = oc * 10000i64
+        if v < 5000i64 { 5000i64 } else { v }
+    } else if card_kind == GUI_CARD_CHEMICAL {
+        let v: i64 = oc * 60000i64
+        if v < 15000i64 { 15000i64 } else { v }
+    } else if card_kind == GUI_CARD_ENERGY {
+        1000000i64
+    } else {
+        1i64
+    }
+}
+
+/// Modifier-key and unit flags controlling numeric stepper increments across cards and filters.
+@derive(Copy, Eq)
+pub struct StepperMods {
+    /// `true` when Shift is held (`10` units or `100 mB`).
+    pub shift: bool,
+    /// `true` when Control is held (`64` units or `1,000 mB`).
+    pub ctrl: bool,
+    /// `true` for fluid or chemical millibucket steppers.
+    pub is_mb: bool,
+}
+
+/// Returns the canonical unified stepper increment for `mods` shared across all card
+/// and counting-filter controls (`1 / 10 / 64 / 640`, or `1 / 100 / 1000 / 10000` mB).
+pub fn stepper_delta_for_mods(mods: StepperMods) -> i64 {
+    if mods.is_mb {
+        if mods.shift && mods.ctrl {
+            10000i64
+        } else if mods.ctrl {
+            1000i64
+        } else if mods.shift {
+            100i64
+        } else {
+            1i64
+        }
+    } else if mods.shift && mods.ctrl {
+        640i64
+    } else if mods.ctrl {
+        64i64
+    } else if mods.shift {
+        10i64
+    } else {
+        1i64
+    }
+}
+
+/// Draws the docked `5x3` `CardHolder` side drawer anchored at `(origin_x, origin_y)`.
+pub fn draw_card_holder_drawer(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    origin_x: f32,
+    origin_y: f32,
+    slots: [GuiSlotItem; 15],
+    mut auto_pickup: bool,
+) -> GuiAction {
+    let px: f32 = kit_vanilla.snap_px(origin_x)
+    let py: f32 = kit_vanilla.snap_px(origin_y)
+    let action: GuiAction = GuiAction.none()
+    kit_vanilla.container_panel(mut ctx, th, "holder_drawer", "Holder", marrow.rect(px, py, GUI_DRAWER_W, GUI_DRAWER_H))
+
+    let auto_lbl: str = if auto_pickup { "Auto:ON" } else { "Auto:OFF" }
+    let auto_r: marrow.Rect = marrow.rect(px + 2.0f32, py + 74.0f32, 90.0f32, 16.0f32)
+    if kit_vanilla.mc_button(mut ctx, th, "holder_drawer_auto", auto_lbl, true, auto_r) {
+        auto_pickup = !auto_pickup
+        action = GuiAction { kind: GuiActionKind.ToggleHolderAutoPickup, index: 0u32, flag: auto_pickup, delta: 0i64 }
+    }
+
+    let i: u64 = 0u64
+    while i < GUI_HOLDER_SLOTS {
+        let col: f32 = (i % 5u64).to_f32()
+        let row: f32 = (i / 5u64).to_f32()
+        let sr: marrow.Rect = marrow.rect(px + 2.0f32 + col * 18.0f32, py + 17.0f32 + row * 18.0f32, 18.0f32, 18.0f32)
+        let id: str = lg_indexed_id("holder_drawer_slot_", i)
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, id, slots[i].item_key, slots[i].amount, -1.0f32, 0.0f32, sr)
+        if ev.clicked || ev.right_clicked {
+            action = GuiAction { kind: GuiActionKind.ClickHolderSlot, index: i.to_u32(), flag: ev.right_clicked, delta: 0i64 }
+        }
+        i += 1u64
+    }
+    action
+}
+
+/// Renders Screen Family 1: `LaserNodeScreen` (`176x181`, 6 fused face tabs, `3x3` card grid,
+/// `OverclockerNode` slot, settings & particle buttons, player inventory, and optional drawer).
+pub fn draw_node_screen(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut state: NodeScreenState,
+    inv_keys: [u64],
+    inv_amounts: [i64],
+) -> GuiAction {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let (px, py): (f32, f32) = lg_center_panel(ctx, GUI_PANEL_W, GUI_PANEL_H)
+    let action: GuiAction = GuiAction.none()
+
+    if state.holder_docked {
+        let d_act: GuiAction = draw_card_holder_drawer(
+            mut ctx,
+            th,
+            px - 96.0f32,
+            py + 18.0f32,
+            state.holder_slots,
+            mut state.holder_auto_pickup,
+        )
+        if d_act.kind != GuiActionKind.None {
+            action = d_act
+        }
+    }
+
+    // 6 physically fused top face tabs (DOWN..EAST).
+    let face: u8 = 0u8
+    while face < 6u8 {
+        let tx: f32 = px + 7.0f32 + face.to_f32() * 27.0f32
+        let tr: marrow.Rect = marrow.rect(tx, py - 19.0f32, 26.0f32, 21.0f32)
+        let active: bool = state.active_face == face
+        let tid: str = lg_indexed_id("node_tab_", face.to_u64())
+        if kit_vanilla.mc_tab(mut ctx, th, tid, lg_face_short(face), active, tr) {
+            state.active_face = face
+            action = GuiAction { kind: GuiActionKind.SelectFace, index: face.to_u32(), flag: false, delta: 0i64 }
+        }
+        if state.face_card_counts[face.to_u64()] > 0u8 {
+            ui.rect_fill(mut ctx, marrow.rect(tx + 3.0f32, py - 16.0f32, 3.0f32, 3.0f32), LG_DOT_ACTIVE, 0u8)
+        }
+        if state.face_adj_icons[face.to_u64()] != 0u64 {
+            ui.rect_fill(mut ctx, marrow.rect(tx + 20.0f32, py - 16.0f32, 3.0f32, 3.0f32), LG_DOT_ADJ, 0u8)
+        }
+        face += 1u8
+    }
+
+    let title: str = lg_concat("Laser Node - ", lg_face_name(state.active_face))
+    kit_vanilla.container_panel(mut ctx, th, "node_panel", title, marrow.rect(px, py, GUI_PANEL_W, GUI_PANEL_H))
+
+    // Center 3x3 card slot grid (slots 0..8).
+    let i: u64 = 0u64
+    while i < GUI_NODE_CARD_SLOTS {
+        let col: f32 = (i % 3u64).to_f32()
+        let row: f32 = (i / 3u64).to_f32()
+        let sr: marrow.Rect = marrow.rect(px + 62.0f32 + col * 18.0f32, py + 24.0f32 + row * 18.0f32, 18.0f32, 18.0f32)
+        let sid: str = lg_indexed_id("node_slot_", i)
+        let item: GuiSlotItem = state.card_slots[i]
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, sid, item.item_key, item.amount, -1.0f32, 0.0f32, sr)
+        if ev.right_clicked && item.item_key != 0u64 {
+            action = GuiAction { kind: GuiActionKind.OpenCard, index: i.to_u32(), flag: true, delta: 0i64 }
+        } else if ev.shift_clicked {
+            action = GuiAction { kind: GuiActionKind.ShiftClickNodeSlot, index: i.to_u32(), flag: false, delta: 0i64 }
+        } else if ev.clicked {
+            action = GuiAction { kind: GuiActionKind.ClickNodeSlot, index: i.to_u32(), flag: false, delta: 0i64 }
+        }
+        i += 1u64
+    }
+
+    // Face OverclockerNode slot (slot 9).
+    let oc_r: marrow.Rect = marrow.rect(px + 150.0f32, py + 66.0f32, 18.0f32, 18.0f32)
+    let oc_ev: ui.SlotEvent = kit_vanilla.mc_slot(
+        mut ctx,
+        th,
+        "node_oc_slot",
+        state.overclocker_slot.item_key,
+        state.overclocker_slot.amount,
+        -1.0f32,
+        0.0f32,
+        oc_r,
+    )
+    if oc_ev.clicked || oc_ev.right_clicked {
+        action = GuiAction { kind: GuiActionKind.ClickNodeSlot, index: 9u32, flag: oc_ev.right_clicked, delta: 0i64 }
+    }
+
+    // Right action column: Settings gear + Particles toggle.
+    let set_r: marrow.Rect = marrow.rect(px + 151.0f32, py + 22.0f32, 16.0f32, 16.0f32)
+    if kit_vanilla.mc_button(mut ctx, th, "node_settings", "", true, set_r) {
+        action = GuiAction { kind: GuiActionKind.OpenSettings, index: 0u32, flag: false, delta: 0i64 }
+    }
+    ui.draw_nine_slice(mut ctx, theme.SPR_GEAR, marrow.rect(px + 153.0f32, py + 24.0f32, 12.0f32, 12.0f32), LG_WHITE)
+
+    let part_r: marrow.Rect = marrow.rect(px + 151.0f32, py + 42.0f32, 16.0f32, 16.0f32)
+    let part_lbl: str = if state.show_particles { "P" } else { "-" }
+    if kit_vanilla.mc_button(mut ctx, th, "node_particles", part_lbl, true, part_r) {
+        state.show_particles = !state.show_particles
+        action = GuiAction { kind: GuiActionKind.ToggleParticles, index: 0u32, flag: state.show_particles, delta: 0i64 }
+    }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 8.0f32, py + 92.0f32, inv_keys, inv_amounts)
+    action
+}
+
+/// Renders Screen Family 2: unified `CardScreen` (`176x181`) for `Item`, `Fluid`, `Energy`,
+/// `Redstone`, and `Chemical` cards with docked `CardHolder` drawer on all 5 card types.
+pub fn draw_card_screen(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut state: CardScreenState,
+    inv_keys: [u64],
+    inv_amounts: [i64],
+) -> GuiAction {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let (px, py): (f32, f32) = lg_center_panel(ctx, GUI_PANEL_W, GUI_PANEL_H)
+    let action: GuiAction = GuiAction.none()
+    let changed: bool = false
+
+    if state.from_node {
+        let back_r: marrow.Rect = marrow.rect(px - 22.0f32, py + 4.0f32, 24.0f32, 18.0f32)
+        if kit_vanilla.mc_tab_side(mut ctx, th, "card_back", "<--", false, back_r) {
+            action = GuiAction { kind: GuiActionKind.BackToNode, index: 0u32, flag: false, delta: 0i64 }
+        }
+    }
+
+    if state.holder_docked {
+        let d_act: GuiAction = draw_card_holder_drawer(
+            mut ctx,
+            th,
+            px - 96.0f32,
+            py + 28.0f32,
+            state.holder_slots,
+            mut state.holder_auto_pickup,
+        )
+        if d_act.kind != GuiActionKind.None {
+            action = d_act
+        }
+    }
+
+    kit_vanilla.container_panel(mut ctx, th, "card_panel", lg_card_title(state.card_kind), marrow.rect(px, py, GUI_PANEL_W, GUI_PANEL_H))
+
+    // Top control row: Mode, Sneaky, Filter slot, Redstone mode, Redstone channel, Overclocker slot.
+    let mode_lbl: str = lg_card_mode_label(state.card_kind, state.mode)
+    let mode_r: marrow.Rect = marrow.rect(px + 6.0f32, py + 17.0f32, 48.0f32, 16.0f32)
+    if kit_vanilla.mc_button(mut ctx, th, "card_mode", mode_lbl, true, mode_r) {
+        let count: u8 = if state.card_kind == GUI_CARD_REDSTONE { 2u8 } else { 4u8 }
+        state.mode = (state.mode + 1u8) % count
+        changed = true
+    }
+
+    let sneaky_lbl: str = lg_sneaky_short(state.sneaky_face)
+    let sneaky_r: marrow.Rect = marrow.rect(px + 56.0f32, py + 17.0f32, 22.0f32, 16.0f32)
+    if kit_vanilla.mc_button(mut ctx, th, "card_sneaky", sneaky_lbl, true, sneaky_r) {
+        state.sneaky_face = if state.sneaky_face >= 5i8 { -1i8 } else { state.sneaky_face + 1i8 }
+        changed = true
+    }
+
+    if card_supports_filter(state.card_kind) {
+        let f_r: marrow.Rect = marrow.rect(px + 81.0f32, py + 16.0f32, 18.0f32, 18.0f32)
+        let f_ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            "card_filter_slot",
+            state.filter_slot.item_key,
+            state.filter_slot.amount,
+            -1.0f32,
+            0.0f32,
+            f_r,
+        )
+        if f_ev.right_clicked && state.filter_slot.item_key != 0u64 {
+            action = GuiAction { kind: GuiActionKind.OpenFilter, index: 0u32, flag: true, delta: 0i64 }
+        } else if f_ev.clicked {
+            action = GuiAction { kind: GuiActionKind.ClickCardSubSlot, index: 0u32, flag: false, delta: 0i64 }
+        }
+    }
+
+    let kit_rs: u8 = lg_rs_to_kit(state.rs_mode)
+    let next_kit_rs: u8 = kit_vanilla.mc_redstone_button(mut ctx, th, "card_rs_mode", kit_rs, px + 102.0f32, py + 15.0f32)
+    if next_kit_rs != kit_rs {
+        state.rs_mode = lg_rs_from_kit(next_kit_rs)
+        changed = true
+    }
+
+    let rs_ch_next: u8 = lg_channel_swatch(mut ctx, "card_rs_channel", state.rs_channel, marrow.rect(px + 125.0f32, py + 16.0f32, 20.0f32, 18.0f32))
+    if rs_ch_next != state.rs_channel {
+        state.rs_channel = rs_ch_next
+        changed = true
+    }
+
+    if card_supports_overclocker(state.card_kind) {
+        let oc_r: marrow.Rect = marrow.rect(px + 149.0f32, py + 16.0f32, 18.0f32, 18.0f32)
+        let oc_ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            "card_oc_slot",
+            state.oc_slot.item_key,
+            state.oc_slot.amount,
+            -1.0f32,
+            0.0f32,
+            oc_r,
+        )
+        if oc_ev.clicked || oc_ev.right_clicked {
+            action = GuiAction { kind: GuiActionKind.ClickCardSubSlot, index: 1u32, flag: oc_ev.right_clicked, delta: 0i64 }
+        }
+    }
+
+    // Mode-specific controls.
+    let is_mb: bool = state.card_kind == GUI_CARD_FLUID || state.card_kind == GUI_CARD_CHEMICAL
+    let step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: state.ctrl_down, is_mb })
+    let unit_step: i64 = stepper_delta_for_mods(StepperMods { shift: ctx.shift_down, ctrl: state.ctrl_down, is_mb: false })
+
+    if state.card_kind == GUI_CARD_REDSTONE {
+        if state.mode == 0u8 {
+            // Redstone Input: threshold (0..15) + comparator read checkbox.
+            let thr_d: i64 = lg_stepper(
+                mut ctx,
+                th,
+                "card_rs_thresh",
+                "Thr",
+                state.rs_threshold.to_i64(),
+                px + 6.0f32,
+                py + 40.0f32,
+                76.0f32,
+            )
+            if thr_d != 0i64 {
+                let next_t: i64 = lg_clamp_i64(state.rs_threshold.to_i64() + thr_d, 0i64, 15i64)
+                state.rs_threshold = next_t.to_u8()
+                changed = true
+            }
+            let comp_next: bool = kit_vanilla.mc_checkbox(mut ctx, th, "card_rs_comparator", "Comp", state.rs_comparator, px + 88.0f32, py + 40.0f32)
+            if comp_next != state.rs_comparator {
+                state.rs_comparator = comp_next
+                changed = true
+            }
+        } else {
+            // Redstone Output: Weak/Strong + Normal/Complement/Invert logic.
+            let str_lbl: str = if state.rs_strong { "Strong" } else { "Weak" }
+            if kit_vanilla.mc_button(mut ctx, th, "card_rs_strong", str_lbl, true, marrow.rect(px + 6.0f32, py + 40.0f32, 54.0f32, 16.0f32)) {
+                state.rs_strong = !state.rs_strong
+                changed = true
+            }
+            let log_lbl: str = lg_rs_logic_label(state.rs_output_logic)
+            if kit_vanilla.mc_button(mut ctx, th, "card_rs_logic", log_lbl, true, marrow.rect(px + 64.0f32, py + 40.0f32, 56.0f32, 16.0f32)) {
+                state.rs_output_logic = (state.rs_output_logic + 1u8) % 3u8
+                changed = true
+            }
+        }
+    } else {
+        // Bottom-left resource channel swatch (0..15).
+        let ch_next: u8 = lg_channel_swatch(mut ctx, "card_channel", state.channel, marrow.rect(px + 6.0f32, py + 66.0f32, 20.0f32, 18.0f32))
+        if ch_next != state.channel {
+            state.channel = ch_next
+            changed = true
+        }
+
+        if state.mode == 0u8 {
+            // Insert: Priority (-4096..4096).
+            let pri_d: i64 = lg_stepper(mut ctx, th, "card_priority", "Pri", state.priority.to_i64(), px + 6.0f32, py + 40.0f32, 82.0f32)
+            if pri_d != 0i64 {
+                let np: i64 = lg_clamp_i64(state.priority.to_i64() + pri_d * unit_step, LG_MIN_PRIORITY.to_i64(), LG_MAX_PRIORITY.to_i64())
+                state.priority = np.to_i16()
+                changed = true
+            }
+            if state.card_kind == GUI_CARD_ENERGY {
+                let lim_d: i64 = lg_stepper(mut ctx, th, "card_insert_limit", "Lim%", state.insert_limit_pct.to_i64(), px + 92.0f32, py + 40.0f32, 78.0f32)
+                if lim_d != 0i64 {
+                    state.insert_limit_pct = lg_clamp_i64(state.insert_limit_pct.to_i64() + lim_d * unit_step, 0i64, 100i64).to_u8()
+                    changed = true
+                }
+            }
+        } else if state.mode == 1u8 {
+            // Extract: RR, Exact, Amount, Rate (+ Extract Limit % on Energy).
+            let rr_lbl: str = lg_rr_label(state.round_robin)
+            if kit_vanilla.mc_button(mut ctx, th, "card_rr", rr_lbl, true, marrow.rect(px + 6.0f32, py + 40.0f32, 46.0f32, 16.0f32)) {
+                state.round_robin = (state.round_robin + 1u8) % 3u8
+                changed = true
+            }
+            let ex_next: bool = kit_vanilla.mc_checkbox(mut ctx, th, "card_exact", "Ex", state.exact, px + 56.0f32, py + 40.0f32)
+            if ex_next != state.exact {
+                state.exact = ex_next
+                changed = true
+            }
+            let amt_d: i64 = lg_stepper(mut ctx, th, "card_amt", "Amt", state.extract_amt, px + 92.0f32, py + 40.0f32, 78.0f32)
+            if amt_d != 0i64 {
+                let max_a: i64 = card_max_extract_amt(state.card_kind, state.overclockers)
+                state.extract_amt = lg_clamp_i64(state.extract_amt + amt_d * step, 1i64, max_a)
+                changed = true
+            }
+            let rate_d: i64 = lg_stepper(mut ctx, th, "card_rate", "Tick", state.tick_speed.to_i64(), px + 92.0f32, py + 60.0f32, 78.0f32)
+            if rate_d != 0i64 {
+                let min_t: i64 = if state.card_kind == GUI_CARD_ENERGY { 1i64 } else { card_min_tick_speed(state.overclockers).to_i64() }
+                state.tick_speed = lg_clamp_i64(state.tick_speed.to_i64() + rate_d * unit_step, min_t, LG_MAX_TICK_SPEED.to_i64()).to_u16()
+                changed = true
+            }
+            if state.card_kind == GUI_CARD_ENERGY {
+                let exl_d: i64 = lg_stepper(mut ctx, th, "card_extract_limit", "Min%", state.extract_limit_pct.to_i64(), px + 30.0f32, py + 66.0f32, 58.0f32)
+                if exl_d != 0i64 {
+                    state.extract_limit_pct = lg_clamp_i64(state.extract_limit_pct.to_i64() + exl_d * unit_step, 0i64, 100i64).to_u8()
+                    changed = true
+                }
+            }
+        } else if state.mode == 2u8 {
+            // Stock: Regulate, Exact, Amount, Rate (+ Insert Limit % on Energy).
+            let reg_next: bool = kit_vanilla.mc_checkbox(mut ctx, th, "card_regulate", "Reg", state.regulate, px + 6.0f32, py + 40.0f32)
+            if reg_next != state.regulate {
+                state.regulate = reg_next
+                changed = true
+            }
+            let ex_next: bool = kit_vanilla.mc_checkbox(mut ctx, th, "card_exact", "Ex", state.exact, px + 52.0f32, py + 40.0f32)
+            if ex_next != state.exact {
+                state.exact = ex_next
+                changed = true
+            }
+            let amt_d: i64 = lg_stepper(mut ctx, th, "card_amt", "Amt", state.extract_amt, px + 92.0f32, py + 40.0f32, 78.0f32)
+            if amt_d != 0i64 {
+                let max_a: i64 = card_max_extract_amt(state.card_kind, state.overclockers)
+                state.extract_amt = lg_clamp_i64(state.extract_amt + amt_d * step, 1i64, max_a)
+                changed = true
+            }
+            let rate_d: i64 = lg_stepper(mut ctx, th, "card_rate", "Tick", state.tick_speed.to_i64(), px + 92.0f32, py + 60.0f32, 78.0f32)
+            if rate_d != 0i64 {
+                let min_t: i64 = if state.card_kind == GUI_CARD_ENERGY { 1i64 } else { card_min_tick_speed(state.overclockers).to_i64() }
+                state.tick_speed = lg_clamp_i64(state.tick_speed.to_i64() + rate_d * unit_step, min_t, LG_MAX_TICK_SPEED.to_i64()).to_u16()
+                changed = true
+            }
+            if state.card_kind == GUI_CARD_ENERGY {
+                let lim_d: i64 = lg_stepper(mut ctx, th, "card_insert_limit", "Lim%", state.insert_limit_pct.to_i64(), px + 30.0f32, py + 66.0f32, 58.0f32)
+                if lim_d != 0i64 {
+                    state.insert_limit_pct = lg_clamp_i64(state.insert_limit_pct.to_i64() + lim_d * unit_step, 0i64, 100i64).to_u8()
+                    changed = true
+                }
+            }
+        } else {
+            // Sensor: AND/OR, optional Exact, Rate (+ Insert Limit % on Energy).
+            let and_lbl: str = if state.and_mode { "AND" } else { "OR" }
+            if kit_vanilla.mc_button(mut ctx, th, "card_and_mode", and_lbl, true, marrow.rect(px + 6.0f32, py + 40.0f32, 38.0f32, 16.0f32)) {
+                state.and_mode = !state.and_mode
+                changed = true
+            }
+            if state.filter_kind == GUI_FILTER_COUNT || state.card_kind == GUI_CARD_ENERGY {
+                let ex_next: bool = kit_vanilla.mc_checkbox(mut ctx, th, "card_exact", "Ex", state.exact, px + 48.0f32, py + 40.0f32)
+                if ex_next != state.exact {
+                    state.exact = ex_next
+                    changed = true
+                }
+            }
+            let rate_d: i64 = lg_stepper(mut ctx, th, "card_rate", "Tick", state.tick_speed.to_i64(), px + 92.0f32, py + 40.0f32, 78.0f32)
+            if rate_d != 0i64 {
+                let min_t: i64 = if state.card_kind == GUI_CARD_ENERGY { 1i64 } else { card_min_tick_speed(state.overclockers).to_i64() }
+                state.tick_speed = lg_clamp_i64(state.tick_speed.to_i64() + rate_d * unit_step, min_t, LG_MAX_TICK_SPEED.to_i64()).to_u16()
+                changed = true
+            }
+            if state.card_kind == GUI_CARD_ENERGY {
+                let lim_d: i64 = lg_stepper(mut ctx, th, "card_insert_limit", "Lim%", state.insert_limit_pct.to_i64(), px + 92.0f32, py + 60.0f32, 78.0f32)
+                if lim_d != 0i64 {
+                    state.insert_limit_pct = lg_clamp_i64(state.insert_limit_pct.to_i64() + lim_d * unit_step, 0i64, 100i64).to_u8()
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Companion inline 5x3 filter tray when a Basic, Count, or Mod filter is seated.
+    let is_grid_filter: bool = state.filter_kind == GUI_FILTER_BASIC
+        || state.filter_kind == GUI_FILTER_COUNT
+        || state.filter_kind == GUI_FILTER_MOD
+    if state.show_inline_filter && card_supports_filter(state.card_kind) && is_grid_filter {
+        let fx: f32 = px + GUI_PANEL_W + 2.0f32
+        let fy: f32 = py + 12.0f32
+        kit_vanilla.container_panel(mut ctx, th, "card_inline_filter", "Filter", marrow.rect(fx, fy, 98.0f32, 96.0f32))
+        let allow_en: bool = state.filter_kind != GUI_FILTER_COUNT
+        let allow_lbl: str = if state.inline_allow || !allow_en { "Allow" } else { "Deny" }
+        if kit_vanilla.mc_button(mut ctx, th, "card_inline_allow", allow_lbl, allow_en, marrow.rect(fx + 4.0f32, fy + 76.0f32, 44.0f32, 16.0f32)) {
+            state.inline_allow = !state.inline_allow
+            changed = true
+        }
+        let nbt_en: bool = state.filter_kind == GUI_FILTER_BASIC || state.filter_kind == GUI_FILTER_COUNT
+        let nbt_lbl: str = if state.inline_match_nbt { "NBT:Y" } else { "NBT:N" }
+        if kit_vanilla.mc_button(mut ctx, th, "card_inline_nbt", nbt_lbl, nbt_en, marrow.rect(fx + 50.0f32, fy + 76.0f32, 44.0f32, 16.0f32)) {
+            state.inline_match_nbt = !state.inline_match_nbt
+            changed = true
+        }
+        let fi: u64 = 0u64
+        while fi < GUI_FILTER_SLOTS {
+            let col: f32 = (fi % 5u64).to_f32()
+            let row: f32 = (fi / 5u64).to_f32()
+            let sr: marrow.Rect = marrow.rect(fx + 4.0f32 + col * 18.0f32, fy + 17.0f32 + row * 18.0f32, 18.0f32, 18.0f32)
+            let ev: ui.SlotEvent = lg_ghost_slot(
+                mut ctx,
+                th,
+                lg_indexed_id("card_inline_slot_", fi),
+                state.inline_filter_slots[fi],
+                state.filter_kind == GUI_FILTER_COUNT,
+                sr,
+            )
+            if ev.clicked || ev.right_clicked {
+                action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: fi.to_u32(), flag: ev.right_clicked, delta: 0i64 }
+            }
+            fi += 1u64
+        }
+    }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 8.0f32, py + 92.0f32, inv_keys, inv_amounts)
+    if changed && action.kind == GuiActionKind.None {
+        GuiAction { kind: GuiActionKind.CardConfigChanged, index: 0u32, flag: false, delta: 0i64 }
+    } else {
+        action
+    }
+}
+
+/// Renders Screen Family 3: `FilterScreen` (`Basic`, `Count`, `Mod` `15`-slot grids at `176x166`,
+/// and `Tag`, `DataNbt` `11`-row recessed list wells at `200x254`).
+pub fn draw_filter_screen(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut state: FilterScreenState,
+    entries: [str],
+    inv_keys: [u64],
+    inv_amounts: [i64],
+) -> GuiAction {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let is_list: bool = state.filter_kind == GUI_FILTER_TAG || state.filter_kind == GUI_FILTER_NBT
+    let pw: f32 = if is_list { GUI_LIST_FILTER_W } else { GUI_PANEL_W }
+    let ph: f32 = if is_list { GUI_LIST_FILTER_H } else { GUI_COMPACT_H }
+    let (px, py): (f32, f32) = lg_center_panel(ctx, pw, ph)
+    let action: GuiAction = GuiAction.none()
+
+    if state.from_card {
+        let back_r: marrow.Rect = marrow.rect(px - 22.0f32, py + 4.0f32, 24.0f32, 18.0f32)
+        if kit_vanilla.mc_tab_side(mut ctx, th, "filter_back", "<--", false, back_r) {
+            action = GuiAction { kind: GuiActionKind.BackToCard, index: 0u32, flag: false, delta: 0i64 }
+        }
+    }
+
+    kit_vanilla.container_panel(mut ctx, th, "filter_panel", lg_filter_title(state.filter_kind), marrow.rect(px, py, pw, ph))
+
+    let allow_en: bool = state.filter_kind != GUI_FILTER_COUNT
+    if !allow_en {
+        state.allow_list = true
+    }
+    let allow_lbl: str = if state.allow_list { "Allow" } else { "Deny" }
+    if kit_vanilla.mc_button(mut ctx, th, "filter_allow", allow_lbl, allow_en, marrow.rect(px + 6.0f32, py + 18.0f32, 34.0f32, 16.0f32)) {
+        state.allow_list = !state.allow_list
+        action = GuiAction { kind: GuiActionKind.FilterFlagsChanged, index: 0u32, flag: state.allow_list, delta: 0i64 }
+    }
+
+    if !is_list {
+        let nbt_en: bool = state.filter_kind == GUI_FILTER_BASIC || state.filter_kind == GUI_FILTER_COUNT
+        if nbt_en {
+            let nbt_lbl: str = if state.match_nbt { "NBT:Y" } else { "NBT:N" }
+            if kit_vanilla.mc_button(mut ctx, th, "filter_match_nbt", nbt_lbl, true, marrow.rect(px + 6.0f32, py + 38.0f32, 34.0f32, 16.0f32)) {
+                state.match_nbt = !state.match_nbt
+                action = GuiAction { kind: GuiActionKind.FilterFlagsChanged, index: 1u32, flag: state.match_nbt, delta: 0i64 }
+            }
+        }
+
+        // 5x3 (15-slot) ghost resource grid.
+        let show_count: bool = state.filter_kind == GUI_FILTER_COUNT
+        let i: u64 = 0u64
+        while i < GUI_FILTER_SLOTS {
+            let col: f32 = (i % 5u64).to_f32()
+            let row: f32 = (i / 5u64).to_f32()
+            let sr: marrow.Rect = marrow.rect(px + 44.0f32 + col * 18.0f32, py + 18.0f32 + row * 18.0f32, 18.0f32, 18.0f32)
+            let ev: ui.SlotEvent = lg_ghost_slot(
+                mut ctx,
+                th,
+                lg_indexed_id("filter_slot_", i),
+                state.slots[i],
+                show_count,
+                sr,
+            )
+            if ev.clicked || ev.right_clicked {
+                action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: i.to_u32(), flag: ev.right_clicked, delta: 0i64 }
+            }
+            i += 1u64
+        }
+        kit_vanilla.mc_player_inventory(mut ctx, th, px + 8.0f32, py + 77.0f32, inv_keys, inv_amounts)
+        return action
+    }
+
+    // Tag / DataNbt list filter screen.
+    let insp_r: marrow.Rect = marrow.rect(px + 44.0f32, py + 17.0f32, 18.0f32, 18.0f32)
+    let insp_ev: ui.SlotEvent = lg_ghost_slot(mut ctx, th, "filter_inspect_slot", state.inspect_slot, false, insp_r)
+    if insp_ev.clicked || insp_ev.right_clicked {
+        action = GuiAction { kind: GuiActionKind.ClickFilterSlot, index: 15u32, flag: insp_ev.right_clicked, delta: 0i64 }
+    }
+
+    let total: u64 = entries.len()
+    let max_page: u32 = if total == 0u64 { 0u32 } else { ((total - 1u64) / GUI_FILTER_PAGE_ROWS).to_u32() }
+    if state.page > max_page {
+        state.page = max_page
+    }
+    let start: u64 = state.page.to_u64() * GUI_FILTER_PAGE_ROWS
+
+    let well_outer: marrow.Rect = marrow.rect(px + 8.0f32, py + 39.0f32, 174.0f32, 92.0f32)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well(mut ctx, th, "filter_list_well", well_outer)
+    let row_h: f32 = 8.0f32
+    let r_idx: u64 = 0u64
+    while r_idx < GUI_FILTER_PAGE_ROWS && start + r_idx < total {
+        let abs_idx: u64 = start + r_idx
+        let rr: marrow.Rect = marrow.rect(inner.x, inner.y + r_idx.to_f32() * row_h, inner.w, row_h)
+        let sel: bool = state.selected_idx == abs_idx.to_i32()
+        if kit_vanilla.mc_list_row(mut ctx, th, lg_indexed_id("filter_row_", r_idx), entries[abs_idx], sel, rr) {
+            state.selected_idx = abs_idx.to_i32()
+        }
+        r_idx += 1u64
+    }
+
+    let view_h: f32 = GUI_FILTER_PAGE_ROWS.to_f32() * row_h
+    let content_h: f32 = if total.to_f32() * row_h > view_h { total.to_f32() * row_h } else { view_h }
+    let scroll_y: f32 = start.to_f32() * row_h
+    kit_vanilla.mc_scrollbar(mut ctx, th, marrow.rect(px + 184.0f32, py + 39.0f32, 8.0f32, 92.0f32), view_h, content_h, scroll_y)
+
+    let ph_txt: str = if state.filter_kind == GUI_FILTER_TAG { "#namespace:tag" } else { "key=value" }
+    state.input_text = ui.input_placeholder(mut ctx, "filter_entry_input", state.input_text, ph_txt, marrow.rect(px + 8.0f32, py + 135.0f32, 108.0f32, 16.0f32))
+
+    if kit_vanilla.mc_button(mut ctx, th, "filter_add", "+", true, marrow.rect(px + 118.0f32, py + 135.0f32, 14.0f32, 16.0f32)) {
+        action = GuiAction { kind: GuiActionKind.FilterAddEntry, index: 0u32, flag: false, delta: 0i64 }
+    }
+    let has_sel: bool = state.selected_idx >= 0i32 && state.selected_idx.to_u64() < total
+    if kit_vanilla.mc_button(mut ctx, th, "filter_remove", "-", has_sel, marrow.rect(px + 133.0f32, py + 135.0f32, 14.0f32, 16.0f32)) {
+        action = GuiAction { kind: GuiActionKind.FilterRemoveEntry, index: state.selected_idx.to_u32(), flag: false, delta: 0i64 }
+    }
+    if kit_vanilla.mc_button(mut ctx, th, "filter_clear", "Clr", total > 0u64, marrow.rect(px + 148.0f32, py + 135.0f32, 20.0f32, 16.0f32)) {
+        state.selected_idx = -1i32
+        state.page = 0u32
+        action = GuiAction { kind: GuiActionKind.FilterClearEntries, index: 0u32, flag: false, delta: 0i64 }
+    }
+    if kit_vanilla.mc_button(mut ctx, th, "filter_prev_page", "<", state.page > 0u32, marrow.rect(px + 169.0f32, py + 135.0f32, 11.0f32, 16.0f32)) {
+        state.page -= 1u32
+    }
+    if kit_vanilla.mc_button(mut ctx, th, "filter_next_page", ">", state.page < max_page, marrow.rect(px + 181.0f32, py + 135.0f32, 11.0f32, 16.0f32)) {
+        state.page += 1u32
+    }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 19.0f32, py + 160.0f32, inv_keys, inv_amounts)
+    action
+}
+
+/// Renders Screen Family 4: standalone `CardHolderScreen` (`176x166`, `5x3` storage well,
+/// physical `[Auto: ON/OFF]` toggle button, and `9x4` player inventory).
+pub fn draw_holder_screen(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut state: HolderScreenState,
+    inv_keys: [u64],
+    inv_amounts: [i64],
+) -> GuiAction {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let (px, py): (f32, f32) = lg_center_panel(ctx, GUI_PANEL_W, GUI_COMPACT_H)
+    let action: GuiAction = GuiAction.none()
+
+    kit_vanilla.container_panel(mut ctx, th, "holder_panel", "Card Holder", marrow.rect(px, py, GUI_PANEL_W, GUI_COMPACT_H))
+
+    let i: u64 = 0u64
+    while i < GUI_HOLDER_SLOTS {
+        let col: f32 = (i % 5u64).to_f32()
+        let row: f32 = (i / 5u64).to_f32()
+        let sr: marrow.Rect = marrow.rect(px + 44.0f32 + col * 18.0f32, py + 17.0f32 + row * 18.0f32, 18.0f32, 18.0f32)
+        let ev: ui.SlotEvent = kit_vanilla.mc_slot(
+            mut ctx,
+            th,
+            lg_indexed_id("holder_slot_", i),
+            state.slots[i].item_key,
+            state.slots[i].amount,
+            -1.0f32,
+            0.0f32,
+            sr,
+        )
+        if ev.clicked || ev.right_clicked {
+            action = GuiAction { kind: GuiActionKind.ClickHolderSlot, index: i.to_u32(), flag: ev.right_clicked, delta: 0i64 }
+        }
+        i += 1u64
+    }
+
+    let auto_lbl: str = if state.auto_pickup { "ON" } else { "OFF" }
+    ui.draw_rich_text(mut ctx, "Auto", px + 140.0f32, py + 24.0f32, 1.0f32, th.tokens.text_primary, (th.tokens.text_shadow & 0xFFu32) != 0u32)
+    if kit_vanilla.mc_button(mut ctx, th, "holder_auto_pickup", auto_lbl, true, marrow.rect(px + 138.0f32, py + 34.0f32, 30.0f32, 18.0f32)) {
+        state.auto_pickup = !state.auto_pickup
+        action = GuiAction { kind: GuiActionKind.ToggleHolderAutoPickup, index: 0u32, flag: state.auto_pickup, delta: 0i64 }
+    }
+
+    kit_vanilla.mc_player_inventory(mut ctx, th, px + 8.0f32, py + 77.0f32, inv_keys, inv_amounts)
+    action
+}
+
+/// Renders Screen Family 5: `ConnectorScreen` and `LaserNodeSettingsScreen` (`176x181`,
+/// 5 notched Minecraft sliders `R/G/B/A/Wrench`, hex input, dual beam alpha preview well,
+/// `Apply`/`Default` buttons, and connector link/partner footer with `Unlink`).
+pub fn draw_connector_screen(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    mut state: ConnectorScreenState,
+) -> GuiAction {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let (px, py): (f32, f32) = lg_center_panel(ctx, GUI_PANEL_W, GUI_PANEL_H)
+    let action: GuiAction = GuiAction.none()
+
+    if state.from_node {
+        let back_r: marrow.Rect = marrow.rect(px - 22.0f32, py + 4.0f32, 24.0f32, 18.0f32)
+        if kit_vanilla.mc_tab_side(mut ctx, th, "conn_back", "<--", false, back_r) {
+            action = GuiAction { kind: GuiActionKind.BackToNode, index: 0u32, flag: false, delta: 0i64 }
+        }
+    }
+
+    let title: str = if state.is_connector {
+        if state.is_advanced { "Adv. Connector" } else { "Laser Connector" }
+    } else {
+        "Node Settings"
+    }
+    kit_vanilla.container_panel(mut ctx, th, "conn_panel", title, marrow.rect(px, py, GUI_PANEL_W, GUI_PANEL_H))
+
+    let nr: f32 = ui.slider(mut ctx, "conn_slider_r", "R", state.red.to_f32(), 0.0f32, 255.0f32, marrow.rect(px + 8.0f32, py + 20.0f32, 114.0f32, 15.0f32))
+    let ng: f32 = ui.slider(mut ctx, "conn_slider_g", "G", state.green.to_f32(), 0.0f32, 255.0f32, marrow.rect(px + 8.0f32, py + 38.0f32, 114.0f32, 15.0f32))
+    let nb: f32 = ui.slider(mut ctx, "conn_slider_b", "B", state.blue.to_f32(), 0.0f32, 255.0f32, marrow.rect(px + 8.0f32, py + 56.0f32, 114.0f32, 15.0f32))
+    let na: f32 = ui.slider(mut ctx, "conn_slider_a", "A", state.alpha.to_f32(), 0.0f32, 255.0f32, marrow.rect(px + 8.0f32, py + 74.0f32, 114.0f32, 15.0f32))
+    let nw: f32 = ui.slider(mut ctx, "conn_slider_w", "W", state.wrench_alpha.to_f32(), 0.0f32, 255.0f32, marrow.rect(px + 8.0f32, py + 92.0f32, 114.0f32, 15.0f32))
+    state.red = lg_round_u8(nr)
+    state.green = lg_round_u8(ng)
+    state.blue = lg_round_u8(nb)
+    state.alpha = lg_round_u8(na)
+    state.wrench_alpha = lg_round_u8(nw)
+
+    // Live recessed beam preview well: left = normal alpha, right = wrench-held alpha.
+    let prev_r: marrow.Rect = marrow.rect(px + 128.0f32, py + 20.0f32, 40.0f32, 87.0f32)
+    ui.rect_fill(mut ctx, prev_r, LG_PREVIEW_BG, 0u8)
+    let base_rgba: u32 = state.rgba()
+    let norm_a: u8 = effective_beam_alpha(base_rgba, state.wrench_alpha, false)
+    let wr_a: u8 = effective_beam_alpha(base_rgba, state.wrench_alpha, true)
+    let rgb_hi: u32 = base_rgba & 0xFFFFFF00u32
+    ui.rect_fill(mut ctx, marrow.rect(px + 130.0f32, py + 22.0f32, 18.0f32, 83.0f32), rgb_hi | norm_a.to_u32(), 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(px + 148.0f32, py + 22.0f32, 18.0f32, 83.0f32), rgb_hi | wr_a.to_u32(), 0u8)
+    ui.rect_fill(mut ctx, marrow.rect(px + 147.0f32, py + 22.0f32, 1.0f32, 83.0f32), LG_PREVIEW_DIV, 0u8)
+    ui.rect_border(mut ctx, prev_r, LG_SWATCH_BORDER, 0u8, 1u8)
+
+    state.hex_input = ui.input_placeholder(mut ctx, "conn_hex_input", state.hex_input, "#RRGGBBAA", marrow.rect(px + 8.0f32, py + 112.0f32, 82.0f32, 16.0f32))
+
+    if kit_vanilla.mc_button(mut ctx, th, "conn_apply", "Apply", true, marrow.rect(px + 94.0f32, py + 112.0f32, 36.0f32, 16.0f32)) {
+        action = GuiAction { kind: GuiActionKind.ApplyColor, index: base_rgba, flag: false, delta: 0i64 }
+    }
+    if kit_vanilla.mc_button(mut ctx, th, "conn_default", "Reset", true, marrow.rect(px + 133.0f32, py + 112.0f32, 35.0f32, 16.0f32)) {
+        state.red = 255u8
+        state.green = 32u8
+        state.blue = 32u8
+        state.alpha = 255u8
+        state.wrench_alpha = 0u8
+        state.hex_input = "#FF2020FF"
+        action = GuiAction { kind: GuiActionKind.ResetColor, index: BEAM_DEFAULT_RED_RGBA, flag: false, delta: 0i64 }
+    }
+
+    if state.is_connector {
+        let shadow: bool = (th.tokens.text_shadow & 0xFFu32) != 0u32
+        let link_txt: str = lg_format_links(state.local_link_count)
+        ui.draw_rich_text(mut ctx, link_txt, px + 8.0f32, py + 134.0f32, 1.0f32, th.tokens.text_primary, shadow)
+        ui.record_text_node(mut ctx, "conn_link_status", link_txt, marrow.rect(px + 8.0f32, py + 134.0f32, 160.0f32, 10.0f32))
+
+        if state.is_advanced {
+            let part_txt: str = if state.has_partner {
+                lg_format_partner(state.partner_dim, state.partner_x, state.partner_y, state.partner_z)
+            } else {
+                "Unlinked"
+            }
+            ui.draw_rich_text(mut ctx, part_txt, px + 8.0f32, py + 146.0f32, 1.0f32, th.tokens.text_secondary, shadow)
+            ui.record_text_node(mut ctx, "conn_partner_status", part_txt, marrow.rect(px + 8.0f32, py + 146.0f32, 160.0f32, 10.0f32))
+
+            if kit_vanilla.mc_button(mut ctx, th, "conn_unlink", "Unlink Partner", state.has_partner, marrow.rect(px + 8.0f32, py + 158.0f32, 160.0f32, 16.0f32)) {
+                state.has_partner = false
+                action = GuiAction { kind: GuiActionKind.UnlinkPartner, index: 0u32, flag: false, delta: 0i64 }
+            }
+        }
+    }
+    action
+}
+
+/// Renders the sharp-cornered translucent HUD plate below the crosshair when inspecting
+/// a paired `LaserConnectorAdv` while holding `LaserWrench`.
+pub fn draw_wrench_hud_plate(
+    mut ctx: ui.UiContext,
+    partner_dim: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    ui.set_owner_mod(mut ctx, LG_MOD_ID)
+    let line: str = lg_format_partner(partner_dim, x, y, z)
+    let tw: f32 = ui.measure_text(line, 1.0f32)
+    let pw: f32 = kit_vanilla.snap_px(tw + 12.0f32)
+    let ph: f32 = 16.0f32
+    let px: f32 = kit_vanilla.snap_px((ctx.width.to_f32() - pw) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px(ctx.height.to_f32() * 0.5f32 + 16.0f32)
+    let plate: marrow.Rect = marrow.rect(px, py, pw, ph)
+    ui.hud_plate(mut ctx, plate)
+    ui.draw_text_shadow(mut ctx, line, px + 6.0f32, py + 4.0f32, 1.0f32, LG_WHITE)
+    ui.record_text_node(mut ctx, "wrench_partner_hud", line, plate)
+}
+
+priv fn lg_center_panel(ctx: ui.UiContext, w: f32, h: f32) -> (f32, f32) {
+    let px: f32 = kit_vanilla.snap_px((ctx.width.to_f32() - w) * 0.5f32)
+    let py: f32 = kit_vanilla.snap_px((ctx.height.to_f32() - h) * 0.5f32)
+    (px, py)
+}
+
+priv fn lg_round_u8(v: f32) -> u8 {
+    let c: f32 = math.clamp_f32(std.f32.round(v), 0.0f32, 255.0f32)
+    c.to_u8()
+}
+
+priv fn lg_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn lg_rs_to_kit(spec_mode: u8) -> u8 {
+    if spec_mode == 1u8 {
+        kit_vanilla.REDSTONE_LOW
+    } else if spec_mode == 2u8 {
+        kit_vanilla.REDSTONE_HIGH
+    } else {
+        kit_vanilla.REDSTONE_IGNORE
+    }
+}
+
+priv fn lg_rs_from_kit(kit_mode: u8) -> u8 {
+    if kit_mode == kit_vanilla.REDSTONE_LOW {
+        1u8
+    } else if kit_mode == kit_vanilla.REDSTONE_HIGH {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+priv fn lg_channel_swatch(mut ctx: ui.UiContext, id: str, channel: u8, r: marrow.Rect) -> u8 {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    let cur: u8 = channel & 15u8
+    let hovered: bool = ui.is_hovered(ctx, sr)
+    let next: u8 = if hovered && ctx.mouse_right_clicked {
+        (cur + 15u8) & 15u8
+    } else if hovered && ctx.mouse_clicked {
+        (cur + 1u8) & 15u8
+    } else {
+        cur
+    }
+    let fill: u32 = channel_beam_rgba(next)
+    ui.rect_fill(mut ctx, sr, fill, 0u8)
+    ui.rect_border(mut ctx, sr, if hovered { LG_WHITE } else { LG_SWATCH_BORDER }, 0u8, 1u8)
+    let lbl: str = lg_u64_str(next.to_u64())
+    let tw: f32 = ui.measure_text(lbl, 1.0f32)
+    let tx: f32 = kit_vanilla.snap_px(sr.x + (sr.w - tw) * 0.5f32)
+    let ty: f32 = kit_vanilla.snap_px(sr.y + (sr.h - ui.FONT_CAP_H) * 0.5f32)
+    let r_ch: u32 = (fill >> 24u32) & 0xFFu32
+    let g_ch: u32 = (fill >> 16u32) & 0xFFu32
+    let b_ch: u32 = (fill >> 8u32) & 0xFFu32
+    let luma: u32 = r_ch * 3u32 + g_ch * 6u32 + b_ch
+    let ink: u32 = if luma > 1600u32 { LG_BLACK } else { LG_WHITE }
+    ui.draw_text_shadow(mut ctx, lbl, tx, ty, 1.0f32, ink)
+    lg_push_node(mut ctx, id, marrow.UiRole.Button, lbl, next.to_f32(), false, sr)
+    next
+}
+
+priv fn lg_stepper(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    label: str,
+    val: i64,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> i64 {
+    let sx: f32 = kit_vanilla.snap_px(x)
+    let sy: f32 = kit_vanilla.snap_px(y)
+    let sw: f32 = kit_vanilla.snap_px(w)
+    let btn_w: f32 = 12.0f32
+    let dec_id: str = lg_concat(prefix, "_dec")
+    let inc_id: str = lg_concat(prefix, "_inc")
+    let val_id: str = lg_concat(prefix, "_val")
+    let delta: i64 = 0i64
+    if kit_vanilla.mc_button(mut ctx, th, dec_id, "-", true, marrow.rect(sx, sy, btn_w, 16.0f32)) {
+        delta = -1i64
+    }
+    let mid_w: f32 = if sw > btn_w * 2.0f32 { sw - btn_w * 2.0f32 } else { 8.0f32 }
+    let mid_r: marrow.Rect = marrow.rect(sx + btn_w, sy, mid_w, 16.0f32)
+    ui.rect_fill(mut ctx, mid_r, th.tokens.surface_1, 0u8)
+    ui.rect_border(mut ctx, mid_r, LG_SWATCH_BORDER, 0u8, 1u8)
+    let txt: str = lg_format_kv_i64(label, val)
+    let shown: str = ui.truncate_text(txt, mid_w - 2.0f32, 1.0f32)
+    let shadow: bool = (th.tokens.text_shadow & 0xFFu32) != 0u32
+    ui.draw_rich_text(mut ctx, shown, mid_r.x + 2.0f32, mid_r.y + 4.0f32, 1.0f32, th.tokens.text_primary, shadow)
+    ui.record_text_node(mut ctx, val_id, txt, mid_r)
+    if kit_vanilla.mc_button(mut ctx, th, inc_id, "+", true, marrow.rect(sx + btn_w + mid_w, sy, btn_w, 16.0f32)) {
+        delta = 1i64
+    }
+    delta
+}
+
+priv fn lg_ghost_slot(
+    mut ctx: ui.UiContext,
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    item: GuiSlotItem,
+    show_count: bool,
+    r: marrow.Rect,
+) -> ui.SlotEvent {
+    let sr: marrow.Rect = kit_vanilla.snap_rect(r)
+    let display_amt: i64 = if item.item_key != 0u64 { 1i64 } else { 0i64 }
+    let ev: ui.SlotEvent = kit_vanilla.mc_slot(mut ctx, th, id, item.item_key, display_amt, -1.0f32, 0.0f32, sr)
+    if item.item_key != 0u64 {
+        ui.rect_fill(mut ctx, marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32), LG_GHOST_TINT, 0u8)
+        if show_count {
+            let badge: str = ui.truncate_text(lg_format_count(item.amount, item.is_mb), sr.w - 2.0f32, 1.0f32)
+            ui.draw_text_shadow(mut ctx, badge, sr.x + 2.0f32, sr.y + 9.0f32, 1.0f32, LG_WHITE)
+        }
+    }
+    ev
+}
+
+priv fn lg_push_node(
+    mut ctx: ui.UiContext,
+    id: str,
+    role: marrow.UiRole,
+    label: str,
+    value: f32,
+    checked: bool,
+    bounds: marrow.Rect,
+) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctx.owner_mod.len() + id.len() + 5u64)
+    if ctx.owner_mod.len() > 0u64 {
+        b.push_str("mod:")
+        b.push_str(ctx.owner_mod)
+        b.push_byte('/')
+    }
+    b.push_str(id)
+    let full_id: str = lg_finish_utf8(move b)
+    ctx.nodes.push(ui.UiNode {
+        id: full_id,
+        role,
+        owner_mod: ctx.owner_mod.clone(),
+        label: label.clone(),
+        value,
+        checked,
+        enabled: true,
+        focused: false,
+        visible: bounds.w > 0.0f32 && bounds.h > 0.0f32,
+        bounds,
+    })
+}
+
+priv fn lg_finish_utf8(move b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn lg_concat(a: str, c: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + c.len())
+    b.push_str(a)
+    b.push_str(c)
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_indexed_id(prefix: str, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 8u64)
+    b.push_str(prefix)
+    b.push_u64(idx)
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_u64_str(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    b.push_u64(v)
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        b.push_byte('-')
+        let mag: u64 = (0i64 - (v + 1i64)).to_u64() + 1u64
+        b.push_u64(mag)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn lg_format_kv_i64(label: str, v: i64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(label.len() + 20u64)
+    b.push_str(label)
+    b.push_byte(':')
+    lg_push_i64(mut b, v)
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_format_count(amount: i64, is_mb: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let safe: i64 = if amount < 0i64 { 0i64 } else { amount }
+    if is_mb && safe >= 1000i64 {
+        b.push_u64((safe / 1000i64).to_u64())
+        b.push_byte('B')
+    } else {
+        b.push_u64(safe.to_u64())
+        if is_mb {
+            b.push_str("m")
+        }
+    }
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_format_links(count: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(count.to_u64())
+    b.push_str(" links (< 8m)")
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_format_partner(dim: str, x: i32, y: i32, z: i32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dim.len() + 32u64)
+    b.push_str(dim)
+    b.push_str(": [")
+    lg_push_i64(mut b, x.to_i64())
+    b.push_str(", ")
+    lg_push_i64(mut b, y.to_i64())
+    b.push_str(", ")
+    lg_push_i64(mut b, z.to_i64())
+    b.push_byte(']')
+    lg_finish_utf8(move b)
+}
+
+priv fn lg_face_short(face: u8) -> str {
+    match face {
+        0u8 => "D",
+        1u8 => "U",
+        2u8 => "N",
+        3u8 => "S",
+        4u8 => "W",
+        _ => "E",
+    }
+}
+
+priv fn lg_face_name(face: u8) -> str {
+    match face {
+        0u8 => "Down",
+        1u8 => "Up",
+        2u8 => "North",
+        3u8 => "South",
+        4u8 => "West",
+        _ => "East",
+    }
+}
+
+priv fn lg_sneaky_short(face: i8) -> str {
+    if face < 0i8 || face > 5i8 { "-" } else { lg_face_short(face.to_u8()) }
+}
+
+priv fn lg_card_title(kind: u8) -> str {
+    match kind {
+        1u8 => "Item Card",
+        2u8 => "Fluid Card",
+        3u8 => "Energy Card",
+        4u8 => "Redstone Card",
+        5u8 => "Chemical Card",
+        _ => "Card",
+    }
+}
+
+priv fn lg_card_mode_label(kind: u8, mode: u8) -> str {
+    if kind == GUI_CARD_REDSTONE {
+        if mode == 1u8 { "Output" } else { "Input" }
+    } else if mode == 1u8 {
+        "Extract"
+    } else if mode == 2u8 {
+        "Stock"
+    } else if mode == 3u8 {
+        "Sensor"
+    } else {
+        "Insert"
+    }
+}
+
+priv fn lg_rr_label(rr: u8) -> str {
+    if rr == 1u8 {
+        "RR:On"
+    } else if rr == 2u8 {
+        "RR:Enf"
+    } else {
+        "RR:Off"
+    }
+}
+
+priv fn lg_rs_logic_label(logic: u8) -> str {
+    if logic == 1u8 {
+        "Comp"
+    } else if logic == 2u8 {
+        "Invert"
+    } else {
+        "Normal"
+    }
+}
+
+priv fn lg_filter_title(kind: u8) -> str {
+    match kind {
+        1u8 => "Basic Filter",
+        2u8 => "Counting Filter",
+        3u8 => "Tag Filter",
+        4u8 => "Mod Filter",
+        5u8 => "Data Filter",
+        _ => "Filter",
+    }
+}
