@@ -192,7 +192,7 @@ priv fn cmd_abi_gen(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------
-// `marrow build-host [--out-dir <path>] [--root <path>] [--skip-agent17]`
+// `marrow build-host [--out-dir <path>] [--root <path>]`
 // ---------------------------------------------------------------------------
 
 /// Ordered host build script plan selected by `select_host_build_scripts`.
@@ -205,7 +205,10 @@ pub struct HostBuildPlan {
     pub artifact_jars: Vec<str>
 }
 
-/// Selects the host build script sequence from detected script presence flags.
+/// Selects the unified `host/src/build-core.{ps1,sh}` build script plan.
+///
+/// The trailing legacy flags (`has_host_build`, `has_agent17_build`, `skip_agent17`)
+/// are retained for signature compatibility and ignored.
 pub fn select_host_build_scripts(
     win: bool,
     has_build_core: bool,
@@ -213,28 +216,19 @@ pub fn select_host_build_scripts(
     has_agent17_build: bool,
     skip_agent17: bool,
 ) -> HostBuildPlan {
+    let _legacy_ignored: bool = has_host_build || has_agent17_build || skip_agent17
     let scripts: Vec<str> = Vec.new<str>()
     let jars: Vec<str> = Vec.new<str>()
     let ext: str = if win { "ps1" } else { "sh" }
     if has_build_core {
         scripts.push("host/src/build-core.${ext}")
-        jars.push("host/build/marrow-bridge.jar")
-        jars.push("host/build/marrow-agent.jar")
+        jars.push("host/build/marrow-bridge-core.jar")
+        jars.push("host/build/marrow-agent-core.jar")
         return HostBuildPlan {
             unified_core: true
             scripts: move scripts
             artifact_jars: move jars
         }
-    }
-    if has_host_build {
-        scripts.push("host/build.${ext}")
-        jars.push("host/build/marrow-bridge.jar")
-        jars.push("host/build/marrow-agent.jar")
-    }
-    if win && has_agent17_build && !skip_agent17 {
-        scripts.push("host/agent17/build.ps1")
-        jars.push("host/agent17/build/marrow-bridge17.jar")
-        jars.push("host/agent17/build/marrow-agent17.jar")
     }
     HostBuildPlan {
         unified_core: false
@@ -261,13 +255,12 @@ priv fn find_shell_for_host_script(win: bool) -> str needs { std.sys.Env, std.sy
 }
 
 priv fn print_build_host_usage() needs { std.sys.Stdio } {
-    out_line("usage: marrow build-host [--out-dir <path>] [--root <path>] [--skip-agent17]")
+    out_line("usage: marrow build-host [--out-dir <path>] [--root <path>]")
 }
 
 priv fn cmd_build_host(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let out_dir: str = ""
     let root: str = "."
-    let skip_agent17: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -281,8 +274,6 @@ priv fn cmd_build_host(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
         } else if a == "--root" && i + 1u64 < args.len() {
             i += 1u64
             root = args[i].clone()
-        } else if a == "--skip-agent17" {
-            skip_agent17 = true
         } else {
             err_line("error: unknown argument: ${a}")
             print_build_host_usage()
@@ -303,12 +294,10 @@ priv fn cmd_build_host(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, 
     let win: bool = is_win()
     let ext: str = if win { "ps1" } else { "sh" }
     let has_core: bool = fs_exists(pjoin(root, "host/src/build-core.${ext}"))
-    let has_host: bool = fs_exists(pjoin(root, "host/build.${ext}"))
-    let has_a17: bool = win && fs_exists(pjoin(root, "host/agent17/build.ps1"))
-    let plan: HostBuildPlan = select_host_build_scripts(win, has_core, has_host, has_a17, skip_agent17)
+    let plan: HostBuildPlan = select_host_build_scripts(win, has_core, false, false, true)
 
     if plan.scripts.len() == 0u64 {
-        err_line("error: no host build script found under ${root}/host (expected host/src/build-core.${ext} or host/build.${ext})")
+        err_line("error: no host build script found under ${root}/host (expected host/src/build-core.${ext})")
         return 1u8
     }
 
@@ -428,22 +417,26 @@ test "cli_build_host_script_selection" {
     let win_core: HostBuildPlan = select_host_build_scripts(true, true, true, true, false)
     assert win_core.unified_core
     assert win_core.scripts.len() == 1u64 && win_core.scripts[0u64] == "host/src/build-core.ps1"
+    assert win_core.artifact_jars.len() == 2u64
+    assert win_core.artifact_jars[0u64] == "host/build/marrow-bridge-core.jar"
+    assert win_core.artifact_jars[1u64] == "host/build/marrow-agent-core.jar"
 
     let unix_core: HostBuildPlan = select_host_build_scripts(false, true, true, false, false)
     assert unix_core.unified_core
     assert unix_core.scripts.len() == 1u64 && unix_core.scripts[0u64] == "host/src/build-core.sh"
+    assert unix_core.artifact_jars.len() == 2u64
+    assert unix_core.artifact_jars[0u64] == "host/build/marrow-bridge-core.jar"
+    assert unix_core.artifact_jars[1u64] == "host/build/marrow-agent-core.jar"
 
-    let win_legacy: HostBuildPlan = select_host_build_scripts(true, false, true, true, false)
-    assert !win_legacy.unified_core
-    assert win_legacy.scripts.len() == 2u64
-    assert win_legacy.scripts[0u64] == "host/build.ps1"
-    assert win_legacy.scripts[1u64] == "host/agent17/build.ps1"
+    let win_no_core: HostBuildPlan = select_host_build_scripts(true, false, true, true, false)
+    assert !win_no_core.unified_core
+    assert win_no_core.scripts.len() == 0u64
+    assert win_no_core.artifact_jars.len() == 0u64
 
-    let win_skip: HostBuildPlan = select_host_build_scripts(true, false, true, true, true)
-    assert win_skip.scripts.len() == 1u64 && win_skip.scripts[0u64] == "host/build.ps1"
-
-    let unix_legacy: HostBuildPlan = select_host_build_scripts(false, false, true, true, false)
-    assert unix_legacy.scripts.len() == 1u64 && unix_legacy.scripts[0u64] == "host/build.sh"
+    let unix_no_core: HostBuildPlan = select_host_build_scripts(false, false, true, true, false)
+    assert !unix_no_core.unified_core
+    assert unix_no_core.scripts.len() == 0u64
+    assert unix_no_core.artifact_jars.len() == 0u64
 
     let missing: HostBuildPlan = select_host_build_scripts(true, false, false, false, false)
     assert missing.scripts.len() == 0u64
