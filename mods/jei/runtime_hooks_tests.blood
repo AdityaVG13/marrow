@@ -1371,3 +1371,99 @@ test "jei_runtime_on_net_c2s_transfer_rejects_trailing_bytes" {
     // Truncated packet is rejected with .None.
     assert on_net_c2s_transfer(st, exact.view_of()[0u64..exact.len() - 1u64], mut sess, grid, true).is_none()
 }
+
+priv fn jh_test_encode_ghost_exact(pkt: net.GhostSetC2s) -> (bool, Vec<u8>) {
+    match jei_encode_ghost_set_packet(pkt) {
+        .Ok(v) => (true, v)
+        .Err(_) => (false, Vec.new<u8>())
+    }
+}
+
+test "jei_runtime_on_net_c2s_ghost_rejects_trailing_bytes" {
+    let sess: storage.ContainerSession = storage.ContainerSession.new(7u64, 1u32, 0i32, 0i32, 64i32, 0i32)
+    let ghost_slot: u16 = storage.ContainerSession.add_slot(mut sess, .GhostFilter, 3u8, 0i16, 0i16, 64i32, 0u64)
+    let k_item: u64 = content.CanonicalKey.item("minecraft", "iron_ingot").id_hash
+    let pkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 7u64
+        screen_id: 1u32
+        screen_rev: sess.screen_rev
+        slot_id: ghost_slot
+        item_hash: k_item
+        count: 16i32
+        meta_id: 0x1234u32
+    }
+    let (enc_ok, exact): (bool, Vec<u8>) = jh_test_encode_ghost_exact(pkt)
+    assert enc_ok
+    assert exact.len() > 0u64
+
+    // Trailing byte is rejected with .None and leaves the ghost slot unchanged.
+    let trail: Vec<u8> = exact.clone()
+    trail.push(0x00u8)
+    assert on_net_c2s_ghost(trail.view_of(), mut sess, true).is_none()
+    assert storage.ContainerSession.get_slot(sess, ghost_slot).item_hash == 0u64
+
+    // Truncated packet is rejected with .None and leaves the ghost slot unchanged.
+    assert on_net_c2s_ghost(exact.view_of()[0u64..exact.len() - 1u64], mut sess, true).is_none()
+    assert storage.ContainerSession.get_slot(sess, ghost_slot).item_hash == 0u64
+
+    // Exact-length packet decodes and populates the ghost slot.
+    assert on_net_c2s_ghost(exact.view_of(), mut sess, true) is .Some(_)
+    let got: storage.SlotStack = storage.ContainerSession.get_slot(sess, ghost_slot)
+    assert got.item_hash == k_item && got.count == 16i32 && got.meta_id == 0x1234u32
+}
+
+test "jei_hooks_on_net_c2s_ghost_rejects_trailing_bytes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 2.0f64 })
+
+    let k_item: u64 = content.CanonicalKey.item("minecraft", "iron_ingot").id_hash
+    let pkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 7u64
+        screen_id: 1u32
+        screen_rev: 2u32
+        slot_id: 0u16
+        item_hash: k_item
+        count: 8i32
+        meta_id: 0x5678u32
+    }
+    let (enc_ok, exact): (bool, Vec<u8>) = jh_test_encode_ghost_exact(pkt)
+    assert enc_ok
+    assert exact.len() > 0u64
+
+    let trail: Vec<u8> = exact.clone()
+    trail.push(0x00u8)
+    let ch_ghost: u64 = marrow.channel_hash(GHOST_SET_CHANNEL)
+    let saved: [u8; 64] = [0u8; 64]
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+        let auth_blob: [u8; 4] = jei_encode_net_auth(JeiNetAuth {
+            can_reach: true
+            sender_is_op: false
+            cheat_enabled: false
+        })
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_AUTH, auth_blob)
+
+        // Trailing byte is rejected and does not overwrite saved ghost state.
+        marrow.sim_push_packet(sim, ch_ghost, 7u32, trail.view_of())
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 0u32
+        assert marrow.Save.load_blob(JEI_SAVE_KEY_C2S_GHOST, mut saved) <= 0i64
+
+        // Truncated packet is rejected and does not overwrite saved ghost state.
+        marrow.sim_push_packet(sim, ch_ghost, 7u32, exact.view_of()[0u64..exact.len() - 1u64])
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 0u32
+        assert marrow.Save.load_blob(JEI_SAVE_KEY_C2S_GHOST, mut saved) <= 0i64
+
+        // Exact-length packet is accepted and persisted verbatim.
+        marrow.sim_push_packet(sim, ch_ghost, 7u32, exact.view_of())
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 1u32
+        assert marrow.Save.load_blob(JEI_SAVE_KEY_C2S_GHOST, mut saved) == exact.len().to_i64()
+
+        reset_jei_live_state()
+    }
+}
