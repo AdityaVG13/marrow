@@ -1,0 +1,1683 @@
+namespace chunk
+
+// Sodium-class, zero-allocation, parallel-safe pure-Blood `18x18x18` padded chunk
+// section mesher and 36-bit symmetric `u64` CaveGraph BFS visibility builder.
+//
+// Reuses canonical section dimensions, face indices, `SpriteRect`, `compute_corner_ao`,
+// `should_flip_ao`, and `baked_face_shade_permille` from `chunk`, plus `prim` face bits
+// and little-endian byte writers. Keeps `caps: []` and zero shared mutable state so
+// worker threads can mesh disjoint sections concurrently using thread-local
+// `MesherScratch` instances.
+
+/// `PaddedSection18.flags` bit 0: opaque full `1x1x1` cube (culls adjacent faces,
+/// blocks CaveGraph visibility, and occludes AO/light).
+pub const VOXEL_FLAG_OPAQUE_FULL: u8 = 1u8 << 0u8
+
+/// `PaddedSection18.flags` bit 1: voxel is non-air (`block_id != 0`).
+pub const VOXEL_FLAG_NON_AIR: u8 = 1u8 << 1u8
+
+/// `PaddedSection18.flags` bit 2: voxel is self-lit / emissive.
+pub const VOXEL_FLAG_EMISSIVE: u8 = 1u8 << 2u8
+
+/// `PaddedSection18.flags` bit 3: voxel uses a cutout material (for example leaves).
+pub const VOXEL_FLAG_CUTOUT: u8 = 1u8 << 3u8
+
+/// `PaddedSection18.flags` bit 4: voxel uses a translucent material (for example glass or water).
+pub const VOXEL_FLAG_TRANSLUCENT: u8 = 1u8 << 4u8
+
+/// `PaddedSection18.flags` bit 5: voxel occludes smooth AO and lightmap samples without
+/// necessarily culling neighboring cube faces.
+pub const VOXEL_FLAG_OCCLUDES_LIGHT: u8 = 1u8 << 5u8
+
+/// `PaddedSection18.flags` bit 6: voxel culls faces touching a neighbor with the exact
+/// same `block_id` (for example glass, water, and ice).
+pub const VOXEL_FLAG_CULL_SELF: u8 = 1u8 << 6u8
+
+/// `PaddedSection18.flags` bit 7: voxel uses a custom non-cube model and is skipped by
+/// the full-cube/fluid fast mesher.
+pub const VOXEL_FLAG_CUSTOM: u8 = 1u8 << 7u8
+
+/// Fast mesher render pass 0: opaque solid terrain.
+pub const FAST_PASS_SOLID: u8 = 0u8
+
+/// Fast mesher render pass 1: mipmapped alpha-tested cutout terrain.
+pub const FAST_PASS_CUTOUT_MIPPED: u8 = 1u8
+
+/// Fast mesher render pass 2: non-mipmapped alpha-tested cutout terrain.
+pub const FAST_PASS_CUTOUT: u8 = 2u8
+
+/// Fast mesher render pass 3: alpha-blended translucent terrain.
+pub const FAST_PASS_TRANSLUCENT: u8 = 3u8
+
+/// Number of fast mesher render passes (`Solid`, `CutoutMipped`, `Cutout`, `Translucent`).
+pub const FAST_PASS_COUNT: u64 = 4u64
+
+/// Total number of `(render_pass, facing)` output buckets (`4 * 6 = 24`).
+pub const FAST_BUCKET_COUNT: u64 = 24u64
+
+/// Exact byte size of one packed little-endian `FastTerrainVertex` (`20` bytes).
+pub const FAST_VERTEX_BYTES: u64 = 20u64
+
+/// Exact byte size of one emitted quad (`4 * 20 = 80` bytes).
+pub const FAST_QUAD_BYTES: u64 = 80u64
+
+/// Upper bound on quads any single `(render_pass, facing)` bucket can emit in one
+/// `16x16x16` section (`4,096`, reached if every voxel is a non-culling cutout block).
+pub const FAST_MAX_QUADS_PER_BUCKET: u64 = 4096u64
+
+/// `FastTerrainVertex.material_bits` mask covering the 2-bit render pass (`0..=3`).
+pub const FAST_MAT_PASS_MASK: u8 = 0x03u8
+
+/// `FastTerrainVertex.material_bits` bit 2: emissive block.
+pub const FAST_MAT_EMISSIVE: u8 = 1u8 << 2u8
+
+/// `FastTerrainVertex.material_bits` bit 3: fluid block (`fluid_height` in `1..=16`).
+pub const FAST_MAT_FLUID: u8 = 1u8 << 3u8
+
+/// `FastTerrainVertex.material_bits` bit 4: face modulated by `biome_tint`.
+pub const FAST_MAT_TINTED: u8 = 1u8 << 4u8
+
+/// `FastTerrainVertex.material_bits` bit 5: smooth ambient occlusion enabled.
+pub const FAST_MAT_AO: u8 = 1u8 << 5u8
+
+/// 36-bit CaveGraph visibility mask with all `6 x 6` ordered face pairs visible.
+pub const CAVE_VIS_ALL: u64 = 0x0000_000F_FFFF_FFFFu64
+
+/// 36-bit CaveGraph visibility mask with zero visible face pairs.
+pub const CAVE_VIS_NONE: u64 = 0u64
+
+priv const FM_STRIDE_Z: u64 = 18u64
+priv const FM_STRIDE_Y: u64 = 324u64
+priv const FM_STRIDE_X_I64: i64 = 1i64
+priv const FM_STRIDE_Z_I64: i64 = 18i64
+priv const FM_STRIDE_Y_I64: i64 = 324i64
+priv const FM_OCCLUDE_MASK: u8 = VOXEL_FLAG_OPAQUE_FULL | VOXEL_FLAG_OCCLUDES_LIGHT
+priv const FM_CAVE_SEAL_MIN: u16 = 256u16
+priv const FM_SECTION_FACES_TOTAL: u32 = SECTION_VOL * 6u32
+priv const FM_SUB_PER_BLOCK: u32 = 16u32
+priv const FM_SUB_MAX: u32 = 256u32
+priv const FM_PASS_COUNT_U8: u8 = 4u8
+
+// ---------------------------------------------------------------------------
+// Indexing, light nibbles, fixed-point positions, AO, and ABGR8 color helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when signed local voxel coordinate `(x, y, z)` lies inside `-1..=16`.
+pub fn padded18_in_bounds(x: i32, y: i32, z: i32) -> bool {
+    x >= -1i32 && x <= 16i32 && y >= -1i32 && y <= 16i32 && z >= -1i32 && z <= 16i32
+}
+
+/// Computes the flat `PaddedSection18` index `(y + 1) * 324 + (z + 1) * 18 + (x + 1)`
+/// for `x, y, z` in `-1..=16`, delegating to `padded_idx`.
+pub fn padded18_idx(x: i32, y: i32, z: i32) -> u64 {
+    padded_idx((x + 1i32).to_u32(), (y + 1i32).to_u32(), (z + 1i32).to_u32()).to_u64()
+}
+
+/// Packs a 4-bit block light nibble (`0..=15`) into the low nibble and a 4-bit sky light
+/// nibble (`0..=15`) into the high nibble of one byte.
+pub fn pack_light_nibble(block_light: u8, sky_light: u8) -> u8 {
+    ((sky_light & 0x0Fu8) << 4u8) | (block_light & 0x0Fu8)
+}
+
+/// Extracts the 4-bit block light nibble (`0..=15`) from the low nibble of `packed`.
+pub fn unpack_block_light(packed: u8) -> u8 {
+    packed & 0x0Fu8
+}
+
+/// Extracts the 4-bit sky light nibble (`0..=15`) from the high nibble of `packed`.
+pub fn unpack_sky_light(packed: u8) -> u8 {
+    (packed >> 4u8) & 0x0Fu8
+}
+
+/// Encodes a sub-block section coordinate `sub` in sixteenths of a block (`0..=256`,
+/// spanning `[0, 16]` blocks, clamped) into rounded normalized `u16` (`0..=65535`).
+pub fn fast_pos_from_sub(sub: u32) -> u16 {
+    let c: u32 = std.num.min<u32>(sub, FM_SUB_MAX)
+    ((c * 65535u32 + 128u32) / FM_SUB_MAX).to_u16()
+}
+
+/// Encodes an integer block boundary coordinate `block` (`0..=16`, clamped) into rounded
+/// normalized `u16` (`0..=65535`).
+pub fn fast_pos_from_block(block: u32) -> u16 {
+    fast_pos_from_sub(std.num.min<u32>(block, SECTION_SIZE) * FM_SUB_PER_BLOCK)
+}
+
+/// Maps corner ambient occlusion level (`0..=3`, clamped) to exact per-mille brightness
+/// (`500, 600, 800, 1000`, corresponding to `[0.5, 0.6, 0.8, 1.0]`).
+pub fn fast_ao_factor_permille(ao: u8) -> u32 {
+    if ao == 0u8 {
+        500u32
+    } else if ao == 1u8 {
+        600u32
+    } else if ao == 2u8 {
+        800u32
+    } else {
+        1000u32
+    }
+}
+
+/// Maps corner ambient occlusion level (`0..=3`, clamped) to `f32` brightness
+/// (`0.5, 0.6, 0.8, 1.0`).
+pub fn fast_ao_factor_f32(ao: u8) -> f32 {
+    if ao == 0u8 {
+        0.5f32
+    } else if ao == 1u8 {
+        0.6f32
+    } else if ao == 2u8 {
+        0.8f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Multiplies the R (`0..7`), G (`8..15`), and B (`16..23`) channels of packed `ABGR8`
+/// `tint_abgr` (`0xAABBGGRR`) by `shade_pm` and `ao_pm` (each in per-mille `0..=1000`,
+/// clamped), preserving the alpha byte (`24..31`) untouched.
+pub fn fast_modulate_color_abgr8(tint_abgr: u32, shade_pm: u32, ao_pm: u32) -> u32 {
+    let sp: u32 = std.num.min<u32>(shade_pm, 1000u32)
+    let ap: u32 = std.num.min<u32>(ao_pm, 1000u32)
+    let factor: u32 = (sp * ap + 500u32) / 1000u32
+    let r: u32 = std.num.min<u32>(((tint_abgr & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let g: u32 = std.num.min<u32>((((tint_abgr >> 8u32) & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let b: u32 = std.num.min<u32>((((tint_abgr >> 16u32) & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let a: u32 = tint_abgr & 0xFF00_0000u32
+    a | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Returns `true` when emitting a quad's vertices rotated as `(1, 2, 3, 0)` avoids
+/// diagonal interpolation anisotropy: flips when `ao0 + ao2 > ao1 + ao3` (reusing
+/// `should_flip_ao`), breaking exact AO ties by `l0 + l2 > l1 + l3`.
+pub fn fast_should_flip_quad(
+    ao0: u8,
+    ao1: u8,
+    ao2: u8,
+    ao3: u8,
+    l0: u16,
+    l1: u16,
+    l2: u16,
+    l3: u16,
+) -> bool {
+    if should_flip_ao(ao0, ao1, ao2, ao3) {
+        return true
+    }
+    if should_flip_ao(ao1, ao2, ao3, ao0) {
+        return false
+    }
+    l0.to_u32() + l2.to_u32() > l1.to_u32() + l3.to_u32()
+}
+
+/// Returns the flat bucket index `pass * 6 + facing` in `0..24`, defaulting out-of-range
+/// `pass` or `facing` values to `0`.
+pub fn fast_bucket_index(pass: u8, facing: u8) -> u64 {
+    let p: u64 = if pass < FM_PASS_COUNT_U8 { pass.to_u64() } else { 0u64 }
+    let f: u64 = if facing < FACE_COUNT { facing.to_u64() } else { 0u64 }
+    p * 6u64 + f
+}
+
+// ---------------------------------------------------------------------------
+// 1. Padded 18x18x18 section snapshot (PaddedSection18)
+// ---------------------------------------------------------------------------
+
+/// Flat, self-contained `18x18x18` (`5,832`-voxel) chunk section snapshot with a 1-block
+/// halo on all 6 faces, 12 edges, and 8 corners (`x, y, z` in `-1..=16`), indexed by
+/// `(y + 1) * 324 + (z + 1) * 18 + (x + 1)`.
+///
+/// Mutators (`clear`, `set`, `fill_interior`, `fill_all`) keep `non_air_count` and
+/// `opaque_count` synchronized. Callers modifying `block_id` or `flags` directly must
+/// call `recount` before querying `is_all_air`, `is_all_opaque_interior`,
+/// `mesh_section_fast`, or `compute_cave_visibility_36bit`.
+pub struct PaddedSection18 {
+    /// Compact palette-resolved block state/model IDs (`0 = air`).
+    pub block_id: [u16; 5832],
+    /// Per-voxel `VOXEL_FLAG_*` bitmasks.
+    pub flags: [u8; 5832],
+    /// Per-voxel packed light nibbles (low = block light `0..=15`, high = sky light `0..=15`).
+    pub light: [u8; 5832],
+    /// Per-voxel biome tint in packed `ABGR8` (`0xAABBGGRR`, default `TINT_WHITE`).
+    pub biome_tint: [u32; 5832],
+    /// Number of non-air voxels in the `16x16x16` interior (`0..=4096`).
+    pub non_air_count: u16,
+    /// Number of opaque full-cube voxels in the `16x16x16` interior (`0..=4096`).
+    pub opaque_count: u16,
+}
+
+priv fn fm_effective_flags(block_id: u16, flags: u8) -> u8 {
+    if block_id == 0u16 {
+        0u8
+    } else {
+        flags | VOXEL_FLAG_NON_AIR
+    }
+}
+
+/// Returns an empty all-air `PaddedSection18` with zeroed light and `TINT_WHITE` biome tints.
+pub fn PaddedSection18.new() -> PaddedSection18 {
+    PaddedSection18 {
+        block_id: [0u16; 5832],
+        flags: [0u8; 5832],
+        light: [0u8; 5832],
+        biome_tint: [TINT_WHITE; 5832],
+        non_air_count: 0u16,
+        opaque_count: 0u16,
+    }
+}
+
+/// Resets every voxel in `sec` (including the halo) to air, zero light, and `TINT_WHITE`.
+pub fn PaddedSection18.clear(mut sec: PaddedSection18) {
+    let i: u64 = 0u64
+    let n: u64 = PADDED_VOL.to_u64()
+    while i < n {
+        sec.block_id[i] = 0u16
+        sec.flags[i] = 0u8
+        sec.light[i] = 0u8
+        sec.biome_tint[i] = TINT_WHITE
+        i += 1u64
+    }
+    sec.non_air_count = 0u16
+    sec.opaque_count = 0u16
+}
+
+/// Returns `true` when the `16x16x16` interior contains zero non-air voxels.
+pub fn PaddedSection18.is_all_air(sec: PaddedSection18) -> bool {
+    sec.non_air_count == 0u16
+}
+
+/// Returns `true` when all `4,096` interior voxels are opaque full cubes.
+pub fn PaddedSection18.is_all_opaque_interior(sec: PaddedSection18) -> bool {
+    sec.opaque_count == SECTION_VOL.to_u16()
+}
+
+/// Returns the block ID at `(x, y, z)` in `-1..=16`, or `0` when out of bounds.
+pub fn PaddedSection18.get_block_id(sec: PaddedSection18, x: i32, y: i32, z: i32) -> u16 {
+    if !padded18_in_bounds(x, y, z) {
+        return 0u16
+    }
+    sec.block_id[padded18_idx(x, y, z)]
+}
+
+/// Sets the block ID, flags, packed light nibble byte, and `ABGR8` biome tint at
+/// `(x, y, z)` in `-1..=16`. Ignores out-of-bounds coordinates.
+///
+/// Automatically clears all flags when `block_id == 0` and ensures `VOXEL_FLAG_NON_AIR`
+/// is set when `block_id != 0`, keeping `non_air_count` and `opaque_count` accurate.
+pub fn PaddedSection18.set(
+    mut sec: PaddedSection18,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_id: u16,
+    flags: u8,
+    light: u8,
+    tint_abgr: u32,
+) {
+    if !padded18_in_bounds(x, y, z) {
+        return
+    }
+    let idx: u64 = padded18_idx(x, y, z)
+    let eff: u8 = fm_effective_flags(block_id, flags)
+    if x >= 0i32 && x < 16i32 && y >= 0i32 && y < 16i32 && z >= 0i32 && z < 16i32 {
+        let old_f: u8 = sec.flags[idx]
+        let old_na: bool = sec.block_id[idx] != 0u16 && (old_f & VOXEL_FLAG_NON_AIR) != 0u8
+        let new_na: bool = block_id != 0u16
+        if old_na && !new_na && sec.non_air_count > 0u16 {
+            sec.non_air_count -= 1u16
+        } else if !old_na && new_na && sec.non_air_count < 4096u16 {
+            sec.non_air_count += 1u16
+        }
+        let old_op: bool = (old_f & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+        let new_op: bool = (eff & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+        if old_op && !new_op && sec.opaque_count > 0u16 {
+            sec.opaque_count -= 1u16
+        } else if !old_op && new_op && sec.opaque_count < 4096u16 {
+            sec.opaque_count += 1u16
+        }
+    }
+    sec.block_id[idx] = block_id
+    sec.flags[idx] = eff
+    sec.light[idx] = light
+    sec.biome_tint[idx] = tint_abgr
+}
+
+/// Sets only the packed light nibbles at `(x, y, z)` in `-1..=16`.
+pub fn PaddedSection18.set_light(
+    mut sec: PaddedSection18,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_light: u8,
+    sky_light: u8,
+) {
+    if !padded18_in_bounds(x, y, z) {
+        return
+    }
+    sec.light[padded18_idx(x, y, z)] = pack_light_nibble(block_light, sky_light)
+}
+
+/// Sets only the `ABGR8` biome tint at `(x, y, z)` in `-1..=16`.
+pub fn PaddedSection18.set_tint(mut sec: PaddedSection18, x: i32, y: i32, z: i32, tint_abgr: u32) {
+    if !padded18_in_bounds(x, y, z) {
+        return
+    }
+    sec.biome_tint[padded18_idx(x, y, z)] = tint_abgr
+}
+
+/// Fills all `5,832` padded voxels with `(block_light, sky_light)`.
+pub fn PaddedSection18.fill_light(mut sec: PaddedSection18, block_light: u8, sky_light: u8) {
+    let packed: u8 = pack_light_nibble(block_light, sky_light)
+    let i: u64 = 0u64
+    let n: u64 = PADDED_VOL.to_u64()
+    while i < n {
+        sec.light[i] = packed
+        i += 1u64
+    }
+}
+
+/// Fills the `16x16x16` interior (`0..16` on each axis) while leaving the halo untouched.
+pub fn PaddedSection18.fill_interior(
+    mut sec: PaddedSection18,
+    block_id: u16,
+    flags: u8,
+    light: u8,
+    tint_abgr: u32,
+) {
+    let eff: u8 = fm_effective_flags(block_id, flags)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let idx: u64 = row + x
+                sec.block_id[idx] = block_id
+                sec.flags[idx] = eff
+                sec.light[idx] = light
+                sec.biome_tint[idx] = tint_abgr
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    sec.non_air_count = if block_id == 0u16 { 0u16 } else { 4096u16 }
+    sec.opaque_count = if (eff & VOXEL_FLAG_OPAQUE_FULL) != 0u8 { 4096u16 } else { 0u16 }
+}
+
+/// Fills all `5,832` padded voxels (interior and halo) with the given values.
+pub fn PaddedSection18.fill_all(
+    mut sec: PaddedSection18,
+    block_id: u16,
+    flags: u8,
+    light: u8,
+    tint_abgr: u32,
+) {
+    let eff: u8 = fm_effective_flags(block_id, flags)
+    let i: u64 = 0u64
+    let n: u64 = PADDED_VOL.to_u64()
+    while i < n {
+        sec.block_id[i] = block_id
+        sec.flags[i] = eff
+        sec.light[i] = light
+        sec.biome_tint[i] = tint_abgr
+        i += 1u64
+    }
+    sec.non_air_count = if block_id == 0u16 { 0u16 } else { 4096u16 }
+    sec.opaque_count = if (eff & VOXEL_FLAG_OPAQUE_FULL) != 0u8 { 4096u16 } else { 0u16 }
+}
+
+/// Recomputes `non_air_count` and `opaque_count` across the `16x16x16` interior.
+pub fn PaddedSection18.recount(mut sec: PaddedSection18) {
+    let na: u16 = 0u16
+    let op: u16 = 0u16
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let idx: u64 = row + x
+                let f: u8 = sec.flags[idx]
+                if sec.block_id[idx] != 0u16 && (f & VOXEL_FLAG_NON_AIR) != 0u8 {
+                    na += 1u16
+                }
+                if (f & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                    op += 1u16
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    sec.non_air_count = na
+    sec.opaque_count = op
+}
+
+// ---------------------------------------------------------------------------
+// 2. BlockAppearance and BlockModelTable
+// ---------------------------------------------------------------------------
+
+/// Compact per-`block_id` appearance entry holding 6 face sprite UVs and render metadata.
+@derive(Copy, Eq)
+pub struct BlockAppearance {
+    /// Atlas sprite UV rectangle (`u0, v0, u1, v1`) for each face (`FACE_DOWN..FACE_EAST`).
+    pub face_uv: [SpriteRect; 6],
+    /// Bitmask of faces (`1 << face`) modulated by the voxel's `biome_tint` `ABGR8` color.
+    pub face_tint_mask: u8,
+    /// Render pass (`0=Solid, 1=CutoutMipped, 2=Cutout, 3=Translucent`).
+    pub render_pass: u8,
+    /// Non-zero enables smooth ambient occlusion and 4-neighbor light averaging.
+    pub ao_enabled: u8,
+    /// Minimum emitted block light nibble (`0..=15`) clamped onto emitted vertices.
+    pub emissive_light: u8,
+    /// Fluid top-face height in sixteenths of a block (`0` for non-fluid; `1..=16` for fluids).
+    pub fluid_height: u8,
+}
+
+/// Returns the default `BlockAppearance` (full sprite UVs, solid pass, AO enabled, untinted).
+pub fn block_appearance_default() -> BlockAppearance {
+    BlockAppearance {
+        face_uv: [sprite_rect_full(); 6],
+        face_tint_mask: 0u8,
+        render_pass: FAST_PASS_SOLID,
+        ao_enabled: 1u8,
+        emissive_light: 0u8,
+        fluid_height: 0u8,
+    }
+}
+
+/// Returns a `BlockAppearance` sharing `uv` on all 6 faces with explicit metadata.
+pub fn block_appearance_uniform(
+    uv: SpriteRect,
+    render_pass: u8,
+    face_tint_mask: u8,
+    ao_enabled: u8,
+    emissive_light: u8,
+    fluid_height: u8,
+) -> BlockAppearance {
+    BlockAppearance {
+        face_uv: [uv; 6],
+        face_tint_mask: face_tint_mask,
+        render_pass: render_pass,
+        ao_enabled: ao_enabled,
+        emissive_light: emissive_light,
+        fluid_height: fluid_height,
+    }
+}
+
+/// Returns an untinted solid `BlockAppearance` sharing `uv` on all 6 faces with AO enabled.
+pub fn block_appearance_solid(uv: SpriteRect) -> BlockAppearance {
+    block_appearance_uniform(uv, FAST_PASS_SOLID, 0u8, 1u8, 0u8, 0u8)
+}
+
+/// Dense `block_id`-indexed lookup table for O(1), hash-free `BlockAppearance` reads.
+pub struct BlockModelTable {
+    /// Flat entries indexed by `block_id` (`0` is air / default fallback).
+    pub entries: Vec<BlockAppearance>,
+}
+
+/// Creates an empty `BlockModelTable`.
+pub fn BlockModelTable.new() -> BlockModelTable {
+    BlockModelTable { entries: Vec.new<BlockAppearance>() }
+}
+
+/// Creates a `BlockModelTable` pre-sized with reserved capacity for `count` block IDs.
+pub fn BlockModelTable.with_capacity(count: u64) -> BlockModelTable {
+    BlockModelTable { entries: Vec.with_capacity<BlockAppearance>(count) }
+}
+
+/// Returns the number of populated entries in `tbl`.
+pub fn BlockModelTable.len(tbl: BlockModelTable) -> u64 {
+    tbl.entries.len()
+}
+
+/// Inserts or overwrites the appearance for `block_id`, filling any gap with defaults.
+pub fn BlockModelTable.set(mut tbl: BlockModelTable, block_id: u16, app: BlockAppearance) {
+    let idx: u64 = block_id.to_u64()
+    let def: BlockAppearance = block_appearance_default()
+    while tbl.entries.len() <= idx {
+        tbl.entries.push(def)
+    }
+    tbl.entries[idx] = app
+}
+
+/// Looks up the appearance for `block_id`, returning `block_appearance_default()` if absent.
+pub fn BlockModelTable.get(tbl: BlockModelTable, block_id: u16) -> BlockAppearance {
+    fm_lookup_app(tbl.entries.view_of(), block_id)
+}
+
+priv fn fm_lookup_app(entries: [BlockAppearance], block_id: u16) -> BlockAppearance {
+    let idx: u64 = block_id.to_u64()
+    if idx < entries.len() { entries[idx] } else { block_appearance_default() }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Compact 20-byte vertex record and MesherScratch buckets
+// ---------------------------------------------------------------------------
+
+/// Unpacked view of one 20-byte little-endian terrain vertex emitted by `mesh_section_fast`.
+///
+/// Layout (20 bytes LE):
+/// `0..2` `pos_x`, `2..4` `pos_y`, `4..6` `pos_z`, `6..8` `pad_or_chunk_id`,
+/// `8..12` `color_abgr8`, `12..14` `u`, `14..16` `v`,
+/// `16` `light_block` (`0..=240`), `17` `light_sky` (`0..=240`),
+/// `18` `material_bits`, `19` `facing` (`0..=5`).
+@derive(Copy, Eq)
+pub struct FastTerrainVertex {
+    /// Section-local X coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    pub pos_x: u16,
+    /// Section-local Y coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    pub pos_y: u16,
+    /// Section-local Z coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    pub pos_z: u16,
+    /// Caller-supplied chunk or section ID (or zero padding).
+    pub pad_or_chunk_id: u16,
+    /// Modulated vertex color in packed `ABGR8` (`0xAABBGGRR`).
+    pub color_abgr8: u32,
+    /// Normalized atlas texture U coordinate (`0..=65535`).
+    pub u: u16,
+    /// Normalized atlas texture V coordinate (`0..=65535`).
+    pub v: u16,
+    /// Smooth 4-neighbor block light in vanilla `0..=240` scale (`sum4 * 4`).
+    pub light_block: u8,
+    /// Smooth 4-neighbor sky light in vanilla `0..=240` scale (`sum4 * 4`).
+    pub light_sky: u8,
+    /// Packed `FAST_MAT_*` bits (pass `0..1`, emissive, fluid, tinted, AO).
+    pub material_bits: u8,
+    /// Canonical outward cardinal face index (`FACE_DOWN..FACE_EAST`, `0..=5`).
+    pub facing: u8,
+}
+
+/// Writes `vert` into `dst[off..off + 20]` in little-endian order using `prim` writers.
+/// Returns `false` without modifying `dst` when fewer than 20 bytes remain.
+pub fn fast_vertex_write_le(vert: FastTerrainVertex, mut dst: [u8], off: u64) -> bool {
+    if !prim.has_range(dst.len(), off, FAST_VERTEX_BYTES) {
+        return false
+    }
+    let _0: bool = prim.write_u16_le(mut dst, off, vert.pos_x)
+    let _1: bool = prim.write_u16_le(mut dst, off + 2u64, vert.pos_y)
+    let _2: bool = prim.write_u16_le(mut dst, off + 4u64, vert.pos_z)
+    let _3: bool = prim.write_u16_le(mut dst, off + 6u64, vert.pad_or_chunk_id)
+    let _4: bool = prim.write_u32_le(mut dst, off + 8u64, vert.color_abgr8)
+    let _5: bool = prim.write_u16_le(mut dst, off + 12u64, vert.u)
+    let _6: bool = prim.write_u16_le(mut dst, off + 14u64, vert.v)
+    dst[off + 16u64] = vert.light_block
+    dst[off + 17u64] = vert.light_sky
+    dst[off + 18u64] = vert.material_bits
+    dst[off + 19u64] = vert.facing
+    true
+}
+
+/// Appends `vert` (20 bytes little-endian) to `out` using `prim` LE writers.
+pub fn fast_vertex_push_le(vert: FastTerrainVertex, mut out: Vec<u8>) {
+    prim.push_u16_le(mut out, vert.pos_x)
+    prim.push_u16_le(mut out, vert.pos_y)
+    prim.push_u16_le(mut out, vert.pos_z)
+    prim.push_u16_le(mut out, vert.pad_or_chunk_id)
+    prim.push_u32_le(mut out, vert.color_abgr8)
+    prim.push_u16_le(mut out, vert.u)
+    prim.push_u16_le(mut out, vert.v)
+    out.push(vert.light_block)
+    out.push(vert.light_sky)
+    out.push(vert.material_bits)
+    out.push(vert.facing)
+}
+
+/// Decodes one 20-byte little-endian `FastTerrainVertex` from `src[off..off + 20]`,
+/// or returns `.None` if out of bounds.
+pub fn fast_vertex_decode_le(src: [u8], off: u64) -> Option<FastTerrainVertex> {
+    let .Some(px) = prim.read_u16_le(src, off) else { return .None }
+    let .Some(py) = prim.read_u16_le(src, off + 2u64) else { return .None }
+    let .Some(pz) = prim.read_u16_le(src, off + 4u64) else { return .None }
+    let .Some(cid) = prim.read_u16_le(src, off + 6u64) else { return .None }
+    let .Some(col) = prim.read_u32_le(src, off + 8u64) else { return .None }
+    let .Some(u) = prim.read_u16_le(src, off + 12u64) else { return .None }
+    let .Some(v) = prim.read_u16_le(src, off + 14u64) else { return .None }
+    if !prim.has_range(src.len(), off, FAST_VERTEX_BYTES) {
+        return .None
+    }
+    .Some(FastTerrainVertex {
+        pos_x: px,
+        pos_y: py,
+        pos_z: pz,
+        pad_or_chunk_id: cid,
+        color_abgr8: col,
+        u: u,
+        v: v,
+        light_block: src[off + 16u64],
+        light_sky: src[off + 17u64],
+        material_bits: src[off + 18u64],
+        facing: src[off + 19u64],
+    })
+}
+
+/// Contiguous vertex range for one `(render_pass, facing)` bucket in `MesherScratch`.
+///
+/// `first_vertex` is the starting vertex offset when all 24 buckets are concatenated in
+/// `pass * 6 + facing` order (matching `MesherScratch.pack_into`).
+@derive(Copy, Eq)
+pub struct BucketRange {
+    /// First vertex index across the concatenated 24-bucket vertex stream.
+    pub first_vertex: u32,
+    /// Number of 20-byte vertices in this bucket (`quad_count * 4`).
+    pub vertex_count: u32,
+}
+
+priv fn fm_empty_range() -> BucketRange {
+    BucketRange { first_vertex: 0u32, vertex_count: 0u32 }
+}
+
+/// Reusable, thread-local scratch buffer holding 24 per-`(render_pass, facing)` vertex
+/// byte streams (`4 * 6`), quad counts, and exact `BucketRange` metadata.
+pub struct MesherScratch {
+    /// Packed 20-byte LE vertex streams indexed by `fast_bucket_index(pass, facing)`.
+    pub buckets: [Vec<u8>; 24],
+    /// Emitted quad count per bucket (`buckets[b].len() == quad_counts[b] * 80`).
+    pub quad_counts: [u32; 24],
+    /// Concatenated vertex ranges per bucket in `0..24` order.
+    pub ranges: [BucketRange; 24],
+    /// Total quads emitted across all 24 buckets in the last mesh call.
+    pub total_quads: u32,
+    /// Total candidate faces culled in the last mesh call.
+    pub culled_faces: u32,
+    /// Known minimum reserved byte capacity for each bucket (avoids `reserve_u8` when warm).
+    priv cap_bytes: [u64; 24],
+}
+
+/// Allocates a `MesherScratch` with `quads_per_bucket * 80` bytes reserved in each bucket.
+pub fn MesherScratch.with_quad_capacity(quads_per_bucket: u64) -> MesherScratch {
+    let cap: u64 = quads_per_bucket * FAST_QUAD_BYTES
+    MesherScratch {
+        buckets: [
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+        ],
+        quad_counts: [0u32; 24],
+        ranges: [fm_empty_range(); 24],
+        total_quads: 0u32,
+        culled_faces: 0u32,
+        cap_bytes: [cap; 24],
+    }
+}
+
+/// Allocates an empty `MesherScratch` with zero initial byte capacity.
+pub fn MesherScratch.new() -> MesherScratch {
+    MesherScratch.with_quad_capacity(0u64)
+}
+
+/// Ensures bucket `(pass, facing)` has reserved capacity for at least `quads` quads
+/// (`quads * 80` bytes) beyond its current length when empty.
+pub fn MesherScratch.reserve_bucket(mut s: MesherScratch, pass: u8, facing: u8, quads: u64) {
+    let b: u64 = fast_bucket_index(pass, facing)
+    let need: u64 = quads * FAST_QUAD_BYTES
+    if need > s.cap_bytes[b] {
+        let cur_len: u64 = s.buckets[b].len()
+        if need > cur_len {
+            s.buckets[b].reserve_u8(need - cur_len)
+        }
+        s.cap_bytes[b] = need
+    }
+}
+
+/// Clears all 24 buckets and counters while preserving existing backing allocations.
+pub fn MesherScratch.clear(mut s: MesherScratch) {
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        s.buckets[b].clear()
+        s.quad_counts[b] = 0u32
+        s.ranges[b] = fm_empty_range()
+        b += 1u64
+    }
+    s.total_quads = 0u32
+    s.culled_faces = 0u32
+}
+
+/// Returns total emitted vertices across all 24 buckets (`total_quads * 4`).
+pub fn MesherScratch.total_vertices(s: MesherScratch) -> u32 {
+    s.total_quads * 4u32
+}
+
+/// Returns total emitted bytes across all 24 buckets (`total_quads * 80`).
+pub fn MesherScratch.total_bytes(s: MesherScratch) -> u64 {
+    s.total_quads.to_u64() * FAST_QUAD_BYTES
+}
+
+/// Copies all 24 buckets consecutively into `out` in `0..24` order matching `s.ranges`.
+/// Returns total bytes written, or `0` without writing when `out.len() < s.total_bytes()`.
+pub fn MesherScratch.pack_into(s: MesherScratch, mut out: [u8]) -> u64 {
+    let total: u64 = s.total_bytes()
+    if out.len() < total {
+        return 0u64
+    }
+    let cursor: u64 = 0u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let src: [u8] = s.buckets[b].view_of()
+        let n: u64 = src.len()
+        let i: u64 = 0u64
+        while i < n {
+            out[cursor + i] = src[i]
+            i += 1u64
+        }
+        cursor += n
+        b += 1u64
+    }
+    cursor
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hidden-face culling, smooth AO, diagonal flip, and fast mesher core
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct FmBasis {
+    priv dn: i64,
+    priv du: i64,
+    priv dv: i64,
+}
+
+priv fn fm_face_basis(face: u8) -> FmBasis {
+    if face == FACE_DOWN {
+        FmBasis { dn: -FM_STRIDE_Y_I64, du: FM_STRIDE_X_I64, dv: FM_STRIDE_Z_I64 }
+    } else if face == FACE_UP {
+        FmBasis { dn: FM_STRIDE_Y_I64, du: FM_STRIDE_Z_I64, dv: FM_STRIDE_X_I64 }
+    } else if face == FACE_NORTH {
+        FmBasis { dn: -FM_STRIDE_Z_I64, du: FM_STRIDE_Y_I64, dv: FM_STRIDE_X_I64 }
+    } else if face == FACE_SOUTH {
+        FmBasis { dn: FM_STRIDE_Z_I64, du: FM_STRIDE_X_I64, dv: FM_STRIDE_Y_I64 }
+    } else if face == FACE_WEST {
+        FmBasis { dn: -FM_STRIDE_X_I64, du: FM_STRIDE_Z_I64, dv: FM_STRIDE_Y_I64 }
+    } else {
+        FmBasis { dn: FM_STRIDE_X_I64, du: FM_STRIDE_Y_I64, dv: FM_STRIDE_Z_I64 }
+    }
+}
+
+priv fn fm_face_culled(self_id: u16, self_flags: u8, nb_id: u16, nb_flags: u8) -> bool {
+    if (nb_flags & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+        return true
+    }
+    (self_flags & VOXEL_FLAG_CULL_SELF) != 0u8 && nb_id == self_id
+}
+
+priv fn fm_all_halo_faces_opaque(sec: PaddedSection18) -> bool {
+    let a: u64 = 1u64
+    while a <= 16u64 {
+        let b: u64 = 1u64
+        while b <= 16u64 {
+            let down_ok: u8 = sec.flags[a * FM_STRIDE_Z + b]
+            let up_ok: u8 = sec.flags[17u64 * FM_STRIDE_Y + a * FM_STRIDE_Z + b]
+            let north_ok: u8 = sec.flags[a * FM_STRIDE_Y + b]
+            let south_ok: u8 = sec.flags[a * FM_STRIDE_Y + 17u64 * FM_STRIDE_Z + b]
+            let west_ok: u8 = sec.flags[a * FM_STRIDE_Y + b * FM_STRIDE_Z]
+            let east_ok: u8 = sec.flags[a * FM_STRIDE_Y + b * FM_STRIDE_Z + 17u64]
+            if ((down_ok & up_ok & north_ok & south_ok & west_ok & east_ok) & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                return false
+            }
+            b += 1u64
+        }
+        a += 1u64
+    }
+    true
+}
+
+priv fn fm_row_has_non_air(sec: PaddedSection18, row: u64) -> bool {
+    let or0: u8 = sec.flags[row] | sec.flags[row + 1u64] | sec.flags[row + 2u64] | sec.flags[row + 3u64]
+    let or1: u8 = sec.flags[row + 4u64] | sec.flags[row + 5u64] | sec.flags[row + 6u64] | sec.flags[row + 7u64]
+    let or2: u8 = sec.flags[row + 8u64] | sec.flags[row + 9u64] | sec.flags[row + 10u64] | sec.flags[row + 11u64]
+    let or3: u8 = sec.flags[row + 12u64] | sec.flags[row + 13u64] | sec.flags[row + 14u64] | sec.flags[row + 15u64]
+    ((or0 | or1 | or2 | or3) & VOXEL_FLAG_NON_AIR) != 0u8
+}
+
+priv fn fm_same_fluid(entries: [BlockAppearance], nid: u16, self_id: u16, self_pass: u8) -> u8 {
+    if nid == 0u16 {
+        return 0u8
+    }
+    let napp: BlockAppearance = fm_lookup_app(entries, nid)
+    if napp.fluid_height == 0u8 {
+        return 0u8
+    }
+    if nid == self_id || napp.render_pass == self_pass {
+        std.num.min<u8>(napp.fluid_height, 16u8)
+    } else {
+        0u8
+    }
+}
+
+priv fn fm_fluid_corner_height(
+    sec: PaddedSection18,
+    entries: [BlockAppearance],
+    cur_i: u64,
+    dx: i64,
+    dz: i64,
+    self_id: u16,
+    self_pass: u8,
+    self_h: u32,
+) -> u32 {
+    let base: i64 = cur_i.to_i64()
+    let sum: u32 = 0u32
+    let cnt: u32 = 0u32
+    let oz: i64 = dz - 1i64
+    while oz <= dz {
+        let ox: i64 = dx - 1i64
+        while ox <= dx {
+            let ni: u64 = (base + oz * FM_STRIDE_Z_I64 + ox).to_u64()
+            let nh: u8 = fm_same_fluid(entries, sec.block_id[ni], self_id, self_pass)
+            if nh > 0u8 {
+                let above_id: u16 = sec.block_id[ni + FM_STRIDE_Y]
+                if fm_same_fluid(entries, above_id, self_id, self_pass) > 0u8 {
+                    return 16u32
+                }
+                sum += nh.to_u32()
+                cnt += 1u32
+            }
+            ox += 1i64
+        }
+        oz += 1i64
+    }
+    if cnt == 0u32 {
+        self_h
+    } else {
+        (sum + (cnt >> 1u32)) / cnt
+    }
+}
+
+@derive(Copy)
+priv struct FmCornerLight {
+    priv ao: u8,
+    priv bl: u8,
+    priv sl: u8,
+    priv tie_sum: u16,
+}
+
+priv fn fm_sample_corner(
+    sec: PaddedSection18,
+    nb_i: i64,
+    su: i64,
+    sv: i64,
+    bc: u32,
+    sc: u32,
+    em_240: u8,
+) -> FmCornerLight {
+    let i1: u64 = (nb_i + su).to_u64()
+    let i2: u64 = (nb_i + sv).to_u64()
+    let ic: u64 = (nb_i + su + sv).to_u64()
+    let occ1: bool = (sec.flags[i1] & FM_OCCLUDE_MASK) != 0u8
+    let occ2: bool = (sec.flags[i2] & FM_OCCLUDE_MASK) != 0u8
+    let occc: bool = (sec.flags[ic] & FM_OCCLUDE_MASK) != 0u8
+    let ao: u8 = compute_corner_ao(occ1, occ2, occc)
+
+    let l1: u8 = sec.light[i1]
+    let l2: u8 = sec.light[i2]
+    let lc: u8 = sec.light[ic]
+    let b1: u32 = if occ1 { bc } else { (l1 & 0x0Fu8).to_u32() }
+    let s1: u32 = if occ1 { sc } else { ((l1 >> 4u8) & 0x0Fu8).to_u32() }
+    let b2: u32 = if occ2 { bc } else { (l2 & 0x0Fu8).to_u32() }
+    let s2: u32 = if occ2 { sc } else { ((l2 >> 4u8) & 0x0Fu8).to_u32() }
+    let corner_blocked: bool = (occ1 && occ2) || occc
+    let bk: u32 = if corner_blocked { bc } else { (lc & 0x0Fu8).to_u32() }
+    let sk: u32 = if corner_blocked { sc } else { ((lc >> 4u8) & 0x0Fu8).to_u32() }
+
+    let bl_raw: u8 = ((bc + b1 + b2 + bk) << 2u32).to_u8()
+    let sl: u8 = ((sc + s1 + s2 + sk) << 2u32).to_u8()
+    let bl: u8 = std.num.max<u8>(bl_raw, em_240)
+    FmCornerLight {
+        ao: ao,
+        bl: bl,
+        sl: sl,
+        tie_sum: bl.to_u16() + sl.to_u16(),
+    }
+}
+
+priv fn fm_emit_quad_face(
+    sec: PaddedSection18,
+    cur_i: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+    face: u8,
+    self_flags: u8,
+    app: BlockAppearance,
+    h00: u32,
+    h01: u32,
+    h11: u32,
+    h10: u32,
+    chunk_id: u16,
+    mut out: Vec<u8>,
+) {
+    let basis: FmBasis = fm_face_basis(face)
+    let nb_i: i64 = cur_i.to_i64() + basis.dn
+    let nb_u: u64 = nb_i.to_u64()
+    let occ_nb: bool = (sec.flags[nb_u] & FM_OCCLUDE_MASK) != 0u8
+    let l_src: u8 = if occ_nb { sec.light[cur_i] } else { sec.light[nb_u] }
+    let bc: u32 = (l_src & 0x0Fu8).to_u32()
+    let sc: u32 = ((l_src >> 4u8) & 0x0Fu8).to_u32()
+
+    let is_emissive_flag: bool = (self_flags & VOXEL_FLAG_EMISSIVE) != 0u8
+    let em_nib: u8 = if app.emissive_light > 0u8 {
+        std.num.min<u8>(app.emissive_light, 15u8)
+    } else if is_emissive_flag {
+        15u8
+    } else {
+        0u8
+    }
+    let em_240: u8 = em_nib << 4u8
+
+    let flat_bl: u8 = std.num.max<u8>((bc << 4u32).to_u8(), em_240)
+    let flat_sl: u8 = (sc << 4u32).to_u8()
+    let flat_tie: u16 = flat_bl.to_u16() + flat_sl.to_u16()
+    let use_ao: bool = app.ao_enabled != 0u8 && !is_emissive_flag
+
+    let cl0: FmCornerLight = FmCornerLight { ao: 3u8, bl: flat_bl, sl: flat_sl, tie_sum: flat_tie }
+    let cl1: FmCornerLight = cl0
+    let cl2: FmCornerLight = cl0
+    let cl3: FmCornerLight = cl0
+    if use_ao {
+        cl0 = fm_sample_corner(sec, nb_i, -basis.du, -basis.dv, bc, sc, em_240)
+        cl1 = fm_sample_corner(sec, nb_i, basis.du, -basis.dv, bc, sc, em_240)
+        cl2 = fm_sample_corner(sec, nb_i, basis.du, basis.dv, bc, sc, em_240)
+        cl3 = fm_sample_corner(sec, nb_i, -basis.du, basis.dv, bc, sc, em_240)
+    }
+
+    let tinted: bool = (app.face_tint_mask & (1u8 << face)) != 0u8
+    let tint: u32 = if tinted { sec.biome_tint[cur_i] } else { TINT_WHITE }
+    let shade_pm: u32 = baked_face_shade_permille(face)
+    let col0: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl0.ao))
+    let col1: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl1.ao))
+    let col2: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl2.ao))
+    let col3: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl3.ao))
+
+    let x0: u16 = fast_pos_from_block(x)
+    let x1: u16 = fast_pos_from_block(x + 1u32)
+    let y0_sub: u32 = y * FM_SUB_PER_BLOCK
+    let y0: u16 = fast_pos_from_sub(y0_sub)
+    let y1_00: u16 = fast_pos_from_sub(y0_sub + h00)
+    let y1_01: u16 = fast_pos_from_sub(y0_sub + h01)
+    let y1_11: u16 = fast_pos_from_sub(y0_sub + h11)
+    let y1_10: u16 = fast_pos_from_sub(y0_sub + h10)
+    let z0: u16 = fast_pos_from_block(z)
+    let z1: u16 = fast_pos_from_block(z + 1u32)
+
+    let rect: SpriteRect = app.face_uv[face.to_u64()]
+    let u0: u16 = rect.u0
+    let v0: u16 = rect.v0
+    let u1: u16 = rect.u1
+    let v1: u16 = rect.v1
+
+    let px: [u16; 4] = [x0, x1, x1, x0]
+    let py: [u16; 4] = [y0, y0, y0, y0]
+    let pz: [u16; 4] = [z0, z0, z1, z1]
+    let cu: [u16; 4] = [u0, u1, u1, u0]
+    let cv: [u16; 4] = [v0, v0, v1, v1]
+    if face == FACE_UP {
+        px = [x0, x0, x1, x1]
+        py = [y1_00, y1_01, y1_11, y1_10]
+        pz = [z0, z1, z1, z0]
+        cu = [u0, u0, u1, u1]
+        cv = [v0, v1, v1, v0]
+    } else if face == FACE_NORTH {
+        px = [x0, x0, x1, x1]
+        py = [y0, y1_00, y1_10, y0]
+        pz = [z0, z0, z0, z0]
+        cu = [u0, u0, u1, u1]
+        cv = [v1, v0, v0, v1]
+    } else if face == FACE_SOUTH {
+        px = [x0, x1, x1, x0]
+        py = [y0, y0, y1_11, y1_01]
+        pz = [z1, z1, z1, z1]
+        cu = [u0, u1, u1, u0]
+        cv = [v1, v1, v0, v0]
+    } else if face == FACE_WEST {
+        px = [x0, x0, x0, x0]
+        py = [y0, y0, y1_01, y1_00]
+        pz = [z0, z1, z1, z0]
+        cu = [u0, u1, u1, u0]
+        cv = [v1, v1, v0, v0]
+    } else if face == FACE_EAST {
+        px = [x1, x1, x1, x1]
+        py = [y0, y1_10, y1_11, y0]
+        pz = [z0, z0, z1, z1]
+        cu = [u0, u0, u1, u1]
+        cv = [v1, v0, v0, v1]
+    }
+
+    let pass_norm: u8 = if app.render_pass < FM_PASS_COUNT_U8 { app.render_pass } else { FAST_PASS_SOLID }
+    let mat: u8 = (pass_norm & FAST_MAT_PASS_MASK)
+        | (if em_nib > 0u8 || is_emissive_flag { FAST_MAT_EMISSIVE } else { 0u8 })
+        | (if app.fluid_height > 0u8 { FAST_MAT_FLUID } else { 0u8 })
+        | (if tinted { FAST_MAT_TINTED } else { 0u8 })
+        | (if use_ao { FAST_MAT_AO } else { 0u8 })
+
+    let cols: [u32; 4] = [col0, col1, col2, col3]
+    let bls: [u8; 4] = [cl0.bl, cl1.bl, cl2.bl, cl3.bl]
+    let sls: [u8; 4] = [cl0.sl, cl1.sl, cl2.sl, cl3.sl]
+
+    let flip: bool = fast_should_flip_quad(
+        cl0.ao, cl1.ao, cl2.ao, cl3.ao,
+        cl0.tie_sum, cl1.tie_sum, cl2.tie_sum, cl3.tie_sum,
+    )
+    let order: [u64; 4] = if flip {
+        [1u64, 2u64, 3u64, 0u64]
+    } else {
+        [0u64, 1u64, 2u64, 3u64]
+    }
+
+    let qbuf: [u8; 80] = [0u8; 80]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let ci: u64 = order[k]
+        let off: u64 = k * FAST_VERTEX_BYTES
+        let _0: bool = prim.write_u16_le(mut qbuf, off, px[ci])
+        let _1: bool = prim.write_u16_le(mut qbuf, off + 2u64, py[ci])
+        let _2: bool = prim.write_u16_le(mut qbuf, off + 4u64, pz[ci])
+        let _3: bool = prim.write_u16_le(mut qbuf, off + 6u64, chunk_id)
+        let _4: bool = prim.write_u32_le(mut qbuf, off + 8u64, cols[ci])
+        let _5: bool = prim.write_u16_le(mut qbuf, off + 12u64, cu[ci])
+        let _6: bool = prim.write_u16_le(mut qbuf, off + 14u64, cv[ci])
+        qbuf[off + 16u64] = bls[ci]
+        qbuf[off + 17u64] = sls[ci]
+        qbuf[off + 18u64] = mat
+        qbuf[off + 19u64] = face
+        k += 1u64
+    }
+    out.push_bytes(qbuf)
+}
+
+priv fn fm_finalize_ranges(mut scratch: MesherScratch) {
+    let cursor: u32 = 0u32
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let vc: u32 = scratch.quad_counts[b] * 4u32
+        scratch.ranges[b] = BucketRange { first_vertex: cursor, vertex_count: vc }
+        cursor += vc
+        b += 1u64
+    }
+}
+
+priv fn fm_has_worst_case_capacity(scratch: MesherScratch) -> bool {
+    let need: u64 = FAST_MAX_QUADS_PER_BUCKET * FAST_QUAD_BYTES
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        if scratch.cap_bytes[b] < need {
+            return false
+        }
+        b += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [u32; 24] {
+    let counts: [u32; 24] = [0u32; 24]
+    if sec.is_all_air() {
+        return counts
+    }
+    let entries: [BlockAppearance] = table.entries.view_of()
+    if sec.is_all_opaque_interior() {
+        if fm_all_halo_faces_opaque(sec) {
+            return counts
+        }
+        let a: u64 = 0u64
+        while a < 16u64 {
+            let b: u64 = 0u64
+            while b < 16u64 {
+                let d_nb: u64 = (a + 1u64) * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[d_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = d_nb + FM_STRIDE_Y
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_DOWN)] += 1u32
+                    }
+                }
+                let u_nb: u64 = 17u64 * FM_STRIDE_Y + (a + 1u64) * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[u_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = u_nb - FM_STRIDE_Y
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_UP)] += 1u32
+                    }
+                }
+                let n_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64)
+                if (sec.flags[n_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = n_nb + FM_STRIDE_Z
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_NORTH)] += 1u32
+                    }
+                }
+                let s_nb: u64 = (a + 1u64) * FM_STRIDE_Y + 17u64 * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[s_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = s_nb - FM_STRIDE_Z
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_SOUTH)] += 1u32
+                    }
+                }
+                let w_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z
+                if (sec.flags[w_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = w_nb + 1u64
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_WEST)] += 1u32
+                    }
+                }
+                let e_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z + 17u64
+                if (sec.flags[e_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    let cur: u64 = e_nb - 1u64
+                    if (sec.flags[cur] & VOXEL_FLAG_CUSTOM) == 0u8 {
+                        let p: u8 = fm_lookup_app(entries, sec.block_id[cur]).render_pass
+                        counts[fast_bucket_index(p, FACE_EAST)] += 1u32
+                    }
+                }
+                b += 1u64
+            }
+            a += 1u64
+        }
+        return counts
+    }
+
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if !fm_row_has_non_air(sec, row) {
+                z += 1u64
+                continue
+            }
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let cur: u64 = row + x
+                let sf: u8 = sec.flags[cur]
+                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 || (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                    x += 1u64
+                    continue
+                }
+                let sid: u16 = sec.block_id[cur]
+                if sid == 0u16 {
+                    x += 1u64
+                    continue
+                }
+                let pass: u8 = fm_lookup_app(entries, sid).render_pass
+                let base_b: u64 = fast_bucket_index(pass, 0u8)
+                if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
+                    counts[base_b + 0u64] += 1u32
+                }
+                if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
+                    counts[base_b + 1u64] += 1u32
+                }
+                if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
+                    counts[base_b + 2u64] += 1u32
+                }
+                if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
+                    counts[base_b + 3u64] += 1u32
+                }
+                if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
+                    counts[base_b + 4u64] += 1u32
+                }
+                if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
+                    counts[base_b + 5u64] += 1u32
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    counts
+}
+
+priv fn fm_emit_boundary_face(
+    sec: PaddedSection18,
+    entries: [BlockAppearance],
+    cur: u64,
+    x: u32,
+    y: u32,
+    z: u32,
+    face: u8,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) {
+    let sf: u8 = sec.flags[cur]
+    if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+        return
+    }
+    let sid: u16 = sec.block_id[cur]
+    let app: BlockAppearance = fm_lookup_app(entries, sid)
+    let b: u64 = fast_bucket_index(app.render_pass, face)
+    fm_emit_quad_face(
+        sec, cur, x, y, z, face, sf, app,
+        16u32, 16u32, 16u32, 16u32, chunk_id,
+        mut scratch.buckets[b],
+    )
+    scratch.quad_counts[b] += 1u32
+    scratch.total_quads += 1u32
+}
+
+/// Steady-state, zero-allocation fast mesher core (`@budget(max_heap_allocs: 0)`).
+///
+/// Clears `scratch` (preserving capacity), skips all-air sections and empty rows, uses
+/// a shell-only pass when all `4,096` interior voxels are opaque full cubes, and appends
+/// packed 20-byte LE vertices directly into `scratch.buckets`. Callers must ensure each
+/// needed bucket in `scratch` already has sufficient reserved capacity (or call
+/// `mesh_section_fast`, which reserves once on cold buffers and delegates here).
+///
+/// Returns the total number of quads emitted across all 24 buckets.
+@budget(max_heap_allocs: 0)
+pub fn mesh_section_fast_core(
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    scratch.clear()
+    if sec.is_all_air() {
+        return 0u32
+    }
+    let entries: [BlockAppearance] = table.entries.view_of()
+
+    if sec.is_all_opaque_interior() {
+        if fm_all_halo_faces_opaque(sec) {
+            scratch.culled_faces = FM_SECTION_FACES_TOTAL
+            return 0u32
+        }
+        let a: u64 = 0u64
+        while a < 16u64 {
+            let b: u64 = 0u64
+            while b < 16u64 {
+                let d_nb: u64 = (a + 1u64) * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[d_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, d_nb + FM_STRIDE_Y,
+                        b.to_u32(), 0u32, a.to_u32(), FACE_DOWN, chunk_id, mut scratch,
+                    )
+                }
+                let u_nb: u64 = 17u64 * FM_STRIDE_Y + (a + 1u64) * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[u_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, u_nb - FM_STRIDE_Y,
+                        b.to_u32(), 15u32, a.to_u32(), FACE_UP, chunk_id, mut scratch,
+                    )
+                }
+                let n_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64)
+                if (sec.flags[n_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, n_nb + FM_STRIDE_Z,
+                        b.to_u32(), a.to_u32(), 0u32, FACE_NORTH, chunk_id, mut scratch,
+                    )
+                }
+                let s_nb: u64 = (a + 1u64) * FM_STRIDE_Y + 17u64 * FM_STRIDE_Z + (b + 1u64)
+                if (sec.flags[s_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, s_nb - FM_STRIDE_Z,
+                        b.to_u32(), a.to_u32(), 15u32, FACE_SOUTH, chunk_id, mut scratch,
+                    )
+                }
+                let w_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z
+                if (sec.flags[w_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, w_nb + 1u64,
+                        0u32, a.to_u32(), b.to_u32(), FACE_WEST, chunk_id, mut scratch,
+                    )
+                }
+                let e_nb: u64 = (a + 1u64) * FM_STRIDE_Y + (b + 1u64) * FM_STRIDE_Z + 17u64
+                if (sec.flags[e_nb] & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
+                    fm_emit_boundary_face(
+                        sec, entries, e_nb - 1u64,
+                        15u32, a.to_u32(), b.to_u32(), FACE_EAST, chunk_id, mut scratch,
+                    )
+                }
+                b += 1u64
+            }
+            a += 1u64
+        }
+        scratch.culled_faces = FM_SECTION_FACES_TOTAL - scratch.total_quads
+        fm_finalize_ranges(mut scratch)
+        return scratch.total_quads
+    }
+
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let y_u32: u32 = y.to_u32()
+        let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            if !fm_row_has_non_air(sec, row) {
+                z += 1u64
+                continue
+            }
+            let z_u32: u32 = z.to_u32()
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let cur: u64 = row + x
+                let sf: u8 = sec.flags[cur]
+                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 || (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                    x += 1u64
+                    continue
+                }
+                let sid: u16 = sec.block_id[cur]
+                if sid == 0u16 {
+                    x += 1u64
+                    continue
+                }
+                let c_down: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y])
+                let c_up: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y])
+                let c_north: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z])
+                let c_south: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z])
+                let c_west: bool = fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64])
+                let c_east: bool = fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64])
+                if c_down && c_up && c_north && c_south && c_west && c_east {
+                    scratch.culled_faces += 6u32
+                    x += 1u64
+                    continue
+                }
+                let app: BlockAppearance = fm_lookup_app(entries, sid)
+                let h00: u32 = 16u32
+                let h01: u32 = 16u32
+                let h11: u32 = 16u32
+                let h10: u32 = 16u32
+                if app.fluid_height > 0u8 {
+                    let sh: u32 = std.num.min<u8>(app.fluid_height, 16u8).to_u32()
+                    let above_id: u16 = sec.block_id[cur + FM_STRIDE_Y]
+                    if fm_same_fluid(entries, above_id, sid, app.render_pass) == 0u8 {
+                        h00 = fm_fluid_corner_height(sec, entries, cur, 0i64, 0i64, sid, app.render_pass, sh)
+                        h01 = fm_fluid_corner_height(sec, entries, cur, 0i64, 1i64, sid, app.render_pass, sh)
+                        h11 = fm_fluid_corner_height(sec, entries, cur, 1i64, 1i64, sid, app.render_pass, sh)
+                        h10 = fm_fluid_corner_height(sec, entries, cur, 1i64, 0i64, sid, app.render_pass, sh)
+                    }
+                }
+                let x_u32: u32 = x.to_u32()
+                let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
+                let culled: u32 = 0u32
+                if c_down {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 0u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                if c_up {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 1u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                if c_north {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 2u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                if c_south {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 3u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                if c_west {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 4u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                if c_east {
+                    culled += 1u32
+                } else {
+                    let bi: u64 = base_b + 5u64
+                    fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+                    scratch.quad_counts[bi] += 1u32
+                }
+                scratch.culled_faces += culled
+                scratch.total_quads += 6u32 - culled
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+
+    fm_finalize_ranges(mut scratch)
+    scratch.total_quads
+}
+
+/// Meshes `sec` using `table`, appending compact 20-byte LE vertices into `scratch`'s
+/// 24 per-`(render_pass, facing)` buckets and stamping `chunk_id` on every vertex.
+///
+/// Reuses existing bucket capacity with zero heap allocations once `scratch` is warm.
+/// On cold buckets, runs a zero-allocation quad-count pass, grows only buckets whose
+/// capacity falls short, and delegates emission to `mesh_section_fast_core`.
+/// When every bucket already holds `FAST_MAX_QUADS_PER_BUCKET`, runs in a single pass.
+///
+/// Returns the total number of quads emitted across all 24 buckets.
+pub fn mesh_section_fast(
+    sec: PaddedSection18,
+    table: BlockModelTable,
+    chunk_id: u16,
+    mut scratch: MesherScratch,
+) -> u32 {
+    if sec.is_all_air() || (sec.is_all_opaque_interior() && fm_all_halo_faces_opaque(sec)) {
+        return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+    }
+    if !fm_has_worst_case_capacity(scratch) {
+        let counts: [u32; 24] = fm_count_bucket_quads(sec, table)
+        scratch.clear()
+        let b: u64 = 0u64
+        while b < FAST_BUCKET_COUNT {
+            let need: u64 = counts[b].to_u64() * FAST_QUAD_BYTES
+            if need > scratch.cap_bytes[b] {
+                scratch.buckets[b].reserve_u8(need)
+                scratch.cap_bytes[b] = need
+            }
+            b += 1u64
+        }
+    }
+    mesh_section_fast_core(sec, table, chunk_id, mut scratch)
+}
+
+// ---------------------------------------------------------------------------
+// 5. 6x6 symmetric 36-bit CaveGraph BFS visibility builder
+// ---------------------------------------------------------------------------
+
+/// Returns the single-bit mask `1 << (from_face * 6 + to_face)` for `from_face, to_face`
+/// in `0..6`, or `0` when either index is out of range.
+pub fn cave_vis_bit(from_face: u8, to_face: u8) -> u64 {
+    if from_face >= FACE_COUNT || to_face >= FACE_COUNT {
+        return 0u64
+    }
+    1u64 << (from_face.to_u64() * 6u64 + to_face.to_u64())
+}
+
+/// Returns `true` when `mask` allows sight from `from_face` to `to_face` (`0..6`).
+pub fn cave_vis_can_see(mask: u64, from_face: u8, to_face: u8) -> bool {
+    let bit: u64 = cave_vis_bit(from_face, to_face)
+    bit != 0u64 && (mask & bit) != 0u64
+}
+
+priv fn fm_vis_is_set(visited: [u8], idx: u64) -> bool {
+    (visited[idx >> 3u64] & (1u8 << (idx & 7u64).to_u8())) != 0u8
+}
+
+priv fn fm_vis_mark(mut visited: [u8], idx: u64) {
+    let bi: u64 = idx >> 3u64
+    visited[bi] = visited[bi] | (1u8 << (idx & 7u64).to_u8())
+}
+
+priv fn fm_section_to_padded(idx: u64) -> u64 {
+    let x: u64 = idx & 15u64
+    let z: u64 = (idx >> 4u64) & 15u64
+    let y: u64 = idx >> 8u64
+    (y + 1u64) * FM_STRIDE_Y + (z + 1u64) * FM_STRIDE_Z + (x + 1u64)
+}
+
+priv fn fm_try_enqueue(
+    sec: PaddedSection18,
+    mut visited: [u8],
+    mut queue: [u16],
+    tail: u64,
+    next_idx: u64,
+) -> u64 {
+    if fm_vis_is_set(visited, next_idx) {
+        return tail
+    }
+    let p_idx: u64 = fm_section_to_padded(next_idx)
+    if (sec.flags[p_idx] & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+        return tail
+    }
+    fm_vis_mark(mut visited, next_idx)
+    queue[tail] = next_idx.to_u16()
+    tail + 1u64
+}
+
+priv fn fm_or_touched_pairs(vis: u64, touched: u8) -> u64 {
+    let out: u64 = vis
+    let t64: u64 = touched.to_u64()
+    let fa: u64 = 0u64
+    while fa < 6u64 {
+        if (touched & (1u8 << fa.to_u8())) != 0u8 {
+            out = out | (t64 << (fa * 6u64))
+        }
+        fa += 1u64
+    }
+    out
+}
+
+priv fn fm_flood_seed(
+    sec: PaddedSection18,
+    mut visited: [u8],
+    mut queue: [u16],
+    start: u64,
+    vis: u64,
+) -> u64 {
+    if vis == CAVE_VIS_ALL || fm_vis_is_set(visited, start) {
+        return vis
+    }
+    if (sec.flags[fm_section_to_padded(start)] & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+        return vis
+    }
+    fm_vis_mark(mut visited, start)
+    queue[0u64] = start.to_u16()
+    let head: u64 = 0u64
+    let tail: u64 = 1u64
+    let touched: u8 = 0u8
+    while head < tail {
+        let cur: u64 = queue[head].to_u64()
+        head += 1u64
+        let cx: u64 = cur & 15u64
+        let cz: u64 = (cur >> 4u64) & 15u64
+        let cy: u64 = cur >> 8u64
+
+        if cy == 0u64 {
+            touched = touched | prim.FACE_BIT_DOWN
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur - 256u64)
+        }
+        if cy == 15u64 {
+            touched = touched | prim.FACE_BIT_UP
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur + 256u64)
+        }
+        if cz == 0u64 {
+            touched = touched | prim.FACE_BIT_NORTH
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur - 16u64)
+        }
+        if cz == 15u64 {
+            touched = touched | prim.FACE_BIT_SOUTH
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur + 16u64)
+        }
+        if cx == 0u64 {
+            touched = touched | prim.FACE_BIT_WEST
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur - 1u64)
+        }
+        if cx == 15u64 {
+            touched = touched | prim.FACE_BIT_EAST
+        } else {
+            tail = fm_try_enqueue(sec, mut visited, mut queue, tail, cur + 1u64)
+        }
+    }
+    fm_or_touched_pairs(vis, touched)
+}
+
+/// Computes the exact symmetric `6 x 6` 36-bit CaveGraph visibility bitmask for `sec`
+/// using a fixed stack `[u8; 512]` visited bitset and `[u16; 4096]` BFS queue with zero
+/// heap allocations (`@budget(max_heap_allocs: 0)`).
+///
+/// Bit `fa * 6 + fb` (and its symmetric partner `fb * 6 + fa`) is set whenever a
+/// 6-connected path of non-opaque interior voxels touches both boundary face `fa` and
+/// boundary face `fb`. Early-outs to `CAVE_VIS_ALL` when `sec` is all-air or has fewer
+/// than `256` opaque full cubes (cannot seal or separate any face pair), and to
+/// `CAVE_VIS_NONE` when all `4,096` interior voxels are opaque full cubes.
+@budget(max_heap_allocs: 0)
+pub fn compute_cave_visibility_36bit(sec: PaddedSection18) -> u64 {
+    if sec.is_all_air() || sec.opaque_count < FM_CAVE_SEAL_MIN {
+        return CAVE_VIS_ALL
+    }
+    if sec.is_all_opaque_interior() {
+        return CAVE_VIS_NONE
+    }
+    let visited: [u8; 512] = [0u8; 512]
+    let queue: [u16; 4096] = [0u16; 4096]
+    let vis: u64 = 0u64
+
+    // Bottom (y = 0) and top (y = 15) boundary faces.
+    let z: u32 = 0u32
+    while z < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(x, 0u32, z).to_u64(), vis)
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(x, 15u32, z).to_u64(), vis)
+            if vis == CAVE_VIS_ALL {
+                return CAVE_VIS_ALL
+            }
+            x += 1u32
+        }
+        z += 1u32
+    }
+
+    // North (z = 0) and south (z = 15) boundary faces (excluding y = 0 and y = 15).
+    let y: u32 = 1u32
+    while y < 15u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(x, y, 0u32).to_u64(), vis)
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(x, y, 15u32).to_u64(), vis)
+            if vis == CAVE_VIS_ALL {
+                return CAVE_VIS_ALL
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    // West (x = 0) and east (x = 15) boundary faces (excluding y/z edges).
+    let y2: u32 = 1u32
+    while y2 < 15u32 {
+        let z2: u32 = 1u32
+        while z2 < 15u32 {
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(0u32, y2, z2).to_u64(), vis)
+            vis = fm_flood_seed(sec, mut visited, mut queue, section_idx(15u32, y2, z2).to_u64(), vis)
+            if vis == CAVE_VIS_ALL {
+                return CAVE_VIS_ALL
+            }
+            z2 += 1u32
+        }
+        y2 += 1u32
+    }
+
+    vis
+}
