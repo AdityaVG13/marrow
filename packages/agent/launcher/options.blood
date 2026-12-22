@@ -1,7 +1,9 @@
 namespace launcher
 
 // Pure-Blood silent OpenAL Soft audio environment helpers and deterministic
-// Minecraft `options.txt` generator (`caps: []`).
+// Minecraft `options.txt` generator backed by `marrow/bcfg` (`bcfg.OptionsDoc`,
+// `caps: []`). Callers parsing or merging existing `options.txt` files should
+// use `bcfg.parse_options(raw, ':')` directly.
 
 /// Environment variable selecting the OpenAL Soft output driver.
 pub const ALSOFT_DRIVERS_ENV: str = "ALSOFT_DRIVERS"
@@ -192,62 +194,63 @@ pub fn OptionsConfig.for_audio_mode(mode: AudioMode) -> OptionsConfig {
     }
 }
 
-priv fn push_bool_opt(mut out: std.bytes.Bytes, key: str, val: bool) {
-    out.push_str(key)
-    out.push_byte(':')
-    out.push_str(if val { "true" } else { "false" })
-    out.push_byte('\n')
+priv fn set_opt(mut doc: bcfg.OptionsDoc, key: str, val: str) {
+    let _: bool = doc.set(key, val)
 }
 
-priv fn push_u64_opt(mut out: std.bytes.Bytes, key: str, val: u64) {
-    out.push_str(key)
-    out.push_byte(':')
+priv fn set_bool_opt(mut doc: bcfg.OptionsDoc, key: str, val: bool) {
+    set_opt(mut doc, key, if val { "true" } else { "false" })
+}
+
+priv fn set_u64_opt(mut doc: bcfg.OptionsDoc, key: str, val: u64) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
     out.push_u64(val)
-    out.push_byte('\n')
+    set_opt(mut doc, key, std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn push_pct_opt(mut out: std.bytes.Bytes, key: str, pct_raw: u8) {
+priv fn set_pct_opt(mut doc: bcfg.OptionsDoc, key: str, pct_raw: u8) {
     let pct: u8 = if pct_raw > 100u8 { 100u8 } else { pct_raw }
-    out.push_str(key)
-    out.push_byte(':')
-    if pct == 0u8 {
-        out.push_str("0.0")
+    let val: str = if pct == 0u8 {
+        "0.0"
     } else if pct == 100u8 {
-        out.push_str("1.0")
+        "1.0"
     } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
         out.push_str("0.")
-        let tens: u8 = pct / 10u8
+        out.push_byte('0' + (pct / 10u8))
         let ones: u8 = pct % 10u8
-        out.push_byte('0' + tens)
         if ones != 0u8 {
             out.push_byte('0' + ones)
         }
+        std.text.from_utf8_lossy(out.view_of())
     }
-    out.push_byte('\n')
+    set_opt(mut doc, key, val)
 }
 
-/// Renders `cfg` into deterministic, LF-terminated vanilla Minecraft `options.txt` text.
+/// Renders `cfg` into deterministic, LF-terminated vanilla Minecraft `options.txt` text
+/// via `bcfg.OptionsDoc`.
 pub fn render_options_txt(cfg: OptionsConfig) -> str {
     let narrator: u64 = if cfg.narrator > 3u8 { 3u64 } else { cfg.narrator.to_u64() }
     let max_fps: u64 = std.num.clamp<u32>(cfg.max_fps, 10u32, 260u32).to_u64()
     let render_dist: u64 = std.num.clamp<u8>(cfg.render_distance, 2u8, 32u8).to_u64()
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
-    push_bool_opt(mut out, "pauseOnLostFocus", cfg.pause_on_lost_focus)
-    push_bool_opt(mut out, "enableVsync", cfg.enable_vsync)
-    push_u64_opt(mut out, "maxFps", max_fps)
-    push_pct_opt(mut out, "soundCategory_master", cfg.master_volume_pct)
-    push_pct_opt(mut out, "soundCategory_music", cfg.music_volume_pct)
-    push_u64_opt(mut out, "narrator", narrator)
-    push_bool_opt(mut out, "skipMultiplayerWarning", cfg.skip_multiplayer_warning)
-    push_bool_opt(mut out, "onboardAccessibility", cfg.onboard_accessibility)
-    out.push_str(if cfg.tutorial_done { "tutorialStep:none\n" } else { "tutorialStep:movement\n" })
-    push_u64_opt(mut out, "renderDistance", render_dist)
-    push_u64_opt(mut out, "guiScale", cfg.gui_scale.to_u64())
-    std.text.from_utf8_lossy(out.view_of())
+    let doc: bcfg.OptionsDoc = bcfg.OptionsDoc.new(':')
+    set_bool_opt(mut doc, "pauseOnLostFocus", cfg.pause_on_lost_focus)
+    set_bool_opt(mut doc, "enableVsync", cfg.enable_vsync)
+    set_u64_opt(mut doc, "maxFps", max_fps)
+    set_pct_opt(mut doc, "soundCategory_master", cfg.master_volume_pct)
+    set_pct_opt(mut doc, "soundCategory_music", cfg.music_volume_pct)
+    set_u64_opt(mut doc, "narrator", narrator)
+    set_bool_opt(mut doc, "skipMultiplayerWarning", cfg.skip_multiplayer_warning)
+    set_bool_opt(mut doc, "onboardAccessibility", cfg.onboard_accessibility)
+    set_opt(mut doc, "tutorialStep", if cfg.tutorial_done { "none" } else { "movement" })
+    set_u64_opt(mut doc, "renderDistance", render_dist)
+    set_u64_opt(mut doc, "guiScale", cfg.gui_scale.to_u64())
+    doc.encode()
 }
 
-/// Renders `cfg` into deterministic, LF-terminated vanilla Minecraft `1.7.10` `options.txt` text.
+/// Renders `cfg` into deterministic, LF-terminated vanilla Minecraft `1.7.10` `options.txt` text
+/// via `bcfg.OptionsDoc`.
 ///
 /// Emits `1.7.10`-valid keys (`soundCategory_master`, `soundCategory_music`,
 /// `pauseOnLostFocus`, `guiScale`, `fboEnable:true`, `renderDistance` clamped to `[2, 16]`,
@@ -263,21 +266,21 @@ pub fn render_options_txt_1_7_10(
     let max_fps: u64 = std.num.clamp<u32>(cfg.max_fps, 10u32, 260u32).to_u64()
     let render_dist: u64 = std.num.clamp<u8>(cfg.render_distance, 2u8, 16u8).to_u64()
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
-    push_pct_opt(mut out, "soundCategory_master", cfg.master_volume_pct)
-    push_pct_opt(mut out, "soundCategory_music", cfg.music_volume_pct)
-    push_bool_opt(mut out, "pauseOnLostFocus", cfg.pause_on_lost_focus)
-    push_u64_opt(mut out, "guiScale", cfg.gui_scale.to_u64())
-    push_bool_opt(mut out, "fboEnable", true)
-    push_u64_opt(mut out, "renderDistance", render_dist)
-    push_u64_opt(mut out, "maxFps", max_fps)
-    push_bool_opt(mut out, "enableVsync", cfg.enable_vsync)
-    push_u64_opt(mut out, "overrideWidth", override_width.to_u64())
-    push_u64_opt(mut out, "overrideHeight", override_height.to_u64())
-    push_bool_opt(mut out, "snooperEnabled", false)
-    push_u64_opt(mut out, "narrator", narrator)
-    out.push_str(if cfg.tutorial_done { "tutorialStep:none\n" } else { "tutorialStep:movement\n" })
-    std.text.from_utf8_lossy(out.view_of())
+    let doc: bcfg.OptionsDoc = bcfg.OptionsDoc.new(':')
+    set_pct_opt(mut doc, "soundCategory_master", cfg.master_volume_pct)
+    set_pct_opt(mut doc, "soundCategory_music", cfg.music_volume_pct)
+    set_bool_opt(mut doc, "pauseOnLostFocus", cfg.pause_on_lost_focus)
+    set_u64_opt(mut doc, "guiScale", cfg.gui_scale.to_u64())
+    set_bool_opt(mut doc, "fboEnable", true)
+    set_u64_opt(mut doc, "renderDistance", render_dist)
+    set_u64_opt(mut doc, "maxFps", max_fps)
+    set_bool_opt(mut doc, "enableVsync", cfg.enable_vsync)
+    set_u64_opt(mut doc, "overrideWidth", override_width.to_u64())
+    set_u64_opt(mut doc, "overrideHeight", override_height.to_u64())
+    set_bool_opt(mut doc, "snooperEnabled", false)
+    set_u64_opt(mut doc, "narrator", narrator)
+    set_opt(mut doc, "tutorialStep", if cfg.tutorial_done { "none" } else { "movement" })
+    doc.encode()
 }
 
 /// Renders `cfg` for `mc_version`, dispatching `"1.7.10"` to `render_options_txt_1_7_10`
