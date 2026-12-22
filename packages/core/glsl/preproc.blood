@@ -551,7 +551,10 @@ priv enum IncludeLine {
     None,
     /// Line contains `#include "<target>"`.
     Found {
+        /// Raw include path between double quotes.
         target: str,
+        /// Byte offset immediately after the closing double quote.
+        after_quote: u64,
     },
     /// Line begins with `#include` but is syntactically malformed.
     Malformed,
@@ -581,7 +584,7 @@ priv fn parse_include_directive(line: [u8]) -> IncludeLine {
     if q_end >= n || q_end == q_start {
         return .Malformed
     }
-    .Found { target: raw_to_str(line[q_start..q_end]) }
+    .Found { target: raw_to_str(line[q_start..q_end]), after_quote: q_end + 1u64 }
 }
 
 /// Updates block-comment nesting state across `line`, ignoring `//` line comments.
@@ -660,7 +663,7 @@ priv fn expand_file_rec(
                     drop_last_str(mut st.active_stack)
                     return .Err(.BadInclude { file: path.clone(), line: line_no })
                 },
-                .Found { target } => {
+                .Found { target, after_quote } => {
                     handled = true
                     let resolved: str = match normalize_include_path(path, target, line_no) {
                         .Ok(r) => move r,
@@ -700,12 +703,27 @@ priv fn expand_file_rec(
                             return .Err(move err)
                         },
                     }
-                    match push_line_marker(mut st.out, line_no + 1u32, file_id, path, root_file) {
+                    let opens_block: bool = advance_block_comment_state(
+                        line[after_quote..line.len()],
+                        false,
+                    )
+                    let resume_line: u32 = if opens_block { line_no } else { line_no + 1u32 }
+                    match push_line_marker(mut st.out, resume_line, file_id, path, root_file) {
                         .Ok(_) => (),
                         .Err(err) => {
                             drop_last_str(mut st.active_stack)
                             return .Err(move err)
                         },
+                    }
+                    if opens_block {
+                        match push_line_checked(mut st.out, line[after_quote..line.len()], root_file) {
+                            .Ok(_) => (),
+                            .Err(err) => {
+                                drop_last_str(mut st.active_stack)
+                                return .Err(move err)
+                            },
+                        }
+                        in_block = true
                     }
                 },
             }
@@ -853,10 +871,19 @@ priv fn seed_macro_if_absent(mut env: Map<str, str>, key: str, val: str) {
     }
 }
 
-/// Formats a positive quality/depth `f32` with up to three fractional digits for macro seeding.
+/// Maximum finite quality/depth `f32` accepted by `format_macro_f32` before falling back to `"1.0"`.
+priv const MAX_MACRO_F32: f32 = 1_000_000.0f32
+
+/// Formats a non-negative quality/depth `f32` (`0.0..=1_000_000.0`) with up to three fractional
+/// digits for macro seeding, falling back to `"1.0"` for negative, non-finite, or out-of-range
+/// values so scaling to `u64` cannot overflow.
 priv fn format_macro_f32(v: f32) -> str {
-    let safe: f32 = if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 1.0f32 }
-    let scaled: u64 = (safe * 1000.0f32 + 0.5f32).to_u64()
+    let safe: f32 = if std.f32.is_finite(v) && v >= 0.0f32 && v <= MAX_MACRO_F32 {
+        v
+    } else {
+        1.0f32
+    }
+    let scaled: u64 = (safe.to_f64() * 1000.0f64 + 0.5f64).to_u64()
     let whole: u64 = scaled / 1000u64
     let frac: u64 = scaled % 1000u64
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
@@ -889,6 +916,35 @@ priv fn format_macro_f32(v: f32) -> str {
 /// `MC_SHADOW_QUALITY`, `MC_NORMAL_MAP`, `MC_SPECULAR_MAP`, `MC_HAND_DEPTH`,
 /// `MC_OLD_HAND_LIGHT`, `IS_IRIS`, and `GL_core_profile`) into `env` without overwriting
 /// entries already set by the caller.
+///
+/// Because `glsl` is pure (`caps: []`), `BuiltinMacroConfig.defaults` leaves `os` and `vendor`
+/// as `.None` (callers with host metadata populate them explicitly) and leaves `is_iris` as
+/// `false` until Iris-gated uniforms and stages (such as `bedrockLevel`, `cloudHeight`,
+/// `isRightHanded`, `is_invisible`, `renderStage`, `endFlashIntensityM`, `endFlashPosition`,
+/// `lightningBoltPosition`, `is_hurt`, and `separateEntityDraws`) are populated end-to-end.
+///
+/// Unsupported `IRIS_FEATURE_*` and sibling `IRIS_*` macros are intentionally left undefined
+/// (never advertised ahead of real runtime support):
+/// - `IRIS_FEATURE_BLOCK_EMISSION_ATTRIBUTE`: requires `at_midBlock.w` emission byte in chunk
+///   vertices; `GLSL_ATTR_LOC_AT_MID_BLOCK` (`8`) is reserved only and vanilla
+///   `DefaultVertexFormat.BLOCK` does not populate `at_midBlock`.
+/// - `IRIS_FEATURE_CUSTOM_IMAGES`: no `image.*` texture allocation or `glBindImageTexture`.
+/// - `IRIS_FEATURE_SSBO`: `bufferObject.<binding>` is parsed only, never allocated or bound.
+/// - `IRIS_FEATURE_COMPUTE_SHADERS`: no `glDispatchCompute` dispatch for `.csh` stages.
+/// - `IRIS_FEATURE_SEPARATE_HARDWARE_SAMPLERS`: `shadowtex0..1` split raw/PCF units by declared
+///   sampler type, but `separateHardwareSamplers` and `shadowtex0HW`/`shadowtex1HW` are unsupported.
+/// - `IRIS_FEATURE_PER_BUFFER_BLENDING`: `blend.<pass>.colortexN` falls back to scalar `set_blend`
+///   when GL 4.0 indexed blend procs are absent, and skips `shadowcolor` passes.
+/// - `IRIS_FEATURE_NO_SHADOW_FILTERING`: per-texture shadow filtering toggles are not wired.
+/// - `IRIS_FEATURE_ENTITY_TRANSLUCENT`: `gbuffers_entities_translucent` and
+///   `gbuffers_block_translucent` are not routed separately by `ShaderGbufferBridge`.
+/// - `IRIS_FEATURE_FADE_VARIABLE`: `chunkFade` is not implemented.
+/// - `IRIS_FEATURE_FADE_TO_BLACK`: not implemented.
+/// - `IRIS_FEATURE_REVERSED_CULLING`: `shadow.culling = reversed` is not implemented.
+/// - `IRIS_FEATURE_HIGHER_SHADOWCOLOR`: only `shadowcolor0..1` are allocated.
+/// - `IRIS_FEATURE_TESSELLATION_SHADERS`: no `.tcs`/`.tes` support.
+/// - `IRIS_VERSION`, `IRIS_INLINE_GLINT`, `IRIS_HAS_CONNECTED_TEXTURES`, and
+///   `IRIS_HAS_TRANSLUCENCY_SORTING`: not implemented.
 pub fn seed_builtin_macros(mut env: Map<str, str>, cfg: BuiltinMacroConfig) {
     let eff_gl: u32 = if cfg.gl_version < 330u32 { 330u32 } else { cfg.gl_version }
     let eff_glsl: u32 = if cfg.glsl_version < 330u32 { eff_gl } else { cfg.glsl_version }
@@ -965,12 +1021,24 @@ priv fn extract_bracket_values(comment: [u8]) -> Option<Vec<str>> {
 
 /// Finds the byte offset of the first `//` outside block comments inside `line[from..end]`, or `end`.
 priv fn find_line_comment_pos(line: [u8], from: u64, end: u64) -> u64 {
+    let in_block: bool = false
     let i: u64 = from
     while i + 1u64 < end {
-        if is_line_comment_at(line, i, end) {
+        if in_block {
+            if is_block_close_at(line, i, end) {
+                in_block = false
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_line_comment_at(line, i, end) {
             return i
+        } else if is_block_open_at(line, i, end) {
+            in_block = true
+            i += 2u64
+        } else {
+            i += 1u64
         }
-        i += 1u64
     }
     end
 }
