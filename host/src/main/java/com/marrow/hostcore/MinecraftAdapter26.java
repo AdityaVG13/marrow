@@ -111,6 +111,8 @@ public final class MinecraftAdapter26
 
     // CMD_STORAGE_TRANSFER wire header & flags live on VanillaPortBusBridge.
 
+    private static final int MOVE_SET_ANGLES = 1 << 13;
+
     private static final int MCNT_FLAG_SHAPES_V1 = 1 << 1;
     private static final int MSHP_MAGIC = 0x4D534850;
     private static final int MSHP_HEADER_BYTES = 16;
@@ -4074,7 +4076,7 @@ public final class MinecraftAdapter26
     private int consumeFrameOut() {
         OffHeapRegion frame = runtime.hostFrame();
         int cur = frame.getInt(HostAbi.HF_OUT_FLAGS);
-        int bits = cur & HostAbi.OUT_MOVEMENT_OVERRIDE;
+        int bits = cur & (HostAbi.OUT_MOVEMENT_OVERRIDE | HostAbi.OUT_SET_ANGLES);
         if (bits != 0) {
             frame.putInt(HostAbi.HF_OUT_FLAGS, cur & ~bits);
         }
@@ -4156,12 +4158,21 @@ public final class MinecraftAdapter26
         } else if ((outFlags & HostAbi.OUT_GRAB_CURSOR) != 0) {
             setCursorGrab(true);
         }
-        if ((outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0) {
-            dispatchSyntheticKeys(mc != null ? mc : minecraftInstance);
+        Object inst = mc != null ? mc : minecraftInstance;
+        boolean moveOvr = (outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
+        int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
+        if (moveOvr) {
+            dispatchSyntheticKeys(inst);
+        }
+        if ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0) {
+            OffHeapRegion frame = runtime.hostFrame();
+            applyPlayerAngles(
+                inst,
+                frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH),
+                frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L));
         }
         int quitBits = outFlags | runtime.hostFrame().getInt(HostAbi.HF_OUT_FLAGS);
         if ((quitBits & HostAbi.OUT_QUIT) != 0 && !quitRequested) {
-            Object inst = mc != null ? mc : minecraftInstance;
             if (inst == null) {
                 return;
             }
@@ -4175,6 +4186,33 @@ public final class MinecraftAdapter26
             } catch (Throwable t) {
                 reportHookError("mc.stop", t);
             }
+        }
+    }
+
+    private void applyPlayerAngles(Object mc, float yaw, float pitch) {
+        if (mc == null || !Float.isFinite(yaw) || !Float.isFinite(pitch)) {
+            return;
+        }
+        ClientHandles ch = ensureClientHandles(mc);
+        if (ch == null || ch.mcPlayer == null) {
+            return;
+        }
+        float clampedPitch = Math.max(-90.0f, Math.min(90.0f, pitch));
+        try {
+            Object player = ch.mcPlayer.invokeExact(mc);
+            if (player != null) {
+                if (ch.entitySetYRot != null) {
+                    ch.entitySetYRot.invokeExact(player, yaw);
+                }
+                if (ch.entitySetXRot != null) {
+                    ch.entitySetXRot.invokeExact(player, clampedPitch);
+                }
+                if (ch.entitySetYHeadRot != null) {
+                    ch.entitySetYHeadRot.invokeExact(player, yaw);
+                }
+            }
+        } catch (Throwable t) {
+            reportHookError("applyPlayerAngles", t);
         }
     }
 
@@ -6050,8 +6088,10 @@ public final class MinecraftAdapter26
                         return null;
                     }
                     boolean data = isServerData(args[0]);
-                    String ns = (String) mNs.invokeExact(args[1]);
-                    String path = (String) mPath.invokeExact(args[1]);
+                    Object nsObj = mNs.invokeExact(args[1]);
+                    Object pathObj = mPath.invokeExact(args[1]);
+                    String ns = (String) nsObj;
+                    String path = (String) pathObj;
                     return wrapIoSupplier(cl, ioIf, vpack.getResource(data, ns, path));
                 }
                 if (pc == 4 && args[0] != null && args[1] instanceof String
@@ -7752,6 +7792,9 @@ public final class MinecraftAdapter26
         final Object fogTypeLava;
         final Object fogTypePowderSnow;
 
+        final MethodHandle entitySetYRot;
+        final MethodHandle entitySetXRot;
+        final MethodHandle entitySetYHeadRot;
         final MethodHandle livingGetHealth;
         final MethodHandle mobEffectsNightVision;
         final MethodHandle livingHasEffect;
@@ -7991,6 +8034,10 @@ public final class MinecraftAdapter26
             fogTypeLava = readStaticOpt(sym, cl, diag, ft, "LAVA");
             fogTypePowderSnow = readStaticOpt(sym, cl, diag, ft, "POWDER_SNOW");
 
+            String ent = "net/minecraft/world/entity/Entity";
+            entitySetYRot = bindMethod(sym, cl, pub, diag, ent, "setYRot", "(F)V", false, MT_V_OF, false);
+            entitySetXRot = bindMethod(sym, cl, pub, diag, ent, "setXRot", "(F)V", false, MT_V_OF, false);
+            entitySetYHeadRot = bindMethod(sym, cl, pub, diag, ent, "setYHeadRot", "(F)V", false, MT_V_OF, false);
             livingGetHealth = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "getHealth", "()F", false, MT_F_O, false);
             mobEffectsNightVision = bindGetter(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffects",

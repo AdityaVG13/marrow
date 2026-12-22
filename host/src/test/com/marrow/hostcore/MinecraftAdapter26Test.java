@@ -961,6 +961,18 @@ public final class MinecraftAdapter26Test {
             String vcatHex = b.configs.get(VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX);
             check(vcatHex != null && !vcatHex.isEmpty(), "W8 #7 (26): VCAT hex published on init");
 
+            // W8 virtual PackResources getResource: invokes Identifier.getNamespace/getPath via (Object)Object without WrongMethodTypeException.
+            Method mBuildPr = MinecraftAdapter26.class.getDeclaredMethod(
+                "buildVirtualPackResources",
+                ClassLoader.class, SymbolTable.class, VirtualPackV2.class,
+                Object.class, Object.class, Object.class, Class.class, Class.class);
+            mBuildPr.setAccessible(true);
+            Object prProxy = mBuildPr.invoke(ad, tcl, rt.symbolTable(), rt.getVirtualPack(),
+                "loc", "title", "CLIENT", Object.class, Object.class);
+            check(prProxy instanceof W8PackRes26, "W8 vpack: PackResources proxy created");
+            W8IoSup26 got = ((W8PackRes26) prProxy).getResource("CLIENT", new W8Id26("marrow:textures/missing.png"));
+            check(got == null, "W8 vpack: getResource returns null for absent asset without WrongMethodTypeException");
+
             // #7 VanillaPortBusBridge delegation (short payload rejected cleanly, bridge accessor non-null).
             check(ad.vanillaPortBusBridge() != null, "W8 #7 (26): vanillaPortBusBridge() initialized");
             check(ad.onServerCommand(HostAbi.CMD_STORAGE_TRANSFER, 0, new byte[4], 0, 4),
@@ -1057,6 +1069,8 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", W8Bp26.class.getName().replace('.', '/') },
             { "net/minecraft/world/item/Item", W8Itm26.class.getName().replace('.', '/') },
             { "net/minecraft/world/item/Item$Properties", W8Ip26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/packs/PackResources", W8PackRes26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/packs/resources/IoSupplier", W8IoSup26.class.getName().replace('.', '/') },
         };
         String lReg = "L" + cls[0][1] + ";";
         String lId = "L" + cls[3][1] + ";";
@@ -1070,6 +1084,8 @@ public final class MinecraftAdapter26Test {
         };
         String[][] mtds = {
             { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)" + lId },
+            { "net/minecraft/resources/Identifier", "getNamespace", "()Ljava/lang/String;", "getNamespace", "()Ljava/lang/String;" },
+            { "net/minecraft/resources/Identifier", "getPath", "()Ljava/lang/String;", "getPath", "()Ljava/lang/String;" },
             { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(" + lId + ")Z" },
             { "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;", "create", "(" + lRk + lId + ")" + lRk },
             { "net/minecraft/core/Registry", "register", "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;", "register", "(" + lReg + lRk + "Ljava/lang/Object;)Ljava/lang/Object;" },
@@ -1136,8 +1152,12 @@ public final class MinecraftAdapter26Test {
             if (failFlaky && "m26b:flaky".equals(s)) { return null; }
             return new W8Id26(s);
         }
+        public String getNamespace() { int c = id.indexOf(':'); return c > 0 ? id.substring(0, c) : "minecraft"; }
+        public String getPath() { int c = id.indexOf(':'); return c > 0 ? id.substring(c + 1) : id; }
         @Override public String toString() { return id; }
     }
+    public interface W8IoSup26 { InputStream get() throws IOException; }
+    public interface W8PackRes26 { W8IoSup26 getResource(Object packType, W8Id26 id); }
     public static final class W8Rk26 {
         public final W8Id26 loc;
         public W8Rk26(W8Id26 loc) { this.loc = loc; }
@@ -2022,6 +2042,22 @@ public final class MinecraftAdapter26Test {
             check(!rt.gbufferBridge().isInFrame(), "W8 #7 (26): gbuffer exits frame on onFrameEnd");
             rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
 
+            // W8 OUT_SET_ANGLES: forwards HF_OUT_FREECAM_YAW_PITCH to player setYRot/setXRot/setYHeadRot (pitch clamped).
+            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH, 123.5f);
+            frame.putFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L, -120.0f);
+            frame.putInt(HostAbi.HF_OUT_FLAGS, frame.getInt(HostAbi.HF_OUT_FLAGS) | HostAbi.OUT_SET_ANGLES);
+            writeCamOverride[0] = false;
+            MinecraftAdapter26.onClientTickHook(mc);
+            Object localPlayer = getField(mc, "player");
+            check(Math.abs(((Float) getField(localPlayer, "yRot")).floatValue() - 123.5f) < 1.0e-4f,
+                "W8 OUT_SET_ANGLES: player.yRot == 123.5");
+            check(Math.abs(((Float) getField(localPlayer, "xRot")).floatValue() - (-90.0f)) < 1.0e-4f,
+                "W8 OUT_SET_ANGLES: player.xRot clamped to -90.0");
+            check(Math.abs(((Float) getField(localPlayer, "yHeadRot")).floatValue() - 123.5f) < 1.0e-4f,
+                "W8 OUT_SET_ANGLES: player.yHeadRot == 123.5");
+            checkEq(0, frame.getInt(HostAbi.HF_OUT_FLAGS) & HostAbi.OUT_SET_ANGLES,
+                "W8 OUT_SET_ANGLES: bit cleared from HF_OUT_FLAGS");
+
             // Player leave removes Bob only.
             rawPlayers.remove(p2);
             MinecraftAdapter26.onPlayerLeaveHook(plist, p2);
@@ -2439,7 +2475,10 @@ public final class MinecraftAdapter26Test {
                 + "  public int getId() { return id; } public UUID getUUID() { return uuid; }\n"
                 + "  public String getScoreboardName() { return name; } public Level level() { return lvl; }\n"
                 + "  public double getX() { return 1.0; } public double getY() { return 64.0; } public double getZ() { return 2.0; }\n"
-                + "  public float getYRot() { return 0f; } public float getXRot() { return 0f; }\n"
+                + "  public float yRot; public float xRot; public float yHeadRot;\n"
+                + "  public float getYRot() { return yRot; } public float getXRot() { return xRot; }\n"
+                + "  public void setYRot(float v) { yRot = v; } public void setXRot(float v) { xRot = v; }\n"
+                + "  public void setYHeadRot(float v) { yHeadRot = v; }\n"
                 + "  public boolean isShiftKeyDown() { return false; }\n"
                 + "}");
         srcs.put("net.minecraft.world.entity.LivingEntity",
