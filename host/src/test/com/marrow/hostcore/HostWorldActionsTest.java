@@ -1626,6 +1626,124 @@ public final class HostWorldActionsTest {
         checkEq(1, actDirVme.flushPendingDrops(srvDirVme), "direct VME recovery flush spawns remaining 1");
         checkEq(1, ((StubModItemEntity) owDirVme.spawned.get(1)).stack.count, "direct VME suffix count == 1");
         checkEq(0, actDirVme.pendingDropCount(), "direct VME queue empty after recovery");
+
+        // 1e. InternalError thrown by HostDiagRing clock while logging HWA_DROP_PARTIAL_REQUEUE
+        // (after HWA_DROP_SPAWN_FALSE) must leave strictly the 1-item suffix pending, not 1 + 65.
+        final InternalError logBoom = new InternalError("simulated clock error on HWA_DROP_PARTIAL_REQUEUE");
+        final AtomicBoolean logThrewOnce = new AtomicBoolean(false);
+        final HostDiagRing[] logRingRef = new HostDiagRing[1];
+        LongSupplier throwingMonoClock = new LongSupplier() {
+            private long tick = 1L;
+
+            @Override
+            public long getAsLong() {
+                HostDiagRing ring = logRingRef[0];
+                if (!logThrewOnce.get() && ring != null) {
+                    for (HostDiagRing.Entry entry : ring.snapshot()) {
+                        if ("HWA_DROP_SPAWN_FALSE".equals(entry.code())) {
+                            logThrewOnce.set(true);
+                            throw logBoom;
+                        }
+                    }
+                }
+                return tick++;
+            }
+        };
+        HostDiagRing logRing = new HostDiagRing(
+                HostDiagRing.DEFAULT_CAPACITY,
+                0L,
+                new LongSupplier() {
+                    @Override
+                    public long getAsLong() {
+                        return 1_700_000_000_000L;
+                    }
+                },
+                throwingMonoClock);
+        logRingRef[0] = logRing;
+        HostWorldActions actLogVme = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, logRing);
+        StubModServer srvLogVme = new StubModServer();
+        check(actLogVme.handleDropItems(srvLogVme, p65, 0, p65.length), "queue 65 before partial-requeue log error");
+        StubModServerLevel owLogVme = new StubModServerLevel(StubModLevel.OW);
+        owLogVme.rejectOnAddCall = 2;
+        srvLogVme.putLevel(owLogVme);
+        Throwable caughtLogVme = null;
+        try {
+            actLogVme.flushPendingDrops(srvLogVme);
+        } catch (InternalError e) {
+            caughtLogVme = e;
+        }
+        check(caughtLogVme == logBoom, "flushPendingDrops rethrew InternalError from HWA_DROP_PARTIAL_REQUEUE log");
+        check(logThrewOnce.get(), "throwing clock triggered once after HWA_DROP_SPAWN_FALSE");
+        checkEq(1, owLogVme.spawned.size(), "64 chunk spawned before partial-requeue log error");
+        checkEq(64, ((StubModItemEntity) owLogVme.spawned.get(0)).stack.count, "first spawned chunk is 64");
+        checkEq(1, actLogVme.pendingDropCount(), "strictly 1 pending command remains after log error");
+
+        owLogVme.rejectOnAddCall = -1;
+        checkEq(1, actLogVme.flushPendingDrops(srvLogVme), "recovery flush completes strictly 1 remaining command");
+        checkEq(0, actLogVme.pendingDropCount(), "queue empty after partial-requeue log error recovery");
+        checkEq(2, owLogVme.spawned.size(), "total 2 entities spawned across both flushes (not 3)");
+        long totalSpawnedLogVme = 0L;
+        for (Object ent : owLogVme.spawned) {
+            totalSpawnedLogVme += ((StubModItemEntity) ent).stack.count;
+        }
+        checkEq(65L, totalSpawnedLogVme, "total spawned items across both flushes == 65 (not 130)");
+        checkEq(1, ((StubModItemEntity) owLogVme.spawned.get(1)).stack.count, "recovery spawned strictly 1 item");
+
+        // Also ensure an aliased duplicate DropItemsCommand queued right behind batch[0] is not
+        // truncated by stale activeProgress when HWA_DROP_PARTIAL_REQUEUE throws InternalError.
+        final InternalError aliasBoom = new InternalError("simulated clock error with aliased trailing drop");
+        final AtomicBoolean aliasThrewOnce = new AtomicBoolean(false);
+        final HostDiagRing[] aliasRingRef = new HostDiagRing[1];
+        HostDiagRing aliasRing = new HostDiagRing(
+                HostDiagRing.DEFAULT_CAPACITY,
+                0L,
+                new LongSupplier() {
+                    @Override
+                    public long getAsLong() {
+                        return 1_700_000_000_000L;
+                    }
+                },
+                new LongSupplier() {
+                    private long tick = 1L;
+
+                    @Override
+                    public long getAsLong() {
+                        HostDiagRing ring = aliasRingRef[0];
+                        if (!aliasThrewOnce.get() && ring != null) {
+                            for (HostDiagRing.Entry entry : ring.snapshot()) {
+                                if ("HWA_DROP_SPAWN_FALSE".equals(entry.code())) {
+                                    aliasThrewOnce.set(true);
+                                    throw aliasBoom;
+                                }
+                            }
+                        }
+                        return tick++;
+                    }
+                });
+        aliasRingRef[0] = aliasRing;
+        HostWorldActions actAlias = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, aliasRing);
+        StubModServer srvAlias = new StubModServer();
+        HostWorldActions.DropItemsCommand sharedCmd65 = HostWorldActions.decodeDropItems(p65, 0, p65.length);
+        check(actAlias.handleDropItems(srvAlias, sharedCmd65), "queue first aliased 65 command");
+        check(actAlias.handleDropItems(srvAlias, sharedCmd65), "queue second identical 65 command reference");
+        StubModServerLevel owAlias = new StubModServerLevel(StubModLevel.OW);
+        owAlias.rejectOnAddCall = 2;
+        srvAlias.putLevel(owAlias);
+        Throwable caughtAlias = null;
+        try {
+            actAlias.flushPendingDrops(srvAlias);
+        } catch (InternalError e) {
+            caughtAlias = e;
+        }
+        check(caughtAlias == aliasBoom, "aliased flush rethrew InternalError");
+        checkEq(2, actAlias.pendingDropCount(), "1-item suffix plus full second 65 command remain pending");
+        owAlias.rejectOnAddCall = -1;
+        checkEq(2, actAlias.flushPendingDrops(srvAlias), "aliased recovery flush spawns both commands");
+        long totalAliasItems = 0L;
+        for (Object ent : owAlias.spawned) {
+            totalAliasItems += ((StubModItemEntity) ent).stack.count;
+        }
+        checkEq(130L, totalAliasItems, "aliased trailing 65 command preserved in full (64 + 1 + 64 + 1 = 130)");
     }
 
     private static void testTeleport121() throws Exception {

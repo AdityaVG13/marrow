@@ -61,6 +61,7 @@ public final class InputDpiSyncTest {
         testMinecraftSoundDispatcherSymbolTableBinding();
         testNonFiniteDpiAndSoundQueueHardening();
         testAuditOpenAlUpdateAndVoiceCleanup();
+        testAuditReentrantEvictionAndExplicitStop();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1404,12 +1405,14 @@ public final class InputDpiSyncTest {
         final FakeSoundManager26 sm26 = new FakeSoundManager26();
 
         static boolean throwOnStop;
+        static Runnable onStop;
 
         static void reset() {
             played.clear();
             stopped.clear();
             stopAllCalled = false;
             throwOnStop = false;
+            onStop = null;
         }
 
         public FakeSoundManager21 getSm21() {
@@ -1543,6 +1546,10 @@ public final class InputDpiSyncTest {
             public void stop(FakeSoundIfc inst) {
                 if (throwOnStop) {
                     throw new IllegalStateException("injected stop failure");
+                }
+                Runnable hook = onStop;
+                if (hook != null) {
+                    hook.run();
                 }
                 stopped.add((FakeSoundInst) inst);
             }
@@ -2123,6 +2130,125 @@ public final class InputDpiSyncTest {
         check(d21.dispatch(overflow) == DispatchResult.DISPATCHED, "new voice succeeds once slot is freed");
         d21.shutdown();
         eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1, "shutdown stops all remaining voices");
+    }
+
+    private static void testAuditReentrantEvictionAndExplicitStop() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
+        long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
+
+        // Reentrant dispatch during eviction stopInstance must not exceed MAX_TRACKED_MC_VOICES.
+        FakeMc21.reset();
+        final FakeMc21 fakeMc = new FakeMc21();
+        final MinecraftSoundDispatcher d21 = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeMc, null, new MockOpenAlBackend(), diag);
+        d21.registerSoundId("minecraft:block.anvil.land");
+        for (int i = 1; i <= SoundCommandQueue.MAX_TRACKED_MC_VOICES; i++) {
+            SoundCommand fill = new SoundCommand(
+                    SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) i, 0,
+                    0f, 0f, 0f, 1f, 1f, false, true, false, false);
+            check(d21.dispatch(fill) == DispatchResult.DISPATCHED, "reentrant fill voice " + i);
+        }
+        eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES, "64 voices tracked before eviction");
+
+        final SoundCommand voice65 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) (SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1), 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand voice66 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) (SoundCommandQueue.MAX_TRACKED_MC_VOICES + 2), 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final AtomicReference<DispatchResult> reentrantResult = new AtomicReference<DispatchResult>();
+        final AtomicInteger stopHooks = new AtomicInteger();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                if (stopHooks.getAndIncrement() == 0) {
+                    FakeMc21.onStop = null;
+                    reentrantResult.set(d21.dispatch(voice66));
+                }
+            }
+        };
+        DispatchResult outerResult;
+        try {
+            outerResult = d21.dispatch(voice65);
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(stopHooks.get(), 1, "reentrant stop hook ran once");
+        check(reentrantResult.get() == DispatchResult.DISPATCHED, "reentrant voice 66 claimed freed slot");
+        check(outerResult == DispatchResult.FAILED, "outer voice 65 rejected once freed slot was consumed");
+        check(d21.getTrackedMinecraftVoiceCount() <= SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "tracked voice count never exceeds MAX_TRACKED_MC_VOICES");
+        eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "tracked voice count stays at MAX_TRACKED_MC_VOICES");
+        eq(FakeMc21.played.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1,
+                "outer voice 65 was not played when rejected");
+        Object voice66Handle = FakeMc21.played.get(SoundCommandQueue.MAX_TRACKED_MC_VOICES);
+        int stoppedBeforeShutdown = FakeMc21.stopped.size();
+        d21.shutdown();
+        eq(FakeMc21.stopped.size() - stoppedBeforeShutdown, SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "shutdown stops all 64 remaining voices");
+        check(FakeMc21.stopped.contains(voice66Handle), "reentrant voice 66 was tracked and stopped on shutdown");
+
+        // Explicit STOP must retain the tracked handle when stopInstance throws so retry STOP succeeds.
+        FakeMc21.reset();
+        final FakeMc21 fakeMcStop = new FakeMc21();
+        final MinecraftSoundDispatcher d21Stop = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeMcStop, null, new MockOpenAlBackend(), diag);
+        d21Stop.registerSoundId("minecraft:block.anvil.land");
+        SoundCommand play99 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 99L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand stop99 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 99L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d21Stop.dispatch(play99) == DispatchResult.DISPATCHED, "play voice 99");
+        Object handle99 = FakeMc21.played.get(0);
+        eq(d21Stop.getTrackedMinecraftVoiceCount(), 1, "voice 99 tracked");
+
+        FakeMc21.throwOnStop = true;
+        check(d21Stop.dispatch(stop99) == DispatchResult.FAILED, "STOP 99 fails when stopInstance throws");
+        eq(FakeMc21.stopped.size(), 0, "handle 99 not stopped while fault active");
+        eq(d21Stop.getTrackedMinecraftVoiceCount(), 1, "voice 99 remains tracked after STOP failure");
+
+        FakeMc21.throwOnStop = false;
+        check(d21Stop.dispatch(stop99) == DispatchResult.DISPATCHED, "retry STOP 99 succeeds after fault cleared");
+        eq(FakeMc21.stopped.size(), 1, "retry STOP 99 invoked stopInstance");
+        check(FakeMc21.stopped.get(0) == handle99, "retry STOP 99 stopped the original handle");
+        eq(d21Stop.getTrackedMinecraftVoiceCount(), 0, "voice 99 removed after successful STOP");
+
+        // Explicit STOP must also only remove the matching handle if replaced concurrently during stopInstance.
+        FakeMc21.reset();
+        final SoundCommand play100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand stop100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d21Stop.dispatch(play100) == DispatchResult.DISPATCHED, "play voice 100 original");
+        final AtomicReference<DispatchResult> replaceResult = new AtomicReference<DispatchResult>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                replaceResult.set(d21Stop.dispatch(play100));
+            }
+        };
+        try {
+            check(d21Stop.dispatch(stop100) == DispatchResult.DISPATCHED, "outer STOP 100 succeeds");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        check(replaceResult.get() == DispatchResult.DISPATCHED, "reentrant replacement of voice 100 succeeded");
+        Object handle100Replacement = FakeMc21.played.get(1);
+        eq(d21Stop.getTrackedMinecraftVoiceCount(), 1, "replacement voice 100 handle preserved");
+        check(d21Stop.dispatch(stop100) == DispatchResult.DISPATCHED, "STOP 100 stops replacement handle");
+        check(FakeMc21.stopped.get(FakeMc21.stopped.size() - 1) == handle100Replacement,
+                "second STOP 100 targeted replacement handle");
+        eq(d21Stop.getTrackedMinecraftVoiceCount(), 0, "voice 100 count returns to 0");
+        d21Stop.shutdown();
     }
 
     private static void eqd(double actual, double expected, String msg) {

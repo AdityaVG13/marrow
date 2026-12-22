@@ -1115,11 +1115,12 @@ public final class HostWorldActions {
                         stillPending = new ArrayList<DropItemsCommand>();
                     }
                     stillPending.add(cmd);
+                    processed = i + 1;
                 } else {
                     SpawnOutcome outcome = spawnDropInLevel(sh, level, cmd, false, activeProgress);
-                    activeProgress.reset();
                     if (outcome.complete) {
                         flushed++;
+                        processed = i + 1;
                     } else if (outcome.remainder != null) {
                         if (stillPending == null) {
                             stillPending = new ArrayList<DropItemsCommand>();
@@ -1131,6 +1132,11 @@ public final class HostWorldActions {
                         batchPartialSpawnedEntities += outcome.spawnedEntities;
                         batchPartialUnspawnedEntities += outcome.unspawnedEntities;
                         batchPartialLastDim = cmd.dim;
+                        // Retain activeProgress until the suffix is stored, then advance processed
+                        // and clear activeProgress before logging so a VirtualMachineError inside
+                        // diag.warn neither requeues the original command nor aliases batch[i + 1].
+                        processed = i + 1;
+                        activeProgress.reset();
                         diag.warn("HWA_DROP_PARTIAL_REQUEUE",
                                 "Partial pending CMD_DROP_ITEMS spawn dim=" + cmd.dim
                                         + " spawned=" + outcome.spawnedItems
@@ -1138,11 +1144,11 @@ public final class HostWorldActions {
                                         + "; requeuing remaining entries=" + outcome.remainder.stackCount());
                     } else {
                         failedFlushCount.incrementAndGet();
+                        processed = i + 1;
                         diag.warn("HWA_DROP_FLUSH_FAIL",
                                 "Discarded pending CMD_DROP_ITEMS after spawn failure dim=" + cmd.dim);
                     }
                 }
-                processed = i + 1;
             }
         } finally {
             synchronized (pendingLock) {

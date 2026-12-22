@@ -2193,6 +2193,10 @@ public final class SoundCommandQueue {
                             // A newer voice replaced this key while stopping the prior handle; do not overwrite it.
                             return DispatchResult.FAILED;
                         }
+                        if (trackedMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                            // Another dispatch consumed the freed slot while stopping the prior or evicted handle.
+                            return DispatchResult.FAILED;
+                        }
                         trackedMcVoices.put(key, instance);
                         instanceTracked = true;
                     }
@@ -2375,12 +2379,18 @@ public final class SoundCommandQueue {
                 }
                 return;
             }
-            Object instance;
+            final Long key = Long.valueOf(voiceId);
+            final Object instance;
             synchronized (mcVoiceLock) {
-                instance = trackedMcVoices.remove(Long.valueOf(voiceId));
+                instance = trackedMcVoices.get(key);
             }
             if (instance != null) {
                 mcBackend.stopInstance(soundManager, instance);
+                synchronized (mcVoiceLock) {
+                    if (trackedMcVoices.get(key) == instance) {
+                        trackedMcVoices.remove(key);
+                    }
+                }
             }
         }
 
