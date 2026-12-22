@@ -528,3 +528,212 @@ test "jpb_zero_alloc_lookup_budget" {
     assert meta_len == jei_pack_mcmeta_json().len()
     assert p0_len == "assets/jei/textures/gui/sprites/bookmark_list_background_v2.png".len()
 }
+
+priv fn jpb_t_assert_keybind_unique(mut seen: [u64; 40], mut count: u64, h: u64) {
+    assert count < 40u64
+    let i: u64 = 0u64
+    while i < count {
+        assert seen[i] != h
+        i += 1u64
+    }
+    seen[count] = h
+    count += 1u64
+}
+
+test "jpb_keybinds_match_config_defaults_and_mcnt_clot_determinism" {
+    // Modifier bitmasks stay aligned between `marrow.MOD_*` and `content.KEYMOD_*`.
+    assert marrow.MOD_SHIFT.to_u16() == content.KEYMOD_SHIFT
+    assert marrow.MOD_CTRL.to_u16() == content.KEYMOD_CTRL
+    assert marrow.MOD_ALT.to_u16() == content.KEYMOD_ALT
+    assert marrow.MOD_SUPER.to_u16() == content.KEYMOD_SUPER
+
+    // `build_jei_mcnt_clot` is deterministic and byte-identical to `build_jei_clot` and `build_jei_companion_clot`.
+    let clot_a: Vec<u8> = build_jei_mcnt_clot()
+    let clot_b: Vec<u8> = build_jei_mcnt_clot()
+    let raw: [u8] = clot_a.view_of()
+    assert std.bytes.eq(raw, clot_b.view_of())
+    assert std.bytes.eq(raw, build_jei_clot().view_of())
+    assert std.bytes.eq(raw, build_jei_companion_clot().view_of())
+    assert pack.verify_header(raw) is .Ok(_)
+    assert pack.verify_digest(raw) is .Ok(_)
+
+    // Embedded `SECT_CONTENT_DEFS` `MCNT` blob is deterministic and contains all 40 keybinds
+    // (36 configurable rows from `config_screen.blood` + 4 upstream alternate mouse entries).
+    let blob_a: Vec<u8> = build_jei_mcnt_blob()
+    let blob_b: Vec<u8> = build_jei_mcnt_blob()
+    let mcnt: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+    assert std.bytes.eq(blob_a.view_of(), blob_b.view_of())
+    assert std.bytes.eq(mcnt, blob_a.view_of())
+
+    let .Ok(cv) = content.ContentPackView.open(mcnt) else {
+        assert false
+        return
+    }
+    assert CONFIG_KEYBIND_COUNT == 36u64
+    assert JEI_MCNT_KEYBIND_COUNT == 40u32
+    assert content.ContentPackView.count(cv, content.TBL_KEYBIND) == JEI_MCNT_KEYBIND_COUNT
+    assert content.count_of(mcnt, content.TBL_KEYBIND) == JEI_MCNT_KEYBIND_COUNT
+
+    // All 40 `TBL_KEYBIND` entries are sorted with strictly unique `id_hash` values and
+    // reference valid `BIND_CATEGORY` (`"JEI"`) strings.
+    let prev_hash: u64 = 0u64
+    let ti: u32 = 0u32
+    while ti < JEI_MCNT_KEYBIND_COUNT {
+        let .Some(kd) = content.keybind_at(mcnt, ti) else {
+            assert false
+            return
+        }
+        if ti > 0u32 {
+            assert kd.id_hash > prev_hash
+        }
+        prev_hash = kd.id_hash
+        let name_bytes: [u8] = content.read_str(mcnt, kd.name_off, kd.name_len)
+        assert std.hash.xxh64(name_bytes, 0u64) == kd.id_hash
+        assert std.bytes.eq(content.read_str(mcnt, kd.category_off, kd.category_len), BIND_CATEGORY)
+        ti += 1u32
+    }
+
+    // Verify all 36 configurable rows (`0..36`) match `JeiConfig.defaults()` verbatim.
+    let cfg: JeiConfig = JeiConfig.defaults()
+    let cfg_paths: [str; 36] = [
+        "toggle_overlay",
+        "focus_search",
+        "show_recipes",
+        "show_uses",
+        "toggle_bookmark",
+        "history_back",
+        "recipe_forward",
+        "toggle_bookmark_overlay",
+        "previous_page",
+        "next_page",
+        "previous_category",
+        "next_category",
+        "previous_recipe_page",
+        "next_recipe_page",
+        "pause_recipe_cycling",
+        "close_recipe_gui",
+        "toggle_cheat_mode",
+        "toggle_cheat_mode_config_button",
+        "cheat_one_item",
+        "cheat_item_stack",
+        "toggle_edit_mode",
+        "toggle_hide_ingredient",
+        "toggle_wildcard_hide_ingredient",
+        "transfer_recipe_bookmark",
+        "max_transfer_recipe_bookmark",
+        "transfer_recipe_gui",
+        "max_transfer_recipe_gui",
+        "quick_move",
+        "share_to_chat",
+        "clear_search_bar",
+        "previous_search",
+        "next_search",
+        "copy_recipe_id",
+        "spawn_light_overlay",
+        "chunk_boundaries",
+        "recipe_tree_dag",
+    ]
+    let seen: [u64; 40] = [0u64; 40]
+    let seen_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < CONFIG_KEYBIND_COUNT {
+        let path: str = cfg_paths[i]
+        let h: u64 = content.id_hash("jei", path)
+        jpb_t_assert_keybind_unique(mut seen, mut seen_count, h)
+        let .Some(kb) = content.find_keybind(mcnt, h) else {
+            assert false
+            return
+        }
+        assert kb.id_hash == h
+        assert kb.default_key == cfg.keybind_codes[i].to_u16()
+        assert kb.mod_mask == cfg.keybind_mods[i].to_u16()
+        let want_ctx: u8 = if i == 0u64 {
+            content.KEYCTX_ANY
+        } else if i == 33u64 || i == 34u64 {
+            content.KEYCTX_INGAME
+        } else {
+            content.KEYCTX_GUI
+        }
+        assert kb.context == want_ctx
+        assert std.bytes.eq(content.read_str(mcnt, kb.name_off, kb.name_len), "jei:${path}")
+        assert std.bytes.eq(content.read_str(mcnt, kb.category_off, kb.category_len), BIND_CATEGORY)
+        assert config_keybind_label(i).len() > 0u64
+        i += 1u64
+    }
+
+    // Spot-check defaults that previously drifted against `config_screen.blood`.
+    let .Some(kb_bm_ov) = content.find_keybind(mcnt, content.id_hash("jei", "toggle_bookmark_overlay")) else {
+        assert false
+        return
+    }
+    assert kb_bm_ov.default_key == marrow.KEY_B.to_u16() && kb_bm_ov.mod_mask == 0u16
+    let .Some(kb_wild) = content.find_keybind(mcnt, content.id_hash("jei", "toggle_wildcard_hide_ingredient")) else {
+        assert false
+        return
+    }
+    assert kb_wild.default_key == 0u16 && kb_wild.mod_mask == (content.KEYMOD_CTRL | content.KEYMOD_SHIFT)
+    let .Some(kb_clr) = content.find_keybind(mcnt, content.id_hash("jei", "clear_search_bar")) else {
+        assert false
+        return
+    }
+    assert kb_clr.default_key == 0u16 && kb_clr.mod_mask == 0u16
+    let .Some(kb_max_bm) = content.find_keybind(mcnt, content.id_hash("jei", "max_transfer_recipe_bookmark")) else {
+        assert false
+        return
+    }
+    assert kb_max_bm.default_key == 0u16 && kb_max_bm.mod_mask == content.KEYMOD_SHIFT
+    let .Some(kb_cheat_cfg) = content.find_keybind(mcnt, content.id_hash("jei", "toggle_cheat_mode_config_button")) else {
+        assert false
+        return
+    }
+    assert kb_cheat_cfg.default_key == 0u16 && kb_cheat_cfg.mod_mask == content.KEYMOD_CTRL
+    let .Some(kb_cheat_1) = content.find_keybind(mcnt, content.id_hash("jei", "cheat_one_item")) else {
+        assert false
+        return
+    }
+    assert kb_cheat_1.default_key == 0u16 && kb_cheat_1.mod_mask == 0u16
+    let .Some(kb_cheat_s) = content.find_keybind(mcnt, content.id_hash("jei", "cheat_item_stack")) else {
+        assert false
+        return
+    }
+    assert kb_cheat_s.default_key == 0u16 && kb_cheat_s.mod_mask == 0u16
+    let .Some(kb_hide) = content.find_keybind(mcnt, content.id_hash("jei", "toggle_hide_ingredient")) else {
+        assert false
+        return
+    }
+    assert kb_hide.default_key == 0u16 && kb_hide.mod_mask == content.KEYMOD_CTRL
+
+    // Verify the 4 upstream alternate mouse-only bindings remain registered and distinct.
+    let alt_paths: [str; 4] = ["show_recipe2", "show_uses2", "cheat_one_item2", "cheat_item_stack2"]
+    let alt_keys: [u16; 4] = [
+        input.MOUSE_1.to_u16(),
+        input.MOUSE_2.to_u16(),
+        input.MOUSE_2.to_u16(),
+        input.MOUSE_3.to_u16(),
+    ]
+    let ai: u64 = 0u64
+    while ai < 4u64 {
+        let ap: str = alt_paths[ai]
+        let ah: u64 = content.id_hash("jei", ap)
+        jpb_t_assert_keybind_unique(mut seen, mut seen_count, ah)
+        let .Some(akb) = content.find_keybind(mcnt, ah) else {
+            assert false
+            return
+        }
+        assert akb.default_key == alt_keys[ai]
+        assert akb.mod_mask == 0u16
+        assert akb.context == content.KEYCTX_GUI
+        assert std.bytes.eq(content.read_str(mcnt, akb.name_off, akb.name_len), "jei:${ap}")
+        assert std.bytes.eq(content.read_str(mcnt, akb.category_off, akb.category_len), BIND_CATEGORY)
+        ai += 1u64
+    }
+    assert seen_count == JEI_MCNT_KEYBIND_COUNT.to_u64()
+    assert content.find_keybind(mcnt, content.id_hash("jei", "nonexistent_keybind")) is .None
+
+    // Verify `jpb_add_cfg_keybind` bounds guard and `jpb_cfg_mods_to_keymod` mask stripping.
+    assert jpb_cfg_mods_to_keymod(0xFFu8) == (content.KEYMOD_SHIFT | content.KEYMOD_CTRL | content.KEYMOD_ALT | content.KEYMOD_SUPER)
+    let guard_cb: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    jpb_add_cfg_keybind(mut guard_cb, cfg, CONFIG_KEYBIND_COUNT, "out_of_range", content.KEYCTX_GUI)
+    let guard_blob: Vec<u8> = content.ContentPackBuilder.finish(move guard_cb)
+    assert content.count_of(guard_blob.view_of(), content.TBL_KEYBIND) == 0u32
+}
