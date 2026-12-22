@@ -1556,3 +1556,205 @@ test "bloodstream SDK v2 stateful lifecycle helpers and 0-arg hooks match marrow
         assert !st.initialized && !st.bs.drawer_open
     }
 }
+
+test "multi-pass synthetic shaderpack prepare+composite+composite1+final with custom noisetex, DRAWBUFFERS:01, flip, and ping-pong" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("texture.noise = tex/noise.png\n")
+    props.push_str("texture.composite1.uLut = tex/lut.png\n")
+    props.push_str("flip.composite.colortex0 = true\n")
+    props.push_str("flip.composite.colortex1 = true\n")
+    props.push_str("flip.composite1.colortex0 = false\n")
+    props.push_str("scale.composite1 = 0.5 0.5\n")
+    props.push_str("size.buffer.colortex1 = 0.5 0.5\n")
+    props.push_str("bufferObject.0 = 4096\n")
+    props.push_str("shadowHardwareFiltering = true\n")
+    props.push_str("blend.composite1 = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO\n")
+    props.push_str("sliders = BLOOM_AMT\n")
+    props.push_str("profile.HIGH = BLOOM_AMT=2.0\n")
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+
+    let px_noise: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8,
+    ]
+    let noise_png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, px_noise, false)
+    let lut_png: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, [64u8, 128u8, 192u8, 255u8], false)
+    w.add_file("shaders/tex/noise.png", noise_png.view_of(), false)?
+    pl_add_text(mut w, "shaders/tex/noise.png.mcmeta", "{\"texture\":{\"blur\":false,\"clamp\":true}}", false)
+    w.add_file("shaders/tex/lut.png", lut_png.view_of(), false)?
+
+    let v120: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let db01: str = pl_block_comment("DRAWBUFFERS:01")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+
+    pl_add_text(mut w, "shaders/prepare.vsh", v120, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 120\n${db1}\nvarying vec2 uv;\nvoid main() { gl_FragData[0] = vec4(uv, 0.0, 1.0); }\n", false)
+
+    pl_add_text(mut w, "shaders/composite.vsh", v120, false)
+    pl_add_text(mut w, "shaders/composite.fsh", "#version 120\n#define BLOOM_AMT 1.0 // [0.5 1.0 2.0]\n${db01}\nvarying vec2 uv;\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nuniform sampler2D depthtex0;\nuniform sampler2D noisetex;\nuniform float viewWidth;\nuniform float frameTimeCounter;\nuniform int worldTime;\nuniform vec3 sunPosition;\nvoid main() { vec4 c = texture2D(colortex0, uv) + texture2D(colortex1, uv) + texture2D(noisetex, uv); gl_FragData[0] = c + vec4(frameTimeCounter * 0.0 + viewWidth * 0.0 + float(worldTime) * 0.0 + sunPosition.y * 0.0); gl_FragData[1] = texture2D(depthtex0, uv); }\n", true)
+
+    pl_add_text(mut w, "shaders/composite1.vsh", v120, false)
+    pl_add_text(mut w, "shaders/composite1.fsh", "#version 120\n${db0}\nvarying vec2 uv;\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nuniform sampler2D uLut;\nuniform sampler2D noisetex;\nvoid main() { gl_FragData[0] = texture2D(colortex0, uv) * texture2D(colortex1, uv) * texture2D(uLut, uv) * texture2D(noisetex, uv); }\n", false)
+
+    pl_add_text(mut w, "shaders/final.vsh", v120, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 120\nvarying vec2 uv;\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, uv); }\n", false)
+
+    let raw_zip: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("SynthMulti", "shaderpacks/SynthMulti.zip", raw_zip.view_of(), 0i32, "HIGH", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_d) => {
+            assert false
+            return
+        },
+    }
+    assert cp.meta.pass_count == 4u32
+    assert cp.meta.pass_stages[0] == "prepare"
+    assert cp.meta.pass_stages[1] == "composite"
+    assert cp.meta.pass_stages[2] == "composite1"
+    assert cp.meta.pass_stages[3] == "final"
+    assert cp.texture_assets.len() == 2u64
+    assert cp.texture_assets[0].desc.sampler == "noisetex"
+    assert cp.texture_assets[0].mcmeta_blur == .Some(false)
+    assert cp.texture_assets[0].mcmeta_clamp == .Some(true)
+    assert cp.buffer_objects.len() == 1u64 && cp.buffer_objects[0].binding == 0u32 && cp.buffer_objects[0].size_bytes == 4096u64
+    assert cp.pass_scales.len() == 1u64 && cp.pass_scales[0].pass == "composite1" && cp.pass_scales[0].scale_x == 0.5f32
+    assert cp.graph.consts.shadow_hardware_filtering
+
+    // Fullscreen vertex shaders synthesize the oversized triangle via gl_VertexID (no unbound VBO attribute).
+    let comp_v: str = cp.passes[1].vertex.source.clone()
+    assert comp_v.contains("marrow_QuadVerts[gl_VertexID]")
+    assert !comp_v.contains("in vec2 marrow_QuadPos;")
+    assert comp_v.contains("#define texelFetch2D texelFetch")
+    assert comp_v.contains("#define MC_HAND_DEPTH 0.125")
+
+    // Verify ping-pong parity and feedback-avoidance across prepare -> composite -> composite1 -> final.
+    assert !cp.passes[1].bindings.has_feedback_loop()
+    assert !cp.passes[2].bindings.has_feedback_loop()
+    assert cp.passes[1].bindings.flip_state_before == 0x0002u16
+    assert (cp.passes[1].bindings.flip_state_after & 0x0003u16) == 0x0001u16
+    assert (cp.passes[2].bindings.flip_state_before & 0x0001u16) == 0x0001u16
+    assert (cp.passes[2].bindings.feedback_avoided_mask & 0x0001u16) != 0u16
+    assert (cp.passes[2].bindings.write_main_mask & 0x0001u16) != 0u16
+    assert (cp.passes[3].bindings.flip_state_before & 0x0001u16) == 0x0001u16
+
+    let s = gl_api.mock_gl_new()
+    let pid: u32 = 1u32
+    while pid <= 32u32 {
+        gl_api.mock_gl_set_ubo_index(s, pid, "IrisUniforms", 0i32)
+        gl_api.mock_gl_set_ubo_index(s, pid, "StdUniforms", 1i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "viewWidth", 10i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "frameTimeCounter", 11i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "worldTime", 12i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "noisetex", 13i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "uLut", 14i32)
+        pid += 1u32
+    }
+
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 640u32, 360u32) is .Ok(_)
+        assert rt.ready && rt.uses_noisetex && rt.noise_tex != 0u32 && rt.owns_noise_tex
+        assert rt.custom_textures.len() == 1u64 && rt.custom_textures[0].sampler == "uLut" && rt.custom_textures[0].tex != 0u32
+        assert rt.pool.main_tex[0] != 0u32 && rt.pool.alt_tex[0] != 0u32
+        assert rt.pool.main_tex[1] != 0u32 && rt.pool.alt_tex[1] != 0u32
+        assert rt.pool.widths[1] == 320u32 && rt.pool.heights[1] == 180u32
+        assert rt.passes[2].target_w == 320u32 && rt.passes[2].target_h == 180u32
+        assert rt.passes[1].uses_noisetex && rt.passes[2].uses_noisetex
+        assert rt.passes[2].custom_binds.len() == 1u64
+
+        let frame: [u8; 4096] = [0u8; 4096]
+        wire.put_u64_le(mut frame, wire.HF_FRAME_INDEX, 10u64)
+        wire.put_u64_le(mut frame, wire.HF_VIRTUAL_TIME_NS, 2_500_000_000u64)
+        wire.put_f32_le(mut frame, wire.HF_DT_SEC, 0.016f32)
+        wire.put_i64_le(mut frame, wire.HF_WORLD_TIME_TICKS, 6000i64)
+        wire.put_f32_le(mut frame, wire.HF_RAIN_STRENGTH, 0.5f32)
+        wire.put_u32_le(mut frame, wire.HF_EYE_IN_WATER, 1u32)
+        let proj: math.M4 = math.m4_perspective(1.2f32, 640.0f32 / 360.0f32, 0.05f32, 256.0f32)
+        let mi: u64 = 0u64
+        while mi < 16u64 {
+            wire.put_f32_le(mut frame, wire.HF_GBUFFER_PROJ + mi * 4u64, proj.m[mi])
+            mi += 1u64
+        }
+        let u: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame, 640u32, 360u32)
+        assert u.frame_time_counter > 2.4f32 && u.frame_time_counter < 2.6f32
+        assert u.near > 0.04f32 && u.near < 0.06f32
+        assert u.far > 250.0f32 && u.far < 262.0f32
+        assert u.is_eye_in_water == 1i32
+        assert u.sun_position.y > 90.0f32 && u.moon_position.y < -90.0f32
+
+        let u1f_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f)
+        let bc_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor)
+        let bd_before: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth)
+        assert PassGraphRuntime.execute_with_targets(mut rt, u, 42u32, 100u32, 101u32, false)
+        assert rt.last_passes_executed == 4u32
+        assert rt.last_seeded_color && rt.last_seeded_depth
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.Uniform1f) >= u1f_before + 2u64
+        // 1 host seed blit + 1 feedback-avoided copy-back blit for composite1 colortex0.
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitColor) == bc_before + 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) >= bd_before + 1u64
+        assert gl_api.mock_gl_is_balanced(s)
+
+        PassGraphRuntime.destroy(mut rt)
+        assert !rt.ready && rt.noise_tex == 0u32 && rt.custom_textures.len() == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "scan_shaderpacks_dir and compile_folder_pack load zip and unpacked shaderpacks via MemFs" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nuniform sampler2D noisetex;\nout vec4 o0;\nvoid main() { o0 = texture(noisetex, vec2(0.5)); }\n"
+    pl_add_text(mut w, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/final.fsh", fsh, false)
+    let alpha_zip: Vec<u8> = w.finish()
+    let noise_png: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, [12u8, 34u8, 56u8, 255u8], false)
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(s) } {
+        std.sys.Fs.make_dir_all("game/shaderpacks/BetaFolder/shaders/tex")?
+        std.sys.Fs.make_dir_all("game/shaderpacks/EmptyDir")?
+        std.sys.Fs.write_atomic("game/shaderpacks/AlphaPack.zip", alpha_zip.view_of())?
+        std.sys.Fs.write_atomic("game/shaderpacks/.hidden.zip", alpha_zip.view_of())?
+        std.sys.Fs.write_atomic("game/shaderpacks/BetaFolder/shaders/final.vsh", vsh)?
+        std.sys.Fs.write_atomic("game/shaderpacks/BetaFolder/shaders/final.fsh", fsh)?
+        std.sys.Fs.write_atomic("game/shaderpacks/BetaFolder/shaders/shaders.properties", "texture.noise = tex/noise.png\n")?
+        std.sys.Fs.write_atomic("game/shaderpacks/BetaFolder/shaders/tex/noise.png", noise_png.view_of())?
+
+        let found: Vec<DiscoveredShaderPack> = scan_shaderpacks_dir("game")
+        assert found.len() == 2u64
+        assert !found[0].is_dir && found[0].path == "game/shaderpacks/AlphaPack.zip"
+        assert found[1].is_dir && found[1].path == "game/shaderpacks/BetaFolder"
+
+        let st: BloodstreamState = BloodstreamState.new()
+        assert register_shaderpacks_dir(mut st, "game", 0i32) == 2u32
+        assert zip_pack_count(st) == 2u32
+        assert find_zip_pack(st, "AlphaPack.zip") == .Some(0u32)
+        assert find_zip_pack(st, "BetaFolder") == .Some(1u32)
+
+        let opts: ShaderPackOptions = ShaderPackOptions.new()
+        let act = activate_shaderpack_path_gpu(mut st, "", "game/shaderpacks/BetaFolder", 0i32, opts, CoreUpgradeConfig.default_330(), 320u32, 240u32)
+        assert act == .Ok(1u32)
+        assert st.pass_rt.ready && st.pass_rt.noise_tex != 0u32
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert PassGraphRuntime.execute(mut st.pass_rt, u, 0u32)
+        assert st.pass_rt.last_passes_executed == 1u32
+
+        // Clearing bloodstream.zip_pack back to "" must mark dirty_config so marrow.bcfg flushes Off.
+        st.dirty_config = false
+        assert apply_host_zip_config(mut st, "")
+        assert st.active_zip_pack is .None && st.committed_zip_pack is .None && st.dirty_config
+        st.dirty_config = false
+        assert apply_host_zip_config(mut st, "shaderpacks/MissingLater.zip")
+        assert st.dirty_config && st.pending_zip_pack_id == "shaderpacks/MissingLater.zip"
+        st.dirty_config = false
+        assert apply_host_zip_config(mut st, "")
+        assert st.dirty_config && st.pending_zip_pack_id.is_empty()
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}

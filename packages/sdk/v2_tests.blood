@@ -875,3 +875,282 @@ test "sdk_v2_item_view_toggle_surface_flag_mod_info_and_scroll_codecs" {
         assert h64.count_i64 == 99i64
     }
 }
+
+priv fn narrow_core_cfg(key: str, fallback: str) -> str needs { marrow.Core } {
+    marrow.Core.cfg_get_str(key, fallback)
+}
+
+priv fn narrow_world_pose() -> (Vec3d, i32) needs { marrow.WorldRead } {
+    (marrow.WorldRead.player_pos(), marrow.WorldRead.player_dim())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spb_steady_state_ops(mut bus: SimPortBus, src: PortEndpointKey, dst: PortEndpointKey) -> i64 {
+    let nv: PortView = SimPortBus.query_neighbor(bus, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM)
+    let acc: i64 = if nv.present { nv.amount } else { 0i64 }
+    acc += SimPortBus.insert(mut bus, src, 0x101u64, 9u32, 4i64, true)
+    acc += SimPortBus.extract(mut bus, src, 0x101u64, 9u32, 4i64, true)
+    acc += SimPortBus.transfer(mut bus, src, dst, 0x101u64, 9u32, 8i64)
+    acc += SimPortBus.transfer(mut bus, dst, src, 0x101u64, 9u32, 8i64)
+    acc
+}
+
+test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
+    assert op_count_for_service(abi_vtable.SVC_CORE) == 11u32
+    assert op_count_for_service(abi_vtable.SVC_GPU) == 11u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 17u32
+    let total_ops: u32 = 0u32
+    let svc: u32 = 0u32
+    while svc < abi_vtable.SVC_COUNT {
+        total_ops += op_count_for_service(svc)
+        svc += 1u32
+    }
+    assert total_ops == 111u32
+    assert OP_CORE_CFG_GET_STR == 0x0009u32
+    assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
+    assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
+    assert OP_GPU_MESH_UPLOAD_V32 == 0x060Au32
+    assert OP_GPU_MESH_UNREGISTER == 0x060Bu32
+    assert OP_WR_PLAYER_POS == 0x070Cu32
+    assert OP_WR_PLAYER_DIM == 0x070Du32
+    assert OP_WR_PORT_QUERY_NEIGHBOR == 0x070Eu32
+    assert OP_WW_PORT_REGISTER == 0x080Cu32
+    assert OP_WW_PORT_UNREGISTER == 0x080Du32
+    assert OP_WW_PORT_INSERT == 0x080Eu32
+    assert OP_WW_PORT_EXTRACT == 0x080Fu32
+    assert OP_WW_PORT_TRANSFER == 0x0810u32
+    assert OP_WW_PLAYER_EFFECT == 0x0811u32
+
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Core.state_handle_get / state_handle_set: isolated per mod slot and reset to 0.
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHostV2(s) } {
+        assert Core.state_handle_get() == 0u64
+        Core.state_handle_set(0x1111_2222_3333_4444u64)
+        assert Core.state_handle_get() == 0x1111_2222_3333_4444u64
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHostV2(s) } {
+        assert Core.state_handle_get() == 0u64
+        Core.state_handle_set(0x9999_8888_7777_6666u64)
+        assert Core.state_handle_get() == 0x9999_8888_7777_6666u64
+    }
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHostV2(s) } {
+        assert Core.state_handle_get() == 0x1111_2222_3333_4444u64
+        Core.state_handle_set(0u64)
+        assert Core.state_handle_get() == 0u64
+    }
+    sim_reset_state_handle(s, 2u16)
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHostV2(s) } {
+        assert Core.state_handle_get() == 0u64
+    }
+    sim_set_active_mod_slot(s, 0u16)
+
+    // Core.cfg_get_str (narrow Core-only read) and WorldRead.player_pos / player_dim.
+    provide { SimHostV2(s) } {
+        assert narrow_core_cfg("vitals.show_coords", "false") == "false"
+        Save.cfg_set("vitals.show_coords", "true")
+        assert narrow_core_cfg("vitals.show_coords", "false") == "true"
+        let (p0, d0): (Vec3d, i32) = narrow_world_pose()
+        assert p0.x == 0.0f64 && p0.y == 0.0f64 && p0.z == 0.0f64 && d0 == 0i32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pos = Vec3d { x: -42.5f64, y: 71.0f64, z: 128.25f64 }
+        st.dim = -1i32
+    })
+    provide { SimHostV2(s) } {
+        let (p1, d1): (Vec3d, i32) = narrow_world_pose()
+        assert p1.x == -42.5f64 && p1.y == 71.0f64 && p1.z == 128.25f64 && d1 == -1i32
+    }
+
+    // Cross-mod PortBus: Mod 1 (generator) -> Mod 2 (conduit) -> Mod 3 (controller).
+    let k_gen: PortEndpointKey = port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY)
+    let k_cond_in: PortEndpointKey = port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY)
+    let k_cond_out: PortEndpointKey = port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY)
+    let k_ctrl: PortEndpointKey = port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY)
+    let res_fe: u64 = 0x4645_0001u64
+
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHostV2(s) } {
+        // Invalid registrations rejected.
+        assert !WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, 6u8, PORT_DOMAIN_ENERGY, PORT_ACCESS_BOTH, 1000i64)
+        assert !WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, 4u8, PORT_ACCESS_BOTH, 1000i64)
+        assert !WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, 4u8, 1000i64)
+        assert !WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, PORT_ACCESS_BOTH, -1i64)
+        assert WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, PORT_ACCESS_BOTH, 10_000i64)
+    }
+
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHostV2(s) } {
+        // Cross-mod ownership collision rejected.
+        assert !WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, PORT_ACCESS_NONE, 1i64)
+        assert WorldWrite.port_register(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY, PORT_ACCESS_BOTH, 8_000i64)
+        assert WorldWrite.port_register(0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, PORT_ACCESS_BOTH, 8_000i64)
+    }
+
+    sim_set_active_mod_slot(s, 3u16)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.port_register(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY, PORT_ACCESS_INSERT, 5_000i64)
+    }
+
+    // Seed energy into Mod 1, check simulate-before-commit, neighbor discovery, and 2-hop conservation.
+    provide { SimHostV2(s) } {
+        assert WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 12_000i64, true) == 10_000i64
+        let .Some(v_before) = sim_port_get(s, k_gen) else { assert false; return }
+        assert v_before.amount == 0i64
+        assert WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 12_000i64, false) == 10_000i64
+
+        // Conduit queries west neighbor -> sees Mod 1's EAST port.
+        let nb: PortView = WorldRead.port_query_neighbor(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY)
+        assert port_view_is_present(nb) && nb.owner_mod_slot == 1u16 && nb.face == mesh.FACE_EAST && nb.amount == 10_000i64
+        // Different domain on same face returns absent.
+        assert !WorldRead.port_query_neighbor(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_FLUID).present
+        // i32 overflow neighbor query returns absent cleanly.
+        assert !WorldRead.port_query_neighbor(0i32, 2147483647i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY).present
+
+        // Self-transfer rejected.
+        assert WorldWrite.port_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, 0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 100i64) == 0i64
+
+        // Mod 1 -> Mod 2 (capped at 8000).
+        assert WorldWrite.port_transfer(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, 0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 9_000i64) == 8_000i64
+        let .Some(vg1) = sim_port_get(s, k_gen) else { assert false; return }
+        let .Some(vc1) = sim_port_get(s, k_cond_in) else { assert false; return }
+        assert vg1.amount == 2_000i64 && vc1.amount == 8_000i64 && vg1.generation == vc1.generation
+
+        // Mod 2 -> Mod 3 (capped at 5000).
+        assert WorldWrite.port_transfer(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, 0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 8_000i64) == 5_000i64
+        // Mod 3 is insert-only: extract and transfer-out rejected.
+        assert WorldWrite.port_extract(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 100i64, false) == 0i64
+        assert WorldWrite.port_transfer(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, 0i32, 1i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ENERGY, res_fe, 0u32, 100i64) == 0i64
+        let .Some(vg2) = sim_port_get(s, k_gen) else { assert false; return }
+        let .Some(vc2) = sim_port_get(s, k_cond_in) else { assert false; return }
+        let .Some(vk2) = sim_port_get(s, k_ctrl) else { assert false; return }
+        assert vg2.amount + vc2.amount + vk2.amount == 10_000i64
+        assert sim_port_get(s, k_cond_out) is .Some(_)
+    }
+
+    // meta_id stacking isolation, filtered empty slot, locked slot, and unsided FACE_NONE fallback.
+    let k_item_src: PortEndpointKey = port_endpoint_key(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM)
+    let k_item_dst: PortEndpointKey = port_endpoint_key(0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM)
+    let k_filtered: PortEndpointKey = port_endpoint_key(0i32, 12i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM)
+    let k_locked: PortEndpointKey = port_endpoint_key(0i32, 13i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM)
+    let res_iron: u64 = 0x1200_0001u64
+    let res_gold: u64 = 0x1200_0002u64
+    assert sim_port_register_full(s, k_item_src, 1u16, PORT_ACCESS_BOTH, res_iron, 42u32, 20i64, 64i64, 0u32)
+    assert sim_port_register_full(s, k_item_dst, 2u16, PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert sim_port_register_full(s, k_filtered, 2u16, PORT_ACCESS_BOTH, res_iron, 42u32, 0i64, 32i64, PORT_FLAG_FILTERED)
+    assert sim_port_register_full(s, k_locked, 2u16, PORT_ACCESS_BOTH, res_iron, 0u32, 10i64, 64i64, PORT_FLAG_LOCKED)
+    provide { SimHostV2(s) } {
+        // Fallback to FACE_NONE when WEST is unregistered; sided overrides unsided once registered.
+        let fb: PortView = WorldRead.port_query_neighbor(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM)
+        assert fb.present && fb.face == mesh.FACE_NONE
+        assert WorldWrite.port_transfer(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, 0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM, res_iron, 0u32, 5i64) == 0i64
+        assert WorldWrite.port_transfer(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, 0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM, res_iron, 42u32, 12i64) == 12i64
+        assert WorldWrite.port_insert(0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM, res_iron, 7u32, 1i64, false) == 0i64
+        assert WorldWrite.port_extract(0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM, res_iron, 42u32, 12i64, false) == 12i64
+        assert WorldWrite.port_insert(0i32, 11i32, 64i32, 0i32, mesh.FACE_NONE, PORT_DOMAIN_ITEM, res_gold, 9u32, 3i64, false) == 3i64
+        // Filtered slot rejects wrong meta even when empty and retains filter after drain.
+        assert WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_iron, 0u32, 1i64, false) == 0i64
+        assert WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_iron, 42u32, 5i64, false) == 5i64
+        assert WorldWrite.port_extract(0i32, 12i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_iron, 42u32, 5i64, false) == 5i64
+        assert WorldWrite.port_insert(0i32, 12i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_gold, 42u32, 1i64, false) == 0i64
+        // Locked slot rejects both insert and extract.
+        assert WorldWrite.port_insert(0i32, 13i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_iron, 0u32, 1i64, false) == 0i64
+        assert WorldWrite.port_extract(0i32, 13i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, res_iron, 0u32, 1i64, false) == 0i64
+
+        // Rehash + unregister + reclaim by different owner.
+        let i: i32 = 0i32
+        while i < 24i32 {
+            assert WorldWrite.port_register(0i32, 100i32 + i, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_CHEMICAL, PORT_ACCESS_BOTH, 100i64)
+            i += 1i32
+        }
+        assert WorldWrite.port_unregister(0i32, 105i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_CHEMICAL)
+        assert !WorldWrite.port_unregister(0i32, 105i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_CHEMICAL)
+    }
+    sim_set_active_mod_slot(s, 7u16)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.port_register(0i32, 105i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_CHEMICAL, PORT_ACCESS_INSERT, 50i64)
+        // Adjacent probe still finds intact entries after backward-shift delete.
+        assert WorldRead.port_query_neighbor(0i32, 106i32, 65i32, 0i32, mesh.FACE_DOWN, PORT_DOMAIN_CHEMICAL).present
+    }
+
+    // Zero-alloc steady-state SimPortBus operations.
+    let zbus: SimPortBus = SimPortBus.new()
+    let zsrc: PortEndpointKey = port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM)
+    let zdst: PortEndpointKey = port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ITEM)
+    assert SimPortBus.register_full(mut zbus, zsrc, 1u16, PORT_ACCESS_BOTH, 0x101u64, 9u32, 32i64, 64i64, 0u32)
+    assert SimPortBus.register_full(mut zbus, zdst, 2u16, PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert spb_steady_state_ops(mut zbus, zsrc, zdst) == 24i64
+    assert SimPortBus.unregister_mod(mut zbus, 1u16) == 1u64
+    assert SimPortBus.len(zbus) == 1u64
+
+    // WorldWrite.player_effect (apply, update, combat.EffectMap mirror, remove, invalid rejection).
+    let peid: ai.EntityId = sim_add_player(s, 7u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let eff_nv: u64 = std.hash.xxh64("minecraft:night_vision", 0u64)
+    let eff_res: u64 = std.hash.xxh64("minecraft:resistance", 0u64)
+    sim_register_def(s, content.TBL_EFFECT.to_u8(), eff_res, combat.EFFECT_RESISTANCE.to_u32())
+    provide { SimHostV2(s) } {
+        assert !WorldWrite.player_effect(0u64, eff_nv, 300i32, 0u8, true, false)
+        assert !WorldWrite.player_effect(peid.bits, 0u64, 300i32, 0u8, true, false)
+        assert !WorldWrite.player_effect(0xDEAD_BEEFu64, eff_nv, 300i32, 0u8, true, false)
+        assert WorldWrite.player_effect(peid.bits, eff_nv, 300i32, 0u8, true, false)
+        assert WorldWrite.player_effect(peid.bits, eff_nv, 600i32, 1u8, false, true)
+        assert WorldWrite.player_effect(peid.bits, eff_res, 200i32, 2u8, false, true)
+    }
+    let .Some(nv_rec) = sim_player_effect_get(s, peid.bits, eff_nv) else { assert false; return }
+    assert nv_rec.duration_ticks == 600i32 && nv_rec.amplifier == 1u8 && !nv_rec.ambient && nv_rec.show_particles
+    let res_amp: Option<u8> = std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
+        combat.EffectMap.get_amp(st.players[0u64].effects, combat.EFFECT_RESISTANCE)
+    })
+    assert res_amp == .Some(2u8)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.player_effect(peid.bits, eff_nv, 0i32, 0u8, false, false)
+        assert !WorldWrite.player_effect(peid.bits, eff_nv, 0i32, 0u8, false, false)
+        assert WorldWrite.player_effect(peid.bits, eff_res, -1i32, 0u8, false, false)
+    }
+    assert sim_player_effect_get(s, peid.bits, eff_nv).is_none()
+    let res_after: Option<u8> = std.sync.Shared.with_mutex<SimState, Option<u8>>(s, |mut st: SimState| -> Option<u8> {
+        combat.EffectMap.get_amp(st.players[0u64].effects, combat.EFFECT_RESISTANCE)
+    })
+    assert res_after.is_none()
+
+    // GpuV2.mesh_upload_v32 and mesh_unregister on SimHostV2.
+    let v32: [u8; 32] = [0x5Au8; 32]
+    let v64: [u8; 64] = [0xA5u8; 64]
+    let v31: [u8; 31] = [0x11u8; 31]
+    let v0: [u8; 0] = []
+    let i3: [u32; 3] = [0u32, 0u32, 0u32]
+    let i0: [u32; 0] = []
+    let m1: u32 = provide { SimHostV2(s) } {
+        assert GpuV2.mesh_upload_v32(0u64, v32, i3, 0u32) == 0u32
+        assert GpuV2.mesh_upload_v32(0xAA01u64, v0, i3, 0u32) == 0u32
+        assert GpuV2.mesh_upload_v32(0xAA01u64, v31, i3, 0u32) == 0u32
+        assert GpuV2.mesh_upload_v32(0xAA01u64, v32, i0, 0u32) == 0u32
+        assert !GpuV2.mesh_unregister(0u32)
+        assert !GpuV2.mesh_unregister(99u32)
+        let id: u32 = GpuV2.mesh_upload_v32(0xAA01u64, v32, i3, 0x07u32)
+        assert id != 0u32
+        assert GpuV2.mesh_register(0xAA01u64) == id
+        // Re-uploading the same asset_hash keeps the handle and replaces stored bytes.
+        assert GpuV2.mesh_upload_v32(0xAA01u64, v64, i3, 0x09u32) == id
+        id
+    }
+    let meta: (u64, u32, u64) = std.sync.Shared.with_mutex<SimState, (u64, u32, u64)>(s, |mut st: SimState| -> (u64, u32, u64) {
+        (st.mesh_uploads.len(), st.mesh_uploads[0u64].flags, st.mesh_uploads[0u64].verts_32b.len())
+    })
+    assert meta == (1u64, 0x09u32, 64u64)
+    provide { SimHostV2(s) } {
+        assert GpuV2.mesh_unregister(m1)
+        assert !GpuV2.mesh_unregister(m1)
+        let m2: u32 = GpuV2.mesh_upload_v32(0xAA01u64, v32, i3, 0x01u32)
+        assert m2 != 0u32 && m2 != m1
+        assert GpuV2.mesh_unregister(m2)
+    }
+    let rem_uploads: u64 = std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.mesh_uploads.len() })
+    assert rem_uploads == 0u64
+}

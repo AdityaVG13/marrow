@@ -378,6 +378,71 @@ pub fn decode_mesh_draw_req(src: [u8]) -> Option<(u32, Vec<MeshInstance>)> {
     .Some((mesh_id, move out))
 }
 
+/// Encodes a `GpuV2.mesh_upload_v32` request (`20`-byte header + raw `verts_32b` + LE `u32` `indices`).
+pub fn encode_mesh_upload_v32_req(
+    asset_hash: u64,
+    verts_32b: [u8],
+    indices: [u32],
+    flags: u32,
+) -> Vec<u8> {
+    let vb: u64 = verts_32b.len()
+    let ic: u64 = indices.len()
+    if vb > 0xFFFF_FFFFu64 || ic > 0x3FFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(MESH_UPLOAD_V32_HDR_WIRE_BYTES + vb + ic * 4u64)
+    w.push_u64_le(asset_hash)
+    w.push_u32_le(flags)
+    w.push_u32_le(vb.to_u32())
+    w.push_u32_le(ic.to_u32())
+    w.push_bytes(verts_32b)
+    let i: u64 = 0u64
+    while i < ic {
+        w.push_u32_le(indices[i])
+        i += 1u64
+    }
+    w.into_vec()
+}
+
+/// Validates framing and decodes the `20`-byte header of a `GpuV2.mesh_upload_v32` request
+/// as `(asset_hash, flags, vert_bytes, index_count)` without allocating.
+pub fn decode_mesh_upload_v32_hdr(src: [u8]) -> Option<(u64, u32, u64, u64)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(asset_hash) = r.read_u64_le() else { return .None }
+    let .Some(flags) = r.read_u32_le() else { return .None }
+    let .Some(vb_u32) = r.read_u32_le() else { return .None }
+    let .Some(ic_u32) = r.read_u32_le() else { return .None }
+    let vb: u64 = vb_u32.to_u64()
+    let ic: u64 = ic_u32.to_u64()
+    if vb > r.remaining() {
+        return .None
+    }
+    let rem_idx: u64 = r.remaining() - vb
+    if ic > rem_idx / 4u64 || rem_idx != ic * 4u64 {
+        return .None
+    }
+    .Some((asset_hash, flags, vb, ic))
+}
+
+/// Decodes a `GpuV2.mesh_upload_v32` request `(asset_hash, verts_32b, indices, flags)` from `src`.
+pub fn decode_mesh_upload_v32_req(src: [u8]) -> Option<(u64, Vec<u8>, Vec<u32>, u32)> {
+    let .Some((asset_hash, flags, vb, ic)) = decode_mesh_upload_v32_hdr(src) else {
+        return .None
+    }
+    let v_start: u64 = MESH_UPLOAD_V32_HDR_WIRE_BYTES
+    let v_end: u64 = v_start + vb
+    let verts: Vec<u8> = copy_slice_to_vec(src[v_start..v_end])
+    let r: prim.ByteReader = prim.ByteReader.new(src[v_end..src.len()])
+    let indices: Vec<u32> = Vec.with_capacity<u32>(ic)
+    let i: u64 = 0u64
+    while i < ic {
+        let .Some(idx) = r.read_u32_le() else { return .None }
+        indices.push(idx)
+        i += 1u64
+    }
+    .Some((asset_hash, move verts, move indices, flags))
+}
+
 /// Encodes a `GpuV2.line_draw` or `GpuV2.beam_draw` request (`u8 additive`, `3` pad, `u32 count`, `48`-byte records).
 pub fn encode_beam_batch_req(segments: [BeamSegment], additive: bool) -> Vec<u8> {
     let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + segments.len() * wire.BEAM_SEGMENT_BYTES)
@@ -549,10 +614,43 @@ priv fn bmod_call_u32(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) 
     decode_u32_resp(out[0u64..n]) ?? 0u32
 }
 
+priv fn bmod_call_i32(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> i32 needs { VtableInvoker } {
+    let out: [u8; 4] = [0u8; 4]
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, in_bytes, mut out) else { return 0i32 }
+    decode_i32_resp(out[0u64..n]) ?? 0i32
+}
+
 priv fn bmod_call_u64(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> u64 needs { VtableInvoker } {
     let out: [u8; 8] = [0u8; 8]
     let .Some(n) = bmod_call_fixed(ctx, svc_id, op, in_bytes, mut out) else { return 0u64 }
     decode_u64_resp(out[0u64..n]) ?? 0u64
+}
+
+priv fn bmod_call_i64(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> i64 needs { VtableInvoker } {
+    let out: [u8; 8] = [0u8; 8]
+    let .Some(n) = bmod_call_fixed(ctx, svc_id, op, in_bytes, mut out) else { return 0i64 }
+    decode_i64_resp(out[0u64..n]) ?? 0i64
+}
+
+priv fn bmod_call_cfg_str(
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    key: str,
+    fallback: str,
+) -> str needs { VtableInvoker } {
+    if !bmod_can_call(ctx, svc_id) {
+        return fallback.clone()
+    }
+    let req: Vec<u8> = encode_str_pair_req(key, fallback)
+    let .Some(resp) = bmod_call_dyn(ctx, svc_id, op, req.view_of(), BMOD_DYN_INIT_BYTES) else {
+        return fallback.clone()
+    }
+    let .Some(inner) = decode_opt_str_resp(resp.view_of()) else { return fallback.clone() }
+    match inner {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
 }
 
 priv fn bmod_call_f32(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8]) -> f32 needs { VtableInvoker } {
@@ -806,6 +904,25 @@ pub layer BmodCoreLayer(ctx: VtableCallCtx): Core needs { VtableInvoker } {
             return 0u64
         }
         bmod_call_u64(ctx, abi_vtable.SVC_CORE, OP_CORE_RNG_SEED, "")
+    }
+    fn cfg_get_str(key: str, default_val: str) -> str {
+        bmod_call_cfg_str(ctx, abi_vtable.SVC_CORE, OP_CORE_CFG_GET_STR, key, default_val)
+    }
+    fn state_handle_get() -> u64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return 0u64
+        }
+        bmod_call_u64(ctx, abi_vtable.SVC_CORE, OP_CORE_STATE_HANDLE_GET, "")
+    }
+    fn state_handle_set(handle: u64) {
+        if !bmod_can_call(ctx, abi_vtable.SVC_CORE) {
+            return
+        }
+        let req: [u8; 8] = [0u8; 8]
+        if !encode_u64_resp(mut req, handle) {
+            return
+        }
+        bmod_call_void(ctx, abi_vtable.SVC_CORE, OP_CORE_STATE_HANDLE_SET, req)
     }
 }
 
@@ -1494,6 +1611,26 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): GpuV2 needs { VtableInvoker } {
         let req: Vec<u8> = encode_beam_batch_req(segments, additive)
         bmod_call_void(ctx, abi_vtable.SVC_GPU, OP_GPU_BEAM_DRAW, req.view_of())
     }
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        if !mesh_upload_v32_dims_ok(asset_hash, verts_32b.len(), indices.len()) {
+            return 0u32
+        }
+        let req: Vec<u8> = encode_mesh_upload_v32_req(asset_hash, verts_32b, indices, flags)
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_MESH_UPLOAD_V32, req.view_of())
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        if !encode_u32_resp(mut req, mesh_id) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_MESH_UNREGISTER, req)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1648,6 +1785,37 @@ pub layer BmodWorldReadLayer(ctx: VtableCallCtx): WorldRead needs { VtableInvoke
         req[16u64] = face
         wire.put_u16_le(mut req, 18u64, slot)
         bmod_call_stack_handle(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PORT_SLOT_GET, req)
+    }
+    fn player_pos() -> Vec3d {
+        let zero: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return zero
+        }
+        let out: [u8; 24] = [0u8; 24]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_POS, "", mut out) else {
+            return zero
+        }
+        decode_vec3d(out[0u64..n]) ?? zero
+    }
+    fn player_dim() -> i32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return 0i32
+        }
+        bmod_call_i32(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_DIM, "")
+    }
+    fn port_query_neighbor(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> PortView {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_READ) {
+            return port_view_empty()
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_port_endpoint_key(mut req, port_endpoint_key(dim, x, y, z, face, domain)) {
+            return port_view_empty()
+        }
+        let out: [u8; 48] = [0u8; 48]
+        let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_WORLD_READ, OP_WR_PORT_QUERY_NEIGHBOR, req, mut out) else {
+            return port_view_empty()
+        }
+        decode_port_view(out[0u64..n]) ?? port_view_empty()
     }
 }
 
@@ -1812,6 +1980,172 @@ pub layer BmodWorldWriteLayer(ctx: VtableCallCtx): WorldWrite needs { VtableInvo
         }
         bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_OPEN_SCREEN, req)
     }
+    fn port_register(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        access: u8,
+        capacity: i64,
+    ) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 32] = [0u8; 32]
+        let payload: PortRegisterReq = PortRegisterReq {
+            key: port_endpoint_key(dim, x, y, z, face, domain)
+            access
+            pad0: 0u8
+            pad1: 0u16
+            capacity
+        }
+        if !encode_port_register_req(mut req, payload) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_REGISTER, req)
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 20] = [0u8; 20]
+        if !encode_port_endpoint_key(mut req, port_endpoint_key(dim, x, y, z, face, domain)) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_UNREGISTER, req)
+    }
+    fn port_insert(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return 0i64
+        }
+        let req: [u8; 41] = [0u8; 41]
+        let payload: PortIoReq = PortIoReq {
+            key: port_endpoint_key(dim, x, y, z, face, domain)
+            meta_id
+            resource_hash
+            amount
+            simulate
+            pad0: 0u8
+            pad1: 0u16
+            pad2: 0u32
+        }
+        if !encode_port_io_req(mut req, payload) {
+            return 0i64
+        }
+        bmod_call_i64(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_INSERT, req)
+    }
+    fn port_extract(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return 0i64
+        }
+        let req: [u8; 41] = [0u8; 41]
+        let payload: PortIoReq = PortIoReq {
+            key: port_endpoint_key(dim, x, y, z, face, domain)
+            meta_id
+            resource_hash
+            amount: max_amount
+            simulate
+            pad0: 0u8
+            pad1: 0u16
+            pad2: 0u32
+        }
+        if !encode_port_io_req(mut req, payload) {
+            return 0i64
+        }
+        bmod_call_i64(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_EXTRACT, req)
+    }
+    fn port_transfer(
+        src_dim: i32,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        sface: u8,
+        dst_dim: i32,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        dface: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+    ) -> i64 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return 0i64
+        }
+        let req: [u8; 56] = [0u8; 56]
+        let payload: PortTransferReq = PortTransferReq {
+            src_dim
+            sx
+            sy
+            sz
+            dst_dim
+            dx
+            dy
+            dz
+            meta_id
+            sface
+            dface
+            domain
+            pad0: 0u8
+            resource_hash
+            max_amount
+        }
+        if !encode_port_transfer_req(mut req, payload) {
+            return 0i64
+        }
+        bmod_call_i64(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PORT_TRANSFER, req)
+    }
+    fn player_effect(
+        player_entity_id: u64,
+        effect_hash: u64,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        show_particles: bool,
+    ) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_WORLD_WRITE) {
+            return false
+        }
+        let req: [u8; 24] = [0u8; 24]
+        let payload: PlayerEffectReq = PlayerEffectReq {
+            player_entity_id
+            effect_hash
+            duration_ticks
+            amplifier
+            ambient
+            show_particles
+            pad0: 0u8
+        }
+        if !encode_player_effect_req(mut req, payload) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_WORLD_WRITE, OP_WW_PLAYER_EFFECT, req)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1837,18 +2171,7 @@ pub layer BmodSaveLayer(ctx: VtableCallCtx): Save needs { VtableInvoker } {
         bmod_call_void(ctx, abi_vtable.SVC_SAVE, OP_SAVE_MARK_DIRTY, "")
     }
     fn cfg_get(key: str, fallback: str) -> str {
-        if !bmod_can_call(ctx, abi_vtable.SVC_SAVE) {
-            return fallback.clone()
-        }
-        let req: Vec<u8> = encode_str_pair_req(key, fallback)
-        let .Some(resp) = bmod_call_dyn(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_GET, req.view_of(), BMOD_DYN_INIT_BYTES) else {
-            return fallback.clone()
-        }
-        let .Some(inner) = decode_opt_str_resp(resp.view_of()) else { return fallback.clone() }
-        match inner {
-            .Some(v) => v,
-            .None => fallback.clone(),
-        }
+        bmod_call_cfg_str(ctx, abi_vtable.SVC_SAVE, OP_SAVE_CFG_GET, key, fallback)
     }
     fn cfg_set(key: str, val: str) {
         if !bmod_can_call(ctx, abi_vtable.SVC_SAVE) {

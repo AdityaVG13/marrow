@@ -396,6 +396,16 @@ pub struct HostBridge {
     pub dirty_saves: save.DirtySaveTracker
     /// `true` while `world_mirror`, `save_blobs`, and `dirty_saves` are currently borrowed from `RuntimeCore`.
     pub world_borrowed: bool
+    /// Per-mod-slot in-memory `u64` state handles indexed by `0..MAX_MOD_SLOTS` (`0` when unset or reset).
+    pub state_handles: Vec<u64>
+    /// Live cross-mod `PortBus` directory keyed by `(dim, x, y, z, face, domain)` and owned by `owner_mod_slot`.
+    pub port_bus: world_mirror.PortBus
+    /// Queued raw `Vertex32` mesh uploads staged by `GpuV2.mesh_upload_v32` for `gl_live` to drain into `Batch3D`.
+    pub pending_mesh_uploads: Vec<marrow.MeshUploadV32>
+    /// Queued 1-based `mesh_id` handles removed by `GpuV2.mesh_unregister` for `gl_live` to free on the GPU thread.
+    pub pending_mesh_unregisters: Vec<u32>
+    /// Optional lookup map from packed resource key bits or canonical `xxh64("ns:path", 0)` hash to UTF-8 `"ns:path"` name.
+    pub item_id_names: Map<u64, str>
 }
 
 /// Active in-memory `.mvid` (`MVID1`) lossless stream accumulator flushed atomically on stop.
@@ -810,6 +820,54 @@ pub fn HostBridge.new() -> HostBridge {
         save_blobs: WorldSaveBlobs.new(),
         dirty_saves: save.DirtySaveTracker.new(),
         world_borrowed: false,
+        state_handles: Vec.filled<u64>(MAX_MOD_SLOTS.to_u64(), 0u64),
+        port_bus: world_mirror.PortBus.with_capacity(4u64),
+        pending_mesh_uploads: Vec.new<marrow.MeshUploadV32>(),
+        pending_mesh_unregisters: Vec.new<u32>(),
+        item_id_names: Map.new<u64, str>(),
+    }
+}
+
+/// Registers a canonical UTF-8 `"ns:path"` resource name for `item_hash` (either packed
+/// `ResourceKey.bits` or `xxh64("ns:path", 0)`) on `HostBridge` for `CMD_STORAGE_TRANSFER`.
+/// Ignores `item_hash == 0` or empty/oversized names.
+pub fn rt_register_item_id_name(mut b: HostBridge, item_hash: u64, name: str) {
+    let raw: [u8] = name
+    if item_hash == 0u64 || raw.len() == 0u64 || raw.len() > 65535u64 {
+        return
+    }
+    b.item_id_names.insert(item_hash, name.clone())
+}
+
+/// Returns the per-mod-slot `u64` state handle stored for `slot`, or `0` if unset or out of range.
+pub fn rt_state_handle_get(b: HostBridge, slot: u32) -> u64 {
+    let idx: u64 = slot.to_u64()
+    if idx < b.state_handles.len() {
+        b.state_handles[idx]
+    } else {
+        0u64
+    }
+}
+
+/// Stores `handle` in the per-mod-slot state handle slot for `slot` (no-op if out of range).
+pub fn rt_state_handle_set(mut b: HostBridge, slot: u32, handle: u64) {
+    let idx: u64 = slot.to_u64()
+    if idx < b.state_handles.len() {
+        b.state_handles[idx] = handle
+    }
+}
+
+/// Resets the per-mod-slot state handle for `slot` back to `0` (no-op if out of range).
+pub fn rt_state_handle_reset(mut b: HostBridge, slot: u32) {
+    rt_state_handle_set(mut b, slot, 0u64)
+}
+
+/// Resets every per-mod-slot state handle in `b` back to `0`.
+pub fn rt_state_handles_reset_all(mut b: HostBridge) {
+    let i: u64 = 0u64
+    while i < b.state_handles.len() {
+        b.state_handles[i] = 0u64
+        i += 1u64
     }
 }
 

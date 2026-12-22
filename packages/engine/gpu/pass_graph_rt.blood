@@ -331,6 +331,10 @@ pub struct TargetPool {
     priv seed_src_depth: u32,
     /// `true` when `seed_src_fbo` currently has a complete depth attachment.
     priv seed_src_has_depth: bool,
+    /// Lazy single-attachment FBOs wrapping `main_tex[0..15]` for blits (`0` until used).
+    priv blit_fbo_main: [u32; 16],
+    /// Lazy single-attachment FBOs wrapping `alt_tex[0..15]` for blits (`0` until used).
+    priv blit_fbo_alt: [u32; 16],
 }
 
 /// Creates an empty `TargetPool` with zero allocated OpenGL handles.
@@ -361,6 +365,8 @@ pub fn TargetPool.new() -> TargetPool {
         seed_src_color: 0u32,
         seed_src_depth: 0u32,
         seed_src_has_depth: false,
+        blit_fbo_main: [0u32; 16],
+        blit_fbo_alt: [0u32; 16],
     }
 }
 
@@ -1435,6 +1441,18 @@ pub fn TargetPool.destroy_gpu(mut pool: TargetPool) needs { gl_api.GlDispatch } 
         }
         i += 1u64
     }
+    i = 0u64
+    while i < 16u64 {
+        if pool.blit_fbo_main[i] != 0u32 {
+            gl_api.GlDispatch.delete_fbo(pool.blit_fbo_main[i])
+            pool.blit_fbo_main[i] = 0u32
+        }
+        if pool.blit_fbo_alt[i] != 0u32 {
+            gl_api.GlDispatch.delete_fbo(pool.blit_fbo_alt[i])
+            pool.blit_fbo_alt[i] = 0u32
+        }
+        i += 1u64
+    }
     if pool.colortex0_fbo != 0u32 {
         gl_api.GlDispatch.delete_fbo(pool.colortex0_fbo)
         pool.colortex0_fbo = 0u32
@@ -1712,16 +1730,188 @@ priv fn pgr_ensure_seed_src_fbo(
     (fbo, has_depth)
 }
 
-/// Blits the host's live scene color and depth buffers into `pool.main_tex[0]`
-/// (`colortex0`) and `pool.depthtex[0]` (`depthtex0`, plus `depthtex1..2` when
-/// allocated) inside a balanced `save_state` / `restore_state` firewall so caller
-/// framebuffer, scissor, and viewport bindings remain intact.
-///
-/// When `src_fbo != 0`, reads directly from `src_fbo` (covering MC `1.21.1` FBOs,
-/// MC `1.7.10` renderbuffer depth targets, and pre-wrapped MC `26.1.2` `wrap_fbo`).
-/// When `src_fbo == 0` and `main_color != 0 || main_depth != 0`, lazily caches a
-/// wrapper FBO in `pool.seed_src_fbo` (released by `TargetPool.destroy_gpu`).
-/// Returns `(blitted_color, depth_blit_count)`.
+/// Returns (lazily creating if needed) a single-attachment FBO wrapping `colortex[idx]`
+/// on the requested ping-pong side (`main` or `alt`). Returns `0` when unallocated.
+pub fn TargetPool.ensure_colortex_fbo(
+    mut pool: TargetPool,
+    idx: u8,
+    is_alt: bool,
+) -> u32 needs { gl_api.GlDispatch } {
+    if idx >= 16u8 || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
+    let i: u64 = idx.to_u64()
+    let tex: u32 = if is_alt { pool.alt_tex[i] } else { pool.main_tex[i] }
+    if tex == 0u32 {
+        return 0u32
+    }
+    if idx == 0u8 && !is_alt {
+        if pool.colortex0_fbo == 0u32 {
+            let c0: [u32; 1] = [tex]
+            pool.colortex0_fbo = gl_api.GlDispatch.create_mrt_fbo(c0, 0u32, 0i32)
+        }
+        return pool.colortex0_fbo
+    }
+    if is_alt {
+        if pool.blit_fbo_alt[i] == 0u32 {
+            let ca: [u32; 1] = [tex]
+            pool.blit_fbo_alt[i] = gl_api.GlDispatch.create_mrt_fbo(ca, 0u32, 0i32)
+        }
+        pool.blit_fbo_alt[i]
+    } else {
+        if pool.blit_fbo_main[i] == 0u32 {
+            let cm: [u32; 1] = [tex]
+            pool.blit_fbo_main[i] = gl_api.GlDispatch.create_mrt_fbo(cm, 0u32, 0i32)
+        }
+        pool.blit_fbo_main[i]
+    }
+}
+
+/// Copies `colortex[idx]` from `from_alt` to the opposite ping-pong side (`!from_alt`)
+/// via `GlDispatch.blit_color`. Used to synchronize feedback-avoided writes when a pass
+/// disables `flip.<pass>.colortexN`. Returns `true` when a blit was issued.
+pub fn TargetPool.copy_colortex_side(
+    mut pool: TargetPool,
+    idx: u8,
+    from_alt: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    if idx >= 16u8 {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    let w: i32 = pool.widths[i].to_i32()
+    let h: i32 = pool.heights[i].to_i32()
+    if w <= 0i32 || h <= 0i32 {
+        return false
+    }
+    let src_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, from_alt)
+    let dst_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, !from_alt)
+    if src_fbo == 0u32 || dst_fbo == 0u32 {
+        return false
+    }
+    gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, w, h, w, h, 0i32)
+    true
+}
+
+/// Blits `colortex[idx]` (`is_alt` side) to `dst_fbo` at `(dst_w, dst_h)`. Used as a
+/// present fallback when a shaderpack omits a `final` pass. Returns `true` on blit.
+pub fn TargetPool.blit_colortex_to_fbo(
+    mut pool: TargetPool,
+    idx: u8,
+    is_alt: bool,
+    dst_fbo: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if idx >= 16u8 || dst_w == 0u32 || dst_h == 0u32 {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    let sw: i32 = if pool.widths[i] > 0u32 { pool.widths[i].to_i32() } else { pool.view_w.to_i32() }
+    let sh: i32 = if pool.heights[i] > 0u32 { pool.heights[i].to_i32() } else { pool.view_h.to_i32() }
+    let dw: i32 = dst_w.to_i32()
+    let dh: i32 = dst_h.to_i32()
+    if sw <= 0i32 || sh <= 0i32 || dw <= 0i32 || dh <= 0i32 {
+        return false
+    }
+    let src_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, is_alt)
+    if src_fbo == 0u32 {
+        return false
+    }
+    let linear: i32 = if sw != dw || sh != dh { 1i32 } else { 0i32 }
+    gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, sw, sh, dw, dh, linear)
+    true
+}
+
+/// Clears allocated auxiliary color buffers `colortex1..15` (skipping any bit in
+/// `skip_mask`) using `specs`. When `force_all` is `true` (for the first frame after
+/// allocation or resize), clears both `main` and `alt` sides including `colortexNClear = false`
+/// buffers so uninitialized GPU VRAM is never read before `gbuffers_*` hooks run.
+/// On subsequent frames (`force_all = false`), honors `specs[i].clear` so temporal/TAA
+/// history buffers persist. Returns the bitmask of `colortex` indices cleared.
+pub fn TargetPool.clear_aux_colortex(
+    mut pool: TargetPool,
+    specs: [BufferClearSpec; 16],
+    skip_mask: u16,
+    force_all: bool,
+) -> u16 needs { gl_api.GlDispatch } {
+    if !gl_api.GlDispatch.ready() {
+        return 0u16
+    }
+    let todo_mask: u16 = 0u16
+    let idx: u8 = 1u8
+    while idx < 16u8 {
+        let bit: u16 = 1u16 << idx.to_u16()
+        let i: u64 = idx.to_u64()
+        if (skip_mask & bit) == 0u16
+            && (pool.main_tex[i] != 0u32 || (force_all && pool.alt_tex[i] != 0u32))
+            && (force_all || specs[i].clear)
+        {
+            todo_mask = todo_mask | bit
+        }
+        idx += 1u8
+    }
+    if todo_mask == 0u16 {
+        return 0u16
+    }
+    gl_api.GlDispatch.save_state()
+    defer gl_api.GlDispatch.restore_state()
+    let cleared_mask: u16 = 0u16
+    idx = 1u8
+    while idx < 16u8 {
+        let bit: u16 = 1u16 << idx.to_u16()
+        if (todo_mask & bit) != 0u16 {
+            let i: u64 = idx.to_u64()
+            let w: i32 = if pool.widths[i] > 0u32 { pool.widths[i].to_i32() } else { pool.view_w.to_i32() }
+            let h: i32 = if pool.heights[i] > 0u32 { pool.heights[i].to_i32() } else { pool.view_h.to_i32() }
+            if w > 0i32 && h > 0i32 {
+                let sp: BufferClearSpec = specs[i]
+                if pool.main_tex[i] != 0u32 {
+                    let fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, false)
+                    if fbo != 0u32 {
+                        gl_api.GlDispatch.bind_fbo(fbo, w, h)
+                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
+                        cleared_mask = cleared_mask | bit
+                    }
+                }
+                if force_all && pool.alt_tex[i] != 0u32 {
+                    let afbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, true)
+                    if afbo != 0u32 {
+                        gl_api.GlDispatch.bind_fbo(afbo, w, h)
+                        gl_api.GlDispatch.clear_color(sp.r, sp.g, sp.b, sp.a)
+                        cleared_mask = cleared_mask | bit
+                    }
+                }
+            }
+        }
+        idx += 1u8
+    }
+    cleared_mask
+}
+
+/// Scans `graph.props.extras` and every shader stage source for `colortexNClear` and
+/// `colortexNClearColor` directives, returning the resolved 16-entry clear table.
+pub fn scan_colortex_clear_specs(graph: glsl.CompiledPassGraph) -> [BufferClearSpec; 16] {
+    let out: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+    let sc_tmp: [BufferClearSpec; 2] = [BufferClearSpec.default_shadowcolor(); 2]
+    let ei: u64 = 0u64
+    while ei < graph.props.extras.len() {
+        pgr_apply_clear_directive(graph.props.extras[ei].key, graph.props.extras[ei].value, mut out, mut sc_tmp)
+        ei += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < graph.passes.len() {
+        pgr_scan_clear_consts(graph.passes[pi].vertex_src, mut out, mut sc_tmp)
+        pgr_scan_clear_consts(graph.passes[pi].fragment_src, mut out, mut sc_tmp)
+        if graph.passes[pi].geometry_src is .Some(gs) {
+            pgr_scan_clear_consts(gs, mut out, mut sc_tmp)
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// Blits host color/depth into `colortex0` (`main`) and `depthtex0..2`.
 pub fn TargetPool.seed_from_main(
     mut pool: TargetPool,
     src_fbo: u32,
@@ -1730,6 +1920,22 @@ pub fn TargetPool.seed_from_main(
     src_w: u32,
     src_h: u32,
 ) -> (bool, u32) needs { gl_api.GlDispatch } {
+    TargetPool.seed_from_main_to_side(mut pool, src_fbo, main_color, main_depth, src_w, src_h, false)
+}
+
+/// Blits the host's live scene color and depth buffers into `colortex0` on the requested
+/// ping-pong side (`colortex0_is_alt`) and `depthtex0..2` inside a balanced
+/// `save_state` / `restore_state` firewall. Falls back to `main_tex[0]` if `alt_tex[0]`
+/// is not allocated. Returns `(blitted_color, depth_blit_count)`.
+pub fn TargetPool.seed_from_main_to_side(
+    mut pool: TargetPool,
+    src_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    src_w: u32,
+    src_h: u32,
+    colortex0_is_alt: bool,
+) -> (bool, u32) needs { gl_api.GlDispatch } {
     if (src_fbo == 0u32 && main_color == 0u32 && main_depth == 0u32)
         || pool.view_w == 0u32
         || pool.view_h == 0u32
@@ -1737,8 +1943,13 @@ pub fn TargetPool.seed_from_main(
     {
         return (false, 0u32)
     }
-    let want_color: bool = pool.main_tex[0] != 0u32 && (src_fbo != 0u32 || main_color != 0u32)
-    let want_depth: bool = pool.depthtex[0] != 0u32 && pool.depth_fbo[0] != 0u32 && (src_fbo != 0u32 || main_depth != 0u32)
+    let use_alt0: bool = colortex0_is_alt && pool.alt_tex[0] != 0u32
+    let target_c0: u32 = if use_alt0 { pool.alt_tex[0] } else { pool.main_tex[0] }
+    let want_color: bool = target_c0 != 0u32 && (src_fbo != 0u32 || main_color != 0u32)
+    let has_any_depth_dst: bool = (pool.depthtex[0] != 0u32 && pool.depth_fbo[0] != 0u32)
+        || (pool.depthtex[1] != 0u32 && pool.depth_fbo[1] != 0u32)
+        || (pool.depthtex[2] != 0u32 && pool.depth_fbo[2] != 0u32)
+    let want_depth: bool = has_any_depth_dst && (src_fbo != 0u32 || main_depth != 0u32)
     if !want_color && !want_depth {
         return (false, 0u32)
     }
@@ -1764,16 +1975,13 @@ pub fn TargetPool.seed_from_main(
 
     let did_color: bool = false
     if want_color {
-        if pool.colortex0_fbo == 0u32 {
-            let c0: [u32; 1] = [pool.main_tex[0]]
-            pool.colortex0_fbo = gl_api.GlDispatch.create_mrt_fbo(c0, 0u32, 0i32)
-        }
-        if pool.colortex0_fbo != 0u32 {
+        let dst_c0_fbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, 0u8, use_alt0)
+        if dst_c0_fbo != 0u32 {
             let dw: i32 = if pool.widths[0] > 0u32 { pool.widths[0].to_i32() } else { pool.view_w.to_i32() }
             let dh: i32 = if pool.heights[0] > 0u32 { pool.heights[0].to_i32() } else { pool.view_h.to_i32() }
             if dw > 0i32 && dh > 0i32 {
                 let linear: i32 = if sw != dw || sh != dh { 1i32 } else { 0i32 }
-                gl_api.GlDispatch.blit_color(read_fbo, pool.colortex0_fbo, sw, sh, dw, dh, linear)
+                gl_api.GlDispatch.blit_color(read_fbo, dst_c0_fbo, sw, sh, dw, dh, linear)
                 did_color = true
             }
         }
@@ -1784,32 +1992,36 @@ pub fn TargetPool.seed_from_main(
         let dw: i32 = pool.view_w.to_i32()
         let dh: i32 = pool.view_h.to_i32()
         if dw > 0i32 && dh > 0i32 {
-            if sw == dw && sh == dh {
-                gl_api.GlDispatch.blit_depth(read_fbo, pool.depth_fbo[0], dw, dh)
-            } else {
-                gl_api.GlDispatch.blit_fbo(
-                    read_fbo,
-                    pool.depth_fbo[0],
-                    0i32,
-                    0i32,
-                    sw,
-                    sh,
-                    0i32,
-                    0i32,
-                    dw,
-                    dh,
-                    gl_api.GL_DEPTH_BUFFER_BIT,
-                    gl_api.GL_NEAREST.to_u32(),
-                )
-            }
-            depth_blits += 1u32
-            if pool.depth_fbo[1] != 0u32 {
-                gl_api.GlDispatch.blit_depth(pool.depth_fbo[0], pool.depth_fbo[1], dw, dh)
-                depth_blits += 1u32
-            }
-            if pool.depth_fbo[2] != 0u32 {
-                gl_api.GlDispatch.blit_depth(pool.depth_fbo[0], pool.depth_fbo[2], dw, dh)
-                depth_blits += 1u32
+            let seeded_src: u32 = read_fbo
+            let seeded_same_size: bool = sw == dw && sh == dh
+            let di: u64 = 0u64
+            while di < 3u64 {
+                if pool.depthtex[di] != 0u32 && pool.depth_fbo[di] != 0u32 {
+                    if seeded_same_size {
+                        gl_api.GlDispatch.blit_depth(seeded_src, pool.depth_fbo[di], dw, dh)
+                    } else {
+                        gl_api.GlDispatch.blit_fbo(
+                            seeded_src,
+                            pool.depth_fbo[di],
+                            0i32,
+                            0i32,
+                            sw,
+                            sh,
+                            0i32,
+                            0i32,
+                            dw,
+                            dh,
+                            gl_api.GL_DEPTH_BUFFER_BIT,
+                            gl_api.GL_NEAREST.to_u32(),
+                        )
+                    }
+                    if seeded_src == read_fbo {
+                        seeded_src = pool.depth_fbo[di]
+                        seeded_same_size = true
+                    }
+                    depth_blits += 1u32
+                }
+                di += 1u64
             }
         }
     }
@@ -2921,8 +3133,54 @@ pub struct PassUniformCache {
     pub loc_world_day: i32,
     /// Cached uniform location for `isEyeInWater` (`int`, `-1` when absent).
     pub loc_is_eye_in_water: i32,
-    /// `true` when at least one per-frame standard uniform location is `>= 0`.
+    /// Cached uniform location for `moonPhase` (`int`, `-1` when absent).
+    pub loc_moon_phase: i32,
+    /// Cached uniform location for `viewWidth` (`float`, `-1` when absent).
+    pub loc_view_width: i32,
+    /// Cached uniform location for `viewHeight` (`float`, `-1` when absent).
+    pub loc_view_height: i32,
+    /// Cached uniform location for `aspectRatio` (`float`, `-1` when absent).
+    pub loc_aspect_ratio: i32,
+    /// Cached uniform location for `frameTime` (`float`, `-1` when absent).
+    pub loc_frame_time: i32,
+    /// Cached uniform location for `frameTimeCounter` (`float`, `-1` when absent).
+    pub loc_frame_time_counter: i32,
+    /// Cached uniform location for `near` (`float`, `-1` when absent).
+    pub loc_near: i32,
+    /// Cached uniform location for `far` (`float`, `-1` when absent).
+    pub loc_far: i32,
+    /// Cached uniform location for `rainStrength` (`float`, `-1` when absent).
+    pub loc_rain_strength: i32,
+    /// Cached uniform location for `wetness` (`float`, `-1` when absent).
+    pub loc_wetness: i32,
+    /// Cached uniform location for `nightVision` (`float`, `-1` when absent).
+    pub loc_night_vision: i32,
+    /// Cached uniform location for `blindness` (`float`, `-1` when absent).
+    pub loc_blindness: i32,
+    /// Cached uniform location for `darknessFactor` (`float`, `-1` when absent).
+    pub loc_darkness_factor: i32,
+    /// Cached uniform location for `sunAngle` (`float`, `-1` when absent).
+    pub loc_sun_angle: i32,
+    /// Cached uniform location for `shadowAngle` (`float`, `-1` when absent).
+    pub loc_shadow_angle: i32,
+    /// Cached uniform location for `eyeAltitude` (`float`, `-1` when absent).
+    pub loc_eye_altitude: i32,
+    /// Cached uniform location for `centerDepthSmooth` (`float`, `-1` when absent).
+    pub loc_center_depth_smooth: i32,
+    /// Cached uniform location for `fogStart` (`float`, `-1` when absent).
+    pub loc_fog_start: i32,
+    /// Cached uniform location for `fogEnd` (`float`, `-1` when absent).
+    pub loc_fog_end: i32,
+    /// Cached uniform location for `alphaTestRef` (`float`, `-1` when absent).
+    pub loc_alpha_test_ref: i32,
+    /// Cached uniform location for `eyeBrightness` (`ivec2`, `-1` when absent).
+    pub loc_eye_brightness: i32,
+    /// Cached uniform location for `eyeBrightnessSmooth` (`ivec2`, `-1` when absent).
+    pub loc_eye_brightness_smooth: i32,
+    /// `true` when at least one per-frame matrix/vector/int uniform location is `>= 0`.
     pub has_frame_uniforms: bool,
+    /// `true` when at least one per-frame bare `float` uniform location is `>= 0`.
+    pub has_float_uniforms: bool,
 }
 
 /// Returns an empty `PassUniformCache` with every location and UBO index set to `-1`.
@@ -2957,7 +3215,30 @@ pub fn PassUniformCache.empty() -> PassUniformCache {
         loc_world_time: -1i32,
         loc_world_day: -1i32,
         loc_is_eye_in_water: -1i32,
+        loc_moon_phase: -1i32,
+        loc_view_width: -1i32,
+        loc_view_height: -1i32,
+        loc_aspect_ratio: -1i32,
+        loc_frame_time: -1i32,
+        loc_frame_time_counter: -1i32,
+        loc_near: -1i32,
+        loc_far: -1i32,
+        loc_rain_strength: -1i32,
+        loc_wetness: -1i32,
+        loc_night_vision: -1i32,
+        loc_blindness: -1i32,
+        loc_darkness_factor: -1i32,
+        loc_sun_angle: -1i32,
+        loc_shadow_angle: -1i32,
+        loc_eye_altitude: -1i32,
+        loc_center_depth_smooth: -1i32,
+        loc_fog_start: -1i32,
+        loc_fog_end: -1i32,
+        loc_alpha_test_ref: -1i32,
+        loc_eye_brightness: -1i32,
+        loc_eye_brightness_smooth: -1i32,
         has_frame_uniforms: false,
+        has_float_uniforms: false,
     }
 }
 
@@ -3001,6 +3282,28 @@ pub fn PassUniformCache.query_for_program(
     c.loc_world_time = gl_api.GlDispatch.query_uniform_loc(prog, "worldTime")
     c.loc_world_day = gl_api.GlDispatch.query_uniform_loc(prog, "worldDay")
     c.loc_is_eye_in_water = gl_api.GlDispatch.query_uniform_loc(prog, "isEyeInWater")
+    c.loc_moon_phase = gl_api.GlDispatch.query_uniform_loc(prog, "moonPhase")
+    c.loc_view_width = gl_api.GlDispatch.query_uniform_loc(prog, "viewWidth")
+    c.loc_view_height = gl_api.GlDispatch.query_uniform_loc(prog, "viewHeight")
+    c.loc_aspect_ratio = gl_api.GlDispatch.query_uniform_loc(prog, "aspectRatio")
+    c.loc_frame_time = gl_api.GlDispatch.query_uniform_loc(prog, "frameTime")
+    c.loc_frame_time_counter = gl_api.GlDispatch.query_uniform_loc(prog, "frameTimeCounter")
+    c.loc_near = gl_api.GlDispatch.query_uniform_loc(prog, "near")
+    c.loc_far = gl_api.GlDispatch.query_uniform_loc(prog, "far")
+    c.loc_rain_strength = gl_api.GlDispatch.query_uniform_loc(prog, "rainStrength")
+    c.loc_wetness = gl_api.GlDispatch.query_uniform_loc(prog, "wetness")
+    c.loc_night_vision = gl_api.GlDispatch.query_uniform_loc(prog, "nightVision")
+    c.loc_blindness = gl_api.GlDispatch.query_uniform_loc(prog, "blindness")
+    c.loc_darkness_factor = gl_api.GlDispatch.query_uniform_loc(prog, "darknessFactor")
+    c.loc_sun_angle = gl_api.GlDispatch.query_uniform_loc(prog, "sunAngle")
+    c.loc_shadow_angle = gl_api.GlDispatch.query_uniform_loc(prog, "shadowAngle")
+    c.loc_eye_altitude = gl_api.GlDispatch.query_uniform_loc(prog, "eyeAltitude")
+    c.loc_center_depth_smooth = gl_api.GlDispatch.query_uniform_loc(prog, "centerDepthSmooth")
+    c.loc_fog_start = gl_api.GlDispatch.query_uniform_loc(prog, "fogStart")
+    c.loc_fog_end = gl_api.GlDispatch.query_uniform_loc(prog, "fogEnd")
+    c.loc_alpha_test_ref = gl_api.GlDispatch.query_uniform_loc(prog, "alphaTestRef")
+    c.loc_eye_brightness = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightness")
+    c.loc_eye_brightness_smooth = gl_api.GlDispatch.query_uniform_loc(prog, "eyeBrightnessSmooth")
     c.has_frame_uniforms = c.loc_gbuffer_model_view >= 0i32
         || c.loc_gbuffer_model_view_inv >= 0i32
         || c.loc_gbuffer_projection >= 0i32
@@ -3025,6 +3328,26 @@ pub fn PassUniformCache.query_for_program(
         || c.loc_world_time >= 0i32
         || c.loc_world_day >= 0i32
         || c.loc_is_eye_in_water >= 0i32
+        || c.loc_moon_phase >= 0i32
+    c.has_float_uniforms = c.loc_view_width >= 0i32
+        || c.loc_view_height >= 0i32
+        || c.loc_aspect_ratio >= 0i32
+        || c.loc_frame_time >= 0i32
+        || c.loc_frame_time_counter >= 0i32
+        || c.loc_near >= 0i32
+        || c.loc_far >= 0i32
+        || c.loc_rain_strength >= 0i32
+        || c.loc_wetness >= 0i32
+        || c.loc_night_vision >= 0i32
+        || c.loc_blindness >= 0i32
+        || c.loc_darkness_factor >= 0i32
+        || c.loc_sun_angle >= 0i32
+        || c.loc_shadow_angle >= 0i32
+        || c.loc_eye_altitude >= 0i32
+        || c.loc_center_depth_smooth >= 0i32
+        || c.loc_fog_start >= 0i32
+        || c.loc_fog_end >= 0i32
+        || c.loc_alpha_test_ref >= 0i32
     c
 }
 
@@ -3134,6 +3457,41 @@ pub fn PassUniformCache.upload_frame(
     upload_cached_uniform_1i(c.loc_world_time, frame.world_time)
     upload_cached_uniform_1i(c.loc_world_day, frame.world_day)
     upload_cached_uniform_1i(c.loc_is_eye_in_water, frame.is_eye_in_water)
+    let moon_p: i32 = ((frame.world_day % 8i32) + 8i32) % 8i32
+    upload_cached_uniform_1i(c.loc_moon_phase, moon_p)
+}
+
+/// Uploads every active cached per-frame uniform in `c` (matrices, vectors, ints, and
+/// active bare `float` uniforms) to `prog`. `float` uniforms are only sent when their
+/// link-time cached location is `>= 0`, issuing zero calls when absent or UBO-backed.
+pub fn PassUniformCache.upload_frame_for_program(
+    c: PassUniformCache,
+    prog: u32,
+    frame: StdUniformFrame,
+) needs { gl_api.GlDispatch } {
+    PassUniformCache.upload_frame(c, frame)
+    if !c.has_float_uniforms || prog == 0u32 {
+        return
+    }
+    if c.loc_view_width >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "viewWidth", frame.view_width) }
+    if c.loc_view_height >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "viewHeight", frame.view_height) }
+    if c.loc_aspect_ratio >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "aspectRatio", frame.aspect_ratio) }
+    if c.loc_frame_time >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "frameTime", frame.frame_time) }
+    if c.loc_frame_time_counter >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "frameTimeCounter", frame.frame_time_counter) }
+    if c.loc_near >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "near", frame.near) }
+    if c.loc_far >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "far", frame.far) }
+    if c.loc_rain_strength >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "rainStrength", frame.rain_strength) }
+    if c.loc_wetness >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "wetness", frame.wetness) }
+    if c.loc_night_vision >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "nightVision", frame.night_vision) }
+    if c.loc_blindness >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "blindness", frame.blindness) }
+    if c.loc_darkness_factor >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "darknessFactor", frame.darkness_factor) }
+    if c.loc_sun_angle >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "sunAngle", frame.sun_angle) }
+    if c.loc_shadow_angle >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "shadowAngle", frame.shadow_angle) }
+    if c.loc_eye_altitude >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "eyeAltitude", frame.eye_altitude) }
+    if c.loc_center_depth_smooth >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "centerDepthSmooth", frame.center_depth_smooth) }
+    if c.loc_fog_start >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogStart", frame.fog_start) }
+    if c.loc_fog_end >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "fogEnd", frame.fog_end) }
+    if c.loc_alpha_test_ref >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "alphaTestRef", frame.alpha_test_ref) }
 }
 
 /// Queries the uniform block index of `name` on `prog` via `GlDispatch.query_ubo_index`
@@ -3571,6 +3929,369 @@ pub fn apply_buffer_blends(blends: [BufferBlendSlot]) needs { gl_api.GlDispatch 
     }
 }
 
+/// Per-pass viewport scale override parsed from `scale.<pass> = <sx> [<sy>]`.
+@derive(Eq)
+pub struct PassScaleSpec {
+    /// Target pass name (for example `"composite1"` or `"deferred"`).
+    pub pass: str,
+    /// Horizontal viewport scale multiplier (`> 0.0`).
+    pub scale_x: f32,
+    /// Vertical viewport scale multiplier (`> 0.0`).
+    pub scale_y: f32,
+}
+
+/// Shader storage buffer object specification parsed from `bufferObject.<binding> = <size>`.
+@derive(Copy, Eq)
+pub struct BufferObjectSpec {
+    /// SSBO binding index (`0..=15`).
+    pub binding: u32,
+    /// Requested buffer size in bytes.
+    pub size_bytes: u64,
+}
+
+priv fn pgr_find_subslice(hay: [u8], needle: [u8]) -> u64 {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return hay.len()
+    }
+    let limit: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < needle.len() {
+            if hay[i + k] != needle[k] {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        if ok {
+            return i
+        }
+        i += 1u64
+    }
+    hay.len()
+}
+
+/// Finalizes upgraded GLSL Core source from `glsl.upgrade_to_core`:
+/// 1. Injects `#ifndef`-guarded standard OptiFine/Iris macros (`texelFetch2D`, `MC_VERSION`,
+///    `MC_GL_VERSION`, `MC_GLSL_VERSION`, `MC_RENDER_QUALITY`, `MC_SHADOW_QUALITY`,
+///    `MC_HAND_DEPTH`, `MC_NORMAL_MAP`, `MC_SPECULAR_MAP`) directly after `#version`.
+/// 2. For fullscreen vertex shaders, replaces `layout(location = 0) in vec2 marrow_QuadPos;`
+///    with a `gl_VertexID`-indexed oversized triangle (`(0,0), (2,0), (0,2)`) so
+///    `GlDispatch.draw_fullscreen` (3 vertices on an empty VAO) covers the full viewport
+///    under `m4_ortho(0, 1, 0, 1, -1, 1)` without a VBO.
+pub fn finalize_upgraded_glsl_core(
+    src: str,
+    stage: glsl.GlslStage,
+    is_fullscreen: bool,
+    target_version: u16,
+) -> str {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let eff_ver: u16 = if target_version < 330u16 { 330u16 } else { target_version }
+    let ver_pos: u64 = pgr_find_subslice(raw, "#version ")
+    let insert_at: u64 = 0u64
+    if ver_pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, ver_pos, n, 10u8)
+        insert_at = if nl < n { nl + 1u64 } else { n }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 512u64)
+    if insert_at > 0u64 {
+        out.push_bytes(raw[0u64..insert_at])
+        if raw[insert_at - 1u64] != 10u8 {
+            out.push_byte(10u8)
+        }
+    }
+    out.push_str("#ifndef texelFetch2D\n#define texelFetch2D texelFetch\n#endif\n")
+    out.push_str("#ifndef MC_VERSION\n#define MC_VERSION 12101\n#endif\n")
+    out.push_str("#ifndef MC_GL_VERSION\n#define MC_GL_VERSION ")
+    out.push_u64(eff_ver.to_u64())
+    out.push_str("\n#endif\n")
+    out.push_str("#ifndef MC_GLSL_VERSION\n#define MC_GLSL_VERSION ")
+    out.push_u64(eff_ver.to_u64())
+    out.push_str("\n#endif\n")
+    out.push_str("#ifndef MC_RENDER_QUALITY\n#define MC_RENDER_QUALITY 1.0\n#endif\n")
+    out.push_str("#ifndef MC_SHADOW_QUALITY\n#define MC_SHADOW_QUALITY 1.0\n#endif\n")
+    out.push_str("#ifndef MC_HAND_DEPTH\n#define MC_HAND_DEPTH 0.125\n#endif\n")
+    out.push_str("#ifndef MC_NORMAL_MAP\n#define MC_NORMAL_MAP\n#endif\n")
+    out.push_str("#ifndef MC_SPECULAR_MAP\n#define MC_SPECULAR_MAP\n#endif\n")
+    if pgr_find_subslice(raw, "MC_RENDER_STAGE_") < n {
+        out.push_str("#ifndef MC_RENDER_STAGE_NONE\n#define MC_RENDER_STAGE_NONE 0\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_SKY\n#define MC_RENDER_STAGE_SKY 1\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_SUNSET\n#define MC_RENDER_STAGE_SUNSET 2\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_CUSTOM_SKY\n#define MC_RENDER_STAGE_CUSTOM_SKY 3\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_SUN\n#define MC_RENDER_STAGE_SUN 4\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_MOON\n#define MC_RENDER_STAGE_MOON 5\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_STARS\n#define MC_RENDER_STAGE_STARS 6\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_VOID\n#define MC_RENDER_STAGE_VOID 7\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_TERRAIN_SOLID\n#define MC_RENDER_STAGE_TERRAIN_SOLID 8\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED\n#define MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED 9\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_TERRAIN_CUTOUT\n#define MC_RENDER_STAGE_TERRAIN_CUTOUT 10\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_ENTITIES\n#define MC_RENDER_STAGE_ENTITIES 11\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_BLOCK_ENTITIES\n#define MC_RENDER_STAGE_BLOCK_ENTITIES 12\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_DESTROY\n#define MC_RENDER_STAGE_DESTROY 13\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_OUTLINE\n#define MC_RENDER_STAGE_OUTLINE 14\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_DEBUG\n#define MC_RENDER_STAGE_DEBUG 15\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_HAND_SOLID\n#define MC_RENDER_STAGE_HAND_SOLID 16\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_TERRAIN_TRANSLUCENT\n#define MC_RENDER_STAGE_TERRAIN_TRANSLUCENT 17\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_TRIPWIRE\n#define MC_RENDER_STAGE_TRIPWIRE 18\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_PARTICLES\n#define MC_RENDER_STAGE_PARTICLES 19\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_CLOUDS\n#define MC_RENDER_STAGE_CLOUDS 20\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_RAIN_SNOW\n#define MC_RENDER_STAGE_RAIN_SNOW 21\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_WORLD_BORDER\n#define MC_RENDER_STAGE_WORLD_BORDER 22\n#endif\n")
+        out.push_str("#ifndef MC_RENDER_STAGE_HAND_TRANSLUCENT\n#define MC_RENDER_STAGE_HAND_TRANSLUCENT 23\n#endif\n")
+    }
+
+    let rest: [u8] = raw[insert_at..n]
+    if stage == .Vertex && is_fullscreen {
+        let decl: [u8] = "layout(location = 0) in vec2 marrow_QuadPos;"
+        let hit: u64 = pgr_find_subslice(rest, decl)
+        if hit < rest.len() {
+            out.push_bytes(rest[0u64..hit])
+            out.push_str("const vec2 marrow_QuadVerts[3] = vec2[3](vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0));\n")
+            out.push_str("#define marrow_QuadPos marrow_QuadVerts[gl_VertexID]")
+            let after: u64 = hit + decl.len()
+            out.push_bytes(rest[after..rest.len()])
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+    out.push_bytes(rest)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts `(near, far)` clip planes from a standard OpenGL right-handed perspective
+/// projection matrix `proj`. Returns `.None` for non-perspective or degenerate matrices.
+pub fn extract_perspective_near_far(proj: math.M4) -> Option<(f32, f32)> {
+    let m11: f32 = proj.m[11]
+    if !std.f32.is_finite(m11) || std.f32.abs(m11 + 1.0f32) > 0.01f32 {
+        return .None
+    }
+    let m10: f32 = proj.m[10]
+    let m14: f32 = proj.m[14]
+    let dn: f32 = m10 - 1.0f32
+    let df: f32 = m10 + 1.0f32
+    if std.f32.abs(dn) < 1.0e-6f32 || std.f32.abs(df) < 1.0e-6f32 {
+        return .None
+    }
+    let near_p: f32 = m14 / dn
+    let far_p: f32 = m14 / df
+    if std.f32.is_finite(near_p)
+        && std.f32.is_finite(far_p)
+        && near_p > 0.0f32
+        && far_p > near_p
+        && far_p <= 1_000_000.0f32
+    {
+        .Some((near_p, far_p))
+    } else {
+        .None
+    }
+}
+
+priv fn pgr_clamp_pass_scale(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 1.0f32
+    }
+    if v < 0.01f32 {
+        0.01f32
+    } else if v > 4.0f32 {
+        4.0f32
+    } else {
+        v
+    }
+}
+
+priv fn pgr_parse_u64_digits(raw: [u8]) -> Option<u64> {
+    let t: [u8] = std.bytes.trim_ascii(raw)
+    if t.len() == 0u64 || t.len() > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Parses `scale.<pass> = <sx> [<sy>]` overrides from `props.extras` (last write wins).
+pub fn parse_pass_scale_props(props: glsl.ShaderProps) -> Vec<PassScaleSpec> {
+    let out: Vec<PassScaleSpec> = Vec.new<PassScaleSpec>()
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let k: [u8] = props.extras[i].key
+        if k.len() > 6u64 && pgr_bytes_starts_with(k, "scale.") {
+            let pass_name: str = std.text.from_utf8_lossy(k[6u64..k.len()]).trim().clone()
+            if !pass_name.is_empty() {
+                let vb: [u8] = std.bytes.trim_ascii(props.extras[i].value)
+                let sp: u64 = 0u64
+                while sp < vb.len() && !pgr_is_ws(vb[sp]) {
+                    sp += 1u64
+                }
+                if sp > 0u64 {
+                    if pgr_parse_f32_token(vb[0u64..sp]) is .Some(sx) && sx > 0.0f32 {
+                        let sy: f32 = sx
+                        let rest: [u8] = std.bytes.trim_ascii(vb[sp..vb.len()])
+                        if rest.len() > 0u64 {
+                            let sp2: u64 = 0u64
+                            while sp2 < rest.len() && !pgr_is_ws(rest[sp2]) {
+                                sp2 += 1u64
+                            }
+                            if pgr_parse_f32_token(rest[0u64..sp2]) is .Some(sy_v) && sy_v > 0.0f32 {
+                                sy = sy_v
+                            }
+                        }
+                        let csx: f32 = pgr_clamp_pass_scale(sx)
+                        let csy: f32 = pgr_clamp_pass_scale(sy)
+                        let found: bool = false
+                        let j: u64 = 0u64
+                        while j < out.len() {
+                            if out[j].pass == pass_name {
+                                out[j].scale_x = csx
+                                out[j].scale_y = csy
+                                found = true
+                                break
+                            }
+                            j += 1u64
+                        }
+                        if !found {
+                            out.push(PassScaleSpec { pass: move pass_name, scale_x: csx, scale_y: csy })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses `bufferObject.<binding> = <size>` declarations from `props.extras` (last write wins).
+pub fn parse_buffer_object_props(props: glsl.ShaderProps) -> Vec<BufferObjectSpec> {
+    let out: Vec<BufferObjectSpec> = Vec.new<BufferObjectSpec>()
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let k: [u8] = props.extras[i].key
+        if k.len() > 13u64 && pgr_bytes_starts_with(k, "bufferObject.") {
+            if pgr_parse_u64_digits(k[13u64..k.len()]) is .Some(bind_u64) && bind_u64 <= 15u64 {
+                let vb: [u8] = std.bytes.trim_ascii(props.extras[i].value)
+                let sp: u64 = 0u64
+                while sp < vb.len() && !pgr_is_ws(vb[sp]) {
+                    sp += 1u64
+                }
+                if sp > 0u64 {
+                    if pgr_parse_u64_digits(vb[0u64..sp]) is .Some(sz) && sz > 0u64 {
+                        let b: u32 = bind_u64.to_u32()
+                        let found: bool = false
+                        let j: u64 = 0u64
+                        while j < out.len() {
+                            if out[j].binding == b {
+                                out[j].size_bytes = sz
+                                found = true
+                                break
+                            }
+                            j += 1u64
+                        }
+                        if !found {
+                            out.push(BufferObjectSpec { binding: b, size_bytes: sz })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses `shadowHardwareFiltering`, `shadowHardwareFiltering0`, or `shadowHardwareFiltering1`
+/// overrides from `props.extras`. Returns `.None` when absent.
+pub fn parse_shadow_hw_filter_props(props: glsl.ShaderProps) -> Option<bool> {
+    let res: Option<bool> = .None
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let k: [u8] = props.extras[i].key
+        if pgr_bytes_eq(k, "shadowHardwareFiltering")
+            || pgr_bytes_eq(k, "shadowHardwareFiltering0")
+            || pgr_bytes_eq(k, "shadowHardwareFiltering1")
+        {
+            if pgr_parse_bool_expr(props.extras[i].value) is .Some(v) {
+                res = .Some(v)
+            }
+        }
+        i += 1u64
+    }
+    res
+}
+
+/// Creates a deterministic `res x res` `RGBA8` `noisetex` texture seeded from
+/// `prim.CANONICAL_SEED` (`res` clamped into `16..=1024`, `GL_LINEAR`, `GL_REPEAT`).
+/// Returns the texture handle, or `0` on allocation failure.
+pub fn create_procedural_noisetex(res: i32) -> u32 needs { gl_api.GlDispatch } {
+    let dim: u32 = pgr_clamp_noise_res(res)
+    let total: u64 = dim.to_u64() * dim.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(total)
+    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
+    let i: u64 = 0u64
+    while i < total {
+        let w: u32 = rng.next_u32()
+        pixels.push((w & 0xFFu32).to_u8())
+        pixels.push(((w >> 8u32) & 0xFFu32).to_u8())
+        pixels.push(((w >> 16u32) & 0xFFu32).to_u8())
+        pixels.push(((w >> 24u32) & 0xFFu32).to_u8())
+        i += 4u64
+    }
+    let tex: u32 = gl_api.GlDispatch.create_tex2d(
+        dim.to_i32(),
+        dim.to_i32(),
+        glsl.FMT_RGBA8.to_u32(),
+        PGR_GL_RGBA,
+        PGR_GL_UNSIGNED_BYTE,
+        PGR_GL_LINEAR,
+        PGR_GL_REPEAT,
+    )
+    if tex == 0u32 {
+        return 0u32
+    }
+    gl_api.GlDispatch.upload_tex2d(tex, dim.to_i32(), dim.to_i32(), PGR_GL_RGBA, PGR_GL_UNSIGNED_BYTE, pixels.view_of())
+    tex
+}
+
+/// Returns `true` when sampler name `a` and `b` are identical or share the same canonical
+/// OptiFine/Iris uniform name (for example `gaux2` and `colortex5`).
+pub fn sampler_names_equivalent(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    match glsl.canonical_uniform_name(a) {
+        .Some(ca) => match glsl.canonical_uniform_name(b) {
+            .Some(cb) => ca == cb,
+            .None => ca == b,
+        },
+        .None => match glsl.canonical_uniform_name(b) {
+            .Some(cb) => a == cb,
+            .None => false,
+        },
+    }
+}
+
+/// Returns `true` when custom-texture stage rule `rule_stage` applies to `pass_stage` / `kind`.
+pub fn stage_group_matches(rule_stage: str, pass_stage: str, kind: glsl.PassKind) -> bool {
+    pgr_stage_group_matches(rule_stage, pass_stage, FramePhase.from_pass(kind, pass_stage))
+}
+
 /// Registered custom texture handle referenced by `texture.<stage>.<sampler>`.
 @derive(Eq)
 pub struct CustomTextureSlot {
@@ -3629,6 +4350,10 @@ priv struct GraphAllocSpec {
     priv buffer_sizes: Vec<glsl.BufferSizeSpec>,
 }
 
+priv fn pgr_alloc_spec_or_alt(mut spec: GraphAllocSpec, extra_alt: u16) {
+    spec.any_flipped_mask = spec.any_flipped_mask | extra_alt
+}
+
 priv fn pgr_empty_alloc_spec() -> GraphAllocSpec {
     GraphAllocSpec {
         used_colortex_mask: 0u16,
@@ -3655,7 +4380,10 @@ priv fn pgr_make_alloc_spec(graph: glsl.CompiledPassGraph) -> GraphAllocSpec {
         used_depth_mask: graph.used_depth_mask,
         used_shadow_mask: graph.used_shadow_mask,
         shadow_map_resolution: graph.consts.shadow_map_resolution,
-        shadow_hardware_filtering: graph.consts.shadow_hardware_filtering,
+        shadow_hardware_filtering: match parse_shadow_hw_filter_props(graph.props) {
+            .Some(v) => v,
+            .None => graph.consts.shadow_hardware_filtering,
+        },
         colortex_formats: graph.colortex_formats,
         buffer_sizes: move sizes_copy,
     }
@@ -3729,6 +4457,10 @@ pub struct CompiledPass {
     pub sampler_bindings: Vec<SamplerBinding>,
     /// Cached link-time uniform locations and UBO block indices for standard pass uniforms.
     pub uniform_locs: PassUniformCache,
+    /// Per-pass horizontal viewport scale from `scale.<pass>` (default `1.0`).
+    pub scale_x: f32,
+    /// Per-pass vertical viewport scale from `scale.<pass>` (default `1.0`).
+    pub scale_y: f32,
 }
 
 /// Host-supplied per-frame texture handles and output framebuffer passed to `execute_frame`.
@@ -3873,6 +4605,8 @@ pub struct PassGraphRuntime {
     pub warnings: Vec<str>,
     /// Retained sizing and mask specification for viewport resize without holding the source graph.
     priv alloc_spec: GraphAllocSpec,
+    /// `true` after the first host-seeded clear of auxiliary `colortex1..15` for the current target allocation.
+    priv aux_cleared_once: bool,
 }
 
 /// Creates an empty, uncompiled `PassGraphRuntime` with zero allocated OpenGL handles.
@@ -3908,6 +4642,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         last_error: "",
         warnings: Vec.new<str>(),
         alloc_spec: pgr_empty_alloc_spec(),
+        aux_cleared_once: false,
     }
 }
 
@@ -4443,7 +5178,7 @@ priv fn pgr_classify_sampler(
     let ci: u64 = 0u64
     while ci < custom_textures.len() {
         if custom_textures.get_view(ci) is .Some(slot) {
-            if slot.sampler == name && pgr_stage_group_matches(slot.stage, pass_stage, phase) {
+            if sampler_names_equivalent(slot.sampler, name) && pgr_stage_group_matches(slot.stage, pass_stage, phase) {
                 return .Custom { index: ci.to_u16() }
             }
         }
@@ -4833,8 +5568,18 @@ priv fn pgr_rebuild_pass_fbos(mut rt: PassGraphRuntime) -> bool needs { gl_api.G
 
         rt.passes[i].write_textures = layout.colors
         rt.passes[i].write_slot_count = slot_count
-        rt.passes[i].viewport_w = layout.viewport_w
-        rt.passes[i].viewport_h = layout.viewport_h
+        let sx: f32 = rt.passes[i].scale_x
+        let sy: f32 = rt.passes[i].scale_y
+        rt.passes[i].viewport_w = if sx != 1.0f32 && layout.viewport_w > 0u32 {
+            pgr_scale_dim(layout.viewport_w, sx)
+        } else {
+            layout.viewport_w
+        }
+        rt.passes[i].viewport_h = if sy != 1.0f32 && layout.viewport_h > 0u32 {
+            pgr_scale_dim(layout.viewport_h, sy)
+        } else {
+            layout.viewport_h
+        }
         rt.passes[i].truncated_mrt = layout.truncated
         if layout.truncated {
             truncated_count += 1u32
@@ -4944,6 +5689,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.targets_ready = false
     rt.mrt_truncated_passes = 0u32
     rt.alloc_spec = pgr_empty_alloc_spec()
+    rt.aux_cleared_once = false
 }
 
 /// Compiles `graph` into OpenGL Core shader programs and allocates lazy render targets
@@ -4995,10 +5741,13 @@ pub fn PassGraphRuntime.compile_graph(
         ti += 1u64
     }
 
-    // Scan `shaders.properties` extras for `colortexNClear` / `colortexNClearColor`.
+    // Scan `shaders.properties` extras for `colortexNClear`, `colortexNClearColor`, and `texture.noise`.
     let ei: u64 = 0u64
     while ei < graph.props.extras.len() {
         if graph.props.extras.get_view(ei) is .Some(prop) {
+            if pgr_bytes_eq(prop.key, "texture.noise") || pgr_bytes_eq(prop.key, "noisetex") {
+                rt.uses_noisetex = true
+            }
             pgr_apply_clear_directive(
                 prop.key,
                 prop.value,
@@ -5008,6 +5757,7 @@ pub fn PassGraphRuntime.compile_graph(
         }
         ei += 1u64
     }
+    let pass_scales: Vec<PassScaleSpec> = parse_pass_scale_props(graph.props)
 
     // Allocate shared empty VAO and `StdUniforms` UBO.
     let vao: u32 = gl_api.GlDispatch.create_vao()
@@ -5054,7 +5804,15 @@ pub fn PassGraphRuntime.compile_graph(
                 is_fullscreen_pass: is_fs,
             }
             let v_res: glsl.UpgradeResult = glsl.upgrade_to_core(pass.vertex_src, .Vertex, uopts)
-            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core(pass.fragment_src, .Fragment, uopts)
+            v_res.source = finalize_upgraded_glsl_core(v_res.source, .Vertex, is_fs, opts.target_glsl_version)
+            let f_uopts: glsl.UpgradeOpts = glsl.UpgradeOpts {
+                target_version: opts.target_glsl_version,
+                draw_buffers: pass.draw_buffers,
+                strip_layout_binding: opts.strip_layout_binding,
+                is_fullscreen_pass: false,
+            }
+            let f_res: glsl.UpgradeResult = glsl.upgrade_to_core(pass.fragment_src, .Fragment, f_uopts)
+            f_res.source = finalize_upgraded_glsl_core(f_res.source, .Fragment, false, opts.target_glsl_version)
 
             let wi: u64 = 0u64
             while wi < v_res.warnings.len() {
@@ -5085,7 +5843,7 @@ pub fn PassGraphRuntime.compile_graph(
                     wi += 1u64
                 }
                 g_upgraded = g_res.changed
-                g_source = move g_res.source
+                g_source = finalize_upgraded_glsl_core(g_res.source, .Geometry, false, opts.target_glsl_version)
                 g_bindings = move g_res.bindings
             }
 
@@ -5331,7 +6089,18 @@ pub fn PassGraphRuntime.compile_graph(
                 buffer_blends: Vec.new<BufferBlendSlot>(),
                 sampler_bindings: move sbindings,
                 uniform_locs: move ucache,
+                scale_x: 1.0f32,
+                scale_y: 1.0f32,
             })
+            let last_pi: u64 = rt.passes.len() - 1u64
+            let psc_i: u64 = 0u64
+            while psc_i < pass_scales.len() {
+                if pass_scales[psc_i].pass == pass.stage {
+                    rt.passes[last_pi].scale_x = pass_scales[psc_i].scale_x
+                    rt.passes[last_pi].scale_y = pass_scales[psc_i].scale_y
+                }
+                psc_i += 1u64
+            }
         }
         pi += 1u64
     }
@@ -5345,6 +6114,7 @@ pub fn PassGraphRuntime.compile_graph(
         if graph.passes.get_view(idx) is .Some(pass) {
             let bplan: PassBindingPlan = resolve_pass_bindings(pass, flip_state)
             flip_state = bplan.flip_state_after
+            pgr_alloc_spec_or_alt(mut rt.alloc_spec, bplan.write_alt_mask | bplan.feedback_avoided_mask)
             rt.passes[idx].buffer_blends = collect_pass_buffer_blends(graph.props.blends.view_of(), pass.stage, bplan)
             rt.passes[idx].binding_plan = bplan
         }
@@ -5438,6 +6208,7 @@ pub fn PassGraphRuntime.resize(
     rt.view_w = new_plan.view_w
     rt.view_h = new_plan.view_h
     rt.plan = move new_plan
+    rt.aux_cleared_once = false
     rt.resize_count += 1u64
     true
 }
@@ -5567,38 +6338,11 @@ pub fn PassGraphRuntime.generate_procedural_noisetex(
     mut rt: PassGraphRuntime,
     res: u32,
 ) -> bool needs { gl_api.GlDispatch } {
-    let dim: u32 = if res < PASS_GRAPH_MIN_NOISE_RES {
-        PASS_GRAPH_MIN_NOISE_RES
-    } else if res > PASS_GRAPH_MAX_NOISE_RES {
-        PASS_GRAPH_MAX_NOISE_RES
-    } else {
-        res
-    }
-    let total: u64 = dim.to_u64() * dim.to_u64() * 4u64
-    let pixels: Vec<u8> = Vec.with_capacity<u8>(total)
-    let rng: prim.SplitMix64 = prim.SplitMix64.canonical()
-    let i: u64 = 0u64
-    while i < total {
-        let w: u32 = rng.next_u32()
-        pixels.push((w & 0xFFu32).to_u8())
-        pixels.push(((w >> 8u32) & 0xFFu32).to_u8())
-        pixels.push(((w >> 16u32) & 0xFFu32).to_u8())
-        pixels.push(((w >> 24u32) & 0xFFu32).to_u8())
-        i += 4u64
-    }
-    let tex: u32 = gl_api.GlDispatch.create_tex2d(
-        dim.to_i32(),
-        dim.to_i32(),
-        glsl.FMT_RGBA8.to_u32(),
-        PGR_GL_RGBA,
-        PGR_GL_UNSIGNED_BYTE,
-        PGR_GL_LINEAR,
-        PGR_GL_REPEAT,
-    )
+    let clamped: u32 = if res > PASS_GRAPH_MAX_NOISE_RES { PASS_GRAPH_MAX_NOISE_RES } else { res }
+    let tex: u32 = create_procedural_noisetex(clamped.to_i32())
     if tex == 0u32 {
         return false
     }
-    gl_api.GlDispatch.upload_tex2d(tex, dim.to_i32(), dim.to_i32(), PGR_GL_RGBA, PGR_GL_UNSIGNED_BYTE, pixels.view_of())
     PassGraphRuntime.set_noise_tex(mut rt, tex, true)
     true
 }
@@ -5827,7 +6571,7 @@ priv fn pgr_dispatch_single_pass(
     }
 
     gl_api.GlDispatch.use_program(prog)
-    PassUniformCache.upload_frame(rt.passes[pass_idx].uniform_locs, frame)
+    PassUniformCache.upload_frame_for_program(rt.passes[pass_idx].uniform_locs, prog, frame)
 
     // Clear sampler objects bound by the previous pass before binding this pass's samplers.
     pgr_unbind_sampler_mask(mut active_sampler_mask)
@@ -6008,19 +6752,21 @@ pub fn PassGraphRuntime.execute_frame(
         if !did_host_seed && !inputs.host_geometry_rendered && rank >= 5u8
             && (inputs.main_color_tex != 0u32 || inputs.main_depth_tex != 0u32)
         {
-            let (sc, d_blits): (bool, u32) = TargetPool.seed_from_main(
+            let c0_alt: bool = (rt.passes[idx].binding_plan.flip_state_before & 1u16) != 0u16
+            let (sc, d_blits): (bool, u32) = TargetPool.seed_from_main_to_side(
                 mut rt.pool,
                 inputs.main_fbo,
                 inputs.main_color_tex,
                 inputs.main_depth_tex,
                 rt.view_w,
                 rt.view_h,
+                c0_alt,
             )
             rt.last_seeded_color = sc
             rt.last_seeded_depth = d_blits > 0u32
             if sc {
                 cleared_color = cleared_color | 1u16
-                let _: bool = generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, false)
+                let _: bool = generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, c0_alt && rt.pool.alt_tex[0] != 0u32)
             }
             if d_blits > 0u32 {
                 cleared_sd = true
@@ -6028,6 +6774,10 @@ pub fn PassGraphRuntime.execute_frame(
                 did_depth2_blit = true
                 stats.scene_depth_blits += d_blits
             }
+            let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | 1u16, !rt.aux_cleared_once)
+            cleared_color = cleared_color | aux_cleared
+            stats.clears_issued += pgr_popcount_u16(aux_cleared)
+            rt.aux_cleared_once = true
             did_host_seed = true
         }
         // Snapshot `depthtex0 -> depthtex1` right after `.Gbuffers` before `.Deferred`.

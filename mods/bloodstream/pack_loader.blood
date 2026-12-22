@@ -386,6 +386,35 @@ pub struct CompiledZipPack {
     pub item_index: glsl.FastBlockIdIndex
     /// Fast entity ID lookup index built from `shaders/entity.properties`.
     pub entity_index: glsl.FastBlockIdIndex
+    /// Raw encoded or headerless custom texture bytes extracted for `custom_textures`.
+    pub texture_assets: Vec<PackTextureAsset>
+    /// Parsed `bufferObject.<binding> = <size>` SSBO declarations from `shaders.properties`.
+    pub buffer_objects: Vec<gpu.BufferObjectSpec>
+    /// Parsed `scale.<pass> = <sx> [<sy>]` viewport scale overrides from `shaders.properties`.
+    pub pass_scales: Vec<gpu.PassScaleSpec>
+}
+
+/// Binary payload and optional `.mcmeta` sampling flags extracted for one custom shaderpack texture.
+pub struct PackTextureAsset {
+    /// Validated custom texture descriptor matching this payload.
+    pub desc: glsl.CustomTextureDesc
+    /// Raw file bytes read from the shaderpack archive or folder (PNG or headerless raw buffer).
+    pub data: Vec<u8>
+    /// Optional `"blur"` override from `<path>.mcmeta` (`true` = linear, `false` = nearest).
+    pub mcmeta_blur: Option<bool>
+    /// Optional `"clamp"` override from `<path>.mcmeta` (`true` = clamp-to-edge, `false` = repeat).
+    pub mcmeta_clamp: Option<bool>
+}
+
+/// Single shaderpack entry (archive or unpacked folder) discovered inside `<gameDir>/shaderpacks/`.
+@derive(Eq)
+pub struct DiscoveredShaderPack {
+    /// Human-readable display name derived from the entry file or directory name.
+    pub name: str
+    /// Joined path to the `.zip` archive or shaderpack directory.
+    pub path: str
+    /// `true` when `path` is an unpacked directory containing a `shaders/` folder.
+    pub is_dir: bool
 }
 
 /// Concise summary of Bloodstream's active shader selection and its real resource masks.
@@ -1134,11 +1163,17 @@ priv fn upgrade_one_stage(
         push_stage_warning(mut all_warnings, pass_stage, shader_kind, 0u32, file_path, move wmsg)
         wi += 1u64
     }
+    let finalized: str = gpu.finalize_upgraded_glsl_core(
+        res.source,
+        stage,
+        opts.is_fullscreen_pass,
+        opts.target_version,
+    )
     .Ok(UpgradedStage {
         stage: stage,
         file_path: file_path.clone(),
         file_table: move file_table,
-        source: move res.source,
+        source: move finalized,
         bindings: move res.bindings,
         changed: res.changed,
         warnings: move res.warnings,
@@ -1683,30 +1718,359 @@ priv fn merge_overrides_into_env(mut env: Map<str, str>, overrides: [glsl.Option
     }
 }
 
-/// Compiles an OptiFine/Iris `.zip` shaderpack end-to-end through `glsl.SourceMap.from_zip`,
-/// `glsl.resolve_profile_map`, `glsl.eval_prop_conditions`, `glsl.parse_custom_textures_src`,
-/// `glsl.compile_shaderpack_map`, and `glsl.upgrade_to_core` (targeting
-/// `upgrade_cfg.target_version`, preserving `#line` markers, stripped `layout(binding = N)`
-/// entries, warnings, and exact stage diagnostics).
-///
-/// Fails cleanly with a `StageDiagnostic` naming the exact file, line, and error when the archive
-/// is corrupt, contains no executable vertex/fragment pass pairs, references an unknown or cyclic
-/// profile, declares an unsafe custom texture path, or fails preprocessing or Core-profile upgrading.
-pub fn compile_zip_pack(
+priv fn clone_custom_texture_desc(d: glsl.CustomTextureDesc) -> glsl.CustomTextureDesc {
+    glsl.CustomTextureDesc {
+        stage: d.stage.clone(),
+        sampler: d.sampler.clone(),
+        path: d.path.clone(),
+        kind: d.kind,
+        width: d.width,
+        height: d.height,
+        depth: d.depth,
+        internal_format: d.internal_format,
+        linear_filter: d.linear_filter,
+        clamp_edge: d.clamp_edge,
+    }
+}
+
+priv fn pl_find_json_bool(raw: [u8], key: str) -> Option<bool> {
+    let kb: [u8] = key
+    if kb.len() == 0u64 || raw.len() < kb.len() + 3u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + kb.len() + 2u64 <= raw.len() {
+        if raw[i] == '"' && raw[i + 1u64 + kb.len()] == '"' {
+            let ok: bool = true
+            let k: u64 = 0u64
+            while k < kb.len() {
+                if raw[i + 1u64 + k] != kb[k] {
+                    ok = false
+                    break
+                }
+                k += 1u64
+            }
+            if ok {
+                let p: u64 = i + 2u64 + kb.len()
+                while p < raw.len() && is_glsl_ws(raw[p]) {
+                    p += 1u64
+                }
+                if p < raw.len() && raw[p] == ':' {
+                    p += 1u64
+                    while p < raw.len() && is_glsl_ws(raw[p]) {
+                        p += 1u64
+                    }
+                    if p + 4u64 <= raw.len() && bytes_match_str(raw, p, p + 4u64, "true") {
+                        return .Some(true)
+                    }
+                    if p + 5u64 <= raw.len() && bytes_match_str(raw, p, p + 5u64, "false") {
+                        return .Some(false)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_mcmeta_texture_flags(raw: [u8]) -> (Option<bool>, Option<bool>) {
+    (pl_find_json_bool(raw, "blur"), pl_find_json_bool(raw, "clamp"))
+}
+
+priv fn pl_detect_zip_wrapper(zip_bytes: [u8], arc: zip.ZipArchive) -> str {
+    let n: u64 = arc.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nm: [u8] = zip.entry_name(zip_bytes, arc.entries[i])
+        if nm.len() >= 8u64 && bytes_match_str(nm, 0u64, 8u64, "shaders/") {
+            return ""
+        }
+        i += 1u64
+    }
+    let found: str = ""
+    i = 0u64
+    while i < n {
+        let nm: [u8] = zip.entry_name(zip_bytes, arc.entries[i])
+        if !(nm.len() >= 9u64 && bytes_match_str(nm, 0u64, 9u64, "__MACOSX/")) {
+            let sl: u64 = std.bytes.find_byte(nm, 0u64, nm.len(), '/')
+            if sl > 0u64 && sl + 9u64 <= nm.len() && bytes_match_str(nm, sl + 1u64, sl + 9u64, "shaders/") {
+                found = std.text.from_utf8_lossy(nm[0u64..sl + 1u64])
+                break
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn pl_read_zip_rel(zip_bytes: [u8], arc: zip.ZipArchive, wrapper: str, rel: str) -> Option<Vec<u8>> {
+    let target: str = if wrapper.is_empty() { rel.clone() } else { "${wrapper}${rel}" }
+    let idx: u64 = match zip.find_entry(zip_bytes, arc, target) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let e: zip.ZipEntry = arc.entries[idx]
+    let nm: [u8] = zip.entry_name(zip_bytes, e)
+    if e.is_dir || e.is_symlink || !zip.is_safe_rel_path(nm) {
+        return .None
+    }
+    let res: Result<Vec<u8>, zip.ZipError> = try zip.read_entry(zip_bytes, e, glsl.MAX_FILE_BYTES, glsl.MAX_ZIP_RATIO)
+    match move res {
+        .Ok(data) => .Some(move data),
+        .Err(_) => .None,
+    }
+}
+
+priv fn extract_zip_texture_assets(
+    zip_bytes: [u8],
+    descs: [glsl.CustomTextureDesc],
+) -> Vec<PackTextureAsset> {
+    let out: Vec<PackTextureAsset> = Vec.new<PackTextureAsset>()
+    if descs.len() == 0u64 {
+        return out
+    }
+    let arc_res: Result<zip.ZipArchive, zip.ZipError> = try zip.open_zip(zip_bytes, glsl.MAX_ZIP_ENTRIES, glsl.MAX_ZIP_TOTAL_BYTES)
+    let arc: zip.ZipArchive = match move arc_res {
+        .Ok(a) => move a,
+        .Err(_) => return out,
+    }
+    let wrapper: str = pl_detect_zip_wrapper(zip_bytes, arc)
+    let i: u64 = 0u64
+    while i < descs.len() {
+        let d: glsl.CustomTextureDesc = clone_custom_texture_desc(descs[i])
+        if glsl.is_safe_texture_rel_path(d.path) {
+            let rel: str = "shaders/${d.path}"
+            if pl_read_zip_rel(zip_bytes, arc, wrapper, rel) is .Some(data) {
+                let (blur, clamp): (Option<bool>, Option<bool>) = match pl_read_zip_rel(zip_bytes, arc, wrapper, "${rel}.mcmeta") {
+                    .Some(mb) => parse_mcmeta_texture_flags(mb.view_of()),
+                    .None => (.None, .None),
+                }
+                out.push(PackTextureAsset {
+                    desc: move d,
+                    data: move data,
+                    mcmeta_blur: blur,
+                    mcmeta_clamp: clamp,
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn pl_has_binary_asset_ext(name: str) -> bool {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    let dot: u64 = n
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == '.' {
+            dot = i
+            break
+        }
+        if raw[i] == '/' || raw[i] == '\\' {
+            break
+        }
+    }
+    if dot >= n {
+        return false
+    }
+    let ext: str = name[dot..n]
+    eq_icase_lower(ext, ".png")
+        || eq_icase_lower(ext, ".jpg")
+        || eq_icase_lower(ext, ".jpeg")
+        || eq_icase_lower(ext, ".tga")
+        || eq_icase_lower(ext, ".bmp")
+        || eq_icase_lower(ext, ".webp")
+        || eq_icase_lower(ext, ".dat")
+        || eq_icase_lower(ext, ".raw")
+        || eq_icase_lower(ext, ".bin")
+        || eq_icase_lower(ext, ".dds")
+        || eq_icase_lower(ext, ".hdr")
+        || eq_icase_lower(ext, ".exr")
+        || eq_icase_lower(ext, ".zip")
+        || eq_icase_lower(ext, ".mcmeta")
+}
+
+priv fn pl_path_join(base: str, child: str) -> str {
+    let rb: [u8] = base
+    if rb.len() == 0u64 {
+        return child.clone()
+    }
+    let last: u8 = rb[rb.len() - 1u64]
+    if last == '/' || last == '\\' {
+        "${base}${child}"
+    } else {
+        "${base}/${child}"
+    }
+}
+
+priv fn pl_strip_trailing_seps(p: str) -> str {
+    let raw: [u8] = p
+    let end: u64 = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '/' || raw[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    if end == raw.len() { p.clone() } else { p[0u64..end].clone() }
+}
+
+priv fn pl_has_zip_ext(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.len() < 4u64 {
+        return false
+    }
+    let n: u64 = raw.len()
+    raw[n - 4u64] == '.'
+        && ascii_lower_byte(raw[n - 3u64]) == 'z'
+        && ascii_lower_byte(raw[n - 2u64]) == 'i'
+        && ascii_lower_byte(raw[n - 1u64]) == 'p'
+}
+
+priv fn pl_fs_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(p)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn pl_fs_read_regular(p: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(p)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if data.len() > max_bytes {
+        return .None
+    }
+    .Some(move data)
+}
+
+priv fn pl_walk_shader_dir(
+    root_shaders: str,
+    rel_prefix: str,
+    depth: u32,
+    mut total_bytes: u64,
+    mut count: u32,
+    mut map: glsl.SourceMap,
+) -> Result<(), glsl.GlslErr> needs { std.sys.Fs } {
+    if depth > 16u32 {
+        return .Ok(())
+    }
+    let cur: str = if rel_prefix.is_empty() { root_shaders.clone() } else { pl_path_join(root_shaders, rel_prefix) }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(cur)?
+    } catch {
+        std.sys.IoError { .. } => return .Ok(()),
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        let kind: std.sys.FileKind = entries[i].kind
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' && nm != "__MACOSX" {
+            let rel: str = if rel_prefix.is_empty() { nm.clone() } else { "${rel_prefix}/${nm}" }
+            let key: str = "shaders/${rel}"
+            let kb: [u8] = key
+            if !zip.is_safe_rel_path(kb) {
+                return .Err(.UnsafeArchivePath { path: move key })
+            }
+            if kind == std.sys.FileKind.Dir {
+                match pl_walk_shader_dir(root_shaders, rel, depth + 1u32, mut total_bytes, mut count, mut map) {
+                    .Ok(()) => {},
+                    .Err(e) => return .Err(move e),
+                }
+            } else if kind == std.sys.FileKind.File && !pl_has_binary_asset_ext(nm) {
+                if count >= glsl.MAX_ZIP_ENTRIES {
+                    return .Err(.SourceMapTooLarge)
+                }
+                let full: str = pl_path_join(root_shaders, rel)
+                if pl_fs_read_regular(full, glsl.MAX_FILE_BYTES) is .Some(data) {
+                    if data.len() > glsl.MAX_SOURCE_MAP_BYTES - total_bytes {
+                        return .Err(.SourceMapTooLarge)
+                    }
+                    total_bytes += data.len()
+                    count += 1u32
+                    let raw_slice: [u8] = data.view_of()
+                    let content_slice: [u8] = if raw_slice.len() >= 3u64
+                        && raw_slice[0u64] == 0xEFu8
+                        && raw_slice[1u64] == 0xBBu8
+                        && raw_slice[2u64] == 0xBFu8
+                    {
+                        raw_slice[3u64..raw_slice.len()]
+                    } else {
+                        raw_slice
+                    }
+                    map.insert(key, std.text.from_utf8_lossy(content_slice))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn load_folder_texture_assets(
+    pack_dir: str,
+    descs: [glsl.CustomTextureDesc],
+) -> Vec<PackTextureAsset> needs { std.sys.Fs } {
+    let out: Vec<PackTextureAsset> = Vec.new<PackTextureAsset>()
+    if descs.len() == 0u64 {
+        return out
+    }
+    let shaders_dir: str = pl_path_join(pack_dir, "shaders")
+    let i: u64 = 0u64
+    while i < descs.len() {
+        let d: glsl.CustomTextureDesc = clone_custom_texture_desc(descs[i])
+        if glsl.is_safe_texture_rel_path(d.path) {
+            let full: str = pl_path_join(shaders_dir, d.path)
+            if pl_fs_read_regular(full, glsl.MAX_FILE_BYTES) is .Some(data) {
+                let (blur, clamp): (Option<bool>, Option<bool>) = match pl_fs_read_regular("${full}.mcmeta", 65_536u64) {
+                    .Some(mb) => parse_mcmeta_texture_flags(mb.view_of()),
+                    .None => (.None, .None),
+                }
+                out.push(PackTextureAsset {
+                    desc: move d,
+                    data: move data,
+                    mcmeta_blur: blur,
+                    mcmeta_clamp: clamp,
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_iris_custom_textures(props: glsl.ShaderProps, mut out: Vec<glsl.CustomTextureDesc>) {
+    let i: u64 = 0u64
+    while i < props.extras.len() {
+        let k: str = props.extras[i].key.clone()
+        if k.starts_with("customTexture.") && k.len() > 14u64 {
+            let sampler: str = k[14u64..k.len()].trim().clone()
+            let val: str = props.extras[i].value.trim().clone()
+            if !sampler.is_empty() && !val.is_empty() && find_byte_in_str(val, ':') >= val.len() {
+                if glsl.parse_texture_descriptor("all", sampler, val) is .Ok(desc) {
+                    out.push(move desc)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn compile_source_map_pack(
     name: str,
     path: str,
-    zip_bytes: [u8],
+    mut files: glsl.SourceMap,
     dim_id: i32,
     profile: str,
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
     let req_profile: str = profile.trim().clone()
-    let files: glsl.SourceMap = match glsl.SourceMap.from_zip(zip_bytes) {
-        .Ok(m) => move m,
-        .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
-    }
-
     let block_index: glsl.FastBlockIdIndex = match files.get("shaders/block.properties") {
         .Some(bsrc) => glsl.FastBlockIdIndex.from_block_properties(bsrc),
         .None => glsl.FastBlockIdIndex.new(),
@@ -1774,12 +2138,16 @@ pub fn compile_zip_pack(
             .Ok(ct) => move ct,
             .Err(te) => return .Err(texture_err_to_diagnostic(te)),
         }
+        parse_iris_custom_textures(props_eff, mut custom_textures)
         files.insert("shaders/shaders.properties", filtered)
     }
 
     let graph: glsl.CompiledPassGraph = match glsl.compile_shaderpack_map(files, dim_id, "", merged_overrides.view_of()) {
         .Ok(g) => move g,
         .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
+    }
+    if gpu.parse_shadow_hw_filter_props(graph.props) is .Some(hwf) {
+        graph.consts.shadow_hardware_filtering = hwf
     }
     if prop_conditions.len() > 0u64 {
         let _ = glsl.apply_conditional_ui_directives(mut graph.props, prop_conditions, env)
@@ -1796,10 +2164,229 @@ pub fn compile_zip_pack(
         upgrade_cfg,
         move prop_conditions,
         move custom_textures,
+        Vec.new<PackTextureAsset>(),
         move block_index,
         move item_index,
         move entity_index,
     )
+}
+
+/// Compiles, upgrades, and extracts validated custom texture payloads from a `.zip` shaderpack.
+pub fn compile_zip_pack(
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+) -> Result<CompiledZipPack, StageDiagnostic> {
+    let files: glsl.SourceMap = match glsl.SourceMap.from_zip(zip_bytes) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
+    }
+    let compiled: CompiledZipPack = match compile_source_map_pack(name, path, mut files, dim_id, profile, overrides, upgrade_cfg) {
+        .Ok(c) => move c,
+        .Err(d) => return .Err(move d),
+    }
+    if compiled.custom_textures.len() > 0u64 {
+        compiled.texture_assets = extract_zip_texture_assets(zip_bytes, compiled.custom_textures.view_of())
+    }
+    .Ok(move compiled)
+}
+
+/// Returns `true` when `path` is an unpacked directory containing a `shaders/` subdirectory.
+pub fn is_shaderpack_folder(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let clean: str = pl_strip_trailing_seps(path)
+    pl_fs_is_dir(clean) && pl_fs_is_dir(pl_path_join(clean, "shaders"))
+}
+
+/// Loads all safe text files under `<pack_dir>/shaders/` into a `glsl.SourceMap`.
+pub fn load_folder_source_map(pack_dir: str) -> Result<glsl.SourceMap, StageDiagnostic> needs { std.sys.Fs } {
+    let clean: str = pl_strip_trailing_seps(pack_dir)
+    if !is_shaderpack_folder(clean) {
+        return .Err(glsl_err_to_diagnostic(.NoShadersFound, pack_dir))
+    }
+    let shaders_dir: str = pl_path_join(clean, "shaders")
+    let map: glsl.SourceMap = glsl.SourceMap.new()
+    let total_bytes: u64 = 0u64
+    let count: u32 = 0u32
+    match pl_walk_shader_dir(shaders_dir, "", 0u32, mut total_bytes, mut count, mut map) {
+        .Ok(()) => {},
+        .Err(err) => return .Err(glsl_err_to_diagnostic(err, pack_dir)),
+    }
+    if map.is_empty() {
+        return .Err(glsl_err_to_diagnostic(.NoShadersFound, pack_dir))
+    }
+    .Ok(move map)
+}
+
+/// Compiles, upgrades, and extracts validated custom texture payloads from an unpacked
+/// shaderpack directory (`<pack_dir>/shaders/...`).
+pub fn compile_folder_pack(
+    name: str,
+    pack_dir: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
+    let clean: str = pl_strip_trailing_seps(pack_dir)
+    let files: glsl.SourceMap = match load_folder_source_map(clean) {
+        .Ok(m) => move m,
+        .Err(d) => return .Err(move d),
+    }
+    let compiled: CompiledZipPack = match compile_source_map_pack(name, clean, mut files, dim_id, profile, overrides, upgrade_cfg) {
+        .Ok(c) => move c,
+        .Err(d) => return .Err(move d),
+    }
+    if compiled.custom_textures.len() > 0u64 {
+        compiled.texture_assets = load_folder_texture_assets(clean, compiled.custom_textures.view_of())
+    }
+    .Ok(move compiled)
+}
+
+/// Compiles a shaderpack from either an unpacked directory (`<path>/shaders/`) or a `.zip` archive.
+pub fn compile_shaderpack_path(
+    name: str,
+    path: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
+    let clean: str = pl_strip_trailing_seps(path.trim())
+    if is_shaderpack_folder(clean) {
+        return compile_folder_pack(name, clean, dim_id, profile, overrides, upgrade_cfg)
+    }
+    match pl_fs_read_regular(clean, glsl.MAX_ZIP_TOTAL_BYTES) {
+        .Some(zbytes) if zbytes.len() > 0u64 => compile_zip_pack(name, clean, zbytes.view_of(), dim_id, profile, overrides, upgrade_cfg),
+        _ => .Err(StageDiagnostic {
+            stage: "",
+            shader_kind: "archive",
+            file: clean,
+            line: 0u32,
+            message: "failed to read shaderpack archive or folder",
+        }),
+    }
+}
+
+/// Scans `<game_dir>/shaderpacks/` via `std.sys.Fs` for regular `.zip` archives and
+/// unpacked shaderpack directories (containing `shaders/`), sorted deterministically by name.
+/// Skips dotfiles and symlinks. Returns an empty list when the folder does not exist.
+pub fn scan_shaderpacks_dir(game_dir: str) -> Vec<DiscoveredShaderPack> needs { std.sys.Fs } {
+    let out: Vec<DiscoveredShaderPack> = Vec.new<DiscoveredShaderPack>()
+    let sp_dir: str = if game_dir.trim().is_empty() {
+        "shaderpacks"
+    } else {
+        pl_path_join(pl_strip_trailing_seps(game_dir.trim()), "shaderpacks")
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(sp_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        names.push(entries[i].name.clone())
+        i += 1u64
+    }
+    names.sort()
+    let j: u64 = 0u64
+    while j < names.len() {
+        let nm: str = names[j].clone()
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' && nm != "__MACOSX" {
+            let full: str = pl_path_join(sp_dir, nm)
+            let is_reg: bool = false
+            let is_dir: bool = false
+            let k: u64 = 0u64
+            while k < entries.len() {
+                if entries[k].name == nm {
+                    is_reg = entries[k].kind == std.sys.FileKind.File
+                    is_dir = entries[k].kind == std.sys.FileKind.Dir
+                    break
+                }
+                k += 1u64
+            }
+            if is_reg && pl_has_zip_ext(nm) {
+                out.push(DiscoveredShaderPack {
+                    name: display_name_from_path(nm),
+                    path: move full,
+                    is_dir: false,
+                })
+            } else if is_dir && pl_fs_is_dir(pl_path_join(full, "shaders")) {
+                out.push(DiscoveredShaderPack {
+                    name: display_name_from_path(nm),
+                    path: move full,
+                    is_dir: true,
+                })
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Scans `<game_dir>/shaderpacks/` and registers every valid `.zip` archive and unpacked
+/// shaderpack directory in `st.zip_packs`. Invalid entries are skipped without clearing
+/// valid packs. Returns the number of shaderpacks successfully registered.
+pub fn register_shaderpacks_dir(
+    mut st: BloodstreamState,
+    game_dir: str,
+    dim_id: i32,
+) -> u32 needs { std.sys.Fs } {
+    let found: Vec<DiscoveredShaderPack> = scan_shaderpacks_dir(game_dir)
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let added: u32 = 0u32
+    let i: u64 = 0u64
+    while i < found.len() {
+        let entry_name: str = found[i].name.clone()
+        let entry_path: str = found[i].path.clone()
+        if found[i].is_dir {
+            if compile_folder_pack(entry_name, entry_path, dim_id, "", no_ov.view_of(), cfg) is .Ok(cp) {
+                let slot: u32 = upsert_zip_meta(mut st, move cp.meta)
+                if !st.pending_zip_pack_id.is_empty() && pl_matches_pending_id(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id) {
+                    st.active_zip_pack = .Some(slot)
+                    st.committed_zip_pack = .Some(slot)
+                    st.active_pack = 0u32
+                    st.committed_pack = 0u32
+                    st.prev_pack = 0u32
+                    st.pending_zip_pack_id = ""
+                }
+                added += 1u32
+            }
+        } else if pl_fs_read_regular(entry_path, glsl.MAX_ZIP_TOTAL_BYTES) is .Some(zbytes) {
+            if register_zip_pack(mut st, entry_name, entry_path, zbytes.view_of(), dim_id, "", no_ov.view_of()) is .Ok(_) {
+                added += 1u32
+            }
+        }
+        i += 1u64
+    }
+    added
+}
+
+priv fn pl_basename(path: str) -> str {
+    let clean: str = pl_strip_trailing_seps(path)
+    let raw: [u8] = clean
+    let i: u64 = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        if raw[i] == '/' || raw[i] == '\\' {
+            return clean[i + 1u64..raw.len()].clone()
+        }
+    }
+    clean
+}
+
+priv fn pl_matches_pending_id(meta: ZipPackMeta, pending: str) -> bool {
+    meta.id == pending
+        || (!meta.path.is_empty() && meta.path == pending)
+        || (!meta.path.is_empty() && str_eq_ascii_ci(pl_basename(meta.path), pending))
 }
 
 priv fn upgrade_compiled_graph(
@@ -1811,6 +2398,7 @@ priv fn upgrade_compiled_graph(
     upgrade_cfg: CoreUpgradeConfig,
     move prop_conditions: Map<str, bool>,
     move custom_textures: Vec<glsl.CustomTextureDesc>,
+    move texture_assets: Vec<PackTextureAsset>,
     move block_index: glsl.FastBlockIdIndex,
     move item_index: glsl.FastBlockIdIndex,
     move entity_index: glsl.FastBlockIdIndex,
@@ -2052,6 +2640,8 @@ priv fn upgrade_compiled_graph(
         sliders: move sliders,
     }
 
+    let buffer_objects: Vec<gpu.BufferObjectSpec> = gpu.parse_buffer_object_props(graph.props)
+    let pass_scales: Vec<gpu.PassScaleSpec> = gpu.parse_pass_scale_props(graph.props)
     .Ok(CompiledZipPack {
         meta: move meta,
         graph: move graph,
@@ -2066,6 +2656,9 @@ priv fn upgrade_compiled_graph(
         block_index: move block_index,
         item_index: move item_index,
         entity_index: move entity_index,
+        texture_assets: move texture_assets,
+        buffer_objects: move buffer_objects,
+        pass_scales: move pass_scales,
     })
 }
 
@@ -2098,6 +2691,7 @@ pub fn inspect_zip_pack(
         CoreUpgradeConfig.default_330(),
         Map.new<str, bool>(),
         Vec.new<glsl.CustomTextureDesc>(),
+        Vec.new<PackTextureAsset>(),
         move bidx,
         glsl.FastBlockIdIndex.new(),
         glsl.FastBlockIdIndex.new(),
@@ -2187,7 +2781,7 @@ pub fn register_zip_pack(
         },
     }
     let slot: u32 = upsert_zip_meta(mut st, move meta)
-    if !st.pending_zip_pack_id.is_empty() && st.zip_packs[slot.to_u64()].id == st.pending_zip_pack_id {
+    if !st.pending_zip_pack_id.is_empty() && pl_matches_pending_id(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id) {
         st.active_zip_pack = .Some(slot)
         st.committed_zip_pack = .Some(slot)
         st.active_pack = 0u32
@@ -2222,6 +2816,15 @@ pub fn find_zip_pack(st: BloodstreamState, id_or_path: str) -> Option<u32> {
             return .Some(i.to_u32())
         }
         i += 1u64
+    }
+    if find_byte_in_str(id_or_path, '/') >= id_or_path.len() && find_byte_in_str(id_or_path, '\\') >= id_or_path.len() {
+        i = 0u64
+        while i < st.zip_packs.len() {
+            if !st.zip_packs[i].path.is_empty() && str_eq_ascii_ci(pl_basename(st.zip_packs[i].path), id_or_path) {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
     }
     .None
 }

@@ -8,6 +8,15 @@ priv const UNIT_DEPTHTEX_BASE: u32 = 16u32
 priv const UNIT_SHADOWTEX_BASE: u32 = 19u32
 priv const UNIT_SHADOWCOLOR_BASE: u32 = 21u32
 priv const UNIT_SHADOWTEX_PCF_BASE: u32 = 23u32
+priv const UNIT_NOISETEX: u32 = 25u32
+priv const UNIT_CUSTOM_BASE: u32 = 26u32
+priv const UNIT_CUSTOM_MAX: u32 = 31u32
+priv const PR_GL_UNIFORM_BUFFER: u32 = 0x8A11u32
+priv const PR_GL_DYNAMIC_DRAW: u32 = 0x88E8u32
+priv const PR_GL_NEAREST: i32 = 0x2600i32
+priv const PR_GL_LINEAR: i32 = 0x2601i32
+priv const PR_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+priv const PR_GL_REPEAT: i32 = 0x2901i32
 
 /// Cached link-time sampler uniform or UBO binding entry for `CompiledPassGpu`.
 @derive(Eq)
@@ -73,6 +82,12 @@ pub struct CompiledPassGpu {
     pub layout_shadow_units: Vec<LayoutShadowUnit>
     /// `true` when the pass's draw-buffer layout exceeded `8` MRT slots.
     pub truncated_mrt: bool
+    /// `true` when this pass declares or binds `noisetex` on `UNIT_NOISETEX`.
+    pub uses_noisetex: bool
+    /// Custom texture `(unit, custom_textures_idx)` bindings resolved once at `init` time.
+    pub custom_binds: Vec<(u32, u32)>
+    /// Optional per-`colortexN` custom texture override index (`-1` when using pool `colortexN`).
+    pub colortex_custom_overrides: [i16; 16]
 }
 
 /// Reusable OpenGL runtime for a compiled and Core-profile-upgraded external `.zip` shaderpack.
@@ -117,6 +132,31 @@ pub struct PassGraphRuntime {
     pub frames_executed: u64
     /// Most recent GPU init, compile, or execute error (empty when clean).
     pub last_error: str
+    /// Active `noisetex` OpenGL texture handle (`0` when unused or destroyed).
+    pub noise_tex: u32
+    /// `true` when `destroy` owns and deletes `noise_tex`.
+    pub owns_noise_tex: bool
+    /// `true` when at least one pass references `noisetex` or declares a `noisetex` binding.
+    pub uses_noisetex: bool
+    /// Uploaded custom shaderpack textures owned or borrowed by this runtime.
+    pub custom_textures: Vec<gpu.CustomTextureSlot>
+    priv std_ubo: u32
+    priv sun_path_rotation: f32
+    priv shadow_distance: f32
+    priv wetness_halflife: f32
+    priv dryness_halflife: f32
+    priv eye_brightness_halflife: f32
+    priv has_prev_frame: bool
+    priv prev_mv: math.M4
+    priv prev_proj: math.M4
+    priv smooth_wetness: f32
+    priv smooth_eye_block: f32
+    priv smooth_eye_sky: f32
+    priv elapsed_time_sec: f32
+    priv has_final_pass: bool
+    priv last_flip_state: u16
+    priv colortex_clear: [gpu.BufferClearSpec; 16]
+    priv aux_cleared_once: bool
 }
 
 /// Creates an empty, uninitialized `PassGraphRuntime` with zero OpenGL handles.
@@ -142,6 +182,27 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         last_passes_executed: 0u32,
         frames_executed: 0u64,
         last_error: "",
+        noise_tex: 0u32,
+        owns_noise_tex: false,
+        uses_noisetex: false,
+        custom_textures: Vec.new<gpu.CustomTextureSlot>(),
+        std_ubo: 0u32,
+        sun_path_rotation: 0.0f32,
+        shadow_distance: 160.0f32,
+        wetness_halflife: 600.0f32,
+        dryness_halflife: 200.0f32,
+        eye_brightness_halflife: 10.0f32,
+        has_prev_frame: false,
+        prev_mv: math.m4_identity(),
+        prev_proj: math.m4_identity(),
+        smooth_wetness: 0.0f32,
+        smooth_eye_block: 0.0f32,
+        smooth_eye_sky: 240.0f32,
+        elapsed_time_sec: 0.0f32,
+        has_final_pass: false,
+        last_flip_state: 0u16,
+        colortex_clear: [gpu.BufferClearSpec.default_colortex(); 16],
+        aux_cleared_once: false,
     }
 }
 
@@ -162,6 +223,24 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
         i += 1u64
     }
     gpu.destroy_shadow_sampler_pair(mut rt.shadow_sampler_pcf, mut rt.shadow_sampler_raw)
+    if rt.owns_noise_tex && rt.noise_tex != 0u32 {
+        gl_api.GlDispatch.delete_tex2d(rt.noise_tex)
+    }
+    rt.noise_tex = 0u32
+    rt.owns_noise_tex = false
+    rt.uses_noisetex = false
+    let ci: u64 = 0u64
+    while ci < rt.custom_textures.len() {
+        if rt.custom_textures[ci].owns_tex && rt.custom_textures[ci].tex != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(rt.custom_textures[ci].tex)
+        }
+        ci += 1u64
+    }
+    rt.custom_textures.clear()
+    if rt.std_ubo != 0u32 {
+        gl_api.GlDispatch.delete_buffer(rt.std_ubo)
+        rt.std_ubo = 0u32
+    }
     if rt.fs_vao != 0u32 {
         gl_api.GlDispatch.delete_vao(rt.fs_vao)
     }
@@ -181,6 +260,22 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.passes = Vec.new<CompiledPassGpu>()
     rt.truncated_mrt_passes = 0u32
     rt.last_passes_executed = 0u32
+    rt.sun_path_rotation = 0.0f32
+    rt.shadow_distance = 160.0f32
+    rt.wetness_halflife = 600.0f32
+    rt.dryness_halflife = 200.0f32
+    rt.eye_brightness_halflife = 10.0f32
+    rt.has_prev_frame = false
+    rt.prev_mv = math.m4_identity()
+    rt.prev_proj = math.m4_identity()
+    rt.smooth_wetness = 0.0f32
+    rt.smooth_eye_block = 0.0f32
+    rt.smooth_eye_sky = 240.0f32
+    rt.elapsed_time_sec = 0.0f32
+    rt.has_final_pass = false
+    rt.last_flip_state = 0u16
+    rt.colortex_clear = [gpu.BufferClearSpec.default_colortex(); 16]
+    rt.aux_cleared_once = false
 }
 
 priv fn cstr_bytes_to_str(buf: [u8]) -> str {
@@ -348,6 +443,9 @@ priv fn shadowtex_index_for_name(name: str) -> Option<u8> {
 }
 
 priv fn std_sampler_unit_for_name(name: str) -> Option<u32> {
+    if name == "noisetex" {
+        return .Some(UNIT_NOISETEX)
+    }
     let uid: u16 = match glsl.lookup_std_uniform(name) {
         .Some(id) => id,
         .None => return .None,
@@ -358,8 +456,150 @@ priv fn std_sampler_unit_for_name(name: str) -> Option<u32> {
         .Some(UNIT_DEPTHTEX_BASE + (uid - glsl.STD_UID_DEPTHTEX0).to_u32())
     } else if uid >= glsl.STD_UID_SHADOWCOLOR0 && uid < glsl.STD_UID_SHADOWCOLOR0 + 2u16 {
         .Some(UNIT_SHADOWCOLOR_BASE + (uid - glsl.STD_UID_SHADOWCOLOR0).to_u32())
+    } else if uid == glsl.STD_UID_NOISETEX {
+        .Some(UNIT_NOISETEX)
     } else {
         .None
+    }
+}
+
+priv fn colortex_index_for_name(name: str) -> Option<u8> {
+    if glsl.lookup_std_uniform(name) is .Some(uid) {
+        if uid >= glsl.STD_UID_COLORTEX0 && uid < glsl.STD_UID_COLORTEX0 + 16u16 {
+            return .Some((uid - glsl.STD_UID_COLORTEX0).to_u8())
+        }
+    }
+    .None
+}
+
+priv fn upload_pack_texture_asset(asset: PackTextureAsset) -> u32 needs { gl_api.GlDispatch } {
+    let linear: bool = match asset.mcmeta_blur {
+        .Some(b) => b,
+        .None => asset.desc.linear_filter || asset.desc.sampler == "noisetex",
+    }
+    let repeat: bool = match asset.mcmeta_clamp {
+        .Some(c) => !c,
+        .None => !asset.desc.clamp_edge,
+    }
+    match asset.desc.kind {
+        .Image2D => {
+            let img: image.RgbaImage = try {
+                image.decode_png_rgba8(asset.data.view_of())?
+            } catch {
+                std.Malformed { .. } => return 0u32,
+            }
+            gpu.upload_rgba8(img.width, img.height, linear, repeat, img.pixels.view_of())
+        },
+        .Raw1D | .Raw2D => {
+            let w: u32 = asset.desc.width
+            let h: u32 = if asset.desc.kind == .Raw1D { 1u32 } else { asset.desc.height }
+            if w == 0u32 || h == 0u32 || w > 16_384u32 || h > 16_384u32 {
+                return 0u32
+            }
+            let fmt16: u16 = if asset.desc.internal_format == 0u16 { glsl.FMT_RGBA8 } else { asset.desc.internal_format }
+            let bpp: u64 = gpu.colortex_format_bpp(fmt16)
+            let need: u64 = w.to_u64() * h.to_u64() * bpp
+            if asset.data.len() < need {
+                return 0u32
+            }
+            let (gl_fmt, gl_ty, is_int): (u32, u32, bool) = gpu.colortex_format_upload_info(fmt16)
+            let filter: i32 = if linear && !is_int { PR_GL_LINEAR } else { PR_GL_NEAREST }
+            let wrap: i32 = if repeat { PR_GL_REPEAT } else { PR_GL_CLAMP_TO_EDGE }
+            let tex: u32 = gl_api.GlDispatch.create_tex2d(w.to_i32(), h.to_i32(), fmt16.to_u32(), gl_fmt, gl_ty, filter, wrap)
+            if tex == 0u32 {
+                return 0u32
+            }
+            gl_api.GlDispatch.upload_tex2d(tex, w.to_i32(), h.to_i32(), gl_fmt, gl_ty, asset.data[0u64..need])
+            tex
+        },
+        .Raw3D => 0u32,
+    }
+}
+
+priv fn find_matching_custom_tex(
+    customs: [gpu.CustomTextureSlot],
+    sampler_name: str,
+    pass_stage: str,
+    pass_kind: glsl.PassKind,
+) -> Option<u32> {
+    let i: u64 = 0u64
+    let hit: Option<u32> = .None
+    while i < customs.len() {
+        if customs[i].tex != 0u32
+            && gpu.sampler_names_equivalent(customs[i].sampler, sampler_name)
+            && gpu.stage_group_matches(customs[i].stage, pass_stage, pass_kind)
+        {
+            hit = .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    hit
+}
+
+priv fn pr_is_identity_mat4(m: math.M4) -> bool {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected: f32 = if (i % 5u64) == 0u64 { 1.0f32 } else { 0.0f32 }
+        if std.f32.abs(m.m[i] - expected) > 1.0e-5f32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn pr_smooth_toward(cur: f32, target: f32, dt: f32, halflife: f32) -> f32 {
+    if !std.f32.is_finite(dt) || dt <= 0.0f32 {
+        return cur
+    }
+    if !std.f32.is_finite(halflife) || halflife <= 1.0e-4f32 {
+        return target
+    }
+    let k: f32 = (dt * 0.69314718f32) / halflife
+    let alpha: f32 = k / (1.0f32 + k)
+    cur + (target - cur) * alpha
+}
+
+priv fn pr_scale_viewport_dim(dim: u32, scale: f32) -> u32 {
+    if dim == 0u32 || !std.f32.is_finite(scale) || scale <= 0.0f32 || scale == 1.0f32 {
+        return dim
+    }
+    let raw: f64 = std.f64.floor(dim.to_f64() * scale.to_f64() + 0.5f64)
+    if raw < 1.0f64 {
+        1u32
+    } else if raw > dim.to_f64() {
+        dim
+    } else {
+        raw.to_u32()
+    }
+}
+
+priv fn bind_pass_custom_and_noise_reads(
+    rt: PassGraphRuntime,
+    pass_idx: u64,
+) needs { gl_api.GlDispatch } {
+    if rt.passes[pass_idx].uses_noisetex && rt.noise_tex != 0u32 {
+        gl_api.GlDispatch.bind_tex2d(UNIT_NOISETEX, rt.noise_tex)
+    }
+    let ci: u64 = 0u64
+    while ci < 16u64 {
+        let ov: i16 = rt.passes[pass_idx].colortex_custom_overrides[ci]
+        if ov >= 0i16 {
+            let idx: u64 = ov.to_u64()
+            if idx < rt.custom_textures.len() && rt.custom_textures[idx].tex != 0u32 {
+                gl_api.GlDispatch.bind_tex2d(ci.to_u32(), rt.custom_textures[idx].tex)
+            }
+        }
+        ci += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < rt.passes[pass_idx].custom_binds.len() {
+        let unit: u32 = rt.passes[pass_idx].custom_binds[bi].0
+        let idx: u64 = rt.passes[pass_idx].custom_binds[bi].1.to_u64()
+        if idx < rt.custom_textures.len() && rt.custom_textures[idx].tex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(unit, rt.custom_textures[idx].tex)
+        }
+        bi += 1u64
     }
 }
 
@@ -432,16 +672,23 @@ priv fn clone_stripped_bindings(xs: Vec<StrippedBinding>) -> Vec<StrippedBinding
 
 priv fn apply_program_bindings(
     prog: u32,
+    pass_stage: str,
+    pass_kind: glsl.PassKind,
     is_fullscreen: bool,
     plan: gpu.PassBindingPlan,
     stripped: Vec<StrippedBinding>,
     declared: [gpu.DeclaredSampler],
+    custom_textures: [gpu.CustomTextureSlot],
     default_shadow_pcf: bool,
     mut cached_out: Vec<CachedPassBinding>,
     mut layout_shadows: Vec<LayoutShadowUnit>,
     mut shadow_raw_mask: u8,
     mut shadow_pcf_mask: u8,
+    mut uses_noisetex: bool,
+    mut custom_binds: Vec<(u32, u32)>,
+    mut colortex_overrides: [i16; 16],
 ) -> gpu.PassUniformCache needs { gl_api.GlDispatch } {
+    let next_custom_unit: u32 = UNIT_CUSTOM_BASE
     let bi: u64 = 0u64
     while bi < stripped.len() {
         let name: str = stripped[bi].name.clone()
@@ -459,14 +706,22 @@ priv fn apply_program_bindings(
             }
         } else {
             let is_scmp: bool = gpu.is_declared_shadow_compare(declared, name)
-            if shadowtex_index_for_name(name) is .Some(sidx) {
-                layout_shadows.push(LayoutShadowUnit {
-                    unit: slot,
-                    shadow_idx: sidx,
-                    is_pcf: is_scmp,
-                })
+            if name == "noisetex" {
+                uses_noisetex = true
+                push_cached_sampler(prog, name, UNIT_NOISETEX, false, mut cached_out)
+            } else {
+                if shadowtex_index_for_name(name) is .Some(sidx) {
+                    layout_shadows.push(LayoutShadowUnit {
+                        unit: slot,
+                        shadow_idx: sidx,
+                        is_pcf: is_scmp,
+                    })
+                }
+                if find_matching_custom_tex(custom_textures, name, pass_stage, pass_kind) is .Some(ct_idx) {
+                    custom_binds.push((slot, ct_idx))
+                }
+                push_cached_sampler(prog, name, slot, is_scmp, mut cached_out)
             }
-            push_cached_sampler(prog, name, slot, is_scmp, mut cached_out)
         }
         bi += 1u64
     }
@@ -499,8 +754,23 @@ priv fn apply_program_bindings(
                 }
                 push_cached_sampler(prog, dname, unit, is_pcf, mut cached_out)
             }
+        } else if dname == "noisetex" {
+            uses_noisetex = true
+            push_cached_sampler(prog, dname, UNIT_NOISETEX, false, mut cached_out)
+        } else if colortex_index_for_name(dname) is .Some(cidx) {
+            if find_matching_custom_tex(custom_textures, dname, pass_stage, pass_kind) is .Some(ct_idx) && ct_idx <= 32767u32 {
+                colortex_overrides[cidx.to_u64()] = ct_idx.to_i16()
+            }
+            push_cached_sampler(prog, dname, cidx.to_u32(), false, mut cached_out)
         } else if std_sampler_unit_for_name(dname) is .Some(unit) {
             push_cached_sampler(prog, dname, unit, false, mut cached_out)
+        } else if find_matching_custom_tex(custom_textures, dname, pass_stage, pass_kind) is .Some(ct_idx) {
+            if !has_cached_binding_name(cached_out, dname) && next_custom_unit <= UNIT_CUSTOM_MAX {
+                let unit: u32 = next_custom_unit
+                next_custom_unit += 1u32
+                custom_binds.push((unit, ct_idx))
+                push_cached_sampler(prog, dname, unit, false, mut cached_out)
+            }
         }
         di_dec += 1u64
     }
@@ -669,12 +939,16 @@ pub fn PassGraphRuntime.init(
         })
     }
 
+    let shadow_pcf: bool = match gpu.parse_shadow_hw_filter_props(pack.graph.props) {
+        .Some(v) => v,
+        .None => pack.graph.consts.shadow_hardware_filtering,
+    }
     let alloc_plan: gpu.TargetAllocPlan = gpu.compute_allocation_plan(pack.graph, view_w, view_h)
     ensure_feedback_alt_targets(mut alloc_plan, pack.passes)
     if !gpu.TargetPool.allocate_gpu_with_depth_opts(
         mut rt.pool,
         alloc_plan,
-        gpu.ShadowDescOpts { use_depth32f: false, hardware_pcf: pack.graph.consts.shadow_hardware_filtering },
+        gpu.ShadowDescOpts { use_depth32f: false, hardware_pcf: shadow_pcf },
     ) {
         return fail_rt_init(mut rt, StageDiagnostic {
             stage: "",
@@ -710,10 +984,47 @@ pub fn PassGraphRuntime.init(
     rt.shadow_sampler_pcf = spcf
     rt.shadow_sampler_raw = sraw
 
+    // Upload any custom pack textures extracted from the archive or folder (noise + LUTs).
+    let wants_noise: bool = false
+    let cdi: u64 = 0u64
+    while cdi < pack.custom_textures.len() {
+        if pack.custom_textures[cdi].sampler == "noisetex" {
+            wants_noise = true
+        }
+        cdi += 1u64
+    }
+    let tai: u64 = 0u64
+    while tai < pack.texture_assets.len() {
+        let tex: u32 = upload_pack_texture_asset(pack.texture_assets[tai])
+        if tex != 0u32 {
+            let sname: str = pack.texture_assets[tai].desc.sampler.clone()
+            let sstage: str = pack.texture_assets[tai].desc.stage.clone()
+            if sname == "noisetex" {
+                wants_noise = true
+                if rt.owns_noise_tex && rt.noise_tex != 0u32 {
+                    gl_api.GlDispatch.delete_tex2d(rt.noise_tex)
+                }
+                rt.noise_tex = tex
+                rt.owns_noise_tex = true
+            } else {
+                rt.custom_textures.push(gpu.CustomTextureSlot {
+                    stage: move sstage,
+                    sampler: move sname,
+                    tex: tex,
+                    owns_tex: true,
+                })
+            }
+        }
+        tai += 1u64
+    }
+
     let mipmaps: gpu.MipmapConfig = gpu.scan_mipmap_directives(pack.graph)
-    let default_shadow_pcf: bool = pack.graph.consts.shadow_hardware_filtering
+    let default_shadow_pcf: bool = shadow_pcf
     let declared_buf: Vec<gpu.DeclaredSampler> = Vec.new<gpu.DeclaredSampler>()
     let truncated_mrt: u32 = 0u32
+    let need_std_ubo: bool = false
+    let has_final_pass: bool = false
+    let last_flip_state: u16 = 0u16
     let pi: u64 = 0u64
     while pi < pack.passes.len() {
         let err_buf: [u8; 2048] = [0u8; 2048]
@@ -749,18 +1060,49 @@ pub fn PassGraphRuntime.init(
         let layout_shadows: Vec<LayoutShadowUnit> = Vec.new<LayoutShadowUnit>()
         let shadow_raw_mask: u8 = 0u8
         let shadow_pcf_mask: u8 = 0u8
+        let pass_uses_noise: bool = false
+        let custom_binds: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+        let colortex_overrides: [i16; 16] = [-1i16; 16]
         let ucache: gpu.PassUniformCache = apply_program_bindings(
             prog,
+            pack.passes[pi].stage,
+            pack.passes[pi].kind,
             pack.passes[pi].is_fullscreen,
             bplan,
             stripped,
             declared_buf.view_of(),
+            rt.custom_textures.view_of(),
             default_shadow_pcf,
             mut cached_bindings,
             mut layout_shadows,
             mut shadow_raw_mask,
             mut shadow_pcf_mask,
+            mut pass_uses_noise,
+            mut custom_binds,
+            mut colortex_overrides,
         )
+        if pass_uses_noise {
+            wants_noise = true
+        }
+        if ucache.ubo_std_uniforms >= 0i32 {
+            need_std_ubo = true
+        }
+        if bplan.writes_backbuffer || pack.passes[pi].kind == .Final {
+            has_final_pass = true
+        }
+        last_flip_state = bplan.flip_state_after
+        // Ensure custom colortexN overrides also apply if a shader wrote `colortexN` without declaring the alias.
+        let ovi: u64 = 0u64
+        while ovi < rt.custom_textures.len() {
+            if rt.custom_textures[ovi].tex != 0u32
+                && gpu.stage_group_matches(rt.custom_textures[ovi].stage, pack.passes[pi].stage, pack.passes[pi].kind)
+            {
+                if colortex_index_for_name(rt.custom_textures[ovi].sampler) is .Some(cidx) && ovi <= 32767u64 {
+                    colortex_overrides[cidx.to_u64()] = ovi.to_i16()
+                }
+            }
+            ovi += 1u64
+        }
 
         let pass_fbo: u32 = 0u32
         let owns_fbo: bool = false
@@ -822,6 +1164,16 @@ pub fn PassGraphRuntime.init(
             .Some(bl) => .Some(clone_pass_blend(bl)),
             .None => .None,
         }
+        // Apply optional `scale.<pass> = <sx> [<sy>]` viewport scaling.
+        let psci: u64 = 0u64
+        while psci < pack.pass_scales.len() {
+            if pack.pass_scales[psci].pass == pack.passes[pi].stage && !bplan.writes_backbuffer {
+                tw = pr_scale_viewport_dim(tw, pack.pass_scales[psci].scale_x)
+                th = pr_scale_viewport_dim(th, pack.pass_scales[psci].scale_y)
+            }
+            psci += 1u64
+        }
+
         let buf_blends: Vec<gpu.BufferBlendSlot> = gpu.collect_pass_buffer_blends(
             pack.graph.props.blends.view_of(),
             pack.passes[pi].stage,
@@ -847,10 +1199,51 @@ pub fn PassGraphRuntime.init(
             shadow_pcf_mask: shadow_pcf_mask,
             layout_shadow_units: move layout_shadows,
             truncated_mrt: pass_truncated,
+            uses_noisetex: pass_uses_noise,
+            custom_binds: move custom_binds,
+            colortex_custom_overrides: colortex_overrides,
         })
         pi += 1u64
     }
 
+    rt.uses_noisetex = wants_noise
+    if wants_noise && rt.noise_tex == 0u32 {
+        let ntex: u32 = gpu.create_procedural_noisetex(pack.graph.consts.noise_texture_resolution)
+        if ntex == 0u32 {
+            return fail_rt_init(mut rt, StageDiagnostic {
+                stage: "",
+                shader_kind: "runtime",
+                file: pack.meta.path.clone(),
+                line: 0u32,
+                message: "failed to allocate procedural noisetex texture",
+            })
+        }
+        rt.noise_tex = ntex
+        rt.owns_noise_tex = true
+    }
+    if need_std_ubo {
+        let subo: u32 = gl_api.GlDispatch.create_buffer(gpu.STD_UNIFORM_UBO_BYTES, PR_GL_DYNAMIC_DRAW)
+        if subo == 0u32 {
+            return fail_rt_init(mut rt, StageDiagnostic {
+                stage: "",
+                shader_kind: "runtime",
+                file: pack.meta.path.clone(),
+                line: 0u32,
+                message: "failed to allocate StdUniforms UBO",
+            })
+        }
+        rt.std_ubo = subo
+    }
+
+    rt.sun_path_rotation = pack.graph.consts.sun_path_rotation
+    rt.shadow_distance = pack.graph.consts.shadow_distance
+    rt.wetness_halflife = pack.graph.consts.wetness_halflife
+    rt.dryness_halflife = pack.graph.consts.dryness_halflife
+    rt.eye_brightness_halflife = pack.graph.consts.eye_brightness_halflife
+    rt.has_final_pass = has_final_pass
+    rt.last_flip_state = last_flip_state
+    rt.colortex_clear = gpu.scan_colortex_clear_specs(pack.graph)
+    rt.aux_cleared_once = false
     rt.ready = true
     rt.pack_id = pack.meta.id.clone()
     rt.target_version = pack.meta.target_version
@@ -1010,6 +1403,7 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
                 gl_api.GlDispatch.bind_fbo(rt.passes[i].fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             }
             gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
+            bind_pass_custom_and_noise_reads(rt, i)
             let active_mask: u8 = if rt.pool.allocated_shadow_mask != 0u8 { 0x0Fu8 } else { 0u8 }
             let active_layout: Vec<u32> = Vec.new<u32>()
             bind_aux_pass_reads(
@@ -1087,9 +1481,64 @@ pub fn PassGraphRuntime.execute_with_targets(
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
 
-    if !gpu.TargetPool.upload_iris_ubo(mut rt.pool, uniforms, gpu.IRIS_UBO_SLOT) {
+    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
+    if std_frame.frame_time_counter == 0.0f32 && std_frame.frame_time > 0.0f32 && std.f32.is_finite(std_frame.frame_time) {
+        rt.elapsed_time_sec += std_frame.frame_time
+        if rt.elapsed_time_sec >= 3600.0f32 {
+            rt.elapsed_time_sec -= 3600.0f32
+        }
+        std_frame.frame_time_counter = rt.elapsed_time_sec
+    }
+    if rt.has_prev_frame {
+        if pr_is_identity_mat4(std_frame.gbuffer_previous_model_view) {
+            std_frame.gbuffer_previous_model_view = rt.prev_mv
+        }
+        if pr_is_identity_mat4(std_frame.gbuffer_previous_projection) {
+            std_frame.gbuffer_previous_projection = rt.prev_proj
+        }
+        let dt_s: f32 = std_frame.frame_time
+        let wet_hl: f32 = if std_frame.rain_strength > rt.smooth_wetness { rt.wetness_halflife } else { rt.dryness_halflife }
+        rt.smooth_wetness = pr_smooth_toward(rt.smooth_wetness, std_frame.rain_strength, dt_s, wet_hl)
+        if std.f32.abs(std_frame.wetness - std_frame.rain_strength) < 1.0e-5f32 {
+            std_frame.wetness = rt.smooth_wetness
+        }
+        rt.smooth_eye_block = pr_smooth_toward(rt.smooth_eye_block, std_frame.eye_brightness[0].to_f32(), dt_s, rt.eye_brightness_halflife)
+        rt.smooth_eye_sky = pr_smooth_toward(rt.smooth_eye_sky, std_frame.eye_brightness[1].to_f32(), dt_s, rt.eye_brightness_halflife)
+        if std_frame.eye_brightness_smooth[0] == std_frame.eye_brightness[0]
+            && std_frame.eye_brightness_smooth[1] == std_frame.eye_brightness[1]
+        {
+            std_frame.eye_brightness_smooth = [
+                std.f32.floor(rt.smooth_eye_block + 0.5f32).to_i32(),
+                std.f32.floor(rt.smooth_eye_sky + 0.5f32).to_i32(),
+            ]
+        }
+    } else {
+        rt.smooth_wetness = std_frame.wetness
+        rt.smooth_eye_block = std_frame.eye_brightness_smooth[0].to_f32()
+        rt.smooth_eye_sky = std_frame.eye_brightness_smooth[1].to_f32()
+    }
+    if pr_is_identity_mat4(std_frame.shadow_model_view) {
+        gpu.StdUniformFrame.update_celestial_and_shadow(
+            mut std_frame,
+            rt.sun_path_rotation,
+            rt.shadow_distance,
+            rt.pool.shadow_res,
+            std_frame.camera_position.x.to_f64(),
+            std_frame.camera_position.y.to_f64(),
+            std_frame.camera_position.z.to_f64(),
+        )
+    }
+    let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(std_frame)
+    if !gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT) {
         rt.last_error = "failed to upload IrisUniforms UBO"
         return false
+    }
+    if rt.std_ubo != 0u32 {
+        let sbuf: [u8; 896] = [0u8; 896]
+        if gpu.pack_std_uniform_frame_std140(std_frame, mut sbuf) {
+            gl_api.GlDispatch.update_buffer(rt.std_ubo, PR_GL_UNIFORM_BUFFER, 0u64, sbuf)
+            gl_api.GlDispatch.bind_ubo_base(gpu.STD_UNIFORM_UBO_SLOT, rt.std_ubo, 0u64, gpu.STD_UNIFORM_UBO_BYTES)
+        }
     }
 
     let geom_done: bool = host_geometry_bound || rt.host_gbuffers_bound
@@ -1097,7 +1546,7 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.last_seeded_depth = false
     let did_shadow_mipmap: bool = false
     let did_host_seed: bool = false
-    let std_frame: gpu.StdUniformFrame = gpu.StdUniformFrame.from_iris(uniforms)
+    let pre_seed_written_mask: u16 = 0u16
     let active_shadow_mask: u8 = 0u8
     let active_layout_units: Vec<u32> = Vec.new<u32>()
     let executed: u32 = 0u32
@@ -1116,19 +1565,28 @@ pub fn PassGraphRuntime.execute_with_targets(
             if !did_host_seed && !geom_done && is_post_gbuf
                 && (main_color != 0u32 || main_depth != 0u32 || main_fbo != 0u32)
             {
-                let (sc, d_blits): (bool, u32) = gpu.TargetPool.seed_from_main(
+                let c0_alt: bool = (rt.passes[i].bindings.flip_state_before & 1u16) != 0u16
+                let (sc, d_blits): (bool, u32) = gpu.TargetPool.seed_from_main_to_side(
                     mut rt.pool,
                     main_fbo,
                     main_color,
                     main_depth,
                     rt.view_w,
                     rt.view_h,
+                    c0_alt,
                 )
                 rt.last_seeded_color = sc
                 rt.last_seeded_depth = d_blits > 0u32
                 if sc {
-                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, false)
+                    let _: bool = gpu.generate_colortex_mipmap(rt.pool, rt.mipmaps, 0u8, c0_alt && rt.pool.alt_tex[0] != 0u32)
                 }
+                let _: u16 = gpu.TargetPool.clear_aux_colortex(
+                    mut rt.pool,
+                    rt.colortex_clear,
+                    pre_seed_written_mask | 1u16,
+                    !rt.aux_cleared_once,
+                )
+                rt.aux_cleared_once = true
                 did_host_seed = true
             }
 
@@ -1141,6 +1599,7 @@ pub fn PassGraphRuntime.execute_with_targets(
             let dst_fbo: u32 = if plan.writes_backbuffer { final_fbo } else { rt.passes[i].fbo }
             gl_api.GlDispatch.bind_fbo(dst_fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             gpu.TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
+            bind_pass_custom_and_noise_reads(rt, i)
             bind_aux_pass_reads(
                 rt.pool,
                 plan,
@@ -1153,7 +1612,7 @@ pub fn PassGraphRuntime.execute_with_targets(
                 mut active_layout_units,
             )
             gl_api.GlDispatch.use_program(rt.passes[i].program)
-            gpu.PassUniformCache.upload_frame(rt.passes[i].uniform_locs, std_frame)
+            gpu.PassUniformCache.upload_frame_for_program(rt.passes[i].uniform_locs, rt.passes[i].program, std_frame)
             if rt.passes[i].buffer_blends.len() > 0u64 {
                 if rt.passes[i].blend is .Some(bl) && bl.enabled {
                     gl_api.GlDispatch.set_blend(
@@ -1188,6 +1647,20 @@ pub fn PassGraphRuntime.execute_with_targets(
                 }
             }
             if !plan.writes_backbuffer {
+                if plan.feedback_avoided_mask != 0u16 {
+                    let fb_c: u8 = 0u8
+                    while fb_c < 16u8 {
+                        let bit: u16 = 1u16 << fb_c.to_u16()
+                        if (plan.feedback_avoided_mask & bit) != 0u16 {
+                            let cur_alt: bool = (plan.flip_state_before & bit) != 0u16
+                            let _: bool = gpu.TargetPool.copy_colortex_side(mut rt.pool, fb_c, !cur_alt)
+                        }
+                        fb_c += 1u8
+                    }
+                }
+                if !did_host_seed && !plan.writes_shadow_color {
+                    pre_seed_written_mask = pre_seed_written_mask | plan.write_main_mask | plan.write_alt_mask
+                }
                 let _: u32 = gpu.generate_pass_write_mipmaps(rt.pool, rt.mipmaps, plan)
             }
             executed += 1u32
@@ -1195,8 +1668,22 @@ pub fn PassGraphRuntime.execute_with_targets(
         i += 1u64
     }
 
+    // Present active colortex0 back to the host target if the pack omits a `final` pass.
+    if !rt.has_final_pass && executed > 0u32 {
+        let present_fbo: u32 = if main_fbo == 0u32 && main_color != 0u32 && rt.pool.seed_src_fbo != 0u32 {
+            rt.pool.seed_src_fbo
+        } else {
+            main_fbo
+        }
+        let final_c0_alt: bool = (rt.last_flip_state & 1u16) != 0u16 && rt.pool.alt_tex[0] != 0u32
+        let _: bool = gpu.TargetPool.blit_colortex_to_fbo(mut rt.pool, 0u8, final_c0_alt, present_fbo, rt.view_w, rt.view_h)
+    }
+
     unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout_units)
     gl_api.GlDispatch.use_program(0u32)
+    rt.prev_mv = std_frame.gbuffer_model_view
+    rt.prev_proj = std_frame.gbuffer_projection
+    rt.has_prev_frame = true
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
     rt.last_passes_executed = executed
@@ -1231,6 +1718,11 @@ pub fn build_iris_uniforms_from_frame(frame_bytes: [u8], view_w: u32, view_h: u3
         } else {
             u.gbuffer_projection_inverse = math.m4_invert(u.gbuffer_projection)
         }
+        if gpu.extract_perspective_near_far(u.gbuffer_projection) is .Some(nf) {
+            u.near = nf.0
+            u.far = nf.1
+            u.fog_end = nf.1
+        }
     }
 
     if flen >= wire.HF_CAM_POS + 24u64 {
@@ -1264,6 +1756,18 @@ pub fn build_iris_uniforms_from_frame(frame_bytes: [u8], view_w: u32, view_h: u3
             u.frame_time = dt
         }
     }
+    let time_ns: u64 = if flen >= wire.HF_VIRTUAL_TIME_NS + 8u64 && wire.get_u64_le(frame_bytes, wire.HF_VIRTUAL_TIME_NS) > 0u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_VIRTUAL_TIME_NS)
+    } else if flen >= wire.HF_WALL_TIME_NS + 8u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_WALL_TIME_NS)
+    } else {
+        0u64
+    }
+    if time_ns > 0u64 {
+        let secs: f64 = time_ns.to_f64() * 1.0e-9f64
+        let wrapped: f64 = secs - std.f64.floor(secs / 3600.0f64) * 3600.0f64
+        u.frame_time_counter = wrapped.to_f32()
+    }
     if flen >= wire.HF_RAIN_STRENGTH + 4u64 {
         let rain: f32 = math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_RAIN_STRENGTH))
         u.rain_strength = rain
@@ -1276,11 +1780,21 @@ pub fn build_iris_uniforms_from_frame(frame_bytes: [u8], view_w: u32, view_h: u3
         u.is_eye_in_water = if wire.get_u32_le(frame_bytes, wire.HF_EYE_IN_WATER) != 0u32 { 1i32 } else { 0i32 }
     }
     if flen >= wire.HF_EYE_SKY_LIGHT + 4u64 {
-        u.eye_brightness = [
-            wire.get_i32_le(frame_bytes, wire.HF_EYE_BLOCK_LIGHT),
-            wire.get_i32_le(frame_bytes, wire.HF_EYE_SKY_LIGHT),
-        ]
+        let bl_raw: i32 = wire.get_i32_le(frame_bytes, wire.HF_EYE_BLOCK_LIGHT)
+        let sl_raw: i32 = wire.get_i32_le(frame_bytes, wire.HF_EYE_SKY_LIGHT)
+        u.eye_brightness = [bl_raw, sl_raw]
         u.eye_brightness_smooth = u.eye_brightness
+    }
+    if flen >= wire.HF_WORLD_TIME_TICKS + 8u64 {
+        let cel: (math.V3, math.V3, math.V3, math.V3, f32, f32) = gpu.compute_celestial_positions(
+            u.world_time,
+            0.0f32,
+            u.gbuffer_model_view,
+        )
+        u.sun_position = cel.0
+        u.moon_position = cel.1
+        u.shadow_light_position = cel.2
+        u.up_position = cel.3
     }
     u
 }
@@ -1365,4 +1879,48 @@ pub fn recompile_active_zip_pack_gpu(
     let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
     let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(st.zip_target_version)
     activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, view_w, view_h)
+}
+
+/// Compiles, upgrades, and initializes a shaderpack from either a `.zip` archive or an
+/// unpacked directory (`<path>/shaders/`) via `std.sys.Fs` and `gl_api.GlDispatch`.
+/// On failure, quarantines `st` cleanly back to `Off` with zero leaked GL handles.
+pub fn activate_shaderpack_path_gpu(
+    mut st: BloodstreamState,
+    name: str,
+    path: str,
+    dim_id: i32,
+    opts: ShaderPackOptions,
+    upgrade_cfg: CoreUpgradeConfig,
+    view_w: u32,
+    view_h: u32,
+) -> Result<u32, StageDiagnostic> needs { gl_api.GlDispatch, std.sys.Fs } {
+    let compiled: CompiledZipPack = match compile_shaderpack_path(
+        name,
+        path,
+        dim_id,
+        opts.profile,
+        opts.overrides.view_of(),
+        upgrade_cfg,
+    ) {
+        .Ok(c) => move c,
+        .Err(diag) => {
+            quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
+            return .Err(move diag)
+        },
+    }
+    if PassGraphRuntime.init(mut st.pass_rt, compiled, view_w, view_h) is .Err(diag) {
+        quarantine_to_off_gpu(mut st, format_stage_diagnostic(diag))
+        return .Err(move diag)
+    }
+    let meta_copy: ZipPackMeta = clone_zip_pack_meta(compiled.meta)
+    let slot: u32 = upsert_zip_meta(mut st, move meta_copy)
+    st.zip_target_version = compiled.meta.target_version
+    st.zip_options = ShaderPackOptions.cloned(opts)
+    st.zip_options.profile = compiled.profile.clone()
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.last_pack_error = ""
+    st.active_compiled_pack = .Some(move compiled)
+    let _ok: bool = select_zip_pack(mut st, slot, true)
+    .Ok(slot)
 }

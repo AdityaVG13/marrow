@@ -2056,3 +2056,115 @@ test "PassGraphRuntime create_depth_tex2d, mipmaps, per-buffer blend, geom shade
     assert gl_api.mock_gl_is_clean(sf)
     gl_api.mock_gl_close(move sf)
 }
+
+
+test "finalize_upgraded_glsl_core, property helpers, and multi-pass prepare+composite+composite1+final execution with 0 leaks" {
+    let raw_v: str = "#version 330 core\nlayout(location = 0) in vec2 marrow_QuadPos;\nvoid main() { gl_Position = vec4(marrow_QuadPos, 0.0, 1.0); }\n"
+    let fs_v: str = finalize_upgraded_glsl_core(raw_v, .Vertex, true, 330u16)
+    assert fs_v.starts_with("#version 330 core\n")
+    assert fs_v.contains("marrow_QuadVerts[gl_VertexID]")
+    assert !fs_v.contains("in vec2 marrow_QuadPos;")
+    assert fs_v.contains("#define texelFetch2D texelFetch")
+    assert fs_v.contains("#define MC_GL_VERSION 330")
+    let geom_v: str = finalize_upgraded_glsl_core(raw_v, .Vertex, false, 410u16)
+    assert geom_v.contains("in vec2 marrow_QuadPos;")
+    assert geom_v.contains("#define MC_GL_VERSION 410")
+
+    let persp: math.M4 = math.m4_perspective(1.047f32, 16.0f32 / 9.0f32, 0.05f32, 256.0f32)
+    match extract_perspective_near_far(persp) {
+        .Some(nf) => {
+            assert nf.0 > 0.049f32 && nf.0 < 0.051f32
+            assert nf.1 > 255.0f32 && nf.1 < 257.0f32
+        },
+        .None => assert false,
+    }
+    assert extract_perspective_near_far(math.m4_identity()) is .None
+    let ortho: math.M4 = math.m4_ortho(0.0f32, 1.0f32, 0.0f32, 1.0f32, -1.0f32, 1.0f32)
+    let ndc0: math.V4 = math.m4_mul_v4(ortho, math.v4(0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let ndc1: math.V4 = math.m4_mul_v4(ortho, math.v4(1.0f32, 1.0f32, 0.0f32, 1.0f32))
+    assert std.f32.abs(ndc0.x + 1.0f32) < 1.0e-5f32 && std.f32.abs(ndc0.y + 1.0f32) < 1.0e-5f32
+    assert std.f32.abs(ndc1.x - 1.0f32) < 1.0e-5f32 && std.f32.abs(ndc1.y - 1.0f32) < 1.0e-5f32
+
+    let props: glsl.ShaderProps = glsl.parse_shader_properties(
+        "scale.composite1 = 0.5 0.25\nbufferObject.2 = 8192\nshadowHardwareFiltering = true\ntexture.noise = tex/noise.png\n"
+    )
+    let scales: Vec<PassScaleSpec> = parse_pass_scale_props(props)
+    assert scales.len() == 1u64 && scales[0].pass == "composite1" && scales[0].scale_x == 0.5f32 && scales[0].scale_y == 0.25f32
+    let bos: Vec<BufferObjectSpec> = parse_buffer_object_props(props)
+    assert bos.len() == 1u64 && bos[0].binding == 2u32 && bos[0].size_bytes == 8192u64
+    assert parse_shadow_hw_filter_props(props) == .Some(true)
+    assert sampler_names_equivalent("gaux2", "colortex5")
+    assert !sampler_names_equivalent("colortex0", "colortex1")
+
+    let v120: str = "#version 120\nvarying vec2 uv;\nvoid main() { uv = gl_MultiTexCoord0.xy; gl_Position = ftransform(); }\n"
+    let prep_f: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let comp_f: str = "#version 120\nuniform sampler2D colortex0;\nuniform sampler2D noisetex;\nuniform float viewWidth;\nuniform float frameTimeCounter;\nuniform int moonPhase;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)) + texture2D(noisetex, vec2(0.5)) + vec4(viewWidth * 0.0 + frameTimeCounter * 0.0 + float(moonPhase) * 0.0); }\n"
+    let comp1_f: str = "#version 120\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)) + texture2D(colortex1, vec2(0.5)); }\n"
+    let fin_f: str = "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src("prepare", .Prepare, v120, prep_f, [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8, 0x02u16, 0u16, 0x02u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("composite", .Composite, v120, comp_f, [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8, 0x03u16, 0x03u16, 0x03u16, 0u8, glsl.DEPTH_TEX0_BIT))
+    passes.push(pgr_t_make_pass_src("composite1", .Composite, v120, comp1_f, [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8, 0x01u16, 0x03u16, 0x01u16, 0u8, 0u8))
+    passes.push(pgr_t_make_pass_src("final", .Final, v120, fin_f, [-1i8; 8], 0u8, 0u16, 0x01u16, 0u16, 0u8, 0u8))
+
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: move props,
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x03u16,
+        any_flipped_mask: 0x03u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    let pid: u32 = 1u32
+    while pid <= 16u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "viewWidth", 30i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "frameTimeCounter", 31i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "moonPhase", 32i32)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 640u32, 360u32, CompileGraphOpts.core_330())
+        assert rt.uses_noisetex && rt.noise_tex != 0u32 && rt.owns_noise_tex
+        let c1_idx: u64 = rt.find_pass("composite1") ?? 99u64
+        assert c1_idx < rt.pass_count()
+        assert rt.passes[c1_idx].viewport_w == 320u32 && rt.passes[c1_idx].viewport_h == 90u32
+        assert rt.passes[c1_idx].upgraded_vsh.contains("marrow_QuadVerts[gl_VertexID]")
+        let png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, Vec.filled<u8>(16u64, 128u8).view_of(), false)
+        assert PassGraphRuntime.upload_noise_png(mut rt, png.view_of(), NoiseSampling.linear_repeat())
+
+        let u1f_0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        frame.view_width = 640.0f32
+        frame.frame_time_counter = 1.25f32
+        frame.world_day = 10i32
+        let fin: FrameInputs = FrameInputs.new(0u32)
+        fin.main_color_tex = 700u32
+        fin.main_depth_tex = 701u32
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, fin)
+        assert stats.passes_executed == 4u32 && stats.fullscreen_draws == 4u32 && stats.phase_monotonic
+        assert rt.last_seeded_color && rt.last_seeded_depth
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) >= u1f_0 + 2u64
+        // Verify clear_aux_colortex clears uninitialized colortex1 on force_all and respects clear=false afterward.
+        let cc0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor)
+        let specs_nc: [BufferClearSpec; 16] = [BufferClearSpec.none(); 16]
+        let m_force: u16 = TargetPool.clear_aux_colortex(mut rt.pool, specs_nc, 1u16, true)
+        assert (m_force & 0x0002u16) != 0u16
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor) >= cc0 + 2u64
+        let cc1: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor)
+        let m_keep: u16 = TargetPool.clear_aux_colortex(mut rt.pool, specs_nc, 1u16, false)
+        assert m_keep == 0u16 && pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor) == cc1
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

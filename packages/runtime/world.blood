@@ -762,6 +762,169 @@ priv fn rtw_port_slot_get(
     }
 }
 
+priv fn rtw_def_hash_key(table_idx: u8, def_id: u32) -> u64 {
+    (table_idx.to_u64() << 32u64) | def_id.to_u64()
+}
+
+priv fn rtw_kind_needs_storage_id(kind: resource.ResourceKind) -> bool {
+    match kind {
+        .Item => true,
+        .Fluid => true,
+        .Chemical => true,
+        _ => false,
+    }
+}
+
+priv fn rtw_valid_utf8_name(raw: [u8]) -> Option<str> {
+    let max_id_len: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 40u64
+    if raw.len() == 0u64 || raw.len() > max_id_len || raw.len() > 65535u64 || !std.bytes.is_valid_utf8(raw) {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(raw))
+}
+
+priv fn rtw_mcnt_name_by_hash(raw: [u8], kind: resource.ResourceKind, id_hash: u64) -> Option<str> {
+    if raw.len() == 0u64 || id_hash == 0u64 {
+        return .None
+    }
+    match kind {
+        .Item => {
+            if content.find_item(raw, id_hash) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            if content.find_block(raw, id_hash) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        .Fluid => {
+            if content.find_fluid(raw, id_hash) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        .Chemical => {
+            if content.find_chemical(raw, id_hash) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn rtw_mcnt_name_by_def_id(raw: [u8], kind: resource.ResourceKind, def_id: u32) -> Option<str> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    match kind {
+        .Item => {
+            if content.item_at(raw, def_id) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        .Fluid => {
+            if content.fluid_at(raw, def_id) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        .Chemical => {
+            if content.chemical_at(raw, def_id) is .Some(d) {
+                return rtw_valid_utf8_name(content.read_str(raw, d.name_off, d.name_len))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn rtw_lookup_mcnt_hash_all(b: HostBridge, kind: resource.ResourceKind, id_hash: u64) -> Option<str> {
+    if rtw_mcnt_name_by_hash(b.sim.content_pack.view_of(), kind, id_hash) is .Some(s) {
+        return .Some(s)
+    }
+    let i: u64 = 0u64
+    while i < b.extra_content_packs.len() {
+        if rtw_mcnt_name_by_hash(b.extra_content_packs[i].view_of(), kind, id_hash) is .Some(s) {
+            return .Some(s)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rtw_resolve_storage_id_name(
+    mut b: HostBridge,
+    key: resource.ResourceKey,
+    kind: resource.ResourceKind,
+) -> Option<str> needs { sys.SysC } {
+    if !rtw_kind_needs_storage_id(kind) {
+        return .None
+    }
+    if b.item_id_names.lookup(key.bits) is .Some(s) {
+        if s.len() > 0u64 {
+            return .Some(s)
+        }
+    }
+    if resource.key_meta_hash(key) != 0u32 {
+        let base_bits: u64 = resource.key_base(key).bits
+        if b.item_id_names.lookup(base_bits) is .Some(s) {
+            if s.len() > 0u64 {
+                return .Some(s)
+            }
+        }
+    }
+    sync_bridge_content_pack(mut b)
+    if rtw_lookup_mcnt_hash_all(b, kind, key.bits) is .Some(s) {
+        return .Some(s)
+    }
+    let tbl: u8 = match kind {
+        .Item => content.TBL_ITEM.to_u8(),
+        .Fluid => content.TBL_FLUID.to_u8(),
+        .Chemical => content.TBL_CHEMICAL.to_u8(),
+        _ => 255u8,
+    }
+    let def_id: u32 = resource.key_id(key)
+    if tbl != 255u8 {
+        if b.sim.canonical_hashes.lookup(rtw_def_hash_key(tbl, def_id)) is .Some(canon_hash) {
+            if b.item_id_names.lookup(canon_hash) is .Some(s) {
+                if s.len() > 0u64 {
+                    return .Some(s)
+                }
+            }
+            if rtw_lookup_mcnt_hash_all(b, kind, canon_hash) is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    rtw_mcnt_name_by_def_id(b.sim.content_pack.view_of(), kind, def_id)
+}
+
+priv fn rtw_write_storage_transfer_hdr(
+    mut out: [u8],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    id_len: u16,
+    meta_id: u32,
+    signed_moved: i64,
+    player_entity_id: u64,
+) {
+    wire.put_i32_le(mut out, 0u64, dim)
+    wire.put_i32_le(mut out, 4u64, x)
+    wire.put_i32_le(mut out, 8u64, y)
+    wire.put_i32_le(mut out, 12u64, z)
+    out[16u64] = face
+    out[17u64] = 0u8
+    wire.put_u16_le(mut out, 18u64, id_len)
+    wire.put_u32_le(mut out, 20u64, meta_id)
+    wire.put_i64_le(mut out, 24u64, signed_moved)
+    wire.put_u64_le(mut out, 32u64, player_entity_id)
+}
+
 priv fn rtw_storage_transfer(
     mut b: HostBridge,
     dim: i32,
@@ -834,18 +997,50 @@ priv fn rtw_storage_transfer(
         }
         let signed_moved: i64 = if signed_delta > 0i64 { moved_abs } else { -moved_abs }
         if !simulate && signed_moved != 0i64 && rt_bridge_has_cmd_ring(b) {
-            let payload: [u8; 40] = [0u8; 40]
-            wire.put_i32_le(mut payload, 0u64, dim)
-            wire.put_i32_le(mut payload, 4u64, x)
-            wire.put_i32_le(mut payload, 8u64, y)
-            wire.put_i32_le(mut payload, 12u64, z)
-            payload[16u64] = face
-            payload[17u64] = 0u8
-            wire.put_u16_le(mut payload, 18u64, 0u16)
-            wire.put_u32_le(mut payload, 20u64, meta_id)
-            wire.put_i64_le(mut payload, 24u64, signed_moved)
-            wire.put_u64_le(mut payload, 32u64, b.local_player_entity_id)
-            let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload)
+            let resolved_name: str = rtw_resolve_storage_id_name(mut b, key, kind) ?? ""
+            let id_raw: [u8] = resolved_name
+            let max_id_len: u64 = wire.CMD_MAX_PAYLOAD_BYTES - 40u64
+            let id_len: u64 = if id_raw.len() <= max_id_len && id_raw.len() <= 65535u64 {
+                id_raw.len()
+            } else {
+                0u64
+            }
+            if id_len == 0u64 && rtw_kind_needs_storage_id(kind) {
+                let msg: str = "CMD_STORAGE_TRANSFER unresolved resource id for key=${key.bits} at (${dim},${x},${y},${z}) face=${face} delta=${signed_moved}"
+                let slot_i16: i16 = if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < 32768u32 {
+                    b.active_mod_slot.to_i32().to_i16()
+                } else {
+                    DIAG_NO_MOD_SLOT
+                }
+                let _d: bool = dual_ring_diag_push(
+                    b.diag_ring_addr,
+                    DIAG_SEV_WARN,
+                    slot_i16,
+                    "RT_STORAGE_ID_UNRESOLVED",
+                    msg,
+                )
+                b.pending_logs.push(PendingLog {
+                    level: DIAG_SEV_WARN,
+                    mod_id: b.active_mod_id.clone(),
+                    msg: msg,
+                })
+            }
+            if id_len <= 216u64 {
+                let payload: [u8; 256] = [0u8; 256]
+                rtw_write_storage_transfer_hdr(mut payload, dim, x, y, z, face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
+                if id_len > 0u64 {
+                    let _: u64 = rt_copy_bytes_into(id_raw[0u64..id_len], mut payload[40u64..40u64 + id_len])
+                }
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload[0u64..40u64 + id_len])
+            } else {
+                let hdr: [u8; 40] = [0u8; 40]
+                rtw_write_storage_transfer_hdr(mut hdr, dim, x, y, z, face, id_len.to_u16(), meta_id, signed_moved, b.local_player_entity_id)
+                let w: prim.ByteWriter = prim.ByteWriter.with_capacity(40u64 + id_len)
+                w.push_bytes(hdr)
+                w.push_bytes(id_raw[0u64..id_len])
+                let payload: Vec<u8> = w.into_vec()
+                let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_STORAGE_TRANSFER, 0u16, payload.view_of())
+            }
         }
         return marrow.TransferResult {
             moved: signed_moved,
@@ -1797,7 +1992,323 @@ pub layer RuntimeWorld(h: u64): marrow.World needs { sys.SysC } {
     }
 }
 
-/// Live capability-split implementation of `marrow.WorldRead` (`SVC_WORLD_READ`, 11 methods).
+@overflow(wrap)
+priv fn rtw_def_lookup_key(table_idx: u8, id_hash: u64) -> u64 {
+    let mixed: u64 = id_hash ^ (table_idx.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+    (table_idx.to_u64() << 56u64) ^ mixed
+}
+
+priv fn rtw_active_port_owner(b: HostBridge) -> u16 {
+    if b.active_mod_slot != NO_ACTIVE_MOD_SLOT && b.active_mod_slot < MAX_MOD_SLOTS {
+        return b.active_mod_slot.to_u16()
+    }
+    if rt_resolve_active_save_slot(b) is .Some((slot, _id)) {
+        return slot.to_u16()
+    }
+    b.sim.active_mod_slot
+}
+
+priv fn rtw_port_view_from_mirror(v: world_mirror.PortEndpointView) -> marrow.PortView {
+    marrow.PortView {
+        resource_hash: v.resource_hash
+        amount: v.amount
+        capacity: v.capacity
+        generation: v.generation
+        meta_id: v.meta_id
+        flags: v.flags
+        owner_mod_slot: v.owner_mod_slot
+        face: v.key.face
+        domain: world_mirror.PortDomain.to_u8(v.key.domain)
+        access: world_mirror.PortAccess.to_u8(v.access)
+        present: true
+        pad0: 0u16
+    }
+}
+
+/// Returns the local player's world-space position from `HostBridge` (live `WorldMirror` player when mirrored, else `cam_x/y/z`).
+pub fn rtw_player_pos(b: HostBridge) -> marrow.Vec3d {
+    if rt_bridge_uses_live_world(b) && b.local_player_entity_id != 0u64 {
+        if world_mirror.get_player(b.world_mirror.players, b.local_player_entity_id) is .Some(p) {
+            return marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+        }
+    }
+    marrow.Vec3d { x: b.cam_x, y: b.cam_y, z: b.cam_z }
+}
+
+/// Returns the local player's active dimension identifier from `HostBridge` (live `WorldMirror` player when mirrored, else `b.dim`).
+pub fn rtw_player_dim(b: HostBridge) -> i32 {
+    if rt_bridge_uses_live_world(b) && b.local_player_entity_id != 0u64 {
+        if world_mirror.get_player(b.world_mirror.players, b.local_player_entity_id) is .Some(p) {
+            return p.dim
+        }
+    }
+    b.dim
+}
+
+/// Queries the adjacent `PortBus` endpoint along `face` from `(dim, x, y, z)` for `domain`.
+pub fn rtw_port_query_neighbor(
+    b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+) -> marrow.PortView {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return marrow.port_view_empty()
+    }
+    let .Some(v) = world_mirror.PortBus.query_neighbor_ports(b.port_bus, dim, x, y, z, face, dom) else {
+        return marrow.port_view_empty()
+    }
+    rtw_port_view_from_mirror(v)
+}
+
+/// Registers or updates a `PortBus` endpoint on `b.port_bus` enforcing `owner_mod_slot` ownership.
+pub fn rtw_port_register_for(
+    mut b: HostBridge,
+    owner_mod_slot: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    access: u8,
+    capacity: i64,
+) -> bool {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return false
+    }
+    let .Some(acc) = world_mirror.PortAccess.from_u8(access) else {
+        return false
+    }
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    world_mirror.PortBus.register_port(mut b.port_bus, key, owner_mod_slot, acc, 0u64, 0u32, 0i64, capacity, 0u32)
+}
+
+/// Unregisters a `PortBus` endpoint on `b.port_bus` only when owned by `owner_mod_slot`.
+pub fn rtw_port_unregister_for(
+    mut b: HostBridge,
+    owner_mod_slot: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+) -> bool {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return false
+    }
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    let .Some(cur) = world_mirror.PortBus.get_port(b.port_bus, key) else {
+        return false
+    }
+    if cur.owner_mod_slot != owner_mod_slot {
+        return false
+    }
+    world_mirror.PortBus.unregister_port(mut b.port_bus, key)
+}
+
+/// Inserts up to `amount` units of `(resource_hash, meta_id)` into the `PortBus` endpoint at `(dim, x, y, z, face, domain)`.
+pub fn rtw_port_insert(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return 0i64
+    }
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    world_mirror.PortBus.insert(mut b.port_bus, key, resource_hash, meta_id, amount, simulate)
+}
+
+/// Extracts up to `max_amount` units of `(resource_hash, meta_id)` from the `PortBus` endpoint at `(dim, x, y, z, face, domain)`.
+pub fn rtw_port_extract(
+    mut b: HostBridge,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return 0i64
+    }
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    world_mirror.PortBus.extract(mut b.port_bus, key, resource_hash, meta_id, max_amount, simulate)
+}
+
+/// Atomically transfers up to `max_amount` units of `(resource_hash, meta_id)` between two distinct `PortBus` endpoints.
+pub fn rtw_port_transfer(
+    mut b: HostBridge,
+    src_dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    sface: u8,
+    dst_dim: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    dface: u8,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+) -> i64 {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return 0i64
+    }
+    let src: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(src_dim, sx, sy, sz, sface, dom)
+    let dst: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dst_dim, dx, dy, dz, dface, dom)
+    world_mirror.PortBus.transfer(mut b.port_bus, src, dst, resource_hash, meta_id, max_amount)
+}
+
+priv fn rtw_upsert_player_effect_record(
+    mut effects: Vec<marrow.SimPlayerEffect>,
+    player_entity_id: u64,
+    effect_hash: u64,
+    duration_ticks: i32,
+    amplifier: u8,
+    ambient: bool,
+    show_particles: bool,
+) -> bool {
+    let ei: u64 = 0u64
+    while ei < effects.len() {
+        let cur: marrow.SimPlayerEffect = effects[ei]
+        if cur.player_entity_id == player_entity_id && cur.effect_hash == effect_hash {
+            if duration_ticks <= 0i32 {
+                let last: u64 = effects.len() - 1u64
+                if ei != last {
+                    effects[ei] = effects[last]
+                }
+                let _: Option<marrow.SimPlayerEffect> = try {
+                    .Some(effects.pop()?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                return true
+            }
+            effects[ei] = marrow.SimPlayerEffect {
+                player_entity_id
+                effect_hash
+                duration_ticks
+                amplifier
+                ambient
+                show_particles
+                pad0: 0u8
+            }
+            return true
+        }
+        ei += 1u64
+    }
+    if duration_ticks <= 0i32 {
+        return false
+    }
+    effects.push(marrow.SimPlayerEffect {
+        player_entity_id
+        effect_hash
+        duration_ticks
+        amplifier
+        ambient
+        show_particles
+        pad0: 0u8
+    })
+    true
+}
+
+/// Applies (`duration_ticks > 0`) or removes (`duration_ticks <= 0`) status effect `effect_hash`
+/// on `player_entity_id`, mirroring into `b.sim.player_effects` and emitting `wire.CMD_EFFECT_SYNC`
+/// when a numeric effect ID is resolved and a command ring is attached.
+priv fn rtw_player_effect(
+    mut b: HostBridge,
+    player_entity_id: u64,
+    effect_hash: u64,
+    duration_ticks: i32,
+    amplifier: u8,
+    ambient: bool,
+    show_particles: bool,
+) -> bool needs { sys.SysC } {
+    if player_entity_id == 0u64 || effect_hash == 0u64 {
+        return false
+    }
+    let resolved_eff_id: u16 = if b.sim.def_ids.lookup(rtw_def_lookup_key(content.TBL_EFFECT.to_u8(), effect_hash)) is .Some(def_id) {
+        if def_id > 0u32 && def_id <= 0xFFFFu32 { def_id.to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    let cmd_player_id: u32 = 0u32
+    let combat_changed: bool = false
+    if rt_bridge_uses_live_world(b) {
+        if !world_mirror.player_exists(b.world_mirror.players, player_entity_id) {
+            return false
+        }
+        cmd_player_id = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        let found_pi: Option<u64> = .None
+        let pi: u64 = 0u64
+        while pi < b.sim.players.len() {
+            if b.sim.players[pi].entity_id.bits == player_entity_id {
+                found_pi = .Some(pi)
+                break
+            }
+            pi += 1u64
+        }
+        let .Some(idx) = found_pi else {
+            return false
+        }
+        cmd_player_id = b.sim.players[idx].id
+        if resolved_eff_id != 0u16 {
+            if duration_ticks <= 0i32 {
+                combat_changed = combat.EffectMap.remove(mut b.sim.players[idx].effects, resolved_eff_id)
+            } else {
+                combat_changed = combat.EffectMap.apply(mut b.sim.players[idx].effects, combat.ActiveEffect {
+                    id: resolved_eff_id
+                    amplifier
+                    duration_ticks
+                    ambient
+                    show_particles
+                })
+            }
+        }
+    }
+    let rec_changed: bool = rtw_upsert_player_effect_record(
+        mut b.sim.player_effects,
+        player_entity_id,
+        effect_hash,
+        duration_ticks,
+        amplifier,
+        ambient,
+        show_particles,
+    )
+    let ok: bool = rec_changed || combat_changed
+    if ok && resolved_eff_id != 0u16 && rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        wire.put_u32_le(mut payload, 0u64, cmd_player_id)
+        wire.put_u16_le(mut payload, 4u64, resolved_eff_id)
+        payload[6u64] = amplifier
+        wire.put_i32_le(mut payload, 8u64, duration_ticks)
+        let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
+    }
+    ok
+}
+
+/// Live capability-split implementation of `marrow.WorldRead` (`SVC_WORLD_READ`, 14 methods).
 pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -1854,9 +2365,24 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
         defer std.hot.box_put<HostBridge>(h, move b)
         rtw_port_slot_get(b, dim, x, y, z, face, slot)
     }
+    fn player_pos() -> marrow.Vec3d {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_player_pos(b)
+    }
+    fn player_dim() -> i32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_player_dim(b)
+    }
+    fn port_query_neighbor(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> marrow.PortView {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_port_query_neighbor(b, dim, x, y, z, face, domain)
+    }
 }
 
-/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 11 methods).
+/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 17 methods).
 pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -1992,6 +2518,107 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         rtw_open_screen(mut b, player_id, screen_id, dim, x, y, z)
+    }
+    fn port_register(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        access: u8,
+        capacity: i64,
+    ) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let owner: u16 = rtw_active_port_owner(b)
+        rtw_port_register_for(mut b, owner, dim, x, y, z, face, domain, access, capacity)
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let owner: u16 = rtw_active_port_owner(b)
+        rtw_port_unregister_for(mut b, owner, dim, x, y, z, face, domain)
+    }
+    fn port_insert(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_port_insert(mut b, dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate)
+    }
+    fn port_extract(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_port_extract(mut b, dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate)
+    }
+    fn port_transfer(
+        src_dim: i32,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        sface: u8,
+        dst_dim: i32,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        dface: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+    ) -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_port_transfer(
+            mut b,
+            src_dim,
+            sx,
+            sy,
+            sz,
+            sface,
+            dst_dim,
+            dx,
+            dy,
+            dz,
+            dface,
+            domain,
+            resource_hash,
+            meta_id,
+            max_amount,
+        )
+    }
+    fn player_effect(
+        player_entity_id: u64,
+        effect_hash: u64,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        show_particles: bool,
+    ) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_player_effect(mut b, player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles)
     }
 }
 

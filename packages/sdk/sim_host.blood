@@ -289,6 +289,20 @@ pub struct MeshDrawCall {
     pub instances: Vec<MeshInstance>
 }
 
+/// Recorded raw indexed 32-byte `Vertex32` mesh upload emitted via `GpuV2.mesh_upload_v32`.
+pub struct MeshUploadV32 {
+    /// Registered 1-based mesh handle.
+    pub mesh_id: u32
+    /// Caller-supplied non-zero asset hash identifying this mesh.
+    pub asset_hash: u64
+    /// Caller-supplied mesh flag bitmask (for example `gpu.MESH_FLAG_*`).
+    pub flags: u32
+    /// Copied tightly packed 32-byte `Vertex32` vertex bytes (`len % 32 == 0`).
+    pub verts_32b: Vec<u8>
+    /// Copied triangle index list (`u32` vertex indices).
+    pub indices: Vec<u32>
+}
+
 /// Recorded 3D beam/wireframe draw batch emitted via `Gpu.line_draw` or `GpuV2.beam_draw`.
 pub struct BeamDrawCall {
     /// Copied beam segment records.
@@ -426,6 +440,540 @@ pub struct SimStoragePort {
     pub kind_mask: u8
     /// Underlying flat SoA inventory storing stacks for this port.
     pub inv: resource.Inventory
+}
+
+/// Recorded active status effect applied via `WorldWrite.player_effect` (`24` bytes, `@repr(C)`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct SimPlayerEffect {
+    /// Target player entity identifier (`SimPlayer.entity_id.bits`).
+    pub player_entity_id: u64
+    /// Canonical status effect identifier hash.
+    pub effect_hash: u64
+    /// Remaining duration in ticks (`> 0` while active).
+    pub duration_ticks: i32
+    /// Zero-based effect amplifier (`0` = level I).
+    pub amplifier: u8
+    /// True when the effect comes from an ambient source such as a beacon.
+    pub ambient: bool
+    /// True when status particles should be shown.
+    pub show_particles: bool
+    /// Explicit alignment padding; must be `0`.
+    pub pad0: u8
+}
+
+priv const SIM_PORT_BUS_MAX_ENDPOINTS: u64 = 262_144u64
+priv const SIM_PORT_FLAG_MASK: u32 = PORT_FLAG_FILTERED | PORT_FLAG_LOCKED
+priv const SIM_I32_MIN: i32 = -2147483647i32 - 1i32
+priv const SIM_I32_MAX: i32 = 2147483647i32
+
+@derive(Copy, Eq)
+priv struct SimPortBucket {
+    /// Normalized lookup key (`pad0 == 0`).
+    pub key: PortEndpointKey
+    /// `1` when occupied, `0` when empty.
+    pub occupied: u8
+    /// Dense index inside `SimPortBus.keys` and `SimPortBus.views`.
+    pub dense_idx: u32
+}
+
+priv fn spb_empty_bucket() -> SimPortBucket {
+    SimPortBucket {
+        key: port_endpoint_key(0i32, 0i32, 0i32, 0i32, mesh.FACE_DOWN, PORT_DOMAIN_ITEM)
+        occupied: 0u8
+        dense_idx: 0u32
+    }
+}
+
+priv fn spb_norm_key(k: PortEndpointKey) -> PortEndpointKey {
+    port_endpoint_key(k.dim, k.x, k.y, k.z, k.face, k.domain)
+}
+
+priv fn spb_valid_face(face: u8) -> bool {
+    face < prim.FACE_COUNT || face == mesh.FACE_NONE
+}
+
+priv fn spb_valid_domain(domain: u8) -> bool {
+    domain < PORT_DOMAIN_COUNT
+}
+
+priv fn spb_valid_access(access: u8) -> bool {
+    access <= PORT_ACCESS_BOTH
+}
+
+@overflow(wrap)
+priv fn spb_next_gen(cur: u64) -> u64 {
+    let n: u64 = cur + 1u64
+    if n == 0u64 { 1u64 } else { n }
+}
+
+@overflow(wrap)
+priv fn spb_hash_key(key: PortEndpointKey) -> u64 {
+    let h0: u64 = std.rand.splitmix_mix(key.dim.to_i64().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64)
+    let h1: u64 = std.rand.splitmix_mix(key.x.to_i64().to_u64() ^ h0)
+    let h2: u64 = std.rand.splitmix_mix(key.y.to_i64().to_u64() ^ h1)
+    let h3: u64 = std.rand.splitmix_mix(key.z.to_i64().to_u64() ^ h2)
+    let fd: u64 = key.face.to_u64() | (key.domain.to_u64() << 8u64)
+    std.rand.splitmix_mix(fd ^ h3)
+}
+
+priv fn spb_step_i32_checked(v: i32, delta: i32) -> Option<i32> {
+    if delta > 0i32 && v > SIM_I32_MAX - delta {
+        return .None
+    }
+    if delta < 0i32 && v < SIM_I32_MIN - delta {
+        return .None
+    }
+    .Some(v + delta)
+}
+
+priv fn spb_neighbor_pos(dim: i32, x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i32, i32)> {
+    if face >= prim.FACE_COUNT {
+        return .None
+    }
+    let dx: i32 = if face == mesh.FACE_WEST { -1i32 } else if face == mesh.FACE_EAST { 1i32 } else { 0i32 }
+    let dy: i32 = if face == mesh.FACE_DOWN { -1i32 } else if face == mesh.FACE_UP { 1i32 } else { 0i32 }
+    let dz: i32 = if face == mesh.FACE_NORTH { -1i32 } else if face == mesh.FACE_SOUTH { 1i32 } else { 0i32 }
+    let .Some(nx) = spb_step_i32_checked(x, dx) else { return .None }
+    let .Some(ny) = spb_step_i32_checked(y, dy) else { return .None }
+    let .Some(nz) = spb_step_i32_checked(z, dz) else { return .None }
+    .Some((dim, nx, ny, nz))
+}
+
+priv fn spb_can_insert(v: PortView, resource_hash: u64, meta_id: u32, amount: i64) -> i64 {
+    if amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if (v.access & PORT_ACCESS_INSERT) == 0u8 || (v.flags & PORT_FLAG_LOCKED) != 0u32 {
+        return 0i64
+    }
+    if v.capacity <= 0i64 || v.amount >= v.capacity {
+        return 0i64
+    }
+    if v.amount > 0i64 {
+        if v.resource_hash != resource_hash || v.meta_id != meta_id {
+            return 0i64
+        }
+    } else if (v.flags & PORT_FLAG_FILTERED) != 0u32 && v.resource_hash != 0u64 {
+        if v.resource_hash != resource_hash || v.meta_id != meta_id {
+            return 0i64
+        }
+    }
+    let space: i64 = v.capacity - v.amount
+    if amount < space { amount } else { space }
+}
+
+priv fn spb_can_extract(v: PortView, resource_hash: u64, meta_id: u32, max_amount: i64) -> i64 {
+    if max_amount <= 0i64 || resource_hash == 0u64 {
+        return 0i64
+    }
+    if (v.access & PORT_ACCESS_EXTRACT) == 0u8 || (v.flags & PORT_FLAG_LOCKED) != 0u32 {
+        return 0i64
+    }
+    if v.amount <= 0i64 || v.resource_hash != resource_hash || v.meta_id != meta_id {
+        return 0i64
+    }
+    if max_amount < v.amount { max_amount } else { v.amount }
+}
+
+/// Deterministic in-memory cross-mod `PortBus` backing `SimHostV2` port operations.
+///
+/// Mirrors canonical `world_mirror.PortBus` semantics (strict domain isolation, exact
+/// `(resource_hash, meta_id)` stacking, owner-slot collision rejection on re-register,
+/// neighbor lookup with `opposite_face` then `mesh.FACE_NONE` fallback, and atomic
+/// simulate-before-commit transfers with zero duplication or voiding).
+pub struct SimPortBus {
+    priv keys: Vec<PortEndpointKey>
+    priv views: Vec<PortView>
+    priv buckets: Vec<SimPortBucket>
+    priv index_mask: u64
+    priv next_gen: u64
+}
+
+/// Creates an empty `SimPortBus` without allocating until the first endpoint is registered.
+pub fn SimPortBus.new() -> SimPortBus {
+    SimPortBus {
+        keys: Vec.new<PortEndpointKey>()
+        views: Vec.new<PortView>()
+        buckets: Vec.new<SimPortBucket>()
+        index_mask: 0u64
+        next_gen: 0u64
+    }
+}
+
+/// Returns the number of currently registered endpoints in `bus`.
+pub fn SimPortBus.len(bus: SimPortBus) -> u64 {
+    bus.keys.len()
+}
+
+priv fn spb_find_bucket(bus: SimPortBus, key: PortEndpointKey) -> Option<u64> {
+    if bus.buckets.len() == 0u64 {
+        return .None
+    }
+    let mask: u64 = bus.index_mask
+    let idx: u64 = spb_hash_key(key) & mask
+    let probes: u64 = 0u64
+    while probes < bus.buckets.len() {
+        let slot: SimPortBucket = bus.buckets[idx]
+        if slot.occupied == 0u8 {
+            return .None
+        }
+        if slot.key == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn spb_rehash(mut bus: SimPortBus, new_cap: u64) {
+    let next: Vec<SimPortBucket> = Vec.filled<SimPortBucket>(new_cap, spb_empty_bucket())
+    let mask: u64 = new_cap - 1u64
+    let i: u64 = 0u64
+    while i < bus.keys.len() {
+        let k: PortEndpointKey = bus.keys[i]
+        let idx: u64 = spb_hash_key(k) & mask
+        while next[idx].occupied != 0u8 {
+            idx = (idx + 1u64) & mask
+        }
+        next[idx] = SimPortBucket { key: k, occupied: 1u8, dense_idx: i.to_u32() }
+        i += 1u64
+    }
+    bus.buckets = move next
+    bus.index_mask = mask
+}
+
+priv fn spb_ensure_cap(mut bus: SimPortBus) {
+    let cur: u64 = bus.buckets.len()
+    if cur == 0u64 {
+        spb_rehash(mut bus, 16u64)
+        return
+    }
+    if (bus.keys.len() + 1u64) * 10u64 >= cur * 7u64 {
+        spb_rehash(mut bus, cur * 2u64)
+    }
+}
+
+priv fn spb_remove_bucket(mut bus: SimPortBus, hole_in: u64) {
+    let cap: u64 = bus.buckets.len()
+    let mask: u64 = bus.index_mask
+    let hole: u64 = hole_in
+    let next: u64 = (hole + 1u64) & mask
+    while bus.buckets[next].occupied != 0u8 {
+        let slot: SimPortBucket = bus.buckets[next]
+        let ideal: u64 = spb_hash_key(slot.key) & mask
+        let dist_next: u64 = (next + cap - ideal) & mask
+        let dist_hole: u64 = (hole + cap - ideal) & mask
+        if dist_hole < dist_next {
+            bus.buckets[hole] = slot
+            hole = next
+        }
+        next = (next + 1u64) & mask
+    }
+    bus.buckets[hole] = spb_empty_bucket()
+}
+
+priv fn spb_remove_dense(mut bus: SimPortBus, du: u64, bi: u64) {
+    spb_remove_bucket(mut bus, bi)
+    let last: u64 = bus.keys.len() - 1u64
+    if du != last {
+        let moved_key: PortEndpointKey = bus.keys[last]
+        let moved_view: PortView = bus.views[last]
+        bus.keys[du] = moved_key
+        bus.views[du] = moved_view
+        if spb_find_bucket(bus, moved_key) is .Some(mii) {
+            bus.buckets[mii].dense_idx = du.to_u32()
+        }
+    }
+    let _: Option<PortEndpointKey> = try { .Some(bus.keys.pop()?) } catch { std.NotFound { .. } => .None }
+    let _: Option<PortView> = try { .Some(bus.views.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn spb_commit_insert(mut bus: SimPortBus, du: u64, resource_hash: u64, meta_id: u32, accepted: i64, gen: u64) {
+    if bus.views[du].amount == 0i64 {
+        bus.views[du].resource_hash = resource_hash
+        bus.views[du].meta_id = meta_id
+    }
+    bus.views[du].amount += accepted
+    bus.views[du].generation = gen
+}
+
+priv fn spb_commit_extract(mut bus: SimPortBus, du: u64, taken: i64, gen: u64) {
+    bus.views[du].amount -= taken
+    if bus.views[du].amount == 0i64 && (bus.views[du].flags & PORT_FLAG_FILTERED) == 0u32 {
+        bus.views[du].resource_hash = 0u64
+        bus.views[du].meta_id = 0u32
+    }
+    bus.views[du].generation = gen
+}
+
+/// Registers or updates an endpoint at `key` with full initial contents, flags, and owner slot.
+///
+/// Rejects invalid face/domain/access, negative `amount` or `capacity`, `amount > capacity`,
+/// `amount > 0` with `resource_hash == 0`, ownership mismatch with a different `owner_mod_slot`,
+/// or capacity exhaustion past `262,144` endpoints.
+pub fn SimPortBus.register_full(
+    mut bus: SimPortBus,
+    raw_key: PortEndpointKey,
+    owner_mod_slot: u16,
+    access: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    capacity: i64,
+    flags: u32,
+) -> bool {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if !spb_valid_face(key.face) || !spb_valid_domain(key.domain) || !spb_valid_access(access) {
+        return false
+    }
+    if amount < 0i64 || capacity < 0i64 || amount > capacity {
+        return false
+    }
+    if amount > 0i64 && resource_hash == 0u64 {
+        return false
+    }
+    let clean_flags: u32 = flags & SIM_PORT_FLAG_MASK
+    let keep_id: bool = amount > 0i64 || (clean_flags & PORT_FLAG_FILTERED) != 0u32
+    let clean_hash: u64 = if keep_id { resource_hash } else { 0u64 }
+    let clean_meta: u32 = if keep_id { meta_id } else { 0u32 }
+
+    if spb_find_bucket(bus, key) is .Some(bi) {
+        let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+        if bus.views[du].owner_mod_slot != owner_mod_slot {
+            return false
+        }
+        bus.next_gen = spb_next_gen(bus.next_gen)
+        bus.views[du] = PortView {
+            resource_hash: clean_hash
+            amount
+            capacity
+            generation: bus.next_gen
+            meta_id: clean_meta
+            flags: clean_flags
+            owner_mod_slot
+            face: key.face
+            domain: key.domain
+            access
+            present: true
+            pad0: 0u16
+        }
+        return true
+    }
+
+    if bus.keys.len() >= SIM_PORT_BUS_MAX_ENDPOINTS {
+        return false
+    }
+    spb_ensure_cap(mut bus)
+    bus.next_gen = spb_next_gen(bus.next_gen)
+    let du: u64 = bus.keys.len()
+    bus.keys.push(key)
+    bus.views.push(PortView {
+        resource_hash: clean_hash
+        amount
+        capacity
+        generation: bus.next_gen
+        meta_id: clean_meta
+        flags: clean_flags
+        owner_mod_slot
+        face: key.face
+        domain: key.domain
+        access
+        present: true
+        pad0: 0u16
+    })
+    let mask: u64 = bus.index_mask
+    let idx: u64 = spb_hash_key(key) & mask
+    while bus.buckets[idx].occupied != 0u8 {
+        idx = (idx + 1u64) & mask
+    }
+    bus.buckets[idx] = SimPortBucket { key, occupied: 1u8, dense_idx: du.to_u32() }
+    true
+}
+
+/// Registers or resets an empty endpoint at `key` owned by `owner_mod_slot`.
+pub fn SimPortBus.register(
+    mut bus: SimPortBus,
+    key: PortEndpointKey,
+    owner_mod_slot: u16,
+    access: u8,
+    capacity: i64,
+) -> bool {
+    SimPortBus.register_full(mut bus, key, owner_mod_slot, access, 0u64, 0u32, 0i64, capacity, 0u32)
+}
+
+/// Unregisters the endpoint at `raw_key`; returns `true` when removed.
+pub fn SimPortBus.unregister(mut bus: SimPortBus, raw_key: PortEndpointKey) -> bool {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if !spb_valid_face(key.face) || !spb_valid_domain(key.domain) {
+        return false
+    }
+    let .Some(bi) = spb_find_bucket(bus, key) else {
+        return false
+    }
+    let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+    spb_remove_dense(mut bus, du, bi)
+    true
+}
+
+/// Returns the `PortView` registered at `raw_key`, or `.None` if absent or invalid.
+pub fn SimPortBus.get(bus: SimPortBus, raw_key: PortEndpointKey) -> Option<PortView> {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if !spb_valid_face(key.face) || !spb_valid_domain(key.domain) {
+        return .None
+    }
+    let .Some(bi) = spb_find_bucket(bus, key) else {
+        return .None
+    }
+    .Some(bus.views[bus.buckets[bi].dense_idx.to_u64()])
+}
+
+/// Queries the adjacent block reached from `(dim, x, y, z)` along `face` for `domain`.
+/// Checks `face ^ 1` first, then falls back to `mesh.FACE_NONE`.
+pub fn SimPortBus.query_neighbor(
+    bus: SimPortBus,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+) -> PortView {
+    if !spb_valid_domain(domain) {
+        return port_view_empty()
+    }
+    let .Some(np) = spb_neighbor_pos(dim, x, y, z, face) else {
+        return port_view_empty()
+    }
+    let sided: PortEndpointKey = port_endpoint_key(np.0, np.1, np.2, np.3, face ^ 1u8, domain)
+    if spb_find_bucket(bus, sided) is .Some(bi) {
+        return bus.views[bus.buckets[bi].dense_idx.to_u64()]
+    }
+    let unsided: PortEndpointKey = port_endpoint_key(np.0, np.1, np.2, np.3, mesh.FACE_NONE, domain)
+    if spb_find_bucket(bus, unsided) is .Some(ui) {
+        return bus.views[bus.buckets[ui].dense_idx.to_u64()]
+    }
+    port_view_empty()
+}
+
+/// Inserts up to `amount` units of `(resource_hash, meta_id)` into `raw_key`.
+pub fn SimPortBus.insert(
+    mut bus: SimPortBus,
+    raw_key: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if amount <= 0i64 || resource_hash == 0u64 || !spb_valid_face(key.face) || !spb_valid_domain(key.domain) {
+        return 0i64
+    }
+    let .Some(bi) = spb_find_bucket(bus, key) else {
+        return 0i64
+    }
+    let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+    let accepted: i64 = spb_can_insert(bus.views[du], resource_hash, meta_id, amount)
+    if accepted <= 0i64 || simulate {
+        return accepted
+    }
+    bus.next_gen = spb_next_gen(bus.next_gen)
+    spb_commit_insert(mut bus, du, resource_hash, meta_id, accepted, bus.next_gen)
+    accepted
+}
+
+/// Extracts up to `max_amount` units of `(resource_hash, meta_id)` from `raw_key`.
+pub fn SimPortBus.extract(
+    mut bus: SimPortBus,
+    raw_key: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+    simulate: bool,
+) -> i64 {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if max_amount <= 0i64 || resource_hash == 0u64 || !spb_valid_face(key.face) || !spb_valid_domain(key.domain) {
+        return 0i64
+    }
+    let .Some(bi) = spb_find_bucket(bus, key) else {
+        return 0i64
+    }
+    let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+    let taken: i64 = spb_can_extract(bus.views[du], resource_hash, meta_id, max_amount)
+    if taken <= 0i64 || simulate {
+        return taken
+    }
+    bus.next_gen = spb_next_gen(bus.next_gen)
+    spb_commit_extract(mut bus, du, taken, bus.next_gen)
+    taken
+}
+
+/// Atomically transfers up to `max_amount` units of `(resource_hash, meta_id)` from `raw_src`
+/// to `raw_dst` using simulate-before-commit across distinct endpoints (including distinct owners).
+pub fn SimPortBus.transfer(
+    mut bus: SimPortBus,
+    raw_src: PortEndpointKey,
+    raw_dst: PortEndpointKey,
+    resource_hash: u64,
+    meta_id: u32,
+    max_amount: i64,
+) -> i64 {
+    let src: PortEndpointKey = spb_norm_key(raw_src)
+    let dst: PortEndpointKey = spb_norm_key(raw_dst)
+    if max_amount <= 0i64 || resource_hash == 0u64 || src.domain != dst.domain || src == dst {
+        return 0i64
+    }
+    if !spb_valid_face(src.face) || !spb_valid_face(dst.face) || !spb_valid_domain(src.domain) {
+        return 0i64
+    }
+    let .Some(si) = spb_find_bucket(bus, src) else {
+        return 0i64
+    }
+    let .Some(di) = spb_find_bucket(bus, dst) else {
+        return 0i64
+    }
+    let sdu: u64 = bus.buckets[si].dense_idx.to_u64()
+    let ddu: u64 = bus.buckets[di].dense_idx.to_u64()
+    if sdu == ddu {
+        return 0i64
+    }
+    let avail: i64 = spb_can_extract(bus.views[sdu], resource_hash, meta_id, max_amount)
+    if avail <= 0i64 {
+        return 0i64
+    }
+    let moved: i64 = spb_can_insert(bus.views[ddu], resource_hash, meta_id, avail)
+    if moved <= 0i64 {
+        return 0i64
+    }
+    if spb_can_extract(bus.views[sdu], resource_hash, meta_id, moved) != moved {
+        return 0i64
+    }
+    bus.next_gen = spb_next_gen(bus.next_gen)
+    let gen: u64 = bus.next_gen
+    spb_commit_extract(mut bus, sdu, moved, gen)
+    spb_commit_insert(mut bus, ddu, resource_hash, meta_id, moved, gen)
+    moved
+}
+
+/// Evicts all endpoints owned by `owner_mod_slot` and returns the count removed.
+pub fn SimPortBus.unregister_mod(mut bus: SimPortBus, owner_mod_slot: u16) -> u64 {
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bus.keys.len() {
+        if bus.views[i].owner_mod_slot == owner_mod_slot {
+            let k: PortEndpointKey = bus.keys[i]
+            if spb_find_bucket(bus, k) is .Some(bi) {
+                spb_remove_dense(mut bus, i, bi)
+                removed += 1u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    removed
 }
 
 /// Simulated player entry stored in `SimState.players`.
@@ -799,6 +1347,8 @@ pub struct SimState {
     pub scroll_offsets: Map<str, f32>
     /// True when `UiV2.capture_mouse` or a hovered wheel scroll captured the mouse this frame (reset on frame advance).
     pub mouse_captured: bool
+    /// Retained raw `Vertex32` mesh uploads emitted via `GpuV2.mesh_upload_v32` (persists across frame advance).
+    pub mesh_uploads: Vec<MeshUploadV32>
     /// Recorded skeletal bone palette uploads emitted via `GpuV2.bones_upload` (cleared on frame advance).
     pub bone_uploads: Vec<BoneUpload>
     /// Recorded particle batches emitted via `GpuV2.particles_draw` (cleared on frame advance).
@@ -811,6 +1361,14 @@ pub struct SimState {
     pub def_ids: Map<u64, u32>
     /// Optional canonical definition hash map keyed by `(table_idx.to_u64() << 32) | def_id.to_u64()`.
     pub canonical_hashes: Map<u64, u64>
+    /// Active simulated mod slot used as `owner_mod_slot` for `WorldWrite.port_register`.
+    pub active_mod_slot: u16
+    /// In-memory cross-mod `PortBus` backing `WorldRead.port_*` and `WorldWrite.port_*`.
+    pub port_bus: SimPortBus
+    /// Active status effects applied via `WorldWrite.player_effect`.
+    pub player_effects: Vec<SimPlayerEffect>
+    /// Per-mod-slot in-memory `u64` state handles keyed by `active_mod_slot.to_u64()` (`0` when unset).
+    pub state_handles: Map<u64, u64>
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -921,12 +1479,17 @@ pub fn SimState.new() -> SimState {
         submitted_inputs: Set.new<str>()
         scroll_offsets: Map.new<str, f32>()
         mouse_captured: false
+        mesh_uploads: Vec.new<MeshUploadV32>()
         bone_uploads: Vec.new<BoneUpload>()
         particle_draws: Vec.new<ParticleDrawBatch>()
         volumetric_beams: Vec.new<BeamDrawCall>()
         save_dirty: false
         def_ids: Map.new<u64, u32>()
         canonical_hashes: Map.new<u64, u64>()
+        active_mod_slot: 0u16
+        port_bus: SimPortBus.new()
+        player_effects: Vec.new<SimPlayerEffect>()
+        state_handles: Map.new<u64, u64>()
     }
 }
 

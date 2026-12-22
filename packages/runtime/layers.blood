@@ -603,3 +603,90 @@ pub layer RuntimeGpu(h: u64): marrow.Gpu needs { sys.SysC } {
         b.sim.material_hints.len().to_u16()
     }
 }
+
+/// Registers or replaces a raw indexed 32-byte `Vertex32` mesh for `asset_hash` on `HostBridge`
+/// and stages its bytes in `b.pending_mesh_uploads` for the GL thread to drain into `Batch3D`.
+/// Returns a 1-based `mesh_id`, or `0` on invalid dimensions or handle exhaustion.
+pub fn rt_mesh_upload_v32(
+    mut b: HostBridge,
+    asset_hash: u64,
+    move verts_32b: Vec<u8>,
+    move indices: Vec<u32>,
+    flags: u32,
+) -> u32 {
+    if !marrow.mesh_upload_v32_dims_ok(asset_hash, verts_32b.len(), indices.len()) {
+        return 0u32
+    }
+    let mesh_id: u32 = 0u32
+    let i: u64 = 0u64
+    while i < b.sim.mesh_hashes.len() {
+        if b.sim.mesh_hashes[i] == asset_hash {
+            mesh_id = (i + 1u64).to_u32()
+            break
+        }
+        i += 1u64
+    }
+    if mesh_id == 0u32 {
+        if b.sim.mesh_hashes.len() >= 0xFFFF_FFFEu64 {
+            return 0u32
+        }
+        b.sim.mesh_hashes.push(asset_hash)
+        mesh_id = b.sim.mesh_hashes.len().to_u32()
+    }
+    let rec: marrow.MeshUploadV32 = marrow.MeshUploadV32 {
+        mesh_id
+        asset_hash
+        flags
+        verts_32b: move verts_32b
+        indices: move indices
+    }
+    let ui: u64 = 0u64
+    while ui < b.pending_mesh_uploads.len() {
+        if b.pending_mesh_uploads[ui].mesh_id == mesh_id {
+            b.pending_mesh_uploads[ui] = move rec
+            return mesh_id
+        }
+        ui += 1u64
+    }
+    b.pending_mesh_uploads.push(move rec)
+    mesh_id
+}
+
+/// Unregisters a 1-based `mesh_id` on `HostBridge`, drops any staged upload for it,
+/// and queues `mesh_id` in `b.pending_mesh_unregisters` for the GL thread to free.
+/// Returns `true` when an active handle was removed.
+pub fn rt_mesh_unregister(mut b: HostBridge, mesh_id: u32) -> bool {
+    if mesh_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    if idx >= b.sim.mesh_hashes.len() || b.sim.mesh_hashes[idx] == 0u64 {
+        return false
+    }
+    b.sim.mesh_hashes[idx] = 0u64
+    let ui: u64 = 0u64
+    while ui < b.pending_mesh_uploads.len() {
+        if b.pending_mesh_uploads[ui].mesh_id == mesh_id {
+            let _: Option<marrow.MeshUploadV32> = try {
+                .Some(b.pending_mesh_uploads.swap_remove(ui)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            break
+        }
+        ui += 1u64
+    }
+    let di: u64 = 0u64
+    let already: bool = false
+    while di < b.pending_mesh_unregisters.len() {
+        if b.pending_mesh_unregisters[di] == mesh_id {
+            already = true
+            break
+        }
+        di += 1u64
+    }
+    if !already {
+        b.pending_mesh_unregisters.push(mesh_id)
+    }
+    true
+}

@@ -138,6 +138,113 @@ pub fn drag_payload_is_empty(p: DragPayload) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-mod PortBus constants and compact value types (matching world_mirror)
+// ---------------------------------------------------------------------------
+
+/// Canonical `PortBus` resource transfer domain: discrete item stacks (`0`).
+pub const PORT_DOMAIN_ITEM: u8 = 0u8
+/// Canonical `PortBus` resource transfer domain: fluids (`1`).
+pub const PORT_DOMAIN_FLUID: u8 = 1u8
+/// Canonical `PortBus` resource transfer domain: energy in FE (`2`).
+pub const PORT_DOMAIN_ENERGY: u8 = 2u8
+/// Canonical `PortBus` resource transfer domain: chemicals (`3`).
+pub const PORT_DOMAIN_CHEMICAL: u8 = 3u8
+/// Total number of canonical `PortBus` resource transfer domains (`4`).
+pub const PORT_DOMAIN_COUNT: u8 = 4u8
+
+/// `PortBus` access mask denying both external insertion and extraction (`0`).
+pub const PORT_ACCESS_NONE: u8 = 0u8
+/// `PortBus` access mask allowing external insertion (`1 << 0`).
+pub const PORT_ACCESS_INSERT: u8 = 1u8 << 0u8
+/// `PortBus` access mask allowing external extraction (`1 << 1`).
+pub const PORT_ACCESS_EXTRACT: u8 = 1u8 << 1u8
+/// `PortBus` access mask allowing both external insertion and extraction (`3`).
+pub const PORT_ACCESS_BOTH: u8 = PORT_ACCESS_INSERT | PORT_ACCESS_EXTRACT
+
+/// `PortView.flags` bit indicating the slot retains its filter identity when empty.
+pub const PORT_FLAG_FILTERED: u32 = 1u32 << 0u32
+/// `PortView.flags` bit blocking external insertion and extraction while set.
+pub const PORT_FLAG_LOCKED: u32 = 1u32 << 1u32
+
+/// Canonical lookup key for one sided cross-mod `PortBus` endpoint (`20` bytes, `@repr(C)`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct PortEndpointKey {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Block X coordinate (east is positive).
+    pub x: i32
+    /// Block Y coordinate (up is positive).
+    pub y: i32
+    /// Block Z coordinate (south is positive).
+    pub z: i32
+    /// Exposed block face (`mesh.FACE_DOWN..mesh.FACE_EAST`, or `mesh.FACE_NONE` for un-sided).
+    pub face: u8
+    /// Resource transfer domain (`PORT_DOMAIN_*`).
+    pub domain: u8
+    /// Explicit alignment padding; must be `0`.
+    pub pad0: u16
+}
+
+/// Constructs a canonical `PortEndpointKey` with zeroed padding.
+pub fn port_endpoint_key(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> PortEndpointKey {
+    PortEndpointKey { dim, x, y, z, face, domain, pad0: 0u16 }
+}
+
+/// Read-only by-value snapshot of one registered `PortBus` endpoint (`48` bytes, `@repr(C)`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct PortView {
+    /// Canonical resource hash currently stored (or filtered when empty), or `0`.
+    pub resource_hash: u64
+    /// Current stored quantity (`0 <= amount <= capacity`).
+    pub amount: i64
+    /// Maximum storable capacity (`>= 0`).
+    pub capacity: i64
+    /// Monotonic non-zero revision counter incremented on mutation (`0` when absent).
+    pub generation: u64
+    /// Interned component metadata ID currently stored (or filtered when empty), or `0`.
+    pub meta_id: u32
+    /// Slot flag bitmask (`PORT_FLAG_FILTERED`, `PORT_FLAG_LOCKED`).
+    pub flags: u32
+    /// Owning mod slot identifier registered for this endpoint (`0` when absent).
+    pub owner_mod_slot: u16
+    /// Resolved endpoint face (`mesh.FACE_DOWN..mesh.FACE_EAST`, or `mesh.FACE_NONE` if un-sided or absent).
+    pub face: u8
+    /// Resource transfer domain (`PORT_DOMAIN_*`).
+    pub domain: u8
+    /// Transfer direction bitmask (`PORT_ACCESS_*`).
+    pub access: u8
+    /// True when a matching endpoint exists; `false` when absent, invalid, or denied.
+    pub present: bool
+    /// Explicit alignment padding; must be `0`.
+    pub pad0: u16
+}
+
+/// Returns an empty `PortView` with `present = false` and `face = mesh.FACE_NONE`.
+pub fn port_view_empty() -> PortView {
+    PortView {
+        resource_hash: 0u64
+        amount: 0i64
+        capacity: 0i64
+        generation: 0u64
+        meta_id: 0u32
+        flags: 0u32
+        owner_mod_slot: 0u16
+        face: mesh.FACE_NONE
+        domain: PORT_DOMAIN_ITEM
+        access: PORT_ACCESS_NONE
+        present: false
+        pad0: 0u16
+    }
+}
+
+/// Returns `true` when `v` describes a live registered `PortBus` endpoint.
+pub fn port_view_is_present(v: PortView) -> bool {
+    v.present
+}
+
+// ---------------------------------------------------------------------------
 // 11 capability-split shareable services (abi_vtable.SVC_* 0..10)
 // ---------------------------------------------------------------------------
 
@@ -160,6 +267,12 @@ pub shareable service Core {
     fn mod_meta(slot: u32) -> ModInfo
     /// Returns the deterministic host or world PRNG seed.
     fn rng_seed() -> u64
+    /// Reads a read-only string config entry for `key`, returning `default_val` if unset.
+    fn cfg_get_str(key: str, default_val: str) -> str
+    /// Returns this mod slot's in-memory `u64` state handle (`0` initially and after unload or reset).
+    fn state_handle_get() -> u64
+    /// Stores this mod slot's in-memory `u64` state handle (for example a `std.hot` shared box anchor).
+    fn state_handle_set(handle: u64)
 }
 
 /// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
@@ -294,6 +407,11 @@ pub shareable service UiV2 {
     fn capture_mouse()
 }
 
+/// Maximum raw vertex byte payload accepted by `GpuV2.mesh_upload_v32` (`16 MiB`).
+pub const MESH_UPLOAD_MAX_VERT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Maximum `u32` index count accepted by `GpuV2.mesh_upload_v32` (`16 MiB` of `u32` indices).
+pub const MESH_UPLOAD_MAX_INDICES: u64 = 4u64 * 1024u64 * 1024u64
+
 /// Service `6` (`abi_vtable.SVC_GPU`): rendering, instanced meshes, skeletal bones,
 /// particles, camera overrides, textures, lines, and volumetric beams.
 ///
@@ -317,6 +435,12 @@ pub shareable service GpuV2 {
     fn line_draw(segments: [BeamSegment], additive: bool)
     /// Queues camera-facing volumetric 3D beam segments (`additive = true` selects additive HDR blending).
     fn beam_draw(segments: [BeamSegment], additive: bool)
+    /// Uploads or replaces a raw indexed 32-byte `Vertex32` mesh keyed by `asset_hash` and returns
+    /// its dense 1-based `u32` handle (`0` when `asset_hash == 0`, empty, misaligned
+    /// `verts_32b.len() % 32 != 0`, or exceeding `MESH_UPLOAD_MAX_VERT_BYTES` / `MESH_UPLOAD_MAX_INDICES`).
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32
+    /// Unregisters and frees a previously registered or uploaded `mesh_id`; returns `true` if removed.
+    fn mesh_unregister(mesh_id: u32) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -344,6 +468,14 @@ pub shareable service WorldRead {
     fn player_slot_get(player_id: u32, slot: u16) -> StackHandle
     /// Returns the `StackHandle` in `slot` of the storage port at `(dim, x, y, z, face)`.
     fn port_slot_get(dim: i32, x: i32, y: i32, z: i32, face: u8, slot: u16) -> StackHandle
+    /// Returns the local player's world-space position in blocks.
+    fn player_pos() -> Vec3d
+    /// Returns the local player's current dimension identifier (`0` Overworld, `-1` Nether, `1` End).
+    fn player_dim() -> i32
+    /// Queries the adjacent block reached from `(dim, x, y, z)` along `face` for a `PortBus` endpoint
+    /// matching `domain` (`PORT_DOMAIN_*`). Checks `opposite_face(face)` first, then `mesh.FACE_NONE`,
+    /// returning `port_view_empty()` when absent, out of range, or denied.
+    fn port_query_neighbor(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> PortView
 }
 
 /// Service `8` (`abi_vtable.SVC_WORLD_WRITE`): mutating world, entity, damage, sound,
@@ -380,6 +512,76 @@ pub shareable service WorldWrite {
     fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32)
     /// Opens a cursor-ungrabbed Marrow UI screen `(screen_id, dim, x, y, z)` for `player_id`.
     fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool
+    /// Registers or updates a `PortBus` endpoint at `(dim, x, y, z, face, domain)` with `access`
+    /// (`PORT_ACCESS_*`) and `capacity` (`>= 0`). Returns `true` when accepted.
+    fn port_register(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        access: u8,
+        capacity: i64,
+    ) -> bool
+    /// Unregisters the `PortBus` endpoint at `(dim, x, y, z, face, domain)`. Returns `true` if removed.
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool
+    /// Inserts up to `amount` units of `(resource_hash, meta_id)` into the `PortBus` endpoint at
+    /// `(dim, x, y, z, face, domain)`. When `simulate` is `true`, leaves state untouched.
+    fn port_insert(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+        simulate: bool,
+    ) -> i64
+    /// Extracts up to `max_amount` units of `(resource_hash, meta_id)` from the `PortBus` endpoint at
+    /// `(dim, x, y, z, face, domain)`. When `simulate` is `true`, leaves state untouched.
+    fn port_extract(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+        simulate: bool,
+    ) -> i64
+    /// Atomically transfers up to `max_amount` units of `(resource_hash, meta_id)` between two distinct
+    /// `PortBus` endpoints in the same `domain` using simulate-before-commit.
+    fn port_transfer(
+        src_dim: i32,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        sface: u8,
+        dst_dim: i32,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        dface: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+    ) -> i64
+    /// Applies (`duration_ticks > 0`) or removes (`duration_ticks <= 0`) status effect `effect_hash`
+    /// on player `player_entity_id`. Returns `true` when applied or removed.
+    fn player_effect(
+        player_entity_id: u64,
+        effect_hash: u64,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        show_particles: bool,
+    ) -> bool
 }
 
 /// Service `9` (`abi_vtable.SVC_SAVE`): per-world opaque blob persistence, dirty marking,
