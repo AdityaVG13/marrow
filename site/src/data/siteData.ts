@@ -75,7 +75,7 @@ export const SITE_COUNTS = {
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2351,
+  mvmapEntries: 2425,
   hostCoreSuites: 39,
   clotSections: 16,
   gradingPresets: 30,
@@ -1266,7 +1266,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,351 javap-verified MVMAP entries total: 577 + 848 + 926).
+// (2,425 javap-verified MVMAP entries total: 587 + 895 + 943; 0 JAR errors, 907c5a1).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1275,7 +1275,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 112, fields: 171, methods: 294 },
+    mappings: { classes: 113, fields: 179, methods: 295 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
     note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and missing textures cut from 666 to 26.",
@@ -1287,7 +1287,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 202, fields: 170, methods: 476 },
+    mappings: { classes: 209, fields: 182, methods: 504 },
     note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {
@@ -1297,7 +1297,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 243, fields: 172, methods: 511 },
+    mappings: { classes: 247, fields: 178, methods: 518 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
