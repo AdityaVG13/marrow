@@ -236,12 +236,64 @@ priv fn set_ui_owner(mod_id: str) needs { RtC } {
     ui.set_owner_mod(mut ctx, mod_id)
 }
 
-priv fn reload_slot_inner(
+priv service ReloadDyn {
+    fn is_loaded(slot: u32) -> i32
+    fn load_slot(slot: u32, dll_bytes: [u8], shadow_bytes: [u8]) -> i32
+    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64
+    fn retire_slot(slot: u32)
+}
+
+priv layer LiveReloadDyn: ReloadDyn needs { sys.SysC } {
+    fn is_loaded(slot: u32) -> i32 {
+        sys.SysC.msys_dyn_is_loaded(slot)
+    }
+    fn load_slot(slot: u32, dll_bytes: [u8], shadow_bytes: [u8]) -> i32 {
+        sys.SysC.msys_dyn_load_slot(slot, dll_bytes, shadow_bytes)
+    }
+    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        sys.SysC.msys_dyn_call(slot, op, a0, a1, mut trap_out)
+    }
+    fn retire_slot(slot: u32) {
+        sys.SysC.msys_dyn_retire_slot(slot)
+    }
+}
+
+priv fn clear_failed_reload_slot(
+    mut core: RuntimeCore,
+    slot: u32,
+    err_msg: str,
+) needs { sys.SysC, RtC, ReloadDyn } {
+    core.last_error = err_msg.clone()
+    agent.record_log(mut core.agent, 2u8, "slot_${slot}", err_msg, "")
+    ReloadDyn.retire_slot(slot)
+    if slot >= MAX_MOD_SLOTS {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    core.dyn_hooks[idx] = 0u64
+    if slot >= BUILTIN_MOD_COUNT {
+        core.agent.mod_enabled[idx] = false
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer std.hot.box_put<HostBridge>(bh, move b)
+        let _removed: Option<str> = b.dyn_paths.remove(slot)
+        if slot >= BUILTIN_MOD_COUNT && idx < b.mods.len() {
+            b.mods[idx].hooks_mask = 0u64
+        }
+        sync_mod_tables(mut core, mut b)
+        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        write_active_mask(core.frame_addr, core.active_hooks_mask)
+    }
+}
+
+priv fn reload_slot_with_dyn(
     mut core: RuntimeCore,
     slot: u32,
     dll_bytes: [u8],
     shadow_bytes: [u8],
-) -> i32 needs { sys.SysC, RtC } {
+) -> i32 needs { sys.SysC, RtC, ReloadDyn } {
     if slot >= MAX_MOD_SLOTS || dll_bytes.len() == 0u64 {
         core.last_error = "invalid reload_mod arguments"
         return -1i32
@@ -251,81 +303,123 @@ priv fn reload_slot_inner(
     let trap_buf: [u8; 256] = [0u8; 256]
     let saved_len: u64 = 0u64
 
-    if sys.SysC.msys_dyn_is_loaded(slot) != 0i32 && scratch_addr != 0u64 && scratch_cap > 0u64 {
-        let ser_rc: i64 = sys.SysC.msys_dyn_call(
+    if ReloadDyn.is_loaded(slot) != 0i32 {
+        if scratch_addr == 0u64 || scratch_cap == 0u64 {
+            core.last_error = "bmod serialize scratch unavailable"
+            return -9i32
+        }
+        trap_buf[0u64] = 0u8
+        let ser_rc: i64 = ReloadDyn.call(
             slot,
             wire.BMOD_OP_SERIALIZE,
             scratch_addr,
             scratch_cap,
             mut trap_buf,
         )
-        if trap_buf[0u64] == 0u8 && ser_rc > 0i64 {
-            let n: u64 = ser_rc.to_u64()
-            saved_len = if n <= scratch_cap { n } else { scratch_cap }
+        if trap_buf[0u64] != 0u8 {
+            let msg: str = cbuf_to_str(trap_buf)
+            core.last_error = "bmod serialize trap: ${msg}"
+            agent.record_log(mut core.agent, 2u8, "slot_${slot}", "bmod serialize trap", msg)
+            return -9i32
         }
+        if ser_rc < 0i64 {
+            let msg: str = "bmod serialize failed (${ser_rc})"
+            core.last_error = msg.clone()
+            agent.record_log(mut core.agent, 2u8, "slot_${slot}", msg, "")
+            return -9i32
+        }
+        let n: u64 = ser_rc.to_u64()
+        if n > scratch_cap {
+            let msg: str = "bmod serialized state (${n} B) exceeds scratch (${scratch_cap} B)"
+            core.last_error = msg.clone()
+            agent.record_log(mut core.agent, 2u8, "slot_${slot}", msg, "")
+            return -10i32
+        }
+        saved_len = n
     }
 
-    let load_rc: i32 = sys.SysC.msys_dyn_load_slot(slot, dll_bytes, shadow_bytes)
+    // TODO(W3-SYS-EXPORTS): switch load + ABI/init/deserialize to
+    // sys.SysC.msys_dyn_load_slot_ex(slot, dll_bytes, shadow_bytes, wire.ABI_VERSION.to_i64(),
+    // init_op, init_a0, init_a1, mut trap_buf) so a failed candidate never retires the live slot.
+    let load_rc: i32 = ReloadDyn.load_slot(slot, dll_bytes, shadow_bytes)
     if load_rc != 0i32 {
         core.last_error = "msys_dyn_load_slot failed (${load_rc})"
         return load_rc
     }
 
     trap_buf[0u64] = 0u8
-    let ver_rc: i64 = sys.SysC.msys_dyn_call(slot, wire.BMOD_OP_ABI_VER, 0u64, 0u64, mut trap_buf)
+    let ver_rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_ABI_VER, 0u64, 0u64, mut trap_buf)
     if trap_buf[0u64] != 0u8 || ver_rc != wire.ABI_VERSION.to_i64() {
-        core.last_error = if trap_buf[0u64] != 0u8 {
+        let msg: str = if trap_buf[0u64] != 0u8 {
             cbuf_to_str(trap_buf)
         } else {
             "bmod ABI mismatch: got ${ver_rc}"
         }
-        sys.SysC.msys_dyn_retire_slot(slot)
-        return -5i32
+        clear_failed_reload_slot(mut core, slot, msg)
+        return -6i32
     }
 
     trap_buf[0u64] = 0u8
-    if saved_len > 0u64 {
-        let _des: i64 = sys.SysC.msys_dyn_call(
-            slot,
-            wire.BMOD_OP_DESERIALIZE,
-            scratch_addr,
-            saved_len,
-            mut trap_buf,
-        )
-    } else {
-        let _ini: i64 = sys.SysC.msys_dyn_call(
-            slot,
-            wire.BMOD_OP_INIT,
-            core.frame_addr,
-            0u64,
-            mut trap_buf,
-        )
-    }
-    if trap_buf[0u64] != 0u8 {
-        let msg: str = cbuf_to_str(trap_buf)
-        core.last_error = msg.clone()
-        agent.record_log(mut core.agent, 2u8, "slot_${slot}", "bmod init/deserialize trap", msg)
+    let init_op: u64 = if saved_len > 0u64 { wire.BMOD_OP_DESERIALIZE } else { wire.BMOD_OP_INIT }
+    let init_a0: u64 = if saved_len > 0u64 { scratch_addr } else { core.frame_addr }
+    let init_a1: u64 = if saved_len > 0u64 { saved_len } else { 0u64 }
+    let init_rc: i64 = ReloadDyn.call(slot, init_op, init_a0, init_a1, mut trap_buf)
+    if trap_buf[0u64] != 0u8 || init_rc != 0i64 {
+        let label: str = if saved_len > 0u64 { "bmod deserialize" } else { "bmod init" }
+        let msg: str = if trap_buf[0u64] != 0u8 {
+            "${label} trap: ${cbuf_to_str(trap_buf)}"
+        } else {
+            "${label} failed (${init_rc})"
+        }
+        clear_failed_reload_slot(mut core, slot, msg)
+        return -7i32
     }
 
     trap_buf[0u64] = 0u8
-    let hmask_rc: i64 = sys.SysC.msys_dyn_call(slot, wire.BMOD_OP_HOOKS_MASK, 0u64, 0u64, mut trap_buf)
-    let hmask: u64 = if trap_buf[0u64] == 0u8 { hmask_rc.to_u64() } else { 0u64 }
-    core.dyn_hooks[slot.to_u64()] = hmask
+    let hmask_rc: i64 = ReloadDyn.call(slot, wire.BMOD_OP_HOOKS_MASK, 0u64, 0u64, mut trap_buf)
+    if trap_buf[0u64] != 0u8 || hmask_rc < 0i64 {
+        let msg: str = if trap_buf[0u64] != 0u8 {
+            "bmod hooks_mask trap: ${cbuf_to_str(trap_buf)}"
+        } else {
+            "bmod hooks_mask failed (${hmask_rc})"
+        }
+        clear_failed_reload_slot(mut core, slot, msg)
+        return -11i32
+    }
+    let hmask: u64 = hmask_rc.to_u64()
+    let idx: u64 = slot.to_u64()
+    core.dyn_hooks[idx] = hmask
 
     if slot + 1u32 > core.mod_count {
         core.mod_count = slot + 1u32
     }
-    core.agent.mod_enabled[slot.to_u64()] = true
+    core.agent.mod_enabled[idx] = true
     agent.clear_mod_quarantine(mut core.agent, slot)
 
     let bh: u64 = bridge_handle()
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    defer std.hot.box_put<HostBridge>(bh, move b)
-    b.dyn_paths.insert(slot, bytes_to_str(dll_bytes))
-    sync_mod_tables(mut core, mut b)
-    core.active_hooks_mask = compute_active_hooks(core, b.mods)
-    write_active_mask(core.frame_addr, core.active_hooks_mask)
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        defer std.hot.box_put<HostBridge>(bh, move b)
+        b.dyn_paths.insert(slot, bytes_to_str(dll_bytes))
+        sync_mod_tables(mut core, mut b)
+        if slot >= BUILTIN_MOD_COUNT && idx < b.mods.len() {
+            b.mods[idx].hooks_mask = hmask
+        }
+        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        write_active_mask(core.frame_addr, core.active_hooks_mask)
+    }
     0i32
+}
+
+priv fn reload_slot_inner(
+    mut core: RuntimeCore,
+    slot: u32,
+    dll_bytes: [u8],
+    shadow_bytes: [u8],
+) -> i32 needs { sys.SysC, RtC } {
+    provide { LiveReloadDyn } {
+        reload_slot_with_dyn(mut core, slot, dll_bytes, shadow_bytes)
+    }
 }
 
 priv fn apply_pack_and_knobs(
@@ -354,7 +448,8 @@ priv fn apply_pack_and_knobs(
 priv fn drain_agent_actions(
     mut core: RuntimeCore,
     mut mods: BuiltinMods,
-) needs { sys.SysC, RtC } {
+) -> bool needs { sys.SysC, RtC } {
+    let all_cmds_ok: bool = true
     let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
     let ki: u64 = 0u64
     while ki < keys.len() {
@@ -387,7 +482,13 @@ priv fn drain_agent_actions(
         } else if cmd_ring != 0u64 {
             let op: u16 = if is_exec { wire.CMD_EXEC } else { wire.CMD_CHAT }
             let raw: [u8] = txt
-            let _ok: bool = raw_cmd_push(cmd_ring, op, 0u16, raw)
+            if !raw_cmd_push(cmd_ring, op, 0u16, raw) {
+                record_cmd_ring_drop(
+                    mut core,
+                    if is_exec { "pending exec command" } else { "pending chat command" },
+                )
+                all_cmds_ok = false
+            }
         }
         ci += 1u64
     }
@@ -462,6 +563,7 @@ priv fn drain_agent_actions(
         core.active_hooks_mask = compute_active_hooks(core, b.mods)
         write_active_mask(core.frame_addr, core.active_hooks_mask)
     }
+    all_cmds_ok
 }
 
 priv fn parse_bool_cfg(val: str) -> Option<bool> {
@@ -753,12 +855,34 @@ priv fn set_clot_slot(mut core: RuntimeCore, slot: u32, addr: u64, len: u64) nee
         defer std.hot.box_put<HostBridge>(bh, move b)
         b.clot_addrs[idx] = addr
         b.clot_lens[idx] = len
+        if addr != 0u64 || len != 0u64 {
+            // Invalidate cached (addr, len) so equal-size remounts refresh even on address reuse.
+            // TODO(W3-SYS-EXPORTS): key cache by sys.SysC.msys_mmap_gen(slot) once exported.
+            b.cached_clot_addrs[idx] = 0u64
+            b.cached_clot_lens[idx] = 0u64
+            if slot == 0u32 {
+                b.cached_clot_addr = 0u64
+                b.cached_clot_len = 0u64
+            }
+        }
         if slot == 0u32 {
             b.clot_addr = addr
             b.clot_len = len
         }
         sync_bridge_content_pack(mut b)
     }
+}
+
+priv fn clear_clot_slot_state(mut core: RuntimeCore, slot: u32) needs { sys.SysC, RtC } {
+    set_clot_slot(mut core, slot, 0u64, 0u64)
+    clear_clot_path(mut core, slot)
+    let uh: u64 = ui_handle()
+    if uh != 0u64 {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.clear_icon_cache(mut ctx)
+        std.hot.box_put<ui.UiContext>(uh, move ctx)
+    }
+    core.ui_icons_dirty = true
 }
 
 priv fn clear_clot_path(mut core: RuntimeCore, slot: u32) {
@@ -1723,10 +1847,10 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
         s += 1u64
     }
     let has_jar: bool = core.mc_jar_path.len() > 0u64
+    ui.clear_icon_cache(mut ctx)
     if !has_clot && !has_jar {
         return
     }
-    ui.clear_icon_cache(mut ctx)
     if core.gl_ready {
         let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
     }
@@ -1788,8 +1912,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
     let sz: i64 = sys.SysC.msys_mmap_open(slot, path_bytes)
     if sz <= 0i64 {
         if sys.SysC.msys_mmap_addr(slot) == 0u64 {
-            set_clot_slot(mut core, slot, 0u64, 0u64)
-            clear_clot_path(mut core, slot)
+            clear_clot_slot_state(mut core, slot)
         }
         if sz == 0i64 {
             core.last_error = "clot truncated"
@@ -1802,8 +1925,7 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
     let len: u64 = sz.to_u64()
     if addr == 0u64 || len < CLOT_HEADER_AND_DIR {
         sys.SysC.msys_mmap_close(slot)
-        set_clot_slot(mut core, slot, 0u64, 0u64)
-        clear_clot_path(mut core, slot)
+        clear_clot_slot_state(mut core, slot)
         core.last_error = "clot truncated"
         return -10i64
     }
@@ -1816,16 +1938,14 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
             .Err { error } => clot_error_str(error),
         }
         sys.SysC.msys_mmap_close(slot)
-        set_clot_slot(mut core, slot, 0u64, 0u64)
-        clear_clot_path(mut core, slot)
+        clear_clot_slot_state(mut core, slot)
         core.last_error = move hdr_err
         return -11i64
     }
     let total: u64 = pack.total_bytes(hdr)
     if !stream_verify_clot_digest(addr, hdr, total) {
         sys.SysC.msys_mmap_close(slot)
-        set_clot_slot(mut core, slot, 0u64, 0u64)
-        clear_clot_path(mut core, slot)
+        clear_clot_slot_state(mut core, slot)
         core.last_error = clot_error_str(pack.ClotError.DigestMismatch)
         return -12i64
     }
@@ -1853,7 +1973,15 @@ priv fn mount_clot_inner(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> 
     sz
 }
 
-priv fn build_mod_list_json(core: RuntimeCore) -> str needs { RtC } {
+priv fn effective_mod_hooks_mask(core: RuntimeCore, m: ModMeta, dyn_loaded: bool) -> u64 {
+    if dyn_loaded {
+        core.dyn_hooks[m.slot.to_u64()]
+    } else {
+        m.hooks_mask
+    }
+}
+
+priv fn build_mod_list_json(core: RuntimeCore) -> str needs { sys.SysC, RtC } {
     let bh: u64 = bridge_handle()
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
@@ -1888,7 +2016,7 @@ priv fn build_mod_list_json(core: RuntimeCore) -> str needs { RtC } {
         out.push_str(",\"caps_mask\":")
         out.push_u64(m.caps_mask)
         out.push_str(",\"hooks_mask\":")
-        let hm: u64 = if core.dyn_hooks[s] != 0u64 { core.dyn_hooks[s] } else { m.hooks_mask }
+        let hm: u64 = effective_mod_hooks_mask(core, m, sys.SysC.msys_dyn_is_loaded(m.slot) != 0i32)
         out.push_u64(hm)
         out.push_byte('}')
         i += 1u64
@@ -1954,7 +2082,7 @@ priv fn poll_control_inner(
     if core.agent.trace_active && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 {
         core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
-    drain_agent_actions(mut core, mut mods)
+    let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
     if frame_addr != 0u64 {
         let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS)
         let final_out: u32 = if core.agent.quit_requested { cur_out | wire.OUT_QUIT } else { cur_out }
@@ -1975,8 +2103,10 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
     std.sys.Clock,
     std.sys.Random,
 } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
     ensure_slots()
 
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
@@ -2154,8 +2284,10 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
 
 /// Shuts down the runtime cleanly without ever calling Win32 `FreeLibrary`.
 pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return
+    }
+    defer RtC.mrt_leave()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         return
     }
@@ -2223,6 +2355,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.prev_target_block_id = 0u32
     core.frame_begin_ns = 0u64
     core.ui_icons_dirty = false
+    core.cmd_ring_dropped = 0u64
     mods.ember_inited = false
     if core.frame_addr != 0u64 {
         write_active_mask(core.frame_addr, 0u64)
@@ -2254,8 +2387,10 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
     std.sys.Fs,
     std.sys.Clock,
 } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_DISPATCH_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
     if frame_addr == 0u64 || RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         return 0u32
     }
@@ -2305,9 +2440,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if !core.gl_ready {
             let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
         }
-        drain_agent_actions(mut core, mut mods)
+        let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
         write_fog_override(mut core, frame_addr)
-        drain_world_actions(mut core)
+        let _world_ok: bool = drain_world_actions(mut core)
         out_flags = out_flags | step_bot_controller(mut core, frame_addr)
         sync_bridge_from_core(core, false, false)
 
@@ -2737,8 +2872,10 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
 /// Handles framebuffer resize notifications from the host.
 pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return
+    }
+    defer RtC.mrt_leave()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         return
     }
@@ -2769,8 +2906,10 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.Gl
 
 /// Polls the non-blocking loopback `marrow/agent` HTTP server once.
 pub fn rt_poll_control(frame_addr: u64) -> i32 needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock, std.sys.Fs } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
     if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
         return 0i32
     }
@@ -2788,8 +2927,10 @@ pub fn rt_reload_mod(slot: u64, dll_ptr: u64, dll_len: u64, shadow_ptr: u64, sha
     sys.SysC,
     RtC,
 } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
     ensure_slots()
     if slot >= MAX_MOD_SLOTS.to_u64()
         || dll_ptr == 0u64
@@ -2825,8 +2966,10 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     RtC,
     std.sys.Clock,
 } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT.to_i64()
+    }
+    defer RtC.mrt_leave()
     ensure_slots()
     if slot >= MAX_MMAP_SLOTS.to_u64() {
         return -1i64
@@ -3247,15 +3390,18 @@ priv fn clot_slots_merge_content_defs(addrs: [u64; 16], lens: [u64; 16]) -> Vec<
     b.finish()
 }
 
-priv fn query_clot_content_defs(
+priv fn query_clot_content_defs_with_budget(
     addrs: [u64; 16],
     lens: [u64; 16],
     out_ptr: u64,
     out_len: u64,
+    merge_budget: u64,
 ) -> i64 needs { sys.SysC, RtC } {
     let found: u32 = 0u32
     let first_addr: u64 = 0u64
     let first_len: u64 = 0u64
+    let total_len: u64 = 0u64
+    let budget_exceeded: bool = false
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
         if addrs[s] != 0u64 && lens[s] != 0u64 {
@@ -3263,6 +3409,11 @@ priv fn query_clot_content_defs(
                 if found == 0u32 {
                     first_addr = addrs[s] + sec_off
                     first_len = byte_len
+                }
+                if byte_len > merge_budget - total_len {
+                    budget_exceeded = true
+                } else {
+                    total_len += byte_len
                 }
                 found += 1u32
             }
@@ -3273,6 +3424,9 @@ priv fn query_clot_content_defs(
         return 0i64
     }
     if found >= 2u32 {
+        if budget_exceeded {
+            return QUERY_STATUS_TOO_LARGE
+        }
         let merged: Vec<u8> = clot_slots_merge_content_defs(addrs, lens)
         if merged.len() > 0u64 {
             return write_query_bytes(merged.view_of(), out_ptr, out_len)
@@ -3285,15 +3439,28 @@ priv fn query_clot_content_defs(
     first_len.to_i64()
 }
 
+priv fn query_clot_content_defs(
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    out_ptr: u64,
+    out_len: u64,
+) -> i64 needs { sys.SysC, RtC } {
+    query_clot_content_defs_with_budget(addrs, lens, out_ptr, out_len, MAX_CONTENT_SECTION_BYTES)
+}
+
 /// Answers a two-step `(NULL, 0)` sizing-probe `wire.QUERY_*` request.
 ///
 /// Returns the total byte length on hit (`0` when absent/empty), `-1` for an unknown
-/// query opcode or out-of-range argument, or `QUERY_STATUS_UNAVAILABLE` (`-2`) for a
+/// query opcode or out-of-range argument, `QUERY_STATUS_UNAVAILABLE` (`-2`) for a
 /// declared opcode whose provider is not yet registered (`QUERY_COLUMN_HEIGHT` `11`,
-/// `QUERY_CMD_TREE` `12`).
+/// `QUERY_CMD_TREE` `12`), `QUERY_STATUS_TOO_LARGE` (`-3`) when merged content
+/// definitions exceed `MAX_CONTENT_SECTION_BYTES`, or `QUERY_STATUS_REENTRANT`
+/// (`-4`) when called re-entrantly on a thread holding the runtime lock.
 pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return QUERY_STATUS_REENTRANT
+    }
+    defer RtC.mrt_leave()
     ensure_slots()
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
     let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
@@ -3387,6 +3554,12 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         }
     } else if kind == wire.QUERY_COLUMN_HEIGHT || kind == wire.QUERY_CMD_TREE {
         QUERY_STATUS_UNAVAILABLE
+    } else if kind == QUERY_ABI_SCHEMA_HASH {
+        // TODO(wire-abi-const): replace with wire.ABI_SCHEMA_HASH once emitted into wire/lib.blood.
+        let hash: u64 = wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+        let buf: [u8; 8] = [0u8; 8]
+        std.bytes.store_u64_le_slice(mut buf, 0u64, hash)
+        write_query_bytes(buf, out_ptr, out_len)
     } else {
         -1i64
     }
@@ -3436,15 +3609,7 @@ priv fn apply_config_inner(
         if core.initialized {
             if val.len() == 0u64 {
                 sys.SysC.msys_mmap_close(c_slot)
-                set_clot_slot(mut core, c_slot, 0u64, 0u64)
-                clear_clot_path(mut core, c_slot)
-                let uh_u: u64 = ui_handle()
-                if uh_u != 0u64 {
-                    let ctx_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_u)
-                    ui.clear_icon_cache(mut ctx_u)
-                    std.hot.box_put<ui.UiContext>(uh_u, move ctx_u)
-                }
-                core.ui_icons_dirty = true
+                clear_clot_slot_state(mut core, c_slot)
             } else {
                 let vb: [u8] = val
                 if mount_clot_core(mut core, c_slot, vb) < 0i64 {
@@ -3647,8 +3812,10 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     sys.SysC,
     RtC,
 } {
-    RtC.mrt_lock()
-    defer RtC.mrt_unlock()
+    if RtC.mrt_try_enter() == 0i32 {
+        return RT_ERR_REENTRANT
+    }
+    defer RtC.mrt_leave()
     ensure_slots()
     if key_ptr == 0u64
         || key_len == 0u64
@@ -3790,7 +3957,8 @@ pub fn c_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 {
 }
 
 /// C ABI #9: Answers a two-step `(NULL, 0)` sizing-probe `wire.QUERY_*` request
-/// (returns `>= 0` length, `-1` invalid/unknown, or `-2` `QUERY_STATUS_UNAVAILABLE`).
+/// (returns `>= 0` length, `-1` invalid/unknown, `-2` `QUERY_STATUS_UNAVAILABLE`,
+/// `-3` `QUERY_STATUS_TOO_LARGE`, or `-4` `QUERY_STATUS_REENTRANT`).
 @export("marrow_query")
 pub fn c_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 {
     provide {

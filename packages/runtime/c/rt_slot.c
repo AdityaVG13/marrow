@@ -37,6 +37,7 @@ static uint8_t g_mrt_scratch[MRT_SCRATCH_CAP];
 static uint64_t g_mrt_vtables[MRT_MOD_SLOTS][MRT_VTABLE_WORDS];
 static uint64_t g_mrt_slot_caps[MRT_MOD_SLOTS];
 static uint32_t g_mrt_slot_flags[MRT_MOD_SLOTS];
+static _Thread_local int32_t g_mrt_entered = 0;
 
 void mrt_lock(void) {
 #ifdef _WIN32
@@ -44,14 +45,39 @@ void mrt_lock(void) {
 #else
     pthread_mutex_lock(&g_mrt_lock);
 #endif
+    g_mrt_entered = 1;
 }
 
 void mrt_unlock(void) {
+    g_mrt_entered = 0;
 #ifdef _WIN32
     ReleaseSRWLockExclusive(&g_mrt_lock);
 #else
     pthread_mutex_unlock(&g_mrt_lock);
 #endif
+}
+
+/* Fails fast with 0 on same-thread re-entry without deadlocking on g_mrt_lock.
+ * Returns 1 after acquiring g_mrt_lock and marking this thread entered. */
+int32_t mrt_try_enter(void) {
+    if (g_mrt_entered != 0) {
+        return 0;
+    }
+    mrt_lock();
+    return 1;
+}
+
+/* Releases g_mrt_lock and clears the per-thread entry guard when entered. */
+void mrt_leave(void) {
+    if (g_mrt_entered == 0) {
+        return;
+    }
+    mrt_unlock();
+}
+
+/* Returns 1 when the current thread currently holds the runtime entry guard. */
+int32_t mrt_is_entered(void) {
+    return g_mrt_entered;
 }
 
 uint64_t mrt_slot_get(uint32_t idx) {

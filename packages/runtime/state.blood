@@ -30,6 +30,21 @@ pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
 /// Return status from `rt_query` for a declared opcode whose provider is not yet registered.
 pub const QUERY_STATUS_UNAVAILABLE: i64 = -2i64
 
+/// Return status from `rt_query` when merging multiple `SECT_CONTENT_DEFS` slots exceeds `MAX_CONTENT_SECTION_BYTES`.
+pub const QUERY_STATUS_TOO_LARGE: i64 = -3i64
+
+/// Return status from `rt_query` when invoked re-entrantly on a thread already inside the runtime lock.
+pub const QUERY_STATUS_REENTRANT: i64 = -4i64
+
+/// Query opcode `13`: returns the 8-byte little-endian canonical ABI schema hash (`HostCoreRuntime.QUERY_ABI_SCHEMA_HASH`).
+pub const QUERY_ABI_SCHEMA_HASH: u64 = 13u64
+
+/// Return status from `i32` runtime entrypoints (`rt_init`, `rt_poll_control`, `rt_reload_mod`, `rt_set_config`) on re-entry.
+pub const RT_ERR_REENTRANT: i32 = -8i32
+
+/// Return flag bit from `rt_dispatch` when invoked re-entrantly on a thread already inside the runtime lock.
+pub const RT_DISPATCH_ERR_REENTRANT: u32 = 0x8000_0000u32
+
 priv const SLOT_CORE: u32 = 0u32
 priv const SLOT_UI: u32 = 1u32
 priv const SLOT_MODS: u32 = 2u32
@@ -56,6 +71,12 @@ pub shareable extern service RtC {
     fn mrt_lock() = "mrt_lock"
     /// Releases the process-wide exclusive runtime mutex.
     fn mrt_unlock() = "mrt_unlock"
+    /// Fails fast with `0` on same-thread re-entry; otherwise acquires `mrt_lock` and returns `1`.
+    fn mrt_try_enter() -> i32 = "mrt_try_enter"
+    /// Releases `mrt_lock` and clears the per-thread re-entry guard when currently entered.
+    fn mrt_leave() = "mrt_leave"
+    /// Returns `1` when the calling thread currently holds the runtime entry guard, else `0`.
+    fn mrt_is_entered() -> i32 = "mrt_is_entered"
     /// Reads the opaque `std.hot` handle stored in slot `idx` (`0..7`).
     fn mrt_slot_get(idx: u32) -> u64 = "mrt_slot_get"
     /// Writes an opaque `std.hot` handle into slot `idx` (`0..7`).
@@ -388,6 +409,8 @@ pub struct RuntimeCore {
     pub init_knobs: Vec<(str, f32)>
     /// Most recent runtime error or trap message returned by `QUERY_LAST_ERROR`.
     pub last_error: str
+    /// Cumulative count of validated `CmdRing` writes dropped because the ring was full.
+    pub cmd_ring_dropped: u64
     /// Active GPU rendering pipeline.
     pub gpu: gpu.GpuPipeline
     /// Depth-occluded additive 3D beam renderer flushed on `HOOK_WORLD_RENDER_INSTANCED`.
@@ -695,6 +718,7 @@ pub fn RuntimeCore.new() -> RuntimeCore {
         init_pack: -1i32,
         init_knobs: Vec.new<(str, f32)>(),
         last_error: "",
+        cmd_ring_dropped: 0u64,
         gpu: offline_gpu(),
         beams: gpu.BeamRenderer.new(),
         beams_alpha: gpu.BeamRenderer.new(),
@@ -978,6 +1002,17 @@ pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> b
     }
     raw_write_u64(ring_addr + wire.RING_WRITE_OFF, next_w)
     true
+}
+
+/// Records a failed `CmdRing` write in `core.cmd_ring_dropped`, `core.last_error`,
+/// and the agent error log so full-ring drops are never silently accepted.
+pub fn record_cmd_ring_drop(mut core: RuntimeCore, context: str) {
+    if core.cmd_ring_dropped < std.u64.MAX {
+        core.cmd_ring_dropped += 1u64
+    }
+    let msg: str = "command ring full: dropped ${context}"
+    core.last_error = msg.clone()
+    agent.record_log(mut core.agent, 2u8, "runtime", msg, "")
 }
 
 /// Pushes a single framed packet into one 128 KiB half-ring (`c2s` or `s2c`) of `PacketArena`.

@@ -176,15 +176,41 @@ priv fn fmt_f64_clean(val: f64) -> str {
     s
 }
 
-priv fn push_cmd_str(ring_addr: u64, opcode: u16, flags: u16, text: str) -> bool needs { sys.SysC } {
-    if ring_addr == 0u64 || text.len() == 0u64 {
+priv fn try_push_cmd(
+    mut core: RuntimeCore,
+    ring_addr: u64,
+    opcode: u16,
+    flags: u16,
+    payload: [u8],
+    context: str,
+) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 {
+        return true
+    }
+    if raw_cmd_push(ring_addr, opcode, flags, payload) {
+        return true
+    }
+    record_cmd_ring_drop(mut core, context)
+    false
+}
+
+priv fn try_push_cmd_str(
+    mut core: RuntimeCore,
+    ring_addr: u64,
+    opcode: u16,
+    flags: u16,
+    text: str,
+    context: str,
+) -> bool needs { sys.SysC } {
+    if text.len() == 0u64 {
         return false
     }
     if opcode == wire.CMD_EXEC && !is_safe_exec_cmd(text) {
+        reject_world_action(mut core, context, "formatted command invalid or oversized")
         return false
     }
     let raw: [u8] = text
-    raw_cmd_push(ring_addr, opcode, flags, raw)
+    try_push_cmd(mut core, ring_addr, opcode, flags, raw, context)
 }
 
 priv fn dim_exec_prefix(dim: i32) -> str {
@@ -484,9 +510,26 @@ pub fn is_safe_cmd_path(s: str) -> bool {
     true
 }
 
+priv fn is_snbt_core_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+priv fn is_snbt_key_char(b: u8) -> bool {
+    is_ascii_ident_char(b) || b == '.'
+}
+
+priv fn is_snbt_val_char(b: u8) -> bool {
+    is_ascii_ident_char(b) || b == '.' || b == '+'
+}
+
 /// Returns `true` when non-empty `s` is a tightly bounded, unquoted SNBT compound
-/// (`{...}`) or, when `allow_components` is `true`, item component list (`[...]`).
-/// Rejects whitespace, control bytes, quotes, semicolons, backslashes, `..`,
+/// (`{key:val,...}`) or, when `allow_components` is `true`, non-empty item component
+/// list (`[key=val,...]`). Enforces `key:val` / `key=val` / list-element grammar at
+/// every nesting level, rejecting empty keys/values, leading/trailing/double commas,
+/// trailing garbage, whitespace, control bytes, quotes, semicolons, backslashes, `..`,
 /// unbalanced brackets, nesting deeper than `16`, and inputs exceeding `4096` bytes.
 pub fn is_safe_snbt(s: str, allow_components: bool) -> bool {
     let raw: [u8] = s
@@ -495,46 +538,148 @@ pub fn is_safe_snbt(s: str, allow_components: bool) -> bool {
         return false
     }
     let first: u8 = raw[0u64]
-    if !(first == '{' || (allow_components && first == '[')) {
+    let kind_compound: u8 = 0u8
+    let kind_comp_list: u8 = 1u8
+    let kind_list: u8 = 2u8
+    let st_key_or_end: u8 = 0u8
+    let st_key_req: u8 = 1u8
+    let st_in_key: u8 = 2u8
+    let st_key_path_req: u8 = 3u8
+    let st_in_key_path: u8 = 4u8
+    let st_val_req: u8 = 5u8
+    let st_val_or_end: u8 = 6u8
+    let st_in_val: u8 = 7u8
+    let st_after_val: u8 = 8u8
+
+    let kind_stack: [u8; 16] = [0u8; 16]
+    let state_stack: [u8; 16] = [0u8; 16]
+    if first == '{' {
+        kind_stack[0u64] = kind_compound
+        state_stack[0u64] = st_key_or_end
+    } else if allow_components && first == '[' {
+        kind_stack[0u64] = kind_comp_list
+        state_stack[0u64] = st_key_req
+    } else {
         return false
     }
-    let stack: [u8; 16] = [0u8; 16]
-    let depth: u64 = 0u64
-    let i: u64 = 0u64
+    let depth: u64 = 1u64
+    let atom_has_core: bool = false
+    let i: u64 = 1u64
     while i < n {
+        if depth == 0u64 {
+            return false
+        }
+        let top: u64 = depth - 1u64
+        let k: u8 = kind_stack[top]
+        let st: u8 = state_stack[top]
         let c: u8 = raw[i]
-        if c == '{' || c == '[' {
-            if depth >= 16u64 {
+        let expected_close: u8 = if k == kind_compound { '}' } else { ']' }
+
+        if st == st_key_or_end || st == st_key_req {
+            if c == expected_close && st == st_key_or_end {
+                depth -= 1u64
+            } else if is_snbt_key_char(c) {
+                state_stack[top] = st_in_key
+                atom_has_core = is_snbt_core_char(c)
+            } else {
                 return false
             }
-            stack[depth] = c
-            depth += 1u64
-        } else if c == '}' {
-            if depth == 0u64 || stack[depth - 1u64] != '{' {
+        } else if st == st_in_key {
+            if is_snbt_key_char(c) {
+                if is_snbt_core_char(c) {
+                    atom_has_core = true
+                }
+            } else if k == kind_compound && c == ':' {
+                if !atom_has_core {
+                    return false
+                }
+                state_stack[top] = st_val_req
+            } else if k == kind_comp_list && c == ':' {
+                if !atom_has_core {
+                    return false
+                }
+                state_stack[top] = st_key_path_req
+            } else if k == kind_comp_list && c == '=' {
+                if !atom_has_core {
+                    return false
+                }
+                state_stack[top] = st_val_req
+            } else {
                 return false
             }
-            depth -= 1u64
-            if depth == 0u64 && i + 1u64 != n {
+        } else if st == st_key_path_req {
+            if is_snbt_key_char(c) {
+                state_stack[top] = st_in_key_path
+                atom_has_core = is_snbt_core_char(c)
+            } else {
                 return false
             }
-        } else if c == ']' {
-            if depth == 0u64 || stack[depth - 1u64] != '[' {
+        } else if st == st_in_key_path {
+            if is_snbt_key_char(c) {
+                if is_snbt_core_char(c) {
+                    atom_has_core = true
+                }
+            } else if c == '=' {
+                if !atom_has_core {
+                    return false
+                }
+                state_stack[top] = st_val_req
+            } else {
                 return false
             }
-            depth -= 1u64
-            if depth == 0u64 && i + 1u64 != n {
+        } else if st == st_val_req || st == st_val_or_end {
+            if c == expected_close && st == st_val_or_end {
+                depth -= 1u64
+            } else if c == '{' {
+                if depth >= 16u64 {
+                    return false
+                }
+                state_stack[top] = st_after_val
+                kind_stack[depth] = kind_compound
+                state_stack[depth] = st_key_or_end
+                depth += 1u64
+            } else if c == '[' {
+                if depth >= 16u64 {
+                    return false
+                }
+                state_stack[top] = st_after_val
+                kind_stack[depth] = kind_list
+                state_stack[depth] = st_val_or_end
+                depth += 1u64
+            } else if is_snbt_val_char(c) {
+                state_stack[top] = st_in_val
+                atom_has_core = is_snbt_core_char(c)
+            } else {
+                return false
+            }
+        } else if st == st_in_val {
+            if is_snbt_val_char(c) {
+                if is_snbt_core_char(c) {
+                    atom_has_core = true
+                }
+            } else if c == ',' {
+                if !atom_has_core {
+                    return false
+                }
+                state_stack[top] = if k == kind_list { st_val_req } else { st_key_req }
+            } else if c == expected_close {
+                if !atom_has_core {
+                    return false
+                }
+                depth -= 1u64
+            } else {
+                return false
+            }
+        } else if st == st_after_val {
+            if c == ',' {
+                state_stack[top] = if k == kind_list { st_val_req } else { st_key_req }
+            } else if c == expected_close {
+                depth -= 1u64
+            } else {
                 return false
             }
         } else {
-            let ok: bool = is_ascii_ident_char(c)
-                || c == '.'
-                || c == ','
-                || c == ':'
-                || c == '+'
-                || c == '='
-            if !ok {
-                return false
-            }
+            return false
         }
         i += 1u64
     }
@@ -1108,6 +1253,7 @@ pub fn mvid_capture_rgba_frame(
 // ---------------------------------------------------------------------------
 
 priv fn push_fill_blocks_numeric(
+    mut core: RuntimeCore,
     cmd_ring: u64,
     min_x: i32,
     min_y: i32,
@@ -1117,24 +1263,23 @@ priv fn push_fill_blocks_numeric(
     max_z: i32,
     def_id: u32,
     state_meta: u16,
-) needs { sys.SysC } {
+) -> bool needs { sys.SysC } {
     if min_x == max_x && min_y == max_y && min_z == max_z {
         let payload: [u8; 16] = [0u8; 16]
         wire.put_i32_le(mut payload, 0u64, min_x)
         wire.put_i32_le(mut payload, 4u64, min_y)
         wire.put_i32_le(mut payload, 8u64, min_z)
         wire.put_u32_le(mut payload, 12u64, def_id)
-        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_SET_BLOCK, 0u16, payload)
-        return
+        return try_push_cmd(mut core, cmd_ring, wire.CMD_SET_BLOCK, 0u16, payload, "FillBlocks")
     }
     if !fill_volume_ok(min_x, min_y, min_z, max_x, max_y, max_z) {
-        return
+        return true
     }
     if min_x < PACK_XZ_MIN || max_x > PACK_XZ_MAX
         || min_z < PACK_XZ_MIN || max_z > PACK_XZ_MAX
         || min_y < PACK_Y_MIN || max_y > PACK_Y_MAX
     {
-        return
+        return true
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + 64u64 * 16u64)
     buf.push_u32_le(0u32)
@@ -1153,8 +1298,8 @@ priv fn push_fill_blocks_numeric(
                 count += 1u64
                 if count >= MAX_BLOCK_BATCH_EDITS {
                     buf.put_u32_le(0u64, count.to_u32())
-                    if !raw_cmd_push(cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of()) {
-                        return
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of(), "FillBlocks") {
+                        return false
                     }
                     buf.clear()
                     buf.push_u32_le(0u32)
@@ -1169,11 +1314,13 @@ priv fn push_fill_blocks_numeric(
     }
     if count > 0u64 {
         buf.put_u32_le(0u64, count.to_u32())
-        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of())
+        return try_push_cmd(mut core, cmd_ring, wire.CMD_BLOCK_BATCH, 0u16, buf.view_of(), "FillBlocks")
     }
+    true
 }
 
 priv fn push_fill_blocks_exec(
+    mut core: RuntimeCore,
     cmd_ring: u64,
     min_x: i32,
     min_y: i32,
@@ -1182,25 +1329,32 @@ priv fn push_fill_blocks_exec(
     max_y: i32,
     max_z: i32,
     block_id: str,
-) needs { sys.SysC } {
+) -> bool needs { sys.SysC } {
     if min_x == max_x && min_y == max_y && min_z == max_z {
-        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "setblock ${min_x} ${min_y} ${min_z} ${block_id}")
-        return
+        return try_push_cmd_str(
+            mut core,
+            cmd_ring,
+            wire.CMD_EXEC,
+            0u16,
+            "setblock ${min_x} ${min_y} ${min_z} ${block_id}",
+            "FillBlocks",
+        )
     }
     if !fill_volume_ok(min_x, min_y, min_z, max_x, max_y, max_z) {
-        return
+        return true
     }
     let dx: i64 = max_x.to_i64() - min_x.to_i64() + 1i64
     let dy: i64 = max_y.to_i64() - min_y.to_i64() + 1i64
     let dz: i64 = max_z.to_i64() - min_z.to_i64() + 1i64
     if dx * dy * dz <= VANILLA_FILL_LIMIT {
-        let _ok: bool = push_cmd_str(
+        return try_push_cmd_str(
+            mut core,
             cmd_ring,
             wire.CMD_EXEC,
             0u16,
             "fill ${min_x} ${min_y} ${min_z} ${max_x} ${max_y} ${max_z} ${block_id}",
+            "FillBlocks",
         )
-        return
     }
     // Split along Y, then X, then Z so every command stays within the 32,768 vanilla /fill cap.
     let layer: i64 = dx * dz
@@ -1209,13 +1363,15 @@ priv fn push_fill_blocks_exec(
         let cy: i64 = min_y.to_i64()
         while cy <= max_y.to_i64() {
             let ey: i64 = if cy + step_y - 1i64 <= max_y.to_i64() { cy + step_y - 1i64 } else { max_y.to_i64() }
-            if !push_cmd_str(
+            if !try_push_cmd_str(
+                mut core,
                 cmd_ring,
                 wire.CMD_EXEC,
                 0u16,
                 "fill ${min_x} ${cy} ${min_z} ${max_x} ${ey} ${max_z} ${block_id}",
+                "FillBlocks",
             ) {
-                return
+                return false
             }
             cy = ey + 1i64
         }
@@ -1226,13 +1382,15 @@ priv fn push_fill_blocks_exec(
             let cx: i64 = min_x.to_i64()
             while cx <= max_x.to_i64() {
                 let ex: i64 = if cx + step_x - 1i64 <= max_x.to_i64() { cx + step_x - 1i64 } else { max_x.to_i64() }
-                if !push_cmd_str(
+                if !try_push_cmd_str(
+                    mut core,
                     cmd_ring,
                     wire.CMD_EXEC,
                     0u16,
                     "fill ${cx} ${cy} ${min_z} ${ex} ${cy} ${max_z} ${block_id}",
+                    "FillBlocks",
                 ) {
-                    return
+                    return false
                 }
                 cx = ex + 1i64
             }
@@ -1250,13 +1408,15 @@ priv fn push_fill_blocks_exec(
                     } else {
                         max_z.to_i64()
                     }
-                    if !push_cmd_str(
+                    if !try_push_cmd_str(
+                        mut core,
                         cmd_ring,
                         wire.CMD_EXEC,
                         0u16,
                         "fill ${cx} ${cy} ${cz} ${cx} ${cy} ${ez} ${block_id}",
+                        "FillBlocks",
                     ) {
-                        return
+                        return false
                     }
                     cz = ez + 1i64
                 }
@@ -1265,6 +1425,7 @@ priv fn push_fill_blocks_exec(
             cy += 1i64
         }
     }
+    true
 }
 
 priv fn push_utf8_typed_chars(mut core: RuntimeCore, text: str) {
@@ -1302,12 +1463,16 @@ priv fn reject_world_action(mut core: RuntimeCore, action: str, reason: str) {
 /// matching `wire.CMD_*` records into the off-heap `CmdRing`.
 /// Invalid or oversized slash-command payloads are rejected without enqueuing
 /// and recorded in `core.last_error` and the agent error log.
-pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
+/// Returns `true` when every validated `CmdRing` write succeeded, or `false`
+/// after incrementing `core.cmd_ring_dropped` and recording `core.last_error`
+/// if one or more writes were dropped because the ring was full.
+pub fn drain_world_actions(mut core: RuntimeCore) -> bool needs { sys.SysC } {
     let actions: Vec<agent.WorldAction> = agent.take_pending_world_actions(mut core.agent)
     if actions.len() == 0u64 {
-        return
+        return true
     }
     let cmd_ring: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_CMD_RING_ADDR)
+    let all_ok: bool = true
     let i: u64 = 0u64
     while i < actions.len() {
         match actions[i] {
@@ -1319,7 +1484,7 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     || !std.f32.is_finite(pitch)
                 {
                     reject_world_action(mut core, "Teleport", "non-finite coordinate or angle")
-                } else if cmd_ring != 0u64 {
+                } else {
                     let payload: [u8; 40] = [0u8; 40]
                     wire.put_u64_le(mut payload, 0u64, x.to_bits())
                     wire.put_u64_le(mut payload, 8u64, y.to_bits())
@@ -1328,7 +1493,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     wire.put_u32_le(mut payload, 28u64, yaw.to_bits())
                     wire.put_u32_le(mut payload, 32u64, pitch.to_bits())
                     wire.put_u32_le(mut payload, 36u64, 0u32)
-                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_TELEPORT, 0u16, payload)
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_TELEPORT, 0u16, payload, "Teleport") {
+                        all_ok = false
+                    }
                 }
             },
             .Give { item_id, count, meta_id: _, aux_val: _, snbt } => {
@@ -1344,8 +1511,8 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     }
                     if !is_safe_exec_cmd(cmd) {
                         reject_world_action(mut core, "Give", "formatted command invalid or oversized")
-                    } else {
-                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    } else if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, cmd, "Give") {
+                        all_ok = false
                     }
                 }
             },
@@ -1368,8 +1535,8 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     }
                     if !is_safe_exec_cmd(cmd) {
                         reject_world_action(mut core, "SpawnEntity", "formatted command invalid or oversized")
-                    } else {
-                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    } else if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, cmd, "SpawnEntity") {
+                        all_ok = false
                     }
                 }
             },
@@ -1386,9 +1553,33 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     if !fill_volume_ok(lx, ly, lz, hx, hy, hz) {
                         reject_world_action(mut core, "FillBlocks", "volume out of bounds")
                     } else if cmd_ring != 0u64 {
-                        match parse_u32_strict(block_id) {
-                            .Some(def_id) => push_fill_blocks_numeric(cmd_ring, lx, ly, lz, hx, hy, hz, def_id, state_meta),
-                            .None => push_fill_blocks_exec(cmd_ring, lx, ly, lz, hx, hy, hz, block_id),
+                        let fill_ok: bool = match parse_u32_strict(block_id) {
+                            .Some(def_id) => push_fill_blocks_numeric(
+                                mut core,
+                                cmd_ring,
+                                lx,
+                                ly,
+                                lz,
+                                hx,
+                                hy,
+                                hz,
+                                def_id,
+                                state_meta,
+                            ),
+                            .None => push_fill_blocks_exec(
+                                mut core,
+                                cmd_ring,
+                                lx,
+                                ly,
+                                lz,
+                                hx,
+                                hy,
+                                hz,
+                                block_id,
+                            ),
+                        }
+                        if !fill_ok {
+                            all_ok = false
                         }
                     }
                 }
@@ -1404,8 +1595,8 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     }
                     if !is_safe_exec_cmd(cmd) {
                         reject_world_action(mut core, "LoadSchematic", "formatted command invalid or oversized")
-                    } else {
-                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    } else if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, cmd, "LoadSchematic") {
+                        all_ok = false
                     }
                 }
             },
@@ -1413,14 +1604,25 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                 if chunk_to_block_i32(cx) is .Some(bx) && chunk_to_block_i32(cz) is .Some(bz) {
                     if ticket {
                         let pfx: str = dim_exec_prefix(dim)
-                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "${pfx}forceload add ${bx} ${bz}")
-                    } else if cmd_ring != 0u64 {
+                        if !try_push_cmd_str(
+                            mut core,
+                            cmd_ring,
+                            wire.CMD_EXEC,
+                            0u16,
+                            "${pfx}forceload add ${bx} ${bz}",
+                            "LoadChunk",
+                        ) {
+                            all_ok = false
+                        }
+                    } else {
                         let payload: [u8; 16] = [0u8; 16]
                         wire.put_i32_le(mut payload, 0u64, dim)
                         wire.put_i32_le(mut payload, 4u64, bx)
                         wire.put_i32_le(mut payload, 8u64, 0i32)
                         wire.put_i32_le(mut payload, 12u64, bz)
-                        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_DIRTY_CHUNK, 0u16, payload)
+                        if !try_push_cmd(mut core, cmd_ring, wire.CMD_DIRTY_CHUNK, 0u16, payload, "LoadChunk") {
+                            all_ok = false
+                        }
                     }
                 } else {
                     reject_world_action(mut core, "LoadChunk", "chunk coordinate out of range")
@@ -1429,23 +1631,46 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
             .UnloadChunk { cx, cz, dim } => {
                 if chunk_to_block_i32(cx) is .Some(bx) && chunk_to_block_i32(cz) is .Some(bz) {
                     let pfx: str = dim_exec_prefix(dim)
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "${pfx}forceload remove ${bx} ${bz}")
+                    if !try_push_cmd_str(
+                        mut core,
+                        cmd_ring,
+                        wire.CMD_EXEC,
+                        0u16,
+                        "${pfx}forceload remove ${bx} ${bz}",
+                        "UnloadChunk",
+                    ) {
+                        all_ok = false
+                    }
                 } else {
                     reject_world_action(mut core, "UnloadChunk", "chunk coordinate out of range")
                 }
             },
             .SaveWorld { flush } => {
                 let cmd: str = if flush { "save-all flush" } else { "save-all" }
-                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, cmd, "SaveWorld") {
+                    all_ok = false
+                }
             },
             .ReloadWorld => {
-                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "reload")
+                if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, "reload", "ReloadWorld") {
+                    all_ok = false
+                }
             },
             .SetTime { ticks, lock } => {
                 let safe_ticks: i64 = if ticks < 0i64 { 0i64 } else { ticks }
-                let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "time set ${safe_ticks}")
-                if lock {
-                    let _ok2: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "gamerule doDaylightCycle false")
+                if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, "time set ${safe_ticks}", "SetTime") {
+                    all_ok = false
+                } else if lock {
+                    if !try_push_cmd_str(
+                        mut core,
+                        cmd_ring,
+                        wire.CMD_EXEC,
+                        0u16,
+                        "gamerule doDaylightCycle false",
+                        "SetTime",
+                    ) {
+                        all_ok = false
+                    }
                 }
             },
             .SetWeather { kind, ticks } => {
@@ -1458,7 +1683,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     } else {
                         "weather ${kind} ${ticks}t"
                     }
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_EXEC, 0u16, cmd, "SetWeather") {
+                        all_ok = false
+                    }
                 } else {
                     reject_world_action(mut core, "SetWeather", "unknown weather kind")
                 }
@@ -1469,7 +1696,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     && !text.starts_with("/")
                     && !has_ctrl_char(text)
                 {
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_CHAT, 0u16, text)
+                    if !try_push_cmd_str(mut core, cmd_ring, wire.CMD_CHAT, 0u16, text, "Chat") {
+                        all_ok = false
+                    }
                 } else {
                     reject_world_action(mut core, "Chat", "invalid or oversized chat message")
                 }
@@ -1499,7 +1728,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                         buf.push_bytes(reg_b[0u64..reg_n])
                     }
                     buf.push_bytes(act_b[0u64..act_n])
-                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_INVENTORY_DELTA, screen_id, buf.view_of())
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_INVENTORY_DELTA, screen_id, buf.view_of(), "ClickSlot") {
+                        all_ok = false
+                    }
                 }
             },
             .SelectHotbar { slot } => {
@@ -1507,9 +1738,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     let key_code: u32 = marrow.KEY_1 + slot.to_u32()
                     core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, key_code, true)
                     core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, key_code, true)
-                    if cmd_ring != 0u64 {
-                        let payload: [u8; 4] = [slot, 0u8, 0u8, 0u8]
-                        let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_SELECT_HOTBAR, slot.to_u16(), payload)
+                    let payload: [u8; 4] = [slot, 0u8, 0u8, 0u8]
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_SELECT_HOTBAR, slot.to_u16(), payload, "SelectHotbar") {
+                        all_ok = false
                     }
                 }
             },
@@ -1529,7 +1760,9 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                             buf.push_byte(0u8)
                             buf.push_byte(0u8)
                             buf.push_bytes(raw[0u64..n])
-                            let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_CLIPBOARD, 0u16, buf.view_of())
+                            if !try_push_cmd(mut core, cmd_ring, wire.CMD_CLIPBOARD, 0u16, buf.view_of(), "TypeText") {
+                                all_ok = false
+                            }
                         }
                     }
                 }
@@ -1541,12 +1774,15 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     wire.put_u32_le(mut payload, 4u64, 1.0f32.to_bits())
                     wire.put_u64_le(mut payload, 8u64, 0u64)
                     wire.put_u64_le(mut payload, 16u64, entity_id)
-                    let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_APPLY_DAMAGE, 1u16, payload)
+                    if !try_push_cmd(mut core, cmd_ring, wire.CMD_APPLY_DAMAGE, 1u16, payload, "AttackEntity") {
+                        all_ok = false
+                    }
                 }
             },
         }
         i += 1u64
     }
+    all_ok
 }
 
 // ---------------------------------------------------------------------------
