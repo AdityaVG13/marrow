@@ -45,8 +45,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Pure Java 8 standalone test suite for {@link McptLowerer}.
@@ -381,6 +384,14 @@ public final class McptLowererTest {
         public static Object cachedLazyValue2;
         public static Object cachedLazyFieldValue;
         public static Object cachedInstanceFieldValue;
+        public static volatile Runnable getTypeHook;
+
+        public static void onGetTypeHook() {
+            Runnable r = getTypeHook;
+            if (r != null) {
+                r.run();
+            }
+        }
 
         private static final Map<Object, Object> OBJECT_POOL = new HashMap<Object, Object>();
         private static final List<int[]> INT_ARRAY_POOL = new ArrayList<int[]>();
@@ -402,6 +413,7 @@ public final class McptLowererTest {
             cachedLazyValue2 = null;
             cachedLazyFieldValue = null;
             cachedInstanceFieldValue = null;
+            getTypeHook = null;
             throwOnLazy = false;
             OBJECT_POOL.clear();
             INT_ARRAY_POOL.clear();
@@ -1116,8 +1128,9 @@ public final class McptLowererTest {
 
         Field renderer = cls.getField("marrow$cachedRenderer");
         check(renderer.getType() == Object.class, "cachedRenderer type Object");
-        check(renderer.isSynthetic() && Modifier.isPublic(renderer.getModifiers()) && Modifier.isTransient(renderer.getModifiers()),
-            "cachedRenderer is public transient synthetic");
+        check(renderer.isSynthetic() && Modifier.isPublic(renderer.getModifiers())
+                && Modifier.isTransient(renderer.getModifiers()) && Modifier.isVolatile(renderer.getModifiers()),
+            "cachedRenderer is public volatile transient synthetic");
         check(renderer.get(inst) == null, "cachedRenderer initially null");
         Object handle = new Object();
         renderer.set(inst, handle);
@@ -1125,8 +1138,9 @@ public final class McptLowererTest {
 
         Field epoch = cls.getField("marrow$rendererEpoch");
         check(epoch.getType() == int.class, "rendererEpoch type int");
-        check(epoch.isSynthetic() && Modifier.isPublic(epoch.getModifiers()) && Modifier.isTransient(epoch.getModifiers()),
-            "rendererEpoch is public transient synthetic");
+        check(epoch.isSynthetic() && Modifier.isPublic(epoch.getModifiers())
+                && Modifier.isTransient(epoch.getModifiers()) && Modifier.isVolatile(epoch.getModifiers()),
+            "rendererEpoch is public volatile transient synthetic");
         checkEq(Integer.valueOf(0), Integer.valueOf(epoch.getInt(inst)), "rendererEpoch initially 0");
         epoch.setInt(inst, 7);
         checkEq(Integer.valueOf(7), Integer.valueOf(epoch.getInt(inst)), "rendererEpoch round-trip");
@@ -1770,10 +1784,26 @@ public final class McptLowererTest {
                             McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
                             PatchKind.REPLACE_FIELD_TABLE)
                     )));
+                    String erd26 = "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
+                    String berd26 = "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher";
+                    String et26 = "net/minecraft/world/entity/EntityType";
+                    String bet26 = "net/minecraft/world/level/block/entity/BlockEntityType";
+                    byte[] erd26Raw = readJarEntry(jf, erd26 + ".class");
+                    McptLowerer lowRend26Unknown = McptLowerer.compile(
+                        MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), rend26, new HostDiagRing());
+                    check(lowRend26Unknown.transform(erd26, erd26Raw) == null,
+                        "real 26.1.2 ERD keeps original lookup when EntityType layout is unknown");
                     McptLowerer lowRend26 = McptLowerer.compile(
                         MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), rend26, new HostDiagRing());
-                    String erd26 = "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
-                    byte[] erd26Patched = lowRend26.transform(erd26, readJarEntry(jf, erd26 + ".class"));
+                    byte[] et26Patched = lowRend26.transform(et26, readJarEntry(jf, et26 + ".class"));
+                    check(et26Patched != null, "real 26.1.2 EntityType patched");
+                    check(lowRend26.transform(et26, et26Patched) == null, "real 26.1.2 EntityType patch is idempotent");
+                    verify25WithJarFallback(et26Patched, "real 26.1.2 EntityType", jar26);
+                    byte[] bet26Patched = lowRend26.transform(bet26, readJarEntry(jf, bet26 + ".class"));
+                    check(bet26Patched != null, "real 26.1.2 BlockEntityType patched");
+                    check(lowRend26.transform(bet26, bet26Patched) == null, "real 26.1.2 BlockEntityType patch is idempotent");
+                    verify25WithJarFallback(bet26Patched, "real 26.1.2 BlockEntityType", jar26);
+                    byte[] erd26Patched = lowRend26.transform(erd26, erd26Raw);
                     check(erd26Patched != null, "real 26.1.2 EntityRenderDispatcher patched");
                     check(methodInvokesStaticDesc(erd26Patched, "getRenderer",
                             "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
@@ -1789,7 +1819,6 @@ public final class McptLowererTest {
                         "real 26.1.2 EntityRenderDispatcher patch is idempotent");
                     verify25WithJarFallback(erd26Patched, "real 26.1.2 EntityRenderDispatcher", jar26);
 
-                    String berd26 = "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher";
                     byte[] berd26Patched = lowRend26.transform(berd26, readJarEntry(jf, berd26 + ".class"));
                     check(berd26Patched != null, "real 26.1.2 BlockEntityRenderDispatcher patched");
                     check(methodInvokesStatic(berd26Patched, "getRenderer", berd26, "marrow$getRenderer$0"),
@@ -1836,9 +1865,10 @@ public final class McptLowererTest {
                             MC_1_21_1, MC_1_21_1, 100,
                             McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
                             PatchKind.REPLACE_FIELD_TABLE))));
-                    byte[] dtePatched = McptLowerer.compile(MC_1_21_1, false, true, mv21, t21, new HostDiagRing())
-                        .transform("dte", dteRaw);
+                    McptLowerer low21Dte = McptLowerer.compile(MC_1_21_1, false, true, mv21, t21, new HostDiagRing());
+                    byte[] dtePatched = low21Dte.transform("dte", dteRaw);
                     check(dtePatched != null, "real 1.21.1 dte patched with reader-wired REPLACE_FIELD_TABLE");
+                    check(low21Dte.transform("dte", dtePatched) == null, "real 1.21.1 dte patch is idempotent");
                     String latin = new String(dtePatched, StandardCharsets.ISO_8859_1);
                     check(latin.contains("installCompactNeighbours") && latin.contains("lookupNeighbour")
                             && latin.contains("marrow$matrix") && latin.contains("marrow$stateIdx"),
@@ -1917,7 +1947,19 @@ public final class McptLowererTest {
                     check(low21Full.transform("azx", azxPatched) == null, "real 1.21.1 azx patch is idempotent");
                     verify25WithJarFallback(azxPatched, "real 1.21.1 azx", jar21);
 
-                    byte[] gkhPatched = low21Full.transform("gkh", readJarEntry(jf, "gkh.class"));
+                    byte[] gkhRaw = readJarEntry(jf, "gkh.class");
+                    check(McptLowerer.compile(MC_1_21_1, false, true, mv21Full, t21Full, new HostDiagRing())
+                            .transform("gkh", gkhRaw) == null,
+                        "real 1.21.1 gkh keeps original lookup when EntityType layout is unknown");
+                    byte[] bsxPatched = low21Full.transform("bsx", readJarEntry(jf, "bsx.class"));
+                    check(bsxPatched != null, "real 1.21.1 EntityType patched");
+                    check(low21Full.transform("bsx", bsxPatched) == null, "real 1.21.1 EntityType patch is idempotent");
+                    verify25WithJarFallback(bsxPatched, "real 1.21.1 EntityType", jar21);
+                    byte[] dqjPatched = low21Full.transform("dqj", readJarEntry(jf, "dqj.class"));
+                    check(dqjPatched != null, "real 1.21.1 BlockEntityType patched");
+                    check(low21Full.transform("dqj", dqjPatched) == null, "real 1.21.1 BlockEntityType patch is idempotent");
+                    verify25WithJarFallback(dqjPatched, "real 1.21.1 BlockEntityType", jar21);
+                    byte[] gkhPatched = low21Full.transform("gkh", gkhRaw);
                     check(gkhPatched != null, "real 1.21.1 gkh patched");
                     check(methodInvokesStaticDesc(gkhPatched, "a", "(Lbsr;)Lgki;",
                             "gkh", "marrow$getRenderer$0", "(Ljava/util/Map;Lbsx;)Ljava/lang/Object;"),
@@ -2160,11 +2202,15 @@ public final class McptLowererTest {
         }
 
         byte[] toBytes() throws IOException {
+            return toBytes(0x0021);
+        }
+
+        byte[] toBytes(int accessFlags) throws IOException {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             DataOutputStream d = new DataOutputStream(out);
             d.writeInt(0xCAFEBABE); d.writeShort(0); d.writeShort(major);
             d.writeShort(nextCp); cpOut.writeTo(d);
-            d.writeShort(0x0021); d.writeShort(thisClass); d.writeShort(superClass);
+            d.writeShort(accessFlags); d.writeShort(thisClass); d.writeShort(superClass);
             d.writeShort(0);
             d.writeShort(fields.size());
             for (byte[] f : fields) {
@@ -3858,6 +3904,13 @@ public final class McptLowererTest {
         byte[] raw = cb.toBytes();
         byte[] patched = lowerer.transform(obfSh, raw);
         check(patched != null, "fake/Sh121 patched");
+        check(lowerer.transform(obfSh, patched) == null, "fake/Sh121 inline patch is idempotent");
+        checkEq(1, countMethodInvokesStaticDesc(patched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "1.21.1 setValue has single 4-arg inline lookupNeighbour");
+        checkEq(1, countMethodInvokesStaticDesc(patched, "b", obfSetDesc, vesselRt, "lookupNeighbour",
+                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+            "1.21.1 trySetValue has single 4-arg inline lookupNeighbour");
         verify25(patched, "fake/Sh121 inline", Collections.singletonMap(obfProp, propBytes));
         check(methodInvokesStaticDesc(patched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
                 "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
@@ -3917,21 +3970,73 @@ public final class McptLowererTest {
             VesselRuntime.clearInstalledStateFallbackForTest();
         }
 
-        // Conflicting existing marrow$matrix field falls back to 3-arg lookupNeighbour without error.
+        // Conflicting existing marrow$matrix field declines the entire StateHolder group.
         MiniClassBuilder conflictCb = new MiniClassBuilder(52, obfSh);
         conflictCb.addField(0x0012, "marrow$matrix", "Ljava/lang/String;");
         conflictCb.addMethod(0x0001, "a", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
         conflictCb.addMethod(0x0001, "a", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
         conflictCb.addMethod(0x0001, "b", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
-        byte[] conflictPatched = lowerer.transform(obfSh, conflictCb.toBytes());
-        check(conflictPatched != null, "conflicting marrow$matrix still patches via 3-arg fallback");
-        verify25(conflictPatched, "fake/Sh121 conflict", Collections.singletonMap(obfProp, propBytes));
-        check(!methodInvokesStaticDesc(conflictPatched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
-                "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
-            "conflicting marrow$matrix does not emit 4-arg inline lookupNeighbour");
-        check(methodInvokesStaticDesc(conflictPatched, "a", obfSetDesc, vesselRt, "lookupNeighbour",
-                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
-            "conflicting marrow$matrix retains 3-arg lookupNeighbour");
+        HostDiagRing conflictDiag = new HostDiagRing();
+        check(McptLowerer.compile(MC_1_21_1, false, true, sym, table, conflictDiag)
+                .transform(obfSh, conflictCb.toBytes()) == null,
+            "conflicting marrow$matrix declines whole StateHolder group");
+        check(hasDiag(conflictDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "conflicting marrow$matrix logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // Predeclared plain (non-volatile) marrow$matrix + marrow$stateIdx declines the whole group
+        // so neither inline reads nor the reflective binder can reuse an unsafe pair.
+        MiniClassBuilder plainPairCb = new MiniClassBuilder(52, obfSh);
+        plainPairCb.addField(0x0001, "marrow$matrix", "Ljava/lang/Object;");
+        plainPairCb.addField(0x0001, "marrow$stateIdx", "I");
+        plainPairCb.addMethod(0x0001, "a", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        plainPairCb.addMethod(0x0001, "a", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        plainPairCb.addMethod(0x0001, "b", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        HostDiagRing plainDiag = new HostDiagRing();
+        check(McptLowerer.compile(MC_1_21_1, false, true, sym, table, plainDiag)
+                .transform(obfSh, plainPairCb.toBytes()) == null,
+            "plain non-volatile marrow$matrix pair declines whole group");
+        check(hasDiag(plainDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "plain non-volatile marrow$matrix pair logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // Explicit reader lookupNeighbour + populateNeighbours also declines on plain matrix pair,
+        // while preserving unrelated hooks on the same class.
+        PatchTable withExplicitAndUnrel = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "setValue", setValDesc,
+                vesselRt, "lookupNeighbour", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_1_21_1, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "marrow$unrelated", "I", "", "", "",
+                MC_1_21_1, MC_1_21_1, 120, McptPatchReader.FLAG_NONE, PatchKind.INJECT_CACHED_FIELD)
+        )));
+        McptLowerer explLow = McptLowerer.compile(MC_1_21_1, false, true, sym, withExplicitAndUnrel, new HostDiagRing());
+        byte[] plainWithUnrel = explLow.transform(obfSh, plainPairCb.toBytes());
+        check(plainWithUnrel != null, "unrelated field still injected when plain matrix group declined");
+        String plainLatin = new String(plainWithUnrel, StandardCharsets.ISO_8859_1);
+        check(!plainLatin.contains("installCompactNeighbours") && !plainLatin.contains("lookupNeighbour")
+                && plainLatin.contains("marrow$unrelated"),
+            "declined plain matrix group omits both writer and reader lookupNeighbour while keeping unrelated field");
+
+        // Predeclared public volatile marrow$matrix + public int marrow$stateIdx is reused and idempotent.
+        MiniClassBuilder volPairCb = new MiniClassBuilder(52, obfSh);
+        volPairCb.addField(0x0041, "marrow$matrix", "Ljava/lang/Object;");
+        volPairCb.addField(0x0001, "marrow$stateIdx", "I");
+        volPairCb.addMethod(0x0001, "a", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        volPairCb.addMethod(0x0001, "a", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        volPairCb.addMethod(0x0001, "b", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        byte[] volPatched = lowerer.transform(obfSh, volPairCb.toBytes());
+        check(volPatched != null, "predeclared volatile marrow$matrix pair accepted");
+        verify25(volPatched, "fake/Sh121 vol reuse", Collections.singletonMap(obfProp, propBytes));
+        check(lowerer.transform(obfSh, volPatched) == null, "predeclared volatile marrow$matrix pair is idempotent");
+        // Explicit lookupNeighbour group is also idempotent on repeat.
+        byte[] explPatched = explLow.transform(obfSh, raw);
+        check(explPatched != null && explLow.transform(obfSh, explPatched) == null,
+            "explicit lookupNeighbour 1.21.1 group is idempotent");
     }
 
     private static void testDataFixersLazyClinit121And26() throws Exception {
@@ -4051,6 +4156,59 @@ public final class McptLowererTest {
             check(c3.getMethod("a").invoke(null) != null, "1.21.1 getDataFixer works after direct createFixerUpper");
             checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "1.21.1 getDataFixer reuses direct build");
 
+            // Stale-supplier race across reset: waiter blocked before DFU_LOCK reuses stored singleton.
+            VesselRuntime.resetLazyDataFixerForTest();
+            TestVesselRuntime.reset();
+            final Class<?> c4 = Class.forName("fake.Df121", true, isolatedBundleLoader(b1));
+            final Method getA4 = c4.getMethod("a");
+            Field dfuLockField = VesselRuntime.class.getDeclaredField("DFU_LOCK");
+            dfuLockField.setAccessible(true);
+            Object dfuLock = dfuLockField.get(null);
+            final CountDownLatch waiterStarted = new CountDownLatch(1);
+            final AtomicReference<Object> waiterFixer = new AtomicReference<Object>();
+            final AtomicReference<Throwable> waiterErr = new AtomicReference<Throwable>();
+            Thread waiter = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    waiterStarted.countDown();
+                    try {
+                        waiterFixer.set(getA4.invoke(null));
+                    } catch (Throwable t) {
+                        waiterErr.set(t);
+                    }
+                }
+            }, "mcpt-dfu-reset-waiter");
+            Object mainFixer;
+            synchronized (dfuLock) {
+                waiter.start();
+                check(waiterStarted.await(10L, TimeUnit.SECONDS), "1.21.1 DFU waiter started");
+                awaitThreadBlocked(waiter, "1.21.1 DFU waiter");
+                mainFixer = getA4.invoke(null);
+                VesselRuntime.resetLazyDataFixerForTest();
+            }
+            waiter.join(10000L);
+            check(waiterErr.get() == null, "1.21.1 DFU waiter zero errors");
+            check(mainFixer != null && waiterFixer.get() == mainFixer,
+                "1.21.1 DFU waiter reuses stored singleton across reset");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(),
+                "1.21.1 DFU built once across concurrent reset race");
+            // Direct replay of marrow$dfuSupply after reset also reuses stored DATA_FIXER field.
+            final Method supply4 = c4.getDeclaredMethod("marrow$dfuSupply");
+            supply4.setAccessible(true);
+            Object replayed = VesselRuntime.getOrCreateLazy(new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    try {
+                        return supply4.invoke(null);
+                    } catch (Exception ex) {
+                        throw new RuntimeException(ex);
+                    }
+                }
+            });
+            check(replayed != null, "1.21.1 marrow$dfuSupply replay returns stored result");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(),
+                "1.21.1 marrow$dfuSupply replay does not rebuild after reset");
+
             // 2. 26.1.2 mode: <clinit> builds DATA_FIXER and FILE_FIXER inline.
             MiniClassBuilder df26Cb = new MiniClassBuilder(52, mojangDf);
             df26Cb.addField(0x001A, "SAME", "Ljava/lang/String;");
@@ -4117,6 +4275,25 @@ public final class McptLowererTest {
             Object d2 = cd2.getMethod("getDataFixer").invoke(null);
             check(f2 != null && d2 != null, "26.1.2 getFileFixer-first initializes both non-null");
             checkEq(1, TestVesselRuntime.eagerBuildCalls.get(), "26.1.2 getFileFixer-first builds once");
+            // Direct replay of 26.1.2 marrow$dfuSupply after reset reuses stored fields without rebuilding.
+            VesselRuntime.resetLazyDataFixerForTest();
+            final Method supply26 = cd2.getDeclaredMethod("marrow$dfuSupply");
+            supply26.setAccessible(true);
+            Object replayed26 = VesselRuntime.getOrCreateLazy(new Supplier<Object>() {
+                @Override
+                public Object get() {
+                    try {
+                        return supply26.invoke(null);
+                    } catch (Exception ex) {
+                        throw new RuntimeException(ex);
+                    }
+                }
+            });
+            check(replayed26 != null && cd2.getMethod("getDataFixer").invoke(null) == d2
+                    && cd2.getMethod("getFileFixer").invoke(null) == f2,
+                "26.1.2 marrow$dfuSupply replay preserves DATA_FIXER and FILE_FIXER");
+            checkEq(1, TestVesselRuntime.eagerBuildCalls.get(),
+                "26.1.2 marrow$dfuSupply replay does not rebuild after reset");
         } finally {
             VesselRuntime.resetLazyDataFixerForTest();
             TestVesselRuntime.reset();
@@ -4269,17 +4446,33 @@ public final class McptLowererTest {
         check(getBeRend.invoke(berd, furnaceBe) == null, "BERD absent hit returns null");
         checkEq(2, beGets.get(), "BERD absent hit skips Map.get");
 
-        // 3. Explicit NULL_RENDERER_SENTINEL returns null without calling Map.get.
-        betCls.getField("marrow$cachedRenderer").set(sentinelType, VesselRuntime.NULL_RENDERER_SENTINEL);
-        betCls.getField("marrow$rendererEpoch").setInt(sentinelType, VesselRuntime.currentRendererEpoch());
-        check(getBeRend.invoke(berd, sentinelBe) == null, "NULL_RENDERER_SENTINEL unwraps to null");
-        checkEq(2, beGets.get(), "NULL_RENDERER_SENTINEL hit skips Map.get");
+        // 3. Explicit NULL_RENDERER_SENTINEL wrapped in RendererCacheEntry (and raw null) returns null without Map.get.
+        int curEp = VesselRuntime.currentRendererEpoch();
+        Field betCacheField = betCls.getField("marrow$cachedRenderer");
+        Field betEpochField = betCls.getField("marrow$rendererEpoch");
+        check(Modifier.isVolatile(betCacheField.getModifiers()) && Modifier.isVolatile(betEpochField.getModifiers()),
+            "injected BET renderer cache fields are volatile");
+        betCacheField.set(sentinelType, new VesselRuntime.RendererCacheEntry(beMap, curEp, VesselRuntime.NULL_RENDERER_SENTINEL));
+        betEpochField.setInt(sentinelType, curEp);
+        check(getBeRend.invoke(berd, sentinelBe) == null, "NULL_RENDERER_SENTINEL entry unwraps to null");
+        checkEq(2, beGets.get(), "NULL_RENDERER_SENTINEL entry hit skips Map.get");
+        betCacheField.set(sentinelType, new VesselRuntime.RendererCacheEntry(beMap, curEp, null));
+        check(getBeRend.invoke(berd, sentinelBe) == null, "raw null RendererCacheEntry returns null");
+        checkEq(2, beGets.get(), "raw null RendererCacheEntry hit skips Map.get");
+        // Entry bound to a different Map at the same epoch misses and refreshes from beMap.
+        betCacheField.set(sentinelType, new VesselRuntime.RendererCacheEntry(new HashMap<Object, Object>(), curEp, null));
+        check(getBeRend.invoke(berd, sentinelBe) == chestRenderer, "different map identity at same epoch misses");
+        checkEq(3, beGets.get(), "different map identity triggers Map.get");
+        // Raw un-wrapped NULL_RENDERER_SENTINEL does not match a map-bound lookup or leak out.
+        betCacheField.set(sentinelType, VesselRuntime.NULL_RENDERER_SENTINEL);
+        check(getBeRend.invoke(berd, sentinelBe) == chestRenderer, "raw unwrapped sentinel misses and refreshes");
+        checkEq(4, beGets.get(), "raw unwrapped sentinel triggers Map.get");
 
         // 4. Epoch bump invalidates cache.
         beMap.put(chestType, chestRenderer2);
         VesselRuntime.bumpRendererEpoch();
         check(getBeRend.invoke(berd, chestBe) == chestRenderer2, "epoch bump refreshes chestRenderer");
-        checkEq(3, beGets.get(), "epoch bump triggers single Map.get");
+        checkEq(5, beGets.get(), "epoch bump triggers single Map.get");
 
         // 5. Null map throws NPE (vanilla parity) and does not poison epoch.
         Object uncachedType = betCls.getDeclaredConstructor().newInstance();
@@ -4334,6 +4527,181 @@ public final class McptLowererTest {
             "missing INJECT_CACHED_FIELD falls back to getEntityRendererCached");
         check(!new String(erdFallback, StandardCharsets.ISO_8859_1).contains("marrow$getRenderer$"),
             "missing INJECT_CACHED_FIELD does not emit inline bridge");
+
+        // 8. Reload race paused after getfield renderers (inside getType) cannot cache old map under new map.
+        byte[] pausingBeBytes = buildPausingTypeHolderClass(obfBe, obfBet, "r");
+        Map<String, byte[]> raceBundle = new HashMap<String, byte[]>(bundle);
+        raceBundle.put(obfBe, pausingBeBytes);
+        verify25(berdPatched, "fake/BERD race", raceBundle);
+        ClassLoader raceCl = isolatedBundleLoader(raceBundle);
+        Class<?> rBetCls = raceCl.loadClass("fake.BET");
+        Class<?> rBeCls = raceCl.loadClass("fake.BE");
+        Class<?> rBerCls = raceCl.loadClass("fake.BER");
+        Class<?> rBerdCls = raceCl.loadClass("fake.BERD");
+        Object rType = rBetCls.getDeclaredConstructor().newInstance();
+        Object rBe = rBeCls.getConstructor(rBetCls).newInstance(rType);
+        Object oldR = rBerCls.getDeclaredConstructor().newInstance();
+        Object newR = rBerCls.getDeclaredConstructor().newInstance();
+        Map<Object, Object> oldMap = new HashMap<Object, Object>();
+        oldMap.put(rType, oldR);
+        final AtomicInteger newMapGets = new AtomicInteger();
+        Map<Object, Object> newMap = new HashMap<Object, Object>() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Object get(Object key) {
+                newMapGets.incrementAndGet();
+                return super.get(key);
+            }
+        };
+        newMap.put(rType, newR);
+        final Object rBerd = rBerdCls.getConstructor(Map.class).newInstance(oldMap);
+        Field dispMapField = rBerdCls.getDeclaredField("d");
+        dispMapField.setAccessible(true);
+        final Method rGet = rBerdCls.getMethod("a", rBeCls);
+        final CountDownLatch pausedAfterGetfield = new CountDownLatch(1);
+        final CountDownLatch resumeGetType = new CountDownLatch(1);
+        final AtomicReference<Object> staleResult = new AtomicReference<Object>();
+        final AtomicReference<Throwable> staleErr = new AtomicReference<Throwable>();
+        TestVesselRuntime.reset();
+        TestVesselRuntime.getTypeHook = new Runnable() {
+            @Override
+            public void run() {
+                TestVesselRuntime.getTypeHook = null;
+                pausedAfterGetfield.countDown();
+                try {
+                    resumeGetType.await(10L, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        try {
+            Thread staleThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        staleResult.set(rGet.invoke(rBerd, rBe));
+                    } catch (Throwable t) {
+                        staleErr.set(t);
+                    }
+                }
+            }, "mcpt-renderer-reload-race");
+            staleThread.start();
+            check(pausedAfterGetfield.await(10L, TimeUnit.SECONDS), "stale lookup paused after getfield renderers");
+            dispMapField.set(rBerd, newMap);
+            VesselRuntime.bumpRendererEpoch();
+            resumeGetType.countDown();
+            staleThread.join(10000L);
+            check(staleErr.get() == null, "stale lookup zero errors");
+            check(staleResult.get() == oldR, "stale lookup saw its pre-reload oldMap entry");
+            check(rGet.invoke(rBerd, rBe) == newR, "post-reload lookup sees newR, not stale oldR");
+            checkEq(1, newMapGets.get(), "post-reload lookup queried newMap once");
+            check(rGet.invoke(rBerd, rBe) == newR, "second post-reload lookup hits newMap entry");
+            checkEq(1, newMapGets.get(), "second post-reload lookup skipped newMap");
+        } finally {
+            TestVesselRuntime.reset();
+        }
+
+        // 9. Unknown or incompatible type field layouts keep original vanilla Map.get (no linkage error).
+        HostDiagRing unknownDiag = new HostDiagRing();
+        McptLowerer unknownLow = McptLowerer.compile(MC_1_21_1, false, true, sym, fullPt, unknownDiag);
+        check(unknownLow.transform(obfBerd, berdRaw) == null,
+            "dispatcher keeps vanilla lookup when type layout is unknown");
+        check(hasDiag(unknownDiag, McptLowerer.DIAG_RENDERER_CACHE_UNVERIFIED),
+            "unknown type layout logs DIAG_RENDERER_CACHE_UNVERIFIED");
+
+        // Incompatible variants: static epoch, non-volatile epoch, non-volatile ref, static ref, private ref, interface.
+        int[][] badCases = new int[][] {
+            { 0x0009, 0 }, // public static int marrow$rendererEpoch
+            { 0x0001, 0 }, // public int marrow$rendererEpoch (non-volatile)
+            { 0x0001, 1 }, // public Object marrow$cachedRenderer (non-volatile)
+            { 0x0049, 1 }, // public static volatile Object marrow$cachedRenderer
+            { 0x0042, 1 }, // private volatile Object marrow$cachedRenderer
+            { 0x0000, 2 }  // interface type
+        };
+        for (int ci = 0; ci < badCases.length; ci++) {
+            MiniClassBuilder badBetCb = new MiniClassBuilder(52, obfBet);
+            byte[] badBetRaw;
+            if (badCases[ci][1] == 0) {
+                addDefaultCtor(badBetCb, "java/lang/Object");
+                badBetCb.addField(badCases[ci][0], "marrow$rendererEpoch", "I");
+                badBetRaw = badBetCb.toBytes();
+            } else if (badCases[ci][1] == 1) {
+                addDefaultCtor(badBetCb, "java/lang/Object");
+                badBetCb.addField(badCases[ci][0], "marrow$cachedRenderer", "Ljava/lang/Object;");
+                badBetRaw = badBetCb.toBytes();
+            } else {
+                badBetRaw = badBetCb.toBytes(0x0601);
+            }
+            HostDiagRing badDiag = new HostDiagRing();
+            McptLowerer badLow = McptLowerer.compile(MC_1_21_1, false, true, sym, fullPt, badDiag);
+            check(badLow.transform(obfBet, badBetRaw) == null, "bad BET layout case " + ci + " skipped");
+            check(badLow.transform(obfBerd, berdRaw) == null, "bad BET layout case " + ci + " keeps vanilla BERD");
+            check(hasDiag(badDiag, McptLowerer.DIAG_RENDERER_CACHE_UNVERIFIED), "bad BET layout case " + ci + " logged");
+        }
+
+        // Execute static-epoch BET + unpatched BERD to verify vanilla Map.get works without IncompatibleClassChangeError.
+        MiniClassBuilder staticEpCb = new MiniClassBuilder(52, obfBet);
+        addDefaultCtor(staticEpCb, "java/lang/Object");
+        staticEpCb.addField(0x0009, "marrow$rendererEpoch", "I");
+        byte[] staticEpRaw = staticEpCb.toBytes();
+        McptLowerer staticEpLow = McptLowerer.compile(MC_1_21_1, false, true, sym, fullPt, new HostDiagRing());
+        byte[] staticBetOut = staticEpLow.transform(obfBet, staticEpRaw);
+        byte[] staticBerdOut = staticEpLow.transform(obfBerd, berdRaw);
+        check(staticBetOut == null && staticBerdOut == null, "static-epoch BET leaves both type and BERD unchanged");
+        Map<String, byte[]> staticBundle = new HashMap<String, byte[]>(bundle);
+        staticBundle.put(obfBet, staticEpRaw);
+        staticBundle.put(obfBerd, berdRaw);
+        ClassLoader staticCl = isolatedBundleLoader(staticBundle);
+        Class<?> sBetCls = staticCl.loadClass("fake.BET");
+        Class<?> sBeCls = staticCl.loadClass("fake.BE");
+        Class<?> sBerCls = staticCl.loadClass("fake.BER");
+        Class<?> sBerdCls = staticCl.loadClass("fake.BERD");
+        Object sType = sBetCls.getDeclaredConstructor().newInstance();
+        Object sBe = sBeCls.getConstructor(sBetCls).newInstance(sType);
+        Object sRend = sBerCls.getDeclaredConstructor().newInstance();
+        final AtomicInteger sGets = new AtomicInteger();
+        Map<Object, Object> sMap = new HashMap<Object, Object>() {
+            private static final long serialVersionUID = 1L;
+            @Override
+            public Object get(Object key) {
+                sGets.incrementAndGet();
+                return super.get(key);
+            }
+        };
+        sMap.put(sType, sRend);
+        Object sBerd = sBerdCls.getConstructor(Map.class).newInstance(sMap);
+        Method sGet = sBerdCls.getMethod("a", sBeCls);
+        check(sGet.invoke(sBerd, sBe) == sRend, "static-epoch BET call 1 returns renderer");
+        check(sGet.invoke(sBerd, sBe) == sRend, "static-epoch BET call 2 returns renderer");
+        checkEq(2, sGets.get(), "static-epoch BET uses vanilla Map.get on every call");
+
+        // Predeclared valid public volatile pair is accepted and allows dispatcher inlining.
+        MiniClassBuilder preVolCb = new MiniClassBuilder(52, obfBet);
+        addDefaultCtor(preVolCb, "java/lang/Object");
+        preVolCb.addField(0x0041, "marrow$cachedRenderer", "Ljava/lang/Object;");
+        preVolCb.addField(0x0041, "marrow$rendererEpoch", "I");
+        byte[] preVolRaw = preVolCb.toBytes();
+        McptLowerer preVolLow = McptLowerer.compile(MC_1_21_1, false, true, sym, fullPt, new HostDiagRing());
+        check(preVolLow.transform(obfBet, preVolRaw) == null, "predeclared volatile BET needs no rewrite");
+        byte[] preVolBerd = preVolLow.transform(obfBerd, berdRaw);
+        check(preVolBerd != null && methodInvokesStatic(preVolBerd, "a", obfBerd, "marrow$getRenderer$0"),
+            "predeclared volatile BET allows BERD inlining");
+
+        // Conflicting renderer field on BET still allows unrelated INJECT_CACHED_FIELD on BET.
+        PatchTable withExtraPt = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
+                vesselRt, "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$extraTag", "I", "", "", "",
+                MC_1_21_1, MC_26_1_2, 110, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD)
+        )));
+        byte[] extraOut = McptLowerer.compile(MC_1_21_1, false, true, sym, withExtraPt, new HostDiagRing())
+            .transform(obfBet, staticEpRaw);
+        check(extraOut != null, "unrelated field still injected on BET with static rendererEpoch");
+        String extraLatin = new String(extraOut, StandardCharsets.ISO_8859_1);
+        check(extraLatin.contains("marrow$extraTag") && !extraLatin.contains("marrow$cachedRenderer"),
+            "unrelated field injected without partial marrow$cachedRenderer");
     }
 
     private static void writeU16Op(ByteArrayOutputStream out, int op, int idx) {
@@ -4370,6 +4738,26 @@ public final class McptLowererTest {
         init.write(0xB1);
         cb.addMethod(0x0001, "<init>", "(" + td + ")V", 2, 2, init.toByteArray(), null);
         ByteArrayOutputStream gm = new ByteArrayOutputStream();
+        gm.write(0x2A); writeU16Op(gm, 0xB4, tf); gm.write(0xB0);
+        cb.addMethod(0x0001, getterName, "()" + td, 1, 1, gm.toByteArray(), null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildPausingTypeHolderClass(String internalName, String typeInternal, String getterName)
+            throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        String td = "L" + typeInternal + ";";
+        cb.addField(0x0012, "t", td);
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        int tf = cb.fieldRef(internalName, "t", td);
+        int hookMr = cb.methodRef(RUNTIME_CLASS, "onGetTypeHook", "()V");
+        ByteArrayOutputStream init = new ByteArrayOutputStream();
+        init.write(0x2A); writeU16Op(init, 0xB7, objInit);
+        init.write(0x2A); init.write(0x2B); writeU16Op(init, 0xB5, tf);
+        init.write(0xB1);
+        cb.addMethod(0x0001, "<init>", "(" + td + ")V", 2, 2, init.toByteArray(), null);
+        ByteArrayOutputStream gm = new ByteArrayOutputStream();
+        writeU16Op(gm, 0xB8, hookMr);
         gm.write(0x2A); writeU16Op(gm, 0xB4, tf); gm.write(0xB0);
         cb.addMethod(0x0001, getterName, "()" + td, 1, 1, gm.toByteArray(), null);
         return cb.toBytes();
@@ -4432,6 +4820,12 @@ public final class McptLowererTest {
     private static boolean methodInvokesStaticDesc(
             byte[] b, String targetName, String targetDesc,
             String helperOwner, String helperMethod, String helperDesc) {
+        return countMethodInvokesStaticDesc(b, targetName, targetDesc, helperOwner, helperMethod, helperDesc) > 0;
+    }
+
+    private static int countMethodInvokesStaticDesc(
+            byte[] b, String targetName, String targetDesc,
+            String helperOwner, String helperMethod, String helperDesc) {
         int cpCount = u16(b, 8);
         String[] utf8 = new String[cpCount];
         int[] clsName = new int[cpCount];
@@ -4485,6 +4879,7 @@ public final class McptLowererTest {
                     int codeLen = u32(b, p + 4);
                     int cs = p + 8;
                     int pc = 0;
+                    int count = 0;
                     while (pc < codeLen) {
                         int op = b[cs + pc] & 0xFF;
                         if (op == 0xB8) {
@@ -4493,18 +4888,29 @@ public final class McptLowererTest {
                             String nm = utf8[natName[mrNat[idx]]];
                             String ds = utf8[natDesc[mrNat[idx]]];
                             if (helperOwner.equals(ow) && helperMethod.equals(nm) && helperDesc.equals(ds)) {
-                                return true;
+                                count++;
                             }
                         }
                         pc += insnLen(b, cs, pc, op);
                     }
-                    return false;
+                    return count;
                 }
                 p += al;
             }
         }
-        return false;
+        return 0;
     }
+
+    private static void awaitThreadBlocked(Thread t, String label) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        while (t.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("FAIL: " + label + " timed out waiting for BLOCKED (state=" + t.getState() + ")");
+            }
+            Thread.yield();
+        }
+    }
+
     private static void checkEq(int expected, int actual, String msg) {
         if (expected != actual) {
             throw new AssertionError("FAIL: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
