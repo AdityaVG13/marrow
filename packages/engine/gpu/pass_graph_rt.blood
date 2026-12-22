@@ -425,7 +425,7 @@ pub fn TargetPool.matches_plan(pool: TargetPool, plan: TargetAllocPlan) -> bool 
     while i < 16u64 {
         let bit: u16 = 1u16 << i.to_u16()
         if (plan.main_mask & bit) != 0u16 {
-            if pool.formats[i] != plan.formats[i]
+            if pgr_normalize_colortex_fmt(pool.formats[i]) != pgr_normalize_colortex_fmt(plan.formats[i])
                 || pool.widths[i] != plan.widths[i]
                 || pool.heights[i] != plan.heights[i]
             {
@@ -1022,6 +1022,32 @@ pub fn colortex_format_upload_info(fmt: u16) -> (u32, u32, bool) {
     }
 }
 
+priv fn pgr_normalize_colortex_fmt(fmt: u16) -> u16 {
+    if fmt == 0u16 { glsl.FMT_RGBA8 } else { fmt }
+}
+
+priv fn pgr_collect_written_colortex_mask(passes: Vec<glsl.ShaderPass>) -> u16 {
+    let mask: u16 = 0u16
+    let pi: u64 = 0u64
+    while pi < passes.len() {
+        if passes.get_view(pi) is .Some(pass) {
+            if pass.kind != .Final && pass.kind != .Shadow && pass.kind != .ShadowComp {
+                let count: u8 = if pass.draw_buffer_count > 8u8 { 8u8 } else { pass.draw_buffer_count }
+                let s: u8 = 0u8
+                while s < count {
+                    let slot: i8 = pass.draw_buffers[s.to_u64()]
+                    if slot >= 0i8 && slot <= 15i8 {
+                        mask = mask | (1u16 << slot.to_u16())
+                    }
+                    s += 1u8
+                }
+            }
+        }
+        pi += 1u64
+    }
+    mask
+}
+
 priv fn pgr_clamp_dim(dim: u32) -> u32 {
     if dim > MAX_PASS_TARGET_DIM { MAX_PASS_TARGET_DIM } else { dim }
 }
@@ -1056,19 +1082,20 @@ priv fn pgr_tex_bytes(w: u32, h: u32, bpp: u64) -> u64 {
 /// Computes the exact lazy render-target allocation plan and base-level VRAM estimate for
 /// `graph` at viewport dimensions `(view_w, view_h)`.
 ///
-/// Allocates `main` `colortex` textures strictly for `graph.used_colortex_mask`, `alt`
-/// ping-pong textures strictly for `graph.any_flipped_mask & graph.used_colortex_mask`,
-/// `depthtex0..2` strictly for `graph.used_depth_mask & 0x07`, and `shadowtex0..1` /
-/// `shadowcolor0..1` strictly when `graph.used_shadow_mask != 0`. Applies `size.buffer.colortexN`
-/// overrides from `graph.props.buffer_sizes`. Returns an empty plan when `view_w == 0` or
-/// `view_h == 0`.
+/// Allocates `main` `colortex` textures for `graph.used_colortex_mask` unioned with every
+/// active non-shadow, non-final pass `draw_buffers` slot (`0..=15`), `alt` ping-pong textures
+/// strictly for `graph.any_flipped_mask & main_mask`, `depthtex0..2` strictly for
+/// `graph.used_depth_mask & 0x07`, and `shadowtex0..1` / `shadowcolor0..1` strictly when
+/// `graph.used_shadow_mask != 0`. Applies `size.buffer.colortexN` overrides from
+/// `graph.props.buffer_sizes`. Returns an empty plan when `view_w == 0` or `view_h == 0`.
 pub fn compute_allocation_plan(
     graph: glsl.CompiledPassGraph,
     view_w: u32,
     view_h: u32,
 ) -> TargetAllocPlan {
+    let used_mask: u16 = graph.used_colortex_mask | pgr_collect_written_colortex_mask(graph.passes)
     pgr_compute_plan_raw(
-        graph.used_colortex_mask,
+        used_mask,
         graph.any_flipped_mask,
         graph.used_depth_mask,
         graph.used_shadow_mask,
@@ -1114,8 +1141,7 @@ priv fn pgr_compute_plan_raw(
     let abs_h: [u32; 16] = [0u32; 16]
     let i: u64 = 0u64
     while i < 16u64 {
-        let raw_fmt: u16 = colortex_formats[i]
-        plan.formats[i] = if raw_fmt == 0u16 { glsl.FMT_RGBA8 } else { raw_fmt }
+        plan.formats[i] = pgr_normalize_colortex_fmt(colortex_formats[i])
         plan.scales[i] = (1.0f32, 1.0f32)
         plan.is_relative[i] = true
         i += 1u64
@@ -1374,11 +1400,12 @@ pub fn resolve_graph_bindings(graph: glsl.CompiledPassGraph) -> Vec<PassBindingP
 }
 
 priv fn pgr_create_color_tex(w: u32, h: u32, internal_fmt: u16) -> u32 needs { gl_api.GlDispatch } {
-    let tr: (u32, u32, i32) = gl_format_transfer(internal_fmt)
+    let norm_fmt: u16 = pgr_normalize_colortex_fmt(internal_fmt)
+    let tr: (u32, u32, i32) = gl_format_transfer(norm_fmt)
     gl_api.GlDispatch.create_tex2d(
         w.to_i32(),
         h.to_i32(),
-        internal_fmt.to_u32(),
+        norm_fmt.to_u32(),
         tr.0,
         tr.1,
         tr.2,
@@ -1508,7 +1535,7 @@ pub fn ensure_gbuffer_alloc_plan(mut plan: TargetAllocPlan) {
         plan.vram_bytes = std.u64.saturating_add(plan.vram_bytes, added_depth)
     }
     if plan.main_mask == 0u16 {
-        let fmt: u16 = if plan.formats[0u64] == 0u16 { glsl.FMT_RGBA8 } else { plan.formats[0u64] }
+        let fmt: u16 = pgr_normalize_colortex_fmt(plan.formats[0u64])
         plan.main_mask = 1u16
         plan.formats[0u64] = fmt
         plan.scales[0u64] = (1.0f32, 1.0f32)
@@ -1704,7 +1731,7 @@ pub fn TargetPool.allocate_gpu_with_depth_opts(
         if (plan.main_mask & bit) != 0u16 {
             let tw: u32 = plan.widths[i]
             let th: u32 = plan.heights[i]
-            let fmt: u16 = plan.formats[i]
+            let fmt: u16 = pgr_normalize_colortex_fmt(plan.formats[i])
             let mtex: u32 = pgr_create_color_tex(tw, th, fmt)
             if mtex == 0u32 {
                 TargetPool.destroy_gpu(mut pool)
@@ -2014,14 +2041,15 @@ pub fn TargetPool.blit_colortex_to_fbo(
     true
 }
 
-/// Clears allocated auxiliary color buffers `colortex1..15` (skipping any bit in
-/// `skip_mask`) using `specs`. When `force_all` is `true` (for the first frame after
-/// allocation or resize), clears both `main` and `alt` sides including `colortexNClear = false`
-/// buffers so uninitialized GPU VRAM is never read before `gbuffers_*` hooks run.
-/// On subsequent frames (`force_all = false`), clears both `main` and `alt` sides whenever
-/// `specs[i].clear` is `true` (so flipped partial-viewport or blended buffers never retain
-/// stale pixels from the prior frame) and skips `specs[i].clear = false` buffers so
-/// temporal/TAA history persists. Returns the bitmask of `colortex` indices cleared.
+/// Clears allocated color buffers `colortex0..15` (skipping any bit set in `skip_mask`,
+/// such as bit `0` when `colortex0` was seeded from the host) using `specs`. When
+/// `force_all` is `true` (for the first frame after allocation or resize), clears both `main`
+/// and `alt` sides including `colortexNClear = false` buffers so uninitialized GPU VRAM is
+/// never read before `gbuffers_*` hooks run. On subsequent frames (`force_all = false`),
+/// clears both `main` and `alt` sides whenever `specs[i].clear` is `true` (so flipped
+/// partial-viewport or blended buffers never retain stale pixels from the prior frame) and
+/// skips `specs[i].clear = false` buffers so temporal/TAA history persists. Returns the
+/// bitmask of `colortex` indices cleared.
 pub fn TargetPool.clear_aux_colortex(
     mut pool: TargetPool,
     specs: [BufferClearSpec; 16],
@@ -2032,7 +2060,7 @@ pub fn TargetPool.clear_aux_colortex(
         return 0u16
     }
     let todo_mask: u16 = 0u16
-    let idx: u8 = 1u8
+    let idx: u8 = 0u8
     while idx < 16u8 {
         let bit: u16 = 1u16 << idx.to_u16()
         let i: u64 = idx.to_u64()
@@ -2050,7 +2078,7 @@ pub fn TargetPool.clear_aux_colortex(
     gl_api.GlDispatch.save_state()
     defer gl_api.GlDispatch.restore_state()
     let cleared_mask: u16 = 0u16
-    idx = 1u8
+    idx = 0u8
     while idx < 16u8 {
         let bit: u16 = 1u16 << idx.to_u16()
         if (todo_mask & bit) != 0u16 {
@@ -5480,7 +5508,7 @@ priv fn pgr_make_alloc_spec(graph: glsl.CompiledPassGraph) -> GraphAllocSpec {
         si += 1u64
     }
     GraphAllocSpec {
-        used_colortex_mask: graph.used_colortex_mask,
+        used_colortex_mask: graph.used_colortex_mask | pgr_collect_written_colortex_mask(graph.passes),
         any_flipped_mask: graph.any_flipped_mask,
         used_depth_mask: graph.used_depth_mask,
         used_shadow_mask: graph.used_shadow_mask,
@@ -7657,6 +7685,13 @@ priv fn pgr_upload_frame_ubos(
     }
 }
 
+priv fn pgr_clear_spec_rgba_eq(a: BufferClearSpec, b: BufferClearSpec) -> bool {
+    a.r.to_bits() == b.r.to_bits()
+        && a.g.to_bits() == b.g.to_bits()
+        && a.b.to_bits() == b.b.to_bits()
+        && a.a.to_bits() == b.a.to_bits()
+}
+
 priv fn pgr_dispatch_single_pass(
     mut rt: PassGraphRuntime,
     pass_idx: u64,
@@ -7707,10 +7742,36 @@ priv fn pgr_dispatch_single_pass(
             let rgba: [f32; 4] = rt.passes[pass_idx].clear_rgba
             gl_api.GlDispatch.clear_color(rgba[0], rgba[1], rgba[2], rgba[3])
             stats.clears_issued += 1u32
+            if phase == .Shadow {
+                if rt.pool.shadowcolor[0u64] != 0u32 {
+                    cleared_shadow_color_mask = cleared_shadow_color_mask | 1u8
+                }
+                if rt.pool.shadowcolor[1u64] != 0u32 {
+                    cleared_shadow_color_mask = cleared_shadow_color_mask | 2u8
+                }
+            } else if !is_final && !bplan.writes_shadow_color {
+                let ov_lim: u8 = if bplan.write_slot_count > 8u8 { 8u8 } else { bplan.write_slot_count }
+                let ov_s: u8 = 0u8
+                while ov_s < ov_lim {
+                    let ob: TargetBinding = bplan.write_targets[ov_s.to_u64()]
+                    if ob.active
+                        && ob.colortex_idx < 16u8
+                        && TargetPool.colortex_tex(rt.pool, ob.colortex_idx, ob.is_alt) != 0u32
+                    {
+                        cleared_color_mask = cleared_color_mask | (1u16 << ob.colortex_idx.to_u16())
+                    }
+                    ov_s += 1u8
+                }
+            }
         }
         if rt.passes[pass_idx].clear_depth_enabled {
             gl_api.GlDispatch.clear_depth(1.0f32)
             stats.clears_issued += 1u32
+            if phase == .Shadow && rt.pool.shadowtex[0u64] != 0u32 {
+                cleared_shadow_depth = true
+            } else if phase == .Gbuffers && rt.pool.depthtex[0u64] != 0u32 {
+                cleared_scene_depth = true
+            }
         }
     } else if !is_final {
         if phase == .Shadow {
@@ -7719,29 +7780,58 @@ priv fn pgr_dispatch_single_pass(
                 cleared_shadow_depth = true
                 stats.clears_issued += 1u32
             }
+            let sc_can_fast: bool = true
             let sc_wants: bool = false
-            let sc_blocked: bool = false
+            let sc_newly: u8 = 0u8
             let sc_rgba: BufferClearSpec = BufferClearSpec.default_shadowcolor()
             let sc_i: u8 = 0u8
             while sc_i < 2u8 {
                 if rt.pool.shadowcolor[sc_i.to_u64()] != 0u32 {
                     let spec: BufferClearSpec = rt.shadowcolor_clear[sc_i.to_u64()]
                     let sbit: u8 = 1u8 << sc_i
-                    if !spec.clear {
-                        sc_blocked = true
-                    } else if (cleared_shadow_color_mask & sbit) == 0u8 {
+                    if !spec.clear || (cleared_shadow_color_mask & sbit) != 0u8 {
+                        sc_can_fast = false
+                    } else {
                         if !sc_wants {
                             sc_rgba = spec
+                        } else if !pgr_clear_spec_rgba_eq(spec, sc_rgba) {
+                            sc_can_fast = false
                         }
                         sc_wants = true
+                        sc_newly = sc_newly | sbit
                     }
                 }
                 sc_i += 1u8
             }
-            if sc_wants && !sc_blocked {
-                gl_api.GlDispatch.clear_color(sc_rgba.r, sc_rgba.g, sc_rgba.b, sc_rgba.a)
-                cleared_shadow_color_mask = cleared_shadow_color_mask | 3u8
-                stats.clears_issued += 1u32
+            if sc_wants {
+                if sc_can_fast {
+                    gl_api.GlDispatch.clear_color(sc_rgba.r, sc_rgba.g, sc_rgba.b, sc_rgba.a)
+                    cleared_shadow_color_mask = cleared_shadow_color_mask | sc_newly
+                    stats.clears_issued += 1u32
+                } else {
+                    let sc_rebound: bool = false
+                    let si: u8 = 0u8
+                    while si < 2u8 {
+                        let sbit: u8 = 1u8 << si
+                        if (sc_newly & sbit) != 0u8 {
+                            let sc_col: [u32; 1] = [rt.pool.shadowcolor[si.to_u64()]]
+                            let sfbo: u32 = gl_api.GlDispatch.create_mrt_fbo(sc_col, 0u32, 0i32)
+                            if sfbo != 0u32 {
+                                let spec: BufferClearSpec = rt.shadowcolor_clear[si.to_u64()]
+                                gl_api.GlDispatch.bind_fbo(sfbo, 0i32, 0i32)
+                                gl_api.GlDispatch.clear_color(spec.r, spec.g, spec.b, spec.a)
+                                gl_api.GlDispatch.delete_fbo(sfbo)
+                                cleared_shadow_color_mask = cleared_shadow_color_mask | sbit
+                                stats.clears_issued += 1u32
+                                sc_rebound = true
+                            }
+                        }
+                        si += 1u8
+                    }
+                    if sc_rebound {
+                        gl_api.GlDispatch.bind_fbo(target_fbo, tw.to_i32(), th.to_i32())
+                    }
+                }
             }
         } else {
             if phase == .Gbuffers && !cleared_scene_depth && rt.pool.depthtex[0] != 0u32 {
@@ -7750,22 +7840,27 @@ priv fn pgr_dispatch_single_pass(
                 stats.clears_issued += 1u32
             }
             if !bplan.writes_shadow_color {
+                let can_fast_clear: bool = true
                 let wants_clear: bool = false
-                let blocked_clear: bool = false
                 let first_spec: BufferClearSpec = BufferClearSpec.default_colortex()
                 let newly_cleared: u16 = 0u16
                 let limit: u8 = if bplan.write_slot_count > 8u8 { 8u8 } else { bplan.write_slot_count }
                 let s: u8 = 0u8
                 while s < limit {
                     let b: TargetBinding = bplan.write_targets[s.to_u64()]
-                    if b.active && b.colortex_idx < 16u8 {
+                    if b.active
+                        && b.colortex_idx < 16u8
+                        && TargetPool.colortex_tex(rt.pool, b.colortex_idx, b.is_alt) != 0u32
+                    {
                         let cbit: u16 = 1u16 << b.colortex_idx.to_u16()
                         let spec: BufferClearSpec = rt.colortex_clear[b.colortex_idx.to_u64()]
-                        if !spec.clear {
-                            blocked_clear = true
-                        } else if (cleared_color_mask & cbit) == 0u16 {
+                        if !spec.clear || (cleared_color_mask & cbit) != 0u16 {
+                            can_fast_clear = false
+                        } else {
                             if !wants_clear {
                                 first_spec = spec
+                            } else if !pgr_clear_spec_rgba_eq(spec, first_spec) {
+                                can_fast_clear = false
                             }
                             wants_clear = true
                             newly_cleared = newly_cleared | cbit
@@ -7773,10 +7868,36 @@ priv fn pgr_dispatch_single_pass(
                     }
                     s += 1u8
                 }
-                if wants_clear && !blocked_clear {
-                    gl_api.GlDispatch.clear_color(first_spec.r, first_spec.g, first_spec.b, first_spec.a)
-                    cleared_color_mask = cleared_color_mask | newly_cleared
-                    stats.clears_issued += 1u32
+                if wants_clear {
+                    if can_fast_clear {
+                        gl_api.GlDispatch.clear_color(first_spec.r, first_spec.g, first_spec.b, first_spec.a)
+                        cleared_color_mask = cleared_color_mask | newly_cleared
+                        stats.clears_issued += 1u32
+                    } else {
+                        let rebound: bool = false
+                        let si: u8 = 0u8
+                        while si < limit {
+                            let b: TargetBinding = bplan.write_targets[si.to_u64()]
+                            if b.active && b.colortex_idx < 16u8 {
+                                let cbit: u16 = 1u16 << b.colortex_idx.to_u16()
+                                if (newly_cleared & cbit) != 0u16 && (cleared_color_mask & cbit) == 0u16 {
+                                    let cfbo: u32 = TargetPool.ensure_colortex_fbo(mut rt.pool, b.colortex_idx, b.is_alt)
+                                    if cfbo != 0u32 {
+                                        let spec: BufferClearSpec = rt.colortex_clear[b.colortex_idx.to_u64()]
+                                        gl_api.GlDispatch.bind_fbo(cfbo, 0i32, 0i32)
+                                        gl_api.GlDispatch.clear_color(spec.r, spec.g, spec.b, spec.a)
+                                        cleared_color_mask = cleared_color_mask | cbit
+                                        stats.clears_issued += 1u32
+                                        rebound = true
+                                    }
+                                }
+                            }
+                            si += 1u8
+                        }
+                        if rebound {
+                            gl_api.GlDispatch.bind_fbo(target_fbo, tw.to_i32(), th.to_i32())
+                        }
+                    }
                 }
             }
         }
@@ -7961,6 +8082,7 @@ pub fn PassGraphRuntime.execute_frame(
 
     let cur_alpha: f32 = frame.alpha_test_ref
     let cleared_color: u16 = 0u16
+    let written_color: u16 = 0u16
     let cleared_sc: u8 = 0u8
     let cleared_sd: bool = false
     let cleared_shd: bool = false
@@ -8020,7 +8142,7 @@ pub fn PassGraphRuntime.execute_frame(
                 did_depth2_blit = true
                 stats.scene_depth_blits += d_blits
             }
-            let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | 1u16, !rt.aux_cleared_once)
+            let aux_cleared: u16 = TargetPool.clear_aux_colortex(mut rt.pool, rt.colortex_clear, cleared_color | written_color | 1u16, !rt.aux_cleared_once)
             cleared_color = cleared_color | aux_cleared
             stats.clears_issued += pgr_popcount_u16(aux_cleared)
             rt.aux_cleared_once = true
@@ -8049,6 +8171,7 @@ pub fn PassGraphRuntime.execute_frame(
             saw_gbuffers = true
         }
 
+        let prev_draws: u32 = stats.fullscreen_draws
         pgr_dispatch_single_pass(
             mut rt,
             idx,
@@ -8065,6 +8188,11 @@ pub fn PassGraphRuntime.execute_frame(
             mut last_rank,
             mut has_last,
         )
+        if stats.fullscreen_draws > prev_draws && rank < 5u8 && !rt.passes[idx].binding_plan.writes_shadow_color {
+            written_color = written_color
+                | rt.passes[idx].binding_plan.write_main_mask
+                | rt.passes[idx].binding_plan.write_alt_mask
+        }
         oi += 1u64
     }
 
