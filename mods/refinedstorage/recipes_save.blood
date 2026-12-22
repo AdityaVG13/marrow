@@ -1385,6 +1385,14 @@ pub const RS_MTLV_SCHEMA_VERSION: u16 = 2u16
 /// cards, and handheld terminal links). Omitted when empty for backward compatibility.
 pub const RS_MTLV_TAG_COMPONENTS: u16 = 19u16
 
+/// Optional additive top-level `MTLV` tag persisting `st.crafter_pattern_metas`
+/// (per-crafter interned `MCP1` pattern `meta_id` rows encoded as packed sequences of
+/// `9` little-endian `u32` values, `36` bytes per row, with trailing all-zero rows omitted).
+///
+/// Omitted when empty or all-zero so older saves remain compatible. Top-level tag `20`
+/// is reserved by `RHK_MTLV_TAG_ABSORBED_RSSF` in `hooks.blood`.
+pub const RS_MTLV_TAG_CRAFTER_PATTERN_METAS: u16 = 21u16
+
 /// Outer `save.WorldSaveEnvelope` schema version written by `encode_rs_live_save`.
 pub const RS_MTLV_ENVELOPE_VERSION: u32 = 2u32
 
@@ -1401,6 +1409,7 @@ pub const RS_LIVE_SAVE_DEFAULT_MAX_BYTES: u32 = 16_777_216u32
 
 priv const RRS_HEADER_BYTES: u64 = 16u64
 priv const RRS_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const RRS_CRAFTER_META_ROW_BYTES: u64 = 36u64
 priv const RRS_ING_FLAG_TAG: u8 = 1u8 << 0u8
 priv const RRS_ING_FLAG_META: u8 = 1u8 << 1u8
 priv const RRS_ING_FLAG_REUSABLE: u8 = 1u8 << 2u8
@@ -2743,8 +2752,9 @@ priv fn rrs_encode_bool_bytes(xs: [bool]) -> Vec<u8> {
 /// `StorageMonitor`, `Detector`, `Relay`, `WirelessTransmitter`, `NetworkTransmitter`,
 /// `NetworkReceiver`, `Constructor`, `Destructor`, `PortableGrid`, all 10 `StorageBlock`
 /// tiers, `NetworkMonitor`, and `MachineCasing`), `SidePortTable` face states, `Phase2State`,
-/// `GridView`, recipes, inventories, held `MRSD1` disks, deltas, plans, telemetry, and all open
-/// `ScreenSessionTable` sessions. Derived 6-way `connect_masks` are intentionally omitted and
+/// `GridView`, recipes, inventories, held `MRSD1` disks, deltas, plans, telemetry,
+/// `components`, `crafter_pattern_metas`, and all open `ScreenSessionTable` sessions.
+/// Derived 6-way `connect_masks` are intentionally omitted and
 /// rebuilt deterministically on decode.
 pub fn encode_rs_mtlv(st: RsLiveState) -> Vec<u8> fails { save.SaveError } {
     if st.grid_scroll_y != st.grid_scroll_y
@@ -2894,6 +2904,7 @@ pub fn encode_rs_mtlv(st: RsLiveState) -> Vec<u8> fails { save.SaveError } {
     if !component.ComponentInternTable.is_empty(st.components) {
         rrs_encode_components_mtlv(mut w, st)?
     }
+    rrs_encode_crafter_pattern_metas_mtlv(mut w, st.crafter_pattern_metas.view_of())?
 
     match save.SaveWriter.try_finish(move w) {
         .Some(bytes) => move bytes,
@@ -2971,6 +2982,63 @@ priv fn rrs_decode_components_mtlv(
             save.SaveReader.skip_field(mut cr, f)
         }
     }
+}
+
+priv fn rrs_crafter_meta_row_is_zero(row: [u32; 9]) -> bool {
+    row[0u64] == 0u32 && row[1u64] == 0u32 && row[2u64] == 0u32
+        && row[3u64] == 0u32 && row[4u64] == 0u32 && row[5u64] == 0u32
+        && row[6u64] == 0u32 && row[7u64] == 0u32 && row[8u64] == 0u32
+}
+
+priv fn rrs_encode_crafter_pattern_metas_mtlv(
+    mut w: save.SaveWriter,
+    rows: [[u32; 9]],
+) fails { save.SaveError } {
+    let used: u64 = rows.len()
+    while used > 0u64 && rrs_crafter_meta_row_is_zero(rows[used - 1u64]) {
+        used -= 1u64
+    }
+    if used == 0u64 {
+        return
+    }
+    if used > RRS_U32_MAX_U64 / RRS_CRAFTER_META_ROW_BYTES {
+        fail save.SaveError.TooLarge
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(used * RRS_CRAFTER_META_ROW_BYTES)
+    let i: u64 = 0u64
+    while i < used {
+        let row: [u32; 9] = rows[i]
+        let s: u64 = 0u64
+        while s < RS_CRAFTER_SLOTS {
+            buf.push_u32_le(row[s])
+            s += 1u64
+        }
+        i += 1u64
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    save.SaveWriter.put_bytes(mut w, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, bytes.view_of())
+}
+
+priv fn rrs_decode_crafter_pattern_metas_buf(raw: [u8]) -> Vec<[u32; 9]> fails { save.SaveError } {
+    if raw.len() % RRS_CRAFTER_META_ROW_BYTES != 0u64 {
+        fail save.SaveError.BadHeader
+    }
+    let count: u64 = raw.len() / RRS_CRAFTER_META_ROW_BYTES
+    let out: Vec<[u32; 9]> = Vec.with_capacity<[u32; 9]>(count)
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    while i < count {
+        let row: [u32; 9] = [0u32; 9]
+        let s: u64 = 0u64
+        while s < RS_CRAFTER_SLOTS {
+            row[s] = wire.get_u32_le(raw, pos)
+            pos += 4u64
+            s += 1u64
+        }
+        out.push(row)
+        i += 1u64
+    }
+    out
 }
 
 priv fn rrs_decode_screen_mtlv(sr_in: save.SaveReader, mut out: RsLiveState) fails { save.SaveError } {
@@ -3222,6 +3290,7 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
     let has_tick_tag: bool = false
     let top_tick: u64 = 0u64
     let has_world: bool = false
+    let has_crafter_pattern_metas: bool = false
 
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
@@ -3297,6 +3366,13 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
         } else if f.tag == RS_MTLV_TAG_COMPONENTS {
             let .Some(cr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
             rrs_decode_components_mtlv(cr, mut out.components)?
+        } else if f.tag == RS_MTLV_TAG_CRAFTER_PATTERN_METAS {
+            if has_crafter_pattern_metas {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(mb) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            out.crafter_pattern_metas = rrs_decode_crafter_pattern_metas_buf(mb)?
+            has_crafter_pattern_metas = true
         } else {
             save.SaveReader.skip_field(mut r, f)
         }

@@ -1689,3 +1689,134 @@ test "rs_mtlv_component_refcount_retain_n_o1_huge_and_saturation" {
     let r_dup: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup).view_of())
     assert r_dup is .Err { error: save.SaveError.DuplicateKey }
 }
+
+test "rs_mtlv_crafter_pattern_metas_round_trip_compat_and_validation" {
+    assert RS_MTLV_TAG_CRAFTER_PATTERN_METAS == 21u16
+    assert RS_MTLV_TAG_CRAFTER_PATTERN_METAS != RS_MTLV_TAG_COMPONENTS
+
+    // 1. Empty state and all-zero rows omit tag 21 completely.
+    let empty_st: RsLiveState = RsLiveState.new()
+    let e_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(empty_st)
+    let .Ok { value: e_mtlv } = e_res else { assert false; return }
+    assert !rrs_t_has_top_tag(e_mtlv.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS)
+
+    empty_st.crafter_pattern_metas.push([0u32; 9])
+    empty_st.crafter_pattern_metas.push([0u32; 9])
+    let z_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(empty_st)
+    let .Ok { value: z_mtlv } = z_res else { assert false; return }
+    assert !rrs_t_has_top_tag(z_mtlv.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS)
+
+    // 2. Older MTLV frame without tag 21 decodes cleanly with an empty vec.
+    let lw: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut lw, 1u16, 99u64)
+    let l_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move lw).view_of())
+    let .Ok { value: l_dec } = l_res else { assert false; return }
+    assert l_dec.world.tick == 99u64
+    assert l_dec.crafter_pattern_metas.len() == 0u64
+
+    // 3. Round-trip sparse non-zero crafter pattern metas via both raw MTLV and MWSV1 envelope,
+    //    trimming trailing all-zero rows while preserving interior zero rows and determinism.
+    let st: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 0i32, RS_CRAFTER, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut st, 0i32, 1i32, 64i32, 0i32, RS_CRAFTER, RS_COLOR_GRAY)
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 0i32, RS_CRAFTER, RS_COLOR_GRAY)
+    let p_raw: Vec<u8> = rrs_t_make_mcp1("refinedstorage:pattern", [0x01u8, 0x02u8, 0x03u8])
+    let .Some(mid_a) = component.ComponentInternTable.intern_canonical(mut st.components, p_raw.view_of()) else {
+        assert false
+        return
+    }
+    let mid_b: u32 = 0x1234_5678u32
+    let mid_c: u32 = 42u32
+    assert rs_set_crafter_pattern_with_meta(mut st, 0u32, 0u64, .Some(101u32), mid_a)
+    assert rs_set_crafter_pattern_with_meta(mut st, 0u32, 8u64, .Some(102u32), mid_b)
+    // Leave crafter 1 all-zero and populate crafter 2 slot 3.
+    assert rs_set_crafter_pattern_with_meta(mut st, 2u32, 3u64, .Some(201u32), mid_c)
+    // Append a trailing all-zero row to verify canonical trimming on encode.
+    st.crafter_pattern_metas.push([0u32; 9])
+
+    let m1_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st)
+    let m2_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st)
+    let .Ok { value: m1 } = m1_res else { assert false; return }
+    let .Ok { value: m2 } = m2_res else { assert false; return }
+    assert std.bytes.eq(m1.view_of(), m2.view_of())
+    assert rrs_t_has_top_tag(m1.view_of(), RS_MTLV_TAG_COMPONENTS)
+    assert rrs_t_has_top_tag(m1.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS)
+
+    let d1_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(m1.view_of())
+    let .Ok { value: d1 } = d1_res else { assert false; return }
+    let pi0: u64 = d1.world.nodes.payload_idx[0u64].to_u64()
+    let pi1: u64 = d1.world.nodes.payload_idx[1u64].to_u64()
+    let pi2: u64 = d1.world.nodes.payload_idx[2u64].to_u64()
+    assert d1.crafter_pattern_metas.len() == 3u64
+    assert d1.crafter_pattern_metas[pi0][0u64] == mid_a
+    assert d1.crafter_pattern_metas[pi0][1u64] == 0u32
+    assert d1.crafter_pattern_metas[pi0][8u64] == mid_b
+    assert rrs_crafter_meta_row_is_zero(d1.crafter_pattern_metas[pi1])
+    assert d1.crafter_pattern_metas[pi2][3u64] == mid_c
+    assert component.ComponentInternTable.contains(d1.components, mid_a)
+
+    let env: Vec<u8> = encode_rs_live_save(st)
+    let de_res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(env.view_of())
+    let .Ok { value: de } = de_res else { assert false; return }
+    assert de.crafter_pattern_metas.len() == 3u64
+    assert de.crafter_pattern_metas[pi0][0u64] == mid_a
+    assert de.crafter_pattern_metas[pi0][8u64] == mid_b
+    assert de.crafter_pattern_metas[pi2][3u64] == mid_c
+
+    // 4. Clearing all patterns back to None causes tag 21 to be omitted again.
+    assert rs_set_crafter_pattern_with_meta(mut st, 0u32, 0u64, .None, 0u32)
+    assert rs_set_crafter_pattern_with_meta(mut st, 0u32, 8u64, .None, 0u32)
+    assert rs_set_crafter_pattern_with_meta(mut st, 2u32, 3u64, .None, 0u32)
+    let clr_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st)
+    let .Ok { value: clr } = clr_res else { assert false; return }
+    assert !rrs_t_has_top_tag(clr.view_of(), RS_MTLV_TAG_CRAFTER_PATTERN_METAS)
+
+    // 5. Coexists with reserved top-level tag 20 (32-byte RHK_MTLV_TAG_ABSORBED_RSSF).
+    let row_bytes: [u8; 36] = [0u8; 36]
+    wire.put_u32_le(mut row_bytes, 0u64, 555u32)
+    wire.put_u32_le(mut row_bytes, 32u64, 999u32)
+    let w_co: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_co, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, row_bytes)
+    let digest: [u8; 32] = [0xABu8; 32]
+    save.SaveWriter.put_bytes(mut w_co, 20u16, digest)
+    let co_raw: Vec<u8> = save.SaveWriter.finish(move w_co)
+    let co_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(co_raw.view_of())
+    let .Ok { value: co_dec } = co_res else { assert false; return }
+    assert co_dec.crafter_pattern_metas.len() == 1u64
+    assert co_dec.crafter_pattern_metas[0u64][0u64] == 555u32
+    assert co_dec.crafter_pattern_metas[0u64][8u64] == 999u32
+
+    // 6. Empty 0-byte tag 21 decodes cleanly; malformed lengths, wrong wire type, and duplicates fail.
+    let w_empty: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    let zero_bytes: [u8; 0] = []
+    save.SaveWriter.put_bytes(mut w_empty, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, zero_bytes)
+    let emp_res: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_empty).view_of())
+    let .Ok { value: emp_dec } = emp_res else { assert false; return }
+    assert emp_dec.crafter_pattern_metas.len() == 0u64
+
+    let w_short: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_short, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, [1u8, 2u8, 3u8, 4u8])
+    let r_short: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_short).view_of())
+    assert r_short is .Err { error: save.SaveError.BadHeader }
+
+    let w_35: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_35, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, [0u8; 35])
+    let r_35: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_35).view_of())
+    assert r_35 is .Err { error: save.SaveError.BadHeader }
+
+    let w_37: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_37, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, [0u8; 37])
+    let r_37: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_37).view_of())
+    assert r_37 is .Err { error: save.SaveError.BadHeader }
+
+    let w_type: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u32(mut w_type, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, 1u32)
+    let r_type: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_type).view_of())
+    assert r_type is .Err { error: save.SaveError.BadHeader }
+
+    let w_dup: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_dup, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, row_bytes)
+    save.SaveWriter.put_bytes(mut w_dup, RS_MTLV_TAG_CRAFTER_PATTERN_METAS, row_bytes)
+    let r_dup: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup).view_of())
+    assert r_dup is .Err { error: save.SaveError.DuplicateKey }
+}
