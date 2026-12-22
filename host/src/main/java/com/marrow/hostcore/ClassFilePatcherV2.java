@@ -1188,6 +1188,7 @@ public final class ClassFilePatcherV2 {
         if (exCount * 8 > end - pos) {
             throw new IllegalArgumentException("truncated exception table");
         }
+        int exTablePos = pos;
 
         ByteArrayOutputStream attrOut = new ByteArrayOutputStream(attrLen + Math.max(0, newCodeLen - codeLen) + 64);
         DataOutputStream dos = new DataOutputStream(attrOut);
@@ -1283,7 +1284,8 @@ public final class ClassFilePatcherV2 {
                     ? remapStackMapTable(b, pos, saLen, slotMap, instrMap, validPc, codeLen, headVetoTargets)
                     : remapStackMapTablePreserving(b, pos, saLen, slotMap, instrMap, validPc, codeLen,
                         cp, buildEntryLocals(cp, thisClassName, methodFlags, methodName, methodDesc),
-                        pinnedParams, headVetoTargets);
+                        pinnedParams, computeReachablePcs(b, codeStart, codeLen, instrs, exTablePos, exCount),
+                        headVetoTargets);
                 dos.writeShort(saNameIdx);
                 dos.writeInt(remapped.length);
                 dos.write(remapped);
@@ -2276,11 +2278,132 @@ public final class ClassFilePatcherV2 {
      * (1-slot and 2-slot) read by {@code TAIL}/{@code BEFORE_INVOKE}/{@code AFTER_INVOKE}
      * hooks, and coalescing any {@code HEAD_VETO} frame landing on {@code oldOffset == 0}.
      */
+    private static boolean[] computeReachablePcs(
+            byte[] b, int codeStart, int codeLen, List<Instr> instrs, int exTablePos, int exCount) {
+        boolean[] reachable = new boolean[codeLen];
+        if (instrs.isEmpty() || codeLen == 0) {
+            return reachable;
+        }
+        int[] pcToIdx = new int[codeLen];
+        Arrays.fill(pcToIdx, -1);
+        for (int i = 0; i < instrs.size(); i++) {
+            pcToIdx[instrs.get(i).oldPc] = i;
+        }
+        int[] activeEx = new int[exCount];
+        int activeExCount = 0;
+        for (int e = 0; e < exCount; e++) {
+            int ep = exTablePos + e * 8;
+            int sp = u16(b, ep);
+            int endPc = u16(b, ep + 2);
+            if (sp < endPc) {
+                activeEx[activeExCount++] = e;
+            }
+        }
+        int[] queue = new int[instrs.size()];
+        int head = 0;
+        int[] tailRef = { 0 };
+        enqueueReachablePc(0L, pcToIdx, reachable, queue, tailRef);
+
+        List<Integer> jsrReturns = null;
+        boolean sawRet = false;
+
+        while (head < tailRef[0]) {
+            Instr ins = instrs.get(queue[head++]);
+            int pc = ins.oldPc;
+            int absPos = codeStart + pc;
+            int op = ins.op;
+
+            int ei = 0;
+            while (ei < activeExCount) {
+                int ep = exTablePos + activeEx[ei] * 8;
+                int sp = u16(b, ep);
+                int endPc = u16(b, ep + 2);
+                if (pc >= sp && pc < endPc) {
+                    enqueueReachablePc(u16(b, ep + 4), pcToIdx, reachable, queue, tailRef);
+                    activeEx[ei] = activeEx[--activeExCount];
+                } else {
+                    ei++;
+                }
+            }
+
+            if ((op >= 0x99 && op <= 0xA6) || op == 0xC6 || op == 0xC7) {
+                enqueueReachablePc((long) pc + s16(b, absPos + 1), pcToIdx, reachable, queue, tailRef);
+                enqueueReachablePc((long) pc + ins.oldLen, pcToIdx, reachable, queue, tailRef);
+            } else if (op == 0xA7) {
+                enqueueReachablePc((long) pc + s16(b, absPos + 1), pcToIdx, reachable, queue, tailRef);
+            } else if (op == 0xC8) {
+                enqueueReachablePc((long) pc + u32(b, absPos + 1), pcToIdx, reachable, queue, tailRef);
+            } else if (op == 0xA8 || op == 0xC9) {
+                int delta = (op == 0xA8) ? s16(b, absPos + 1) : u32(b, absPos + 1);
+                enqueueReachablePc((long) pc + delta, pcToIdx, reachable, queue, tailRef);
+                int nextPc = pc + ins.oldLen;
+                if (sawRet) {
+                    enqueueReachablePc(nextPc, pcToIdx, reachable, queue, tailRef);
+                } else {
+                    if (jsrReturns == null) {
+                        jsrReturns = new ArrayList<Integer>(2);
+                    }
+                    jsrReturns.add(Integer.valueOf(nextPc));
+                }
+            } else if (op == 0xA9 || (op == OP_WIDE && (b[absPos + 1] & 0xFF) == 0xA9)) {
+                sawRet = true;
+                if (jsrReturns != null) {
+                    for (int ri = 0; ri < jsrReturns.size(); ri++) {
+                        enqueueReachablePc(jsrReturns.get(ri).intValue(), pcToIdx, reachable, queue, tailRef);
+                    }
+                    jsrReturns.clear();
+                }
+            } else if (op == 0xAA) {
+                int pad = 3 - (pc & 3);
+                int p = absPos + 1 + pad;
+                enqueueReachablePc((long) pc + u32(b, p), pcToIdx, reachable, queue, tailRef);
+                int low = u32(b, p + 4);
+                int high = u32(b, p + 8);
+                int count = high - low + 1;
+                int q = p + 12;
+                for (int k = 0; k < count; k++) {
+                    enqueueReachablePc((long) pc + u32(b, q + k * 4), pcToIdx, reachable, queue, tailRef);
+                }
+            } else if (op == 0xAB) {
+                int pad = 3 - (pc & 3);
+                int p = absPos + 1 + pad;
+                enqueueReachablePc((long) pc + u32(b, p), pcToIdx, reachable, queue, tailRef);
+                int npairs = u32(b, p + 4);
+                int q = p + 8;
+                for (int k = 0; k < npairs; k++) {
+                    enqueueReachablePc((long) pc + u32(b, q + k * 8 + 4), pcToIdx, reachable, queue, tailRef);
+                }
+            } else if ((op >= 0xAC && op <= 0xB1) || op == 0xBF) {
+                // Terminal return or athrow: no fallthrough.
+            } else {
+                enqueueReachablePc((long) pc + ins.oldLen, pcToIdx, reachable, queue, tailRef);
+            }
+        }
+        return reachable;
+    }
+
+    private static void enqueueReachablePc(
+            long target, int[] pcToIdx, boolean[] reachable, int[] queue, int[] tailRef) {
+        if (target < 0L || target >= pcToIdx.length) {
+            return;
+        }
+        int pc = (int) target;
+        if (reachable[pc]) {
+            return;
+        }
+        int idx = pcToIdx[pc];
+        if (idx < 0) {
+            return;
+        }
+        reachable[pc] = true;
+        queue[tailRef[0]++] = idx;
+    }
+
     private static byte[] remapStackMapTablePreserving(
             byte[] b, int pos, int len,
             int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen,
             ConstantPool cp, List<VerifType> entryLocals, Map<Integer, VerifType> pinnedParams,
-            List<Integer> extraSameFramePcs) throws IOException {
+            boolean[] reachablePcs, List<Integer> extraSameFramePcs) throws IOException {
         if (len < 2) {
             throw new IllegalArgumentException("truncated StackMapTable");
         }
@@ -2386,7 +2509,8 @@ public final class ClassFilePatcherV2 {
             prevOld = oldOffset;
             prevNew = newOffset;
 
-            List<VerifType> targetLocals = restorePinned(origLocals, pinnedParams, cp);
+            boolean frameReachable = oldOffset >= 0 && oldOffset < reachablePcs.length && reachablePcs[oldOffset];
+            List<VerifType> targetLocals = restorePinned(origLocals, pinnedParams, cp, frameReachable);
             emitFrame(dos, newDelta, emittedLocals, targetLocals, stack);
             emittedLocals = targetLocals;
             emittedCountRef[0]++;
@@ -2399,7 +2523,7 @@ public final class ClassFilePatcherV2 {
     }
 
     private static List<VerifType> restorePinned(
-            List<VerifType> orig, Map<Integer, VerifType> pinned, ConstantPool cp) {
+            List<VerifType> orig, Map<Integer, VerifType> pinned, ConstantPool cp, boolean allowWidenedRef) {
         int totalSlots = 0;
         for (VerifType vt : orig) {
             totalSlots += vt.slotWidth();
@@ -2431,7 +2555,8 @@ public final class ClassFilePatcherV2 {
                     break;
                 }
             }
-            boolean widenedRef = !free
+            boolean widenedRef = allowWidenedRef
+                && !free
                 && w == 1
                 && vt.tag == 7
                 && slots[s] != null

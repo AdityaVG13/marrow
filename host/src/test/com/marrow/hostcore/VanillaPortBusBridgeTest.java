@@ -318,6 +318,7 @@ public final class VanillaPortBusBridgeTest {
         int copyCalls;
         int shrinkCalls;
         int failNextGetItemCalls;
+        int skipIsProxyFailures;
         int failNextIsProxyCalls;
 
         MockOps() {
@@ -373,6 +374,10 @@ public final class VanillaPortBusBridgeTest {
         }
 
         @Override public boolean isProxy(Object obj) {
+            if (skipIsProxyFailures > 0) {
+                skipIsProxyFailures--;
+                return VanillaPortBusBridge.isMarrowProxy(obj);
+            }
             if (failNextIsProxyCalls > 0) {
                 failNextIsProxyCalls--;
                 throw new RuntimeException("transient proxy check failure");
@@ -3088,7 +3093,40 @@ public final class VanillaPortBusBridgeTest {
         check(chest.get(1) == null || chest.get(1).isEmpty(), "slot 1 untouched on proxy-check failure");
         eq(0, events.size(), "hopper edit still pending after proxy-check failure");
 
-        // Proxy check throw on the second call inside pollEndpointInternal also rejects cleanly.
+        // Proxy check throw on the second (pollEndpointInternal) and third (querySummaryInternal) calls also reject.
+        ops.skipIsProxyFailures = 1;
+        ops.failNextIsProxyCalls = 1;
+        TransferResult failedProxyIns2 = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(0, ops.skipIsProxyFailures, "second proxy-check insert consumed skipped call");
+        eq(0, ops.failNextIsProxyCalls, "second proxy-check insert triggered throw");
+        eq(0L, failedProxyIns2.moved, "second proxy-check failure insert moves zero items");
+        check(!failedProxyIns2.mutated, "second proxy-check failure insert does not mutate");
+        check(!failedProxyIns2.indeterminate, "second proxy-check failure insert stays determinate");
+        eq(RejectReason.CONTAINER_ERROR, failedProxyIns2.rejectReason, "second proxy-check failure returns CONTAINER_ERROR");
+        check(chest.get(1) == null || chest.get(1).isEmpty(), "slot 1 untouched on second proxy-check failure");
+        eq(0, events.size(), "hopper edit still pending after second proxy-check failure");
+
+        ops.skipIsProxyFailures = 2;
+        ops.failNextIsProxyCalls = 1;
+        TransferResult failedProxyIns3 = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(0, ops.skipIsProxyFailures, "third proxy-check insert consumed two skipped calls");
+        eq(0, ops.failNextIsProxyCalls, "third proxy-check insert triggered throw inside querySummaryInternal");
+        eq(0L, failedProxyIns3.moved, "third proxy-check failure insert moves zero items");
+        check(!failedProxyIns3.mutated, "third proxy-check failure insert does not mutate");
+        check(!failedProxyIns3.indeterminate, "third proxy-check failure insert stays determinate");
+        eq(RejectReason.CONTAINER_ERROR, failedProxyIns3.rejectReason, "third proxy-check failure returns CONTAINER_ERROR");
+        check(chest.get(1) == null || chest.get(1).isEmpty(), "slot 1 untouched on third proxy-check failure");
+        eq(0, events.size(), "hopper edit still pending after third proxy-check failure");
+
+        ops.skipIsProxyFailures = 1;
+        ops.failNextIsProxyCalls = 1;
+        check(!bridge.refreshTrackedBaseline(key, chest), "refreshTrackedBaseline returns false on querySummaryInternal proxy throw");
+        eq(0, ops.failNextIsProxyCalls, "refreshTrackedBaseline triggered querySummaryInternal proxy throw");
+
+        ops.failNextIsProxyCalls = 1;
+        ContainerSummary failedSummary = bridge.querySummary(chest, VanillaPortBusBridge.FACE_UP);
+        check(!failedSummary.present && !failedSummary.proxySkipped, "querySummary returns absent non-proxy on proxy-check throw");
+
         ops.failNextGetItemCalls = 1;
         check(bridge.pollEndpoint(key, chest) == null, "direct poll returns null on transient read failure");
         eq(0, events.size(), "direct failed poll emits no delta");
@@ -3121,6 +3159,18 @@ public final class VanillaPortBusBridgeTest {
         TransferResult failedProxyExt = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
         eq(RejectReason.CONTAINER_ERROR, failedProxyExt.rejectReason, "extract proxy-check failure returns CONTAINER_ERROR");
         eq(5, chest.get(1).count, "slot 1 count unchanged on extract proxy-check failure");
+
+        ops.skipIsProxyFailures = 2;
+        ops.failNextIsProxyCalls = 1;
+        TransferResult failedProxyExt3 = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
+        eq(0, ops.skipIsProxyFailures, "third proxy-check extract consumed two skipped calls");
+        eq(0, ops.failNextIsProxyCalls, "third proxy-check extract triggered throw inside querySummaryInternal");
+        eq(0L, failedProxyExt3.moved, "third proxy-check failure extract moves zero items");
+        check(!failedProxyExt3.mutated, "third proxy-check failure extract does not mutate");
+        check(!failedProxyExt3.indeterminate, "third proxy-check failure extract stays determinate");
+        eq(RejectReason.CONTAINER_ERROR, failedProxyExt3.rejectReason, "third proxy-check failure extract returns CONTAINER_ERROR");
+        eq(5, chest.get(1).count, "slot 1 count unchanged on third extract proxy-check failure");
+        eq(1, events.size(), "second hopper edit still pending after third extract proxy-check failure");
 
         TransferResult okExt = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
         eq(2L, okExt.moved, "retry keyed extract moves 2 stone");

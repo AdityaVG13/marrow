@@ -191,7 +191,7 @@ priv fn poll_once_with_ipc(
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
 ) -> u32 needs { MockIpc, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
-    if !prepare_poll_tick(mut srv, mut frame) {
+    if !prepare_poll_tick(mut srv, mut frame, mut ui_ctx) {
         return 0u32
     }
     if srv.active_wait_count > 0u32 {
@@ -2758,7 +2758,7 @@ test "GET /screenshot?stage=ui uses a transparent UI-only FBO and preserves alph
         let .Some(raw_ui) = extract_single_stored_idat(b_ui.view_of()[bsu..b_ui.len()]) else { assert false; return }
         assert raw_ui.len() == 9u64
         assert raw_ui[1u64] == 10u8 && raw_ui[2u64] == 20u8 && raw_ui[3u64] == 30u8 && raw_ui[4u64] == 0u8
-        assert raw_ui[5u64] == 40u8 && raw_ui[6u64] == 50u8 && raw_ui[7u64] == 60u8 && raw_ui[8u64] == 128u8
+        assert raw_ui[5u64] == 80u8 && raw_ui[6u64] == 100u8 && raw_ui[7u64] == 120u8 && raw_ui[8u64] == 128u8
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(gl_ok, |mut st: gl_api.MockGlState| {
             let .Some(i_tex) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateTex2d) else { assert false; return }
             let .Some(i_fbo) = call_log_index(st.call_log.view_of(), gl_api.GlCallTag.CreateFbo) else { assert false; return }
@@ -2810,4 +2810,103 @@ test "GET /screenshot?stage=ui uses a transparent UI-only FBO and preserves alph
         gpu.destroy_gpu(mut gpu_ok)
     }
     assert gl_api.mock_gl_is_clean(gl_ok)
+}
+
+test "unpremultiply_rgba8_in_place converts premultiplied UI pixels to straight alpha" {
+    // 50% white (128,128,128,128), half-gray + zero + clamped overbright, transparent, and opaque.
+    let px: [u8; 16] = [
+        128u8, 128u8, 128u8, 128u8,
+        64u8, 0u8, 200u8, 128u8,
+        10u8, 20u8, 30u8, 0u8,
+        12u8, 34u8, 56u8, 255u8,
+    ]
+    unpremultiply_rgba8_in_place(mut px)
+    assert px[0u64] == 255u8 && px[1u64] == 255u8 && px[2u64] == 255u8 && px[3u64] == 128u8
+    assert px[4u64] == 128u8 && px[5u64] == 0u8 && px[6u64] == 255u8 && px[7u64] == 128u8
+    assert px[8u64] == 10u8 && px[9u64] == 20u8 && px[10u64] == 30u8 && px[11u64] == 0u8
+    assert px[12u64] == 12u8 && px[13u64] == 34u8 && px[14u64] == 56u8 && px[15u64] == 255u8
+
+    let low: [u8; 8] = [1u8, 0u8, 2u8, 1u8, 1u8, 1u8, 0u8, 2u8]
+    unpremultiply_rgba8_in_place(mut low)
+    assert low[0u64] == 255u8 && low[1u64] == 0u8 && low[2u64] == 255u8 && low[3u64] == 1u8
+    assert low[4u64] == 128u8 && low[5u64] == 128u8 && low[6u64] == 0u8 && low[7u64] == 2u8
+}
+
+test "unmatched slider action for button expires after next complete frame and unblocks idle wait" {
+    let gl_s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = mock_gl_no_context()
+    defer gl_api.mock_gl_close(move gl_s)
+    let ipc_s: std.sync.Shared<std.sync.Mutex<MockIpcState>> = mock_ipc_new(41404i32, 4245u64)
+    defer mock_ipc_close(move ipc_s)
+    provide {
+        MockIpcBackend(ipc_s),
+        gl_api.MockGlDispatch(gl_s),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemRandom,
+        std.sys.SystemClock,
+    } {
+        let tmp_dir: str = test_temp_dir("agent-test-stale-ui")
+        let _pre: bool = remove_tree_ok(tmp_dir)
+        let srv: AgentServer = start_server_with_ipc(tmp_dir, "1.21.1", 0u32)
+        assert srv.ready
+        let frame: wire.HostFrame = make_frame()
+        let ui_ctx: ui.UiContext = ui.UiContext.new()
+        let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        let r: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 120.0f32, h: 20.0f32 }
+
+        // 1. Submit slider action targeting a button ID plus a matching click; both return 200.
+        let act_sld: Vec<u8> = make_req(
+            "POST", "/act", srv.port, srv.token, "",
+            "{\"type\":\"slider\",\"id\":\"mod:demo/btn\",\"value\":0.5}",
+        )
+        let resp_sld: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 1i32, act_sld.view_of())
+        assert split_resp(resp_sld.view_of()).0 == 200u16
+
+        let act_clk: Vec<u8> = make_req(
+            "POST", "/act", srv.port, srv.token, "",
+            "{\"type\":\"click\",\"id\":\"mod:demo/btn\"}",
+        )
+        let resp_clk: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 2i32, act_clk.view_of())
+        assert split_resp(resp_clk.view_of()).0 == 200u16
+
+        // Park idle wait; an extra poll before begin_frame must not drop either queued input.
+        let wait_req: Vec<u8> = make_req(
+            "POST", "/wait", srv.port, srv.token, "",
+            "{\"idle\":true,\"timeout_ms\":5000}",
+        )
+        mock_ipc_enqueue(ipc_s, 3i32, wait_req.view_of())
+        assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 1u32
+        assert mock_ipc_take_resp(ipc_s, 3i32) is .None
+        assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+        assert mock_ipc_take_resp(ipc_s, 3i32) is .None
+        assert ui.has_pending_input(ui_ctx)
+
+        // 2. Run one complete UI frame: button consumes the click, slider stays unmatched.
+        ui.begin_frame(mut ui_ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ui_ctx, "demo")
+        assert ui.button(mut ui_ctx, "btn", "Btn", r)
+        assert ui.has_pending_input(ui_ctx)
+
+        // 3. End-of-frame poll expires the unmatched slider and unblocks the parked idle wait.
+        wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 5u64)
+        assert poll_once_with_ipc(mut srv, mut frame, mut ui_ctx, mut gpu_ctx) == 0u32
+        assert !ui.has_pending_input(ui_ctx)
+        let .Some(wout) = mock_ipc_take_resp(ipc_s, 3i32) else {
+            assert false
+            stop_server_with_ipc(mut srv)
+            return
+        }
+        assert split_resp(wout.view_of()).0 == 200u16
+
+        // 4. Subsequent immediate idle waits succeed instead of timing out with 408.
+        let wait_now: Vec<u8> = make_req(
+            "POST", "/wait", srv.port, srv.token, "",
+            "{\"idle\":true,\"timeout_ms\":0}",
+        )
+        let wnow_resp: Vec<u8> = mock_ipc_exchange(ipc_s, mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 4i32, wait_now.view_of())
+        assert split_resp(wnow_resp.view_of()).0 == 200u16
+
+        stop_server_with_ipc(mut srv)
+        assert remove_tree_ok(tmp_dir)
+    }
 }

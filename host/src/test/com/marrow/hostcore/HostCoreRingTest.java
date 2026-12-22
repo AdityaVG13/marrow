@@ -65,6 +65,7 @@ public final class HostCoreRingTest {
         testMarrowBridgeSmoke();
         testPlayerInvSyncInterruptedScanPreservesDelta();
         testPlayerInvSyncRejectsNestedScan();
+        testPlayerInvSyncAbortsCommitWhenRemovedOrReplacedDuringScan();
 
         backend.shutdown();
         System.out.println("[HostCoreRingTest] ALL PASS (" + backend.backendName() + ")");
@@ -2156,6 +2157,120 @@ public final class HostCoreRingTest {
         checkEq(PlayerInvSync.MirrorStack.of(diamond, 64, 64, 9), sync.getSlot(playerB, 0),
             "B slot 0 updates to diamond on clean scan");
         checkEq(genB + 1, sync.getInvGen(playerB), "B invGen bumped once on clean scan");
+    }
+
+    private static void testPlayerInvSyncAbortsCommitWhenRemovedOrReplacedDuringScan() {
+        final long iron = 0x1111L;
+        final long gold = 0x2222L;
+        final long emerald = 0x3333L;
+        final long playerA = 101L;
+        final long playerB = 202L;
+        final long playerC = 303L;
+
+        // 1. Only A registered: A's reader removes A and registers B (reusing A's PlayerEntry).
+        final PlayerInvSync sync = new PlayerInvSync();
+        check(sync.registerPlayer(playerA), "register A");
+        PlayerInvSync.SlotReader replaceWithB = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(iron, 16, 64, 1);
+                    check(sync.removePlayer(playerA), "remove A during scan");
+                    check(sync.registerPlayer(playerB), "register B into freed entry during scan");
+                } else if (slot == 41) {
+                    out.set(gold, 4, 64, 2);
+                }
+            }
+        };
+        check(!sync.syncInventory(playerA, replaceWithB), "scan aborts when A is removed and replaced by B");
+        check(!sync.hasPlayer(playerA), "A remains absent");
+        check(sync.hasPlayer(playerB), "B remains registered");
+        checkEq(0, sync.getInvGen(playerB), "B starts with invGen 0");
+        check(!sync.isInvDirty(playerB), "B starts clean");
+        for (int s = 0; s < PlayerInvSync.PLAYER_TOTAL_SLOTS; s++) {
+            checkEq(PlayerInvSync.MirrorStack.of(0L, 0, 0, 0), sync.getSlot(playerB, s),
+                "B slot " + s + " stays empty after aborted A scan");
+        }
+
+        // 2. Removing A without registering anyone discards staged slots and keeps subsequent C empty.
+        sync.clearAll();
+        check(sync.registerPlayer(playerA), "re-register A for remove-only case");
+        PlayerInvSync.SlotReader removeOnly = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(iron, 8, 64, 0);
+                    check(sync.removePlayer(playerA), "remove A alone during scan");
+                }
+            }
+        };
+        check(!sync.syncInventory(playerA, removeOnly), "scan aborts when A is removed alone");
+        check(!sync.hasPlayer(playerA), "A is absent after remove-only scan");
+        check(sync.registerPlayer(playerC), "register C after remove-only scan");
+        checkEq(0, sync.getInvGen(playerC), "C starts with invGen 0");
+        check(!sync.isInvDirty(playerC), "C starts clean");
+        checkEq(PlayerInvSync.MirrorStack.of(0L, 0, 0, 0), sync.getSlot(playerC, 0),
+            "C slot 0 stays empty");
+
+        // 3. Removing A and re-registering the same entityId A still aborts the stale scan.
+        sync.clearAll();
+        check(sync.registerPlayer(playerA), "register A for remove-and-reregister case");
+        PlayerInvSync.SlotReader reregisterA = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(iron, 32, 64, 5);
+                    check(sync.removePlayer(playerA), "remove original A during scan");
+                    check(sync.registerPlayer(playerA), "re-register fresh A during scan");
+                    check(sync.syncSlot(playerA, 2, emerald, 3, 64, 0), "populate fresh A slot 2");
+                }
+            }
+        };
+        check(!sync.syncInventory(playerA, reregisterA), "scan aborts when A is removed and re-registered");
+        checkEq(PlayerInvSync.MirrorStack.of(0L, 0, 0, 0), sync.getSlot(playerA, 0),
+            "fresh A slot 0 does not receive stale scan data");
+        checkEq(PlayerInvSync.MirrorStack.of(emerald, 3, 64, 0), sync.getSlot(playerA, 2),
+            "fresh A slot 2 keeps its own data");
+        checkEq(1, sync.getInvGen(playerA), "fresh A invGen reflects only its own syncSlot");
+
+        // 4. clearAll() + registerPlayer(B) during scan also aborts cleanly.
+        sync.clearAll();
+        check(sync.registerPlayer(playerA), "register A for clearAll case");
+        PlayerInvSync.SlotReader clearAndRegisterB = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    out.set(gold, 12, 64, 0);
+                    sync.clearAll();
+                    check(sync.registerPlayer(playerB), "register B after clearAll during scan");
+                }
+            }
+        };
+        check(!sync.syncInventory(playerA, clearAndRegisterB), "scan aborts after clearAll + register B");
+        checkEq(0, sync.getInvGen(playerB), "B invGen stays 0 after clearAll during scan");
+        check(!sync.isInvDirty(playerB), "B stays clean after clearAll during scan");
+        checkEq(PlayerInvSync.MirrorStack.of(0L, 0, 0, 0), sync.getSlot(playerB, 0),
+            "B slot 0 stays empty after clearAll during scan");
+
+        // 5. Removing an unrelated player C (swap-removing A's entry to dense index 0) still commits A.
+        sync.clearAll();
+        check(sync.registerPlayer(playerC), "register C at dense 0");
+        check(sync.registerPlayer(playerA), "register A at dense 1");
+        PlayerInvSync.SlotReader removeUnrelatedC = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    check(sync.removePlayer(playerC), "remove unrelated C during A scan");
+                    out.set(iron, 7, 64, 1);
+                }
+            }
+        };
+        check(sync.syncInventory(playerA, removeUnrelatedC), "A scan still commits after removing unrelated C");
+        check(!sync.hasPlayer(playerC), "C is removed");
+        checkEq(PlayerInvSync.MirrorStack.of(iron, 7, 64, 1), sync.getSlot(playerA, 0),
+            "A slot 0 commits after swap-remove");
+        checkEq(1, sync.getInvGen(playerA), "A invGen bumped once");
+        check(sync.isInvDirty(playerA), "A marked dirty");
     }
 
     private static String repeatChar(char c, int count) {

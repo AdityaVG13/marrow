@@ -338,6 +338,7 @@ public final class PlayerInvSync {
 
     static final class PlayerEntry {
         long entityId;
+        long regId;
         long uuidHi;
         long uuidLo;
         final byte[] name = new byte[PLAYER_NAME_MAX_BYTES];
@@ -359,6 +360,7 @@ public final class PlayerInvSync {
 
         void clear() {
             entityId = 0L;
+            regId = 0L;
             uuidHi = 0L;
             uuidLo = 0L;
             Arrays.fill(name, (byte) 0);
@@ -390,6 +392,7 @@ public final class PlayerInvSync {
     private final int[] stagedMaxStack = new int[PLAYER_TOTAL_SLOTS];
     private final int[] stagedMetaId = new int[PLAYER_TOTAL_SLOTS];
     private boolean scanning;
+    private long nextRegistrationId;
     private int playerCount;
 
     /** Creates an empty {@code PlayerInvSync} pre-allocated for {@code 256} players. */
@@ -566,8 +569,10 @@ public final class PlayerInvSync {
      * {@code reader} with zero allocations. Stages all 42 reads in reusable
      * storage before updating the mirror, so if {@code reader} throws mid-scan
      * the mirrored slots, {@code invGen}, and dirty flag remain unchanged.
-     * Bumps {@code invGen} at most once per call, and only when at least one
-     * slot changed (including {@code metaId}).
+     * If {@code reader} removes or replaces the target player mid-scan, the
+     * staged values are discarded and {@code false} is returned without
+     * mutating any entry. Bumps {@code invGen} at most once per call, and only
+     * when at least one slot changed (including {@code metaId}).
      *
      * @return {@code true} when at least one slot changed
      */
@@ -581,6 +586,7 @@ public final class PlayerInvSync {
             return false;
         }
         PlayerEntry e = players[tableDense[ti] & 0xFFFF];
+        long startRegId = e.regId;
         MutableSlot scratch = this.scratchSlot;
         long[] sHash = this.stagedItemHash;
         int[] sCount = this.stagedCount;
@@ -595,6 +601,9 @@ public final class PlayerInvSync {
                 sCount[s] = scratch.count;
                 sMax[s] = scratch.maxStack;
                 sMeta[s] = scratch.metaId;
+            }
+            if (e.entityId != playerEntityId || e.regId != startRegId) {
+                return false;
             }
             boolean changed = false;
             for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
@@ -1148,6 +1157,7 @@ public final class PlayerInvSync {
         PlayerEntry e = players[dense];
         e.clear();
         e.entityId = entityId;
+        e.regId = ++nextRegistrationId;
         return dense;
     }
 

@@ -861,6 +861,9 @@ pub struct UiContext {
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
     priv pending_text: Map<str, str>
+    priv armed_clicks: Set<str>
+    priv armed_sliders: Map<str, f32>
+    priv armed_text: Map<str, str>
     priv missing_icon_set: Set<u64>
     priv tooltip_active: bool
     priv tooltip_lines: Vec<TooltipLine>
@@ -1060,6 +1063,9 @@ pub fn UiContext.new() -> UiContext {
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
         pending_text: Map.new<str, str>()
+        armed_clicks: Set.new<str>()
+        armed_sliders: Map.new<str, f32>()
+        armed_text: Map.new<str, str>()
         missing_icon_set: Set.new<u64>()
         tooltip_active: false
         tooltip_lines: Vec.new<TooltipLine>()
@@ -2545,8 +2551,9 @@ pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
 
 /// Starts a new immediate-mode UI frame, clearing buffered per-layer instances,
 /// semantic nodes, missing icon misses, hovered ingredient state, exclusions,
-/// staged tooltip lines, and the 32-slot clip table while preserving queued
-/// synthetic agent overrides until consumed by their target widgets.
+/// staged tooltip lines, and the 32-slot clip table. Promotes queued synthetic
+/// agent overrides for this frame and drops any previous-frame overrides left
+/// unconsumed.
 pub fn begin_frame(
     mut ctx: UiContext,
     w: i32,
@@ -2689,6 +2696,16 @@ pub fn begin_frame(
     ctx.clip_gens_48.clear()
     ctx.clip_gens_48.push(1u64)
     ctx.clip_next_gen = 2u64
+    expire_pending_input(mut ctx)
+    if !ctx.pending_clicks.is_empty() {
+        std.mem.swap<Set<str>>(mut ctx.armed_clicks, mut ctx.pending_clicks)
+    }
+    if !ctx.pending_sliders.is_empty() {
+        std.mem.swap<Map<str, f32>>(mut ctx.armed_sliders, mut ctx.pending_sliders)
+    }
+    if !ctx.pending_text.is_empty() {
+        std.mem.swap<Map<str, str>>(mut ctx.armed_text, mut ctx.pending_text)
+    }
     ctx.clip_frame_gen = if ctx.clip_frame_gen == std.u64.MAX { 1u64 } else { ctx.clip_frame_gen + 1u64 }
 }
 
@@ -3827,11 +3844,29 @@ pub fn inject_text(mut ctx: UiContext, id: str, s: str) {
     ctx.pending_text.insert(id.clone(), s.clone())
 }
 
+/// Drops synthetic click, slider, and text inputs that were armed at the start
+/// of the current frame and remained unconsumed. Keeps inputs queued during or
+/// after the current frame so they can be delivered on the next `begin_frame`.
+pub fn expire_pending_input(mut ctx: UiContext) {
+    if !ctx.armed_clicks.is_empty() {
+        ctx.armed_clicks.clear()
+    }
+    if !ctx.armed_sliders.is_empty() {
+        ctx.armed_sliders.clear()
+    }
+    if !ctx.armed_text.is_empty() {
+        ctx.armed_text.clear()
+    }
+}
+
 /// Returns `true` when `ctx` holds any unconsumed synthetic click, slider, or text input.
 pub fn has_pending_input(ctx: UiContext) -> bool {
     !ctx.pending_clicks.is_empty()
         || !ctx.pending_sliders.is_empty()
         || !ctx.pending_text.is_empty()
+        || !ctx.armed_clicks.is_empty()
+        || !ctx.armed_sliders.is_empty()
+        || !ctx.armed_text.is_empty()
 }
 
 /// Looks up the logical GUI bounds of the first emitted node with exact ID `id`.
@@ -4221,29 +4256,45 @@ pub fn push_ui_node(
 }
 
 priv fn consume_click_raw(mut ctx: UiContext, full_id: str) -> bool {
-    ctx.pending_clicks.remove(full_id)
+    let stale: bool = if !ctx.armed_clicks.is_empty() { ctx.armed_clicks.remove(full_id) } else { false }
+    let fresh: bool = if !ctx.pending_clicks.is_empty() { ctx.pending_clicks.remove(full_id) } else { false }
+    fresh || stale
 }
 
 priv fn consume_slider(mut ctx: UiContext, full_id: str) -> Option<f32> {
-    ctx.pending_sliders.remove(full_id)
+    let stale: Option<f32> = if !ctx.armed_sliders.is_empty() { ctx.armed_sliders.remove(full_id) } else { .None }
+    if !ctx.pending_sliders.is_empty() {
+        match ctx.pending_sliders.remove(full_id) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    stale
 }
 
 priv fn consume_text_raw(mut ctx: UiContext, full_id: str) -> Option<str> {
-    ctx.pending_text.remove(full_id)
+    let stale: Option<str> = if !ctx.armed_text.is_empty() { ctx.armed_text.remove(full_id) } else { .None }
+    if !ctx.pending_text.is_empty() {
+        match ctx.pending_text.remove(full_id) {
+            .Some(v) => return .Some(move v),
+            .None => (),
+        }
+    }
+    move stale
 }
 
 /// Consumes and returns `true` if a synthetic one-shot click is queued for `id`
 /// (qualified with `ctx.owner_mod` when non-empty).
 pub fn consume_click(mut ctx: UiContext, id: str) -> bool {
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    ctx.pending_clicks.remove(full_id)
+    consume_click_raw(mut ctx, full_id)
 }
 
 /// Consumes and returns any queued synthetic one-shot text override for `id`
 /// (qualified with `ctx.owner_mod` when non-empty).
 pub fn consume_text(mut ctx: UiContext, id: str) -> Option<str> {
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    ctx.pending_text.remove(full_id)
+    consume_text_raw(mut ctx, full_id)
 }
 
 priv const MC_TEXT_HOVER: u32 = 0xFFFFA0FFu32

@@ -1729,12 +1729,12 @@ public final class VanillaPortBusBridge {
         if (!isValidFace(face) || container == null) {
             return ContainerSummary.absent(face, false);
         }
-        if (ops.isProxy(container) || isMarrowProxy(container)) {
-            return ContainerSummary.absent(face, true);
-        }
         List<SlotSnapshot> list = null;
         boolean transferOwnership = false;
         try {
+            if (ops.isProxy(container) || isMarrowProxy(container)) {
+                return ContainerSummary.absent(face, true);
+            }
             int totalSlots = Math.max(0, ops.getContainerSize(container));
             int containerMax = Math.max(0, ops.getMaxStackSize(container));
             boolean sidedFace = isDirectionalFace(face) && ops.isSided(container);

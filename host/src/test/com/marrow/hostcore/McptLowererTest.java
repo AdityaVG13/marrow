@@ -2267,9 +2267,23 @@ public final class McptLowererTest {
             addMethodWithCodeSubAttr(flags, name, desc, maxStack, maxLocals, code, smt != null ? smtAttrName : -1, smt);
         }
 
+        void addMethodWithExceptions(
+                int flags, String name, String desc, int maxStack, int maxLocals,
+                byte[] code, int[][] exceptionTable, byte[] smt) throws IOException {
+            addMethodWithCodeSubAttrAndExceptions(
+                flags, name, desc, maxStack, maxLocals, code, exceptionTable, smt != null ? smtAttrName : -1, smt);
+        }
+
         void addMethodWithCodeSubAttr(
                 int flags, String name, String desc, int maxStack, int maxLocals,
                 byte[] code, int subAttrNameIdx, byte[] subAttrBytes) throws IOException {
+            addMethodWithCodeSubAttrAndExceptions(
+                flags, name, desc, maxStack, maxLocals, code, null, subAttrNameIdx, subAttrBytes);
+        }
+
+        void addMethodWithCodeSubAttrAndExceptions(
+                int flags, String name, String desc, int maxStack, int maxLocals,
+                byte[] code, int[][] exceptionTable, int subAttrNameIdx, byte[] subAttrBytes) throws IOException {
             int n = utf8(name);
             int d = utf8(desc);
             ByteArrayOutputStream b = new ByteArrayOutputStream();
@@ -2277,12 +2291,19 @@ public final class McptLowererTest {
             if (code == null) {
                 dos.writeShort(flags); dos.writeShort(n); dos.writeShort(d); dos.writeShort(0);
             } else {
+                int exCount = exceptionTable != null ? exceptionTable.length : 0;
                 dos.writeShort(flags); dos.writeShort(n); dos.writeShort(d); dos.writeShort(1);
-                int attrLen = 12 + code.length + (subAttrBytes != null ? (6 + subAttrBytes.length) : 0);
+                int attrLen = 12 + code.length + exCount * 8 + (subAttrBytes != null ? (6 + subAttrBytes.length) : 0);
                 dos.writeShort(codeAttrName); dos.writeInt(attrLen);
                 dos.writeShort(maxStack); dos.writeShort(maxLocals); dos.writeInt(code.length);
                 dos.write(code);
-                dos.writeShort(0);
+                dos.writeShort(exCount);
+                for (int i = 0; i < exCount; i++) {
+                    dos.writeShort(exceptionTable[i][0]);
+                    dos.writeShort(exceptionTable[i][1]);
+                    dos.writeShort(exceptionTable[i][2]);
+                    dos.writeShort(exceptionTable[i][3]);
+                }
                 if (subAttrBytes != null) {
                     dos.writeShort(1);
                     dos.writeShort(subAttrNameIdx); dos.writeInt(subAttrBytes.length); dos.write(subAttrBytes);
@@ -6001,6 +6022,7 @@ public final class McptLowererTest {
         public static final AtomicReference<String> lastString = new AtomicReference<String>();
         public static final AtomicReference<String[]> lastStringArray = new AtomicReference<String[]>();
         public static final AtomicReference<Object> lastObject = new AtomicReference<Object>();
+        public static final AtomicReference<Number> lastNumber = new AtomicReference<Number>();
 
         public static Integer getInt() {
             return Integer.valueOf(1);
@@ -6048,6 +6070,10 @@ public final class McptLowererTest {
 
         public static void observeObject(Object o) {
             lastObject.set(o);
+        }
+
+        public static void observeNumber(Number n) {
+            lastNumber.set(n);
         }
     }
 
@@ -6117,6 +6143,68 @@ public final class McptLowererTest {
         dd.writeByte(255); dd.writeShort(0); dd.writeShort(1); dd.writeByte(7); dd.writeShort(strCls); dd.writeShort(0);
         dd.flush();
         cb.addMethod(0x0009, "fObjDead", "(Ljava/lang/Object;)V", 1, 1, dCode.toByteArray(), dSmt.toByteArray());
+
+        int bdCls = cb.cls("java/math/BigDecimal");
+        int bdScale = cb.methodRef("java/math/BigDecimal", "scale", "()I");
+        int thrCls = cb.cls("java/lang/Throwable");
+        int reCls = cb.cls("java/lang/RuntimeException");
+        int reInit = cb.methodRef("java/lang/RuntimeException", "<init>", "()V");
+
+        // fNumDead(Number): reachable frame at pc=3 widens to Object; unreachable frame at pc=4 narrows to BigDecimal.
+        ByteArrayOutputStream ndCode = new ByteArrayOutputStream();
+        ndCode.write(0xA7); ndCode.write(0); ndCode.write(3); // 0: goto 3
+        ndCode.write(0xB1);                                   // 3: return
+        ndCode.write(0x2A);                                   // 4: aload_0
+        writeU16Op(ndCode, 0xB6, bdScale);                    // 5: invokevirtual BigDecimal.scale()I
+        ndCode.write(0x57);                                   // 8: pop
+        ndCode.write(0xB1);                                   // 9: return
+        ByteArrayOutputStream ndSmt = new ByteArrayOutputStream();
+        DataOutputStream ndd = new DataOutputStream(ndSmt);
+        ndd.writeShort(2);
+        ndd.writeByte(255); ndd.writeShort(3); ndd.writeShort(1); ndd.writeByte(7); ndd.writeShort(objCls); ndd.writeShort(0);
+        ndd.writeByte(255); ndd.writeShort(0); ndd.writeShort(1); ndd.writeByte(7); ndd.writeShort(bdCls); ndd.writeShort(0);
+        ndd.flush();
+        cb.addMethod(0x0009, "fNumDead", "(Ljava/lang/Number;)V", 1, 1, ndCode.toByteArray(), ndSmt.toByteArray());
+
+        // fNumExReach(Number): catch handler at pc=8 is reachable via [0, 8) and widens slot 0 to Object.
+        ByteArrayOutputStream erCode = new ByteArrayOutputStream();
+        writeU16Op(erCode, 0xBB, reCls);  // 0: new RuntimeException
+        erCode.write(0x59);               // 3: dup
+        writeU16Op(erCode, 0xB7, reInit); // 4: invokespecial RuntimeException.<init>()V
+        erCode.write(0xBF);               // 7: athrow
+        erCode.write(0x57);               // 8: pop
+        erCode.write(0xB1);               // 9: return
+        ByteArrayOutputStream erSmt = new ByteArrayOutputStream();
+        DataOutputStream erd = new DataOutputStream(erSmt);
+        erd.writeShort(1);
+        erd.writeByte(255); erd.writeShort(8);
+        erd.writeShort(1); erd.writeByte(7); erd.writeShort(objCls);
+        erd.writeShort(1); erd.writeByte(7); erd.writeShort(reCls);
+        erd.flush();
+        cb.addMethodWithExceptions(0x0009, "fNumExReach", "(Ljava/lang/Number;)V", 2, 1,
+            erCode.toByteArray(), new int[][] { { 0, 8, 8, reCls } }, erSmt.toByteArray());
+
+        // fNumExDead(Number): handler at pc=4 is only targeted by the unreachable [11, 12) range.
+        ByteArrayOutputStream edCode = new ByteArrayOutputStream();
+        edCode.write(0xA7); edCode.write(0); edCode.write(3); // 0: goto 3
+        edCode.write(0xB1);                                   // 3: return
+        edCode.write(0x57);                                   // 4: pop
+        edCode.write(0x2A);                                   // 5: aload_0
+        writeU16Op(edCode, 0xB6, bdScale);                    // 6: invokevirtual BigDecimal.scale()I
+        edCode.write(0x57);                                   // 9: pop
+        edCode.write(0xB1);                                   // 10: return
+        edCode.write(0x00);                                   // 11: nop
+        edCode.write(0xB1);                                   // 12: return
+        ByteArrayOutputStream edSmt = new ByteArrayOutputStream();
+        DataOutputStream edd = new DataOutputStream(edSmt);
+        edd.writeShort(3);
+        edd.writeByte(255); edd.writeShort(3); edd.writeShort(1); edd.writeByte(7); edd.writeShort(objCls); edd.writeShort(0);
+        edd.writeByte(255); edd.writeShort(0); edd.writeShort(1); edd.writeByte(7); edd.writeShort(bdCls);
+        edd.writeShort(1); edd.writeByte(7); edd.writeShort(thrCls);
+        edd.writeByte(255); edd.writeShort(6); edd.writeShort(1); edd.writeByte(7); edd.writeShort(bdCls); edd.writeShort(0);
+        edd.flush();
+        cb.addMethodWithExceptions(0x0009, "fNumExDead", "(Ljava/lang/Number;)V", 1, 1,
+            edCode.toByteArray(), new int[][] { { 11, 12, 4, thrCls } }, edSmt.toByteArray());
 
         return cb.toBytes();
     }
@@ -6242,7 +6330,13 @@ public final class McptLowererTest {
             MethodHook.tail("fWritten", "(Ljava/lang/String;)V",
                 hooks, "observeObject", "(Ljava/lang/Object;)V", ClassFilePatcherV2.Arg.aload(0)),
             MethodHook.tail("fObjDead", "(Ljava/lang/Object;)V",
-                hooks, "observeObject", "(Ljava/lang/Object;)V", ClassFilePatcherV2.Arg.aload(0))
+                hooks, "observeObject", "(Ljava/lang/Object;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fNumDead", "(Ljava/lang/Number;)V",
+                hooks, "observeNumber", "(Ljava/lang/Number;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fNumExReach", "(Ljava/lang/Number;)V",
+                hooks, "observeNumber", "(Ljava/lang/Number;)V", ClassFilePatcherV2.Arg.aload(0)),
+            MethodHook.tail("fNumExDead", "(Ljava/lang/Number;)V",
+                hooks, "observeNumber", "(Ljava/lang/Number;)V", ClassFilePatcherV2.Arg.aload(0))
         );
 
         int[] majors = { 52, 69 };
@@ -6289,6 +6383,22 @@ public final class McptLowererTest {
                 cls.getMethod("fObjDead", Object.class).invoke(null, marker);
                 check(PatcherRegressionHooks.lastObject.get() == marker,
                     "Object entry does not widen narrower unreachable String frame (major " + major + ")");
+
+                Number numMarker = Integer.valueOf(77);
+                PatcherRegressionHooks.lastNumber.set(null);
+                cls.getMethod("fNumDead", Number.class).invoke(null, numMarker);
+                check(PatcherRegressionHooks.lastNumber.get() == numMarker,
+                    "Number entry preserves unreachable BigDecimal frame while restoring reachable Object frame (major " + major + ")");
+
+                PatcherRegressionHooks.lastNumber.set(null);
+                cls.getMethod("fNumExReach", Number.class).invoke(null, numMarker);
+                check(PatcherRegressionHooks.lastNumber.get() == numMarker,
+                    "Number entry restores widened Object frame reachable via exception handler (major " + major + ")");
+
+                PatcherRegressionHooks.lastNumber.set(null);
+                cls.getMethod("fNumExDead", Number.class).invoke(null, numMarker);
+                check(PatcherRegressionHooks.lastNumber.get() == numMarker,
+                    "Number entry preserves BigDecimal frame behind unreachable try range (major " + major + ")");
             }
         }
     }
