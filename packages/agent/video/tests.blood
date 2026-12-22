@@ -1289,3 +1289,138 @@ test "crop rect parsing centered zoom 150 math and ffmpeg argv with crop" {
     assert found_pad
     assert build_ffmpeg_argv_with_crop(cfg, "out/bad.webm", "", .Some(CropRect { x: 1000u32, y: 0u32, width: 400u32, height: 100u32 }), false, false).is_empty()
 }
+
+test "mvid streaming writer sets rle flag on positive frame count" {
+    // Header with zero flags and zero count, append one pixel, patch count to 1 -> decodes.
+    let stream_ok: bool = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_mvid_header(mut buf, MvidHeader {
+            width: 1u32,
+            height: 1u32,
+            fps: 60u32,
+            flags: MVID_FLAG_NONE,
+            frame_count: 0u32,
+            reserved: 0u32,
+        })?
+        let px: [u8; 4] = [11u8, 22u8, 33u8, 255u8]
+        append_mvid_frame(mut buf, 0u64, 0u64, px, 1u64)?
+        let raw: Vec<u8> = buf.into_vec()
+        // Before patching, zero-frame header preserved zero flags.
+        assert wire.get_u32_le(raw.view_of(), 20u64) == MVID_FLAG_NONE
+        patch_mvid_frame_count(mut raw.view_of_mut(), 1u32)?
+        let dec: MvidStream = decode_mvid_stream(raw.view_of(), 16u64, 4u32)?
+        dec.header.flags == MVID_FLAG_RLE_RGBA8
+            && dec.header.frame_count == 1u32
+            && dec.frames.len() == 1u64
+            && t_bytes_eq(dec.frames[0u64].pixels.view_of(), px)
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert stream_ok
+
+    // Patching a positive count preserves existing flags such as MVID_FLAG_FLIP_Y.
+    let flip_patch_ok: bool = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_mvid_header(mut buf, MvidHeader {
+            width: 1u32,
+            height: 1u32,
+            fps: 30u32,
+            flags: MVID_FLAG_FLIP_Y,
+            frame_count: 0u32,
+            reserved: 0u32,
+        })?
+        let px: [u8; 4] = [4u8, 5u8, 6u8, 255u8]
+        append_mvid_frame(mut buf, 0u64, 0u64, px, 1u64)?
+        let raw: Vec<u8> = buf.into_vec()
+        patch_mvid_frame_count(mut raw.view_of_mut(), 1u32)?
+        let dec: MvidStream = decode_mvid_stream(raw.view_of(), 16u64, 4u32)?
+        dec.header.flags == (MVID_FLAG_FLIP_Y | MVID_FLAG_RLE_RGBA8)
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert flip_patch_ok
+
+    // Writing a header with positive frame_count directly sets MVID_FLAG_RLE_RGBA8 without patching.
+    let direct_ok: bool = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_mvid_header(mut buf, MvidHeader {
+            width: 1u32,
+            height: 1u32,
+            fps: 60u32,
+            flags: MVID_FLAG_FLIP_Y,
+            frame_count: 1u32,
+            reserved: 0u32,
+        })?
+        let px: [u8; 4] = [7u8, 8u8, 9u8, 255u8]
+        append_mvid_frame(mut buf, 0u64, 0u64, px, 1u64)?
+        let raw: Vec<u8> = buf.into_vec()
+        let dec: MvidStream = decode_mvid_stream(raw.view_of(), 16u64, 4u32)?
+        dec.header.flags == (MVID_FLAG_FLIP_Y | MVID_FLAG_RLE_RGBA8)
+            && dec.header.frame_count == 1u32
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert direct_ok
+
+    // Zero-frame header and zero-count patch do not force MVID_FLAG_RLE_RGBA8 and still decode.
+    let zero_ok: bool = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_mvid_header(mut buf, MvidHeader {
+            width: 2u32,
+            height: 2u32,
+            fps: 60u32,
+            flags: MVID_FLAG_NONE,
+            frame_count: 0u32,
+            reserved: 0u32,
+        })?
+        let raw: Vec<u8> = buf.into_vec()
+        patch_mvid_frame_count(mut raw.view_of_mut(), 0u32)?
+        let dec: MvidStream = decode_mvid_stream(raw.view_of(), 16u64, 4u32)?
+        dec.header.flags == MVID_FLAG_NONE && dec.header.frame_count == 0u32
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert zero_ok
+
+    // Failed patch leaves both flags (bytes 20..24) and frame_count (bytes 24..28) untouched.
+    let bad_hdr: [u8; 32] = [0xA5u8; 32]
+    let failed_patch: bool = try {
+        patch_mvid_frame_count(mut bad_hdr, 3u32)?
+        false
+    } catch {
+        VideoError.BadMagic => true,
+        VideoError.Truncated => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert failed_patch
+        && bad_hdr[20u64] == 0xA5u8 && bad_hdr[23u64] == 0xA5u8
+        && bad_hdr[24u64] == 0xA5u8 && bad_hdr[27u64] == 0xA5u8
+}

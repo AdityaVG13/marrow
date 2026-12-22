@@ -1414,6 +1414,9 @@ priv fn fz_mesh_is_valid(m: BakedMesh) -> bool {
         if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z)
             || !std.f32.is_finite(v.u) || !std.f32.is_finite(v.v)
             || !std.f32.is_finite(v.nx) || !std.f32.is_finite(v.ny) || !std.f32.is_finite(v.nz)
+            || v.x < b.min_x || v.x > b.max_x
+            || v.y < b.min_y || v.y > b.max_y
+            || v.z < b.min_z || v.z > b.max_z
         {
             return false
         }
@@ -1902,4 +1905,85 @@ test "eval_when_depth_cap_fails_closed" {
         k += 1u64
     }
     assert !eval_when(deep_pred, props)
+}
+
+priv fn obj_tri_cross(m: BakedMesh, tri: u64) -> math.V3 {
+    let base: u64 = tri * 3u64
+    let a: BakedVertex = m.verts[m.indices[base].to_u64()]
+    let b: BakedVertex = m.verts[m.indices[base + 1u64].to_u64()]
+    let c: BakedVertex = m.verts[m.indices[base + 2u64].to_u64()]
+    let e1: math.V3 = math.v3(b.x - a.x, b.y - a.y, b.z - a.z)
+    let e2: math.V3 = math.v3(c.x - a.x, c.y - a.y, c.z - a.z)
+    math.v3_cross(e1, e2)
+}
+
+test "decode_mesh rejects vertices outside header bounds" {
+    let tri: BakedMesh = empty_mesh()
+    tri.verts.push(fz_make_vert(0.0f32, 0.0f32, 0.0f32))
+    tri.verts.push(fz_make_vert(1.0f32, 0.0f32, 0.0f32))
+    tri.verts.push(fz_make_vert(0.0f32, 1.0f32, 1.0f32))
+    tri.indices.push(0u32)
+    tri.indices.push(1u32)
+    tri.indices.push(2u32)
+    recompute_bounds(mut tri)
+
+    let valid: Vec<u8> = encode_mesh(tri)
+    let ok: BakedMesh = decode_mesh(valid.view_of())?
+    assert ok.verts.len() == 3u64 && approx(ok.bounds.max_x, 1.0f32, 1.0e-6f32)
+
+    // Shrinking any of the 6 header bound planes so a vertex lies outside fails.
+    let offsets: [u64; 6] = [16u64, 20u64, 24u64, 28u64, 32u64, 36u64]
+    let vals: [f32; 6] = [0.25f32, 0.25f32, 0.25f32, 0.0f32, 0.5f32, 0.5f32]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let bad: Vec<u8> = encode_mesh(tri)
+        assert prim.write_u32_le(mut bad.view_of_mut(), offsets[i], vals[i].to_bits())
+        assert fz_rejects_mmsh(bad.view_of())
+        i += 1u64
+    }
+
+    // A looser box that still encloses every vertex remains accepted.
+    let loose: Vec<u8> = encode_mesh(tri)
+    assert prim.write_u32_le(mut loose.view_of_mut(), 16u64, (-1.0f32).to_bits())
+    assert prim.write_u32_le(mut loose.view_of_mut(), 28u64, (2.0f32).to_bits())
+    let ok_loose: BakedMesh = decode_mesh(loose.view_of())?
+    assert approx(ok_loose.bounds.min_x, -1.0f32, 1.0e-6f32)
+    assert approx(ok_loose.bounds.max_x, 2.0f32, 1.0e-6f32)
+}
+
+test "obj concave quad splits along reflex diagonal" {
+    let base_verts: str = "v 0 0 0\nv 1 1 0\nv 3 0 0\nv 0 3 0\n"
+    // All four cyclic rotations of the CCW dart quad produce two +Z triangles of area 1.5 (|cross| = 3.0).
+    let ccw_faces: [str; 4] = ["f 1 2 3 4\n", "f 2 3 4 1\n", "f 3 4 1 2\n", "f 4 1 2 3\n"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let m: BakedMesh = parse_obj("${base_verts}${ccw_faces[i]}")?
+        assert m.indices.len() == 6u64
+        let c0: math.V3 = obj_tri_cross(m, 0u64)
+        let c1: math.V3 = obj_tri_cross(m, 1u64)
+        assert approx(c0.z, 3.0f32, 1.0e-5f32)
+        assert approx(c1.z, 3.0f32, 1.0e-5f32)
+        i += 1u64
+    }
+
+    // For f 1 2 3 4 specifically, verify diagonal connects corners 1 and 3 (1-based 2 and 4).
+    let dart: BakedMesh = parse_obj("${base_verts}f 1 2 3 4\n")?
+    assert dart.indices[0u64] == 1u32 && dart.indices[1u64] == 2u32 && dart.indices[2u64] == 3u32
+    assert dart.indices[3u64] == 1u32 && dart.indices[4u64] == 3u32 && dart.indices[5u64] == 0u32
+
+    // Reversed (CW) concave quad keeps consistent -Z winding with area 1.5 each.
+    let cw: BakedMesh = parse_obj("${base_verts}f 1 4 3 2\n")?
+    assert approx(obj_tri_cross(cw, 0u64).z, -3.0f32, 1.0e-5f32)
+    assert approx(obj_tri_cross(cw, 1u64).z, -3.0f32, 1.0e-5f32)
+
+    // Explicit vertex normals (skipping Newell fallback) in the YZ plane still pick the reflex diagonal.
+    let yz: str = "v 0 0 0\nv 0 1 1\nv 0 3 0\nv 0 0 3\nvn 1 0 0\nf 1//1 2//1 3//1 4//1\n"
+    let yz_m: BakedMesh = parse_obj(yz)?
+    assert approx(obj_tri_cross(yz_m, 0u64).x, 3.0f32, 1.0e-5f32)
+    assert approx(obj_tri_cross(yz_m, 1u64).x, 3.0f32, 1.0e-5f32)
+
+    // Convex quad keeps the canonical 0-2 diagonal.
+    let sq: BakedMesh = parse_obj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n")?
+    assert sq.indices[0u64] == 0u32 && sq.indices[1u64] == 1u32 && sq.indices[2u64] == 2u32
+    assert sq.indices[3u64] == 0u32 && sq.indices[4u64] == 2u32 && sq.indices[5u64] == 3u32
 }
