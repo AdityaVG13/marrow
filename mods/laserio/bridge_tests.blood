@@ -907,3 +907,103 @@ test "bridge component intern table mcp1 delta sync and filter routing" {
     assert resource.Inventory.count_of(invs[0u64], pick_ench, true) == 0i64
     assert resource.Inventory.count_of(invs[1u64], pick_ench, true) == 2i64
 }
+
+test "bridge slot_handle roundtrip preserves canonical 64-bit xxh64 hashes and meta_id" {
+    // Empty sentinels stay empty in both directions.
+    assert storage.SlotStack.is_empty(laserio_stack_handle_to_slot(marrow.stack_handle_empty()))
+    assert marrow.stack_handle_is_empty(laserio_slot_to_stack_handle(storage.SlotStack.empty()))
+
+    // Every LaserIO item (1..=17) emits full 64-bit XXH64(id, 0) via content.id_hash_full
+    // and round-trips both plain (meta_id == 0) and MCP1-tagged (meta_id != 0) stacks,
+    // plus upgrades legacy folded ResourceKeys without corrupting meta_id.
+    let id: u32 = 1u32
+    while id <= ITEM_COUNT {
+        let reg: str = item_registry_id(id)
+        let want_h: u64 = content.id_hash_full(reg)
+        assert want_h != 0u64
+
+        // Plain raw 64-bit XXH64 handle (must NOT read low 32 bits of XXH64 as meta_id).
+        let sh_plain: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(want_h),
+            amount: 1i64,
+            aux_val: 0u64,
+        }
+        let ss_plain: storage.SlotStack = laserio_stack_handle_to_slot(sh_plain)
+        assert ss_plain.item_hash == want_h && ss_plain.count == 1i32 && ss_plain.meta_id == 0u32
+        let back_plain: marrow.StackHandle = laserio_slot_to_stack_handle(ss_plain)
+        assert back_plain.key.bits == want_h && back_plain.amount == 1i64 && back_plain.aux_val == 0u64
+
+        // Tagged raw 64-bit XXH64 handle.
+        let mid: u32 = 0xA000_0100u32 + id
+        let sh_tag: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(want_h),
+            amount: 1i64,
+            aux_val: mid.to_u64(),
+        }
+        let ss_tag: storage.SlotStack = laserio_stack_handle_to_slot(sh_tag)
+        assert ss_tag.item_hash == want_h && ss_tag.meta_id == mid
+        let back_tag: marrow.StackHandle = laserio_slot_to_stack_handle(ss_tag)
+        assert back_tag.key.bits == want_h && back_tag.aux_val == mid.to_u64()
+
+        // Legacy folded ResourceKey with aux_val == 0 still preserves embedded meta_id.
+        let sh_leg: marrow.StackHandle = marrow.StackHandle {
+            key: mod_item_resource_key(id, mid),
+            amount: 1i64,
+            aux_val: 0u64,
+        }
+        let ss_leg: storage.SlotStack = laserio_stack_handle_to_slot(sh_leg)
+        assert ss_leg.item_hash == want_h && ss_leg.meta_id == mid
+        let back_leg: marrow.StackHandle = laserio_slot_to_stack_handle(ss_leg)
+        assert back_leg.key.bits == want_h && back_leg.aux_val == mid.to_u64()
+
+        id += 1u32
+    }
+
+    // All 3 LaserIO blocks emit canonical 64-bit XXH64 hashes.
+    let bid: u32 = 1u32
+    while bid <= BLOCK_COUNT {
+        let breg: str = block_registry_id(bid)
+        let want_bh: u64 = content.id_hash_full(breg)
+        let bslot: storage.SlotStack = storage.SlotStack.new(want_bh, 8i32, 64i32, 0u32)
+        let bsh: marrow.StackHandle = laserio_slot_to_stack_handle(bslot)
+        assert bsh.key.bits == want_bh && bsh.amount == 8i64 && bsh.aux_val == 0u64
+        let bround: storage.SlotStack = laserio_stack_handle_to_slot(bsh)
+        assert bround.item_hash == want_bh && bround.count == 8i32 && bround.meta_id == 0u32
+
+        let bleg: marrow.StackHandle = marrow.StackHandle {
+            key: canonical_key_to_resource(content.CanonicalKey.parse(content.RES_KIND_ITEM, breg), 55u32),
+            amount: 2i64,
+            aux_val: 0u64,
+        }
+        let bleg_s: storage.SlotStack = laserio_stack_handle_to_slot(bleg)
+        assert bleg_s.item_hash == want_bh && bleg_s.meta_id == 55u32
+        let bleg_back: marrow.StackHandle = laserio_slot_to_stack_handle(bleg_s)
+        assert bleg_back.key.bits == want_bh && bleg_back.aux_val == 55u64
+        bid += 1u32
+    }
+
+    // Non-LaserIO raw 64-bit XXH64 hashes (including top nibble 0, 3, 7, 8, 13 and low32 MSB 1)
+    // keep all 64 bits intact without zeroing or overwriting the lower 32 bits.
+    let ext_ids: [str; 5] = [
+        "enderio:vibrant_alloy_ingot",
+        "minecraft:coal",
+        "minecraft:iron_ingot",
+        "minecraft:diamond_sword",
+        "minecraft:cobblestone",
+    ]
+    let ei: u64 = 0u64
+    while ei < ext_ids.len() {
+        let eh: u64 = content.id_hash_full(ext_ids[ei])
+        let emid: u32 = if ei == 3u64 { 0x1234u32 } else { 0u32 }
+        let esh: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(eh),
+            amount: 17i64,
+            aux_val: emid.to_u64(),
+        }
+        let ess: storage.SlotStack = laserio_stack_handle_to_slot(esh)
+        assert ess.item_hash == eh && ess.count == 17i32 && ess.meta_id == emid
+        let eback: marrow.StackHandle = laserio_slot_to_stack_handle(ess)
+        assert eback.key.bits == eh && eback.amount == 17i64 && eback.aux_val == emid.to_u64()
+        ei += 1u64
+    }
+}

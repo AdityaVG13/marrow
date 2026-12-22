@@ -1498,7 +1498,8 @@ priv fn lhk_port_resolve_hash(
 ) -> u64 {
     // Adopt an active populated or filtered endpoint's wire hash first so base+meta,
     // full+meta, and raw-hash peers merge cleanly even when `pctx` recorded another source.
-    if lhk_port_view_has_identity(pv) && lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key) {
+    let energy_compat: bool = kind_u8 == resource.kind_to_u8(.Energy) && pv.meta_id == resource.key_meta_hash(key)
+    if lhk_port_view_has_identity(pv) && (lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key) || energy_compat) {
         return pv.resource_hash
     }
     if lhk_port_ctx_lookup_hash(pctx_h, key.bits) is .Some(h) {
@@ -1577,6 +1578,41 @@ priv fn lhk_port_ctx_flush(pctx_h: u64) needs { marrow.WorldWrite } {
     lhk_port_materialize_pending(pend)
 }
 
+priv fn lhk_is_known_laserio_raw_hash(h: u64) -> bool {
+    mod_item_id_from_hash(h).is_some()
+        || h == mod_block_hash(BLK_LASER_NODE)
+        || h == mod_block_hash(BLK_LASER_CONNECTOR)
+        || h == mod_block_hash(BLK_LASER_CONNECTOR_ADV)
+}
+
+priv fn lhk_port_slot_to_resource_key(sh: marrow.StackHandle) -> (resource.ResourceKey, u64) {
+    let raw_bits: u64 = sh.key.bits
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if !lhk_is_known_laserio_raw_hash(raw_bits) {
+        let kind_u8: u8 = resource.key_kind_raw(sh.key)
+        if kind_u8 < 4u8 && resource.key_id(sh.key) != 0u32 {
+            let raw_meta: u32 = resource.key_meta_hash(sh.key)
+            if (aux_meta != 0u32 && raw_meta == aux_meta)
+                || (aux_meta == 0u32 && (raw_meta == 0u32 || (kind_u8 == resource.kind_to_u8(.Item) && raw_meta <= 0xFFFFu32)))
+            {
+                let eff_meta: u32 = if aux_meta != 0u32 { aux_meta } else { raw_meta }
+                return (resource.key_with_meta(sh.key, eff_meta), 0u64)
+            }
+        }
+    }
+    let id28: u32 = content.canonical_fold_id28(raw_bits)
+    (resource.key_new(.Item, id28, aux_meta), raw_bits)
+}
+
+priv fn lhk_storage_wire_key(pctx_h: u64, key: resource.ResourceKey) -> resource.ResourceKey {
+    if lhk_port_ctx_lookup_hash(pctx_h, key.bits) is .Some(h) {
+        if h != 0u64 {
+            return resource.key_from_bits(h)
+        }
+    }
+    key
+}
+
 priv fn lhk_v2_storage_transfer(
     pctx_h: u64,
     dim: i32,
@@ -1596,7 +1632,8 @@ priv fn lhk_v2_storage_transfer(
     }
     let .Some(domain) = lhk_resource_kind_to_port_domain(kind) else {
         lhk_port_ctx_flush(pctx_h)
-        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
+        let wkey: resource.ResourceKey = lhk_storage_wire_key(pctx_h, key)
+        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, wkey, signed_delta, simulate)
     }
     let kind_u8: u8 = resource.kind_to_u8(kind)
     let meta_id: u32 = resource.key_meta_hash(key)
@@ -1605,7 +1642,8 @@ priv fn lhk_v2_storage_transfer(
         lhk_port_ctx_flush(pctx_h)
         let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
         if !pv.present {
-            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, true)
+            let wkey: resource.ResourceKey = lhk_storage_wire_key(pctx_h, key)
+            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, wkey, signed_delta, true)
         }
         let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
         if signed_delta > 0i64 {
@@ -1624,7 +1662,8 @@ priv fn lhk_v2_storage_transfer(
         lhk_port_ctx_flush(pctx_h)
         let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
         if !pv.present {
-            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, false)
+            let wkey: resource.ResourceKey = lhk_storage_wire_key(pctx_h, key)
+            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, wkey, signed_delta, false)
         }
         let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
         let want: i64 = lhk_clamp_neg_i64(signed_delta)
@@ -1780,7 +1819,12 @@ priv fn lhk_v2_storage_transfer(
         }
         // Destination is vanilla storage (no `PortBus` endpoint): extract only what vanilla accepts, with rollback on shortfall.
         let need: i64 = if signed_delta < pend.remaining { signed_delta } else { pend.remaining }
-        let sim_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, need, true)
+        let dst_vkey: resource.ResourceKey = if pend.resource_hash != 0u64 {
+            resource.key_from_bits(pend.resource_hash)
+        } else {
+            lhk_storage_wire_key(pctx_h, key)
+        }
+        let sim_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, dst_vkey, need, true)
         let can_v: i64 = lhk_clamp_nonneg_le(sim_v.moved, need)
         let took: i64 = if can_v > 0i64 {
             let raw_tk: i64 = marrow.WorldWrite.port_extract(
@@ -1807,7 +1851,7 @@ priv fn lhk_v2_storage_transfer(
         }
         let moved_v: i64 = 0i64
         if took > 0i64 {
-            let put_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, took, false)
+            let put_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, dst_vkey, took, false)
             moved_v = lhk_clamp_nonneg_le(put_v.moved, took)
             if moved_v < took {
                 let _: i64 = marrow.WorldWrite.port_insert(
@@ -1827,7 +1871,7 @@ priv fn lhk_v2_storage_transfer(
         let extra_v: i64 = 0i64
         if left_pend == 0i64 && signed_delta > need && moved_v == took {
             let rem_ask: i64 = signed_delta - need
-            let ev: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, rem_ask, false)
+            let ev: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, dst_vkey, rem_ask, false)
             extra_v = lhk_clamp_nonneg_le(ev.moved, rem_ask)
         }
         let moved: i64 = moved_v + extra_v
@@ -1836,7 +1880,8 @@ priv fn lhk_v2_storage_transfer(
 
     lhk_port_materialize_pending(pend)
     if !pv.present {
-        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, false)
+        let wkey: resource.ResourceKey = lhk_storage_wire_key(pctx_h, key)
+        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, wkey, signed_delta, false)
     }
     let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
     let raw_acc: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, rhash, meta_id, signed_delta, false)
@@ -1880,7 +1925,8 @@ priv fn lhk_v2_storage_list(
         while slot < LHK_PORT_SCAN_SLOTS && written < cap {
             let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(dim, x, y, z, face, slot)
             if !marrow.stack_handle_is_empty(sh) {
-                let shadowed: bool = match resource.key_kind(sh.key) {
+                let (rk, raw_hash) = lhk_port_slot_to_resource_key(sh)
+                let shadowed: bool = match resource.key_kind(rk) {
                     .Some(kind) => match lhk_resource_kind_to_port_domain(kind) {
                         .Some(d) => (port_domain_mask & (1u8 << d)) != 0u8,
                         .None => false,
@@ -1888,7 +1934,10 @@ priv fn lhk_v2_storage_list(
                     .None => false,
                 }
                 if !shadowed {
-                    out[written] = resource.stack_new(sh.key, sh.amount)
+                    if raw_hash != 0u64 {
+                        lhk_port_ctx_record_hash(pctx_h, rk.bits, raw_hash)
+                    }
+                    out[written] = resource.stack_new(rk, sh.amount)
                     written += 1u64
                 }
             }
@@ -2268,12 +2317,7 @@ priv fn lhk_stack_handle_meta_id(sh: marrow.StackHandle) -> u32 {
     if marrow.stack_handle_is_empty(sh) {
         return component.META_ID_EMPTY
     }
-    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
-    if aux_meta != component.META_ID_EMPTY {
-        aux_meta
-    } else {
-        resource_key_meta_id(sh.key)
-    }
+    (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
 }
 
 // Disjoint 16M-ID Blood-range partition reserved for LaserIO (Ender IO uses
@@ -4074,14 +4118,21 @@ priv fn lhk_write_item_meta_to_slot(
     {
         return false
     }
-    if resource_key_meta_id(cur.key) == new_mid {
+    let full_h: u64 = content.id_hash_full(item_registry_id(item_id))
+    let cur_aux: u32 = (cur.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let cur_mid: u32 = if cur.key.bits == full_h || cur_aux != component.META_ID_EMPTY {
+        cur_aux
+    } else {
+        resource_key_meta_id(cur.key)
+    }
+    if cur_mid == new_mid {
         return false
     }
     if !lhk_mirror_component_to_host(st.meta, new_mid) {
         return false
     }
     let next_sh: marrow.StackHandle = marrow.StackHandle {
-        key: mod_item_resource_key(item_id, new_mid),
+        key: resource.key_from_bits(full_h),
         amount: 1i64,
         aux_val: new_mid.to_u64(),
     }
@@ -4191,6 +4242,79 @@ priv fn lhk_flush_held_edit_to_player(mut st: LaserLiveState) needs { marrow.Wor
     st.held_edit_dirty = false
 }
 
+priv fn lhk_slot_to_drop_key(slot: storage.SlotStack) -> resource.ResourceKey {
+    if storage.SlotStack.is_empty(slot) {
+        return resource.key_empty()
+    }
+    match mod_item_id_from_hash(slot.item_hash) {
+        .Some(id) => return mod_item_resource_key(id, slot.meta_id),
+        .None => {}
+    }
+    if slot.item_hash == mod_block_hash(BLK_LASER_NODE) {
+        return canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_node"), slot.meta_id)
+    } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR) {
+        return canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector"), slot.meta_id)
+    } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR_ADV) {
+        return canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector_advanced"), slot.meta_id)
+    }
+    resource.key_from_bits(slot.item_hash)
+}
+
+priv fn lhk_player_exists_v2(player_id: u32) -> bool needs { marrow.WorldRead } {
+    let ids: [u32; 64] = [0u32; 64]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    let i: u64 = 0u64
+    while i < lim {
+        if ids[i] == player_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lhk_insert_stack_handle_to_player_slot(
+    player_id: u32,
+    slot: u16,
+    sh: marrow.StackHandle,
+    amount: i64,
+    simulate: bool,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount <= 0i64 || marrow.stack_handle_is_empty(sh) || slot >= LASERIO_PLAYER_SLOT_MAX {
+        return 0i64
+    }
+    if !lhk_player_exists_v2(player_id) {
+        return 0i64
+    }
+    let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, slot)
+    let empty: bool = marrow.stack_handle_is_empty(cur)
+    if !empty {
+        let cur_ss: storage.SlotStack = laserio_stack_handle_to_slot(cur)
+        let sh_ss: storage.SlotStack = laserio_stack_handle_to_slot(sh)
+        if cur_ss.item_hash != sh_ss.item_hash || cur_ss.meta_id != sh_ss.meta_id {
+            return 0i64
+        }
+    }
+    let limit: i64 = laserio_resource_key_max_stack(sh.key)
+    let base_amt: i64 = if empty { 0i64 } else { cur.amount }
+    let room: i64 = if limit > base_amt { limit - base_amt } else { 0i64 }
+    let add: i64 = if amount < room { amount } else { room }
+    if add <= 0i64 || simulate {
+        return add
+    }
+    let next_sh: marrow.StackHandle = marrow.StackHandle {
+        key: sh.key,
+        amount: base_amt + add,
+        aux_val: sh.aux_val,
+    }
+    if marrow.WorldWrite.set_player_slot(player_id, slot, next_sh) {
+        add
+    } else {
+        0i64
+    }
+}
+
 priv fn lhk_carried_overflow_drop_slots(st: LaserLiveState) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
     let carried: storage.SlotStack = if st.active_session is .Some(s_ref) {
         s_ref.carried
@@ -4208,8 +4332,8 @@ priv fn lhk_carried_overflow_drop_slots(st: LaserLiveState) -> u64 needs { marro
     if lhk_resolve_player_id(st.active_player_id) is .Some(pid) {
         let slot: u16 = 0u16
         while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
-            let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, true)
-            rem -= tr.moved
+            let moved: i64 = lhk_insert_stack_handle_to_player_slot(pid, slot, sh, rem, true)
+            rem -= moved
             slot += 1u16
         }
     }
@@ -10656,7 +10780,13 @@ priv fn lhk_event_held_item(
     if !marrow.stack_handle_is_empty(sh) {
         if laserio_item_id_from_resource_key(sh.key) is .Some(iid) {
             if mod_item_hash(iid) == item_hash {
-                return (item_hash, resource_key_meta_id(sh.key))
+                let aux_m: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+                let mid: u32 = if sh.key.bits == item_hash || aux_m != component.META_ID_EMPTY {
+                    aux_m
+                } else {
+                    resource_key_meta_id(sh.key)
+                }
+                return (item_hash, mid)
             }
         }
     }
@@ -11614,7 +11744,7 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
 /// `player_dim()` if the camera coordinates are non-finite. Checks mainhand and offhand
 /// slots for `laserio:laser_wrench` and dispatches directly to `lio_submit_world_render`
 /// in `mods/laserio/render_live.blood` using a lazily cached zero-allocation `LioRenderCache`.
-pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Save } {
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Assets, marrow.Save } {
     match lhk_acquire_live_state() {
         .Busy => {}
         .Ready { handle, persisted, state } => {
@@ -11662,6 +11792,9 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
                 .Some(existing) => move existing,
                 .None => LioRenderCache.new(),
             }
+            if LaserWorld.node_count(st.world) > 0u32 {
+                let _: bool = lio_sync_render_atlas_from_assets(mut cache)
+            }
             let stats: LioRenderStats = lio_submit_world_render(
                 mut cache,
                 st,
@@ -11697,11 +11830,11 @@ priv fn lhk_return_carried_on_close(
         if pid_opt is .Some(pid) && lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(sh)) {
             let slot: u16 = 0u16
             while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
-                let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, false)
-                if tr.moved > 0i64 && st.synced_inv_valid && st.synced_inv_pid == pid {
+                let moved: i64 = lhk_insert_stack_handle_to_player_slot(pid, slot, sh, rem, false)
+                if moved > 0i64 && st.synced_inv_valid && st.synced_inv_pid == pid {
                     st.synced_inv[slot.to_u64()] = marrow.WorldRead.player_slot_get(pid, slot)
                 }
-                rem -= tr.moved
+                rem -= moved
                 slot += 1u16
             }
         }
@@ -11710,7 +11843,8 @@ priv fn lhk_return_carried_on_close(
             let dy: f64 = if std.f64.is_finite(st.cam_y) { st.cam_y } else { 0.0f64 }
             let dz: f64 = if std.f64.is_finite(st.cam_z) { st.cam_z } else { 0.0f64 }
             let pos: marrow.Vec3d = marrow.Vec3d { x: dx, y: dy, z: dz }
-            let status: u8 = lhk_try_drop_item(mut st, st.active_dim, pos, resource.stack_new(sh.key, rem))
+            let drop_key: resource.ResourceKey = lhk_slot_to_drop_key(sess.carried)
+            let status: u8 = lhk_try_drop_item(mut st, st.active_dim, pos, resource.stack_new(drop_key, rem))
             if status == LHK_DROP_OVERFLOW {
                 let rem_i32: i32 = if rem > 2_147_483_647i64 { 2_147_483_647i32 } else { rem.to_i32() }
                 let rem_slot: storage.SlotStack = storage.SlotStack.new(
@@ -11730,7 +11864,7 @@ priv fn lhk_return_carried_on_close(
                         x: dx,
                         y: dy,
                         z: dz,
-                        stack: resource.stack_new(sh.key, rem),
+                        stack: resource.stack_new(drop_key, rem),
                     })
                     st.dirty = true
                     marrow.Save.mark_dirty()

@@ -860,3 +860,107 @@ test "render_live_v32_all_29_slots_and_release_gpu_handles" {
         assert after_len == 0u64
     }
 }
+
+priv fn lrlt_stage_asset(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, path: str, data: [u8]) {
+    let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        v.push(data[i])
+        i += 1u64
+    }
+    let h: u64 = marrow.channel_hash(path)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.assets.insert(h, move v)
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lrlt_sync_atlas_zero_alloc(mut cache: LioRenderCache) -> bool needs { marrow.Assets, marrow.GpuV2 } {
+    lio_sync_render_atlas_from_assets(mut cache)
+}
+
+test "render_live_atlas_manifest_uvs_texture_lifecycle_and_zero_alloc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: LaserLiveState = LaserLiveState.new()
+    let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(2i32, 64i32, 0i32), .Connector, graph.DIR_NORTH)
+    let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(4i32, 64i32, 0i32), .ConnectorAdv, graph.DIR_UP)
+
+    let cache: LioRenderCache = LioRenderCache.new()
+
+    // 1. Foreign shared manifest (no assets/laserio/ sprites) is rejected cleanly.
+    let foreign_mf: str = "{\"width\":128,\"height\":128,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}"
+    lrlt_stage_asset(sim, LIO_ATLAS_MANIFEST_PATH, foreign_mf)
+    provide { marrow.SimHostV2(sim) } {
+        assert !lio_sync_render_atlas_from_assets(mut cache)
+        // Warm repeat probe is zero-alloc because the rejected length is cached.
+        assert !lrlt_sync_atlas_zero_alloc(mut cache)
+    }
+
+    // 2. Mod-scoped manifest + valid 4x4 PNG takes precedence, resolves exact sprite UVs, uploads & binds texture.
+    let mod_mf: str = "{\"width\":256,\"height\":256,\"asset\":\"marrow/laserio/atlas_main.png\",\"sprites\":[{\"path\":\"assets/laserio/textures/block/laser_node.png\",\"x\":16,\"y\":32,\"w\":16,\"h\":16},{\"path\":\"assets/laserio/textures/block/laser_connector.png\",\"x\":64,\"y\":0,\"w\":32,\"h\":32},{\"path\":\"assets/laserio/textures/block/laser_connector_advanced.png\",\"x\":128,\"y\":64,\"w\":32,\"h\":32}]}"
+    let rgba: [u8; 64] = [255u8; 64]
+    let png: Vec<u8> = image.encode_png_rgba8(4u32, 4u32, rgba, false)
+    lrlt_stage_asset(sim, LIO_MOD_ATLAS_MANIFEST_PATH, mod_mf)
+    lrlt_stage_asset(sim, "marrow/laserio/atlas_main.png", png.view_of())
+
+    let want_node: [u16; 4] = [
+        lrl_f32_to_unorm16(16.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(32.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(32.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(48.0f32 / 256.0f32),
+    ]
+    let want_conn: [u16; 4] = [
+        lrl_f32_to_unorm16(64.0f32 / 256.0f32),
+        0u16,
+        lrl_f32_to_unorm16(96.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(32.0f32 / 256.0f32),
+    ]
+    let want_adv: [u16; 4] = [
+        lrl_f32_to_unorm16(128.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(64.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(160.0f32 / 256.0f32),
+        lrl_f32_to_unorm16(96.0f32 / 256.0f32),
+    ]
+
+    provide { marrow.SimHostV2(sim) } {
+        assert lio_sync_render_atlas_from_assets(mut cache)
+        // Warm repeat after load is a zero-alloc no-op.
+        assert !lrlt_sync_atlas_zero_alloc(mut cache)
+        let rstats: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, 0.5f32, 2.0f32, 65.0f32, 6.0f32, 64.0f32, .None)
+        assert rstats.nodes_drawn == 1u32 && rstats.connectors_drawn == 1u32 && rstats.adv_connectors_drawn == 1u32
+    }
+
+    let (tex_cnt, bind_cnt, saw_node_uv, saw_conn_uv, saw_adv_uv): (u64, u64, bool, bool, bool) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, bool, bool, bool)>(sim, |mut ss: marrow.SimState| -> (u64, u64, bool, bool, bool) {
+            let sn: bool = false
+            let sc: bool = false
+            let sa: bool = false
+            let di: u64 = 0u64
+            while di < ss.mesh_draws.len() {
+                let ii: u64 = 0u64
+                while ii < ss.mesh_draws[di].instances.len() {
+                    let uv: [u16; 4] = ss.mesh_draws[di].instances[ii].uv_rect
+                    if uv[0] == want_node[0] && uv[1] == want_node[1] && uv[2] == want_node[2] && uv[3] == want_node[3] { sn = true }
+                    if uv[0] == want_conn[0] && uv[1] == want_conn[1] && uv[2] == want_conn[2] && uv[3] == want_conn[3] { sc = true }
+                    if uv[0] == want_adv[0] && uv[1] == want_adv[1] && uv[2] == want_adv[2] && uv[3] == want_adv[3] { sa = true }
+                    ii += 1u64
+                }
+                di += 1u64
+            }
+            (ss.custom_tex_ids.len(), ss.mesh_textures.len(), sn, sc, sa)
+        })
+    assert tex_cnt == 1u64 && bind_cnt >= 3u64 && saw_node_uv && saw_conn_uv && saw_adv_uv
+
+    // 3. release_gpu_handles deletes the uploaded atlas texture and clears all mesh handles.
+    provide { marrow.SimHostV2(sim) } {
+        LioRenderCache.release_gpu_handles(mut cache)
+    }
+    let (tex_after, mesh_after): (u64, u64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim, |mut ss: marrow.SimState| -> (u64, u64) {
+            (ss.custom_tex_ids.len(), ss.mesh_uploads.len())
+        })
+    assert tex_after == 0u64 && mesh_after == 0u64
+}

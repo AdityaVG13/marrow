@@ -1060,34 +1060,46 @@ pub fn laserio_player_slot_to_session_inv(inv_slot: u16) -> Option<u16> {
     }
 }
 
-/// Converts a `marrow.StackHandle` into a `storage.SlotStack`, normalizing LaserIO items to
-/// their canonical `mod_item_hash` so `ContainerSession` tag filters match while preserving `meta_id`.
+/// Converts a `marrow.StackHandle` into a `storage.SlotStack`, normalizing LaserIO items and
+/// blocks to their canonical 64-bit `XXH64` hash while preserving full 64-bit `sh.key.bits`
+/// for non-LaserIO items and keeping `meta_id` intact across raw and legacy folded keys.
 pub fn laserio_stack_handle_to_slot(sh: marrow.StackHandle) -> storage.SlotStack {
     if marrow.stack_handle_is_empty(sh) {
         return storage.SlotStack.empty()
     }
     let cnt: i32 = if sh.amount > 2_147_483_647i64 { 2_147_483_647i32 } else { sh.amount.to_i32() }
-    let meta_id: u32 = resource_key_meta_id(sh.key)
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
     match laserio_item_id_from_resource_key(sh.key) {
         .Some(id) => {
+            let full_h: u64 = content.id_hash_full(item_registry_id(id))
+            let meta_id: u32 = if sh.key.bits == full_h || aux_meta != component.META_ID_EMPTY {
+                aux_meta
+            } else {
+                resource_key_meta_id(sh.key)
+            }
             let ms: i32 = item_max_stack(id).to_i32()
-            return storage.SlotStack.new(mod_item_hash(id), cnt, if ms > 0i32 { ms } else { 64i32 }, meta_id)
+            return storage.SlotStack.new(full_h, cnt, if ms > 0i32 { ms } else { 64i32 }, meta_id)
         }
         .None => {}
     }
     match laserio_block_id_from_resource_key(sh.key) {
         .Some(bid) => {
-            return storage.SlotStack.new(mod_block_hash(bid), cnt, 64i32, meta_id)
+            let full_h: u64 = content.id_hash_full(block_registry_id(bid))
+            let meta_id: u32 = if sh.key.bits == full_h || aux_meta != component.META_ID_EMPTY {
+                aux_meta
+            } else {
+                resource_key_meta_id(sh.key)
+            }
+            return storage.SlotStack.new(full_h, cnt, 64i32, meta_id)
         }
         .None => {}
     }
-    let base: u64 = resource.key_base(sh.key).bits
-    let h: u64 = if base != 0u64 { base } else { sh.key.bits }
-    storage.SlotStack.new(h, cnt, 64i32, meta_id)
+    storage.SlotStack.new(sh.key.bits, cnt, 64i32, aux_meta)
 }
 
-/// Converts a `storage.SlotStack` back into a `marrow.StackHandle`, preserving LaserIO
-/// canonical keys and `meta_id` losslessly across round-trips.
+/// Converts a `storage.SlotStack` back into a `marrow.StackHandle`, emitting canonical 64-bit
+/// `XXH64` (`content.id_hash_full`) hashes for LaserIO items and blocks, preserving full 64-bit
+/// `slot.item_hash` for non-LaserIO items, and storing `meta_id` in `aux_val`.
 pub fn laserio_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHandle {
     if storage.SlotStack.is_empty(slot) {
         return marrow.stack_handle_empty()
@@ -1095,7 +1107,7 @@ pub fn laserio_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHand
     match mod_item_id_from_hash(slot.item_hash) {
         .Some(id) => {
             return marrow.StackHandle {
-                key: mod_item_resource_key(id, slot.meta_id),
+                key: resource.key_from_bits(content.id_hash_full(item_registry_id(id))),
                 amount: slot.count.to_i64(),
                 aux_val: slot.meta_id.to_u64(),
             }
@@ -1104,25 +1116,28 @@ pub fn laserio_slot_to_stack_handle(slot: storage.SlotStack) -> marrow.StackHand
     }
     if slot.item_hash == mod_block_hash(BLK_LASER_NODE) {
         return marrow.StackHandle {
-            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_node"), slot.meta_id),
+            key: resource.key_from_bits(content.id_hash_full("laserio:laser_node")),
             amount: slot.count.to_i64(),
             aux_val: slot.meta_id.to_u64(),
         }
     } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR) {
         return marrow.StackHandle {
-            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector"), slot.meta_id),
+            key: resource.key_from_bits(content.id_hash_full("laserio:laser_connector")),
             amount: slot.count.to_i64(),
             aux_val: slot.meta_id.to_u64(),
         }
     } else if slot.item_hash == mod_block_hash(BLK_LASER_CONNECTOR_ADV) {
         return marrow.StackHandle {
-            key: canonical_key_to_resource(canonical_item_key(LASERIO_NS, "laser_connector_advanced"), slot.meta_id),
+            key: resource.key_from_bits(content.id_hash_full("laserio:laser_connector_advanced")),
             amount: slot.count.to_i64(),
             aux_val: slot.meta_id.to_u64(),
         }
     }
-    let rk: resource.ResourceKey = resource_key_with_meta_id(resource.key_from_bits(slot.item_hash), slot.meta_id)
-    marrow.StackHandle { key: rk, amount: slot.count.to_i64(), aux_val: slot.meta_id.to_u64() }
+    marrow.StackHandle {
+        key: resource.key_from_bits(slot.item_hash),
+        amount: slot.count.to_i64(),
+        aux_val: slot.meta_id.to_u64(),
+    }
 }
 
 priv fn lbr_player_exists(player_id: u32) -> bool needs { marrow.WorldRead } {

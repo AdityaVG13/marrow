@@ -59,6 +59,25 @@ pub const LIO_ADV_SHIMMER_PARTICLE_COUNT: u32 = 6u32
 /// Exact wireframe segment count emitted for a `LaserWrench` selection box (`12` edges).
 pub const LIO_WRENCH_BOX_SEGMENTS: u32 = 12u32
 
+/// Mod-scoped VFS path of LaserIO's stitched atlas manifest (preferred over shared manifest).
+pub const LIO_MOD_ATLAS_MANIFEST_PATH: str = "marrow/laserio/atlas_manifest.json"
+
+/// Shared VFS path of the stitched atlas manifest (accepted only when LaserIO sprites are present).
+pub const LIO_ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
+
+priv const LRL_FULL_UV_RECT: [u16; 4] = [0u16, 0u16, 65535u16, 65535u16]
+priv const LRL_MAX_ATLAS_MANIFEST_BYTES: u64 = 4_194_304u64
+priv const LRL_ATLAS_INITIAL_BUF: u64 = 65_536u64
+priv const LRL_MAX_ATLAS_PAGES: u64 = 64u64
+priv const LRL_MAX_ATLAS_SPRITES: u64 = 16_384u64
+priv const LRL_MAX_ATLAS_PATH_BYTES: u64 = 512u64
+priv const LRL_U32_MAX_U64: u64 = 4_294_967_295u64
+priv const LRL_TEX_NODE: str = "assets/laserio/textures/block/laser_node.png"
+priv const LRL_TEX_NODE_ANIM: str = "assets/laserio/textures/block/laser_node_anim.png"
+priv const LRL_TEX_CONN: str = "assets/laserio/textures/block/laser_connector.png"
+priv const LRL_TEX_CONN_32: str = "assets/laserio/textures/block/laser_connector_32.png"
+priv const LRL_TEX_ADV: str = "assets/laserio/textures/block/laser_connector_advanced.png"
+priv const LRL_TEX_ADV_32: str = "assets/laserio/textures/block/laser_connector_advanced_32.png"
 priv const LRL_INST_CHUNK_CAP: u64 = 32u64
 priv const LRL_BEAM_CHUNK_CAP: u64 = 64u64
 priv const LRL_LINE_CHUNK_CAP: u64 = 32u64
@@ -126,6 +145,19 @@ pub struct LioRenderCache {
     priv last_total_units_moved: i64,
     priv last_transfer_time_sec: f32,
     priv has_transfer_seen: bool,
+    priv uv_node: [u16; 4],
+    priv uv_connector: [u16; 4],
+    priv uv_connector_adv: [u16; 4],
+    priv has_uv_node: bool,
+    priv has_uv_connector: bool,
+    priv has_uv_connector_adv: bool,
+    priv atlas_tex_id: u32,
+    priv atlas_from_mod_scope: bool,
+    priv atlas_loaded: bool,
+    priv atlas_tex_attempted: bool,
+    priv atlas_mod_rejected_len: u64,
+    priv atlas_shared_rejected_len: u64,
+    priv atlas_page0_asset: str,
 }
 
 /// Per-frame draw, culling, registration, and effect counters returned by `lio_submit_world_render`.
@@ -195,7 +227,7 @@ priv fn lrl_empty_inst() -> marrow.MeshInstance {
         rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
         quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
         scale_yz: [1.0f32, 1.0f32],
-        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        uv_rect: LRL_FULL_UV_RECT,
         rgba_le: 0xFFFF_FFFFu32,
         light_mat: [LRL_LIGHT_FULL, LRL_LIGHT_FULL, 0u8, LRL_AO_FULL],
         meta: [0u16, 0u16, 0u16, 0u16],
@@ -243,6 +275,19 @@ pub fn LioRenderCache.new() -> LioRenderCache {
         last_total_units_moved: 0i64,
         last_transfer_time_sec: 0.0f32,
         has_transfer_seen: false,
+        uv_node: LRL_FULL_UV_RECT,
+        uv_connector: LRL_FULL_UV_RECT,
+        uv_connector_adv: LRL_FULL_UV_RECT,
+        has_uv_node: false,
+        has_uv_connector: false,
+        has_uv_connector_adv: false,
+        atlas_tex_id: 0u32,
+        atlas_from_mod_scope: false,
+        atlas_loaded: false,
+        atlas_tex_attempted: false,
+        atlas_mod_rejected_len: 0u64,
+        atlas_shared_rejected_len: 0u64,
+        atlas_page0_asset: "",
     }
 }
 
@@ -263,6 +308,19 @@ pub fn LioRenderCache.invalidate(mut cache: LioRenderCache) {
     cache.connector_adv_crystal = 0u32
     cache.connector_adv_halo = 0u32
     cache.mesh_tried_mask = 0u64
+    cache.uv_node = LRL_FULL_UV_RECT
+    cache.uv_connector = LRL_FULL_UV_RECT
+    cache.uv_connector_adv = LRL_FULL_UV_RECT
+    cache.has_uv_node = false
+    cache.has_uv_connector = false
+    cache.has_uv_connector_adv = false
+    cache.atlas_tex_id = 0u32
+    cache.atlas_from_mod_scope = false
+    cache.atlas_loaded = false
+    cache.atlas_tex_attempted = false
+    cache.atlas_mod_rejected_len = 0u64
+    cache.atlas_shared_rejected_len = 0u64
+    cache.atlas_page0_asset = ""
     lrl_reset_frame_cursors(mut cache)
 }
 
@@ -287,6 +345,10 @@ pub fn LioRenderCache.release_gpu_handles(mut cache: LioRenderCache) needs { mar
             }
         }
         s += 1u64
+    }
+    if cache.atlas_tex_id != 0u32 {
+        let _: bool = marrow.GpuV2.texture_delete(cache.atlas_tex_id)
+        cache.atlas_tex_id = 0u32
     }
     LioRenderCache.invalidate(mut cache)
 }
@@ -756,6 +818,9 @@ priv fn lrl_ensure_slot(mut cache: LioRenderCache, slot: u64, mut stats: LioRend
         lrl_slot_upload_flags(slot),
     )
     if id != 0u32 {
+        if cache.atlas_tex_id != 0u32 && lrl_slot_has_uv(cache, slot) {
+            let _: bool = marrow.GpuV2.mesh_set_texture(id, cache.atlas_tex_id)
+        }
         lrl_set_slot_mesh_id(mut cache, slot, id)
         stats.meshes_registered_now += 1u32
     }
@@ -808,7 +873,9 @@ priv fn lrl_push_inst(
         lrl_flush_inst_slot(mut cache, slot, mut stats)
     }
     let cur: u64 = cache.inst_counts[slot].to_u64()
-    cache.inst_slab[slot * LRL_INST_CHUNK_CAP + cur] = inst
+    let out_inst: marrow.MeshInstance = inst
+    out_inst.uv_rect = lrl_slot_uv_rect(cache, slot)
+    cache.inst_slab[slot * LRL_INST_CHUNK_CAP + cur] = out_inst
     cache.inst_counts[slot] = (cur + 1u64).to_u16()
     true
 }
@@ -946,7 +1013,7 @@ priv fn lrl_make_inst(
         rel_pos_sx: [rx, ry, rz, scale],
         quat,
         scale_yz: [scale, scale],
-        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        uv_rect: LRL_FULL_UV_RECT,
         rgba_le: gpu.pack_rgba_le(rgba),
         light_mat: [LRL_LIGHT_FULL, LRL_LIGHT_FULL, emissive, LRL_AO_FULL],
         meta: [0u16, 0u16, flags, 0u16],
@@ -1154,6 +1221,497 @@ priv fn lrl_push_dual_beam_bytes(
 }
 
 // ---------------------------------------------------------------------------
+// Atlas Manifest UV Resolution and Backing Texture Upload
+// ---------------------------------------------------------------------------
+
+priv enum LrlAssetRead {
+    Missing,
+    Invalid,
+    Found(Vec<u8>),
+}
+
+priv struct LrlParsedAtlas {
+    pub uv_node: [u16; 4],
+    pub uv_connector: [u16; 4],
+    pub uv_connector_adv: [u16; 4],
+    pub has_uv_node: bool,
+    pub has_uv_node_exact: bool,
+    pub has_uv_connector: bool,
+    pub has_uv_connector_exact: bool,
+    pub has_uv_connector_adv: bool,
+    pub has_uv_connector_adv_exact: bool,
+    pub has_laserio_sprite: bool,
+    pub page0_asset: str,
+}
+
+priv fn lrl_parsed_atlas_empty() -> LrlParsedAtlas {
+    LrlParsedAtlas {
+        uv_node: LRL_FULL_UV_RECT,
+        uv_connector: LRL_FULL_UV_RECT,
+        uv_connector_adv: LRL_FULL_UV_RECT,
+        has_uv_node: false,
+        has_uv_node_exact: false,
+        has_uv_connector: false,
+        has_uv_connector_exact: false,
+        has_uv_connector_adv: false,
+        has_uv_connector_adv_exact: false,
+        has_laserio_sprite: false,
+        page0_asset: "",
+    }
+}
+
+priv fn lrl_f32_to_unorm16(v: f32) -> u16 {
+    let c: f32 = math.clamp01(v)
+    let scaled: f32 = std.f32.floor(c * 65535.0f32 + 0.5f32)
+    math.clamp_f32(scaled, 0.0f32, 65535.0f32).to_u32().to_u16()
+}
+
+priv fn lrl_uv_to_unorm16_rect(u0: f32, v0: f32, u1: f32, v1: f32) -> [u16; 4] {
+    [
+        lrl_f32_to_unorm16(u0),
+        lrl_f32_to_unorm16(v0),
+        lrl_f32_to_unorm16(u1),
+        lrl_f32_to_unorm16(v1),
+    ]
+}
+
+priv fn lrl_slot_has_uv(cache: LioRenderCache, slot: u64) -> bool {
+    if slot == LIO_MESH_SLOT_NODE_FRAME
+        || slot == LIO_MESH_SLOT_NODE_CORE
+        || (slot >= LIO_MESH_SLOT_NODE_PLATE_BASE && slot < LIO_MESH_SLOT_NODE_PLATE_BASE + 6u64)
+    {
+        cache.has_uv_node
+    } else if (slot >= LIO_MESH_SLOT_CONN_BODY_BASE && slot < LIO_MESH_SLOT_CONN_BODY_BASE + 6u64)
+        || slot == LIO_MESH_SLOT_CONN_CRYSTAL
+    {
+        cache.has_uv_connector
+    } else if (slot >= LIO_MESH_SLOT_ADV_BODY_BASE && slot < LIO_MESH_SLOT_ADV_BODY_BASE + 6u64)
+        || (slot >= LIO_MESH_SLOT_ADV_TRIM_BASE && slot < LIO_MESH_SLOT_ADV_TRIM_BASE + 6u64)
+        || slot == LIO_MESH_SLOT_ADV_CRYSTAL
+        || slot == LIO_MESH_SLOT_ADV_HALO
+    {
+        cache.has_uv_connector_adv
+    } else {
+        false
+    }
+}
+
+priv fn lrl_slot_uv_rect(cache: LioRenderCache, slot: u64) -> [u16; 4] {
+    if slot == LIO_MESH_SLOT_NODE_FRAME
+        || slot == LIO_MESH_SLOT_NODE_CORE
+        || (slot >= LIO_MESH_SLOT_NODE_PLATE_BASE && slot < LIO_MESH_SLOT_NODE_PLATE_BASE + 6u64)
+    {
+        if cache.has_uv_node { cache.uv_node } else { LRL_FULL_UV_RECT }
+    } else if (slot >= LIO_MESH_SLOT_CONN_BODY_BASE && slot < LIO_MESH_SLOT_CONN_BODY_BASE + 6u64)
+        || slot == LIO_MESH_SLOT_CONN_CRYSTAL
+    {
+        if cache.has_uv_connector { cache.uv_connector } else { LRL_FULL_UV_RECT }
+    } else if (slot >= LIO_MESH_SLOT_ADV_BODY_BASE && slot < LIO_MESH_SLOT_ADV_BODY_BASE + 6u64)
+        || (slot >= LIO_MESH_SLOT_ADV_TRIM_BASE && slot < LIO_MESH_SLOT_ADV_TRIM_BASE + 6u64)
+        || slot == LIO_MESH_SLOT_ADV_CRYSTAL
+        || slot == LIO_MESH_SLOT_ADV_HALO
+    {
+        if cache.has_uv_connector_adv { cache.uv_connector_adv } else { LRL_FULL_UV_RECT }
+    } else {
+        LRL_FULL_UV_RECT
+    }
+}
+
+priv fn lrl_valid_uv_unit(u0: f32, v0: f32, u1: f32, v1: f32) -> bool {
+    std.f32.is_finite(u0)
+        && std.f32.is_finite(v0)
+        && std.f32.is_finite(u1)
+        && std.f32.is_finite(v1)
+        && u0 >= 0.0f32 && u1 <= 1.0f32 && u0 <= u1
+        && v0 >= 0.0f32 && v1 <= 1.0f32 && v0 <= v1
+        && !(u0 == u1 && v0 == v1)
+}
+
+priv fn lrl_opt_f32_field(obj: std.json.Cursor, key: str) -> Option<f32> fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .Some(c) => .Some(c.as_f64()?.to_f32()),
+        .None => .None,
+    }
+}
+
+priv fn lrl_parse_page_entry(el: std.json.Cursor, fallback_idx: u64) -> Option<(u64, u32, u32, str)> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let pidx: u64 = match el.opt_field("index")? {
+            .Some(ic) => ic.as_u64()?,
+            .None => fallback_idx,
+        }
+        if pidx >= LRL_MAX_ATLAS_PAGES {
+            return .None
+        }
+        let .Some(w) = el.opt_u64("width")? else { return .None }
+        let .Some(h) = el.opt_u64("height")? else { return .None }
+        if w == 0u64 || h == 0u64 || w > LRL_U32_MAX_U64 || h > LRL_U32_MAX_U64 {
+            return .None
+        }
+        let asset: str = match el.opt_str("asset")? {
+            .Some(a) => if a.len() > 0u64 && a.len() <= LRL_MAX_ATLAS_PATH_BYTES { a } else { "" },
+            .None => "",
+        }
+        .Some((pidx, w.to_u32(), h.to_u32(), move asset))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn lrl_apply_sprite_obj(
+    mut out: LrlParsedAtlas,
+    el: std.json.Cursor,
+    page_dims: [(u32, u32)],
+) {
+    let parsed: Option<(str, u64, [u16; 4])> = try {
+        if el.kind()? != .Object {
+            return
+        }
+        let .Some(path) = el.opt_str("path")? else { return }
+        if path.len() == 0u64 || path.len() > LRL_MAX_ATLAS_PATH_BYTES {
+            return
+        }
+        if path.starts_with("assets/laserio/") {
+            out.has_laserio_sprite = true
+        }
+        let pidx: u64 = match el.opt_field("page")? {
+            .Some(pc) => pc.as_u64()?,
+            .None => 0u64,
+        }
+        if pidx >= LRL_MAX_ATLAS_PAGES {
+            return
+        }
+        let u0_o: Option<f32> = lrl_opt_f32_field(el, "u0")?
+        let v0_o: Option<f32> = lrl_opt_f32_field(el, "v0")?
+        let u1_o: Option<f32> = lrl_opt_f32_field(el, "u1")?
+        let v1_o: Option<f32> = lrl_opt_f32_field(el, "v1")?
+        if u0_o is .Some(u0) && v0_o is .Some(v0) && u1_o is .Some(u1) && v1_o is .Some(v1) {
+            if !lrl_valid_uv_unit(u0, v0, u1, v1) {
+                return
+            }
+            .Some((move path, pidx, lrl_uv_to_unorm16_rect(u0, v0, u1, v1)))
+        } else {
+            let .Some(xv) = el.opt_u64("x")? else { return }
+            let .Some(yv) = el.opt_u64("y")? else { return }
+            let .Some(wv) = el.opt_u64("w")? else { return }
+            let .Some(hv) = el.opt_u64("h")? else { return }
+            if wv == 0u64 || hv == 0u64 || pidx >= page_dims.len() {
+                return
+            }
+            let dims: (u32, u32) = page_dims[pidx]
+            if dims.0 == 0u32 || dims.1 == 0u32 {
+                return
+            }
+            if xv > dims.0.to_u64() || wv > dims.0.to_u64() - xv {
+                return
+            }
+            if yv > dims.1.to_u64() || hv > dims.1.to_u64() - yv {
+                return
+            }
+            let use_h: u32 = if path == LRL_TEX_NODE_ANIM && hv > wv { wv.to_u32() } else { hv.to_u32() }
+            let suv: mesh.SpriteUv = mesh.SpriteUv.from_px(xv.to_u32(), yv.to_u32(), wv.to_u32(), use_h, dims.0, dims.1)
+            .Some((move path, pidx, lrl_uv_to_unorm16_rect(suv.u0, suv.v0, suv.u1, suv.v1)))
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some((path, pidx, rect)) = parsed else {
+        return
+    }
+    if pidx != 0u64 {
+        return
+    }
+    if path == LRL_TEX_NODE {
+        out.uv_node = rect
+        out.has_uv_node = true
+        out.has_uv_node_exact = true
+    } else if path == LRL_TEX_NODE_ANIM && !out.has_uv_node_exact {
+        out.uv_node = rect
+        out.has_uv_node = true
+    } else if path == LRL_TEX_CONN {
+        out.uv_connector = rect
+        out.has_uv_connector = true
+        out.has_uv_connector_exact = true
+    } else if path == LRL_TEX_CONN_32 && !out.has_uv_connector_exact {
+        out.uv_connector = rect
+        out.has_uv_connector = true
+    } else if path == LRL_TEX_ADV {
+        out.uv_connector_adv = rect
+        out.has_uv_connector_adv = true
+        out.has_uv_connector_adv_exact = true
+    } else if path == LRL_TEX_ADV_32 && !out.has_uv_connector_adv_exact {
+        out.uv_connector_adv = rect
+        out.has_uv_connector_adv = true
+    }
+}
+
+priv fn lrl_parse_manifest_inner(raw: [u8]) -> Option<LrlParsedAtlas> fails { std.json.Bad } {
+    let verify: std.json.Cursor = std.json.Cursor.new(raw)
+    verify.skip_value()?
+    if !verify.at_end() {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    if root.kind()? != .Object {
+        return .None
+    }
+    let out: LrlParsedAtlas = lrl_parsed_atlas_empty()
+    let page_dims: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(LRL_MAX_ATLAS_PAGES, (0u32, 0u32))
+    let rw_o: Option<u64> = root.opt_u64("width")?
+    let rh_o: Option<u64> = root.opt_u64("height")?
+    if rw_o is .Some(rw) && rh_o is .Some(rh) && rw > 0u64 && rh > 0u64 && rw <= LRL_U32_MAX_U64 && rh <= LRL_U32_MAX_U64 {
+        page_dims[0u64] = (rw.to_u32(), rh.to_u32())
+    }
+    if root.opt_str("asset")? is .Some(ra) {
+        if ra.len() > 0u64 && ra.len() <= LRL_MAX_ATLAS_PATH_BYTES {
+            out.page0_asset = move ra
+        }
+    }
+    if root.opt_field("pages")? is .Some(pages_cur) {
+        if pages_cur.kind()? == .Array {
+            let it: std.json.Cursor = pages_cur
+            let pi: u64 = 0u64
+            while pi < LRL_MAX_ATLAS_PAGES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if lrl_parse_page_entry(el, pi) is .Some((pidx, pw, ph, passet)) {
+                            page_dims[pidx] = (pw, ph)
+                            if pidx == 0u64 && passet.len() > 0u64 && out.page0_asset.len() == 0u64 {
+                                out.page0_asset = move passet
+                            }
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+        }
+    }
+    if root.opt_field("sprites")? is .Some(sp_cur) {
+        if sp_cur.kind()? == .Array {
+            let it: std.json.Cursor = sp_cur
+            let si: u64 = 0u64
+            while si < LRL_MAX_ATLAS_SPRITES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => lrl_apply_sprite_obj(mut out, el, page_dims.view_of()),
+                }
+                si += 1u64
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn lrl_parse_manifest_json(raw: [u8]) -> Option<LrlParsedAtlas> {
+    if raw.len() == 0u64 || raw.len() > LRL_MAX_ATLAS_MANIFEST_BYTES {
+        return .None
+    }
+    try {
+        lrl_parse_manifest_inner(raw)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn lrl_read_asset_bounded(path: str, max_bytes: u64) -> LrlAssetRead needs { marrow.Assets } {
+    if path.len() == 0u64 || max_bytes == 0u64 {
+        return LrlAssetRead.Missing
+    }
+    let path_hash: u64 = marrow.channel_hash(path)
+    if !marrow.Assets.asset_exists(path_hash) {
+        return LrlAssetRead.Missing
+    }
+    let init_cap: u64 = if LRL_ATLAS_INITIAL_BUF < max_bytes { LRL_ATLAS_INITIAL_BUF } else { max_bytes }
+    let buf: Vec<u8> = Vec.filled<u8>(init_cap, 0u8)
+    let total: i64 = marrow.Assets.read_asset(path_hash, mut buf.view_of_mut())
+    if total < 0i64 {
+        return LrlAssetRead.Missing
+    }
+    if total == 0i64 || total.to_u64() > max_bytes {
+        return LrlAssetRead.Invalid
+    }
+    let need: u64 = total.to_u64()
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Assets.read_asset(path_hash, mut big.view_of_mut())
+        if got != total {
+            return LrlAssetRead.Invalid
+        }
+        buf = move big
+    } else if need < buf.len() {
+        buf.truncate(need)
+    }
+    LrlAssetRead.Found(move buf)
+}
+
+priv fn lrl_try_upload_atlas_png(path: str, max_bytes: u64) -> u32 needs { marrow.Assets, marrow.GpuV2 } {
+    match lrl_read_asset_bounded(path, max_bytes) {
+        .Found(png_bytes) => {
+            let dec_opt: Option<image.RgbaImage> = try {
+                .Some(image.decode_png_rgba8(png_bytes.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            match dec_opt {
+                .Some(img) => {
+                    let w: u32 = img.width
+                    let h: u32 = img.height
+                    let want: u64 = w.to_u64() * h.to_u64() * 4u64
+                    if w == 0u32
+                        || h == 0u32
+                        || w > marrow.GPU_TEX_MAX_DIM
+                        || h > marrow.GPU_TEX_MAX_DIM
+                        || img.pixels.len() != want
+                    {
+                        0u32
+                    } else {
+                        marrow.GpuV2.texture_upload_rgba8(w, h, img.pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+                    }
+                }
+                .None => 0u32,
+            }
+        }
+        .Missing => 0u32,
+        .Invalid => 0u32,
+    }
+}
+
+priv fn lrl_probe_asset_len(path: str) -> i64 needs { marrow.Assets } {
+    let h: u64 = marrow.channel_hash(path)
+    if !marrow.Assets.asset_exists(h) {
+        return -1i64
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    marrow.Assets.read_asset(h, mut probe)
+}
+
+/// Lazily loads LaserIO's stitched atlas manifest from `marrow.Assets` (preferring
+/// `LIO_MOD_ATLAS_MANIFEST_PATH` before `LIO_ATLAS_MANIFEST_PATH`, rejecting foreign shared
+/// manifests lacking `assets/laserio/` sprites), caches resolved normalized `u16` sprite UV
+/// rectangles for nodes and connectors, and uploads/binds page 0's PNG backing texture via
+/// `marrow.GpuV2` once per reload. Warm calls perform zero heap allocations.
+///
+/// Returns `true` when resolved UV rectangles or the bound atlas texture changed.
+pub fn lio_sync_render_atlas_from_assets(mut cache: LioRenderCache) -> bool needs { marrow.Assets, marrow.GpuV2 } {
+    let changed: bool = false
+    let resp_cap: u64 = marrow.BMOD_MAX_RESP_BYTES - 12u64
+    let mf_max: u64 = if LRL_MAX_ATLAS_MANIFEST_BYTES < resp_cap { LRL_MAX_ATLAS_MANIFEST_BYTES } else { resp_cap }
+
+    if !cache.atlas_loaded {
+        let mod_len: i64 = lrl_probe_asset_len(LIO_MOD_ATLAS_MANIFEST_PATH)
+        let from_mod: bool = false
+        let loaded_opt: Option<LrlParsedAtlas> = if mod_len >= 0i64 {
+            let ml_u: u64 = mod_len.to_u64()
+            if ml_u == 0u64 || ml_u == cache.atlas_mod_rejected_len {
+                .None
+            } else {
+                match lrl_read_asset_bounded(LIO_MOD_ATLAS_MANIFEST_PATH, mf_max) {
+                    .Found(raw) => match lrl_parse_manifest_json(raw.view_of()) {
+                        .Some(parsed) => {
+                            from_mod = true
+                            cache.atlas_mod_rejected_len = 0u64
+                            .Some(move parsed)
+                        }
+                        .None => {
+                            cache.atlas_mod_rejected_len = ml_u
+                            .None
+                        }
+                    },
+                    .Invalid => {
+                        cache.atlas_mod_rejected_len = ml_u
+                        .None
+                    }
+                    .Missing => .None,
+                }
+            }
+        } else {
+            let sh_len: i64 = lrl_probe_asset_len(LIO_ATLAS_MANIFEST_PATH)
+            if sh_len <= 0i64 || sh_len.to_u64() == cache.atlas_shared_rejected_len {
+                .None
+            } else {
+                let sl_u: u64 = sh_len.to_u64()
+                match lrl_read_asset_bounded(LIO_ATLAS_MANIFEST_PATH, mf_max) {
+                    .Found(raw) => match lrl_parse_manifest_json(raw.view_of()) {
+                        .Some(parsed) => {
+                            if parsed.has_laserio_sprite {
+                                cache.atlas_shared_rejected_len = 0u64
+                                .Some(move parsed)
+                            } else {
+                                cache.atlas_shared_rejected_len = sl_u
+                                .None
+                            }
+                        }
+                        .None => {
+                            cache.atlas_shared_rejected_len = sl_u
+                            .None
+                        }
+                    },
+                    .Invalid => {
+                        cache.atlas_shared_rejected_len = sl_u
+                        .None
+                    }
+                    .Missing => .None,
+                }
+            }
+        }
+        if loaded_opt is .Some(parsed) {
+            cache.uv_node = parsed.uv_node
+            cache.uv_connector = parsed.uv_connector
+            cache.uv_connector_adv = parsed.uv_connector_adv
+            cache.has_uv_node = parsed.has_uv_node
+            cache.has_uv_connector = parsed.has_uv_connector
+            cache.has_uv_connector_adv = parsed.has_uv_connector_adv
+            cache.atlas_page0_asset = move parsed.page0_asset
+            cache.atlas_from_mod_scope = from_mod
+            cache.atlas_loaded = true
+            cache.atlas_tex_attempted = false
+            changed = true
+        }
+    }
+
+    if cache.atlas_loaded
+        && !cache.atlas_tex_attempted
+        && (cache.has_uv_node || cache.has_uv_connector || cache.has_uv_connector_adv)
+    {
+        cache.atlas_tex_attempted = true
+        let tid: u32 = if cache.atlas_page0_asset.len() > 0u64 {
+            lrl_try_upload_atlas_png(cache.atlas_page0_asset, resp_cap)
+        } else {
+            0u32
+        }
+        if tid == 0u32 {
+            tid = if cache.atlas_from_mod_scope {
+                let t0: u32 = lrl_try_upload_atlas_png("marrow/laserio/atlas_main.png", resp_cap)
+                if t0 != 0u32 { t0 } else { lrl_try_upload_atlas_png("marrow/laserio/atlas_0.png", resp_cap) }
+            } else {
+                let t0: u32 = lrl_try_upload_atlas_png("marrow/atlas_main.png", resp_cap)
+                if t0 != 0u32 { t0 } else { lrl_try_upload_atlas_png("marrow/atlas_0.png", resp_cap) }
+            }
+        }
+        if tid != 0u32 {
+            if cache.atlas_tex_id != 0u32 && cache.atlas_tex_id != tid {
+                let _: bool = marrow.GpuV2.texture_delete(cache.atlas_tex_id)
+            }
+            cache.atlas_tex_id = tid
+            let s: u64 = 0u64
+            while s < LIO_MESH_SLOT_COUNT {
+                let mid: u32 = LioRenderCache.slot_mesh_id(cache, s)
+                if mid != 0u32 && lrl_slot_has_uv(cache, s) {
+                    let _: bool = marrow.GpuV2.mesh_set_texture(mid, tid)
+                }
+                s += 1u64
+            }
+            changed = true
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
 // World Render Submission Entrypoint
 // ---------------------------------------------------------------------------
 
@@ -1297,8 +1855,13 @@ pub fn lio_submit_world_render(
                         }
                         f += 1u8
                     }
+                    let frame_rgba: u32 = if cache.atlas_tex_id != 0u32 && cache.has_uv_node {
+                        0xFFFF_FFFFu32
+                    } else {
+                        LRL_TINT_NODE_FRAME
+                    }
                     let frame_inst: marrow.MeshInstance = lrl_make_inst(
-                        bx, by, bz, 1.0f32, id_quat, LRL_TINT_NODE_FRAME, 0u8, 0u16,
+                        bx, by, bz, 1.0f32, id_quat, frame_rgba, 0u8, 0u16,
                     )
                     let _: bool = lrl_push_inst(mut cache, LIO_MESH_SLOT_NODE_FRAME, frame_inst, mut stats)
                     // Keep the axis-aligned 6x6x6 core pulsing cleanly inside the [4..12] inner bevel cage.
@@ -1324,8 +1887,13 @@ pub fn lio_submit_world_render(
                 } else if kind == conn_u8 {
                     let facing: u8 = LaserWorld.node_facing(st.world, nid)
                     let fu: u64 = if facing < 6u8 { facing.to_u64() } else { mesh.FACE_NORTH.to_u64() }
+                    let body_rgba: u32 = if cache.atlas_tex_id != 0u32 && cache.has_uv_connector {
+                        0xFFFF_FFFFu32
+                    } else {
+                        LRL_TINT_CONN_BODY
+                    }
                     let body_inst: marrow.MeshInstance = lrl_make_inst(
-                        bx, by, bz, 1.0f32, id_quat, LRL_TINT_CONN_BODY, 0u8, 0u16,
+                        bx, by, bz, 1.0f32, id_quat, body_rgba, 0u8, 0u16,
                     )
                     let _: bool = lrl_push_inst(mut cache, LIO_MESH_SLOT_CONN_BODY_BASE + fu, body_inst, mut stats)
                     let cry_rgba: u32 = if st.world.node_color_rgba[nu] != DEFAULT_LASER_COLOR_RGBA {
@@ -1352,8 +1920,13 @@ pub fn lio_submit_world_render(
                         && LaserWorld.is_alive(st.world, partner)
                         && st.world.grid.node_dim[partner.to_u64()] != dim
 
+                    let obs_rgba: u32 = if cache.atlas_tex_id != 0u32 && cache.has_uv_connector_adv {
+                        0xFFFF_FFFFu32
+                    } else {
+                        LRL_TINT_ADV_OBSIDIAN
+                    }
                     let obs_inst: marrow.MeshInstance = lrl_make_inst(
-                        bx, by, bz, 1.0f32, id_quat, LRL_TINT_ADV_OBSIDIAN, 0u8, 0u16,
+                        bx, by, bz, 1.0f32, id_quat, obs_rgba, 0u8, 0u16,
                     )
                     let _: bool = lrl_push_inst(mut cache, LIO_MESH_SLOT_ADV_BODY_BASE + fu, obs_inst, mut stats)
                     let gold_inst: marrow.MeshInstance = lrl_make_inst(
