@@ -2277,6 +2277,9 @@ public final class PatcherV2Test {
         int maxStack;
         int codeLen;
         int[] exStartPcs = new int[0];
+        int[] exEndPcs = new int[0];
+        int[] exHandlerPcs = new int[0];
+        int[] exCatchTypes = new int[0];
         int[] lntStartPcs = new int[0];
         int[][] lvtRanges = new int[0][];
         boolean hasSmt;
@@ -2346,8 +2349,14 @@ public final class PatcherV2Test {
                     int ec = u16(cf, q);
                     q += 2;
                     ci.exStartPcs = new int[ec];
+                    ci.exEndPcs = new int[ec];
+                    ci.exHandlerPcs = new int[ec];
+                    ci.exCatchTypes = new int[ec];
                     for (int e = 0; e < ec; e++) {
                         ci.exStartPcs[e] = u16(cf, q + e * 8);
+                        ci.exEndPcs[e] = u16(cf, q + e * 8 + 2);
+                        ci.exHandlerPcs[e] = u16(cf, q + e * 8 + 4);
+                        ci.exCatchTypes[e] = u16(cf, q + e * 8 + 6);
                     }
                     q += ec * 8;
                     int sc = u16(cf, q);
@@ -5950,8 +5959,9 @@ public final class PatcherV2Test {
 
         CodeInfo origDo = inspectCode(fixtureRaw, "doTask", objDoDesc);
         CodeInfo patchedDo = inspectCode(patchedFixture, "doTask", objDoDesc);
-        check(patchedDo.exStartPcs.length == origDo.exStartPcs.length + 1,
-            "RebuildTaskFixture.doTask appended 1 catch-all exception handler");
+        check(patchedDo.exStartPcs.length > origDo.exStartPcs.length + 1,
+            "RebuildTaskFixture.doTask split catch-all exception ranges around return hooks");
+        verifySplitCatchAllRanges(origDo, patchedDo, 0xB0, "RebuildTaskFixture.doTask");
 
         Sink.reset();
         final List<String> log = new ArrayList<String>();
@@ -6059,6 +6069,68 @@ public final class PatcherV2Test {
             check(caughtCancel instanceof IllegalStateException && "cancel-boom".equals(caughtCancel.getMessage()),
                 "fixture cancel throw rethrows original exception");
             check(Arrays.asList("cancel:true").equals(log), "fixture cancel throw fires cancel: " + log);
+
+            // Second listener throwing InternalError in return hook must not re-enter catch-all and double-notify.
+            final boolean[] armThrow = new boolean[1];
+            final InternalError[] boomRef = new InternalError[1];
+            com.marrow.bridge.VesselRuntime.SectionTaskCompletionListener throwingListener =
+                new com.marrow.bridge.VesselRuntime.SectionTaskCompletionListener() {
+                    @Override
+                    public void onSectionTaskCompleted(Object task) {
+                        if (armThrow[0] && task == instRef[0]) {
+                            throw boomRef[0];
+                        }
+                    }
+
+                    @Override
+                    public void onSectionTaskCancelled(Object task) {
+                        if (armThrow[0] && task == instRef[0]) {
+                            throw boomRef[0];
+                        }
+                    }
+                };
+            com.marrow.bridge.VesselRuntime.registerSectionTaskCompletionListener(throwingListener);
+            try {
+                Object[] returnCases = new Object[] { "done", null, "caught" };
+                for (int i = 0; i < returnCases.length; i++) {
+                    log.clear();
+                    InternalError boom = new InternalError("listener-done-err-" + i);
+                    boomRef[0] = boom;
+                    armThrow[0] = true;
+                    Throwable caught = null;
+                    try {
+                        mDo.invoke(inst, returnCases[i]);
+                    } catch (InvocationTargetException ite) {
+                        caught = ite.getTargetException();
+                    } finally {
+                        armThrow[0] = false;
+                    }
+                    check(caught == boom,
+                        "doTask return case " + i + " propagates exact InternalError");
+                    check(Arrays.asList("start:true", "done:true").equals(log),
+                        "doTask return case " + i + " notifies listener once (no double dispatch): " + log);
+                }
+
+                // Same guarantee for cancel() normal return hook.
+                log.clear();
+                InternalError cancelBoom = new InternalError("listener-cancel-err");
+                boomRef[0] = cancelBoom;
+                armThrow[0] = true;
+                Throwable caughtCancelErr = null;
+                try {
+                    mCancel.invoke(inst);
+                } catch (InvocationTargetException ite) {
+                    caughtCancelErr = ite.getTargetException();
+                } finally {
+                    armThrow[0] = false;
+                }
+                check(caughtCancelErr == cancelBoom, "cancel return propagates exact InternalError");
+                check(Arrays.asList("cancel:true").equals(log),
+                    "cancel return notifies listener once (no double dispatch): " + log);
+            } finally {
+                armThrow[0] = false;
+                com.marrow.bridge.VesselRuntime.unregisterSectionTaskCompletionListener(throwingListener);
+            }
         } finally {
             Sink.reset();
             com.marrow.bridge.VesselRuntime.unregisterSectionTaskCompletionListener(listener);
@@ -6073,6 +6145,10 @@ public final class PatcherV2Test {
         byte[] rawThrowOnly = buildSynthRebuildTask(52, "com/marrow/hostcore/GenRebuildThrow", true, false, false);
         byte[] patchedThrowOnly = Mc21PatchPlan.patchSectionRebuildTask(rawThrowOnly, "doTask", objDoDesc, null);
         check(patchedThrowOnly != null, "always-throwing doTask (no areturn) patches cleanly");
+        check(inspectCode(patchedThrowOnly, "doTask", objDoDesc).exStartPcs.length == 1,
+            "always-throwing doTask emits 1 catch-all range");
+        check(inspectCode(patched49, "cancel", "()V").exStartPcs.length == 0,
+            "empty cancel body emits 0 catch-all ranges");
         verify25(patchedThrowOnly, "always-throwing synthetic RebuildTask");
         check(Mc21PatchPlan.patchSectionRebuildTask(patchedThrowOnly, "doTask", objDoDesc, null) == null,
             "always-throwing doTask re-patch is idempotent");
@@ -6145,11 +6221,13 @@ public final class PatcherV2Test {
                     CodeInfo realDoNew = inspectCode(byHelper, target[1], target[2]);
                     CodeInfo realCancelNew = inspectCode(byHelper, target[3], "()V");
                     check(realDoNew.codeLen > realDoOrig.codeLen
-                        && realDoNew.exStartPcs.length == realDoOrig.exStartPcs.length + 1,
+                        && realDoNew.exStartPcs.length >= realDoOrig.exStartPcs.length + 1,
                         "real 1.21.1 RebuildTask.doTask instrumented with catch-all handler");
+                    verifySplitCatchAllRanges(realDoOrig, realDoNew, 0xB0, "real 1.21.1 RebuildTask.doTask");
                     check(realCancelNew.codeLen > realCancelOrig.codeLen
-                        && realCancelNew.exStartPcs.length == realCancelOrig.exStartPcs.length + 1,
+                        && realCancelNew.exStartPcs.length >= realCancelOrig.exStartPcs.length + 1,
                         "real 1.21.1 RebuildTask.cancel instrumented with tail and catch-all handler");
+                    verifySplitCatchAllRanges(realCancelOrig, realCancelNew, 0xB1, "real 1.21.1 RebuildTask.cancel");
                     check(realDoNew.hasSmt && realDoNew.smtNumEntries >= realDoOrig.smtNumEntries + 1,
                         "real 1.21.1 RebuildTask.doTask appended StackMapTable frame for catch handler");
                     check(Mc21PatchPlan.patchSectionRebuildTask(byHelper, realSym) == null
@@ -6158,6 +6236,39 @@ public final class PatcherV2Test {
                     verify25WithJarFallback(byHelper, "real 1.21.1 RebuildTask completion hook", jar21, libsRoot);
                 }
             }
+        }
+    }
+
+    private static void verifySplitCatchAllRanges(
+        CodeInfo orig,
+        CodeInfo patched,
+        int returnOpcode,
+        String label
+    ) {
+        int base = orig.exStartPcs.length;
+        int total = patched.exStartPcs.length;
+        check(total >= base + 1, label + " appended at least 1 catch-all range");
+        int sharedHandler = patched.exHandlerPcs[base];
+        int prevEnd = -1;
+        for (int i = base; i < total; i++) {
+            int s = patched.exStartPcs[i];
+            int e = patched.exEndPcs[i];
+            check(s < e && e <= sharedHandler, label + " catch-all range [" + s + "," + e + ") valid");
+            check(s > prevEnd, label + " catch-all ranges strictly disjoint and ordered");
+            check(patched.exHandlerPcs[i] == sharedHandler, label + " catch-all ranges share handlerPc");
+            check(patched.exCatchTypes[i] == 0, label + " catch-all entry has catchType 0");
+            prevEnd = e;
+        }
+        // Verify each appended catch-all range ends at the handler or an injected return hook.
+        byte[] code = patched.codeRaw;
+        for (int i = base; i < total; i++) {
+            int e = patched.exEndPcs[i];
+            check(e == sharedHandler
+                || ((code[e] & 0xFF) == 0x2A
+                    && e + 4 < sharedHandler
+                    && (code[e + 1] & 0xFF) == 0xB8
+                    && (code[e + 4] & 0xFF) == returnOpcode),
+                label + " catch-all range ends at handler or injected return hook (e=" + e + ")");
         }
     }
 

@@ -6,6 +6,7 @@ import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1796,7 +1797,7 @@ public final class Mc21PatchPlan {
                 return null;
             }
         }
-        List<Integer> returnPatchPcs = isDoTask ? new ArrayList<Integer>(8) : null;
+        List<Integer> returnHookPcs = new ArrayList<Integer>(8);
         int prev2Op = -1;
         int prevOp = -1;
         int prevPc = -1;
@@ -1806,20 +1807,62 @@ public final class Mc21PatchPlan {
             if (step <= 0 || step > codeLen - pc || writesLocalZero(b, codeOff, pc, op)) {
                 return null;
             }
-            if (isDoTask && op == 0xB0) {
-                if (prev2Op != 0x2A || prevOp != 0xB8 || prevPc < 0
+            if ((isDoTask && op == 0xB0) || (!isDoTask && op == 0xB1)) {
+                String expectedMethod =
+                    isDoTask ? SECTION_TASK_COMPLETED_METHOD : SECTION_TASK_CANCELLED_METHOD;
+                if (prev2Op != 0x2A || prevOp != 0xB8 || prevPc < tryStart + 1
                     || !isMethodRef(b, codeOff + prevPc + 1, VESSEL_RUNTIME_CLASS,
-                        SECTION_TASK_COMPLETED_METHOD, SECTION_TASK_NOTIFY_DESC,
+                        expectedMethod, SECTION_TASK_NOTIFY_DESC,
                         cp.refTagByIdx, cp.refClassByIdx, cp.refNatByIdx,
                         cp.classNameByIdx, cp.natNameByIdx, cp.natDescByIdx, cp.utf8ByIdx)) {
                     return null;
                 }
-                returnPatchPcs.add(Integer.valueOf(prevPc));
+                returnHookPcs.add(Integer.valueOf(prevPc));
             }
             prev2Op = prevOp;
             prevOp = op;
             prevPc = pc;
             pc += step;
+        }
+
+        // Split [tryStart, codeLen) around every injected 5-byte return sequence
+        // (aload_0; invokestatic; (a)return) so exceptions rethrown from a return hook
+        // do not re-enter the catch-all handler and notify listeners twice.
+        int[] protectedRanges = new int[(returnHookPcs.size() + 1) * 2];
+        int rangeCount = 0;
+        int rangeCursor = tryStart;
+        for (int i = 0; i < returnHookPcs.size(); i++) {
+            int rpc = returnHookPcs.get(i).intValue();
+            int hookStart = rpc - 1;
+            int hookEnd = rpc + 4;
+            if (hookStart > rangeCursor) {
+                protectedRanges[rangeCount * 2] = rangeCursor;
+                protectedRanges[rangeCount * 2 + 1] = hookStart;
+                rangeCount++;
+            }
+            if (hookEnd > rangeCursor) {
+                rangeCursor = hookEnd;
+            }
+        }
+        if (rangeCursor < codeLen) {
+            protectedRanges[rangeCount * 2] = rangeCursor;
+            protectedRanges[rangeCount * 2 + 1] = codeLen;
+            rangeCount++;
+        }
+
+        int exPos = codeOff + codeLen;
+        if (exPos + 2 > body + bodyLen) {
+            return null;
+        }
+        int exCount = readU16(b, exPos);
+        if (exPos + 2 + exCount * 8 + 2 > body + bodyLen) {
+            return null;
+        }
+        if (rangeCount == 0) {
+            return isDoTask ? null : Arrays.copyOfRange(b, body, body + bodyLen);
+        }
+        if (rangeCount > MAX_U2 - exCount) {
+            return null;
         }
 
         int exSlot = Math.max(maxLocals, initialLocals);
@@ -1828,14 +1871,6 @@ public final class Mc21PatchPlan {
         }
         int handlerLen = exSlot <= 255 ? 9 : 13;
         if (codeLen > MAX_U2 - handlerLen) {
-            return null;
-        }
-        int exPos = codeOff + codeLen;
-        if (exPos + 2 > body + bodyLen) {
-            return null;
-        }
-        int exCount = readU16(b, exPos);
-        if (exCount >= MAX_U2 || exPos + 2 + exCount * 8 + 2 > body + bodyLen) {
             return null;
         }
         int subPos = exPos + 2 + exCount * 8;
@@ -1898,7 +1933,7 @@ public final class Mc21PatchPlan {
             return null;
         }
         int returnMrIdx = -1;
-        if (isDoTask && !returnPatchPcs.isEmpty()) {
+        if (isDoTask && !returnHookPcs.isEmpty()) {
             returnMrIdx = cp.ensureMethodRef(
                 VESSEL_RUNTIME_CLASS, SECTION_TASK_RETURN_METHOD, SECTION_TASK_RETURN_DESC);
             if (returnMrIdx < 0) {
@@ -1922,9 +1957,9 @@ public final class Mc21PatchPlan {
 
         byte[] patchedCode = new byte[codeLen];
         System.arraycopy(b, codeOff, patchedCode, 0, codeLen);
-        if (returnPatchPcs != null) {
-            for (int i = 0; i < returnPatchPcs.size(); i++) {
-                int rpc = returnPatchPcs.get(i).intValue();
+        if (isDoTask) {
+            for (int i = 0; i < returnHookPcs.size(); i++) {
+                int rpc = returnHookPcs.get(i).intValue();
                 patchedCode[rpc + 1] = (byte) ((returnMrIdx >>> 8) & 0xFF);
                 patchedCode[rpc + 2] = (byte) (returnMrIdx & 0xFF);
             }
@@ -1951,21 +1986,23 @@ public final class Mc21PatchPlan {
 
         // full_frame (1 + 2 + 2 + 3 + 2 + 3 = 13 B): locals=[this], stack=[Throwable].
         java.io.ByteArrayOutputStream out =
-            new java.io.ByteArrayOutputStream(bodyLen + handler.length + 32);
+            new java.io.ByteArrayOutputStream(bodyLen + handler.length + rangeCount * 8 + 24);
         writeU16(out, Math.max(maxStack, 1));
         writeU16(out, exSlot + 1);
         writeU32(out, codeLen + handler.length);
         out.write(patchedCode, 0, codeLen);
         out.write(handler, 0, handler.length);
 
-        writeU16(out, exCount + 1);
+        writeU16(out, exCount + rangeCount);
         if (exCount > 0) {
             out.write(b, exPos + 2, exCount * 8);
         }
-        writeU16(out, tryStart);
-        writeU16(out, codeLen);
-        writeU16(out, handlerPc);
-        writeU16(out, 0);
+        for (int i = 0; i < rangeCount; i++) {
+            writeU16(out, protectedRanges[i * 2]);
+            writeU16(out, protectedRanges[i * 2 + 1]);
+            writeU16(out, handlerPc);
+            writeU16(out, 0);
+        }
 
         boolean appendNewSmt = needStackMap && smtAttrOffset < 0;
         writeU16(out, subCount + (appendNewSmt ? 1 : 0));
