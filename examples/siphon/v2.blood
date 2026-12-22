@@ -9,11 +9,12 @@ namespace siphon
 // anchored directly in `marrow.Core.state_handle_get` / `state_handle_set`
 // (zero `marrow.Save.cfg_get` handle storage).
 //
-// Note: `on_hud_2d()`, `on_net_s2c()`, and `on_shutdown()` use their canonical
-// 0-arg hook names immediately. `on_init_v2()`, `on_server_tick_v2()`,
-// `on_client_tick_v2()`, `on_chunk_gen_v2()`, `on_block_place_v2()`,
-// `on_block_break_v2()`, and `on_block_interact_v2()` carry the `_v2` suffix
-// while `packages/runtime` still invokes the legacy `on_*` signatures (`BLD-038`).
+// Note: `on_init()`, `on_shutdown()`, `on_hud_2d()`, `on_net_s2c()`,
+// `on_block_place()`, `on_block_break()`, and `on_block_interact()` expose their
+// canonical 0-arg hook names immediately (keeping the `_v2` bodies intact).
+// Only `on_server_tick_v2()`, `on_client_tick_v2()`, and `on_chunk_gen_v2()`
+// remain `_v2`-suffixed while `packages/runtime` still invokes the legacy `on_*`
+// signatures (`BLD-038`).
 
 /// Save blob key (`"SIPHON01"`) persisting the active `SiphonLink` and moved total.
 pub const DEFAULT_SIPHON_SAVE_KEY: u64 = 0x5349_5048_4F4E_3031u64
@@ -68,6 +69,13 @@ pub const SIPHON_DOMAIN_MASK_BOTH: u8 = SIPHON_DOMAIN_BIT_ITEM | SIPHON_DOMAIN_B
 
 /// `EventContext.flags` bit indicating the interacting player is sneaking (`1 << 0`).
 pub const SIPHON_EVENT_FLAG_SNEAKING: u32 = 1u32 << 0u32
+
+/// Configuration key hiding the HUD when Minecraft `hideGui` (`F1`) is active
+/// (`"1"` / `"true"` / `"on"` / `"yes"`, default `false`).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
+priv const V2_MAX_CAM_DIST_SQ: f64 = 1.844674407370955e19f64
+priv const V2_MAX_CAM_DIST_BLOCKS: u64 = 4294967295u64
 
 priv const SHK_HOOK_BLOCK_PLACE: u16 = 20u16
 priv const SHK_HOOK_BLOCK_BREAK: u16 = 21u16
@@ -1254,7 +1262,42 @@ priv fn v2_isqrt_u64(n: u64) -> u64 {
     x
 }
 
+priv fn v2_eq_ascii_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn v2_parse_bool_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    trimmed == "1"
+        || v2_eq_ascii_icase(b, "true")
+        || v2_eq_ascii_icase(b, "on")
+        || v2_eq_ascii_icase(b, "yes")
+}
+
+priv fn v2_hud_hidden() -> bool needs { marrow.Core } {
+    v2_parse_bool_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+}
+
 priv fn v2_cam_dist_blocks(pose: marrow.CameraPose, nx: i32, ny: i32, nz: i32) -> u64 {
+    if !std.f64.is_finite(pose.x) || !std.f64.is_finite(pose.y) || !std.f64.is_finite(pose.z) {
+        return 0u64
+    }
     let dx: f64 = pose.x - (nx.to_f64() + 0.5f64)
     let dy: f64 = pose.y - (ny.to_f64() + 0.5f64)
     let dz: f64 = pose.z - (nz.to_f64() + 0.5f64)
@@ -1262,15 +1305,19 @@ priv fn v2_cam_dist_blocks(pose: marrow.CameraPose, nx: i32, ny: i32, nz: i32) -
     if !std.f64.is_finite(d2) || d2 <= 0.0f64 {
         return 0u64
     }
+    if d2 >= V2_MAX_CAM_DIST_SQ {
+        return V2_MAX_CAM_DIST_BLOCKS
+    }
     v2_isqrt_u64(d2.to_u64())
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
 /// Renders a sharp Minecraft-native Siphon status card (`radius_px == 0`, Mojangles
 /// `font_page = 0` with hard 1px drop shadow, zero legacy `ui.UiContext`) while
-/// `KEY_F9` is held. Never fabricates throughput or energy numbers.
+/// `KEY_F9` is held and `hud.hidden` (`F1`) is not active. Never fabricates throughput
+/// or energy numbers.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !marrow.Input.key_down(marrow.KEY_F9) {
+    if !marrow.Input.key_down(marrow.KEY_F9) || v2_hud_hidden() {
         return
     }
     let snap: SiphonLiveSnapshot = live_state_snapshot()
@@ -1308,4 +1355,24 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
         marrow.UiV2.glyph_run("siphon.mode", node_lbl, 132.0f32, 18.0f32, 0u8, 1.0f32, mode_col, marrow.GLYPH_FLAG_SHADOW)
     }
     marrow.UiV2.r#region("siphon.card", card_r, true)
+}
+
+/// Canonical 0-argument `.Init` entrypoint forwarding to `on_init_v2`.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    on_init_v2()
+}
+
+/// Canonical 0-argument `.BlockPlace` entrypoint forwarding to `on_block_place_v2`.
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_block_place_v2()
+}
+
+/// Canonical 0-argument `.BlockBreak` entrypoint forwarding to `on_block_break_v2`.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_block_break_v2()
+}
+
+/// Canonical 0-argument `.BlockInteract` entrypoint forwarding to `on_block_interact_v2`.
+pub fn on_block_interact() -> bool needs { marrow.Core } {
+    on_block_interact_v2()
 }

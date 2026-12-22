@@ -16,11 +16,12 @@ namespace ember
 // - `GpuV2.mesh_upload_v32` + `mesh_draw_instanced` + `particles_draw` slash bursts.
 // - Automatic advancement unlock toast on first smelt and full `on_shutdown` cleanup.
 //
-// `on_hud_2d()` and `on_shutdown()` use their canonical 0-arg hook names;
-// `on_init_v2()`, `on_server_tick_v2()`, `on_client_tick_v2()`,
-// `on_block_place_v2()`, `on_block_break_v2()`, `on_block_interact_v2()`,
-// `on_item_action_v2()`, and `on_world_render_v2()` carry the `_v2` suffix while
-// `packages/runtime` still invokes the legacy `on_*` signatures (`BLD-038`).
+// `on_hud_2d()`, `on_shutdown()`, `on_block_place()`, `on_block_break()`,
+// `on_block_interact()`, `on_item_action()`, and `on_world_render_instanced()`
+// expose their canonical 0-arg hook names immediately (keeping the `_v2` bodies
+// intact). Only `on_init_v2()`, `on_server_tick_v2()`, and `on_client_tick_v2()`
+// remain `_v2`-suffixed while `packages/runtime` still invokes the legacy `on_*`
+// signatures (`BLD-038`).
 
 /// GLFW key code for `F10` (`299`), matching `input.KEY_F10` without importing `input`.
 pub const KEY_F10_V2: u32 = 299u32
@@ -30,6 +31,10 @@ pub const EMBER_COLOR_CFG_KEY: str = "ember.slash_color"
 
 /// `marrow.Save` config key persisting whether the Ember `F10` panel is pinned open (`"1"`/`"0"`).
 pub const EMBER_HUD_OPEN_CFG_KEY: str = "ember.hud_open"
+
+/// Configuration key hiding the HUD when Minecraft `hideGui` (`F1`) is active
+/// (`"1"` / `"true"` / `"on"` / `"yes"`, default `false`).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
 
 /// `marrow.Save` config key overriding the Ember Forge Molten Ember fluid tank tint (`0xRRGGBBAA`).
 pub const EMBER_FLUID_TINT_CFG_KEY: str = "ember.fluid_tint"
@@ -249,10 +254,39 @@ pub fn client_tick_v2(mut st: EmberV2State) needs { marrow.Core, marrow.Input } 
     st.prev_f10 = f10
 }
 
+priv fn v2_parse_bool_cfg(raw: str) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let trimmed: str = raw.trim()
+    let b: [u8] = trimmed
+    trimmed == "1"
+        || eq_ascii_icase(b, "true")
+        || eq_ascii_icase(b, "on")
+        || eq_ascii_icase(b, "yes")
+}
+
+priv fn v2_hud_hidden() -> bool needs { marrow.Core } {
+    v2_parse_bool_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+}
+
+priv fn v2_finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+priv fn v2_vec3_finite(p: marrow.Vec3d) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn v2_cam_pos_finite(cam: marrow.CameraPose) -> bool {
+    std.f64.is_finite(cam.x) && std.f64.is_finite(cam.y) && std.f64.is_finite(cam.z)
+}
+
 /// Renders the sharp top-left Ember status panel via `marrow.UiV2` when `st.hud_open`
-/// is `true`, showing the live slash color swatch, hex code, and tick count.
+/// is `true` and `hud.hidden` (`F1`) is not active, showing the live slash color swatch,
+/// hex code, and tick count.
 pub fn render_hud_v2(st: EmberV2State) needs { marrow.Core, marrow.UiV2 } {
-    if !st.hud_open {
+    if !st.hud_open || v2_hud_hidden() {
         return
     }
     let host_tick: u64 = marrow.Core.tick()
@@ -912,7 +946,9 @@ pub fn render_forge_gui_v2(
     if !screen.open {
         return false
     }
-    let (vw, vh): (f32, f32) = marrow.UiV2.viewport()
+    let (raw_vw, raw_vh): (f32, f32) = marrow.UiV2.viewport()
+    let vw: f32 = v2_finite_f32_or(raw_vw, 0.0f32)
+    let vh: f32 = v2_finite_f32_or(raw_vh, 0.0f32)
     let ox: f32 = kit_vanilla.snap_px(if vw > FORGE_GUI_W { (vw - FORGE_GUI_W) * 0.5f32 } else { 0.0f32 })
     let oy: f32 = kit_vanilla.snap_px(if vh > FORGE_GUI_H { (vh - FORGE_GUI_H) * 0.5f32 } else { 0.0f32 })
     let panel_r: marrow.Rect = marrow.rect(ox, oy, FORGE_GUI_W, FORGE_GUI_H)
@@ -1105,6 +1141,11 @@ pub fn spawn_ember_slash_particles(
     pitch: f32,
     is_crit: bool,
 ) -> u32 {
+    if !v2_vec3_finite(origin) {
+        return 0u32
+    }
+    let safe_yaw: f32 = v2_finite_f32_or(yaw, 0.0f32)
+    let safe_pitch: f32 = v2_finite_f32_or(pitch, 0.0f32)
     let cfg: BladeConfig = BladeConfig.default()
     cfg.slash_rgba = st.slash_rgba
     let out: AttackOutcome = on_attack(
@@ -1114,8 +1155,8 @@ pub fn spawn_ember_slash_particles(
         0.0f32,
         0.0f32,
         origin,
-        yaw,
-        pitch,
+        safe_yaw,
+        safe_pitch,
         mut particles,
         mut rng,
     )
@@ -1137,6 +1178,9 @@ pub fn flush_ember_particles(
     particles: particle.ParticlePool,
     cam: marrow.Vec3d,
 ) -> u32 needs { marrow.GpuV2 } {
+    if !v2_vec3_finite(cam) {
+        return 0u32
+    }
     let buf: [u8; 4096] = [0u8; 4096]
     let count: u32 = particle.pack_instances(
         particles,
@@ -1214,13 +1258,14 @@ pub fn toast_advancement(
             .None => "Advancement #${node.id}",
         }
     }
-    let hdr_w: f32 = marrow.UiV2.measure_text(header, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
-    let ttl_w: f32 = marrow.UiV2.measure_text(resolved_title, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    let hdr_w: f32 = v2_finite_f32_or(marrow.UiV2.measure_text(header, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW), 0.0f32)
+    let ttl_w: f32 = v2_finite_f32_or(marrow.UiV2.measure_text(resolved_title, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW), 0.0f32)
     let text_w: f32 = if hdr_w >= ttl_w { hdr_w } else { ttl_w }
     let need_w: f32 = kit_vanilla.snap_px(30.0f32 + text_w + 8.0f32)
     let pw: f32 = if need_w > TOAST_MIN_W { need_w } else { TOAST_MIN_W }
     let ph: f32 = TOAST_H
-    let (vw, _vh): (f32, f32) = marrow.UiV2.viewport()
+    let (raw_vw, _vh): (f32, f32) = marrow.UiV2.viewport()
+    let vw: f32 = v2_finite_f32_or(raw_vw, 0.0f32)
     let px: f32 = kit_vanilla.snap_px(if vw > pw + 8.0f32 { vw - pw - 8.0f32 } else { 4.0f32 })
     let py: f32 = 8.0f32
     let plate_r: marrow.Rect = marrow.rect(px, py, pw, ph)
@@ -1885,6 +1930,9 @@ pub fn on_item_action_v2() -> u32 needs { marrow.Core, marrow.GpuV2 } {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             let cam: marrow.CameraPose = marrow.Core.camera_pose()
+            if !v2_cam_pos_finite(cam) {
+                return 0u32
+            }
             let origin: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
             let is_crit: bool = (ev.flags & EMBER_EVENT_FLAG_PRIMARY) != 0u32
             let emitted: u32 = emit_ember_slash_particles(
@@ -1937,29 +1985,33 @@ pub fn on_world_render_v2() -> u32 needs { marrow.Core, marrow.GpuV2 } {
                 )
             }
             let submitted: u32 = 0u32
-            if box_val.state.forge_placed
+            let cam_ok: bool = v2_cam_pos_finite(cam)
+            if cam_ok
+                && box_val.state.forge_placed
                 && box_val.state.forge_mesh_id != 0u32
                 && cam.dim == box_val.state.forge_dim
             {
                 let rx: f32 = (box_val.state.forge_x.to_f64() - cam.x).to_f32()
                 let ry: f32 = (box_val.state.forge_y.to_f64() - cam.y).to_f32()
                 let rz: f32 = (box_val.state.forge_z.to_f64() - cam.z).to_f32()
-                let lit: bool = EmberForge.is_lit(box_val.state.forge)
-                let tint_le: u32 = if lit { particle.pack_rgba_le(0xFFFFE0FFu32) } else { 0xFFFF_FFFFu32 }
-                let block_light: u8 = if lit { 13u8 } else { 0u8 }
-                let inst: [marrow.MeshInstance; 1] = [
-                    marrow.MeshInstance {
-                        rel_pos_sx: [rx, ry, rz, 1.0f32]
-                        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
-                        scale_yz: [1.0f32, 1.0f32]
-                        uv_rect: [0u16, 0u16, 65535u16, 65535u16]
-                        rgba_le: tint_le
-                        light_mat: [block_light, 0u8, 0u8, 0u8]
-                        meta: [0u16, 0u16, 0u16, 0u16]
-                    },
-                ]
-                marrow.GpuV2.mesh_draw_instanced(box_val.state.forge_mesh_id, inst)
-                submitted += 1u32
+                if std.f32.is_finite(rx) && std.f32.is_finite(ry) && std.f32.is_finite(rz) {
+                    let lit: bool = EmberForge.is_lit(box_val.state.forge)
+                    let tint_le: u32 = if lit { particle.pack_rgba_le(0xFFFFE0FFu32) } else { 0xFFFF_FFFFu32 }
+                    let block_light: u8 = if lit { 13u8 } else { 0u8 }
+                    let inst: [marrow.MeshInstance; 1] = [
+                        marrow.MeshInstance {
+                            rel_pos_sx: [rx, ry, rz, 1.0f32]
+                            quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                            scale_yz: [1.0f32, 1.0f32]
+                            uv_rect: [0u16, 0u16, 65535u16, 65535u16]
+                            rgba_le: tint_le
+                            light_mat: [block_light, 0u8, 0u8, 0u8]
+                            meta: [0u16, 0u16, 0u16, 0u16]
+                        },
+                    ]
+                    marrow.GpuV2.mesh_draw_instanced(box_val.state.forge_mesh_id, inst)
+                    submitted += 1u32
+                }
             }
             let cam_pos: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
             submitted += flush_ember_particles(box_val.state.particles, cam_pos)
@@ -2067,11 +2119,15 @@ pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
     let f10_down: bool = marrow.Input.key_down(KEY_F10_V2)
     if marrow.Core.state_handle_get() == 0u64 {
-        let open_cfg: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "0")
-        let pinned: bool = open_cfg == "1" || open_cfg == "true"
-        if !pinned && !f10_down {
-            return
+        if !f10_down {
+            let open_cfg: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "")
+            if !v2_parse_bool_cfg(open_cfg) {
+                return
+            }
         }
+    }
+    if v2_hud_hidden() {
+        return
     }
     match ehk_acquire_live_box() {
         .Busy => {}
@@ -2124,4 +2180,29 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
             }
         }
     }
+}
+
+/// Canonical 0-argument `.BlockPlace` entrypoint forwarding to `on_block_place_v2`.
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_block_place_v2()
+}
+
+/// Canonical 0-argument `.BlockBreak` entrypoint forwarding to `on_block_break_v2`.
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_block_break_v2()
+}
+
+/// Canonical 0-argument `.BlockInteract` entrypoint forwarding to `on_block_interact_v2`.
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_block_interact_v2()
+}
+
+/// Canonical 0-argument `.ItemAction` entrypoint forwarding to `on_item_action_v2`.
+pub fn on_item_action() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    on_item_action_v2()
+}
+
+/// Canonical 0-argument `.WorldRenderInstanced` entrypoint forwarding to `on_world_render_v2`.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    on_world_render_v2()
 }

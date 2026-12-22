@@ -21,11 +21,10 @@ priv const V2_COL_CHIP_HOVER: u32 = 0x343A48FFu32
 priv const V2_COL_CHIP_BORDER: u32 = 0x525A6CFFu32
 
 priv const VHK_LIVE_BOX_TAG: u64 = 0x5654_4C53_4C49_5631u64
-priv const VHK_LIVE_BOX_GEN: u64 = 1u64
-priv const VHK_SUMMARY_BUF_CAP: u64 = 64u64
-priv const VHK_COORDS_BUF_CAP: u64 = 64u64
-priv const VHK_STATS_BUF_CAP: u64 = 96u64
-priv const VHK_ROW_BUF_CAP: u64 = 48u64
+priv const VHK_LIVE_BOX_GEN: u64 = 2u64
+priv const V2_MOD_SCAN_INTERVAL_MS: f32 = 250.0f32
+priv const V2_MOD_SCAN_EXPANDED_MS: f32 = 100.0f32
+priv const V2_MOD_SCAN_ZERO_DT_FRAMES: u32 = 16u32
 
 /// Edge-detection state paired with `VitalsState` for `marrow.Input` (key-down only).
 @derive(Copy)
@@ -41,20 +40,28 @@ pub fn VitalsV2Input.new() -> VitalsV2Input {
     VitalsV2Input {}
 }
 
-priv struct V2TextScratch {
-    pub summary: str
-    pub coords: str
-    pub stats: str
-    pub row: str
+@derive(Copy)
+priv struct V2ModScanCache {
+    pub valid: bool = false
+    pub expanded: bool = false
+    pub total: u32 = 0u32
+    pub top_n: u64 = 0u64
+    pub top_slot: [u32; 4] = [0u32; 4]
+    pub top_us: [u32; 4] = [0u32; 4]
+    pub elapsed_ms: f32 = 0.0f32
+    pub zero_dt_frames: u32 = 0u32
+    pub scans: u64 = 0u64
 }
 
-priv fn v2_scratch_new() -> V2TextScratch {
-    V2TextScratch {
-        summary: std.text.with_capacity(VHK_SUMMARY_BUF_CAP)
-        coords: std.text.with_capacity(VHK_COORDS_BUF_CAP)
-        stats: std.text.with_capacity(VHK_STATS_BUF_CAP)
-        row: std.text.with_capacity(VHK_ROW_BUF_CAP)
-    }
+priv fn V2ModScanCache.new() -> V2ModScanCache {
+    V2ModScanCache {}
+}
+
+priv fn v2_mod_cache_invalidate(mut mc: V2ModScanCache) {
+    mc.valid = false
+    mc.expanded = false
+    mc.elapsed_ms = 0.0f32
+    mc.zero_dt_frames = 0u32
 }
 
 priv struct VitalsLiveBox {
@@ -66,7 +73,7 @@ priv struct VitalsLiveBox {
     pub client_ticks: u64
     pub hud_frames: u64
     pub last_wall_ns: u64
-    pub scratch: V2TextScratch
+    pub mod_cache: V2ModScanCache
 }
 
 priv enum VitalsLiveClaim {
@@ -165,7 +172,7 @@ priv fn vhk_fresh_box() -> VitalsLiveBox {
         client_ticks: 0u64
         hud_frames: 0u64
         last_wall_ns: 0u64
-        scratch: v2_scratch_new()
+        mod_cache: V2ModScanCache.new()
     }
 }
 
@@ -294,10 +301,6 @@ priv fn v2_surface_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
     }
 }
 
-priv fn v2_has_display_fps(fps_ewma: f32) -> bool {
-    fps_ewma > 0.0f32 && std.f32.is_finite(fps_ewma) && round_u32(fps_ewma) > 0u32
-}
-
 priv fn v2_sample_dt_sec(mut last_wall_ns: u64) -> f32 needs { marrow.Core } {
     let dt: f32 = marrow.Core.dt()
     if dt > 0.0f32 && std.f32.is_finite(dt) {
@@ -318,117 +321,6 @@ priv fn v2_sample_dt_sec(mut last_wall_ns: u64) -> f32 needs { marrow.Core } {
     fallback_dt
 }
 
-priv fn v2_push_tenths(mut out: str, v: f32) {
-    let safe_v: f32 = if v > 0.0f32 && std.f32.is_finite(v) { v } else { 0.0f32 }
-    let t: u32 = (math.clamp_f32(safe_v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
-    out.push_u64((t / 10u32).to_u64())
-    out.push(".")
-    out.push_u64((t % 10u32).to_u64())
-}
-
-priv fn v2_push_boot_us(mut out: str, boot_us: u64) {
-    if boot_us < 1000u64 {
-        out.push_u64(boot_us)
-        out.push(" \u{00B5}s")
-        return
-    }
-    let tenths: u64 = if boot_us >= std.u64.MAX - 50u64 {
-        boot_us / 100u64
-    } else {
-        (boot_us + 50u64) / 100u64
-    }
-    out.push_u64(tenths / 10u64)
-    out.push(".")
-    out.push_u64(tenths % 10u64)
-    out.push(" ms")
-}
-
-priv fn v2_push_dim_tag(mut out: str, dim: i32) {
-    match dim {
-        0i32 => out.push("OW"),
-        -1i32 => out.push("N"),
-        1i32 => out.push("E"),
-        _ => {
-            out.push("D")
-            out.push_i64(dim.to_i64())
-        }
-    }
-}
-
-priv fn v2_fmt_coords_dim(mut out: str, pos: marrow.Vec3d, dim: i32) {
-    std.text.clear(mut out)
-    out.push("XYZ: ")
-    out.push_i64(floor_coord_i64(pos.x))
-    out.push(" ")
-    out.push_i64(floor_coord_i64(pos.y))
-    out.push(" ")
-    out.push_i64(floor_coord_i64(pos.z))
-    out.push(" (")
-    v2_push_dim_tag(mut out, dim)
-    out.push(")")
-}
-
-priv fn v2_fmt_coords_slash(mut out: str, pos: marrow.Vec3d) {
-    std.text.clear(mut out)
-    out.push("XYZ: ")
-    out.push_i64(floor_coord_i64(pos.x))
-    out.push(" / ")
-    out.push_i64(floor_coord_i64(pos.y))
-    out.push(" / ")
-    out.push_i64(floor_coord_i64(pos.z))
-}
-
-priv fn v2_fmt_summary(mut out: str, has_fps: bool, fps_ewma: f32, ms_avg: f32, mods: u32) {
-    std.text.clear(mut out)
-    let fps_int: u32 = if has_fps && v2_has_display_fps(fps_ewma) && ms_avg > 0.0f32 && std.f32.is_finite(ms_avg) {
-        round_u32(fps_ewma)
-    } else {
-        0u32
-    }
-    if fps_int > 0u32 {
-        out.push_u64(fps_int.to_u64())
-        out.push(" FPS \u{00B7} ")
-        v2_push_tenths(mut out, ms_avg)
-        out.push(" ms \u{00B7} ")
-    } else {
-        out.push("-- FPS \u{00B7} -- ms \u{00B7} ")
-    }
-    out.push_u64(mods.to_u64())
-    out.push(if mods == 1u32 { " mod" } else { " mods" })
-}
-
-priv fn v2_fmt_stats(mut out: str, st: VitalsState) {
-    std.text.clear(mut out)
-    if st.sample_count > 0u32 && st.p95_ms > 0.0f32 && std.f32.is_finite(st.p95_ms) && std.f32.is_finite(st.p1_low_fps) {
-        out.push("p95 ")
-        v2_push_tenths(mut out, st.p95_ms)
-        out.push(" ms \u{00B7} 1% ")
-        out.push_u64(round_u32(st.p1_low_fps).to_u64())
-        out.push(" fps \u{00B7} boot ")
-    } else {
-        out.push("p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot ")
-    }
-    v2_push_boot_us(mut out, st.boot_us)
-}
-
-priv fn v2_fmt_mod_row(mut out: str, slot: u32, us: u32) {
-    std.text.clear(mut out)
-    out.push("slot ")
-    out.push_u64(slot.to_u64())
-    out.push(" \u{00B7} ")
-    out.push_u64(us.to_u64())
-    out.push(" us")
-}
-
-priv fn v2_mod_row_id(r: u64) -> str {
-    match r {
-        0u64 => "vitals.mod.0",
-        1u64 => "vitals.mod.1",
-        2u64 => "vitals.mod.2",
-        _ => "vitals.mod.3",
-    }
-}
-
 /// Returns the compact dimension tag (`"OW"` Overworld, `"N"` Nether, `"E"` End, or `"D<id>"`).
 pub fn dim_tag_v2(dim: i32) -> str {
     match dim {
@@ -437,7 +329,7 @@ pub fn dim_tag_v2(dim: i32) -> str {
         1i32 => "E",
         _ => {
             let out: str = std.text.with_capacity(16u64)
-            v2_push_dim_tag(mut out, dim)
+            push_dim_tag(mut out, dim)
             out
         }
     }
@@ -447,8 +339,16 @@ pub fn dim_tag_v2(dim: i32) -> str {
 /// `"XYZ: <x> <y> <z> (<dim>)"` (for example `"XYZ: 16 85 -95 (OW)"`), flooring each
 /// coordinate and clamping to `[-30000000, 30000000]`.
 pub fn format_coords_dim_v2(pos: marrow.Vec3d, dim: i32) -> str {
-    let out: str = std.text.with_capacity(VHK_COORDS_BUF_CAP)
-    v2_fmt_coords_dim(mut out, pos, dim)
+    let out: str = std.text.with_capacity(HUD_COORDS_BUF_CAP)
+    out.push("XYZ: ")
+    out.push_i64(floor_coord_i64(pos.x))
+    out.push(" ")
+    out.push_i64(floor_coord_i64(pos.y))
+    out.push(" ")
+    out.push_i64(floor_coord_i64(pos.z))
+    out.push(" (")
+    push_dim_tag(mut out, dim)
+    out.push(")")
     out
 }
 
@@ -459,7 +359,11 @@ priv fn v2_poll_f6_toggle(mut st: VitalsState, mut inp: VitalsV2Input, f6: bool)
     inp.prev_f6 = f6
 }
 
-priv fn v2_collect_top_mods(mut top_slot: [u32; 4], mut top_us: [u32; 4]) -> (u32, u64) needs { marrow.Core } {
+priv fn v2_collect_top_mods(
+    mut top_slot: [u32; 4],
+    mut top_us: [u32; 4],
+    need_top: bool,
+) -> (u32, u64) needs { marrow.Core } {
     let total: u32 = 0u32
     let top_n: u64 = 0u64
     let s: u32 = 0u32
@@ -467,26 +371,43 @@ priv fn v2_collect_top_mods(mut top_slot: [u32; 4], mut top_us: [u32; 4]) -> (u3
         let info: marrow.ModInfo = marrow.Core.mod_meta(s)
         if v2_is_populated_mod(info) {
             total += 1u32
-            let us: u32 = info.last_us
-            let pos: u64 = top_n
-            while pos > 0u64 && us > top_us[pos - 1u64] {
-                if pos < 4u64 {
-                    top_slot[pos] = top_slot[pos - 1u64]
-                    top_us[pos] = top_us[pos - 1u64]
+            if need_top {
+                let us: u32 = info.last_us
+                let pos: u64 = top_n
+                while pos > 0u64 && us > top_us[pos - 1u64] {
+                    if pos < 4u64 {
+                        top_slot[pos] = top_slot[pos - 1u64]
+                        top_us[pos] = top_us[pos - 1u64]
+                    }
+                    pos -= 1u64
                 }
-                pos -= 1u64
-            }
-            if pos < 4u64 {
-                top_slot[pos] = s
-                top_us[pos] = us
-                if top_n < 4u64 {
-                    top_n += 1u64
+                if pos < 4u64 {
+                    top_slot[pos] = s
+                    top_us[pos] = us
+                    if top_n < 4u64 {
+                        top_n += 1u64
+                    }
                 }
             }
         }
         s += 1u32
     }
     (total, top_n)
+}
+
+priv fn v2_refresh_mod_cache(mut mc: V2ModScanCache, need_top: bool) needs { marrow.Core } {
+    let top_slot: [u32; 4] = [0u32; 4]
+    let top_us: [u32; 4] = [0u32; 4]
+    let (total, top_n): (u32, u64) = v2_collect_top_mods(mut top_slot, mut top_us, need_top)
+    mc.valid = true
+    mc.expanded = need_top
+    mc.total = total
+    mc.top_n = top_n
+    mc.top_slot = top_slot
+    mc.top_us = top_us
+    mc.elapsed_ms = 0.0f32
+    mc.zero_dt_frames = 0u32
+    mc.scans += 1u64
 }
 
 /// Counts active or populated mod slots via `marrow.Core.mod_meta` (`0..V2_MAX_MOD_SLOTS`).
@@ -597,15 +518,15 @@ pub fn load_config_v2(mut st: VitalsState) needs { marrow.Save } {
 /// Loads `SHOW_COORDS_CFG_KEY` (`"vitals.show_coords"`) from `marrow.Core.cfg_get_str`
 /// (default `"false"`), requiring no `marrow.Save` or `.WorldWrite` capability.
 pub fn load_config_core_v2(mut st: VitalsState) needs { marrow.Core } {
-    let raw: str = marrow.Core.cfg_get_str(SHOW_COORDS_CFG_KEY, "false")
+    let raw: str = marrow.Core.cfg_get_str(SHOW_COORDS_CFG_KEY, "")
     st.show_coords = parse_bool_cfg(raw)
 }
 
 priv fn v2_hud_suppressed() -> bool needs { marrow.Core } {
-    if parse_false_cfg(marrow.Core.cfg_get_str(VISIBLE_CFG_KEY, "")) {
+    if parse_bool_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, "")) {
         return true
     }
-    parse_bool_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+    parse_false_cfg(marrow.Core.cfg_get_str(VISIBLE_CFG_KEY, ""))
 }
 
 priv fn v2_has_local_player() -> bool needs { marrow.WorldRead } {
@@ -644,12 +565,13 @@ priv fn v2_resolve_world_coords(
     }
 }
 
-priv fn v2_render_hud_with_scratch(
+priv fn v2_render_hud_cached(
     mut st: VitalsState,
     mut inp: VitalsV2Input,
     coords: Option<marrow.Vec3d>,
     dim: Option<i32>,
-    mut scratch: V2TextScratch,
+    mut mc: V2ModScanCache,
+    use_mod_cache: bool,
 ) needs { marrow.Core, marrow.UiV2, marrow.Input } {
     let mouse_left: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
     let clicked_left: bool = mouse_left && !inp.prev_mouse_left
@@ -658,17 +580,28 @@ priv fn v2_render_hud_with_scratch(
         return
     }
 
-    let top_slot: [u32; 4] = [0u32; 4]
-    let top_us: [u32; 4] = [0u32; 4]
-    let (mods, top_n): (u32, u64) = v2_collect_top_mods(mut top_slot, mut top_us)
-    let has_fps: bool = v2_has_display_fps(st.fps_ewma)
-    let ms_avg: f32 = if has_fps { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
-    v2_fmt_summary(mut scratch.summary, has_fps, st.fps_ewma, ms_avg, mods)
+    if !use_mod_cache {
+        v2_refresh_mod_cache(mut mc, st.expanded)
+    } else if !mc.valid || (st.expanded && !mc.expanded) {
+        v2_refresh_mod_cache(mut mc, st.expanded)
+    }
+    let mods: u32 = mc.total
+    let (sum_rebuilt, _ok_fps, bucket): (bool, bool, u8) = hud_cache_sync_summary(mut st, mods)
     let chip: str = if st.expanded { "[-]" } else { "[+]" }
 
-    let lh: f32 = snap_px(marrow.UiV2.line_height(0u8, 1.0f32))
-    let text_w: f32 = snap_px(marrow.UiV2.measure_text(scratch.summary, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
-    let chip_w: f32 = snap_px(marrow.UiV2.measure_text(chip, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW) + 6.0f32)
+    if sum_rebuilt || !st.hud_cache.metrics_valid || !st.hud_cache.metrics_is_v2 || st.hud_cache.metrics_expanded != st.expanded {
+        st.hud_cache.line_h = snap_px(marrow.UiV2.line_height(0u8, 1.0f32))
+        st.hud_cache.w_summary = snap_px(marrow.UiV2.measure_text(st.hud_cache.summary_str, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+        st.hud_cache.w_chip = snap_px(marrow.UiV2.measure_text(chip, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW) + 6.0f32)
+        st.hud_cache.metrics_valid = true
+        st.hud_cache.metrics_is_v2 = true
+        st.hud_cache.metrics_scale_bits = 1.0f32.to_bits()
+        st.hud_cache.metrics_expanded = st.expanded
+        st.hud_cache.metrics_rebuilds += 1u64
+    }
+    let lh: f32 = st.hud_cache.line_h
+    let text_w: f32 = st.hud_cache.w_summary
+    let chip_w: f32 = st.hud_cache.w_chip
     let pad_x: f32 = 6.0f32
     let gap: f32 = 6.0f32
     let plate_w: f32 = snap_px(pad_x + text_w + gap + chip_w + pad_x)
@@ -678,12 +611,18 @@ priv fn v2_render_hud_with_scratch(
     if st.show_coords {
         if coords is .Some(pos) {
             if pos_is_finite(pos) {
-                match dim {
-                    .Some(d) => v2_fmt_coords_dim(mut scratch.coords, pos, d),
-                    .None => v2_fmt_coords_slash(mut scratch.coords, pos),
+                let (has_dim, dim_val): (bool, i32) = match dim {
+                    .Some(d) => (true, d),
+                    .None => (false, 0i32),
                 }
-                let coords_w: f32 = snap_px(marrow.UiV2.measure_text(scratch.coords, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
-                let need_w: f32 = snap_px(pad_x + coords_w + pad_x)
+                let c_rebuilt: bool = hud_cache_sync_coords(mut st.hud_cache, pos, has_dim, dim_val)
+                if c_rebuilt || !st.hud_cache.coords_w_valid || !st.hud_cache.coords_w_is_v2 {
+                    st.hud_cache.coords_w = snap_px(marrow.UiV2.measure_text(st.hud_cache.coords_str, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+                    st.hud_cache.coords_w_valid = true
+                    st.hud_cache.coords_w_is_v2 = true
+                    st.hud_cache.coords_w_scale_bits = 1.0f32.to_bits()
+                }
+                let need_w: f32 = snap_px(pad_x + st.hud_cache.coords_w + pad_x)
                 if need_w > plate_w {
                     plate_w = need_w
                 }
@@ -698,7 +637,7 @@ priv fn v2_render_hud_with_scratch(
 
     marrow.UiV2.surface(plate_r, v2_surface_style(V2_COL_PLATE_BG, V2_COL_PLATE_BORDER))
     let ty: f32 = snap_px(py + (top_h - lh) * 0.5f32)
-    marrow.UiV2.glyph_run("vitals.summary", scratch.summary, px + pad_x, ty, 0u8, 1.0f32, if has_fps { fps_color(st) } else { COL_TEXT_SEC }, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("vitals.summary", st.hud_cache.summary_str, px + pad_x, ty, 0u8, 1.0f32, color_for_bucket(bucket), marrow.GLYPH_FLAG_SHADOW)
 
     let chip_x: f32 = if show_line {
         snap_px(px + plate_w - pad_x - chip_w)
@@ -711,7 +650,7 @@ priv fn v2_render_hud_with_scratch(
     marrow.UiV2.glyph_run("vitals.more", chip, chip_r.x + 3.0f32, ty, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
     if show_line {
         let cy: f32 = snap_px(ty + lh + 3.0f32)
-        marrow.UiV2.glyph_run("vitals.coords", scratch.coords, px + pad_x, cy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
+        marrow.UiV2.glyph_run("vitals.coords", st.hud_cache.coords_str, px + pad_x, cy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
     }
     marrow.UiV2.r#region("vitals.plate", plate_r, true)
     if chip_hov && clicked_left {
@@ -720,9 +659,19 @@ priv fn v2_render_hud_with_scratch(
     if !st.expanded {
         return
     }
+    if !mc.expanded {
+        v2_refresh_mod_cache(mut mc, true)
+    }
+    let top_n: u64 = mc.top_n
 
-    v2_fmt_stats(mut scratch.stats, st)
-    let stats_w: f32 = snap_px(marrow.UiV2.measure_text(scratch.stats, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+    let st_rebuilt: bool = hud_cache_sync_stats(mut st)
+    if st_rebuilt || !st.hud_cache.stats_w_valid || !st.hud_cache.stats_w_is_v2 {
+        st.hud_cache.stats_w = snap_px(marrow.UiV2.measure_text(st.hud_cache.stats_str, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+        st.hud_cache.stats_w_valid = true
+        st.hud_cache.stats_w_is_v2 = true
+        st.hud_cache.stats_w_scale_bits = 1.0f32.to_bits()
+    }
+    let stats_w: f32 = st.hud_cache.stats_w
     let card_w: f32 = if plate_w >= stats_w + pad_x * 2.0f32 { plate_w } else { stats_w + pad_x * 2.0f32 }
     let spark_h: f32 = 28.0f32
     let row_h: f32 = snap_px(lh + 3.0f32)
@@ -736,20 +685,18 @@ priv fn v2_render_hud_with_scratch(
     draw_sparkline_v2("vitals.spark", ordered[0u64..n], marrow.rect(px + pad_x, card_y + 6.0f32, card_w - pad_x * 2.0f32, spark_h), fps_color(st))
 
     let sy: f32 = card_y + 6.0f32 + spark_h + 6.0f32
-    marrow.UiV2.glyph_run("vitals.stats", scratch.stats, px + pad_x, sy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("vitals.stats", st.hud_cache.stats_str, px + pad_x, sy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
     let r: u64 = 0u64
     while r < top_n {
-        v2_fmt_mod_row(mut scratch.row, top_slot[r], top_us[r])
-        marrow.UiV2.glyph_run(
-            v2_mod_row_id(r),
-            scratch.row,
-            px + pad_x,
-            sy + row_h + r.to_f32() * row_h,
-            0u8,
-            1.0f32,
-            if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC },
-            marrow.GLYPH_FLAG_SHADOW,
-        )
+        hud_cache_sync_row_v2(mut st.hud_cache, r, mc.top_slot[r], mc.top_us[r])
+        let ry: f32 = sy + row_h + r.to_f32() * row_h
+        let rcol: u32 = if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC }
+        match r {
+            0u64 => marrow.UiV2.glyph_run("vitals.mod.0", st.hud_cache.row_full0, px + pad_x, ry, 0u8, 1.0f32, rcol, marrow.GLYPH_FLAG_SHADOW),
+            1u64 => marrow.UiV2.glyph_run("vitals.mod.1", st.hud_cache.row_full1, px + pad_x, ry, 0u8, 1.0f32, rcol, marrow.GLYPH_FLAG_SHADOW),
+            2u64 => marrow.UiV2.glyph_run("vitals.mod.2", st.hud_cache.row_full2, px + pad_x, ry, 0u8, 1.0f32, rcol, marrow.GLYPH_FLAG_SHADOW),
+            _ => marrow.UiV2.glyph_run("vitals.mod.3", st.hud_cache.row_full3, px + pad_x, ry, 0u8, 1.0f32, rcol, marrow.GLYPH_FLAG_SHADOW),
+        }
         r += 1u64
     }
     marrow.UiV2.r#region("vitals.card", card_r, true)
@@ -768,12 +715,14 @@ pub fn render_hud_v2_at(
     mut inp: VitalsV2Input,
     coords: Option<marrow.Vec3d>,
 ) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !st.visible || v2_hud_suppressed() {
+    let suppressed: bool = !st.visible || v2_hud_suppressed()
+    hud_cache_note_suppressed(mut st.hud_cache, suppressed)
+    if suppressed {
         inp.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
         return
     }
-    let scratch: V2TextScratch = v2_scratch_new()
-    v2_render_hud_with_scratch(mut st, mut inp, coords, .None, mut scratch)
+    let mc: V2ModScanCache = V2ModScanCache.new()
+    v2_render_hud_cached(mut st, mut inp, coords, .None, mut mc, false)
 }
 
 /// Renders the Vitals HUD via `marrow.UiV2` using `st.last_pos` when `st.in_world` is `true`.
@@ -809,7 +758,7 @@ pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
 /// Anchors `VitalsState` in a resident `std.hot` shared box via `marrow.Core.state_handle_get`,
 /// records live per-frame `marrow.Core.dt()` into the 120-frame rolling ring buffer, reads
 /// `vitals.show_coords` from `marrow.Core.cfg_get_str` with `marrow.WorldRead.player_pos` /
-/// `player_dim`, and renders the integer-snapped HUD plate using reusable scratch buffers.
+/// `player_dim`, and renders the integer-snapped HUD plate using cached labels and metrics.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead } {
     match vhk_acquire_live_box() {
         .Busy => return,
@@ -817,15 +766,34 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             let live: VitalsLiveBox = move slot
             defer vhk_release_live_box(handle, persisted, move live)
             v2_poll_f6_toggle(mut live.state, mut live.input, marrow.Input.key_down(marrow.KEY_F6))
-            record_frame(mut live.state, v2_sample_dt_sec(mut live.last_wall_ns))
+            let dt_sec: f32 = v2_sample_dt_sec(mut live.last_wall_ns)
+            record_frame(mut live.state, dt_sec)
             live.hud_frames += 1u64
-            if !live.state.visible || v2_hud_suppressed() {
+            let suppressed: bool = !live.state.visible || v2_hud_suppressed()
+            if suppressed != live.state.hud_cache.last_suppressed {
+                hud_cache_note_suppressed(mut live.state.hud_cache, suppressed)
+                v2_mod_cache_invalidate(mut live.mod_cache)
+            }
+            if suppressed {
                 live.input.prev_mouse_left = (marrow.Input.mouse_buttons() & 1u32) != 0u32
                 return
             }
+            if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
+                live.mod_cache.elapsed_ms += math.clamp_f32(dt_sec * 1000.0f32, 0.01f32, 10000.0f32)
+            } else {
+                live.mod_cache.zero_dt_frames += 1u32
+            }
+            let interval_ms: f32 = if live.state.expanded { V2_MOD_SCAN_EXPANDED_MS } else { V2_MOD_SCAN_INTERVAL_MS }
+            if !live.mod_cache.valid
+                || (live.state.expanded && !live.mod_cache.expanded)
+                || live.mod_cache.elapsed_ms >= interval_ms
+                || live.mod_cache.zero_dt_frames >= V2_MOD_SCAN_ZERO_DT_FRAMES
+            {
+                v2_refresh_mod_cache(mut live.mod_cache, live.state.expanded)
+            }
             let coords: Option<marrow.Vec3d> = v2_resolve_world_coords(mut live.state, mut live.last_dim)
             let dim: Option<i32> = if coords is .Some(_) { .Some(live.last_dim) } else { .None }
-            v2_render_hud_with_scratch(mut live.state, mut live.input, coords, dim, mut live.scratch)
+            v2_render_hud_cached(mut live.state, mut live.input, coords, dim, mut live.mod_cache, true)
         }
     }
 }

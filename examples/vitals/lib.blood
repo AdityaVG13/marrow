@@ -33,6 +33,270 @@ priv const COL_WARN: u32 = 0xF2CF76FFu32
 priv const COL_TRAP: u32 = 0xF17471FFu32
 priv const COL_PLOT_GRID: u32 = 0x2D313CFFu32
 
+priv const HUD_FPS_BUF_CAP: u64 = 24u64
+priv const HUD_MS_BUF_CAP: u64 = 24u64
+priv const HUD_MOD_BUF_CAP: u64 = 24u64
+priv const HUD_SUMMARY_BUF_CAP: u64 = 64u64
+priv const HUD_COORDS_BUF_CAP: u64 = 64u64
+priv const HUD_STATS_BUF_CAP: u64 = 96u64
+priv const HUD_ROW_LABEL_BUF_CAP: u64 = 64u64
+priv const HUD_ROW_US_BUF_CAP: u64 = 24u64
+priv const HUD_ROW_FULL_BUF_CAP: u64 = 96u64
+
+priv struct VitalsHudCache {
+    pub summary_bufs_inited: bool = false
+    pub coords_buf_inited: bool = false
+    pub stats_buf_inited: bool = false
+    pub row_bufs_inited_mask: u8 = 0u8
+    pub last_suppressed: bool = false
+
+    pub summary_valid: bool = false
+    pub summary_has_fps: bool = false
+    pub summary_fps: u32 = 0u32
+    pub summary_tenths_ms: u32 = 0u32
+    pub summary_mods: u32 = 0u32
+    pub summary_expanded: bool = false
+    pub summary_color_bucket: u8 = 0u8
+    pub summary_rebuilds: u64 = 0u64
+    pub fps_str: str = ""
+    pub ms_str: str = ""
+    pub mod_str: str = ""
+    pub summary_str: str = ""
+
+    pub metrics_valid: bool = false
+    pub metrics_is_v2: bool = false
+    pub metrics_scale_bits: u32 = 0u32
+    pub metrics_expanded: bool = false
+    pub line_h: f32 = 0.0f32
+    pub w_fps: f32 = 0.0f32
+    pub w_sep: f32 = 0.0f32
+    pub w_ms: f32 = 0.0f32
+    pub w_mod: f32 = 0.0f32
+    pub w_summary: f32 = 0.0f32
+    pub w_chip: f32 = 0.0f32
+    pub metrics_rebuilds: u64 = 0u64
+
+    pub coords_valid: bool = false
+    pub coords_has_dim: bool = false
+    pub coords_x: i64 = 0i64
+    pub coords_y: i64 = 0i64
+    pub coords_z: i64 = 0i64
+    pub coords_dim: i32 = 0i32
+    pub coords_w_valid: bool = false
+    pub coords_w_is_v2: bool = false
+    pub coords_w_scale_bits: u32 = 0u32
+    pub coords_w: f32 = 0.0f32
+    pub coords_str: str = ""
+    pub coords_rebuilds: u64 = 0u64
+
+    pub stats_valid: bool = false
+    pub stats_has_samples: bool = false
+    pub stats_p95_tenths: u32 = 0u32
+    pub stats_p1_fps: u32 = 0u32
+    pub stats_boot_us: u64 = 0u64
+    pub stats_w_valid: bool = false
+    pub stats_w_is_v2: bool = false
+    pub stats_w_scale_bits: u32 = 0u32
+    pub stats_w: f32 = 0.0f32
+    pub stats_str: str = ""
+    pub stats_rebuilds: u64 = 0u64
+
+    pub row_valid_mask: u8 = 0u8
+    pub row_v2_mask: u8 = 0u8
+    pub row_w_valid_mask: u8 = 0u8
+    pub row_slot: [u32; 4] = [0u32; 4]
+    pub row_us: [u32; 4] = [0u32; 4]
+    pub row_w_scale_bits: [u32; 4] = [0u32; 4]
+    pub row_label_w: [f32; 4] = [0.0f32; 4]
+    pub row_us_w: [f32; 4] = [0.0f32; 4]
+    pub row_label0: str = ""
+    pub row_label1: str = ""
+    pub row_label2: str = ""
+    pub row_label3: str = ""
+    pub row_us0: str = ""
+    pub row_us1: str = ""
+    pub row_us2: str = ""
+    pub row_us3: str = ""
+    pub row_full0: str = ""
+    pub row_full1: str = ""
+    pub row_full2: str = ""
+    pub row_full3: str = ""
+    pub row_rebuilds: u64 = 0u64
+}
+
+priv fn VitalsHudCache.new() -> VitalsHudCache {
+    VitalsHudCache {}
+}
+
+priv fn hud_cache_invalidate(mut c: VitalsHudCache) {
+    c.summary_valid = false
+    c.metrics_valid = false
+    c.coords_valid = false
+    c.coords_w_valid = false
+    c.stats_valid = false
+    c.stats_w_valid = false
+    c.row_valid_mask = 0u8
+    c.row_w_valid_mask = 0u8
+}
+
+priv fn hud_cache_note_suppressed(mut c: VitalsHudCache, suppressed: bool) {
+    if suppressed != c.last_suppressed {
+        hud_cache_invalidate(mut c)
+        c.last_suppressed = suppressed
+    }
+}
+
+priv fn hud_row_bit(r: u64) -> u8 {
+    match r {
+        0u64 => 1u8,
+        1u64 => 2u8,
+        2u64 => 4u8,
+        _ => 8u8,
+    }
+}
+
+priv fn hud_ensure_row_bufs(mut c: VitalsHudCache, r: u64) {
+    let bit: u8 = hud_row_bit(r)
+    if (c.row_bufs_inited_mask & bit) != 0u8 {
+        match r {
+            0u64 => {
+                std.text.clear(mut c.row_label0)
+                std.text.clear(mut c.row_us0)
+                std.text.clear(mut c.row_full0)
+            }
+            1u64 => {
+                std.text.clear(mut c.row_label1)
+                std.text.clear(mut c.row_us1)
+                std.text.clear(mut c.row_full1)
+            }
+            2u64 => {
+                std.text.clear(mut c.row_label2)
+                std.text.clear(mut c.row_us2)
+                std.text.clear(mut c.row_full2)
+            }
+            _ => {
+                std.text.clear(mut c.row_label3)
+                std.text.clear(mut c.row_us3)
+                std.text.clear(mut c.row_full3)
+            }
+        }
+        return
+    }
+    match r {
+        0u64 => {
+            c.row_label0 = std.text.with_capacity(HUD_ROW_LABEL_BUF_CAP)
+            c.row_us0 = std.text.with_capacity(HUD_ROW_US_BUF_CAP)
+            c.row_full0 = std.text.with_capacity(HUD_ROW_FULL_BUF_CAP)
+        }
+        1u64 => {
+            c.row_label1 = std.text.with_capacity(HUD_ROW_LABEL_BUF_CAP)
+            c.row_us1 = std.text.with_capacity(HUD_ROW_US_BUF_CAP)
+            c.row_full1 = std.text.with_capacity(HUD_ROW_FULL_BUF_CAP)
+        }
+        2u64 => {
+            c.row_label2 = std.text.with_capacity(HUD_ROW_LABEL_BUF_CAP)
+            c.row_us2 = std.text.with_capacity(HUD_ROW_US_BUF_CAP)
+            c.row_full2 = std.text.with_capacity(HUD_ROW_FULL_BUF_CAP)
+        }
+        _ => {
+            c.row_label3 = std.text.with_capacity(HUD_ROW_LABEL_BUF_CAP)
+            c.row_us3 = std.text.with_capacity(HUD_ROW_US_BUF_CAP)
+            c.row_full3 = std.text.with_capacity(HUD_ROW_FULL_BUF_CAP)
+        }
+    }
+    c.row_bufs_inited_mask = c.row_bufs_inited_mask | bit
+}
+
+priv fn hud_row_label_eq(c: VitalsHudCache, r: u64, id: str) -> bool {
+    match r {
+        0u64 => c.row_label0 == id,
+        1u64 => c.row_label1 == id,
+        2u64 => c.row_label2 == id,
+        _ => c.row_label3 == id,
+    }
+}
+
+priv fn hud_row_label_is_slot(c: VitalsHudCache, r: u64) -> bool {
+    match r {
+        0u64 => c.row_label0.starts_with("slot "),
+        1u64 => c.row_label1.starts_with("slot "),
+        2u64 => c.row_label2.starts_with("slot "),
+        _ => c.row_label3.starts_with("slot "),
+    }
+}
+
+priv fn hud_draw_row_ui(c: VitalsHudCache, r: u64, x: f32, y: f32, col: u32) needs { marrow.Ui } {
+    match r {
+        0u64 => marrow.Ui.text("vitals.mod.0", c.row_full0, x, y, col),
+        1u64 => marrow.Ui.text("vitals.mod.1", c.row_full1, x, y, col),
+        2u64 => marrow.Ui.text("vitals.mod.2", c.row_full2, x, y, col),
+        _ => marrow.Ui.text("vitals.mod.3", c.row_full3, x, y, col),
+    }
+}
+
+priv fn hud_measure_row_ui(mut c: VitalsHudCache, r: u64, s: f32, scale_bits: u32) {
+    let rbit: u8 = hud_row_bit(r)
+    if (c.row_w_valid_mask & rbit) != 0u8 && c.row_w_scale_bits[r] == scale_bits {
+        return
+    }
+    match r {
+        0u64 => {
+            c.row_label_w[0u64] = ui.measure_text(c.row_label0, s)
+            c.row_us_w[0u64] = ui.measure_text(c.row_us0, s)
+        }
+        1u64 => {
+            c.row_label_w[1u64] = ui.measure_text(c.row_label1, s)
+            c.row_us_w[1u64] = ui.measure_text(c.row_us1, s)
+        }
+        2u64 => {
+            c.row_label_w[2u64] = ui.measure_text(c.row_label2, s)
+            c.row_us_w[2u64] = ui.measure_text(c.row_us2, s)
+        }
+        _ => {
+            c.row_label_w[3u64] = ui.measure_text(c.row_label3, s)
+            c.row_us_w[3u64] = ui.measure_text(c.row_us3, s)
+        }
+    }
+    c.row_w_scale_bits[r] = scale_bits
+    c.row_w_valid_mask = c.row_w_valid_mask | rbit
+}
+
+priv fn hud_draw_row_ctx(
+    c: VitalsHudCache,
+    r: u64,
+    mut ctx: ui.UiContext,
+    inner_x: f32,
+    inner_w: f32,
+    ry: f32,
+    s: f32,
+    col: u32,
+) {
+    let us_w: f32 = c.row_us_w[r]
+    let bounds: marrow.Rect = marrow.rect(inner_x, ry, inner_w, ui.FONT_LINE_H * s)
+    match r {
+        0u64 => {
+            ui.draw_text_shadow(mut ctx, c.row_label0, inner_x, ry, s, col)
+            ui.draw_text_shadow(mut ctx, c.row_us0, inner_x + inner_w - us_w, ry, s, col)
+            ui.record_text_node(mut ctx, "vitals.mod.0", c.row_full0, bounds)
+        }
+        1u64 => {
+            ui.draw_text_shadow(mut ctx, c.row_label1, inner_x, ry, s, col)
+            ui.draw_text_shadow(mut ctx, c.row_us1, inner_x + inner_w - us_w, ry, s, col)
+            ui.record_text_node(mut ctx, "vitals.mod.1", c.row_full1, bounds)
+        }
+        2u64 => {
+            ui.draw_text_shadow(mut ctx, c.row_label2, inner_x, ry, s, col)
+            ui.draw_text_shadow(mut ctx, c.row_us2, inner_x + inner_w - us_w, ry, s, col)
+            ui.record_text_node(mut ctx, "vitals.mod.2", c.row_full2, bounds)
+        }
+        _ => {
+            ui.draw_text_shadow(mut ctx, c.row_label3, inner_x, ry, s, col)
+            ui.draw_text_shadow(mut ctx, c.row_us3, inner_x + inner_w - us_w, ry, s, col)
+            ui.record_text_node(mut ctx, "vitals.mod.3", c.row_full3, bounds)
+        }
+    }
+}
+
 /// Persistent client state for the Vitals telemetry HUD.
 pub struct VitalsState {
     /// Whether the HUD plate is currently visible (`F6` toggles this flag).
@@ -61,6 +325,7 @@ pub struct VitalsState {
     pub in_world: bool = false
     /// Most recent world-space player position supplied via `set_coords` for SDK v2 HUD rendering.
     pub last_pos: marrow.Vec3d
+    priv hud_cache: VitalsHudCache = VitalsHudCache.new()
 }
 
 /// Creates a visible, collapsed `VitalsState` with an empty sample ring and `show_coords = false`.
@@ -71,6 +336,7 @@ pub fn VitalsState.new() -> VitalsState {
         p95_ms: 0.0f32, p1_low_fps: 0.0f32, boot_us: 0u64,
         warmup_frames: 0u32, show_coords: false, in_world: false,
         last_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        hud_cache: VitalsHudCache.new(),
     }
 }
 
@@ -105,10 +371,10 @@ priv fn parse_false_cfg(raw: str) -> bool {
 }
 
 priv fn host_hud_suppressed() -> bool needs { marrow.Host } {
-    if parse_false_cfg(marrow.Host.cfg(VISIBLE_CFG_KEY, "")) {
+    if parse_bool_cfg(marrow.Host.cfg(HUD_HIDDEN_CFG_KEY, "")) {
         return true
     }
-    parse_bool_cfg(marrow.Host.cfg(HUD_HIDDEN_CFG_KEY, ""))
+    parse_false_cfg(marrow.Host.cfg(VISIBLE_CFG_KEY, ""))
 }
 
 priv fn pos_is_finite(pos: marrow.Vec3d) -> bool {
@@ -255,21 +521,331 @@ priv fn round_u32(v: f32) -> u32 {
     if !(v > 0.0f32) || !std.f32.is_finite(v) { 0u32 } else { (math.clamp_f32(v, 0.0f32, 999999.0f32) + 0.5f32).to_u32() }
 }
 
-priv fn fmt_tenths(v: f32) -> str {
-    let t: u32 = (math.clamp_f32(v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
-    "${t / 10u32}.${t % 10u32}"
+priv fn has_display_fps(fps_ewma: f32) -> bool {
+    fps_ewma > 0.0f32 && std.f32.is_finite(fps_ewma) && round_u32(fps_ewma) > 0u32
 }
 
-priv fn format_boot_us(boot_us: u64) -> str {
+priv fn quantize_tenths(v: f32) -> u32 {
+    if !(v > 0.0f32) || !std.f32.is_finite(v) {
+        return 0u32
+    }
+    (math.clamp_f32(v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
+}
+
+priv fn push_tenths_u32(mut out: str, tenths: u32) {
+    out.push_u64((tenths / 10u32).to_u64())
+    out.push(".")
+    out.push_u64((tenths % 10u32).to_u64())
+}
+
+priv fn push_boot_us(mut out: str, boot_us: u64) {
     if boot_us < 1000u64 {
-        return "${boot_us} µs"
+        out.push_u64(boot_us)
+        out.push(" \u{00B5}s")
+        return
     }
     let tenths: u64 = if boot_us >= std.u64.MAX - 50u64 {
         boot_us / 100u64
     } else {
         (boot_us + 50u64) / 100u64
     }
-    "${tenths / 10u64}.${tenths % 10u64} ms"
+    out.push_u64(tenths / 10u64)
+    out.push(".")
+    out.push_u64(tenths % 10u64)
+    out.push(" ms")
+}
+
+priv fn push_dim_tag(mut out: str, dim: i32) {
+    match dim {
+        0i32 => out.push("OW"),
+        -1i32 => out.push("N"),
+        1i32 => out.push("E"),
+        _ => {
+            out.push("D")
+            out.push_i64(dim.to_i64())
+        }
+    }
+}
+
+priv fn format_boot_us(boot_us: u64) -> str {
+    let out: str = std.text.with_capacity(24u64)
+    push_boot_us(mut out, boot_us)
+    out
+}
+
+priv fn fps_color_bucket(fps_ewma: f32, sample_count: u32, has_fps: bool) -> u8 {
+    if !has_fps {
+        0u8
+    } else if sample_count == 0u32 || (std.f32.is_finite(fps_ewma) && fps_ewma >= 55.0f32) {
+        1u8
+    } else if std.f32.is_finite(fps_ewma) && fps_ewma >= 30.0f32 {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn color_for_bucket(bucket: u8) -> u32 {
+    match bucket {
+        0u8 => COL_TEXT_SEC,
+        1u8 => COL_HEALTHY,
+        2u8 => COL_WARN,
+        _ => COL_TRAP,
+    }
+}
+
+priv fn hud_cache_sync_summary(mut st: VitalsState, mods: u32) -> (bool, bool, u8) {
+    let fps_ewma: f32 = st.fps_ewma
+    let sample_count: u32 = st.sample_count
+    let expanded: bool = st.expanded
+    hud_cache_sync_summary_vals(mut st.hud_cache, fps_ewma, sample_count, expanded, mods)
+}
+
+priv fn hud_cache_sync_summary_vals(
+    mut c: VitalsHudCache,
+    fps_ewma: f32,
+    sample_count: u32,
+    expanded: bool,
+    mods: u32,
+) -> (bool, bool, u8) {
+    let has_fps: bool = has_display_fps(fps_ewma)
+    let fps_int: u32 = if has_fps { round_u32(fps_ewma) } else { 0u32 }
+    let ms_avg: f32 = if has_fps { 1000.0f32 / fps_ewma } else { 0.0f32 }
+    let ok_fps: bool = has_fps && fps_int > 0u32 && ms_avg > 0.0f32 && std.f32.is_finite(ms_avg)
+    let disp_fps: u32 = if ok_fps { fps_int } else { 0u32 }
+    let disp_tenths: u32 = if ok_fps { quantize_tenths(ms_avg) } else { 0u32 }
+    let bucket: u8 = fps_color_bucket(fps_ewma, sample_count, ok_fps)
+    if c.summary_valid
+        && c.summary_has_fps == ok_fps
+        && c.summary_fps == disp_fps
+        && c.summary_tenths_ms == disp_tenths
+        && c.summary_mods == mods
+        && c.summary_expanded == expanded
+        && c.summary_color_bucket == bucket
+    {
+        return (false, ok_fps, bucket)
+    }
+    if c.summary_bufs_inited {
+        std.text.clear(mut c.fps_str)
+        std.text.clear(mut c.ms_str)
+        std.text.clear(mut c.mod_str)
+        std.text.clear(mut c.summary_str)
+    } else {
+        c.fps_str = std.text.with_capacity(HUD_FPS_BUF_CAP)
+        c.ms_str = std.text.with_capacity(HUD_MS_BUF_CAP)
+        c.mod_str = std.text.with_capacity(HUD_MOD_BUF_CAP)
+        c.summary_str = std.text.with_capacity(HUD_SUMMARY_BUF_CAP)
+        c.summary_bufs_inited = true
+    }
+    if ok_fps {
+        c.fps_str.push_u64(disp_fps.to_u64())
+        c.fps_str.push(" FPS")
+        push_tenths_u32(mut c.ms_str, disp_tenths)
+        c.ms_str.push(" ms")
+    } else {
+        c.fps_str.push("-- FPS")
+        c.ms_str.push("-- ms")
+    }
+    c.mod_str.push_u64(mods.to_u64())
+    c.mod_str.push(if mods == 1u32 { " mod" } else { " mods" })
+
+    c.summary_str.push(c.fps_str)
+    c.summary_str.push(" \u{00B7} ")
+    c.summary_str.push(c.ms_str)
+    c.summary_str.push(" \u{00B7} ")
+    c.summary_str.push(c.mod_str)
+
+    c.summary_valid = true
+    c.summary_has_fps = ok_fps
+    c.summary_fps = disp_fps
+    c.summary_tenths_ms = disp_tenths
+    c.summary_mods = mods
+    c.summary_expanded = expanded
+    c.summary_color_bucket = bucket
+    c.metrics_valid = false
+    c.summary_rebuilds += 1u64
+    (true, ok_fps, bucket)
+}
+
+priv fn hud_cache_sync_coords(
+    mut c: VitalsHudCache,
+    pos: marrow.Vec3d,
+    has_dim: bool,
+    dim: i32,
+) -> bool {
+    let fx: i64 = floor_coord_i64(pos.x)
+    let fy: i64 = floor_coord_i64(pos.y)
+    let fz: i64 = floor_coord_i64(pos.z)
+    let eff_dim: i32 = if has_dim { dim } else { 0i32 }
+    if c.coords_valid
+        && c.coords_has_dim == has_dim
+        && c.coords_x == fx
+        && c.coords_y == fy
+        && c.coords_z == fz
+        && c.coords_dim == eff_dim
+    {
+        return false
+    }
+    if c.coords_buf_inited {
+        std.text.clear(mut c.coords_str)
+    } else {
+        c.coords_str = std.text.with_capacity(HUD_COORDS_BUF_CAP)
+        c.coords_buf_inited = true
+    }
+    c.coords_str.push("XYZ: ")
+    c.coords_str.push_i64(fx)
+    if has_dim {
+        c.coords_str.push(" ")
+        c.coords_str.push_i64(fy)
+        c.coords_str.push(" ")
+        c.coords_str.push_i64(fz)
+        c.coords_str.push(" (")
+        push_dim_tag(mut c.coords_str, eff_dim)
+        c.coords_str.push(")")
+    } else {
+        c.coords_str.push(" / ")
+        c.coords_str.push_i64(fy)
+        c.coords_str.push(" / ")
+        c.coords_str.push_i64(fz)
+    }
+    c.coords_valid = true
+    c.coords_has_dim = has_dim
+    c.coords_x = fx
+    c.coords_y = fy
+    c.coords_z = fz
+    c.coords_dim = eff_dim
+    c.coords_w_valid = false
+    c.coords_rebuilds += 1u64
+    true
+}
+
+priv fn hud_cache_sync_stats(mut st: VitalsState) -> bool {
+    let sample_count: u32 = st.sample_count
+    let p95_ms: f32 = st.p95_ms
+    let p1_low_fps: f32 = st.p1_low_fps
+    let boot_us: u64 = st.boot_us
+    hud_cache_sync_stats_vals(mut st.hud_cache, sample_count, p95_ms, p1_low_fps, boot_us)
+}
+
+priv fn hud_cache_sync_stats_vals(
+    mut c: VitalsHudCache,
+    sample_count: u32,
+    p95_ms: f32,
+    p1_low_fps: f32,
+    boot_us: u64,
+) -> bool {
+    let has_samples: bool = sample_count > 0u32
+        && p95_ms > 0.0f32
+        && std.f32.is_finite(p95_ms)
+        && std.f32.is_finite(p1_low_fps)
+    let p95_t: u32 = if has_samples { quantize_tenths(p95_ms) } else { 0u32 }
+    let p1_u: u32 = if has_samples { round_u32(p1_low_fps) } else { 0u32 }
+    if c.stats_valid
+        && c.stats_has_samples == has_samples
+        && c.stats_p95_tenths == p95_t
+        && c.stats_p1_fps == p1_u
+        && c.stats_boot_us == boot_us
+    {
+        return false
+    }
+    if c.stats_buf_inited {
+        std.text.clear(mut c.stats_str)
+    } else {
+        c.stats_str = std.text.with_capacity(HUD_STATS_BUF_CAP)
+        c.stats_buf_inited = true
+    }
+    if has_samples {
+        c.stats_str.push("p95 ")
+        push_tenths_u32(mut c.stats_str, p95_t)
+        c.stats_str.push(" ms \u{00B7} 1% ")
+        c.stats_str.push_u64(p1_u.to_u64())
+        c.stats_str.push(" fps \u{00B7} boot ")
+    } else {
+        c.stats_str.push("p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot ")
+    }
+    push_boot_us(mut c.stats_str, boot_us)
+    c.stats_valid = true
+    c.stats_has_samples = has_samples
+    c.stats_p95_tenths = p95_t
+    c.stats_p1_fps = p1_u
+    c.stats_boot_us = boot_us
+    c.stats_w_valid = false
+    c.stats_rebuilds += 1u64
+    true
+}
+
+priv fn hud_write_row_host(mut lbl: str, mut us_out: str, mut full: str, id: str, slot: u32, us: u32) {
+    if id.is_empty() {
+        lbl.push("slot ")
+        lbl.push_u64(slot.to_u64())
+    } else {
+        lbl.push(id)
+    }
+    us_out.push_u64(us.to_u64())
+    us_out.push(" \u{00B5}s")
+    full.push(lbl)
+    full.push(" \u{00B7} ")
+    full.push(us_out)
+}
+
+priv fn hud_cache_sync_row_host(mut c: VitalsHudCache, r: u64, slot: u32, us: u32) needs { marrow.Host } {
+    let bit: u8 = hud_row_bit(r)
+    let id: str = marrow.Host.mod_id(slot)
+    let valid_host: bool = (c.row_valid_mask & bit) != 0u8 && (c.row_v2_mask & bit) == 0u8
+    if valid_host && c.row_slot[r] == slot && c.row_us[r] == us {
+        if !id.is_empty() {
+            if hud_row_label_eq(c, r, id) {
+                return
+            }
+        } else if hud_row_label_is_slot(c, r) {
+            return
+        }
+    }
+    hud_ensure_row_bufs(mut c, r)
+    match r {
+        0u64 => hud_write_row_host(mut c.row_label0, mut c.row_us0, mut c.row_full0, id, slot, us),
+        1u64 => hud_write_row_host(mut c.row_label1, mut c.row_us1, mut c.row_full1, id, slot, us),
+        2u64 => hud_write_row_host(mut c.row_label2, mut c.row_us2, mut c.row_full2, id, slot, us),
+        _ => hud_write_row_host(mut c.row_label3, mut c.row_us3, mut c.row_full3, id, slot, us),
+    }
+    c.row_slot[r] = slot
+    c.row_us[r] = us
+    c.row_valid_mask = c.row_valid_mask | bit
+    c.row_v2_mask = c.row_v2_mask & (~bit)
+    c.row_w_valid_mask = c.row_w_valid_mask & (~bit)
+    c.row_rebuilds += 1u64
+}
+
+priv fn hud_write_row_v2(mut full: str, slot: u32, us: u32) {
+    full.push("slot ")
+    full.push_u64(slot.to_u64())
+    full.push(" \u{00B7} ")
+    full.push_u64(us.to_u64())
+    full.push(" us")
+}
+
+priv fn hud_cache_sync_row_v2(mut c: VitalsHudCache, r: u64, slot: u32, us: u32) {
+    let bit: u8 = hud_row_bit(r)
+    if (c.row_valid_mask & bit) != 0u8
+        && (c.row_v2_mask & bit) != 0u8
+        && c.row_slot[r] == slot
+        && c.row_us[r] == us
+    {
+        return
+    }
+    hud_ensure_row_bufs(mut c, r)
+    match r {
+        0u64 => hud_write_row_v2(mut c.row_full0, slot, us),
+        1u64 => hud_write_row_v2(mut c.row_full1, slot, us),
+        2u64 => hud_write_row_v2(mut c.row_full2, slot, us),
+        _ => hud_write_row_v2(mut c.row_full3, slot, us),
+    }
+    c.row_slot[r] = slot
+    c.row_us[r] = us
+    c.row_valid_mask = c.row_valid_mask | bit
+    c.row_v2_mask = c.row_v2_mask | bit
+    c.row_w_valid_mask = c.row_w_valid_mask & (~bit)
+    c.row_rebuilds += 1u64
 }
 
 // Draws a recessed, edge-to-edge contiguous sparkline bar plot with zero artificial
@@ -366,7 +942,11 @@ priv fn draw_contiguous_sparkline(mut ctx: ui.UiContext, id: str, samples: [f32]
 priv const COL_SEP: u32 = 0x6B7282FFu32
 
 priv fn fps_color(st: VitalsState) -> u32 {
-    if st.sample_count == 0u32 || st.fps_ewma >= 55.0f32 {
+    if st.sample_count == 0u32 {
+        COL_HEALTHY
+    } else if !std.f32.is_finite(st.fps_ewma) {
+        COL_TRAP
+    } else if st.fps_ewma >= 55.0f32 {
         COL_HEALTHY
     } else if st.fps_ewma >= 30.0f32 {
         COL_WARN
@@ -399,21 +979,22 @@ priv fn collect_top_mods(mods: u32, mut top_slot: [u32; 4], mut top_us: [u32; 4]
 /// Draws the sharp top-left Jade/F3-style HUD plate and optional expanded telemetry
 /// card via `marrow.Ui` (used by `SimHost` tests and generic `marrow.Ui` hosts).
 pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
-    if !st.visible || host_hud_suppressed() { return }
+    let suppressed: bool = !st.visible || host_hud_suppressed()
+    hud_cache_note_suppressed(mut st.hud_cache, suppressed)
+    if suppressed { return }
     let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let mods: u32 = marrow.Host.mod_count()
-    let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
-    let unit: str = if mods == 1u32 { "mod" } else { "mods" }
-    let summary: str = "${round_u32(st.fps_ewma)} FPS · ${fmt_tenths(ms_avg)} ms · ${mods} ${unit}"
+    let (_rebuilt, _ok_fps, _bucket): (bool, bool, u8) = hud_cache_sync_summary(mut st, mods)
 
     let plate_h: f32 = if coords_opt is .Some(_) { 34.0f32 } else { 22.0f32 }
     let _: bool = marrow.Ui.panel("vitals.capsule", "", marrow.rect(8.0f32, 8.0f32, 224.0f32, plate_h))
-    marrow.Ui.text("vitals.summary", summary, 14.0f32, 15.0f32, COL_TEXT)
+    marrow.Ui.text("vitals.summary", st.hud_cache.summary_str, 14.0f32, 15.0f32, COL_TEXT)
     if marrow.Ui.button("vitals.more", if st.expanded { "[-]" } else { "[+]" }, marrow.rect(200.0f32, 10.0f32, 28.0f32, 18.0f32)) {
         st.expanded = !st.expanded
     }
     if coords_opt is .Some(pos) {
-        marrow.Ui.text("vitals.coords", format_coords(pos), 14.0f32, 27.0f32, COL_TEXT_STATS)
+        let _: bool = hud_cache_sync_coords(mut st.hud_cache, pos, false, 0i32)
+        marrow.Ui.text("vitals.coords", st.hud_cache.coords_str, 14.0f32, 27.0f32, COL_TEXT_STATS)
     }
     if !st.expanded { return }
 
@@ -427,12 +1008,11 @@ pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
     let n: u64 = collect_ordered_samples(st, mut ordered)
     marrow.Ui.plot("vitals.spark", ordered[0u64..n], marrow.rect(14.0f32, card_y + 6.0f32, 228.0f32, 38.0f32), fps_color(st))
 
-    let boot: str = format_boot_us(st.boot_us)
-    marrow.Ui.text("vitals.stats", "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}", 14.0f32, card_y + 52.0f32, COL_TEXT_STATS)
+    let _: bool = hud_cache_sync_stats(mut st)
+    marrow.Ui.text("vitals.stats", st.hud_cache.stats_str, 14.0f32, card_y + 52.0f32, COL_TEXT_STATS)
     for r in 0u64..top_n {
-        let id: str = marrow.Host.mod_id(top_slot[r])
-        let label: str = if id.is_empty() { "slot ${top_slot[r]}" } else { id }
-        marrow.Ui.text("vitals.mod.${r}", "${label} · ${top_us[r]} µs", 14.0f32, card_y + 72.0f32 + r.to_f32() * 14.0f32, if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC })
+        hud_cache_sync_row_host(mut st.hud_cache, r, top_slot[r], top_us[r])
+        hud_draw_row_ui(st.hud_cache, r, 14.0f32, card_y + 72.0f32 + r.to_f32() * 14.0f32, if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC })
     }
 }
 
@@ -441,37 +1021,61 @@ pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
 /// When `vitals.show_coords` (`st.show_coords`) is `false` or the client is not in-world,
 /// the rendered plate and nodes stay byte-identical to the single-line summary.
 pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host } {
-    if !st.visible || host_hud_suppressed() { return }
+    let suppressed: bool = !st.visible || host_hud_suppressed()
+    hud_cache_note_suppressed(mut st.hud_cache, suppressed)
+    if suppressed { return }
     let coords_opt: Option<marrow.Vec3d> = resolve_host_coords(mut st)
     let s: f32 = ui.ui_scale(ctx)
+    let scale_bits: u32 = s.to_bits()
     let mods: u32 = marrow.Host.mod_count()
-    let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
-    let unit: str = if mods == 1u32 { "mod" } else { "mods" }
-    let fps_str: str = "${round_u32(st.fps_ewma)} FPS"
-    let sep_str: str = " · "
-    let ms_str: str = "${fmt_tenths(ms_avg)} ms"
-    let mod_str: str = "${mods} ${unit}"
-    let summary: str = "${fps_str}${sep_str}${ms_str}${sep_str}${mod_str}"
+    let (sum_rebuilt, _ok_fps, bucket): (bool, bool, u8) = hud_cache_sync_summary(mut st, mods)
+    let sep_str: str = " \u{00B7} "
     let chip: str = if st.expanded { "[-]" } else { "[+]" }
 
-    let w_fps: f32 = ui.measure_text(fps_str, s)
-    let w_sep: f32 = ui.measure_text(sep_str, s)
-    let w_ms: f32 = ui.measure_text(ms_str, s)
-    let w_mod: f32 = ui.measure_text(mod_str, s)
+    if sum_rebuilt
+        || !st.hud_cache.metrics_valid
+        || st.hud_cache.metrics_is_v2
+        || st.hud_cache.metrics_scale_bits != scale_bits
+        || st.hud_cache.metrics_expanded != st.expanded
+    {
+        st.hud_cache.w_fps = ui.measure_text(st.hud_cache.fps_str, s)
+        st.hud_cache.w_sep = ui.measure_text(sep_str, s)
+        st.hud_cache.w_ms = ui.measure_text(st.hud_cache.ms_str, s)
+        st.hud_cache.w_mod = ui.measure_text(st.hud_cache.mod_str, s)
+        st.hud_cache.w_chip = ui.measure_text(chip, s) + s * 4.0f32
+        st.hud_cache.metrics_valid = true
+        st.hud_cache.metrics_is_v2 = false
+        st.hud_cache.metrics_scale_bits = scale_bits
+        st.hud_cache.metrics_expanded = st.expanded
+        st.hud_cache.metrics_rebuilds += 1u64
+    }
+    let w_fps: f32 = st.hud_cache.w_fps
+    let w_sep: f32 = st.hud_cache.w_sep
+    let w_ms: f32 = st.hud_cache.w_ms
+    let w_mod: f32 = st.hud_cache.w_mod
     let text_w: f32 = w_fps + w_sep + w_ms + w_sep + w_mod
-    let chip_w: f32 = ui.measure_text(chip, s) + s * 4.0f32
+    let chip_w: f32 = st.hud_cache.w_chip
     let pad_x: f32 = s * 5.0f32
     let gap: f32 = s * 3.0f32
     let plate_w: f32 = std.f32.floor(pad_x + text_w + gap + chip_w + s * 3.0f32 + 0.5f32)
     let top_h: f32 = 15.0f32 * s
     let plate_h: f32 = top_h
-    let coords_str: str = ""
     let coords_w: f32 = 0.0f32
     let coords_step: f32 = 0.0f32
     let show_line: bool = false
     if coords_opt is .Some(pos) {
-        coords_str = format_coords(pos)
-        coords_w = ui.measure_text(coords_str, s)
+        let c_rebuilt: bool = hud_cache_sync_coords(mut st.hud_cache, pos, false, 0i32)
+        if c_rebuilt
+            || !st.hud_cache.coords_w_valid
+            || st.hud_cache.coords_w_is_v2
+            || st.hud_cache.coords_w_scale_bits != scale_bits
+        {
+            st.hud_cache.coords_w = ui.measure_text(st.hud_cache.coords_str, s)
+            st.hud_cache.coords_w_valid = true
+            st.hud_cache.coords_w_is_v2 = false
+            st.hud_cache.coords_w_scale_bits = scale_bits
+        }
+        coords_w = st.hud_cache.coords_w
         let need_w: f32 = std.f32.floor(pad_x + coords_w + pad_x + 0.5f32)
         if need_w > plate_w { plate_w = need_w }
         coords_step = snap_px(11.0f32 * s)
@@ -484,12 +1088,12 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     let _: bool = ui.panel(mut ctx, "vitals.capsule", "", marrow.rect(px, py, plate_w, plate_h))
     let tx: f32 = px + pad_x
     let ty: f32 = std.f32.floor(py + (top_h - ui.FONT_CAP_H * s) * 0.5f32 + 0.5f32)
-    ui.draw_text_shadow(mut ctx, fps_str, tx, ty, s, fps_color(st))
+    ui.draw_text_shadow(mut ctx, st.hud_cache.fps_str, tx, ty, s, color_for_bucket(bucket))
     ui.draw_text_shadow(mut ctx, sep_str, tx + w_fps, ty, s, COL_SEP)
-    ui.draw_text_shadow(mut ctx, ms_str, tx + w_fps + w_sep, ty, s, COL_TEXT)
+    ui.draw_text_shadow(mut ctx, st.hud_cache.ms_str, tx + w_fps + w_sep, ty, s, COL_TEXT)
     ui.draw_text_shadow(mut ctx, sep_str, tx + w_fps + w_sep + w_ms, ty, s, COL_SEP)
-    ui.draw_text_shadow(mut ctx, mod_str, tx + w_fps + w_sep + w_ms + w_sep, ty, s, COL_TEXT_SEC)
-    ui.record_text_node(mut ctx, "vitals.summary", summary, marrow.rect(tx, ty, text_w, ui.FONT_LINE_H * s))
+    ui.draw_text_shadow(mut ctx, st.hud_cache.mod_str, tx + w_fps + w_sep + w_ms + w_sep, ty, s, COL_TEXT_SEC)
+    ui.record_text_node(mut ctx, "vitals.summary", st.hud_cache.summary_str, marrow.rect(tx, ty, text_w, ui.FONT_LINE_H * s))
 
     let chip_x: f32 = if show_line {
         snap_px(px + plate_w - s * 3.0f32 - chip_w)
@@ -504,8 +1108,8 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     if show_line {
         let cy: f32 = snap_px(ty + coords_step)
         let cx_snap: f32 = snap_px(tx)
-        ui.draw_text_shadow(mut ctx, coords_str, cx_snap, cy, s, COL_TEXT_STATS)
-        ui.record_text_node(mut ctx, "vitals.coords", coords_str, marrow.rect(cx_snap, cy, snap_px(coords_w), snap_px(ui.FONT_LINE_H * s)))
+        ui.draw_text_shadow(mut ctx, st.hud_cache.coords_str, cx_snap, cy, s, COL_TEXT_STATS)
+        ui.record_text_node(mut ctx, "vitals.coords", st.hud_cache.coords_str, marrow.rect(cx_snap, cy, snap_px(coords_w), snap_px(ui.FONT_LINE_H * s)))
     }
     if !st.expanded { return }
 
@@ -513,15 +1117,23 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     let top_us: [u32; 4] = [0u32; 4]
     let top_n: u64 = collect_top_mods(mods, mut top_slot, mut top_us)
 
-    let boot: str = format_boot_us(st.boot_us)
-    let stats_str: str = "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}"
-    let stats_w: f32 = ui.measure_text(stats_str, s)
+    let st_rebuilt: bool = hud_cache_sync_stats(mut st)
+    if st_rebuilt
+        || !st.hud_cache.stats_w_valid
+        || st.hud_cache.stats_w_is_v2
+        || st.hud_cache.stats_w_scale_bits != scale_bits
+    {
+        st.hud_cache.stats_w = ui.measure_text(st.hud_cache.stats_str, s)
+        st.hud_cache.stats_w_valid = true
+        st.hud_cache.stats_w_is_v2 = false
+        st.hud_cache.stats_w_scale_bits = scale_bits
+    }
+    let stats_w: f32 = st.hud_cache.stats_w
     let min_card_w: f32 = if plate_w >= stats_w + pad_x * 2.0f32 { plate_w } else { stats_w + pad_x * 2.0f32 }
     for r in 0u64..top_n {
-        let id: str = marrow.Host.mod_id(top_slot[r])
-        let label: str = if id.is_empty() { "slot ${top_slot[r]}" } else { id }
-        let us_str: str = "${top_us[r]} µs"
-        let row_w: f32 = ui.measure_text(label, s) + s * 8.0f32 + ui.measure_text(us_str, s) + pad_x * 2.0f32
+        hud_cache_sync_row_host(mut st.hud_cache, r, top_slot[r], top_us[r])
+        hud_measure_row_ui(mut st.hud_cache, r, s, scale_bits)
+        let row_w: f32 = st.hud_cache.row_label_w[r] + s * 8.0f32 + st.hud_cache.row_us_w[r] + pad_x * 2.0f32
         if row_w > min_card_w { min_card_w = row_w }
     }
     let card_w: f32 = std.f32.floor(min_card_w + 0.5f32)
@@ -541,17 +1153,11 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     draw_contiguous_sparkline(mut ctx, "vitals.spark", ordered[0u64..n], marrow.rect(inner_x, card_y + pad_top, inner_w, spark_h), fps_color(st))
 
     let sy: f32 = card_y + pad_top + spark_h + spark_gap
-    ui.text(mut ctx, "vitals.stats", stats_str, inner_x, sy, COL_TEXT_STATS)
+    ui.text(mut ctx, "vitals.stats", st.hud_cache.stats_str, inner_x, sy, COL_TEXT_STATS)
     for r in 0u64..top_n {
-        let id: str = marrow.Host.mod_id(top_slot[r])
-        let label: str = if id.is_empty() { "slot ${top_slot[r]}" } else { id }
-        let us_str: str = "${top_us[r]} µs"
         let ry: f32 = sy + row_step + r.to_f32() * row_step
         let col: u32 = if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC }
-        let us_w: f32 = ui.measure_text(us_str, s)
-        ui.draw_text_shadow(mut ctx, label, inner_x, ry, s, col)
-        ui.draw_text_shadow(mut ctx, us_str, inner_x + inner_w - us_w, ry, s, col)
-        ui.record_text_node(mut ctx, "vitals.mod.${r}", "${label} · ${us_str}", marrow.rect(inner_x, ry, inner_w, ui.FONT_LINE_H * s))
+        hud_draw_row_ctx(st.hud_cache, r, mut ctx, inner_x, inner_w, ry, s, col)
     }
 }
 
@@ -606,6 +1212,7 @@ pub fn deserialize(mut st: VitalsState, data: [u8]) {
         let v: f32 = finite_or_zero(std.f32.from_bits(std.bytes.load_u32_le(data, 36u64 + i * 4u64)))
         st.samples_ms[i] = if v >= 0.0f32 { v } else { 0.0f32 }
     }
+    hud_cache_invalidate(mut st.hud_cache)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1089,4 +1696,106 @@ test "vitals_honors_hud_hidden_and_visible_cfg_zero_alloc" {
     provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
     ui.assemble_layers_48(mut ctx)
     assert st.visible && ctx.nodes.len() == 3u64 && ctx.inst_count_48 > 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suppressed_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
+    on_hud(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cache_sync_steady(mut st: VitalsState, mods: u32, pos: marrow.Vec3d) {
+    let (_r, _ok, _b): (bool, bool, u8) = hud_cache_sync_summary(mut st, mods)
+    let _: bool = hud_cache_sync_coords(mut st.hud_cache, pos, false, 0i32)
+    let _: bool = hud_cache_sync_stats(mut st)
+    hud_cache_sync_row_v2(mut st.hud_cache, 0u64, 2u32, 42u32)
+}
+
+test "vitals_hud_cache_skips_rebuilds_and_guards_nan_inf" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: 15u32 })
+        s.mod_ids.push("vitals")
+    })
+
+    // Non-finite, zero, and sub-1-FPS state never prints 0 FPS, NaN, or Inf.
+    let bad_vals: [f32; 5] = [0.0f32, std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, 0.2f32]
+    let bi: u64 = 0u64
+    while bi < 5u64 {
+        let st_bad: VitalsState = VitalsState.new()
+        st_bad.fps_ewma = bad_vals[bi]
+        st_bad.expanded = true
+        st_bad.sample_count = 1u32
+        st_bad.p95_ms = std.f32.NAN
+        st_bad.p1_low_fps = std.f32.INFINITY
+        let ctx_bad: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx_bad, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        provide { marrow.SimHost(sim) } { on_hud_ui(mut st_bad, mut ctx_bad) }
+        assert ctx_bad.nodes[1u64].label == "-- FPS \u{00B7} -- ms \u{00B7} 1 mod"
+        assert ctx_bad.nodes[5u64].label == "p95 -- ms \u{00B7} 1% -- fps \u{00B7} boot 0 \u{00B5}s"
+        bi += 1u64
+    }
+
+    // Warm the cache on a finite 60 FPS frame with coords and expanded stats.
+    let st: VitalsState = VitalsState.new()
+    st.expanded = true
+    st.boot_us = 1200u64
+    let i: u32 = 0u32
+    while i < 8u32 {
+        record_frame(mut st, 1.0f32 / 60.0f32)
+        i += 1u32
+    }
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 10.2f64, y: 64.9f64, z: -3.1f64 }
+    let (_r0, ok0, _b0): (bool, bool, u8) = hud_cache_sync_summary(mut st, 1u32)
+    let _: bool = hud_cache_sync_coords(mut st.hud_cache, pos, false, 0i32)
+    let _: bool = hud_cache_sync_stats(mut st)
+    hud_cache_sync_row_v2(mut st.hud_cache, 0u64, 2u32, 42u32)
+    assert ok0 && st.hud_cache.summary_rebuilds == 1u64 && st.hud_cache.coords_rebuilds == 1u64 && st.hud_cache.stats_rebuilds == 1u64
+
+    // Same quantized tuple (tiny fractional FPS/coord jitter) does 0 rebuilds and 0 heap allocs.
+    st.fps_ewma = 60.01f32
+    let jitter_pos: marrow.Vec3d = marrow.Vec3d { x: 10.8f64, y: 64.1f64, z: -3.9f64 }
+    zero_alloc_cache_sync_steady(mut st, 1u32, jitter_pos)
+    assert st.hud_cache.summary_rebuilds == 1u64
+    assert st.hud_cache.coords_rebuilds == 1u64
+    assert st.hud_cache.stats_rebuilds == 1u64
+    assert st.hud_cache.row_rebuilds == 1u64
+
+    // Crossing a quantized boundary (FPS, mod count, color bucket, or expanded) rebuilds once.
+    st.fps_ewma = 42.0f32
+    let (r1, _ok1, b1): (bool, bool, u8) = hud_cache_sync_summary(mut st, 1u32)
+    assert r1 && b1 == 2u8 && st.hud_cache.summary_rebuilds == 2u64
+    let (r2, _ok2, _b2): (bool, bool, u8) = hud_cache_sync_summary(mut st, 2u32)
+    assert r2 && st.hud_cache.summary_rebuilds == 3u64
+    st.expanded = false
+    let (r3, _ok3, _b3): (bool, bool, u8) = hud_cache_sync_summary(mut st, 2u32)
+    assert r3 && st.hud_cache.summary_rebuilds == 4u64
+
+    // hud.hidden transition invalidates cached labels with 0 heap allocs and rebuilds on unhide.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    let before_sum: u64 = st.hud_cache.summary_rebuilds
+    let before_met: u64 = st.hud_cache.metrics_rebuilds
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert st.hud_cache.summary_rebuilds == before_sum && st.hud_cache.metrics_rebuilds == before_met
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+    })
+    provide { marrow.SimHost(sim) } {
+        zero_alloc_suppressed_hud(mut st)
+        zero_alloc_suppressed_hud_ui(mut st, mut ctx)
+    }
+    assert !st.hud_cache.summary_valid && st.hud_cache.last_suppressed
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+    })
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert st.hud_cache.summary_valid && !st.hud_cache.last_suppressed
+    assert st.hud_cache.summary_rebuilds == before_sum + 1u64
+    assert st.hud_cache.metrics_rebuilds == before_met + 1u64
 }

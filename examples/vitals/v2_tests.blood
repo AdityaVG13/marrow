@@ -780,3 +780,119 @@ test "vitals_v2_honors_hud_hidden_and_visible_cfg_zero_alloc" {
     })
     assert drawn
 }
+
+priv fn v2t_cache_counts() -> (u64, u64, u64) needs { marrow.Core } {
+    match vhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let out: (u64, u64, u64) = (slot.state.hud_cache.summary_rebuilds, slot.state.hud_cache.metrics_rebuilds, slot.mod_cache.scans)
+            vhk_release_live_box(handle, persisted, move slot)
+            out
+        }
+        _ => (0u64, 0u64, 0u64),
+    }
+}
+
+test "vitals_v2_plate_region_middot_and_steady_state_cache_hits" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 1.0f32 / 120.0f32
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 140u32 })
+        s.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: 1u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 25u32 })
+    })
+
+    // First frame renders vitals.plate (Region) and summary with middot separator.
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let has_plate: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "vitals.plate" && s.tree[i].role == marrow.UiRole.Region && s.tree[i].bounds.w > 0.0f32 && s.tree[i].bounds.h > 0.0f32 {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+    assert has_plate
+    assert v2t_glyph_text(sim, "vitals.summary") == .Some("120 FPS \u{00B7} 8.3 ms \u{00B7} 2 mods")
+
+    // Warm past 4 warmup frames so fps_ewma is settled at 120 FPS (color bucket = healthy).
+    let w: u32 = 0u32
+    while w < 6u32 {
+        marrow.sim_advance_frame(sim)
+        provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+        w += 1u32
+    }
+    let (sum0, met0, scan0): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
+    assert sum0 == 1u64 && met0 == 1u64 && scan0 == 1u64
+
+    // 10 same-tuple collapsed frames (83.3 ms total < 250 ms scan interval):
+    // 0 summary rebuilds, 0 measure_text/line_height calls, 0 mod_meta scans, 0 heap allocs.
+    let zero: marrow.VtableCallCtx = v2t_zero_ctx()
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.VtableInvoker = V2tNoopInvoker } {
+            provide { marrow.UiV2 = marrow.BmodUiLayer(zero) } {
+                let i: u32 = 0u32
+                while i < 10u32 {
+                    v2t_budget_hud_2d()
+                    i += 1u32
+                }
+            }
+        }
+    }
+    let (sum1, met1, scan1): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
+    assert sum1 == sum0 && met1 == met0 && scan1 == scan0
+
+    // Direct render_hud_v2_at also performs 0 heap allocs on warmed same-tuple steady-state frames.
+    let st_dir: VitalsState = VitalsState.new()
+    let inp_dir: VitalsV2Input = VitalsV2Input.new()
+    record_frame(mut st_dir, 1.0f32 / 120.0f32)
+    provide { marrow.SimHostV2(sim) } { render_hud_v2_at(mut st_dir, mut inp_dir, .None) }
+    let dir_sum0: u64 = st_dir.hud_cache.summary_rebuilds
+    let dir_met0: u64 = st_dir.hud_cache.metrics_rebuilds
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.VtableInvoker = V2tNoopInvoker } {
+            provide { marrow.UiV2 = marrow.BmodUiLayer(zero) } {
+                v2t_budget_render_hud_at(mut st_dir, mut inp_dir)
+                v2t_budget_render_hud_at(mut st_dir, mut inp_dir)
+            }
+        }
+    }
+    assert st_dir.hud_cache.summary_rebuilds == dir_sum0 && st_dir.hud_cache.metrics_rebuilds == dir_met0
+
+    // Crossing the 250 ms collapsed interval triggers a fresh mod scan and picks up a new mod.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.mods.push(marrow.ModInfo { slot: 2u32, caps_mask: 1u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 10u32 })
+        s.dt = 0.200f32
+    })
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let (sum2, _met2, scan2): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
+    assert scan2 == scan1 + 1u64 && sum2 > sum1
+    assert match v2t_glyph_text(sim, "vitals.summary") {
+        .Some(txt) => txt.contains("3 mods"),
+        .None => false,
+    }
+
+    // hud.hidden = "1" -> "0" transition invalidates cache with 0 allocs and refreshes on unhide.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        s.dt = 1.0f32 / 120.0f32
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d() }
+    let (sum_h, met_h, scan_h): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
+    assert sum_h == sum2 && scan_h == scan2
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let (sum_u, met_u, scan_u): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
+    assert sum_u == sum_h + 1u64 && met_u == met_h + 1u64 && scan_u == scan_h + 1u64
+}

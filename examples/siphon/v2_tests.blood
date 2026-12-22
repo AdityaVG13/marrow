@@ -550,3 +550,92 @@ test "siphon_v2_core_state_handle_stability_foreign_safety_and_reset" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_hud_2d_suppressed() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    on_hud_2d()
+}
+
+test "siphon_v2_hud_hidden_zero_alloc_nan_guards_and_canonical_hooks" {
+    // Non-finite and huge finite camera coordinates stay bounded without trapping.
+    let bad_pose: marrow.CameraPose = marrow.camera_pose_empty()
+    bad_pose.x = std.f64.NAN
+    bad_pose.y = std.f64.INFINITY
+    bad_pose.z = -std.f64.INFINITY
+    assert v2_cam_dist_blocks(bad_pose, 0i32, 64i32, 0i32) == 0u64
+
+    let huge_pose: marrow.CameraPose = marrow.camera_pose_empty()
+    huge_pose.x = 1.0e30f64
+    assert v2_cam_dist_blocks(huge_pose, 0i32, 0i32, 0i32) == V2_MAX_CAM_DIST_BLOCKS
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Idle HUD with F9 released performs 0 heap allocs and draws nothing.
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d_suppressed() }
+
+    // Canonical non-colliding wrappers delegate to the live SDK v2 handlers.
+    let ev_p: marrow.EventContext = marrow.event_context_empty()
+    ev_p.hook_id = 20u16
+    ev_p.dim = 0i32
+    ev_p.x = 4i32
+    ev_p.y = 70i32
+    ev_p.z = -2i32
+    ev_p.face = FACE_DOWN
+    ev_p.block_hash = siphon_block_hash()
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert on_block_place()
+        let ev_i: marrow.EventContext = ev_p
+        ev_i.hook_id = 22u16
+        ev_i.flags = SIPHON_EVENT_FLAG_SNEAKING
+        marrow.sim_set_event_context(sim, ev_i)
+        assert on_block_interact()
+        assert live_state_snapshot().locked
+    }
+
+    // hud.hidden = "1" / "TRUE" suppresses HUD even while KEY_F9 is held, with 0 heap allocs.
+    marrow.sim_set_key(sim, marrow.KEY_F9, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d_suppressed() }
+    let empty1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty1
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), " TRUE ")
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d_suppressed() }
+    let empty2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty2
+
+    // Clearing hud.hidden renders the card cleanly even with a NaN camera pose.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+    })
+    marrow.sim_set_camera_pose(sim, bad_pose)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let drawn: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() > 0u64 && s.glyphs.len() > 0u64
+    })
+    assert drawn
+
+    // Canonical on_block_break removes the placed siphon cleanly.
+    let ev_b: marrow.EventContext = ev_p
+    ev_b.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break()
+        assert !live_state_snapshot().link_active
+    }
+}

@@ -750,3 +750,118 @@ test "ember_v2_core_state_handle_stability_foreign_safety_and_break" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_hud_2d_suppressed() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+    on_hud_2d()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_render_hud_v2_suppressed(st: EmberV2State) needs { marrow.Core, marrow.UiV2 } {
+    render_hud_v2(st)
+}
+
+test "ember_v2_hud_hidden_zero_alloc_nan_guards_and_canonical_hooks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Non-finite origins and cameras stay safe and drop invalid submissions.
+    let st: EmberV2State = EmberV2State.new()
+    let pool: particle.ParticlePool = particle.ParticlePool.new(32u32)
+    let rng: u64 = 1u64
+    let bad_origin: marrow.Vec3d = marrow.Vec3d { x: std.f64.NAN, y: 0.0f64, z: std.f64.INFINITY }
+    assert spawn_ember_slash_particles(st, mut pool, mut rng, bad_origin, 0.0f32, 0.0f32, false) == 0u32
+    let ok_origin: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+    let spawned: u32 = spawn_ember_slash_particles(st, mut pool, mut rng, ok_origin, std.f32.NAN, std.f32.INFINITY, true)
+    assert spawned > 0u32
+    let bad_flushed: u32 = provide { marrow.SimHostV2(sim) } { flush_ember_particles(pool, bad_origin) }
+    assert bad_flushed == 0u32
+
+    // hud.hidden = "1" suppresses unanchored (F10 held), anchored (hud_open), and render_hud_v2 with 0 allocs.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "1")
+        let _ = s.config.insert(EMBER_HUD_OPEN_CFG_KEY.clone(), "1")
+    })
+    marrow.sim_set_key(sim, KEY_F10_V2, true)
+    let open_st: EmberV2State = EmberV2State.new()
+    open_st.hud_open = true
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d_suppressed()
+        v2t_budget_render_hud_v2_suppressed(open_st)
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+    let empty1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty1
+
+    // Anchor resident box, open HUD, verify hud.hidden = "true" still suppresses with 0 allocs.
+    provide { marrow.SimHostV2(sim) } { on_init_v2() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "true")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_hud_2d_suppressed()
+        v2t_budget_render_hud_v2_suppressed(open_st)
+    }
+    let empty2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() == 0u64 && s.glyphs.len() == 0u64 && s.tree.len() == 0u64
+    })
+    assert empty2
+
+    // Clearing hud.hidden renders cleanly on the next frame.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let drawn: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.surfaces.len() > 0u64 && s.glyphs.len() > 0u64
+    })
+    assert drawn
+
+    // Canonical non-colliding wrappers delegate to the live SDK v2 handlers, and non-finite
+    // camera poses do not emit non-finite mesh instances or particles.
+    assert v2_finite_f32_or(std.f32.NAN, 0.0f32) == 0.0f32
+    assert v2_finite_f32_or(std.f32.INFINITY, 0.0f32) == 0.0f32
+    assert v2_finite_f32_or(-std.f32.INFINITY, 0.0f32) == 0.0f32
+    let _ = marrow.sim_add_player(sim, 3u32, 0i32, ok_origin)
+    let ev_p: marrow.EventContext = marrow.event_context_empty()
+    ev_p.hook_id = 20u16
+    ev_p.player_id = 3u32
+    ev_p.dim = 0i32
+    ev_p.x = 3i32
+    ev_p.y = 65i32
+    ev_p.z = -4i32
+    ev_p.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place()
+        let ev_i: marrow.EventContext = ev_p
+        ev_i.hook_id = 22u16
+        marrow.sim_set_event_context(sim, ev_i)
+        assert on_block_interact()
+        assert live_state_snapshot().forge_screen_open
+
+        // Non-finite camera suppresses item action and world render safely.
+        let bad_cam: marrow.CameraPose = marrow.camera_pose_empty()
+        bad_cam.x = std.f64.INFINITY
+        bad_cam.y = 64.0f64
+        marrow.sim_set_camera_pose(sim, bad_cam)
+        let ev_a: marrow.EventContext = marrow.event_context_empty()
+        ev_a.hook_id = 35u16
+        ev_a.item_hash = blade_id()
+        marrow.sim_set_event_context(sim, ev_a)
+        assert on_item_action() == 0u32
+        assert on_world_render_instanced() == 0u32
+
+        let ev_b: marrow.EventContext = ev_p
+        ev_b.hook_id = 21u16
+        marrow.sim_set_event_context(sim, ev_b)
+        assert on_block_break()
+        assert !live_state_snapshot().forge_placed
+    }
+}
