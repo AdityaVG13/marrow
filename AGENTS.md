@@ -17,6 +17,13 @@ A task is **not done** until all applicable items below pass against the real co
 - **Keep commits clean:** Never commit model IDs/codenames, embargoed model names, third-party shaderpack `.zip` files, extracted `pack-noise/*.png` assets, `.toolchain/`, `.marrow/`, `site/dist/`, build binaries, or tokens.
 - **License & attribution compliance:** Only import upstream mod assets/code from verified `MIT`, `BSD`, `Apache-2.0`, `CC0`, or `Unlicense` repositories (after checking for nested non-permissive asset files). Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.
 
+## Blood-First & Single CLI (No JS/Bun Outside `site/`)
+- **Build everything in Blood first:** Tooling, tests, E2E runners, snapshot PNG diffing, asset importers, doc extraction, and benchmarks belong inside the single native `marrow` CLI (`marrow/cli`) or pure-Blood workspace packages — not ad-hoc TypeScript, JavaScript, or Bun scripts. A single composable CLI is a cleaner primitive for both humans and agents.
+- **Explicit non-Blood exceptions (call out any new one before adding):**
+  - `site/` (`marrowmc.com` browser frontend — React + TypeScript + Vite SSR, fed by `marrow docs --json` and `marrow bench --json`).
+  - `marrow/host` and JVM-side FFM/comparator tests (`NativeE2eTest.java`, `JavaBlockEntityBench.java`) that must execute inside Minecraft's JVM.
+  - `marrow/sys/c/*.c` thin C11 OS/OpenGL/JNI shim (shrink as Blood gains native equivalents; log gaps in `docs/ledgers/BLOOD_FEEDBACK.md`).
+
 ## Hard Constraints
 - **Private Blood `--db`:** Pass a unique `--db` path under your temp directory on concurrent `blood` runs to avoid database lock contention.
 - **Portability (`blood 0.0.12` + `0.0.13`):** Follow Section 0 of `docs/specs/MARROW_ARCHITECTURE.md` (no `let mut`, no `/* */`, no `as` casts, no `@derive(Clone)`, explicit `pub`/`priv` on top-level items and struct fields, `.len()`, `unloaded` for declarative `marrow.blood` manifests).
