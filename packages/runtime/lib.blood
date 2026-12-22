@@ -14,6 +14,10 @@ priv const RT_MAX_BLOCK_EVENTS_PER_TICK: u32 = 64u32
 priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
+// EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
+priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
+// EventRecord.mods bit 5 (after face:3 | hand:1 | sneaking:1) for creative-mode EV_BLOCK_BREAK.
+priv const RT_EV_MOD_CREATIVE: u16 = 32u16
 
 /// Query opcode `14`: alias of `wire.QUERY_SHADER_STATE` returning the packed 124-byte
 /// little-endian active Bloodstream G-buffer and shadow state snapshot (`enabled: u8`,
@@ -92,6 +96,19 @@ priv fn write_right_excl_x(mut core: RuntimeCore, frame_addr: u64, excl_x: i32) 
     if frame_addr != 0u64 {
         let bits: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_RIGHT_EXCL_X)
         raw_write_u32(frame_addr + wire.HF_OUT_RIGHT_EXCL_X, bits)
+    }
+}
+
+priv fn write_terrain_draw_pass_mask(mut core: RuntimeCore, frame_addr: u64, mask: u32) needs { sys.SysC } {
+    let valid_bits: u32 = wire.TERRAIN_PASS_BIT_SOLID
+        | wire.TERRAIN_PASS_BIT_CUTOUT
+        | wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED
+        | wire.TERRAIN_PASS_BIT_TRANSLUCENT
+        | wire.TERRAIN_PASS_BIT_TRIPWIRE
+    let safe_mask: u32 = mask & valid_bits
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK, safe_mask)
+    if frame_addr != 0u64 {
+        raw_write_u32(frame_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, safe_mask)
     }
 }
 
@@ -1355,10 +1372,13 @@ priv fn rt_decode_server_event(
         let face_raw: u8 = (ev.mods & 7u16).to_u8()
         let hand: u8 = ((ev.mods >> 3u16) & 1u16).to_u8()
         let sneaking: bool = (ev.mods & 16u16) != 0u16
+        let creative: bool = ev.kind == wire.EV_BLOCK_BREAK && (ev.mods & RT_EV_MOD_CREATIVE) != 0u16
         ctx.hook_id = rt_hook_bit_to_id(hook_bit)
         ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
         ctx.hand = hand
-        ctx.flags = (if sneaking { 1u32 } else { 0u32 }) | (hand.to_u32() << 1u32)
+        ctx.flags = (if sneaking { 1u32 } else { 0u32 })
+            | (hand.to_u32() << 1u32)
+            | (if creative { RT_EV_FLAG_CREATIVE } else { 0u32 })
         ctx.x = x
         ctx.y = y
         ctx.z = z
@@ -5787,6 +5807,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     rt_reset_agent_mouse_mirror()
     rt_reset_runtime_flags()
     write_right_excl_x(mut core, frame_addr, 0i32)
+    write_terrain_draw_pass_mask(mut core, frame_addr, 0u32)
     core.key_mods = 0u8
     core.typed_chars.clear()
     core.scroll_y = 0.0f32
@@ -6052,10 +6073,12 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
             raw_write_u32(core.frame_addr + wire.HF_DEPTHTEX1_FBO, 0u32)
         }
         write_right_excl_x(mut core, core.frame_addr, 0i32)
+        write_terrain_draw_pass_mask(mut core, core.frame_addr, 0u32)
         write_active_mask(core.frame_addr, 0u64)
         core.frame_addr = 0u64
     } else {
         write_right_excl_x(mut core, 0u64, 0i32)
+        write_terrain_draw_pass_mask(mut core, 0u64, 0u32)
     }
 
     let bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
@@ -6179,6 +6202,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
     if hook_bit == wire.HOOK_FRAME_BEGIN {
         rt_reset_gbuffer_frame_flags()
+        write_terrain_draw_pass_mask(mut core, frame_addr, 0u32)
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
@@ -6696,15 +6720,10 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     set_ui_owner("bloodstream")
                     let tm: u64 = std.sys.Clock.now()
                     let ctx_bs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-                    let mods_area: Option<marrow.Rect> = provide { RuntimeHost(bh), RuntimeGpu(bh) } {
+                    let _ = provide { RuntimeHost(bh), RuntimeGpu(bh) } {
                         bloodstream.on_hud_ui(mut mods.bloodstream, mut ctx_bs)
                     }
                     std.hot.box_put<ui.UiContext>(uh, move ctx_bs)
-                    if mods_area is .Some(area) {
-                        provide { RuntimeHost(bh), RuntimeUi(uh) } {
-                            probe.render_mods_tab(mut mods.bloodstream.probe_state, area)
-                        }
-                    }
                     record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), true)
                 }
                 if builtin_active(core, 1u32) {
@@ -6888,33 +6907,45 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         let want_kind: u16 = rt_server_event_kind_for_hook(hook_bit)
         let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
         rt_drain_server_event_ring(mut core)
-        let ev_ctx: marrow.EventContext = match rt_take_matching_server_event(mut core.pending_server_events, want_kind) {
-            .Some(ev) => rt_decode_server_event(ev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens).1,
-            .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
-        }
-        if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
-            rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
-        }
-        let is_cmd_exec: bool = want_kind == wire.EV_COMMAND_EXEC
-        if has_subscribed_dyn_mods_with(core, hook_bit) {
-            sync_bridge_from_core(mut core, true, false, frame_addr)
-            rt_set_bridge_current_event(ev_ctx)
-            if is_cmd_exec {
-                rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-            }
-            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-            if is_cmd_exec {
-                rt_clear_command_text_state(mut core, frame_addr)
-            }
+        let matched: Option<wire.EventRecord> = rt_take_matching_server_event(mut core.pending_server_events, want_kind)
+        if matched is .None && (want_kind == wire.EV_CHUNK_LOAD || want_kind == wire.EV_CHUNK_UNLOAD) {
+            // Skip dispatch when the chunk event record is absent so player coordinates are never substituted.
             rt_set_bridge_current_event(marrow.event_context_empty())
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         } else {
-            rt_set_bridge_current_event(ev_ctx)
-            if is_cmd_exec {
-                rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
-                rt_clear_command_text_state(mut core, frame_addr)
+            let ev_ctx: marrow.EventContext = match matched {
+                .Some(ev) => {
+                    let decoded: marrow.EventContext = rt_decode_server_event(ev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens).1
+                    if want_kind == wire.EV_BLOCK_BREAK {
+                        decoded.flags = decoded.flags | (wire.get_u32_le(core.frame.bytes, wire.HF_INTERACT_FLAGS) & RT_EV_FLAG_CREATIVE)
+                    }
+                    decoded
+                },
+                .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
             }
-            rt_set_bridge_current_event(marrow.event_context_empty())
+            if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
+                rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
+            }
+            let is_cmd_exec: bool = want_kind == wire.EV_COMMAND_EXEC
+            if has_subscribed_dyn_mods_with(core, hook_bit) {
+                sync_bridge_from_core(mut core, true, false, frame_addr)
+                rt_set_bridge_current_event(ev_ctx)
+                if is_cmd_exec {
+                    rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+                }
+                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+                if is_cmd_exec {
+                    rt_clear_command_text_state(mut core, frame_addr)
+                }
+                rt_set_bridge_current_event(marrow.event_context_empty())
+                out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+            } else {
+                rt_set_bridge_current_event(ev_ctx)
+                if is_cmd_exec {
+                    rt_set_bridge_current_command_text(rt_decode_command_text_from_frame(core.frame.bytes))
+                    rt_clear_command_text_state(mut core, frame_addr)
+                }
+                rt_set_bridge_current_event(marrow.event_context_empty())
+            }
         }
         dyn_dispatched = true
     } else if rt_is_frame_event_hook(hook_bit) {
@@ -8274,8 +8305,11 @@ priv fn apply_config_inner(
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
     b.config.insert(key, val)
-    if is_bs_cfg_key && core.initialized && !builtin_active(core, 0u32) && rt_bloodstream_shader_host_active(core) {
-        rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
+    if is_bs_cfg_key {
+        write_terrain_draw_pass_mask(mut core, if core.initialized { core.frame_addr } else { 0u64 }, 0u32)
+        if core.initialized && !builtin_active(core, 0u32) && rt_bloodstream_shader_host_active(core) {
+            rt_sync_shadowed_bloodstream_cfg(mut core, mut mods, b)
+        }
     }
     0i32
 }

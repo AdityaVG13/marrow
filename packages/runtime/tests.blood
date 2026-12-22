@@ -12485,3 +12485,241 @@ test "rt_clear_dynamic_mod_context_unwinds_leaked_ui_layer" {
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn rt_zero_alloc_write_terrain_mask(mut core: RuntimeCore, frame_addr: u64, mask: u32) needs { sys.SysC } {
+    write_terrain_draw_pass_mask(mut core, frame_addr, mask)
+}
+
+test "v78_rt_block_break_creative_flag_and_chunk_overflow_skip" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let mask: u64 = wire.HOOK_BLOCK_PLACE
+                | wire.HOOK_BLOCK_BREAK
+                | wire.HOOK_BLOCK_INTERACT
+                | wire.HOOK_CHUNK_LOAD
+                | wire.HOOK_CHUNK_UNLOAD
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = mask
+            c0.loader.active_hooks_mask = mask
+            b0.mods[slot.to_u64()].id = "v78_ev_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<W8MockEventDynState>(W8MockEventDynState {
+                slot: slot,
+                seen: Vec.new<W8EventRecord>(),
+            })
+            defer {
+                let _drop_sh: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            }
+
+            let (px, pyz): (i32, i32) = w8_pack_pos64_pair(12i32, 64i32, -8i32)
+
+            // 1. Queued server-tick drain: EV_BLOCK_BREAK reads creative bit from ev.mods bit 5
+            // (face=5 sets ev.mods bit 2 and must stay clear of EV_FLAG_CREATIVE), preserves bits 0..1,
+            // ignores stale HF_INTERACT_FLAGS, and does not alter place/interact semantics.
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 16u16, a: px, b: pyz, c: 1u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 2u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 3u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 3u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 1u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 4u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 2u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 5u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _st: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+            let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s1.seen.len() == 5u64
+            assert s1.seen[0u64].ev.face == 5u8 && s1.seen[0u64].ev.flags == 1u32 && (s1.seen[0u64].ev.flags & 4u32) == 0u32
+            assert s1.seen[1u64].ev.face == 5u8 && s1.seen[1u64].ev.flags == 4u32 && (s1.seen[1u64].ev.flags & 4u32) != 0u32
+            assert s1.seen[2u64].ev.face == 3u8 && s1.seen[2u64].ev.hand == 1u8 && s1.seen[2u64].ev.flags == 7u32
+            assert s1.seen[3u64].hook_bit == wire.HOOK_BLOCK_PLACE && s1.seen[3u64].ev.flags == 3u32
+            assert s1.seen[4u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s1.seen[4u64].ev.flags == 3u32
+            s1.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s1)
+
+            // 2. Direct HOOK_BLOCK_BREAK preserves bit 2 from HF_INTERACT_FLAGS and ev.mods bit 5,
+            // both with a matching ring record and in the rt_event_from_frame fallback, without
+            // setting bit 2 on direct HOOK_BLOCK_PLACE or HOOK_BLOCK_INTERACT ring records.
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, RT_EV_FLAG_CREATIVE)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 16u16, a: px, b: pyz, c: 6u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 0u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 2u16 | 8u16, a: px, b: pyz, c: 7u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 7u32)
+            provide { W8MockEventDyn(sh) } {
+                let _d2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 1u32)
+            provide { W8MockEventDyn(sh) } {
+                let _d3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_BREAK)
+            }
+            raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 7u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 8u32 })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: RT_EV_MOD_CREATIVE, a: px, b: pyz, c: 9u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _d4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _d5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
+            }
+            let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s2.seen.len() == 6u64
+            assert s2.seen[0u64].ev.flags == 5u32
+            assert s2.seen[1u64].ev.flags == 2u32
+            assert s2.seen[2u64].ev.flags == 7u32 && s2.seen[2u64].ev.hand == 1u8
+            assert s2.seen[3u64].ev.flags == 1u32 && s2.seen[3u64].ev.hand == 0u8
+            assert s2.seen[4u64].hook_bit == wire.HOOK_BLOCK_PLACE && s2.seen[4u64].ev.flags == 0u32
+            assert s2.seen[5u64].hook_bit == wire.HOOK_BLOCK_INTERACT && s2.seen[5u64].ev.flags == 0u32
+            s2.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s2)
+
+            // 3. HOOK_CHUNK_LOAD / HOOK_CHUNK_UNLOAD skip dispatch when no matching ring record exists
+            // instead of substituting HF_PLAYER_BLOCK_POS.
+            w8_write_i32_le(f_addr + wire.HF_PLAYER_BLOCK_POS, 160i32)
+            w8_write_i32_le(f_addr + wire.HF_PLAYER_BLOCK_POS + 4u64, 64i32)
+            w8_write_i32_le(f_addr + wire.HF_PLAYER_BLOCK_POS + 8u64, -320i32)
+            provide { W8MockEventDyn(sh) } {
+                let _cl0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CHUNK_LOAD)
+                let _cu0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CHUNK_UNLOAD)
+            }
+            let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_chk.current_event == marrow.event_context_empty()
+            std.hot.box_put<HostBridge>(bh, move b_chk)
+            let s3: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s3.seen.len() == 0u64
+            std.hot.box_put<W8MockEventDynState>(sh, move s3)
+
+            // Queued EV_CHUNK_LOAD is preserved across a skipped HOOK_CHUNK_UNLOAD and delivered with exact coords.
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_CHUNK_LOAD,
+                mods: 0u16,
+                a: -7i32,
+                b: 12i32,
+                c: w8_i32_bits_to_u32(-1i32),
+            })
+            provide { W8MockEventDyn(sh) } {
+                let _cu1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CHUNK_UNLOAD)
+                let _cl1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CHUNK_LOAD)
+            }
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_CHUNK_UNLOAD,
+                mods: 0u16,
+                a: 4i32,
+                b: -9i32,
+                c: 0u32,
+            })
+            provide { W8MockEventDyn(sh) } {
+                let _cu2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CHUNK_UNLOAD)
+            }
+            let s4: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s4.seen.len() == 2u64
+            assert s4.seen[0u64].hook_bit == wire.HOOK_CHUNK_LOAD
+                && s4.seen[0u64].ev.cx == -7i32
+                && s4.seen[0u64].ev.cz == 12i32
+                && s4.seen[0u64].ev.dim == -1i32
+            assert s4.seen[1u64].hook_bit == wire.HOOK_CHUNK_UNLOAD
+                && s4.seen[1u64].ev.cx == 4i32
+                && s4.seen[1u64].ev.cz == -9i32
+                && s4.seen[1u64].ev.dim == 0i32
+            std.hot.box_put<W8MockEventDynState>(sh, move s4)
+        }
+    }
+}
+
+test "v78_rt_terrain_draw_pass_mask_zeroed_on_lifecycle_and_frame_begin" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            let all_passes: u32 = wire.TERRAIN_PASS_BIT_SOLID
+                | wire.TERRAIN_PASS_BIT_CUTOUT
+                | wire.TERRAIN_PASS_BIT_CUTOUT_MIPPED
+                | wire.TERRAIN_PASS_BIT_TRANSLUCENT
+                | wire.TERRAIN_PASS_BIT_TRIPWIRE
+            raw_write_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, all_passes | 0x8000_0000u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert wire.get_u32_le(c0.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            // Helper masks reserved high bits and writes the full u32 LE with zero heap allocations.
+            rt_zero_alloc_write_terrain_mask(mut c0, f_addr, all_passes | 0x8000_0000u32)
+            assert wire.get_u32_le(c0.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK) == all_passes
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == all_passes
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // HOOK_FRAME_BEGIN zeros stale bits in both off-heap frame and core.frame.bytes.
+            raw_write_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, wire.TERRAIN_PASS_BIT_SOLID | wire.TERRAIN_PASS_BIT_TRANSLUCENT)
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert wire.get_u32_le(c1.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // Shader config update clears stale mask when 0 terrain passes are drawn.
+            raw_write_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, wire.TERRAIN_PASS_BIT_CUTOUT)
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            wire.put_u32_le(mut c2.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK, wire.TERRAIN_PASS_BIT_CUTOUT)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            assert test_set_cfg(0u64, "bloodstream.gbuffers_enabled", "0") == 0i32
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert wire.get_u32_le(c3.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            // rt_shutdown clears stale bits in both off-heap frame and core.frame.bytes.
+            wire.put_u32_le(mut c3.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK, wire.TERRAIN_PASS_BIT_TRIPWIRE)
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+            raw_write_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK, wire.TERRAIN_PASS_BIT_TRIPWIRE)
+            rt_shutdown()
+            assert raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            let c4: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert wire.get_u32_le(c4.frame.bytes, wire.HF_TERRAIN_DRAW_PASS_MASK) == 0u32
+            std.hot.box_put<RuntimeCore>(ch, move c4)
+        }
+    }
+}
