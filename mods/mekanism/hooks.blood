@@ -117,6 +117,16 @@ priv const MHK_MCP_FLAG_WRENCH_TILE: u8 = 0x80u8
 priv const MHK_DROP_MAX_STACK_I64: i64 = 1i64
 priv const MHK_SPILLED_DROPS_PER_TICK_MAX: u32 = 256u32
 priv const MHK_DROP_META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+// Matches runtime RT_TRANSIENT_ENTITY_GEN for async command-ring drop handles not yet confirmed by the host.
+priv const MHK_TRANSIENT_ENTITY_GEN: u32 = 0x8000_0000u32
+priv const MHK_MCP_UNOWNED_COMPACT_MIN: u64 = 64u64
+
+@derive(Copy, Eq)
+priv enum MhkWorldLoadStatus {
+    Loaded,
+    Absent,
+    Failed,
+}
 priv const MHK_DROP_DIM_MIN: i32 = -32_768i32
 priv const MHK_DROP_DIM_MAX: i32 = 32_767i32
 priv const MHK_DROP_XZ_MIN: i32 = -33_554_432i32
@@ -3566,6 +3576,15 @@ pub struct MekLiveState {
     priv port_sync_epoch: u64,
     priv port_saved_bufs: Vec<MhkPortBufEntry>,
     priv pending_uninterned_mcp1: Vec<MhkPendingMcp1Drop>,
+    priv mcp_live_refs: Map<u32, u32>,
+    priv mcp_live_hash: Map<u32, u64>,
+    priv mcp_unowned_order: Vec<u32>,
+    priv mcp_unowned_head: u64,
+    priv mcp_unowned_queued: Map<u32, u8>,
+    priv pending_mcp1_retry_enabled: bool,
+    priv pending_mcp1_save_blocked: bool,
+    priv world_save_blocked: bool,
+    priv host_mcp1_drop_unconfirmed: bool,
     priv pending_player_inv_flush: bool,
     priv pending_player_inv_pid: u32,
     priv pending_host_close_screen: bool,
@@ -3637,6 +3656,15 @@ pub fn MekLiveState.new() -> MekLiveState {
         port_sync_epoch: 0u64,
         port_saved_bufs: Vec.new<MhkPortBufEntry>(),
         pending_uninterned_mcp1: Vec.new<MhkPendingMcp1Drop>(),
+        mcp_live_refs: Map.new<u32, u32>(),
+        mcp_live_hash: Map.new<u32, u64>(),
+        mcp_unowned_order: Vec.new<u32>(),
+        mcp_unowned_head: 0u64,
+        mcp_unowned_queued: Map.new<u32, u8>(),
+        pending_mcp1_retry_enabled: true,
+        pending_mcp1_save_blocked: false,
+        world_save_blocked: false,
+        host_mcp1_drop_unconfirmed: false,
         pending_player_inv_flush: false,
         pending_player_inv_pid: 0u32,
         pending_host_close_screen: false,
@@ -3798,6 +3826,233 @@ priv fn mhk_flush_pending_spilled_loaded(mut live: MekLiveState) -> (u32, bool) 
     (spawned, spawned > 0u32 || discarded)
 }
 
+priv fn mhk_drop_is_unconfirmed(eid: ai.EntityId) -> bool {
+    ai.EntityId.gen(eid) == MHK_TRANSIENT_ENTITY_GEN
+}
+
+priv fn mhk_reset_mcp_tracking(mut live: MekLiveState) {
+    live.mcp_live_refs.clear()
+    live.mcp_live_hash.clear()
+    live.mcp_unowned_order.clear()
+    live.mcp_unowned_head = 0u64
+    live.mcp_unowned_queued.clear()
+}
+
+priv fn mhk_enqueue_unowned_id(mut live: MekLiveState, mid: u32) {
+    if live.mcp_unowned_queued.lookup(mid) is .None {
+        live.mcp_unowned_queued.insert(mid, 1u8)
+        live.mcp_unowned_order.push(mid)
+    }
+}
+
+priv fn mhk_lookup_mcp_live_refs(live: MekLiveState, mid: u32) -> Option<u32> {
+    let .Some(cur_h) = component.ComponentInternTable.hash_for_id(live.mcp_table, mid) else {
+        return .None
+    }
+    let .Some(rec_h) = live.mcp_live_hash.lookup(mid) else {
+        return .None
+    }
+    if cur_h != rec_h {
+        return .None
+    }
+    live.mcp_live_refs.lookup(mid)
+}
+
+priv fn mhk_compact_unowned_queue(mut live: MekLiveState) {
+    let total: u64 = live.mcp_unowned_order.len()
+    if live.mcp_unowned_head >= total {
+        live.mcp_unowned_order.clear()
+        live.mcp_unowned_head = 0u64
+        return
+    }
+    if live.mcp_unowned_head >= MHK_MCP_UNOWNED_COMPACT_MIN && live.mcp_unowned_head * 2u64 >= total {
+        let rem: u64 = total - live.mcp_unowned_head
+        let next: Vec<u32> = Vec.with_capacity<u32>(rem)
+        let i: u64 = live.mcp_unowned_head
+        while i < total {
+            next.push(live.mcp_unowned_order[i])
+            i += 1u64
+        }
+        live.mcp_unowned_order = move next
+        live.mcp_unowned_head = 0u64
+    }
+}
+
+priv fn mhk_evict_unowned_id(mut live: MekLiveState, mid: u32) -> bool {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return false
+    }
+    if !component.ComponentInternTable.contains(live.mcp_table, mid) {
+        let _: Option<u32> = live.mcp_live_refs.remove(mid)
+        let _: Option<u64> = live.mcp_live_hash.remove(mid)
+        return false
+    }
+    let rc: u32 = component.ComponentInternTable.refcount(live.mcp_table, mid)
+    if rc == 0u32 || rc == MHK_DROP_META_ID_INVALID {
+        return false
+    }
+    let left: u32 = rc
+    while left > 0u32 && component.ComponentInternTable.contains(live.mcp_table, mid) {
+        if !component.ComponentInternTable.release(mut live.mcp_table, mid) {
+            break
+        }
+        left -= 1u32
+    }
+    if !component.ComponentInternTable.contains(live.mcp_table, mid) {
+        let _: Option<u32> = live.mcp_live_refs.remove(mid)
+        let _: Option<u64> = live.mcp_live_hash.remove(mid)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn mhk_should_evict_unowned_now(live: MekLiveState) -> bool {
+    if live.pending_uninterned_mcp1.len() > 0u64 {
+        return true
+    }
+    let len: u64 = component.ComponentInternTable.len(live.mcp_table)
+    let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
+    let bytes: u64 = component.ComponentInternTable.live_bytes(live.mcp_table)
+    let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
+    len >= max_e || bytes >= max_b
+}
+
+priv fn mhk_reclaim_unowned_mcp1(mut live: MekLiveState, need_bytes: u64) -> bool {
+    let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
+    let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
+    if max_e == 0u64 || need_bytes > max_b {
+        return false
+    }
+    let freed_any: bool = false
+    while live.mcp_unowned_head < live.mcp_unowned_order.len() {
+        let len: u64 = component.ComponentInternTable.len(live.mcp_table)
+        let bytes: u64 = component.ComponentInternTable.live_bytes(live.mcp_table)
+        if len < max_e && max_b - bytes >= need_bytes {
+            break
+        }
+        let mid: u32 = live.mcp_unowned_order[live.mcp_unowned_head]
+        live.mcp_unowned_head += 1u64
+        let _: Option<u8> = live.mcp_unowned_queued.remove(mid)
+        if mhk_lookup_mcp_live_refs(live, mid) == .Some(0u32) {
+            if mhk_evict_unowned_id(mut live, mid) {
+                freed_any = true
+            }
+        }
+    }
+    mhk_compact_unowned_queue(mut live)
+    if freed_any {
+        component.ComponentInternTable.compact(mut live.mcp_table)
+    }
+    let len_after: u64 = component.ComponentInternTable.len(live.mcp_table)
+    let bytes_after: u64 = component.ComponentInternTable.live_bytes(live.mcp_table)
+    len_after < max_e && max_b - bytes_after >= need_bytes
+}
+
+priv fn mhk_intern_mcp1_canonical(mut live: MekLiveState, canon: [u8]) -> u32 {
+    if canon.len() == 0u64
+        || component.is_empty_canonical_patch(canon)
+        || !component.is_valid_canonical_patch(canon)
+    {
+        return 0u32
+    }
+    let prev_ref: u32 = match component.ComponentInternTable.lookup_id_by_bytes(live.mcp_table, canon) {
+        .Some(id) => component.ComponentInternTable.refcount(live.mcp_table, id),
+        .None => 0u32,
+    }
+    let mid_opt: Option<u32> = component.ComponentInternTable.intern_canonical(mut live.mcp_table, canon)
+    if mid_opt is .None {
+        if mhk_reclaim_unowned_mcp1(mut live, canon.len()) {
+            mid_opt = component.ComponentInternTable.intern_canonical(mut live.mcp_table, canon)
+        }
+    }
+    let mid: u32 = mid_opt ?? 0u32
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return 0u32
+    }
+    let h: u64 = component.ComponentInternTable.hash_for_id(live.mcp_table, mid) ?? 0u64
+    if prev_ref == 0u32 {
+        live.mcp_live_refs.insert(mid, 1u32)
+        live.mcp_live_hash.insert(mid, h)
+        return mid
+    }
+    match mhk_lookup_mcp_live_refs(live, mid) {
+        .Some(cur) => {
+            if cur == 0u32 {
+                // Reclaiming a cached-unowned entry keeps table refcount at 1.
+                let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+                live.mcp_live_refs.insert(mid, 1u32)
+            } else if cur < MHK_DROP_META_ID_INVALID {
+                live.mcp_live_refs.insert(mid, cur + 1u32)
+            }
+        },
+        .None => {
+            // Preserve pre-existing untracked references alongside the newly owned drop.
+            let next: u32 = if prev_ref < MHK_DROP_META_ID_INVALID { prev_ref + 1u32 } else { prev_ref }
+            live.mcp_live_refs.insert(mid, next)
+            live.mcp_live_hash.insert(mid, h)
+        },
+    }
+    mid
+}
+
+priv fn mhk_release_owned_mcp1(mut live: MekLiveState, mid: u32) {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return
+    }
+    match mhk_lookup_mcp_live_refs(live, mid) {
+        .Some(cur) => {
+            if cur == MHK_DROP_META_ID_INVALID {
+                return
+            }
+            let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+            if cur > 1u32 {
+                live.mcp_live_refs.insert(mid, cur - 1u32)
+            } else if component.ComponentInternTable.contains(live.mcp_table, mid) {
+                live.mcp_live_refs.insert(mid, 0u32)
+            } else {
+                let _: Option<u32> = live.mcp_live_refs.remove(mid)
+                let _: Option<u64> = live.mcp_live_hash.remove(mid)
+            }
+        },
+        .None => {
+            let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+        },
+    }
+}
+
+priv fn mhk_consume_mcp1(mut live: MekLiveState, mid: u32) {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+        return
+    }
+    if !component.ComponentInternTable.contains(live.mcp_table, mid) {
+        return
+    }
+    let .Some(cur) = mhk_lookup_mcp_live_refs(live, mid) else {
+        return
+    }
+    if cur == 0u32 {
+        if mhk_should_evict_unowned_now(live) {
+            let _: bool = mhk_evict_unowned_id(mut live, mid)
+        }
+        return
+    }
+    if cur == MHK_DROP_META_ID_INVALID {
+        return
+    }
+    if cur > 1u32 {
+        live.mcp_live_refs.insert(mid, cur - 1u32)
+        let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+        return
+    }
+    live.mcp_live_refs.insert(mid, 0u32)
+    if mhk_should_evict_unowned_now(live) {
+        let _: bool = mhk_evict_unowned_id(mut live, mid)
+    } else {
+        mhk_enqueue_unowned_id(mut live, mid)
+    }
+}
+
 priv fn mhk_empty_pending_mcp1_drop() -> MhkPendingMcp1Drop {
     MhkPendingMcp1Drop {
         pos: world_pool.DimPos { dim: 0i32, x: 0i32, y: 0i32, z: 0i32 },
@@ -3881,8 +4136,11 @@ priv fn mhk_stash_pending_mcp1(
     true
 }
 
-priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) needs { marrow.WorldRead, marrow.WorldWrite } {
-    if live.pending_uninterned_mcp1.len() == 0u64 {
+priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !live.pending_mcp1_retry_enabled
+        || live.host_mcp1_drop_unconfirmed
+        || live.pending_uninterned_mcp1.len() == 0u64
+    {
         return (0u32, false)
     }
     let queued: Vec<MhkPendingMcp1Drop> = std.mem.replace<Vec<MhkPendingMcp1Drop>>(
@@ -3925,8 +4183,17 @@ priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) nee
                     let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mid), 1i64)
                     let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.pos.dim, drop_pos, meta_stack)
                     if ai.EntityId.is_null(eid) {
-                        let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+                        mhk_release_owned_mcp1(mut live, mid)
                         ring_full = true
+                        kept.push(move entry)
+                    } else if mhk_drop_is_unconfirmed(eid) {
+                        mhk_release_owned_mcp1(mut live, mid)
+                        live.host_mcp1_drop_unconfirmed = true
+                        ring_full = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id during recovery; keeping MCP1 payload pending",
+                        )
                         kept.push(move entry)
                     } else {
                         spawned += 1u32
@@ -4598,23 +4865,25 @@ pub fn MekLiveState.save_world(mut live: MekLiveState) -> bool needs { marrow.Sa
     ok
 }
 
-/// Loads `live.state` from `marrow.Save.load_blob`, leaving `live.state` untouched on failure.
-pub fn MekLiveState.load_world(mut live: MekLiveState) -> bool needs { marrow.Save } {
+priv fn mhk_load_world_status(mut live: MekLiveState) -> MhkWorldLoadStatus needs { marrow.Save } {
     let key: u64 = save.world_save_schema_hash(MEK_NS)
     let buf: Vec<u8> = Vec.filled<u8>(MHK_INITIAL_LOAD_BUF_BYTES, 0u8)
     let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
-    if total <= 0i64 {
-        return false
+    if total == 0i64 || total == -1i64 {
+        return .Absent
+    }
+    if total < -1i64 {
+        return .Failed
     }
     let need: u64 = total.to_u64()
     if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
-        return false
+        return .Failed
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
         if got != total {
-            return false
+            return .Failed
         }
         buf = move big
     }
@@ -4623,10 +4892,37 @@ pub fn MekLiveState.load_world(mut live: MekLiveState) -> bool needs { marrow.Sa
             MekRenderCache.invalidate(mut live.render_cache)
             live.render_last_stats = MekRenderStats.zero()
             live.dirty = false
-            true
+            .Loaded
         },
-        .Err(_) => false,
+        .Err(_) => .Failed,
     }
+}
+
+priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite } {
+    let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
+    let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
+    mhk_drop_registered_ports_raw(mut live)
+    let fresh_state: MekModState = MekModState.new()
+    std.mem.swap<MekRecipeIndex>(mut fresh_state.recipe_index, mut live.state.recipe_index)
+    fresh_state.recipe_index_has_clot = live.state.recipe_index_has_clot
+    live.state = move fresh_state
+    live.mcp_table = component.ComponentInternTable.with_limits(max_e, max_b)
+    mhk_reset_mcp_tracking(mut live)
+    live.pending_uninterned_mcp1.clear()
+    live.port_saved_bufs.clear()
+    live.dirty = false
+    live.pending_player_inv_flush = false
+    live.pending_player_inv_pid = 0u32
+    live.pending_host_close_screen = false
+    live.pending_host_open_screen = false
+    live.last_break_mcp1_meta_id = 0u32
+    live.last_break_mcp1_bytes.clear()
+    live.host_mcp1_drop_unconfirmed = false
+}
+
+/// Loads `live.state` from `marrow.Save.load_blob`, leaving `live.state` untouched on failure.
+pub fn MekLiveState.load_world(mut live: MekLiveState) -> bool needs { marrow.Save } {
+    mhk_load_world_status(mut live) == .Loaded
 }
 
 priv fn mhk_select_idx(len: u64, selected_id: u32) -> Option<u64> {
@@ -5531,20 +5827,27 @@ priv fn mhk_copy_vec_u8(src: [u8]) -> Vec<u8> {
     out
 }
 
-priv fn mhk_save_mcp_table(table: component.ComponentInternTable) -> bool needs { marrow.Save } {
-    if component.ComponentInternTable.is_empty(table) {
+priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
+    if component.ComponentInternTable.is_empty(live.mcp_table) {
         mhk_clear_blob(MEK_SAVE_KEY_MCP_TABLE)
         return true
     }
-    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(table)
+    let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(live.mcp_table)
     let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_MCP_MTLV_VER, 128u64)
     let i: u64 = 0u64
     while i < ids.len() {
         let mid: u32 = ids[i]
-        if component.ComponentInternTable.lookup_owned(table, mid) is .Some((_, raw)) {
+        if component.ComponentInternTable.lookup_owned(live.mcp_table, mid) is .Some((_, raw)) {
+            let rc: u32 = component.ComponentInternTable.refcount(live.mcp_table, mid)
             save.SaveWriter.begin_nested(mut w, 1u16)
             save.SaveWriter.put_u32(mut w, 1u16, mid)
             save.SaveWriter.put_bytes(mut w, 2u16, raw.view_of())
+            if rc > 1u32 {
+                save.SaveWriter.put_u32(mut w, 3u16, rc)
+            }
+            if mhk_lookup_mcp_live_refs(live, mid) is .Some(lr) {
+                save.SaveWriter.put_u32(mut w, 4u16, lr)
+            }
             save.SaveWriter.end_nested(mut w)
         }
         i += 1u64
@@ -5553,8 +5856,11 @@ priv fn mhk_save_mcp_table(table: component.ComponentInternTable) -> bool needs 
     marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
 }
 
-priv fn mhk_load_mcp_table(mut table: component.ComponentInternTable) needs { marrow.Save } {
-    table = component.ComponentInternTable.new()
+priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
+    let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
+    let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
+    live.mcp_table = component.ComponentInternTable.with_limits(max_e, max_b)
+    mhk_reset_mcp_tracking(mut live)
     let buf: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
     let total: i64 = marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut buf.view_of_mut())
     if total <= 0i64 {
@@ -5577,22 +5883,54 @@ priv fn mhk_load_mcp_table(mut table: component.ComponentInternTable) needs { ma
     if save.SaveReader.schema_ver(r) != MHK_MCP_MTLV_VER {
         return
     }
-    let fresh: component.ComponentInternTable = component.ComponentInternTable.new()
+    let fresh: component.ComponentInternTable = component.ComponentInternTable.with_limits(max_e, max_b)
+    let next_refs: Map<u32, u32> = Map.new<u32, u32>()
+    let next_hash: Map<u32, u64> = Map.new<u32, u64>()
+    let next_unowned: Vec<u32> = Vec.new<u32>()
+    let next_queued: Map<u32, u8> = Map.new<u32, u8>()
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
             if save.SaveReader.read_nested(r, f) is .Some(nr) {
                 let mid: u32 = save.SaveReader.get_optional_u32(nr, 1u16) ?? 0u32
+                let rc_opt: Option<u32> = save.SaveReader.get_optional_u32(nr, 3u16)
+                let lr_opt: Option<u32> = save.SaveReader.get_optional_u32(nr, 4u16)
                 if mid != 0u32 {
                     if save.SaveReader.get_optional_bytes(nr, 2u16) is .Some(raw) {
-                        let _: bool = component.ComponentInternTable.insert_with_id(mut fresh, mid, raw)
+                        if component.ComponentInternTable.insert_with_id(mut fresh, mid, raw) {
+                            let rc: u32 = match rc_opt {
+                                .Some(v) => if v > 0u32 { v } else { 1u32 },
+                                .None => 1u32,
+                            }
+                            if rc > 1u32 {
+                                let _: bool = component.ComponentInternTable.retain_n(mut fresh, mid, rc - 1u32)
+                            }
+                            let lr_raw: u32 = match lr_opt {
+                                .Some(v) => v,
+                                .None => rc,
+                            }
+                            let lr: u32 = if lr_raw > rc { rc } else { lr_raw }
+                            if component.ComponentInternTable.hash_for_id(fresh, mid) is .Some(h) {
+                                next_refs.insert(mid, lr)
+                                next_hash.insert(mid, h)
+                                if lr == 0u32 && (next_queued.lookup(mid) is .None) {
+                                    next_queued.insert(mid, 1u8)
+                                    next_unowned.push(mid)
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         save.SaveReader.skip_field(mut r, f)
     }
-    table = move fresh
+    live.mcp_table = move fresh
+    live.mcp_live_refs = move next_refs
+    live.mcp_live_hash = move next_hash
+    live.mcp_unowned_order = move next_unowned
+    live.mcp_unowned_head = 0u64
+    live.mcp_unowned_queued = move next_queued
 }
 
 priv fn mhk_save_port_bufs(entries: [MhkPortBufEntry]) -> bool needs { marrow.Save } {
@@ -5902,10 +6240,12 @@ priv fn mhk_encode_personal_storage_payload(ps: MekPersonalStorageState) -> Vec<
 }
 
 priv fn mhk_intern_mcp1_for_drop(mut live: MekLiveState, canon: [u8]) -> u32 {
-    // Host-side mirroring of mod-local MCP1 IDs via wire.CMD_COMPONENT_INTERN awaits
-    // an SDK v2 and runtime component-intern operation.
-    let mid: u32 = component.ComponentInternTable.intern_canonical(mut live.mcp_table, canon) ?? 0u32
-    if mid == MHK_DROP_META_ID_INVALID { 0u32 } else { mid }
+    // Host-side registration of canonical MCP1 bytes via wire.CMD_COMPONENT_INTERN awaits
+    // an SDK v2 and runtime component-intern operation plus host confirmation.
+    if live.host_mcp1_drop_unconfirmed {
+        return 0u32
+    }
+    mhk_intern_mcp1_canonical(mut live, canon)
 }
 
 priv fn mhk_encode_break_mcp1(live: MekLiveState, dim: i32, x: i32, y: i32, z: i32) -> (u64, Vec<u8>) {
@@ -6024,15 +6364,15 @@ priv fn mhk_restore_place_mcp1(
     z: i32,
     meta_id: u32,
     expected_block_id: str,
-) {
+) -> bool {
     if meta_id == 0u32 || meta_id == component.META_ID_EMPTY {
-        return
+        return false
     }
     let .Some(d) = mek_lookup_item_mcp1(live.mcp_table, meta_id) else {
-        return
+        return false
     }
     let .Some((bk, h0)) = find_block_at(live.state, dim, x, y, z) else {
-        return
+        return false
     }
     let h: world_pool.WorldHandle = h0
     let restored_tile: bool = false
@@ -6051,42 +6391,50 @@ priv fn mhk_restore_place_mcp1(
             if cardboard_unwrap(mut live.state, dim, x, y, z, d.block_data.view_of()) {
                 restored_tile = true
                 if bk != .FluidTank && bk != .ChemicalTank {
-                    return
+                    return true
                 }
                 if find_block_at(live.state, dim, x, y, z) is .Some((_, h1)) {
                     h = h1
                 } else {
-                    return
+                    return true
                 }
             } else if expected_block_id.len() > 0u64 {
                 let _: bool = mek_on_block_place(mut live.state, expected_block_id, dim, x, y, z)
                 if find_block_at(live.state, dim, x, y, z) is .Some((_, h1)) {
                     h = h1
                 } else {
-                    return
+                    return false
                 }
             } else {
-                return
+                return false
             }
         }
     }
     let .Some(dense) = world_pool.WorldPool.dense_of(live.state.world_pool, h) else {
-        return
+        return restored_tile
     }
     let du: u64 = dense.to_u64()
     if du >= live.state.world_payload.len() {
-        return
+        return restored_tile
     }
     let pu: u64 = live.state.world_payload[du].to_u64()
+    let matched: bool = restored_tile
     match bk {
         .EnergyCube => {
+            if d.kind is .EnergyCube {
+                matched = true
+            }
             if !restored_tile && pu < live.state.energy_cubes.cubes.len() && d.energy > 0i64 {
                 let cap: i64 = live.state.energy_cubes.cubes[pu].capacity
                 let clamped: i64 = if d.energy > cap { cap } else { d.energy }
                 live.state.energy_cubes.cubes[pu].energy = clamped
+                matched = true
             }
         },
         .FluidTank => {
+            if (d.kind is .Generic) && (d.fluid_mb > 0i64 || d.has_tool_mode) {
+                matched = true
+            }
             if pu < live.state.standalone_tanks.len() && d.fluid_key != 0u64 && d.fluid_mb > 0i64 {
                 let cap: i64 = live.state.standalone_tanks[pu].capacity_mb
                 live.state.standalone_tanks[pu].content_key = d.fluid_key
@@ -6094,6 +6442,9 @@ priv fn mhk_restore_place_mcp1(
             }
         },
         .ChemicalTank => {
+            if (d.kind is .Generic) && (d.chem_mb > 0i64 || d.has_tool_mode) {
+                matched = true
+            }
             if pu < live.state.standalone_tanks.len() && d.chem_key != 0u64 && d.chem_mb > 0i64 {
                 let cap: i64 = live.state.standalone_tanks[pu].capacity_mb
                 live.state.standalone_tanks[pu].content_key = d.chem_key
@@ -6103,10 +6454,17 @@ priv fn mhk_restore_place_mcp1(
         .CardboardBox => {
             if (d.kind is .CardboardBox) && d.block_data.len() > 0u64 {
                 mhk_store_cardboard_entry(mut live.state, dim, x, y, z, move d.block_data)
+                matched = true
+            }
+        },
+        .QioDriveArray | .PersonalChest | .PersonalBarrel => {
+            if (d.kind is .Generic) && d.block_data.len() > 0u64 {
+                matched = true
             }
         },
         _ => {},
     }
+    matched
 }
 
 priv fn mhk_use_configurator_and_drop(
@@ -6166,18 +6524,29 @@ priv fn mhk_use_configurator_and_drop(
                 d.flags = MHK_MCP_FLAG_WRENCH_TILE
                 d.block_data = mhk_copy_vec_u8(res.snapshot_mtlv.view_of())
             }
-            mek_intern_item_mcp1(mut live.mcp_table, d) ?? 0u32
+            match mek_encode_item_mcp1(d) {
+                .Some(raw) => mhk_intern_mcp1_canonical(mut live, raw.view_of()),
+                .None => 0u32,
+            }
         } else {
             0u32
         }
         let bk: resource.ResourceKey = resource.key_from_bits(res.drop_key)
         let rk: resource.ResourceKey = if mid != 0u32 { resource.key_with_meta(bk, mid) } else { bk }
-        let _: ai.EntityId = marrow.WorldWrite.drop_item(
+        let eid: ai.EntityId = marrow.WorldWrite.drop_item(
             dim,
             marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 },
             resource.stack_new(rk, 1i64),
         )
-        live.last_break_mcp1_meta_id = mid
+        if mid != 0u32 && (ai.EntityId.is_null(eid) || mhk_drop_is_unconfirmed(eid)) {
+            if mhk_drop_is_unconfirmed(eid) {
+                live.host_mcp1_drop_unconfirmed = true
+            }
+            mhk_release_owned_mcp1(mut live, mid)
+            live.last_break_mcp1_meta_id = 0u32
+        } else {
+            live.last_break_mcp1_meta_id = mid
+        }
     }
     true
 }
@@ -6378,21 +6747,37 @@ priv fn mhk_drop_robit_with_mcp1(
         return false
     }
     let mid: u32 = if ridx < live.state.robit_aux.len() {
-        mek_encode_robit_mcp1(live.state.robits[ridx], live.state.robit_aux[ridx], mut live.mcp_table) ?? 0u32
+        let rd: MekItemMcpData = MekItemMcpData.empty()
+        rd.kind = .Robit
+        rd.energy = live.state.robits[ridx].energy
+        rd.custom_name = live.state.robit_aux[ridx].name.clone()
+        rd.robit_mtlv = robit_encode_item_mtlv(live.state.robits[ridx], live.state.robit_aux[ridx])
+        match mek_encode_item_mcp1(rd) {
+            .Some(raw) => mhk_intern_mcp1_canonical(mut live, raw.view_of()),
+            .None => 0u32,
+        }
     } else {
         0u32
     }
     if MekLiveState.pickup_robit(mut live, ridx).is_none() {
         if mid != 0u32 {
-            let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+            mhk_release_owned_mcp1(mut live, mid)
         }
         return false
     }
     let base_k: resource.ResourceKey = recipe_item_key(MEK_NS, "robit")
     let drop_k: resource.ResourceKey = if mid != 0u32 { resource.key_with_meta(base_k, mid) } else { base_k }
     let pos: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 }
-    let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(drop_k, 1i64))
-    live.last_break_mcp1_meta_id = mid
+    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(drop_k, 1i64))
+    if mid != 0u32 && (ai.EntityId.is_null(eid) || mhk_drop_is_unconfirmed(eid)) {
+        if mhk_drop_is_unconfirmed(eid) {
+            live.host_mcp1_drop_unconfirmed = true
+        }
+        mhk_release_owned_mcp1(mut live, mid)
+        live.last_break_mcp1_meta_id = 0u32
+    } else {
+        live.last_break_mcp1_meta_id = mid
+    }
     true
 }
 
@@ -7081,29 +7466,38 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                 let live: MekLiveState = move value
                 mhk_flush_pending_player_inv(mut live)
                 let reclaimed: bool = mhk_reclaim_all_ports_in_place(mut live)
-                let (mcp_dropped, mcp_changed): (u32, bool) = mhk_flush_pending_mcp1_loaded(mut live)
-                if reclaimed || mcp_dropped > 0u32 || mcp_changed {
-                    live.dirty = true
-                }
-                mhk_harvest_remaining_ports_into_saved(mut live)
                 let saved: bool = false
-                if live.dirty {
-                    saved = MekLiveState.save_world(mut live)
-                    if saved {
-                        let _: bool = mhk_save_mcp_table(live.mcp_table)
+                if !live.world_save_blocked {
+                    let (mcp_dropped, mcp_changed): (u32, bool) = mhk_flush_pending_mcp1_loaded(mut live)
+                    if reclaimed || mcp_dropped > 0u32 || mcp_changed {
+                        live.dirty = true
                     }
-                }
-                if saved || (!live.dirty && live.pending_uninterned_mcp1.len() > 0u64) {
-                    let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
+                    mhk_harvest_remaining_ports_into_saved(mut live)
+                    if live.dirty {
+                        saved = MekLiveState.save_world(mut live)
+                        if saved {
+                            let _: bool = mhk_save_mcp_table(live)
+                        }
+                    }
+                    if !live.pending_mcp1_save_blocked
+                        && (saved || (!live.dirty && live.pending_uninterned_mcp1.len() > 0u64))
+                    {
+                        let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
+                    }
+                    if saved || (!live.dirty && live.port_saved_bufs.len() > 0u64) {
+                        let _: bool = mhk_save_port_bufs(live.port_saved_bufs.view_of())
+                    }
+                } else {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "mekanism: shutdown skipped world save after failed world load",
+                    )
                 }
                 if live.pending_uninterned_mcp1.len() > 0u64 {
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
                         "MEKANISM_MCP1_TABLE_FULL: ${live.pending_uninterned_mcp1.len()} pending uninterned MCP1 drop(s) still undelivered at shutdown",
                     )
-                }
-                if saved || (!live.dirty && live.port_saved_bufs.len() > 0u64) {
-                    let _: bool = mhk_save_port_bufs(live.port_saved_bufs.view_of())
                 }
                 let _: u32 = MekLiveState.unregister_all_ports(mut live)
                 let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
@@ -7406,7 +7800,11 @@ pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 if mek_block_id_from_hash(ev.block_hash) is .Some(full_id) {
                     let placed: bool = MekLiveState.place_block(mut live, full_id, ev.dim, ev.x, ev.y, ev.z)
                     if placed && ev.meta_id != 0u32 {
-                        mhk_restore_place_mcp1(mut live, ev.dim, ev.x, ev.y, ev.z, ev.meta_id, full_id)
+                        if mhk_restore_place_mcp1(mut live, ev.dim, ev.x, ev.y, ev.z, ev.meta_id, full_id)
+                            && (ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32
+                        {
+                            mhk_consume_mcp1(mut live, ev.meta_id)
+                        }
                     }
                     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                     if placed {
@@ -7472,18 +7870,22 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                 } else {
                     0u32
                 }
-                if mcp_mid != 0u32 {
-                    live.last_break_mcp1_meta_id = mcp_mid
-                    live.last_break_mcp1_bytes = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
-                } else if mcp_drop_key != 0u64 && !is_committed {
+                if mcp_mid == 0u32 && mcp_drop_key != 0u64 && !is_committed {
                     if drained_ports {
                         live.dirty = true
                         marrow.Save.mark_dirty()
                     }
-                    marrow.Core.log(
-                        marrow.LogLevel.Warn,
-                        "MEKANISM_MCP1_TABLE_FULL: keeping block at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z}) intact",
-                    )
+                    if live.host_mcp1_drop_unconfirmed {
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping block at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z}) intact",
+                        )
+                    } else {
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_MCP1_TABLE_FULL: keeping block at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z}) intact",
+                        )
+                    }
                     marrow.Core.cancel_event()
                     return
                 }
@@ -7506,7 +7908,27 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                                 let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mcp_mid), 1i64)
                                 let eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, meta_stack)
                                 if ai.EntityId.is_null(eid) {
-                                    TransmitterGrid.push_spilled(mut live.state.transmitters, meta_stack, bpos)
+                                    let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
+                                    if mhk_stash_pending_mcp1(mut live, bpos, mcp_drop_key, move payload) {
+                                        mhk_release_owned_mcp1(mut live, mcp_mid)
+                                        stashed_mcp1 = true
+                                    } else {
+                                        TransmitterGrid.push_spilled(mut live.state.transmitters, meta_stack, bpos)
+                                    }
+                                } else if mhk_drop_is_unconfirmed(eid) {
+                                    live.host_mcp1_drop_unconfirmed = true
+                                    mhk_release_owned_mcp1(mut live, mcp_mid)
+                                    let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
+                                    if mhk_stash_pending_mcp1(mut live, bpos, mcp_drop_key, move payload) {
+                                        stashed_mcp1 = true
+                                    }
+                                    marrow.Core.log(
+                                        marrow.LogLevel.Warn,
+                                        "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id without component registration; kept MCP1 payload pending at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z})",
+                                    )
+                                } else {
+                                    live.last_break_mcp1_meta_id = mcp_mid
+                                    live.last_break_mcp1_bytes = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
                                 }
                                 attached = true
                                 if count > 1i64 {
@@ -7536,7 +7958,7 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                     i += 1u64
                 }
                 if mcp_mid != 0u32 && !attached {
-                    let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mcp_mid)
+                    mhk_release_owned_mcp1(mut live, mcp_mid)
                 }
                 if attached && !is_committed {
                     marrow.WorldWrite.set_block(ev.dim, ev.x, ev.y, ev.z, 0u32)
@@ -7611,6 +8033,9 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_none()
             {
                 if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, ctx_ev.meta_id, live.mcp_table) {
+                    if (ctx_ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32 {
+                        mhk_consume_mcp1(mut live, ctx_ev.meta_id)
+                    }
                     let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                     live.dirty = true
                     marrow.Save.mark_dirty()
@@ -7722,28 +8147,67 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
             live.render_last_stats = MekRenderStats.zero()
             live.gui_sdk = MekGuiSdkState.new()
             live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID
-            let ok: bool = MekLiveState.load_world(mut live)
-            if ok {
-                live.pending_player_inv_flush = false
-                live.pending_player_inv_pid = 0u32
-                live.pending_host_close_screen = false
-                mhk_drop_registered_ports_raw(mut live)
-                mhk_load_mcp_table(mut live.mcp_table)
-                if !mhk_load_pending_mcp1(mut live.pending_uninterned_mcp1) {
+            live.pending_uninterned_mcp1.clear()
+            live.last_break_mcp1_meta_id = 0u32
+            live.last_break_mcp1_bytes.clear()
+            live.host_mcp1_drop_unconfirmed = false
+            match mhk_load_world_status(mut live) {
+                .Loaded => {
+                    live.pending_player_inv_flush = false
+                    live.pending_player_inv_pid = 0u32
+                    live.pending_host_close_screen = false
+                    live.pending_host_open_screen = false
+                    live.world_save_blocked = false
+                    mhk_drop_registered_ports_raw(mut live)
+                    mhk_load_mcp_table(mut live)
+                    if mhk_load_pending_mcp1(mut live.pending_uninterned_mcp1) {
+                        live.pending_mcp1_retry_enabled = true
+                        live.pending_mcp1_save_blocked = false
+                    } else {
+                        live.pending_mcp1_retry_enabled = false
+                        live.pending_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_PENDING_MCP1_CORRUPT: rejected malformed pending MCP1 recovery blob",
+                        )
+                    }
+                    mhk_load_port_bufs(mut live.port_saved_bufs)
+                    let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
+                    let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
+                    marrow.Core.log(
+                        marrow.LogLevel.Info,
+                        "mekanism: loaded world state (blocks=${blocks}, ticks=${live.state.tick})",
+                    )
+                    true
+                },
+                .Absent => {
+                    mhk_detach_world_state(mut live)
+                    live.world_save_blocked = false
+                    if mhk_load_pending_mcp1(mut live.pending_uninterned_mcp1) {
+                        live.pending_mcp1_retry_enabled = true
+                        live.pending_mcp1_save_blocked = false
+                    } else {
+                        live.pending_mcp1_retry_enabled = false
+                        live.pending_mcp1_save_blocked = true
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_PENDING_MCP1_CORRUPT: rejected malformed pending MCP1 recovery blob",
+                        )
+                    }
+                    false
+                },
+                .Failed => {
+                    mhk_detach_world_state(mut live)
+                    live.world_save_blocked = true
+                    live.pending_mcp1_retry_enabled = false
+                    live.pending_mcp1_save_blocked = true
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
-                        "MEKANISM_PENDING_MCP1_CORRUPT: rejected malformed pending MCP1 recovery blob",
+                        "mekanism: world load failed; detached previous state and blocked saves until retry succeeds",
                     )
-                }
-                mhk_load_port_bufs(mut live.port_saved_bufs)
-                let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
-                let blocks: u32 = world_pool.WorldPool.count(live.state.world_pool)
-                marrow.Core.log(
-                    marrow.LogLevel.Info,
-                    "mekanism: loaded world state (blocks=${blocks}, ticks=${live.state.tick})",
-                )
+                    false
+                },
             }
-            ok
         },
     }
 }
@@ -7759,6 +8223,10 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
         .Ready { handle, persisted, state } => {
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
+            if live.world_save_blocked {
+                marrow.Core.log(marrow.LogLevel.Warn, "mekanism: world save skipped after failed world load")
+                return false
+            }
             mhk_flush_pending_player_inv(mut live)
             if mhk_reclaim_all_ports_in_place(mut live) {
                 live.dirty = true
@@ -7766,8 +8234,10 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
             let buf_snap: Vec<MhkPortBufEntry> = mhk_snapshot_all_port_bufs(live)
             let ok: bool = MekLiveState.save_world(mut live)
             if ok {
-                let _: bool = mhk_save_mcp_table(live.mcp_table)
-                let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
+                let _: bool = mhk_save_mcp_table(live)
+                if !live.pending_mcp1_save_blocked {
+                    let _: bool = mhk_save_pending_mcp1(live.pending_uninterned_mcp1.view_of())
+                }
                 let _: bool = mhk_save_port_bufs(buf_snap.view_of())
             } else {
                 marrow.Core.log(marrow.LogLevel.Warn, "mekanism: world save rejected by host")
@@ -7927,6 +8397,9 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                     }
                 } else if ev.meta_id != 0u32 && find_block_at(live.state, ev.dim, ev.x, ev.y, ev.z).is_none() {
                     if cardboard_unwrap_from_mcp1(mut live.state, ev.dim, ev.x, ev.y, ev.z, ev.meta_id, live.mcp_table) {
+                        if (ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32 {
+                            mhk_consume_mcp1(mut live, ev.meta_id)
+                        }
                         let _: (u32, u32) = MekLiveState.sync_port_bus(mut live)
                         mutated = true
                     }
@@ -8062,6 +8535,9 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                                 let next_aux: RobitAuxState = move raux
                                 next_aux.cur_dim = ev.dim
                                 live.state.robit_aux[ridx] = move next_aux
+                            }
+                            if (ev.flags & MHK_EV_FLAG_CREATIVE) == 0u32 {
+                                mhk_consume_mcp1(mut live, ev.meta_id)
                             }
                         }
                     }

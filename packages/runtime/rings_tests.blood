@@ -2210,3 +2210,155 @@ test "msav three duplicate dirty slots reject unordered conflict in all permutat
         assert bytes_to_str(buf[0u64..7u64]) == "Z-win-2"
     }
 }
+test "msav failed switch keeps destination blocked across retry save until reload" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir_a: str = rt_test_temp_dir("msav_blk_a")
+        let dir_b: str = rt_test_temp_dir("msav_blk_b")
+        let dir_c: str = rt_test_temp_dir("msav_blk_c")
+        defer lt_rm_tree_quiet(dir_a)
+        defer lt_rm_tree_quiet(dir_b)
+        defer lt_rm_tree_quiet(dir_c)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Seed world A and populated world B (two mods).
+        let seed_b: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_b, 0u32, "enderio", 1u64, "b-important")
+        assert rt_save_blob_put(mut seed_b, 1u32, "laserio", 2u64, "b-laser")
+        assert rt_save_world_blobs(mut seed_b, dir_b, 50u64) == 2u32
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.world_dir = dir_a.clone()
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "a-v1")
+        assert rt_save_world_blobs(mut core, dir_a, 100u64) == 1u32
+        assert rt_load_world_blobs(mut core, dir_a) == 1u32
+
+        // Valid empty world C returns 0 and is NOT load-blocked.
+        let empty_core: RuntimeCore = RuntimeCore.new()
+        empty_core.world_dir = dir_c.clone()
+        assert rt_load_world_blobs(mut empty_core, dir_c) == 0u32
+        assert !rt_save_world_load_blocked(empty_core, dir_c)
+        assert rt_save_blob_put(mut empty_core, 0u32, "enderio", 1u64, "c-empty-ok")
+
+        let .Some(ap) = save.build_world_save_journal_paths(dir_a, "enderio") else {
+            assert false
+            return
+        }
+
+        // Dirty A and block A's journal write, then attempt switching A -> populated B.
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "a-v2-pending")
+        rt_test_block_tmp_path(ap.temp)?
+        core.world_dir = dir_b.clone()
+        assert rt_load_world_blobs(mut core, dir_b) == 0u32
+        assert save.DirtySaveTracker.is_dirty(core.dirty_saves, 0u64)
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert !rt_save_world_load_blocked(core, dir_a)
+
+        // Restore A's writability and invoke a save for B without retrying load first.
+        // A flushes to disk, but B remains blocked so an unloaded empty store cannot overwrite B.
+        lt_rm_tree_quiet(ap.temp)
+        assert rt_save_world_blobs(mut core, dir_b, 200u64) == 0u32
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == -1i64
+        assert !rt_save_blob_put(mut core, 0u32, "enderio", 9u64, "must-not-clobber-b")
+        assert rt_load_world_blob_slot(mut core, dir_b, 0u32, "enderio") == WORLD_LOAD_NONE
+        assert rt_save_world_blobs(mut core, dir_b, 210u64) == 0u32
+
+        // Borrowed bridge and frame sync also remain blocked for B.
+        let ce: u64 = rt_alloc_dual_ring(1024u64)
+        let se: u64 = rt_alloc_dual_ring(1024u64)
+        let cc: u64 = rt_alloc_dual_ring(1024u64)
+        let sc: u64 = rt_alloc_dual_ring(1024u64)
+        let dg: u64 = rt_alloc_dual_ring(1024u64)
+        let f_addr: u64 = rt_make_dual_frame(ce, se, cc, sc, dg)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(f_addr)
+
+        let b: HostBridge = HostBridge.new()
+        rt_test_register_dyn_mod(mut b, 12u32, "enderio")
+        b.active_mod_slot = 12u32
+        b.active_mod_id = "enderio"
+        let _u1: bool = rt_sync_live_world_from_frame(mut core, mut b, f_addr)
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        provide { RuntimeSave(bh) } {
+            assert marrow.Save.load_blob(1u64, mut buf) == -1i64
+            assert !marrow.Save.save_blob(9u64, "no-write-b")
+            marrow.Save.mark_dirty()
+        }
+        let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert !save.DirtySaveTracker.any_dirty(b_end.dirty_saves)
+        rt_return_live_world(mut core, mut b_end)
+
+        // Toggling through empty world_dir without reloading B still keeps B blocked.
+        core.world_dir = ""
+        assert rt_load_world_blobs(mut core, "") == 0u32
+        core.world_dir = dir_b.clone()
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert !rt_save_blob_put(mut core, 0u32, "enderio", 9u64, "still-blocked")
+
+        // Confirm A persisted a-v2-pending and B's on-disk files are untouched.
+        let chk_a: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut chk_a, dir_a) == 1u32
+        assert rt_save_blob_get(chk_a, 0u32, 1u64, mut buf) == 12i64
+        assert bytes_to_str(buf[0u64..12u64]) == "a-v2-pending"
+
+        let chk_b: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut chk_b, dir_b) == 2u32
+        assert rt_save_blob_get(chk_b, 0u32, 1u64, mut buf) == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "b-important"
+        assert rt_save_blob_get(chk_b, 1u32, 2u64, mut buf) == 7i64
+        assert bytes_to_str(buf[0u64..7u64]) == "b-laser"
+
+        // Retrying rt_load_world_blobs loads B's files and unblocks writes.
+        assert rt_load_world_blobs(mut core, dir_b) == 2u32
+        assert !rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "b-important"
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "b-updated")
+        assert rt_save_world_blobs(mut core, dir_b, 220u64) == 1u32
+
+        let chk_b2: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut chk_b2, dir_b) == 2u32
+        assert rt_save_blob_get(chk_b2, 0u32, 1u64, mut buf) == 9i64
+        assert bytes_to_str(buf[0u64..9u64]) == "b-updated"
+        assert rt_save_blob_get(chk_b2, 1u32, 2u64, mut buf) == 7i64
+        assert bytes_to_str(buf[0u64..7u64]) == "b-laser"
+
+        // Listing failure when switching A -> B also blocks B until retry succeeds.
+        let sw_list: RuntimeCore = RuntimeCore.new()
+        sw_list.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut sw_list, dir_a) == 1u32
+        let b_save_dir: str = path_join(dir_b, save.WORLD_SAVE_REL_DIR)
+        let b_save_bak: str = path_join(dir_b, "data/marrow_bak")
+        std.sys.Fs.rename(b_save_dir, b_save_bak)?
+        std.sys.Fs.write_atomic(b_save_dir, "not-a-dir")?
+        sw_list.world_dir = dir_b.clone()
+        assert rt_load_world_blobs(mut sw_list, dir_b) == 0u32
+        assert rt_save_world_load_blocked(sw_list, dir_b)
+        assert !rt_save_blob_put(mut sw_list, 0u32, "enderio", 1u64, "no-write-list-fail")
+        assert rt_save_world_blobs(mut sw_list, dir_b, 300u64) == 0u32
+        assert rt_save_world_load_blocked(sw_list, dir_b)
+        assert !rt_save_blob_put(mut sw_list, 0u32, "enderio", 1u64, "still-list-fail")
+        std.sys.Fs.remove(b_save_dir)?
+        std.sys.Fs.rename(b_save_bak, b_save_dir)?
+        assert rt_load_world_blobs(mut sw_list, dir_b) == 2u32
+        assert !rt_save_world_load_blocked(sw_list, dir_b)
+
+        // Direct cross-world rt_save_world_blobs without loading B keeps B blocked until load.
+        let direct: RuntimeCore = RuntimeCore.new()
+        direct.world_dir = dir_a.clone()
+        assert rt_load_world_blobs(mut direct, dir_a) == 1u32
+        assert rt_save_blob_put(mut direct, 0u32, "enderio", 1u64, "a-v3-direct")
+        direct.world_dir = dir_b.clone()
+        assert rt_save_world_blobs(mut direct, dir_b, 400u64) == 0u32
+        assert !save.DirtySaveTracker.any_dirty(direct.dirty_saves)
+        assert rt_save_world_load_blocked(direct, dir_b)
+        assert !rt_save_blob_put(mut direct, 0u32, "enderio", 1u64, "no-direct-clobber")
+        assert rt_load_world_blobs(mut direct, dir_b) == 2u32
+        assert !rt_save_world_load_blocked(direct, dir_b)
+    }
+}

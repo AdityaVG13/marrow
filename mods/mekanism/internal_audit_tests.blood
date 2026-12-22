@@ -2043,15 +2043,51 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
             assert false
         }
 
-        // Save and reload preserves pending uninterned MCP1 payload.
+        // Save and reload under the SAME 1-entry table limit preserves pending MCP1 payload
+        // and keeps it queued until cube 12 is placed back and its slot is released.
         assert on_world_save()
         mek_reset_live_state()
         on_init()
+        let h_box2_pre: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box2_pre) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.mcp_table = component.ComponentInternTable.with_limits(1u64, 4_096u64)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2_pre, move live)
+        } else {
+            assert false
+        }
         assert on_world_load()
         let h_box2: u64 = miat_load_live_handle()
         assert miat_pending_mcp1_len(h_box2) == 1u64
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            assert component.ComponentInternTable.max_entries(value.mcp_table) == 1u64
+            assert component.ComponentInternTable.len(value.mcp_table) == 1u64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+        } else {
+            assert false
+        }
 
-        // Unloaded chunk retains pending entry without dirtying even when table now has space.
+        // Still-full reloaded table (cube 12 still unplaced): tick keeps pending entry queued.
+        let drops_full_reload: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_sum_drops_since(sim, drops_full_reload, k_cube).0 == 0u64
+        assert miat_pending_mcp1_len(h_box2) == 1u64
+
+        // Place cube 12 back with mid_c12 to restore its energy and free the single table slot.
+        let ev_place_c12: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 12i32, 64i32, 0i32)
+        ev_place_c12.meta_id = mid_c12
+        marrow.sim_set_event_context(sim, ev_place_c12)
+        on_block_place()
+        assert miat_mcp_table_len(h_box2) == 0u64
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let .Some(c12_restored) = find_energy_cube_at(value.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
+            assert value.state.energy_cubes.cubes[c12_restored].energy == 600_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+        } else {
+            assert false
+        }
+
+        // Unloaded chunk retains pending entry without dirtying even after the slot is freed.
         marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
         if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
             let live: MekLiveState = move value
@@ -2124,6 +2160,8 @@ test "miat_break_mcp1_table_full_cancellable_vs_committed_recovery" {
         let drops_6: u64 = miat_sum_drops_since(sim, 0u64, k_enr).0
         let cc_flags: u32 = MHK_EV_FLAG_CREATIVE | MHK_EV_FLAG_COMMITTED
         marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 12i32, 64i32, 0i32, cc_flags))
+        on_block_break()
         marrow.sim_set_event_context(sim, miat_ev_break(0i32, 14i32, 64i32, 0i32, cc_flags))
         on_block_break()
         marrow.sim_set_event_context(sim, miat_ev_break(0i32, 15i32, 64i32, 0i32, cc_flags))
@@ -2368,5 +2406,589 @@ test "miat_pending_mcp1_shutdown_dedup_and_corrupt_rejection" {
         assert marrow.Save.save_blob(MHK_SAVE_KEY_PENDING_MCP1, bj.view_of())
         assert !mhk_load_pending_mcp1(mut out)
         assert out.len() == 0u64
+    }
+}
+priv layer MiatTransientDropWorldWrite(
+    calls: std.sync.Shared<std.sync.Mutex<u64>>,
+    return_transient: bool,
+): marrow.WorldWrite {
+    fn set_block(_dim: i32, _x: i32, _y: i32, _z: i32, _state_id: u32) {}
+    fn fill_box(_dim: i32, _x0: i32, _y0: i32, _z0: i32, _x1: i32, _y1: i32, _z1: i32, _state_id: u32) {}
+    fn spawn_entity(_def_id: u32, _dim: i32, _pos: marrow.Vec3d, _half_w: f32, _height: f32, _max_hp: f32) -> ai.EntityId {
+        ai.ENTITY_NULL
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, _amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        marrow.DamageEvent { target: target, attacker: attacker, damage_type: damage_type, amount: 0.0f32, mitigated: 0.0f32, final_damage: 0.0f32, cancelled: true }
+    }
+    fn play_sound(_sound_hash: u64, _voice_id: u64, _dim: i32, _pos: marrow.Vec3d, _volume: f32, _pitch: f32, _flags: u16) {}
+    fn set_player_slot(_player_id: u32, _slot: u16, _stack: marrow.StackHandle) -> bool { false }
+    fn set_carried(_player_id: u32, _stack: marrow.StackHandle) -> bool { false }
+    fn drop_item(_dim: i32, _pos: marrow.Vec3d, _stack: resource.ResourceStack) -> ai.EntityId {
+        let idx: u64 = std.sync.Shared.with_mutex<u64, u64>(calls, |mut c: u64| -> u64 {
+            c += 1u64
+            c
+        })
+        if return_transient {
+            ai.EntityId.from_parts(idx.to_u32(), MHK_TRANSIENT_ENTITY_GEN)
+        } else {
+            ai.ENTITY_NULL
+        }
+    }
+    fn storage_transfer(
+        _dim: i32,
+        _x: i32,
+        _y: i32,
+        _z: i32,
+        _face: u8,
+        _key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    fn mark_section_dirty(_dim: i32, _sx: i32, _sy: i32, _sz: i32) {}
+    fn open_screen(_player_id: u32, _screen_id: u16, _dim: i32, _x: i32, _y: i32, _z: i32) -> bool { false }
+    fn port_register(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _access: u8, _capacity: i64) -> bool { false }
+    fn port_unregister(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8) -> bool { false }
+    fn port_insert(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _amt: i64, _sim: bool) -> i64 { 0i64 }
+    fn port_extract(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _max_amt: i64, _sim: bool) -> i64 { 0i64 }
+    fn port_transfer(_sd: i32, _sx: i32, _sy: i32, _sz: i32, _sf: u8, _dd: i32, _dx: i32, _dy: i32, _dz: i32, _df: u8, _dom: u8, _rh: u64, _mid: u32, _max: i64) -> i64 { 0i64 }
+    fn player_effect(_pid: u64, _eh: u64, _dur: i32, _amp: u8, _amb: bool, _show: bool) -> bool { false }
+    fn port_sync_state(_dim: i32, _x: i32, _y: i32, _z: i32, _face: u8, _domain: u8, _rh: u64, _mid: u32, _amt: i64) -> bool { false }
+    fn close_screen() -> bool { false }
+}
+
+priv layer MiatFailKeySave(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    fail_key: u64,
+    err_code: i64,
+): marrow.Save {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let copied: Vec<u8> = mhk_copy_vec_u8(data)
+        std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            s.save_blobs.insert(key, move copied)
+            true
+        })
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        if key == fail_key {
+            return err_code
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut s: marrow.SimState| -> i64 {
+            if s.save_blobs.get_view(key) is .Some(data) {
+                let total: u64 = data.len()
+                let take: u64 = if total < out.len() { total } else { out.len() }
+                let i: u64 = 0u64
+                while i < take {
+                    out[i] = data[i]
+                    i += 1u64
+                }
+                total.to_i64()
+            } else {
+                -1i64
+            }
+        })
+    }
+    fn mark_dirty() {}
+    fn cfg_get(key: str, fallback: str) -> str {
+        std.sync.Shared.with_mutex<marrow.SimState, str>(sim, |mut s: marrow.SimState| -> str {
+            match s.config.lookup(key) {
+                .Some(v) => v,
+                .None => fallback.clone(),
+            }
+        })
+    }
+    fn cfg_set(key: str, val: str) {
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.config.insert(key.clone(), val.clone())
+        })
+    }
+}
+
+priv fn miat_read_u64_shared(c: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(c, |mut v: u64| -> u64 { v })
+}
+
+test "miat_pending_mcp1_transient_drop_stays_pending_without_spam" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let k_cube: u64 = recipe_mek_key("basic_energy_cube")
+
+    let calls = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move calls)
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 1i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 4i32, 64i32, 0i32))
+        on_block_place()
+
+        let h_box: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            let .Some(c1) = find_energy_cube_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c3) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c4) = find_energy_cube_at(live.state, 0i32, 4i32, 64i32, 0i32) else { assert false; return }
+            live.state.energy_cubes.cubes[c1].energy = 111_000i64
+            live.state.energy_cubes.cubes[c2].energy = 222_000i64
+            live.state.energy_cubes.cubes[c3].energy = 333_000i64
+            live.state.energy_cubes.cubes[c4].energy = 444_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+
+        // 1. Committed break receiving transient entity ID keeps payload pending and releases local ID.
+        provide { marrow.WorldWrite = MiatTransientDropWorldWrite(calls, true) } {
+            marrow.sim_set_event_context(sim, miat_ev_break(0i32, 1i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+            on_block_break()
+            assert miat_read_u64_shared(calls) == 1u64
+            assert miat_pending_mcp1_len(h_box) == 1u64
+            assert miat_mcp_table_len(h_box) == 0u64
+
+            // Repeated ticks do not spam drop_item once host is marked unconfirmed.
+            let _: u64 = on_server_tick()
+            let _: u64 = on_server_tick()
+            assert miat_read_u64_shared(calls) == 1u64
+            assert miat_pending_mcp1_len(h_box) == 1u64
+
+            // Subsequent cancellable break cancels without calling drop_item and keeps cube 2 intact.
+            marrow.sim_set_event_cancelled(sim, false)
+            marrow.sim_set_event_context(sim, miat_ev_break(0i32, 2i32, 64i32, 0i32, 0u32))
+            on_block_break()
+            assert marrow.sim_event_cancelled(sim)
+            assert miat_read_u64_shared(calls) == 1u64
+
+            // Subsequent committed break retires cube 3 and stashes payload without calling drop_item.
+            marrow.sim_set_event_context(sim, miat_ev_break(0i32, 3i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+            on_block_break()
+            assert miat_read_u64_shared(calls) == 1u64
+            assert miat_pending_mcp1_len(h_box) == 2u64
+            assert miat_mcp_table_len(h_box) == 0u64
+        }
+
+        // 2. Save and reload onto a host still returning transient IDs keeps both entries pending after one probe.
+        assert on_world_save()
+        assert on_world_load()
+        assert miat_pending_mcp1_len(h_box) == 2u64
+        provide { marrow.WorldWrite = MiatTransientDropWorldWrite(calls, true) } {
+            let _: u64 = on_server_tick()
+            assert miat_read_u64_shared(calls) == 2u64
+            assert miat_pending_mcp1_len(h_box) == 2u64
+            assert miat_mcp_table_len(h_box) == 0u64
+            let _: u64 = on_server_tick()
+            assert miat_read_u64_shared(calls) == 2u64
+        }
+
+        // 3. Reload onto confirming host delivers both recovered cubes and clears pending queue.
+        assert on_world_load()
+        let d0: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box) == 0u64
+        let (cnt, m1, m2): (u64, u32, u32) =
+            std.sync.Shared.with_mutex<marrow.SimState, (u64, u32, u32)>(
+                sim,
+                |mut s: marrow.SimState| -> (u64, u32, u32) {
+                    (
+                        s.dropped_items.len() - d0,
+                        resource.key_meta_hash(s.dropped_items[d0].stack.key),
+                        resource.key_meta_hash(s.dropped_items[d0 + 1u64].stack.key),
+                    )
+                },
+            )
+        assert cnt == 2u64 && m1 != 0u32 && m2 != 0u32
+        let .Some(d_1) = mek_live_lookup_mcp1(m1) else { assert false; return }
+        let .Some(d_2) = mek_live_lookup_mcp1(m2) else { assert false; return }
+        assert d_1.energy == 111_000i64 && d_2.energy == 333_000i64
+
+        // 4. ENTITY_NULL during on_block_break stashes canonical MCP1 bytes and releases the table slot.
+        let tbl_before_null: u64 = miat_mcp_table_len(h_box)
+        provide { marrow.WorldWrite = MiatTransientDropWorldWrite(calls, false) } {
+            marrow.sim_set_event_context(sim, miat_ev_break(0i32, 4i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+            on_block_break()
+        }
+        assert miat_pending_mcp1_len(h_box) == 1u64
+        assert miat_mcp_table_len(h_box) == tbl_before_null
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            assert value.state.transmitters.pending_spilled.len() == 0u64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move value)
+        } else {
+            assert false
+        }
+        let d1: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box) == 0u64
+        assert miat_sum_drops_since(sim, d1, k_cube).0 == 1u64
+        let m4: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[d1].stack.key)
+        })
+        let .Some(d_4) = mek_live_lookup_mcp1(m4) else { assert false; return }
+        assert d_4.energy == 444_000i64
+        on_shutdown()
+    }
+}
+
+test "miat_pending_mcp1_detached_across_worlds_and_failed_load" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, false)
+    let k_cube: u64 = recipe_mek_key("basic_energy_cube")
+    let main_key: u64 = save.world_save_schema_hash(MEK_NS)
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // 1. Seed world A with one block and one pending MCP1 drop, then save world A.
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 6i32, 64i32, 0i32))
+        on_block_place()
+        let h_box: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert mhk_stash_pending_mcp1(
+                mut live,
+                world_pool.DimPos { dim: 0i32, x: 6i32, y: 64i32, z: 0i32 },
+                k_cube,
+                miat_make_cube_mcp1_bytes(777_000i64),
+            )
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+        assert on_world_save()
+
+        // Snapshot world A's save_blobs, then switch to fresh empty world B on the SAME live handle.
+        let world_a_blobs: Map<u64, Vec<u8>> =
+            std.sync.Shared.with_mutex<marrow.SimState, Map<u64, Vec<u8>>>(
+                sim,
+                |mut s: marrow.SimState| -> Map<u64, Vec<u8>> {
+                    std.mem.replace<Map<u64, Vec<u8>>>(mut s.save_blobs, Map.new<u64, Vec<u8>>())
+                },
+            )
+        assert miat_load_live_handle() == h_box
+        assert !on_world_load()
+        assert miat_pending_mcp1_len(h_box) == 0u64
+        assert miat_mcp_table_len(h_box) == 0u64
+        assert mek_live_state_snapshot().block_count == 0u32
+
+        // Tick and save in fresh world B must neither emit nor persist world A's pending drop.
+        marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+        let d_b0: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_sum_drops_since(sim, d_b0, k_cube).0 == 0u64
+        assert on_world_save()
+        let b_pending_len: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(
+            sim,
+            |mut s: marrow.SimState| -> u64 {
+                match s.save_blobs.get_view(MHK_SAVE_KEY_PENDING_MCP1) {
+                    .Some(v) => v.len(),
+                    .None => 0u64,
+                }
+            },
+        )
+        assert b_pending_len == 0u64
+
+        // World B's own pending drops still retry and deliver cleanly.
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert mhk_stash_pending_mcp1(
+                mut live,
+                world_pool.DimPos { dim: 0i32, x: 7i32, y: 64i32, z: 0i32 },
+                k_cube,
+                miat_make_cube_mcp1_bytes(123_000i64),
+            )
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+        let d_b1: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_sum_drops_since(sim, d_b1, k_cube).0 == 1u64
+        let mb1: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[d_b1].stack.key)
+        })
+        let .Some(db_1) = mek_live_lookup_mcp1(mb1) else { assert false; return }
+        assert db_1.energy == 123_000i64
+
+        // 2. Corrupt world C main blob detaches queue, disables retries, and blocks overwriting C.
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert mhk_stash_pending_mcp1(
+                mut live,
+                world_pool.DimPos { dim: 0i32, x: 8i32, y: 64i32, z: 0i32 },
+                k_cube,
+                miat_make_cube_mcp1_bytes(456_000i64),
+            )
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.save_blobs.clear()
+            s.save_blobs.insert(main_key, mhk_copy_vec_u8([0xBAu8, 0xADu8, 0xF0u8, 0x0Du8]))
+        })
+        assert !on_world_load()
+        assert miat_pending_mcp1_len(h_box) == 0u64
+        assert !on_world_save()
+        let c_main_still_corrupt: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+            sim,
+            |mut s: marrow.SimState| -> bool {
+                match s.save_blobs.get_view(main_key) {
+                    .Some(v) => v.len() == 4u64 && v[0u64] == 0xBAu8,
+                    .None => false,
+                }
+            },
+        )
+        assert c_main_still_corrupt
+
+        // 3. Restoring world A with a pending-blob read error keeps the stored pending blob intact on save.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.save_blobs = move world_a_blobs
+        })
+        let a_pending_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(
+            sim,
+            |mut s: marrow.SimState| -> u64 {
+                match s.save_blobs.get_view(MHK_SAVE_KEY_PENDING_MCP1) {
+                    .Some(v) => v.len(),
+                    .None => 0u64,
+                }
+            },
+        )
+        assert a_pending_before > 0u64
+        provide { marrow.Save = MiatFailKeySave(sim, MHK_SAVE_KEY_PENDING_MCP1, -2i64) } {
+            assert on_world_load()
+            assert miat_pending_mcp1_len(h_box) == 0u64
+            assert on_world_save()
+        }
+        let a_pending_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(
+            sim,
+            |mut s: marrow.SimState| -> u64 {
+                match s.save_blobs.get_view(MHK_SAVE_KEY_PENDING_MCP1) {
+                    .Some(v) => v.len(),
+                    .None => 0u64,
+                }
+            },
+        )
+        assert a_pending_after == a_pending_before
+
+        // 4. Clean reload of world A restores and delivers world A's pending drop.
+        assert on_world_load()
+        assert miat_pending_mcp1_len(h_box) == 1u64
+        let d_a0: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box) == 0u64
+        assert miat_sum_drops_since(sim, d_a0, k_cube).0 == 1u64
+        let ma0: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[d_a0].stack.key)
+        })
+        let .Some(da_0) = mek_live_lookup_mcp1(ma0) else { assert false; return }
+        assert da_0.energy == 777_000i64
+        on_shutdown()
+    }
+}
+
+test "miat_mcp1_ownership_reclaim_same_limit_across_reload" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let k_cube: u64 = recipe_mek_key("basic_energy_cube")
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+
+        // Place 4 cubes: two identical (400k), one distinct (800k), one overflow (900k).
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 1i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32))
+        on_block_place()
+
+        let h_box: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            let .Some(c0) = find_energy_cube_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c1) = find_energy_cube_at(live.state, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c2) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c3) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+            live.state.energy_cubes.cubes[c0].energy = 400_000i64
+            live.state.energy_cubes.cubes[c1].energy = 400_000i64
+            live.state.energy_cubes.cubes[c2].energy = 800_000i64
+            live.state.energy_cubes.cubes[c3].energy = 900_000i64
+            live.mcp_table = component.ComponentInternTable.with_limits(2u64, 8_192u64)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+
+        let d0: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 0i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 1i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 2i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        let (mid_a1, mid_a2, mid_b): (u32, u32, u32) =
+            std.sync.Shared.with_mutex<marrow.SimState, (u32, u32, u32)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u32, u32) {
+                    (
+                        resource.key_meta_hash(s.dropped_items[d0].stack.key),
+                        resource.key_meta_hash(s.dropped_items[d0 + 1u64].stack.key),
+                        resource.key_meta_hash(s.dropped_items[d0 + 2u64].stack.key),
+                    )
+                },
+            )
+        assert mid_a1 != 0u32 && mid_a1 == mid_a2 && mid_b != 0u32 && mid_b != mid_a1
+        assert miat_mcp_table_len(h_box) == 2u64
+
+        // Breaking 4th distinct cube (900k) while 2/2 full stashes it pending.
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 3i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        assert miat_pending_mcp1_len(h_box) == 1u64
+
+        // Save and reload on a fresh handle with the EXACT same 2-entry limit.
+        assert on_world_save()
+        mek_reset_live_state()
+        on_init()
+        let h_box2: u64 = miat_load_live_handle()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let live: MekLiveState = move value
+            live.mcp_table = component.ComponentInternTable.with_limits(2u64, 8_192u64)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+        } else {
+            assert false
+        }
+        assert on_world_load()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            assert component.ComponentInternTable.max_entries(value.mcp_table) == 2u64
+            assert component.ComponentInternTable.len(value.mcp_table) == 2u64
+            assert component.ComponentInternTable.refcount(value.mcp_table, mid_a1) == 2u32
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move value)
+        } else {
+            assert false
+        }
+
+        // Placing only the FIRST copy of mid_a1 keeps mid_a1 alive (refcount 1) and does not evict it.
+        let p0: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+        p0.meta_id = mid_a1
+        marrow.sim_set_event_context(sim, p0)
+        on_block_place()
+        assert miat_mcp_table_len(h_box2) == 2u64
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box2) == 1u64
+
+        // Placing a mismatched block type (fluid tank) with mid_a1 must NOT consume mid_a1.
+        let pm: marrow.EventContext = miat_ev_place(MEK_NS, "basic_fluid_tank", 0i32, 10i32, 64i32, 0i32)
+        pm.meta_id = mid_a1
+        marrow.sim_set_event_context(sim, pm)
+        on_block_place()
+        assert miat_mcp_table_len(h_box2) == 2u64
+
+        // Placing the SECOND (last) copy of mid_a1 frees mid_a1 immediately; tick recovers 900k cube.
+        let p1: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 1i32, 64i32, 0i32)
+        p1.meta_id = mid_a1
+        marrow.sim_set_event_context(sim, p1)
+        on_block_place()
+        assert miat_mcp_table_len(h_box2) == 1u64
+        let d_rec: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box2) == 0u64
+        assert miat_mcp_table_len(h_box2) == 2u64
+        let mid_c: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[d_rec].stack.key)
+        })
+        let .Some(mcp_c) = mek_live_lookup_mcp1(mid_c) else { assert false; return }
+        assert mcp_c.energy == 900_000i64
+
+        // Place mid_b and mid_c, reload under the same 2-entry limit, and break two fresh distinct cubes.
+        let p2: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 2i32, 64i32, 0i32)
+        p2.meta_id = mid_b
+        marrow.sim_set_event_context(sim, p2)
+        on_block_place()
+        let p3: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 3i32, 64i32, 0i32)
+        p3.meta_id = mid_c
+        marrow.sim_set_event_context(sim, p3)
+        on_block_place()
+        assert on_world_save()
+        // In-place reload keeps the 2-entry limit without resetting.
+        assert on_world_load()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert component.ComponentInternTable.max_entries(live.mcp_table) == 2u64
+            let .Some(c2_r) = find_energy_cube_at(live.state, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+            let .Some(c3_r) = find_energy_cube_at(live.state, 0i32, 3i32, 64i32, 0i32) else { assert false; return }
+            live.state.energy_cubes.cubes[c2_r].energy = 1_100_000i64
+            live.state.energy_cubes.cubes[c3_r].energy = 1_200_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+        } else {
+            assert false
+        }
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 2i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 3i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        assert miat_pending_mcp1_len(h_box2) == 0u64
+        assert miat_mcp_table_len(h_box2) == 2u64
+
+        // Tight byte limit: 2 payloads fit, 3rd stays pending until 1st is placed and evicted.
+        let one_len: u64 = miat_make_cube_mcp1_bytes(10_000i64).len()
+        assert one_len > 0u64
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 11i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 12i32, 64i32, 0i32))
+        on_block_place()
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 13i32, 64i32, 0i32))
+        on_block_place()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let live: MekLiveState = move value
+            let .Some(b1) = find_energy_cube_at(live.state, 0i32, 11i32, 64i32, 0i32) else { assert false; return }
+            let .Some(b2) = find_energy_cube_at(live.state, 0i32, 12i32, 64i32, 0i32) else { assert false; return }
+            let .Some(b3) = find_energy_cube_at(live.state, 0i32, 13i32, 64i32, 0i32) else { assert false; return }
+            live.state.energy_cubes.cubes[b1].energy = 10_000i64
+            live.state.energy_cubes.cubes[b2].energy = 20_000i64
+            live.state.energy_cubes.cubes[b3].energy = 30_000i64
+            live.mcp_table = component.ComponentInternTable.with_limits(16u64, one_len * 2u64)
+            mhk_reset_mcp_tracking(mut live)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+        } else {
+            assert false
+        }
+        let db0: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 11i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 12i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        marrow.sim_set_event_context(sim, miat_ev_break(0i32, 13i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+        on_block_break()
+        assert miat_pending_mcp1_len(h_box2) == 1u64
+        let mid_b1: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+            resource.key_meta_hash(s.dropped_items[db0].stack.key)
+        })
+        let pb1: marrow.EventContext = miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 11i32, 64i32, 0i32)
+        pb1.meta_id = mid_b1
+        marrow.sim_set_event_context(sim, pb1)
+        on_block_place()
+        let _: u64 = on_server_tick()
+        assert miat_pending_mcp1_len(h_box2) == 0u64
+        on_shutdown()
     }
 }
