@@ -15,7 +15,7 @@ function fmtParityFps(v: number | null): string {
 
 function fmtDelta(marrowFps: number | null, neoforgeFps: number | null): { text: string; tone: string } {
   if (!isFiniteNum(marrowFps) || !isFiniteNum(neoforgeFps) || neoforgeFps <= 0) {
-    return { text: "Pending", tone: "is-pending" };
+    return { text: "", tone: "is-pending" };
   }
   const rounded = Math.round(((marrowFps - neoforgeFps) / neoforgeFps) * 1000) / 10;
   if (rounded === 0) return { text: "0.0%", tone: "is-muted" };

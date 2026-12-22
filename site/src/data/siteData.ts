@@ -14,10 +14,10 @@ export const VANILLA_LOOK: CompareLook = {
 
 // Built-in single-pass LDR post-process grading presets (not OptiFine or Iris .zip shaderpacks).
 export const COMPARE_LOOKS: CompareLook[] = [
-  { id: "comp", name: "Comp-inspired", short: "Comp-inspired", src: "/media/standalone-sunset-comp.webp" },
-  { id: "unbound", name: "Unbound-inspired", short: "Unbound-inspired", src: "/media/standalone-sunset-unbound.webp" },
-  { id: "bsl", name: "BSL-inspired", short: "BSL-inspired", src: "/media/standalone-sunset-bsl.webp" },
-  { id: "solas", name: "Solas-inspired", short: "Solas-inspired", src: "/media/standalone-sunset-solas.webp" },
+  { id: "comp", name: "Complementary Reimagined", short: "Complementary Reimagined", src: "/media/standalone-sunset-comp.webp" },
+  { id: "unbound", name: "Complementary Unbound", short: "Complementary Unbound", src: "/media/standalone-sunset-unbound.webp" },
+  { id: "bsl", name: "BSL", short: "BSL", src: "/media/standalone-sunset-bsl.webp" },
+  { id: "solas", name: "Solas", short: "Solas", src: "/media/standalone-sunset-solas.webp" },
 ];
 
 export const LOOK_BY_ID = Object.fromEntries(
