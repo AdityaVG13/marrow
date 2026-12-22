@@ -45,6 +45,7 @@ public final class VirtualPackV2Test {
             testPackMcmetaSynthesisAndOverride();
             testBinarySearchScaleAndHashCollision();
             testOffHeapSlotAndClotFileMount(backend);
+            testVanillaServerDataCompatibilityGuard();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -528,6 +529,187 @@ public final class VirtualPackV2Test {
             Files.deleteIfExists(badFile);
             Files.deleteIfExists(tmpDir);
         }
+    }
+
+    private static void testVanillaServerDataCompatibilityGuard() {
+        String mekConfiguredLead = "{\"type\":\"mekanism:ore\",\"config\":{\"ore_type\":{\"type\":\"lead\",\"index\":0},"
+            + "\"targets\":[{\"state\":{\"Name\":\"mekanism:lead_ore\"},"
+            + "\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"}}]}}";
+        String mekPlacedLead = "{\"feature\":\"mekanism:ore_lead_normal\",\"placement\":["
+            + "{\"type\":\"mekanism:disableable\",\"ore_type\":{\"type\":\"lead\",\"index\":0},\"retro_gen\":false},"
+            + "{\"type\":\"minecraft:count\",\"count\":{\"type\":\"mekanism:configurable_constant\"}},"
+            + "{\"type\":\"minecraft:in_square\"},"
+            + "{\"type\":\"minecraft:height_range\",\"height\":{\"type\":\"mekanism:configurable\"}},"
+            + "{\"type\":\"minecraft:biome\"}]}";
+        // Pure-vanilla placed_feature referencing an excluded configured_feature must be skipped transitively.
+        String danglingPlacedLead = "{\"feature\":\"mekanism:ore_lead_normal\",\"placement\":["
+            + "{\"type\":\"minecraft:count\",\"count\":4},{\"type\":\"minecraft:in_square\"}]}";
+        String crossNsDanglingPlaced = "{\"feature\":\"mekanism:ore_lead_normal\",\"placement\":["
+            + "{\"type\":\"minecraft:in_square\"}]}";
+
+        // Pure vanilla-schema ore worldgen targeting a modded block state stays intact.
+        String vanillaConfiguredTin = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":8,"
+            + "\"discard_chance_on_air_exposure\":0.0,\"targets\":[{\"state\":{\"Name\":\"mekanism:tin_ore\"},"
+            + "\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"}}]}}";
+        String vanillaPlacedTin = "{\"feature\":\"mekanism:ore_tin_vanilla\",\"placement\":["
+            + "{\"type\":\"minecraft:count\",\"count\":6},"
+            + "{\"type\":\"minecraft:in_square\"},"
+            + "{\"type\":\"minecraft:height_range\",\"height\":{\"type\":\"minecraft:uniform\","
+            + "\"min_inclusive\":{\"absolute\":-16},\"max_inclusive\":{\"absolute\":64}}},"
+            + "{\"type\":\"minecraft:biome\"}]}";
+
+        // Processor list / rule test / enchantment / damage type samples.
+        String customProcList = "{\"processors\":[{\"processor_type\":\"mymod:custom_proc\"}]}";
+        String customRuleTest = "{\"type\":\"minecraft:ore\",\"config\":{\"targets\":[{\"target\":{\"predicate_type\":\"mymod:bad_rule\"}}]}}";
+        String escapedCustomCodec = "{\"type\":\"mekanism\\u003aore\"}";
+        String vanillaDamage = "{\"exhaustion\":0.0,\"message_id\":\"mekanism.radiation\",\"scaling\":\"when_caused_by_living_non_player\"}";
+        String customDamage = "{\"type\":\"mymod:custom_damage\",\"exhaustion\":0.0,\"message_id\":\"mymod.zap\",\"scaling\":\"always\"}";
+        String vanillaEnchant = "{\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
+        String customEnchantKey = "{\"effects\":{\"mymod:lifesteal\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
+        String customEnchantCodec = "{\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"mymod:zap\"}}]}}";
+        String marrowRecipe = "{\"type\":\"mekanism:enriching\",\"input\":{\"item\":\"mekanism:raw_lead\"},\"output\":{\"id\":\"mekanism:dust_lead\"}}";
+        String vanillaRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"mekanism:block_lead\"}],\"result\":{\"id\":\"mekanism:ingot_lead\",\"count\":9}}";
+        String tagJson = "{\"values\":[\"mekanism:ingot_lead\"]}";
+        String lootJson = "{\"type\":\"minecraft:block\",\"pools\":[]}";
+        String biomeMod = "{\"type\":\"neoforge:add_features\",\"biomes\":\"#mekanism:spawn_ores\",\"features\":[\"mekanism:ore_lead_normal\"]}";
+        String nfLootMod = "{\"entries\":[\"enderio:alloy_loot\"],\"replace\":false}";
+        String cDataMap = "{\"values\":{\"mekanism:bio_fuel\":{\"burn_time\":100}}}";
+        String clientModel = "{\"parent\":\"minecraft:block/cube_all\",\"loader\":\"neoforge:obj\",\"type\":\"mekanism:custom\"}";
+
+        // Direct unit checks on isSafeVanillaServerData.
+        check(!VirtualPackV2.isSafeVanillaServerData(null, null), "null path rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("", null), "empty path rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/neoforge/loot_modifiers/global_loot_modifiers.json", nfLootMod.getBytes(StandardCharsets.UTF_8)), "data/neoforge rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/forge/tags/item/ingots.json", tagJson.getBytes(StandardCharsets.UTF_8)), "data/forge rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/c/data_maps/item/furnace_fuels.json", cDataMap.getBytes(StandardCharsets.UTF_8)), "data/c/data_maps rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/neoforge/biome_modifier/lead.json", biomeMod.getBytes(StandardCharsets.UTF_8)), "data/<ns>/neoforge rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/c/tags/item/ingots.json", tagJson.getBytes(StandardCharsets.UTF_8)), "data/c/tags kept");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", mekConfiguredLead.getBytes(StandardCharsets.UTF_8)), "mekanism:ore rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_lead_normal.json", mekPlacedLead.getBytes(StandardCharsets.UTF_8)), "mekanism placed_feature rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/esc.json", escapedCustomCodec.getBytes(StandardCharsets.UTF_8)), "unicode-escaped colon custom codec rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/processor_list/p.json", customProcList.getBytes(StandardCharsets.UTF_8)), "custom processor_type rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/r.json", customRuleTest.getBytes(StandardCharsets.UTF_8)), "custom predicate_type rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/broken.json", "{not-json".getBytes(StandardCharsets.UTF_8)), "malformed registry json rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/null.json", null), "null registry json bytes rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin.getBytes(StandardCharsets.UTF_8)), "vanilla minecraft:ore kept");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin.getBytes(StandardCharsets.UTF_8)), "vanilla placed_feature kept");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/radiation.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "vanilla-schema damage_type kept");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/damage_type/zap.json", customDamage.getBytes(StandardCharsets.UTF_8)), "custom damage_type codec rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/sharp.json", vanillaEnchant.getBytes(StandardCharsets.UTF_8)), "vanilla enchantment kept");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/leech.json", customEnchantKey.getBytes(StandardCharsets.UTF_8)), "custom enchantment effect map key rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mymod/enchantment/zap.json", customEnchantCodec.getBytes(StandardCharsets.UTF_8)), "custom enchantment effect codec rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/marrow_recipe/enriching/lead.json", marrowRecipe.getBytes(StandardCharsets.UTF_8)), "marrow_recipe untouched by RegistryDataLoader guard");
+        check(VirtualPackV2.isSafeVanillaServerData("assets/mekanism/models/block/cube.json", clientModel.getBytes(StandardCharsets.UTF_8)), "assets/ never filtered");
+
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection slot0 = buildVfs(
+            entry("assets/mekanism/models/block/cube.json", clientModel),
+            entry("assets/neoforge/textures/icon.png", "nf-client-icon"),
+            entry("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", mekConfiguredLead),
+            entry("data/mekanism/worldgen/placed_feature/ore_lead_normal.json", mekPlacedLead),
+            entry("data/mekanism/worldgen/placed_feature/ore_lead_dangling.json", danglingPlacedLead),
+            entry("data/other/worldgen/placed_feature/ore_lead_ref.json", crossNsDanglingPlaced),
+            entry("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin),
+            entry("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin),
+            entry("data/mekanism/damage_type/radiation.json", vanillaDamage),
+            entry("data/mekanism/damage_type/custom.json", customDamage),
+            entry("data/mekanism/enchantment/sharp.json", vanillaEnchant),
+            entry("data/mekanism/enchantment/leech.json", customEnchantKey),
+            entry("data/mekanism/neoforge/biome_modifier/lead.json", biomeMod),
+            entry("data/mekanism/marrow_recipe/enriching/lead.json", marrowRecipe),
+            entry("data/mekanism/recipe/ingot_lead.json", vanillaRecipe),
+            entry("data/mekanism/tags/item/ingots.json", tagJson),
+            entry("data/mekanism/loot_table/blocks/lead_ore.json", lootJson),
+            entry("data/neoforge/loot_modifiers/global_loot_modifiers.json", nfLootMod),
+            entry("data/forge/tags/item/ingots.json", tagJson),
+            entry("data/c/data_maps/item/furnace_fuels.json", cDataMap),
+            entry("data/c/tags/item/ingots.json", tagJson)
+        );
+        vp.mountSlot(0, slot0.vfs, slot0.arena);
+
+        // (a) Mekanism custom-codec ore_lead_normal and dependent placed_features excluded from SERVER_DATA.
+        check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json") == null, "ore_lead_normal configured excluded");
+        check(!vp.resourceExists(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "ore_lead_normal configured resourceExists false");
+        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_normal.json") == null, "ore_lead_normal placed excluded");
+        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json") == null, "dangling placed_feature excluded transitively");
+        check(vp.getResource(true, "other", "worldgen/placed_feature/ore_lead_ref.json") == null, "cross-ns dangling placed_feature excluded transitively");
+        checkEq(
+            Collections.singletonList("worldgen/configured_feature/ore_tin_vanilla.json"),
+            vp.listPaths(true, "mekanism", "worldgen/configured_feature"),
+            "listPaths configured_feature keeps only vanilla"
+        );
+        final Map<String, String> placedListed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "mekanism", "worldgen/placed_feature", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] data) {
+                placedListed.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(
+            Collections.singletonList("worldgen/placed_feature/ore_tin_vanilla.json"),
+            new ArrayList<String>(placedListed.keySet()),
+            "listResources placed_feature keeps only vanilla"
+        );
+        checkEq(Collections.emptyList(), vp.listPaths(true, "other", "worldgen"), "cross-ns listPaths empty");
+
+        // (b) Pure vanilla-schema worldgen, damage_type, enchantment, tags, loot_table, recipe kept.
+        checkStr(vanillaConfiguredTin, vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json"), "vanilla configured_feature served");
+        checkStr(vanillaPlacedTin, vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json"), "vanilla placed_feature served");
+        checkStr(vanillaDamage, vp.getResource(true, "mekanism", "damage_type/radiation.json"), "vanilla damage_type served");
+        check(vp.getResource(true, "mekanism", "damage_type/custom.json") == null, "custom damage_type excluded");
+        checkStr(vanillaEnchant, vp.getResource(true, "mekanism", "enchantment/sharp.json"), "vanilla enchantment served");
+        check(vp.getResource(true, "mekanism", "enchantment/leech.json") == null, "custom enchantment excluded");
+        checkStr(tagJson, vp.getResource(true, "mekanism", "tags/item/ingots.json"), "tags served");
+        checkStr(tagJson, vp.getResource(true, "c", "tags/item/ingots.json"), "c tags served");
+        checkStr(lootJson, vp.getResource(true, "mekanism", "loot_table/blocks/lead_ore.json"), "loot_table served");
+        checkStr(vanillaRecipe, vp.getResource(true, "mekanism", "recipe/ingot_lead.json"), "vanilla recipe served");
+
+        // (c) CLIENT_RESOURCES assets/* completely untouched (including neoforge namespace and custom JSON fields).
+        checkStr(clientModel, vp.getResource(false, "mekanism", "models/block/cube.json"), "client model untouched");
+        checkStr("nf-client-icon", vp.getResource(false, "neoforge", "textures/icon.png"), "client neoforge asset untouched");
+        check(vp.getNamespaces(false).contains("neoforge"), "client namespaces keep neoforge");
+
+        // (d) data/neoforge/**, data/forge/**, data/c/data_maps/**, data/<ns>/neoforge/** excluded from SERVER_DATA.
+        check(vp.getResource(true, "neoforge", "loot_modifiers/global_loot_modifiers.json") == null, "data/neoforge excluded");
+        check(vp.getResource(true, "forge", "tags/item/ingots.json") == null, "data/forge excluded");
+        check(vp.getResource(true, "c", "data_maps/item/furnace_fuels.json") == null, "data/c/data_maps excluded");
+        check(vp.getResource(true, "mekanism", "neoforge/biome_modifier/lead.json") == null, "data/mekanism/neoforge excluded");
+        checkEq(Collections.emptyList(), vp.listPaths(true, "neoforge", ""), "neoforge server listing empty");
+        checkEq(setOf("c", "mekanism"), vp.getNamespaces(true), "server namespaces drop neoforge, forge, and emptied other");
+        checkEq(10, vp.deferredServerDataCount(), "deferred count = 4 loader + 4 custom codec + 2 transitive");
+
+        // (e) data/mekanism/marrow_recipe/** and raw entries remain accessible to Blood/raw callers,
+        // and never leak into vanilla RegistryDataLoader or recipe prefixes.
+        checkStr(marrowRecipe, vp.getRaw("data/mekanism/marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via getRaw");
+        checkStr(marrowRecipe, vp.getResource(true, "mekanism", "marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via explicit prefix");
+        checkStr(mekConfiguredLead, vp.getRaw("data/mekanism/worldgen/configured_feature/ore_lead_normal.json"), "raw VFS keeps deferred worldgen");
+        checkStr(nfLootMod, vp.getRaw("data/neoforge/loot_modifiers/global_loot_modifiers.json"), "raw VFS keeps neoforge data");
+        checkEq(
+            Collections.singletonList("recipe/ingot_lead.json"),
+            vp.listPaths(true, "mekanism", "recipe"),
+            "recipe prefix excludes marrow_recipe"
+        );
+        checkEq(
+            Collections.singletonList("damage_type/radiation.json"),
+            vp.listPaths(true, "mekanism", "damage_type"),
+            "damage_type prefix keeps only radiation"
+        );
+
+        // Slot-0 precedence: overriding an unsafe configured_feature with a valid vanilla one re-enables both it and its placed_feature.
+        VirtualPackV2 vpPrec = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection low = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", mekConfiguredLead),
+            entry("data/mekanism/worldgen/placed_feature/ore_lead_dangling.json", danglingPlacedLead)
+        );
+        VfsSection high = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/ore_lead_normal.json", vanillaConfiguredTin)
+        );
+        vpPrec.mountSlot(1, low.vfs, low.arena);
+        check(vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json") == null, "low slot dangling excluded");
+        vpPrec.mountSlot(0, high.vfs, high.arena);
+        checkStr(vanillaConfiguredTin, vpPrec.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "slot 0 override restores configured_feature");
+        checkStr(danglingPlacedLead, vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json"), "slot 0 override restores dependent placed_feature");
+        checkEq(0, vpPrec.deferredServerDataCount(), "deferred count drops to 0 after override");
     }
 
     private static void testChunkIngestHeaderAndLayout(NativeBackend backend) {

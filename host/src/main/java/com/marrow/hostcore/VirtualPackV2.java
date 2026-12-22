@@ -3,6 +3,7 @@ package com.marrow.hostcore;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PrintStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -15,6 +16,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -92,6 +95,53 @@ public final class VirtualPackV2 {
     private static final String PFX_TEX_BLOCKS = "textures/blocks/";
     private static final String PFX_TEX_ITEM = "textures/item/";
     private static final String PFX_TEX_BLOCK = "textures/block/";
+    private static final String PFX_WG_CONFIGURED = "worldgen/configured_feature/";
+    private static final String PFX_WG_PLACED = "worldgen/placed_feature/";
+    private static final String PFX_ENCHANTMENT = "enchantment/";
+    private static final String PFX_DATA_MAPS = "data_maps/";
+    private static final String PFX_NEOFORGE = "neoforge/";
+    private static final String PFX_FORGE = "forge/";
+    private static final String SFX_JSON = ".json";
+    private static final String NS_MINECRAFT = "minecraft";
+    private static final String NS_NEOFORGE = "neoforge";
+    private static final String NS_FORGE = "forge";
+    private static final String NS_COMMON = "c";
+    private static final int MAX_REGISTRY_JSON_DEPTH = 128;
+
+    private static final Set<String> REGISTRY_DATA_DIRS = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+            "worldgen/",
+            "biome/",
+            "dimension/",
+            "dimension_type/",
+            "damage_type/",
+            "enchantment/",
+            "enchantment_provider/",
+            "trim_pattern/",
+            "trim_material/",
+            "painting_variant/",
+            "wolf_variant/",
+            "wolf_sound_variant/",
+            "cat_variant/",
+            "cow_variant/",
+            "pig_variant/",
+            "chicken_variant/",
+            "frog_variant/",
+            "jukebox_song/",
+            "banner_pattern/",
+            "chat_type/",
+            "instrument/",
+            "trial_spawner/",
+            "dialog/",
+            "test_environment/",
+            "test_instance/",
+            "zombie_nautilus_variant/",
+            "timeline/",
+            "villager_trade/",
+            "trade_set/",
+            "world_clock/"
+        ))
+    );
 
     private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
     private static final int CLOT_FORMAT_VERSION = 1;
@@ -106,6 +156,9 @@ public final class VirtualPackV2 {
     private final Slot[] slots = new Slot[MAX_SLOTS];
     private final Set<String> extraClientNs = new LinkedHashSet<String>();
     private final Set<String> extraServerNs = new LinkedHashSet<String>();
+    private int lastLoggedDeferredTotal;
+    private int lastLoggedDeferredCodec;
+    private int lastLoggedDeferredTransitive;
 
     private volatile Slot[] slotsSnapshot = new Slot[MAX_SLOTS];
     private volatile IndexSnapshot indexSnapshot;
@@ -309,6 +362,48 @@ public final class VirtualPackV2 {
     }
 
     /**
+     * Checks whether a canonical {@code data/<namespace>/<relativePath>} entry can be safely
+     * served to unmodified vanilla Minecraft's {@code SERVER_DATA} loader and
+     * {@code RegistryDataLoader}.
+     *
+     * <p>Applies strictly to {@code SERVER_DATA} paths; non-{@code data/} paths (such as
+     * {@code assets/...} or {@code pack.mcmeta}) are unaffected and return {@code true}.
+     * Direct VFS reads via {@link #getRaw(String)} and native Blood {@code SECT_ASSET_VFS}
+     * lookups bypass this filter completely.
+     *
+     * <p>Rejects loader-only namespaces and paths ({@code data/neoforge/**},
+     * {@code data/forge/**}, {@code data/c/data_maps/**}, {@code data/<ns>/neoforge/**},
+     * {@code data/<ns>/forge/**}), plus any JSON inside a vanilla {@code RegistryDataLoader}
+     * directory (such as {@code worldgen/**}, {@code damage_type/**}, {@code enchantment/**})
+     * that is malformed UTF-8/JSON or references a non-{@code minecraft:} codec/serializer type
+     * (or custom enchantment effect/predicate component key). Standard vanilla-schema
+     * {@code damage_type}, {@code worldgen}, {@code tags}, {@code loot_table}, {@code recipe},
+     * and {@code marrow_recipe} entries return {@code true}.
+     */
+    public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        if (!path.startsWith(PFX_DATA)) {
+            return true;
+        }
+        int sep = path.indexOf('/', PFX_DATA.length());
+        if (sep <= PFX_DATA.length() || sep + 1 >= path.length()) {
+            return false;
+        }
+        String ns = path.substring(PFX_DATA.length(), sep);
+        String rel = path.substring(sep + 1);
+        if (isUnconditionallyExcludedServerData(ns, rel)) {
+            return false;
+        }
+        if (!isRegistryDataLoaderPath(rel)) {
+            return true;
+        }
+        RegistryJsonScan scan = scanRegistryJson(bytes, rel.startsWith(PFX_ENCHANTMENT));
+        return !scan.invalid && !scan.hasCustomCodec;
+    }
+
+    /**
      * Mounts raw immutable {@code SECT_ASSET_VFS} and {@code SECT_DATA_ARENA} byte arrays into
      * {@code slot} ({@code 0..15}). Callers must not mutate the supplied arrays after mounting.
      *
@@ -459,6 +554,9 @@ public final class VirtualPackV2 {
             Arrays.fill(slots, null);
             slotsSnapshot = new Slot[MAX_SLOTS];
             indexSnapshot = null;
+            lastLoggedDeferredTotal = 0;
+            lastLoggedDeferredCodec = 0;
+            lastLoggedDeferredTransitive = 0;
         }
     }
 
@@ -542,6 +640,10 @@ public final class VirtualPackV2 {
             return null;
         }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
+        Slot[] snap = resolveSlotsForRead(isServerData, namespace, path, primaryKey);
+        if (snap == null) {
+            return null;
+        }
         byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
 
@@ -568,8 +670,6 @@ public final class VirtualPackV2 {
                 }
             }
         }
-
-        Slot[] snap = slotsSnapshot;
         for (int i = 0; i < MAX_SLOTS; i++) {
             Slot s = snap[i];
             if (s == null || s.count == 0) {
@@ -610,7 +710,12 @@ public final class VirtualPackV2 {
         if (!isSafeNamespace(namespace) || !isSafePath(path)) {
             return false;
         }
-        byte[] primaryUtf8 = utf8((isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path);
+        String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
+        Slot[] snap = resolveSlotsForRead(isServerData, namespace, path, primaryKey);
+        if (snap == null) {
+            return false;
+        }
+        byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
 
         byte[] colonUtf8 = null;
@@ -635,8 +740,6 @@ public final class VirtualPackV2 {
                 }
             }
         }
-
-        Slot[] snap = slotsSnapshot;
         for (int i = 0; i < MAX_SLOTS; i++) {
             Slot s = snap[i];
             if (s == null || s.count == 0) {
@@ -781,6 +884,29 @@ public final class VirtualPackV2 {
         return ensureIndex().skippedInvalidEntries;
     }
 
+    /**
+     * Returns the number of unique {@code SERVER_DATA} entries deferred to native Marrow hooks
+     * (loader-only namespaces/paths, custom-codec {@code RegistryDataLoader} JSONs, and
+     * {@code placed_feature} JSONs referencing excluded {@code configured_feature} entries).
+     */
+    public int deferredServerDataCount() {
+        return ensureIndex().deferredServerDataEntries;
+    }
+
+    private Slot[] resolveSlotsForRead(boolean isServerData, String namespace, String path, String primaryKey) {
+        if (!isServerData) {
+            return slotsSnapshot;
+        }
+        if (isUnconditionallyExcludedServerData(namespace, path)) {
+            return null;
+        }
+        if (!isRegistryDataLoaderPath(path)) {
+            return slotsSnapshot;
+        }
+        IndexSnapshot idx = ensureIndex();
+        return idx.excludedServerKeys.contains(primaryKey) ? null : idx.slots;
+    }
+
     private void installSlot(int slot, Slot mounted) {
         synchronized (lock) {
             slots[slot] = mounted;
@@ -794,6 +920,8 @@ public final class VirtualPackV2 {
         if (cur != null) {
             return cur;
         }
+        IndexSnapshot built;
+        String deferredLogMsg = null;
         synchronized (lock) {
             cur = indexSnapshot;
             if (cur != null) {
@@ -803,11 +931,22 @@ public final class VirtualPackV2 {
             Map<String, TreeSet<String>> clientMap = new HashMap<String, TreeSet<String>>();
             Map<String, TreeSet<String>> serverMap = new HashMap<String, TreeSet<String>>();
             TreeSet<String> clientNs = new TreeSet<String>(extraClientNs);
-            TreeSet<String> serverNs = new TreeSet<String>(extraServerNs);
+            TreeSet<String> serverNs = new TreeSet<String>();
+            for (String ns : extraServerNs) {
+                if (!isExcludedServerNamespace(ns)) {
+                    serverNs.add(ns);
+                }
+            }
+            Set<String> excludedServerKeys = new HashSet<String>();
+            Set<String> excludedConfiguredFeatures = new HashSet<String>();
+            List<PlacedFeatureRef> keptPlacedFeatures = new ArrayList<PlacedFeatureRef>();
             CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
             int skipped = 0;
+            int deferredLoader = 0;
+            int deferredCodec = 0;
+            int deferredTransitive = 0;
 
             for (int si = 0; si < MAX_SLOTS; si++) {
                 Slot s = snap[si];
@@ -858,7 +997,12 @@ public final class VirtualPackV2 {
                             skipped++;
                             continue;
                         }
-                        serverNs.add(ns);
+                        if (isUnconditionallyExcludedServerData(ns, rel)) {
+                            if (excludedServerKeys.add(key)) {
+                                deferredLoader++;
+                            }
+                            continue;
+                        }
                         addPath(serverMap, ns, rel);
                     } else {
                         int colon = key.indexOf(':');
@@ -876,17 +1020,94 @@ public final class VirtualPackV2 {
                 }
             }
 
-            IndexSnapshot built = new IndexSnapshot(
+            // Evaluate RegistryDataLoader JSON payloads against the winning slot (slot-0 precedence).
+            Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
+            while (nsIt.hasNext()) {
+                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+                String ns = nsEntry.getKey();
+                TreeSet<String> rels = nsEntry.getValue();
+                Iterator<String> relIt = rels.iterator();
+                while (relIt.hasNext()) {
+                    String rel = relIt.next();
+                    if (!isRegistryDataLoaderPath(rel)) {
+                        continue;
+                    }
+                    String fullKey = PFX_DATA + ns + "/" + rel;
+                    byte[] payload = lookupExactAcrossSlots(snap, fullKey);
+                    RegistryJsonScan scan = scanRegistryJson(payload, rel.startsWith(PFX_ENCHANTMENT));
+                    if (scan.invalid || scan.hasCustomCodec) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        deferredCodec++;
+                        String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                        if (cfgId != null) {
+                            excludedConfiguredFeatures.add(cfgId);
+                        }
+                    } else if (rel.startsWith(PFX_WG_PLACED) && scan.topLevelFeature != null) {
+                        String targetId = normalizeResourceId(scan.topLevelFeature);
+                        if (targetId != null) {
+                            keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
+                        }
+                    }
+                }
+                if (rels.isEmpty()) {
+                    nsIt.remove();
+                }
+            }
+
+            // Transitively exclude placed_feature entries whose configured_feature was excluded.
+            if (!excludedConfiguredFeatures.isEmpty() && !keptPlacedFeatures.isEmpty()) {
+                for (int i = 0; i < keptPlacedFeatures.size(); i++) {
+                    PlacedFeatureRef ref = keptPlacedFeatures.get(i);
+                    if (excludedConfiguredFeatures.contains(ref.featureId)) {
+                        TreeSet<String> rels = serverMap.get(ref.namespace);
+                        if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
+                            serverMap.remove(ref.namespace);
+                        }
+                        if (excludedServerKeys.add(ref.fullKey)) {
+                            deferredTransitive++;
+                        }
+                    }
+                }
+            }
+
+            serverNs.addAll(serverMap.keySet());
+            int deferredTotal = deferredLoader + deferredCodec + deferredTransitive;
+            if (deferredTotal > 0
+                && (deferredTotal != lastLoggedDeferredTotal
+                    || deferredCodec != lastLoggedDeferredCodec
+                    || deferredTransitive != lastLoggedDeferredTransitive)) {
+                lastLoggedDeferredTotal = deferredTotal;
+                lastLoggedDeferredCodec = deferredCodec;
+                lastLoggedDeferredTransitive = deferredTransitive;
+                deferredLogMsg = "[Marrow] [INFO] VirtualPackV2: deferred " + deferredTotal
+                    + " custom-codec SERVER_DATA entries to native Marrow hooks"
+                    + " (loader=" + deferredLoader
+                    + ", custom_codec=" + deferredCodec
+                    + ", transitive=" + deferredTransitive + ")";
+            }
+
+            built = new IndexSnapshot(
                 snap,
                 Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs)),
                 Collections.unmodifiableSet(new LinkedHashSet<String>(serverNs)),
                 freezePathMap(clientMap),
                 freezePathMap(serverMap),
-                skipped
+                excludedServerKeys.isEmpty()
+                    ? Collections.<String>emptySet()
+                    : Collections.unmodifiableSet(excludedServerKeys),
+                skipped,
+                deferredTotal
             );
             indexSnapshot = built;
-            return built;
         }
+        if (deferredLogMsg != null) {
+            PrintStream out = System.out;
+            if (out != null) {
+                out.println(deferredLogMsg);
+            }
+        }
+        return built;
     }
 
     private static List<String> matchPaths(IndexSnapshot idx, boolean isServerData, String namespace, String prefix) {
@@ -1116,13 +1337,415 @@ public final class VirtualPackV2 {
         }
     }
 
+    private static boolean isExcludedServerNamespace(String namespace) {
+        return NS_NEOFORGE.equals(namespace) || NS_FORGE.equals(namespace);
+    }
+
+    private static boolean isUnconditionallyExcludedServerData(String namespace, String rel) {
+        if (isExcludedServerNamespace(namespace)) {
+            return true;
+        }
+        if (NS_COMMON.equals(namespace) && (rel.startsWith(PFX_DATA_MAPS) || "data_maps".equals(rel))) {
+            return true;
+        }
+        return rel.startsWith(PFX_NEOFORGE) || NS_NEOFORGE.equals(rel)
+            || rel.startsWith(PFX_FORGE) || NS_FORGE.equals(rel);
+    }
+
+    private static boolean isRegistryDataLoaderPath(String rel) {
+        if (rel == null || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        int slash = rel.indexOf('/');
+        if (slash <= 0) {
+            return false;
+        }
+        return REGISTRY_DATA_DIRS.contains(rel.substring(0, slash + 1));
+    }
+
+    private static String extractRegistryId(String namespace, String rel, String dirPrefix) {
+        if (!rel.startsWith(dirPrefix) || !rel.endsWith(SFX_JSON)) {
+            return null;
+        }
+        int idStart = dirPrefix.length();
+        int idEnd = rel.length() - SFX_JSON.length();
+        if (idEnd <= idStart) {
+            return null;
+        }
+        return namespace + ":" + rel.substring(idStart, idEnd);
+    }
+
+    private static String normalizeResourceId(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        return raw.indexOf(':') >= 0 ? raw : (NS_MINECRAFT + ":" + raw);
+    }
+
+    private static boolean isCodecTypeKey(String key) {
+        return "type".equals(key)
+            || "predicate_type".equals(key)
+            || "processor_type".equals(key)
+            || "element_type".equals(key)
+            || "rule_test".equals(key)
+            || "serializer".equals(key)
+            || "condition".equals(key)
+            || "function".equals(key)
+            || key.endsWith("_type");
+    }
+
+    private static boolean isNonMinecraftNamespaced(String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        int colon = value.indexOf(':');
+        if (colon <= 0) {
+            return false;
+        }
+        if (colon == NS_MINECRAFT.length() && value.startsWith(NS_MINECRAFT)) {
+            return false;
+        }
+        for (int i = 0; i < colon; i++) {
+            char c = value.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps) {
+        RegistryJsonScan out = new RegistryJsonScan();
+        if (bytes == null || bytes.length == 0) {
+            out.invalid = true;
+            return out;
+        }
+        int offset = 0;
+        if (bytes.length >= 3
+            && (bytes[0] & 0xFF) == 0xEF
+            && (bytes[1] & 0xFF) == 0xBB
+            && (bytes[2] & 0xFF) == 0xBF) {
+            offset = 3;
+        }
+        String text;
+        try {
+            CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+            text = decoder.decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset)).toString();
+        } catch (CharacterCodingException e) {
+            out.invalid = true;
+            return out;
+        }
+        new JsonCodecScanner(text, checkEnchantmentMaps, out).scan();
+        return out;
+    }
+
+    private static final class RegistryJsonScan {
+        boolean hasCustomCodec;
+        boolean invalid;
+        String topLevelFeature;
+    }
+
+    private static final class PlacedFeatureRef {
+        final String namespace;
+        final String rel;
+        final String fullKey;
+        final String featureId;
+
+        PlacedFeatureRef(String namespace, String rel, String fullKey, String featureId) {
+            this.namespace = namespace;
+            this.rel = rel;
+            this.fullKey = fullKey;
+            this.featureId = featureId;
+        }
+    }
+
+    /** Minimal RFC 8259 scanner extracting codec type references and top-level {@code "feature"}. */
+    private static final class JsonCodecScanner {
+        private final String s;
+        private final int len;
+        private final boolean checkEnchantmentMaps;
+        private final RegistryJsonScan out;
+        private int pos;
+
+        JsonCodecScanner(String s, boolean checkEnchantmentMaps, RegistryJsonScan out) {
+            this.s = s;
+            this.len = s.length();
+            this.checkEnchantmentMaps = checkEnchantmentMaps;
+            this.out = out;
+        }
+
+        void scan() {
+            skipWs();
+            if (pos >= len) {
+                out.invalid = true;
+                return;
+            }
+            parseValue(null, 0);
+            if (out.invalid || out.hasCustomCodec) {
+                return;
+            }
+            skipWs();
+            if (pos != len) {
+                out.invalid = true;
+            }
+        }
+
+        private void parseValue(String memberKey, int depth) {
+            if (depth > MAX_REGISTRY_JSON_DEPTH || pos >= len) {
+                out.invalid = true;
+                return;
+            }
+            char c = s.charAt(pos);
+            if (c == '{') {
+                parseObject(memberKey, depth);
+            } else if (c == '[') {
+                parseArray(depth);
+            } else if (c == '"') {
+                String val = readString();
+                if (val == null) {
+                    out.invalid = true;
+                    return;
+                }
+                if (memberKey != null) {
+                    if (depth == 1 && "feature".equals(memberKey)) {
+                        out.topLevelFeature = val;
+                    }
+                    if (isCodecTypeKey(memberKey) && isNonMinecraftNamespaced(val)) {
+                        out.hasCustomCodec = true;
+                    }
+                }
+            } else if (c == 't') {
+                expectLiteral("true");
+            } else if (c == 'f') {
+                expectLiteral("false");
+            } else if (c == 'n') {
+                expectLiteral("null");
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                readNumber();
+            } else {
+                out.invalid = true;
+            }
+        }
+
+        private void parseObject(String parentKey, int depth) {
+            pos++;
+            skipWs();
+            if (pos < len && s.charAt(pos) == '}') {
+                pos++;
+                return;
+            }
+            boolean inspectMapKeys = checkEnchantmentMaps
+                && ("effects".equals(parentKey) || "predicates".equals(parentKey));
+            while (pos < len) {
+                if (s.charAt(pos) != '"') {
+                    out.invalid = true;
+                    return;
+                }
+                String key = readString();
+                if (key == null) {
+                    out.invalid = true;
+                    return;
+                }
+                if (inspectMapKeys && isNonMinecraftNamespaced(key)) {
+                    out.hasCustomCodec = true;
+                    return;
+                }
+                skipWs();
+                if (pos >= len || s.charAt(pos) != ':') {
+                    out.invalid = true;
+                    return;
+                }
+                pos++;
+                skipWs();
+                parseValue(key, depth + 1);
+                if (out.invalid || out.hasCustomCodec) {
+                    return;
+                }
+                skipWs();
+                if (pos >= len) {
+                    out.invalid = true;
+                    return;
+                }
+                char c = s.charAt(pos);
+                if (c == ',') {
+                    pos++;
+                    skipWs();
+                } else if (c == '}') {
+                    pos++;
+                    return;
+                } else {
+                    out.invalid = true;
+                    return;
+                }
+            }
+            out.invalid = true;
+        }
+
+        private void parseArray(int depth) {
+            pos++;
+            skipWs();
+            if (pos < len && s.charAt(pos) == ']') {
+                pos++;
+                return;
+            }
+            while (pos < len) {
+                parseValue(null, depth + 1);
+                if (out.invalid || out.hasCustomCodec) {
+                    return;
+                }
+                skipWs();
+                if (pos >= len) {
+                    out.invalid = true;
+                    return;
+                }
+                char c = s.charAt(pos);
+                if (c == ',') {
+                    pos++;
+                    skipWs();
+                } else if (c == ']') {
+                    pos++;
+                    return;
+                } else {
+                    out.invalid = true;
+                    return;
+                }
+            }
+            out.invalid = true;
+        }
+
+        private String readString() {
+            pos++;
+            int start = pos;
+            StringBuilder sb = null;
+            while (pos < len) {
+                char c = s.charAt(pos++);
+                if (c == '"') {
+                    return sb != null ? sb.toString() : s.substring(start, pos - 1);
+                }
+                if (c == '\\') {
+                    if (pos >= len) {
+                        return null;
+                    }
+                    if (sb == null) {
+                        sb = new StringBuilder(pos - start + 16);
+                        sb.append(s, start, pos - 1);
+                    }
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > len) {
+                                return null;
+                            }
+                            int code = 0;
+                            for (int i = 0; i < 4; i++) {
+                                int d = Character.digit(s.charAt(pos++), 16);
+                                if (d < 0) {
+                                    return null;
+                                }
+                                code = (code << 4) | d;
+                            }
+                            sb.append((char) code);
+                            break;
+                        default:
+                            return null;
+                    }
+                } else if (c < 0x20) {
+                    return null;
+                } else if (sb != null) {
+                    sb.append(c);
+                }
+            }
+            return null;
+        }
+
+        private void expectLiteral(String lit) {
+            if (s.startsWith(lit, pos)) {
+                pos += lit.length();
+            } else {
+                out.invalid = true;
+            }
+        }
+
+        private void readNumber() {
+            if (s.charAt(pos) == '-') {
+                pos++;
+                if (pos >= len) {
+                    out.invalid = true;
+                    return;
+                }
+            }
+            char c = s.charAt(pos);
+            if (c == '0') {
+                pos++;
+            } else if (c >= '1' && c <= '9') {
+                pos++;
+                while (pos < len && isDigit(s.charAt(pos))) {
+                    pos++;
+                }
+            } else {
+                out.invalid = true;
+                return;
+            }
+            if (pos < len && s.charAt(pos) == '.') {
+                pos++;
+                if (pos >= len || !isDigit(s.charAt(pos))) {
+                    out.invalid = true;
+                    return;
+                }
+                while (pos < len && isDigit(s.charAt(pos))) {
+                    pos++;
+                }
+            }
+            if (pos < len && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                pos++;
+                if (pos < len && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) {
+                    pos++;
+                }
+                if (pos >= len || !isDigit(s.charAt(pos))) {
+                    out.invalid = true;
+                    return;
+                }
+                while (pos < len && isDigit(s.charAt(pos))) {
+                    pos++;
+                }
+            }
+        }
+
+        private static boolean isDigit(char c) {
+            return c >= '0' && c <= '9';
+        }
+
+        private void skipWs() {
+            while (pos < len) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    pos++;
+                } else {
+                    return;
+                }
+            }
+        }
+    }
+
     private static final class IndexSnapshot {
         final Slot[] slots;
         final Set<String> clientNamespaces;
         final Set<String> serverNamespaces;
         final Map<String, String[]> clientPaths;
         final Map<String, String[]> serverPaths;
+        final Set<String> excludedServerKeys;
         final int skippedInvalidEntries;
+        final int deferredServerDataEntries;
 
         IndexSnapshot(
             Slot[] slots,
@@ -1130,14 +1753,18 @@ public final class VirtualPackV2 {
             Set<String> serverNamespaces,
             Map<String, String[]> clientPaths,
             Map<String, String[]> serverPaths,
-            int skippedInvalidEntries
+            Set<String> excludedServerKeys,
+            int skippedInvalidEntries,
+            int deferredServerDataEntries
         ) {
             this.slots = slots;
             this.clientNamespaces = clientNamespaces;
             this.serverNamespaces = serverNamespaces;
             this.clientPaths = clientPaths;
             this.serverPaths = serverPaths;
+            this.excludedServerKeys = excludedServerKeys;
             this.skippedInvalidEntries = skippedInvalidEntries;
+            this.deferredServerDataEntries = deferredServerDataEntries;
         }
     }
 
