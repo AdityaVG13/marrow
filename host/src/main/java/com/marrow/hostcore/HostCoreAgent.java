@@ -373,6 +373,7 @@ public final class HostCoreAgent {
      * bytecode transform failure is recorded to {@link HostDiagRing}.
      */
     public static final class CoreClassTransformer implements ClassFileTransformer {
+        private final boolean headless;
         private final boolean dedicatedServer;
         private final McptLowerer lowerer;
         private final TransformCache cache;
@@ -381,7 +382,7 @@ public final class HostCoreAgent {
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
 
-        /** Builds a transformer for the supplied mapping table, patch table, and optional disk cache. */
+        /** Builds a transformer for the supplied mapping table, patch table, and optional disk cache ({@code headless = false}). */
         public CoreClassTransformer(
             int mcVersion,
             boolean dedicatedServer,
@@ -390,7 +391,21 @@ public final class HostCoreAgent {
             TransformCache cache,
             HostDiagRing diag
         ) {
+            this(mcVersion, false, dedicatedServer, symbols, patches, cache, diag);
+        }
+
+        /** Builds a transformer for the supplied mode, mapping table, patch table, and optional disk cache. */
+        public CoreClassTransformer(
+            int mcVersion,
+            boolean headless,
+            boolean dedicatedServer,
+            SymbolTable symbols,
+            McptPatchReader.PatchTable patches,
+            TransformCache cache,
+            HostDiagRing diag
+        ) {
             Objects.requireNonNull(symbols, "symbols");
+            this.headless = headless;
             this.dedicatedServer = dedicatedServer;
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
@@ -401,6 +416,21 @@ public final class HostCoreAgent {
                 patches != null ? patches : McptPatchReader.PatchTable.EMPTY,
                 this.diag
             );
+        }
+
+        /** Returns {@code true} when this transformer runs in headless mode. */
+        public boolean isHeadless() {
+            return headless;
+        }
+
+        /** Returns {@code true} when this transformer targets a dedicated server. */
+        public boolean isDedicatedServer() {
+            return dedicatedServer;
+        }
+
+        /** Returns the stage-, version-, and mode-scoped {@link TransformCache} key for {@code internalName}. */
+        public String cacheKey(String internalName) {
+            return lowerer.cacheKey(internalName, headless);
         }
 
         /** Returns the compiled {@link McptLowerer} backing this transformer. */
@@ -453,9 +483,7 @@ public final class HostCoreAgent {
                 return null;
             }
             boolean targeted = lowerer.targetsClass(className);
-            String cacheKey = HostCoreRuntime.cacheKey(
-                HostCoreRuntime.CACHE_STAGE_MCPT, false, dedicatedServer, className
-            );
+            String cacheKey = cacheKey(className);
             try {
                 byte[] patched;
                 if (targeted) {
@@ -507,17 +535,39 @@ public final class HostCoreAgent {
      */
     public static final class Mc26PlanTransformer implements ClassFileTransformer {
         private final boolean dedicatedServer;
+        private final boolean headless;
         private final TransformCache cache;
         private final HostDiagRing diag;
         private final AtomicLong transformedCount = new AtomicLong();
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
 
-        /** Creates a transformer for the supplied process mode, optional cache, and diagnostic ring. */
+        /** Creates a transformer for the supplied process mode, optional cache, and diagnostic ring ({@code headless = false}). */
         public Mc26PlanTransformer(boolean dedicatedServer, TransformCache cache, HostDiagRing diag) {
+            this(dedicatedServer, false, cache, diag);
+        }
+
+        /** Creates a transformer for the supplied server/headless mode, optional cache, and diagnostic ring. */
+        public Mc26PlanTransformer(boolean dedicatedServer, boolean headless, TransformCache cache, HostDiagRing diag) {
             this.dedicatedServer = dedicatedServer;
+            this.headless = headless;
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
+        }
+
+        /** Returns {@code true} when this transformer runs in headless mode. */
+        public boolean isHeadless() {
+            return headless;
+        }
+
+        /** Returns {@code true} when this transformer targets a dedicated server. */
+        public boolean isDedicatedServer() {
+            return dedicatedServer;
+        }
+
+        /** Returns the stage- and mode-scoped {@link TransformCache} key for {@code internalName}. */
+        public String cacheKey(String internalName) {
+            return Mc26PatchPlan.cacheKey(internalName, dedicatedServer, headless);
         }
 
         /** Returns the number of distinct 26.1.2 runtime classes targeted by this transformer. */
@@ -559,9 +609,7 @@ public final class HostCoreAgent {
             if (!Mc26PatchPlan.isTargetClass(className, dedicatedServer)) {
                 return null;
             }
-            String cacheKey = HostCoreRuntime.cacheKey(
-                HostCoreRuntime.CACHE_STAGE_MC26, false, dedicatedServer, className
-            );
+            String cacheKey = cacheKey(className);
             try {
                 if (cache != null) {
                     byte[] cached = cache.get(cacheKey, classfileBuffer);
@@ -570,7 +618,7 @@ public final class HostCoreAgent {
                         return cached;
                     }
                 }
-                byte[] patched = Mc26PatchPlan.patchClass(className, classfileBuffer, dedicatedServer);
+                byte[] patched = Mc26PatchPlan.patchClass(className, classfileBuffer, dedicatedServer, headless);
                 if (patched == null) {
                     skippedCount.incrementAndGet();
                     return null;
@@ -698,7 +746,7 @@ public final class HostCoreAgent {
 
             final HostCoreRuntime rtRef = runtime;
             CoreClassTransformer transformer = new CoreClassTransformer(
-                mcVersion, server, runtime.symbolTable(), runtime.patchTable(), mcptCache, runtime.diagnostics()
+                mcVersion, headless, server, runtime.symbolTable(), runtime.patchTable(), mcptCache, runtime.diagnostics()
             );
 
             ClassFileTransformer adapterTransformer = null;
@@ -789,7 +837,7 @@ public final class HostCoreAgent {
                 TransformCache mc26Cache = runtime.openTransformCache(
                     cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
                 );
-                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, mc26Cache, runtime.diagnostics());
+                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, headless, mc26Cache, runtime.diagnostics());
                 adapterTransformer = planTx;
                 runtime.diagnostics().info(
                     "MC26_PLAN_READY",

@@ -9,7 +9,7 @@ import java.nio.ByteBuffer;
  * {@link #loadLibrary(String)} from this class ensures {@code marrow.dll}, {@code libmarrow.dylib},
  * or {@code libmarrow.so} is bound to the exact classloader that declares these native methods.
  *
- * <p>Signatures match the 14 exported {@code Java_com_marrow_bridge_MarrowNative_*} symbols in
+ * <p>Signatures match the 15 exported {@code Java_com_marrow_bridge_MarrowNative_*} symbols in
  * {@code packages/runtime/jni_exports.blood} and {@code packages/engine/sys/c/jni_bridge.c}.
  */
 public final class MarrowNative {
@@ -56,4 +56,5 @@ public final class MarrowNative {
     public static native int mmapClot(int slot, byte[] pathUtf8);
     public static native int reloadMod(int slot, byte[] dllUtf8, byte[] shadowUtf8);
     public static native int setConfig(byte[] keyUtf8, byte[] valUtf8);
+    public static native int setConfigFlags(long flags, byte[] keyUtf8, byte[] valUtf8);
 }

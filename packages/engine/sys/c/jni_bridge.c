@@ -2,7 +2,7 @@
  * Exported as plain C msys_jni_* entrypoints and re-exported under the exact
  * Java_com_marrow_bridge_MarrowNative_* ABI by Blood @export shims in
  * packages/runtime/jni_exports.blood so linkers using -exported_symbols_list
- * and -dead_strip (such as macOS arm64) keep all 14 symbols with no duplicate
+ * and -dead_strip (such as macOS arm64) keep all 15 symbols with no duplicate
  * symbol collisions across PE, ELF, and Mach-O.
  * Resolves marrow_* / blood_* via explicit callback registration or lazy
  * self-module symbol lookup so marrow/sys links standalone with no unresolved symbols. */
@@ -727,10 +727,10 @@ int32_t msys_jni_set_config_flags(
     return rc;
 }
 
-/* Kept strictly ABI-compatible with MarrowNative.setConfig(byte[], byte[]),
- * packages/runtime/jni_exports.blood, and packages/engine/sys/lib.blood, which
- * currently pass 4 arguments without flags. Call msys_jni_set_config_flags()
- * once those three declarations are updated together to forward config flags. */
+/* Kept strictly ABI-compatible with legacy MarrowNative.setConfig(byte[], byte[])
+ * callers (4 arguments, implicit flags=0). New callers use
+ * MarrowNative.setConfigFlags(long, byte[], byte[]), which calls
+ * msys_jni_set_config_flags() directly with the explicit flags bitmask. */
 int32_t msys_jni_set_config(
     uint64_t env_raw, uint64_t cls_raw, uint64_t key_utf8_raw, uint64_t val_utf8_raw
 ) {

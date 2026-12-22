@@ -693,3 +693,68 @@ test "mek_transmitter_quad_count satisfies zero-allocation budget across all kin
     let total = mpb_t_budget_quad_count_sweep()
     assert total == 111_360u64
 }
+test "build_mekanism_mcnt_clot_with_datapack round-trips compact MRC2 and custom MTAG" {
+    // Default companion clot opens via `MrcpView.open_any` as signed 128-byte MRCP v2.
+    let def_clot: Vec<u8> = build_mekanism_mcnt_clot()
+    let def_mrcp: [u8] = pack.section_slice(def_clot.view_of(), pack.SECT_RECIPE_GRAPH)
+    let .Ok(def_v) = craft.MrcpView.open_any(def_mrcp) else { assert false; return }
+    assert !craft.MrcpView.is_compact(def_v)
+    assert craft.MrcpView.recipe_count(def_v) == MEK_RECIPE_COUNT_FULL_TOTAL
+    let def_idx: MekRecipeIndex = MekRecipeIndex.new()
+    let .Some(def_rep) = load_mekanism_clot_into(def_clot.view_of(), mut def_idx) else { assert false; return }
+    assert def_rep.loaded_recipes == MEK_RECIPE_COUNT_FULL_TOTAL && def_rep.dropped_recipes == 0u32
+
+    // Build compact MRC2 (5 recipes) + MTAG (4 custom-registry tags + 1 item tag).
+    let tc: datapack.TagCompiler = datapack.TagCompiler.new()
+    tc.set_oredict_aliases(false)
+    let twarns: Vec<str> = Vec.new<str>()
+    let .Some((k_chem, t_chem)) = datapack.parse_tag_path("data/mekanism/tags/mekanism/chemical/redstone.json") else { assert false; return }
+    assert datapack.TagCompiler.add_json(mut tc, k_chem, t_chem, r#"{"values":["mekanism:redstone"]}"#, mut twarns)
+    let .Some((k_dmg, t_dmg)) = datapack.parse_tag_path("data/mekanism/tags/damage_type/is_preventable_magic.json") else { assert false; return }
+    assert datapack.TagCompiler.add_json(mut tc, k_dmg, t_dmg, r#"{"values":["minecraft:magic"]}"#, mut twarns)
+    let .Some((k_mob, t_mob)) = datapack.parse_tag_path("data/mekanism/tags/mob_effect/speed_up_blacklist.json") else { assert false; return }
+    assert datapack.TagCompiler.add_json(mut tc, k_mob, t_mob, r#"{"values":["minecraft:bad_omen"]}"#, mut twarns)
+    let .Some((k_cmp, t_cmp)) = datapack.parse_tag_path("data/mekanism/tags/data_component_type/config/clearable.json") else { assert false; return }
+    assert datapack.TagCompiler.add_json(mut tc, k_cmp, t_cmp, r#"{"values":["mekanism:side_config"]}"#, mut twarns)
+    let .Some((k_it, t_it)) = datapack.parse_tag_path("data/mekanism/tags/item/colorable/banners.json") else { assert false; return }
+    assert datapack.TagCompiler.add_json(mut tc, k_it, t_it, r#"{"values":["minecraft:white_banner","minecraft:black_banner"]}"#, mut twarns)
+    let mtag: Vec<u8> = datapack.TagCompiler.finish(move tc, mut twarns)
+
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(prim.MC_CODE_1_21_1)
+    let rwarns: Vec<str> = Vec.new<str>()
+    let mods: [u64; 1] = [datapack.id_hash("mekanism")]
+    assert datapack.RecipeCompiler.add_json(mut rc, "mekanism:p/enrich", r#"{"type":"mekanism:enriching","input":{"count":1,"item":"minecraft:gravel"},"output":{"count":1,"id":"minecraft:flint"}}"#, mods, mtag.view_of(), mut rwarns)
+    assert datapack.RecipeCompiler.add_json(mut rc, "mekanism:p/saw", r#"{"type":"mekanism:sawing","input":{"count":1,"item":"minecraft:oak_log"},"main_output":{"count":6,"id":"minecraft:oak_planks"},"secondary_chance":0.25,"secondary_output":{"count":1,"id":"mekanism:sawdust"}}"#, mods, mtag.view_of(), mut rwarns)
+    assert datapack.RecipeCompiler.add_json(mut rc, "mekanism:p/paint", r#"{"type":"mekanism:painting","chemical_input":{"amount":256,"chemical":"mekanism:black"},"item_input":{"type":"neoforge:difference","base":{"tag":"mekanism:colorable/banners"},"count":1,"subtracted":{"item":"minecraft:black_banner"}},"output":{"count":1,"id":"minecraft:black_banner"}}"#, mods, mtag.view_of(), mut rwarns)
+    assert datapack.RecipeCompiler.add_json(mut rc, "mekanism:p/mek_data", r#"{"type":"mekanism:mek_data","pattern":["AA"],"key":{"A":{"item":"mekanism:ingot_osmium"}},"result":{"count":1,"id":"mekanism:steel_casing"}}"#, mods, mtag.view_of(), mut rwarns)
+    assert datapack.RecipeCompiler.add_json(mut rc, "mekanism:p/rotary", r#"{"type":"mekanism:rotary","chemical_input":{"amount":1,"chemical":"mekanism:brine"},"fluid_output":{"amount":1,"id":"mekanism:brine"},"fluid_input":{"amount":1,"fluid":"mekanism:brine"},"chemical_output":{"amount":1,"id":"mekanism:brine"}}"#, mods, mtag.view_of(), mut rwarns)
+    let mrcp: Vec<u8> = datapack.RecipeCompiler.finish_with_tags(move rc, mtag.view_of())
+
+    // Attach compact MRC2 + MTAG with automatic recipe count (`0`).
+    let dp_clot: Vec<u8> = build_mekanism_mcnt_clot_with_datapack(mrcp.view_of(), 0u32, mtag.view_of())
+    assert pack.verify_header(dp_clot.view_of()).is_ok()
+    assert pack.verify_digest(dp_clot.view_of()).is_ok()
+    assert content.verify_header(content.clot_content_defs(dp_clot.view_of())).is_ok()
+    assert pack.section_elem_count(dp_clot.view_of(), pack.SECT_RECIPE_GRAPH) == 5u32
+    assert std.bytes.eq(pack.section_slice(dp_clot.view_of(), pack.SECT_BIN_TABLES), mtag.view_of())
+
+    let idx: MekRecipeIndex = MekRecipeIndex.new()
+    let .Some(rep) = load_mekanism_clot_into(dp_clot.view_of(), mut idx) else { assert false; return }
+    assert rep.is_compact && rep.loaded_recipes == 5u32 && rep.dropped_recipes == 0u32
+    assert idx.total_tags_loaded == 5u32 && idx.custom_tags_loaded == 4u32
+    assert idx.chemical_tag_has("mekanism:redstone", "mekanism:redstone")
+    assert idx.custom_tag_has("minecraft:damage_type", "mekanism:is_preventable_magic", "minecraft:magic")
+    assert idx.custom_tag_has("minecraft:mob_effect", "mekanism:speed_up_blacklist", "minecraft:bad_omen")
+    assert idx.custom_tag_has("minecraft:data_component_type", "mekanism:config/clearable", "mekanism:side_config")
+
+    // `build_mekanism_mcnt_clot_with_recipes` attaches MRC2 only.
+    let rec_only: Vec<u8> = build_mekanism_mcnt_clot_with_recipes(mrcp.view_of(), 0u32)
+    assert pack.section_slice(rec_only.view_of(), pack.SECT_BIN_TABLES).len() == 0u64
+    assert pack.section_elem_count(rec_only.view_of(), pack.SECT_RECIPE_GRAPH) == 5u32
+
+    // Corrupt `.clot` header and corrupt embedded `MRC2` fail cleanly.
+    let bad_idx: MekRecipeIndex = MekRecipeIndex.new()
+    assert load_mekanism_clot_into([0u8; 32], mut bad_idx).is_none()
+    let bad_rec_clot: Vec<u8> = build_mekanism_mcnt_clot_with_recipes([0u8; 16], 1u32)
+    assert load_mekanism_clot_into(bad_rec_clot.view_of(), mut bad_idx).is_none()
+}

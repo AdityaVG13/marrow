@@ -5,6 +5,7 @@ import com.marrow.bridge.VesselRuntime;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +23,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
+import java.util.function.Supplier;
 
 /**
  * Unified lifecycle manager for all Marrow {@code hostcore} components across
@@ -81,6 +83,12 @@ public final class HostCoreRuntime {
     /** Fixed 16-byte payload header length for {@link HostAbi#CMD_COMPONENT_INTERN}. */
     public static final int CMD_COMPONENT_INTERN_HEADER_BYTES = 16;
 
+    /** Fixed 16-byte payload length for {@link HostAbi#CMD_OPEN_SCREEN}: player:u16, screen:u16, dim:i32, pos64:u64. */
+    public static final int CMD_OPEN_SCREEN_BYTES = 16;
+
+    /** Flag bit on {@link HostAbi#CMD_OPEN_SCREEN} selecting open ({@code 1}) vs close ({@code 0}). */
+    public static final int OPEN_SCREEN_FLAG_OPEN = 1 << 0;
+
     /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
     public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
 
@@ -129,6 +137,17 @@ public final class HostCoreRuntime {
 
     /** Observer receiving host-executed client-domain commands. */
     public interface ClientCommandListener {
+        /**
+         * Called when a validated {@link HostAbi#CMD_OPEN_SCREEN} command arrives on {@code clientCmd}.
+         *
+         * @param player   unsigned 16-bit player index from payload bytes {@code 0..1}.
+         * @param screenId unsigned 16-bit screen identifier from payload bytes {@code 2..3}.
+         * @param dim      signed 32-bit dimension identifier from payload bytes {@code 4..7}.
+         * @param pos64    64-bit packed block position from payload bytes {@code 8..15}.
+         * @param open     {@code true} when opening ({@code (flags & 1) != 0}), {@code false} when closing.
+         */
+        default void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {}
+
         /**
          * Called for client-domain commands not handled internally by {@link HostCoreRuntime}.
          * Return {@code true} if handled.
@@ -218,8 +237,19 @@ public final class HostCoreRuntime {
     private volatile PlayerInvSync.ItemMaxStackResolver itemMaxStackResolverOverride;
     private volatile ServerCommandListener serverCommandListener;
     private volatile ClientCommandListener clientCommandListener;
+    private final Object soundPlayerLock = new Object();
     private volatile SoundCommandQueue.SoundPlayer soundPlayer;
+    private volatile SoundCommandQueue.MinecraftSoundDispatcher ownedDefaultSoundDispatcher;
+    private volatile boolean defaultSoundBindAttempted;
+    private volatile boolean defaultSoundBoundWithMc;
+    private volatile Object lastClientInstance;
     private volatile Object bridgeAdapter;
+
+    private volatile int activeScreenPlayer;
+    private volatile int activeScreenId;
+    private volatile int activeScreenDim;
+    private volatile long activeScreenPos64;
+    private volatile boolean activeScreenOpen;
 
     private final PlayerInvSync.ItemMaxStackResolver effectiveMaxStackResolver =
         new PlayerInvSync.ItemMaxStackResolver() {
@@ -353,7 +383,7 @@ public final class HostCoreRuntime {
         this.worldIdMap17 = new WorldIdMap17();
         this.inputNormalizer = new InputDpiNormalizer();
         this.renderFrameSync = new RenderFrameSync();
-        this.soundQueue = new SoundCommandQueue();
+        this.soundQueue = new SoundCommandQueue(this.diagRing);
         this.startupDeduplicator = new VesselAotRuntime.StartupDeduplicator();
         this.virtualPack = new VirtualPackV2(mcVersion);
         if (mcVersion == HostAbi.MC_1_7_10) {
@@ -476,7 +506,49 @@ public final class HostCoreRuntime {
 
     /** Sets the sound player invoked when draining {@link SoundCommandQueue} on client ticks. */
     public void setSoundPlayer(SoundCommandQueue.SoundPlayer player) {
-        this.soundPlayer = player;
+        SoundCommandQueue.MinecraftSoundDispatcher toShutdown = null;
+        synchronized (soundPlayerLock) {
+            SoundCommandQueue.SoundPlayer prev = this.soundPlayer;
+            this.soundPlayer = player;
+            if (ownedDefaultSoundDispatcher != null
+                && player != ownedDefaultSoundDispatcher
+                && prev == ownedDefaultSoundDispatcher) {
+                toShutdown = ownedDefaultSoundDispatcher;
+                ownedDefaultSoundDispatcher = null;
+                defaultSoundBindAttempted = false;
+                defaultSoundBoundWithMc = false;
+            }
+            if (player instanceof SoundCommandQueue.SoundDispatcher) {
+                soundQueue.setDispatcher((SoundCommandQueue.SoundDispatcher) player);
+            } else if (prev != null && soundQueue.getDispatcher() == prev) {
+                soundQueue.setDispatcher(null);
+            }
+        }
+        if (toShutdown != null) {
+            shutdownSoundDispatcherSafely(toShutdown);
+        }
+    }
+
+    /**
+     * Installs {@code player} as the active sound player only when none is currently set.
+     *
+     * @return {@code true} if {@code player} was installed, {@code false} if a player is already
+     *         installed or {@code player} is {@code null}.
+     */
+    public boolean setDefaultSoundPlayerIfUnset(SoundCommandQueue.SoundPlayer player) {
+        if (player == null) {
+            return false;
+        }
+        synchronized (soundPlayerLock) {
+            if (this.soundPlayer != null) {
+                return false;
+            }
+            this.soundPlayer = player;
+            if (player instanceof SoundCommandQueue.SoundDispatcher) {
+                soundQueue.setDispatcher((SoundCommandQueue.SoundDispatcher) player);
+            }
+            return true;
+        }
     }
 
     /**
@@ -870,6 +942,7 @@ public final class HostCoreRuntime {
         if (mvmapRaw == null || mvmapRaw.length == 0) {
             SymbolTable fallback = defaultSymbolTable(mcVersion);
             this.symbolTable = fallback;
+            resetOwnedDefaultSoundDispatcher();
             if (!fallback.isIdentityMode()) {
                 diagRing.warn(
                     "MVMAP_EMPTY",
@@ -881,6 +954,7 @@ public final class HostCoreRuntime {
         try {
             SymbolTable parsed = SymbolTable.parse(mvmapRaw);
             this.symbolTable = parsed;
+            resetOwnedDefaultSoundDispatcher();
             if (parsed.mcCode() != mcVersion) {
                 diagRing.warn(
                     "MVMAP_MC_MISMATCH",
@@ -1277,6 +1351,9 @@ public final class HostCoreRuntime {
 
     /** Runs one fixed-rate client game tick on the client thread. */
     public int onClientTick(Object mc, int versionTag) {
+        if (mc != null) {
+            this.lastClientInstance = mc;
+        }
         clientTickCount++;
         hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_CLIENT_TICK);
@@ -1289,7 +1366,7 @@ public final class HostCoreRuntime {
             syncHooksMask();
         }
         drainClientCommands();
-        drainSoundQueueIfPlayerAttached();
+        drainSoundQueueIfPlayerAttached(mc);
         drainNativeDiag();
         return out;
     }
@@ -1322,6 +1399,9 @@ public final class HostCoreRuntime {
 
     /** Runs the start-of-frame render hook on the client/render thread. */
     public int onFrameBegin(Object mc) {
+        if (mc != null) {
+            this.lastClientInstance = mc;
+        }
         inputNormalizer.beginFrame();
         long frameIdx = frameCount + 1L;
         frameCount = frameIdx;
@@ -1332,7 +1412,7 @@ public final class HostCoreRuntime {
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
         syncClientOutputs(out);
         drainClientCommands();
-        drainSoundQueueIfPlayerAttached();
+        drainSoundQueueIfPlayerAttached(mc);
         return out;
     }
 
@@ -1553,6 +1633,11 @@ public final class HostCoreRuntime {
         startupDeduplicator.endReload();
         vesselReloadActive = false;
         BridgeAdapter.endVesselReload();
+        SoundCommandQueue.MinecraftSoundDispatcher dispatcher = ownedDefaultSoundDispatcher;
+        if (dispatcher != null) {
+            dispatcher.indexVirtualPack(virtualPack);
+            dispatcher.refreshMinecraftSoundIndex();
+        }
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -1588,6 +1673,27 @@ public final class HostCoreRuntime {
         activeHooksMask = 0L;
         hudActive = false;
         lastHudPollNanos = 0L;
+        activeScreenOpen = false;
+        activeScreenPlayer = 0;
+        activeScreenId = 0;
+        activeScreenDim = 0;
+        activeScreenPos64 = 0L;
+        lastClientInstance = null;
+        SoundCommandQueue.MinecraftSoundDispatcher extraOwned;
+        synchronized (soundPlayerLock) {
+            extraOwned = ownedDefaultSoundDispatcher;
+            ownedDefaultSoundDispatcher = null;
+            defaultSoundBindAttempted = false;
+            defaultSoundBoundWithMc = false;
+            if (extraOwned != null && soundPlayer == extraOwned) {
+                soundPlayer = null;
+            }
+        }
+        SoundCommandQueue.SoundDispatcher queueDispatcher = soundQueue.getDispatcher();
+        soundQueue.shutdown();
+        if (extraOwned != null && extraOwned != queueDispatcher) {
+            shutdownSoundDispatcherSafely(extraOwned);
+        }
         drainNativeDiag();
         if (bridgeInstalled) {
             uninstallFromBridge();
@@ -1905,6 +2011,9 @@ public final class HostCoreRuntime {
                         );
                     }
                     break;
+                case HostAbi.CMD_OPEN_SCREEN:
+                    handleOpenScreenCommand(flags, buf, payloadOff, payloadLen);
+                    break;
                 case HostAbi.CMD_SET_PLAYER_SLOT:
                 case HostAbi.CMD_SET_CARRIED:
                 case HostAbi.CMD_DROP_ITEM:
@@ -1934,10 +2043,150 @@ public final class HostCoreRuntime {
         }
     }
 
-    private void drainSoundQueueIfPlayerAttached() {
+    private void handleOpenScreenCommand(int flags, byte[] buf, int off, int len) {
+        if (len < CMD_OPEN_SCREEN_BYTES) {
+            diagRing.warn(
+                "CMD_SHORT_PAYLOAD",
+                "CMD_OPEN_SCREEN payload=" + len + " < min=" + CMD_OPEN_SCREEN_BYTES
+            );
+            return;
+        }
+        int player = readU16Le(buf, off);
+        int screenId = readU16Le(buf, off + 2);
+        int dim = Xxh64.le32(buf, off + 4);
+        long pos64 = Xxh64.le64(buf, off + 8);
+        boolean open = (flags & OPEN_SCREEN_FLAG_OPEN) != 0;
+        if (open) {
+            this.activeScreenPlayer = player;
+            this.activeScreenId = screenId;
+            this.activeScreenDim = dim;
+            this.activeScreenPos64 = pos64;
+            this.activeScreenOpen = true;
+        } else {
+            this.activeScreenOpen = false;
+            this.activeScreenPlayer = 0;
+            this.activeScreenId = 0;
+            this.activeScreenDim = 0;
+            this.activeScreenPos64 = 0L;
+        }
+        ClientCommandListener listener = clientCommandListener;
+        if (listener != null) {
+            listener.onOpenScreen(player, screenId, dim, pos64, open);
+            // Also forward to legacy onClientCommand handlers that predate onOpenScreen.
+            listener.onClientCommand(HostAbi.CMD_OPEN_SCREEN, flags, buf, off, len);
+        }
+    }
+
+    private void drainSoundQueueIfPlayerAttached(Object mc) {
+        if (soundQueue.isEmpty()) {
+            return;
+        }
         SoundCommandQueue.SoundPlayer player = soundPlayer;
-        if (player != null && !soundQueue.isEmpty()) {
+        if (player == null
+            || (mc != null && player == ownedDefaultSoundDispatcher && !defaultSoundBoundWithMc)) {
+            player = resolveOrBindDefaultSoundPlayer(mc);
+        }
+        if (player != null) {
             soundQueue.drain(player);
+        }
+    }
+
+    private SoundCommandQueue.SoundPlayer resolveOrBindDefaultSoundPlayer(Object mc) {
+        SoundCommandQueue.MinecraftSoundDispatcher toShutdown = null;
+        SoundCommandQueue.SoundPlayer resolved;
+        synchronized (soundPlayerLock) {
+            if (dedicatedServer || shutdownDone) {
+                return soundPlayer;
+            }
+            SoundCommandQueue.SoundPlayer current = this.soundPlayer;
+            boolean upgradingPlaceholder = mc != null
+                && current != null
+                && current == ownedDefaultSoundDispatcher
+                && !defaultSoundBoundWithMc;
+            if (current != null && !upgradingPlaceholder) {
+                return current;
+            }
+            if (!upgradingPlaceholder) {
+                SoundCommandQueue.SoundDispatcher existing = soundQueue.getDispatcher();
+                if (existing != null) {
+                    this.soundPlayer = existing;
+                    return existing;
+                }
+                if (defaultSoundBindAttempted) {
+                    return null;
+                }
+            }
+            defaultSoundBindAttempted = true;
+            if (upgradingPlaceholder) {
+                toShutdown = ownedDefaultSoundDispatcher;
+                ownedDefaultSoundDispatcher = null;
+                if (soundQueue.getDispatcher() == toShutdown) {
+                    soundQueue.setDispatcher(null);
+                }
+                this.soundPlayer = null;
+            }
+            Object mcRef = mc != null ? mc : lastClientInstance;
+            ClassLoader cl = mcRef != null && mcRef.getClass().getClassLoader() != null
+                ? mcRef.getClass().getClassLoader()
+                : resolveDefaultSoundClassLoader();
+            Supplier<Object> mcSupplier = mcRef != null
+                ? new Supplier<Object>() {
+                    @Override
+                    public Object get() {
+                        return lastClientInstance;
+                    }
+                }
+                : null;
+            SoundCommandQueue.MinecraftSoundDispatcher bound =
+                SoundCommandQueue.MinecraftSoundDispatcher.bind(
+                    symbolTable, cl, MethodHandles.publicLookup(), mcSupplier, virtualPack, null, diagRing
+                );
+            ownedDefaultSoundDispatcher = bound;
+            defaultSoundBoundWithMc = (mcRef != null);
+            soundQueue.setDispatcher(bound);
+            this.soundPlayer = bound;
+            resolved = bound;
+        }
+        if (toShutdown != null) {
+            shutdownSoundDispatcherSafely(toShutdown);
+        }
+        return resolved;
+    }
+
+    private void resetOwnedDefaultSoundDispatcher() {
+        SoundCommandQueue.MinecraftSoundDispatcher toShutdown = null;
+        synchronized (soundPlayerLock) {
+            if (ownedDefaultSoundDispatcher != null) {
+                toShutdown = ownedDefaultSoundDispatcher;
+                ownedDefaultSoundDispatcher = null;
+                if (this.soundPlayer == toShutdown) {
+                    this.soundPlayer = null;
+                }
+                if (soundQueue.getDispatcher() == toShutdown) {
+                    soundQueue.setDispatcher(null);
+                }
+            }
+            defaultSoundBindAttempted = false;
+            defaultSoundBoundWithMc = false;
+        }
+        if (toShutdown != null) {
+            shutdownSoundDispatcherSafely(toShutdown);
+        }
+    }
+
+    private static ClassLoader resolveDefaultSoundClassLoader() {
+        ClassLoader ctx = Thread.currentThread().getContextClassLoader();
+        return ctx != null ? ctx : HostCoreRuntime.class.getClassLoader();
+    }
+
+    private void shutdownSoundDispatcherSafely(SoundCommandQueue.SoundDispatcher dispatcher) {
+        try {
+            dispatcher.shutdown();
+        } catch (Throwable t) {
+            diagRing.error("SOUND_SHUTDOWN_FAIL", "Default sound dispatcher shutdown threw: " + t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
         }
     }
 
@@ -2170,6 +2419,16 @@ public final class HostCoreRuntime {
         return out;
     }
 
+    /** Encodes one 16-byte {@link HostAbi#CMD_OPEN_SCREEN} payload: player:u16, screen:u16, dim:i32, pos64:u64. */
+    public static byte[] encodeOpenScreenPayload(int player, int screenId, int dim, long pos64) {
+        byte[] out = new byte[CMD_OPEN_SCREEN_BYTES];
+        putU16Le(out, 0, player);
+        putU16Le(out, 2, screenId);
+        Xxh64.putLe32(out, 4, dim);
+        putLe64(out, 8, pos64);
+        return out;
+    }
+
     /** Encodes one 16-byte header + canonical component bytes for {@link HostAbi#CMD_COMPONENT_INTERN}. */
     public static byte[] encodeComponentInternPayload(int metaId, int codecFlags, byte[] canonical) {
         int len = canonical == null ? 0 : canonical.length;
@@ -2264,6 +2523,12 @@ public final class HostCoreRuntime {
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }
     public SoundCommandQueue soundQueue() { return soundQueue; }
+    public SoundCommandQueue.SoundPlayer soundPlayer() { return soundPlayer; }
+    public int activeScreenPlayer() { return activeScreenPlayer; }
+    public int activeScreenId() { return activeScreenId; }
+    public int activeScreenDim() { return activeScreenDim; }
+    public long activeScreenPos64() { return activeScreenPos64; }
+    public boolean isActiveScreenOpen() { return activeScreenOpen; }
     public VesselAotRuntime.StartupDeduplicator startupDeduplicator() { return startupDeduplicator; }
     public VirtualPackV2 getVirtualPack() { return virtualPack; }
     public ProxyBlockFactory.StatePropTable blockStateProps() { return blockStateProps; }

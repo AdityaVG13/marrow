@@ -780,3 +780,222 @@ test "transition capture flag arms on idle 0 to N, N to M, and N to 0 animated s
     select_pack_logical(mut st, 2u32, true, false)
     assert st.active_pack == 2u32 && !st.transition.active && !st.trans_needs_capture
 }
+
+priv fn assert_snapshot_empty(snap: BloodstreamLiveSnapshot) {
+    assert !snap.present
+    assert !snap.initialized
+    assert !snap.drawer_open
+    assert !snap.prev_key_b
+    assert !snap.prev_key_esc
+    assert snap.last_view_w == 0u32
+    assert snap.last_view_h == 0u32
+    assert snap.last_tick == 0u64
+    assert snap.frame_count == 0u64
+    assert snap.world_posts == 0u64
+}
+
+priv fn assert_v2_box_fail_closed(handle: u64) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    assert_snapshot_empty(live_box_snapshot(handle))
+    assert !init_v2_box(handle)
+    assert !resize_v2_box(handle)
+    assert !frame_begin_v2_box(handle)
+    assert world_post_v2_box(handle) == 0u64
+    assert client_tick_v2_box(handle) == 0u64
+    assert !hud_2d_v2_box(handle)
+    assert !shutdown_v2_box(handle)
+    assert !reset_live_box(handle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_box_budget_frame_begin(handle: u64) -> bool needs { marrow.Core, marrow.Input } {
+    frame_begin_v2_box(handle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_box_budget_world_post(handle: u64) -> u64 needs { marrow.Core } {
+    world_post_v2_box(handle)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_box_budget_client_tick(handle: u64) -> u64 needs { marrow.Core, marrow.Input } {
+    client_tick_v2_box(handle)
+}
+
+test "v2_box lifecycle, drawer edge toggle, hud surfaces, isolation, and reset" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 42u64
+        s.dt = 0.016f32
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+
+    let h: u64 = live_box_new()
+    assert h != 0u64
+
+    let s0: BloodstreamLiveSnapshot = live_box_snapshot(h)
+    assert s0.present && !s0.initialized && !s0.drawer_open
+    assert !s0.prev_key_b && !s0.prev_key_esc
+    assert s0.last_view_w == 0u32 && s0.last_view_h == 0u32
+    assert s0.last_tick == 0u64 && s0.frame_count == 0u64 && s0.world_posts == 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        assert init_v2_box(h)
+        let s_init: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_init.present && s_init.initialized && s_init.last_tick == 42u64 && !s_init.drawer_open
+
+        assert resize_v2_box(h)
+        let s_r0: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_r0.last_view_w == 1280u32 && s_r0.last_view_h == 720u32
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 854i32
+            s.viewport_h = 480i32
+        })
+        assert resize_v2_box(h)
+        let s_r1: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_r1.last_view_w == 854u32 && s_r1.last_view_h == 480u32
+
+        assert bs_v2_box_budget_frame_begin(h)
+        assert bs_v2_box_budget_frame_begin(h)
+        assert bs_v2_box_budget_world_post(h) == 1u64
+        assert bs_v2_box_budget_world_post(h) == 2u64
+
+        // HUD does not emit surfaces while the drawer is closed.
+        assert hud_2d_v2_box(h)
+        let closed_surfaces: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(
+            sim,
+            |mut s: marrow.SimState| -> u64 { s.surfaces.len() },
+        )
+        assert closed_surfaces == 0u64
+
+        // Idle tick keeps drawer closed and tracks frame counter.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 43u64
+        })
+        assert bs_v2_box_budget_client_tick(h) == 43u64
+        let s_t0: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert !s_t0.drawer_open && !s_t0.prev_key_b && s_t0.last_tick == 43u64
+
+        // Rising edge on KEY_B opens the drawer; holding KEY_B does not double-toggle.
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 44u64
+        })
+        assert bs_v2_box_budget_client_tick(h) == 44u64
+        let s_t1: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_t1.drawer_open && s_t1.prev_key_b && !s_t1.prev_key_esc && s_t1.last_tick == 44u64
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 45u64
+        })
+        assert bs_v2_box_budget_client_tick(h) == 45u64
+        assert live_box_snapshot(h).drawer_open
+
+        // HUD emits sharp integer-grid surfaces once the drawer is open.
+        assert hud_2d_v2_box(h)
+        let open_hud_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(
+            sim,
+            |mut s: marrow.SimState| -> bool {
+                if s.surfaces.len() < 2u64 {
+                    return false
+                }
+                let i: u64 = 0u64
+                while i < s.surfaces.len() {
+                    let (_l, r, style) = s.surfaces[i]
+                    if style.radius_px != 0u8
+                        || r.x != std.f32.floor(r.x)
+                        || r.y != std.f32.floor(r.y)
+                        || r.w != std.f32.floor(r.w)
+                        || r.h != std.f32.floor(r.h)
+                    {
+                        return false
+                    }
+                    i += 1u64
+                }
+                true
+            },
+        )
+        assert open_hud_ok
+
+        // KEY_ESCAPE dismisses an open drawer without double-toggling on hold.
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 46u64
+        })
+        assert bs_v2_box_budget_client_tick(h) == 46u64
+        let s_t2: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert !s_t2.drawer_open && !s_t2.prev_key_b && s_t2.prev_key_esc && s_t2.last_tick == 46u64
+
+        // Second box stays completely isolated from `h`.
+        let h_other: u64 = live_box_new()
+        assert h_other != 0u64 && h_other != h
+        assert world_post_v2_box(h_other) == 1u64
+        assert live_box_snapshot(h_other).world_posts == 1u64
+        assert !live_box_snapshot(h_other).initialized
+        assert live_box_snapshot(h).world_posts == 2u64
+        assert reset_live_box(h_other)
+
+        // Re-open via KEY_B, then verify shutdown closes drawer and clears initialized.
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.frame = 47u64
+        })
+        assert bs_v2_box_budget_client_tick(h) == 47u64
+        assert live_box_snapshot(h).drawer_open
+
+        assert shutdown_v2_box(h)
+        let s_end: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_end.present && !s_end.initialized && !s_end.drawer_open
+        assert s_end.frame_count == 2u64 && s_end.world_posts == 2u64 && s_end.last_tick == 47u64
+    }
+
+    assert reset_live_box(h)
+    assert !reset_live_box(h)
+}
+
+test "v2_box zero, invalid, busy, and dropped handles fail closed without leaks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        // Zero and bogus handles fail closed without panicking.
+        assert_v2_box_fail_closed(0u64)
+        assert_v2_box_fail_closed(0x00000000deadbeefu64)
+        assert_v2_box_fail_closed(std.u64.MAX)
+
+        // Busy handle fails closed while claimed, then resumes once returned.
+        let h: u64 = live_box_new()
+        assert h != 0u64
+        assert init_v2_box(h)
+        assert frame_begin_v2_box(h)
+        match std.hot.try_box_claim<BloodstreamV2State>(h) {
+            .Claimed { value } => {
+                assert_v2_box_fail_closed(h)
+                let put_err: Option<BloodstreamV2State> = std.hot.try_box_put<BloodstreamV2State>(h, move value)
+                assert put_err is .None
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        let s_back: BloodstreamLiveSnapshot = live_box_snapshot(h)
+        assert s_back.present && s_back.initialized && s_back.frame_count == 1u64
+
+        // Dropped handle becomes stale and fails closed across every entrypoint.
+        assert reset_live_box(h)
+        assert_v2_box_fail_closed(h)
+
+        // Re-allocating after drop yields a distinct generation handle with clean state.
+        let h2: u64 = live_box_new()
+        assert h2 != 0u64 && h2 != h
+        let s_new: BloodstreamLiveSnapshot = live_box_snapshot(h2)
+        assert s_new.present && !s_new.initialized && s_new.frame_count == 0u64 && s_new.world_posts == 0u64
+        assert_v2_box_fail_closed(h)
+        assert reset_live_box(h2)
+        assert_v2_box_fail_closed(h2)
+    }
+}

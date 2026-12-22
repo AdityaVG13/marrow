@@ -11,7 +11,6 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Java 8..21 {@link NativeBackend} backed by {@link MarrowNative} JNI forwarders and
@@ -111,7 +110,6 @@ public final class JniNativeBackend implements NativeBackend {
     }
 
     private final List<JniOffHeapRegion> allocations = new ArrayList<JniOffHeapRegion>();
-    private final AtomicBoolean warnedConfigFlags = new AtomicBoolean();
     private volatile boolean bound;
     private volatile long fallbackFenceWord;
 
@@ -281,18 +279,11 @@ public final class JniNativeBackend implements NativeBackend {
         if (!isBound() || key == null || key.isEmpty()) {
             return -1;
         }
-        if (flags != 0L && warnedConfigFlags.compareAndSet(false, true)) {
-            System.err.println(
-                "[Marrow] JNI setConfig currently forwards flags=0 (non-zero flags=0x"
-                    + Long.toHexString(flags)
-                    + " await setConfigFlags export in packages/runtime/jni_exports.blood)"
-            );
-        }
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
         byte[] valBytes = (val == null || val.isEmpty())
             ? EMPTY_BYTES
             : val.getBytes(StandardCharsets.UTF_8);
-        return MarrowNative.setConfig(keyBytes, valBytes);
+        return MarrowNative.setConfigFlags(flags, keyBytes, valBytes);
     }
 
     @Override

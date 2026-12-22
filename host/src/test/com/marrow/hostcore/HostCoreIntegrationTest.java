@@ -20,6 +20,7 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -95,6 +96,10 @@ public final class HostCoreIntegrationTest {
             testHostFlagsAndCapsComposition(tmpRoot);
             testTransformCacheKeySeparation(tmpRoot);
             testBlockEventDimensionIsolation(tmpRoot);
+            testCmdOpenScreenRoutingAndValidation(tmpRoot);
+            testCreativeTabBridgeAbsentAndInsertion(tmpRoot);
+            testSoundPlayerDefaultFallback(tmpRoot);
+            testAgentTransformerCacheKeyUniqueness(tmpRoot);
             System.out.println("[HostCoreIntegrationTest] ALL PASS (" + checks + " checks)");
         } finally {
             deleteRecursive(tmpRoot);
@@ -870,6 +875,8 @@ public final class HostCoreIntegrationTest {
             check(adapterTx instanceof Mc17PatchPlan.PlanTransformer,
                 "Boot.install registers Mc17PatchPlan.PlanTransformer");
             check(coreTx != null, "Boot.install registers CoreClassTransformer");
+            check(coreTx.isHeadless(), "Boot.install propagates headless=true to CoreClassTransformer");
+            check(coreTx.isDedicatedServer(), "Boot.install propagates server=true to CoreClassTransformer");
             checkEq(2, added.size(), "Boot.install registers plan and core transformers");
             check(added.get(0) == adapterTx, "Mc17PatchPlan.PlanTransformer registered before CoreClassTransformer");
             check(added.get(1) == coreTx, "CoreClassTransformer registered second");
@@ -1292,9 +1299,728 @@ public final class HostCoreIntegrationTest {
         rtSrv.shutdown();
     }
 
+    private static void testCmdOpenScreenRoutingAndValidation(Path tmp) {
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("screen"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            check(!rt.isActiveScreenOpen(), "initial activeScreenOpen false");
+            checkEq(0, rt.activeScreenPlayer(), "initial activeScreenPlayer 0");
+            checkEq(0, rt.activeScreenId(), "initial activeScreenId 0");
+            checkEq(0, rt.activeScreenDim(), "initial activeScreenDim 0");
+            checkEq(0L, rt.activeScreenPos64(), "initial activeScreenPos64 0");
+
+            final List<String> events = new ArrayList<String>();
+            final AtomicInteger legacyCalls = new AtomicInteger();
+            rt.setClientCommandListener(new HostCoreRuntime.ClientCommandListener() {
+                @Override
+                public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
+                    events.add(player + ":" + screenId + ":" + dim + ":" + pos64 + ":" + open);
+                }
+
+                @Override
+                public boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                    if (opcode == HostAbi.CMD_OPEN_SCREEN) {
+                        legacyCalls.incrementAndGet();
+                    }
+                    return false;
+                }
+            });
+
+            // 1. Open screen with flags bit 0 = 1.
+            long pos1 = WorldEventGate.packBlockPos(-100, 64, 512);
+            byte[] open1 = HostCoreRuntime.encodeOpenScreenPayload(42, 0x1234, -1, pos1);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN, open1, 0, open1.length)),
+                "push open screen 1");
+            checkEq(1, rt.drainClientCommands(), "drained 1 open screen cmd");
+            check(rt.isActiveScreenOpen(), "activeScreenOpen true after open");
+            checkEq(42, rt.activeScreenPlayer(), "activeScreenPlayer == 42");
+            checkEq(0x1234, rt.activeScreenId(), "activeScreenId == 0x1234");
+            checkEq(-1, rt.activeScreenDim(), "activeScreenDim == -1");
+            checkEq(pos1, rt.activeScreenPos64(), "activeScreenPos64 matches");
+            checkEq(1, events.size(), "onOpenScreen fired once");
+            checkEq("42:4660:-1:" + pos1 + ":true", events.get(0), "onOpenScreen open payload matches");
+            checkEq(1, legacyCalls.get(), "legacy onClientCommand still forwarded");
+            check(!hasDiagCode(rt.diagnostics(), "CMD_CLIENT_UNHANDLED"),
+                "CMD_OPEN_SCREEN does not emit CMD_CLIENT_UNHANDLED");
+
+            // 2. Unsigned u16 high bits + extra flag bits (bit 0 still 1 -> open).
+            long pos2 = 0xCAFEBABE12345678L;
+            byte[] open2 = HostCoreRuntime.encodeOpenScreenPayload(0xFFFF, 0xBEEF, 1, pos2);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 0x0003, open2, 0, open2.length)), "push open screen u16 max");
+            checkEq(1, rt.drainClientCommands(), "drained u16 max open");
+            check(rt.isActiveScreenOpen(), "still open");
+            checkEq(65535, rt.activeScreenPlayer(), "player decoded unsigned u16");
+            checkEq(48879, rt.activeScreenId(), "screen decoded unsigned u16");
+            checkEq(1, rt.activeScreenDim(), "dim == 1");
+            checkEq(pos2, rt.activeScreenPos64(), "pos64 full 64-bit preserved");
+            checkEq("65535:48879:1:" + pos2 + ":true", events.get(1), "onOpenScreen u16 max event");
+
+            // 3. Malformed short payloads (< 16 B) and declared-length overrun are rejected without mutating state.
+            int[] badLens = { 0, 1, 4, 15 };
+            for (int i = 0; i < badLens.length; i++) {
+                byte[] shortPayload = new byte[badLens[i]];
+                check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                    HostAbi.CMD_OPEN_SCREEN, 0, shortPayload, 0, shortPayload.length)),
+                    "push short len=" + badLens[i]);
+            }
+            byte[] truncated = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 0, new byte[16], 0, 16);
+            byte[] truncatedSlice = Arrays.copyOf(truncated, 16); // header declares 16, only 8 follow
+            check(rt.rings().clientCmd.tryPush(truncatedSlice), "push declared overrun");
+            checkEq(5, rt.drainClientCommands(), "drained 5 malformed records");
+            checkEq(2, events.size(), "malformed records did not fire onOpenScreen");
+            check(rt.isActiveScreenOpen(), "malformed records did not close active screen");
+            checkEq(48879, rt.activeScreenId(), "malformed records kept activeScreenId");
+            check(hasDiagCode(rt.diagnostics(), "CMD_SHORT_PAYLOAD"), "diag CMD_SHORT_PAYLOAD recorded");
+            check(hasDiagCode(rt.diagnostics(), "CMD_BAD_LENGTH"), "diag CMD_BAD_LENGTH recorded");
+
+            // 4. Close screen with flags = 0.
+            byte[] close1 = HostCoreRuntime.encodeOpenScreenPayload(42, 0, 0, 0L);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 0, close1, 0, close1.length)), "push close screen");
+            checkEq(1, rt.drainClientCommands(), "drained close screen");
+            check(!rt.isActiveScreenOpen(), "activeScreenOpen false after close");
+            checkEq(0, rt.activeScreenPlayer(), "activeScreenPlayer cleared on close");
+            checkEq(0, rt.activeScreenId(), "activeScreenId cleared on close");
+            checkEq(0, rt.activeScreenDim(), "activeScreenDim cleared on close");
+            checkEq(0L, rt.activeScreenPos64(), "activeScreenPos64 cleared on close");
+            checkEq("42:0:0:0:false", events.get(2), "onOpenScreen close event");
+
+            // 5. Close with non-zero higher flag bits (bit 0 = 0 -> close).
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 1, open1, 0, open1.length)), "re-open screen");
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 0x0002, open1, 0, open1.length)), "close with flag bit 1 only");
+            checkEq(2, rt.drainClientCommands(), "drained reopen + close");
+            check(!rt.isActiveScreenOpen(), "bit 0 = 0 closes even when bit 1 set");
+            checkEq("42:4660:-1:" + pos1 + ":false", events.get(4), "close preserves decoded wire args for listener");
+
+            // 6. Works with null listener and clears state on shutdown.
+            rt.setClientCommandListener(null);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 1, open1, 0, open1.length)), "open without listener");
+            checkEq(1, rt.drainClientCommands(), "drained open without listener");
+            check(rt.isActiveScreenOpen() && rt.activeScreenId() == 0x1234, "state updated with null listener");
+        } finally {
+            rt.shutdown();
+        }
+        check(!rt.isActiveScreenOpen() && rt.activeScreenId() == 0, "shutdown resets active screen state");
+    }
+
+    // Fake Minecraft 1.21.1 / 26.1.2 Creative tab hierarchy (mapped via SymbolTable, zero hardcoded obfuscated names).
+    public static final class FakeCreativeModern {
+        public interface FakeItemLike {}
+        public static class FakeItem implements FakeItemLike {
+            public final String name;
+            public final int marrowDefId;
+            public FakeItem(String name, int defId) { this.name = name; this.marrowDefId = defId; }
+            public FakeStack defaultStack() { return new FakeStack(this); }
+        }
+        public static final class FakeBlockItem extends FakeItem {
+            public FakeBlockItem(String name, int defId) { super(name, defId); }
+        }
+        public static final class FakeStack {
+            public static final FakeStack EMPTY = new FakeStack(null);
+            public final FakeItem item;
+            public FakeStack(FakeItem item) { this.item = item; }
+            public FakeItem itemOf() { return item; }
+            public boolean empty() { return item == null; }
+        }
+        public static final class FakeId {
+            public final String value;
+            public FakeId(String value) { this.value = value; }
+            @Override public String toString() { return value; }
+        }
+        public static final class FakeResourceKey {
+            public final FakeId id;
+            public FakeResourceKey(String id) { this.id = new FakeId(id); }
+            public FakeId loc() { return id; }
+        }
+        public static final class FakeRegistry implements Iterable<FakeTab> {
+            private final FakeResourceKey key;
+            private final LinkedHashMap<String, FakeTab> entries = new LinkedHashMap<String, FakeTab>();
+            private final java.util.IdentityHashMap<Object, FakeId> reverse =
+                new java.util.IdentityHashMap<Object, FakeId>();
+            public FakeRegistry(String key) { this.key = new FakeResourceKey(key); }
+            public void put(String id, FakeTab tab) {
+                entries.put(id, tab);
+                reverse.put(tab, new FakeId(id));
+            }
+            public FakeResourceKey regKey() { return key; }
+            public FakeId keyOf(Object value) { return reverse.get(value); }
+            @Override public java.util.Iterator<FakeTab> iterator() { return entries.values().iterator(); }
+        }
+        public enum FakeVis { PARENT_AND_SEARCH_TABS, PARENT_TAB_ONLY, SEARCH_TAB_ONLY }
+        public static final class FakeParams {}
+        public interface FakeOutput {
+            void emit(FakeStack stack, FakeVis vis);
+        }
+        public interface FakeGenerator {
+            void generate(FakeParams params, FakeOutput output);
+        }
+        public static final class FakeBuilder implements FakeOutput {
+            public final Collection<FakeStack> tabContents = new ArrayList<FakeStack>();
+            public final java.util.Set<FakeStack> searchContents = new java.util.LinkedHashSet<FakeStack>();
+            @Override
+            public void emit(FakeStack stack, FakeVis vis) {
+                for (FakeStack existing : tabContents) {
+                    if (existing.item == stack.item) {
+                        throw new IllegalStateException("Duplicate stack in tab: " + stack.item.name);
+                    }
+                }
+                tabContents.add(stack);
+                if (vis != FakeVis.PARENT_TAB_ONLY) {
+                    searchContents.add(stack);
+                }
+            }
+        }
+        public static final class FakeTab {
+            public Collection<FakeStack> items = new ArrayList<FakeStack>();
+            public java.util.Set<FakeStack> searchItems = new java.util.LinkedHashSet<FakeStack>();
+            private final FakeGenerator generator;
+            public FakeTab(FakeGenerator generator) { this.generator = generator; }
+            public FakeGenerator generator() { return generator; }
+            public void rebuild(FakeParams params) {
+                FakeBuilder b = new FakeBuilder();
+                generator.generate(params, b);
+                this.items = b.tabContents;
+                this.searchItems = b.searchContents;
+            }
+        }
+        public static final class FakeBuiltIn {
+            public static FakeRegistry OTHER = new FakeRegistry("minecraft:sound_event");
+            public static FakeRegistry TABS;
+        }
+        public static final class FakeTabs {
+            public static FakeParams CACHED;
+            public static FakeTab SEARCH;
+            public static FakeTab getSearch() { return SEARCH; }
+        }
+        public static final class FakeHolders {}
+        public static final class FakeSearchTrees {
+            public int tooltipUpdates;
+            public int tagUpdates;
+            public List<?> lastTooltipList;
+            public List<?> lastTagList;
+            public void updateTags(List<FakeStack> list) { tagUpdates++; lastTagList = list; }
+            public void updateTooltips(FakeHolders holders, List<FakeStack> list) { tooltipUpdates++; lastTooltipList = list; }
+        }
+        public static final class FakeConn {
+            public final FakeHolders holders = new FakeHolders();
+            public final FakeSearchTrees trees = new FakeSearchTrees();
+            public FakeHolders holders() { return holders; }
+        }
+        public static final class FakeMinecraft {
+            public static FakeMinecraft INSTANCE;
+            public FakeConn conn;
+            public static FakeMinecraft get() { return INSTANCE; }
+            public FakeConn connection() { return conn; }
+        }
+    }
+
+    // Fake Minecraft 1.7.10 CreativeTabs hierarchy.
+    public static final class FakeCreativeLegacy {
+        public static final class FakeTabs17 {
+            public static final FakeTabs17 BLOCKS = new FakeTabs17("buildingBlocks");
+            public static final FakeTabs17 MISC = new FakeTabs17("misc");
+            public final String label;
+            private FakeTabs17(String label) { this.label = label; }
+        }
+        public static class FakeItem17 {
+            public final int marrowDefId;
+            public FakeTabs17 tab;
+            public FakeItem17(int defId) { this.marrowDefId = defId; }
+            public FakeItem17 assignTab(FakeTabs17 t) { this.tab = t; return this; }
+            public FakeTabs17 currentTab() { return this.tab; }
+        }
+        public static final class FakeItemBlock17 extends FakeItem17 {
+            public FakeItemBlock17(int defId) { super(defId); }
+        }
+        public static final class FakeBlock17 {
+            public FakeTabs17 tab;
+            public FakeBlock17 assignTab(FakeTabs17 t) { this.tab = t; return this; }
+            public FakeTabs17 currentTab() { return this.tab; }
+        }
+    }
+
+    private static boolean containsFakeItem(Collection<FakeCreativeModern.FakeStack> col, FakeCreativeModern.FakeItem target) {
+        int hits = 0;
+        for (FakeCreativeModern.FakeStack s : col) {
+            if (s != null && s.item == target) {
+                hits++;
+            }
+        }
+        return hits == 1;
+    }
+
+    private static void testCreativeTabBridgeAbsentAndInsertion(Path tmp) {
+        // 1. Graceful failure when classes, symbols, or items are absent.
+        HostDiagRing d26 = new HostDiagRing();
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2),
+            Collections.<Object>singletonList("stub"), d26), "absent 26.1.2 classes returns 0");
+        check(hasDiagCode(d26, CreativeTabBridge.DIAG_REGISTRY_MISSING), "26.1.2 logs CREATIVE_TAB_REGISTRY_MISSING");
+
+        HostDiagRing d21 = new HostDiagRing();
+        SymbolTable empty21 = SymbolTable.parse(buildMvmapWithFields(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_1_21_1, empty21, Collections.<Object>singletonList("stub"), d21), "absent 1.21.1 returns 0");
+        check(hasDiagCode(d21, CreativeTabBridge.DIAG_REGISTRY_MISSING), "1.21.1 logs CREATIVE_TAB_REGISTRY_MISSING");
+
+        HostDiagRing d17 = new HostDiagRing();
+        SymbolTable empty17 = SymbolTable.parse(buildMvmapWithFields(HostAbi.MC_1_7_10, new String[0][], new String[0][], new String[0][]));
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_1_7_10, empty17, Collections.<Object>singletonList("stub"), d17), "absent 1.7.10 returns 0");
+        check(hasDiagCode(d17, CreativeTabBridge.DIAG_CLASS_MISSING), "1.7.10 logs CREATIVE_TAB_CLASS_MISSING");
+
+        HostDiagRing dNull = new HostDiagRing();
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_26_1_2, null, Collections.<Object>singletonList("stub"), dNull), "null syms returns 0");
+        check(hasDiagCode(dNull, CreativeTabBridge.DIAG_CLASS_MISSING), "null syms logs CREATIVE_TAB_CLASS_MISSING");
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2), Collections.<Object>emptyList(), dNull),
+            "empty items returns 0");
+        checkEq(0, CreativeTabBridge.populateCreativeTabs(
+            HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2), null, dNull), "null items returns 0");
+
+        // 2. Modern (1.21.1-style obfuscated) tab insertion with structural CREATIVE_MODE_TAB & SessionSearchTrees discovery.
+        ProxyItemFactory.resetRuntimeStateForTest();
+        try {
+            final FakeCreativeModern.FakeItem vanilla = new FakeCreativeModern.FakeItem("minecraft:chest", 0);
+            final FakeCreativeModern.FakeBlockItem conduit = new FakeCreativeModern.FakeBlockItem("enderio:item_conduit", 101);
+            final FakeCreativeModern.FakeItem alloy = new FakeCreativeModern.FakeItem("enderio:dark_steel_ingot", 102);
+            final FakeCreativeModern.FakeItem wrench = new FakeCreativeModern.FakeItem("laserio:laser_wrench", 103);
+            final FakeCreativeModern.FakeItem sword = new FakeCreativeModern.FakeItem("mekanism:meka_tool", 104);
+            final FakeCreativeModern.FakeBlockItem importer = new FakeCreativeModern.FakeBlockItem("refinedstorage:importer", 105);
+
+            ProxyItemFactory.registerItemDef(new ItemDef88(
+                103, "laserio:laser_wrench", Xxh64.hash("laserio:laser_wrench"), 0, 0,
+                1, 0, 0, ItemDef88.RARITY_COMMON, ItemDef88.ITEM_TOOL,
+                0, ItemDef88.ARMOR_NONE, 1f, 1f, 1f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+            ProxyItemFactory.registerItemDef(new ItemDef88(
+                104, "mekanism:meka_tool", Xxh64.hash("mekanism:meka_tool"), 0, 0,
+                1, 0, 0, ItemDef88.RARITY_RARE, ItemDef88.ITEM_WEAPON,
+                0, ItemDef88.ARMOR_NONE, 10f, 1f, 1f, 0f, 0f, 0f, 0, 0, 0f, 0, 0L, 0, 0, 0, 0));
+
+            FakeCreativeModern.FakeTab tabFunc = new FakeCreativeModern.FakeTab(new FakeCreativeModern.FakeGenerator() {
+                @Override
+                public void generate(FakeCreativeModern.FakeParams p, FakeCreativeModern.FakeOutput out) {
+                    out.emit(new FakeCreativeModern.FakeStack(vanilla), FakeCreativeModern.FakeVis.PARENT_AND_SEARCH_TABS);
+                }
+            });
+            FakeCreativeModern.FakeTab tabTools = new FakeCreativeModern.FakeTab(new FakeCreativeModern.FakeGenerator() {
+                @Override public void generate(FakeCreativeModern.FakeParams p, FakeCreativeModern.FakeOutput out) {}
+            });
+            // Exercise immutable displayItems replacement path on ingredients tab.
+            FakeCreativeModern.FakeTab tabIng = new FakeCreativeModern.FakeTab(new FakeCreativeModern.FakeGenerator() {
+                @Override public void generate(FakeCreativeModern.FakeParams p, FakeCreativeModern.FakeOutput out) {}
+            });
+            tabIng.items = Collections.<FakeCreativeModern.FakeStack>emptyList();
+            FakeCreativeModern.FakeTab tabCombat = new FakeCreativeModern.FakeTab(new FakeCreativeModern.FakeGenerator() {
+                @Override public void generate(FakeCreativeModern.FakeParams p, FakeCreativeModern.FakeOutput out) {}
+            });
+            FakeCreativeModern.FakeTab tabSearch = new FakeCreativeModern.FakeTab(new FakeCreativeModern.FakeGenerator() {
+                @Override public void generate(FakeCreativeModern.FakeParams p, FakeCreativeModern.FakeOutput out) {}
+            });
+
+            FakeCreativeModern.FakeParams params = new FakeCreativeModern.FakeParams();
+            tabFunc.rebuild(params);
+            tabSearch.items.add(new FakeCreativeModern.FakeStack(vanilla));
+
+            FakeCreativeModern.FakeRegistry reg = new FakeCreativeModern.FakeRegistry("minecraft:creative_mode_tab");
+            reg.put("minecraft:functional_blocks", tabFunc);
+            reg.put("minecraft:tools_and_utilities", tabTools);
+            reg.put("minecraft:ingredients", tabIng);
+            reg.put("minecraft:combat", tabCombat);
+            reg.put("minecraft:search", tabSearch);
+            FakeCreativeModern.FakeBuiltIn.TABS = reg;
+            FakeCreativeModern.FakeTabs.CACHED = params;
+            FakeCreativeModern.FakeTabs.SEARCH = tabSearch;
+            FakeCreativeModern.FakeConn conn = new FakeCreativeModern.FakeConn();
+            FakeCreativeModern.FakeMinecraft mc = new FakeCreativeModern.FakeMinecraft();
+            mc.conn = conn;
+            FakeCreativeModern.FakeMinecraft.INSTANCE = mc;
+
+            String base = "com/marrow/hostcore/HostCoreIntegrationTest$FakeCreativeModern$";
+            byte[] map21 = buildMvmapWithFields(
+                HostAbi.MC_1_21_1,
+                new String[][] {
+                    { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
+                    { "net/minecraft/core/Registry", base + "FakeRegistry" },
+                    { "net/minecraft/resources/ResourceKey", base + "FakeResourceKey" },
+                    { "net/minecraft/resources/ResourceLocation", base + "FakeId" },
+                    { "net/minecraft/world/item/CreativeModeTabs", base + "FakeTabs" },
+                    { "net/minecraft/world/item/Item", base + "FakeItem" },
+                    { "net/minecraft/world/item/BlockItem", base + "FakeBlockItem" },
+                    { "net/minecraft/world/level/ItemLike", base + "FakeItemLike" },
+                    { "net/minecraft/world/item/ItemStack", base + "FakeStack" },
+                    { "net/minecraft/client/Minecraft", base + "FakeMinecraft" },
+                    { "net/minecraft/client/multiplayer/ClientPacketListener", base + "FakeConn" }
+                },
+                new String[][] {
+                    { "net/minecraft/world/item/ItemStack", "EMPTY", "EMPTY", "L" + base + "FakeStack;" }
+                },
+                new String[][] {
+                    { "net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;",
+                        "loc", "()L" + base + "FakeId;" },
+                    { "net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;",
+                        "keyOf", "(Ljava/lang/Object;)L" + base + "FakeId;" },
+                    { "net/minecraft/world/item/Item", "getDefaultInstance", "()Lnet/minecraft/world/item/ItemStack;",
+                        "defaultStack", "()L" + base + "FakeStack;" },
+                    { "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;",
+                        "itemOf", "()L" + base + "FakeItem;" },
+                    { "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "empty", "()Z" },
+                    { "net/minecraft/client/Minecraft", "getInstance", "()Lnet/minecraft/client/Minecraft;",
+                        "get", "()L" + base + "FakeMinecraft;" },
+                    { "net/minecraft/client/Minecraft", "getConnection", "()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
+                        "connection", "()L" + base + "FakeConn;" }
+                }
+            );
+            SymbolTable sym21 = SymbolTable.parse(map21);
+            HostDiagRing diag = new HostDiagRing();
+
+            int added1 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, sym21,
+                Arrays.<Object>asList(conduit, alloy, wrench, sword, conduit, null), diag);
+            checkEq(4, added1, "4 unique custom items added across tabs");
+            check(hasDiagCode(diag, CreativeTabBridge.DIAG_POPULATED), "diag CREATIVE_TAB_POPULATED emitted");
+            checkEq(2, tabFunc.items.size(), "functional_blocks has vanilla + conduit");
+            check(containsFakeItem(tabFunc.items, vanilla), "functional_blocks keeps vanilla chest");
+            check(containsFakeItem(tabFunc.items, conduit), "functional_blocks has conduit");
+            check(containsFakeItem(tabFunc.searchItems, conduit), "functional_blocks searchItems has conduit");
+            checkEq(1, tabIng.items.size(), "ingredients (immutable copy) has alloy");
+            check(containsFakeItem(tabIng.items, alloy), "ingredients has alloy");
+            checkEq(1, tabTools.items.size(), "tools_and_utilities has wrench");
+            check(containsFakeItem(tabTools.items, wrench), "tools_and_utilities has wrench");
+            checkEq(1, tabCombat.items.size(), "combat has sword");
+            check(containsFakeItem(tabCombat.items, sword), "combat has sword");
+            checkEq(5, tabSearch.items.size(), "search tab has vanilla + all 4 custom items");
+            check(FakeCreativeModern.FakeTabs.CACHED == null, "CACHED_PARAMETERS cleared when items added");
+            checkEq(1, conn.trees.tooltipUpdates, "searchTrees.updateCreativeTooltips invoked once");
+            checkEq(1, conn.trees.tagUpdates, "searchTrees.updateCreativeTags invoked once");
+            checkEq(5, conn.trees.lastTooltipList.size(), "searchTrees tooltips indexed all 5 items");
+            checkEq(5, conn.trees.lastTagList.size(), "searchTrees tags indexed all 5 items");
+
+            FakeCreativeModern.FakeGenerator wrappedGen = tabFunc.generator();
+            check(Proxy.isProxyClass(wrappedGen.getClass()), "displayItemsGenerator wrapped via Proxy");
+
+            // Idempotent repeat call: 0 added, no double-wrap, no duplicate searchTrees rebuild.
+            FakeCreativeModern.FakeTabs.CACHED = params;
+            int added2 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, sym21, Arrays.<Object>asList(conduit, alloy, wrench, sword), diag);
+            checkEq(0, added2, "repeat call returns 0 (idempotent)");
+            check(tabFunc.generator() == wrappedGen, "generator not double-wrapped");
+            checkEq(2, tabFunc.items.size(), "functional_blocks size unchanged");
+            checkEq(5, tabSearch.items.size(), "search tab size unchanged");
+            check(FakeCreativeModern.FakeTabs.CACHED == params, "CACHED_PARAMETERS untouched when 0 added");
+            checkEq(1, conn.trees.tooltipUpdates, "searchTrees tooltips not redundantly rebuilt");
+
+            // Triggering buildContents preserves both vanilla + custom items.
+            tabFunc.rebuild(params);
+            checkEq(2, tabFunc.items.size(), "rebuild keeps vanilla + conduit");
+            check(containsFakeItem(tabFunc.items, vanilla), "rebuild kept vanilla");
+            check(containsFakeItem(tabFunc.items, conduit), "rebuild kept conduit");
+            check(containsFakeItem(tabFunc.searchItems, conduit), "rebuild kept conduit in searchItems");
+
+            // Incremental addition of a 5th item.
+            int added3 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_21_1, sym21, Arrays.<Object>asList(conduit, importer), diag);
+            checkEq(1, added3, "incremental call adds only importer");
+            checkEq(3, tabFunc.items.size(), "functional_blocks now has 3 items");
+            check(containsFakeItem(tabFunc.items, importer), "functional_blocks has importer");
+            checkEq(6, tabSearch.items.size(), "search tab now has 6 items");
+            checkEq(2, conn.trees.tooltipUpdates, "searchTrees refreshed on new item");
+            tabFunc.rebuild(params);
+            checkEq(3, tabFunc.items.size(), "rebuild after incremental add keeps all 3");
+
+            // 3. Legacy 1.7.10 tab assignment + idempotency.
+            String b17 = "com/marrow/hostcore/HostCoreIntegrationTest$FakeCreativeLegacy$";
+            byte[] map17 = buildMvmapWithFields(
+                HostAbi.MC_1_7_10,
+                new String[][] {
+                    { "net/minecraft/creativetab/CreativeTabs", b17 + "FakeTabs17" },
+                    { "net/minecraft/item/Item", b17 + "FakeItem17" },
+                    { "net/minecraft/item/ItemBlock", b17 + "FakeItemBlock17" },
+                    { "net/minecraft/block/Block", b17 + "FakeBlock17" }
+                },
+                new String[][] {
+                    { "net/minecraft/creativetab/CreativeTabs", "tabBlock", "BLOCKS", "L" + b17 + "FakeTabs17;" },
+                    { "net/minecraft/creativetab/CreativeTabs", "tabMisc", "MISC", "L" + b17 + "FakeTabs17;" }
+                },
+                new String[][] {
+                    { "net/minecraft/item/Item", "setCreativeTab",
+                        "(Lnet/minecraft/creativetab/CreativeTabs;)Lnet/minecraft/item/Item;",
+                        "assignTab", "(L" + b17 + "FakeTabs17;)L" + b17 + "FakeItem17;" },
+                    { "net/minecraft/block/Block", "setCreativeTab",
+                        "(Lnet/minecraft/creativetab/CreativeTabs;)Lnet/minecraft/block/Block;",
+                        "assignTab", "(L" + b17 + "FakeTabs17;)L" + b17 + "FakeBlock17;" }
+                }
+            );
+            SymbolTable sym17 = SymbolTable.parse(map17);
+            FakeCreativeLegacy.FakeItemBlock17 ib17 = new FakeCreativeLegacy.FakeItemBlock17(0);
+            FakeCreativeLegacy.FakeBlock17 blk17 = new FakeCreativeLegacy.FakeBlock17();
+            FakeCreativeLegacy.FakeItem17 it17 = new FakeCreativeLegacy.FakeItem17(0);
+            int leg1 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_7_10, sym17, Arrays.<Object>asList(ib17, blk17, it17, ib17), diag);
+            checkEq(3, leg1, "1.7.10 assigned 3 entries");
+            check(ib17.tab == FakeCreativeLegacy.FakeTabs17.BLOCKS, "1.7.10 ItemBlock -> tabBlock");
+            check(blk17.tab == FakeCreativeLegacy.FakeTabs17.BLOCKS, "1.7.10 Block -> tabBlock");
+            check(it17.tab == FakeCreativeLegacy.FakeTabs17.MISC, "1.7.10 Item -> tabMisc");
+            int leg2 = CreativeTabBridge.populateCreativeTabs(
+                HostAbi.MC_1_7_10, sym17, Arrays.<Object>asList(ib17, blk17, it17), diag);
+            checkEq(0, leg2, "1.7.10 repeat call returns 0 (idempotent)");
+        } finally {
+            FakeCreativeModern.FakeBuiltIn.TABS = null;
+            FakeCreativeModern.FakeTabs.CACHED = null;
+            FakeCreativeModern.FakeTabs.SEARCH = null;
+            FakeCreativeModern.FakeMinecraft.INSTANCE = null;
+            ProxyItemFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    private static void testSoundPlayerDefaultFallback(Path tmp) {
+        MockBackend b1 = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b1, tmp.resolve("snd-api"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            check(rt.soundPlayer() == null, "initial soundPlayer is null");
+            check(!rt.setDefaultSoundPlayerIfUnset(null), "null default rejected");
+            final AtomicInteger p1Calls = new AtomicInteger();
+            final AtomicInteger p2Calls = new AtomicInteger();
+            SoundCommandQueue.SoundPlayer p1 = new SoundCommandQueue.SoundPlayer() {
+                @Override public void play(SoundCommandQueue.SoundCommand cmd) { p1Calls.incrementAndGet(); }
+            };
+            SoundCommandQueue.SoundPlayer p2 = new SoundCommandQueue.SoundPlayer() {
+                @Override public void play(SoundCommandQueue.SoundCommand cmd) { p2Calls.incrementAndGet(); }
+            };
+            check(rt.setDefaultSoundPlayerIfUnset(p1), "setDefaultSoundPlayerIfUnset succeeds when unset");
+            check(rt.soundPlayer() == p1, "soundPlayer is p1");
+            check(!rt.setDefaultSoundPlayerIfUnset(p2), "setDefaultSoundPlayerIfUnset does not overwrite p1");
+            check(rt.soundPlayer() == p1, "soundPlayer remains p1");
+
+            rt.setSoundPlayer(p2);
+            check(rt.soundPlayer() == p2, "setSoundPlayer overwrites p1 with p2");
+            check(!rt.setDefaultSoundPlayerIfUnset(p1), "setDefaultSoundPlayerIfUnset does not overwrite adapter p2");
+
+            byte[] snd = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+            SoundCommandQueue.encodePayload(Xxh64.hash("minecraft:ui.button.click"), 0L, 0f, 0f, 0f, 1f, 1f, snd, 0);
+            check(rt.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SOUND, SoundCommandQueue.SOUND_UI_2D, snd, 0, snd.length)), "push sound for p2");
+            rt.onClientTick();
+            checkEq(0, p1Calls.get(), "p1 not invoked when p2 active");
+            checkEq(1, p2Calls.get(), "p2 invoked on client tick");
+
+            rt.setSoundPlayer(null);
+            check(rt.soundPlayer() == null, "setSoundPlayer(null) clears player");
+            check(rt.setDefaultSoundPlayerIfUnset(p1), "setDefaultSoundPlayerIfUnset succeeds after clear");
+        } finally {
+            rt.shutdown();
+        }
+
+        // Fresh client runtime without an adapter sound player lazily binds MinecraftSoundDispatcher.
+        MockBackend b2 = new MockBackend();
+        HostCoreRuntime rtAuto = new HostCoreRuntime(b2, tmp.resolve("snd-auto"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rtAuto.onClientTick();
+            check(rtAuto.soundPlayer() == null, "empty soundQueue does not eagerly bind fallback dispatcher");
+            byte[] snd = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+            SoundCommandQueue.encodePayload(Xxh64.hash("gui.button.press"), 0L, 0f, 0f, 0f, 1f, 1f, snd, 0);
+            check(rtAuto.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SOUND, SoundCommandQueue.SOUND_UI_2D, snd, 0, snd.length)), "push sound for fallback");
+            rtAuto.onClientTick();
+            check(rtAuto.soundPlayer() instanceof SoundCommandQueue.MinecraftSoundDispatcher,
+                "fallback binds MinecraftSoundDispatcher when unset");
+            check(rtAuto.soundQueue().getDispatcher() == rtAuto.soundPlayer(),
+                "SoundCommandQueue wired to fallback MinecraftSoundDispatcher");
+            check(rtAuto.soundQueue().isEmpty(), "fallback drained queued sound cleanly");
+            check(rtAuto.soundQueue().getDroppedNoContextCount() >= 1L,
+                "fallback records droppedNoContext without live audio context");
+        } finally {
+            rtAuto.shutdown();
+        }
+
+        // Dedicated server never auto-binds a client MinecraftSoundDispatcher.
+        MockBackend b3 = new MockBackend();
+        HostCoreRuntime rtSrv = new HostCoreRuntime(b3, tmp.resolve("snd-srv"), HostAbi.MC_26_1_2, true, false, true);
+        try {
+            byte[] snd = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+            SoundCommandQueue.encodePayload(Xxh64.hash("minecraft:ui.button.click"), 0L, 0f, 0f, 0f, 1f, 1f, snd, 0);
+            check(rtSrv.rings().clientCmd.tryPush(HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SOUND, 0, snd, 0, snd.length)), "push sound on server runtime");
+            rtSrv.onClientTick();
+            check(rtSrv.soundPlayer() == null, "dedicated server does not auto-bind MinecraftSoundDispatcher");
+        } finally {
+            rtSrv.shutdown();
+        }
+    }
+
+    private static void testAgentTransformerCacheKeyUniqueness(Path tmp) throws IOException {
+        Path cacheDir = tmp.resolve("agent-cache-keys");
+        byte[] agentHash = Blake3.hash("agent-keys".getBytes(StandardCharsets.UTF_8));
+        byte[] mvmap = buildMvmap(HostAbi.MC_1_21_1,
+            new String[][] { { "net/minecraft/test/Sample", "obf/S" } },
+            new String[][] { { "net/minecraft/test/Sample", "compute", "(I)I", "a", "(I)I" } }
+        );
+        SymbolTable sym21 = SymbolTable.parse(mvmap);
+        SymbolTable sym26 = SymbolTable.identity(HostAbi.MC_26_1_2);
+        byte[] mcpt = buildMcpt(Collections.singletonList(
+            new McptSpec("net/minecraft/test/Sample", "compute", "(I)I",
+                "com/marrow/hostcore/HostCoreIntegrationTest$HookSink", "onHead", "(Ljava/lang/Object;I)V",
+                HostAbi.MC_1_21_1, HostAbi.MC_26_1_2, (short) 1,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                McptPatchReader.PatchKind.HEAD_HOOK)
+        ));
+        McptPatchReader.PatchTable patches = McptPatchReader.read(mcpt);
+        HostDiagRing diag = new HostDiagRing();
+        TransformCache shared = new TransformCache(cacheDir, agentHash, sym21.imageHash(), diag);
+
+        // 1. CoreClassTransformer delegates to McptLowerer.cacheKey and separates (headless, server, mcVersion).
+        java.util.Set<String> allKeys = new java.util.HashSet<String>();
+        for (int mode = 0; mode < 4; mode++) {
+            boolean headless = (mode & 1) != 0;
+            boolean server = (mode & 2) != 0;
+            HostCoreAgent.CoreClassTransformer tx21 = new HostCoreAgent.CoreClassTransformer(
+                HostAbi.MC_1_21_1, headless, server, sym21, patches, shared, diag);
+            checkEq(headless, tx21.isHeadless(), "coreTx21 isHeadless mode=" + mode);
+            checkEq(server, tx21.isDedicatedServer(), "coreTx21 isDedicatedServer mode=" + mode);
+            String k21 = tx21.cacheKey("obf/S");
+            checkEq(tx21.lowerer().cacheKey("obf/S", headless), k21, "coreTx21 uses McptLowerer.cacheKey");
+            check(allKeys.add(k21), "unique mcpt 1.21.1 key mode=" + mode);
+
+            HostCoreAgent.CoreClassTransformer tx26 = new HostCoreAgent.CoreClassTransformer(
+                HostAbi.MC_26_1_2, headless, server, sym26, patches, shared, diag);
+            String k26 = tx26.cacheKey("obf/S");
+            checkEq(tx26.lowerer().cacheKey("obf/S", headless), k26, "coreTx26 uses McptLowerer.cacheKey");
+            check(allKeys.add(k26), "unique mcpt 26.1.2 key mode=" + mode);
+
+            HostCoreAgent.Mc26PlanTransformer p26 = new HostCoreAgent.Mc26PlanTransformer(
+                server, headless, shared, diag);
+            checkEq(headless, p26.isHeadless(), "mc26Tx isHeadless mode=" + mode);
+            checkEq(server, p26.isDedicatedServer(), "mc26Tx isDedicatedServer mode=" + mode);
+            String pk26 = p26.cacheKey("obf/S");
+            checkEq(Mc26PatchPlan.cacheKey("obf/S", server, headless), pk26, "mc26Tx uses Mc26PatchPlan.cacheKey");
+            check(allKeys.add(pk26), "unique mc26 key mode=" + mode);
+
+            String pk17 = HostCoreRuntime.cacheKey(HostCoreRuntime.CACHE_STAGE_MC17, headless, server, "obf/S");
+            check(allKeys.add(pk17), "unique mc17 key mode=" + mode);
+        }
+
+        // 2. Shared TransformCache separates windowed vs headless CoreClassTransformer entries.
+        HostCoreAgent.CoreClassTransformer winCore = new HostCoreAgent.CoreClassTransformer(
+            HostAbi.MC_1_21_1, false, false, sym21, patches, shared, diag);
+        HostCoreAgent.CoreClassTransformer hlCore = new HostCoreAgent.CoreClassTransformer(
+            HostAbi.MC_1_21_1, true, false, sym21, patches, shared, diag);
+        byte[] sample = buildSampleClassBytes("obf/S", "a");
+        byte[] wOut = winCore.transform(null, "obf/S", null, null, sample);
+        check(wOut != null, "windowed core transform produced bytes");
+        checkEq(1L, shared.missCount(), "windowed core cold miss");
+        byte[] hOut = hlCore.transform(null, "obf/S", null, null, sample);
+        check(hOut != null, "headless core transform produced bytes");
+        checkEq(2L, shared.missCount(), "headless core misses instead of reusing windowed entry");
+        checkEq(0L, shared.hitCount(), "no false cache hit across headless toggle");
+        check(Arrays.equals(wOut, winCore.transform(null, "obf/S", null, null, sample)), "windowed repeat hits");
+        check(Arrays.equals(hOut, hlCore.transform(null, "obf/S", null, null, sample)), "headless repeat hits");
+        checkEq(2L, shared.hitCount(), "two warm hits after separate puts");
+
+        // 3. Shared TransformCache separates windowed vs headless Mc26PlanTransformer Window bytecode.
+        TransformCache shared26 = new TransformCache(tmp.resolve("mc26-win-cache"), agentHash, sym26.imageHash(), diag);
+        HostCoreAgent.Mc26PlanTransformer win26 = new HostCoreAgent.Mc26PlanTransformer(false, false, shared26, diag);
+        HostCoreAgent.Mc26PlanTransformer hl26 = new HostCoreAgent.Mc26PlanTransformer(false, true, shared26, diag);
+        byte[] rawWin = buildMc26WindowClassBytes();
+        byte[] winPatched = win26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin);
+        check(winPatched != null, "windowed mc26 Window patched");
+        byte[] hlPatched = hl26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin);
+        check(hlPatched != null, "headless mc26 Window patched");
+        check(!Arrays.equals(winPatched, hlPatched), "headless mc26 Window differs from windowed (GLFW_VISIBLE=0)");
+        checkEq(2L, shared26.missCount(), "mc26 windowed and headless do not collide in shared cache");
+        check(Arrays.equals(hlPatched, hl26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin)),
+            "mc26 headless hits its own cache entry");
+        check(Arrays.equals(winPatched, win26.transform(null, Mc26PatchPlan.CLS_WINDOW, null, null, rawWin)),
+            "mc26 windowed hits its own cache entry");
+        checkEq(2L, shared26.hitCount(), "mc26 two distinct warm hits");
+    }
+
+    private static byte[] buildMc26WindowClassBytes() throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        DataOutputStream d = new DataOutputStream(bos);
+        d.writeInt(0xCAFEBABE);
+        d.writeShort(0);
+        d.writeShort(52); // Java 8 classfile
+        d.writeShort(19); // 18 CP entries (1..18)
+        d.writeByte(1); d.writeUTF(Mc26PatchPlan.CLS_WINDOW);                         // 1
+        d.writeByte(7); d.writeShort(1);                                               // 2
+        d.writeByte(1); d.writeUTF("java/lang/Object");                                // 3
+        d.writeByte(7); d.writeShort(3);                                               // 4
+        d.writeByte(1); d.writeUTF("onFocus");                                         // 5
+        d.writeByte(1); d.writeUTF("(JZ)V");                                           // 6
+        d.writeByte(1); d.writeUTF("Code");                                            // 7
+        d.writeByte(1); d.writeUTF("createGlfwWindow");                                // 8
+        d.writeByte(1); d.writeUTF(Mc26PatchPlan.DESC_WINDOW_CREATE_GLFW);             // 9
+        d.writeByte(1); d.writeUTF(Mc26PatchPlan.GLFW_CLASS);                          // 10
+        d.writeByte(7); d.writeShort(10);                                              // 11
+        d.writeByte(1); d.writeUTF("glfwCreateWindow");                                // 12
+        d.writeByte(1); d.writeUTF("(IILjava/lang/CharSequence;JJ)J");                 // 13
+        d.writeByte(12); d.writeShort(12); d.writeShort(13);                           // 14
+        d.writeByte(10); d.writeShort(11); d.writeShort(14);                           // 15
+        d.writeByte(1); d.writeUTF("<init>");                                          // 16
+        d.writeByte(1); d.writeUTF("()V");                                             // 17
+        d.writeByte(12); d.writeShort(16); d.writeShort(17);                           // 18
+
+        d.writeShort(0x0021); // public super
+        d.writeShort(2);
+        d.writeShort(4);
+        d.writeShort(0); // interfaces
+        d.writeShort(0); // fields
+        d.writeShort(2); // methods
+
+        // public void onFocus(long handle, boolean focused) { return; }
+        d.writeShort(0x0001);
+        d.writeShort(5);
+        d.writeShort(6);
+        d.writeShort(1);
+        d.writeShort(7);
+        d.writeInt(13);
+        d.writeShort(0); // max_stack
+        d.writeShort(4); // max_locals (this + long + boolean)
+        d.writeInt(1);   // code_length
+        d.writeByte(0xB1); // return
+        d.writeShort(0); // exception_table
+        d.writeShort(0); // attrs
+
+        // public long createGlfwWindow(int w, int h, String title, long mon, GpuBackend b)
+        //   { return GLFW.glfwCreateWindow(w, h, title, mon, 0L); }
+        d.writeShort(0x0001);
+        d.writeShort(8);
+        d.writeShort(9);
+        d.writeShort(1);
+        d.writeShort(7);
+        d.writeInt(22);
+        d.writeShort(7); // max_stack (i, i, ref, long, long)
+        d.writeShort(7); // max_locals (this=0, w=1, h=2, title=3, mon=4..5, backend=6)
+        d.writeInt(10);  // code_length
+        d.writeByte(0x1B); // iload_1
+        d.writeByte(0x1C); // iload_2
+        d.writeByte(0x2D); // aload_3
+        d.writeByte(0x16); d.writeByte(4); // lload 4
+        d.writeByte(0x09); // lconst_0
+        d.writeByte(0xB8); d.writeShort(15); // invokestatic glfwCreateWindow
+        d.writeByte(0xAD); // lreturn
+        d.writeShort(0); // exception_table
+        d.writeShort(0); // attrs
+
+        d.writeShort(0); // class attrs
+        d.flush();
+        byte[] raw = bos.toByteArray();
+        return raw;
+    }
     // --- Binary fixture builders matching Blood pack/mappings/patch specs ---
 
     private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] methods) {
+        return buildMvmapWithFields(mcCode, classes, new String[0][], methods);
+    }
+
+    private static byte[] buildMvmapWithFields(int mcCode, String[][] classes, String[][] fields, String[][] methods) {
         final class Rec {
             final long hash;
             final byte[] key;
@@ -1313,6 +2039,13 @@ public final class HostCoreIntegrationTest {
         for (int i = 0; i < classes.length; i++) {
             byte[] k = ("C\t" + classes[i][0]).getBytes(StandardCharsets.UTF_8);
             recs.add(new Rec(Xxh64.hash(k, 0L), k, classes[i][1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
+        }
+        for (int i = 0; i < fields.length; i++) {
+            byte[] k = ("F\t" + fields[i][0] + "\t" + fields[i][1]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k,
+                fields[i][2].getBytes(StandardCharsets.UTF_8),
+                fields[i][3].getBytes(StandardCharsets.UTF_8),
+                SymbolTable.KIND_FIELD));
         }
         for (int i = 0; i < methods.length; i++) {
             byte[] k = ("M\t" + methods[i][0] + "\t" + methods[i][1] + "\t" + methods[i][2]).getBytes(StandardCharsets.UTF_8);
@@ -1345,7 +2078,7 @@ public final class HostCoreIntegrationTest {
         System.arraycopy(magic, 0, out, 0, 8);
         Xxh64.putLe32(out, 8, mcCode);
         Xxh64.putLe32(out, 12, classes.length);
-        Xxh64.putLe32(out, 16, 0);
+        Xxh64.putLe32(out, 16, fields.length);
         Xxh64.putLe32(out, 20, methods.length);
         for (int i = 0; i < n; i++) {
             Rec r = recs.get(i);
