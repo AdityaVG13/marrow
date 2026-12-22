@@ -2793,3 +2793,370 @@ test "jvl_t_f7_live_factory_contracts" {
         on_shutdown()
     }
 }
+
+priv fn jvl_t_find_excl_by_id(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    want_id: str,
+) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(sim, |mut s: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < s.exclusions.len() {
+            let (eid, r): (str, marrow.Rect) = s.exclusions[i]
+            if eid == want_id {
+                return .Some(r)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn jvl_t_find_left_panel_excl(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    vw: f32,
+    vh: f32,
+) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(sim, |mut s: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < s.exclusions.len() {
+            let (eid, r): (str, marrow.Rect) = s.exclusions[i]
+            if eid == "jei.bookmark.excl"
+                && r.x <= 24.0f32
+                && (r.x + r.w) <= vw * 0.5f32
+                && r.h >= vh * 0.33f32
+            {
+                return .Some(r)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+test "jei_v2_container_creative_screen_search_and_3d_input_contracts" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+
+    let rows: Vec<JvlVcatRow> = Vec.new<JvlVcatRow>()
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_log", name: "Oak Log", tab: "minecraft:building_blocks" })
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_planks", name: "Oak Planks", tab: "minecraft:building_blocks" })
+    let vcat_hex: str = prim.encode_hex_bytes(jvl_t_encode_vcat(rows).view_of())
+    let k_log: u64 = content.CanonicalKey.item("minecraft", "oak_log").id_hash
+    let k_planks: u64 = content.CanonicalKey.item("minecraft", "oak_planks").id_hash
+    let rb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let r_in: [craft.Ingredient; 1] = [craft.Ingredient.item(k_log, 1i64)]
+    let r_out: [craft.Output; 1] = [craft.Output.guaranteed(k_planks, 4i64)]
+    let _: u32 = craft.MrcpBuilder.add_shapeless(mut rb, 9101u32, r_in, r_out, "minecraft:oak_planks")
+    let mrc2_hex: str = prim.encode_hex_bytes(craft.MrcpBuilder.finish(move rb).view_of())
+
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.5f64, y: 64.0f64, z: 0.5f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        marrow.Save.cfg_set(JEI_CFG_VANILLA_MRC2_HEX, mrc2_hex)
+        on_init()
+
+        // (d) Default SimHost behavior when host screen keys are unset:
+        // always_show defaults to false (hidden with no screen open).
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // With gui_screen_open = true and keys unset at 427x240, full default right panel renders without container carving.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 427i32
+            s.viewport_h = 240i32
+        })
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(unset_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert unset_r.w == 220.0f32 && unset_r.x == 201.0f32
+
+        // (a) ui.mc_container_screen = "0" with mc_screen_open = 1 (no Marrow screen) hides JEI with 0 allocs.
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_container_screen", "0")
+        })
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // Even with always_show = "1", Chat/Options (ui.mc_container_screen = "0") stays hidden.
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
+        jvl_t_clear_frame_all(sim)
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // on_input() does not cancel clicks, KEY_E, or Escape on non-container vanilla screens.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.pointer_x = unset_r.x + 8.0f32
+            s.pointer_y = unset_r.y + 8.0f32
+            s.mouse_buttons = 1u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        marrow.sim_set_key(sim, marrow.KEY_E, true)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        marrow.sim_set_key(sim, marrow.KEY_E, false)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        marrow.sim_advance_frame(sim)
+
+        // Bare 3D world with ui.mc_container_screen = "0" and always_show = "1" is not treated as a chat screen.
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_excl_by_id(sim, "jei.overlay.excl").is_some()
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+
+        // Marrow container screen (gui_screen_id != 0) stays visible even when ui.mc_container_screen = "0".
+        marrow.sim_set_gui_screen(sim, true, 10u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_excl_by_id(sim, "jei.overlay.excl").is_some()
+
+        // hud.hidden and ui.mc_pause_screen suppression still override Marrow screens with 0 allocs.
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_pause_screen", "1")
+        })
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_pause_screen", "0")
+            let _ = s.config.insert("hud.hidden", "1")
+        })
+        jvl_t_clear_frame_all(sim)
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+
+        // (b) Centered Inventory (176x166) vs wider Creative (195x192) + 4px margin exclusions.
+        assert jhk_inspect_add_recipe_bookmark(k_planks, 9101u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 427i32
+            s.viewport_h = 240i32
+            let _ = s.config.insert("ui.mc_container_screen", "1")
+            let _ = s.config.insert("ui.mc_creative_screen", "0")
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(inv_r) = jvl_t_find_right_panel_excl(sim, 427.0f32, 240.0f32) else { assert false; return }
+        let inv_right: f32 = std.f32.floor((427.0f32 - 176.0f32) * 0.5f32) + 176.0f32
+        assert inv_r.x >= inv_right + 4.0f32
+
+        // Switch to Creative (195x192) at 427x240 (1280x720 GUI Scale 3): strictly outside 195x192 + 4px.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_creative_screen", "1")
+        })
+        // Before on_hud_2d runs, clicking inside the Creative window right half is not cancelled.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.pointer_x = 300.0f32
+            s.pointer_y = 120.0f32
+            s.mouse_buttons = 1u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+        on_input()
+
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(cr_r) = jvl_t_find_right_panel_excl(sim, 427.0f32, 240.0f32) else { assert false; return }
+        let cr_left: f32 = std.f32.floor((427.0f32 - 195.0f32) * 0.5f32)
+        let cr_right: f32 = cr_left + 195.0f32
+        assert cr_r.x >= cr_right + 4.0f32
+        assert cr_r.x > inv_r.x
+        let .Some(cr_bm) = jvl_t_find_left_panel_excl(sim, 427.0f32, 240.0f32) else { assert false; return }
+        assert (cr_bm.x + cr_bm.w) <= cr_left - 4.0f32
+
+        // At 320x180 (1280x720 GUI Scale 4), Creative panels hide or stay strictly outside 195x192 + 4px.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 320i32
+            s.viewport_h = 180i32
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let cr4_left: f32 = std.f32.floor((320.0f32 - 195.0f32) * 0.5f32)
+        let cr4_right: f32 = cr4_left + 195.0f32
+        match jvl_t_find_right_panel_excl(sim, 320.0f32, 180.0f32) {
+            .Some(r4) => assert r4.x >= cr4_right + 4.0f32,
+            .None => {},
+        }
+        match jvl_t_find_left_panel_excl(sim, 320.0f32, 180.0f32) {
+            .Some(b4) => assert (b4.x + b4.w) <= cr4_left - 4.0f32,
+            .None => {},
+        }
+
+        // If a Marrow mod screen already registered a center exclusion zone, do not overwrite with 195x192.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 427i32
+            s.viewport_h = 240i32
+        })
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.exclusions.push(("eio.alloy.panel.excl", marrow.rect(180.0f32, 60.0f32, 68.0f32, 120.0f32)))
+        })
+        on_hud_2d()
+        let .Some(mod_r) = jvl_t_find_right_panel_excl(sim, 427.0f32, 240.0f32) else { assert false; return }
+        assert mod_r.x < cr_right
+
+        // (c) Creative search active (ui.mc_creative_search = "1") with JEI search unfocused:
+        // do not cancel KEY_E, KEY_R, KEY_U, KEY_A, KEY_BACKSPACE, or typed chars, and do not open modal.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 640i32
+            s.viewport_h = 360i32
+            let _ = s.config.insert("ui.mc_creative_search", "1")
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(ov640) = jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32) else { assert false; return }
+        let in_x: f32 = ov640.x + 10.0f32
+        let in_y: f32 = ov640.y + 10.0f32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.pointer_x = in_x
+            s.pointer_y = in_y
+            s.key_mods = 0u8
+        })
+        jhk_inspect_set_hovered_key(k_planks)
+        let cs_keys: [u32; 5] = [marrow.KEY_E, marrow.KEY_R, marrow.KEY_U, marrow.KEY_A, marrow.KEY_BACKSPACE]
+        let cki: u64 = 0u64
+        while cki < cs_keys.len() {
+            marrow.sim_set_event_cancelled(sim, false)
+            marrow.sim_set_key(sim, cs_keys[cki], true)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            on_client_tick()
+            assert !jhk_inspect_hw_counts().modal_open
+            marrow.sim_set_key(sim, cs_keys[cki], false)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            on_client_tick()
+            cki += 1u64
+        }
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_push_char(sim, 0x72u32)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        marrow.sim_advance_frame(sim)
+
+        // Clearing ui.mc_creative_search restores KEY_R cancellation when hovering an item.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_creative_search", "0")
+        })
+        jhk_inspect_set_hovered_key(k_planks)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_key(sim, marrow.KEY_R, true)
+        on_input()
+        assert marrow.sim_event_cancelled(sim)
+        marrow.sim_set_key(sim, marrow.KEY_R, false)
+        on_input()
+
+        // (e) 3D play (!host_screen_open && !modal_open && !config_open) never cancels LMB/RMB/MMB
+        // (including release of a previously captured press) or E/WASD/Space, even with always_show = "1"
+        // and stale search focus.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.pointer_x = in_x
+            s.pointer_y = in_y
+            s.mouse_buttons = 2u32
+        })
+        on_input()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.key_mods = marrow.MOD_CTRL
+        })
+        marrow.sim_set_key(sim, marrow.KEY_F, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_F, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.key_mods = 0u8
+        })
+        on_client_tick()
+        assert jei_load_live_snapshot().search_focused
+
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_container_screen", "0")
+            let _ = s.config.insert("ui.mc_creative_screen", "0")
+            s.pointer_x = in_x
+            s.pointer_y = in_y
+        })
+        jhk_inspect_set_hovered_key(k_planks)
+        // Release of previously captured RMB in 3D play must not cancel.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+
+        let mbtns: [u32; 3] = [1u32, 2u32, 4u32]
+        let mi: u64 = 0u64
+        while mi < mbtns.len() {
+            let mb: u32 = mbtns[mi]
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = mb })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            mi += 1u64
+        }
+        let move_keys: [u32; 6] = [
+            marrow.KEY_E, marrow.KEY_W, marrow.KEY_A, marrow.KEY_S, marrow.KEY_D, marrow.KEY_SPACE,
+        ]
+        let mki: u64 = 0u64
+        while mki < move_keys.len() {
+            marrow.sim_set_key(sim, move_keys[mki], true)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            marrow.sim_set_key(sim, move_keys[mki], false)
+            mki += 1u64
+        }
+        // Also verify RMB/WASD with always_show = "0".
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 2u32 })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert !marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.mouse_buttons = 0u32 })
+
+        // Verify removing host keys reverts to unset behavior cleanly.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.remove("ui.mc_container_screen")
+            let _ = s.config.remove("ui.mc_creative_screen")
+            let _ = s.config.remove("ui.mc_creative_search")
+            s.viewport_w = 427i32
+            s.viewport_h = 240i32
+        })
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(restored_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        assert restored_r.x == unset_r.x && restored_r.w == unset_r.w
+
+        on_shutdown()
+    }
+}
+
