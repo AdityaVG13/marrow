@@ -31,20 +31,31 @@ priv const REGION_HDR_CRC_OFF: u64 = 28u64
 
 @derive(Copy, Eq)
 priv struct RegionHeader {
+    /// Archive format version from header bytes `0x04..0x06`.
     pub version: u16,
+    /// Header flag bitmask (must be `0`).
     pub flags: u16,
+    /// Number of indexed chunk records.
     pub count: u32,
+    /// IEEE CRC-32 covering the SoA index table.
     pub index_crc32: u32,
+    /// Declared total archive byte length.
     pub total_bytes: u64,
+    /// Reserved header word (must be `0`).
     pub reserved: u32,
 }
 
 @derive(Copy, Eq)
 priv struct RegionEntryRec {
+    /// Unsigned 64-bit chunk key.
     pub key: u64,
+    /// Insertion sequence number used to keep sorting deterministic.
     pub seq: u64,
+    /// Byte offset inside `RegionBuilder.staging`.
     pub off: u64,
+    /// Payload byte length.
     pub len: u32,
+    /// IEEE CRC-32 of the staged payload bytes.
     pub crc32: u32,
 }
 
@@ -246,11 +257,20 @@ priv fn parse_region_header(raw: [u8]) -> RegionHeader fails { SaveError } {
     if total_bytes < raw.len() {
         fail SaveError.BadHeader
     }
+    let index_crc32: u32 = wire.get_u32_le(raw, 12u64)
+    if count == 0u32 {
+        if index_crc32 != 0u32 {
+            fail SaveError.BadChecksum
+        }
+        if total_bytes != REGION_HEADER_BYTES {
+            fail SaveError.BadHeader
+        }
+    }
     RegionHeader {
         version: ver,
         flags: flags,
         count: count,
-        index_crc32: wire.get_u32_le(raw, 12u64),
+        index_crc32: index_crc32,
         total_bytes: total_bytes,
         reserved: reserved,
     }
@@ -310,6 +330,39 @@ pub fn region_get_checked(raw: [u8], key: u64) -> Option<[u8]> from { raw } fail
     let len: u64 = wire.get_u32_le(raw, len_base + pos * 4u64).to_u64()
     if off > arena_len || len > arena_len - off {
         fail SaveError.BadHeader
+    }
+    if pos == 0u64 && off != 0u64 {
+        fail SaveError.BadHeader
+    }
+    if pos + 1u64 == n && off + len != arena_len {
+        fail SaveError.BadHeader
+    }
+    if pos > 0u64 {
+        let prev_key: u64 = wire.get_u64_le(raw, REGION_HEADER_BYTES + (pos - 1u64) * 8u64)
+        if prev_key == key {
+            fail SaveError.DuplicateKey
+        }
+        if prev_key > key {
+            fail SaveError.BadHeader
+        }
+        let prev_off: u64 = wire.get_u64_le(raw, off_base + (pos - 1u64) * 8u64)
+        let prev_len: u64 = wire.get_u32_le(raw, len_base + (pos - 1u64) * 4u64).to_u64()
+        if prev_off > off || prev_len != off - prev_off {
+            fail SaveError.BadHeader
+        }
+    }
+    if pos + 1u64 < n {
+        let next_key: u64 = wire.get_u64_le(raw, REGION_HEADER_BYTES + (pos + 1u64) * 8u64)
+        if next_key == key {
+            fail SaveError.DuplicateKey
+        }
+        if next_key < key {
+            fail SaveError.BadHeader
+        }
+        let next_off: u64 = wire.get_u64_le(raw, off_base + (pos + 1u64) * 8u64)
+        if next_off != off + len {
+            fail SaveError.BadHeader
+        }
     }
     let slice: [u8] = raw[arena_off + off..arena_off + off + len]
     let stored_crc: u32 = wire.get_u32_le(raw, crc_base + pos * 4u64)

@@ -1134,3 +1134,682 @@ test "cmd_zero_alloc_hardening_scanners" {
         type_ok, type_bad, int_max, int_ovf, coord_ovf, coord_nan
     )
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial 256-case seeded fuzz tests (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+priv const CMD_FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const CMD_FUZZ_CASES: u64 = 256u64
+
+@overflow(wrap)
+priv fn fuzz_splitmix_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn fuzz_repeat_byte(prefix: str, ch: u8, count: u64, suffix: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + count + suffix.len())
+    b.push_str(prefix)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.push_str(suffix)
+    finish_utf8(b)
+}
+
+priv fn fuzz_with_byte(prefix: str, ch: u8, suffix: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + 1u64 + suffix.len())
+    b.push_str(prefix)
+    b.push_byte(ch)
+    b.push_str(suffix)
+    finish_utf8(b)
+}
+
+priv fn fuzz_build_numeric_and_quote_tree() -> CmdTree {
+    let t: CmdTree = CmdTree.new()
+
+    let ci: u32 = CmdTree.add_literal(mut t, "i")
+    let ai: u32 = CmdTree.add_arg(mut t, "v", ArgKind.Int)
+    CmdTree.set_exec(mut t, ai, 10u32)
+    CmdTree.add_child(mut t, ROOT_NODE, ci)
+    CmdTree.add_child(mut t, ci, ai)
+
+    let cl: u32 = CmdTree.add_literal(mut t, "l")
+    let al: u32 = CmdTree.add_arg(mut t, "v", ArgKind.Long)
+    CmdTree.set_exec(mut t, al, 11u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cl)
+    CmdTree.add_child(mut t, cl, al)
+
+    let cf: u32 = CmdTree.add_literal(mut t, "f")
+    let af: u32 = CmdTree.add_arg(mut t, "v", ArgKind.Float)
+    CmdTree.set_exec(mut t, af, 12u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cf)
+    CmdTree.add_child(mut t, cf, af)
+
+    let cd: u32 = CmdTree.add_literal(mut t, "d")
+    let ad: u32 = CmdTree.add_arg(mut t, "v", ArgKind.Double)
+    CmdTree.set_exec(mut t, ad, 13u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cd)
+    CmdTree.add_child(mut t, cd, ad)
+
+    let cq: u32 = CmdTree.add_literal(mut t, "q")
+    let aq: u32 = CmdTree.add_arg(mut t, "s", ArgKind.Quoted)
+    CmdTree.set_exec(mut t, aq, 14u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cq)
+    CmdTree.add_child(mut t, cq, aq)
+
+    let cs: u32 = CmdTree.add_literal(mut t, "say")
+    let a_s: u32 = CmdTree.add_arg(mut t, "m", ArgKind.Greedy)
+    CmdTree.set_exec(mut t, a_s, 15u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cs)
+    CmdTree.add_child(mut t, cs, a_s)
+
+    let cw: u32 = CmdTree.add_literal(mut t, "w")
+    let aw: u32 = CmdTree.add_arg(mut t, "word", ArgKind.Word)
+    CmdTree.set_exec(mut t, aw, 16u32)
+    CmdTree.add_child(mut t, ROOT_NODE, cw)
+    CmdTree.add_child(mut t, cw, aw)
+
+    let ctp: u32 = CmdTree.add_literal(mut t, "tp")
+    let atp_s: u32 = CmdTree.add_arg(mut t, "sel", ArgKind.Selector)
+    let atp_v: u32 = CmdTree.add_arg(mut t, "pos", ArgKind.Vec3)
+    CmdTree.set_exec(mut t, atp_v, 17u32)
+    CmdTree.add_child(mut t, ROOT_NODE, ctp)
+    CmdTree.add_child(mut t, ctp, atp_s)
+    CmdTree.add_child(mut t, atp_s, atp_v)
+
+    t
+}
+
+priv fn fuzz_check_parse_invariants(input: str, pr: ParseResult) {
+    if pr.ok {
+        assert pr.err_pos == 0u32 && pr.err_len == 0u32
+        assert pr.err_msg.len() == 0u64
+    } else {
+        assert pr.handler_id == NO_HANDLER
+        assert pr.args.len() == 0u64
+        assert pr.err_pos.to_u64() <= input.len()
+        assert pr.err_pos.to_u64() + pr.err_len.to_u64() <= input.len()
+        assert pr.err_msg.len() > 0u64
+    }
+}
+
+test "cmd_fuzz_empty_whitespace_and_64k_lines" {
+    let t: CmdTree = fuzz_build_numeric_and_quote_tree()
+
+    // Empty and whitespace-only command lines.
+    let empties: [str; 8] = ["", "/", " ", "   ", "\t", "\r\n", "\t / \r\n", "   /   "]
+    let ei: u64 = 0u64
+    while ei < empties.len() {
+        let r: ParseResult = parse(t, empties[ei], 4u8)
+        assert !r.ok
+        fuzz_check_parse_invariants(empties[ei], r)
+        ei += 1u64
+    }
+
+    // 64 KiB whitespace-only, greedy, unknown, numeric overflow, quoted, escape-run, and selector lines.
+    let ws64: str = fuzz_repeat_byte("", ' ', 65536u64, "")
+    let r_ws: ParseResult = parse(t, ws64, 4u8)
+    assert !r_ws.ok && r_ws.err_pos == 65536u32
+    fuzz_check_parse_invariants(ws64, r_ws)
+    assert suggest(t, ws64, 4u8).len() > 0u64
+
+    let slash_ws64: str = fuzz_repeat_byte("/", ' ', 65535u64, "")
+    assert !parse(t, slash_ws64, 4u8).ok
+
+    let say64: str = fuzz_repeat_byte("/say ", 'a', 65531u64, "")
+    let r_say: ParseResult = parse(t, say64, 0u8)
+    assert r_say.ok && r_say.handler_id == 15u32
+    match r_say.args[0u64] {
+        ParsedArg.Greedy(s) => assert s.len() == 65531u64,
+        _ => assert false,
+    }
+    assert suggest(t, say64, 0u8).len() == 0u64
+
+    let unk64: str = fuzz_repeat_byte("/", 'z', 65535u64, "")
+    let r_unk: ParseResult = parse(t, unk64, 4u8)
+    assert !r_unk.ok
+    fuzz_check_parse_invariants(unk64, r_unk)
+
+    let i_big: str = fuzz_repeat_byte("/i ", '9', 65533u64, "")
+    assert !parse(t, i_big, 0u8).ok
+    let i_zeros: str = fuzz_repeat_byte("/i ", '0', 65532u64, "7")
+    let r_iz: ParseResult = parse(t, i_zeros, 0u8)
+    assert r_iz.ok
+    match r_iz.args[0u64] {
+        ParsedArg.Int(v) => assert v == 7i32,
+        _ => assert false,
+    }
+
+    let l_big: str = fuzz_repeat_byte("/l ", '9', 65533u64, "")
+    assert !parse(t, l_big, 0u8).ok
+    let f_big: str = fuzz_repeat_byte("/f ", '9', 65533u64, "")
+    assert !parse(t, f_big, 0u8).ok
+    let d_big: str = fuzz_repeat_byte("/d ", '9', 65533u64, "")
+    assert !parse(t, d_big, 0u8).ok
+    let d_tiny: str = fuzz_repeat_byte("/d 0.", '0', 65529u64, "1")
+    let r_dt: ParseResult = parse(t, d_tiny, 0u8)
+    fuzz_check_parse_invariants(d_tiny, r_dt)
+
+    let q_ok64: str = fuzz_repeat_byte("/q \"", 'x', 65531u64, "\"")
+    let r_qok: ParseResult = parse(t, q_ok64, 0u8)
+    assert r_qok.ok
+    match r_qok.args[0u64] {
+        ParsedArg.Quoted(s) => assert s.len() == 65531u64,
+        _ => assert false,
+    }
+
+    let q_esc64: str = fuzz_repeat_byte("/q \"", '\\', 65532u64, "")
+    assert !parse(t, q_esc64, 0u8).ok
+
+    let sel64: str = fuzz_repeat_byte("/tp @e[", ' ', 65528u64, "")
+    assert !parse(t, sel64, 0u8).ok
+    assert suggest(t, sel64, 0u8).len() == 0u64
+
+    let coord64: str = fuzz_repeat_byte("/tp @p ~", '9', 65524u64, " 0 0")
+    assert !parse(t, coord64, 0u8).ok
+}
+
+test "cmd_fuzz_quotes_escapes_ints_floats_and_controls" {
+    let t: CmdTree = fuzz_build_numeric_and_quote_tree()
+
+    // Even vs odd runs of trailing backslashes before closing quote (0..=8).
+    let bs_count: u64 = 0u64
+    while bs_count <= 8u64 {
+        let q_line: str = fuzz_repeat_byte("/q \"a", '\\', bs_count, "\"")
+        let pr: ParseResult = parse(t, q_line, 0u8)
+        fuzz_check_parse_invariants(q_line, pr)
+        if (bs_count & 1u64) == 0u64 {
+            assert pr.ok
+            match pr.args[0u64] {
+                ParsedArg.Quoted(s) => assert s.len() == 1u64 + bs_count / 2u64,
+                _ => assert false,
+            }
+        } else {
+            assert !pr.ok && pr.err_msg.contains("unterminated")
+        }
+        // Dangling trailing backslash with no closing quote always fails.
+        let q_open: str = fuzz_repeat_byte("/q \"a", '\\', bs_count, "")
+        assert !parse(t, q_open, 0u8).ok
+        bs_count += 1u64
+    }
+    // Unquoted word preserves trailing backslash literally.
+    let r_unq: ParseResult = parse(t, "/q abc\\", 0u8)
+    assert r_unq.ok
+    match r_unq.args[0u64] {
+        ParsedArg.Quoted(s) => assert s == "abc\\",
+        _ => assert false,
+    }
+    // Missing whitespace after closing quote.
+    assert !parse(t, "/q \"abc\"def", 0u8).ok
+    // Invalid escape sequence.
+    assert !parse(t, "/q \"\\x\"", 0u8).ok
+
+    // i64.MIN / i64.MAX and overflow integers.
+    let r_lmin: ParseResult = parse(t, "/l -9223372036854775808", 0u8)
+    assert r_lmin.ok
+    match r_lmin.args[0u64] {
+        ParsedArg.Long(v) => assert v == std.i64.MIN,
+        _ => assert false,
+    }
+    let r_lmax: ParseResult = parse(t, "/l 9223372036854775807", 0u8)
+    assert r_lmax.ok
+    match r_lmax.args[0u64] {
+        ParsedArg.Long(v) => assert v == std.i64.MAX,
+        _ => assert false,
+    }
+    assert parse(t, "/l +9223372036854775807", 0u8).ok
+    assert parse(t, "/l -00000000000000000000009223372036854775808", 0u8).ok
+    assert parse(t, "/l +00000000000000000000009223372036854775807", 0u8).ok
+    let bad_longs: [str; 13] = [
+        "/l -9223372036854775809",
+        "/l 9223372036854775808",
+        "/l +9223372036854775808",
+        "/l 18446744073709551615",
+        "/l 18446744073709551616",
+        "/l 0000000000000000000009223372036854775808",
+        "/l --1",
+        "/l ++1",
+        "/l +-1",
+        "/l -",
+        "/l +",
+        "/l 1_000",
+        "/l 0x10",
+    ]
+    let bli: u64 = 0u64
+    while bli < bad_longs.len() {
+        assert !parse(t, bad_longs[bli], 0u8).ok
+        bli += 1u64
+    }
+
+    // Exact i64 vs f64 2^63 boundary checks.
+    assert i64_gt_f64(std.i64.MAX, 9223372036854774784.0f64)
+    assert !i64_gt_f64(std.i64.MAX, 9223372036854775808.0f64)
+    assert i64_lt_f64(std.i64.MAX, 9223372036854775808.0f64)
+    assert !i64_lt_f64(std.i64.MIN, -9223372036854775808.0f64)
+    assert !i64_gt_f64(std.i64.MIN, -9223372036854775808.0f64)
+
+    // NaN / Inf / overflow float args across Float, Double, Vec3, and selector distance.
+    let bad_floats: [str; 18] = [
+        "NaN", "nan", "NAN", "+NaN", "-NaN", "sNaN",
+        "Inf", "inf", "INF", "+Inf", "-Inf", "Infinity", "+Infinity", "-Infinity",
+        "1e309", "-1e309", "1e", "0x1p0",
+    ]
+    let bfi: u64 = 0u64
+    while bfi < bad_floats.len() {
+        let tok: str = bad_floats[bfi]
+        let lf: std.bytes.Bytes = std.bytes.Bytes.new()
+        lf.push_str("/f ")
+        lf.push_str(tok)
+        assert !parse(t, finish_utf8(lf), 0u8).ok
+
+        let ld: std.bytes.Bytes = std.bytes.Bytes.new()
+        ld.push_str("/d ")
+        ld.push_str(tok)
+        assert !parse(t, finish_utf8(ld), 0u8).ok
+
+        let lv: std.bytes.Bytes = std.bytes.Bytes.new()
+        lv.push_str("/tp @p ~")
+        lv.push_str(tok)
+        lv.push_str(" 0 0")
+        assert !parse(t, finish_utf8(lv), 0u8).ok
+        bfi += 1u64
+    }
+    // f32 finite boundary vs overflow to +Inf/-Inf.
+    assert parse(t, "/f 3.4028234e38", 0u8).ok
+    assert !parse(t, "/f 3.4028236e38", 0u8).ok
+    assert !parse(t, "/f -3.4028236e38", 0u8).ok
+    assert !parse(t, "/f 1e39", 0u8).ok
+    // f64 finite boundary vs overflow.
+    assert parse(t, "/d 1.7976931348623157e308", 0u8).ok
+    assert !parse(t, "/d 1.7976931348623159e308", 0u8).ok
+    assert parse(t, "/f -0.0", 0u8).ok
+    assert parse(t, "/d +0.0", 0u8).ok
+
+    // Regression: negative-signed zero and underflow rejected in selector distance ranges.
+    let bad_dists: [str; 8] = [
+        "/tp @e[distance=-0] 0 0 0",
+        "/tp @e[distance=-0.0] 0 0 0",
+        "/tp @e[distance=-1e-400] 0 0 0",
+        "/tp @e[distance=-0..5] 0 0 0",
+        "/tp @e[distance=0..-0] 0 0 0",
+        "/tp @e[distance=0..-1e-400] 0 0 0",
+        "/tp @e[distance=..NaN] 0 0 0",
+        "/tp @e[distance=Inf..] 0 0 0",
+    ]
+    let bdi: u64 = 0u64
+    while bdi < bad_dists.len() {
+        assert !parse(t, bad_dists[bdi], 0u8).ok
+        bdi += 1u64
+    }
+    assert parse(t, "/tp @e[distance=0..0] 0 0 0", 0u8).ok
+    assert parse(t, "/tp @e[distance=+0..+5] 0 0 0", 0u8).ok
+
+    // Regression: every disallowed ASCII control byte (0x00..0x08, 0x0B, 0x0C, 0x0E..0x1F, 0x7F) rejected.
+    let c: u16 = 0u16
+    while c <= 0x7Fu16 {
+        let b: u8 = c.to_u8()
+        if is_control_byte(b) {
+            let s_say: str = fuzz_with_byte("/say hi", b, "bye")
+            let rs: ParseResult = parse(t, s_say, 4u8)
+            assert !rs.ok && rs.err_pos == 7u32 && rs.err_len == 1u32
+            assert suggest(t, s_say, 4u8).len() == 0u64
+
+            let s_q: str = fuzz_with_byte("/q \"a", b, "b\"")
+            assert !parse(t, s_q, 4u8).ok
+
+            let s_w: str = fuzz_with_byte("/w a", b, "b")
+            assert !parse(t, s_w, 4u8).ok
+
+            let s_trail: str = fuzz_with_byte("/i 1", b, "")
+            let rt: ParseResult = parse(t, s_trail, 4u8)
+            assert !rt.ok && rt.err_pos == 4u32 && rt.err_len == 1u32
+        }
+        c += 1u16
+    }
+}
+
+test "cmd_fuzz_diamond_dag_depth_cycles_and_permissions" {
+    // 1. Regression: 32-level diamond DAG must not trigger exponential 2^32 backtracking or usage blowup.
+    let dt: CmdTree = CmdTree.new()
+    let prev: u32 = CmdTree.add_literal(mut dt, "dia")
+    CmdTree.add_child(mut dt, ROOT_NODE, prev)
+    let lvl: u32 = 0u32
+    while lvl < 32u32 {
+        let left: u32 = CmdTree.add_arg(mut dt, "i", ArgKind.Int)
+        let right: u32 = CmdTree.add_arg(mut dt, "d", ArgKind.Double)
+        let join: u32 = CmdTree.add_literal(mut dt, "x")
+        CmdTree.add_child(mut dt, prev, left)
+        CmdTree.add_child(mut dt, prev, right)
+        CmdTree.add_child(mut dt, left, join)
+        CmdTree.add_child(mut dt, right, join)
+        prev = join
+        lvl += 1u32
+    }
+    let done: u32 = CmdTree.add_literal(mut dt, "end")
+    CmdTree.set_exec(mut dt, done, 777u32)
+    CmdTree.add_child(mut dt, prev, done)
+
+    let dia_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    dia_buf.push_str("/dia")
+    let di: u32 = 0u32
+    while di < 32u32 {
+        dia_buf.push_str(" 1 x")
+        di += 1u32
+    }
+    let dia_prefix: str = finish_utf8(dia_buf)
+
+    let dia_fail_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    dia_fail_b.push_str(dia_prefix)
+    dia_fail_b.push_str(" nope")
+    let dia_fail: str = finish_utf8(dia_fail_b)
+    let r_df: ParseResult = parse(dt, dia_fail, 0u8)
+    assert !r_df.ok
+    fuzz_check_parse_invariants(dia_fail, r_df)
+
+    let dia_ok_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    dia_ok_b.push_str(dia_prefix)
+    dia_ok_b.push_str(" end")
+    let r_do: ParseResult = parse(dt, finish_utf8(dia_ok_b), 0u8)
+    assert r_do.ok && r_do.handler_id == 777u32 && r_do.args.len() == 32u64
+
+    let dia_sug_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    dia_sug_b.push_str(dia_prefix)
+    dia_sug_b.push_str(" e")
+    let s_dia: Vec<Suggestion> = suggest(dt, finish_utf8(dia_sug_b), 0u8)
+    assert s_dia.len() == 1u64 && s_dia[0u64].text == "end"
+
+    // Non-executable 32-level diamond returns "" quickly instead of 2^32 visits.
+    CmdTree.clear_exec(mut dt, done)
+    assert format_usage(dt, "dia", 0u8) == ""
+    // Executable 32-level diamond terminates bounded by MAX_USAGE_LINES / MAX_USAGE_STEPS.
+    CmdTree.set_exec(mut dt, done, 777u32)
+    let u_dia: str = format_usage(dt, "dia", 0u8)
+    assert u_dia.len() > 0u64
+
+    // 2. Regression: deep linear chain succeeds up to MAX_PARSE_DEPTH and fails cleanly beyond it.
+    let deep: CmdTree = CmdTree.new()
+    let cur: u32 = ROOT_NODE
+    let d_in_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d_in_too: std.bytes.Bytes = std.bytes.Bytes.new()
+    let step: u32 = 0u32
+    while step < 280u32 {
+        let nxt: u32 = CmdTree.add_literal(mut deep, "a")
+        CmdTree.add_child(mut deep, cur, nxt)
+        if step == 255u32 {
+            CmdTree.set_exec(mut deep, nxt, 256u32)
+        }
+        if step == 279u32 {
+            CmdTree.set_exec(mut deep, nxt, 280u32)
+        }
+        if step < 256u32 {
+            d_in_ok.push_str(" a")
+        }
+        d_in_too.push_str(" a")
+        cur = nxt
+        step += 1u32
+    }
+    let r_d256: ParseResult = parse(deep, finish_utf8(d_in_ok), 0u8)
+    assert r_d256.ok && r_d256.handler_id == 256u32
+    let r_d280: ParseResult = parse(deep, finish_utf8(d_in_too), 0u8)
+    assert !r_d280.ok && r_d280.err_msg.contains("deep")
+
+    // 3. Regression: manually mutated cyclic CmdTree terminates cleanly in parse, suggest, and format_usage.
+    let cyc: CmdTree = CmdTree.new()
+    let n1: u32 = CmdTree.add_literal(mut cyc, "loop")
+    let n2: u32 = CmdTree.add_literal(mut cyc, "go")
+    CmdTree.set_exec(mut cyc, n2, 99u32)
+    CmdTree.add_child(mut cyc, ROOT_NODE, n1)
+    CmdTree.add_child(mut cyc, n1, n2)
+    cyc.nodes[n2.to_u64()].children.push(n1)
+    cyc.nodes[n1.to_u64()].children.push(n1)
+    let cyc_line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ci: u32 = 0u32
+    while ci < 300u32 {
+        cyc_line.push_str(" loop")
+        ci += 1u32
+    }
+    let cyc_s: str = finish_utf8(cyc_line)
+    assert !parse(cyc, cyc_s, 0u8).ok
+    let _csug: Vec<Suggestion> = suggest(cyc, cyc_s, 0u8)
+    let _cuse: str = format_usage(cyc, "loop", 0u8)
+    assert _cuse.contains("/loop go")
+
+    // 4. Regression: ROOT_NODE.min_perm enforced by parse, suggest, and format_usage (even if ROOT_NODE is executable).
+    let rt: CmdTree = CmdTree.new()
+    CmdTree.set_perm(mut rt, ROOT_NODE, 2u8)
+    CmdTree.set_exec(mut rt, ROOT_NODE, 50u32)
+    let open_child: u32 = CmdTree.add_literal(mut rt, "ping")
+    CmdTree.set_exec(mut rt, open_child, 51u32)
+    CmdTree.add_child(mut rt, ROOT_NODE, open_child)
+    assert !parse(rt, "", 0u8).ok && parse(rt, "", 0u8).err_msg.contains("permission")
+    assert !parse(rt, "/ping", 1u8).ok && parse(rt, "/ping", 1u8).err_msg.contains("permission")
+    assert suggest(rt, "", 1u8).len() == 0u64
+    assert format_usage(rt, "", 1u8) == ""
+    assert format_usage(rt, "ping", 1u8) == ""
+    let r_rt_ok: ParseResult = parse(rt, "", 2u8)
+    assert r_rt_ok.ok && r_rt_ok.handler_id == 50u32
+    let r_ping_ok: ParseResult = parse(rt, "/ping", 2u8)
+    assert r_ping_ok.ok && r_ping_ok.handler_id == 51u32
+    assert suggest(rt, "", 2u8).len() == 1u64
+    assert format_usage(rt, "ping", 2u8).contains("/ping")
+
+    // 5. Permission-level bypass checks across slashes, case, parent-restricted-child-open, sibling fallback, and perm 255.
+    let pt: CmdTree = CmdTree.new()
+    let op: u32 = CmdTree.add_literal(mut pt, "op")
+    CmdTree.set_perm(mut pt, op, 3u8)
+    let op_sub: u32 = CmdTree.add_literal(mut pt, "grant")
+    CmdTree.set_perm(mut pt, op_sub, 0u8)
+    CmdTree.set_exec(mut pt, op_sub, 900u32)
+    CmdTree.add_child(mut pt, ROOT_NODE, op)
+    CmdTree.add_child(mut pt, op, op_sub)
+
+    let ultra: u32 = CmdTree.add_literal(mut pt, "console")
+    CmdTree.set_perm(mut pt, ultra, 255u8)
+    CmdTree.set_exec(mut pt, ultra, 901u32)
+    CmdTree.add_child(mut pt, ROOT_NODE, ultra)
+
+    let msg: u32 = CmdTree.add_literal(mut pt, "msg")
+    let msg_admin: u32 = CmdTree.add_literal(mut pt, "admin")
+    CmdTree.set_perm(mut pt, msg_admin, 4u8)
+    CmdTree.set_exec(mut pt, msg_admin, 902u32)
+    let msg_user: u32 = CmdTree.add_arg(mut pt, "user", ArgKind.Word)
+    CmdTree.set_perm(mut pt, msg_user, 0u8)
+    CmdTree.set_exec(mut pt, msg_user, 903u32)
+    CmdTree.add_child(mut pt, ROOT_NODE, msg)
+    CmdTree.add_child(mut pt, msg, msg_admin)
+    CmdTree.add_child(mut pt, msg, msg_user)
+
+    let bypass_inputs: [str; 6] = ["/op grant", "op grant", "  /  op grant", "//op grant", "/OP grant", "/op\tgrant"]
+    let bi: u64 = 0u64
+    while bi < bypass_inputs.len() {
+        let p: u8 = 0u8
+        while p < 3u8 {
+            assert !parse(pt, bypass_inputs[bi], p).ok
+            p += 1u8
+        }
+        bi += 1u64
+    }
+    assert parse(pt, "/op grant", 3u8).ok
+    assert suggest(pt, "/op ", 2u8).len() == 0u64
+    assert format_usage(pt, "op", 2u8) == ""
+    assert !parse(pt, "/console", 4u8).ok
+    assert parse(pt, "/console", 255u8).ok
+
+    // Ambiguous sibling: perm 0 cannot hit restricted literal handler 902, falls through to open arg handler 903.
+    let r_m0: ParseResult = parse(pt, "/msg admin", 0u8)
+    assert r_m0.ok && r_m0.handler_id == 903u32
+    let r_m4: ParseResult = parse(pt, "/msg admin", 4u8)
+    assert r_m4.ok && r_m4.handler_id == 902u32
+    assert suggest(pt, "/msg ", 0u8).len() == 0u64
+    assert suggest(pt, "/msg ", 4u8).len() == 1u64
+}
+
+test "cmd_fuzz_256_seeded_adversarial_corpus" {
+    let t: CmdTree = build_sample_tree()
+    let rng: u64 = CMD_FUZZ_SEED
+    let prefixes: [str; 10] = [
+        "",
+        "/",
+        "//",
+        "/mek radiation add @p ",
+        "/mek radiation clear ",
+        "/tp @e[",
+        "/rs craft \"",
+        "/say ",
+        "/seed ",
+        "/scale ",
+    ]
+    let atoms: [str; 16] = [
+        " ",
+        "\t",
+        "\\",
+        "\"",
+        "NaN",
+        "-Infinity",
+        "1e309",
+        "9223372036854775808",
+        "-9223372036854775808",
+        "-9223372036854775809",
+        "distance=-0..0",
+        "limit=2147483648",
+        "~^",
+        "minecraft:stone",
+        "add",
+        "clear",
+    ]
+
+    let case_idx: u64 = 0u64
+    let ok_hits: u64 = 0u64
+    let ctrl_hits: u64 = 0u64
+    while case_idx < CMD_FUZZ_CASES {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let p_idx: u64 = fuzz_splitmix_next(mut rng) % prefixes.len()
+        b.push_str(prefixes[p_idx])
+        let parts: u64 = fuzz_splitmix_next(mut rng) % 10u64
+        let k: u64 = 0u64
+        while k < parts {
+            let r: u64 = fuzz_splitmix_next(mut rng)
+            let kind: u64 = r % 16u64
+            if kind == 0u64 {
+                b.push_byte(((r >> 8u64) % 0x20u64).to_u8())
+            } else if kind == 1u64 && (case_idx & 3u64) == 0u64 {
+                b.push_byte(if (r & 0x100u64) == 0u64 { 0x00u8 } else { 0x7Fu8 })
+            } else if kind == 2u64 {
+                b.push_str("é中")
+            } else if kind == 3u64 || kind == 4u64 {
+                let ch: u8 = (32u64 + ((r >> 8u64) % 95u64)).to_u8()
+                b.push_byte(ch)
+            } else {
+                let a_idx: u64 = (r >> 8u64) % atoms.len()
+                b.push_str(atoms[a_idx])
+            }
+            k += 1u64
+        }
+        let sample: str = finish_utf8(b)
+        let raw: [u8] = sample
+        let has_ctrl: bool = find_control_byte(raw) is .Some(_)
+        if has_ctrl {
+            ctrl_hits += 1u64
+        }
+
+        let perm: u8 = 0u8
+        while perm <= 4u8 {
+            let pr1: ParseResult = parse(t, sample, perm)
+            let pr2: ParseResult = parse(t, sample, perm)
+            assert pr1.ok == pr2.ok && pr1.handler_id == pr2.handler_id && pr1.err_pos == pr2.err_pos && pr1.err_len == pr2.err_len
+            fuzz_check_parse_invariants(sample, pr1)
+            if has_ctrl {
+                assert !pr1.ok
+            }
+            if pr1.ok {
+                ok_hits += 1u64
+                // Enforce sample tree's exact minimum permission per handler_id.
+                if pr1.handler_id == 400u32 {
+                    assert perm >= 1u8
+                } else if pr1.handler_id == 100u32 || pr1.handler_id == 200u32 || pr1.handler_id == 500u32 {
+                    assert perm >= 2u8
+                } else if pr1.handler_id == 101u32 {
+                    assert perm >= 3u8
+                } else if pr1.handler_id == 700u32 {
+                    assert perm >= 4u8
+                }
+            } else if sample.len() <= 256u64 {
+                let _fe: str = format_error(sample, pr1)
+                assert _fe.len() >= sample.len()
+            }
+
+            let sugs: Vec<Suggestion> = suggest(t, sample, perm)
+            if has_ctrl {
+                assert sugs.len() == 0u64
+            }
+            let si: u64 = 0u64
+            while si < sugs.len() {
+                assert sugs[si].start <= sugs[si].end && sugs[si].end.to_u64() <= sample.len()
+                assert sugs[si].text.len() > 0u64
+                if si > 0u64 {
+                    assert !(sugs[si].text == sugs[si - 1u64].text && sugs[si].start == sugs[si - 1u64].start && sugs[si].end == sugs[si - 1u64].end)
+                }
+                si += 1u64
+            }
+            perm += 1u8
+        }
+
+        // Also fuzz zero-alloc raw byte scanners with arbitrary invalid UTF-8 / control bytes.
+        let rlen: u64 = fuzz_splitmix_next(mut rng) % 32u64
+        let rbuf: Vec<u8> = Vec.with_capacity<u8>(rlen)
+        let ri: u64 = 0u64
+        while ri < rlen {
+            rbuf.push((fuzz_splitmix_next(mut rng) & 0xFFu64).to_u8())
+            ri += 1u64
+        }
+        let rs: [u8] = rbuf.view_of()
+        let lit: [u8] = "mek"
+        let _a: Option<u64> = scan_literal(rs, 0u64, lit)
+        let _b: Option<u64> = scan_ident(rs, 0u64)
+        let _c: Option<ScannedCoord> = scan_coord(rs, 0u64)
+        let _d: Option<ScannedCoord> = scan_block_coord(rs, 0u64)
+        let _e: Option<(Option<f64>, Option<f64>)> = parse_distance_range(rs, 0u64, rs.len())
+        let _f: bool = is_valid_type_filter(rs, 0u64, rs.len())
+        let _g: Option<i32> = parse_i32_ascii(rs, 0u64, rs.len())
+        let _h: Option<f64> = parse_f64_ascii(rs, 0u64, rs.len())
+        if _c is .Some(sc) {
+            assert std.f64.is_finite(sc.coord.val) && sc.end <= rs.len()
+        }
+        if _h is .Some(fv) {
+            assert std.f64.is_finite(fv)
+        }
+
+        case_idx += 1u64
+    }
+    assert case_idx == CMD_FUZZ_CASES
+    assert ok_hits > 0u64
+    assert ctrl_hits > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_adversarial_cmd_probe(clean: [u8], with_nul: [u8], neg_zero_dist: [u8]) -> bool {
+    if find_control_byte(clean) is .Some(_) {
+        return false
+    }
+    if find_control_byte(with_nul) != .Some(3u64) {
+        return false
+    }
+    if parse_distance_range(neg_zero_dist, 0u64, neg_zero_dist.len()) is .Some(_) {
+        return false
+    }
+    is_control_byte(0x00u8) && is_control_byte(0x7Fu8) && !is_control_byte(' ') && !is_control_byte('\n')
+}
+
+test "cmd_fuzz_zero_alloc_adversarial_probe" {
+    let clean: [u8] = "/mek info"
+    let with_nul: [u8; 5] = [0x2Fu8, 0x6Du8, 0x65u8, 0x00u8, 0x6Bu8]
+    let neg_zero_dist: [u8] = "-1e-400"
+    assert zero_alloc_adversarial_cmd_probe(clean, with_nul, neg_zero_dist)
+}

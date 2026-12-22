@@ -1057,3 +1057,416 @@ test "adversarial region overlap, gap, huge count/offset, zero-alloc probe, and 
         trial += 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 24 audit: zero-alloc early-rejects, empty/neighbor region checks,
+// deflate header guards, and 256-case resealed adversarial fuzz
+// (seed 0x6D6172726F77u64).
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_save_early_reject_probe(
+    blob_empty_ok: [u8],
+    blob_bad_crc: [u8],
+    blob_bad_b3: [u8],
+    blob_bad_res: [u8],
+    blob_bad_flag: [u8],
+    blob_too_big: [u8],
+    blob_len_mismatch: [u8],
+    blob_def_empty: [u8],
+    blob_def_1b: [u8],
+    blob_def_btype3: [u8],
+    blob_def_stored_short: [u8],
+    blob_def_dyn_short: [u8],
+    reg_empty_bad_crc: [u8],
+    reg_empty_bad_sz: [u8],
+    reg_overlap: [u8],
+    reg_gap: [u8],
+    reg_bad_ver: [u8],
+    reg_huge_tot: [u8],
+    wal_huge_len: [u8],
+    wal_bad_pad: [u8],
+) -> u64 {
+    let hits: u64 = 0u64
+    if (try inspect_blob([])) is .Err(.Truncated) { hits += 1u64 }
+    if (try inspect_blob(b"MSAV0\x00\x00\x00")) is .Err(.BadMagic) { hits += 1u64 }
+    if (try inspect_blob(blob_empty_ok[0u64..71u64])) is .Err(.Truncated) { hits += 1u64 }
+    if (try inspect_blob(blob_bad_crc)) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try inspect_blob(blob_bad_res)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_blob(blob_bad_flag)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_blob(blob_len_mismatch)) is .Err(.BadHeader) { hits += 1u64 }
+
+    if (try decode_blob(blob_empty_ok, 0u32)).is_ok() { hits += 1u64 }
+    if (try decode_blob(blob_bad_crc, 64u32)) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try decode_blob(blob_bad_b3, 64u32)) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try decode_blob(blob_bad_res, 64u32)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try decode_blob(blob_bad_flag, 64u32)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try decode_blob(blob_too_big, 4u32)) is .Err(.TooLarge) { hits += 1u64 }
+    if (try decode_blob(blob_len_mismatch, 64u32)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try decode_blob(blob_def_empty, 65536u32)) is .Err(.TooLarge) { hits += 1u64 }
+    if (try decode_blob(blob_def_empty, 0xFFFF_FFFFu32)) is .Err(.CorruptStream) { hits += 1u64 }
+    if (try decode_blob(blob_def_1b, 65536u32)) is .Err(.CorruptStream) { hits += 1u64 }
+    if (try decode_blob(blob_def_btype3, 65536u32)) is .Err(.CorruptStream) { hits += 1u64 }
+    if (try decode_blob(blob_def_stored_short, 65536u32)) is .Err(.CorruptStream) { hits += 1u64 }
+    if (try decode_blob(blob_def_dyn_short, 65536u32)) is .Err(.CorruptStream) { hits += 1u64 }
+
+    if (try region_get_checked([], 0u64)) is .Err(.Truncated) { hits += 1u64 }
+    if (try region_get_checked(b"XXXX", 0u64)) is .Err(.BadMagic) { hits += 1u64 }
+    if (try region_get_checked(reg_bad_ver, 10u64)) is .Err(.UnsupportedVersion) { hits += 1u64 }
+    if (try region_get_checked(reg_huge_tot, 10u64)) is .Err(.Truncated) { hits += 1u64 }
+    if (try region_get_checked(reg_empty_bad_crc, 10u64)) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try region_get_checked(reg_empty_bad_sz, 10u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try region_get_checked(reg_overlap, 10u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try region_get_checked(reg_overlap, 20u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try region_get_checked(reg_gap, 10u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if (try region_get_checked(reg_gap, 20u64)) is .Err(.BadHeader) { hits += 1u64 }
+    if region_count(reg_empty_bad_crc) == 0u32 { hits += 1u64 }
+    if region_count(reg_empty_bad_sz) == 0u32 { hits += 1u64 }
+
+    if (try wal_next([], 0u64)) is .Ok(.None) { hits += 1u64 }
+    if (try wal_next(b"short", 0u64)) is .Err(.Truncated) { hits += 1u64 }
+    if (try wal_next(wal_huge_len, 0u64)) is .Err(.Truncated) { hits += 1u64 }
+    if (try wal_next(wal_bad_pad, 0u64)) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try wal_next(wal_bad_pad, 0xFFFF_FFFF_FFFF_FFFFu64)) is .Err(.BadHeader) { hits += 1u64 }
+    hits
+}
+
+priv fn build_two_entry_region() -> Vec<u8> {
+    let b: RegionBuilder = RegionBuilder.new()
+    b.put(10u64, b"ten")
+    b.put(20u64, b"twenty")
+    must_finish_region(move b)
+}
+
+test "adversarial save empty region, local neighbor checks, deflate early reject, and zero-alloc probe" {
+    // Empty region (count = 0) with non-zero index_crc32 or non-empty arena rejected everywhere.
+    let empty_bad_crc: Vec<u8> = must_finish_region(move RegionBuilder.new())
+    wire.put_u32_le(mut empty_bad_crc.view_of_mut(), 12u64, 0xDEAD_BEEFu32)
+    let hcrc0: u32 = std.hash.crc32(empty_bad_crc.view_of()[0u64..REGION_HDR_CRC_OFF])
+    wire.put_u32_le(mut empty_bad_crc.view_of_mut(), REGION_HDR_CRC_OFF, hcrc0)
+    assert (try region_verify_all(empty_bad_crc.view_of())) is .Err(.BadChecksum)
+    assert (try region_get_checked(empty_bad_crc.view_of(), 0u64)) is .Err(.BadChecksum)
+    assert region_get(empty_bad_crc.view_of(), 0u64).is_none()
+
+    let empty_bad_sz: Vec<u8> = must_finish_region(move RegionBuilder.new())
+    let pi: u64 = 0u64
+    while pi < 8u64 {
+        empty_bad_sz.push(0xAAu8)
+        pi += 1u64
+    }
+    wire.put_u64_le(mut empty_bad_sz.view_of_mut(), 16u64, 40u64)
+    reseal_region(mut empty_bad_sz.view_of_mut(), 0u64)
+    assert (try region_verify_all(empty_bad_sz.view_of())) is .Err(.BadHeader)
+    assert (try region_get_checked(empty_bad_sz.view_of(), 0u64)) is .Err(.BadHeader)
+
+    // O(1) neighbor checks in `region_get_checked` catch overlap, gap, tail gap, swapped, dup, unsorted.
+    let base: Vec<u8> = build_two_entry_region()
+    let off_base: u64 = REGION_HEADER_BYTES + 16u64
+    let len_base: u64 = REGION_HEADER_BYTES + 32u64
+    let crc_base: u64 = REGION_HEADER_BYTES + 40u64
+    let crc_ten: u32 = std.hash.crc32(b"ten")
+
+    let overlap: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut overlap.view_of_mut(), off_base + 8u64, 0u64)
+    wire.put_u32_le(mut overlap.view_of_mut(), len_base + 4u64, 3u32)
+    wire.put_u32_le(mut overlap.view_of_mut(), crc_base + 4u64, crc_ten)
+    reseal_region(mut overlap.view_of_mut(), 2u64)
+    assert (try region_get_checked(overlap.view_of(), 10u64)) is .Err(.BadHeader)
+    assert (try region_get_checked(overlap.view_of(), 20u64)) is .Err(.BadHeader)
+
+    let gap: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut gap.view_of_mut(), len_base, 2u32)
+    wire.put_u32_le(mut gap.view_of_mut(), crc_base, std.hash.crc32(b"te"))
+    reseal_region(mut gap.view_of_mut(), 2u64)
+    assert (try region_get_checked(gap.view_of(), 10u64)) is .Err(.BadHeader)
+    assert (try region_get_checked(gap.view_of(), 20u64)) is .Err(.BadHeader)
+
+    let tail_gap: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u32_le(mut tail_gap.view_of_mut(), len_base + 4u64, 5u32)
+    wire.put_u32_le(mut tail_gap.view_of_mut(), crc_base + 4u64, std.hash.crc32(b"twent"))
+    reseal_region(mut tail_gap.view_of_mut(), 2u64)
+    assert (try region_get_checked(tail_gap.view_of(), 20u64)) is .Err(.BadHeader)
+
+    let dup: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u64_le(mut dup.view_of_mut(), REGION_HEADER_BYTES + 8u64, 10u64)
+    reseal_region(mut dup.view_of_mut(), 2u64)
+    assert (try region_get_checked(dup.view_of(), 10u64)) is .Err(.DuplicateKey)
+
+    let bad_ver: Vec<u8> = clone_vec(base.view_of())
+    wire.put_u16_le(mut bad_ver.view_of_mut(), 4u64, 2u16)
+    reseal_region(mut bad_ver.view_of_mut(), 2u64)
+
+    let huge_tot: Vec<u8> = must_finish_region(move RegionBuilder.new())
+    wire.put_u64_le(mut huge_tot.view_of_mut(), 16u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    reseal_region(mut huge_tot.view_of_mut(), 0u64)
+
+    // `chunk_key` signed coordinate boundaries round-trip losslessly.
+    let i32_min: i32 = -2147483647i32 - 1i32
+    let i32_max: i32 = 2147483647i32
+    let coords: [(i32, i32); 5] = [
+        (i32_min, i32_min),
+        (i32_min, i32_max),
+        (-1i32, 0i32),
+        (0i32, 0i32),
+        (i32_max, i32_max),
+    ]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let k: u64 = chunk_key(coords[ci].0, coords[ci].1)
+        assert chunk_key_x(k) == coords[ci].0 && chunk_key_z(k) == coords[ci].1
+        ci += 1u64
+    }
+
+    // `BlobFrame` early-reject deflate streams and `try_encode_blob` round-trips.
+    let blob_empty_ok: Vec<u8> = try_encode_blob(0u64, 0u32, [], false)?
+    let blob_max_meta: Vec<u8> = try_encode_blob(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFFu32, make_repetitive(128u64).view_of(), true)?
+    let dec_max: DecodedBlob = decode_blob(blob_max_meta.view_of(), 128u32)?
+    assert dec_max.schema_hash == 0xFFFF_FFFF_FFFF_FFFFu64 && dec_max.schema_version == 0xFFFF_FFFFu32
+    assert dec_max.compressed && dec_max.payload.len() == 128u64
+
+    let blob_bad_crc: Vec<u8> = clone_vec(blob_empty_ok.view_of())
+    blob_bad_crc[8u64] = 1u8
+    let blob_bad_b3: Vec<u8> = clone_vec(blob_empty_ok.view_of())
+    blob_bad_b3[BLOB_DIGEST_OFF] = blob_bad_b3[BLOB_DIGEST_OFF] ^ 0x80u8
+    let blob_bad_res: Vec<u8> = clone_vec(blob_empty_ok.view_of())
+    wire.put_u32_le(mut blob_bad_res.view_of_mut(), 32u64, 1u32)
+    reseal_blob(mut blob_bad_res.view_of_mut())
+    let blob_bad_flag: Vec<u8> = clone_vec(blob_empty_ok.view_of())
+    wire.put_u32_le(mut blob_bad_flag.view_of_mut(), 12u64, 4u32)
+    reseal_blob(mut blob_bad_flag.view_of_mut())
+    let blob_too_big: Vec<u8> = encode_blob(1u64, 1u32, b"12345678", false)
+    let blob_len_mismatch: Vec<u8> = clone_vec(blob_empty_ok.view_of())
+    wire.put_u32_le(mut blob_len_mismatch.view_of_mut(), 24u64, 9u32)
+    reseal_blob(mut blob_len_mismatch.view_of_mut())
+
+    let blob_def_empty: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 0xFFFF_FFFFu32, [])
+    let blob_def_1b: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 1024u32, [0x02u8])
+    let blob_def_btype3: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 1024u32, [0x06u8, 0u8])
+    let blob_def_stored_short: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 1024u32, [0x01u8, 0u8, 0u8, 0xFFu8])
+    let blob_def_dyn_short: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, 1024u32, [0x05u8, 0u8])
+    assert (try decode_blob(blob_def_empty.view_of(), 0xFFFF_FFFFu32)) is .Err(.CorruptStream)
+
+    // `SchemaMigrator` u32.MAX boundaries and `SchemaPlan` helpers.
+    let mig: SchemaMigrator = SchemaMigrator.new()
+    mig.add_step(0u32, 0xFFFF_FFFEu32, 10u32)
+    mig.add_step(0xFFFF_FFFEu32, 0xFFFF_FFFFu32, 20u32)
+    assert mig.len() == 2u64
+    mig.validate()?
+    mig.validate_chain()?
+    let p_all: SchemaPlan = mig.plan(0u32, 0xFFFF_FFFFu32)?
+    assert p_all.len() == 2u64 && !p_all.is_empty()
+    assert p_all.step(1u64).is_some() && p_all.step(2u64).is_none()
+    let p_noop: SchemaPlan = mig.plan(0xFFFF_FFFFu32, 0xFFFF_FFFFu32)?
+    assert p_noop.is_empty()
+    assert (try mig.plan(0xFFFF_FFFFu32, 0xFFFF_FFFEu32)) is .Err(.UnsupportedVersion)
+
+    let bad_mig: SchemaMigrator = SchemaMigrator.new()
+    bad_mig.add_step(2u32, 1u32, 1u32)
+    assert (try bad_mig.plan(0u32, 0u32)) is .Err(.UnsupportedVersion)
+
+    let wal_huge_len: Vec<u8> = Vec.filled<u8>(WAL_HEADER_BYTES, 0u8)
+    wire.put_u32_le(mut wal_huge_len.view_of_mut(), 0u64, 0xFFFF_FFFFu32)
+    let wlog: WalLog = WalLog.with_capacity(64u64)
+    wlog.append_flags(0xFFFF_FFFF_FFFF_FFFFu64, 7u16, 0xBEEFu16, b"a")
+    let wal_bad_pad: Vec<u8> = wlog.into_vec()
+    wal_bad_pad[WAL_HEADER_BYTES + 1u64] = 0x01u8
+    reseal_wal_record(mut wal_bad_pad.view_of_mut(), 0u64, 1u64)
+
+    let hits: u64 = zero_alloc_save_early_reject_probe(
+        blob_empty_ok.view_of(),
+        blob_bad_crc.view_of(),
+        blob_bad_b3.view_of(),
+        blob_bad_res.view_of(),
+        blob_bad_flag.view_of(),
+        blob_too_big.view_of(),
+        blob_len_mismatch.view_of(),
+        blob_def_empty.view_of(),
+        blob_def_1b.view_of(),
+        blob_def_btype3.view_of(),
+        blob_def_stored_short.view_of(),
+        blob_def_dyn_short.view_of(),
+        empty_bad_crc.view_of(),
+        empty_bad_sz.view_of(),
+        overlap.view_of(),
+        gap.view_of(),
+        bad_ver.view_of(),
+        huge_tot.view_of(),
+        wal_huge_len.view_of(),
+        wal_bad_pad.view_of(),
+    )
+    assert hits == 37u64
+}
+
+test "seeded_256_case_adversarial_save_resealed_fuzz" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let blob_cmp: Vec<u8> = encode_blob(55u64, 2u32, make_repetitive(256u64).view_of(), true)
+    let blob_raw: Vec<u8> = encode_blob(55u64, 2u32, b"hello-save", false)
+    let reg_base: Vec<u8> = build_two_entry_region()
+    let wlog: WalLog = WalLog.new()
+    wlog.append(1u64, 1u16, b"a")
+    wlog.append(2u64, 2u16, b"bc")
+    wlog.append(3u64, 3u16, b"def")
+    wlog.append(4u64, 4u16, b"ghij")
+    let wal_base: Vec<u8> = wlog.into_vec()
+
+    let trial: u64 = 0u64
+    let blob_rejected: u64 = 0u64
+    let reg_rejected: u64 = 0u64
+    while trial < 256u64 {
+        // 1. BlobFrame mutation with resealed CRC-32 + BLAKE3 on half the trials.
+        let bs: Vec<u8> = if (trial & 1u64) == 0u64 {
+            clone_vec(blob_cmp.view_of())
+        } else {
+            clone_vec(blob_raw.view_of())
+        }
+        let bflips: u64 = 1u64 + rng.below(4u64)
+        let bf: u64 = 0u64
+        while bf < bflips {
+            let p: u64 = rng.below(bs.len())
+            bs[p] = bs[p] ^ (1u64 << rng.below(8u64)).to_u8()
+            bf += 1u64
+        }
+        if (trial & 2u64) == 0u64 && bs.len() >= BLOB_HEADER_BYTES {
+            // Keep magic intact so resealed mutations exercise deep header/DEFLATE validation.
+            bs[0u64] = 0x4Du8; bs[1u64] = 0x53u8; bs[2u64] = 0x41u8; bs[3u64] = 0x56u8
+            bs[4u64] = 0x31u8; bs[5u64] = 0u8; bs[6u64] = 0u8; bs[7u64] = 0u8
+            reseal_blob(mut bs.view_of_mut())
+        }
+        let bend: u64 = if (trial & 7u64) == 0u64 { rng.below(bs.len() + 1u64) } else { bs.len() }
+        let bv: [u8] = bs.view_of()[0u64..bend]
+        let _ = try inspect_blob(bv)
+        let cap: u32 = if (trial & 3u64) == 0u64 { 0u32 } else if (trial & 3u64) == 1u64 { 64u32 } else if (trial & 3u64) == 2u64 { 4096u32 } else { 0xFFFF_FFFFu32 }
+        let bdec: Result<DecodedBlob, SaveError> = try decode_blob(bv, cap)
+        if bdec is .Ok(d) {
+            let re: Vec<u8> = try_encode_blob(d.schema_hash, d.schema_version, d.payload.view_of(), d.compressed)?
+            let d2: DecodedBlob = decode_blob(re.view_of(), cap)?
+            assert std.bytes.eq(d.payload.view_of(), d2.payload.view_of())
+            assert d.schema_hash == d2.schema_hash && d.schema_version == d2.schema_version
+        } else {
+            blob_rejected += 1u64
+        }
+
+        // 2. RegionStore mutation with resealed index + header CRC-32 when count fits.
+        let rs: Vec<u8> = clone_vec(reg_base.view_of())
+        let rkind: u64 = rng.below(3u64)
+        if rkind == 0u64 {
+            let p: u64 = rng.below(rs.len())
+            rs[p] = rs[p] ^ (1u64 << rng.below(8u64)).to_u8()
+        } else if rkind == 1u64 {
+            // Inject u64.MAX into offset table entry 0 or 1.
+            let slot: u64 = rng.below(2u64)
+            wire.put_u64_le(mut rs.view_of_mut(), REGION_HEADER_BYTES + 16u64 + slot * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+        } else {
+            // Inject u32.MAX into length table or count.
+            let pick: u64 = rng.below(3u64)
+            if pick == 0u64 {
+                wire.put_u32_le(mut rs.view_of_mut(), 8u64, 0xFFFF_FFFFu32)
+            } else {
+                wire.put_u32_le(mut rs.view_of_mut(), REGION_HEADER_BYTES + 32u64 + (pick - 1u64) * 4u64, 0xFFFF_FFFFu32)
+            }
+        }
+        if (trial & 1u64) == 0u64 {
+            let cnt: u64 = wire.get_u32_le(rs.view_of(), 8u64).to_u64()
+            if cnt <= 4u64 && REGION_HEADER_BYTES + cnt * REGION_INDEX_STRIDE <= rs.len() {
+                reseal_region(mut rs.view_of_mut(), cnt)
+            }
+        }
+        let rend: u64 = if (trial & 7u64) == 0u64 { rng.below(rs.len() + 1u64) } else { rs.len() }
+        let rv: [u8] = rs.view_of()[0u64..rend]
+        let rcnt: u32 = region_count(rv)
+        let _ = region_get(rv, 10u64)
+        let _ = try region_get_checked(rv, 10u64)
+        let _ = try region_get_checked(rv, 20u64)
+        if (try region_verify_all(rv)).is_ok() {
+            let store: RegionStore = RegionStore.from_bytes(move clone_vec(rv))?
+            assert store.count() == rcnt
+            let ei: u64 = 0u64
+            while ei < rcnt.to_u64() {
+                let k: u64 = wire.get_u64_le(rv, REGION_HEADER_BYTES + ei * 8u64)
+                assert store.get(k).is_some()
+                assert (try region_get_checked(rv, k)) is .Ok(.Some(_))
+                ei += 1u64
+            }
+        } else {
+            reg_rejected += 1u64
+        }
+
+        // 3. WAL mutation with resealed record 0 CRC-32 + replay prefix invariants.
+        let ws: Vec<u8> = clone_vec(wal_base.view_of())
+        let wp: u64 = rng.below(ws.len())
+        ws[wp] = ws[wp] ^ (1u64 << rng.below(8u64)).to_u8()
+        if (trial & 3u64) == 0u64 {
+            let p0: u64 = wire.get_u32_le(ws.view_of(), 0u64).to_u64()
+            if p0 <= 32u64 && WAL_HEADER_BYTES + align4(p0) <= ws.len() {
+                reseal_wal_record(mut ws.view_of_mut(), 0u64, p0)
+            }
+        }
+        let wend: u64 = if (trial & 7u64) == 0u64 { rng.below(ws.len() + 1u64) } else { ws.len() }
+        let wv: [u8] = ws.view_of()[0u64..wend]
+        let _ = try wal_next(wv, 0u64)
+        let _ = try wal_next(wv, wend)
+        let _ = try wal_next(wv, wend + 1u64)
+        let rep: WalReplay = wal_replay(wv)
+        assert rep.valid_bytes <= wv.len()
+        assert !(rep.truncated_tail && rep.has_corruption)
+        if !rep.truncated_tail && !rep.has_corruption {
+            assert rep.valid_bytes == wv.len()
+            assert rep.corrupt_offset == wv.len()
+        } else {
+            assert rep.corrupt_offset == rep.valid_bytes
+        }
+        let clean: WalReplay = wal_replay(wv[0u64..rep.valid_bytes])
+        assert !clean.truncated_tail && !clean.has_corruption
+        assert clean.entries.len() == rep.entries.len()
+
+        // 4. SchemaMigrator 256-case random directed graph + plan validity invariant.
+        let m: SchemaMigrator = SchemaMigrator.new()
+        let sc: u64 = rng.below(10u64)
+        let si: u64 = 0u64
+        while si < sc {
+            let fv: u32 = match rng.below(6u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => 2u32,
+                3u64 => 3u32,
+                4u64 => 0xFFFF_FFFEu32,
+                _ => 0xFFFF_FFFFu32,
+            }
+            let tv: u32 = match rng.below(6u64) {
+                0u64 => 0u32,
+                1u64 => 1u32,
+                2u64 => 2u32,
+                3u64 => 3u32,
+                4u64 => 0xFFFF_FFFEu32,
+                _ => 0xFFFF_FFFFu32,
+            }
+            m.add_step(fv, tv, si.to_u32())
+            si += 1u64
+        }
+        let _ = try m.validate()
+        let _ = try m.validate_chain()
+        let vf: u32 = rng.below(5u64).to_u32()
+        let vt: u32 = if (trial & 4u64) == 0u64 { 0xFFFF_FFFFu32 } else { rng.below(5u64).to_u32() }
+        let pr: Result<SchemaPlan, SaveError> = try m.plan(vf, vt)
+        if pr is .Ok(plan) {
+            assert plan.from_version == vf && plan.to_version == vt
+            let cur: u32 = vf
+            let pi: u64 = 0u64
+            while pi < plan.len() {
+                if plan.step(pi) is .Some(st) {
+                    assert st.from_version == cur && st.to_version > st.from_version
+                    cur = st.to_version
+                } else {
+                    assert false
+                }
+                pi += 1u64
+            }
+            assert cur == vt
+        }
+
+        trial += 1u64
+    }
+    assert trial == 256u64
+    assert blob_rejected > 150u64
+    assert reg_rejected > 150u64
+}

@@ -84,6 +84,12 @@ priv fn emit_node_suggestions(
     }
 }
 
+/// Maximum number of formatted usage lines returned by `format_usage`.
+priv const MAX_USAGE_LINES: u64 = 4096u64
+
+/// Maximum number of node visits executed during a single `format_usage` traversal.
+priv const MAX_USAGE_STEPS: u64 = 16384u64
+
 /// Recursively collects ranked completion candidates from `node_idx` starting at `raw_pos`.
 priv fn collect_suggestions(
     tree: CmdTree,
@@ -91,15 +97,24 @@ priv fn collect_suggestions(
     input: str,
     raw_pos: u64,
     perm_level: u8,
+    depth: u32,
+    mut visited: Map<u64, u32>,
     mut out: Vec<RankedSuggestion>,
 ) {
     let raw: [u8] = input
     let n: u64 = raw.len()
     let pos: u64 = skip_ws_bytes(raw, raw_pos)
     let nu: u64 = node_idx.to_u64()
-    if nu >= tree.nodes.len() {
+    if nu >= tree.nodes.len() || depth > MAX_PARSE_DEPTH {
         return
     }
+    let state_key: u64 = node_idx.to_u64() | (pos << 32u64)
+    if visited.lookup(state_key) is .Some(prev_d) {
+        if depth >= prev_d {
+            return
+        }
+    }
+    visited.insert(state_key, depth)
     let children: [u32] = tree.nodes[nu].children
     if pos >= n {
         let i: u64 = 0u64
@@ -129,14 +144,14 @@ priv fn collect_suggestions(
                 let lit_bytes: [u8] = tree.nodes[cu].name
                 if scan_literal(raw, pos, lit_bytes) is .Some(after) {
                     if after < n && is_ws(raw[after]) {
-                        collect_suggestions(tree, cid, input, after, perm_level, mut out)
+                        collect_suggestions(tree, cid, input, after, perm_level, depth + 1u32, mut visited, mut out)
                     }
                 }
             } else if kind != ArgKind.Greedy {
                 match parse_one_arg(tree.nodes[cu], input, pos) {
                     ArgParseOutcome.Matched(_val, after) => {
                         if after < n && is_ws(raw[after]) {
-                            collect_suggestions(tree, cid, input, after, perm_level, mut out)
+                            collect_suggestions(tree, cid, input, after, perm_level, depth + 1u32, mut visited, mut out)
                         }
                     },
                     ArgParseOutcome.Failed(_, _, _, _) => {},
@@ -165,12 +180,20 @@ priv fn ranked_lt(a: RankedSuggestion, b: RankedSuggestion) -> bool {
 /// Prefix matches sort before substring matches, then ascending by text.
 /// Nodes whose `min_perm` exceeds `perm_level` are excluded and never traversed.
 pub fn suggest(tree: CmdTree, input: str, perm_level: u8) -> Vec<Suggestion> {
-    if tree.nodes.len() == 0u64 {
+    if tree.nodes.len() == 0u64 || input.len() > std.u32.MAX.to_u64() {
+        return []
+    }
+    let raw: [u8] = input
+    if find_control_byte(raw) is .Some(_) {
+        return []
+    }
+    if perm_level < tree.nodes[ROOT_NODE.to_u64()].min_perm {
         return []
     }
     let ranked: Vec<RankedSuggestion> = []
+    let visited: Map<u64, u32> = Map.new<u64, u32>()
     let start: u64 = skip_command_prefix(input)
-    collect_suggestions(tree, ROOT_NODE, input, start, perm_level, mut ranked)
+    collect_suggestions(tree, ROOT_NODE, input, start, perm_level, 0u32, mut visited, mut ranked)
     let count: u64 = ranked.len()
     if count == 0u64 {
         return []
@@ -253,21 +276,35 @@ priv fn format_node_label(node: CmdNode) -> str {
 }
 
 /// Recursively collects formatted usage lines under `node_idx` visible at `perm_level`.
+/// Returns `true` if a cycle edge was encountered while traversing this subtree.
 priv fn collect_usage(
     tree: CmdTree,
     node_idx: u32,
     perm_level: u8,
+    depth: u32,
+    mut steps: u64,
+    mut on_stack: Vec<u8>,
+    mut dead_depth: Vec<u32>,
     mut parts: Vec<str>,
     mut lines: Vec<str>,
-) {
+) -> bool {
     let nu: u64 = node_idx.to_u64()
-    if nu >= tree.nodes.len() {
-        return
+    if nu >= tree.nodes.len() || depth > MAX_PARSE_DEPTH || lines.len() >= MAX_USAGE_LINES || steps >= MAX_USAGE_STEPS {
+        return false
     }
+    if on_stack[nu] != 0u8 {
+        return true
+    }
+    if depth >= dead_depth[nu] {
+        return false
+    }
+    steps += 1u64
     let node: CmdNode = tree.nodes[nu]
     if perm_level < node.min_perm {
-        return
+        return false
     }
+    let before_lines: u64 = lines.len()
+    on_stack[nu] = 1u8
     parts.push(format_node_label(node))
     if node.executable {
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -286,24 +323,33 @@ priv fn collect_usage(
         }
         lines.push(finish_utf8(b))
     }
+    let hit_cycle: bool = false
     let ch: [u32] = node.children
     let c: u64 = 0u64
-    while c < ch.len() {
-        collect_usage(tree, ch[c], perm_level, mut parts, mut lines)
+    while c < ch.len() && lines.len() < MAX_USAGE_LINES && steps < MAX_USAGE_STEPS {
+        if collect_usage(tree, ch[c], perm_level, depth + 1u32, mut steps, mut on_stack, mut dead_depth, mut parts, mut lines) {
+            hit_cycle = true
+        }
         c += 1u64
     }
+    on_stack[nu] = 0u8
     let _popped: Option<str> = try {
         .Some(parts.pop()?)
     } catch {
         std.NotFound { .. } => .None,
     }
+    if !hit_cycle && lines.len() == before_lines && lines.len() < MAX_USAGE_LINES && steps < MAX_USAGE_STEPS {
+        dead_depth[nu] = depth
+    }
+    hit_cycle
 }
 
 /// Formats newline-separated usage lines for `root_literal` visible at `perm_level`.
 /// Strips a single optional leading `/`. When `root_literal` is `""`, formats all permitted root commands.
 /// Returns `""` when the command does not exist or has no executable paths at `perm_level`.
 pub fn format_usage(tree: CmdTree, root_literal: str, perm_level: u8) -> str {
-    if tree.nodes.len() == 0u64 {
+    let n_nodes: u64 = tree.nodes.len()
+    if n_nodes == 0u64 || perm_level < tree.nodes[ROOT_NODE.to_u64()].min_perm {
         return ""
     }
     let target: str = if root_literal.len() > 0u64 && root_literal.byte(0u64) == '/' {
@@ -313,19 +359,22 @@ pub fn format_usage(tree: CmdTree, root_literal: str, perm_level: u8) -> str {
     }
     let parts: Vec<str> = []
     let lines: Vec<str> = []
+    let on_stack: Vec<u8> = Vec.filled<u8>(n_nodes, 0u8)
+    let dead_depth: Vec<u32> = Vec.filled<u32>(n_nodes, std.u32.MAX)
+    let steps: u64 = 0u64
     if target.len() == 0u64 {
         let ch: [u32] = tree.nodes[ROOT_NODE.to_u64()].children
         let i: u64 = 0u64
-        while i < ch.len() {
+        while i < ch.len() && lines.len() < MAX_USAGE_LINES && steps < MAX_USAGE_STEPS {
             let cid: u32 = ch[i]
             let cu: u64 = cid.to_u64()
-            if cu < tree.nodes.len() && tree.nodes[cu].kind == ArgKind.Literal {
-                collect_usage(tree, cid, perm_level, mut parts, mut lines)
+            if cu < n_nodes && tree.nodes[cu].kind == ArgKind.Literal {
+                let _cyc: bool = collect_usage(tree, cid, perm_level, 1u32, mut steps, mut on_stack, mut dead_depth, mut parts, mut lines)
             }
             i += 1u64
         }
     } else if CmdTree.find_root(tree, target) is .Some(rid) {
-        collect_usage(tree, rid, perm_level, mut parts, mut lines)
+        let _cyc: bool = collect_usage(tree, rid, perm_level, 1u32, mut steps, mut on_stack, mut dead_depth, mut parts, mut lines)
     } else {
         return ""
     }

@@ -13,17 +13,29 @@ pub const DEFAULT_SNBT_MAX_NODES: u32 = 1_000_000u32
 
 @derive(Copy, Eq)
 priv struct FmtFrame {
+    /// Handle of the container node currently on the formatting stack.
+    pub node_id: u32
+    /// Next child link index inside `NbtDoc.children`, or `NO_NODE`.
     pub next_child: u32
+    /// `true` when formatting a `TAG_LIST` rather than a `TAG_COMPOUND`.
     pub is_list: bool
+    /// `true` once at least one child has been emitted for this container.
     pub wrote_any: bool
+    /// Remaining link traversal budget guarding against cyclic `children` chains.
+    pub rem_steps: u64
 }
 
 @derive(Copy, Eq)
 priv struct ParseFrame {
+    /// Handle of the enclosing container node.
     pub parent: u32
+    /// `true` when parsing a `TAG_LIST` rather than a `TAG_COMPOUND`.
     pub is_list: bool
+    /// `true` when the next token inside a compound must be an entry key.
     pub need_key: bool
+    /// Byte offset of the pending compound key in `NbtDoc.strings`.
     pub key_off: u64
+    /// Byte length of the pending compound key in `NbtDoc.strings`.
     pub key_len: u32
 }
 
@@ -202,8 +214,13 @@ priv fn emit_snbt_node(
     node_id: u32,
     mut out: std.bytes.Bytes,
     mut stack: Vec<FmtFrame>,
+    mut in_stack: [u8],
 ) {
-    let nd: NbtNode = doc.nodes[node_id.to_u64()]
+    let ni: u64 = node_id.to_u64()
+    if ni >= doc.nodes.len() {
+        return
+    }
+    let nd: NbtNode = doc.nodes[ni]
     if nd.tag == TAG_BYTE {
         push_snbt_i64(mut out, nd.data.to_i64())
         out.push_byte('b')
@@ -229,50 +246,72 @@ priv fn emit_snbt_node(
         }
     } else if nd.tag == TAG_BYTE_ARRAY {
         let pool: [u8] = doc.bytes.view_of()
-        let n: u64 = nd.count.to_u64()
         out.push_str("[B;")
-        let i: u64 = 0u64
-        while i < n && nd.data + i < pool.len() {
-            if i > 0u64 { out.push_byte(',') }
-            push_snbt_i64(mut out, sext8(pool[nd.data + i]))
-            out.push_byte('b')
-            i += 1u64
+        if nd.data <= pool.len() {
+            let avail: u64 = pool.len() - nd.data
+            let n: u64 = nd.count.to_u64()
+            let lim: u64 = if n < avail { n } else { avail }
+            let i: u64 = 0u64
+            while i < lim {
+                if i > 0u64 { out.push_byte(',') }
+                push_snbt_i64(mut out, sext8(pool[nd.data + i]))
+                out.push_byte('b')
+                i += 1u64
+            }
         }
         out.push_byte(']')
     } else if nd.tag == TAG_INT_ARRAY {
-        let n: u64 = nd.count.to_u64()
         out.push_str("[I;")
-        let i: u64 = 0u64
-        while i < n && nd.data + i < doc.ints.len() {
-            if i > 0u64 { out.push_byte(',') }
-            push_snbt_i64(mut out, doc.ints[nd.data + i].to_i64())
-            i += 1u64
+        if nd.data <= doc.ints.len() {
+            let avail: u64 = doc.ints.len() - nd.data
+            let n: u64 = nd.count.to_u64()
+            let lim: u64 = if n < avail { n } else { avail }
+            let i: u64 = 0u64
+            while i < lim {
+                if i > 0u64 { out.push_byte(',') }
+                push_snbt_i64(mut out, doc.ints[nd.data + i].to_i64())
+                i += 1u64
+            }
         }
         out.push_byte(']')
     } else if nd.tag == TAG_LONG_ARRAY {
-        let n: u64 = nd.count.to_u64()
         out.push_str("[L;")
-        let i: u64 = 0u64
-        while i < n && nd.data + i < doc.longs.len() {
-            if i > 0u64 { out.push_byte(',') }
-            push_snbt_i64(mut out, doc.longs[nd.data + i])
-            out.push_byte('L')
-            i += 1u64
+        if nd.data <= doc.longs.len() {
+            let avail: u64 = doc.longs.len() - nd.data
+            let n: u64 = nd.count.to_u64()
+            let lim: u64 = if n < avail { n } else { avail }
+            let i: u64 = 0u64
+            while i < lim {
+                if i > 0u64 { out.push_byte(',') }
+                push_snbt_i64(mut out, doc.longs[nd.data + i])
+                out.push_byte('L')
+                i += 1u64
+            }
         }
         out.push_byte(']')
     } else if nd.tag == TAG_LIST {
         out.push_byte('[')
+        if ni < in_stack.len() {
+            in_stack[ni] = 1u8
+        }
         stack.push(FmtFrame {
+            node_id: node_id,
             next_child: nd.first_child,
             is_list: true,
             wrote_any: false,
+            rem_steps: doc.children.len(),
         })
     } else if nd.tag == TAG_COMPOUND {
         out.push_byte('{')
+        if ni < in_stack.len() {
+            in_stack[ni] = 1u8
+        }
         stack.push(FmtFrame {
+            node_id: node_id,
             next_child: nd.first_child,
             is_list: false,
             wrote_any: false,
+            rem_steps: doc.children.len(),
         })
     }
 }
@@ -282,29 +321,44 @@ priv fn emit_snbt_node(
 /// Returns an empty string if `node` is out of bounds or `TAG_END`.
 pub fn to_snbt(doc: NbtDoc, node: u32) -> str {
     let ni: u64 = node.to_u64()
-    if ni >= doc.nodes.len() || doc.nodes[ni].tag == TAG_END {
+    if ni >= doc.nodes.len() || doc.nodes[ni].tag == TAG_END || doc.nodes[ni].tag > TAG_LONG_ARRAY {
         return ""
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let stack: Vec<FmtFrame> = Vec.new<FmtFrame>()
-    emit_snbt_node(doc, node, mut out, mut stack)
+    let in_stack: Vec<u8> = Vec.filled<u8>(doc.nodes.len(), 0u8)
+    let total_children: u64 = doc.children.len()
+    emit_snbt_node(doc, node, mut out, mut stack, mut in_stack.view_of_mut())
 
     let str_pool: [u8] = doc.strings.view_of()
     while stack.len() > 0u64 {
         let top_idx: u64 = stack.len() - 1u64
         let next_ch: u32 = stack[top_idx].next_child
         let is_list: bool = stack[top_idx].is_list
-        if next_ch == NO_NODE {
+        if next_ch == NO_NODE || stack[top_idx].rem_steps == 0u64 || next_ch.to_u64() >= total_children {
             out.push_byte(if is_list { ']' } else { '}' })
+            let frame_nid: u64 = stack[top_idx].node_id.to_u64()
+            if frame_nid < in_stack.len() {
+                in_stack[frame_nid] = 0u8
+            }
             if !pop_fmt_frame(mut stack) { break }
+            continue
+        }
+        let ch: NbtChild = doc.children[next_ch.to_u64()]
+        stack[top_idx].next_child = ch.next
+        stack[top_idx].rem_steps -= 1u64
+        let child_ni: u64 = ch.node.to_u64()
+        if child_ni >= doc.nodes.len() || in_stack[child_ni] != 0u8 {
+            continue
+        }
+        let ctag: u8 = doc.nodes[child_ni].tag
+        if ctag == TAG_END || ctag > TAG_LONG_ARRAY {
             continue
         }
         if stack[top_idx].wrote_any {
             out.push_byte(',')
         }
         stack[top_idx].wrote_any = true
-        let ch: NbtChild = doc.children[next_ch.to_u64()]
-        stack[top_idx].next_child = ch.next
 
         if !is_list {
             let len: u64 = ch.name_len.to_u64()
@@ -320,7 +374,7 @@ pub fn to_snbt(doc: NbtDoc, node: u32) -> str {
             }
             out.push_byte(':')
         }
-        emit_snbt_node(doc, ch.node, mut out, mut stack)
+        emit_snbt_node(doc, ch.node, mut out, mut stack, mut in_stack.view_of_mut())
     }
 
     std.text.from_utf8_lossy(out.view_of())
@@ -769,7 +823,7 @@ pub fn parse_snbt_limited(src: str, max_depth: u32, max_nodes: u32) -> NbtDoc fa
                     expect_value = false
                 }
             } else if c == '[' {
-                if pos + 2u64 < raw.len() && raw[pos + 2u64] == ';'
+                if raw.len() - pos > 2u64 && raw[pos + 2u64] == ';'
                     && (raw[pos + 1u64] == 'B' || raw[pos + 1u64] == 'I' || raw[pos + 1u64] == 'L')
                 {
                     let kind: u8 = if raw[pos + 1u64] == 'B' {

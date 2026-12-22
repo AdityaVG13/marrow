@@ -1289,3 +1289,566 @@ test "adversarial mca bounds, sector overflow, zero-alloc probe, and seeded fuzz
         mt += 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 24 audit: zero-alloc early-rejects, modified UTF-8, cyclic docs,
+// and 256-case seeded mutation fuzz across NBT, rootless, SNBT, and MCA
+// (seed 0x6D6172726F77u64).
+// ---------------------------------------------------------------------------
+
+priv fn rootless_err_of(raw: [u8], max_depth: u32, max_nodes: u32) -> Option<NbtError> {
+    try {
+        let _: NbtDoc = decode_nbt_rootless(raw, max_depth, max_nodes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn make_root_named_raw(name: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + name.len())
+    o.push_byte(TAG_COMPOUND)
+    push_u16_be(mut o, name.len().to_u16())
+    if name.len() > 0u64 {
+        o.push_bytes(name)
+    }
+    o.push_byte(TAG_END)
+    o.into_vec()
+}
+
+priv fn make_key_named_raw(key: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + key.len())
+    o.push_byte(TAG_COMPOUND)
+    o.push_byte(0u8)
+    o.push_byte(0u8)
+    o.push_byte(TAG_BYTE)
+    push_u16_be(mut o, key.len().to_u16())
+    if key.len() > 0u64 {
+        o.push_bytes(key)
+    }
+    o.push_byte(1u8)
+    o.push_byte(TAG_END)
+    o.into_vec()
+}
+
+priv fn make_str_val_raw(val: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + val.len())
+    o.push_byte(TAG_COMPOUND)
+    o.push_byte(0u8)
+    o.push_byte(0u8)
+    o.push_byte(TAG_STRING)
+    o.push_byte(0u8)
+    o.push_byte(1u8)
+    o.push_byte('s')
+    push_u16_be(mut o, val.len().to_u16())
+    if val.len() > 0u64 {
+        o.push_bytes(val)
+    }
+    o.push_byte(TAG_END)
+    o.into_vec()
+}
+
+priv fn build_padded_bytes(prefix_len: u64, bad: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix_len + bad.len())
+    let i: u64 = 0u64
+    while i < prefix_len {
+        o.push_byte('a')
+        i += 1u64
+    }
+    if bad.len() > 0u64 {
+        o.push_bytes(bad)
+    }
+    o.into_vec()
+}
+
+priv fn assert_bad_utf8_everywhere(bad: [u8]) {
+    let short_r: Vec<u8> = make_root_named_raw(bad)
+    let short_k: Vec<u8> = make_key_named_raw(bad)
+    let short_v: Vec<u8> = make_str_val_raw(bad)
+    assert decode_err_of(short_r.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+    assert decode_err_of(short_k.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+    assert decode_err_of(short_v.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+
+    // Pad past 32 bytes to exercise the non-ASCII SIMD validator path.
+    let long_bad: Vec<u8> = build_padded_bytes(48u64, bad)
+    let long_r: Vec<u8> = make_root_named_raw(long_bad.view_of())
+    let long_k: Vec<u8> = make_key_named_raw(long_bad.view_of())
+    let long_v: Vec<u8> = make_str_val_raw(long_bad.view_of())
+    assert decode_err_of(long_r.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+    assert decode_err_of(long_k.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+    assert decode_err_of(long_v.view_of(), 16u32, 16u32) == .Some(NbtError.BadUtf8)
+}
+
+priv fn build_nested_rootless(depth: u32) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(depth.to_u64() * 4u64)
+    o.push_byte(TAG_COMPOUND)
+    let i: u32 = 1u32
+    while i < depth {
+        o.push_byte(TAG_COMPOUND)
+        o.push_byte(0u8)
+        o.push_byte(0u8)
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < depth {
+        o.push_byte(TAG_END)
+        j += 1u32
+    }
+    o.into_vec()
+}
+
+priv fn make_gz_with_body(body: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64 + body.len())
+    o.push_byte(0x1Fu8)
+    o.push_byte(0x8Bu8)
+    o.push_byte(8u8)
+    o.push_byte(0u8)
+    push_u32_le_test(mut o, 0u32)
+    o.push_byte(0u8)
+    o.push_byte(255u8)
+    if body.len() > 0u64 {
+        o.push_bytes(body)
+    }
+    push_u32_le_test(mut o, 0u32)
+    push_u32_le_test(mut o, 0u32)
+    o.into_vec()
+}
+
+priv fn make_zl_with_body(body: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + body.len())
+    o.push_byte(0x78u8)
+    o.push_byte(0x01u8)
+    if body.len() > 0u64 {
+        o.push_bytes(body)
+    }
+    o.push_u32_be(1u32)
+    o.into_vec()
+}
+
+priv fn build_fuzz_snbt_text(seed: u64, len: u64) -> str {
+    let alpha: [u8] = b"{}[]:,;\"'\\0123456789abBdDfFiIlLsStTnN+-._ \t\n\ru"
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    while i < len {
+        o.push_byte(alpha[r.below(alpha.len())])
+        i += 1u64
+    }
+    std.text.from_utf8_slice(o.view_of()) ?? ""
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nbt_early_reject_probe(
+    long_root: [u8],
+    mod_utf8_root: [u8],
+    gz_empty: [u8],
+    gz_1b: [u8],
+    gz_btype3: [u8],
+    gz_stored_short: [u8],
+    gz_dyn_short: [u8],
+    zl_empty: [u8],
+    zl_1b: [u8],
+    zl_btype3: [u8],
+    zl_stored_short: [u8],
+    zl_dyn_short: [u8],
+    mca: [u8],
+    cyclic_doc: NbtDoc,
+) -> u64 {
+    let hits: u64 = 0u64
+    if decode_err_of([], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if decode_err_of([13u8], 16u32, 16u32) == .Some(NbtError.UnknownTag) { hits += 1u64 }
+    if decode_err_of([TAG_END], 16u32, 16u32) == .Some(NbtError.InvalidRoot) { hits += 1u64 }
+    if decode_err_of([TAG_INT], 16u32, 16u32) == .Some(NbtError.InvalidRoot) { hits += 1u64 }
+    if decode_err_of([TAG_COMPOUND, 0u8], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if decode_err_of([TAG_COMPOUND, 0u8, 5u8, 'a'], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if decode_err_of(mod_utf8_root, 16u32, 16u32) == .Some(NbtError.BadUtf8) { hits += 1u64 }
+    // Long valid root name rejected before allocating `doc.root_name` when depth or nodes is 0.
+    if decode_err_of(long_root, 0u32, 16u32) == .Some(NbtError.MaxDepth) { hits += 1u64 }
+    if decode_err_of(long_root, 16u32, 0u32) == .Some(NbtError.MaxNodes) { hits += 1u64 }
+    if rootless_err_of([], 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if rootless_err_of([TAG_COMPOUND, TAG_END], 0u32, 16u32) == .Some(NbtError.MaxDepth) { hits += 1u64 }
+    if rootless_err_of([TAG_COMPOUND, TAG_END], 16u32, 0u32) == .Some(NbtError.MaxNodes) { hits += 1u64 }
+
+    // Gzip and zlib empty/short/reserved-block DEFLATE early rejects must not allocate.
+    if auto_err_of(gz_empty, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(gz_1b, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(gz_btype3, 65536u64, 16u32, 16u32) == .Some(NbtError.BadCompression) { hits += 1u64 }
+    if auto_err_of(gz_stored_short, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(gz_dyn_short, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(zl_empty, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(zl_1b, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(zl_btype3, 65536u64, 16u32, 16u32) == .Some(NbtError.BadCompression) { hits += 1u64 }
+    if auto_err_of(zl_stored_short, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of(zl_dyn_short, 65536u64, 16u32, 16u32) == .Some(NbtError.Truncated) { hits += 1u64 }
+    if auto_err_of([0x78u8, 0x3Bu8, 0u8, 0u8, 0u8, 0u8], 65536u64, 16u32, 16u32) == .Some(NbtError.BadCompression) { hits += 1u64 }
+    if auto_err_of([0x78u8, 0x00u8, 0u8, 0u8, 0u8, 0u8], 65536u64, 16u32, 16u32) == .Some(NbtError.BadCompression) { hits += 1u64 }
+
+    // MCA header/early-reject checks.
+    if mca_err_of([], 0u32, 0u32, 65536u64) == .Some(NbtError.BadRegion) { hits += 1u64 }
+    if mca_err_of(mca, 32u32, 0u32, 65536u64) == .Some(NbtError.BadRegion) { hits += 1u64 }
+    if mca_err_of(mca, 0u32, 0u32, 65536u64).is_none() { hits += 1u64 }
+    if mca_err_of(mca, 1u32, 0u32, 65536u64) == .Some(NbtError.BadRegion) { hits += 1u64 }
+    if mca_err_of(mca, 2u32, 0u32, 65536u64) == .Some(NbtError.BadCompression) { hits += 1u64 }
+    if mca_err_of(mca, 3u32, 0u32, 65536u64) == .Some(NbtError.BadCompression) { hits += 1u64 }
+
+    // SNBT early rejects and cyclic/OOB NbtDoc query guards.
+    if snbt_err_of("", 16u32, 16u32) == .Some(NbtError.BadSnbt) { hits += 1u64 }
+    if snbt_err_of("   \t\r\n", 16u32, 16u32) == .Some(NbtError.BadSnbt) { hits += 1u64 }
+    if snbt_err_of("{}", 0u32, 16u32) == .Some(NbtError.MaxDepth) { hits += 1u64 }
+    if snbt_err_of("{}", 16u32, 0u32) == .Some(NbtError.MaxNodes) { hits += 1u64 }
+    if snbt_err_of("!", 16u32, 16u32) == .Some(NbtError.BadSnbt) { hits += 1u64 }
+    if NbtDoc.get_field(cyclic_doc, cyclic_doc.root, "missing").is_none() { hits += 1u64 }
+    if NbtDoc.list_at(cyclic_doc, 1u32, 50u32).is_none() { hits += 1u64 }
+    if NbtDoc.compound_entry_at(cyclic_doc, cyclic_doc.root, 50u32).is_none() { hits += 1u64 }
+    hits
+}
+
+test "adversarial nbt modified utf8, list min bytes, cyclic doc, snbt extremes, and zero-alloc probe" {
+    // Reject modified UTF-8, overlongs, surrogates, CESU-8 pairs, >U+10FFFF, and cut sequences.
+    assert_bad_utf8_everywhere([0xC0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xC1u8, 0xBFu8])
+    assert_bad_utf8_everywhere([0xE0u8, 0x80u8, 0xAFu8])
+    assert_bad_utf8_everywhere([0xF0u8, 0x80u8, 0x80u8, 0xAFu8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xBFu8, 0xBFu8])
+    assert_bad_utf8_everywhere([0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xB0u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert_bad_utf8_everywhere([0xC2u8])
+    assert_bad_utf8_everywhere([0xE2u8, 0x82u8])
+    assert_bad_utf8_everywhere([0xF0u8, 0x9Fu8, 0x98u8])
+    assert_bad_utf8_everywhere([0xFEu8])
+    assert_bad_utf8_everywhere([0xFFu8])
+
+    // Valid long root name (64 bytes) rejects cleanly at max_depth=0 / max_nodes=0 and decodes at 1/1.
+    let long_name: Vec<u8> = build_padded_bytes(64u64, [])
+    let long_root: Vec<u8> = make_root_named_raw(long_name.view_of())
+    assert decode_err_of(long_root.view_of(), 0u32, 16u32) == .Some(NbtError.MaxDepth)
+    assert decode_err_of(long_root.view_of(), 16u32, 0u32) == .Some(NbtError.MaxNodes)
+    let ok_lr: NbtDoc = decode_nbt(long_root.view_of(), 1u32, 1u32)?
+    assert ok_lr.root_name.len() == 64u64
+
+    // Tight minimum-element-size pre-check for every TAG_LIST element kind (n = 2, 1 byte short).
+    let etags: [u8; 12] = [
+        TAG_BYTE, TAG_SHORT, TAG_INT, TAG_LONG, TAG_FLOAT, TAG_DOUBLE,
+        TAG_BYTE_ARRAY, TAG_STRING, TAG_LIST, TAG_COMPOUND, TAG_INT_ARRAY, TAG_LONG_ARRAY,
+    ]
+    let mins: [u64; 12] = [1u64, 2u64, 4u64, 8u64, 4u64, 8u64, 4u64, 2u64, 5u64, 1u64, 4u64, 4u64]
+    let ei: u64 = 0u64
+    while ei < 12u64 {
+        let short_n: u64 = mins[ei] * 2u64 - 1u64
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + short_n)
+        buf.push_byte(TAG_COMPOUND)
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(TAG_LIST)
+        buf.push_byte(0u8)
+        buf.push_byte(1u8)
+        buf.push_byte('x')
+        buf.push_byte(etags[ei])
+        buf.push_u32_be(2u32)
+        let pi: u64 = 0u64
+        while pi < short_n {
+            buf.push_byte(0u8)
+            pi += 1u64
+        }
+        assert decode_err_of(buf.view_of(), 16u32, 64u32) == .Some(NbtError.Truncated)
+        ei += 1u64
+    }
+
+    // Rootless depth boundary 512 (ok) vs 513 (MaxDepth) plus u64.MAX raw cap safety.
+    let rl512: Vec<u8> = build_nested_rootless(512u32)
+    let rl513: Vec<u8> = build_nested_rootless(513u32)
+    let _: NbtDoc = decode_nbt_rootless(rl512.view_of(), 512u32, 1024u32)?
+    assert rootless_err_of(rl513.view_of(), 512u32, 1024u32) == .Some(NbtError.MaxDepth)
+    assert rootless_err_of([TAG_COMPOUND, 0u8, 0u8, TAG_END], 16u32, 16u32) == .Some(NbtError.InvalidRoot)
+    let u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let _: NbtDoc = decode_nbt_auto(long_root.view_of(), u64_max, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)?
+    let gz_empty: Vec<u8> = make_gz_with_body([])
+    let gz_1b: Vec<u8> = make_gz_with_body([0x02u8])
+    let gz_btype3: Vec<u8> = make_gz_with_body([0x06u8])
+    let gz_stored_short: Vec<u8> = make_gz_with_body([0x01u8, 0u8, 0u8, 0xFFu8])
+    let gz_dyn_short: Vec<u8> = make_gz_with_body([0x05u8, 0u8])
+    let zl_empty: Vec<u8> = make_zl_with_body([])
+    let zl_1b: Vec<u8> = make_zl_with_body([0x02u8])
+    let zl_btype3: Vec<u8> = make_zl_with_body([0x07u8])
+    let zl_stored_short: Vec<u8> = make_zl_with_body([0x00u8, 0u8, 0u8, 0xFFu8])
+    let zl_dyn_short: Vec<u8> = make_zl_with_body([0x04u8, 0u8])
+    assert auto_err_of(gz_empty.view_of(), u64_max, 16u32, 16u32) == .Some(NbtError.Truncated)
+    assert auto_err_of(zl_empty.view_of(), u64_max, 16u32, 16u32) == .Some(NbtError.Truncated)
+
+    // Self-cycles rejected by public builders; corrupted/cyclic NbtDoc never traps or hangs.
+    let cdoc: NbtDoc = NbtDoc.new()
+    assert !NbtDoc.put_child(mut cdoc, cdoc.root, "self", cdoc.root)
+    let lst: u32 = NbtDoc.new_list(mut cdoc, TAG_INT)
+    assert !NbtDoc.list_push(mut cdoc, lst, lst)
+    let _: u32 = NbtDoc.put_int(mut cdoc, cdoc.root, "ok", 7i32)
+    let sub: u32 = NbtDoc.new_compound(mut cdoc)
+    assert NbtDoc.put_child(mut cdoc, cdoc.root, "sub", sub)
+    assert NbtDoc.put_child(mut cdoc, sub, "back", cdoc.root)
+    assert NbtDoc.put_child(mut cdoc, cdoc.root, "lst", lst)
+    let i0: u32 = NbtDoc.new_int(mut cdoc, 9i32)
+    assert NbtDoc.list_push(mut cdoc, lst, i0)
+    // Add OOB child node, invalid tag node, mismatched list count, and u64.MAX array offset.
+    let bad_tag_node: u32 = NbtDoc.new_byte(mut cdoc, 0i8)
+    cdoc.nodes[bad_tag_node.to_u64()].tag = 99u8
+    assert NbtDoc.put_child(mut cdoc, cdoc.root, "bad", bad_tag_node)
+    let bad_la: u32 = NbtDoc.put_long_array(mut cdoc, cdoc.root, "la", [1i64])
+    cdoc.nodes[bad_la.to_u64()].data = u64_max
+    cdoc.nodes[bad_la.to_u64()].count = 0xFFFF_FFFFu32
+    cdoc.nodes[lst.to_u64()].count = 99u32
+    let bad_l: u32 = NbtDoc.new_list(mut cdoc, 250u8)
+    assert NbtDoc.put_child(mut cdoc, cdoc.root, "bl", bad_l)
+    // Induce a cycle in `children` link chain on `lst`.
+    cdoc.nodes[lst.to_u64()].first_child = 3u32
+    cdoc.children[3u64].next = 3u32
+    cdoc.children[2u64].node = 9999u32
+
+    let enc_c: Vec<u8> = encode_nbt(cdoc)
+    let _: NbtDoc = decode_nbt(enc_c.view_of(), 512u32, 4096u32)?
+    let snbt_c: str = to_snbt(cdoc, cdoc.root)
+    assert snbt_c.len() >= 2u64
+
+    // Valid acyclic DAG sharing (same child referenced twice) encodes and decodes cleanly.
+    let dag: NbtDoc = NbtDoc.new()
+    let shared: u32 = NbtDoc.new_compound(mut dag)
+    let _: u32 = NbtDoc.put_int(mut dag, shared, "v", 42i32)
+    let dl: u32 = NbtDoc.new_list(mut dag, TAG_COMPOUND)
+    assert NbtDoc.list_push(mut dag, dl, shared)
+    assert NbtDoc.list_push(mut dag, dl, shared)
+    assert NbtDoc.put_child(mut dag, dag.root, "a", dl)
+    let dag_dec: NbtDoc = decode_nbt(encode_nbt(dag).view_of(), 16u32, 64u32)?
+    assert dag_dec.list_len(dag_dec.get_field(dag_dec.root, "a") ?? NO_NODE) == 2u32
+
+    // SNBT extreme numeric literals, overflow fallbacks, and depth 512 vs 513.
+    let snbt_ok: NbtDoc = parse_snbt("{a:1e309d,b:-1e309d,c:1e-400d,d:1e40f,e:128b,f:-129b,g:32768s,h:2147483648,i:9223372036854775808L,j:-9223372036854775808L,k:-,l:+,m:.,n:1e,o:1e+}")?
+    assert snbt_ok.tag_of(snbt_ok.get_field(snbt_ok.root, "e") ?? NO_NODE) == TAG_STRING
+    assert snbt_ok.tag_of(snbt_ok.get_field(snbt_ok.root, "h") ?? NO_NODE) == TAG_STRING
+    assert snbt_ok.tag_of(snbt_ok.get_field(snbt_ok.root, "i") ?? NO_NODE) == TAG_STRING
+    assert snbt_ok.tag_of(snbt_ok.get_field(snbt_ok.root, "j") ?? NO_NODE) == TAG_LONG
+    assert snbt_ok.as_i64(snbt_ok.get_field(snbt_ok.root, "j") ?? NO_NODE) == .Some(-9223372036854775807i64 - 1i64)
+    assert snbt_err_of("[B; b]", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("[B; 128b]", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("[I; 2147483648]", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("[L; -9223372036854775809L]", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("[1,]", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("{a:1,}", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("{a:}", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("\"\\uDC00\"", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+    assert snbt_err_of("\"\\uD800\\u0041\"", 16u32, 16u32) == .Some(NbtError.BadSnbt)
+
+    let l512_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let k: u32 = 0u32
+    while k < 512u32 { l512_b.push_byte('['); k += 1u32 }
+    k = 0u32
+    while k < 512u32 { l512_b.push_byte(']'); k += 1u32 }
+    let _: NbtDoc = parse_snbt(std.text.from_utf8_slice(l512_b.view_of()) ?? "")?
+    let l513_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1026u64)
+    k = 0u32
+    while k < 513u32 { l513_b.push_byte('['); k += 1u32 }
+    k = 0u32
+    while k < 513u32 { l513_b.push_byte(']'); k += 1u32 }
+    assert snbt_err_of(std.text.from_utf8_slice(l513_b.view_of()) ?? "", 512u32, 4096u32) == .Some(NbtError.MaxDepth)
+
+    // Multi-sector MCA chunk (2 sectors = 8,192 B, payload = 5,000 B) plus zero-alloc early-rejects.
+    let mca: Vec<u8> = Vec.filled<u8>(6u64 * MCA_SECTOR_BYTES, 0u8)
+    // Slot (1, 0): header-overlapping sector 1.
+    mca[4u64 + 2u64] = 1u8
+    mca[4u64 + 3u64] = 1u8
+    // Slot (2, 0): gzip chunk with reserved BTYPE=3 body.
+    write_mca_chunk(mut mca, 2u32, 0u32, 2u32, 1u32, MCA_COMPRESS_GZIP, gz_btype3.view_of())
+    // Slot (3, 0): zlib chunk with reserved BTYPE=3 body.
+    write_mca_chunk(mut mca, 3u32, 0u32, 3u32, 1u32, MCA_COMPRESS_ZLIB, zl_btype3.view_of())
+    // Slot (4, 0): valid 2-sector uncompressed chunk (5,000-byte payload).
+    let big_d: NbtDoc = NbtDoc.new()
+    let _: u32 = big_d.put_byte_array(big_d.root, "p", Vec.filled<u8>(4988u64, 0x3Au8).view_of())
+    let big_raw: Vec<u8> = encode_nbt(big_d)
+    assert big_raw.len() == 5000u64
+    write_mca_chunk(mut mca, 4u32, 0u32, 4u32, 77u32, MCA_COMPRESS_NONE, big_raw.view_of())
+    if mca_extract_chunk_nbt(mca.view_of(), 4u32, 0u32, 8192u64)? is .Some(d_big) {
+        if d_big.as_bytes(d_big.get_field(d_big.root, "p") ?? NO_NODE) is .Some(pb) {
+            assert pb.len() == 4988u64 && pb[4987u64] == 0x3Au8
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let mod_utf8_root: Vec<u8> = make_root_named_raw([0xC0u8, 0x80u8])
+    let hits: u64 = zero_alloc_nbt_early_reject_probe(
+        long_root.view_of(),
+        mod_utf8_root.view_of(),
+        gz_empty.view_of(),
+        gz_1b.view_of(),
+        gz_btype3.view_of(),
+        gz_stored_short.view_of(),
+        gz_dyn_short.view_of(),
+        zl_empty.view_of(),
+        zl_1b.view_of(),
+        zl_btype3.view_of(),
+        zl_stored_short.view_of(),
+        zl_dyn_short.view_of(),
+        mca.view_of(),
+        cdoc,
+    )
+    assert hits == 38u64
+}
+
+test "seeded_256_case_adversarial_nbt_snbt_mca_fuzz" {
+    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
+    let base_raw: Vec<u8> = encode_nbt(build_full_doc())
+    let base_rl: Vec<u8> = encode_nbt_rootless(build_full_doc())
+    let base_zl: Vec<u8> = wrap_zlib_deflated_hdr(0x78u8, 0x01u8, base_raw.view_of())
+    let base_snbt: str = to_snbt(build_full_doc(), 0u32)
+    let base_mca: Vec<u8> = Vec.filled<u8>(4u64 * MCA_SECTOR_BYTES, 0u8)
+    write_mca_chunk(mut base_mca, 0u32, 0u32, 2u32, 100u32, MCA_COMPRESS_ZLIB, base_zl.view_of())
+
+    let trial: u64 = 0u64
+    let nbt_rejected: u64 = 0u64
+    let snbt_rejected: u64 = 0u64
+    while trial < 256u64 {
+        // 1. Named & rootless NBT mutation with hostile length/UTF-8 splicing + round-trip invariant.
+        let sample: Vec<u8> = if (trial & 1u64) == 0u64 {
+            clone_nbt_bytes(base_raw.view_of())
+        } else {
+            clone_nbt_bytes(base_rl.view_of())
+        }
+        let kind: u64 = rng.below(5u64)
+        if kind == 0u64 {
+            let flips: u64 = 1u64 + rng.below(6u64)
+            let f: u64 = 0u64
+            while f < flips {
+                let p: u64 = rng.below(sample.len())
+                sample[p] = sample[p] ^ (1u64 << rng.below(8u64)).to_u8()
+                f += 1u64
+            }
+        } else if kind == 1u64 && sample.len() >= 4u64 {
+            let p: u64 = rng.below(sample.len() - 3u64)
+            let pick: u64 = rng.below(3u64)
+            if pick == 0u64 {
+                sample[p] = 0x7Fu8; sample[p + 1u64] = 0xFFu8; sample[p + 2u64] = 0xFFu8; sample[p + 3u64] = 0xFFu8
+            } else if pick == 1u64 {
+                sample[p] = 0x80u8; sample[p + 1u64] = 0u8; sample[p + 2u64] = 0u8; sample[p + 3u64] = 0u8
+            } else {
+                sample[p] = 0xFFu8; sample[p + 1u64] = 0xFFu8; sample[p + 2u64] = 0xFFu8; sample[p + 3u64] = 0xFFu8
+            }
+        } else if kind == 2u64 && sample.len() >= 2u64 {
+            let p: u64 = rng.below(sample.len() - 1u64)
+            if (trial & 2u64) == 0u64 {
+                sample[p] = 0xC0u8; sample[p + 1u64] = 0x80u8
+            } else {
+                sample[p] = 0xEDu8; sample[p + 1u64] = 0xA0u8
+            }
+        } else if kind == 3u64 {
+            sample.push(rng.below(256u64).to_u8())
+        } else {
+            let cut: u64 = rng.below(sample.len() + 1u64)
+            sample.truncate(cut)
+        }
+        let sv: [u8] = sample.view_of()
+        let d_res: Result<NbtDoc, NbtError> = try decode_nbt(sv, 512u32, 4096u32)
+        if d_res is .Ok(doc) {
+            let re1: Vec<u8> = encode_nbt(doc)
+            let re2: Vec<u8> = encode_nbt(decode_nbt(re1.view_of(), 512u32, 4096u32)?)
+            assert std.bytes.eq(re1.view_of(), re2.view_of())
+        } else {
+            nbt_rejected += 1u64
+        }
+        let _ = rootless_err_of(sv, 512u32, 4096u32)
+        let _ = auto_err_of(sv, 65536u64, 512u32, 4096u32)
+
+        // 2. Resealed gzip/zlib wrappers around mutated raw NBT so mutations pass CRC/Adler.
+        if (trial & 3u64) == 0u64 {
+            let gz_r: Vec<u8> = wrap_gzip_deflated(sv)
+            let _ = auto_err_of(gz_r.view_of(), 65536u64, 512u32, 4096u32)
+        } else if (trial & 3u64) == 1u64 {
+            let zl_r: Vec<u8> = wrap_zlib_deflated_hdr(0x78u8, 0x01u8, sv)
+            let _ = auto_err_of(zl_r.view_of(), 65536u64, 512u32, 4096u32)
+        }
+
+        // 3. MCA 256-case header, chunk header, payload, and truncation fuzz.
+        let mca_m: Vec<u8> = clone_nbt_bytes(base_mca.view_of())
+        let mflips: u64 = 1u64 + rng.below(5u64)
+        let mf: u64 = 0u64
+        while mf < mflips {
+            let zone: u64 = rng.below(3u64)
+            let idx: u64 = if zone == 0u64 {
+                rng.below(4u64)
+            } else if zone == 1u64 {
+                MCA_HEADER_BYTES + rng.below(8u64)
+            } else {
+                MCA_HEADER_BYTES + rng.below(2u64 * MCA_SECTOR_BYTES)
+            }
+            mca_m[idx] = mca_m[idx] ^ (1u64 << rng.below(8u64)).to_u8()
+            mf += 1u64
+        }
+        let m_end: u64 = if (trial & 7u64) == 0u64 {
+            rng.below(mca_m.len() + 1u64)
+        } else {
+            mca_m.len()
+        }
+        let mv: [u8] = mca_m.view_of()[0u64..m_end]
+        let lx: u32 = if (trial & 15u64) == 0u64 { 32u32 + rng.below(4u64).to_u32() } else { 0u32 }
+        let _ = mca_locate_chunk(mv, lx, 0u32)
+        let _ = mca_err_of(mv, lx, 0u32, 65536u64)
+
+        // 4. SNBT 256-case mutation + grammar-alphabet fuzz.
+        let stxt: str = if (trial & 1u64) == 0u64 {
+            let sb: Vec<u8> = clone_nbt_bytes(base_snbt)
+            let p: u64 = rng.below(sb.len())
+            sb[p] = (32u64 + rng.below(95u64)).to_u8()
+            if (trial & 4u64) == 0u64 {
+                sb.truncate(rng.below(sb.len() + 1u64))
+            }
+            std.text.from_utf8_slice(sb.view_of()) ?? ""
+        } else {
+            let slen: u64 = rng.below(96u64)
+            build_fuzz_snbt_text(0x6D6172726F77u64 ^ (trial * 17u64 + 3u64), slen)
+        }
+        let s_res: Result<NbtDoc, NbtError> = try parse_snbt_limited(stxt, 64u32, 256u32)
+        if s_res is .Ok(sdoc) {
+            let rendered: str = to_snbt(sdoc, sdoc.root)
+            let _ = try parse_snbt_limited(rendered, 64u32, 256u32)
+        } else {
+            snbt_rejected += 1u64
+        }
+
+        // 5. Mutated small NbtDoc encode/to_snbt/query resistance (no traps or infinite loops).
+        let mdoc: NbtDoc = NbtDoc.new()
+        let c1: u32 = NbtDoc.new_compound(mut mdoc)
+        let l1: u32 = NbtDoc.new_list(mut mdoc, TAG_INT)
+        let n1: u32 = NbtDoc.new_int(mut mdoc, 5i32)
+        let _: u32 = NbtDoc.put_string(mut mdoc, c1, "k", "val")
+        let _ = NbtDoc.list_push(mut mdoc, l1, n1)
+        let _ = NbtDoc.put_child(mut mdoc, mdoc.root, "c", c1)
+        let _ = NbtDoc.put_child(mut mdoc, mdoc.root, "l", l1)
+        let ni: u64 = rng.below(mdoc.nodes.len())
+        let mkind: u64 = rng.below(5u64)
+        if mkind == 0u64 {
+            mdoc.nodes[ni].tag = rng.below(20u64).to_u8()
+        } else if mkind == 1u64 {
+            mdoc.nodes[ni].elem_tag = rng.below(20u64).to_u8()
+        } else if mkind == 2u64 {
+            mdoc.nodes[ni].data = 0xFFFF_FFFF_FFFF_FF00u64 | rng.below(256u64)
+        } else if mkind == 3u64 {
+            mdoc.nodes[ni].first_child = rng.below(10u64).to_u32()
+        } else {
+            let ci: u64 = rng.below(mdoc.children.len())
+            if (trial & 2u64) == 0u64 {
+                mdoc.children[ci].next = rng.below(10u64).to_u32()
+            } else {
+                mdoc.children[ci].node = rng.below(10u64).to_u32()
+            }
+        }
+        let _ = NbtDoc.get_field(mdoc, mdoc.root, "k")
+        let _ = NbtDoc.list_at(mdoc, l1, 0u32)
+        let _ = to_snbt(mdoc, mdoc.root)
+        let enc_m: Vec<u8> = encode_nbt(mdoc)
+        let _ = decode_err_of(enc_m.view_of(), 512u32, 4096u32)
+
+        trial += 1u64
+    }
+    assert trial == 256u64
+    assert nbt_rejected > 150u64
+    assert snbt_rejected > 100u64
+}

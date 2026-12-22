@@ -17,16 +17,30 @@ priv enum RootMode {
 
 @derive(Copy, Eq)
 priv struct DecodeFrame {
+    /// Handle of the enclosing compound or list node.
     pub parent: u32
+    /// `true` when decoding unnamed elements of a `TAG_LIST`.
     pub is_list: bool
+    /// Declared element tag discriminant for `TAG_LIST` frames.
     pub elem_tag: u8
+    /// Remaining element count for `TAG_LIST` frames.
     pub remaining: u32
 }
 
 @derive(Copy, Eq)
 priv struct EncodeFrame {
+    /// Handle of the container node currently on the encoding stack.
+    pub node_id: u32
+    /// Next child link index inside `NbtDoc.children`, or `NO_NODE`.
     pub next_child: u32
+    /// `true` when encoding unnamed elements of a `TAG_LIST`.
     pub is_list: bool
+    /// Element tag discriminant required when `is_list` is `true`.
+    pub elem_tag: u8
+    /// Remaining link traversal budget guarding against cyclic `children` chains.
+    pub rem_steps: u64
+    /// Remaining matching elements to emit for `TAG_LIST` frames.
+    pub rem_emit: u32
 }
 
 priv fn read_u16_be(b: [u8], at: u64) -> u16 {
@@ -82,6 +96,38 @@ priv fn is_valid_zlib_header(cmf: u8, flg: u8) -> bool {
     let c: u32 = cmf.to_u32()
     let f: u32 = flg.to_u32()
     (c & 0x0Fu32) == 8u32 && (c >> 4u32) <= 7u32 && (c * 256u32 + f) % 31u32 == 0u32
+}
+
+priv fn check_deflate_head(body: [u8]) fails { NbtError } {
+    if body.len() == 0u64 {
+        fail NbtError.Truncated
+    }
+    let btype: u8 = body[0u64] & 0x06u8
+    if btype == 0x06u8 {
+        fail NbtError.BadCompression
+    }
+    if body.len() < 2u64
+        || (btype == 0u8 && body.len() < 5u64)
+        || (btype == 0x04u8 && body.len() < 3u64)
+    {
+        fail NbtError.Truncated
+    }
+}
+
+priv fn tag_min_bytes(tag: u8) -> u64 {
+    if tag == TAG_SHORT || tag == TAG_STRING {
+        return 2u64
+    }
+    if tag == TAG_INT || tag == TAG_FLOAT || tag == TAG_BYTE_ARRAY || tag == TAG_INT_ARRAY || tag == TAG_LONG_ARRAY {
+        return 4u64
+    }
+    if tag == TAG_LIST {
+        return 5u64
+    }
+    if tag == TAG_LONG || tag == TAG_DOUBLE {
+        return 8u64
+    }
+    1u64
 }
 
 priv fn decompress_gzip(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtError } {
@@ -150,6 +196,7 @@ priv fn decompress_gzip(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtErr
     }
 
     let body: [u8] = raw[pos..trailer_off]
+    check_deflate_head(body)?
     let expected_crc: u32 = read_u32_le(raw, trailer_off)
     let expected_isize: u32 = read_u32_le(raw, trailer_off + 4u64)
     let opts: std.compress.deflate.Options = std.compress.deflate.Options {
@@ -191,6 +238,7 @@ priv fn decompress_zlib(raw: [u8], max_raw_bytes: u64) -> Vec<u8> fails { NbtErr
     }
     let body_end: u64 = raw.len() - 4u64
     let body: [u8] = raw[2u64..body_end]
+    check_deflate_head(body)?
     let expected_adler: u32 = read_u32_be(raw, body_end)
     let window: u64 = 1u64 << ((cmf >> 4u8).to_u64() + 8u64)
     let opts: std.compress.deflate.Options = std.compress.deflate.Options {
@@ -241,7 +289,10 @@ priv fn read_utf8_span(
 }
 
 priv fn reserve_node(doc: NbtDoc, max_nodes: u32) fails { NbtError } {
-    if doc.nodes.len() >= max_nodes.to_u64() {
+    if doc.nodes.len() >= max_nodes.to_u64()
+        || doc.nodes.len() >= NO_NODE.to_u64()
+        || doc.children.len() >= NO_NODE.to_u64()
+    {
         fail NbtError.MaxNodes
     }
 }
@@ -273,6 +324,9 @@ priv fn decode_nbt_impl(
     }
     let pos: u64 = 1u64
     let doc: NbtDoc = new_empty_doc()
+    let has_root_name: bool = false
+    let root_name_off: u64 = 0u64
+    let root_name_len: u64 = 0u64
     match mode {
         RootMode.Named => {
             if total - pos < 2u64 {
@@ -284,11 +338,14 @@ priv fn decode_nbt_impl(
                 fail NbtError.Truncated
             }
             let nslice: [u8] = raw[pos..pos + nlen]
-            doc.root_name = try {
-                std.text.from_utf8_slice(nslice)?
+            try {
+                std.bytes.validate_utf8(nslice)?
             } catch {
                 std.Malformed { .. } => fail NbtError.BadUtf8,
             }
+            has_root_name = nlen > 0u64
+            root_name_off = pos
+            root_name_len = nlen
             pos += nlen
         }
         RootMode.Rootless => {}
@@ -297,6 +354,13 @@ priv fn decode_nbt_impl(
         fail NbtError.MaxDepth
     }
     reserve_node(doc, max_nodes)?
+    if has_root_name {
+        doc.root_name = try {
+            std.text.from_utf8_slice(raw[root_name_off..root_name_off + root_name_len])?
+        } catch {
+            std.Malformed { .. } => fail NbtError.BadUtf8,
+        }
+    }
     let root_id: u32 = append_node_raw(mut doc, make_empty_node(TAG_COMPOUND, TAG_END, 0u32, 0u64))
     doc.root = root_id
 
@@ -433,7 +497,7 @@ priv fn decode_nbt_impl(
             let n: u64 = raw_len.to_u64()
             let nodes_left: u64 = max_nodes.to_u64() - doc.nodes.len() - 1u64
             if n > nodes_left { fail NbtError.MaxNodes }
-            if n > total - pos { fail NbtError.Truncated }
+            if n > 0u64 && n > (total - pos) / tag_min_bytes(etag) { fail NbtError.Truncated }
             child_id = append_node_raw(mut doc, make_empty_node(TAG_LIST, etag, 0u32, 0u64))
             link_child_unchecked(mut doc, parent, name_off, name_len, child_id)
             if raw_len > 0u32 {
@@ -527,6 +591,30 @@ priv fn clamp_utf8_len(raw: [u8]) -> u64 {
     n
 }
 
+priv fn count_valid_list_children(doc: NbtDoc, nd: NbtNode, in_stack: [u8]) -> u32 {
+    let cur: u32 = nd.first_child
+    let max_steps: u64 = doc.children.len()
+    let steps: u64 = 0u64
+    let valid: u64 = 0u64
+    while cur != NO_NODE && steps < max_steps {
+        let ci: u64 = cur.to_u64()
+        if ci >= max_steps {
+            break
+        }
+        let ch: NbtChild = doc.children[ci]
+        cur = ch.next
+        steps += 1u64
+        let ni: u64 = ch.node.to_u64()
+        if ni < doc.nodes.len() && in_stack[ni] == 0u8 && doc.nodes[ni].tag == nd.elem_tag {
+            valid += 1u64
+            if valid >= MAX_I32_U32.to_u64() {
+                break
+            }
+        }
+    }
+    valid.to_u32()
+}
+
 priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(TAG_COMPOUND)
@@ -550,28 +638,55 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
 
     let str_pool: [u8] = doc.strings.view_of()
     let byte_pool: [u8] = doc.bytes.view_of()
+    let total_children: u64 = doc.children.len()
+    let in_stack: Vec<u8> = Vec.filled<u8>(doc.nodes.len(), 0u8)
+    in_stack[ri] = 1u8
     let stack: Vec<EncodeFrame> = Vec.new<EncodeFrame>()
     stack.push(EncodeFrame {
+        node_id: doc.root,
         next_child: doc.nodes[ri].first_child,
         is_list: false,
+        elem_tag: TAG_END,
+        rem_steps: total_children,
+        rem_emit: 0u32,
     })
 
     while stack.len() > 0u64 {
         let top_idx: u64 = stack.len() - 1u64
         let next_ch: u32 = stack[top_idx].next_child
         let is_list: bool = stack[top_idx].is_list
-        if next_ch == NO_NODE {
+        let done_frame: bool = next_ch == NO_NODE
+            || stack[top_idx].rem_steps == 0u64
+            || next_ch.to_u64() >= total_children
+            || (is_list && stack[top_idx].rem_emit == 0u32)
+        if done_frame {
             if !is_list {
                 out.push_byte(TAG_END)
+            }
+            let frame_nid: u64 = stack[top_idx].node_id.to_u64()
+            if frame_nid < in_stack.len() {
+                in_stack[frame_nid] = 0u8
             }
             if !pop_encode_frame(mut stack) { break }
             continue
         }
         let ch: NbtChild = doc.children[next_ch.to_u64()]
         stack[top_idx].next_child = ch.next
-        let nd: NbtNode = doc.nodes[ch.node.to_u64()]
-
-        if !is_list {
+        stack[top_idx].rem_steps -= 1u64
+        let child_ni: u64 = ch.node.to_u64()
+        if child_ni >= doc.nodes.len() || in_stack[child_ni] != 0u8 {
+            continue
+        }
+        let nd: NbtNode = doc.nodes[child_ni]
+        if is_list {
+            if nd.tag != stack[top_idx].elem_tag {
+                continue
+            }
+            stack[top_idx].rem_emit -= 1u32
+        } else {
+            if nd.tag == TAG_END || nd.tag > TAG_LONG_ARRAY {
+                continue
+            }
             out.push_byte(nd.tag)
             let raw_nlen: u64 = ch.name_len.to_u64()
             let nraw: [u8] = if ch.name_off <= str_pool.len() && raw_nlen <= str_pool.len() - ch.name_off {
@@ -596,7 +711,7 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
             push_u64_be(mut out, nd.data)
         } else if nd.tag == TAG_BYTE_ARRAY {
             let blen: u64 = nd.count.to_u64()
-            if nd.data <= byte_pool.len() && blen <= byte_pool.len() - nd.data {
+            if nd.count <= MAX_I32_U32 && nd.data <= byte_pool.len() && blen <= byte_pool.len() - nd.data {
                 out.push_u32_be(nd.count)
                 if blen > 0u64 {
                     out.push_bytes(byte_pool[nd.data..nd.data + blen])
@@ -618,7 +733,7 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
             }
         } else if nd.tag == TAG_INT_ARRAY {
             let n: u64 = nd.count.to_u64()
-            if nd.data <= doc.ints.len() && n <= doc.ints.len() - nd.data {
+            if nd.count <= MAX_I32_U32 && nd.data <= doc.ints.len() && n <= doc.ints.len() - nd.data {
                 out.push_u32_be(nd.count)
                 let i: u64 = 0u64
                 while i < n {
@@ -630,7 +745,7 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
             }
         } else if nd.tag == TAG_LONG_ARRAY {
             let n: u64 = nd.count.to_u64()
-            if nd.data <= doc.longs.len() && n <= doc.longs.len() - nd.data {
+            if nd.count <= MAX_I32_U32 && nd.data <= doc.longs.len() && n <= doc.longs.len() - nd.data {
                 out.push_u32_be(nd.count)
                 let i: u64 = 0u64
                 while i < n {
@@ -641,19 +756,36 @@ priv fn encode_nbt_impl(doc: NbtDoc, mode: RootMode) -> Vec<u8> {
                 out.push_u32_be(0u32)
             }
         } else if nd.tag == TAG_LIST {
-            let etag: u8 = if nd.count == 0u32 && nd.elem_tag == TAG_END { TAG_END } else { nd.elem_tag }
-            out.push_byte(etag)
-            out.push_u32_be(nd.count)
-            if nd.count > 0u32 {
-                stack.push(EncodeFrame {
-                    next_child: nd.first_child,
-                    is_list: true,
-                })
+            if nd.elem_tag == TAG_END || nd.elem_tag > TAG_LONG_ARRAY {
+                out.push_byte(TAG_END)
+                out.push_u32_be(0u32)
+            } else {
+                in_stack[child_ni] = 1u8
+                let emit_n: u32 = count_valid_list_children(doc, nd, in_stack.view_of())
+                out.push_byte(nd.elem_tag)
+                out.push_u32_be(emit_n)
+                if emit_n > 0u32 {
+                    stack.push(EncodeFrame {
+                        node_id: ch.node,
+                        next_child: nd.first_child,
+                        is_list: true,
+                        elem_tag: nd.elem_tag,
+                        rem_steps: total_children,
+                        rem_emit: emit_n,
+                    })
+                } else {
+                    in_stack[child_ni] = 0u8
+                }
             }
         } else if nd.tag == TAG_COMPOUND {
+            in_stack[child_ni] = 1u8
             stack.push(EncodeFrame {
+                node_id: ch.node,
                 next_child: nd.first_child,
                 is_list: false,
+                elem_tag: TAG_END,
+                rem_steps: total_children,
+                rem_emit: 0u32,
             })
         }
     }

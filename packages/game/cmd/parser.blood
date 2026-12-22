@@ -584,6 +584,9 @@ priv fn parse_distance_range(raw: [u8], start: u64, end: u64) -> Option<(Option<
     }
     match dot_pos {
         .None => {
+            if raw[start] == '-' {
+                return .None
+            }
             match parse_f64_ascii(raw, start, end) {
                 .Some(v) => {
                     if v < 0.0f64 {
@@ -603,6 +606,9 @@ priv fn parse_distance_range(raw: [u8], start: u64, end: u64) -> Option<(Option<
             }
             let lo: Option<f64> = .None
             if has_lo {
+                if raw[start] == '-' {
+                    return .None
+                }
                 match parse_f64_ascii(raw, start, dp) {
                     .Some(v) => {
                         if v < 0.0f64 {
@@ -615,6 +621,9 @@ priv fn parse_distance_range(raw: [u8], start: u64, end: u64) -> Option<(Option<
             }
             let hi: Option<f64> = .None
             if has_hi {
+                if raw[dp + 2u64] == '-' {
+                    return .None
+                }
                 match parse_f64_ascii(raw, dp + 2u64, end) {
                     .Some(v) => {
                         if v < 0.0f64 {
@@ -1052,15 +1061,28 @@ priv fn truncate_args(mut args: Vec<ParsedArg>, target_len: u64) {
     }
 }
 
-/// Recursive backtracking traversal starting at `node_idx`.
+/// Records the shallowest depth at which `(node_idx, pos)` is known to fail.
+priv fn record_failed_state(mut failed: Map<u64, u32>, node_idx: u32, pos: u64, depth: u32) {
+    let key: u64 = node_idx.to_u64() | (pos << 32u64)
+    if failed.lookup(key) is .Some(prev_d) {
+        if prev_d <= depth {
+            return
+        }
+    }
+    failed.insert(key, depth)
+}
+
+/// Recursive memoized backtracking traversal starting at `node_idx`.
 priv fn parse_from(
     tree: CmdTree,
     node_idx: u32,
     input: str,
     raw_pos: u64,
     perm_level: u8,
+    depth: u32,
     mut args: Vec<ParsedArg>,
     mut best: BestErr,
+    mut failed: Map<u64, u32>,
 ) -> Option<u32> {
     let raw: [u8] = input
     let n: u64 = raw.len()
@@ -1068,6 +1090,17 @@ priv fn parse_from(
     let nu: u64 = node_idx.to_u64()
     if nu >= tree.nodes.len() {
         return .None
+    }
+    if depth > MAX_PARSE_DEPTH {
+        let end: u64 = if pos < n { scan_non_ws_end(raw, pos) } else { pos }
+        update_err(mut best, pos, end - pos, PRIO_BAD_ARG, "command nesting too deep")
+        return .None
+    }
+    let state_key: u64 = node_idx.to_u64() | (pos << 32u64)
+    if failed.lookup(state_key) is .Some(prev_d) {
+        if depth >= prev_d {
+            return .None
+        }
     }
     let node: CmdNode = tree.nodes[nu]
     if pos >= n {
@@ -1079,12 +1112,14 @@ priv fn parse_from(
         } else {
             update_err(mut best, pos, 0u64, PRIO_INCOMPLETE, "incomplete command")
         }
+        record_failed_state(mut failed, node_idx, pos, depth)
         return .None
     }
     let children: [u32] = node.children
     if children.len() == 0u64 {
         let end: u64 = scan_non_ws_end(raw, pos)
         update_err(mut best, pos, end - pos, PRIO_TRAILING, "unexpected trailing argument")
+        record_failed_state(mut failed, node_idx, pos, depth)
         return .None
     }
 
@@ -1100,7 +1135,7 @@ priv fn parse_from(
                 if scan_literal(raw, pos, lit_bytes) is .Some(after) {
                     if perm_level < tree.nodes[cu].min_perm {
                         update_err(mut best, pos, after - pos, PRIO_PERM, "permission denied")
-                    } else if parse_from(tree, cid, input, after, perm_level, mut args, mut best) is .Some(h) {
+                    } else if parse_from(tree, cid, input, after, perm_level, depth + 1u32, mut args, mut best, mut failed) is .Some(h) {
                         return .Some(h)
                     }
                 }
@@ -1125,7 +1160,7 @@ priv fn parse_from(
                         } else {
                             let saved: u64 = args.len()
                             args.push(move val)
-                            if parse_from(tree, cid, input, after, perm_level, mut args, mut best) is .Some(h) {
+                            if parse_from(tree, cid, input, after, perm_level, depth + 1u32, mut args, mut best, mut failed) is .Some(h) {
                                 return .Some(h)
                             }
                             truncate_args(mut args, saved)
@@ -1148,6 +1183,7 @@ priv fn parse_from(
     } else {
         update_err(mut best, pos, tok_end - pos, PRIO_GENERIC, "unknown subcommand")
     }
+    record_failed_state(mut failed, node_idx, pos, depth)
     .None
 }
 
@@ -1172,8 +1208,42 @@ pub fn parse(tree: CmdTree, input: str, perm_level: u8) -> ParseResult {
             err_len: 0u32,
         }
     }
+    let n: u64 = input.len()
+    if n > std.u32.MAX.to_u64() {
+        return ParseResult {
+            ok: false,
+            handler_id: NO_HANDLER,
+            args: [],
+            err_pos: 0u32,
+            err_msg: "command line too long",
+            err_len: 0u32,
+        }
+    }
+    let raw: [u8] = input
+    if find_control_byte(raw) is .Some(bad_pos) {
+        return ParseResult {
+            ok: false,
+            handler_id: NO_HANDLER,
+            args: [],
+            err_pos: bad_pos.to_u32(),
+            err_msg: "control character not allowed in command",
+            err_len: 1u32,
+        }
+    }
     let start: u64 = skip_command_prefix(input)
-    if parse_from(tree, ROOT_NODE, input, start, perm_level, mut args, mut best) is .Some(h) {
+    if perm_level < tree.nodes[ROOT_NODE.to_u64()].min_perm {
+        let end: u64 = if start < n { scan_non_ws_end(raw, start) } else { start }
+        return ParseResult {
+            ok: false,
+            handler_id: NO_HANDLER,
+            args: [],
+            err_pos: start.to_u32(),
+            err_msg: "permission denied",
+            err_len: (end - start).to_u32(),
+        }
+    }
+    let failed: Map<u64, u32> = Map.new<u64, u32>()
+    if parse_from(tree, ROOT_NODE, input, start, perm_level, 0u32, mut args, mut best, mut failed) is .Some(h) {
         return ParseResult {
             ok: true,
             handler_id: h,
@@ -1183,8 +1253,9 @@ pub fn parse(tree: CmdTree, input: str, perm_level: u8) -> ParseResult {
             err_len: 0u32,
         }
     }
-    let n: u64 = input.len()
     let clamped_pos: u64 = if best.pos > n { n } else { best.pos }
+    let max_len: u64 = n - clamped_pos
+    let clamped_len: u64 = if best.len > max_len { max_len } else { best.len }
     let msg: str = if best.has && best.msg.len() > 0u64 { best.msg } else { "invalid command" }
     ParseResult {
         ok: false,
@@ -1192,7 +1263,7 @@ pub fn parse(tree: CmdTree, input: str, perm_level: u8) -> ParseResult {
         args: [],
         err_pos: clamped_pos.to_u32(),
         err_msg: move msg,
-        err_len: best.len.to_u32(),
+        err_len: clamped_len.to_u32(),
     }
 }
 
