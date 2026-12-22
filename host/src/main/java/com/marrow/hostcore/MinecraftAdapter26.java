@@ -6,6 +6,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -554,7 +555,31 @@ public final class MinecraftAdapter26
     private final SoundCommandQueue.SoundPlayer soundPlayer = new AdapterSoundPlayer();
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
+    private final ConcurrentHashMap<Integer, Object> registeredEntityTypesByDefId = new ConcurrentHashMap<Integer, Object>();
     private volatile boolean customEffectsFromMcnt;
+    private volatile boolean customEntitiesFromMcnt;
+    private volatile List<HostKeybindBridge.KeybindSpec> mcntKeybinds = Collections.emptyList();
+    private volatile boolean mcntKeybindsFromClot;
+    private final Object keybindsLock = new Object();
+    private WeakReference<Object> keybindsRegisteredOptions;
+    private WeakReference<SymbolTable> keybindsRegisteredSymbols;
+    private List<HostKeybindBridge.KeybindSpec> keybindsRegisteredSpecs;
+    private final Object netPayloadBridgeLock = new Object();
+    private volatile HostNetPayloadBridge netPayloadBridge;
+    private WeakReference<SymbolTable> netPayloadBridgeSymbols;
+    private WeakReference<ClassLoader> netPayloadBridgeLoader;
+    private boolean netPayloadBridgeProbed;
+    private final HostWorldActions.EntityTypeResolver entityTypeResolver26 =
+        new HostWorldActions.EntityTypeResolver() {
+            @Override
+            public Object resolveEntityType(int defId) {
+                Object custom = registeredEntityTypesByDefId.get(Integer.valueOf(defId));
+                if (custom != null || customEntitiesFromMcnt) {
+                    return custom;
+                }
+                return HostCoreRuntime.findRegisteredEntityTypeByDefId(defId);
+            }
+        };
     private volatile boolean entityRenderersRegistered;
     private volatile boolean hasLastFogColor;
     private volatile float lastFogR;
@@ -647,7 +672,7 @@ public final class MinecraftAdapter26
                         actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
                     );
                 } else {
-                    runtime.writeUntargetedItemAction(actorId, itemHash, count, metaId);
+                    runtime.writeUntargetedItemAction(actorId, itemHash, target.interactFlags(), count, metaId);
                 }
                 return 0;
             }
@@ -861,6 +886,9 @@ public final class MinecraftAdapter26
         runtime.clearDefaultNetS2cSender(defaultNetS2cSender26);
         jeiMenuRevisions.clear();
         jeiDefaultHandles = null;
+        resetNetPayloadBridge();
+        resetKeybindRegistrationState();
+        this.mcntKeybindsFromClot = false;
         runtime.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
         renderThread = null;
@@ -1083,6 +1111,9 @@ public final class MinecraftAdapter26
         if (mc != null) {
             this.minecraftInstance = mc;
             ensureClientHandles(mc);
+            if (!runtime.isDedicatedServer()) {
+                maybeRegisterKeybinds(clientHandles, mc, mc.getClass().getClassLoader());
+            }
         }
     }
 
@@ -1091,7 +1122,7 @@ public final class MinecraftAdapter26
         hasPendingDrops = false;
         HostWorldActions hwa = this.worldActions;
         if (hwa != null) {
-            hwa.clearPendingDrops();
+            hwa.onWorldUnload();
         }
     }
 
@@ -1907,6 +1938,8 @@ public final class MinecraftAdapter26
         applyClientRenderLayersIfNeeded(initCl);
         if (!runtime.isDedicatedServer()) {
             registerEntityClientRenderersIfNeeded(initCl);
+            refreshKeybindsFromMcntIfNeeded();
+            maybeRegisterKeybinds(clientHandles, mc, initCl);
         }
         publishVanillaRegistryCatalogIfNeeded(initCl);
         lastFrameNs = System.nanoTime();
@@ -1989,6 +2022,7 @@ public final class MinecraftAdapter26
             if (ch != null) {
                 Object screen = (!splashDone && ch.mcScreen != null) ? ch.mcScreen.invokeExact(mc) : null;
                 pollResourceReloadAndSplash(ch, mc, screen);
+                maybeRegisterKeybinds(ch, mc, mc.getClass().getClassLoader());
                 maybePopulateCreativeTabsOnTick(ch, mc);
             }
             extractClientPlayerState(mc);
@@ -2077,6 +2111,7 @@ public final class MinecraftAdapter26
         reloadOverlayActive = false;
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
+        resetKeybindRegistrationState();
         cachedEyeBlockPosLoader = null;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
@@ -2093,6 +2128,7 @@ public final class MinecraftAdapter26
     public void onWorldUnload() {
         prevSynthMouseButtons = 0;
         requestDestroyShadowResources(false);
+        clearPendingDrops();
         jeiMenuRevisions.clear();
         OffHeapRegion frame = runtime.hostFrame();
         int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
@@ -2254,8 +2290,8 @@ public final class MinecraftAdapter26
                     suite.setTerrainGl(null);
                 }
                 if (vesselSectionCompileDelegate != null
-                    && suite.hotLoopGateDelegate() == vesselSectionCompileDelegate) {
-                    suite.setHotLoopGateDelegate(null);
+                    && suite.sectionCompileDelegate() == vesselSectionCompileDelegate) {
+                    suite.setSectionCompileDelegate(null);
                 }
             }
             HostCoreRuntime.detachVesselHudGl(suite, vesselHudGl, diag);
@@ -2303,9 +2339,10 @@ public final class MinecraftAdapter26
             || sym == null || suite == null || !suite.isInitialized() || runtime.isDedicatedServer()) {
             return;
         }
-        if (suite.hotLoopGateDelegate() != null) {
+        if (suite.sectionCompileDelegate() != null) {
             return;
         }
+        long gen = suite.shutdownGeneration();
         vesselSectionCompileAttempted = true;
         try {
             BooleanSupplier owning = new BooleanSupplier() {
@@ -2317,8 +2354,11 @@ public final class MinecraftAdapter26
             VesselSectionCompileDelegate bound =
                 VesselSectionCompileDelegate.bind(sym, cl, owning, null, null, diag);
             if (bound != null && bound.isBound()) {
-                suite.setHotLoopGateDelegate(bound);
-                vesselSectionCompileDelegate = bound;
+                if (suite.setSectionCompileDelegateIfAbsent(bound, gen)) {
+                    vesselSectionCompileDelegate = bound;
+                } else {
+                    bound.close();
+                }
             } else if (bound != null) {
                 bound.close();
             }
@@ -2697,10 +2737,11 @@ public final class MinecraftAdapter26
     }
 
     private boolean handleTerrainDraw(Object sections, Object group, Object sampler) throws Throwable {
-        if (inShadowPass) {
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (inShadowPass || (gb != null && gb.isInShadowPass())) {
             return false;
         }
-        if (runtime.shaderGbufferBridge().isEnabled()) {
+        if (gb != null && gb.isEnabled()) {
             syncShaderEnvironmentColors26(clientHandles, minecraftInstance, null);
             runtime.flushRenderToHostFrame();
             runtime.syncShaderUniforms();
@@ -3436,9 +3477,12 @@ public final class MinecraftAdapter26
             ServerHandles sh = ensureServerHandles(server);
             syncAllServerPlayers(sh, server);
             HostWorldActions hwa = this.worldActions;
-            if (hasPendingDrops && hwa != null) {
-                hwa.flushPendingDrops(server);
-                hasPendingDrops = hwa.pendingDropCount() > 0;
+            if (hwa != null) {
+                if (hasPendingDrops) {
+                    hwa.flushPendingDrops(server);
+                    hasPendingDrops = hwa.pendingDropCount() > 0;
+                }
+                hwa.flushPendingChunkForces(server);
             }
         }
         runtime.onServerTick(server);
@@ -3882,9 +3926,9 @@ public final class MinecraftAdapter26
             diag.warn("AD26_NET_S2C_NO_PLAYER", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " not found");
             return false;
         }
-        JeiDefaultHandles26 jh = ensureJeiDefaultHandles26(player.getClass().getClassLoader());
-        if (jh == null || jh.spConnection == null || jh.connSend == null
-            || jh.idParse == null || jh.discardedPayloadCtor == null || jh.clientboundCustomPayloadCtor == null) {
+        ClassLoader playerCl = player.getClass().getClassLoader();
+        JeiDefaultHandles26 jh = ensureJeiDefaultHandles26(playerCl);
+        if (jh == null || jh.spConnection == null) {
             diag.warn("AD26_NET_S2C_UNBOUND", "Dropped S2C payload channel='" + channel + "': server custom-payload handles unmapped");
             return false;
         }
@@ -3894,12 +3938,26 @@ public final class MinecraftAdapter26
                 diag.warn("AD26_NET_S2C_NO_CONN", "Dropped S2C payload channel='" + channel + "': player " + playerEntityId + " has null connection");
                 return false;
             }
+            byte[] copy = Arrays.copyOfRange(payload, off, off + len);
+            HostNetPayloadBridge bridge = ensureNetPayloadBridge(playerCl);
+            if (bridge != null) {
+                Object pkt = bridge.wrapClientboundPacket(channel, copy);
+                if (pkt == null) {
+                    diag.warn("AD26_NET_S2C_BAD_CHANNEL", "Dropped S2C payload channel='" + channel + "': failed to wrap custom payload");
+                    return false;
+                }
+                return bridge.sendPacket(conn, pkt);
+            }
+            if (jh.connSend == null || jh.idParse == null
+                || jh.discardedPayloadCtor == null || jh.clientboundCustomPayloadCtor == null) {
+                diag.warn("AD26_NET_S2C_UNBOUND", "Dropped S2C payload channel='" + channel + "': server custom-payload handles unmapped");
+                return false;
+            }
             Object id = jh.idParse.invokeExact((Object) channel);
             if (id == null) {
                 diag.warn("AD26_NET_S2C_BAD_CHANNEL", "Dropped S2C payload channel='" + channel + "': invalid Identifier");
                 return false;
             }
-            byte[] copy = Arrays.copyOfRange(payload, off, off + len);
             Object disc = jh.discardedPayloadCtor.invokeExact(id, (Object) copy);
             Object pkt = jh.clientboundCustomPayloadCtor.invokeExact(disc);
             jh.connSend.invokeExact(conn, pkt);
@@ -3911,6 +3969,222 @@ public final class MinecraftAdapter26
             diag.warn("AD26_NET_S2C_SEND_FAIL", "Failed sending S2C payload channel='" + channel + "' to player " + playerEntityId + ": " + t);
             return false;
         }
+    }
+
+    /** Returns the lazily bound {@link HostNetPayloadBridge} for {@code cl}, or {@code null} when symbols are missing. */
+    HostNetPayloadBridge ensureNetPayloadBridge(ClassLoader cl) {
+        SymbolTable syms = runtime.symbolTable();
+        ClassLoader useCl = cl != null ? cl : resolveGameClassLoader();
+        if (syms == null || useCl == null) {
+            return null;
+        }
+        HostNetPayloadBridge existing = this.netPayloadBridge;
+        if (existing != null && existing.isBoundToLoader(useCl)) {
+            WeakReference<SymbolTable> symRef = this.netPayloadBridgeSymbols;
+            if (symRef != null && symRef.get() == syms) {
+                return existing;
+            }
+        }
+        synchronized (netPayloadBridgeLock) {
+            WeakReference<SymbolTable> symRef = this.netPayloadBridgeSymbols;
+            WeakReference<ClassLoader> clRef = this.netPayloadBridgeLoader;
+            if (this.netPayloadBridgeProbed
+                && symRef != null && symRef.get() == syms
+                && clRef != null && clRef.get() == useCl) {
+                return this.netPayloadBridge;
+            }
+            this.netPayloadBridgeProbed = true;
+            this.netPayloadBridgeSymbols = new WeakReference<SymbolTable>(syms);
+            this.netPayloadBridgeLoader = new WeakReference<ClassLoader>(useCl);
+            HostNetPayloadBridge bound = HostNetPayloadBridge.bind(HostAbi.MC_26_1_2, syms, useCl, diag);
+            this.netPayloadBridge = bound;
+            return bound;
+        }
+    }
+
+    private void resetNetPayloadBridge() {
+        synchronized (netPayloadBridgeLock) {
+            this.netPayloadBridge = null;
+            this.netPayloadBridgeSymbols = null;
+            this.netPayloadBridgeLoader = null;
+            this.netPayloadBridgeProbed = false;
+        }
+    }
+
+    private static final class PendingLocalBroadcast26 {
+        final long chanHash;
+        final byte[] body;
+
+        PendingLocalBroadcast26(long chanHash, byte[] body) {
+            this.chanHash = chanHash;
+            this.body = body;
+        }
+    }
+
+    private boolean handleCmdNetSendServer26() {
+        boolean dedicated = runtime.isDedicatedServer();
+        ClassLoader remoteCl = null;
+        boolean hasRemote = false;
+        for (Map.Entry<Long, Object> e : serverPlayers.entrySet()) {
+            Long pidObj = e.getKey();
+            Object pl = e.getValue();
+            if (pidObj == null || pl == null) {
+                continue;
+            }
+            if (dedicated || !isLocalPrimaryPlayer26(pidObj.longValue())) {
+                hasRemote = true;
+                if (remoteCl == null) {
+                    remoteCl = pl.getClass().getClassLoader();
+                }
+            }
+        }
+        if (!hasRemote) {
+            return !dedicated;
+        }
+        HostNetPayloadBridge bridge = ensureNetPayloadBridge(remoteCl);
+        if (bridge == null) {
+            return false;
+        }
+        long[] meta = new long[3];
+        List<PendingLocalBroadcast26> localBroadcasts = null;
+        try {
+            for (int i = 0; i < 64; i++) {
+                if (!runtime.peekPacketArenaMeta(true, meta)) {
+                    break;
+                }
+                int targetRaw = (int) meta[0];
+                long targetId = meta[0];
+                long chanHash = meta[2];
+                boolean isBroadcast = (targetRaw == 0 || targetRaw == HostCoreRuntime.NET_TARGET_BROADCAST);
+                if (!dedicated && !isBroadcast && targetRaw != HostCoreRuntime.NET_TARGET_TRACKING
+                    && isLocalPrimaryPlayer26(targetId)) {
+                    break;
+                }
+                byte[] body = runtime.popAnyPacketArena(true, meta);
+                if (body == null) {
+                    break;
+                }
+                if (targetRaw == HostCoreRuntime.NET_TARGET_TRACKING) {
+                    logOnceInfo("AD26_NET_S2C_TRACKING_UNSUPPORTED",
+                        "Skipped CMD_NET_SEND tracking-chunk packet: chunk watcher bitset unbound");
+                    continue;
+                }
+                String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
+                byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
+                    ? HostCoreRuntime.encodeMarrowRawFrame(chanHash, targetRaw, body)
+                    : body;
+                if (wireData == null) {
+                    diag.warn("AD26_NET_S2C_OVERSIZE", "Dropped oversized S2C packet channel='" + channel + "' len=" + body.length);
+                    continue;
+                }
+                Object pkt = bridge.wrapClientboundPacket(channel, wireData);
+                if (pkt == null) {
+                    continue;
+                }
+                if (isBroadcast) {
+                    for (Map.Entry<Long, Object> e : serverPlayers.entrySet()) {
+                        Long pidObj = e.getKey();
+                        Object pl = e.getValue();
+                        if (pidObj == null || pl == null || (!dedicated && isLocalPrimaryPlayer26(pidObj.longValue()))) {
+                            continue;
+                        }
+                        sendWrappedToServerPlayer26(bridge, pl, pkt);
+                    }
+                    if (!dedicated) {
+                        if (localBroadcasts == null) {
+                            localBroadcasts = new ArrayList<PendingLocalBroadcast26>(4);
+                        }
+                        localBroadcasts.add(new PendingLocalBroadcast26(chanHash, body));
+                    }
+                } else {
+                    Object pl = serverPlayers.get(Long.valueOf(targetId));
+                    if (pl != null) {
+                        sendWrappedToServerPlayer26(bridge, pl, pkt);
+                    }
+                }
+            }
+        } finally {
+            if (localBroadcasts != null) {
+                for (int i = 0; i < localBroadcasts.size(); i++) {
+                    PendingLocalBroadcast26 b = localBroadcasts.get(i);
+                    runtime.enqueueNetS2cLocalRaw(b.chanHash, 0, b.body);
+                }
+            }
+        }
+        return true;
+    }
+
+    private void sendWrappedToServerPlayer26(HostNetPayloadBridge bridge, Object player, Object pkt) {
+        JeiDefaultHandles26 jh = ensureJeiDefaultHandles26(player.getClass().getClassLoader());
+        if (jh == null || jh.spConnection == null) {
+            return;
+        }
+        try {
+            Object conn = jh.spConnection.invokeExact(player);
+            if (conn != null) {
+                bridge.sendPacket(conn, pkt);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("net.spConnection", t);
+        }
+    }
+
+    private boolean handleCmdNetSendClient26() {
+        if (runtime.isDedicatedServer()) {
+            return false;
+        }
+        Object mc = minecraftInstance;
+        if (mc == null) {
+            return false;
+        }
+        if (resolveActiveServer() != null) {
+            return true;
+        }
+        ClientHandles ch = ensureClientHandles(mc);
+        if (ch == null || ch.mcGetConnection == null) {
+            return false;
+        }
+        Object conn;
+        try {
+            conn = ch.mcGetConnection.invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("net.mcGetConnection", t);
+            return false;
+        }
+        if (conn == null) {
+            return false;
+        }
+        HostNetPayloadBridge bridge = ensureNetPayloadBridge(conn.getClass().getClassLoader());
+        if (bridge == null) {
+            return false;
+        }
+        long[] meta = new long[3];
+        for (int i = 0; i < 64; i++) {
+            byte[] body = runtime.popAnyPacketArena(false, meta);
+            if (body == null) {
+                break;
+            }
+            long chanHash = meta[2];
+            String channel = HostCoreRuntime.resolvePacketChannelName(chanHash);
+            byte[] wireData = HostCoreRuntime.CHANNEL_MARROW_RAW.equals(channel)
+                ? HostCoreRuntime.encodeMarrowRawFrame(chanHash, 0, body)
+                : body;
+            if (wireData == null) {
+                diag.warn("AD26_NET_C2S_OVERSIZE", "Dropped oversized C2S packet channel='" + channel + "' len=" + body.length);
+                continue;
+            }
+            Object pkt = bridge.wrapServerboundPacket(channel, wireData);
+            if (pkt != null) {
+                bridge.sendPacket(conn, pkt);
+            }
+        }
+        return true;
     }
 
     private HostCoreRuntime.ResolvedJeiRecipe resolveRecipeManagerRecipe26(
@@ -4387,6 +4661,10 @@ public final class MinecraftAdapter26
         if (creativeTabsDirty) {
             populateCreativeTabs(cl != null ? cl : resolveGameClassLoader());
         }
+        Object activeMc = this.minecraftInstance;
+        if (activeMc != null && !runtime.isDedicatedServer()) {
+            maybeRegisterKeybinds(ensureClientHandles(activeMc), activeMc, cl != null ? cl : resolveGameClassLoader());
+        }
     }
 
     private ClassLoader resolveGameClassLoader() {
@@ -4607,12 +4885,18 @@ public final class MinecraftAdapter26
             HostCoreRuntime.mergeMcntEntities(validMcnts, diag, "AD26_MCNT_ENT_ERR");
         List<ProxyEntityFactory.EffectDef> effects =
             HostCoreRuntime.mergeMcntEffectsInRuntimeOrder(validMcnts, diag, "AD26_MCNT_EFF_ERR");
+        this.mcntKeybinds = HostCoreRuntime.mergeMcntKeybinds(validMcnts, diag, "AD26_MCNT_KB_ERR");
+        this.mcntKeybindsFromClot = true;
         runtime.syncProxyFactories();
         installProxyBlockCallbacks();
         if (blocks.length == 0 && items.length == 0 && entities.isEmpty() && effects.isEmpty()) {
             if (customEffectsFromMcnt) {
                 registeredEffectsByWireId.clear();
                 customEffectsFromMcnt = false;
+            }
+            if (customEntitiesFromMcnt) {
+                registeredEntityTypesByDefId.clear();
+                customEntitiesFromMcnt = false;
             }
             return true;
         }
@@ -5129,6 +5413,88 @@ public final class MinecraftAdapter26
                 throw (VirtualMachineError) t;
             }
             logOnceInfo("AD26_CREATIVE_TAB_ERR", "CreativeTabBridge failed: " + t.getMessage());
+        }
+    }
+
+    private void refreshKeybindsFromMcntIfNeeded() {
+        if (mcntKeybindsFromClot || !runtime.keybindDefs().isEmpty()) {
+            return;
+        }
+        List<byte[]> rawSections = readAllClotSectionBytes(HostCoreRuntime.SECT_CONTENT_DEFS);
+        if (rawSections.isEmpty()) {
+            return;
+        }
+        List<byte[]> validMcnts = new ArrayList<byte[]>(rawSections.size());
+        for (int i = 0; i < rawSections.size(); i++) {
+            byte[] sec = rawSections.get(i);
+            if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                validMcnts.add(sec);
+            }
+        }
+        if (!validMcnts.isEmpty()) {
+            this.mcntKeybinds = HostCoreRuntime.mergeMcntKeybinds(validMcnts, diag, "AD26_MCNT_KB_ERR");
+            this.mcntKeybindsFromClot = true;
+        }
+    }
+
+    private void maybeRegisterKeybinds(ClientHandles ch, Object mc, ClassLoader cl) {
+        if (mc == null || ch == null || ch.mcOptions == null || runtime.isDedicatedServer()) {
+            return;
+        }
+        List<HostKeybindBridge.KeybindSpec> specs = this.mcntKeybinds;
+        if (specs.isEmpty()) {
+            specs = runtime.keybindDefs();
+            if (specs.isEmpty()) {
+                return;
+            }
+        }
+        SymbolTable syms = runtime.symbolTable();
+        if (syms == null) {
+            return;
+        }
+        Object opts;
+        try {
+            opts = ch.mcOptions.invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_KEYBIND_OPTS_ERR", "Failed reading Minecraft.options for keybinds: " + t.getMessage());
+            return;
+        }
+        if (opts == null) {
+            return;
+        }
+        synchronized (keybindsLock) {
+            Object prevOpts = keybindsRegisteredOptions != null ? keybindsRegisteredOptions.get() : null;
+            SymbolTable prevSyms = keybindsRegisteredSymbols != null ? keybindsRegisteredSymbols.get() : null;
+            if (prevOpts == opts && prevSyms == syms && keybindsRegisteredSpecs == specs) {
+                return;
+            }
+            keybindsRegisteredOptions = new WeakReference<Object>(opts);
+            keybindsRegisteredSymbols = new WeakReference<SymbolTable>(syms);
+            keybindsRegisteredSpecs = specs;
+        }
+        try {
+            ClassLoader useCl = cl != null ? cl : resolveGameClassLoader();
+            int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_26_1_2, opts, specs, syms, useCl, diag);
+            if (added > 0) {
+                diag.info("AD26_KEYBINDS_REGISTERED", "Registered keybinds into Options: count=" + added);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_KEYBIND_ERR", "HostKeybindBridge failed: " + t.getMessage());
+        }
+    }
+
+    private void resetKeybindRegistrationState() {
+        synchronized (keybindsLock) {
+            keybindsRegisteredOptions = null;
+            keybindsRegisteredSymbols = null;
+            keybindsRegisteredSpecs = null;
         }
     }
 
@@ -5750,6 +6116,16 @@ public final class MinecraftAdapter26
                 }
                 case HostAbi.CMD_EFFECT_SYNC:
                     return handleCmdEffectSync(payload, offset, length);
+                case HostAbi.CMD_NET_SEND:
+                    return handleCmdNetSendServer26();
+                case HostAbi.CMD_ENTITY_SPAWN:
+                    return handleCmdEntitySpawn26(payload, offset, length);
+                case HostAbi.CMD_ENTITY_DESPAWN:
+                    return handleCmdEntityDespawn26(payload, offset, length);
+                case HostAbi.CMD_ENTITY_SYNC:
+                    return handleCmdEntitySync26(payload, offset, length);
+                case HostAbi.CMD_CHUNK_FORCE:
+                    return handleCmdChunkForce26(payload, offset, length);
                 default:
                     return false;
             }
@@ -5782,6 +6158,8 @@ public final class MinecraftAdapter26
                     HostWorldActions hwa = ensureWorldActions(mc);
                     return hwa != null && hwa.handleSynthMouse(mc, payload, offset, length);
                 }
+                case HostAbi.CMD_NET_SEND:
+                    return handleCmdNetSendClient26();
                 default:
                     return false;
             }
@@ -5789,6 +6167,100 @@ public final class MinecraftAdapter26
             reportHookError("cmd.client." + opcode, t);
             return true;
         }
+    }
+
+    /** Registers a custom 26.1.2 {@code EntityType} instance for {@link HostAbi#CMD_ENTITY_SPAWN}. */
+    void registerCustomEntityType(int defId, Object entityType) {
+        if (entityType != null) {
+            registeredEntityTypesByDefId.put(Integer.valueOf(defId), entityType);
+        }
+    }
+
+    private boolean handleCmdEntitySpawn26(byte[] payload, int offset, int length) {
+        final HostWorldActions.EntitySpawnCommand cmd =
+            HostWorldActions.EntitySpawnCommand.decode(payload, offset, length);
+        if (cmd == null) {
+            diag.warn("AD26_ENTITY_SPAWN_INVALID", "Invalid CMD_ENTITY_SPAWN length=" + length);
+            return false;
+        }
+        final Object srv = resolveActiveServer();
+        final ServerHandles sh = ensureServerHandles(srv != null ? srv : minecraftInstance);
+        final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        if (hwa == null) {
+            return false;
+        }
+        if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(new Runnable() {
+                @Override
+                public void run() {
+                    hwa.executeEntitySpawn(srv, cmd, entityTypeResolver26);
+                }
+            });
+            return true;
+        }
+        return hwa.executeEntitySpawn(srv, cmd, entityTypeResolver26) > 0;
+    }
+
+    private boolean handleCmdEntityDespawn26(byte[] payload, int offset, int length) {
+        final HostWorldActions.EntityDespawnCommand cmd =
+            HostWorldActions.EntityDespawnCommand.decode(payload, offset, length);
+        if (cmd == null) {
+            diag.warn("AD26_ENTITY_DESPAWN_INVALID", "Invalid CMD_ENTITY_DESPAWN length=" + length);
+            return false;
+        }
+        final Object srv = resolveActiveServer();
+        final ServerHandles sh = ensureServerHandles(srv != null ? srv : minecraftInstance);
+        final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        if (hwa == null) {
+            return false;
+        }
+        if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(new Runnable() {
+                @Override
+                public void run() {
+                    hwa.executeEntityDespawn(srv, cmd);
+                }
+            });
+            return true;
+        }
+        return hwa.executeEntityDespawn(srv, cmd);
+    }
+
+    private boolean handleCmdEntitySync26(byte[] payload, int offset, int length) {
+        final HostWorldActions.EntitySyncCommand cmd =
+            HostWorldActions.EntitySyncCommand.decode(payload, offset, length);
+        if (cmd == null) {
+            diag.warn("AD26_ENTITY_SYNC_INVALID", "Invalid CMD_ENTITY_SYNC length=" + length);
+            return false;
+        }
+        final Object srv = resolveActiveServer();
+        final ServerHandles sh = ensureServerHandles(srv != null ? srv : minecraftInstance);
+        final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        if (hwa == null) {
+            return false;
+        }
+        if (srv != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(new Runnable() {
+                @Override
+                public void run() {
+                    hwa.executeEntitySync(srv, cmd);
+                }
+            });
+            return true;
+        }
+        return hwa.executeEntitySync(srv, cmd);
+    }
+
+    private boolean handleCmdChunkForce26(byte[] payload, int offset, int length) {
+        HostWorldActions.ChunkForceCommand cmd =
+            HostWorldActions.ChunkForceCommand.decode(payload, offset, length);
+        if (cmd == null) {
+            diag.warn("AD26_CHUNK_FORCE_INVALID", "Invalid CMD_CHUNK_FORCE length=" + length);
+            return false;
+        }
+        Object srv = resolveActiveServer();
+        HostWorldActions hwa = ensureWorldActions(srv != null ? srv : minecraftInstance);
+        return hwa != null && hwa.enqueueChunkForce(cmd);
     }
 
     private boolean handleCmdSetBlock(int flags, byte[] payload, int offset, int length) throws Throwable {
@@ -9054,9 +9526,32 @@ public final class MinecraftAdapter26
         if (!entities.isEmpty()) {
             ProxyEntityFactory.RegisteredEntity[] regEnt =
                 ProxyEntityFactory.registerEntitiesModern(HostAbi.MC_26_1_2, sym, cl, entities);
+            Map<String, Object> entById = HostCoreRuntime.indexRegisteredEntitiesById();
+            registeredEntityTypesByDefId.clear();
+            for (int i = 0; i < entities.size(); i++) {
+                ProxyEntityFactory.EntityDef def = entities.get(i);
+                if (def == null) {
+                    continue;
+                }
+                String norm = HostCoreRuntime.normalizeContentId(def.id);
+                Object entType = norm != null ? entById.get(norm) : null;
+                if (entType != null) {
+                    registeredEntityTypesByDefId.put(Integer.valueOf(def.defId), entType);
+                }
+            }
+            for (int i = 0; i < regEnt.length; i++) {
+                ProxyEntityFactory.RegisteredEntity re = regEnt[i];
+                if (re != null && re.def != null && re.entityType != null) {
+                    registeredEntityTypesByDefId.putIfAbsent(Integer.valueOf(re.def.defId), re.entityType);
+                }
+            }
+            customEntitiesFromMcnt = true;
             if (regEnt.length > 0) {
                 diag.info("AD26_ENTITIES_REGISTERED", "Registered custom entities: count=" + regEnt.length);
             }
+        } else if (customEntitiesFromMcnt) {
+            registeredEntityTypesByDefId.clear();
+            customEntitiesFromMcnt = false;
         }
         if (effects.isEmpty()) {
             if (customEffectsFromMcnt) {

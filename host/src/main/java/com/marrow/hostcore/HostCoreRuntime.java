@@ -39,6 +39,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -96,6 +97,10 @@ public final class HostCoreRuntime {
 
     /** Native config key toggling vanilla directional block shading bypass ({@code "1"} = disabled). */
     public static final String CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED = "bloodstream.old_lighting_disabled";
+
+    static final String CHANNEL_MARROW_RAW = "marrow:raw";
+    static final int NET_TARGET_BROADCAST = 0xFFFFFFFF;
+    static final int NET_TARGET_TRACKING = 0x80000000;
 
     /** Native config key publishing the retained off-heap {@code MMD2} model pack region descriptor. */
     public static final String CFG_VESSEL_MMDL2_REGION = "vessel.mmdl2_region";
@@ -392,9 +397,15 @@ public final class HostCoreRuntime {
     private volatile boolean clientDimensionSet;
     private volatile int serverDimensionId;
     private boolean serverDimensionDispatchActive;
-    private Thread itemActionTargetThread;
+    private final ThreadLocal<ItemActionSnapshot> pendingItemActionSnapshot =
+        new ThreadLocal<ItemActionSnapshot>();
     private boolean syncingNativeShaderState;
+    private boolean oldLightingDisabledByConfig;
+    private volatile boolean oldLightingDisabledByStateFlag;
     private volatile boolean oldLightingDisabled;
+    private final AtomicBoolean lastBlockBreakSuppressVanillaDrops = new AtomicBoolean();
+    private final Object keybindDefsLock = new Object();
+    private volatile List<HostKeybindBridge.KeybindSpec> keybindDefs = Collections.emptyList();
     private final Object vesselMmdl2Lock = new Object();
     private OffHeapRegion vesselMmdl2Region;
     private int vesselMmdl2LastCrc;
@@ -602,8 +613,14 @@ public final class HostCoreRuntime {
                         }
                     }
                 }
+                if (eventKind == HostAbi.EV_BLOCK_BREAK) {
+                    lastBlockBreakSuppressVanillaDrops.set((out & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0);
+                }
                 drainServerCommands();
                 return out;
+            }
+            if (eventKind == HostAbi.EV_BLOCK_BREAK) {
+                lastBlockBreakSuppressVanillaDrops.set(false);
             }
             setServerDimension(dimId);
             return 0;
@@ -1528,34 +1545,70 @@ public final class HostCoreRuntime {
             return;
         }
         synchronized (OLD_LIGHTING_LOCK) {
-            if (disable) {
-                if (shutdownDone) {
-                    return;
+            if (shutdownDone && disable) {
+                return;
+            }
+            this.oldLightingDisabledByConfig = disable;
+            syncOldLightingOwnershipLocked();
+        }
+    }
+
+    private NativeShaderBridge createNativeShaderBridge() {
+        NativeShaderBridge bridge = new NativeShaderBridge(this.diagRing);
+        bridge.setRequirePopulatedProjection(true);
+        bridge.setLightingFlagsListener(new NativeShaderBridge.LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLightingDisabled, boolean separateAoEnabled) {
+                applyOldLightingStateFlag(oldLightingDisabled);
+            }
+        });
+        return bridge;
+    }
+
+    private void applyOldLightingStateFlag(boolean disable) {
+        if (shutdownDone && disable) {
+            return;
+        }
+        if (!disable && !this.oldLightingDisabledByStateFlag && !this.oldLightingDisabled) {
+            return;
+        }
+        synchronized (OLD_LIGHTING_LOCK) {
+            if (shutdownDone && disable) {
+                return;
+            }
+            if (this.oldLightingDisabledByStateFlag == disable) {
+                return;
+            }
+            this.oldLightingDisabledByStateFlag = disable;
+            syncOldLightingOwnershipLocked();
+        }
+    }
+
+    private void syncOldLightingOwnershipLocked() {
+        boolean want = !shutdownDone && (this.oldLightingDisabledByConfig || this.oldLightingDisabledByStateFlag);
+        if (want) {
+            if (!this.oldLightingDisabled) {
+                this.oldLightingDisabled = true;
+                oldLightingDisableOwners++;
+            }
+            BridgeAdapter.setShaderDisableOldLighting(true);
+        } else {
+            if (this.oldLightingDisabled) {
+                this.oldLightingDisabled = false;
+                if (oldLightingDisableOwners > 0) {
+                    oldLightingDisableOwners--;
                 }
-                if (!this.oldLightingDisabled) {
-                    this.oldLightingDisabled = true;
-                    oldLightingDisableOwners++;
-                }
-                BridgeAdapter.setShaderDisableOldLighting(true);
-            } else {
-                if (this.oldLightingDisabled) {
-                    this.oldLightingDisabled = false;
-                    if (oldLightingDisableOwners > 0) {
-                        oldLightingDisableOwners--;
-                    }
-                }
-                if (oldLightingDisableOwners == 0) {
-                    BridgeAdapter.setShaderDisableOldLighting(false);
-                }
+            }
+            if (oldLightingDisableOwners == 0) {
+                BridgeAdapter.setShaderDisableOldLighting(false);
             }
         }
     }
 
     private void clearOldLightingOwnership() {
-        if (!this.oldLightingDisabled) {
-            return;
-        }
         synchronized (OLD_LIGHTING_LOCK) {
+            this.oldLightingDisabledByConfig = false;
+            this.oldLightingDisabledByStateFlag = false;
             if (this.oldLightingDisabled) {
                 this.oldLightingDisabled = false;
                 if (oldLightingDisableOwners > 0) {
@@ -2737,9 +2790,40 @@ public final class HostCoreRuntime {
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_STATE_PROP_PARSE_FAIL", "Failed parsing MCNT block state props: " + e.getMessage());
         }
+        if (baseDefIndex == 0 || mcntTableNonEmpty(mcntRaw, HostKeybindBridge.TBL_KEYBIND)) {
+            List<HostKeybindBridge.KeybindSpec> decodedKb = mergeMcntKeybinds(
+                Collections.singletonList(mcntRaw), diagRing, "MCNT_KEYBIND_PARSE_FAIL"
+            );
+            synchronized (keybindDefsLock) {
+                if (baseDefIndex == 0) {
+                    this.keybindDefs = decodedKb;
+                } else if (!decodedKb.isEmpty()) {
+                    Map<String, HostKeybindBridge.KeybindSpec> combined =
+                        new LinkedHashMap<String, HostKeybindBridge.KeybindSpec>();
+                    List<HostKeybindBridge.KeybindSpec> prev = this.keybindDefs;
+                    for (int i = 0; i < prev.size(); i++) {
+                        HostKeybindBridge.KeybindSpec s = prev.get(i);
+                        combined.put(s.translationKey, s);
+                    }
+                    for (int i = 0; i < decodedKb.size(); i++) {
+                        HostKeybindBridge.KeybindSpec s = decodedKb.get(i);
+                        if (!combined.containsKey(s.translationKey)) {
+                            combined.put(s.translationKey, s);
+                        }
+                    }
+                    this.keybindDefs = Collections.unmodifiableList(
+                        new ArrayList<HostKeybindBridge.KeybindSpec>(combined.values())
+                    );
+                }
+            }
+        }
         this.hasContentDefs = true;
         this.contentLoaded = true;
         return nextBase;
+    }
+
+    List<HostKeybindBridge.KeybindSpec> keybindDefs() {
+        return keybindDefs;
     }
 
     /**
@@ -3354,6 +3438,7 @@ public final class HostCoreRuntime {
             }
         }
         worldEventGate.reset();
+        lastBlockBreakSuppressVanillaDrops.set(false);
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
         drainServerCommands();
         return out;
@@ -3489,6 +3574,10 @@ public final class HostCoreRuntime {
 
     /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that dimension {@code dim} unloaded. */
     public void onWorldUnload(int dim) {
+        lastBlockBreakSuppressVanillaDrops.set(false);
+        if (!dedicatedServer) {
+            soundQueue.clear();
+        }
         boolean suiteNotified = false;
         try {
             VesselSuite suite = VesselSuite.getInstance();
@@ -4136,10 +4225,10 @@ public final class HostCoreRuntime {
         disableGbufferBridgeLocked(true, true);
         clearOldLightingOwnership();
         clearVesselMmdl2Region(true);
-        synchronized (eventContextLock) {
-            this.itemActionTargetThread = null;
-        }
+        lastBlockBreakSuppressVanillaDrops.set(false);
+        pendingItemActionSnapshot.remove();
         if (this.nativeShaderBridge != null) {
+            this.nativeShaderBridge.setLightingFlagsListener(null);
             this.nativeShaderBridge.reset();
             this.nativeShaderBridge = null;
         }
@@ -4268,13 +4357,18 @@ public final class HostCoreRuntime {
     /** Dispatches one hook bit directly if the runtime is initialized. */
     public int dispatch(long hookBit) {
         if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+            ItemActionSnapshot snap = pendingItemActionSnapshot.get();
+            if (snap != null) {
+                pendingItemActionSnapshot.remove();
+            }
             synchronized (eventContextLock) {
                 OffHeapRegion frame = this.hostFrame;
-                boolean prepared = (this.itemActionTargetThread == Thread.currentThread());
-                if (prepared) {
-                    this.itemActionTargetThread = null;
-                } else if (frame != null) {
-                    clearUntargetedItemActionMailboxLocked(frame);
+                if (frame != null && !shutdownDone) {
+                    if (snap != null) {
+                        applyItemActionSnapshotLocked(frame, snap);
+                    } else {
+                        clearUntargetedItemActionMailboxLocked(frame);
+                    }
                 }
                 return dispatchCore(hookBit);
             }
@@ -4313,11 +4407,7 @@ public final class HostCoreRuntime {
         }
         if ((activeHooksMask & hookBit) == 0L) {
             if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
-                synchronized (eventContextLock) {
-                    if (this.itemActionTargetThread == Thread.currentThread()) {
-                        this.itemActionTargetThread = null;
-                    }
-                }
+                pendingItemActionSnapshot.remove();
             }
             return 0;
         }
@@ -4438,9 +4528,32 @@ public final class HostCoreRuntime {
         return out;
     }
 
+    private static final class ItemActionSnapshot {
+        final long actorId;
+        final long itemHash;
+        final long pos64;
+        final int face;
+        final int interactFlags;
+        final int count;
+        final int metaId;
+
+        ItemActionSnapshot(
+            long actorId, long itemHash, long pos64, int face, int interactFlags, int count, int metaId
+        ) {
+            this.actorId = actorId;
+            this.itemHash = itemHash;
+            this.pos64 = pos64;
+            this.face = face;
+            this.interactFlags = interactFlags;
+            this.count = count;
+            this.metaId = metaId;
+        }
+    }
+
     /**
-     * Publishes a {@link ProxyItemFactory.UseOnTarget} hit snapshot into {@code HostFrame} right
-     * before {@link HostAbi#HOOK_ITEM_ACTION} dispatches.
+     * Stages a {@link ProxyItemFactory.UseOnTarget} snapshot on the calling thread; it is copied
+     * into {@code HostFrame} under {@code eventContextLock} immediately before
+     * {@link HostAbi#HOOK_ITEM_ACTION} dispatches so concurrent item hooks cannot clear each other.
      */
     void writeUseOnTarget(
         long actorId,
@@ -4452,34 +4565,42 @@ public final class HostCoreRuntime {
         int metaId
     ) {
         if (shutdownDone) {
+            pendingItemActionSnapshot.remove();
             return;
         }
         int clampedFace = (face >= 0 && face <= 5) ? face : -1;
         int clampedFlags = interactFlags & (WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND);
-        synchronized (eventContextLock) {
-            OffHeapRegion frame = this.hostFrame;
-            if (frame == null) {
-                return;
-            }
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, actorId);
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, itemHash);
-            frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
-            frame.putInt(HostAbi.HF_CLICKED_FACE, clampedFace);
-            frame.putInt(HostAbi.HF_INTERACT_FLAGS, clampedFlags);
-            frame.putLong(HostAbi.HF_HELD_STACK, itemHash);
-            frame.putInt(HostAbi.HF_HELD_STACK + 8L, Math.max(0, count));
-            frame.putInt(HostAbi.HF_HELD_STACK + 12L, metaId);
-            this.itemActionTargetThread = Thread.currentThread();
-        }
+        pendingItemActionSnapshot.set(new ItemActionSnapshot(
+            actorId, itemHash, pos64, clampedFace, clampedFlags, Math.max(0, count), metaId
+        ));
     }
 
     /**
-     * Publishes an untargeted item-action snapshot into {@code HostFrame} right before
-     * {@link HostAbi#HOOK_ITEM_ACTION}, overwriting actor/hash (including {@code 0L}) and clearing
-     * stale block-hit fields ({@code pos64}, {@code clickedFace}, {@code interactFlags}).
+     * Stages an untargeted item-action snapshot with zero interaction flags right before
+     * {@link HostAbi#HOOK_ITEM_ACTION}.
      */
     void writeUntargetedItemAction(long actorId, long itemHash, int count, int metaId) {
-        writeUseOnTarget(actorId, itemHash, 0L, -1, 0, count, metaId);
+        writeUntargetedItemAction(actorId, itemHash, 0, count, metaId);
+    }
+
+    /**
+     * Stages an untargeted item-action snapshot right before {@link HostAbi#HOOK_ITEM_ACTION},
+     * clearing stale block-hit fields ({@code pos64}, {@code clickedFace}) while forwarding masked
+     * {@code interactFlags} ({@code sneaking} and {@code offhand}).
+     */
+    void writeUntargetedItemAction(long actorId, long itemHash, int interactFlags, int count, int metaId) {
+        writeUseOnTarget(actorId, itemHash, 0L, -1, interactFlags, count, metaId);
+    }
+
+    private static void applyItemActionSnapshotLocked(OffHeapRegion frame, ItemActionSnapshot snap) {
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, snap.actorId);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, snap.itemHash);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, snap.pos64);
+        frame.putInt(HostAbi.HF_CLICKED_FACE, snap.face);
+        frame.putInt(HostAbi.HF_INTERACT_FLAGS, snap.interactFlags);
+        frame.putLong(HostAbi.HF_HELD_STACK, snap.itemHash);
+        frame.putInt(HostAbi.HF_HELD_STACK + 8L, snap.count);
+        frame.putInt(HostAbi.HF_HELD_STACK + 12L, snap.metaId);
     }
 
     private static void clearUntargetedItemActionMailboxLocked(OffHeapRegion frame) {
@@ -5373,8 +5494,7 @@ public final class HostCoreRuntime {
                 return null;
             }
             if (this.nativeShaderBridge == null) {
-                this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
-                this.nativeShaderBridge.setRequirePopulatedProjection(true);
+                this.nativeShaderBridge = createNativeShaderBridge();
             }
             return this.nativeShaderBridge;
         }
@@ -5413,8 +5533,7 @@ public final class HostCoreRuntime {
                         if (lockedFrame == 0L || lockedFrame != lastNativeShaderSyncFrame) {
                             lastNativeShaderSyncFrame = lockedFrame;
                             if (this.nativeShaderBridge == null) {
-                                this.nativeShaderBridge = new NativeShaderBridge(this.diagRing);
-                                this.nativeShaderBridge.setRequirePopulatedProjection(true);
+                                this.nativeShaderBridge = createNativeShaderBridge();
                             }
                             nsb = this.nativeShaderBridge;
                             boolean prevSync = this.syncingNativeShaderState;
@@ -5437,6 +5556,7 @@ public final class HostCoreRuntime {
         }
         NativeShaderBridge curNsb = nsb != null ? nsb : this.nativeShaderBridge;
         BridgeAdapter.setSuppressVanillaClouds(curNsb != null && curNsb.shouldSuppressVanillaClouds());
+        applyOldLightingStateFlag(!this.pendingShaderDisable && curNsb != null && curNsb.isOldLightingDisabled());
         if (!gbufferBridge.isEnabled()) {
             syncGbufferInterceptActive();
             return;
@@ -6121,6 +6241,14 @@ public final class HostCoreRuntime {
     public boolean isBridgeInstalled() { return bridgeInstalled; }
     public long activeHooksMask() { return activeHooksMask; }
     public int lastOutFlags() { return lastOutFlags; }
+
+    /**
+     * Returns whether the most recent authoritative {@link HostAbi#EV_BLOCK_BREAK} dispatch set
+     * {@link HostAbi#OUT_SUPPRESS_VANILLA_DROPS}, and atomically clears the latched flag.
+     */
+    public boolean consumeLastBlockBreakSuppressVanillaDrops() {
+        return lastBlockBreakSuppressVanillaDrops.getAndSet(false);
+    }
     public long clientTickCount() { return clientTickCount; }
     public long serverTickCount() { return serverTickCount; }
     public long frameCount() { return frameCount; }
@@ -6399,6 +6527,98 @@ public final class HostCoreRuntime {
         return popPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, wantHash, null);
     }
 
+    boolean enqueueNetS2cLocalRaw(long chanHash, int targetOrPlayerId, byte[] body) {
+        if (shutdownDone || dedicatedServer || body == null) {
+            return false;
+        }
+        if ((long) body.length > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            return false;
+        }
+        if (pushPacketArenaGuarded(HostAbi.PACKET_S2C_OFF, chanHash, targetOrPlayerId, body, 0, body.length)) {
+            this.pendingS2cNotify = true;
+            return true;
+        }
+        return false;
+    }
+
+    boolean peekPacketArenaMeta(boolean serverToClient, long[] metaOut) {
+        if (shutdownDone || metaOut == null || metaOut.length < 3) {
+            return false;
+        }
+        long halfOff = serverToClient ? HostAbi.PACKET_S2C_OFF : HostAbi.PACKET_C2S_OFF;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return peekPacketArenaMetaLocked(halfOff, metaOut);
+            }
+        }
+        return peekPacketArenaMetaLocked(halfOff, metaOut);
+    }
+
+    private boolean peekPacketArenaMetaLocked(long halfOff, long[] metaOut) {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            return cur != null && peekPacketArenaMeta(cur, halfOff, metaOut);
+        }
+    }
+
+    byte[] popAnyPacketArena(boolean serverToClient, long[] metaOut) {
+        if (shutdownDone) {
+            return null;
+        }
+        long halfOff = serverToClient ? HostAbi.PACKET_S2C_OFF : HostAbi.PACKET_C2S_OFF;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return popAnyPacketArenaLocked(halfOff, metaOut);
+            }
+        }
+        return popAnyPacketArenaLocked(halfOff, metaOut);
+    }
+
+    private byte[] popAnyPacketArenaLocked(long halfOff, long[] metaOut) {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            if (cur == null) {
+                return null;
+            }
+            long[] head = new long[3];
+            if (!peekPacketArenaMeta(cur, halfOff, head)) {
+                return null;
+            }
+            long headChan = head[2];
+            byte[] payload = tryPopPacketArena(cur, halfOff, headChan, metaOut);
+            if (payload != null && metaOut != null && metaOut.length >= 3) {
+                metaOut[0] = Integer.toUnsignedLong((int) metaOut[0]);
+                metaOut[2] = headChan;
+            }
+            return payload;
+        }
+    }
+
+    static String resolvePacketChannelName(long chanHash) {
+        if (chanHash == CHANNEL_HASH_RECIPE_TRANSFER) {
+            return VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL;
+        }
+        if (chanHash == CHANNEL_HASH_JEI_UTILITY) {
+            return VanillaJeiTransferBridge.UTILITY_CHANNEL;
+        }
+        return CHANNEL_MARROW_RAW;
+    }
+
+    static byte[] encodeMarrowRawFrame(long chanHash, int peerOrTarget, byte[] body) {
+        int len = body != null ? body.length : 0;
+        if ((long) len > (long) HostNetPayloadBridge.MAX_PAYLOAD_BYTES - HostAbi.PACKET_HEADER_BYTES) {
+            return null;
+        }
+        byte[] frame = new byte[(int) HostAbi.PACKET_HEADER_BYTES + len];
+        putLe64(frame, 0, chanHash);
+        Xxh64.putLe32(frame, 8, peerOrTarget);
+        Xxh64.putLe32(frame, 12, len);
+        if (len > 0) {
+            System.arraycopy(body, 0, frame, (int) HostAbi.PACKET_HEADER_BYTES, len);
+        }
+        return frame;
+    }
+
     private byte[] popNextJeiC2sLocked(long[] metaOut) {
         synchronized (packetArenaLock) {
             OffHeapRegion cur = this.packetArena;
@@ -6511,6 +6731,38 @@ public final class HostCoreRuntime {
         }
         arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, nextW);
         return true;
+    }
+
+    private static boolean peekPacketArenaMeta(OffHeapRegion arena, long halfOff, long[] metaOut) {
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+        long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
+        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        for (int guard = 0; guard < 4 && r != w; guard++) {
+            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
+                return false;
+            }
+            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
+                r = 0L;
+                continue;
+            }
+            long base = halfOff + HostAbi.RING_DATA_OFF + r;
+            int plen = arena.getInt(base + 12L);
+            if (plen == HostAbi.PACKET_WRAP_LEN) {
+                r = 0L;
+                continue;
+            }
+            long plenU = Integer.toUnsignedLong(plen);
+            if (r + HostAbi.PACKET_HEADER_BYTES + plenU > dataBytes) {
+                return false;
+            }
+            if (metaOut != null && metaOut.length >= 3) {
+                metaOut[0] = Integer.toUnsignedLong(arena.getInt(base + 8L));
+                metaOut[1] = plenU;
+                metaOut[2] = arena.getLong(base);
+            }
+            return true;
+        }
+        return false;
     }
 
     private static long peekPacketArenaChannel(OffHeapRegion arena, long halfOff) {
@@ -7998,6 +8250,70 @@ public final class HostCoreRuntime {
             }
         }
         return deduped;
+    }
+
+    static List<HostKeybindBridge.KeybindSpec> mergeMcntKeybinds(
+        List<byte[]> validMcnts, HostDiagRing diag, String errCode
+    ) {
+        if (validMcnts == null || validMcnts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, HostKeybindBridge.KeybindSpec> merged =
+            new LinkedHashMap<String, HostKeybindBridge.KeybindSpec>();
+        for (int i = 0; i < validMcnts.size(); i++) {
+            byte[] sec = validMcnts.get(i);
+            if (!mcntTableNonEmpty(sec, HostKeybindBridge.TBL_KEYBIND)) {
+                continue;
+            }
+            try {
+                List<HostKeybindBridge.KeybindSpec> part = HostKeybindBridge.decodeTableFromMcnt(sec);
+                for (int j = 0; j < part.size(); j++) {
+                    HostKeybindBridge.KeybindSpec spec = part.get(j);
+                    if (spec == null || spec.translationKey == null || spec.translationKey.isEmpty()) {
+                        continue;
+                    }
+                    if (!merged.containsKey(spec.translationKey)) {
+                        merged.put(spec.translationKey, spec);
+                    }
+                }
+            } catch (IllegalArgumentException e) {
+                if (diag != null) {
+                    diag.warn(errCode, "Invalid MCNT keybind table: " + e.getMessage());
+                }
+            }
+        }
+        return merged.isEmpty()
+            ? Collections.<HostKeybindBridge.KeybindSpec>emptyList()
+            : Collections.unmodifiableList(new ArrayList<HostKeybindBridge.KeybindSpec>(merged.values()));
+    }
+
+    static Map<String, Object> indexRegisteredEntitiesById() {
+        ProxyEntityFactory.RegisteredEntity[] reg = ProxyEntityFactory.registeredEntities();
+        if (reg.length == 0) {
+            return Collections.emptyMap();
+        }
+        Map<String, Object> byId = new HashMap<String, Object>(reg.length * 2);
+        for (int i = 0; i < reg.length; i++) {
+            ProxyEntityFactory.RegisteredEntity re = reg[i];
+            if (re != null && re.id != null && re.entityType != null) {
+                String norm = normalizeContentId(re.id);
+                if (norm != null) {
+                    byId.put(norm, re.entityType);
+                }
+            }
+        }
+        return byId;
+    }
+
+    static Object findRegisteredEntityTypeByDefId(int defId) {
+        ProxyEntityFactory.RegisteredEntity[] reg = ProxyEntityFactory.registeredEntities();
+        for (int i = 0; i < reg.length; i++) {
+            ProxyEntityFactory.RegisteredEntity re = reg[i];
+            if (re != null && re.def != null && re.def.defId == defId && re.entityType != null) {
+                return re.entityType;
+            }
+        }
+        return null;
     }
 
     static Map<String, Object> indexRegisteredEffectsById() {

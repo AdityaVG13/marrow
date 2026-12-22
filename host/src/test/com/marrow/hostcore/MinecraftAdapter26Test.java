@@ -100,6 +100,7 @@ public final class MinecraftAdapter26Test {
             testV60FogSkyEffectsAndBlockInteractDefId(tmp);
             testV79CommandVetoCombatUseOnAndCreative(tmp);
             testVesselWireupHeldMetaAndCommittedBreak26(tmp);
+            testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -5432,6 +5433,8 @@ public final class MinecraftAdapter26Test {
                 check(k0 != k1, "v95-26: lightmapRenderStateKeyProvider hashes field changes");
                 check(suite.hudGl() == null, "v95-26: HudGl fails closed without LWJGL");
                 check(suite.immediateBatchSink() == null, "v95-26: BatchSink fails closed without LWJGL");
+                check(suite.sectionCompileDelegate() == null,
+                    "v95-26: unbound VesselSectionCompileDelegate does not occupy sectionCompileDelegate");
                 check(suite.hotLoopGateDelegate() == null,
                     "v95-26: unbound VesselSectionCompileDelegate does not occupy hotLoopGateDelegate");
 
@@ -5461,6 +5464,262 @@ public final class MinecraftAdapter26Test {
         } finally {
             rt.shutdown();
             suite.resetForTest();
+        }
+    }
+
+    public static final class WireSpawnReason26 {
+        public static final WireSpawnReason26 COMMAND = new WireSpawnReason26();
+    }
+    public static final class WireEnt26 {
+        public final int id;
+        public boolean discarded;
+        public double x;
+        public double y;
+        public double z;
+        public WireEnt26(int id) { this.id = id; }
+        public int getId() { return id; }
+        public void snapTo(double nx, double ny, double nz, float yaw, float pitch) { x = nx; y = ny; z = nz; }
+        public void setPos(double nx, double ny, double nz) { x = nx; y = ny; z = nz; }
+        public float getYRot() { return 0f; }
+        public float getXRot() { return 0f; }
+        public void discard() { discarded = true; }
+    }
+    public static final class WireEntType26 {
+        private int nextId = 200;
+        public final List<WireEnt26> created = new ArrayList<WireEnt26>();
+        public WireEnt26 create(WireLevel26 lvl, WireSpawnReason26 reason) {
+            WireEnt26 e = new WireEnt26(nextId++);
+            created.add(e);
+            return e;
+        }
+    }
+    public static final class WireLevel26 {
+        public final Map<Integer, WireEnt26> byId = new HashMap<Integer, WireEnt26>();
+        public final List<String> forced = new ArrayList<String>();
+        public boolean addFreshEntity(WireEnt26 e) { byId.put(Integer.valueOf(e.id), e); return true; }
+        public WireEnt26 getEntity(int id) { return byId.get(Integer.valueOf(id)); }
+        public boolean setChunkForced(int cx, int cz, boolean force) {
+            forced.add(cx + "," + cz + "=" + force);
+            return true;
+        }
+    }
+    public static final class WireSrv26 {
+        public final WireLevel26 ow;
+        public WireSrv26(WireLevel26 ow) { this.ow = ow; }
+        public WireLevel26 overworld() { return ow; }
+        public Iterable<WireLevel26> getAllLevels() { return Collections.singletonList(ow); }
+    }
+    public static final class WireId26 {
+        private final String s;
+        private WireId26(String s) { this.s = s; }
+        public static WireId26 fromNamespaceAndPath(String ns, String path) { return new WireId26(ns + ":" + path); }
+        @Override public String toString() { return s; }
+        @Override public boolean equals(Object o) { return o instanceof WireId26 && s.equals(((WireId26) o).s); }
+        @Override public int hashCode() { return s.hashCode(); }
+    }
+    public static final class WireCat26 {
+        public static final List<WireCat26> SORT_ORDER = new ArrayList<WireCat26>();
+        private final WireId26 id;
+        public WireCat26(WireId26 id) { this.id = id; }
+        public WireId26 id() { return id; }
+        public static WireCat26 register(WireId26 id) {
+            WireCat26 c = new WireCat26(id);
+            SORT_ORDER.add(c);
+            return c;
+        }
+    }
+    public static final class WireKey26 {
+        public static int resetCalls;
+        private final String name;
+        public final WireCat26 cat;
+        public WireKey26(String name, int keyCode, WireCat26 cat) { this.name = name; this.cat = cat; }
+        public String getName() { return name; }
+        public WireCat26 getCategory() { return cat; }
+        public static void resetMapping() { resetCalls++; }
+    }
+    public static final class WireOpts26 {
+        public WireKey26[] keyMappings = new WireKey26[0];
+    }
+    public static final class WireMc26 {
+        public WireOpts26 options;
+        public WireMc26(WireOpts26 o) { this.options = o; }
+    }
+
+    private static byte[] buildWireMcntKeybind26(String id, String cat, int glfwKey) {
+        byte[] ib = id.getBytes(StandardCharsets.UTF_8);
+        byte[] cb = cat.getBytes(StandardCharsets.UTF_8);
+        int tblOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = tblOff + HostKeybindBridge.STRIDE_KEYBIND;
+        int total = poolOff + ib.length + cb.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, ib.length + cb.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + HostKeybindBridge.TBL_KEYBIND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, tblOff);
+        Xxh64.putLe32(raw, dirBase + 4, 1);
+        Xxh64.putLe32(raw, dirBase + 8, HostKeybindBridge.STRIDE_KEYBIND);
+        System.arraycopy(ib, 0, raw, poolOff, ib.length);
+        System.arraycopy(cb, 0, raw, poolOff + ib.length, cb.length);
+        HostCoreRuntime.putLe64(raw, tblOff, Xxh64.hash(id));
+        Xxh64.putLe32(raw, tblOff + 8, 0);
+        Xxh64.putLe32(raw, tblOff + 12, ib.length);
+        Xxh64.putLe32(raw, tblOff + 16, ib.length);
+        Xxh64.putLe32(raw, tblOff + 20, cb.length);
+        raw[tblOff + 24] = (byte) (glfwKey & 0xFF);
+        raw[tblOff + 25] = (byte) ((glfwKey >>> 8) & 0xFF);
+        return raw;
+    }
+
+    private static void testShadowGuardEntityChunkKeybindAndNetBridge26(Path tmp) throws Exception {
+        WireKey26.resetCalls = 0;
+        WireCat26.SORT_ORDER.clear();
+        String cMc = WireMc26.class.getName().replace('.', '/');
+        String cOpt = WireOpts26.class.getName().replace('.', '/');
+        String cKb = WireKey26.class.getName().replace('.', '/');
+        String cCat = WireCat26.class.getName().replace('.', '/');
+        String cId = WireId26.class.getName().replace('.', '/');
+        String cSrv = WireSrv26.class.getName().replace('.', '/');
+        String cLvl = WireLevel26.class.getName().replace('.', '/');
+        String cEnt = WireEnt26.class.getName().replace('.', '/');
+        String cEt = WireEntType26.class.getName().replace('.', '/');
+        String cSr = WireSpawnReason26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                { "net/minecraft/client/Options", cOpt },
+                { "net/minecraft/client/KeyMapping", cKb },
+                { "net/minecraft/client/KeyMapping$Category", cCat },
+                { "net/minecraft/resources/Identifier", cId },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, cSrv },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                { "net/minecraft/world/entity/Entity", cEnt },
+                { "net/minecraft/world/entity/EntityType", cEt },
+                { "net/minecraft/world/entity/EntitySpawnReason", cSr },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "options", "options", "L" + cOpt + ";" },
+                { "net/minecraft/client/Options", "keyMappings", "keyMappings", "[L" + cKb + ";" },
+                { "net/minecraft/client/KeyMapping$Category", "SORT_ORDER", "SORT_ORDER", "Ljava/util/List;" },
+                { "net/minecraft/world/entity/EntitySpawnReason", "COMMAND", "COMMAND", "L" + cSr + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "getName", "()Ljava/lang/String;" },
+                { "net/minecraft/client/KeyMapping", "getCategory", "()Lnet/minecraft/client/KeyMapping$Category;",
+                    "getCategory", "()L" + cCat + ";" },
+                { "net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V" },
+                { "net/minecraft/resources/Identifier", "fromNamespaceAndPath",
+                    "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                    "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + cId + ";" },
+                { "net/minecraft/client/KeyMapping$Category", "register",
+                    "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+                    "register", "(L" + cId + ";)L" + cCat + ";" },
+                { "net/minecraft/client/KeyMapping$Category", "id",
+                    "()Lnet/minecraft/resources/Identifier;", "id", "()L" + cId + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "overworld",
+                    "()Lnet/minecraft/server/level/ServerLevel;", "overworld", "()L" + cLvl + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "getAllLevels",
+                    "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;" },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, "addFreshEntity",
+                    "(Lnet/minecraft/world/entity/Entity;)Z", "addFreshEntity", "(L" + cEnt + ";)Z" },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, "getEntity",
+                    "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)L" + cEnt + ";" },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, "setChunkForced", "(IIZ)Z", "setChunkForced", "(IIZ)Z" },
+                { "net/minecraft/world/entity/EntityType", "create",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/EntitySpawnReason;)Lnet/minecraft/world/entity/Entity;",
+                    "create", "(L" + cLvl + ";L" + cSr + ";)L" + cEnt + ";" },
+                { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                { "net/minecraft/world/entity/Entity", "snapTo", "(DDDFF)V", "snapTo", "(DDDFF)V" },
+                { "net/minecraft/world/entity/Entity", "setPos", "(DDD)V", "setPos", "(DDD)V" },
+                { "net/minecraft/world/entity/Entity", "getYRot", "()F", "getYRot", "()F" },
+                { "net/minecraft/world/entity/Entity", "getXRot", "()F", "getXRot", "()F" },
+                { "net/minecraft/world/entity/Entity", "discard", "()V", "discard", "()V" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("wire-26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.loadContentDefs(buildWireMcntKeybind26("jei:show_recipes", "JEI", 82));
+            rt.init(0L);
+            MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+            ad.install();
+            try {
+                // 1. Opcodes 16/17/18/37 + tick flush + onWorldUnload.
+                WireLevel26 lvl = new WireLevel26();
+                WireSrv26 srv = new WireSrv26(lvl);
+                WireEntType26 et = new WireEntType26();
+                ad.attachServer(srv);
+                ad.registerCustomEntityType(3, et);
+
+                long genId = (3L << 32) | 77L;
+                byte[] sp = HostWorldActions.EntitySpawnCommand.encode(3, 0, 5.0, 80.0, -2.0, genId);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp, 0, sp.length), "26 CMD_ENTITY_SPAWN routed");
+                checkEq(1L, et.created.size(), "26 EntityType.create(Level, EntitySpawnReason) called");
+                WireEnt26 e = et.created.get(0);
+                byte[] sync = HostWorldActions.EntitySyncCommand.encode(
+                    e.id, HostWorldActions.ENTITY_SYNC_DIRTY_POS, 11.0, 81.0, -6.0, 0f, 0f, 0f, 0f, 0f);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SYNC, 0, sync, 0, sync.length), "26 CMD_ENTITY_SYNC routed");
+                check(e.x == 11.0 && e.y == 81.0 && e.z == -6.0, "26 entity sync updated position");
+                byte[] dsp = HostWorldActions.EntityDespawnCommand.encode(genId);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_DESPAWN, 0, dsp, 0, dsp.length), "26 CMD_ENTITY_DESPAWN routed");
+                check(e.discarded, "26 entity discarded");
+
+                byte[] cf = HostWorldActions.ChunkForceCommand.encode(0, -2, 8, true);
+                check(ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf, 0, cf.length), "26 CMD_CHUNK_FORCE enqueued");
+                checkEq(1L, ad.worldActions().pendingChunkForceCount(), "26 pendingChunkForceCount == 1 before tick");
+                ad.onServerTick(srv);
+                checkEq(0L, ad.worldActions().pendingChunkForceCount(), "26 onServerTick flushed chunk forces");
+                checkEq(1L, lvl.forced.size(), "26 setChunkForced invoked once");
+
+                check(ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf, 0, cf.length), "26 re-enqueue chunk force");
+                ad.onWorldUnload();
+                checkEq(0L, ad.worldActions().pendingChunkForceCount(), "26 onWorldUnload clears pending chunk forces");
+
+                // 2. HostKeybindBridge once-per-Options registration.
+                WireOpts26 o1 = new WireOpts26();
+                WireMc26 mc = new WireMc26(o1);
+                ad.onInit(mc, HostAbi.MC_26_1_2);
+                checkEq(1L, o1.keyMappings.length, "26 registers 1 keybind on onInit");
+                checkEq(1L, WireKey26.resetCalls, "26 resetMapping called once");
+                ad.onTick(mc, HostAbi.MC_26_1_2);
+                checkEq(1L, WireKey26.resetCalls, "26 does not re-register for same Options");
+                WireOpts26 o2 = new WireOpts26();
+                mc.options = o2;
+                ad.onTick(mc, HostAbi.MC_26_1_2);
+                checkEq(1L, o2.keyMappings.length, "26 registers once on new Options instance");
+                checkEq(2L, WireKey26.resetCalls, "26 resetMapping called for new Options");
+
+                // 3. HostNetPayloadBridge fails closed when symbols are missing and keeps loopback intact.
+                check(ad.ensureNetPayloadBridge(WireMc26.class.getClassLoader()) == null,
+                    "26 ensureNetPayloadBridge returns null without payload symbols");
+                check(rt.pushNetC2s(0L, "demo:ping", new byte[] { 4 }, 0, 1), "26 pushNetC2s");
+                check(ad.onClientCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "26 integrated CMD_NET_SEND returns true preserving loopback");
+                check(rt.peekPacketArenaMeta(false, new long[3]), "26 integrated CMD_NET_SEND keeps C2S packet queued");
+
+                // 4. Shadow pass guard in handleTerrainDraw skips dispatch while gb.isInShadowPass() is true.
+                rt.setGbufferGlCallbacksForTest(new V9ShadowGl26());
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 9;
+                rt.setGbufferShaderPrograms(true, progs, 0, 55, 1024, 0, 0, 0);
+                ShaderGbufferBridge gb = rt.shaderGbufferBridge();
+                check(gb.beginShadowPass(), "26 beginShadowPass entered");
+                try {
+                    check(!MinecraftAdapter26.onTerrainDraw(new Object(), "solid", null),
+                        "26 onTerrainDraw returns false while gb.isInShadowPass() is true");
+                } finally {
+                    gb.endShadowPass();
+                }
+            } finally {
+                ad.uninstall();
+            }
+        } finally {
+            rt.shutdown();
         }
     }
 

@@ -107,6 +107,7 @@ public final class MinecraftAdapter21Test {
         testV60FogSkyEffectsAndBlockInteractDefId();
         testV79CommandVetoCombatChunkUseOnAndCreative();
         testVesselWireupHeldMetaAndCommittedBreak21();
+        testShadowMatrixGuardEntityChunkKeybindAndNetBridge21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -5638,6 +5639,8 @@ public final class MinecraftAdapter21Test {
                     check(suite.serverTickKeyReader() != null, "v95-21: VesselLiveReaders attached serverTickKeyReader");
                     check(suite.hudGl() == null, "v95-21: HudGl fails closed without LWJGL");
                     check(suite.immediateBatchSink() == null, "v95-21: BatchSink fails closed without LWJGL");
+                    check(suite.sectionCompileDelegate() == null,
+                        "v95-21: unbound VesselSectionCompileDelegate does not occupy sectionCompileDelegate");
                     check(suite.hotLoopGateDelegate() == null,
                         "v95-21: unbound VesselSectionCompileDelegate does not occupy hotLoopGateDelegate");
 
@@ -5671,6 +5674,438 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             suite.resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class WireMat21 {
+        private final float[] vals;
+        public WireMat21() { this.vals = new float[16]; }
+        public WireMat21(float diag) {
+            this.vals = new float[16];
+            this.vals[0] = diag; this.vals[5] = diag; this.vals[10] = diag; this.vals[15] = 1.0f;
+        }
+        public float[] get(float[] dst) {
+            System.arraycopy(vals, 0, dst, 0, 16);
+            return dst;
+        }
+    }
+    public static final class WireEnt21 {
+        public final int id;
+        public boolean discarded;
+        public double x;
+        public double y;
+        public double z;
+        public float yRot;
+        public float xRot;
+        public WireEnt21(int id) { this.id = id; }
+        public int getId() { return id; }
+        public void moveTo(double nx, double ny, double nz, float yaw, float pitch) {
+            x = nx; y = ny; z = nz; yRot = yaw; xRot = pitch;
+        }
+        public void setPos(double nx, double ny, double nz) { x = nx; y = ny; z = nz; }
+        public float getYRot() { return yRot; }
+        public float getXRot() { return xRot; }
+        public void discard() { discarded = true; }
+    }
+    public static final class WireEntType21 {
+        private int nextId = 100;
+        public final List<WireEnt21> created = new ArrayList<WireEnt21>();
+        public WireEnt21 create(WireLevel21 level) {
+            WireEnt21 e = new WireEnt21(nextId++);
+            created.add(e);
+            return e;
+        }
+    }
+    public static final class WireLevel21 {
+        public final Map<Integer, WireEnt21> byId = new HashMap<Integer, WireEnt21>();
+        public final List<String> forced = new ArrayList<String>();
+        public boolean isClientSide;
+        public boolean addFreshEntity(WireEnt21 e) {
+            byId.put(Integer.valueOf(e.id), e);
+            return true;
+        }
+        public WireEnt21 getEntity(int id) { return byId.get(Integer.valueOf(id)); }
+        public boolean setChunkForced(int cx, int cz, boolean force) {
+            forced.add(cx + "," + cz + "=" + force);
+            return true;
+        }
+    }
+    public static final class WireSrv21 {
+        public final WireLevel21 overworld;
+        public WireSrv21(WireLevel21 ow) { this.overworld = ow; }
+        public WireLevel21 overworld() { return overworld; }
+        public Iterable<WireLevel21> getAllLevels() { return Collections.singletonList(overworld); }
+    }
+    public static final class WireKey21 {
+        public static int resetCalls;
+        public static final Map<String, Integer> CATEGORY_SORT_ORDER = new LinkedHashMap<String, Integer>();
+        private final String name;
+        public WireKey21(String name, int keyCode, String category) { this.name = name; }
+        public String getName() { return name; }
+        public static void resetMapping() { resetCalls++; }
+    }
+    public static final class WireOpts21 {
+        public WireKey21[] keyMappings = new WireKey21[0];
+    }
+    public interface WireNetPkt21 {}
+    public static final class WireNetRl21 {
+        public final String ns;
+        public final String path;
+        private WireNetRl21(String ns, String path) { this.ns = ns; this.path = path; }
+        public static WireNetRl21 fromNamespaceAndPath(String ns, String path) { return new WireNetRl21(ns, path); }
+        public String getNamespace() { return ns; }
+        public String getPath() { return path; }
+        @Override public String toString() { return ns + ":" + path; }
+        @Override public boolean equals(Object o) { return o instanceof WireNetRl21 && toString().equals(o.toString()); }
+        @Override public int hashCode() { return toString().hashCode(); }
+    }
+    public static final class WireNetType21 {
+        private final WireNetRl21 id;
+        public WireNetType21(WireNetRl21 id) { this.id = id; }
+        public WireNetRl21 id() { return id; }
+    }
+    public interface WireNetPayload21 {
+        WireNetType21 type();
+    }
+    public interface WireNetCodec21 {
+        Object decode(Object buf);
+        void encode(Object buf, Object val);
+    }
+    public static class WireNetBuf21 {
+        private byte[] buf = new byte[0];
+        public int readableBytes() { return buf.length; }
+        public WireNetBuf21 readBytes(byte[] dst) { System.arraycopy(buf, 0, dst, 0, dst.length); return this; }
+        public WireNetBuf21 writeBytes(byte[] src) { buf = src.clone(); return this; }
+    }
+    public static final class WireNetCb21 implements WireNetPkt21 {
+        private final WireNetPayload21 p;
+        public WireNetCb21(WireNetPayload21 p) { this.p = p; }
+        public WireNetPayload21 payload() { return p; }
+    }
+    public static final class WireNetSb21 implements WireNetPkt21 {
+        private final WireNetPayload21 p;
+        public WireNetSb21(WireNetPayload21 p) { this.p = p; }
+        public WireNetPayload21 payload() { return p; }
+    }
+    public static final class WireNetConn21 {
+        public final List<WireNetPkt21> sent = new ArrayList<WireNetPkt21>();
+        public void send(WireNetPkt21 pkt) { sent.add(pkt); }
+    }
+    public static final class WireNetPlayer21 {
+        private final int id;
+        public final WireNetConn21 connection = new WireNetConn21();
+        public WireNetPlayer21(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+    public static final class WireMc21 {
+        public WireOpts21 options;
+        public WireNetConn21 conn;
+        public Object singleplayer;
+        public WireMc21(WireOpts21 opts) { this.options = opts; }
+        public WireNetConn21 getConnection() { return conn; }
+        public Object getSingleplayerServer() { return singleplayer; }
+    }
+
+    private static byte[] buildWireMcntKeybind21(String id, String cat, int glfwKey) {
+        byte[] ib = id.getBytes(StandardCharsets.UTF_8);
+        byte[] cb = cat.getBytes(StandardCharsets.UTF_8);
+        int tblOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = tblOff + HostKeybindBridge.STRIDE_KEYBIND;
+        int total = poolOff + ib.length + cb.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, ib.length + cb.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + HostKeybindBridge.TBL_KEYBIND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, tblOff);
+        Xxh64.putLe32(raw, dirBase + 4, 1);
+        Xxh64.putLe32(raw, dirBase + 8, HostKeybindBridge.STRIDE_KEYBIND);
+        System.arraycopy(ib, 0, raw, poolOff, ib.length);
+        System.arraycopy(cb, 0, raw, poolOff + ib.length, cb.length);
+        HostCoreRuntime.putLe64(raw, tblOff, Xxh64.hash(id));
+        Xxh64.putLe32(raw, tblOff + 8, 0);
+        Xxh64.putLe32(raw, tblOff + 12, ib.length);
+        Xxh64.putLe32(raw, tblOff + 16, ib.length);
+        Xxh64.putLe32(raw, tblOff + 20, cb.length);
+        raw[tblOff + 24] = (byte) (glfwKey & 0xFF);
+        raw[tblOff + 25] = (byte) ((glfwKey >>> 8) & 0xFF);
+        return raw;
+    }
+
+    private static List<RawEntry> buildWire21Entries(boolean includeNet) {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        String cMc = iname(WireMc21.class);
+        String cOpt = iname(WireOpts21.class);
+        String cKb = iname(WireKey21.class);
+        String cSrv = iname(WireSrv21.class);
+        String cLvl = iname(WireLevel21.class);
+        String cEnt = iname(WireEnt21.class);
+        String cEt = iname(WireEntType21.class);
+        String cPl = iname(WireNetPlayer21.class);
+        String cConn = iname(WireNetConn21.class);
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, cMc));
+        e.add(rawClass("net/minecraft/client/Options", cOpt));
+        e.add(rawClass("net/minecraft/client/KeyMapping", cKb));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, cSrv));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, cLvl));
+        e.add(rawClass("net/minecraft/server/level/ServerLevel", cLvl));
+        e.add(rawClass("net/minecraft/world/entity/Entity", cEnt));
+        e.add(rawClass("net/minecraft/world/entity/EntityType", cEt));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER, cPl));
+        e.add(rawClass("net/minecraft/client/multiplayer/ClientPacketListener", cConn));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "options", ldesc(WireOpts21.class)));
+        e.add(rawField("net/minecraft/client/Options", "keyMappings", "keyMappings", "[L" + cKb + ";"));
+        e.add(rawField("net/minecraft/client/KeyMapping", "CATEGORY_SORT_ORDER", "CATEGORY_SORT_ORDER", "Ljava/util/Map;"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER, "connection", "connection", ldesc(WireNetConn21.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getConnection",
+            "()Lnet/minecraft/client/multiplayer/ClientPacketListener;", "getConnection", "()" + ldesc(WireNetConn21.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getSingleplayerServer",
+            "()Lnet/minecraft/client/server/IntegratedServer;", "getSingleplayerServer", "()Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "getName", "()Ljava/lang/String;"));
+        e.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "overworld",
+            "()Lnet/minecraft/server/level/ServerLevel;", "overworld", "()" + ldesc(WireLevel21.class)));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getAllLevels",
+            "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;"));
+        e.add(rawMethod("net/minecraft/server/level/ServerLevel", "addFreshEntity",
+            "(Lnet/minecraft/world/entity/Entity;)Z", "addFreshEntity", "(" + ldesc(WireEnt21.class) + ")Z"));
+        e.add(rawMethod("net/minecraft/server/level/ServerLevel", "getEntity",
+            "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)" + ldesc(WireEnt21.class)));
+        e.add(rawMethod("net/minecraft/server/level/ServerLevel", "setChunkForced", "(IIZ)Z", "setChunkForced", "(IIZ)Z"));
+        e.add(rawMethod("net/minecraft/world/entity/EntityType", "create",
+            "(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/Entity;",
+            "create", "(" + ldesc(WireLevel21.class) + ")" + ldesc(WireEnt21.class)));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "moveTo", "(DDDFF)V", "moveTo", "(DDDFF)V"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "setPos", "(DDD)V", "setPos", "(DDD)V"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getYRot", "()F", "getYRot", "()F"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "getXRot", "()F", "getXRot", "()F"));
+        e.add(rawMethod("net/minecraft/world/entity/Entity", "discard", "()V", "discard", "()V"));
+        if (includeNet) {
+            String cRl = iname(WireNetRl21.class);
+            String cTyp = iname(WireNetType21.class);
+            String cPay = iname(WireNetPayload21.class);
+            String cCod = iname(WireNetCodec21.class);
+            String cBuf = iname(WireNetBuf21.class);
+            String cPkt = iname(WireNetPkt21.class);
+            String cCb = iname(WireNetCb21.class);
+            String cSb = iname(WireNetSb21.class);
+            String mRl = "net/minecraft/resources/ResourceLocation";
+            String mPay = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+            String mTyp = mPay + "$Type";
+            String mCod = "net/minecraft/network/codec/StreamCodec";
+            String mBuf = "net/minecraft/network/FriendlyByteBuf";
+            String mPkt = "net/minecraft/network/protocol/Packet";
+            String mCb = "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
+            String mSb = "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket";
+            String mSc = "net/minecraft/server/network/ServerCommonPacketListenerImpl";
+            String mCc = "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+            e.add(rawClass(mRl, cRl));
+            e.add(rawClass(mPay, cPay));
+            e.add(rawClass(mTyp, cTyp));
+            e.add(rawClass(mCod, cCod));
+            e.add(rawClass(mBuf, cBuf));
+            e.add(rawClass(mPkt, cPkt));
+            e.add(rawClass(mCb, cCb));
+            e.add(rawClass(mSb, cSb));
+            e.add(rawClass(mSc, cConn));
+            e.add(rawClass(mCc, cConn));
+            e.add(rawMethod(mRl, "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + mRl + ";",
+                "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + cRl + ";"));
+            e.add(rawMethod(mRl, "getNamespace", "()Ljava/lang/String;", "getNamespace", "()Ljava/lang/String;"));
+            e.add(rawMethod(mRl, "getPath", "()Ljava/lang/String;", "getPath", "()Ljava/lang/String;"));
+            e.add(rawMethod(mPay, "type", "()L" + mTyp + ";", "type", "()L" + cTyp + ";"));
+            e.add(rawMethod(mTyp, "<init>", "(L" + mRl + ";)V", "<init>", "(L" + cRl + ";)V"));
+            e.add(rawMethod(mTyp, "id", "()L" + mRl + ";", "id", "()L" + cRl + ";"));
+            e.add(rawMethod(mCb, "<init>", "(L" + mPay + ";)V", "<init>", "(L" + cPay + ";)V"));
+            e.add(rawMethod(mCb, "payload", "()L" + mPay + ";", "payload", "()L" + cPay + ";"));
+            e.add(rawMethod(mSb, "<init>", "(L" + mPay + ";)V", "<init>", "(L" + cPay + ";)V"));
+            e.add(rawMethod(mSb, "payload", "()L" + mPay + ";", "payload", "()L" + cPay + ";"));
+            e.add(rawMethod(mBuf, "readBytes", "([B)L" + mBuf + ";", "readBytes", "([B)L" + cBuf + ";"));
+            e.add(rawMethod(mBuf, "writeBytes", "([B)L" + mBuf + ";", "writeBytes", "([B)L" + cBuf + ";"));
+            e.add(rawMethod(mSc, "send", "(L" + mPkt + ";)V", "send", "(L" + cPkt + ";)V"));
+            e.add(rawMethod(mCc, "send", "(L" + mPkt + ";)V", "send", "(L" + cPkt + ";)V"));
+        }
+        return e;
+    }
+
+    private static void testShadowMatrixGuardEntityChunkKeybindAndNetBridge21() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-wire-21-");
+        WireKey21.resetCalls = 0;
+        WireKey21.CATEGORY_SORT_ORDER.clear();
+        try {
+            // 1. Shadow matrix guard: onBeforeTerrainDraw returns before syncWorldMatrices when gb.isInShadowPass().
+            HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("main"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(false)));
+            rt.loadContentDefs(buildWireMcntKeybind21("jei:show_recipes", "JEI", 82));
+            rt.init(0L);
+            V9ShadowGl gl = new V9ShadowGl();
+            rt.setGbufferGlCallbacksForTest(gl);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            ad.install();
+            try {
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                rt.setGbufferShaderPrograms(true, progs, 0, 77, 1024, 0, 0, 0);
+                MarrowBridge.GbufferListener gbListener = MarrowBridge.gbufferListener;
+                check(gbListener != null, "21 GbufferListener installed when shaders enabled");
+                WireMat21 playerMv = new WireMat21(2.0f);
+                WireMat21 playerProj = new WireMat21(3.0f);
+                gbListener.onShadowPass121(new Object(), "solid", 0, 0, 0, playerMv, playerProj);
+                checkEq(2.0f, rt.hostFrame().getFloat(HostAbi.HF_GBUFFER_MV), "21 player MV synced outside shadow pass");
+                checkEq(3.0f, rt.hostFrame().getFloat(HostAbi.HF_GBUFFER_PROJ), "21 player PROJ synced outside shadow pass");
+
+                ShaderGbufferBridge gb = rt.shaderGbufferBridge();
+                check(gb.beginShadowPass(), "21 beginShadowPass entered");
+                try {
+                    WireMat21 shadowMv = new WireMat21(99.0f);
+                    WireMat21 shadowProj = new WireMat21(88.0f);
+                    gbListener.onShadowPass121(new Object(), "solid", 0, 0, 0, shadowMv, shadowProj);
+                    checkEq(2.0f, rt.hostFrame().getFloat(HostAbi.HF_GBUFFER_MV),
+                        "21 onBeforeTerrainDraw does not overwrite player MV during shadow pass");
+                    checkEq(3.0f, rt.hostFrame().getFloat(HostAbi.HF_GBUFFER_PROJ),
+                        "21 onBeforeTerrainDraw does not overwrite player PROJ during shadow pass");
+                    check(!ad.onTerrainDraw(new Object(), "solid", 0, 0, 0, shadowMv, shadowProj, HostAbi.MC_1_21_1),
+                        "21 onTerrainDraw returns false during shadow pass");
+                    checkEq(2.0f, rt.hostFrame().getFloat(HostAbi.HF_GBUFFER_MV),
+                        "21 onTerrainDraw does not overwrite player MV during shadow pass");
+                } finally {
+                    gb.endShadowPass();
+                }
+
+                // 2. Opcodes 16/17/18/37 routing, flushPendingChunkForces on tick, and onWorldUnload cleanup.
+                WireLevel21 lvl = new WireLevel21();
+                WireSrv21 srv = new WireSrv21(lvl);
+                WireEntType21 et = new WireEntType21();
+                ad.setServer(srv);
+                ad.registerCustomEntityType(7, et);
+
+                long genId1 = (1L << 32) | 42L;
+                byte[] sp1 = HostWorldActions.EntitySpawnCommand.encode(7, 0, 10.0, 65.0, -5.0, genId1);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp1, 0, sp1.length), "21 CMD_ENTITY_SPAWN routed");
+                checkEq(1, et.created.size(), "21 EntityType.create called once");
+                WireEnt21 e1 = et.created.get(0);
+                check(e1.x == 10.0 && e1.y == 65.0 && e1.z == -5.0, "21 spawned entity positioned");
+
+                byte[] sync1 = HostWorldActions.EntitySyncCommand.encode(
+                    e1.id, HostWorldActions.ENTITY_SYNC_DIRTY_POS | HostWorldActions.ENTITY_SYNC_DIRTY_ROT,
+                    20.0, 70.0, 5.0, 0f, 0f, 0f, 90.0f, 15.0f);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SYNC, 0, sync1, 0, sync1.length), "21 CMD_ENTITY_SYNC routed");
+                check(e1.x == 20.0 && e1.y == 70.0 && e1.z == 5.0, "21 entity sync updated position");
+
+                byte[] dsp1 = HostWorldActions.EntityDespawnCommand.encode(genId1);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_DESPAWN, 0, dsp1, 0, dsp1.length), "21 CMD_ENTITY_DESPAWN routed");
+                check(e1.discarded, "21 entity discarded");
+
+                byte[] cf1 = HostWorldActions.ChunkForceCommand.encode(0, 4, -7, true);
+                check(ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf1, 0, cf1.length), "21 CMD_CHUNK_FORCE enqueued");
+                checkEq(1, ad.worldActions().pendingChunkForceCount(), "21 pendingChunkForceCount == 1 before tick");
+                ad.onServerTick(srv);
+                checkEq(0, ad.worldActions().pendingChunkForceCount(), "21 onServerTick flushed chunk forces");
+                checkEq(1, lvl.forced.size(), "21 setChunkForced invoked once");
+                checkEq("4,-7=true", lvl.forced.get(0), "21 setChunkForced args match");
+
+                long genId2 = (2L << 32) | 43L;
+                byte[] sp2 = HostWorldActions.EntitySpawnCommand.encode(7, 0, 1.0, 64.0, 1.0, genId2);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp2, 0, sp2.length), "21 second spawn");
+                byte[] cf2 = HostWorldActions.ChunkForceCommand.encode(0, 9, 9, true);
+                check(ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf2, 0, cf2.length), "21 second chunk force enqueued");
+                ad.onWorldUnload();
+                checkEq(0, ad.worldActions().pendingChunkForceCount(), "21 onWorldUnload clears pending chunk forces");
+                byte[] dsp2 = HostWorldActions.EntityDespawnCommand.encode(genId2);
+                check(!ad.onServerCommand(HostAbi.CMD_ENTITY_DESPAWN, 0, dsp2, 0, dsp2.length),
+                    "21 onWorldUnload clears tracked generational entity ids");
+
+                // 3. HostKeybindBridge once-per-Options registration.
+                WireOpts21 o1 = new WireOpts21();
+                WireMc21 mc = new WireMc21(o1);
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+                checkEq(1, o1.keyMappings.length, "21 registers 1 keybind on onInit");
+                checkEq(1, WireKey21.resetCalls, "21 resetMapping called once");
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+                checkEq(1, WireKey21.resetCalls, "21 does not re-register for same Options");
+                WireOpts21 o2 = new WireOpts21();
+                mc.options = o2;
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(1, o2.keyMappings.length, "21 registers once on new Options instance");
+                checkEq(2, WireKey21.resetCalls, "21 resetMapping called for new Options");
+
+                // 4. HostNetPayloadBridge fails closed when symbols are missing and keeps loopback intact.
+                check(ad.ensureNetPayloadBridge(WireMc21.class.getClassLoader()) == null,
+                    "21 ensureNetPayloadBridge returns null without payload symbols");
+                mc.singleplayer = null;
+                ad.setServer(null);
+                mc.conn = new WireNetConn21();
+                check(rt.pushNetC2s(0L, "demo:ping", new byte[] { 1, 2 }, 0, 2), "21 pushNetC2s");
+                check(!ad.onClientCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "21 CMD_NET_SEND fails closed when net bridge unbound");
+                check(rt.peekPacketArenaMeta(false, new long[3]), "21 unbound CMD_NET_SEND preserves queued C2S packet");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+
+            // 5. Bound HostNetPayloadBridge: remote S2C/C2S via CMD_NET_SEND + sendNetS2c; loopback kept on integrated.
+            HostCoreRuntime rtNet = new HostCoreRuntime(new MockBackend(), tmp.resolve("net-cli"), HostAbi.MC_1_21_1, true, false, false);
+            rtNet.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtNet.init(0L);
+            MinecraftAdapter21 adNet = new MinecraftAdapter21(rtNet);
+            adNet.install();
+            try {
+                HostNetPayloadBridge bridge = adNet.ensureNetPayloadBridge(WireMc21.class.getClassLoader());
+                check(bridge != null, "21 ensureNetPayloadBridge binds with full symbols");
+                WireMc21 mc = new WireMc21(new WireOpts21());
+                mc.conn = new WireNetConn21();
+                mc.singleplayer = new Object();
+                adNet.setMinecraft(mc);
+                check(rtNet.pushNetC2s(0L, "demo:loop", new byte[] { 5, 6 }, 0, 2), "21 integrated pushNetC2s");
+                check(adNet.onClientCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "21 integrated CMD_NET_SEND returns true preserving loopback");
+                checkEq(0, mc.conn.sent.size(), "21 integrated CMD_NET_SEND does not send over remote connection");
+                check(rtNet.peekPacketArenaMeta(false, new long[3]), "21 integrated CMD_NET_SEND leaves C2S packet queued");
+
+                mc.singleplayer = null;
+                check(adNet.onClientCommand(HostAbi.CMD_NET_SEND, 0, new byte[0], 0, 0),
+                    "21 remote client CMD_NET_SEND sends packet");
+                checkEq(1, mc.conn.sent.size(), "21 remote client sent 1 ServerboundCustomPayloadPacket");
+                HostNetPayloadBridge.DecodedPayload dec = bridge.unwrapPacket(mc.conn.sent.get(0));
+                check(dec != null && "marrow:raw".equals(dec.channelId()), "21 C2S packet wrapped on marrow:raw");
+                checkEq((int) HostAbi.PACKET_HEADER_BYTES + 2, dec.length(), "21 C2S frame length == 16 + 2");
+            } finally {
+                adNet.uninstall();
+                rtNet.shutdown();
+            }
+
+            HostCoreRuntime rtDed = new HostCoreRuntime(new MockBackend(), tmp.resolve("net-ded"), HostAbi.MC_1_21_1, true, false, true);
+            rtDed.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtDed.init(0L);
+            MinecraftAdapter21 adDed = new MinecraftAdapter21(rtDed);
+            adDed.install();
+            try {
+                WireNetPlayer21 pl = new WireNetPlayer21(61);
+                Field fPlayers = MinecraftAdapter21.class.getDeclaredField("playersById");
+                fPlayers.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adDed);
+                pmap.put(Long.valueOf(61L), pl);
+                check(rtDed.sendNetS2c(61L, "marrow:jei_utility", new byte[] { 7, 8, 9 }),
+                    "21 dedicated sendNetS2c uses HostNetPayloadBridge");
+                checkEq(1, pl.connection.sent.size(), "21 dedicated player received 1 ClientboundCustomPayloadPacket");
+                HostNetPayloadBridge bridge = adDed.ensureNetPayloadBridge(WireNetPlayer21.class.getClassLoader());
+                HostNetPayloadBridge.DecodedPayload dec = bridge.unwrapPacket(pl.connection.sent.get(0));
+                check(dec != null && "marrow:jei_utility".equals(dec.channelId())
+                    && Arrays.equals(new byte[] { 7, 8, 9 }, dec.data()),
+                    "21 dedicated sendNetS2c preserved channel and bytes via MarrowRawPayload");
+            } finally {
+                adDed.uninstall();
+                rtDed.shutdown();
+            }
+        } finally {
             deleteRecursive(tmp);
         }
     }

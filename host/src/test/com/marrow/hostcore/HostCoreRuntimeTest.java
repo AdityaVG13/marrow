@@ -67,6 +67,7 @@ public final class HostCoreRuntimeTest {
             testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
             testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
             testVesselWireupOldLightingHeldMetaAndItemAction(tmp);
+            testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3694,6 +3695,7 @@ public final class HostCoreRuntimeTest {
             // 5. writeUseOnTarget writes pos64, face, interactFlags, actor, hash, and HF_HELD_STACK meta_id.
             long pos64 = ProxyItemFactory.UseOnTarget.packPos64(10, 70, -20);
             rt.writeUseOnTarget(55L, 0xCAFEBABEL, pos64, 4, 3, 2, 777);
+            rt.dispatch(HostAbi.HOOK_ITEM_ACTION);
             checkEq(55L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "v79: writeUseOnTarget actor");
             checkEq(0xCAFEBABEL, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "v79: writeUseOnTarget hash");
             checkEq(pos64, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "v79: writeUseOnTarget pos64");
@@ -3945,7 +3947,9 @@ public final class HostCoreRuntimeTest {
                 };
                 long hitPos = ProxyItemFactory.UseOnTarget.packPos64(10, 70, -20);
                 rtm.writeUseOnTarget(55L, 0xCAFEBABEL, hitPos, 4, 3, 2, 777);
+                rtm.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
                 rtm.writeUseOnTarget(0L, 0L, 0L, -1, 0, 0, 0);
+                rtm.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
                 checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "writeUseOnTarget overwrites actor with 0L");
                 checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "writeUseOnTarget overwrites hash with 0L");
 
@@ -4019,6 +4023,278 @@ public final class HostCoreRuntimeTest {
         } finally {
             MarrowBridge.setShaderDisableOldLighting(prevOldLighting);
             suite.resetForTest();
+        }
+    }
+
+    private static byte[] buildMcntWithKeybinds(String[][] entries, boolean zeroStrideWhenEmpty) {
+        int count = entries != null ? entries.length : 0;
+        int tblOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int tblLen = count * HostKeybindBridge.STRIDE_KEYBIND;
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] idOff = new int[count];
+        int[] idLen = new int[count];
+        int[] catOff = new int[count];
+        int[] catLen = new int[count];
+        for (int i = 0; i < count; i++) {
+            byte[] ib = entries[i][0].getBytes(StandardCharsets.UTF_8);
+            byte[] cb = entries[i][1].getBytes(StandardCharsets.UTF_8);
+            idOff[i] = pool.size();
+            idLen[i] = ib.length;
+            pool.write(ib, 0, ib.length);
+            catOff[i] = pool.size();
+            catLen[i] = cb.length;
+            pool.write(cb, 0, cb.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int poolOff = tblOff + tblLen;
+        int total = poolOff + poolBytes.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, poolBytes.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + HostKeybindBridge.TBL_KEYBIND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, count == 0 && zeroStrideWhenEmpty ? 0 : tblOff);
+        Xxh64.putLe32(raw, dirBase + 4, count);
+        Xxh64.putLe32(raw, dirBase + 8, count == 0 && zeroStrideWhenEmpty ? 0 : HostKeybindBridge.STRIDE_KEYBIND);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        for (int i = 0; i < count; i++) {
+            int at = tblOff + i * HostKeybindBridge.STRIDE_KEYBIND;
+            HostCoreRuntime.putLe64(raw, at, Xxh64.hash(entries[i][0]));
+            Xxh64.putLe32(raw, at + 8, idOff[i]);
+            Xxh64.putLe32(raw, at + 12, idLen[i]);
+            Xxh64.putLe32(raw, at + 16, catOff[i]);
+            Xxh64.putLe32(raw, at + 20, catLen[i]);
+            int key = Integer.parseInt(entries[i][2]);
+            raw[at + 24] = (byte) (key & 0xFF);
+            raw[at + 25] = (byte) ((key >>> 8) & 0xFF);
+        }
+        return raw;
+    }
+
+    private static void testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(Path tmp) throws Exception {
+        boolean prevOldLighting = MarrowBridge.isShaderDisableOldLighting();
+        try {
+            MarrowBridge.setShaderDisableOldLighting(false);
+
+            // 1. OUT_SUPPRESS_VANILLA_DROPS tracking on authoritative EV_BLOCK_BREAK.
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_ITEM_ACTION;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("drops-rt"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.init(0L);
+                check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "initial suppressVanillaDrops is false");
+
+                b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                int out = rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 10, 64, 10, 0, null, 0, false, null);
+                check((out & HostAbi.OUT_SUPPRESS_VANILLA_DROPS) != 0, "onBlockEvent returns OUT_SUPPRESS_VANILLA_DROPS");
+
+                // Client-side break and deduplicated passive break do not clear the latched flag.
+                b.nextDispatchRc = 0;
+                rt.onBlockEvent(true, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 11, 64, 10, 0, null, 0, false, null);
+                rt.onBlockEvent(false, true, HostAbi.EV_BLOCK_BREAK, 1L, 0, 10, 64, 10, 0, null, 0, false, null);
+                check(rt.consumeLastBlockBreakSuppressVanillaDrops(), "first consume returns true after EV_BLOCK_BREAK");
+                check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "second consume returns false (cleared)");
+
+                // Subsequent authoritative EV_BLOCK_BREAK without the flag clears any unconsumed true.
+                b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 12, 64, 10, 0, null, 0, false, null);
+                b.nextDispatchRc = 0;
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 13, 64, 10, 0, null, 0, false, null);
+                check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "normal EV_BLOCK_BREAK resets unconsumed flag");
+
+                // Non-break event (EV_BLOCK_PLACE) preserves latched break flag; onWorldUnload and onWorldLoad clear it.
+                b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 14, 64, 10, 0, null, 0, false, null);
+                b.nextDispatchRc = 0;
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 1L, 0, 14, 64, 10, 0, null, 0, false, null);
+                check(rt.consumeLastBlockBreakSuppressVanillaDrops(), "non-break event does not clear break suppress flag");
+
+                b.nextDispatchRc = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                rt.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 1L, 0, 15, 64, 10, 0, null, 0, false, null);
+                rt.onWorldUnload(0);
+                check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "onWorldUnload clears break suppress flag");
+
+                // 2. soundQueue.clear() runs on client onWorldUnload (and not on dedicated server).
+                byte[] sndPayload = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+                SoundCommandQueue.encodePayload(123L, 1L, 0f, 64f, 0f, 1f, 1f, sndPayload, 0);
+                check(rt.soundQueue().enqueue(SoundCommandQueue.CMD_SOUND, 0, sndPayload), "enqueue client sound");
+                checkEq(1, rt.soundQueue().size(), "client soundQueue size == 1 before unload");
+                rt.onWorldUnload(0);
+                checkEq(0, rt.soundQueue().size(), "client onWorldUnload clears pending soundQueue");
+
+                // 3. writeUntargetedItemAction forwards masked interactFlags (sneaking | offhand).
+                final OffHeapRegion frame = rt.hostFrame();
+                final int[] capFlags = { -1 };
+                final long[] capPos = { -1L };
+                final int[] capFace = { 99 };
+                final long[] capActor = { -1L };
+                b.onDispatch = new Runnable() {
+                    @Override
+                    public void run() {
+                        capActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                        capPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                        capFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                        capFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                    }
+                };
+                int both = WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND;
+                rt.writeUntargetedItemAction(42L, 0x99L, both | 0xFF00, 3, 17);
+                rt.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(42L, capActor[0], "untargeted actor forwarded");
+                checkEq(0L, capPos[0], "untargeted pos64 cleared");
+                checkEq(-1, capFace[0], "untargeted face == -1");
+                checkEq(both, capFlags[0], "untargeted interactFlags forwards masked sneaking|offhand");
+
+                // 4. ThreadLocal staging isolates concurrent HOOK_ITEM_ACTION snapshots between threads A and B.
+                final CountDownLatch aStaged = new CountDownLatch(1);
+                final CountDownLatch bDispatched = new CountDownLatch(1);
+                final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+                final long[] seenByA = { -1L, -1L };
+                final long[] seenByB = { -1L, -1L };
+                final Thread[] threadBRef = new Thread[1];
+                final Thread threadA = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            long posA = ProxyItemFactory.UseOnTarget.packPos64(1, 2, 3);
+                            rt.writeUseOnTarget(1001L, 0xAAAAL, posA, 1, WorldEventGate.EV_FLAG_SNEAKING, 1, 11);
+                            aStaged.countDown();
+                            check(bDispatched.await(5L, TimeUnit.SECONDS), "thread B finished dispatching");
+                            rt.dispatch(HostAbi.HOOK_ITEM_ACTION);
+                            seenByA[0] = capActor[0];
+                            seenByA[1] = capPos[0];
+                        } catch (Throwable t) {
+                            workerErr.compareAndSet(null, t);
+                        }
+                    }
+                }, "hcr-item-action-a");
+                final Thread threadB = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            check(aStaged.await(5L, TimeUnit.SECONDS), "thread A staged snapshot");
+                            // First dispatch untargeted on B (must clear frame for B without clearing A's ThreadLocal).
+                            rt.dispatch(HostAbi.HOOK_ITEM_ACTION);
+                            checkEq(0L, capActor[0], "thread B untargeted dispatch sees cleared actor");
+                            // Next stage and dispatch B's own snapshot.
+                            long posB = ProxyItemFactory.UseOnTarget.packPos64(7, 8, 9);
+                            rt.writeUseOnTarget(2002L, 0xBBBBL, posB, 2, WorldEventGate.EV_FLAG_OFFHAND, 2, 22);
+                            rt.dispatch(HostAbi.HOOK_ITEM_ACTION);
+                            seenByB[0] = capActor[0];
+                            seenByB[1] = capPos[0];
+                        } catch (Throwable t) {
+                            workerErr.compareAndSet(null, t);
+                        } finally {
+                            bDispatched.countDown();
+                        }
+                    }
+                }, "hcr-item-action-b");
+                threadBRef[0] = threadB;
+                threadA.start();
+                threadB.start();
+                threadA.join(5000L);
+                threadB.join(5000L);
+                check(!threadA.isAlive() && !threadBRef[0].isAlive(), "item action worker threads completed");
+                if (workerErr.get() != null) {
+                    throw new AssertionError("worker thread failed", workerErr.get());
+                }
+                checkEq(1001L, seenByA[0], "thread A retained its own actor snapshot after thread B dispatched");
+                checkEq(ProxyItemFactory.UseOnTarget.packPos64(1, 2, 3), seenByA[1], "thread A retained its own pos64");
+                checkEq(2002L, seenByB[0], "thread B observed its own actor snapshot");
+                checkEq(ProxyItemFactory.UseOnTarget.packPos64(7, 8, 9), seenByB[1], "thread B observed its own pos64");
+                b.onDispatch = null;
+
+                // 5. MCNT keybind decoding skips empty stride-0 TBL_KEYBIND and deduplicates across loads.
+                byte[] emptyZeroStride = buildMcntWithKeybinds(new String[0][], true);
+                rt.loadContentDefs(emptyZeroStride, 0);
+                checkEq(0, rt.keybindDefs().size(), "empty stride-0 TBL_KEYBIND yields 0 keybinds without error");
+                byte[] kbSec1 = buildMcntWithKeybinds(new String[][] {
+                    { "jei:show_recipes", "JEI", "82" }
+                }, false);
+                byte[] kbSec2 = buildMcntWithKeybinds(new String[][] {
+                    { "jei:show_recipes", "JEI", "85" },
+                    { "jei:show_uses", "JEI", "85" }
+                }, false);
+                rt.loadContentDefs(kbSec1, 0);
+                rt.loadContentDefs(kbSec2, 1);
+                checkEq(2, rt.keybindDefs().size(), "cumulative loadContentDefs deduplicates keybinds by translationKey");
+                checkEq(82, rt.keybindDefs().get(0).glfwKey, "first keybind definition wins on duplicate");
+                checkEq("jei:show_uses", rt.keybindDefs().get(1).id, "second distinct keybind appended");
+
+                // 6. PacketArena peek/pop and marrow:raw framing helpers.
+                check(rt.pushNetC2s(5L, "custom:chan", new byte[] { 9, 8, 7 }, 0, 3), "pushNetC2s accepted");
+                long[] meta = new long[3];
+                check(rt.peekPacketArenaMeta(false, meta), "peekPacketArenaMeta finds queued C2S packet");
+                checkEq(5L, meta[0], "peek sender matches");
+                checkEq(3L, meta[1], "peek len matches");
+                checkEq(Xxh64.hash("custom:chan"), meta[2], "peek channel hash matches");
+                byte[] popped = rt.popAnyPacketArena(false, meta);
+                check(Arrays.equals(new byte[] { 9, 8, 7 }, popped), "popAnyPacketArena returns payload bytes");
+                check(!rt.peekPacketArenaMeta(false, meta), "peekPacketArenaMeta false after pop");
+                byte[] framed = HostCoreRuntime.encodeMarrowRawFrame(Xxh64.hash("custom:chan"), 5, new byte[] { 9, 8, 7 });
+                check(framed != null && framed.length == (int) HostAbi.PACKET_HEADER_BYTES + 3, "marrow:raw frame adds 16 B header");
+                checkEq(Xxh64.hash("custom:chan"), Xxh64.le64(framed, 0), "marrow:raw header channel hash");
+                checkEq(5, Xxh64.le32(framed, 8), "marrow:raw header peer_or_target");
+                checkEq(3, Xxh64.le32(framed, 12), "marrow:raw header payload len");
+            } finally {
+                rt.shutdown();
+            }
+
+            // 7. QUERY_SHADER_STATE flags bit 4 (1 << 4 = 16) mirrors old_lighting_disabled without clobbering setConfig.
+            MockBackend bs = new MockBackend();
+            HostCoreRuntime rts = new HostCoreRuntime(bs, tmp.resolve("ol-flag"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rts.setGbufferGlCallbacksForTest(new StubGl());
+                rts.init(0x1234L);
+                long addr = rts.hostFrame().address();
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 12;
+                byte[] encoded = new byte[HostAbi.SHADER_STATE_WIRE_BYTES];
+                NativeShaderBridge.ShaderState.encode(true, HostAbi.SHADER_STATE_FLAG_GBUFFERS | (1 << 4), 1024, 3, 0, 0, progs, encoded, 0);
+                bs.shaderStateResponse = encoded.clone();
+                rts.onFrameBegin(null);
+                rts.onShaderFrameBegin(addr);
+                check(MarrowBridge.isShaderDisableOldLighting(), "QUERY_SHADER_STATE bit 4 sets old_lighting_disabled");
+                rts.onShaderFrameEnd();
+
+                // Clearing bit 4 without config resets bridge flag.
+                NativeShaderBridge.ShaderState.encode(true, HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 3, 0, 0, progs, encoded, 0);
+                bs.shaderStateResponse = encoded.clone();
+                rts.onFrameBegin(null);
+                rts.onShaderFrameBegin(addr);
+                check(!MarrowBridge.isShaderDisableOldLighting(), "clearing QUERY_SHADER_STATE bit 4 clears old_lighting_disabled");
+                rts.onShaderFrameEnd();
+
+                // setConfig("1") stays active when bit 4 is 0.
+                rts.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                rts.onFrameBegin(null);
+                rts.onShaderFrameBegin(addr);
+                check(MarrowBridge.isShaderDisableOldLighting(), "bit 4 == 0 does not clobber setConfig old_lighting_disabled");
+                rts.onShaderFrameEnd();
+
+                // Shutdown releases ownership.
+                rts.shutdown();
+                check(!MarrowBridge.isShaderDisableOldLighting(), "shutdown resets old_lighting_disabled");
+            } finally {
+                rts.shutdown();
+            }
+
+            // 8. Dedicated server onWorldUnload leaves soundQueue intact.
+            HostCoreRuntime rtd = new HostCoreRuntime(new MockBackend(), tmp.resolve("ded-unload"), HostAbi.MC_1_21_1, true, false, true);
+            try {
+                byte[] sp = new byte[SoundCommandQueue.CMD_SOUND_BYTES];
+                SoundCommandQueue.encodePayload(7L, 2L, 0f, 0f, 0f, 1f, 1f, sp, 0);
+                rtd.soundQueue().enqueue(SoundCommandQueue.CMD_SOUND, 0, sp);
+                rtd.onWorldUnload(0);
+                checkEq(1, rtd.soundQueue().size(), "dedicated server onWorldUnload does not clear client soundQueue");
+            } finally {
+                rtd.shutdown();
+            }
+        } finally {
+            MarrowBridge.setShaderDisableOldLighting(prevOldLighting);
         }
     }
 

@@ -22,6 +22,7 @@ import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -513,6 +514,18 @@ public final class MinecraftAdapter17 implements
     private boolean inRegisterContentBatch;
     private boolean creativeTabsDirty;
     private volatile Object creativeTabsSyncedWorld;
+    private volatile List<HostKeybindBridge.KeybindSpec> mcntKeybinds = Collections.emptyList();
+    private final Object keybindsLock = new Object();
+    private WeakReference<Object> keybindsRegisteredOptions;
+    private WeakReference<SymbolTable> keybindsRegisteredSymbols;
+    private List<HostKeybindBridge.KeybindSpec> keybindsRegisteredSpecs;
+    private static final HostWorldActions.EntityTypeResolver EMPTY_ENTITY_TYPE_RESOLVER_17 =
+        new HostWorldActions.EntityTypeResolver() {
+            @Override
+            public Object resolveEntityType(int defId) {
+                return null;
+            }
+        };
     private volatile boolean useOnTargetListenerInstalled;
     private final Object shadowLock = new Object();
     private volatile ShaderShadowPassDriver shadowDriver;
@@ -750,7 +763,7 @@ public final class MinecraftAdapter17 implements
                         actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
                     );
                 } else {
-                    rt.writeUntargetedItemAction(actorId, itemHash, count, metaId);
+                    rt.writeUntargetedItemAction(actorId, itemHash, target.interactFlags(), count, metaId);
                 }
                 return 0;
             }
@@ -1045,6 +1058,7 @@ public final class MinecraftAdapter17 implements
         registeredReloadListenerRm = null;
         registeringReloadListener = false;
         creativeTabsSyncedWorld = null;
+        resetKeybindRegistrationState();
         rt.setShaderDisableListener(null);
         requestDestroyShadowResources(true);
         clientThread = null;
@@ -1196,6 +1210,7 @@ public final class MinecraftAdapter17 implements
         if (!rt.isDedicatedServer()) {
             registerLegacyEntityRenderersIfNeeded(cl);
             attachVesselSuiteReaders(cl, sh);
+            maybeRegisterKeybindsForMinecraft(mcInst);
         }
         publishVanillaRegistryCatalogIfNeeded(cl);
         syncBridgeState();
@@ -1211,6 +1226,7 @@ public final class MinecraftAdapter17 implements
         if (rt.isAgentEnabled()) {
             disablePauseOnLostFocus();
         }
+        maybeRegisterKeybindsForMinecraft(mcInst);
         maybePopulateCreativeTabsOnTick(mcInst);
         if (!rt.isInitialized()) {
             return;
@@ -1260,6 +1276,7 @@ public final class MinecraftAdapter17 implements
         activeScreenId = 0;
         cursorScreenShown = false;
         creativeTabsSyncedWorld = null;
+        resetKeybindRegistrationState();
     }
 
     @Override
@@ -1348,6 +1365,7 @@ public final class MinecraftAdapter17 implements
     /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
         requestDestroyShadowResources(false);
+        clearPendingDrops();
         jeiMenuRevisions.clear();
         OffHeapRegion frame = rt.hostFrame();
         int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
@@ -3780,7 +3798,7 @@ public final class MinecraftAdapter17 implements
         hasPendingDrops = false;
         HostWorldActions hwa = this.worldActions;
         if (hwa != null) {
-            hwa.clearPendingDrops();
+            hwa.onWorldUnload();
         }
     }
 
@@ -3847,9 +3865,12 @@ public final class MinecraftAdapter17 implements
         syncAllPlayers(server);
         drainServerTasks(server);
         HostWorldActions hwa = this.worldActions;
-        if (hasPendingDrops && hwa != null && server != null) {
-            hwa.flushPendingDrops(server);
-            hasPendingDrops = hwa.pendingDropCount() > 0;
+        if (hwa != null && server != null) {
+            if (hasPendingDrops) {
+                hwa.flushPendingDrops(server);
+                hasPendingDrops = hwa.pendingDropCount() > 0;
+            }
+            hwa.flushPendingChunkForces(server);
         }
         int out = rt.onServerTick(server);
         syncPortMirrorsToWorld(server);
@@ -6051,6 +6072,7 @@ public final class MinecraftAdapter17 implements
                 if (!mergedItems.isEmpty()) {
                     rt.loadItemDefs(mergedItems.values().toArray(new ItemDef88[mergedItems.size()]));
                 }
+                this.mcntKeybinds = HostCoreRuntime.mergeMcntKeybinds(valid, diag, "MC17_MCNT_KB_ERR");
                 lastLoadedMcntHash = hash;
             }
         }
@@ -6413,6 +6435,9 @@ public final class MinecraftAdapter17 implements
         }
         if (!inRegisterContentBatch && creativeTabsDirty) {
             populateCreativeTabs(this.loader != null ? this.loader : cl);
+        }
+        if (this.mc != null && !rt.isDedicatedServer()) {
+            maybeRegisterKeybindsForMinecraft(this.mc);
         }
     }
 
@@ -6933,6 +6958,64 @@ public final class MinecraftAdapter17 implements
             }
         } catch (Throwable t) {
             reportInvokeErrorOnce("CreativeTabBridge.populateCreativeTabs", t);
+        }
+    }
+
+    private void maybeRegisterKeybindsForMinecraft(Object mcInst) {
+        if (mcInst == null || rt.isDedicatedServer()) {
+            return;
+        }
+        List<HostKeybindBridge.KeybindSpec> specs = this.mcntKeybinds;
+        if (specs.isEmpty()) {
+            specs = rt.keybindDefs();
+            if (specs.isEmpty()) {
+                return;
+            }
+        }
+        SymHandles sh = this.h;
+        if (sh == null || sh.mcGameSettings == null) {
+            return;
+        }
+        Object opts = readObjField(sh.mcGameSettings, mcInst);
+        if (opts == null) {
+            return;
+        }
+        SymbolTable syms = rt.symbolTable();
+        if (syms == null) {
+            syms = this.symbols;
+        }
+        if (syms == null) {
+            return;
+        }
+        synchronized (keybindsLock) {
+            Object prevOpts = keybindsRegisteredOptions != null ? keybindsRegisteredOptions.get() : null;
+            SymbolTable prevSyms = keybindsRegisteredSymbols != null ? keybindsRegisteredSymbols.get() : null;
+            if (prevOpts == opts && prevSyms == syms && keybindsRegisteredSpecs == specs) {
+                return;
+            }
+            keybindsRegisteredOptions = new WeakReference<Object>(opts);
+            keybindsRegisteredSymbols = new WeakReference<SymbolTable>(syms);
+            keybindsRegisteredSpecs = specs;
+        }
+        try {
+            ClassLoader cl = this.loader != null ? this.loader : mcInst.getClass().getClassLoader();
+            int added = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_7_10, opts, specs, syms, cl, diag);
+            if (added > 0) {
+                diag.info("MC17_KEYBINDS_REGISTERED", "Registered keybinds into GameSettings: count=" + added);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportInvokeErrorOnce("HostKeybindBridge.registerKeybinds", t);
+        }
+    }
+
+    private void resetKeybindRegistrationState() {
+        synchronized (keybindsLock) {
+            keybindsRegisteredOptions = null;
+            keybindsRegisteredSymbols = null;
+            keybindsRegisteredSpecs = null;
         }
     }
 
@@ -8349,6 +8432,86 @@ public final class MinecraftAdapter17 implements
                 }
                 rt.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
                 return true;
+            }
+            case HostAbi.CMD_ENTITY_SPAWN: {
+                HostWorldActions.EntitySpawnCommand cmd =
+                    HostWorldActions.EntitySpawnCommand.decode(payload, offset, length);
+                if (cmd == null) {
+                    diag.warn("MC17_ENTITY_SPAWN_INVALID", "Invalid CMD_ENTITY_SPAWN length=" + length);
+                    return false;
+                }
+                HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (srv != null && hwa != null) {
+                    return hwa.executeEntitySpawn(srv, cmd, EMPTY_ENTITY_TYPE_RESOLVER_17) > 0;
+                }
+                diag.warn("MC17_ENTITY_SPAWN_UNSUPPORTED", "CMD_ENTITY_SPAWN is unsupported on Minecraft 1.7.10");
+                return false;
+            }
+            case HostAbi.CMD_ENTITY_DESPAWN: {
+                final HostWorldActions.EntityDespawnCommand cmd =
+                    HostWorldActions.EntityDespawnCommand.decode(payload, offset, length);
+                if (cmd == null) {
+                    diag.warn("MC17_ENTITY_DESPAWN_INVALID", "Invalid CMD_ENTITY_DESPAWN length=" + length);
+                    return false;
+                }
+                final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (hwa == null) {
+                    return false;
+                }
+                if (srv != null) {
+                    return hwa.executeEntityDespawn(srv, cmd);
+                }
+                if (cmd.entityId == 0L) {
+                    diag.warn("MC17_ENTITY_DESPAWN_INVALID", "Rejected CMD_ENTITY_DESPAWN with entityId=0");
+                    return false;
+                }
+                serverTasks.add(new ServerTask() {
+                    @Override
+                    public void run(Object s) {
+                        hwa.executeEntityDespawn(s, cmd);
+                    }
+                });
+                return true;
+            }
+            case HostAbi.CMD_ENTITY_SYNC: {
+                final HostWorldActions.EntitySyncCommand cmd =
+                    HostWorldActions.EntitySyncCommand.decode(payload, offset, length);
+                if (cmd == null) {
+                    diag.warn("MC17_ENTITY_SYNC_INVALID", "Invalid CMD_ENTITY_SYNC length=" + length);
+                    return false;
+                }
+                final HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (hwa == null) {
+                    return false;
+                }
+                if (srv != null) {
+                    return hwa.executeEntitySync(srv, cmd);
+                }
+                if (cmd.entityId <= 0 || (cmd.dirtyMask & ~HostWorldActions.ENTITY_SYNC_SUPPORTED_MASK) != 0) {
+                    diag.warn("MC17_ENTITY_SYNC_INVALID", "Rejected CMD_ENTITY_SYNC entityId=" + cmd.entityId);
+                    return false;
+                }
+                serverTasks.add(new ServerTask() {
+                    @Override
+                    public void run(Object s) {
+                        hwa.executeEntitySync(s, cmd);
+                    }
+                });
+                return true;
+            }
+            case HostAbi.CMD_CHUNK_FORCE: {
+                HostWorldActions.ChunkForceCommand cmd =
+                    HostWorldActions.ChunkForceCommand.decode(payload, offset, length);
+                if (cmd == null) {
+                    diag.warn("MC17_CHUNK_FORCE_INVALID", "Invalid CMD_CHUNK_FORCE length=" + length);
+                    return false;
+                }
+                HostWorldActions hwa = ensureWorldActions(srv != null ? srv : this.mc);
+                if (srv != null && hwa != null) {
+                    return hwa.executeChunkForce(srv, cmd);
+                }
+                diag.warn("MC17_CHUNK_FORCE_UNSUPPORTED", "CMD_CHUNK_FORCE is unsupported on Minecraft 1.7.10");
+                return false;
             }
             case HostAbi.CMD_EFFECT_SYNC:
                 return handleEffectSync(srv, payload, offset, length);

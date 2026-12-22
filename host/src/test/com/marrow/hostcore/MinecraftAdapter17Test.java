@@ -192,6 +192,7 @@ public final class MinecraftAdapter17Test {
             testV60FogSkyEffectsAndBlockInteractDefId(tmpRoot);
             testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
             testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
+            testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -3992,6 +3993,184 @@ public final class MinecraftAdapter17Test {
             rt.shutdown();
             suite.resetForTest();
             V95Block17.byId = new V95Block17[0];
+        }
+    }
+
+    public static final class WireEnt17 {
+        public final int id;
+        public boolean dead;
+        public double x;
+        public double y;
+        public double z;
+        public float rotationYaw;
+        public float rotationPitch;
+        public WireEnt17(int id) { this.id = id; }
+        public int getEntityId() { return id; }
+        public void setDead() { dead = true; }
+        public void setPosition(double nx, double ny, double nz) { x = nx; y = ny; z = nz; }
+        public void setLocationAndAngles(double nx, double ny, double nz, float yaw, float pitch) {
+            x = nx; y = ny; z = nz; rotationYaw = yaw; rotationPitch = pitch;
+        }
+    }
+    public static final class WireWorld17 {
+        public final Map<Integer, WireEnt17> ents = new HashMap<Integer, WireEnt17>();
+        public WireEnt17 getEntityByID(int id) { return ents.get(Integer.valueOf(id)); }
+    }
+    public static final class WireSrv17 {
+        public final WireWorld17[] worldServers;
+        public WireSrv17(WireWorld17 w) { this.worldServers = new WireWorld17[] { w }; }
+        public WireWorld17 worldServerForDimension(int dim) { return dim == 0 ? worldServers[0] : null; }
+    }
+    public static final class WireKey17 {
+        public static int resetCalls;
+        private final String desc;
+        public int code;
+        public WireKey17(String desc, int code, String cat) { this.desc = desc; this.code = code; }
+        public String getKeyDescription() { return desc; }
+        public int getKeyCode() { return code; }
+        public static void resetKeyBindingArrayAndHash() { resetCalls++; }
+    }
+    public static final class WireSettings17 {
+        public WireKey17[] keyBindings = new WireKey17[0];
+    }
+    public static final class WireMc17 {
+        public WireSettings17 gameSettings;
+        public WireMc17(WireSettings17 gs) { this.gameSettings = gs; }
+    }
+
+    private static byte[] buildWireMcntKeybind17(String id, String cat, int glfwKey) {
+        byte[] ib = id.getBytes(StandardCharsets.UTF_8);
+        byte[] cb = cat.getBytes(StandardCharsets.UTF_8);
+        int tblOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int poolOff = tblOff + HostKeybindBridge.STRIDE_KEYBIND;
+        int total = poolOff + ib.length + cb.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, ib.length + cb.length);
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES + HostKeybindBridge.TBL_KEYBIND * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, tblOff);
+        Xxh64.putLe32(raw, dirBase + 4, 1);
+        Xxh64.putLe32(raw, dirBase + 8, HostKeybindBridge.STRIDE_KEYBIND);
+        System.arraycopy(ib, 0, raw, poolOff, ib.length);
+        System.arraycopy(cb, 0, raw, poolOff + ib.length, cb.length);
+        HostCoreRuntime.putLe64(raw, tblOff, Xxh64.hash(id));
+        Xxh64.putLe32(raw, tblOff + 8, 0);
+        Xxh64.putLe32(raw, tblOff + 12, ib.length);
+        Xxh64.putLe32(raw, tblOff + 16, ib.length);
+        Xxh64.putLe32(raw, tblOff + 20, cb.length);
+        raw[tblOff + 24] = (byte) (glfwKey & 0xFF);
+        raw[tblOff + 25] = (byte) ((glfwKey >>> 8) & 0xFF);
+        return raw;
+    }
+
+    private static void testHostWorldActionsRoutingAndKeybinds17(Path tmpRoot) throws Exception {
+        WireKey17.resetCalls = 0;
+        String cMc = iname(WireMc17.class);
+        String cGs = iname(WireSettings17.class);
+        String cKb = iname(WireKey17.class);
+        String cSrv = iname(WireSrv17.class);
+        String cW = iname(WireWorld17.class);
+        String cE = iname(WireEnt17.class);
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/client/Minecraft", cMc },
+                { "net/minecraft/client/settings/GameSettings", cGs },
+                { "net/minecraft/client/settings/KeyBinding", cKb },
+                { "net/minecraft/server/MinecraftServer", cSrv },
+                { "net/minecraft/world/World", cW },
+                { "net/minecraft/world/WorldServer", cW },
+                { "net/minecraft/entity/Entity", cE },
+            },
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "gameSettings", "gameSettings", "L" + cGs + ";" },
+                { "net/minecraft/client/settings/GameSettings", "keyBindings", "keyBindings", "[L" + cKb + ";" },
+                { "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cW + ";" },
+                { "net/minecraft/entity/Entity", "rotationYaw", "rotationYaw", "F" },
+                { "net/minecraft/entity/Entity", "rotationPitch", "rotationPitch", "F" },
+            },
+            new String[][] {
+                { "net/minecraft/client/settings/KeyBinding", "getKeyDescription", "()Ljava/lang/String;", "getKeyDescription", "()Ljava/lang/String;" },
+                { "net/minecraft/client/settings/KeyBinding", "getKeyCode", "()I", "getKeyCode", "()I" },
+                { "net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "resetKeyBindingArrayAndHash", "()V" },
+                { "net/minecraft/server/MinecraftServer", "worldServerForDimension", "(I)Lnet/minecraft/world/WorldServer;", "worldServerForDimension", "(I)L" + cW + ";" },
+                { "net/minecraft/world/World", "getEntityByID", "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cE + ";" },
+                { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" },
+                { "net/minecraft/entity/Entity", "setDead", "()V", "setDead", "()V" },
+                { "net/minecraft/entity/Entity", "setPosition", "(DDD)V", "setPosition", "(DDD)V" },
+                { "net/minecraft/entity/Entity", "setLocationAndAngles", "(DDDFF)V", "setLocationAndAngles", "(DDDFF)V" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("wire-17"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.loadContentDefs(buildWireMcntKeybind17("jei:show_recipes", "JEI", 82));
+            rt.init(0L);
+            MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+            ad.install();
+            try {
+                WireWorld17 w = new WireWorld17();
+                WireEnt17 ent = new WireEnt17(15);
+                w.ents.put(Integer.valueOf(15), ent);
+                WireSrv17 srv = new WireSrv17(w);
+
+                // Before server attached, 1.7.10 refuses CMD_ENTITY_SPAWN (16) and CMD_CHUNK_FORCE (37) fail-closed.
+                byte[] spawn = HostWorldActions.EntitySpawnCommand.encode(0, 0, 1.0, 64.0, 2.0, 1L);
+                byte[] cf = HostWorldActions.ChunkForceCommand.encode(0, 3, -4, true);
+                check(!ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spawn, 0, spawn.length),
+                    "1.7.10 refuses CMD_ENTITY_SPAWN without server");
+                check(!ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf, 0, cf.length),
+                    "1.7.10 refuses CMD_CHUNK_FORCE without server");
+
+                ad.onServerTick(srv);
+                check(!ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spawn, 0, spawn.length),
+                    "1.7.10 refuses CMD_ENTITY_SPAWN with server");
+                check(!ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf, 0, cf.length),
+                    "1.7.10 refuses CMD_CHUNK_FORCE with server");
+                checkEq(0, ad.worldActions().pendingChunkForceCount(),
+                    "1.7.10 CMD_CHUNK_FORCE never enqueues pending entries");
+
+                // 1.7.10 allows CMD_ENTITY_SYNC (18) and CMD_ENTITY_DESPAWN (17).
+                byte[] sync = HostWorldActions.EntitySyncCommand.encode(
+                    15, HostWorldActions.ENTITY_SYNC_DIRTY_POS | HostWorldActions.ENTITY_SYNC_DIRTY_ROT,
+                    12.5, 70.0, -3.5, 0f, 0f, 0f, 45.0f, -10.0f);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SYNC, 0, sync, 0, sync.length),
+                    "1.7.10 routes CMD_ENTITY_SYNC");
+                check(ent.x == 12.5 && ent.y == 70.0 && ent.z == -3.5, "1.7.10 entity position updated");
+                byte[] despawn = HostWorldActions.EntityDespawnCommand.encode(15L);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_DESPAWN, 0, despawn, 0, despawn.length),
+                    "1.7.10 routes CMD_ENTITY_DESPAWN");
+                check(ent.dead, "1.7.10 entity setDead invoked");
+
+                // onWorldUnload clears HostWorldActions pending queues.
+                ad.worldActions().enqueueChunkForce(HostWorldActions.ChunkForceCommand.of(0, 1, 1, true));
+                checkEq(1, ad.worldActions().pendingChunkForceCount(), "direct enqueue visible before unload");
+                ad.onWorldUnload();
+                checkEq(0, ad.worldActions().pendingChunkForceCount(), "1.7.10 onWorldUnload clears pending chunk forces");
+
+                // HostKeybindBridge registers once per GameSettings instance.
+                WireSettings17 gs1 = new WireSettings17();
+                WireMc17 mc = new WireMc17(gs1);
+                ad.onInit(mc, HostAbi.MC_1_7_10);
+                checkEq(1, gs1.keyBindings.length, "1.7.10 registers 1 keybind on onInit");
+                checkEq(1, WireKey17.resetCalls, "1.7.10 resetKeyBindingArrayAndHash called once");
+                ad.onTick(mc, HostAbi.MC_1_7_10);
+                ad.onInit(mc, HostAbi.MC_1_7_10);
+                checkEq(1, WireKey17.resetCalls, "1.7.10 does not re-register for same GameSettings");
+                WireSettings17 gs2 = new WireSettings17();
+                mc.gameSettings = gs2;
+                ad.onTick(mc, HostAbi.MC_1_7_10);
+                checkEq(1, gs2.keyBindings.length, "1.7.10 registers once on new GameSettings instance");
+                checkEq(2, WireKey17.resetCalls, "1.7.10 resetKeyBindingArrayAndHash called for new GameSettings");
+            } finally {
+                ad.uninstall();
+            }
+        } finally {
+            rt.shutdown();
         }
     }
 
