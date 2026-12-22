@@ -1,0 +1,361 @@
+namespace cli
+
+priv layer BaCaptureStdio(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn ba_test_take(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b)
+        b.clear()
+        s
+    }
+}
+
+priv fn ba_test_make_run_json(avg_us: f64, nps: u64, parity: bool) -> str {
+    let pstr: str = if parity { "true" } else { "false" }
+    "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"marrow_200mod\",\"generator\":\"marrow bench\",\"host\":{\"platform\":\"win32\",\"cli_version\":\"0.1.0\"},\"seed\":120265299357559,\"synthetic_pack_200\":{\"status\":\"measured\",\"mod_count\":200,\"asset_count\":200,\"fuse_cold_ms\":0.75,\"clot_mmap_us\":18.2,\"clot_mmap_warm_us\":4.1,\"clot_verify_header_us\":1.2,\"clot_verify_blake3_us\":9.5,\"cold_boot_us\":28.9,\"warm_boot_us\":5.3,\"asset_lookup_ns\":42.0},\"siphon_10k_soa\":{\"status\":\"measured\",\"avg_us_per_tick\":${fmt_f64_2(avg_us)},\"p50_us\":${fmt_f64_2(avg_us)},\"p95_us\":${fmt_f64_2(avg_us + 2.0f64)},\"p99_us\":${fmt_f64_2(avg_us + 5.0f64)},\"min_us\":${fmt_f64_2(avg_us - 1.0f64)},\"max_us\":${fmt_f64_2(avg_us + 10.0f64)},\"bytes_allocated\":0,\"nodes_per_sec\":${nps},\"parity_verified\":${pstr}},\"trigram_1k\":{\"recipes\":1000,\"build_us\":55.0,\"queries\":1000,\"total_hits\":120,\"ns_per_query\":310.5}}"
+}
+
+test "cli_bench_all_arg_parsing_and_traversal" {
+    match parse_bench_all_args([
+        "bench-all",
+        "--dry-run",
+        "--skip-java",
+        "--skip-fps",
+        "--skip-gen",
+        "--skip-marrow",
+        "--all-prism",
+        "--mods", "50",
+        "--runs", "5",
+        "--machine", "adais-01",
+        "--out-dir", "tmp/receipts",
+        "--root", ".",
+        "--json",
+    ]) {
+        .Ok(o) => {
+            assert o.dry_run
+            assert o.skip_java
+            assert o.skip_fps
+            assert o.skip_gen
+            assert o.skip_marrow
+            assert o.all_prism
+            assert o.mod_count == 50u32
+            assert o.bench_runs == 5u32
+            assert o.machine == "adais-01"
+            assert o.has_out_dir && o.out_dir == "tmp/receipts"
+            assert o.has_root && o.repo_root == "."
+            assert o.as_json
+            assert !o.show_help
+        },
+        .Err(_) => assert false,
+    }
+
+    // Without leading token, defaults hold.
+    match parse_bench_all_args([]) {
+        .Ok(o) => {
+            assert !o.dry_run
+            assert o.mod_count == DEFAULT_BENCH_ALL_MODS
+            assert o.bench_runs == DEFAULT_BENCH_ALL_RUNS
+            assert o.out_dir == DEFAULT_BENCH_ALL_OUT_DIR
+            assert !o.has_out_dir
+        },
+        .Err(_) => assert false,
+    }
+
+    // Help flags.
+    assert parse_bench_all_args(["-h"]) is .Ok(_)
+    match parse_bench_all_args(["--help"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+
+    // Invalid flags, missing values, bad counts, traversal, and bad machine names.
+    assert parse_bench_all_args(["--bogus"]) is .Err(_)
+    assert parse_bench_all_args(["--machine"]) is .Err(_)
+    assert parse_bench_all_args(["--machine", "../evil"]) is .Err(_)
+    assert parse_bench_all_args(["--machine", "bad name"]) is .Err(_)
+    assert parse_bench_all_args(["--machine", "-dash"]) is .Err(_)
+    assert parse_bench_all_args(["--out-dir"]) is .Err(_)
+    assert parse_bench_all_args(["--out-dir", "../escape"]) is .Err(_)
+    assert parse_bench_all_args(["--out-dir", "a/../b"]) is .Err(_)
+    assert parse_bench_all_args(["--out-dir", "-flag"]) is .Err(_)
+    assert parse_bench_all_args(["--root", "../escape"]) is .Err(_)
+    assert parse_bench_all_args(["--marrow-bin", "../marrow.exe"]) is .Err(_)
+    assert parse_bench_all_args(["--mods", "0"]) is .Err(_)
+    assert parse_bench_all_args(["--mods", "99999"]) is .Err(_)
+    assert parse_bench_all_args(["--mods", "abc"]) is .Err(_)
+    assert parse_bench_all_args(["--runs", "0"]) is .Err(_)
+    assert parse_bench_all_args(["--runs", "99"]) is .Err(_)
+}
+
+test "cli_bench_all_portable_path_and_merge" {
+    let repo: str = "/work/marrow"
+    let home: str = "/home/tester"
+    assert portable_bench_artifact_path("/work/marrow/dist/marrow.exe", repo, home) == "dist/marrow.exe"
+    let p_home: str = portable_bench_artifact_path("/home/tester/.local/bin/marrow", repo, home)
+    assert p_home == "~/.local/bin/marrow"
+    assert !p_home.contains("tester")
+    assert portable_bench_artifact_path("/opt/other/marrow", repo, home) == "marrow"
+    assert portable_bench_artifact_path("", repo, home) == ""
+
+    // Merge 3 runs: median by avg_us_per_tick is run 2 (12.0 among [20.0, 12.0, 8.0]).
+    let r1: str = ba_test_make_run_json(20.0f64, 500_000_000u64, true)
+    let r2: str = ba_test_make_run_json(12.0f64, 833_333_333u64, true)
+    let r3: str = ba_test_make_run_json(8.0f64, 1_250_000_000u64, true)
+    let existing: str = "{\"toolchain_baselines\":{\"mmap_1mib_us\":18.22}}"
+    match merge_marrow_200_runs(
+        [r1, r2, r3],
+        .Some(existing),
+        "2026-12-22T00:00:00Z",
+        .Some("abc1234"),
+        "x64",
+        "adais",
+        "~/.local/bin/marrow.exe",
+        .Some(1234u64),
+        .Some("deadbeef"),
+    ) {
+        .Ok(doc) => {
+            assert doc.contains("\"schema_version\":\"marrow.receipt/1\"")
+            assert doc.contains("\"receipt_type\":\"marrow_200mod\"")
+            assert doc.contains("\"primary_run_index\":2")
+            assert doc.contains("\"all_runs_parity_verified\":true")
+            assert doc.contains("\"fuse_incremental_ms\":null")
+            assert doc.contains("\"dll_bytes\":null")
+            assert doc.contains("\"dispatch_200_mods_ns\":null")
+            assert doc.contains("\"mmap_1mib_us\":18.22")
+            assert doc.contains("\"machine\":\"adais\"")
+            assert doc.contains("\"nodes_per_sec\":1250000000")
+            assert validate_bench_receipt_json("marrow_200mod.json", doc) is .Ok(_)
+        },
+        .Err(_) => assert false,
+    }
+    assert merge_marrow_200_runs([], .None, "2026-12-22T00:00:00Z", .None, "x64", "air", "", .None, .None) is .Err(_)
+}
+
+test "cli_bench_all_receipt_validation_and_honesty" {
+    let good_run: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"bench_all_run\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow bench-all\",\"machine\":\"air\",\"steps\":[],\"fps\":{\"status\":\"pending_hardware\",\"avg_fps\":null,\"p1_low_fps\":null}}"
+    match validate_bench_receipt_json("bench_all_run.json", good_run) {
+        .Ok(info) => {
+            assert info.schema_version == "marrow.receipt/1"
+            assert info.receipt_type == "bench_all_run"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Fabricated FPS while pending_hardware must be rejected.
+    let bad_fps: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"bench_all_run\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow bench-all\",\"machine\":\"air\",\"steps\":[],\"fps\":{\"status\":\"pending_hardware\",\"avg_fps\":144.0,\"p1_low_fps\":null}}"
+    assert validate_bench_receipt_json("bench_all_run.json", bad_fps) is .Err(_)
+
+    // Fabricated pending_fuse metric must be rejected.
+    let bad_pending: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"marrow_200mod\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow bench\",\"synthetic_pack_200\":{\"status\":\"pending_fuse\",\"fuse_cold_ms\":1.5},\"siphon_10k_soa\":{\"status\":\"pending_fuse\",\"avg_us_per_tick\":null}}"
+    assert validate_bench_receipt_json("marrow_200mod.json", bad_pending) is .Err(_)
+
+    // Fabricated pending_build bytes in bundle_sizes must be rejected.
+    let bad_bundle: str = "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"bundle_sizes\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"generator\":\"marrow\",\"marrow_artifacts\":{\"pack_clot\":{\"status\":\"pending_build\",\"bytes\":42}}}"
+    assert validate_bench_receipt_json("bundle_sizes.json", bad_bundle) is .Err(_)
+
+    // Invalid JSON, bad schema_version, missing required fields.
+    assert validate_bench_receipt_json("bad.json", "{broken") is .Err(_)
+    assert validate_bench_receipt_json("bad.json", "[]") is .Err(_)
+    assert validate_bench_receipt_json("bad.json", "{\"schema_version\":\"other/1\",\"generated_at\":\"2026-01-01T00:00:00Z\"}") is .Err(_)
+    assert validate_bench_receipt_json("bad.json", "{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"prism_startup\",\"generated_at\":\"2026-01-01T00:00:00Z\",\"generator\":\"x\"}") is .Err(_)
+
+    // Valid ab_receipt/1 document.
+    let good_ab: str = "{\"schema_version\":\"marrow.ab_receipt/1\",\"generated_at\":\"2026-12-22T00:00:00Z\",\"status\":\"pending\",\"protocol\":{},\"arms\":[]}"
+    match validate_bench_receipt_json("vessel_ab_parity.json", good_ab) {
+        .Ok(info) => assert info.receipt_type == "ab_parity",
+        .Err(_) => assert false,
+    }
+}
+
+test "cli_bench_all_help_dry_run_and_exit_codes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        provide { BaCaptureStdio(cap) } {
+            // --help exits 0.
+            let rc_h: i32 = cmd_bench_all(["bench-all", "--help"])
+            let out_h: str = ba_test_take(cap)
+            assert rc_h == 0i32
+            assert out_h.contains("usage: marrow bench-all")
+
+            // Invalid flag exits 2 (both text and --json).
+            assert cmd_bench_all(["--nope"]) == 2i32
+            let _ = ba_test_take(cap)
+            let rc_bad_j: i32 = cmd_bench_all(["--out-dir", "../bad", "--json"])
+            let out_bad_j: str = ba_test_take(cap)
+            assert rc_bad_j == 2i32
+            assert out_bad_j.contains("\"ok\":false")
+            assert eb_json_is_object(out_bad_j.trim())
+
+            // --dry-run against a non-existent temp folder must NOT create it and emits valid JSON with null fps slots.
+            let tmp_out: str = pjoin(std.sys.temp_dir(), "marrow-ba-dry-unit")
+            fs_remove_tree_quiet(tmp_out)
+            let rc_dry: i32 = cmd_bench_all([
+                "bench-all", "--dry-run", "--skip-java", "--skip-fps",
+                "--machine", "unit-box", "--out-dir", tmp_out.clone(), "--json",
+            ])
+            let out_dry: str = ba_test_take(cap)
+            assert rc_dry == 0i32
+            assert !fs_exists(tmp_out)
+            assert eb_json_is_object(out_dry.trim())
+            assert out_dry.contains("\"ok\":true")
+            assert out_dry.contains("\"dry_run\":true")
+            assert out_dry.contains("\"machine\":\"unit-box\"")
+            assert out_dry.contains("\"avg_fps\":null")
+            assert out_dry.contains("\"p1_low_fps\":null")
+            assert out_dry.contains("\"status\":\"skipped\"")
+
+            // --dry-run against the real repository receipts directory (when present) validates all receipts.
+            if fs_is_dir("tests/bench/receipts") {
+                let rc_repo: i32 = cmd_bench_all([
+                    "bench-all", "--dry-run", "--skip-fps",
+                    "--out-dir", "tests/bench/receipts", "--json",
+                ])
+                let out_repo: str = ba_test_take(cap)
+                assert rc_repo == 0i32
+                assert eb_json_is_object(out_repo.trim())
+                assert out_repo.contains("\"ok\":true")
+                assert out_repo.contains("\"error_count\":0")
+            }
+
+            // Text summary mode also exits 0 on --dry-run.
+            let rc_txt: i32 = cmd_bench_all(["--dry-run", "--out-dir", tmp_out])
+            let out_txt: str = ba_test_take(cap)
+            assert rc_txt == 0i32
+            assert out_txt.contains("## Marrow Benchmark Summary (dry-run")
+        }
+    }
+}
+
+test "cli_bench_all_strict_wiring_and_all_scenarios" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, sys.SysC } {
+        let ws_root: str = eb_find_workspace_ancestor(".") ?? "."
+        let receipts_dir: str = pjoin(ws_root, "tests/bench/receipts")
+        let scenarios_dir: str = pjoin(ws_root, "tests/e2e/scenarios")
+        assert fs_is_dir(receipts_dir)
+        assert fs_is_dir(scenarios_dir)
+
+        // Strict-wiring self-check on both new files (0 violations).
+        let self_files: [str; 2] = ["cli/cmd_bench_all.blood", "cli/cmd_bench_all_tests.blood"]
+        let self_checked: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            if fs_read_text(pjoin(ws_root, self_files[fi])) is .Some(src) {
+                let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+                scan_strict_wiring_blood(self_files[fi], src, mut vs)
+                assert vs.len() == 0u64
+                self_checked += 1u64
+            }
+            fi += 1u64
+        }
+        assert self_checked == 2u64
+
+        // Validate every committed receipt in tests/bench/receipts/.
+        let vrep: BenchReceiptsReport = validate_bench_receipts_dir(receipts_dir)
+        assert vrep.dir_exists
+        assert vrep.errors.len() == 0u64
+        assert vrep.ok
+        assert vrep.valid.len() >= 9u64
+
+        // Parse and validate every JSON file in tests/e2e/scenarios/.
+        if true {
+            let names: Vec<str> = fs_list_sorted_names(scenarios_dir)
+            let e2e_count: u64 = 0u64
+            let rec_count: u64 = 0u64
+            let seen_1710: bool = false
+            let seen_2612: bool = false
+            let seen_all17: bool = false
+            let ni: u64 = 0u64
+            while ni < names.len() {
+                let nm: str = names[ni].clone()
+                if nm.ends_with(".json") && !nm.starts_with(".") {
+                    let full: str = pjoin(scenarios_dir, nm)
+                    let txt: str = match fs_read_text(full) {
+                        .Some(t) => t,
+                        .None => "",
+                    }
+                    assert txt.len() > 0u64
+                    if e2e_is_record_spec_filename(nm) {
+                        rec_count += 1u64
+                        match parse_record_scenario_json(txt) {
+                            .Ok(rsc) => {
+                                let fps: u32 = rsc.fps ?? RECORD_DEFAULT_FPS
+                                let total_frames: u64 = 0u64
+                                let si: u64 = 0u64
+                                while si < rsc.steps.len() {
+                                    let st: RecordStep = rsc.steps[si]
+                                    if st.kind == .Capture || (st.kind == .CameraSweep && st.sweep.capture) {
+                                        match resolve_step_frame_count(st, fps) {
+                                            .Ok(fc) => { total_frames += fc },
+                                            .Err(_) => assert false,
+                                        }
+                                    }
+                                    si += 1u64
+                                }
+                                assert total_frames > 0u64
+                                if nm == "all17_creative_factory_record.json" {
+                                    seen_all17 = true
+                                    assert fps == 30u32
+                                    assert total_frames == 180u64
+                                    assert txt.contains("BSL_v10.1.1.zip")
+                                    assert txt.contains("MC_FONT_MISSING")
+                                    assert txt.contains("MC_FONT_NOT_LOADED")
+                                    assert txt.contains("Safe Mode")
+                                }
+                            },
+                            .Err(_) => assert false,
+                        }
+                    } else {
+                        e2e_count += 1u64
+                        match parse_e2e_scenarios_json(txt) {
+                            .Ok((scs, _is_batch)) => {
+                                assert scs.len() == 1u64
+                                if nm == "mc_1710_live_smoke.json" {
+                                    seen_1710 = true
+                                    assert scs[0u64].id == "mc_1710_live_smoke"
+                                    assert scs[0u64].mc_versions.len() == 1u64
+                                    assert scs[0u64].mc_versions[0u64] == "1.7.10"
+                                } else if nm == "mc_2612_live_smoke.json" {
+                                    seen_2612 = true
+                                    assert scs[0u64].id == "mc_2612_live_smoke"
+                                    assert scs[0u64].mc_versions.len() == 1u64
+                                    assert scs[0u64].mc_versions[0u64] == "26.1.2"
+                                }
+                            },
+                            .Err(_) => assert false,
+                        }
+                    }
+                }
+                ni += 1u64
+            }
+            assert e2e_count == 8u64
+            assert rec_count == 4u64
+            assert seen_1710 && seen_2612 && seen_all17
+
+            // Verify HEAD cmd_e2e directory scan skips *_record.json and validates all 8 E2E specs.
+            let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+            defer { std.sync.Shared.release_mutex(move cap) }
+            provide { BaCaptureStdio(cap) } {
+                let rc: i32 = cmd_e2e(["e2e", "--dir", scenarios_dir, "--validate", "--json"])
+                let out: str = ba_test_take(cap)
+                assert rc == 0i32
+                assert out.contains("\"total_scenarios\":8")
+                assert out.contains("\"failed\":0")
+            }
+        }
+    }
+}

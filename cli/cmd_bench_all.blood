@@ -1,0 +1,1578 @@
+namespace cli
+
+// Subcommand: `bench-all` - cross-platform pure-Blood benchmark harness runner.
+//
+// Ports `tests/bench/run_all.ps1` end to end with zero PowerShell or JS/Bun
+// dependency. Reuses in-process CLI subcommands (`cmd_extract_baselines`,
+// `cmd_audit_mods_entry`, `cmd_gen_200_mods`, `cmd_bench`), `EbObj` JSON
+// helpers from `cli/cmd_extract_baselines.blood`, `find_java_exe` and
+// `fs_file_size` from `cli/cmd_gen_doctor.blood`, and safe path/process
+// helpers from `cli/util.blood`.
+//
+// Pipeline steps:
+//   1. Extract read-only PrismLauncher & repo baselines (`--preserve-marrow`).
+//   2. Audit legacy JAR/Mixin/JSON tax into `legacy_tax_audit.json`.
+//   3. Run `JavaBlockEntityBench.java` (10k nodes) unless `--skip-java`.
+//   4. Generate the synthetic N-mod 4-layer DAG pack into temp unless `--skip-gen`.
+//   5. Run `marrow bench` R times, merge median/best trial stats into
+//      `marrow_200mod.json`, and refresh SHA-256 hashes in `bundle_sizes.json`
+//      unless `--skip-marrow`.
+//   6. Record GPU FPS slot (`skipped` on `--skip-fps`, else `pending_hardware`
+//      with explicit JSON `null` values; never fabricates FPS numbers).
+//   7. Validate schema consistency and honesty across all `*.json` receipts in
+//      `--out-dir`, write `bench_all_run.json` (omitted on `--dry-run`), and
+//      print either a Markdown summary table or one RFC 8259 JSON report.
+//
+// BLK-006 gap audit (`tests/e2e/run.ts` + `tests/e2e/mc_driver.ts` + `cmd_record`
+// vs `cli/cmd_e2e.blood`) before deleting the final 6 legacy harness scripts:
+//   1. Multi-tier orchestration (`run.ts --tier fast|full|unit|props|host|native|mc`):
+//      `cmd_e2e` runs JSON scenarios only; it does not iterate workspace
+//      `blood test` suites (with isolated closure fallback on unrelated load
+//      refusals), `marrow check . --json`, `marrow prop --json`, `marrow snapshot`,
+//      `HostSelfTest` (unit + `-javaagent` smoke), or `javac`/run `NativeE2eTest.java`.
+//   2. Minecraft lifecycle & driver (`mc_driver.ts`): `cmd_e2e` connects to an
+//      already-running `control.json` instead of resolving PrismLauncher meta/LWJGL
+//      classpaths + extracting native ZIPs, selecting JRE 8 (1.7.10) vs JDK 25
+//      (1.21.1/26.1.2), writing `options.txt` + `ALSOFT_DRIVERS=null|wave`,
+//      spawning/polling `control.json` for early exit, relaunching across
+//      `relaunch`/`reload_steps` with `.msav` checks, killing the process tree
+//      on timeout (`taskkill /F /T` / `SIGKILL`), or asserting `process_exit == 0`.
+//   3. Missing HTTP route & firewall checks in `cmd_e2e`: `GET /events` (already
+//      served by `packages/agent/agent/lib.blood`), custom request `headers`
+//      (such as `Origin` for `403` cross-origin firewall checks), `expect_status`,
+//      `expect_content_type`, `max_503` cold-PNG retry budget, and `expect_json`.
+//   4. Missing assertion kinds in `cmd_e2e` (preserved under `extended_assertions`
+//      in the 5 Wave-5 scenarios): `http_status`, `ring_counters`, `screenshot_ok`,
+//      `region_pixel_delta` (d80 threshold between two saved PNGs), `block_state`,
+//      `inventory_check`, `meta_id_preserved`, `fluid_roundtrip`, `conduit_state`,
+//      `capbank_cluster`, `entity_roundtrip`, `player_near`, `pattern_encoded`,
+//      `multiblock_formed`, `multiblock_unformed`, `msav_exists`, `persistence_eq`,
+//      `glyph_check`, and `process_exit`.
+//   5. Post-quit dirty-cache guard: `e2e_ensure_state`/`e2e_ensure_logs` pass
+//      `force_if_dirty = step.is_assertion`, so scenarios ending `steps` with
+//      `POST /act {"type":"quit"}` should not re-query a dead loopback server
+//      when evaluating final assertions.
+//   6. `cmd_record` log guard & audio/report hooks: `parse_record_scenario_json`
+//      ignores `forbidden_log_patterns` instead of probing `GET /logs`, and
+//      `run.ts` writes `tests/e2e/report.json` + Markdown summary + `--update-snapshots`.
+//   7. Other legacy scripts tracked by `BLK-006`: `tests/bench/bench_ab.ts`,
+//      `tests/e2e/capture_site.ts`, and `tests/e2e/mod_parity.ts` (outside this
+//      audit; `run_all.ps1` is superseded by this file once wired in `cli/main.blood`).
+
+/// Default repository-relative receipts directory for `marrow bench-all`.
+pub const DEFAULT_BENCH_ALL_OUT_DIR: str = "tests/bench/receipts"
+
+/// Default synthetic mod count for `marrow bench-all`.
+pub const DEFAULT_BENCH_ALL_MODS: u32 = 200u32
+
+/// Default consecutive trial count for `marrow bench`.
+pub const DEFAULT_BENCH_ALL_RUNS: u32 = 3u32
+
+/// Maximum accepted synthetic mod count for `marrow bench-all`.
+pub const MAX_BENCH_ALL_MODS: u32 = 10_000u32
+
+/// Maximum accepted trial count for `marrow bench-all`.
+pub const MAX_BENCH_ALL_RUNS: u32 = 25u32
+
+/// Maximum accepted byte length for `--machine <name>`.
+pub const MAX_BENCH_ALL_MACHINE_LEN: u64 = 64u64
+
+priv const BENCH_ALL_USAGE: str = "usage: marrow bench-all [--dry-run] [--skip-java] [--skip-fps] [--skip-gen] [--skip-marrow] [--all-prism] [--mods <N>] [--runs <N>] [--machine <name>] [--out-dir <dir>] [--root <dir>] [--marrow-bin <path>] [--json] [-h|--help]"
+
+/// Parsed and validated CLI options for `marrow bench-all`.
+pub struct BenchAllOptions {
+    /// When `true`, plan all steps without running subprocesses or writing receipts.
+    pub dry_run: bool,
+    /// When `true`, skip `JavaBlockEntityBench.java`.
+    pub skip_java: bool,
+    /// When `true`, skip the GPU FPS stage (leaving FPS slots `null`).
+    pub skip_fps: bool,
+    /// When `true`, skip synthetic pack generation (`gen-200-mods`).
+    pub skip_gen: bool,
+    /// When `true`, skip native `marrow bench` runs and receipt merging.
+    pub skip_marrow: bool,
+    /// When `true`, pass `--all-prism` to `audit-mods`.
+    pub all_prism: bool,
+    /// Synthetic mod count passed to `gen-200-mods` and `marrow bench`.
+    pub mod_count: u32,
+    /// Number of consecutive `marrow bench` trials to aggregate.
+    pub bench_runs: u32,
+    /// Explicit machine label (empty means auto-detect from host environment).
+    pub machine: str,
+    /// True when `--out-dir` (or `--out`) was explicitly supplied.
+    pub has_out_dir: bool,
+    /// Receipts output directory path.
+    pub out_dir: str,
+    /// True when `--root` was explicitly supplied.
+    pub has_root: bool,
+    /// Optional repository root override.
+    pub repo_root: str,
+    /// Optional external `marrow` executable path (empty runs in-process).
+    pub marrow_bin: str,
+    /// When `true`, emit one RFC 8259 JSON summary object on stdout.
+    pub as_json: bool,
+    /// When `true`, print usage text and exit `0`.
+    pub show_help: bool,
+}
+
+/// Outcome recorded for one stage of `marrow bench-all`.
+pub struct BenchStepReport {
+    /// Stable stage identifier (for example `extract_baselines`).
+    pub name: str,
+    /// Stage status: `ok`, `planned`, `skipped`, `pending_hardware`, or `error`.
+    pub status: str,
+    /// Elapsed wall-clock duration in milliseconds (`0` when skipped or dry-run).
+    pub elapsed_ms: u64,
+    /// Human-readable detail or error summary (never contains raw user paths).
+    pub detail: str,
+}
+
+/// Validated metadata for one receipt JSON file in `--out-dir`.
+pub struct BenchReceiptInfo {
+    /// Plain file name (for example `marrow_200mod.json`).
+    pub file: str,
+    /// Value of `schema_version` (`marrow.receipt/1` or `marrow.ab_receipt/1`).
+    pub schema_version: str,
+    /// Value of `receipt_type` (or `"ab_parity"` for `marrow.ab_receipt/1`).
+    pub receipt_type: str,
+    /// Value of `generated_at`.
+    pub generated_at: str,
+    /// File size in UTF-8 bytes.
+    pub bytes: u64,
+}
+
+/// Schema validation summary for a receipts directory.
+pub struct BenchReceiptsReport {
+    /// `true` when every inspected `*.json` file passed validation.
+    pub ok: bool,
+    /// `true` when the receipts directory exists on disk.
+    pub dir_exists: bool,
+    /// Validated receipt records in deterministic filename order.
+    pub valid: Vec<BenchReceiptInfo>,
+    /// Failure diagnostics (`"<file>: <reason>"`).
+    pub errors: Vec<str>,
+}
+
+priv struct BenchRunMetrics {
+    pub avg_us_per_tick: f64,
+    pub vals: [f64; 17],
+    pub nodes_per_sec: f64,
+    pub parity_verified: bool,
+    pub seed_raw: str,
+    pub mod_count: u64,
+    pub platform: str,
+    pub cli_version: str,
+    pub synth_raw: str,
+    pub siphon_raw: str,
+    pub trigram_raw: str,
+}
+
+priv layer BenchAllNullStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn ba_is_valid_machine_name(name: str) -> bool {
+    let raw: [u8] = name
+    if raw.len() == 0u64 || raw.len() > MAX_BENCH_ALL_MACHINE_LEN {
+        return false
+    }
+    if raw[0u64] == '-' || raw[0u64] == '.' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    !e2e_contains_dotdot(name)
+}
+
+priv fn ba_is_valid_receipt_type(rt: str) -> bool {
+    let raw: [u8] = rt
+    if raw.len() == 0u64 || raw.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ba_default_machine_name() -> str needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("MARROW_MACHINE")
+        ?? (std.sys.Env.var("COMPUTERNAME")
+        ?? (std.sys.Env.var("HOSTNAME") ?? ""))
+    let trimmed: str = ascii_lower_str(raw.trim())
+    if ba_is_valid_machine_name(trimmed) {
+        return trimmed
+    }
+    platform_name()
+}
+
+priv fn ba_print_usage() needs { std.sys.Stdio } {
+    out_line(BENCH_ALL_USAGE)
+    out_line("  --dry-run            plan steps and validate existing receipts without writing")
+    out_line("  --skip-java          skip JavaBlockEntityBench.java (10k-node comparator)")
+    out_line("  --skip-fps           skip GPU FPS stage (unmeasured slots stay null)")
+    out_line("  --skip-gen           skip synthetic N-mod pack generation")
+    out_line("  --skip-marrow        skip native marrow bench runs and receipt merging")
+    out_line("  --all-prism          pass --all-prism to audit-mods")
+    out_line("  --mods <N>           synthetic mod count in 1..=${MAX_BENCH_ALL_MODS} (default: ${DEFAULT_BENCH_ALL_MODS})")
+    out_line("  --runs <N>           marrow bench trial count in 1..=${MAX_BENCH_ALL_RUNS} (default: ${DEFAULT_BENCH_ALL_RUNS})")
+    out_line("  --machine <name>     machine label recorded in run receipt (default: hostname)")
+    out_line("  --out-dir <dir>      receipts output directory (default: ${DEFAULT_BENCH_ALL_OUT_DIR})")
+    out_line("  --root <dir>         repository root override (default: workspace ancestor)")
+    out_line("  --marrow-bin <path>  optional external marrow executable path")
+    out_line("  --json               emit a single JSON summary object to stdout")
+    out_line("  -h, --help           show this help message")
+}
+
+/// Parses and validates `marrow bench-all` CLI arguments.
+/// Accepts an optional leading `"bench-all"` command token and rejects unknown
+/// flags, missing values, unsafe or traversing paths, and out-of-range counts.
+pub fn parse_bench_all_args(args: [str]) -> Result<BenchAllOptions, str> {
+    let opts: BenchAllOptions = BenchAllOptions {
+        dry_run: false,
+        skip_java: false,
+        skip_fps: false,
+        skip_gen: false,
+        skip_marrow: false,
+        all_prism: false,
+        mod_count: DEFAULT_BENCH_ALL_MODS,
+        bench_runs: DEFAULT_BENCH_ALL_RUNS,
+        machine: "",
+        has_out_dir: false,
+        out_dir: DEFAULT_BENCH_ALL_OUT_DIR,
+        has_root: false,
+        repo_root: "",
+        marrow_bin: "",
+        as_json: false,
+        show_help: false,
+    }
+    let i: u64 = 0u64
+    if args.len() > 0u64 && args[0u64] == "bench-all" {
+        i = 1u64
+    }
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            i += 1u64
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+            i += 1u64
+        } else if a == "--skip-java" {
+            opts.skip_java = true
+            i += 1u64
+        } else if a == "--skip-fps" {
+            opts.skip_fps = true
+            i += 1u64
+        } else if a == "--skip-gen" {
+            opts.skip_gen = true
+            i += 1u64
+        } else if a == "--skip-marrow" {
+            opts.skip_marrow = true
+            i += 1u64
+        } else if a == "--all-prism" {
+            opts.all_prism = true
+            i += 1u64
+        } else if a == "--json" {
+            opts.as_json = true
+            i += 1u64
+        } else if a == "--machine" {
+            if i + 1u64 >= args.len() {
+                return .Err("--machine requires a non-empty name")
+            }
+            let val: str = args[i + 1u64].clone()
+            if !ba_is_valid_machine_name(val) {
+                return .Err("--machine: invalid machine name '${val}' (use 1..=${MAX_BENCH_ALL_MACHINE_LEN} ASCII [A-Za-z0-9._-])")
+            }
+            opts.machine = move val
+            i += 2u64
+        } else if a == "--out-dir" || a == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err("${a} requires a directory path")
+            }
+            let val: str = args[i + 1u64].clone()
+            if !is_safe_cli_dir_path(val) {
+                return .Err("${a}: unsafe directory path '${val}'")
+            }
+            opts.has_out_dir = true
+            opts.out_dir = move val
+            i += 2u64
+        } else if a == "--root" {
+            if i + 1u64 >= args.len() {
+                return .Err("--root requires a directory path")
+            }
+            let val: str = args[i + 1u64].clone()
+            if !is_safe_cli_dir_path(val) {
+                return .Err("--root: unsafe directory path '${val}'")
+            }
+            opts.has_root = true
+            opts.repo_root = move val
+            i += 2u64
+        } else if a == "--marrow-bin" {
+            if i + 1u64 >= args.len() {
+                return .Err("--marrow-bin requires a file path")
+            }
+            let val: str = args[i + 1u64].clone()
+            if !is_safe_cli_file_path(val) {
+                return .Err("--marrow-bin: unsafe file path '${val}'")
+            }
+            opts.marrow_bin = move val
+            i += 2u64
+        } else if a == "--mods" {
+            if i + 1u64 >= args.len() {
+                return .Err("--mods requires an integer in 1..=${MAX_BENCH_ALL_MODS}")
+            }
+            let raw_v: str = args[i + 1u64].clone()
+            match parse_u32_dec_opt(raw_v) {
+                .Some(n) => {
+                    if n == 0u32 || n > MAX_BENCH_ALL_MODS {
+                        return .Err("--mods: expected 1..=${MAX_BENCH_ALL_MODS} (got '${raw_v}')")
+                    }
+                    opts.mod_count = n
+                },
+                .None => return .Err("--mods: expected integer in 1..=${MAX_BENCH_ALL_MODS} (got '${raw_v}')"),
+            }
+            i += 2u64
+        } else if a == "--runs" {
+            if i + 1u64 >= args.len() {
+                return .Err("--runs requires an integer in 1..=${MAX_BENCH_ALL_RUNS}")
+            }
+            let raw_v: str = args[i + 1u64].clone()
+            match parse_u32_dec_opt(raw_v) {
+                .Some(n) => {
+                    if n == 0u32 || n > MAX_BENCH_ALL_RUNS {
+                        return .Err("--runs: expected 1..=${MAX_BENCH_ALL_RUNS} (got '${raw_v}')")
+                    }
+                    opts.bench_runs = n
+                },
+                .None => return .Err("--runs: expected integer in 1..=${MAX_BENCH_ALL_RUNS} (got '${raw_v}')"),
+            }
+            i += 2u64
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow bench-all --help`)")
+        }
+    }
+    .Ok(move opts)
+}
+
+priv fn ba_strip_trailing_slash(p: str) -> str {
+    let raw: [u8] = p
+    let end: u64 = raw.len()
+    while end > 1u64 && (raw[end - 1u64] == '/' || raw[end - 1u64] == '\\') {
+        end -= 1u64
+    }
+    slice_to_str_lossy(raw[0u64..end])
+}
+
+priv fn ba_starts_with_ci(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len() < pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        let a: u8 = if sb[i] >= 'A' && sb[i] <= 'Z' { sb[i] + 32u8 } else { sb[i] }
+        let b: u8 = if pb[i] >= 'A' && pb[i] <= 'Z' { pb[i] + 32u8 } else { pb[i] }
+        if a != b {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Converts an artifact path into a portable, username-free display string:
+/// repository-relative POSIX path, `~/...` when inside `home_dir`, or basename.
+pub fn portable_bench_artifact_path(full_path: str, repo_root: str, home_dir: str) -> str {
+    if full_path.len() == 0u64 {
+        return ""
+    }
+    let norm: str = ba_strip_trailing_slash(normalize_posix_path(full_path))
+    if repo_root.len() > 0u64 {
+        let nr: str = ba_strip_trailing_slash(normalize_posix_path(repo_root))
+        let rp: str = "${nr}/"
+        if ba_starts_with_ci(norm, rp) {
+            let nb: [u8] = norm
+            return slice_to_str_lossy(nb[rp.len()..])
+        }
+    }
+    if home_dir.len() > 0u64 {
+        let nh: str = ba_strip_trailing_slash(normalize_posix_path(home_dir))
+        let hp: str = "${nh}/"
+        if ba_starts_with_ci(norm, hp) {
+            let nb: [u8] = norm
+            let tail: str = slice_to_str_lossy(nb[hp.len()..])
+            return "~/${tail}"
+        }
+    }
+    pbase(norm)
+}
+
+priv fn ba_resolve_artifact_disk_path(stored: str, repo_root: str, home_dir: str) -> Option<str> {
+    if stored.len() == 0u64 || e2e_contains_dotdot(stored) {
+        return .None
+    }
+    if stored.starts_with("~/") {
+        if home_dir.len() == 0u64 {
+            return .None
+        }
+        let sb: [u8] = stored
+        let tail: str = slice_to_str_lossy(sb[2u64..])
+        if tail.len() == 0u64 {
+            return .None
+        }
+        return .Some(pjoin(home_dir, tail))
+    }
+    if prism_is_abs_path(stored) {
+        return .Some(stored.clone())
+    }
+    .Some(pjoin(repo_root, stored))
+}
+
+priv fn ba_resolve_java() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let bin: str = if is_win() { "java.exe" } else { "java" }
+    let prism: str = eb_default_prism_root()
+    let cands: Vec<str> = [
+        pjoin(pjoin(pjoin(prism, "java"), "java-runtime-epsilon"), pjoin("bin", bin)),
+        pjoin(pjoin(pjoin(prism, "java"), "java-runtime-delta"), pjoin("bin", bin)),
+    ]
+    match find_first_existing(cands) {
+        .Some(found) => return .Some(found),
+        .None => (),
+    }
+    let fallback: str = find_java_exe()
+    if fallback != bin && fs_exists(fallback) && !fs_is_dir(fallback) {
+        return .Some(fallback)
+    }
+    match std.sys.which(bin, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => .Some(found),
+        .None => .None,
+    }
+}
+
+priv fn ba_resolve_marrow_exe(explicit: str, repo_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let bin: str = if is_win() { "marrow.exe" } else { "marrow" }
+    let home: str = std.sys.home_dir() ?? ""
+    let cands: Vec<str> = Vec.new<str>()
+    if explicit.len() > 0u64 {
+        cands.push(explicit.clone())
+    }
+    if home.len() > 0u64 {
+        cands.push(pjoin(pjoin(pjoin(home, ".local"), "bin"), bin))
+    }
+    cands.push(pjoin(pjoin(repo_root, "dist"), bin))
+    cands.push(pjoin(pjoin(pjoin(repo_root, "cli"), "build"), bin))
+    cands.push(pjoin(pjoin(repo_root, "build"), bin))
+    match find_first_existing(cands) {
+        .Some(found) => .Some(found),
+        .None => std.sys.which(bin, std.sys.WhichMode.BinaryOnly),
+    }
+}
+
+priv fn ba_git_head(repo_root: str) -> Option<str> needs { std.sys.Process } {
+    let res: CmdResult = run_cmd_capture("git", ["-C", repo_root.clone(), "rev-parse", "HEAD"], repo_root)
+    if res.code != 0u8 {
+        return .None
+    }
+    let h: str = res.stdout.trim()
+    if h.len() < 7u64 || h.len() > 64u64 {
+        return .None
+    }
+    .Some(h)
+}
+
+priv fn ba_update_bundle_hashes(bundle_path: str, repo_root: str, repo_head: Option<str>, home_dir: str) -> bool needs { std.sys.Fs } {
+    let raw: str = match fs_read_text(bundle_path) {
+        .Some(t) => t,
+        .None => return true,
+    }
+    if !eb_json_is_object(raw) {
+        return false
+    }
+    let root: EbObj = eb_obj_from_raw(raw)
+    if repo_head is .Some(h) {
+        eb_obj_set_str(mut root, "repo_head", h)
+    }
+    match eb_obj_get(root, "marrow_artifacts") {
+        .Some(ma_raw) => {
+            if eb_json_is_object(ma_raw) {
+                let ma: EbObj = eb_obj_from_raw(ma_raw)
+                let keys: [str; 6] = [
+                    "marrow_dll",
+                    "libmarrow_dylib",
+                    "marrow_exe",
+                    "marrow_bridge_jar",
+                    "marrow_agent_jar",
+                    "pack_clot",
+                ]
+                let ki: u64 = 0u64
+                while ki < 6u64 {
+                    let k: str = keys[ki]
+                    if eb_obj_get(ma, k) is .Some(eraw) {
+                        if eb_json_is_object(eraw) {
+                            let st: str = eb_json_field_str(eraw, "status") ?? ""
+                            let sp: str = eb_json_field_str(eraw, "path") ?? ""
+                            if st == "measured" && sp.len() > 0u64 {
+                                if ba_resolve_artifact_disk_path(sp, repo_root, home_dir) is .Some(dp) {
+                                    if eb_safe_sha256(dp) is .Some(sha) {
+                                        let eo: EbObj = eb_obj_from_raw(eraw)
+                                        eb_obj_set_str(mut eo, "sha256", sha)
+                                        eb_obj_set(mut ma, k, eb_obj_encode(eo))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ki += 1u64
+                }
+                eb_obj_set(mut root, "marrow_artifacts", eb_obj_encode(ma))
+            }
+        },
+        .None => (),
+    }
+    let out: str = eb_obj_encode(root)
+    out.push("\n")
+    fs_write_text(bundle_path, out)
+}
+
+priv fn ba_req_f64(raw_obj: str, key: str, ctx: str) -> Result<f64, str> {
+    match eb_json_field_f64(raw_obj, key) {
+        .Some(v) => {
+            if !std.f64.is_finite(v) {
+                return .Err("${ctx}.${key}: non-finite number")
+            }
+            .Ok(v)
+        },
+        .None => .Err("${ctx}: missing numeric field '${key}'"),
+    }
+}
+
+priv fn ba_parse_run_metrics(raw: str, run_idx: u64) -> Result<BenchRunMetrics, str> {
+    let ctx: str = "run[${run_idx}]"
+    if !eb_json_is_object(raw) {
+        return .Err("${ctx}: expected JSON object")
+    }
+    let sp: str = match eb_json_field_obj(raw, "synthetic_pack_200") {
+        .Some(s) => s,
+        .None => return .Err("${ctx}: missing synthetic_pack_200 object"),
+    }
+    let ss: str = match eb_json_field_obj(raw, "siphon_10k_soa") {
+        .Some(s) => s,
+        .None => return .Err("${ctx}: missing siphon_10k_soa object"),
+    }
+    let tr: str = match eb_json_field_obj(raw, "trigram_1k") {
+        .Some(s) => s,
+        .None => return .Err("${ctx}: missing trigram_1k object"),
+    }
+    let host_raw: str = eb_json_field_obj(raw, "host") ?? "{}"
+    let v0: f64 = ba_req_f64(sp, "fuse_cold_ms", ctx)?
+    let v1: f64 = ba_req_f64(sp, "clot_mmap_us", ctx)?
+    let v2: f64 = ba_req_f64(sp, "clot_mmap_warm_us", ctx)?
+    let v3: f64 = ba_req_f64(sp, "clot_verify_header_us", ctx)?
+    let v4: f64 = ba_req_f64(sp, "clot_verify_blake3_us", ctx)?
+    let v5: f64 = ba_req_f64(sp, "cold_boot_us", ctx)?
+    let v6: f64 = ba_req_f64(sp, "warm_boot_us", ctx)?
+    let v7: f64 = ba_req_f64(sp, "asset_lookup_ns", ctx)?
+    let v8: f64 = ba_req_f64(ss, "avg_us_per_tick", ctx)?
+    let v9: f64 = ba_req_f64(ss, "p50_us", ctx)?
+    let v10: f64 = ba_req_f64(ss, "p95_us", ctx)?
+    let v11: f64 = ba_req_f64(ss, "p99_us", ctx)?
+    let v12: f64 = ba_req_f64(ss, "min_us", ctx)?
+    let v13: f64 = ba_req_f64(ss, "max_us", ctx)?
+    let v14: f64 = ba_req_f64(ss, "nodes_per_sec", ctx)?
+    let v15: f64 = ba_req_f64(tr, "build_us", ctx)?
+    let v16: f64 = ba_req_f64(tr, "ns_per_query", ctx)?
+    .Ok(BenchRunMetrics {
+        avg_us_per_tick: v8,
+        vals: [v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16],
+        nodes_per_sec: v14,
+        parity_verified: eb_json_field_bool(ss, "parity_verified") ?? false,
+        seed_raw: eb_json_field_raw(raw, "seed") ?? "0",
+        mod_count: eb_json_field_u64(sp, "mod_count") ?? 0u64,
+        platform: eb_json_field_str(host_raw, "platform") ?? "unknown",
+        cli_version: eb_json_field_str(host_raw, "cli_version") ?? CLI_VERSION,
+        synth_raw: sp,
+        siphon_raw: ss,
+        trigram_raw: tr,
+    })
+}
+
+priv fn ba_sort_f64(mut xs: Vec<f64>) {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let key: f64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn ba_median_run_index(runs: [BenchRunMetrics]) -> u64 {
+    let n: u64 = runs.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < n {
+        let idx: u64 = order[a]
+        let val: f64 = runs[idx].avg_us_per_tick
+        let b: u64 = a
+        while b > 0u64 {
+            let prev: u64 = order[b - 1u64]
+            let pv: f64 = runs[prev].avg_us_per_tick
+            if pv > val || (pv == val && prev > idx) {
+                order[b] = prev
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        order[b] = idx
+        a += 1u64
+    }
+    order[n / 2u64]
+}
+
+priv fn ba_encode_stats_obj(runs: [BenchRunMetrics], is_best: bool) -> str {
+    let names: [str; 17] = [
+        "fuse_cold_ms",
+        "clot_mmap_us",
+        "clot_mmap_warm_us",
+        "clot_verify_header_us",
+        "clot_verify_blake3_us",
+        "cold_boot_us",
+        "warm_boot_us",
+        "asset_lookup_ns",
+        "avg_us_per_tick",
+        "p50_us",
+        "p95_us",
+        "p99_us",
+        "min_us",
+        "max_us",
+        "nodes_per_sec",
+        "trigram_build_us",
+        "trigram_ns_per_query",
+    ]
+    let obj: EbObj = eb_obj_new()
+    let mi: u64 = 0u64
+    while mi < 17u64 {
+        let col: Vec<f64> = Vec.with_capacity<f64>(runs.len())
+        let ri: u64 = 0u64
+        while ri < runs.len() {
+            let v: f64 = if mi == 14u64 { runs[ri].nodes_per_sec } else { runs[ri].vals[mi] }
+            col.push(v)
+            ri += 1u64
+        }
+        ba_sort_f64(mut col)
+        let chosen: f64 = if !is_best {
+            col[col.len() / 2u64]
+        } else if mi == 14u64 {
+            col[col.len() - 1u64]
+        } else {
+            col[0u64]
+        }
+        if mi == 14u64 {
+            let nps: u64 = if chosen < 0.0f64 { 0u64 } else { chosen.to_u64() }
+            eb_obj_set_u64(mut obj, names[mi], nps)
+        } else {
+            let digits: u8 = if mi == 0u64 { 3u8 } else { 2u8 }
+            eb_obj_set_opt_f64_rounded(mut obj, names[mi], .Some(chosen), digits)
+        }
+        mi += 1u64
+    }
+    eb_obj_encode(obj)
+}
+
+/// Merges one or more raw `marrow bench --json` payloads into a canonical
+/// `marrow.receipt/1` (`marrow_200mod`) document, preserving any existing
+/// `toolchain_baselines` and keeping unemitted fields (`fuse_incremental_ms`,
+/// `dll_bytes`, `dispatch_200_mods_ns`) explicitly `null`.
+pub fn merge_marrow_200_runs(
+    raw_runs: [str],
+    existing_raw: Option<str>,
+    generated_at: str,
+    repo_head: Option<str>,
+    arch: str,
+    machine: str,
+    cli_path: str,
+    cli_bytes: Option<u64>,
+    cli_sha256: Option<str>,
+) -> Result<str, str> {
+    if raw_runs.len() == 0u64 {
+        return .Err("at least one marrow bench run is required")
+    }
+    let parsed: Vec<BenchRunMetrics> = Vec.with_capacity<BenchRunMetrics>(raw_runs.len())
+    let i: u64 = 0u64
+    while i < raw_runs.len() {
+        let pm: BenchRunMetrics = ba_parse_run_metrics(raw_runs[i], i + 1u64)?
+        parsed.push(move pm)
+        i += 1u64
+    }
+    let med_idx: u64 = ba_median_run_index(parsed.view_of())
+    let all_parity: bool = true
+    let pi: u64 = 0u64
+    while pi < parsed.len() {
+        if !parsed[pi].parity_verified {
+            all_parity = false
+        }
+        pi += 1u64
+    }
+    let toolchain_raw: str = match existing_raw {
+        .Some(ex) => eb_json_field_nonnull_raw(ex, "toolchain_baselines") ?? "null",
+        .None => "null",
+    }
+
+    let primary_sp: EbObj = eb_obj_from_raw(parsed[med_idx].synth_raw)
+    eb_obj_set(mut primary_sp, "fuse_incremental_ms", "null")
+    eb_obj_set(mut primary_sp, "dll_bytes", "null")
+    eb_obj_set(mut primary_sp, "dispatch_200_mods_ns", "null")
+
+    let host_obj: EbObj = eb_obj_new()
+    eb_obj_set_str(mut host_obj, "platform", parsed[med_idx].platform)
+    eb_obj_set_str(mut host_obj, "arch", arch)
+    eb_obj_set_str(mut host_obj, "machine", machine)
+    eb_obj_set_str(mut host_obj, "cli_version", parsed[med_idx].cli_version)
+
+    let cli_obj: EbObj = eb_obj_new()
+    eb_obj_set_str(mut cli_obj, "version", parsed[med_idx].cli_version)
+    let cli_path_opt: Option<str> = if cli_path.len() > 0u64 { .Some(cli_path.clone()) } else { .None }
+    eb_obj_set_opt_str(mut cli_obj, "path", cli_path_opt)
+    eb_obj_set_opt_u64(mut cli_obj, "bytes", cli_bytes)
+    eb_obj_set_opt_str(mut cli_obj, "sha256", cli_sha256)
+
+    let notes: Vec<str> = [
+        "Measured across ${parsed.len()} consecutive run(s) of marrow bench --mods ${parsed[med_idx].mod_count} --nodes 10000 --ticks 1000 --json.",
+        "Top-level synthetic_pack_200, siphon_10k_soa, and trigram_1k record run ${med_idx + 1u64} (median by siphon_10k_soa.avg_us_per_tick); trial_summary holds per-metric median and best.",
+        "fuse_incremental_ms, dll_bytes, and dispatch_200_mods_ns are not emitted by marrow bench and remain null.",
+    ]
+
+    let ts_obj: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut ts_obj, "sample_count", parsed.len())
+    eb_obj_set_str(mut ts_obj, "primary_selection", "median_run_by_avg_us_per_tick")
+    eb_obj_set_u64(mut ts_obj, "primary_run_index", med_idx + 1u64)
+    eb_obj_set_bool(mut ts_obj, "all_runs_parity_verified", all_parity)
+    eb_obj_set(mut ts_obj, "median", ba_encode_stats_obj(parsed.view_of(), false))
+    eb_obj_set(mut ts_obj, "best", ba_encode_stats_obj(parsed.view_of(), true))
+
+    let run_items: Vec<str> = Vec.with_capacity<str>(parsed.len())
+    let ri: u64 = 0u64
+    while ri < parsed.len() {
+        let ro: EbObj = eb_obj_new()
+        eb_obj_set_u64(mut ro, "run", ri + 1u64)
+        eb_obj_set(mut ro, "seed", parsed[ri].seed_raw)
+        eb_obj_set(mut ro, "synthetic_pack_200", parsed[ri].synth_raw)
+        eb_obj_set(mut ro, "siphon_10k_soa", parsed[ri].siphon_raw)
+        eb_obj_set(mut ro, "trigram_1k", parsed[ri].trigram_raw)
+        run_items.push(eb_obj_encode(ro))
+        ri += 1u64
+    }
+
+    let root: EbObj = eb_obj_new()
+    eb_obj_set_str(mut root, "schema_version", "marrow.receipt/1")
+    eb_obj_set_str(mut root, "receipt_type", "marrow_200mod")
+    eb_obj_set_str(mut root, "generated_at", generated_at)
+    eb_obj_set_str(mut root, "generator", "marrow bench-all")
+    eb_obj_set_opt_str(mut root, "repo_head", repo_head)
+    eb_obj_set(mut root, "seed", parsed[med_idx].seed_raw)
+    eb_obj_set(mut root, "host", eb_obj_encode(host_obj))
+    eb_obj_set(mut root, "marrow_cli", eb_obj_encode(cli_obj))
+    eb_obj_set(mut root, "notes", eb_str_arr_encode(notes))
+    eb_obj_set(mut root, "toolchain_baselines", toolchain_raw)
+    eb_obj_set(mut root, "synthetic_pack_200", eb_obj_encode(primary_sp))
+    eb_obj_set(mut root, "siphon_10k_soa", parsed[med_idx].siphon_raw)
+    eb_obj_set(mut root, "trigram_1k", parsed[med_idx].trigram_raw)
+    eb_obj_set(mut root, "trial_summary", eb_obj_encode(ts_obj))
+    eb_obj_set(mut root, "runs", eb_arr_encode(run_items))
+    let text: str = eb_obj_encode(root)
+    text.push("\n")
+    .Ok(move text)
+}
+
+priv fn ba_require_obj_field(raw: str, key: str) -> Result<str, str> {
+    match eb_json_field_obj(raw, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing required object field '${key}'"),
+    }
+}
+
+priv fn ba_require_arr_field(raw: str, key: str) -> Result<(), str> {
+    match eb_json_field_raw(raw, key) {
+        .Some(v) => {
+            if eb_json_is_array(v) {
+                .Ok(())
+            } else {
+                .Err("field '${key}' must be a JSON array")
+            }
+        },
+        .None => .Err("missing required array field '${key}'"),
+    }
+}
+
+priv fn ba_require_str_field(raw: str, key: str) -> Result<str, str> {
+    match eb_json_field_str(raw, key) {
+        .Some(v) => {
+            if v.len() == 0u64 {
+                return .Err("field '${key}' must be a non-empty string")
+            }
+            .Ok(v)
+        },
+        .None => .Err("missing required string field '${key}'"),
+    }
+}
+
+priv fn ba_is_pending_status(status: str) -> bool {
+    status == "pending_build" || status == "pending_fuse" || status == "pending_hardware" || status == "pending"
+}
+
+priv fn ba_check_null_when_pending(obj_raw: str, pending: bool, key: str, label: str) -> Result<(), str> {
+    if pending {
+        if eb_json_field_nonnull_raw(obj_raw, key) is .Some(_) {
+            return .Err("${label}.${key} must be null while status is pending")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a single benchmark receipt JSON document for RFC 8259 syntax,
+/// required header fields, type-specific structure, and honest `null` values
+/// on pending/unmeasured hardware slots.
+pub fn validate_bench_receipt_json(filename: str, raw: str) -> Result<BenchReceiptInfo, str> {
+    match eb_validate_json_doc(raw) {
+        .Ok(k) => {
+            if k != .Object {
+                return .Err("root value must be a JSON object")
+            }
+        },
+        .Err(msg) => return .Err(msg),
+    }
+    let schema: str = ba_require_str_field(raw, "schema_version")?
+    let gen_at: str = ba_require_str_field(raw, "generated_at")?
+    let bytes: u64 = raw.len()
+
+    if schema == "marrow.ab_receipt/1" {
+        let _st: str = ba_require_str_field(raw, "status")?
+        let _proto: str = ba_require_obj_field(raw, "protocol")?
+        ba_require_arr_field(raw, "arms")?
+        return .Ok(BenchReceiptInfo {
+            file: filename.clone(),
+            schema_version: move schema,
+            receipt_type: "ab_parity",
+            generated_at: move gen_at,
+            bytes: bytes,
+        })
+    }
+    if schema != "marrow.receipt/1" {
+        return .Err("unsupported schema_version '${schema}' (expected 'marrow.receipt/1' or 'marrow.ab_receipt/1')")
+    }
+    let rtype: str = ba_require_str_field(raw, "receipt_type")?
+    if !ba_is_valid_receipt_type(rtype) {
+        return .Err("invalid receipt_type '${rtype}'")
+    }
+    let _gen: str = ba_require_str_field(raw, "generator")?
+
+    if rtype == "prism_startup" {
+        ba_require_arr_field(raw, "instances")?
+    } else if rtype == "legacy_tax_audit" {
+        ba_require_arr_field(raw, "audits")?
+    } else if rtype == "java_blockentity_10k" {
+        let _m: str = ba_require_obj_field(raw, "modes")?
+        let _c: str = ba_require_obj_field(raw, "config")?
+    } else if rtype == "marrow_200mod" {
+        let sp: str = ba_require_obj_field(raw, "synthetic_pack_200")?
+        let ss: str = ba_require_obj_field(raw, "siphon_10k_soa")?
+        let sp_st: str = eb_json_field_str(sp, "status") ?? ""
+        let ss_st: str = eb_json_field_str(ss, "status") ?? ""
+        ba_check_null_when_pending(sp, ba_is_pending_status(sp_st), "fuse_cold_ms", "synthetic_pack_200")?
+        ba_check_null_when_pending(ss, ba_is_pending_status(ss_st), "avg_us_per_tick", "siphon_10k_soa")?
+    } else if rtype == "bundle_sizes" {
+        let ma: str = ba_require_obj_field(raw, "marrow_artifacts")?
+        let keys: [str; 6] = [
+            "marrow_dll",
+            "libmarrow_dylib",
+            "marrow_exe",
+            "marrow_bridge_jar",
+            "marrow_agent_jar",
+            "pack_clot",
+        ]
+        let ki: u64 = 0u64
+        while ki < 6u64 {
+            if eb_json_field_obj(ma, keys[ki]) is .Some(eo) {
+                let est: str = eb_json_field_str(eo, "status") ?? ""
+                ba_check_null_when_pending(eo, ba_is_pending_status(est), "bytes", "marrow_artifacts.${keys[ki]}")?
+            }
+            ki += 1u64
+        }
+    } else if rtype == "rtx5070ti_fps" {
+        ba_require_arr_field(raw, "comparisons")?
+    } else if rtype == "m4_air_fps" {
+        let _c: str = ba_require_obj_field(raw, "cool_idle_1080p_4mod")?
+    } else if rtype == "asset_import" {
+        let _t: str = ba_require_obj_field(raw, "totals")?
+        let _a: str = ba_require_obj_field(raw, "archives")?
+    } else if rtype == "bench_all_run" {
+        let _mach: str = ba_require_str_field(raw, "machine")?
+        ba_require_arr_field(raw, "steps")?
+        let fps: str = ba_require_obj_field(raw, "fps")?
+        let fst: str = eb_json_field_str(fps, "status") ?? ""
+        let fpend: bool = ba_is_pending_status(fst)
+        ba_check_null_when_pending(fps, fpend, "avg_fps", "fps")?
+        ba_check_null_when_pending(fps, fpend, "p1_low_fps", "fps")?
+    }
+
+    .Ok(BenchReceiptInfo {
+        file: filename.clone(),
+        schema_version: move schema,
+        receipt_type: move rtype,
+        generated_at: move gen_at,
+        bytes: bytes,
+    })
+}
+
+/// Scans `dir` for all non-hidden `*.json` receipts in deterministic order and
+/// validates each file with `validate_bench_receipt_json`.
+pub fn validate_bench_receipts_dir(dir: str) -> BenchReceiptsReport needs { std.sys.Fs } {
+    if !fs_is_dir(dir) {
+        return BenchReceiptsReport {
+            ok: true,
+            dir_exists: false,
+            valid: Vec.new<BenchReceiptInfo>(),
+            errors: Vec.new<str>(),
+        }
+    }
+    let names: Vec<str> = fs_list_sorted_names(dir)
+    let valid: Vec<BenchReceiptInfo> = Vec.new<BenchReceiptInfo>()
+    let errors: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if nm.ends_with(".json") && !nm.starts_with(".") {
+            let full: str = pjoin(dir, nm)
+            if !fs_is_dir(full) {
+                match fs_read_text(full) {
+                    .Some(txt) => match validate_bench_receipt_json(nm, txt) {
+                        .Ok(info) => valid.push(move info),
+                        .Err(msg) => errors.push("${nm}: ${msg}"),
+                    },
+                    .None => errors.push("${nm}: failed to read file"),
+                }
+            }
+        }
+        i += 1u64
+    }
+    let ok: bool = errors.len() == 0u64
+    BenchReceiptsReport {
+        ok: ok,
+        dir_exists: true,
+        valid: move valid,
+        errors: move errors,
+    }
+}
+
+priv fn ba_elapsed_ms(t0: u64, t1: u64) -> u64 {
+    if t1 >= t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn ba_step(name: str, status: str, elapsed_ms: u64, detail: str) -> BenchStepReport {
+    BenchStepReport {
+        name: name.clone(),
+        status: status.clone(),
+        elapsed_ms: elapsed_ms,
+        detail: detail.clone(),
+    }
+}
+
+priv fn ba_encode_steps_json(steps: [BenchStepReport]) -> str {
+    let items: Vec<str> = Vec.with_capacity<str>(steps.len())
+    let i: u64 = 0u64
+    while i < steps.len() {
+        let o: EbObj = eb_obj_new()
+        eb_obj_set_str(mut o, "name", steps[i].name)
+        eb_obj_set_str(mut o, "status", steps[i].status)
+        eb_obj_set_u64(mut o, "elapsed_ms", steps[i].elapsed_ms)
+        eb_obj_set_str(mut o, "detail", steps[i].detail)
+        items.push(eb_obj_encode(o))
+        i += 1u64
+    }
+    eb_arr_encode(items)
+}
+
+priv fn ba_encode_fps_slot(skip_fps: bool, dry_run: bool) -> str {
+    let o: EbObj = eb_obj_new()
+    let st: str = if skip_fps {
+        "skipped"
+    } else if dry_run {
+        "planned"
+    } else {
+        "pending_hardware"
+    }
+    eb_obj_set_str(mut o, "status", st)
+    eb_obj_set(mut o, "avg_fps", "null")
+    eb_obj_set(mut o, "p1_low_fps", "null")
+    eb_obj_set(mut o, "speedup_vs_iris", "null")
+    eb_obj_encode(o)
+}
+
+priv fn ba_encode_run_receipt(
+    generated_at: str,
+    repo_head: Option<str>,
+    machine: str,
+    arch: str,
+    opts: BenchAllOptions,
+    steps: [BenchStepReport],
+) -> str {
+    let host_obj: EbObj = eb_obj_new()
+    eb_obj_set_str(mut host_obj, "platform", platform_name())
+    eb_obj_set_str(mut host_obj, "arch", arch)
+    eb_obj_set_str(mut host_obj, "machine", machine)
+    eb_obj_set_str(mut host_obj, "cli_version", CLI_VERSION)
+
+    let cfg: EbObj = eb_obj_new()
+    eb_obj_set_u64(mut cfg, "mod_count", opts.mod_count.to_u64())
+    eb_obj_set_u64(mut cfg, "bench_runs", opts.bench_runs.to_u64())
+    eb_obj_set_bool(mut cfg, "skip_java", opts.skip_java)
+    eb_obj_set_bool(mut cfg, "skip_fps", opts.skip_fps)
+    eb_obj_set_bool(mut cfg, "skip_gen", opts.skip_gen)
+    eb_obj_set_bool(mut cfg, "skip_marrow", opts.skip_marrow)
+    eb_obj_set_bool(mut cfg, "all_prism", opts.all_prism)
+
+    let root: EbObj = eb_obj_new()
+    eb_obj_set_str(mut root, "schema_version", "marrow.receipt/1")
+    eb_obj_set_str(mut root, "receipt_type", "bench_all_run")
+    eb_obj_set_str(mut root, "generated_at", generated_at)
+    eb_obj_set_str(mut root, "generator", "marrow bench-all")
+    eb_obj_set_opt_str(mut root, "repo_head", repo_head)
+    eb_obj_set_str(mut root, "machine", machine)
+    eb_obj_set(mut root, "host", eb_obj_encode(host_obj))
+    eb_obj_set(mut root, "config", eb_obj_encode(cfg))
+    eb_obj_set(mut root, "fps", ba_encode_fps_slot(opts.skip_fps, opts.dry_run))
+    eb_obj_set(mut root, "steps", ba_encode_steps_json(steps))
+    let text: str = eb_obj_encode(root)
+    text.push("\n")
+    text
+}
+
+priv fn ba_fmt_mib_opt(v: Option<u64>) -> str {
+    match v {
+        .Some(b) => "${fmt_f64_2(b.to_f64() / 1_048_576.0f64)} MiB",
+        .None => "-",
+    }
+}
+
+priv fn ba_fmt_f64_opt(v: Option<f64>, digits: u8) -> str {
+    match v {
+        .Some(x) => fmt_f64_n(x, digits),
+        .None => "-",
+    }
+}
+
+priv fn ba_print_markdown_summary(
+    machine: str,
+    dry_run: bool,
+    out_dir: str,
+    steps: [BenchStepReport],
+    vrep: BenchReceiptsReport,
+) needs { std.sys.Stdio, std.sys.Fs } {
+    let mode: str = if dry_run { "dry-run" } else { "run" }
+    out_line("## Marrow Benchmark Summary (${mode}, machine=${machine})")
+    out_line("")
+    out_line("| Step | Status | ms | Detail |")
+    out_line("|---|---|---:|---|")
+    let si: u64 = 0u64
+    while si < steps.len() {
+        out_line("| ${steps[si].name} | ${steps[si].status} | ${steps[si].elapsed_ms} | ${steps[si].detail} |")
+        si += 1u64
+    }
+
+    if fs_read_text(pjoin(out_dir, "java_blockentity_10k.json")) is .Some(jraw) {
+        if eb_json_field_obj(jraw, "modes") is .Some(modes) {
+            out_line("")
+            out_line("### 10,000-Node Factory Tick")
+            out_line("| Implementation | Avg us/tick | p95 us | Alloc | Status |")
+            out_line("|---|---:|---:|---:|---|")
+            if eb_json_field_obj(modes, "hashmap_blockentity") is .Some(hm) {
+                let avg: str = ba_fmt_f64_opt(eb_json_field_f64(hm, "avg_us_per_tick"), 2u8)
+                let p95: str = ba_fmt_f64_opt(eb_json_field_f64(hm, "p95_us"), 2u8)
+                let al: str = ba_fmt_mib_opt(eb_json_field_u64(hm, "bytes_allocated"))
+                out_line("| Java HashMap<Long, BlockEntity> | ${avg} | ${p95} | ${al} | measured |")
+            }
+            if eb_json_field_obj(modes, "direct_ref_oop") is .Some(dr) {
+                let avg: str = ba_fmt_f64_opt(eb_json_field_f64(dr, "avg_us_per_tick"), 2u8)
+                let p95: str = ba_fmt_f64_opt(eb_json_field_f64(dr, "p95_us"), 2u8)
+                let al: str = ba_fmt_mib_opt(eb_json_field_u64(dr, "bytes_allocated"))
+                out_line("| Java Direct-Ref OOP | ${avg} | ${p95} | ${al} | measured |")
+            }
+            if fs_read_text(pjoin(out_dir, "marrow_200mod.json")) is .Some(mraw) {
+                if eb_json_field_obj(mraw, "siphon_10k_soa") is .Some(ss) {
+                    let st: str = eb_json_field_str(ss, "status") ?? "pending"
+                    let avg: str = ba_fmt_f64_opt(eb_json_field_f64(ss, "avg_us_per_tick"), 2u8)
+                    let p95: str = ba_fmt_f64_opt(eb_json_field_f64(ss, "p95_us"), 2u8)
+                    let al: str = match eb_json_field_u64(ss, "bytes_allocated") {
+                        .Some(b) => "${b} B",
+                        .None => "-",
+                    }
+                    out_line("| Marrow siphon SoA (Blood) | ${avg} | ${p95} | ${al} | ${st} |")
+                }
+            }
+        }
+    }
+
+    if fs_read_text(pjoin(out_dir, "bundle_sizes.json")) is .Some(braw) {
+        if eb_json_field_obj(braw, "marrow_artifacts") is .Some(ma) {
+            out_line("")
+            out_line("### Marrow Artifact Sizes")
+            out_line("| Artifact | Size | Status |")
+            out_line("|---|---:|---|")
+            let keys: [str; 6] = [
+                "marrow_dll",
+                "libmarrow_dylib",
+                "marrow_exe",
+                "marrow_bridge_jar",
+                "marrow_agent_jar",
+                "pack_clot",
+            ]
+            let ki: u64 = 0u64
+            while ki < 6u64 {
+                if eb_json_field_obj(ma, keys[ki]) is .Some(eo) {
+                    let sz: str = ba_fmt_mib_opt(eb_json_field_u64(eo, "bytes"))
+                    let st: str = eb_json_field_str(eo, "status") ?? "pending_build"
+                    out_line("| ${keys[ki]} | ${sz} | ${st} |")
+                }
+                ki += 1u64
+            }
+        }
+    }
+
+    out_line("")
+    out_line("### Receipts (${vrep.valid.len()} valid, ${vrep.errors.len()} invalid)")
+    if vrep.errors.len() > 0u64 {
+        let ei: u64 = 0u64
+        while ei < vrep.errors.len() {
+            out_line("- ERROR: ${vrep.errors[ei]}")
+            ei += 1u64
+        }
+    }
+}
+
+priv fn ba_emit_error(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let o: EbObj = eb_obj_new()
+        eb_obj_set_bool(mut o, "ok", false)
+        eb_obj_set_str(mut o, "error", msg)
+        out_line(eb_obj_encode(o))
+    } else {
+        err_line("error: ${msg}")
+    }
+}
+
+priv fn ba_run_extract(args: Vec<str>, quiet: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio
+} {
+    if quiet {
+        provide { BenchAllNullStdio } {
+            cmd_extract_baselines(args)
+        }
+    } else {
+        cmd_extract_baselines(args)
+    }
+}
+
+priv fn ba_run_audit(args: Vec<str>, quiet: bool) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock
+} {
+    if quiet {
+        provide { BenchAllNullStdio } {
+            cmd_audit_mods_entry(args)
+        }
+    } else {
+        cmd_audit_mods_entry(args)
+    }
+}
+
+priv fn ba_run_gen(args: Vec<str>, quiet: bool) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock
+} {
+    if quiet {
+        provide { BenchAllNullStdio } {
+            cmd_gen_200_mods(args)
+        }
+    } else {
+        cmd_gen_200_mods(args)
+    }
+}
+
+priv fn ba_run_bench(args: Vec<str>, quiet: bool) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC
+} {
+    if quiet {
+        provide { BenchAllNullStdio } {
+            cmd_bench(args)
+        }
+    } else {
+        cmd_bench(args)
+    }
+}
+
+/// Executes the cross-platform `marrow bench-all` benchmark harness.
+/// Returns `0` when all enabled stages and receipt schema checks pass, `1` on
+/// runtime or validation failure, and `2` on invalid CLI arguments.
+pub fn cmd_bench_all(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let want_json: bool = false
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        if args[ai] == "--json" {
+            want_json = true
+        }
+        ai += 1u64
+    }
+    let opts: BenchAllOptions = match parse_bench_all_args(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            ba_emit_error(want_json, msg)
+            return 2i32
+        },
+    }
+    if opts.show_help {
+        ba_print_usage()
+        return 0i32
+    }
+
+    let t_all0: u64 = std.sys.Clock.now()
+    let generated_at: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let home_dir: str = std.sys.home_dir() ?? ""
+    let arch: str = eb_arch_name()
+    let machine: str = if opts.machine.len() > 0u64 {
+        opts.machine.clone()
+    } else {
+        ba_default_machine_name()
+    }
+    let repo_root: str = if opts.has_root {
+        resolve_abs_path(opts.repo_root)
+    } else {
+        match eb_find_workspace_ancestor(".") {
+            .Some(r) => move r,
+            .None => resolve_abs_path("."),
+        }
+    }
+    let out_dir: str = if opts.has_out_dir {
+        resolve_abs_path(opts.out_dir)
+    } else {
+        pjoin(repo_root, DEFAULT_BENCH_ALL_OUT_DIR)
+    }
+    let out_ref: str = portable_bench_artifact_path(out_dir, repo_root, home_dir)
+    let java_opt: Option<str> = ba_resolve_java()
+    let marrow_opt: Option<str> = ba_resolve_marrow_exe(opts.marrow_bin, repo_root)
+    let synth_dir: str = pjoin(std.sys.temp_dir(), "marrow-bench-${opts.mod_count}")
+    let quiet: bool = opts.as_json
+    let steps: Vec<BenchStepReport> = Vec.new<BenchStepReport>()
+    let failed: bool = false
+
+    if !opts.dry_run && !fs_mkdir_all(out_dir) {
+        ba_emit_error(opts.as_json, "failed to create receipts directory: ${out_ref}")
+        return 1i32
+    }
+
+    // 1. Extract read-only baselines
+    if opts.dry_run {
+        steps.push(ba_step("extract_baselines", "planned", 0u64, "extract-baselines --preserve-marrow -> ${out_ref}"))
+    } else {
+        let t0: u64 = std.sys.Clock.now()
+        let rc: u8 = ba_run_extract(
+            ["extract-baselines", "--root", repo_root.clone(), "--out", out_dir.clone(), "--preserve-marrow"],
+            quiet,
+        )
+        let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
+        if rc == 0u8 {
+            steps.push(ba_step("extract_baselines", "ok", dt, "updated baseline receipts in ${out_ref}"))
+        } else {
+            failed = true
+            steps.push(ba_step("extract_baselines", "error", dt, "extract-baselines exited ${rc}"))
+        }
+    }
+
+    // 2. Legacy JAR / Mixin / JSON tax audit
+    let audit_out: str = pjoin(out_dir, "legacy_tax_audit.json")
+    if opts.dry_run {
+        let scope: str = if opts.all_prism { "all-prism" } else { "default-prism" }
+        steps.push(ba_step("audit_mods", "planned", 0u64, "audit-mods --receipt (${scope}) -> legacy_tax_audit.json"))
+    } else if !failed {
+        let t0: u64 = std.sys.Clock.now()
+        let aargs: Vec<str> = ["audit-mods", "--receipt", "--out", audit_out]
+        if opts.all_prism {
+            aargs.push("--all-prism")
+        }
+        let rc: u8 = ba_run_audit(aargs, quiet)
+        let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
+        if rc == 0u8 {
+            steps.push(ba_step("audit_mods", "ok", dt, "wrote legacy_tax_audit.json"))
+        } else {
+            failed = true
+            steps.push(ba_step("audit_mods", "error", dt, "audit-mods exited ${rc}"))
+        }
+    }
+
+    // 3. Java BlockEntity 10k comparator
+    let java_src: str = pjoin(pjoin(pjoin(repo_root, "tests"), "bench"), "JavaBlockEntityBench.java")
+    let java_out: str = pjoin(out_dir, "java_blockentity_10k.json")
+    if opts.skip_java {
+        steps.push(ba_step("java_blockentity", "skipped", 0u64, "skipped (--skip-java)"))
+    } else if opts.dry_run {
+        let jtag: str = match java_opt {
+            .Some(jp) => pbase(jp),
+            .None => "missing",
+        }
+        steps.push(ba_step("java_blockentity", "planned", 0u64, "JavaBlockEntityBench.java 10k nodes (java=${jtag})"))
+    } else if !failed {
+        let t0: u64 = std.sys.Clock.now()
+        match java_opt {
+            .None => {
+                failed = true
+                steps.push(ba_step("java_blockentity", "error", 0u64, "java executable not found; pass --skip-java to skip"))
+            },
+            .Some(jexe) => {
+                if !fs_exists(java_src) {
+                    failed = true
+                    steps.push(ba_step("java_blockentity", "error", 0u64, "tests/bench/JavaBlockEntityBench.java not found"))
+                } else {
+                    let res: CmdResult = run_cmd_capture(
+                        jexe,
+                        [
+                            java_src,
+                            "--nodes", "10000",
+                            "--edges", "7500",
+                            "--warmup", "200",
+                            "--ticks", "1000",
+                            "--out", java_out,
+                        ],
+                        repo_root,
+                    )
+                    let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
+                    if res.code == 0u8 {
+                        steps.push(ba_step("java_blockentity", "ok", dt, "wrote java_blockentity_10k.json"))
+                    } else {
+                        failed = true
+                        steps.push(ba_step("java_blockentity", "error", dt, "JavaBlockEntityBench.java exited ${res.code}"))
+                    }
+                }
+            },
+        }
+    }
+
+    // 4. Synthetic N-mod 4-layer DAG pack generation
+    if opts.skip_gen {
+        steps.push(ba_step("gen_200_mods", "skipped", 0u64, "skipped (--skip-gen)"))
+    } else if opts.dry_run {
+        steps.push(ba_step("gen_200_mods", "planned", 0u64, "gen-200-mods --count ${opts.mod_count} --clean -> temp"))
+    } else if !failed {
+        let t0: u64 = std.sys.Clock.now()
+        let rc: u8 = ba_run_gen(
+            ["gen-200-mods", "--out", synth_dir.clone(), "--count", "${opts.mod_count}", "--clean"],
+            quiet,
+        )
+        let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
+        if rc == 0u8 {
+            steps.push(ba_step("gen_200_mods", "ok", dt, "generated ${opts.mod_count}-mod synthetic pack"))
+        } else {
+            failed = true
+            steps.push(ba_step("gen_200_mods", "error", dt, "gen-200-mods exited ${rc}"))
+        }
+    }
+
+    // 5. Native marrow bench trials + bundle SHA-256 refresh + marrow_200mod merge
+    let repo_head: Option<str> = if opts.dry_run { .None } else { ba_git_head(repo_root) }
+    if opts.skip_marrow {
+        steps.push(ba_step("marrow_bench", "skipped", 0u64, "skipped (--skip-marrow)"))
+    } else if opts.dry_run {
+        steps.push(ba_step("marrow_bench", "planned", 0u64, "marrow bench --mods ${opts.mod_count} --nodes 10000 --ticks 1000 (${opts.bench_runs} runs)"))
+    } else if !failed {
+        let t0: u64 = std.sys.Clock.now()
+        let collected: Vec<str> = Vec.with_capacity<str>(opts.bench_runs.to_u64())
+        let run_err: str = ""
+        let tmp_base: str = std.sys.temp_dir()
+        let bargs: Vec<str> = [
+            "bench",
+            "--mods", "${opts.mod_count}",
+            "--nodes", "10000",
+            "--ticks", "1000",
+            "--json",
+            "--out", "",
+        ]
+        if !opts.skip_gen && fs_is_dir(synth_dir) {
+            bargs.push("--pack-dir")
+            bargs.push(synth_dir.clone())
+        }
+        let r: u32 = 0u32
+        while r < opts.bench_runs {
+            bargs[9u64] = pjoin(tmp_base, "marrow-bench-run-${t_all0}-${r}.json")
+            let rc: u8 = ba_run_bench(bargs, true)
+            let payload: Option<str> = fs_read_text(bargs[9u64])
+            fs_remove_quiet(bargs[9u64])
+            if rc != 0u8 {
+                run_err = "marrow bench run ${r + 1u32} exited ${rc}"
+                break
+            }
+            match payload {
+                .Some(txt) => collected.push(move txt),
+                .None => {
+                    run_err = "marrow bench run ${r + 1u32} produced no output receipt"
+                    break
+                },
+            }
+            r += 1u32
+        }
+        let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
+        if run_err.len() > 0u64 {
+            failed = true
+            steps.push(ba_step("marrow_bench", "error", dt, run_err))
+        } else {
+            let _rc2: u8 = ba_run_extract(
+                ["extract-baselines", "--root", repo_root.clone(), "--out", out_dir.clone(), "--preserve-marrow"],
+                true,
+            )
+            let _uh: bool = ba_update_bundle_hashes(pjoin(out_dir, "bundle_sizes.json"), repo_root, repo_head, home_dir)
+            let m200_path: str = pjoin(out_dir, "marrow_200mod.json")
+            let existing: Option<str> = fs_read_text(m200_path)
+            let cli_p: str = match marrow_opt {
+                .Some(mp) => portable_bench_artifact_path(mp, repo_root, home_dir),
+                .None => "",
+            }
+            let cli_b: Option<u64> = match marrow_opt {
+                .Some(mp) => .Some(fs_file_size(mp)),
+                .None => .None,
+            }
+            let cli_sha: Option<str> = match marrow_opt {
+                .Some(mp) => eb_safe_sha256(mp),
+                .None => .None,
+            }
+            match merge_marrow_200_runs(
+                collected.view_of(),
+                existing,
+                generated_at,
+                repo_head,
+                arch,
+                machine,
+                cli_p,
+                cli_b,
+                cli_sha,
+            ) {
+                .Ok(merged_json) => {
+                    if fs_write_text(m200_path, merged_json) {
+                        steps.push(ba_step("marrow_bench", "ok", dt, "merged ${opts.bench_runs} run(s) into marrow_200mod.json"))
+                    } else {
+                        failed = true
+                        steps.push(ba_step("marrow_bench", "error", dt, "failed to write marrow_200mod.json"))
+                    }
+                },
+                .Err(msg) => {
+                    failed = true
+                    steps.push(ba_step("marrow_bench", "error", dt, "merge failed: ${msg}"))
+                },
+            }
+        }
+    }
+
+    // 6. GPU FPS stage (honest null slots; never fabricate hardware numbers)
+    if opts.skip_fps {
+        steps.push(ba_step("gpu_fps", "skipped", 0u64, "skipped (--skip-fps); fps slots remain null"))
+    } else if opts.dry_run {
+        steps.push(ba_step("gpu_fps", "planned", 0u64, "live GPU FPS requires hardware A/B run; unmeasured slots stay null"))
+    } else {
+        steps.push(ba_step("gpu_fps", "pending_hardware", 0u64, "live GPU FPS not executed in harness; avg_fps/p1_low_fps/speedup remain null"))
+    }
+
+    // Write run receipt on real runs so unmeasured slots are persisted honestly.
+    if !opts.dry_run {
+        let run_doc: str = ba_encode_run_receipt(generated_at, repo_head, machine, arch, opts, steps.view_of())
+        let _w: bool = fs_write_text(pjoin(out_dir, "bench_all_run.json"), run_doc)
+    }
+
+    // 7. Validate receipt directory schema consistency
+    let t_v0: u64 = std.sys.Clock.now()
+    let vrep: BenchReceiptsReport = validate_bench_receipts_dir(out_dir)
+    let dt_v: u64 = ba_elapsed_ms(t_v0, std.sys.Clock.now())
+    if !vrep.dir_exists {
+        steps.push(ba_step("validate_receipts", "planned", dt_v, "receipts directory does not exist yet (${out_ref})"))
+    } else if vrep.ok {
+        steps.push(ba_step("validate_receipts", "ok", dt_v, "validated ${vrep.valid.len()} receipt(s) with 0 errors"))
+    } else {
+        failed = true
+        steps.push(ba_step("validate_receipts", "error", dt_v, "${vrep.errors.len()} invalid receipt(s)"))
+    }
+
+    let elapsed_all: u64 = ba_elapsed_ms(t_all0, std.sys.Clock.now())
+    let all_ok: bool = !failed && vrep.ok
+    if opts.as_json {
+        let vitems: Vec<str> = Vec.with_capacity<str>(vrep.valid.len())
+        let vi: u64 = 0u64
+        while vi < vrep.valid.len() {
+            let vo: EbObj = eb_obj_new()
+            eb_obj_set_str(mut vo, "file", vrep.valid[vi].file)
+            eb_obj_set_str(mut vo, "schema_version", vrep.valid[vi].schema_version)
+            eb_obj_set_str(mut vo, "receipt_type", vrep.valid[vi].receipt_type)
+            eb_obj_set_u64(mut vo, "bytes", vrep.valid[vi].bytes)
+            vitems.push(eb_obj_encode(vo))
+            vi += 1u64
+        }
+        let rec_obj: EbObj = eb_obj_new()
+        eb_obj_set_bool(mut rec_obj, "ok", vrep.ok)
+        eb_obj_set_bool(mut rec_obj, "dir_exists", vrep.dir_exists)
+        eb_obj_set_u64(mut rec_obj, "valid_count", vrep.valid.len())
+        eb_obj_set_u64(mut rec_obj, "error_count", vrep.errors.len())
+        eb_obj_set(mut rec_obj, "valid", eb_arr_encode(vitems))
+        eb_obj_set(mut rec_obj, "errors", eb_str_arr_encode(vrep.errors))
+
+        let out_obj: EbObj = eb_obj_new()
+        eb_obj_set_bool(mut out_obj, "ok", all_ok)
+        eb_obj_set_bool(mut out_obj, "dry_run", opts.dry_run)
+        eb_obj_set_str(mut out_obj, "machine", machine)
+        eb_obj_set_str(mut out_obj, "out_dir", out_ref)
+        eb_obj_set_u64(mut out_obj, "elapsed_ms", elapsed_all)
+        eb_obj_set(mut out_obj, "fps", ba_encode_fps_slot(opts.skip_fps, opts.dry_run))
+        eb_obj_set(mut out_obj, "steps", ba_encode_steps_json(steps.view_of()))
+        eb_obj_set(mut out_obj, "receipts", eb_obj_encode(rec_obj))
+        out_line(eb_obj_encode(out_obj))
+    } else {
+        ba_print_markdown_summary(machine, opts.dry_run, out_dir, steps.view_of(), vrep)
+    }
+
+    if all_ok { 0i32 } else { 1i32 }
+}
