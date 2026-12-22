@@ -214,6 +214,10 @@ public final class MinecraftAdapter17 implements
     private static final String MC_SIMPLE_RELOADABLE_RESOURCE_MANAGER =
         Mc17PatchPlan.MC_SIMPLE_RELOADABLE_RESOURCE_MANAGER;
     private static final String MC_IRESOURCE_PACK = "net/minecraft/client/resources/IResourcePack";
+    private static final String MC_IRESOURCE_MANAGER_RELOAD_LISTENER =
+        "net/minecraft/client/resources/IResourceManagerReloadListener";
+    private static final String MC_POTION = "net/minecraft/potion/Potion";
+    private static final String MC_POTION_EFFECT = "net/minecraft/potion/PotionEffect";
     private static final String MC_ABSTRACT_RESOURCE_PACK = "net/minecraft/client/resources/AbstractResourcePack";
     private static final String MC_IMETADATA_SERIALIZER = "net/minecraft/client/resources/data/IMetadataSerializer";
     private static final String MC_IMETADATA_SECTION = "net/minecraft/client/resources/data/IMetadataSection";
@@ -402,6 +406,12 @@ public final class MinecraftAdapter17 implements
     private volatile boolean worldSaveBookkeepingDone;
     private volatile boolean defaultResourcePackInjected;
     private volatile boolean resourcePackLoadedInReload;
+    private volatile Object registeredReloadListenerRm;
+    private volatile boolean registeringReloadListener;
+    private final List<Object> registeredCreativeItems = new ArrayList<Object>();
+    private boolean inRegisterContentBatch;
+    private boolean creativeTabsDirty;
+    private volatile Object creativeTabsSyncedWorld;
     private volatile boolean portChangeListenerInstalled;
     private volatile Path lastLoadedWorldDir;
     private volatile long lastLoadedMcntHash;
@@ -457,6 +467,7 @@ public final class MinecraftAdapter17 implements
     private volatile int lastFrameFog;
     private long lastFrameNs;
     private long lastWorldFrame;
+    private long lastShaderEnvFrame;
     private long frameSeq;
     private long lastKeyEventNanos = Long.MIN_VALUE;
     private int lastKeyEventKey = -1;
@@ -740,6 +751,9 @@ public final class MinecraftAdapter17 implements
         virtualResourcePackBackedBy = null;
         defaultResourcePackInjected = false;
         resourcePackLoadedInReload = false;
+        registeredReloadListenerRm = null;
+        registeringReloadListener = false;
+        creativeTabsSyncedWorld = null;
         clientThread = null;
         pendingClientOutFlags.set(0);
         marrowScreenOpen = false;
@@ -814,13 +828,16 @@ public final class MinecraftAdapter17 implements
         // Ensure VirtualPackV2 IResourcePack is installed in Minecraft.defaultResourcePacks.
         syncVirtualPackNamespaces();
         injectDefaultResourcePacks(mcInst);
-        if (!resourcePackLoadedInReload && virtualResourcePackProxy != null
-            && sh.mcResourceManager != null && sh.rmReloadResourcePack != null) {
-            Object rm = readObjField(sh.mcResourceManager, mcInst);
-            if (rm != null) {
+        Object initRm = sh.mcResourceManager != null ? readObjField(sh.mcResourceManager, mcInst) : null;
+        if (initRm != null) {
+            ensureReloadListenerRegistered(initRm, cl);
+            if (!resourcePackLoadedInReload && virtualResourcePackProxy != null
+                && sh.rmReloadResourcePack != null) {
                 try {
-                    sh.rmReloadResourcePack.invoke(rm, virtualResourcePackProxy);
+                    sh.rmReloadResourcePack.invoke(initRm, virtualResourcePackProxy);
                     resourcePackLoadedInReload = true;
+                    creativeTabsSyncedWorld = null;
+                    rt.endResourceReload();
                 } catch (Throwable t) {
                     reportInvokeErrorOnce("rmReloadResourcePack", t);
                 }
@@ -853,6 +870,7 @@ public final class MinecraftAdapter17 implements
         if (rt.isAgentEnabled()) {
             disablePauseOnLostFocus();
         }
+        maybePopulateCreativeTabsOnTick(mcInst);
         if (!rt.isInitialized()) {
             return;
         }
@@ -884,6 +902,7 @@ public final class MinecraftAdapter17 implements
         marrowScreenId = 0;
         activeScreenId = 0;
         cursorScreenShown = false;
+        creativeTabsSyncedWorld = null;
     }
 
     @Override
@@ -924,7 +943,9 @@ public final class MinecraftAdapter17 implements
         if (pt >= 0.0f) {
             rt.renderFrameSync().setPartialTick(pt);
         }
-        extractTarget(mcInst != null ? mcInst : mc, null);
+        Object activeMc = mcInst != null ? mcInst : mc;
+        extractTarget(activeMc, null);
+        syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
         // HostCoreRuntime.onFrameBegin resets the per-frame wheel latch, flushes input/render,
         // dispatches HOOK_FRAME_BEGIN, syncs client outputs, and drains client commands
         // without calling backend.pollControl.
@@ -1050,6 +1071,7 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public void onReloadResources(Object resourceManager, Object packList) {
+        creativeTabsSyncedWorld = null;
         rt.beginResourceReload();
         try {
             ClassLoader cl = loader;
@@ -1059,6 +1081,9 @@ public final class MinecraftAdapter17 implements
             }
             if (cl != null) {
                 ensureHandles(cl);
+            }
+            if (resourceManager != null) {
+                ensureReloadListenerRegistered(resourceManager, cl);
             }
             syncVirtualPackNamespaces();
             Object proxy = buildResourcePackProxy(cl);
@@ -1072,6 +1097,63 @@ public final class MinecraftAdapter17 implements
             }
         } finally {
             rt.endResourceReload();
+        }
+    }
+
+    private void ensureReloadListenerRegistered(Object resourceManager, ClassLoader cl) {
+        if (resourceManager == null || registeredReloadListenerRm == resourceManager) {
+            return;
+        }
+        SymHandles sh = this.h;
+        if (sh == null || sh.clsReloadListener == null || !sh.clsReloadListener.isInterface()
+            || sh.rmRegisterReloadListener == null) {
+            return;
+        }
+        if (sh.rmRegisterReloadListener.type().parameterCount() < 1
+            || !sh.rmRegisterReloadListener.type().parameterType(0).isInstance(resourceManager)) {
+            return;
+        }
+        ClassLoader proxyCl = sh.clsReloadListener.getClassLoader();
+        if (proxyCl == null) {
+            proxyCl = cl != null ? cl : MinecraftAdapter17.class.getClassLoader();
+        }
+        registeredReloadListenerRm = resourceManager;
+        try {
+            Object listener = Proxy.newProxyInstance(
+                proxyCl,
+                new Class<?>[] { sh.clsReloadListener },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if (method.getDeclaringClass() == Object.class) {
+                            String name = method.getName();
+                            if ("toString".equals(name)) {
+                                return "MarrowReloadListener17";
+                            }
+                            if ("hashCode".equals(name)) {
+                                return Integer.valueOf(System.identityHashCode(proxy));
+                            }
+                            if ("equals".equals(name)) {
+                                return Boolean.valueOf(args != null && args.length == 1 && proxy == args[0]);
+                            }
+                            return null;
+                        }
+                        if (!registeringReloadListener && method.getParameterCount() == 1
+                            && method.getReturnType() == void.class) {
+                            creativeTabsSyncedWorld = null;
+                            rt.endResourceReload();
+                        }
+                        return null;
+                    }
+                });
+            registeringReloadListener = true;
+            try {
+                sh.rmRegisterReloadListener.invoke(resourceManager, listener);
+            } finally {
+                registeringReloadListener = false;
+            }
+        } catch (Throwable t) {
+            reportInvokeErrorOnce("rmRegisterReloadListener", t);
         }
     }
 
@@ -1661,6 +1743,169 @@ public final class MinecraftAdapter17 implements
             }
             syncHeldItem(player, null);
         }
+        if (player != null) {
+            syncShaderEnvironmentForWorld(world, player, view, inst, pt, worldTime, h.worldGetTime != null);
+        }
+    }
+
+    private void syncShaderEnvironment(Object mcInst, float pt) {
+        if (mcInst == null || (frameSeq != 0L && lastShaderEnvFrame == frameSeq)) {
+            return;
+        }
+        SymHandles sh = this.h;
+        if (sh == null) {
+            return;
+        }
+        Object world = readObjField(sh.mcTheWorld, mcInst);
+        Object player = readObjField(sh.mcThePlayer, mcInst);
+        if (world == null || player == null) {
+            return;
+        }
+        Object view = readObjField(sh.mcRenderViewEntity, mcInst);
+        boolean hasWorldTime = sh.worldGetTime != null;
+        long worldTime = hasWorldTime ? invokeLong0(sh.worldGetTime, world, 0L) : 0L;
+        syncShaderEnvironmentForWorld(world, player, view, mcInst, pt, worldTime, hasWorldTime);
+    }
+
+    private void syncShaderEnvironmentForWorld(
+        Object world, Object player, Object view, Object mcInst, float pt, long worldTime, boolean hasWorldTime
+    ) {
+        if (frameSeq != 0L && lastShaderEnvFrame == frameSeq) {
+            return;
+        }
+        lastShaderEnvFrame = frameSeq;
+        SymHandles sh = this.h;
+        if (sh == null) {
+            return;
+        }
+        OffHeapRegion frame = rt.hostFrame();
+        float clampedPt = Float.isFinite(pt) ? Math.max(0.0f, Math.min(1.0f, pt)) : 0.0f;
+
+        if (sh.worldGetCelestialAngleRad != null) {
+            float rad = invokeFloat1(sh.worldGetCelestialAngleRad, world, clampedPt, Float.NaN);
+            if (Float.isFinite(rad)) {
+                frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, rad);
+            }
+        } else if (sh.worldGetCelestialAngle != null) {
+            float frac = invokeFloat1(sh.worldGetCelestialAngle, world, clampedPt, Float.NaN);
+            if (Float.isFinite(frac)) {
+                frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, (float) (frac * (Math.PI * 2.0d)));
+            }
+        } else if (hasWorldTime) {
+            frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, computeSunAngleRad(worldTime, clampedPt));
+        }
+
+        Object cam = view != null ? view : player;
+        if (cam != null && sh.worldGetChunkFromChunkCoords != null
+            && (sh.chunkGetStorageArrays != null || sh.chunkStorageArrays != null)
+            && sh.entPosX != null && sh.entPosY != null && sh.entPosZ != null) {
+            try {
+                double ex = sh.entPrevX != null
+                    ? lerp(readDoubleField(sh.entPrevX, cam, 0.0d), readDoubleField(sh.entPosX, cam, 0.0d), clampedPt)
+                    : readDoubleField(sh.entPosX, cam, 0.0d);
+                double ey = sh.entPrevY != null
+                    ? lerp(readDoubleField(sh.entPrevY, cam, 0.0d), readDoubleField(sh.entPosY, cam, 0.0d), clampedPt)
+                    : readDoubleField(sh.entPosY, cam, 0.0d);
+                double ez = sh.entPrevZ != null
+                    ? lerp(readDoubleField(sh.entPrevZ, cam, 0.0d), readDoubleField(sh.entPosZ, cam, 0.0d), clampedPt)
+                    : readDoubleField(sh.entPosZ, cam, 0.0d);
+                int bx = (int) Math.floor(ex);
+                int by = (int) Math.floor(ey);
+                int bz = (int) Math.floor(ez);
+                int blk = 0;
+                int sky = 0;
+                boolean hasSky = !worldHasNoSky(sh, world);
+                if (by >= 256) {
+                    sky = hasSky ? 15 : 0;
+                } else if (by >= 0) {
+                    Object chunk = sh.worldGetChunkFromChunkCoords.invoke(world, bx >> 4, bz >> 4);
+                    if (chunk != null) {
+                        Object[] sections = readChunkStorageArrays(sh, chunk);
+                        int sy = by >> 4;
+                        Object ebs = (sections != null && sy < sections.length) ? sections[sy] : null;
+                        if (ebs != null && readEbsSectionY(sh, ebs, sy) != sy) {
+                            ebs = null;
+                            for (int i = 0; i < sections.length; i++) {
+                                if (sections[i] != null && readEbsSectionY(sh, sections[i], i) == sy) {
+                                    ebs = sections[i];
+                                    break;
+                                }
+                            }
+                        }
+                        if (ebs == null) {
+                            sky = hasSky ? 15 : 0;
+                        } else {
+                            byte[] blkArr = readNibbleBytes(sh, readEbsBlockLight(sh, ebs));
+                            byte[] skyArr = hasSky ? readNibbleBytes(sh, readEbsSkyLight(sh, ebs)) : null;
+                            int lx = bx & 15;
+                            int ly = by & 15;
+                            int lz = bz & 15;
+                            blk = blkArr != null ? sampleNibble17(blkArr, lx, ly, lz) : 0;
+                            sky = hasSky ? (skyArr != null ? sampleNibble17(skyArr, lx, ly, lz) : 15) : 0;
+                        }
+                    }
+                }
+                // OptiFine/Iris eyeBrightness lightmap scale: 0..15 -> 0..240 (level << 4).
+                frame.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, clampLight15(blk) << 4);
+                frame.putInt(HostAbi.HF_EYE_SKY_LIGHT, clampLight15(sky) << 4);
+            } catch (Throwable t) {
+                reportInvokeErrorOnce("syncEyeLight17", t);
+            }
+        }
+
+        float nightVision = 0.0f;
+        if (sh.potionNightVisionGet != null && sh.livingIsPotionActive != null) {
+            Object nvPotion = readStaticObj(sh.potionNightVisionGet);
+            if (nvPotion != null && invokeBool1(sh.livingIsPotionActive, player, nvPotion)) {
+                nightVision = 1.0f;
+                Object er = mcInst != null ? readObjField(sh.mcEntityRenderer, mcInst) : null;
+                if (er != null && sh.erGetNightVisionBrightness != null) {
+                    try {
+                        Object val = sh.erGetNightVisionBrightness.invoke(er, player, clampedPt);
+                        if (val instanceof Number) {
+                            float f = ((Number) val).floatValue();
+                            if (Float.isFinite(f)) {
+                                nightVision = Math.max(0.0f, Math.min(1.0f, f));
+                            }
+                        }
+                    } catch (Throwable t) {
+                        reportInvokeErrorOnce("erGetNightVisionBrightness", t);
+                    }
+                } else if (sh.livingGetActivePotionEffect != null && sh.potionEffectGetDuration != null) {
+                    Object eff = invokeObj1(sh.livingGetActivePotionEffect, player, nvPotion);
+                    if (eff != null) {
+                        int dur = invokeInt0(sh.potionEffectGetDuration, eff, 201);
+                        nightVision = nightVisionFromDuration(dur, clampedPt);
+                    }
+                }
+            }
+        }
+        frame.putFloat(HostAbi.HF_NIGHT_VISION, nightVision);
+    }
+
+    private static float computeSunAngleRad(long worldTimeTicks, float partialTick) {
+        double d0 = (((double) worldTimeTicks + partialTick) / 24000.0d) - 0.25d;
+        double d = d0 - Math.floor(d0);
+        double e = 0.5d - Math.cos(d * Math.PI) * 0.5d;
+        return (float) (((d * 2.0d + e) / 3.0d) * (Math.PI * 2.0d));
+    }
+
+    private static float nightVisionFromDuration(int duration, float partialTick) {
+        if (duration < 0 || duration > 200) {
+            return 1.0f;
+        }
+        float v = 0.7f + (float) Math.sin(((double) duration - partialTick) * Math.PI * 0.2d) * 0.3f;
+        return Math.max(0.0f, Math.min(1.0f, v));
+    }
+
+    private static int sampleNibble17(byte[] data, int x, int y, int z) {
+        int idx = (y << 8) | (z << 4) | x;
+        int b = data[idx >> 1] & 0xFF;
+        return ((idx & 1) == 0) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+    }
+
+    private static int clampLight15(int v) {
+        return v < 0 ? 0 : (v > 15 ? 15 : v);
     }
 
     private int readEyeInWater(Object entity) {
@@ -2293,6 +2538,7 @@ public final class MinecraftAdapter17 implements
      * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
      * and clearing held movement and attack keys when opening.
      */
+    @Override
     public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
         if (open) {
             marrowScreenOpen = true;
@@ -4151,8 +4397,17 @@ public final class MinecraftAdapter17 implements
     @Override
     public synchronized void onRegisterContent(int tag) {
         ClassLoader cl = this.loader != null ? this.loader : Thread.currentThread().getContextClassLoader();
-        onRegisterBlocks(cl);
-        onRegisterItems(cl);
+        boolean prevBatch = inRegisterContentBatch;
+        inRegisterContentBatch = true;
+        try {
+            onRegisterBlocks(cl);
+            onRegisterItems(cl);
+        } finally {
+            inRegisterContentBatch = prevBatch;
+        }
+        if (!inRegisterContentBatch && creativeTabsDirty) {
+            populateCreativeTabs(this.loader != null ? this.loader : cl);
+        }
     }
 
     @Override
@@ -4234,6 +4489,7 @@ public final class MinecraftAdapter17 implements
                 map.bindBlock(e.defId, numId, blk);
                 blockBindings.put(Integer.valueOf(e.defId), new RegisteredBinding(e.defId, norm, numId, blk));
                 blockObjToDefId.put(blk, Integer.valueOf(e.defId));
+                recordCreativeItem(blk);
                 registeredBlockCount++;
             }
             blocksRegistered = true;
@@ -4243,6 +4499,9 @@ public final class MinecraftAdapter17 implements
                     "MC17_BLOCKS_REGISTERED",
                     "Registered " + registeredBlockCount + " proxy blocks (factory=" + proxyBlockUsesFactory
                         + " tileMapped=" + tileEntityMapped + ")");
+            }
+            if (!inRegisterContentBatch && creativeTabsDirty) {
+                populateCreativeTabs(use);
             }
         } catch (Throwable t) {
             reportInvokeError("onRegisterBlocks", t);
@@ -4383,6 +4642,7 @@ public final class MinecraftAdapter17 implements
                                 Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, bi));
                             itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), bi);
                             itemObjToName.put(bi, b.name);
+                            recordCreativeItem(bi);
                             registeredItemCount++;
                         } catch (Throwable t) {
                             if (t instanceof VirtualMachineError) {
@@ -4497,6 +4757,7 @@ public final class MinecraftAdapter17 implements
                         sh.regAddObject.invoke(itemReg, numId, norm, obj);
                         used.add(Integer.valueOf(numId));
                         registerItemBinding(it.defId, norm, numId, obj);
+                        recordCreativeItem(obj);
                         registeredItemCount++;
                     }
                 }
@@ -4512,6 +4773,67 @@ public final class MinecraftAdapter17 implements
             ensureDedicatedServerInitialized(serverRef);
         }
         applyServerOut(rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT));
+        if (!inRegisterContentBatch && creativeTabsDirty) {
+            populateCreativeTabs(use);
+        }
+    }
+
+    private void recordCreativeItem(Object itemOrBlock) {
+        if (itemOrBlock == null) {
+            return;
+        }
+        synchronized (registeredCreativeItems) {
+            registeredCreativeItems.add(itemOrBlock);
+            creativeTabsDirty = true;
+            creativeTabsSyncedWorld = null;
+        }
+    }
+
+    private void populateCreativeTabs(ClassLoader cl) {
+        List<Object> snapshot;
+        synchronized (registeredCreativeItems) {
+            creativeTabsDirty = false;
+            if (registeredCreativeItems.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<Object>(registeredCreativeItems);
+        }
+        SymbolTable syms = rt.symbolTable();
+        if (syms == null) {
+            return;
+        }
+        try {
+            if (cl != null) {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_1_7_10, syms, snapshot, rt.diagnostics(), cl);
+            } else {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_1_7_10, syms, snapshot, rt.diagnostics());
+            }
+        } catch (Throwable t) {
+            reportInvokeErrorOnce("CreativeTabBridge.populateCreativeTabs", t);
+        }
+    }
+
+    private void maybePopulateCreativeTabsOnTick(Object mcInst) {
+        if (mcInst == null || rt.isDedicatedServer()) {
+            return;
+        }
+        SymHandles sh = this.h;
+        if (sh == null || sh.mcTheWorld == null || sh.mcThePlayer == null) {
+            return;
+        }
+        Object world = readObjField(sh.mcTheWorld, mcInst);
+        if (world == null) {
+            creativeTabsSyncedWorld = null;
+            return;
+        }
+        if (creativeTabsSyncedWorld == world) {
+            return;
+        }
+        if (readObjField(sh.mcThePlayer, mcInst) == null) {
+            return;
+        }
+        creativeTabsSyncedWorld = world;
+        populateCreativeTabs(mcInst.getClass().getClassLoader());
     }
 
     private static Object chooseCreativeTab17(SymHandles sh, ItemDef88 it) {
@@ -6806,7 +7128,7 @@ public final class MinecraftAdapter17 implements
 
         Class<?> clsBlock, clsItemStack, clsMaterial, clsArmorMaterial;
         Class<?> clsTileEntity, clsIInventory, clsISidedInventory;
-        Class<?> clsIResourcePack, clsResourceLocation, clsMetadataSerializer;
+        Class<?> clsIResourcePack, clsReloadListener, clsResourceLocation, clsMetadataSerializer;
         Object matRock, matGlass, matWater, matLava, tabBlock, tabMisc, tabTools, tabCombat;
 
         MethodHandle mcDisplayWidth, mcDisplayHeight, mcTheWorld, mcThePlayer, mcRenderViewEntity;
@@ -6814,7 +7136,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle mcInGameHasFocus, mcTextureMapBlocks, mcDefaultResourcePacks, mcResourceManager;
         MethodHandle mcShutdown, mcSetFocus, mcSetNoFocus, mcDisplayScreen, mcClickMouse, mcRightClick;
         MethodHandle mcGetIntegratedServer, mcGetMinecraft, mcTheMinecraft;
-        MethodHandle rgMarkRangeForUpdate, rmReloadResourcePack;
+        MethodHandle rgMarkRangeForUpdate, rmReloadResourcePack, rmRegisterReloadListener;
         MethodHandle resLocGetDomain, resLocGetPath, absPackReadMetadata;
         String packMtdGetInputStream, packMtdResourceExists, packMtdGetResourceDomains;
         String packMtdGetPackMetadata, packMtdGetPackImage, packMtdGetPackName;
@@ -6822,6 +7144,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle timerPartialTick;
         MethodHandle fboWidth, fboHeight, fboUseDepth, fboId, fboColor, fboDepth;
         MethodHandle erFogRGet, erFogGGet, erFogBGet, erFogRSet, erFogGSet, erFogBSet, erLightmapTexture;
+        MethodHandle erGetNightVisionBrightness;
         MethodHandle texGetGlId, texGlIdField;
 
         MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance;
@@ -6842,6 +7165,7 @@ public final class MinecraftAdapter17 implements
 
         MethodHandle worldProvider, providerDimId, providerHasNoSky, worldIsRemote;
         MethodHandle worldGetBlock, worldSetBlock, worldGetTime, worldGetRain, worldGetThunder;
+        MethodHandle worldGetCelestialAngleRad, worldGetCelestialAngle;
         MethodHandle worldGetTileEntity, worldGetChunkFromChunkCoords;
         MethodHandle worldGetSaveHandler, worldSaveHandlerField, saveHandlerGetWorldDir;
         MethodHandle chunkWorldObj, chunkX, chunkZ, chunkGetStorageArrays, chunkStorageArrays;
@@ -6864,6 +7188,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle entYawSet, entPitchSet, entPrevYawSet, entPrevPitchSet;
         MethodHandle entGetEntityId, entIsSneaking, entGetUniqueId, entIsInsideMaterial;
         MethodHandle livingGetHealth, livingSetYawHead, livingGetHeldItem;
+        MethodHandle potionNightVisionGet, livingIsPotionActive, livingGetActivePotionEffect, potionEffectGetDuration;
         MethodHandle playerInventory, playerCapabilities, playerGetEquipped, playerGetFoodStats;
         MethodHandle playerGetGameProfile, playerGetName, playerDropItem;
         MethodHandle playerInvContainer, playerOpenContainer, containerDetectChanges;
@@ -6904,6 +7229,7 @@ public final class MinecraftAdapter17 implements
             clsIInventory = loadMappedClass(cl, MC_IINVENTORY, false);
             clsISidedInventory = loadMappedOrFallbackClass(cl, MC_ISIDED_INVENTORY, bsyms.sidedInventory17);
             clsIResourcePack = loadMappedClass(cl, MC_IRESOURCE_PACK, false);
+            clsReloadListener = loadMappedClass(cl, MC_IRESOURCE_MANAGER_RELOAD_LISTENER, false);
             clsResourceLocation = loadMappedClass(cl, MC_RESOURCE_LOCATION, false);
             clsMetadataSerializer = loadMappedClass(cl, MC_IMETADATA_SERIALIZER, false);
             matRock = readStaticMapped(cl, MC_MATERIAL, "rock");
@@ -6946,6 +7272,9 @@ public final class MinecraftAdapter17 implements
             rmReloadResourcePack = method(
                 cl, MC_SIMPLE_RELOADABLE_RESOURCE_MANAGER, "reloadResourcePack",
                 "(L" + MC_IRESOURCE_PACK + ";)V", false);
+            rmRegisterReloadListener = method(
+                cl, MC_SIMPLE_RELOADABLE_RESOURCE_MANAGER, "registerReloadListener",
+                "(L" + MC_IRESOURCE_MANAGER_RELOAD_LISTENER + ";)V", false);
             resLocGetDomain = method(cl, MC_RESOURCE_LOCATION, "getResourceDomain", "()Ljava/lang/String;", false);
             resLocGetPath = method(cl, MC_RESOURCE_LOCATION, "getResourcePath", "()Ljava/lang/String;", false);
             absPackReadMetadata = method(
@@ -6979,6 +7308,9 @@ public final class MinecraftAdapter17 implements
             erFogGSet = fieldSet(cl, MC_ENTITY_RENDERER, "fogColorGreen", false);
             erFogBSet = fieldSet(cl, MC_ENTITY_RENDERER, "fogColorBlue", false);
             erLightmapTexture = fieldGet(cl, MC_ENTITY_RENDERER, "lightmapTexture", false);
+            erGetNightVisionBrightness = method(
+                cl, MC_ENTITY_RENDERER, "getNightVisionBrightness",
+                "(L" + MC_ENTITY_PLAYER + ";F)F", false);
 
             texGetGlId = firstNonNull(
                 method(cl, MC_ABSTRACT_TEXTURE, "getGlTextureId", "()I", false),
@@ -7049,6 +7381,8 @@ public final class MinecraftAdapter17 implements
             worldGetTime = method(cl, MC_WORLD, "getWorldTime", "()J", false);
             worldGetRain = method(cl, MC_WORLD, "getRainStrength", "(F)F", false);
             worldGetThunder = method(cl, MC_WORLD, "getWeightedThunderStrength", "(F)F", false);
+            worldGetCelestialAngleRad = method(cl, MC_WORLD, "getCelestialAngleRadians", "(F)F", false);
+            worldGetCelestialAngle = method(cl, MC_WORLD, "getCelestialAngle", "(F)F", false);
             worldGetTileEntity = method(cl, MC_WORLD, "getTileEntity", "(III)L" + MC_TILE_ENTITY + ";", false);
             worldGetChunkFromChunkCoords = method(
                 cl, MC_WORLD, "getChunkFromChunkCoords", "(II)L" + MC_CHUNK + ";", false);
@@ -7164,6 +7498,11 @@ public final class MinecraftAdapter17 implements
             livingGetHealth = method(cl, MC_ENTITY_LIVING, "getHealth", "()F", false);
             livingSetYawHead = method(cl, MC_ENTITY_LIVING, "setRotationYawHead", "(F)V", false);
             livingGetHeldItem = method(cl, MC_ENTITY_LIVING, "getHeldItem", "()L" + MC_ITEM_STACK + ";", false);
+            potionNightVisionGet = fieldGet(cl, MC_POTION, "nightVision", true);
+            livingIsPotionActive = method(cl, MC_ENTITY_LIVING, "isPotionActive", "(L" + MC_POTION + ";)Z", false);
+            livingGetActivePotionEffect = method(
+                cl, MC_ENTITY_LIVING, "getActivePotionEffect", "(L" + MC_POTION + ";)L" + MC_POTION_EFFECT + ";", false);
+            potionEffectGetDuration = method(cl, MC_POTION_EFFECT, "getDuration", "()I", false);
 
             playerInventory = fieldGet(cl, MC_ENTITY_PLAYER, "inventory", false);
             playerCapabilities = fieldGet(cl, MC_ENTITY_PLAYER, "capabilities", false);

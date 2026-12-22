@@ -206,7 +206,9 @@ public final class MinecraftAdapter26
     private volatile boolean atlasDirty = true;
     private volatile boolean loggedAtlasNotReady;
     private volatile boolean loggedLightmapNotReady;
+    private static final double DEFAULT_PLAYER_EYE_HEIGHT = 1.62d;
     private volatile boolean splashDone;
+    private volatile boolean reloadOverlayActive;
     private volatile boolean quitRequested;
     private volatile long windowHandle;
     private volatile boolean marrowScreenOpen;
@@ -451,6 +453,13 @@ public final class MinecraftAdapter26
     private final long[] keyBitmapWords = new long[8];
     private int mouseButtonsMask;
     private boolean clientInitDone;
+    private long shaderEnvFrameSeq;
+    private long lastShaderEnvFrame;
+    private int lastEyeBx = Integer.MIN_VALUE;
+    private int lastEyeBy = Integer.MIN_VALUE;
+    private int lastEyeBz = Integer.MIN_VALUE;
+    private Object cachedEyeBlockPos;
+    private ClassLoader cachedEyeBlockPosLoader;
 
     // Server-thread scratch buffers and tracking tables.
     private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
@@ -500,6 +509,9 @@ public final class MinecraftAdapter26
     private final ConcurrentHashMap<Integer, Object> hostPatchByMetaId = new ConcurrentHashMap<Integer, Object>();
     private final Map<Object, Integer> metaIdByHostPatch =
         Collections.synchronizedMap(new IdentityHashMap<Object, Integer>());
+    private final List<Object> registeredCreativeItems = new ArrayList<Object>();
+    private boolean creativeTabsDirty;
+    private volatile Object creativeTabsSyncedConn;
     private volatile boolean registriesBootstrapped;
     private volatile boolean contentListenerFired;
     private volatile boolean loggedPossibleStatesMissing;
@@ -574,6 +586,10 @@ public final class MinecraftAdapter26
         }
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        reloadOverlayActive = false;
+        creativeTabsSyncedConn = null;
+        cachedEyeBlockPos = null;
+        cachedEyeBlockPosLoader = null;
         quitRequested = false;
         if (MarrowBridge.dispatcher == this) {
             MarrowBridge.dispatcher = previousDispatcher;
@@ -1557,9 +1573,11 @@ public final class MinecraftAdapter26
         long now = System.nanoTime();
         float dt = lastFrameNs == 0L ? 0.0f : (float) ((now - lastFrameNs) * 1.0e-9d);
         lastFrameNs = now;
+        shaderEnvFrameSeq++;
         runtime.hostFrame().putFloat(HostAbi.HF_DT_SEC, dt);
         if (mc != null) {
             extractViewportAndTargets(mc);
+            extractShaderEnvironment(mc);
         }
         int out = runtime.onFrameBegin(mc);
         applyClientControlOutputs(mc, out);
@@ -1574,8 +1592,10 @@ public final class MinecraftAdapter26
         if (mc != null) {
             this.minecraftInstance = mc;
             ClientHandles ch = ensureClientHandles(mc);
-            if (ch != null && !splashDone && ch.mcScreen != null) {
-                checkSplashDone(ch, mc, ch.mcScreen.invokeExact(mc));
+            if (ch != null) {
+                Object screen = (!splashDone && ch.mcScreen != null) ? ch.mcScreen.invokeExact(mc) : null;
+                pollResourceReloadAndSplash(ch, mc, screen);
+                maybePopulateCreativeTabsOnTick(ch, mc);
             }
             extractClientPlayerState(mc);
         }
@@ -1648,6 +1668,10 @@ public final class MinecraftAdapter26
         quitRequested = true;
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        reloadOverlayActive = false;
+        creativeTabsSyncedConn = null;
+        cachedEyeBlockPos = null;
+        cachedEyeBlockPosLoader = null;
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         runtime.shutdown();
@@ -1657,9 +1681,12 @@ public final class MinecraftAdapter26
         if (mc != null) {
             this.minecraftInstance = mc;
         }
-        if (level == null && marrowScreenOpen) {
-            marrowScreenOpen = false;
-            marrowScreenId = 0;
+        if (level == null) {
+            creativeTabsSyncedConn = null;
+            if (marrowScreenOpen) {
+                marrowScreenOpen = false;
+                marrowScreenId = 0;
+            }
         }
         atlasDirty = true;
         ClientLevelListener listener = clientLevelListener;
@@ -2010,6 +2037,7 @@ public final class MinecraftAdapter26
 
     private void handleModelApplyTail() throws Throwable {
         atlasDirty = true;
+        creativeTabsSyncedConn = null;
         runtime.endResourceReload();
         Object mc = minecraftInstance;
         if (mc != null) {
@@ -2365,6 +2393,9 @@ public final class MinecraftAdapter26
             ensureServerRuntimeInit();
         }
         runtime.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        if (creativeTabsDirty) {
+            populateCreativeTabs(cl != null ? cl : resolveGameClassLoader());
+        }
     }
 
     private ClassLoader resolveGameClassLoader() {
@@ -2926,6 +2957,7 @@ public final class MinecraftAdapter26
                         registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
                     }
                     registeredItemsById.put(it.id, item);
+                    recordCreativeItem(item);
                     long ih = Xxh64.hash(it.id);
                     itemByHash.put(Long.valueOf(ih), item);
                     itemHashCache.put(item, Long.valueOf(ih));
@@ -2954,6 +2986,67 @@ public final class MinecraftAdapter26
             }
             diag.error("AD26_CONTENT_REG_FAIL", "Content registration failed: " + t);
             return false;
+        }
+    }
+
+    private void recordCreativeItem(Object item) {
+        if (item == null) {
+            return;
+        }
+        synchronized (registeredCreativeItems) {
+            registeredCreativeItems.add(item);
+            creativeTabsDirty = true;
+            creativeTabsSyncedConn = null;
+        }
+    }
+
+    private void populateCreativeTabs(ClassLoader cl) {
+        List<Object> snapshot;
+        synchronized (registeredCreativeItems) {
+            creativeTabsDirty = false;
+            if (registeredCreativeItems.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<Object>(registeredCreativeItems);
+        }
+        SymbolTable syms = runtime.symbolTable();
+        if (syms == null) {
+            return;
+        }
+        try {
+            if (cl != null) {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_26_1_2, syms, snapshot, runtime.diagnostics(), cl);
+            } else {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_26_1_2, syms, snapshot, runtime.diagnostics());
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_CREATIVE_TAB_ERR", "CreativeTabBridge failed: " + t.getMessage());
+        }
+    }
+
+    private void maybePopulateCreativeTabsOnTick(ClientHandles ch, Object mc) {
+        if (mc == null || ch == null || ch.mcGetConnection == null || runtime.isDedicatedServer()) {
+            return;
+        }
+        try {
+            Object conn = ch.mcGetConnection.invokeExact(mc);
+            if (conn == null) {
+                creativeTabsSyncedConn = null;
+                return;
+            }
+            if (creativeTabsSyncedConn == conn) {
+                return;
+            }
+            creativeTabsSyncedConn = conn;
+            populateCreativeTabs(mc.getClass().getClassLoader());
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_CREATIVE_CONN_ERR", "Failed reading client connection for Creative tabs: " + t.getMessage());
         }
     }
 
@@ -3784,6 +3877,7 @@ public final class MinecraftAdapter26
      * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
      * and clearing held movement and attack keys.
      */
+    @Override
     public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
         if (open) {
             marrowScreenOpen = true;
@@ -4318,13 +4412,12 @@ public final class MinecraftAdapter26
                 frame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, depId);
             }
         }
+        Object screen = null;
         if (ch.mcScreen != null) {
-            Object screen = ch.mcScreen.invokeExact(mc);
+            screen = ch.mcScreen.invokeExact(mc);
             frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, screen != null ? 1 : 0);
-            if (!splashDone) {
-                checkSplashDone(ch, mc, screen);
-            }
         }
+        pollResourceReloadAndSplash(ch, mc, screen);
         if (ch.mcMouseHandler != null && ch.mouseIsGrabbed != null) {
             Object mh = ch.mcMouseHandler.invokeExact(mc);
             if (mh != null) {
@@ -4708,6 +4801,207 @@ public final class MinecraftAdapter26
         if (sh != null) {
             frame.putInt(HostAbi.HF_DIMENSION_ID, resolveDimensionId(sh, level));
         }
+    }
+
+    private void extractShaderEnvironment(Object mc) {
+        if (mc == null || (shaderEnvFrameSeq != 0L && lastShaderEnvFrame == shaderEnvFrameSeq)) {
+            return;
+        }
+        ClientHandles ch = clientHandles;
+        if (ch == null || ch.mcLevel == null || ch.mcPlayer == null) {
+            return;
+        }
+        Object level;
+        Object player;
+        try {
+            level = ch.mcLevel.invokeExact(mc);
+            player = ch.mcPlayer.invokeExact(mc);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_SHADER_ENV_REF_ERR", "Failed reading level/player for shader env: " + t.getMessage());
+            return;
+        }
+        if (level == null || player == null) {
+            return;
+        }
+        lastShaderEnvFrame = shaderEnvFrameSeq;
+        float pt = 0.0f;
+        try {
+            float rawPt = readPartialTickFromMinecraft(mc);
+            if (Float.isFinite(rawPt) && rawPt >= 0.0f) {
+                pt = Math.min(1.0f, rawPt);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("AD26_SHADER_ENV_PT_ERR", "Failed reading partialTick for shader env: " + t.getMessage());
+        }
+
+        ServerHandles sh = serverHandles;
+        if (sh == null) {
+            sh = ensureServerHandles(level);
+        }
+        OffHeapRegion frame = runtime.hostFrame();
+        boolean hasWorldTime = false;
+        long worldTime = 0L;
+        if (sh != null) {
+            try {
+                if (sh.levelGetDefaultClockTime != null) {
+                    worldTime = (long) sh.levelGetDefaultClockTime.invokeExact(level);
+                    hasWorldTime = true;
+                    frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, worldTime);
+                }
+                if (sh.levelGetRainLevel != null) {
+                    frame.putFloat(HostAbi.HF_RAIN_STRENGTH, (float) sh.levelGetRainLevel.invokeExact(level, pt));
+                }
+                if (sh.levelGetThunderLevel != null) {
+                    frame.putFloat(HostAbi.HF_THUNDER_STRENGTH, (float) sh.levelGetThunderLevel.invokeExact(level, pt));
+                }
+                frame.putInt(HostAbi.HF_DIMENSION_ID, resolveDimensionId(sh, level));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("AD26_SHADER_ENV_WORLD_ERR", "Failed reading world env fields: " + t.getMessage());
+            }
+            try {
+                if (sh.levelGetSunAngle != null) {
+                    float rad = (float) sh.levelGetSunAngle.invokeExact(level, pt);
+                    if (Float.isFinite(rad)) {
+                        frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, rad);
+                    }
+                } else if (hasWorldTime) {
+                    frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, computeSunAngleRad(worldTime, pt));
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("AD26_SUN_ANGLE_ERR", "Failed reading sun angle: " + t.getMessage());
+            }
+
+            if (sh.blockPosCtor != null && sh.levelGetLightEngine != null
+                && sh.lightEngineGetLayerListener != null && sh.layerLightGetLightValue != null) {
+                try {
+                    boolean hasEye = false;
+                    double ex = 0.0d;
+                    double ey = 0.0d;
+                    double ez = 0.0d;
+                    if (ch.mcGameRenderer != null && ch.grGetMainCamera != null
+                        && ch.camPosition != null && ch.vec3X != null && ch.vec3Y != null && ch.vec3Z != null) {
+                        Object gr = ch.mcGameRenderer.invokeExact(mc);
+                        Object cam = gr != null ? ch.grGetMainCamera.invokeExact(gr) : null;
+                        Object camPos = cam != null ? ch.camPosition.invokeExact(cam) : null;
+                        if (camPos != null) {
+                            ex = (double) ch.vec3X.invokeExact(camPos);
+                            ey = (double) ch.vec3Y.invokeExact(camPos);
+                            ez = (double) ch.vec3Z.invokeExact(camPos);
+                            hasEye = true;
+                        }
+                    }
+                    if (!hasEye && sh.entityGetX != null && sh.entityGetY != null && sh.entityGetZ != null) {
+                        ex = (double) sh.entityGetX.invokeExact(player);
+                        ey = sh.entityGetEyeY != null
+                            ? (double) sh.entityGetEyeY.invokeExact(player)
+                            : ((double) sh.entityGetY.invokeExact(player) + DEFAULT_PLAYER_EYE_HEIGHT);
+                        ez = (double) sh.entityGetZ.invokeExact(player);
+                        hasEye = true;
+                    }
+                    if (hasEye) {
+                        Object lightEngine = sh.levelGetLightEngine.invokeExact(level);
+                        if (lightEngine != null) {
+                            int bx = (int) Math.floor(ex);
+                            int by = (int) Math.floor(ey);
+                            int bz = (int) Math.floor(ez);
+                            Object pos = cachedEyeBlockPos;
+                            if (pos == null || cachedEyeBlockPosLoader != sh.loader
+                                || bx != lastEyeBx || by != lastEyeBy || bz != lastEyeBz) {
+                                pos = sh.blockPosCtor.invokeExact(bx, by, bz);
+                                cachedEyeBlockPos = pos;
+                                cachedEyeBlockPosLoader = sh.loader;
+                                lastEyeBx = bx;
+                                lastEyeBy = by;
+                                lastEyeBz = bz;
+                            }
+                            if (pos != null) {
+                                int blk = 0;
+                                int sky = 0;
+                                if (sh.lightLayerBlock != null) {
+                                    Object listener = sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerBlock);
+                                    if (listener != null) {
+                                        blk = (int) sh.layerLightGetLightValue.invokeExact(listener, pos);
+                                    }
+                                }
+                                if (sh.lightLayerSky != null) {
+                                    Object listener = sh.lightEngineGetLayerListener.invokeExact(lightEngine, sh.lightLayerSky);
+                                    if (listener != null) {
+                                        sky = (int) sh.layerLightGetLightValue.invokeExact(listener, pos);
+                                    }
+                                }
+                                // OptiFine/Iris eyeBrightness lightmap scale: 0..15 -> 0..240 (level << 4).
+                                frame.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, clampLight15(blk) << 4);
+                                frame.putInt(HostAbi.HF_EYE_SKY_LIGHT, clampLight15(sky) << 4);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logOnceInfo("AD26_EYE_LIGHT_ERR", "Failed reading eye light: " + t.getMessage());
+                }
+            }
+        }
+
+        float nightVision = 0.0f;
+        if (ch.mobEffectsNightVision != null && ch.livingHasEffect != null) {
+            try {
+                Object nvHolder = ch.mobEffectsNightVision.invokeExact();
+                if (nvHolder != null && (boolean) ch.livingHasEffect.invokeExact(player, nvHolder)) {
+                    nightVision = 1.0f;
+                    if (ch.grGetNightVisionScale != null) {
+                        float scale = (float) ch.grGetNightVisionScale.invokeExact(player, pt);
+                        if (Float.isFinite(scale)) {
+                            nightVision = Math.max(0.0f, Math.min(1.0f, scale));
+                        }
+                    } else if (ch.livingGetEffect != null && ch.effectGetDuration != null) {
+                        Object eff = ch.livingGetEffect.invokeExact(player, nvHolder);
+                        if (eff != null) {
+                            int dur = (int) ch.effectGetDuration.invokeExact(eff);
+                            nightVision = nightVisionFromDuration(dur, pt);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("AD26_NIGHT_VISION_ERR", "Failed reading night vision: " + t.getMessage());
+            }
+        }
+        frame.putFloat(HostAbi.HF_NIGHT_VISION, nightVision);
+    }
+
+    private static float computeSunAngleRad(long worldTimeTicks, float partialTick) {
+        double d0 = (((double) worldTimeTicks + partialTick) / 24000.0d) - 0.25d;
+        double d = d0 - Math.floor(d0);
+        double e = 0.5d - Math.cos(d * Math.PI) * 0.5d;
+        return (float) (((d * 2.0d + e) / 3.0d) * (Math.PI * 2.0d));
+    }
+
+    private static float nightVisionFromDuration(int duration, float partialTick) {
+        if (duration < 0 || duration > 200) {
+            return 1.0f;
+        }
+        float v = 0.7f + (float) Math.sin(((double) duration - partialTick) * Math.PI * 0.2d) * 0.3f;
+        return Math.max(0.0f, Math.min(1.0f, v));
+    }
+
+    private static int clampLight15(int v) {
+        return v < 0 ? 0 : (v > 15 ? 15 : v);
     }
 
     private void extractClientPlayerState(Object mc) throws Throwable {
@@ -5649,19 +5943,32 @@ public final class MinecraftAdapter26
         }
     }
 
-    private void checkSplashDone(ClientHandles ch, Object mc, Object screen) {
-        if (splashDone || ch == null || mc == null || screen == null) {
-            return;
-        }
-        if (ch.mcGetOverlay == null && ch.mcOverlay == null) {
+    private void pollResourceReloadAndSplash(ClientHandles ch, Object mc, Object screen) {
+        if (ch == null || mc == null || (ch.mcGetOverlay == null && ch.mcOverlay == null)) {
             return;
         }
         try {
             Object overlay = ch.mcGetOverlay != null ? ch.mcGetOverlay.invokeExact(mc) : ch.mcOverlay.invokeExact(mc);
-            if (overlay == null) {
+            if (overlay != null) {
+                reloadOverlayActive = true;
+                return;
+            }
+            boolean endedReload = false;
+            if (reloadOverlayActive) {
+                reloadOverlayActive = false;
+                creativeTabsSyncedConn = null;
+                runtime.endResourceReload();
+                endedReload = true;
+                diag.info("AD26_RESOURCE_RELOAD_END", "Resource reload completed");
+            }
+            if (!splashDone && screen != null) {
                 splashDone = true;
                 OffHeapRegion frame = runtime.hostFrame();
                 frame.putInt(HostAbi.HF_HOST_FLAGS, frame.getInt(HostAbi.HF_HOST_FLAGS) | HostAbi.HOST_FLAG_SPLASH_DONE);
+                creativeTabsSyncedConn = null;
+                if (!endedReload) {
+                    runtime.endResourceReload();
+                }
                 diag.info("AD26_SPLASH_DONE", "screen=" + screen.getClass().getName());
             }
         } catch (Throwable t) {
@@ -7174,6 +7481,11 @@ public final class MinecraftAdapter26
         final Object fogTypePowderSnow;
 
         final MethodHandle livingGetHealth;
+        final MethodHandle mobEffectsNightVision;
+        final MethodHandle livingHasEffect;
+        final MethodHandle livingGetEffect;
+        final MethodHandle effectGetDuration;
+        final MethodHandle grGetNightVisionScale;
         final MethodHandle playerGetFoodData;
         final MethodHandle foodGetFoodLevel;
 
@@ -7388,6 +7700,17 @@ public final class MinecraftAdapter26
 
             livingGetHealth = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "getHealth", "()F", false, MT_F_O, false);
+            mobEffectsNightVision = bindGetter(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffects",
+                "NIGHT_VISION", true, MT_O_, false);
+            livingHasEffect = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
+                "hasEffect", "(Lnet/minecraft/core/Holder;)Z", false, MT_Z_OO, false);
+            livingGetEffect = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
+                "getEffect", "(Lnet/minecraft/core/Holder;)Lnet/minecraft/world/effect/MobEffectInstance;",
+                false, MT_O_OO, false);
+            effectGetDuration = bindMethod(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffectInstance",
+                "getDuration", "()I", false, MT_I_O, false);
+            grGetNightVisionScale = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_GAME_RENDERER,
+                "getNightVisionScale", "(Lnet/minecraft/world/entity/LivingEntity;F)F", true, MT_F_OF, false);
             playerGetFoodData = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/player/Player",
                 "getFoodData", "()Lnet/minecraft/world/food/FoodData;", false, MT_O_O, false);
             foodGetFoodLevel = bindMethod(sym, cl, pub, diag, "net/minecraft/world/food/FoodData",
@@ -7425,6 +7748,7 @@ public final class MinecraftAdapter26
         final MethodHandle levelSetBlock3;
         final MethodHandle levelRemoveBlock;
         final MethodHandle levelGetDefaultClockTime;
+        final MethodHandle levelGetSunAngle;
         final MethodHandle levelGetRainLevel;
         final MethodHandle levelGetThunderLevel;
         final Object levelKeyOverworld;
@@ -7461,6 +7785,7 @@ public final class MinecraftAdapter26
         final MethodHandle levelGetLightEngine;
         final MethodHandle lightEngineGetLayerListener;
         final MethodHandle layerLightGetDataLayerData;
+        final MethodHandle layerLightGetLightValue;
         final MethodHandle sectionPosOf3;
         final Object lightLayerSky;
         final Object lightLayerBlock;
@@ -7519,6 +7844,7 @@ public final class MinecraftAdapter26
         final MethodHandle entityGetX;
         final MethodHandle entityGetY;
         final MethodHandle entityGetZ;
+        final MethodHandle entityGetEyeY;
         final MethodHandle entityGetYRot;
         final MethodHandle entityGetXRot;
         final MethodHandle entityIsShiftKeyDown;
@@ -7613,6 +7939,8 @@ public final class MinecraftAdapter26
                 "(Lnet/minecraft/core/BlockPos;Z)Z", false, MT_Z_OOZ, false);
             levelGetDefaultClockTime = bindMethod(sym, cl, pub, diag, lvl, "getDefaultClockTime",
                 "()J", false, MT_J_O, false);
+            levelGetSunAngle = bindMethod(sym, cl, pub, diag, lvl, "getSunAngle",
+                "(F)F", false, MT_F_OF, false);
             levelGetRainLevel = bindMethod(sym, cl, pub, diag, lvl, "getRainLevel", "(F)F", false, MT_F_OF, false);
             levelGetThunderLevel = bindMethod(sym, cl, pub, diag, lvl, "getThunderLevel", "(F)F", false, MT_F_OF, false);
             levelKeyOverworld = readStaticOpt(sym, cl, diag, lvl, "OVERWORLD");
@@ -7667,6 +7995,7 @@ public final class MinecraftAdapter26
             entityGetX = bindMethod(sym, cl, pub, diag, ent, "getX", "()D", false, MT_D_O, false);
             entityGetY = bindMethod(sym, cl, pub, diag, ent, "getY", "()D", false, MT_D_O, false);
             entityGetZ = bindMethod(sym, cl, pub, diag, ent, "getZ", "()D", false, MT_D_O, false);
+            entityGetEyeY = bindMethod(sym, cl, pub, diag, ent, "getEyeY", "()D", false, MT_D_O, false);
             entityGetYRot = bindMethod(sym, cl, pub, diag, ent, "getYRot", "()F", false, MT_F_O, false);
             entityGetXRot = bindMethod(sym, cl, pub, diag, ent, "getXRot", "()F", false, MT_F_O, false);
             entityIsShiftKeyDown = bindMethod(sym, cl, pub, diag, ent, "isShiftKeyDown", "()Z", false, MT_Z_O, false);
@@ -7778,6 +8107,8 @@ public final class MinecraftAdapter26
                 "(L" + ll + ";)L" + llel + ";", false, MT_O_OO, false);
             layerLightGetDataLayerData = bindMethod(sym, cl, pub, diag, llel, "getDataLayerData",
                 "(L" + spCls + ";)L" + dl + ";", false, MT_O_OO, false);
+            layerLightGetLightValue = bindMethod(sym, cl, pub, diag, llel, "getLightValue",
+                "(Lnet/minecraft/core/BlockPos;)I", false, MT_I_OO, false);
             sectionPosOf3 = bindMethod(sym, cl, pub, diag, spCls, "of", "(III)L" + spCls + ";", true, MT_O_III, false);
             lightLayerSky = readStaticOpt(sym, cl, diag, ll, "SKY");
             lightLayerBlock = readStaticOpt(sym, cl, diag, ll, "BLOCK");

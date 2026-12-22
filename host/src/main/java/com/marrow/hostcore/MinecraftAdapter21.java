@@ -148,6 +148,14 @@ public final class MinecraftAdapter21
     private static final String MOJANG_COMMAND_SOURCE_STACK = "net/minecraft/commands/CommandSourceStack";
     private static final String MOJANG_CLIENT_PACKET_LISTENER =
         "net/minecraft/client/multiplayer/ClientPacketListener";
+    private static final String MOJANG_HOLDER = "net/minecraft/core/Holder";
+    private static final String MOJANG_MOB_EFFECTS = "net/minecraft/world/effect/MobEffects";
+    private static final String MOJANG_MOB_EFFECT_INSTANCE = "net/minecraft/world/effect/MobEffectInstance";
+    private static final String MOJANG_LEVEL_RESOURCE = "net/minecraft/world/level/storage/LevelResource";
+    private static final String MOJANG_LEVEL_STORAGE_ACCESS =
+        "net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess";
+    private static final String MOJANG_LEVEL_DIRECTORY =
+        "net/minecraft/world/level/storage/LevelStorageSource$LevelDirectory";
     private static final String GAME_PROFILE_INTERNAL = "com/mojang/authlib/GameProfile";
     private static final String[] MOVEMENT_KEY_FIELDS = {
         "keyUp", "keyDown", "keyLeft", "keyRight",
@@ -192,6 +200,11 @@ public final class MinecraftAdapter21
     private static final int RENDER_CUTOUT = 1;
     private static final int RENDER_TRANSLUCENT = 2;
     private static final int MAX_SOUND_VOICES = 64;
+    private static final int DIRTY_DEDUP_SIZE = 2048;
+    private static final int DIRTY_DEDUP_MASK = DIRTY_DEDUP_SIZE - 1;
+    private static final int DIRTY_DEDUP_MAX_LOAD = 1536;
+    private static final long DIRTY_DEDUP_EMPTY = Long.MIN_VALUE;
+    private static final double DEFAULT_PLAYER_EYE_HEIGHT = 1.62d;
     private static final String VIRTUAL_PACK_ID = "marrow:clot";
     private static final String OPAQUE_PATCH_KEY = "marrow:opaque_patch";
 
@@ -266,6 +279,15 @@ public final class MinecraftAdapter21
     private final AtomicInteger chunkIngestGen = new AtomicInteger();
     private final short[] paletteScratch = new short[ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
     private final int[] lightFillScratch = new int[1];
+    private final long[] dirtyDedupKeys = new long[DIRTY_DEDUP_SIZE];
+    private int dirtyDedupCount;
+    private final double[] camPosScratch = new double[3];
+    private int lastEyeBx = Integer.MIN_VALUE;
+    private int lastEyeBy = Integer.MIN_VALUE;
+    private int lastEyeBz = Integer.MIN_VALUE;
+    private Object cachedEyeBlockPos;
+    private ClassLoader cachedEyeBlockPosLoader;
+    private volatile boolean reloadOverlayActive;
 
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<String, Object> registeredBlocksById = new ConcurrentHashMap<String, Object>();
@@ -276,6 +298,9 @@ public final class MinecraftAdapter21
         Collections.synchronizedMap(new IdentityHashMap<Object, Integer>());
     private volatile int registeredBlockCount;
     private volatile int registeredItemCount;
+    private final List<Object> registeredCreativeItems = new ArrayList<Object>();
+    private boolean creativeTabsDirty;
+    private volatile Object creativeTabsSyncedConn;
     private volatile boolean contentRegistered;
     private volatile boolean renderLayersApplied;
     private volatile ProxyBlockFactory.ProxyChildClassLoader proxyClassLoader;
@@ -299,6 +324,7 @@ public final class MinecraftAdapter21
     public MinecraftAdapter21(HostCoreRuntime runtime) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.diag = runtime.diagnostics();
+        Arrays.fill(this.dirtyDedupKeys, DIRTY_DEDUP_EMPTY);
     }
 
     public HostCoreRuntime runtime() { return runtime; }
@@ -391,6 +417,11 @@ public final class MinecraftAdapter21
         Arrays.fill(prevKeys, 0L);
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        reloadOverlayActive = false;
+        creativeTabsSyncedConn = null;
+        cachedEyeBlockPos = null;
+        cachedEyeBlockPosLoader = null;
+        resetDirtySectionDedup();
         if (active == this) {
             active = null;
         }
@@ -525,11 +556,13 @@ public final class MinecraftAdapter21
 
     @Override
     public void onTick(Object mc, int versionTag) {
+        resetDirtySectionDedup();
         if (mc != null) {
             this.minecraftInstance = mc;
             Handles hnd = ensureHandles(mc);
-            if (hnd != null && !splashDone) {
-                checkSplashDone(hnd, mc, readScreen(hnd, mc));
+            if (hnd != null) {
+                pollResourceReloadAndSplash(hnd, mc, !splashDone ? readScreen(hnd, mc) : null);
+                maybePopulateCreativeTabsOnTick(hnd, mc);
             }
         }
         int pending = consumeFrameOut();
@@ -550,6 +583,11 @@ public final class MinecraftAdapter21
         prevBotUse = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        reloadOverlayActive = false;
+        creativeTabsSyncedConn = null;
+        cachedEyeBlockPos = null;
+        cachedEyeBlockPosLoader = null;
+        resetDirtySectionDedup();
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         playersById.clear();
@@ -574,6 +612,7 @@ public final class MinecraftAdapter21
 
     @Override
     public void onFrameBegin(Object mc) {
+        resetDirtySectionDedup();
         if (mc != null) {
             this.minecraftInstance = mc;
         }
@@ -678,9 +717,54 @@ public final class MinecraftAdapter21
     /** Notification fired after {@code LevelRenderer.setSectionDirty(int, int, int)}. */
     public void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {
         dirtySectionEvents++;
+        if (!markDirtySection(sx, sy, sz)) {
+            return;
+        }
         runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
         ingestDirtySection(levelRenderer, sx, sy, sz);
         runtime.dispatchIfActive(HostAbi.HOOK_TERRAIN_REBUILD);
+    }
+
+    private void resetDirtySectionDedup() {
+        synchronized (dirtyDedupKeys) {
+            if (dirtyDedupCount != 0) {
+                Arrays.fill(dirtyDedupKeys, DIRTY_DEDUP_EMPTY);
+                dirtyDedupCount = 0;
+            }
+        }
+    }
+
+    private boolean markDirtySection(int sx, int sy, int sz) {
+        if (sx < -(1 << 21) || sx >= (1 << 21)
+            || sz < -(1 << 21) || sz >= (1 << 21)
+            || sy < -(1 << 18) || sy >= (1 << 18)) {
+            return true;
+        }
+        // 22 + 22 + 19 = 63 bits with bit 63 always clear, so DIRTY_DEDUP_EMPTY is never collided with.
+        long key = (((long) sx & 0x3FFFFFL) << 41)
+            | (((long) sz & 0x3FFFFFL) << 19)
+            | ((long) sy & 0x7FFFFL);
+        long h = key * 0x9E3779B97F4A7C15L;
+        h ^= h >>> 30;
+        h *= 0xBF58476D1CE4E5B9L;
+        int slot = ((int) (h ^ (h >>> 27))) & DIRTY_DEDUP_MASK;
+        synchronized (dirtyDedupKeys) {
+            for (int probe = 0; probe < DIRTY_DEDUP_SIZE; probe++) {
+                long cur = dirtyDedupKeys[slot];
+                if (cur == key) {
+                    return false;
+                }
+                if (cur == DIRTY_DEDUP_EMPTY) {
+                    if (dirtyDedupCount < DIRTY_DEDUP_MAX_LOAD) {
+                        dirtyDedupKeys[slot] = key;
+                        dirtyDedupCount++;
+                    }
+                    return true;
+                }
+                slot = (slot + 1) & DIRTY_DEDUP_MASK;
+            }
+        }
+        return true;
     }
 
     /** Applies {@link MarrowBridge#fogOverrideRgba} to {@code FogRenderer}'s RGB channels and {@code RenderSystem.clearColor}. */
@@ -853,12 +937,13 @@ public final class MinecraftAdapter21
     @Override
     public synchronized void onRegisterContent(int tag) {
         runtime.setSoundPlayer(soundPlayer);
+        ClassLoader regCl = null;
         if (!contentRegistered) {
-            ClassLoader cl = resolveGameClassLoader();
-            if (cl != null) {
-                ensureHandlesForLoader(cl);
+            regCl = resolveGameClassLoader();
+            if (regCl != null) {
+                ensureHandlesForLoader(regCl);
             }
-            if (registerClotContent(cl)) {
+            if (registerClotContent(regCl)) {
                 contentRegistered = true;
             }
         }
@@ -866,6 +951,9 @@ public final class MinecraftAdapter21
             ensureServerRuntimeInit();
         }
         runtime.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        if (creativeTabsDirty) {
+            populateCreativeTabs(regCl != null ? regCl : resolveGameClassLoader());
+        }
     }
 
     @Override
@@ -874,13 +962,80 @@ public final class MinecraftAdapter21
         if (server != null) {
             this.serverInstance = server;
         }
+        Object srv = server != null ? server : this.serverInstance;
         if (hookBitIdx == HOOK_BIT_WORLD_LOAD) {
-            runtime.onWorldLoad(server);
+            Path worldDir = resolveWorldRoot(srv);
+            if (worldDir != null) {
+                runtime.onWorldLoad(worldDir);
+            } else {
+                runtime.onWorldLoad(server);
+            }
         } else if (hookBitIdx == HOOK_BIT_WORLD_SAVE) {
-            runtime.onWorldSave();
+            Path worldDir = resolveWorldRoot(srv);
+            if (worldDir != null) {
+                if (!worldDir.equals(runtime.worldDir()) && runtime.backend().isBound()) {
+                    runtime.backend().setConfig(0L, "world_dir", worldDir.toString());
+                }
+                runtime.onWorldSave(worldDir);
+            } else {
+                runtime.onWorldSave();
+            }
         } else {
             runtime.dispatchIfActive(1L << (hookBitIdx & 63));
         }
+    }
+
+    private Path resolveWorldRoot(Object server) {
+        if (server == null) {
+            return null;
+        }
+        Handles hnd = ensureHandles(server);
+        if (hnd == null) {
+            return null;
+        }
+        try {
+            if (hnd.mSrvGetWorldPath != null && hnd.gLevelResourceRoot != null) {
+                Object root = hnd.gLevelResourceRoot.invoke();
+                if (root != null) {
+                    Object p = hnd.mSrvGetWorldPath.invoke(server, root);
+                    if (p instanceof Path) {
+                        return ((Path) p).toAbsolutePath().normalize();
+                    }
+                }
+            }
+            if (hnd.gSrvStorageSource != null) {
+                Object storage = hnd.gSrvStorageSource.invoke(server);
+                if (storage != null) {
+                    if (hnd.mStorageGetLevelPath != null && hnd.gLevelResourceRoot != null) {
+                        Object root = hnd.gLevelResourceRoot.invoke();
+                        if (root != null) {
+                            Object p = hnd.mStorageGetLevelPath.invoke(storage, root);
+                            if (p instanceof Path) {
+                                return ((Path) p).toAbsolutePath().normalize();
+                            }
+                        }
+                    }
+                    if (hnd.gStorageLevelDirectory != null) {
+                        Object levelDir = hnd.gStorageLevelDirectory.invoke(storage);
+                        if (levelDir != null) {
+                            Object p = hnd.mLevelDirPath != null
+                                ? hnd.mLevelDirPath.invoke(levelDir)
+                                : (hnd.gLevelDirPath != null ? hnd.gLevelDirPath.invoke(levelDir) : null);
+                            if (p instanceof Path) {
+                                return ((Path) p).toAbsolutePath().normalize();
+                            }
+                        }
+                    }
+                }
+            }
+            logOnceInfo("MC21_WORLD_DIR_UNAVAILABLE", "Could not resolve world directory from " + server.getClass().getName());
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_WORLD_DIR_ERR", "Failed resolving world directory: " + t.getMessage());
+        }
+        return null;
     }
 
     @Override
@@ -1462,6 +1617,7 @@ public final class MinecraftAdapter21
      * Handles a Marrow screen open or close transition, releasing or re-grabbing the cursor
      * and clearing held movement and attack keys.
      */
+    @Override
     public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
         if (open) {
             marrowScreenOpen = true;
@@ -1813,13 +1969,12 @@ public final class MinecraftAdapter21
                     }
                 }
             }
+            Object screen = null;
             if (hnd.gMcScreen != null) {
-                Object screen = hnd.gMcScreen.invoke(mc);
+                screen = hnd.gMcScreen.invoke(mc);
                 frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, screen != null ? 1 : 0);
-                if (!splashDone) {
-                    checkSplashDone(hnd, mc, screen);
-                }
             }
+            pollResourceReloadAndSplash(hnd, mc, screen);
             if (hnd.gMcMouse != null && hnd.mMouseGrabbed != null) {
                 Object mouse = hnd.gMcMouse.invoke(mc);
                 if (mouse != null) {
@@ -1937,9 +2092,13 @@ public final class MinecraftAdapter21
         rfs.setPartialTick(partialTick);
         try {
             Object lvl = (mc != null && hnd.gMcLevel != null) ? hnd.gMcLevel.invoke(mc) : null;
+            boolean hasWorldTime = false;
+            long worldTime = 0L;
             if (lvl != null) {
                 if (hnd.mLevelDayTime != null) {
-                    frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, (long) hnd.mLevelDayTime.invoke(lvl));
+                    worldTime = (long) hnd.mLevelDayTime.invoke(lvl);
+                    hasWorldTime = true;
+                    frame.putLong(HostAbi.HF_WORLD_TIME_TICKS, worldTime);
                 }
                 if (hnd.mLevelRain != null) {
                     frame.putFloat(HostAbi.HF_RAIN_STRENGTH, (float) hnd.mLevelRain.invoke(lvl, partialTick));
@@ -1959,6 +2118,7 @@ public final class MinecraftAdapter21
                     frame.putFloat(HostAbi.HF_PLAYER_HEALTH, (float) hnd.mLivingHealth.invoke(player));
                 }
             }
+            boolean hasCamPos = false;
             Object gr = (mc != null && hnd.gMcGameRenderer != null) ? hnd.gMcGameRenderer.invoke(mc) : null;
             if (gr == null && hookTarget != null && hnd.clsGameRenderer != null && hnd.clsGameRenderer.isInstance(hookTarget)) {
                 gr = hookTarget;
@@ -1978,22 +2138,176 @@ public final class MinecraftAdapter21
                 if (hnd.mGrMainCamera != null) {
                     Object cam = hnd.mGrMainCamera.invoke(gr);
                     if (cam != null) {
-                        syncCamera(hnd, cam, rfs, frame);
+                        hasCamPos = syncCamera(hnd, cam, rfs, frame);
                     }
                 }
+            }
+            if (force && lvl != null && player != null) {
+                syncShaderEnvironment(hnd, lvl, player, worldTime, hasWorldTime, partialTick, hasCamPos, frame);
             }
         } catch (Throwable t) {
             handleInvokeError("syncWorldAndCamera", t);
         }
     }
 
-    private void syncCamera(Handles hnd, Object cam, RenderFrameSync rfs, OffHeapRegion frame) throws Throwable {
+    private void syncShaderEnvironment(
+        Handles hnd,
+        Object lvl,
+        Object player,
+        long worldTime,
+        boolean hasWorldTime,
+        float partialTick,
+        boolean hasCamPos,
+        OffHeapRegion frame
+    ) {
+        float clampedPt = Float.isFinite(partialTick) ? Math.max(0.0f, Math.min(1.0f, partialTick)) : 0.0f;
+        try {
+            if (hnd.mLevelSunAngle != null) {
+                float rad = (float) hnd.mLevelSunAngle.invoke(lvl, clampedPt);
+                if (Float.isFinite(rad)) {
+                    frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, rad);
+                }
+            } else if (hnd.mLevelTimeOfDay != null) {
+                float frac = (float) hnd.mLevelTimeOfDay.invoke(lvl, clampedPt);
+                if (Float.isFinite(frac)) {
+                    frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, (float) (frac * (Math.PI * 2.0d)));
+                }
+            } else if (hasWorldTime) {
+                frame.putFloat(HostAbi.HF_SUN_ANGLE_RAD, computeSunAngleRad(worldTime, clampedPt));
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_SUN_ANGLE_ERR", "Failed reading sun angle: " + t.getMessage());
+        }
+
+        if (hnd.cBlockPos != null && hnd.mLevelGetLightEngine != null
+            && hnd.mLightGetLayerListener != null && hnd.mLayerLightGetLightValue != null) {
+            try {
+                boolean hasEye = hasCamPos;
+                double ex = camPosScratch[0];
+                double ey = camPosScratch[1];
+                double ez = camPosScratch[2];
+                if (!hasEye && hnd.mEntGetX != null && hnd.mEntGetY != null && hnd.mEntGetZ != null) {
+                    ex = (double) hnd.mEntGetX.invoke(player);
+                    ey = hnd.mEntGetEyeY != null
+                        ? (double) hnd.mEntGetEyeY.invoke(player)
+                        : ((double) hnd.mEntGetY.invoke(player) + DEFAULT_PLAYER_EYE_HEIGHT);
+                    ez = (double) hnd.mEntGetZ.invoke(player);
+                    hasEye = true;
+                }
+                if (hasEye) {
+                    Object lightEngine = hnd.mLevelGetLightEngine.invoke(lvl);
+                    if (lightEngine != null) {
+                        int bx = (int) Math.floor(ex);
+                        int by = (int) Math.floor(ey);
+                        int bz = (int) Math.floor(ez);
+                        Object pos = cachedEyeBlockPos;
+                        if (pos == null || cachedEyeBlockPosLoader != hnd.loader
+                            || bx != lastEyeBx || by != lastEyeBy || bz != lastEyeBz) {
+                            pos = hnd.cBlockPos.invoke(bx, by, bz);
+                            cachedEyeBlockPos = pos;
+                            cachedEyeBlockPosLoader = hnd.loader;
+                            lastEyeBx = bx;
+                            lastEyeBy = by;
+                            lastEyeBz = bz;
+                        }
+                        if (pos != null) {
+                            int blk = 0;
+                            int sky = 0;
+                            if (hnd.gLightLayerBlock != null) {
+                                Object blkLayer = hnd.gLightLayerBlock.invoke();
+                                if (blkLayer != null) {
+                                    Object listener = hnd.mLightGetLayerListener.invoke(lightEngine, blkLayer);
+                                    if (listener != null) {
+                                        blk = (int) hnd.mLayerLightGetLightValue.invoke(listener, pos);
+                                    }
+                                }
+                            }
+                            if (hnd.gLightLayerSky != null) {
+                                Object skyLayer = hnd.gLightLayerSky.invoke();
+                                if (skyLayer != null) {
+                                    Object listener = hnd.mLightGetLayerListener.invoke(lightEngine, skyLayer);
+                                    if (listener != null) {
+                                        sky = (int) hnd.mLayerLightGetLightValue.invoke(listener, pos);
+                                    }
+                                }
+                            }
+                            // OptiFine/Iris eyeBrightness lightmap scale: 0..15 -> 0..240 (level << 4).
+                            frame.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, clampLight15(blk) << 4);
+                            frame.putInt(HostAbi.HF_EYE_SKY_LIGHT, clampLight15(sky) << 4);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("MC21_EYE_LIGHT_ERR", "Failed reading eye light: " + t.getMessage());
+            }
+        }
+
+        float nightVision = 0.0f;
+        if (hnd.gMobEffectsNightVision != null && hnd.mLivingHasEffect != null) {
+            try {
+                Object nvHolder = hnd.gMobEffectsNightVision.invoke();
+                if (nvHolder != null && (boolean) hnd.mLivingHasEffect.invoke(player, nvHolder)) {
+                    nightVision = 1.0f;
+                    if (hnd.mGrNightVisionScale != null) {
+                        float scale = (float) hnd.mGrNightVisionScale.invoke(player, clampedPt);
+                        if (Float.isFinite(scale)) {
+                            nightVision = Math.max(0.0f, Math.min(1.0f, scale));
+                        }
+                    } else if (hnd.mLivingGetEffect != null && hnd.mEffectGetDuration != null) {
+                        Object eff = hnd.mLivingGetEffect.invoke(player, nvHolder);
+                        if (eff != null) {
+                            int dur = (int) hnd.mEffectGetDuration.invoke(eff);
+                            nightVision = nightVisionFromDuration(dur, clampedPt);
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("MC21_NIGHT_VISION_ERR", "Failed reading night vision: " + t.getMessage());
+            }
+        }
+        frame.putFloat(HostAbi.HF_NIGHT_VISION, nightVision);
+    }
+
+    private static float computeSunAngleRad(long worldTimeTicks, float partialTick) {
+        double d0 = (((double) worldTimeTicks + partialTick) / 24000.0d) - 0.25d;
+        double d = d0 - Math.floor(d0);
+        double e = 0.5d - Math.cos(d * Math.PI) * 0.5d;
+        return (float) (((d * 2.0d + e) / 3.0d) * (Math.PI * 2.0d));
+    }
+
+    private static float nightVisionFromDuration(int duration, float partialTick) {
+        if (duration < 0 || duration > 200) {
+            return 1.0f;
+        }
+        float v = 0.7f + (float) Math.sin(((double) duration - partialTick) * Math.PI * 0.2d) * 0.3f;
+        return Math.max(0.0f, Math.min(1.0f, v));
+    }
+
+    private static int clampLight15(int v) {
+        return v < 0 ? 0 : (v > 15 ? 15 : v);
+    }
+
+    private boolean syncCamera(Handles hnd, Object cam, RenderFrameSync rfs, OffHeapRegion frame) throws Throwable {
+        boolean hasPos = false;
         if (hnd.mCamPos != null && hnd.gVecX != null && hnd.gVecY != null && hnd.gVecZ != null) {
             Object v = hnd.mCamPos.invoke(cam);
             if (v != null) {
                 double x = (double) hnd.gVecX.invoke(v);
                 double y = (double) hnd.gVecY.invoke(v);
                 double z = (double) hnd.gVecZ.invoke(v);
+                camPosScratch[0] = x;
+                camPosScratch[1] = y;
+                camPosScratch[2] = z;
+                hasPos = true;
                 float pitch = hnd.mCamXRot != null ? (float) hnd.mCamXRot.invoke(cam) : 0.0f;
                 float yaw = hnd.mCamYRot != null ? (float) hnd.mCamYRot.invoke(cam) : 0.0f;
                 rfs.setCamera(x, y, z, yaw, pitch);
@@ -2005,6 +2319,7 @@ public final class MinecraftAdapter21
         if (hnd.mCamFluidInCamera != null) {
             rfs.setEyeInWater(mapFogType(hnd.mCamFluidInCamera.invoke(cam)));
         }
+        return hasPos;
     }
 
     private void syncWorldMatrices(Object mv, Object proj) {
@@ -3048,19 +3363,35 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void checkSplashDone(Handles hnd, Object mc, Object screen) {
-        if (splashDone || hnd == null || mc == null || screen == null) {
-            return;
-        }
-        if (hnd.mMcGetOverlay == null && hnd.gMcOverlay == null) {
+    private void pollResourceReloadAndSplash(Handles hnd, Object mc, Object screen) {
+        if (hnd == null || mc == null || (hnd.mMcGetOverlay == null && hnd.gMcOverlay == null)) {
             return;
         }
         try {
             Object overlay = hnd.mMcGetOverlay != null ? hnd.mMcGetOverlay.invoke(mc) : hnd.gMcOverlay.invoke(mc);
-            if (overlay == null) {
+            if (overlay != null) {
+                if (!reloadOverlayActive) {
+                    reloadOverlayActive = true;
+                    runtime.beginResourceReload();
+                }
+                return;
+            }
+            boolean endedReload = false;
+            if (reloadOverlayActive) {
+                reloadOverlayActive = false;
+                creativeTabsSyncedConn = null;
+                runtime.endResourceReload();
+                endedReload = true;
+                diag.info("MC21_RESOURCE_RELOAD_END", "Resource reload completed");
+            }
+            if (!splashDone && screen != null) {
                 splashDone = true;
                 OffHeapRegion frame = runtime.hostFrame();
                 frame.putInt(HostAbi.HF_HOST_FLAGS, frame.getInt(HostAbi.HF_HOST_FLAGS) | HostAbi.HOST_FLAG_SPLASH_DONE);
+                creativeTabsSyncedConn = null;
+                if (!endedReload) {
+                    runtime.endResourceReload();
+                }
                 diag.info("MC21_SPLASH_DONE", "screen=" + screen.getClass().getName());
             }
         } catch (Throwable t) {
@@ -3688,6 +4019,7 @@ public final class MinecraftAdapter21
                         registerBlockItemInByBlock(byBlockMap, mBiRegisterBlocks, blk, item, it.id);
                     }
                     registeredItemsById.put(it.id, item);
+                    recordCreativeItem(item);
                     long ih = Xxh64.hash(it.id);
                     itemsByHash.put(Long.valueOf(ih), item);
                     itemHashCache.put(item, Long.valueOf(ih));
@@ -3716,6 +4048,67 @@ public final class MinecraftAdapter21
             }
             diag.error("MC21_CONTENT_REG_FAIL", "Content registration failed: " + t);
             return false;
+        }
+    }
+
+    private void recordCreativeItem(Object item) {
+        if (item == null) {
+            return;
+        }
+        synchronized (registeredCreativeItems) {
+            registeredCreativeItems.add(item);
+            creativeTabsDirty = true;
+            creativeTabsSyncedConn = null;
+        }
+    }
+
+    private void populateCreativeTabs(ClassLoader cl) {
+        List<Object> snapshot;
+        synchronized (registeredCreativeItems) {
+            creativeTabsDirty = false;
+            if (registeredCreativeItems.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<Object>(registeredCreativeItems);
+        }
+        SymbolTable syms = runtime.symbolTable();
+        if (syms == null) {
+            return;
+        }
+        try {
+            if (cl != null) {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_1_21_1, syms, snapshot, runtime.diagnostics(), cl);
+            } else {
+                CreativeTabBridge.populateCreativeTabs(HostAbi.MC_1_21_1, syms, snapshot, runtime.diagnostics());
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_CREATIVE_TAB_ERR", "CreativeTabBridge failed: " + t.getMessage());
+        }
+    }
+
+    private void maybePopulateCreativeTabsOnTick(Handles hnd, Object mc) {
+        if (mc == null || hnd == null || hnd.mMcGetConnection == null || runtime.isDedicatedServer()) {
+            return;
+        }
+        try {
+            Object conn = hnd.mMcGetConnection.invoke(mc);
+            if (conn == null) {
+                creativeTabsSyncedConn = null;
+                return;
+            }
+            if (creativeTabsSyncedConn == conn) {
+                return;
+            }
+            creativeTabsSyncedConn = conn;
+            populateCreativeTabs(mc.getClass().getClassLoader());
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_CREATIVE_CONN_ERR", "Failed reading client connection for Creative tabs: " + t.getMessage());
         }
     }
 
@@ -5649,7 +6042,7 @@ public final class MinecraftAdapter21
     }
 
     private final class FogBridgeHooks implements MarrowBridge.Hooks17 {
-        @Override public void onReloadResources(Object resourceManager, Object packList) { runtime.endResourceReload(); }
+        @Override public void onReloadResources(Object resourceManager, Object packList) { creativeTabsSyncedConn = null; runtime.endResourceReload(); }
         @Override public void onRegisterBlocks(ClassLoader loader) { runtime.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT); }
         @Override public void onRegisterItems(ClassLoader loader) { runtime.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT); }
         @Override public void onWorldPre(Object entityRenderer, float partialTick) { runtime.dispatchIfActive(HostAbi.HOOK_WORLD_GBUFFER); }
@@ -5948,6 +6341,7 @@ public final class MinecraftAdapter21
         final MethodHandle mGrLightTexture;
         final MethodHandle mGrDepthFar;
         final MethodHandle mGrRenderDistance;
+        final MethodHandle mGrNightVisionScale;
         final MethodHandle mLrSetSectionDirty;
         final MethodHandle mLrSetSectionDirtyNeighbors;
         final MethodHandle mTmGetTexture;
@@ -5976,6 +6370,13 @@ public final class MinecraftAdapter21
         // Server, PlayerList, Levels, Chunks
         final MethodHandle mSrvOverworld;
         final MethodHandle mSrvAllLevels;
+        final MethodHandle mSrvGetWorldPath;
+        final MethodHandle gLevelResourceRoot;
+        final MethodHandle gSrvStorageSource;
+        final MethodHandle mStorageGetLevelPath;
+        final MethodHandle gStorageLevelDirectory;
+        final MethodHandle gLevelDirPath;
+        final MethodHandle mLevelDirPath;
         final MethodHandle mSrvPlayerList;
         final MethodHandle mSrvGetCommands;
         final MethodHandle mSrvCreateCmdSource;
@@ -5984,6 +6385,8 @@ public final class MinecraftAdapter21
         final MethodHandle mLoopIsSameThread;
         final MethodHandle mPlGetPlayers;
         final MethodHandle mLevelDayTime;
+        final MethodHandle mLevelSunAngle;
+        final MethodHandle mLevelTimeOfDay;
         final MethodHandle mLevelRain;
         final MethodHandle mLevelThunder;
         final MethodHandle mLevelDimension;
@@ -6003,6 +6406,7 @@ public final class MinecraftAdapter21
         final MethodHandle mEntGetX;
         final MethodHandle mEntGetY;
         final MethodHandle mEntGetZ;
+        final MethodHandle mEntGetEyeY;
         final MethodHandle mEntGetYRot;
         final MethodHandle mEntGetXRot;
         final MethodHandle mEntSetYRot;
@@ -6015,6 +6419,10 @@ public final class MinecraftAdapter21
         final MethodHandle sAbFlying;
         final MethodHandle mAbSetFlySpeed;
         final MethodHandle mLivingHealth;
+        final MethodHandle gMobEffectsNightVision;
+        final MethodHandle mLivingHasEffect;
+        final MethodHandle mLivingGetEffect;
+        final MethodHandle mEffectGetDuration;
         final MethodHandle mLivingMainHand;
         final MethodHandle mLivingOffhand;
         final MethodHandle mPlayerGetInv;
@@ -6085,6 +6493,7 @@ public final class MinecraftAdapter21
         final MethodHandle mLevelGetLightEngine;
         final MethodHandle mLightGetLayerListener;
         final MethodHandle mLayerLightGetDataLayer;
+        final MethodHandle mLayerLightGetLightValue;
         final MethodHandle mSectionPosOf3;
         final MethodHandle gLightLayerSky;
         final MethodHandle gLightLayerBlock;
@@ -6210,6 +6619,8 @@ public final class MinecraftAdapter21
                 "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", false);
             mGrDepthFar = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getDepthFar", "()F", false);
             mGrRenderDistance = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getRenderDistance", "()F", false);
+            mGrNightVisionScale = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getNightVisionScale",
+                "(L" + MOJANG_LIVING_ENTITY + ";F)F", true);
             mLrSetSectionDirty = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(III)V", false);
             mLrSetSectionDirtyNeighbors = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL_RENDERER,
                 "setSectionDirtyWithNeighbors", "(III)V", false);
@@ -6248,6 +6659,72 @@ public final class MinecraftAdapter21
                 "()L" + Mc21PatchPlan.MOJANG_SERVER_LEVEL + ";", false);
             mSrvAllLevels = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getAllLevels",
                 "()Ljava/lang/Iterable;", false);
+            MethodHandle srvGetWp = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getWorldPath",
+                "(L" + MOJANG_LEVEL_RESOURCE + ";)Ljava/nio/file/Path;", false);
+            MethodHandle lrRoot = a.bindFieldGetter(cl, s, MOJANG_LEVEL_RESOURCE, "ROOT", true);
+            MethodHandle srvStorage = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "storageSource", false);
+            MethodHandle stGetLp = a.bindMethod(cl, s, MOJANG_LEVEL_STORAGE_ACCESS, "getLevelPath",
+                "(L" + MOJANG_LEVEL_RESOURCE + ";)Ljava/nio/file/Path;", false);
+            MethodHandle stLvlDir = a.bindFieldGetter(cl, s, MOJANG_LEVEL_STORAGE_ACCESS, "levelDirectory", false);
+            MethodHandle ldPathField = a.bindFieldGetter(cl, s, MOJANG_LEVEL_DIRECTORY, "path", false);
+            MethodHandle ldPathMethod = a.bindMethod(cl, s, MOJANG_LEVEL_DIRECTORY, "path", "()Ljava/nio/file/Path;", false);
+            Class<?> srvCls = (srvGetWp == null || lrRoot == null || srvStorage == null)
+                ? a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER)
+                : null;
+            Class<?> levelResCls = null;
+            if (srvCls != null && (srvGetWp == null || lrRoot == null)) {
+                Method wpMtd = findUniqueWorldPathMethod(srvCls);
+                if (wpMtd != null) {
+                    levelResCls = wpMtd.getParameterTypes()[0];
+                    MethodHandle foundRoot = lrRoot != null ? lrRoot : findLevelResourceRootGetter(a.lookup, levelResCls, a);
+                    if (foundRoot != null) {
+                        if (srvGetWp == null) {
+                            try {
+                                wpMtd.setAccessible(true);
+                                srvGetWp = a.lookup.unreflect(wpMtd);
+                            } catch (ReflectiveOperationException | SecurityException e) {
+                                a.logOnceInfo("MC21_WP_STRUCT_FAIL", "MinecraftServer.getWorldPath lookup failed: " + e.getMessage());
+                            }
+                        }
+                        lrRoot = foundRoot;
+                    }
+                }
+            }
+            if (srvCls != null && srvGetWp == null && (srvStorage == null || stLvlDir == null || (ldPathField == null && ldPathMethod == null))) {
+                Field[] chain = findUniqueStoragePathChain(srvCls);
+                if (chain != null) {
+                    try {
+                        chain[0].setAccessible(true);
+                        chain[1].setAccessible(true);
+                        chain[2].setAccessible(true);
+                        if (srvStorage == null) {
+                            srvStorage = a.lookup.unreflectGetter(chain[0]);
+                        }
+                        if (stLvlDir == null) {
+                            stLvlDir = a.lookup.unreflectGetter(chain[1]);
+                        }
+                        if (ldPathField == null) {
+                            ldPathField = a.lookup.unreflectGetter(chain[2]);
+                        }
+                        if (stGetLp == null && levelResCls != null) {
+                            Method lpMtd = findUniqueSingleArgMethod(chain[0].getType(), Path.class, levelResCls);
+                            if (lpMtd != null) {
+                                lpMtd.setAccessible(true);
+                                stGetLp = a.lookup.unreflect(lpMtd);
+                            }
+                        }
+                    } catch (ReflectiveOperationException | SecurityException e) {
+                        a.logOnceInfo("MC21_STORAGE_STRUCT_FAIL", "MinecraftServer.storageSource lookup failed: " + e.getMessage());
+                    }
+                }
+            }
+            mSrvGetWorldPath = srvGetWp;
+            gLevelResourceRoot = lrRoot;
+            gSrvStorageSource = srvStorage;
+            mStorageGetLevelPath = stGetLp;
+            gStorageLevelDirectory = stLvlDir;
+            gLevelDirPath = ldPathField;
+            mLevelDirPath = ldPathMethod;
             mSrvPlayerList = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getPlayerList",
                 "()L" + Mc21PatchPlan.MOJANG_PLAYER_LIST + ";", false);
             mSrvGetCommands = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getCommands",
@@ -6263,6 +6740,8 @@ public final class MinecraftAdapter21
                 "()Ljava/util/List;", false);
 
             mLevelDayTime = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", false);
+            mLevelSunAngle = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getSunAngle", "(F)F", false);
+            mLevelTimeOfDay = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getTimeOfDay", "(F)F", false);
             mLevelRain = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getRainLevel", "(F)F", false);
             mLevelThunder = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getThunderLevel", "(F)F", false);
             mLevelDimension = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "dimension",
@@ -6287,6 +6766,7 @@ public final class MinecraftAdapter21
             mEntGetX = a.bindMethod(cl, s, MOJANG_ENTITY, "getX", "()D", false);
             mEntGetY = a.bindMethod(cl, s, MOJANG_ENTITY, "getY", "()D", false);
             mEntGetZ = a.bindMethod(cl, s, MOJANG_ENTITY, "getZ", "()D", false);
+            mEntGetEyeY = a.bindMethod(cl, s, MOJANG_ENTITY, "getEyeY", "()D", false);
             mEntGetYRot = a.bindMethod(cl, s, MOJANG_ENTITY, "getYRot", "()F", false);
             mEntGetXRot = a.bindMethod(cl, s, MOJANG_ENTITY, "getXRot", "()F", false);
             mEntSetYRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setYRot", "(F)V", false);
@@ -6301,6 +6781,12 @@ public final class MinecraftAdapter21
             mAbSetFlySpeed = a.bindMethod(cl, s, MOJANG_ABILITIES, "setFlyingSpeed", "(F)V", false);
 
             mLivingHealth = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getHealth", "()F", false);
+            gMobEffectsNightVision = a.bindFieldGetter(cl, s, MOJANG_MOB_EFFECTS, "NIGHT_VISION", true);
+            mLivingHasEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "hasEffect",
+                "(L" + MOJANG_HOLDER + ";)Z", false);
+            mLivingGetEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getEffect",
+                "(L" + MOJANG_HOLDER + ";)L" + MOJANG_MOB_EFFECT_INSTANCE + ";", false);
+            mEffectGetDuration = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "getDuration", "()I", false);
             mLivingMainHand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getMainHandItem",
                 "()L" + Mc21PatchPlan.MOJANG_ITEM_STACK + ";", false);
             mLivingOffhand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getOffhandItem",
@@ -6473,6 +6959,8 @@ public final class MinecraftAdapter21
                 "(L" + ll + ";)L" + llel + ";", false);
             mLayerLightGetDataLayer = a.bindMethod(cl, s, llel, "getDataLayerData",
                 "(L" + spCls + ";)L" + dl + ";", false);
+            mLayerLightGetLightValue = a.bindMethod(cl, s, llel, "getLightValue",
+                "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";)I", false);
             mSectionPosOf3 = a.bindMethod(cl, s, spCls, "of", "(III)L" + spCls + ";", true);
             gLightLayerSky = a.bindFieldGetter(cl, s, ll, "SKY", true);
             gLightLayerBlock = a.bindFieldGetter(cl, s, ll, "BLOCK", true);
@@ -6631,6 +7119,185 @@ public final class MinecraftAdapter21
             } catch (ReflectiveOperationException | SecurityException e) {
                 return null;
             }
+        }
+
+        private static Method findUniqueWorldPathMethod(Class<?> srvCls) {
+            Method found = null;
+            for (Class<?> c = srvCls; c != null && c != Object.class; c = c.getSuperclass()) {
+                Method[] methods = c.getDeclaredMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    int mod = m.getModifiers();
+                    if (!Modifier.isPublic(mod) || Modifier.isStatic(mod) || m.getReturnType() != Path.class) {
+                        continue;
+                    }
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length != 1) {
+                        continue;
+                    }
+                    Class<?> arg = pt[0];
+                    if (arg.isPrimitive() || arg.isArray() || arg == String.class || arg == Path.class) {
+                        continue;
+                    }
+                    if (found != null) {
+                        return null;
+                    }
+                    found = m;
+                }
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        private static MethodHandle findLevelResourceRootGetter(
+            MethodHandles.Lookup lookup, Class<?> lrCls, MinecraftAdapter21 a
+        ) {
+            Field idField = null;
+            int idFieldCount = 0;
+            Field[] fields = lrCls.getDeclaredFields();
+            for (int i = 0; i < fields.length; i++) {
+                Field f = fields[i];
+                if (!Modifier.isStatic(f.getModifiers()) && f.getType() == String.class) {
+                    idField = f;
+                    idFieldCount++;
+                }
+            }
+            Method idMethod = null;
+            if (idFieldCount != 1) {
+                idField = null;
+                int idMtdCount = 0;
+                Method[] methods = lrCls.getDeclaredMethods();
+                for (int i = 0; i < methods.length; i++) {
+                    Method m = methods[i];
+                    if (!Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 0
+                        && m.getReturnType() == String.class && !"toString".equals(m.getName())) {
+                        idMethod = m;
+                        idMtdCount++;
+                    }
+                }
+                if (idMtdCount != 1) {
+                    idMethod = null;
+                }
+            }
+            if (idField == null && idMethod == null) {
+                return null;
+            }
+            try {
+                if (idField != null) {
+                    idField.setAccessible(true);
+                } else {
+                    idMethod.setAccessible(true);
+                }
+                Field rootField = null;
+                int rootCount = 0;
+                for (int i = 0; i < fields.length; i++) {
+                    Field f = fields[i];
+                    int mod = f.getModifiers();
+                    if (!Modifier.isStatic(mod) || !Modifier.isFinal(mod) || f.getType() != lrCls) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    Object val = f.get(null);
+                    if (val == null) {
+                        continue;
+                    }
+                    Object id = idField != null ? idField.get(val) : idMethod.invoke(val);
+                    if (".".equals(id)) {
+                        rootField = f;
+                        rootCount++;
+                    }
+                }
+                if (rootCount == 1 && rootField != null) {
+                    return lookup.unreflectGetter(rootField);
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                a.logOnceInfo("MC21_LR_ROOT_STRUCT_FAIL", "LevelResource.ROOT probe failed: " + t.getMessage());
+            }
+            return null;
+        }
+
+        private static Field[] findUniqueStoragePathChain(Class<?> srvCls) {
+            Field[] match = null;
+            int count = 0;
+            for (Class<?> c = srvCls; c != null && c != Object.class; c = c.getSuperclass()) {
+                Field[] sFields = c.getDeclaredFields();
+                for (int i = 0; i < sFields.length; i++) {
+                    Field sf = sFields[i];
+                    int smod = sf.getModifiers();
+                    if (Modifier.isStatic(smod) || !Modifier.isFinal(smod)) {
+                        continue;
+                    }
+                    Class<?> stCls = sf.getType();
+                    if (stCls.isPrimitive() || stCls == Object.class || stCls == srvCls
+                        || !AutoCloseable.class.isAssignableFrom(stCls)) {
+                        continue;
+                    }
+                    Field dirField = null;
+                    Field pathField = null;
+                    int dirCount = 0;
+                    Field[] stFields = stCls.getDeclaredFields();
+                    for (int j = 0; j < stFields.length; j++) {
+                        Field df = stFields[j];
+                        int dmod = df.getModifiers();
+                        if (Modifier.isStatic(dmod) || !Modifier.isFinal(dmod)) {
+                            continue;
+                        }
+                        Class<?> ldCls = df.getType();
+                        if (ldCls.isPrimitive() || !Modifier.isFinal(ldCls.getModifiers()) || ldCls == Path.class) {
+                            continue;
+                        }
+                        Field pf = findUniqueFinalPathField(ldCls);
+                        if (pf != null) {
+                            dirField = df;
+                            pathField = pf;
+                            dirCount++;
+                        }
+                    }
+                    if (dirCount == 1 && dirField != null && pathField != null) {
+                        match = new Field[] { sf, dirField, pathField };
+                        count++;
+                    }
+                }
+            }
+            return count == 1 ? match : null;
+        }
+
+        private static Field findUniqueFinalPathField(Class<?> cls) {
+            Field found = null;
+            int count = 0;
+            Field[] fs = cls.getDeclaredFields();
+            for (int i = 0; i < fs.length; i++) {
+                Field f = fs[i];
+                int mod = f.getModifiers();
+                if (!Modifier.isStatic(mod) && Modifier.isFinal(mod) && f.getType() == Path.class) {
+                    found = f;
+                    count++;
+                }
+            }
+            return count == 1 ? found : null;
+        }
+
+        private static Method findUniqueSingleArgMethod(Class<?> owner, Class<?> retType, Class<?> argType) {
+            Method found = null;
+            Method[] methods = owner.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers()) && m.getReturnType() == retType) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1 && pt[0] == argType) {
+                        if (found != null) {
+                            return null;
+                        }
+                        found = m;
+                    }
+                }
+            }
+            return found;
         }
 
         private static Method findUniqueIntIntMethod(Class<?> owner, Class<?> retType) {
