@@ -65,6 +65,7 @@ public final class ShaderGbufferBridgeTest {
         testFullyResolvedStageTableSkipsParentFallbackAndBindings();
         testUniformCacheInvalidationOnProgramIdReuseAndCrossPackReset();
         testShadowGeometryFlagSeparationAndRecycledFboAndUnwind();
+        testSkippedShadowStageVanillaProgramPassthrough();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -5347,6 +5348,72 @@ public final class ShaderGbufferBridgeTest {
                 "endStage restores GL program 0 after off-thread disable and clearStagePrograms");
         checkEq(7, glReset.boundFbo,
                 "endStage restores GL FBO 7 after off-thread disable and clearStagePrograms");
+    }
+
+    private static void testSkippedShadowStageVanillaProgramPassthrough() {
+        int shadow = ShaderGbufferBridge.STAGE_SHADOW;
+        int shadowSolid = ShaderGbufferBridge.STAGE_SHADOW_SOLID;
+        int shadowCutout = ShaderGbufferBridge.STAGE_SHADOW_CUTOUT;
+
+        // 1. Consecutive resolved-zero shadow stages after vanilla binds 77 restore saved program 0.
+        FakeExtendedGl gl = new FakeExtendedGl();
+        gl.boundProgram = 0;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 20, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
+        int[] resolved = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        resolved[shadow] = 50;
+        resolved[shadowSolid] = 0;
+        resolved[shadowCutout] = 0;
+        bridge.setStagePrograms(resolved, true);
+        bridge.setEnabled(true);
+
+        check(bridge.beginShadowPass(), "shadow pass enters");
+        checkEq(50, gl.boundProgram, "shadow root binds 50");
+        checkEq(0, bridge.beginStage(shadowSolid), "resolved-zero shadowSolid returns 0");
+        checkEq(0, gl.boundProgram, "shadowSolid restores savedShadowProgram 0");
+        check(bridge.isInterceptActive(), "interceptActive stays true for shadowFbo");
+        checkEq(77, bridge.interceptUseProgram(77), "vanilla 77 passes through during skipped shadow stage");
+        gl.boundProgram = 77;
+        gl.vec3Uploads.clear();
+        bridge.setChunkOffset(3.0f, 4.0f, 5.0f);
+        check(gl.vec3Uploads.isEmpty(), "setChunkOffset does not upload uniforms to passed-through vanilla program");
+        checkEq(0, bridge.beginStage(shadowCutout), "direct switch to resolved-zero shadowCutout returns 0");
+        checkEq(0, gl.boundProgram, "shadowCutout restores savedShadowProgram 0 instead of keeping vanilla 77");
+        checkEq(88, bridge.interceptUseProgram(88), "vanilla 88 passes through during shadowCutout");
+        gl.boundProgram = 88;
+        bridge.endStage();
+        checkEq(50, gl.boundProgram, "endStage restores shadow root 50 after vanilla 88");
+        bridge.endShadowPass();
+        checkEq(0, gl.boundProgram, "endShadowPass restores savedShadowProgram 0");
+
+        // 2. Non-zero savedShadowProgram (12) is restored across consecutive skipped stages.
+        gl.boundProgram = 12;
+        check(bridge.beginShadowPass(), "shadow pass enters with saved program 12");
+        checkEq(50, gl.boundProgram, "shadow root binds 50 over saved 12");
+        checkEq(0, bridge.beginStage(shadowSolid), "shadowSolid returns 0");
+        checkEq(12, gl.boundProgram, "shadowSolid restores saved program 12");
+        checkEq(77, bridge.interceptUseProgram(77), "vanilla 77 passes through");
+        gl.boundProgram = 77;
+        checkEq(0, bridge.beginStage(shadowCutout), "shadowCutout returns 0");
+        checkEq(12, gl.boundProgram, "shadowCutout restores saved program 12 instead of keeping 77");
+        bridge.endStage();
+        checkEq(50, gl.boundProgram, "endStage restores shadow root 50");
+        bridge.endShadowPass();
+        checkEq(12, gl.boundProgram, "endShadowPass restores saved program 12");
+
+        // 3. No shadow root (0) still restores savedShadowProgram (12) when ending a skipped stage.
+        int[] noRoot = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        bridge.setStagePrograms(noRoot, true);
+        gl.boundProgram = 12;
+        check(bridge.beginShadowPass(), "shadow pass enters without shadow root");
+        checkEq(0, bridge.beginStage(shadowSolid), "shadowSolid returns 0 without shadow root");
+        checkEq(77, bridge.interceptUseProgram(77), "vanilla 77 passes through without shadow root");
+        gl.boundProgram = 77;
+        bridge.endStage();
+        checkEq(12, gl.boundProgram, "endStage restores saved program 12 without shadow root");
+        bridge.endShadowPass();
+        checkEq(12, gl.boundProgram, "endShadowPass preserves saved program 12");
     }
 
     private static class FakeExtendedGl extends FakeGl {

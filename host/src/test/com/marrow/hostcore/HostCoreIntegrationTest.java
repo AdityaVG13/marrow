@@ -1391,6 +1391,68 @@ public final class HostCoreIntegrationTest {
             "loader-scoped verification never leaks into the null-loader scope");
         check(tx.transform(null, berdInt, null, null, berdRaw) == null,
             "null-loader scope stays isolated from verified non-null loaders");
+
+        // Concurrent renderer type verification between snapshot/cache-key and transform must
+        // neither emit inline bytecode under the unverified key nor poison another unverified loader.
+        final ClassLoader clRace = new ClassLoader(parent) {};
+        final ClassLoader clVictim = new ClassLoader(parent) {};
+        final String unverifiedKey = tx.cacheKey(clRace, berdInt);
+        final AtomicBoolean raceHookFired = new AtomicBoolean(false);
+        final AtomicBoolean raceBetPatched = new AtomicBoolean(false);
+        final AtomicReference<Throwable> raceErr = new AtomicReference<Throwable>();
+        final CountDownLatch raceDone = new CountDownLatch(1);
+        final HostCoreAgent.CoreClassTransformer raceTx = tx;
+        final String raceBetInt = betInt;
+        final byte[] raceBetRaw = betRaw;
+        tx.afterCacheKeyHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                if (!raceHookFired.compareAndSet(false, true)) {
+                    return;
+                }
+                Thread worker = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            byte[] res = raceTx.transform(clRace, raceBetInt, null, null, raceBetRaw);
+                            raceBetPatched.set(res != null);
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                raceErr.set(t);
+                                throw (VirtualMachineError) t;
+                            }
+                            raceErr.set(t);
+                        } finally {
+                            raceDone.countDown();
+                        }
+                    }
+                }, "coretx-snap-race");
+                worker.start();
+                try {
+                    if (!raceDone.await(5L, TimeUnit.SECONDS)) {
+                        raceErr.set(new AssertionError("timed out waiting for concurrent renderer type transform"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    raceErr.set(e);
+                }
+            }
+        };
+        try {
+            check(tx.transform(clRace, berdInt, null, null, berdRaw) == null,
+                "dispatcher transform stays bound to pre-race unverified RendererVerdictSnapshot");
+        } finally {
+            tx.afterCacheKeyHookForTest = null;
+        }
+        check(raceHookFired.get(), "snapshot race hook fired");
+        check(raceErr.get() == null, "no error during concurrent renderer type transform: " + raceErr.get());
+        check(raceBetPatched.get(), "concurrent renderer type transform succeeded on clRace");
+        check(cache.get(unverifiedKey, berdRaw) == null,
+            "unverified TransformCache key was not poisoned by concurrent renderer type load");
+        check(tx.transform(clVictim, berdInt, null, null, berdRaw) == null,
+            "fresh unverified loader remains isolated after snapshot race");
+        check(tx.transform(clRace, berdInt, null, null, berdRaw) != null,
+            "subsequent transform on clRace observes verified renderer type");
     }
 
     private static void testClientTickPollControlGating(Path tmp) throws InterruptedException {

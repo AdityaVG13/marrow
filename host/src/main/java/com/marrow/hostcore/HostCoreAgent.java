@@ -442,6 +442,7 @@ public final class HostCoreAgent {
         private final AtomicLong transformedCount = new AtomicLong();
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
+        volatile Runnable afterCacheKeyHookForTest;
 
         /** Builds a transformer for the supplied mapping table, patch table, and optional disk cache ({@code headless = false}). */
         public CoreClassTransformer(
@@ -549,7 +550,13 @@ public final class HostCoreAgent {
                 return null;
             }
             boolean targeted = lowerer.targetsClass(className);
-            String cacheKey = lowerer.cacheKey(loader, className, headless);
+            McptLowerer.RendererVerdictSnapshot snap =
+                lowerer.snapshotRendererVerdicts(loader, className);
+            String cacheKey = lowerer.cacheKeyForSnapshot(snap, className, headless);
+            Runnable afterCacheKeyHook = this.afterCacheKeyHookForTest;
+            if (afterCacheKeyHook != null) {
+                afterCacheKeyHook.run();
+            }
             try {
                 byte[] patched;
                 if (targeted) {
@@ -561,9 +568,9 @@ public final class HostCoreAgent {
                             return cached;
                         }
                     }
-                    patched = lowerer.transform(loader, className, classfileBuffer);
+                    patched = lowerer.transform(loader, snap, className, classfileBuffer);
                 } else {
-                    McptLowerer.ClassPlan plan = lowerer.lower(loader, className, classfileBuffer);
+                    McptLowerer.ClassPlan plan = lowerer.lower(loader, snap, className, classfileBuffer);
                     if (plan.isEmpty()) {
                         return null;
                     }

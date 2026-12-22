@@ -2699,6 +2699,14 @@ public final class ShaderGbufferBridge {
         }
         int target = activeStageProgram;
         if (target <= 0) {
+            if (vanillaProgram > 0) {
+                // Mark the bound GL program unknown without treating the passed-through vanilla
+                // program as an active shader-pack program for uniform uploads, so consecutive
+                // resolved-zero shadow stages still restore savedShadowProgram and rollback
+                // restores savedStageProgram.
+                currentProgram = -1;
+                uniformsReappliedProgram = 0;
+            }
             return vanillaProgram;
         }
         redirectedPrograms++;
