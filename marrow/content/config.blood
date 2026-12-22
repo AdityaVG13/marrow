@@ -1,0 +1,583 @@
+namespace content
+
+/// Little-endian magic word (`"BCFS"`) for binary server config sync packets.
+pub const CFG_SYNC_MAGIC: u32 = 0x42434653u32
+
+/// Binary wire format version for `encode_sync_packet` / `decode_sync_packet`.
+pub const CFG_SYNC_VERSION: u16 = 1u16
+
+priv const I64_MAX_U64: u64 = 9223372036854775807u64
+priv const I64_MIN_MAG_U64: u64 = 9223372036854775808u64
+
+/// Synchronization and ownership scope for a configuration field.
+@derive(Copy, Eq)
+pub enum CfgScope {
+    /// Client-only preference; never serialized in server sync packets.
+    Client
+    /// Common configuration shared by both sides locally; not pushed in server sync packets.
+    Common
+    /// Server-authoritative setting pushed from server to client via sync packets.
+    Server
+}
+
+/// Value type and validation rule for a configuration field.
+@derive(Copy, Eq)
+pub enum CfgKind {
+    /// Boolean flag (`true` / `false`).
+    Bool
+    /// Signed 64-bit integer clamped to `[min_i, max_i]`.
+    Int
+    /// Finite 64-bit floating-point number clamped to `[min_f, max_f]`.
+    Float
+    /// Arbitrary UTF-8 string (escaped in `bcfg` text).
+    Str
+    /// String constrained to one of `choices`.
+    Enum
+}
+
+/// Declarative descriptor for one typed configuration option.
+pub struct CfgField {
+    /// Stable dotted configuration key (for example `"generator.max_rf"`).
+    pub key: str
+    /// Human-readable display label.
+    pub label: str
+    /// Optional explanatory comment written into `.bcfg` files.
+    pub comment: str
+    /// Ownership and network sync scope.
+    pub scope: CfgScope
+    /// Value type and validation kind.
+    pub kind: CfgKind
+    /// Inclusive lower bound for `CfgKind.Int`.
+    pub min_i: i64
+    /// Inclusive upper bound for `CfgKind.Int`.
+    pub max_i: i64
+    /// Inclusive lower bound for `CfgKind.Float`.
+    pub min_f: f64
+    /// Inclusive upper bound for `CfgKind.Float`.
+    pub max_f: f64
+    /// Canonical default value encoded as text.
+    pub def_str: str
+    /// Allowed canonical spellings for `CfgKind.Enum`.
+    pub choices: Vec<str>
+}
+
+/// Ordered collection of typed `CfgField` descriptors indexed by `key`.
+pub struct CfgSchema {
+    /// Registered fields in declaration order.
+    pub fields: Vec<CfgField>
+    priv key_index: Map<str, u32>
+}
+
+/// Runtime store holding one canonical string value per field in a `CfgSchema`.
+pub struct CfgStore {
+    /// Canonical values aligned 1:1 with `CfgSchema.fields`.
+    pub values: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Internal parsing, formatting & escaping helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_b(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn eq_icase_str(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if ba.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ba.len() {
+        if ascii_lower_b(ba[i]) != ascii_lower_b(bb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_bool_val(raw: str) -> Option<bool> {
+    let t: str = raw.trim()
+    if eq_icase_str(t, "true") || t == "1" || eq_icase_str(t, "yes") || eq_icase_str(t, "on") {
+        .Some(true)
+    } else if eq_icase_str(t, "false") || t == "0" || eq_icase_str(t, "no") || eq_icase_str(t, "off") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_i64_val(raw: str) -> Option<i64> {
+    let t: str = raw.trim()
+    let b: [u8] = t
+    if b.len() == 0u64 {
+        return .None
+    }
+    let neg: bool = false
+    let start: u64 = 0u64
+    if b[0u64] == '-' {
+        neg = true
+        start = 1u64
+    } else if b[0u64] == '+' {
+        start = 1u64
+    }
+    if start >= b.len() {
+        return .None
+    }
+    let mag: u64 = try {
+        std.num.parse_u64(t[start..b.len()])?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if neg {
+        if mag > I64_MIN_MAG_U64 {
+            return .None
+        }
+        if mag == I64_MIN_MAG_U64 {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        return .Some(-mag.to_i64())
+    }
+    if mag > I64_MAX_U64 {
+        return .None
+    }
+    .Some(mag.to_i64())
+}
+
+priv fn parse_f64_val(raw: str) -> Option<f64> {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn fmt_i64_canon(v: i64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_i64(v)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn fmt_f64_canon(v: f64) -> str {
+    let clean: f64 = if v == 0.0f64 { 0.0f64 } else { v }
+    let s: str = ""
+    s.push_f64(clean, 6u8)
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let has_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '.' {
+            has_dot = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_dot {
+        return s
+    }
+    let end: u64 = n
+    while end > 1u64 && raw[end - 1u64] == '0' && raw[end - 2u64] != '.' {
+        end -= 1u64
+    }
+    if end == n { s } else { s[0u64..end].clone() }
+}
+
+priv fn escape_bcfg_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+}
+
+priv fn unescape_bcfg_str(s: str) -> str {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '\\' && i + 1u64 < n {
+            let nx: u8 = b[i + 1u64]
+            if nx == '\\' {
+                out.push_byte('\\')
+                i += 2u64
+            } else if nx == 'n' {
+                out.push_byte('\n')
+                i += 2u64
+            } else if nx == 'r' {
+                out.push_byte('\r')
+                i += 2u64
+            } else if nx == 't' {
+                out.push_byte('\t')
+                i += 2u64
+            } else {
+                out.push_byte(nx)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn normalize_field_value(field: CfgField, raw: str) -> Option<str> {
+    match field.kind {
+        CfgKind.Bool => {
+            if parse_bool_val(raw) is .Some(bv) {
+                return .Some(if bv { "true" } else { "false" })
+            }
+            .None
+        }
+        CfgKind.Int => {
+            if parse_i64_val(raw) is .Some(iv) {
+                let lo: i64 = if field.min_i <= field.max_i { field.min_i } else { field.max_i }
+                let hi: i64 = if field.min_i <= field.max_i { field.max_i } else { field.min_i }
+                let clamped: i64 = if iv < lo { lo } else if iv > hi { hi } else { iv }
+                return .Some(fmt_i64_canon(clamped))
+            }
+            .None
+        }
+        CfgKind.Float => {
+            if parse_f64_val(raw) is .Some(fv) {
+                let lo: f64 = if field.min_f <= field.max_f { field.min_f } else { field.max_f }
+                let hi: f64 = if field.min_f <= field.max_f { field.max_f } else { field.min_f }
+                let clamped: f64 = std.num.clamp<f64>(fv, lo, hi)
+                return .Some(fmt_f64_canon(clamped))
+            }
+            .None
+        }
+        CfgKind.Str => .Some(raw.clone())
+        CfgKind.Enum => {
+            let t: str = raw.trim()
+            let i: u64 = 0u64
+            while i < field.choices.len() {
+                if field.choices[i] == t {
+                    return .Some(field.choices[i].clone())
+                }
+                i += 1u64
+            }
+            i = 0u64
+            while i < field.choices.len() {
+                if eq_icase_str(field.choices[i], t) {
+                    return .Some(field.choices[i].clone())
+                }
+                i += 1u64
+            }
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CfgSchema & CfgStore API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty `CfgSchema`.
+pub fn CfgSchema.new() -> CfgSchema {
+    CfgSchema {
+        fields: Vec.new<CfgField>()
+        key_index: Map.new<str, u32>()
+    }
+}
+
+/// Registers `field` in `schema`, replacing an existing field with the same `key`.
+pub fn CfgSchema.add(mut schema: CfgSchema, move field: CfgField) {
+    if schema.key_index.lookup(field.key) is .Some(idx) {
+        schema.fields[idx.to_u64()] = move field
+        return
+    }
+    let idx: u32 = schema.fields.len().to_u32()
+    schema.key_index.insert(field.key.clone(), idx)
+    schema.fields.push(move field)
+}
+
+/// Returns the number of registered fields in `schema`.
+pub fn CfgSchema.len(schema: CfgSchema) -> u64 {
+    schema.fields.len()
+}
+
+/// Returns the 0-based field index for `key`, or `.None` if unknown.
+pub fn CfgSchema.find(schema: CfgSchema, key: str) -> Option<u32> {
+    schema.key_index.lookup(key)
+}
+
+/// Creates a `CfgStore` populated with normalized defaults from `schema`.
+pub fn CfgStore.from_schema(schema: CfgSchema) -> CfgStore {
+    let n: u64 = schema.fields.len()
+    let values: Vec<str> = Vec.with_capacity<str>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if normalize_field_value(schema.fields[i], schema.fields[i].def_str) is .Some(norm) {
+            values.push(move norm)
+        } else {
+            values.push(schema.fields[i].def_str.clone())
+        }
+        i += 1u64
+    }
+    CfgStore { values: move values }
+}
+
+/// Validates and clamps `raw` against `schema` for `key`, updating `store` on success.
+///
+/// Returns `false` and leaves `store` unchanged when `key` is unknown or `raw` is invalid.
+pub fn CfgStore.set_str(mut store: CfgStore, schema: CfgSchema, key: str, raw: str) -> bool {
+    let .Some(idx) = schema.key_index.lookup(key) else {
+        return false
+    }
+    let i: u64 = idx.to_u64()
+    if i >= store.values.len() {
+        return false
+    }
+    if normalize_field_value(schema.fields[i], raw) is .Some(norm) {
+        store.values[i] = move norm
+        return true
+    }
+    false
+}
+
+/// Returns the stored canonical string value for `key`, or `.None` if unknown.
+pub fn CfgStore.get_str(store: CfgStore, schema: CfgSchema, key: str) -> Option<str> {
+    let .Some(idx) = schema.key_index.lookup(key) else {
+        return .None
+    }
+    let i: u64 = idx.to_u64()
+    if i >= store.values.len() {
+        return .None
+    }
+    .Some(store.values[i].clone())
+}
+
+/// Returns the parsed `bool` value for `key`, or `.None` if unknown or not a `Bool` field.
+pub fn CfgStore.get_bool(store: CfgStore, schema: CfgSchema, key: str) -> Option<bool> {
+    let .Some(idx) = schema.key_index.lookup(key) else {
+        return .None
+    }
+    let i: u64 = idx.to_u64()
+    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Bool {
+        return .None
+    }
+    parse_bool_val(store.values[i])
+}
+
+/// Returns the parsed `i64` value for `key`, or `.None` if unknown or not an `Int` field.
+pub fn CfgStore.get_int(store: CfgStore, schema: CfgSchema, key: str) -> Option<i64> {
+    let .Some(idx) = schema.key_index.lookup(key) else {
+        return .None
+    }
+    let i: u64 = idx.to_u64()
+    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Int {
+        return .None
+    }
+    parse_i64_val(store.values[i])
+}
+
+/// Returns the parsed `f64` value for `key`, or `.None` if unknown or not a `Float` field.
+pub fn CfgStore.get_float(store: CfgStore, schema: CfgSchema, key: str) -> Option<f64> {
+    let .Some(idx) = schema.key_index.lookup(key) else {
+        return .None
+    }
+    let i: u64 = idx.to_u64()
+    if i >= store.values.len() || schema.fields[i].kind != CfgKind.Float {
+        return .None
+    }
+    parse_f64_val(store.values[i])
+}
+
+/// Encodes `store` into canonical `marrow.bcfg` `key=value` text with `#` comments.
+pub fn encode_bcfg(schema: CfgSchema, store: CfgStore) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("# Marrow configuration (bcfg)\n")
+    let n: u64 = schema.fields.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !schema.fields[i].comment.is_empty() {
+            out.push_str("# ")
+            out.push_str(schema.fields[i].comment)
+            out.push_byte('\n')
+        }
+        out.push_str(schema.fields[i].key)
+        out.push_byte('=')
+        let val: str = if i < store.values.len() { store.values[i] } else { schema.fields[i].def_str }
+        if schema.fields[i].kind == CfgKind.Str {
+            escape_bcfg_str(mut out, val)
+        } else {
+            out.push_str(val)
+        }
+        out.push_byte('\n')
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses `marrow.bcfg` `key=value` lines into `store`, clamping/validating each known field.
+///
+/// Blank lines, `#` and `//` comments, unknown keys, and invalid values are safely ignored.
+/// Returns the number of fields successfully applied.
+pub fn decode_bcfg(mut store: CfgStore, schema: CfgSchema, src: str) -> u32 {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let applied: u32 = 0u32
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != '\n' {
+            pos += 1u64
+        }
+        let end: u64 = pos
+        if pos < n && raw[pos] == '\n' {
+            pos += 1u64
+        }
+        if end > start && raw[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+        let line: str = src[start..end].trim()
+        let lb: [u8] = line
+        if lb.len() == 0u64 || lb[0u64] == '#' {
+            continue
+        }
+        if lb.len() >= 2u64 && lb[0u64] == '/' && lb[1u64] == '/' {
+            continue
+        }
+        let eq_pos: u64 = lb.len()
+        let k: u64 = 0u64
+        while k < lb.len() {
+            if lb[k] == '=' {
+                eq_pos = k
+                break
+            }
+            k += 1u64
+        }
+        if eq_pos == lb.len() {
+            continue
+        }
+        let key: str = line[0u64..eq_pos].trim()
+        if key.is_empty() {
+            continue
+        }
+        let .Some(idx) = schema.key_index.lookup(key) else {
+            continue
+        }
+        let raw_val: str = line[eq_pos + 1u64..lb.len()]
+        let ok: bool = if schema.fields[idx.to_u64()].kind == CfgKind.Str {
+            let unesc: str = unescape_bcfg_str(raw_val)
+            CfgStore.set_str(mut store, schema, key, unesc)
+        } else {
+            CfgStore.set_str(mut store, schema, key, raw_val.trim())
+        }
+        if ok {
+            applied += 1u32
+        }
+    }
+    applied
+}
+
+/// Encodes a binary sync packet containing **only** `CfgScope.Server` fields from `store`.
+pub fn encode_sync_packet(schema: CfgSchema, store: CfgStore) -> Vec<u8> {
+    let srv_count: u16 = 0u16
+    let n: u64 = schema.fields.len()
+    let i: u64 = 0u64
+    while i < n {
+        if schema.fields[i].scope == CfgScope.Server {
+            srv_count += 1u16
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(CFG_SYNC_MAGIC)
+    out.push_u16_le(CFG_SYNC_VERSION)
+    out.push_u16_le(srv_count)
+    i = 0u64
+    while i < n {
+        if schema.fields[i].scope == CfgScope.Server {
+            let key: str = schema.fields[i].key
+            let val: str = if i < store.values.len() { store.values[i] } else { schema.fields[i].def_str }
+            out.push_u16_le(key.len().to_u16())
+            out.push_str(key)
+            out.push_u32_le(val.len().to_u32())
+            out.push_str(val)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a binary server config sync packet into `store`.
+///
+/// Only fields declared with `CfgScope.Server` are applied (even if a packet attempts to
+/// include `.Client`, `.Common`, or unknown keys). Returns the number of fields applied.
+pub fn decode_sync_packet(
+    mut store: CfgStore,
+    schema: CfgSchema,
+    pkt: [u8]
+) -> Result<u32, ContentError> {
+    if pkt.len() < 4u64 {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(pkt, 0u64) != CFG_SYNC_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if pkt.len() < 8u64 {
+        return .Err(.Truncated)
+    }
+    if wire.get_u16_le(pkt, 4u64) != CFG_SYNC_VERSION {
+        return .Err(.BadVersion)
+    }
+    let count: u64 = wire.get_u16_le(pkt, 6u64).to_u64()
+    let pos: u64 = 8u64
+    let applied: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        if pos + 2u64 > pkt.len() {
+            return .Err(.MalformedPacket)
+        }
+        let klen: u64 = wire.get_u16_le(pkt, pos).to_u64()
+        pos += 2u64
+        if klen > pkt.len() - pos {
+            return .Err(.MalformedPacket)
+        }
+        let key: str = std.text.from_utf8_lossy(pkt[pos..pos + klen])
+        pos += klen
+        if pos + 4u64 > pkt.len() {
+            return .Err(.MalformedPacket)
+        }
+        let vlen: u64 = wire.get_u32_le(pkt, pos).to_u64()
+        pos += 4u64
+        if vlen > pkt.len() - pos {
+            return .Err(.MalformedPacket)
+        }
+        let val: str = std.text.from_utf8_lossy(pkt[pos..pos + vlen])
+        pos += vlen
+        if schema.key_index.lookup(key) is .Some(idx) {
+            if schema.fields[idx.to_u64()].scope == CfgScope.Server {
+                if CfgStore.set_str(mut store, schema, key, val) {
+                    applied += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Ok(applied)
+}

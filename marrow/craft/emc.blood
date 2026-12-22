@@ -1,0 +1,274 @@
+namespace craft
+
+priv const EMC_UNSET: i64 = -1i64
+
+/// Fixed-point Bellman-Ford EMC solver with cycle immunity, zero-cost guards,
+/// and `chance_bps == 10000` filtering.
+///
+/// Populate seed values via `EmcSolver.set_base_value`, run `EmcSolver.solve` (or
+/// `EmcSolver.solve_with_tags`), and query resolved values in `O(log N)` with zero
+/// heap allocations via `EmcSolver.get`.
+pub struct EmcSolver {
+    /// Sorted unique item keys holding strictly positive resolved EMC values.
+    pub keys: Vec<u64>
+    /// Resolved positive EMC values parallel to `keys`.
+    pub values: Vec<i64>
+    priv base_keys: Vec<u64>
+    priv base_vals: Vec<i64>
+}
+
+/// Creates an empty `EmcSolver`.
+pub fn EmcSolver.new() -> EmcSolver {
+    EmcSolver {
+        keys: Vec.new<u64>()
+        values: Vec.new<i64>()
+        base_keys: Vec.new<u64>()
+        base_vals: Vec.new<i64>()
+    }
+}
+
+/// Records a base EMC seed for `key`.
+///
+/// Values `<= 0` clear any previous base value for `key` (zero-cost values are rejected).
+/// Call `EmcSolver.solve` after updating base values to propagate into `keys`/`values`.
+pub fn EmcSolver.set_base_value(mut s: EmcSolver, key: u64, emc: i64) {
+    s.base_keys.push(key)
+    s.base_vals.push(emc)
+}
+
+/// Returns the number of items with resolved positive EMC values.
+pub fn EmcSolver.count(s: EmcSolver) -> u32 {
+    s.keys.len().to_u32()
+}
+
+/// Returns the resolved positive EMC value for `key`, or `.None` if unassigned.
+///
+/// Runs in `O(log N)` binary search with zero heap allocations.
+pub fn EmcSolver.get(s: EmcSolver, key: u64) -> Option<i64> {
+    let slot_opt: Option<u64> = bsearch_u64(s.keys.view_of(), key)
+    let .Some(slot) = slot_opt else {
+        return .None
+    }
+    .Some(s.values[slot])
+}
+
+priv fn tag_min_emc(all_keys: [u64], dist: [i64], tags: TagStore, tag_id: u64) -> i64 {
+    let (lo, hi): (u32, u32) = TagStore.members_range(tags, tag_id)
+    let best: i64 = EMC_UNSET
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        let slot_opt: Option<u64> = bsearch_u64(all_keys, tags.members[i])
+        if slot_opt is .Some(slot) {
+            let v: i64 = dist[slot]
+            if v > 0i64 && (best == EMC_UNSET || v < best) {
+                best = v
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn solve_emc_inner(
+    mut s: EmcSolver,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    use_tags: u8,
+    max_iters: u32,
+) -> u32 {
+    let all_keys: Vec<u64> = Vec.with_capacity<u64>(
+        s.base_keys.len() + recipes.ingredients.len() + recipes.outputs.len(),
+    )
+    let i: u64 = 0u64
+    while i < s.base_keys.len() {
+        all_keys.push(s.base_keys[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < recipes.ingredients.len() {
+        let ing: Ingredient = recipes.ingredients[i]
+        if !ing.is_tag {
+            all_keys.push(ing.key_or_tag)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < recipes.outputs.len() {
+        let o: Output = recipes.outputs[i]
+        if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+            all_keys.push(o.key)
+        }
+        i += 1u64
+    }
+    sort_dedup_u64(mut all_keys)
+
+    let vcount: u64 = all_keys.len()
+    let dist: Vec<i64> = Vec.filled<i64>(vcount, EMC_UNSET)
+
+    // Apply base values in insertion order so later calls overwrite earlier ones.
+    i = 0u64
+    while i < s.base_keys.len() {
+        let slot_opt: Option<u64> = bsearch_u64(all_keys.view_of(), s.base_keys[i])
+        if slot_opt is .Some(slot) {
+            let v: i64 = s.base_vals[i]
+            if v > 0i64 {
+                dist[slot] = v
+            } else {
+                dist[slot] = EMC_UNSET
+            }
+        }
+        i += 1u64
+    }
+
+    // Pre-extract eligible single-distinct-guaranteed-output recipes.
+    let rcount: u64 = recipes.recipes.len()
+    let elig_r: Vec<u32> = Vec.new<u32>()
+    let elig_out_slot: Vec<u32> = Vec.new<u32>()
+    let elig_out_qty: Vec<i64> = Vec.new<i64>()
+    let ri: u64 = 0u64
+    while ri < rcount {
+        let r: RecipeDef = recipes.recipes[ri]
+        let has_out: bool = false
+        let out_key: u64 = 0u64
+        let out_qty: i64 = 0i64
+        let out_ok: bool = true
+        let o_lo: u64 = r.out_off.to_u64()
+        let o_hi: u64 = o_lo + r.out_len.to_u64()
+        let oi: u64 = o_lo
+        while oi < o_hi {
+            let o: Output = recipes.outputs[oi]
+            if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                if !has_out {
+                    has_out = true
+                    out_key = o.key
+                    out_qty = o.count
+                } else if o.key == out_key {
+                    let sum_opt: Option<i64> = checked_add_i64(out_qty, o.count)
+                    let .Some(sv) = sum_opt else {
+                        out_ok = false
+                        break
+                    }
+                    out_qty = sv
+                } else {
+                    // Skip ambiguous multi-distinct-output recipes.
+                    out_ok = false
+                    break
+                }
+            }
+            oi += 1u64
+        }
+        if has_out && out_ok && out_qty > 0i64 {
+            let slot_opt: Option<u64> = bsearch_u64(all_keys.view_of(), out_key)
+            if slot_opt is .Some(os) {
+                elig_r.push(ri.to_u32())
+                elig_out_slot.push(os.to_u32())
+                elig_out_qty.push(out_qty)
+            }
+        }
+        ri += 1u64
+    }
+
+    let iters_run: u32 = 0u32
+    while iters_run < max_iters {
+        let changed: bool = false
+        let ei: u64 = 0u64
+        while ei < elig_r.len() {
+            let r: RecipeDef = recipes.recipes[elig_r[ei].to_u64()]
+            let i_lo: u64 = r.in_off.to_u64()
+            let i_hi: u64 = i_lo + r.in_len.to_u64()
+            let total_in: i64 = 0i64
+            let consumed_count: u32 = 0u32
+            let valid: bool = true
+            let ii: u64 = i_lo
+            while ii < i_hi {
+                let ing: Ingredient = recipes.ingredients[ii]
+                if ing.count < 0i64 {
+                    valid = false
+                    break
+                }
+                if !ing.reusable && ing.count > 0i64 {
+                    let unit_in: i64 = if ing.is_tag {
+                        if use_tags == 0u8 {
+                            EMC_UNSET
+                        } else {
+                            tag_min_emc(all_keys.view_of(), dist.view_of(), tags, ing.key_or_tag)
+                        }
+                    } else {
+                        let s_opt: Option<u64> = bsearch_u64(all_keys.view_of(), ing.key_or_tag)
+                        match s_opt {
+                            .Some(is_idx) => dist[is_idx]
+                            .None => EMC_UNSET
+                        }
+                    }
+                    if unit_in <= 0i64 {
+                        valid = false
+                        break
+                    }
+                    let term_opt: Option<i64> = checked_mul_i64(ing.count, unit_in)
+                    let .Some(term) = term_opt else {
+                        valid = false
+                        break
+                    }
+                    let sum_opt: Option<i64> = checked_add_i64(total_in, term)
+                    let .Some(sv) = sum_opt else {
+                        valid = false
+                        break
+                    }
+                    total_in = sv
+                    consumed_count += 1u32
+                }
+                ii += 1u64
+            }
+            if valid && consumed_count > 0u32 && total_in > 0i64 {
+                let unit_cost: i64 = total_in / elig_out_qty[ei]
+                if unit_cost > 0i64 {
+                    let os: u64 = elig_out_slot[ei].to_u64()
+                    let cur: i64 = dist[os]
+                    if cur == EMC_UNSET || unit_cost < cur {
+                        dist[os] = unit_cost
+                        changed = true
+                    }
+                }
+            }
+            ei += 1u64
+        }
+        iters_run += 1u32
+        if !changed {
+            break
+        }
+    }
+
+    s.keys.clear()
+    s.values.clear()
+    i = 0u64
+    while i < vcount {
+        if dist[i] > 0i64 {
+            s.keys.push(all_keys[i])
+            s.values.push(dist[i])
+        }
+        i += 1u64
+    }
+    iters_run
+}
+
+/// Propagates minimum positive EMC values across direct-input guaranteed recipes.
+///
+/// Stops early once a full relaxation pass produces no improvement, returning the number
+/// of iterations executed (`<= max_iters`). Recipes with tag inputs, `< 10000` bps outputs,
+/// zero consumed inputs, or `i64` overflow are ignored.
+pub fn EmcSolver.solve(mut s: EmcSolver, recipes: RecipeIndex, max_iters: u32) -> u32 {
+    let empty_tags: TagStore = TagStore.new()
+    solve_emc_inner(mut s, recipes, empty_tags, 0u8, max_iters)
+}
+
+/// Same as `EmcSolver.solve`, resolving tag ingredients using the minimum known EMC
+/// among each tag's members in `tags`.
+pub fn EmcSolver.solve_with_tags(
+    mut s: EmcSolver,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    max_iters: u32,
+) -> u32 {
+    solve_emc_inner(mut s, recipes, tags, 1u8, max_iters)
+}

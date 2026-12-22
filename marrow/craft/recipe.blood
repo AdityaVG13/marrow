@@ -1,0 +1,604 @@
+namespace craft
+
+/// Category of crafting or machine recipe stored in a `RecipeIndex`.
+@derive(Copy, Eq)
+pub enum RecipeKind {
+    /// Position-sensitive crafting grid recipe.
+    Shaped
+    /// Position-independent crafting grid recipe.
+    Shapeless
+    /// Furnace, blast furnace, or smoker smelting recipe.
+    Smelting
+    /// External asynchronous machine processing pattern.
+    Processing
+    /// Smithing table upgrade recipe.
+    Smithing
+    /// Brewing stand infusion recipe.
+    Brewing
+    /// Mod-defined custom recipe kind.
+    Custom
+}
+
+/// Returns `true` when `kind` executes asynchronously in an external processing machine.
+pub fn is_processing_kind(kind: RecipeKind) -> bool {
+    match kind {
+        RecipeKind.Processing => true
+        RecipeKind.Shaped => false
+        RecipeKind.Shapeless => false
+        RecipeKind.Smelting => false
+        RecipeKind.Smithing => false
+        RecipeKind.Brewing => false
+        RecipeKind.Custom => false
+    }
+}
+
+/// Single input requirement of a `RecipeDef`.
+@derive(Copy, Eq)
+pub struct Ingredient {
+    /// Item key when `is_tag` is `false`, or tag ID when `is_tag` is `true`.
+    pub key_or_tag: u64
+    /// `true` to match any member of tag `key_or_tag` via `TagStore`.
+    pub is_tag: bool
+    /// `true` when callers must require exact item metadata/NBT equality.
+    pub match_meta: bool
+    /// `true` for catalysts/containers (such as buckets) that are required but not consumed.
+    pub reusable: bool
+    /// Required quantity per craft (or minimum simultaneous quantity when `reusable` is `true`).
+    pub count: i64
+}
+
+/// Creates a standard consumed item `Ingredient`.
+pub fn Ingredient.item(key: u64, count: i64) -> Ingredient {
+    Ingredient {
+        key_or_tag: key
+        is_tag: false
+        match_meta: false
+        reusable: false
+        count: count
+    }
+}
+
+/// Creates a consumed tag `Ingredient` matching any member of `tag_id`.
+pub fn Ingredient.tag(tag_id: u64, count: i64) -> Ingredient {
+    Ingredient {
+        key_or_tag: tag_id
+        is_tag: true
+        match_meta: false
+        reusable: false
+        count: count
+    }
+}
+
+/// Creates a reusable (non-consumed) item catalyst `Ingredient`.
+pub fn Ingredient.catalyst(key: u64, count: i64) -> Ingredient {
+    Ingredient {
+        key_or_tag: key
+        is_tag: false
+        match_meta: false
+        reusable: true
+        count: count
+    }
+}
+
+/// Creates a reusable (non-consumed) tag catalyst `Ingredient`.
+pub fn Ingredient.tag_catalyst(tag_id: u64, count: i64) -> Ingredient {
+    Ingredient {
+        key_or_tag: tag_id
+        is_tag: true
+        match_meta: false
+        reusable: true
+        count: count
+    }
+}
+
+/// Single output slot of a `RecipeDef`.
+@derive(Copy, Eq)
+pub struct Output {
+    /// Produced item key.
+    pub key: u64
+    /// Quantity produced per craft when this output triggers.
+    pub count: i64
+    /// Drop probability in basis points (`10000` = 100% guaranteed).
+    pub chance_bps: u16
+}
+
+/// Creates a guaranteed (`10000` bps) recipe `Output`.
+pub fn Output.guaranteed(key: u64, count: i64) -> Output {
+    Output {
+        key: key
+        count: count
+        chance_bps: CHANCE_FULL_BPS
+    }
+}
+
+/// Creates a probabilistic bonus recipe `Output` with probability `chance_bps` (`0..=10000`).
+pub fn Output.chance(key: u64, count: i64, chance_bps: u16) -> Output {
+    Output {
+        key: key
+        count: count
+        chance_bps: chance_bps
+    }
+}
+
+/// Compact metadata record describing one recipe inside `RecipeIndex`.
+@derive(Copy, Eq)
+pub struct RecipeDef {
+    /// Caller-supplied recipe identifier.
+    pub id: u32
+    /// Recipe category.
+    pub kind: RecipeKind
+    /// Machine category identifier (`0` for generic crafting).
+    pub machine_type: u32
+    /// Processing duration in simulation ticks.
+    pub duration_ticks: u32
+    /// Energy required per craft execution.
+    pub energy_cost: i64
+    /// Start offset into `RecipeIndex.ingredients`.
+    pub in_off: u32
+    /// Number of `Ingredient` entries for this recipe.
+    pub in_len: u16
+    /// Start offset into `RecipeIndex.outputs`.
+    pub out_off: u32
+    /// Number of `Output` entries for this recipe.
+    pub out_len: u16
+    /// Selection priority (higher priority is preferred first by `AutocraftSolver`).
+    pub priority: i16
+}
+
+/// Indexed flat CSR recipe graph with `sim.TrigramIndex` instant name/tag search.
+///
+/// Output reverse postings (`out_recipes`) are ordered by descending `priority`,
+/// then ascending `RecipeDef.id`, then ascending recipe index.
+pub struct RecipeIndex {
+    /// Registered recipe definitions.
+    pub recipes: Vec<RecipeDef>
+    /// Flat ingredient pool indexed by `RecipeDef.in_off .. in_off + in_len`.
+    pub ingredients: Vec<Ingredient>
+    /// Flat output pool indexed by `RecipeDef.out_off .. out_off + out_len`.
+    pub outputs: Vec<Output>
+    /// Searchable display/tag text per recipe (parallel to `recipes`).
+    pub names: Vec<str>
+    /// Case-insensitive substring index over `names`, rebuilt by `RecipeIndex.build`.
+    pub search_index: sim.TrigramIndex
+    /// Sorted unique output item keys.
+    pub out_keys: Vec<u64>
+    /// CSR offsets into `out_recipes` (`out_keys.len() + 1` elements).
+    pub out_offs: Vec<u32>
+    /// Recipe indices producing each output key, sorted by priority descending then ID ascending.
+    pub out_recipes: Vec<u32>
+    /// Sorted unique direct (non-tag) input item keys.
+    pub in_keys: Vec<u64>
+    /// CSR offsets into `in_recipes` (`in_keys.len() + 1` elements).
+    pub in_offs: Vec<u32>
+    /// Sorted unique recipe indices using each direct input key.
+    pub in_recipes: Vec<u32>
+    /// Sorted unique tag input IDs.
+    pub tag_in_keys: Vec<u64>
+    /// CSR offsets into `tag_in_recipes` (`tag_in_keys.len() + 1` elements).
+    pub tag_in_offs: Vec<u32>
+    /// Sorted unique recipe indices using each tag input ID.
+    pub tag_in_recipes: Vec<u32>
+    /// Sorted unique machine type IDs.
+    pub machine_keys: Vec<u32>
+    /// CSR offsets into `machine_recipes` (`machine_keys.len() + 1` elements).
+    pub machine_offs: Vec<u32>
+    /// Sorted unique recipe indices belonging to each machine type.
+    pub machine_recipes: Vec<u32>
+    /// Sorted recipe IDs for `find_by_id` lookup.
+    pub id_keys: Vec<u32>
+    /// Recipe indices parallel to `id_keys`.
+    pub id_indices: Vec<u32>
+}
+
+/// Creates an empty `RecipeIndex`.
+pub fn RecipeIndex.new() -> RecipeIndex {
+    let empty_names: Vec<str> = Vec.new<str>()
+    let trig: sim.TrigramIndex = sim.TrigramIndex.build(empty_names.view_of())
+    let out_offs: Vec<u32> = Vec.new<u32>()
+    out_offs.push(0u32)
+    let in_offs: Vec<u32> = Vec.new<u32>()
+    in_offs.push(0u32)
+    let tag_in_offs: Vec<u32> = Vec.new<u32>()
+    tag_in_offs.push(0u32)
+    let machine_offs: Vec<u32> = Vec.new<u32>()
+    machine_offs.push(0u32)
+    RecipeIndex {
+        recipes: Vec.new<RecipeDef>()
+        ingredients: Vec.new<Ingredient>()
+        outputs: Vec.new<Output>()
+        names: move empty_names
+        search_index: move trig
+        out_keys: Vec.new<u64>()
+        out_offs: move out_offs
+        out_recipes: Vec.new<u32>()
+        in_keys: Vec.new<u64>()
+        in_offs: move in_offs
+        in_recipes: Vec.new<u32>()
+        tag_in_keys: Vec.new<u64>()
+        tag_in_offs: move tag_in_offs
+        tag_in_recipes: Vec.new<u32>()
+        machine_keys: Vec.new<u32>()
+        machine_offs: move machine_offs
+        machine_recipes: Vec.new<u32>()
+        id_keys: Vec.new<u32>()
+        id_indices: Vec.new<u32>()
+    }
+}
+
+/// Appends a recipe with full metadata and searchable `name` text, returning its recipe index.
+///
+/// Call `RecipeIndex.build` after inserting recipes to populate reverse indices and trigram search.
+pub fn RecipeIndex.add_recipe(
+    mut idx: RecipeIndex,
+    id: u32,
+    kind: RecipeKind,
+    machine_type: u32,
+    duration_ticks: u32,
+    energy_cost: i64,
+    priority: i16,
+    ins: [Ingredient],
+    outs: [Output],
+    name: str,
+) -> u32 {
+    let r_idx: u32 = idx.recipes.len().to_u32()
+    let in_off: u32 = idx.ingredients.len().to_u32()
+    let out_off: u32 = idx.outputs.len().to_u32()
+    let i: u64 = 0u64
+    while i < ins.len() {
+        idx.ingredients.push(ins[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < outs.len() {
+        idx.outputs.push(outs[i])
+        i += 1u64
+    }
+    idx.recipes.push(RecipeDef {
+        id: id
+        kind: kind
+        machine_type: machine_type
+        duration_ticks: duration_ticks
+        energy_cost: energy_cost
+        in_off: in_off
+        in_len: ins.len().to_u16()
+        out_off: out_off
+        out_len: outs.len().to_u16()
+        priority: priority
+    })
+    idx.names.push(name.clone())
+    r_idx
+}
+
+/// Convenience helper that adds a recipe with default `machine_type`, `duration_ticks`, `energy_cost`, and `priority` (`0`).
+pub fn RecipeIndex.add_simple(
+    mut idx: RecipeIndex,
+    id: u32,
+    kind: RecipeKind,
+    ins: [Ingredient],
+    outs: [Output],
+    name: str,
+) -> u32 {
+    RecipeIndex.add_recipe(mut idx, id, kind, 0u32, 0u32, 0i64, 0i16, ins, outs, name)
+}
+
+priv fn out_recipe_lt(recipes: [RecipeDef], a: u32, b: u32) -> bool {
+    let ra: RecipeDef = recipes[a.to_u64()]
+    let rb: RecipeDef = recipes[b.to_u64()]
+    if ra.priority != rb.priority {
+        ra.priority > rb.priority
+    } else if ra.id != rb.id {
+        ra.id < rb.id
+    } else {
+        a < b
+    }
+}
+
+priv fn sort_out_posting_slice(mut v: Vec<u32>, lo: u64, hi: u64, recipes: [RecipeDef]) {
+    if hi <= lo + 1u64 {
+        return
+    }
+    let len: u64 = hi - lo
+    let start: u64 = len / 2u64
+    loop {
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+        let root: u64 = start
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= len {
+                break
+            }
+            let best: u64 = root
+            if out_recipe_lt(recipes, v[lo + best], v[lo + left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < len && out_recipe_lt(recipes, v[lo + best], v[lo + right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let tmp: u32 = v[lo + root]
+            v[lo + root] = v[lo + best]
+            v[lo + best] = tmp
+            root = best
+        }
+    }
+    let end: u64 = len - 1u64
+    while end > 0u64 {
+        let tmp: u32 = v[lo]
+        v[lo] = v[lo + end]
+        v[lo + end] = tmp
+        let root: u64 = 0u64
+        loop {
+            let left: u64 = root * 2u64 + 1u64
+            if left >= end {
+                break
+            }
+            let best: u64 = root
+            if out_recipe_lt(recipes, v[lo + best], v[lo + left]) {
+                best = left
+            }
+            let right: u64 = left + 1u64
+            if right < end && out_recipe_lt(recipes, v[lo + best], v[lo + right]) {
+                best = right
+            }
+            if best == root {
+                break
+            }
+            let s: u32 = v[lo + root]
+            v[lo + root] = v[lo + best]
+            v[lo + best] = s
+            root = best
+        }
+        end -= 1u64
+    }
+}
+
+priv fn build_u64_u32_csr(
+    mut p_keys: Vec<u64>,
+    mut p_vals: Vec<u32>,
+    mut keys: Vec<u64>,
+    mut offs: Vec<u32>,
+    mut vals: Vec<u32>,
+) {
+    keys.clear()
+    offs.clear()
+    vals.clear()
+    sort_pairs_u64_u32(mut p_keys, mut p_vals)
+    let has_prev: bool = false
+    let prev_k: u64 = 0u64
+    let prev_v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < p_keys.len() {
+        let k: u64 = p_keys[i]
+        let v: u32 = p_vals[i]
+        if !has_prev || k != prev_k {
+            keys.push(k)
+            offs.push(vals.len().to_u32())
+            vals.push(v)
+            prev_k = k
+            prev_v = v
+            has_prev = true
+        } else if v != prev_v {
+            vals.push(v)
+            prev_v = v
+        }
+        i += 1u64
+    }
+    offs.push(vals.len().to_u32())
+}
+
+/// Rebuilds all reverse CSR indices, the ID lookup table, and the `sim.TrigramIndex`.
+pub fn RecipeIndex.build(mut idx: RecipeIndex) {
+    let rcount: u64 = idx.recipes.len()
+    let op_k: Vec<u64> = Vec.with_capacity<u64>(idx.outputs.len())
+    let op_v: Vec<u32> = Vec.with_capacity<u32>(idx.outputs.len())
+    let ip_k: Vec<u64> = Vec.with_capacity<u64>(idx.ingredients.len())
+    let ip_v: Vec<u32> = Vec.with_capacity<u32>(idx.ingredients.len())
+    let tp_k: Vec<u64> = Vec.new<u64>()
+    let tp_v: Vec<u32> = Vec.new<u32>()
+    let mp_k: Vec<u64> = Vec.with_capacity<u64>(rcount)
+    let mp_v: Vec<u32> = Vec.with_capacity<u32>(rcount)
+    let id_pairs: Vec<u64> = Vec.with_capacity<u64>(rcount)
+
+    let ri: u64 = 0u64
+    while ri < rcount {
+        let r: RecipeDef = idx.recipes[ri]
+        let ru: u32 = ri.to_u32()
+        mp_k.push(r.machine_type.to_u64())
+        mp_v.push(ru)
+        id_pairs.push((r.id.to_u64() << 32u64) | ri)
+
+        let o_lo: u64 = r.out_off.to_u64()
+        let o_hi: u64 = o_lo + r.out_len.to_u64()
+        let oi: u64 = o_lo
+        while oi < o_hi {
+            let o: Output = idx.outputs[oi]
+            if o.count > 0i64 && o.chance_bps > 0u16 {
+                op_k.push(o.key)
+                op_v.push(ru)
+            }
+            oi += 1u64
+        }
+
+        let i_lo: u64 = r.in_off.to_u64()
+        let i_hi: u64 = i_lo + r.in_len.to_u64()
+        let ii: u64 = i_lo
+        while ii < i_hi {
+            let ing: Ingredient = idx.ingredients[ii]
+            if ing.count > 0i64 {
+                if ing.is_tag {
+                    tp_k.push(ing.key_or_tag)
+                    tp_v.push(ru)
+                } else {
+                    ip_k.push(ing.key_or_tag)
+                    ip_v.push(ru)
+                }
+            }
+            ii += 1u64
+        }
+        ri += 1u64
+    }
+
+    build_u64_u32_csr(mut op_k, mut op_v, mut idx.out_keys, mut idx.out_offs, mut idx.out_recipes)
+    // Order each output key's posting list by descending priority, ascending id, ascending index.
+    let ok_n: u64 = idx.out_keys.len()
+    let k: u64 = 0u64
+    while k < ok_n {
+        let lo: u64 = idx.out_offs[k].to_u64()
+        let hi: u64 = idx.out_offs[k + 1u64].to_u64()
+        sort_out_posting_slice(mut idx.out_recipes, lo, hi, idx.recipes.view_of())
+        k += 1u64
+    }
+
+    build_u64_u32_csr(mut ip_k, mut ip_v, mut idx.in_keys, mut idx.in_offs, mut idx.in_recipes)
+    build_u64_u32_csr(mut tp_k, mut tp_v, mut idx.tag_in_keys, mut idx.tag_in_offs, mut idx.tag_in_recipes)
+
+    let m_keys_u64: Vec<u64> = Vec.new<u64>()
+    build_u64_u32_csr(mut mp_k, mut mp_v, mut m_keys_u64, mut idx.machine_offs, mut idx.machine_recipes)
+    idx.machine_keys.clear()
+    let mi: u64 = 0u64
+    while mi < m_keys_u64.len() {
+        idx.machine_keys.push(m_keys_u64[mi].to_u32())
+        mi += 1u64
+    }
+
+    id_pairs.sort()
+    idx.id_keys.clear()
+    idx.id_indices.clear()
+    let has_prev_id: bool = false
+    let prev_id: u32 = 0u32
+    let pi: u64 = 0u64
+    while pi < id_pairs.len() {
+        let pair: u64 = id_pairs[pi]
+        let rid: u32 = (pair >> 32u64).to_u32()
+        let ridx: u32 = (pair & 0xFFFFFFFFu64).to_u32()
+        if !has_prev_id || rid != prev_id {
+            idx.id_keys.push(rid)
+            idx.id_indices.push(ridx)
+            prev_id = rid
+            has_prev_id = true
+        }
+        pi += 1u64
+    }
+
+    idx.search_index = sim.TrigramIndex.build(idx.names.view_of())
+}
+
+/// Returns the total number of recipes registered in `idx`.
+pub fn RecipeIndex.recipe_count(idx: RecipeIndex) -> u32 {
+    idx.recipes.len().to_u32()
+}
+
+/// Looks up the first recipe index with `RecipeDef.id == recipe_id`, or `.None` if absent.
+pub fn RecipeIndex.find_by_id(idx: RecipeIndex, recipe_id: u32) -> Option<u32> {
+    let slot_opt: Option<u64> = bsearch_u32(idx.id_keys.view_of(), recipe_id)
+    let .Some(slot) = slot_opt else {
+        return .None
+    }
+    .Some(idx.id_indices[slot])
+}
+
+/// Returns the half-open `(start, end)` range into `idx.out_recipes` for `output_key`.
+///
+/// Postings are ordered by descending `priority`, then ascending `id`. Zero heap allocation.
+pub fn RecipeIndex.recipes_producing_range(idx: RecipeIndex, output_key: u64) -> (u32, u32) {
+    let slot_opt: Option<u64> = bsearch_u64(idx.out_keys.view_of(), output_key)
+    let .Some(slot) = slot_opt else {
+        return (0u32, 0u32)
+    }
+    (idx.out_offs[slot], idx.out_offs[slot + 1u64])
+}
+
+/// Writes all recipe indices producing `output_key` into `out` and returns the count written.
+///
+/// Clears `out` before writing. Ordering matches `recipes_producing_range`.
+pub fn RecipeIndex.recipes_producing(idx: RecipeIndex, output_key: u64, mut out: Vec<u32>) -> u32 {
+    out.clear()
+    let (lo, hi): (u32, u32) = RecipeIndex.recipes_producing_range(idx, output_key)
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        out.push(idx.out_recipes[i])
+        i += 1u64
+    }
+    hi - lo
+}
+
+/// Writes all sorted unique recipe indices using `input_key` directly or through any tag in `tags`.
+///
+/// Clears `out` before writing and returns the count written.
+pub fn RecipeIndex.recipes_using(
+    idx: RecipeIndex,
+    input_key: u64,
+    tags: TagStore,
+    mut out: Vec<u32>,
+) -> u32 {
+    out.clear()
+    let direct_opt: Option<u64> = bsearch_u64(idx.in_keys.view_of(), input_key)
+    if direct_opt is .Some(slot) {
+        let lo: u64 = idx.in_offs[slot].to_u64()
+        let hi: u64 = idx.in_offs[slot + 1u64].to_u64()
+        let i: u64 = lo
+        while i < hi {
+            out.push(idx.in_recipes[i])
+            i += 1u64
+        }
+    }
+    let key_tags: Vec<u64> = Vec.new<u64>()
+    let _: u32 = TagStore.tags_of_key(tags, input_key, mut key_tags)
+    let ti: u64 = 0u64
+    while ti < key_tags.len() {
+        let tslot_opt: Option<u64> = bsearch_u64(idx.tag_in_keys.view_of(), key_tags[ti])
+        if tslot_opt is .Some(tslot) {
+            let lo: u64 = idx.tag_in_offs[tslot].to_u64()
+            let hi: u64 = idx.tag_in_offs[tslot + 1u64].to_u64()
+            let i: u64 = lo
+            while i < hi {
+                out.push(idx.tag_in_recipes[i])
+                i += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    sort_dedup_u32(mut out)
+    out.len().to_u32()
+}
+
+/// Returns the half-open `(start, end)` range into `idx.machine_recipes` for `machine_type`.
+///
+/// Zero heap allocation.
+pub fn RecipeIndex.recipes_for_machine_range(idx: RecipeIndex, machine_type: u32) -> (u32, u32) {
+    let slot_opt: Option<u64> = bsearch_u32(idx.machine_keys.view_of(), machine_type)
+    let .Some(slot) = slot_opt else {
+        return (0u32, 0u32)
+    }
+    (idx.machine_offs[slot], idx.machine_offs[slot + 1u64])
+}
+
+/// Writes all sorted unique recipe indices for `machine_type` into `out` and returns the count written.
+///
+/// Clears `out` before writing.
+pub fn RecipeIndex.recipes_for_machine(idx: RecipeIndex, machine_type: u32, mut out: Vec<u32>) -> u32 {
+    out.clear()
+    let (lo, hi): (u32, u32) = RecipeIndex.recipes_for_machine_range(idx, machine_type)
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        out.push(idx.machine_recipes[i])
+        i += 1u64
+    }
+    hi - lo
+}
+
+/// Searches indexed recipe names/tags case-insensitively via `sim.TrigramIndex`.
+///
+/// Clears `out`, writes matching sorted recipe indices, and returns the count written.
+pub fn RecipeIndex.search(idx: RecipeIndex, query: str, mut out: Vec<u32>) -> u32 {
+    sim.search_trigrams(idx.search_index, query, mut out)
+    out.len().to_u32()
+}

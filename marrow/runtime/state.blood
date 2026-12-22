@@ -1,0 +1,1034 @@
+namespace runtime
+
+// Persistent runtime state, C11 handle-slot externs, raw ring/clot readers,
+// and `marrow.bcfg` config persistence for the fused `marrow` native library.
+
+/// Number of built-in first-party mods statically fused into `marrow`.
+pub const BUILTIN_MOD_COUNT: u32 = 5u32
+
+/// Maximum number of runtime mod slots (built-in `0..4` plus dynamic overrides).
+pub const MAX_MOD_SLOTS: u32 = 256u32
+
+/// Maximum `.clot` byte length verified in memory during `marrow_mmap_clot` (`128 MiB`).
+pub const MAX_CLOT_VERIFY_BYTES: u64 = 134217728u64
+
+/// Maximum single raw string slice length accepted across the C ABI (`1 MiB`).
+pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
+
+priv const SLOT_CORE: u32 = 0u32
+priv const SLOT_UI: u32 = 1u32
+priv const SLOT_MODS: u32 = 2u32
+priv const SLOT_BRIDGE: u32 = 3u32
+
+priv const CLOT_HEADER_AND_DIR: u64 = 320u64
+priv const CLOT_DIR_ENTRY_BYTES: u64 = 16u64
+priv const CLOT_ALIGN_SHIFT: u64 = 6u64
+priv const CLOT_ASSET_STRIDE: u64 = 32u64
+priv const CLOT_PATCH_STRIDE: u64 = 28u64
+
+priv const MAX_MMAP_SLOTS: u32 = 16u32
+
+/// Minimal C11 global handle-slot and serialization scratch-buffer service.
+pub shareable extern service RtC {
+    /// Acquires the process-wide exclusive runtime mutex.
+    fn mrt_lock() = "mrt_lock"
+    /// Releases the process-wide exclusive runtime mutex.
+    fn mrt_unlock() = "mrt_unlock"
+    /// Reads the opaque `std.hot` handle stored in slot `idx` (`0..7`).
+    fn mrt_slot_get(idx: u32) -> u64 = "mrt_slot_get"
+    /// Writes an opaque `std.hot` handle into slot `idx` (`0..7`).
+    fn mrt_slot_set(idx: u32, val: u64) = "mrt_slot_set"
+    /// Returns the base address of the static 64 KiB `bmod` serialization scratch buffer.
+    fn mrt_scratch_addr() -> u64 = "mrt_scratch_addr"
+    /// Returns the byte capacity of the static `bmod` serialization scratch buffer (`65536`).
+    fn mrt_scratch_cap() -> u64 = "mrt_scratch_cap"
+    /// Allocates `bytes` zero-initialized off-heap bytes (for tests), or `0` on failure.
+    fn mrt_alloc_zero(bytes: u64) -> u64 = "mrt_alloc_zero"
+    /// Frees off-heap memory previously allocated by `mrt_alloc_zero` (no-op on `0`).
+    fn mrt_free(addr: u64) = "mrt_free"
+    /// Copies `len` bytes from raw address `src_addr` to `dst_addr` (null-checked).
+    fn mrt_mem_copy_raw(dst_addr: u64, src_addr: u64, len: u64) = "mrt_mem_copy_raw"
+}
+
+/// Compact per-mod metadata snapshot exposed to `marrow.Host` and `QUERY_MOD_LIST_JSON`.
+pub struct ModMeta {
+    /// Zero-based slot index.
+    pub slot: u32
+    /// Canonical string identifier (for example `"bloodstream"`).
+    pub id: str
+    /// Granted engine capability bitmask.
+    pub caps_mask: u64
+    /// Registered hook bitmask (for dynamic mods, updated from `BMOD_OP_HOOKS_MASK`).
+    pub hooks_mask: u64
+    /// Cumulative trap count observed on this slot.
+    pub traps: u32
+    /// Whether dispatch is currently enabled for this slot.
+    pub enabled: bool
+    /// Whether the 3-in-60 trap firewall has quarantined this slot.
+    pub quarantined: bool
+    /// Most recent dispatch execution time in microseconds.
+    pub last_us: u32
+}
+
+/// Queued log entry emitted by a mod via `marrow.Host.log`.
+pub struct PendingLog {
+    /// Numeric log severity (`0=Info`, `1=Warn`, `2=Error`).
+    pub level: u8
+    /// Identifier of the active mod that emitted the message.
+    pub mod_id: str
+    /// Log message text.
+    pub msg: str
+}
+
+/// Lightweight per-dispatch bridge shared by `RuntimeHost`, `RuntimeGpu`, and `RuntimeSim`.
+///
+/// Kept compact so `std.hot.box_take` / `box_put` inside SDK layer methods stay fast
+/// while avoiding copying `AgentServer` or the 4 KiB `HostFrame`.
+pub struct HostBridge {
+    /// Packed Minecraft version ID (for example `260102`).
+    pub mc_version: u32
+    /// Active host flags (`wire.HOST_FLAG_*`).
+    pub host_flags: u32
+    /// Monotonic frame counter from `HostFrame`.
+    pub frame_index: u64
+    /// Elapsed frame delta time in seconds.
+    pub dt_sec: f32
+    /// Wall-clock or virtual-clock timestamp in nanoseconds.
+    pub time_ns: u64
+    /// World time in ticks (`24000` ticks per day).
+    pub world_time: i64
+    /// Camera world-space position `(x, y, z)`.
+    pub cam_x: f64
+    /// Camera world-space Y coordinate.
+    pub cam_y: f64
+    /// Camera world-space Z coordinate.
+    pub cam_z: f64
+    /// Camera yaw angle in degrees.
+    pub cam_yaw: f32
+    /// Camera pitch angle in degrees.
+    pub cam_pitch: f32
+    /// Active dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// Current rain intensity in `[0.0, 1.0]`.
+    pub rain: f32
+    /// Framebuffer width in physical pixels.
+    pub fb_width: i32
+    /// Framebuffer height in physical pixels.
+    pub fb_height: i32
+    /// Pointer X coordinate in logical GUI pixels.
+    pub mouse_x: f32
+    /// Pointer Y coordinate in logical GUI pixels.
+    pub mouse_y: f32
+    /// Bitmask of currently held mouse buttons.
+    pub mouse_buttons: u32
+    /// Vertical scroll delta for the current frame.
+    pub scroll_y: f32
+    /// 512-bit bitmap of currently held keys.
+    pub keys_down: [u64; 8]
+    /// 512-bit bitmap of keys tapped for the active hook (tick or frame).
+    pub keys_tapped: [u64; 8]
+    /// Raw off-heap address of `CmdRing`.
+    pub cmd_ring_addr: u64
+    /// Raw off-heap address of `PacketArena`.
+    pub packet_arena_addr: u64
+    /// `true` while executing a server-side hook (`HOOK_SERVER_TICK`).
+    pub is_server_hook: bool
+    /// Raw base address of the mounted `.clot` image in slot 0 (`0` if unmounted).
+    pub clot_addr: u64
+    /// Mapped byte length of the mounted `.clot` image in slot 0.
+    pub clot_len: u64
+    /// Active output flags accumulated during the current hook (`wire.OUT_*`).
+    pub out_flags: u32
+    /// `true` when `Gpu.set_fov` was called during the current hook.
+    pub fov_dirty: bool
+    /// Multiplicative FOV scale written by `Gpu.set_fov`.
+    pub out_fov_scale: f32
+    /// `true` when `Gpu.set_camera` was called during the current hook.
+    pub cam_dirty: bool
+    /// Whether detached freecam override is active.
+    pub out_freecam_active: bool
+    /// Detached freecam X coordinate.
+    pub out_fc_x: f64
+    /// Detached freecam Y coordinate.
+    pub out_fc_y: f64
+    /// Detached freecam Z coordinate.
+    pub out_fc_z: f64
+    /// Detached freecam yaw in degrees.
+    pub out_fc_yaw: f32
+    /// Detached freecam pitch in degrees.
+    pub out_fc_pitch: f32
+    /// Identifier of the mod currently executing.
+    pub active_mod_id: str
+    /// Runtime key-value string configuration store.
+    pub config: Map<str, str>
+    /// Compact metadata for loaded mods (`0..mod_count`).
+    pub mods: Vec<ModMeta>
+    /// Dynamic mod source paths keyed by slot index.
+    pub dyn_paths: Map<u32, str>
+    /// Queued log entries flushed into `AgentServer` after each hook.
+    pub pending_logs: Vec<PendingLog>
+    /// Queued mod enable/disable toggles `(slot, enabled)`.
+    pub pending_toggles: Vec<(u32, bool)>
+    /// Queued hot-reload requests `(slot, dll_path)`.
+    pub pending_reloads: Vec<(u32, str)>
+    /// Queued shader pack selection (`>= 0` when set).
+    pub pending_pack: i32
+    /// Whether `pending_pack` snaps immediately without transition.
+    pub pending_pack_instant: bool
+    /// Queued shader uniform knob updates `(name, value)`.
+    pub pending_knobs: Vec<(str, f32)>
+    /// World generation seed exposed via `Sim.seed`.
+    pub sim_seed: u64
+    /// Sparse block state overrides keyed by `marrow.pack_block_pos`.
+    pub sim_blocks: Map<u64, u32>
+    /// Live SoA factory machine graph exposed via `Sim.node_*`.
+    pub sim_machines: sim.MachineWorld
+    /// Total terrain columns emitted via `Sim.emit_column`.
+    pub sim_columns_emitted: u64
+    /// Total ore blocks emitted via `Sim.emit_ore`.
+    pub sim_ores_emitted: u64
+}
+
+/// Core singleton runtime state persisted across C ABI calls via `std.hot`.
+pub struct RuntimeCore {
+    /// `true` after `marrow_init` succeeds and before `marrow_shutdown`.
+    pub initialized: bool
+    /// Flags supplied via `marrow_set_config("game_dir", ...)`.
+    pub config_flags: u32
+    /// Combined host flags active for this session (`wire.HOST_FLAG_*`).
+    pub host_flags: u32
+    /// Absolute path to the Minecraft game directory.
+    pub game_dir: str
+    /// Configured `.clot` path (may be set before `marrow_init`).
+    pub clot_path: str
+    /// Optional loopback port hint for `marrow/agent` (`0` = ephemeral).
+    pub agent_port_hint: u32
+    /// Active `.clot` mmap slot (`0`).
+    pub clot_slot: u32
+    /// Base address of mounted `.clot` in slot 0 (`0` if unmounted).
+    pub clot_addr: u64
+    /// Mapped byte length of mounted `.clot` in slot 0.
+    pub clot_len: u64
+    /// Elapsed `.clot` mount + verify time in microseconds.
+    pub clot_mmap_us: u64
+    /// Elapsed `marrow_init` time in microseconds (`>= 1` after init).
+    pub boot_us: u64
+    /// Packed Minecraft version integer.
+    pub mc_version: u32
+    /// Human-readable Minecraft version string (for example `"26.1.2"`).
+    pub mc_ver_str: str
+    /// OpenGL proc loader address passed to `marrow_init` (`0` when headless/server).
+    pub gl_loader: u64
+    /// `true` once lazy GL initialization has been attempted.
+    pub gl_attempted: bool
+    /// `true` when OpenGL pipeline initialized successfully.
+    pub gl_ready: bool
+    /// Most recent `HostFrame` raw address seen from the host.
+    pub frame_addr: u64
+    /// Cached copy of the 4,096-byte `HostFrame`.
+    pub frame: wire.HostFrame
+    /// Cached union of active hook bits written to `HF_ACTIVE_HOOKS_MASK`.
+    pub active_hooks_mask: u64
+    /// Total loaded mod count (`>= BUILTIN_MOD_COUNT`).
+    pub mod_count: u32
+    /// Dynamic mod hook bitmasks returned by `BMOD_OP_HOOKS_MASK`.
+    pub dyn_hooks: [u64; 256]
+    /// 512-bit bitmap of currently held keys.
+    pub keys_down: [u64; 8]
+    /// 512-bit bitmap of keys tapped since the last `HOOK_CLIENT_TICK`.
+    pub keys_tapped_tick: [u64; 8]
+    /// 512-bit bitmap of keys tapped since the last `HOOK_FRAME_END`.
+    pub keys_tapped_frame: [u64; 8]
+    /// Previous mouse button bitmask for rising-edge click detection.
+    pub prev_mouse_buttons: u32
+    /// `true` when left mouse button transitioned from up to down this frame.
+    pub mouse_clicked: bool
+    /// Accumulated vertical scroll delta for the current frame.
+    pub scroll_y: f32
+    /// Pending pack index set via `marrow_set_config("pack", ...)` before init (`-1` none).
+    pub init_pack: i32
+    /// Pending knobs set via `marrow_set_config("knob.<name>", ...)` before init.
+    pub init_knobs: Vec<(str, f32)>
+    /// Most recent runtime error or trap message returned by `QUERY_LAST_ERROR`.
+    pub last_error: str
+    /// Active GPU rendering pipeline.
+    pub gpu: gpu.GpuPipeline
+    /// Active loopback agent control server.
+    pub agent: agent.AgentServer
+}
+
+/// Container holding the five statically fused first-party mod states.
+pub struct BuiltinMods {
+    /// Slot 0: Bloodstream shader loader and drawer.
+    pub bloodstream: bloodstream.BloodstreamState
+    /// Slot 1: Vitals quiet FPS and telemetry HUD.
+    pub vitals: vitals.VitalsState
+    /// Slot 2: Optic smooth zoom and freecam.
+    pub optic: optic.OpticState
+    /// Slot 3: Probe live mod inspector and reloader.
+    pub probe: probe.ProbeState
+    /// Slot 4: Siphon SoA factory simulation and worldgen.
+    pub siphon: siphon.SiphonState
+}
+
+/// Constructs an empty `wire.HostFrame`.
+pub fn zero_host_frame() -> wire.HostFrame {
+    wire.HostFrame { bytes: [0u8; 4096] }
+}
+
+/// Constructs the five default built-in first-party mod metadata entries.
+pub fn default_mod_metas() -> Vec<ModMeta> {
+    let out: Vec<ModMeta> = Vec.with_capacity<ModMeta>(8u64)
+    out.push(ModMeta {
+        slot: 0u32,
+        id: "bloodstream",
+        caps_mask: manifest.CAP_RENDER | manifest.CAP_WORLD_READ | manifest.CAP_INPUT | manifest.CAP_HUD,
+        hooks_mask: wire.HOOK_INIT
+            | wire.HOOK_SHUTDOWN
+            | wire.HOOK_RESIZE
+            | wire.HOOK_FRAME_BEGIN
+            | wire.HOOK_WORLD_POST
+            | wire.HOOK_HUD_2D
+            | wire.HOOK_CLIENT_TICK,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: 1u32,
+        id: "vitals",
+        caps_mask: manifest.CAP_HUD,
+        hooks_mask: wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: 2u32,
+        id: "optic",
+        caps_mask: manifest.CAP_RENDER | manifest.CAP_INPUT,
+        hooks_mask: wire.HOOK_FRAME_BEGIN,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: 3u32,
+        id: "probe",
+        caps_mask: manifest.CAP_HOST | manifest.CAP_HUD | manifest.CAP_INPUT,
+        hooks_mask: wire.HOOK_CLIENT_TICK | wire.HOOK_HUD_2D,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out.push(ModMeta {
+        slot: 4u32,
+        id: "siphon",
+        caps_mask: manifest.CAP_GEN | manifest.CAP_MACHINE | manifest.CAP_HUD | manifest.CAP_NET,
+        hooks_mask: wire.HOOK_SERVER_TICK
+            | wire.HOOK_CLIENT_TICK
+            | wire.HOOK_CHUNK_GEN
+            | wire.HOOK_HUD_2D
+            | wire.HOOK_NET_S2C,
+        traps: 0u32,
+        enabled: true,
+        quarantined: false,
+        last_us: 0u32,
+    })
+    out
+}
+
+/// Constructs an empty `HostBridge`.
+pub fn HostBridge.new() -> HostBridge {
+    HostBridge {
+        mc_version: wire.MC_26_1_2,
+        host_flags: 0u32,
+        frame_index: 0u64,
+        dt_sec: 1.0f32 / 60.0f32,
+        time_ns: 0u64,
+        world_time: 0i64,
+        cam_x: 0.0f64,
+        cam_y: 0.0f64,
+        cam_z: 0.0f64,
+        cam_yaw: 0.0f32,
+        cam_pitch: 0.0f32,
+        dim: 0i32,
+        rain: 0.0f32,
+        fb_width: 1280i32,
+        fb_height: 720i32,
+        mouse_x: 0.0f32,
+        mouse_y: 0.0f32,
+        mouse_buttons: 0u32,
+        scroll_y: 0.0f32,
+        keys_down: [0u64; 8],
+        keys_tapped: [0u64; 8],
+        cmd_ring_addr: 0u64,
+        packet_arena_addr: 0u64,
+        is_server_hook: false,
+        clot_addr: 0u64,
+        clot_len: 0u64,
+        out_flags: 0u32,
+        fov_dirty: false,
+        out_fov_scale: 1.0f32,
+        cam_dirty: false,
+        out_freecam_active: false,
+        out_fc_x: 0.0f64,
+        out_fc_y: 0.0f64,
+        out_fc_z: 0.0f64,
+        out_fc_yaw: 0.0f32,
+        out_fc_pitch: 0.0f32,
+        active_mod_id: "runtime",
+        config: Map.new<str, str>(),
+        mods: default_mod_metas(),
+        dyn_paths: Map.new<u32, str>(),
+        pending_logs: Vec.new<PendingLog>(),
+        pending_toggles: Vec.new<(u32, bool)>(),
+        pending_reloads: Vec.new<(u32, str)>(),
+        pending_pack: -1i32,
+        pending_pack_instant: false,
+        pending_knobs: Vec.new<(str, f32)>(),
+        sim_seed: 0u64,
+        sim_blocks: Map.new<u64, u32>(),
+        sim_machines: sim.MachineWorld.new(0u64),
+        sim_columns_emitted: 0u64,
+        sim_ores_emitted: 0u64,
+    }
+}
+
+/// Constructs an uninitialized offline `GpuPipeline` via `gpu.init_gpu(0, "")`.
+pub fn offline_gpu() -> gpu.GpuPipeline needs { sys.SysC } {
+    gpu.init_gpu(0u64, "")
+}
+
+/// Constructs an uninitialized `RuntimeCore`.
+pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
+    RuntimeCore {
+        initialized: false,
+        config_flags: 0u32,
+        host_flags: 0u32,
+        game_dir: "",
+        clot_path: "",
+        agent_port_hint: 0u32,
+        clot_slot: 0u32,
+        clot_addr: 0u64,
+        clot_len: 0u64,
+        clot_mmap_us: 0u64,
+        boot_us: 0u64,
+        mc_version: wire.MC_26_1_2,
+        mc_ver_str: "26.1.2",
+        gl_loader: 0u64,
+        gl_attempted: false,
+        gl_ready: false,
+        frame_addr: 0u64,
+        frame: zero_host_frame(),
+        active_hooks_mask: 0u64,
+        mod_count: BUILTIN_MOD_COUNT,
+        dyn_hooks: [0u64; 256],
+        keys_down: [0u64; 8],
+        keys_tapped_tick: [0u64; 8],
+        keys_tapped_frame: [0u64; 8],
+        prev_mouse_buttons: 0u32,
+        mouse_clicked: false,
+        scroll_y: 0.0f32,
+        init_pack: -1i32,
+        init_knobs: Vec.new<(str, f32)>(),
+        last_error: "",
+        gpu: offline_gpu(),
+        agent: agent.new_offline("", "26.1.2", "", 0u32),
+    }
+}
+
+/// Constructs default state for all five built-in first-party mods.
+pub fn BuiltinMods.new() -> BuiltinMods {
+    BuiltinMods {
+        bloodstream: bloodstream.BloodstreamState.new(),
+        vitals: vitals.VitalsState.new(),
+        optic: optic.OpticState.new(),
+        probe: probe.ProbeState.new(),
+        siphon: siphon.SiphonState.new(16u32),
+    }
+}
+
+/// Lazily allocates the four `std.hot` singleton boxes when first called.
+/// Caller must hold `RtC.mrt_lock()`.
+pub fn ensure_slots() needs { sys.SysC, RtC } {
+    if RtC.mrt_slot_get(SLOT_CORE) == 0u64 {
+        let h: u64 = std.hot.box_new_shared<RuntimeCore>(RuntimeCore.new())
+        RtC.mrt_slot_set(SLOT_CORE, h)
+    }
+    if RtC.mrt_slot_get(SLOT_UI) == 0u64 {
+        let h: u64 = std.hot.box_new_shared<ui.UiContext>(ui.UiContext.new())
+        RtC.mrt_slot_set(SLOT_UI, h)
+    }
+    if RtC.mrt_slot_get(SLOT_MODS) == 0u64 {
+        let h: u64 = std.hot.box_new_shared<BuiltinMods>(BuiltinMods.new())
+        RtC.mrt_slot_set(SLOT_MODS, h)
+    }
+    if RtC.mrt_slot_get(SLOT_BRIDGE) == 0u64 {
+        let h: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+        RtC.mrt_slot_set(SLOT_BRIDGE, h)
+    }
+}
+
+/// Returns the `std.hot` handle for `ui.UiContext`.
+pub fn ui_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_UI)
+}
+
+/// Returns the `std.hot` handle for `HostBridge`.
+pub fn bridge_handle() -> u64 needs { RtC } {
+    RtC.mrt_slot_get(SLOT_BRIDGE)
+}
+
+/// Reads a single key bit from a 512-bit key bitmap.
+pub fn bitmap_get(bits: [u64; 8], code: u32) -> bool {
+    if code >= 512u32 {
+        return false
+    }
+    let word: u64 = (code >> 6u32).to_u64()
+    let mask: u64 = 1u64 << (code & 63u32).to_u64()
+    (bits[word] & mask) != 0u64
+}
+
+/// Sets or clears a single key bit in a 512-bit key bitmap.
+pub fn bitmap_set(mut bits: [u64; 8], code: u32, down: bool) -> [u64; 8] {
+    if code >= 512u32 {
+        return bits
+    }
+    let word: u64 = (code >> 6u32).to_u64()
+    let mask: u64 = 1u64 << (code & 63u32).to_u64()
+    if down {
+        bits[word] = bits[word] | mask
+    } else {
+        bits[word] = bits[word] & (~mask)
+    }
+    bits
+}
+
+/// Joins two path segments with a single `/` separator when `base` is non-empty.
+pub fn path_join(base: str, leaf: str) -> str {
+    if base.len() == 0u64 {
+        return leaf.clone()
+    }
+    let last: u8 = base.byte(base.len() - 1u64)
+    if last == '/' || last == '\\' {
+        "${base}${leaf}"
+    } else {
+        "${base}/${leaf}"
+    }
+}
+
+/// Formats a packed Minecraft version ID into its canonical dotted string.
+pub fn format_mc_version(mc_ver: u32) -> str {
+    if mc_ver == wire.MC_1_7_10 {
+        "1.7.10"
+    } else if mc_ver == wire.MC_1_21_1 {
+        "1.21.1"
+    } else if mc_ver == wire.MC_26_1_2 {
+        "26.1.2"
+    } else if mc_ver == 0u32 {
+        "unknown"
+    } else {
+        "${mc_ver}"
+    }
+}
+
+/// Reads a UTF-8 byte slice from a raw `(ptr, len)` C ABI pair (clamped to `MAX_ABI_STR_BYTES`).
+pub fn read_abi_bytes(ptr: u64, len: u64) -> Vec<u8> needs { sys.SysC } {
+    if ptr == 0u64 || len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let n: u64 = if len > MAX_ABI_STR_BYTES { MAX_ABI_STR_BYTES } else { len }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(ptr, mut buf.view_of_mut())
+    buf
+}
+
+/// Converts a `Vec<u8>` to a UTF-8 string (replacing invalid sequences safely).
+pub fn bytes_to_str(data: [u8]) -> str {
+    if data.len() == 0u64 {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+/// Reads a NUL-terminated UTF-8 string from a fixed C byte buffer.
+pub fn cbuf_to_str(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1u64
+    }
+    if n == 0u64 {
+        return ""
+    }
+    bytes_to_str(buf[0u64..n])
+}
+
+/// Reads a little-endian `u64` from raw address `addr`.
+pub fn raw_read_u64(addr: u64) -> u64 needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    std.bytes.load_u64_le(tmp, 0u64)
+}
+
+/// Writes a little-endian `u64` to raw address `addr`.
+pub fn raw_write_u64(addr: u64, v: u64) needs { sys.SysC } {
+    let tmp: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+/// Reads a little-endian `u32` from raw address `addr`.
+pub fn raw_read_u32(addr: u64) -> u32 needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    sys.SysC.msys_mem_copy(addr, mut tmp)
+    std.bytes.load_u32_le(tmp, 0u64)
+}
+
+/// Writes a little-endian `u32` to raw address `addr`.
+pub fn raw_write_u32(addr: u64, v: u32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+/// Writes a little-endian `f32` to raw address `addr`.
+pub fn raw_write_f32(addr: u64, v: f32) needs { sys.SysC } {
+    raw_write_u32(addr, v.to_bits())
+}
+
+/// Writes a little-endian `f64` to raw address `addr`.
+pub fn raw_write_f64(addr: u64, v: f64) needs { sys.SysC } {
+    raw_write_u64(addr, v.to_bits())
+}
+
+/// Pushes a single framed command directly into the off-heap `CmdRing` at `ring_addr`.
+pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> bool needs { sys.SysC } {
+    if ring_addr == 0u64 || payload.len() > wire.CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = raw_read_u64(ring_addr + wire.RING_WRITE_OFF)
+    let r: u64 = raw_read_u64(ring_addr + wire.RING_READ_OFF)
+    if w >= wire.CMD_RING_DATA_BYTES || r >= wire.CMD_RING_DATA_BYTES {
+        return false
+    }
+    let step: u64 = wire.CMD_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    if w + step > wire.CMD_RING_DATA_BYTES {
+        if r == 0u64 || step >= r {
+            return false
+        }
+        if w + wire.CMD_HEADER_BYTES <= wire.CMD_RING_DATA_BYTES {
+            let wrap_hdr: [u8; 8] = [0u8; 8]
+            wire.put_u16_le(mut wrap_hdr, 0u64, wire.CMD_WRAP)
+            wire.put_u16_le(mut wrap_hdr, 2u64, 0u16)
+            wire.put_u32_le(mut wrap_hdr, 4u64, 0u32)
+            sys.SysC.msys_mem_write(ring_addr + wire.RING_DATA_OFF + w, wrap_hdr)
+        }
+        w = 0u64
+    } else if w < r && w + step >= r {
+        return false
+    }
+    let next_w: u64 = if w + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { w + step }
+    if next_w == r {
+        return false
+    }
+    let hdr: [u8; 8] = [0u8; 8]
+    wire.put_u16_le(mut hdr, 0u64, opcode)
+    wire.put_u16_le(mut hdr, 2u64, flags)
+    wire.put_u32_le(mut hdr, 4u64, payload.len().to_u32())
+    let base: u64 = ring_addr + wire.RING_DATA_OFF + w
+    sys.SysC.msys_mem_write(base, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(base + wire.CMD_HEADER_BYTES, payload)
+    }
+    raw_write_u64(ring_addr + wire.RING_WRITE_OFF, next_w)
+    true
+}
+
+/// Pushes a single framed packet into one 128 KiB half-ring (`c2s` or `s2c`) of `PacketArena`.
+pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    if half_addr == 0u64 || payload.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
+    let r: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
+    if w >= wire.PACKET_RING_DATA_BYTES || r >= wire.PACKET_RING_DATA_BYTES {
+        return false
+    }
+    let step: u64 = wire.PACKET_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+    if w + step > wire.PACKET_RING_DATA_BYTES {
+        if r == 0u64 || step >= r {
+            return false
+        }
+        if w + wire.PACKET_HEADER_BYTES <= wire.PACKET_RING_DATA_BYTES {
+            let wrap_hdr: [u8; 16] = [0u8; 16]
+            wire.put_u32_le(mut wrap_hdr, 12u64, wire.PACKET_WRAP_LEN)
+            sys.SysC.msys_mem_write(half_addr + wire.RING_DATA_OFF + w, wrap_hdr)
+        }
+        w = 0u64
+    } else if w < r && w + step >= r {
+        return false
+    }
+    let next_w: u64 = if w + step >= wire.PACKET_RING_DATA_BYTES { 0u64 } else { w + step }
+    if next_w == r {
+        return false
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut hdr, 0u64, chan_hash)
+    wire.put_u32_le(mut hdr, 8u64, sender)
+    wire.put_u32_le(mut hdr, 12u64, payload.len().to_u32())
+    let base: u64 = half_addr + wire.RING_DATA_OFF + w
+    sys.SysC.msys_mem_write(base, hdr)
+    if payload.len() > 0u64 {
+        sys.SysC.msys_mem_write(base + wire.PACKET_HEADER_BYTES, payload)
+    }
+    raw_write_u64(half_addr + wire.RING_WRITE_OFF, next_w)
+    true
+}
+
+/// Peeks the head packet of a `PacketArena` half-ring and pops it only when its
+/// `channel_hash` equals `want_channel` (leaving unrelated channels untouched).
+pub fn raw_packet_pop_channel(
+    half_addr: u64,
+    want_channel: u64,
+    mut out: [u8],
+) -> Option<(u32, u32)> needs { sys.SysC } {
+    if half_addr == 0u64 {
+        return .None
+    }
+    let r: u64 = raw_read_u64(half_addr + wire.RING_READ_OFF)
+    let w: u64 = raw_read_u64(half_addr + wire.RING_WRITE_OFF)
+    let guard: u32 = 0u32
+    while r != w && r + wire.PACKET_HEADER_BYTES <= wire.PACKET_RING_DATA_BYTES && guard < 4u32 {
+        guard += 1u32
+        let base: u64 = half_addr + wire.RING_DATA_OFF + r
+        let hdr: [u8; 16] = [0u8; 16]
+        sys.SysC.msys_mem_copy(base, mut hdr)
+        let ch: u64 = wire.get_u64_le(hdr, 0u64)
+        let sender: u32 = wire.get_u32_le(hdr, 8u64)
+        let plen_u32: u32 = wire.get_u32_le(hdr, 12u64)
+        if plen_u32 == wire.PACKET_WRAP_LEN {
+            r = 0u64
+            continue
+        }
+        let plen: u64 = plen_u32.to_u64()
+        if r + wire.PACKET_HEADER_BYTES + plen > wire.PACKET_RING_DATA_BYTES {
+            return .None
+        }
+        if ch != want_channel {
+            return .None
+        }
+        let copy_n: u64 = if plen < out.len() { plen } else { out.len() }
+        if copy_n > 0u64 {
+            sys.SysC.msys_mem_copy(base + wire.PACKET_HEADER_BYTES, mut out[0u64..copy_n])
+        }
+        let step: u64 = wire.PACKET_HEADER_BYTES + ((plen + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
+        let next_r: u64 = if r + step >= wire.PACKET_RING_DATA_BYTES { 0u64 } else { r + step }
+        raw_write_u64(half_addr + wire.RING_READ_OFF, next_r)
+        return .Some((sender, plen_u32))
+    }
+    .None
+}
+
+/// Pops one `wire.EventRecord` directly from the off-heap `EventRing` at `ring_addr`.
+pub fn raw_event_pop(ring_addr: u64) -> Option<wire.EventRecord> needs { sys.SysC } {
+    if ring_addr == 0u64 {
+        return .None
+    }
+    let w: u64 = raw_read_u64(ring_addr + wire.RING_WRITE_OFF)
+    let r: u64 = raw_read_u64(ring_addr + wire.RING_READ_OFF)
+    if r >= w {
+        return .None
+    }
+    let slot: u64 = r % wire.EVENT_RING_CAP
+    let off: u64 = wire.RING_DATA_OFF + slot * wire.EVENT_RECORD_BYTES
+    let rec: [u8; 16] = [0u8; 16]
+    sys.SysC.msys_mem_copy(ring_addr + off, mut rec)
+    raw_write_u64(ring_addr + wire.RING_READ_OFF, r + 1u64)
+    .Some(wire.EventRecord {
+        kind: wire.get_u16_le(rec, 0u64),
+        mods: wire.get_u16_le(rec, 2u64),
+        a: wire.get_i32_le(rec, 4u64),
+        b: wire.get_i32_le(rec, 8u64),
+        c: wire.get_u32_le(rec, 12u64),
+    })
+}
+
+/// Reads a `(byte_off, elem_count, byte_len)` directory tuple from a mapped `.clot` image.
+priv fn clot_section_bounds(clot_addr: u64, clot_len: u64, sect_idx: u64) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+    if clot_addr == 0u64 || clot_len < CLOT_HEADER_AND_DIR || sect_idx >= pack.MAX_SECTIONS {
+        return .None
+    }
+    let sect_count: u64 = raw_read_u32(clot_addr + 28u64).to_u64()
+    if sect_count > pack.MAX_SECTIONS || sect_idx >= sect_count {
+        return .None
+    }
+    let total: u64 = raw_read_u64(clot_addr + 16u64)
+    let limit: u64 = if total < clot_len { total } else { clot_len }
+    let base: u64 = pack.HEADER_BYTES + sect_idx * CLOT_DIR_ENTRY_BYTES
+    let off_g: u32 = raw_read_u32(clot_addr + base)
+    let elem_count: u64 = raw_read_u32(clot_addr + base + 4u64).to_u64()
+    let byte_len: u64 = raw_read_u64(clot_addr + base + 8u64)
+    if byte_len == 0u64 {
+        return .None
+    }
+    let off: u64 = off_g.to_u64() << CLOT_ALIGN_SHIFT
+    if off < CLOT_HEADER_AND_DIR || off > limit || byte_len > limit - off {
+        return .None
+    }
+    .Some((off, elem_count, byte_len))
+}
+
+priv fn clot_lower_bound(hashes_addr: u64, n: u64, target: u64) -> u64 needs { sys.SysC } {
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = raw_read_u64(hashes_addr + mid * 8u64)
+        if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Resolves an asset's `(raw_addr, byte_len)` inside `mmap`'d `.clot` `SECT_ASSET_VFS`
+/// without copying the whole `.clot` image.
+pub fn clot_locate_asset(clot_addr: u64, clot_len: u64, path_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let (sec_off, n, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_ASSET_VFS) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n == 0u64 || n > sec_len / CLOT_ASSET_STRIDE {
+        return .None
+    }
+    let (arena_off, _an, arena_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_DATA_ARENA) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sec_addr: u64 = clot_addr + sec_off
+    let pos: u64 = clot_lower_bound(sec_addr, n, path_hash)
+    if pos >= n || raw_read_u64(sec_addr + pos * 8u64) != path_hash {
+        return .None
+    }
+    let data_off: u64 = raw_read_u64(sec_addr + 16u64 * n + pos * 8u64)
+    let data_len: u64 = raw_read_u32(sec_addr + 24u64 * n + pos * 4u64).to_u64()
+    if data_off > arena_len || data_len > arena_len - data_off {
+        return .None
+    }
+    .Some((clot_addr + arena_off + data_off, data_len))
+}
+
+/// Resolves a pre-patched JVM class's `(raw_addr, byte_len)` inside `mmap`'d `.clot`
+/// `SECT_CLASS_PATCHES` without copying the whole `.clot` image.
+pub fn clot_locate_class_patch(clot_addr: u64, clot_len: u64, name_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
+    let (sec_off, n, sec_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_CLASS_PATCHES) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n == 0u64 || n > sec_len / CLOT_PATCH_STRIDE {
+        return .None
+    }
+    let (arena_off, _an, arena_len) = match clot_section_bounds(clot_addr, clot_len, pack.SECT_DATA_ARENA) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sec_addr: u64 = clot_addr + sec_off
+    let pos: u64 = clot_lower_bound(sec_addr, n, name_hash)
+    if pos >= n || raw_read_u64(sec_addr + pos * 8u64) != name_hash {
+        return .None
+    }
+    let data_off: u64 = raw_read_u64(sec_addr + 8u64 * n + pos * 8u64)
+    let data_len: u64 = raw_read_u32(sec_addr + 24u64 * n + pos * 4u64).to_u64()
+    if data_off > arena_len || data_len > arena_len - data_off {
+        return .None
+    }
+    .Some((clot_addr + arena_off + data_off, data_len))
+}
+
+/// Returns a human-readable error message for `pack.ClotError`.
+pub fn clot_error_str(err: pack.ClotError) -> str {
+    match err {
+        .BadMagic => "clot bad magic",
+        .BadVersion => "clot unsupported version",
+        .Truncated => "clot truncated",
+        .DigestMismatch => "clot digest mismatch",
+        .SectionOutOfBounds => "clot section out of bounds",
+    }
+}
+
+/// Returns `<game_dir>/config/marrow.bcfg`.
+pub fn bcfg_path(game_dir: str) -> str {
+    path_join(path_join(game_dir, "config"), "marrow.bcfg")
+}
+
+/// Loads `<game_dir>/config/marrow.bcfg` into `bs` when present.
+pub fn load_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        return
+    }
+    let p: str = bcfg_path(game_dir)
+    let has_file: bool = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !has_file {
+        return
+    }
+    let txt: str = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    bloodstream.decode_config(mut bs, txt)
+    bs.dirty_config = false
+}
+
+/// Atomically writes `bs` to `<game_dir>/config/marrow.bcfg` and clears `dirty_config`.
+pub fn save_bcfg(game_dir: str, mut bs: bloodstream.BloodstreamState) needs { std.sys.Fs } {
+    if game_dir.len() == 0u64 {
+        bs.dirty_config = false
+        return
+    }
+    let cfg_dir: str = path_join(game_dir, "config")
+    let _mk: bool = try {
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let encoded: str = bloodstream.encode_config(bs)
+    let raw: [u8] = encoded
+    let _ok: bool = try {
+        std.sys.Fs.write_atomic(bcfg_path(game_dir), raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    bs.dirty_config = false
+}
+
+/// Appends a JSON-escaped string (including surrounding quotes) to `out`.
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            let hex: [u8] = "0123456789abcdef"
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 15u8).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Computes the union of enabled, non-quarantined hook bits across built-in and dynamic mods.
+pub fn compute_active_hooks(
+    core: RuntimeCore,
+    mods_meta: Vec<ModMeta>,
+) -> u64 needs { sys.SysC } {
+    let mask: u64 = wire.HOOK_INIT | wire.HOOK_SHUTDOWN | wire.HOOK_RESIZE | wire.HOOK_FRAME_END | wire.HOOK_INPUT
+    let i: u32 = 0u32
+    while i < MAX_MOD_SLOTS {
+        let idx: u64 = i.to_u64()
+        let enabled: bool = core.agent.mod_enabled[idx]
+        let quarantined: bool = agent.is_mod_quarantined(core.agent, i)
+        if enabled && !quarantined {
+            if sys.SysC.msys_dyn_is_loaded(i) != 0i32 {
+                mask = mask | core.dyn_hooks[idx]
+            } else if idx < mods_meta.len() {
+                mask = mask | mods_meta[idx].hooks_mask
+            }
+        }
+        i += 1u32
+    }
+    if core.agent.ready {
+        mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
+    }
+    mask
+}
+
+/// Clones `ModMeta` explicitly (portable across `blood 0.0.12` and `0.0.13`).
+pub fn clone_mod_meta(m: ModMeta) -> ModMeta {
+    ModMeta {
+        slot: m.slot,
+        id: m.id.clone(),
+        caps_mask: m.caps_mask,
+        hooks_mask: m.hooks_mask,
+        traps: m.traps,
+        enabled: m.enabled,
+        quarantined: m.quarantined,
+        last_us: m.last_us,
+    }
+}
+
+/// Ensures `bridge.mods` contains an entry for every slot up to `count` and syncs `agent.mod_ids`.
+pub fn sync_mod_tables(mut core: RuntimeCore, mut bridge: HostBridge) {
+    while bridge.mods.len() < core.mod_count.to_u64() {
+        let s: u32 = bridge.mods.len().to_u32()
+        bridge.mods.push(ModMeta {
+            slot: s,
+            id: "mod_${s}",
+            caps_mask: 0u64,
+            hooks_mask: core.dyn_hooks[s.to_u64()],
+            traps: core.agent.traps.counts[s.to_u64()],
+            enabled: core.agent.mod_enabled[s.to_u64()],
+            quarantined: core.agent.traps.quarantined[s.to_u64()],
+            last_us: core.agent.mod_last_us[s.to_u64()],
+        })
+    }
+    core.agent.mod_count = core.mod_count
+    core.agent.mod_ids.clear()
+    let i: u64 = 0u64
+    while i < bridge.mods.len() {
+        let s: u32 = bridge.mods[i].slot
+        bridge.mods[i].enabled = core.agent.mod_enabled[s.to_u64()]
+        bridge.mods[i].quarantined = core.agent.traps.quarantined[s.to_u64()]
+        bridge.mods[i].traps = core.agent.traps.counts[s.to_u64()]
+        bridge.mods[i].last_us = core.agent.mod_last_us[s.to_u64()]
+        core.agent.mod_ids.push(bridge.mods[i].id.clone())
+        i += 1u64
+    }
+}
+
+/// Clamps `v` into `[lo, hi]` using `math.clamp_f32` (keeps `math` dependency live).
+pub fn clamp01(v: f32) -> f32 {
+    math.clamp_f32(v, 0.0f32, 1.0f32)
+}
+
+/// Closes all 16 `msys_mmap` slots cleanly.
+pub fn close_all_mmaps() needs { sys.SysC } {
+    let s: u32 = 0u32
+    while s < MAX_MMAP_SLOTS {
+        sys.SysC.msys_mmap_close(s)
+        s += 1u32
+    }
+}

@@ -1,0 +1,401 @@
+namespace runtime
+
+// Live `marrow` SDK service layers backed by `HostBridge`, `ui.UiContext`,
+// off-heap shared rings (`CmdRing`, `PacketArena`), and `mmap`'d `.clot` images.
+
+/// Live implementation of `marrow.Host` backed by the active `HostBridge` handle.
+pub layer RuntimeHost(h: u64): marrow.Host needs { sys.SysC } {
+    fn mc_version() -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.mc_version
+    }
+    fn frame() -> u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.frame_index
+    }
+    fn dt() -> f32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.dt_sec
+    }
+    fn time_ns() -> u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.time_ns
+    }
+    fn world_time() -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.world_time
+    }
+    fn pos() -> marrow.Vec3d {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        marrow.Vec3d { x: b.cam_x, y: b.cam_y, z: b.cam_z }
+    }
+    fn angles() -> (f32, f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        (b.cam_yaw, b.cam_pitch)
+    }
+    fn dim() -> i32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.dim
+    }
+    fn key(code: u32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        bitmap_get(b.keys_down, code)
+    }
+    fn tapped(code: u32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        bitmap_get(b.keys_tapped, code)
+    }
+    fn pointer() -> (f32, f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        (b.mouse_x, b.mouse_y)
+    }
+    fn mouse_down(btn: u32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        if btn >= 32u32 {
+            false
+        } else {
+            (b.mouse_buttons & (1u32 << btn)) != 0u32
+        }
+    }
+    fn scroll() -> f32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.scroll_y
+    }
+    fn cursor(grabbed: bool) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let cleared: u32 = b.out_flags & (~(wire.OUT_GRAB_CURSOR | wire.OUT_UNGRAB_CURSOR))
+        b.out_flags = cleared | (if grabbed { wire.OUT_GRAB_CURSOR } else { wire.OUT_UNGRAB_CURSOR })
+        let ring: u64 = b.cmd_ring_addr
+        let fl: u16 = if grabbed { 0u16 } else { 1u16 }
+        if ring != 0u64 {
+            let empty: [u8; 0] = []
+            let _ok: bool = raw_cmd_push(ring, wire.CMD_CURSOR, fl, empty)
+        }
+    }
+    fn cmd(text: str) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let ring: u64 = b.cmd_ring_addr
+        if ring == 0u64 {
+            return
+        }
+        let op: u16 = if text.starts_with("/") { wire.CMD_EXEC } else { wire.CMD_CHAT }
+        let raw: [u8] = text
+        let _ok: bool = raw_cmd_push(ring, op, 0u16, raw)
+    }
+    fn send(channel: u64, payload: [u8]) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let arena: u64 = b.packet_arena_addr
+        if arena == 0u64 {
+            return false
+        }
+        let off: u64 = if b.is_server_hook { wire.PACKET_S2C_OFF } else { wire.PACKET_C2S_OFF }
+        raw_packet_push(arena + off, channel, 0u32, payload)
+    }
+    fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let arena: u64 = b.packet_arena_addr
+        if arena == 0u64 {
+            return .None
+        }
+        let off: u64 = if b.is_server_hook { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+        raw_packet_pop_channel(arena + off, channel, mut out)
+    }
+    fn asset(path_hash: u64, mut out: [u8]) -> i64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let addr: u64 = b.clot_addr
+        let len: u64 = b.clot_len
+        if addr == 0u64 || len == 0u64 {
+            return -1i64
+        }
+        match clot_locate_asset(addr, len, path_hash) {
+            .None => -1i64,
+            .Some((src, dlen)) => {
+                let copy_n: u64 = if dlen < out.len() { dlen } else { out.len() }
+                if copy_n > 0u64 {
+                    sys.SysC.msys_mem_copy(src, mut out[0u64..copy_n])
+                }
+                dlen.to_i64()
+            },
+        }
+    }
+    fn cfg(key: str, fallback: str) -> str {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        match b.config.lookup(key) {
+            .Some(v) => v,
+            .None => fallback.clone(),
+        }
+    }
+    fn set_cfg(key: str, val: str) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.config.insert(key.clone(), val.clone())
+    }
+    fn log(level: marrow.LogLevel, msg: str) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let lv: u8 = match level {
+            .Info => 0u8,
+            .Warn => 1u8,
+            .Error => 2u8,
+        }
+        b.pending_logs.push(PendingLog {
+            level: lv,
+            mod_id: b.active_mod_id.clone(),
+            msg: msg.clone(),
+        })
+    }
+    fn mod_count() -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.mods.len().to_u32()
+    }
+    fn mod_info(slot: u32) -> marrow.ModInfo {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let idx: u64 = slot.to_u64()
+        if idx >= b.mods.len() {
+            return marrow.ModInfo {
+                slot: slot,
+                caps_mask: 0u64,
+                hooks_mask: 0u64,
+                traps: 0u32,
+                enabled: false,
+                last_us: 0u32,
+            }
+        }
+        let m: ModMeta = clone_mod_meta(b.mods[idx])
+        marrow.ModInfo {
+            slot: m.slot,
+            caps_mask: m.caps_mask,
+            hooks_mask: m.hooks_mask,
+            traps: m.traps,
+            enabled: m.enabled && !m.quarantined,
+            last_us: m.last_us,
+        }
+    }
+    fn mod_id(slot: u32) -> str {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let idx: u64 = slot.to_u64()
+        if idx >= b.mods.len() {
+            ""
+        } else {
+            b.mods[idx].id.clone()
+        }
+    }
+    fn mod_toggle(slot: u32, on: bool) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let idx: u64 = slot.to_u64()
+        if idx < b.mods.len() {
+            b.mods[idx].enabled = on
+            b.pending_toggles.push((slot, on))
+        }
+    }
+    fn mod_reload(slot: u32) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        match b.dyn_paths.lookup(slot) {
+            .Some(p) => {
+                if p.len() == 0u64 {
+                    false
+                } else {
+                    b.pending_reloads.push((slot, p))
+                    true
+                }
+            },
+            .None => false,
+        }
+    }
+}
+
+/// Live implementation of `marrow.Ui` delegating directly to `ui.UiContext`.
+pub layer RuntimeUi(h: u64): marrow.Ui {
+    fn panel(id: str, title: str, r: marrow.Rect) -> bool {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.panel(mut ctx, id, title, r)
+    }
+    fn tab(id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.tab(mut ctx, id, label, active, r)
+    }
+    fn button(id: str, label: str, r: marrow.Rect) -> bool {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.button(mut ctx, id, label, r)
+    }
+    fn slider(id: str, label: str, val: f32, lo: f32, hi: f32, r: marrow.Rect) -> f32 {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.slider(mut ctx, id, label, val, lo, hi, r)
+    }
+    fn toggle(id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.toggle(mut ctx, id, label, on, r)
+    }
+    fn text(id: str, content: str, x: f32, y: f32, rgba: u32) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.text(mut ctx, id, content, x, y, rgba)
+    }
+    fn input(id: str, val: str, r: marrow.Rect) -> str {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.input(mut ctx, id, val, r)
+    }
+    fn plot(id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(h)
+        defer std.hot.box_put<ui.UiContext>(h, move ctx)
+        ui.plot(mut ctx, id, samples, r, rgba)
+    }
+}
+
+/// Live implementation of `marrow.Gpu` recording FOV, camera, pack, and knob updates.
+pub layer RuntimeGpu(h: u64): marrow.Gpu {
+    fn viewport() -> (i32, i32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        (b.fb_width, b.fb_height)
+    }
+    fn set_fov(scale: f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.out_fov_scale = scale
+        b.fov_dirty = true
+    }
+    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.out_freecam_active = active
+        b.out_fc_x = x
+        b.out_fc_y = y
+        b.out_fc_z = z
+        b.out_fc_yaw = yaw
+        b.out_fc_pitch = pitch
+        b.cam_dirty = true
+        if active {
+            b.out_flags = b.out_flags | wire.OUT_CAMERA_OVERRIDE
+        } else {
+            b.out_flags = b.out_flags & (~wire.OUT_CAMERA_OVERRIDE)
+        }
+    }
+    fn set_pack(idx: u32, instant: bool) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.pending_pack = idx.to_i32()
+        b.pending_pack_instant = instant
+    }
+    fn set_knob(name: str, val: f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.pending_knobs.push((name.clone(), val))
+    }
+    fn rain() -> f32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        clamp01(b.rain)
+    }
+    fn time01() -> f32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let rem: i64 = ((b.world_time % 24000i64) + 24000i64) % 24000i64
+        rem.to_f32() / 24000.0f32
+    }
+}
+
+/// Live implementation of `marrow.Sim` backed by sparse block overrides and `sim.MachineWorld`.
+pub layer RuntimeSim(h: u64): marrow.Sim needs { sys.SysC } {
+    fn seed() -> u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.sim_seed
+    }
+    fn get_block(x: i32, y: i32, z: i32) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let key: u64 = marrow.pack_block_pos(x, y, z)
+        match b.sim_blocks.lookup(key) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+    }
+    fn set_block(x: i32, y: i32, z: i32, state_id: u32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let key: u64 = marrow.pack_block_pos(x, y, z)
+        b.sim_blocks.insert(key, state_id)
+        let ring: u64 = b.cmd_ring_addr
+        if ring != 0u64 {
+            let payload: [u8; 16] = [0u8; 16]
+            wire.put_i32_le(mut payload, 0u64, x)
+            wire.put_i32_le(mut payload, 4u64, y)
+            wire.put_i32_le(mut payload, 8u64, z)
+            wire.put_u32_le(mut payload, 12u64, state_id)
+            let _ok: bool = raw_cmd_push(ring, wire.CMD_SET_BLOCK, 0u16, payload)
+        }
+    }
+    fn emit_column(_cx: i32, _cz: i32, _lx: u32, _lz: u32, _height: i32, _biome: u16) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.sim_columns_emitted += 1u64
+    }
+    fn emit_ore(bx: i32, by: i32, bz: i32, block_id: u16) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        b.sim_ores_emitted += 1u64
+        let key: u64 = marrow.pack_block_pos(bx, by, bz)
+        b.sim_blocks.insert(key, block_id.to_u32())
+    }
+    fn node_add(kind: sim.MachineKind, x: i32, y: i32, z: i32, rate: u16) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        sim.MachineWorld.add_node(mut b.sim_machines, kind, x, y, z, rate)
+    }
+    fn node_link(src: u32, dst: u32, rate: u16) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        sim.MachineWorld.connect(mut b.sim_machines, src, dst, rate)
+    }
+    fn node_step(ticks: u32) -> u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        sim.MachineWorld.tick_step(mut b.sim_machines, ticks)
+    }
+    fn node_count() -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        sim.MachineWorld.node_count(b.sim_machines)
+    }
+    fn node_energy(id: u32) -> u32 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let idx: u64 = id.to_u64()
+        if idx < b.sim_machines.energy.len() {
+            b.sim_machines.energy[idx]
+        } else {
+            0u32
+        }
+    }
+}

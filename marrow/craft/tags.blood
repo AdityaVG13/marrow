@@ -1,0 +1,318 @@
+namespace craft
+
+/// Compact CSR tag store supporting cycle-safe transitive tag-in-tag expansion.
+///
+/// Register members with `TagStore.add_member`, nested child tags with
+/// `TagStore.add_subtag`, and optional empty tags with `TagStore.add_tag`, then
+/// call `TagStore.build` once to flatten all transitive memberships into sorted,
+/// deduplicated forward and reverse CSR arrays.
+pub struct TagStore {
+    /// Sorted unique tag IDs (length `T`).
+    pub tag_ids: Vec<u64>
+    /// Forward CSR offsets into `members` (length `T + 1`).
+    pub member_offs: Vec<u32>
+    /// Flattened, deduplicated, ascending-sorted member keys per tag.
+    pub members: Vec<u64>
+    /// Sorted unique member keys across all tags (length `K`).
+    pub rev_keys: Vec<u64>
+    /// Reverse CSR offsets into `rev_tags` (length `K + 1`).
+    pub rev_offs: Vec<u32>
+    /// Sorted unique tag IDs containing each key in `rev_keys`.
+    pub rev_tags: Vec<u64>
+    priv raw_tags: Vec<u64>
+    priv raw_mem_tags: Vec<u64>
+    priv raw_mem_keys: Vec<u64>
+    priv raw_sub_parents: Vec<u64>
+    priv raw_sub_children: Vec<u64>
+}
+
+/// Creates an empty `TagStore` with initialized empty CSR indices.
+pub fn TagStore.new() -> TagStore {
+    let member_offs: Vec<u32> = Vec.new<u32>()
+    member_offs.push(0u32)
+    let rev_offs: Vec<u32> = Vec.new<u32>()
+    rev_offs.push(0u32)
+    TagStore {
+        tag_ids: Vec.new<u64>()
+        member_offs: move member_offs
+        members: Vec.new<u64>()
+        rev_keys: Vec.new<u64>()
+        rev_offs: move rev_offs
+        rev_tags: Vec.new<u64>()
+        raw_tags: Vec.new<u64>()
+        raw_mem_tags: Vec.new<u64>()
+        raw_mem_keys: Vec.new<u64>()
+        raw_sub_parents: Vec.new<u64>()
+        raw_sub_children: Vec.new<u64>()
+    }
+}
+
+/// Registers an explicit tag ID (even if it currently has no members or subtags).
+pub fn TagStore.add_tag(mut s: TagStore, tag_id: u64) {
+    s.raw_tags.push(tag_id)
+}
+
+/// Adds a direct member `key` to `tag_id`. Call `TagStore.build` before querying.
+pub fn TagStore.add_member(mut s: TagStore, tag_id: u64, key: u64) {
+    s.raw_mem_tags.push(tag_id)
+    s.raw_mem_keys.push(key)
+}
+
+/// Declares that `parent_tag` includes all members of `child_tag`.
+///
+/// Self-loops, mutual cycles, multi-hop cycles, and diamonds are handled safely
+/// by `TagStore.build`.
+pub fn TagStore.add_subtag(mut s: TagStore, parent_tag: u64, child_tag: u64) {
+    s.raw_sub_parents.push(parent_tag)
+    s.raw_sub_children.push(child_tag)
+}
+
+/// Expands all tag-in-tag relationships iteratively and rebuilds forward and reverse CSR arrays.
+pub fn TagStore.build(mut s: TagStore) {
+    let ids: Vec<u64> = Vec.with_capacity<u64>(
+        s.raw_tags.len() + s.raw_mem_tags.len() + s.raw_sub_parents.len(),
+    )
+    let i: u64 = 0u64
+    while i < s.raw_tags.len() {
+        ids.push(s.raw_tags[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < s.raw_mem_tags.len() {
+        ids.push(s.raw_mem_tags[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < s.raw_sub_parents.len() {
+        ids.push(s.raw_sub_parents[i])
+        i += 1u64
+    }
+    sort_dedup_u64(mut ids)
+    let tcount: u64 = ids.len()
+
+    // Build temporary CSR of direct members indexed by dense tag slot.
+    let dm_slots: Vec<u64> = Vec.with_capacity<u64>(s.raw_mem_tags.len())
+    let dm_keys: Vec<u64> = Vec.with_capacity<u64>(s.raw_mem_keys.len())
+    i = 0u64
+    while i < s.raw_mem_tags.len() {
+        let slot_opt: Option<u64> = bsearch_u64(ids.view_of(), s.raw_mem_tags[i])
+        if slot_opt is .Some(slot) {
+            dm_slots.push(slot)
+            dm_keys.push(s.raw_mem_keys[i])
+        }
+        i += 1u64
+    }
+    sort_pairs_u64_u64(mut dm_slots, mut dm_keys)
+    let dir_offs: Vec<u32> = Vec.filled<u32>(tcount + 1u64, 0u32)
+    let dir_keys: Vec<u64> = Vec.with_capacity<u64>(dm_keys.len())
+    let cursor: u64 = 0u64
+    let t: u64 = 0u64
+    while t < tcount {
+        dir_offs[t] = dir_keys.len().to_u32()
+        let has_prev: bool = false
+        let prev_k: u64 = 0u64
+        while cursor < dm_slots.len() && dm_slots[cursor] == t {
+            let mk: u64 = dm_keys[cursor]
+            if !has_prev || mk != prev_k {
+                dir_keys.push(mk)
+                prev_k = mk
+                has_prev = true
+            }
+            cursor += 1u64
+        }
+        t += 1u64
+    }
+    dir_offs[tcount] = dir_keys.len().to_u32()
+
+    // Build temporary CSR of direct subtag edges indexed by dense tag slot.
+    let se_parents: Vec<u64> = Vec.with_capacity<u64>(s.raw_sub_parents.len())
+    let se_children: Vec<u32> = Vec.with_capacity<u32>(s.raw_sub_children.len())
+    i = 0u64
+    while i < s.raw_sub_parents.len() {
+        let p_opt: Option<u64> = bsearch_u64(ids.view_of(), s.raw_sub_parents[i])
+        let c_opt: Option<u64> = bsearch_u64(ids.view_of(), s.raw_sub_children[i])
+        if p_opt is .Some(ps) {
+            if c_opt is .Some(cs) {
+                if ps != cs {
+                    se_parents.push(ps)
+                    se_children.push(cs.to_u32())
+                }
+            }
+        }
+        i += 1u64
+    }
+    sort_pairs_u64_u32(mut se_parents, mut se_children)
+    let sub_offs: Vec<u32> = Vec.filled<u32>(tcount + 1u64, 0u32)
+    let sub_slots: Vec<u32> = Vec.with_capacity<u32>(se_children.len())
+    cursor = 0u64
+    t = 0u64
+    while t < tcount {
+        sub_offs[t] = sub_slots.len().to_u32()
+        let has_prev: bool = false
+        let prev_c: u32 = 0u32
+        while cursor < se_parents.len() && se_parents[cursor] == t {
+            let cs: u32 = se_children[cursor]
+            if !has_prev || cs != prev_c {
+                sub_slots.push(cs)
+                prev_c = cs
+                has_prev = true
+            }
+            cursor += 1u64
+        }
+        t += 1u64
+    }
+    sub_offs[tcount] = sub_slots.len().to_u32()
+
+    // Iterative cycle-safe expansion per tag using monotonic visit stamps.
+    let member_offs: Vec<u32> = Vec.with_capacity<u32>(tcount + 1u64)
+    let members: Vec<u64> = Vec.new<u64>()
+    let visit_stamp: Vec<u32> = Vec.filled<u32>(tcount, 0u32)
+    let stack: Vec<u32> = Vec.new<u32>()
+    let acc: Vec<u64> = Vec.new<u64>()
+    let rev_in_keys: Vec<u64> = Vec.new<u64>()
+    let rev_in_tags: Vec<u64> = Vec.new<u64>()
+
+    let stamp: u32 = 0u32
+    t = 0u64
+    while t < tcount {
+        member_offs.push(members.len().to_u32())
+        stamp += 1u32
+        stack.clear()
+        acc.clear()
+        visit_stamp[t] = stamp
+        stack.push(t.to_u32())
+        while stack.len() > 0u64 {
+            let u: u64 = (try { stack.pop()? } catch { std.NotFound { .. } => 0u32 }).to_u64()
+            let m_lo: u64 = dir_offs[u].to_u64()
+            let m_hi: u64 = dir_offs[u + 1u64].to_u64()
+            let mi: u64 = m_lo
+            while mi < m_hi {
+                acc.push(dir_keys[mi])
+                mi += 1u64
+            }
+            let e_lo: u64 = sub_offs[u].to_u64()
+            let e_hi: u64 = sub_offs[u + 1u64].to_u64()
+            let ei: u64 = e_lo
+            while ei < e_hi {
+                let v: u64 = sub_slots[ei].to_u64()
+                if visit_stamp[v] != stamp {
+                    visit_stamp[v] = stamp
+                    stack.push(v.to_u32())
+                }
+                ei += 1u64
+            }
+        }
+        sort_dedup_u64(mut acc)
+        let tid: u64 = ids[t]
+        let ai: u64 = 0u64
+        while ai < acc.len() {
+            let mk: u64 = acc[ai]
+            members.push(mk)
+            rev_in_keys.push(mk)
+            rev_in_tags.push(tid)
+            ai += 1u64
+        }
+        t += 1u64
+    }
+    member_offs.push(members.len().to_u32())
+
+    // Build reverse CSR mapping member key -> sorted unique tag IDs.
+    sort_pairs_u64_u64(mut rev_in_keys, mut rev_in_tags)
+    let rev_keys: Vec<u64> = Vec.new<u64>()
+    let rev_offs: Vec<u32> = Vec.new<u32>()
+    let rev_tags: Vec<u64> = Vec.with_capacity<u64>(rev_in_tags.len())
+    let has_prev_rk: bool = false
+    let prev_rk: u64 = 0u64
+    let prev_rt: u64 = 0u64
+    i = 0u64
+    while i < rev_in_keys.len() {
+        let rk: u64 = rev_in_keys[i]
+        let rt: u64 = rev_in_tags[i]
+        if !has_prev_rk || rk != prev_rk {
+            rev_keys.push(rk)
+            rev_offs.push(rev_tags.len().to_u32())
+            rev_tags.push(rt)
+            prev_rk = rk
+            prev_rt = rt
+            has_prev_rk = true
+        } else if rt != prev_rt {
+            rev_tags.push(rt)
+            prev_rt = rt
+        }
+        i += 1u64
+    }
+    rev_offs.push(rev_tags.len().to_u32())
+
+    s.tag_ids = move ids
+    s.member_offs = move member_offs
+    s.members = move members
+    s.rev_keys = move rev_keys
+    s.rev_offs = move rev_offs
+    s.rev_tags = move rev_tags
+}
+
+/// Returns the number of indexed tags in `s`.
+pub fn TagStore.tag_count(s: TagStore) -> u32 {
+    s.tag_ids.len().to_u32()
+}
+
+/// Returns `true` if `tag_id` is registered in `s` (even if empty).
+pub fn TagStore.contains_tag(s: TagStore, tag_id: u64) -> bool {
+    bsearch_u64(s.tag_ids.view_of(), tag_id).is_some()
+}
+
+/// Returns the `(start, end)` half-open index range into `s.members` for `tag_id`.
+///
+/// Returns `(0, 0)` if `tag_id` is unknown or empty. Zero heap allocation.
+pub fn TagStore.members_range(s: TagStore, tag_id: u64) -> (u32, u32) {
+    let slot_opt: Option<u64> = bsearch_u64(s.tag_ids.view_of(), tag_id)
+    let .Some(slot) = slot_opt else {
+        return (0u32, 0u32)
+    }
+    (s.member_offs[slot], s.member_offs[slot + 1u64])
+}
+
+/// Returns the member key stored at flat index `idx` inside `s.members`.
+pub fn TagStore.member_at(s: TagStore, idx: u32) -> u64 {
+    s.members[idx.to_u64()]
+}
+
+/// Returns `true` if `key` belongs to `tag_id` (directly or via a nested subtag).
+///
+/// Runs in `O(log T + log N)` binary search with zero heap allocations.
+pub fn TagStore.has(s: TagStore, tag_id: u64, key: u64) -> bool {
+    let (lo_u32, hi_u32): (u32, u32) = TagStore.members_range(s, tag_id)
+    let lo: u64 = lo_u32.to_u64()
+    let hi: u64 = hi_u32.to_u64()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = s.members[mid]
+        if v == key {
+            return true
+        } else if v < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Writes all sorted unique tag IDs containing `key` into `out` and returns the count written.
+///
+/// Clears `out` before writing.
+pub fn TagStore.tags_of_key(s: TagStore, key: u64, mut out: Vec<u64>) -> u32 {
+    out.clear()
+    let slot_opt: Option<u64> = bsearch_u64(s.rev_keys.view_of(), key)
+    let .Some(slot) = slot_opt else {
+        return 0u32
+    }
+    let lo: u64 = s.rev_offs[slot].to_u64()
+    let hi: u64 = s.rev_offs[slot + 1u64].to_u64()
+    let i: u64 = lo
+    while i < hi {
+        out.push(s.rev_tags[i])
+        i += 1u64
+    }
+    (hi - lo).to_u32()
+}

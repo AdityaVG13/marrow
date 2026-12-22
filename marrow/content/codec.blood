@@ -1,0 +1,1938 @@
+namespace content
+
+priv const EMPTY_STR_ID: u32 = 0xFFFFFFFFu32
+priv const MCNT_DIGEST_OFF: u64 = 32u64
+priv const MCNT_DIGEST_LEN: u64 = 32u64
+priv const MCNT_DIR_ENTRY_BYTES: u64 = 16u64
+priv const MCNT_ALIGN_BYTES: u64 = 8u64
+priv const MCNT_ALIGN_MASK: u64 = 7u64
+
+@derive(Copy, Eq)
+priv struct TableSpan {
+    pub off: u64
+    pub count: u64
+    pub stride: u64
+}
+
+@derive(Copy, Eq)
+priv struct StrSpan {
+    pub off: u32
+    pub len: u32
+}
+
+@derive(Copy) priv struct BlockEntry { pub seq: u64, pub def: BlockDef }
+@derive(Copy) priv struct ItemEntry { pub seq: u64, pub def: ItemDef }
+@derive(Copy, Eq) priv struct FluidEntry { pub seq: u64, pub def: FluidDef }
+@derive(Copy) priv struct ChemicalEntry { pub seq: u64, pub def: ChemicalDef }
+@derive(Copy) priv struct EntityEntry { pub seq: u64, pub def: EntityDef }
+@derive(Copy, Eq) priv struct EnchantmentEntry { pub seq: u64, pub def: EnchantmentDef }
+@derive(Copy, Eq) priv struct EffectEntry { pub seq: u64, pub def: EffectDef }
+@derive(Copy) priv struct DamageTypeEntry { pub seq: u64, pub def: DamageTypeDef }
+@derive(Copy) priv struct SoundEntry { pub seq: u64, pub def: SoundDef }
+@derive(Copy) priv struct ParticleEntry { pub seq: u64, pub def: ParticleDef }
+@derive(Copy) priv struct BiomeEntry { pub seq: u64, pub def: BiomeDef }
+@derive(Copy) priv struct DimensionEntry { pub seq: u64, pub def: DimensionDef }
+@derive(Copy, Eq) priv struct CreativeTabEntry { pub seq: u64, pub def: CreativeTabDef }
+@derive(Copy, Eq) priv struct KeybindEntry { pub seq: u64, pub def: KeybindDef }
+@derive(Copy, Eq) priv struct AdvancementEntry { pub seq: u64, pub def: AdvancementDef }
+@derive(Copy, Eq) priv struct StatePropEntry { pub seq: u64, pub def: StatePropSpec }
+
+/// Deterministic builder that packs all 16 content definition tables (sorted by `id_hash`)
+/// and a deduplicated, canonically ordered UTF-8 string pool into one `MCNT` v1 byte blob.
+pub struct ContentPackBuilder {
+    priv pool_strs: Vec<str>
+    priv pool_map: Map<str, u32>
+    priv blocks: Vec<BlockEntry>
+    priv items: Vec<ItemEntry>
+    priv fluids: Vec<FluidEntry>
+    priv chemicals: Vec<ChemicalEntry>
+    priv entities: Vec<EntityEntry>
+    priv enchantments: Vec<EnchantmentEntry>
+    priv effects: Vec<EffectEntry>
+    priv damage_types: Vec<DamageTypeEntry>
+    priv sounds: Vec<SoundEntry>
+    priv particles: Vec<ParticleEntry>
+    priv biomes: Vec<BiomeEntry>
+    priv dimensions: Vec<DimensionEntry>
+    priv creative_tabs: Vec<CreativeTabEntry>
+    priv keybinds: Vec<KeybindEntry>
+    priv advancements: Vec<AdvancementEntry>
+    priv state_props: Vec<StatePropEntry>
+}
+
+/// Validated zero-allocation header and directory view over an `MCNT` v1 blob.
+///
+/// Construct with `ContentPackView.open(raw)` (verifies header, bounds, strides, and
+/// BLAKE3-256 digest) or `ContentPackView.open_fast(raw)` (header, bounds, and strides only).
+@derive(Copy, Eq)
+pub struct ContentPackView {
+    /// Declared total length of the `MCNT` blob in bytes.
+    pub total_bytes: u64
+    /// Byte offset of the UTF-8 string pool from the start of the blob.
+    pub str_pool_off: u32
+    /// Byte length of the UTF-8 string pool.
+    pub str_pool_len: u32
+    /// Table start offsets for `TBL_BLOCK`..`TBL_STATE_PROP`.
+    pub tab_off: [u32; 16]
+    /// Table record counts for `TBL_BLOCK`..`TBL_STATE_PROP`.
+    pub tab_count: [u32; 16]
+    /// Table record strides for `TBL_BLOCK`..`TBL_STATE_PROP`.
+    pub tab_stride: [u32; 16]
+}
+
+// ---------------------------------------------------------------------------
+// Internal string-pool & sorting helpers
+// ---------------------------------------------------------------------------
+
+priv fn make_full_id(ns: str, path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 1u64 + path.len())
+    b.push_str(ns)
+    b.push_byte(':')
+    b.push_str(path)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn intern_string(mut strs: Vec<str>, mut map: Map<str, u32>, s: str) -> u32 {
+    if s.len() == 0u64 {
+        return EMPTY_STR_ID
+    }
+    if map.lookup(s) is .Some(existing) {
+        return existing
+    }
+    let id: u32 = strs.len().to_u32()
+    strs.push(s.clone())
+    map.insert(s.clone(), id)
+    id
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let al: u64 = a.len()
+    let bl: u64 = b.len()
+    let n: u64 = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        Ordering.Less
+    } else if al > bl {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn str_less(a: u32, b: u32, strs: Vec<str>) -> bool {
+    let ba: [u8] = strs[a.to_u64()]
+    let bb: [u8] = strs[b.to_u64()]
+    cmp_bytes_lex(ba, bb) == Ordering.Less
+}
+
+priv fn sift_down_str(mut idx: [u32], start: u64, end: u64, strs: Vec<str>) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 <= end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_i: u64 = root
+        if str_less(idx[swap_i], idx[child], strs) {
+            swap_i = child
+        }
+        if child + 1u64 <= end && str_less(idx[swap_i], idx[child + 1u64], strs) {
+            swap_i = child + 1u64
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u32 = idx[root]
+        idx[root] = idx[swap_i]
+        idx[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn sort_str_indices(mut idx: [u32], strs: Vec<str>) {
+    let n: u64 = idx.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = (n - 2u64) / 2u64
+    let done: bool = false
+    while !done {
+        sift_down_str(mut idx, start, n - 1u64, strs)
+        if start == 0u64 {
+            done = true
+        } else {
+            start -= 1u64
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u32 = idx[end]
+        idx[end] = idx[0u64]
+        idx[0u64] = tmp
+        end -= 1u64
+        sift_down_str(mut idx, 0u64, end, strs)
+    }
+}
+
+priv fn resolve_span(spans: Vec<StrSpan>, id: u32) -> StrSpan {
+    if id == EMPTY_STR_ID || id.to_u64() >= spans.len() {
+        return StrSpan { off: 0u32, len: 0u32 }
+    }
+    spans[id.to_u64()]
+}
+
+priv fn cmp_rec_key(
+    h_a: u64, off_a: u32, len_a: u32, seq_a: u64,
+    h_b: u64, off_b: u32, len_b: u32, seq_b: u64
+) -> Ordering {
+    if h_a < h_b { return Ordering.Less }
+    if h_a > h_b { return Ordering.Greater }
+    if off_a < off_b { return Ordering.Less }
+    if off_a > off_b { return Ordering.Greater }
+    if len_a < len_b { return Ordering.Less }
+    if len_a > len_b { return Ordering.Greater }
+    if seq_a < seq_b { return Ordering.Less }
+    if seq_a > seq_b { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn pad_8(mut out: std.bytes.Bytes) {
+    let rem: u64 = out.len() & MCNT_ALIGN_MASK
+    if rem != 0u64 {
+        let pad: u64 = MCNT_ALIGN_BYTES - rem
+        let i: u64 = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(v.to_bits())
+}
+
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+priv fn push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_le(v.to_u64())
+}
+
+priv fn push_rec_head(mut out: std.bytes.Bytes, hash: u64, name_off: u32, name_len: u32) {
+    out.push_u64_le(hash)
+    out.push_u32_le(name_off)
+    out.push_u32_le(name_len)
+}
+
+priv fn record_dir_entry(
+    mut dir_off: [u32; 16],
+    mut dir_cnt: [u32; 16],
+    mut dir_str: [u32; 16],
+    table_idx: u64,
+    start_off: u64,
+    count: u64
+) {
+    dir_off[table_idx] = if count > 0u64 { start_off.to_u32() } else { 0u32 }
+    dir_cnt[table_idx] = count.to_u32()
+    dir_str[table_idx] = expected_stride(table_idx)
+}
+
+priv fn compute_mcnt_digest(raw: [u8], total: u64) -> [u8; 32] {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(raw[0u64..MCNT_DIGEST_OFF])
+    hasher.update(raw[CONTENT_HEADER_BYTES..total])
+    hasher.finish()
+}
+
+// ---------------------------------------------------------------------------
+// ContentPackBuilder API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty `ContentPackBuilder`.
+pub fn ContentPackBuilder.new() -> ContentPackBuilder {
+    ContentPackBuilder {
+        pool_strs: Vec.new<str>()
+        pool_map: Map.new<str, u32>()
+        blocks: Vec.new<BlockEntry>()
+        items: Vec.new<ItemEntry>()
+        fluids: Vec.new<FluidEntry>()
+        chemicals: Vec.new<ChemicalEntry>()
+        entities: Vec.new<EntityEntry>()
+        enchantments: Vec.new<EnchantmentEntry>()
+        effects: Vec.new<EffectEntry>()
+        damage_types: Vec.new<DamageTypeEntry>()
+        sounds: Vec.new<SoundEntry>()
+        particles: Vec.new<ParticleEntry>()
+        biomes: Vec.new<BiomeEntry>()
+        dimensions: Vec.new<DimensionEntry>()
+        creative_tabs: Vec.new<CreativeTabEntry>()
+        keybinds: Vec.new<KeybindEntry>()
+        advancements: Vec.new<AdvancementEntry>()
+        state_props: Vec.new<StatePropEntry>()
+    }
+}
+
+/// Adds a `BlockDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_block(mut b: ContentPackBuilder, ns: str, path: str, def: BlockDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: BlockDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.blocks.push(BlockEntry { seq: b.blocks.len(), def: d })
+}
+
+/// Adds an `ItemDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_item(mut b: ContentPackBuilder, ns: str, path: str, def: ItemDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: ItemDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.items.push(ItemEntry { seq: b.items.len(), def: d })
+}
+
+/// Adds a `FluidDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_fluid(mut b: ContentPackBuilder, ns: str, path: str, def: FluidDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: FluidDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.fluids.push(FluidEntry { seq: b.fluids.len(), def: d })
+}
+
+/// Adds a `ChemicalDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_chemical(mut b: ContentPackBuilder, ns: str, path: str, def: ChemicalDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: ChemicalDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.chemicals.push(ChemicalEntry { seq: b.chemicals.len(), def: d })
+}
+
+/// Adds an `EntityDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_entity(mut b: ContentPackBuilder, ns: str, path: str, def: EntityDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: EntityDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.entities.push(EntityEntry { seq: b.entities.len(), def: d })
+}
+
+/// Adds an `EnchantmentDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_enchantment(mut b: ContentPackBuilder, ns: str, path: str, def: EnchantmentDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: EnchantmentDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.enchantments.push(EnchantmentEntry { seq: b.enchantments.len(), def: d })
+}
+
+/// Adds an `EffectDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_effect(mut b: ContentPackBuilder, ns: str, path: str, def: EffectDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: EffectDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.effects.push(EffectEntry { seq: b.effects.len(), def: d })
+}
+
+/// Adds a `DamageTypeDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_damage_type(mut b: ContentPackBuilder, ns: str, path: str, def: DamageTypeDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: DamageTypeDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.damage_types.push(DamageTypeEntry { seq: b.damage_types.len(), def: d })
+}
+
+/// Adds a `SoundDef` keyed by `id_hash(ns, path)` with an optional deduplicated `subtitle` key.
+pub fn ContentPackBuilder.add_sound(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    subtitle: str,
+    def: SoundDef
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let sub_id: u32 = intern_string(mut b.pool_strs, mut b.pool_map, subtitle)
+    let d: SoundDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    d.subtitle_off = sub_id
+    d.subtitle_len = 0u32
+    b.sounds.push(SoundEntry { seq: b.sounds.len(), def: d })
+}
+
+/// Adds a `ParticleDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_particle(mut b: ContentPackBuilder, ns: str, path: str, def: ParticleDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: ParticleDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.particles.push(ParticleEntry { seq: b.particles.len(), def: d })
+}
+
+/// Adds a `BiomeDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_biome(mut b: ContentPackBuilder, ns: str, path: str, def: BiomeDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: BiomeDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.biomes.push(BiomeEntry { seq: b.biomes.len(), def: d })
+}
+
+/// Adds a `DimensionDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
+pub fn ContentPackBuilder.add_dimension(mut b: ContentPackBuilder, ns: str, path: str, def: DimensionDef) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: DimensionDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.dimensions.push(DimensionEntry { seq: b.dimensions.len(), def: d })
+}
+
+/// Adds a `CreativeTabDef` keyed by `id_hash(ns, path)` with a deduplicated `title` key.
+pub fn ContentPackBuilder.add_creative_tab(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    title: str,
+    def: CreativeTabDef
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, title)
+    let d: CreativeTabDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    d.title_off = tid
+    d.title_len = 0u32
+    b.creative_tabs.push(CreativeTabEntry { seq: b.creative_tabs.len(), def: d })
+}
+
+/// Adds a `KeybindDef` keyed by `id_hash(ns, path)` with a deduplicated `category` key.
+pub fn ContentPackBuilder.add_keybind(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    category: str,
+    def: KeybindDef
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let cid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, category)
+    let d: KeybindDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    d.category_off = cid
+    d.category_len = 0u32
+    b.keybinds.push(KeybindEntry { seq: b.keybinds.len(), def: d })
+}
+
+/// Adds an `AdvancementDef` keyed by `id_hash(ns, path)` with deduplicated `title` and `desc` keys.
+pub fn ContentPackBuilder.add_advancement(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    title: str,
+    desc: str,
+    def: AdvancementDef
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let tid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, title)
+    let did: u32 = intern_string(mut b.pool_strs, mut b.pool_map, desc)
+    let d: AdvancementDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    d.title_off = tid
+    d.title_len = 0u32
+    d.desc_off = did
+    d.desc_len = 0u32
+    b.advancements.push(AdvancementEntry { seq: b.advancements.len(), def: d })
+}
+
+/// Adds a `StatePropSpec` keyed by `id_hash(ns, path)` with optional comma-separated enum `values`.
+pub fn ContentPackBuilder.add_state_prop(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    values: str,
+    def: StatePropSpec
+) {
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let vid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, values)
+    let d: StatePropSpec = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    d.values_off = vid
+    d.values_len = 0u32
+    b.state_props.push(StatePropEntry { seq: b.state_props.len(), def: d })
+}
+
+/// Finalizes all 16 sorted tables, the deduplicated canonical UTF-8 string pool, and the
+/// BLAKE3-256 digest into one deterministic `MCNT` v1 byte blob.
+///
+/// Output bytes are identical regardless of record insertion order.
+pub fn ContentPackBuilder.finish(move b: ContentPackBuilder) -> Vec<u8> {
+    // 1. Build canonical lexicographically sorted deduplicated string pool.
+    let s_count: u64 = b.pool_strs.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(s_count)
+    let i: u64 = 0u64
+    while i < s_count {
+        order.push(i.to_u32())
+        i += 1u64
+    }
+    if s_count > 1u64 {
+        let ord_slice = order.items.slice_mut(0u64, s_count)
+        sort_str_indices(mut ord_slice, b.pool_strs)
+    }
+    let spans: Vec<StrSpan> = Vec.filled<StrSpan>(s_count, StrSpan { off: 0u32, len: 0u32 })
+    let pool_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    i = 0u64
+    while i < s_count {
+        let orig_id: u64 = order[i].to_u64()
+        let s: str = b.pool_strs[orig_id]
+        let off: u32 = pool_buf.len().to_u32()
+        let len: u32 = s.len().to_u32()
+        pool_buf.push_str(s)
+        spans[orig_id] = StrSpan { off: off, len: len }
+        i += 1u64
+    }
+
+    // 2. Reserve header + directory, emit each table 8-byte aligned sorted by (id_hash, name_off, name_len, seq).
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(CONTENT_HEADER_AND_DIR_BYTES)
+    let dir_off: [u32; 16] = [0u32; 16]
+    let dir_cnt: [u32; 16] = [0u32; 16]
+    let dir_str: [u32; 16] = [0u32; 16]
+
+    // Table 0: BlockDef (48 B)
+    let n: u64 = b.blocks.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.blocks[i].def.name_off)
+        b.blocks[i].def.name_off = sp.off
+        b.blocks[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.blocks.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BlockEntry, c: BlockEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BLOCK, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: BlockDef = b.blocks[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        push_f32_le(mut out, d.hardness)
+        push_f32_le(mut out, d.blast_res)
+        out.push_byte(d.light_level)
+        out.push_byte(d.min_tool_tier)
+        out.push_byte(d.render_layer)
+        out.push_byte(0u8)
+        out.push_u16_le(d.tool_kind_mask)
+        out.push_u16_le(d.state_bits)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(d.model_id)
+        out.push_u32_le(d.loot_table_id)
+        out.push_u32_le(d.map_color)
+        i += 1u64
+    }
+
+    // Table 1: ItemDef (88 B)
+    n = b.items.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.items[i].def.name_off)
+        b.items[i].def.name_off = sp.off
+        b.items[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.items.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ItemEntry, c: ItemEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ITEM, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: ItemDef = b.items[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u16_le(d.max_stack)
+        out.push_u16_le(d.enchantability)
+        out.push_u32_le(d.durability)
+        out.push_byte(d.rarity)
+        out.push_byte(d.category)
+        out.push_byte(d.harvest_tier)
+        out.push_byte(d.armor_slot)
+        push_f32_le(mut out, d.attack_dmg)
+        push_f32_le(mut out, d.attack_speed)
+        push_f32_le(mut out, d.mining_speed)
+        push_f32_le(mut out, d.armor_pts)
+        push_f32_le(mut out, d.toughness)
+        push_f32_le(mut out, d.knockback_res)
+        out.push_u16_le(d.nutrition)
+        out.push_u16_le(0u16)
+        push_f32_le(mut out, d.saturation)
+        out.push_u32_le(d.flags)
+        out.push_u64_le(d.energy_cap)
+        out.push_u32_le(d.block_id)
+        out.push_u32_le(d.model_id)
+        out.push_u32_le(d.tab_id)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+
+    // Table 2: FluidDef (56 B)
+    n = b.fluids.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.fluids[i].def.name_off)
+        b.fluids[i].def.name_off = sp.off
+        b.fluids[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.fluids.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: FluidEntry, c: FluidEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_FLUID, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: FluidDef = b.fluids[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.color_rgba)
+        push_i32_le(mut out, d.density)
+        out.push_u32_le(d.viscosity)
+        out.push_u32_le(d.temp_mk)
+        out.push_byte(d.luminosity)
+        out.push_byte(if d.is_gas { 1u8 } else { 0u8 })
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(d.block_id)
+        out.push_u32_le(d.bucket_id)
+        out.push_u32_le(d.tex_still_id)
+        out.push_u32_le(d.tex_flow_id)
+        i += 1u64
+    }
+
+    // Table 3: ChemicalDef (48 B)
+    n = b.chemicals.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.chemicals[i].def.name_off)
+        b.chemicals[i].def.name_off = sp.off
+        b.chemicals[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.chemicals.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ChemicalEntry, c: ChemicalEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CHEMICAL, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: ChemicalDef = b.chemicals[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.color_rgba)
+        out.push_byte(d.kind)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        push_f32_le(mut out, d.radioactivity_usv)
+        out.push_u32_le(d.fuel_burn_ticks)
+        out.push_u64_le(d.energy_per_mb)
+        push_f32_le(mut out, d.coolant_heat_cap)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 4: EntityDef (56 B)
+    n = b.entities.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.entities[i].def.name_off)
+        b.entities[i].def.name_off = sp.off
+        b.entities[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.entities.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: EntityEntry, c: EntityEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENTITY, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: EntityDef = b.entities[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        push_f32_le(mut out, d.width)
+        push_f32_le(mut out, d.height)
+        push_f32_le(mut out, d.eye_height)
+        push_f32_le(mut out, d.max_hp)
+        push_f32_le(mut out, d.move_speed)
+        push_f32_le(mut out, d.attack_dmg)
+        push_f32_le(mut out, d.armor)
+        out.push_u16_le(d.tracking_range)
+        out.push_byte(d.update_interval)
+        out.push_byte(d.spawn_group)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(d.model_id)
+        i += 1u64
+    }
+
+    // Table 5: EnchantmentDef (40 B)
+    n = b.enchantments.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.enchantments[i].def.name_off)
+        b.enchantments[i].def.name_off = sp.off
+        b.enchantments[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.enchantments.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: EnchantmentEntry, c: EnchantmentEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ENCHANTMENT, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: EnchantmentDef = b.enchantments[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_byte(d.min_level)
+        out.push_byte(d.max_level)
+        out.push_u16_le(d.weight)
+        out.push_u16_le(d.min_cost_base)
+        out.push_u16_le(d.min_cost_per_lvl)
+        out.push_u16_le(d.max_cost_base)
+        out.push_u16_le(d.max_cost_per_lvl)
+        out.push_u16_le(d.anvil_cost)
+        out.push_u16_le(d.target_mask)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(d.exclusive_group)
+        i += 1u64
+    }
+
+    // Table 6: EffectDef (32 B)
+    n = b.effects.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.effects[i].def.name_off)
+        b.effects[i].def.name_off = sp.off
+        b.effects[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.effects.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: EffectEntry, c: EffectEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_EFFECT, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: EffectDef = b.effects[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.color_rgba)
+        out.push_byte(d.category)
+        out.push_byte(if d.is_instant { 1u8 } else { 0u8 })
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.tick_interval)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 7: DamageTypeDef (32 B)
+    n = b.damage_types.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.damage_types[i].def.name_off)
+        b.damage_types[i].def.name_off = sp.off
+        b.damage_types[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.damage_types.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: DamageTypeEntry, c: DamageTypeEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DAMAGE_TYPE, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: DamageTypeDef = b.damage_types[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        push_f32_le(mut out, d.exhaustion)
+        out.push_byte(d.scaling)
+        out.push_byte(d.effects)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+
+    // Table 8: SoundDef (40 B)
+    n = b.sounds.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.sounds[i].def.name_off)
+        let sub: StrSpan = resolve_span(spans, b.sounds[i].def.subtitle_off)
+        b.sounds[i].def.name_off = sp.off
+        b.sounds[i].def.name_len = sp.len
+        b.sounds[i].def.subtitle_off = sub.off
+        b.sounds[i].def.subtitle_len = sub.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.sounds.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: SoundEntry, c: SoundEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_SOUND, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: SoundDef = b.sounds[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.subtitle_off)
+        out.push_u32_le(d.subtitle_len)
+        push_f32_le(mut out, d.volume)
+        push_f32_le(mut out, d.pitch)
+        push_f32_le(mut out, d.range)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 9: ParticleDef (40 B)
+    n = b.particles.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.particles[i].def.name_off)
+        b.particles[i].def.name_off = sp.off
+        b.particles[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.particles.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: ParticleEntry, c: ParticleEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_PARTICLE, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: ParticleDef = b.particles[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.color_rgba)
+        push_f32_le(mut out, d.size)
+        push_f32_le(mut out, d.gravity)
+        out.push_u16_le(d.lifetime_ticks)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.tex_id)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 10: BiomeDef (64 B)
+    n = b.biomes.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.biomes[i].def.name_off)
+        b.biomes[i].def.name_off = sp.off
+        b.biomes[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.biomes.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: BiomeEntry, c: BiomeEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_BIOME, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: BiomeDef = b.biomes[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        push_f32_le(mut out, d.temperature)
+        push_f32_le(mut out, d.humidity)
+        push_f32_le(mut out, d.continentalness)
+        push_f32_le(mut out, d.erosion)
+        push_f32_le(mut out, d.depth)
+        push_f32_le(mut out, d.weirdness)
+        out.push_u32_le(d.sky_rgba)
+        out.push_u32_le(d.fog_rgba)
+        out.push_u32_le(d.water_rgba)
+        out.push_u32_le(d.foliage_rgba)
+        out.push_u32_le(d.grass_rgba)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 11: DimensionDef (48 B)
+    n = b.dimensions.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.dimensions[i].def.name_off)
+        b.dimensions[i].def.name_off = sp.off
+        b.dimensions[i].def.name_len = sp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.dimensions.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: DimensionEntry, c: DimensionEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_DIMENSION, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: DimensionDef = b.dimensions[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        push_i32_le(mut out, d.min_y)
+        out.push_u32_le(d.height)
+        push_f64_le(mut out, d.coord_scale)
+        push_i64_le(mut out, d.fixed_time)
+        out.push_u32_le(d.flags)
+        out.push_u32_le(0u32)
+        i += 1u64
+    }
+
+    // Table 12: CreativeTabDef (32 B)
+    n = b.creative_tabs.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.name_off)
+        let tp: StrSpan = resolve_span(spans, b.creative_tabs[i].def.title_off)
+        b.creative_tabs[i].def.name_off = sp.off
+        b.creative_tabs[i].def.name_len = sp.len
+        b.creative_tabs[i].def.title_off = tp.off
+        b.creative_tabs[i].def.title_len = tp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.creative_tabs.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: CreativeTabEntry, c: CreativeTabEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_CREATIVE_TAB, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: CreativeTabDef = b.creative_tabs[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.title_off)
+        out.push_u32_le(d.title_len)
+        out.push_u32_le(d.icon_item_id)
+        out.push_u16_le(d.sort_order)
+        out.push_u16_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 13: KeybindDef (32 B)
+    n = b.keybinds.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.keybinds[i].def.name_off)
+        let cp: StrSpan = resolve_span(spans, b.keybinds[i].def.category_off)
+        b.keybinds[i].def.name_off = sp.off
+        b.keybinds[i].def.name_len = sp.len
+        b.keybinds[i].def.category_off = cp.off
+        b.keybinds[i].def.category_len = cp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.keybinds.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: KeybindEntry, c: KeybindEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_KEYBIND, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: KeybindDef = b.keybinds[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.category_off)
+        out.push_u32_le(d.category_len)
+        out.push_u16_le(d.default_key)
+        out.push_u16_le(d.mod_mask)
+        out.push_byte(d.context)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        i += 1u64
+    }
+
+    // Table 14: AdvancementDef (56 B)
+    n = b.advancements.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.advancements[i].def.name_off)
+        let tp: StrSpan = resolve_span(spans, b.advancements[i].def.title_off)
+        let dp: StrSpan = resolve_span(spans, b.advancements[i].def.desc_off)
+        b.advancements[i].def.name_off = sp.off
+        b.advancements[i].def.name_len = sp.len
+        b.advancements[i].def.title_off = tp.off
+        b.advancements[i].def.title_len = tp.len
+        b.advancements[i].def.desc_off = dp.off
+        b.advancements[i].def.desc_len = dp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.advancements.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: AdvancementEntry, c: AdvancementEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_ADVANCEMENT, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: AdvancementDef = b.advancements[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u64_le(d.parent_id)
+        out.push_u32_le(d.title_off)
+        out.push_u32_le(d.title_len)
+        out.push_u32_le(d.desc_off)
+        out.push_u32_le(d.desc_len)
+        out.push_u32_le(d.icon_item_id)
+        out.push_u32_le(d.xp_reward)
+        out.push_byte(d.frame)
+        out.push_byte(0u8)
+        out.push_u16_le(0u16)
+        out.push_u32_le(d.flags)
+        i += 1u64
+    }
+
+    // Table 15: StatePropSpec (32 B)
+    n = b.state_props.len()
+    i = 0u64
+    while i < n {
+        let sp: StrSpan = resolve_span(spans, b.state_props[i].def.name_off)
+        let vp: StrSpan = resolve_span(spans, b.state_props[i].def.values_off)
+        b.state_props[i].def.name_off = sp.off
+        b.state_props[i].def.name_len = sp.len
+        b.state_props[i].def.values_off = vp.off
+        b.state_props[i].def.values_len = vp.len
+        i += 1u64
+    }
+    if n > 1u64 {
+        let sl = b.state_props.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut sl, |a: StatePropEntry, c: StatePropEntry| -> Ordering {
+            cmp_rec_key(a.def.id_hash, a.def.name_off, a.def.name_len, a.seq, c.def.id_hash, c.def.name_off, c.def.name_len, c.seq)
+        })
+    }
+    pad_8(mut out)
+    record_dir_entry(mut dir_off, mut dir_cnt, mut dir_str, TBL_STATE_PROP, out.len(), n)
+    i = 0u64
+    while i < n {
+        let d: StatePropSpec = b.state_props[i].def
+        push_rec_head(mut out, d.id_hash, d.name_off, d.name_len)
+        out.push_u32_le(d.values_off)
+        out.push_u32_le(d.values_len)
+        out.push_byte(d.kind)
+        out.push_byte(d.bit_width)
+        out.push_u16_le(d.value_count)
+        out.push_u16_le(d.min_val.to_u16())
+        out.push_u16_le(d.default_val)
+        i += 1u64
+    }
+
+    // 3. Append deduplicated string pool (8-byte aligned).
+    pad_8(mut out)
+    let pool_len: u32 = pool_buf.len().to_u32()
+    let pool_off: u32 = if pool_len > 0u32 { out.len().to_u32() } else { 0u32 }
+    if pool_len > 0u32 {
+        out.push_bytes(pool_buf.view_of())
+    }
+    let total: u64 = out.len()
+
+    // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
+    out.put_u32_le(0u64, CONTENT_MAGIC)
+    out.put_u32_le(4u64, CONTENT_VERSION)
+    out.put_u32_le(8u64, CONTENT_FLAG_BLAKE3)
+    out.put_u32_le(12u64, TABLE_COUNT.to_u32())
+    out.put_u64_le(16u64, total)
+    out.put_u32_le(24u64, pool_off)
+    out.put_u32_le(28u64, pool_len)
+
+    i = 0u64
+    while i < TABLE_COUNT {
+        let base: u64 = CONTENT_HEADER_BYTES + i * MCNT_DIR_ENTRY_BYTES
+        out.put_u32_le(base, dir_off[i])
+        out.put_u32_le(base + 4u64, dir_cnt[i])
+        out.put_u32_le(base + 8u64, dir_str[i])
+        out.put_u32_le(base + 12u64, 0u32)
+        i += 1u64
+    }
+
+    // 5. Compute and store BLAKE3-256 digest over header[0..32] + blob[64..total].
+    let digest: [u8; 32] = compute_mcnt_digest(out.view_of(), total)
+    i = 0u64
+    while i < MCNT_DIGEST_LEN {
+        out.set(MCNT_DIGEST_OFF + i, digest[i])
+        i += 1u64
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation validation & ContentPackView
+// ---------------------------------------------------------------------------
+
+/// Validates the `MCNT` header, table directory bounds, canonical strides, and string pool bounds.
+pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
+    if raw.len() < 4u64 {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(raw, 0u64) != CONTENT_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if raw.len() < 8u64 {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(raw, 4u64) != CONTENT_VERSION {
+        return .Err(.BadVersion)
+    }
+    if raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(raw, 12u64).to_u64() != TABLE_COUNT {
+        return .Err(.BadTableCount)
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
+        return .Err(.Truncated)
+    }
+    let pool_off: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pool_len: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    if pool_len > 0u64 {
+        if pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total || pool_len > total - pool_off {
+            return .Err(.PoolOutOfBounds)
+        }
+    } else if pool_off != 0u64 && (pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total) {
+        return .Err(.PoolOutOfBounds)
+    }
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let base: u64 = CONTENT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES
+        let off: u64 = wire.get_u32_le(raw, base).to_u64()
+        let cnt: u64 = wire.get_u32_le(raw, base + 4u64).to_u64()
+        let stride: u32 = wire.get_u32_le(raw, base + 8u64)
+        let want: u32 = expected_stride(t)
+        if stride != want {
+            return .Err(.BadStride)
+        }
+        let byte_len: u64 = cnt * stride.to_u64()
+        if cnt > 0u64 {
+            if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
+                return .Err(.TableOutOfBounds)
+            }
+        } else if off != 0u64 && (off < CONTENT_HEADER_AND_DIR_BYTES || off > total) {
+            return .Err(.TableOutOfBounds)
+        }
+        t += 1u64
+    }
+    .Ok(())
+}
+
+/// Validates the `MCNT` header, directory, strides, and BLAKE3-256 integrity digest.
+pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
+    match verify_header(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    let flags: u32 = wire.get_u32_le(raw, 8u64)
+    if (flags & CONTENT_FLAG_BLAKE3) == 0u32 {
+        return .Err(.DigestMismatch)
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    let digest: [u8; 32] = compute_mcnt_digest(raw, total)
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < MCNT_DIGEST_LEN {
+        diff = diff | (digest[i] ^ raw[MCNT_DIGEST_OFF + i])
+        i += 1u64
+    }
+    if diff != 0u8 {
+        return .Err(.DigestMismatch)
+    }
+    .Ok(())
+}
+
+priv fn populate_view(raw: [u8]) -> ContentPackView {
+    let tab_off: [u32; 16] = [0u32; 16]
+    let tab_count: [u32; 16] = [0u32; 16]
+    let tab_stride: [u32; 16] = [0u32; 16]
+    let t: u64 = 0u64
+    while t < TABLE_COUNT {
+        let base: u64 = CONTENT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES
+        tab_off[t] = wire.get_u32_le(raw, base)
+        tab_count[t] = wire.get_u32_le(raw, base + 4u64)
+        tab_stride[t] = wire.get_u32_le(raw, base + 8u64)
+        t += 1u64
+    }
+    ContentPackView {
+        total_bytes: wire.get_u64_le(raw, 16u64)
+        str_pool_off: wire.get_u32_le(raw, 24u64)
+        str_pool_len: wire.get_u32_le(raw, 28u64)
+        tab_off: tab_off
+        tab_count: tab_count
+        tab_stride: tab_stride
+    }
+}
+
+/// Opens a `ContentPackView` after validating header, bounds, strides, and BLAKE3-256 digest.
+pub fn ContentPackView.open(raw: [u8]) -> Result<ContentPackView, ContentError> {
+    match verify_digest(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    .Ok(populate_view(raw))
+}
+
+/// Opens a `ContentPackView` after validating header, bounds, and strides (skips BLAKE3-256).
+pub fn ContentPackView.open_fast(raw: [u8]) -> Result<ContentPackView, ContentError> {
+    match verify_header(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    .Ok(populate_view(raw))
+}
+
+/// Returns the validated record count for `table_idx` (`0..15`), or `0` if out of range.
+pub fn ContentPackView.count(v: ContentPackView, table_idx: u64) -> u32 {
+    if table_idx >= TABLE_COUNT {
+        return 0u32
+    }
+    v.tab_count[table_idx]
+}
+
+/// Returns a zero-copy string pool slice using `v`'s pre-validated bounds, or empty on overflow.
+pub fn ContentPackView.read_str(v: ContentPackView, raw: [u8], off: u32, len: u32) -> [u8] from { raw } {
+    let po: u64 = v.str_pool_off.to_u64()
+    let pl: u64 = v.str_pool_len.to_u64()
+    let o: u64 = off.to_u64()
+    let l: u64 = len.to_u64()
+    if l == 0u64 || o > pl || l > pl - o {
+        return raw[0u64..0u64]
+    }
+    let abs: u64 = po + o
+    if abs > raw.len() || l > raw.len() - abs {
+        return raw[0u64..0u64]
+    }
+    raw[abs..abs + l]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation bounds-checked table lookup & typed readers
+// ---------------------------------------------------------------------------
+
+priv fn empty_span() -> TableSpan {
+    TableSpan { off: 0u64, count: 0u64, stride: 0u64 }
+}
+
+priv fn checked_table_span(raw: [u8], table_idx: u64) -> TableSpan {
+    if table_idx >= TABLE_COUNT || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return empty_span()
+    }
+    if wire.get_u32_le(raw, 0u64) != CONTENT_MAGIC {
+        return empty_span()
+    }
+    if wire.get_u32_le(raw, 4u64) != CONTENT_VERSION {
+        return empty_span()
+    }
+    if wire.get_u32_le(raw, 12u64).to_u64() != TABLE_COUNT {
+        return empty_span()
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
+        return empty_span()
+    }
+    let base: u64 = CONTENT_HEADER_BYTES + table_idx * MCNT_DIR_ENTRY_BYTES
+    let off: u64 = wire.get_u32_le(raw, base).to_u64()
+    let cnt: u64 = wire.get_u32_le(raw, base + 4u64).to_u64()
+    let stride: u32 = wire.get_u32_le(raw, base + 8u64)
+    let want: u32 = expected_stride(table_idx)
+    if want == 0u32 || stride != want || cnt == 0u64 {
+        return empty_span()
+    }
+    let s64: u64 = stride.to_u64()
+    let byte_len: u64 = cnt * s64
+    if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
+        return empty_span()
+    }
+    TableSpan { off: off, count: cnt, stride: s64 }
+}
+
+priv fn lower_bound_hash(raw: [u8], span: TableSpan, target: u64) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = span.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = wire.get_u64_le(raw, span.off + mid * span.stride)
+        if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < span.count && wire.get_u64_le(raw, span.off + lo * span.stride) == target {
+        return .Some(lo.to_u32())
+    }
+    .None
+}
+
+/// Returns the number of records in `table_idx` (`0..15`), or `0` if invalid/corrupt.
+pub fn count_of(raw: [u8], table_idx: u64) -> u32 {
+    checked_table_span(raw, table_idx).count.to_u32()
+}
+
+/// Performs an `O(log N)` binary search by `id_hash` in `table_idx`, returning the 0-based index.
+pub fn find_index(raw: [u8], table_idx: u64, hash: u64) -> Option<u32> {
+    let span: TableSpan = checked_table_span(raw, table_idx)
+    if span.count == 0u64 {
+        return .None
+    }
+    lower_bound_hash(raw, span, hash)
+}
+
+/// Returns a zero-copy UTF-8 byte slice from the `MCNT` string pool, or empty on bounds failure.
+pub fn read_str(raw: [u8], off: u32, len: u32) -> [u8] from { raw } {
+    if len == 0u32 || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return raw[0u64..0u64]
+    }
+    if wire.get_u32_le(raw, 0u64) != CONTENT_MAGIC || wire.get_u32_le(raw, 4u64) != CONTENT_VERSION {
+        return raw[0u64..0u64]
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
+        return raw[0u64..0u64]
+    }
+    let po: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pl: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    if pl == 0u64 || po < CONTENT_HEADER_AND_DIR_BYTES || po > total || pl > total - po {
+        return raw[0u64..0u64]
+    }
+    let o: u64 = off.to_u64()
+    let l: u64 = len.to_u64()
+    if o > pl || l > pl - o {
+        return raw[0u64..0u64]
+    }
+    raw[po + o..po + o + l]
+}
+
+priv fn decode_block(raw: [u8], at: u64) -> BlockDef {
+    BlockDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        hardness: wire.get_f32_le(raw, at + 16u64)
+        blast_res: wire.get_f32_le(raw, at + 20u64)
+        light_level: raw[at + 24u64]
+        min_tool_tier: raw[at + 25u64]
+        render_layer: raw[at + 26u64]
+        tool_kind_mask: wire.get_u16_le(raw, at + 28u64)
+        state_bits: wire.get_u16_le(raw, at + 30u64)
+        flags: wire.get_u32_le(raw, at + 32u64)
+        model_id: wire.get_u32_le(raw, at + 36u64)
+        loot_table_id: wire.get_u32_le(raw, at + 40u64)
+        map_color: wire.get_u32_le(raw, at + 44u64)
+    }
+}
+
+priv fn decode_item(raw: [u8], at: u64) -> ItemDef {
+    ItemDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        max_stack: wire.get_u16_le(raw, at + 16u64)
+        enchantability: wire.get_u16_le(raw, at + 18u64)
+        durability: wire.get_u32_le(raw, at + 20u64)
+        rarity: raw[at + 24u64]
+        category: raw[at + 25u64]
+        harvest_tier: raw[at + 26u64]
+        armor_slot: raw[at + 27u64]
+        attack_dmg: wire.get_f32_le(raw, at + 28u64)
+        attack_speed: wire.get_f32_le(raw, at + 32u64)
+        mining_speed: wire.get_f32_le(raw, at + 36u64)
+        armor_pts: wire.get_f32_le(raw, at + 40u64)
+        toughness: wire.get_f32_le(raw, at + 44u64)
+        knockback_res: wire.get_f32_le(raw, at + 48u64)
+        nutrition: wire.get_u16_le(raw, at + 52u64)
+        saturation: wire.get_f32_le(raw, at + 56u64)
+        flags: wire.get_u32_le(raw, at + 60u64)
+        energy_cap: wire.get_u64_le(raw, at + 64u64)
+        block_id: wire.get_u32_le(raw, at + 72u64)
+        model_id: wire.get_u32_le(raw, at + 76u64)
+        tab_id: wire.get_u32_le(raw, at + 80u64)
+    }
+}
+
+priv fn decode_fluid(raw: [u8], at: u64) -> FluidDef {
+    FluidDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        color_rgba: wire.get_u32_le(raw, at + 16u64)
+        density: wire.get_i32_le(raw, at + 20u64)
+        viscosity: wire.get_u32_le(raw, at + 24u64)
+        temp_mk: wire.get_u32_le(raw, at + 28u64)
+        luminosity: raw[at + 32u64]
+        is_gas: raw[at + 33u64] != 0u8
+        flags: wire.get_u32_le(raw, at + 36u64)
+        block_id: wire.get_u32_le(raw, at + 40u64)
+        bucket_id: wire.get_u32_le(raw, at + 44u64)
+        tex_still_id: wire.get_u32_le(raw, at + 48u64)
+        tex_flow_id: wire.get_u32_le(raw, at + 52u64)
+    }
+}
+
+priv fn decode_chemical(raw: [u8], at: u64) -> ChemicalDef {
+    ChemicalDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        color_rgba: wire.get_u32_le(raw, at + 16u64)
+        kind: raw[at + 20u64]
+        radioactivity_usv: wire.get_f32_le(raw, at + 24u64)
+        fuel_burn_ticks: wire.get_u32_le(raw, at + 28u64)
+        energy_per_mb: wire.get_u64_le(raw, at + 32u64)
+        coolant_heat_cap: wire.get_f32_le(raw, at + 40u64)
+        flags: wire.get_u32_le(raw, at + 44u64)
+    }
+}
+
+priv fn decode_entity(raw: [u8], at: u64) -> EntityDef {
+    EntityDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        width: wire.get_f32_le(raw, at + 16u64)
+        height: wire.get_f32_le(raw, at + 20u64)
+        eye_height: wire.get_f32_le(raw, at + 24u64)
+        max_hp: wire.get_f32_le(raw, at + 28u64)
+        move_speed: wire.get_f32_le(raw, at + 32u64)
+        attack_dmg: wire.get_f32_le(raw, at + 36u64)
+        armor: wire.get_f32_le(raw, at + 40u64)
+        tracking_range: wire.get_u16_le(raw, at + 44u64)
+        update_interval: raw[at + 46u64]
+        spawn_group: raw[at + 47u64]
+        flags: wire.get_u32_le(raw, at + 48u64)
+        model_id: wire.get_u32_le(raw, at + 52u64)
+    }
+}
+
+priv fn decode_enchantment(raw: [u8], at: u64) -> EnchantmentDef {
+    EnchantmentDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        min_level: raw[at + 16u64]
+        max_level: raw[at + 17u64]
+        weight: wire.get_u16_le(raw, at + 18u64)
+        min_cost_base: wire.get_u16_le(raw, at + 20u64)
+        min_cost_per_lvl: wire.get_u16_le(raw, at + 22u64)
+        max_cost_base: wire.get_u16_le(raw, at + 24u64)
+        max_cost_per_lvl: wire.get_u16_le(raw, at + 26u64)
+        anvil_cost: wire.get_u16_le(raw, at + 28u64)
+        target_mask: wire.get_u16_le(raw, at + 30u64)
+        flags: wire.get_u32_le(raw, at + 32u64)
+        exclusive_group: wire.get_u32_le(raw, at + 36u64)
+    }
+}
+
+priv fn decode_effect(raw: [u8], at: u64) -> EffectDef {
+    EffectDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        color_rgba: wire.get_u32_le(raw, at + 16u64)
+        category: raw[at + 20u64]
+        is_instant: raw[at + 21u64] != 0u8
+        tick_interval: wire.get_u32_le(raw, at + 24u64)
+        flags: wire.get_u32_le(raw, at + 28u64)
+    }
+}
+
+priv fn decode_damage_type(raw: [u8], at: u64) -> DamageTypeDef {
+    DamageTypeDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        exhaustion: wire.get_f32_le(raw, at + 16u64)
+        scaling: raw[at + 20u64]
+        effects: raw[at + 21u64]
+        flags: wire.get_u32_le(raw, at + 24u64)
+    }
+}
+
+priv fn decode_sound(raw: [u8], at: u64) -> SoundDef {
+    SoundDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        subtitle_off: wire.get_u32_le(raw, at + 16u64)
+        subtitle_len: wire.get_u32_le(raw, at + 20u64)
+        volume: wire.get_f32_le(raw, at + 24u64)
+        pitch: wire.get_f32_le(raw, at + 28u64)
+        range: wire.get_f32_le(raw, at + 32u64)
+        flags: wire.get_u32_le(raw, at + 36u64)
+    }
+}
+
+priv fn decode_particle(raw: [u8], at: u64) -> ParticleDef {
+    ParticleDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        color_rgba: wire.get_u32_le(raw, at + 16u64)
+        size: wire.get_f32_le(raw, at + 20u64)
+        gravity: wire.get_f32_le(raw, at + 24u64)
+        lifetime_ticks: wire.get_u16_le(raw, at + 28u64)
+        tex_id: wire.get_u32_le(raw, at + 32u64)
+        flags: wire.get_u32_le(raw, at + 36u64)
+    }
+}
+
+priv fn decode_biome(raw: [u8], at: u64) -> BiomeDef {
+    BiomeDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        temperature: wire.get_f32_le(raw, at + 16u64)
+        humidity: wire.get_f32_le(raw, at + 20u64)
+        continentalness: wire.get_f32_le(raw, at + 24u64)
+        erosion: wire.get_f32_le(raw, at + 28u64)
+        depth: wire.get_f32_le(raw, at + 32u64)
+        weirdness: wire.get_f32_le(raw, at + 36u64)
+        sky_rgba: wire.get_u32_le(raw, at + 40u64)
+        fog_rgba: wire.get_u32_le(raw, at + 44u64)
+        water_rgba: wire.get_u32_le(raw, at + 48u64)
+        foliage_rgba: wire.get_u32_le(raw, at + 52u64)
+        grass_rgba: wire.get_u32_le(raw, at + 56u64)
+        flags: wire.get_u32_le(raw, at + 60u64)
+    }
+}
+
+priv fn decode_dimension(raw: [u8], at: u64) -> DimensionDef {
+    DimensionDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        min_y: wire.get_i32_le(raw, at + 16u64)
+        height: wire.get_u32_le(raw, at + 20u64)
+        coord_scale: wire.get_f64_le(raw, at + 24u64)
+        fixed_time: wire.get_i64_le(raw, at + 32u64)
+        flags: wire.get_u32_le(raw, at + 40u64)
+    }
+}
+
+priv fn decode_creative_tab(raw: [u8], at: u64) -> CreativeTabDef {
+    CreativeTabDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        title_off: wire.get_u32_le(raw, at + 16u64)
+        title_len: wire.get_u32_le(raw, at + 20u64)
+        icon_item_id: wire.get_u32_le(raw, at + 24u64)
+        sort_order: wire.get_u16_le(raw, at + 28u64)
+        flags: wire.get_u16_le(raw, at + 30u64)
+    }
+}
+
+priv fn decode_keybind(raw: [u8], at: u64) -> KeybindDef {
+    KeybindDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        category_off: wire.get_u32_le(raw, at + 16u64)
+        category_len: wire.get_u32_le(raw, at + 20u64)
+        default_key: wire.get_u16_le(raw, at + 24u64)
+        mod_mask: wire.get_u16_le(raw, at + 26u64)
+        context: raw[at + 28u64]
+    }
+}
+
+priv fn decode_advancement(raw: [u8], at: u64) -> AdvancementDef {
+    AdvancementDef {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        parent_id: wire.get_u64_le(raw, at + 16u64)
+        title_off: wire.get_u32_le(raw, at + 24u64)
+        title_len: wire.get_u32_le(raw, at + 28u64)
+        desc_off: wire.get_u32_le(raw, at + 32u64)
+        desc_len: wire.get_u32_le(raw, at + 36u64)
+        icon_item_id: wire.get_u32_le(raw, at + 40u64)
+        xp_reward: wire.get_u32_le(raw, at + 44u64)
+        frame: raw[at + 48u64]
+        flags: wire.get_u32_le(raw, at + 52u64)
+    }
+}
+
+priv fn decode_state_prop(raw: [u8], at: u64) -> StatePropSpec {
+    StatePropSpec {
+        id_hash: wire.get_u64_le(raw, at)
+        name_off: wire.get_u32_le(raw, at + 8u64)
+        name_len: wire.get_u32_le(raw, at + 12u64)
+        values_off: wire.get_u32_le(raw, at + 16u64)
+        values_len: wire.get_u32_le(raw, at + 20u64)
+        kind: raw[at + 24u64]
+        bit_width: raw[at + 25u64]
+        value_count: wire.get_u16_le(raw, at + 26u64)
+        min_val: wire.get_u16_le(raw, at + 28u64).to_i16()
+        default_val: wire.get_u16_le(raw, at + 30u64)
+    }
+}
+
+/// Returns the `BlockDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn block_at(raw: [u8], idx: u32) -> Option<BlockDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_block(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `BlockDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_block(raw: [u8], hash: u64) -> Option<BlockDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_block(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `ItemDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn item_at(raw: [u8], idx: u32) -> Option<ItemDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ITEM)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_item(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up an `ItemDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_item(raw: [u8], hash: u64) -> Option<ItemDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ITEM)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_item(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `FluidDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn fluid_at(raw: [u8], idx: u32) -> Option<FluidDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_FLUID)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_fluid(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `FluidDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_fluid(raw: [u8], hash: u64) -> Option<FluidDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_FLUID)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_fluid(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `ChemicalDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn chemical_at(raw: [u8], idx: u32) -> Option<ChemicalDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_CHEMICAL)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_chemical(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `ChemicalDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_chemical(raw: [u8], hash: u64) -> Option<ChemicalDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_CHEMICAL)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_chemical(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `EntityDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn entity_at(raw: [u8], idx: u32) -> Option<EntityDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ENTITY)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_entity(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up an `EntityDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_entity(raw: [u8], hash: u64) -> Option<EntityDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ENTITY)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_entity(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `EnchantmentDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn enchantment_at(raw: [u8], idx: u32) -> Option<EnchantmentDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ENCHANTMENT)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_enchantment(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up an `EnchantmentDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_enchantment(raw: [u8], hash: u64) -> Option<EnchantmentDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ENCHANTMENT)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_enchantment(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `EffectDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn effect_at(raw: [u8], idx: u32) -> Option<EffectDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_EFFECT)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_effect(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up an `EffectDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_effect(raw: [u8], hash: u64) -> Option<EffectDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_EFFECT)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_effect(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `DamageTypeDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn damage_type_at(raw: [u8], idx: u32) -> Option<DamageTypeDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_DAMAGE_TYPE)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_damage_type(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `DamageTypeDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_damage_type(raw: [u8], hash: u64) -> Option<DamageTypeDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_DAMAGE_TYPE)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_damage_type(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `SoundDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn sound_at(raw: [u8], idx: u32) -> Option<SoundDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_SOUND)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_sound(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `SoundDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_sound(raw: [u8], hash: u64) -> Option<SoundDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_SOUND)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_sound(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `ParticleDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn particle_at(raw: [u8], idx: u32) -> Option<ParticleDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_PARTICLE)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_particle(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `ParticleDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_particle(raw: [u8], hash: u64) -> Option<ParticleDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_PARTICLE)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_particle(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `BiomeDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn biome_at(raw: [u8], idx: u32) -> Option<BiomeDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BIOME)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_biome(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `BiomeDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_biome(raw: [u8], hash: u64) -> Option<BiomeDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_BIOME)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_biome(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `DimensionDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn dimension_at(raw: [u8], idx: u32) -> Option<DimensionDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_DIMENSION)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_dimension(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `DimensionDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_dimension(raw: [u8], hash: u64) -> Option<DimensionDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_DIMENSION)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_dimension(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `CreativeTabDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn creative_tab_at(raw: [u8], idx: u32) -> Option<CreativeTabDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_CREATIVE_TAB)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_creative_tab(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `CreativeTabDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_creative_tab(raw: [u8], hash: u64) -> Option<CreativeTabDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_CREATIVE_TAB)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_creative_tab(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `KeybindDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn keybind_at(raw: [u8], idx: u32) -> Option<KeybindDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_KEYBIND)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_keybind(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `KeybindDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_keybind(raw: [u8], hash: u64) -> Option<KeybindDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_KEYBIND)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_keybind(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `AdvancementDef` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn advancement_at(raw: [u8], idx: u32) -> Option<AdvancementDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ADVANCEMENT)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_advancement(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up an `AdvancementDef` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_advancement(raw: [u8], hash: u64) -> Option<AdvancementDef> {
+    let sp: TableSpan = checked_table_span(raw, TBL_ADVANCEMENT)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_advancement(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+/// Returns the `StatePropSpec` at sorted index `idx`, or `.None` if out of bounds or corrupt.
+pub fn state_prop_at(raw: [u8], idx: u32) -> Option<StatePropSpec> {
+    let sp: TableSpan = checked_table_span(raw, TBL_STATE_PROP)
+    let i: u64 = idx.to_u64()
+    if i >= sp.count { return .None }
+    .Some(decode_state_prop(raw, sp.off + i * sp.stride))
+}
+
+/// Looks up a `StatePropSpec` by `id_hash` in `O(log N)` with zero heap allocations.
+pub fn find_state_prop(raw: [u8], hash: u64) -> Option<StatePropSpec> {
+    let sp: TableSpan = checked_table_span(raw, TBL_STATE_PROP)
+    if sp.count == 0u64 { return .None }
+    if lower_bound_hash(raw, sp, hash) is .Some(i) {
+        return .Some(decode_state_prop(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}

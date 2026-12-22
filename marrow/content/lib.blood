@@ -1,0 +1,301 @@
+namespace content
+
+/// `.clot` section slot 10: serialized `MCNT` declarative content definitions.
+pub const SECT_CONTENT_DEFS: u64 = 10u64
+
+/// `.clot` section slot 11: serialized recipe graph and lookup index.
+pub const SECT_RECIPE_GRAPH: u64 = 11u64
+
+/// `.clot` section slot 12: serialized packed model definitions.
+pub const SECT_MODELS_PACK: u64 = 12u64
+
+/// `.clot` section slot 13: serialized localization string tables.
+pub const SECT_LOCALIZATION: u64 = 13u64
+
+/// Little-endian `MCNT` magic word (`0x4D434E54`) at byte offset `0x00` of a content blob.
+pub const CONTENT_MAGIC: u32 = 0x4D434E54u32
+
+/// Binary format version of the `MCNT` content blob header.
+pub const CONTENT_VERSION: u32 = 1u32
+
+/// Header flag bit indicating a BLAKE3-256 integrity digest is stored at `0x20..0x3F`.
+pub const CONTENT_FLAG_BLAKE3: u32 = 1u32
+
+/// Total number of fixed-stride definition tables in an `MCNT` v1 blob.
+pub const TABLE_COUNT: u64 = 16u64
+
+/// Fixed `MCNT` header size in bytes (`0x000..0x03F`).
+pub const CONTENT_HEADER_BYTES: u64 = 64u64
+
+/// Fixed `MCNT` table directory size in bytes (`0x040..0x13F`, 16 entries of 16 bytes).
+pub const CONTENT_DIR_BYTES: u64 = 256u64
+
+/// Combined byte size of the `MCNT` header and table directory (`320` bytes).
+pub const CONTENT_HEADER_AND_DIR_BYTES: u64 = 320u64
+
+/// Table directory index 0: `BlockDef` records.
+pub const TBL_BLOCK: u64 = 0u64
+
+/// Table directory index 1: `ItemDef` records.
+pub const TBL_ITEM: u64 = 1u64
+
+/// Table directory index 2: `FluidDef` records.
+pub const TBL_FLUID: u64 = 2u64
+
+/// Table directory index 3: `ChemicalDef` records.
+pub const TBL_CHEMICAL: u64 = 3u64
+
+/// Table directory index 4: `EntityDef` records.
+pub const TBL_ENTITY: u64 = 4u64
+
+/// Table directory index 5: `EnchantmentDef` records.
+pub const TBL_ENCHANTMENT: u64 = 5u64
+
+/// Table directory index 6: `EffectDef` records.
+pub const TBL_EFFECT: u64 = 6u64
+
+/// Table directory index 7: `DamageTypeDef` records.
+pub const TBL_DAMAGE_TYPE: u64 = 7u64
+
+/// Table directory index 8: `SoundDef` records.
+pub const TBL_SOUND: u64 = 8u64
+
+/// Table directory index 9: `ParticleDef` records.
+pub const TBL_PARTICLE: u64 = 9u64
+
+/// Table directory index 10: `BiomeDef` records.
+pub const TBL_BIOME: u64 = 10u64
+
+/// Table directory index 11: `DimensionDef` records.
+pub const TBL_DIMENSION: u64 = 11u64
+
+/// Table directory index 12: `CreativeTabDef` records.
+pub const TBL_CREATIVE_TAB: u64 = 12u64
+
+/// Table directory index 13: `KeybindDef` records.
+pub const TBL_KEYBIND: u64 = 13u64
+
+/// Table directory index 14: `AdvancementDef` records.
+pub const TBL_ADVANCEMENT: u64 = 14u64
+
+/// Table directory index 15: `StatePropSpec` records.
+pub const TBL_STATE_PROP: u64 = 15u64
+
+priv const CLOT_ALIGN_BYTES: u64 = 64u64
+priv const CLOT_ALIGN_MASK: u64 = 63u64
+priv const CLOT_ALIGN_SHIFT: u64 = 6u64
+priv const CLOT_HEADER_AND_DIR: u64 = 320u64
+priv const CLOT_DIR_ENTRY_BYTES: u64 = 16u64
+priv const CLOT_DIGEST_OFF: u64 = 32u64
+priv const CLOT_DIGEST_LEN: u64 = 32u64
+priv const CLOT_CONTENT_MIN_SECTIONS: u32 = 14u32
+
+/// Validation errors returned when decoding `MCNT` blobs or config sync packets.
+@derive(Copy, Eq)
+pub enum ContentError {
+    /// Leading magic word did not match `CONTENT_MAGIC` (or packet magic).
+    BadMagic
+    /// Format version field is unsupported.
+    BadVersion
+    /// Buffer ended before the required header, directory, or declared total length.
+    Truncated
+    /// Header `table_count` did not equal `TABLE_COUNT` (`16`).
+    BadTableCount
+    /// A table directory entry reported a stride different from the canonical record stride.
+    BadStride
+    /// A table directory entry offset or byte range exceeded the blob bounds.
+    TableOutOfBounds
+    /// The string pool offset or byte length exceeded the blob bounds.
+    PoolOutOfBounds
+    /// The stored BLAKE3-256 digest did not match the recomputed digest.
+    DigestMismatch
+    /// A packet entry was truncated or malformed.
+    MalformedPacket
+}
+
+@derive(Copy, Eq)
+priv struct ClotDirRec {
+    pub offset_granules: u32
+    pub elem_count: u32
+    pub byte_len: u64
+}
+
+priv fn pad_clot_64(mut out: std.bytes.Bytes) {
+    let rem: u64 = out.len() & CLOT_ALIGN_MASK
+    if rem != 0u64 {
+        let pad: u64 = CLOT_ALIGN_BYTES - rem
+        let i: u64 = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+priv fn write_clot_slot(
+    mut out: std.bytes.Bytes,
+    mut dir: [ClotDirRec; 16],
+    slot: u64,
+    elem_count: u32,
+    payload: [u8]
+) {
+    let len: u64 = payload.len()
+    if len == 0u64 {
+        dir[slot] = ClotDirRec { offset_granules: 0u32, elem_count: 0u32, byte_len: 0u64 }
+        return
+    }
+    let off: u64 = out.len()
+    dir[slot] = ClotDirRec {
+        offset_granules: (off >> CLOT_ALIGN_SHIFT).to_u32()
+        elem_count: elem_count
+        byte_len: len
+    }
+    out.push_bytes(payload)
+    pad_clot_64(mut out)
+}
+
+priv fn finalize_clot(
+    move out: std.bytes.Bytes,
+    base_clot: [u8],
+    dir: [ClotDirRec; 16],
+    sect_count: u32
+) -> Vec<u8> {
+    pad_clot_64(mut out)
+    let total: u64 = out.len()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.set(i, base_clot[i])
+        i += 1u64
+    }
+    out.put_u64_le(16u64, total)
+    out.put_u32_le(24u64, pack.mod_count(base_clot))
+    out.put_u32_le(28u64, sect_count)
+    i = 0u64
+    while i < pack.MAX_SECTIONS {
+        let base: u64 = pack.HEADER_BYTES + i * CLOT_DIR_ENTRY_BYTES
+        out.put_u32_le(base, dir[i].offset_granules)
+        out.put_u32_le(base + 4u64, dir[i].elem_count)
+        out.put_u64_le(base + 8u64, dir[i].byte_len)
+        i += 1u64
+    }
+    let hasher = std.hash.Blake3.new()
+    let view: [u8] = out.view_of()
+    hasher.update(view[0u64..CLOT_DIGEST_OFF])
+    hasher.update(view[pack.HEADER_BYTES..total])
+    let digest: [u8; 32] = hasher.finish()
+    i = 0u64
+    while i < CLOT_DIGEST_LEN {
+        out.set(CLOT_DIGEST_OFF + i, digest[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns a new validated `.clot` image derived from `base_clot` with extension slot
+/// `sect_idx` (`10..=15`) replaced by `payload` and `elem_count`.
+///
+/// All other sections (`0..15`) are preserved verbatim, aligned to 64 bytes, and the
+/// BLAKE3-256 digest is recomputed so the result passes `pack.verify_digest`.
+pub fn attach_clot_section(
+    base_clot: [u8],
+    sect_idx: u64,
+    elem_count: u32,
+    payload: [u8]
+) -> Result<Vec<u8>, pack.ClotError> {
+    if sect_idx < SECT_CONTENT_DEFS || sect_idx >= pack.MAX_SECTIONS {
+        return .Err(.SectionOutOfBounds)
+    }
+    match pack.verify_digest(base_clot) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    let old_count: u32 = wire.get_u32_le(base_clot, 28u64)
+    let needed: u32 = (sect_idx + 1u64).to_u32()
+    let new_count: u32 = if old_count < needed { needed } else { old_count }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(CLOT_HEADER_AND_DIR)
+    let empty_dir = ClotDirRec { offset_granules: 0u32, elem_count: 0u32, byte_len: 0u64 }
+    let dir: [ClotDirRec; 16] = [empty_dir; 16]
+
+    let s: u64 = 0u64
+    while s < new_count.to_u64() {
+        if s == sect_idx {
+            write_clot_slot(mut out, mut dir, s, elem_count, payload)
+        } else {
+            let sec: [u8] = pack.section_slice(base_clot, s)
+            let cnt: u32 = pack.section_elem_count(base_clot, s)
+            write_clot_slot(mut out, mut dir, s, cnt, sec)
+        }
+        s += 1u64
+    }
+    .Ok(finalize_clot(move out, base_clot, dir, new_count))
+}
+
+/// Returns a new validated `.clot` image derived from `base_clot` with slots `10..=13`
+/// populated for any non-empty payload slice among `content_defs`, `recipe_graph`,
+/// `models_pack`, and `localization`.
+///
+/// Empty slices keep whatever data already existed in that slot of `base_clot` (zeroed
+/// for a fresh image built by `pack.ClotBuilder`). The resulting `section_count` is at
+/// least `14`, and the BLAKE3-256 digest is recomputed.
+pub fn attach_clot_sections(
+    base_clot: [u8],
+    content_defs: [u8],
+    recipe_graph: [u8],
+    models_pack: [u8],
+    localization: [u8]
+) -> Result<Vec<u8>, pack.ClotError> {
+    match pack.verify_digest(base_clot) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    let old_count: u32 = wire.get_u32_le(base_clot, 28u64)
+    let new_count: u32 = if old_count < CLOT_CONTENT_MIN_SECTIONS {
+        CLOT_CONTENT_MIN_SECTIONS
+    } else {
+        old_count
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(CLOT_HEADER_AND_DIR)
+    let empty_dir = ClotDirRec { offset_granules: 0u32, elem_count: 0u32, byte_len: 0u64 }
+    let dir: [ClotDirRec; 16] = [empty_dir; 16]
+
+    let s: u64 = 0u64
+    while s < new_count.to_u64() {
+        if s == SECT_CONTENT_DEFS && content_defs.len() > 0u64 {
+            write_clot_slot(mut out, mut dir, s, content_defs.len().to_u32(), content_defs)
+        } else if s == SECT_RECIPE_GRAPH && recipe_graph.len() > 0u64 {
+            write_clot_slot(mut out, mut dir, s, recipe_graph.len().to_u32(), recipe_graph)
+        } else if s == SECT_MODELS_PACK && models_pack.len() > 0u64 {
+            write_clot_slot(mut out, mut dir, s, models_pack.len().to_u32(), models_pack)
+        } else if s == SECT_LOCALIZATION && localization.len() > 0u64 {
+            write_clot_slot(mut out, mut dir, s, localization.len().to_u32(), localization)
+        } else {
+            let sec: [u8] = pack.section_slice(base_clot, s)
+            let cnt: u32 = pack.section_elem_count(base_clot, s)
+            write_clot_slot(mut out, mut dir, s, cnt, sec)
+        }
+        s += 1u64
+    }
+    .Ok(finalize_clot(move out, base_clot, dir, new_count))
+}
+
+/// Returns a zero-copy byte slice of `.clot` section 10 (`SECT_CONTENT_DEFS`), or empty on miss.
+pub fn clot_content_defs(raw_clot: [u8]) -> [u8] from { raw_clot } {
+    pack.section_slice(raw_clot, SECT_CONTENT_DEFS)
+}
+
+/// Returns a zero-copy byte slice of `.clot` section 11 (`SECT_RECIPE_GRAPH`), or empty on miss.
+pub fn clot_recipe_graph(raw_clot: [u8]) -> [u8] from { raw_clot } {
+    pack.section_slice(raw_clot, SECT_RECIPE_GRAPH)
+}
+
+/// Returns a zero-copy byte slice of `.clot` section 12 (`SECT_MODELS_PACK`), or empty on miss.
+pub fn clot_models_pack(raw_clot: [u8]) -> [u8] from { raw_clot } {
+    pack.section_slice(raw_clot, SECT_MODELS_PACK)
+}
+
+/// Returns a zero-copy byte slice of `.clot` section 13 (`SECT_LOCALIZATION`), or empty on miss.
+pub fn clot_localization(raw_clot: [u8]) -> [u8] from { raw_clot } {
+    pack.section_slice(raw_clot, SECT_LOCALIZATION)
+}

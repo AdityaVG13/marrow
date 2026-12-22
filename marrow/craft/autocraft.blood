@@ -1,0 +1,1617 @@
+namespace craft
+
+/// Plan succeeded with no missing ingredients, cycles, or budget abort.
+pub const CRAFT_OK: u32 = 0u32
+/// Plan failed because one or more required base ingredients are missing.
+pub const CRAFT_ERR_MISSING: u32 = 1u32
+/// Plan failed because every available crafting path for a required item cycles.
+pub const CRAFT_ERR_CYCLE: u32 = 2u32
+/// Plan aborted cleanly after reaching `AutocraftSolver.max_steps`.
+pub const CRAFT_ERR_BUDGET: u32 = 3u32
+/// Plan failed due to an invalid request (for example a negative target count).
+pub const CRAFT_ERR_INVALID: u32 = 4u32
+/// Plan aborted cleanly because an intermediate quantity overflowed `i64`.
+pub const CRAFT_ERR_OVERFLOW: u32 = 5u32
+
+/// Default maximum node expansions before `AutocraftSolver` aborts.
+pub const DEFAULT_MAX_STEPS: u32 = 65536u32
+
+priv const MODE_SATISFY: u8 = 0u8
+priv const MODE_CRAFT_FRESH: u8 = 1u8
+
+priv const FRAME_ITEM: u8 = 0u8
+priv const FRAME_RECIPE: u8 = 1u8
+priv const FRAME_TAG: u8 = 2u8
+
+priv const UNDO_AVAIL: u8 = 0u8
+priv const UNDO_SURPLUS: u8 = 1u8
+priv const UNDO_RESERVED: u8 = 2u8
+priv const UNDO_MISSING: u8 = 3u8
+priv const UNDO_ACTIVE: u8 = 4u8
+
+priv const STEP_QUEUED: u8 = 0u8
+priv const STEP_DISPATCHED: u8 = 1u8
+priv const STEP_DONE: u8 = 2u8
+
+/// One concrete crafting or external-processing step in a `CraftPlan`.
+@derive(Copy, Eq)
+pub struct CraftStep {
+    /// Index into `RecipeIndex.recipes`.
+    pub recipe_idx: u32
+    /// Caller-assigned `RecipeDef.id`.
+    pub recipe_id: u32
+    /// Target output item key for which this step was scheduled.
+    pub output_key: u64
+    /// Number of times to execute the recipe.
+    pub count: i64
+    /// `true` when `RecipeDef.kind` is `RecipeKind.Processing`.
+    pub is_processing: bool
+    /// Start offset into `CraftPlan.step_inputs` for resolved consumed ingredients.
+    pub in_off: u32
+    /// Number of `(item_key, count)` entries in `CraftPlan.step_inputs` for this step.
+    pub in_len: u16
+}
+
+/// Result returned by `AutocraftSolver.plan` and `AutocraftSolver.plan_craft`.
+pub struct CraftPlan {
+    /// `true` when the request can be fulfilled completely.
+    pub ok: bool
+    /// Status or error code (`CRAFT_OK` or `CRAFT_ERR_*`).
+    pub err_code: u32
+    /// Ordered execution steps (dependencies strictly precede dependents).
+    pub steps: Vec<CraftStep>
+    /// Flat CSR pool of concrete consumed `(item_key, count)` inputs (with resolved tag picks).
+    pub step_inputs: Vec<(u64, i64)>
+    /// Sorted, deduplicated `(item_key, count)` preview of missing base ingredients.
+    pub missing: Vec<(u64, i64)>
+    /// Sorted, deduplicated `(item_key, count)` base items consumed from `available`.
+    pub reserved_base: Vec<(u64, i64)>
+    /// Total saturated energy cost across all scheduled `steps`.
+    pub total_energy: i64
+    /// Total solver state visits consumed (always `<= max_steps`).
+    pub nodes_visited: u32
+}
+
+/// Returns the missing quantity for `key` in `plan` (`0` if not missing).
+pub fn CraftPlan.missing_of(plan: CraftPlan, key: u64) -> i64 {
+    find_item_count(plan.missing.view_of(), key)
+}
+
+/// Returns the reserved base quantity for `key` in `plan` (`0` if none reserved).
+pub fn CraftPlan.reserved_of(plan: CraftPlan, key: u64) -> i64 {
+    find_item_count(plan.reserved_base.view_of(), key)
+}
+
+/// Returns the number of steps in `plan`.
+pub fn CraftPlan.step_count(plan: CraftPlan) -> u32 {
+    plan.steps.len().to_u32()
+}
+
+/// Iterative flat-DAG autocrafting solver with strict step-budget enforcement.
+///
+/// Uses an explicit work stack (zero recursion), an undo log for backtracking
+/// across alternate recipes and tag members, and a virtual surplus/byproduct pool.
+@derive(Copy, Eq)
+pub struct AutocraftSolver {
+    /// Maximum solver node visits permitted before returning `CRAFT_ERR_BUDGET`.
+    pub max_steps: u32
+}
+
+/// Creates an `AutocraftSolver` capped at `max_steps` node visits.
+pub fn AutocraftSolver.new(max_steps: u32) -> AutocraftSolver {
+    AutocraftSolver { max_steps: max_steps }
+}
+
+/// Creates an `AutocraftSolver` with `DEFAULT_MAX_STEPS`.
+pub fn AutocraftSolver.default() -> AutocraftSolver {
+    AutocraftSolver { max_steps: DEFAULT_MAX_STEPS }
+}
+
+@derive(Copy, Eq)
+priv struct UndoEntry {
+    pub kind: u8
+    pub slot: u32
+    pub prev: i64
+}
+
+@derive(Copy, Eq)
+priv struct UnlockEntry {
+    pub slot: u32
+    pub avail_amt: i64
+    pub surplus_amt: i64
+}
+
+@derive(Copy, Eq)
+priv struct TagPick {
+    pub owner_depth: u32
+    pub key: u64
+    pub count: i64
+}
+
+@derive(Copy, Eq)
+priv struct CoalIng {
+    pub key_or_tag: u64
+    pub is_tag: bool
+    pub match_meta: bool
+    pub reusable: bool
+    pub count: i64
+}
+
+priv struct Frame {
+    pub kind: u8
+    pub phase: u8
+    pub allow_stock: bool
+    pub allow_missing: bool
+    pub reusable: bool
+    pub saw_cycle: bool
+    pub tried_any: bool
+    pub child_is_tag: bool
+    pub child_reusable: bool
+    pub slot: u32
+    pub owner_depth: u32
+    pub tag_id: u64
+    pub target_key: u64
+    pub need: i64
+    pub rem: i64
+    pub range_start: u32
+    pub range_end: u32
+    pub cursor: u32
+    pub cp_undo: u32
+    pub cp_steps: u32
+    pub cp_step_inputs: u32
+    pub cp_unlock: u32
+    pub cp_picks: u32
+    pub cp_energy: i64
+    pub unlock_base: u32
+    pub coal_saved_len: u32
+    pub child_slot: u32
+    pub child_need: i64
+    pub child_tag_id: u64
+}
+
+priv struct SolverState {
+    pub keys: Vec<u64>
+    pub key_map: Map<u64, u32>
+    pub init_avail: Vec<i64>
+    pub avail: Vec<i64>
+    pub surplus: Vec<i64>
+    pub reserved: Vec<i64>
+    pub missing: Vec<i64>
+    pub active_depth: Vec<u32>
+    pub undo: Vec<UndoEntry>
+    pub unlocks: Vec<UnlockEntry>
+    pub picks: Vec<TagPick>
+    pub coal_ings: Vec<CoalIng>
+    pub steps: Vec<CraftStep>
+    pub step_inputs: Vec<(u64, i64)>
+    pub stack: Vec<Frame>
+    pub total_energy: i64
+    pub nodes_visited: u32
+    pub max_steps: u32
+    pub abort_err: u32
+}
+
+priv fn find_item_count(items: [(u64, i64)], key: u64) -> i64 {
+    let lo: u64 = 0u64
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u64 = items[mid].0
+        if k == key {
+            return items[mid].1
+        } else if k < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0i64
+}
+
+priv fn empty_plan(ok: bool, err_code: u32, visited: u32) -> CraftPlan {
+    CraftPlan {
+        ok: ok
+        err_code: err_code
+        steps: Vec.new<CraftStep>()
+        step_inputs: Vec.new<(u64, i64)>()
+        missing: Vec.new<(u64, i64)>()
+        reserved_base: Vec.new<(u64, i64)>()
+        total_energy: 0i64
+        nodes_visited: visited
+    }
+}
+
+priv fn state_new(max_steps: u32) -> SolverState {
+    SolverState {
+        keys: Vec.new<u64>()
+        key_map: Map.new<u64, u32>()
+        init_avail: Vec.new<i64>()
+        avail: Vec.new<i64>()
+        surplus: Vec.new<i64>()
+        reserved: Vec.new<i64>()
+        missing: Vec.new<i64>()
+        active_depth: Vec.new<u32>()
+        undo: Vec.new<UndoEntry>()
+        unlocks: Vec.new<UnlockEntry>()
+        picks: Vec.new<TagPick>()
+        coal_ings: Vec.new<CoalIng>()
+        steps: Vec.new<CraftStep>()
+        step_inputs: Vec.new<(u64, i64)>()
+        stack: Vec.new<Frame>()
+        total_energy: 0i64
+        nodes_visited: 0u32
+        max_steps: max_steps
+        abort_err: CRAFT_OK
+    }
+}
+
+priv fn intern_key(mut st: SolverState, key: u64) -> u32 {
+    let found: Option<u32> = st.key_map.lookup(key)
+    match found {
+        .Some(id) => id
+        .None => {
+            let id: u32 = st.keys.len().to_u32()
+            st.keys.push(key)
+            st.key_map.insert(key, id)
+            st.init_avail.push(0i64)
+            st.avail.push(0i64)
+            st.surplus.push(0i64)
+            st.reserved.push(0i64)
+            st.missing.push(0i64)
+            st.active_depth.push(0u32)
+            id
+        }
+    }
+}
+
+priv fn set_avail(mut st: SolverState, slot: u32, val: i64) {
+    let idx: u64 = slot.to_u64()
+    let prev: i64 = st.avail[idx]
+    if prev != val {
+        st.undo.push(UndoEntry { kind: UNDO_AVAIL, slot: slot, prev: prev })
+        st.avail[idx] = val
+    }
+}
+
+priv fn set_surplus(mut st: SolverState, slot: u32, val: i64) {
+    let idx: u64 = slot.to_u64()
+    let prev: i64 = st.surplus[idx]
+    if prev != val {
+        st.undo.push(UndoEntry { kind: UNDO_SURPLUS, slot: slot, prev: prev })
+        st.surplus[idx] = val
+    }
+}
+
+priv fn set_reserved(mut st: SolverState, slot: u32, val: i64) {
+    let idx: u64 = slot.to_u64()
+    let prev: i64 = st.reserved[idx]
+    if prev != val {
+        st.undo.push(UndoEntry { kind: UNDO_RESERVED, slot: slot, prev: prev })
+        st.reserved[idx] = val
+    }
+}
+
+priv fn set_missing(mut st: SolverState, slot: u32, val: i64) {
+    let idx: u64 = slot.to_u64()
+    let prev: i64 = st.missing[idx]
+    if prev != val {
+        st.undo.push(UndoEntry { kind: UNDO_MISSING, slot: slot, prev: prev })
+        st.missing[idx] = val
+    }
+}
+
+priv fn set_active(mut st: SolverState, slot: u32, val: u32) {
+    let idx: u64 = slot.to_u64()
+    let prev: u32 = st.active_depth[idx]
+    if prev != val {
+        st.undo.push(UndoEntry { kind: UNDO_ACTIVE, slot: slot, prev: prev.to_i64() })
+        st.active_depth[idx] = val
+    }
+}
+
+priv fn dummy_undo() -> UndoEntry {
+    UndoEntry { kind: UNDO_AVAIL, slot: 0u32, prev: 0i64 }
+}
+
+priv fn dummy_unlock() -> UnlockEntry {
+    UnlockEntry { slot: 0u32, avail_amt: 0i64, surplus_amt: 0i64 }
+}
+
+priv fn dummy_pick() -> TagPick {
+    TagPick { owner_depth: 0u32, key: 0u64, count: 0i64 }
+}
+
+priv fn dummy_coal() -> CoalIng {
+    CoalIng { key_or_tag: 0u64, is_tag: false, match_meta: false, reusable: false, count: 0i64 }
+}
+
+priv fn dummy_step() -> CraftStep {
+    CraftStep {
+        recipe_idx: 0u32
+        recipe_id: 0u32
+        output_key: 0u64
+        count: 0i64
+        is_processing: false
+        in_off: 0u32
+        in_len: 0u16
+    }
+}
+
+priv fn dummy_frame() -> Frame {
+    Frame {
+        kind: FRAME_ITEM
+        phase: 0u8
+        allow_stock: false
+        allow_missing: false
+        reusable: false
+        saw_cycle: false
+        tried_any: false
+        child_is_tag: false
+        child_reusable: false
+        slot: 0u32
+        owner_depth: 0u32
+        tag_id: 0u64
+        target_key: 0u64
+        need: 0i64
+        rem: 0i64
+        range_start: 0u32
+        range_end: 0u32
+        cursor: 0u32
+        cp_undo: 0u32
+        cp_steps: 0u32
+        cp_step_inputs: 0u32
+        cp_unlock: 0u32
+        cp_picks: 0u32
+        cp_energy: 0i64
+        unlock_base: 0u32
+        coal_saved_len: 0u32
+        child_slot: 0u32
+        child_need: 0i64
+        child_tag_id: 0u64
+    }
+}
+
+priv fn truncate_unlocks(mut st: SolverState, keep: u64) {
+    while st.unlocks.len() > keep {
+        let _: UnlockEntry = try { st.unlocks.pop()? } catch { std.NotFound { .. } => dummy_unlock() }
+    }
+}
+
+priv fn truncate_picks(mut st: SolverState, keep: u64) {
+    while st.picks.len() > keep {
+        let _: TagPick = try { st.picks.pop()? } catch { std.NotFound { .. } => dummy_pick() }
+    }
+}
+
+priv fn truncate_coal(mut st: SolverState, keep: u64) {
+    while st.coal_ings.len() > keep {
+        let _: CoalIng = try { st.coal_ings.pop()? } catch { std.NotFound { .. } => dummy_coal() }
+    }
+}
+
+priv fn truncate_steps(mut st: SolverState, keep: u64) {
+    while st.steps.len() > keep {
+        let _: CraftStep = try { st.steps.pop()? } catch { std.NotFound { .. } => dummy_step() }
+    }
+}
+
+priv fn truncate_step_inputs(mut st: SolverState, keep: u64) {
+    while st.step_inputs.len() > keep {
+        let _: (u64, i64) = try { st.step_inputs.pop()? } catch { std.NotFound { .. } => (0u64, 0i64) }
+    }
+}
+
+priv fn save_cp(mut f: Frame, st: SolverState) {
+    f.cp_undo = st.undo.len().to_u32()
+    f.cp_steps = st.steps.len().to_u32()
+    f.cp_step_inputs = st.step_inputs.len().to_u32()
+    f.cp_unlock = st.unlocks.len().to_u32()
+    f.cp_picks = st.picks.len().to_u32()
+    f.cp_energy = st.total_energy
+}
+
+priv fn rollback_frame(mut st: SolverState, f: Frame) {
+    let keep_u: u64 = f.cp_undo.to_u64()
+    while st.undo.len() > keep_u {
+        let e: UndoEntry = try { st.undo.pop()? } catch { std.NotFound { .. } => dummy_undo() }
+        let idx: u64 = e.slot.to_u64()
+        if e.kind == UNDO_AVAIL {
+            st.avail[idx] = e.prev
+        } else if e.kind == UNDO_SURPLUS {
+            st.surplus[idx] = e.prev
+        } else if e.kind == UNDO_RESERVED {
+            st.reserved[idx] = e.prev
+        } else if e.kind == UNDO_MISSING {
+            st.missing[idx] = e.prev
+        } else if e.kind == UNDO_ACTIVE {
+            st.active_depth[idx] = e.prev.to_u32()
+        }
+    }
+    truncate_steps(mut st, f.cp_steps.to_u64())
+    truncate_step_inputs(mut st, f.cp_step_inputs.to_u64())
+    truncate_unlocks(mut st, f.cp_unlock.to_u64())
+    truncate_picks(mut st, f.cp_picks.to_u64())
+    st.total_energy = f.cp_energy
+}
+
+priv fn release_unlocks(mut st: SolverState, unlock_base: u32) {
+    let keep: u64 = unlock_base.to_u64()
+    while st.unlocks.len() > keep {
+        let u: UnlockEntry = try { st.unlocks.pop()? } catch { std.NotFound { .. } => dummy_unlock() }
+        if u.avail_amt > 0i64 {
+            let cur_a: i64 = st.avail[u.slot.to_u64()]
+            set_avail(mut st, u.slot, cur_a + u.avail_amt)
+        }
+        if u.surplus_amt > 0i64 {
+            let cur_s: i64 = st.surplus[u.slot.to_u64()]
+            set_surplus(mut st, u.slot, cur_s + u.surplus_amt)
+        }
+    }
+}
+
+priv fn reset_for_preview(mut st: SolverState) {
+    let n: u64 = st.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        st.avail[i] = st.init_avail[i]
+        st.surplus[i] = 0i64
+        st.reserved[i] = 0i64
+        st.missing[i] = 0i64
+        st.active_depth[i] = 0u32
+        i += 1u64
+    }
+    st.undo.clear()
+    st.unlocks.clear()
+    st.picks.clear()
+    st.coal_ings.clear()
+    st.steps.clear()
+    st.step_inputs.clear()
+    st.stack.clear()
+    st.total_energy = 0i64
+    st.abort_err = CRAFT_OK
+}
+
+priv fn drain_slot(mut st: SolverState, slot: u32, need: i64, reusable: bool) -> i64 {
+    let rem: i64 = need
+    if rem <= 0i64 {
+        return 0i64
+    }
+    let idx: u64 = slot.to_u64()
+    let cur_s: i64 = st.surplus[idx]
+    let take_s: i64 = if cur_s < rem { cur_s } else { rem }
+    if take_s > 0i64 {
+        set_surplus(mut st, slot, cur_s - take_s)
+        rem -= take_s
+    }
+    let cur_a: i64 = st.avail[idx]
+    let take_a: i64 = if cur_a < rem { cur_a } else { rem }
+    if take_a > 0i64 {
+        set_avail(mut st, slot, cur_a - take_a)
+        rem -= take_a
+    }
+    if reusable {
+        if take_a > 0i64 || take_s > 0i64 {
+            st.unlocks.push(UnlockEntry { slot: slot, avail_amt: take_a, surplus_amt: take_s })
+        }
+    } else if take_a > 0i64 {
+        let cur_r: i64 = st.reserved[idx]
+        set_reserved(mut st, slot, cur_r + take_a)
+    }
+    rem
+}
+
+priv fn drain_tag_stock(
+    mut st: SolverState,
+    tags: TagStore,
+    tag_start: u32,
+    tag_end: u32,
+    need: i64,
+    reusable: bool,
+    owner_depth: u32,
+) -> i64 {
+    let rem: i64 = need
+    if rem <= 0i64 {
+        return 0i64
+    }
+    // Pass 1: drain surplus across all tag members first.
+    let i: u64 = tag_start.to_u64()
+    let end: u64 = tag_end.to_u64()
+    while i < end && rem > 0i64 {
+        let mk: u64 = tags.members[i]
+        let found: Option<u32> = st.key_map.lookup(mk)
+        if found is .Some(ms) {
+            let cur_s: i64 = st.surplus[ms.to_u64()]
+            let take_s: i64 = if cur_s < rem { cur_s } else { rem }
+            if take_s > 0i64 {
+                set_surplus(mut st, ms, cur_s - take_s)
+                if reusable {
+                    st.unlocks.push(UnlockEntry { slot: ms, avail_amt: 0i64, surplus_amt: take_s })
+                } else {
+                    st.picks.push(TagPick { owner_depth: owner_depth, key: mk, count: take_s })
+                }
+                rem -= take_s
+            }
+        }
+        i += 1u64
+    }
+    // Pass 2: drain available stock across all tag members.
+    i = tag_start.to_u64()
+    while i < end && rem > 0i64 {
+        let mk: u64 = tags.members[i]
+        let found: Option<u32> = st.key_map.lookup(mk)
+        if found is .Some(ms) {
+            let cur_a: i64 = st.avail[ms.to_u64()]
+            let take_a: i64 = if cur_a < rem { cur_a } else { rem }
+            if take_a > 0i64 {
+                set_avail(mut st, ms, cur_a - take_a)
+                if reusable {
+                    st.unlocks.push(UnlockEntry { slot: ms, avail_amt: take_a, surplus_amt: 0i64 })
+                } else {
+                    let cur_r: i64 = st.reserved[ms.to_u64()]
+                    set_reserved(mut st, ms, cur_r + take_a)
+                    st.picks.push(TagPick { owner_depth: owner_depth, key: mk, count: take_a })
+                }
+                rem -= take_a
+            }
+        }
+        i += 1u64
+    }
+    rem
+}
+
+priv fn add_missing(mut st: SolverState, slot: u32, amt: i64) -> bool {
+    if amt <= 0i64 {
+        return true
+    }
+    let cur: i64 = st.missing[slot.to_u64()]
+    let next_opt: Option<i64> = checked_add_i64(cur, amt)
+    let .Some(next_v) = next_opt else {
+        st.abort_err = CRAFT_ERR_OVERFLOW
+        return false
+    }
+    set_missing(mut st, slot, next_v)
+    true
+}
+
+priv fn guaranteed_out_for(recipes: RecipeIndex, r_idx: u32, key: u64) -> Option<i64> {
+    let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let o_lo: u64 = r.out_off.to_u64()
+    let o_hi: u64 = o_lo + r.out_len.to_u64()
+    let total: i64 = 0i64
+    let oi: u64 = o_lo
+    while oi < o_hi {
+        let o: Output = recipes.outputs[oi]
+        if o.key == key && o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+            let next_opt: Option<i64> = checked_add_i64(total, o.count)
+            let .Some(nv) = next_opt else {
+                return .None
+            }
+            total = nv
+        }
+        oi += 1u64
+    }
+    .Some(total)
+}
+
+priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u32) -> Option<u32> {
+    let base: u64 = st.coal_ings.len()
+    let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let i_lo: u64 = r.in_off.to_u64()
+    let i_hi: u64 = i_lo + r.in_len.to_u64()
+    let ii: u64 = i_lo
+    while ii < i_hi {
+        let ing: Ingredient = recipes.ingredients[ii]
+        if ing.count > 0i64 {
+            let found_idx: Option<u64> = .None
+            let c: u64 = base
+            while c < st.coal_ings.len() {
+                let ci: CoalIng = st.coal_ings[c]
+                if ci.key_or_tag == ing.key_or_tag
+                    && ci.is_tag == ing.is_tag
+                    && ci.match_meta == ing.match_meta
+                    && ci.reusable == ing.reusable
+                {
+                    found_idx = .Some(c)
+                    break
+                }
+                c += 1u64
+            }
+            match found_idx {
+                .Some(c_idx) => {
+                    let existing: CoalIng = st.coal_ings[c_idx]
+                    if ing.reusable {
+                        if ing.count > existing.count {
+                            st.coal_ings[c_idx] = CoalIng {
+                                key_or_tag: existing.key_or_tag
+                                is_tag: existing.is_tag
+                                match_meta: existing.match_meta
+                                reusable: existing.reusable
+                                count: ing.count
+                            }
+                        }
+                    } else {
+                        let sum_opt: Option<i64> = checked_add_i64(existing.count, ing.count)
+                        let .Some(sv) = sum_opt else {
+                            return .None
+                        }
+                        st.coal_ings[c_idx] = CoalIng {
+                            key_or_tag: existing.key_or_tag
+                            is_tag: existing.is_tag
+                            match_meta: existing.match_meta
+                            reusable: existing.reusable
+                            count: sv
+                        }
+                    }
+                }
+                .None => {
+                    st.coal_ings.push(CoalIng {
+                        key_or_tag: ing.key_or_tag
+                        is_tag: ing.is_tag
+                        match_meta: ing.match_meta
+                        reusable: ing.reusable
+                        count: ing.count
+                    })
+                }
+            }
+        }
+        ii += 1u64
+    }
+    .Some(st.coal_ings.len().to_u32())
+}
+
+priv fn make_item_frame(slot: u32, need: i64, flags: u8) -> Frame {
+    let f: Frame = dummy_frame()
+    f.kind = FRAME_ITEM
+    f.allow_stock = (flags & 1u8) != 0u8
+    f.allow_missing = (flags & 2u8) != 0u8
+    f.reusable = (flags & 4u8) != 0u8
+    f.slot = slot
+    f.need = need
+    f.rem = need
+    f
+}
+
+priv fn make_tag_frame(tag_id: u64, need: i64, flags: u8, owner_depth: u32) -> Frame {
+    let f: Frame = dummy_frame()
+    f.kind = FRAME_TAG
+    f.allow_missing = (flags & 2u8) != 0u8
+    f.reusable = (flags & 4u8) != 0u8
+    f.owner_depth = owner_depth
+    f.tag_id = tag_id
+    f.need = need
+    f.rem = need
+    f
+}
+
+priv fn pack_flags(allow_stock: u8, allow_missing: u8, reusable: u8) -> u8 {
+    (allow_stock & 1u8) | ((allow_missing & 1u8) << 1u8) | ((reusable & 1u8) << 2u8)
+}
+
+priv fn tag_all_members_active(st: SolverState, tags: TagStore, t_lo: u32, t_hi: u32) -> bool {
+    if t_lo >= t_hi {
+        return false
+    }
+    let i: u64 = t_lo.to_u64()
+    let end: u64 = t_hi.to_u64()
+    while i < end {
+        let found: Option<u32> = st.key_map.lookup(tags.members[i])
+        let .Some(ms) = found else {
+            return false
+        }
+        if st.active_depth[ms.to_u64()] == 0u32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn discard_owner_picks(mut st: SolverState, owner_depth: u32) {
+    while st.picks.len() > 0u64 {
+        let top: TagPick = st.picks[st.picks.len() - 1u64]
+        if top.owner_depth < owner_depth {
+            break
+        }
+        let _: TagPick = try { st.picks.pop()? } catch { std.NotFound { .. } => dummy_pick() }
+    }
+}
+
+priv fn add_bag(mut bag: Vec<(u64, i64)>, key: u64, amt: i64) {
+    if amt <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < bag.len() {
+        if bag[i].0 == key {
+            bag[i] = (key, sat_add_i64(bag[i].1, amt))
+            return
+        }
+        i += 1u64
+    }
+    bag.push((key, amt))
+}
+
+priv fn emit_step_inputs(
+    mut st: SolverState,
+    coal_start: u32,
+    coal_end: u32,
+    crafts: i64,
+    owner_depth: u32,
+) -> (u32, u16) {
+    let resolved: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let ci: u64 = coal_start.to_u64()
+    let ce: u64 = coal_end.to_u64()
+    while ci < ce {
+        let ing: CoalIng = st.coal_ings[ci]
+        if !ing.reusable && !ing.is_tag && ing.count > 0i64 {
+            add_bag(mut resolved, ing.key_or_tag, sat_mul_i64(ing.count, crafts))
+        }
+        ci += 1u64
+    }
+    while st.picks.len() > 0u64 {
+        let top: TagPick = st.picks[st.picks.len() - 1u64]
+        if top.owner_depth < owner_depth {
+            break
+        }
+        let p: TagPick = try { st.picks.pop()? } catch { std.NotFound { .. } => dummy_pick() }
+        if p.owner_depth == owner_depth && p.count > 0i64 {
+            add_bag(mut resolved, p.key, p.count)
+        }
+    }
+    sort_item_counts(mut resolved)
+    let off: u32 = st.step_inputs.len().to_u32()
+    let i: u64 = 0u64
+    while i < resolved.len() {
+        st.step_inputs.push(resolved[i])
+        i += 1u64
+    }
+    (off, resolved.len().to_u16())
+}
+
+priv fn run_solver(
+    mut st: SolverState,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    root_slot: u32,
+    root_count: i64,
+    root_flags: u8,
+) -> (bool, bool) {
+    st.stack.clear()
+    st.stack.push(make_item_frame(root_slot, root_count, root_flags))
+
+    let has_child_res: bool = false
+    let child_ok: bool = false
+    let child_cycle: bool = false
+    let root_ok: bool = false
+    let root_cycle: bool = false
+
+    while st.stack.len() > 0u64 {
+        if st.abort_err != CRAFT_OK {
+            return (false, false)
+        }
+        if st.nodes_visited >= st.max_steps {
+            st.abort_err = CRAFT_ERR_BUDGET
+            return (false, false)
+        }
+        st.nodes_visited += 1u32
+
+        let f: Frame = try { st.stack.pop()? } catch { std.NotFound { .. } => dummy_frame() }
+        let cur_depth: u32 = st.stack.len().to_u32()
+
+        if f.kind == FRAME_ITEM {
+            if f.phase == 0u8 {
+                if f.allow_stock {
+                    f.rem = drain_slot(mut st, f.slot, f.rem, f.reusable)
+                    if f.rem == 0i64 {
+                        has_child_res = true
+                        child_ok = true
+                        child_cycle = false
+                        continue
+                    }
+                }
+                if st.active_depth[f.slot.to_u64()] > 0u32 {
+                    has_child_res = true
+                    child_ok = false
+                    child_cycle = true
+                    continue
+                }
+                let cur_d: u32 = st.active_depth[f.slot.to_u64()]
+                set_active(mut st, f.slot, cur_d + 1u32)
+                let item_key: u64 = st.keys[f.slot.to_u64()]
+                let (r_lo, r_hi): (u32, u32) = RecipeIndex.recipes_producing_range(recipes, item_key)
+                f.target_key = item_key
+                f.range_start = r_lo
+                f.range_end = r_hi
+                f.cursor = r_lo
+                f.phase = 1u8
+                has_child_res = false
+            } else if has_child_res {
+                has_child_res = false
+                if child_ok {
+                    let cur_s: i64 = st.surplus[f.slot.to_u64()]
+                    set_surplus(mut st, f.slot, cur_s - f.rem)
+                    if f.reusable {
+                        st.unlocks.push(UnlockEntry { slot: f.slot, avail_amt: 0i64, surplus_amt: f.rem })
+                    }
+                    let cur_d: u32 = st.active_depth[f.slot.to_u64()]
+                    set_active(mut st, f.slot, cur_d - 1u32)
+                    has_child_res = true
+                    child_ok = true
+                    continue
+                } else {
+                    rollback_frame(mut st, f)
+                    if child_cycle {
+                        f.saw_cycle = true
+                    }
+                    f.cursor += 1u32
+                }
+            }
+
+            let found_r: bool = false
+            let r_idx: u32 = 0u32
+            let out_per: i64 = 0i64
+            while f.cursor < f.range_end {
+                let cand: u32 = recipes.out_recipes[f.cursor.to_u64()]
+                let out_opt: Option<i64> = guaranteed_out_for(recipes, cand, f.target_key)
+                let .Some(ov) = out_opt else {
+                    st.abort_err = CRAFT_ERR_OVERFLOW
+                    return (false, false)
+                }
+                if ov <= 0i64 {
+                    f.cursor += 1u32
+                    continue
+                }
+                r_idx = cand
+                out_per = ov
+                found_r = true
+                break
+            }
+            if found_r {
+                f.tried_any = true
+                let crafts: i64 = ceil_div_i64(f.rem, out_per)
+                save_cp(mut f, st)
+                let rf: Frame = dummy_frame()
+                rf.kind = FRAME_RECIPE
+                rf.slot = r_idx
+                rf.target_key = f.target_key
+                rf.need = crafts
+                rf.allow_missing = f.allow_missing
+                st.stack.push(move f)
+                st.stack.push(move rf)
+            } else {
+                let cur_d: u32 = st.active_depth[f.slot.to_u64()]
+                set_active(mut st, f.slot, cur_d - 1u32)
+                if f.allow_missing && !f.tried_any {
+                    if !add_missing(mut st, f.slot, f.rem) {
+                        return (false, false)
+                    }
+                    has_child_res = true
+                    child_ok = true
+                    child_cycle = false
+                } else {
+                    has_child_res = true
+                    child_ok = false
+                    child_cycle = f.saw_cycle
+                }
+            }
+        } else if f.kind == FRAME_RECIPE {
+            if f.phase == 0u8 {
+                let saved_coal: u32 = st.coal_ings.len().to_u32()
+                let end_opt: Option<u32> = coalesce_recipe_ings(mut st, recipes, f.slot)
+                let .Some(coal_end) = end_opt else {
+                    st.abort_err = CRAFT_ERR_OVERFLOW
+                    return (false, false)
+                }
+                f.coal_saved_len = saved_coal
+                f.range_start = saved_coal
+                f.range_end = coal_end
+                f.cursor = saved_coal
+                f.unlock_base = st.unlocks.len().to_u32()
+                f.phase = 1u8
+                has_child_res = false
+            } else if has_child_res {
+                has_child_res = false
+                if child_ok {
+                    if child_cycle {
+                        f.saw_cycle = true
+                    }
+                    f.cursor += 1u32
+                } else {
+                    rollback_frame(mut st, f)
+                    if child_cycle {
+                        f.saw_cycle = true
+                    }
+                    if f.allow_missing {
+                        if !f.child_is_tag {
+                            if st.active_depth[f.child_slot.to_u64()] > 0u32 {
+                                discard_owner_picks(mut st, cur_depth)
+                                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                                has_child_res = true
+                                child_ok = false
+                                child_cycle = true
+                                continue
+                            }
+                            let rem_m: i64 = drain_slot(mut st, f.child_slot, f.child_need, f.child_reusable)
+                            if !add_missing(mut st, f.child_slot, rem_m) {
+                                return (false, false)
+                            }
+                            f.cursor += 1u32
+                        } else {
+                            let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, f.child_tag_id)
+                            if tag_all_members_active(st, tags, t_lo, t_hi) {
+                                discard_owner_picks(mut st, cur_depth)
+                                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                                has_child_res = true
+                                child_ok = false
+                                child_cycle = true
+                                continue
+                            }
+                            let rem_t: i64 = drain_tag_stock(
+                                mut st,
+                                tags,
+                                t_lo,
+                                t_hi,
+                                f.child_need,
+                                f.child_reusable,
+                                cur_depth,
+                            )
+                            let miss_key: u64 = if t_lo < t_hi { tags.members[t_lo.to_u64()] } else { f.child_tag_id }
+                            let miss_slot: u32 = intern_key(mut st, miss_key)
+                            if !add_missing(mut st, miss_slot, rem_t) {
+                                return (false, false)
+                            }
+                            f.cursor += 1u32
+                        }
+                    } else {
+                        discard_owner_picks(mut st, cur_depth)
+                        truncate_coal(mut st, f.coal_saved_len.to_u64())
+                        has_child_res = true
+                        child_ok = false
+                        child_cycle = f.saw_cycle
+                        continue
+                    }
+                }
+            }
+
+            if f.cursor < f.range_end {
+                let ci: CoalIng = st.coal_ings[f.cursor.to_u64()]
+                let req: i64 = if ci.reusable {
+                    ci.count
+                } else {
+                    let prod_opt: Option<i64> = checked_mul_i64(ci.count, f.need)
+                    let .Some(pv) = prod_opt else {
+                        st.abort_err = CRAFT_ERR_OVERFLOW
+                        return (false, false)
+                    }
+                    pv
+                }
+                save_cp(mut f, st)
+                f.child_is_tag = ci.is_tag
+                f.child_reusable = ci.reusable
+                f.child_need = req
+                let am_bit: u8 = if f.allow_missing { 1u8 } else { 0u8 }
+                let re_bit: u8 = if ci.reusable { 1u8 } else { 0u8 }
+                if ci.is_tag {
+                    f.child_tag_id = ci.key_or_tag
+                    st.stack.push(move f)
+                    st.stack.push(make_tag_frame(ci.key_or_tag, req, pack_flags(1u8, am_bit, re_bit), cur_depth))
+                } else {
+                    let c_slot: u32 = intern_key(mut st, ci.key_or_tag)
+                    f.child_slot = c_slot
+                    st.stack.push(move f)
+                    st.stack.push(make_item_frame(c_slot, req, pack_flags(1u8, am_bit, re_bit)))
+                }
+            } else {
+                // All ingredients satisfied: release catalysts, record exact inputs, emit outputs and step.
+                release_unlocks(mut st, f.unlock_base)
+                let (in_off, in_len): (u32, u16) = emit_step_inputs(
+                    mut st,
+                    f.range_start,
+                    f.range_end,
+                    f.need,
+                    cur_depth,
+                )
+                truncate_coal(mut st, f.coal_saved_len.to_u64())
+                let r: RecipeDef = recipes.recipes[f.slot.to_u64()]
+                let o_lo: u64 = r.out_off.to_u64()
+                let o_hi: u64 = o_lo + r.out_len.to_u64()
+                let oi: u64 = o_lo
+                while oi < o_hi {
+                    let o: Output = recipes.outputs[oi]
+                    if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                        let prod_opt: Option<i64> = checked_mul_i64(o.count, f.need)
+                        let .Some(prod) = prod_opt else {
+                            st.abort_err = CRAFT_ERR_OVERFLOW
+                            return (false, false)
+                        }
+                        let os: u32 = intern_key(mut st, o.key)
+                        let cur_s: i64 = st.surplus[os.to_u64()]
+                        let sum_opt: Option<i64> = checked_add_i64(cur_s, prod)
+                        let .Some(ns) = sum_opt else {
+                            st.abort_err = CRAFT_ERR_OVERFLOW
+                            return (false, false)
+                        }
+                        set_surplus(mut st, os, ns)
+                    }
+                    oi += 1u64
+                }
+                st.steps.push(CraftStep {
+                    recipe_idx: f.slot
+                    recipe_id: r.id
+                    output_key: f.target_key
+                    count: f.need
+                    is_processing: is_processing_kind(r.kind)
+                    in_off: in_off
+                    in_len: in_len
+                })
+                if r.energy_cost > 0i64 {
+                    let step_e: i64 = sat_mul_i64(r.energy_cost, f.need)
+                    st.total_energy = sat_add_i64(st.total_energy, step_e)
+                }
+                has_child_res = true
+                child_ok = true
+                child_cycle = f.saw_cycle
+            }
+        } else {
+            // FRAME_TAG
+            if f.phase == 0u8 {
+                let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, f.tag_id)
+                f.range_start = t_lo
+                f.range_end = t_hi
+                f.cursor = t_lo
+                f.rem = drain_tag_stock(mut st, tags, t_lo, t_hi, f.rem, f.reusable, f.owner_depth)
+                if f.rem == 0i64 {
+                    has_child_res = true
+                    child_ok = true
+                    child_cycle = false
+                    continue
+                }
+                if t_lo >= t_hi {
+                    if f.allow_missing {
+                        let ts: u32 = intern_key(mut st, f.tag_id)
+                        if !add_missing(mut st, ts, f.rem) {
+                            return (false, false)
+                        }
+                        has_child_res = true
+                        child_ok = true
+                        child_cycle = false
+                    } else {
+                        has_child_res = true
+                        child_ok = false
+                        child_cycle = false
+                    }
+                    continue
+                }
+                f.phase = 1u8
+                has_child_res = false
+            } else if has_child_res {
+                has_child_res = false
+                if child_ok {
+                    if !f.reusable {
+                        let mk: u64 = tags.members[f.cursor.to_u64()]
+                        st.picks.push(TagPick { owner_depth: f.owner_depth, key: mk, count: f.rem })
+                    }
+                    has_child_res = true
+                    child_ok = true
+                    continue
+                } else {
+                    rollback_frame(mut st, f)
+                    if child_cycle {
+                        f.saw_cycle = true
+                    }
+                    f.cursor += 1u32
+                }
+            }
+
+            let found_m: bool = false
+            let ms: u32 = 0u32
+            while f.cursor < f.range_end {
+                let mk: u64 = tags.members[f.cursor.to_u64()]
+                let cand: u32 = intern_key(mut st, mk)
+                if st.active_depth[cand.to_u64()] > 0u32 {
+                    f.saw_cycle = true
+                    f.cursor += 1u32
+                    continue
+                }
+                ms = cand
+                found_m = true
+                break
+            }
+            if found_m {
+                save_cp(mut f, st)
+                let rem_need: i64 = f.rem
+                let am_bit: u8 = if f.allow_missing { 1u8 } else { 0u8 }
+                let re_bit: u8 = if f.reusable { 1u8 } else { 0u8 }
+                st.stack.push(move f)
+                st.stack.push(make_item_frame(ms, rem_need, pack_flags(0u8, am_bit, re_bit)))
+            } else {
+                has_child_res = true
+                child_ok = false
+                child_cycle = f.saw_cycle
+            }
+        }
+    }
+
+    if has_child_res {
+        root_ok = child_ok
+        root_cycle = child_cycle
+    }
+    (root_ok, root_cycle)
+}
+
+priv fn collect_positive(keys: [u64], counts: [i64]) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if counts[i] > 0i64 {
+            out.push((keys[i], counts[i]))
+        }
+        i += 1u64
+    }
+    sort_item_counts(mut out)
+    out
+}
+
+priv fn plan_inner(
+    solver: AutocraftSolver,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    available: [(u64, i64)],
+    target_key: u64,
+    count: i64,
+    mode: u8,
+) -> CraftPlan {
+    if count < 0i64 {
+        return empty_plan(false, CRAFT_ERR_INVALID, 0u32)
+    }
+    if count == 0i64 {
+        return empty_plan(true, CRAFT_OK, 0u32)
+    }
+    let st: SolverState = state_new(solver.max_steps)
+    let i: u64 = 0u64
+    while i < available.len() {
+        let entry: (u64, i64) = available[i]
+        if entry.1 > 0i64 {
+            let s: u32 = intern_key(mut st, entry.0)
+            let sum_opt: Option<i64> = checked_add_i64(st.init_avail[s.to_u64()], entry.1)
+            let .Some(nv) = sum_opt else {
+                return empty_plan(false, CRAFT_ERR_OVERFLOW, 0u32)
+            }
+            st.init_avail[s.to_u64()] = nv
+            st.avail[s.to_u64()] = nv
+        }
+        i += 1u64
+    }
+    let root_slot: u32 = intern_key(mut st, target_key)
+    let stock_bit: u8 = if mode == MODE_SATISFY { 1u8 } else { 0u8 }
+
+    // Pass 1: strict solve (no missing items allowed, full backtracking).
+    let (ok, _): (bool, bool) = run_solver(
+        mut st,
+        recipes,
+        tags,
+        root_slot,
+        count,
+        pack_flags(stock_bit, 0u8, 0u8),
+    )
+    if st.abort_err != CRAFT_OK {
+        return empty_plan(false, st.abort_err, st.nodes_visited)
+    }
+    if ok {
+        let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
+        return CraftPlan {
+            ok: true
+            err_code: CRAFT_OK
+            steps: move st.steps
+            step_inputs: move st.step_inputs
+            missing: Vec.new<(u64, i64)>()
+            reserved_base: move reserved
+            total_energy: st.total_energy
+            nodes_visited: st.nodes_visited
+        }
+    }
+
+    // Pass 2: missing-item preview while sharing the remaining `max_steps` budget.
+    reset_for_preview(mut st)
+    let (prev_ok, prev_cycle): (bool, bool) = run_solver(
+        mut st,
+        recipes,
+        tags,
+        root_slot,
+        count,
+        pack_flags(stock_bit, 1u8, 0u8),
+    )
+    if st.abort_err != CRAFT_OK {
+        return empty_plan(false, st.abort_err, st.nodes_visited)
+    }
+    if !prev_ok {
+        let rem_root: i64 = if mode == MODE_SATISFY {
+            drain_slot(mut st, root_slot, count, false)
+        } else {
+            count
+        }
+        if !add_missing(mut st, root_slot, rem_root) {
+            return empty_plan(false, CRAFT_ERR_OVERFLOW, st.nodes_visited)
+        }
+    }
+    let err_code: u32 = if prev_cycle || !prev_ok { CRAFT_ERR_CYCLE } else { CRAFT_ERR_MISSING }
+    let missing: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.missing.view_of())
+    let reserved: Vec<(u64, i64)> = collect_positive(st.keys.view_of(), st.reserved.view_of())
+    CraftPlan {
+        ok: false
+        err_code: err_code
+        steps: move st.steps
+        step_inputs: move st.step_inputs
+        missing: move missing
+        reserved_base: move reserved
+        total_energy: st.total_energy
+        nodes_visited: st.nodes_visited
+    }
+}
+
+/// Plans how to obtain `count` of `target_key`, drawing from `available` before crafting.
+///
+/// Reusable catalysts (`Ingredient.reusable == true`) must be present (or craftable) during
+/// a recipe and are not added to `reserved_base`. Each `CraftStep` references its exact
+/// resolved consumed `(item_key, count)` entries inside `step_inputs` (including tag picks).
+/// On failure, `missing` holds the complete base-ingredient shortfall preview.
+pub fn AutocraftSolver.plan(
+    solver: AutocraftSolver,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    available: [(u64, i64)],
+    target_key: u64,
+    count: i64,
+) -> CraftPlan {
+    plan_inner(solver, recipes, tags, available, target_key, count, MODE_SATISFY)
+}
+
+/// Plans how to craft `count` new units of `target_key` without consuming existing `target_key`
+/// from `available` at the root (ingredients still draw from `available` and surplus).
+pub fn AutocraftSolver.plan_craft(
+    solver: AutocraftSolver,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    available: [(u64, i64)],
+    target_key: u64,
+    count: i64,
+) -> CraftPlan {
+    plan_inner(solver, recipes, tags, available, target_key, count, MODE_CRAFT_FRESH)
+}
+
+/// Lifecycle state of a running `CraftTask`.
+@derive(Copy, Eq)
+pub enum TaskState {
+    /// Created from a valid `CraftPlan` and waiting for `CraftTask.start`.
+    Pending
+    /// Executing internal crafts or awaiting external `pending_outputs`.
+    Running
+    /// All steps finished and all pending outputs arrived.
+    Completed
+    /// Cancelled before completion; unconsumed items were refunded.
+    Cancelled
+    /// Created from a failed `CraftPlan`.
+    Failed
+}
+
+/// Execution state machine tracking internal crafts and asynchronous external processing jobs.
+pub struct CraftTask {
+    /// Current lifecycle state.
+    pub state: TaskState
+    /// Requested output item key.
+    pub target_key: u64
+    /// Requested output quantity.
+    pub target_count: i64
+    /// Ordered steps copied from the originating `CraftPlan`.
+    pub steps: Vec<CraftStep>
+    /// Flat CSR pool of concrete consumed inputs copied from `CraftPlan.step_inputs`.
+    pub step_inputs: Vec<(u64, i64)>
+    /// Per-step status (`0` = queued, `1` = dispatched processing, `2` = done).
+    pub step_state: Vec<u8>
+    /// Currently held unconsumed base items, intermediates, and completed outputs.
+    pub buffer: Vec<(u64, i64)>
+    /// Outputs still expected back from dispatched external processing steps.
+    pub pending_outputs: Vec<(u64, i64)>
+}
+
+priv fn remove_zero_bag(mut bag: Vec<(u64, i64)>) {
+    let w: u64 = 0u64
+    let r: u64 = 0u64
+    while r < bag.len() {
+        if bag[r].1 > 0i64 {
+            bag[w] = bag[r]
+            w += 1u64
+        }
+        r += 1u64
+    }
+    while bag.len() > w {
+        let _: (u64, i64) = try { bag.pop()? } catch { std.NotFound { .. } => (0u64, 0i64) }
+    }
+}
+
+/// Creates a `CraftTask` holding `plan.reserved_base` for `target_key` x `target_count`.
+///
+/// If `plan.ok` is `false`, returns a task in `TaskState.Failed`.
+pub fn CraftTask.from_plan(plan: CraftPlan, target_key: u64, target_count: i64) -> CraftTask {
+    if !plan.ok {
+        return CraftTask {
+            state: TaskState.Failed
+            target_key: target_key
+            target_count: target_count
+            steps: Vec.new<CraftStep>()
+            step_inputs: Vec.new<(u64, i64)>()
+            step_state: Vec.new<u8>()
+            buffer: Vec.new<(u64, i64)>()
+            pending_outputs: Vec.new<(u64, i64)>()
+        }
+    }
+    let steps: Vec<CraftStep> = Vec.with_capacity<CraftStep>(plan.steps.len())
+    let i: u64 = 0u64
+    while i < plan.steps.len() {
+        steps.push(plan.steps[i])
+        i += 1u64
+    }
+    let step_inputs: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(plan.step_inputs.len())
+    i = 0u64
+    while i < plan.step_inputs.len() {
+        step_inputs.push(plan.step_inputs[i])
+        i += 1u64
+    }
+    let step_state: Vec<u8> = Vec.filled<u8>(steps.len(), STEP_QUEUED)
+    let buffer: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(plan.reserved_base.len())
+    i = 0u64
+    while i < plan.reserved_base.len() {
+        let e: (u64, i64) = plan.reserved_base[i]
+        if e.1 > 0i64 {
+            add_bag(mut buffer, e.0, e.1)
+        }
+        i += 1u64
+    }
+    CraftTask {
+        state: TaskState.Pending
+        target_key: target_key
+        target_count: target_count
+        steps: move steps
+        step_inputs: move step_inputs
+        step_state: move step_state
+        buffer: move buffer
+        pending_outputs: Vec.new<(u64, i64)>()
+    }
+}
+
+/// Transitions a `Pending` task to `Running`. Returns `true` on success.
+pub fn CraftTask.start(mut task: CraftTask) -> bool {
+    if task.state != TaskState.Pending {
+        return false
+    }
+    task.state = TaskState.Running
+    true
+}
+
+priv fn try_finish_task(mut task: CraftTask) {
+    if task.state != TaskState.Running || task.pending_outputs.len() > 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < task.step_state.len() {
+        if task.step_state[i] == STEP_QUEUED {
+            return
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < task.step_state.len() {
+        task.step_state[i] = STEP_DONE
+        i += 1u64
+    }
+    sort_item_counts(mut task.buffer)
+    task.state = TaskState.Completed
+}
+
+priv fn try_consume_resolved(
+    mut buffer: Vec<(u64, i64)>,
+    step_inputs: [(u64, i64)],
+    in_off: u32,
+    in_len: u16,
+    emit_dispatch: bool,
+    mut dispatched_out: Vec<(u64, i64)>,
+) -> bool {
+    let lo: u64 = in_off.to_u64()
+    let hi: u64 = lo + in_len.to_u64()
+    let ii: u64 = lo
+    while ii < hi {
+        let req: (u64, i64) = step_inputs[ii]
+        let found: i64 = 0i64
+        let bi: u64 = 0u64
+        while bi < buffer.len() {
+            if buffer[bi].0 == req.0 {
+                found = buffer[bi].1
+                break
+            }
+            bi += 1u64
+        }
+        if found < req.1 {
+            return false
+        }
+        ii += 1u64
+    }
+    ii = lo
+    while ii < hi {
+        let req: (u64, i64) = step_inputs[ii]
+        let bi: u64 = 0u64
+        while bi < buffer.len() {
+            if buffer[bi].0 == req.0 {
+                buffer[bi] = (req.0, buffer[bi].1 - req.1)
+                if emit_dispatch {
+                    add_bag(mut dispatched_out, req.0, req.1)
+                }
+                break
+            }
+            bi += 1u64
+        }
+        ii += 1u64
+    }
+    remove_zero_bag(mut buffer)
+    true
+}
+
+/// Advances all ready queued steps in `task` using currently buffered items.
+///
+/// Clears `dispatched_out` and writes `(item_key, count)` batches that must be pushed
+/// into external processing machines. Internal crafting steps execute immediately and
+/// place their guaranteed outputs into `task.buffer`. Returns the number of steps advanced.
+pub fn CraftTask.step(
+    mut task: CraftTask,
+    recipes: RecipeIndex,
+    mut dispatched_out: Vec<(u64, i64)>,
+) -> u32 {
+    dispatched_out.clear()
+    if task.state != TaskState.Running {
+        return 0u32
+    }
+    let total_progressed: u32 = 0u32
+    let max_passes: u64 = task.steps.len() + 1u64
+    let pass: u64 = 0u64
+    while pass < max_passes {
+        let made_progress: bool = false
+        let i: u64 = 0u64
+        while i < task.steps.len() {
+            if task.step_state[i] == STEP_QUEUED {
+                let stp: CraftStep = task.steps[i]
+                let ok: bool = try_consume_resolved(
+                    mut task.buffer,
+                    task.step_inputs.view_of(),
+                    stp.in_off,
+                    stp.in_len,
+                    stp.is_processing,
+                    mut dispatched_out,
+                )
+                if ok {
+                    let r: RecipeDef = recipes.recipes[stp.recipe_idx.to_u64()]
+                    let o_lo: u64 = r.out_off.to_u64()
+                    let o_hi: u64 = o_lo + r.out_len.to_u64()
+                    let oi: u64 = o_lo
+                    while oi < o_hi {
+                        let o: Output = recipes.outputs[oi]
+                        if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                            let prod: i64 = sat_mul_i64(o.count, stp.count)
+                            if stp.is_processing {
+                                add_bag(mut task.pending_outputs, o.key, prod)
+                            } else {
+                                add_bag(mut task.buffer, o.key, prod)
+                            }
+                        }
+                        oi += 1u64
+                    }
+                    if stp.is_processing {
+                        task.step_state[i] = STEP_DISPATCHED
+                    } else {
+                        task.step_state[i] = STEP_DONE
+                    }
+                    total_progressed += 1u32
+                    made_progress = true
+                }
+            }
+            i += 1u64
+        }
+        if !made_progress {
+            break
+        }
+        pass += 1u64
+    }
+    sort_item_counts(mut dispatched_out)
+    sort_item_counts(mut task.pending_outputs)
+    try_finish_task(mut task)
+    total_progressed
+}
+
+/// Records arrival of `count` units of `key` from an external processing machine.
+///
+/// Consumes up to the pending quantity into `task.buffer`, returning how many units were
+/// accepted (`0` if the task is not running or `key` is not awaited).
+pub fn CraftTask.on_item_arrived(mut task: CraftTask, key: u64, count: i64) -> i64 {
+    if task.state != TaskState.Running || count <= 0i64 {
+        return 0i64
+    }
+    let i: u64 = 0u64
+    while i < task.pending_outputs.len() {
+        if task.pending_outputs[i].0 == key {
+            let need: i64 = task.pending_outputs[i].1
+            let accept: i64 = if count < need { count } else { need }
+            if accept <= 0i64 {
+                return 0i64
+            }
+            task.pending_outputs[i] = (key, need - accept)
+            remove_zero_bag(mut task.pending_outputs)
+            add_bag(mut task.buffer, key, accept)
+            try_finish_task(mut task)
+            return accept
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Cancels `task` and returns all unconsumed buffered items (and already-produced intermediates).
+///
+/// Items already dispatched to external processing machines are not duplicated. Calling `cancel`
+/// on an already-completed or already-cancelled task returns an empty vector.
+pub fn CraftTask.cancel(mut task: CraftTask) -> Vec<(u64, i64)> {
+    if task.state == TaskState.Completed || task.state == TaskState.Cancelled {
+        return Vec.new<(u64, i64)>()
+    }
+    task.state = TaskState.Cancelled
+    task.pending_outputs.clear()
+    let refund: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(task.buffer.len())
+    let i: u64 = 0u64
+    while i < task.buffer.len() {
+        if task.buffer[i].1 > 0i64 {
+            refund.push(task.buffer[i])
+        }
+        i += 1u64
+    }
+    task.buffer.clear()
+    sort_item_counts(mut refund)
+    refund
+}
+
+/// Drains and returns all buffered outputs once `task` reaches `TaskState.Completed`.
+pub fn CraftTask.take_outputs(mut task: CraftTask) -> Vec<(u64, i64)> {
+    if task.state != TaskState.Completed {
+        return Vec.new<(u64, i64)>()
+    }
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(task.buffer.len())
+    let i: u64 = 0u64
+    while i < task.buffer.len() {
+        if task.buffer[i].1 > 0i64 {
+            out.push(task.buffer[i])
+        }
+        i += 1u64
+    }
+    task.buffer.clear()
+    sort_item_counts(mut out)
+    out
+}
+
+/// Returns the total quantity currently held in `task.pending_outputs`.
+pub fn CraftTask.pending_total(task: CraftTask) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < task.pending_outputs.len() {
+        total = sat_add_i64(total, task.pending_outputs[i].1)
+        i += 1u64
+    }
+    total
+}
+
+/// Returns the quantity of `key` currently held in `task.buffer`.
+pub fn CraftTask.buffer_of(task: CraftTask, key: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < task.buffer.len() {
+        if task.buffer[i].0 == key {
+            return task.buffer[i].1
+        }
+        i += 1u64
+    }
+    0i64
+}

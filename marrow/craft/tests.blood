@@ -1,0 +1,1095 @@
+namespace craft
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tag_has(tags: TagStore, tag_id: u64, key: u64) -> bool {
+    TagStore.has(tags, tag_id, key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_emc_get(emc: EmcSolver, key: u64) -> Option<i64> {
+    EmcSolver.get(emc, key)
+}
+
+priv fn rng_next(mut state: u64) -> u64 {
+    state += 1u64
+    sim.hash_u64(state)
+}
+
+priv fn rng_range(mut state: u64, bound: u64) -> u64 {
+    if bound == 0u64 {
+        return 0u64
+    }
+    rng_next(mut state) % bound
+}
+
+test "tag_store_diamond_cycle_and_zero_alloc" {
+    let tags: TagStore = TagStore.new()
+    // Hash-like 64-bit tag IDs.
+    let t_ingots: u64 = 0x1000000000000001u64
+    let t_iron: u64 = 0x1000000000000002u64
+    let t_gold: u64 = 0x1000000000000003u64
+    let t_metals: u64 = 0x1000000000000004u64
+    let t_common: u64 = 0x1000000000000005u64
+    let t_empty: u64 = 0x1000000000000006u64
+    let t_cyc_a: u64 = 0x2000000000000001u64
+    let t_cyc_b: u64 = 0x2000000000000002u64
+    let t_cyc_c: u64 = 0x2000000000000003u64
+    let t_missing_child: u64 = 0x9999999999999999u64
+
+    let k_iron: u64 = 10u64
+    let k_gold: u64 = 20u64
+    let k_alloy: u64 = 15u64
+    let k_ca: u64 = 30u64
+    let k_cb: u64 = 31u64
+    let k_cc: u64 = 32u64
+
+    // Diamond: metals -> {iron, gold} -> common (plus direct member + duplicate).
+    TagStore.add_member(mut tags, t_common, k_alloy)
+    TagStore.add_member(mut tags, t_iron, k_iron)
+    TagStore.add_member(mut tags, t_iron, k_iron)
+    TagStore.add_subtag(mut tags, t_iron, t_common)
+    TagStore.add_member(mut tags, t_gold, k_gold)
+    TagStore.add_subtag(mut tags, t_gold, t_common)
+    TagStore.add_subtag(mut tags, t_ingots, t_iron)
+    TagStore.add_subtag(mut tags, t_ingots, t_gold)
+    TagStore.add_subtag(mut tags, t_metals, t_ingots)
+    TagStore.add_subtag(mut tags, t_metals, t_common)
+    TagStore.add_subtag(mut tags, t_metals, t_missing_child)
+    TagStore.add_tag(mut tags, t_empty)
+
+    // Self-loop and 3-node cycle.
+    TagStore.add_member(mut tags, t_cyc_a, k_ca)
+    TagStore.add_member(mut tags, t_cyc_b, k_cb)
+    TagStore.add_member(mut tags, t_cyc_c, k_cc)
+    TagStore.add_subtag(mut tags, t_cyc_a, t_cyc_a)
+    TagStore.add_subtag(mut tags, t_cyc_a, t_cyc_b)
+    TagStore.add_subtag(mut tags, t_cyc_b, t_cyc_c)
+    TagStore.add_subtag(mut tags, t_cyc_c, t_cyc_a)
+
+    TagStore.build(mut tags)
+    assert TagStore.tag_count(tags) == 9u32
+    assert TagStore.contains_tag(tags, t_empty)
+    assert !TagStore.contains_tag(tags, t_missing_child)
+
+    // Flattened sorted deduplicated diamond.
+    let (m_lo, m_hi): (u32, u32) = TagStore.members_range(tags, t_metals)
+    assert m_hi - m_lo == 3u32
+    assert TagStore.member_at(tags, m_lo) == k_iron
+    assert TagStore.member_at(tags, m_lo + 1u32) == k_alloy
+    assert TagStore.member_at(tags, m_lo + 2u32) == k_gold
+
+    // Empty and unknown tag ranges.
+    let (e_lo, e_hi): (u32, u32) = TagStore.members_range(tags, t_empty)
+    assert e_lo == e_hi
+    let (u_lo, u_hi): (u32, u32) = TagStore.members_range(tags, t_missing_child)
+    assert u_lo == 0u32 && u_hi == 0u32
+
+    // Cycle tags all contain the full SCC union.
+    let (ca_lo, ca_hi): (u32, u32) = TagStore.members_range(tags, t_cyc_a)
+    assert ca_hi - ca_lo == 3u32
+    assert TagStore.has(tags, t_cyc_a, k_ca)
+    assert TagStore.has(tags, t_cyc_a, k_cb)
+    assert TagStore.has(tags, t_cyc_a, k_cc)
+    assert TagStore.has(tags, t_cyc_b, k_ca)
+    assert TagStore.has(tags, t_cyc_c, k_cb)
+
+    // Zero-allocation O(log N) lookup.
+    assert zero_alloc_tag_has(tags, t_metals, k_iron)
+    assert zero_alloc_tag_has(tags, t_metals, k_alloy)
+    assert zero_alloc_tag_has(tags, t_metals, k_gold)
+    assert !zero_alloc_tag_has(tags, t_metals, k_ca)
+    assert !zero_alloc_tag_has(tags, t_empty, k_iron)
+    assert !zero_alloc_tag_has(tags, t_missing_child, k_iron)
+
+    // Reverse lookup tags_of_key.
+    let out: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let cnt: u32 = TagStore.tags_of_key(tags, k_iron, mut out)
+    assert cnt == 3u32
+    assert out[0u64] == t_ingots
+    assert out[1u64] == t_iron
+    assert out[2u64] == t_metals
+
+    let cnt_alloy: u32 = TagStore.tags_of_key(tags, k_alloy, mut out)
+    assert cnt_alloy == 5u32
+    assert TagStore.tags_of_key(tags, 999u64, mut out) == 0u32
+    assert out.len() == 0u64
+}
+
+test "recipe_index_producing_using_machine_and_trigram" {
+    let tags: TagStore = TagStore.new()
+    let t_planks: u64 = 100u64
+    let t_oak: u64 = 101u64
+    let oak_plank: u64 = 1u64
+    let birch_plank: u64 = 2u64
+    let stick: u64 = 3u64
+    let chest: u64 = 4u64
+    let iron_ore: u64 = 5u64
+    let iron_ingot: u64 = 6u64
+    let flint: u64 = 7u64
+
+    TagStore.add_member(mut tags, t_oak, oak_plank)
+    TagStore.add_subtag(mut tags, t_planks, t_oak)
+    TagStore.add_member(mut tags, t_planks, birch_plank)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let r_stick: u32 = RecipeIndex.add_recipe(
+        mut idx, 10u32, RecipeKind.Shaped, 1u32, 0u32, 0i64, 0i16,
+        [Ingredient.tag(t_planks, 2i64)],
+        [Output.guaranteed(stick, 4i64)],
+        "Wooden Stick #planks",
+    )
+    let r_chest: u32 = RecipeIndex.add_recipe(
+        mut idx, 20u32, RecipeKind.Shaped, 1u32, 0u32, 0i64, 0i16,
+        [Ingredient.tag(t_planks, 4i64), Ingredient.item(oak_plank, 4i64)],
+        [Output.guaranteed(chest, 1i64)],
+        "Oak Chest Storage",
+    )
+    let r_smelt_low: u32 = RecipeIndex.add_recipe(
+        mut idx, 30u32, RecipeKind.Smelting, 2u32, 200u32, 0i64, -5i16,
+        [Ingredient.item(iron_ore, 1i64)],
+        [Output.guaranteed(iron_ingot, 1i64)],
+        "Furnace Iron Ingot",
+    )
+    let r_sag_high: u32 = RecipeIndex.add_recipe(
+        mut idx, 40u32, RecipeKind.Processing, 3u32, 100u32, 2000i64, 10i16,
+        [Ingredient.item(iron_ore, 1i64)],
+        [Output.guaranteed(iron_ingot, 2i64), Output.chance(flint, 1i64, 2500u16)],
+        "SAG Mill Iron Ore Crushing",
+    )
+    let r_blast_tie: u32 = RecipeIndex.add_recipe(
+        mut idx, 25u32, RecipeKind.Processing, 2u32, 100u32, 500i64, 10i16,
+        [Ingredient.item(iron_ore, 1i64)],
+        [Output.guaranteed(iron_ingot, 1i64)],
+        "Blast Furnace Iron Ingot",
+    )
+    RecipeIndex.build(mut idx)
+
+    assert RecipeIndex.recipe_count(idx) == 5u32
+    assert RecipeIndex.find_by_id(idx, 40u32) is .Some(3u32)
+    assert RecipeIndex.find_by_id(idx, 999u32).is_none()
+
+    // Producing `iron_ingot`: priority 10 first (tie broken by id 25 < 40), then priority -5.
+    let out: Vec<u32> = Vec.new<u32>()
+    assert RecipeIndex.recipes_producing(idx, iron_ingot, mut out) == 3u32
+    assert out[0u64] == r_blast_tie
+    assert out[1u64] == r_sag_high
+    assert out[2u64] == r_smelt_low
+
+    // Probabilistic bonus output is still indexed for JEI `R`.
+    assert RecipeIndex.recipes_producing(idx, flint, mut out) == 1u32
+    assert out[0u64] == r_sag_high
+
+    // Using `oak_plank`: matches `r_stick` via nested tag AND `r_chest` (deduplicated once!).
+    assert RecipeIndex.recipes_using(idx, oak_plank, tags, mut out) == 2u32
+    assert out[0u64] == r_stick
+    assert out[1u64] == r_chest
+
+    // Using `birch_plank`: matches both via tag.
+    assert RecipeIndex.recipes_using(idx, birch_plank, tags, mut out) == 2u32
+
+    // Machine filter.
+    assert RecipeIndex.recipes_for_machine(idx, 2u32, mut out) == 2u32
+    assert out[0u64] == r_smelt_low
+    assert out[1u64] == r_blast_tie
+
+    // Trigram search reused from `sim.TrigramIndex`.
+    assert RecipeIndex.search(idx, "iron ingot", mut out) == 2u32
+    assert out[0u64] == r_smelt_low
+    assert out[1u64] == r_blast_tie
+    assert RecipeIndex.search(idx, "SAG MILL", mut out) == 1u32
+    assert out[0u64] == r_sag_high
+    assert RecipeIndex.search(idx, "#planks", mut out) == 1u32
+    assert out[0u64] == r_stick
+    assert RecipeIndex.search(idx, "zzzz_nope", mut out) == 0u32
+}
+
+test "autocraft_4_tier_and_surplus_reuse" {
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+    let log: u64 = 1u64
+    let plank: u64 = 2u64
+    let stick: u64 = 3u64
+    let cobble: u64 = 4u64
+    let pick: u64 = 5u64
+    let wood_pick: u64 = 6u64
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 1u32, RecipeKind.Shapeless, 0u32, 0u32, 10i64, 0i16,
+        [Ingredient.item(log, 1i64)],
+        [Output.guaranteed(plank, 4i64)],
+        "planks",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 2u32, RecipeKind.Shaped, 0u32, 0u32, 5i64, 0i16,
+        [Ingredient.item(plank, 2i64)],
+        [Output.guaranteed(stick, 4i64)],
+        "sticks",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 3u32, RecipeKind.Shaped, 0u32, 0u32, 20i64, 0i16,
+        // Duplicate ingredient slots to verify coalescing (1+1+1 = 3 cobble).
+        [Ingredient.item(cobble, 1i64), Ingredient.item(cobble, 1i64), Ingredient.item(cobble, 1i64), Ingredient.item(stick, 2i64)],
+        [Output.guaranteed(pick, 1i64)],
+        "stone_pickaxe",
+    )
+    let _: u32 = RecipeIndex.add_recipe(
+        mut idx, 4u32, RecipeKind.Shaped, 0u32, 0u32, 15i64, 0i16,
+        [Ingredient.item(plank, 3i64), Ingredient.item(stick, 2i64)],
+        [Output.guaranteed(wood_pick, 1i64)],
+        "wooden_pickaxe",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    // 1 stone pickaxe: 1 log -> 4 planks -> 2 planks used for 4 sticks (2 planks surplus) + 3 cobble.
+    let avail: [(u64, i64); 2] = [(log, 1i64), (cobble, 3i64)]
+    let p1: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail, pick, 1i64)
+    assert p1.ok
+    assert p1.err_code == CRAFT_OK
+    assert CraftPlan.reserved_of(p1, log) == 1i64
+    assert CraftPlan.reserved_of(p1, cobble) == 3i64
+    assert p1.total_energy == 35i64
+
+    // 1 wooden pickaxe needs 3 planks + 2 sticks (which needs 2 planks) = 5 planks -> exactly 2 logs!
+    // Without surplus reuse, sticks (1 log) + 3 separate planks would consume 2..4 logs.
+    let p2: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(log, 2i64)], wood_pick, 1i64)
+    assert p2.ok
+    assert CraftPlan.reserved_of(p2, log) == 2i64
+
+    // Only 1 log: fails with missing preview of 1 log and reserved 1 log.
+    let p3: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(log, 1i64)], wood_pick, 1i64)
+    assert !p3.ok
+    assert p3.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p3, log) == 1i64
+    assert CraftPlan.reserved_of(p3, log) == 1i64
+
+    // `plan` draws existing target; `plan_craft` forces fresh craft.
+    let p_sat: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(plank, 4i64), (log, 1i64)], plank, 4i64)
+    assert p_sat.ok
+    assert CraftPlan.step_count(p_sat) == 0u32
+    assert CraftPlan.reserved_of(p_sat, plank) == 4i64
+
+    let p_fresh: CraftPlan = AutocraftSolver.plan_craft(solver, idx, tags, [(plank, 4i64), (log, 1i64)], plank, 4i64)
+    assert p_fresh.ok
+    assert CraftPlan.step_count(p_fresh) == 1u32
+    assert CraftPlan.reserved_of(p_fresh, log) == 1i64
+    assert CraftPlan.reserved_of(p_fresh, plank) == 0i64
+
+    // Zero & negative count handling.
+    let p_zero: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail, pick, 0i64)
+    assert p_zero.ok && CraftPlan.step_count(p_zero) == 0u32
+    let p_neg: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail, pick, -3i64)
+    assert !p_neg.ok && p_neg.err_code == CRAFT_ERR_INVALID
+}
+
+test "autocraft_reusable_catalyst_byproduct_and_tags" {
+    let tags: TagStore = TagStore.new()
+    let t_plank: u64 = 100u64
+    let oak_log: u64 = 1u64
+    let oak_plank: u64 = 2u64
+    let birch_log: u64 = 3u64
+    let birch_plank: u64 = 4u64
+    let crate_item: u64 = 5u64
+    let wheat: u64 = 10u64
+    let bucket: u64 = 11u64
+    let dough: u64 = 12u64
+    let bran: u64 = 13u64
+    let loaf: u64 = 14u64
+    let lucky_dust: u64 = 15u64
+    let iron: u64 = 16u64
+    let two_bucket_item: u64 = 17u64
+
+    TagStore.add_member(mut tags, t_plank, oak_plank)
+    TagStore.add_member(mut tags, t_plank, birch_plank)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(oak_log, 1i64)], [Output.guaranteed(oak_plank, 4i64)], "oak_plank",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(birch_log, 1i64)], [Output.guaranteed(birch_plank, 4i64)], "birch_plank",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shaped,
+        [Ingredient.tag(t_plank, 4i64)], [Output.guaranteed(crate_item, 1i64)], "crate",
+    )
+    // Reusable bucket catalyst + multi-output byproduct + non-guaranteed bonus.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shapeless,
+        [Ingredient.item(wheat, 2i64), Ingredient.catalyst(bucket, 1i64)],
+        [Output.guaranteed(dough, 1i64), Output.guaranteed(bran, 1i64), Output.chance(lucky_dust, 1i64, 5000u16)],
+        "dough",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Shapeless,
+        [Ingredient.item(dough, 1i64), Ingredient.item(bran, 1i64)],
+        [Output.guaranteed(loaf, 1i64)],
+        "bran_loaf",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 6u32, RecipeKind.Shaped,
+        [Ingredient.item(iron, 3i64)], [Output.guaranteed(bucket, 1i64)], "bucket",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 7u32, RecipeKind.Shapeless,
+        [Ingredient.catalyst(bucket, 1i64), Ingredient.item(bucket, 1i64)],
+        [Output.guaranteed(two_bucket_item, 1i64)],
+        "dual_bucket",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // 1 reusable bucket crafts 5 loaves; bucket is NOT consumed; bran byproduct is reused!
+    let p_loaf: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(wheat, 10i64), (bucket, 1i64)], loaf, 5i64)
+    assert p_loaf.ok
+    assert CraftPlan.reserved_of(p_loaf, wheat) == 10i64
+    assert CraftPlan.reserved_of(p_loaf, bucket) == 0i64
+
+    // Missing reusable bucket is auto-crafted once from 3 iron and reused for all 5 doughs.
+    let p_craft_b: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(wheat, 10i64), (iron, 3i64)], dough, 5i64)
+    assert p_craft_b.ok
+    assert CraftPlan.reserved_of(p_craft_b, iron) == 3i64
+    assert CraftPlan.reserved_of(p_craft_b, wheat) == 10i64
+
+    // Missing bucket & iron -> reports missing 3 iron (preview crafts bucket) and 0 wheat.
+    let p_no_b: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(wheat, 2i64)], dough, 1i64)
+    assert !p_no_b.ok
+    assert CraftPlan.missing_of(p_no_b, iron) == 3i64
+
+    // Non-guaranteed bonus output cannot be relied upon by autocrafting.
+    let p_bonus: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(wheat, 10i64), (bucket, 1i64)], lucky_dust, 1i64)
+    assert !p_bonus.ok
+    assert p_bonus.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p_bonus, lucky_dust) == 1i64
+
+    // Recipe requiring 1 reusable bucket + 1 consumed bucket needs 2 buckets.
+    let p_one: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(bucket, 1i64)], two_bucket_item, 1i64)
+    assert !p_one.ok
+    let p_two: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(bucket, 2i64)], two_bucket_item, 1i64)
+    assert p_two.ok
+    assert CraftPlan.reserved_of(p_two, bucket) == 1i64
+
+    // Tag substitution: mix 1 existing oak_plank with newly crafted birch_plank (since oak_log is 0).
+    let p_tag: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak_plank, 1i64), (birch_log, 1i64)], crate_item, 1i64)
+    assert p_tag.ok
+    assert CraftPlan.reserved_of(p_tag, oak_plank) == 1i64
+    assert CraftPlan.reserved_of(p_tag, birch_log) == 1i64
+}
+
+test "autocraft_cycles_and_deep_12_tier_tree" {
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    // 2-node cycle: iron_block <-> 9 iron_ingot.
+    let ingot: u64 = 1u64
+    let block: u64 = 2u64
+    let ore: u64 = 3u64
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped,
+        [Ingredient.item(ingot, 9i64)], [Output.guaranteed(block, 1i64)], "iron_block",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(block, 1i64)], [Output.guaranteed(ingot, 9i64)], "iron_ingot_from_block",
+    )
+    RecipeIndex.build(mut idx)
+
+    let p_ok: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(ingot, 9i64)], block, 1i64)
+    assert p_ok.ok && CraftPlan.reserved_of(p_ok, ingot) == 9i64
+
+    let p_none: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], block, 1i64)
+    assert !p_none.ok
+    assert p_none.err_code == CRAFT_ERR_CYCLE
+    assert CraftPlan.missing_of(p_none, ingot) == 9i64
+
+    let p_part: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(ingot, 5i64)], block, 1i64)
+    assert !p_part.ok
+    assert p_part.err_code == CRAFT_ERR_CYCLE
+    assert CraftPlan.missing_of(p_part, ingot) == 4i64
+    assert CraftPlan.reserved_of(p_part, ingot) == 5i64
+
+    // Adding a non-cyclic fallback recipe `ore -> ingot` resolves cycle to missing `ore`.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Smelting,
+        [Ingredient.item(ore, 1i64)], [Output.guaranteed(ingot, 1i64)], "iron_ingot_from_ore",
+    )
+    RecipeIndex.build(mut idx)
+    let p_alt: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], block, 1i64)
+    assert !p_alt.ok
+    assert p_alt.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p_alt, ore) == 9i64
+
+    // Direct self-loop and 3-node cycle.
+    let cidx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut cidx, 10u32, RecipeKind.Custom,
+        [Ingredient.item(50u64, 1i64)], [Output.guaranteed(50u64, 1i64)], "self",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut cidx, 11u32, RecipeKind.Custom,
+        [Ingredient.item(61u64, 1i64)], [Output.guaranteed(60u64, 1i64)], "b_to_a",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut cidx, 12u32, RecipeKind.Custom,
+        [Ingredient.item(62u64, 1i64)], [Output.guaranteed(61u64, 1i64)], "c_to_b",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut cidx, 13u32, RecipeKind.Custom,
+        [Ingredient.item(60u64, 1i64)], [Output.guaranteed(62u64, 1i64)], "a_to_c",
+    )
+    RecipeIndex.build(mut cidx)
+
+    let p_self: CraftPlan = AutocraftSolver.plan(solver, cidx, tags, [], 50u64, 1i64)
+    assert !p_self.ok && p_self.err_code == CRAFT_ERR_CYCLE && CraftPlan.missing_of(p_self, 50u64) == 1i64
+
+    let p_c3: CraftPlan = AutocraftSolver.plan(solver, cidx, tags, [], 60u64, 1i64)
+    assert !p_c3.ok && p_c3.err_code == CRAFT_ERR_CYCLE
+    let p_c3_ok: CraftPlan = AutocraftSolver.plan(solver, cidx, tags, [(62u64, 1i64)], 60u64, 1i64)
+    assert p_c3_ok.ok && CraftPlan.reserved_of(p_c3_ok, 62u64) == 1i64
+
+    // Deep 12-tier exponential-style tree (RS 4096k disk: 4^12 = 16,777,216 base items!).
+    let deep: RecipeIndex = RecipeIndex.new()
+    let base_cell: u64 = 1000u64
+    let redstone: u64 = 2000u64
+    let t: u64 = 1u64
+    while t <= 12u64 {
+        let _: u32 = RecipeIndex.add_recipe(
+            mut deep, t.to_u32(), RecipeKind.Shaped, 0u32, 0u32, 1i64, 0i16,
+            [Ingredient.item(base_cell + t - 1u64, 4i64), Ingredient.item(redstone, 2i64)],
+            [Output.guaranteed(base_cell + t, 1i64)],
+            "disk_tier_${t}",
+        )
+        t += 1u64
+    }
+    // 4^12 = 16777216; redstone = 2 * (1 + 4 + ... + 4^11) = 2 * (4^12 - 1) / 3 = 11184810.
+    RecipeIndex.build(mut deep)
+    let tight: AutocraftSolver = AutocraftSolver.new(512u32)
+    let p_deep: CraftPlan = AutocraftSolver.plan(
+        tight, deep, tags,
+        [(base_cell, 16777216i64), (redstone, 11184810i64)],
+        base_cell + 12u64, 1i64,
+    )
+    assert p_deep.ok
+    assert p_deep.nodes_visited < 256u32
+    assert CraftPlan.reserved_of(p_deep, base_cell) == 16777216i64
+    assert CraftPlan.reserved_of(p_deep, redstone) == 11184810i64
+
+    // Tight step budget aborts cleanly without exceeding max_steps.
+    let tiny: AutocraftSolver = AutocraftSolver.new(5u32)
+    let p_budget: CraftPlan = AutocraftSolver.plan(
+        tiny, deep, tags,
+        [(base_cell, 16777216i64), (redstone, 11184810i64)],
+        base_cell + 12u64, 1i64,
+    )
+    assert !p_budget.ok
+    assert p_budget.err_code == CRAFT_ERR_BUDGET
+    assert p_budget.nodes_visited == 5u32
+
+    // Overflow guard: 1000^7 > i64::MAX aborts cleanly with CRAFT_ERR_OVERFLOW.
+    let ov: RecipeIndex = RecipeIndex.new()
+    let k: u64 = 1u64
+    while k <= 7u64 {
+        let _: u32 = RecipeIndex.add_simple(
+            mut ov, k.to_u32(), RecipeKind.Custom,
+            [Ingredient.item(k - 1u64, 1000i64)],
+            [Output.guaranteed(k, 1i64)],
+            "ov_${k}",
+        )
+        k += 1u64
+    }
+    RecipeIndex.build(mut ov)
+    let p_ov: CraftPlan = AutocraftSolver.plan(solver, ov, tags, [(0u64, I64_MAX)], 7u64, 1i64)
+    assert !p_ov.ok && p_ov.err_code == CRAFT_ERR_OVERFLOW
+}
+
+test "craft_task_lifecycle_processing_and_cancel_refund" {
+    let tags: TagStore = TagStore.new()
+    TagStore.build(mut tags)
+    let raw_iron: u64 = 1u64
+    let ingot: u64 = 2u64
+    let plate: u64 = 3u64
+    let log: u64 = 4u64
+    let plank: u64 = 5u64
+    let frame_item: u64 = 6u64
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Processing,
+        [Ingredient.item(raw_iron, 1i64)], [Output.guaranteed(ingot, 1i64)], "smelt_iron",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Processing,
+        [Ingredient.item(ingot, 2i64)], [Output.guaranteed(plate, 1i64)], "press_plate",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shapeless,
+        [Ingredient.item(log, 1i64)], [Output.guaranteed(plank, 4i64)], "planks",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shaped,
+        [Ingredient.item(plate, 1i64), Ingredient.item(plank, 2i64)],
+        [Output.guaranteed(frame_item, 1i64)],
+        "machine_frame",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let plan: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags,
+        [(raw_iron, 2i64), (log, 1i64)],
+        frame_item, 1i64,
+    )
+    assert plan.ok
+
+    // Happy path: internal plank craft runs immediately, smelt_iron dispatches 2 raw_iron.
+    let task: CraftTask = CraftTask.from_plan(plan, frame_item, 1i64)
+    assert task.state == TaskState.Pending
+    assert CraftTask.start(mut task)
+    assert task.state == TaskState.Running
+    assert !CraftTask.start(mut task)
+
+    let dispatched: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let moved1: u32 = CraftTask.step(mut task, idx, mut dispatched)
+    assert moved1 == 2u32
+    assert find_item_count(dispatched.view_of(), raw_iron) == 2i64
+    assert CraftTask.pending_total(task) == 2i64
+    assert CraftTask.buffer_of(task, plank) == 4i64
+
+    // Unrelated item ignored; partial arrival accepted; extra arrival capped.
+    assert CraftTask.on_item_arrived(mut task, 999u64, 5i64) == 0i64
+    assert CraftTask.on_item_arrived(mut task, ingot, 1i64) == 1i64
+    assert CraftTask.on_item_arrived(mut task, ingot, 4i64) == 1i64
+    assert CraftTask.pending_total(task) == 0i64
+    assert task.state == TaskState.Running
+
+    // Next step dispatches `press_plate` (2 ingots).
+    let moved2: u32 = CraftTask.step(mut task, idx, mut dispatched)
+    assert moved2 == 1u32
+    assert find_item_count(dispatched.view_of(), ingot) == 2i64
+    assert CraftTask.pending_total(task) == 1i64
+
+    // Plate arrives -> final internal craft completes the task with 1 frame + 2 leftover planks!
+    assert CraftTask.on_item_arrived(mut task, plate, 1i64) == 1i64
+    let moved3: u32 = CraftTask.step(mut task, idx, mut dispatched)
+    assert moved3 == 1u32
+    assert dispatched.len() == 0u64
+    assert task.state == TaskState.Completed
+    let outs: Vec<(u64, i64)> = CraftTask.take_outputs(mut task)
+    assert find_item_count(outs.view_of(), frame_item) == 1i64
+    assert find_item_count(outs.view_of(), plank) == 2i64
+    assert CraftTask.cancel(mut task).len() == 0u64
+
+    // Cancel before starting refunds full reserved base.
+    let t_pre: CraftTask = CraftTask.from_plan(plan, frame_item, 1i64)
+    let r_pre: Vec<(u64, i64)> = CraftTask.cancel(mut t_pre)
+    assert t_pre.state == TaskState.Cancelled
+    assert find_item_count(r_pre.view_of(), raw_iron) == 2i64
+    assert find_item_count(r_pre.view_of(), log) == 1i64
+    assert CraftTask.cancel(mut t_pre).len() == 0u64
+
+    // Cancel mid-flight after dispatching raw_iron & crafting planks: refunds 4 planks only (not dispatched raw_iron).
+    let t_mid: CraftTask = CraftTask.from_plan(plan, frame_item, 1i64)
+    assert CraftTask.start(mut t_mid)
+    let _: u32 = CraftTask.step(mut t_mid, idx, mut dispatched)
+    let r_mid: Vec<(u64, i64)> = CraftTask.cancel(mut t_mid)
+    assert t_mid.state == TaskState.Cancelled
+    assert find_item_count(r_mid.view_of(), plank) == 4i64
+    assert find_item_count(r_mid.view_of(), raw_iron) == 0i64
+
+    // Failed plan produces TaskState.Failed.
+    let bad_plan: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [], frame_item, 1i64)
+    let t_bad: CraftTask = CraftTask.from_plan(bad_plan, frame_item, 1i64)
+    assert t_bad.state == TaskState.Failed
+    assert !CraftTask.start(mut t_bad)
+}
+
+test "autocraft_overlapping_tag_and_direct_task_replay" {
+    let tags: TagStore = TagStore.new()
+    let t_wood: u64 = 100u64
+    let oak: u64 = 1u64
+    let birch: u64 = 2u64
+    let chest: u64 = 3u64
+    let oak_cabinet: u64 = 4u64
+    TagStore.add_member(mut tags, t_wood, oak)
+    TagStore.add_member(mut tags, t_wood, birch)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shaped,
+        [Ingredient.tag(t_wood, 2i64)], [Output.guaranteed(chest, 1i64)], "chest",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shaped,
+        [Ingredient.item(oak, 2i64), Ingredient.item(chest, 1i64)],
+        [Output.guaranteed(oak_cabinet, 1i64)],
+        "oak_cabinet",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let plan: CraftPlan = AutocraftSolver.plan(solver, idx, tags, [(oak, 2i64), (birch, 2i64)], oak_cabinet, 1i64)
+    assert plan.ok
+    // Chest step must consume birch (not oak) so oak remains reserved for oak_cabinet.
+    let task: CraftTask = CraftTask.from_plan(plan, oak_cabinet, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let _: u32 = CraftTask.step(mut task, idx, mut disp)
+    assert task.state == TaskState.Completed
+    let outs: Vec<(u64, i64)> = CraftTask.take_outputs(mut task)
+    assert find_item_count(outs.view_of(), oak_cabinet) == 1i64
+}
+
+test "autocraft_property_200_cases_mass_balance" {
+    let seed: u64 = 0xD1B54A32D192ED03u64
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let case_i: u64 = 0u64
+    while case_i < 200u64 {
+        let n_items: u64 = 8u64 + rng_range(mut seed, 8u64)
+        let n_tags: u64 = 3u64
+        let tag_base: u64 = 1000u64
+
+        let tags: TagStore = TagStore.new()
+        let ti: u64 = 0u64
+        while ti < n_tags {
+            let tid: u64 = tag_base + ti
+            TagStore.add_tag(mut tags, tid)
+            let mc: u64 = 1u64 + rng_range(mut seed, 4u64)
+            let m: u64 = 0u64
+            while m < mc {
+                TagStore.add_member(mut tags, tid, rng_range(mut seed, n_items))
+                m += 1u64
+            }
+            if rng_range(mut seed, 3u64) == 0u64 {
+                TagStore.add_subtag(mut tags, tid, tag_base + rng_range(mut seed, n_tags))
+            }
+            ti += 1u64
+        }
+        TagStore.build(mut tags)
+
+        let idx: RecipeIndex = RecipeIndex.new()
+        let n_recipes: u64 = 10u64 + rng_range(mut seed, 14u64)
+        let ri: u64 = 0u64
+        while ri < n_recipes {
+            let out_key: u64 = rng_range(mut seed, n_items)
+            let out_cnt: i64 = (1u64 + rng_range(mut seed, 4u64)).to_i64()
+            let outs: Vec<Output> = Vec.new<Output>()
+            outs.push(Output.guaranteed(out_key, out_cnt))
+            if rng_range(mut seed, 4u64) == 0u64 {
+                let by_key: u64 = rng_range(mut seed, n_items)
+                let bps: u16 = if rng_range(mut seed, 2u64) == 0u64 { CHANCE_FULL_BPS } else { 5000u16 }
+                outs.push(Output.chance(by_key, 1i64, bps))
+            }
+            let n_in: u64 = 1u64 + rng_range(mut seed, 3u64)
+            let ins: Vec<Ingredient> = Vec.new<Ingredient>()
+            let ii: u64 = 0u64
+            while ii < n_in {
+                let is_tag: bool = rng_range(mut seed, 5u64) == 0u64
+                let reusable: bool = rng_range(mut seed, 6u64) == 0u64
+                let cnt: i64 = if reusable { 1i64 } else { (1u64 + rng_range(mut seed, 3u64)).to_i64() }
+                let kot: u64 = if is_tag {
+                    tag_base + rng_range(mut seed, n_tags)
+                } else {
+                    // Bias ~70% acyclic while ~30% can introduce real cycles.
+                    if out_key > 0u64 && rng_range(mut seed, 10u64) < 7u64 {
+                        rng_range(mut seed, out_key)
+                    } else {
+                        rng_range(mut seed, n_items)
+                    }
+                }
+                ins.push(Ingredient {
+                    key_or_tag: kot
+                    is_tag: is_tag
+                    match_meta: false
+                    reusable: reusable
+                    count: cnt
+                })
+                ii += 1u64
+            }
+            let prio: i16 = rng_range(mut seed, 7u64).to_i16() - 3i16
+            let energy: i64 = rng_range(mut seed, 25u64).to_i64()
+            let kind: RecipeKind = if rng_range(mut seed, 4u64) == 0u64 {
+                RecipeKind.Processing
+            } else {
+                RecipeKind.Shaped
+            }
+            let _: u32 = RecipeIndex.add_recipe(
+                mut idx, ri.to_u32(), kind, 0u32, 10u32, energy, prio,
+                ins.view_of(), outs.view_of(), "r_${ri}",
+            )
+            ri += 1u64
+        }
+        RecipeIndex.build(mut idx)
+
+        let avail_vec: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+        let avail_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+        let ai: u64 = 0u64
+        while ai < n_items {
+            let qty: i64 = if ai < 4u64 {
+                (2u64 + rng_range(mut seed, 18u64)).to_i64()
+            } else {
+                rng_range(mut seed, 4u64).to_i64()
+            }
+            if qty > 0i64 {
+                avail_vec.push((ai, qty))
+                avail_arr[ai] = qty
+            }
+            ai += 1u64
+        }
+
+        let target: u64 = rng_range(mut seed, n_items)
+        let want: i64 = (1u64 + rng_range(mut seed, 4u64)).to_i64()
+        let max_steps: u32 = 2048u32
+        let solver: AutocraftSolver = AutocraftSolver.new(max_steps)
+        let plan: CraftPlan = AutocraftSolver.plan(solver, idx, tags, avail_vec.view_of(), target, want)
+
+        // Termination within strict step budget and sorted unique outputs.
+        assert plan.nodes_visited <= max_steps
+        assert plan.total_energy >= 0i64
+
+        let pi: u64 = 0u64
+        while pi < plan.reserved_base.len() {
+            let rk: u64 = plan.reserved_base[pi].0
+            let rv: i64 = plan.reserved_base[pi].1
+            assert rv > 0i64
+            assert rk < n_items
+            assert rv <= avail_arr[rk]
+            if pi > 0u64 {
+                assert plan.reserved_base[pi - 1u64].0 < rk
+            }
+            pi += 1u64
+        }
+        pi = 0u64
+        while pi < plan.missing.len() {
+            assert plan.missing[pi].1 > 0i64
+            if pi > 0u64 {
+                assert plan.missing[pi - 1u64].0 < plan.missing[pi].0
+            }
+            pi += 1u64
+        }
+
+        if !plan.ok {
+            fail_count += 1u64
+            assert plan.err_code != CRAFT_OK
+        } else {
+            ok_count += 1u64
+            assert plan.err_code == CRAFT_OK
+            assert plan.missing.len() == 0u64
+
+            // Exact aggregate mass balance & resolved `step_inputs` validation across all steps.
+            let res_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+            let unres_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+            let sur_arr: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+            let k: u64 = 0u64
+            while k < n_items {
+                unres_arr[k] = avail_arr[k]
+                k += 1u64
+            }
+            pi = 0u64
+            while pi < plan.reserved_base.len() {
+                let rk: u64 = plan.reserved_base[pi].0
+                let rv: i64 = plan.reserved_base[pi].1
+                res_arr[rk] = rv
+                unres_arr[rk] -= rv
+                assert unres_arr[rk] >= 0i64
+                pi += 1u64
+            }
+
+            let sum_in: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+            let sum_out: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+            let sim_energy: i64 = 0i64
+            let si: u64 = 0u64
+            while si < plan.steps.len() {
+                let stp: CraftStep = plan.steps[si]
+                assert stp.count > 0i64
+                let r: RecipeDef = idx.recipes[stp.recipe_idx.to_u64()]
+                sim_energy = sat_add_i64(sim_energy, sat_mul_i64(r.energy_cost, stp.count))
+
+                let given: Vec<i64> = Vec.filled<i64>(n_items, 0i64)
+                let gi_lo: u64 = stp.in_off.to_u64()
+                let gi_hi: u64 = gi_lo + stp.in_len.to_u64()
+                let gi: u64 = gi_lo
+                while gi < gi_hi {
+                    let gk: u64 = plan.step_inputs[gi].0
+                    let gv: i64 = plan.step_inputs[gi].1
+                    assert gv > 0i64 && gk < n_items
+                    if gi > gi_lo {
+                        assert plan.step_inputs[gi - 1u64].0 < gk
+                    }
+                    given[gk] = gv
+                    sum_in[gk] += gv
+                    let rem: i64 = gv
+                    let ts: i64 = if sur_arr[gk] < rem { sur_arr[gk] } else { rem }
+                    sur_arr[gk] -= ts
+                    rem -= ts
+                    let tr: i64 = if res_arr[gk] < rem { res_arr[gk] } else { rem }
+                    res_arr[gk] -= tr
+                    rem -= tr
+                    assert rem == 0i64
+                    gi += 1u64
+                }
+
+                // Verify `given` covers every direct ingredient and matches total tag demand.
+                let i_lo: u64 = r.in_off.to_u64()
+                let i_hi: u64 = i_lo + r.in_len.to_u64()
+                let tag_need_total: i64 = 0i64
+                let ii: u64 = i_lo
+                while ii < i_hi {
+                    let ing: Ingredient = idx.ingredients[ii]
+                    if !ing.reusable && !ing.is_tag {
+                        let req: i64 = ing.count * stp.count
+                        assert given[ing.key_or_tag] >= req
+                        given[ing.key_or_tag] -= req
+                    } else if !ing.reusable && ing.is_tag {
+                        tag_need_total += ing.count * stp.count
+                    }
+                    ii += 1u64
+                }
+                let tag_given_total: i64 = 0i64
+                k = 0u64
+                while k < n_items {
+                    if given[k] > 0i64 {
+                        let matched_tag: bool = false
+                        ii = i_lo
+                        while ii < i_hi {
+                            let ing: Ingredient = idx.ingredients[ii]
+                            if !ing.reusable && ing.is_tag && TagStore.has(tags, ing.key_or_tag, k) {
+                                matched_tag = true
+                                break
+                            }
+                            ii += 1u64
+                        }
+                        assert matched_tag
+                        tag_given_total += given[k]
+                    }
+                    k += 1u64
+                }
+                assert tag_given_total == tag_need_total
+
+                // Verify reusable catalysts are simultaneously present (not consumed).
+                ii = i_lo
+                while ii < i_hi {
+                    let ing: Ingredient = idx.ingredients[ii]
+                    if ing.reusable && !ing.is_tag {
+                        let have: i64 = sur_arr[ing.key_or_tag] + res_arr[ing.key_or_tag] + unres_arr[ing.key_or_tag]
+                        assert have >= ing.count
+                    } else if ing.reusable && ing.is_tag {
+                        let (t_lo, t_hi): (u32, u32) = TagStore.members_range(tags, ing.key_or_tag)
+                        let have: i64 = 0i64
+                        let mi: u64 = t_lo.to_u64()
+                        while mi < t_hi.to_u64() {
+                            let mk: u64 = tags.members[mi]
+                            have += sur_arr[mk] + res_arr[mk] + unres_arr[mk]
+                            mi += 1u64
+                        }
+                        assert have >= ing.count
+                    }
+                    ii += 1u64
+                }
+                // Emit guaranteed outputs into surplus.
+                let o_lo: u64 = r.out_off.to_u64()
+                let o_hi: u64 = o_lo + r.out_len.to_u64()
+                let oi: u64 = o_lo
+                while oi < o_hi {
+                    let o: Output = idx.outputs[oi]
+                    if o.chance_bps == CHANCE_FULL_BPS && o.count > 0i64 {
+                        let prod: i64 = o.count * stp.count
+                        sur_arr[o.key] += prod
+                        sum_out[o.key] += prod
+                    }
+                    oi += 1u64
+                }
+                si += 1u64
+            }
+
+            assert sim_energy == plan.total_energy
+            k = 0u64
+            while k < n_items {
+                assert sur_arr[k] >= 0i64
+                assert res_arr[k] >= 0i64
+                let req_k: i64 = if k == target { want } else { 0i64 }
+                let init_res_k: i64 = CraftPlan.reserved_of(plan, k)
+                assert init_res_k + sum_out[k] >= req_k + sum_in[k]
+                k += 1u64
+            }
+            assert sur_arr[target] + res_arr[target] >= want
+
+            // Verify CraftTask executes the plan cleanly to completion.
+            let task: CraftTask = CraftTask.from_plan(plan, target, want)
+            assert CraftTask.start(mut task)
+            let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+            let ticks: u64 = 0u64
+            let tick_limit: u64 = plan.steps.len() + 2u64
+            while task.state == TaskState.Running && ticks < tick_limit {
+                let _: u32 = CraftTask.step(mut task, idx, mut disp)
+                while task.pending_outputs.len() > 0u64 {
+                    let po: (u64, i64) = task.pending_outputs[0u64]
+                    let acc: i64 = CraftTask.on_item_arrived(mut task, po.0, po.1)
+                    assert acc == po.1
+                }
+                ticks += 1u64
+            }
+            assert task.state == TaskState.Completed
+            assert CraftTask.buffer_of(task, target) >= want
+        }
+
+        case_i += 1u64
+    }
+    assert case_i == 200u64
+    assert ok_count > 0u64
+    assert fail_count > 0u64
+}
+
+test "emc_solver_min_propagation_cycles_chance_overflow_and_zero_alloc" {
+    let log: u64 = 1u64
+    let plank: u64 = 2u64
+    let charcoal: u64 = 3u64
+    let coal: u64 = 4u64
+    let torch: u64 = 5u64
+    let iron_ingot: u64 = 6u64
+    let iron_block: u64 = 7u64
+    let iron_nugget: u64 = 8u64
+    let lucky_diamond: u64 = 9u64
+    let cyc_x: u64 = 10u64
+    let cyc_y: u64 = 11u64
+    let dupe_a: u64 = 12u64
+    let dupe_b: u64 = 13u64
+    let huge_base: u64 = 14u64
+    let huge_out: u64 = 15u64
+    let free_out: u64 = 16u64
+    let stick: u64 = 17u64
+    let oak_plank: u64 = 18u64
+    let birch_plank: u64 = 19u64
+    let t_planks: u64 = 500u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, t_planks, oak_plank)
+    TagStore.add_member(mut tags, t_planks, birch_plank)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(log, 1i64)], [Output.guaranteed(plank, 4i64)], "plank",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shaped,
+        [Ingredient.item(plank, 2i64)], [Output.guaranteed(stick, 4i64)], "stick",
+    )
+    // Two alternate recipes for torch: coal (128+4=132/4=33) vs charcoal (32+4=36/4=9).
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shaped,
+        [Ingredient.item(coal, 1i64), Ingredient.item(stick, 1i64)],
+        [Output.guaranteed(torch, 4i64)],
+        "torch_coal",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shaped,
+        [Ingredient.item(charcoal, 1i64), Ingredient.item(stick, 1i64)],
+        [Output.guaranteed(torch, 4i64)],
+        "torch_charcoal",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Smelting,
+        [Ingredient.item(log, 1i64)], [Output.guaranteed(charcoal, 1i64)], "charcoal",
+    )
+    // Iron cycle: block <-> 9 ingot <-> 81 nugget.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 6u32, RecipeKind.Shaped,
+        [Ingredient.item(iron_ingot, 9i64)], [Output.guaranteed(iron_block, 1i64)], "iron_block",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 7u32, RecipeKind.Shapeless,
+        [Ingredient.item(iron_block, 1i64)], [Output.guaranteed(iron_ingot, 9i64)], "iron_ingot",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 8u32, RecipeKind.Shapeless,
+        [Ingredient.item(iron_ingot, 1i64)], [Output.guaranteed(iron_nugget, 9i64)], "iron_nugget",
+    )
+    // Non-100% chance bonus output must be ignored.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 9u32, RecipeKind.Processing,
+        [Ingredient.item(coal, 1i64)], [Output.chance(lucky_diamond, 1i64, 9999u16)], "lucky",
+    )
+    // Unseeded cycle stays unassigned.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 10u32, RecipeKind.Custom,
+        [Ingredient.item(cyc_x, 1i64)], [Output.guaranteed(cyc_y, 1i64)], "xy",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 11u32, RecipeKind.Custom,
+        [Ingredient.item(cyc_y, 1i64)], [Output.guaranteed(cyc_x, 1i64)], "yx",
+    )
+    // Dupe loop (1 -> 2 -> 4) shrinks to >= 1 and never reaches 0 or loops forever.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 12u32, RecipeKind.Custom,
+        [Ingredient.item(dupe_a, 1i64)], [Output.guaranteed(dupe_b, 2i64)], "ab",
+    )
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 13u32, RecipeKind.Custom,
+        [Ingredient.item(dupe_b, 1i64)], [Output.guaranteed(dupe_a, 2i64)], "ba",
+    )
+    // Overflow recipe must be skipped safely.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 14u32, RecipeKind.Custom,
+        [Ingredient.item(huge_base, 4i64)], [Output.guaranteed(huge_out, 1i64)], "huge",
+    )
+    // All-reusable (zero consumed input) recipe must be ignored.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 15u32, RecipeKind.Custom,
+        [Ingredient.catalyst(log, 1i64)], [Output.guaranteed(free_out, 1i64)], "free",
+    )
+    RecipeIndex.build(mut idx)
+
+    let emc: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut emc, log, 32i64)
+    EmcSolver.set_base_value(mut emc, coal, 128i64)
+    EmcSolver.set_base_value(mut emc, iron_ingot, 256i64)
+    EmcSolver.set_base_value(mut emc, dupe_a, 100i64)
+    EmcSolver.set_base_value(mut emc, huge_base, I64_MAX / 2i64)
+    // Overwrite and clear with 0.
+    EmcSolver.set_base_value(mut emc, lucky_diamond, 8192i64)
+    EmcSolver.set_base_value(mut emc, lucky_diamond, 0i64)
+
+    let iters: u32 = EmcSolver.solve(mut emc, idx, 64u32)
+    assert iters > 0u32 && iters < 32u32
+
+    assert zero_alloc_emc_get(emc, log) is .Some(32i64)
+    assert zero_alloc_emc_get(emc, plank) is .Some(8i64)
+    assert zero_alloc_emc_get(emc, stick) is .Some(4i64)
+    assert zero_alloc_emc_get(emc, charcoal) is .Some(32i64)
+    assert zero_alloc_emc_get(emc, torch) is .Some(9i64)
+    assert zero_alloc_emc_get(emc, iron_ingot) is .Some(256i64)
+    assert zero_alloc_emc_get(emc, iron_block) is .Some(2304i64)
+    assert zero_alloc_emc_get(emc, iron_nugget) is .Some(28i64)
+    assert zero_alloc_emc_get(emc, lucky_diamond).is_none()
+    assert zero_alloc_emc_get(emc, cyc_x).is_none()
+    assert zero_alloc_emc_get(emc, cyc_y).is_none()
+    assert zero_alloc_emc_get(emc, huge_out).is_none()
+    assert zero_alloc_emc_get(emc, free_out).is_none()
+    assert zero_alloc_emc_get(emc, dupe_a) is .Some(1i64)
+    assert zero_alloc_emc_get(emc, dupe_b) is .Some(3i64)
+
+    // Tag-aware solve picks the cheaper tag member.
+    let tidx: RecipeIndex = RecipeIndex.new()
+    let tagged_slab: u64 = 20u64
+    let _: u32 = RecipeIndex.add_simple(
+        mut tidx, 1u32, RecipeKind.Shaped,
+        [Ingredient.tag(t_planks, 2i64)], [Output.guaranteed(tagged_slab, 1i64)], "slab",
+    )
+    RecipeIndex.build(mut tidx)
+    let temc: EmcSolver = EmcSolver.new()
+    EmcSolver.set_base_value(mut temc, oak_plank, 16i64)
+    EmcSolver.set_base_value(mut temc, birch_plank, 8i64)
+    let _: u32 = EmcSolver.solve_with_tags(mut temc, tidx, tags, 16u32)
+    assert zero_alloc_emc_get(temc, tagged_slab) is .Some(16i64)
+}
