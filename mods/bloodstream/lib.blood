@@ -932,7 +932,9 @@ priv fn bs_sync_gbuffers_cfg_str(mut st: BloodstreamState, raw: str) {
     }
 }
 
-priv fn bs_has_ascii_ctrl(s: str) -> bool {
+/// Returns `true` when `s` contains any ASCII control byte (`< 0x20`, including NUL,
+/// or `0x7F` DEL). Performs zero heap allocations.
+pub fn bs_has_ascii_ctrl(s: str) -> bool {
     let raw: [u8] = s
     let i: u64 = 0u64
     while i < raw.len() {
@@ -946,15 +948,21 @@ priv fn bs_has_ascii_ctrl(s: str) -> bool {
 }
 
 /// Synchronizes host configuration keys (`bloodstream.zip_pack`, `bloodstream.zip_profile`,
-/// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`) into `st`, clears stale
-/// `bloodstream.zip_pack` entries after a pack activation error, and keeps
-/// `bloodstream.source_kind` consistent via `marrow.Host.set_cfg`.
+/// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`) into `st`, clears only a
+/// matching failed `bloodstream.zip_pack` entry after a pack activation error (preserving
+/// newer replacements and explicit clears), and keeps `bloodstream.source_kind` consistent
+/// via `marrow.Host.set_cfg`.
 /// Rejects `bloodstream.zip_pack` values containing ASCII control bytes (`< 0x20` or
 /// `0x7F`) before trimming so control-only values retain the active pack.
+/// Skips reading `bloodstream.pack` while a `.zip` pack is active, committed, or pending.
 /// Queues a deferred `<gameDir>/shaderpacks/` rescan when a newly configured `.zip` pack
 /// is not yet registered, without performing filesystem I/O or touching drawer keys.
 pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    let raw_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "")
+    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip)
+    let cfg_zip: str = raw_zip.trim()
     let zip_error_cleared: bool = false
+    let quarantine_zip_cleared: bool = false
     if st.pending_host_zip_error_clear {
         st.pending_host_zip_error_clear = false
         if st.active_zip_pack.is_none()
@@ -967,17 +975,28 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
                 bs_record_failed_zip_query(mut st, st.last_host_zip_cfg)
             }
             let kind_after: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
-            marrow.Host.set_cfg("bloodstream.zip_pack", "")
-            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
-            st.last_host_zip_cfg = ""
-            zip_error_cleared = true
+            let same_failed: bool = !raw_zip_has_ctrl
+                && !cfg_zip.is_empty()
+                && (cfg_zip == st.last_host_zip_cfg || bs_matches_failed_zip_query(st, cfg_zip))
+            if same_failed {
+                marrow.Host.set_cfg("bloodstream.zip_pack", "")
+                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
+                st.last_host_zip_cfg = ""
+                zip_error_cleared = true
+            } else if raw_zip_has_ctrl {
+                let want_after: str = pack_source_kind_label(kind_after)
+                if marrow.Host.cfg("bloodstream.source_kind", "") != want_after {
+                    marrow.Host.set_cfg("bloodstream.source_kind", want_after)
+                }
+                st.pending_host_zip_error_clear = true
+                zip_error_cleared = true
+            } else if cfg_zip.is_empty() {
+                quarantine_zip_cleared = true
+            }
         }
     }
-    let raw_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "")
-    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip)
-    let cfg_zip: str = raw_zip.trim()
     let zip_cleared: bool = false
-    if !raw_zip_has_ctrl && cfg_zip != st.last_host_zip_cfg {
+    if !raw_zip_has_ctrl && !zip_error_cleared && cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
         if !cfg_zip.is_empty() && bs_matches_failed_zip_query(st, cfg_zip) {
             if !st.pending_zip_pack_id.is_empty() && bs_matches_failed_zip_query(st, st.pending_zip_pack_id) {
@@ -985,8 +1004,15 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             }
         } else {
             bs_clear_failed_zip_hash(mut st)
+            if cfg_zip.is_empty()
+                && st.committed_zip_pack.is_some()
+                && st.active_zip_pack.is_none()
+                && st.active_pack != 0u32
+            {
+                clear_hover_and_revert(mut st)
+            }
             let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
-            if changed && cfg_zip.is_empty() {
+            if (changed || quarantine_zip_cleared) && cfg_zip.is_empty() {
                 zip_cleared = true
                 st.last_host_pack_cfg = -1i32
                 st.dirty_config = true
@@ -1002,14 +1028,15 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
         }
     }
     let has_zip_intent: bool = st.active_zip_pack.is_some()
+        || st.committed_zip_pack.is_some()
         || !st.pending_zip_pack_id.is_empty()
-        || (!raw_zip_has_ctrl && !cfg_zip.is_empty())
-    let raw_pack: str = marrow.Host.cfg("bloodstream.pack", "")
-    let cfg_pack: str = raw_pack.trim()
-    if cfg_pack.is_empty() {
-        st.last_host_pack_cfg = -1i32
-    } else if !has_zip_intent {
-        if parse_u64_opt(cfg_pack) is .Some(v) {
+        || (!raw_zip_has_ctrl && !zip_error_cleared && !cfg_zip.is_empty())
+    if !has_zip_intent {
+        let raw_pack: str = marrow.Host.cfg("bloodstream.pack", "")
+        let cfg_pack: str = raw_pack.trim()
+        if cfg_pack.is_empty() {
+            st.last_host_pack_cfg = -1i32
+        } else if parse_u64_opt(cfg_pack) is .Some(v) {
             let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
             let pidx_i32: i32 = pidx.to_i32()
             if zip_error_cleared {
@@ -1341,6 +1368,9 @@ priv fn bs_select_zip_pack_dedup(mut st: BloodstreamState, zidx: u32) -> bool {
 }
 
 priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
+    if bs_has_ascii_ctrl(raw_zip_cfg) {
+        return false
+    }
     let trimmed: str = raw_zip_cfg.trim().clone()
     if !trimmed.is_empty() && is_safe_cfg_path(trimmed) {
         if bs_as_find_zip_pack(st, trimmed) is .Some(zidx) {
@@ -3195,9 +3225,6 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
             st.last_hover_preview = hovered_idx
             if target != st.active_pack || st.active_zip_pack.is_some() {
                 select_pack_logical(mut st, target, false, false)
-                persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
-                st.last_host_zip_cfg = ""
-                st.last_host_pack_cfg = target.to_i32()
             }
         }
     } else {
@@ -4089,6 +4116,7 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
     } else {
         if !raw_zip_has_ctrl && raw_zip.is_empty() && !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""
+            st.last_host_pack_cfg = -1i32
             bs_clear_failed_zip_hash(mut st)
             let _: bool = apply_host_zip_config(mut st, "")
         }
@@ -4106,9 +4134,14 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
             if parse_u64_opt(cfg_pack) is .Some(v) {
                 let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
                 if pidx != 0u32 || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty()) {
+                    if has_bs_pack {
+                        st.last_host_pack_cfg = pidx.to_i32()
+                    }
                     select_pack_logical(mut st, pidx, true, true)
                     st.prev_pack = pidx
                 }
+            } else if !has_bs_pack {
+                st.last_host_pack_cfg = -1i32
             }
         }
     }

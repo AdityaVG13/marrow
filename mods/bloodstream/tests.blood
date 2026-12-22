@@ -310,7 +310,7 @@ test "SimHost B drawer lifecycle, pack click, 120ms hover-dwell preview, and Esc
     provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
     assert st.active_pack == 0u32 && st.committed_pack == 0u32
 
-    // Third 50 ms frame reaches 150 ms >= 120 ms: triggers preview without committing.
+    // Third 50 ms frame reaches 150 ms >= 120 ms: triggers preview without committing or writing host config.
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
     assert st.active_pack == 3u32
@@ -318,8 +318,21 @@ test "SimHost B drawer lifecycle, pack click, 120ms hover-dwell preview, and Esc
     assert !st.dirty_config
     assert st.transition.active
     assert tree_label(sim, "bloodstream.packs.status").starts_with("Preview:")
+    let (hp_pack, hp_zip, hp_kind, hp_inst): (Option<str>, Option<str>, Option<str>, Option<str>) =
+        std.sync.Shared.with_mutex<marrow.SimState, (Option<str>, Option<str>, Option<str>, Option<str>)>(
+            sim,
+            |mut s: marrow.SimState| -> (Option<str>, Option<str>, Option<str>, Option<str>) {
+                (
+                    s.config.lookup("bloodstream.pack"),
+                    s.config.lookup("bloodstream.zip_pack"),
+                    s.config.lookup("bloodstream.source_kind"),
+                    s.config.lookup("bloodstream.pack_instant"),
+                )
+            },
+        )
+    assert hp_pack.is_none() && hp_zip.is_none() && hp_kind.is_none() && hp_inst.is_none()
 
-    // Pressing Escape closes drawer, regrabs cursor, and reverts to committed_pack.
+    // Pressing Escape closes drawer, regrabs cursor, reverts to committed_pack, and leaves host config untouched.
     marrow.sim_advance_frame(sim)
     marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
     provide { marrow.SimHost(sim) } { on_tick(mut st) }
@@ -328,6 +341,19 @@ test "SimHost B drawer lifecycle, pack click, 120ms hover-dwell preview, and Esc
     assert st.committed_pack == 0u32
     let regrabbed: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { s.cursor_grabbed })
     assert regrabbed
+    let (ep_pack, ep_zip, ep_kind, ep_inst): (Option<str>, Option<str>, Option<str>, Option<str>) =
+        std.sync.Shared.with_mutex<marrow.SimState, (Option<str>, Option<str>, Option<str>, Option<str>)>(
+            sim,
+            |mut s: marrow.SimState| -> (Option<str>, Option<str>, Option<str>, Option<str>) {
+                (
+                    s.config.lookup("bloodstream.pack"),
+                    s.config.lookup("bloodstream.zip_pack"),
+                    s.config.lookup("bloodstream.source_kind"),
+                    s.config.lookup("bloodstream.pack_instant"),
+                )
+            },
+        )
+    assert ep_pack.is_none() && ep_zip.is_none() && ep_kind.is_none() && ep_inst.is_none()
 
     // Reopen and click a pack to commit it and mark dirty_config.
     marrow.sim_advance_frame(sim)
@@ -4236,6 +4262,24 @@ test "bs_sync_host_shader_tick syncs host config and rescans without toggling dr
             idle_i += 1u32
         }
 
+        // Unchanged padded static preset (> 23 B) and inline preset also stay zero-alloc inside
+        // sync_host_zip_config (trim + parse_u64_opt). Heap-backed > 23 B values still allocate
+        // inside marrow.Host.cfg (Map.lookup) until Host exposes a borrowed read or change counter.
+        let padded_pack_lit: str = "                                                                3"
+        sim_v2_set_cfg(sim, "bloodstream.pack", padded_pack_lit)
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_pack == 3u32 && st.committed_pack == 3u32
+        idle_i = 0u32
+        while idle_i < 4u32 {
+            zero_alloc_sync_host_shader_tick(mut st)
+            assert st.active_pack == 3u32
+            idle_i += 1u32
+        }
+        sim_v2_set_cfg(sim, "bloodstream.pack", "0")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_pack == 0u32
+        zero_alloc_sync_host_shader_tick(mut st)
+
         // Open drawer is not dismissed by KEY_ESCAPE or KEY_B during bs_sync_host_shader_tick.
         st.drawer_open = true
         marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
@@ -4413,5 +4457,397 @@ test "on_hud_2d and hud_2d_v2 read cached hud_hidden without polling cfg_get_str
 
         shutdown_v2(mut local_v2)
         on_shutdown()
+    }
+}
+
+priv fn sim_t_cfg_get(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str) -> Option<str> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<str>>(sim, |mut s: marrow.SimState| -> Option<str> {
+        s.config.lookup(key)
+    })
+}
+
+priv fn sim_t_make_heap_padded(spaces: u64, suffix: u8) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(spaces + 1u64)
+    let i: u64 = 0u64
+    while i < spaces {
+        b.push_byte(' ')
+        i += 1u64
+    }
+    b.push_byte(suffix)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_has_ascii_ctrl(s: str) -> bool {
+    bs_has_ascii_ctrl(s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    sync_host_zip_config(mut st)
+}
+
+test "hover preview over committed zip stays local and Escape keeps later clear working" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.05f32
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let st: BloodstreamState = BloodstreamState.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    assert register_zip_pack(mut st, "Bliss", "shaderpacks/bliss.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+
+    // Open drawer and commit the ZIP pack via click.
+    marrow.sim_tap_key(sim, marrow.KEY_B)
+    provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
+    assert st.drawer_open
+    let zrow_id: str = bs_zip_row_node_id(st, 0u32)
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, zrow_id)
+    provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
+    assert st.committed_zip_pack == .Some(0u32) && st.active_zip_pack == .Some(0u32)
+    assert sim_t_cfg_get(sim, "bloodstream.zip_pack") == .Some("bliss")
+    assert sim_t_cfg_get(sim, "bloodstream.pack") == .Some("0")
+    assert sim_t_cfg_get(sim, "bloodstream.source_kind") == .Some("external_zip_pack")
+    st.dirty_config = false
+
+    // Hover preset 3 (BSL Shaders) for 150 ms >= 120 ms.
+    let b_bsl: marrow.Rect = tree_bounds(sim, "bloodstream.pack.bsl-shaders")
+    assert b_bsl.w > 100.0f32
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = b_bsl.x + 12.0f32
+        s.pointer_y = b_bsl.y + 8.0f32
+    })
+    let f: u32 = 0u32
+    while f < 3u32 {
+        marrow.sim_advance_frame(sim)
+        provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
+        f += 1u32
+    }
+    assert st.active_pack == 3u32
+    assert st.committed_zip_pack == .Some(0u32)
+    assert st.active_zip_pack.is_none()
+    assert !st.dirty_config
+    // Host keys remain on the committed ZIP during preview.
+    assert sim_t_cfg_get(sim, "bloodstream.zip_pack") == .Some("bliss")
+    assert sim_t_cfg_get(sim, "bloodstream.pack") == .Some("0")
+    assert sim_t_cfg_get(sim, "bloodstream.source_kind") == .Some("external_zip_pack")
+    assert sim_t_cfg_get(sim, "bloodstream.pack_instant").is_none()
+
+    // An extra tick keeps the hover preview active and host keys untouched.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert st.active_pack == 3u32 && st.committed_zip_pack == .Some(0u32)
+    assert sim_t_cfg_get(sim, "bloodstream.zip_pack") == .Some("bliss")
+
+    // Pressing Escape reverts local state to the ZIP and preserves host keys.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert !st.drawer_open
+    assert st.active_zip_pack == .Some(0u32) && st.committed_zip_pack == .Some(0u32)
+    assert st.active_pack == 0u32
+    assert sim_t_cfg_get(sim, "bloodstream.zip_pack") == .Some("bliss")
+    assert sim_t_cfg_get(sim, "bloodstream.pack") == .Some("0")
+    assert sim_t_cfg_get(sim, "bloodstream.source_kind") == .Some("external_zip_pack")
+
+    // Clearing bloodstream.zip_pack after Escape removes the committed ZIP cleanly.
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "")
+    provide { marrow.SimHost(sim) } { bs_sync_host_shader_tick(mut st) }
+    assert st.active_zip_pack.is_none() && st.committed_zip_pack.is_none()
+    assert st.active_pack == 0u32
+    assert sim_t_cfg_get(sim, "bloodstream.source_kind") == .Some("off")
+
+    // Clearing bloodstream.zip_pack mid-hover over a committed ZIP also removes the ZIP and restores pack.
+    sim_v2_set_cfg(sim, "bloodstream.pack", "2")
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "bliss")
+    provide { marrow.SimHost(sim) } { bs_sync_host_shader_tick(mut st) }
+    assert st.committed_zip_pack == .Some(0u32) && st.active_zip_pack == .Some(0u32)
+    select_pack_logical(mut st, 3u32, false, false)
+    assert st.active_pack == 3u32 && st.active_zip_pack.is_none() && st.committed_zip_pack == .Some(0u32)
+    // Invalid control-byte zip_pack while hovering does not drop the committed ZIP.
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "\n")
+    provide { marrow.SimHost(sim) } { bs_sync_host_shader_tick(mut st) }
+    assert st.committed_zip_pack == .Some(0u32)
+    // Explicit empty clear drops the committed ZIP and restores preset 2.
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "")
+    provide { marrow.SimHost(sim) } { bs_sync_host_shader_tick(mut st) }
+    assert st.committed_zip_pack.is_none() && st.active_zip_pack.is_none()
+    assert st.active_pack == 2u32 && st.committed_pack == 2u32
+    assert sim_t_cfg_get(sim, "bloodstream.source_kind") == .Some("builtin_ldr_preset")
+}
+
+test "quarantine clears only matching failed zip and honors replacement or explicit clear" {
+    let raw_good: Vec<u8> = bs_v2_test_pack_zip()
+    let bad_zip: [u8] = "not-a-valid-zip-archive"
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/broken.zip", bad_zip)?
+        std.sys.Fs.write_atomic("shaderpacks/good.zip", raw_good.view_of())?
+
+        // 1. Unchanged failed request clears zip_pack and keeps Off instead of jumping to stale preset 3.
+        let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim1)
+        let mock1: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock1)
+        let st1: BloodstreamState = BloodstreamState.new()
+        let g1: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g1.width = 640i32
+        g1.height = 360i32
+        provide { marrow.SimHost(sim1), gl_api.MockGlDispatch(mock1) } {
+            sim_v2_set_cfg(sim1, "bloodstream.pack", "3")
+            sim_v2_set_cfg(sim1, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st1)
+            let _: u64 = legacy_on_world_post(mut st1, mut g1, frame, 0u32, 0u32, 0u32)
+            assert st1.pending_host_zip_error_clear && !st1.last_pack_error.is_empty()
+            bs_sync_host_shader_tick(mut st1)
+            assert sim_t_cfg_get(sim1, "bloodstream.zip_pack") == .Some("")
+            assert sim_t_cfg_get(sim1, "bloodstream.source_kind") == .Some("off")
+            assert st1.active_pack == 0u32 && st1.active_zip_pack.is_none()
+            // Stays Off on subsequent ticks until preset changes.
+            bs_sync_host_shader_tick(mut st1)
+            assert st1.active_pack == 0u32
+            sim_v2_set_cfg(sim1, "bloodstream.pack", "4")
+            bs_sync_host_shader_tick(mut st1)
+            assert st1.active_pack == 4u32 && st1.committed_pack == 4u32
+            assert sim_t_cfg_get(sim1, "bloodstream.source_kind") == .Some("builtin_ldr_preset")
+            destroy(mut st1)
+        }
+        assert gl_api.mock_gl_is_clean(mock1)
+
+        // 2. Same failed slug written before next sync is still cleared and kept Off.
+        let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim2)
+        let mock2: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock2)
+        let st2: BloodstreamState = BloodstreamState.new()
+        let g2: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g2.width = 640i32
+        g2.height = 360i32
+        provide { marrow.SimHost(sim2), gl_api.MockGlDispatch(mock2) } {
+            sim_v2_set_cfg(sim2, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st2)
+            let _: u64 = legacy_on_world_post(mut st2, mut g2, frame, 0u32, 0u32, 0u32)
+            sim_v2_set_cfg(sim2, "bloodstream.zip_pack", "broken")
+            bs_sync_host_shader_tick(mut st2)
+            assert sim_t_cfg_get(sim2, "bloodstream.zip_pack") == .Some("")
+            assert sim_t_cfg_get(sim2, "bloodstream.source_kind") == .Some("off")
+            assert st2.active_pack == 0u32 && st2.active_zip_pack.is_none()
+            destroy(mut st2)
+        }
+        assert gl_api.mock_gl_is_clean(mock2)
+
+        // 3a. Already-registered replacement ZIP written before next sync is preserved and activates.
+        let sim3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim3)
+        let mock3: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock3)
+        let st3: BloodstreamState = BloodstreamState.new()
+        let g3: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g3.width = 640i32
+        g3.height = 360i32
+        provide { marrow.SimHost(sim3), gl_api.MockGlDispatch(mock3) } {
+            sim_v2_set_cfg(sim3, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st3)
+            let _: u64 = legacy_on_world_post(mut st3, mut g3, frame, 0u32, 0u32, 0u32)
+            sim_v2_set_cfg(sim3, "bloodstream.zip_pack", "shaderpacks/good.zip")
+            bs_sync_host_shader_tick(mut st3)
+            assert sim_t_cfg_get(sim3, "bloodstream.zip_pack") == .Some("shaderpacks/good.zip")
+            assert sim_t_cfg_get(sim3, "bloodstream.source_kind") == .Some("external_zip_pack")
+            assert st3.active_zip_pack.is_some()
+            let _: u64 = legacy_on_world_post(mut st3, mut g3, frame, 0u32, 0u32, 0u32)
+            assert st3.active_zip_pack.is_some() && st3.pass_rt.ready
+            destroy(mut st3)
+        }
+        assert gl_api.mock_gl_is_clean(mock3)
+
+        // 3b. Unregistered replacement ZIP written before next sync is preserved, queued, and activates.
+        let sim3b: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim3b)
+        let mock3b: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock3b)
+        let st3b: BloodstreamState = BloodstreamState.new()
+        let g3b: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g3b.width = 640i32
+        g3b.height = 360i32
+        provide { marrow.SimHost(sim3b), gl_api.MockGlDispatch(mock3b) } {
+            sim_v2_set_cfg(sim3b, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st3b)
+            let _: u64 = legacy_on_world_post(mut st3b, mut g3b, frame, 0u32, 0u32, 0u32)
+            std.sys.Fs.write_atomic("shaderpacks/late_good.zip", raw_good.view_of())?
+            sim_v2_set_cfg(sim3b, "bloodstream.zip_pack", "shaderpacks/late_good.zip")
+            bs_sync_host_shader_tick(mut st3b)
+            assert sim_t_cfg_get(sim3b, "bloodstream.zip_pack") == .Some("shaderpacks/late_good.zip")
+            assert sim_t_cfg_get(sim3b, "bloodstream.source_kind") == .Some("external_zip_pack")
+            assert st3b.pending_zip_pack_id == "shaderpacks/late_good.zip"
+            assert has_pending_shaderpacks_scan(st3b)
+            let _: u64 = legacy_on_world_post(mut st3b, mut g3b, frame, 0u32, 0u32, 0u32)
+            assert st3b.active_zip_pack.is_some() && st3b.pass_rt.ready
+            destroy(mut st3b)
+        }
+        assert gl_api.mock_gl_is_clean(mock3b)
+
+        // 4. Explicit clear + preset 4 before next sync applies preset 4 (does not skip it as cached).
+        let sim4: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim4)
+        let mock4: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock4)
+        let st4: BloodstreamState = BloodstreamState.new()
+        let g4: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g4.width = 640i32
+        g4.height = 360i32
+        provide { marrow.SimHost(sim4), gl_api.MockGlDispatch(mock4) } {
+            sim_v2_set_cfg(sim4, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st4)
+            let _: u64 = legacy_on_world_post(mut st4, mut g4, frame, 0u32, 0u32, 0u32)
+            sim_v2_set_cfg(sim4, "bloodstream.zip_pack", "")
+            sim_v2_set_cfg(sim4, "bloodstream.pack", "4")
+            bs_sync_host_shader_tick(mut st4)
+            assert st4.active_pack == 4u32 && st4.committed_pack == 4u32
+            assert st4.active_zip_pack.is_none()
+            assert sim_t_cfg_get(sim4, "bloodstream.zip_pack") == .Some("")
+            assert sim_t_cfg_get(sim4, "bloodstream.source_kind") == .Some("builtin_ldr_preset")
+            destroy(mut st4)
+        }
+        assert gl_api.mock_gl_is_clean(mock4)
+
+        // 5. Explicit space-only clear with unchanged pre-ZIP preset 3 restores preset 3.
+        let sim5: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim5)
+        let mock5: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock5)
+        let st5: BloodstreamState = BloodstreamState.new()
+        let g5: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g5.width = 640i32
+        g5.height = 360i32
+        provide { marrow.SimHost(sim5), gl_api.MockGlDispatch(mock5) } {
+            sim_v2_set_cfg(sim5, "bloodstream.pack", "3")
+            bs_sync_host_shader_tick(mut st5)
+            assert st5.active_pack == 3u32
+            sim_v2_set_cfg(sim5, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st5)
+            let _: u64 = legacy_on_world_post(mut st5, mut g5, frame, 0u32, 0u32, 0u32)
+            sim_v2_set_cfg(sim5, "bloodstream.zip_pack", "   ")
+            bs_sync_host_shader_tick(mut st5)
+            assert st5.active_pack == 3u32 && st5.committed_pack == 3u32
+            assert sim_t_cfg_get(sim5, "bloodstream.source_kind") == .Some("builtin_ldr_preset")
+            destroy(mut st5)
+        }
+        assert gl_api.mock_gl_is_clean(mock5)
+
+        // 6. Control-byte zip_pack after quarantine stays Off without clobbering input; later clear restores preset.
+        let sim6: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        defer marrow.sim_close(move sim6)
+        let mock6: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+        defer gl_api.mock_gl_close(move mock6)
+        let st6: BloodstreamState = BloodstreamState.new()
+        let g6: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g6.width = 640i32
+        g6.height = 360i32
+        provide { marrow.SimHost(sim6), gl_api.MockGlDispatch(mock6) } {
+            sim_v2_set_cfg(sim6, "bloodstream.pack", "3")
+            sim_v2_set_cfg(sim6, "bloodstream.zip_pack", "shaderpacks/broken.zip")
+            bs_sync_host_shader_tick(mut st6)
+            let _: u64 = legacy_on_world_post(mut st6, mut g6, frame, 0u32, 0u32, 0u32)
+            sim_v2_set_cfg(sim6, "bloodstream.zip_pack", "\n")
+            bs_sync_host_shader_tick(mut st6)
+            assert st6.active_pack == 0u32 && st6.active_zip_pack.is_none()
+            assert sim_t_cfg_get(sim6, "bloodstream.zip_pack") == .Some("\n")
+            assert sim_t_cfg_get(sim6, "bloodstream.source_kind") == .Some("off")
+            sim_v2_set_cfg(sim6, "bloodstream.zip_pack", "")
+            bs_sync_host_shader_tick(mut st6)
+            assert st6.active_pack == 3u32 && st6.committed_pack == 3u32
+            assert sim_t_cfg_get(sim6, "bloodstream.source_kind") == .Some("builtin_ldr_preset")
+            destroy(mut st6)
+        }
+        assert gl_api.mock_gl_is_clean(mock6)
+    }
+}
+
+test "bs_has_ascii_ctrl and raw zip validation reject controls before trim" {
+    assert !zero_alloc_has_ascii_ctrl("")
+    assert !zero_alloc_has_ascii_ctrl("   ")
+    assert !zero_alloc_has_ascii_ctrl("good.zip")
+    assert !zero_alloc_has_ascii_ctrl("shaderpacks/Bliss_v2.0.4.zip")
+    let heap_clean: str = sim_t_make_heap_padded(64u64, '3')
+    assert !zero_alloc_has_ascii_ctrl(heap_clean)
+    assert zero_alloc_has_ascii_ctrl("\n")
+    assert zero_alloc_has_ascii_ctrl("\r")
+    assert zero_alloc_has_ascii_ctrl("\t")
+    assert zero_alloc_has_ascii_ctrl("\u{0000}")
+    assert zero_alloc_has_ascii_ctrl("\u{001F}")
+    assert zero_alloc_has_ascii_ctrl("\u{007F}")
+    assert zero_alloc_has_ascii_ctrl("B.zip\n")
+    assert zero_alloc_has_ascii_ctrl("a\u{0000}b")
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let v2: BloodstreamV2State = BloodstreamV2State.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    assert register_zip_pack(mut v2.bs, "A", "shaderpacks/a.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+    assert register_zip_pack(mut v2.bs, "B", "shaderpacks/b.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(1u32)
+
+    provide { marrow.SimHostV2(sim) } {
+        sim_v2_set_cfg(sim, "bloodstream.pack", "3")
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "a")
+        init_v2(mut v2)
+        assert v2.bs.active_zip_pack == .Some(0u32) && v2.bs.active_pack == 0u32
+
+        let bad: [str; 5] = ["\n", "b\n", "\t", "\u{0000}", "\u{007F}"]
+        let i: u64 = 0u64
+        while i < bad.len() {
+            sim_v2_set_cfg(sim, "bloodstream.zip_pack", bad[i])
+            config_reload_v2(mut v2)
+            assert v2.bs.active_zip_pack == .Some(0u32) && v2.bs.active_pack == 0u32
+            i += 1u64
+        }
+
+        // Clearing with spaces removes A and restores preset 3.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "   ")
+        config_reload_v2(mut v2)
+        assert v2.bs.active_zip_pack.is_none() && v2.bs.active_pack == 3u32
+        shutdown_v2(mut v2)
+    }
+
+    // Same validation holds on host-tick sync, including trailing newline around a registered ZIP.
+    let sim_h: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_h)
+    let st: BloodstreamState = BloodstreamState.new()
+    assert register_zip_pack(mut st, "A", "shaderpacks/a.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+    assert register_zip_pack(mut st, "B", "shaderpacks/b.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(1u32)
+    provide { marrow.SimHost(sim_h) } {
+        sim_v2_set_cfg(sim_h, "bloodstream.pack", "3")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_pack == 3u32
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "a")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack == .Some(0u32)
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "\n")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack == .Some(0u32)
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "b\n")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack == .Some(0u32)
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "   ")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack.is_none() && st.active_pack == 3u32
+        // Heap-backed padded bloodstream.pack is skipped (zero-alloc sync) while a ZIP is active.
+        let heap_pack: str = sim_t_make_heap_padded(64u64, '5')
+        sim_v2_set_cfg(sim_h, "bloodstream.pack", heap_pack)
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "a")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack == .Some(0u32) && st.active_pack == 0u32
+        zero_alloc_sync_host_zip_config(mut st)
+        sim_v2_set_cfg(sim_h, "bloodstream.zip_pack", "")
+        bs_sync_host_shader_tick(mut st)
+        assert st.active_zip_pack.is_none() && st.active_pack == 5u32
     }
 }
