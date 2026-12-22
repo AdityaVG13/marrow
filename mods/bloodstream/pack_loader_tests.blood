@@ -6298,3 +6298,111 @@ test "begin_gbuffer_frame and bind_stage_pass abort cleanly on partial aux clear
     }
     assert gl_api.mock_gl_is_clean(s)
 }
+
+priv fn pl_make_lighting_zip(old_lighting: bool, separate_ao: bool) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let ol: str = if old_lighting { "true" } else { "false" }
+    let sa: str = if separate_ao { "true" } else { "false" }
+    pl_add_text(mut w, "shaders/final.vsh", vsh, false)
+    pl_add_text(mut w, "shaders/final.fsh", fsh, false)
+    pl_add_text(mut w, "shaders/shaders.properties", "oldLighting = ${ol}\nseparateAo = ${sa}\n", false)
+    w.finish()
+}
+
+test "direct GPU activation latches lighting flags across same-ID CPU reload and resets on failure" {
+    let zip_latched: Vec<u8> = pl_make_lighting_zip(false, true)
+    let zip_default: Vec<u8> = pl_make_lighting_zip(true, false)
+    let junk: [u8] = [0x50u8, 0x4Bu8, 0x00u8]
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(s) } {
+        // A. activate_zip_pack_gpu latches immediately without an intervening host sync.
+        let st: BloodstreamState = BloodstreamState.new()
+        assert activate_zip_pack_gpu(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_latched.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        let gh1: u64 = st.pass_rt.stage_gate_handle
+        assert gh1 != 0u64 && st.gpu_lighting_gate_handle == gh1
+        assert bs_old_lighting_disabled(st) && bs_separate_ao_enabled(st)
+        assert st.cached_old_lighting_disabled && st.cached_separate_ao
+
+        // Same-ID CPU reload with opposite flags must not overwrite flags for the live GPU pack.
+        assert load_and_select_zip_pack(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_default.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert bs_old_lighting_disabled(st) && bs_separate_ao_enabled(st)
+        bs_refresh_lighting_flags(mut st)
+        assert st.cached_old_lighting_disabled && st.cached_separate_ao
+
+        // Re-activating on the GPU clears stale latch before init and latches the new flags.
+        assert activate_zip_pack_gpu(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_default.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert st.gpu_lighting_gate_handle == st.pass_rt.stage_gate_handle && st.gpu_lighting_gate_handle != 0u64
+        assert !bs_old_lighting_disabled(st) && !bs_separate_ao_enabled(st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+
+        // Compile failure clears cached and latched lighting flags.
+        assert activate_zip_pack_gpu(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_latched.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert bs_old_lighting_disabled(st) && bs_separate_ao_enabled(st)
+        assert activate_zip_pack_gpu(mut st, "BadPack", "shaderpacks/BadPack.zip", junk, 0i32, opts, cfg, 320u32, 180u32) is .Err(_)
+        assert !bs_old_lighting_disabled(st) && !bs_separate_ao_enabled(st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+        assert st.gpu_lighting_gate_handle == 0u64 && !st.gpu_old_lighting_disabled && !st.gpu_separate_ao
+
+        // GPU init failure clears cached and latched lighting flags.
+        assert activate_zip_pack_gpu(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_latched.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert bs_old_lighting_disabled(st) && bs_separate_ao_enabled(st)
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert activate_zip_pack_gpu(mut st, "LatchPack", "shaderpacks/LatchPack.zip", zip_latched.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Err(_)
+        assert !bs_old_lighting_disabled(st) && !bs_separate_ao_enabled(st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+        assert st.gpu_lighting_gate_handle == 0u64 && !st.gpu_old_lighting_disabled && !st.gpu_separate_ao
+
+        // B. activate_shaderpack_path_gpu (directory pack) latches immediately and resets on failure.
+        try {
+            std.sys.Fs.make_dir_all("game/shaderpacks/DirLatch/shaders")?
+            std.sys.Fs.write_atomic("game/shaderpacks/DirLatch/shaders/final.vsh", vsh)?
+            std.sys.Fs.write_atomic("game/shaderpacks/DirLatch/shaders/final.fsh", fsh)?
+            std.sys.Fs.write_atomic("game/shaderpacks/DirLatch/shaders/shaders.properties", "oldLighting = false\nseparateAo = true\n")?
+        } catch {
+            _e => assert false,
+        }
+        let st2: BloodstreamState = BloodstreamState.new()
+        assert activate_shaderpack_path_gpu(mut st2, "", "game/shaderpacks/DirLatch", 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        let gh2: u64 = st2.pass_rt.stage_gate_handle
+        assert gh2 != 0u64 && st2.gpu_lighting_gate_handle == gh2
+        assert bs_old_lighting_disabled(st2) && bs_separate_ao_enabled(st2)
+        assert st2.cached_old_lighting_disabled && st2.cached_separate_ao
+
+        assert load_and_select_zip_pack(mut st2, "DirLatch", "game/shaderpacks/DirLatch", zip_default.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert bs_old_lighting_disabled(st2) && bs_separate_ao_enabled(st2)
+        bs_refresh_lighting_flags(mut st2)
+        assert st2.cached_old_lighting_disabled && st2.cached_separate_ao
+
+        try {
+            std.sys.Fs.write_atomic("game/shaderpacks/DirLatch/shaders/shaders.properties", "oldLighting = true\nseparateAo = false\n")?
+        } catch {
+            _e => assert false,
+        }
+        assert activate_shaderpack_path_gpu(mut st2, "", "game/shaderpacks/DirLatch", 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert !bs_old_lighting_disabled(st2) && !bs_separate_ao_enabled(st2)
+        assert !st2.cached_old_lighting_disabled && !st2.cached_separate_ao
+
+        try {
+            std.sys.Fs.write_atomic("game/shaderpacks/DirLatch/shaders/shaders.properties", "oldLighting = false\nseparateAo = true\n")?
+        } catch {
+            _e => assert false,
+        }
+        assert activate_shaderpack_path_gpu(mut st2, "", "game/shaderpacks/DirLatch", 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert activate_shaderpack_path_gpu(mut st2, "", "game/shaderpacks/DoesNotExist.zip", 0i32, opts, cfg, 320u32, 180u32) is .Err(_)
+        assert !bs_old_lighting_disabled(st2) && !bs_separate_ao_enabled(st2)
+        assert !st2.cached_old_lighting_disabled && !st2.cached_separate_ao
+        assert st2.gpu_lighting_gate_handle == 0u64 && !st2.gpu_old_lighting_disabled && !st2.gpu_separate_ao
+
+        PassGraphRuntime.destroy(mut st.pass_rt)
+        PassGraphRuntime.destroy(mut st2.pass_rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}

@@ -94,6 +94,7 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeMultiRuntimeAutoPopulateAndDestinationDedup();
         testNativeShaderBridgeConcurrentPushAndCallbackInvalidation();
         testExecute21MatrixReuseOrderAndStateHygiene();
+        testIndexedBlendSaveRestoreAndCrossDriverReentrancy();
         testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -3625,6 +3626,238 @@ public final class ShaderShadowPassDriverTest {
         driver.destroyTarget(gl);
     }
 
+    private static void testIndexedBlendSaveRestoreAndCrossDriverReentrancy() throws Exception {
+        ClassLoader cl = ShaderShadowPassDriverTest.class.getClassLoader();
+        HostDiagRing diag = new HostDiagRing();
+        final FakeShadowGl gl = new FakeShadowGl();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, 52);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_WATER, 54);
+        bridge.setEnabled(true);
+        bridge.getUniforms().setCameraPosition(0.0, 64.0, 0.0);
+        bridge.getUniforms().sunAngle = 0.25f;
+
+        final ShaderShadowPassDriver driver = new ShaderShadowPassDriver(diag);
+        check(driver.ensureTarget(gl, 512), "indexedBlend: ensureTarget 512");
+
+        // 1. Per-buffer blend state (slot 0 off, slot 1 on, slot 2 off, slot 3 on) is disabled
+        //    during the shadow pass and restored without clobbering slot 1 via scalar GL_BLEND.
+        gl.supportIndexedEnable = true;
+        gl.maxDrawBuffers = 4;
+        Arrays.fill(gl.indexedBlend, false);
+        gl.indexedBlend[1] = true;
+        gl.indexedBlend[3] = true;
+        gl.blendEnabled = false;
+        gl.scalarBlendEnableCalls = 0;
+        final boolean[] allDisabledInside = new boolean[] { false };
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                allDisabledInside[0] = !gl.indexedBlend[0] && !gl.indexedBlend[1]
+                        && !gl.indexedBlend[2] && !gl.indexedBlend[3]
+                        && !gl.isEnabled(ShaderShadowPassDriver.GL_BLEND);
+                gl.enablei(ShaderShadowPassDriver.GL_BLEND, 0);
+                gl.enablei(ShaderShadowPassDriver.GL_BLEND, 2);
+            }
+        }, null, null, null), "indexedBlend: pass completed");
+        check(allDisabledInside[0], "indexedBlend: all draw buffers disabled during pass");
+        check(!gl.indexedBlend[0] && gl.indexedBlend[1] && !gl.indexedBlend[2] && gl.indexedBlend[3],
+                "indexedBlend: per-slot enables restored accurately");
+        check(!gl.isEnabled(ShaderShadowPassDriver.GL_BLEND), "indexedBlend: slot 0 query matches restored state");
+        checkEq(0, gl.scalarBlendEnableCalls, "indexedBlend: restore did not call scalar enable(GL_BLEND)");
+
+        // 2. Exception safety and per-slot restore isolation (slot 1 failure does not skip slot 2).
+        gl.indexedBlend[0] = false;
+        gl.indexedBlend[1] = true;
+        gl.indexedBlend[2] = true;
+        gl.indexedBlend[3] = false;
+        gl.blendEnabled = false;
+        expectThrows(IllegalStateException.class, new Runnable() {
+            @Override public void run() {
+                driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera camera) {
+                        gl.enable(ShaderShadowPassDriver.GL_BLEND);
+                        throw new IllegalStateException("indexed boom");
+                    }
+                }, null, null, null);
+            }
+        }, "indexedBlend: draw exception propagated");
+        check(!gl.indexedBlend[0] && gl.indexedBlend[1] && gl.indexedBlend[2] && !gl.indexedBlend[3],
+                "indexedBlend: per-slot enables restored after draw exception");
+
+        gl.indexedBlend[0] = true;
+        gl.indexedBlend[1] = true;
+        gl.indexedBlend[2] = true;
+        gl.indexedBlend[3] = false;
+        gl.blendEnabled = true;
+        gl.throwOnEnableiIndex = 1;
+        try {
+            expectThrows(IllegalStateException.class, new Runnable() {
+                @Override public void run() {
+                    driver.executeShadowPass(bridge, gl, null, null, null, null);
+                }
+            }, "indexedBlend: restore failure propagated when primary succeeded");
+        } finally {
+            gl.throwOnEnableiIndex = -1;
+        }
+        check(gl.indexedBlend[0] && gl.indexedBlend[2] && !gl.indexedBlend[3],
+                "indexedBlend: remaining slots restored despite single-slot enablei failure");
+
+        // 3. >16 draw buffers grow reusable storage and >64 preserves slots above the cap.
+        gl.maxDrawBuffers = 20;
+        Arrays.fill(gl.indexedBlend, false);
+        gl.indexedBlend[19] = true;
+        gl.blendEnabled = false;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "indexedBlend: 20-slot pass 1");
+        check(!gl.indexedBlend[0] && gl.indexedBlend[19], "indexedBlend: slot 19 restored pass 1");
+        gl.indexedBlend[18] = true;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "indexedBlend: 20-slot pass 2");
+        check(!gl.indexedBlend[0] && gl.indexedBlend[18] && gl.indexedBlend[19],
+                "indexedBlend: slots 18 and 19 restored pass 2");
+
+        gl.maxDrawBuffers = 80;
+        Arrays.fill(gl.indexedBlend, false);
+        gl.indexedBlend[63] = true;
+        gl.indexedBlend[64] = true;
+        final boolean[] slot64KeptDuringPass = new boolean[] { false };
+        final boolean[] slot63ClearedDuringPass = new boolean[] { false };
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                slot63ClearedDuringPass[0] = !gl.indexedBlend[63];
+                slot64KeptDuringPass[0] = gl.indexedBlend[64];
+            }
+        }, null, null, null), "indexedBlend: 80-slot clamped pass");
+        check(slot63ClearedDuringPass[0], "indexedBlend: slot 63 disabled inside clamped pass");
+        check(slot64KeptDuringPass[0], "indexedBlend: slot 64 above cap left untouched");
+        check(gl.indexedBlend[63] && gl.indexedBlend[64], "indexedBlend: slots 63 and 64 preserved after pass");
+
+        // 4. Scalar fallback when indexed enables are unsupported or GL_MAX_DRAW_BUFFERS <= 0.
+        gl.supportIndexedEnable = false;
+        gl.blendEnabled = true;
+        gl.maxDrawBuffersQueries = 0;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "scalarBlend: pass with indexed off");
+        checkEq(0, gl.maxDrawBuffersQueries, "scalarBlend: does not query GL_MAX_DRAW_BUFFERS");
+        check(gl.blendEnabled, "scalarBlend: restores true");
+        gl.blendEnabled = false;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "scalarBlend: pass with false");
+        check(!gl.blendEnabled, "scalarBlend: restores false");
+
+        gl.supportIndexedEnable = true;
+        gl.maxDrawBuffers = 0;
+        Arrays.fill(gl.indexedBlend, true);
+        gl.blendEnabled = true;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "scalarBlend: maxDrawBuffers=0 fallback");
+        check(gl.blendEnabled, "scalarBlend: maxDrawBuffers=0 restores true");
+        gl.supportIndexedEnable = false;
+
+        // 5. Reflective LWJGL 3 and LWJGL 2 indexed capability binding and gating.
+        FakeLwjgl3.reset();
+        Lwjgl3ShadowGl gl3NoIdx = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+        check(gl3NoIdx != null && !gl3NoIdx.supportsIndexedEnable(),
+                "LWJGL3 without glIsEnabledi reports supportsIndexedEnable=false");
+
+        Lwjgl3ShadowGl gl3Partial = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3PartialIndexed.class, diag);
+        check(gl3Partial != null && !gl3Partial.supportsIndexedEnable(),
+                "LWJGL3 with incomplete indexed triple reports supportsIndexedEnable=false");
+
+        FakeLwjgl3Indexed.reset();
+        FakeGlCapsOwner.reset();
+        Lwjgl3ShadowGl gl3IdxNoCaps = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3Indexed.class, diag);
+        check(gl3IdxNoCaps != null && gl3IdxNoCaps.supportsIndexedEnable(),
+                "LWJGL3 with full indexed triple and null capsOwner reports true");
+        gl3IdxNoCaps.enablei(ShaderShadowPassDriver.GL_BLEND, 2);
+        check(gl3IdxNoCaps.isEnabledi(ShaderShadowPassDriver.GL_BLEND, 2), "LWJGL3 enablei/isEnabledi");
+        gl3IdxNoCaps.disablei(ShaderShadowPassDriver.GL_BLEND, 2);
+        check(!gl3IdxNoCaps.isEnabledi(ShaderShadowPassDriver.GL_BLEND, 2), "LWJGL3 disablei/isEnabledi");
+
+        Lwjgl3ShadowGl gl3IdxGated = Lwjgl3ShadowGl.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3Indexed.class,
+                FakeGlCapsOwner.class, null, diag);
+        check(gl3IdxGated != null && !gl3IdxGated.supportsIndexedEnable(),
+                "LWJGL3 gated false when OpenGL30=false");
+        FakeGlCapsOwner.caps.OpenGL30 = true;
+        check(gl3IdxGated.supportsIndexedEnable(), "LWJGL3 gated true when OpenGL30=true");
+        FakeGlCapsOwner.throwOnGet = true;
+        check(!gl3IdxGated.supportsIndexedEnable(), "LWJGL3 gated false when getCapabilities throws");
+
+        FakeLwjgl2.reset();
+        FakeLwjgl3Indexed.reset();
+        FakeLwjgl2ExtDb2.reset();
+        FakeGlCapsOwner.reset();
+        Lwjgl2ShadowGl gl2Gated = Lwjgl2ShadowGl.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                FakeLwjgl3Indexed.class, null, null,
+                FakeLwjgl2ExtDb2.class, FakeGlCapsOwner.class, diag);
+        check(gl2Gated != null && !gl2Gated.supportsIndexedEnable(),
+                "LWJGL2 gated false when both OpenGL30 and GL_EXT_draw_buffers2 are false");
+        FakeGlCapsOwner.caps.GL_EXT_draw_buffers2 = true;
+        check(gl2Gated.supportsIndexedEnable(), "LWJGL2 gated true when GL_EXT_draw_buffers2=true");
+        gl2Gated.enablei(ShaderShadowPassDriver.GL_BLEND, 1);
+        check(FakeLwjgl2ExtDb2.slots[1] && !FakeLwjgl3Indexed.slots[1],
+                "LWJGL2 dispatches to EXTDrawBuffers2 when only extension is available");
+        check(gl2Gated.isEnabledi(ShaderShadowPassDriver.GL_BLEND, 1), "LWJGL2 EXT isEnabledIndexedEXT");
+        gl2Gated.disablei(ShaderShadowPassDriver.GL_BLEND, 1);
+        check(!FakeLwjgl2ExtDb2.slots[1], "LWJGL2 EXT disableIndexedEXT");
+        FakeGlCapsOwner.caps.OpenGL30 = true;
+        gl2Gated.enablei(ShaderShadowPassDriver.GL_BLEND, 3);
+        check(FakeLwjgl3Indexed.slots[3] && !FakeLwjgl2ExtDb2.slots[3],
+                "LWJGL2 prefers GL30 core indexed entry points when OpenGL30=true");
+
+        // 6. Nested execute21 on the same Mc21ChunkDrawer with a DIFFERENT idle driver is rejected
+        //    without clearing activeLevelRenderer, so the outer translucent layer still draws.
+        SymbolTable tab = buildMc21Table(
+                FakeJomlLevelRenderer21.class, "obfRenderLayer", FakeJomlMat4.class,
+                true, true, true, true);
+        final Mc21ChunkDrawer drawer = ChunkDrawFactory.bind21(tab, cl, diag);
+        check(drawer != null, "crossDriver: bind21 succeeded");
+        final ShaderShadowPassDriver driverB = new ShaderShadowPassDriver(diag);
+        check(driverB.ensureTarget(gl, 512), "crossDriver: driverB ensureTarget");
+        final FakeJomlLevelRenderer21 outerLr = new FakeJomlLevelRenderer21();
+        final FakeJomlLevelRenderer21 innerLr = new FakeJomlLevelRenderer21();
+        final float[] mvOuter = makePatternMat4(3.0f, 0.25f);
+        final float[] prOuter = makePatternMat4(-2.0f, 0.5f);
+        final float[] mvInner = makePatternMat4(99.0f, 1.0f);
+        final float[] prInner = makePatternMat4(-99.0f, -1.0f);
+        final boolean[] nestedExec21Rejected = new boolean[] { false };
+        final boolean[] nestedExecRejected = new boolean[] { false };
+        final FakeJomlMat4 innerMatObj = new FakeJomlMat4().set(mvInner);
+        check(drawer.execute21(driver, bridge, gl, outerLr, 10.0, 20.0, 30.0, mvOuter, prOuter,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera camera) {
+                        check(!driverB.isInShadowPass(), "crossDriver: driverB starts idle");
+                        nestedExec21Rejected[0] = !drawer.execute21(
+                                driverB, bridge, gl, innerLr, -1.0, -2.0, -3.0, mvInner, prInner, null, true);
+                        nestedExecRejected[0] = !drawer.execute(
+                                driverB, bridge, gl, innerLr, -1.0, -2.0, -3.0, innerMatObj, innerMatObj, null);
+                    }
+                }, true), "crossDriver: outer execute21 succeeded");
+        check(nestedExec21Rejected[0], "crossDriver: nested execute21 with second driver rejected");
+        check(nestedExecRejected[0], "crossDriver: nested execute with second driver rejected");
+        check(innerLr.layers.isEmpty(), "crossDriver: inner renderer drew 0 layers");
+        checkEq(0L, driverB.completedPasses(), "crossDriver: driverB completed 0 passes");
+        check(!driverB.isInShadowPass(), "crossDriver: driverB remains idle");
+        checkEq(Arrays.asList("solid", "cutoutMipped", "cutout", "translucent"), outerLr.layers,
+                "crossDriver: outer pass preserved activeLevelRenderer and drew translucent");
+        checkMat4Eq(mvOuter, outerLr.mvSnapshots.get(3),
+                "crossDriver: outer translucent layer kept outer MV matrix");
+        checkMat4Eq(prOuter, outerLr.prSnapshots.get(3),
+                "crossDriver: outer translucent layer kept outer Proj matrix");
+
+        // Drawer is reusable with driverB after outer pass exits.
+        innerLr.reset();
+        check(drawer.execute21(driverB, bridge, gl, innerLr, 1.0, 2.0, 3.0, mvInner, prInner, null, false),
+                "crossDriver: sequential execute21 with driverB succeeds after outer exit");
+        checkEq(Arrays.asList("solid", "cutoutMipped", "cutout"), innerLr.layers,
+                "crossDriver: sequential driverB drew expected layers");
+
+        driverB.destroyTarget(gl);
+        driver.destroyTarget(gl);
+    }
+
     private static Path findRepoRootForMappings() {
         Path cur = Paths.get("").toAbsolutePath();
         for (int i = 0; i < 8 && cur != null; i++) {
@@ -3911,10 +4144,14 @@ public final class ShaderShadowPassDriverTest {
                 urls.add(lwjglCoreJar.toUri().toURL());
             }
             try (URLClassLoader lwjglCl = new URLClassLoader(urls.toArray(new URL[0]), null)) {
-                check(Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, lwjglCl, diag) != null,
+                Lwjgl3ShadowGl probe21 = Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, lwjglCl, diag);
+                Lwjgl3ShadowGl probe26 = Lwjgl3ShadowGl.bind(HostAbi.MC_26_1_2, lwjglCl, diag);
+                check(probe21 != null,
                         "probe: Lwjgl3ShadowGl.bind(MC_1_21_1) succeeded against real LWJGL 3.3.3");
-                check(Lwjgl3ShadowGl.bind(HostAbi.MC_26_1_2, lwjglCl, diag) != null,
+                check(probe26 != null,
                         "probe: Lwjgl3ShadowGl.bind(MC_26_1_2) succeeded against real LWJGL 3.3.3");
+                check(!probe21.supportsIndexedEnable(),
+                        "probe: Lwjgl3ShadowGl.supportsIndexedEnable is false without a current GL context");
             }
         }
     }
@@ -4011,6 +4248,12 @@ public final class ShaderShadowPassDriverTest {
         boolean cullFaceEnabled;
         int cullFaceMode = ShaderShadowPassDriver.GL_BACK;
         boolean blendEnabled;
+        boolean supportIndexedEnable;
+        int maxDrawBuffers = 8;
+        final boolean[] indexedBlend = new boolean[128];
+        int maxDrawBuffersQueries;
+        int scalarBlendEnableCalls;
+        int throwOnEnableiIndex = -1;
         boolean depthTestEnabled;
         boolean depthMask = true;
         int depthFunc = 0x0201;
@@ -4194,7 +4437,7 @@ public final class ShaderShadowPassDriverTest {
         @Override public boolean isEnabled(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { return cullFaceEnabled; }
-            if (cap == ShaderShadowPassDriver.GL_BLEND) { return blendEnabled; }
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { return supportIndexedEnable ? indexedBlend[0] : blendEnabled; }
             if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { return depthTestEnabled; }
             if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { return polyOffsetEnabled; }
             if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { return scissorEnabled; }
@@ -4203,7 +4446,11 @@ public final class ShaderShadowPassDriverTest {
         @Override public void enable(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = true; }
-            else if (cap == ShaderShadowPassDriver.GL_BLEND) { blendEnabled = true; }
+            else if (cap == ShaderShadowPassDriver.GL_BLEND) {
+                scalarBlendEnableCalls++;
+                blendEnabled = true;
+                if (supportIndexedEnable) { Arrays.fill(indexedBlend, true); }
+            }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = true; }
             else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
@@ -4216,10 +4463,49 @@ public final class ShaderShadowPassDriverTest {
         @Override public void disable(int cap) {
             totalCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { cullFaceEnabled = false; }
-            else if (cap == ShaderShadowPassDriver.GL_BLEND) { blendEnabled = false; }
+            else if (cap == ShaderShadowPassDriver.GL_BLEND) {
+                blendEnabled = false;
+                if (supportIndexedEnable) { Arrays.fill(indexedBlend, false); }
+            }
             else if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { depthTestEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FILL) { polyOffsetEnabled = false; }
             else if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) { scissorEnabled = false; }
+        }
+        @Override public boolean supportsIndexedEnable() {
+            return supportIndexedEnable;
+        }
+        @Override public boolean isEnabledi(int cap, int index) {
+            totalCalls++;
+            if (!supportIndexedEnable) {
+                return ShadowGl.super.isEnabledi(cap, index);
+            }
+            return cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length
+                    && indexedBlend[index];
+        }
+        @Override public void enablei(int cap, int index) {
+            totalCalls++;
+            if (!supportIndexedEnable) {
+                ShadowGl.super.enablei(cap, index);
+                return;
+            }
+            if (throwOnEnableiIndex >= 0 && index == throwOnEnableiIndex) {
+                throw new IllegalStateException("enablei boom " + index);
+            }
+            if (cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length) {
+                indexedBlend[index] = true;
+                if (index == 0) { blendEnabled = true; }
+            }
+        }
+        @Override public void disablei(int cap, int index) {
+            totalCalls++;
+            if (!supportIndexedEnable) {
+                ShadowGl.super.disablei(cap, index);
+                return;
+            }
+            if (cap == ShaderShadowPassDriver.GL_BLEND && index >= 0 && index < indexedBlend.length) {
+                indexedBlend[index] = false;
+                if (index == 0) { blendEnabled = false; }
+            }
         }
         @Override public void depthMask(boolean flag) { totalCalls++; depthMask = flag; }
         @Override public void depthFunc(int func) { totalCalls++; depthFunc = func; }
@@ -4239,6 +4525,7 @@ public final class ShaderShadowPassDriverTest {
             if (pname == ShaderShadowPassDriver.GL_CURRENT_PROGRAM) { return currentProgram; }
             if (pname == ShaderShadowPassDriver.GL_CULL_FACE_MODE) { return cullFaceMode; }
             if (pname == ShaderShadowPassDriver.GL_DEPTH_FUNC) { return depthFunc; }
+            if (pname == ShaderShadowPassDriver.GL_MAX_DRAW_BUFFERS) { maxDrawBuffersQueries++; return maxDrawBuffers; }
             if (pname == ShaderShadowPassDriver.GL_ACTIVE_TEXTURE) { return activeTextureUnit; }
             if (pname == ShaderShadowPassDriver.GL_TEXTURE_BINDING_2D) {
                 Integer v = boundTexByUnit.get(Integer.valueOf(activeTextureUnit - ShaderShadowPassDriver.GL_TEXTURE0));
@@ -4413,6 +4700,71 @@ public final class ShaderShadowPassDriverTest {
         public static void glDeleteFramebuffersEXT(int f) { liveFbos--; }
         public static void glFramebufferTexture2DEXT(int t, int a, int tt, int tex, int l) {}
         public static int glCheckFramebufferStatusEXT(int t) { return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
+    }
+
+    public static final class FakeLwjgl3Indexed {
+        static final boolean[] slots = new boolean[16];
+        static void reset() { Arrays.fill(slots, false); }
+        public static void glBindFramebuffer(int t, int f) {}
+        public static void glBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, int h, int m, int fl) {}
+        public static int glGenFramebuffers() { return 1; }
+        public static void glDeleteFramebuffers(int f) {}
+        public static void glFramebufferTexture2D(int t, int a, int tt, int tex, int l) {}
+        public static int glCheckFramebufferStatus(int t) { return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
+        public static boolean glIsEnabledi(int cap, int index) {
+            return cap == ShaderShadowPassDriver.GL_BLEND && slots[index];
+        }
+        public static void glEnablei(int cap, int index) {
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = true; }
+        }
+        public static void glDisablei(int cap, int index) {
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = false; }
+        }
+    }
+
+    public static final class FakeLwjgl3PartialIndexed {
+        public static void glBindFramebuffer(int t, int f) {}
+        public static void glBlitFramebuffer(int a, int b, int c, int d, int e, int f, int g, int h, int m, int fl) {}
+        public static int glGenFramebuffers() { return 1; }
+        public static void glDeleteFramebuffers(int f) {}
+        public static void glFramebufferTexture2D(int t, int a, int tt, int tex, int l) {}
+        public static int glCheckFramebufferStatus(int t) { return ShaderShadowPassDriver.GL_FRAMEBUFFER_COMPLETE; }
+        public static boolean glIsEnabledi(int cap, int index) { return false; }
+        public static void glEnablei(int cap, int index) {}
+    }
+
+    public static final class FakeLwjgl2ExtDb2 {
+        static final boolean[] slots = new boolean[16];
+        static void reset() { Arrays.fill(slots, false); }
+        public static boolean glIsEnabledIndexedEXT(int cap, int index) {
+            return cap == ShaderShadowPassDriver.GL_BLEND && slots[index];
+        }
+        public static void glEnableIndexedEXT(int cap, int index) {
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = true; }
+        }
+        public static void glDisableIndexedEXT(int cap, int index) {
+            if (cap == ShaderShadowPassDriver.GL_BLEND) { slots[index] = false; }
+        }
+    }
+
+    public static final class FakeGlCaps {
+        public boolean OpenGL30;
+        public boolean GL_EXT_draw_buffers2;
+    }
+
+    public static final class FakeGlCapsOwner {
+        static FakeGlCaps caps = new FakeGlCaps();
+        static boolean throwOnGet;
+        static void reset() {
+            caps = new FakeGlCaps();
+            throwOnGet = false;
+        }
+        public static FakeGlCaps getCapabilities() {
+            if (throwOnGet) {
+                throw new IllegalStateException("no current GL context");
+            }
+            return caps;
+        }
     }
 
     public static final class FakeRenderGlobal17 {

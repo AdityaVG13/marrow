@@ -92,6 +92,7 @@ public final class ShaderShadowPassDriver {
     public static final int GL_DEPTH_COMPONENT24 = 0x81A6;
     public static final int GL_TEXTURE0 = ShaderGbufferBridge.GL_TEXTURE0;
     public static final int GL_ACTIVE_TEXTURE = 0x84E0;
+    public static final int GL_MAX_DRAW_BUFFERS = ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS;
     public static final int GL_TEXTURE_COMPARE_MODE = 0x884C;
     public static final int GL_TEXTURE_COMPARE_FUNC = 0x884D;
     public static final int GL_COMPARE_REF_TO_TEXTURE = 0x884E;
@@ -141,6 +142,7 @@ public final class ShaderShadowPassDriver {
         GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1
     };
     private static final int[] NONE_DRAW_BUFFERS = new int[] { GL_NONE };
+    private static final int MAX_INDEXED_BLEND_BUFFERS = 64;
 
     // -----------------------------------------------------------------------
     // Driver instance state
@@ -179,6 +181,7 @@ public final class ShaderShadowPassDriver {
     private final int[] savedViewport = new int[4];
     private final boolean[] savedColorMask = new boolean[4];
     private final float[] savedClearColor = new float[4];
+    private boolean[] savedIndexedBlend = new boolean[ShaderGbufferBridge.MAX_DRAW_BUFFERS];
 
     /** Creates a shadow pass driver without a diagnostic ring. */
     public ShaderShadowPassDriver() {
@@ -378,7 +381,8 @@ public final class ShaderShadowPassDriver {
      * {@link #shadowPassInterval()}.
      *
      * <p>Every saved host GL binding (read/draw FBO, active program, viewport, cull face and mode,
-     * depth test/mask/func, blend enable, polygon offset enable/factor/units, and color write mask)
+     * depth test/mask/func, blend enable (per draw buffer when indexed capabilities are supported),
+     * polygon offset enable/factor/units, and color write mask)
      * is restored inside {@code finally} even when a draw callback throws.
      *
      * @return {@code true} when the shadow pass executed and completed; {@code false} when bypassed.
@@ -420,7 +424,25 @@ public final class ShaderShadowPassDriver {
         final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
         final boolean savedDepthMask = gl.getBoolean(GL_DEPTH_WRITEMASK);
         final int savedDepthFunc = gl.getInteger(GL_DEPTH_FUNC);
-        final boolean savedBlendEnabled = gl.isEnabled(GL_BLEND);
+        final boolean savedBlendEnabled;
+        int rawMaxDrawBuffers = 0;
+        int savedIndexedBlendCount = 0;
+        if (gl.supportsIndexedEnable()) {
+            rawMaxDrawBuffers = gl.getInteger(GL_MAX_DRAW_BUFFERS);
+            if (rawMaxDrawBuffers > 0) {
+                int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
+                boolean[] slots = savedIndexedBlend;
+                if (slots.length < count) {
+                    slots = new boolean[count];
+                    savedIndexedBlend = slots;
+                }
+                for (int i = 0; i < count; i++) {
+                    slots[i] = gl.isEnabledi(GL_BLEND, i);
+                }
+                savedIndexedBlendCount = count;
+            }
+        }
+        savedBlendEnabled = savedIndexedBlendCount == 0 && gl.isEnabled(GL_BLEND);
         final boolean savedPolyOffsetEnabled = gl.isEnabled(GL_POLYGON_OFFSET_FILL);
         final float savedPolyOffsetFactor = gl.getFloat(GL_POLYGON_OFFSET_FACTOR);
         final float savedPolyOffsetUnits = gl.getFloat(GL_POLYGON_OFFSET_UNITS);
@@ -460,7 +482,13 @@ public final class ShaderShadowPassDriver {
                 gl.depthMask(true);
                 gl.enable(GL_DEPTH_TEST);
                 gl.depthFunc(GL_LEQUAL);
-                gl.disable(GL_BLEND);
+                if (savedIndexedBlendCount > 0 && savedIndexedBlendCount < rawMaxDrawBuffers) {
+                    for (int i = 0; i < savedIndexedBlendCount; i++) {
+                        gl.disablei(GL_BLEND, i);
+                    }
+                } else {
+                    gl.disable(GL_BLEND);
+                }
                 if (cullingEnabled) {
                     gl.enable(GL_CULL_FACE);
                     gl.cullFace(cullFaceMode);
@@ -545,11 +573,24 @@ public final class ShaderShadowPassDriver {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.cullState", primaryFailure, restoreFailure, t);
                 }
-                try {
-                    setCap(gl, GL_BLEND, savedBlendEnabled);
-                } catch (Throwable t) {
-                    restoreFailure = recordRestoreFailure(
-                            diag, "executeShadowPass.blendState", primaryFailure, restoreFailure, t);
+                if (savedIndexedBlendCount > 0) {
+                    boolean[] slots = savedIndexedBlend;
+                    for (int i = 0; i < savedIndexedBlendCount; i++) {
+                        try {
+                            setCapIndexed(gl, GL_BLEND, i, slots[i]);
+                        } catch (Throwable t) {
+                            restoreFailure = recordRestoreFailure(
+                                    diag, "executeShadowPass.blendState[" + i + "]",
+                                    primaryFailure, restoreFailure, t);
+                        }
+                    }
+                } else {
+                    try {
+                        setCap(gl, GL_BLEND, savedBlendEnabled);
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, "executeShadowPass.blendState", primaryFailure, restoreFailure, t);
+                    }
                 }
                 if (savedHasViewport) {
                     try {
@@ -1401,6 +1442,35 @@ public final class ShaderShadowPassDriver {
         boolean isEnabled(int cap);
         void enable(int cap);
         void disable(int cap);
+        /**
+         * Returns {@code true} when indexed capability queries and toggles ({@link #isEnabledi},
+         * {@link #enablei}, {@link #disablei}) are supported by this binding and active context.
+         * Defaults to {@code false} so callers fall back to scalar capability operations.
+         */
+        default boolean supportsIndexedEnable() {
+            return false;
+        }
+        /**
+         * Queries an indexed boolean capability ({@code glIsEnabledi} or
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default boolean isEnabledi(int cap, int index) {
+            throw new UnsupportedOperationException("Indexed capability queries are unsupported");
+        }
+        /**
+         * Enables an indexed boolean capability ({@code glEnablei} or
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default void enablei(int cap, int index) {
+            throw new UnsupportedOperationException("Indexed capability toggles are unsupported");
+        }
+        /**
+         * Disables an indexed boolean capability ({@code glDisablei} or
+         * {@code GL_EXT_draw_buffers2}). Callers must check {@link #supportsIndexedEnable()} first.
+         */
+        default void disablei(int cap, int index) {
+            throw new UnsupportedOperationException("Indexed capability toggles are unsupported");
+        }
         void depthMask(boolean flag);
         void depthFunc(int func);
         void colorMask(boolean r, boolean g, boolean b, boolean a);
@@ -1469,6 +1539,7 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle glGetFloatv;
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanv;
+        private final IndexedEnableHandles indexedEnable;
         private final ByteBuffer boolScratch;
         private final HostDiagRing diag;
 
@@ -1500,6 +1571,7 @@ public final class ShaderShadowPassDriver {
                 MethodHandle glGetFloatv,
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanv,
+                IndexedEnableHandles indexedEnable,
                 HostDiagRing diag) {
             this.base = base;
             this.glGenFramebuffers = glGenFramebuffers;
@@ -1528,6 +1600,7 @@ public final class ShaderShadowPassDriver {
             this.glGetFloatv = glGetFloatv;
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanv = glGetBooleanv;
+            this.indexedEnable = indexedEnable;
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
             this.diag = diag;
         }
@@ -1558,13 +1631,14 @@ public final class ShaderShadowPassDriver {
                         "LWJGL 3 OpenGL classes unavailable (mcVersion=" + mcVersion + ")");
                 return null;
             }
+            Class<?> glClass = loadClassOptional("org.lwjgl.opengl.GL", cl);
             ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSync(mcVersion, cl, diag);
-            return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
+            return bindFromClasses(gl11, gl13, gl20, gl30, glClass, sync, diag);
         }
 
         static Lwjgl3ShadowGl bindFromClasses(
                 Class<?> gl11, Class<?> gl13, Class<?> gl20, Class<?> gl30, HostDiagRing diag) {
-            return bindFromClasses(gl11, gl13, gl20, gl30, null, diag);
+            return bindFromClasses(gl11, gl13, gl20, gl30, null, null, diag);
         }
 
         static Lwjgl3ShadowGl bindFromClasses(
@@ -1572,6 +1646,17 @@ public final class ShaderShadowPassDriver {
                 Class<?> gl13,
                 Class<?> gl20,
                 Class<?> gl30,
+                ManagedGlStateSync managedSync,
+                HostDiagRing diag) {
+            return bindFromClasses(gl11, gl13, gl20, gl30, null, managedSync, diag);
+        }
+
+        static Lwjgl3ShadowGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> glCapsOwner,
                 ManagedGlStateSync managedSync,
                 HostDiagRing diag) {
             GlCallbacks base = Lwjgl3GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, managedSync, diag);
@@ -1637,10 +1722,13 @@ public final class ShaderShadowPassDriver {
                         gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
                 MethodHandle getBoolv = pub.findStatic(
                         gl11, "glGetBooleanv", MethodType.methodType(void.class, int.class, ByteBuffer.class));
+                IndexedEnableHandles indexed = IndexedEnableHandles.bind(
+                        pub, gl30, null, glCapsOwner, "OpenGL30", null, "LWJGL3", diag);
                 return new Lwjgl3ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamfv,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
-                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltv, getBool, getBoolv, diag);
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltv, getBool, getBoolv,
+                        indexed, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL3_BIND_FAILED", "LWJGL 3 shadow method binding failed: " + e);
                 return null;
@@ -1725,6 +1813,27 @@ public final class ShaderShadowPassDriver {
         @Override public void disable(int cap) {
             try { glDisable.invokeExact(cap); }
             catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDisable", t); }
+        }
+        @Override public boolean supportsIndexedEnable() {
+            return indexedEnable != null && indexedEnable.isSupported();
+        }
+        @Override public boolean isEnabledi(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL3 indexed capability queries are unsupported");
+            }
+            return indexedEnable.isEnabledi(cap, index);
+        }
+        @Override public void enablei(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL3 indexed capability toggles are unsupported");
+            }
+            indexedEnable.enablei(cap, index);
+        }
+        @Override public void disablei(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL3 indexed capability toggles are unsupported");
+            }
+            indexedEnable.disablei(cap, index);
         }
         @Override public void depthMask(boolean flag) {
             try { glDepthMask.invokeExact(flag); }
@@ -1811,6 +1920,7 @@ public final class ShaderShadowPassDriver {
         private final MethodHandle glGetFloatBuf;
         private final MethodHandle glGetBoolean;
         private final MethodHandle glGetBooleanBuf;
+        private final IndexedEnableHandles indexedEnable;
         private final FloatBuffer floatScratch;
         private final ByteBuffer boolScratch;
         private final HostDiagRing diag;
@@ -1843,6 +1953,7 @@ public final class ShaderShadowPassDriver {
                 MethodHandle glGetFloatBuf,
                 MethodHandle glGetBoolean,
                 MethodHandle glGetBooleanBuf,
+                IndexedEnableHandles indexedEnable,
                 HostDiagRing diag) {
             this.base = base;
             this.glGenFramebuffers = glGenFramebuffers;
@@ -1871,6 +1982,7 @@ public final class ShaderShadowPassDriver {
             this.glGetFloatBuf = glGetFloatBuf;
             this.glGetBoolean = glGetBoolean;
             this.glGetBooleanBuf = glGetBooleanBuf;
+            this.indexedEnable = indexedEnable;
             this.floatScratch = ByteBuffer.allocateDirect(FLOAT_SCRATCH_FLOATS * 4)
                     .order(ByteOrder.nativeOrder()).asFloatBuffer();
             this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
@@ -1887,7 +1999,9 @@ public final class ShaderShadowPassDriver {
                 Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
                 Class<?> extFbo = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl) : null;
                 Class<?> extBlit = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferBlit", cl) : null;
-                return bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
+                Class<?> extDrawBuffers2 = loadClassOptional("org.lwjgl.opengl.EXTDrawBuffers2", cl);
+                Class<?> glContext = loadClassOptional("org.lwjgl.opengl.GLContext", cl);
+                return bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, extDrawBuffers2, glContext, diag);
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL2_UNAVAILABLE", "LWJGL 2 OpenGL classes unavailable: " + e);
                 return null;
@@ -1901,6 +2015,19 @@ public final class ShaderShadowPassDriver {
                 Class<?> gl30,
                 Class<?> extFbo,
                 Class<?> extBlit,
+                HostDiagRing diag) {
+            return bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, null, null, diag);
+        }
+
+        static Lwjgl2ShadowGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> extFbo,
+                Class<?> extBlit,
+                Class<?> extDrawBuffers2,
+                Class<?> glContext,
                 HostDiagRing diag) {
             GlCallbacks base = Lwjgl2GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
             if (base == null) {
@@ -1971,10 +2098,13 @@ public final class ShaderShadowPassDriver {
                         gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
                 MethodHandle getBoolBuf = pub.findStatic(
                         gl11, "glGetBoolean", MethodType.methodType(void.class, int.class, ByteBuffer.class));
+                IndexedEnableHandles indexed = IndexedEnableHandles.bind(
+                        pub, gl30, extDrawBuffers2, glContext, "OpenGL30", "GL_EXT_draw_buffers2", "LWJGL2", diag);
                 return new Lwjgl2ShadowGl(
                         base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamBuf,
                         fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
-                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltBuf, getBool, getBoolBuf, diag);
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getFltBuf, getBool, getBoolBuf,
+                        indexed, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "SHADOW_LWJGL2_BIND_FAILED", "LWJGL 2 shadow method binding failed: " + e);
                 return null;
@@ -2065,6 +2195,27 @@ public final class ShaderShadowPassDriver {
         @Override public void disable(int cap) {
             try { glDisable.invokeExact(cap); }
             catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDisable", t); }
+        }
+        @Override public boolean supportsIndexedEnable() {
+            return indexedEnable != null && indexedEnable.isSupported();
+        }
+        @Override public boolean isEnabledi(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL2 indexed capability queries are unsupported");
+            }
+            return indexedEnable.isEnabledi(cap, index);
+        }
+        @Override public void enablei(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL2 indexed capability toggles are unsupported");
+            }
+            indexedEnable.enablei(cap, index);
+        }
+        @Override public void disablei(int cap, int index) {
+            if (indexedEnable == null) {
+                throw new UnsupportedOperationException("LWJGL2 indexed capability toggles are unsupported");
+            }
+            indexedEnable.disablei(cap, index);
         }
         @Override public void depthMask(boolean flag) {
             try { glDepthMask.invokeExact(flag); }
@@ -3160,7 +3311,7 @@ public final class ShaderShadowPassDriver {
             if (driver == null || levelRenderer == null) {
                 return false;
             }
-            if (driver.isInShadowPass()) {
+            if (driver.isInShadowPass() || this.activeLevelRenderer != null) {
                 logWarn(diag, "SHADOW_PASS_REENTRANT", "Mc21ChunkDrawer.execute ignored re-entrant invocation");
                 return false;
             }
@@ -3444,6 +3595,200 @@ public final class ShaderShadowPassDriver {
             gl.enable(cap);
         } else {
             gl.disable(cap);
+        }
+    }
+
+    private static void setCapIndexed(ShadowGl gl, int cap, int index, boolean enabled) {
+        if (enabled) {
+            gl.enablei(cap, index);
+        } else {
+            gl.disablei(cap, index);
+        }
+    }
+
+    private static final class IndexedEnableHandles {
+        private static final int MODE_NONE = 0;
+        private static final int MODE_CORE = 1;
+        private static final int MODE_EXT = 2;
+
+        private static final MethodType QUERY_TYPE = MethodType.methodType(boolean.class, int.class, int.class);
+        private static final MethodType TOGGLE_TYPE = MethodType.methodType(void.class, int.class, int.class);
+
+        private final MethodHandle coreIsEnabledi;
+        private final MethodHandle coreEnablei;
+        private final MethodHandle coreDisablei;
+        private final MethodHandle extIsEnabledi;
+        private final MethodHandle extEnablei;
+        private final MethodHandle extDisablei;
+        private final MethodHandle getCapabilities;
+        private final MethodHandle hasCoreCap;
+        private final MethodHandle hasExtCap;
+        private final String prefix;
+        private final HostDiagRing diag;
+
+        private IndexedEnableHandles(
+                MethodHandle coreIsEnabledi,
+                MethodHandle coreEnablei,
+                MethodHandle coreDisablei,
+                MethodHandle extIsEnabledi,
+                MethodHandle extEnablei,
+                MethodHandle extDisablei,
+                MethodHandle getCapabilities,
+                MethodHandle hasCoreCap,
+                MethodHandle hasExtCap,
+                String prefix,
+                HostDiagRing diag) {
+            this.coreIsEnabledi = coreIsEnabledi;
+            this.coreEnablei = coreEnablei;
+            this.coreDisablei = coreDisablei;
+            this.extIsEnabledi = extIsEnabledi;
+            this.extEnablei = extEnablei;
+            this.extDisablei = extDisablei;
+            this.getCapabilities = getCapabilities;
+            this.hasCoreCap = hasCoreCap;
+            this.hasExtCap = hasExtCap;
+            this.prefix = prefix;
+            this.diag = diag;
+        }
+
+        static IndexedEnableHandles bind(
+                MethodHandles.Lookup pub,
+                Class<?> gl30,
+                Class<?> extDrawBuffers2,
+                Class<?> capsOwner,
+                String coreCapField,
+                String extCapField,
+                String prefix,
+                HostDiagRing diag) {
+            MethodHandle cIs = gl30 != null ? findStaticOptional(pub, gl30, "glIsEnabledi", QUERY_TYPE) : null;
+            MethodHandle cEn = gl30 != null ? findStaticOptional(pub, gl30, "glEnablei", TOGGLE_TYPE) : null;
+            MethodHandle cDis = gl30 != null ? findStaticOptional(pub, gl30, "glDisablei", TOGGLE_TYPE) : null;
+            if (cIs == null || cEn == null || cDis == null) {
+                cIs = null;
+                cEn = null;
+                cDis = null;
+            }
+            MethodHandle eIs = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glIsEnabledIndexedEXT", QUERY_TYPE) : null;
+            MethodHandle eEn = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glEnableIndexedEXT", TOGGLE_TYPE) : null;
+            MethodHandle eDis = extDrawBuffers2 != null
+                    ? findStaticOptional(pub, extDrawBuffers2, "glDisableIndexedEXT", TOGGLE_TYPE) : null;
+            if (eIs == null || eEn == null || eDis == null) {
+                eIs = null;
+                eEn = null;
+                eDis = null;
+            }
+            if (cIs == null && eIs == null) {
+                return null;
+            }
+            MethodHandle getCaps = null;
+            MethodHandle coreCap = null;
+            MethodHandle extCap = null;
+            if (capsOwner != null) {
+                try {
+                    Method m = capsOwner.getMethod("getCapabilities");
+                    Class<?> capsClass = m.getReturnType();
+                    if (!Modifier.isStatic(m.getModifiers()) || capsClass == void.class || capsClass.isPrimitive()) {
+                        return null;
+                    }
+                    getCaps = pub.findStatic(capsOwner, "getCapabilities", MethodType.methodType(capsClass))
+                            .asType(MethodType.methodType(Object.class));
+                    if (cIs != null && coreCapField != null) {
+                        coreCap = findBooleanGetterOptional(pub, capsClass, coreCapField);
+                    }
+                    if (eIs != null && extCapField != null) {
+                        extCap = findBooleanGetterOptional(pub, capsClass, extCapField);
+                    }
+                    if (coreCap == null && extCap == null) {
+                        return null;
+                    }
+                } catch (NoSuchMethodException | IllegalAccessException | WrongMethodTypeException | LinkageError e) {
+                    return null;
+                }
+            }
+            return new IndexedEnableHandles(
+                    cIs, cEn, cDis, eIs, eEn, eDis, getCaps, coreCap, extCap, prefix, diag);
+        }
+
+        private static MethodHandle findBooleanGetterOptional(
+                MethodHandles.Lookup pub, Class<?> owner, String fieldName) {
+            try {
+                return pub.findGetter(owner, fieldName, boolean.class)
+                        .asType(MethodType.methodType(boolean.class, Object.class));
+            } catch (NoSuchFieldException | IllegalAccessException | WrongMethodTypeException | LinkageError e) {
+                return null;
+            }
+        }
+
+        private int selectMode() {
+            if (getCapabilities == null) {
+                return coreIsEnabledi != null ? MODE_CORE : MODE_EXT;
+            }
+            try {
+                Object caps = getCapabilities.invokeExact();
+                if (caps == null) {
+                    return MODE_NONE;
+                }
+                if (coreIsEnabledi != null && hasCoreCap != null && (boolean) hasCoreCap.invokeExact(caps)) {
+                    return MODE_CORE;
+                }
+                if (extIsEnabledi != null && hasExtCap != null && (boolean) hasExtCap.invokeExact(caps)) {
+                    return MODE_EXT;
+                }
+                return MODE_NONE;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return MODE_NONE;
+            }
+        }
+
+        boolean isSupported() {
+            return selectMode() != MODE_NONE;
+        }
+
+        boolean isEnabledi(int cap, int index) {
+            int mode = selectMode();
+            MethodHandle h = mode == MODE_CORE ? coreIsEnabledi : (mode == MODE_EXT ? extIsEnabledi : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability queries are unsupported");
+            }
+            try {
+                return (boolean) h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glIsEnabledi" : ".glIsEnabledIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void enablei(int cap, int index) {
+            int mode = selectMode();
+            MethodHandle h = mode == MODE_CORE ? coreEnablei : (mode == MODE_EXT ? extEnablei : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability toggles are unsupported");
+            }
+            try {
+                h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glEnablei" : ".glEnableIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
+        }
+
+        void disablei(int cap, int index) {
+            int mode = selectMode();
+            MethodHandle h = mode == MODE_CORE ? coreDisablei : (mode == MODE_EXT ? extDisablei : null);
+            if (h == null) {
+                throw new UnsupportedOperationException(prefix + " indexed capability toggles are unsupported");
+            }
+            try {
+                h.invokeExact(cap, index);
+            } catch (Throwable t) {
+                String name = mode == MODE_CORE ? ".glDisablei" : ".glDisableIndexedEXT";
+                throw wrapGlFailure(diag, prefix + name, t);
+            }
         }
     }
 
