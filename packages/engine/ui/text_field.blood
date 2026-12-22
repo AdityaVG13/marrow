@@ -9,6 +9,28 @@ namespace ui
 /// Maximum number of distinct text-field controllers retained simultaneously in a pool.
 pub const MAX_TEXT_FIELDS: u64 = 128u64
 
+/// Maximum number of submitted history entries retained per pooled text field.
+pub const MAX_TEXT_FIELD_HISTORY: u64 = 32u64
+
+/// Caret blink half-period in drawn focused frames (`18` frames = 300 ms at 60 fps,
+/// matching vanilla Minecraft's 6-tick blink interval at 20 tps).
+pub const TEXT_FIELD_BLINK_HALF_PERIOD: u32 = 18u32
+
+/// Vanilla Minecraft `EditBox` recessed black interior fill (`#FF000000` ARGB).
+pub const TEXT_FIELD_BG: u32 = 0x000000FFu32
+
+/// Vanilla Minecraft `EditBox` unfocused 1 px border (`#FFA0A0A0` ARGB).
+pub const TEXT_FIELD_BORDER: u32 = 0xA0A0A0FFu32
+
+/// Vanilla Minecraft `EditBox` focused 1 px border (`#FFFFFFFF` ARGB).
+pub const TEXT_FIELD_BORDER_FOCUSED: u32 = 0xFFFFFFFFu32
+
+/// JEI inventory-highlight mode active golden-yellow 1 px border (`#FFFFFF55` ARGB).
+pub const TEXT_FIELD_BORDER_HIGHLIGHT: u32 = 0xFFFF55FFu32
+
+priv const TEXT_FIELD_DEFAULT_INK: u32 = 0xE0E0E0FFu32
+priv const TEXT_FIELD_PLACEHOLDER_INK: u32 = 0x707070FFu32
+
 /// Single pooled `input.TextEditController` slot keyed by qualified widget ID.
 pub struct TextFieldEntry {
     /// Qualified widget identifier (`"mod:<owner>/<id>"` or `"<id>"`).
@@ -17,6 +39,16 @@ pub struct TextFieldEntry {
     pub controller: input.TextEditController
     /// Monotonic pool access tick when this entry was last used.
     pub last_used_tick: u64
+    /// When `true`, draws the golden-yellow `#FFFFFF55` JEI inventory-highlight border.
+    pub highlight: bool
+    /// Focused frame counter driving the blinking underscore/pipe caret.
+    pub blink_frames: u32
+    /// Submitted history entries (oldest first, bounded by `MAX_TEXT_FIELD_HISTORY`).
+    pub history: Vec<str>
+    /// Active history browsing cursor (`-1` when editing the live draft).
+    pub history_index: i64
+    /// Live draft saved when entering history browsing via `Up`.
+    pub history_draft: str
 }
 
 /// Bounded LRU pool of `input.TextEditController` instances keyed by qualified widget ID.
@@ -55,6 +87,10 @@ pub struct TextFieldEvent {
     pub cursor: u64
     /// Ordered selection byte range `(start, end)` in `text` (`start == end` when empty).
     pub selection: (u64, u64)
+    /// `true` when a right-click cleared non-empty text on this frame.
+    pub cleared: bool = false
+    /// History navigation direction pressed on this frame (`-1` Up/older, `1` Down/newer, `0` none).
+    pub history_dir: i8 = 0i8
 }
 
 /// Creates an empty `UiTextFieldState` pool with zero initial heap allocations.
@@ -182,6 +218,11 @@ priv fn tf_ensure_entry(mut st: UiTextFieldState, full_id: str, max_chars: u32) 
         id: full_id.clone()
         controller: input.TextEditController.with_limits(max_bytes, max_chars, true)
         last_used_tick: now
+        highlight: false
+        blink_frames: 0u32
+        history: Vec.new<str>()
+        history_index: -1i64
+        history_draft: ""
     }
     if st.entries.len() < MAX_TEXT_FIELDS {
         let idx: u64 = st.entries.len()
@@ -211,6 +252,73 @@ priv fn tf_ensure_entry(mut st: UiTextFieldState, full_id: str, max_chars: u32) 
 pub fn text_field_text(ctx: UiContext, id: str) -> str {
     let full_id: str = qualify_id(ctx.owner_mod, id)
     UiTextFieldState.get_text(ctx.text_fields, full_id)
+}
+
+/// Enables or disables the golden-yellow JEI inventory-highlight border (`#FFFFFF55`)
+/// for pooled text field `id` (qualified with `ctx.owner_mod`).
+pub fn text_field_set_highlight(mut ctx: UiContext, id: str, active: bool) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, input.TEXT_EDIT_DEFAULT_MAX_CHARS)
+    ctx.text_fields.entries[idx].highlight = active
+}
+
+/// Returns `true` when the golden-yellow JEI inventory-highlight border is active
+/// for pooled text field `id` (qualified with `ctx.owner_mod`).
+pub fn text_field_is_highlighted(ctx: UiContext, id: str) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    match tf_map_get(ctx.text_fields.index, full_id) {
+        .Some(idx) => if idx < ctx.text_fields.entries.len() { ctx.text_fields.entries[idx].highlight } else { false },
+        .None => false,
+    }
+}
+
+priv fn tf_entry_push_history(mut entry: TextFieldEntry, value: str) {
+    if value.len() == 0u64 {
+        return
+    }
+    let n: u64 = entry.history.len()
+    if n > 0u64 && entry.history[n - 1u64] == value {
+        return
+    }
+    if n >= MAX_TEXT_FIELD_HISTORY {
+        let next: Vec<str> = Vec.with_capacity<str>(MAX_TEXT_FIELD_HISTORY)
+        let i: u64 = 1u64
+        while i < n {
+            next.push(entry.history[i].clone())
+            i += 1u64
+        }
+        next.push(value.clone())
+        entry.history = move next
+    } else {
+        entry.history.push(value.clone())
+    }
+    entry.history_index = -1i64
+    entry.history_draft = ""
+}
+
+/// Appends a non-empty entry to the Up/Down history buffer for pooled text field `id`
+/// (deduplicating consecutive identical entries and capping at `MAX_TEXT_FIELD_HISTORY`).
+pub fn text_field_push_history(mut ctx: UiContext, id: str, value: str) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let idx: u64 = tf_ensure_entry(mut ctx.text_fields, full_id, input.TEXT_EDIT_DEFAULT_MAX_CHARS)
+    tf_entry_push_history(mut ctx.text_fields.entries[idx], value)
+}
+
+priv fn tf_blink_is_on(blink_frames: u32) -> bool {
+    (blink_frames / TEXT_FIELD_BLINK_HALF_PERIOD) % 2u32 == 0u32
+}
+
+/// Returns `true` when the blinking caret of pooled text field `id` is currently in
+/// its visible phase (and the field holds keyboard focus).
+pub fn text_field_caret_visible(ctx: UiContext, id: str) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if full_id.len() == 0u64 || ctx.focused_id != full_id {
+        return false
+    }
+    match tf_map_get(ctx.text_fields.index, full_id) {
+        .Some(idx) => if idx < ctx.text_fields.entries.len() { tf_blink_is_on(ctx.text_fields.entries[idx].blink_frames) } else { false },
+        .None => false,
+    }
 }
 
 /// Sets the UTF-8 text of pooled field `id` (qualified with `ctx.owner_mod`), using
@@ -323,14 +431,18 @@ priv fn tf_measure_prefix_px(ctx: UiContext, s: str, byte_end: u64, scale: f32) 
     measure_text_ctx(ctx, prefix, scale)
 }
 
-/// Draws and updates a persistent single-line text field keyed by qualified `id` inside `r`.
+/// Draws and updates a persistent single-line Minecraft `EditBox` text field keyed by
+/// qualified `id` inside `r`.
 ///
-/// Renders a sharp `0px` Minecraft-native recessed inset well (`inset_well`) with crisp
-/// hover/focus 1-texel border, clipped horizontal scrolling, selection highlight quad,
-/// and 1-texel caret quad. Processes `char_queue` Unicode input, `key_queue` editing and
-/// navigation shortcuts (`Left`, `Right`, `Home`, `End`, `Ctrl` word jump, `Backspace`,
-/// `Delete`, `Ctrl+A/C/X/V/Z/Y`, `Enter`, `Escape`), and queued synthetic agent text
-/// overrides while leaving unrelated keys in `key_queue` untouched.
+/// Renders a sharp `0 px` recessed black interior (`#FF000000`) with a 1 px `#FFA0A0A0`
+/// border (white `#FFFFFFFF` when focused, or golden-yellow `#FFFFFF55` when JEI
+/// inventory-highlight mode is active via `text_field_set_highlight` or
+/// `draw_text_field_styled`), clipped horizontal scrolling, selection highlight quad, and
+/// a blinking underscore (at end of text) / pipe (mid-text) caret. Supports right-click
+/// clear, `char_queue` Unicode input, `key_queue` editing/navigation (`Left`, `Right`,
+/// `Home`, `End`, `Ctrl` word jump, `Backspace`, `Delete`, `Ctrl+A/C/X/V/Z/Y`, `Enter`,
+/// `Escape`), `Up`/`Down` history cycling, and queued synthetic agent text overrides
+/// while leaving unrelated keys in `key_queue` untouched.
 pub fn draw_text_field(
     mut ctx: UiContext,
     id: str,
@@ -338,15 +450,42 @@ pub fn draw_text_field(
     placeholder: str,
     max_chars: u32,
 ) -> TextFieldEvent {
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, false)
+}
+
+/// Variant of `draw_text_field` that activates the golden-yellow `#FFFFFF55` JEI
+/// inventory-highlight border whenever `highlight` is `true` (or when persisted via
+/// `text_field_set_highlight`).
+pub fn draw_text_field_styled(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    highlight: bool,
+) -> TextFieldEvent {
+    draw_text_field_impl(mut ctx, id, r, placeholder, max_chars, highlight)
+}
+
+priv fn draw_text_field_impl(
+    mut ctx: UiContext,
+    id: str,
+    r: marrow.Rect,
+    placeholder: str,
+    max_chars: u32,
+    highlight_arg: bool,
+) -> TextFieldEvent {
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let has_id: bool = full_id.len() > 0u64
+    let was_focused: bool = has_id && ctx.focused_id == full_id
     let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click_raw(mut ctx, full_id)
-    if clicked && has_id {
+    let right_clicked: bool = hovered && ctx.mouse_right_clicked
+    if (clicked || right_clicked) && has_id {
         ctx.focused_id = full_id.clone()
     } else if ctx.mouse_clicked && !hovered && has_id && ctx.focused_id == full_id {
         ctx.focused_id = ""
@@ -356,8 +495,25 @@ pub fn draw_text_field(
     let changed: bool = false
     let submitted: bool = false
     let cancelled: bool = false
+    let cleared: bool = false
+    let history_dir: i8 = 0i8
+    let history_browsed: bool = false
+    let reset_blink: bool = (has_id && ctx.focused_id == full_id) && !was_focused
     let paste_requested: bool = false
     let clipboard_write: Option<str> = .None
+
+    if right_clicked {
+        let prev_rc: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+        if prev_rc.len() > 0u64 {
+            input.TextEditController.set_text(mut ctx.text_fields.entries[idx].controller, "")
+            ctx.text_fields.entries[idx].controller.scroll_x_px = 0i32
+            changed = true
+            cleared = true
+        }
+        ctx.text_fields.entries[idx].history_index = -1i64
+        ctx.text_fields.entries[idx].history_draft = ""
+        reset_blink = true
+    }
 
     if consume_text_raw(mut ctx, full_id) is .Some(ov) {
         if has_id {
@@ -369,6 +525,9 @@ pub fn draw_text_field(
         if after != prev {
             changed = true
         }
+        ctx.text_fields.entries[idx].history_index = -1i64
+        ctx.text_fields.entries[idx].history_draft = ""
+        reset_blink = true
     } else if has_id && ctx.focused_id == full_id {
         let mods: u8 = tf_current_mods(ctx)
         let clip_in: str = ctx.text_fields.clipboard.clone()
@@ -382,6 +541,7 @@ pub fn draw_text_field(
             ctx.char_queue[ci] = 0u32
             if !blurred {
                 if cp == 0x08u32 {
+                    reset_blink = true
                     match input.TextEditController.on_key(mut ctx.text_fields.entries[idx].controller, input.KEY_BACKSPACE, mods) {
                         .Changed => { changed = true },
                         .None => {},
@@ -392,6 +552,8 @@ pub fn draw_text_field(
                         .RequestPaste => {},
                     }
                 } else if cp == 0x0Au32 || cp == 0x0Du32 {
+                    let sub_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                    tf_entry_push_history(mut ctx.text_fields.entries[idx], sub_txt)
                     submitted = true
                     blurred = true
                 } else if cp == 0x1Bu32 {
@@ -399,6 +561,7 @@ pub fn draw_text_field(
                     blurred = true
                 } else if input.TextEditController.on_char(mut ctx.text_fields.entries[idx].controller, cp) {
                     changed = true
+                    reset_blink = true
                 }
             }
             ci += 1u64
@@ -409,12 +572,60 @@ pub fn draw_text_field(
         let kn: u64 = if raw_kn > MAX_KEY_QUEUE { MAX_KEY_QUEUE } else { raw_kn }
         let write_k: u64 = 0u64
         let ki: u64 = 0u64
+        let no_nav_mods: bool = (mods & (input.MOD_CTRL | input.MOD_ALT | input.MOD_SUPER)) == 0u8
         while ki < kn {
             let kc: u32 = ctx.key_queue[ki]
             ctx.key_queue[ki] = 0u32
             let handled: bool = false
-            if !blurred && tf_is_edit_key(kc, mods) {
+            if !blurred && no_nav_mods && (kc == input.KEY_UP || kc == input.KEY_DOWN) {
                 handled = true
+                reset_blink = true
+                let hlen: u64 = ctx.text_fields.entries[idx].history.len()
+                let cur_h: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                if kc == input.KEY_UP {
+                    history_dir = -1i8
+                    if hlen > 0u64 {
+                        let hi: i64 = ctx.text_fields.entries[idx].history_index
+                        let next_hi: i64 = if hi < 0i64 {
+                            ctx.text_fields.entries[idx].history_draft = cur_h.clone()
+                            (hlen - 1u64).to_i64()
+                        } else if hi > 0i64 {
+                            hi - 1i64
+                        } else {
+                            0i64
+                        }
+                        ctx.text_fields.entries[idx].history_index = next_hi
+                        let val: str = ctx.text_fields.entries[idx].history[next_hi.to_u64()].clone()
+                        input.TextEditController.set_text(mut ctx.text_fields.entries[idx].controller, val)
+                        if input.TextEditController.text(ctx.text_fields.entries[idx].controller) != cur_h {
+                            changed = true
+                        }
+                        history_browsed = true
+                    }
+                } else {
+                    history_dir = 1i8
+                    let hi: i64 = ctx.text_fields.entries[idx].history_index
+                    if hi >= 0i64 {
+                        let next_hi: i64 = hi + 1i64
+                        if next_hi.to_u64() < hlen {
+                            ctx.text_fields.entries[idx].history_index = next_hi
+                            let val: str = ctx.text_fields.entries[idx].history[next_hi.to_u64()].clone()
+                            input.TextEditController.set_text(mut ctx.text_fields.entries[idx].controller, val)
+                        } else {
+                            ctx.text_fields.entries[idx].history_index = -1i64
+                            let draft: str = ctx.text_fields.entries[idx].history_draft.clone()
+                            ctx.text_fields.entries[idx].history_draft = ""
+                            input.TextEditController.set_text(mut ctx.text_fields.entries[idx].controller, draft)
+                        }
+                        if input.TextEditController.text(ctx.text_fields.entries[idx].controller) != cur_h {
+                            changed = true
+                        }
+                        history_browsed = true
+                    }
+                }
+            } else if !blurred && tf_is_edit_key(kc, mods) {
+                handled = true
+                reset_blink = true
                 let act: input.TextEditAction = input.TextEditController.on_key(
                     mut ctx.text_fields.entries[idx].controller,
                     kc,
@@ -426,6 +637,8 @@ pub fn draw_text_field(
                         changed = true
                     },
                     .Submit => {
+                        let sub_txt: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
+                        tf_entry_push_history(mut ctx.text_fields.entries[idx], sub_txt)
                         submitted = true
                         blurred = true
                     },
@@ -460,6 +673,10 @@ pub fn draw_text_field(
         }
         ctx.key_count = write_k.to_u8()
 
+        if changed && !history_browsed && !submitted {
+            ctx.text_fields.entries[idx].history_index = -1i64
+            ctx.text_fields.entries[idx].history_draft = ""
+        }
         if blurred {
             ctx.focused_id = ""
         }
@@ -470,24 +687,44 @@ pub fn draw_text_field(
     }
 
     let focused: bool = has_id && ctx.focused_id == full_id
+    if focused {
+        if reset_blink {
+            ctx.text_fields.entries[idx].blink_frames = 0u32
+        } else {
+            let period: u32 = TEXT_FIELD_BLINK_HALF_PERIOD * 2u32
+            ctx.text_fields.entries[idx].blink_frames = (ctx.text_fields.entries[idx].blink_frames + 1u32) % period
+        }
+    } else {
+        ctx.text_fields.entries[idx].blink_frames = 0u32
+    }
+    let caret_on: bool = focused && tf_blink_is_on(ctx.text_fields.entries[idx].blink_frames)
+
     let cur_text: str = input.TextEditController.text(ctx.text_fields.entries[idx].controller)
     let cursor: u64 = ctx.text_fields.entries[idx].controller.cursor
     let (sel_lo, sel_hi): (u64, u64) = input.TextEditController.selection_range(ctx.text_fields.entries[idx].controller)
     let scroll_x_px: i32 = ctx.text_fields.entries[idx].controller.scroll_x_px
+    let is_highlighted: bool = highlight_arg || ctx.text_fields.entries[idx].highlight
 
     let tok: theme.ThemeTokens = ctx.active_tokens
+    let dark: bool = theme_is_dark(tok)
     let s: f32 = ui_scale(ctx)
     let bw: u8 = clamp_border_u8(s)
 
     if sr.w > 0.0f32 && sr.h > 0.0f32 {
-        inset_well(mut ctx, sr)
-        if focused {
-            rect_border(mut ctx, sr, tok.border_focus, 0u8, bw)
-        } else if hovered {
-            rect_border(mut ctx, sr, tok.slot_bevel_light, 0u8, bw)
+        rect_fill(mut ctx, sr, TEXT_FIELD_BG, 0u8)
+        let border_col: u32 = if is_highlighted {
+            TEXT_FIELD_BORDER_HIGHLIGHT
+        } else if theme_is_high_contrast(tok) && focused {
+            tok.border_focus
+        } else if focused {
+            TEXT_FIELD_BORDER_FOCUSED
+        } else {
+            TEXT_FIELD_BORDER
         }
+        rect_border(mut ctx, sr, border_col, 0u8, bw)
     }
 
+    let text_col: u32 = if dark { tok.text_primary } else { TEXT_FIELD_DEFAULT_INK }
     let inner: marrow.Rect = marrow.Rect {
         x: sr.x + s * 2.0f32
         y: sr.y + s
@@ -533,26 +770,37 @@ pub fn draw_text_field(
         }
 
         if cur_text.len() > 0u64 {
-            draw_text_themed(mut ctx, cur_text, draw_x, ty, s, tok.text_primary)
+            draw_text_shadow(mut ctx, cur_text, draw_x, ty, s, text_col)
         } else if placeholder.len() > 0u64 && !focused {
             let shown_ph: str = truncate_text_ctx(ctx, placeholder, avail_w, s)
             if shown_ph.len() > 0u64 {
-                draw_text_themed(mut ctx, shown_ph, tx_base, ty, s, tok.text_muted)
+                draw_text_shadow(mut ctx, shown_ph, tx_base, ty, s, TEXT_FIELD_PLACEHOLDER_INK)
             }
         }
 
-        if focused && avail_w >= s {
+        if caret_on && avail_w >= s {
             let max_cx: f32 = inner.x + inner.w - s
             let raw_cx: f32 = snap_px(draw_x + caret_w)
             let caret_x: f32 = math.clamp_f32(raw_cx, inner.x, max_f32(max_cx, inner.x))
-            let caret_h: f32 = min_f32(FONT_CAP_H * s + s * 2.0f32, inner.h)
-            let caret_y: f32 = math.clamp_f32(ty - s, inner.y, inner.y + inner.h - caret_h)
-            rect_fill(
-                mut ctx,
-                marrow.Rect { x: caret_x, y: caret_y, w: s, h: caret_h },
-                tok.text_primary,
-                0u8,
-            )
+            if cursor == cur_text.len() {
+                let uw: f32 = min_f32(5.0f32 * s, max_f32(inner.x + inner.w - caret_x, s))
+                let uy: f32 = math.clamp_f32(snap_px(ty + FONT_CAP_H * s), inner.y, max_f32(inner.y, inner.y + inner.h - s))
+                rect_fill(
+                    mut ctx,
+                    marrow.Rect { x: caret_x, y: uy, w: uw, h: s },
+                    text_col,
+                    0u8,
+                )
+            } else {
+                let caret_h: f32 = min_f32(FONT_CAP_H * s + s * 2.0f32, inner.h)
+                let caret_y: f32 = math.clamp_f32(ty - s, inner.y, inner.y + inner.h - caret_h)
+                rect_fill(
+                    mut ctx,
+                    marrow.Rect { x: caret_x, y: caret_y, w: s, h: caret_h },
+                    text_col,
+                    0u8,
+                )
+            }
         }
         pop_clip(mut ctx)
     }
@@ -569,5 +817,7 @@ pub fn draw_text_field(
         clipboard_write: move clipboard_write
         cursor: cursor
         selection: (sel_lo, sel_hi)
+        cleared: cleared
+        history_dir: history_dir
     }
 }

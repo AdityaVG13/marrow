@@ -722,3 +722,491 @@ pub fn layout_dag(
         had_cycle: had_cycle
     }
 }
+
+/// Default logical node width in pixels for the JEI `T` recipe-tree modal.
+pub const DAG_MODAL_NODE_W: f32 = 96.0f32
+
+/// Default logical node height in pixels for the JEI `T` recipe-tree modal.
+pub const DAG_MODAL_NODE_H: f32 = 34.0f32
+
+/// Default horizontal gap in logical pixels between sibling DAG modal nodes.
+pub const DAG_MODAL_H_GAP: f32 = 18.0f32
+
+/// Default vertical gap in logical pixels between layered DAG modal tiers.
+pub const DAG_MODAL_V_GAP: f32 = 24.0f32
+
+/// Default maximum number of distinct item nodes expanded in a recipe dependency tree.
+pub const DAG_MODAL_MAX_NODES: u32 = 256u32
+
+/// Complete laid-out data bundle driving `render_dag_modal` and `JeiRuntimeState.dag_*`.
+pub struct DagModalData {
+    /// Configured modal view state (`visible = true` when non-empty, `false` when empty).
+    pub view: JeiDagView
+    /// Positioned node tiles produced by `layout_dag`.
+    pub nodes: Vec<DagPos>
+    /// Directed dependency edges (`product -> ingredient`, with `reversed` set on broken back-edges).
+    pub edges: Vec<JeiDagEdge>
+    /// Bounding width enclosing all placed nodes, in whole pixels.
+    pub total_w: f32
+    /// Bounding height enclosing all placed nodes, in whole pixels.
+    pub total_h: f32
+    /// Total number of assigned layers (`0` when empty).
+    pub layer_count: u32
+    /// `true` when at least one dependency cycle was detected and broken.
+    pub had_cycle: bool
+}
+
+priv fn dl_empty_modal_data() -> DagModalData {
+    let v: JeiDagView = JeiDagView.new()
+    v.visible = false
+    DagModalData {
+        view: move v,
+        nodes: Vec.new<DagPos>(),
+        edges: Vec.new<JeiDagEdge>(),
+        total_w: 0.0f32,
+        total_h: 0.0f32,
+        layer_count: 0u32,
+        had_cycle: false,
+    }
+}
+
+priv fn dl_item_label(catalog: JeiCatalog, key: u64) -> str {
+    if key == 0u64 {
+        return "Empty"
+    }
+    if JeiCatalog.find_by_key(catalog, key) is .Some(ci) {
+        let cu: u64 = ci.to_u64()
+        if cu < catalog.entries.len() && catalog.entries[cu].name.len() > 0u64 {
+            return catalog.entries[cu].name.clone()
+        }
+    }
+    let hex: str = std.text.fmt_hex_u64(key, 16u64)
+    "item:${hex}"
+}
+
+priv fn dl_find_key_node(keys: [u64], key: u64) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dl_pick_producer(
+    recipes: craft.RecipeIndex,
+    favorites: FavoriteRecipes,
+    key: u64,
+    forced_id: u32,
+) -> Option<u32> {
+    if forced_id != 0u32 {
+        let rn: u64 = recipes.recipes.len()
+        let i: u64 = 0u64
+        while i < rn {
+            if recipes.recipes[i].id == forced_id {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+    }
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(recipes, key)
+    if lo >= hi {
+        return .None
+    }
+    if FavoriteRecipes.get(favorites, key) is .Some(fav_id) {
+        let j: u32 = lo
+        while j < hi {
+            let ri: u32 = recipes.out_recipes[j.to_u64()]
+            if ri.to_u64() < recipes.recipes.len() && recipes.recipes[ri.to_u64()].id == fav_id {
+                return .Some(ri)
+            }
+            j += 1u32
+        }
+    }
+    .Some(recipes.out_recipes[lo.to_u64()])
+}
+
+priv fn dl_finalize_modal_data(
+    node_keys: [u64],
+    node_runs: [i64],
+    node_missing: [i64],
+    raw_edges: [(u32, u32)],
+    catalog: JeiCatalog,
+    root_label: str,
+    total_steps: u32,
+    total_energy_fe: i64,
+    extra_cycle: bool,
+    top_down: bool,
+) -> DagModalData {
+    let n: u64 = node_keys.len()
+    if n == 0u64 {
+        return dl_empty_modal_data()
+    }
+    let nodes_in: Vec<DagNodeIn> = Vec.with_capacity<DagNodeIn>(n)
+    let i: u64 = 0u64
+    while i < n {
+        nodes_in.push(DagNodeIn {
+            id: (i + 1u64).to_u32(),
+            width: DAG_MODAL_NODE_W,
+            height: DAG_MODAL_NODE_H,
+        })
+        i += 1u64
+    }
+    let edges_in: Vec<DagEdgeIn> = Vec.with_capacity<DagEdgeIn>(raw_edges.len())
+    let ei: u64 = 0u64
+    while ei < raw_edges.len() {
+        let (su, dv): (u32, u32) = raw_edges[ei]
+        edges_in.push(DagEdgeIn {
+            src: su + 1u32,
+            dst: dv + 1u32,
+        })
+        ei += 1u64
+    }
+    let laid: DagLayoutOut = layout_dag(nodes_in.view_of(), edges_in.view_of(), DAG_MODAL_H_GAP, DAG_MODAL_V_GAP, top_down)
+    let had_cycle: bool = laid.had_cycle || extra_cycle
+    let node_cycled: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let out_edges: Vec<JeiDagEdge> = Vec.with_capacity<JeiDagEdge>(raw_edges.len())
+    ei = 0u64
+    while ei < raw_edges.len() {
+        let (su, dv): (u32, u32) = raw_edges[ei]
+        let rev: bool = if su == dv {
+            true
+        } else {
+            laid.nodes[su.to_u64()].layer > laid.nodes[dv.to_u64()].layer
+        }
+        if rev {
+            had_cycle = true
+            node_cycled[su.to_u64()] = 1u8
+            node_cycled[dv.to_u64()] = 1u8
+        }
+        out_edges.push(JeiDagEdge {
+            src: su + 1u32,
+            dst: dv + 1u32,
+            reversed: rev,
+        })
+        ei += 1u64
+    }
+
+    let missing_total: i64 = 0i64
+    let out_nodes: Vec<DagPos> = Vec.with_capacity<DagPos>(n)
+    i = 0u64
+    while i < n {
+        let p: DagNodePos = laid.nodes[i]
+        let miss: i64 = node_missing[i]
+        if miss > 0i64 {
+            missing_total = resource.sat_add_i64(missing_total, miss)
+        }
+        out_nodes.push(DagPos {
+            id: p.id,
+            layer: p.layer,
+            order: p.order,
+            x: p.x,
+            y: p.y,
+            w: p.w,
+            h: p.h,
+            item_key: node_keys[i],
+            label: dl_item_label(catalog, node_keys[i]),
+            runs: node_runs[i],
+            missing: miss,
+            has_cycle: node_cycled[i] != 0u8,
+        })
+        i += 1u64
+    }
+
+    let v: JeiDagView = JeiDagView.new()
+    v.visible = true
+    v.title = if root_label.len() > 0u64 { "Recipe Tree: ${root_label}" } else { "Recipe Tree" }
+    v.total_steps = if total_steps > 0u32 { total_steps } else { n.to_u32() }
+    v.total_energy_fe = total_energy_fe
+    v.missing_total = missing_total
+    v.had_cycle = had_cycle
+
+    DagModalData {
+        view: move v,
+        nodes: move out_nodes,
+        edges: move out_edges,
+        total_w: laid.total_w,
+        total_h: laid.total_h,
+        layer_count: laid.layer_count,
+        had_cycle: had_cycle,
+    }
+}
+
+/// Converts a solved `CalcResult` into a laid-out `DagModalData` bundle for `render_dag_modal`.
+///
+/// Edges run from dependent product (`layer 0` at the top when `top_down == true`) toward its
+/// consumed ingredients. Returns a hidden empty bundle when `calc` has no steps and `root_key == 0`.
+pub fn build_dag_modal_from_calc(
+    calc: CalcResult,
+    root_key: u64,
+    catalog: JeiCatalog,
+    top_down: bool,
+) -> DagModalData {
+    let keys: Vec<u64> = Vec.new<u64>()
+    let runs: Vec<i64> = Vec.new<i64>()
+    let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    if root_key != 0u64 {
+        keys.push(root_key)
+        runs.push(0i64)
+    }
+    let sn: u64 = calc.plan.steps.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let step: craft.CraftStep = calc.plan.steps[si]
+        if step.output_key != 0u64 {
+            let dst_idx: u32 = match dl_find_key_node(keys.view_of(), step.output_key) {
+                .Some(id) => id
+                .None => {
+                    let nid: u32 = keys.len().to_u32()
+                    keys.push(step.output_key)
+                    runs.push(0i64)
+                    nid
+                }
+            }
+            runs[dst_idx.to_u64()] = resource.sat_add_i64(runs[dst_idx.to_u64()], step.count)
+            let ilo: u64 = step.in_off.to_u64()
+            let ihi: u64 = ilo + step.in_len.to_u64()
+            let ii: u64 = ilo
+            while ii < ihi && ii < calc.plan.step_inputs.len() {
+                let (ik, ic): (u64, i64) = calc.plan.step_inputs[ii]
+                if ik != 0u64 && ic > 0i64 {
+                    let in_idx: u32 = match dl_find_key_node(keys.view_of(), ik) {
+                        .Some(id) => id
+                        .None => {
+                            let nid: u32 = keys.len().to_u32()
+                            keys.push(ik)
+                            runs.push(0i64)
+                            nid
+                        }
+                    }
+                    edges.push((dst_idx, in_idx))
+                }
+                ii += 1u64
+            }
+        }
+        si += 1u64
+    }
+    let n: u64 = keys.len()
+    if n == 0u64 {
+        return dl_empty_modal_data()
+    }
+    let missing: Vec<i64> = Vec.with_capacity<i64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if runs[i] == 0i64 {
+            runs[i] = 1i64
+        }
+        missing.push(CalcResult.missing_of(calc, keys[i]))
+        i += 1u64
+    }
+    let rlabel: str = if root_key != 0u64 { dl_item_label(catalog, root_key) } else { dl_item_label(catalog, keys[0u64]) }
+    let extra_cyc: bool = calc.plan.err_code == craft.CRAFT_ERR_CYCLE
+    dl_finalize_modal_data(
+        keys.view_of(),
+        runs.view_of(),
+        missing.view_of(),
+        edges.view_of(),
+        catalog,
+        rlabel,
+        calc.step_count,
+        calc.plan.total_energy,
+        extra_cyc,
+        top_down,
+    )
+}
+
+/// Builds a full layered dependency tree `DagModalData` for any recipe (or `root_key`), even when
+/// stock is empty or the recipe graph contains cycles.
+///
+/// Expands the graph iteratively via BFS (capped at `max_nodes`, defaulting to `DAG_MODAL_MAX_NODES`),
+/// deduplicating shared sub-ingredients (diamond DAGs), honoring `favorites` for intermediate recipes,
+/// annotating per-node deficits via `compute_calc`, and laying out coordinates via `layout_dag`.
+pub fn build_recipe_dag_modal(
+    root_recipe_id: u32,
+    root_key_in: u64,
+    multiplier: i64,
+    catalog: JeiCatalog,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    favorites: FavoriteRecipes,
+    stock_sources: [resource.StorageLedger],
+    max_nodes: u32,
+    top_down: bool,
+) -> DagModalData {
+    let cap_u64: u64 = if max_nodes == 0u32 { DAG_MODAL_MAX_NODES.to_u64() } else { max_nodes.to_u64() }
+    let root_key: u64 = root_key_in
+    if root_key == 0u64 && root_recipe_id != 0u32 {
+        if craft.RecipeIndex.find_by_id(recipes, root_recipe_id) is .Some(ri) {
+            let def: craft.RecipeDef = recipes.recipes[ri.to_u64()]
+            if def.out_len > 0u16 && def.out_off.to_u64() < recipes.outputs.len() {
+                root_key = recipes.outputs[def.out_off.to_u64()].key
+            }
+        }
+    }
+    if root_key == 0u64 {
+        return dl_empty_modal_data()
+    }
+    let mul: i64 = if multiplier < 1i64 { 1i64 } else { multiplier }
+    let calc: CalcResult = compute_calc(
+        CalcPin { recipe_id: root_recipe_id, output_key: root_key, multiplier: mul },
+        recipes,
+        tags,
+        stock_sources,
+        CALC_DEFAULT_MAX_STEPS,
+    )
+
+    let keys: Vec<u64> = Vec.new<u64>()
+    let runs: Vec<i64> = Vec.new<i64>()
+    let expanded: Vec<u8> = Vec.new<u8>()
+    let edges: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let queue: Vec<u32> = Vec.new<u32>()
+
+    keys.push(root_key)
+    runs.push(mul)
+    expanded.push(0u8)
+    queue.push(0u32)
+
+    let bfs_cycle: bool = false
+    let step_count: u32 = 0u32
+    let energy_sum: i64 = 0i64
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur_id: u32 = queue[head]
+        head += 1u64
+        let cu: u64 = cur_id.to_u64()
+        if expanded[cu] != 0u8 {
+            continue
+        }
+        expanded[cu] = 1u8
+        let forced: u32 = if cur_id == 0u32 { root_recipe_id } else { 0u32 }
+        if dl_pick_producer(recipes, favorites, keys[cu], forced) is .Some(ridx) {
+            let def: craft.RecipeDef = recipes.recipes[ridx.to_u64()]
+            step_count += 1u32
+            if def.energy_cost > 0i64 {
+                energy_sum = resource.sat_add_i64(energy_sum, plan_batch_multiplier(def.energy_cost, runs[cu]))
+            }
+            let ilo: u64 = def.in_off.to_u64()
+            let ihi: u64 = ilo + def.in_len.to_u64()
+            let ii: u64 = ilo
+            while ii < ihi && ii < recipes.ingredients.len() {
+                let ing: craft.Ingredient = recipes.ingredients[ii]
+                if ing.count > 0i64 && ing.key_or_tag != 0u64 {
+                    let ik: u64 = if ing.is_tag {
+                        let (tlo, thi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
+                        if tlo < thi { craft.TagStore.member_at(tags, tlo) } else { ing.key_or_tag }
+                    } else {
+                        ing.key_or_tag
+                    }
+                    let req_amt: i64 = if ing.reusable { ing.count } else { plan_batch_multiplier(ing.count, runs[cu]) }
+                    match dl_find_key_node(keys.view_of(), ik) {
+                        .Some(existing_id) => {
+                            if existing_id == cur_id {
+                                bfs_cycle = true
+                            }
+                            if expanded[existing_id.to_u64()] == 0u8 {
+                                runs[existing_id.to_u64()] = resource.sat_add_i64(runs[existing_id.to_u64()], req_amt)
+                            }
+                            edges.push((cur_id, existing_id))
+                        }
+                        .None => {
+                            if keys.len() < cap_u64 {
+                                let nid: u32 = keys.len().to_u32()
+                                keys.push(ik)
+                                runs.push(req_amt)
+                                expanded.push(0u8)
+                                queue.push(nid)
+                                edges.push((cur_id, nid))
+                            }
+                        }
+                    }
+                }
+                ii += 1u64
+            }
+        }
+    }
+
+    let n: u64 = keys.len()
+    let missing: Vec<i64> = Vec.with_capacity<i64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        missing.push(CalcResult.missing_of(calc, keys[i]))
+        i += 1u64
+    }
+    let eff_energy: i64 = if calc.plan.total_energy > 0i64 { calc.plan.total_energy } else { energy_sum }
+    let eff_steps: u32 = if calc.step_count > 0u32 { calc.step_count } else { step_count }
+    let rlabel: str = dl_item_label(catalog, root_key)
+    let extra_cyc: bool = bfs_cycle || calc.plan.err_code == craft.CRAFT_ERR_CYCLE
+    dl_finalize_modal_data(
+        keys.view_of(),
+        runs.view_of(),
+        missing.view_of(),
+        edges.view_of(),
+        catalog,
+        rlabel,
+        eff_steps,
+        eff_energy,
+        extra_cyc,
+        top_down,
+    )
+}
+
+/// Builds and loads the `T` recipe-tree DAG modal into `st` (`dag_modal`, `dag_nodes`, `dag_edges`)
+/// for `(recipe_id, output_key)` at `multiplier`. Returns `true` when the modal opened.
+pub fn jei_open_dag_modal_for_recipe(
+    mut st: JeiRuntimeState,
+    recipe_id: u32,
+    output_key: u64,
+    multiplier: i64,
+    stock_sources: [resource.StorageLedger],
+) -> bool {
+    let data: DagModalData = build_recipe_dag_modal(
+        recipe_id,
+        output_key,
+        multiplier,
+        st.catalog,
+        st.recipes,
+        st.tags,
+        st.favorites,
+        stock_sources,
+        DAG_MODAL_MAX_NODES,
+        true,
+    )
+    let vis: bool = data.view.visible
+    st.dag_modal = move data.view
+    st.dag_nodes = move data.nodes
+    st.dag_edges = move data.edges
+    vis
+}
+
+/// Opens the `T` recipe-tree DAG modal for the recipe currently displayed in `st.state.active_modal`.
+/// Returns `true` when an active recipe was found and the modal opened.
+pub fn jei_open_dag_modal_for_active(
+    mut st: JeiRuntimeState,
+    stock_sources: [resource.StorageLedger],
+) -> bool {
+    let rid: u32 = 0u32
+    let out_key: u64 = 0u64
+    let found: bool = false
+    if st.state.active_modal is .Some(v) {
+        let pu: u64 = st.state.recipe_page.to_u64()
+        if pu < v.recipe_ids.len() {
+            let ri: u64 = v.recipe_ids[pu].to_u64()
+            if ri < st.recipes.recipes.len() {
+                let def: craft.RecipeDef = st.recipes.recipes[ri]
+                rid = def.id
+                out_key = if def.out_len > 0u16 && def.out_off.to_u64() < st.recipes.outputs.len() {
+                    st.recipes.outputs[def.out_off.to_u64()].key
+                } else {
+                    v.target_key
+                }
+                found = out_key != 0u64
+            }
+        }
+    }
+    if !found {
+        return false
+    }
+    jei_open_dag_modal_for_recipe(mut st, rid, out_key, 1i64, stock_sources)
+}

@@ -274,3 +274,348 @@ pub fn emit_chunk_grid_lines(
 
     cur
 }
+
+// ---------------------------------------------------------------------------
+// JEI P2-3: F7 spawn surface validation and F9 multi-chunk / dimension bounds.
+// ---------------------------------------------------------------------------
+
+/// Canonical Overworld dimension identifier (`0`).
+pub const OVERLAY_DIM_OVERWORLD: i32 = 0i32
+
+/// Canonical Nether dimension identifier (`-1`).
+pub const OVERLAY_DIM_NETHER: i32 = -1i32
+
+/// Canonical End dimension identifier (`1`).
+pub const OVERLAY_DIM_END: i32 = 1i32
+
+/// Minimum packed Minecraft version code using `1.18+` height and spawn-light rules (`11800`).
+pub const OVERLAY_MC_MODERN_MIN: u32 = 11800u32
+
+/// Default surrounding chunk radius for `F9` multi-chunk pillars (`1` = `3x3` chunks).
+pub const OVERLAY_DEFAULT_CHUNK_RADIUS: i32 = 1i32
+
+/// Maximum accepted chunk radius for `F9` multi-chunk corner pillars (`8` = `17x17` chunks).
+pub const OVERLAY_MAX_CHUNK_RADIUS: i32 = 8i32
+
+/// Vertical lift applied to `F7` `X` markers sitting inside 1-layer snow (`0.125 + 0.02`).
+pub const SPAWN_SNOW1_Y_OFFSET: f32 = 0.145f32
+
+/// Simplified block-shape category used by `F7` spawn surface validation.
+@derive(Copy, Eq)
+pub enum SpawnBlockKind {
+    /// Empty passable air (`air`, `cave_air`, `void_air`).
+    Air
+    /// Full opaque solid cube supporting hostile mob spawning (for example stone or dirt).
+    SolidFull
+    /// Water fluid block (never spawnable for ground hostile mobs).
+    Water
+    /// Lava fluid block (never spawnable).
+    Lava
+    /// Bottom-half slab (non-spawnable top face).
+    BottomSlab
+    /// Top-half or double slab (full sturdy top face, spawnable).
+    TopSlab
+    /// Upright stairs (non-spawnable top face).
+    Stairs
+    /// Upside-down stairs (full sturdy top face, spawnable).
+    UpsideDownStairs
+    /// Glass or tinted/stained glass block (non-spawnable).
+    Glass
+    /// Leaf block (non-spawnable).
+    Leaves
+    /// Carpet block (non-spawnable).
+    Carpet
+    /// Fence or fence-gate/wall block (non-spawnable).
+    Fence
+    /// Bedrock block (explicitly excluded from hostile mob spawning).
+    Bedrock
+    /// Redstone wire or signal-emitting non-solid block (non-spawnable).
+    Redstone
+    /// Snow layer block carrying `1..=8` layers (`1` allowed at feet; `8` acts as solid floor).
+    SnowLayers(u8)
+    /// Invisible barrier block (non-spawnable).
+    Barrier
+    /// Regular translucent ice block (non-spawnable).
+    Ice
+    /// Any other non-full or non-spawnable block (rails, buttons, torches, scaffolding, etc.).
+    OtherNonSpawnable
+}
+
+/// Returns `true` when `mc_code` uses modern `1.18+` spawn-light (`block_light == 0`)
+/// and expanded Overworld height (`[-64, 320]`) rules.
+pub fn is_modern_spawn_rules(mc_code: u32) -> bool {
+    mc_code >= OVERLAY_MC_MODERN_MIN
+}
+
+/// Returns `true` when `below` is a sturdy, valid floor block for hostile mob spawning.
+///
+/// Rejects air, water, lava, bottom slabs, upright stairs, glass, leaves, carpet, fences,
+/// bedrock, redstone, barrier, ice, and partial (`< 8`) snow layers. Accepts full solid
+/// blocks, top slabs, upside-down stairs, and full 8-layer snow blocks.
+pub fn is_valid_spawn_floor(below: SpawnBlockKind) -> bool {
+    match below {
+        .SolidFull => true,
+        .TopSlab => true,
+        .UpsideDownStairs => true,
+        .SnowLayers(layers) => layers >= 8u8,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `feet` (`(bx, by, bz)`) is an unobstructed space a mob can spawn in.
+///
+/// Accepts `Air` and 1-layer snow (`SnowLayers(1)`). Rejects fluids, 2..=8 snow layers,
+/// carpet, redstone, and all solid/partial blocks.
+pub fn is_valid_spawn_feet(feet: SpawnBlockKind) -> bool {
+    match feet {
+        .Air => true,
+        .SnowLayers(layers) => layers == 1u8,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `head` (`(bx, by + 1, bz)`) is passable non-fluid air.
+pub fn is_valid_spawn_head(head: SpawnBlockKind) -> bool {
+    match head {
+        .Air => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `(below, feet, head)` satisfies all `F7` hostile-mob spawn surface rules.
+pub fn can_mob_spawn_at(
+    below: SpawnBlockKind,
+    feet: SpawnBlockKind,
+    head: SpawnBlockKind,
+) -> bool {
+    is_valid_spawn_floor(below) && is_valid_spawn_feet(feet) && is_valid_spawn_head(head)
+}
+
+/// Checks `content.BlockDef.flags` for basic spawnable-floor eligibility (`BLK_OPAQUE` set
+/// and none of `BLK_REPLACEABLE`, `BLK_SUB_BOX_SHAPE`, or `BLK_EMITS_REDSTONE` set).
+///
+/// Callers should still exclude named blocks such as bedrock, leaves, and glass via
+/// `SpawnBlockKind` or `classify_spawn_block_id`.
+pub fn is_spawnable_block_flags(flags: u32) -> bool {
+    let opaque: bool = (flags & content.BLK_OPAQUE) != 0u32
+    let bad_mask: u32 = content.BLK_REPLACEABLE | content.BLK_SUB_BOX_SHAPE | content.BLK_EMITS_REDSTONE
+    opaque && (flags & bad_mask) == 0u32
+}
+
+/// Classifies a canonical block identifier (for example `"minecraft:oak_slab"`) into a
+/// conservative `SpawnBlockKind`.
+///
+/// Slabs default to `BottomSlab`, stairs to `Stairs`, and `"minecraft:snow"` to
+/// `SnowLayers(1)` when block-state properties are not supplied. Zero heap allocation.
+pub fn classify_spawn_block_id(id: str) -> SpawnBlockKind {
+    let raw: [u8] = id
+    if raw.len() == 0u64 {
+        return .Air
+    }
+    if contains_ascii_ci(id, ":air") || contains_ascii_ci(id, "cave_air") || contains_ascii_ci(id, "void_air") || id == "air" {
+        return .Air
+    }
+    if contains_ascii_ci(id, "water") && !contains_ascii_ci(id, "melon") {
+        return .Water
+    }
+    if contains_ascii_ci(id, "lava") {
+        return .Lava
+    }
+    if contains_ascii_ci(id, "bedrock") {
+        return .Bedrock
+    }
+    if contains_ascii_ci(id, "barrier") {
+        return .Barrier
+    }
+    if contains_ascii_ci(id, "glass") {
+        return .Glass
+    }
+    if contains_ascii_ci(id, "leaves") {
+        return .Leaves
+    }
+    if contains_ascii_ci(id, "carpet") {
+        return .Carpet
+    }
+    if contains_ascii_ci(id, "fence") {
+        return .Fence
+    }
+    if contains_ascii_ci(id, "redstone") {
+        return .Redstone
+    }
+    if contains_ascii_ci(id, "slab") {
+        return .BottomSlab
+    }
+    if contains_ascii_ci(id, "stairs") {
+        return .Stairs
+    }
+    if contains_ascii_ci(id, "snow_block") {
+        return .SolidFull
+    }
+    if contains_ascii_ci(id, ":snow") || id == "snow" {
+        return .SnowLayers(1u8)
+    }
+    if contains_ascii_ci(id, ":ice") || id == "ice" || contains_ascii_ci(id, "frosted_ice") {
+        return .Ice
+    }
+    .SolidFull
+}
+
+/// Evaluates `SpawnRisk` after validating `(below, feet, head)` surface spawnability.
+///
+/// Returns `SpawnRisk.Safe` whenever the surface cannot spawn mobs, regardless of light level.
+/// Otherwise applies `eval_spawn_risk(block_light, sky_light, is_modern_118_plus)`.
+pub fn eval_spawn_surface_risk(
+    below: SpawnBlockKind,
+    feet: SpawnBlockKind,
+    head: SpawnBlockKind,
+    block_light: u8,
+    sky_light: u8,
+    is_modern_118_plus: bool,
+) -> SpawnRisk {
+    if !can_mob_spawn_at(below, feet, head) {
+        return .Safe
+    }
+    eval_spawn_risk(block_light, sky_light, is_modern_118_plus)
+}
+
+/// Validates surface spawnability and emits an `F7` diagonal `X` marker for `(bx, by, bz)`.
+///
+/// Raises the marker to `by + SPAWN_SNOW1_Y_OFFSET` when `feet` is `SnowLayers(1)` so it
+/// renders above the 1-layer snow sheet. Strictly zero-allocation and atomic on `out`.
+pub fn emit_spawn_surface_x_lines(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    below: SpawnBlockKind,
+    feet: SpawnBlockKind,
+    head: SpawnBlockKind,
+    block_light: u8,
+    sky_light: u8,
+    is_modern_118_plus: bool,
+    mut out: [OverlayLine],
+    off: u64,
+) -> u64 {
+    let risk: SpawnRisk = eval_spawn_surface_risk(below, feet, head, block_light, sky_light, is_modern_118_plus)
+    let rgba: u32 = spawn_risk_color(risk)
+    if rgba == 0u32 || off >= out.len() || out.len() - off < 2u64 {
+        return off
+    }
+    let lift: f32 = if feet == .SnowLayers(1u8) { SPAWN_SNOW1_Y_OFFSET } else { SPAWN_X_Y_OFFSET }
+    let bx64: i64 = bx.to_i64()
+    let bz64: i64 = bz.to_i64()
+    let x0: f32 = bx64.to_f32()
+    let x1: f32 = (bx64 + 1i64).to_f32()
+    let z0: f32 = bz64.to_f32()
+    let z1: f32 = (bz64 + 1i64).to_f32()
+    let y: f32 = by.to_i64().to_f32() + lift
+    let cur: u64 = ov_push_line(mut out, off, x0, y, z0, x1, y, z1, rgba)
+    ov_push_line(mut out, cur, x1, y, z0, x0, y, z1, rgba)
+}
+
+/// Returns dimension-accurate `[min_y, max_y]` bounds for `dim` and packed version `mc_code`.
+///
+/// Overworld (`0`) returns `(-64, 320)` on `1.18+` (`mc_code >= 11800`) and `(0, 256)` on
+/// earlier versions (`1.7.10`). Nether (`-1`) returns `(0, 128)`. End (`1`) returns `(0, 256)`.
+pub fn dimension_y_bounds(dim: i32, mc_code: u32) -> (i32, i32) {
+    if dim == OVERLAY_DIM_NETHER {
+        (0i32, 128i32)
+    } else if dim == OVERLAY_DIM_END {
+        (0i32, 256i32)
+    } else if dim == OVERLAY_DIM_OVERWORLD && is_modern_spawn_rules(mc_code) {
+        (-64i32, 320i32)
+    } else {
+        (0i32, 256i32)
+    }
+}
+
+/// Emits `F9` chunk boundaries for active chunk `(cx, cz)` plus deduplicated red corner
+/// vertical pillars across surrounding chunks within `radius` (clamped to `0..=8`).
+///
+/// With `radius == 1` (`3x3` chunks), emits the active chunk's 4 corners, `16x16x16`
+/// sub-chunk blue rings (plus `FullGrid` 2-block interior grid when selected), and the
+/// 12 remaining unique corner pillars (`16` total corners). Strictly zero-allocation.
+pub fn emit_chunk_grid_lines_multi(
+    cx: i32,
+    cz: i32,
+    radius: i32,
+    min_y: i32,
+    max_y: i32,
+    mode: ChunkOverlayMode,
+    mut out: [OverlayLine],
+    off: u64,
+) -> u64 {
+    if mode == .Off || max_y <= min_y || off >= out.len() {
+        return off
+    }
+    let cur: u64 = emit_chunk_grid_lines(cx, cz, min_y, max_y, mode, mut out, off)
+    let r: i32 = if radius < 0i32 {
+        0i32
+    } else if radius > OVERLAY_MAX_CHUNK_RADIUS {
+        OVERLAY_MAX_CHUNK_RADIUS
+    } else {
+        radius
+    }
+    let cap: u64 = out.len()
+    if r == 0i32 || cur >= cap {
+        return cur
+    }
+    let min64: i64 = min_y.to_i64()
+    let raw_max64: i64 = max_y.to_i64()
+    let max64: i64 = if raw_max64 - min64 > OV_MAX_Y_SPAN {
+        min64 + OV_MAX_Y_SPAN
+    } else {
+        raw_max64
+    }
+    let y0: f32 = min64.to_f32()
+    let y1: f32 = max64.to_f32()
+
+    let cx64: i64 = cx.to_i64()
+    let cz64: i64 = cz.to_i64()
+    let r64: i64 = r.to_i64()
+    let gz: i64 = cz64 - r64
+    let gz_end: i64 = cz64 + r64 + 1i64
+    let gx_end: i64 = cx64 + r64 + 1i64
+    while gz <= gz_end && cur < cap {
+        let gx: i64 = cx64 - r64
+        while gx <= gx_end && cur < cap {
+            let is_center_corner: bool = (gx == cx64 || gx == cx64 + 1i64)
+                && (gz == cz64 || gz == cz64 + 1i64)
+            if !is_center_corner {
+                let wx: f32 = (gx * OV_CHUNK_SIZE).to_f32()
+                let wz: f32 = (gz * OV_CHUNK_SIZE).to_f32()
+                cur = ov_push_line(mut out, cur, wx, y0, wz, wx, y1, wz, CHUNK_COLOR_CORNER)
+            }
+            gx += 1i64
+        }
+        gz += 1i64
+    }
+    cur
+}
+
+/// Emits `F9` multi-chunk boundaries for `(cx, cz)` using `dimension_y_bounds(dim, mc_code)`.
+pub fn emit_chunk_grid_lines_for_dim(
+    cx: i32,
+    cz: i32,
+    radius: i32,
+    dim: i32,
+    mc_code: u32,
+    mode: ChunkOverlayMode,
+    mut out: [OverlayLine],
+    off: u64,
+) -> u64 {
+    let (min_y, max_y): (i32, i32) = dimension_y_bounds(dim, mc_code)
+    emit_chunk_grid_lines_multi(cx, cz, radius, min_y, max_y, mode, mut out, off)
+}
+
+/// Emits `F9` `3x3` multi-chunk boundaries (`radius = 1`) for `(cx, cz)` in `(dim, mc_code)`.
+pub fn emit_chunk_grid_lines_3x3(
+    cx: i32,
+    cz: i32,
+    dim: i32,
+    mc_code: u32,
+    mode: ChunkOverlayMode,
+    mut out: [OverlayLine],
+    off: u64,
+) -> u64 {
+    emit_chunk_grid_lines_for_dim(cx, cz, OVERLAY_DEFAULT_CHUNK_RADIUS, dim, mc_code, mode, mut out, off)
+}

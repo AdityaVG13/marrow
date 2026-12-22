@@ -592,3 +592,164 @@ test "sdk_vanilla_machine_and_container_widgets" {
         st.scroll_offsets.lookup("cs.list").is_none()
     })
 }
+priv fn vtest_surface_covers_px(st: marrow.SimState, px: f32, py: f32) -> bool {
+    let i: u64 = 0u64
+    while i < st.surfaces.len() {
+        let (_, r, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+        if style.mode == marrow.SURF_SOLID_RECT && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "sdk_vanilla_native_count_durability_tooltip_overlays_arrow_and_ghost_drag" {
+    // 1. Compact i64 item count formatting.
+    assert mc_format_count(0i64) == ""
+    assert mc_format_count(1i64) == ""
+    assert mc_format_count(64i64) == "64"
+    assert mc_format_count(512i64) == "512"
+    assert mc_format_count(1_000i64) == "1k"
+    assert mc_format_count(1_200i64) == "1.2k"
+    assert mc_format_count(64_000i64) == "64k"
+    assert mc_format_count(1_000_000i64) == "1M"
+    assert mc_format_count(1_500_000i64) == "1.5M"
+    assert mc_format_count(1_000_000_000i64) == "1G"
+
+    // 2. Durability color ramp and 13 px SDK durability bar.
+    assert mc_durability_bar_color(100i32, 100i32) == 0x00FF00FFu32
+    assert mc_durability_bar_color(50i32, 100i32) == 0xFFFF00FFu32
+    assert mc_durability_bar_color(0i32, 100i32) == 0xFF0000FFu32
+
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    let light: VanillaTheme = VanillaTheme.light()
+    provide { marrow.SimHostV2(s) } {
+        mc_durability_bar_ratio_sdk(marrow.rect(10.3f32, 20.7f32, 18.0f32, 18.0f32), 50i32, 100i32)
+        mc_durability_bar_ratio_sdk(marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), 100i32, 100i32)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        vtest_assert_sharp_surfaces(st)
+        assert st.surfaces.len() == 2u64
+        let (_, tr, ts): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[0u64]
+        assert tr.x == 13.0f32 && tr.y == 35.0f32 && tr.w == 13.0f32 && tr.h == 2.0f32 && ts.rgba0 == 0x000000FFu32
+        let (_, fr, fs): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[1u64]
+        assert fr.x == 13.0f32 && fr.y == 35.0f32 && fr.w == 7.0f32 && fr.h == 1.0f32 && fs.rgba0 == 0xFFFF00FFu32
+    })
+
+    // 3. draw_mc_tooltip_sdk: clamped, notched 4 outer corners, #100010F0 + purple gradient, italic blue mod.
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 320i32
+        st.viewport_h = 200i32
+        st.pointer_x = 315.0f32
+        st.pointer_y = 50.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        let lore: [str; 1] = ["Unbreaking III"]
+        let cols: [u32; 1] = [0xAAAAAAFFu32]
+        draw_mc_tooltip_sdk("tip.mc", "Netherite Sword", lore, cols, "Minecraft")
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        vtest_assert_sharp_surfaces(st)
+        assert st.tooltips.len() == 1u64
+        let (_, tr): (str, marrow.Rect) = st.tooltips[0u64]
+        assert tr.x >= 0.0f32 && tr.y >= 0.0f32
+        assert tr.x + tr.w <= 320.0f32 && tr.y + tr.h <= 200.0f32
+        assert !vtest_surface_covers_px(st, tr.x, tr.y)
+        assert !vtest_surface_covers_px(st, tr.x + tr.w - 1.0f32, tr.y)
+        assert !vtest_surface_covers_px(st, tr.x, tr.y + tr.h - 1.0f32)
+        assert !vtest_surface_covers_px(st, tr.x + tr.w - 1.0f32, tr.y + tr.h - 1.0f32)
+        let saw_bg: bool = false
+        let saw_grad: bool = false
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let (_, _, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = st.surfaces[i]
+            if sty.rgba0 == MC_TOOLTIP_BG { saw_bg = true }
+            if sty.rgba0 == MC_TOOLTIP_BORDER_TOP && sty.rgba1 == MC_TOOLTIP_BORDER_BOTTOM { saw_grad = true }
+            i += 1u64
+        }
+        assert saw_bg && saw_grad
+        let saw_mod: bool = false
+        let gi: u64 = 0u64
+        while gi < st.glyphs.len() {
+            let g: marrow.GlyphDraw = st.glyphs[gi]
+            if g.content == "Minecraft"
+                && g.rgba == MC_TOOLTIP_MOD_COLOR
+                && (g.flags & marrow.GLYPH_FLAG_ITALIC) != 0u8
+            {
+                saw_mod = true
+            }
+            gi += 1u64
+        }
+        assert saw_mod
+    })
+
+    // 4. mc_slot_overlay_sdk & mc_progress_arrow_clickable_sdk ("Show Recipes" tooltip + bool click).
+    marrow.sim_advance_frame(s)
+    marrow.sim_set_hovered(s, "arr.click")
+    marrow.sim_click(s, "arr.click")
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.viewport_w = 320i32
+        st.viewport_h = 200i32
+        st.pointer_x = 110.0f32
+        st.pointer_y = 25.0f32
+    })
+    provide { marrow.SimHostV2(s) } {
+        mc_slot_overlay_sdk(marrow.rect(10.0f32, 10.0f32, 18.0f32, 18.0f32), SLOT_HIGHLIGHT_MISSING)
+        mc_slot_overlay_sdk(marrow.rect(30.0f32, 10.0f32, 18.0f32, 18.0f32), SLOT_HIGHLIGHT_SEARCH_DIM)
+        assert mc_progress_arrow_clickable_sdk("arr.click", 0.5f32, 100.3f32, 20.6f32)
+        assert !mc_progress_arrow_clickable_sdk("arr.idle", 0.25f32, 150.0f32, 20.0f32)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        vtest_assert_sharp_surfaces(st)
+        assert st.mouse_captured
+        assert st.tooltips.len() == 1u64
+        let saw_show_recipes: bool = false
+        let gi: u64 = 0u64
+        while gi < st.glyphs.len() {
+            if st.glyphs[gi].content == "Show Recipes" {
+                saw_show_recipes = true
+            }
+            gi += 1u64
+        }
+        assert saw_show_recipes
+        assert st.surfaces[0u64].2.rgba0 == 0xFF000066u32
+        assert st.surfaces[0u64].1.w == 16.0f32 && st.surfaces[0u64].1.h == 16.0f32
+        assert st.surfaces[1u64].2.rgba0 == 0x000000AAu32
+    })
+
+    // 5. mc_slot_sdk ghost drag: ALL eligible targets green (0x13C90A40), hovered bright green (0x4CC91980).
+    marrow.sim_advance_frame(s)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.pointer_x = 18.0f32
+        st.pointer_y = 18.0f32
+        st.drag_payload = marrow.DragPayload {
+            kind: marrow.DRAG_KIND_ITEM
+            key: 0x42u64
+            meta_hash: 0u64
+            amount: 1i64
+        }
+    })
+    provide { marrow.SimHostV2(s) } {
+        let _ = mc_slot_sdk(light, "g.hov", marrow.item_view_empty(), marrow.SLOT_FLAG_GHOST, marrow.rect(10.0f32, 10.0f32, 18.0f32, 18.0f32))
+        let _ = mc_slot_sdk(light, "g.other", marrow.item_view_empty(), marrow.SLOT_FLAG_GHOST, marrow.rect(40.0f32, 10.0f32, 18.0f32, 18.0f32))
+        let _ = mc_slot_sdk(light, "g.normal", marrow.item_view_empty(), 0u8, marrow.rect(70.0f32, 10.0f32, 18.0f32, 18.0f32))
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        vtest_assert_sharp_surfaces(st)
+        let n_hover_green: u32 = 0u32
+        let n_target_green: u32 = 0u32
+        let i: u64 = 0u64
+        while i < st.surfaces.len() {
+            let col: u32 = st.surfaces[i].2.rgba0
+            if col == 0x4CC91980u32 { n_hover_green += 1u32 }
+            if col == 0x13C90A40u32 { n_target_green += 1u32 }
+            i += 1u64
+        }
+        assert n_hover_green == 1u32
+        assert n_target_green == 1u32
+    })
+}

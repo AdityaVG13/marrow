@@ -25,6 +25,19 @@ pub const PKT_JEI_TRANSFER_C2S: u8 = 7u8
 pub const PKT_GHOST_SET_C2S: u8 = 8u8
 /// Wire opcode for server-to-client component intern table sync packets.
 pub const PKT_COMP_INTERN_SYNC: u8 = 9u8
+/// Wire opcode for server-to-client JEI recipe-transfer result packets.
+pub const PKT_JEI_TRANSFER_RESULT_S2C: u8 = 10u8
+/// Wire opcode for extended client-to-server JEI recipe-transfer request packets.
+pub const PKT_JEI_TRANSFER_V2_C2S: u8 = 11u8
+
+/// Fixed encoded byte length of `PKT_JEI_TRANSFER_V2_C2S` (`17` header + `13` body).
+pub const JEI_TRANSFER_V2_C2S_BYTES: u64 = 30u64
+/// Fixed encoded byte length of `PKT_JEI_TRANSFER_RESULT_S2C` (`17` header + `31` body).
+pub const JEI_TRANSFER_RESULT_S2C_BYTES: u64 = 48u64
+/// Highest valid `TransferMode` wire tag (`0..=3`).
+pub const JEI_TRANSFER_MODE_MAX: u8 = 3u8
+/// Highest valid `JeiTransferStatus` wire tag (`0..=9`).
+pub const JEI_TRANSFER_STATUS_MAX: u8 = 9u8
 
 /// Maximum number of concurrent open sessions tracked by a single `ScreenSessionTable`.
 pub const SCREEN_SESSION_CAP: u32 = 1024u32
@@ -39,6 +52,11 @@ priv const SS_HASH_CAP: u64 = 2048u64
 priv const SS_HASH_MASK: u64 = 2047u64
 priv const SS_EMPTY: u32 = 0xFFFF_FFFFu32
 priv const SS_JEI_FLAG_MAX_TRANSFER: u8 = 1u8
+priv const SS_JEI_V2_MODE_MASK: u8 = 0x03u8
+priv const SS_JEI_V2_FLAG_PARTIAL_GHOST: u8 = 0x04u8
+priv const SS_JEI_V2_RESERVED_MASK: u8 = 0xF8u8
+priv const SS_JEI_RES_FLAG_CHANGED: u8 = 0x04u8
+priv const SS_JEI_RES_RESERVED_MASK: u8 = 0xF8u8
 
 /// Status and error code returned by `ScreenSessionTable` operations.
 @derive(Copy, Eq)
@@ -60,7 +78,7 @@ pub enum SessionErr {
 /// Fixed 17-byte routing envelope prefixed to every multiplayer screen packet.
 @derive(Copy, Eq)
 pub struct ScreenPacketHeader {
-    /// Packet opcode (`PKT_SCREEN_OPEN..=PKT_COMP_INTERN_SYNC`).
+    /// Packet opcode (`PKT_SCREEN_OPEN..=PKT_JEI_TRANSFER_V2_C2S`).
     pub opcode: u8
     /// Authoritative 64-bit entity identifier of the owning or targeted player.
     pub player_entity_id: u64
@@ -174,6 +192,201 @@ pub struct JeiTransferC2s {
     pub recipe_id: u32
     /// When `true`, transfer the maximum number of craft batches available.
     pub max_transfer: bool
+}
+
+/// Execution mode carried by extended JEI recipe-transfer packets.
+@derive(Copy, Eq)
+pub enum TransferMode {
+    /// Transfer ingredients for a single craft (bare click).
+    CraftOne
+    /// Transfer ingredients for up to one stack of crafts (`Shift` + click).
+    CraftStack
+    /// Transfer ingredients for as many batches as slot caps and stock allow (`Ctrl+Shift` + click).
+    CraftAll
+    /// Populate virtual ghost slots inside a pattern-encoding grid without moving real items.
+    FillGhostPattern
+}
+
+/// Encodes `mode` into its canonical wire tag (`0..=3`).
+pub fn TransferMode.to_u8(mode: TransferMode) -> u8 {
+    match mode {
+        .CraftOne => 0u8
+        .CraftStack => 1u8
+        .CraftAll => 2u8
+        .FillGhostPattern => 3u8
+    }
+}
+
+/// Decodes a canonical `TransferMode` wire tag (`0..=3`), returning `.None` otherwise.
+pub fn TransferMode.from_u8(raw: u8) -> Option<TransferMode> {
+    if raw == 0u8 {
+        .Some(.CraftOne)
+    } else if raw == 1u8 {
+        .Some(.CraftStack)
+    } else if raw == 2u8 {
+        .Some(.CraftAll)
+    } else if raw == 3u8 {
+        .Some(.FillGhostPattern)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `mode` requests multi-batch stacking (`CraftStack` or `CraftAll`).
+pub fn TransferMode.is_max(mode: TransferMode) -> bool {
+    mode == .CraftStack || mode == .CraftAll
+}
+
+/// Outcome status reported by the server in `JeiTransferResultS2c`.
+@derive(Copy, Eq)
+pub enum JeiTransferStatus {
+    /// Transfer succeeded and updated target slots atomically.
+    Ok
+    /// Request was valid and already satisfied with no slot changes.
+    NoChange
+    /// Rejected because the player could not reach the backing container.
+    OutOfReach
+    /// Rejected because `screen_rev` did not match the server's active revision.
+    StaleRevision
+    /// Rejected because the request payload or recipe reference was invalid.
+    InvalidRequest
+    /// Rejected because one or more target slots were invalid or read-only.
+    InvalidTarget
+    /// Rejected because displaced items could not fit back into player inventory.
+    InventoryFull
+    /// Rejected because at least one required ingredient was missing (see `missing_mask`).
+    MissingIngredients
+    /// Rejected because the recipe dimensions or slot count exceeded the target grid (for example 3x3 in 2x2).
+    TooLargeForGrid
+    /// Some ingredients were missing; available items moved and missing slots received ghost fallback markers.
+    PartialGhost
+}
+
+/// Encodes `status` into its canonical wire tag (`0..=9`).
+pub fn JeiTransferStatus.to_u8(status: JeiTransferStatus) -> u8 {
+    match status {
+        .Ok => 0u8
+        .NoChange => 1u8
+        .OutOfReach => 2u8
+        .StaleRevision => 3u8
+        .InvalidRequest => 4u8
+        .InvalidTarget => 5u8
+        .InventoryFull => 6u8
+        .MissingIngredients => 7u8
+        .TooLargeForGrid => 8u8
+        .PartialGhost => 9u8
+    }
+}
+
+/// Decodes a canonical `JeiTransferStatus` wire tag (`0..=9`), returning `.None` otherwise.
+pub fn JeiTransferStatus.from_u8(raw: u8) -> Option<JeiTransferStatus> {
+    if raw == 0u8 {
+        .Some(.Ok)
+    } else if raw == 1u8 {
+        .Some(.NoChange)
+    } else if raw == 2u8 {
+        .Some(.OutOfReach)
+    } else if raw == 3u8 {
+        .Some(.StaleRevision)
+    } else if raw == 4u8 {
+        .Some(.InvalidRequest)
+    } else if raw == 5u8 {
+        .Some(.InvalidTarget)
+    } else if raw == 6u8 {
+        .Some(.InventoryFull)
+    } else if raw == 7u8 {
+        .Some(.MissingIngredients)
+    } else if raw == 8u8 {
+        .Some(.TooLargeForGrid)
+    } else if raw == 9u8 {
+        .Some(.PartialGhost)
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `status` is `JeiTransferStatus.Ok`.
+pub fn JeiTransferStatus.is_ok(status: JeiTransferStatus) -> bool {
+    status == .Ok
+}
+
+/// Extended client-to-server packet requesting a JEI recipe transfer with `TransferMode`,
+/// optional partial ghost fallback, and canonical recipe category disambiguation.
+@derive(Copy, Eq)
+pub struct JeiTransferC2sV2 {
+    /// 64-bit entity identifier of the requesting player.
+    pub player_entity_id: u64
+    /// Active screen instance identifier.
+    pub screen_id: u32
+    /// Expected monotonic screen revision.
+    pub screen_rev: u32
+    /// Target recipe identifier in the server's recipe index.
+    pub recipe_id: u32
+    /// Canonical `xxh64("<ns>:<type>", 0)` recipe category hash (`0` when unspecified).
+    pub category_hash: u64
+    /// Requested transfer execution mode (`CraftOne`, `CraftStack`, `CraftAll`, or `FillGhostPattern`).
+    pub mode: TransferMode
+    /// When `true`, place available ingredients and emit ghost markers for missing slots.
+    pub allow_partial_ghost: bool
+}
+
+/// Promotes a legacy `JeiTransferC2s` packet into `JeiTransferC2sV2`.
+pub fn JeiTransferC2s.to_v2(pkt: JeiTransferC2s) -> JeiTransferC2sV2 {
+    JeiTransferC2sV2 {
+        player_entity_id: pkt.player_entity_id,
+        screen_id: pkt.screen_id,
+        screen_rev: pkt.screen_rev,
+        recipe_id: pkt.recipe_id,
+        category_hash: 0u64,
+        mode: if pkt.max_transfer { .CraftStack } else { .CraftOne },
+        allow_partial_ghost: false,
+    }
+}
+
+/// Projects `pkt` down to a legacy `JeiTransferC2s` packet for v1 compatibility hooks.
+pub fn JeiTransferC2sV2.to_v1(pkt: JeiTransferC2sV2) -> JeiTransferC2s {
+    JeiTransferC2s {
+        player_entity_id: pkt.player_entity_id,
+        screen_id: pkt.screen_id,
+        screen_rev: pkt.screen_rev,
+        recipe_id: pkt.recipe_id,
+        max_transfer: TransferMode.is_max(pkt.mode),
+    }
+}
+
+/// Server-to-client packet reporting the outcome of a JEI recipe-transfer request,
+/// including 64-bit `missing_mask` and `ghost_mask` bitfields for slot highlights.
+@derive(Copy, Eq)
+pub struct JeiTransferResultS2c {
+    /// 64-bit entity identifier of the recipient player.
+    pub player_entity_id: u64
+    /// Active screen instance identifier.
+    pub screen_id: u32
+    /// Authoritative monotonic screen revision after handling the transfer.
+    pub screen_rev: u32
+    /// Target recipe identifier echoed from the request.
+    pub recipe_id: u32
+    /// Outcome status describing completion, rejection, or partial ghost fallback.
+    pub status: JeiTransferStatus
+    /// Transfer mode evaluated by the server.
+    pub mode: TransferMode
+    /// `true` when at least one real or ghost slot changed.
+    pub changed: bool
+    /// Total complete craft batches satisfied (`0` on failure or partial ghost).
+    pub craft_count: u32
+    /// Number of container slots modified during this transfer.
+    pub dirty_count: u32
+    /// 64-bit bitmask of unsatisfied recipe slots `0..64` (`bit i` set when slot `i` is missing).
+    pub missing_mask: u64
+    /// 64-bit bitmask of recipe slots `0..64` populated as ghost fallback placeholders.
+    pub ghost_mask: u64
+    /// Total number of missing recipe slots (saturated at `255`, including slots at index `>= 64`).
+    pub missing_count: u8
+}
+
+/// Returns `true` when `pkt.status` is `JeiTransferStatus.Ok`.
+pub fn JeiTransferResultS2c.is_ok(pkt: JeiTransferResultS2c) -> bool {
+    pkt.status == .Ok
 }
 
 /// Concurrent multiplayer screen session table keyed by `player_entity_id: u64`.
@@ -762,6 +975,117 @@ pub fn decode_jei_transfer_c2s(mut r: BitReader) -> JeiTransferC2s fails { NetEr
         screen_rev: hdr.screen_rev,
         recipe_id: recipe_id,
         max_transfer: (flags & SS_JEI_FLAG_MAX_TRANSFER) != 0u8,
+    }
+}
+
+/// Encodes a `PKT_JEI_TRANSFER_V2_C2S` packet into `w`.
+pub fn encode_jei_transfer_c2s_v2(pkt: JeiTransferC2sV2, mut w: BitWriter) {
+    ss_write_header(PKT_JEI_TRANSFER_V2_C2S, pkt.player_entity_id, pkt.screen_id, pkt.screen_rev, mut w)
+    let buf: [u8; 13] = [0u8; 13]
+    wire.put_u32_le(mut buf, 0u64, pkt.recipe_id)
+    wire.put_u64_le(mut buf, 4u64, pkt.category_hash)
+    let flags: u8 = TransferMode.to_u8(pkt.mode)
+        | (if pkt.allow_partial_ghost { SS_JEI_V2_FLAG_PARTIAL_GHOST } else { 0u8 })
+    buf[12u64] = flags
+    w.write_bytes(buf)
+}
+
+/// Decodes a `PKT_JEI_TRANSFER_V2_C2S` packet from `r`. Leaves `r` unchanged on error.
+pub fn decode_jei_transfer_c2s_v2(mut r: BitReader) -> JeiTransferC2sV2 fails { NetError } {
+    let cur: BitReader = r
+    let hdr: ScreenPacketHeader = ss_read_header(PKT_JEI_TRANSFER_V2_C2S, mut cur)?
+    let buf: [u8; 13] = [0u8; 13]
+    cur.read_bytes_into(mut buf)?
+    let recipe_id: u32 = wire.get_u32_le(buf, 0u64)
+    let category_hash: u64 = wire.get_u64_le(buf, 4u64)
+    let flags: u8 = buf[12u64]
+    if (flags & SS_JEI_V2_RESERVED_MASK) != 0u8 {
+        fail NetError.BadMagic
+    }
+    let .Some(mode) = TransferMode.from_u8(flags & SS_JEI_V2_MODE_MASK) else {
+        fail NetError.BadMagic
+    }
+    r.byte_pos = cur.byte_pos
+    r.bit_off = cur.bit_off
+    JeiTransferC2sV2 {
+        player_entity_id: hdr.player_entity_id,
+        screen_id: hdr.screen_id,
+        screen_rev: hdr.screen_rev,
+        recipe_id: recipe_id,
+        category_hash: category_hash,
+        mode: mode,
+        allow_partial_ghost: (flags & SS_JEI_V2_FLAG_PARTIAL_GHOST) != 0u8,
+    }
+}
+
+/// Decodes either a legacy `PKT_JEI_TRANSFER_C2S` or an extended `PKT_JEI_TRANSFER_V2_C2S`
+/// packet from `r` into `JeiTransferC2sV2`. Leaves `r` unchanged on error.
+pub fn decode_jei_transfer_c2s_compat(mut r: BitReader) -> JeiTransferC2sV2 fails { NetError } {
+    let op: u8 = peek_screen_opcode(r)?
+    if op == PKT_JEI_TRANSFER_V2_C2S {
+        decode_jei_transfer_c2s_v2(mut r)?
+    } else if op == PKT_JEI_TRANSFER_C2S {
+        let v1: JeiTransferC2s = decode_jei_transfer_c2s(mut r)?
+        JeiTransferC2s.to_v2(v1)
+    } else {
+        fail NetError.BadMagic
+    }
+}
+
+/// Encodes a `PKT_JEI_TRANSFER_RESULT_S2C` packet into `w`.
+pub fn encode_jei_transfer_result_s2c(pkt: JeiTransferResultS2c, mut w: BitWriter) {
+    ss_write_header(PKT_JEI_TRANSFER_RESULT_S2C, pkt.player_entity_id, pkt.screen_id, pkt.screen_rev, mut w)
+    let buf: [u8; 31] = [0u8; 31]
+    wire.put_u32_le(mut buf, 0u64, pkt.recipe_id)
+    buf[4u64] = JeiTransferStatus.to_u8(pkt.status)
+    let flags: u8 = TransferMode.to_u8(pkt.mode)
+        | (if pkt.changed { SS_JEI_RES_FLAG_CHANGED } else { 0u8 })
+    buf[5u64] = flags
+    buf[6u64] = pkt.missing_count
+    wire.put_u32_le(mut buf, 7u64, pkt.craft_count)
+    wire.put_u32_le(mut buf, 11u64, pkt.dirty_count)
+    wire.put_u64_le(mut buf, 15u64, pkt.missing_mask)
+    wire.put_u64_le(mut buf, 23u64, pkt.ghost_mask)
+    w.write_bytes(buf)
+}
+
+/// Decodes a `PKT_JEI_TRANSFER_RESULT_S2C` packet from `r`. Leaves `r` unchanged on error.
+pub fn decode_jei_transfer_result_s2c(mut r: BitReader) -> JeiTransferResultS2c fails { NetError } {
+    let cur: BitReader = r
+    let hdr: ScreenPacketHeader = ss_read_header(PKT_JEI_TRANSFER_RESULT_S2C, mut cur)?
+    let buf: [u8; 31] = [0u8; 31]
+    cur.read_bytes_into(mut buf)?
+    let recipe_id: u32 = wire.get_u32_le(buf, 0u64)
+    let .Some(status) = JeiTransferStatus.from_u8(buf[4u64]) else {
+        fail NetError.BadMagic
+    }
+    let flags: u8 = buf[5u64]
+    if (flags & SS_JEI_RES_RESERVED_MASK) != 0u8 {
+        fail NetError.BadMagic
+    }
+    let .Some(mode) = TransferMode.from_u8(flags & SS_JEI_V2_MODE_MASK) else {
+        fail NetError.BadMagic
+    }
+    let missing_count: u8 = buf[6u64]
+    let craft_count: u32 = wire.get_u32_le(buf, 7u64)
+    let dirty_count: u32 = wire.get_u32_le(buf, 11u64)
+    let missing_mask: u64 = wire.get_u64_le(buf, 15u64)
+    let ghost_mask: u64 = wire.get_u64_le(buf, 23u64)
+    r.byte_pos = cur.byte_pos
+    r.bit_off = cur.bit_off
+    JeiTransferResultS2c {
+        player_entity_id: hdr.player_entity_id,
+        screen_id: hdr.screen_id,
+        screen_rev: hdr.screen_rev,
+        recipe_id: recipe_id,
+        status: status,
+        mode: mode,
+        changed: (flags & SS_JEI_RES_FLAG_CHANGED) != 0u8,
+        craft_count: craft_count,
+        dirty_count: dirty_count,
+        missing_mask: missing_mask,
+        ghost_mask: ghost_mask,
+        missing_count: missing_count,
     }
 }
 

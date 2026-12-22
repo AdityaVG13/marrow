@@ -588,3 +588,790 @@ pub fn decode_saves_jeisav01(raw: [u8]) -> InvSaveBank fails { save.SaveError } 
     }
     bank
 }
+
+// ---------------------------------------------------------------------------
+// JEI P2-1: GiveMode, 1..9 hotbar cheat give, panel click-to-delete, and
+// server permission-denied chat feedback.
+// ---------------------------------------------------------------------------
+
+/// Number of player hotbar slots (`0..=8`, bound to keys `1..9`).
+pub const UTILITY_HOTBAR_SLOTS: u8 = 9u8
+
+/// Number of standard player inventory slots scanned by `GiveMode.Inventory` (`9` hotbar + `27` main).
+pub const UTILITY_PLAYER_INV_SLOTS: u16 = 36u16
+
+/// Little-endian header magic for extended cheat-give packets (`"JUT2"`).
+pub const UTILITY_GIVE_EX_MAGIC: u32 = 0x4A555432u32
+
+/// Wire protocol version for extended cheat-give (`"JUT2"`) packets.
+pub const UTILITY_GIVE_EX_VERSION: u16 = 1u16
+
+/// Fixed byte length of an encoded `"JUT2"` extended cheat-give packet.
+pub const UTILITY_GIVE_EX_BYTES: u64 = 32u64
+
+/// Network channel carrying server-to-client cheat permission denial feedback.
+pub const UTILITY_FEEDBACK_CHANNEL: str = "marrow:jei_utility_feedback"
+
+/// Fixed byte length of a server-to-client cheat denial feedback packet.
+pub const UTILITY_FEEDBACK_BYTES: u64 = 2u64
+
+/// Chat feedback shown when cheat mode is disabled on the client request.
+pub const UTILITY_CHAT_ERR_CHEAT_OFF: str = "JEI cheat mode is disabled. Enable cheat mode to perform this action."
+
+/// Chat feedback shown when the server disables all JEI cheat actions.
+pub const UTILITY_CHAT_ERR_SERVER_DISABLED: str = "JEI cheat mode is disabled by the server configuration."
+
+/// Chat feedback shown when the player lacks operator permission level 2+.
+pub const UTILITY_CHAT_ERR_NOT_OP: str = "JEI cheat mode requires operator permission (level 2 or higher)."
+
+/// Chat feedback shown when the server permits cheating only in creative mode.
+pub const UTILITY_CHAT_ERR_NOT_CREATIVE: str = "JEI cheat mode requires creative mode on this server."
+
+/// Chat feedback shown when the server permits cheating only with `/give` permission.
+pub const UTILITY_CHAT_ERR_NO_GIVE: str = "JEI cheat mode requires /give permission on this server."
+
+/// Chat feedback shown when a utility/cheat request has invalid parameters.
+pub const UTILITY_CHAT_ERR_INVALID_REQ: str = "JEI cheat request was rejected because its parameters are invalid."
+
+/// Tooltip label displayed when hovering the JEI panel while carrying an item in cheat mode.
+pub const UTILITY_DELETE_ITEM_TOOLTIP: str = "Delete Item"
+
+priv const UT_TARGET_INVENTORY: u8 = 0u8
+priv const UT_TARGET_MOUSE_PICKUP: u8 = 1u8
+priv const UT_TARGET_HOTBAR: u8 = 2u8
+priv const UT_DELETE_OVERLAY_RGBA: u32 = 0xAA181855u32
+priv const UT_DELETE_BORDER_RGBA: u32 = 0xFF4444CCu32
+
+/// Destination selected when cheating an item from the JEI ingredient list.
+@derive(Copy, Eq)
+pub enum GiveMode {
+    /// Insert the granted stack into the player's inventory slots.
+    Inventory
+    /// Place the granted stack onto the player's cursor (mouse pickup).
+    MousePickup
+}
+
+/// Converts a raw integer discriminator (`0` = `Inventory`, `1` = `MousePickup`) into `GiveMode`.
+pub fn GiveMode.from_u32(v: u32) -> GiveMode {
+    if v == 1u32 { .MousePickup } else { .Inventory }
+}
+
+/// Converts `mode` into its stable integer discriminator (`0` = `Inventory`, `1` = `MousePickup`).
+pub fn GiveMode.to_u32(mode: GiveMode) -> u32 {
+    match mode {
+        .Inventory => 0u32,
+        .MousePickup => 1u32,
+    }
+}
+
+/// Returns the human-readable config label for `mode`.
+pub fn GiveMode.label(mode: GiveMode) -> str {
+    match mode {
+        .Inventory => "Inventory",
+        .MousePickup => "Mouse Pickup",
+    }
+}
+
+/// Concrete placement destination for a single `CheatGiveRequest`.
+@derive(Copy, Eq)
+pub enum CheatGiveTarget {
+    /// Insert into the player's inventory (merging with existing stacks before empty slots).
+    Inventory
+    /// Place directly onto the player's carried cursor stack.
+    MousePickup
+    /// Place directly into hotbar slot `0..=8` (corresponding to keys `1..9`).
+    HotbarSlot(u8)
+}
+
+/// Builds a `CheatGiveTarget` matching a configured `GiveMode`.
+pub fn CheatGiveTarget.from_mode(mode: GiveMode) -> CheatGiveTarget {
+    match mode {
+        .Inventory => .Inventory,
+        .MousePickup => .MousePickup,
+    }
+}
+
+/// Maps a GLFW digit key code (`KEY_1..=KEY_9`) to zero-based hotbar slot `0..=8`.
+pub fn hotbar_slot_from_key(key_code: u32) -> Option<u8> {
+    if key_code >= marrow.KEY_1 && key_code <= marrow.KEY_9 {
+        .Some((key_code - marrow.KEY_1).to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Extended server-authorized cheat-give request carrying subtype identity and placement target.
+@derive(Copy, Eq)
+pub struct CheatGiveRequest {
+    /// Resource kind discriminator (`0` or `content.RES_KIND_*`).
+    pub kind: u8
+    /// Non-zero packed `resource.ResourceKey` bits or canonical item key.
+    pub key: u64
+    /// Optional 32-bit metadata or component intern identifier (`0` when absent).
+    pub meta_id: u32
+    /// Requested stack quantity (must be strictly positive).
+    pub count: i64
+    /// Destination slot or cursor pickup mode.
+    pub target: CheatGiveTarget
+}
+
+/// Creates a `CheatGiveRequest` targeting `mode` with default `kind = 0` and `meta_id = 0`.
+pub fn CheatGiveRequest.new(key: u64, count: i64, mode: GiveMode) -> CheatGiveRequest {
+    CheatGiveRequest {
+        kind: 0u8
+        key
+        meta_id: 0u32
+        count
+        target: CheatGiveTarget.from_mode(mode)
+    }
+}
+
+/// Creates a `CheatGiveRequest` targeting hotbar slot `hotbar_slot` (`0..=8`).
+pub fn CheatGiveRequest.to_hotbar(key: u64, count: i64, hotbar_slot: u8) -> CheatGiveRequest {
+    CheatGiveRequest {
+        kind: 0u8
+        key
+        meta_id: 0u32
+        count
+        target: .HotbarSlot(hotbar_slot)
+    }
+}
+
+/// Returns a copy of `req` carrying explicit `kind` and `meta_id` subtype fields.
+pub fn CheatGiveRequest.with_subtype(req: CheatGiveRequest, kind: u8, meta_id: u32) -> CheatGiveRequest {
+    CheatGiveRequest {
+        kind
+        key: req.key
+        meta_id
+        count: req.count
+        target: req.target
+    }
+}
+
+/// Returns a copy of `req` with `count` clamped to `[1, max_stack]` (treating `max_stack == 0` as `64`).
+pub fn CheatGiveRequest.clamped(req: CheatGiveRequest, max_stack: u8) -> CheatGiveRequest {
+    let lim: i64 = if max_stack == 0u8 { INV_SAVE_DEFAULT_LIMIT } else { max_stack.to_i64() }
+    let next_count: i64 = if req.count < 1i64 {
+        1i64
+    } else if req.count > lim {
+        lim
+    } else {
+        req.count
+    }
+    CheatGiveRequest {
+        kind: req.kind
+        key: req.key
+        meta_id: req.meta_id
+        count: next_count
+        target: req.target
+    }
+}
+
+/// Returns `true` when `req` carries a non-zero key, positive count, and in-range hotbar slot.
+pub fn CheatGiveRequest.is_valid(req: CheatGiveRequest) -> bool {
+    if req.key == 0u64 || req.count <= 0i64 {
+        return false
+    }
+    match req.target {
+        .Inventory => true,
+        .MousePickup => true,
+        .HotbarSlot(slot) => slot < UTILITY_HOTBAR_SLOTS,
+    }
+}
+
+/// Projects `req` down to the legacy 24-byte `UtilityAction.GiveItem` variant.
+pub fn CheatGiveRequest.to_utility_action(req: CheatGiveRequest) -> UtilityAction {
+    .GiveItem(req.key, req.count)
+}
+
+/// Client feature gates enabling `1..9` direct hotbar cheat-give requests.
+@derive(Copy, Eq)
+pub struct CheatHotbarFlags {
+    /// `true` when client cheat mode is active.
+    pub cheat_enabled: bool
+    /// `true` when `cheatToHotbarUsingHotkeysEnabled` is active.
+    pub hotbar_hotkeys_enabled: bool
+}
+
+/// Builds a hotbar direct-cheat request when `key_code` is `1..9`, cheat mode and hotbar
+/// hotkeys are enabled in `flags`, and `hovered_key` is non-zero.
+pub fn cheat_hotbar_give_request(
+    key_code: u32,
+    hovered_key: u64,
+    hovered_kind: u8,
+    hovered_meta_id: u32,
+    count: i64,
+    max_stack: u8,
+    flags: CheatHotbarFlags,
+) -> Option<CheatGiveRequest> {
+    if !flags.cheat_enabled || !flags.hotbar_hotkeys_enabled || hovered_key == 0u64 {
+        return .None
+    }
+    let .Some(slot) = hotbar_slot_from_key(key_code) else {
+        return .None
+    }
+    let req: CheatGiveRequest = CheatGiveRequest.to_hotbar(hovered_key, count, slot)
+    let typed: CheatGiveRequest = CheatGiveRequest.with_subtype(req, hovered_kind, hovered_meta_id)
+    .Some(CheatGiveRequest.clamped(typed, max_stack))
+}
+
+priv fn ut_store32_u16_le(mut dst: [u8; 32], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn ut_store32_u32_le(mut dst: [u8; 32], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn ut_store32_u64_le(mut dst: [u8; 32], off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        dst[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+/// Encodes `req` into a fixed 32-byte `"JUT2"` extended cheat-give packet.
+///
+/// Zero heap allocation. Layout: magic (`0..4`), version (`4..6`), target tag (`6`),
+/// hotbar slot (`7`), kind (`8`), reserved zero pad (`9..12`), meta_id (`12..16`),
+/// key (`16..24`), count (`24..32`).
+pub fn encode_cheat_give_packet(req: CheatGiveRequest) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    ut_store32_u32_le(mut out, 0u64, UTILITY_GIVE_EX_MAGIC)
+    ut_store32_u16_le(mut out, 4u64, UTILITY_GIVE_EX_VERSION)
+    match req.target {
+        .Inventory => {
+            out[6u64] = UT_TARGET_INVENTORY
+        },
+        .MousePickup => {
+            out[6u64] = UT_TARGET_MOUSE_PICKUP
+        },
+        .HotbarSlot(slot) => {
+            out[6u64] = UT_TARGET_HOTBAR
+            out[7u64] = slot
+        },
+    }
+    out[8u64] = req.kind
+    ut_store32_u32_le(mut out, 12u64, req.meta_id)
+    ut_store32_u64_le(mut out, 16u64, req.key)
+    ut_store32_u64_le(mut out, 24u64, req.count.to_u64())
+    out
+}
+
+/// Decodes a fixed 32-byte `"JUT2"` extended cheat-give packet.
+///
+/// Returns `.None` on wrong length, bad magic/version, non-zero reserved bytes,
+/// unknown target tag, out-of-range hotbar slot, zero key, or non-positive count.
+pub fn decode_cheat_give_packet(raw: [u8]) -> Option<CheatGiveRequest> {
+    if raw.len() != UTILITY_GIVE_EX_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != UTILITY_GIVE_EX_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 4u64) != UTILITY_GIVE_EX_VERSION {
+        return .None
+    }
+    if raw[9u64] != 0u8 || raw[10u64] != 0u8 || raw[11u64] != 0u8 {
+        return .None
+    }
+    let tag: u8 = raw[6u64]
+    let slot: u8 = raw[7u64]
+    let target: CheatGiveTarget = if tag == UT_TARGET_INVENTORY {
+        if slot != 0u8 {
+            return .None
+        }
+        .Inventory
+    } else if tag == UT_TARGET_MOUSE_PICKUP {
+        if slot != 0u8 {
+            return .None
+        }
+        .MousePickup
+    } else if tag == UT_TARGET_HOTBAR {
+        if slot >= UTILITY_HOTBAR_SLOTS {
+            return .None
+        }
+        .HotbarSlot(slot)
+    } else {
+        return .None
+    }
+    let kind: u8 = raw[8u64]
+    let meta_id: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let key: u64 = std.bytes.load_u64_le(raw, 16u64)
+    let count: i64 = std.bytes.load_u64_le(raw, 24u64).to_i64()
+    if key == 0u64 || count <= 0i64 {
+        return .None
+    }
+    .Some(CheatGiveRequest { kind, key, meta_id, count, target })
+}
+
+/// Authoritative server-side policy governing which players may execute JEI cheat actions.
+@derive(Copy, Eq)
+pub struct ServerCheatPolicy {
+    /// Allow operators with permission level `>= 2`.
+    pub enable_for_op: bool
+    /// Allow players currently in creative mode.
+    pub enable_for_creative: bool
+    /// Allow players granted `/give` command permission.
+    pub enable_for_give: bool
+}
+
+/// Returns the default server cheat policy (operators and creative players enabled).
+pub fn ServerCheatPolicy.defaults() -> ServerCheatPolicy {
+    ServerCheatPolicy {
+        enable_for_op: true
+        enable_for_creative: true
+        enable_for_give: false
+    }
+}
+
+/// Returns a strict operator-only server cheat policy.
+pub fn ServerCheatPolicy.op_only() -> ServerCheatPolicy {
+    ServerCheatPolicy {
+        enable_for_op: true
+        enable_for_creative: false
+        enable_for_give: false
+    }
+}
+
+/// Returns a policy that denies all JEI cheat actions regardless of caller permissions.
+pub fn ServerCheatPolicy.disabled() -> ServerCheatPolicy {
+    ServerCheatPolicy {
+        enable_for_op: false
+        enable_for_creative: false
+        enable_for_give: false
+    }
+}
+
+/// Caller authorization context evaluated on the server against `ServerCheatPolicy`.
+@derive(Copy, Eq)
+pub struct CheatCallerContext {
+    /// Server-verified permission level (`0..=4`).
+    pub perm_level: u8
+    /// Whether the caller has opted into JEI cheat mode.
+    pub cheat_enabled: bool
+    /// Whether the caller is currently in creative mode.
+    pub is_creative: bool
+    /// Whether the caller has `/give` command permission.
+    pub has_give_perm: bool
+}
+
+/// Builds a `CheatCallerContext` from `st` with `is_creative` and `has_give_perm` cleared.
+pub fn CheatCallerContext.from_state(st: UtilityState) -> CheatCallerContext {
+    CheatCallerContext {
+        perm_level: st.server_perm_level
+        cheat_enabled: st.cheat_mode
+        is_creative: false
+        has_give_perm: false
+    }
+}
+
+/// Outcome of evaluating a JEI cheat request on the server.
+@derive(Copy, Eq)
+pub enum CheatDenyReason {
+    /// Request is authorized and valid.
+    None
+    /// Client cheat mode toggle is disabled.
+    CheatModeDisabled
+    /// Server policy disables all JEI cheat actions.
+    ServerDisabled
+    /// Caller does not meet operator permission level 2+.
+    InsufficientPerm
+    /// Server policy only allows creative mode and caller is not in creative.
+    RequiresCreative
+    /// Server policy only allows `/give` permission and caller lacks it.
+    RequiresGivePerm
+    /// Request payload or parameters failed validation.
+    InvalidRequest
+}
+
+/// Converts `reason` to its compact wire discriminator byte (`0..=6`).
+pub fn CheatDenyReason.to_u8(reason: CheatDenyReason) -> u8 {
+    match reason {
+        .None => 0u8,
+        .CheatModeDisabled => 1u8,
+        .ServerDisabled => 2u8,
+        .InsufficientPerm => 3u8,
+        .RequiresCreative => 4u8,
+        .RequiresGivePerm => 5u8,
+        .InvalidRequest => 6u8,
+    }
+}
+
+/// Converts a wire discriminator byte (`0..=6`) into `CheatDenyReason`.
+pub fn CheatDenyReason.from_u8(code: u8) -> Option<CheatDenyReason> {
+    match code {
+        0u8 => .Some(.None),
+        1u8 => .Some(.CheatModeDisabled),
+        2u8 => .Some(.ServerDisabled),
+        3u8 => .Some(.InsufficientPerm),
+        4u8 => .Some(.RequiresCreative),
+        5u8 => .Some(.RequiresGivePerm),
+        6u8 => .Some(.InvalidRequest),
+        _ => .None,
+    }
+}
+
+/// Returns the HTTP-style status code matching `reason` (`200`, `400`, or `403`).
+pub fn CheatDenyReason.status_code(reason: CheatDenyReason) -> u16 {
+    match reason {
+        .None => UTILITY_STATUS_OK,
+        .InvalidRequest => UTILITY_STATUS_BAD_REQUEST,
+        _ => UTILITY_STATUS_FORBIDDEN,
+    }
+}
+
+/// Returns the JEI localization key for `reason`, or `""` when allowed.
+pub fn CheatDenyReason.lang_key(reason: CheatDenyReason) -> str {
+    match reason {
+        .None => "",
+        .CheatModeDisabled => "jei.chat.error.no.cheat.permission.disabled",
+        .ServerDisabled => "jei.chat.error.no.cheat.permission.enabled",
+        .InsufficientPerm => "jei.chat.error.no.cheat.permission.op",
+        .RequiresCreative => "jei.chat.error.no.cheat.permission.creative",
+        .RequiresGivePerm => "jei.chat.error.no.cheat.permission.give",
+        .InvalidRequest => "jei.chat.error.command.too.long",
+    }
+}
+
+/// Returns the user-facing chat feedback message for `reason`, or `""` when allowed.
+pub fn CheatDenyReason.chat_message(reason: CheatDenyReason) -> str {
+    match reason {
+        .None => "",
+        .CheatModeDisabled => UTILITY_CHAT_ERR_CHEAT_OFF,
+        .ServerDisabled => UTILITY_CHAT_ERR_SERVER_DISABLED,
+        .InsufficientPerm => UTILITY_CHAT_ERR_NOT_OP,
+        .RequiresCreative => UTILITY_CHAT_ERR_NOT_CREATIVE,
+        .RequiresGivePerm => UTILITY_CHAT_ERR_NO_GIVE,
+        .InvalidRequest => UTILITY_CHAT_ERR_INVALID_REQ,
+    }
+}
+
+/// Evaluates whether `caller` is permitted to run cheat actions under `policy`.
+pub fn check_cheat_permission(caller: CheatCallerContext, policy: ServerCheatPolicy) -> CheatDenyReason {
+    if !caller.cheat_enabled {
+        return .CheatModeDisabled
+    }
+    if !policy.enable_for_op && !policy.enable_for_creative && !policy.enable_for_give {
+        return .ServerDisabled
+    }
+    let ok_op: bool = policy.enable_for_op && caller.perm_level >= UTILITY_MIN_PERM_LEVEL
+    let ok_creative: bool = policy.enable_for_creative && caller.is_creative
+    let ok_give: bool = policy.enable_for_give && caller.has_give_perm
+    if ok_op || ok_creative || ok_give {
+        return .None
+    }
+    if policy.enable_for_op {
+        .InsufficientPerm
+    } else if policy.enable_for_creative {
+        .RequiresCreative
+    } else {
+        .RequiresGivePerm
+    }
+}
+
+/// Validates both authorization and payload parameters for `req`.
+pub fn validate_cheat_give(
+    req: CheatGiveRequest,
+    caller: CheatCallerContext,
+    policy: ServerCheatPolicy,
+) -> CheatDenyReason {
+    if !CheatGiveRequest.is_valid(req) {
+        return .InvalidRequest
+    }
+    check_cheat_permission(caller, policy)
+}
+
+/// Decodes and validates a raw 32-byte `"JUT2"` packet on the server.
+pub fn validate_cheat_give_packet(
+    raw: [u8],
+    caller: CheatCallerContext,
+    policy: ServerCheatPolicy,
+) -> (u16, Option<CheatGiveRequest>, CheatDenyReason) {
+    let parsed: Option<CheatGiveRequest> = decode_cheat_give_packet(raw)
+    match parsed {
+        .None => (UTILITY_STATUS_BAD_REQUEST, .None, .InvalidRequest),
+        .Some(req) => {
+            let reason: CheatDenyReason = check_cheat_permission(caller, policy)
+            if reason == .None {
+                (UTILITY_STATUS_OK, .Some(req), .None)
+            } else {
+                (CheatDenyReason.status_code(reason), .None, reason)
+            }
+        },
+    }
+}
+
+/// Result of clicking on the JEI panel while possibly carrying an item stack on the cursor.
+@derive(Copy, Eq)
+pub enum CheatDeleteResult {
+    /// Click did not apply (outside panel, not primary click, or no carried item).
+    NotHandled
+    /// Caller is authorized; emit `UtilityAction.TrashCursor` and clear the carried stack.
+    DeleteCursor
+    /// Caller attempted to delete an item over the panel without permission.
+    Denied(CheatDenyReason)
+}
+
+priv fn ut_point_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    std.f32.is_finite(px)
+        && std.f32.is_finite(py)
+        && std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.w)
+        && std.f32.is_finite(r.h)
+        && r.w > 0.0f32
+        && r.h > 0.0f32
+        && px >= r.x
+        && px < r.x + r.w
+        && py >= r.y
+        && py < r.y + r.h
+}
+
+/// Whether the player cursor is currently holding a carried item stack.
+@derive(Copy, Eq)
+pub enum CursorCarryState {
+    /// Cursor slot is empty.
+    Empty
+    /// Cursor slot holds a non-empty carried item stack.
+    Carrying
+}
+
+/// Evaluates click-to-delete when a player drops a carried stack onto `panel_rect`.
+///
+/// Only triggers when `primary_clicked` is `true`, the pointer lies inside `panel_rect`,
+/// and `cursor == .Carrying`. Returns `NotHandled` when cheat mode is off so normal
+/// clicks are unaffected; returns `Denied` when cheat mode is on but server policy rejects it.
+pub fn try_delete_dragged_on_panel(
+    pointer_x: f32,
+    pointer_y: f32,
+    panel_rect: marrow.Rect,
+    primary_clicked: bool,
+    cursor: CursorCarryState,
+    caller: CheatCallerContext,
+    policy: ServerCheatPolicy,
+) -> CheatDeleteResult {
+    if !primary_clicked || cursor != .Carrying || !ut_point_in_rect(pointer_x, pointer_y, panel_rect) {
+        return .NotHandled
+    }
+    if !caller.cheat_enabled {
+        return .NotHandled
+    }
+    let reason: CheatDenyReason = check_cheat_permission(caller, policy)
+    if reason == .None {
+        .DeleteCursor
+    } else {
+        .Denied(reason)
+    }
+}
+
+/// Converts a `CheatDeleteResult` into `Option<UtilityAction>` (`.Some(.TrashCursor)` on delete).
+pub fn cheat_delete_to_action(res: CheatDeleteResult) -> Option<UtilityAction> {
+    match res {
+        .DeleteCursor => .Some(.TrashCursor),
+        _ => .None,
+    }
+}
+
+/// Draws a sharp translucent red delete-item overlay over `panel_rect` when hovering
+/// with a carried item in cheat mode.
+pub fn render_delete_item_overlay_sdk(
+    panel_rect: marrow.Rect,
+    cursor: CursorCarryState,
+    cheat_enabled: bool,
+) needs { marrow.UiV2 } {
+    if cursor != .Carrying || !cheat_enabled {
+        return
+    }
+    let sr: marrow.Rect = kit_vanilla.snap_rect(panel_rect)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || !marrow.UiV2.hit_test(sr) {
+        return
+    }
+    marrow.UiV2.surface(
+        sr,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: UT_DELETE_OVERLAY_RGBA
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    marrow.UiV2.surface(
+        sr,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: 0u32
+            rgba1: UT_DELETE_BORDER_RGBA
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER | marrow.SURF_FLAG_BORDER_ONLY
+        },
+    )
+    marrow.UiV2.tooltip("jei.cheat.delete.tip", UTILITY_DELETE_ITEM_TOOLTIP)
+}
+
+/// Executes an authorized `CheatGiveRequest` against `player_id` via SDK v2 world services.
+///
+/// `MousePickup` writes the cursor stack with `WorldWrite.set_carried`; `HotbarSlot(slot)`
+/// writes slot `0..=8`; `Inventory` merges into the first matching slot (up to `max_stack`)
+/// or places into the first empty slot across `0..36`.
+pub fn apply_cheat_give(
+    player_id: u32,
+    req: CheatGiveRequest,
+    max_stack: u8,
+    caller: CheatCallerContext,
+    policy: ServerCheatPolicy,
+) -> CheatDenyReason needs { marrow.WorldRead, marrow.WorldWrite } {
+    let reason: CheatDenyReason = validate_cheat_give(req, caller, policy)
+    if reason != .None {
+        return reason
+    }
+    let lim: i64 = if max_stack == 0u8 { INV_SAVE_DEFAULT_LIMIT } else { max_stack.to_i64() }
+    let grant: i64 = if req.count > lim { lim } else { req.count }
+    let rk: resource.ResourceKey = resource.key_from_bits(req.key)
+    let stack: marrow.StackHandle = marrow.StackHandle {
+        key: rk
+        amount: grant
+        aux_val: req.meta_id.to_u64()
+    }
+    match req.target {
+        .MousePickup => {
+            let _: bool = marrow.WorldWrite.set_carried(player_id, stack)
+        },
+        .HotbarSlot(slot) => {
+            let _: bool = marrow.WorldWrite.set_player_slot(player_id, slot.to_u16(), stack)
+        },
+        .Inventory => {
+            let rem: i64 = grant
+            let first_empty: i32 = -1i32
+            let s: u16 = 0u16
+            while s < UTILITY_PLAYER_INV_SLOTS && rem > 0i64 {
+                let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+                if marrow.stack_handle_is_empty(cur) {
+                    if first_empty < 0i32 {
+                        first_empty = s.to_i32()
+                    }
+                } else if cur.key.bits == rk.bits && cur.aux_val == stack.aux_val && cur.amount < lim {
+                    let add: i64 = min_i64(rem, lim - cur.amount)
+                    let updated: marrow.StackHandle = marrow.StackHandle {
+                        key: cur.key
+                        amount: cur.amount + add
+                        aux_val: cur.aux_val
+                    }
+                    let _: bool = marrow.WorldWrite.set_player_slot(player_id, s, updated)
+                    rem -= add
+                }
+                s += 1u16
+            }
+            if rem > 0i64 && first_empty >= 0i32 {
+                let placed: marrow.StackHandle = marrow.StackHandle {
+                    key: rk
+                    amount: rem
+                    aux_val: stack.aux_val
+                }
+                let _: bool = marrow.WorldWrite.set_player_slot(player_id, first_empty.to_u16(), placed)
+            }
+        },
+    }
+    .None
+}
+
+/// Clears `player_id`'s carried cursor stack when `caller` is authorized under `policy`.
+pub fn apply_delete_carried(
+    player_id: u32,
+    caller: CheatCallerContext,
+    policy: ServerCheatPolicy,
+) -> CheatDenyReason needs { marrow.WorldWrite } {
+    let reason: CheatDenyReason = check_cheat_permission(caller, policy)
+    if reason != .None {
+        return reason
+    }
+    let _: bool = marrow.WorldWrite.set_carried(player_id, marrow.stack_handle_empty())
+    .None
+}
+
+/// Encodes a 2-byte server-to-client cheat denial feedback payload.
+pub fn encode_cheat_feedback_packet(reason: CheatDenyReason) -> [u8; 2] {
+    [CheatDenyReason.to_u8(reason), 0u8]
+}
+
+/// Decodes a 2-byte server-to-client cheat denial feedback payload.
+pub fn decode_cheat_feedback_packet(raw: [u8]) -> Option<CheatDenyReason> {
+    if raw.len() != UTILITY_FEEDBACK_BYTES || raw[1u64] != 0u8 {
+        return .None
+    }
+    CheatDenyReason.from_u8(raw[0u64])
+}
+
+/// Sends a compact `CheatDenyReason` packet to `player_id` on `UTILITY_FEEDBACK_CHANNEL`.
+///
+/// Returns `false` without sending when `reason == .None`.
+pub fn send_cheat_denied_packet(player_id: u32, reason: CheatDenyReason) -> bool needs { marrow.Net } {
+    if reason == .None {
+        return false
+    }
+    let pkt: [u8; 2] = encode_cheat_feedback_packet(reason)
+    marrow.Net.send_player(player_id, marrow.channel_hash(UTILITY_FEEDBACK_CHANNEL), pkt)
+}
+
+/// Formats a prefixed chat line for `reason` (or `""` when `reason == .None`).
+pub fn format_cheat_denied_chat(reason: CheatDenyReason) -> str {
+    let msg: str = CheatDenyReason.chat_message(reason)
+    if msg.len() == 0u64 {
+        ""
+    } else {
+        "[JEI] ${msg}"
+    }
+}
+
+/// Logs `reason` at warning level via `marrow.Core.log` when `reason != .None`.
+pub fn log_cheat_denied(reason: CheatDenyReason) needs { marrow.Core } {
+    let line: str = format_cheat_denied_chat(reason)
+    if line.len() > 0u64 {
+        marrow.Core.log(.Warn, line)
+    }
+}
+
+/// Emits a server permission-denied chat message via `marrow.Admin.exec_cmd` when `reason != .None`.
+///
+/// Uses `/tell <target> [JEI] ...` when `target` is a non-empty sanitized player name,
+/// or submits the message directly through `marrow.Admin.broadcast` when `target` is empty.
+pub fn emit_cheat_denied_chat(target: str, reason: CheatDenyReason) needs { marrow.Admin } {
+    let line: str = format_cheat_denied_chat(reason)
+    if line.len() == 0u64 {
+        return
+    }
+    let tb: [u8] = target
+    let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tb.len())
+    let i: u64 = 0u64
+    while i < tb.len() {
+        let c: u8 = tb[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+        if ok {
+            clean.push_byte(c)
+        }
+        i += 1u64
+    }
+    if clean.len() > 0u64 {
+        let who: str = std.text.from_utf8_lossy(clean.view_of())
+        if who.len() > 0u64 {
+            marrow.Admin.exec_cmd("/tell ${who} ${line}")
+            return
+        }
+    }
+    marrow.Admin.broadcast(line)
+}

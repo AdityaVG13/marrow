@@ -756,6 +756,7 @@ pub struct UiContext {
     /// Bounded pool of persistent `input.TextEditController` states keyed by qualified widget ID.
     pub text_fields: UiTextFieldState
     priv scroll_offsets: Map<str, f32>
+    priv drag_icon_drawn: bool
 }
 
 /// Allocates an empty, CPU-ready `UiContext` with `gpu_ready = false`.
@@ -918,6 +919,7 @@ pub fn UiContext.new() -> UiContext {
         hover_ms: 0u32
         text_fields: UiTextFieldState.new()
         scroll_offsets: Map.new<str, f32>()
+        drag_icon_drawn: false
     }
 }
 
@@ -2206,6 +2208,7 @@ pub fn begin_frame(
     ctx.last_tooltip_rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
     ctx.tooltip_active = false
     ctx.tooltip_lines.clear()
+    ctx.drag_icon_drawn = false
     layout.ExclusionSet.clear(mut ctx.excl)
     std.mem.swap<Vec<marrow.Rect>>(mut ctx.popover_rects, mut ctx.prev_popover_rects)
     ctx.popover_rects.clear()
@@ -2611,6 +2614,9 @@ pub fn assemble_layers(mut ctx: UiContext) {
     if ctx.tooltip_active {
         end_tooltip(mut ctx)
     }
+    if ctx.drag_payload.active && !ctx.drag_icon_drawn && ctx.layer_counts[LAYER_DRAG.to_u64()] == 0u32 {
+        draw_active_drag_icon(mut ctx)
+    }
     ctx.inst_bytes.clear()
     ctx.inst_bytes.push_bytes(ctx.layer_bg.view_of())
     ctx.inst_bytes.push_bytes(ctx.layer_base.view_of())
@@ -2626,6 +2632,9 @@ pub fn assemble_layers(mut ctx: UiContext) {
 pub fn assemble_layers_48(mut ctx: UiContext) {
     if ctx.tooltip_active {
         end_tooltip(mut ctx)
+    }
+    if ctx.drag_payload.active && !ctx.drag_icon_drawn && ctx.layer_counts[LAYER_DRAG.to_u64()] == 0u32 {
+        draw_active_drag_icon(mut ctx)
     }
     ctx.inst_bytes_48.clear()
     ctx.inst_bytes_48.push_bytes(ctx.layer_bg_48.view_of())
@@ -3251,12 +3260,12 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
                         }
                         let qw: f32 = g.w.to_f32() * g_scale
                         let qh: f32 = g.h.to_f32() * g_scale
-                        let gy: f32 = pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale
+                        let gy: f32 = snap_px(pen_y + (FONT_CAP_H - g.ascent.to_f32()) * scale)
                         let tex_layer: u8 = if g.page > 255u16 { 255u8 } else { g.page.to_u8() }
                         emit_inst_layer(
                             mut ctx,
                             UiInstance {
-                                x: pen_x
+                                x: snap_px(pen_x)
                                 y: gy
                                 w: qw
                                 h: qh
@@ -3300,12 +3309,12 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
             let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
             let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
             if slot != 0u32 {
-                let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_slot_uv(slot)
+                let (u0, v0, u1, v1): (u16, u16, u16, u16) = active_glyph_uv(ctx, slot)
                 emit_inst(
                     mut ctx,
                     UiInstance {
-                        x: pen_x
-                        y: pen_y
+                        x: snap_px(pen_x)
+                        y: snap_px(pen_y)
                         w: cell_w
                         h: cell_h
                         u0
@@ -5017,7 +5026,9 @@ pub fn surface(mut ctx: UiContext, r: marrow.Rect, style: marrow.SurfaceStyle) {
     )
 }
 
-/// Emits a styled glyph run on `font_page` and records a `marrow.UiRole.Text` node.
+/// Emits a styled glyph run on `font_page` snapped to integer logical pixels, honoring
+/// `marrow.GLYPH_FLAG_*` (`SHADOW`, `ITALIC`, `BOLD`, `RICH`, `NO_NODE`), and records
+/// a `marrow.UiRole.Text` node unless `GLYPH_FLAG_NO_NODE` is set.
 pub fn glyph_run(
     mut ctx: UiContext,
     id: str,
@@ -5027,29 +5038,63 @@ pub fn glyph_run(
     _font_page: u8,
     scale: f32,
     rgba: u32,
-    _flags: u8,
+    flags: u8,
 ) {
     let sc: f32 = if scale > 0.0f32 && std.f32.is_finite(scale) { scale } else { 1.0f32 }
     let full_id: str = qualify_id(ctx.owner_mod, id)
+    let no_node: bool = (flags & marrow.GLYPH_FLAG_NO_NODE) != 0u8
     if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
-        record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+        if !no_node {
+            record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, marrow.Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 })
+        }
         return
     }
-    draw_text_raw(mut ctx, content, x, y, sc, rgba)
-    let bounds: marrow.Rect = marrow.Rect {
-        x
-        y
-        w: measure_text_ctx(ctx, content, sc)
-        h: FONT_LINE_H * sc
+    let sx: f32 = snap_px(x)
+    let sy: f32 = snap_px(y)
+    let shadow: bool = (flags & marrow.GLYPH_FLAG_SHADOW) != 0u8
+    let italic: bool = (flags & marrow.GLYPH_FLAG_ITALIC) != 0u8
+    let bold: bool = (flags & marrow.GLYPH_FLAG_BOLD) != 0u8
+    let rich: bool = (flags & marrow.GLYPH_FLAG_RICH) != 0u8
+    let measured_w: f32 = if rich {
+        draw_rich_text_styled(mut ctx, content, sx, sy, sc, rgba, shadow, bold, italic)
+        measure_rich_width_ctx(ctx, content, rgba, sc)
+    } else if bold || italic {
+        draw_text_plain_styled(mut ctx, content, sx, sy, sc, rgba, shadow, bold, italic)
+        measure_text_ctx(ctx, content, sc)
+    } else if shadow {
+        draw_text_shadow(mut ctx, content, sx, sy, sc, rgba)
+        measure_text_ctx(ctx, content, sc)
+    } else {
+        draw_text_raw(mut ctx, content, sx, sy, sc, rgba)
+        measure_text_ctx(ctx, content, sc)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, bounds)
+    if !no_node {
+        let bounds: marrow.Rect = marrow.Rect {
+            x: sx
+            y: sy
+            w: measured_w
+            h: FONT_LINE_H * sc
+        }
+        record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, bounds)
+    }
 }
 
 priv fn item_view_key(stack: marrow.ItemView) -> u64 {
+    if stack.key != 0u64 {
+        return stack.key
+    }
     if stack.id.len() == 0u64 {
         0u64
     } else {
         std.hash.xxh64(stack.id, stack.nbt_hash)
+    }
+}
+
+priv fn item_view_amount(stack: marrow.ItemView) -> i64 {
+    if stack.count_i64 != 0i64 {
+        stack.count_i64
+    } else {
+        stack.count.to_i64()
     }
 }
 
@@ -5067,10 +5112,21 @@ pub fn item(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect)
     let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let key: u64 = item_view_key(stack)
+    let amt: i64 = item_view_amount(stack)
     if key != 0u64 && sr.w > 0.0f32 && sr.h > 0.0f32 {
-        draw_item_contents(mut ctx, key, stack.count.to_i64(), item_view_dur01(stack), stack.cooldown01, sr, sr)
+        let icon_r: marrow.Rect = if sr.w >= 18.0f32 && sr.h >= 18.0f32 {
+            marrow.Rect {
+                x: snap_px(sr.x + std.f32.floor((sr.w - 16.0f32) * 0.5f32))
+                y: snap_px(sr.y + std.f32.floor((sr.h - 16.0f32) * 0.5f32))
+                w: 16.0f32
+                h: 16.0f32
+            }
+        } else {
+            sr
+        }
+        draw_item_contents(mut ctx, key, amt, item_view_dur01(stack), stack.cooldown01, sr, icon_r)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, stack.count.to_f32(), false, false, sr)
+    record_node(mut ctx, full_id, marrow.UiRole.Slot, stack.id, amt.to_f32(), false, false, sr)
 }
 
 /// Tags a named layout, screenshot, or semantic region and optionally registers a HUD exclusion rect.
@@ -5123,11 +5179,12 @@ pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: ma
 /// and returns the resulting `marrow.SlotAction`.
 pub fn slot(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
     let key: u64 = item_view_key(stack)
+    let amt: i64 = item_view_amount(stack)
     let ev: SlotEvent = item_slot(
         mut ctx,
         id,
         key,
-        stack.count.to_i64(),
+        amt,
         item_view_dur01(stack),
         stack.cooldown01,
         r,
@@ -5139,7 +5196,7 @@ pub fn slot(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect)
         ctx.nodes[last].label = stack.id.clone()
         ctx.nodes[last].checked = ev.hovered
     }
-    if ev.hovered && (stack.id.len() > 0u64 || stack.count > 0u32) {
+    if ev.hovered && (stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 != 0i64) {
         ctx.hovered_item = .Some(marrow.item_view_clone(stack))
     }
     if ev.clicked {

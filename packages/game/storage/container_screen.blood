@@ -46,6 +46,9 @@ pub const QUICK_CRAFT_ADD_CLONE: i32 = 9i32
 /// `SlotAction.QuickCraft` parameter committing an active creative clone drag.
 pub const QUICK_CRAFT_END_CLONE: i32 = 10i32
 
+/// Maximum number of craft batches filled by `TransferMode.CraftStack` (`Shift` + click).
+pub const TRANSFER_CRAFT_STACK_CAP: u32 = 64u32
+
 priv const CS_I32_MAX: i32 = 0x7FFF_FFFFi32
 priv const CS_U32_MAX: u32 = 0xFFFF_FFFFu32
 priv const CS_U32_MASK_U64: u64 = 0xFFFF_FFFFu64
@@ -261,6 +264,142 @@ pub enum TransferStatus {
     InventoryFull,
     /// Rejected because at least one required ingredient was missing for a single craft.
     MissingIngredients,
+    /// Rejected because the recipe dimensions or slot count exceed the target grid (for example 3x3 in 2x2).
+    TooLargeForGrid,
+    /// Some ingredients were missing; available items moved and missing slots received ghost fallback markers.
+    PartialGhost,
+}
+
+/// Execution mode for extended JEI `[+]` recipe transfers.
+@derive(Copy, Eq)
+pub enum TransferMode {
+    /// Transfer ingredients for a single craft (or increment existing complete sets by one).
+    CraftOne,
+    /// Transfer ingredients for up to `TRANSFER_CRAFT_STACK_CAP` (`64`) batches, capped by stack limits.
+    CraftStack,
+    /// Transfer ingredients for as many batches as slot stack caps and available stock permit.
+    CraftAll,
+    /// Populate virtual `SlotKind.GhostFilter` pattern slots without moving real items.
+    FillGhostPattern,
+}
+
+/// Configuration options supplied to `apply_jei_recipe_transfer_ext`.
+@derive(Copy, Eq)
+pub struct TransferOptions {
+    /// Requested transfer execution mode (`CraftOne`, `CraftStack`, `CraftAll`, or `FillGhostPattern`).
+    pub mode: TransferMode
+    /// When `true`, place available real items and emit ghost fallback markers when ingredients are missing.
+    pub allow_partial_ghost: bool
+    /// Whether the requesting player is currently within reach of the container.
+    pub can_reach: bool
+    /// Trimmed shaped recipe width in columns (`0` when shapeless or unconstrained).
+    pub recipe_w: u8
+    /// Trimmed shaped recipe height in rows (`0` when shapeless or unconstrained).
+    pub recipe_h: u8
+    /// Target crafting grid width in columns (`0` to skip 2D dimension enforcement).
+    pub grid_w: u8
+    /// Target crafting grid height in rows (`0` to skip 2D dimension enforcement).
+    pub grid_h: u8
+}
+
+/// Constructs `TransferOptions` without 2D grid bounds or partial ghost fallback.
+pub fn TransferOptions.default(mode: TransferMode, can_reach: bool) -> TransferOptions {
+    TransferOptions {
+        mode: mode,
+        allow_partial_ghost: false,
+        can_reach: can_reach,
+        recipe_w: 0u8,
+        recipe_h: 0u8,
+        grid_w: 0u8,
+        grid_h: 0u8,
+    }
+}
+
+/// Returns a copy of `opts` with partial ghost fallback enabled or disabled.
+pub fn TransferOptions.with_partial_ghost(opts: TransferOptions, allow: bool) -> TransferOptions {
+    TransferOptions { allow_partial_ghost: allow, ..opts }
+}
+
+/// Returns a copy of `opts` with explicit 2D recipe and target-grid dimensions.
+pub fn TransferOptions.with_grid(
+    opts: TransferOptions,
+    recipe_w: u8,
+    recipe_h: u8,
+    grid_w: u8,
+    grid_h: u8,
+) -> TransferOptions {
+    TransferOptions {
+        recipe_w: recipe_w,
+        recipe_h: recipe_h,
+        grid_w: grid_w,
+        grid_h: grid_h,
+        ..opts
+    }
+}
+
+/// Extended summary returned by `apply_jei_recipe_transfer_ext` with a 64-bit `missing_mask`.
+@derive(Copy, Eq)
+pub struct TransferResultExt {
+    /// Outcome status (`Ok` on commit; `PartialGhost` on partial fallback; errors leave state untouched).
+    pub status: TransferStatus
+    /// Transfer mode evaluated for this request.
+    pub mode: TransferMode
+    /// `true` when at least one real or ghost slot in `ContainerSession.slots` changed.
+    pub changed: bool
+    /// Total complete craft batch count satisfied in `target_slots` (`0` on failure or partial ghost).
+    pub craft_count: u32
+    /// Number of container slots modified during this transfer.
+    pub dirty_count: u32
+    /// Index of the first missing entry in `required` on `MissingIngredients` or `PartialGhost` (`-1` otherwise).
+    pub missing_index: i32
+    /// 64-bit bitmask of unsatisfied entries `0..64` (`bit i` set when `required[i]` is missing).
+    pub missing_mask: u64
+    /// 64-bit bitmask of entries `0..64` populated as ghost fallback placeholders or pattern slots.
+    pub ghost_mask: u64
+    /// Total number of missing entries (saturated at `255`, including entries at index `>= 64`).
+    pub missing_count: u8
+    /// Post-transfer `ContainerSession.screen_rev` (incremented on change, unchanged otherwise).
+    pub new_rev: u32
+}
+
+/// Returns `true` when `res.status == TransferStatus.Ok`.
+pub fn TransferResultExt.is_ok(res: TransferResultExt) -> bool {
+    res.status == .Ok
+}
+
+/// Projects `res` onto the compact `TransferResult` summary for legacy callers.
+pub fn TransferResultExt.to_basic(res: TransferResultExt) -> TransferResult {
+    TransferResult {
+        status: res.status,
+        changed: res.changed,
+        craft_count: res.craft_count,
+        dirty_count: res.dirty_count,
+        missing_index: res.missing_index,
+        new_rev: res.new_rev,
+    }
+}
+
+/// Returns `true` when a recipe of size `(recipe_w, recipe_h)` and `active_count` non-empty
+/// ingredients fits inside a `(grid_w, grid_h)` crafting grid.
+///
+/// When `grid_w == 0` or `grid_h == 0`, returns `true` (unconstrained flat/machine transfer).
+pub fn recipe_fits_grid(
+    recipe_w: u8,
+    recipe_h: u8,
+    active_count: u64,
+    grid_w: u8,
+    grid_h: u8,
+) -> bool {
+    if grid_w == 0u8 || grid_h == 0u8 {
+        return true
+    }
+    if recipe_w > 0u8 || recipe_h > 0u8 {
+        if recipe_w > grid_w || recipe_h > grid_h {
+            return false
+        }
+    }
+    let cap: u64 = grid_w.to_u64() * grid_h.to_u64()
+    active_count <= cap
 }
 
 /// Summary returned by `apply_jei_recipe_transfer`.
@@ -1598,22 +1737,86 @@ pub fn apply_click(
     cs_click_result(.NoChange, false, false, 0u32, dropped, s.screen_rev)
 }
 
-priv fn cs_transfer_result(
+priv fn cs_transfer_result_ext(
     status: TransferStatus,
+    mode: TransferMode,
     changed: bool,
     craft_count: u32,
     dirty_count: u32,
     missing_index: i32,
+    missing_mask: u64,
+    ghost_mask: u64,
+    missing_count: u8,
     new_rev: u32,
-) -> TransferResult {
-    TransferResult {
+) -> TransferResultExt {
+    TransferResultExt {
         status: status,
+        mode: mode,
         changed: changed,
         craft_count: craft_count,
         dirty_count: dirty_count,
         missing_index: missing_index,
+        missing_mask: missing_mask,
+        ghost_mask: ghost_mask,
+        missing_count: missing_count,
         new_rev: new_rev,
     }
+}
+
+priv fn cs_lookup_item_max_stack(item_max_stacks: [(u64, i32)], item_hash: u64) -> i32 {
+    if item_hash == 0u64 {
+        return 0i32
+    }
+    let i: u64 = 0u64
+    while i < item_max_stacks.len() {
+        let (ih, ms): (u64, i32) = item_max_stacks[i]
+        if ih == item_hash && ms > 0i32 {
+            return ms
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn cs_slot_cap_with_defs(def: SlotDef, stack: SlotStack, item_max_stacks: [(u64, i32)]) -> i32 {
+    let def_ms: i32 = cs_lookup_item_max_stack(item_max_stacks, stack.item_hash)
+    let eff: i32 = if def_ms > 0i32 { def_ms } else { SlotStack.effective_max(stack) }
+    if def.max_stack_override > 0i32 && def.max_stack_override < eff {
+        return def.max_stack_override
+    }
+    eff
+}
+
+priv fn cs_ghost_cap_for(
+    def: SlotDef,
+    item_hash: u64,
+    req_count: i32,
+    item_max_stacks: [(u64, i32)],
+) -> i32 {
+    let def_ms: i32 = cs_lookup_item_max_stack(item_max_stacks, item_hash)
+    let base: i32 = if def_ms > 0i32 { def_ms } else { MIRROR_DEFAULT_MAX_STACK }
+    let capped: i32 = if def.max_stack_override > 0i32 && def.max_stack_override < base {
+        def.max_stack_override
+    } else {
+        base
+    }
+    if req_count > capped { req_count } else { capped }
+}
+
+priv fn cs_first_tag_item(s: ContainerSession, tag_hash: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < s.item_tags.len() {
+        let (ih, th): (u64, u64) = s.item_tags[i]
+        if th == tag_hash && ih != 0u64 {
+            return ih
+        }
+        i += 1u64
+    }
+    tag_hash
+}
+
+priv fn cs_resolve_ghost_key(s: ContainerSession, req_hash: u64, is_tag: bool) -> u64 {
+    if is_tag { cs_first_tag_item(s, req_hash) } else { req_hash }
 }
 
 priv fn cs_clone_slots(s: ContainerSession, count: u64) -> Vec<SlotStack> {
@@ -1688,7 +1891,7 @@ priv fn cs_count_player_exact(
     total
 }
 
-priv fn cs_pick_jei_candidate(
+priv fn cs_pick_jei_candidate_capped(
     s: ContainerSession,
     work: [SlotStack],
     count: u64,
@@ -1696,6 +1899,7 @@ priv fn cs_pick_jei_candidate(
     req_hash: u64,
     is_tag: bool,
     need: i64,
+    item_max_stacks: [(u64, i32)],
 ) -> (bool, u64, u32) {
     let meta_pass: u8 = 0u8
     while meta_pass < 2u8 {
@@ -1711,7 +1915,7 @@ priv fn cs_pick_jei_candidate(
                         if meta_ok
                             && cs_req_matches(s, st.item_hash, req_hash, is_tag)
                             && cs_slot_accepts_item(s, target_def, st.item_hash)
-                            && need <= cs_slot_cap(target_def, st).to_i64()
+                            && need <= cs_slot_cap_with_defs(target_def, st, item_max_stacks).to_i64()
                             && cs_count_player_exact(s, work, count, st.item_hash, st.meta_id) >= need
                         {
                             return (true, st.item_hash, st.meta_id)
@@ -1727,7 +1931,7 @@ priv fn cs_pick_jei_candidate(
     (false, 0u64, 0u32)
 }
 
-priv fn cs_pull_exact_into_target(
+priv fn cs_pull_exact_into_target_capped(
     s: ContainerSession,
     mut work: Vec<SlotStack>,
     count: u64,
@@ -1735,10 +1939,27 @@ priv fn cs_pull_exact_into_target(
     item_hash: u64,
     meta_id: u32,
     to_pull_in: i64,
+    item_max_stacks: [(u64, i32)],
     mut inv: PlayerInvMirror,
 ) -> bool {
     let to_pull: i64 = to_pull_in
     let target_def: SlotDef = s.defs[tid]
+    let def_ms: i32 = cs_lookup_item_max_stack(item_max_stacks, item_hash)
+    let eff_def: SlotDef = if def_ms > 0i32
+        && (target_def.max_stack_override <= 0i32 || def_ms < target_def.max_stack_override)
+    {
+        SlotDef {
+            id: target_def.id,
+            kind: target_def.kind,
+            group_id: target_def.group_id,
+            x: target_def.x,
+            y: target_def.y,
+            max_stack_override: def_ms,
+            allowed_tag_hash: target_def.allowed_tag_hash,
+        }
+    } else {
+        target_def
+    }
     let kind_pass: u8 = 0u8
     while kind_pass < 2u8 && to_pull > 0i64 {
         let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
@@ -1749,11 +1970,24 @@ priv fn cs_pull_exact_into_target(
                 if !SlotStack.is_empty(src) && src.item_hash == item_hash && src.meta_id == meta_id {
                     let take_i64: i64 = if src.count.to_i64() < to_pull { src.count.to_i64() } else { to_pull }
                     let take: i32 = take_i64.to_i32()
-                    let chunk: SlotStack = cs_with_count(src, take)
-                    let dst: SlotStack = work[tid]
-                    if cs_move_one_via_pim(mut inv, mut chunk, mut dst, target_def, SlotStack.is_empty(dst)) {
+                    let cap: i32 = cs_slot_cap_with_defs(target_def, src, item_max_stacks)
+                    let chunk: SlotStack = if def_ms > 0i32 {
+                        SlotStack.new(src.item_hash, take, def_ms, src.meta_id)
+                    } else {
+                        cs_with_count(src, take)
+                    }
+                    let dst: SlotStack = if !SlotStack.is_empty(work[tid]) && def_ms > 0i32 {
+                        cs_with_max(work[tid], def_ms)
+                    } else {
+                        work[tid]
+                    }
+                    if cs_move_one_via_pim(mut inv, mut chunk, mut dst, eff_def, SlotStack.is_empty(dst)) {
                         let moved: i32 = take - chunk.count
-                        work[tid] = dst
+                        work[tid] = if def_ms > 0i32 && cap > 0i32 {
+                            cs_with_max(dst, cap)
+                        } else {
+                            dst
+                        }
                         work[i] = cs_with_count(src, src.count - moved)
                         to_pull -= moved.to_i64()
                     }
@@ -1766,7 +2000,28 @@ priv fn cs_pull_exact_into_target(
     to_pull == 0i64
 }
 
-priv fn cs_try_fill_jei_batch(
+priv fn cs_record_missing(
+    ri: u64,
+    mut first_missing: i32,
+    mut miss_mask: u64,
+    mut miss_count: u8,
+    mut miss_flags: [u8],
+) {
+    if first_missing < 0i32 {
+        first_missing = ri.to_i32()
+    }
+    if ri < 64u64 {
+        miss_mask = miss_mask | (1u64 << ri)
+    }
+    if ri < miss_flags.len() {
+        miss_flags[ri] = 1u8
+    }
+    if miss_count < 255u8 {
+        miss_count += 1u8
+    }
+}
+
+priv fn cs_try_fill_jei_batch_mask(
     s: ContainerSession,
     base: [SlotStack],
     count: u64,
@@ -1774,10 +2029,21 @@ priv fn cs_try_fill_jei_batch(
     target_slots: [u16],
     order: [u64],
     batch_k: u32,
+    item_max_stacks: [(u64, i32)],
+    stop_on_first: bool,
     mut trial: Vec<SlotStack>,
+    mut miss_flags: [u8],
     mut inv: PlayerInvMirror,
-) -> i32 {
+) -> (i32, u64, u8) {
     cs_copy_slots(base, mut trial)
+    let fi: u64 = 0u64
+    while fi < miss_flags.len() {
+        miss_flags[fi] = 0u8
+        fi += 1u64
+    }
+    let first_missing: i32 = -1i32
+    let miss_mask: u64 = 0u64
+    let miss_count: u8 = 0u8
     let k_i64: i64 = batch_k.to_i64()
     let oi: u64 = 0u64
     while oi < order.len() {
@@ -1787,35 +2053,76 @@ priv fn cs_try_fill_jei_batch(
             let need: i64 = req_count.to_i64() * k_i64
             let tid: u64 = target_slots[ri].to_u64()
             let target_def: SlotDef = s.defs[tid]
-            let cur: SlotStack = trial[tid]
-            if SlotStack.is_empty(cur) {
-                let (found, ih, mid): (bool, u64, u32) = cs_pick_jei_candidate(s, trial.view_of(), count, target_def, req_hash, is_tag, need)
-                if !found {
-                    return ri.to_i32()
-                }
-                if !cs_pull_exact_into_target(s, mut trial, count, tid, ih, mid, need, mut inv) {
-                    return ri.to_i32()
-                }
+            if target_def.kind == .GhostFilter {
+                let gkey: u64 = cs_resolve_ghost_key(s, req_hash, is_tag)
+                let gcap: i32 = cs_ghost_cap_for(target_def, gkey, req_count, item_max_stacks)
+                trial[tid] = SlotStack.new(gkey, req_count, gcap, 0u32)
             } else {
-                let cur_i64: i64 = cur.count.to_i64()
-                if cur_i64 < need {
-                    let cap_i64: i64 = cs_slot_cap(target_def, cur).to_i64()
-                    if need > cap_i64 {
-                        return ri.to_i32()
+                let cur: SlotStack = trial[tid]
+                let slot_ok: bool = true
+                if SlotStack.is_empty(cur) {
+                    let (found, ih, mid): (bool, u64, u32) = cs_pick_jei_candidate_capped(
+                        s,
+                        trial.view_of(),
+                        count,
+                        target_def,
+                        req_hash,
+                        is_tag,
+                        need,
+                        item_max_stacks,
+                    )
+                    if !found {
+                        slot_ok = false
+                    } else if !cs_pull_exact_into_target_capped(
+                        s,
+                        mut trial,
+                        count,
+                        tid,
+                        ih,
+                        mid,
+                        need,
+                        item_max_stacks,
+                        mut inv,
+                    ) {
+                        slot_ok = false
                     }
-                    let extra: i64 = need - cur_i64
-                    if cs_count_player_exact(s, trial.view_of(), count, cur.item_hash, cur.meta_id) < extra {
-                        return ri.to_i32()
+                } else {
+                    let cur_i64: i64 = cur.count.to_i64()
+                    if cur_i64 < need {
+                        let cap_i64: i64 = cs_slot_cap_with_defs(target_def, cur, item_max_stacks).to_i64()
+                        if need > cap_i64 {
+                            slot_ok = false
+                        } else {
+                            let extra: i64 = need - cur_i64
+                            if cs_count_player_exact(s, trial.view_of(), count, cur.item_hash, cur.meta_id) < extra {
+                                slot_ok = false
+                            } else if !cs_pull_exact_into_target_capped(
+                                s,
+                                mut trial,
+                                count,
+                                tid,
+                                cur.item_hash,
+                                cur.meta_id,
+                                extra,
+                                item_max_stacks,
+                                mut inv,
+                            ) {
+                                slot_ok = false
+                            }
+                        }
                     }
-                    if !cs_pull_exact_into_target(s, mut trial, count, tid, cur.item_hash, cur.meta_id, extra, mut inv) {
-                        return ri.to_i32()
+                }
+                if !slot_ok {
+                    cs_record_missing(ri, mut first_missing, mut miss_mask, mut miss_count, mut miss_flags)
+                    if stop_on_first {
+                        return (first_missing, miss_mask, miss_count)
                     }
                 }
             }
         }
         oi += 1u64
     }
-    -1i32
+    (first_missing, miss_mask, miss_count)
 }
 
 priv fn cs_commit_jei_work(mut s: ContainerSession, work: [SlotStack], count: u64) -> u32 {
@@ -1837,61 +2144,144 @@ priv fn cs_commit_jei_work(mut s: ContainerSession, work: [SlotStack], count: u6
     dirty_count
 }
 
-/// Atomically transfers matching ingredients from `PlayerMain` and `PlayerHotbar` into
-/// `target_slots` for a JEI `[+]` recipe request.
-///
-/// Each entry in `required` is `(item_or_tag_hash, count_per_craft, is_tag)` paired with the
-/// matching slot identifier in `target_slots`. Previous mismatched items occupying `target_slots`
-/// are returned to `PlayerMain` and `PlayerHotbar` first. Exact items (`is_tag == false`) are
-/// allocated before tag wildcards (`is_tag == true`), and `meta_id` is preserved without mixing
-/// incompatible metadata within a slot. When `max_craft` is `true`, binary search finds the
-/// largest feasible batch count. Any error (`OutOfReach`, `StaleRevision`, `InvalidRequest`,
-/// `InvalidTarget`, `InventoryFull`, or `MissingIngredients`) aborts with zero mutation to `s`.
-pub fn apply_jei_recipe_transfer(
+priv fn cs_apply_ghost_pattern_only(
     mut s: ContainerSession,
-    rev: u32,
+    count: u64,
     required: [(u64, i32, bool)],
     target_slots: [u16],
-    max_craft: bool,
-    can_reach: bool,
-) -> TransferResult {
-    if !can_reach {
-        return cs_transfer_result(.OutOfReach, false, 0u32, 0u32, -1i32, s.screen_rev)
-    }
-    if rev != s.screen_rev {
-        return cs_transfer_result(.StaleRevision, false, 0u32, 0u32, -1i32, s.screen_rev)
-    }
+    item_max_stacks: [(u64, i32)],
+) -> TransferResultExt {
     let req_len: u64 = required.len()
-    if req_len != target_slots.len() {
-        return cs_transfer_result(.InvalidRequest, false, 0u32, 0u32, -1i32, s.screen_rev)
-    }
-    if req_len == 0u64 {
-        return cs_transfer_result(.NoChange, false, 0u32, 0u32, -1i32, s.screen_rev)
-    }
-    let count: u64 = cs_slot_count(s)
-    let has_required: bool = false
+    let has_any: bool = false
     let vi: u64 = 0u64
     while vi < req_len {
         let (rh, rc, _): (u64, i32, bool) = required[vi]
         if rc < 0i32 || (rc > 0i32 && rh == 0u64) {
-            return cs_transfer_result(.InvalidRequest, false, 0u32, 0u32, -1i32, s.screen_rev)
+            return cs_transfer_result_ext(.InvalidRequest, .FillGhostPattern, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
         }
         if rc > 0i32 {
-            has_required = true
+            has_any = true
         }
         let tid_u16: u16 = target_slots[vi]
         let tid: u64 = tid_u16.to_u64()
-        if tid >= count {
-            return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
-        }
-        let tdef: SlotDef = s.defs[tid]
-        if !SlotKind.is_writable(tdef.kind) || SlotKind.is_player_inv(tdef.kind) {
-            return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
+        if tid >= count || s.defs[tid].kind != .GhostFilter {
+            return cs_transfer_result_ext(.InvalidTarget, .FillGhostPattern, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
         }
         let dj: u64 = 0u64
         while dj < vi {
             if target_slots[dj] == tid_u16 {
-                return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
+                return cs_transfer_result_ext(.InvalidTarget, .FillGhostPattern, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+            }
+            dj += 1u64
+        }
+        vi += 1u64
+    }
+    let work: Vec<SlotStack> = cs_clone_slots(s, count)
+    let ghost_mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < req_len {
+        let (rh, rc, is_tag): (u64, i32, bool) = required[i]
+        let tid: u64 = target_slots[i].to_u64()
+        if rc > 0i32 && rh != 0u64 {
+            let gkey: u64 = cs_resolve_ghost_key(s, rh, is_tag)
+            let gcap: i32 = cs_ghost_cap_for(s.defs[tid], gkey, rc, item_max_stacks)
+            work[tid] = SlotStack.new(gkey, rc, gcap, 0u32)
+            if i < 64u64 {
+                ghost_mask = ghost_mask | (1u64 << i)
+            }
+        } else {
+            work[tid] = SlotStack.empty()
+        }
+        i += 1u64
+    }
+    let dirty: u32 = cs_commit_jei_work(mut s, work.view_of(), count)
+    let crafts: u32 = if has_any { 1u32 } else { 0u32 }
+    if dirty > 0u32 {
+        return cs_transfer_result_ext(.Ok, .FillGhostPattern, true, crafts, dirty, -1i32, 0u64, ghost_mask, 0u8, s.screen_rev)
+    }
+    cs_transfer_result_ext(.NoChange, .FillGhostPattern, false, crafts, 0u32, -1i32, 0u64, ghost_mask, 0u8, s.screen_rev)
+}
+
+/// Atomically transfers matching ingredients from `PlayerMain` and `PlayerHotbar` into
+/// `target_slots` using extended JEI transfer semantics (`TransferMode`, 64-bit `missing_mask`,
+/// optional partial ghost fallback, 2D grid fit checks, and `ItemDef.max_stack` overrides).
+///
+/// - When `opts.grid_w > 0 && opts.grid_h > 0`, rejects recipes whose dimensions or active
+///   ingredient count exceed `grid_w x grid_h` with `TransferStatus.TooLargeForGrid` and zero mutation.
+/// - When `opts.mode == .FillGhostPattern`, requires every target slot to be `SlotKind.GhostFilter`
+///   and populates zero-mass template stacks without modifying player inventory.
+/// - When `item_max_stacks` contains `(item_hash, max_stack)` with `max_stack > 0`, enforces that
+///   stack ceiling (further clamped by `SlotDef.max_stack_override`) even on empty target slots.
+/// - On missing ingredients for batch 1, always reports the full 64-bit `missing_mask` and
+///   `missing_count`. When `opts.allow_partial_ghost` is `false`, aborts with zero mutation. When
+///   `true`, commits all available real items (preserving exact real item mass via `compute_total_mass`),
+///   writes virtual ghost placeholders into matching `ghost_slots` (when supplied and `GhostFilter`),
+///   sets `ghost_mask` for every missing slot `0..64`, and returns `TransferStatus.PartialGhost`.
+pub fn apply_jei_recipe_transfer_ext(
+    mut s: ContainerSession,
+    rev: u32,
+    required: [(u64, i32, bool)],
+    target_slots: [u16],
+    ghost_slots: [u16],
+    item_max_stacks: [(u64, i32)],
+    opts: TransferOptions,
+) -> TransferResultExt {
+    let mode: TransferMode = opts.mode
+    if !opts.can_reach {
+        return cs_transfer_result_ext(.OutOfReach, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+    if rev != s.screen_rev {
+        return cs_transfer_result_ext(.StaleRevision, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+    let req_len: u64 = required.len()
+    let active_count: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < req_len {
+        let (_, rc, _): (u64, i32, bool) = required[ai]
+        if rc > 0i32 {
+            active_count += 1u64
+        }
+        ai += 1u64
+    }
+    if !recipe_fits_grid(opts.recipe_w, opts.recipe_h, active_count, opts.grid_w, opts.grid_h) {
+        return cs_transfer_result_ext(.TooLargeForGrid, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+    if req_len != target_slots.len() {
+        return cs_transfer_result_ext(.InvalidRequest, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+    if req_len == 0u64 {
+        return cs_transfer_result_ext(.NoChange, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+    let count: u64 = cs_slot_count(s)
+    if mode == .FillGhostPattern {
+        return cs_apply_ghost_pattern_only(mut s, count, required, target_slots, item_max_stacks)
+    }
+    let has_ghost_companions: bool = ghost_slots.len() > 0u64
+    if has_ghost_companions && ghost_slots.len() != req_len {
+        return cs_transfer_result_ext(.InvalidTarget, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+    }
+
+    let has_required: bool = active_count > 0u64
+    let vi: u64 = 0u64
+    while vi < req_len {
+        let (rh, rc, _): (u64, i32, bool) = required[vi]
+        if rc < 0i32 || (rc > 0i32 && rh == 0u64) {
+            return cs_transfer_result_ext(.InvalidRequest, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+        }
+        let tid_u16: u16 = target_slots[vi]
+        let tid: u64 = tid_u16.to_u64()
+        if tid >= count {
+            return cs_transfer_result_ext(.InvalidTarget, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+        }
+        let tdef: SlotDef = s.defs[tid]
+        let allow_ghost_slot: bool = opts.allow_partial_ghost && tdef.kind == .GhostFilter
+        if (!SlotKind.is_writable(tdef.kind) && !allow_ghost_slot) || SlotKind.is_player_inv(tdef.kind) {
+            return cs_transfer_result_ext(.InvalidTarget, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+        }
+        let dj: u64 = 0u64
+        while dj < vi {
+            if target_slots[dj] == tid_u16 {
+                return cs_transfer_result_ext(.InvalidTarget, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
             }
             dj += 1u64
         }
@@ -1904,13 +2294,21 @@ pub fn apply_jei_recipe_transfer(
     while ci < req_len {
         let (rh, rc, is_tag): (u64, i32, bool) = required[ci]
         let tid: u64 = target_slots[ci].to_u64()
-        let cur: SlotStack = base[tid]
-        if !SlotStack.is_empty(cur) {
-            let matches: bool = rc > 0i32 && cs_req_matches(s, cur.item_hash, rh, is_tag) && cs_slot_accepts_item(s, s.defs[tid], cur.item_hash)
-            if !matches {
+        if s.defs[tid].kind == .GhostFilter {
+            if rc == 0i32 || rh == 0u64 {
                 base[tid] = SlotStack.empty()
-                if !cs_return_stack_to_player(s, mut base, count, cur, mut inv) {
-                    return cs_transfer_result(.InventoryFull, false, 0u32, 0u32, -1i32, s.screen_rev)
+            }
+        } else {
+            let cur: SlotStack = base[tid]
+            if !SlotStack.is_empty(cur) {
+                let matches: bool = rc > 0i32
+                    && cs_req_matches(s, cur.item_hash, rh, is_tag)
+                    && cs_slot_accepts_item(s, s.defs[tid], cur.item_hash)
+                if !matches {
+                    base[tid] = SlotStack.empty()
+                    if !cs_return_stack_to_player(s, mut base, count, cur, mut inv) {
+                        return cs_transfer_result_ext(.InventoryFull, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
+                    }
                 }
             }
         }
@@ -1920,9 +2318,9 @@ pub fn apply_jei_recipe_transfer(
     if !has_required {
         let dirty: u32 = cs_commit_jei_work(mut s, base.view_of(), count)
         if dirty > 0u32 {
-            return cs_transfer_result(.Ok, true, 0u32, dirty, -1i32, s.screen_rev)
+            return cs_transfer_result_ext(.Ok, mode, true, 0u32, dirty, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
         }
-        return cs_transfer_result(.NoChange, false, 0u32, 0u32, -1i32, s.screen_rev)
+        return cs_transfer_result_ext(.NoChange, mode, false, 0u32, 0u32, -1i32, 0u64, 0u64, 0u8, s.screen_rev)
     }
 
     let order: Vec<u64> = Vec.with_capacity<u64>(req_len)
@@ -1941,42 +2339,53 @@ pub fn apply_jei_recipe_transfer(
 
     let min_existing: u32 = CS_U32_MAX
     let hi_bound: u32 = CS_U32_MAX
+    let has_real_required: bool = false
     let ei: u64 = 0u64
     while ei < req_len {
         let (rh, rc, is_tag): (u64, i32, bool) = required[ei]
         if rc > 0i32 {
             let tid: u64 = target_slots[ei].to_u64()
             let tdef: SlotDef = s.defs[tid]
-            let cur: SlotStack = base[tid]
-            let cur_sets: u32 = if SlotStack.is_empty(cur) { 0u32 } else { (cur.count / rc).to_u32() }
-            if cur_sets < min_existing {
-                min_existing = cur_sets
-            }
-            let max_cap: i32 = if !SlotStack.is_empty(cur) {
-                cs_slot_cap(tdef, cur)
-            } else {
-                let best_c: i32 = 0i32
-                let pi: u64 = 0u64
-                while pi < count {
-                    if SlotKind.is_player_inv(s.defs[pi].kind) {
-                        let ps: SlotStack = base[pi]
-                        if !SlotStack.is_empty(ps) && cs_req_matches(s, ps.item_hash, rh, is_tag) && cs_slot_accepts_item(s, tdef, ps.item_hash) {
-                            let c: i32 = cs_slot_cap(tdef, ps)
-                            if c > best_c {
-                                best_c = c
+            if tdef.kind != .GhostFilter {
+                has_real_required = true
+                let cur: SlotStack = base[tid]
+                let cur_sets: u32 = if SlotStack.is_empty(cur) { 0u32 } else { (cur.count / rc).to_u32() }
+                if cur_sets < min_existing {
+                    min_existing = cur_sets
+                }
+                let max_cap: i32 = if !SlotStack.is_empty(cur) {
+                    cs_slot_cap_with_defs(tdef, cur, item_max_stacks)
+                } else {
+                    let best_c: i32 = 0i32
+                    let pi: u64 = 0u64
+                    while pi < count {
+                        if SlotKind.is_player_inv(s.defs[pi].kind) {
+                            let ps: SlotStack = base[pi]
+                            if !SlotStack.is_empty(ps)
+                                && cs_req_matches(s, ps.item_hash, rh, is_tag)
+                                && cs_slot_accepts_item(s, tdef, ps.item_hash)
+                            {
+                                let c: i32 = cs_slot_cap_with_defs(tdef, ps, item_max_stacks)
+                                if c > best_c {
+                                    best_c = c
+                                }
                             }
                         }
+                        pi += 1u64
                     }
-                    pi += 1u64
+                    best_c
                 }
-                best_c
-            }
-            let slot_hi: u32 = if max_cap <= 0i32 { 0u32 } else { (max_cap / rc).to_u32() }
-            if slot_hi < hi_bound {
-                hi_bound = slot_hi
+                let slot_hi: u32 = if max_cap <= 0i32 { 0u32 } else { (max_cap / rc).to_u32() }
+                if slot_hi < hi_bound {
+                    hi_bound = slot_hi
+                }
             }
         }
         ei += 1u64
+    }
+    if !has_real_required {
+        min_existing = 0u32
+        hi_bound = 1u32
     }
     if min_existing == CS_U32_MAX {
         min_existing = 0u32
@@ -1987,22 +2396,103 @@ pub fn apply_jei_recipe_transfer(
     if hi_bound > CS_I32_MAX.to_u32() {
         hi_bound = CS_I32_MAX.to_u32()
     }
+    if mode == .CraftStack && hi_bound > TRANSFER_CRAFT_STACK_CAP {
+        hi_bound = TRANSFER_CRAFT_STACK_CAP
+    }
 
+    let is_max_mode: bool = mode == .CraftStack || mode == .CraftAll
     let best_work: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
     let trial: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
+    let miss_flags: Vec<u8> = Vec.filled<u8>(req_len, 0u8)
+    let scratch_flags: Vec<u8> = Vec.new<u8>()
     let best_k: u32 = 0u32
+    let ghost_mask: u64 = 0u64
 
     if min_existing == 0u32 {
-        let miss: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), 1u32, mut best_work, mut inv)
-        if miss >= 0i32 {
-            return cs_transfer_result(.MissingIngredients, false, 0u32, 0u32, miss, s.screen_rev)
+        let (first_miss, miss_mask, miss_count): (i32, u64, u8) = cs_try_fill_jei_batch_mask(
+            s,
+            base.view_of(),
+            count,
+            required,
+            target_slots,
+            order.view_of(),
+            1u32,
+            item_max_stacks,
+            false,
+            mut best_work,
+            mut miss_flags,
+            mut inv,
+        )
+        if miss_count > 0u8 {
+            if !opts.allow_partial_ghost {
+                return cs_transfer_result_ext(
+                    .MissingIngredients,
+                    mode,
+                    false,
+                    0u32,
+                    0u32,
+                    first_miss,
+                    miss_mask,
+                    0u64,
+                    miss_count,
+                    s.screen_rev,
+                )
+            }
+            let gi: u64 = 0u64
+            while gi < req_len {
+                let (rh, rc, is_tag): (u64, i32, bool) = required[gi]
+                let tid: u64 = target_slots[gi].to_u64()
+                if s.defs[tid].kind == .GhostFilter && rc > 0i32 && rh != 0u64 && gi < 64u64 {
+                    ghost_mask = ghost_mask | (1u64 << gi)
+                }
+                if miss_flags[gi] != 0u8 && rc > 0i32 && rh != 0u64 {
+                    if gi < 64u64 {
+                        ghost_mask = ghost_mask | (1u64 << gi)
+                    }
+                    if has_ghost_companions {
+                        let gid: u64 = ghost_slots[gi].to_u64()
+                        if gid < count && s.defs[gid].kind == .GhostFilter {
+                            let gkey: u64 = cs_resolve_ghost_key(s, rh, is_tag)
+                            let gcap: i32 = cs_ghost_cap_for(s.defs[gid], gkey, rc, item_max_stacks)
+                            best_work[gid] = SlotStack.new(gkey, rc, gcap, 0u32)
+                        }
+                    }
+                }
+                gi += 1u64
+            }
+            let dirty_p: u32 = cs_commit_jei_work(mut s, best_work.view_of(), count)
+            return cs_transfer_result_ext(
+                .PartialGhost,
+                mode,
+                dirty_p > 0u32,
+                0u32,
+                dirty_p,
+                first_miss,
+                miss_mask,
+                ghost_mask,
+                miss_count,
+                s.screen_rev,
+            )
         }
         best_k = 1u32
     } else {
         cs_copy_slots(base.view_of(), mut best_work)
         best_k = min_existing
-        if !max_craft && min_existing < hi_bound {
-            let miss_next: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), min_existing + 1u32, mut trial, mut inv)
+        if !is_max_mode && min_existing < hi_bound {
+            let (miss_next, _, _): (i32, u64, u8) = cs_try_fill_jei_batch_mask(
+                s,
+                base.view_of(),
+                count,
+                required,
+                target_slots,
+                order.view_of(),
+                min_existing + 1u32,
+                item_max_stacks,
+                true,
+                mut trial,
+                mut scratch_flags,
+                mut inv,
+            )
             if miss_next < 0i32 {
                 best_k = min_existing + 1u32
                 let prev: Vec<SlotStack> = std.mem.replace<Vec<SlotStack>>(mut best_work, move trial)
@@ -2011,12 +2501,25 @@ pub fn apply_jei_recipe_transfer(
         }
     }
 
-    if max_craft && hi_bound > best_k {
+    if is_max_mode && hi_bound > best_k {
         let lo: u32 = best_k + 1u32
         let hi: u32 = hi_bound
         while lo <= hi {
             let mid: u32 = lo + (hi - lo) / 2u32
-            let miss_m: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), mid, mut trial, mut inv)
+            let (miss_m, _, _): (i32, u64, u8) = cs_try_fill_jei_batch_mask(
+                s,
+                base.view_of(),
+                count,
+                required,
+                target_slots,
+                order.view_of(),
+                mid,
+                item_max_stacks,
+                true,
+                mut trial,
+                mut scratch_flags,
+                mut inv,
+            )
             if miss_m < 0i32 {
                 best_k = mid
                 let prev: Vec<SlotStack> = std.mem.replace<Vec<SlotStack>>(mut best_work, move trial)
@@ -2028,11 +2531,54 @@ pub fn apply_jei_recipe_transfer(
         }
     }
 
+    let gi2: u64 = 0u64
+    while gi2 < req_len && gi2 < 64u64 {
+        let (rh, rc, _): (u64, i32, bool) = required[gi2]
+        let tid: u64 = target_slots[gi2].to_u64()
+        if s.defs[tid].kind == .GhostFilter && rc > 0i32 && rh != 0u64 {
+            ghost_mask = ghost_mask | (1u64 << gi2)
+        }
+        gi2 += 1u64
+    }
+
     let dirty: u32 = cs_commit_jei_work(mut s, best_work.view_of(), count)
     if dirty > 0u32 {
-        return cs_transfer_result(.Ok, true, best_k, dirty, -1i32, s.screen_rev)
+        return cs_transfer_result_ext(.Ok, mode, true, best_k, dirty, -1i32, 0u64, ghost_mask, 0u8, s.screen_rev)
     }
-    cs_transfer_result(.NoChange, false, best_k, 0u32, -1i32, s.screen_rev)
+    cs_transfer_result_ext(.NoChange, mode, false, best_k, 0u32, -1i32, 0u64, ghost_mask, 0u8, s.screen_rev)
+}
+
+/// Atomically transfers matching ingredients from `PlayerMain` and `PlayerHotbar` into
+/// `target_slots` for a JEI `[+]` recipe request.
+///
+/// Each entry in `required` is `(item_or_tag_hash, count_per_craft, is_tag)` paired with the
+/// matching slot identifier in `target_slots`. Previous mismatched items occupying `target_slots`
+/// are returned to `PlayerMain` and `PlayerHotbar` first. Exact items (`is_tag == false`) are
+/// allocated before tag wildcards (`is_tag == true`), and `meta_id` is preserved without mixing
+/// incompatible metadata within a slot. When `max_craft` is `true`, binary search finds the
+/// largest feasible batch count. Any error (`OutOfReach`, `StaleRevision`, `InvalidRequest`,
+/// `InvalidTarget`, `InventoryFull`, or `MissingIngredients`) aborts with zero mutation to `s`.
+pub fn apply_jei_recipe_transfer(
+    mut s: ContainerSession,
+    rev: u32,
+    required: [(u64, i32, bool)],
+    target_slots: [u16],
+    max_craft: bool,
+    can_reach: bool,
+) -> TransferResult {
+    let empty_ghost: Vec<u16> = Vec.new<u16>()
+    let empty_caps: Vec<(u64, i32)> = Vec.new<(u64, i32)>()
+    let mode: TransferMode = if max_craft { .CraftAll } else { .CraftOne }
+    let opts: TransferOptions = TransferOptions.default(mode, can_reach)
+    TransferResultExt.to_basic(apply_jei_recipe_transfer_ext(
+        mut s,
+        rev,
+        required,
+        target_slots,
+        empty_ghost.view_of(),
+        empty_caps.view_of(),
+        opts,
+    ))
 }
 
 priv fn cs_mass_add(mut totals: Vec<(u64, u32, i64)>, stack: SlotStack) {

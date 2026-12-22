@@ -1220,3 +1220,338 @@ test "item_slot and md_draw_item_icon emit multi-layer tex_layer 5 and fall back
     }
     assert found_after == 1u32
 }
+
+priv fn u48_rect_at_48(raw: [u8], idx: u64) -> marrow.Rect {
+    let base: u64 = idx * UI_INSTANCE_48_BYTES
+    marrow.Rect {
+        x: wire.get_f32_le(raw, base)
+        y: wire.get_f32_le(raw, base + 4u64)
+        w: wire.get_f32_le(raw, base + 8u64)
+        h: wire.get_f32_le(raw, base + 12u64)
+    }
+}
+
+priv fn u48_rgba_at_48(raw: [u8], idx: u64) -> u32 {
+    unpack_rgba_le(wire.get_u32_le(raw, idx * UI_INSTANCE_48_BYTES + 24u64))
+}
+
+priv fn u48_rgba1_at_48(raw: [u8], idx: u64) -> u32 {
+    unpack_rgba_le(wire.get_u32_le(raw, idx * UI_INSTANCE_48_BYTES + 32u64))
+}
+
+priv fn u48_radius_at_48(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_48_BYTES + 28u64]
+}
+
+priv fn u48_is_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+priv fn u48_assert_all_sharp_48(ctx: UiContext) {
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    let i: u64 = 0u64
+    while i < ctx.inst_count_48.to_u64() {
+        assert u48_radius_at_48(raw, i) == 0u8
+        let r: marrow.Rect = u48_rect_at_48(raw, i)
+        assert u48_is_whole(r.x) && u48_is_whole(r.y) && u48_is_whole(r.w) && u48_is_whole(r.h)
+        i += 1u64
+    }
+}
+
+priv fn u48_solid_covers_px(raw: [u8], count: u64, px: f32, py: f32) -> bool {
+    let i: u64 = 0u64
+    while i < count {
+        let fl: u8 = u48_flags_at(raw, i)
+        if fl == 0u8 || fl == FLAG_GRADIENT_V {
+            let r: marrow.Rect = u48_rect_at_48(raw, i)
+            if px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "shader 48b uses clamped texelFetch for uItemArray and italic shear" {
+    assert u48_contains(FSH_UI_48, "sampleItemArrayNearest")
+    assert u48_contains(FSH_UI_48, "textureSize(uItemArray, 0)")
+    assert u48_contains(FSH_UI_48, "texelFetch(uItemArray, ivec3(tc, layer), 0)")
+    assert !u48_contains(FSH_UI_48, "texture(uItemArray")
+    assert u48_contains(UI_FSH, "sampleItemNearest")
+    assert u48_contains(UI_FSH, "texelFetch(uItem, tc, 0)")
+    assert !u48_contains(UI_FSH, "texture(uItem,")
+    assert u48_contains(VSH_UI_48, "pos.x += (1.0 - corner.y) * aAux.x;")
+    assert u48_contains(UI_VSH, "pos.x += (1.0 - corner.y) * aAux.x;")
+}
+
+test "format_item_count compact i64 badges match RS2 and AE2" {
+    assert format_item_count(0i64) == ""
+    assert format_item_count(1i64) == ""
+    assert format_item_count(2i64) == "2"
+    assert format_item_count(64i64) == "64"
+    assert format_item_count(512i64) == "512"
+    assert format_item_count(999i64) == "999"
+    assert format_item_count(1_000i64) == "1k"
+    assert format_item_count(1_099i64) == "1k"
+    assert format_item_count(1_200i64) == "1.2k"
+    assert format_item_count(64_000i64) == "64k"
+    assert format_item_count(999_999i64) == "999.9k"
+    assert format_item_count(1_000_000i64) == "1M"
+    assert format_item_count(1_500_000i64) == "1.5M"
+    assert format_item_count(999_999_999i64) == "999.9M"
+    assert format_item_count(1_000_000_000i64) == "1G"
+    assert format_item_count(2_500_000_000i64) == "2.5G"
+    assert format_item_count(-1i64) == "-1"
+    assert format_item_count(-1_500i64) == "-1.5k"
+    assert format_item_count(std.i64.MIN).starts_with("-")
+}
+
+test "draw_durability_bar emits 13px vanilla bar with HSV ramp and snapping" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    assert durability_bar_color(1.0f32) == 0x00FF00FFu32
+    assert durability_bar_color(0.75f32) == 0x80FF00FFu32
+    assert durability_bar_color(0.5f32) == 0xFFFF00FFu32
+    assert durability_bar_color(0.25f32) == 0xFF8000FFu32
+    assert durability_bar_color(0.0f32) == 0xFF0000FFu32
+    assert durability_bar_color(nan) == 0xFF0000FFu32
+
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_durability_bar(mut ctx, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32), 1.0f32)
+    draw_durability_bar(mut ctx, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32), -0.1f32)
+    draw_durability_bar(mut ctx, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32), nan)
+    assert ctx.inst_count == 0u32
+
+    // 16x16 icon slot at (0, 0): track at (2, 13, 13, 2), fill at (2, 13, 7, 1) for 0.5.
+    draw_durability_bar(mut ctx, marrow.rect(0.3f32, 0.2f32, 16.0f32, 16.0f32), 0.5f32)
+    // 18x18 framed slot at (20, 10): centered 16x16 at (21, 11) -> track at (23, 24, 13, 2).
+    draw_durability_bar(mut ctx, marrow.rect(20.0f32, 10.0f32, 18.0f32, 18.0f32), 0.0f32)
+    assemble_layers_48(mut ctx)
+    u48_assert_all_sharp_48(ctx)
+    assert ctx.inst_count_48 == 3u32
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    let t0: marrow.Rect = u48_rect_at_48(raw, 0u64)
+    assert t0.x == 2.0f32 && t0.y == 13.0f32 && t0.w == 13.0f32 && t0.h == 2.0f32
+    assert u48_rgba_at_48(raw, 0u64) == 0x000000FFu32
+    let f0: marrow.Rect = u48_rect_at_48(raw, 1u64)
+    assert f0.x == 2.0f32 && f0.y == 13.0f32 && f0.w == 7.0f32 && f0.h == 1.0f32
+    assert u48_rgba_at_48(raw, 1u64) == 0xFFFF00FFu32
+    let t1: marrow.Rect = u48_rect_at_48(raw, 2u64)
+    assert t1.x == 23.0f32 && t1.y == 24.0f32 && t1.w == 13.0f32 && t1.h == 2.0f32
+    assert u48_rgba_at_48(raw, 2u64) == 0x000000FFu32
+}
+
+test "draw_mc_tooltip notched corners purple gradient clamping title gap and italic mod" {
+    let ctx: UiContext = UiContext.new()
+    // Cursor near right edge (JEI overlay case) flips and clamps inside 320x200.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 316.0f32, 40.0f32, false, false, 0.0f32)
+    let lore: [str; 1] = ["Efficiency V"]
+    let colors: [u32; 1] = [0x55FF55FFu32]
+    draw_mc_tooltip(mut ctx, "Diamond Pickaxe", lore, colors, "Minecraft", 316.4f32, 40.6f32)
+    let tr: marrow.Rect = ctx.last_tooltip_rect
+    assert u48_is_whole(tr.x) && u48_is_whole(tr.y) && u48_is_whole(tr.w) && u48_is_whole(tr.h)
+    assert tr.x >= 0.0f32 && tr.y >= 0.0f32
+    assert tr.x + tr.w <= 320.0f32 && tr.y + tr.h <= 200.0f32
+    assert tr.x + tr.w <= 316.0f32
+    assert layer_inst_count(ctx, LAYER_TOOLTIP) > 7u32
+
+    assemble_layers_48(mut ctx)
+    u48_assert_all_sharp_48(ctx)
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    let n: u64 = ctx.inst_count_48.to_u64()
+
+    // Exact vanilla TooltipRenderUtil: all 4 outer corner pixels are uncovered (notched).
+    assert !u48_solid_covers_px(raw, n, tr.x, tr.y)
+    assert !u48_solid_covers_px(raw, n, tr.x + tr.w - 1.0f32, tr.y)
+    assert !u48_solid_covers_px(raw, n, tr.x, tr.y + tr.h - 1.0f32)
+    assert !u48_solid_covers_px(raw, n, tr.x + tr.w - 1.0f32, tr.y + tr.h - 1.0f32)
+    // Edge-adjacent pixel and interior center ARE covered.
+    assert u48_solid_covers_px(raw, n, tr.x + 1.0f32, tr.y)
+    assert u48_solid_covers_px(raw, n, tr.x + tr.w * 0.5f32, tr.y + tr.h * 0.5f32)
+
+    let saw_bg: bool = false
+    let saw_grad_border: bool = false
+    let saw_lore_green: bool = false
+    let saw_mod_italic_blue: bool = false
+    let title_y: f32 = 9999.0f32
+    let lore_y: f32 = 9999.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let fl: u8 = u48_flags_at(raw, i)
+        let col: u32 = u48_rgba_at_48(raw, i)
+        let r: marrow.Rect = u48_rect_at_48(raw, i)
+        if fl == 0u8 && col == TOOLTIP_BG {
+            saw_bg = true
+        }
+        if fl == FLAG_GRADIENT_V && col == TOOLTIP_BORDER_TOP && u48_rgba1_at_48(raw, i) == TOOLTIP_BORDER_BOTTOM {
+            saw_grad_border = true
+        }
+        if fl == FLAG_GLYPH && col == 0xFFFFFFFFu32 && r.y < title_y {
+            title_y = r.y
+        }
+        if fl == FLAG_GLYPH && col == 0x55FF55FFu32 && r.y < lore_y {
+            saw_lore_green = true
+            lore_y = r.y
+        }
+        if fl == FLAG_GLYPH && col == TOOLTIP_MOD_NAME_COLOR && raw[i * UI_INSTANCE_48_BYTES + 36u64] > 0u8 {
+            saw_mod_italic_blue = true
+        }
+        i += 1u64
+    }
+    assert saw_bg && saw_grad_border && saw_lore_green && saw_mod_italic_blue
+    // Extra 2 px gap after title line: lore_y == title_y + FONT_LINE_H + 2 (line gap) + 2 (title gap).
+    assert u48_approx(lore_y - title_y, FONT_LINE_H + 4.0f32, 0.01f32)
+}
+
+test "slot highlights cover 16x16 interior and item supports key plus count_i64" {
+    let ctx: UiContext = UiContext.new()
+    register_icon_slot(mut ctx, 0xCAFEu64, 2u16)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let sr: marrow.Rect = marrow.rect(10.3f32, 20.7f32, 18.0f32, 18.0f32)
+    draw_slot_highlight(mut ctx, sr, .None)
+    draw_slot_highlight(mut ctx, sr, .Hover)
+    draw_slot_highlight(mut ctx, sr, .Missing)
+    draw_slot_highlight(mut ctx, sr, .GhostTarget)
+    draw_slot_highlight(mut ctx, sr, .GhostHover)
+    draw_slot_highlight(mut ctx, sr, .SearchDim)
+
+    // Key-only ItemView with count_i64 > u32.MAX renders icon and compact "5G" count.
+    let big: marrow.ItemView = marrow.ItemView {
+        id: ""
+        nbt_hash: 0u64
+        count: 0u32
+        max_damage: 100u32
+        damage: 50u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: 0xCAFEu64
+        count_i64: 5_000_000_000i64
+    }
+    item(mut ctx, "big", big, marrow.rect(40.0f32, 20.0f32, 18.0f32, 18.0f32))
+    assemble_layers_48(mut ctx)
+    u48_assert_all_sharp_48(ctx)
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    let expected: [u32; 5] = [0xFFFFFF80u32, 0xFF000066u32, 0x13C90A40u32, 0x4CC91980u32, 0x000000AAu32]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let r: marrow.Rect = u48_rect_at_48(raw, i)
+        assert r.x == 11.0f32 && r.y == 22.0f32 && r.w == 16.0f32 && r.h == 16.0f32
+        assert u48_rgba_at_48(raw, i) == expected[i]
+        i += 1u64
+    }
+    let saw_item: bool = false
+    let glyph_fg: u32 = 0u32
+    let k: u64 = 5u64
+    while k < ctx.inst_count_48.to_u64() {
+        let fl: u8 = u48_flags_at(raw, k)
+        if fl == FLAG_ITEM_TEX {
+            saw_item = true
+        }
+        if fl == FLAG_GLYPH && u48_rgba_at_48(raw, k) == 0xFFFFFFFFu32 {
+            glyph_fg += 1u32
+        }
+        k += 1u64
+    }
+    assert saw_item && glyph_fg == 2u32 // "5G"
+}
+
+test "glyph_run honors rich shadow italic bold and no_node flags with snapping" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let flags: u8 = marrow.GLYPH_FLAG_RICH
+        | marrow.GLYPH_FLAG_SHADOW
+        | marrow.GLYPH_FLAG_ITALIC
+        | marrow.GLYPH_FLAG_NO_NODE
+    glyph_run(mut ctx, "skip", "\u{00A7}aHi", 10.4f32, 20.6f32, 0u8, 1.0f32, 0xFFFFFFFFu32, flags)
+    assert ctx.nodes.len() == 0u64
+    assemble_layers_48(mut ctx)
+    u48_assert_all_sharp_48(ctx)
+    // 2 shadow + 2 fg = 4 glyphs, all sheared italic (aux0 == 1).
+    assert ctx.inst_count_48 == 4u32
+    let raw: [u8] = ctx.inst_bytes_48.view_of()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert raw[i * UI_INSTANCE_48_BYTES + 36u64] == 1u8
+        i += 1u64
+    }
+}
+
+test "text field minecraft colors yellow highlight right click clear blink and history" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(10.4f32, 20.6f32, 140.0f32, 16.0f32)
+
+    // Unfocused: black #000000FF interior and #A0A0A0FF 1 px border.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _e0: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assemble_layers_48(mut ctx)
+    u48_assert_all_sharp_48(ctx)
+    let raw0: [u8] = ctx.inst_bytes_48.view_of()
+    assert u48_rgba_at_48(raw0, 0u64) == TEXT_FIELD_BG
+    assert u48_rgba_at_48(raw0, 1u64) == TEXT_FIELD_BORDER && u48_flags_at(raw0, 1u64) == FLAG_BORDER
+
+    // Highlight mode: golden-yellow #FFFF55FF 1 px border.
+    text_field_set_highlight(mut ctx, "jei_search", true)
+    assert text_field_is_highlighted(ctx, "jei_search")
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 25.0f32, true, true, 0.0f32)
+    push_char_input(mut ctx, 97u32)
+    push_char_input(mut ctx, 98u32)
+    let e_hi: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_hi.focused && e_hi.text == "ab" && e_hi.changed
+    assert text_field_caret_visible(ctx, "jei_search")
+    assemble_layers_48(mut ctx)
+    let raw1: [u8] = ctx.inst_bytes_48.view_of()
+    assert u48_rgba_at_48(raw1, 1u64) == TEXT_FIELD_BORDER_HIGHLIGHT
+    // Caret at end of text is horizontal underscore (w > h == 1).
+    let last_r: marrow.Rect = u48_rect_at_48(raw1, ctx.inst_count_48.to_u64() - 1u64)
+    assert last_r.w > 1.0f32 && last_r.h == 1.0f32
+
+    // Move cursor left (mid-text) -> vertical pipe caret (w == 1, h > 1).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_LEFT)
+    let _e_left: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assemble_layers_48(mut ctx)
+    let raw2: [u8] = ctx.inst_bytes_48.view_of()
+    let pipe_r: marrow.Rect = u48_rect_at_48(raw2, ctx.inst_count_48.to_u64() - 1u64)
+    assert pipe_r.w == 1.0f32 && pipe_r.h > 1.0f32
+
+    // Advance blink half-period without input -> caret toggles off.
+    let f: u32 = 0u32
+    while f < TEXT_FIELD_BLINK_HALF_PERIOD {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let _ = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+        f += 1u32
+    }
+    assert !text_field_caret_visible(ctx, "jei_search")
+
+    // Right-click clear empties text, sets cleared + changed, keeps focus.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 25.0f32, false, false, 0.0f32)
+    set_right_click(mut ctx, true)
+    let e_rc: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_rc.cleared && e_rc.changed && e_rc.text == "" && e_rc.focused
+
+    // Up/Down history hook cycles entries and restores live draft.
+    text_field_push_history(mut ctx, "jei_search", "iron")
+    text_field_push_history(mut ctx, "jei_search", "gold")
+    text_field_set_text(mut ctx, "jei_search", "dr")
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_UP)
+    let e_u1: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_u1.history_dir == -1i8 && e_u1.text == "gold" && e_u1.changed
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_UP)
+    let e_u2: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_u2.history_dir == -1i8 && e_u2.text == "iron" && e_u2.changed
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let e_d1: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_d1.history_dir == 1i8 && e_d1.text == "gold" && e_d1.changed
+
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, input.KEY_DOWN)
+    let e_d2: TextFieldEvent = draw_text_field(mut ctx, "jei_search", r, "Search...", 64u32)
+    assert e_d2.history_dir == 1i8 && e_d2.text == "dr" && e_d2.changed
+}
