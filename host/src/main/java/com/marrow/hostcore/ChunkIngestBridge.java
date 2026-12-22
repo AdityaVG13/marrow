@@ -23,8 +23,8 @@ import java.util.Objects;
  *       2=DIRECT_GLOBAL, 3=LEGACY_1710_SPLIT, 0xFE=UNLOAD_COLUMN, 0xFF=UNLOAD_SECTION})</li>
  *   <li>{@code 0x05 bpe: u8}</li>
  *   <li>{@code 0x06 flags: u16 LE} (bit 0 {@code PLAYER_EDIT}, bit 1 {@code HAS_SKY_ARRAY},
- *       bit 2 {@code HAS_BLOCK_ARRAY}, bits 4..7 sky fill, bits 8..11 block fill,
- *       bit 12 {@code HAS_BIOMES_64})</li>
+ *       bit 2 {@code HAS_BLOCK_ARRAY}, bit 3 {@code LEGACY_HAS_MSB}, bits 4..7 sky fill,
+ *       bits 8..11 block fill, bit 12 {@code HAS_BIOMES_64})</li>
  *   <li>{@code 0x08 dim: i32 LE}</li>
  *   <li>{@code 0x0C sx: i32 LE}</li>
  *   <li>{@code 0x10 sy: i32 LE}</li>
@@ -35,10 +35,12 @@ import java.util.Objects;
  * </ul>
  *
  * <p>Payload starting at {@code 0x20} (all sections little-endian):
- * {@code u16[palette_len]} (zero-padded to an 8-byte boundary) followed by
- * {@code u64[long_count]}, optional {@code 2048 B} sky light nibble array,
- * optional {@code 2048 B} block light nibble array, and optional
- * {@code 64 x u32} ({@code 256 B}) biome ID array.
+ * for paletted and direct modes, {@code u16[palette_len]} (zero-padded to an 8-byte boundary)
+ * followed by {@code u64[long_count]}; for {@code OP_LEGACY_1710_SPLIT}, {@code 4096 B} LSB,
+ * optional {@code 2048 B} MSB (when {@code FLAG_LEGACY_HAS_MSB} is set), and {@code 2048 B}
+ * metadata nibbles. All data modes are followed by an optional {@code 2048 B} sky light nibble
+ * array, optional {@code 2048 B} block light nibble array, and optional {@code 64 x u32}
+ * ({@code 256 B}) biome ID array.
  */
 public final class ChunkIngestBridge {
     // wire.DualRingHeader offsets (192 B, matching HostAbi and DualSpscRing).
@@ -95,30 +97,40 @@ public final class ChunkIngestBridge {
     public static final int FLAG_PLAYER_EDIT = 1 << 0;
     public static final int FLAG_HAS_SKY_ARRAY = 1 << 1;
     public static final int FLAG_HAS_BLOCK_ARRAY = 1 << 2;
+    public static final int FLAG_LEGACY_HAS_MSB = 0x0008;
     public static final int FLAG_SKY_FILL_SHIFT = 4;
     public static final int FLAG_SKY_FILL_MASK = 0x0F << FLAG_SKY_FILL_SHIFT;
     public static final int FLAG_BLOCK_FILL_SHIFT = 8;
     public static final int FLAG_BLOCK_FILL_MASK = 0x0F << FLAG_BLOCK_FILL_SHIFT;
     public static final int FLAG_HAS_BIOMES_64 = 1 << 12;
 
-    /** Bitmask of all defined {@code flags} bits accepted by {@link #writeSection}. */
+    /** Bitmask of all defined {@code flags} bits accepted by canonical records ({@code 0x1FFF}). */
     public static final int VALID_FLAGS_MASK =
         FLAG_PLAYER_EDIT
             | FLAG_HAS_SKY_ARRAY
             | FLAG_HAS_BLOCK_ARRAY
+            | FLAG_LEGACY_HAS_MSB
             | FLAG_SKY_FILL_MASK
             | FLAG_BLOCK_FILL_MASK
             | FLAG_HAS_BIOMES_64;
 
     private static final int OPTIONAL_ARRAYS_MASK =
-        FLAG_HAS_SKY_ARRAY | FLAG_HAS_BLOCK_ARRAY | FLAG_HAS_BIOMES_64;
+        FLAG_HAS_SKY_ARRAY | FLAG_HAS_BLOCK_ARRAY | FLAG_LEGACY_HAS_MSB | FLAG_HAS_BIOMES_64;
 
     // Section geometry and packing constants.
     public static final int SECTION_VOLUME = 4096;
+    public static final int LEGACY_LSB_BYTES = 4096;
+    public static final int LEGACY_MSB_BYTES = 2048;
+    public static final int LEGACY_META_BYTES = 2048;
+    public static final int LEGACY_BODY_BYTES = LEGACY_LSB_BYTES + LEGACY_META_BYTES;
+    public static final int LEGACY_BODY_WITH_MSB_BYTES =
+        LEGACY_LSB_BYTES + LEGACY_MSB_BYTES + LEGACY_META_BYTES;
     public static final int LIGHT_ARRAY_BYTES = 2048;
     public static final int BIOME_COUNT = 64;
     public static final int BIOME_ARRAY_BYTES = BIOME_COUNT * 4;
     public static final int MAX_INDIRECT_BPE = 8;
+    public static final int MIN_DIRECT_BPE = 9;
+    public static final int MAX_DIRECT_BPE = 16;
     public static final int DIRECT_BPE_15 = 15;
     public static final int DIRECT_BPE_16 = 16;
     public static final int DIRECT_LONG_COUNT = 1024;
@@ -153,6 +165,9 @@ public final class ChunkIngestBridge {
         public int generation;
         public short[] palette = EMPTY_SHORTS;
         public long[] longs = EMPTY_LONGS;
+        public byte[] legacyLsb;
+        public byte[] legacyMsb;
+        public byte[] legacyMeta;
         public byte[] skyLight;
         public byte[] blockLight;
         public int[] biomes;
@@ -160,11 +175,14 @@ public final class ChunkIngestBridge {
         /** Creates an empty record whose backing arrays grow lazily on demand. */
         public SectionRecord() {}
 
-        /** Creates a record pre-sized for full indirect/direct sections plus light and biomes. */
+        /** Creates a record pre-sized for full indirect, direct, and legacy 1.7.10 sections plus light and biomes. */
         public static SectionRecord preallocated() {
             SectionRecord rec = new SectionRecord();
             rec.palette = new short[MAX_INDIRECT_PALETTE_LEN];
             rec.longs = new long[DIRECT_LONG_COUNT];
+            rec.legacyLsb = new byte[LEGACY_LSB_BYTES];
+            rec.legacyMsb = new byte[LEGACY_MSB_BYTES];
+            rec.legacyMeta = new byte[LEGACY_META_BYTES];
             rec.skyLight = new byte[LIGHT_ARRAY_BYTES];
             rec.blockLight = new byte[LIGHT_ARRAY_BYTES];
             rec.biomes = new int[BIOME_COUNT];
@@ -184,6 +202,11 @@ public final class ChunkIngestBridge {
         /** Returns {@code true} if a 2,048-byte block light nibble array was decoded into {@link #blockLight}. */
         public boolean hasBlockArray() {
             return (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
+        }
+
+        /** Returns {@code true} if a 2,048-byte legacy 1.7.10 MSB nibble array was decoded into {@link #legacyMsb}. */
+        public boolean hasLegacyMsb() {
+            return (flags & FLAG_LEGACY_HAS_MSB) != 0;
         }
 
         /** Returns {@code true} if a 64-entry {@code u32} biome array was decoded into {@link #biomes}. */
@@ -210,6 +233,24 @@ public final class ChunkIngestBridge {
         void ensureLongs(int len) {
             if (longs == null || longs.length < len) {
                 longs = len == 0 ? EMPTY_LONGS : new long[len];
+            }
+        }
+
+        void ensureLegacyLsb() {
+            if (legacyLsb == null || legacyLsb.length < LEGACY_LSB_BYTES) {
+                legacyLsb = new byte[LEGACY_LSB_BYTES];
+            }
+        }
+
+        void ensureLegacyMsb() {
+            if (legacyMsb == null || legacyMsb.length < LEGACY_MSB_BYTES) {
+                legacyMsb = new byte[LEGACY_MSB_BYTES];
+            }
+        }
+
+        void ensureLegacyMeta() {
+            if (legacyMeta == null || legacyMeta.length < LEGACY_META_BYTES) {
+                legacyMeta = new byte[LEGACY_META_BYTES];
             }
         }
 
@@ -348,23 +389,21 @@ public final class ChunkIngestBridge {
 
     /**
      * Returns the exact {@code SimpleBitStorage} non-spanning {@code long[]} length for a
-     * 4,096-voxel section at {@code bpe}, matching {@code packages/engine/chunk/padded_snapshot.blood}.
+     * 4,096-voxel section at {@code bpe} ({@code 0..16}), matching
+     * {@code packages/engine/chunk/ingest.blood}.
      */
     public static int requiredLongCount(int bpe) {
         if (bpe == 0) {
             return 0;
         }
-        if (bpe >= 1 && bpe <= MAX_INDIRECT_BPE) {
+        if (bpe >= 1 && bpe <= MAX_DIRECT_BPE) {
             int entriesPerLong = 64 / bpe;
             return (SECTION_VOLUME + entriesPerLong - 1) / entriesPerLong;
-        }
-        if (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16) {
-            return DIRECT_LONG_COUNT;
         }
         throw new IllegalArgumentException("Unsupported bitsPerEntry: " + bpe);
     }
 
-    /** Returns the canonical {@code op_mode} for {@code bpe} ({@code 0}, {@code 1..8}, or {@code 15..16}). */
+    /** Returns the canonical {@code op_mode} for {@code bpe} ({@code 0}, {@code 1..8}, or {@code 9..16}). */
     public static int opModeForBpe(int bpe) {
         if (bpe == 0) {
             return OP_UNIFORM;
@@ -372,7 +411,7 @@ public final class ChunkIngestBridge {
         if (bpe >= 1 && bpe <= MAX_INDIRECT_BPE) {
             return OP_INDIRECT_PALETTED;
         }
-        if (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16) {
+        if (bpe >= MIN_DIRECT_BPE && bpe <= MAX_DIRECT_BPE) {
             return OP_DIRECT_GLOBAL;
         }
         throw new IllegalArgumentException("Unsupported bitsPerEntry: " + bpe);
@@ -386,7 +425,50 @@ public final class ChunkIngestBridge {
         return align8(paletteLen * 2);
     }
 
-    /** Computes the exact 8-byte-aligned {@code total_bytes} of one {@code ChunkIngestRecord}. */
+    /**
+     * Computes the exact 8-byte-aligned {@code total_bytes} of one {@code ChunkIngestRecord},
+     * including the fixed {@code 6,144 B} or {@code 8,192 B} split body for
+     * {@link #OP_LEGACY_1710_SPLIT}.
+     */
+    public static int computeRecordBytes(int opMode, int paletteLen, int longCount, int flags) {
+        if (!isValidOpMode(opMode)) {
+            throw new IllegalArgumentException("Unsupported opMode: " + opMode);
+        }
+        if ((flags & ~VALID_FLAGS_MASK) != 0) {
+            throw new IllegalArgumentException("Unsupported flags bits set: 0x" + Integer.toHexString(flags));
+        }
+        if (paletteLen < 0 || paletteLen > MAX_U16) {
+            throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
+        }
+        if (longCount < 0 || longCount > MAX_U16) {
+            throw new IllegalArgumentException("longCount out of u16 range: " + longCount);
+        }
+        if (opMode == OP_UNLOAD_SECTION || opMode == OP_UNLOAD_COLUMN) {
+            if (paletteLen != 0 || longCount != 0 || (flags & OPTIONAL_ARRAYS_MASK) != 0) {
+                throw new IllegalArgumentException("Unload records must have zero payload and no array flags");
+            }
+            return RECORD_HEADER_BYTES;
+        }
+        int body;
+        if (opMode == OP_LEGACY_1710_SPLIT) {
+            if (paletteLen != 0 || longCount != 0) {
+                throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT requires paletteLen=0 and longCount=0");
+            }
+            body = (flags & FLAG_LEGACY_HAS_MSB) != 0 ? LEGACY_BODY_WITH_MSB_BYTES : LEGACY_BODY_BYTES;
+        } else {
+            if ((flags & FLAG_LEGACY_HAS_MSB) != 0) {
+                throw new IllegalArgumentException("FLAG_LEGACY_HAS_MSB is only valid for OP_LEGACY_1710_SPLIT");
+            }
+            body = palettePaddedBytes(paletteLen) + (longCount * 8);
+        }
+        return RECORD_HEADER_BYTES + body + optionalTailBytes(flags);
+    }
+
+    /**
+     * Computes the exact 8-byte-aligned {@code total_bytes} of one non-legacy
+     * {@code ChunkIngestRecord}. For {@link #OP_LEGACY_1710_SPLIT}, call
+     * {@link #computeRecordBytes(int, int, int, int)}.
+     */
     public static int computeRecordBytes(int paletteLen, int longCount, int flags) {
         if (paletteLen < 0 || paletteLen > MAX_U16) {
             throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
@@ -394,17 +476,21 @@ public final class ChunkIngestBridge {
         if (longCount < 0 || longCount > MAX_U16) {
             throw new IllegalArgumentException("longCount out of u16 range: " + longCount);
         }
-        int total = RECORD_HEADER_BYTES + palettePaddedBytes(paletteLen) + (longCount * 8);
+        return RECORD_HEADER_BYTES + palettePaddedBytes(paletteLen) + (longCount * 8) + optionalTailBytes(flags);
+    }
+
+    private static int optionalTailBytes(int flags) {
+        int extra = 0;
         if ((flags & FLAG_HAS_SKY_ARRAY) != 0) {
-            total += LIGHT_ARRAY_BYTES;
+            extra += LIGHT_ARRAY_BYTES;
         }
         if ((flags & FLAG_HAS_BLOCK_ARRAY) != 0) {
-            total += LIGHT_ARRAY_BYTES;
+            extra += LIGHT_ARRAY_BYTES;
         }
         if ((flags & FLAG_HAS_BIOMES_64) != 0) {
-            total += BIOME_ARRAY_BYTES;
+            extra += BIOME_ARRAY_BYTES;
         }
-        return total;
+        return extra;
     }
 
     /** Packs the canonical 16-bit {@code ChunkIngestRecord.flags} word. */
@@ -526,8 +612,61 @@ public final class ChunkIngestBridge {
     }
 
     /**
+     * Enqueues a canonical {@link #OP_LEGACY_1710_SPLIT} ({@code op_mode = 3}, {@code bpe = 0},
+     * {@code palette_len = 0}, {@code long_count = 0}) section record directly into {@code ring}
+     * without heap allocations. Sets {@link #FLAG_LEGACY_HAS_MSB} when {@code msb2048} is non-null.
+     */
+    public static boolean writeLegacy1710Section(
+        OffHeapRegion ring,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit,
+        byte[] lsb4096,
+        byte[] msb2048,
+        byte[] meta2048,
+        int skyFill,
+        int blockFill,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        if (lsb4096 == null || lsb4096.length < LEGACY_LSB_BYTES) {
+            throw new IllegalArgumentException("lsb4096 is null or shorter than " + LEGACY_LSB_BYTES + " B");
+        }
+        if (msb2048 != null && msb2048.length < LEGACY_MSB_BYTES) {
+            throw new IllegalArgumentException("msb2048 is shorter than " + LEGACY_MSB_BYTES + " B");
+        }
+        if (meta2048 == null || meta2048.length < LEGACY_META_BYTES) {
+            throw new IllegalArgumentException("meta2048 is null or shorter than " + LEGACY_META_BYTES + " B");
+        }
+        int flags = packFlags(
+            playerEdit,
+            skyLight2048 != null,
+            blockLight2048 != null,
+            skyFill,
+            blockFill,
+            biomes64 != null
+        );
+        if (msb2048 != null) {
+            flags |= FLAG_LEGACY_HAS_MSB;
+        }
+        return writeRecord(
+            ring, OP_LEGACY_1710_SPLIT, 0, flags, dim, sx, sy, sz, generation,
+            null, 0, null, 0, lsb4096, msb2048, meta2048, skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    /**
      * Serializes one {@code ChunkIngestRecord} directly into {@code ring} without intermediate
      * heap allocations (producer thread only).
+     *
+     * <p>For {@link #OP_LEGACY_1710_SPLIT}, requires {@code bpe = 0}, {@code paletteLen = 0},
+     * and {@code longCount = 0}, emitting a zero-filled {@code 6,144 B} (or {@code 8,192 B} when
+     * {@link #FLAG_LEGACY_HAS_MSB} is set) split body; call {@link #writeLegacy1710Section} to
+     * populate actual LSB, MSB, and metadata arrays.
      *
      * <p>Returns {@code true} on success after publishing the updated {@code head} cursor with
      * release ordering. Returns {@code false} and increments {@link #RING_OFF_DROPPED} without
@@ -554,23 +693,44 @@ public final class ChunkIngestBridge {
         byte[] blockLight2048,
         int[] biomes64
     ) {
+        return writeRecord(
+            ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+            palette, paletteLen, longs, longCount, null, null, null,
+            skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    private static boolean writeRecord(
+        OffHeapRegion ring,
+        int opMode,
+        int bpe,
+        int flags,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        short[] palette,
+        int paletteLen,
+        long[] longs,
+        int longCount,
+        byte[] legacyLsb,
+        byte[] legacyMsb,
+        byte[] legacyMeta,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
         long cap = readValidatedCapacity(ring);
         validateWriteArgs(
             opMode, bpe, flags, palette, paletteLen, longs, longCount,
             skyLight2048, blockLight2048, biomes64
         );
 
-        int palRawBytes = paletteLen * 2;
-        int palPadBytes = align8(palRawBytes);
         boolean hasSky = (flags & FLAG_HAS_SKY_ARRAY) != 0;
         boolean hasBlock = (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
         boolean hasBiomes = (flags & FLAG_HAS_BIOMES_64) != 0;
-        int totalBytes = RECORD_HEADER_BYTES
-            + palPadBytes
-            + (longCount * 8)
-            + (hasSky ? LIGHT_ARRAY_BYTES : 0)
-            + (hasBlock ? LIGHT_ARRAY_BYTES : 0)
-            + (hasBiomes ? BIOME_ARRAY_BYTES : 0);
+        int totalBytes = computeRecordBytes(opMode, paletteLen, longCount, flags);
 
         if (totalBytes > cap) {
             incrementDropped(ring);
@@ -621,18 +781,43 @@ public final class ChunkIngestBridge {
         ring.putInt(base + REC_OFF_GENERATION, generation);
 
         long cursor = base + REC_OFF_PAYLOAD;
-        for (int i = 0; i < paletteLen; i++) {
-            ring.putShort(cursor, palette[i]);
-            cursor += 2L;
-        }
-        int padZeroShorts = (palPadBytes - palRawBytes) >>> 1;
-        for (int i = 0; i < padZeroShorts; i++) {
-            ring.putShort(cursor, (short) 0);
-            cursor += 2L;
-        }
-        for (int i = 0; i < longCount; i++) {
-            ring.putLong(cursor, longs[i]);
-            cursor += 8L;
+        if (opMode == OP_LEGACY_1710_SPLIT) {
+            if (legacyLsb != null) {
+                ring.putBytes(cursor, legacyLsb, 0, LEGACY_LSB_BYTES);
+            } else {
+                ring.fillZero(cursor, LEGACY_LSB_BYTES);
+            }
+            cursor += LEGACY_LSB_BYTES;
+            if ((flags & FLAG_LEGACY_HAS_MSB) != 0) {
+                if (legacyMsb != null) {
+                    ring.putBytes(cursor, legacyMsb, 0, LEGACY_MSB_BYTES);
+                } else {
+                    ring.fillZero(cursor, LEGACY_MSB_BYTES);
+                }
+                cursor += LEGACY_MSB_BYTES;
+            }
+            if (legacyMeta != null) {
+                ring.putBytes(cursor, legacyMeta, 0, LEGACY_META_BYTES);
+            } else {
+                ring.fillZero(cursor, LEGACY_META_BYTES);
+            }
+            cursor += LEGACY_META_BYTES;
+        } else {
+            int palRawBytes = paletteLen * 2;
+            int palPadBytes = align8(palRawBytes);
+            for (int i = 0; i < paletteLen; i++) {
+                ring.putShort(cursor, palette[i]);
+                cursor += 2L;
+            }
+            int padZeroShorts = (palPadBytes - palRawBytes) >>> 1;
+            for (int i = 0; i < padZeroShorts; i++) {
+                ring.putShort(cursor, (short) 0);
+                cursor += 2L;
+            }
+            for (int i = 0; i < longCount; i++) {
+                ring.putLong(cursor, longs[i]);
+                cursor += 8L;
+            }
         }
         if (hasSky) {
             ring.putBytes(cursor, skyLight2048, 0, LIGHT_ARRAY_BYTES);
@@ -746,7 +931,7 @@ public final class ChunkIngestBridge {
                     + " paletteLen=" + paletteLen + " longCount=" + longCount
             );
         }
-        int expectedBytes = computeRecordBytes(paletteLen, longCount, flags);
+        int expectedBytes = computeRecordBytes(opMode, paletteLen, longCount, flags);
         if (totalBytes != expectedBytes) {
             throw new IllegalStateException(
                 "Corrupt ChunkIngestRecord total_bytes: header=" + totalBytes + " expected=" + expectedBytes
@@ -755,9 +940,18 @@ public final class ChunkIngestBridge {
 
         out.ensurePalette(paletteLen);
         out.ensureLongs(longCount);
+        boolean isLegacy = opMode == OP_LEGACY_1710_SPLIT;
+        boolean hasLegacyMsb = (flags & FLAG_LEGACY_HAS_MSB) != 0;
         boolean hasSky = (flags & FLAG_HAS_SKY_ARRAY) != 0;
         boolean hasBlock = (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
         boolean hasBiomes = (flags & FLAG_HAS_BIOMES_64) != 0;
+        if (isLegacy) {
+            out.ensureLegacyLsb();
+            if (hasLegacyMsb) {
+                out.ensureLegacyMsb();
+            }
+            out.ensureLegacyMeta();
+        }
         if (hasSky) {
             out.ensureSkyLight();
         }
@@ -769,16 +963,27 @@ public final class ChunkIngestBridge {
         }
 
         long cursor = base + REC_OFF_PAYLOAD;
-        short[] dstPal = out.palette;
-        for (int i = 0; i < paletteLen; i++) {
-            dstPal[i] = ring.getShort(cursor);
-            cursor += 2L;
-        }
-        cursor = base + REC_OFF_PAYLOAD + palettePaddedBytes(paletteLen);
-        long[] dstLongs = out.longs;
-        for (int i = 0; i < longCount; i++) {
-            dstLongs[i] = ring.getLong(cursor);
-            cursor += 8L;
+        if (isLegacy) {
+            ring.getBytes(cursor, out.legacyLsb, 0, LEGACY_LSB_BYTES);
+            cursor += LEGACY_LSB_BYTES;
+            if (hasLegacyMsb) {
+                ring.getBytes(cursor, out.legacyMsb, 0, LEGACY_MSB_BYTES);
+                cursor += LEGACY_MSB_BYTES;
+            }
+            ring.getBytes(cursor, out.legacyMeta, 0, LEGACY_META_BYTES);
+            cursor += LEGACY_META_BYTES;
+        } else {
+            short[] dstPal = out.palette;
+            for (int i = 0; i < paletteLen; i++) {
+                dstPal[i] = ring.getShort(cursor);
+                cursor += 2L;
+            }
+            cursor = base + REC_OFF_PAYLOAD + palettePaddedBytes(paletteLen);
+            long[] dstLongs = out.longs;
+            for (int i = 0; i < longCount; i++) {
+                dstLongs[i] = ring.getLong(cursor);
+                cursor += 8L;
+            }
         }
         if (hasSky) {
             ring.getBytes(cursor, out.skyLight, 0, LIGHT_ARRAY_BYTES);
@@ -894,20 +1099,33 @@ public final class ChunkIngestBridge {
     }
 
     private static boolean isValidRecordHeader(int opMode, int bpe, int flags, int paletteLen, int longCount) {
+        if ((flags & ~VALID_FLAGS_MASK) != 0) {
+            return false;
+        }
         switch (opMode) {
             case OP_UNIFORM:
-                return bpe == 0 && longCount == 0 && paletteLen <= 1;
+                return (flags & FLAG_LEGACY_HAS_MSB) == 0
+                    && bpe == 0
+                    && paletteLen == 1
+                    && longCount == 0;
             case OP_INDIRECT_PALETTED:
-                return bpe >= 1
+                return (flags & FLAG_LEGACY_HAS_MSB) == 0
+                    && bpe >= 1
                     && bpe <= MAX_INDIRECT_BPE
+                    && paletteLen >= 1
                     && paletteLen <= (1 << bpe)
+                    && paletteLen <= MAX_INDIRECT_PALETTE_LEN
                     && longCount == requiredLongCount(bpe);
             case OP_DIRECT_GLOBAL:
-                return (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16)
+                return (flags & FLAG_LEGACY_HAS_MSB) == 0
+                    && bpe >= MIN_DIRECT_BPE
+                    && bpe <= MAX_DIRECT_BPE
                     && paletteLen == 0
-                    && longCount == DIRECT_LONG_COUNT;
+                    && longCount == requiredLongCount(bpe);
             case OP_LEGACY_1710_SPLIT:
-                return true;
+                return bpe == 0
+                    && paletteLen == 0
+                    && longCount == 0;
             case OP_UNLOAD_COLUMN:
             case OP_UNLOAD_SECTION:
                 return bpe == 0

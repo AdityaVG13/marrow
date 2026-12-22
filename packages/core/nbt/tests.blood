@@ -2047,3 +2047,78 @@ test "java modified utf8 round-trip, embedded nul, cesu8 surrogates, section sig
         assert false
     }
 }
+
+test "nbt depth cap 32, empty-list element tags, and raw signaling NaN bit preservation" {
+    // Root compound counts as depth 1: 31 nested compounds reach depth 32 (ok); 32 reach 33 (MaxDepth).
+    let d32: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < 32u32 {
+        d32.push_byte(TAG_COMPOUND)
+        d32.push_byte(0u8)
+        d32.push_byte(0u8)
+        i += 1u32
+    }
+    i = 0u32
+    while i < 32u32 {
+        d32.push_byte(TAG_END)
+        i += 1u32
+    }
+    let ok32: NbtDoc = decode_nbt(d32.view_of(), 32u32, 64u32)?
+    assert ok32.nodes.len() == 32u64
+    assert decode_err_of(d32.view_of(), 32u32, 31u32) == .Some(NbtError.MaxNodes)
+
+    let d33: std.bytes.Bytes = std.bytes.Bytes.new()
+    i = 0u32
+    while i < 33u32 {
+        d33.push_byte(TAG_COMPOUND)
+        d33.push_byte(0u8)
+        d33.push_byte(0u8)
+        i += 1u32
+    }
+    i = 0u32
+    while i < 33u32 {
+        d33.push_byte(TAG_END)
+        i += 1u32
+    }
+    assert decode_err_of(d33.view_of(), 32u32, 128u32) == .Some(NbtError.MaxDepth)
+
+    // Empty lists preserve their declared element tag (0..=12) and reject unknown element tag 13.
+    let tag: u8 = TAG_END
+    while tag <= TAG_LONG_ARRAY {
+        let lw: [u8; 10] = [TAG_COMPOUND, 0u8, 0u8, TAG_LIST, 0u8, 0u8, tag, 0u8, 0u8, 0u8]
+        let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+        lb.push_bytes(lw)
+        lb.push_byte(0u8)
+        lb.push_byte(TAG_END)
+        let ldoc: NbtDoc = decode_nbt(lb.view_of(), 32u32, 16u32)?
+        let lid: u32 = ldoc.get_field(ldoc.root, "") ?? NO_NODE
+        assert ldoc.tag_of(lid) == TAG_LIST
+        assert ldoc.list_len(lid) == 0u32
+        assert ldoc.list_elem_tag(lid) == tag
+        assert std.bytes.eq(encode_nbt(ldoc).view_of(), lb.view_of())
+        tag += 1u8
+    }
+    let bad_empty_list: [u8; 12] = [TAG_COMPOUND, 0u8, 0u8, TAG_LIST, 0u8, 0u8, 13u8, 0u8, 0u8, 0u8, 0u8, TAG_END]
+    assert decode_err_of(bad_empty_list, 32u32, 16u32) == .Some(NbtError.UnknownTag)
+    let bad_end_list: [u8; 12] = [TAG_COMPOUND, 0u8, 0u8, TAG_LIST, 0u8, 0u8, TAG_END, 0u8, 0u8, 0u8, 1u8, TAG_END]
+    assert decode_err_of(bad_end_list, 32u32, 16u32) == .Some(NbtError.UnknownTag)
+
+    // Raw signaling NaN payloads round-trip byte-for-byte through decode -> NbtNode.data -> encode.
+    let snan_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    snan_wire.push_bytes([TAG_COMPOUND, 0u8, 0u8])
+    // f32 sNaN: 0x7F80_0001
+    snan_wire.push_bytes([TAG_FLOAT, 0u8, 1u8, 'a', 0x7Fu8, 0x80u8, 0x00u8, 0x01u8])
+    // f32 -sNaN: 0xFF80_0001
+    snan_wire.push_bytes([TAG_FLOAT, 0u8, 1u8, 'b', 0xFFu8, 0x80u8, 0x00u8, 0x01u8])
+    // f64 sNaN: 0x7FF0_0000_0000_0001
+    snan_wire.push_bytes([TAG_DOUBLE, 0u8, 1u8, 'c', 0x7Fu8, 0xF0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8])
+    // f64 -sNaN: 0xFFF0_0000_0000_0001
+    snan_wire.push_bytes([TAG_DOUBLE, 0u8, 1u8, 'd', 0xFFu8, 0xF0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8])
+    snan_wire.push_byte(TAG_END)
+    let sdoc: NbtDoc = decode_nbt(snan_wire.view_of(), 32u32, 16u32)?
+    assert sdoc.nodes[(sdoc.get_field(sdoc.root, "a") ?? NO_NODE).to_u64()].data == 0x7F80_0001u64
+    assert sdoc.nodes[(sdoc.get_field(sdoc.root, "b") ?? NO_NODE).to_u64()].data == 0xFF80_0001u64
+    assert sdoc.nodes[(sdoc.get_field(sdoc.root, "c") ?? NO_NODE).to_u64()].data == 0x7FF0_0000_0000_0001u64
+    assert sdoc.nodes[(sdoc.get_field(sdoc.root, "d") ?? NO_NODE).to_u64()].data == 0xFFF0_0000_0000_0001u64
+    assert std.bytes.eq(encode_nbt(sdoc).view_of(), snan_wire.view_of())
+}

@@ -540,6 +540,15 @@ public final class VirtualPackV2Test {
         checkEq(192L + 8L * 1024L * 1024L, ChunkIngestBridge.DEFAULT_RING_TOTAL_BYTES, "total ring bytes");
         checkEq(32, ChunkIngestBridge.RECORD_HEADER_BYTES, "RECORD_HEADER_BYTES");
         checkEq(0xFFFFFFFF, ChunkIngestBridge.WRAP_MARKER, "WRAP_MARKER");
+        checkEq(0x0008, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, "FLAG_LEGACY_HAS_MSB");
+        checkEq(0x1FFF, ChunkIngestBridge.VALID_FLAGS_MASK, "VALID_FLAGS_MASK");
+        checkEq(9, ChunkIngestBridge.MIN_DIRECT_BPE, "MIN_DIRECT_BPE");
+        checkEq(16, ChunkIngestBridge.MAX_DIRECT_BPE, "MAX_DIRECT_BPE");
+        checkEq(4096, ChunkIngestBridge.LEGACY_LSB_BYTES, "LEGACY_LSB_BYTES");
+        checkEq(2048, ChunkIngestBridge.LEGACY_MSB_BYTES, "LEGACY_MSB_BYTES");
+        checkEq(2048, ChunkIngestBridge.LEGACY_META_BYTES, "LEGACY_META_BYTES");
+        checkEq(6176, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 0, 0), "legacy record bytes no MSB");
+        checkEq(8224, ChunkIngestBridge.computeRecordBytes(ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB), "legacy record bytes with MSB");
 
         // Verify exact byte-level layout for an odd paletteLen (3) with sky, block, and biomes.
         OffHeapRegion ring = backend.allocAligned(ChunkIngestBridge.totalBytesForCapacity(16384L), HostAbi.ALIGNMENT);
@@ -649,15 +658,20 @@ public final class VirtualPackV2Test {
         byte[] sky = patternBytes(2048, 0x55);
         byte[] blk = patternBytes(2048, 0xC3);
 
-        // Verify requiredLongCount across all valid bpe values (matches padded_snapshot_tests.blood).
-        int[] expectedLongs = { 0, 64, 128, 196, 256, 342, 410, 456, 512 };
-        for (int bpe = 0; bpe <= 8; bpe++) {
+        // Verify requiredLongCount and opModeForBpe across all valid bpe values (0..16, matches ingest.blood).
+        int[] expectedLongs = {
+            0, 64, 128, 196, 256, 342, 410, 456, 512,
+            586, 683, 820, 820, 1024, 1024, 1024, 1024
+        };
+        for (int bpe = 0; bpe <= 16; bpe++) {
             checkEq(expectedLongs[bpe], ChunkIngestBridge.requiredLongCount(bpe), "requiredLongCount bpe=" + bpe);
+            int expectedOp = bpe == 0
+                ? ChunkIngestBridge.OP_UNIFORM
+                : (bpe <= 8 ? ChunkIngestBridge.OP_INDIRECT_PALETTED : ChunkIngestBridge.OP_DIRECT_GLOBAL);
+            checkEq(expectedOp, ChunkIngestBridge.opModeForBpe(bpe), "opModeForBpe bpe=" + bpe);
         }
-        checkEq(1024, ChunkIngestBridge.requiredLongCount(15), "requiredLongCount bpe=15");
-        checkEq(1024, ChunkIngestBridge.requiredLongCount(16), "requiredLongCount bpe=16");
 
-        // bpe = 0 single-valued (palette_len = 1 with unsigned u16 > 32767) and empty air (palette_len = 0).
+        // bpe = 0 single-valued (palette_len = 1 with unsigned u16 > 32767) and air (palette_len = 1, state 0).
         check(ChunkIngestBridge.writeUniform(ring, 0, 1, 2, 3, 7, false, 0xFEDC, 15, 0, sky, null, null), "writeUniform");
         check(ChunkIngestBridge.readSection(ring, out), "read uniform");
         checkEq(ChunkIngestBridge.OP_UNIFORM, out.opMode, "uniform op");
@@ -668,9 +682,10 @@ public final class VirtualPackV2Test {
         check(Arrays.equals(sky, out.skyLight), "uniform skyLight");
 
         int emptyAirFlags = ChunkIngestBridge.packFlags(false, false, true, 0, 7, false);
-        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, emptyAirFlags, 0, 4, 5, 6, 8, null, null, null, blk, null), "write empty air");
+        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, emptyAirFlags, 0, 4, 5, 6, 8, new short[] { 0 }, null, null, blk, null), "write empty air");
         check(ChunkIngestBridge.readSection(ring, out), "read empty air");
-        checkEq(0, out.paletteLen, "empty air palLen");
+        checkEq(1, out.paletteLen, "empty air palLen");
+        checkEq(0, out.palette[0] & 0xFFFF, "empty air state");
         checkEq(0, out.longCount, "empty air longCount");
         check(!out.hasSkyArray() && out.hasBlockArray(), "empty air block-only");
         check(Arrays.equals(blk, out.blockLight), "empty air blockLight");
@@ -712,34 +727,75 @@ public final class VirtualPackV2Test {
             }
         }
 
-        // Direct bpe = 15 and 16 with sky + block light nibbles.
-        for (int bpe : new int[] { 15, 16 }) {
-            long[] longs = new long[1024];
-            for (int i = 0; i < 1024; i++) {
+        // Direct bpe = 9..16 with sky + block light nibbles.
+        for (int bpe = 9; bpe <= 16; bpe++) {
+            int lc = ChunkIngestBridge.requiredLongCount(bpe);
+            long[] longs = new long[lc];
+            for (int i = 0; i < lc; i++) {
                 longs[i] = 0x7FFF00017FFF0000L ^ ((long) i * 31L) ^ bpe;
             }
             int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 15, false);
             check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags, 1, 9, -2, -9, 200 + bpe, null, longs, sky, blk, null), "write direct bpe=" + bpe);
             check(ChunkIngestBridge.readSection(ring, out), "read direct bpe=" + bpe);
             checkEq(ChunkIngestBridge.OP_DIRECT_GLOBAL, out.opMode, "direct op");
+            checkEq(bpe, out.bpe, "direct bpe");
             checkEq(0, out.paletteLen, "direct palLen");
-            checkEq(1024, out.longCount, "direct longCount");
-            for (int i = 0; i < 1024; i++) {
+            checkEq(lc, out.longCount, "direct longCount");
+            for (int i = 0; i < lc; i++) {
                 if (out.longs[i] != longs[i]) {
-                    throw new AssertionError("direct longs mismatch at " + i);
+                    throw new AssertionError("direct longs mismatch at bpe=" + bpe + " i=" + i);
                 }
             }
         }
 
-        // Legacy 1.7.10 split (768 longs = 4096 LSB + 2048 meta).
-        long[] legacy768 = new long[768];
-        for (int i = 0; i < legacy768.length; i++) {
-            legacy768[i] = 0x0102030405060708L + i;
+        // Legacy 1.7.10 split without MSB (6144 B body) and with MSB (8192 B body), verifying zero-alloc buffer reuse.
+        byte[] legLsb = patternBytes(4096, 0x19);
+        byte[] legMsb = patternBytes(2048, 0x6B);
+        byte[] legMeta = patternBytes(2048, 0xE2);
+        int[] legBiomes = new int[64];
+        for (int i = 0; i < 64; i++) {
+            legBiomes[i] = 0x33000000 | i;
         }
-        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 12, ChunkIngestBridge.packFlags(false, true, true, 15, 0, false), 0, 1, 0, 1, 300, null, legacy768, sky, blk, null), "write legacy 1710");
-        check(ChunkIngestBridge.readSection(ring, out), "read legacy 1710");
+        byte[] preLsb = out.legacyLsb;
+        byte[] preMsb = out.legacyMsb;
+        byte[] preMeta = out.legacyMeta;
+
+        check(ChunkIngestBridge.writeLegacy1710Section(ring, 0, 1, 0, 1, 300, false, legLsb, null, legMeta, 15, 0, sky, blk, null), "write legacy 1710 no MSB");
+        check(ChunkIngestBridge.readSection(ring, out), "read legacy 1710 no MSB");
         checkEq(ChunkIngestBridge.OP_LEGACY_1710_SPLIT, out.opMode, "legacy op");
-        checkEq(768, out.longCount, "legacy longCount");
+        checkEq(0, out.bpe, "legacy bpe");
+        checkEq(0, out.paletteLen, "legacy palLen");
+        checkEq(0, out.longCount, "legacy longCount");
+        checkEq(6176 + 2048 + 2048, out.totalBytes, "legacy totalBytes no MSB");
+        check(!out.hasLegacyMsb(), "legacy hasLegacyMsb false");
+        check(out.legacyLsb == preLsb && out.legacyMsb == preMsb && out.legacyMeta == preMeta, "legacy preallocated buffers reused");
+        check(Arrays.equals(legLsb, out.legacyLsb), "legacy lsb");
+        check(Arrays.equals(legMeta, out.legacyMeta), "legacy meta");
+        check(Arrays.equals(sky, out.skyLight), "legacy sky");
+        check(Arrays.equals(blk, out.blockLight), "legacy blk");
+
+        check(ChunkIngestBridge.writeLegacy1710Section(ring, -1, 2, 3, -4, 301, true, legLsb, legMsb, legMeta, 0, 0, sky, blk, legBiomes), "write legacy 1710 with MSB");
+        check(ChunkIngestBridge.readSection(ring, out), "read legacy 1710 with MSB");
+        checkEq(ChunkIngestBridge.OP_LEGACY_1710_SPLIT, out.opMode, "legacy msb op");
+        checkEq(8224 + 2048 + 2048 + 256, out.totalBytes, "legacy totalBytes with MSB");
+        check(out.hasLegacyMsb() && out.isPlayerEdit() && out.hasBiomes64(), "legacy msb flags");
+        check(out.legacyLsb == preLsb && out.legacyMsb == preMsb && out.legacyMeta == preMeta, "legacy msb buffers reused");
+        check(Arrays.equals(legLsb, out.legacyLsb), "legacy msb lsb");
+        check(Arrays.equals(legMsb, out.legacyMsb), "legacy msb array");
+        check(Arrays.equals(legMeta, out.legacyMeta), "legacy msb meta");
+        check(Arrays.equals(legBiomes, out.biomes), "legacy msb biomes");
+
+        // writeSection for LEGACY_1710_SPLIT emits zero-filled canonical 6176 B / 8224 B records.
+        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 0, 0, 5, 6, 7, 302, null, null, null, null, null), "writeSection legacy zero no MSB");
+        ChunkIngestBridge.SectionRecord freshLeg = ChunkIngestBridge.readSection(ring);
+        check(freshLeg != null && freshLeg.totalBytes == 6176 && !freshLeg.hasLegacyMsb() && freshLeg.legacyMsb == null, "readSection fresh legacy no MSB");
+        check(Arrays.equals(new byte[4096], freshLeg.legacyLsb), "legacy zero lsb");
+        check(Arrays.equals(new byte[2048], freshLeg.legacyMeta), "legacy zero meta");
+
+        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 5, 6, 8, 303, null, null, null, null, null), "writeSection legacy zero with MSB");
+        ChunkIngestBridge.SectionRecord freshLegMsb = ChunkIngestBridge.readSection(ring);
+        check(freshLegMsb != null && freshLegMsb.totalBytes == 8224 && freshLegMsb.hasLegacyMsb(), "readSection fresh legacy with MSB");
+        check(Arrays.equals(new byte[2048], freshLegMsb.legacyMsb), "legacy zero msb");
 
         // Unload section and column (32 B each).
         check(ChunkIngestBridge.writeUnloadSection(ring, 0, 10, 2, -5, 401), "write unload section");
@@ -811,41 +867,95 @@ public final class VirtualPackV2Test {
     }
 
     private static void testChunkIngestValidationAndCorruption(NativeBackend backend) {
-        final OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 4096L);
+        final OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 16384L);
         final byte[] shortLight = new byte[2047];
         final int[] shortBiomes = new int[63];
+        final short[] onePal = new short[] { 0 };
+        final byte[] validLsb = new byte[4096];
+        final byte[] validMeta = new byte[2048];
 
         // Validation errors on write.
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.allocateRing(backend, 100L); }
         }, "non-power-of-two capacity");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.requiredLongCount(9); }
-        }, "bpe 9 unsupported");
+            @Override public void run() { ChunkIngestBridge.requiredLongCount(17); }
+        }, "bpe 17 unsupported");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.requiredLongCount(-1); }
+        }, "bpe -1 unsupported");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.opModeForBpe(17); }
+        }, "opModeForBpe 17 unsupported");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.packFlags(false, false, false, 16, 0, false); }
         }, "skyFill 16");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 1 << 3, 0, 0, 0, 0, 1, null, null, null, null, null); }
-        }, "reserved flag bit 3");
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, onePal, null, null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on uniform");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, null, null, shortLight, null, null); }
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, onePal, new long[256], null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on indirect");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 12, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, null, new long[820], null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on direct");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_LEGACY_HAS_MSB, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "FLAG_LEGACY_HAS_MSB on unload");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 1 << 13, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "reserved flag bit 13 on legacy");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, onePal, null, shortLight, null, null); }
         }, "short sky light");
         expectIae(new Runnable() {
-            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_BIOMES_64, 0, 0, 0, 0, 1, null, null, null, null, shortBiomes); }
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_BIOMES_64, 0, 0, 0, 0, 1, onePal, null, null, null, shortBiomes); }
         }, "short biomes");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "uniform paletteLen == 0 (null)");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1, new short[0], null, null, null, null); }
+        }, "uniform paletteLen == 0 (empty)");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1, new short[] { 1, 2 }, null, null, null, null); }
         }, "uniform paletteLen > 1");
         expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, 0, 0, 0, 0, 0, 1, null, new long[256], null, null, null); }
+        }, "indirect paletteLen == 0 (null)");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, 0, 0, 0, 0, 0, 1, new short[0], new long[256], null, null, null); }
+        }, "indirect paletteLen == 0 (empty)");
+        expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 15, 0, 0, 0, 0, 0, 1, new short[] { 1 }, new long[1024], null, null, null); }
         }, "direct with non-empty palette");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 12, 0, 0, 0, 0, 0, 1, null, new long[1024], null, null, null); }
+        }, "direct bpe 12 wrong longCount");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, null, null, new byte[2048], null, null); }
         }, "unload with sky light");
         expectIae(new Runnable() {
             @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, 0, 0, 0, 0, 0, 1, new short[17], new long[256], null, null, null); }
         }, "indirect paletteLen > 1<<bpe");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 12, 0, 0, 0, 0, 0, 1, null, new long[768], null, null, null); }
+        }, "legacy bpe 12 longCount 768");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 0, 0, 0, 0, 0, 1, null, new long[768], null, null, null); }
+        }, "legacy bpe 0 longCount 768");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 0, 0, 0, 0, 0, 0, 1, onePal, null, null, null, null); }
+        }, "legacy paletteLen 1");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeLegacy1710Section(ring, 0, 0, 0, 0, 1, false, new byte[4095], null, validMeta, 0, 0, null, null, null); }
+        }, "writeLegacy1710Section short lsb");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeLegacy1710Section(ring, 0, 0, 0, 0, 1, false, validLsb, new byte[2047], validMeta, 0, 0, null, null, null); }
+        }, "writeLegacy1710Section short msb");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeLegacy1710Section(ring, 0, 0, 0, 0, 1, false, validLsb, null, new byte[2047], 0, 0, null, null, null); }
+        }, "writeLegacy1710Section short meta");
 
         // Corrupt wrap marker at offset 0 throws IllegalStateException without advancing tail.
         ChunkIngestBridge.resetRing(ring);
@@ -865,6 +975,41 @@ public final class VirtualPackV2Test {
             @Override public void run() { ChunkIngestBridge.readSection(ring); }
         }, "mismatched total_bytes");
         checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after mismatched total_bytes");
+
+        // Legacy record missing its 6144 B body throws IllegalStateException without advancing tail.
+        ChunkIngestBridge.resetRing(ring);
+        long rBase = ChunkIngestBridge.RING_HEADER_BYTES;
+        ring.fillZero(rBase, 32L);
+        ring.putInt(rBase + ChunkIngestBridge.REC_OFF_TOTAL_BYTES, 32);
+        ring.putByte(rBase + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) ChunkIngestBridge.OP_LEGACY_1710_SPLIT);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 32L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "legacy total_bytes missing body");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after short legacy total_bytes");
+
+        // Reserved flag bit 13 rejected on read without advancing tail.
+        ChunkIngestBridge.resetRing(ring);
+        ring.fillZero(rBase, 6176L);
+        ring.putInt(rBase + ChunkIngestBridge.REC_OFF_TOTAL_BYTES, 6176);
+        ring.putByte(rBase + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) ChunkIngestBridge.OP_LEGACY_1710_SPLIT);
+        ring.putShort(rBase + ChunkIngestBridge.REC_OFF_FLAGS, (short) (1 << 13));
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 6176L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "reserved flag bit 13 on read");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after reserved flag bit");
+
+        // Uniform record with paletteLen == 0 rejected on read without advancing tail.
+        ChunkIngestBridge.resetRing(ring);
+        ring.fillZero(rBase, 32L);
+        ring.putInt(rBase + ChunkIngestBridge.REC_OFF_TOTAL_BYTES, 32);
+        ring.putByte(rBase + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) ChunkIngestBridge.OP_UNIFORM);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 32L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "uniform paletteLen 0 on read");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after empty uniform palette");
 
         // Unaligned cursor throws IllegalStateException.
         ChunkIngestBridge.resetRing(ring);

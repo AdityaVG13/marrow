@@ -94,10 +94,15 @@ priv const PACK_MCMETA_MAX_FORMAT: u64 = 99u64
 /// Validation errors returned when checking a `.clot` image header or digest.
 @derive(Copy, Eq)
 pub enum ClotError {
+    /// Leading 8 bytes do not equal `CLOTIMG1`.
     BadMagic,
+    /// Format version or header flags are unsupported.
     BadVersion,
+    /// Input buffer is shorter than the header, directory, or declared `total_bytes`.
     Truncated,
+    /// Stored BLAKE3-256 digest does not match the image header and payload.
     DigestMismatch,
+    /// Section count, reserved directory slot, alignment, stride, or bounds are invalid.
     SectionOutOfBounds,
 }
 
@@ -144,59 +149,93 @@ pub struct TexHeaderView {
 
 @derive(Copy, Eq)
 priv struct ModRec {
+    /// Byte offset of the mod ID inside the staged data arena.
     pub id_off: u32
+    /// Byte length of the mod ID inside the staged data arena.
     pub id_len: u16
+    /// Target side tag (`0` client, `1` server, `2` both).
     pub side: u8
+    /// Tier and metadata flag bits.
     pub flags: u8
+    /// Byte offset of the version string inside the staged data arena.
     pub ver_off: u32
+    /// Byte length of the version string inside the staged data arena.
     pub ver_len: u32
+    /// Declared engine and host capability bitmask.
     pub caps_mask: u64
+    /// Subscribed hook dispatch bitmask.
     pub hooks_mask: u64
 }
 
 @derive(Copy, Eq)
 priv struct AssetRec {
+    /// `xxh64(ns_path, 0)` lookup hash.
     pub hash: u64
+    /// Insertion sequence number preserving deterministic tie-breaking.
     pub seq: u64
+    /// Byte offset of the asset path inside the staged data arena.
     pub path_off: u32
+    /// Byte length of the asset path inside the staged data arena.
     pub path_len: u32
+    /// Byte offset of the asset payload inside the staged data arena.
     pub data_off: u64
+    /// Byte length of the asset payload inside the staged data arena.
     pub data_len: u32
+    /// Auxiliary asset flag bits.
     pub flags: u32
 }
 
 @derive(Copy, Eq)
 priv struct PatchRec {
+    /// `xxh64(jvm_name, 0)` lookup hash.
     pub hash: u64
+    /// Insertion sequence number preserving deterministic tie-breaking.
     pub seq: u64
+    /// Byte offset of the patched class payload inside the staged data arena.
     pub data_off: u64
+    /// Byte length of the patched class payload inside the staged data arena.
     pub data_len: u32
+    /// `xxh64` digest of the original unpatched class bytes.
     pub orig_xxh64: u64
 }
 
 @derive(Copy, Eq)
 priv struct TexRec {
+    /// `xxh64(name, 0)` texture identifier hash.
     pub name_hash: u64
+    /// Texture width in pixels.
     pub width: u32
+    /// Texture height in pixels.
     pub height: u32
+    /// Channel count per pixel.
     pub channels: u32
+    /// Byte offset of packed pixel data inside the staged data arena.
     pub data_off: u32
 }
 
 @derive(Copy, Eq)
 priv struct ShaderRec {
+    /// `xxh64(id, 0)` shader identifier hash.
     pub hash: u64
+    /// Insertion sequence number preserving deterministic tie-breaking.
     pub seq: u64
+    /// Byte offset of the shader ID inside the staged data arena.
     pub id_off: u32
+    /// Byte length of the shader ID inside the staged data arena.
     pub id_len: u32
+    /// Byte offset of the shader payload inside the staged data arena.
     pub data_off: u64
+    /// Byte length of the shader payload inside the staged data arena.
     pub data_len: u32
 }
 
 @derive(Copy, Eq)
 priv struct DirSlot {
+    /// Section start offset measured in 64-byte granules.
     pub offset_granules: u32
+    /// Element or byte count recorded for the section.
     pub elem_count: u32
+    /// Exact unpadded byte length of the section payload.
     pub byte_len: u64
 }
 
@@ -516,8 +555,8 @@ pub fn ClotBuilder.set_hook_table(mut b: ClotBuilder, hook_idx: u64, mods: [u16]
 /// with a copy of `data` and its directory `elem_count`.
 ///
 /// Passing an empty `data` slice clears the slot. When `data` is non-empty, `elem_count`
-/// must be non-zero for `verify_header` and `verify_header_only` to accept the finished
-/// image. Out-of-range slots (`< 10` or `>= 16`) are ignored so dedicated sections `0..9`
+/// may be `0` for header-only empty extension containers (such as an empty 320-byte `MCNT`
+/// payload). Out-of-range slots (`< 10` or `>= 16`) are ignored so dedicated sections `0..9`
 /// retain their canonical builders.
 pub fn ClotBuilder.set_section_bytes(mut b: ClotBuilder, slot: u64, elem_count: u32, data: [u8]) {
     if slot < SECT_CONTENT_DEFS || slot >= MAX_SECTIONS {
@@ -936,7 +975,8 @@ priv fn verify_header_with_len(hdr: [u8], file_len: u64) -> Result<(), ClotError
 /// Validates the `.clot` header magic, version, flags, total size alignment, and directory bounds.
 ///
 /// Rejects overlapping non-empty sections, non-zero reserved slots, mismatched `mod_count`,
-/// zero `elem_count` on non-empty sections, and fixed-stride or alignment mismatches across
+/// zero `elem_count` on non-empty canonical slots `0..=9` (extension slots `10..=15` permit
+/// `elem_count == 0` header-only containers), and fixed-stride or alignment mismatches across
 /// all 16 directory slots inside the 320-byte header before checking `total > raw.len()`.
 /// Does not verify the BLAKE3-256 digest; call `verify_digest` or `DigestStream` for full
 /// integrity validation.
@@ -949,8 +989,9 @@ pub fn verify_header(raw: [u8]) -> Result<(), ClotError> {
 ///
 /// Checks `CLOTIMG1` magic, format version, flags (`CLOT_FLAGS_LE_ALIGN64`), 64-byte-aligned
 /// `total_bytes` (`320 <= total_bytes <= file_len`), `section_count` in `10..=16`, zeroed
-/// reserved slots, per-slot layout and non-zero `elem_count` rules across all 16 slots
-/// `0..=15`, and 64-byte-aligned non-overlapping bounds. Does not verify the BLAKE3-256
+/// reserved slots, per-slot layout rules across all 16 slots `0..=15` (non-zero `elem_count`
+/// for non-empty canonical slots `0..=9`, allowing `elem_count == 0` header-only containers on
+/// extension slots `10..=15`), and 64-byte-aligned non-overlapping bounds. Does not verify the BLAKE3-256
 /// digest; follow with `DigestStream` to stream-verify the image payload.
 pub fn verify_header_only(hdr_320: [u8], file_len: u64) -> bool {
     verify_header_with_len(hdr_320, file_len).is_ok()
@@ -2806,10 +2847,10 @@ test "clot dir_entry_layout_ok and verify_header validate extension slots 10 to 
         assert dir_entry_layout_ok(slot, 320u64, 7u32, 65u64, 0u32, total)
         assert dir_entry_layout_ok(slot, 320u64, 1u32, total - 320u64, 0u32, total)
 
-        // Header-level checks agree on bad elem_count, header offset, and OOB.
+        // Header-level checks accept header-only empty extension containers (elem_count == 0, byte_len > 0).
         patch_dir_slot(mut raw.view_of_mut(), slot, 5u32, 0u32, 16u64)
-        assert verify_header(raw) is .Err(e0) && e0 == ClotError.SectionOutOfBounds
-        assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+        assert verify_header(raw).is_ok()
+        assert verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
 
         patch_dir_slot(mut raw.view_of_mut(), slot, 0u32, 1u32, 0u64)
         assert verify_header(raw) is .Err(e1) && e1 == ClotError.SectionOutOfBounds
@@ -2851,6 +2892,30 @@ test "clot dir_entry_layout_ok and verify_header validate extension slots 10 to 
     patch_dir_slot(mut raw.view_of_mut(), SECT_ENTITIES_COMBAT, 9u32, 1u32, 65u64)
     assert verify_header(raw) is .Err(eov2) && eov2 == ClotError.SectionOutOfBounds
     assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+
+    // Canonical non-extension slots (5 and 9) still reject elem_count == 0 with byte_len > 0 at header level.
+    si = 0u64
+    while si < 6u64 {
+        patch_dir_slot(mut raw.view_of_mut(), ext_slots[si], 0u32, 0u32, 0u64)
+        si += 1u64
+    }
+    patch_dir_slot(mut raw.view_of_mut(), SECT_BIN_TABLES, 5u32, 0u32, 16u64)
+    assert verify_header(raw) is .Err(eb0) && eb0 == ClotError.SectionOutOfBounds
+    assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+    patch_dir_slot(mut raw.view_of_mut(), SECT_BIN_TABLES, 0u32, 0u32, 0u64)
+
+    patch_dir_slot(mut raw.view_of_mut(), SECT_DATA_ARENA, 5u32, 0u32, 64u64)
+    assert verify_header(raw) is .Err(ea0) && ea0 == ClotError.SectionOutOfBounds
+    assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+
+    // Round-trip a header-only empty extension container built via ClotBuilder.
+    let hdr_only_cb = ClotBuilder.new()
+    let hdr_payload: [u8; 4] = [0x4Du8, 0x43u8, 0x4Eu8, 0x54u8]
+    hdr_only_cb.set_section_bytes(SECT_CONTENT_DEFS, 0u32, hdr_payload)
+    let hdr_only_img = hdr_only_cb.finish()
+    assert verify_digest(hdr_only_img.view_of()).is_ok()
+    assert section_elem_count(hdr_only_img.view_of(), SECT_CONTENT_DEFS) == 0u32
+    assert std.bytes.eq(section_slice(hdr_only_img.view_of(), SECT_CONTENT_DEFS), hdr_payload)
 }
 
 test "clot verify_header_only handles truncation flags parity and multi-gigabyte headers" {
@@ -2937,6 +3002,7 @@ test "clot DigestStream matches verify_digest across chunk sizes and rejects tam
     assert stream_verify_fixed(small.view_of(), 64u64)
     assert stream_verify_fixed(small.view_of(), 1024u64)
     assert stream_verify_fixed(small.view_of(), 65536u64)
+    assert stream_verify_fixed(small.view_of(), 1_048_576u64)
     assert stream_verify_fixed(small.view_of(), small.len())
 
     // Every single byte of the 320-byte header fails DigestStream when a bit is flipped.
@@ -2972,7 +3038,9 @@ test "clot DigestStream matches verify_digest across chunk sizes and rejects tam
     let big = cb.finish()
     assert big.len() > 220000u64
     assert verify_digest(big.view_of()).is_ok()
+    assert stream_verify_fixed(big.view_of(), 1u64)
     assert stream_verify_fixed(big.view_of(), 65536u64)
+    assert stream_verify_fixed(big.view_of(), 1_048_576u64)
 
     // Arbitrary repeating chunk splits including 0-byte chunks and 1 KiB / 64 KiB boundaries.
     let splits: [u64; 14] = [0u64, 1u64, 0u64, 13u64, 63u64, 64u64, 65u64, 1023u64, 1024u64, 1025u64, 4093u64, 65535u64, 65536u64, 65537u64]
@@ -3038,6 +3106,7 @@ test "clot DigestStream matches verify_digest across chunk sizes and rejects tam
     assert zero_alloc_digest_stream_probe(small.view_of(), 1u64)
     assert zero_alloc_digest_stream_probe(small.view_of(), 65536u64)
     assert zero_alloc_digest_stream_probe(big.view_of(), 65536u64)
+    assert zero_alloc_digest_stream_probe(big.view_of(), 1_048_576u64)
     assert zero_alloc_digest_stream_probe(empty_img.view_of(), 65536u64)
 }
 
