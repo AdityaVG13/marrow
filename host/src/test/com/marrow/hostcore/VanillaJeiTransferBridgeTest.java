@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.MarrowPayloadFactory.PayloadClasses;
 import com.marrow.hostcore.VanillaJeiTransferBridge.CheatGiveRequest;
 import com.marrow.hostcore.VanillaJeiTransferBridge.CheatGiveTarget;
 import com.marrow.hostcore.VanillaJeiTransferBridge.ItemIdentityResolver;
@@ -27,9 +28,13 @@ import com.marrow.hostcore.VanillaJeiTransferBridge.WeatherKind;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -130,6 +135,18 @@ public final class VanillaJeiTransferBridgeTest {
         });
         run("reflectiveLegacy17Adapter", new TestBody() {
             @Override public void run() throws Exception { testReflectiveLegacy17Adapter(); }
+        });
+        run("payloadFactoryBytecodeVerify", new TestBody() {
+            @Override public void run() throws Exception { testPayloadFactoryBytecodeVerify(); }
+        });
+        run("payloadFactoryRoundTripAndIdentity", new TestBody() {
+            @Override public void run() throws Exception { testPayloadFactoryRoundTripAndIdentity(); }
+        });
+        run("payloadFactoryOversizedAndInvalidRejections", new TestBody() {
+            @Override public void run() throws Exception { testPayloadFactoryOversizedAndInvalidRejections(); }
+        });
+        run("payloadFactorySymbolTableAndVariants", new TestBody() {
+            @Override public void run() throws Exception { testPayloadFactorySymbolTableAndVariants(); }
         });
 
         System.out.println("[VanillaJeiTransferBridgeTest] passed=" + passed + " failed=" + failed
@@ -2210,5 +2227,636 @@ public final class VanillaJeiTransferBridgeTest {
         byte[] digest = Blake3.hash(out, 0, bodyLen);
         System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
         return out;
+    }
+
+    // -----------------------------------------------------------------------
+    // MarrowPayloadFactory tests (byte-preserving CustomPacketPayload + codec)
+    // -----------------------------------------------------------------------
+
+    public static final class FakeType {
+        public final String id;
+        public FakeType(String id) { this.id = id; }
+        @Override public String toString() { return id; }
+    }
+
+    public static final class FakeTypeAlt {
+        public final String id;
+        public FakeTypeAlt(String id) { this.id = id; }
+    }
+
+    public static final class FakeTypeVoid {
+        public final String id;
+        public FakeTypeVoid(String id) { this.id = id; }
+    }
+
+    public static final class FakeTypeBridge {
+        public final String id;
+        public FakeTypeBridge(String id) { this.id = id; }
+    }
+
+    public static final class FakeTypeIface {
+        public final String id;
+        public FakeTypeIface(String id) { this.id = id; }
+    }
+
+    public static final class FakeTypeSym {
+        public final String id;
+        public FakeTypeSym(String id) { this.id = id; }
+    }
+
+    public static final class FakeTypeSymCanon {
+        public final String id;
+        public FakeTypeSymCanon(String id) { this.id = id; }
+    }
+
+    public interface FakeCustomPacketPayload {
+        FakeType type();
+    }
+
+    public interface FakeStreamCodec {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public static class FakeByteBuf {
+        private final ByteArrayOutputStream written = new ByteArrayOutputStream();
+        private byte[] readBacking = new byte[0];
+        private int readPos;
+        private boolean overrideReadable;
+        private int forcedReadable;
+        public int readableBytesCalls;
+        public int readBytesCalls;
+        public int writeBytesCalls;
+
+        public void loadForRead(byte[] bytes) {
+            this.readBacking = bytes.clone();
+            this.readPos = 0;
+            this.overrideReadable = false;
+        }
+
+        public void flipWrittenToRead() {
+            loadForRead(written.toByteArray());
+        }
+
+        public void forceReadableBytes(int count) {
+            this.readBacking = new byte[0];
+            this.readPos = 0;
+            this.overrideReadable = true;
+            this.forcedReadable = count;
+        }
+
+        public byte[] writtenBytes() {
+            return written.toByteArray();
+        }
+
+        public int readableBytes() {
+            readableBytesCalls++;
+            return overrideReadable ? forcedReadable : (readBacking.length - readPos);
+        }
+
+        public FakeByteBuf readBytes(byte[] dst) {
+            readBytesCalls++;
+            if (readPos + dst.length > readBacking.length) {
+                throw new IndexOutOfBoundsException("underflow: need " + dst.length);
+            }
+            System.arraycopy(readBacking, readPos, dst, 0, dst.length);
+            readPos += dst.length;
+            return this;
+        }
+
+        public FakeByteBuf writeBytes(byte[] src) {
+            writeBytesCalls++;
+            written.write(src, 0, src.length);
+            return this;
+        }
+    }
+
+    public static final class FakeVoidByteBuf {
+        private byte[] data = new byte[0];
+        public int readCalls;
+        public int writeCalls;
+
+        public int readableBytes() { return data.length; }
+
+        public void readBytes(byte[] dst) {
+            readCalls++;
+            System.arraycopy(data, 0, dst, 0, dst.length);
+            data = new byte[0];
+        }
+
+        public void writeBytes(byte[] src) {
+            writeCalls++;
+            data = src.clone();
+        }
+    }
+
+    public static class FakeBaseBuf {
+        protected byte[] backing = new byte[0];
+        public int readCalls;
+        public int writeCalls;
+
+        public FakeBaseBuf readBytes(byte[] dst) {
+            readCalls++;
+            System.arraycopy(backing, 0, dst, 0, dst.length);
+            backing = new byte[0];
+            return this;
+        }
+
+        public FakeBaseBuf writeBytes(byte[] src) {
+            writeCalls++;
+            backing = src.clone();
+            return this;
+        }
+    }
+
+    public static final class FakeSubBridgeBuf extends FakeBaseBuf {
+        public int readableBytes() { return backing.length; }
+
+        @Override
+        public FakeBaseBuf readBytes(byte[] dst) {
+            return super.readBytes(dst);
+        }
+
+        @Override
+        public FakeBaseBuf writeBytes(byte[] src) {
+            return super.writeBytes(src);
+        }
+    }
+
+    public interface FakeByteBufIface {
+        int readableBytes();
+        FakeByteBufIface readBytes(byte[] dst);
+        FakeByteBufIface writeBytes(byte[] src);
+    }
+
+    public static final class FakeByteBufIfaceImpl implements FakeByteBufIface {
+        private byte[] backing = new byte[0];
+        public int readCalls;
+        public int writeCalls;
+
+        @Override public int readableBytes() { return backing.length; }
+
+        @Override
+        public FakeByteBufIface readBytes(byte[] dst) {
+            readCalls++;
+            System.arraycopy(backing, 0, dst, 0, dst.length);
+            backing = new byte[0];
+            return this;
+        }
+
+        @Override
+        public FakeByteBufIface writeBytes(byte[] src) {
+            writeCalls++;
+            backing = src.clone();
+            return this;
+        }
+    }
+
+    public interface FakeMappedPayload {
+        FakeTypeSym token();
+    }
+
+    public interface FakeMappedCodec {
+        Object dec(Object buf);
+        void enc(Object buf, Object value);
+    }
+
+    public static final class FakeMappedBuf {
+        private byte[] backing = new byte[0];
+        public int rem() { return backing.length; }
+        public FakeMappedBuf rd(byte[] dst) {
+            System.arraycopy(backing, 0, dst, 0, dst.length);
+            backing = new byte[0];
+            return this;
+        }
+        public FakeMappedBuf wr(byte[] src) {
+            backing = src.clone();
+            return this;
+        }
+    }
+
+    public interface FakeCanonPayload {
+        FakeTypeSymCanon kind();
+    }
+
+    public interface FakePayloadVoid {
+        FakeTypeVoid type();
+    }
+
+    public interface FakePayloadBridge {
+        FakeTypeBridge type();
+    }
+
+    public interface FakePayloadIface {
+        FakeTypeIface type();
+    }
+
+    public static final class FakeForgedPayload {
+        public final Object type = new FakeType("marrow:forged");
+        public final byte[] data = new byte[] { 1, 2, 3 };
+    }
+
+    private static PayloadClasses defineFakePayloadClasses() {
+        return MarrowPayloadFactory.definePayloadClasses(
+                VanillaJeiTransferBridgeTest.class.getClassLoader(),
+                iname(FakeCustomPacketPayload.class),
+                iname(FakeType.class),
+                iname(FakeStreamCodec.class),
+                iname(FakeByteBuf.class),
+                "type",
+                "decode",
+                "encode",
+                "readableBytes",
+                "readBytes",
+                "writeBytes");
+    }
+
+    private static void verifyClassfileIfJdk24Plus(byte[] bytecode, String label, String... extraClasses)
+            throws ReflectiveOperationException {
+        check(bytecode.length >= 10, label + " classfile too short");
+        int magic = ((bytecode[0] & 0xFF) << 24)
+                | ((bytecode[1] & 0xFF) << 16)
+                | ((bytecode[2] & 0xFF) << 8)
+                | (bytecode[3] & 0xFF);
+        int minor = ((bytecode[4] & 0xFF) << 8) | (bytecode[5] & 0xFF);
+        int major = ((bytecode[6] & 0xFF) << 8) | (bytecode[7] & 0xFF);
+        checkEq(0xCAFEBABE, magic, label + " magic");
+        checkEq(0, minor, label + " minor");
+        checkEq(52, major, label + " major (Java 8)");
+
+        Class<?> cfCls;
+        try {
+            cfCls = Class.forName("java.lang.classfile.ClassFile");
+        } catch (ClassNotFoundException e) {
+            String spec = System.getProperty("java.specification.version", "8");
+            if (!spec.startsWith("1.") && Integer.parseInt(spec) >= 24) {
+                throw new IllegalStateException("JDK " + spec + " missing java.lang.classfile.ClassFile", e);
+            }
+            return;
+        }
+        Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+        Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+        Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+        Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+        Method ofInt = cdCls.getMethod("ofInternalName", String.class);
+
+        Object cdObj = ofInt.invoke(null, "java/lang/Object");
+        Set<Object> ifaces = new HashSet<Object>();
+        ifaces.add(ofInt.invoke(null, MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD));
+        ifaces.add(ofInt.invoke(null, MarrowPayloadFactory.MOJANG_STREAM_CODEC));
+        Map<Object, Object> supers = new HashMap<Object, Object>();
+        supers.put(ofInt.invoke(null, MarrowPayloadFactory.DEFAULT_PAYLOAD_CLASS_NAME), cdObj);
+        supers.put(ofInt.invoke(null, MarrowPayloadFactory.DEFAULT_CODEC_CLASS_NAME), cdObj);
+        supers.put(ofInt.invoke(null, MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE), cdObj);
+        supers.put(ofInt.invoke(null, MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF), cdObj);
+        supers.put(ofInt.invoke(null, MarrowPayloadFactory.NETTY_BYTE_BUF), cdObj);
+        for (int i = 0; i < extraClasses.length; i++) {
+            supers.put(ofInt.invoke(null, extraClasses[i]), cdObj);
+        }
+
+        Object def = chrCls.getMethod("defaultResolver").invoke(null);
+        Object res = chrCls.getMethod("ofResourceParsing", ClassLoader.class)
+                .invoke(null, VanillaJeiTransferBridgeTest.class.getClassLoader());
+        Object extra = chrCls.getMethod("of", Collection.class, Map.class).invoke(null, ifaces, supers);
+        Method orElse = chrCls.getMethod("orElse", chrCls);
+        Object combined = orElse.invoke(orElse.invoke(def, res), extra);
+        Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+        Object optArr = Array.newInstance(optCls, 1);
+        Array.set(optArr, 0, opt);
+        Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+        List<?> errors = (List<?>) cfCls.getMethod("verify", byte[].class).invoke(cf, new Object[] { bytecode });
+        check(errors.isEmpty(), label + " ClassFile.verify errors: " + errors);
+    }
+
+    private static void testPayloadFactoryBytecodeVerify() throws Exception {
+        PayloadClasses pc = defineFakePayloadClasses();
+        verifyClassfileIfJdk24Plus(pc.payloadBytecode(), "fake-payload");
+        verifyClassfileIfJdk24Plus(pc.codecBytecode(), "fake-codec");
+
+        ClassLoader cl = VanillaJeiTransferBridgeTest.class.getClassLoader();
+        PayloadClasses voidPc = MarrowPayloadFactory.definePayloadClasses(
+                cl, iname(FakePayloadVoid.class), iname(FakeTypeVoid.class), iname(FakeStreamCodec.class),
+                iname(FakeVoidByteBuf.class), "type", "decode", "encode", "readableBytes", "readBytes", "writeBytes");
+        verifyClassfileIfJdk24Plus(voidPc.payloadBytecode(), "void-payload");
+        verifyClassfileIfJdk24Plus(voidPc.codecBytecode(), "void-codec");
+
+        PayloadClasses bridgePc = MarrowPayloadFactory.definePayloadClasses(
+                cl, iname(FakePayloadBridge.class), iname(FakeTypeBridge.class), iname(FakeStreamCodec.class),
+                iname(FakeSubBridgeBuf.class), "type", "decode", "encode", "readableBytes", "readBytes", "writeBytes");
+        verifyClassfileIfJdk24Plus(bridgePc.payloadBytecode(), "bridge-payload");
+        verifyClassfileIfJdk24Plus(bridgePc.codecBytecode(), "bridge-codec");
+
+        PayloadClasses ifacePc = MarrowPayloadFactory.definePayloadClasses(
+                cl, iname(FakePayloadIface.class), iname(FakeTypeIface.class), iname(FakeStreamCodec.class),
+                iname(FakeByteBufIface.class), "type", "decode", "encode", "readableBytes", "readBytes", "writeBytes");
+        verifyClassfileIfJdk24Plus(ifacePc.payloadBytecode(), "iface-payload");
+        verifyClassfileIfJdk24Plus(ifacePc.codecBytecode(), "iface-codec");
+
+        byte[] canonPayload = MarrowPayloadFactory.emitPayloadClass(
+                MarrowPayloadFactory.DEFAULT_PAYLOAD_CLASS_NAME,
+                MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD,
+                MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE,
+                "type");
+        byte[] canonCodec = MarrowPayloadFactory.emitCodecClass(
+                MarrowPayloadFactory.DEFAULT_CODEC_CLASS_NAME,
+                MarrowPayloadFactory.DEFAULT_PAYLOAD_CLASS_NAME,
+                MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE,
+                MarrowPayloadFactory.MOJANG_STREAM_CODEC,
+                MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF,
+                false,
+                "decode",
+                "encode",
+                "readableBytes",
+                "readBytes",
+                "L" + MarrowPayloadFactory.NETTY_BYTE_BUF + ";",
+                "writeBytes",
+                "L" + MarrowPayloadFactory.NETTY_BYTE_BUF + ";");
+        verifyClassfileIfJdk24Plus(canonPayload, "canonical-payload");
+        verifyClassfileIfJdk24Plus(canonCodec, "canonical-codec-netty-bridge");
+    }
+
+    private static void testPayloadFactoryRoundTripAndIdentity() throws Exception {
+        checkEq(130_800, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES constant");
+        checkEq(HostAbi.PACKET_MAX_PAYLOAD_BYTES, MarrowPayloadFactory.MAX_PAYLOAD_BYTES, "matches HostAbi");
+
+        PayloadClasses pc = defineFakePayloadClasses();
+        PayloadClasses cached = defineFakePayloadClasses();
+        check(pc == cached, "identical definePayloadClasses call returns cached holder");
+        check(pc.payloadClass.getClassLoader() == pc.codecClass.getClassLoader(), "shared defining loader");
+
+        FakeType jeiType = new FakeType(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+        FakeStreamCodec codec = (FakeStreamCodec) MarrowPayloadFactory.newCodec(jeiType);
+        check(pc.codecClass.isInstance(codec), "codec instance of generated codecClass");
+
+        JeiTransferResultS2c s2c = new JeiTransferResultS2c(
+                7, 2, 3, 4, JeiTransferStatus.OK, TransferMode.CRAFT_ONE, false, 4, 0, 0, 0, 0);
+        byte[] jei48 = s2c.encode();
+        checkEq(48, jei48.length, "JeiTransferResultS2c encoded length");
+
+        byte[] maxBytes = new byte[MarrowPayloadFactory.MAX_PAYLOAD_BYTES];
+        for (int i = 0; i < maxBytes.length; i++) {
+            maxBytes[i] = (byte) ((i * 131) ^ (i >>> 8) ^ 0x5A);
+        }
+
+        byte[][] cases = new byte[][] {
+                new byte[0],
+                new byte[] { 0x01, (byte) 0xFE },
+                jei48,
+                maxBytes
+        };
+        for (int i = 0; i < cases.length; i++) {
+            byte[] input = cases[i];
+            byte[] originalCopy = input.clone();
+            Object payloadObj = (i % 2 == 0)
+                    ? MarrowPayloadFactory.newPayload(jeiType, input)
+                    : pc.newPayload(jeiType, input);
+            check(pc.payloadClass.isInstance(payloadObj), "payload instance of generated class len=" + input.length);
+            FakeCustomPacketPayload payload = (FakeCustomPacketPayload) payloadObj;
+            check(payload.type() == jeiType, "payload.type() exact identity len=" + input.length);
+            check(MarrowPayloadFactory.extractType(payloadObj) == jeiType, "extractType identity len=" + input.length);
+
+            // Mutate caller buffer to confirm defensive copy on construction.
+            if (input.length > 0) {
+                input[0] ^= (byte) 0xFF;
+            }
+            byte[] extracted = MarrowPayloadFactory.extractData(payloadObj);
+            check(Arrays.equals(originalCopy, extracted), "extractData matches original len=" + originalCopy.length);
+            if (extracted.length > 0) {
+                extracted[0] ^= 0x55;
+            }
+            check(Arrays.equals(originalCopy, MarrowPayloadFactory.extractData(payloadObj)),
+                    "extractData defensive copy len=" + originalCopy.length);
+
+            FakeByteBuf buf = new FakeByteBuf();
+            codec.encode(buf, payloadObj);
+            check(Arrays.equals(originalCopy, buf.writtenBytes()), "encoded raw bytes match len=" + originalCopy.length);
+            checkEq(originalCopy.length == 0 ? 0 : 1, buf.writeBytesCalls, "writeBytes call count len=" + originalCopy.length);
+
+            buf.flipWrittenToRead();
+            Object decodedObj = codec.decode(buf);
+            check(pc.payloadClass.isInstance(decodedObj), "decoded instance of generated class len=" + originalCopy.length);
+            FakeCustomPacketPayload decoded = (FakeCustomPacketPayload) decodedObj;
+            check(decoded.type() == jeiType, "decoded.type() exact identity len=" + originalCopy.length);
+            check(Arrays.equals(originalCopy, MarrowPayloadFactory.extractData(decodedObj)),
+                    "decoded extractData matches len=" + originalCopy.length);
+            checkEq(originalCopy.length == 0 ? 0 : 1, buf.readBytesCalls, "readBytes call count len=" + originalCopy.length);
+            checkEq(0, buf.readableBytes(), "all remaining bytes consumed len=" + originalCopy.length);
+        }
+
+        // extractData rejects null and foreign objects with matching field names.
+        check(MarrowPayloadFactory.extractData(null) == null, "extractData(null)");
+        check(MarrowPayloadFactory.extractData("not-a-payload") == null, "extractData(String)");
+        check(MarrowPayloadFactory.extractData(new FakeForgedPayload()) == null, "extractData(forged)");
+        check(MarrowPayloadFactory.extractType(new FakeForgedPayload()) == null, "extractType(forged)");
+    }
+
+    private static void testPayloadFactoryOversizedAndInvalidRejections() throws Exception {
+        PayloadClasses pc = defineFakePayloadClasses();
+        FakeType type = new FakeType("marrow:test");
+        FakeStreamCodec codec = (FakeStreamCodec) pc.newCodec(type);
+        byte[] over = new byte[MarrowPayloadFactory.MAX_PAYLOAD_BYTES + 1];
+
+        // 130,801 B rejected on construction (zero copy).
+        expectIae("newPayload 130801", new TestBody() {
+            @Override public void run() { pc.newPayload(type, over); }
+        });
+        expectIae("static newPayload 130801", new TestBody() {
+            @Override public void run() { MarrowPayloadFactory.newPayload(type, over); }
+        });
+
+        // 130,801 B, Integer.MAX_VALUE, -1, Integer.MIN_VALUE rejected on decode with zero read/allocation.
+        int[] badSizes = new int[] {
+                MarrowPayloadFactory.MAX_PAYLOAD_BYTES + 1,
+                Integer.MAX_VALUE,
+                -1,
+                Integer.MIN_VALUE
+        };
+        for (int i = 0; i < badSizes.length; i++) {
+            final int sz = badSizes[i];
+            final FakeByteBuf buf = new FakeByteBuf();
+            buf.forceReadableBytes(sz);
+            expectIae("decode size=" + sz, new TestBody() {
+                @Override public void run() { codec.decode(buf); }
+            });
+            checkEq(0, buf.readBytesCalls, "decode rejected without calling readBytes size=" + sz);
+        }
+
+        // 130,801 B rejected directly inside encode when bypassing ctor.
+        final Object valid = pc.newPayload(type, new byte[0]);
+        Field dataField = pc.payloadClass.getField(MarrowPayloadFactory.FIELD_DATA);
+        dataField.setAccessible(true);
+        dataField.set(valid, over);
+        final FakeByteBuf outBuf = new FakeByteBuf();
+        expectIae("encode 130801", new TestBody() {
+            @Override public void run() { codec.encode(outBuf, valid); }
+        });
+        checkEq(0, outBuf.writeBytesCalls, "encode rejected without calling writeBytes");
+        expectIae("extractData 130801", new TestBody() {
+            @Override public void run() { MarrowPayloadFactory.extractData(valid); }
+        });
+
+        // Null and wrong-type rejections.
+        expectIae("newPayload null type", new TestBody() {
+            @Override public void run() { pc.newPayload(null, new byte[0]); }
+        });
+        expectIae("newPayload null data", new TestBody() {
+            @Override public void run() { pc.newPayload(type, null); }
+        });
+        expectIae("newCodec null type", new TestBody() {
+            @Override public void run() { pc.newCodec(null); }
+        });
+        expectIae("decode null buf", new TestBody() {
+            @Override public void run() { codec.decode(null); }
+        });
+        expectIae("encode null buf", new TestBody() {
+            @Override public void run() { codec.encode(null, pc.newPayload(type, new byte[0])); }
+        });
+        expectIae("encode null payload", new TestBody() {
+            @Override public void run() { codec.encode(new FakeByteBuf(), null); }
+        });
+
+        expectCce("newPayload wrong type", new TestBody() {
+            @Override public void run() { pc.newPayload("wrong", new byte[0]); }
+        });
+        expectCce("decode wrong buf", new TestBody() {
+            @Override public void run() { codec.decode("wrong"); }
+        });
+        expectCce("encode wrong buf even for 0 B", new TestBody() {
+            @Override public void run() { codec.encode("wrong", pc.newPayload(type, new byte[0])); }
+        });
+        expectCce("encode wrong payload", new TestBody() {
+            @Override public void run() { codec.encode(new FakeByteBuf(), new FakeForgedPayload()); }
+        });
+
+        // Unregistered type class throws IllegalStateException.
+        boolean threwIse = false;
+        try {
+            MarrowPayloadFactory.newPayload(new FakeTypeAlt("marrow:unreg"), new byte[0]);
+        } catch (IllegalStateException expected) {
+            threwIse = true;
+        }
+        check(threwIse, "unregistered type throws IllegalStateException");
+    }
+
+    private static void testPayloadFactorySymbolTableAndVariants() throws Exception {
+        ClassLoader cl = VanillaJeiTransferBridgeTest.class.getClassLoader();
+        String cPay = iname(FakeMappedPayload.class);
+        String cType = iname(FakeTypeSym.class);
+        String cCodec = iname(FakeMappedCodec.class);
+        String cBuf = iname(FakeMappedBuf.class);
+
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, cPay));
+        entries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE, cType));
+        entries.add(clsEntry(MarrowPayloadFactory.MOJANG_STREAM_CODEC, cCodec));
+        entries.add(clsEntry(MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF, cBuf));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, "type",
+                "()L" + MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE + ";",
+                "token", "()L" + cType + ";"));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_STREAM_DECODER, "decode",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                "dec", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_STREAM_ENCODER, "encode",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                "enc", "(Ljava/lang/Object;Ljava/lang/Object;)V"));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF, "readableBytes", "()I", "rem", "()I"));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF, "readBytes",
+                "([B)L" + MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF + ";",
+                "rd", "([B)L" + cBuf + ";"));
+        entries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF, "writeBytes",
+                "([B)L" + MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF + ";",
+                "wr", "([B)L" + cBuf + ";"));
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        PayloadClasses symPc = MarrowPayloadFactory.definePayloadClasses(cl, sym);
+        FakeTypeSym tok = new FakeTypeSym("marrow:mapped");
+        FakeMappedCodec mCodec = (FakeMappedCodec) symPc.newCodec(tok);
+        byte[] sample = new byte[] { 10, 20, 30, 40, 50 };
+        FakeMappedBuf mBuf = new FakeMappedBuf();
+        mCodec.enc(mBuf, symPc.newPayload(tok, sample));
+        FakeMappedPayload mDec = (FakeMappedPayload) mCodec.dec(mBuf);
+        check(mDec.token() == tok, "SymbolTable mapped type() identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(mDec)), "SymbolTable mapped round-trip");
+
+        // Non-identity SymbolTable with only 4 classes + type() keeps canonical decode/encode/ByteBuf names.
+        String cCanonPay = iname(FakeCanonPayload.class);
+        String cCanonType = iname(FakeTypeSymCanon.class);
+        String cBridgeBuf = iname(FakeSubBridgeBuf.class);
+        List<RawEntry> minEntries = new ArrayList<RawEntry>();
+        minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, cCanonPay));
+        minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE, cCanonType));
+        minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_STREAM_CODEC, iname(FakeStreamCodec.class)));
+        minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF, cBridgeBuf));
+        minEntries.add(mthEntry(
+                MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, "type",
+                "()L" + MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE + ";",
+                "kind", "()L" + cCanonType + ";"));
+        SymbolTable minSym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, minEntries));
+        PayloadClasses canonPc = MarrowPayloadFactory.definePayloadClasses(cl, minSym);
+        FakeTypeSymCanon cTok = new FakeTypeSymCanon("marrow:bridge");
+        FakeStreamCodec bCodec = (FakeStreamCodec) canonPc.newCodec(cTok);
+        FakeSubBridgeBuf bBuf = new FakeSubBridgeBuf();
+        bCodec.encode(bBuf, canonPc.newPayload(cTok, sample));
+        FakeCanonPayload bDec = (FakeCanonPayload) bCodec.decode(bBuf);
+        check(bDec.kind() == cTok, "supertype-bridge buf type() identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(bDec)), "supertype-bridge buf round-trip");
+
+        // Void-returning buffer round-trip.
+        PayloadClasses voidPc = MarrowPayloadFactory.definePayloadClasses(
+                cl, iname(FakePayloadVoid.class), iname(FakeTypeVoid.class), iname(FakeStreamCodec.class),
+                iname(FakeVoidByteBuf.class), "type", "decode", "encode", "readableBytes", "readBytes", "writeBytes");
+        FakeTypeVoid vTok = new FakeTypeVoid("marrow:void");
+        FakeStreamCodec vCodec = (FakeStreamCodec) voidPc.newCodec(vTok);
+        FakeVoidByteBuf vBuf = new FakeVoidByteBuf();
+        vCodec.encode(vBuf, voidPc.newPayload(vTok, sample));
+        FakePayloadVoid vDec = (FakePayloadVoid) vCodec.decode(vBuf);
+        check(vDec.type() == vTok, "void buf type() identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(vDec)), "void buf round-trip");
+
+        // Interface buffer (invokeinterface) round-trip.
+        PayloadClasses ifacePc = MarrowPayloadFactory.definePayloadClasses(
+                cl, iname(FakePayloadIface.class), iname(FakeTypeIface.class), iname(FakeStreamCodec.class),
+                iname(FakeByteBufIface.class), "type", "decode", "encode", "readableBytes", "readBytes", "writeBytes");
+        FakeTypeIface iTok = new FakeTypeIface("marrow:iface");
+        FakeStreamCodec iCodec = (FakeStreamCodec) ifacePc.newCodec(iTok);
+        FakeByteBufIfaceImpl iBuf = new FakeByteBufIfaceImpl();
+        iCodec.encode(iBuf, ifacePc.newPayload(iTok, sample));
+        FakePayloadIface iDec = (FakePayloadIface) iCodec.decode(iBuf);
+        check(iDec.type() == iTok, "iface buf type() identity");
+        check(Arrays.equals(sample, MarrowPayloadFactory.extractData(iDec)), "iface buf round-trip");
+
+        // Missing required SymbolTable mapping fails loudly.
+        SymbolTable empty121 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, new ArrayList<RawEntry>()));
+        boolean missingThrew = false;
+        try {
+            MarrowPayloadFactory.definePayloadClasses(cl, empty121);
+        } catch (IllegalStateException expected) {
+            missingThrew = true;
+        }
+        check(missingThrew, "missing SymbolTable mapping throws IllegalStateException");
+    }
+
+    private static void expectIae(String label, TestBody body) throws Exception {
+        try {
+            body.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError(label + ": expected IllegalArgumentException");
+    }
+
+    private static void expectCce(String label, TestBody body) throws Exception {
+        try {
+            body.run();
+        } catch (ClassCastException expected) {
+            return;
+        }
+        throw new AssertionError(label + ": expected ClassCastException");
     }
 }
