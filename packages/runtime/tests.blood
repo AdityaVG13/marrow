@@ -550,6 +550,9 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Verify C ABI bounds/null/UTF-8 guards and malformed config non-mutation across all key families.
         test_verify_abi_and_config_hardening_singleton(f_addr, base_dir)?
 
+        // Verify Minecraft font hex ingestion, client JAR + .clot icon preload, and logical GUI scaling.
+        test_verify_mc_font_jar_and_logical_scale_singleton(f_addr, base_dir)?
+
         // Mark pack change post-init, then verify shutdown saves `marrow.bcfg` and removes `control.json`.
         assert test_set_cfg(1u64, "pack", "3") == 0i32
         let cfg_file: str = bcfg_path(base_dir)
@@ -559,7 +562,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert queued_particle_count(core_shut) == 0u32
         assert core_shut.particles.staging.len() == 0u64
         assert !core_shut.meshes.ready && !core_shut.particles.ready
-        assert core_shut.demo_white_tex == 0u32 && core_shut.demo_relic_mesh_id == 0u32 && core_shut.demo_wisp_mesh_id == 0u32
+        assert core_shut.demo_white_tex == 0u32 && core_shut.demo_palette_tex == 0u32 && core_shut.demo_relic_mesh_id == 0u32 && core_shut.demo_wisp_mesh_id == 0u32
         assert core_shut.clot_addr == 0u64 && core_shut.clot_len == 0u64
         let csi: u64 = 0u64
         while csi < MAX_MMAP_SLOTS.to_u64() {
@@ -1803,6 +1806,7 @@ priv fn test_verify_demo_scenes_and_hud_singleton(f_addr: u64) needs {
     assert queued_particle_count(ce4) == 0u32
     assert ce4.particles.staging.len() == 0u64
     assert ce4.demo_white_tex == 0u32
+    assert ce4.demo_palette_tex == 0u32
     assert ce4.demo_relic_mesh_id == 0u32
     assert ce4.demo_wisp_mesh_id == 0u32
     std.hot.box_put<RuntimeCore>(ch, move ce4)
@@ -2200,6 +2204,35 @@ test "raw_ring_wrap_around_and_packet_head_of_line" {
             .None => assert false,
         }
         assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 0u64
+
+        // Regression: w < r with w + step > data_bytes must reject without wrapping or mutating buf[0..step) or buf[w..].
+        let cmd_big: Vec<u8> = Vec.filled<u8>(9992u64, 0x5Au8)
+        raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 60000u64)
+        raw_write_u64(cmd_addr + wire.RING_READ_OFF, 64000u64)
+        raw_write_u64(cmd_addr + wire.RING_DATA_OFF, 0xDEAD_BEEF_1122_3344u64)
+        raw_write_u64(cmd_addr + wire.RING_DATA_OFF + 60000u64, 0xCAFE_BABE_5566_7788u64)
+        assert !raw_cmd_push(cmd_addr, wire.CMD_CHAT, 0u16, cmd_big.view_of())
+        assert raw_read_u64(cmd_addr + wire.RING_WRITE_OFF) == 60000u64
+        assert raw_read_u64(cmd_addr + wire.RING_READ_OFF) == 64000u64
+        assert raw_read_u64(cmd_addr + wire.RING_DATA_OFF) == 0xDEAD_BEEF_1122_3344u64
+        assert raw_read_u64(cmd_addr + wire.RING_DATA_OFF + 60000u64) == 0xCAFE_BABE_5566_7788u64
+
+        let pkt_big: Vec<u8> = Vec.filled<u8>(9984u64, 0xA5u8)
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 125000u64)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 129000u64)
+        raw_write_u64(pkt_addr + wire.RING_DATA_OFF, 0x1111_2222_3333_4444u64)
+        raw_write_u64(pkt_addr + wire.RING_DATA_OFF + 125000u64, 0x5555_6666_7777_8888u64)
+        assert !raw_packet_push(pkt_addr, ch_a, 9u32, pkt_big.view_of())
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 125000u64
+        assert raw_read_u64(pkt_addr + wire.RING_READ_OFF) == 129000u64
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF) == 0x1111_2222_3333_4444u64
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + 125000u64) == 0x5555_6666_7777_8888u64
+        raw_write_u64(pkt_addr + wire.RING_WRITE_OFF, 60000u64)
+        raw_write_u64(pkt_addr + wire.RING_READ_OFF, 64000u64)
+        raw_write_u64(pkt_addr + wire.RING_DATA_OFF + 60000u64, 0x9999_AAAA_BBBB_CCCCu64)
+        assert !raw_packet_push(pkt_addr, ch_a, 9u32, pkt_big.view_of())
+        assert raw_read_u64(pkt_addr + wire.RING_WRITE_OFF) == 60000u64
+        assert raw_read_u64(pkt_addr + wire.RING_DATA_OFF + 60000u64) == 0x9999_AAAA_BBBB_CCCCu64
     }
 }
 
@@ -2994,4 +3027,257 @@ test "http_framing_f4ca882_compat_and_world_action_bridge" {
         }
         assert test_pop_cmd_raw(cmd_addr) is .None
     }
+}
+
+priv fn test_encode_hex(data: [u8], upper: bool) -> str {
+    let base: u8 = if upper { 'A' } else { 'a' }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b: u8 = data[i]
+        let hi: u8 = (b >> 4u8) & 0x0Fu8
+        let lo: u8 = b & 0x0Fu8
+        out.push_byte(if hi < 10u8 { '0' + hi } else { base + (hi - 10u8) })
+        out.push_byte(if lo < 10u8 { '0' + lo } else { base + (lo - 10u8) })
+        i += 1u64
+    }
+    bytes_to_str(out.view_of())
+}
+
+priv fn test_has_flag_item_tex(ctx: ui.UiContext) -> bool {
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let n: u64 = ctx.inst_count.to_u64()
+    if raw.len() < n * ui.UI_INSTANCE_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if (raw[i * ui.UI_INSTANCE_BYTES + 31u64] & ui.FLAG_ITEM_TEX) != 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn test_verify_mc_font_jar_and_logical_scale_singleton(
+    f_addr: u64,
+    base_dir: str,
+) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} fails {
+    std.sys.IoError,
+} {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let uh: u64 = ui_handle()
+
+    // 1. Font hex validation rejects empty, odd, non-hex, whitespace, oversized, bad PNG, and undersized PNG without mutation.
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", "") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", "abc") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", "zzzz") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", " 00") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", "deadbeef") == -2i32
+    let huge_hex_buf: Vec<u8> = Vec.filled<u8>(MAX_MC_FONT_PNG_BYTES * 2u64 + 2u64, 'a')
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", bytes_to_str(huge_hex_buf.view_of())) == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_nonlatin_hex", "123") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_nonlatin_hex", "deadbeef") == -2i32
+
+    let tiny_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let tiny_png: Vec<u8> = image.encode_png_rgba8_compressed(1u32, 1u32, tiny_px, false)
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", test_encode_hex(tiny_png.view_of(), false)) == -2i32
+    assert test_set_cfg(0u64, "ui.mc_font_nonlatin_hex", test_encode_hex(tiny_png.view_of(), true)) == -2i32
+
+    let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c0.mc_font_ascii_w == 0u32 && c0.mc_font_nonlatin_w == 0u32
+    std.hot.box_put<RuntimeCore>(ch, move c0)
+
+    // 2. Valid 128x128 ascii.png (lowercase) and 128x72 nonlatin_european.png (uppercase) ingest immediately and persist.
+    let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+    let a_off: u64 = (34u64 * 128u64 + 10u64) * 4u64
+    ascii_px[a_off] = 255u8
+    ascii_px[a_off + 1u64] = 255u8
+    ascii_px[a_off + 2u64] = 255u8
+    ascii_px[a_off + 3u64] = 255u8
+    let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", test_encode_hex(ascii_png.view_of(), false)) == 0i32
+
+    let nonlatin_px: Vec<u8> = Vec.filled<u8>(128u64 * 72u64 * 4u64, 0u8)
+    let n_off: u64 = (3u64 * 128u64 + 26u64) * 4u64
+    nonlatin_px[n_off] = 255u8
+    nonlatin_px[n_off + 1u64] = 255u8
+    nonlatin_px[n_off + 2u64] = 255u8
+    nonlatin_px[n_off + 3u64] = 255u8
+    let nonlatin_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 72u32, nonlatin_px.view_of(), false)
+    assert test_set_cfg(0u64, "ui.mc_font_nonlatin_hex", test_encode_hex(nonlatin_png.view_of(), true)) == 0i32
+
+    // Subsequent malformed update must not mutate the loaded font sheet.
+    assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", "bad!") == -2i32
+    let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert c1.mc_font_ascii_w == 128u32 && c1.mc_font_ascii_h == 128u32
+    assert c1.mc_font_nonlatin_w == 128u32 && c1.mc_font_nonlatin_h == 72u32
+    std.hot.box_put<RuntimeCore>(ch, move c1)
+
+    let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    assert ctx_f.mc_font_loaded
+    assert ctx_f.font_dirty
+    std.hot.box_put<ui.UiContext>(uh, move ctx_f)
+
+    // Verify apply_pending_mc_fonts re-applies both sheets to a fresh UiContext (as on rt_init).
+    let saved_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+    let c_re: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    apply_pending_mc_fonts(c_re)
+    std.hot.box_put<RuntimeCore>(ch, move c_re)
+    let ctx_re: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    assert ctx_re.mc_font_loaded && ctx_re.font_dirty
+    std.hot.box_put<ui.UiContext>(uh, move saved_ctx)
+
+    // 3. ui.mc_jar_path validation rejects unsafe, empty, non-.jar, and overlong paths.
+    assert test_set_cfg(0u64, "ui.mc_jar_path", "") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_jar_path", "../escape.jar") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_jar_path", "client.zip") == -2i32
+    assert test_set_cfg(0u64, "ui.mc_jar_path", "bad\n.jar") == -2i32
+    let long_jar_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1030u64)
+    let lj: u64 = 0u64
+    while lj < 1020u64 {
+        long_jar_buf.push_byte('a')
+        lj += 1u64
+    }
+    long_jar_buf.push_str(".jar")
+    assert test_set_cfg(0u64, "ui.mc_jar_path", bytes_to_str(long_jar_buf.view_of())) == -2i32
+
+    // 4. Build tiny temp .jar (with 1.7.10 singular fallback) and .clot, then verify lazy preload + logical scale.
+    let icon_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 255u8)
+    let icon_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, icon_px.view_of(), false)
+    let jar_path: str = path_join(base_dir, "test-client.jar")
+    let zw: zip.ZipWriter = zip.ZipWriter.new()
+    let zr0: Result<(), zip.ZipError> = try zw.add_file("assets/minecraft/textures/item/coal.png", icon_png.view_of(), true)
+    let zr1: Result<(), zip.ZipError> = try zw.add_file("assets/minecraft/textures/items/iron_ingot.png", icon_png.view_of(), false)
+    let zr2: Result<(), zip.ZipError> = try zw.add_file("assets/minecraft/textures/items/redstone_dust.png", icon_png.view_of(), true)
+    let zr3: Result<(), zip.ZipError> = try zw.add_file("assets/minecraft/textures/blocks/obsidian.png", icon_png.view_of(), true)
+    assert (zr0 is .Ok { .. }) && (zr1 is .Ok { .. }) && (zr2 is .Ok { .. }) && (zr3 is .Ok { .. })
+    let jar_bytes: Vec<u8> = zw.finish()
+    std.sys.Fs.write_atomic(jar_path, jar_bytes.view_of())?
+
+    let clot_path: str = path_join(base_dir, "test-ui-icons.clot")
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb.add_asset("assets/ember/textures/block/forge_front_on.png", icon_png.view_of())
+    cb.add_asset("assets/ember/textures/block/emberite_ore.png", icon_png.view_of())
+    cb.add_asset("assets/ember/textures/item/ember_ingot.png", icon_png.view_of())
+    cb.add_asset("assets/ember/textures/item/ember_core.png", icon_png.view_of())
+    cb.add_asset("assets/ember/textures/item/ember_blade.png", icon_png.view_of())
+    cb.add_asset("assets/laserio/textures/item/card_item.png", icon_png.view_of())
+    cb.add_asset("assets/laserio/textures/item/laser_wrench.png", icon_png.view_of())
+    cb.add_asset("assets/laserio/textures/gui/buttons/settings.png", icon_png.view_of())
+    cb.add_asset("assets/enderio/textures/gui/alloy.png", icon_png.view_of())
+    let clot_bytes: Vec<u8> = cb.finish()
+    std.sys.Fs.write_atomic(clot_path, clot_bytes.view_of())?
+
+    assert test_set_cfg(0u64, "ui.mc_jar_path", jar_path) == 0i32
+    assert test_set_cfg(0u64, "clot_path.1", clot_path) == 0i32
+
+    let prev_fbw: u32 = raw_read_u32(f_addr + wire.HF_FB_WIDTH)
+    let prev_fbh: u32 = raw_read_u32(f_addr + wire.HF_FB_HEIGHT)
+    let prev_gs: u32 = raw_read_u32(f_addr + wire.HF_GUI_SCALE)
+    raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+    raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+    raw_write_f32(f_addr + wire.HF_GUI_SCALE, 2.0f32)
+    raw_write_f32(f_addr + wire.HF_MOUSE_X, 640.0f32)
+    raw_write_f32(f_addr + wire.HF_MOUSE_Y, 360.0f32)
+
+    assert test_set_cfg(0u64, "demo.hud", "toast") == 0i32
+    let _fl_toast: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+    let ctx_i: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    assert ctx_i.width == 640i32 && ctx_i.height == 360i32
+    assert ctx_i.logical_coords
+    assert ui.ui_scale(ctx_i) == 1.0f32
+    assert ctx_i.mouse_x == 320.0f32 && ctx_i.mouse_y == 180.0f32
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("minecraft:coal")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("minecraft:iron_ingot")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("minecraft:redstone")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("minecraft:obsidian")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("ember:ember_ingot")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("ember:ember_ingot")) == ctx_i.icon_slots.lookup(content.id_hash_full("ember:ingot"))
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("ember:ember_shard")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("ember:ember_shard")) == ctx_i.icon_slots.lookup(content.id_hash_full("ember:ember_core"))
+    assert ctx_i.icon_slots.lookup(content.id_hash_full("ember:blade")) is .Some(_)
+    assert ctx_i.icon_slots.lookup(laserio.ITEM_CARD_ITEM.to_u64()) is .Some(_)
+    assert ctx_i.icon_slots.lookup(laserio.ITEM_CARD_ITEM.to_u64()) == ctx_i.icon_slots.lookup(content.id_hash_full("laserio:card_item"))
+    assert ui.draw_sprite_subrect(
+        mut ctx_i,
+        content.id_hash_full("assets/laserio/textures/gui/buttons/settings.png"),
+        0.0f32, 0.0f32, 16.0f32, 16.0f32,
+        marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+        0xFFFFFFFFu32,
+    )
+    assert ui.draw_sprite_subrect(
+        mut ctx_i,
+        content.id_hash_full("assets/enderio/textures/gui/alloy.png"),
+        0.0f32, 0.0f32, 16.0f32, 16.0f32,
+        marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32),
+        0xFFFFFFFFu32,
+    )
+    ui.assemble_layers(mut ctx_i)
+    assert test_has_flag_item_tex(ctx_i)
+    assert test_hud_all_zero_radius(ctx_i)
+    std.hot.box_put<ui.UiContext>(uh, move ctx_i)
+
+    // Verify demo.hud=machine_slow renders real forge item icons cleanly.
+    assert test_set_cfg(0u64, "demo.hud", "machine_slow") == 0i32
+    let _fl_m: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+    let ctx_m: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    ui.assemble_layers(mut ctx_m)
+    assert test_has_flag_item_tex(ctx_m)
+    assert test_hud_all_zero_radius(ctx_m)
+    std.hot.box_put<ui.UiContext>(uh, move ctx_m)
+
+    let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    assert !c2.ui_icons_dirty
+    c2.mc_jar_path = ""
+    std.hot.box_put<RuntimeCore>(ch, move c2)
+
+    // Restore demo.hud, unmount slot 1, and restore HostFrame viewport/scale.
+    assert test_set_cfg(0u64, "demo.hud", "none") == 0i32
+    assert test_set_cfg(0u64, "clot_path.1", "") == 0i32
+    raw_write_u32(f_addr + wire.HF_FB_WIDTH, prev_fbw)
+    raw_write_u32(f_addr + wire.HF_FB_HEIGHT, prev_fbh)
+    raw_write_u32(f_addr + wire.HF_GUI_SCALE, prev_gs)
+}
+
+test "logical_gui_viewport_hex_decode_and_laserio_demo_slots" {
+    assert compute_logical_gui_viewport(1280i32, 720i32, 2.0f32) == (640i32, 360i32, 2i32)
+    assert compute_logical_gui_viewport(1280i32, 720i32, 1.0f32) == (1280i32, 720i32, 1i32)
+    assert compute_logical_gui_viewport(853i32, 480i32, 2.0f32) == (427i32, 240i32, 2i32)
+    assert compute_logical_gui_viewport(1280i32, 720i32, 0.0f32) == (1280i32, 720i32, 1i32)
+    assert compute_logical_gui_viewport(1280i32, 720i32, 12.0f32) == (160i32, 90i32, 8i32)
+    assert compute_logical_gui_viewport(0i32, 0i32, 2.0f32) == (1i32, 1i32, 2i32)
+    let z: f32 = 0.0f32
+    assert compute_logical_gui_viewport(1280i32, 720i32, z / z) == (1280i32, 720i32, 1i32)
+    assert compute_logical_gui_viewport(2_147_483_647i32, 2_147_483_647i32, 2.0f32) == (1_073_741_824i32, 1_073_741_824i32, 2i32)
+
+    assert decode_hex_strict("", 16u64) is .None
+    assert decode_hex_strict("a", 16u64) is .None
+    assert decode_hex_strict("0g", 16u64) is .None
+    assert decode_hex_strict(" 00", 16u64) is .None
+    assert decode_hex_strict("001122", 2u64) is .None
+    match decode_hex_strict("0aFF", 2u64) {
+        .Some(v) => assert v.len() == 2u64 && v[0u64] == 0x0Au8 && v[1u64] == 0xFFu8,
+        .None => assert false,
+    }
+
+    let node: laserio.NodeScreenState = demo_laserio_node_screen()
+    assert node.card_slots[0u64].item_key == laserio.ITEM_CARD_ITEM.to_u64()
+    assert node.card_slots[1u64].item_key == laserio.ITEM_CARD_ENERGY.to_u64()
+    assert node.card_slots[2u64].item_key == laserio.ITEM_CARD_FLUID.to_u64()
+    assert node.overclocker_slot.item_key == laserio.ITEM_OVERCLOCKER_NODE.to_u64()
+    assert node.overclocker_slot.amount == 4i64
+    assert node.holder_slots[0u64].item_key == laserio.ITEM_OVERCLOCKER_CARD.to_u64()
+    assert node.holder_slots[0u64].amount == 4i64
+    assert node.holder_slots[1u64].item_key == laserio.ITEM_CARD_REDSTONE.to_u64()
+    assert node.holder_slots[1u64].amount == 2i64
+    assert node.holder_slots[2u64].item_key == laserio.ITEM_FILTER_BASIC.to_u64()
+    assert node.holder_slots[2u64].amount == 1i64
 }

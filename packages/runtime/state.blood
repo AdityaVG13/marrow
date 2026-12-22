@@ -379,6 +379,24 @@ pub struct RuntimeCore {
     pub ember_scene_t_override: f32
     /// Lazily uploaded `16x16` RGBA8 white radial sprite texture handle (`0` if uncreated).
     pub demo_white_tex: u32
+    /// Lazily uploaded `8x1` RGBA8 nearest-neighbor palette atlas for Ember Relic and Wisp (`0` if uncreated).
+    pub demo_palette_tex: u32
+    /// Pending decoded Minecraft `ascii.png` font sheet width in texels (`0` when unset).
+    pub mc_font_ascii_w: u32
+    /// Pending decoded Minecraft `ascii.png` font sheet height in texels (`0` when unset).
+    pub mc_font_ascii_h: u32
+    /// Pending decoded Minecraft `ascii.png` RGBA8 pixels applied to `UiContext`.
+    pub mc_font_ascii_rgba: Vec<u8>
+    /// Pending decoded Minecraft `nonlatin_european.png` font sheet width in texels (`0` when unset).
+    pub mc_font_nonlatin_w: u32
+    /// Pending decoded Minecraft `nonlatin_european.png` font sheet height in texels (`0` when unset).
+    pub mc_font_nonlatin_h: u32
+    /// Pending decoded Minecraft `nonlatin_european.png` RGBA8 pixels applied after `ascii.png`.
+    pub mc_font_nonlatin_rgba: Vec<u8>
+    /// Read-only path to the user's Minecraft client `.jar` for vanilla item icon lookup.
+    pub mc_jar_path: str
+    /// `true` when `.clot` VFS or vanilla JAR UI icons and sprites need lazy preloading.
+    pub ui_icons_dirty: bool
     /// Lazily uploaded 1-based `MeshRenderer` ID for the Ember Relic mesh (`0` if uncreated).
     pub demo_relic_mesh_id: u32
     /// Lazily uploaded 1-based `MeshRenderer` ID for the `cinder_wisp` mesh (`0` if uncreated).
@@ -674,6 +692,15 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         ember_scene_fps: DEMO_DEFAULT_FPS,
         ember_scene_t_override: -1.0f32,
         demo_white_tex: 0u32,
+        demo_palette_tex: 0u32,
+        mc_font_ascii_w: 0u32,
+        mc_font_ascii_h: 0u32,
+        mc_font_ascii_rgba: Vec.new<u8>(),
+        mc_font_nonlatin_w: 0u32,
+        mc_font_nonlatin_h: 0u32,
+        mc_font_nonlatin_rgba: Vec.new<u8>(),
+        mc_jar_path: "",
+        ui_icons_dirty: false,
         demo_relic_mesh_id: 0u32,
         demo_wisp_mesh_id: 0u32,
         demo_hud_kind: DEMO_HUD_NONE,
@@ -701,14 +728,15 @@ priv fn demo_laserio_node_screen() -> laserio.NodeScreenState {
     st.active_face = mesh.FACE_NORTH
     st.face_card_counts = [1u8, 2u8, 3u8, 0u8, 1u8, 2u8]
     st.card_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 1i64, is_mb: false }
-    st.card_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 1i64, is_mb: false }
-    st.card_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 1i64, is_mb: false }
+    st.card_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 1i64, is_mb: false }
+    st.card_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 1i64, is_mb: false }
     st.overclocker_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_NODE.to_u64(), amount: 4i64, is_mb: false }
     st.show_particles = true
     st.holder_docked = true
     st.holder_auto_pickup = true
-    st.holder_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_REDSTONE.to_u64(), amount: 2i64, is_mb: false }
-    st.holder_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 4i64, is_mb: false }
+    st.holder_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 4i64, is_mb: false }
+    st.holder_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_REDSTONE.to_u64(), amount: 2i64, is_mb: false }
+    st.holder_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 1i64, is_mb: false }
     st
 }
 
@@ -974,7 +1002,11 @@ pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> b
         return false
     }
     let step: u64 = wire.CMD_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    if w + step > wire.CMD_RING_DATA_BYTES {
+    if w < r {
+        if w + step >= r {
+            return false
+        }
+    } else if w + step > wire.CMD_RING_DATA_BYTES {
         if r == 0u64 || step >= r {
             return false
         }
@@ -986,8 +1018,6 @@ pub fn raw_cmd_push(ring_addr: u64, opcode: u16, flags: u16, payload: [u8]) -> b
             sys.SysC.msys_mem_write(ring_addr + wire.RING_DATA_OFF + w, wrap_hdr)
         }
         w = 0u64
-    } else if w < r && w + step >= r {
-        return false
     }
     let next_w: u64 = if w + step >= wire.CMD_RING_DATA_BYTES { 0u64 } else { w + step }
     if next_w == r {
@@ -1030,7 +1060,11 @@ pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8
         return false
     }
     let step: u64 = wire.PACKET_HEADER_BYTES + ((payload.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64)
-    if w + step > wire.PACKET_RING_DATA_BYTES {
+    if w < r {
+        if w + step >= r {
+            return false
+        }
+    } else if w + step > wire.PACKET_RING_DATA_BYTES {
         if r == 0u64 || step >= r {
             return false
         }
@@ -1040,8 +1074,6 @@ pub fn raw_packet_push(half_addr: u64, chan_hash: u64, sender: u32, payload: [u8
             sys.SysC.msys_mem_write(half_addr + wire.RING_DATA_OFF + w, wrap_hdr)
         }
         w = 0u64
-    } else if w < r && w + step >= r {
-        return false
     }
     let next_w: u64 = if w + step >= wire.PACKET_RING_DATA_BYTES { 0u64 } else { w + step }
     if next_w == r {

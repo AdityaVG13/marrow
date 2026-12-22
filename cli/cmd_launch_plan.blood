@@ -1,9 +1,9 @@
 namespace cli
 
 // Subcommand:
-//   marrow launch-plan --version <1.21.1|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null|wave] [--out-wav <path>] [--write-options] [--json]
+//   marrow launch-plan --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null|wave] [--out-wav <path>] [--write-options] [--json]
 
-/// Target Java feature release for Marrow standalone launches (Java 25 LTS).
+/// Target Java feature release for modern Marrow standalone launches (Java 25 LTS).
 pub const LAUNCH_PLAN_JAVA_MAJOR: u32 = 25u32
 
 /// Default silent OpenAL Soft audio routing mode (`ALSOFT_DRIVERS=null`).
@@ -14,7 +14,7 @@ pub const LAUNCH_PLAN_AUDIO_WAVE: str = "wave"
 
 /// Parsed CLI options for `marrow launch-plan`.
 pub struct LaunchPlanOptions {
-    /// Target vanilla Minecraft version (`"1.21.1"` or `"26.1.2"`).
+    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
     pub version: str
     /// Target isolated Minecraft game directory (receives `options.txt` with `--write-options`).
     pub game_dir: str
@@ -36,17 +36,17 @@ pub struct LaunchPlanOptions {
 pub struct LaunchPlanReport {
     /// True when the launch plan resolved cleanly.
     pub ok: bool
-    /// Target vanilla Minecraft version (`"1.21.1"` or `"26.1.2"`).
+    /// Target vanilla Minecraft version (`"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
     pub version: str
     /// Resolved PrismLauncher data root directory (empty when unset).
     pub prism_root: str
     /// Path to `meta/net.minecraft/<version>.json` under `prism_root` (empty when unset).
     pub meta_path: str
-    /// Resolved LWJGL 3 version after applying Java 25 substitution rules.
+    /// Resolved LWJGL 2 or LWJGL 3 version after applying Java substitution rules.
     pub lwjgl_version: str
-    /// Path to `meta/org.lwjgl3/<lwjgl_version>.json` under `prism_root` (empty when unset).
+    /// Path to `meta/<lwjgl_uid>/<lwjgl_version>.json` (`org.lwjgl` for 2.x, `org.lwjgl3` for 3.x) under `prism_root` (empty when unset).
     pub lwjgl_meta_path: str
-    /// Ordered, deduplicated candidate Java 25 executable paths.
+    /// Ordered, deduplicated candidate Java executable paths (Java 8 for `1.7.10`, Java 25 otherwise).
     pub java_candidates: Vec<str>
     /// Selected OpenAL Soft audio mode (`"null"` or `"wave"`).
     pub audio_mode: str
@@ -180,10 +180,12 @@ pub fn is_safe_launch_path(path: str) -> bool {
     has_non_empty_seg
 }
 
-/// Returns the default suggested LWJGL 3 version when `net.minecraft/<version>.json`
+/// Returns the default suggested LWJGL version when `net.minecraft/<version>.json`
 /// is not cached locally.
 pub fn default_suggested_lwjgl(version: str) -> str {
-    if version == "1.21.1" {
+    if launcher.is_mc_1_7_10(version) {
+        launcher.LWJGL_1_7_10_VERSION
+    } else if version == "1.21.1" {
         "3.3.3"
     } else {
         launcher.LWJGL_JAVA25_VERSION
@@ -196,6 +198,19 @@ priv fn lp_audio_mode(audio_mode: str, out_wav: str) -> launcher.AudioMode {
     } else {
         launcher.AudioMode.Null
     }
+}
+
+priv fn lp_render_options_txt(version: str, audio_mode: str, out_wav: str) -> str {
+    let opts_cfg: launcher.OptionsConfig = if launcher.is_mc_1_7_10(version) {
+        if audio_mode == LAUNCH_PLAN_AUDIO_WAVE {
+            launcher.OptionsConfig.wave_capture_1_7_10()
+        } else {
+            launcher.OptionsConfig.silent_headless_1_7_10()
+        }
+    } else {
+        launcher.OptionsConfig.for_audio_mode(lp_audio_mode(audio_mode, out_wav))
+    }
+    launcher.render_options_txt_for_version(version, opts_cfg)
 }
 
 /// Parses and validates `marrow launch-plan` CLI arguments (`args[0]` is `"launch-plan"`).
@@ -230,7 +245,7 @@ pub fn parse_launch_plan_args(args: Vec<str>) -> Result<LaunchPlanOptions, str> 
             as_json = true
         } else if a == "--version" {
             if i + 1u64 >= args.len() {
-                return .Err("missing value for --version (expected 1.21.1 or 26.1.2)")
+                return .Err("missing value for --version (expected 1.7.10, 1.21.1, or 26.1.2)")
             }
             i += 1u64
             version = args[i].clone()
@@ -267,10 +282,10 @@ pub fn parse_launch_plan_args(args: Vec<str>) -> Result<LaunchPlanOptions, str> 
     }
 
     if version.len() == 0u64 {
-        return .Err("missing required option --version <1.21.1|26.1.2>")
+        return .Err("missing required option --version <1.7.10|1.21.1|26.1.2>")
     }
-    if version != "1.21.1" && version != "26.1.2" {
-        return .Err("unsupported --version '${version}' (expected 1.21.1 or 26.1.2)")
+    if !launcher.is_mc_1_7_10(version) && version != "1.21.1" && version != "26.1.2" {
+        return .Err("unsupported --version '${version}' (expected 1.7.10, 1.21.1, or 26.1.2)")
     }
     if game_dir.len() == 0u64 {
         return .Err("missing required option --game-dir <dir>")
@@ -330,31 +345,42 @@ pub fn resolve_launch_plan_for_os(
         ""
     }
 
+    let is_1710: bool = launcher.is_mc_1_7_10(opts.version)
     let eff_suggested: str = if suggested_lwjgl.len() > 0u64 {
         suggested_lwjgl.clone()
     } else {
         default_suggested_lwjgl(opts.version)
     }
+    let java_major: u32 = if is_1710 {
+        launcher.JAVA8_MAJOR
+    } else {
+        LAUNCH_PLAN_JAVA_MAJOR
+    }
     let lwjgl_version: str = launcher.resolve_lwjgl_version_for_java(
         opts.version,
         eff_suggested,
-        LAUNCH_PLAN_JAVA_MAJOR,
+        java_major,
     )
-    let lwjgl_rel: str = launcher.prism_meta_rel_path("org.lwjgl3", lwjgl_version)
+    let lwjgl_uid: str = launcher.prism_lwjgl_uid(lwjgl_version)
+    let lwjgl_rel: str = launcher.prism_meta_rel_path(lwjgl_uid, lwjgl_version)
     let lwjgl_meta_path: str = if prism_root.len() > 0u64 && lwjgl_rel.len() > 0u64 {
         lp_join_os(prism_root, lwjgl_rel, os)
     } else {
         ""
     }
 
-    let java_candidates: Vec<str> = launcher.prism_java25_candidates(
-        os,
-        launcher.JavaDiscovery {
-            prism_root: prism_root.clone(),
-            java_home: java_home.clone(),
-            explicit_java: "",
-        },
-    )
+    let java_candidates: Vec<str> = if is_1710 {
+        launcher.prism_java8_candidates(prism_root, os)
+    } else {
+        launcher.prism_java25_candidates(
+            os,
+            launcher.JavaDiscovery {
+                prism_root: prism_root.clone(),
+                java_home: java_home.clone(),
+                explicit_java: "",
+            },
+        )
+    }
 
     let mode: launcher.AudioMode = lp_audio_mode(opts.audio_mode, opts.out_wav)
     let env: Vec<launcher.EnvVar> = try {
@@ -469,8 +495,8 @@ pub fn format_launch_plan_text(report: LaunchPlanReport) -> str {
 }
 
 priv fn lp_print_usage() needs { std.sys.Stdio } {
-    out_line("usage: marrow launch-plan --version <1.21.1|26.1.2> --game-dir <dir> [options]")
-    out_line("  --version <1.21.1|26.1.2>  target vanilla Minecraft version (required)")
+    out_line("usage: marrow launch-plan --version <1.7.10|1.21.1|26.1.2> --game-dir <dir> [options]")
+    out_line("  --version <1.7.10|1.21.1|26.1.2>  target vanilla Minecraft version (required)")
     out_line("  --game-dir <dir>           target Minecraft game directory (required)")
     out_line("  --prism-root <dir>         override default PrismLauncher data root")
     out_line("  --audio <null|wave>        OpenAL Soft routing mode (default: null)")
@@ -563,9 +589,7 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
             err_line("error: '${opts_path}' is a directory")
             return 1u8
         }
-        let mode_for_opts: launcher.AudioMode = lp_audio_mode(opts.audio_mode, opts.out_wav)
-        let opts_cfg: launcher.OptionsConfig = launcher.OptionsConfig.for_audio_mode(mode_for_opts)
-        let opts_txt: str = launcher.render_options_txt(opts_cfg)
+        let opts_txt: str = lp_render_options_txt(opts.version, opts.audio_mode, opts.out_wav)
         if !fs_write_text(opts_path, opts_txt) {
             err_line("error: failed to write '${opts_path}'")
             return 1u8
@@ -579,4 +603,103 @@ priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs,
         out_str(format_launch_plan_text(report))
     }
     0u8
+}
+
+test "cli_launch_plan_1_7_10_support" {
+    assert default_suggested_lwjgl("1.7.10") == "2.9.4-nightly-20150209"
+    assert default_suggested_lwjgl("1.21.1") == "3.3.3"
+    assert default_suggested_lwjgl("26.1.2") == "3.4.1"
+
+    let win_opts: LaunchPlanOptions = match parse_launch_plan_args([
+        "launch-plan", "--version", "1.7.10", "--game-dir", "C:\\Temp\\gd17", "--write-options", "--json",
+    ]) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    let win_env: launcher.PrismEnv = launcher.PrismEnv {
+        appdata: "C:\\Users\\Dev\\AppData\\Roaming",
+        home: "C:\\Users\\Dev",
+        xdg_data_home: "",
+    }
+    let rep: LaunchPlanReport = match resolve_launch_plan_for_os(
+        win_opts,
+        launcher.OsKind.Windows,
+        win_env,
+        "C:\\JDK25",
+        "",
+        true,
+    ) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert rep.version == "1.7.10"
+    assert rep.meta_path == "C:\\Users\\Dev\\AppData\\Roaming\\PrismLauncher\\meta\\net.minecraft\\1.7.10.json"
+    assert rep.lwjgl_version == "2.9.4-nightly-20150209"
+    assert rep.lwjgl_version != "3.4.1"
+    assert rep.lwjgl_meta_path == "C:\\Users\\Dev\\AppData\\Roaming\\PrismLauncher\\meta\\org.lwjgl\\2.9.4-nightly-20150209.json"
+    assert !rep.lwjgl_meta_path.contains("org.lwjgl3")
+    assert rep.java_candidates.len() > 0u64
+    assert rep.java_candidates[0u64].contains("jre-legacy")
+    let i: u64 = 0u64
+    while i < rep.java_candidates.len() {
+        assert !rep.java_candidates[i].contains("java-runtime-epsilon")
+        assert !rep.java_candidates[i].contains("JDK25")
+        i += 1u64
+    }
+    assert rep.env.len() == 1u64
+    assert rep.env[0u64].key == "ALSOFT_DRIVERS"
+    assert rep.env[0u64].value == "null"
+
+    let js: str = format_launch_plan_json(rep)
+    assert js.contains("\"version\":\"1.7.10\"")
+    assert js.contains("\"lwjgl_version\":\"2.9.4-nightly-20150209\"")
+    assert js.contains("org.lwjgl")
+    assert !js.contains("org.lwjgl3")
+    assert js.contains("\"ALSOFT_DRIVERS\":\"null\"")
+
+    let lin_opts: LaunchPlanOptions = match parse_launch_plan_args([
+        "launch-plan", "--version", "1.7.10", "--game-dir", "/tmp/gd17",
+        "--prism-root", "/data/prism", "--audio", "wave", "--out-wav", "/tmp/cap17.wav",
+    ]) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    let lin_env: launcher.PrismEnv = launcher.PrismEnv { appdata: "", home: "/home/dev", xdg_data_home: "" }
+    let rep2: LaunchPlanReport = match resolve_launch_plan_for_os(
+        lin_opts,
+        launcher.OsKind.Linux,
+        lin_env,
+        "/usr/lib/jvm/java-25",
+        "2.9.1",
+        false,
+    ) {
+        .Ok { value } => move value,
+        .Err { .. } => { assert false; return },
+    }
+    assert rep2.lwjgl_version == "2.9.1"
+    assert rep2.lwjgl_meta_path == "/data/prism/meta/org.lwjgl/2.9.1.json"
+    assert rep2.java_candidates.len() > 0u64
+    assert rep2.java_candidates[0u64].contains("jre-legacy")
+    assert rep2.env.len() == 2u64
+    assert rep2.env[0u64].value == "wave"
+    assert rep2.env[1u64].value == "/tmp/cap17.wav"
+
+    let opts_null: str = lp_render_options_txt("1.7.10", "null", "")
+    assert opts_null == launcher.SILENT_ARENA_OPTIONS_1_7_10_TXT
+    assert opts_null.contains("fboEnable:true\n")
+    assert opts_null.contains("soundCategory_master:0.0\n")
+    assert opts_null.contains("renderDistance:6\n")
+    assert opts_null.contains("maxFps:120\n")
+
+    let opts_wave: str = lp_render_options_txt("1.7.10", "wave", "/tmp/cap17.wav")
+    assert opts_wave.contains("fboEnable:true\n")
+    assert opts_wave.contains("soundCategory_master:1.0\n")
+    assert opts_wave.contains("soundCategory_music:0.0\n")
+
+    let opts_121: str = lp_render_options_txt("1.21.1", "null", "")
+    assert !opts_121.contains("fboEnable:")
+    assert opts_121.contains("onboardAccessibility:false\n")
+
+    assert parse_launch_plan_args(["launch-plan", "--version", "1.6.4", "--game-dir", "tmp/gd"]) is .Err
+    assert parse_launch_plan_args(["launch-plan", "--version", "1.99.0", "--game-dir", "tmp/gd"]) is .Err
 }
