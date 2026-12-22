@@ -981,3 +981,77 @@ test "clear_font_atlas resets entries cursors and marks prior pages dirty" {
     assert g9.advance == 9u16
     assert measure_text_px(atlas, "\u{E000}", false) == 9i32
 }
+
+test "clear_font_atlas retains pending dirty bits across repeated clears" {
+    let atlas: FontAtlasPages = new_font_atlas_pages()
+    let big: Vec<u8> = Vec.filled<u8>(300u64 * 300u64 * 4u64, 255u8)
+    let _p0: GlyphEntry = pack_glyph_rgba(mut atlas, 0x0041u32, 300u16, 300u16, 7i16, 6u16, big.view_of())?
+    let _p1: GlyphEntry = pack_glyph_rgba(mut atlas, 0x0042u32, 300u16, 300u16, 7i16, 6u16, big.view_of())?
+    clear_atlas_dirty(mut atlas)
+
+    clear_font_atlas(mut atlas)
+    assert atlas.dirty_mask == 3u32
+    clear_font_atlas(mut atlas)
+    assert atlas.dirty_mask == 3u32
+
+    let _p0b: GlyphEntry = pack_glyph_rgba(mut atlas, 0x0043u32, 300u16, 300u16, 7i16, 6u16, big.view_of())?
+    assert atlas.pages.len() == 1u64
+    clear_font_atlas(mut atlas)
+    assert atlas.dirty_mask == 3u32
+}
+
+priv fn mft_make_space_provider(base_cp: u32, count: u64, adv: f32) -> McFontProvider {
+    let advs: Vec<SpaceAdvance> = Vec.with_capacity<SpaceAdvance>(count)
+    let i: u64 = 0u64
+    while i < count {
+        advs.push(SpaceAdvance { codepoint: base_cp + i.to_u32(), advance: adv })
+        i += 1u64
+    }
+    McFontProvider {
+        filter: any_font_filter(),
+        kind: .Space(SpaceProvider { advances: move advs }),
+    }
+}
+
+test "apply_space_providers and font_system_apply_spaces roll back on LimitExceeded" {
+    let provs: Vec<McFontProvider> = Vec.new<McFontProvider>()
+    provs.push(mft_make_space_provider(0x10000u32, MAX_SPACE_ADVANCES, 4.0f32))
+    provs.push(mft_make_space_provider(0x20000u32, MAX_SPACE_ADVANCES, 5.0f32))
+    provs.push(mft_make_space_provider(0x30000u32, 1u64, 6.0f32))
+
+    // Empty atlas rolls back to zero entries and zero hash slots.
+    let empty_atlas: FontAtlasPages = new_font_atlas_pages()
+    let r_empty: Result<(), McFontError> = try {
+        apply_space_providers(mut empty_atlas, provs.view_of())?
+        ()
+    }
+    assert r_empty is .Err(.LimitExceeded)
+    assert empty_atlas.entries.len() == 0u64
+    assert empty_atlas.slots.len() == 0u64
+
+    // Populated FontSystem preserves existing bitmap and space glyphs across failure.
+    let fs: FontSystem = new_font_system()
+    let px: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 255u8)
+    let _ga: GlyphEntry = pack_glyph_rgba(mut fs.atlas, 0x0041u32, 8u16, 8u16, 7i16, 6u16, px.view_of())?
+    let _gs: GlyphEntry = insert_space_glyph(mut fs.atlas, 0xE000u32, 9u16)?
+    clear_atlas_dirty(mut fs.atlas)
+    let prev_cap: u64 = fs.atlas.slots.len()
+    fs.providers = move provs
+
+    let r_fs: Result<(), McFontError> = try {
+        font_system_apply_spaces(mut fs)?
+        ()
+    }
+    assert r_fs is .Err(.LimitExceeded)
+    assert fs.atlas.entries.len() == 2u64
+    assert fs.atlas.slots.len() == prev_cap
+    assert fs.atlas.pages.len() == 1u64
+    assert fs.atlas.dirty_mask == 0u32
+    assert lookup_glyph(fs.atlas, 0x0041u32) is .Some(_)
+    if lookup_glyph(fs.atlas, 0xE000u32) is .Some(gs2) {
+        assert gs2.advance == 9u16
+    } else {
+        assert false
+    }
+    assert lookup_glyph(fs.atlas, 0x10000u32) is .None
+}

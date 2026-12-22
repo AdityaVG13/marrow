@@ -539,3 +539,102 @@ test "clear_resolved_atlas and reload update space advance without keeping stale
     let _c3: u32 = load_default_json(mut bridge, "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":13}}]}")?
     assert measure_utf8(bridge, "\u{E000}", false) == 13i32
 }
+
+priv fn uf_count_defs(bridge: UiFontBridge, id: str) -> u64 {
+    let want: str = font.normalize_font_id(id)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bridge.system.defs.len() {
+        if std.bytes.eq(font.normalize_font_id(bridge.system.defs[i].id), want) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn uf_push_space_provider_json(mut out: std.bytes.Bytes, base_cp: u32, count: u64) {
+    out.push_str("{\"type\":\"space\",\"advances\":{")
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let cp: u32 = base_cp + i.to_u32()
+        out.push_byte('"')
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        out.push_str("\":2")
+        i += 1u64
+    }
+    out.push_str("}}")
+}
+
+test "load_default_json deduplicates root def and preserves state on cycle or space overflow" {
+    let bridge: UiFontBridge = UiFontBridge.new()
+    let inc9: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":9}}]}"
+    let root_ref: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+    register_font_json(mut bridge, "minecraft:include/default", inc9)?
+
+    let _ = load_default_json(mut bridge, root_ref)?
+    let _ = load_default_json(mut bridge, root_ref)?
+    bridge.root_id = "default"
+    let _ = load_default_json(mut bridge, root_ref)?
+    bridge.root_id = FONT_BRIDGE_DEFAULT_ID.clone()
+    assert uf_count_defs(bridge, "minecraft:default") == 1u64
+    assert bridge.system.defs.len() == 2u64
+
+    // Pack a bitmap glyph on page 0 and clear dirty bits so we can verify zero mutation on failure.
+    let px: Vec<u8> = uf_make_rgba(8i32, 8i32)
+    let _ = font.pack_glyph_rgba(mut bridge.system.atlas, 0x0041u32, 8u16, 8u16, 7i16, 6u16, px.view_of())?
+    bridge.dirty_mask = 0u32
+    font.clear_atlas_dirty(mut bridge.system.atlas)
+
+    // Cycle error during reload preserves prior working providers, atlas, and dirty_mask.
+    let cycle_root: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:default\"}]}"
+    let cyc_res: Result<u32, font.McFontError> = try { load_default_json(mut bridge, cycle_root)? }
+    assert cyc_res is .Err(.ReferenceCycle)
+    assert uf_count_defs(bridge, "minecraft:default") == 1u64
+    assert bridge.system.providers.len() == 1u64
+    assert bridge.system.atlas.pages.len() == 1u64
+    assert lookup_glyph_uv(bridge, 0x0041u32) is .Some(_)
+    assert measure_utf8(bridge, "\u{E000}", false) == 9i32
+    assert font_dirty_mask(bridge) == 0u32
+
+    // Overflowing space insertion (65536 + 65536 + 1 disjoint codepoints) rolls back cleanly.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1310720u64)
+    big.push_str("{\"providers\":[")
+    uf_push_space_provider_json(mut big, 0x10000u32, 65536u64)
+    big.push_byte(',')
+    uf_push_space_provider_json(mut big, 0x20000u32, 65536u64)
+    big.push_byte(',')
+    uf_push_space_provider_json(mut big, 0x30000u32, 1u64)
+    big.push_str("]}")
+    let ov_res: Result<u32, font.McFontError> = try { load_default_json(mut bridge, big.view_of())? }
+    assert ov_res is .Err(.LimitExceeded)
+    assert uf_count_defs(bridge, "minecraft:default") == 1u64
+    assert bridge.system.defs.len() == 2u64
+    assert bridge.system.providers.len() == 1u64
+    assert bridge.system.atlas.pages.len() == 1u64
+    assert lookup_glyph_uv(bridge, 0x0041u32) is .Some(_)
+    assert lookup_glyph_uv(bridge, 0x10000u32) is .None
+    assert measure_utf8(bridge, "\u{E000}", false) == 9i32
+    assert font_dirty_mask(bridge) == 0u32
+    assert bridge.system.atlas.dirty_mask == 0u32
+
+    // Subsequent valid reload swaps cleanly, marks prior page 0 dirty, and keeps dirty bits on re-reload.
+    let _ = load_default_json(mut bridge, "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":15}}]}")?
+    assert uf_count_defs(bridge, "minecraft:default") == 1u64
+    assert measure_utf8(bridge, "\u{E000}", false) == 15i32
+    assert lookup_glyph_uv(bridge, 0x0041u32) is .None
+    assert (font_dirty_mask(bridge) & 1u32) == 1u32
+    assert (bridge.system.atlas.dirty_mask & 1u32) == 1u32
+
+    let _ = load_default_json(mut bridge, "{\"providers\":[{\"type\":\"space\",\"advances\":{\"\\uE000\":17}}]}")?
+    assert uf_count_defs(bridge, "minecraft:default") == 1u64
+    assert measure_utf8(bridge, "\u{E000}", false) == 17i32
+    assert (font_dirty_mask(bridge) & 1u32) == 1u32
+    assert (bridge.system.atlas.dirty_mask & 1u32) == 1u32
+}

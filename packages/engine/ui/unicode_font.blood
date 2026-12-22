@@ -103,12 +103,30 @@ pub fn clear_resolved_atlas(mut bridge: UiFontBridge) {
     sync_atlas_dirty_mask(mut bridge)
 }
 
+priv fn remove_font_defs_before(mut bridge: UiFontBridge, target_norm: str, end_excl: u64) {
+    let n: u64 = bridge.system.defs.len()
+    let i: u64 = if end_excl < n { end_excl } else { n }
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        if std.bytes.eq(font.normalize_font_id(bridge.system.defs[idx].id), target_norm) {
+            let _ = try {
+                let _rm: font.NamedFontDef = bridge.system.defs.remove(idx)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+        i = idx
+    }
+}
+
 /// Parses `json_bytes` as `bridge.root_id` (`"minecraft:default"`), resolves all active
-/// `reference` providers, resets cached glyph atlas entries, applies `space` provider
-/// advances into the atlas, and returns the number of flattened active providers.
+/// `reference` providers, stages a fresh glyph atlas with all `space` provider advances,
+/// swaps it in atomically (marking prior allocated pages dirty), replaces any earlier
+/// `bridge.root_id` definition, and returns the number of flattened active providers.
 ///
-/// Leaves `bridge.system.defs` and the cached atlas unchanged if parsing or reference
-/// resolution fails.
+/// Leaves `bridge.system.defs`, `bridge.system.providers`, `bridge.system.atlas`, and
+/// `bridge.dirty_mask` unchanged if parsing, reference resolution, or space insertion fails.
 pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fails { font.McFontError } {
     let def: font.McFontDef = font.parse_mc_font_json(json_bytes)?
     let prev_len: u64 = bridge.system.defs.len()
@@ -116,24 +134,34 @@ pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fail
         id: bridge.root_id.clone()
         def: move def
     })
-    let res_ok: bool = try {
-        font.font_system_resolve(mut bridge.system, bridge.root_id)?
-        true
-    } catch {
-        e => {
+    let staged_res = try {
+        let resolved: Vec<font.McFontProvider> = font.resolve_font_def(
+            bridge.root_id,
+            bridge.system.defs.view_of(),
+            bridge.system.opts,
+        )?
+        let staged_atlas: font.FontAtlasPages = font.new_font_atlas_pages()
+        font.apply_space_providers(mut staged_atlas, resolved.view_of())?
+        (move resolved, move staged_atlas)
+    }
+    match staged_res {
+        .Err(e) => {
             while bridge.system.defs.len() > prev_len {
                 pop_last_font_def(mut bridge)
             }
             fail e
         },
+        .Ok((resolved, staged_atlas)) => {
+            font.clear_font_atlas(mut bridge.system.atlas)
+            staged_atlas.dirty_mask |= bridge.system.atlas.dirty_mask
+            bridge.system.atlas = move staged_atlas
+            bridge.system.providers = move resolved
+            let root_norm: str = font.normalize_font_id(bridge.root_id)
+            remove_font_defs_before(mut bridge, root_norm, prev_len)
+            sync_atlas_dirty_mask(mut bridge)
+            bridge.system.providers.len().to_u32()
+        },
     }
-    if res_ok {
-        font.clear_font_atlas(mut bridge.system.atlas)
-        sync_atlas_dirty_mask(mut bridge)
-        font.font_system_apply_spaces(mut bridge.system)?
-    }
-    sync_atlas_dirty_mask(mut bridge)
-    bridge.system.providers.len().to_u32()
 }
 
 /// Validates that `json_bytes` parses as a Minecraft font descriptor containing at least

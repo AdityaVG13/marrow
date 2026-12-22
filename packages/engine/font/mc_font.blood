@@ -1631,8 +1631,8 @@ pub fn clear_atlas_dirty(mut atlas: FontAtlasPages) {
 }
 
 /// Clears all cached glyph entries, hash slots, shelf-packing cursors, and allocated
-/// CPU atlas pages while marking previously allocated page indices dirty so deferred
-/// GPU upload state is invalidated before new glyphs are packed.
+/// CPU atlas pages while retaining pending dirty bits and marking previously allocated
+/// page indices dirty so deferred GPU upload state is invalidated before new glyphs are packed.
 pub fn clear_font_atlas(mut atlas: FontAtlasPages) {
     let prev_pages: u64 = atlas.pages.len()
     let max_p: u64 = ATLAS_MAX_PAGES.to_u64()
@@ -1644,7 +1644,7 @@ pub fn clear_font_atlas(mut atlas: FontAtlasPages) {
         i += 1u64
     }
     atlas.pages.clear()
-    atlas.dirty_mask = inv_mask
+    atlas.dirty_mask |= inv_mask
     atlas.cur_page = 0u16
     atlas.cursor_x = 0u16
     atlas.cursor_y = 0u16
@@ -1678,12 +1678,7 @@ pub fn lookup_glyph(atlas: FontAtlasPages, cp: u32) -> Option<GlyphEntry> {
     .None
 }
 
-priv fn atlas_rehash(mut atlas: FontAtlasPages) {
-    let new_cap: u64 = if atlas.slots.len() == 0u64 {
-        INITIAL_SLOT_CAP
-    } else {
-        atlas.slots.len() * 2u64
-    }
+priv fn atlas_rehash_to(mut atlas: FontAtlasPages, new_cap: u64) {
     let new_slots: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
     let sm: [u32] = new_slots.items.slice_mut(0u64, new_cap)
     let mask: u64 = new_cap - 1u64
@@ -1697,6 +1692,15 @@ priv fn atlas_rehash(mut atlas: FontAtlasPages) {
         sm[pos] = (i + 1u64).to_u32()
     }
     atlas.slots = move new_slots
+}
+
+priv fn atlas_rehash(mut atlas: FontAtlasPages) {
+    let new_cap: u64 = if atlas.slots.len() == 0u64 {
+        INITIAL_SLOT_CAP
+    } else {
+        atlas.slots.len() * 2u64
+    }
+    atlas_rehash_to(mut atlas, new_cap)
 }
 
 priv fn atlas_record_entry(mut atlas: FontAtlasPages, entry: GlyphEntry) fails { McFontError } {
@@ -2061,33 +2065,61 @@ pub fn font_system_resolve(mut fs: FontSystem, root_id: str) fails { McFontError
     fs.providers = move resolved
 }
 
+/// Registers all `space` provider advances from `providers` into `atlas` (first provider wins).
+///
+/// Negative advances are clamped to `0` in `GlyphEntry.advance`; raw signed values remain on `SpaceProvider`.
+/// Restores `atlas` entries and hash slots if inserting any glyph fails (for example `McFontError.LimitExceeded`).
+pub fn apply_space_providers(mut atlas: FontAtlasPages, providers: [McFontProvider]) fails { McFontError } {
+    let prev_len: u64 = atlas.entries.len()
+    let prev_cap: u64 = atlas.slots.len()
+    let res: Result<(), McFontError> = try {
+        let pn: u64 = providers.len()
+        for i in 0u64..pn {
+            match providers[i].kind {
+                .Space(sp) => {
+                    for j in 0u64..sp.advances.len() {
+                        let sa: SpaceAdvance = sp.advances[j]
+                        let rounded: f32 = std.f32.round(sa.advance)
+                        let adv: u16 = if !(rounded > 0.0f32) {
+                            0u16
+                        } else if rounded >= 65535.0f32 {
+                            65535u16
+                        } else {
+                            rounded.to_u16()
+                        }
+                        let _ = insert_space_glyph(mut atlas, sa.codepoint, adv)?
+                    }
+                },
+                .Bitmap(_) => {},
+                .Unihex(_) => {},
+                .Reference(_) => {},
+                .Ttf(_) => {},
+            }
+        }
+        ()
+    }
+    match res {
+        .Ok(_) => {},
+        .Err(e) => {
+            if atlas.entries.len() != prev_len || atlas.slots.len() != prev_cap {
+                atlas.entries.truncate(prev_len)
+                if prev_cap == 0u64 {
+                    atlas.slots.clear()
+                } else {
+                    atlas_rehash_to(mut atlas, prev_cap)
+                }
+            }
+            fail e
+        },
+    }
+}
+
 /// Registers all `space` provider advances from `fs.providers` into `fs.atlas` (first provider wins).
 ///
 /// Negative advances are clamped to `0` in `GlyphEntry.advance`; raw signed values remain on `SpaceProvider`.
+/// Restores `fs.atlas` entries and hash slots if inserting any glyph fails (for example `McFontError.LimitExceeded`).
 pub fn font_system_apply_spaces(mut fs: FontSystem) fails { McFontError } {
-    let pn: u64 = fs.providers.len()
-    for i in 0u64..pn {
-        match fs.providers[i].kind {
-            .Space(sp) => {
-                for j in 0u64..sp.advances.len() {
-                    let sa: SpaceAdvance = sp.advances[j]
-                    let rounded: f32 = std.f32.round(sa.advance)
-                    let adv: u16 = if !(rounded > 0.0f32) {
-                        0u16
-                    } else if rounded >= 65535.0f32 {
-                        65535u16
-                    } else {
-                        rounded.to_u16()
-                    }
-                    let _ = insert_space_glyph(mut fs.atlas, sa.codepoint, adv)?
-                }
-            },
-            .Bitmap(_) => {},
-            .Unihex(_) => {},
-            .Reference(_) => {},
-            .Ttf(_) => {},
-        }
-    }
+    apply_space_providers(mut fs.atlas, fs.providers.view_of())?
 }
 
 /// Packs all non-empty (`cp != 0`) glyphs from a `BitmapProvider` RGBA8 sprite sheet into `atlas`.
