@@ -1721,9 +1721,15 @@ test "cli_capture_site_external_assets_and_doc_video_validation" {
                 assert cmd_capture_site(["capture-site", "--list"]) == 0i32
                 let lt: str = cst_read_cap(cap)
                 assert lt.contains("docs/first-weapon-crimson-poster.webp  [doc]")
+                assert cmd_capture_site(["capture-site", "--all", "--dry-run", "--json"]) == 0i32
+                let aj: str = cst_read_cap(cap)
+                assert aj.contains("\"selected\":37")
                 assert cmd_capture_site(["capture-site", "--dry-run", "--skip-docs", "--json"]) == 0i32
                 let dj: str = cst_read_cap(cap)
-                assert dj.contains("\"selected\":19")
+                assert dj.contains("\"selected\":17")
+                assert cmd_capture_site(["capture-site", "--only", "standalone-vitals,hero-reel", "--dry-run", "--json"]) == 0i32
+                let oj: str = cst_read_cap(cap)
+                assert oj.contains("\"selected\":2")
             }
         }
     }
@@ -2014,7 +2020,7 @@ test "cli_capture_site_wait_until_match_required_and_teardown" {
         let aclk: CsAudioClock = cs_audio_clock_inactive()
         let spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
         let res: Result<(), str> = provide { CstMockClock(st_fail), CstMockControlHttp(st_fail) } {
-            cs_drive_tasks_http(plan, "ember", tasks.view_of(), raw_dir, false, mut aclk, mut spans)
+            cs_drive_tasks_http(plan, "ember", raw_dir, tasks.view_of(), raw_dir, false, mut aclk, mut spans)
         }
         match res {
             .Err(msg) => assert msg.contains("toast-req") && msg.contains("wait_until_match timed out"),
@@ -2052,8 +2058,9 @@ test "cli_capture_site_wait_until_match_required_and_teardown" {
         let raw_dir: str = temp_stage_dir("cs-cue-fail", 2u64)
         let _ = fs_mkdir_all(raw_dir)
         defer fs_remove_tree_quiet(raw_dir)
+        let rec_dirs: CsRecordDirs = CsRecordDirs { game_dir: pjoin(raw_dir, "gd"), raw_dir: raw_dir.clone() }
         let r_seg: Result<CsRecordedSegment, str> = provide { CstMockClock(st_cue), CstMockControlHttp(st_cue) } {
-            cs_record_segment("fixed_step", raw_dir, "seg0", 30u32, 30u32, cues.view_of())
+            cs_record_segment(rec_dirs, "fixed_step", 30u32, "seg0", 30u32, cues.view_of())
         }
         match r_seg {
             .Err(msg) => assert msg.contains("need-toast") && msg.contains("wait_until_match timed out"),
@@ -2126,6 +2133,213 @@ test "cli_capture_site_wait_until_match_required_and_teardown" {
             assert sa_mode == "sync_out_of_range"
             assert sb_mode != sa_mode
             assert sb_wait && sa_wait
+
+            // Showcase diff generator recipe passes --threshold-pct 100 --always-diff so WebP encoding runs.
+            let raw_text: str = match fs_read_text(SITE_MEDIA_DEFAULT_PLAN_PATH) {
+                .Some(t) => move t,
+                .None => { assert false; return },
+            }
+            assert raw_text.contains("diff-showcase-5x.png --threshold-pct 100 --always-diff && marrow encode-web")
         }
     }
+}
+
+priv struct CstRecMockState {
+    pub captures_dir: str
+    pub start_out_paths: Vec<str>
+    pub write_payload: str
+    pub reject_start: bool
+    pub now_ns: u64
+}
+
+priv layer CstRecMockClock(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s => s.now_ns }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if d.ns > 0i64 {
+                s.now_ns = std.u64.saturating_add(s.now_ns, d.ns.to_u64())
+            }
+        }
+    }
+}
+
+priv layer CstRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>): CsControlHttp needs { std.sys.Fs } {
+    fn send(method: str, path: str, body: str, _max_resp: u64, _timeout_ms: u32) -> Result<HttpResp, str> {
+        if method == "POST" && path == "/record/start" {
+            let bbytes: [u8] = body
+            let cur: std.json.Cursor = std.json.Cursor.new(bbytes)
+            let out_p: str = match e2e_opt_str_field(cur, "out_path", "record_start") {
+                .Ok(.Some(s)) => s.clone(),
+                .Ok(.None) => "",
+                .Err(e) => return .Err(e.clone()),
+            }
+            let (caps_dir, payload, reject): (str, str, bool) = std.sync.Shared.with_mutex(st) { mut s =>
+                s.start_out_paths.push(out_p.clone())
+                (s.captures_dir.clone(), s.write_payload.clone(), s.reject_start)
+            }
+            if reject || !cap_is_safe_confined_rel_path(out_p) {
+                let err_raw: [u8] = "{\"error\":\"bad_record\"}"
+                let err_vec: Vec<u8> = Vec.with_capacity<u8>(err_raw.len())
+                let i: u64 = 0u64
+                while i < err_raw.len() { err_vec.push(err_raw[i]); i += 1u64 }
+                return .Ok(HttpResp { status: 400u32, body: move err_vec })
+            }
+            if payload.len() > 0u64 {
+                let _ = fs_write_text(pjoin(caps_dir, out_p), payload)
+            }
+            return cst_http_ok("{\"recording\":true,\"state\":\"recording\"}")
+        }
+        if method == "GET" && path == "/record/status" {
+            return cst_http_ok("{\"encoded_frames\":30,\"state\":\"idle\",\"recording\":false}")
+        }
+        cst_http_ok("{}")
+    }
+}
+
+priv fn cst_rec_mock_set(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>, payload: str, reject: bool) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.write_payload = payload.clone()
+        s.reject_start = reject
+    }
+}
+
+priv fn cst_rec_mock_out_paths(st: std.sync.Shared<std.sync.Mutex<CstRecMockState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st) { mut s => s.start_out_paths.clone() }
+}
+
+test "cli_capture_site_record_segment_uses_confined_relative_path_and_stages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cs-rec-rel")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-cs-rec-rel-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let game_dir: str = resolve_abs_path(pjoin(base, "game"))
+        let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
+        let raw_dir: str = resolve_abs_path(pjoin(base, "scratch"))
+        assert fs_mkdir_all(captures_dir)
+        assert fs_mkdir_all(raw_dir)
+
+        let existing_in_caps: str = pjoin(captures_dir, "docs-first-animation-after_main.mvid")
+        assert fs_write_text(existing_in_caps, "keep-existing-capture")
+
+        // Attach game_dir resolution handles explicit dir, standard control.json paths, and custom paths.
+        assert cs_resolve_attach_game_dir("", game_dir) == game_dir
+        assert cs_resolve_attach_game_dir(pjoin(pjoin(game_dir, ".marrow"), "control.json"), "") == game_dir
+        assert cs_resolve_attach_game_dir(pjoin(base, "custom-control.json"), "") == ""
+
+        let st = std.sync.Shared.new_mutex<CstRecMockState>(CstRecMockState {
+            captures_dir: captures_dir.clone()
+            start_out_paths: Vec.new<str>()
+            write_payload: "MVID-FAKE-BYTES-1"
+            reject_start: false
+            now_ns: 100u64
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        let no_cues: Vec<SiteMediaCue> = Vec.new<SiteMediaCue>()
+
+        let rec_no_gd: CsRecordDirs = CsRecordDirs { game_dir: "", raw_dir: raw_dir.clone() }
+        let rec_ok_dirs: CsRecordDirs = CsRecordDirs { game_dir: game_dir.clone(), raw_dir: raw_dir.clone() }
+
+        // Empty game_dir fails cleanly without writing anything.
+        let r_no_gd: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_no_gd, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        assert r_no_gd is .Err(_)
+
+        // Happy path: agent receives confined relative filename, completed file moves into raw_dir,
+        // and any pre-existing file in captures_dir stays untouched with zero leftover staged files.
+        let r_ok1: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_ok_dirs, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        match r_ok1 {
+            .Ok(seg) => {
+                assert seg.mvid_path == pjoin(raw_dir, "docs-first-animation-after_main.mvid")
+                assert fs_read_text(seg.mvid_path) == .Some("MVID-FAKE-BYTES-1")
+            },
+            .Err(_) => assert false,
+        }
+        assert fs_read_text(existing_in_caps) == .Some("keep-existing-capture")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        // Second recording picks a distinct relative filename and overwrites raw_dir output.
+        cst_rec_mock_set(st, "MVID-FAKE-BYTES-2", false)
+        let r_ok2: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_ok_dirs, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        assert r_ok2 is .Ok(_)
+        assert fs_read_text(pjoin(raw_dir, "docs-first-animation-after_main.mvid")) == .Some("MVID-FAKE-BYTES-2")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        // Missing bytes (0-byte reservation not replaced) fails cleanly and leaves no temp file.
+        cst_rec_mock_set(st, "", false)
+        let r_empty: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_ok_dirs, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        assert r_empty is .Err(_)
+        assert fs_read_text(pjoin(raw_dir, "docs-first-animation-after_main.mvid")) == .Some("MVID-FAKE-BYTES-2")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        // Agent HTTP 400 fails cleanly and removes staged file.
+        cst_rec_mock_set(st, "", true)
+        let r_rej: Result<CsRecordedSegment, str> = provide { CstRecMockClock(st), CstRecMockHttp(st) } {
+            cs_record_segment(rec_ok_dirs, "fixed_step", 30u32, "docs-first-animation-after_main", 30u32, no_cues.view_of())
+        }
+        assert r_rej is .Err(_)
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        let sent: Vec<str> = cst_rec_mock_out_paths(st)
+        assert sent.len() == 4u64
+        assert cap_is_safe_confined_rel_path(sent[0u64])
+        assert !sent[0u64].contains("/") && !sent[0u64].contains("\\")
+        assert sent[0u64] != "docs-first-animation-after_main.mvid"
+        assert sent[0u64] != sent[1u64]
+    }
+}
+
+test "cli_capture_site_deferred_status_selection_and_validation" {
+    let hdr: str = "{\"version\":1,\"seed\":\"0x1\",\"mc_version\":\"26.1.2\",\"width\":1280,\"height\":720,\"gui_scale\":2,\"render_distance\":10,\"max_fps\":120,\"fps\":30,\"pace\":\"fixed_step\",\"default_out_dir\":\"site/public/media\",\"max_webm_bytes\":2097152,\"max_webp_bytes\":204800,\"codec\":{\"video\":\"libvpx-vp9\",\"crf\":29,\"hero_crf\":27,\"hero_crf_max_bytes\":921600,\"deadline\":\"good\",\"pix_fmt\":\"yuv420p\",\"gop\":60,\"row_mt\":1,\"audio\":false,\"webp_quality\":86,\"webp_compression_level\":6},\"sessions\":{\"ember\":{\"clot\":\"ember_full.clot\",\"courtyard\":\"none\"},\"laserio\":{\"clot\":\"laserio_combined.clot\",\"courtyard\":\"none\"}},\"stages\":{\"s\":{\"floor_block\":\"minecraft:stone\",\"wait_ms\":0,\"wait_frames\":1,\"commands\":[]}},"
+    let raw: str = "${hdr}\"items\":[{\"id\":\"a\",\"kind\":\"still\",\"session\":\"ember\",\"out\":\"a.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]},{\"id\":\"b\",\"kind\":\"still\",\"status\":\"deferred\",\"session\":\"ember\",\"out\":\"b.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]},{\"id\":\"c\",\"kind\":\"still\",\"status\":\"active\",\"doc_only\":true,\"session\":\"ember\",\"out\":\"c.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
+    let plan: SiteMediaPlan = match site_media_parse_plan(raw, "status-plan") {
+        .Ok(p) => move p,
+        .Err(_) => { assert false; return },
+    }
+    assert plan.items[0u64].status == ""
+    assert plan.items[1u64].status == "deferred"
+    assert plan.items[2u64].status == "active"
+
+    match site_media_filter_items(plan, .None, false) {
+        .Ok(sel) => {
+            assert sel.len() == 2u64
+            assert plan.items[sel[0u64]].id == "a"
+            assert plan.items[sel[1u64]].id == "c"
+        },
+        .Err(_) => assert false,
+    }
+    match site_media_filter_items(plan, .None, true) {
+        .Ok(sel) => {
+            assert sel.len() == 1u64
+            assert plan.items[sel[0u64]].id == "a"
+        },
+        .Err(_) => assert false,
+    }
+    let only_b: [str; 1] = ["b"]
+    match site_media_filter_items(plan, .Some(only_b), false) {
+        .Ok(sel) => {
+            assert sel.len() == 1u64
+            assert plan.items[sel[0u64]].id == "b"
+        },
+        .Err(_) => assert false,
+    }
+    let bad_val: str = "${hdr}\"items\":[{\"id\":\"a\",\"kind\":\"still\",\"status\":\"retired\",\"session\":\"ember\",\"out\":\"a.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
+    assert site_media_parse_plan(bad_val, "bad-status") is .Err(_)
+    let bad_type: str = "${hdr}\"items\":[{\"id\":\"a\",\"kind\":\"still\",\"status\":123,\"session\":\"ember\",\"out\":\"a.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
+    assert site_media_parse_plan(bad_type, "bad-status-type") is .Err(_)
 }

@@ -1245,6 +1245,32 @@ priv fn ba_run_bench(args: Vec<str>, quiet: bool) -> u8 needs {
     }
 }
 
+priv fn ba_run_bench_exe(explicit_exe: str, cwd: str, args: Vec<str>, quiet: bool) -> CmdResult needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC
+} {
+    if explicit_exe.len() > 0u64 {
+        return run_cmd_capture(explicit_exe, args, cwd)
+    }
+    CmdResult {
+        code: ba_run_bench(args, quiet),
+        stdout: "",
+        stderr: "",
+    }
+}
+
+priv fn ba_create_run_temp_dir(mod_count: u32) -> Result<str, str> needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env
+} {
+    match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-bench-${mod_count}") {
+        .Ok(d) => .Ok(resolve_abs_path(d)),
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn ba_build_gen_args(synth_dir: str, mod_count: u32) -> Vec<str> {
+    ["gen-200-mods", "--out", synth_dir.clone(), "--count", "${mod_count}"]
+}
+
 /// Executes the cross-platform `marrow bench-all` benchmark harness.
 /// Returns `0` when all enabled stages and receipt schema checks pass, `1` on
 /// runtime or validation failure, and `2` on invalid CLI arguments.
@@ -1300,8 +1326,17 @@ pub fn cmd_bench_all(args: [str]) -> i32 needs {
     }
     let out_ref: str = portable_bench_artifact_path(out_dir, repo_root, home_dir)
     let java_opt: Option<str> = ba_resolve_java()
-    let marrow_opt: Option<str> = ba_resolve_marrow_exe(opts.marrow_bin, repo_root)
-    let synth_dir: str = pjoin(std.sys.temp_dir(), "marrow-bench-${opts.mod_count}")
+    let has_explicit_marrow: bool = opts.marrow_bin.len() > 0u64
+    let explicit_marrow: str = if has_explicit_marrow {
+        resolve_abs_path(opts.marrow_bin)
+    } else {
+        ""
+    }
+    let marrow_opt: Option<str> = if has_explicit_marrow {
+        .Some(explicit_marrow.clone())
+    } else {
+        ba_resolve_marrow_exe("", repo_root)
+    }
     let quiet: bool = opts.as_json
     let steps: Vec<BenchStepReport> = Vec.new<BenchStepReport>()
     let failed: bool = false
@@ -1397,17 +1432,37 @@ pub fn cmd_bench_all(args: [str]) -> i32 needs {
         }
     }
 
+    // Create an exclusively owned per-run temp directory so concurrent runs
+    // never collide or delete each other's synthetic pack or trial receipts.
+    let need_run_tmp: bool = !opts.dry_run && !failed && (!opts.skip_gen || !opts.skip_marrow)
+    let run_tmp_dir: str = if need_run_tmp {
+        match ba_create_run_temp_dir(opts.mod_count) {
+            .Ok(d) => move d,
+            .Err(msg) => {
+                failed = true
+                let step_name: str = if opts.skip_gen { "marrow_bench" } else { "gen_200_mods" }
+                steps.push(ba_step(step_name, "error", 0u64, msg))
+                ""
+            },
+        }
+    } else {
+        ""
+    }
+    defer {
+        if run_tmp_dir.len() > 0u64 {
+            fs_remove_tree_quiet(run_tmp_dir)
+        }
+    }
+    let synth_dir: str = if run_tmp_dir.len() > 0u64 { pjoin(run_tmp_dir, "pack") } else { "" }
+
     // 4. Synthetic N-mod 4-layer DAG pack generation
     if opts.skip_gen {
         steps.push(ba_step("gen_200_mods", "skipped", 0u64, "skipped (--skip-gen)"))
     } else if opts.dry_run {
-        steps.push(ba_step("gen_200_mods", "planned", 0u64, "gen-200-mods --count ${opts.mod_count} --clean -> temp"))
+        steps.push(ba_step("gen_200_mods", "planned", 0u64, "gen-200-mods --count ${opts.mod_count} -> temp"))
     } else if !failed {
         let t0: u64 = std.sys.Clock.now()
-        let rc: u8 = ba_run_gen(
-            ["gen-200-mods", "--out", synth_dir.clone(), "--count", "${opts.mod_count}", "--clean"],
-            quiet,
-        )
+        let rc: u8 = ba_run_gen(ba_build_gen_args(synth_dir, opts.mod_count), quiet)
         let dt: u64 = ba_elapsed_ms(t0, std.sys.Clock.now())
         if rc == 0u8 {
             steps.push(ba_step("gen_200_mods", "ok", dt, "generated ${opts.mod_count}-mod synthetic pack"))
@@ -1427,7 +1482,10 @@ pub fn cmd_bench_all(args: [str]) -> i32 needs {
         let t0: u64 = std.sys.Clock.now()
         let collected: Vec<str> = Vec.with_capacity<str>(opts.bench_runs.to_u64())
         let run_err: str = ""
-        let tmp_base: str = std.sys.temp_dir()
+        if has_explicit_marrow && (!fs_exists(explicit_marrow) || fs_is_dir(explicit_marrow)) {
+            let mref: str = portable_bench_artifact_path(explicit_marrow, repo_root, home_dir)
+            run_err = "marrow executable not found: ${mref}"
+        }
         let bargs: Vec<str> = [
             "bench",
             "--mods", "${opts.mod_count}",
@@ -1436,18 +1494,22 @@ pub fn cmd_bench_all(args: [str]) -> i32 needs {
             "--json",
             "--out", "",
         ]
-        if !opts.skip_gen && fs_is_dir(synth_dir) {
+        if !opts.skip_gen && synth_dir.len() > 0u64 && fs_is_dir(synth_dir) {
             bargs.push("--pack-dir")
             bargs.push(synth_dir.clone())
         }
         let r: u32 = 0u32
-        while r < opts.bench_runs {
-            bargs[9u64] = pjoin(tmp_base, "marrow-bench-run-${t_all0}-${r}.json")
-            let rc: u8 = ba_run_bench(bargs, true)
+        while run_err.len() == 0u64 && r < opts.bench_runs {
+            bargs[9u64] = pjoin(run_tmp_dir, "run-${r}.json")
+            let res: CmdResult = ba_run_bench_exe(explicit_marrow, repo_root, bargs, true)
             let payload: Option<str> = fs_read_text(bargs[9u64])
             fs_remove_quiet(bargs[9u64])
-            if rc != 0u8 {
-                run_err = "marrow bench run ${r + 1u32} exited ${rc}"
+            if res.code != 0u8 {
+                if has_explicit_marrow && res.code == 127u8 && res.stderr.starts_with("failed to launch ") {
+                    run_err = "failed to launch marrow executable for run ${r + 1u32} (exit 127)"
+                } else {
+                    run_err = "marrow bench run ${r + 1u32} exited ${res.code}"
+                }
                 break
             }
             match payload {

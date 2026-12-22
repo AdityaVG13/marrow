@@ -1782,8 +1782,65 @@ pub fn capture_confined_rel_path(entry: CaptureEntry) -> Result<str, str> {
     .Ok(move name)
 }
 
+priv fn cap_reserve_staged_mvid(captures_dir: str, stem: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    if stem.len() == 0u64 || !cap_is_safe_confined_rel_path("${stem}.mvid") {
+        return .Err("unsafe confined capture stem '${stem}'")
+    }
+    if !fs_mkdir_all(captures_dir) {
+        return .Err("failed to create captures directory '${captures_dir}'")
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed(stem)
+    let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
+    let attempt: u64 = 0u64
+    while attempt < 256u64 {
+        let name: str = "${stem}-tmp-${pid_u64}-"
+        name.push_hex_u64(seed ^ attempt, 16u64)
+        name.push(".mvid")
+        if !cap_is_safe_confined_rel_path(name) {
+            return .Err("unsafe staged capture filename '${name}'")
+        }
+        let full: str = pjoin(captures_dir, name)
+        let parent: str = pparent(full)
+        if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+            return .Err("failed to create staged capture directory '${parent}'")
+        }
+        let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+            .Ok(std.sys.Fs.open(full, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match move opened {
+            .Ok { value } => {
+                std.sys.Fs.close_quiet(move value)
+                return .Ok((move name, move full))
+            },
+            .Err { error } => {
+                if error == std.sys.IoKind.Exists {
+                    attempt += 1u64
+                    continue
+                }
+                return .Err("failed to create staged capture file '${full}'")
+            },
+        }
+    }
+    .Err("failed to reserve unique staged capture file under '${captures_dir}'")
+}
+
 priv fn cap_move_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
     if src == dst {
+        return true
+    }
+    let parent: str = pparent(dst)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return false
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(src, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if renamed {
         return true
     }
     match fs_read_bytes(src) {
@@ -1894,21 +1951,23 @@ priv fn cap_execute_entry(
     if parent.len() > 0u64 && !fs_mkdir_all(parent) {
         return .Err("failed to create output directory '${parent}'")
     }
-    let staged_video: str = ""
-    let record_out: str = if entry.kind == CaptureKind.Video {
-        let cap_rel: str = match capture_confined_rel_path(entry) {
+    let (record_out, staged_video): (str, str) = if entry.kind == CaptureKind.Video {
+        let _base_rel: str = match capture_confined_rel_path(entry) {
             .Ok { value } => move value,
             .Err { error } => return .Err(move error),
         }
         let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
-        if !fs_mkdir_all(captures_dir) {
-            return .Err("failed to create captures directory '${captures_dir}'")
+        match cap_reserve_staged_mvid(captures_dir, "${entry.slug}-${entry.id}") {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(move error),
         }
-        staged_video = pjoin(captures_dir, cap_rel)
-        fs_remove_quiet(staged_video)
-        cap_rel
     } else {
-        raw_out.clone()
+        (raw_out.clone(), "")
+    }
+    defer {
+        if staged_video.len() > 0u64 {
+            fs_remove_quiet(staged_video)
+        }
     }
 
     let rec_started: bool = false
@@ -2025,7 +2084,7 @@ priv fn cap_execute_entry(
     if entry.kind == CaptureKind.Image && !saved_raw {
         return .Err("no GET /screenshot step produced raw PNG for '${entry.slug}/${entry.id}'")
     }
-    if entry.kind == CaptureKind.Video && !fs_exists(staged_video) {
+    if entry.kind == CaptureKind.Video && (!fs_exists(staged_video) || fs_file_size(staged_video) == 0u64) {
         return .Err("recording finished but raw video '${staged_video}' was not written by agent")
     }
     let source_raw: str = if entry.kind == CaptureKind.Video { staged_video.clone() } else { raw_out.clone() }
@@ -2873,8 +2932,9 @@ test "cmd_capture_failed_recapture_preserves_existing_raw_video" {
         let raw_out: str = pjoin(out_dir, "first-weapon-crimson.mvid")
         assert fs_write_text(raw_out, "previous-raw-recording")
 
-        let stale_staged: str = pjoin(pjoin(pjoin(game_dir, ".marrow"), "captures"), "first-weapon-crimson.mvid")
-        assert fs_write_text(stale_staged, "stale-staged-recording")
+        let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
+        let prior_in_captures: str = pjoin(captures_dir, "first-weapon-crimson.mvid")
+        assert fs_write_text(prior_in_captures, "prior-in-captures")
 
         let ci: ControlInfo = ControlInfo {
             port: 0u32,
@@ -2890,19 +2950,52 @@ test "cmd_capture_failed_recapture_preserves_existing_raw_video" {
         let failing_steps: Vec<CaptureStep> = [failing_step]
         let entry: CaptureEntry = cap_test_make_video_entry(move failing_steps)
         assert cap_execute_entry(ci, game_dir, entry, out_dir, false, false, "", "") is .Err
-        assert !fs_exists(stale_staged)
+        assert fs_read_text(prior_in_captures) == .Some("prior-in-captures")
         assert fs_read_text(raw_out) == .Some("previous-raw-recording")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        // Writing unencoded output directly into <game_dir>/.marrow/captures must also preserve
+        // the previous raw file on setup failure or when no recording bytes are written.
+        let same_dir_step: CaptureStep = CaptureStep {
+            method: "POST",
+            path: "/act",
+            body_json: "{}",
+            save: "",
+            timeout_ms: 100u32,
+        }
+        let same_dir_entry: CaptureEntry = cap_test_make_video_entry([same_dir_step])
+        assert cap_execute_entry(ci, game_dir, same_dir_entry, captures_dir, false, false, "", "") is .Err
+        assert fs_read_text(prior_in_captures) == .Some("prior-in-captures")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
 
         let no_steps: Vec<CaptureStep> = []
         let empty_entry: CaptureEntry = cap_test_make_video_entry(move no_steps)
-        assert cap_execute_entry(ci, game_dir, empty_entry, out_dir, false, false, "", "") is .Err
-        assert fs_read_text(raw_out) == .Some("previous-raw-recording")
+        assert cap_execute_entry(ci, game_dir, empty_entry, captures_dir, false, false, "", "") is .Err
+        assert fs_read_text(prior_in_captures) == .Some("prior-in-captures")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
 
-        // Replacing the destination succeeds once a staged file is ready.
-        assert fs_write_text(stale_staged, "new-raw-recording")
-        assert cap_move_file(stale_staged, raw_out)
-        assert !fs_exists(stale_staged)
-        assert fs_read_text(raw_out) == .Some("new-raw-recording")
+        // Unique staging names never collide with each other or the destination, and replace on move.
+        let (rel1, st1): (str, str) = match cap_reserve_staged_mvid(captures_dir, "first-weapon-crimson") {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        defer fs_remove_quiet(st1)
+        let (rel2, st2): (str, str) = match cap_reserve_staged_mvid(captures_dir, "first-weapon-crimson") {
+            .Ok { value } => move value,
+            .Err { .. } => { assert false; return },
+        }
+        defer fs_remove_quiet(st2)
+        assert rel1 != rel2
+        assert rel1 != "first-weapon-crimson.mvid"
+        assert rel2 != "first-weapon-crimson.mvid"
+        assert cap_is_safe_confined_rel_path(rel1)
+        assert cap_is_safe_confined_rel_path(rel2)
+        assert fs_read_text(prior_in_captures) == .Some("prior-in-captures")
+
+        assert fs_write_text(st1, "new-raw-recording")
+        assert cap_move_file(st1, prior_in_captures)
+        assert !fs_exists(st1)
+        assert fs_read_text(prior_in_captures) == .Some("new-raw-recording")
     }
 }
 

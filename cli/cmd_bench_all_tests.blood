@@ -359,3 +359,227 @@ test "cli_bench_all_strict_wiring_and_all_scenarios" {
         }
     }
 }
+
+priv struct BaMockProcState {
+    pub calls: Vec<str>
+    pub last_cwd: str
+    pub last_args: Vec<str>
+    pub exit_code: u8
+    pub fail_launch: bool
+    pub write_receipt_json: str
+}
+
+priv layer BaMockProcess(st: std.sync.Shared<std.sync.Mutex<BaMockProcState>>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let (code, fail_launch, receipt): (u8, bool, str) = std.sync.Shared.with_mutex(st) { mut s =>
+            s.calls.push(cmd.program.clone())
+            s.last_cwd = cmd.cwd.clone()
+            s.last_args = cmd.args.clone()
+            (s.exit_code, s.fail_launch, s.write_receipt_json.clone())
+        }
+        if cmd.program == "git" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "abc1234\n",
+                stderr: "",
+            }
+        }
+        if fail_launch {
+            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: cmd.program.clone() }
+        }
+        if receipt.len() > 0u64 {
+            let i: u64 = 0u64
+            while i + 1u64 < cmd.args.len() {
+                if cmd.args[i] == "--out" {
+                    let _ = fs_write_text(cmd.args[i + 1u64], receipt)
+                }
+                i += 1u64
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: code },
+            stdout: "",
+            stderr: "",
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "marrow-test" }
+    fn pid() -> u32 { 4242u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn ba_mock_set(st: std.sync.Shared<std.sync.Mutex<BaMockProcState>>, exit_code: u8, fail_launch: bool, clear_calls: bool) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.exit_code = exit_code
+        s.fail_launch = fail_launch
+        if clear_calls {
+            s.calls.clear()
+        }
+    }
+}
+
+priv fn ba_mock_calls(st: std.sync.Shared<std.sync.Mutex<BaMockProcState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st) { mut s => s.calls.clone() }
+}
+
+priv fn ba_count_temp_prefix(prefix: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let entries: Vec<str> = fs_list_sorted_names(std.sys.temp_dir())
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].starts_with(prefix) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn ba_mock_last_info(st: std.sync.Shared<std.sync.Mutex<BaMockProcState>>) -> (str, str, u64) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        (s.calls[0u64].clone(), s.last_cwd.clone(), s.last_args.len())
+    }
+}
+
+test "cli_bench_all_isolated_temp_dir_and_no_clean_flag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, BenchAllNullStdio } {
+        let shared_legacy: str = pjoin(std.sys.temp_dir(), "marrow-bench-777")
+        let sentinel: str = pjoin(shared_legacy, "keep-sentinel.txt")
+        fs_remove_tree_quiet(shared_legacy)
+        defer fs_remove_tree_quiet(shared_legacy)
+        assert fs_mkdir_all(shared_legacy)
+        assert fs_write_text(sentinel, "do-not-delete")
+
+        let d1: str = match ba_create_run_temp_dir(777u32) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        defer fs_remove_tree_quiet(d1)
+        let d2: str = match ba_create_run_temp_dir(777u32) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        defer fs_remove_tree_quiet(d2)
+
+        assert d1 != d2
+        assert d1 != resolve_abs_path(shared_legacy)
+        assert d2 != resolve_abs_path(shared_legacy)
+        assert fs_is_dir(d1) && fs_is_dir(d2)
+
+        let pack1: str = pjoin(d1, "pack")
+        let gargs: Vec<str> = ba_build_gen_args(pack1, 2u32)
+        assert !str_vec_contains(gargs, "--clean")
+        assert str_vec_contains(gargs, "--count")
+        assert str_vec_contains(gargs, "2")
+        assert str_vec_contains(gargs, pack1)
+
+        assert ba_run_gen(gargs, true) == 0u8
+        assert fs_is_dir(pjoin(pack1, "mods"))
+        assert fs_read_text(sentinel) == .Some("do-not-delete")
+        assert fs_is_dir(d2)
+
+        fs_remove_tree_quiet(d1)
+        assert !fs_exists(d1)
+        assert fs_is_dir(d2)
+        assert fs_read_text(sentinel) == .Some("do-not-delete")
+    }
+}
+
+test "cli_bench_all_explicit_marrow_bin_executes_and_propagates_errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, sys.SysC } {
+        let (pid, seed) = std.sys.Fs.temp_seed("ba-marrow-bin")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-ba-bin-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        assert fs_mkdir_all(base)
+
+        let fake_exe: str = resolve_abs_path(pjoin(base, "marrow-alt.exe"))
+        assert fs_write_text(fake_exe, "alt-marrow-binary-payload-v2")
+        let expected_sha: str = eb_safe_sha256(fake_exe) ?? ""
+        assert expected_sha.len() == 64u64
+        let out_file: str = pjoin(base, "trial.json")
+        let bargs: Vec<str> = ["bench", "--mods", "1", "--nodes", "10", "--ticks", "5", "--json", "--out", out_file.clone()]
+
+        let st = std.sync.Shared.new_mutex<BaMockProcState>(BaMockProcState {
+            calls: Vec.new<str>()
+            last_cwd: ""
+            last_args: Vec.new<str>()
+            exit_code: 0u8
+            fail_launch: false
+            write_receipt_json: ba_test_make_run_json(9.5f64, 900_000_000u64, true)
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move cap)
+
+        provide { BaCaptureStdio(cap), BaMockProcess(st) } {
+            // Explicit executable runs with the provided args and cwd.
+            let res_ok: CmdResult = ba_run_bench_exe(fake_exe, base, bargs, true)
+            assert res_ok.code == 0u8
+            assert fs_exists(out_file)
+            let (prog, cwd, nargs): (str, str, u64) = ba_mock_last_info(st)
+            assert prog == fake_exe
+            assert cwd == base
+            assert nargs == bargs.len()
+
+            // Non-zero exit code propagates.
+            ba_mock_set(st, 42u8, false, false)
+            assert ba_run_bench_exe(fake_exe, base, bargs, true).code == 42u8
+
+            // Launch failure propagates code 127.
+            ba_mock_set(st, 0u8, true, false)
+            let res_fail: CmdResult = ba_run_bench_exe(fake_exe, base, bargs, true)
+            assert res_fail.code == 127u8
+
+            // Missing explicit --marrow-bin fails in cmd_bench_all without falling back to in-process cmd_bench.
+            let missing_exe: str = pjoin(base, "no-such-marrow.exe")
+            let out_dir: str = pjoin(base, "receipts-missing")
+            let ws_root: str = eb_find_workspace_ancestor(".") ?? "."
+            ba_mock_set(st, 0u8, false, true)
+            let before_tmp: u64 = ba_count_temp_prefix("marrow-bench-779-")
+            let rc_miss: i32 = cmd_bench_all([
+                "bench-all",
+                "--root", ws_root.clone(),
+                "--out-dir", out_dir,
+                "--marrow-bin", missing_exe,
+                "--mods", "779",
+                "--skip-java",
+                "--skip-fps",
+                "--skip-gen",
+                "--runs", "1",
+                "--json",
+            ])
+            let miss_json: str = ba_test_take(cap)
+            assert rc_miss == 1i32
+            assert miss_json.contains("marrow executable not found")
+            assert !str_vec_contains(ba_mock_calls(st), fake_exe)
+            assert ba_count_temp_prefix("marrow-bench-779-") == before_tmp
+
+            // Successful explicit --marrow-bin run executes fake_exe and records its exact SHA-256 and size.
+            let out_dir_ok: str = pjoin(base, "receipts-ok")
+            ba_mock_set(st, 0u8, false, true)
+            let rc_ok: i32 = cmd_bench_all([
+                "bench-all",
+                "--root", ws_root,
+                "--out-dir", out_dir_ok.clone(),
+                "--marrow-bin", fake_exe.clone(),
+                "--mods", "779",
+                "--skip-java",
+                "--skip-fps",
+                "--skip-gen",
+                "--runs", "1",
+                "--json",
+            ])
+            let ok_json: str = ba_test_take(cap)
+            assert rc_ok == 0i32
+            assert ok_json.contains("\"ok\":true")
+            assert str_vec_contains(ba_mock_calls(st), fake_exe)
+            assert ba_count_temp_prefix("marrow-bench-779-") == before_tmp
+            let m200: str = fs_read_text(pjoin(out_dir_ok, "marrow_200mod.json")) ?? ""
+            assert m200.contains(expected_sha)
+            assert m200.contains("28")
+        }
+    }
+}

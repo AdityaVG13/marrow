@@ -158,6 +158,8 @@ pub struct SiteMediaItem {
     pub id: str
     /// Item kind (`"still"` or `"video"`).
     pub kind: str
+    /// Optional lifecycle status (for example `"deferred"`, empty when active).
+    pub status: str
     /// True when the item is only used inside documentation (`--skip-docs` omits it).
     pub doc_only: bool
     /// Session name (`"ember"` or `"laserio"`) for still items.
@@ -1007,12 +1009,14 @@ priv fn cs_parse_plan_raw(raw: str) -> Result<SiteMediaPlan, str> {
                 }
                 let id: str = mp_str_or(ic, "id", "item", "")
                 let kind: str = mp_str_or(ic, "kind", id, "")
+                let status: str = match e2e_opt_str_field(ic, "status", id) { .Ok(.Some(s)) => s.clone(), .Ok(.None) => "", .Err(e) => return .Err(e.clone()) }
                 let doc_only: bool = mp_bool_or(ic, "doc_only", id, false)
                 let out_p: str = mp_str_or(ic, "out", id, "")
                 let crop: str = match e2e_opt_str_field(ic, "crop", id) { .Ok(.Some(s)) => s.clone(), .Ok(.None) => "", .Err(e) => return .Err(e.clone()) }
                 let item: SiteMediaItem = SiteMediaItem {
                     id: id.clone()
                     kind: kind.clone()
+                    status: move status
                     doc_only: doc_only
                     session: ""
                     out: move out_p
@@ -1338,6 +1342,9 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
                 .Err(e) => errs.push(move e),
             }
         }
+        if it.status.len() > 0u64 && it.status != "active" && it.status != "deferred" {
+            errs.push("${it.id}: unknown status '${it.status}'")
+        }
         if it.has_max_bytes && it.max_bytes > SITE_MEDIA_HARD_MAX_BYTES {
             errs.push("${it.id}: max_bytes exceeds hard 25 MiB cap")
         }
@@ -1453,7 +1460,7 @@ pub fn site_media_parse_plan(raw: str, label: str) -> Result<SiteMediaPlan, str>
     .Ok(move plan)
 }
 
-/// Filters `plan.items` by optional `--only` IDs and `--skip-docs`.
+/// Filters `plan.items` by optional `--only` IDs, `--skip-docs`, and default exclusion of deferred items.
 pub fn site_media_filter_items(
     plan: SiteMediaPlan,
     only_opt: Option<[str]>,
@@ -1483,7 +1490,8 @@ pub fn site_media_filter_items(
         let it: SiteMediaItem = plan.items[i]
         let keep_id: bool = !has_only || str_vec_contains(want, it.id)
         let keep_doc: bool = !skip_docs || !it.doc_only
-        if keep_id && keep_doc {
+        let keep_status: bool = has_only || it.status != "deferred"
+        if keep_id && keep_doc && keep_status {
             out.push(i)
         }
         i += 1u64
@@ -2293,16 +2301,46 @@ priv struct CsRecordedSegment {
     pub end_ns: u64
 }
 
+priv fn cs_resolve_attach_game_dir(control_path: str, game_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if game_dir.len() > 0u64 {
+        return resolve_abs_path(game_dir)
+    }
+    if control_path.len() > 0u64 {
+        let abs_cp: str = resolve_abs_path(control_path)
+        if pbase(abs_cp) == "control.json" {
+            let dot_marrow: str = pparent(abs_cp)
+            if pbase(dot_marrow) == ".marrow" {
+                return pparent(dot_marrow)
+            }
+        }
+        return ""
+    }
+    resolve_abs_path(default_game_dir())
+}
+
+priv struct CsRecordDirs {
+    pub game_dir: str
+    pub raw_dir: str
+}
+
 priv fn cs_record_segment(
+    dirs: CsRecordDirs,
     pace: str,
-    raw_dir: str,
-    seg_key: str,
     fps: u32,
+    seg_key: str,
     max_frames: u32,
     cues: [SiteMediaCue],
 ) -> Result<CsRecordedSegment, str> needs { std.sys.Fs, std.sys.Clock, CsControlHttp } {
-    let mvid_path: str = pjoin(raw_dir, "${seg_key}.mvid")
-    fs_remove_quiet(mvid_path)
+    if dirs.game_dir.len() == 0u64 {
+        return .Err("cannot locate agent capture directory for '${seg_key}'; pass --gamedir or a <game_dir>/.marrow/control.json path")
+    }
+    let captures_dir: str = pjoin(pjoin(dirs.game_dir, ".marrow"), "captures")
+    let (record_rel, staged_mvid): (str, str) = match cap_reserve_staged_mvid(captures_dir, seg_key) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+    defer fs_remove_quiet(staged_mvid)
+    let mvid_path: str = pjoin(dirs.raw_dir, "${seg_key}.mvid")
     let fired: Vec<bool> = Vec.with_capacity<bool>(cues.len())
     let fi: u64 = 0u64
     while fi < cues.len() {
@@ -2313,7 +2351,7 @@ priv fn cs_record_segment(
     body.push_str("{\"codec\":\"mvid\",\"pace\":")
     json_push_str(mut body, pace)
     body.push_str(",\"fps\":${fps},\"stage\":\"final\",\"out_path\":")
-    json_push_str(mut body, mvid_path)
+    json_push_str(mut body, record_rel)
     body.push_str(",\"max_frames\":${max_frames}}")
     let rs: HttpResp = match cs_http_json("POST", "/record/start", bytes_to_str_lossy(body), 15000u32) {
         .Ok(r) => move r,
@@ -2368,11 +2406,14 @@ priv fn cs_record_segment(
         cs_wait(200u64, 6u64)
     }
     if cue_err is .Some(e) {
-        fs_remove_quiet(mvid_path)
+        fs_remove_quiet(staged_mvid)
         return .Err(move e)
     }
-    if !fs_exists(mvid_path) {
-        return .Err("missing recorded mvid: ${mvid_path}")
+    if !fs_exists(staged_mvid) || fs_file_size(staged_mvid) == 0u64 {
+        return .Err("missing recorded mvid: ${staged_mvid}")
+    }
+    if !cap_move_file(staged_mvid, mvid_path) {
+        return .Err("failed to move recorded mvid '${staged_mvid}' to '${mvid_path}'")
     }
     .Ok(CsRecordedSegment { mvid_path: move mvid_path, start_ns: start_ns, end_ns: end_ns })
 }
@@ -2380,6 +2421,7 @@ priv fn cs_record_segment(
 priv fn cs_drive_tasks_http(
     plan: SiteMediaPlan,
     sess_name: str,
+    game_dir: str,
     tasks: [CsSessionTask],
     raw_dir: str,
     keep_raw: bool,
@@ -2412,6 +2454,7 @@ priv fn cs_drive_tasks_http(
         }
     }
 
+    let rec_dirs: CsRecordDirs = CsRecordDirs { game_dir: game_dir.clone(), raw_dir: raw_dir.clone() }
     let cur_stage: str = ""
     let ti: u64 = 0u64
     while ti < tasks.len() {
@@ -2501,7 +2544,7 @@ priv fn cs_drive_tasks_http(
             }
             let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
             cs_poll_audio_clock(mut audio_clock)
-            let rec: CsRecordedSegment = match cs_record_segment(plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
+            let rec: CsRecordedSegment = match cs_record_segment(rec_dirs, plan.pace, fps, seg_key, seg.frames, seg.cues.view_of()) {
                 .Ok(r) => move r,
                 .Err(e) => {
                     let _ = cs_run_teardown(seg.teardown.view_of())
@@ -2551,6 +2594,7 @@ priv fn cs_drive_tasks(
     plan: SiteMediaPlan,
     sess_name: str,
     ctrl: ControlInfo,
+    game_dir: str,
     tasks: [CsSessionTask],
     raw_dir: str,
     keep_raw: bool,
@@ -2558,7 +2602,7 @@ priv fn cs_drive_tasks(
     mut audio_spans: Vec<CsSegmentAudioSpan>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     provide { CsSysControlHttp(ctrl.port, ctrl.token.clone()) } {
-        cs_drive_tasks_http(plan, sess_name, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
+        cs_drive_tasks_http(plan, sess_name, game_dir, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
     }
 }
 
@@ -3391,20 +3435,24 @@ priv fn cs_spawn_and_run_session(
 
     let abs_agent: str = resolve_abs_path(agent_jar)
     let abs_bridge: str = resolve_abs_path(bridge_jar)
-    let base_argv: Vec<str> = launcher.build_java_argv_for_os(
-        lplan,
-        os,
-        lp_rep.prism_root,
-        gd,
-        abs_agent,
-        resolve_abs_path(dll_path),
-        resolve_abs_path(clot_path),
-        nat_dir,
-        true,
-        plan.width,
-        plan.height,
-        .Some(DEFAULT_ARENA_WORLD_NAME),
-    )
+    let base_argv: Vec<str> = try {
+        launcher.build_java_argv_for_os_checked(
+            lplan,
+            os,
+            lp_rep.prism_root,
+            gd,
+            abs_agent,
+            resolve_abs_path(dll_path),
+            resolve_abs_path(clot_path),
+            nat_dir,
+            true,
+            plan.width,
+            plan.height,
+            .Some(DEFAULT_ARENA_WORLD_NAME),
+        )?
+    } catch {
+        e => return .Err("[${sess_name}] invalid launch argv: ${format_launcher_err(e)}"),
+    }
     let final_argv: Vec<str> = Vec.with_capacity<str>(base_argv.len() + 4u64)
     if pparent(abs_bridge) != pparent(abs_agent) {
         final_argv.push("-Xbootclasspath/a:${abs_bridge}")
@@ -3477,7 +3525,7 @@ priv fn cs_spawn_and_run_session(
     cs_poll_audio_clock(mut audio_clock)
 
     let span_start: u64 = audio_spans.len()
-    let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
+    let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, gd, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
     let _ = http_local_request(ctrl.port, ctrl.token, "POST", "/act", "{\"type\":\"quit\"}", E2E_TEXT_MAX_RESP, 15000u32)
     let shutdown: CsSessionShutdown = cs_wait_and_close_session_child(move child, CS_QUIT_TIMEOUT_NS)
     cs_finalize_session_after_exit(sess_name, drive_res, shutdown, audio_plan, span_start, mut audio_spans)
@@ -4345,15 +4393,16 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
 
     match attach_ctrl {
         .Some(ctrl) => {
+            let attach_game_dir: str = cs_resolve_attach_game_dir(opts.control_path, opts.game_dir)
             let attach_audio_clock: CsAudioClock = cs_audio_clock_inactive()
             if ember_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
+                if cs_drive_tasks(plan, "ember", ctrl, attach_game_dir, ember_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
             }
             if laser_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
+                if cs_drive_tasks(plan, "laserio", ctrl, attach_game_dir, laser_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
