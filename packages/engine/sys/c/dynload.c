@@ -1066,7 +1066,7 @@ int32_t msys_dyn_load_slot_ex(
     /* Require the prefixed trap-status hook so modules built without
      * --rt-prefix bmod cannot silently hide traps behind a zero return.
      * Do not increment g_slots[slot].gen on failure. */
-    if (!ns.entry || !ns.last_trap) {
+    if (!ns.entry || !ns.last_trap || (!ns.thread_enter != !ns.thread_leave)) {
         msys_dyn_lock();
         g_slots[slot].loading--;
         msys_dyn_unlock();
