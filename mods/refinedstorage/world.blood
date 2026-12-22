@@ -2271,9 +2271,54 @@ pub fn RsWorld.take_external_withdrawal_shortfalls(mut world: RsWorld) -> Vec<(u
     out
 }
 
+priv fn rsw_ext_source_is_available(nodes: RsNodePool, ext_id: u32, ext_inv_len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < nodes.ext_node.len() {
+        if nodes.ext_source_id[i] == ext_id {
+            let inv_idx: u64 = nodes.ext_inv_idx[i].to_u64()
+            if RsNodePool.node_is_enabled(nodes, nodes.ext_node[i])
+                && inv_idx < ext_inv_len
+                && i < nodes.ext_synced.len()
+                && nodes.ext_synced[i]
+            {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rsw_mask_unavailable_externals(
+    mut net: storage.StorageNetwork,
+    nodes: RsNodePool,
+    ext_inv_len: u64,
+) -> Vec<u8> {
+    let en: u64 = net.ext_sources.len()
+    let saved: Vec<u8> = Vec.with_capacity<u8>(en)
+    let i: u64 = 0u64
+    while i < en {
+        saved.push(net.ext_sources[i].access_mode)
+        if !rsw_ext_source_is_available(nodes, net.ext_sources[i].ext_id, ext_inv_len) {
+            net.ext_sources[i].access_mode = 0u8
+        }
+        i += 1u64
+    }
+    saved
+}
+
+priv fn rsw_restore_external_modes(mut net: storage.StorageNetwork, saved: [u8]) {
+    let i: u64 = 0u64
+    while i < net.ext_sources.len() && i < saved.len() {
+        net.ext_sources[i].access_mode = saved[i]
+        i += 1u64
+    }
+}
+
 /// Synchronizes active `ExternalStorage` nodes against `ext_invs` and simulates extracting up
 /// to `amount` unreserved units matching `key` without mutating `ext_invs` or `world.storage`
-/// balances.
+/// balances. Unavailable mounts (disabled by redstone, unsynced, or with omitted inventory
+/// indices) are excluded from the simulated extraction.
 pub fn RsWorld.simulate_extract_with_external(
     mut world: RsWorld,
     ext_invs: [resource.Inventory],
@@ -2285,12 +2330,17 @@ pub fn RsWorld.simulate_extract_with_external(
         return 0i64
     }
     let _: u32 = RsWorld.sync_external_storages(mut world, ext_invs)
-    storage.StorageNetwork.extract(mut world.storage, key, amount, match_meta, true)
+    let saved_modes: Vec<u8> = rsw_mask_unavailable_externals(mut world.storage, world.nodes, ext_invs.len())
+    let avail: i64 = storage.StorageNetwork.extract(mut world.storage, key, amount, match_meta, true)
+    rsw_restore_external_modes(mut world.storage, saved_modes.view_of())
+    avail
 }
 
 /// Extracts up to `amount` unreserved units matching `key` from `world.storage`, immediately
 /// synchronizing and debiting live physical backing inventories in `ext_invs` before returning
 /// the confirmed extracted count so concurrent physical withdrawals cannot double-claim items.
+/// Unavailable mounts (disabled by redstone, unsynced, or with omitted inventory indices) are
+/// excluded, and only disk withdrawals plus actual physical debits are credited.
 pub fn RsWorld.extract_with_external(
     mut world: RsWorld,
     mut ext_invs: [resource.Inventory],
@@ -2311,9 +2361,27 @@ pub fn RsWorld.extract_with_external(
         mut pre_debited,
         mut ext_invs,
     )
+    let dn: u64 = world.storage.disks.len()
+    let disk_before: Vec<i64> = Vec.with_capacity<i64>(dn)
+    let di: u64 = 0u64
+    while di < dn {
+        disk_before.push(storage.StorageDisk.used(world.storage.disks[di]))
+        di += 1u64
+    }
+    let saved_modes: Vec<u8> = rsw_mask_unavailable_externals(mut world.storage, world.nodes, ext_invs.len())
     let taken: i64 = storage.StorageNetwork.extract(mut world.storage, key, amount, match_meta, false)
+    rsw_restore_external_modes(mut world.storage, saved_modes.view_of())
     if taken <= 0i64 {
         return 0i64
+    }
+    let disk_taken: i64 = 0i64
+    di = 0u64
+    while di < dn && di < world.storage.disks.len() {
+        let after: i64 = storage.StorageDisk.used(world.storage.disks[di])
+        if disk_before[di] > after {
+            disk_taken = resource.sat_add_i64(disk_taken, disk_before[di] - after)
+        }
+        di += 1u64
     }
     let local_short: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
     let local_debited: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
@@ -2325,13 +2393,14 @@ pub fn RsWorld.extract_with_external(
         mut local_debited,
         mut ext_invs,
     )
-    let short_sum: i64 = 0i64
-    let si: u64 = 0u64
-    while si < local_short.len() {
-        short_sum = resource.sat_add_i64(short_sum, local_short[si].1)
-        si += 1u64
+    let debited_sum: i64 = 0i64
+    let li: u64 = 0u64
+    while li < local_debited.len() {
+        debited_sum = resource.sat_add_i64(debited_sum, local_debited[li].1)
+        li += 1u64
     }
-    if taken > short_sum { taken - short_sum } else { 0i64 }
+    let confirmed: i64 = resource.sat_add_i64(disk_taken, debited_sum)
+    if confirmed < taken { confirmed } else { taken }
 }
 
 /// Synchronizes all active generation-gated `ExternalStorage` nodes against `ext_invs`.
@@ -5978,6 +6047,15 @@ pub fn RsWorld.encode_state(world: RsWorld) -> Vec<u8> {
         }
     }
 
+    // Optional backward-compatible extension block ("RSX3") for uncollected external shortfalls.
+    if world.ext_withdrawal_shortfalls.len() > 0u64 {
+        b.push_byte(0x52u8)
+        b.push_byte(0x53u8)
+        b.push_byte(0x58u8)
+        b.push_byte(0x33u8)
+        push_pairs(mut b, world.ext_withdrawal_shortfalls.view_of())
+    }
+
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move b)
     save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, payload.view_of(), true)
 }
@@ -6105,6 +6183,8 @@ priv fn read_filter(p: [u8], mut pos: u64) -> resource.ResourceFilter fails { sa
     f
 }
 
+priv const RSW_MAX_EXT_SHORTFALLS: u64 = 65_536u64
+
 priv fn read_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveError } {
     let .Some(n_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
     pos += 4u64
@@ -6118,6 +6198,38 @@ priv fn read_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveEr
         let v: i64 = read_i64_le(p, mut pos)?
         out.push((k, v))
         i += 1u64
+    }
+    out
+}
+
+priv fn rsw_read_shortfall_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveError } {
+    let .Some(n_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
+    pos += 4u64
+    let n: u64 = n_u32.to_u64()
+    if n > RSW_MAX_EXT_SHORTFALLS {
+        fail save.SaveError.TooLarge
+    }
+    need_bytes(p, pos, n * 16u64)?
+    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(k) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
+        pos += 8u64
+        let v: i64 = read_i64_le(p, mut pos)?
+        if v <= 0i64 || !resource.key_is_valid(resource.key_from_bits(k)) {
+            fail save.SaveError.BadHeader
+        }
+        out.push((k, v))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rsw_unpack_shortfall_pairs(raw: [u8]) -> Vec<(u64, i64)> fails { save.SaveError } {
+    let pos: u64 = 0u64
+    let out: Vec<(u64, i64)> = rsw_read_shortfall_pairs(raw, mut pos)?
+    if pos != raw.len() {
+        fail save.SaveError.BadHeader
     }
     out
 }
@@ -6533,6 +6645,9 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
     let .Some(prn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
     pos += 4u64
     let prn: u64 = prn_u32.to_u64()
+    need_bytes(p, pos, prn * 40u64)?
+    let res_surviving_idx: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(prn)
+    let res_orig_steps: Vec<u32> = Vec.with_capacity<u32>(prn)
     i = 0u64
     while i < prn {
         let .Some(tkey) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
@@ -6556,6 +6671,7 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
             stacks.push(resource.stack_new(rk, res[ri].1))
             ri += 1u64
         }
+        let mapped_idx: Option<u64> = .None
         if valid_res {
             let locked: bool = if stacks.len() > 0u64 {
                 let ok: bool = resource.StorageLedger.reserve_all(
@@ -6568,6 +6684,7 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
                 true
             }
             if locked {
+                mapped_idx = .Some(world.pending_reservations.len())
                 world.pending_reservations.push(PendingReservation {
                     target_key: tkey
                     target_count: tcnt
@@ -6579,6 +6696,8 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
                 })
             }
         }
+        res_surviving_idx.push(mapped_idx)
+        res_orig_steps.push(sc)
         i += 1u64
     }
 
@@ -6683,29 +6802,42 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
         pos += 4u64
         let rfn: u64 = rfn_u32.to_u64()
         need_bytes(p, pos, rfn * 4u64)?
-        let res_match: bool = rfn == world.pending_reservations.len()
+        if rfn != prn {
+            fail save.SaveError.BadHeader
+        }
         i = 0u64
         while i < rfn {
             let .Some(fl_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
             pos += 4u64
             let fl: u64 = fl_u32.to_u64()
             need_bytes(p, pos, fl * 8u64)?
-            let fps: Vec<u64> = Vec.with_capacity<u64>(fl)
-            let fi: u64 = 0u64
-            while fi < fl {
-                let .Some(fv) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
-                pos += 8u64
-                fps.push(fv)
-                fi += 1u64
+            if fl != 0u64 && fl != res_orig_steps[i].to_u64() {
+                fail save.SaveError.BadHeader
             }
-            if res_match {
-                if fl != 0u64 && fl != world.pending_reservations[i].step_count.to_u64() {
-                    fail save.SaveError.BadHeader
+            if res_surviving_idx[i] is .Some(surv_i) {
+                let fps: Vec<u64> = Vec.with_capacity<u64>(fl)
+                let fi: u64 = 0u64
+                while fi < fl {
+                    let .Some(fv) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
+                    pos += 8u64
+                    fps.push(fv)
+                    fi += 1u64
                 }
-                world.pending_reservations[i].step_fps = move fps
+                world.pending_reservations[surv_i].step_fps = move fps
+            } else {
+                pos += fl * 8u64
             }
             i += 1u64
         }
+    }
+    if pos + 4u64 <= p.len()
+        && p[pos] == 0x52u8
+        && p[pos + 1u64] == 0x53u8
+        && p[pos + 2u64] == 0x58u8
+        && p[pos + 3u64] == 0x33u8
+    {
+        pos += 4u64
+        world.ext_withdrawal_shortfalls = rsw_read_shortfall_pairs(p, mut pos)?
     }
     if pos != p.len() {
         fail save.SaveError.BadHeader
@@ -7330,6 +7462,12 @@ pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
         save.SaveWriter.end_nested(mut w)
         i += 1u64
     }
+
+    // Uncollected external storage withdrawal shortfalls (tag 24, omitted when empty).
+    if world.ext_withdrawal_shortfalls.len() > 0u64 {
+        let sfv: Vec<u8> = rsw_pack_pairs(world.ext_withdrawal_shortfalls.view_of())
+        save.SaveWriter.put_bytes(mut w, 24u16, sfv.view_of())
+    }
 }
 
 priv fn rsw_decode_node_mtlv(nr_in: save.SaveReader, mut pool: RsNodePool) fails { save.SaveError } {
@@ -7849,6 +7987,9 @@ priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u3
             world.nodes.ntx_cfg_z.push(tz)
             world.nodes.ntx_cfg_bound.push(tbnd)
             world.nodes.ntx_cfg_loaded.push(tld)
+        } else if f.tag == 24u16 {
+            let .Some(sfv) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            world.ext_withdrawal_shortfalls = rsw_unpack_shortfall_pairs(sfv)?
         } else {
             save.SaveReader.skip_field(mut r, f)
         }

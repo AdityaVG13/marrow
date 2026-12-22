@@ -2104,3 +2104,405 @@ test "rs_v16_fuzzy_crafting_and_export_preserve_metadata" {
     assert resource.Inventory.count_of(dst[0u64], named_sword, true) == 2i64
     assert resource.Inventory.count_of(dst[0u64], plain_sword, true) == 0i64
 }
+
+test "rs_audit_9f0e_unavailable_external_storage_excluded_from_extract" {
+    let (w, _): (RsWorld, u32) = rat_base_world(64i64, 0i64)
+    let iron: resource.ResourceKey = rat_ik(9701u32)
+
+    let einv: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert resource.Inventory.insert(mut einv[1u64], iron, 5i64, false) == 5i64
+
+    let .Some(ext0) = RsWorld.mount_external_storage(
+        mut w, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 70u32, 0u32, 0i32, storage.ACCESS_BOTH, einv[0u64],
+    ) else { assert false; return }
+
+    // Enabled mount exposes 7 iron.
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..1u64], iron, 3i64, true) == 3i64
+
+    // Disabling via RedstoneMode.High with no signal excludes it from both simulate and extract.
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext0, RedstoneMode.High)
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext0, false)
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..1u64], iron, 3i64, true) == 0i64
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..1u64], iron, 3i64, true) == 0i64
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..1u64], iron, 3i64, false) == 0i64
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..1u64], iron, 3i64, false) == 0i64
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 7i64
+    assert RsWorld.take_external_withdrawal_shortfalls(mut w).len() == 0u64
+
+    // With 2 iron on disk and ext0 disabled, only the 2 disk units are simulated and credited.
+    rat_insert(mut w, iron, 2i64)
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..1u64], iron, 5i64, true) == 2i64
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..1u64], iron, 5i64, true) == 2i64
+    assert rat_count(w, iron) == 0i64
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 7i64
+
+    // Omitting the inventory index (empty slice or shorter slice) also excludes the enabled mount.
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext0, true)
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..0u64], iron, 3i64, true) == 0i64
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..0u64], iron, 3i64, true) == 0i64
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 7i64
+
+    let .Some(ext1) = RsWorld.mount_external_storage(
+        mut w, 0i32, 3i32, 0i32, 0i32, RS_COLOR_GRAY, 71u32, 1u32, 0i32, storage.ACCESS_BOTH, einv[1u64],
+    ) else { assert false; return }
+    let _ = ext1
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext0, false)
+    assert RsWorld.simulate_extract_with_external(mut w, einv[0u64..1u64], iron, 4i64, true) == 0i64
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..1u64], iron, 4i64, true) == 0i64
+    assert resource.Inventory.count_of(einv[1u64], iron, true) == 5i64
+
+    // Providing ext1 in the slice debits only ext1 while ext0 stays untouched at 7.
+    assert RsWorld.extract_with_external(mut w, mut einv[0u64..2u64], iron, 4i64, true) == 4i64
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 7i64
+    assert resource.Inventory.count_of(einv[1u64], iron, true) == 1i64
+
+    // Re-enabling ext0 restores normal extraction across disk + external with exact conservation.
+    assert RsNodePool.set_redstone_powered(mut w.nodes, ext0, true)
+    rat_insert(mut w, iron, 2i64)
+    let got: i64 = RsWorld.extract_with_external(mut w, mut einv[0u64..2u64], iron, 5i64, true)
+    assert got == 5i64
+    let rem_total: i64 = rat_count(w, iron)
+        + resource.Inventory.count_of(einv[0u64], iron, true)
+        + resource.Inventory.count_of(einv[1u64], iron, true)
+    assert rem_total + got == 10i64
+}
+
+test "rs_audit_9f0e_ext_shortfalls_persist_rsx_and_mtlv_with_bounds" {
+    let (w, _): (RsWorld, u32) = rat_base_world(64i64, 0i64)
+    let iron: resource.ResourceKey = rat_ik(9711u32)
+    let einv: [resource.Inventory; 1] = [resource.Inventory.new(4u64, 64i64)]
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert RsWorld.mount_external_storage(
+        mut w, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 72u32, 0u32, 0i32, storage.ACCESS_BOTH, einv[0u64],
+    ).is_some()
+
+    // Legacy/empty save without RSX3 or tag 24 decodes cleanly with empty shortfalls.
+    let legacy_raw: Vec<u8> = RsWorld.encode_state(w)
+    let legacy_dec: RsWorld = RsWorld.decode_state(legacy_raw.view_of(), 1_048_576u32)?
+    assert RsWorld.take_external_withdrawal_shortfalls(mut legacy_dec).len() == 0u64
+    let sw_leg: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut sw_leg, w)
+    let mtlv_leg: Vec<u8> = save.SaveWriter.finish(move sw_leg)
+    let .Some(sr_leg) = save.SaveReader.open(mtlv_leg.view_of()) else { assert false; return }
+    let dec_mtlv_leg: RsWorld = decode_rs_world_mtlv(sr_leg, 1_048_576u32)?
+    assert RsWorld.take_external_withdrawal_shortfalls(mut dec_mtlv_leg).len() == 0u64
+
+    // Also enable RSX1 (max_concurrent_tasks) and RSX2 (pending reservation) alongside RSX3.
+    let crafter: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let log_k: resource.ResourceKey = rat_ik(9712u32)
+    let plank_k: resource.ResourceKey = rat_ik(9713u32)
+    let no_byp: [craft.Output; 1] = rat_empty_outs()
+    assert encode_pattern_tab_to_crafter(
+        mut w, crafter, 0u64, 9712u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        no_byp[0u64..0u64], "p",
+    )
+    rat_insert(mut w, log_k, 1i64)
+    RsWorld.set_max_concurrent_tasks(mut w, 2u32)
+    assert RsWorld.request_autocraft(mut w, plank_k, 4i64, 0u32).ok
+
+    // Order A: sync before flush records shortfall of 2; save/reload before taking preserves it.
+    assert storage.StorageNetwork.extract(mut w.storage, iron, 3i64, true, false) == 3i64
+    assert resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false) == 6i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+
+    let raw_a: Vec<u8> = RsWorld.encode_state(w)
+    let dec_a_bin: RsWorld = RsWorld.decode_state(raw_a.view_of(), 1_048_576u32)?
+    assert RsWorld.max_concurrent_tasks(dec_a_bin) == 2u32
+    let sf_a_bin: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut dec_a_bin)
+    assert rat_bag_get(sf_a_bin.view_of(), iron.bits) == 2i64
+    assert RsWorld.take_external_withdrawal_shortfalls(mut dec_a_bin).len() == 0u64
+
+    let sw_a: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut sw_a, w)
+    let mtlv_a: Vec<u8> = save.SaveWriter.finish(move sw_a)
+    let .Some(sr_a) = save.SaveReader.open(mtlv_a.view_of()) else { assert false; return }
+    let dec_a_mtlv: RsWorld = decode_rs_world_mtlv(sr_a, 1_048_576u32)?
+    let sf_a_mtlv: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut dec_a_mtlv)
+    assert rat_bag_get(sf_a_mtlv.view_of(), iron.bits) == 2i64
+    assert RsWorld.take_external_withdrawal_shortfalls(mut dec_a_mtlv).len() == 0u64
+
+    // After taking shortfalls, flush drains remaining 1 iron and clears the bag.
+    RsWorld.flush_external_storages(mut w, mut einv)
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 0i64
+    let _ = RsWorld.take_external_withdrawal_shortfalls(mut w)
+
+    // Order B: flush without prior sync records shortfall of 2; save/reload preserves it.
+    assert resource.Inventory.insert(mut einv[0u64], iron, 7i64, false) == 7i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    assert storage.StorageNetwork.extract(mut w.storage, iron, 3i64, true, false) == 3i64
+    assert resource.Inventory.extract(mut einv[0u64], iron, 6i64, true, false) == 6i64
+    RsWorld.flush_external_storages(mut w, mut einv)
+    assert resource.Inventory.count_of(einv[0u64], iron, true) == 0i64
+
+    let raw_b: Vec<u8> = RsWorld.encode_state(w)
+    let dec_b_bin: RsWorld = RsWorld.decode_state(raw_b.view_of(), 1_048_576u32)?
+    let deb_b: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let sf_b: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    RsWorld.flush_external_storages_confirmed(mut dec_b_bin, mut einv, mut deb_b, mut sf_b)
+    assert rat_bag_get(sf_b.view_of(), iron.bits) == 2i64
+
+    let sw_b: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut sw_b, w)
+    let mtlv_b: Vec<u8> = save.SaveWriter.finish(move sw_b)
+    let .Some(sr_b) = save.SaveReader.open(mtlv_b.view_of()) else { assert false; return }
+    let dec_b_mtlv: RsWorld = decode_rs_world_mtlv(sr_b, 1_048_576u32)?
+    assert rat_bag_get(RsWorld.take_external_withdrawal_shortfalls(mut dec_b_mtlv).view_of(), iron.bits) == 2i64
+
+    // RSX3 decode bounds: oversized count, truncated entry, zero amount, invalid key.
+    let base_payload: Vec<u8> = save.decode_blob(legacy_raw.view_of(), 1_048_576u32)?.payload
+    let over_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 8u64)
+    over_buf.push_bytes(base_payload.view_of())
+    over_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut over_buf, (RSW_MAX_EXT_SHORTFALLS + 1u64).to_u32())
+    let over_v: Vec<u8> = std.bytes.Bytes.into_vec(move over_buf)
+    let over_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, over_v.view_of(), false)
+    assert (try RsWorld.decode_state(over_blob.view_of(), 1_048_576u32)) is .Err
+
+    let trunc_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 12u64)
+    trunc_buf.push_bytes(base_payload.view_of())
+    trunc_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut trunc_buf, 1u32)
+    push_u32_le(mut trunc_buf, 0u32)
+    let trunc_v: Vec<u8> = std.bytes.Bytes.into_vec(move trunc_buf)
+    let trunc_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, trunc_v.view_of(), false)
+    assert (try RsWorld.decode_state(trunc_blob.view_of(), 1_048_576u32)) is .Err
+
+    let zero_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 24u64)
+    zero_buf.push_bytes(base_payload.view_of())
+    zero_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut zero_buf, 1u32)
+    push_u64_le(mut zero_buf, iron.bits)
+    push_i64_le(mut zero_buf, 0i64)
+    let zero_v: Vec<u8> = std.bytes.Bytes.into_vec(move zero_buf)
+    let zero_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, zero_v.view_of(), false)
+    assert (try RsWorld.decode_state(zero_blob.view_of(), 1_048_576u32)) is .Err
+
+    let badk_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 24u64)
+    badk_buf.push_bytes(base_payload.view_of())
+    badk_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut badk_buf, 1u32)
+    push_u64_le(mut badk_buf, 0u64)
+    push_i64_le(mut badk_buf, 2i64)
+    let badk_v: Vec<u8> = std.bytes.Bytes.into_vec(move badk_buf)
+    let badk_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, badk_v.view_of(), false)
+    assert (try RsWorld.decode_state(badk_blob.view_of(), 1_048_576u32)) is .Err
+
+    // MTLV tag 24 decode bounds: wrong field type, trailing byte, oversized count, negative amount.
+    let sw_wt: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64)
+    save.SaveWriter.put_u32(mut sw_wt, 24u16, 0u32)
+    let b_wt: Vec<u8> = save.SaveWriter.finish(move sw_wt)
+    let .Some(sr_wt) = save.SaveReader.open(b_wt.view_of()) else { assert false; return }
+    assert (try decode_rs_world_mtlv(sr_wt, 1_048_576u32)) is .Err
+
+    let sw_tr: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64)
+    save.SaveWriter.put_bytes(mut sw_tr, 24u16, [0u8, 0u8, 0u8, 0u8, 0xFFu8])
+    let b_tr: Vec<u8> = save.SaveWriter.finish(move sw_tr)
+    let .Some(sr_tr) = save.SaveReader.open(b_tr.view_of()) else { assert false; return }
+    assert (try decode_rs_world_mtlv(sr_tr, 1_048_576u32)) is .Err
+
+    let sw_ov: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64)
+    let ov_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    push_u32_le(mut ov_bytes, (RSW_MAX_EXT_SHORTFALLS + 1u64).to_u32())
+    let ov_bv: Vec<u8> = std.bytes.Bytes.into_vec(move ov_bytes)
+    save.SaveWriter.put_bytes(mut sw_ov, 24u16, ov_bv.view_of())
+    let b_ov: Vec<u8> = save.SaveWriter.finish(move sw_ov)
+    let .Some(sr_ov) = save.SaveReader.open(b_ov.view_of()) else { assert false; return }
+    assert (try decode_rs_world_mtlv(sr_ov, 1_048_576u32)) is .Err
+
+    let sw_ng: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64)
+    let ng_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    push_u32_le(mut ng_bytes, 1u32)
+    push_u64_le(mut ng_bytes, iron.bits)
+    push_i64_le(mut ng_bytes, -1i64)
+    let ng_bv: Vec<u8> = std.bytes.Bytes.into_vec(move ng_bytes)
+    save.SaveWriter.put_bytes(mut sw_ng, 24u16, ng_bv.view_of())
+    let b_ng: Vec<u8> = save.SaveWriter.finish(move sw_ng)
+    let .Some(sr_ng) = save.SaveReader.open(b_ng.view_of()) else { assert false; return }
+    assert (try decode_rs_world_mtlv(sr_ng, 1_048_576u32)) is .Err
+}
+
+test "rs_audit_9f0e_wireless_meta_transition_staged_until_commit" {
+    let pool: RsNodePool = RsNodePool.new()
+    let _: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.NetworkReceiver, 0i32, 10i32, 64i32, 10i32, RS_COLOR_LIGHT_BLUE)
+    let _: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.NetworkReceiver, 0i32, 20i32, 64i32, 20i32, RS_COLOR_LIGHT_BLUE)
+    let p2: Phase2State = Phase2State.new()
+    let comps: component.ComponentInternTable = component.ComponentInternTable.new()
+
+    // Two hotbar NetworkCards bound to receiver A (refcount == 2).
+    let card_a: NetworkCard = NetworkCard.unbound()
+    card_a.bound = true
+    card_a.dim = 0i32
+    card_a.x = 10i32
+    card_a.y = 64i32
+    card_a.z = 10i32
+    let .Some(old_id) = rs_intern_network_card(mut comps, card_a) else { assert false; return }
+    let .Some(old_id_dup) = rs_intern_network_card(mut comps, card_a) else { assert false; return }
+    assert old_id == old_id_dup && old_id != component.META_ID_EMPTY
+    assert component.ComponentInternTable.refcount(comps, old_id) == 2u32
+
+    let frame: [u8; 1600] = [0u8; 1600]
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, rs_canonical_item_key(RS_NETWORK_CARD).id_hash)
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_POS64, marrow.pack_block_pos(20i32, 64i32, 20i32))
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK | RS_ITEM_ACT_FLAG_HAS_BLOCK
+
+    // Dispatch stages the transition: old_id stays at refcount 2, new_id is at 1.
+    let r1: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, old_id, 1u64, 2u64, true,
+    )
+    assert r1.base.handled && r1.base.action_res == RS_ACTION_RES_SUCCESS
+    assert r1.meta_changed && r1.new_meta_id != old_id && r1.new_meta_id != component.META_ID_EMPTY
+    assert component.ComponentInternTable.refcount(comps, old_id) == 2u32
+    assert component.ComponentInternTable.refcount(comps, r1.new_meta_id) == 1u32
+
+    // Rollback (ambiguous slot writeback) keeps both old refs alive and releases new_id.
+    assert rs_finish_handheld_meta_transition(mut comps, old_id, r1.new_meta_id, false)
+    assert component.ComponentInternTable.refcount(comps, old_id) == 2u32
+    assert component.ComponentInternTable.refcount(comps, r1.new_meta_id) == 0u32
+    assert component.ComponentInternTable.len(comps) == 1u64
+
+    // Commit after successful writeback decrements old_id to 1 and keeps new_id at 1.
+    let r2: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, old_id, 1u64, 2u64, true,
+    )
+    assert r2.meta_changed && r2.new_meta_id != old_id
+    assert rs_finish_handheld_meta_transition(mut comps, old_id, r2.new_meta_id, true)
+    assert component.ComponentInternTable.refcount(comps, old_id) == 1u32
+    assert component.ComponentInternTable.refcount(comps, r2.new_meta_id) == 1u32
+    assert component.ComponentInternTable.len(comps) == 2u64
+
+    // Re-binding to the same receiver does not leak a duplicate reference.
+    let r_same: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, r2.new_meta_id, 1u64, 2u64, true,
+    )
+    assert !r_same.meta_changed && r_same.new_meta_id == r2.new_meta_id
+    assert component.ComponentInternTable.refcount(comps, r2.new_meta_id) == 1u32
+    assert !rs_finish_handheld_meta_transition(mut comps, r2.new_meta_id, r_same.new_meta_id, true)
+    assert !rs_finish_handheld_meta_transition(mut comps, r2.new_meta_id, r_same.new_meta_id, false)
+    assert component.ComponentInternTable.refcount(comps, r2.new_meta_id) == 1u32
+
+    // Pattern sneak-air clear is also staged until commit.
+    let pspec: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    pspec.inputs.push(RsPatternEntry.resource(0u8, content.CanonicalKey.item("minecraft", "oak_log"), 0u32, 1i64))
+    pspec.outputs.push(RsPatternEntry.resource(0u8, content.CanonicalKey.item("minecraft", "oak_planks"), 0u32, 4i64))
+    let .Some(pat_id) = rs_intern_pattern_spec(mut comps, pspec) else { assert false; return }
+    assert component.ComponentInternTable.retain(mut comps, pat_id)
+    assert component.ComponentInternTable.refcount(comps, pat_id) == 2u32
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, rs_canonical_item_key(RS_PATTERN).id_hash)
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK
+    let rp: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, pat_id, 1u64, 2u64, true,
+    )
+    assert rp.meta_changed && rp.new_meta_id == component.META_ID_EMPTY
+    assert component.ComponentInternTable.refcount(comps, pat_id) == 2u32
+    assert !rs_finish_handheld_meta_transition(mut comps, pat_id, rp.new_meta_id, false)
+    assert component.ComponentInternTable.refcount(comps, pat_id) == 2u32
+    assert rs_finish_handheld_meta_transition(mut comps, pat_id, rp.new_meta_id, true)
+    assert component.ComponentInternTable.refcount(comps, pat_id) == 1u32
+
+    // FallbackSecurityCard sneak-air clear is staged until commit.
+    let .Some(fb_id) = rs_intern_fallback_security_card(mut comps, FallbackSecurityCard.new(PERM_INSERT)) else { assert false; return }
+    assert component.ComponentInternTable.retain(mut comps, fb_id)
+    assert component.ComponentInternTable.refcount(comps, fb_id) == 2u32
+    wire.put_u64_le(mut frame, wire.HF_COMBAT_LOOT_HASH, rs_canonical_item_key(RS_FALLBACK_SECURITY_CARD).id_hash)
+    frame[wire.HF_COMBAT_LOOT_FLAGS] = RS_ITEM_ACT_FLAG_SNEAK
+    let rf: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, fb_id, 1u64, 2u64, true,
+    )
+    assert rf.meta_changed && rf.new_meta_id != fb_id
+    assert component.ComponentInternTable.refcount(comps, fb_id) == 2u32
+    assert rs_finish_handheld_meta_transition(mut comps, fb_id, rf.new_meta_id, false)
+    assert component.ComponentInternTable.refcount(comps, fb_id) == 2u32
+    assert component.ComponentInternTable.refcount(comps, rf.new_meta_id) == 0u32
+    let rf2: RsHandheldMetaActionResult = rs_handle_handheld_action_with_meta(
+        mut frame, mut pool, mut p2, mut comps, fb_id, 1u64, 2u64, true,
+    )
+    assert rf2.meta_changed && rf2.new_meta_id != fb_id
+    assert rs_finish_handheld_meta_transition(mut comps, fb_id, rf2.new_meta_id, true)
+    assert component.ComponentInternTable.refcount(comps, fb_id) == 1u32
+    assert component.ComponentInternTable.refcount(comps, rf2.new_meta_id) == 1u32
+}
+
+test "rs_audit_9f0e_rsx2_reservation_fps_preserve_ordinal_after_relock_drop" {
+    let (w, _): (RsWorld, u32) = rat_base_world(64i64, 0i64)
+    let crafter: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let ck_iron: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+    let ck_nug: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_nugget")
+    let ck_log: content.CanonicalKey = content.CanonicalKey.item("minecraft", "oak_log")
+    let ck_plank: content.CanonicalKey = content.CanonicalKey.item("minecraft", "oak_planks")
+    let rk_iron: resource.ResourceKey = rs_canonical_to_resource_key(ck_iron, 0u32)
+    let rk_nug: resource.ResourceKey = rs_canonical_to_resource_key(ck_nug, 0u32)
+    let rk_log: resource.ResourceKey = rs_canonical_to_resource_key(ck_log, 0u32)
+    let rk_plank: resource.ResourceKey = rs_canonical_to_resource_key(ck_plank, 0u32)
+
+    let spec_nug: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec_nug.recipe_id = 777u32
+    spec_nug.inputs.push(RsPatternEntry.resource(0u8, ck_iron, 0u32, 1i64))
+    spec_nug.outputs.push(RsPatternEntry.resource(0u8, ck_nug, 0u32, 9i64))
+    let .Some(raw_nug) = rs_encode_pattern_mcp1(spec_nug) else { assert false; return }
+
+    let spec_p4: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec_p4.recipe_id = 888u32
+    spec_p4.inputs.push(RsPatternEntry.resource(0u8, ck_log, 0u32, 1i64))
+    spec_p4.outputs.push(RsPatternEntry.resource(0u8, ck_plank, 0u32, 4i64))
+    let .Some(raw_p4) = rs_encode_pattern_mcp1(spec_p4) else { assert false; return }
+
+    let spec_p1: RsPatternSpec = RsPatternSpec.empty(RsPatternTab.Crafting)
+    spec_p1.recipe_id = 888u32
+    spec_p1.inputs.push(RsPatternEntry.resource(0u8, ck_log, 0u32, 1i64))
+    spec_p1.outputs.push(RsPatternEntry.resource(0u8, ck_plank, 0u32, 1i64))
+    let .Some(raw_p1) = rs_encode_pattern_mcp1(spec_p1) else { assert false; return }
+
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 0u64, raw_nug.view_of()).is_some()
+    assert RsWorld.install_crafter_pattern_mcp1(mut w, crafter, 1u64, raw_p4.view_of()).is_some()
+
+    // External-only iron backs reservation 0; disk-backed log backs reservation 1 (recipe 888).
+    let einv: [resource.Inventory; 1] = [resource.Inventory.new(4u64, 64i64)]
+    assert resource.Inventory.insert(mut einv[0u64], rk_iron, 1i64, false) == 1i64
+    assert RsWorld.mount_external_storage(
+        mut w, 0i32, 3i32, 0i32, 0i32, RS_COLOR_GRAY, 73u32, 0u32, 0i32, storage.ACCESS_BOTH, einv[0u64],
+    ).is_some()
+    rat_insert(mut w, rk_log, 1i64)
+
+    let plan_ext: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_nug, 9i64, 0u32)
+    assert plan_ext.ok
+    let plan_disk: craft.CraftPlan = RsWorld.request_autocraft(mut w, rk_plank, 4i64, 0u32)
+    assert plan_disk.ok && plan_disk.steps[0u64].recipe_id == 888u32
+    assert w.pending_reservations.len() == 2u64
+    let expected_fp_888: u64 = w.pending_reservations[1u64].step_fps[0u64]
+    assert expected_fp_888 != 0u64
+
+    let raw: Vec<u8> = RsWorld.encode_state(w)
+
+    // Decode before syncing the external chest: reservation 0 drops, reservation 1 keeps its exact fingerprint.
+    let dec: RsWorld = RsWorld.decode_state(raw.view_of(), 1_048_576u32)?
+    assert dec.pending_reservations.len() == 1u64
+    assert dec.pending_reservations[0u64].step_fps.len() == 1u64
+    assert dec.pending_reservations[0u64].step_fps[0u64] == expected_fp_888
+
+    // Changing recipe 888 from 4 planks to 1 must reject starting the surviving plan.
+    assert RsWorld.install_crafter_pattern_mcp1(mut dec, crafter, 1u64, raw_p1.view_of()).is_some()
+    assert RsWorld.start_autocraft(mut dec, plan_disk).is_none()
+    assert rat_count(dec, rk_log) == 1i64
+    assert storage.StorageNetwork.available(dec.storage, rk_log) == 1i64
+
+    // Keeping recipe 888 unchanged allows starting the surviving plan cleanly.
+    let dec_ok: RsWorld = RsWorld.decode_state(raw.view_of(), 1_048_576u32)?
+    assert RsWorld.install_crafter_pattern_mcp1(mut dec_ok, crafter, 1u64, raw_p4.view_of()).is_some()
+    assert RsWorld.start_autocraft(mut dec_ok, plan_disk).is_some()
+
+    // MTLV also preserves reservation 1's fingerprint when reservation 0 fails to relock.
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut sw, w)
+    let mbytes: Vec<u8> = save.SaveWriter.finish(move sw)
+    let .Some(sr) = save.SaveReader.open(mbytes.view_of()) else { assert false; return }
+    let dec_mtlv: RsWorld = decode_rs_world_mtlv(sr, 1_048_576u32)?
+    assert dec_mtlv.pending_reservations.len() == 1u64
+    assert dec_mtlv.pending_reservations[0u64].step_fps.len() == 1u64
+    assert dec_mtlv.pending_reservations[0u64].step_fps[0u64] == expected_fp_888
+}

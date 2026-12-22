@@ -2108,9 +2108,54 @@ pub fn rs_match_handheld_item_id_meta(item_hash: u64) -> Option<u32> {
     .None
 }
 
+priv fn rswl_stage_meta_transition(
+    mut components: component.ComponentInternTable,
+    old_meta_id: u32,
+    next_id: u32,
+) -> (u32, bool) {
+    if next_id == old_meta_id {
+        if next_id != component.META_ID_EMPTY {
+            let _: bool = component.ComponentInternTable.release(mut components, next_id)
+        }
+        return (old_meta_id, false)
+    }
+    (next_id, true)
+}
+
+/// Finalizes a staged handheld `MCP1` metadata transition returned by
+/// `rs_handle_handheld_action_with_meta`.
+///
+/// Returns `false` without releasing when `old_meta_id == new_meta_id`. Otherwise,
+/// `committed == true` releases `old_meta_id` (when non-empty) after slot writeback succeeds,
+/// and `committed == false` releases `new_meta_id` (when non-empty) on writeback rejection.
+pub fn rs_finish_handheld_meta_transition(
+    mut components: component.ComponentInternTable,
+    old_meta_id: u32,
+    new_meta_id: u32,
+    committed: bool,
+) -> bool {
+    if old_meta_id == new_meta_id {
+        return false
+    }
+    if committed {
+        if old_meta_id != component.META_ID_EMPTY {
+            return component.ComponentInternTable.release(mut components, old_meta_id)
+        }
+        return false
+    }
+    if new_meta_id != component.META_ID_EMPTY {
+        return component.ComponentInternTable.release(mut components, new_meta_id)
+    }
+    false
+}
+
 /// Dispatches a `HOOK_ITEM_ACTION` `HostFrame` using per-stack canonical `MCP1` state interned
 /// inside `components` at `stack_meta_id` (instead of a single global `RsHandheldActionState`).
-/// Releases `stack_meta_id` when replaced with a different interned `meta_id`.
+///
+/// When `meta_changed` is `true`, both `stack_meta_id` and `new_meta_id` remain retained so the
+/// caller can write `new_meta_id` back to the held slot before finalizing via
+/// `rs_finish_handheld_meta_transition` (releasing `stack_meta_id` only on commit, or
+/// `new_meta_id` on rejection). When `meta_changed` is `false`, reference counts stay unchanged.
 pub fn rs_handle_handheld_action_with_meta(
     mut frame: [u8],
     mut pool: RsNodePool,
@@ -2139,7 +2184,6 @@ pub fn rs_handle_handheld_action_with_meta(
     }
     if item_id == RS_PATTERN {
         if ctx.sneaking && !ctx.has_target_block && stack_meta_id != component.META_ID_EMPTY {
-            let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
             let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
             return RsHandheldMetaActionResult {
                 base: RsHookItemActionResult {
@@ -2194,9 +2238,9 @@ pub fn rs_handle_handheld_action_with_meta(
         }
         if ctx.sneaking && !ctx.has_target_block && fb.perm_mask != PERM_NONE {
             let next_fb: FallbackSecurityCard = FallbackSecurityCard.new(PERM_NONE)
-            let next_id: u32 = rs_intern_fallback_security_card(mut components, next_fb) ?? component.META_ID_EMPTY
-            if stack_meta_id != component.META_ID_EMPTY && next_id != stack_meta_id {
-                let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
+            let (next_id, changed): (u32, bool) = match rs_intern_fallback_security_card(mut components, next_fb) {
+                .Some(nid) => rswl_stage_meta_transition(mut components, stack_meta_id, nid),
+                .None => (component.META_ID_EMPTY, stack_meta_id != component.META_ID_EMPTY),
             }
             let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_SUCCESS)
             return RsHandheldMetaActionResult {
@@ -2207,7 +2251,7 @@ pub fn rs_handle_handheld_action_with_meta(
                     opened_screen_id: 0u32
                 }
                 new_meta_id: next_id
-                meta_changed: next_id != stack_meta_id
+                meta_changed: changed
             }
         }
         return RsHandheldMetaActionResult {
@@ -2256,13 +2300,15 @@ pub fn rs_handle_handheld_action_with_meta(
     }
     match next_opt {
         .Some(next_id) => {
-            if stack_meta_id != component.META_ID_EMPTY {
-                let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
-            }
+            let (staged_id, changed): (u32, bool) = rswl_stage_meta_transition(
+                mut components,
+                stack_meta_id,
+                next_id,
+            )
             RsHandheldMetaActionResult {
                 base: base
-                new_meta_id: next_id
-                meta_changed: next_id != stack_meta_id
+                new_meta_id: staged_id
+                meta_changed: changed
             }
         },
         .None => {
