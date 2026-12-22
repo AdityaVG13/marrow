@@ -576,3 +576,276 @@ test "terrain shader math and layout validation perform zero heap allocations" {
     // Sum of 0..=255 = 32640, plus 16 = 32656.
     assert total == 32656u64
 }
+
+priv fn s3d_v20_check_gl41_safe(src: str) -> bool {
+    assert src.starts_with("#version 410 core")
+    assert src.contains("void main()")
+    assert s3d_braces_balanced(src)
+    assert !s3d_has_em_dash(src)
+    assert !src.contains("ARB_shader_draw_parameters")
+    assert !src.contains("gl_DrawID")
+    assert !src.contains("gl_BaseInstance")
+    assert !src.contains("layout(binding")
+    assert !src.contains("binding =")
+    assert !src.contains("buffer ")
+    assert !src.contains("/*")
+    assert !src.contains("*/")
+    true
+}
+
+priv fn s3d_v20_check_gl43_safe(src: str) -> bool {
+    assert src.starts_with("#version 430 core")
+    assert src.contains("void main()")
+    assert s3d_braces_balanced(src)
+    assert !s3d_has_em_dash(src)
+    assert !src.contains("/*")
+    assert !src.contains("*/")
+    true
+}
+
+priv fn s3d_v20_discard_check(alpha: f32, mat_bits: u8, cutoff: f32) -> bool {
+    ((mat_bits & TV20_MAT_CUTOUT) != 0u8 || cutoff > 0.0f32) && alpha < cutoff
+}
+
+test "TerrainVertex20 and GLSL 430/410 MDI shader ABI, macOS safety, and dispatch selection" {
+    assert TERRAIN_VERTEX20_BYTES == 20u32
+    assert std.mem.size_of<TerrainVertex20>() == 20u64
+    assert std.mem.size_of<VanillaBlockVertex32>() == 32u64
+    assert std.mem.size_of<DrawElementsIndirectCommand>() == 20u64
+    assert TV20_OFF_POS == 0u32
+    assert TV20_OFF_COLOR == 8u32
+    assert TV20_OFF_UV0 == 12u32
+    assert TV20_OFF_LIGHT_UV2 == 16u32
+    assert TV20_OFF_MATERIAL_BITS == 18u32
+    assert TV20_OFF_CHUNK_DRAW_ID == 19u32
+
+    // GLSL 430 Core MDI shader checks.
+    assert s3d_v20_check_gl43_safe(VSH_TERRAIN_MDI_430)
+    assert s3d_v20_check_gl43_safe(FSH_TERRAIN_MDI_430)
+    assert VSH_TERRAIN_MDI_430.contains("GL_ARB_shader_draw_parameters")
+    assert VSH_TERRAIN_MDI_430.contains("gl_DrawIDARB")
+    assert VSH_TERRAIN_MDI_430.contains("gl_BaseInstanceARB")
+    assert VSH_TERRAIN_MDI_430.contains("u_RegionChunkOffsets[256]")
+    assert VSH_TERRAIN_MDI_430.contains("layout(std140, binding = 6)")
+    assert VSH_TERRAIN_MDI_430.contains("1.0 / 2048.0")
+    assert VSH_TERRAIN_MDI_430.contains("1.0 / 256.0")
+    assert FSH_TERRAIN_MDI_430.contains("layout(binding = 0) uniform sampler2D u_TerrainAtlas;")
+    assert FSH_TERRAIN_MDI_430.contains("layout(binding = 2) uniform sampler2D u_Lightmap;")
+    assert FSH_TERRAIN_MDI_430.contains("discard;")
+    assert FSH_TERRAIN_MDI_430.contains("textureLod(u_TerrainAtlas, vUv0, 0.0)")
+    assert FSH_TERRAIN_MDI_430.contains("texture(u_TerrainAtlas, vUv0, u_MipBias)")
+
+    // GLSL 410 Core macOS Apple Silicon shader checks (strictly zero ARB_shader_draw_parameters).
+    assert s3d_v20_check_gl41_safe(VSH_TERRAIN_MDI_410)
+    assert s3d_v20_check_gl41_safe(FSH_TERRAIN_MDI_410)
+    assert VSH_TERRAIN_MDI_410.contains("uniform vec4 u_ChunkOffset;")
+    assert VSH_TERRAIN_MDI_410.contains("uniform int u_UseChunkUbo;")
+    assert VSH_TERRAIN_MDI_410.contains("u_RegionChunkOffsets[256]")
+    assert VSH_TERRAIN_MDI_410.contains("layout(std140) uniform RegionChunkOffsets")
+    assert FSH_TERRAIN_MDI_410.contains("uniform sampler2D u_TerrainAtlas;")
+    assert FSH_TERRAIN_MDI_410.contains("uniform sampler2D u_Lightmap;")
+    assert FSH_TERRAIN_MDI_410.contains("discard;")
+
+    // Matching varyings between VSH and FSH on both 430 and 410.
+    assert VSH_TERRAIN_MDI_430.contains("out vec2 vUv0;") && FSH_TERRAIN_MDI_430.contains("in vec2 vUv0;")
+    assert VSH_TERRAIN_MDI_430.contains("out vec4 vColor;") && FSH_TERRAIN_MDI_430.contains("in vec4 vColor;")
+    assert VSH_TERRAIN_MDI_430.contains("out vec2 vLightUv;") && FSH_TERRAIN_MDI_430.contains("in vec2 vLightUv;")
+    assert VSH_TERRAIN_MDI_430.contains("out float vFogDist;") && FSH_TERRAIN_MDI_430.contains("in float vFogDist;")
+    assert VSH_TERRAIN_MDI_430.contains("flat out uint vMaterialBits;") && FSH_TERRAIN_MDI_430.contains("flat in uint vMaterialBits;")
+    assert VSH_TERRAIN_MDI_410.contains("out vec2 vUv0;") && FSH_TERRAIN_MDI_410.contains("in vec2 vUv0;")
+    assert VSH_TERRAIN_MDI_410.contains("out vec2 vLightUv;") && FSH_TERRAIN_MDI_410.contains("in vec2 vLightUv;")
+
+    // Backend shader selection.
+    let pair430: (str, str) = select_terrain_mdi_shaders(MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT)
+    assert pair430.0.starts_with("#version 430 core") && pair430.1.starts_with("#version 430 core")
+    let macos_caps: u32 = MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX | MSYS_GL_CAP_SYNC_OBJECTS
+    let pair410: (str, str) = select_terrain_mdi_shaders(macos_caps)
+    assert pair410.0.starts_with("#version 410 core") && pair410.1.starts_with("#version 410 core")
+}
+
+test "TerrainVertex20 achieves <= 0.001 MAE vs 32 B VanillaBlockVertex32 across 1,024 vertices" {
+    let seed: u64 = 0x5645_5353_454C_2026u64
+    let sum_pos_err: f64 = 0.0f64
+    let max_pos_err: f64 = 0.0f64
+    let sum_uv_err: f64 = 0.0f64
+    let max_uv_err: f64 = 0.0f64
+    let sum_col_err: f64 = 0.0f64
+    let sum_lm_err: f64 = 0.0f64
+    let raw: [u8; 20] = [0u8; 20]
+
+    let n: u64 = 1024u64
+    let i: u64 = 0u64
+    while i < n {
+        let rx: u64 = s3d_rng_next(mut seed)
+        let ry: u64 = s3d_rng_next(mut seed)
+        let rz: u64 = s3d_rng_next(mut seed)
+        let ru: u64 = s3d_rng_next(mut seed)
+        let rv: u64 = s3d_rng_next(mut seed)
+        let rc: u64 = s3d_rng_next(mut seed)
+        let rl: u64 = s3d_rng_next(mut seed)
+
+        // Span full [-8.0, +23.999] section + overhanging model range.
+        let fx: f32 = -8.0f32 + ((rx & 0xFFFF_FFFFu64).to_f64() / 4294967296.0f64 * 31.999f64).to_f32()
+        let fy: f32 = -8.0f32 + ((ry & 0xFFFF_FFFFu64).to_f64() / 4294967296.0f64 * 31.999f64).to_f32()
+        let fz: f32 = -8.0f32 + ((rz & 0xFFFF_FFFFu64).to_f64() / 4294967296.0f64 * 31.999f64).to_f32()
+        let fu: f32 = ((ru & 0xFFFF_FFFFu64).to_f64() / 4294967295.0f64).to_f32()
+        let fv: f32 = ((rv & 0xFFFF_FFFFu64).to_f64() / 4294967295.0f64).to_f32()
+        let face: u8 = (rl % 7u64).to_u8()
+        let ao: u8 = ((rl >> 8u64) & 3u64).to_u8()
+        let col: u32 = terrain_bake_color_abgr8((rc & 0xFFFF_FFFFu64).to_u32(), face, ao)
+        let lb: u16 = (((rl >> 16u64) % 241u64)).to_u16()
+        let ls: u16 = (((rl >> 24u64) % 241u64)).to_u16()
+
+        let vanilla: VanillaBlockVertex32 = VanillaBlockVertex32 {
+            x: fx,
+            y: fy,
+            z: fz,
+            color_abgr8: col,
+            u: fu,
+            v: fv,
+            uv2_block: lb,
+            uv2_sky: ls,
+            nx: 0i8,
+            ny: 127i8,
+            nz: 0i8,
+            pad: 0u8,
+        }
+        let pass: TerrainRenderPass = match TerrainRenderPass.from_u8((i & 3u64).to_u8()) {
+            .Some(p) => p,
+            .None => .Solid,
+        }
+        let mat: u8 = terrain_material_bits_for_pass(face, pass)
+        let draw_id: u8 = (i & 0xFFu64).to_u8()
+        let packed: TerrainVertex20 = terrain_vertex20_from_vanilla(vanilla, mat, draw_id)
+        assert terrain_vertex20_write_le(packed, mut raw, 0u64)
+        let decoded: TerrainVertex20 = match terrain_vertex20_read_le(raw, 0u64) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                return
+            },
+        }
+        assert decoded == packed
+        assert decoded.chunk_draw_id == draw_id
+        assert decoded.material_bits == mat
+
+        let dp: (f32, f32, f32) = terrain_vertex20_decode_pos(decoded)
+        let duv: (f32, f32) = terrain_vertex20_decode_uv(decoded)
+        let dcol: (f32, f32, f32, f32) = terrain_vertex20_decode_color(decoded)
+        let ex: f64 = std.f64.abs(dp.0.to_f64() - fx.to_f64())
+        let ey: f64 = std.f64.abs(dp.1.to_f64() - fy.to_f64())
+        let ez: f64 = std.f64.abs(dp.2.to_f64() - fz.to_f64())
+        sum_pos_err += ex + ey + ez
+        if ex > max_pos_err { max_pos_err = ex }
+        if ey > max_pos_err { max_pos_err = ey }
+        if ez > max_pos_err { max_pos_err = ez }
+
+        let eu: f64 = std.f64.abs(duv.0.to_f64() - fu.to_f64())
+        let ev: f64 = std.f64.abs(duv.1.to_f64() - fv.to_f64())
+        sum_uv_err += eu + ev
+        if eu > max_uv_err { max_uv_err = eu }
+        if ev > max_uv_err { max_uv_err = ev }
+
+        let vr: f32 = (col & 0xFFu32).to_f32() / 255.0f32
+        let vg: f32 = ((col >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+        let vb: f32 = ((col >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+        let va: f32 = ((col >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+        sum_col_err += std.f64.abs(dcol.0.to_f64() - vr.to_f64())
+            + std.f64.abs(dcol.1.to_f64() - vg.to_f64())
+            + std.f64.abs(dcol.2.to_f64() - vb.to_f64())
+            + std.f64.abs(dcol.3.to_f64() - va.to_f64())
+
+        let v_lm_b: f32 = (lb.to_f32() + 8.0f32) / 256.0f32
+        let v_lm_s: f32 = (ls.to_f32() + 8.0f32) / 256.0f32
+        sum_lm_err += std.f64.abs(terrain_lightmap_uv_from_u8(decoded.light_block).to_f64() - v_lm_b.to_f64())
+            + std.f64.abs(terrain_lightmap_uv_from_u8(decoded.light_sky).to_f64() - v_lm_s.to_f64())
+        i += 1u64
+    }
+
+    let pos_mae: f64 = sum_pos_err / (n.to_f64() * 3.0f64)
+    let uv_mae: f64 = sum_uv_err / (n.to_f64() * 2.0f64)
+    assert pos_mae <= 0.00025f64
+    assert max_pos_err <= 0.0005f64
+    assert uv_mae <= 0.00001f64
+    assert max_uv_err <= 0.00002f64
+    assert sum_col_err == 0.0f64
+    assert sum_lm_err == 0.0f64
+
+    // Exact cardinal shade multipliers (1.0 / 0.5 / 0.8 / 0.6) and vanilla AO curve (0.4 / 0.6 / 0.8 / 1.0).
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_POS_Y), 1.0f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_NEG_Y), 0.5f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_NEG_Z), 0.8f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_POS_Z), 0.8f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_NEG_X), 0.6f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_cardinal_shade_f32(NORMAL_POS_X), 0.6f32, 1.0e-6f32)
+    assert terrain_vanilla_ao_level(0u8, 0u8, 0u8) == 3u8
+    assert terrain_vanilla_ao_level(1u8, 0u8, 0u8) == 2u8
+    assert terrain_vanilla_ao_level(1u8, 0u8, 1u8) == 1u8
+    assert terrain_vanilla_ao_level(1u8, 1u8, 0u8) == 0u8
+    assert s3d_near_f32(terrain_vanilla_ao_f32(0u8), 0.4f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_vanilla_ao_f32(1u8), 0.6f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_vanilla_ao_f32(2u8), 0.8f32, 1.0e-6f32)
+    assert s3d_near_f32(terrain_vanilla_ao_f32(3u8), 1.0f32, 1.0e-6f32)
+
+    // Exact lightmap mapping at all 16 discrete vanilla levels.
+    let lvl: u8 = 0u8
+    while lvl <= 15u8 {
+        let uv2: u8 = lvl << 4u8
+        let expected: f32 = (lvl.to_f32() + 0.5f32) / 16.0f32
+        assert s3d_near_f32(terrain_lightmap_uv_from_u8(uv2), expected, 1.0e-6f32)
+        lvl += 1u8
+    }
+
+    // Exact discard alpha-test on all 4 passes.
+    let m_solid: u8 = terrain_material_bits_for_pass(NORMAL_POS_Y, .Solid)
+    let m_cmip: u8 = terrain_material_bits_for_pass(NORMAL_POS_Y, .CutoutMipped)
+    let m_cut: u8 = terrain_material_bits_for_pass(NORMAL_POS_Y, .Cutout)
+    let m_tr: u8 = terrain_material_bits_for_pass(NORMAL_POS_Y, .Translucent)
+    assert !s3d_v20_discard_check(0.0f32, m_solid, TerrainRenderPass.Solid.alpha_cutoff())
+    assert s3d_v20_discard_check(0.49f32, m_cmip, TerrainRenderPass.CutoutMipped.alpha_cutoff())
+    assert !s3d_v20_discard_check(0.50f32, m_cmip, TerrainRenderPass.CutoutMipped.alpha_cutoff())
+    assert s3d_v20_discard_check(0.09f32, m_cut, TerrainRenderPass.Cutout.alpha_cutoff())
+    assert !s3d_v20_discard_check(0.10f32, m_cut, TerrainRenderPass.Cutout.alpha_cutoff())
+    assert s3d_v20_discard_check(0.003f32, m_tr, TerrainRenderPass.Translucent.alpha_cutoff())
+    assert !s3d_v20_discard_check(0.005f32, m_tr, TerrainRenderPass.Translucent.alpha_cutoff())
+
+    // Exact spherical (1.7.10) vs cylindrical (1.21.1/26.1.2) fog distance.
+    assert s3d_near_f32(terrain_fog_distance(3.0f32, 4.0f32, 0.0f32, TERRAIN_FOG_SHAPE_SPHERICAL), 5.0f32, 1.0e-5f32)
+    assert s3d_near_f32(terrain_fog_distance(3.0f32, 10.0f32, 4.0f32, TERRAIN_FOG_SHAPE_CYLINDRICAL), 10.0f32, 1.0e-5f32)
+    assert s3d_near_f32(terrain_fog_distance(6.0f32, 2.0f32, 8.0f32, TERRAIN_FOG_SHAPE_CYLINDRICAL), 10.0f32, 1.0e-5f32)
+    assert s3d_near_f32(terrain_fog_factor(15.0f32, 10.0f32, 20.0f32, 1.0f32), 0.5f32, 1.0e-6f32)
+    assert terrain_fog_factor(5.0f32, 10.0f32, 20.0f32, 1.0f32) == 0.0f32
+    assert terrain_fog_factor(30.0f32, 10.0f32, 20.0f32, 0.5f32) == 0.5f32
+    assert terrain_fog_factor(15.0f32, 20.0f32, 10.0f32, 1.0f32) == 0.0f32
+
+    // Lossless widening from 16 B chunk.TerrainVertex (Q10.6 -> Q5.11, RGBA8 -> ABGR8).
+    let baked: chunk.TerrainVertex = chunk.terrain_vertex_pack(
+        640i16, -64i16, 1024i16, 77u16, 12345u16, 54321u16,
+        0x112233FFu32, 192u8, 240u8,
+        NORMAL_POS_Y, NORMAL_POS_Y, chunk.LAYER_SOLID,
+    )
+    let widened: TerrainVertex20 = terrain_vertex20_from_baked(baked, TV20_MAT_MIPMAPPED | TV20_MAT_FOG)
+    let wp: (f32, f32, f32) = terrain_vertex20_decode_pos(widened)
+    assert s3d_near_f32(wp.0, 10.0f32, 1.0e-6f32)
+    assert s3d_near_f32(wp.1, -1.0f32, 1.0e-6f32)
+    assert s3d_near_f32(wp.2, 16.0f32, 1.0e-6f32)
+    assert widened.color_abgr8 == 0xFF332211u32
+    assert terrain_abgr8_to_rgba8(widened.color_abgr8) == 0x112233FFu32
+    assert widened.light_block == 192u8 && widened.light_sky == 240u8
+    assert widened.chunk_draw_id == 77u8
+
+    // bind_program_terrain_mdi works cleanly under MockGlDispatch.
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        let prog: u32 = compile_program_uncached(mut g, VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_410)
+        assert prog != 0u32
+        bind_program_terrain_mdi(prog)
+        bind_program_terrain_mdi(0u32)
+        gl_api.GlDispatch.delete_program(prog)
+        destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+

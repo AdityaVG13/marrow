@@ -708,3 +708,1379 @@ pub fn MdiTerrainPipeline.destroy_gpu(mut p: MdiTerrainPipeline) needs { gl_api.
     mt_release_handles(mut p)
     p.stats.backend_used = .Disabled
 }
+
+// ---------------------------------------------------------------------------
+// Extended OpenGL capability bits (matching `packages/engine/sys/c/gl_dispatch.c`)
+// ---------------------------------------------------------------------------
+
+/// `gl_api.GlDispatch.caps_mask` bit `5`: `glDrawArraysInstancedBaseInstance` available.
+pub const MSYS_GL_CAP_BASE_INSTANCE: u32 = 1u32 << 5u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `6`: `glMapBufferRange` / `Flush` / `Unmap` available.
+pub const MSYS_GL_CAP_MAP_BUFFER_RANGE: u32 = 1u32 << 6u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `7`: `glDrawElementsIndirect` (GL 4.0+) available.
+pub const MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT: u32 = 1u32 << 7u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `8`: `glMultiDrawElementsIndirect` (GL 4.3+) available.
+pub const MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT: u32 = 1u32 << 8u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `9`: `GL_TEXTURE_2D_ARRAY` upload entry points available.
+pub const MSYS_GL_CAP_TEXTURE_2D_ARRAY: u32 = 1u32 << 9u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `10`: `glCopyBufferSubData` (GL 3.1+) available.
+pub const MSYS_GL_CAP_COPY_BUFFER_SUB_DATA: u32 = 1u32 << 10u32
+
+/// `gl_api.GlDispatch.caps_mask` bit `11`: `glDrawElementsBaseVertex` (GL 3.2+ / macOS 4.1) available.
+pub const MSYS_GL_CAP_DRAW_ELEMENTS_BASE_VERTEX: u32 = 1u32 << 11u32
+
+/// Exact byte size of one OpenGL `DrawElementsIndirectCommand` (`5 x 4 B = 20 B` little-endian).
+pub const MDI_ELEMENTS_COMMAND_BYTES: u64 = 20u64
+
+/// Exact byte size of one packed `TerrainVertex20` (`20 B`).
+pub const MDI_TERRAIN_VERTEX20_BYTES: u64 = 20u64
+
+/// Exact byte size of vanilla Minecraft `DefaultVertexFormat.BLOCK` (`32 B`).
+pub const VANILLA_BLOCK_VERTEX_BYTES: u64 = 32u64
+
+/// Maximum quads supported by a shared `u16` quad EBO (`16,383`, avoiding `0xFFFF` restart index).
+pub const SHARED_QUAD_EBO_MAX_QUADS_U16: u32 = 16_383u32
+
+/// Maximum quads supported by a shared `u32` quad EBO (`262,144` quads = `1,572,864` indices = `6 MiB`).
+pub const SHARED_QUAD_EBO_MAX_QUADS_U32: u32 = 262_144u32
+
+/// Default quad count for a shared `u32` quad EBO (`65,536` quads = `1.5 MiB` shared across all regions).
+pub const SHARED_QUAD_EBO_DEFAULT_QUADS: u32 = 65_536u32
+
+/// Total terrain render passes (`Solid`, `CutoutMipped`, `Cutout`, `Translucent`).
+pub const TERRAIN_RENDER_PASS_COUNT: u64 = 4u64
+
+/// `material_bits` mask for cardinal facing (`0..=5`) or `6` (`NORMAL_UNASSIGNED`).
+pub const TV20_MAT_FACE_MASK: u8 = 0x07u8
+
+/// `material_bits` bit `3`: enable alpha-test `discard` in the fragment shader.
+pub const TV20_MAT_CUTOUT: u8 = 1u8 << 3u8
+
+/// `material_bits` bit `4`: sample mipmapped atlas (`texture` with `u_MipBias`) vs `textureLod(..., 0.0)`.
+pub const TV20_MAT_MIPMAPPED: u8 = 1u8 << 4u8
+
+/// `material_bits` bit `5`: apply vanilla spherical/cylindrical linear fog.
+pub const TV20_MAT_FOG: u8 = 1u8 << 5u8
+
+/// `material_bits` shift for the 2-bit alpha cutoff preset (`bits 6..7`).
+pub const TV20_MAT_ALPHA_SHIFT: u8 = 6u8
+
+/// `material_bits` alpha preset `0`: `0.0` (solid).
+pub const TV20_MAT_ALPHA_NONE: u8 = 0u8 << 6u8
+
+/// `material_bits` alpha preset `1`: `0.1` (`cutout` low).
+pub const TV20_MAT_ALPHA_LOW: u8 = 1u8 << 6u8
+
+/// `material_bits` alpha preset `2`: `0.5` (`cutout_mipped` / `cutout` standard).
+pub const TV20_MAT_ALPHA_HALF: u8 = 2u8 << 6u8
+
+/// `material_bits` alpha preset `3`: `0.004` (`translucent`).
+pub const TV20_MAT_ALPHA_TINY: u8 = 3u8 << 6u8
+
+priv const MT_GL_ELEMENT_ARRAY_BUFFER: u32 = 0x8893u32
+priv const MT_GL_STATIC_DRAW: u32 = 0x88E4u32
+priv const MT_GL_TRIANGLES: u32 = 0x0004u32
+priv const MT_INT32_MAX_U32: u32 = 0x7FFF_FFFFu32
+priv const MT_EBO_CHUNK_BYTES: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// 4-Pass Terrain Render Pass (`Solid`, `CutoutMipped`, `Cutout`, `Translucent`)
+// ---------------------------------------------------------------------------
+
+/// Four-pass vanilla Minecraft terrain render layer classification.
+@derive(Copy, Eq)
+pub enum TerrainRenderPass {
+    /// Opaque solid pass (depth write on, blend off, mipmapped, front-to-back).
+    Solid,
+    /// Mipmapped alpha-tested cutout pass (e.g. leaves, grass side; cutoff `0.5`, front-to-back).
+    CutoutMipped,
+    /// Unmipped alpha-tested cutout pass (e.g. flowers, rails, glass panes; cutoff `0.1`, front-to-back).
+    Cutout,
+    /// Alpha-blended translucent pass (water, ice, stained glass; depth write off, back-to-front).
+    Translucent,
+}
+
+/// Converts `pass` to its dense index (`0..=3`).
+pub fn TerrainRenderPass.to_u8(pass: TerrainRenderPass) -> u8 {
+    match pass {
+        .Solid => 0u8,
+        .CutoutMipped => 1u8,
+        .Cutout => 2u8,
+        .Translucent => 3u8,
+    }
+}
+
+/// Decodes a dense index (`0..=3`) into `TerrainRenderPass`, or `.None` if out of range.
+pub fn TerrainRenderPass.from_u8(raw: u8) -> Option<TerrainRenderPass> {
+    if raw == 0u8 {
+        .Some(.Solid)
+    } else if raw == 1u8 {
+        .Some(.CutoutMipped)
+    } else if raw == 2u8 {
+        .Some(.Cutout)
+    } else if raw == 3u8 {
+        .Some(.Translucent)
+    } else {
+        .None
+    }
+}
+
+/// Maps a 4-pass `TerrainRenderPass` onto the 3-pass wire `MdiPass` (merging cutout passes).
+pub fn TerrainRenderPass.to_mdi_pass(pass: TerrainRenderPass) -> MdiPass {
+    match pass {
+        .Solid => .Solid,
+        .CutoutMipped => .Cutout,
+        .Cutout => .Cutout,
+        .Translucent => .Translucent,
+    }
+}
+
+/// Returns `true` when `pass` must render back-to-front (`.Translucent`).
+pub fn TerrainRenderPass.is_back_to_front(pass: TerrainRenderPass) -> bool {
+    pass == .Translucent
+}
+
+/// Returns the canonical alpha-test discard cutoff for `pass`.
+pub fn TerrainRenderPass.alpha_cutoff(pass: TerrainRenderPass) -> f32 {
+    match pass {
+        .Solid => TERRAIN_ALPHA_CUTOFF_SOLID,
+        .CutoutMipped => TERRAIN_ALPHA_CUTOFF_CUTOUT_MIPPED,
+        .Cutout => TERRAIN_ALPHA_CUTOFF_CUTOUT_LOW,
+        .Translucent => TERRAIN_ALPHA_CUTOFF_TRANSLUCENT,
+    }
+}
+
+/// Returns `true` when `pass` samples atlas mipmaps (`Solid`, `CutoutMipped`, `Translucent`).
+pub fn TerrainRenderPass.uses_mipmaps(pass: TerrainRenderPass) -> bool {
+    pass != .Cutout
+}
+
+/// Returns `true` when `pass` writes to the depth buffer (`Solid`, `CutoutMipped`, `Cutout`).
+pub fn TerrainRenderPass.depth_write(pass: TerrainRenderPass) -> bool {
+    pass != .Translucent
+}
+
+/// Returns `true` when `pass` enables alpha blending (`Translucent`).
+pub fn TerrainRenderPass.blend_enabled(pass: TerrainRenderPass) -> bool {
+    pass == .Translucent
+}
+
+// ---------------------------------------------------------------------------
+// Compact `20 B` `TerrainVertex20` and `32 B` `VanillaBlockVertex32`
+// ---------------------------------------------------------------------------
+
+/// Vanilla Minecraft `32 B` `DefaultVertexFormat.BLOCK` layout (`POSITION_COLOR_TEX_LIGHTMAP_NORMAL`).
+@repr(C)
+@derive(Copy)
+pub struct VanillaBlockVertex32 {
+    /// Section-local X position in blocks (`f32`).
+    pub x: f32,
+    /// Section-local Y position in blocks (`f32`).
+    pub y: f32,
+    /// Section-local Z position in blocks (`f32`).
+    pub z: f32,
+    /// Packed `ABGR8` vertex color (`0xAABBGGRR`, bytes `R, G, B, A` in memory).
+    pub color_abgr8: u32,
+    /// Atlas texture U coordinate in `[0.0, 1.0]`.
+    pub u: f32,
+    /// Atlas texture V coordinate in `[0.0, 1.0]`.
+    pub v: f32,
+    /// Block light coordinate (`0..=240`, i.e. `block_light << 4`).
+    pub uv2_block: u16,
+    /// Sky light coordinate (`0..=240`, i.e. `sky_light << 4`).
+    pub uv2_sky: u16,
+    /// Signed normalized normal X (`-127..=127`).
+    pub nx: i8,
+    /// Signed normalized normal Y (`-127..=127`).
+    pub ny: i8,
+    /// Signed normalized normal Z (`-127..=127`).
+    pub nz: i8,
+    /// Trailing alignment padding byte.
+    pub pad: u8,
+}
+
+/// Compact `20 B` Sodium-class terrain vertex (4-byte aligned, matching `MsysTerrainVertex20`,
+/// `VSH_TERRAIN_MDI_430`, and `VSH_TERRAIN_MDI_410`; 37.5% smaller than `32 B` vanilla).
+@repr(C)
+@derive(Copy, Eq)
+pub struct TerrainVertex20 {
+    /// Quantized X coordinate (`round((x + 8.0) * 2048.0)` in `0..=65535`, step `1/2048` block).
+    pub pos_x: u16,
+    /// Quantized Y coordinate (`round((y + 8.0) * 2048.0)` in `0..=65535`, step `1/2048` block).
+    pub pos_y: u16,
+    /// Quantized Z coordinate (`round((z + 8.0) * 2048.0)` in `0..=65535`, step `1/2048` block).
+    pub pos_z: u16,
+    /// Reserved alignment / sprite extension halfword (`0` by default).
+    pub pos_pad: u16,
+    /// Packed `ABGR8` vertex color (`0xAABBGGRR`, AO + cardinal shade + biome tint baked).
+    pub color_abgr8: u32,
+    /// Quantized normalized atlas U coordinate (`round(u * 65535.0)`).
+    pub uv_u: u16,
+    /// Quantized normalized atlas V coordinate (`round(v * 65535.0)`).
+    pub uv_v: u16,
+    /// Block light coordinate (`0..=240`, sampled as `(light_block + 8.0) / 256.0`).
+    pub light_block: u8,
+    /// Sky light coordinate (`0..=240`, sampled as `(light_sky + 8.0) / 256.0`).
+    pub light_sky: u8,
+    /// Packed material flags (`[alpha_mode:2 | fog:1 | mip:1 | cutout:1 | facing:3]`).
+    pub material_bits: u8,
+    /// Per-region section index (`0..=255`) into `u_RegionChunkOffsets[256]`.
+    pub chunk_draw_id: u8,
+}
+
+/// Converts canonical Marrow `0xRRGGBBAA` to little-endian `0xAABBGGRR` (`ABGR8`).
+pub fn terrain_rgba8_to_abgr8(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Converts little-endian `0xAABBGGRR` (`ABGR8`) to canonical Marrow `0xRRGGBBAA`.
+pub fn terrain_abgr8_to_rgba8(abgr: u32) -> u32 {
+    let r: u32 = abgr & 0xFFu32
+    let g: u32 = (abgr >> 8u32) & 0xFFu32
+    let b: u32 = (abgr >> 16u32) & 0xFFu32
+    let a: u32 = (abgr >> 24u32) & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+/// Computes vanilla Minecraft smooth ambient-occlusion level (`0..=3`) from three neighbor
+/// opacity flags (`0` = transparent, non-zero = opaque full cube).
+pub fn terrain_vanilla_ao_level(side1_opaque: u8, side2_opaque: u8, corner_opaque: u8) -> u8 {
+    let s1: u8 = if side1_opaque != 0u8 { 1u8 } else { 0u8 }
+    let s2: u8 = if side2_opaque != 0u8 { 1u8 } else { 0u8 }
+    if s1 != 0u8 && s2 != 0u8 {
+        return 0u8
+    }
+    let c: u8 = if corner_opaque != 0u8 { 1u8 } else { 0u8 }
+    3u8 - (s1 + s2 + c)
+}
+
+/// Maps vanilla ambient-occlusion level (`0..=3`) to its exact brightness multiplier
+/// (`0.4, 0.6, 0.8, 1.0`, matching `(1.0 + ao * 1.0 + (3 - ao) * 0.2) / 4.0`).
+pub fn terrain_vanilla_ao_f32(ao_level: u8) -> f32 {
+    if ao_level == 0u8 {
+        0.4f32
+    } else if ao_level == 1u8 {
+        0.6f32
+    } else if ao_level == 2u8 {
+        0.8f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Maps a canonical face index (`0..=6`) to its exact vanilla Overworld cardinal shade
+/// multiplier (`DOWN = 0.5`, `UP = 1.0`, `NORTH/SOUTH = 0.8`, `WEST/EAST = 0.6`, `UNASSIGNED = 1.0`).
+pub fn terrain_cardinal_shade_f32(face: u8) -> f32 {
+    chunk.baked_face_shade_f32(face)
+}
+
+priv fn mt_round_u8_f32(v: f32) -> u32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u32
+    }
+    if v >= 255.0f32 {
+        return 255u32
+    }
+    std.f32.floor(v + 0.5f32).to_u32()
+}
+
+/// Bakes biome tint (`0xRRGGBBAA`), cardinal face shade (`0.5/1.0/0.8/0.6`), and vanilla AO
+/// (`0.4/0.6/0.8/1.0`) into packed `ABGR8` (`0xAABBGGRR`), preserving alpha untouched.
+pub fn terrain_bake_color_abgr8(tint_rgba8: u32, face: u8, ao_level: u8) -> u32 {
+    let factor: f32 = terrain_cardinal_shade_f32(face) * terrain_vanilla_ao_f32(ao_level)
+    let r: u32 = mt_round_u8_f32(((tint_rgba8 >> 24u32) & 0xFFu32).to_f32() * factor)
+    let g: u32 = mt_round_u8_f32(((tint_rgba8 >> 16u32) & 0xFFu32).to_f32() * factor)
+    let b: u32 = mt_round_u8_f32(((tint_rgba8 >> 8u32) & 0xFFu32).to_f32() * factor)
+    let a: u32 = tint_rgba8 & 0xFFu32
+    (a << 24u32) | (b << 16u32) | (g << 8u32) | r
+}
+
+/// Packs `material_bits` from `facing` (`0..=6`) and `TV20_MAT_*` flag bits (`bits 3..7`).
+pub fn terrain_material_bits(facing: u8, flags: u8) -> u8 {
+    let f: u8 = if facing <= NORMAL_UNASSIGNED { facing } else { NORMAL_UNASSIGNED }
+    f | (flags & (0xFFu8 ^ TV20_MAT_FACE_MASK))
+}
+
+/// Builds canonical `material_bits` for `(facing, pass)` with fog enabled.
+pub fn terrain_material_bits_for_pass(facing: u8, pass: TerrainRenderPass) -> u8 {
+    let flags: u8 = match pass {
+        .Solid => TV20_MAT_MIPMAPPED | TV20_MAT_FOG | TV20_MAT_ALPHA_NONE,
+        .CutoutMipped => TV20_MAT_CUTOUT | TV20_MAT_MIPMAPPED | TV20_MAT_FOG | TV20_MAT_ALPHA_HALF,
+        .Cutout => TV20_MAT_CUTOUT | TV20_MAT_FOG | TV20_MAT_ALPHA_LOW,
+        .Translucent => TV20_MAT_MIPMAPPED | TV20_MAT_FOG | TV20_MAT_ALPHA_TINY,
+    }
+    terrain_material_bits(facing, flags)
+}
+
+/// Evaluates the exact vanilla `(uv2 + 8.0) / 256.0` lightmap texture coordinate for a
+/// `0..=240` block or sky light value (clamped to `[8/256, 248/256]`).
+pub fn terrain_lightmap_uv_from_u8(light_uv2: u8) -> f32 {
+    let v: f32 = std.num.min<u8>(light_uv2, 240u8).to_f32()
+    std.num.clamp<f32>(
+        (v + TERRAIN_LIGHTMAP_OFFSET) / TERRAIN_LIGHTMAP_SCALE,
+        8.0f32 / 256.0f32,
+        248.0f32 / 256.0f32,
+    )
+}
+
+/// Computes vanilla spherical (`1.7.10`) or cylindrical (`1.21.1`/`26.1.2`) fog distance
+/// for camera-relative position `(dx, dy, dz)`.
+pub fn terrain_fog_distance(dx: f32, dy: f32, dz: f32, fog_shape: i32) -> f32 {
+    if fog_shape == TERRAIN_FOG_SHAPE_CYLINDRICAL {
+        let xz: f32 = std.f32.sqrt(dx * dx + dz * dz)
+        let ay: f32 = std.f32.abs(dy)
+        if xz > ay { xz } else { ay }
+    } else {
+        std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+}
+
+/// Computes guarded vanilla linear fog factor in `[0.0, 1.0]` scaled by `fog_alpha`.
+pub fn terrain_fog_factor(dist: f32, fog_start: f32, fog_end: f32, fog_alpha: f32) -> f32 {
+    let span: f32 = fog_end - fog_start
+    if !(span > 0.0f32) || !std.f32.is_finite(dist) {
+        return 0.0f32
+    }
+    let f: f32 = std.num.clamp<f32>((dist - fog_start) / span, 0.0f32, 1.0f32)
+    f * std.num.clamp<f32>(fog_alpha, 0.0f32, 1.0f32)
+}
+
+priv fn mt_quantize_pos_u16(p: f32) -> u16 {
+    if !std.f32.is_finite(p) {
+        return 0u16
+    }
+    let shifted: f32 = (p - TV20_POS_ORIGIN) * TV20_POS_SCALE
+    if shifted <= 0.0f32 {
+        return 0u16
+    }
+    if shifted >= 65535.0f32 {
+        return 65535u16
+    }
+    std.f32.floor(shifted + 0.5f32).to_u16()
+}
+
+priv fn mt_quantize_uv_u16(c: f32) -> u16 {
+    if !std.f32.is_finite(c) || c <= 0.0f32 {
+        return 0u16
+    }
+    if c >= 1.0f32 {
+        return 65535u16
+    }
+    std.f32.floor(c * 65535.0f32 + 0.5f32).to_u16()
+}
+
+/// Packs section-local floats and attributes into a `20 B` `TerrainVertex20`.
+pub fn terrain_vertex20_pack(
+    x: f32,
+    y: f32,
+    z: f32,
+    color_abgr8: u32,
+    u: f32,
+    v: f32,
+    light_block: u8,
+    light_sky: u8,
+    material_bits: u8,
+    chunk_draw_id: u8,
+) -> TerrainVertex20 {
+    TerrainVertex20 {
+        pos_x: mt_quantize_pos_u16(x),
+        pos_y: mt_quantize_pos_u16(y),
+        pos_z: mt_quantize_pos_u16(z),
+        pos_pad: 0u16,
+        color_abgr8: color_abgr8,
+        uv_u: mt_quantize_uv_u16(u),
+        uv_v: mt_quantize_uv_u16(v),
+        light_block: std.num.min<u8>(light_block, 240u8),
+        light_sky: std.num.min<u8>(light_sky, 240u8),
+        material_bits: material_bits,
+        chunk_draw_id: chunk_draw_id,
+    }
+}
+
+/// Converts a `32 B` `VanillaBlockVertex32` into a `20 B` `TerrainVertex20`.
+pub fn terrain_vertex20_from_vanilla(
+    v: VanillaBlockVertex32,
+    material_bits: u8,
+    chunk_draw_id: u8,
+) -> TerrainVertex20 {
+    let lb: u8 = std.num.min<u16>(v.uv2_block, 240u16).to_u8()
+    let ls: u8 = std.num.min<u16>(v.uv2_sky, 240u16).to_u8()
+    terrain_vertex20_pack(
+        v.x,
+        v.y,
+        v.z,
+        v.color_abgr8,
+        v.u,
+        v.v,
+        lb,
+        ls,
+        material_bits,
+        chunk_draw_id,
+    )
+}
+
+/// Losslessly widens a `16 B` `chunk.TerrainVertex` (`Q10.6` coords, `0..60` 4-corner light
+/// sums, `0xRRGGBBAA`) into a `20 B` `TerrainVertex20` (`Q5.11` coords, `0..240` light, `ABGR8`).
+pub fn terrain_vertex20_from_baked(v: chunk.TerrainVertex, material_flags: u8) -> TerrainVertex20 {
+    let pos: (i16, i16, i16) = chunk.terrain_vertex_pos(v)
+    let bx: u16 = std.num.clamp<i32>(pos.0.to_i32() + 512i32, 0i32, 2047i32).to_u16() << 5u16
+    let by: u16 = std.num.clamp<i32>(pos.1.to_i32() + 512i32, 0i32, 2047i32).to_u16() << 5u16
+    let bz: u16 = std.num.clamp<i32>(pos.2.to_i32() + 512i32, 0i32, 2047i32).to_u16() << 5u16
+    let sums: (u8, u8) = chunk.terrain_vertex_light_sum(v)
+    let lb: u8 = std.num.min<u8>(sums.0, 60u8) << 2u8
+    let ls: u8 = std.num.min<u8>(sums.1, 60u8) << 2u8
+    let face: u8 = chunk.terrain_vertex_normal_face(v)
+    let sec_id: u8 = (chunk.terrain_vertex_section_id(v) & 0xFFu16).to_u8()
+    TerrainVertex20 {
+        pos_x: bx,
+        pos_y: by,
+        pos_z: bz,
+        pos_pad: 0u16,
+        color_abgr8: terrain_rgba8_to_abgr8(v.color_rgba8),
+        uv_u: v.u,
+        uv_v: v.v,
+        light_block: lb,
+        light_sky: ls,
+        material_bits: terrain_material_bits(face, material_flags),
+        chunk_draw_id: sec_id,
+    }
+}
+
+/// Decodes section-local `(x, y, z)` in blocks from `v`, matching `VSH_TERRAIN_MDI_*`.
+pub fn terrain_vertex20_decode_pos(v: TerrainVertex20) -> (f32, f32, f32) {
+    (
+        v.pos_x.to_f32() * TV20_POS_INV_SCALE + TV20_POS_ORIGIN,
+        v.pos_y.to_f32() * TV20_POS_INV_SCALE + TV20_POS_ORIGIN,
+        v.pos_z.to_f32() * TV20_POS_INV_SCALE + TV20_POS_ORIGIN,
+    )
+}
+
+/// Decodes normalized atlas `(u, v)` in `[0.0, 1.0]` from `v`.
+pub fn terrain_vertex20_decode_uv(v: TerrainVertex20) -> (f32, f32) {
+    (v.uv_u.to_f32() / 65535.0f32, v.uv_v.to_f32() / 65535.0f32)
+}
+
+/// Decodes `(r, g, b, a)` in `[0.0, 1.0]` from `v.color_abgr8`.
+pub fn terrain_vertex20_decode_color(v: TerrainVertex20) -> (f32, f32, f32, f32) {
+    let c: u32 = v.color_abgr8
+    (
+        (c & 0xFFu32).to_f32() / 255.0f32,
+        ((c >> 8u32) & 0xFFu32).to_f32() / 255.0f32,
+        ((c >> 16u32) & 0xFFu32).to_f32() / 255.0f32,
+        ((c >> 24u32) & 0xFFu32).to_f32() / 255.0f32,
+    )
+}
+
+/// Serializes one `20 B` `TerrainVertex20` into `out[off .. off + 20]` in little-endian order.
+pub fn terrain_vertex20_write_le(v: TerrainVertex20, mut out: [u8], off: u64) -> bool {
+    if off > out.len() || out.len() - off < MDI_TERRAIN_VERTEX20_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut out, off + 0u64, v.pos_x)
+    wire.put_u16_le(mut out, off + 2u64, v.pos_y)
+    wire.put_u16_le(mut out, off + 4u64, v.pos_z)
+    wire.put_u16_le(mut out, off + 6u64, v.pos_pad)
+    wire.put_u32_le(mut out, off + 8u64, v.color_abgr8)
+    wire.put_u16_le(mut out, off + 12u64, v.uv_u)
+    wire.put_u16_le(mut out, off + 14u64, v.uv_v)
+    out[off + 16u64] = v.light_block
+    out[off + 17u64] = v.light_sky
+    out[off + 18u64] = v.material_bits
+    out[off + 19u64] = v.chunk_draw_id
+    true
+}
+
+/// Deserializes one `20 B` `TerrainVertex20` from `data[off .. off + 20]` in little-endian order.
+pub fn terrain_vertex20_read_le(data: [u8], off: u64) -> Option<TerrainVertex20> {
+    if off > data.len() || data.len() - off < MDI_TERRAIN_VERTEX20_BYTES {
+        return .None
+    }
+    .Some(TerrainVertex20 {
+        pos_x: wire.get_u16_le(data, off + 0u64),
+        pos_y: wire.get_u16_le(data, off + 2u64),
+        pos_z: wire.get_u16_le(data, off + 4u64),
+        pos_pad: wire.get_u16_le(data, off + 6u64),
+        color_abgr8: wire.get_u32_le(data, off + 8u64),
+        uv_u: wire.get_u16_le(data, off + 12u64),
+        uv_v: wire.get_u16_le(data, off + 14u64),
+        light_block: data[off + 16u64],
+        light_sky: data[off + 17u64],
+        material_bits: data[off + 18u64],
+        chunk_draw_id: data[off + 19u64],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared Indexed Quad EBO (`0, 1, 2, 0, 2, 3` repeated, shared across all regions)
+// ---------------------------------------------------------------------------
+
+/// Returns the exact byte size of a `u16` shared quad EBO covering `quad_count` quads (`quad_count * 12`).
+pub fn shared_quad_ebo_bytes_u16(quad_count: u32) -> u64 {
+    quad_count.to_u64() * 12u64
+}
+
+/// Returns the exact byte size of a `u32` shared quad EBO covering `quad_count` quads (`quad_count * 24`).
+pub fn shared_quad_ebo_bytes_u32(quad_count: u32) -> u64 {
+    quad_count.to_u64() * 24u64
+}
+
+/// Fills `out[0 .. quad_count * 6]` with repeated CCW quad indices `0, 1, 2, 0, 2, 3` (`u16`).
+/// Returns total indices written, or `0` if `quad_count > SHARED_QUAD_EBO_MAX_QUADS_U16` or undersized.
+pub fn fill_shared_quad_indices_u16(quad_count: u32, mut out: [u16]) -> u64 {
+    if quad_count == 0u32 || quad_count > SHARED_QUAD_EBO_MAX_QUADS_U16 {
+        return 0u64
+    }
+    let need: u64 = quad_count.to_u64() * 6u64
+    if out.len() < need {
+        return 0u64
+    }
+    let q: u32 = 0u32
+    while q < quad_count {
+        let bv: u16 = (q * 4u32).to_u16()
+        let dst: u64 = q.to_u64() * 6u64
+        out[dst + 0u64] = bv
+        out[dst + 1u64] = bv + 1u16
+        out[dst + 2u64] = bv + 2u16
+        out[dst + 3u64] = bv
+        out[dst + 4u64] = bv + 2u16
+        out[dst + 5u64] = bv + 3u16
+        q += 1u32
+    }
+    need
+}
+
+/// Fills `out[0 .. quad_count * 6]` with repeated CCW quad indices `0, 1, 2, 0, 2, 3` (`u32`).
+/// Returns total indices written, or `0` if `quad_count > SHARED_QUAD_EBO_MAX_QUADS_U32` or undersized.
+pub fn fill_shared_quad_indices_u32(quad_count: u32, mut out: [u32]) -> u64 {
+    if quad_count == 0u32 || quad_count > SHARED_QUAD_EBO_MAX_QUADS_U32 {
+        return 0u64
+    }
+    let need: u64 = quad_count.to_u64() * 6u64
+    if out.len() < need {
+        return 0u64
+    }
+    let q: u32 = 0u32
+    while q < quad_count {
+        let bv: u32 = q * 4u32
+        let dst: u64 = q.to_u64() * 6u64
+        out[dst + 0u64] = bv
+        out[dst + 1u64] = bv + 1u32
+        out[dst + 2u64] = bv + 2u32
+        out[dst + 3u64] = bv
+        out[dst + 4u64] = bv + 2u32
+        out[dst + 5u64] = bv + 3u32
+        q += 1u32
+    }
+    need
+}
+
+priv fn mt_fill_quad_bytes_u16_range(start_quad: u32, count: u32, mut out: [u8]) -> u64 {
+    let i: u32 = 0u32
+    while i < count {
+        let bv: u16 = ((start_quad + i) * 4u32).to_u16()
+        let off: u64 = i.to_u64() * 12u64
+        wire.put_u16_le(mut out, off + 0u64, bv)
+        wire.put_u16_le(mut out, off + 2u64, bv + 1u16)
+        wire.put_u16_le(mut out, off + 4u64, bv + 2u16)
+        wire.put_u16_le(mut out, off + 6u64, bv)
+        wire.put_u16_le(mut out, off + 8u64, bv + 2u16)
+        wire.put_u16_le(mut out, off + 10u64, bv + 3u16)
+        i += 1u32
+    }
+    count.to_u64() * 12u64
+}
+
+priv fn mt_fill_quad_bytes_u32_range(start_quad: u32, count: u32, mut out: [u8]) -> u64 {
+    let i: u32 = 0u32
+    while i < count {
+        let bv: u32 = (start_quad + i) * 4u32
+        let off: u64 = i.to_u64() * 24u64
+        wire.put_u32_le(mut out, off + 0u64, bv)
+        wire.put_u32_le(mut out, off + 4u64, bv + 1u32)
+        wire.put_u32_le(mut out, off + 8u64, bv + 2u32)
+        wire.put_u32_le(mut out, off + 12u64, bv)
+        wire.put_u32_le(mut out, off + 16u64, bv + 2u32)
+        wire.put_u32_le(mut out, off + 20u64, bv + 3u32)
+        i += 1u32
+    }
+    count.to_u64() * 24u64
+}
+
+/// Fills `out[0 .. quad_count * 12]` with little-endian `u16` quad indices `0, 1, 2, 0, 2, 3`.
+/// Returns bytes written, or `0` on invalid count or undersized buffer.
+pub fn fill_shared_quad_indices_u16_le(quad_count: u32, mut out: [u8]) -> u64 {
+    if quad_count == 0u32 || quad_count > SHARED_QUAD_EBO_MAX_QUADS_U16 {
+        return 0u64
+    }
+    let need: u64 = shared_quad_ebo_bytes_u16(quad_count)
+    if out.len() < need {
+        return 0u64
+    }
+    mt_fill_quad_bytes_u16_range(0u32, quad_count, mut out)
+}
+
+/// Fills `out[0 .. quad_count * 24]` with little-endian `u32` quad indices `0, 1, 2, 0, 2, 3`.
+/// Returns bytes written, or `0` on invalid count or undersized buffer.
+pub fn fill_shared_quad_indices_u32_le(quad_count: u32, mut out: [u8]) -> u64 {
+    if quad_count == 0u32 || quad_count > SHARED_QUAD_EBO_MAX_QUADS_U32 {
+        return 0u64
+    }
+    let need: u64 = shared_quad_ebo_bytes_u32(quad_count)
+    if out.len() < need {
+        return 0u64
+    }
+    mt_fill_quad_bytes_u32_range(0u32, quad_count, mut out)
+}
+
+/// Single shared immutable `GL_ELEMENT_ARRAY_BUFFER` holding `0, 1, 2, 0, 2, 3` repeated for
+/// up to `quad_count` quads and reused across all `8x4x8` terrain regions (cutting per-region
+/// index storage to zero and cutting vertex count from 6 to 4 per quad = 33.3% savings).
+@derive(Copy, Eq)
+pub struct SharedQuadEbo {
+    /// OpenGL `GL_ELEMENT_ARRAY_BUFFER` handle (`0` when uninitialized).
+    pub buf: u32,
+    /// Number of quads covered by `buf` (`index_count = quad_count * 6`).
+    pub quad_count: u32,
+    /// Bytes per index (`2` for `GL_UNSIGNED_SHORT`, `4` for `GL_UNSIGNED_INT`).
+    pub index_bytes: u32,
+    /// Total allocated size in bytes.
+    pub byte_size: u64,
+}
+
+/// Returns an uninitialized `SharedQuadEbo`.
+pub fn SharedQuadEbo.new() -> SharedQuadEbo {
+    SharedQuadEbo { buf: 0u32, quad_count: 0u32, index_bytes: 0u32, byte_size: 0u64 }
+}
+
+/// Allocates and uploads a shared quad EBO for `quad_count` quads (`index_bytes` must be `2`
+/// or `4`) using a `4 KiB` stack staging buffer (zero heap allocations). Replaces any prior EBO.
+pub fn SharedQuadEbo.init_gpu(
+    mut ebo: SharedQuadEbo,
+    quad_count: u32,
+    index_bytes: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    SharedQuadEbo.destroy_gpu(mut ebo)
+    if quad_count == 0u32 || (index_bytes != 2u32 && index_bytes != 4u32) {
+        return false
+    }
+    if index_bytes == 2u32 && quad_count > SHARED_QUAD_EBO_MAX_QUADS_U16 {
+        return false
+    }
+    if index_bytes == 4u32 && quad_count > SHARED_QUAD_EBO_MAX_QUADS_U32 {
+        return false
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    if gl_api.GlDispatch.vendor_info(mut probe) < 0i32 {
+        return false
+    }
+    let total_bytes: u64 = if index_bytes == 2u32 {
+        shared_quad_ebo_bytes_u16(quad_count)
+    } else {
+        shared_quad_ebo_bytes_u32(quad_count)
+    }
+    let buf: u32 = gl_api.GlDispatch.create_buffer(total_bytes, MT_GL_STATIC_DRAW)
+    if buf == 0u32 {
+        return false
+    }
+    let stride: u64 = if index_bytes == 2u32 { 12u64 } else { 24u64 }
+    let chunk_quads: u32 = (MT_EBO_CHUNK_BYTES / stride).to_u32()
+    let scratch: [u8; 4096] = [0u8; 4096]
+    gl_api.GlDispatch.save_state()
+    let q: u32 = 0u32
+    while q < quad_count {
+        let take: u32 = std.num.min<u32>(chunk_quads, quad_count - q)
+        let bytes: u64 = if index_bytes == 2u32 {
+            mt_fill_quad_bytes_u16_range(q, take, mut scratch)
+        } else {
+            mt_fill_quad_bytes_u32_range(q, take, mut scratch)
+        }
+        gl_api.GlDispatch.update_buffer(
+            buf,
+            MT_GL_ELEMENT_ARRAY_BUFFER,
+            q.to_u64() * stride,
+            scratch[0u64..bytes],
+        )
+        q += take
+    }
+    gl_api.GlDispatch.restore_state()
+    ebo.buf = buf
+    ebo.quad_count = quad_count
+    ebo.index_bytes = index_bytes
+    ebo.byte_size = total_bytes
+    true
+}
+
+/// Deletes the shared quad EBO handle if allocated. Safe to call repeatedly.
+pub fn SharedQuadEbo.destroy_gpu(mut ebo: SharedQuadEbo) needs { gl_api.GlDispatch } {
+    if ebo.buf != 0u32 {
+        gl_api.GlDispatch.delete_buffer(ebo.buf)
+        ebo.buf = 0u32
+    }
+    ebo.quad_count = 0u32
+    ebo.index_bytes = 0u32
+    ebo.byte_size = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// `20 B` `DrawElementsIndirectCommand` and Zero-Alloc `MdiCommandEncoder`
+// ---------------------------------------------------------------------------
+
+/// Tightly packed `20 B` OpenGL `DrawElementsIndirectCommand` for `glMultiDrawElementsIndirect`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct DrawElementsIndirectCommand {
+    /// Number of indices to draw (`quad_count * 6`).
+    pub count: u32,
+    /// Number of instances to draw (`1`).
+    pub instance_count: u32,
+    /// Starting index offset inside the bound EBO (`0` when using `SharedQuadEbo`).
+    pub first_index: u32,
+    /// Signed base vertex added to each fetched element index.
+    pub base_vertex: i32,
+    /// Base instance ID (carries `chunk_draw_id` `0..=255` for `gl_BaseInstanceARB`).
+    pub base_instance: u32,
+}
+
+/// Serializes one `20 B` `DrawElementsIndirectCommand` into `out[off .. off + 20]` (little-endian).
+pub fn encode_mdi_elements_cmd_le(
+    cmd: DrawElementsIndirectCommand,
+    mut out: [u8],
+    off: u64,
+) -> bool {
+    if off > out.len() || out.len() - off < MDI_ELEMENTS_COMMAND_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, off + 0u64, cmd.count)
+    wire.put_u32_le(mut out, off + 4u64, cmd.instance_count)
+    wire.put_u32_le(mut out, off + 8u64, cmd.first_index)
+    wire.put_i32_le(mut out, off + 12u64, cmd.base_vertex)
+    wire.put_u32_le(mut out, off + 16u64, cmd.base_instance)
+    true
+}
+
+/// Deserializes one `20 B` `DrawElementsIndirectCommand` from `data[off .. off + 20]`.
+pub fn decode_mdi_elements_cmd_le(
+    data: [u8],
+    off: u64,
+) -> Option<DrawElementsIndirectCommand> {
+    if off > data.len() || data.len() - off < MDI_ELEMENTS_COMMAND_BYTES {
+        return .None
+    }
+    .Some(DrawElementsIndirectCommand {
+        count: wire.get_u32_le(data, off + 0u64),
+        instance_count: wire.get_u32_le(data, off + 4u64),
+        first_index: wire.get_u32_le(data, off + 8u64),
+        base_vertex: wire.get_i32_le(data, off + 12u64),
+        base_instance: wire.get_u32_le(data, off + 16u64),
+    })
+}
+
+/// Validates packed `20 B` `DrawElementsIndirectCommand` stream framing in `O(1)`.
+pub fn validate_mdi_elements_cmd_stream(cmds_20b: [u8], draw_count: i32) -> bool {
+    if draw_count < 0i32 || (cmds_20b.len() % MDI_ELEMENTS_COMMAND_BYTES) != 0u64 {
+        return false
+    }
+    draw_count.to_u64() <= cmds_20b.len() / MDI_ELEMENTS_COMMAND_BYTES
+}
+
+/// Command ordering policy for `MdiCommandEncoder.encode`.
+@derive(Copy, Eq)
+pub enum MdiSortMode {
+    /// Separates the 4 passes, orders regions/sections front-to-back for opaque/cutout (early-Z)
+    /// and back-to-front for translucent, and groups opaque draws by facing inside each region.
+    PassDistanceFacing,
+    /// Orders strictly ascending by `(region_id, render_pass, facing, section_slot)`.
+    RegionPassFacing,
+}
+
+/// One non-empty `(section, render_pass, facing)` draw bucket submitted to `MdiCommandEncoder`.
+@derive(Copy, Eq)
+pub struct MdiSectionBucketInput {
+    /// Owning `8x4x8` region identifier (`0..=4095`).
+    pub region_id: u32,
+    /// Section slot inside the owning region (`0..=255`, written to `base_instance`).
+    pub section_slot: u8,
+    /// Dense `TerrainRenderPass` index (`0..=3`).
+    pub render_pass: u8,
+    /// Facing bucket index (`0..=6`, `NORMAL_*`).
+    pub facing: u8,
+    /// Starting index inside the EBO (`0` when using `SharedQuadEbo`).
+    pub first_index: u32,
+    /// Quad count in this bucket (`count = quad_count * 6`).
+    pub quad_count: u32,
+    /// Signed base vertex inside the region VBO.
+    pub base_vertex: i32,
+    /// Monotonic `u32` squared-distance sort key for the owning region (from `dist_sq_sort_key_u32`).
+    pub region_dist_key: u32,
+    /// Monotonic `u32` squared-distance sort key for this section (from `dist_sq_sort_key_u32`).
+    pub section_dist_key: u32,
+}
+
+/// One contiguous `(region_id, render_pass)` multi-draw batch issued in a single
+/// `glMultiDrawElementsIndirect` (or `glMultiDrawElementsBaseVertex`) call.
+@derive(Copy, Eq)
+pub struct MdiDrawBatch {
+    /// Owning `8x4x8` region identifier.
+    pub region_id: u32,
+    /// Dense `TerrainRenderPass` index (`0..=3`).
+    pub render_pass: u8,
+    /// First command index inside `MdiCommandEncoder`.
+    pub first_cmd: u32,
+    /// Number of contiguous `20 B` commands in this batch.
+    pub cmd_count: u32,
+    /// Byte offset `first_cmd * 20` inside `MdiCommandEncoder.commands_bytes`.
+    pub byte_offset: u64,
+    /// Total quads covered by this batch.
+    pub quad_count: u64,
+}
+
+/// Returns an empty `MdiDrawBatch`.
+pub fn MdiDrawBatch.empty() -> MdiDrawBatch {
+    MdiDrawBatch {
+        region_id: 0u32,
+        render_pass: 0u8,
+        first_cmd: 0u32,
+        cmd_count: 0u32,
+        byte_offset: 0u64,
+        quad_count: 0u64,
+    }
+}
+
+/// Per-frame culling, batching, and VRAM telemetry emitted by `MdiCommandEncoder.encode`.
+@derive(Copy, Eq)
+pub struct MdiFrameStats {
+    /// Total coarse `8x4x8` regions tested against the frustum.
+    pub regions_tested: u32,
+    /// Coarse `8x4x8` regions completely rejected by the frustum.
+    pub regions_culled: u32,
+    /// Total occupied sections accounted for.
+    pub sections_tested: u32,
+    /// Occupied sections rejected by frustum culling.
+    pub sections_frustum_culled: u32,
+    /// Occupied sections rejected by cave-graph BFS occlusion culling.
+    pub sections_graph_culled: u32,
+    /// Cardinal faces eliminated by normal-slab backface culling.
+    pub faces_backface_culled: u32,
+    /// Total `glMultiDrawElementsIndirect` calls (`1` per non-empty `(region, pass)` batch).
+    pub draw_calls_mdi: u32,
+    /// Total individual `glDrawElementsBaseVertex` draws (equal to `commands_emitted`).
+    pub draw_calls_base_vertex: u32,
+    /// Total packed `20 B` `DrawElementsIndirectCommand` entries emitted (after coalescing).
+    pub commands_emitted: u32,
+    /// Number of adjacent contiguous commands merged with their predecessor.
+    pub commands_coalesced: u32,
+    /// Total quads submitted across all batches.
+    pub quads_submitted: u64,
+    /// Live VRAM bytes used across active region arenas.
+    pub vram_used_bytes: u64,
+    /// Total allocated VRAM capacity bytes across active region arenas.
+    pub vram_capacity_bytes: u64,
+}
+
+/// Returns zero-initialized `MdiFrameStats`.
+pub fn MdiFrameStats.new() -> MdiFrameStats {
+    MdiFrameStats {
+        regions_tested: 0u32,
+        regions_culled: 0u32,
+        sections_tested: 0u32,
+        sections_frustum_culled: 0u32,
+        sections_graph_culled: 0u32,
+        faces_backface_culled: 0u32,
+        draw_calls_mdi: 0u32,
+        draw_calls_base_vertex: 0u32,
+        commands_emitted: 0u32,
+        commands_coalesced: 0u32,
+        quads_submitted: 0u64,
+        vram_used_bytes: 0u64,
+        vram_capacity_bytes: 0u64,
+    }
+}
+
+/// Reusable zero-allocation encoder producing tightly packed `20 B` `DrawElementsIndirectCommand`
+/// streams (GL 4.3+ MDI) and parallel `glMultiDrawElementsBaseVertex` arrays (macOS GL 4.1 Core),
+/// grouped into per-`(region_id, render_pass)` `MdiDrawBatch` slices.
+pub struct MdiCommandEncoder {
+    /// Maximum command entries supported without heap allocation.
+    pub max_cmds: u64,
+    /// Maximum `(region, pass)` batches supported without heap allocation.
+    pub max_batches: u64,
+    /// Index stride in bytes (`2` for `u16` or `4` for `u32`, used for `first_index_bytes`).
+    pub index_bytes: u32,
+    /// Maximum quads allowed in a single coalesced shared-EBO draw (`SHARED_QUAD_EBO_DEFAULT_QUADS`).
+    pub max_shared_quads: u32,
+    /// Number of valid `20 B` commands in the most recent `encode`.
+    pub cmd_count: u32,
+    /// Number of valid `MdiDrawBatch` records in the most recent `encode`.
+    pub batch_count: u32,
+    /// Tightly packed `20 B` little-endian `DrawElementsIndirectCommand` output buffer.
+    pub commands_bytes: Vec<u8>,
+    /// Parallel `GLsizei` index counts for `glMultiDrawElementsBaseVertex`.
+    pub counts: Vec<i32>,
+    /// Parallel EBO byte offsets for `glMultiDrawElementsBaseVertex`.
+    pub first_index_bytes: Vec<u64>,
+    /// Parallel `GLint` base vertex offsets for `glMultiDrawElementsBaseVertex`.
+    pub base_vertices: Vec<i32>,
+    /// Parallel `baseInstance` (`chunk_draw_id`) values per emitted command.
+    pub base_instances: Vec<u32>,
+    /// Parallel `region_id` per emitted command.
+    pub cmd_region_ids: Vec<u32>,
+    /// Parallel `render_pass` (`0..=3`) per emitted command.
+    pub cmd_passes: Vec<u8>,
+    /// Parallel `facing` (`0..=6`) per emitted command.
+    pub cmd_facings: Vec<u8>,
+    /// Contiguous per-`(region_id, render_pass)` multi-draw batches.
+    pub batches: Vec<MdiDrawBatch>,
+    /// Starting batch index for each of the 4 passes (`PassDistanceFacing` CSR offset).
+    pub pass_batch_start: [u32; 4],
+    /// Number of batches belonging to each of the 4 passes (`0..=3`).
+    pub pass_batch_count: [u32; 4],
+    /// Per-frame telemetry from the most recent `encode`.
+    pub stats: MdiFrameStats,
+    /// Scratch sort keys for `prim.sort_key_idx_soa`.
+    priv sort_keys: Vec<u64>,
+    /// Scratch input indices for `prim.sort_key_idx_soa`.
+    priv sort_idxs: Vec<u32>,
+}
+
+/// Allocates a reusable `MdiCommandEncoder` with pre-filled SoA buffers for up to `max_cmds`
+/// commands and `max_batches` batches. Defaults to `4 B` (`u32`) indices.
+pub fn MdiCommandEncoder.with_capacity(max_cmds: u64, max_batches: u64) -> MdiCommandEncoder {
+    MdiCommandEncoder {
+        max_cmds: max_cmds,
+        max_batches: max_batches,
+        index_bytes: 4u32,
+        max_shared_quads: SHARED_QUAD_EBO_DEFAULT_QUADS,
+        cmd_count: 0u32,
+        batch_count: 0u32,
+        commands_bytes: Vec.filled<u8>(max_cmds * MDI_ELEMENTS_COMMAND_BYTES, 0u8),
+        counts: Vec.filled<i32>(max_cmds, 0i32),
+        first_index_bytes: Vec.filled<u64>(max_cmds, 0u64),
+        base_vertices: Vec.filled<i32>(max_cmds, 0i32),
+        base_instances: Vec.filled<u32>(max_cmds, 0u32),
+        cmd_region_ids: Vec.filled<u32>(max_cmds, 0u32),
+        cmd_passes: Vec.filled<u8>(max_cmds, 0u8),
+        cmd_facings: Vec.filled<u8>(max_cmds, 0u8),
+        batches: Vec.filled<MdiDrawBatch>(max_batches, MdiDrawBatch.empty()),
+        pass_batch_start: [0u32; 4],
+        pass_batch_count: [0u32; 4],
+        stats: MdiFrameStats.new(),
+        sort_keys: Vec.filled<u64>(max_cmds, 0u64),
+        sort_idxs: Vec.filled<u32>(max_cmds, 0u32),
+    }
+}
+
+priv fn mt_bucket_sort_key(inp: MdiSectionBucketInput, mode: MdiSortMode) -> u64 {
+    let pass: u64 = (inp.render_pass & 3u8).to_u64()
+    let rid: u64 = (inp.region_id & 0x0FFFu32).to_u64()
+    let face: u64 = (inp.facing & 7u8).to_u64()
+    let slot: u64 = inp.section_slot.to_u64()
+    match mode {
+        .RegionPassFacing => {
+            (rid << 52u64) | (pass << 50u64) | (face << 47u64) | (slot << 39u64)
+                | (inp.section_dist_key.to_u64() & 0x7F_FFFF_FFFFu64)
+        },
+        .PassDistanceFacing => {
+            if pass == 3u64 {
+                let r_inv: u64 = ((inp.region_dist_key ^ 0xFFFF_FFFFu32) >> 8u32).to_u64()
+                let s_inv: u64 = ((inp.section_dist_key ^ 0xFFFF_FFFFu32) >> 9u32).to_u64()
+                (pass << 62u64) | (r_inv << 38u64) | (rid << 26u64) | (s_inv << 3u64) | face
+            } else {
+                let r_ord: u64 = (inp.region_dist_key >> 8u32).to_u64()
+                let s_ord: u64 = (inp.section_dist_key >> 9u32).to_u64()
+                (pass << 62u64) | (r_ord << 38u64) | (rid << 26u64) | (face << 23u64) | s_ord
+            }
+        },
+    }
+}
+
+/// Sorts, coalesces, and encodes `inputs` into tightly packed `20 B`
+/// `DrawElementsIndirectCommand` bytes and parallel `glMultiDrawElementsBaseVertex` slices.
+///
+/// Drops invalid inputs (`quad_count == 0`, `render_pass >= 4`, `facing >= 7`, or count overflow).
+/// Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MdiCommandEncoder.encode(
+    mut enc: MdiCommandEncoder,
+    inputs: [MdiSectionBucketInput],
+    mode: MdiSortMode,
+    cull_stats: CullStats,
+    vram_used_bytes: u64,
+    vram_capacity_bytes: u64,
+) -> MdiFrameStats {
+    enc.cmd_count = 0u32
+    enc.batch_count = 0u32
+    enc.pass_batch_start = [0u32; 4]
+    enc.pass_batch_count = [0u32; 4]
+
+    let st: MdiFrameStats = MdiFrameStats {
+        regions_tested: cull_stats.regions_tested,
+        regions_culled: cull_stats.regions_culled,
+        sections_tested: cull_stats.sections_tested,
+        sections_frustum_culled: cull_stats.sections_frustum_culled,
+        sections_graph_culled: cull_stats.sections_graph_culled,
+        faces_backface_culled: cull_stats.faces_backface_culled,
+        draw_calls_mdi: 0u32,
+        draw_calls_base_vertex: 0u32,
+        commands_emitted: 0u32,
+        commands_coalesced: 0u32,
+        quads_submitted: 0u64,
+        vram_used_bytes: vram_used_bytes,
+        vram_capacity_bytes: vram_capacity_bytes,
+    }
+
+    let valid: u64 = 0u64
+    let i: u64 = 0u64
+    let n_in: u64 = inputs.len()
+    let max_quads_i32: u32 = MT_INT32_MAX_U32 / 6u32
+    while i < n_in && valid < enc.max_cmds {
+        let inp: MdiSectionBucketInput = inputs[i]
+        if inp.quad_count > 0u32
+            && inp.quad_count <= max_quads_i32
+            && inp.render_pass < 4u8
+            && inp.facing < NORMAL_BUCKET_COUNT
+        {
+            enc.sort_keys[valid] = mt_bucket_sort_key(inp, mode)
+            enc.sort_idxs[valid] = i.to_u32()
+            valid += 1u64
+        }
+        i += 1u64
+    }
+
+    if valid > 1u64 {
+        prim.sort_key_idx_soa(
+            mut enc.sort_keys.view_of_mut(),
+            mut enc.sort_idxs.view_of_mut(),
+            valid,
+        )
+    }
+
+    let idx_stride: u64 = if enc.index_bytes == 2u32 { 2u64 } else { 4u64 }
+    let have_batch: bool = false
+    let cur_batch_rid: u32 = 0u32
+    let cur_batch_pass: u8 = 0u8
+    let cur_batch_start: u32 = 0u32
+    let cur_batch_quads: u64 = 0u64
+
+    let have_prev: bool = false
+    let prev_rid: u32 = 0u32
+    let prev_pass: u8 = 0u8
+    let prev_face: u8 = 0u8
+    let prev_slot: u8 = 0u8
+    let prev_first_idx: u32 = 0u32
+    let prev_base_v: i32 = 0i32
+    let prev_quads: u32 = 0u32
+
+    let k: u64 = 0u64
+    while k < valid {
+        let inp: MdiSectionBucketInput = inputs[enc.sort_idxs[k].to_u64()]
+        let can_merge: bool = have_prev
+            && inp.region_id == prev_rid
+            && inp.render_pass == prev_pass
+            && inp.facing == prev_face
+            && inp.section_slot == prev_slot
+            && prev_first_idx == 0u32
+            && inp.first_index == 0u32
+            && prev_quads <= enc.max_shared_quads
+            && inp.quad_count <= enc.max_shared_quads - prev_quads
+            && prev_base_v.to_i64() + prev_quads.to_i64() * 4i64 == inp.base_vertex.to_i64()
+
+        if can_merge {
+            let new_quads: u32 = prev_quads + inp.quad_count
+            let new_count: u32 = new_quads * 6u32
+            let last_ci: u64 = (enc.cmd_count - 1u32).to_u64()
+            let cmd: DrawElementsIndirectCommand = DrawElementsIndirectCommand {
+                count: new_count,
+                instance_count: 1u32,
+                first_index: 0u32,
+                base_vertex: prev_base_v,
+                base_instance: prev_slot.to_u32(),
+            }
+            let _ = encode_mdi_elements_cmd_le(
+                cmd,
+                mut enc.commands_bytes.view_of_mut(),
+                last_ci * MDI_ELEMENTS_COMMAND_BYTES,
+            )
+            enc.counts[last_ci] = new_count.to_i32()
+            prev_quads = new_quads
+            cur_batch_quads = std.u64.saturating_add(cur_batch_quads, inp.quad_count.to_u64())
+            st.commands_coalesced += 1u32
+            st.quads_submitted = std.u64.saturating_add(st.quads_submitted, inp.quad_count.to_u64())
+            k += 1u64
+            continue
+        }
+
+        if have_batch && (inp.region_id != cur_batch_rid || inp.render_pass != cur_batch_pass) {
+            let bi: u64 = enc.batch_count.to_u64()
+            if bi >= enc.max_batches {
+                have_batch = false
+                break
+            }
+            enc.batches[bi] = MdiDrawBatch {
+                region_id: cur_batch_rid,
+                render_pass: cur_batch_pass,
+                first_cmd: cur_batch_start,
+                cmd_count: enc.cmd_count - cur_batch_start,
+                byte_offset: cur_batch_start.to_u64() * MDI_ELEMENTS_COMMAND_BYTES,
+                quad_count: cur_batch_quads,
+            }
+            enc.batch_count += 1u32
+            have_batch = false
+        }
+        if !have_batch {
+            if enc.batch_count.to_u64() >= enc.max_batches {
+                break
+            }
+            have_batch = true
+            cur_batch_rid = inp.region_id
+            cur_batch_pass = inp.render_pass
+            cur_batch_start = enc.cmd_count
+            cur_batch_quads = 0u64
+        }
+
+        let ci: u64 = enc.cmd_count.to_u64()
+        let idx_count: u32 = inp.quad_count * 6u32
+        let cmd: DrawElementsIndirectCommand = DrawElementsIndirectCommand {
+            count: idx_count,
+            instance_count: 1u32,
+            first_index: inp.first_index,
+            base_vertex: inp.base_vertex,
+            base_instance: inp.section_slot.to_u32(),
+        }
+        let _ = encode_mdi_elements_cmd_le(
+            cmd,
+            mut enc.commands_bytes.view_of_mut(),
+            ci * MDI_ELEMENTS_COMMAND_BYTES,
+        )
+        enc.counts[ci] = idx_count.to_i32()
+        enc.first_index_bytes[ci] = inp.first_index.to_u64() * idx_stride
+        enc.base_vertices[ci] = inp.base_vertex
+        enc.base_instances[ci] = inp.section_slot.to_u32()
+        enc.cmd_region_ids[ci] = inp.region_id
+        enc.cmd_passes[ci] = inp.render_pass
+        enc.cmd_facings[ci] = inp.facing
+        enc.cmd_count += 1u32
+
+        cur_batch_quads = std.u64.saturating_add(cur_batch_quads, inp.quad_count.to_u64())
+        st.quads_submitted = std.u64.saturating_add(st.quads_submitted, inp.quad_count.to_u64())
+
+        have_prev = true
+        prev_rid = inp.region_id
+        prev_pass = inp.render_pass
+        prev_face = inp.facing
+        prev_slot = inp.section_slot
+        prev_first_idx = inp.first_index
+        prev_base_v = inp.base_vertex
+        prev_quads = inp.quad_count
+        k += 1u64
+    }
+
+    if have_batch && enc.batch_count.to_u64() < enc.max_batches && enc.cmd_count > cur_batch_start {
+        let bi: u64 = enc.batch_count.to_u64()
+        enc.batches[bi] = MdiDrawBatch {
+            region_id: cur_batch_rid,
+            render_pass: cur_batch_pass,
+            first_cmd: cur_batch_start,
+            cmd_count: enc.cmd_count - cur_batch_start,
+            byte_offset: cur_batch_start.to_u64() * MDI_ELEMENTS_COMMAND_BYTES,
+            quad_count: cur_batch_quads,
+        }
+        enc.batch_count += 1u32
+    }
+
+    let seen_pass: [bool; 4] = [false; 4]
+    let bi2: u64 = 0u64
+    let bn: u64 = enc.batch_count.to_u64()
+    while bi2 < bn {
+        let p: u64 = enc.batches[bi2].render_pass.to_u64()
+        if !seen_pass[p] {
+            seen_pass[p] = true
+            enc.pass_batch_start[p] = bi2.to_u32()
+        }
+        enc.pass_batch_count[p] += 1u32
+        bi2 += 1u64
+    }
+
+    st.draw_calls_mdi = enc.batch_count
+    st.draw_calls_base_vertex = enc.cmd_count
+    st.commands_emitted = enc.cmd_count
+    enc.stats = st
+    st
+}
+
+/// Returns the `(first_batch, batch_count)` range inside `enc.batches` for `pass`.
+pub fn MdiCommandEncoder.pass_batch_range(
+    enc: MdiCommandEncoder,
+    pass: TerrainRenderPass,
+) -> (u32, u32) {
+    let p: u64 = TerrainRenderPass.to_u8(pass).to_u64()
+    (enc.pass_batch_start[p], enc.pass_batch_count[p])
+}
+
+/// Returns the active byte slice of packed `20 B` `DrawElementsIndirectCommand` records.
+pub fn MdiCommandEncoder.active_command_bytes(enc: MdiCommandEncoder) -> [u8] {
+    enc.commands_bytes.view_of()[0u64..(enc.cmd_count.to_u64() * MDI_ELEMENTS_COMMAND_BYTES)]
+}
+
+/// Submits a single `MdiDrawBatch` (`batch_idx`) via `MdiTerrainPipeline.submit_elements_pass`
+/// (`glMultiDrawElementsBaseVertex`, macOS GL 4.1 Core & desktop `u32` EBO path).
+pub fn MdiCommandEncoder.submit_base_vertex_batch_gpu(
+    enc: MdiCommandEncoder,
+    batch_idx: u32,
+    vao: u32,
+    ebo: u32,
+    mut pipeline: MdiTerrainPipeline,
+) -> i32 needs { gl_api.GlDispatch } {
+    let bi: u64 = batch_idx.to_u64()
+    if bi >= enc.batch_count.to_u64() || enc.index_bytes != 4u32 {
+        return 0i32
+    }
+    let batch: MdiDrawBatch = enc.batches[bi]
+    if batch.cmd_count == 0u32 || batch.cmd_count > MT_INT32_MAX_U32 {
+        return 0i32
+    }
+    let lo: u64 = batch.first_cmd.to_u64()
+    let hi: u64 = lo + batch.cmd_count.to_u64()
+    MdiTerrainPipeline.submit_elements_pass(
+        mut pipeline,
+        vao,
+        ebo,
+        MT_GL_TRIANGLES,
+        enc.counts.view_of()[lo..hi],
+        enc.first_index_bytes.view_of()[lo..hi],
+        enc.base_vertices.view_of()[lo..hi],
+        batch.cmd_count.to_i32(),
+    )
+}
+
+/// Uploads the entire active packed `20 B` `DrawElementsIndirectCommand` stream to
+/// `indirect_buf` (`GL_DRAW_INDIRECT_BUFFER`) at `offset_bytes`. Returns total bytes uploaded.
+pub fn MdiCommandEncoder.upload_indirect_bytes_gpu(
+    enc: MdiCommandEncoder,
+    indirect_buf: u32,
+    offset_bytes: u64,
+) -> u64 needs { gl_api.GlDispatch } {
+    if indirect_buf == 0u32 || enc.cmd_count == 0u32 {
+        return 0u64
+    }
+    let bytes: u64 = enc.cmd_count.to_u64() * MDI_ELEMENTS_COMMAND_BYTES
+    gl_api.GlDispatch.update_buffer(
+        indirect_buf,
+        MT_GL_DRAW_INDIRECT_BUFFER,
+        offset_bytes,
+        enc.commands_bytes.view_of()[0u64..bytes],
+    )
+    bytes
+}
+
+/// Runs the full zero-allocation per-frame visibility cull (`CaveGraphCuller.cull`), emits
+/// bucket inputs for every surviving `(section, pass, facing)` using SoA section metadata
+/// (layout `section_idx * 28 + pass * 7 + facing`), and encodes the sorted `20 B` indirect
+/// command stream in `enc`.
+///
+/// Designed for `4,096+` sections (`RD=12`) with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn build_mdi_terrain_frame(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch_inputs: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis_masks: [u64],
+    section_flags: [u8],
+    bypass_indices: [u32],
+    sec_region_ids: [u32],
+    sec_slots: [u8],
+    sec_region_dist_keys: [u32],
+    sec_dist_keys: [u32],
+    bucket_quad_counts: [u32],
+    bucket_base_verts: [i32],
+    bucket_first_indices: [u32],
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    vram_used_bytes: u64,
+    vram_capacity_bytes: u64,
+) -> MdiFrameStats {
+    let total_sec: u64 = CullGridBounds.section_count(grid)
+    if total_sec == 0u64
+        || total_sec > std.u64.MAX / 28u64
+        || sec_region_ids.len() < total_sec
+        || sec_slots.len() < total_sec
+        || sec_region_dist_keys.len() < total_sec
+        || sec_dist_keys.len() < total_sec
+        || bucket_quad_counts.len() < total_sec * 28u64
+        || bucket_base_verts.len() < total_sec * 28u64
+        || bucket_first_indices.len() < total_sec * 28u64
+    {
+        return MdiFrameStats.new()
+    }
+    let cs: CullStats = CaveGraphCuller.cull(
+        mut culler,
+        grid,
+        vis_masks,
+        section_flags,
+        bypass_indices,
+        frustum,
+        cam_x,
+        cam_y,
+        cam_z,
+    )
+    let out_n: u64 = 0u64
+    let out_cap: u64 = scratch_inputs.len()
+    let vn: u64 = culler.visible_count.to_u64()
+    let vi: u64 = 0u64
+    while vi < vn && out_n < out_cap {
+        let sidx: u64 = culler.out_visible_indices[vi].to_u64()
+        let fmask: u8 = culler.out_visible_face_masks[vi]
+        let rid: u32 = sec_region_ids[sidx]
+        let slot: u8 = sec_slots[sidx]
+        let rdist: u32 = sec_region_dist_keys[sidx]
+        let sdist: u32 = sec_dist_keys[sidx]
+        let base_b: u64 = sidx * 28u64
+        let pass: u8 = 0u8
+        while pass < 4u8 && out_n < out_cap {
+            let p_base: u64 = base_b + pass.to_u64() * 7u64
+            let face: u8 = 0u8
+            while face < 7u8 && out_n < out_cap {
+                if (fmask & (1u8 << face)) != 0u8 {
+                    let bi: u64 = p_base + face.to_u64()
+                    let qc: u32 = bucket_quad_counts[bi]
+                    if qc > 0u32 {
+                        scratch_inputs[out_n] = MdiSectionBucketInput {
+                            region_id: rid,
+                            section_slot: slot,
+                            render_pass: pass,
+                            facing: face,
+                            first_index: bucket_first_indices[bi],
+                            quad_count: qc,
+                            base_vertex: bucket_base_verts[bi],
+                            region_dist_key: rdist,
+                            section_dist_key: sdist,
+                        }
+                        out_n += 1u64
+                    }
+                }
+                face += 1u8
+            }
+            pass += 1u8
+        }
+        vi += 1u64
+    }
+    MdiCommandEncoder.encode(
+        mut enc,
+        scratch_inputs[0u64..out_n],
+        .PassDistanceFacing,
+        cs,
+        vram_used_bytes,
+        vram_capacity_bytes,
+    )
+}

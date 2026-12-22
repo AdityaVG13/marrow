@@ -567,3 +567,442 @@ test "MockGlDispatch: MdiTerrainPipeline GL 3.3/4.1 Core, minimal fallback, unin
     assert gl_api.mock_gl_is_clean(s_un)
     gl_api.mock_gl_close(move s_un)
 }
+
+priv fn mt_v2_neg_z_frustum(z_far: f32) -> math.Frustum {
+    let proj: math.M4 = math.m4_perspective(1.2217305f32, 1.7777778f32, 0.1f32, z_far)
+    let view: math.M4 = math.m4_look_at(
+        math.v3(0.0f32, 0.0f32, 0.0f32),
+        math.v3(0.0f32, 0.0f32, -1.0f32),
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+    )
+    math.frustum_from_vp(math.m4_mul(proj, view))
+}
+
+priv fn mt_v2_contains_u32(xs: [u32], len: u32, want: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = len.to_u64()
+    while i < n {
+        if xs[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "DrawElementsIndirectCommand 20 B encode/decode, TerrainRenderPass, and SharedQuadEbo u16/u32" {
+    assert MDI_ELEMENTS_COMMAND_BYTES == 20u64
+    assert TerrainRenderPass.Solid.to_u8() == 0u8
+    assert TerrainRenderPass.CutoutMipped.to_u8() == 1u8
+    assert TerrainRenderPass.Cutout.to_u8() == 2u8
+    assert TerrainRenderPass.Translucent.to_u8() == 3u8
+    assert TerrainRenderPass.from_u8(4u8) is .None
+    assert !TerrainRenderPass.Solid.is_back_to_front()
+    assert TerrainRenderPass.Translucent.is_back_to_front()
+    assert TerrainRenderPass.CutoutMipped.uses_mipmaps()
+    assert !TerrainRenderPass.Cutout.uses_mipmaps()
+    assert TerrainRenderPass.Cutout.depth_write()
+    assert !TerrainRenderPass.Translucent.depth_write()
+    assert TerrainRenderPass.Translucent.blend_enabled()
+    assert !TerrainRenderPass.Solid.blend_enabled()
+
+    let cmd: DrawElementsIndirectCommand = DrawElementsIndirectCommand {
+        count: 600u32,
+        instance_count: 1u32,
+        first_index: 0u32,
+        base_vertex: 1280i32,
+        base_instance: 42u32,
+    }
+    let buf: [u8; 40] = [0u8; 40]
+    assert encode_mdi_elements_cmd_le(cmd, mut buf, 20u64)
+    assert !encode_mdi_elements_cmd_le(cmd, mut buf, 21u64)
+    assert decode_mdi_elements_cmd_le(buf, 20u64) == .Some(cmd)
+    assert decode_mdi_elements_cmd_le(buf, 21u64) is .None
+    assert validate_mdi_elements_cmd_stream(buf, 2i32)
+    assert !validate_mdi_elements_cmd_stream(buf, 3i32)
+    assert !validate_mdi_elements_cmd_stream(buf, -1i32)
+
+    let idx16: [u16; 12] = [0u16; 12]
+    assert fill_shared_quad_indices_u16(2u32, mut idx16) == 12u64
+    assert idx16[0] == 0u16 && idx16[1] == 1u16 && idx16[2] == 2u16
+    assert idx16[3] == 0u16 && idx16[4] == 2u16 && idx16[5] == 3u16
+    assert idx16[6] == 4u16 && idx16[7] == 5u16 && idx16[8] == 6u16
+    assert idx16[9] == 4u16 && idx16[10] == 6u16 && idx16[11] == 7u16
+
+    let idx32: [u32; 12] = [0u32; 12]
+    assert fill_shared_quad_indices_u32(2u32, mut idx32) == 12u64
+    assert idx32[0] == 0u32 && idx32[5] == 3u32 && idx32[6] == 4u32 && idx32[11] == 7u32
+
+    let raw32: [u8; 48] = [0u8; 48]
+    assert fill_shared_quad_indices_u32_le(2u32, mut raw32) == 48u64
+    assert wire.get_u32_le(raw32, 0u64) == 0u32
+    assert wire.get_u32_le(raw32, 20u64) == 3u32
+    assert wire.get_u32_le(raw32, 24u64) == 4u32
+    assert wire.get_u32_le(raw32, 44u64) == 7u32
+
+    let raw16: [u8; 24] = [0u8; 24]
+    assert fill_shared_quad_indices_u16_le(2u32, mut raw16) == 24u64
+    assert wire.get_u16_le(raw16, 22u64) == 7u16
+
+    assert shared_quad_ebo_bytes_u16(16_383u32) == 196_596u64
+    assert shared_quad_ebo_bytes_u32(65_536u32) == 1_572_864u64
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let ebo: SharedQuadEbo = SharedQuadEbo.new()
+        assert ebo.init_gpu(500u32, 4u32)
+        assert ebo.buf != 0u32 && ebo.byte_size == 12_000u64 && ebo.index_bytes == 4u32
+        assert mt_t_count_tag(s, .SaveState) == mt_t_count_tag(s, .RestoreState)
+        assert ebo.init_gpu(1000u32, 2u32)
+        assert ebo.byte_size == 12_000u64 && ebo.index_bytes == 2u32
+        assert !ebo.init_gpu(0u32, 4u32)
+        assert !ebo.init_gpu(10u32, 3u32)
+        ebo.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "CaveGraph 36-bit visibility bitmask, 2-level frustum, backface cull, monotonic BFS, and beacon bypass" {
+    let vox: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    assert cave_vis_build_from_opacity(vox.view_of()) == CAVE_VIS_ALL
+    let i: u64 = 0u64
+    while i < 200u64 {
+        vox[i] = 1u8
+        i += 1u64
+    }
+    assert cave_vis_build_from_opacity(vox.view_of()) == CAVE_VIS_ALL
+
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        vox[k] = 0u8
+        k += 1u64
+    }
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let x: u32 = 0u32
+        while x < 16u32 {
+            vox[((y << 8u32) | (8u32 << 4u32) | x).to_u64()] = 1u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let wall_mask: u64 = cave_vis_build_from_opacity(vox.view_of())
+    assert !cave_vis_can_see(wall_mask, NORMAL_NEG_Z, NORMAL_POS_Z)
+    assert !cave_vis_can_see(wall_mask, NORMAL_POS_Z, NORMAL_NEG_Z)
+    assert cave_vis_can_see(wall_mask, NORMAL_NEG_Z, NORMAL_POS_Y)
+    assert cave_vis_can_see(wall_mask, NORMAL_POS_Y, NORMAL_NEG_Z)
+
+    vox[((8u32 << 8u32) | (8u32 << 4u32) | 8u32).to_u64()] = 0u8
+    let hole_mask: u64 = cave_vis_build_from_opacity(vox.view_of())
+    assert cave_vis_can_see(hole_mask, NORMAL_NEG_Z, NORMAL_POS_Z)
+    assert cave_vis_can_see(hole_mask, NORMAL_POS_Z, NORMAL_NEG_Z)
+
+    let solid_vox: Vec<u8> = Vec.filled<u8>(4096u64, 1u8)
+    assert cave_vis_build_from_opacity(solid_vox.view_of()) == CAVE_VIS_NONE
+
+    let dm: u8 = section_normal_visible_mask(5i32, 3i32, -4i32, 8.0f64, 8.0f64, 8.0f64)
+    assert (dm & NORMAL_BIT_UNASSIGNED) != 0u8
+    assert std.u64.popcount((dm & 0x3Fu8).to_u64()) == 3u64
+    let im: u8 = section_normal_visible_mask(0i32, 0i32, 0i32, 8.0f64, 8.0f64, 8.0f64)
+    assert im == NORMAL_ALL_MASK
+    assert section_normal_visible_mask(5i32, 3i32, -4i32, std.f64.NAN, std.f64.NAN, std.f64.NAN) == NORMAL_ALL_MASK
+    assert std.u64.popcount((section_normal_visible_mask_by_sec(5i32, 3i32, -4i32, 0i32, 0i32, 0i32) & 0x3Fu8).to_u64()) == 3u64
+
+    let fr: math.Frustum = mt_v2_neg_z_frustum(512.0f32)
+    assert region_frustum_classify(fr, 0i32, 0i32, 1i32, 0.0f64, 0.0f64, 0.0f64) == FRUSTUM_OUTSIDE
+    assert region_in_frustum(fr, 0i32, 0i32, -1i32, 0.0f64, 0.0f64, 0.0f64)
+    assert region_frustum_classify(frustum_open_all(), 10i32, 0i32, -5i32, 10_000_000.0f64, 64.0f64, 0.0f64) == FRUSTUM_INSIDE
+
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, -3i32, 1u32, 1u32, 4u32)
+    let vis: [u64; 4] = [CAVE_VIS_ALL, CAVE_VIS_ALL, CAVE_VIS_NONE, CAVE_VIS_ALL]
+    let flags: [u8; 4] = [
+        SEC_FLAG_OCCUPIED | SEC_FLAG_HAS_BEACON,
+        SEC_FLAG_OCCUPIED,
+        SEC_FLAG_OCCUPIED,
+        SEC_FLAG_OCCUPIED,
+    ]
+    let bypass: [u32; 1] = [0u32]
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(16u64, 8u64)
+    let st: CullStats = culler.cull(grid, vis, flags, bypass, fr, 8.0f64, 8.0f64, 8.0f64)
+    assert mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 3u32)
+    assert mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 2u32)
+    assert !mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 1u32)
+    assert mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 0u32)
+    assert st.sections_bypassed == 1u32
+    assert st.sections_graph_culled == 1u32
+    assert st.sections_visible + st.sections_frustum_culled + st.sections_graph_culled == st.sections_tested
+
+    // Monotonic BFS: 2x1x3 U-shaped tunnel (0,0) -> +Z (0,1) -> +Z (0,2) -> +X (1,2) -> -Z (1,1).
+    // (1,0) is opaque so (1,1) is only reachable by reversing along Z (+Z then -Z), which is forbidden.
+    let mgrid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 2u32, 1u32, 3u32)
+    let mvis: [u64; 6] = [
+        CAVE_VIS_ALL,
+        CAVE_VIS_NONE,
+        cave_vis_set(0u64, NORMAL_NEG_Z, NORMAL_POS_Z),
+        CAVE_VIS_ALL,
+        cave_vis_set(0u64, NORMAL_NEG_Z, NORMAL_POS_X),
+        cave_vis_set(0u64, NORMAL_NEG_X, NORMAL_NEG_Z),
+    ]
+    let mflags: [u8; 6] = [SEC_FLAG_OCCUPIED; 6]
+    let empty_bp: [u32; 0] = []
+    let st_mono: CullStats = culler.cull(mgrid, mvis, mflags, empty_bp, frustum_open_all(), 8.0f64, 8.0f64, 8.0f64)
+    assert mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 5u32)
+    assert !mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 3u32)
+    assert st_mono.sections_visible == 5u32 && st_mono.sections_graph_culled == 1u32
+
+    // Camera outside grid (above y=32) looking down-ish still seeds top boundary.
+    let st_out: CullStats = culler.cull(grid, vis, flags, empty_bp, frustum_open_all(), 8.0f64, 64.0f64, 8.0f64)
+    assert st_out.sections_visible == 4u32
+
+    // Camera inside an opaque section still exits into immediate neighbor.
+    let vis_op_cam: [u64; 4] = [CAVE_VIS_ALL, CAVE_VIS_ALL, CAVE_VIS_NONE, CAVE_VIS_NONE]
+    let st_op: CullStats = culler.cull(grid, vis_op_cam, flags, empty_bp, fr, 8.0f64, 8.0f64, 8.0f64)
+    assert mt_v2_contains_u32(culler.out_visible_indices.view_of(), culler.visible_count, 2u32)
+    assert st_op.sections_visible >= 2u32
+}
+
+test "TranslucentSubCellSorter skips stationary frames and radix-sorts back-to-front on boundary cross" {
+    let quads: [chunk.TranslucentQuad; 4] = [
+        chunk.TranslucentQuad { cx: 1.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 0u32 },
+        chunk.TranslucentQuad { cx: 15.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 4u32 },
+        chunk.TranslucentQuad { cx: 6.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 8u32 },
+        chunk.TranslucentQuad { cx: 11.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 12u32 },
+    ]
+    let out: [u32; 24] = [0u32; 24]
+    let sorter: TranslucentSubCellSorter = TranslucentSubCellSorter.with_capacity(64u64)
+    let key: SubCellKey = SubCellKey.invalid()
+
+    let r1: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 0.5f64, 0.5f64, 0.5f64, mut out)
+    assert r1.0 && r1.1 == 24u64 && sorter.sort_count == 1u64
+    assert out[0] == 4u32 && out[6] == 12u32 && out[12] == 8u32 && out[18] == 0u32
+
+    let r2: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 3.75f64, 2.0f64, 1.5f64, mut out)
+    assert !r2.0 && r2.1 == 0u64 && sorter.sort_count == 1u64 && sorter.cache_hits == 1u64
+    assert !subcell_needs_resort(key, 0i32, 0i32, 0i32, 1.0f64, 1.0f64, 1.0f64)
+
+    let r3: (bool, u64) = sorter.sort_section_if_needed(mut key, quads, 0i32, 0i32, 0i32, 15.5f64, 0.5f64, 0.5f64, mut out)
+    assert r3.0 && r3.1 == 24u64 && sorter.sort_count == 2u64
+    assert out[0] == 0u32 && out[6] == 8u32 && out[12] == 12u32 && out[18] == 4u32
+}
+
+test "MdiCommandEncoder separates 4 passes, orders early-Z vs translucent, coalesces, and submits via MockGlDispatch" {
+    let inputs: [MdiSectionBucketInput; 5] = [
+        MdiSectionBucketInput {
+            region_id: 2u32, section_slot: 1u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 10u32, base_vertex: 0i32,
+            region_dist_key: 1000u32 << 8u32, section_dist_key: 1000u32 << 9u32,
+        },
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 4u32, base_vertex: 0i32,
+            region_dist_key: 100u32 << 8u32, section_dist_key: 100u32 << 9u32,
+        },
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 0u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 6u32, base_vertex: 16i32,
+            region_dist_key: 100u32 << 8u32, section_dist_key: 100u32 << 9u32,
+        },
+        MdiSectionBucketInput {
+            region_id: 1u32, section_slot: 0u8, render_pass: 3u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 5u32, base_vertex: 100i32,
+            region_dist_key: 100u32 << 8u32, section_dist_key: 100u32 << 9u32,
+        },
+        MdiSectionBucketInput {
+            region_id: 2u32, section_slot: 1u8, render_pass: 3u8, facing: NORMAL_POS_Y,
+            first_index: 0u32, quad_count: 8u32, base_vertex: 200i32,
+            region_dist_key: 1000u32 << 8u32, section_dist_key: 1000u32 << 9u32,
+        },
+    ]
+    let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(32u64, 16u64)
+    let st: MdiFrameStats = enc.encode(inputs, .PassDistanceFacing, CullStats.new(), 4096u64, 65536u64)
+    assert st.commands_coalesced == 1u32
+    assert st.commands_emitted == 4u32
+    assert st.draw_calls_mdi == 4u32
+    assert st.quads_submitted == 33u64
+    assert st.vram_used_bytes == 4096u64 && st.vram_capacity_bytes == 65536u64
+
+    let sr: (u32, u32) = enc.pass_batch_range(.Solid)
+    assert sr.0 == 0u32 && sr.1 == 2u32
+    assert enc.batches[0].region_id == 1u32 && enc.batches[0].quad_count == 10u64
+    assert enc.batches[1].region_id == 2u32 && enc.batches[1].quad_count == 10u64
+
+    let tr: (u32, u32) = enc.pass_batch_range(.Translucent)
+    assert tr.0 == 2u32 && tr.1 == 2u32
+    assert enc.batches[2].region_id == 2u32 && enc.batches[3].region_id == 1u32
+
+    let c0: DrawElementsIndirectCommand = match decode_mdi_elements_cmd_le(enc.active_command_bytes(), 0u64) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert c0.count == 60u32 && c0.base_vertex == 0i32 && c0.base_instance == 0u32
+
+    let s = gl_api.mock_gl_with_caps(MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX | MSYS_GL_CAP_MDI | MSYS_GL_CAP_SYNC_OBJECTS)
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: MdiTerrainPipeline = MdiTerrainPipeline.new()
+        assert p.init_gpu(64u32)
+        assert enc.submit_base_vertex_batch_gpu(0u32, 1u32, 2u32, mut p) == 1i32
+        assert enc.upload_indirect_bytes_gpu(p.indirect_buf, 0u64) == 80u64
+        p.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    let st_r: MdiFrameStats = enc.encode(inputs, .RegionPassFacing, CullStats.new(), 0u64, 0u64)
+    assert st_r.commands_emitted == 4u32
+    assert enc.cmd_region_ids[0] == 1u32 && enc.cmd_passes[0] == 0u8
+    assert enc.cmd_region_ids[1] == 1u32 && enc.cmd_passes[1] == 3u8
+    assert enc.cmd_region_ids[2] == 2u32 && enc.cmd_passes[2] == 0u8
+    assert enc.cmd_region_ids[3] == 2u32 && enc.cmd_passes[3] == 3u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mt_v2_4096_frame_probe(
+    mut culler: CaveGraphCuller,
+    mut enc: MdiCommandEncoder,
+    mut scratch: [MdiSectionBucketInput],
+    grid: CullGridBounds,
+    vis: [u64],
+    flags: [u8],
+    bypass: [u32],
+    rids: [u32],
+    slots: [u8],
+    rdists: [u32],
+    sdists: [u32],
+    bquads: [u32],
+    bbverts: [i32],
+    bfidx: [u32],
+    fr: math.Frustum,
+) -> MdiFrameStats {
+    build_mdi_terrain_frame(
+        mut culler,
+        mut enc,
+        mut scratch,
+        grid,
+        vis,
+        flags,
+        bypass,
+        rids,
+        slots,
+        rdists,
+        sdists,
+        bquads,
+        bbverts,
+        bfidx,
+        fr,
+        256.0f64,
+        48.0f64,
+        256.0f64,
+        2_097_152u64,
+        4_194_304u64,
+    )
+}
+
+test "4,096-section (RD=12) synthetic world visibility + MDI encode runs in zero heap allocs and <= 40 draw calls" {
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 32u32, 4u32, 32u32)
+    let n: u64 = 4096u64
+    let vis: Vec<u64> = Vec.filled<u64>(n, CAVE_VIS_ALL)
+    let flags: Vec<u8> = Vec.filled<u8>(n, SEC_FLAG_OCCUPIED)
+    let rids: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let slots: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let rdists: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let sdists: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let bquads: Vec<u32> = Vec.filled<u32>(n * 28u64, 0u32)
+    let bbverts: Vec<i32> = Vec.filled<i32>(n * 28u64, 0i32)
+    let bfidx: Vec<u32> = Vec.filled<u32>(n * 28u64, 0u32)
+
+    let cam_x: f64 = 256.0f64
+    let cam_y: f64 = 48.0f64
+    let cam_z: f64 = 256.0f64
+
+    let ly: u32 = 0u32
+    while ly < 4u32 {
+        let lz: u32 = 0u32
+        while lz < 32u32 {
+            let lx: u32 = 0u32
+            while lx < 32u32 {
+                let idx: u64 = ((ly * 32u32 + lz) * 32u32 + lx).to_u64()
+                let rx: u32 = lx >> 3u32
+                let rz: u32 = lz >> 3u32
+                rids[idx] = (rz << 2u32) | rx
+                slots[idx] = (((ly & 3u32) << 6u32) | ((lz & 7u32) << 3u32) | (lx & 7u32)).to_u8()
+                let rdx: f32 = ((rx * 128u32 + 64u32).to_f64() - cam_x).to_f32()
+                let rdy: f32 = (32.0f64 - cam_y).to_f32()
+                let rdz: f32 = ((rz * 128u32 + 64u32).to_f64() - cam_z).to_f32()
+                rdists[idx] = dist_sq_sort_key_u32(camera_dist_sq_rel(rdx, rdy, rdz))
+                let sdx: f32 = ((lx * 16u32 + 8u32).to_f64() - cam_x).to_f32()
+                let sdy: f32 = ((ly * 16u32 + 8u32).to_f64() - cam_y).to_f32()
+                let sdz: f32 = ((lz * 16u32 + 8u32).to_f64() - cam_z).to_f32()
+                sdists[idx] = dist_sq_sort_key_u32(camera_dist_sq_rel(sdx, sdy, sdz))
+                if ly == 1u32 {
+                    vis[idx] = CAVE_VIS_NONE
+                }
+                let base_b: u64 = idx * 28u64
+                let f: u64 = 0u64
+                while f < 6u64 {
+                    bquads[base_b + f] = 64u32
+                    bbverts[base_b + f] = (f * 256u64).to_i32()
+                    f += 1u64
+                }
+                if ly == 2u32 {
+                    bquads[base_b + 7u64 + 6u64] = 16u32
+                    bquads[base_b + 14u64 + 6u64] = 8u32
+                    if (lx & 1u32) == 0u32 {
+                        bquads[base_b + 21u64 + 1u64] = 32u32
+                    }
+                }
+                lx += 1u32
+            }
+            lz += 1u32
+        }
+        ly += 1u32
+    }
+
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(n, 32u64)
+    let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(n * 10u64, 128u64)
+    let empty_inp: MdiSectionBucketInput = MdiSectionBucketInput {
+        region_id: 0u32, section_slot: 0u8, render_pass: 0u8, facing: 0u8,
+        first_index: 0u32, quad_count: 0u32, base_vertex: 0i32,
+        region_dist_key: 0u32, section_dist_key: 0u32,
+    }
+    let scratch: Vec<MdiSectionBucketInput> = Vec.filled<MdiSectionBucketInput>(n * 10u64, empty_inp)
+    let bypass: [u32; 0] = []
+    let fr: math.Frustum = mt_v2_neg_z_frustum(256.0f32)
+
+    let st: MdiFrameStats = mt_v2_4096_frame_probe(
+        mut culler,
+        mut enc,
+        mut scratch.view_of_mut(),
+        grid,
+        vis.view_of(),
+        flags.view_of(),
+        bypass,
+        rids.view_of(),
+        slots.view_of(),
+        rdists.view_of(),
+        sdists.view_of(),
+        bquads.view_of(),
+        bbverts.view_of(),
+        bfidx.view_of(),
+        fr,
+    )
+
+    assert st.regions_tested == 16u32
+    assert st.regions_culled >= 8u32
+    assert st.sections_tested == 4096u32
+    assert st.sections_frustum_culled >= 2048u32
+    assert st.sections_graph_culled >= 256u32
+    assert st.faces_backface_culled > 0u32
+    assert st.draw_calls_mdi >= 8u32 && st.draw_calls_mdi <= 40u32
+    assert st.draw_calls_base_vertex > st.draw_calls_mdi * 20u32
+    assert st.quads_submitted > 0u64
+    assert st.vram_used_bytes == 2_097_152u64
+    assert st.vram_capacity_bytes == 4_194_304u64
+    assert st.regions_culled == 8u32
+    assert st.draw_calls_mdi == 33u32
+    assert st.draw_calls_base_vertex == 4578u32
+    assert st.quads_submitted == 253_152u64
+}

@@ -2009,6 +2009,7 @@ pub fn TerrainRegionArena.draw_visible_regions(
                     || r.origin_ubo == 0u32
                     || r.table.active_count == 0u32
                     || (r.non_empty_passes_mask & pass_bit) == 0u8
+                    || !region_in_frustum(frustum, r.rx, r.ry, r.rz, cam_x, cam_y, cam_z)
                 {
                     stats.regions_skipped += 1u32
                 } else {
@@ -2120,4 +2121,1214 @@ pub fn TerrainRegionArena.destroy_gpu(mut arena: TerrainRegionArena) needs { gl_
     }
     MdiTerrainPipeline.destroy_gpu(mut arena.pipeline)
     ra_clear_program_cache(mut arena)
+}
+
+// ---------------------------------------------------------------------------
+// O(1) Segregated Free-List Coalescing `8x4x8` `RegionArena` GPU Allocator
+// ---------------------------------------------------------------------------
+
+/// Default initial byte capacity of a `RegionArena` (`64 KiB`).
+pub const REGION_ARENA_MIN_BYTES: u32 = 65_536u32
+
+/// Default maximum byte capacity of a `RegionArena` (`16 MiB`).
+pub const REGION_ARENA_MAX_BYTES: u32 = 16_777_216u32
+
+/// External fragmentation threshold in basis points triggering automatic compaction (`35%`).
+pub const REGION_ARENA_COMPACT_THRESHOLD_BPS: u32 = 3_500u32
+
+/// Default pre-allocated SoA block-node pool capacity (`1,024` nodes, > 2x 256 sections + gaps).
+pub const REGION_ARENA_DEFAULT_NODE_CAP: u32 = 1_024u32
+
+/// Number of segregated TLSF-style free-list size classes backed by a single `u64` bitmap.
+pub const REGION_ARENA_SIZE_CLASSES: u64 = 64u64
+
+priv const RA_NODE_NONE: u32 = 0xFFFF_FFFFu32
+priv const RA_NODE_POOL: u8 = 0u8
+priv const RA_NODE_FREE: u8 = 1u8
+priv const RA_NODE_USED: u8 = 2u8
+
+/// Generation-tagged handle to a contiguous byte range inside a `RegionArena`.
+///
+/// Always validate or query current coordinates with `RegionArena.is_live` / `resolve`
+/// after compaction (compaction preserves `node` and `generation` while sliding `offset`).
+@derive(Copy, Eq)
+pub struct ArenaSlice {
+    /// Byte offset inside the backing GPU buffer at allocation or last resolve time.
+    pub offset: u32,
+    /// Exact conserved byte length of the allocated block (`used + free == capacity`).
+    pub len: u32,
+    /// Internal SoA pool node index (`REGION_ARENA_INVALID_SLOT` when invalid).
+    pub node: u32,
+    /// Monotonic generation tag (`>= 1` for live slices, `0` when invalid).
+    pub generation: u32,
+}
+
+/// Returns an invalid empty `ArenaSlice` (`generation == 0`).
+pub fn ArenaSlice.invalid() -> ArenaSlice {
+    ArenaSlice {
+        offset: 0u32,
+        len: 0u32,
+        node: RA_NODE_NONE,
+        generation: 0u32,
+    }
+}
+
+/// Returns `true` when `s` carries a non-zero generation tag and non-zero byte length.
+pub fn ArenaSlice.is_valid(s: ArenaSlice) -> bool {
+    s.generation != 0u32 && s.len > 0u32 && s.node != RA_NODE_NONE
+}
+
+/// Single contiguous buffer move emitted by `RegionArena.compact_into` for
+/// `glCopyBufferSubData` (`msys_gl_copy_buffer_sub_data`).
+@derive(Copy, Eq)
+pub struct ArenaCopyOp {
+    /// Source byte offset prior to compaction.
+    pub src_offset: u32,
+    /// Destination byte offset after compaction (`dst_offset < src_offset`).
+    pub dst_offset: u32,
+    /// Byte count to copy.
+    pub len: u32,
+    /// Pool node index owning the relocated slice.
+    pub node: u32,
+    /// Generation tag of the relocated slice.
+    pub generation: u32,
+}
+
+/// Returns a zero-initialized `ArenaCopyOp` for pre-allocating caller copy-op scratch slices.
+pub fn ArenaCopyOp.zero() -> ArenaCopyOp {
+    ArenaCopyOp {
+        src_offset: 0u32,
+        dst_offset: 0u32,
+        len: 0u32,
+        node: RA_NODE_NONE,
+        generation: 0u32,
+    }
+}
+
+/// Snapshot of occupancy, fragmentation, and lifetime counters for a `RegionArena`.
+@derive(Copy, Eq)
+pub struct ArenaAllocStats {
+    /// Current backing capacity in bytes (`used_bytes + free_bytes == capacity_bytes`).
+    pub capacity_bytes: u32,
+    /// Total bytes currently held by live allocations.
+    pub used_bytes: u32,
+    /// Total bytes currently available across free spans.
+    pub free_bytes: u32,
+    /// Largest single contiguous free span in bytes.
+    pub largest_free_bytes: u32,
+    /// Number of currently live allocated blocks.
+    pub live_blocks: u32,
+    /// Number of currently disjoint coalesced free blocks.
+    pub free_blocks: u32,
+    /// External fragmentation in basis points (`0..=10,000`, where `3,500` = `35%`).
+    pub fragmentation_bps: u32,
+    /// Peak `used_bytes` observed over the lifetime of this arena.
+    pub high_water_used_bytes: u32,
+    /// Peak `fragmentation_bps` observed over the lifetime of this arena.
+    pub high_water_frag_bps: u32,
+    /// Cumulative number of compaction passes executed.
+    pub compactions: u64,
+    /// Cumulative number of geometric capacity growths executed.
+    pub growths: u64,
+    /// Cumulative bytes relocated by compaction passes.
+    pub bytes_compacted: u64,
+}
+
+/// O(1) segregated free-list coalescing allocator managing one `8x4x8` (`256`-section) GPU
+/// buffer arena with geometric growth (`64 KiB -> 16 MiB`), automatic compaction above `35%`
+/// fragmentation, and generation-tagged `ArenaSlice` handles.
+///
+/// All metadata lives in pre-allocated parallel SoA `Vec`s so steady-state `alloc`,
+/// `alloc_in_place`, `free`, `reupload_same_size`, `bind_section`, `unbind_section`,
+/// `try_grow`, and `compact_into` perform strictly zero heap allocations.
+pub struct RegionArena {
+    /// Current managed byte capacity (`min_bytes..=max_bytes`).
+    pub capacity_bytes: u32,
+    /// Initial minimum byte capacity.
+    pub min_bytes: u32,
+    /// Hard upper byte capacity (`<= REGION_ARENA_MAX_BYTES` by default).
+    pub max_bytes: u32,
+    /// Allocation byte alignment (`>= 1`).
+    pub alignment: u32,
+    /// Total live allocated bytes (`used_bytes + free_bytes == capacity_bytes`).
+    pub used_bytes: u32,
+    /// Total free bytes (`used_bytes + free_bytes == capacity_bytes`).
+    pub free_bytes: u32,
+    /// Number of currently live allocated blocks.
+    pub live_blocks: u32,
+    /// Number of currently disjoint coalesced free blocks.
+    pub free_blocks: u32,
+    /// Number of currently bound `8x4x8` section slots (`0..=256`).
+    pub active_sections: u32,
+    /// Pre-allocated SoA block-node pool capacity.
+    pub node_cap: u32,
+    /// Peak `used_bytes` observed.
+    pub high_water_used_bytes: u32,
+    /// Peak `fragmentation_bps` observed.
+    pub high_water_frag_bps: u32,
+    /// Cumulative compaction count.
+    pub compactions: u64,
+    /// Cumulative geometric growth count.
+    pub growths: u64,
+    /// Cumulative bytes relocated during compaction.
+    pub bytes_compacted: u64,
+    /// Optional OpenGL buffer handle managed by `init_gpu` / `destroy_gpu` (`0` when CPU-only).
+    pub gpu_buf: u32,
+    /// Byte size currently backing `gpu_buf` (`< capacity_bytes` after `try_grow` until synced).
+    pub gpu_capacity_bytes: u32,
+    /// `true` after an implicit growth or compaction until the caller syncs `gpu_buf`.
+    pub gpu_sync_pending: bool,
+    /// Non-empty bitmask over the `64` segregated free-list size classes.
+    priv free_bitmap: u64,
+    /// Intrusive doubly-linked free-list head node index per size class.
+    priv free_heads: [u32; 64],
+    /// Head of physical address-ordered doubly-linked block chain.
+    priv phys_head: u32,
+    /// Tail of physical address-ordered doubly-linked block chain.
+    priv phys_tail: u32,
+    /// Head of unused SoA pool-node freelist stack.
+    priv pool_free_head: u32,
+    /// Per-slot (`0..256`) bound node index (`RA_NODE_NONE` when unbound).
+    priv section_nodes: [u32; 256],
+    /// Per-slot (`0..256`) bound generation stamp (`0` when unbound).
+    priv section_gens: [u32; 256],
+    /// SoA column: block byte offset.
+    priv node_offset: Vec<u32>,
+    /// SoA column: block byte length.
+    priv node_len: Vec<u32>,
+    /// SoA column: monotonic block generation (`>= 1`).
+    priv node_gen: Vec<u32>,
+    /// SoA column: node state (`RA_NODE_POOL`, `RA_NODE_FREE`, or `RA_NODE_USED`).
+    priv node_state: Vec<u8>,
+    /// SoA column: segregated free-list bin index (`0..63`) when `RA_NODE_FREE`.
+    priv node_bin: Vec<u8>,
+    /// SoA column: previous node in physical address order.
+    priv node_phys_prev: Vec<u32>,
+    /// SoA column: next node in physical address order.
+    priv node_phys_next: Vec<u32>,
+    /// SoA column: previous node in segregated free-list bin.
+    priv node_free_prev: Vec<u32>,
+    /// SoA column: next node in segregated free-list bin (or pool freelist stack).
+    priv node_free_next: Vec<u32>,
+}
+
+priv fn ra_align_up(size: u32, align: u32) -> Option<u32> {
+    if size == 0u32 {
+        return .None
+    }
+    if align <= 1u32 {
+        return .Some(size)
+    }
+    let rem: u32 = size % align
+    if rem == 0u32 {
+        return .Some(size)
+    }
+    let pad: u32 = align - rem
+    if size > std.u32.MAX - pad {
+        return .None
+    }
+    .Some(size + pad)
+}
+
+priv fn ra_bin_floor(sz: u32) -> u32 {
+    if sz <= 1u32 {
+        return 0u32
+    }
+    if sz < 4u32 {
+        return sz - 1u32
+    }
+    let fl: u32 = 31u32 - std.u32.leading_zeros(sz)
+    let sl: u32 = (sz >> (fl - 1u32)) & 1u32
+    let bin: u32 = 3u32 + (fl - 2u32) * 2u32 + sl
+    if bin > 63u32 { 63u32 } else { bin }
+}
+
+priv fn ra_bin_min(bin: u32) -> u32 {
+    if bin < 3u32 {
+        return bin + 1u32
+    }
+    let d: u32 = bin - 3u32
+    let fl: u32 = (d >> 1u32) + 2u32
+    let sl: u32 = d & 1u32
+    if fl >= 32u32 {
+        return std.u32.MAX
+    }
+    (1u32 << fl) | (sl << (fl - 1u32))
+}
+
+priv fn ra_bin_ceil(need: u32) -> u32 {
+    let f: u32 = ra_bin_floor(need)
+    if ra_bin_min(f) == need {
+        f
+    } else if f < 63u32 {
+        f + 1u32
+    } else {
+        64u32
+    }
+}
+
+priv fn ra_next_gen(g: u32) -> u32 {
+    if g == std.u32.MAX || g == 0u32 {
+        1u32
+    } else {
+        g + 1u32
+    }
+}
+
+priv fn ra_pool_pop(mut a: RegionArena) -> u32 {
+    let idx: u32 = a.pool_free_head
+    if idx == RA_NODE_NONE {
+        return RA_NODE_NONE
+    }
+    let i: u64 = idx.to_u64()
+    a.pool_free_head = a.node_free_next[i]
+    a.node_free_next[i] = RA_NODE_NONE
+    a.node_free_prev[i] = RA_NODE_NONE
+    a.node_phys_prev[i] = RA_NODE_NONE
+    a.node_phys_next[i] = RA_NODE_NONE
+    idx
+}
+
+priv fn ra_pool_push(mut a: RegionArena, idx: u32) {
+    let i: u64 = idx.to_u64()
+    a.node_state[i] = RA_NODE_POOL
+    a.node_offset[i] = 0u32
+    a.node_len[i] = 0u32
+    a.node_bin[i] = 0u8
+    a.node_phys_prev[i] = RA_NODE_NONE
+    a.node_phys_next[i] = RA_NODE_NONE
+    a.node_free_prev[i] = RA_NODE_NONE
+    a.node_free_next[i] = a.pool_free_head
+    a.pool_free_head = idx
+}
+
+priv fn ra_freelist_insert(mut a: RegionArena, idx: u32) {
+    let i: u64 = idx.to_u64()
+    let sz: u32 = a.node_len[i]
+    let bin: u32 = ra_bin_floor(sz)
+    let b: u64 = bin.to_u64()
+    let head: u32 = a.free_heads[b]
+    a.node_bin[i] = bin.to_u8()
+    a.node_state[i] = RA_NODE_FREE
+    a.node_free_prev[i] = RA_NODE_NONE
+    a.node_free_next[i] = head
+    if head != RA_NODE_NONE {
+        a.node_free_prev[head.to_u64()] = idx
+    }
+    a.free_heads[b] = idx
+    a.free_bitmap = a.free_bitmap | (1u64 << b)
+    a.free_blocks += 1u32
+}
+
+priv fn ra_freelist_remove(mut a: RegionArena, idx: u32) {
+    let i: u64 = idx.to_u64()
+    let b: u64 = a.node_bin[i].to_u64()
+    let prev: u32 = a.node_free_prev[i]
+    let next: u32 = a.node_free_next[i]
+    if prev != RA_NODE_NONE {
+        a.node_free_next[prev.to_u64()] = next
+    } else {
+        a.free_heads[b] = next
+        if next == RA_NODE_NONE {
+            a.free_bitmap = a.free_bitmap & (std.u64.MAX ^ (1u64 << b))
+        }
+    }
+    if next != RA_NODE_NONE {
+        a.node_free_prev[next.to_u64()] = prev
+    }
+    a.node_free_prev[i] = RA_NODE_NONE
+    a.node_free_next[i] = RA_NODE_NONE
+    if a.free_blocks > 0u32 {
+        a.free_blocks -= 1u32
+    }
+}
+
+/// Creates a `RegionArena` with explicit `initial_bytes`, `max_bytes`, byte `alignment`,
+/// and pre-allocated SoA `node_cap`. After construction, steady-state ops perform zero
+/// heap allocations.
+pub fn RegionArena.with_config(
+    initial_bytes: u32,
+    max_bytes: u32,
+    alignment: u32,
+    node_cap: u32,
+) -> RegionArena {
+    let align: u32 = if alignment == 0u32 { 1u32 } else { alignment }
+    let init_b: u32 = if initial_bytes < align { align } else { initial_bytes }
+    let max_b: u32 = if max_bytes < init_b { init_b } else { max_bytes }
+    let cap_n: u32 = if node_cap < 4u32 { 4u32 } else { node_cap }
+    let cap_u64: u64 = cap_n.to_u64()
+
+    let next_free: Vec<u32> = Vec.filled<u32>(cap_u64, RA_NODE_NONE)
+    let i: u64 = 1u64
+    while i + 1u64 < cap_u64 {
+        next_free[i] = (i + 1u64).to_u32()
+        i += 1u64
+    }
+
+    let a: RegionArena = RegionArena {
+        capacity_bytes: init_b,
+        min_bytes: init_b,
+        max_bytes: max_b,
+        alignment: align,
+        used_bytes: 0u32,
+        free_bytes: init_b,
+        live_blocks: 0u32,
+        free_blocks: 0u32,
+        active_sections: 0u32,
+        node_cap: cap_n,
+        high_water_used_bytes: 0u32,
+        high_water_frag_bps: 0u32,
+        compactions: 0u64,
+        growths: 0u64,
+        bytes_compacted: 0u64,
+        gpu_buf: 0u32,
+        gpu_capacity_bytes: 0u32,
+        gpu_sync_pending: false,
+        free_bitmap: 0u64,
+        free_heads: [RA_NODE_NONE; 64],
+        phys_head: 0u32,
+        phys_tail: 0u32,
+        pool_free_head: 1u32,
+        section_nodes: [RA_NODE_NONE; 256],
+        section_gens: [0u32; 256],
+        node_offset: Vec.filled<u32>(cap_u64, 0u32),
+        node_len: Vec.filled<u32>(cap_u64, 0u32),
+        node_gen: Vec.filled<u32>(cap_u64, 1u32),
+        node_state: Vec.filled<u8>(cap_u64, RA_NODE_POOL),
+        node_bin: Vec.filled<u8>(cap_u64, 0u8),
+        node_phys_prev: Vec.filled<u32>(cap_u64, RA_NODE_NONE),
+        node_phys_next: Vec.filled<u32>(cap_u64, RA_NODE_NONE),
+        node_free_prev: Vec.filled<u32>(cap_u64, RA_NODE_NONE),
+        node_free_next: move next_free,
+    }
+    a.node_offset[0u64] = 0u32
+    a.node_len[0u64] = init_b
+    a.node_gen[0u64] = 1u32
+    ra_freelist_insert(mut a, 0u32)
+    a
+}
+
+/// Creates a `RegionArena` with default bounds (`64 KiB` initial, `16 MiB` max, `1 B` exact
+/// alignment, `1,024` pre-allocated SoA block nodes).
+pub fn RegionArena.new() -> RegionArena {
+    RegionArena.with_config(
+        REGION_ARENA_MIN_BYTES,
+        REGION_ARENA_MAX_BYTES,
+        1u32,
+        REGION_ARENA_DEFAULT_NODE_CAP,
+    )
+}
+
+/// Returns `true` when `slice` is still live (non-zero generation matching its node slot).
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.is_live(a: RegionArena, slice: ArenaSlice) -> bool {
+    if slice.generation == 0u32 || slice.node >= a.node_cap {
+        return false
+    }
+    let i: u64 = slice.node.to_u64()
+    a.node_state[i] == RA_NODE_USED && a.node_gen[i] == slice.generation
+}
+
+/// Returns the current `(offset, len)` of live handle `slice` (reflecting any compaction moves),
+/// or `.None` if freed or stale.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.resolve(a: RegionArena, slice: ArenaSlice) -> Option<(u32, u32)> {
+    if !RegionArena.is_live(a, slice) {
+        return .None
+    }
+    let i: u64 = slice.node.to_u64()
+    .Some((a.node_offset[i], a.node_len[i]))
+}
+
+/// Returns the byte length of the largest single contiguous free span in `a`.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.largest_free_bytes(a: RegionArena) -> u32 {
+    if a.free_bitmap == 0u64 || a.free_bytes == 0u32 {
+        return 0u32
+    }
+    let top_bin: u64 = (63u64 - std.u64.leading_zeros(a.free_bitmap))
+    let cur: u32 = a.free_heads[top_bin]
+    let best: u32 = 0u32
+    while cur != RA_NODE_NONE {
+        let len: u32 = a.node_len[cur.to_u64()]
+        if len > best {
+            best = len
+        }
+        cur = a.node_free_next[cur.to_u64()]
+    }
+    best
+}
+
+/// Returns external fragmentation in basis points (`0..=10,000`, where `3,500` = `35%`):
+/// `(free_bytes - largest_free_bytes) * 10,000 / free_bytes`, or `0` when `free_blocks <= 1`.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.fragmentation_bps(a: RegionArena) -> u32 {
+    if a.free_bytes == 0u32 || a.free_blocks <= 1u32 {
+        return 0u32
+    }
+    let largest: u32 = RegionArena.largest_free_bytes(a)
+    if largest >= a.free_bytes {
+        return 0u32
+    }
+    let frag: u64 = ((a.free_bytes - largest).to_u64() * 10_000u64) / a.free_bytes.to_u64()
+    frag.to_u32()
+}
+
+/// Returns `true` when `fragmentation_bps(a) > REGION_ARENA_COMPACT_THRESHOLD_BPS` (`35%`).
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.needs_compaction(a: RegionArena) -> bool {
+    RegionArena.fragmentation_bps(a) > REGION_ARENA_COMPACT_THRESHOLD_BPS
+}
+
+/// Returns a complete `ArenaAllocStats` snapshot for `a` without heap allocation.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.stats(a: RegionArena) -> ArenaAllocStats {
+    let largest: u32 = RegionArena.largest_free_bytes(a)
+    let frag: u32 = if a.free_bytes == 0u32 || a.free_blocks <= 1u32 || largest >= a.free_bytes {
+        0u32
+    } else {
+        (((a.free_bytes - largest).to_u64() * 10_000u64) / a.free_bytes.to_u64()).to_u32()
+    }
+    ArenaAllocStats {
+        capacity_bytes: a.capacity_bytes,
+        used_bytes: a.used_bytes,
+        free_bytes: a.free_bytes,
+        largest_free_bytes: largest,
+        live_blocks: a.live_blocks,
+        free_blocks: a.free_blocks,
+        fragmentation_bps: frag,
+        high_water_used_bytes: a.high_water_used_bytes,
+        high_water_frag_bps: a.high_water_frag_bps,
+        compactions: a.compactions,
+        growths: a.growths,
+        bytes_compacted: a.bytes_compacted,
+    }
+}
+
+priv fn ra_record_frag_hwm(mut a: RegionArena) {
+    let f: u32 = RegionArena.fragmentation_bps(a)
+    if f > a.high_water_frag_bps {
+        a.high_water_frag_bps = f
+    }
+}
+
+/// Allocates `size` bytes (rounded up to `a.alignment`) from the segregated free list in
+/// `O(1)` time without growing or compacting `a`. Returns `.None` if no free span fits.
+/// Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.alloc_in_place(mut a: RegionArena, size: u32) -> Option<ArenaSlice> {
+    let aligned: u32 = match ra_align_up(size, a.alignment) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if aligned > a.free_bytes || a.free_bitmap == 0u64 {
+        return .None
+    }
+    let floor_b: u32 = ra_bin_floor(aligned)
+    let ceil_b: u32 = ra_bin_ceil(aligned)
+    let chosen: u32 = RA_NODE_NONE
+
+    if ceil_b < 64u32 {
+        let mask: u64 = std.u64.MAX << ceil_b.to_u64()
+        let avail: u64 = a.free_bitmap & mask
+        if avail != 0u64 {
+            let best_b: u64 = std.u64.trailing_zeros(avail)
+            chosen = a.free_heads[best_b]
+        }
+    }
+    if chosen == RA_NODE_NONE && floor_b < ceil_b && floor_b < 64u32 {
+        let fb: u64 = floor_b.to_u64()
+        if (a.free_bitmap & (1u64 << fb)) != 0u64 {
+            let cur: u32 = a.free_heads[fb]
+            while cur != RA_NODE_NONE {
+                if a.node_len[cur.to_u64()] >= aligned {
+                    chosen = cur
+                    break
+                }
+                cur = a.node_free_next[cur.to_u64()]
+            }
+        }
+    }
+    if chosen == RA_NODE_NONE {
+        return .None
+    }
+
+    ra_freelist_remove(mut a, chosen)
+    let ci: u64 = chosen.to_u64()
+    let old_off: u32 = a.node_offset[ci]
+    let old_len: u32 = a.node_len[ci]
+    let rem: u32 = old_len - aligned
+
+    if rem >= a.alignment && a.pool_free_head != RA_NODE_NONE {
+        let split: u32 = ra_pool_pop(mut a)
+        let si: u64 = split.to_u64()
+        let old_next: u32 = a.node_phys_next[ci]
+        a.node_offset[si] = old_off + aligned
+        a.node_len[si] = rem
+        a.node_phys_prev[si] = chosen
+        a.node_phys_next[si] = old_next
+        a.node_phys_next[ci] = split
+        if old_next != RA_NODE_NONE {
+            a.node_phys_prev[old_next.to_u64()] = split
+        } else {
+            a.phys_tail = split
+        }
+        a.node_len[ci] = aligned
+        ra_freelist_insert(mut a, split)
+    }
+
+    let final_len: u32 = a.node_len[ci]
+    a.node_state[ci] = RA_NODE_USED
+    a.used_bytes += final_len
+    a.free_bytes -= final_len
+    a.live_blocks += 1u32
+    if a.used_bytes > a.high_water_used_bytes {
+        a.high_water_used_bytes = a.used_bytes
+    }
+    .Some(ArenaSlice {
+        offset: old_off,
+        len: final_len,
+        node: chosen,
+        generation: a.node_gen[ci],
+    })
+}
+
+/// Frees a live `ArenaSlice`, immediately coalescing with adjacent free predecessor and
+/// successor spans in `O(1)` time and bumping the node's generation tag (rejecting double-frees).
+/// Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.free(mut a: RegionArena, slice: ArenaSlice) -> bool {
+    if !RegionArena.is_live(a, slice) {
+        return false
+    }
+    let idx: u32 = slice.node
+    let i: u64 = idx.to_u64()
+    let blen: u32 = a.node_len[i]
+    a.node_gen[i] = ra_next_gen(a.node_gen[i])
+    a.used_bytes -= blen
+    a.free_bytes += blen
+    a.live_blocks -= 1u32
+
+    let merged: u32 = idx
+    let prev: u32 = a.node_phys_prev[i]
+    if prev != RA_NODE_NONE && a.node_state[prev.to_u64()] == RA_NODE_FREE {
+        let pi: u64 = prev.to_u64()
+        let next: u32 = a.node_phys_next[i]
+        ra_freelist_remove(mut a, prev)
+        a.node_len[pi] += a.node_len[i]
+        a.node_phys_next[pi] = next
+        if next != RA_NODE_NONE {
+            a.node_phys_prev[next.to_u64()] = prev
+        } else {
+            a.phys_tail = prev
+        }
+        ra_pool_push(mut a, idx)
+        merged = prev
+    }
+
+    let mi: u64 = merged.to_u64()
+    let next: u32 = a.node_phys_next[mi]
+    if next != RA_NODE_NONE && a.node_state[next.to_u64()] == RA_NODE_FREE {
+        let ni: u64 = next.to_u64()
+        let after: u32 = a.node_phys_next[ni]
+        ra_freelist_remove(mut a, next)
+        a.node_len[mi] += a.node_len[ni]
+        a.node_phys_next[mi] = after
+        if after != RA_NODE_NONE {
+            a.node_phys_prev[after.to_u64()] = merged
+        } else {
+            a.phys_tail = merged
+        }
+        ra_pool_push(mut a, next)
+    }
+
+    ra_freelist_insert(mut a, merged)
+    ra_record_frag_hwm(mut a)
+    true
+}
+
+/// Attempts an `O(1)` in-place resize/reupload for live `slice`:
+/// - Same aligned size: returns the updated `ArenaSlice` at its existing offset immediately.
+/// - Smaller aligned size: shrinks in place, splitting and coalescing the trailing tail.
+/// - Larger aligned size: expands into an immediately adjacent free successor if large enough.
+/// Returns `.None` without mutating `a` when `slice` is stale or cannot fit in place.
+/// Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.reupload_same_size(
+    mut a: RegionArena,
+    slice: ArenaSlice,
+    new_size: u32,
+) -> Option<ArenaSlice> {
+    if !RegionArena.is_live(a, slice) {
+        return .None
+    }
+    let aligned: u32 = match ra_align_up(new_size, a.alignment) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let idx: u32 = slice.node
+    let i: u64 = idx.to_u64()
+    let cur_len: u32 = a.node_len[i]
+    let cur_off: u32 = a.node_offset[i]
+    if aligned == cur_len {
+        return .Some(ArenaSlice {
+            offset: cur_off,
+            len: cur_len,
+            node: idx,
+            generation: slice.generation,
+        })
+    }
+    if aligned < cur_len {
+        let rem: u32 = cur_len - aligned
+        if rem < a.alignment {
+            return .Some(ArenaSlice {
+                offset: cur_off,
+                len: cur_len,
+                node: idx,
+                generation: slice.generation,
+            })
+        }
+        let next: u32 = a.node_phys_next[i]
+        if next != RA_NODE_NONE && a.node_state[next.to_u64()] == RA_NODE_FREE {
+            let ni: u64 = next.to_u64()
+            ra_freelist_remove(mut a, next)
+            a.node_offset[ni] -= rem
+            a.node_len[ni] += rem
+            ra_freelist_insert(mut a, next)
+        } else {
+            if a.pool_free_head == RA_NODE_NONE {
+                return .None
+            }
+            let split: u32 = ra_pool_pop(mut a)
+            let si: u64 = split.to_u64()
+            a.node_offset[si] = cur_off + aligned
+            a.node_len[si] = rem
+            a.node_phys_prev[si] = idx
+            a.node_phys_next[si] = next
+            a.node_phys_next[i] = split
+            if next != RA_NODE_NONE {
+                a.node_phys_prev[next.to_u64()] = split
+            } else {
+                a.phys_tail = split
+            }
+            ra_freelist_insert(mut a, split)
+        }
+        a.node_len[i] = aligned
+        a.used_bytes -= rem
+        a.free_bytes += rem
+        ra_record_frag_hwm(mut a)
+        return .Some(ArenaSlice {
+            offset: cur_off,
+            len: aligned,
+            node: idx,
+            generation: slice.generation,
+        })
+    }
+
+    let extra: u32 = aligned - cur_len
+    let next: u32 = a.node_phys_next[i]
+    if next == RA_NODE_NONE || a.node_state[next.to_u64()] != RA_NODE_FREE {
+        return .None
+    }
+    let ni: u64 = next.to_u64()
+    let next_len: u32 = a.node_len[ni]
+    if next_len < extra {
+        return .None
+    }
+    ra_freelist_remove(mut a, next)
+    if next_len - extra < a.alignment {
+        let take: u32 = next_len
+        let after: u32 = a.node_phys_next[ni]
+        a.node_phys_next[i] = after
+        if after != RA_NODE_NONE {
+            a.node_phys_prev[after.to_u64()] = idx
+        } else {
+            a.phys_tail = idx
+        }
+        ra_pool_push(mut a, next)
+        a.node_len[i] = cur_len + take
+        a.used_bytes += take
+        a.free_bytes -= take
+    } else {
+        a.node_offset[ni] += extra
+        a.node_len[ni] = next_len - extra
+        ra_freelist_insert(mut a, next)
+        a.node_len[i] = aligned
+        a.used_bytes += extra
+        a.free_bytes -= extra
+    }
+    if a.used_bytes > a.high_water_used_bytes {
+        a.high_water_used_bytes = a.used_bytes
+    }
+    .Some(ArenaSlice {
+        offset: cur_off,
+        len: a.node_len[i],
+        node: idx,
+        generation: slice.generation,
+    })
+}
+
+/// Geometrically grows `a.capacity_bytes` by doubling (`64 KiB -> 128 KiB -> ... -> max_bytes`)
+/// until reaching at least `min_capacity`, coalescing the new tail with `phys_tail` if free.
+/// Returns `.Some((old_capacity, new_capacity))`, or `.None` if already at `max_bytes` or
+/// `min_capacity > max_bytes`. Sets `a.gpu_sync_pending = true`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.try_grow(mut a: RegionArena, min_capacity: u32) -> Option<(u32, u32)> {
+    let old_cap: u32 = a.capacity_bytes
+    if min_capacity <= old_cap {
+        return .Some((old_cap, old_cap))
+    }
+    if min_capacity > a.max_bytes || old_cap >= a.max_bytes {
+        return .None
+    }
+    let new_cap: u32 = old_cap
+    while new_cap < min_capacity {
+        if new_cap >= a.max_bytes / 2u32 {
+            new_cap = a.max_bytes
+            break
+        }
+        new_cap = new_cap * 2u32
+    }
+    let delta: u32 = new_cap - old_cap
+    if a.phys_tail != RA_NODE_NONE && a.node_state[a.phys_tail.to_u64()] == RA_NODE_FREE {
+        let tail: u32 = a.phys_tail
+        ra_freelist_remove(mut a, tail)
+        a.node_len[tail.to_u64()] += delta
+        ra_freelist_insert(mut a, tail)
+    } else {
+        if a.pool_free_head == RA_NODE_NONE {
+            return .None
+        }
+        let node: u32 = ra_pool_pop(mut a)
+        let ni: u64 = node.to_u64()
+        a.node_offset[ni] = old_cap
+        a.node_len[ni] = delta
+        a.node_phys_prev[ni] = a.phys_tail
+        a.node_phys_next[ni] = RA_NODE_NONE
+        if a.phys_tail != RA_NODE_NONE {
+            a.node_phys_next[a.phys_tail.to_u64()] = node
+        } else {
+            a.phys_head = node
+        }
+        a.phys_tail = node
+        ra_freelist_insert(mut a, node)
+    }
+    a.capacity_bytes = new_cap
+    a.free_bytes += delta
+    a.growths = std.u64.saturating_add(a.growths, 1u64)
+    a.gpu_sync_pending = true
+    .Some((old_cap, new_cap))
+}
+
+/// Compacts all live blocks densely toward offset `0` in ascending physical order, leaving at
+/// most one contiguous trailing free span (`0%` fragmentation).
+///
+/// Preserves every live slice's `node` index and `generation` tag so existing `ArenaSlice`
+/// handles remain valid via `resolve` and `free`. Records up to `out_ops.len()` relocated
+/// spans into `out_ops` for `msys_gl_copy_buffer_sub_data`, returning the number of copy ops
+/// written. Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.compact_into(mut a: RegionArena, mut out_ops: [ArenaCopyOp]) -> u32 {
+    if a.free_blocks == 0u32 {
+        return 0u32
+    }
+    if a.free_blocks == 1u32
+        && a.phys_tail != RA_NODE_NONE
+        && a.node_state[a.phys_tail.to_u64()] == RA_NODE_FREE
+    {
+        return 0u32
+    }
+
+    let cursor: u32 = 0u32
+    let new_head: u32 = RA_NODE_NONE
+    let new_tail: u32 = RA_NODE_NONE
+    let ops_written: u32 = 0u32
+    let moved_bytes: u64 = 0u64
+
+    let cur: u32 = a.phys_head
+    while cur != RA_NODE_NONE {
+        let ci: u64 = cur.to_u64()
+        let nxt: u32 = a.node_phys_next[ci]
+        if a.node_state[ci] == RA_NODE_USED {
+            let old_off: u32 = a.node_offset[ci]
+            let blen: u32 = a.node_len[ci]
+            if old_off != cursor {
+                let wi: u64 = ops_written.to_u64()
+                if wi < out_ops.len() {
+                    out_ops[wi] = ArenaCopyOp {
+                        src_offset: old_off,
+                        dst_offset: cursor,
+                        len: blen,
+                        node: cur,
+                        generation: a.node_gen[ci],
+                    }
+                    ops_written += 1u32
+                }
+                a.node_offset[ci] = cursor
+                moved_bytes = std.u64.saturating_add(moved_bytes, blen.to_u64())
+            }
+            cursor += blen
+            a.node_phys_prev[ci] = new_tail
+            a.node_phys_next[ci] = RA_NODE_NONE
+            if new_tail != RA_NODE_NONE {
+                a.node_phys_next[new_tail.to_u64()] = cur
+            } else {
+                new_head = cur
+            }
+            new_tail = cur
+        } else {
+            ra_freelist_remove(mut a, cur)
+            ra_pool_push(mut a, cur)
+        }
+        cur = nxt
+    }
+
+    if cursor < a.capacity_bytes && a.pool_free_head != RA_NODE_NONE {
+        let tail_free: u32 = ra_pool_pop(mut a)
+        let ti: u64 = tail_free.to_u64()
+        a.node_offset[ti] = cursor
+        a.node_len[ti] = a.capacity_bytes - cursor
+        a.node_phys_prev[ti] = new_tail
+        a.node_phys_next[ti] = RA_NODE_NONE
+        if new_tail != RA_NODE_NONE {
+            a.node_phys_next[new_tail.to_u64()] = tail_free
+        } else {
+            new_head = tail_free
+        }
+        new_tail = tail_free
+        ra_freelist_insert(mut a, tail_free)
+    }
+
+    a.phys_head = new_head
+    a.phys_tail = new_tail
+    a.used_bytes = cursor
+    a.free_bytes = a.capacity_bytes - cursor
+    a.compactions = std.u64.saturating_add(a.compactions, 1u64)
+    a.bytes_compacted = std.u64.saturating_add(a.bytes_compacted, moved_bytes)
+    a.gpu_sync_pending = true
+    ops_written
+}
+
+/// Allocates `size` bytes with automatic compaction (when fragmentation `> 35%` and total
+/// free bytes suffice) and automatic geometric growth (`64 KiB -> ... -> max_bytes`), writing
+/// any compaction moves into `out_ops`. Returns `(slice_opt, copy_op_count, did_grow)`.
+/// Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.alloc_auto_with_ops(
+    mut a: RegionArena,
+    size: u32,
+    mut out_ops: [ArenaCopyOp],
+) -> (Option<ArenaSlice>, u32, bool) {
+    if RegionArena.alloc_in_place(mut a, size) is .Some(s) {
+        return (.Some(s), 0u32, false)
+    }
+    let aligned: u32 = match ra_align_up(size, a.alignment) {
+        .Some(v) => v,
+        .None => return (.None, 0u32, false),
+    }
+    let ops: u32 = 0u32
+    if a.free_bytes >= aligned && RegionArena.needs_compaction(a) {
+        ops = RegionArena.compact_into(mut a, mut out_ops)
+        if RegionArena.alloc_in_place(mut a, aligned) is .Some(s) {
+            return (.Some(s), ops, false)
+        }
+    }
+    let tail_free: u32 = if a.phys_tail != RA_NODE_NONE
+        && a.node_state[a.phys_tail.to_u64()] == RA_NODE_FREE
+    {
+        a.node_len[a.phys_tail.to_u64()]
+    } else {
+        0u32
+    }
+    let extra_needed: u32 = if aligned > tail_free { aligned - tail_free } else { 0u32 }
+    if a.capacity_bytes <= std.u32.MAX - extra_needed {
+        let target: u32 = a.capacity_bytes + extra_needed
+        if target <= a.max_bytes {
+            let old_cap: u32 = a.capacity_bytes
+            if RegionArena.try_grow(mut a, target) is .Some(grown) {
+                let did_grow: bool = grown.1 > old_cap
+                if RegionArena.alloc_in_place(mut a, aligned) is .Some(s) {
+                    return (.Some(s), ops, did_grow)
+                }
+            }
+        }
+    }
+    if a.free_bytes >= aligned {
+        ops += RegionArena.compact_into(mut a, mut out_ops)
+        if RegionArena.alloc_in_place(mut a, aligned) is .Some(s) {
+            return (.Some(s), ops, false)
+        }
+    }
+    if a.used_bytes <= a.max_bytes && a.max_bytes - a.used_bytes >= aligned {
+        ops += RegionArena.compact_into(mut a, mut out_ops)
+        let target: u32 = a.used_bytes + aligned
+        if RegionArena.try_grow(mut a, target) is .Some(_) {
+            if RegionArena.alloc_in_place(mut a, aligned) is .Some(s) {
+                return (.Some(s), ops, true)
+            }
+        }
+    }
+    (.None, ops, false)
+}
+
+/// Allocates `size` bytes, trying the `O(1)` segregated free list first, then compacting when
+/// fragmentation `> 35%`, then growing geometrically up to `a.max_bytes`.
+///
+/// GPU callers that need explicit `ArenaCopyOp` moves for `copy_buffer_sub_data` should call
+/// `alloc_auto_with_ops`. Performs strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.alloc(mut a: RegionArena, size: u32) -> Option<ArenaSlice> {
+    let empty_ops: [ArenaCopyOp; 0] = []
+    RegionArena.alloc_auto_with_ops(mut a, size, mut empty_ops).0
+}
+
+/// Returns the currently bound `ArenaSlice` for `8x4x8` section `slot` (`0..=255`), or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.section_slice(a: RegionArena, slot: u8) -> Option<ArenaSlice> {
+    let si: u64 = slot.to_u64()
+    let node: u32 = a.section_nodes[si]
+    let gen: u32 = a.section_gens[si]
+    if node == RA_NODE_NONE || gen == 0u32 || node >= a.node_cap {
+        return .None
+    }
+    let ni: u64 = node.to_u64()
+    if a.node_state[ni] != RA_NODE_USED || a.node_gen[ni] != gen {
+        return .None
+    }
+    .Some(ArenaSlice {
+        offset: a.node_offset[ni],
+        len: a.node_len[ni],
+        node: node,
+        generation: gen,
+    })
+}
+
+/// Unbinds and frees the slice owned by `8x4x8` section `slot` (`0..=255`), leaving zero
+/// dangling slot references. Returns `true` if the slot held a live slice.
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.unbind_section(mut a: RegionArena, slot: u8) -> bool {
+    let si: u64 = slot.to_u64()
+    let node: u32 = a.section_nodes[si]
+    let gen: u32 = a.section_gens[si]
+    a.section_nodes[si] = RA_NODE_NONE
+    a.section_gens[si] = 0u32
+    if node == RA_NODE_NONE || gen == 0u32 {
+        return false
+    }
+    let slice: ArenaSlice = ArenaSlice { offset: 0u32, len: 0u32, node: node, generation: gen }
+    let freed: bool = RegionArena.free(mut a, slice)
+    if freed && a.active_sections > 0u32 {
+        a.active_sections -= 1u32
+    }
+    freed
+}
+
+/// Allocates or replaces the backing slice for `8x4x8` section `slot` (`0..=255`) with `size`
+/// bytes. Uses `O(1)` `reupload_same_size` when updating an occupied slot, releases on `size == 0`,
+/// and preserves the previous slice atomically if a new allocation fails (zero dangling slots).
+@budget(max_heap_allocs: 0)
+pub fn RegionArena.bind_section(mut a: RegionArena, slot: u8, size: u32) -> Option<ArenaSlice> {
+    if size == 0u32 {
+        let _ = RegionArena.unbind_section(mut a, slot)
+        return .None
+    }
+    let si: u64 = slot.to_u64()
+    let had_old: Option<ArenaSlice> = RegionArena.section_slice(a, slot)
+    if had_old is .Some(old) {
+        if RegionArena.reupload_same_size(mut a, old, size) is .Some(updated) {
+            return .Some(updated)
+        }
+        if RegionArena.alloc(mut a, size) is .Some(fresh) {
+            let _ = RegionArena.free(mut a, old)
+            a.section_nodes[si] = fresh.node
+            a.section_gens[si] = fresh.generation
+            return RegionArena.section_slice(a, slot)
+        }
+        return .None
+    }
+    match RegionArena.alloc(mut a, size) {
+        .Some(fresh) => {
+            a.section_nodes[si] = fresh.node
+            a.section_gens[si] = fresh.generation
+            a.active_sections += 1u32
+            .Some(fresh)
+        },
+        .None => .None,
+    }
+}
+
+/// Allocates the backing OpenGL buffer for `a` (`a.capacity_bytes`, `GL_DYNAMIC_DRAW`).
+pub fn RegionArena.init_gpu(mut a: RegionArena) -> bool needs { gl_api.GlDispatch } {
+    if a.gpu_buf != 0u32 {
+        return true
+    }
+    let probe: [u8; 1] = [0u8; 1]
+    if gl_api.GlDispatch.vendor_info(mut probe) < 0i32 {
+        return false
+    }
+    let buf: u32 = gl_api.GlDispatch.create_buffer(a.capacity_bytes.to_u64(), RA_GL_DYNAMIC_DRAW)
+    if buf == 0u32 {
+        return false
+    }
+    a.gpu_buf = buf
+    a.gpu_capacity_bytes = a.capacity_bytes
+    a.gpu_sync_pending = false
+    true
+}
+
+/// Uploads `data` into live `slice`'s resolved byte offset inside `a.gpu_buf` on `target`
+/// (`GL_ARRAY_BUFFER` when `0`) wrapped in a balanced `save_state` / `restore_state` pair.
+pub fn RegionArena.upload_slice_gpu(
+    a: RegionArena,
+    slice: ArenaSlice,
+    target: u32,
+    data: [u8],
+) -> bool needs { gl_api.GlDispatch } {
+    if a.gpu_buf == 0u32 || a.gpu_sync_pending || data.is_empty() {
+        return false
+    }
+    let span: (u32, u32) = match RegionArena.resolve(a, slice) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if data.len() > span.1.to_u64() {
+        return false
+    }
+    let end: u64 = span.0.to_u64() + data.len()
+    if end > a.gpu_capacity_bytes.to_u64() {
+        return false
+    }
+    let t: u32 = if target == 0u32 { RA_GL_ARRAY_BUFFER } else { target }
+    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.update_buffer(a.gpu_buf, t, span.0.to_u64(), data)
+    gl_api.GlDispatch.restore_state()
+    true
+}
+
+/// Records that the caller replaced `a.gpu_buf` with `new_buf` (after running
+/// `msys_gl_copy_buffer_sub_data` for growth or compaction) and clears `gpu_sync_pending`.
+pub fn RegionArena.record_gpu_buffer(mut a: RegionArena, new_buf: u32, new_cap_bytes: u32) {
+    a.gpu_buf = new_buf
+    a.gpu_capacity_bytes = new_cap_bytes
+    a.gpu_sync_pending = new_cap_bytes < a.capacity_bytes
+}
+
+/// Deletes `a.gpu_buf` if non-zero and resets GPU handle tracking. Safe to call repeatedly.
+pub fn RegionArena.destroy_gpu(mut a: RegionArena) needs { gl_api.GlDispatch } {
+    if a.gpu_buf != 0u32 {
+        gl_api.GlDispatch.delete_buffer(a.gpu_buf)
+        a.gpu_buf = 0u32
+    }
+    a.gpu_capacity_bytes = 0u32
+    a.gpu_sync_pending = false
+}
+
+/// Exhaustively verifies allocator invariants: strict contiguity covering `[0, capacity_bytes)`,
+/// zero overlaps, zero adjacent free blocks, exact `used_bytes + free_bytes == capacity_bytes`,
+/// matching live/free block counts, consistent `free_bitmap`, and valid `256` section bindings.
+pub fn RegionArena.verify_invariants(a: RegionArena) -> bool {
+    if a.used_bytes.to_u64() + a.free_bytes.to_u64() != a.capacity_bytes.to_u64() {
+        return false
+    }
+    let cursor: u32 = 0u32
+    let seen_used: u32 = 0u32
+    let seen_free: u32 = 0u32
+    let sum_used: u64 = 0u64
+    let sum_free: u64 = 0u64
+    let prev: u32 = RA_NODE_NONE
+    let prev_was_free: bool = false
+    let cur: u32 = a.phys_head
+    let steps: u32 = 0u32
+
+    while cur != RA_NODE_NONE {
+        if steps >= a.node_cap || cur >= a.node_cap {
+            return false
+        }
+        let ci: u64 = cur.to_u64()
+        if a.node_phys_prev[ci] != prev {
+            return false
+        }
+        if a.node_offset[ci] != cursor || a.node_len[ci] == 0u32 {
+            return false
+        }
+        let st: u8 = a.node_state[ci]
+        if st == RA_NODE_USED {
+            seen_used += 1u32
+            sum_used += a.node_len[ci].to_u64()
+            prev_was_free = false
+        } else if st == RA_NODE_FREE {
+            if prev_was_free {
+                return false
+            }
+            seen_free += 1u32
+            sum_free += a.node_len[ci].to_u64()
+            prev_was_free = true
+        } else {
+            return false
+        }
+        cursor += a.node_len[ci]
+        prev = cur
+        cur = a.node_phys_next[ci]
+        steps += 1u32
+    }
+    if prev != a.phys_tail || cursor != a.capacity_bytes {
+        return false
+    }
+    if seen_used != a.live_blocks || seen_free != a.free_blocks {
+        return false
+    }
+    if sum_used != a.used_bytes.to_u64() || sum_free != a.free_bytes.to_u64() {
+        return false
+    }
+    let fl_count: u32 = 0u32
+    let b: u64 = 0u64
+    while b < REGION_ARENA_SIZE_CLASSES {
+        let head: u32 = a.free_heads[b]
+        let bit_set: bool = (a.free_bitmap & (1u64 << b)) != 0u64
+        if (head != RA_NODE_NONE) != bit_set {
+            return false
+        }
+        let fprev: u32 = RA_NODE_NONE
+        let fcur: u32 = head
+        let fsteps: u32 = 0u32
+        while fcur != RA_NODE_NONE {
+            if fsteps >= a.node_cap || fcur >= a.node_cap {
+                return false
+            }
+            let fi: u64 = fcur.to_u64()
+            if a.node_state[fi] != RA_NODE_FREE || a.node_free_prev[fi] != fprev {
+                return false
+            }
+            if a.node_bin[fi].to_u64() != b || ra_bin_floor(a.node_len[fi]).to_u64() != b {
+                return false
+            }
+            fl_count += 1u32
+            fprev = fcur
+            fcur = a.node_free_next[fi]
+            fsteps += 1u32
+        }
+        b += 1u64
+    }
+    if fl_count != a.free_blocks {
+        return false
+    }
+    let sec_live: u32 = 0u32
+    let s: u64 = 0u64
+    while s < 256u64 {
+        let sn: u32 = a.section_nodes[s]
+        let sg: u32 = a.section_gens[s]
+        if sn != RA_NODE_NONE {
+            if sn >= a.node_cap || sg == 0u32 {
+                return false
+            }
+            if a.node_state[sn.to_u64()] != RA_NODE_USED || a.node_gen[sn.to_u64()] != sg {
+                return false
+            }
+            sec_live += 1u32
+        } else if sg != 0u32 {
+            return false
+        }
+        s += 1u64
+    }
+    sec_live == a.active_sections
 }

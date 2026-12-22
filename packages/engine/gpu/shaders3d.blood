@@ -1081,3 +1081,288 @@ pub fn bind_program_3d(prog: u32) needs { gl_api.GlDispatch } {
     gl_api.GlDispatch.uniform_1i(prog, "uMatLut", SAMPLER_MAT_LUT_UNIT)
     gl_api.GlDispatch.uniform_1i(prog, "uLightmap", SAMPLER_LIGHTMAP_UNIT)
 }
+
+/// Exact serialized byte stride of one packed `TerrainVertex20` (`20 B`, 4-byte aligned,
+/// 37.5% smaller than vanilla `32 B` `DefaultVertexFormat.BLOCK`).
+pub const TERRAIN_VERTEX20_BYTES: u32 = 20u32
+
+/// Fixed-point position scale for `TerrainVertex20` (`2048.0 = 1 << 11`, `1/2048` block step).
+pub const TV20_POS_SCALE: f32 = 2048.0f32
+
+/// Inverse fixed-point position scale for `TerrainVertex20` (`1.0 / 2048.0` block).
+pub const TV20_POS_INV_SCALE: f32 = 0.00048828125f32
+
+/// Minimum section-local coordinate encoded by `TerrainVertex20` (`-8.0` blocks).
+pub const TV20_POS_ORIGIN: f32 = -8.0f32
+
+/// Total coordinate span encoded by `TerrainVertex20` `u16` (`32.0` blocks, `[-8.0, +24.0)`).
+pub const TV20_POS_RANGE: f32 = 32.0f32
+
+/// Byte offset of `aPos` (`loc 0`, integer `uvec4` `GL_UNSIGNED_SHORT` x `4`) in `TerrainVertex20`.
+pub const TV20_OFF_POS: u32 = 0u32
+
+/// Byte offset of `aColor` (`loc 1`, normalized `vec4` `GL_UNSIGNED_BYTE` x `4`, `ABGR8`) in `TerrainVertex20`.
+pub const TV20_OFF_COLOR: u32 = 8u32
+
+/// Byte offset of `aUv0` (`loc 2`, normalized `vec2` `GL_UNSIGNED_SHORT` x `2`) in `TerrainVertex20`.
+pub const TV20_OFF_UV0: u32 = 12u32
+
+/// Byte offset of `light_uv2` (`u8x2` block/sky `0..240`) inside `aMeta` (`loc 3`) of `TerrainVertex20`.
+pub const TV20_OFF_LIGHT_UV2: u32 = 16u32
+
+/// Byte offset of `material_bits` (`u8`) inside `aMeta` (`loc 3`) of `TerrainVertex20`.
+pub const TV20_OFF_MATERIAL_BITS: u32 = 18u32
+
+/// Byte offset of `chunk_draw_id` (`u8`) inside `aMeta` (`loc 3`) of `TerrainVertex20`.
+pub const TV20_OFF_CHUNK_DRAW_ID: u32 = 19u32
+
+/// Default `u_AlphaCutoff` for vanilla `cutout_mipped` terrain pass (`0.5`).
+pub const TERRAIN_ALPHA_CUTOFF_CUTOUT_MIPPED: f32 = 0.5f32
+
+/// Low `u_AlphaCutoff` for vanilla `cutout` terrain pass (`0.1`, e.g. flowers, rails, grass).
+pub const TERRAIN_ALPHA_CUTOFF_CUTOUT_LOW: f32 = 0.1f32
+
+/// Spherical fog distance matching vanilla `1.7.10` and `1.21.1`/`26.1.2` submerged fog (`length(p)`).
+pub const TERRAIN_FOG_SHAPE_SPHERICAL: i32 = 0i32
+
+/// Cylindrical fog distance matching vanilla `1.21.1`/`26.1.2` terrain fog (`max(length(p.xz), abs(p.y))`).
+pub const TERRAIN_FOG_SHAPE_CYLINDRICAL: i32 = 1i32
+
+/// `u_OffsetMode`: index `u_RegionChunkOffsets[256]` via per-vertex `chunk_draw_id` (`aMeta.w`).
+pub const TERRAIN_OFFSET_MODE_VERTEX: i32 = 0i32
+
+/// `u_OffsetMode`: index `u_RegionChunkOffsets[256]` via `gl_DrawID` / `gl_DrawIDARB`.
+pub const TERRAIN_OFFSET_MODE_DRAW_ID: i32 = 1i32
+
+/// `u_OffsetMode`: index `u_RegionChunkOffsets[256]` via `gl_BaseInstance` / `gl_BaseInstanceARB`.
+pub const TERRAIN_OFFSET_MODE_BASE_INSTANCE: i32 = 2i32
+
+/// Vanilla lightmap texel-center numerator offset (`(uv2 + 8.0) / 256.0`).
+pub const TERRAIN_LIGHTMAP_OFFSET: f32 = 8.0f32
+
+/// Vanilla lightmap coordinate scale (`(uv2 + 8.0) / 256.0`).
+pub const TERRAIN_LIGHTMAP_SCALE: f32 = 256.0f32
+
+/// `#version 430 core` vertex shader for `GL_MULTI_DRAW_ELEMENTS_INDIRECT` using packed
+/// `20 B` `TerrainVertex20` records and optional `GL_ARB_shader_draw_parameters` (`gl_DrawID`).
+///
+/// Supports `u_RegionChunkOffsets[256]` bound at `std140` slot `6`, indexed via `aMeta.w`
+/// (`chunk_draw_id`), `gl_DrawIDARB` (`u_OffsetMode == 1`), or `gl_BaseInstanceARB`
+/// (`u_OffsetMode == 2`), plus exact vanilla `(uv2 + 8.0) / 256.0` lightmap coordinates and
+/// spherical (`0`) or cylindrical (`1`) fog distance.
+pub const VSH_TERRAIN_MDI_430: str = """
+#version 430 core
+#extension GL_ARB_shader_draw_parameters : enable
+
+layout(location = 0) in uvec4 aPos;
+layout(location = 1) in vec4 aColor;
+layout(location = 2) in vec2 aUv0;
+layout(location = 3) in uvec4 aMeta;
+
+layout(std140, binding = 6) uniform RegionChunkOffsets {
+    vec4 u_RegionChunkOffsets[256];
+};
+
+uniform mat4 u_ViewProj;
+uniform vec4 u_RegionCameraRel;
+uniform int u_OffsetMode;
+uniform int u_FogShape;
+
+out vec2 vUv0;
+out vec4 vColor;
+out vec2 vLightUv;
+out float vFogDist;
+flat out uint vMaterialBits;
+
+void main() {
+    uint drawId = aMeta.w;
+#ifdef GL_ARB_shader_draw_parameters
+    if (u_OffsetMode == 1) {
+        drawId = uint(gl_DrawIDARB) & 0xFFu;
+    } else if (u_OffsetMode == 2) {
+        drawId = uint(gl_BaseInstanceARB) & 0xFFu;
+    }
+#endif
+    vec3 localPos = vec3(aPos.xyz) * (1.0 / 2048.0) - vec3(8.0);
+    vec3 worldRel = u_RegionCameraRel.xyz + u_RegionChunkOffsets[drawId].xyz + localPos;
+
+    vUv0 = aUv0;
+    vColor = aColor;
+    vLightUv = clamp((vec2(aMeta.xy) + vec2(8.0)) * (1.0 / 256.0), vec2(8.0 / 256.0), vec2(248.0 / 256.0));
+    vFogDist = (u_FogShape == 1)
+        ? max(length(worldRel.xz), abs(worldRel.y))
+        : length(worldRel);
+    vMaterialBits = aMeta.z;
+    gl_Position = u_ViewProj * vec4(worldRel, 1.0);
+}
+"""
+
+/// `#version 430 core` fragment shader paired with `VSH_TERRAIN_MDI_430`.
+///
+/// Honors `vMaterialBits` cutout alpha-test (bit `3`), mipmap sampling vs base LOD 0 (bit `4`),
+/// fog enable (bit `5`), and optional alpha-cutoff mode (bits `6..7`), with exact vanilla
+/// linear fog and lightmap modulation.
+pub const FSH_TERRAIN_MDI_430: str = """
+#version 430 core
+
+layout(binding = 0) uniform sampler2D u_TerrainAtlas;
+layout(binding = 2) uniform sampler2D u_Lightmap;
+uniform vec4 u_FogColor;
+uniform vec2 u_FogRange;
+uniform float u_AlphaCutoff;
+uniform float u_MipBias;
+
+in vec2 vUv0;
+in vec4 vColor;
+in vec2 vLightUv;
+in float vFogDist;
+flat in uint vMaterialBits;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    bool useMip = (vMaterialBits & 0x10u) != 0u;
+    vec4 tex = useMip
+        ? texture(u_TerrainAtlas, vUv0, u_MipBias)
+        : textureLod(u_TerrainAtlas, vUv0, 0.0);
+
+    vec4 color = tex * vColor;
+    if ((vMaterialBits & 0x08u) != 0u || u_AlphaCutoff > 0.0) {
+        if (color.a < u_AlphaCutoff) {
+            discard;
+        }
+    }
+
+    vec3 lm = texture(u_Lightmap, vLightUv).rgb;
+    vec3 shaded = color.rgb * lm;
+    vec3 lit = shaded;
+    if ((vMaterialBits & 0x20u) != 0u) {
+        float fogSpan = u_FogRange.y - u_FogRange.x;
+        float fogFactor = (fogSpan > 0.0)
+            ? clamp((vFogDist - u_FogRange.x) / fogSpan, 0.0, 1.0)
+            : 0.0;
+        lit = mix(shaded, u_FogColor.rgb, fogFactor * clamp(u_FogColor.a, 0.0, 1.0));
+    }
+    fragColor = vec4(lit, color.a);
+}
+"""
+
+/// `#version 410 core` vertex shader for macOS Apple Silicon (zero `ARB_shader_draw_parameters`,
+/// zero `layout(binding = N)`, zero `gl_DrawID`, zero `gl_BaseInstance`).
+///
+/// Supports per-chunk `u_ChunkOffset` with `glDrawElementsBaseVertex` (`u_UseChunkUbo == 0`)
+/// and batched `RegionChunkOffsets.u_RegionChunkOffsets[aMeta.w]` with
+/// `glMultiDrawElementsBaseVertex` (`u_UseChunkUbo != 0`).
+pub const VSH_TERRAIN_MDI_410: str = """
+#version 410 core
+
+layout(location = 0) in uvec4 aPos;
+layout(location = 1) in vec4 aColor;
+layout(location = 2) in vec2 aUv0;
+layout(location = 3) in uvec4 aMeta;
+
+layout(std140) uniform RegionChunkOffsets {
+    vec4 u_RegionChunkOffsets[256];
+};
+
+uniform mat4 u_ViewProj;
+uniform vec4 u_RegionCameraRel;
+uniform vec4 u_ChunkOffset;
+uniform int u_UseChunkUbo;
+uniform int u_FogShape;
+
+out vec2 vUv0;
+out vec4 vColor;
+out vec2 vLightUv;
+out float vFogDist;
+flat out uint vMaterialBits;
+
+void main() {
+    uint drawId = aMeta.w;
+    vec3 chunkOff = (u_UseChunkUbo != 0)
+        ? u_RegionChunkOffsets[drawId].xyz
+        : u_ChunkOffset.xyz;
+    vec3 localPos = vec3(aPos.xyz) * (1.0 / 2048.0) - vec3(8.0);
+    vec3 worldRel = u_RegionCameraRel.xyz + chunkOff + localPos;
+
+    vUv0 = aUv0;
+    vColor = aColor;
+    vLightUv = clamp((vec2(aMeta.xy) + vec2(8.0)) * (1.0 / 256.0), vec2(8.0 / 256.0), vec2(248.0 / 256.0));
+    vFogDist = (u_FogShape == 1)
+        ? max(length(worldRel.xz), abs(worldRel.y))
+        : length(worldRel);
+    vMaterialBits = aMeta.z;
+    gl_Position = u_ViewProj * vec4(worldRel, 1.0);
+}
+"""
+
+/// `#version 410 core` fragment shader paired with `VSH_TERRAIN_MDI_410` (macOS Apple Silicon safe,
+/// zero `layout(binding = N)` qualifiers; bindings assigned via `bind_program_terrain_mdi`).
+pub const FSH_TERRAIN_MDI_410: str = """
+#version 410 core
+
+uniform sampler2D u_TerrainAtlas;
+uniform sampler2D u_Lightmap;
+uniform vec4 u_FogColor;
+uniform vec2 u_FogRange;
+uniform float u_AlphaCutoff;
+uniform float u_MipBias;
+
+in vec2 vUv0;
+in vec4 vColor;
+in vec2 vLightUv;
+in float vFogDist;
+flat in uint vMaterialBits;
+
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    bool useMip = (vMaterialBits & 0x10u) != 0u;
+    vec4 tex = useMip
+        ? texture(u_TerrainAtlas, vUv0, u_MipBias)
+        : textureLod(u_TerrainAtlas, vUv0, 0.0);
+
+    vec4 color = tex * vColor;
+    if ((vMaterialBits & 0x08u) != 0u || u_AlphaCutoff > 0.0) {
+        if (color.a < u_AlphaCutoff) {
+            discard;
+        }
+    }
+
+    vec3 lm = texture(u_Lightmap, vLightUv).rgb;
+    vec3 shaded = color.rgb * lm;
+    vec3 lit = shaded;
+    if ((vMaterialBits & 0x20u) != 0u) {
+        float fogSpan = u_FogRange.y - u_FogRange.x;
+        float fogFactor = (fogSpan > 0.0)
+            ? clamp((vFogDist - u_FogRange.x) / fogSpan, 0.0, 1.0)
+            : 0.0;
+        lit = mix(shaded, u_FogColor.rgb, fogFactor * clamp(u_FogColor.a, 0.0, 1.0));
+    }
+    fragColor = vec4(lit, color.a);
+}
+"""
+
+/// Returns `(VSH_TERRAIN_MDI_430, FSH_TERRAIN_MDI_430)` when `caps_mask` exposes
+/// `MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT`, otherwise returns the macOS GL 4.1 Core safe
+/// `(VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_410)` pair.
+pub fn select_terrain_mdi_shaders(caps_mask: u32) -> (str, str) {
+    if (caps_mask & MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT) != 0u32 {
+        (VSH_TERRAIN_MDI_430, FSH_TERRAIN_MDI_430)
+    } else {
+        (VSH_TERRAIN_MDI_410, FSH_TERRAIN_MDI_410)
+    }
+}
+
+/// Binds canonical uniform block slots (`RegionChunkOffsets` -> `6`, `RegionOrigins` -> `6`)
+/// and sampler texture units (`u_TerrainAtlas` -> `0`, `u_Lightmap` -> `2`) on a linked
+/// `VSH_TERRAIN_MDI_*` / `FSH_TERRAIN_MDI_*` program (required on GL 4.1 Core / macOS).
+pub fn bind_program_terrain_mdi(prog: u32) needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return
+    }
+    gl_api.GlDispatch.bind_ubo_block(prog, "RegionChunkOffsets", TERRAIN_ORIGIN_UBO_SLOT)
+    gl_api.GlDispatch.bind_ubo_block(prog, "RegionOrigins", TERRAIN_ORIGIN_UBO_SLOT)
+    gl_api.GlDispatch.uniform_1i(prog, "u_TerrainAtlas", SAMPLER_ATLAS_UNIT)
+    gl_api.GlDispatch.uniform_1i(prog, "u_Lightmap", SAMPLER_LIGHTMAP_UNIT)
+}

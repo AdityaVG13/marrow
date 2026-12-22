@@ -241,6 +241,7 @@ _Static_assert(
 #define MSYS_GL_DEFAULT_PBO_RINGS 4u
 #define MSYS_GL_POOL_PBO_RINGS 16u
 #define MSYS_GL_MULTI_STACK 512u
+#define MSYS_GL_MULTI_PTR_STACK 2048u
 
 #define MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX (1u << 0)
 #define MSYS_GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT (1u << 1)
@@ -252,6 +253,8 @@ _Static_assert(
 #define MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT (1u << 7)
 #define MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT (1u << 8)
 #define MSYS_GL_CAP_TEXTURE_2D_ARRAY (1u << 9)
+#define MSYS_GL_CAP_COPY_BUFFER_SUB_DATA (1u << 10)
+#define MSYS_GL_CAP_DRAW_ELEMENTS_BASE_VERTEX (1u << 11)
 
 typedef void *(*msys_loader_fn)(const char *name);
 #ifdef _WIN32
@@ -380,6 +383,7 @@ typedef struct MsysGlProcs {
     void *(MSYS_GLAPI *MapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
     void (MSYS_GLAPI *FlushMappedBufferRange)(GLenum, GLintptr, GLsizeiptr);
     GLboolean (MSYS_GLAPI *UnmapBuffer)(GLenum);
+    void (MSYS_GLAPI *CopyBufferSubData)(GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr);
 
     void (MSYS_GLAPI *GenFramebuffers)(GLsizei, GLuint *);
     void (MSYS_GLAPI *DeleteFramebuffers)(GLsizei, const GLuint *);
@@ -407,6 +411,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *DrawArraysInstancedBaseInstance)(GLenum, GLint, GLsizei, GLsizei, GLuint);
     void (MSYS_GLAPI *DrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei);
     void (MSYS_GLAPI *MultiDrawArrays)(GLenum, const GLint *, const GLsizei *, GLsizei);
+    void (MSYS_GLAPI *DrawElementsBaseVertex)(GLenum, GLsizei, GLenum, const void *, GLint);
     void (MSYS_GLAPI *MultiDrawElementsBaseVertex)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *);
     void (MSYS_GLAPI *MultiDrawArraysIndirect)(GLenum, const void *, GLsizei, GLsizei);
     void (MSYS_GLAPI *DrawElementsIndirect)(GLenum, GLenum, const void *);
@@ -2049,6 +2054,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(MapBufferRange);
     LOAD_GL(FlushMappedBufferRange);
     LOAD_GL(UnmapBuffer);
+    LOAD_GL(CopyBufferSubData);
 
     LOAD_GL(GenFramebuffers);
     LOAD_GL(DeleteFramebuffers);
@@ -2076,6 +2082,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(DrawArraysInstancedBaseInstance);
     LOAD_GL(DrawElementsInstanced);
     LOAD_GL(MultiDrawArrays);
+    LOAD_GL(DrawElementsBaseVertex);
     LOAD_GL(MultiDrawElementsBaseVertex);
     LOAD_GL(MultiDrawArraysIndirect);
     LOAD_GL(DrawElementsIndirect);
@@ -4858,6 +4865,120 @@ uint32_t msys_gl_create_terrain_region_vao(uint32_t vbo, uint32_t ebo) {
     return (uint32_t)vao;
 }
 
+typedef struct MsysTerrainVertex20 {
+    uint16_t pos_x;
+    uint16_t pos_y;
+    uint16_t pos_z;
+    uint16_t pos_pad;
+    uint32_t color_abgr8;
+    uint16_t uv_u;
+    uint16_t uv_v;
+    uint8_t light_block;
+    uint8_t light_sky;
+    uint8_t material_bits;
+    uint8_t chunk_draw_id;
+} MsysTerrainVertex20;
+
+_Static_assert(sizeof(MsysTerrainVertex20) == 20u, "MsysTerrainVertex20 must stay 20 bytes");
+_Static_assert(offsetof(MsysTerrainVertex20, pos_x) == 0u, "tv20 pos_x offset");
+_Static_assert(offsetof(MsysTerrainVertex20, pos_y) == 2u, "tv20 pos_y offset");
+_Static_assert(offsetof(MsysTerrainVertex20, pos_z) == 4u, "tv20 pos_z offset");
+_Static_assert(offsetof(MsysTerrainVertex20, pos_pad) == 6u, "tv20 pos_pad offset");
+_Static_assert(offsetof(MsysTerrainVertex20, color_abgr8) == 8u, "tv20 color_abgr8 offset");
+_Static_assert(offsetof(MsysTerrainVertex20, uv_u) == 12u, "tv20 uv_u offset");
+_Static_assert(offsetof(MsysTerrainVertex20, uv_v) == 14u, "tv20 uv_v offset");
+_Static_assert(offsetof(MsysTerrainVertex20, light_block) == 16u, "tv20 light_block offset");
+_Static_assert(offsetof(MsysTerrainVertex20, light_sky) == 17u, "tv20 light_sky offset");
+_Static_assert(offsetof(MsysTerrainVertex20, material_bits) == 18u, "tv20 material_bits offset");
+_Static_assert(offsetof(MsysTerrainVertex20, chunk_draw_id) == 19u, "tv20 chunk_draw_id offset");
+
+uint32_t msys_gl_create_terrain_vertex20_vao(uint32_t vbo, uint32_t ebo) {
+    if (!g_gl.ready || vbo == 0u || ebo == 0u || !g_gl.GetError || !g_gl.GenVertexArrays ||
+        !g_gl.DeleteVertexArrays || !g_gl.BindVertexArray || !g_gl.BindBuffer ||
+        !g_gl.EnableVertexAttribArray || !g_gl.VertexAttribPointer ||
+        !g_gl.VertexAttribIPointer) {
+        return 0u;
+    }
+    GLuint vao = 0u;
+    g_gl.GenVertexArrays(1, &vao);
+    if (vao == 0u) return 0u;
+
+    GLuint prev_vao = msys_cache_peek_u32(
+        MSYS_GLC_VAO, GL_VERTEX_ARRAY_BINDING, &g_gl_cache.vao
+    );
+    GLuint prev_vbo = msys_cache_peek_u32(
+        MSYS_GLC_ARRAY_BUF, GL_ARRAY_BUFFER_BINDING, &g_gl_cache.array_buf
+    );
+    GLuint prev_ebo = 0u;
+    int have_prev_ebo = (prev_vao != 0u || !g_gl.is_core_profile) ? 1 : 0;
+    if (have_prev_ebo) {
+        prev_ebo = msys_cache_peek_u32(
+            MSYS_GLC_ELEMENT_BUF, GL_ELEMENT_ARRAY_BUFFER_BINDING, &g_gl_cache.element_buf
+        );
+    }
+
+    int vao_changed = 0;
+    int vbo_changed = 0;
+    GLenum err = GL_NO_ERROR;
+
+    msys_drain_errors();
+    if (vao != prev_vao) {
+        g_gl.BindVertexArray(vao);
+        vao_changed = 1;
+        err = msys_gl_take_error();
+    }
+    if (err == GL_NO_ERROR) {
+        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
+        err = msys_gl_take_error();
+    }
+    if (err == GL_NO_ERROR && (GLuint)vbo != prev_vbo) {
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
+        vbo_changed = 1;
+        err = msys_gl_take_error();
+    }
+    if (err == GL_NO_ERROR) {
+        /* 20-byte TerrainVertex20 layout (divisor 0, VSH_TERRAIN_MDI_430 / 410):
+         * loc 0: uvec4 aPos   (integer u16x4)    at offset 0
+         * loc 1: vec4  aColor (normalized u8x4)  at offset 8 (ABGR8 -> RGBA)
+         * loc 2: vec2  aUv0   (normalized u16x2) at offset 12
+         * loc 3: uvec4 aMeta  (integer u8x4)     at offset 16 (blk, sky, mat, draw_id) */
+        g_gl.EnableVertexAttribArray(0);
+        g_gl.VertexAttribIPointer(0, 4, GL_UNSIGNED_SHORT, 20, (const void *)(uintptr_t)0);
+
+        g_gl.EnableVertexAttribArray(1);
+        g_gl.VertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, 20, (const void *)(uintptr_t)8);
+
+        g_gl.EnableVertexAttribArray(2);
+        g_gl.VertexAttribPointer(2, 2, GL_UNSIGNED_SHORT, GL_TRUE, 20, (const void *)(uintptr_t)12);
+
+        g_gl.EnableVertexAttribArray(3);
+        g_gl.VertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, 20, (const void *)(uintptr_t)16);
+
+        if (g_gl.VertexAttribDivisor) {
+            g_gl.VertexAttribDivisor(0, 0);
+            g_gl.VertexAttribDivisor(1, 0);
+            g_gl.VertexAttribDivisor(2, 0);
+            g_gl.VertexAttribDivisor(3, 0);
+        }
+        err = msys_gl_take_error();
+    }
+
+    if (vao_changed) {
+        g_gl.BindVertexArray(prev_vao);
+    }
+    if (vbo_changed) {
+        g_gl.BindBuffer(GL_ARRAY_BUFFER, prev_vbo);
+    }
+    if (have_prev_ebo) {
+        g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, prev_ebo);
+    }
+    if (err != GL_NO_ERROR) {
+        msys_gl_delete_vao((uint32_t)vao);
+        return 0u;
+    }
+    return (uint32_t)vao;
+}
+
 void msys_gl_draw_chunk_quads(
     uint32_t prog, uint32_t vao, uint32_t quad_count,
     uint32_t ubo_buf, uint32_t atlas_tex,
@@ -5542,6 +5663,12 @@ uint32_t msys_gl_caps_mask(void) {
     if (g_gl.TexImage3D && g_gl.TexSubImage3D) {
         mask |= MSYS_GL_CAP_TEXTURE_2D_ARRAY;
     }
+    if (g_gl.CopyBufferSubData) {
+        mask |= MSYS_GL_CAP_COPY_BUFFER_SUB_DATA;
+    }
+    if (g_gl.DrawElementsBaseVertex) {
+        mask |= MSYS_GL_CAP_DRAW_ELEMENTS_BASE_VERTEX;
+    }
     return mask;
 }
 
@@ -5713,9 +5840,9 @@ static int32_t msys_multi_draw_elements_bv_impl(
     if (counts_len < n || indices_len < n || base_verts_len < n) return 0;
     if (n > (size_t)PTRDIFF_MAX / sizeof(const void *)) return 0;
 
-    const void *stack_ptrs[MSYS_GL_MULTI_STACK];
+    const void *stack_ptrs[MSYS_GL_MULTI_PTR_STACK];
     const void **ptrs = stack_ptrs;
-    if (n <= MSYS_GL_MULTI_STACK) {
+    if (n <= MSYS_GL_MULTI_PTR_STACK) {
         for (size_t i = 0u; i < n; i++) {
             uint64_t off = indices[i];
             if (counts[i] < 0 || (uint64_t)(uintptr_t)off != off ||
@@ -6000,4 +6127,83 @@ void msys_gl_flush_mapped_buffer_range(
     if (!msys_temp_bind_buf(t, pname, (GLuint)buf, &prev, &changed)) return;
     g_gl.FlushMappedBufferRange(t, (GLintptr)offset, (GLsizeiptr)length);
     if (changed) g_gl.BindBuffer(t, prev);
+}
+
+int32_t msys_gl_copy_buffer_sub_data(
+    uint32_t src_buf, uint32_t dst_buf,
+    uint64_t src_off, uint64_t dst_off, uint64_t size
+) {
+    if (!g_gl.ready || !g_gl.CopyBufferSubData || !g_gl.BindBuffer || !g_gl.GetError) {
+        return 0;
+    }
+    if (src_buf == 0u || dst_buf == 0u || size == 0u) return 0;
+    if (src_off > (uint64_t)PTRDIFF_MAX || dst_off > (uint64_t)PTRDIFF_MAX ||
+        size > (uint64_t)PTRDIFF_MAX ||
+        src_off > (uint64_t)PTRDIFF_MAX - size ||
+        dst_off > (uint64_t)PTRDIFF_MAX - size) {
+        return 0;
+    }
+    if (src_buf == dst_buf) {
+        if (src_off < dst_off + size && dst_off < src_off + size) {
+            return 0;
+        }
+    }
+
+    GLuint prev_read = 0u;
+    int read_changed = 0;
+    if (!msys_temp_bind_buf(
+            GL_COPY_READ_BUFFER, GL_COPY_READ_BUFFER,
+            (GLuint)src_buf, &prev_read, &read_changed
+        )) {
+        return 0;
+    }
+    GLuint prev_write = 0u;
+    int write_changed = 0;
+    if (!msys_temp_bind_buf(
+            GL_COPY_WRITE_BUFFER, GL_COPY_WRITE_BUFFER,
+            (GLuint)dst_buf, &prev_write, &write_changed
+        )) {
+        if (read_changed) g_gl.BindBuffer(GL_COPY_READ_BUFFER, prev_read);
+        return 0;
+    }
+    msys_drain_errors();
+    g_gl.CopyBufferSubData(
+        GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+        (GLintptr)src_off, (GLintptr)dst_off, (GLsizeiptr)size
+    );
+    GLenum err = msys_gl_take_error();
+    if (write_changed) g_gl.BindBuffer(GL_COPY_WRITE_BUFFER, prev_write);
+    if (read_changed) g_gl.BindBuffer(GL_COPY_READ_BUFFER, prev_read);
+    return err == GL_NO_ERROR ? 1 : 0;
+}
+
+int32_t msys_gl_draw_elements_base_vertex(
+    uint32_t vao, uint32_t ebo, uint32_t mode,
+    int32_t count, uint32_t index_type,
+    uint64_t index_offset_bytes, int32_t base_vertex
+) {
+    if (!g_gl.ready || !g_gl.DrawElementsBaseVertex ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer) {
+        return 0;
+    }
+    if (vao == 0u || count <= 0) return 0;
+    uint64_t elem_size = msys_index_type_size(index_type);
+    if (elem_size == 0u || (index_offset_bytes & (elem_size - 1u)) != 0u) return 0;
+    if ((uint64_t)(uintptr_t)index_offset_bytes != index_offset_bytes ||
+        index_offset_bytes > (uint64_t)PTRDIFF_MAX) {
+        return 0;
+    }
+    msys_cache_bind_vao((GLuint)vao);
+    if (ebo != 0u) {
+        msys_cache_bind_buffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
+    }
+    msys_state_apply_baseline_if_pending();
+    g_gl.DrawElementsBaseVertex(
+        (GLenum)mode,
+        (GLsizei)count,
+        (GLenum)index_type,
+        (const void *)(uintptr_t)index_offset_bytes,
+        (GLint)base_vertex
+    );
+    return 1;
 }
