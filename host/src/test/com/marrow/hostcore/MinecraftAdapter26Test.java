@@ -88,6 +88,7 @@ public final class MinecraftAdapter26Test {
             testPackRepositoryWrapExecution();
             testRealMinecraft26Jar();
             testEndToEndWithStubClasses(tmp);
+            testW8HostV3Fixes(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -881,6 +882,304 @@ public final class MinecraftAdapter26Test {
     // -------------------------------------------------------------------------
     // 2. Matrix math helpers
     // -------------------------------------------------------------------------
+
+    private static void putLe64_26(byte[] b, int off, long v) { Xxh64.putLe32(b, off, (int) v); Xxh64.putLe32(b, off + 4, (int) (v >>> 32)); }
+
+    private static int countDiag26(HostDiagRing ring, String code) {
+        int n = 0;
+        List<HostDiagRing.Entry> list = ring.snapshot();
+        for (int i = 0; i < list.size(); i++) {
+            if (code.equals(list.get(i).code())) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void testW8HostV3Fixes(Path tmp) throws Exception {
+        // Pure Java 8 (no javac needed): test #5, N2, and #7 gbuffer/portBus on MinecraftAdapter26.
+        W8Reg26.reset();
+        W8Id26.failFlaky = true;
+        byte[] mcnt0 = buildMcnt26(
+            new String[] { "m26a:one", "m26a:two" },
+            new String[] { "m26a:item_one" });
+        byte[] mcnt1 = buildMcnt26(
+            new String[] { "m26b:flaky", "M26A:ONE" },
+            new String[] { "m26b:item_two", "M26A:ITEM_ONE" });
+        Path c0 = writeClot26(tmp.resolve("w8_26_a.clot"), mcnt0);
+        Path c1 = writeClot26(tmp.resolve("w8_26_b.clot"), mcnt1);
+
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt26_w8"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(buildW8Reg26Mvmap());
+        rt.mountClots(Arrays.asList(c0, c1));
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        ad.install();
+        try {
+            ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
+            Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
+            Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
+            Field fPic = MinecraftAdapter26.class.getDeclaredField("proxyItemClass");
+            fPcl.setAccessible(true); fPbc.setAccessible(true); fPic.setAccessible(true);
+            fPcl.set(ad, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+            fPbc.set(ad, W8ProxyBlk26.class);
+            fPic.set(ad, W8ProxyItm26.class);
+
+            Field fDone = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
+            fDone.setAccessible(true);
+
+            // First call: m26b:flaky returns null from Identifier.tryParse -> MCNT_REG_ROW_FAIL, not sticky complete.
+            ad.onRegisterContent(HostAbi.MC_26_1_2);
+            check(!fDone.getBoolean(ad), "W8 #5 (26): registriesBootstrapped stays false after row failure");
+            check(countDiag26(rt.diagnostics(), "MCNT_REG_ROW_FAIL") >= 1,
+                "W8 #5 (26): MCNT_REG_ROW_FAIL logged");
+            check(countDiag26(rt.diagnostics(), "MCNT_DUP_NAME") >= 2,
+                "W8 N2 (26): MCNT_DUP_NAME logged for duplicate block and item");
+            check(ProxyItemFactory.getItemDef(0) != null && "m26a:item_one".equals(ProxyItemFactory.getItemDef(0).id),
+                "W8 N2 (26): item defId 0 is m26a:item_one");
+            check(ProxyItemFactory.getItemDef(1) != null && "m26b:item_two".equals(ProxyItemFactory.getItemDef(1).id),
+                "W8 N2 (26): item defId 1 is m26b:item_two (cumulative offset)");
+            checkEq(2, rt.itemDefs().length, "W8 N2 (26): duplicate item rejected (2 unique items)");
+            checkEq(2, W8Reg26.BLOCK.byId.size(), "W8 #5 (26): 2 valid blocks registered on attempt 1");
+            checkEq(0, ((W8ProxyBlk26) W8Reg26.BLOCK.byId.get("m26a:one")).defId, "W8 N2 (26): m26a:one defId=0");
+            checkEq(1, ((W8ProxyBlk26) W8Reg26.BLOCK.byId.get("m26a:two")).defId, "W8 N2 (26): m26a:two defId=1");
+            checkEq(0, ((W8ProxyItm26) W8Reg26.ITEM.byId.get("m26a:item_one")).defId, "W8 N2 (26): m26a:item_one defId=0");
+            checkEq(1, ((W8ProxyItm26) W8Reg26.ITEM.byId.get("m26b:item_two")).defId, "W8 N2 (26): m26b:item_two defId=1");
+            int regCallsBefore = W8Reg26.registerCalls;
+
+            // Retry: m26b:flaky succeeds idempotently.
+            W8Id26.failFlaky = false;
+            ad.onRegisterContent(HostAbi.MC_26_1_2);
+            check(fDone.getBoolean(ad), "W8 #5 (26): registriesBootstrapped becomes true on retry");
+            check(W8Reg26.BLOCK.byId.containsKey("m26b:flaky"), "W8 #5 (26): flaky block registered on retry");
+            checkEq(3, W8Reg26.BLOCK.byId.size(), "W8 #5/N2 (26): 3 unique blocks registered total");
+            checkEq(2, ((W8ProxyBlk26) W8Reg26.BLOCK.byId.get("m26b:flaky")).defId, "W8 N2 (26): m26b:flaky defId=2 (cumulative offset)");
+            checkEq(regCallsBefore + 1, W8Reg26.registerCalls, "W8 #5 (26): retry is idempotent (only 1 new register call)");
+
+            // #7 VCAT publish on init.
+            ad.onInit(new W8Id26("minecraft:mc"), HostAbi.MC_26_1_2);
+            String vcatHex = b.configs.get(VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX);
+            check(vcatHex != null && !vcatHex.isEmpty(), "W8 #7 (26): VCAT hex published on init");
+
+            // #7 VanillaPortBusBridge delegation (short payload rejected cleanly, bridge accessor non-null).
+            check(ad.vanillaPortBusBridge() != null, "W8 #7 (26): vanillaPortBusBridge() initialized");
+            check(ad.onServerCommand(HostAbi.CMD_STORAGE_TRANSFER, 0, new byte[4], 0, 4),
+                "W8 #7 (26): short CMD_STORAGE_TRANSFER handled");
+            check(countDiag26(rt.diagnostics(), "AD26_CMD_STORAGE_SHORT") >= 1,
+                "W8 #7 (26): AD26_CMD_STORAGE_SHORT logged");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            ProxyItemFactory.clearItemDefs();
+        }
+    }
+
+    private static byte[] buildMcnt26(String[] blocks, String[] items) throws IOException {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] bOff = new int[blocks.length];
+        int[] bLen = new int[blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            byte[] bs = blocks[i].getBytes(StandardCharsets.UTF_8);
+            bOff[i] = pool.size(); bLen[i] = bs.length; pool.write(bs);
+        }
+        int[] iOff = new int[items.length];
+        int[] iLen = new int[items.length];
+        for (int i = 0; i < items.length; i++) {
+            byte[] bs = items[i].getBytes(StandardCharsets.UTF_8);
+            iOff[i] = pool.size(); iLen[i] = bs.length; pool.write(bs);
+        }
+        byte[] pb = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int itmOff = blkOff + blocks.length * 48;
+        int poolOff = itmOff + items.length * ItemDef88.STRIDE;
+        int total = poolOff + pb.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        putLe64_26(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, pb.length);
+        Xxh64.putLe32(raw, 64, blkOff);
+        Xxh64.putLe32(raw, 68, blocks.length);
+        Xxh64.putLe32(raw, 72, 48);
+        Xxh64.putLe32(raw, 80, itmOff);
+        Xxh64.putLe32(raw, 84, items.length);
+        Xxh64.putLe32(raw, 88, ItemDef88.STRIDE);
+        for (int i = 0; i < blocks.length; i++) {
+            int o = blkOff + i * 48;
+            putLe64_26(raw, o, Xxh64.hash(blocks[i]));
+            Xxh64.putLe32(raw, o + 8, bOff[i]);
+            Xxh64.putLe32(raw, o + 12, bLen[i]);
+        }
+        for (int i = 0; i < items.length; i++) {
+            int o = itmOff + i * ItemDef88.STRIDE;
+            putLe64_26(raw, o, Xxh64.hash(items[i]));
+            Xxh64.putLe32(raw, o + 8, iOff[i]);
+            Xxh64.putLe32(raw, o + 12, iLen[i]);
+            raw[o + 16] = 64;
+        }
+        System.arraycopy(pb, 0, raw, poolOff, pb.length);
+        return raw;
+    }
+
+    private static Path writeClot26(Path path, byte[] mcnt) throws IOException {
+        int hd = HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES;
+        int total = hd + ((mcnt.length + 63) / 64) * 64;
+        byte[] img = new byte[total];
+        byte[] magic = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
+        System.arraycopy(magic, 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        putLe64_26(img, 16, total);
+        Xxh64.putLe32(img, 24, 64);
+        Xxh64.putLe32(img, 28, 16);
+        int dir = 64 + HostCoreRuntime.SECT_CONTENT_DEFS * 16;
+        Xxh64.putLe32(img, dir, hd >>> 6);
+        Xxh64.putLe32(img, dir + 4, 1);
+        putLe64_26(img, dir + 8, mcnt.length);
+        System.arraycopy(mcnt, 0, img, hd, mcnt.length);
+        Blake3.Hasher hasher = new Blake3.Hasher();
+        hasher.update(img, 0, 32);
+        hasher.update(img, 64, total - 64);
+        System.arraycopy(hasher.digest(), 0, img, 32, Blake3.DIGEST_LEN);
+        Files.write(path, img);
+        return path;
+    }
+
+    private static byte[] buildW8Reg26Mvmap() throws IOException {
+        String[][] cls = {
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, W8Reg26.class.getName().replace('.', '/') },
+            { "net/minecraft/core/registries/Registries", W8Regs26.class.getName().replace('.', '/') },
+            { "net/minecraft/core/Registry", W8Reg26.class.getName().replace('.', '/') },
+            { "net/minecraft/resources/Identifier", W8Id26.class.getName().replace('.', '/') },
+            { "net/minecraft/resources/ResourceKey", W8Rk26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/block/Block", W8Blk26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", W8Bp26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/Item", W8Itm26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/Item$Properties", W8Ip26.class.getName().replace('.', '/') },
+        };
+        String lReg = "L" + cls[0][1] + ";";
+        String lId = "L" + cls[3][1] + ";";
+        String lRk = "L" + cls[4][1] + ";";
+        String lBp = "L" + cls[6][1] + ";";
+        String[][] flds = {
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", lReg },
+            { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "ITEM", "ITEM", lReg },
+            { "net/minecraft/core/registries/Registries", "BLOCK", "BLOCK", lRk },
+            { "net/minecraft/core/registries/Registries", "ITEM", "ITEM", lRk },
+        };
+        String[][] mtds = {
+            { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)" + lId },
+            { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(" + lId + ")Z" },
+            { "net/minecraft/resources/ResourceKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/Identifier;)Lnet/minecraft/resources/ResourceKey;", "create", "(" + lRk + lId + ")" + lRk },
+            { "net/minecraft/core/Registry", "register", "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Ljava/lang/Object;", "register", "(" + lReg + lRk + "Ljava/lang/Object;)Ljava/lang/Object;" },
+            { "net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/Identifier;", "getKey", "(Ljava/lang/Object;)" + lId },
+            { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + lBp },
+            { "net/minecraft/world/item/Item$Properties", "<init>", "()V", "<init>", "()V" },
+        };
+        List<Object[]> entries = new ArrayList<Object[]>();
+        for (String[] c : cls) {
+            String k = "C\t" + c[0];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
+        }
+        for (String[] fl : flds) {
+            String k = "F\t" + fl[0] + "\t" + fl[1];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, fl[2], fl[3], Integer.valueOf(SymbolTable.KIND_FIELD) });
+        }
+        for (String[] m : mtds) {
+            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
+        }
+        Collections.sort(entries, new java.util.Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) {
+                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = entries.size();
+        int[][] meta = new int[n][6];
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
+            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
+            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
+            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
+            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
+            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, HostAbi.MC_26_1_2);
+        Xxh64.putLe32(out, 12, cls.length);
+        Xxh64.putLe32(out, 16, flds.length);
+        Xxh64.putLe32(out, 20, mtds.length);
+        Xxh64.putLe32(out, 24, pb.length);
+        for (int i = 0; i < n; i++) {
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            putLe64_26(out, o, ((Long) entries.get(i)[0]).longValue());
+            for (int k = 0; k < 6; k++) { Xxh64.putLe32(out, o + 8 + k * 4, meta[i][k]); }
+            Xxh64.putLe32(out, o + 32, ((Integer) entries.get(i)[4]).intValue());
+        }
+        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+        System.arraycopy(Blake3.hash(out, 0, body), 0, out, body, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+
+    public static final class W8Id26 {
+        static volatile boolean failFlaky;
+        public final String id;
+        public W8Id26(String id) { this.id = id; }
+        public static W8Id26 tryParse(String s) {
+            if (failFlaky && "m26b:flaky".equals(s)) { return null; }
+            return new W8Id26(s);
+        }
+        @Override public String toString() { return id; }
+    }
+    public static final class W8Rk26 {
+        public final W8Id26 loc;
+        public W8Rk26(W8Id26 loc) { this.loc = loc; }
+        public static W8Rk26 create(W8Rk26 reg, W8Id26 loc) { return new W8Rk26(loc); }
+        @Override public String toString() { return "ResourceKey[minecraft:root / " + loc.id + "]"; }
+    }
+    public static final class W8Regs26 {
+        public static final W8Rk26 BLOCK = new W8Rk26(new W8Id26("minecraft:block"));
+        public static final W8Rk26 ITEM = new W8Rk26(new W8Id26("minecraft:item"));
+    }
+    public static final class W8Reg26 implements Iterable<Object> {
+        public static final W8Reg26 BLOCK = new W8Reg26();
+        public static final W8Reg26 ITEM = new W8Reg26();
+        static int registerCalls;
+        final Map<String, Object> byId = new LinkedHashMap<String, Object>();
+        final Map<Object, W8Id26> byObj = new HashMap<Object, W8Id26>();
+        static void reset() {
+            registerCalls = 0;
+            BLOCK.byId.clear(); BLOCK.byObj.clear(); ITEM.byId.clear(); ITEM.byObj.clear();
+        }
+        public boolean containsKey(W8Id26 id) { return byId.containsKey(id.id); }
+        public static Object register(W8Reg26 reg, W8Rk26 key, Object val) {
+            registerCalls++;
+            reg.byId.put(key.loc.id, val);
+            reg.byObj.put(val, key.loc);
+            return val;
+        }
+        public W8Id26 getKey(Object val) { return byObj.get(val); }
+        @Override public java.util.Iterator<Object> iterator() { return byId.values().iterator(); }
+    }
+    public static final class W8Bp26 { public static W8Bp26 of() { return new W8Bp26(); } }
+    public static class W8Blk26 { public W8Blk26(W8Bp26 p) {} }
+    public static final class W8ProxyBlk26 extends W8Blk26 {
+        public final int defId;
+        public W8ProxyBlk26(W8Bp26 p, int defId) { super(p); this.defId = defId; }
+    }
+    public static final class W8Ip26 { public W8Ip26() {} }
+    public static class W8Itm26 { public W8Itm26(W8Ip26 p) {} }
+    public static final class W8ProxyItm26 extends W8Itm26 {
+        public final int defId;
+        public W8ProxyItm26(W8Ip26 p, int defId) { super(p); this.defId = defId; }
+    }
 
     private static void testMathHelpers() {
         float[] a = {
@@ -1685,6 +1984,43 @@ public final class MinecraftAdapter26Test {
             Object p3Inv = p3.getClass().getMethod("getInventory").invoke(p3);
             checkEq(0, ((Integer) getField(p1Inv, "setCalls")).intValue(), "Alice untouched by Cara's command");
             checkEq(1, ((Integer) getField(p3Inv, "setCalls")).intValue(), "Cara inventory updated");
+
+            // W8 #10: CMD_SET_PLAYER_SLOT with non-zero metaId (no applyComponents handle on stub) MUST reject with INV_META_REJECT!
+            int bobMeta = invSync.getSlot(202L, 0).metaId();
+            int rejectBefore26 = countDiag26(diag, "INV_META_REJECT");
+            byte[] badMetaPayload = PlayerInvSync.encodeSetPlayerSlotCmd(2, 9, stoneHash, 303L, bobMeta);
+            byte[] badMetaRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SET_PLAYER_SLOT, 0, badMetaPayload, 0, badMetaPayload.length);
+            check(rt.rings().serverCmd.tryPush(badMetaRec, 0, badMetaRec.length), "push bad-meta CMD_SET_PLAYER_SLOT");
+            rt.drainServerCommands();
+            checkEq(1, ((Integer) getField(p3Inv, "setCalls")).intValue(),
+                "W8 #10 (26): cached patch w/o apply handle rejected (Cara untouched)");
+            check(countDiag26(diag, "INV_META_REJECT") > rejectBefore26,
+                "W8 #10 (26): INV_META_REJECT logged");
+
+            // W8 #10: uncached unknown non-zero metaId also rejected with INV_META_REJECT.
+            int unknownMeta = rt.componentBridge().internPatch(Collections.singletonList(
+                ComponentInternBridge.ComponentEntry.present("minecraft:damage", new byte[] { 3 })));
+            int rejectBefore26b = countDiag26(diag, "INV_META_REJECT");
+            byte[] unkPayload = PlayerInvSync.encodeSetPlayerSlotCmd(2, 4, stoneHash, 303L, unknownMeta);
+            byte[] unkRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_SET_PLAYER_SLOT, 0, unkPayload, 0, unkPayload.length);
+            check(rt.rings().serverCmd.tryPush(unkRec, 0, unkRec.length), "push unknown-meta CMD_SET_PLAYER_SLOT");
+            rt.drainServerCommands();
+            checkEq(1, ((Integer) getField(p3Inv, "setCalls")).intValue(),
+                "W8 #10 (26): unknown metaId rejected (Cara untouched)");
+            check(countDiag26(diag, "INV_META_REJECT") > rejectBefore26b,
+                "W8 #10 (26): INV_META_REJECT logged for unknown metaId");
+
+            // W8 #7: ShaderGbufferBridge frame hooks on 26.1.2.
+            int[] gbProgs26 = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            gbProgs26[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 26;
+            rt.setGbufferShaderPrograms(true, gbProgs26, 3, 0, 1024, 0, 0, 0);
+            ad.onFrameBegin(mc);
+            check(rt.gbufferBridge().isInFrame(), "W8 #7 (26): gbuffer enters frame on onFrameBegin");
+            ad.onFrameEnd(mc);
+            check(!rt.gbufferBridge().isInFrame(), "W8 #7 (26): gbuffer exits frame on onFrameEnd");
+            rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
 
             // Player leave removes Bob only.
             rawPlayers.remove(p2);

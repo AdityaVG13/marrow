@@ -179,6 +179,7 @@ public final class MinecraftAdapter17 implements
     private static final String MC_MATERIAL = "net/minecraft/block/material/Material";
     private static final String MC_CREATIVE_TABS = "net/minecraft/creativetab/CreativeTabs";
     private static final String MC_REGISTRY_NAMESPACED = "net/minecraft/util/RegistryNamespaced";
+    private static final String MC_OBJECT_INT_MAP = "net/minecraft/util/ObjectIntIdentityMap";
     private static final String MC_TEXTURE_MAP = "net/minecraft/client/renderer/texture/TextureMap";
     private static final String MC_ABSTRACT_TEXTURE = "net/minecraft/client/renderer/texture/AbstractTexture";
     private static final String MC_ITEXTURE_OBJECT = "net/minecraft/client/renderer/texture/ITextureObject";
@@ -417,7 +418,13 @@ public final class MinecraftAdapter17 implements
     private volatile Object creativeTabsSyncedWorld;
     private volatile boolean portChangeListenerInstalled;
     private volatile Path lastLoadedWorldDir;
+    private volatile Path lastPreLoadedWorldDir;
     private volatile long lastLoadedMcntHash;
+    private volatile boolean vanillaCatalogPublished;
+    private final Object portBusLock = new Object();
+    private volatile VanillaPortBusBridge portBusBridge;
+    private volatile ClassLoader portBusBridgeLoader;
+    private volatile long lastStorageTransferMoved;
     private volatile byte[] lastMrcpDigest;
     private volatile int activeScreenId;
     private volatile boolean marrowScreenOpen;
@@ -652,6 +659,33 @@ public final class MinecraftAdapter17 implements
         return stackSerializer;
     }
 
+    /** Returns the signed count moved by the most recent {@code CMD_STORAGE_TRANSFER}. */
+    public long lastStorageTransferMoved() {
+        return lastStorageTransferMoved;
+    }
+
+    /** Returns the lazily bound {@link VanillaPortBusBridge}, or {@code null} when unavailable. */
+    public VanillaPortBusBridge vanillaPortBusBridge() {
+        ClassLoader cl = this.loader != null ? this.loader : MinecraftAdapter17.class.getClassLoader();
+        return ensurePortBusBridge(cl);
+    }
+
+    /** Queries the face-filtered vanilla container summary at {@code (dim, x, y, z, face)}. */
+    public VanillaPortBusBridge.ContainerSummary queryVanillaPort(int dim, int x, int y, int z, int face) {
+        Object srv = activeServer();
+        if (srv == null || h.srvWorldForDim == null) {
+            return VanillaPortBusBridge.ContainerSummary.absent(face, false);
+        }
+        Object world = invokeObjInt(h.srvWorldForDim, srv, dim);
+        if (world == null) {
+            return VanillaPortBusBridge.ContainerSummary.absent(face, false);
+        }
+        VanillaPortBusBridge bridge = ensurePortBusBridge(world.getClass().getClassLoader());
+        return bridge != null
+            ? bridge.queryWorldSummary(world, x, y, z, face)
+            : VanillaPortBusBridge.ContainerSummary.absent(face, false);
+    }
+
     /** Builds the resolved {@link Mc17PatchPlan} matching this runtime's mode and mappings. */
     public Mc17PatchPlan buildPatchPlan() {
         return Mc17PatchPlan.resolve(symbols, rt.isHeadless(), rt.isDedicatedServer(), diag);
@@ -872,6 +906,7 @@ public final class MinecraftAdapter17 implements
         if (justInitialized) {
             rt.setClientInstance(mcInst);
         }
+        publishVanillaRegistryCatalogIfNeeded(cl);
         syncBridgeState();
         lastFrameNs = System.nanoTime();
     }
@@ -977,6 +1012,10 @@ public final class MinecraftAdapter17 implements
         // HostCoreRuntime.onFrameBegin resets the per-frame wheel latch, flushes input/render,
         // dispatches HOOK_FRAME_BEGIN, syncs client outputs, and drains client commands
         // without calling backend.pollControl.
+        ShaderGbufferBridge gb = rt.gbufferBridge();
+        if (gb != null && gb.isEnabled()) {
+            gb.beginFrame(dt);
+        }
         int out = rt.onFrameBegin(mcInst);
         applyOut(out);
     }
@@ -985,6 +1024,10 @@ public final class MinecraftAdapter17 implements
     public void onFrameEnd(Object mcInst) {
         this.clientThread = Thread.currentThread();
         int out = rt.onFrameEnd(mcInst);
+        ShaderGbufferBridge gb = rt.gbufferBridge();
+        if (gb != null && gb.isEnabled() && gb.isInFrame()) {
+            gb.endFrame();
+        }
         applyOut(out);
     }
 
@@ -1127,6 +1170,9 @@ public final class MinecraftAdapter17 implements
             }
         } finally {
             rt.endResourceReload();
+            publishVanillaRegistryCatalogIfNeeded(this.loader != null
+                ? this.loader
+                : (resourceManager != null ? resourceManager.getClass().getClassLoader() : null));
         }
     }
 
@@ -3601,10 +3647,79 @@ public final class MinecraftAdapter17 implements
     }
 
     @Override
+    public synchronized void onWorldBeforeChunksLoad(Object saveDirOrServer) {
+        onWorldBeforeChunksLoad(saveDirOrServer, null);
+    }
+
+    @Override
+    public synchronized void onWorldBeforeChunksLoad(Object serverOrDir, String folderName) {
+        Object srv = null;
+        Path dir = null;
+        if (serverOrDir instanceof Path) {
+            dir = ((Path) serverOrDir).toAbsolutePath();
+        } else if (serverOrDir instanceof File) {
+            dir = ((File) serverOrDir).toPath().toAbsolutePath();
+        } else if (serverOrDir instanceof String) {
+            String s = ((String) serverOrDir).trim();
+            if (!s.isEmpty()) {
+                dir = java.nio.file.Paths.get(s).toAbsolutePath();
+            }
+        } else if (serverOrDir != null) {
+            ClassLoader cl = serverOrDir.getClass().getClassLoader();
+            if (cl != null) {
+                ensureHandles(cl);
+            }
+            if (h.clsISaveHandler != null && h.clsISaveHandler.isInstance(serverOrDir)
+                && h.saveHandlerGetWorldDir != null) {
+                Object fileObj = invokeObj0(h.saveHandlerGetWorldDir, serverOrDir);
+                if (fileObj instanceof File) {
+                    dir = ((File) fileObj).toPath().toAbsolutePath();
+                }
+            } else {
+                srv = serverOrDir;
+                this.serverRef = srv;
+                ensureDedicatedServerInitialized(srv);
+                if (folderName != null && !folderName.isEmpty() && h.srvAnvilFile != null) {
+                    Object base = readObjField(h.srvAnvilFile, srv);
+                    if (base instanceof File) {
+                        dir = new File((File) base, folderName).toPath().toAbsolutePath();
+                    }
+                }
+                if (dir == null) {
+                    dir = resolveWorldDirectory(srv);
+                }
+            }
+        }
+        if (dir == null && folderName != null && !folderName.isEmpty()) {
+            Path existing = rt.worldDir();
+            dir = existing != null ? existing.toAbsolutePath() : null;
+        }
+        if (dir != null) {
+            Path normDir = dir.toAbsolutePath().normalize();
+            handleWorldLoad(srv, normDir);
+            this.lastPreLoadedWorldDir = normDir;
+            diag.info("MC17_WORLD_RECONCILED_PRE_CHUNK", "Reconciled WorldIdMap17 before chunks load: " + normDir);
+        }
+    }
+
+    @Override
     public void onWorldEvent(int hookBitIdx, Object server, int versionTag) {
         ensureDedicatedServerInitialized(server);
         if (hookBitIdx == 25) {
-            handleWorldLoad(server, resolveWorldDirectory(server));
+            Path rawDir = resolveWorldDirectory(server);
+            Path dir = rawDir != null ? rawDir.toAbsolutePath().normalize() : null;
+            Path pre = this.lastPreLoadedWorldDir;
+            if (worldLoadBookkeepingDone && dir != null && dir.equals(pre)) {
+                this.lastPreLoadedWorldDir = null;
+                if (server != null) {
+                    this.serverRef = server;
+                }
+                registerMrcpRecipesFromClot();
+                publishVanillaRegistryCatalogIfNeeded(server != null ? server.getClass().getClassLoader() : this.loader);
+                return;
+            }
+            this.lastPreLoadedWorldDir = null;
+            handleWorldLoad(server, dir);
         } else if (hookBitIdx == 26) {
             handleWorldSave(server, resolveWorldDirectory(server));
         } else {
@@ -3684,9 +3799,15 @@ public final class MinecraftAdapter17 implements
                 }
             }
             for (RegisteredBinding b : itemBindings.values()) {
-                int numId = b.name != null ? map.itemId(b.name) : -1;
+                int numId = -1;
+                if (b.name != null) {
+                    numId = blockNames.contains(b.name) ? map.blockId(b.name) : map.itemId(b.name);
+                }
                 int bindId = (numId >= 0 && numId <= WorldIdMap17.ITEM_ID_MAX) ? numId : b.numericId;
                 map.bindItem(b.defId, bindId, b.obj);
+                if (blockNames.contains(b.name) && bindId != b.numericId) {
+                    itemBindings.put(Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, bindId, b.obj));
+                }
             }
         }
 
@@ -3701,12 +3822,97 @@ public final class MinecraftAdapter17 implements
             }
         }
 
+        remapVanillaRegistryEntries17(map);
         this.lastLoadedWorldDir = dir;
         this.worldLoadBookkeepingDone = true;
         this.worldSaveBookkeepingDone = false;
         this.appliedPortGenerations.clear();
         registerMrcpRecipesFromClot();
+        publishVanillaRegistryCatalogIfNeeded(server != null ? server.getClass().getClassLoader() : this.loader);
         return applyServerOut(out);
+    }
+
+    private void remapVanillaRegistryEntries17(WorldIdMap17 map) {
+        if (map == null || h.regAddObject == null) {
+            return;
+        }
+        Object blkReg = readStaticObj(h.blockRegistryGet);
+        if (blkReg != null && !blockBindings.isEmpty()) {
+            remapSingleRegistry17(blkReg, blockBindings, map, true);
+        }
+        Object itemReg = readStaticObj(h.itemRegistryGet);
+        if (itemReg != null) {
+            if (!blockItemBindings.isEmpty()) {
+                remapSingleRegistry17(itemReg, blockItemBindings, map, true);
+            }
+            if (!itemBindings.isEmpty()) {
+                remapSingleRegistry17(itemReg, itemBindings, map, false);
+            }
+        }
+    }
+
+    private void remapSingleRegistry17(
+        Object reg, Map<Integer, RegisteredBinding> bindings, WorldIdMap17 map, boolean useBlockIds
+    ) {
+        Map<Integer, Object> oldById = null;
+        Set<Integer> newIds = null;
+        List<RegisteredBinding> updates = null;
+        for (RegisteredBinding b : bindings.values()) {
+            if (b == null || b.name == null || b.obj == null) {
+                continue;
+            }
+            int targetId = useBlockIds ? map.blockId(b.name) : map.itemId(b.name);
+            int maxId = useBlockIds ? WorldIdMap17.BLOCK_ID_MAX : WorldIdMap17.ITEM_ID_MAX;
+            if (targetId < 0 || targetId > maxId || targetId == b.numericId) {
+                continue;
+            }
+            if (oldById == null) {
+                oldById = new LinkedHashMap<Integer, Object>();
+                newIds = new HashSet<Integer>();
+                updates = new ArrayList<RegisteredBinding>();
+            }
+            oldById.put(Integer.valueOf(b.numericId), b.obj);
+            newIds.add(Integer.valueOf(targetId));
+            updates.add(new RegisteredBinding(b.defId, b.name, targetId, b.obj));
+        }
+        if (updates == null) {
+            return;
+        }
+        clearVacatedRegistrySlots17(reg, oldById, newIds);
+        for (int i = 0; i < updates.size(); i++) {
+            RegisteredBinding u = updates.get(i);
+            try {
+                h.regAddObject.invoke(reg, u.numericId, u.name, u.obj);
+                bindings.put(Integer.valueOf(u.defId), u);
+            } catch (Throwable t) {
+                reportInvokeErrorOnce("remapSingleRegistry17", t);
+            }
+        }
+        diag.info("MC17_REGISTRY_REMAPPED",
+            "Remapped " + updates.size() + " 1.7.10 " + (useBlockIds ? "block" : "item") + " registry IDs");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void clearVacatedRegistrySlots17(Object reg, Map<Integer, Object> oldById, Set<Integer> newIds) {
+        if (h.regUnderlyingIntMap == null || h.objIntObjectList == null || oldById.isEmpty()) {
+            return;
+        }
+        Object idMap = readObjField(h.regUnderlyingIntMap, reg);
+        Object listObj = idMap != null ? readObjField(h.objIntObjectList, idMap) : null;
+        if (!(listObj instanceof List<?>)) {
+            return;
+        }
+        List<Object> list = (List<Object>) listObj;
+        for (Map.Entry<Integer, Object> e : oldById.entrySet()) {
+            Integer oldId = e.getKey();
+            if (newIds.contains(oldId)) {
+                continue;
+            }
+            int idx = oldId.intValue();
+            if (idx >= 0 && idx < list.size() && list.get(idx) == e.getValue()) {
+                list.set(idx, null);
+            }
+        }
     }
 
     /** Atomically saves {@code <world>/data/marrow/registry_remap.msav} and dispatches {@code HOOK_WORLD_SAVE}. */
@@ -4157,33 +4363,53 @@ public final class MinecraftAdapter17 implements
                 hash = 1L;
             }
             if (hash != lastLoadedMcntHash) {
-                if (valid.size() == 1) {
-                    rt.loadContentDefs(valid.get(0));
-                } else {
-                    Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
-                    int anonIdx = 0;
-                    for (int i = 0; i < valid.size(); i++) {
-                        byte[] sec = valid.get(i);
+                Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
+                int anonIdx = 0;
+                int blockDefOffset = 0;
+                int itemDefOffset = 0;
+                for (int i = 0; i < valid.size(); i++) {
+                    byte[] sec = valid.get(i);
+                    if (i == 0) {
                         rt.loadContentDefs(sec);
-                        try {
-                            ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(sec);
-                            for (int j = 0; j < decoded.length; j++) {
-                                ItemDef88 it = decoded[j];
-                                if (it == null) {
-                                    continue;
-                                }
-                                String key = (it.id != null && !it.id.isEmpty()) ? it.id : ("#" + (anonIdx++));
-                                if (!mergedItems.containsKey(key)) {
-                                    mergedItems.put(key, it);
-                                }
+                    }
+                    int partBlockCount = parseMcntBlocks(sec).length;
+                    int partItemCount = 0;
+                    try {
+                        ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(sec);
+                        partItemCount = decoded.length;
+                        for (int j = 0; j < decoded.length; j++) {
+                            ItemDef88 it = decoded[j];
+                            if (it == null) {
+                                continue;
                             }
-                        } catch (IllegalArgumentException e) {
-                            diag.warn("MC17_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
+                            int baseDef = it.defId >= 0 ? it.defId : j;
+                            int newDefId = itemDefOffset + baseDef;
+                            int newBlockId = (it.category == ItemDef88.ITEM_BLOCK_ITEM
+                                && partBlockCount > 0 && it.blockId >= 0 && it.blockId < partBlockCount)
+                                ? (blockDefOffset + it.blockId)
+                                : it.blockId;
+                            ItemDef88 rebased = rebaseItemDef17(it, newDefId, newBlockId);
+                            String norm = canonicalRegistryName17(rebased.id);
+                            String key = norm != null
+                                ? norm
+                                : ((rebased.id != null && !rebased.id.isEmpty()) ? rebased.id : ("#" + (anonIdx++)));
+                            ItemDef88 existing = mergedItems.get(key);
+                            if (existing != null) {
+                                diag.error("MCNT_DUP_NAME",
+                                    "Duplicate item registry name '" + key + "' in MCNT section " + i
+                                        + " (defId=" + rebased.defId + "); keeping defId=" + existing.defId);
+                                continue;
+                            }
+                            mergedItems.put(key, rebased);
                         }
+                    } catch (IllegalArgumentException e) {
+                        diag.warn("MC17_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
                     }
-                    if (!mergedItems.isEmpty()) {
-                        rt.loadItemDefs(mergedItems.values().toArray(new ItemDef88[mergedItems.size()]));
-                    }
+                    blockDefOffset += partBlockCount;
+                    itemDefOffset += partItemCount;
+                }
+                if (!mergedItems.isEmpty()) {
+                    rt.loadItemDefs(mergedItems.values().toArray(new ItemDef88[mergedItems.size()]));
                 }
                 lastLoadedMcntHash = hash;
             }
@@ -4192,27 +4418,67 @@ public final class MinecraftAdapter17 implements
         return valid;
     }
 
+    private static String canonicalRegistryName17(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) {
+            return null;
+        }
+        int colon = s.indexOf(':');
+        if (colon < 0) {
+            return "minecraft:" + s;
+        }
+        if (colon == 0 || colon == s.length() - 1 || s.indexOf(':', colon + 1) >= 0) {
+            return null;
+        }
+        return s;
+    }
+
+    private static ItemDef88 rebaseItemDef17(ItemDef88 it, int defId, int blockId) {
+        if (it.defId == defId && it.blockId == blockId) {
+            return it;
+        }
+        return new ItemDef88(
+            defId, it.id, it.idHash, it.nameOff, it.nameLen,
+            it.maxStack, it.enchantability, it.durability, it.rarity, it.category,
+            it.harvestTier, it.armorSlot, it.attackDamage, it.attackSpeed, it.miningSpeed,
+            it.armorDefense, it.armorToughness, it.knockbackRes, it.nutrition, it.reserved54,
+            it.saturation, it.flags, it.energyCap, blockId, it.modelId, it.tabId, it.reserved84);
+    }
+
     private static BlockDef17[] mergeMcntBlocks17(List<byte[]> sections) {
+        return mergeMcntBlocks17(sections, null);
+    }
+
+    private static BlockDef17[] mergeMcntBlocks17(List<byte[]> sections, HostDiagRing diag) {
         if (sections == null || sections.isEmpty()) {
             return new BlockDef17[0];
         }
-        if (sections.size() == 1) {
-            return parseMcntBlocks(sections.get(0));
-        }
         Map<String, BlockDef17> merged = new LinkedHashMap<String, BlockDef17>();
+        int blockDefOffset = 0;
         for (int i = 0; i < sections.size(); i++) {
-            BlockDef17[] part = parseMcntBlocks(sections.get(i));
+            BlockDef17[] part = parseMcntBlocks(sections.get(i), blockDefOffset);
             for (int j = 0; j < part.length; j++) {
                 BlockDef17 b = part[j];
                 if (b == null || b.id == null || b.id.isEmpty()) {
                     continue;
                 }
-                String norm = normalizeResourceId(b.id);
+                String norm = canonicalRegistryName17(b.id);
                 String key = norm != null ? norm : b.id;
-                if (!merged.containsKey(key)) {
-                    merged.put(key, b);
+                BlockDef17 existing = merged.get(key);
+                if (existing != null) {
+                    if (diag != null) {
+                        diag.error("MCNT_DUP_NAME",
+                            "Duplicate block registry name '" + key + "' in MCNT section " + i
+                                + " (defId=" + b.defId + "); keeping defId=" + existing.defId);
+                    }
+                    continue;
                 }
+                merged.put(key, b);
             }
+            blockDefOffset += part.length;
         }
         return merged.values().toArray(new BlockDef17[merged.size()]);
     }
@@ -4521,7 +4787,7 @@ public final class MinecraftAdapter17 implements
         this.loader = use;
         SymHandles sh = ensureHandles(use);
         List<byte[]> mcnts = ensureAllContentDefsLoaded();
-        BlockDef17[] blocks = mergeMcntBlocks17(mcnts);
+        BlockDef17[] blocks = mergeMcntBlocks17(mcnts, diag);
         if (blocks.length == 0) {
             blocksRegistered = true;
             return;
@@ -4675,6 +4941,14 @@ public final class MinecraftAdapter17 implements
             try {
                 boolean hasArmor = false;
                 boolean hasStandalone = false;
+                Map<String, RegisteredBinding> blockBindingsByName = new LinkedHashMap<String, RegisteredBinding>();
+                for (RegisteredBinding b : blockBindings.values()) {
+                    if (b != null && b.name != null && !b.name.isEmpty()) {
+                        blockBindingsByName.put(b.name, b);
+                    }
+                }
+                Map<Integer, ItemDef88> blockItemDefByBlockId = new LinkedHashMap<Integer, ItemDef88>();
+                Map<String, ItemDef88> blockItemDefByName = new LinkedHashMap<String, ItemDef88>();
                 List<String> standaloneNames = new ArrayList<String>(items.length);
                 for (int i = 0; i < items.length; i++) {
                     ItemDef88 it = items[i];
@@ -4682,11 +4956,16 @@ public final class MinecraftAdapter17 implements
                         continue;
                     }
                     ProxyItemFactory.registerItemDef(it);
+                    String norm = normalizeResourceId(it.id);
                     if (it.category == ItemDef88.ITEM_BLOCK_ITEM
-                        && blockBindings.containsKey(Integer.valueOf(it.blockId))) {
+                        && (blockBindings.containsKey(Integer.valueOf(it.blockId))
+                            || (norm != null && blockBindingsByName.containsKey(norm)))) {
+                        blockItemDefByBlockId.putIfAbsent(Integer.valueOf(it.blockId), it);
+                        if (norm != null) {
+                            blockItemDefByName.putIfAbsent(norm, it);
+                        }
                         continue;
                     }
-                    String norm = normalizeResourceId(it.id);
                     if (norm != null) {
                         standaloneNames.add(norm);
                     }
@@ -4701,6 +4980,7 @@ public final class MinecraftAdapter17 implements
 
                 WorldIdMap17 map = rt.worldIdMap17();
                 int reusedBlockItems = 0;
+                int replacedBlockItems = 0;
                 if (!blockBindings.isEmpty()) {
                     Constructor<?> biCtor = (sh.clsBlock != null && proxyBlockItemClass != null)
                         ? proxyBlockItemClass.getConstructor(sh.clsBlock, int.class)
@@ -4710,30 +4990,57 @@ public final class MinecraftAdapter17 implements
                             continue;
                         }
                         try {
+                            ItemDef88 blkItemDef = blockItemDefByBlockId.get(Integer.valueOf(b.defId));
+                            if (blkItemDef == null) {
+                                blkItemDef = blockItemDefByName.get(b.name);
+                            }
+                            int proxyDefId = blkItemDef != null ? blkItemDef.defId : b.defId;
                             boolean hasId = invokeBoolInt(sh.regContainsId, itemReg, b.numericId);
                             boolean hasKey = !hasId && invokeBool1(sh.regContainsKey, itemReg, b.name);
+                            boolean replacingPlain = false;
+                            Object existing = null;
                             if (hasId || hasKey) {
-                                Object existing = hasId
+                                existing = hasId
                                     ? (sh.regGetObjectById != null ? invokeObjInt(sh.regGetObjectById, itemReg, b.numericId) : null)
                                     : (sh.regGetObject != null ? invokeObj1(sh.regGetObject, itemReg, b.name) : null);
-                                if (existing != null && !blockItemBindings.containsKey(Integer.valueOf(b.defId))) {
-                                    if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
-                                        map.bindItem(b.defId, b.numericId, existing);
+                                boolean isPlainItemBlock = existing != null
+                                    && sh.clsItemBlock != null
+                                    && existing.getClass() == sh.clsItemBlock
+                                    && (sh.itemBlockBlockField == null
+                                        || readObjField(sh.itemBlockBlockField, existing) == b.obj);
+                                if (isPlainItemBlock && biCtor != null) {
+                                    replacingPlain = true;
+                                } else {
+                                    if (isPlainItemBlock && biCtor == null) {
+                                        diag.warn("MC17_BLOCKITEM_REUSE_PLAIN",
+                                            "ProxyBlockItem unavailable; keeping plain ItemBlock for " + b.name);
                                     }
-                                    blockItemBindings.put(
-                                        Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, existing));
-                                    itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), existing);
-                                    itemObjToName.put(existing, b.name);
-                                    registeredItemCount++;
-                                    reusedBlockItems++;
+                                    if (existing != null && !blockItemBindings.containsKey(Integer.valueOf(b.defId))) {
+                                        if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
+                                            map.bindItem(b.defId, b.numericId, existing);
+                                        }
+                                        blockItemBindings.put(
+                                            Integer.valueOf(b.defId), new RegisteredBinding(b.defId, b.name, b.numericId, existing));
+                                        itemHashToObj.put(Long.valueOf(Xxh64.hash(b.name)), existing);
+                                        itemObjToName.put(existing, b.name);
+                                        registeredItemCount++;
+                                        reusedBlockItems++;
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                             if (biCtor == null) {
                                 continue;
                             }
-                            Object bi = biCtor.newInstance(b.obj, Integer.valueOf(b.defId));
+                            Object bi = biCtor.newInstance(b.obj, Integer.valueOf(proxyDefId));
+                            if (blkItemDef != null) {
+                                configureProxyItem17(sh, bi, blkItemDef, b.name);
+                            }
                             sh.regAddObject.invoke(itemReg, b.numericId, b.name, bi);
+                            if (replacingPlain && existing != null) {
+                                itemObjToName.remove(existing);
+                                replacedBlockItems++;
+                            }
                             if (!itemBindings.containsKey(Integer.valueOf(b.defId))) {
                                 map.bindItem(b.defId, b.numericId, bi);
                             }
@@ -4751,6 +5058,10 @@ public final class MinecraftAdapter17 implements
                                 "Failed binding block item " + b.name + " (defId=" + b.defId + "): " + t);
                         }
                     }
+                }
+                if (replacedBlockItems > 0) {
+                    diag.info("MC17_BLOCKITEMS_REPLACED_PROXY",
+                        "Replaced " + replacedBlockItems + " vanilla ItemBlock entries with ProxyBlockItem");
                 }
                 if (reusedBlockItems > 0) {
                     diag.info("MC17_BLOCKITEMS_BOUND_EXISTING",
@@ -4781,8 +5092,15 @@ public final class MinecraftAdapter17 implements
                             continue;
                         }
                         if (it.category == ItemDef88.ITEM_BLOCK_ITEM
-                            && blockBindings.containsKey(Integer.valueOf(it.blockId))) {
+                            && (blockBindings.containsKey(Integer.valueOf(it.blockId))
+                                || blockBindingsByName.containsKey(norm))) {
                             RegisteredBinding bb = blockItemBindings.get(Integer.valueOf(it.blockId));
+                            if (bb == null) {
+                                RegisteredBinding bMatch = blockBindingsByName.get(norm);
+                                if (bMatch != null) {
+                                    bb = blockItemBindings.get(Integer.valueOf(bMatch.defId));
+                                }
+                            }
                             if (bb != null && bb.obj != null && !itemBindings.containsKey(Integer.valueOf(it.defId))) {
                                 registerItemBinding(it.defId, norm, bb.numericId, bb.obj);
                             }
@@ -4836,23 +5154,7 @@ public final class MinecraftAdapter17 implements
                         if (obj == null) {
                             continue;
                         }
-                        int maxStack = spec.effectiveMaxStack > 0 ? Math.min(64, spec.effectiveMaxStack) : 64;
-                        if (sh.itemSetMaxStack != null) {
-                            sh.itemSetMaxStack.invoke(obj, maxStack);
-                        }
-                        if (spec.effectiveMaxDamage > 0 && sh.itemSetMaxDamage != null) {
-                            sh.itemSetMaxDamage.invoke(obj, spec.effectiveMaxDamage);
-                        }
-                        if (sh.itemSetUnlocName != null) {
-                            sh.itemSetUnlocName.invoke(obj, norm.replace(':', '.'));
-                        }
-                        if (sh.itemSetTexName != null) {
-                            sh.itemSetTexName.invoke(obj, norm);
-                        }
-                        Object tab = chooseCreativeTab17(sh, it);
-                        if (tab != null && sh.itemSetCreativeTab != null) {
-                            sh.itemSetCreativeTab.invoke(obj, tab);
-                        }
+                        configureProxyItem17(sh, obj, it, norm);
                         sh.regAddObject.invoke(itemReg, numId, norm, obj);
                         used.add(Integer.valueOf(numId));
                         registerItemBinding(it.defId, norm, numId, obj);
@@ -4935,6 +5237,28 @@ public final class MinecraftAdapter17 implements
         populateCreativeTabs(mcInst.getClass().getClassLoader());
     }
 
+    private static void configureProxyItem17(SymHandles sh, Object itemObj, ItemDef88 it, String norm)
+        throws Throwable {
+        ProxyItemFactory.BoundItemSpec spec = ProxyItemFactory.bindSpec(it, HostAbi.MC_1_7_10);
+        int maxStack = spec.effectiveMaxStack > 0 ? Math.min(64, spec.effectiveMaxStack) : 64;
+        if (sh.itemSetMaxStack != null) {
+            sh.itemSetMaxStack.invoke(itemObj, maxStack);
+        }
+        if (spec.effectiveMaxDamage > 0 && sh.itemSetMaxDamage != null) {
+            sh.itemSetMaxDamage.invoke(itemObj, spec.effectiveMaxDamage);
+        }
+        if (sh.itemSetUnlocName != null) {
+            sh.itemSetUnlocName.invoke(itemObj, norm.replace(':', '.'));
+        }
+        if (sh.itemSetTexName != null) {
+            sh.itemSetTexName.invoke(itemObj, norm);
+        }
+        Object tab = chooseCreativeTab17(sh, it);
+        if (tab != null && sh.itemSetCreativeTab != null) {
+            sh.itemSetCreativeTab.invoke(itemObj, tab);
+        }
+    }
+
     private static Object chooseCreativeTab17(SymHandles sh, ItemDef88 it) {
         if ((it.category == ItemDef88.ITEM_ARMOR || it.category == ItemDef88.ITEM_WEAPON
             || it.category == ItemDef88.ITEM_BOW) && sh.tabCombat != null) {
@@ -4959,6 +5283,11 @@ public final class MinecraftAdapter17 implements
 
     /** Decodes block definitions from an {@code MCNT} v1 section buffer (stride 48). */
     public static BlockDef17[] parseMcntBlocks(byte[] raw) {
+        return parseMcntBlocks(raw, 0);
+    }
+
+    /** Decodes block definitions from an {@code MCNT} v1 section buffer starting at {@code defOffset}. */
+    public static BlockDef17[] parseMcntBlocks(byte[] raw, int defOffset) {
         if (raw == null || raw.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
             return new BlockDef17[0];
         }
@@ -5028,7 +5357,7 @@ public final class MinecraftAdapter17 implements
                 ? new String(raw, po + nameOff, nameLen, StandardCharsets.UTF_8)
                 : "";
             out[i] = new BlockDef17(
-                i,
+                defOffset + i,
                 Xxh64.le64(raw, a),
                 id,
                 Float.intBitsToFloat(Xxh64.le32(raw, a + 16)),
@@ -6002,10 +6331,114 @@ public final class MinecraftAdapter17 implements
         }
     }
 
+    private void publishVanillaRegistryCatalogIfNeeded(ClassLoader cl) {
+        if (vanillaCatalogPublished) {
+            return;
+        }
+        NativeBackend backend = rt.backend();
+        if (backend == null || !backend.isBound() || symbols == null) {
+            return;
+        }
+        ClassLoader useCl = cl != null ? cl
+            : (this.loader != null ? this.loader : MinecraftAdapter17.class.getClassLoader());
+        try {
+            List<VanillaRegistryCatalog.CatalogEntry> entries =
+                VanillaRegistryCatalog.collectFromRegistries(HostAbi.MC_1_7_10, symbols, useCl, diag);
+            if (entries == null || entries.isEmpty()) {
+                return;
+            }
+            String hex = VanillaRegistryCatalog.encodeHex(VanillaRegistryCatalog.encode(entries));
+            int rc = backend.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
+            if (rc == 0) {
+                vanillaCatalogPublished = true;
+            } else {
+                diag.warn("VCAT_PUBLISH_REJECTED",
+                    "MC17 setConfig rejected " + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX + " rc=" + rc);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("VCAT_PUBLISH_ERR", "MC17 failed publishing vanilla registry catalog: " + t);
+        }
+    }
+
+    private final VanillaPortBusBridge.ItemResolver portBusItemResolver =
+        new VanillaPortBusBridge.ItemResolver() {
+            @Override
+            public String getItemId(Object item) {
+                return resolveItemId(item);
+            }
+
+            @Override
+            public Object resolveItem(String itemId) {
+                String norm = VanillaPortBusBridge.normalizeItemId(itemId);
+                return norm.isEmpty() ? null : resolveItemByHash(Xxh64.hash(norm));
+            }
+        };
+
+    private VanillaPortBusBridge ensurePortBusBridge(ClassLoader cl) {
+        ClassLoader useCl = cl != null ? cl
+            : (this.loader != null ? this.loader : MinecraftAdapter17.class.getClassLoader());
+        VanillaPortBusBridge cur = portBusBridge;
+        if (cur != null && portBusBridgeLoader == useCl) {
+            return cur;
+        }
+        synchronized (portBusLock) {
+            if (portBusBridge != null && portBusBridgeLoader == useCl) {
+                return portBusBridge;
+            }
+            VanillaPortBusBridge created = VanillaPortBusBridge.createReflective(
+                HostAbi.MC_1_7_10, symbols, useCl, portBusItemResolver,
+                rt.componentBridge(), stackSerializer, diag);
+            portBusBridge = created;
+            portBusBridgeLoader = useCl;
+            return created;
+        }
+    }
+
+    private void executeStorageTransfer17(Object srv, VanillaPortBusBridge.StorageTransferRequest req) {
+        if (srv == null || h.srvWorldForDim == null) {
+            diag.warn("MC17_CMD_STORAGE_NOSRV", "CMD_STORAGE_TRANSFER dropped: server/worldServerForDimension unavailable");
+            lastStorageTransferMoved = 0L;
+            return;
+        }
+        Object world = invokeObjInt(h.srvWorldForDim, srv, req.dim);
+        if (world == null) {
+            diag.warn("MC17_CMD_STORAGE_NODIM", "CMD_STORAGE_TRANSFER unknown dim=" + req.dim);
+            lastStorageTransferMoved = 0L;
+            return;
+        }
+        VanillaPortBusBridge bridge = ensurePortBusBridge(world.getClass().getClassLoader());
+        VanillaPortBusBridge.TransferResult res =
+            bridge != null ? bridge.executeStorageTransfer(world, req) : null;
+        lastStorageTransferMoved = res != null ? res.signedDelta(req.delta >= 0L) : 0L;
+    }
+
     @Override
     public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
         Object srv = activeServer();
         switch (opcode) {
+            case HostAbi.CMD_STORAGE_TRANSFER: {
+                final VanillaPortBusBridge.StorageTransferRequest req =
+                    VanillaPortBusBridge.StorageTransferRequest.decode(payload, offset, length, flags);
+                if (req == null) {
+                    diag.warn("MC17_CMD_STORAGE_SHORT",
+                        "CMD_STORAGE_TRANSFER length=" + length + " < " + VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES);
+                    return false;
+                }
+                if (srv != null) {
+                    executeStorageTransfer17(srv, req);
+                } else {
+                    serverTasks.add(new ServerTask() {
+                        @Override
+                        public void run(Object s) {
+                            executeStorageTransfer17(s, req);
+                        }
+                    });
+                }
+                return true;
+            }
             case HostAbi.CMD_SET_BLOCK: {
                 if (length < 20) {
                     return false;
@@ -7238,8 +7671,8 @@ public final class MinecraftAdapter17 implements
         final ClassLoader ownerLoader;
         final MethodHandles.Lookup lookup = MethodHandles.lookup();
 
-        Class<?> clsBlock, clsItemStack, clsMaterial, clsArmorMaterial;
-        Class<?> clsTileEntity, clsIInventory, clsISidedInventory;
+        Class<?> clsBlock, clsItemBlock, clsItemStack, clsMaterial, clsArmorMaterial;
+        Class<?> clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
         Class<?> clsIResourcePack, clsReloadListener, clsResourceLocation, clsMetadataSerializer;
         Object matRock, matGlass, matWater, matLava, tabBlock, tabMisc, tabTools, tabCombat;
 
@@ -7266,6 +7699,7 @@ public final class MinecraftAdapter17 implements
 
         MethodHandle blockRegistryGet, itemRegistryGet;
         MethodHandle regAddObject, regGetObject, regGetObjectById, regContainsKey, regContainsId, regGetNameForObject;
+        MethodHandle regUnderlyingIntMap, objIntObjectList, itemBlockBlockField;
 
         MethodHandle blkSetHardness, blkSetResistance, blkSetLightLevel, blkSetLightOpacity;
         MethodHandle blkOpaqueSet, blkIsBlockContainerSet;
@@ -7291,7 +7725,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle invGetSize, invGetSlot, invSetSlot, invMarkDirty;
         MethodHandle sidedGetSlots;
 
-        MethodHandle srvInitiateShutdown, srvWorldForDim, srvGetCommandManager, srvGetConfigManager;
+        MethodHandle srvInitiateShutdown, srvWorldForDim, srvGetCommandManager, srvGetConfigManager, srvAnvilFile;
         MethodHandle scmPlayerList, scmTransferDim, cmdExecute;
 
         MethodHandle entWorldObj, entPrevX, entPrevY, entPrevZ, entPosX, entPosY, entPosZ;
@@ -7335,12 +7769,14 @@ public final class MinecraftAdapter17 implements
             ProxyBlockFactory.BlockSymbols bsyms = ProxyBlockFactory.BlockSymbols.forVersion(HostAbi.MC_1_7_10, symbols);
             ProxyItemFactory.ItemSymbols isyms = ProxyItemFactory.ItemSymbols.forVersion(HostAbi.MC_1_7_10, symbols);
             clsBlock = loadMappedClass(cl, MC_BLOCK, false);
+            clsItemBlock = loadMappedClass(cl, MC_ITEM_BLOCK, false);
             clsItemStack = loadMappedClass(cl, MC_ITEM_STACK, false);
             clsMaterial = loadMappedClass(cl, MC_MATERIAL, false);
             clsArmorMaterial = loadMappedOrFallbackClass(cl, MC_ITEM_ARMOR_MATERIAL, isyms.armorMaterial17);
             clsTileEntity = loadMappedClass(cl, MC_TILE_ENTITY, false);
             clsIInventory = loadMappedClass(cl, MC_IINVENTORY, false);
             clsISidedInventory = loadMappedOrFallbackClass(cl, MC_ISIDED_INVENTORY, bsyms.sidedInventory17);
+            clsISaveHandler = loadMappedClass(cl, MC_SAVE_HANDLER, false);
             clsIResourcePack = loadMappedClass(cl, MC_IRESOURCE_PACK, false);
             clsReloadListener = loadMappedClass(cl, MC_IRESOURCE_MANAGER_RELOAD_LISTENER, false);
             clsResourceLocation = loadMappedClass(cl, MC_RESOURCE_LOCATION, false);
@@ -7458,6 +7894,9 @@ public final class MinecraftAdapter17 implements
             regContainsKey = method(cl, MC_REGISTRY_NAMESPACED, "containsKey", "(Ljava/lang/String;)Z", false);
             regContainsId = method(cl, MC_REGISTRY_NAMESPACED, "containsId", "(I)Z", false);
             regGetNameForObject = method(cl, MC_REGISTRY_NAMESPACED, "getNameForObject", "(Ljava/lang/Object;)Ljava/lang/String;", false);
+            regUnderlyingIntMap = fieldGet(cl, MC_REGISTRY_NAMESPACED, "underlyingIntegerMap", false);
+            objIntObjectList = fieldGet(cl, MC_OBJECT_INT_MAP, "objectList", false);
+            itemBlockBlockField = fieldGet(cl, MC_ITEM_BLOCK, "field_150939_a", false);
 
             blkSetHardness = method(cl, MC_BLOCK, "setHardness", "(F)L" + MC_BLOCK + ";", false);
             blkSetResistance = method(cl, MC_BLOCK, "setResistance", "(F)L" + MC_BLOCK + ";", false);
@@ -7578,6 +8017,7 @@ public final class MinecraftAdapter17 implements
             srvWorldForDim = method(cl, MC_MINECRAFT_SERVER, "worldServerForDimension", "(I)L" + MC_WORLD_SERVER + ";", false);
             srvGetCommandManager = method(cl, MC_MINECRAFT_SERVER, "getCommandManager", "()L" + MC_CMD_MANAGER + ";", false);
             srvGetConfigManager = method(cl, MC_MINECRAFT_SERVER, "getConfigurationManager", "()L" + MC_SCM + ";", false);
+            srvAnvilFile = fieldGet(cl, MC_MINECRAFT_SERVER, "anvilFile", false);
             scmPlayerList = fieldGet(cl, MC_SCM, "playerEntityList", false);
             scmTransferDim = method(cl, MC_SCM, "transferPlayerToDimension", "(L" + MC_ENTITY_PLAYER_MP + ";I)V", false);
             cmdExecute = firstNonNull(

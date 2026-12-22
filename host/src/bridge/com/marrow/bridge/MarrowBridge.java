@@ -252,6 +252,14 @@ public final class MarrowBridge {
         default int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) {
             return 0;
         }
+
+        /** Called before 1.7.10 chunks deserialize so {@code WorldIdMap17} can reconcile first. */
+        default void onWorldBeforeChunksLoad(Object saveDirOrServer) {}
+
+        /** Called at {@code loadAllWorlds} entry before 1.7.10 worlds or chunks are created. */
+        default void onWorldBeforeChunksLoad(Object server, String folderName) {
+            onWorldBeforeChunksLoad(server);
+        }
     }
 
     /** Optional listener for G-buffer and render-type stage transitions. */
@@ -1344,7 +1352,9 @@ public final class MarrowBridge {
     }
 
     public static void onWorldEvent(int hookBitIdx, Object server, int tag) {
-        if ((activeHooksMask & (1L << (hookBitIdx & 63))) == 0L) {
+        int bitIdx = hookBitIdx & 63;
+        boolean isLifecycle = (bitIdx == 25 || bitIdx == 26);
+        if (!isLifecycle && hooks17 == null && (activeHooksMask & (1L << bitIdx)) == 0L) {
             return;
         }
         Dispatcher d = dispatcher;
@@ -1648,6 +1658,30 @@ public final class MarrowBridge {
                 h.onBeforeDisplayCreate();
             } catch (Throwable t) {
                 reportError("onBeforeDisplayCreate", t);
+            }
+        }
+    }
+
+    /** Bootstrap trampoline fired before 1.7.10 chunks load (never gated by {@link #activeHooksMask}). */
+    public static void onWorldBeforeChunksLoad(Object saveDir) {
+        Hooks17 h = hooks17;
+        if (h != null) {
+            try {
+                h.onWorldBeforeChunksLoad(saveDir);
+            } catch (Throwable t) {
+                reportError("onWorldBeforeChunksLoad", t);
+            }
+        }
+    }
+
+    /** Bootstrap trampoline fired at 1.7.10 {@code loadAllWorlds} entry before chunks load. */
+    public static void onWorldBeforeChunksLoad(Object server, String folderName) {
+        Hooks17 h = hooks17;
+        if (h != null) {
+            try {
+                h.onWorldBeforeChunksLoad(server, folderName);
+            } catch (Throwable t) {
+                reportError("onWorldBeforeChunksLoad", t);
             }
         }
     }

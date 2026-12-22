@@ -22,6 +22,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -108,9 +109,7 @@ public final class MinecraftAdapter26
     private static final int GLFW_CURSOR_NORMAL = 0x00034001;
     private static final int GLFW_CURSOR_DISABLED = 0x00034003;
 
-    private static final int CMD_STORAGE_TRANSFER_HEADER_BYTES = 40;
-    private static final int STORAGE_FLAG_SIMULATE = 1 << 0;
-    private static final int STORAGE_FLAG_EXACT_META = 1 << 1;
+    // CMD_STORAGE_TRANSFER wire header & flags live on VanillaPortBusBridge.
 
     private static final int MCNT_FLAG_SHAPES_V1 = 1 << 1;
     private static final int MSHP_MAGIC = 0x4D534850;
@@ -478,6 +477,12 @@ public final class MinecraftAdapter26
     private final Map<Object, Long> itemHashCache =
         Collections.synchronizedMap(new IdentityHashMap<Object, Long>());
     private final Map<Long, Object> itemByHash = new ConcurrentHashMap<Long, Object>();
+    private final Map<Object, String> itemNameByObj =
+        Collections.synchronizedMap(new IdentityHashMap<Object, String>());
+    private volatile boolean vanillaCatalogPublished;
+    private final Object portBusLock = new Object();
+    private volatile VanillaPortBusBridge portBusBridge;
+    private volatile ClassLoader portBusBridgeLoader;
     private final AtomicInteger globalInvGen = new AtomicInteger();
     private final ReusableSlotReader slotReader = new ReusableSlotReader();
     private final Set<String> loggedOnce = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -751,6 +756,7 @@ public final class MinecraftAdapter26
         long hash = ComponentInternBridge.xxh64(idString);
         itemHashCache.put(item, Long.valueOf(hash));
         itemByHash.put(Long.valueOf(hash), item);
+        itemNameByObj.put(item, idString);
         return hash;
     }
 
@@ -1558,6 +1564,7 @@ public final class MinecraftAdapter26
             refreshTerrainAtlasFromMinecraft(mc);
             refreshLightmapFromMinecraft(mc);
         }
+        publishVanillaRegistryCatalogIfNeeded(mc != null ? mc.getClass().getClassLoader() : resolveGameClassLoader());
         lastFrameNs = System.nanoTime();
     }
 
@@ -1599,12 +1606,20 @@ public final class MinecraftAdapter26
         runtime.hostFrame().putInt(
             HostAbi.HF_MC_SCREEN_OPEN,
             (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
+        ShaderGbufferBridge gb = runtime.gbufferBridge();
+        if (gb != null && gb.isEnabled()) {
+            gb.beginFrame(dt);
+        }
         int out = runtime.onFrameBegin(mc);
         applyClientControlOutputs(mc, out);
     }
 
     private void handleRunTickTail(Object mc, boolean advanceTime) {
         int out = runtime.onFrameEnd(mc);
+        ShaderGbufferBridge gb = runtime.gbufferBridge();
+        if (gb != null && gb.isEnabled() && gb.isInFrame()) {
+            gb.endFrame();
+        }
         applyClientControlOutputs(mc, out);
     }
 
@@ -2120,9 +2135,11 @@ public final class MinecraftAdapter26
             Path worldPath = resolveWorldRoot(sh, server);
             refreshServerLevels(sh, server);
             runtime.onWorldLoad(worldPath);
+            publishVanillaRegistryCatalogIfNeeded(server.getClass().getClassLoader());
             return;
         }
         runtime.onWorldLoad(server);
+        publishVanillaRegistryCatalogIfNeeded(resolveGameClassLoader());
     }
 
     private void handleServerTick(Object server) throws Throwable {
@@ -2473,27 +2490,57 @@ public final class MinecraftAdapter26
         return out;
     }
 
-    private void registerBlockMetaForSection(BlockDef[] part, Msh2ShapeReader msh2, ProxyBlockFactory.StatePropTable stateTable) {
-        for (int i = 0; i < part.length; i++) {
-            BlockDef b = part[i];
-            if (b == null || b.id.isEmpty()) {
-                continue;
-            }
-            if (b.shapeBox != null && b.shapeBox.length >= 6
-                && (msh2 == null || !msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
-                MarrowBridge.registerBlockShape(
-                    b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
-                    b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
-            }
-            int sb = normalizeStateBits(b.stateBits
-                | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
-            if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
-                ProxyBlockFactory.StatePropDef[] propsArr = (stateTable != null && b.defId < stateTable.blockCount())
-                    ? stateTable.propertiesForBlock(b.defId)
+    private static String canonicalRegistryName(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) {
+            return null;
+        }
+        int colon = s.indexOf(':');
+        if (colon < 0) {
+            return "minecraft:" + s;
+        }
+        if (colon == 0 || colon == s.length() - 1 || s.indexOf(':', colon + 1) >= 0) {
+            return null;
+        }
+        return s;
+    }
+
+    private static ItemDef88 rebaseItemDef(ItemDef88 it, int defId, int blockId) {
+        if (it.defId == defId && it.blockId == blockId) {
+            return it;
+        }
+        return new ItemDef88(
+            defId, it.id, it.idHash, it.nameOff, it.nameLen,
+            it.maxStack, it.enchantability, it.durability, it.rarity, it.category,
+            it.harvestTier, it.armorSlot, it.attackDamage, it.attackSpeed, it.miningSpeed,
+            it.armorDefense, it.armorToughness, it.knockbackRes, it.nutrition, it.reserved54,
+            it.saturation, it.flags, it.energyCap, blockId, it.modelId, it.tabId, it.reserved84);
+    }
+
+    private void registerBlockMetaForRow(
+        BlockDef b, int localIdx, Msh2ShapeReader msh2, ProxyBlockFactory.StatePropTable stateTable
+    ) {
+        if (b == null || b.id.isEmpty()) {
+            return;
+        }
+        if (b.shapeBox != null && b.shapeBox.length >= 6
+            && (msh2 == null || !msh2.hasShape(localIdx, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE))) {
+            MarrowBridge.registerBlockShape(
+                b.defId, b.shapeBox[0], b.shapeBox[1], b.shapeBox[2],
+                b.shapeBox[3], b.shapeBox[4], b.shapeBox[5]);
+        }
+        int sb = normalizeStateBits(b.stateBits
+            | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
+        if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
+            ProxyBlockFactory.StatePropDef[] propsArr =
+                (stateTable != null && localIdx >= 0 && localIdx < stateTable.blockCount())
+                    ? stateTable.propertiesForBlock(localIdx)
                     : new ProxyBlockFactory.StatePropDef[0];
-                ProxyBlockFactory.registerBlockState(
-                    new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
-            }
+            ProxyBlockFactory.registerBlockState(
+                new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
         }
     }
 
@@ -2509,50 +2556,93 @@ public final class MinecraftAdapter26
         }
         BlockDef[] blocks;
         ItemDef88[] items;
+        Set<Integer> blocksWithMsh2 = new java.util.HashSet<Integer>();
         if (validMcnts.isEmpty()) {
             blocks = new BlockDef[0];
             items = runtime.itemDefs();
-        } else if (validMcnts.size() == 1) {
-            byte[] mcnt = validMcnts.get(0);
-            runtime.loadContentDefs(mcnt);
-            blocks = parseMcntBlocks(mcnt);
-            try {
-                items = ItemDef88.decodeTableFromMcnt(mcnt);
-            } catch (IllegalArgumentException e) {
-                diag.warn("AD26_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
-                items = runtime.itemDefs();
-            }
-            registerBlockMetaForSection(blocks, runtime.shapeReader(), runtime.blockStateProps());
         } else {
             Map<String, BlockDef> mergedBlocks = new LinkedHashMap<String, BlockDef>();
             Map<String, ItemDef88> mergedItems = new LinkedHashMap<String, ItemDef88>();
             int anonItem = 0;
+            int blockDefOffset = 0;
+            int itemDefOffset = 0;
             for (int i = 0; i < validMcnts.size(); i++) {
                 byte[] sec = validMcnts.get(i);
-                runtime.loadContentDefs(sec);
-                BlockDef[] partBlocks = parseMcntBlocks(sec);
-                registerBlockMetaForSection(partBlocks, runtime.shapeReader(), runtime.blockStateProps());
-                for (int j = 0; j < partBlocks.length; j++) {
-                    BlockDef b = partBlocks[j];
-                    if (b != null && !b.id.isEmpty() && !mergedBlocks.containsKey(b.id)) {
-                        mergedBlocks.put(b.id, b);
+                Msh2ShapeReader secShapes = null;
+                ProxyBlockFactory.StatePropTable secProps = null;
+                if (i == 0) {
+                    runtime.loadContentDefs(sec);
+                    secShapes = runtime.shapeReader();
+                    secProps = runtime.blockStateProps();
+                } else {
+                    try {
+                        secShapes = Msh2ShapeReader.parseFromMcnt(sec);
+                    } catch (IllegalArgumentException e) {
+                        diag.warn("AD26_MCNT_SHAPE_ERR", "Invalid MCNT shapes in section " + i + ": " + e.getMessage());
+                    }
+                    try {
+                        secProps = ProxyBlockFactory.parseStatePropsFromMcnt(sec);
+                    } catch (IllegalArgumentException e) {
+                        diag.warn("AD26_MCNT_STATE_ERR", "Invalid MCNT state props in section " + i + ": " + e.getMessage());
                     }
                 }
+                BlockDef[] partBlocks = parseMcntBlocks(sec, blockDefOffset);
+                for (int j = 0; j < partBlocks.length; j++) {
+                    BlockDef b = partBlocks[j];
+                    if (b == null || b.id.isEmpty()) {
+                        continue;
+                    }
+                    String key = canonicalRegistryName(b.id);
+                    if (key == null) {
+                        key = b.id;
+                    }
+                    BlockDef existing = mergedBlocks.get(key);
+                    if (existing != null) {
+                        diag.error("MCNT_DUP_NAME",
+                            "Duplicate block registry name '" + key + "' in MCNT section " + i
+                                + " (defId=" + b.defId + "); keeping defId=" + existing.defId);
+                        continue;
+                    }
+                    mergedBlocks.put(key, b);
+                    if (secShapes != null && secShapes.hasShape(j, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE)) {
+                        blocksWithMsh2.add(Integer.valueOf(b.defId));
+                    }
+                    registerBlockMetaForRow(b, j, secShapes, secProps);
+                }
+                int partItemCount = 0;
                 try {
                     ItemDef88[] partItems = ItemDef88.decodeTableFromMcnt(sec);
+                    partItemCount = partItems.length;
                     for (int j = 0; j < partItems.length; j++) {
                         ItemDef88 it = partItems[j];
                         if (it == null) {
                             continue;
                         }
-                        String key = (it.id != null && !it.id.isEmpty()) ? it.id : ("#" + (anonItem++));
-                        if (!mergedItems.containsKey(key)) {
-                            mergedItems.put(key, it);
+                        int baseDef = it.defId >= 0 ? it.defId : j;
+                        int newDefId = itemDefOffset + baseDef;
+                        int newBlockId = (it.category == ItemDef88.ITEM_BLOCK_ITEM
+                            && partBlocks.length > 0 && it.blockId >= 0 && it.blockId < partBlocks.length)
+                            ? (blockDefOffset + it.blockId)
+                            : it.blockId;
+                        ItemDef88 rebased = rebaseItemDef(it, newDefId, newBlockId);
+                        String norm = canonicalRegistryName(rebased.id);
+                        String key = norm != null
+                            ? norm
+                            : ((rebased.id != null && !rebased.id.isEmpty()) ? rebased.id : ("#" + (anonItem++)));
+                        ItemDef88 existing = mergedItems.get(key);
+                        if (existing != null) {
+                            diag.error("MCNT_DUP_NAME",
+                                "Duplicate item registry name '" + key + "' in MCNT section " + i
+                                    + " (defId=" + rebased.defId + "); keeping defId=" + existing.defId);
+                            continue;
                         }
+                        mergedItems.put(key, rebased);
                     }
                 } catch (IllegalArgumentException e) {
                     diag.warn("AD26_MCNT_ITEM_ERR", "Invalid MCNT item table: " + e.getMessage());
                 }
+                blockDefOffset += partBlocks.length;
+                itemDefOffset += partItemCount;
             }
             blocks = mergedBlocks.values().toArray(new BlockDef[mergedBlocks.size()]);
             items = mergedItems.isEmpty()
@@ -2561,8 +2651,10 @@ public final class MinecraftAdapter26
             if (!mergedItems.isEmpty()) {
                 runtime.loadItemDefs(items);
             }
-            diag.info("AD26_MCNT_MERGED",
-                "Merged " + validMcnts.size() + " MCNT sections: blocks=" + blocks.length + " items=" + items.length);
+            if (validMcnts.size() > 1) {
+                diag.info("AD26_MCNT_MERGED",
+                    "Merged " + validMcnts.size() + " MCNT sections: blocks=" + blocks.length + " items=" + items.length);
+            }
         }
         runtime.syncProxyFactories();
         installProxyBlockCallbacks();
@@ -2695,6 +2787,7 @@ public final class MinecraftAdapter26
         int nItm = 0;
         int failedBlk = 0;
         int failedItm = 0;
+        int rowFailures = 0;
         boolean missingFactory = false;
         Msh2ShapeReader msh2 = runtime.shapeReader();
         try {
@@ -2724,7 +2817,14 @@ public final class MinecraftAdapter26
                     }
                     try {
                     Object rid = mIdParse.invokeExact((Object) b.id);
-                    if (rid == null || (boolean) mHas.invokeExact(blkReg, rid)) {
+                    if (rid == null) {
+                        failedBlk++;
+                        rowFailures++;
+                        diag.warn("MCNT_REG_ROW_FAIL",
+                            "AD26 block " + b.id + " (defId=" + b.defId + "): Identifier.tryParse returned null");
+                        continue;
+                    }
+                    if ((boolean) mHas.invokeExact(blkReg, rid)) {
                         continue;
                     }
                     boolean waterlogged = (b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0
@@ -2773,7 +2873,10 @@ public final class MinecraftAdapter26
                     }
                     if (ctor == null) {
                         failedBlk++;
+                        rowFailures++;
                         missingFactory = true;
+                        diag.warn("MCNT_REG_ROW_FAIL",
+                            "AD26 block " + b.id + " (defId=" + b.defId + "): ProxyBlock constructor unavailable");
                         continue;
                     }
                     Object props = mBpOf.invokeExact();
@@ -2811,8 +2914,9 @@ public final class MinecraftAdapter26
                         }
                         props = mBpLight.invokeExact(props, (Object) fn);
                     }
-                    boolean hasMsh2 = msh2 != null
-                        && msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE);
+                    boolean hasMsh2 = blocksWithMsh2.contains(Integer.valueOf(b.defId))
+                        || (validMcnts.size() <= 1 && msh2 != null
+                            && msh2.hasShape(b.defId, Msh2ShapeReader.STATE_DEFAULT, Msh2ShapeReader.OUTLINE));
                     if (((b.flags & ProxyBlockFactory.BLK_OPAQUE) == 0
                         || (b.flags & ProxyBlockFactory.BLK_SUB_BOX_SHAPE) != 0
                         || nonSolid || hasMsh2) && mBpNoOcc != null) {
@@ -2879,8 +2983,9 @@ public final class MinecraftAdapter26
                             throw (VirtualMachineError) t;
                         }
                         failedBlk++;
-                        diag.warn("AD26_REG_BLK_ROW_FAIL",
-                            "Failed registering block " + b.id + " (defId=" + b.defId + "): " + t);
+                        rowFailures++;
+                        diag.warn("MCNT_REG_ROW_FAIL",
+                            "AD26 block " + b.id + " (defId=" + b.defId + "): " + t);
                     }
                 }
             }
@@ -2908,7 +3013,14 @@ public final class MinecraftAdapter26
                     }
                     try {
                     Object rid = mIdParse.invokeExact((Object) it.id);
-                    if (rid == null || (boolean) mHas.invokeExact(itmReg, rid)) {
+                    if (rid == null) {
+                        failedItm++;
+                        rowFailures++;
+                        diag.warn("MCNT_REG_ROW_FAIL",
+                            "AD26 item " + it.id + " (defId=" + it.defId + "): Identifier.tryParse returned null");
+                        continue;
+                    }
+                    if ((boolean) mHas.invokeExact(itmReg, rid)) {
                         continue;
                     }
                     Object props = mIpCtor.invokeExact();
@@ -2949,6 +3061,10 @@ public final class MinecraftAdapter26
                         }
                         if (cBi == null) {
                             failedItm++;
+                            rowFailures++;
+                            missingFactory = true;
+                            diag.warn("MCNT_REG_ROW_FAIL",
+                                "AD26 block item " + it.id + " (defId=" + it.defId + "): ProxyBlockItem constructor unavailable");
                             continue;
                         }
                         item = cBi.newInstance(blk, props, Integer.valueOf(it.defId));
@@ -2973,6 +3089,10 @@ public final class MinecraftAdapter26
                         }
                         if (cItm == null) {
                             failedItm++;
+                            rowFailures++;
+                            missingFactory = true;
+                            diag.warn("MCNT_REG_ROW_FAIL",
+                                "AD26 item " + it.id + " (defId=" + it.defId + "): ProxyItem constructor unavailable");
                             continue;
                         }
                         item = cItm.newInstance(props, Integer.valueOf(it.defId));
@@ -2989,25 +3109,29 @@ public final class MinecraftAdapter26
                     long ih = Xxh64.hash(it.id);
                     itemByHash.put(Long.valueOf(ih), item);
                     itemHashCache.put(item, Long.valueOf(ih));
+                    itemNameByObj.put(item, it.id);
                     nItm++;
                     } catch (Throwable t) {
                         if (t instanceof VirtualMachineError) {
                             throw (VirtualMachineError) t;
                         }
                         failedItm++;
-                        diag.warn("AD26_REG_ITEM_ROW_FAIL",
-                            "Failed registering item " + it.id + " (defId=" + it.defId + "): " + t);
+                        rowFailures++;
+                        diag.warn("MCNT_REG_ROW_FAIL",
+                            "AD26 item " + it.id + " (defId=" + it.defId + "): " + t);
                     }
                 }
             }
             registeredBlockCount += nBlk;
             registeredItemCount += nItm;
-            if (nBlk + nItm > 0 || failedBlk + failedItm > 0) {
+            boolean complete = !missingFactory && rowFailures == 0 && failedBlk == 0 && failedItm == 0;
+            if (nBlk + nItm > 0 || rowFailures > 0 || missingFactory) {
                 diag.info("AD26_CONTENT_REGISTERED",
                     "Registered content: blocks=" + nBlk + " items=" + nItm
-                        + " failedBlocks=" + failedBlk + " failedItems=" + failedItm);
+                        + " failedBlocks=" + failedBlk + " failedItems=" + failedItm
+                        + " rowFailures=" + rowFailures + " missingFactory=" + missingFactory);
             }
-            return !missingFactory;
+            return complete;
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
@@ -3537,6 +3661,7 @@ public final class MinecraftAdapter26
         long hash = ComponentInternBridge.xxh64(str);
         itemHashCache.put(item, Long.valueOf(hash));
         itemByHash.putIfAbsent(Long.valueOf(hash), item);
+        itemNameByObj.putIfAbsent(item, str);
         return hash;
     }
 
@@ -4395,9 +4520,11 @@ public final class MinecraftAdapter26
                 try {
                     Object key = sh.registryGetKey.invokeExact(sh.itemRegistry, item);
                     if (key != null) {
-                        long h = ComponentInternBridge.xxh64(key.toString());
+                        String name = key.toString();
+                        long h = ComponentInternBridge.xxh64(name);
                         itemByHash.putIfAbsent(Long.valueOf(h), item);
                         itemHashCache.putIfAbsent(item, Long.valueOf(h));
+                        itemNameByObj.putIfAbsent(item, name);
                     }
                 } catch (Throwable t) {
                     if (t instanceof VirtualMachineError) {
@@ -4442,61 +4569,80 @@ public final class MinecraftAdapter26
                 "Rejecting non-empty item write: ItemStack(ItemLike,int) unbound");
             return null;
         }
-        if (metaId != ComponentInternBridge.META_ID_EMPTY && runtime.hasModernComponentPatchBridge()) {
-            try {
-                McComponentSerializers.ModernStack decoded = runtime.decodeModernStack(itemHash, count, metaId);
-                if (decoded != null) {
-                    if (decoded.hostStack() != null) {
-                        return decoded.hostStack();
-                    }
-                    if (decoded.hostPatch() != null) {
-                        Object stack = sh.itemStackCtorItemCount.invokeExact(item, count);
-                        if (applyPatchToStack(sh, stack, decoded.hostPatch())) {
-                            return stack;
-                        }
-                        diag.warn("AD26_PATCH_APPLY_FAIL",
-                            "Failed applying decoded component patch for metaId=0x"
-                                + Integer.toHexString(metaId));
-                    }
-                }
-            } catch (RuntimeException e) {
-                logOnceInfo("AD26_PATCH_DECODE_WARN",
-                    "ModernComponentSerializer decode failed for metaId=0x" + Integer.toHexString(metaId)
-                        + ": " + e.getMessage());
-            }
-        }
-        Object stack = sh.itemStackCtorItemCount.invokeExact(item, count);
         if (metaId != ComponentInternBridge.META_ID_EMPTY) {
-            Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
-            if (cachedPatch != null) {
-                if (!applyPatchToStack(sh, stack, cachedPatch)) {
-                    diag.warn("AD26_PATCH_APPLY_FAIL",
-                        "Failed applying cached component patch for metaId=0x"
-                            + Integer.toHexString(metaId) + "; returning bare stack");
-                }
-            } else if (runtime.hasModernComponentPatchBridge()
-                && (sh.itemStackApplyComponentsAndValidate != null || sh.itemStackApplyComponents != null)) {
-                diag.error("AD26_META_UNRESOLVED",
-                    "Rejecting non-empty item write: unresolved metaId=0x" + Integer.toHexString(metaId));
+            if (metaId == ComponentInternBridge.META_ID_INVALID) {
+                diag.error("INV_META_REJECT",
+                    "AD26 rejecting item write: invalid metaId=0x" + Integer.toHexString(metaId));
                 return null;
             }
+            if (runtime.hasModernComponentPatchBridge()) {
+                try {
+                    McComponentSerializers.ModernStack decoded = runtime.decodeModernStack(itemHash, count, metaId);
+                    if (decoded != null) {
+                        if (decoded.hostStack() != null) {
+                            return decoded.hostStack();
+                        }
+                        if (decoded.hostPatch() != null) {
+                            Object stack = sh.itemStackCtorItemCount.invokeExact(item, count);
+                            if (stack != null && applyPatchToStack(sh, stack, decoded.hostPatch())) {
+                                return stack;
+                            }
+                            diag.error("INV_META_REJECT",
+                                "AD26 rejecting item write: failed applying decoded component patch for metaId=0x"
+                                    + Integer.toHexString(metaId));
+                            return null;
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    diag.warn("AD26_PATCH_DECODE_WARN",
+                        "ModernComponentSerializer decode failed for metaId=0x" + Integer.toHexString(metaId)
+                            + ": " + e.getMessage());
+                }
+            }
+            Object cachedPatch = hostPatchByMetaId.get(Integer.valueOf(metaId));
+            if (cachedPatch != null) {
+                Object stack = sh.itemStackCtorItemCount.invokeExact(item, count);
+                if (stack != null && applyPatchToStack(sh, stack, cachedPatch)) {
+                    return stack;
+                }
+                diag.error("INV_META_REJECT",
+                    "AD26 rejecting item write: failed applying cached component patch for metaId=0x"
+                        + Integer.toHexString(metaId));
+                return null;
+            }
+            boolean hasApply = sh.itemStackApplyComponentsAndValidate != null || sh.itemStackApplyComponents != null;
+            diag.error("INV_META_REJECT",
+                "AD26 rejecting item write: unresolved metaId=0x" + Integer.toHexString(metaId)
+                    + " (bridge=" + runtime.hasModernComponentPatchBridge() + ", applyHandle=" + hasApply + ")");
+            return null;
         }
-        return stack;
+        return sh.itemStackCtorItemCount.invokeExact(item, count);
     }
 
-    private boolean applyPatchToStack(ServerHandles sh, Object stack, Object hostPatch) throws Throwable {
-        if (sh == null || stack == null || hostPatch == null || hostPatch == sh.dataComponentPatchEmpty) {
+    private boolean applyPatchToStack(ServerHandles sh, Object stack, Object hostPatch) {
+        if (sh == null || stack == null || hostPatch == null) {
+            return false;
+        }
+        if (hostPatch == sh.dataComponentPatchEmpty) {
             return true;
         }
-        if (sh.itemStackApplyComponentsAndValidate != null) {
-            sh.itemStackApplyComponentsAndValidate.invokeExact(stack, hostPatch);
-            return true;
+        try {
+            if (sh.itemStackApplyComponentsAndValidate != null) {
+                sh.itemStackApplyComponentsAndValidate.invokeExact(stack, hostPatch);
+                return true;
+            }
+            if (sh.itemStackApplyComponents != null) {
+                sh.itemStackApplyComponents.invokeExact(stack, hostPatch);
+                return true;
+            }
+            return false;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("AD26_PATCH_APPLY_FAIL", "applyComponents threw: " + t);
+            return false;
         }
-        if (sh.itemStackApplyComponents != null) {
-            sh.itemStackApplyComponents.invokeExact(stack, hostPatch);
-            return true;
-        }
-        return false;
     }
 
     // -------------------------------------------------------------------------
@@ -6073,6 +6219,7 @@ public final class MinecraftAdapter26
                 creativeTabsSyncedConn = null;
                 runtime.endResourceReload();
                 endedReload = true;
+                publishVanillaRegistryCatalogIfNeeded(mc.getClass().getClassLoader());
                 diag.info("AD26_RESOURCE_RELOAD_END", "Resource reload completed");
             }
             if (!splashDone && screen != null) {
@@ -6083,6 +6230,7 @@ public final class MinecraftAdapter26
                 if (!endedReload) {
                     runtime.endResourceReload();
                 }
+                publishVanillaRegistryCatalogIfNeeded(mc.getClass().getClassLoader());
                 diag.info("AD26_SPLASH_DONE", "screen=" + screen.getClass().getName());
             }
         } catch (Throwable t) {
@@ -6265,35 +6413,232 @@ public final class MinecraftAdapter26
         }
     }
 
+    /** Returns the lazily bound {@link VanillaPortBusBridge}, or {@code null} when not yet initialized. */
+    public VanillaPortBusBridge vanillaPortBusBridge() {
+        return ensurePortBusBridge(resolveGameClassLoader());
+    }
+
+    /** Queries the face-filtered vanilla container summary at {@code (dim, x, y, z, face)}. */
+    public VanillaPortBusBridge.ContainerSummary queryVanillaPort(int dim, int x, int y, int z, int face) {
+        try {
+            Object level = resolveServerLevel(dim);
+            if (level == null) {
+                return VanillaPortBusBridge.ContainerSummary.absent(face, false);
+            }
+            VanillaPortBusBridge bridge = ensurePortBusBridge(level.getClass().getClassLoader());
+            return bridge != null
+                ? bridge.queryWorldSummary(level, x, y, z, face)
+                : VanillaPortBusBridge.ContainerSummary.absent(face, false);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("queryVanillaPort", t);
+            return VanillaPortBusBridge.ContainerSummary.absent(face, false);
+        }
+    }
+
+    private void publishVanillaRegistryCatalogIfNeeded(ClassLoader cl) {
+        if (vanillaCatalogPublished) {
+            return;
+        }
+        NativeBackend backend = runtime.backend();
+        SymbolTable syms = runtime.symbolTable();
+        if (backend == null || !backend.isBound() || syms == null) {
+            return;
+        }
+        ClassLoader useCl = cl != null ? cl : resolveGameClassLoader();
+        try {
+            List<VanillaRegistryCatalog.CatalogEntry> entries =
+                VanillaRegistryCatalog.collectFromRegistries(HostAbi.MC_26_1_2, syms, useCl, diag);
+            if (entries == null || entries.isEmpty()) {
+                return;
+            }
+            String hex = VanillaRegistryCatalog.encodeHex(VanillaRegistryCatalog.encode(entries));
+            int rc = backend.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
+            if (rc == 0) {
+                vanillaCatalogPublished = true;
+            } else {
+                diag.warn("VCAT_PUBLISH_REJECTED",
+                    "AD26 setConfig rejected " + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX + " rc=" + rc);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diag.warn("VCAT_PUBLISH_ERR", "AD26 failed publishing vanilla registry catalog: " + t);
+        }
+    }
+
+    private final VanillaPortBusBridge.ItemResolver portBusItemResolver =
+        new VanillaPortBusBridge.ItemResolver() {
+            @Override
+            public String getItemId(Object item) {
+                if (item == null) {
+                    return null;
+                }
+                String cached = itemNameByObj.get(item);
+                if (cached != null) {
+                    return cached;
+                }
+                ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(item.getClass().getClassLoader());
+                if (sh != null && sh.itemRegistry != null && sh.registryGetKey != null) {
+                    try {
+                        Object key = sh.registryGetKey.invokeExact(sh.itemRegistry, item);
+                        if (key != null) {
+                            String name = key.toString();
+                            itemNameByObj.putIfAbsent(item, name);
+                            long h = ComponentInternBridge.xxh64(name);
+                            itemHashCache.put(item, Long.valueOf(h));
+                            itemByHash.putIfAbsent(Long.valueOf(h), item);
+                            return name;
+                        }
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        reportHookError("portBus.getItemId", t);
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public Object resolveItem(String itemId) {
+                String norm = VanillaPortBusBridge.normalizeItemId(itemId);
+                if (norm.isEmpty()) {
+                    return null;
+                }
+                long hash = ComponentInternBridge.xxh64(norm);
+                Object item = itemByHash.get(Long.valueOf(hash));
+                if (item == null) {
+                    ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(resolveGameClassLoader());
+                    if (sh != null) {
+                        ensureItemIndex(sh);
+                        item = itemByHash.get(Long.valueOf(hash));
+                    }
+                }
+                if (item != null) {
+                    itemNameByObj.putIfAbsent(item, norm);
+                }
+                return item;
+            }
+
+            @Override
+            public Object createStack(Object item, String itemId, int count, int metaId, byte[] canonicalMcp1) {
+                ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(
+                    item != null ? item.getClass().getClassLoader() : resolveGameClassLoader());
+                if (sh == null) {
+                    return null;
+                }
+                String norm = VanillaPortBusBridge.normalizeItemId(itemId);
+                if (norm.isEmpty()) {
+                    return null;
+                }
+                try {
+                    return buildItemStack(sh, ComponentInternBridge.xxh64(norm), count, metaId);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    reportHookError("portBus.createStack", t);
+                    return null;
+                }
+            }
+        };
+
+    private final ComponentInternBridge.StackSerializer<Object> portBusStackSerializer =
+        new ComponentInternBridge.StackSerializer<Object>() {
+            @Override
+            public byte[] encodeComponents(Object stack) {
+                if (stack == null) {
+                    return null;
+                }
+                ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(stack.getClass().getClassLoader());
+                if (sh == null || sh.itemStackGetComponentsPatch == null) {
+                    return null;
+                }
+                try {
+                    Object patch = sh.itemStackGetComponentsPatch.invokeExact(stack);
+                    if (patch == null || patch == sh.dataComponentPatchEmpty) {
+                        return null;
+                    }
+                    if (sh.dataComponentPatchIsEmpty != null
+                        && (boolean) sh.dataComponentPatchIsEmpty.invokeExact(patch)) {
+                        return null;
+                    }
+                    int mid = internComponentPatch(patch);
+                    return mid != ComponentInternBridge.META_ID_EMPTY
+                        ? runtime.componentBridge().lookupBytes(mid)
+                        : null;
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    reportHookError("portBus.encodeComponents", t);
+                    return null;
+                }
+            }
+
+            @Override
+            public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) {
+                ServerHandles sh = serverHandles != null ? serverHandles : ensureServerHandlesForLoader(resolveGameClassLoader());
+                if (sh == null) {
+                    return null;
+                }
+                try {
+                    return buildItemStack(sh, itemHash, count, metaId);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    reportHookError("portBus.decodeStack", t);
+                    return null;
+                }
+            }
+        };
+
+    private VanillaPortBusBridge ensurePortBusBridge(ClassLoader cl) {
+        ClassLoader useCl = cl != null ? cl : resolveGameClassLoader();
+        VanillaPortBusBridge cur = portBusBridge;
+        if (cur != null && portBusBridgeLoader == useCl) {
+            return cur;
+        }
+        SymbolTable syms = runtime.symbolTable();
+        if (syms == null) {
+            return null;
+        }
+        synchronized (portBusLock) {
+            if (portBusBridge != null && portBusBridgeLoader == useCl) {
+                return portBusBridge;
+            }
+            VanillaPortBusBridge created = VanillaPortBusBridge.createReflective(
+                HostAbi.MC_26_1_2, syms, useCl, portBusItemResolver,
+                runtime.componentBridge(), portBusStackSerializer, diag);
+            portBusBridge = created;
+            portBusBridgeLoader = useCl;
+            return created;
+        }
+    }
+
     private boolean handleCmdStorageTransfer(int flags, byte[] payload, int offset, int length) throws Throwable {
-        if (payload == null || length < CMD_STORAGE_TRANSFER_HEADER_BYTES) {
+        VanillaPortBusBridge.StorageTransferRequest req =
+            VanillaPortBusBridge.StorageTransferRequest.decode(payload, offset, length, flags);
+        if (req == null) {
             diag.warn("AD26_CMD_STORAGE_SHORT",
-                "CMD_STORAGE_TRANSFER length=" + length + " < " + CMD_STORAGE_TRANSFER_HEADER_BYTES);
+                "CMD_STORAGE_TRANSFER length=" + length + " < " + VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES);
             return true;
         }
-        int dim = Xxh64.le32(payload, offset);
-        int x = Xxh64.le32(payload, offset + 4);
-        int y = Xxh64.le32(payload, offset + 8);
-        int z = Xxh64.le32(payload, offset + 12);
-        int face = payload[offset + 16] & 0xFF;
-        int modeFlags = (payload[offset + 17] & 0xFF) | flags;
-        int idLen = (payload[offset + 18] & 0xFF) | ((payload[offset + 19] & 0xFF) << 8);
-        int metaId = Xxh64.le32(payload, offset + 20);
-        long delta = Xxh64.le64(payload, offset + 24);
-        boolean simulate = (modeFlags & STORAGE_FLAG_SIMULATE) != 0;
-        boolean exactMeta = (modeFlags & STORAGE_FLAG_EXACT_META) != 0;
-        int avail = length - CMD_STORAGE_TRANSFER_HEADER_BYTES;
-        int useLen = (idLen > 0 && idLen <= avail) ? idLen : avail;
-        String itemId = useLen > 0
-            ? trimTrailingNuls(new String(payload, offset + CMD_STORAGE_TRANSFER_HEADER_BYTES, useLen, StandardCharsets.UTF_8))
-            : "";
-        Object level = resolveServerLevel(dim);
+        Object level = resolveServerLevel(req.dim);
         if (level == null) {
-            diag.warn("AD26_CMD_STORAGE_NODIM", "CMD_STORAGE_TRANSFER unknown dim=" + dim);
+            diag.warn("AD26_CMD_STORAGE_NODIM", "CMD_STORAGE_TRANSFER unknown dim=" + req.dim);
             lastStorageTransferMoved = 0L;
             return true;
         }
-        lastStorageTransferMoved = transferContainer(level, x, y, z, face, itemId, metaId, delta, simulate, exactMeta);
+        VanillaPortBusBridge bridge = ensurePortBusBridge(level.getClass().getClassLoader());
+        VanillaPortBusBridge.TransferResult res =
+            bridge != null ? bridge.executeStorageTransfer(level, req) : null;
+        lastStorageTransferMoved = res != null ? res.signedDelta(req.delta >= 0L) : 0L;
         return true;
     }
 
@@ -6318,200 +6663,6 @@ public final class MinecraftAdapter26
             }
         }
         return null;
-    }
-
-    private long transferContainer(
-        Object level, int x, int y, int z, int face, String rawItemId, int metaId,
-        long signedDelta, boolean simulate, boolean exactMeta
-    ) throws Throwable {
-        if (level == null || signedDelta == 0L) {
-            return 0L;
-        }
-        boolean insert = signedDelta > 0L;
-        String rawId = rawItemId != null ? rawItemId.trim() : "";
-        if (insert && rawId.isEmpty()) {
-            return 0L;
-        }
-        ServerHandles sh = ensureServerHandles(level);
-        if (sh == null || sh.contGetSize == null || sh.contGetItem == null
-            || sh.itemStackIsEmpty == null || sh.itemStackGetCount == null) {
-            return 0L;
-        }
-        Object cont = resolveContainerAt(sh, level, x, y, z);
-        if (cont == null) {
-            return 0L;
-        }
-        int size = (int) sh.contGetSize.invokeExact(cont);
-        if (size <= 0) {
-            return 0L;
-        }
-        Object dir = (face >= 0 && face <= 5 && sh.dirFrom3DDataValue != null)
-            ? sh.dirFrom3DDataValue.invokeExact(face) : null;
-        boolean worldly = sh.clsWorldlyContainer != null && sh.clsWorldlyContainer.isInstance(cont)
-            && dir != null && sh.wContGetSlotsForFace != null;
-        int[] slots;
-        if (worldly) {
-            slots = (int[]) sh.wContGetSlotsForFace.invokeExact(cont, dir);
-            if (slots == null || slots.length == 0) {
-                return 0L;
-            }
-        } else {
-            slots = new int[size];
-            for (int i = 0; i < size; i++) {
-                slots[i] = i;
-            }
-        }
-        Object targetItem = null;
-        long targetHash = 0L;
-        if (!rawId.isEmpty()) {
-            String norm = rawId.indexOf(':') < 0 ? ("minecraft:" + rawId) : rawId;
-            if ("minecraft:air".equals(norm)) {
-                return 0L;
-            }
-            targetHash = ComponentInternBridge.xxh64(norm);
-            targetItem = itemByHash.get(Long.valueOf(targetHash));
-            if (targetItem == null && sh.itemRegistry != null && sh.idTryParse != null && sh.registryGetValue != null) {
-                Object rid = sh.idTryParse.invokeExact((Object) norm);
-                if (rid != null && (sh.registryContainsKey == null
-                    || (boolean) sh.registryContainsKey.invokeExact(sh.itemRegistry, rid))) {
-                    targetItem = sh.registryGetValue.invokeExact(sh.itemRegistry, rid);
-                }
-            }
-            if (targetItem == null) {
-                return 0L;
-            }
-            itemByHash.putIfAbsent(Long.valueOf(targetHash), targetItem);
-        }
-
-        int moved = 0;
-        if (insert) {
-            if (sh.contSetItem == null || sh.itemStackSetCount == null
-                || sh.itemStackIsSameItemSameComponents == null) {
-                return 0L;
-            }
-            Object probe = buildItemStack(sh, targetHash, 1, metaId);
-            if (probe == null || (boolean) sh.itemStackIsEmpty.invokeExact(probe)) {
-                return 0L;
-            }
-            int rem = (int) Math.min(signedDelta, Integer.MAX_VALUE);
-            for (int pass = 0; pass < 2 && rem > 0; pass++) {
-                for (int si = 0; si < slots.length && rem > 0; si++) {
-                    int slot = slots[si];
-                    if (slot < 0 || slot >= size) {
-                        continue;
-                    }
-                    Object cur = sh.contGetItem.invokeExact(cont, slot);
-                    boolean empty = cur == null || (boolean) sh.itemStackIsEmpty.invokeExact(cur);
-                    if ((pass == 0 && empty) || (pass == 1 && !empty)) {
-                        continue;
-                    }
-                    if (sh.contCanPlaceItem != null && !(boolean) sh.contCanPlaceItem.invokeExact(cont, slot, probe)) {
-                        continue;
-                    }
-                    if (worldly && sh.wContCanPlaceItemThroughFace != null
-                        && !(boolean) sh.wContCanPlaceItemThroughFace.invokeExact(cont, slot, probe, dir)) {
-                        continue;
-                    }
-                    int maxStk = sh.contGetMaxStackSizeStack != null
-                        ? (int) sh.contGetMaxStackSizeStack.invokeExact(cont, probe)
-                        : (sh.itemInstanceGetMaxStack != null ? (int) sh.itemInstanceGetMaxStack.invokeExact(probe) : 64);
-                    if (maxStk <= 0) {
-                        continue;
-                    }
-                    if (pass == 0) {
-                        if (!(boolean) sh.itemStackIsSameItemSameComponents.invokeExact(cur, probe)) {
-                            continue;
-                        }
-                        int have = (int) sh.itemStackGetCount.invokeExact(cur);
-                        int add = Math.min(rem, maxStk - have);
-                        if (add <= 0) {
-                            continue;
-                        }
-                        if (!simulate) {
-                            sh.itemStackSetCount.invokeExact(cur, have + add);
-                        }
-                        moved += add;
-                        rem -= add;
-                    } else {
-                        int add = Math.min(rem, maxStk);
-                        if (add <= 0) {
-                            continue;
-                        }
-                        if (!simulate) {
-                            Object created = buildItemStack(sh, targetHash, add, metaId);
-                            if (created == null) {
-                                continue;
-                            }
-                            sh.contSetItem.invokeExact(cont, slot, created);
-                        }
-                        moved += add;
-                        rem -= add;
-                    }
-                }
-            }
-            if (!simulate && moved != 0 && sh.contSetChanged != null) {
-                sh.contSetChanged.invokeExact(cont);
-            }
-            return moved;
-        }
-
-        if (sh.itemStackGetItem == null || sh.contRemoveItem == null) {
-            return 0L;
-        }
-        Object probe = (exactMeta && targetItem != null) ? buildItemStack(sh, targetHash, 1, metaId) : null;
-        int rem = signedDelta == Long.MIN_VALUE ? Integer.MAX_VALUE : (int) Math.min(-signedDelta, Integer.MAX_VALUE);
-        for (int si = 0; si < slots.length && rem > 0; si++) {
-            int slot = slots[si];
-            if (slot < 0 || slot >= size) {
-                continue;
-            }
-            Object cur = sh.contGetItem.invokeExact(cont, slot);
-            if (cur == null || (boolean) sh.itemStackIsEmpty.invokeExact(cur)) {
-                continue;
-            }
-            Object ci = sh.itemStackGetItem.invokeExact(cur);
-            if (targetItem != null && !Objects.equals(ci, targetItem)) {
-                continue;
-            }
-            if (worldly && sh.wContCanTakeItemThroughFace != null
-                && !(boolean) sh.wContCanTakeItemThroughFace.invokeExact(cont, slot, cur, dir)) {
-                continue;
-            }
-            if (exactMeta && sh.itemStackIsSameItemSameComponents != null) {
-                Object cmp = probe;
-                if (cmp == null) {
-                    long ch = resolveItemHash(sh, ci);
-                    cmp = ch != 0L ? buildItemStack(sh, ch, 1, metaId) : null;
-                }
-                if (cmp == null || !(boolean) sh.itemStackIsSameItemSameComponents.invokeExact(cur, cmp)) {
-                    continue;
-                }
-                if (probe == null) {
-                    probe = cmp;
-                }
-            }
-            if (targetItem == null) {
-                targetItem = ci;
-            }
-            int have = (int) sh.itemStackGetCount.invokeExact(cur);
-            int take = Math.min(rem, have);
-            if (take <= 0) {
-                continue;
-            }
-            if (!simulate) {
-                Object removed = sh.contRemoveItem.invokeExact(cont, slot, take);
-                if (removed == null || (boolean) sh.itemStackIsEmpty.invokeExact(removed)) {
-                    continue;
-                }
-                take = (int) sh.itemStackGetCount.invokeExact(removed);
-            }
-            moved += take;
-            rem -= take;
-        }
-        if (!simulate && moved != 0 && sh.contSetChanged != null) {
-            sh.contSetChanged.invokeExact(cont);
-        }
-        return -((long) moved);
     }
 
     private boolean handleCmdPortMirrorSync(int flags, byte[] payload, int offset, int length) throws Throwable {
@@ -7063,6 +7214,10 @@ public final class MinecraftAdapter26
     }
 
     private static BlockDef[] parseMcntBlocks(byte[] raw) {
+        return parseMcntBlocks(raw, 0);
+    }
+
+    private static BlockDef[] parseMcntBlocks(byte[] raw, int defOffset) {
         if (raw == null || raw.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES) {
             return new BlockDef[0];
         }
@@ -7134,7 +7289,7 @@ public final class MinecraftAdapter26
                 : "";
             int stateBits = (raw[a + 30] & 0xFF) | ((raw[a + 31] & 0xFF) << 8);
             out[i] = new BlockDef(
-                i, id,
+                defOffset + i, id,
                 Float.intBitsToFloat(Xxh64.le32(raw, a + 16)),
                 Float.intBitsToFloat(Xxh64.le32(raw, a + 20)),
                 raw[a + 24] & 0xFF,

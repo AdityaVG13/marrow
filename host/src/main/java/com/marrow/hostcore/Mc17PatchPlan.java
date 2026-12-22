@@ -67,6 +67,8 @@ public final class Mc17PatchPlan {
         "net/minecraft/client/resources/DefaultResourcePack";
     /** Canonical Mojang internal name for {@code MinecraftServer}. */
     public static final String MC_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
+    /** Canonical Mojang internal name for {@code IntegratedServer}. */
+    public static final String MC_INTEGRATED_SERVER = "net/minecraft/server/integrated/IntegratedServer";
     /** Canonical Mojang internal name for {@code RenderGlobal}. */
     public static final String MC_RENDER_GLOBAL = "net/minecraft/client/renderer/RenderGlobal";
     /** Canonical Mojang internal name for {@code ChunkProviderServer}. */
@@ -583,10 +585,28 @@ public final class Mc17PatchPlan {
             "server.tick", MC_MINECRAFT_SERVER, "tick", "()V", false, false,
             "onServerTick", "(Ljava/lang/Object;)V",
             Arg.ALOAD_0));
+        list.add(head(
+            "server.loadAllWorlds.beforeChunks", MC_MINECRAFT_SERVER, "loadAllWorlds",
+            "(Ljava/lang/String;Ljava/lang/String;JLnet/minecraft/world/WorldType;Ljava/lang/String;)V",
+            false, false,
+            "onWorldBeforeChunksLoad", "(Ljava/lang/Object;Ljava/lang/String;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1));
         list.add(tail(
             "server.loadAllWorlds", MC_MINECRAFT_SERVER, "loadAllWorlds",
             "(Ljava/lang/String;Ljava/lang/String;JLnet/minecraft/world/WorldType;Ljava/lang/String;)V",
             false, false,
+            "onWorldEvent", "(ILjava/lang/Object;I)V",
+            Arg.intConst(WORLD_EVENT_LOAD_BIT), Arg.ALOAD_0, Arg.intConst(HostAbi.MC_1_7_10)));
+        list.add(head(
+            "integratedServer.loadAllWorlds.beforeChunks", MC_INTEGRATED_SERVER, "loadAllWorlds",
+            "(Ljava/lang/String;Ljava/lang/String;JLnet/minecraft/world/WorldType;Ljava/lang/String;)V",
+            true, false,
+            "onWorldBeforeChunksLoad", "(Ljava/lang/Object;Ljava/lang/String;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1));
+        list.add(tail(
+            "integratedServer.loadAllWorlds", MC_INTEGRATED_SERVER, "loadAllWorlds",
+            "(Ljava/lang/String;Ljava/lang/String;JLnet/minecraft/world/WorldType;Ljava/lang/String;)V",
+            true, false,
             "onWorldEvent", "(ILjava/lang/Object;I)V",
             Arg.intConst(WORLD_EVENT_LOAD_BIT), Arg.ALOAD_0, Arg.intConst(HostAbi.MC_1_7_10)));
         list.add(head(

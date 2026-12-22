@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
@@ -29,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -92,6 +94,7 @@ public final class MinecraftAdapter21Test {
         testStaticHelpers();
         testAdapterRuntimeIntegration();
         testGbufferBridgeAndRuntimeWiring();
+        testW8HostV3Fixes();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -264,6 +267,699 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.resetErrorsForTest();
             deleteRecursive(tmp);
         }
+    }
+
+    private static void testW8HostV3Fixes() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-w8-hcad-");
+        MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
+        long prevMask = MarrowBridge.activeHooksMask;
+        MarrowBridge.GbufferListener prevGb = MarrowBridge.gbufferListener;
+        try {
+            // 1. MarrowBridge.onWorldEvent lifecycle gate (bits 25/26) open even when activeHooksMask == 0.
+            final AtomicInteger worldEvents = new AtomicInteger();
+            MarrowBridge.activeHooksMask = 0L;
+            MarrowBridge.hooks17 = null;
+            MarrowBridge.dispatcher = new MarrowBridge.Dispatcher() {
+                @Override public int onHook(long b) { return 0; }
+                @Override public void onInit(Object mc, int t) {}
+                @Override public void onTick(Object mc, int t) {}
+                @Override public void onShutdown(Object mc) {}
+                @Override public void onResize(Object tgt, int w, int h) {}
+                @Override public void onFrameBegin(Object mc) {}
+                @Override public void onFrameEnd(Object mc) {}
+                @Override public void onWorldPost(Object tgt, Object mv, Object p, int t) {}
+                @Override public void onHud(Object tgt, float pt, int t) {}
+                @Override public void onServerTick(Object s) {}
+                @Override public void onPlayerJoin(Object p) {}
+                @Override public void onPlayerLeave(Object p) {}
+                @Override public void onNetC2S(Object pkt) {}
+                @Override public void onWorldEvent(int bit, Object s, int t) { worldEvents.incrementAndGet(); }
+            };
+            MarrowBridge.onWorldEvent(25, "srv", HostAbi.MC_1_7_10);
+            MarrowBridge.onWorldEvent(26, "srv", HostAbi.MC_1_7_10);
+            checkEq(2, worldEvents.get(), "W8 #19: onWorldEvent(25/26) fires when activeHooksMask == 0");
+            MarrowBridge.onWorldEvent(10, "srv", HostAbi.MC_1_21_1);
+            checkEq(2, worldEvents.get(), "W8 #19: non-lifecycle bit still gated when hooks17 == null");
+
+            // 2. #10 (MC 1.21.1): non-zero metaId / META_ID_INVALID / cached patch w/o apply handle rejected (INV_META_REJECT).
+            {
+                MockBackend b = new MockBackend();
+                HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt21_10"), HostAbi.MC_1_21_1, true, false, false);
+                rt.loadMappings(buildFakeMvmap());
+                rt.init();
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+                ad.install();
+                try {
+                    FakeItem diamond = new FakeItem("minecraft:diamond");
+                    FakeReg.ITEM.register("minecraft:diamond", diamond);
+                    long dHash = Xxh64.hash("minecraft:diamond");
+                    FakeLevel ow = new FakeLevel("minecraft:overworld", false);
+                    FakeSrv srv = new FakeSrv(ow, Collections.singletonList(ow));
+                    FakePlayer p = new FakePlayer(42, new UUID(9L, 8L), "Steve", ow, 0, 64, 0, 0, 0, 0);
+                    p.inv.set(0, new FakeStack(diamond, 2));
+                    srv.plist.players.add(p);
+                    MarrowBridge.onPlayerJoin(p);
+                    MarrowBridge.onServerTick(srv);
+
+                    int interned = rt.componentBridge().internPatch(Collections.singletonList(
+                        ComponentInternBridge.ComponentEntry.present("minecraft:damage", new byte[] { 5 })));
+                    check(interned != 0, "W8 #10: interned non-zero metaId");
+
+                    // 2a. Uncached non-zero metaId without modern patch bridge -> reject, do NOT write bare stack.
+                    byte[] cmd1 = PlayerInvSync.encodeSetPlayerSlotCmd(0, 9, dHash, 42L, interned);
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_PLAYER_SLOT, 0, cmd1);
+                    rt.drainServerCommands();
+                    checkEq(2, p.inv.get(0).count, "W8 #10: unknown metaId without bridge rejected (slot untouched)");
+                    check(countDiag(rt.diagnostics(), "INV_META_REJECT") >= 1, "W8 #10: INV_META_REJECT logged");
+
+                    // 2b. Cached patch present in hostPatchByMetaId but apply handle absent -> reject, no bare stack.
+                    int beforeReject = countDiag(rt.diagnostics(), "INV_META_REJECT");
+                    Field fCache = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
+                    fCache.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    Map<Integer, Object> cacheMap = (Map<Integer, Object>) fCache.get(ad);
+                    cacheMap.put(Integer.valueOf(interned), new Object());
+                    byte[] cmd2 = PlayerInvSync.encodeSetPlayerSlotCmd(0, 11, dHash, 42L, interned);
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_PLAYER_SLOT, 0, cmd2);
+                    rt.drainServerCommands();
+                    checkEq(2, p.inv.get(0).count, "W8 #10: cached patch w/o apply handle rejected (slot untouched)");
+                    check(countDiag(rt.diagnostics(), "INV_META_REJECT") > beforeReject,
+                        "W8 #10: INV_META_REJECT logged on failed cached patch apply");
+
+                    // 2c. metaId == META_ID_INVALID rejected via buildItemStack directly.
+                    int beforeInv = countDiag(rt.diagnostics(), "INV_META_REJECT");
+                    Field fHnd = MinecraftAdapter21.class.getDeclaredField("handles");
+                    fHnd.setAccessible(true);
+                    Object hndObj = fHnd.get(ad);
+                    Method mBuild = MinecraftAdapter21.class.getDeclaredMethod(
+                        "buildItemStack", hndObj.getClass(), long.class, int.class, int.class);
+                    mBuild.setAccessible(true);
+                    Object builtInv = mBuild.invoke(ad, hndObj, Long.valueOf(dHash), Integer.valueOf(3),
+                        Integer.valueOf(ComponentInternBridge.META_ID_INVALID));
+                    check(builtInv == null, "W8 #10: META_ID_INVALID returns null");
+                    check(countDiag(rt.diagnostics(), "INV_META_REJECT") > beforeInv,
+                        "W8 #10: INV_META_REJECT logged for META_ID_INVALID");
+
+                    // 2d. metaId == 0 succeeds.
+                    byte[] cmd0 = PlayerInvSync.encodeSetPlayerSlotCmd(0, 7, dHash, 42L, 0);
+                    pushCmd(rt.rings().serverCmd, HostAbi.CMD_SET_PLAYER_SLOT, 0, cmd0);
+                    rt.drainServerCommands();
+                    checkEq(7, p.inv.get(0).count, "W8 #10: metaId == 0 still writes bare stack");
+
+                    // 2e. #7 ShaderGbufferBridge frame forwarding on MC 1.21.1.
+                    check(!rt.gbufferBridge().isInFrame(), "W8 #7 (21): gbuffer not in frame initially");
+                    ad.onFrameBegin(null);
+                    check(!rt.gbufferBridge().isInFrame(), "W8 #7 (21): disabled gbuffer ignores onFrameBegin");
+                    ad.onFrameEnd(null);
+                    int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                    progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                    rt.setGbufferShaderPrograms(true, progs, 1, 0, 1024, 0, 0, 0);
+                    ad.onFrameBegin(null);
+                    check(rt.gbufferBridge().isInFrame(), "W8 #7 (21): enabled gbuffer enters frame on onFrameBegin");
+                    ad.onFrameEnd(null);
+                    check(!rt.gbufferBridge().isInFrame(), "W8 #7 (21): enabled gbuffer exits frame on onFrameEnd");
+                    rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                } finally {
+                    ad.uninstall();
+                    rt.shutdown();
+                }
+            }
+
+            // 3. #5 + N2 (MC 1.21.1): multi-clot MCNT cumulative defId offsets + MCNT_DUP_NAME + row failure retry.
+            {
+                W8Reg21.reset();
+                W8Rl21.failFlaky = true;
+                byte[] mcnt0 = buildMcntV1(
+                    new String[] { "mod_a:one", "mod_a:two" },
+                    new String[] { "mod_a:item_one" },
+                    new int[] { ItemDef88.ITEM_PLAIN },
+                    new int[] { 64 },
+                    new int[] { 0 });
+                byte[] mcnt1 = buildMcntV1(
+                    new String[] { "mod_b:flaky", "MOD_A:ONE" },
+                    new String[] { "mod_b:item_two", "MOD_A:ITEM_ONE" },
+                    new int[] { ItemDef88.ITEM_PLAIN, ItemDef88.ITEM_PLAIN },
+                    new int[] { 16, 32 },
+                    new int[] { 0, 0 });
+                Path c0 = writeClotWithMcnt(tmp.resolve("mod_a.clot"), mcnt0);
+                Path c1 = writeClotWithMcnt(tmp.resolve("mod_b.clot"), mcnt1);
+
+                MockBackend b = new MockBackend();
+                HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt21_n2"), HostAbi.MC_1_21_1, true, false, false);
+                rt.loadMappings(buildW8Reg21Mvmap());
+                rt.mountClots(Arrays.asList(c0, c1));
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+                ad.install();
+                try {
+                    ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
+                    Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
+                    Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
+                    Field fPic = MinecraftAdapter21.class.getDeclaredField("proxyItemClass");
+                    fPcl.setAccessible(true); fPbc.setAccessible(true); fPic.setAccessible(true);
+                    fPcl.set(ad, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                    fPbc.set(ad, W8ProxyBlk21.class);
+                    fPic.set(ad, W8ProxyItm21.class);
+
+                    Field fDone = MinecraftAdapter21.class.getDeclaredField("contentRegistered");
+                    fDone.setAccessible(true);
+
+                    // First attempt: mod_b:flaky fails ResourceLocation.tryParse (returns null) -> not sticky complete.
+                    ad.onRegisterContent(0);
+                    check(!fDone.getBoolean(ad), "W8 #5 (21): contentRegistered stays false after row failure");
+                    check(countDiag(rt.diagnostics(), "MCNT_REG_ROW_FAIL") >= 1,
+                        "W8 #5 (21): MCNT_REG_ROW_FAIL logged");
+                    check(countDiag(rt.diagnostics(), "MCNT_DUP_NAME") >= 2,
+                        "W8 N2 (21): MCNT_DUP_NAME logged for duplicate block and item");
+                    check(ProxyItemFactory.getItemDef(0) != null && "mod_a:item_one".equals(ProxyItemFactory.getItemDef(0).id),
+                        "W8 N2 (21): item defId 0 is mod_a:item_one");
+                    check(ProxyItemFactory.getItemDef(1) != null && "mod_b:item_two".equals(ProxyItemFactory.getItemDef(1).id),
+                        "W8 N2 (21): item defId 1 is mod_b:item_two (cumulative offset, not 0)");
+                    checkEq(2, rt.itemDefs().length, "W8 N2 (21): duplicate item rejected (2 unique items)");
+                    checkEq(2, W8Reg21.BLOCK.byId.size(), "W8 #5 (21): 2 valid blocks registered on attempt 1");
+                    checkEq(0, ((W8ProxyBlk21) W8Reg21.BLOCK.byId.get("mod_a:one")).defId, "W8 N2 (21): mod_a:one defId=0");
+                    checkEq(1, ((W8ProxyBlk21) W8Reg21.BLOCK.byId.get("mod_a:two")).defId, "W8 N2 (21): mod_a:two defId=1");
+                    checkEq(0, ((W8ProxyItm21) W8Reg21.ITEM.byId.get("mod_a:item_one")).defId, "W8 N2 (21): mod_a:item_one defId=0");
+                    checkEq(1, ((W8ProxyItm21) W8Reg21.ITEM.byId.get("mod_b:item_two")).defId, "W8 N2 (21): mod_b:item_two defId=1");
+                    int regCallsBefore = W8Reg21.registerCalls;
+
+                    // Second attempt: mod_b:flaky succeeds; no duplicate registrations of prior rows; sticky complete.
+                    W8Rl21.failFlaky = false;
+                    ad.onRegisterContent(0);
+                    check(fDone.getBoolean(ad), "W8 #5 (21): contentRegistered becomes true after retry succeeds");
+                    check(W8Reg21.BLOCK.byId.containsKey("mod_b:flaky"), "W8 #5 (21): flaky block registered on retry");
+                    checkEq(3, W8Reg21.BLOCK.byId.size(), "W8 #5/N2 (21): 3 unique blocks registered total");
+                    checkEq(2, ((W8ProxyBlk21) W8Reg21.BLOCK.byId.get("mod_b:flaky")).defId, "W8 N2 (21): mod_b:flaky defId=2 (cumulative offset)");
+                    checkEq(regCallsBefore + 1, W8Reg21.registerCalls, "W8 #5 (21): retry is idempotent (only 1 new register call)");
+                    check(ad.vanillaPortBusBridge() != null, "W8 #7 (21): vanillaPortBusBridge() initialized");
+                    check(ad.onServerCommand(HostAbi.CMD_STORAGE_TRANSFER, 0, new byte[4], 0, 4),
+                        "W8 #7 (21): short CMD_STORAGE_TRANSFER handled");
+                    check(countDiag(rt.diagnostics(), "MC21_CMD_STORAGE_SHORT") >= 1,
+                        "W8 #7 (21): MC21_CMD_STORAGE_SHORT logged");
+
+                    // Verify VCAT publish on init.
+                    ad.onInit(new W8Rl21("minecraft:mc"), HostAbi.MC_1_21_1);
+                    String vcatHex = b.configs.get(VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX);
+                    check(vcatHex != null && !vcatHex.isEmpty(), "W8 #7 (21): VCAT hex published on init");
+                    if (vcatHex != null && !vcatHex.isEmpty()) {
+                        List<VanillaRegistryCatalog.CatalogEntry> decoded =
+                            VanillaRegistryCatalog.decode(VanillaRegistryCatalog.decodeHex(vcatHex));
+                        check(decoded.size() >= 2, "W8 #7 (21): decoded VCAT has >= 2 items: " + decoded.size());
+                    }
+                } finally {
+                    ad.uninstall();
+                    rt.shutdown();
+                    ProxyItemFactory.clearItemDefs();
+                }
+            }
+
+            // 4. #19 + N5 + N2 + #7 (MC 1.7.10): pre-chunk WorldIdMap17 reconcile, plain ItemBlock replacement, VCAT, VPBUS, Gbuffer.
+            {
+                W8Block17.reset();
+                Path savesDir = tmp.resolve("saves17");
+                Path worldDir = savesDir.resolve("world_alpha");
+                Files.createDirectories(worldDir);
+                WorldIdMap17 saved = new WorldIdMap17();
+                saved.reconcileBlocks(Arrays.asList("mod:tomb", "mod:z")); // mod:tomb=176, mod:z=177
+                saved.writeFile(Paths.get(WorldIdMap17.buildRemapPath(worldDir.toString())));
+
+                byte[] mcntA = buildMcntV1(
+                    new String[] { "mod:a" },
+                    new String[] { "mod:a" },
+                    new int[] { ItemDef88.ITEM_BLOCK_ITEM },
+                    new int[] { 16 },
+                    new int[] { 0 });
+                byte[] mcntB = buildMcntV1(
+                    new String[] { "mod:z", "MOD:A" },
+                    new String[] { "mod:z_ingot", "MOD:A" },
+                    new int[] { ItemDef88.ITEM_PLAIN, ItemDef88.ITEM_PLAIN },
+                    new int[] { 32, 64 },
+                    new int[] { 0, 0 });
+                Path clotA = writeClotWithMcnt(tmp.resolve("mc17_a.clot"), mcntA);
+                Path clotB = writeClotWithMcnt(tmp.resolve("mc17_b.clot"), mcntB);
+
+                MockBackend b = new MockBackend();
+                b.hooksMask = 0L; // activeHooksMask intentionally 0 to verify #19 gate is open!
+                HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt17_w8"), HostAbi.MC_1_7_10, true, false, false);
+                rt.loadMappings(buildW8Mc17Mvmap());
+                rt.mountClots(Arrays.asList(clotA, clotB));
+                rt.init(0L);
+                MinecraftAdapter17 ad17 = new MinecraftAdapter17(rt);
+                ad17.bindClassLoader(MinecraftAdapter21Test.class.getClassLoader());
+                ad17.install();
+                try {
+                    ClassLoader cl = MinecraftAdapter21Test.class.getClassLoader();
+                    ad17.onRegisterBlocks(cl);
+                    check(countDiag(rt.diagnostics(), "MCNT_DUP_NAME") >= 2,
+                        "W8 N2 (17): MCNT_DUP_NAME logged for duplicate block and item");
+                    check(ProxyItemFactory.getItemDef(0) != null && "mod:a".equals(ProxyItemFactory.getItemDef(0).id),
+                        "W8 N2 (17): item defId 0 is mod:a");
+                    check(ProxyItemFactory.getItemDef(1) != null && "mod:z_ingot".equals(ProxyItemFactory.getItemDef(1).id),
+                        "W8 N2 (17): item defId 1 is mod:z_ingot (cumulative offset)");
+
+                    Object blkA = W8Block17.BLOCK_REG.a("mod:a");
+                    Object blkZ = W8Block17.BLOCK_REG.a("mod:z");
+                    check(blkA != null && blkZ != null, "W8 N2 (17): both unique blocks registered");
+                    int initIdA = W8Block17.BLOCK_REG.b(blkA);
+                    int initIdZ = W8Block17.BLOCK_REG.b(blkZ);
+                    checkEq(176, initIdA, "W8 #19 (17): initial fresh mod:a gets 176");
+                    checkEq(177, initIdZ, "W8 #19 (17): initial fresh mod:z gets 177");
+
+                    // Simulate vanilla adb.l() inserting a plain ItemBlock for mod:a before onRegisterItems runs.
+                    W8ItemBlock17 plainIb = new W8ItemBlock17((W8Block17) blkA);
+                    W8Block17.ITEM_REG.a(initIdA, "mod:a", plainIb);
+
+                    ad17.onRegisterItems(cl);
+                    Object regItemA = W8Block17.ITEM_REG.a("mod:a");
+                    check(regItemA != null && regItemA != plainIb && regItemA.getClass() != W8ItemBlock17.class,
+                        "W8 N5 (17): plain ItemBlock replaced by ProxyBlockItem subclass");
+                    checkEq(16, ((W8Item17) regItemA).maxStack, "W8 N5 (17): ProxyBlockItem has maxStack=16 from ItemDef88");
+                    check(countDiag(rt.diagnostics(), "MC17_BLOCKITEMS_REPLACED_PROXY") >= 1,
+                        "W8 N5 (17): MC17_BLOCKITEMS_REPLACED_PROXY logged");
+
+                    // #19: Fire onWorldBeforeChunksLoad(server, "world_alpha") while activeHooksMask == 0!
+                    // Saved map has mod:tomb=176 (tombstoned), mod:z=177 -> mod:z stays 177, mod:a shifts 176 -> 178, slot 176 cleared!
+                    MarrowBridge.activeHooksMask = 0L;
+                    W8Server17 srv17 = new W8Server17(savesDir.toFile(), worldDir.toFile());
+                    MarrowBridge.onWorldBeforeChunksLoad(srv17, "world_alpha");
+                    checkEq(177, rt.worldIdMap17().blockId("mod:z"), "W8 #19 (17): mod:z preserved at 177");
+                    checkEq(178, rt.worldIdMap17().blockId("mod:a"), "W8 #19 (17): mod:a allocated 178 (skipping tombstoned 176)");
+                    check(W8Block17.BLOCK_REG.a(178) == blkA, "W8 #19 (17): blockRegistry[178] remapped to mod:a");
+                    check(W8Block17.BLOCK_REG.a(176) == null, "W8 #19 (17): vacated blockRegistry[176] cleared");
+                    check(W8Block17.ITEM_REG.a(178) == regItemA, "W8 #19 (17): itemRegistry[178] remapped to mod:a ProxyBlockItem");
+                    check(countDiag(rt.diagnostics(), "MC17_WORLD_RECONCILED_PRE_CHUNK") == 1,
+                        "W8 #19 (17): MC17_WORLD_RECONCILED_PRE_CHUNK logged");
+                    check(!Files.exists(worldDir.resolve("session.lock")),
+                        "W8 #19 (17): pre-chunk reconcile did not touch session.lock");
+
+                    // Subsequent onWorldEvent(25) for the same world does not re-remap or crash.
+                    int preRemapCount = countDiag(rt.diagnostics(), "MC17_REGISTRY_REMAPPED");
+                    MarrowBridge.onWorldEvent(25, srv17, HostAbi.MC_1_7_10);
+                    checkEq(preRemapCount, countDiag(rt.diagnostics(), "MC17_REGISTRY_REMAPPED"),
+                        "W8 #19 (17): onWorldEvent(25) after pre-chunk load skips duplicate reconcile");
+
+                    // #7 VCAT on 1.7.10 (published during handleWorldLoad above).
+                    String vcat17 = b.configs.get(VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX);
+                    check(vcat17 != null && !vcat17.isEmpty(), "W8 #7 (17): VCAT hex published");
+
+                    // #7 CMD_STORAGE_TRANSFER + queryVanillaPort on 1.7.10 via VanillaPortBusBridge.
+                    W8Item17 coal = new W8Item17();
+                    W8Block17.ITEM_REG.a(263, "minecraft:coal", coal);
+                    ad17.registerItemBinding(99, "minecraft:coal", 263, coal);
+                    W8Chest17 chest = new W8Chest17(3);
+                    srv17.world.tile = chest;
+                    byte[] xfer = encodeStorageTransfer(0, 1, 64, 2, VanillaPortBusBridge.FACE_UP, 0, 0, 10L, "minecraft:coal");
+                    check(ad17.onServerCommand(HostAbi.CMD_STORAGE_TRANSFER, 0, xfer, 0, xfer.length),
+                        "W8 #7 (17): CMD_STORAGE_TRANSFER accepted");
+                    checkEq(10L, ad17.lastStorageTransferMoved(), "W8 #7 (17): inserted 10 coal via VanillaPortBusBridge");
+                    checkEq(10, chest.slots[0].b, "W8 #7 (17): chest slot 0 holds 10 coal");
+                    VanillaPortBusBridge.ContainerSummary sum = ad17.queryVanillaPort(0, 1, 64, 2, VanillaPortBusBridge.FACE_UP);
+                    checkEq(10L, sum.countMatching("minecraft:coal", 0, false), "W8 #7 (17): queryVanillaPort reports 10 coal");
+
+                    // #7 ShaderGbufferBridge frame hooks on 1.7.10.
+                    int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                    progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 17;
+                    rt.setGbufferShaderPrograms(true, progs, 2, 0, 1024, 0, 0, 0);
+                    ad17.onFrameBegin(null);
+                    check(rt.gbufferBridge().isInFrame(), "W8 #7 (17): gbuffer enters frame on onFrameBegin");
+                    ad17.onFrameEnd(null);
+                    check(!rt.gbufferBridge().isInFrame(), "W8 #7 (17): gbuffer exits frame on onFrameEnd");
+                    rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                } finally {
+                    ad17.uninstall();
+                    rt.shutdown();
+                    ProxyItemFactory.clearItemDefs();
+                }
+            }
+        } finally {
+            MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.hooks17 = prevHooks17;
+            MarrowBridge.activeHooksMask = prevMask;
+            MarrowBridge.setGbufferListener(prevGb);
+            MarrowBridge.resetErrorsForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    private static void putLe64(byte[] b, int off, long v) { Xxh64.putLe32(b, off, (int) v); Xxh64.putLe32(b, off + 4, (int) (v >>> 32)); }
+
+    private static int countDiag(HostDiagRing ring, String code) {
+        int n = 0;
+        List<HostDiagRing.Entry> list = ring.snapshot();
+        for (int i = 0; i < list.size(); i++) {
+            if (code.equals(list.get(i).code())) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static byte[] encodeStorageTransfer(
+        int dim, int x, int y, int z, int face, int modeFlags, int metaId, long delta, String itemId
+    ) {
+        byte[] idBytes = itemId != null ? itemId.getBytes(StandardCharsets.UTF_8) : new byte[0];
+        byte[] out = new byte[VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES + idBytes.length];
+        Xxh64.putLe32(out, 0, dim);
+        Xxh64.putLe32(out, 4, x);
+        Xxh64.putLe32(out, 8, y);
+        Xxh64.putLe32(out, 12, z);
+        out[16] = (byte) face;
+        out[17] = (byte) modeFlags;
+        out[18] = (byte) (idBytes.length & 0xFF);
+        out[19] = (byte) ((idBytes.length >>> 8) & 0xFF);
+        Xxh64.putLe32(out, 20, metaId);
+        putLe64(out, 24, delta);
+        System.arraycopy(idBytes, 0, out, VanillaPortBusBridge.CMD_STORAGE_TRANSFER_HEADER_BYTES, idBytes.length);
+        return out;
+    }
+
+    private static byte[] buildMcntV1(
+        String[] blocks, String[] items, int[] cats, int[] maxStacks, int[] blockIds
+    ) throws IOException {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] bOff = new int[blocks.length];
+        int[] bLen = new int[blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            byte[] bs = blocks[i].getBytes(StandardCharsets.UTF_8);
+            bOff[i] = pool.size();
+            bLen[i] = bs.length;
+            pool.write(bs);
+        }
+        int[] iOff = new int[items.length];
+        int[] iLen = new int[items.length];
+        for (int i = 0; i < items.length; i++) {
+            byte[] bs = items[i].getBytes(StandardCharsets.UTF_8);
+            iOff[i] = pool.size();
+            iLen[i] = bs.length;
+            pool.write(bs);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int blkBytes = blocks.length * 48;
+        int itmOff = blkOff + blkBytes;
+        int itmBytes = items.length * ItemDef88.STRIDE;
+        int poolOff = itmOff + itmBytes;
+        int total = poolOff + poolBytes.length;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(raw, 8, 0);
+        Xxh64.putLe32(raw, 12, ItemDef88.MCNT_TABLE_COUNT);
+        putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, poolBytes.length);
+        // TBL_BLOCK (0)
+        int d0 = ItemDef88.MCNT_HEADER_BYTES;
+        Xxh64.putLe32(raw, d0, blkOff);
+        Xxh64.putLe32(raw, d0 + 4, blocks.length);
+        Xxh64.putLe32(raw, d0 + 8, 48);
+        // TBL_ITEM (1)
+        int d1 = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, d1, itmOff);
+        Xxh64.putLe32(raw, d1 + 4, items.length);
+        Xxh64.putLe32(raw, d1 + 8, ItemDef88.STRIDE);
+        for (int i = 0; i < blocks.length; i++) {
+            int o = blkOff + i * 48;
+            putLe64(raw, o, Xxh64.hash(blocks[i]));
+            Xxh64.putLe32(raw, o + 8, bOff[i]);
+            Xxh64.putLe32(raw, o + 12, bLen[i]);
+        }
+        for (int i = 0; i < items.length; i++) {
+            int o = itmOff + i * ItemDef88.STRIDE;
+            putLe64(raw, o, Xxh64.hash(items[i]));
+            Xxh64.putLe32(raw, o + 8, iOff[i]);
+            Xxh64.putLe32(raw, o + 12, iLen[i]);
+            raw[o + 16] = (byte) (maxStacks[i] & 0xFF);
+            raw[o + 17] = (byte) ((maxStacks[i] >>> 8) & 0xFF);
+            raw[o + 25] = (byte) cats[i];
+            Xxh64.putLe32(raw, o + 72, blockIds[i]);
+        }
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        return raw;
+    }
+
+    private static Path writeClotWithMcnt(Path path, byte[] mcnt) throws IOException {
+        int hdrAndDir = HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES;
+        int padded = ((mcnt.length + 63) / 64) * 64;
+        int total = hdrAndDir + padded;
+        byte[] img = new byte[total];
+        byte[] magic = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
+        System.arraycopy(magic, 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        putLe64(img, 16, total);
+        Xxh64.putLe32(img, 24, 64);
+        Xxh64.putLe32(img, 28, 16);
+        int dirOff = 64 + HostCoreRuntime.SECT_CONTENT_DEFS * 16;
+        Xxh64.putLe32(img, dirOff, hdrAndDir >>> 6);
+        Xxh64.putLe32(img, dirOff + 4, 1);
+        putLe64(img, dirOff + 8, mcnt.length);
+        System.arraycopy(mcnt, 0, img, hdrAndDir, mcnt.length);
+        Blake3.Hasher hasher = new Blake3.Hasher();
+        hasher.update(img, 0, 32);
+        hasher.update(img, 64, total - 64);
+        System.arraycopy(hasher.digest(), 0, img, 32, Blake3.DIGEST_LEN);
+        Files.write(path, img);
+        return path;
+    }
+
+    private static byte[] buildW8Reg21Mvmap() throws IOException {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        e.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(W8Reg21.class)));
+        e.add(rawClass("net/minecraft/core/Registry", iname(W8Reg21.class)));
+        e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
+        e.add(rawClass("net/minecraft/world/level/block/Block", iname(W8Blk21.class)));
+        e.add(rawClass("net/minecraft/world/level/block/state/BlockBehaviour$Properties", iname(W8Bp21.class)));
+        e.add(rawClass("net/minecraft/world/item/Item", iname(W8Itm21.class)));
+        e.add(rawClass("net/minecraft/world/item/Item$Properties", iname(W8Ip21.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "BLOCK", "BLOCK", ldesc(W8Reg21.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(W8Reg21.class)));
+        e.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+            "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+            "tryParse", "(Ljava/lang/String;)" + ldesc(W8Rl21.class)));
+        e.add(rawMethod("net/minecraft/core/Registry", "containsKey",
+            "(Lnet/minecraft/resources/ResourceLocation;)Z", "containsKey", "(" + ldesc(W8Rl21.class) + ")Z"));
+        e.add(rawMethod("net/minecraft/core/Registry", "register",
+            "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+            "register", "(" + ldesc(W8Reg21.class) + ldesc(W8Rl21.class) + "Ljava/lang/Object;)Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/core/Registry", "getKey",
+            "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)" + ldesc(W8Rl21.class)));
+        e.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of",
+            "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + ldesc(W8Bp21.class)));
+        e.add(rawMethod("net/minecraft/world/item/Item$Properties", "<init>", "()V", "<init>", "()V"));
+        return buildMvmap(HostAbi.MC_1_21_1, e);
+    }
+
+    public static final class W8Rl21 {
+        static volatile boolean failFlaky;
+        public final String id;
+        public W8Rl21(String id) { this.id = id; }
+        public static W8Rl21 tryParse(String s) {
+            if (failFlaky && "mod_b:flaky".equals(s)) {
+                return null;
+            }
+            return new W8Rl21(s);
+        }
+        public String getNamespace() {
+            int c = id.indexOf(':');
+            return c > 0 ? id.substring(0, c) : "minecraft";
+        }
+        public String getPath() {
+            int c = id.indexOf(':');
+            return c > 0 ? id.substring(c + 1) : id;
+        }
+        @Override public String toString() { return id; }
+    }
+
+    public static final class W8Reg21 implements Iterable<Object> {
+        public static final W8Reg21 BLOCK = new W8Reg21();
+        public static final W8Reg21 ITEM = new W8Reg21();
+        static int registerCalls;
+        final Map<String, Object> byId = new LinkedHashMap<String, Object>();
+        final Map<Object, W8Rl21> byObj = new HashMap<Object, W8Rl21>();
+        static void reset() {
+            registerCalls = 0;
+            BLOCK.byId.clear(); BLOCK.byObj.clear(); ITEM.byId.clear(); ITEM.byObj.clear();
+        }
+        public boolean containsKey(W8Rl21 rl) { return byId.containsKey(rl.id); }
+        public static Object register(W8Reg21 reg, W8Rl21 rl, Object val) {
+            registerCalls++;
+            reg.byId.put(rl.id, val);
+            reg.byObj.put(val, rl);
+            return val;
+        }
+        public W8Rl21 getKey(Object val) { return byObj.get(val); }
+        @Override public Iterator<Object> iterator() { return byId.values().iterator(); }
+    }
+
+    public static final class W8Bp21 { public static W8Bp21 of() { return new W8Bp21(); } }
+    public static class W8Blk21 { public W8Blk21(W8Bp21 p) {} }
+    public static final class W8ProxyBlk21 extends W8Blk21 {
+        public final int defId;
+        public W8ProxyBlk21(W8Bp21 p, int defId) { super(p); this.defId = defId; }
+    }
+    public static final class W8Ip21 { public W8Ip21() {} }
+    public static class W8Itm21 { public W8Itm21(W8Ip21 p) {} }
+    public static final class W8ProxyItm21 extends W8Itm21 {
+        public final int defId;
+        public W8ProxyItm21(W8Ip21 p, int defId) { super(p); this.defId = defId; }
+    }
+
+    private static byte[] buildW8Mc17Mvmap() throws IOException {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        e.add(rawClass("net/minecraft/block/Block", iname(W8Block17.class)));
+        e.add(rawClass("net/minecraft/block/material/Material", iname(W8Mat17.class)));
+        e.add(rawClass("net/minecraft/item/Item", iname(W8Item17.class)));
+        e.add(rawClass("net/minecraft/item/ItemBlock", iname(W8ItemBlock17.class)));
+        e.add(rawClass("net/minecraft/item/ItemStack", iname(W8Stack17.class)));
+        e.add(rawClass("net/minecraft/util/RegistryNamespaced", iname(W8Reg17.class)));
+        e.add(rawClass("net/minecraft/util/ObjectIntIdentityMap", iname(W8IdMap17.class)));
+        e.add(rawClass("net/minecraft/server/MinecraftServer", iname(W8Server17.class)));
+        e.add(rawClass("net/minecraft/world/World", iname(W8World17.class)));
+        e.add(rawClass("net/minecraft/world/WorldServer", iname(W8World17.class)));
+        e.add(rawClass("net/minecraft/world/storage/ISaveHandler", iname(W8Save17.class)));
+        e.add(rawClass("net/minecraft/tileentity/TileEntity", iname(W8Chest17.class)));
+        e.add(rawClass("net/minecraft/inventory/IInventory", iname(W8IInv17.class)));
+        e.add(rawField("net/minecraft/block/Block", "blockRegistry", "BLOCK_REG", ldesc(W8Reg17.class)));
+        e.add(rawField("net/minecraft/item/Item", "itemRegistry", "ITEM_REG", ldesc(W8Reg17.class)));
+        e.add(rawField("net/minecraft/block/material/Material", "rock", "ROCK", ldesc(W8Mat17.class)));
+        e.add(rawField("net/minecraft/item/ItemBlock", "field_150939_a", "block", ldesc(W8Block17.class)));
+        e.add(rawField("net/minecraft/util/RegistryNamespaced", "underlyingIntegerMap", "a", ldesc(W8IdMap17.class)));
+        e.add(rawField("net/minecraft/util/ObjectIntIdentityMap", "objectList", "b", "Ljava/util/List;"));
+        e.add(rawField("net/minecraft/server/MinecraftServer", "anvilFile", "m", "Ljava/io/File;"));
+        e.add(rawField("net/minecraft/item/ItemStack", "stackSize", "b", "I"));
+        e.add(rawMethod("net/minecraft/item/Item", "setMaxStackSize", "(I)Lnet/minecraft/item/Item;",
+            "setMaxStackSize", "(I)" + ldesc(W8Item17.class)));
+        e.add(rawMethod("net/minecraft/item/ItemStack", "getItem", "()Lnet/minecraft/item/Item;",
+            "b", "()" + ldesc(W8Item17.class)));
+        e.add(rawMethod("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "e", "()I"));
+        e.add(rawMethod("net/minecraft/item/ItemStack", "copy", "()Lnet/minecraft/item/ItemStack;",
+            "m", "()" + ldesc(W8Stack17.class)));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "addObject",
+            "(ILjava/lang/String;Ljava/lang/Object;)V", "a", "(ILjava/lang/String;Ljava/lang/Object;)V"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "getObject",
+            "(Ljava/lang/String;)Ljava/lang/Object;", "a", "(Ljava/lang/String;)Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "getObjectById",
+            "(I)Ljava/lang/Object;", "a", "(I)Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "containsKey",
+            "(Ljava/lang/String;)Z", "b", "(Ljava/lang/String;)Z"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "containsId", "(I)Z", "b", "(I)Z"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "getIDForObject", "(Ljava/lang/Object;)I",
+            "b", "(Ljava/lang/Object;)I"));
+        e.add(rawMethod("net/minecraft/util/RegistryNamespaced", "getNameForObject",
+            "(Ljava/lang/Object;)Ljava/lang/String;", "c", "(Ljava/lang/Object;)Ljava/lang/String;"));
+        e.add(rawMethod("net/minecraft/server/MinecraftServer", "worldServerForDimension",
+            "(I)Lnet/minecraft/world/WorldServer;", "a", "(I)" + ldesc(W8World17.class)));
+        e.add(rawMethod("net/minecraft/world/World", "getSaveHandler",
+            "()Lnet/minecraft/world/storage/ISaveHandler;", "M", "()" + ldesc(W8Save17.class)));
+        e.add(rawMethod("net/minecraft/world/World", "getTileEntity",
+            "(III)Lnet/minecraft/tileentity/TileEntity;", "o", "(III)" + ldesc(W8Chest17.class)));
+        e.add(rawMethod("net/minecraft/world/storage/ISaveHandler", "getWorldDirectory",
+            "()Ljava/io/File;", "b", "()Ljava/io/File;"));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "getSizeInventory", "()I", "a", "()I"));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "getStackInSlot",
+            "(I)Lnet/minecraft/item/ItemStack;", "a", "(I)" + ldesc(W8Stack17.class)));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "setInventorySlotContents",
+            "(ILnet/minecraft/item/ItemStack;)V", "a", "(I" + ldesc(W8Stack17.class) + ")V"));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "getInventoryStackLimit", "()I", "d", "()I"));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "markDirty", "()V", "e", "()V"));
+        e.add(rawMethod("net/minecraft/inventory/IInventory", "isItemValidForSlot",
+            "(ILnet/minecraft/item/ItemStack;)Z", "b", "(I" + ldesc(W8Stack17.class) + ")Z"));
+        return buildMvmap(HostAbi.MC_1_7_10, e);
+    }
+
+    public static final class W8IdMap17 {
+        public final java.util.IdentityHashMap<Object, Integer> toId = new java.util.IdentityHashMap<Object, Integer>();
+        public final List<Object> b = new ArrayList<Object>();
+        void put(Object o, int id) {
+            toId.put(o, Integer.valueOf(id));
+            while (b.size() <= id) { b.add(null); }
+            b.set(id, o);
+        }
+        Object get(int id) { return (id >= 0 && id < b.size()) ? b.get(id) : null; }
+        int idOf(Object o) { Integer v = toId.get(o); return v != null ? v.intValue() : -1; }
+        void clear() { toId.clear(); b.clear(); }
+    }
+
+    public static final class W8Reg17 implements Iterable<Object> {
+        public final W8IdMap17 a = new W8IdMap17();
+        final Map<String, Object> byName = new LinkedHashMap<String, Object>();
+        final Map<Object, String> byObj = new HashMap<Object, String>();
+        public void a(int id, String name, Object obj) {
+            Object prev = byName.put(name, obj);
+            if (prev != null) { byObj.remove(prev); }
+            byObj.put(obj, name);
+            a.put(obj, id);
+        }
+        public Object a(String name) { return byName.get(name); }
+        public Object a(int id) { return a.get(id); }
+        public boolean b(String name) { return byName.containsKey(name); }
+        public boolean b(int id) { return a.get(id) != null; }
+        public int b(Object obj) { return a.idOf(obj); }
+        public String c(Object obj) { return byObj.get(obj); }
+        public void clear() { a.clear(); byName.clear(); byObj.clear(); }
+        @Override public Iterator<Object> iterator() { return byName.values().iterator(); }
+    }
+
+    public static final class W8Mat17 { public static final W8Mat17 ROCK = new W8Mat17(); }
+    public static class W8Block17 {
+        public static final W8Reg17 BLOCK_REG = new W8Reg17();
+        public static final W8Reg17 ITEM_REG = new W8Reg17();
+        static void reset() { BLOCK_REG.clear(); ITEM_REG.clear(); }
+        public W8Block17(W8Mat17 m) {}
+    }
+    public static class W8Item17 {
+        public static final W8Reg17 ITEM_REG = W8Block17.ITEM_REG;
+        public int maxStack = 64;
+        public W8Item17 setMaxStackSize(int n) { this.maxStack = n; return this; }
+    }
+    public static class W8ItemBlock17 extends W8Item17 {
+        public final W8Block17 block;
+        public W8ItemBlock17(W8Block17 b) { this.block = b; }
+    }
+    public static final class W8Stack17 {
+        public final W8Item17 item;
+        public int b;
+        public W8Stack17(W8Item17 item, int count) { this.item = item; this.b = count; }
+        public W8Item17 b() { return item; }
+        public int e() { return item != null ? item.maxStack : 64; }
+        public W8Stack17 m() { return new W8Stack17(item, b); }
+    }
+    public interface W8IInv17 {
+        int a();
+        W8Stack17 a(int slot);
+        void a(int slot, W8Stack17 stack);
+        int d();
+        void e();
+        boolean b(int slot, W8Stack17 stack);
+    }
+    public static final class W8Chest17 implements W8IInv17 {
+        final W8Stack17[] slots;
+        int dirty;
+        W8Chest17(int n) { this.slots = new W8Stack17[n]; }
+        @Override public int a() { return slots.length; }
+        @Override public W8Stack17 a(int slot) { return slots[slot]; }
+        @Override public void a(int slot, W8Stack17 stack) { slots[slot] = stack; }
+        @Override public int d() { return 64; }
+        @Override public void e() { dirty++; }
+        @Override public boolean b(int slot, W8Stack17 stack) { return true; }
+    }
+    public static final class W8Save17 {
+        final File dir;
+        W8Save17(File dir) { this.dir = dir; }
+        public File b() { return dir; }
+    }
+    public static final class W8World17 {
+        final W8Save17 save;
+        W8Chest17 tile;
+        W8World17(File worldDir) { this.save = new W8Save17(worldDir); }
+        public W8Save17 M() { return save; }
+        public W8Chest17 o(int x, int y, int z) { return tile; }
+    }
+    public static final class W8Server17 {
+        private final File m;
+        final W8World17 world;
+        W8Server17(File anvilFile, File worldDir) { this.m = anvilFile; this.world = new W8World17(worldDir); }
+        public W8World17 a(int dim) { return dim == 0 ? world : null; }
     }
 
     private static void testStaticHelpers() {
@@ -2182,6 +2878,7 @@ public final class MinecraftAdapter21Test {
         private long nextAddr = 0x10000000L;
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final List<String> mountedClots = new CopyOnWriteArrayList<String>();
+        final Map<String, String> configs = new ConcurrentHashMap<String, String>();
         long hooksMask;
         int nextOutFlags;
         DispatchCallback onDispatch;
@@ -2223,7 +2920,12 @@ public final class MinecraftAdapter21Test {
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) { mountedClots.add(clotPath); return 4096L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
-        @Override public int setConfig(long flags, String key, String val) { return 0; }
+        @Override public int setConfig(long flags, String key, String val) {
+            if (key != null) {
+                configs.put(key, val != null ? val : "");
+            }
+            return 0;
+        }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
             if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
                 HeapRegion dst = find(outAddr);
