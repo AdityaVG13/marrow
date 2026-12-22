@@ -1686,3 +1686,110 @@ test "parse_minecraft_1_7_10_and_lwjgl2_meta" {
     assert !t_argv_has(mac_argv.view_of(), "-XstartOnFirstThread")
     assert t_argv_has_pair(mac_argv.view_of(), "--userProperties", "{}")
 }
+
+test "audit_maven_artifact_path_safety_natives_and_1_7_10_argv" {
+    // Reject Windows reserved device names, trailing dots, and unsafe Windows/URL chars in Maven coords.
+    let bad_maven: [str; 17] = [
+        "org.example:CON:1.0",
+        "org.example:nul.txt:1.0",
+        "org.example:art:LPT1",
+        "org.example:art:1.0:AUX",
+        "org.con.example:art:1.0",
+        "prn.example:art:1.0",
+        "org.example:art.:1.0",
+        "org.example:art:1.0.",
+        "org.example:...:1.0",
+        "org.example:art?q=1:1.0",
+        "org.example:art#frag:1.0",
+        "org.example:art%2f..:1.0",
+        "org.example:art*bad:1.0",
+        "org.example:art<bad>:1.0",
+        "org.example:art|bad:1.0",
+        "org.example:art\"bad:1.0",
+        "org.example:art:1.0@jar?x",
+    ]
+    for c in bad_maven {
+        assert maven_to_rel_path(c) == ""
+    }
+    assert !is_valid_prism_component("org.con.pkg", "1.0")
+    assert !is_valid_prism_component("org.lwjgl", "1.0.")
+    assert !is_valid_prism_component("org.lwjgl", "1.0?x=1")
+
+    // Interior dots and reserved-name prefixes remain valid.
+    assert maven_to_rel_path("org.console:art..v:1.21.1-rc1") == "org/console/art..v/1.21.1-rc1/art..v-1.21.1-rc1.jar"
+
+    // meta.blood rejects unsafe downloads.artifact.path, invalid name paired with clean path,
+    // and invalid mainJar.name paired with clean path.
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"org/a./b.jar\"}}}]}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"org/a/b.jar.\"}}}]}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"org/a/b?x=1.jar\"}}}]}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"downloads\":{\"artifact\":{\"path\":\"org/a/b#x.jar\"}}}]}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"name\":\"org.evil:..:1.0\",\"downloads\":{\"artifact\":{\"path\":\"org/a/b/1/b-1.jar\"}}}]}") is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"mainJar\":{\"name\":\"org.evil:..:1.0\",\"downloads\":{\"artifact\":{\"path\":\"org/a/b/1/b-1.jar\"}}}}") is .Some(.InvalidCoordinate)
+
+    // When both `natives` and `downloads.artifact` carry an explicit `path`, include both
+    // the main artifact JAR and the matching native classifier JAR.
+    let both_json: str = """
+    {
+        "version": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "name": "org.example:dual:1.0",
+                "natives": { "linux": "natives-linux" },
+                "downloads": {
+                    "artifact": {
+                        "path": "org/example/dual/1.0/dual-1.0.jar",
+                        "url": "https://libraries.minecraft.net/org/example/dual/1.0/dual-1.0.jar"
+                    },
+                    "classifiers": {
+                        "natives-linux": {
+                            "path": "org/example/dual/1.0/dual-1.0-natives-linux.jar",
+                            "url": "https://libraries.minecraft.net/org/example/dual/1.0/dual-1.0-natives-linux.jar"
+                        }
+                    }
+                }
+            }
+        ]
+    }
+    """
+    let bp: LaunchPlan = try {
+        parse_minecraft_meta(both_json, .Linux, .X64)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert t_argv_has(bp.classpath_rel.view_of(), "org/example/dual/1.0/dual-1.0.jar")
+    assert t_argv_has(bp.native_jars_rel.view_of(), "org/example/dual/1.0/dual-1.0-natives-linux.jar")
+
+    // list_extractable_natives skips interior segments with trailing dots/spaces or Windows-invalid chars.
+    let raw_zip: Vec<u8> = t_build_raw_zip([
+        RawZipSpec { name: "ok/lwjgl.dll", data: [1u8, 2u8, 3u8, 4u8], ext_attrs: 0u32 },
+        RawZipSpec { name: "bad./lwjgl.dll", data: [1u8, 2u8, 3u8, 4u8], ext_attrs: 0u32 },
+        RawZipSpec { name: "bad /lwjgl.dll", data: [1u8, 2u8, 3u8, 4u8], ext_attrs: 0u32 },
+        RawZipSpec { name: "a?b/lwjgl.dll", data: [1u8, 2u8, 3u8, 4u8], ext_attrs: 0u32 },
+        RawZipSpec { name: "a*b/lwjgl.dll", data: [1u8, 2u8, 3u8, 4u8], ext_attrs: 0u32 },
+    ])
+    let nats: Vec<str> = try {
+        list_extractable_natives(raw_zip.view_of(), .Windows)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert nats.len() == 1u64 && nats[0u64] == "ok/lwjgl.dll"
+
+    // build_java_argv and build_java_argv_for_os never emit --enable-native-access for 1.7.10 on any OS.
+    let p17: LaunchPlan = LaunchPlan {
+        mc_version: "1.7.10",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "1.7.10",
+        lwjgl_version: "2.9.4-nightly-20150209",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "com/mojang/minecraft/1.7.10/minecraft-1.7.10-client.jar",
+    }
+    let a_win: Vec<str> = build_java_argv(p17, "C:\\Prism", "C:\\gd", "", "", "", "", true, 854u32, 480u32)
+    let a_lin: Vec<str> = build_java_argv_for_os(p17, .Linux, "/prism", "/gd", "", "", "", "", true, 854u32, 480u32, .None)
+    let a_mac: Vec<str> = build_java_argv_for_os(p17, .Macos, "/prism", "/gd", "", "", "", "", true, 854u32, 480u32, .None)
+    for tok in a_win { assert !t_contains_ci(tok, "enable-native-access") }
+    for tok in a_lin { assert !t_contains_ci(tok, "enable-native-access") }
+    for tok in a_mac { assert !t_contains_ci(tok, "enable-native-access") && !t_contains_ci(tok, "XstartOnFirstThread") }
+}

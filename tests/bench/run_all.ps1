@@ -70,11 +70,15 @@ Write-Host "[1/5] Extracting PrismLauncher & GPU baselines..." -ForegroundColor 
 if ($LASTEXITCODE -ne 0) { throw "extract_baselines.ts failed ($LASTEXITCODE)" }
 
 # 2. Legacy JAR / Mixin / JSON tax audit
-Write-Host "[2/5] Auditing legacy JAR/Mixin/JSON tax..." -ForegroundColor Yellow
-$auditArgs = @((Join-Path $BenchDir "audit_mods_dir.ts"), "--out", (Join-Path $ReceiptsDir "legacy_tax_audit.json"))
-if ($AllPrism) { $auditArgs += "--all-prism" }
-& $BunExe @auditArgs
-if ($LASTEXITCODE -ne 0) { throw "audit_mods_dir.ts failed ($LASTEXITCODE)" }
+if ($MarrowExe) {
+    Write-Host "[2/5] Auditing legacy JAR/Mixin/JSON tax..." -ForegroundColor Yellow
+    $auditArgs = @("audit-mods", "--receipt", "--out", (Join-Path $ReceiptsDir "legacy_tax_audit.json"))
+    if ($AllPrism) { $auditArgs += "--all-prism" }
+    & $MarrowExe @auditArgs
+    if ($LASTEXITCODE -ne 0) { throw "marrow audit-mods failed ($LASTEXITCODE)" }
+} else {
+    Write-Host "[2/5] marrow.exe not yet built; skipping audit-mods (pass -MarrowBin or build cli.main)." -ForegroundColor DarkGray
+}
 
 # 3. Java BlockEntity 10k baseline
 if (-not $SkipJava) {
@@ -90,10 +94,12 @@ if (-not $SkipJava) {
 
 # 4. Generate synthetic 200-mod pack into temp dir
 $SynthDir = Join-Path ([System.IO.Path]::GetTempPath()) "marrow-bench-$ModCount"
-if (-not $SkipGen) {
+if (-not $SkipGen -and $MarrowExe) {
     Write-Host "[4/5] Generating synthetic $ModCount-mod pack at $SynthDir..." -ForegroundColor Yellow
-    & $BunExe (Join-Path $BenchDir "gen_200_mods.ts") --out $SynthDir --count $ModCount --clean
-    if ($LASTEXITCODE -ne 0) { throw "gen_200_mods.ts failed ($LASTEXITCODE)" }
+    & $MarrowExe gen-200-mods --out $SynthDir --count $ModCount --clean
+    if ($LASTEXITCODE -ne 0) { throw "marrow gen-200-mods failed ($LASTEXITCODE)" }
+} elseif (-not $SkipGen) {
+    Write-Host "[4/5] marrow.exe not yet built; skipping synthetic pack generation (pass -MarrowBin or build cli.main)." -ForegroundColor DarkGray
 } else {
     Write-Host "[4/5] Skipping synthetic pack generation (-SkipGen)." -ForegroundColor DarkGray
 }

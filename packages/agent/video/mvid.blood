@@ -247,21 +247,7 @@ pub fn encode_mvid_header(hdr: MvidHeader) -> Vec<u8> fails { VideoError } {
     out.into_vec()
 }
 
-/// Updates the `frame_count` field inside an existing encoded `.mvid` header buffer
-/// in place (for streaming writers finalizing at stop time).
-pub fn patch_mvid_frame_count(mut raw: [u8], frame_count: u32) fails { VideoError } {
-    if raw.len() < MVID_HEADER_BYTES {
-        fail .Truncated
-    }
-    wire.put_u32_le(mut raw, MVID_FRAME_COUNT_OFF, frame_count)
-}
-
-/// Parses and validates a 32-byte `.mvid` (`MVID1`) stream header from `raw`.
-///
-/// Rejects buffers shorter than `32` bytes (`Truncated`), invalid magic (`BadMagic`),
-/// unsupported magic version byte or unknown flags (`BadVersion`), zero or oversized
-/// dimensions/FPS (`BadDimensions`), and `width * height > max_pixels` (`FrameTooLarge`).
-pub fn decode_mvid_header(raw: [u8], max_pixels: u64) -> MvidHeader fails { VideoError } {
+priv fn check_mvid_magic(raw: [u8]) fails { VideoError } {
     if raw.len() < MVID_HEADER_BYTES {
         fail .Truncated
     }
@@ -278,6 +264,25 @@ pub fn decode_mvid_header(raw: [u8], max_pixels: u64) -> MvidHeader fails { Vide
     if raw[4] != 0x31u8 {
         fail .BadVersion
     }
+}
+
+/// Updates the `frame_count` field inside an existing encoded `.mvid` header buffer
+/// in place (for streaming writers finalizing at stop time).
+///
+/// Fails with `Truncated`, `BadMagic`, or `BadVersion` without mutating `raw` when
+/// the leading 32-byte buffer does not begin with a valid `"MVID1\0\0\0"` magic.
+pub fn patch_mvid_frame_count(mut raw: [u8], frame_count: u32) fails { VideoError } {
+    check_mvid_magic(raw)?
+    wire.put_u32_le(mut raw, MVID_FRAME_COUNT_OFF, frame_count)
+}
+
+/// Parses and validates a 32-byte `.mvid` (`MVID1`) stream header from `raw`.
+///
+/// Rejects buffers shorter than `32` bytes (`Truncated`), invalid magic (`BadMagic`),
+/// unsupported magic version byte or unknown flags (`BadVersion`), zero or oversized
+/// dimensions/FPS (`BadDimensions`), and `width * height > max_pixels` (`FrameTooLarge`).
+pub fn decode_mvid_header(raw: [u8], max_pixels: u64) -> MvidHeader fails { VideoError } {
+    check_mvid_magic(raw)?
     let width: u32 = wire.get_u32_le(raw, 8u64)
     let height: u32 = wire.get_u32_le(raw, 12u64)
     let fps: u32 = wire.get_u32_le(raw, 16u64)
@@ -424,8 +429,11 @@ pub fn encode_mvid_stream(
         frame_count: frames.len().to_u32(),
         reserved: 0u32,
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MVID_HEADER_BYTES + frames.len() * MVID_FRAME_HEADER_BYTES)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MVID_HEADER_BYTES)
     append_mvid_header(mut out, hdr)?
+    if frames.len() > 0u64 {
+        out.reserve(frames.len() * MVID_FRAME_HEADER_BYTES)
+    }
     let expected_px: u64 = width.to_u64() * height.to_u64()
     for i in 0..frames.len() {
         append_mvid_frame(mut out, frames[i].frame_idx, frames[i].pts_us, frames[i].pixels.view_of(), expected_px)?

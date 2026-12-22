@@ -1087,3 +1087,143 @@ test "ffmpeg security rejects URL schemes traversal devices option injection and
     png_cfg.codec = RecordCodec.PngSeq
     assert build_ffmpeg_argv_with_audio(png_cfg, "frames/f_%06d.png", "audio/game.wav", false, false).is_empty()
 }
+
+test "video audit odd dimensions empty finalize single frame draining and patch magic" {
+    // 1. Odd width/height on yuv420p codecs (Mp4H264, WebmVp9) appends pad=ceil(iw/2)*2:ceil(ih/2)*2.
+    let odd_flip: RecordConfig = RecordConfig.default(853u32, 480u32)
+    odd_flip.flip_y = true
+    let of_args: Vec<str> = build_ffmpeg_argv(odd_flip, "out/odd.mp4", false, false)
+    assert t_has_flag_pair(of_args.view_of(), "-s", "853x480")
+    assert t_has_flag_pair(of_args.view_of(), "-vf", "vflip,pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+    let odd_no_flip: RecordConfig = RecordConfig.default(1280u32, 719u32)
+    odd_no_flip.flip_y = false
+    odd_no_flip.codec = RecordCodec.WebmVp9
+    let onf_args: Vec<str> = build_ffmpeg_argv(odd_no_flip, "out/odd.webm", false, false)
+    assert t_has_flag_pair(onf_args.view_of(), "-s", "1280x719")
+    assert t_has_flag_pair(onf_args.view_of(), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+    // 1x1 odd-both-axes uses pad (2x2), never trunc to 0x0.
+    let one_by_one: RecordConfig = RecordConfig.default(1u32, 1u32)
+    one_by_one.flip_y = false
+    assert t_has_flag_pair(build_ffmpeg_argv(one_by_one, "out/1x1.mp4", false, false).view_of(), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+    // PngSeq uses rgba and does not emit pad on odd dimensions.
+    let odd_png: RecordConfig = RecordConfig.default(3u32, 5u32)
+    odd_png.flip_y = false
+    odd_png.codec = RecordCodec.PngSeq
+    assert !t_has_flag(build_ffmpeg_argv(odd_png, "frames/f_%04d.png", false, false).view_of(), "-vf")
+
+    // Odd-dimension .mvid round-trip (3x5 = 15 pixels).
+    let px_3x5: Vec<u8> = t_make_gradient(3u64, 5u64)
+    let odd_frames: Vec<MvidFrame> = [MvidFrame { frame_idx: 0u64, pts_us: 0u64, pixels: px_3x5.clone() }]
+    let odd_mvid_ok: bool = try {
+        let enc: Vec<u8> = encode_mvid_stream(3u32, 5u32, 30u32, MVID_FLAG_NONE, odd_frames.view_of())?
+        let dec: MvidStream = decode_mvid_stream(enc.view_of(), 64u64, 4u32)?
+        dec.header.width == 3u32 && dec.header.height == 5u32 && dec.frames.len() == 1u64
+            && t_bytes_eq(dec.frames[0u64].pixels.view_of(), px_3x5.view_of())
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert odd_mvid_ok
+
+    // 2. Empty 0-frame streaming encode, patch, and decode finalize; 0x0 and u32::MAX rejected.
+    let empty_ok: bool = try {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_mvid_header(mut buf, MvidHeader {
+            width: 8u32,
+            height: 6u32,
+            fps: 60u32,
+            flags: MVID_FLAG_RLE_RGBA8,
+            frame_count: 99u32,
+            reserved: 0u32,
+        })?
+        let raw: Vec<u8> = buf.into_vec()
+        patch_mvid_frame_count(mut raw.view_of_mut(), 0u32)?
+        let dec: MvidStream = decode_mvid_stream(raw.view_of(), 64u64, 0u32)?
+        dec.header.frame_count == 0u32 && dec.frames.len() == 0u64
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert empty_ok
+    assert build_ffmpeg_argv(RecordConfig.default(0u32, 0u32), "out.mp4", false, false).is_empty()
+    assert build_ffmpeg_argv(RecordConfig.default(std.u32.MAX, std.u32.MAX), "out.mp4", false, false).is_empty()
+    assert build_ffmpeg_argv(RecordConfig.default(MAX_DIM, MAX_DIM), "out.mp4", false, false).is_empty()
+
+    // 3. patch_mvid_frame_count rejects bad magic and bad version without mutating bytes 24..28.
+    let garbage: [u8; 32] = [0x5Au8; 32]
+    let bad_magic_ok: bool = try {
+        patch_mvid_frame_count(mut garbage, 1u32)?
+        false
+    } catch {
+        VideoError.BadMagic => true,
+        VideoError.Truncated => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert bad_magic_ok && garbage[24u64] == 0x5Au8 && garbage[27u64] == 0x5Au8
+
+    let bad_ver: [u8; 32] = [0u8; 32]
+    bad_ver[0u64] = 0x4Du8
+    bad_ver[1u64] = 0x56u8
+    bad_ver[2u64] = 0x49u8
+    bad_ver[3u64] = 0x44u8
+    bad_ver[4u64] = 0x32u8
+    bad_ver[24u64] = 0x33u8
+    let bad_ver_ok: bool = try {
+        patch_mvid_frame_count(mut bad_ver, 7u32)?
+        false
+    } catch {
+        VideoError.BadVersion => true,
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert bad_ver_ok && bad_ver[24u64] == 0x33u8
+
+    // 4. Single-frame Draining finalize keeps encoded_frames and ring.completed_frames in sync.
+    let single_cfg: RecordConfig = RecordConfig.default(16u32, 16u32)
+    single_cfg.max_frames = 1u64
+    single_cfg.pbo_depth = 4u8
+    single_cfg.pace = PaceMode.FixedStep
+    single_cfg.codec = RecordCodec.MvidRle
+    let ss: RecordSession = RecordSession.start(single_cfg, "out/one.mvid", 100u64)
+    assert ss.try_begin_frame(0u64, 100u64) == .Some(0u8)
+    assert ss.state == RecordState.Draining
+    assert ss.ring.in_flight == 1u8
+    assert ss.try_begin_frame(1u64, 200u64) == .None
+    // Finishing directly from Pending promotes Ready so completed_frames matches encoded_frames.
+    ss.finish_slot(0u8, 64u64)
+    assert ss.state == RecordState.Idle
+    assert ss.ring.in_flight == 0u8
+    assert ss.encoded_frames == 1u64
+    assert ss.ring.completed_frames == 1u64
+    assert ss.bytes_written == 64u64
+
+    // 5. RecordPacer counters saturate cleanly instead of overflowing u64.
+    let sp: RecordPacer = RecordPacer.new(PaceMode.Realtime, MAX_FPS)
+    assert sp.should_capture(0u64)
+    sp.skipped_intervals = std.u64.MAX - 5u64
+    sp.emitted_frames = std.u64.MAX
+    assert sp.should_capture(10_000_000_000u64)
+    assert sp.skipped_intervals == std.u64.MAX
+    assert sp.emitted_frames == std.u64.MAX
+}

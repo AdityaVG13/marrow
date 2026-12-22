@@ -466,3 +466,102 @@ test "nav_unreachable_exhausted_invalid_pose_queue_full_and_zero_alloc_budget" {
     )
     assert jid == 1u32
 }
+
+test "nav_audit_negative_coords_start_eq_goal_budget_determinism_and_reserve_guard" {
+    // Negative-origin grid with deep-slate Y (-64), pillar, step-up, and drop ledge.
+    let ox: i32 = -120i32
+    let oy: i32 = -64i32
+    let oz: i32 = -300i32
+    let sx: u32 = 12u32
+    let sy: u32 = 6u32
+    let sz: u32 = 12u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut solid, sx, sz, 0u32)
+    // Raised 1-block platform at lx = 5..7, lz = 5..7 (ly = 1 solid, walkable at ly = 2).
+    for px in 5u32..8u32 {
+        for pz in 5u32..8u32 {
+            set_solid(mut solid, sx, sz, px, 1u32, pz)
+        }
+    }
+    let grid: GotoGrid = goto_grid(ox, oy, oz, sx, sy, sz, solid.view_of())
+    let opts: GotoPlanOptions = GotoPlanOptions.default()
+    let c1: BotController = BotController.new()
+    let c2: BotController = BotController.new()
+    let p1: Vec<ai.BlockPos> = Vec.new<ai.BlockPos>()
+    let p2: Vec<ai.BlockPos> = Vec.new<ai.BlockPos>()
+
+    // 1. start == goal (grounded, fly, negative coords, solid, and OOB).
+    let same: ai.BlockPos = ai.block_pos(ox + 2i32, oy + 1i32, oz + 2i32)
+    let r_same: ai.PathResult = plan_goto(mut c1, grid, same, same, opts, mut p1)
+    assert r_same.reached && !r_same.exhausted && r_same.len == 1u32 && r_same.expansions == 0u32
+    assert p1.len() == 1u64 && p1[0u64] == same
+
+    let fly_opts: GotoPlanOptions = GotoPlanOptions.default()
+    fly_opts.fly = true
+    let r_same_fly: ai.PathResult = plan_goto(mut c1, grid, same, same, fly_opts, mut p1)
+    assert r_same_fly.reached && r_same_fly.len == 1u32 && r_same_fly.expansions == 0u32
+
+    let solid_pos: ai.BlockPos = ai.block_pos(ox + 6i32, oy + 1i32, oz + 6i32)
+    assert !plan_goto(mut c1, grid, solid_pos, solid_pos, opts, mut p1).reached
+    assert p1.len() == 0u64
+    let oob_pos: ai.BlockPos = ai.block_pos(ox - 5i32, oy + 1i32, oz)
+    assert !plan_goto(mut c1, grid, oob_pos, oob_pos, opts, mut p1).reached
+
+    // Enqueueing start == goal from a fractional negative pose succeeds on the first tick.
+    let neg_pose: BotPose = bot_pose(-117.5f64, -63.0f64, -297.5f64, 0.0f32, 0.0f32)
+    let eq_out: GotoPlanOutcome = enqueue_goto_from_pose(mut c1, grid, neg_pose, same, opts)
+    assert eq_out.status == .Queued && eq_out.job_id > 0u32
+    let _: VirtualInput = step_tick(mut c1, neg_pose, false, 1u64)
+    assert is_idle(c1)
+    let .Some(eq_res) = job_result(c1, eq_out.job_id) else { assert false; return }
+    assert eq_res.state == .Succeeded
+
+    // 2. Strict max_expansions budget on unreachable goal and default budget when 0.
+    let unreach_goal: ai.BlockPos = ai.block_pos(ox + 6i32, oy + 5i32, oz + 6i32)
+    let cap_opts: GotoPlanOptions = GotoPlanOptions.default()
+    cap_opts.max_expansions = 10u32
+    let r_cap: ai.PathResult = plan_goto(mut c1, grid, same, unreach_goal, cap_opts, mut p1)
+    assert !r_cap.reached && r_cap.exhausted && r_cap.expansions == 10u32
+
+    let zero_exp_opts: GotoPlanOptions = GotoPlanOptions.default()
+    zero_exp_opts.max_expansions = 0u32
+    let r_def: ai.PathResult = plan_goto(mut c1, grid, same, unreach_goal, zero_exp_opts, mut p1)
+    assert !r_def.reached && !r_def.exhausted && r_def.expansions <= DEFAULT_GOTO_MAX_EXPANSIONS
+
+    // 3. max_drop == 0 forbids stepping off the 1-block raised platform; max_drop == 1 allows it.
+    let top_start: ai.BlockPos = ai.block_pos(ox + 6i32, oy + 2i32, oz + 6i32)
+    let floor_goal: ai.BlockPos = ai.block_pos(ox + 2i32, oy + 1i32, oz + 6i32)
+    let no_drop: GotoPlanOptions = GotoPlanOptions.default()
+    no_drop.max_drop = 0u32
+    assert !plan_goto(mut c1, grid, top_start, floor_goal, no_drop, mut p1).reached
+    let one_drop: GotoPlanOptions = GotoPlanOptions.default()
+    one_drop.max_drop = 1u32
+    assert plan_goto(mut c1, grid, top_start, floor_goal, one_drop, mut p1).reached
+
+    // 4. Optimality (step-up cost 1.5 + flat 1.0 + drop 2.0 vs flat detour) and determinism.
+    let r_d1: ai.PathResult = plan_goto(mut c1, grid, same, ai.block_pos(ox + 10i32, oy + 1i32, oz + 10i32), opts, mut p1)
+    let r_d2: ai.PathResult = plan_goto(mut c2, grid, same, ai.block_pos(ox + 10i32, oy + 1i32, oz + 10i32), opts, mut p2)
+    assert r_d1.reached && r_d1 == r_d2
+    assert p1.len() == p2.len()
+    // On an open 4-cardinal grid from (2,1,2) to (10,1,10), Manhattan distance is 16 (17 waypoints).
+    assert p1.len() == 17u64
+    let pi: u64 = 0u64
+    while pi < p1.len() {
+        assert p1[pi] == p2[pi]
+        pi += 1u64
+    }
+    // Re-running on the same controller with a fresh stamp matches identically.
+    let r_d3: ai.PathResult = plan_goto(mut c1, grid, same, ai.block_pos(ox + 10i32, oy + 1i32, oz + 10i32), opts, mut p1)
+    assert r_d3 == r_d2 && p1.len() == p2.len()
+
+    // 5. reserve_pathfinder safely ignores oversized grid_cells (no overflow or OOM) and caps path.
+    let rctrl: BotController = BotController.new()
+    reserve_pathfinder(mut rctrl, std.u64.MAX, std.u64.MAX)
+    reserve_pathfinder(mut rctrl, 0x8000_0000u64, 32u64)
+    assert plan_goto(mut rctrl, grid, same, same, opts, mut p1).reached
+
+    // 6. Zero/overflowing grid dimensions return an empty unreached result without trapping.
+    let ov_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, 0x10000u32, 0x10000u32, 0x10000u32, solid.view_of())
+    let r_ov: ai.PathResult = plan_goto(mut rctrl, ov_grid, ai.block_pos(0i32, 0i32, 0i32), ai.block_pos(0i32, 0i32, 0i32), opts, mut p1)
+    assert !r_ov.reached && !r_ov.exhausted && r_ov.len == 0u32 && r_ov.expansions == 0u32
+}

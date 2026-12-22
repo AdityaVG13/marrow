@@ -996,3 +996,62 @@ test "provision_fuzz_128_malformed_manifests" {
     assert rejected + accepted == 128u64
     assert rejected >= 100u64
 }
+
+test "provision_audit_os_versions_nfa_bounds_url_query_and_sha1_eq" {
+    // macOS 27.0.1 and Windows 10.0.26200 matching and non-matching rules.
+    assert tp_regex_ok(r"^27\.", "27.0.1")
+    assert tp_regex_ok(r"^1[4-9]\.|^[2-9]\d\.", "27.0.1")
+    assert !tp_regex_ok(r"^14\.", "27.0.1")
+    assert !tp_regex_ok(r"^10\.", "27.0.1")
+    assert !tp_regex_ok(r"^1[4-9]\.|^[2-9]\d\.", "2.7.0")
+    assert tp_regex_ok(r"^10\.", "10.0.26200")
+    assert tp_regex_ok(r"^10\.0\.26\d+$", "10.0.26200")
+    assert !tp_regex_ok(r"^10\.0\.19\d+$", "10.0.26200")
+    assert !tp_regex_ok(r"^27\.", "10.0.26200")
+
+    let mac27: RuleContext = RuleContext.new(.Macos, .Arm64, "27.0.1")
+    let win26200: RuleContext = RuleContext.new(.Windows, .X64, "10.0.26200")
+    assert tp_rules_ok(r#"[{"action":"allow","os":{"name":"osx","version":"^(?:1[4-9]|[2-9]\\d)\\."}}]"#, mac27)
+    assert !tp_rules_ok(r#"[{"action":"allow","os":{"name":"osx","version":"^14\\."}}]"#, mac27)
+    assert tp_rules_ok(r#"[{"action":"allow","os":{"name":"windows","version":"^10\\."}}]"#, win26200)
+
+    // NFA epsilon-cycle, nesting-depth (>16), char-class (>16), and state-count (>256) bounds.
+    assert !tp_regex_ok(r"^(|)*x$", "aaaa")
+    assert tp_regex_ok(r"((((((((((((((((27))))))))))))))))", "27.0.1")
+    assert tp_regex_err(r"(((((((((((((((((27)))))))))))))))))", "27.0.1") is .Some(.InvalidPattern)
+    assert tp_regex_ok(r"[a][a][a][a][a][a][a][a][a][a][a][a][a][a][a][a]", "aaaaaaaaaaaaaaaa")
+    assert tp_regex_err(r"[a][a][a][a][a][a][a][a][a][a][a][a][a][a][a][a][a]", "aaaaaaaaaaaaaaaaa") is .Some(.InvalidPattern)
+    let pipes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+    let pi: u64 = 0u64
+    while pi < 120u64 {
+        pipes.push_byte('|')
+        pi += 1u64
+    }
+    assert tp_regex_err(std.text.from_utf8_lossy(pipes.view_of()), "a") is .Some(.InvalidPattern)
+
+    // Reject query/fragment injection in maven_to_library_url and legacy library base URLs.
+    let q_err: Option<ProvisionError> = try { let _ = maven_to_library_url("org.a:b?x=1:1.0")?; .None } catch { e => .Some(e) }
+    assert q_err is .Some(.InvalidCoordinate)
+    let f_err: Option<ProvisionError> = try { let _ = maven_to_library_url("org.a:b#x:1.0")?; .None } catch { e => .Some(e) }
+    assert f_err is .Some(.InvalidCoordinate)
+    let p_err: Option<ProvisionError> = try { let _ = maven_to_library_url("org.a:b%2f..:1.0")?; .None } catch { e => .Some(e) }
+    assert p_err is .Some(.InvalidCoordinate)
+
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","url":"https://libraries.minecraft.net/x?q="}]}"#, win26200) is .Some(.DisallowedUrl)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","url":"https://libraries.minecraft.net/x#frag"}]}"#, win26200) is .Some(.DisallowedUrl)
+
+    // Reserved names and trailing dots/spaces rejected in version manifest IDs and plan IDs,
+    // while historical interior spaces like "3D Shareware v1.34" remain accepted.
+    assert tp_manifest_err(r#"{"latest":{"release":"CON","snapshot":"1"},"versions":[]}"#) is .Some(.InvalidCoordinate)
+    assert tp_manifest_err(r#"{"latest":{"release":"1.","snapshot":"1"},"versions":[]}"#) is .Some(.InvalidCoordinate)
+    assert tp_manifest_err(r#"{"latest":{"release":"1 ","snapshot":"1"},"versions":[]}"#) is .Some(.InvalidCoordinate)
+    assert tp_manifest_err(r#"{"latest":{"release":"1?x","snapshot":"1"},"versions":[]}"#) is .Some(.InvalidCoordinate)
+    assert tp_manifest_err(r#"{"latest":{"release":"3D Shareware v1.34","snapshot":"26w14a"},"versions":[{"id":"3D Shareware v1.34","type":"snapshot","url":"https://piston-meta.mojang.com/v1/packages/a/sw.json","sha1":"1111111111111111111111111111111111111111"}]}"#) is .None
+    assert tp_plan_err(r#"{"id":"CON","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, win26200) is .Some(.InvalidCoordinate)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"NUL","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, win26200) is .Some(.InvalidCoordinate)
+
+    // Constant-time sha1_hex_eq rejects identical-length non-hex strings and last-byte mismatches.
+    assert sha1_hex_eq("AbCdEf0123456789abcdef0123456789ABCDEF01", "abcdef0123456789abcdef0123456789abcdef01")
+    assert !sha1_hex_eq("abcdef0123456789abcdef0123456789abcdef01", "abcdef0123456789abcdef0123456789abcdef02")
+    assert !sha1_hex_eq("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}

@@ -1,0 +1,2028 @@
+namespace cli
+
+// Subcommands:
+//   marrow audit-mods [--dir <label>=<path> | <path>]... [--all-prism] [--recursive] [--receipt] [--out <file>] [--json]
+//   marrow gen-200-mods --out <dir> [--count 200] [--seed 0x6D6172726F77] [--dep-format dep|spec|string] [--clean] [--json]
+//
+// `audit-mods` is already implemented in `cli/cmd_audit_mods.blood` for the
+// labeled `--dir <label>=<path>` contract. This file adds the parity wrapper
+// replacing `tests/bench/audit_mods_dir.ts` (default PrismLauncher targets,
+// `--all-prism`, `--recursive`, bare `--dir <path>`, `--receipt` emitting
+// `marrow.receipt/1` `legacy_tax_audit` JSON with `top_5` and `scan_ms`), plus
+// `gen-200-mods` replacing `tests/bench/gen_200_mods.ts` with bit-identical
+// Mulberry32 generation, Kahn topological verification, and `--clean` guards.
+
+/// Default output path for `marrow audit-mods` receipt mode.
+pub const DEFAULT_AUDIT_MODS_RECEIPT_OUT: str = "tests/bench/receipts/legacy_tax_audit.json"
+
+/// Default synthetic mod count for `marrow gen-200-mods`.
+pub const DEFAULT_GEN_200_MODS_COUNT: u32 = 200u32
+
+// ---------------------------------------------------------------------------
+// 1. `marrow audit-mods` parity layer (wraps `cli/cmd_audit_mods.blood`)
+// ---------------------------------------------------------------------------
+
+/// Parsed CLI options for `marrow audit-mods` receipt/Prism parity mode.
+pub struct AuditModsReceiptOptions {
+    /// Ordered list of explicit `--dir` targets (empty means default PrismLauncher targets).
+    pub targets: Vec<AuditModsTarget>,
+    /// Scan all five curated PrismLauncher instances when no `--dir` is passed.
+    pub all_prism: bool,
+    /// Walk target subdirectories recursively (up to depth 32).
+    pub recursive: bool,
+    /// True when `--out` was explicitly supplied on the command line.
+    pub has_out: bool,
+    /// Destination path for the JSON receipt (defaults to `DEFAULT_AUDIT_MODS_RECEIPT_OUT`).
+    pub out_path: str,
+    /// Emit the receipt JSON to stdout when `true`.
+    pub as_json: bool,
+    /// Print subcommand usage and exit `0` when `true`.
+    pub show_help: bool,
+}
+
+/// One ranked entry in a directory audit `top_5` breakdown.
+pub struct AuditModsTopEntry {
+    /// JAR file name or relative path within the scanned directory.
+    pub file: str,
+    /// Extracted mod identifier (empty when absent; serialized as JSON `null`).
+    pub mod_id: str,
+    /// Ranked metric value (strictly greater than zero).
+    pub value: u64,
+}
+
+/// Five `top_5` rankings attached to one directory entry in a `legacy_tax_audit` receipt.
+pub struct AuditModsTop5 {
+    /// Top JARs by on-disk byte size.
+    pub by_jar_bytes: Vec<AuditModsTopEntry>,
+    /// Top JARs by `.class` entry count.
+    pub by_class_files: Vec<AuditModsTopEntry>,
+    /// Top JARs by `.json` entry count.
+    pub by_json_files: Vec<AuditModsTopEntry>,
+    /// Top JARs by declared/heuristic Mixin target class count.
+    pub by_mixin_classes: Vec<AuditModsTopEntry>,
+    /// Top JARs by embedded Jar-in-Jar count.
+    pub by_nested_jars: Vec<AuditModsTopEntry>,
+}
+
+/// One directory entry inside a `marrow.receipt/1` `legacy_tax_audit` report.
+pub struct AuditModsReceiptEntry {
+    /// Human-readable target label.
+    pub label: str,
+    /// Portable, username-scrubbed directory reference.
+    pub source_ref: str,
+    /// True when the directory existed on disk.
+    pub present: bool,
+    /// Whether the directory scan walked subdirectories recursively.
+    pub recursive: bool,
+    /// Wall-clock scan duration in milliseconds.
+    pub scan_ms: f64,
+    /// Aggregated per-directory counters.
+    pub totals: AuditModsTotals,
+    /// Per-metric top-5 JAR breakdowns.
+    pub top_5: AuditModsTop5,
+    /// Sorted per-JAR audit entries.
+    pub jars: Vec<AuditModsJar>,
+}
+
+/// Top-level `marrow.receipt/1` `legacy_tax_audit` report.
+pub struct AuditModsReceipt {
+    /// RFC 3339 UTC timestamp string for `generated_at`.
+    pub generated_at: str,
+    /// Host platform name (`win32`, `darwin`, or `linux`).
+    pub platform: str,
+    /// Per-directory audit entries in argument order.
+    pub audits: Vec<AuditModsReceiptEntry>,
+}
+
+priv fn amr_has_labeled_prefix(raw: str) -> Option<u64> {
+    let eq_idx: u64 = match am_find_eq(raw) {
+        .Some(idx) => idx,
+        .None => return .None,
+    }
+    if eq_idx == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < eq_idx {
+        let c: u8 = raw.byte(i)
+        if c == '/' || c == '\\' || c == ':' {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(eq_idx)
+}
+
+priv fn amr_parse_dir_target(raw: str, home: str) -> Result<AuditModsTarget, str> {
+    if raw.trim().len() == 0u64 {
+        return .Err("--dir value must not be empty")
+    }
+    match amr_has_labeled_prefix(raw) {
+        .Some(eq_idx) => {
+            let label: str = raw[0u64..eq_idx].trim()
+            let dir: str = raw[eq_idx + 1u64..raw.len()].clone()
+            if dir.trim().len() == 0u64 {
+                return .Err("missing directory path after '=' in --dir")
+            }
+            if !am_is_safe_label(label) {
+                return .Err("invalid --dir label '${diag.scrub_secrets(label)}'")
+            }
+            if !is_safe_launch_path(dir) {
+                return .Err("unsafe --dir path for label '${label}'")
+            }
+            let src_ref: str = format_audit_source_ref(label, dir, home)
+            .Ok(AuditModsTarget {
+                label: move label,
+                dir: move dir,
+                source_ref: move src_ref,
+            })
+        },
+        .None => {
+            if !is_safe_launch_path(raw) {
+                return .Err("unsafe --dir path '${diag.scrub_secrets(raw)}'")
+            }
+            let norm: str = am_strip_trailing_slashes(am_to_posix_slashes(raw))
+            let parent_base: str = pbase(pparent(norm))
+            let label: str = if parent_base.len() > 0u64 && parent_base != "." && parent_base != "/" {
+                parent_base
+            } else {
+                pbase(norm)
+            }
+            let src_ref: str = format_audit_source_ref("", raw, home)
+            .Ok(AuditModsTarget {
+                label: move label,
+                dir: raw.clone(),
+                source_ref: move src_ref,
+            })
+        },
+    }
+}
+
+/// Parses and validates `marrow audit-mods` receipt-mode arguments (`args[0]` is `"audit-mods"`).
+pub fn parse_audit_mods_receipt_args(args: Vec<str>, home: str) -> Result<AuditModsReceiptOptions, str> {
+    let targets: Vec<AuditModsTarget> = Vec.new<AuditModsTarget>()
+    let all_prism: bool = false
+    let recursive: bool = false
+    let has_out: bool = false
+    let out_path: str = DEFAULT_AUDIT_MODS_RECEIPT_OUT
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(AuditModsReceiptOptions {
+                targets: Vec.new<AuditModsTarget>(),
+                all_prism: false,
+                recursive: false,
+                has_out: false,
+                out_path: DEFAULT_AUDIT_MODS_RECEIPT_OUT,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --dir")
+            }
+            i += 1u64
+            match amr_parse_dir_target(args[i], home) {
+                .Ok { value } => targets.push(move value),
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--all-prism" {
+            all_prism = true
+        } else if a == "--recursive" {
+            recursive = true
+        } else if a == "--receipt" {
+            // Explicitly selects `marrow.receipt/1` `legacy_tax_audit` output.
+            ()
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--out" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --out")
+            }
+            i += 1u64
+            let raw_out: str = args[i].clone()
+            if raw_out.trim().len() == 0u64 {
+                return .Err("--out path must not be empty")
+            }
+            if !is_safe_launch_path(raw_out) || am_is_sep(raw_out.byte(raw_out.len() - 1u64)) {
+                return .Err("unsafe --out path '${diag.scrub_secrets(raw_out)}'")
+            }
+            out_path = move raw_out
+            has_out = true
+        } else {
+            return .Err("unknown option '${diag.scrub_secrets(a)}' (run `marrow audit-mods --help`)")
+        }
+        i += 1u64
+    }
+
+    .Ok(AuditModsReceiptOptions {
+        targets: move targets,
+        all_prism: all_prism,
+        recursive: recursive,
+        has_out: has_out,
+        out_path: move out_path,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+/// Returns the default PrismLauncher `mods/` audit targets under `prism_root`.
+pub fn default_audit_prism_targets(prism_root: str, all: bool) -> Vec<AuditModsTarget> needs { std.sys.Fs } {
+    let names: Vec<str> = if all {
+        [
+            "Bloodstream 1.21.1",
+            "Distantly Optimized",
+            "All the Mods 10- To the Sky   ATM10SKY",
+            "Enigmatica2Expert-1.93a",
+            "IE-Expert-GTNH",
+        ]
+    } else {
+        [
+            "Bloodstream 1.21.1",
+            "Distantly Optimized",
+        ]
+    }
+    let out: Vec<AuditModsTarget> = Vec.with_capacity<AuditModsTarget>(names.len())
+    let i: u64 = 0u64
+    while i < names.len() {
+        let name: str = names[i].clone()
+        let base: str = pjoin(pjoin(prism_root, "instances"), name)
+        let mc_plain: str = pjoin(base, "minecraft")
+        let mc: str = if fs_exists(mc_plain) { mc_plain } else { pjoin(base, ".minecraft") }
+        let mods_dir: str = pjoin(mc, "mods")
+        out.push(AuditModsTarget {
+            label: name.clone(),
+            dir: move mods_dir,
+            source_ref: "PrismLauncher/instances/${name}/mods",
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn amr_jar_metric(j: AuditModsJar, kind: u8) -> u64 {
+    if kind == 0u8 {
+        j.jar_bytes
+    } else if kind == 1u8 {
+        j.class_files
+    } else if kind == 2u8 {
+        j.json_files
+    } else if kind == 3u8 {
+        j.mixin_class_count
+    } else {
+        j.nested_jars
+    }
+}
+
+priv fn amr_top_by(jars: Vec<AuditModsJar>, kind: u8, limit: u64) -> Vec<AuditModsTopEntry> {
+    let n: u64 = jars.len()
+    let used: Vec<bool> = Vec.with_capacity<bool>(n)
+    let ui: u64 = 0u64
+    while ui < n {
+        used.push(false)
+        ui += 1u64
+    }
+    let out: Vec<AuditModsTopEntry> = Vec.with_capacity<AuditModsTopEntry>(limit)
+    let picked: u64 = 0u64
+    while picked < limit {
+        let best_idx: u64 = n
+        let best_val: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            if !used[i] {
+                let v: u64 = amr_jar_metric(jars[i], kind)
+                if v > best_val {
+                    best_val = v
+                    best_idx = i
+                }
+            }
+            i += 1u64
+        }
+        if best_idx >= n {
+            break
+        }
+        used[best_idx] = true
+        out.push(AuditModsTopEntry {
+            file: jars[best_idx].file.clone(),
+            mod_id: jars[best_idx].mod_id.clone(),
+            value: best_val,
+        })
+        picked += 1u64
+    }
+    out
+}
+
+priv fn amr_empty_top5() -> AuditModsTop5 {
+    AuditModsTop5 {
+        by_jar_bytes: Vec.new<AuditModsTopEntry>(),
+        by_class_files: Vec.new<AuditModsTopEntry>(),
+        by_json_files: Vec.new<AuditModsTopEntry>(),
+        by_mixin_classes: Vec.new<AuditModsTopEntry>(),
+        by_nested_jars: Vec.new<AuditModsTopEntry>(),
+    }
+}
+
+priv fn amr_collect_top_level_jars(dir: str, mut jar_rels: Vec<str>, mut disabled: u64) needs { std.sys.Fs } {
+    let names: Vec<str> = fs_list_sorted_names(dir)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if nm.len() == 0u64 || nm == "." || nm == ".." {
+            i += 1u64
+            continue
+        }
+        let full: str = pjoin(dir, nm)
+        let kind: Option<std.sys.FileKind> = try {
+            let st: std.sys.Stat = std.sys.Fs.lstat(full)?
+            .Some(st.kind)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match kind {
+            .Some(k) => {
+                if k == std.sys.FileKind.File || k == std.sys.FileKind.Symlink {
+                    let nb: [u8] = nm
+                    if ends_with_ci(nb, ".jar") {
+                        if jar_rels.len() < AUDIT_MODS_MAX_JARS_PER_DIR {
+                            jar_rels.push(move nm)
+                        }
+                    } else if k == std.sys.FileKind.File
+                        && (ends_with_ci(nb, ".jar.disabled") || ends_with_ci(nb, ".disabled"))
+                    {
+                        disabled = am_sadd(disabled, 1u64)
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Audits one `AuditModsTarget` directory (non-recursive unless `recursive` is `true`) and builds its receipt entry.
+pub fn audit_mods_dir_receipt(target: AuditModsTarget, recursive: bool) -> AuditModsReceiptEntry needs { std.sys.Fs, std.sys.Clock } {
+    if !fs_is_dir(target.dir) {
+        return AuditModsReceiptEntry {
+            label: target.label.clone(),
+            source_ref: target.source_ref.clone(),
+            present: false,
+            recursive: recursive,
+            scan_ms: 0.0f64,
+            totals: audit_mods_empty_totals(),
+            top_5: amr_empty_top5(),
+            jars: Vec.new<AuditModsJar>(),
+        }
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let totals: AuditModsTotals = audit_mods_empty_totals()
+    let jars: Vec<AuditModsJar> = Vec.new<AuditModsJar>()
+    if recursive {
+        let rep: AuditModsDirReport = audit_mods_dir(target)
+        totals = rep.totals
+        jars = move rep.jars
+    } else {
+        let jar_rels: Vec<str> = Vec.new<str>()
+        let disabled: u64 = 0u64
+        amr_collect_top_level_jars(target.dir, mut jar_rels, mut disabled)
+        jar_rels.sort()
+        totals.disabled_jar_count = disabled
+        let i: u64 = 0u64
+        while i < jar_rels.len() {
+            let j: AuditModsJar = am_audit_jar_file(target.dir, jar_rels[i])
+            audit_mods_add_jar_to_totals(mut totals, j)
+            jars.push(move j)
+            i += 1u64
+        }
+    }
+    let t1: u64 = std.sys.Clock.now()
+    let elapsed_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let scan_ms: f64 = elapsed_ns.to_f64() / 1_000_000.0f64
+
+    let top_5: AuditModsTop5 = AuditModsTop5 {
+        by_jar_bytes: amr_top_by(jars, 0u8, 5u64),
+        by_class_files: amr_top_by(jars, 1u8, 5u64),
+        by_json_files: amr_top_by(jars, 2u8, 5u64),
+        by_mixin_classes: amr_top_by(jars, 3u8, 5u64),
+        by_nested_jars: amr_top_by(jars, 4u8, 5u64),
+    }
+    AuditModsReceiptEntry {
+        label: target.label.clone(),
+        source_ref: target.source_ref.clone(),
+        present: true,
+        recursive: recursive,
+        scan_ms: scan_ms,
+        totals: totals,
+        top_5: move top_5,
+        jars: move jars,
+    }
+}
+
+priv fn amr_json_push_top_list(mut jb: std.bytes.Bytes, items: Vec<AuditModsTopEntry>) {
+    jb.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        jb.push_str("{\"file\":")
+        json_push_str(mut jb, items[i].file)
+        jb.push_str(",\"mod_id\":")
+        am_json_push_opt_str(mut jb, items[i].mod_id)
+        jb.push_str(",\"value\":")
+        jb.push_u64(items[i].value)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_byte(']')
+}
+
+priv fn amr_json_push_entry(mut jb: std.bytes.Bytes, e: AuditModsReceiptEntry) {
+    jb.push_str("{\"label\":")
+    json_push_str(mut jb, e.label)
+    jb.push_str(",\"source_ref\":")
+    json_push_str(mut jb, e.source_ref)
+    jb.push_str(",\"present\":")
+    if !e.present {
+        jb.push_str("false}")
+        return
+    }
+    jb.push_str("true,\"recursive\":")
+    jb.push_str(if e.recursive { "true" } else { "false" })
+    jb.push_str(",\"scan_ms\":")
+    json_push_f64(mut jb, e.scan_ms, 1u8)
+    jb.push_str(",\"totals\":")
+    am_json_push_totals(mut jb, e.totals)
+    jb.push_str(",\"top_5\":{\"by_jar_bytes\":")
+    amr_json_push_top_list(mut jb, e.top_5.by_jar_bytes)
+    jb.push_str(",\"by_class_files\":")
+    amr_json_push_top_list(mut jb, e.top_5.by_class_files)
+    jb.push_str(",\"by_json_files\":")
+    amr_json_push_top_list(mut jb, e.top_5.by_json_files)
+    jb.push_str(",\"by_mixin_classes\":")
+    amr_json_push_top_list(mut jb, e.top_5.by_mixin_classes)
+    jb.push_str(",\"by_nested_jars\":")
+    amr_json_push_top_list(mut jb, e.top_5.by_nested_jars)
+    jb.push_str("},\"jars\":[")
+    let ji: u64 = 0u64
+    while ji < e.jars.len() {
+        if ji > 0u64 {
+            jb.push_byte(',')
+        }
+        am_json_push_jar(mut jb, e.jars[ji])
+        ji += 1u64
+    }
+    jb.push_str("]}")
+}
+
+/// Formats `receipt` as deterministic RFC 8259 JSON matching `marrow.receipt/1` `legacy_tax_audit`.
+pub fn format_audit_mods_receipt_json(receipt: AuditModsReceipt) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64 + receipt.audits.len() * 512u64)
+    jb.push_str("{\"schema_version\":\"marrow.receipt/1\",\"receipt_type\":\"legacy_tax_audit\",\"generated_at\":")
+    json_push_str(mut jb, receipt.generated_at)
+    jb.push_str(",\"generator\":\"marrow audit-mods\",\"host\":{\"platform\":")
+    json_push_str(mut jb, receipt.platform)
+    jb.push_str(",\"cli_version\":")
+    json_push_str(mut jb, CLI_VERSION)
+    jb.push_str("},\"notes\":[\"Read-only ZIP Central Directory scan matching `marrow audit-legacy` semantics.\",\"Only top-level JAR entries are counted in class/json/asset totals; embedded Jar-in-Jar archives are counted under nested_jars / nested_jar_bytes without double-counting.\",\"mixin_class_count sums the entries in mixins[], client[], and server[] inside every declared or heuristic mixin config JSON in each JAR.\"],\"audits\":[")
+    let i: u64 = 0u64
+    while i < receipt.audits.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        amr_json_push_entry(mut jb, receipt.audits[i])
+        i += 1u64
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn amr_fmt_mib(n: u64) -> str {
+    "${fmt_f64_2(n.to_f64() / 1_048_576.0f64)} MiB"
+}
+
+priv fn amr_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow audit-mods [--dir <label>=<path> | <path>]... [--all-prism] [--recursive] [--receipt] [--out <file>] [--json]")
+    out_line("  --dir <spec>   labeled `<label>=<path>` or bare `<path>` mod directory (repeatable)")
+    out_line("  --all-prism    scan all 5 default PrismLauncher instances when no --dir is given")
+    out_line("  --recursive    walk subdirectories recursively in receipt mode (default: top-level)")
+    out_line("  --receipt      emit `marrow.receipt/1` `legacy_tax_audit` JSON (with `audits` & `top_5`)")
+    out_line("  --out <file>   write JSON output safely to <file> (receipt default: tests/bench/receipts/legacy_tax_audit.json)")
+    out_line("  --json         emit compact deterministic RFC 8259 JSON to stdout")
+    out_line("  -h, --help     show this help message")
+}
+
+priv fn amr_should_use_receipt_mode(args: Vec<str>) -> bool {
+    let dir_count: u64 = 0u64
+    let has_json: bool = false
+    let has_receipt_flag: bool = false
+    let has_bare_dir: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--all-prism" || a == "--recursive" || a == "--receipt" {
+            has_receipt_flag = true
+        } else if a == "--json" {
+            has_json = true
+        } else if a == "--dir" {
+            dir_count += 1u64
+            if i + 1u64 < args.len() {
+                i += 1u64
+                if amr_has_labeled_prefix(args[i]) is .None {
+                    has_bare_dir = true
+                }
+            } else {
+                return false
+            }
+        } else if a == "--out" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+            } else {
+                return false
+            }
+        } else if a == "-h" || a == "--help" {
+            return false
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    if has_receipt_flag || has_bare_dir {
+        true
+    } else {
+        dir_count == 0u64 && !has_json
+    }
+}
+
+priv fn cmd_audit_mods_receipt(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home: str = std.sys.home_dir() ?? ""
+    let opts: AuditModsReceiptOptions = match parse_audit_mods_receipt_args(args, home) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        amr_print_usage()
+        return 0u8
+    }
+
+    let targets: Vec<AuditModsTarget> = if opts.targets.len() > 0u64 {
+        move opts.targets
+    } else {
+        let env_prism: str = std.sys.Env.var("PRISM_ROOT") ?? ""
+        let prism_root: str = if env_prism.trim().len() > 0u64 {
+            env_prism.trim()
+        } else {
+            default_prism_dir()
+        }
+        default_audit_prism_targets(prism_root, opts.all_prism)
+    }
+
+    let audits: Vec<AuditModsReceiptEntry> = Vec.with_capacity<AuditModsReceiptEntry>(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        audits.push(audit_mods_dir_receipt(targets[i], opts.recursive))
+        i += 1u64
+    }
+
+    let receipt: AuditModsReceipt = AuditModsReceipt {
+        generated_at: std.time.format_rfc3339(std.sys.Clock.wall()),
+        platform: platform_name(),
+        audits: move audits,
+    }
+    let json_text: str = format_audit_mods_receipt_json(receipt)
+
+    let should_write: bool = opts.has_out || !opts.as_json
+    if should_write {
+        match am_write_out_safe(opts.out_path, json_text) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                err_line("error: ${error} ('${diag.scrub_secrets(opts.out_path)}')")
+                return 1u8
+            },
+        }
+    }
+
+    if opts.as_json {
+        out_line(json_text)
+    } else {
+        out_line("[audit_mods_dir] wrote ${am_to_posix_slashes(diag.scrub_secrets(opts.out_path))}")
+        let ai: u64 = 0u64
+        while ai < receipt.audits.len() {
+            let a_ref: AuditModsReceiptEntry = receipt.audits[ai].clone()
+            if !a_ref.present {
+                out_line("  - ${a_ref.label}: MISSING")
+            } else {
+                let t: AuditModsTotals = a_ref.totals
+                out_line("  - ${a_ref.label}: ${t.active_jar_count} JARs (+${t.nested_jars} JiJ, ${t.disabled_jar_count} disabled) | ${amr_fmt_mib(t.jar_bytes)} zip / ${amr_fmt_mib(t.uncompressed_bytes)} raw | ${t.class_files} .class | ${t.json_files} .json | ${t.mixin_config_count} mixin cfgs (${t.mixin_class_count} mixin classes) | ${fmt_f64_n(a_ref.scan_ms, 1u8)} ms")
+            }
+            ai += 1u64
+        }
+    }
+    0u8
+}
+
+/// Dispatches `marrow audit-mods`, delegating strict `--dir <label>=<path>` calls to
+/// `cmd_audit_mods` and routing Prism/recursive/receipt/bare-path invocations through
+/// `marrow.receipt/1` `legacy_tax_audit` parity mode.
+pub fn cmd_audit_mods_entry(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a: str = args[i].clone()
+            if a == "-h" || a == "--help" {
+                amr_print_usage()
+                return 0u8
+            } else if a == "--dir" || a == "--out" {
+                i += 1u64
+            }
+            i += 1u64
+        }
+    }
+    if amr_should_use_receipt_mode(args) {
+        cmd_audit_mods_receipt(args)
+    } else {
+        cmd_audit_mods(args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `marrow gen-200-mods` (exact port of `tests/bench/gen_200_mods.ts`)
+// ---------------------------------------------------------------------------
+
+/// Dependency entry syntax emitted inside generated `marrow.blood` manifests.
+@derive(Copy, Eq)
+pub enum Gen200DepFormat {
+    /// Emit `Dep { id: "...", req: "^0.1.0" },`.
+    Dep,
+    /// Emit `DepSpec { id: "...", req: "^0.1.0" },`.
+    Spec,
+    /// Emit `"...",`.
+    String,
+}
+
+/// Parsed CLI options for `marrow gen-200-mods`.
+pub struct Gen200ModsOptions {
+    /// Destination directory where `mods/`, `pack_index.json`, and `mods_list.txt` are written.
+    pub out_dir: str,
+    /// Number of synthetic mods to generate (default `200`, minimum `1`).
+    pub count: u32,
+    /// Deterministic 64-bit seed folded into Mulberry32 state (default `0x6D6172726F77`).
+    pub seed: u64,
+    /// Dependency declaration syntax (`dep`, `spec`, or `string`).
+    pub dep_format: Gen200DepFormat,
+    /// Remove an existing safe `out_dir` before generating when `true`.
+    pub clean: bool,
+    /// Emit the `pack_index.json` payload to stdout instead of the one-line summary.
+    pub as_json: bool,
+    /// Print subcommand usage and exit `0` when `true`.
+    pub show_help: bool,
+}
+
+/// One generated synthetic mod produced by `gen_200_mods_plan`.
+pub struct Gen200Mod {
+    /// Zero-based generation index.
+    pub index: u32,
+    /// Canonical lowercase mod identifier (for example `synth_content_000`).
+    pub id: str,
+    /// Human-readable display name.
+    pub name: str,
+    /// Semantic version string.
+    pub version: str,
+    /// Category (`content_recipe`, `active_tick`, `hud_render`, or `lazy_conditional`).
+    pub category: str,
+    /// Acyclic DAG layer (`0..3`); every dependency has strictly smaller layer.
+    pub layer: u32,
+    /// Manifest side literal (`.Client`, `.Server`, or `.Both`).
+    pub side: str,
+    /// Declared capability literals.
+    pub caps: Vec<str>,
+    /// Declared hook literals.
+    pub hooks: Vec<str>,
+    /// Sorted, deduplicated dependency mod IDs (each with req `^0.1.0`).
+    pub dep_ids: Vec<str>,
+    /// Number of generated recipe JSON files (`6` for `content_recipe`, else `0`).
+    pub recipe_count: u32,
+    /// Number of generated language keys (`12` for `content_recipe`, else `0`).
+    pub lang_count: u32,
+}
+
+/// Complete planned 4-layer DAG and Kahn topological verification result.
+pub struct Gen200Plan {
+    /// Planned synthetic mods in generation order.
+    pub mods: Vec<Gen200Mod>,
+    /// Counts per category `(content_recipe, active_tick, hud_render, lazy_conditional)`.
+    pub content_count: u32,
+    /// Count of `active_tick` mods.
+    pub tick_count: u32,
+    /// Count of `hud_render` mods.
+    pub hud_count: u32,
+    /// Count of `lazy_conditional` mods.
+    pub lazy_count: u32,
+    /// Number of mods assigned to each DAG layer `0..3`.
+    pub layer_counts: [u32; 4],
+    /// Total directed dependency edges across all mods.
+    pub total_edges: u64,
+    /// Longest directed path length (in nodes) computed during Kahn topological sort.
+    pub max_dag_depth: u32,
+    /// Deterministic lexicographically smallest topological ordering of mod IDs.
+    pub topo_order: Vec<str>,
+}
+
+priv fn g2m_dep_format_name(fmt: Gen200DepFormat) -> str {
+    match fmt {
+        .Dep => "dep",
+        .Spec => "spec",
+        .String => "string",
+    }
+}
+
+priv fn g2m_format_seed_hex(seed: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    b.push_str("0x")
+    b.push_hex(seed, 1u64, std.enc.Case.Upper)
+    bytes_to_str_lossy(b)
+}
+
+priv fn g2m_parse_seed(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len())
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c != '_' {
+            cleaned.push_byte(c)
+        }
+        i += 1u64
+    }
+    let s: str = bytes_to_str_lossy(cleaned)
+    parse_u64_opt(s)
+}
+
+@overflow(wrap)
+priv fn g2m_fold_seed32(seed: u64) -> u32 {
+    ((seed >> 32u32) ^ seed).to_u32()
+}
+
+@overflow(wrap)
+priv fn g2m_rng_u32(mut state: u32) -> u32 {
+    state = state + 0x6D2B_79F5u32
+    let t: u32 = (state ^ (state >> 15u32)) * (1u32 | state)
+    t = (t + ((t ^ (t >> 7u32)) * (61u32 | t))) ^ t
+    t ^ (t >> 14u32)
+}
+
+priv fn g2m_rng_f64(mut state: u32) -> f64 {
+    g2m_rng_u32(mut state).to_f64() / 4294967296.0f64
+}
+
+priv fn g2m_pick_u32(mut state: u32, lo: u32, hi: u32) -> u32 {
+    let raw: u64 = g2m_rng_u32(mut state).to_u64()
+    if hi <= lo {
+        return lo
+    }
+    let span: u64 = (hi - lo).to_u64() + 1u64
+    lo + ((raw * span) >> 32u64).to_u32()
+}
+
+priv fn g2m_shuffle_u32(mut arr: Vec<u32>, mut state: u32) {
+    let n: u64 = arr.len()
+    if n <= 1u64 {
+        return
+    }
+    let i: u64 = n - 1u64
+    while i > 0u64 {
+        let raw: u64 = g2m_rng_u32(mut state).to_u64()
+        let j: u64 = (raw * (i + 1u64)) >> 32u64
+        let tmp: u32 = arr[i]
+        arr[i] = arr[j]
+        arr[j] = tmp
+        i -= 1u64
+    }
+}
+
+priv fn g2m_norm_path(p: str, case_insensitive: bool) -> str {
+    let stripped: str = prism_strip_win_verbatim(p.trim())
+    let posix: str = am_to_posix_slashes(stripped)
+    let end: u64 = posix.len()
+    while end > 1u64 && posix.byte(end - 1u64) == '/' {
+        if end == 3u64 && posix.byte(1u64) == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    let slice: str = posix[0u64..end].clone()
+    if !case_insensitive {
+        return slice
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    let i: u64 = 0u64
+    while i < slice.len() {
+        b.push_byte(am_is_ascii_lower_byte(slice.byte(i)))
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn g2m_is_fs_root(norm: str) -> bool {
+    if norm == "/" {
+        return true
+    }
+    norm.len() == 3u64 && am_is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':' && norm.byte(2u64) == '/'
+}
+
+priv fn g2m_is_same_or_ancestor(candidate: str, target: str) -> bool {
+    if candidate.len() == 0u64 || target.len() == 0u64 {
+        return false
+    }
+    if candidate == target {
+        return true
+    }
+    if candidate.len() >= target.len() {
+        return false
+    }
+    let cb: [u8] = candidate
+    let tb: [u8] = target
+    let i: u64 = 0u64
+    while i < cb.len() {
+        if cb[i] != tb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    if cb[cb.len() - 1u64] == '/' {
+        true
+    } else {
+        tb[cb.len()] == '/'
+    }
+}
+
+/// Verifies that `resolved` is safe to delete with `marrow gen-200-mods --clean`.
+pub fn is_safe_gen_200_clean_target(
+    resolved: str,
+    temp_dir: str,
+    home_dir: str,
+    cwd: str,
+    repo_root: str,
+    case_insensitive: bool,
+) -> Result<(), str> {
+    let cand: str = g2m_norm_path(resolved, case_insensitive)
+    if cand.len() == 0u64 {
+        return .Err("refusing --clean on empty path")
+    }
+    if g2m_is_fs_root(cand) {
+        return .Err("refusing --clean on filesystem root")
+    }
+    let nt: str = g2m_norm_path(temp_dir, case_insensitive)
+    if nt.len() > 0u64 && cand == nt {
+        return .Err("refusing --clean on system temp directory")
+    }
+    let nh: str = g2m_norm_path(home_dir, case_insensitive)
+    if nh.len() > 0u64 && g2m_is_same_or_ancestor(cand, nh) {
+        return .Err("refusing --clean on home directory or its ancestor")
+    }
+    let nr: str = g2m_norm_path(repo_root, case_insensitive)
+    if nr.len() > 0u64 && g2m_is_same_or_ancestor(cand, nr) {
+        return .Err("refusing --clean on repository root or its ancestor")
+    }
+    let nc: str = g2m_norm_path(cwd, case_insensitive)
+    if nc.len() > 0u64 && g2m_is_same_or_ancestor(cand, nc) {
+        return .Err("refusing --clean on current working directory or its ancestor")
+    }
+    .Ok(())
+}
+
+/// Parses and validates `marrow gen-200-mods` CLI arguments (`args[0]` is `"gen-200-mods"`).
+pub fn parse_gen_200_mods_args(args: Vec<str>) -> Result<Gen200ModsOptions, str> {
+    let out_dir: str = ""
+    let has_out: bool = false
+    let count: u32 = DEFAULT_GEN_200_MODS_COUNT
+    let seed: u64 = DEFAULT_GEN_PACK_SEED
+    let dep_format: Gen200DepFormat = Gen200DepFormat.Dep
+    let clean: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(Gen200ModsOptions {
+                out_dir: "",
+                count: DEFAULT_GEN_200_MODS_COUNT,
+                seed: DEFAULT_GEN_PACK_SEED,
+                dep_format: Gen200DepFormat.Dep,
+                clean: false,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--out" || a == "-o" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for ${a}")
+            }
+            i += 1u64
+            let raw: str = args[i].clone()
+            if raw.trim().len() == 0u64 {
+                return .Err("--out path must not be empty")
+            }
+            out_dir = move raw
+            has_out = true
+        } else if a == "--count" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --count")
+            }
+            i += 1u64
+            match parse_u32_dec_opt(args[i]) {
+                .Some(v) => {
+                    if v == 0u32 {
+                        return .Err("--count must be >= 1")
+                    }
+                    count = v
+                },
+                .None => return .Err("invalid --count value '${diag.scrub_secrets(args[i])}'"),
+            }
+        } else if a == "--seed" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --seed")
+            }
+            i += 1u64
+            match g2m_parse_seed(args[i]) {
+                .Some(v) => seed = v,
+                .None => return .Err("invalid --seed value '${diag.scrub_secrets(args[i])}'"),
+            }
+        } else if a == "--dep-format" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --dep-format")
+            }
+            i += 1u64
+            let f: str = args[i].clone()
+            if f == "dep" {
+                dep_format = Gen200DepFormat.Dep
+            } else if f == "spec" {
+                dep_format = Gen200DepFormat.Spec
+            } else if f == "string" {
+                dep_format = Gen200DepFormat.String
+            } else {
+                return .Err("invalid --dep-format value '${diag.scrub_secrets(f)}' (expected dep|spec|string)")
+            }
+        } else if a == "--clean" {
+            clean = true
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            return .Err("unknown argument '${diag.scrub_secrets(a)}' (run `marrow gen-200-mods --help`)")
+        }
+        i += 1u64
+    }
+
+    if !has_out {
+        return .Err("--out <dir> is required")
+    }
+    if !is_safe_cli_dir_path(out_dir) {
+        return .Err("unsafe output directory '${diag.scrub_secrets(out_dir)}'")
+    }
+    .Ok(Gen200ModsOptions {
+        out_dir: move out_dir,
+        count: count,
+        seed: seed,
+        dep_format: dep_format,
+        clean: clean,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+priv fn g2m_insert_sorted_ready(mut ready: Vec<u32>, mods: Vec<Gen200Mod>, node: u32) {
+    let target_id: str = mods[node.to_u64()].id.clone()
+    let tb: [u8] = target_id
+    let lo: u64 = 0u64
+    let hi: u64 = ready.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1u64
+        let mb_str: str = mods[ready[mid].to_u64()].id.clone()
+        let mb: [u8] = mb_str
+        if am_bytes_cmp(mb, tb) < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    ready.push(node)
+    let k: u64 = ready.len() - 1u64
+    while k > lo {
+        ready[k] = ready[k - 1u64]
+        k -= 1u64
+    }
+    ready[lo] = node
+}
+
+priv fn g2m_kahn_verify(mods: Vec<Gen200Mod>) -> Result<(Vec<str>, u32), str> {
+    let n: u64 = mods.len()
+    let by_id: Map<str, u32> = Map.with_capacity<str, u32>(n)
+    let indeg: Vec<u32> = Vec.with_capacity<u32>(n)
+    let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let depth: Vec<u32> = Vec.with_capacity<u32>(n)
+
+    let i: u64 = 0u64
+    while i < n {
+        by_id.insert(mods[i].id.clone(), i.to_u32())
+        indeg.push(0u32)
+        adj.push(Vec.new<u32>())
+        depth.push(1u32)
+        i += 1u64
+    }
+
+    let mi: u64 = 0u64
+    while mi < n {
+        let di: u64 = 0u64
+        while di < mods[mi].dep_ids.len() {
+            let dep_id: str = mods[mi].dep_ids[di].clone()
+            let u: u32 = match by_id.get_cloned(dep_id) {
+                .Some(idx) => idx,
+                .None => return .Err("missing dep ${dep_id} referenced by ${mods[mi].id}"),
+            }
+            adj[u.to_u64()].push(mi.to_u32())
+            indeg[mi] += 1u32
+            di += 1u64
+        }
+        mi += 1u64
+    }
+
+    let ready: Vec<u32> = Vec.new<u32>()
+    let ri: u64 = 0u64
+    while ri < n {
+        if indeg[ri] == 0u32 {
+            g2m_insert_sorted_ready(mut ready, mods, ri.to_u32())
+        }
+        ri += 1u64
+    }
+
+    let order: Vec<str> = Vec.with_capacity<str>(n)
+    while ready.len() > 0u64 {
+        let u: u32 = ready[0u64]
+        let sh: u64 = 0u64
+        while sh + 1u64 < ready.len() {
+            ready[sh] = ready[sh + 1u64]
+            sh += 1u64
+        }
+        let _ = try { ready.pop()? } catch { std.NotFound { .. } => 0u32 }
+        order.push(mods[u.to_u64()].id.clone())
+        let du: u32 = depth[u.to_u64()]
+        let ei: u64 = 0u64
+        while ei < adj[u.to_u64()].len() {
+            let v: u32 = adj[u.to_u64()][ei]
+            let vu: u64 = v.to_u64()
+            if du + 1u32 > depth[vu] {
+                depth[vu] = du + 1u32
+            }
+            indeg[vu] -= 1u32
+            if indeg[vu] == 0u32 {
+                g2m_insert_sorted_ready(mut ready, mods, v)
+            }
+            ei += 1u64
+        }
+    }
+
+    if order.len() != n {
+        return .Err("cycle detected in generated DAG: resolved ${order.len()}/${n}")
+    }
+    let max_depth: u32 = 0u32
+    let ki: u64 = 0u64
+    while ki < n {
+        if depth[ki] > max_depth {
+            max_depth = depth[ki]
+        }
+        ki += 1u64
+    }
+    .Ok((move order, max_depth))
+}
+
+/// Plans a deterministic 4-layer acyclic synthetic pack matching `tests/bench/gen_200_mods.ts`.
+pub fn gen_200_mods_plan(count: u32, seed: u64) -> Result<Gen200Plan, str> {
+    let rng: u32 = g2m_fold_seed32(seed)
+    let counts: (u32, u32, u32, u32) = gen_pack_category_counts(count)
+    let c_content: u32 = counts.0
+    let c_tick: u32 = counts.1
+    let c_hud: u32 = counts.2
+    let c_lazy: u32 = counts.3
+
+    let layer0: Vec<u32> = Vec.new<u32>()
+    let layer1: Vec<u32> = Vec.new<u32>()
+    let layer2: Vec<u32> = Vec.new<u32>()
+    let layer3: Vec<u32> = Vec.new<u32>()
+    let mods: Vec<Gen200Mod> = Vec.with_capacity<Gen200Mod>(count.to_u64())
+
+    let seq_content: u32 = 0u32
+    let seq_tick: u32 = 0u32
+    let seq_hud: u32 = 0u32
+    let seq_lazy: u32 = 0u32
+
+    let i: u32 = 0u32
+    while i < count {
+        let cat: str = ""
+        let prefix: str = ""
+        let title_pfx: str = ""
+        let seq: u32 = 0u32
+        let side: str = ".Both"
+        let caps: Vec<str> = Vec.new<str>()
+        let hooks: Vec<str> = Vec.new<str>()
+        let recipe_count: u32 = 0u32
+        let lang_count: u32 = 0u32
+
+        if i < c_content {
+            cat = "content_recipe"
+            prefix = "content"
+            title_pfx = "Content"
+            seq = seq_content
+            seq_content += 1u32
+            caps.push(".Assets")
+            recipe_count = 6u32
+            lang_count = 12u32
+        } else if i < c_content + c_tick {
+            cat = "active_tick"
+            prefix = "tick"
+            title_pfx = "Tick"
+            seq = seq_tick
+            seq_tick += 1u32
+            caps.push(".Machine")
+            hooks.push(".ClientTick")
+            hooks.push(".ServerTick")
+        } else if i < c_content + c_tick + c_hud {
+            cat = "hud_render"
+            prefix = "hud"
+            title_pfx = "Hud"
+            seq = seq_hud
+            seq_hud += 1u32
+            side = ".Client"
+            caps.push(".Hud")
+            hooks.push(".Hud2d")
+        } else {
+            cat = "lazy_conditional"
+            prefix = "lazy"
+            title_pfx = "Lazy"
+            seq = seq_lazy
+            seq_lazy += 1u32
+        }
+
+        let layer: u32 = if count < 4u32 || i < 4u32 {
+            i
+        } else {
+            let r: f64 = g2m_rng_f64(mut rng)
+            if cat == "content_recipe" {
+                if r < 0.36f64 { 0u32 } else if r < 0.72f64 { 1u32 } else if r < 0.92f64 { 2u32 } else { 3u32 }
+            } else if cat == "lazy_conditional" {
+                if r < 0.25f64 { 0u32 } else if r < 0.55f64 { 1u32 } else if r < 0.80f64 { 2u32 } else { 3u32 }
+            } else if cat == "active_tick" {
+                if r < 0.12f64 { 0u32 } else if r < 0.42f64 { 1u32 } else if r < 0.76f64 { 2u32 } else { 3u32 }
+            } else {
+                if r < 0.10f64 { 0u32 } else if r < 0.35f64 { 1u32 } else if r < 0.70f64 { 2u32 } else { 3u32 }
+            }
+        }
+
+        let p3: str = pad3(seq)
+        let id: str = "synth_${prefix}_${p3}"
+        let name: str = "Synth ${title_pfx} ${p3}"
+        let version: str = "0.${1u32 + (seq % 4u32)}.${seq % 10u32}"
+
+        mods.push(Gen200Mod {
+            index: i,
+            id: move id,
+            name: move name,
+            version: move version,
+            category: move cat,
+            layer: layer,
+            side: move side,
+            caps: move caps,
+            hooks: move hooks,
+            dep_ids: Vec.new<str>(),
+            recipe_count: recipe_count,
+            lang_count: lang_count,
+        })
+        if layer == 0u32 {
+            layer0.push(i)
+        } else if layer == 1u32 {
+            layer1.push(i)
+        } else if layer == 2u32 {
+            layer2.push(i)
+        } else {
+            layer3.push(i)
+        }
+        i += 1u32
+    }
+
+    let total_edges: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let m_layer: u32 = mods[mi].layer
+        let m_index: u32 = mods[mi].index
+        if m_layer == 0u32 {
+            mi += 1u64
+            continue
+        }
+
+        let prev_layer: Vec<u32> = if m_layer == 1u32 {
+            layer0.clone()
+        } else if m_layer == 2u32 {
+            layer1.clone()
+        } else {
+            layer2.clone()
+        }
+
+        let all_lower: Vec<u32> = Vec.new<u32>()
+        let li: u64 = 0u64
+        while li < layer0.len() {
+            all_lower.push(layer0[li])
+            li += 1u64
+        }
+        if m_layer >= 2u32 {
+            let l1: u64 = 0u64
+            while l1 < layer1.len() {
+                all_lower.push(layer1[l1])
+                l1 += 1u64
+            }
+        }
+        if m_layer >= 3u32 {
+            let l2: u64 = 0u64
+            while l2 < layer2.len() {
+                all_lower.push(layer2[l2])
+                l2 += 1u64
+            }
+        }
+
+        let chosen: Vec<u32> = Vec.new<u32>()
+        if prev_layer.len() > 0u64 && (g2m_rng_f64(mut rng) < 0.75f64 || m_index < 4u32) {
+            let pick_idx: u32 = g2m_pick_u32(mut rng, 0u32, prev_layer.len().to_u32() - 1u32)
+            let cand: u32 = prev_layer[pick_idx.to_u64()]
+            if !gp_contains_u32(chosen, cand) {
+                chosen.push(cand)
+            }
+        }
+
+        let rem: u32 = (all_lower.len() - chosen.len()).to_u32()
+        let layer_cap: u32 = if m_layer == 1u32 { 1u32 } else if m_layer == 2u32 { 2u32 } else { 3u32 }
+        let max_extra: u32 = if rem < layer_cap { rem } else { layer_cap }
+        let drawn: u32 = g2m_pick_u32(mut rng, 1u32, 1u32 + max_extra)
+        let chosen_u32: u32 = chosen.len().to_u32()
+        let with_floor: u32 = if chosen_u32 > drawn { chosen_u32 } else { drawn }
+        let all_u32: u32 = all_lower.len().to_u32()
+        let target_total: u64 = (if all_u32 < with_floor { all_u32 } else { with_floor }).to_u64()
+
+        g2m_shuffle_u32(mut all_lower, mut rng)
+        let pi: u64 = 0u64
+        while pi < all_lower.len() && chosen.len() < target_total {
+            let cand: u32 = all_lower[pi]
+            if !gp_contains_u32(chosen, cand) {
+                chosen.push(cand)
+            }
+            pi += 1u64
+        }
+
+        let dep_ids: Vec<str> = Vec.with_capacity<str>(chosen.len())
+        let ci: u64 = 0u64
+        while ci < chosen.len() {
+            dep_ids.push(mods[chosen[ci].to_u64()].id.clone())
+            ci += 1u64
+        }
+        dep_ids.sort()
+        total_edges += dep_ids.len()
+        mods[mi].dep_ids = move dep_ids
+        mi += 1u64
+    }
+
+    let verified: (Vec<str>, u32) = match g2m_kahn_verify(mods) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
+
+    let layer_counts: [u32; 4] = [
+        layer0.len().to_u32(),
+        layer1.len().to_u32(),
+        layer2.len().to_u32(),
+        layer3.len().to_u32(),
+    ]
+    .Ok(Gen200Plan {
+        mods: move mods,
+        content_count: c_content,
+        tick_count: c_tick,
+        hud_count: c_hud,
+        lazy_count: c_lazy,
+        layer_counts: layer_counts,
+        total_edges: total_edges,
+        max_dag_depth: verified.1,
+        topo_order: move verified.0,
+    })
+}
+
+priv fn g2m_push_literal_list(mut b: std.bytes.Bytes, items: Vec<str>) {
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(items[i])
+        i += 1u64
+    }
+    b.push_byte(']')
+}
+
+/// Formats `marrow.blood` for `m` using `dep_format`, matching `tests/bench/gen_200_mods.ts`.
+pub fn format_gen_200_manifest(m: Gen200Mod, dep_format: Gen200DepFormat) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + m.dep_ids.len() * 48u64)
+    b.push_str("Mod {\n    id: \"")
+    b.push_str(m.id)
+    b.push_str("\"\n    name: \"")
+    b.push_str(m.name)
+    b.push_str("\"\n    version: \"")
+    b.push_str(m.version)
+    b.push_str("\"\n    side: ")
+    b.push_str(m.side)
+    b.push_str("\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: ")
+    g2m_push_literal_list(mut b, m.caps)
+    b.push_str("\n    hooks: ")
+    g2m_push_literal_list(mut b, m.hooks)
+    b.push_str("\n    deps: ")
+    if m.dep_ids.len() == 0u64 {
+        b.push_str("[]\n")
+    } else {
+        b.push_str("[\n")
+        let i: u64 = 0u64
+        while i < m.dep_ids.len() {
+            match dep_format {
+                .String => {
+                    b.push_str("        \"")
+                    b.push_str(m.dep_ids[i])
+                    b.push_str("\",\n")
+                },
+                .Spec => {
+                    b.push_str("        DepSpec { id: \"")
+                    b.push_str(m.dep_ids[i])
+                    b.push_str("\", req: \"^0.1.0\" },\n")
+                },
+                .Dep => {
+                    b.push_str("        Dep { id: \"")
+                    b.push_str(m.dep_ids[i])
+                    b.push_str("\", req: \"^0.1.0\" },\n")
+                },
+            }
+            i += 1u64
+        }
+        b.push_str("    ]\n")
+    }
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+/// Formats `package.blood` for `m`, matching `tests/bench/gen_200_mods.ts`.
+pub fn format_gen_200_package(m: Gen200Mod) -> str {
+    "Package {\n    name: \"${m.id}\"\n    caps: []\n}\n"
+}
+
+/// Formats `lib.blood` for `m`, matching `tests/bench/gen_200_mods.ts`.
+pub fn format_gen_200_lib(m: Gen200Mod) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("// Auto-generated synthetic benchmark mod (")
+    b.push_str(m.category)
+    b.push_str(", layer ")
+    b.push_u64(m.layer.to_u64())
+    b.push_str(")\nnamespace ")
+    b.push_str(m.id)
+    b.push_str("\n\npub const MOD_INDEX: u32 = ")
+    b.push_u64(m.index.to_u64())
+    b.push_str("u32\npub const MOD_LAYER: u32 = ")
+    b.push_u64(m.layer.to_u64())
+    b.push_str("u32\npub const DEP_COUNT: u32 = ")
+    b.push_u64(m.dep_ids.len())
+    b.push_str("u32\n\n")
+
+    let emitted_fn: bool = false
+    if str_vec_contains(m.hooks, ".ClientTick") {
+        let a: u64 = (m.index + 17u32).to_u64()
+        let c: u64 = (m.index * 31u32 + 7u32).to_u64()
+        b.push_str("pub fn on_client_tick(frame_addr: u64) -> u32 {\n    let mix: u64 = (frame_addr + ${a}u64) ^ ${c}u64\n    if mix == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        emitted_fn = true
+    }
+    if str_vec_contains(m.hooks, ".ServerTick") {
+        if emitted_fn { b.push_byte('\n') }
+        let s1: u64 = (m.index + 101u32).to_u64()
+        let s2: u64 = ((m.index % 7u32) + 1u32).to_u64()
+        b.push_str("pub fn on_server_tick(frame_addr: u64) -> u32 {\n    let step: u64 = (frame_addr ^ ${s1}u64) + ${s2}u64\n    if step == 0u64 { 0u32 } else { 0u32 }\n}\n")
+        emitted_fn = true
+    }
+    if str_vec_contains(m.hooks, ".Hud2d") {
+        if emitted_fn { b.push_byte('\n') }
+        b.push_str("pub fn on_hud_2d(frame_addr: u64) -> u32 {\n    let tag: u64 = (frame_addr >> 4u32) + ${m.index}u64\n    if tag == 0u64 { 0u32 } else { 0u32 }\n}\n")
+    }
+    if m.hooks.len() == 0u64 {
+        b.push_str("pub fn version_tag() -> u32 {\n    ${1000u32 + m.index}u32\n}\n")
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn g2m_shape_row(shape_idx: u32, row: u32) -> str {
+    let s: u32 = shape_idx % 4u32
+    if s == 0u32 {
+        if row == 1u32 { "# #" } else { "###" }
+    } else if s == 1u32 {
+        if row == 1u32 { "###" } else { " # " }
+    } else if s == 2u32 {
+        if row == 2u32 { "   " } else { "## " }
+    } else {
+        if row == 1u32 { "###" } else { "# #" }
+    }
+}
+
+/// Formats one recipe JSON file (`alloy_<r_idx>.json`) for a `content_recipe` mod.
+pub fn format_gen_200_recipe(m: Gen200Mod, r_idx: u32) -> str {
+    let item_id: str = "${m.id}:alloy_${r_idx}"
+    let mat: str = gp_material_name(m.index + r_idx)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if r_idx % 2u32 == 0u32 {
+        let s_idx: u32 = m.index + r_idx
+        let count: u32 = 1u32 + (r_idx % 4u32)
+        b.push_str("{\n  \"type\": \"minecraft:crafting_shaped\",\n  \"category\": \"misc\",\n  \"pattern\": [\n    \"")
+        b.push_str(g2m_shape_row(s_idx, 0u32))
+        b.push_str("\",\n    \"")
+        b.push_str(g2m_shape_row(s_idx, 1u32))
+        b.push_str("\",\n    \"")
+        b.push_str(g2m_shape_row(s_idx, 2u32))
+        b.push_str("\"\n  ],\n  \"key\": {\n    \"#\": {\n      \"item\": \"minecraft:")
+        b.push_str(mat)
+        b.push_str("\"\n    }\n  },\n  \"result\": {\n    \"id\": \"")
+        b.push_str(item_id)
+        b.push_str("\",\n    \"count\": ")
+        b.push_u64(count.to_u64())
+        b.push_str("\n  }\n}\n")
+    } else {
+        b.push_str("{\n  \"type\": \"minecraft:smelting\",\n  \"category\": \"misc\",\n  \"ingredient\": {\n    \"item\": \"minecraft:")
+        b.push_str(mat)
+        b.push_str("\"\n  },\n  \"result\": {\n    \"id\": \"")
+        b.push_str(item_id)
+        b.push_str("\"\n  },\n  \"experience\": 0.7,\n  \"cookingtime\": 200\n}\n")
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Formats `assets/<id>/lang/en_us.json` for a `content_recipe` mod.
+pub fn format_gen_200_lang(m: Gen200Mod) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("{\n")
+    let k: u32 = 0u32
+    while k < m.lang_count {
+        if k > 0u32 {
+            b.push_str(",\n")
+        }
+        let kind: str = if k < 6u32 { "item" } else { "block" }
+        b.push_str("  ")
+        json_push_str(mut b, "${kind}.${m.id}.part_${k}")
+        b.push_str(": ")
+        json_push_str(mut b, "${m.name} Part ${k + 1u32}")
+        k += 1u32
+    }
+    b.push_str("\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv fn g2m_push_json_str_array(mut b: std.bytes.Bytes, items: Vec<str>, indent: str, close_indent: str) {
+    if items.len() == 0u64 {
+        b.push_str("[]")
+        return
+    }
+    b.push_str("[\n")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            b.push_str(",\n")
+        }
+        b.push_str(indent)
+        json_push_str(mut b, items[i])
+        i += 1u64
+    }
+    b.push_byte('\n')
+    b.push_str(close_indent)
+    b.push_byte(']')
+}
+
+/// Formats `pack_index.json` matching `tests/bench/gen_200_mods.ts` (`marrow.synth_pack/1`).
+pub fn format_gen_200_index_json(
+    plan: Gen200Plan,
+    seed: u64,
+    dep_format: Gen200DepFormat,
+    generated_at: str,
+    total_files_written: u64,
+    total_recipes: u64,
+    total_lang_keys: u64,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64 + plan.mods.len() * 512u64)
+    b.push_str("{\n  \"schema_version\": \"marrow.synth_pack/1\",\n  \"generated_at\": ")
+    json_push_str(mut b, generated_at)
+    b.push_str(",\n  \"seed\": ")
+    b.push_u64(seed)
+    b.push_str(",\n  \"seed_hex\": ")
+    json_push_str(mut b, g2m_format_seed_hex(seed))
+    b.push_str(",\n  \"dep_format\": ")
+    json_push_str(mut b, g2m_dep_format_name(dep_format))
+    b.push_str(",\n  \"mod_count\": ")
+    b.push_u64(plan.mods.len())
+    b.push_str(",\n  \"category_counts\": {\n    \"content_recipe\": ")
+    b.push_u64(plan.content_count.to_u64())
+    b.push_str(",\n    \"active_tick\": ")
+    b.push_u64(plan.tick_count.to_u64())
+    b.push_str(",\n    \"hud_render\": ")
+    b.push_u64(plan.hud_count.to_u64())
+    b.push_str(",\n    \"lazy_conditional\": ")
+    b.push_u64(plan.lazy_count.to_u64())
+    b.push_str("\n  },\n  \"layer_counts\": [\n    ")
+    b.push_u64(plan.layer_counts[0u64].to_u64())
+    b.push_str(",\n    ")
+    b.push_u64(plan.layer_counts[1u64].to_u64())
+    b.push_str(",\n    ")
+    b.push_u64(plan.layer_counts[2u64].to_u64())
+    b.push_str(",\n    ")
+    b.push_u64(plan.layer_counts[3u64].to_u64())
+    b.push_str("\n  ],\n  \"total_edges\": ")
+    b.push_u64(plan.total_edges)
+    b.push_str(",\n  \"max_dag_depth\": ")
+    b.push_u64(plan.max_dag_depth.to_u64())
+    b.push_str(",\n  \"acyclic_verified\": true,\n  \"total_files_written\": ")
+    b.push_u64(total_files_written)
+    b.push_str(",\n  \"total_recipes\": ")
+    b.push_u64(total_recipes)
+    b.push_str(",\n  \"total_lang_keys\": ")
+    b.push_u64(total_lang_keys)
+    b.push_str(",\n  \"topo_order\": ")
+    g2m_push_json_str_array(mut b, plan.topo_order, "    ", "  ")
+    b.push_str(",\n  \"mods\": ")
+    if plan.mods.len() == 0u64 {
+        b.push_str("[]\n}\n")
+        return bytes_to_str_lossy(b)
+    }
+    b.push_str("[\n")
+    let i: u64 = 0u64
+    while i < plan.mods.len() {
+        if i > 0u64 {
+            b.push_str(",\n")
+        }
+        let m: Gen200Mod = plan.mods[i].clone()
+        b.push_str("    {\n      \"index\": ")
+        b.push_u64(m.index.to_u64())
+        b.push_str(",\n      \"id\": ")
+        json_push_str(mut b, m.id)
+        b.push_str(",\n      \"name\": ")
+        json_push_str(mut b, m.name)
+        b.push_str(",\n      \"version\": ")
+        json_push_str(mut b, m.version)
+        b.push_str(",\n      \"category\": ")
+        json_push_str(mut b, m.category)
+        b.push_str(",\n      \"layer\": ")
+        b.push_u64(m.layer.to_u64())
+        b.push_str(",\n      \"side\": ")
+        json_push_str(mut b, m.side)
+        b.push_str(",\n      \"caps\": ")
+        g2m_push_json_str_array(mut b, m.caps, "        ", "      ")
+        b.push_str(",\n      \"hooks\": ")
+        g2m_push_json_str_array(mut b, m.hooks, "        ", "      ")
+        b.push_str(",\n      \"deps\": ")
+        if m.dep_ids.len() == 0u64 {
+            b.push_str("[]")
+        } else {
+            b.push_str("[\n")
+            let di: u64 = 0u64
+            while di < m.dep_ids.len() {
+                if di > 0u64 {
+                    b.push_str(",\n")
+                }
+                b.push_str("        {\n          \"id\": ")
+                json_push_str(mut b, m.dep_ids[di])
+                b.push_str(",\n          \"req\": \"^0.1.0\"\n        }")
+                di += 1u64
+            }
+            b.push_str("\n      ]")
+        }
+        b.push_str(",\n      \"recipe_count\": ")
+        b.push_u64(m.recipe_count.to_u64())
+        b.push_str(",\n      \"lang_count\": ")
+        b.push_u64(m.lang_count.to_u64())
+        b.push_str("\n    }")
+        i += 1u64
+    }
+    b.push_str("\n  ]\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv fn g2m_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow gen-200-mods --out <dir> [--count 200] [--seed 0x6D6172726F77] [--dep-format dep|spec|string] [--clean] [--json]")
+    out_line("  -o, --out <dir>               destination directory (required)")
+    out_line("  --count <N>                   number of synthetic mods >= 1 (default: 200)")
+    out_line("  --seed <N|0xHEX>              deterministic seed (default: 0x6D6172726F77)")
+    out_line("  --dep-format dep|spec|string  dependency syntax in marrow.blood (default: dep)")
+    out_line("  --clean                       safely remove an existing destination directory first")
+    out_line("  --json                        emit pack_index.json to stdout")
+    out_line("  -h, --help                    show this help message")
+}
+
+/// Executes `marrow gen-200-mods` to generate a deterministic heterogeneous benchmark pack.
+pub fn cmd_gen_200_mods(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let opts: Gen200ModsOptions = match parse_gen_200_mods_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("[gen_200_mods] ERROR: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        g2m_print_usage()
+        return 0u8
+    }
+
+    let abs_out: str = prism_strip_win_verbatim(resolve_abs_path(opts.out_dir))
+    if opts.clean {
+        let cwd: str = prism_strip_win_verbatim(resolve_abs_path("."))
+        let temp_dir: str = prism_strip_win_verbatim(resolve_abs_path(std.sys.temp_dir()))
+        let raw_home: str = std.sys.home_dir() ?? ""
+        let home_dir: str = if raw_home.len() > 0u64 { prism_strip_win_verbatim(resolve_abs_path(raw_home)) } else { "" }
+        let repo_root: str = match find_sdk_workspace_ancestor(cwd) {
+            .Some(r) => prism_strip_win_verbatim(resolve_abs_path(r)),
+            .None => "",
+        }
+        match is_safe_gen_200_clean_target(abs_out, temp_dir, home_dir, cwd, repo_root, is_win()) {
+            .Ok { .. } => (),
+            .Err { error } => {
+                err_line("[gen_200_mods] ERROR: ${error}")
+                return 2u8
+            },
+        }
+        let existing: Option<std.sys.FileKind> = try {
+            let st: std.sys.Stat = std.sys.Fs.lstat(abs_out)?
+            .Some(st.kind)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match existing {
+            .Some(k) => {
+                if k == std.sys.FileKind.Dir {
+                    fs_remove_tree_quiet(abs_out)
+                } else {
+                    fs_remove_quiet(abs_out)
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let plan: Gen200Plan = match gen_200_mods_plan(opts.count, opts.seed) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("[gen_200_mods] ERROR: ${error}")
+            return 1u8
+        },
+    }
+
+    let mods_root: str = pjoin_os(abs_out, "mods")
+    if !fs_mkdir_all(mods_root) {
+        err_line("[gen_200_mods] ERROR: failed to create ${mods_root}")
+        return 1u8
+    }
+
+    let total_files_written: u64 = 0u64
+    let total_recipes: u64 = 0u64
+    let total_lang_keys: u64 = 0u64
+
+    let wi: u64 = 0u64
+    while wi < plan.mods.len() {
+        let m: Gen200Mod = plan.mods[wi].clone()
+        let mod_dir: str = pjoin_os(mods_root, m.id)
+        if !fs_mkdir_all(mod_dir) {
+            err_line("[gen_200_mods] ERROR: failed to create ${mod_dir}")
+            return 1u8
+        }
+        if !fs_write_text(pjoin_os(mod_dir, "marrow.blood"), format_gen_200_manifest(m, opts.dep_format)) {
+            err_line("[gen_200_mods] ERROR: failed to write marrow.blood for ${m.id}")
+            return 1u8
+        }
+        if !fs_write_text(pjoin_os(mod_dir, "package.blood"), format_gen_200_package(m)) {
+            err_line("[gen_200_mods] ERROR: failed to write package.blood for ${m.id}")
+            return 1u8
+        }
+        if !fs_write_text(pjoin_os(mod_dir, "lib.blood"), format_gen_200_lib(m)) {
+            err_line("[gen_200_mods] ERROR: failed to write lib.blood for ${m.id}")
+            return 1u8
+        }
+        total_files_written += 3u64
+
+        if m.category == "content_recipe" {
+            let recipe_dir: str = pjoin_os(pjoin_os(pjoin_os(mod_dir, "data"), m.id), "recipe")
+            let lang_dir: str = pjoin_os(pjoin_os(pjoin_os(mod_dir, "assets"), m.id), "lang")
+            if !fs_mkdir_all(recipe_dir) || !fs_mkdir_all(lang_dir) {
+                err_line("[gen_200_mods] ERROR: failed to create asset/data dirs for ${m.id}")
+                return 1u8
+            }
+            let r: u32 = 0u32
+            while r < m.recipe_count {
+                if !fs_write_text(pjoin_os(recipe_dir, "alloy_${r}.json"), format_gen_200_recipe(m, r)) {
+                    err_line("[gen_200_mods] ERROR: failed to write alloy_${r}.json for ${m.id}")
+                    return 1u8
+                }
+                total_files_written += 1u64
+                total_recipes += 1u64
+                r += 1u32
+            }
+            if !fs_write_text(pjoin_os(lang_dir, "en_us.json"), format_gen_200_lang(m)) {
+                err_line("[gen_200_mods] ERROR: failed to write en_us.json for ${m.id}")
+                return 1u8
+            }
+            total_lang_keys += m.lang_count.to_u64()
+            total_files_written += 1u64
+        }
+        wi += 1u64
+    }
+
+    let generated_at: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let idx_json: str = format_gen_200_index_json(
+        plan,
+        opts.seed,
+        opts.dep_format,
+        generated_at,
+        total_files_written,
+        total_recipes,
+        total_lang_keys,
+    )
+    if !fs_write_text(pjoin_os(abs_out, "pack_index.json"), idx_json) {
+        err_line("[gen_200_mods] ERROR: failed to write pack_index.json")
+        return 1u8
+    }
+
+    let list_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plan.topo_order.len() * 24u64)
+    let oi: u64 = 0u64
+    while oi < plan.topo_order.len() {
+        list_buf.push_str(plan.topo_order[oi])
+        list_buf.push_byte('\n')
+        oi += 1u64
+    }
+    if !fs_write_text(pjoin_os(abs_out, "mods_list.txt"), bytes_to_str_lossy(list_buf)) {
+        err_line("[gen_200_mods] ERROR: failed to write mods_list.txt")
+        return 1u8
+    }
+
+    if opts.as_json {
+        out_str(idx_json)
+    } else {
+        out_line("[gen_200_mods] generated ${plan.mods.len()} mods in ${abs_out} (content=${plan.content_count}, tick=${plan.tick_count}, hud=${plan.hud_count}, lazy=${plan.lazy_count}) | layers=[${plan.layer_counts[0u64]},${plan.layer_counts[1u64]},${plan.layer_counts[2u64]},${plan.layer_counts[3u64]}] | edges=${plan.total_edges} | max_depth=${plan.max_dag_depth} | acyclic=true | files=${total_files_written} (recipes=${total_recipes}, lang_keys=${total_lang_keys})")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "cli_gen_200_mods_args_and_clean_guards" {
+    match parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p200"]) {
+        .Ok { value } => {
+            assert value.out_dir == "tmp/p200"
+            assert value.count == 200u32
+            assert value.seed == DEFAULT_GEN_PACK_SEED
+            assert value.dep_format == Gen200DepFormat.Dep
+            assert !value.clean
+            assert !value.as_json
+            assert !value.show_help
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_gen_200_mods_args([
+        "gen-200-mods", "-o", "tmp/p8", "--count", "8",
+        "--seed", "0x6D61_7272_6F77", "--dep-format", "spec", "--clean", "--json",
+    ]) {
+        .Ok { value } => {
+            assert value.out_dir == "tmp/p8"
+            assert value.count == 8u32
+            assert value.seed == DEFAULT_GEN_PACK_SEED
+            assert value.dep_format == Gen200DepFormat.Spec
+            assert value.clean
+            assert value.as_json
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/s", "--seed", "1_000", "--dep-format", "string"]) {
+        .Ok { value } => {
+            assert value.seed == 1000u64
+            assert value.dep_format == Gen200DepFormat.String
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_gen_200_mods_args(["gen-200-mods", "-h"]) {
+        .Ok { value } => assert value.show_help,
+        .Err { .. } => assert false,
+    }
+    assert parse_gen_200_mods_args(["gen-200-mods"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", ""]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "../escape"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p", "--count", "0"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p", "--count", "nope"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p", "--seed", "bad"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p", "--dep-format", "toml"]) is .Err
+    assert parse_gen_200_mods_args(["gen-200-mods", "--out", "tmp/p", "--bogus"]) is .Err
+
+    assert g2m_format_seed_hex(DEFAULT_GEN_PACK_SEED) == "0x6D6172726F77"
+    assert g2m_format_seed_hex(0u64) == "0x0"
+
+    let td: str = "C:\\MarrowTest\\Temp"
+    let hd: str = "C:\\MarrowTest\\Home"
+    let cwd: str = "C:\\MarrowTest\\Home\\repo\\sub"
+    let rr: str = "C:\\MarrowTest\\Home\\repo"
+    assert is_safe_gen_200_clean_target("C:\\MarrowTest\\Temp\\pack-200", td, hd, cwd, rr, true) is .Ok
+    assert is_safe_gen_200_clean_target("C:\\", td, hd, cwd, rr, true) is .Err
+    assert is_safe_gen_200_clean_target("/", td, hd, cwd, rr, false) is .Err
+    assert is_safe_gen_200_clean_target("c:\\marrowtest\\temp", td, hd, cwd, rr, true) is .Err
+    assert is_safe_gen_200_clean_target("C:\\MarrowTest\\Home", td, hd, cwd, rr, true) is .Err
+    assert is_safe_gen_200_clean_target("C:\\MarrowTest", td, hd, cwd, rr, true) is .Err
+    assert is_safe_gen_200_clean_target("C:\\MarrowTest\\Home\\repo", td, hd, cwd, rr, true) is .Err
+    assert is_safe_gen_200_clean_target("C:\\MarrowTest\\Home\\repo\\sub", td, hd, cwd, rr, true) is .Err
+}
+
+test "cli_gen_200_mods_plan_matches_oracle_and_writes_disk" {
+    // Expected stats match `tests/bench/gen_200_mods.ts` for seed 0x6D6172726F77, count 20.
+    let plan: Gen200Plan = match gen_200_mods_plan(20u32, DEFAULT_GEN_PACK_SEED) {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            return
+        },
+    }
+    assert plan.mods.len() == 20u64
+    assert plan.content_count == 5u32
+    assert plan.tick_count == 5u32
+    assert plan.hud_count == 4u32
+    assert plan.lazy_count == 6u32
+    assert plan.layer_counts[0u64] == 5u32
+    assert plan.layer_counts[1u64] == 2u32
+    assert plan.layer_counts[2u64] == 8u32
+    assert plan.layer_counts[3u64] == 5u32
+    assert plan.total_edges == 34u64
+    assert plan.max_dag_depth == 4u32
+    assert plan.topo_order.len() == 20u64
+
+    // Also verify count=8, seed=42 matches TS oracle (layers=[1,1,4,2], edges=10, max_depth=4).
+    let plan8: Gen200Plan = match gen_200_mods_plan(8u32, 42u64) {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            return
+        },
+    }
+    assert plan8.layer_counts[0u64] == 1u32
+    assert plan8.layer_counts[1u64] == 1u32
+    assert plan8.layer_counts[2u64] == 4u32
+    assert plan8.layer_counts[3u64] == 2u32
+    assert plan8.total_edges == 10u64
+    assert plan8.max_dag_depth == 4u32
+
+    // Verify dep-format variants.
+    let idx_with_dep: u64 = 1u64
+    let m_dep: str = format_gen_200_manifest(plan.mods[idx_with_dep], Gen200DepFormat.Dep)
+    let m_spec: str = format_gen_200_manifest(plan.mods[idx_with_dep], Gen200DepFormat.Spec)
+    let m_str: str = format_gen_200_manifest(plan.mods[idx_with_dep], Gen200DepFormat.String)
+    assert m_dep.contains("Dep { id: \"")
+    assert m_spec.contains("DepSpec { id: \"")
+    assert !m_str.contains("Dep {")
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-gen200-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        assert fs_mkdir_all(base)
+        assert fs_write_text(pjoin(base, "stale.txt"), "old")
+        let rc: u8 = cmd_gen_200_mods([
+            "gen-200-mods", "--out", base.clone(), "--count", "8",
+            "--seed", "42", "--dep-format", "spec", "--clean",
+        ])
+        assert rc == 0u8
+        assert !fs_exists(pjoin(base, "stale.txt"))
+        assert fs_exists(pjoin(base, "pack_index.json"))
+        assert fs_exists(pjoin(base, "mods_list.txt"))
+        assert fs_exists(pjoin(base, "mods/synth_content_000/marrow.blood"))
+        assert fs_exists(pjoin(base, "mods/synth_content_000/data/synth_content_000/recipe/alloy_0.json"))
+        assert fs_exists(pjoin(base, "mods/synth_content_000/assets/synth_content_000/lang/en_us.json"))
+        assert !fs_exists(pjoin(base, "mods/synth_tick_000/assets/synth_tick_000/lang/en_us.json"))
+
+        let idx_txt: str = fs_read_text(pjoin(base, "pack_index.json")) ?? ""
+        assert idx_txt.contains("\"schema_version\": \"marrow.synth_pack/1\"")
+        assert idx_txt.contains("\"seed_hex\": \"0x2A\"")
+        assert idx_txt.contains("\"dep_format\": \"spec\"")
+        assert idx_txt.contains("\"total_files_written\": 38")
+        assert idx_txt.contains("\"total_recipes\": 12")
+        assert idx_txt.contains("\"total_lang_keys\": 24")
+        let cur: std.json.Cursor = std.json.Cursor.new(idx_txt)
+        let ok_json: bool = try {
+            let _raw: [u8] = cur.raw()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok_json
+    }
+}
+
+test "cli_audit_mods_receipt_args_and_walk" {
+    let home: str = "C:\\MarrowTest\\Player"
+    match parse_audit_mods_receipt_args(["audit-mods", "--all-prism", "--recursive", "--out", "tmp/r.json"], home) {
+        .Ok { value } => {
+            assert value.all_prism
+            assert value.recursive
+            assert value.has_out
+            assert value.out_path == "tmp/r.json"
+            assert value.targets.len() == 0u64
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_audit_mods_receipt_args(["audit-mods", "--dir", "C:\\MarrowTest\\Player\\mods"], home) {
+        .Ok { value } => {
+            assert value.targets.len() == 1u64
+            assert value.targets[0u64].label == "Player"
+            assert value.targets[0u64].source_ref == "~/mods"
+        },
+        .Err { .. } => assert false,
+    }
+    assert !amr_should_use_receipt_mode(["audit-mods", "--dir", "pack=tmp/mods", "--json"])
+    assert !amr_should_use_receipt_mode(["audit-mods", "--json"])
+    assert amr_should_use_receipt_mode(["audit-mods", "--all-prism"])
+    assert amr_should_use_receipt_mode(["audit-mods", "--out", "tmp/r.json"])
+    assert amr_should_use_receipt_mode(["audit-mods", "--dir", "pack=tmp/mods", "--receipt"])
+    assert amr_should_use_receipt_mode(["audit-mods", "--dir", "pack=tmp/mods", "--recursive"])
+    assert amr_should_use_receipt_mode(["audit-mods", "--dir", "tmp/mods"])
+
+    assert parse_audit_mods_receipt_args(["audit-mods", "--dir"], home) is .Err
+    assert parse_audit_mods_receipt_args(["audit-mods", "--dir", ""], home) is .Err
+    assert parse_audit_mods_receipt_args(["audit-mods", "--dir", "pack="], home) is .Err
+    assert parse_audit_mods_receipt_args(["audit-mods", "--out", "../bad.json"], home) is .Err
+    assert parse_audit_mods_receipt_args(["audit-mods", "--bogus"], home) is .Err
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-amr-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let sub: str = pjoin(base, "sub")
+        assert fs_mkdir_all(sub)
+        let jar1: Vec<u8> = am_test_make_zip(["fabric.mod.json", "a/Foo.class"], ["{\"id\":\"m1\",\"version\":\"1.0\"}", "xxxx"], false)
+        let jar2: Vec<u8> = am_test_make_zip(["fabric.mod.json", "b/Bar.class"], ["{\"id\":\"m2\",\"version\":\"1.0\"}", "yyyy"], false)
+        assert fs_write_bytes(pjoin(base, "m1.jar"), jar1.view_of())
+        assert fs_write_bytes(pjoin(sub, "m2.jar"), jar2.view_of())
+        assert fs_write_text(pjoin(base, "off.jar.disabled"), "off")
+
+        let out_flat: str = pjoin(base, "flat.json")
+        let rc_flat: u8 = cmd_audit_mods_entry([
+            "audit-mods", "--dir", "sample=${base}", "--receipt", "--out", out_flat.clone(),
+        ])
+        assert rc_flat == 0u8
+        let flat_txt: str = fs_read_text(out_flat) ?? ""
+        assert flat_txt.contains("\"schema_version\":\"marrow.receipt/1\"")
+        assert flat_txt.contains("\"receipt_type\":\"legacy_tax_audit\"")
+        assert flat_txt.contains("\"recursive\":false")
+        assert flat_txt.contains("\"active_jar_count\":1")
+        assert flat_txt.contains("\"disabled_jar_count\":1")
+        assert flat_txt.contains("\"top_5\":{")
+        assert flat_txt.contains("\"m1.jar\"")
+        assert !flat_txt.contains("\"m2.jar\"")
+
+        let out_rec: str = pjoin(base, "rec.json")
+        let rc_rec: u8 = cmd_audit_mods_entry([
+            "audit-mods", "--dir", "sample=${base}", "--recursive", "--out", out_rec.clone(),
+        ])
+        assert rc_rec == 0u8
+        let rec_txt: str = fs_read_text(out_rec) ?? ""
+        assert rec_txt.contains("\"recursive\":true")
+        assert rec_txt.contains("\"active_jar_count\":2")
+        assert rec_txt.contains("m2.jar")
+
+        let cur: std.json.Cursor = std.json.Cursor.new(rec_txt)
+        let ok_json: bool = try {
+            let _raw: [u8] = cur.raw()?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert ok_json
+
+        let def2: Vec<AuditModsTarget> = default_audit_prism_targets(pjoin(base, "prism"), false)
+        let def5: Vec<AuditModsTarget> = default_audit_prism_targets(pjoin(base, "prism"), true)
+        assert def2.len() == 2u64
+        assert def5.len() == 5u64
+        assert def2[0u64].source_ref == "PrismLauncher/instances/Bloodstream 1.21.1/mods"
+
+        let miss: AuditModsReceiptEntry = audit_mods_dir_receipt(AuditModsTarget {
+            label: "absent",
+            dir: pjoin(base, "no-such-dir"),
+            source_ref: "absent",
+        }, false)
+        assert !miss.present
+    }
+}
