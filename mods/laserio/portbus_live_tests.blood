@@ -1,0 +1,555 @@
+namespace laserio
+
+// End-to-end `marrow.SimHostV2` tests for canonical cross-mod `PortBus` wiring
+// in `LaserWorldV2` (Item, Fluid, Energy, and Chemical), cross-dimension
+// `AdvancedLaserConnector` routing, exact `meta_id` and 64-bit `resource_hash`
+// preservation, vanilla `storage_transfer` fallback, and `WorldRead.player_pos`
+// / `player_dim` tracking in `on_world_render_instanced`.
+
+priv const PBLT_SLOT_LASERIO: u16 = 8u16
+priv const PBLT_SLOT_PRODUCER: u16 = 9u16
+priv const PBLT_SLOT_CONSUMER: u16 = 10u16
+
+priv fn pblt_fast_card(kind: u8, mode: u8, ch: u8, amt: i64) -> CardConfig {
+    let c: CardConfig = CardConfig.new(kind)
+    c.mode = mode
+    c.channel = ch
+    c.enabled = 1u8
+    if card_supports_overclockers(kind) {
+        CardConfig.set_overclockers(mut c, 4u8, DEFAULT_MAX_FE_TICK)
+    }
+    c.extract_amt = amt
+    c.tick_speed = 1u16
+    c
+}
+
+priv fn pblt_place_block(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_id: u32,
+    clicked_face: u8,
+) {
+    let ev: [u8; 28] = encode_block_place_event(LaserBlockPlaceEvent {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        block_hash: mod_block_hash(block_id),
+        clicked_face: clicked_face,
+    })
+    marrow.sim_push_packet(sim, marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_PLACE), pid, ev)
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+    }
+}
+
+priv fn pblt_link_wrench(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    dim_a: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    dim_b: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) {
+    let h_wrench: u64 = mod_item_hash(ITEM_LASER_WRENCH)
+    let ch_item: u64 = marrow.channel_hash(LASER_EV_CHANNEL_ITEM_ACTION)
+    let ev_a: [u8; 32] = encode_item_action_event(LaserItemActionEvent {
+        player_id: pid,
+        dim: dim_a,
+        x: ax,
+        y: ay,
+        z: az,
+        held_item_hash: h_wrench,
+        face: graph.DIR_UP,
+        flags: ITEM_ACT_FLAG_SNEAKING,
+        card_slot: 0u8,
+    })
+    let ev_b: [u8; 32] = encode_item_action_event(LaserItemActionEvent {
+        player_id: pid,
+        dim: dim_b,
+        x: bx,
+        y: by,
+        z: bz,
+        held_item_hash: h_wrench,
+        face: graph.DIR_UP,
+        flags: 0u8,
+        card_slot: 0u8,
+    })
+    marrow.sim_push_packet(sim, ch_item, pid, ev_a)
+    marrow.sim_push_packet(sim, ch_item, pid, ev_b)
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        on_item_action()
+    }
+}
+
+priv fn pblt_set_player_pose(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.dim = dim
+        st.pos = marrow.Vec3d { x: x, y: y, z: z }
+    })
+}
+
+test "portbus_live_all_four_domains_and_meta_id_conservation" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 1u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 4.0f64 })
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    pblt_place_block(sim, pid, 0i32, 0i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_place_block(sim, pid, 0i32, 4i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_link_wrench(sim, pid, 0i32, 0i32, 64i32, 0i32, 0i32, 4i32, 64i32, 0i32)
+
+    let h_iron: u64 = content.id_hash("minecraft", "iron_ingot")
+    let h_water: u64 = content.id_hash("minecraft", "water")
+    let h_fe: u64 = energy_key().bits
+    let h_oxygen: u64 = content.id_hash("mekanism", "oxygen")
+    let meta_item: u32 = 0x1337_0042u32
+    let meta_fluid: u32 = 7u32
+    let meta_chem: u32 = 0xABCD_0009u32
+
+    let k_src_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    let k_src_fluid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID)
+    let k_src_energy: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ENERGY)
+    let k_src_chem: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_CHEMICAL)
+
+    let k_dst_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let k_dst_fluid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    let k_dst_energy: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    let k_dst_chem: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL)
+
+    // Slot 9 producer registers Item/Fluid via WorldWrite and extract-only Energy/Chemical via register_full.
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_PRODUCER)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_register(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 64i64)
+        assert marrow.WorldWrite.port_insert(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, h_iron, meta_item, 40i64, false) == 40i64
+        assert marrow.WorldWrite.port_register(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 100_000i64)
+        assert marrow.WorldWrite.port_insert(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_FLUID, h_water, meta_fluid, 16_200i64, false) == 16_200i64
+    }
+    assert marrow.sim_port_register_full(sim, k_src_energy, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_fe, 0u32, 25_000i64, 50_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_src_chem, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_oxygen, meta_chem, 30_000i64, 100_000i64, 0u32)
+
+    // Slot 10 consumer registers insert-only endpoints (energy intentionally capped at 10,000 FE).
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_CONSUMER)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, 64i64)
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_INSERT, 100_000i64)
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, 10_000i64)
+        assert marrow.WorldWrite.port_register(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_CHEMICAL, marrow.PORT_ACCESS_INSERT, 100_000i64)
+    }
+
+    // Slot 8 LaserIO cannot hijack slot 9's endpoint; installs all 4 card kinds and steps server ticks.
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert !marrow.WorldWrite.port_register(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_NONE, 1i64)
+        let na: u32 = live_state_node_at(0i32, 0i32, 64i32, 0i32) ?? NODE_NONE
+        let nb: u32 = live_state_node_at(0i32, 4i32, 64i32, 0i32) ?? NODE_NONE
+        assert na != NODE_NONE && nb != NODE_NONE
+
+        assert live_state_set_card(na, graph.DIR_WEST, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+        assert live_state_set_card(na, graph.DIR_WEST, 1u64, pblt_fast_card(CARD_FLUID, MODE_EXTRACT, 1u8, 81_000i64))
+        assert live_state_set_card(na, graph.DIR_WEST, 2u64, pblt_fast_card(CARD_ENERGY, MODE_EXTRACT, 2u8, 15_000i64))
+        assert live_state_set_card(na, graph.DIR_WEST, 3u64, pblt_fast_card(CARD_CHEMICAL, MODE_EXTRACT, 3u8, 60_000i64))
+
+        assert live_state_set_card(nb, graph.DIR_EAST, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_EAST, 1u64, pblt_fast_card(CARD_FLUID, MODE_INSERT, 1u8, 81_000i64))
+        assert live_state_set_card(nb, graph.DIR_EAST, 2u64, pblt_fast_card(CARD_ENERGY, MODE_INSERT, 2u8, 15_000i64))
+        assert live_state_set_card(nb, graph.DIR_EAST, 3u64, pblt_fast_card(CARD_CHEMICAL, MODE_INSERT, 3u8, 60_000i64))
+
+        let t: u64 = 0u64
+        while t < 6u64 {
+            on_server_tick()
+            t += 1u64
+        }
+        assert live_state_snapshot().total_units_moved == 40i64 + 16_200i64 + 10_000i64 + 30_000i64
+    }
+
+    let .Some(si) = marrow.sim_port_get(sim, k_src_item) else { assert false; return }
+    let .Some(di) = marrow.sim_port_get(sim, k_dst_item) else { assert false; return }
+    assert si.owner_mod_slot == PBLT_SLOT_PRODUCER && di.owner_mod_slot == PBLT_SLOT_CONSUMER
+    assert si.amount == 0i64 && di.amount == 40i64
+    assert di.resource_hash == h_iron && di.meta_id == meta_item
+    assert si.generation == di.generation
+
+    let .Some(sf) = marrow.sim_port_get(sim, k_src_fluid) else { assert false; return }
+    let .Some(df) = marrow.sim_port_get(sim, k_dst_fluid) else { assert false; return }
+    assert sf.amount == 0i64 && df.amount == 16_200i64
+    assert df.resource_hash == h_water && df.meta_id == meta_fluid
+    assert sf.generation == df.generation
+
+    let .Some(se) = marrow.sim_port_get(sim, k_src_energy) else { assert false; return }
+    let .Some(de) = marrow.sim_port_get(sim, k_dst_energy) else { assert false; return }
+    assert se.amount == 15_000i64 && de.amount == 10_000i64 && se.amount + de.amount == 25_000i64
+    assert de.resource_hash == h_fe && de.meta_id == 0u32
+    assert se.generation == de.generation
+
+    let .Some(sc) = marrow.sim_port_get(sim, k_src_chem) else { assert false; return }
+    let .Some(dc) = marrow.sim_port_get(sim, k_dst_chem) else { assert false; return }
+    assert sc.amount == 0i64 && dc.amount == 30_000i64
+    assert dc.resource_hash == h_oxygen && dc.meta_id == meta_chem
+    assert sc.generation == dc.generation
+
+    // Verify meta_id mismatch blocks stacking without dupes or voids.
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_PRODUCER)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, h_iron, 99u32, 12i64, false) == 12i64
+    }
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        on_server_tick()
+        reset_live_state()
+    }
+    let .Some(si2) = marrow.sim_port_get(sim, k_src_item) else { assert false; return }
+    let .Some(di2) = marrow.sim_port_get(sim, k_dst_item) else { assert false; return }
+    assert si2.amount == 12i64 && si2.meta_id == 99u32
+    assert di2.amount == 40i64 && di2.meta_id == meta_item
+}
+
+test "portbus_live_cross_dim_advanced_connector_unsided_and_sneaky" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 2u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 65.0f64, z: 2.0f64 })
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Overworld (0): producer (-1, 64, 0) -> Node A (0, 64, 0) -> Adv A (1, 64, 0).
+    pblt_place_block(sim, pid, 0i32, 0i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_place_block(sim, pid, 0i32, 1i32, 64i32, 0i32, BLK_LASER_CONNECTOR_ADV, graph.DIR_WEST)
+    // Nether (-1): Adv B (10000, 70, -10000) -> Node B (10001, 70, -10000) -> consumer (10002, 70, -10000).
+    pblt_place_block(sim, pid, -1i32, 10_000i32, 70i32, -10_000i32, BLK_LASER_CONNECTOR_ADV, graph.DIR_EAST)
+    pblt_place_block(sim, pid, -1i32, 10_001i32, 70i32, -10_000i32, BLK_LASER_NODE, graph.DIR_UP)
+
+    pblt_link_wrench(sim, pid, 0i32, 0i32, 64i32, 0i32, 0i32, 1i32, 64i32, 0i32)
+    pblt_link_wrench(sim, pid, 0i32, 1i32, 64i32, 0i32, -1i32, 10_000i32, 70i32, -10_000i32)
+    pblt_link_wrench(sim, pid, -1i32, 10_000i32, 70i32, -10_000i32, -1i32, 10_001i32, 70i32, -10_000i32)
+
+    let rk_diamond_base: u64 = resource.key_base(canonical_key_to_resource(canonical_item_key("minecraft", "diamond"), 0u32)).bits
+    let h_acid: u64 = content.id_hash("mekanism", "sulfuric_acid")
+    let meta_dia: u32 = 0x5555_0077u32
+    let meta_acid: u32 = 123u32
+
+    // Producer exposes packed ResourceKey base bits on EAST, and sulfuric acid on UP (accessed via sneaky_face = UP).
+    let k_src_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    let k_src_acid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_CHEMICAL)
+    // Consumer in the Nether exposes unsided `mesh.FACE_NONE` endpoints.
+    let k_dst_item: marrow.PortEndpointKey = marrow.port_endpoint_key(-1i32, 10_002i32, 70i32, -10_000i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_dst_acid: marrow.PortEndpointKey = marrow.port_endpoint_key(-1i32, 10_002i32, 70i32, -10_000i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_CHEMICAL)
+
+    assert marrow.sim_port_register_full(sim, k_src_item, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_BOTH, rk_diamond_base, meta_dia, 18i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_src_acid, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_acid, meta_acid, 45_000i64, 64_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_dst_item, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_dst_acid, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64_000i64, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        let na: u32 = live_state_node_at(0i32, 0i32, 64i32, 0i32) ?? NODE_NONE
+        let nb: u32 = live_state_node_at(-1i32, 10_001i32, 70i32, -10_000i32) ?? NODE_NONE
+        assert na != NODE_NONE && nb != NODE_NONE
+
+        assert live_state_set_card(na, graph.DIR_WEST, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 4u8, 64i64))
+        let acid_ext: CardConfig = pblt_fast_card(CARD_CHEMICAL, MODE_EXTRACT, 5u8, 60_000i64)
+        acid_ext.sneaky_face = graph.DIR_UP.to_i32().to_i8()
+        assert live_state_set_card(na, graph.DIR_WEST, 1u64, acid_ext)
+
+        assert live_state_set_card(nb, graph.DIR_EAST, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 4u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_EAST, 1u64, pblt_fast_card(CARD_CHEMICAL, MODE_INSERT, 5u8, 60_000i64))
+
+        on_server_tick()
+        on_server_tick()
+        on_server_tick()
+        reset_live_state()
+    }
+
+    let .Some(si) = marrow.sim_port_get(sim, k_src_item) else { assert false; return }
+    let .Some(di) = marrow.sim_port_get(sim, k_dst_item) else { assert false; return }
+    assert si.amount == 0i64 && di.amount == 18i64
+    assert di.resource_hash == rk_diamond_base && di.meta_id == meta_dia
+
+    let .Some(sa) = marrow.sim_port_get(sim, k_src_acid) else { assert false; return }
+    let .Some(da) = marrow.sim_port_get(sim, k_dst_acid) else { assert false; return }
+    assert sa.amount == 0i64 && da.amount == 45_000i64
+    assert da.resource_hash == h_acid && da.meta_id == meta_acid
+}
+
+test "portbus_live_vanilla_fallback_mixed_and_boundary_safety" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 3u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 2.0f64 })
+
+    let item_mask: u8 = resource.kind_mask_bit(.Item)
+    let rk_iron: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "iron_ingot"), 19u32)
+    let rk_gold: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "gold_ingot"), 77u32)
+    let h_gold: u64 = content.id_hash("minecraft", "gold_ingot")
+    let rk_copper: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "copper_ingot"), 88u32)
+
+    // 1. Pure vanilla fallback (no PortBus registered): (-1, 64, 0) -> (5, 64, 0).
+    marrow.sim_add_storage_port(sim, 0i32, -1i32, 64i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 5i32, 64i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    // 2. Mixed PortBus (extract-only, 15) -> vanilla chest (1 slot capped at 10).
+    marrow.sim_add_storage_port(sim, 0i32, 4i32, 65i32, 0i32, 0x3Fu8, item_mask, 1u64, 10i64)
+    // 3. Mixed vanilla chest (10) -> PortBus (insert-only, cap 64).
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 63i32, 0i32, 0x3Fu8, item_mask, 1u64, 64i64)
+    // 4. Shadowed vanilla port behind a locked PortBus endpoint must NOT receive items.
+    marrow.sim_add_storage_port(sim, 0i32, 4i32, 64i32, 1i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    let k_pb_gold_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_pb_cop_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let k_pb_locked: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 4i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM)
+
+    assert marrow.sim_port_register_full(sim, k_pb_gold_src, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_gold, 77u32, 15i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pb_cop_dst, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_pb_locked, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, marrow.PORT_FLAG_LOCKED)
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        let _ = marrow.WorldWrite.storage_transfer(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, rk_iron, 12i64, false)
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, rk_copper, 10i64, false)
+    }
+
+    pblt_place_block(sim, pid, 0i32, 0i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_place_block(sim, pid, 0i32, 4i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_link_wrench(sim, pid, 0i32, 0i32, 64i32, 0i32, 0i32, 4i32, 64i32, 0i32)
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        let na: u32 = live_state_node_at(0i32, 0i32, 64i32, 0i32) ?? NODE_NONE
+        let nb: u32 = live_state_node_at(0i32, 4i32, 64i32, 0i32) ?? NODE_NONE
+        assert na != NODE_NONE && nb != NODE_NONE
+
+        // Channel 0: vanilla -> locked PortBus (higher priority, must stay 0) then vanilla (lower priority, gets 12).
+        assert live_state_set_card(na, graph.DIR_WEST, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+        let ins_locked: CardConfig = pblt_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64)
+        ins_locked.priority = 10i16
+        assert live_state_set_card(nb, graph.DIR_SOUTH, 0u64, ins_locked)
+        assert live_state_set_card(nb, graph.DIR_EAST, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+
+        // Channel 1: PortBus extract-only (15) -> vanilla chest (cap 10).
+        assert live_state_set_card(na, graph.DIR_UP, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 1u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_UP, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 1u8, 64i64))
+
+        // Channel 2: vanilla chest (10) -> PortBus insert-only (cap 64).
+        assert live_state_set_card(na, graph.DIR_DOWN, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 2u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_DOWN, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 2u8, 64i64))
+
+        on_server_tick()
+        on_server_tick()
+
+        // Verify vanilla fallback, shadowed-port isolation, and mixed transfers.
+        assert marrow.WorldRead.port_slot_get(0i32, -1i32, 64i32, 0i32, mesh.FACE_EAST, 0u16).amount == 0i64
+        let v_iron: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, 5i32, 64i32, 0i32, mesh.FACE_WEST, 0u16)
+        assert v_iron.amount == 12i64 && resource_key_meta_id(v_iron.key) == 19u32
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 64i32, 1i32, mesh.FACE_NORTH, 0u16).amount == 0i64
+
+        let v_gold: marrow.StackHandle = marrow.WorldRead.port_slot_get(0i32, 4i32, 65i32, 0i32, mesh.FACE_DOWN, 0u16)
+        assert v_gold.amount == 10i64 && resource_key_meta_id(v_gold.key) == 77u32 && v_gold.key == rk_gold
+
+        assert marrow.WorldRead.port_slot_get(0i32, 0i32, 63i32, 0i32, mesh.FACE_UP, 0u16).amount == 0i64
+
+        // Direct stateless LaserWorldV2 boundary checks: i32 overflow, I64_MIN, and simulate=true.
+        provide { LaserWorldV2(0u64) } {
+            let i64_min: i64 = -resource.I64_MAX - 1i64
+            let r_ovf: marrow.TransferResult = marrow.World.storage_transfer(0i32, 2147483647i32, 0i32, 0i32, mesh.FACE_EAST, rk_iron, -4i64, false)
+            assert r_ovf.moved == 0i64
+            let r_min: marrow.TransferResult = marrow.World.storage_transfer(0i32, 0i32, 65i32, 0i32, mesh.FACE_DOWN, rk_gold, i64_min, true)
+            assert r_min.moved == -5i64 && r_min.simulated
+            let r_sim_ins: marrow.TransferResult = marrow.World.storage_transfer(0i32, 4i32, 63i32, 0i32, mesh.FACE_UP, rk_copper, 20i64, true)
+            assert r_sim_ins.moved == 20i64 && r_sim_ins.remaining == 0i64 && r_sim_ins.simulated
+        }
+        reset_live_state()
+    }
+
+    let .Some(pg) = marrow.sim_port_get(sim, k_pb_gold_src) else { assert false; return }
+    assert pg.amount == 5i64 && pg.meta_id == 77u32 && pg.resource_hash == h_gold
+    let .Some(pc) = marrow.sim_port_get(sim, k_pb_cop_dst) else { assert false; return }
+    assert pc.amount == 10i64 && pc.meta_id == 88u32 && pc.resource_hash == resource.key_base(rk_copper).bits
+    let .Some(pl) = marrow.sim_port_get(sim, k_pb_locked) else { assert false; return }
+    assert pl.amount == 0i64
+}
+
+test "portbus_live_render_tracks_player_pos_and_dim_when_camera_absent" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 4u32
+    let _ = marrow.sim_add_player(sim, pid, 1i32, marrow.Vec3d { x: 2002.0f64, y: 81.5f64, z: -1497.0f64 })
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place linked nodes far from origin (0,0,0) in the End (dim = 1), well past LHK_RENDER_MAX_DIST (256).
+    pblt_place_block(sim, pid, 1i32, 2000i32, 80i32, -1500i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_place_block(sim, pid, 1i32, 2004i32, 80i32, -1500i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_link_wrench(sim, pid, 1i32, 2000i32, 80i32, -1500i32, 1i32, 2004i32, 80i32, -1500i32)
+
+    // Without LASERIO_SAVE_KEY_CAMERA, on_world_render_instanced tracks WorldRead.player_pos / player_dim.
+    pblt_set_player_pose(sim, 1i32, 2002.0f64, 81.5f64, -1497.0f64)
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        on_world_render_instanced()
+        let (cd, cx, cy, cz, _pt) = live_state_camera()
+        assert cd == 1i32 && cx == 2002.0f64 && cy == 81.5f64 && cz == -1497.0f64
+        let rs: LioRenderStats = live_state_render_stats()
+        assert rs.nodes_drawn == 2u32 && rs.beam_segments_submitted >= 2u32
+    }
+
+    let rel_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        if st.volumetric_beams.len() == 0u64 || st.volumetric_beams[0u64].segments.len() == 0u64 {
+            return false
+        }
+        let sx: f32 = st.volumetric_beams[0u64].segments[0u64].rel_start[0]
+        let sz: f32 = st.volumetric_beams[0u64].segments[0u64].rel_start[2]
+        std.f32.abs(sx) < 10.0f32 && std.f32.abs(sz) < 10.0f32
+    })
+    assert rel_ok
+
+    // Moving player to Nether (-1) updates active camera dim and culls the End nodes.
+    marrow.sim_advance_frame(sim)
+    pblt_set_player_pose(sim, -1i32, -5000.0f64, 64.0f64, 5000.0f64)
+    provide { marrow.SimHostV2(sim) } {
+        on_world_render_instanced()
+        let (cd, cx, cy, cz, _pt) = live_state_camera()
+        assert cd == -1i32 && cx == -5000.0f64 && cy == 64.0f64 && cz == 5000.0f64
+        assert live_state_render_stats().nodes_drawn == 0u32
+    }
+
+    // Explicit LASERIO_SAVE_KEY_CAMERA overrides player_pos / player_dim when present.
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        live_state_set_camera(1i32, 2000.0f64, 80.5f64, -1498.0f64, 0.25f32, 0u8)
+        on_world_render_instanced()
+        let (cd, cx, cy, cz, cpt) = live_state_camera()
+        assert cd == 1i32 && cx == 2000.0f64 && cy == 80.5f64 && cz == -1498.0f64 && cpt == 0.25f32
+        assert live_state_render_stats().nodes_drawn == 2u32
+        reset_live_state()
+    }
+}
+
+test "portbus_live_shadowing_unsided_alias_and_hash_conventions" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 5u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 65.0f64, z: 2.0f64 })
+
+    let rk_iron: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "iron_ingot"), 0u32)
+    let rk_water: resource.ResourceKey = canonical_key_to_resource(canonical_fluid_key("minecraft", "water"), 0u32)
+    let rk_emerald_full: resource.ResourceKey = canonical_key_to_resource(canonical_item_key("minecraft", "emerald"), 0x2222u32)
+    let h_fe_raw: u64 = content.id_hash("forge", "energy")
+    let h_coal: u64 = content.id_hash("minecraft", "coal")
+
+    // 1. Per-domain shadowing: empty PortBus ITEM hides legacy Item slot; unshadowed Fluid stays visible.
+    let item_fluid_mask: u8 = resource.kind_mask_bit(.Item) | resource.kind_mask_bit(.Fluid)
+    marrow.sim_add_storage_port(sim, 0i32, 20i32, 64i32, 0i32, 0x3Fu8, item_fluid_mask, 4u64, 10_000i64)
+    let k_shadow_item: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 20i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_shadow_item, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 20i32, 64i32, 0i32, mesh.FACE_EAST, rk_iron, 16i64, false)
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 20i32, 64i32, 0i32, mesh.FACE_EAST, rk_water, 810i64, false)
+        let listed: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let cnt: u32 = provide { LaserWorldV2(0u64) } {
+            marrow.World.storage_list(0i32, 20i32, 64i32, 0i32, mesh.FACE_EAST, mut listed)
+        }
+        assert cnt == 1u32 && listed[0u64].key == rk_water && listed[0u64].amount == 810i64
+    }
+
+    // 2. Unsided FACE_NONE self-transfer alias: (2, 64, 0) accessed from WEST (extract) and EAST (insert) -> 0 moved.
+    // 3. Packed full ResourceKey bits (with meta_id embedded) + raw 64-bit xxh64 energy hash preserved verbatim.
+    let k_alias: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_em_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_em_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 3i32, 65i32, 0i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_fe_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    let k_fe_dst1: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 3i32, 63i32, 0i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    let k_fe_dst2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 3i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ENERGY)
+
+    assert marrow.sim_port_register_full(sim, k_alias, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_BOTH, h_coal, 0u32, 20i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_em_src, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, rk_emerald_full.bits, 0x2222u32, 7i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_em_dst, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 64i64, 0u32)
+    // Extract-only raw-hash FE (12000) split across dst1 (cap 5000, prio 10) and dst2 (cap 3000, prio 0) -> 4000 stays!
+    assert marrow.sim_port_register_full(sim, k_fe_src, PBLT_SLOT_PRODUCER, marrow.PORT_ACCESS_EXTRACT, h_fe_raw, 0u32, 12_000i64, 20_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fe_dst1, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 5_000i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fe_dst2, PBLT_SLOT_CONSUMER, marrow.PORT_ACCESS_INSERT, 0u64, 0u32, 0i64, 3_000i64, 0u32)
+
+    pblt_place_block(sim, pid, 0i32, 1i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_place_block(sim, pid, 0i32, 3i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+    pblt_link_wrench(sim, pid, 0i32, 1i32, 64i32, 0i32, 0i32, 3i32, 64i32, 0i32)
+
+    marrow.sim_set_active_mod_slot(sim, PBLT_SLOT_LASERIO)
+    provide { marrow.SimHostV2(sim) } {
+        let na: u32 = live_state_node_at(0i32, 1i32, 64i32, 0i32) ?? NODE_NONE
+        let nb: u32 = live_state_node_at(0i32, 3i32, 64i32, 0i32) ?? NODE_NONE
+        assert na != NODE_NONE && nb != NODE_NONE
+
+        // Channel 0: unsided FACE_NONE self-alias on (2, 64, 0).
+        assert live_state_set_card(na, graph.DIR_EAST, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_WEST, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 64i64))
+
+        // Channel 1: packed full ResourceKey bits (emerald + meta 0x2222).
+        assert live_state_set_card(na, graph.DIR_UP, 0u64, pblt_fast_card(CARD_ITEM, MODE_EXTRACT, 1u8, 64i64))
+        assert live_state_set_card(nb, graph.DIR_UP, 0u64, pblt_fast_card(CARD_ITEM, MODE_INSERT, 1u8, 64i64))
+
+        // Channel 2: raw 64-bit FE split across two insert-only consumers.
+        assert live_state_set_card(na, graph.DIR_DOWN, 0u64, pblt_fast_card(CARD_ENERGY, MODE_EXTRACT, 2u8, 12_000i64))
+        let fe_i1: CardConfig = pblt_fast_card(CARD_ENERGY, MODE_INSERT, 2u8, 12_000i64)
+        fe_i1.priority = 10i16
+        assert live_state_set_card(nb, graph.DIR_DOWN, 0u64, fe_i1)
+        assert live_state_set_card(nb, graph.DIR_SOUTH, 0u64, pblt_fast_card(CARD_ENERGY, MODE_INSERT, 2u8, 12_000i64))
+
+        on_server_tick()
+        on_server_tick()
+        // Only 7 emeralds + 8000 FE moved; unsided alias moved 0.
+        assert live_state_snapshot().total_units_moved == 7i64 + 8_000i64
+        reset_live_state()
+    }
+
+    let .Some(pa) = marrow.sim_port_get(sim, k_alias) else { assert false; return }
+    assert pa.amount == 20i64 && pa.resource_hash == h_coal
+    let .Some(es) = marrow.sim_port_get(sim, k_em_src) else { assert false; return }
+    let .Some(ed) = marrow.sim_port_get(sim, k_em_dst) else { assert false; return }
+    assert es.amount == 0i64 && ed.amount == 7i64
+    assert ed.resource_hash == rk_emerald_full.bits && ed.meta_id == 0x2222u32
+    let .Some(fs) = marrow.sim_port_get(sim, k_fe_src) else { assert false; return }
+    let .Some(fd1) = marrow.sim_port_get(sim, k_fe_dst1) else { assert false; return }
+    let .Some(fd2) = marrow.sim_port_get(sim, k_fe_dst2) else { assert false; return }
+    assert fs.amount == 4_000i64 && fd1.amount == 5_000i64 && fd2.amount == 3_000i64
+    assert fs.amount + fd1.amount + fd2.amount == 12_000i64
+    assert fd1.resource_hash == h_fe_raw && fd2.resource_hash == h_fe_raw
+}

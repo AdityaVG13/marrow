@@ -40,6 +40,11 @@ pub const E2E_SHOT_MAX_RESP: u64 = 16_777_216u64
 /// Default BT.601 luma ceiling (`0..=255`) at or below which a pixel counts as dark.
 pub const E2E_DARK_LUMA_THRESHOLD: u32 = 8u32
 
+/// Maximum number of forbidden log patterns allowed on a scenario, `logs` step, or `logs_absent` check.
+pub const E2E_MAX_FORBID_PATTERNS: u64 = 128u64
+
+priv const E2E_LOG_EXCERPT_MAX: u64 = 512u64
+
 priv const E2E_USAGE: str = "usage: marrow e2e [--scenario <path.json> | --dir <dir>] [--control <control.json> | --gamedir <dir>] [--out-dir <dir>] [--dry-run | --validate] [--timeout-ms <u64>] [--json]"
 
 // ---------------------------------------------------------------------------
@@ -111,6 +116,8 @@ pub enum E2eStepKind {
     DiffPng,
     /// Asserts that the most recent screenshot contains at least one visible non-black pixel.
     PixelBoundsNonzero,
+    /// Asserts that `/logs` entries and raw response contain none of the forbidden log patterns.
+    LogsAbsent,
 }
 
 /// Optional luminance and non-blank thresholds applied to a captured screenshot.
@@ -168,6 +175,8 @@ pub struct E2eStep {
     pub use_scenario_crop: bool
     /// Maximum allowed normalized RGBA MAE (`0..=1`) for `DiffPng`.
     pub max_mae: f64
+    /// Optional forbidden log substrings for `Logs` steps, or required patterns for `LogsAbsent`.
+    pub forbid_patterns: Vec<str>
 }
 
 /// One validated E2E scenario document.
@@ -190,6 +199,8 @@ pub struct E2eScenario {
     pub max_mae_crop: f64
     /// Optional scenario-level timeout override in milliseconds (`0` uses CLI default).
     pub timeout_ms: u64
+    /// Optional scenario-wide forbidden log substrings checked on every `Logs` step.
+    pub forbidden_log_patterns: Vec<str>
 }
 
 /// Pixel luminance and dark-ratio summary computed from a decoded RGBA8 image.
@@ -258,6 +269,8 @@ priv struct E2eRunState {
     pub last_shot_png: Vec<u8>
     pub state_dirty: bool
     pub tree_dirty: bool
+    pub last_logs_json: str
+    pub logs_dirty: bool
     pub saved_shots: Vec<E2eSavedShot>
 }
 
@@ -280,6 +293,7 @@ pub fn e2e_step_kind_name(kind: E2eStepKind) -> str {
         .TreeHas => "tree_has",
         .DiffPng => "diff_png",
         .PixelBoundsNonzero => "pixel_bounds_nonzero",
+        .LogsAbsent => "logs_absent",
     }
 }
 
@@ -314,6 +328,7 @@ priv fn e2e_make_step(kind: E2eStepKind, is_assertion: bool, label: str) -> E2eS
         crop: .None,
         use_scenario_crop: false,
         max_mae: DEFAULT_DIFF_THRESHOLD,
+        forbid_patterns: Vec.new<str>(),
     }
 }
 
@@ -324,6 +339,8 @@ priv fn e2e_new_run_state() -> E2eRunState {
         last_shot_png: Vec.new<u8>(),
         state_dirty: true,
         tree_dirty: true,
+        last_logs_json: "",
+        logs_dirty: true,
         saved_shots: Vec.new<E2eSavedShot>(),
     }
 }
@@ -472,6 +489,63 @@ pub fn validate_e2e_cmd_text(text: str) -> Result<(), str> {
         i += 1u64
     }
     .Ok(())
+}
+
+priv fn e2e_validate_log_pattern(pat: str, ctx: str) -> Result<(), str> {
+    let raw: [u8] = pat
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Err("${ctx}: forbidden log pattern must be non-empty")
+    }
+    if n > E2E_MAX_CMD_BYTES {
+        return .Err("${ctx}: forbidden log pattern exceeds ${E2E_MAX_CMD_BYTES} bytes")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 {
+            return .Err("${ctx}: forbidden log pattern contains ASCII control byte ${c}")
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return .Err("${ctx}: forbidden log pattern contains C1 control byte")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn e2e_ends_with_ci(s: str, lower_suffix: str) -> bool {
+    let raw: [u8] = s
+    let slen: u64 = lower_suffix.len()
+    if raw.len() < slen {
+        return false
+    }
+    cli_ascii_eq_ci_bytes(raw[(raw.len() - slen)..], lower_suffix)
+}
+
+priv fn e2e_is_record_spec_filename(name: str) -> bool {
+    e2e_ends_with_ci(name, "_record.json")
+}
+
+priv fn e2e_merge_log_patterns(primary: [str], extra: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(primary.len() + extra.len())
+    let i: u64 = 0u64
+    while i < primary.len() {
+        let pat: str = primary[i].clone()
+        if !str_vec_contains(out, pat) {
+            out.push(move pat)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < extra.len() {
+        let pat: str = extra[j].clone()
+        if !str_vec_contains(out, pat) {
+            out.push(move pat)
+        }
+        j += 1u64
+    }
+    out
 }
 
 priv fn e2e_contains_dotdot(s: str) -> bool {
@@ -720,6 +794,62 @@ priv fn e2e_opt_str_field(obj: std.json.Cursor, key: str, ctx: str) -> Result<Op
         std.json.Bad { .. } => return .Err("${ctx}.${key}: invalid string"),
     }
     .Ok(.Some(move s))
+}
+
+priv fn e2e_parse_opt_forbid_patterns(obj: std.json.Cursor, key: str, ctx: str) -> Result<Vec<str>, str> {
+    let fo: Option<std.json.Cursor> = try {
+        obj.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading '${key}'"),
+    }
+    let .Some(fc) = fo else {
+        return .Ok(Vec.new<str>())
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed value for '${key}'"),
+    }
+    if k == .Null {
+        return .Ok(Vec.new<str>())
+    }
+    if k != .Array {
+        return .Err("${ctx}.${key}: expected array of non-empty strings")
+    }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = fc
+    while true {
+        let eo: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}: malformed element"),
+        }
+        let .Some(el) = eo else {
+            break
+        }
+        if out.len() >= E2E_MAX_FORBID_PATTERNS {
+            return .Err("${ctx}.${key}: exceeds limit of ${E2E_MAX_FORBID_PATTERNS} patterns")
+        }
+        let ek: std.json.Kind = try {
+            el.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}[${out.len()}]: malformed element kind"),
+        }
+        if ek != .Str {
+            return .Err("${ctx}.${key}[${out.len()}]: expected string")
+        }
+        let pat: str = try {
+            el.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.${key}[${out.len()}]: invalid string"),
+        }
+        match e2e_validate_log_pattern(pat, "${ctx}.${key}[${out.len()}]") {
+            .Ok(_) => (),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        out.push(move pat)
+    }
+    .Ok(move out)
 }
 
 priv fn e2e_opt_bool_field(obj: std.json.Cursor, key: str, ctx: str) -> Result<Option<bool>, str> {
@@ -1271,6 +1401,56 @@ priv fn e2e_parse_pixel_bounds_nonzero(obj: std.json.Cursor, is_assertion: bool,
     .Ok(move step)
 }
 
+priv fn e2e_parse_logs_absent(obj: std.json.Cursor, is_assertion: bool, ctx: str) -> Result<E2eStep, str> {
+    let pat_opt: Option<str> = match e2e_opt_str_field(obj, "pattern", ctx) {
+        .Ok(v) => move v,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let pats_field: Option<std.json.Cursor> = try {
+        obj.opt_field("patterns")?
+    } catch {
+        std.json.Bad { .. } => return .Err("${ctx}: malformed JSON reading 'patterns'"),
+    }
+    let has_patterns: bool = false
+    if pats_field is .Some(pc) {
+        let pk: std.json.Kind = try {
+            pc.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.patterns: malformed value"),
+        }
+        has_patterns = pk != .Null
+    }
+    let pats: Vec<str> = Vec.new<str>()
+    if pat_opt is .Some(pat) {
+        if has_patterns {
+            return .Err("${ctx}: logs_absent cannot specify both 'pattern' and 'patterns'")
+        }
+        match e2e_validate_log_pattern(pat, "${ctx}.pattern") {
+            .Ok(_) => (),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        pats.push(move pat)
+    } else if has_patterns {
+        pats = match e2e_parse_opt_forbid_patterns(obj, "patterns", ctx) {
+            .Ok(ps) => move ps,
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        if pats.len() == 0u64 {
+            return .Err("${ctx}.patterns: must contain at least one pattern")
+        }
+    } else {
+        return .Err("${ctx}: logs_absent requires non-empty string 'pattern' or non-empty array 'patterns'")
+    }
+    let label: str = if pats.len() == 1u64 {
+        "logs_absent ${pats[0u64]}"
+    } else {
+        "logs_absent (${pats.len()} patterns)"
+    }
+    let step: E2eStep = e2e_make_step(.LogsAbsent, is_assertion, label)
+    step.forbid_patterns = move pats
+    .Ok(move step)
+}
+
 priv fn e2e_parse_assertion(
     obj: std.json.Cursor,
     default_golden: str,
@@ -1299,6 +1479,8 @@ priv fn e2e_parse_assertion(
         e2e_parse_diff_png(obj, true, default_golden, def_full, def_crop, ctx)
     } else if kind_str == "pixel_bounds_nonzero" {
         e2e_parse_pixel_bounds_nonzero(obj, true, ctx)
+    } else if kind_str == "logs_absent" {
+        e2e_parse_logs_absent(obj, true, ctx)
     } else {
         .Err("${ctx}: unsupported assertion type '${kind_str}'")
     }
@@ -1371,10 +1553,15 @@ priv fn e2e_parse_http_step(
         return .Ok(move step)
     }
     if method == "GET" && route == "/logs" {
+        let forbid_patterns: Vec<str> = match e2e_parse_opt_forbid_patterns(obj, "forbid_patterns", ctx) {
+            .Ok(ps) => move ps,
+            .Err(msg) => return .Err(msg.clone()),
+        }
         let step: E2eStep = e2e_make_step(.Logs, false, "GET ${path}")
         step.method = "GET"
         step.path = move path
         step.timeout_ms = timeout_ms
+        step.forbid_patterns = move forbid_patterns
         return .Ok(move step)
     }
     if method == "GET" && route == "/screenshot" {
@@ -1604,10 +1791,15 @@ priv fn e2e_parse_step(
             },
             .Err(msg) => return .Err(msg.clone()),
         }
+        let forbid_patterns: Vec<str> = match e2e_parse_opt_forbid_patterns(obj, "forbid_patterns", ctx) {
+            .Ok(ps) => move ps,
+            .Err(msg) => return .Err(msg.clone()),
+        }
         let step: E2eStep = e2e_make_step(.Logs, false, "GET ${path}")
         step.method = "GET"
         step.path = move path
         step.timeout_ms = timeout_ms
+        step.forbid_patterns = move forbid_patterns
         return .Ok(move step)
     }
     if kind_str == "screenshot" {
@@ -1836,6 +2028,9 @@ priv fn e2e_parse_step(
     if kind_str == "pixel_bounds_nonzero" {
         return e2e_parse_pixel_bounds_nonzero(obj, false, ctx)
     }
+    if kind_str == "logs_absent" {
+        return e2e_parse_logs_absent(obj, false, ctx)
+    }
     .Err("${ctx}: unsupported step type '${kind_str}'")
 }
 
@@ -1961,6 +2156,10 @@ priv fn e2e_parse_scenario_cursor(
         .Ok(v) => v,
         .Err(msg) => return .Err(msg.clone()),
     }
+    let forbidden_log_patterns: Vec<str> = match e2e_parse_opt_forbid_patterns(obj, "forbidden_log_patterns", sctx) {
+        .Ok(ps) => move ps,
+        .Err(msg) => return .Err(msg.clone()),
+    }
 
     // Required non-empty `steps` array.
     let so: Option<std.json.Cursor> = try {
@@ -2063,6 +2262,7 @@ priv fn e2e_parse_scenario_cursor(
         max_mae_full: max_mae_full,
         max_mae_crop: max_mae_crop,
         timeout_ms: timeout_ms,
+        forbidden_log_patterns: move forbidden_log_patterns,
     })
 }
 
@@ -2563,6 +2763,209 @@ pub fn eval_e2e_tree_has(tree_json: str, want: E2eTreeMatcher) -> Result<str, st
     }
 }
 
+priv fn e2e_find_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return .Some(0u64)
+    }
+    if nlen > hlen {
+        return .None
+    }
+    let limit: u64 = hlen - nlen
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < nlen {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn e2e_format_log_excerpt(text: str, pat: str) -> str {
+    let raw: [u8] = text
+    let pbytes: [u8] = pat
+    let n: u64 = raw.len()
+    let line_start: u64 = 0u64
+    let line_end: u64 = n
+    let hit_pos: u64 = 0u64
+    if e2e_find_subslice(raw, pbytes) is .Some(pos) {
+        hit_pos = pos
+        let ls: u64 = pos
+        while ls > 0u64 && raw[ls - 1u64] != '\n' {
+            ls -= 1u64
+        }
+        let le: u64 = pos + pbytes.len()
+        while le < n && raw[le] != '\n' {
+            le += 1u64
+        }
+        if le > ls && raw[le - 1u64] == '\r' {
+            le -= 1u64
+        }
+        line_start = ls
+        line_end = le
+    }
+    let start: u64 = line_start
+    let end: u64 = line_end
+    if end - start > E2E_LOG_EXCERPT_MAX {
+        let want_start: u64 = if hit_pos > line_start + 96u64 { hit_pos - 96u64 } else { line_start }
+        let want_end: u64 = want_start + E2E_LOG_EXCERPT_MAX
+        if want_end > line_end {
+            want_end = line_end
+        }
+        let pat_end: u64 = hit_pos + pbytes.len()
+        if pat_end > want_end && pat_end <= line_end {
+            want_end = pat_end
+        }
+        while want_start > line_start && (raw[want_start] & 0xC0u8) == 0x80u8 {
+            want_start -= 1u64
+        }
+        while want_end < line_end && (raw[want_end] & 0xC0u8) == 0x80u8 {
+            want_end += 1u64
+        }
+        start = want_start
+        end = want_end
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((end - start) + 8u64)
+    if start > line_start {
+        out.push_str("...")
+    }
+    let i: u64 = start
+    while i < end {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    if end < line_end {
+        out.push_str("...")
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn e2e_format_log_match_err(pat: str, seq: u64, mod_id: str, field: str, text: str) -> str {
+    let excerpt: str = e2e_format_log_excerpt(text, pat)
+    if mod_id.len() > 0u64 {
+        "forbidden log pattern '${pat}' matched entry seq=${seq} mod=${mod_id} ${field}: ${excerpt}"
+    } else {
+        "forbidden log pattern '${pat}' matched entry seq=${seq} ${field}: ${excerpt}"
+    }
+}
+
+/// Checks a raw `/logs` JSON response against `patterns`, inspecting each decoded entry's
+/// `msg` and `trap_msg` fields first and then the raw response body.
+/// Returns `.Err` naming the exact matched pattern and offending log line on the first hit.
+pub fn eval_e2e_logs_absent(logs_json: str, patterns: [str]) -> Result<str, str> {
+    if logs_json.len() == 0u64 {
+        return .Err("no /logs response captured")
+    }
+    if !e2e_is_valid_json_object(logs_json) {
+        return .Err("/logs response is not a valid JSON object")
+    }
+    let vi: u64 = 0u64
+    while vi < patterns.len() {
+        match e2e_validate_log_pattern(patterns[vi], "patterns[${vi}]") {
+            .Ok(_) => (),
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        vi += 1u64
+    }
+    if patterns.len() == 0u64 {
+        return .Ok("logs clean (0 patterns checked)")
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(logs_json)
+    let eo: Option<std.json.Cursor> = try {
+        root.opt_field("entries")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON reading /logs.entries"),
+    }
+    let entry_count: u64 = 0u64
+    if eo is .Some(entries_cur) {
+        let ek: std.json.Kind = try {
+            entries_cur.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed /logs.entries"),
+        }
+        if ek != .Null {
+            if ek != .Array {
+                return .Err("/logs.entries is not an array")
+            }
+            let it: std.json.Cursor = entries_cur
+            while true {
+                let no: Option<std.json.Cursor> = try {
+                    it.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed entry in /logs.entries"),
+                }
+                let .Some(nc) = no else {
+                    break
+                }
+                let is_obj: bool = try {
+                    nc.kind()? == .Object
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+                if is_obj {
+                    let seq: u64 = match e2e_opt_u64_field(nc, "seq", "/logs.entry") {
+                        .Ok(.Some(v)) => v,
+                        .Ok(.None) => entry_count,
+                        .Err(_) => entry_count,
+                    }
+                    let mod_id: str = match e2e_opt_str_field(nc, "mod_id", "/logs.entry") {
+                        .Ok(.Some(s)) => s.clone(),
+                        .Ok(.None) => "",
+                        .Err(msg) => return .Err(msg.clone()),
+                    }
+                    let msg_txt: str = match e2e_opt_str_field(nc, "msg", "/logs.entry") {
+                        .Ok(.Some(s)) => s.clone(),
+                        .Ok(.None) => "",
+                        .Err(msg) => return .Err(msg.clone()),
+                    }
+                    let trap_txt: str = match e2e_opt_str_field(nc, "trap_msg", "/logs.entry") {
+                        .Ok(.Some(s)) => s.clone(),
+                        .Ok(.None) => "",
+                        .Err(msg) => return .Err(msg.clone()),
+                    }
+                    let pi: u64 = 0u64
+                    while pi < patterns.len() {
+                        let pat: str = patterns[pi].clone()
+                        if msg_txt.len() > 0u64 && msg_txt.contains(pat) {
+                            return .Err(e2e_format_log_match_err(pat, seq, mod_id, "msg", msg_txt))
+                        }
+                        if trap_txt.len() > 0u64 && trap_txt.contains(pat) {
+                            return .Err(e2e_format_log_match_err(pat, seq, mod_id, "trap_msg", trap_txt))
+                        }
+                        pi += 1u64
+                    }
+                }
+                entry_count += 1u64
+            }
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < patterns.len() {
+        let pat: str = patterns[ri].clone()
+        if logs_json.contains(pat) {
+            return .Err("forbidden log pattern '${pat}' matched raw /logs response: ${e2e_format_log_excerpt(logs_json, pat)}")
+        }
+        ri += 1u64
+    }
+    .Ok("logs clean (${entry_count} entries, ${patterns.len()} patterns checked)")
+}
+
 priv fn e2e_check_screenshot_pixels(
     raw: [u8],
     checks: E2eScreenshotChecks,
@@ -2883,6 +3286,32 @@ priv fn e2e_ensure_tree(
     }
 }
 
+priv fn e2e_ensure_logs(
+    ctrl: ControlInfo,
+    timeout_ms: u32,
+    force_if_dirty: bool,
+    mut st: E2eRunState,
+) -> Result<(), str> needs { sys.SysC } {
+    if st.last_logs_json.len() > 0u64 && (!force_if_dirty || !st.logs_dirty) {
+        return .Ok(())
+    }
+    match http_local_request(ctrl.port, ctrl.token, "GET", "/logs?since=0", "", E2E_TEXT_MAX_RESP, timeout_ms) {
+        .Err(msg) => .Err("auto-fetch GET /logs?since=0 failed: ${msg}"),
+        .Ok(resp) => {
+            if resp.status != 200u32 {
+                return .Err("auto-fetch GET /logs?since=0 returned HTTP ${resp.status}")
+            }
+            let body: str = slice_to_str_lossy(resp.body.view_of())
+            if !e2e_is_valid_json_object(body) {
+                return .Err("auto-fetch GET /logs?since=0 returned invalid JSON")
+            }
+            st.last_logs_json = move body
+            st.logs_dirty = false
+            .Ok(())
+        },
+    }
+}
+
 priv fn e2e_exec_one_step(
     sc: E2eScenario,
     step: E2eStep,
@@ -2951,6 +3380,7 @@ priv fn e2e_exec_one_step(
                     status = resp.status
                     st.state_dirty = true
                     st.tree_dirty = true
+                    st.logs_dirty = true
                     if resp.status == 200u32 {
                         ok = true
                         detail = "200 ok"
@@ -2966,6 +3396,7 @@ priv fn e2e_exec_one_step(
                 .Ok(resp) => {
                     status = resp.status
                     st.state_dirty = true
+                    st.logs_dirty = true
                     if resp.status == 200u32 {
                         ok = true
                         detail = "200 ok"
@@ -2982,6 +3413,7 @@ priv fn e2e_exec_one_step(
                     status = resp.status
                     st.state_dirty = true
                     st.tree_dirty = true
+                    st.logs_dirty = true
                     if resp.status == 200u32 {
                         ok = true
                         detail = "200 ok"
@@ -3044,8 +3476,29 @@ priv fn e2e_exec_one_step(
                         if !e2e_is_valid_json_object(body) {
                             detail = "response is not a valid JSON object"
                         } else {
-                            ok = true
-                            detail = "200 ok (${body.len()} B)"
+                            let nbytes: u64 = body.len()
+                            let merged: Vec<str> = e2e_merge_log_patterns(
+                                step.forbid_patterns.view_of(),
+                                sc.forbidden_log_patterns.view_of(),
+                            )
+                            let check_res: Result<str, str> = if merged.len() > 0u64 {
+                                eval_e2e_logs_absent(body, merged.view_of())
+                            } else {
+                                .Ok("")
+                            }
+                            st.last_logs_json = move body
+                            st.logs_dirty = false
+                            match check_res {
+                                .Ok(summary) => {
+                                    ok = true
+                                    detail = if summary.len() > 0u64 {
+                                        "200 ok (${nbytes} B; ${summary})"
+                                    } else {
+                                        "200 ok (${nbytes} B)"
+                                    }
+                                },
+                                .Err(msg) => { detail = msg.clone() },
+                            }
                         }
                     }
                 },
@@ -3184,6 +3637,18 @@ priv fn e2e_exec_one_step(
                     },
                     .Err(msg) => { detail = msg.clone() },
                 }
+            }
+        },
+        .LogsAbsent => {
+            match e2e_ensure_logs(ctrl, timeout_ms, step.is_assertion, mut st) {
+                .Err(msg) => { detail = msg.clone() },
+                .Ok(_) => match eval_e2e_logs_absent(st.last_logs_json, step.forbid_patterns.view_of()) {
+                    .Ok(msg) => {
+                        ok = true
+                        detail = msg.clone()
+                    },
+                    .Err(msg) => { detail = msg.clone() },
+                },
             }
         },
     }
@@ -3420,7 +3885,7 @@ priv fn e2e_collect_dir_json_files(dir: str) -> Result<Vec<str>, str> needs { st
     let i: u64 = 0u64
     while i < names.len() {
         let nm: str = names[i].clone()
-        if nm.ends_with(".json") && !nm.starts_with(".") {
+        if nm.ends_with(".json") && !nm.starts_with(".") && !e2e_is_record_spec_filename(nm) {
             let full: str = pjoin(dir, nm)
             if !fs_is_dir(full) {
                 out.push(move full)
@@ -3950,6 +4415,205 @@ test "cli_e2e_validate_cmd_and_control_lookup" {
             let missing_ctl: str = pjoin(base, "missing_control.json")
             assert cmd_e2e(["e2e", "--scenario", ok_path, "--control", missing_ctl, "--json"]) == 1i32
             let _ = e2e_test_take(cap)
+        }
+    }
+}
+
+test "cli_e2e_forbidden_log_patterns_and_record_skip" {
+    // Parse root forbidden_log_patterns, step forbid_patterns (HTTP + shorthand), and logs_absent.
+    let doc: str = """
+    {
+      "id": "font_log_check",
+      "mc_versions": ["1.21.1", "26.1.2"],
+      "forbidden_log_patterns": ["MC_FONT_NOT_LOADED", "MC_FONT_MISSING"],
+      "steps": [
+        {"method": "GET", "path": "/logs?since=0", "forbid_patterns": ["MC_FONT_NOT_LOADED", "EXTRA_STEP_ERR"]},
+        {"type": "logs", "since": 4, "forbid_patterns": ["SHORT_ERR"]},
+        {"type": "logs_absent", "pattern": "INLINE_ERR"},
+        {"type": "logs", "forbid_patterns": []},
+        {"type": "logs", "forbid_patterns": null}
+      ],
+      "assertions": [
+        {"type": "logs_absent", "pattern": "MC_FONT_NOT_LOADED"},
+        {"type": "logs_absent", "patterns": ["VerifyError", "SVC_ERR_UNKNOWN_OP"]}
+      ]
+    }
+    """
+    match parse_e2e_scenario_json(doc) {
+        .Ok(sc) => {
+            assert sc.forbidden_log_patterns.len() == 2u64
+            assert sc.forbidden_log_patterns[0u64] == "MC_FONT_NOT_LOADED"
+            assert sc.forbidden_log_patterns[1u64] == "MC_FONT_MISSING"
+            assert sc.steps[0u64].kind == .Logs
+            assert sc.steps[0u64].forbid_patterns.len() == 2u64
+            assert sc.steps[1u64].kind == .Logs
+            assert sc.steps[1u64].forbid_patterns.len() == 1u64
+            assert sc.steps[1u64].forbid_patterns[0u64] == "SHORT_ERR"
+            assert sc.steps[2u64].kind == .LogsAbsent
+            assert !sc.steps[2u64].is_assertion
+            assert sc.steps[2u64].forbid_patterns.len() == 1u64
+            assert sc.steps[3u64].forbid_patterns.len() == 0u64
+            assert sc.steps[4u64].forbid_patterns.len() == 0u64
+            assert sc.assertions[0u64].kind == .LogsAbsent
+            assert sc.assertions[0u64].is_assertion
+            assert sc.assertions[0u64].forbid_patterns[0u64] == "MC_FONT_NOT_LOADED"
+            assert sc.assertions[1u64].kind == .LogsAbsent
+            assert sc.assertions[1u64].forbid_patterns.len() == 2u64
+            assert e2e_step_kind_name(.LogsAbsent) == "logs_absent"
+
+            // Merge deduplicates while preserving step-first order.
+            let merged: Vec<str> = e2e_merge_log_patterns(
+                sc.steps[0u64].forbid_patterns.view_of(),
+                sc.forbidden_log_patterns.view_of(),
+            )
+            assert merged.len() == 3u64
+            assert merged[0u64] == "MC_FONT_NOT_LOADED"
+            assert merged[1u64] == "EXTRA_STEP_ERR"
+            assert merged[2u64] == "MC_FONT_MISSING"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Reject empty strings, non-strings, non-arrays, and ASCII/C1 control bytes.
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"forbidden_log_patterns\":[\"\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"forbidden_log_patterns\":[123],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"forbidden_log_patterns\":\"nope\",\"steps\":[{\"type\":\"logs\"}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"method\":\"GET\",\"path\":\"/logs\",\"forbid_patterns\":[\"bad\\nline\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"bad\\tcol\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"bad\\u0000nul\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"bad\\u001besc\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"bad\\u007fdel\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\",\"forbid_patterns\":[\"bad\\u0085c1\"]}],\"assertions\":[]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[{\"type\":\"logs_absent\"}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[{\"type\":\"logs_absent\",\"pattern\":\"\"}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[{\"type\":\"logs_absent\",\"patterns\":[]}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[{\"type\":\"logs_absent\",\"pattern\":\"A\",\"patterns\":[\"B\"]}]}") is .Err
+    assert parse_e2e_scenario_json("{\"id\":\"a\",\"mc_versions\":[\"26.1.2\"],\"steps\":[{\"type\":\"logs\"}],\"assertions\":[{\"type\":\"logs_absent\",\"pattern\":\"bad\\rcr\"}]}") is .Err
+
+    // Evaluate clean and matching GET /logs payloads.
+    let clean_logs: str = "{\"next_seq\":2,\"entries\":[{\"seq\":0,\"level\":1,\"mod_id\":\"vitals\",\"msg\":\"HUD ready\",\"trap_msg\":\"\"},{\"seq\":1,\"level\":1,\"mod_id\":\"host\",\"msg\":\"Mojangles font atlas uploaded\",\"trap_msg\":\"\"}]}"
+    let pats: Vec<str> = Vec.new<str>()
+    pats.push("MC_FONT_NOT_LOADED")
+    pats.push("MC_FONT_MISSING")
+    match eval_e2e_logs_absent(clean_logs, pats.view_of()) {
+        .Ok(summary) => {
+            assert summary.contains("2 entries")
+            assert summary.contains("2 patterns")
+        },
+        .Err(_) => assert false,
+    }
+    assert eval_e2e_logs_absent(clean_logs, []) is .Ok
+    assert eval_e2e_logs_absent("", pats.view_of()) is .Err
+    assert eval_e2e_logs_absent("not json", pats.view_of()) is .Err
+    assert eval_e2e_logs_absent("{\"entries\":\"bad\"}", pats.view_of()) is .Err
+    assert eval_e2e_logs_absent(clean_logs, [""]) is .Err
+
+    // Match in entry msg (including multi-line msg extracting the offending line).
+    let bad_msg_logs: str = "{\"next_seq\":3,\"entries\":[{\"seq\":7,\"level\":2,\"mod_id\":\"runtime\",\"msg\":\"boot line\\nMC_FONT_NOT_LOADED: ascii.png missing from pack\\ntrail line\",\"trap_msg\":\"\"}]}"
+    match eval_e2e_logs_absent(bad_msg_logs, pats.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err_msg) => {
+            assert err_msg.contains("MC_FONT_NOT_LOADED")
+            assert err_msg.contains("seq=7")
+            assert err_msg.contains("mod=runtime")
+            assert err_msg.contains("msg:")
+            assert err_msg.contains("MC_FONT_NOT_LOADED: ascii.png missing from pack")
+            assert !err_msg.contains("boot line")
+        },
+    }
+
+    // Match in JSON-escaped entry msg.
+    let esc_logs: str = "{\"next_seq\":1,\"entries\":[{\"seq\":2,\"level\":2,\"mod_id\":\"runtime\",\"msg\":\"MC_FONT_NOT_\\u004cOADED escaped\",\"trap_msg\":\"\"}]}"
+    match eval_e2e_logs_absent(esc_logs, ["MC_FONT_NOT_LOADED"]) {
+        .Ok(_) => assert false,
+        .Err(err_msg) => {
+            assert err_msg.contains("MC_FONT_NOT_LOADED")
+            assert err_msg.contains("MC_FONT_NOT_LOADED escaped")
+        },
+    }
+
+    // Match in entry trap_msg.
+    let bad_trap_logs: str = "{\"next_seq\":4,\"entries\":[{\"seq\":9,\"level\":2,\"mod_id\":\"vitals\",\"msg\":\"mod trap\",\"trap_msg\":\"trap: MC_FONT_MISSING at glyph 65\"}]}"
+    match eval_e2e_logs_absent(bad_trap_logs, pats.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err_msg) => {
+            assert err_msg.contains("MC_FONT_MISSING")
+            assert err_msg.contains("seq=9")
+            assert err_msg.contains("trap_msg:")
+            assert err_msg.contains("trap: MC_FONT_MISSING at glyph 65")
+        },
+    }
+
+    // Match in raw response body when not inside entry msg/trap_msg.
+    let bad_raw_logs: str = "{\"next_seq\":5,\"warning\":\"MC_FONT_NOT_LOADED raw banner\",\"entries\":[]}"
+    match eval_e2e_logs_absent(bad_raw_logs, ["MC_FONT_NOT_LOADED"]) {
+        .Ok(_) => assert false,
+        .Err(err_msg) => {
+            assert err_msg.contains("MC_FONT_NOT_LOADED")
+            assert err_msg.contains("raw /logs response")
+        },
+    }
+
+    // Case-insensitive *_record.json filename predicate.
+    assert e2e_is_record_spec_filename("stoneworks_factory_record.json")
+    assert e2e_is_record_spec_filename("SHADER_RECORD.JSON")
+    assert e2e_is_record_spec_filename("Mix_Record.json")
+    assert !e2e_is_record_spec_filename("record.json")
+    assert !e2e_is_record_spec_filename("font_and_hud_verify.json")
+    assert !e2e_is_record_spec_filename("foo_record.json.bak")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, sys.SysC } {
+        // Strict-wiring self-check.
+        if fs_read_text("cli/cmd_e2e.blood") is .Some(self_src) {
+            let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+            scan_strict_wiring_blood("cli/cmd_e2e.blood", self_src, mut vs)
+            assert vs.len() == 0u64
+        }
+
+        // Parse real font_and_hud_verify.json when run from repo root.
+        if fs_read_text("tests/e2e/scenarios/font_and_hud_verify.json") is .Some(fh_src) {
+            match parse_e2e_scenario_json(fh_src) {
+                .Ok(fh_sc) => {
+                    assert fh_sc.id == "font_and_hud_verify"
+                    assert fh_sc.forbidden_log_patterns.len() == 2u64
+                },
+                .Err(_) => assert false,
+            }
+        }
+
+        // Directory scan skips *_record.json (case-insensitive); explicit --scenario still validates it.
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-e2e-logs-unit")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+        assert fs_mkdir_all(base)
+        let ok_file: str = pjoin(base, "01_font.json")
+        let rec_lo: str = pjoin(base, "a_record.json")
+        let rec_up: str = pjoin(base, "B_RECORD.json")
+        let rec_mix: str = pjoin(base, "C_Record.json")
+        assert fs_write_text(ok_file, doc)
+        assert fs_write_text(rec_lo, "{\"title\":\"record spec\",\"fps\":30,\"steps\":[]}")
+        assert fs_write_text(rec_up, "{\"title\":\"record spec\",\"fps\":30,\"steps\":[]}")
+        assert fs_write_text(rec_mix, "{\"title\":\"record spec\",\"fps\":30,\"steps\":[]}")
+        match e2e_collect_dir_json_files(base) {
+            .Ok(found) => {
+                assert found.len() == 1u64
+                assert found[0u64].ends_with("01_font.json")
+            },
+            .Err(_) => assert false,
+        }
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        provide { E2eCaptureStdio(cap) } {
+            let rc_dir: i32 = cmd_e2e(["e2e", "--dir", base.clone(), "--validate", "--json"])
+            let out_dir: str = e2e_test_take(cap)
+            assert rc_dir == 0i32
+            assert out_dir.contains("\"total_scenarios\":1")
+
+            let rc_rec: i32 = cmd_e2e(["e2e", "--scenario", rec_lo, "--validate", "--json"])
+            let _ = e2e_test_take(cap)
+            assert rc_rec == 2i32
         }
     }
 }

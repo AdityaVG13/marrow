@@ -996,7 +996,620 @@ priv fn lhk_redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) needs { ma
     marrow.WorldWrite.mark_section_dirty(dim, lhk_chunk_coord(x), lhk_chunk_coord(y), lhk_chunk_coord(z))
 }
 
-priv layer LaserWorldV2: marrow.World needs {
+priv const LHK_PORT_HASH_INLINE_CAP: u64 = 128u64
+priv const LHK_PORT_ALL_DOMAINS_MASK: u8 = 0x0Fu8
+
+@derive(Copy, Eq)
+priv struct LhkPortHashEntry {
+    pub key_bits: u64,
+    pub resource_hash: u64,
+}
+
+@derive(Copy, Eq)
+priv struct LhkPendingPortExtract {
+    pub active: bool,
+    pub dim: i32,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub orig_face: u8,
+    pub resolved_face: u8,
+    pub domain: u8,
+    pub key_bits: u64,
+    pub resource_hash: u64,
+    pub meta_id: u32,
+    pub remaining: i64,
+}
+
+priv struct LhkPortCtx {
+    pub pending: LhkPendingPortExtract,
+    pub hash_len: u64,
+    pub hash_inline: [LhkPortHashEntry; 128],
+    pub hash_overflow: Vec<LhkPortHashEntry>,
+}
+
+priv fn lhk_empty_pending_extract() -> LhkPendingPortExtract {
+    LhkPendingPortExtract {
+        active: false,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        orig_face: mesh.FACE_NONE,
+        resolved_face: mesh.FACE_NONE,
+        domain: marrow.PORT_DOMAIN_ITEM,
+        key_bits: 0u64,
+        resource_hash: 0u64,
+        meta_id: 0u32,
+        remaining: 0i64,
+    }
+}
+
+priv fn LhkPortCtx.new() -> LhkPortCtx {
+    LhkPortCtx {
+        pending: lhk_empty_pending_extract(),
+        hash_len: 0u64,
+        hash_inline: [LhkPortHashEntry { key_bits: 0u64, resource_hash: 0u64 }; 128],
+        hash_overflow: Vec.new<LhkPortHashEntry>(),
+    }
+}
+
+priv fn lhk_clamp_neg_i64(v: i64) -> i64 {
+    let i64_min: i64 = -resource.I64_MAX - 1i64
+    if v <= i64_min { resource.I64_MAX } else { -v }
+}
+
+priv fn lhk_clamp_nonneg_le(v: i64, limit: i64) -> i64 {
+    if v <= 0i64 {
+        0i64
+    } else if v < limit {
+        v
+    } else {
+        limit
+    }
+}
+
+priv fn lhk_step_i32_checked(v: i32, delta: i32) -> Option<i32> {
+    let i32_max: i32 = 2147483647i32
+    let i32_min: i32 = -2147483647i32 - 1i32
+    if delta > 0i32 && v > i32_max - delta {
+        return .None
+    }
+    if delta < 0i32 && v < i32_min - delta {
+        return .None
+    }
+    .Some(v + delta)
+}
+
+priv fn lhk_resource_kind_to_port_domain(kind: resource.ResourceKind) -> Option<u8> {
+    match kind {
+        .Item => .Some(marrow.PORT_DOMAIN_ITEM),
+        .Fluid => .Some(marrow.PORT_DOMAIN_FLUID),
+        .Energy => .Some(marrow.PORT_DOMAIN_ENERGY),
+        .Chemical => .Some(marrow.PORT_DOMAIN_CHEMICAL),
+        _ => .None,
+    }
+}
+
+priv fn lhk_port_domain_to_resource_kind(domain: u8) -> Option<resource.ResourceKind> {
+    if domain == marrow.PORT_DOMAIN_ITEM {
+        .Some(.Item)
+    } else if domain == marrow.PORT_DOMAIN_FLUID {
+        .Some(.Fluid)
+    } else if domain == marrow.PORT_DOMAIN_ENERGY {
+        .Some(.Energy)
+    } else if domain == marrow.PORT_DOMAIN_CHEMICAL {
+        .Some(.Chemical)
+    } else {
+        .None
+    }
+}
+
+priv fn lhk_query_port_endpoint(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+) -> marrow.PortView needs { marrow.WorldRead } {
+    if face >= prim.FACE_COUNT {
+        return marrow.port_view_empty()
+    }
+    let .Some(qx) = lhk_step_i32_checked(x, graph.dir_dx(face)) else {
+        return marrow.port_view_empty()
+    }
+    let .Some(qy) = lhk_step_i32_checked(y, graph.dir_dy(face)) else {
+        return marrow.port_view_empty()
+    }
+    let .Some(qz) = lhk_step_i32_checked(z, graph.dir_dz(face)) else {
+        return marrow.port_view_empty()
+    }
+    marrow.WorldRead.port_query_neighbor(dim, qx, qy, qz, mesh.face_opposite(face), domain)
+}
+
+priv fn lhk_port_hash_is_packed_key(kind_u8: u8, resource_hash: u64, meta_id: u32) -> bool {
+    let raw: resource.ResourceKey = resource.key_from_bits(resource_hash)
+    let raw_meta: u32 = resource.key_meta_hash(raw)
+    resource.key_kind_raw(raw) == kind_u8
+        && resource.key_id(raw) != 0u32
+        && (raw_meta == 0u32 || raw_meta == meta_id)
+}
+
+priv fn lhk_port_view_to_resource_key(domain: u8, pv: marrow.PortView) -> Option<resource.ResourceKey> {
+    if !pv.present || pv.amount <= 0i64 || pv.resource_hash == 0u64 {
+        return .None
+    }
+    let .Some(kind) = lhk_port_domain_to_resource_kind(domain) else {
+        return .None
+    }
+    let kind_u8: u8 = resource.kind_to_u8(kind)
+    if lhk_port_hash_is_packed_key(kind_u8, pv.resource_hash, pv.meta_id) {
+        return .Some(resource.key_with_meta(resource.key_from_bits(pv.resource_hash), pv.meta_id))
+    }
+    let id28: u32 = content.canonical_fold_id28(pv.resource_hash)
+    .Some(resource.key_new(kind, id28, pv.meta_id))
+}
+
+priv fn lhk_port_hash_matches_key(
+    kind_u8: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    key: resource.ResourceKey,
+) -> bool {
+    if resource_hash == 0u64 || meta_id != resource.key_meta_hash(key) {
+        return false
+    }
+    let key_id28: u32 = resource.key_id(key)
+    if lhk_port_hash_is_packed_key(kind_u8, resource_hash, meta_id) {
+        resource.key_id(resource.key_from_bits(resource_hash)) == key_id28
+    } else {
+        content.canonical_fold_id28(resource_hash) == key_id28
+    }
+}
+
+priv fn lhk_port_ctx_record_hash(pctx_h: u64, key_bits: u64, resource_hash: u64) {
+    if pctx_h == 0u64 || resource_hash == 0u64 {
+        return
+    }
+    let base_bits: u64 = resource.key_base(resource.key_from_bits(key_bits)).bits
+    if resource_hash == base_bits {
+        return
+    }
+    match std.hot.try_box_claim<LhkPortCtx>(pctx_h) {
+        .Claimed { value } => {
+            let ctx: LhkPortCtx = move value
+            let updated: bool = false
+            let i: u64 = 0u64
+            while i < ctx.hash_len {
+                if ctx.hash_inline[i].key_bits == key_bits {
+                    ctx.hash_inline[i].resource_hash = resource_hash
+                    updated = true
+                    break
+                }
+                i += 1u64
+            }
+            if !updated {
+                let oi: u64 = 0u64
+                while oi < ctx.hash_overflow.len() {
+                    if ctx.hash_overflow[oi].key_bits == key_bits {
+                        ctx.hash_overflow[oi].resource_hash = resource_hash
+                        updated = true
+                        break
+                    }
+                    oi += 1u64
+                }
+            }
+            if !updated {
+                let entry: LhkPortHashEntry = LhkPortHashEntry {
+                    key_bits: key_bits,
+                    resource_hash: resource_hash,
+                }
+                if ctx.hash_len < LHK_PORT_HASH_INLINE_CAP {
+                    ctx.hash_inline[ctx.hash_len] = entry
+                    ctx.hash_len += 1u64
+                } else {
+                    ctx.hash_overflow.push(entry)
+                }
+            }
+            let _: Option<LhkPortCtx> = std.hot.try_box_put<LhkPortCtx>(pctx_h, move ctx)
+        }
+        .Busy => {}
+        .Invalid => {}
+    }
+}
+
+priv fn lhk_port_ctx_lookup_hash(pctx_h: u64, key_bits: u64) -> Option<u64> {
+    if pctx_h == 0u64 {
+        return .None
+    }
+    match std.hot.try_box_claim<LhkPortCtx>(pctx_h) {
+        .Claimed { value } => {
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < value.hash_len {
+                if value.hash_inline[i].key_bits == key_bits {
+                    found = .Some(value.hash_inline[i].resource_hash)
+                    break
+                }
+                i += 1u64
+            }
+            if found.is_none() {
+                let oi: u64 = 0u64
+                while oi < value.hash_overflow.len() {
+                    if value.hash_overflow[oi].key_bits == key_bits {
+                        found = .Some(value.hash_overflow[oi].resource_hash)
+                        break
+                    }
+                    oi += 1u64
+                }
+            }
+            let _: Option<LhkPortCtx> = std.hot.try_box_put<LhkPortCtx>(pctx_h, move value)
+            found
+        }
+        .Busy => .None,
+        .Invalid => .None,
+    }
+}
+
+priv fn lhk_port_resolve_hash(
+    pctx_h: u64,
+    kind_u8: u8,
+    pv: marrow.PortView,
+    key: resource.ResourceKey,
+) -> u64 {
+    if lhk_port_ctx_lookup_hash(pctx_h, key.bits) is .Some(h) {
+        return h
+    }
+    if pv.present && pv.resource_hash != 0u64 && lhk_port_hash_matches_key(kind_u8, pv.resource_hash, pv.meta_id, key) {
+        return pv.resource_hash
+    }
+    let base: u64 = resource.key_base(key).bits
+    if base != 0u64 { base } else { key.bits }
+}
+
+priv fn lhk_port_ctx_take_pending(pctx_h: u64) -> LhkPendingPortExtract {
+    let empty: LhkPendingPortExtract = lhk_empty_pending_extract()
+    if pctx_h == 0u64 {
+        return empty
+    }
+    match std.hot.try_box_claim<LhkPortCtx>(pctx_h) {
+        .Claimed { value } => {
+            let ctx: LhkPortCtx = move value
+            let out: LhkPendingPortExtract = ctx.pending
+            ctx.pending = empty
+            let _: Option<LhkPortCtx> = std.hot.try_box_put<LhkPortCtx>(pctx_h, move ctx)
+            out
+        }
+        .Busy => empty,
+        .Invalid => empty,
+    }
+}
+
+priv fn lhk_port_ctx_set_pending(pctx_h: u64, pend: LhkPendingPortExtract) -> bool {
+    if pctx_h == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<LhkPortCtx>(pctx_h) {
+        .Claimed { value } => {
+            let ctx: LhkPortCtx = move value
+            ctx.pending = pend
+            let _: Option<LhkPortCtx> = std.hot.try_box_put<LhkPortCtx>(pctx_h, move ctx)
+            true
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
+priv fn lhk_port_materialize_pending(pend: LhkPendingPortExtract) needs { marrow.WorldWrite } {
+    if pend.active && pend.remaining > 0i64 {
+        let _: i64 = marrow.WorldWrite.port_extract(
+            pend.dim,
+            pend.x,
+            pend.y,
+            pend.z,
+            pend.resolved_face,
+            pend.domain,
+            pend.resource_hash,
+            pend.meta_id,
+            pend.remaining,
+            false,
+        )
+    }
+}
+
+priv fn lhk_port_ctx_restore_or_flush(pctx_h: u64, pend: LhkPendingPortExtract) needs { marrow.WorldWrite } {
+    if !pend.active || pend.remaining <= 0i64 {
+        return
+    }
+    if !lhk_port_ctx_set_pending(pctx_h, pend) {
+        lhk_port_materialize_pending(pend)
+    }
+}
+
+priv fn lhk_port_ctx_flush(pctx_h: u64) needs { marrow.WorldWrite } {
+    if pctx_h == 0u64 {
+        return
+    }
+    let pend: LhkPendingPortExtract = lhk_port_ctx_take_pending(pctx_h)
+    lhk_port_materialize_pending(pend)
+}
+
+priv fn lhk_v2_storage_transfer(
+    pctx_h: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    key: resource.ResourceKey,
+    signed_delta: i64,
+    simulate: bool,
+) -> marrow.TransferResult needs { marrow.WorldRead, marrow.WorldWrite } {
+    if signed_delta == 0i64 || !resource.key_is_valid(key) {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    let .Some(kind) = resource.key_kind(key) else {
+        return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: simulate }
+    }
+    let .Some(domain) = lhk_resource_kind_to_port_domain(kind) else {
+        lhk_port_ctx_flush(pctx_h)
+        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
+    }
+    let kind_u8: u8 = resource.kind_to_u8(kind)
+    let meta_id: u32 = resource.key_meta_hash(key)
+
+    if simulate {
+        lhk_port_ctx_flush(pctx_h)
+        let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
+        if !pv.present {
+            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, true)
+        }
+        let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
+        if signed_delta > 0i64 {
+            let raw_acc: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, rhash, meta_id, signed_delta, true)
+            let acc: i64 = lhk_clamp_nonneg_le(raw_acc, signed_delta)
+            return marrow.TransferResult { moved: acc, remaining: signed_delta - acc, simulated: true }
+        }
+        let want: i64 = lhk_clamp_neg_i64(signed_delta)
+        let raw_got: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, pv.face, domain, rhash, meta_id, want, true)
+        let got: i64 = lhk_clamp_nonneg_le(raw_got, want)
+        let moved: i64 = -got
+        return marrow.TransferResult { moved: moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: true }
+    }
+
+    if signed_delta < 0i64 {
+        lhk_port_ctx_flush(pctx_h)
+        let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
+        if !pv.present {
+            return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, false)
+        }
+        let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
+        let want: i64 = lhk_clamp_neg_i64(signed_delta)
+        if pctx_h != 0u64 {
+            let raw_can: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, pv.face, domain, rhash, meta_id, want, true)
+            let can_ext: i64 = lhk_clamp_nonneg_le(raw_can, want)
+            if can_ext <= 0i64 {
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
+            }
+            let pend: LhkPendingPortExtract = LhkPendingPortExtract {
+                active: true,
+                dim: dim,
+                x: x,
+                y: y,
+                z: z,
+                orig_face: face,
+                resolved_face: pv.face,
+                domain: domain,
+                key_bits: key.bits,
+                resource_hash: rhash,
+                meta_id: meta_id,
+                remaining: can_ext,
+            }
+            if lhk_port_ctx_set_pending(pctx_h, pend) {
+                let moved: i64 = -can_ext
+                return marrow.TransferResult { moved: moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: false }
+            }
+        }
+        let raw_got: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, pv.face, domain, rhash, meta_id, want, false)
+        let got: i64 = lhk_clamp_nonneg_le(raw_got, want)
+        let moved: i64 = -got
+        return marrow.TransferResult { moved: moved, remaining: resource.sat_sub_i64(signed_delta, moved), simulated: false }
+    }
+
+    // Real insert (`signed_delta > 0`): pair with a pending `PortBus` extract via atomic `port_transfer` when possible.
+    let pend: LhkPendingPortExtract = lhk_port_ctx_take_pending(pctx_h)
+    let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
+    let pend_matches: bool = pend.active
+        && pend.remaining > 0i64
+        && pend.domain == domain
+        && pend.key_bits == key.bits
+        && pend.meta_id == meta_id
+    if pend_matches {
+        if pv.present {
+            let same_ep: bool = pend.dim == dim
+                && pend.x == x
+                && pend.y == y
+                && pend.z == z
+                && pend.resolved_face == pv.face
+            if same_ep {
+                if pend.orig_face == face {
+                    let cancel: i64 = if signed_delta < pend.remaining { signed_delta } else { pend.remaining }
+                    let left_pend: i64 = pend.remaining - cancel
+                    if left_pend > 0i64 {
+                        let next_pend: LhkPendingPortExtract = pend
+                        next_pend.remaining = left_pend
+                        lhk_port_ctx_restore_or_flush(pctx_h, next_pend)
+                    }
+                    let extra: i64 = 0i64
+                    if signed_delta > cancel {
+                        let rem_ask: i64 = signed_delta - cancel
+                        let raw_ex: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, pend.resource_hash, meta_id, rem_ask, false)
+                        extra = lhk_clamp_nonneg_le(raw_ex, rem_ask)
+                    }
+                    let moved: i64 = cancel + extra
+                    return marrow.TransferResult { moved: moved, remaining: signed_delta - moved, simulated: false }
+                }
+                // Distinct requested face aliasing the same unsided `FACE_NONE` endpoint: reject self-transfer.
+                lhk_port_ctx_restore_or_flush(pctx_h, pend)
+                return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
+            }
+            let xfer_want: i64 = if signed_delta < pend.remaining { signed_delta } else { pend.remaining }
+            let raw_t: i64 = marrow.WorldWrite.port_transfer(
+                pend.dim,
+                pend.x,
+                pend.y,
+                pend.z,
+                pend.resolved_face,
+                dim,
+                x,
+                y,
+                z,
+                pv.face,
+                domain,
+                pend.resource_hash,
+                meta_id,
+                xfer_want,
+            )
+            let moved_t: i64 = lhk_clamp_nonneg_le(raw_t, xfer_want)
+            let left_pend: i64 = pend.remaining - moved_t
+            if left_pend > 0i64 {
+                let next_pend: LhkPendingPortExtract = pend
+                next_pend.remaining = left_pend
+                lhk_port_ctx_restore_or_flush(pctx_h, next_pend)
+                return marrow.TransferResult { moved: moved_t, remaining: signed_delta - moved_t, simulated: false }
+            }
+            let extra: i64 = 0i64
+            if signed_delta > moved_t {
+                let rem_ask: i64 = signed_delta - moved_t
+                let raw_ex: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, pend.resource_hash, meta_id, rem_ask, false)
+                extra = lhk_clamp_nonneg_le(raw_ex, rem_ask)
+            }
+            let moved: i64 = moved_t + extra
+            return marrow.TransferResult { moved: moved, remaining: signed_delta - moved, simulated: false }
+        }
+        // Destination is vanilla storage (no `PortBus` endpoint): extract only what vanilla accepts, with rollback on shortfall.
+        let need: i64 = if signed_delta < pend.remaining { signed_delta } else { pend.remaining }
+        let sim_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, need, true)
+        let can_v: i64 = lhk_clamp_nonneg_le(sim_v.moved, need)
+        let took: i64 = if can_v > 0i64 {
+            let raw_tk: i64 = marrow.WorldWrite.port_extract(
+                pend.dim,
+                pend.x,
+                pend.y,
+                pend.z,
+                pend.resolved_face,
+                domain,
+                pend.resource_hash,
+                meta_id,
+                can_v,
+                false,
+            )
+            lhk_clamp_nonneg_le(raw_tk, can_v)
+        } else {
+            0i64
+        }
+        let left_pend: i64 = pend.remaining - took
+        if left_pend > 0i64 {
+            let next_pend: LhkPendingPortExtract = pend
+            next_pend.remaining = left_pend
+            lhk_port_ctx_restore_or_flush(pctx_h, next_pend)
+        }
+        let moved_v: i64 = 0i64
+        if took > 0i64 {
+            let put_v: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, took, false)
+            moved_v = lhk_clamp_nonneg_le(put_v.moved, took)
+            if moved_v < took {
+                let _: i64 = marrow.WorldWrite.port_insert(
+                    pend.dim,
+                    pend.x,
+                    pend.y,
+                    pend.z,
+                    pend.resolved_face,
+                    domain,
+                    pend.resource_hash,
+                    meta_id,
+                    took - moved_v,
+                    false,
+                )
+            }
+        }
+        let extra_v: i64 = 0i64
+        if left_pend == 0i64 && signed_delta > need && moved_v == took {
+            let rem_ask: i64 = signed_delta - need
+            let ev: marrow.TransferResult = marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, rem_ask, false)
+            extra_v = lhk_clamp_nonneg_le(ev.moved, rem_ask)
+        }
+        let moved: i64 = moved_v + extra_v
+        return marrow.TransferResult { moved: moved, remaining: signed_delta - moved, simulated: false }
+    }
+
+    lhk_port_materialize_pending(pend)
+    if !pv.present {
+        return marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, false)
+    }
+    let rhash: u64 = lhk_port_resolve_hash(pctx_h, kind_u8, pv, key)
+    let raw_acc: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, pv.face, domain, rhash, meta_id, signed_delta, false)
+    let acc: i64 = lhk_clamp_nonneg_le(raw_acc, signed_delta)
+    marrow.TransferResult { moved: acc, remaining: signed_delta - acc, simulated: false }
+}
+
+priv fn lhk_v2_storage_list(
+    pctx_h: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    mut out: [resource.ResourceStack],
+) -> u32 needs { marrow.WorldRead, marrow.WorldWrite } {
+    lhk_port_ctx_flush(pctx_h)
+    let cap: u64 = out.len()
+    if cap == 0u64 {
+        return 0u32
+    }
+    let written: u64 = 0u64
+    let port_domain_mask: u8 = 0u8
+    let domain: u8 = 0u8
+    while domain < marrow.PORT_DOMAIN_COUNT {
+        let pv: marrow.PortView = lhk_query_port_endpoint(dim, x, y, z, face, domain)
+        if pv.present {
+            port_domain_mask = port_domain_mask | (1u8 << domain)
+            if written < cap {
+                if lhk_port_view_to_resource_key(domain, pv) is .Some(rk) {
+                    lhk_port_ctx_record_hash(pctx_h, rk.bits, pv.resource_hash)
+                    out[written] = resource.stack_new(rk, pv.amount)
+                    written += 1u64
+                }
+            }
+        }
+        domain += 1u8
+    }
+    if port_domain_mask != LHK_PORT_ALL_DOMAINS_MASK && written < cap {
+        let slot: u16 = 0u16
+        while slot < LHK_PORT_SCAN_SLOTS && written < cap {
+            let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(dim, x, y, z, face, slot)
+            if !marrow.stack_handle_is_empty(sh) {
+                let shadowed: bool = match resource.key_kind(sh.key) {
+                    .Some(kind) => match lhk_resource_kind_to_port_domain(kind) {
+                        .Some(d) => (port_domain_mask & (1u8 << d)) != 0u8,
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if !shadowed {
+                    out[written] = resource.stack_new(sh.key, sh.amount)
+                    written += 1u64
+                }
+            }
+            slot += 1u16
+        }
+    }
+    written.to_u32()
+}
+
+priv layer LaserWorldV2(pctx_h: u64): marrow.World needs {
     marrow.Core,
     marrow.WorldRead,
     marrow.WorldWrite,
@@ -1066,7 +1679,7 @@ priv layer LaserWorldV2: marrow.World needs {
         signed_delta: i64,
         simulate: bool,
     ) -> marrow.TransferResult {
-        marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
+        lhk_v2_storage_transfer(pctx_h, dim, x, y, z, face, key, signed_delta, simulate)
     }
     fn storage_list(
         dim: i32,
@@ -1076,18 +1689,7 @@ priv layer LaserWorldV2: marrow.World needs {
         face: u8,
         mut out: [resource.ResourceStack],
     ) -> u32 {
-        let written: u64 = 0u64
-        let cap: u64 = out.len()
-        let slot: u16 = 0u16
-        while slot < LHK_PORT_SCAN_SLOTS && written < cap {
-            let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(dim, x, y, z, face, slot)
-            if !marrow.stack_handle_is_empty(sh) {
-                out[written] = resource.stack_new(sh.key, sh.amount)
-                written += 1u64
-            }
-            slot += 1u16
-        }
-        written.to_u32()
+        lhk_v2_storage_list(pctx_h, dim, x, y, z, face, mut out)
     }
     fn player_list(mut out: [u32]) -> u32 {
         marrow.WorldRead.player_list(mut out)
@@ -1293,7 +1895,7 @@ priv fn lhk_close_screen(mut st: LaserLiveState) {
     st.conn_from_node = false
 }
 
-priv fn lhk_poll_camera_blob(mut st: LaserLiveState) needs { marrow.Save } {
+priv fn lhk_poll_camera_blob(mut st: LaserLiveState) -> bool needs { marrow.Save } {
     let raw: [u8; 40] = [0u8; 40]
     let n: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_CAMERA, mut raw)
     if n >= LASERIO_CAMERA_BLOB_BYTES.to_i64() {
@@ -1305,8 +1907,10 @@ priv fn lhk_poll_camera_blob(mut st: LaserLiveState) needs { marrow.Save } {
             st.cam_z = cam.z
             st.partial_tick = cam.partial_tick
             st.selected_hotbar = cam.selected_hotbar
+            return true
         }
     }
+    false
 }
 
 priv fn lhk_resolve_player_id(preferred: u32) -> Option<u32> needs { marrow.WorldRead } {
@@ -2990,8 +3594,20 @@ pub fn on_server_tick() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             lhk_sync_active_session_to_world(mut st)
-            let stats: StepStats = provide { LaserWorldV2 } {
+            let pctx_h: u64 = if LaserWorld.node_count(st.world) > 0u32 {
+                match std.hot.try_box_new_shared<LhkPortCtx>(LhkPortCtx.new()) {
+                    .Ok(val) => val,
+                    .Err(_) => 0u64,
+                }
+            } else {
+                0u64
+            }
+            let stats: StepStats = provide { LaserWorldV2(pctx_h) } {
                 LaserWorld.step_live(mut st.world, st.meta)
+            }
+            if pctx_h != 0u64 {
+                lhk_port_ctx_flush(pctx_h)
+                let _: bool = std.hot.try_box_drop<LhkPortCtx>(pctx_h)
             }
             st.total_units_moved = resource.sat_add_i64(st.total_units_moved, stats.units_moved)
             if stats.transfers_done > 0u32 || stats.redstone_faces_changed > 0u32 || stats.rebuilt {
@@ -3034,7 +3650,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, mar
                 let ticks_f: f32 = st.anim_time * 20.0f32
                 st.partial_tick = math.clamp01(ticks_f - std.f32.floor(ticks_f))
             }
-            lhk_poll_camera_blob(mut st)
+            let _: bool = lhk_poll_camera_blob(mut st)
             let (mx, my) = marrow.Input.mouse_pos()
             st.cursor_x = mx
             st.cursor_y = my
@@ -3453,7 +4069,8 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
 }
 
 /// Hook entrypoint for `HOOK_WORLD_RENDER_INSTANCED`: reads the host-staged camera pose
-/// (`LASERIO_SAVE_KEY_CAMERA`), checks mainhand and offhand slots for `laserio:laser_wrench`,
+/// (`LASERIO_SAVE_KEY_CAMERA`) or falls back to `marrow.WorldRead.player_pos()` and
+/// `marrow.WorldRead.player_dim()` when absent, checks mainhand and offhand slots for `laserio:laser_wrench`,
 /// forwards `partial_tick`, and dispatches directly to `lio_submit_world_render` in
 /// `mods/laserio/render_live.blood` using a lazily cached zero-allocation `LioRenderCache`.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow.GpuV2, marrow.Save } {
@@ -3463,7 +4080,15 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.WorldRead, marrow
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let tick: u64 = marrow.Core.tick()
-            lhk_poll_camera_blob(mut st)
+            if !lhk_poll_camera_blob(mut st) {
+                let ppos: marrow.Vec3d = marrow.WorldRead.player_pos()
+                if std.f64.is_finite(ppos.x) && std.f64.is_finite(ppos.y) && std.f64.is_finite(ppos.z) {
+                    st.active_dim = marrow.WorldRead.player_dim()
+                    st.cam_x = ppos.x
+                    st.cam_y = ppos.y
+                    st.cam_z = ppos.z
+                }
+            }
             lhk_refresh_holding_wrench(mut st)
             let time_sec: f32 = if st.anim_time > 0.0f32 && st.partial_tick == 0.0f32 {
                 st.anim_time
@@ -4448,7 +5073,7 @@ pub fn live_state_redstone_set(dim: i32, x: i32, y: i32, z: i32, power: u8) need
     marrow.WorldWrite,
     marrow.Save,
 } {
-    provide { LaserWorldV2 } {
+    provide { LaserWorldV2(0u64) } {
         marrow.World.redstone_set(dim, x, y, z, power)
     }
 }
@@ -4460,7 +5085,7 @@ pub fn live_state_redstone_get(dim: i32, x: i32, y: i32, z: i32) -> u8 needs {
     marrow.WorldWrite,
     marrow.Save,
 } {
-    provide { LaserWorldV2 } {
+    provide { LaserWorldV2(0u64) } {
         marrow.World.redstone_get(dim, x, y, z)
     }
 }
@@ -4478,7 +5103,7 @@ pub fn live_state_player_inv_transfer(
     marrow.WorldWrite,
     marrow.Save,
 } {
-    provide { LaserWorldV2 } {
+    provide { LaserWorldV2(0u64) } {
         marrow.World.player_inv_transfer(player_id, slot, key, signed_delta, simulate)
     }
 }
