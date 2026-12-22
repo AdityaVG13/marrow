@@ -33,7 +33,7 @@ export interface HeroSlide {
   caption: string;
 }
 
-export const HERO_SLIDES: readonly HeroSlide[
+export const HERO_SLIDES: readonly HeroSlide[] = [
   {
     id: "native-ui",
     label: "Native pixel UI",
