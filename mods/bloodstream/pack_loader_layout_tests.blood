@@ -1142,3 +1142,287 @@ test "optional real shaderpacks resolve REFLECTION_RES and directive guards when
 
     assert checked == found
 }
+
+priv fn pll_prop_filter(key: str, value: str) -> glsl.BlockPropFilter {
+    glsl.BlockPropFilter { key: key.clone(), value: value.clone() }
+}
+
+priv fn pll_build_minimal_env_props_zip(
+    shaders_props: str,
+    block_props: str,
+    item_props: str,
+    entity_props: str,
+    extra_fsh: str,
+) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    if !shaders_props.is_empty() {
+        pll_add_text(mut w, "shaders/shaders.properties", shaders_props)
+    }
+    if !block_props.is_empty() {
+        pll_add_text(mut w, "shaders/block.properties", block_props)
+    }
+    if !item_props.is_empty() {
+        pll_add_text(mut w, "shaders/item.properties", item_props)
+    }
+    if !entity_props.is_empty() {
+        pll_add_text(mut w, "shaders/entity.properties", entity_props)
+    }
+    let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let fsh: str = "#version 120\n${extra_fsh}\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    pll_add_text(mut w, "shaders/gbuffers_terrain.vsh", vsh)
+    pll_add_text(mut w, "shaders/gbuffers_terrain.fsh", fsh)
+    w.finish()
+}
+
+test "compile_zip_pack_with_env evaluates #if in block/item/entity.properties and falls back on error" {
+    let mu_bp: std.bytes.Bytes = std.bytes.Bytes.new()
+    mu_bp.push_str("#if MC_VERSION >= 11300\n")
+    mu_bp.push_str("  block.10018 = minecraft:oak_leaves\n")
+    mu_bp.push_str("  block.10090 = campfire:lit=true beacon\n")
+    mu_bp.push_str("#else\n")
+    mu_bp.push_str("  block.10018 = minecraft:leaves\n")
+    mu_bp.push_str("  block.10089 = glowstone beacon\n")
+    mu_bp.push_str("  #endif\n")
+    let ip: str = "#ifdef USE_ALT_ITEM\nitem.200 = torch\n#else\nitem.100 = torch\n#endif\n"
+    let ep: str = "#ifdef MC_OS_MAC\nentity.300 = zombie\n#else\nentity.301 = zombie\n#endif\n"
+    let raw: Vec<u8> = pll_build_minimal_env_props_zip(
+        "profile.ALT = USE_ALT_ITEM\n",
+        std.text.from_utf8_lossy(mu_bp.view_of()),
+        ip,
+        ep,
+        "//#define USE_ALT_ITEM\n",
+    )
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let cp_121: CompiledZipPack = match compile_zip_pack_with_env(
+        "MakeUpStyle",
+        "MakeUpStyle.zip",
+        raw.view_of(),
+        0i32,
+        "ALT",
+        no_ov.view_of(),
+        cfg,
+        12101u32,
+        .Windows,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_121.block_index.lookup("minecraft:beacon", []) == .Some(10090i32)
+    assert cp_121.block_index.lookup("minecraft:oak_leaves", []) == .Some(10018i32)
+    assert cp_121.block_index.lookup("minecraft:leaves", []) is .None
+    assert cp_121.graph.blocks.lookup("minecraft:beacon", []) == .Some(10090i32)
+    assert cp_121.graph.blocks.lookup("minecraft:leaves", []) is .None
+    assert cp_121.item_index.lookup("minecraft:torch", []) == .Some(200i32)
+    assert cp_121.entity_index.lookup("minecraft:zombie", []) == .Some(301i32)
+
+    let cp_107: CompiledZipPack = match compile_zip_pack_with_env(
+        "MakeUpStyle",
+        "MakeUpStyle.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        10710u32,
+        .Mac,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_107.block_index.lookup("minecraft:beacon", []) == .Some(10089i32)
+    assert cp_107.block_index.lookup("minecraft:leaves", []) == .Some(10018i32)
+    assert cp_107.block_index.lookup("minecraft:oak_leaves", []) is .None
+    assert cp_107.graph.blocks.lookup("minecraft:beacon", []) == .Some(10089i32)
+    assert cp_107.graph.blocks.lookup("minecraft:oak_leaves", []) is .None
+    assert cp_107.item_index.lookup("minecraft:torch", []) == .Some(100i32)
+    assert cp_107.entity_index.lookup("minecraft:zombie", []) == .Some(300i32)
+
+    // When all block.properties rules are gated out by MC_VERSION, block_index stays empty.
+    let gated_raw: Vec<u8> = pll_build_minimal_env_props_zip(
+        "",
+        "#if MC_VERSION >= 11300\nblock.10018 = minecraft:oak_leaves\n#endif\n",
+        "",
+        "",
+        "",
+    )
+    let cp_gated: CompiledZipPack = match compile_zip_pack_with_env(
+        "GatedOnly",
+        "GatedOnly.zip",
+        gated_raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        10710u32,
+        .None,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_gated.block_index.rule_count() == 0u64
+    assert cp_gated.graph.blocks.len() == 0u64
+
+    // Malformed #if in block/item/entity.properties falls back with warnings without failing load.
+    let bad_raw: Vec<u8> = pll_build_minimal_env_props_zip(
+        "",
+        "#if MC_VERSION >= 11300\nblock.10090 = beacon\n",
+        "#else\nitem.100 = torch\n",
+        "#endif\nentity.301 = zombie\n",
+        "",
+    )
+    let cp_bad: CompiledZipPack = match compile_zip_pack_with_env(
+        "BadConds",
+        "BadConds.zip",
+        bad_raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        12101u32,
+        .None,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_bad.block_index.lookup("minecraft:beacon", []) == .Some(10090i32)
+    assert cp_bad.item_index.lookup("minecraft:torch", []) == .Some(100i32)
+    assert cp_bad.entity_index.lookup("minecraft:zombie", []) == .Some(301i32)
+    assert cp_bad.warnings.len() >= 3u64
+    assert cp_bad.meta.warnings_count.to_u64() == cp_bad.warnings.len()
+    let saw_block_w: bool = false
+    let saw_item_w: bool = false
+    let saw_entity_w: bool = false
+    let wi: u64 = 0u64
+    while wi < cp_bad.warnings.len() {
+        let wf: str = cp_bad.warnings[wi].file
+        if wf == "shaders/block.properties" && cp_bad.warnings[wi].shader_kind == "properties" {
+            saw_block_w = true
+        } else if wf == "shaders/item.properties" && cp_bad.warnings[wi].shader_kind == "properties" {
+            saw_item_w = true
+        } else if wf == "shaders/entity.properties" && cp_bad.warnings[wi].shader_kind == "properties" {
+            saw_entity_w = true
+        }
+        wi += 1u64
+    }
+    assert saw_block_w && saw_item_w && saw_entity_w
+}
+
+test "compile_zip_pack resolves Complementary colon-state oak_leaves waterlogged filters" {
+    let bp: str = "block.10009 = oak_leaves:waterlogged=false\nblock.10011 = oak_leaves:waterlogged=true\n"
+    let raw: Vec<u8> = pll_build_minimal_env_props_zip("", bp, "", "", "")
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack(
+        "CompLeaves",
+        "CompLeaves.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.default_330(),
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let wl_false: [glsl.BlockPropFilter; 1] = [pll_prop_filter("waterlogged", "false")]
+    let wl_true: [glsl.BlockPropFilter; 1] = [pll_prop_filter("waterlogged", "true")]
+    assert cp.block_index.lookup("minecraft:oak_leaves", wl_false) == .Some(10009i32)
+    assert cp.block_index.lookup("minecraft:oak_leaves", wl_true) == .Some(10011i32)
+    assert cp.block_index.lookup_state_str("minecraft:oak_leaves[waterlogged=false]") == .Some(10009i32)
+    assert cp.block_index.lookup_state_str("minecraft:oak_leaves[waterlogged=true]") == .Some(10011i32)
+    assert cp.block_index.lookup("minecraft:oak_leaves", []) is .None
+}
+
+test "compiled_pack_old_lighting_disabled and compiled_pack_separate_ao match shader properties" {
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+
+    let raw_off: Vec<u8> = pll_build_minimal_env_props_zip("oldLighting = false\nseparateAo = true\n", "", "", "", "")
+    let cp_off: CompiledZipPack = match compile_zip_pack("Off", "Off.zip", raw_off.view_of(), 0i32, "", no_ov.view_of(), cfg) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert compiled_pack_old_lighting_disabled(cp_off)
+    assert compiled_pack_separate_ao(cp_off)
+
+    let raw_on: Vec<u8> = pll_build_minimal_env_props_zip("oldLighting = true\nseparateAo = false\n", "", "", "", "")
+    let cp_on: CompiledZipPack = match compile_zip_pack("On", "On.zip", raw_on.view_of(), 0i32, "", no_ov.view_of(), cfg) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert !compiled_pack_old_lighting_disabled(cp_on)
+    assert !compiled_pack_separate_ao(cp_on)
+
+    let raw_def: Vec<u8> = pll_build_minimal_env_props_zip("", "", "", "", "")
+    let cp_def: CompiledZipPack = match compile_zip_pack("Def", "Def.zip", raw_def.view_of(), 0i32, "", no_ov.view_of(), cfg) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert !compiled_pack_old_lighting_disabled(cp_def)
+    assert !compiled_pack_separate_ao(cp_def)
+}
+
+test "multi-branch #if const float sunPathRotation selects active branch in pass_graph and pack_loader" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_str("#define SHADER_STYLE 1 //[1 4]\n")
+    body.push_str("#define SUN_ANGLE -1 //[-1 0 20 -60]\n")
+    body.push_str("#if SUN_ANGLE == -1\n")
+    body.push_str("    #if SHADER_STYLE == 1\n")
+    body.push_str("        const float sunPathRotation = 0.0;\n")
+    body.push_str("    #elif SHADER_STYLE == 4\n")
+    body.push_str("        const float sunPathRotation = -40.0;\n")
+    body.push_str("    #endif\n")
+    body.push_str("#elif SUN_ANGLE == 20\n")
+    body.push_str("    const float sunPathRotation = 20.0;\n")
+    body.push_str("#elif SUN_ANGLE == -60\n")
+    body.push_str("    const float sunPathRotation = -60.0;\n")
+    body.push_str("#endif\n")
+    let raw: Vec<u8> = pll_build_minimal_env_props_zip("", "", "", "", std.text.from_utf8_lossy(body.view_of()))
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let cp_def: CompiledZipPack = match compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", no_ov.view_of(), cfg) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert pll_near(cp_def.graph.consts.sun_path_rotation, 0.0f32, 0.0001f32)
+    assert pll_near(cp_def.meta.sun_path_rotation, 0.0f32, 0.0001f32)
+
+    let ov_20: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ov_20.push(glsl.OptionOverride.set("SUN_ANGLE", "20"))
+    let cp_20: CompiledZipPack = match compile_zip_pack("Sun", "Sun.zip", raw.view_of(), 0i32, "", ov_20.view_of(), cfg) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    assert pll_near(cp_20.graph.consts.sun_path_rotation, 20.0f32, 0.0001f32)
+
+    let g_direct: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_20.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert pll_near(g_direct.consts.sun_path_rotation, 20.0f32, 0.0001f32)
+
+    let ov_s4: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ov_s4.push(glsl.OptionOverride.set("SHADER_STYLE", "4"))
+    let g_s4: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(raw.view_of(), 0i32, "", ov_s4.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => { assert false; return },
+    }
+    assert pll_near(g_s4.consts.sun_path_rotation, -40.0f32, 0.0001f32)
+}

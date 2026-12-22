@@ -1,0 +1,181 @@
+namespace glsl
+
+// Unit tests for preprocessor-aware `const` directive extraction in `pass_graph.blood`
+// and environment-aware `compile_shaderpack_map_with_env` in `lib.blood`.
+
+priv fn pgt_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn pgt_block_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_str(inner)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    bytes_buf_to_str(b)
+}
+
+priv fn pgt_build_sun_angle_map() -> SourceMap {
+    let m: SourceMap = SourceMap.new()
+    let common: std.bytes.Bytes = std.bytes.Bytes.new()
+    common.push_str("#define SHADER_STYLE 1 //[1 4]\n")
+    common.push_str("#define SUN_ANGLE -1 //[-1 0 -20 -40 -60 20 60]\n")
+    common.push_str("#define SHADOW_QUALITY 2 //[0 1 2 5]\n")
+    common.push_str("#ifdef END\n")
+    common.push_str("    const float sunPathRotation = 0.0;\n")
+    common.push_str("#else\n")
+    common.push_str("    #if SUN_ANGLE == -1\n")
+    common.push_str("        #if SHADER_STYLE == 1\n")
+    common.push_str("            const float sunPathRotation = 0.0;\n")
+    common.push_str("        #elif SHADER_STYLE == 4\n")
+    common.push_str("            const float sunPathRotation = -40.0;\n")
+    common.push_str("        #endif\n")
+    common.push_str("    #elif SUN_ANGLE == 0\n")
+    common.push_str("        const float sunPathRotation = 0.0;\n")
+    common.push_str("    #elif SUN_ANGLE == 20\n")
+    common.push_str("        const float sunPathRotation = 20.0;\n")
+    common.push_str("    #elif SUN_ANGLE == -60\n")
+    common.push_str("        const float sunPathRotation = -60.0;\n")
+    common.push_str("    #endif\n")
+    common.push_str("#endif\n")
+    common.push_str("#if SHADOW_QUALITY >= 5\n")
+    common.push_str("    const int shadowMapResolution = 4096;\n")
+    common.push_str("    const float shadowDistance = 256.0;\n")
+    common.push_str("#elif SHADOW_QUALITY >= 1\n")
+    common.push_str("    const int shadowMapResolution = 2048;\n")
+    common.push_str("    const float shadowDistance = 192.0;\n")
+    common.push_str("#else\n")
+    common.push_str("    const int shadowMapResolution = 1024;\n")
+    common.push_str("    const float shadowDistance = 96.0;\n")
+    common.push_str("#endif\n")
+    common.push_str("#if MC_VERSION >= 260100\n")
+    common.push_str("    const float shadowIntervalSize = 4.0;\n")
+    common.push_str("#else\n")
+    common.push_str("    const float shadowIntervalSize = 2.0;\n")
+    common.push_str("#endif\n")
+    m.insert("shaders/lib/common.glsl", bytes_buf_to_str(common))
+
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: str = "#version 330 core\n#include \"/lib/common.glsl\"\nvoid main() {}\n"
+    m.insert("shaders/gbuffers_terrain.vsh", vsh)
+    m.insert("shaders/gbuffers_terrain.fsh", fsh)
+    m
+}
+
+test "pass_graph scans const directives only from active #if branches" {
+    let m: SourceMap = pgt_build_sun_angle_map()
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+
+    // Defaults: SHADER_STYLE=1, SUN_ANGLE=-1 -> sunPathRotation=0.0 (not trailing -60.0).
+    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert pgt_near(g_def.consts.sun_path_rotation, 0.0f32, 0.0001f32)
+    assert g_def.consts.shadow_map_resolution == 2048i32
+    assert pgt_near(g_def.consts.shadow_distance, 192.0f32, 0.0001f32)
+    assert pgt_near(g_def.consts.shadow_interval_size, 2.0f32, 0.0001f32)
+
+    // Override SHADER_STYLE=4 -> sunPathRotation=-40.0.
+    let ov_unbound: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ov_unbound.push(OptionOverride.set("SHADER_STYLE", "4"))
+    let g_unbound: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", ov_unbound.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert pgt_near(g_unbound.consts.sun_path_rotation, -40.0f32, 0.0001f32)
+
+    // Override SUN_ANGLE=20 and SHADOW_QUALITY=5 -> picks middle #elif and high shadow branch.
+    let ov_custom: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    ov_custom.push(OptionOverride.set("SUN_ANGLE", "20"))
+    ov_custom.push(OptionOverride.set("SHADOW_QUALITY", "5"))
+    let g_custom: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", ov_custom.view_of()) {
+        .Ok(g) => move g,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert pgt_near(g_custom.consts.sun_path_rotation, 20.0f32, 0.0001f32)
+    assert g_custom.consts.shadow_map_resolution == 4096i32
+    assert pgt_near(g_custom.consts.shadow_distance, 256.0f32, 0.0001f32)
+}
+
+test "compile_shaderpack_map_with_env forwards props_env to block.properties and macro_env to consts" {
+    let m: SourceMap = pgt_build_sun_angle_map()
+    let bp: std.bytes.Bytes = std.bytes.Bytes.new()
+    bp.push_str("#if MC_VERSION >= 11300\n")
+    bp.push_str("block.10018 = minecraft:oak_leaves\n")
+    bp.push_str("block.10090 = beacon\n")
+    bp.push_str("#endif\n")
+    m.insert("shaders/block.properties", bytes_buf_to_str(bp))
+
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let p_env_107: Map<str, str> = Map.new<str, str>()
+    p_env_107.insert("MC_VERSION", "10710")
+    let m_env_26: Map<str, str> = Map.new<str, str>()
+    seed_builtin_macros(mut m_env_26, BuiltinMacroConfig.defaults(260102u32, 410u32))
+
+    let g: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), p_env_107, m_env_26) {
+        .Ok(ok) => move ok,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert g.blocks.len() == 0u64
+    assert pgt_near(g.consts.shadow_interval_size, 4.0f32, 0.0001f32)
+
+    // Unclosed #if in block.properties falls back to unfiltered parsing without failing compilation.
+    let m_bad: SourceMap = pgt_build_sun_angle_map()
+    m_bad.insert("shaders/block.properties", "#if MC_VERSION >= 11300\nblock.10090 = beacon\n")
+    let g_bad: CompiledPassGraph = match compile_shaderpack_map_with_env(m_bad, 0i32, "", no_ov.view_of(), p_env_107, m_env_26) {
+        .Ok(ok) => move ok,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert g_bad.blocks.lookup("minecraft:beacon", []) == .Some(10090i32)
+}
+
+test "filter_active_glsl_with_env preserves block comments and handles define/undef/continuations" {
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_VERSION", "12101")
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str(pgt_block_comment("#if 0"))
+    src.push_str("\n#define ZERO_FLAG false\n")
+    src.push_str("#define FN(x) (x)\n")
+    src.push_str("#define ALIAS_A 2\n")
+    src.push_str("#define ALIAS_B ALIAS_A\n")
+    src.push_str("#ifdef ZERO_FLAG\n")
+    src.push_str("    #if !ZERO_FLAG && defined(FN) && ALIAS_B == \\\n")
+    src.push_str("        2\n")
+    src.push_str("        ")
+    src.push_str(pgt_block_comment("const int colortex0Format = RGBA16F;"))
+    src.push_str("\n    #else\n")
+    src.push_str("        ")
+    src.push_str(pgt_block_comment("const int colortex0Format = R8;"))
+    src.push_str("\n    #endif\n")
+    src.push_str("#endif\n")
+    src.push_str("#undef ALIAS_B\n")
+    src.push_str("#ifdef ALIAS_B\n")
+    src.push_str("    const float sunPathRotation = -77.0;\n")
+    src.push_str("#else\n")
+    src.push_str("    const float sunPathRotation = -25.0;\n")
+    src.push_str("#endif\n")
+
+    let active: str = filter_active_glsl_with_env(bytes_buf_to_str(src), env)
+    let cd: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives(active, mut cd)
+    assert cd.colortex_formats[0u64] == FMT_RGBA16F
+    assert pgt_near(cd.sun_path_rotation, -25.0f32, 0.0001f32)
+}

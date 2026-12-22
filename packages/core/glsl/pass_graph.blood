@@ -758,6 +758,379 @@ priv fn compute_flip_mask(
     mask
 }
 
+priv const PG_DEFAULT_MC_VERSION: u32 = 12101u32
+priv const PG_DEFAULT_GL_VERSION: u32 = 330u32
+priv const PG_MAX_COND_DEPTH: u64 = 128u64
+
+/// Builds the default built-in GLSL macro environment (`MC_VERSION=12101`, `MC_GL_VERSION=330`).
+priv fn default_glsl_macro_env() -> Map<str, str> {
+    let env: Map<str, str> = Map.with_capacity<str, str>(32u64)
+    seed_builtin_macros(mut env, BuiltinMacroConfig.defaults(PG_DEFAULT_MC_VERSION, PG_DEFAULT_GL_VERSION))
+    env
+}
+
+/// Strips inline line comments and block comments from the tail of a preprocessor directive,
+/// returning the trimmed text and whether a block comment remains open at end of line.
+priv fn pg_strip_directive_comments(raw: [u8]) -> (str, bool) {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_block: bool = false
+    while i < n {
+        if in_block {
+            if is_block_close_at(raw, i, n) {
+                in_block = false
+                out.push_byte(32u8)
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if is_line_comment_at(raw, i, n) {
+            break
+        } else if is_block_open_at(raw, i, n) {
+            in_block = true
+            i += 2u64
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    (raw_to_str(std.bytes.trim_ascii(out.view_of())), in_block)
+}
+
+/// Returns `true` when an expanded macro replacement should be wrapped in parentheses.
+priv fn pg_val_needs_parens(val: [u8]) -> bool {
+    if val.len() == 0u64 {
+        return false
+    }
+    if val[0u64] == '-' || val[0u64] == '+' || val[0u64] == '!' {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < val.len() {
+        if is_hspace(val[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Iteratively expands object-like macros in `expr` while leaving `defined(...)` operands untouched.
+priv fn pg_expand_pp_expr(expr: str, macros: Map<str, str>) -> str {
+    let cur: str = expr.clone()
+    let round: u32 = 0u32
+    while round < 16u32 {
+        let raw: [u8] = cur
+        let n: u64 = raw.len()
+        if n == 0u64 || n > 8192u64 {
+            break
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+        let i: u64 = 0u64
+        let changed: bool = false
+        let after_defined: bool = false
+        while i < n && out.len() <= 8192u64 {
+            let c: u8 = raw[i]
+            if is_ident_start(c) {
+                let end: u64 = scan_ident_end(raw, i, n)
+                let tok: [u8] = raw[i..end]
+                if after_defined {
+                    out.push_bytes(tok)
+                    after_defined = false
+                } else if std.bytes.eq(tok, "defined") {
+                    out.push_bytes(tok)
+                    after_defined = true
+                } else if std.bytes.eq(tok, "true") || std.bytes.eq(tok, "false") {
+                    out.push_bytes(tok)
+                } else {
+                    let id: str = raw_to_str(tok)
+                    match macros.get_cloned_str(id) {
+                        .Some(val) if val != PROFILE_OPT_DISABLED && !val.is_empty() && val != id => {
+                            let vb: [u8] = val
+                            if pg_val_needs_parens(vb) {
+                                out.push_byte('(')
+                                out.push_bytes(vb)
+                                out.push_byte(')')
+                            } else {
+                                out.push_bytes(vb)
+                            }
+                            changed = true
+                        },
+                        _ => {
+                            out.push_bytes(tok)
+                        },
+                    }
+                }
+                i = end
+            } else {
+                if after_defined && !is_hspace(c) && c != '(' {
+                    after_defined = false
+                }
+                out.push_byte(c)
+                i += 1u64
+            }
+        }
+        if !changed {
+            break
+        }
+        cur = bytes_buf_to_str(out)
+        round += 1u32
+    }
+    cur
+}
+
+/// Evaluates a GLSL `#if` / `#elif` expression against `macros`, returning `false` on error.
+priv fn pg_eval_pp_cond(expr: str, macros: Map<str, str>) -> bool {
+    let trimmed: str = expr.trim().clone()
+    if trimmed.is_empty() {
+        return false
+    }
+    let expanded: str = pg_expand_pp_expr(trimmed, macros)
+    match eval_prop_expr(expanded, macros) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// Filters `src` to only lines belonging to active GLSL preprocessor branches seeded with
+/// `env`, tracking `#define` and `#undef` sequentially while respecting C-style block
+/// comments and trailing-backslash directive continuations. Block comments inside active
+/// branches (such as `DRAWBUFFERS`, `RENDERTARGETS`, and `colortex*Format`) are preserved
+/// untouched.
+pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let local_macros: Map<str, str> = Map.new<str, str>()
+    let has_local: bool = false
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let stack: Vec<CondFrame> = Vec.with_capacity<CondFrame>(16u64)
+    let overflow_depth: u32 = 0u32
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let in_block: bool = false
+
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+        let active: bool = if overflow_depth > 0u32 {
+            false
+        } else if stack.len() == 0u64 {
+            true
+        } else {
+            stack[stack.len() - 1u64].cur_active
+        }
+
+        if in_block {
+            if active && line.len() > 0u64 {
+                out.push_bytes(line)
+            }
+            out.push_byte(10u8)
+            in_block = advance_block_comment_state(line, true)
+            if nl >= n {
+                break
+            }
+            pos = nl + 1u64
+            continue
+        }
+
+        let ls: u64 = skip_hspace(line, 0u64, line.len())
+        if ls < line.len() && line[ls] == '#' {
+            let dir_slice: [u8] = line[ls..line.len()]
+            let cur_nl: u64 = nl
+            let has_cont: bool = dir_slice.len() > 0u64 && dir_slice[dir_slice.len() - 1u64] == 92u8
+            if has_cont {
+                joined.clear()
+                let seg: [u8] = dir_slice
+                loop {
+                    if seg.len() > 0u64 && seg[seg.len() - 1u64] == 92u8 {
+                        if seg.len() > 1u64 {
+                            joined.push_bytes(seg[0u64..seg.len() - 1u64])
+                        }
+                        if cur_nl >= n {
+                            break
+                        }
+                        let np: u64 = cur_nl + 1u64
+                        cur_nl = std.bytes.find_byte(raw, np, n, 10u8)
+                        let ne: u64 = if cur_nl > np && raw[cur_nl - 1u64] == 13u8 { cur_nl - 1u64 } else { cur_nl }
+                        seg = raw[np..ne]
+                    } else {
+                        if seg.len() > 0u64 {
+                            joined.push_bytes(seg)
+                        }
+                        break
+                    }
+                }
+            }
+            let dbytes: [u8] = if has_cont { joined.view_of() } else { dir_slice }
+            let dn: u64 = dbytes.len()
+            let kw_s: u64 = skip_hspace(dbytes, 1u64, dn)
+            let kw_e: u64 = scan_ident_end(dbytes, kw_s, dn)
+            let kw: [u8] = dbytes[kw_s..kw_e]
+            let rest: [u8] = dbytes[kw_e..dn]
+            let (clean_rest, opened_block): (str, bool) = pg_strip_directive_comments(rest)
+            in_block = opened_block
+
+            if std.bytes.eq(kw, "if") {
+                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                    if overflow_depth < std.u32.MAX {
+                        overflow_depth += 1u32
+                    }
+                } else {
+                    let take: bool = if active {
+                        if has_local {
+                            pg_eval_pp_cond(clean_rest, local_macros)
+                        } else {
+                            pg_eval_pp_cond(clean_rest, env)
+                        }
+                    } else {
+                        false
+                    }
+                    stack.push(CondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if std.bytes.eq(kw, "ifdef") || std.bytes.eq(kw, "ifndef") {
+                if overflow_depth > 0u32 || stack.len() >= PG_MAX_COND_DEPTH {
+                    if overflow_depth < std.u32.MAX {
+                        overflow_depth += 1u32
+                    }
+                } else {
+                    let invert: bool = std.bytes.eq(kw, "ifndef")
+                    let cb: [u8] = clean_rest
+                    let id_s: u64 = skip_hspace(cb, 0u64, cb.len())
+                    let id_e: u64 = scan_ident_end(cb, id_s, cb.len())
+                    let take: bool = false
+                    if active && id_e > id_s {
+                        let ident: str = raw_to_str(cb[id_s..id_e])
+                        let is_def: bool = if has_local {
+                            env_is_defined(local_macros, ident)
+                        } else {
+                            env_is_defined(env, ident)
+                        }
+                        take = if invert { !is_def } else { is_def }
+                    }
+                    stack.push(CondFrame {
+                        parent_active: active,
+                        branch_taken: take,
+                        cur_active: active && take,
+                        saw_else: false,
+                    })
+                }
+            } else if std.bytes.eq(kw, "elif") {
+                if overflow_depth == 0u32 && stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: CondFrame = stack[ti]
+                    if !top.saw_else {
+                        let take: bool = if top.parent_active && !top.branch_taken {
+                            if has_local {
+                                pg_eval_pp_cond(clean_rest, local_macros)
+                            } else {
+                                pg_eval_pp_cond(clean_rest, env)
+                            }
+                        } else {
+                            false
+                        }
+                        stack[ti] = CondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: top.branch_taken || take,
+                            cur_active: top.parent_active && !top.branch_taken && take,
+                            saw_else: false,
+                        }
+                    }
+                }
+            } else if std.bytes.eq(kw, "else") {
+                if overflow_depth == 0u32 && stack.len() > 0u64 {
+                    let ti: u64 = stack.len() - 1u64
+                    let top: CondFrame = stack[ti]
+                    if !top.saw_else {
+                        stack[ti] = CondFrame {
+                            parent_active: top.parent_active,
+                            branch_taken: true,
+                            cur_active: top.parent_active && !top.branch_taken,
+                            saw_else: true,
+                        }
+                    }
+                }
+            } else if std.bytes.eq(kw, "endif") {
+                if overflow_depth > 0u32 {
+                    overflow_depth -= 1u32
+                } else if stack.len() > 0u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+            } else if active && std.bytes.eq(kw, "define") {
+                let ns: u64 = skip_hspace(rest, 0u64, rest.len())
+                let ne: u64 = scan_ident_end(rest, ns, rest.len())
+                if ne > ns {
+                    let mname: str = raw_to_str(rest[ns..ne])
+                    let is_fn_macro: bool = ne < rest.len() && rest[ne] == '('
+                    ensure_local_prop_env(env, mut local_macros, mut has_local)
+                    if is_fn_macro {
+                        // Record function-like macros as defined for `defined(X)` without substituting body.
+                        local_macros.insert(move mname, "")
+                    } else {
+                        let (body, _): (str, bool) = pg_strip_directive_comments(rest[ne..rest.len()])
+                        // In GLSL `#define FOO false` is still defined (`0` numerically); avoid
+                        // colliding with `PROFILE_OPT_DISABLED` (`"false"`).
+                        let stored: str = if body == PROFILE_OPT_DISABLED {
+                            "0"
+                        } else if body == "true" {
+                            "1"
+                        } else {
+                            move body
+                        }
+                        local_macros.insert(move mname, move stored)
+                    }
+                }
+            } else if active && std.bytes.eq(kw, "undef") {
+                let cb: [u8] = clean_rest
+                let ns: u64 = skip_hspace(cb, 0u64, cb.len())
+                let ne: u64 = scan_ident_end(cb, ns, cb.len())
+                if ne > ns {
+                    ensure_local_prop_env(env, mut local_macros, mut has_local)
+                    local_macros.insert(raw_to_str(cb[ns..ne]), PROFILE_OPT_DISABLED.clone())
+                }
+            }
+
+            out.push_byte(10u8)
+            if cur_nl >= n {
+                break
+            }
+            pos = cur_nl + 1u64
+            continue
+        }
+
+        if active && line.len() > 0u64 {
+            out.push_bytes(line)
+        }
+        out.push_byte(10u8)
+        in_block = advance_block_comment_state(line, false)
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+
+    bytes_buf_to_str(out)
+}
+
+/// Scans `const` directives from active preprocessor branches of `src` using `macro_env`.
+priv fn pg_scan_active_const_directives(src: str, macro_env: Map<str, str>, mut consts: ConstDirectives) {
+    if src.is_empty() || !src.contains("const") {
+        return
+    }
+    let active: str = filter_active_glsl_with_env(src, macro_env)
+    scan_const_directives(active, mut consts)
+}
+
 /// Builds a `CompiledPassGraph` from `files`, parsed properties/blocks/options, and merged overrides.
 pub fn build_pass_graph(
     files: SourceMap,
@@ -766,6 +1139,21 @@ pub fn build_pass_graph(
     move blocks: BlockIdTable,
     move options: Vec<ShaderOption>,
     overrides: [OptionOverride],
+) -> Result<CompiledPassGraph, GlslErr> {
+    let macro_env: Map<str, str> = default_glsl_macro_env()
+    build_pass_graph_with_env(files, dim_id, move props, move blocks, move options, overrides, macro_env)
+}
+
+/// Builds a `CompiledPassGraph` from `files`, parsed properties/blocks/options, and merged
+/// overrides, seeding `const` directive preprocessor branch filtering with `macro_env`.
+pub fn build_pass_graph_with_env(
+    files: SourceMap,
+    dim_id: i32,
+    move props: ShaderProps,
+    move blocks: BlockIdTable,
+    move options: Vec<ShaderOption>,
+    overrides: [OptionOverride],
+    macro_env: Map<str, str>,
 ) -> Result<CompiledPassGraph, GlslErr> {
     let dim_prefix: str = concat3(concat_str_i32("shaders/world", dim_id), "", "/")
     let candidates: Vec<StageCandidate> = canonical_stage_order(files, dim_prefix)
@@ -813,11 +1201,12 @@ pub fn build_pass_graph(
                     g_src = .Some(apply_option_overrides(g_pre.source, overrides))
                 }
 
-                // Extract `const` directives from overridden sources (so profile/user overrides take effect).
-                scan_const_directives(v_src, mut consts)
-                scan_const_directives(f_src, mut consts)
+                // Extract `const` directives from active preprocessor branches of overridden sources
+                // (so profile/user overrides and `#if`/`#elif`/`#else` guards take effect).
+                pg_scan_active_const_directives(v_src, macro_env, mut consts)
+                pg_scan_active_const_directives(f_src, macro_env, mut consts)
                 if g_src is .Some(gs) {
-                    scan_const_directives(gs, mut consts)
+                    pg_scan_active_const_directives(gs, macro_env, mut consts)
                 }
 
                 // Resolve draw buffers for this pass.
