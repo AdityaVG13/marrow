@@ -736,9 +736,9 @@ priv fn ms_slot_record_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
     sched.in_flight_gens[base + pick] = gen
 }
 
-priv fn ms_slot_retire_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
+priv fn ms_slot_retire_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) -> bool {
     if gen == 0u64 || sched.entries[slot].in_flight_count == 0u8 {
-        return
+        return false
     }
     let base: u64 = slot * MS_IN_FLIGHT_CAP
     let found: bool = false
@@ -763,6 +763,7 @@ priv fn ms_slot_retire_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
         sched.entries[slot].in_flight_gen = max_g
         sched.entries[slot].in_flight = remaining > 0u8
     }
+    found
 }
 
 priv fn ms_zero_frustum() -> math.Frustum {
@@ -1315,6 +1316,31 @@ priv fn ms_pop_lane(
     written
 }
 
+/// Pops up to `min(max_count, out.len())` highest-priority eligible jobs strictly from the
+/// immediate-edit lane into `out` without allocating, returning the exact count written.
+///
+/// Updates `sched`'s stored camera section to `(cam_sx, cam_sy, cam_sz)`. Unlike
+/// `pop_next_batch`, this never pulls from the async lane when the immediate lane is empty or
+/// contains only saturated sections (four tracked in-flight generations), so callers draining
+/// an uncapped immediate phase can stop cleanly when it returns `0`.
+pub fn pop_immediate_batch(
+    mut sched: MeshScheduler,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+    max_count: u32,
+    mut out: [MeshJob],
+) -> u32 {
+    sched.cam_sx = cam_sx
+    sched.cam_sy = cam_sy
+    sched.cam_sz = cam_sz
+    let limit: u64 = std.num.min<u64>(max_count.to_u64(), out.len())
+    if limit == 0u64 {
+        return 0u32
+    }
+    ms_pop_lane(mut sched, true, cam_sx, cam_sy, cam_sz, 0u64, limit, mut out).to_u32()
+}
+
 /// Pops up to `min(max_count, out.len())` highest-priority mesh jobs into `out` without
 /// allocating, returning the exact count written.
 ///
@@ -1322,7 +1348,8 @@ priv fn ms_pop_lane(
 /// jobs from the immediate-edit lane before taking jobs from the async lane; within each lane,
 /// jobs are ordered by `(in_frustum_first, squared_dist_from_camera, generation)`. Sections with
 /// four tracked in-flight generations are skipped and keep their latest generation queued until
-/// an earlier dispatch retires.
+/// an earlier dispatch retires via `commit_result` or `release_dispatch`. Callers that must not
+/// fill vacancies with async jobs should use `pop_immediate_batch`.
 pub fn pop_next_batch(
     mut sched: MeshScheduler,
     cam_sx: i32,
@@ -1345,6 +1372,23 @@ pub fn pop_next_batch(
         0u64
     }
     (w_imm + w_async).to_u32()
+}
+
+/// Releases a dispatched in-flight generation `gen` for `key` without altering committed
+/// geometry, visibility, quad totals, queued lane state, or `commit_result` counters.
+///
+/// Use this when abandoning a popped job (for example on a tracked-section provider miss or
+/// when requeuing a budget-deferred build) so its in-flight slot is returned without blocking
+/// future dispatches. Returns `true` when `gen` was tracked as in flight and cleared.
+pub fn release_dispatch(mut sched: MeshScheduler, key: SectionKey, gen: u64) -> bool {
+    if gen == 0u64 {
+        return false
+    }
+    let slot: u64 = ms_find_slot(sched, key, SectionKey.hash_u64(key))
+    if slot == MS_SLOT_NONE {
+        return false
+    }
+    ms_slot_retire_dispatch(mut sched, slot, gen)
 }
 
 /// Commits a finished mesh build `(gen, vis_mask_36, quad_count)` for `key`.
@@ -1370,7 +1414,7 @@ pub fn commit_result(
     let cur_gen: u64 = sched.entries[slot].generation
     let prev_committed: u64 = sched.entries[slot].committed_gen
     if gen == 0u64 || gen != cur_gen || gen <= prev_committed {
-        ms_slot_retire_dispatch(mut sched, slot, gen)
+        let _: bool = ms_slot_retire_dispatch(mut sched, slot, gen)
         sched.stats.stale_dropped += 1u64
         return false
     }
@@ -1383,7 +1427,7 @@ pub fn commit_result(
     sched.entries[slot].committed_gen = gen
     sched.entries[slot].vis_mask_36 = vis_mask_36 & CAVE_VIS_ALL
     sched.entries[slot].committed_quads = quad_count
-    ms_slot_retire_dispatch(mut sched, slot, gen)
+    let _: bool = ms_slot_retire_dispatch(mut sched, slot, gen)
     sched.stats.committed += 1u64
     true
 }

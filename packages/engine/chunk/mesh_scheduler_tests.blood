@@ -82,6 +82,21 @@ priv fn mst_budget_sched_hot_path(
 }
 
 @budget(max_heap_allocs: 0)
+priv fn mst_budget_sched_imm_release(
+    mut sched: MeshScheduler,
+    key: SectionKey,
+    mut out: [MeshJob],
+) -> (u32, bool) {
+    let popped: u32 = pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out)
+    let released: bool = if popped > 0u32 {
+        release_dispatch(mut sched, out[0].key, out[0].generation)
+    } else {
+        release_dispatch(mut sched, key, 0u64)
+    }
+    (popped, released)
+}
+
+@budget(max_heap_allocs: 0)
 priv fn mst_budget_pool_roundtrip(mut pool: MesherScratchPool) -> bool {
     let .Some(s) = pool.acquire() else { return false }
     pool.release(move s)
@@ -934,4 +949,163 @@ test "MeshScheduler skips saturated keys and keeps oldest in-flight generation t
     // Completing g1 clears in_flight.
     assert !commit_result(mut sched, k, g1, CAVE_VIS_ALL, 4u32)
     assert !sched.is_in_flight(k)
+}
+
+test "MeshScheduler release_dispatch frees abandoned dispatches without altering committed mesh" {
+    let sched: MeshScheduler = MeshScheduler.new(16u64)
+    let k: SectionKey = SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_missing: SectionKey = SectionKey.new(0i32, 9i32, 0i32, 0i32)
+    let out: [MeshJob; 4] = [MeshJob.empty(); 4]
+
+    // Unloaded key and zero generation are clean no-ops.
+    assert !release_dispatch(mut sched, k_missing, 1u64)
+    assert !release_dispatch(mut sched, k, 0u64)
+
+    // Establish an initial committed mesh (vis 0x123, 30 quads).
+    let g0: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32 && out[0u64].generation == g0
+    assert commit_result(mut sched, k, g0, 0x123u64, 30u32)
+    assert !release_dispatch(mut sched, k, g0)
+    assert !sched.is_in_flight(k)
+
+    // Simulate 10 consecutive async budget rejections (past the 4-slot cap), releasing each before requeuing.
+    let _: u64 = mark_dirty_async(mut sched, k)
+    let round: u32 = 0u32
+    while round < 10u32 {
+        assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+        let abandoned_gen: u64 = out[0u64].generation
+        assert sched.is_in_flight(k)
+        assert release_dispatch(mut sched, k, abandoned_gen)
+        assert !release_dispatch(mut sched, k, abandoned_gen)
+        assert !sched.is_in_flight(k)
+        let _: u64 = mark_dirty_async(mut sched, k)
+        round += 1u32
+    }
+    assert sched.stats.committed == 1u64
+    assert sched.stats.stale_dropped == 0u64
+    assert sched.stats.total_quads == 30u64
+    assert sched.vis_mask_of(k) == 0x123u64
+    assert sched.quad_count_of(k) == 30u32
+
+    // Simulate 10 consecutive tracked-section provider misses (mark, pop, release without requeue).
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    assert commit_result(mut sched, k, out[0u64].generation, 0x456u64, 44u32)
+    let miss: u32 = 0u32
+    while miss < 10u32 {
+        let gm: u64 = mark_dirty_async(mut sched, k)
+        assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32 && out[0u64].generation == gm
+        assert release_dispatch(mut sched, k, gm)
+        assert !sched.is_in_flight(k)
+        assert !sched.is_queued(k)
+        assert sched.vis_mask_of(k) == 0x456u64
+        assert sched.quad_count_of(k) == 44u32
+        assert sched.stats.total_quads == 44u64
+        assert sched.stats.committed == 2u64
+        assert sched.stats.stale_dropped == 0u64
+        miss += 1u32
+    }
+
+    // Releasing an older superseded dispatch while saturated unblocks queued work and keeps other slots tracked.
+    let g1: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g2: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g3: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g4: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g5: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 0u32
+    assert !release_dispatch(mut sched, k, g5)
+    assert release_dispatch(mut sched, k, g2)
+    assert sched.is_in_flight(k)
+    assert sched.is_queued(k)
+    assert sched.generation_of(k) == g5
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32 && out[0u64].generation == g5
+    assert commit_result(mut sched, k, g5, CAVE_VIS_ALL, 60u32)
+    assert sched.is_in_flight(k)
+    assert release_dispatch(mut sched, k, g3)
+    assert release_dispatch(mut sched, k, g4)
+    assert sched.is_in_flight(k)
+    assert release_dispatch(mut sched, k, g1)
+    assert !sched.is_in_flight(k)
+    assert sched.quad_count_of(k) == 60u32
+    assert sched.stats.stale_dropped == 0u64
+}
+
+test "MeshScheduler pop_immediate_batch never drains async jobs when immediate lane is saturated" {
+    let sched: MeshScheduler = MeshScheduler.new(16u64)
+    let k_sat: SectionKey = SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_imm: SectionKey = SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let k_async_a: SectionKey = SectionKey.new(0i32, 4i32, 0i32, 0i32)
+    let k_async_b: SectionKey = SectionKey.new(0i32, 5i32, 0i32, 0i32)
+    let out: [MeshJob; 4] = [MeshJob.empty(); 4]
+    let empty_out: [MeshJob; 0] = []
+
+    assert pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 0u32
+
+    // Saturate k_sat with 4 in-flight generations, then promote it to immediate.
+    let g1: u64 = mark_dirty_async(mut sched, k_sat)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g2: u64 = mark_dirty_async(mut sched, k_sat)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g3: u64 = mark_dirty_async(mut sched, k_sat)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g4: u64 = mark_dirty_async(mut sched, k_sat)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 1u32, mut out) == 1u32
+    let g5: u64 = mark_dirty_immediate(mut sched, k_sat)
+    assert sched.is_immediate_queued(k_sat)
+
+    let g_imm: u64 = mark_dirty_immediate(mut sched, k_imm)
+    let g_aa: u64 = mark_dirty_async(mut sched, k_async_a)
+    let g_ab: u64 = mark_dirty_async(mut sched, k_async_b)
+    assert sched.stats.queued_immediate == 2u64
+    assert sched.stats.queued_async == 2u64
+
+    // Zero max_count and empty output buffer leave both lanes untouched.
+    assert pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 0u32, mut out) == 0u32
+    assert pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut empty_out) == 0u32
+    assert sched.stats.queued_immediate == 2u64
+    assert sched.stats.queued_async == 2u64
+
+    // Phase-1 style drain loop pulls only k_imm, skips saturated k_sat, and stops at 0 without touching async.
+    let imm_popped: u32 = 0u32
+    let iters: u32 = 0u32
+    while sched.stats.queued_immediate > 0u64 {
+        let n: u32 = pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out)
+        iters += 1u32
+        if n == 0u32 {
+            break
+        }
+        assert n == 1u32
+        assert out[0u64].key == k_imm && out[0u64].generation == g_imm && out[0u64].immediate
+        imm_popped += n
+    }
+    assert imm_popped == 1u32
+    assert iters == 2u32
+    assert sched.stats.queued_immediate == 1u64
+    assert sched.stats.queued_async == 2u64
+    assert sched.is_immediate_queued(k_sat)
+    assert sched.is_queued(k_async_a) && sched.generation_of(k_async_a) == g_aa
+    assert sched.is_queued(k_async_b) && sched.generation_of(k_async_b) == g_ab
+
+    // Zero-alloc @budget probe for pop_immediate_batch + release_dispatch.
+    let _: bool = commit_result(mut sched, k_imm, g_imm, CAVE_VIS_ALL, 12u32)
+    assert mst_budget_sched_imm_release(mut sched, k_sat, mut out) == (0u32, false)
+    let g_imm2: u64 = mark_dirty_immediate(mut sched, k_imm)
+    assert mst_budget_sched_imm_release(mut sched, k_imm, mut out) == (1u32, true)
+    assert out[0u64].generation == g_imm2
+    assert !sched.is_in_flight(k_imm)
+
+    // Releasing one saturated slot lets pop_immediate_batch dispatch g5 while still leaving async untouched.
+    assert release_dispatch(mut sched, k_sat, g1)
+    assert pop_immediate_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32
+    assert out[0u64].key == k_sat && out[0u64].generation == g5 && out[0u64].immediate
+    assert sched.stats.queued_immediate == 0u64
+    assert sched.stats.queued_async == 2u64
+    assert release_dispatch(mut sched, k_sat, g2)
+    assert release_dispatch(mut sched, k_sat, g3)
+    assert release_dispatch(mut sched, k_sat, g4)
+    assert release_dispatch(mut sched, k_sat, g5)
+    assert !sched.is_in_flight(k_sat)
 }
