@@ -2370,3 +2370,97 @@ test "jvl_t_config_open_disables_background_search_edits" {
         on_shutdown()
     }
 }
+
+test "jei_v2_pause_screen_suppression_hotbar_clearance_and_catalog_order" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.5f64, y: 64.0f64, z: 0.5f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+        marrow.sim_set_gui_screen(sim, true, 1u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32).is_some()
+
+        // 1. ui.mc_pause_screen == "1" suppresses JEI completely with 0 heap allocs and 0 draws.
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_pause_screen", "1")
+        })
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // Clearing ui.mc_pause_screen restores the overlay.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("ui.mc_pause_screen", "0")
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32).is_some()
+
+        // 2. When no screen is open (always_show = 1), narrow viewport keeps right panel clear of hotbar (182x24).
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 427i32
+            s.viewport_h = 240i32
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let .Some(narrow_r) = jvl_t_find_right_panel_excl(sim, 427.0f32, 240.0f32) else { assert false; return }
+        let hb_right: f32 = std.f32.floor((427.0f32 - 182.0f32) * 0.5f32) + 182.0f32
+        assert narrow_r.x >= hb_right || (narrow_r.y + narrow_r.h) <= (240.0f32 - 24.0f32)
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+        on_shutdown()
+    }
+
+    // 3. Default catalog sort places minecraft: (building_blocks before ingredients) before enderio:,
+    //    and primary enderio items (including base clear_glass) before bulk clear_glass_* / fused_quartz_* variants.
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let empty_tags: [str; 0] = []
+    let _: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("enderio:clear_glass_red")),
+        full_id: "enderio:clear_glass_red", name: "Red Clear Glass", mod_id: "enderio", tooltip: "", color: "red",
+    }, empty_tags)
+    let _: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("enderio:fused_quartz_blue")),
+        full_id: "enderio:fused_quartz_blue", name: "Blue Fused Quartz", mod_id: "enderio", tooltip: "", color: "blue",
+    }, empty_tags)
+    let _: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("enderio:clear_glass")),
+        full_id: "enderio:clear_glass", name: "Clear Glass", mod_id: "enderio", tooltip: "", color: "",
+    }, empty_tags)
+    let _: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("enderio:alloy_smelter")),
+        full_id: "enderio:alloy_smelter", name: "Alloy Smelter", mod_id: "enderio", tooltip: "", color: "",
+    }, empty_tags)
+    let i_stick: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("minecraft:stick")),
+        full_id: "minecraft:stick", name: "Stick", mod_id: "minecraft", tooltip: "", color: "",
+    }, empty_tags)
+    let _: bool = jei_set_catalog_creative_tab(mut st, i_stick, "minecraft:ingredients")
+    let i_stone: u32 = jei_register_canonical_entry(mut st, JeiCanonicalEntry {
+        key: content.CanonicalKey.new(content.RES_KIND_ITEM, content.id_hash_full("minecraft:stone")),
+        full_id: "minecraft:stone", name: "Stone", mod_id: "minecraft", tooltip: "", color: "",
+    }, empty_tags)
+    let _: bool = jei_set_catalog_creative_tab(mut st, i_stone, "minecraft:building_blocks")
+    jhk_dedup_and_sync_catalog(mut st)
+    jhk_sort_catalog_default(mut st)
+    assert st.catalog_ids.len() == 6u64
+    assert st.catalog_ids[0u64] == "minecraft:stone"
+    assert st.catalog_ids[1u64] == "minecraft:stick"
+    assert st.catalog_ids[2u64] == "enderio:alloy_smelter"
+    assert st.catalog_ids[3u64] == "enderio:clear_glass"
+    assert st.catalog_ids[4u64] == "enderio:fused_quartz_blue"
+    assert st.catalog_ids[5u64] == "enderio:clear_glass_red"
+}
