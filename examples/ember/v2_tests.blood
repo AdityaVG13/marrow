@@ -11,12 +11,12 @@ priv fn v2t_budget_client_tick(mut st: EmberV2State) needs { marrow.Core, marrow
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core } {
+priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
     on_server_tick_v2()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
+priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
     on_client_tick_v2()
 }
 
@@ -49,6 +49,7 @@ test "ember_v2_color_command_parser_and_save_persistence" {
     provide { marrow.SimHostV2(sim) } {
         init_v2(mut st2)
         on_init_v2()
+        reset_live_state()
     }
     assert st2.slash_rgba == 0x38BDF8FFu32
 }
@@ -64,6 +65,8 @@ test "ember_v2_f10_panel_and_zero_alloc_ticks" {
     let st: EmberV2State = EmberV2State.new()
     provide { marrow.SimHostV2(sim) } {
         init_v2(mut st)
+        // Allocate and hydrate the resident std.hot box once before checking steady-state 0-alloc ticks.
+        on_init_v2()
         v2t_budget_server_tick(mut st)
         v2t_budget_client_tick(mut st)
         assert v2t_budget_on_server_tick() == 7u64
@@ -79,6 +82,7 @@ test "ember_v2_f10_panel_and_zero_alloc_ticks" {
         v2t_budget_client_tick(mut st)
         assert v2t_budget_on_client_tick()
         on_hud_2d()
+        reset_live_state()
     }
     assert st.hud_open
     let hud_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
@@ -396,4 +400,68 @@ test "ember_v2_toast_advancement_sharp_plate_and_queue" {
             && s.glyphs[1u64].content == "Kiln Master (+100 XP)"
     })
     assert goal_ok
+}
+
+test "ember_v2_std_hot_handle_stability_and_reset" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 12u64
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#38BDF8")
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        // Fresh host has no live box; idle on_hud_2d does not allocate a box.
+        assert !live_state_snapshot().present
+        on_hud_2d()
+        assert !live_state_snapshot().present
+        reset_live_state()
+        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+
+        // Corrupt handle is replaced cleanly by on_init_v2 and anchored as 16 hex digits.
+        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "not_hex")
+        on_init_v2()
+        let h0: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
+        assert h0.len() == 16u64
+        let s0: EmberLiveSnapshot = live_state_snapshot()
+        assert s0.present && s0.initialized && s0.slash_rgba == 0x38BDF8FFu32 && !s0.hud_open
+
+        // Server ticks, F10 rising-edge toggle, release, and HUD reuse the exact same handle.
+        assert on_server_tick_v2() == 12u64
+        assert on_server_tick_v2() == 12u64
+        marrow.sim_set_key(sim, KEY_F10_V2, true)
+        assert on_client_tick_v2()
+        // Holding F10 does not double-toggle.
+        assert on_client_tick_v2()
+        marrow.sim_set_key(sim, KEY_F10_V2, false)
+        assert !on_client_tick_v2()
+        on_hud_2d()
+        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "") == h0
+        let s1: EmberLiveSnapshot = live_state_snapshot()
+        assert s1.server_ticks == 2u64 && s1.client_ticks == 3u64 && s1.hud_open && !s1.prev_f10
+
+        // Reset drops the box and clears handle without erasing persisted slash color config.
+        reset_live_state()
+        assert !live_state_snapshot().present
+        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+        assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#38BDF8"
+
+        // Re-initializing allocates a new generation handle and reloads persisted config.
+        on_init_v2()
+        let h1: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
+        assert h1.len() == 16u64 && h1 != h0
+        let s2: EmberLiveSnapshot = live_state_snapshot()
+        assert s2.present && s2.initialized && s2.slash_rgba == 0x38BDF8FFu32 && !s2.hud_open && s2.server_ticks == 0u64
+
+        // Reset clears stale or corrupt handles and is idempotent.
+        reset_live_state()
+        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "00000000deadbeef")
+        assert !live_state_snapshot().present
+        reset_live_state()
+        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "zz_bad")
+        reset_live_state()
+        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+    }
 }

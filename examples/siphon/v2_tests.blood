@@ -6,12 +6,12 @@ priv fn v2t_budget_step_link(link: SiphonLink) -> i64 needs { marrow.WorldRead, 
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Net } {
+priv fn v2t_budget_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Net, marrow.Save } {
     on_client_tick_v2()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+priv fn v2t_budget_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
     on_net_s2c()
 }
 
@@ -157,6 +157,7 @@ test "siphon_v2_blob_codec_server_tick_net_and_hud" {
     provide { marrow.SimHostV2(sim) } {
         assert v2t_budget_client_tick()
         on_hud_2d()
+        reset_live_state()
     }
     let hud_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         if s.surfaces.len() == 0u64 { return false }
@@ -224,5 +225,78 @@ test "siphon_v2_codec_zero_alloc_self_link_and_saturation" {
             .Some((_l, tot)) => assert tot == std.u64.MAX
             .None => assert false
         }
+        reset_live_state()
+    }
+}
+
+test "siphon_v2_std_hot_handle_stability_and_reset" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let item_mask: u8 = resource.kind_mask_bit(resource.ResourceKind.Item)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 19u32, 0u32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 65i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 64i32, 0i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    provide { marrow.SimHostV2(sim) } {
+        let _ = marrow.WorldWrite.storage_transfer(0i32, 0i32, 65i32, 0i32, FACE_DOWN, iron, 5i64, false)
+
+        // Fresh host has no live box; reset on empty state is a no-op.
+        assert !live_state_snapshot().present
+        reset_live_state()
+        assert marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+
+        // Corrupt non-hex handle is replaced cleanly by a 16-hex-digit std.hot handle.
+        marrow.Save.cfg_set(SHK_LIVE_HANDLE_CFG_KEY, "not_hex")
+        assert on_server_tick_v2() == 1i64
+        let h0: str = marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "")
+        assert h0.len() == 16u64
+        let s0: SiphonLiveSnapshot = live_state_snapshot()
+        assert s0.present && s0.hydrated && s0.moved_total == 1u64 && s0.server_ticks == 1u64
+
+        // Subsequent ticks and net/client hooks reuse the exact same std.hot handle in O(1) RAM.
+        assert on_server_tick_v2() == 1i64
+        assert !on_client_tick_v2()
+        assert !on_net_s2c()
+        let pkt: [u8; 24] = [0u8; 24]
+        assert encode_sync_msg(SiphonSyncMsg { tick: 2u64, node_count: 1u32, total_energy: 2u64, throughput: 1u32 }, mut pkt)
+        marrow.sim_push_packet(sim, marrow.channel_hash(SYNC_CHANNEL), 0u32, pkt)
+        assert on_net_s2c()
+        assert marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "") == h0
+        let s1: SiphonLiveSnapshot = live_state_snapshot()
+        assert s1.present && s1.moved_total == 2u64 && s1.server_ticks == 2u64
+        assert s1.client_ticks == 1u64 && s1.sync_rx_count == 1u64 && s1.last_sync_total == 2u64
+
+        // Overwriting the save blob while resident does not clobber cached RAM state until reset.
+        let blob: [u8; 48] = [0u8; 48]
+        assert encode_siphon_link_blob(SiphonLink.default_vertical(), 50u64, mut blob)
+        assert marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
+        assert on_server_tick_v2() == 1i64
+        assert live_state_snapshot().moved_total == 3u64
+
+        // Re-seed blob, reset box, and confirm handle is cleared while save blob survives.
+        assert encode_siphon_link_blob(SiphonLink.default_vertical(), 77u64, mut blob)
+        assert marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
+        reset_live_state()
+        assert !live_state_snapshot().present
+        assert marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+
+        // Re-acquiring allocates a fresh generation handle and re-hydrates from save blob.
+        assert on_server_tick_v2() == 1i64
+        let h1: str = marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "")
+        assert h1.len() == 16u64 && h1 != h0
+        let s2: SiphonLiveSnapshot = live_state_snapshot()
+        assert s2.present && s2.hydrated && s2.moved_total == 78u64 && s2.server_ticks == 1u64
+
+        // Reset clears stale or corrupt handles and is idempotent.
+        reset_live_state()
+        marrow.Save.cfg_set(SHK_LIVE_HANDLE_CFG_KEY, "00000000deadbeef")
+        assert !live_state_snapshot().present
+        reset_live_state()
+        assert marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+        marrow.Save.cfg_set(SHK_LIVE_HANDLE_CFG_KEY, "zz_bad")
+        reset_live_state()
+        assert marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
     }
 }
