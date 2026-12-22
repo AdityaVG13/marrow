@@ -1250,3 +1250,264 @@ test "portbus_bridge_raw_64bit_hashes_external_storage_and_roundtrip" {
     let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
     assert storage.StorageNetwork.get(w.storage, imp_key) > 0i64
 }
+
+test "portbus_bridge_raw_hash_preserved_on_empty_export_interface_and_collisions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Three distinct 64-bit hashes that share low 56 bits and fold to the exact same 28-bit ResourceKey.
+    let h1: u64 = 0xB2E6_3AF1_F35C_62B1u64
+    let h2: u64 = 0xC2E6_3AF1_F35C_62B1u64
+    let h3: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    let .Some(folded_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, h1),
+        0u32,
+    ) else {
+        assert false
+        return
+    }
+    assert content.canonical_to_resource_key_bits(content.CanonicalKey.new(content.RES_KIND_ITEM, h2), 0u32) == .Some(folded_bits)
+    assert content.canonical_to_resource_key_bits(content.CanonicalKey.new(content.RES_KIND_ITEM, h3), 0u32) == .Some(folded_bits)
+    let folded_key: resource.ResourceKey = resource.key_from_bits(folded_bits)
+
+    let up_fast: UpgradeSet = UpgradeSet.empty()
+    up_fast.stack = true
+    up_fast.speed = 4u8
+
+    // 1. Import h1 (meta 0), export to an empty unfiltered port, then extract by original h1.
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 0i64)
+    let imp: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 0i32, 64i32, 10i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, imp, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w, imp, up_fast)
+    let exp: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 0i32, 64i32, 12i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, exp, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w, exp, up_fast)
+    let ef: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef, folded_key)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move ef)
+
+    let k_src: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_dst: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 12i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_src, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h1, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_dst, SLOT_EIO, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    match marrow.sim_port_get(sim, k_dst) {
+        .Some(v) => assert v.resource_hash == h1 && v.meta_id == 0u32 && v.amount == 1i64,
+        .None => assert false,
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 12i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h1, 0u32, 1i64, false) == 1i64
+    }
+
+    // 2. Distinct colliding hashes (h1 and h2) remain separate across empty exports and filters.
+    let (w2, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 0i64)
+    let imp_a: u32 = RsNodePool.add_importer(mut w2.nodes, 0i32, 0i32, 64i32, 20i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, imp_a, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, imp_a, up_fast)
+    let imp_b: u32 = RsNodePool.add_importer(mut w2.nodes, 0i32, 0i32, 64i32, 21i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, imp_b, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, imp_b, up_fast)
+    let exp_c: u32 = RsNodePool.add_exporter(mut w2.nodes, 0i32, 0i32, 64i32, 22i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, exp_c, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, exp_c, up_fast)
+    let ef2: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef2, folded_key)
+    assert RsNodePool.set_exporter_filter(mut w2.nodes, exp_c, move ef2)
+
+    let k_in_a: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 20i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_in_b: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 21i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_out_c: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 22i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_in_a, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h1, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_in_b, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h2, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_out_c, SLOT_EIO, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+
+    let sync2: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let t: u32 = 0u32
+    while t < 8u32 {
+        let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w2, mut sync2) }
+        t += 1u32
+    }
+    // Only h1 (amount 1) is exported into k_out_c; h2 must remain in storage without merging into h1.
+    match marrow.sim_port_get(sim, k_out_c) {
+        .Some(v) => assert v.resource_hash == h1 && v.amount == 1i64,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w2.storage, folded_key) == 1i64
+
+    // After draining h1, the next exporter pulse emits h2 with its original raw hash.
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 22i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h1, 0u32, 1i64, false) == 1i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let t2: u32 = 0u32
+    while t2 < 4u32 {
+        let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w2, mut sync2) }
+        t2 += 1u32
+    }
+    match marrow.sim_port_get(sim, k_out_c) {
+        .Some(v) => assert v.resource_hash == h2 && v.amount == 1i64,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w2.storage, folded_key) == 0i64
+
+    // A port filtered to a third colliding hash h3 receives 0 when only h1 is stored.
+    // Leave h2 in k_out_c so exp_c cannot export h1 there while exp_f3 is tested.
+    let k_f3: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 23i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_f3, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h3, 0u32, 0i64, 64i64, marrow.PORT_FLAG_FILTERED)
+    let exp_f3: u32 = RsNodePool.add_exporter(mut w2.nodes, 0i32, 0i32, 64i32, 23i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, exp_f3, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, exp_f3, up_fast)
+    let ef3: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef3, folded_key)
+    assert RsNodePool.set_exporter_filter(mut w2.nodes, exp_f3, move ef3)
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 1i32, 64i32, 20i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h1, 0u32, 1i64, false) == 1i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let t3: u32 = 0u32
+    while t3 < 4u32 {
+        let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w2, mut sync2) }
+        t3 += 1u32
+    }
+    assert pbt_port_amt(sim, k_f3) == 0i64
+    match marrow.sim_port_get(sim, k_out_c) {
+        .Some(v) => assert v.resource_hash == h2 && v.amount == 1i64,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w2.storage, folded_key) == 1i64
+
+    // 3. Interface staging into an empty endpoint preserves raw hash and keeps colliding hashes separate.
+    let (w3, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 0i64)
+    let imp_i: u32 = RsNodePool.add_importer(mut w3.nodes, 0i32, 0i32, 64i32, 30i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w3.nodes, imp_i, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w3, imp_i, up_fast)
+    let imp_i2: u32 = RsNodePool.add_importer(mut w3.nodes, 0i32, 0i32, 64i32, 31i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w3.nodes, imp_i2, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w3, imp_i2, up_fast)
+    let iface: u32 = RsNodePool.add_interface(mut w3.nodes, 0i32, 0i32, 64i32, 32i32)
+    assert RsNodePool.set_interface_export_slot(mut w3.nodes, iface, 0u64, .Some(resource.stack_new(folded_key, 4i64)))
+
+    let k_ii1: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 30i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_ii2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 31i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_if: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 32i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_ii1, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h1, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_ii2, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h2, 0u32, 1i64, 64i64, 0u32)
+
+    let sync3: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w3, mut sync3) }
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w3, mut sync3) }
+    match marrow.sim_port_get(sim, k_if) {
+        .Some(v) => assert v.resource_hash == h1 && v.meta_id == 0u32 && v.amount == 1i64,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w3.storage, folded_key) == 1i64
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 32i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, h1, 0u32, 1i64, false) == 1i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w3, mut sync3) }
+    match marrow.sim_port_get(sim, k_if) {
+        .Some(v) => assert v.resource_hash == h2 && v.meta_id == 0u32 && v.amount == 1i64,
+        .None => assert false,
+    }
+
+    // 4. ExternalStorage holding h1 does not accept colliding h2, and exporting from it preserves h1.
+    let (w4, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 0i64)
+    let ext: u32 = RsNodePool.add_external_storage(mut w4.nodes, 0i32, 0i32, 64i32, 40i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 50i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w4.nodes, ext, world_pool.FACE_EAST)
+    let imp_e: u32 = RsNodePool.add_importer(mut w4.nodes, 0i32, 0i32, 64i32, 41i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w4.nodes, imp_e, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w4, imp_e, up_fast)
+    let exp_e: u32 = RsNodePool.add_exporter(mut w4.nodes, 0i32, 0i32, 64i32, 42i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w4.nodes, exp_e, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w4, exp_e, up_fast)
+    let ef4: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut ef4, folded_key)
+    assert RsNodePool.set_exporter_filter(mut w4.nodes, exp_e, move ef4)
+
+    let k_ext: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 40i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_ie: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 41i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_oe: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 42i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, k_ext, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h1, 0u32, 2i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_ie, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h2, 0u32, 1i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_oe, SLOT_EIO, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+
+    let sync4: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w4, mut sync4) }
+    // h2 was rejected by h1's external storage, routed to disk, and exported cleanly as h2.
+    match marrow.sim_port_get(sim, k_ext) {
+        .Some(v) => assert v.resource_hash == h1 && v.amount == 2i64,
+        .None => assert false,
+    }
+    match marrow.sim_port_get(sim, k_oe) {
+        .Some(v) => assert v.resource_hash == h2 && v.amount == 1i64,
+        .None => assert false,
+    }
+
+    // Drain k_oe, then exporting directly from the external storage preserves h1 (amount 2).
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 42i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h2, 0u32, 1i64, false) == 1i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let t4: u32 = 0u32
+    while t4 < 4u32 {
+        let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w4, mut sync4) }
+        t4 += 1u32
+    }
+    match marrow.sim_port_get(sim, k_oe) {
+        .Some(v) => assert v.resource_hash == h1 && v.amount == 2i64,
+        .None => assert false,
+    }
+    assert pbt_port_amt(sim, k_ext) == 0i64
+
+    // 5. Raw fluid hash roundtrips cleanly through import and empty-port export and interface staging.
+    let fh1: u64 = 0xF2E6_3AF1_F35C_62B1u64
+    let fh2: u64 = 0xE2E6_3AF1_F35C_62B1u64
+    let .Some(ffolded_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_FLUID, fh1),
+        19u32,
+    ) else {
+        assert false
+        return
+    }
+    assert content.canonical_to_resource_key_bits(content.CanonicalKey.new(content.RES_KIND_FLUID, fh2), 19u32) == .Some(ffolded_bits)
+    let ffolded_key: resource.ResourceKey = resource.key_from_bits(ffolded_bits)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+
+    let (w5, _, _): (RsWorld, u32, u32) = pbt_basic_world(0i64, 16i64 * bkt)
+    let imp_f1: u32 = RsNodePool.add_importer(mut w5.nodes, 0i32, 0i32, 64i32, 50i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w5.nodes, imp_f1, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w5, imp_f1, up_fast)
+    let imp_f2: u32 = RsNodePool.add_importer(mut w5.nodes, 0i32, 0i32, 64i32, 51i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w5.nodes, imp_f2, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w5, imp_f2, up_fast)
+    let iface_f: u32 = RsNodePool.add_interface(mut w5.nodes, 0i32, 0i32, 64i32, 52i32)
+    assert RsNodePool.set_interface_export_slot(mut w5.nodes, iface_f, 0u64, .Some(resource.stack_new(ffolded_key, 2i64 * bkt)))
+
+    let k_fi1: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 50i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_fi2: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 51i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_iff: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 52i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_fi1, SLOT_MEK, marrow.PORT_ACCESS_BOTH, fh1, 19u32, bkt, 8i64 * bkt, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fi2, SLOT_MEK, marrow.PORT_ACCESS_BOTH, fh2, 19u32, bkt, 8i64 * bkt, 0u32)
+
+    let sync5: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w5, mut sync5) }
+    match marrow.sim_port_get(sim, k_iff) {
+        .Some(v) => assert v.resource_hash == fh1 && v.meta_id == 19u32 && v.amount == bkt,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w5.storage, ffolded_key) == bkt
+}

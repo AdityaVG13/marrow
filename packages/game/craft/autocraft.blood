@@ -221,6 +221,8 @@ priv struct SolverState {
     pub nodes_visited: u32
     pub max_steps: u32
     pub abort_err: u32
+    pub exact_first: bool
+    pub saw_deferred_exact: bool
 }
 
 priv fn find_item_count(items: [(u64, i64)], key: u64) -> i64 {
@@ -278,6 +280,8 @@ priv fn state_new(max_steps: u32) -> SolverState {
         nodes_visited: 0u32
         max_steps: max_steps
         abort_err: CRAFT_OK
+        exact_first: false
+        saw_deferred_exact: false
     }
 }
 
@@ -551,6 +555,7 @@ priv fn reset_for_preview(mut st: SolverState) {
     st.stack.clear()
     st.total_energy = 0i64
     st.abort_err = CRAFT_OK
+    st.saw_deferred_exact = false
 }
 
 priv fn ancestor_pinned_avail(
@@ -855,34 +860,60 @@ priv fn coalesce_recipe_ings(
     while first_tag < end && !st.coal_ings[first_tag].is_tag {
         first_tag += 1u64
     }
-    if first_tag < end && tags.tag_ids.len() > 0u64 {
-        let scan: u64 = first_tag + 1u64
-        while scan < end {
-            let item: CoalIng = st.coal_ings[scan]
-            if !item.is_tag {
-                let dst: u64 = scan
-                let t: u64 = first_tag
-                while t < scan {
-                    let prev: CoalIng = st.coal_ings[t]
-                    if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
-                        dst = t
-                        break
-                    }
-                    t += 1u64
+    if first_tag < end {
+        if st.exact_first {
+            let tags_tmp: Vec<CoalIng> = Vec.with_capacity<CoalIng>(end - first_tag)
+            let w: u64 = first_tag
+            let r_i: u64 = first_tag
+            while r_i < end {
+                let item: CoalIng = st.coal_ings[r_i]
+                if item.is_tag {
+                    tags_tmp.push(item)
+                } else {
+                    st.coal_ings[w] = item
+                    w += 1u64
                 }
-                if dst < scan {
-                    let shift: u64 = scan
-                    while shift > dst {
-                        st.coal_ings[shift] = st.coal_ings[shift - 1u64]
-                        shift -= 1u64
-                    }
-                    st.coal_ings[dst] = item
-                    if dst == first_tag {
-                        first_tag += 1u64
-                    }
-                }
+                r_i += 1u64
             }
-            scan += 1u64
+            let t_i: u64 = 0u64
+            while t_i < tags_tmp.len() {
+                st.coal_ings[w] = tags_tmp[t_i]
+                w += 1u64
+                t_i += 1u64
+            }
+        } else if tags.tag_ids.len() > 0u64 {
+            let scan: u64 = first_tag + 1u64
+            while scan < end {
+                let item: CoalIng = st.coal_ings[scan]
+                if !item.is_tag {
+                    let dst: u64 = scan
+                    let t: u64 = first_tag
+                    while t < scan {
+                        let prev: CoalIng = st.coal_ings[t]
+                        if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
+                            dst = t
+                            break
+                        }
+                        t += 1u64
+                    }
+                    if dst < scan {
+                        let shift: u64 = scan
+                        while shift > dst {
+                            st.coal_ings[shift] = st.coal_ings[shift - 1u64]
+                            shift -= 1u64
+                        }
+                        st.coal_ings[dst] = item
+                        if dst == first_tag {
+                            first_tag += 1u64
+                        } else {
+                            st.saw_deferred_exact = true
+                        }
+                    } else {
+                        st.saw_deferred_exact = true
+                    }
+                }
+                scan += 1u64
+            }
         }
     }
     (COAL_OK, end.to_u32())
@@ -2050,6 +2081,7 @@ priv fn plan_inner(
     let stock_bit: u8 = if mode == MODE_SATISFY { 1u8 } else { 0u8 }
 
     // Pass 1: strict solve (no missing items allowed, full backtracking).
+    st.exact_first = false
     let (ok, _, _): (bool, bool, bool) = run_solver(
         mut st,
         recipes,
@@ -2060,6 +2092,25 @@ priv fn plan_inner(
     )
     if st.abort_err != CRAFT_OK {
         return empty_plan(false, st.abort_err, st.nodes_visited)
+    }
+    if !ok && st.saw_deferred_exact {
+        // Retry once with all exact ingredients placed ahead of tags so an exact
+        // ingredient's sub-recipe can borrow a tag member as a catalyst before the tag claims it.
+        reset_for_preview(mut st)
+        st.exact_first = true
+        let (ok_ef, _, _): (bool, bool, bool) = run_solver(
+            mut st,
+            recipes,
+            tags,
+            root_slot,
+            count,
+            pack_flags(stock_bit, 0u8, 0u8),
+        )
+        st.exact_first = false
+        if st.abort_err != CRAFT_OK {
+            return empty_plan(false, st.abort_err, st.nodes_visited)
+        }
+        ok = ok_ef
     }
     if ok {
         if !plan_replay_fits_i64(st, recipes) {

@@ -3871,3 +3871,62 @@ test "autocraft_disjoint_exact_input_keeps_order_for_earlier_tag_catalyst" {
     )
     assert !pm_short.ok && pm_short.err_code == CRAFT_ERR_MISSING
 }
+
+test "autocraft_retries_exact_first_when_exact_input_borrows_tag_member_catalyst" {
+    let item_a: u64 = 10u64
+    let item_b: u64 = 20u64
+    let item_c: u64 = 30u64
+    let target: u64 = 40u64
+    let tag_t: u64 = 100u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, tag_t, item_a)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Making B consumes C while borrowing A as a reusable catalyst. No recipe produces A.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_c, 1i64), Ingredient.catalyst(item_a, 1i64)],
+        [Output.guaranteed(item_b, 1i64)],
+        "make_b",
+    )
+    // Target consumes [#T, B] where #T = {A} and B is outside #T.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.tag(tag_t, 1i64), Ingredient.item(item_b, 1i64)],
+        [Output.guaranteed(target, 1i64)],
+        "make_target",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let p: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(item_a, 1i64), (item_c, 1i64)], target, 1i64,
+    )
+    assert p.ok
+    assert CraftPlan.reserved_of(p, item_a) == 1i64
+    assert CraftPlan.reserved_of(p, item_c) == 1i64
+    assert p.steps.len() == 2u64
+    assert p.steps[0u64].recipe_id == 1u32
+    assert p.steps[1u64].recipe_id == 2u32
+
+    let task: CraftTask = CraftTask.from_plan(p, target, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut task, idx, mut disp) == 2u32
+    assert task.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut task).view_of(), target) == 1i64
+
+    let pf: CraftPlan = AutocraftSolver.plan_craft(
+        solver, idx, tags, [(item_a, 1i64), (item_c, 1i64)], target, 1i64,
+    )
+    assert pf.ok && CraftPlan.reserved_of(pf, item_a) == 1i64 && CraftPlan.reserved_of(pf, item_c) == 1i64
+
+    // Missing A still fails cleanly with CRAFT_ERR_MISSING (preview counts both #T and make_b's catalyst).
+    let p_miss: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(item_c, 1i64)], target, 1i64,
+    )
+    assert !p_miss.ok && p_miss.err_code == CRAFT_ERR_MISSING
+    assert CraftPlan.missing_of(p_miss, item_a) == 2i64
+}

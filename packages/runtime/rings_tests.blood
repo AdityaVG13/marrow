@@ -2571,3 +2571,171 @@ test "msav partial or empty reload keeps world blocked until every mod loads" {
         assert bytes_to_str(buf[0u64..7u64]) == "m-laser"
     }
 }
+
+priv fn rgt_build_cube_pack() -> Vec<u8> {
+    let state_count: u32 = 4u32
+    let total: u64 = 32u64 + state_count.to_u64() * 16u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, 0x3244_4D4Du32)
+    wire.put_u32_le(mut out.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, state_count)
+    wire.put_u32_le(mut out.view_of_mut(), 28u64, total.to_u32())
+    let si: u32 = 0u32
+    while si < state_count {
+        let off: u64 = 32u64 + si.to_u64() * 16u64
+        let is_cube: bool = si == 1u32
+        out[off + 7u64] = if is_cube { 4u8 } else { 0u8 }
+        wire.put_u16_le(mut out.view_of_mut(), off + 8u64, if is_cube { 1u16 } else { 0xFFFFu16 })
+        wire.put_u32_le(mut out.view_of_mut(), off + 12u64, 0xFFFF_FFFFu32)
+        si += 1u32
+    }
+    out
+}
+
+priv fn rgt_build_indirect_rec(dim: i32, sx: i32, sy: i32, sz: i32) -> Vec<u8> {
+    // Indirect 4-bpe section (2-entry palette: [0=air, 1=cube], 256 u64 words) with 1 solid voxel at (0,0,0).
+    let total: u64 = ING_HDR_BYTES + 8u64 + 256u64 * 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, total.to_u32())
+    out[4u64] = ING_OP_INDIRECT
+    out[5u64] = 4u8
+    wire.put_u16_le(mut out.view_of_mut(), 6u64, (15u16 << 4u16))
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, dim)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, sx)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, sy)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, sz)
+    wire.put_u16_le(mut out.view_of_mut(), 24u64, 2u16)
+    wire.put_u16_le(mut out.view_of_mut(), 26u64, 256u16)
+    wire.put_u16_le(mut out.view_of_mut(), ING_HDR_BYTES, 0u16)
+    wire.put_u16_le(mut out.view_of_mut(), ING_HDR_BYTES + 2u64, 1u16)
+    wire.put_u64_le(mut out.view_of_mut(), ING_HDR_BYTES + 8u64, 1u64)
+    out
+}
+
+priv fn rgt_build_unload_rec(op_mode: u8, dim: i32, sx: i32, sy: i32, sz: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(ING_HDR_BYTES, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, ING_HDR_BYTES.to_u32())
+    out[4u64] = op_mode
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, dim)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, sx)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, sy)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, sz)
+    out
+}
+
+priv fn rgt_active_sections() -> u32 needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return 0u32
+    }
+    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    defer std.hot.box_put<RtGlAux>(ah, move a)
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a.terrain_pipe, .None)
+    let n: u32 = 0u32
+    if opt is .Some(tp) {
+        n = tp.active_sections
+        a.terrain_pipe = .Some(move tp)
+    }
+    n
+}
+
+priv fn rgt_queue_state() -> (u64, bool, bool) needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return (0u64, false, false)
+    }
+    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    defer std.hot.box_put<RtGlAux>(ah, move a)
+    (a.pending_terrain_ops.len(), a.terrain_pending_clear, a.terrain_pending_resync)
+}
+
+test "rt_gl_aux_terrain_unload_overflow_schedules_clear_and_resync_without_dropping_unload" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            let pack: Vec<u8> = rgt_build_cube_pack()
+            let crc: u32 = std.hash.crc32(pack.view_of())
+            assert rt_gl_aux_stage_mmdl2_bytes(move pack, crc)
+
+            // 1. Load and rebuild one resident section at (0, 0, 0, 0).
+            let r0: Vec<u8> = rgt_build_indirect_rec(0i32, 0i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(r0.view_of())
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, true, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert rgt_active_sections() == 1u32
+
+            // 2. Duplicate unloads coalesce without triggering overflow.
+            let u_dup: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 99i32, 0i32, 99i32)
+            let d: u64 = 0u64
+            while d < RT_TERRAIN_PENDING_MAX_OPS + 16u64 {
+                rt_gl_aux_terrain_enqueue_record(u_dup.view_of())
+                d += 1u64
+            }
+            let (q_dup, clr_dup, res_dup): (u64, bool, bool) = rgt_queue_state()
+            assert q_dup == 17u64 && !clr_dup && !res_dup
+            let unloaded_dup: bool = false
+            assert rt_gl_aux_terrain_flush_if_live(mut unloaded_dup)
+            assert rgt_active_sections() == 1u32
+
+            // 3. Queue resident section unload followed by 1,024 unrelated distinct unloads before replay.
+            let gl_before: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(
+                mock,
+                |mut st: gl_api.MockGlState| -> u64 { st.call_log.len() },
+            )
+            let u0: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 0i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(u0.view_of())
+            let i: u64 = 1u64
+            while i <= RT_TERRAIN_PENDING_MAX_OPS {
+                let ui: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, i.to_i32(), 0i32, 1i32)
+                rt_gl_aux_terrain_enqueue_record(ui.view_of())
+                i += 1u64
+            }
+            let gl_after_enq: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(
+                mock,
+                |mut st: gl_api.MockGlState| -> u64 { st.call_log.len() },
+            )
+            assert gl_after_enq == gl_before
+
+            let (q_ov, clr_ov, res_ov): (u64, bool, bool) = rgt_queue_state()
+            assert q_ov == 0u64 && clr_ov && res_ov
+            assert !rt_gl_aux_terrain_pipe_active(true)
+
+            // Replay clears the resident section instead of keeping a stale drawable mesh.
+            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert rgt_active_sections() == 0u32
+            let (q_post, clr_post, res_post): (u64, bool, bool) = rgt_queue_state()
+            assert q_post == 0u64 && !clr_post && res_post
+
+            // 4. World unload clears terrain_pending_resync.
+            assert rt_gl_aux_terrain_on_world_unload(true, 0i32) is .Some(false)
+            let (_q_w, clr_w, res_w): (u64, bool, bool) = rgt_queue_state()
+            assert !clr_w && !res_w
+
+            // 5. Load arriving after an unload-overflow clear is preserved after the clear replays.
+            rt_gl_aux_terrain_enqueue_record(r0.view_of())
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert rgt_active_sections() == 1u32
+            rt_gl_aux_terrain_enqueue_record(u0.view_of())
+            let j: u64 = 1u64
+            while j <= RT_TERRAIN_PENDING_MAX_OPS {
+                let uj: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, j.to_i32(), 0i32, 2i32)
+                rt_gl_aux_terrain_enqueue_record(uj.view_of())
+                j += 1u64
+            }
+            let r5: Vec<u8> = rgt_build_indirect_rec(0i32, 5i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(r5.view_of())
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert rgt_active_sections() == 1u32
+            // Unloading (5, 0, 0) now drops active_sections to 0, proving (0, 0, 0) was evicted.
+            let u5: Vec<u8> = rgt_build_unload_rec(ING_OP_UNLOAD_SEC, 0i32, 5i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(u5.view_of())
+            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert rgt_active_sections() == 0u32
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
