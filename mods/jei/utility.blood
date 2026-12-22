@@ -25,6 +25,14 @@ pub const UTILITY_MAX_PERM_LEVEL: u8 = 4u8
 /// Number of Minecraft world ticks in one full day-night cycle.
 pub const UTILITY_DAY_TICKS: i64 = 24000i64
 
+/// Maximum item count allowed in a single `GiveItem` (`JUT1`) or `CheatGiveRequest` (`JUT2`)
+/// request (`36 * 64 = 2304`, one full player inventory).
+///
+/// Matches `JHK_MAX_GIVE_COUNT` in `mods/jei/hooks.blood` and
+/// `VanillaJeiTransferBridge.MAX_GIVE_COUNT`. Decoders validate the full signed 64-bit wire
+/// count against `1..=JEI_MAX_GIVE_COUNT` before any narrowing.
+pub const JEI_MAX_GIVE_COUNT: i64 = 2304i64
+
 /// Status code returned when a utility packet is valid and authorized.
 pub const UTILITY_STATUS_OK: u16 = 200u16
 
@@ -100,7 +108,7 @@ pub enum UtilityAction {
     TrashCursor
     /// Restore one of the `7` saved inventory snapshots (`0..=6`).
     LoadSaveSlot(u8)
-    /// Grant `(resource_key_bits, count)` directly into the player inventory.
+    /// Grant `(resource_key_bits, count)` (`1..=JEI_MAX_GIVE_COUNT`) directly into the player inventory.
     GiveItem(u64, i64)
 }
 
@@ -150,16 +158,20 @@ pub fn UtilityState.toggle_visible(mut st: UtilityState) -> bool {
 ///
 /// Zero client-only trust: every action is denied when `perm_level < 2` or
 /// `!cheat_enabled`. `LoadSaveSlot` additionally requires `slot < 7`, and
-/// `GiveItem` additionally requires a non-zero key and strictly positive count.
+/// `GiveItem` additionally requires a non-zero key and count in `1..=JEI_MAX_GIVE_COUNT` (`1..=2304`).
 pub fn authorize_utility(action: UtilityAction, perm_level: u8, cheat_enabled: bool) -> bool {
     if perm_level < UTILITY_MIN_PERM_LEVEL || !cheat_enabled {
         return false
     }
     match action {
         .LoadSaveSlot(slot) => slot.to_u64() < INV_SAVE_SLOTS,
-        .GiveItem(key, count) => key != 0u64 && count > 0i64,
+        .GiveItem(key, count) => key != 0u64 && ut_is_valid_give_count(count),
         _ => true,
     }
+}
+
+priv fn ut_is_valid_give_count(count: i64) -> bool {
+    count >= 1i64 && count <= JEI_MAX_GIVE_COUNT
 }
 
 /// Returns the slash command text corresponding to `action`, or `""` for actions that
@@ -261,8 +273,9 @@ pub fn encode_utility_packet(action: UtilityAction) -> [u8; 24] {
 
 /// Decodes a fixed 24-byte `"marrow:jei_utility"` (`JUT1`) packet.
 ///
-/// Returns `.None` on wrong length, bad magic/version, unknown opcode, or
-/// non-zero unused payload/reserved bytes.
+/// Returns `.None` on wrong length, bad magic/version, unknown opcode,
+/// non-zero unused payload/reserved bytes, or out-of-range `GiveItem` count
+/// (must be in `1..=JEI_MAX_GIVE_COUNT` across the full signed 64-bit wire value).
 pub fn decode_utility_packet(raw: [u8]) -> Option<UtilityAction> {
     if raw.len() != UTILITY_PACKET_BYTES {
         return .None
@@ -284,7 +297,7 @@ pub fn decode_utility_packet(raw: [u8]) -> Option<UtilityAction> {
         return .Some(.LoadSaveSlot(sub))
     }
     if op == UT_OP_GIVE_ITEM {
-        if sub != 0u8 || arg0 == 0u64 || arg1 <= 0i64 {
+        if sub != 0u8 || arg0 == 0u64 || !ut_is_valid_give_count(arg1) {
             return .None
         }
         return .Some(.GiveItem(arg0, arg1))
@@ -709,7 +722,7 @@ pub struct CheatGiveRequest {
     pub key: u64
     /// Optional 32-bit metadata or component intern identifier (`0` when absent).
     pub meta_id: u32
-    /// Requested stack quantity (must be strictly positive).
+    /// Requested stack quantity (must be in `1..=JEI_MAX_GIVE_COUNT`, `1..=2304`).
     pub count: i64
     /// Destination slot or cursor pickup mode.
     pub target: CheatGiveTarget
@@ -767,9 +780,9 @@ pub fn CheatGiveRequest.clamped(req: CheatGiveRequest, max_stack: u8) -> CheatGi
     }
 }
 
-/// Returns `true` when `req` carries a non-zero key, positive count, and in-range hotbar slot.
+/// Returns `true` when `req` carries a non-zero key, count in `1..=JEI_MAX_GIVE_COUNT`, and in-range hotbar slot.
 pub fn CheatGiveRequest.is_valid(req: CheatGiveRequest) -> bool {
-    if req.key == 0u64 || req.count <= 0i64 {
+    if req.key == 0u64 || !ut_is_valid_give_count(req.count) {
         return false
     }
     match req.target {
@@ -866,7 +879,8 @@ pub fn encode_cheat_give_packet(req: CheatGiveRequest) -> [u8; 32] {
 /// Decodes a fixed 32-byte `"JUT2"` extended cheat-give packet.
 ///
 /// Returns `.None` on wrong length, bad magic/version, non-zero reserved bytes,
-/// unknown target tag, out-of-range hotbar slot, zero key, or non-positive count.
+/// unknown target tag, out-of-range hotbar slot, zero key, or count outside `1..=JEI_MAX_GIVE_COUNT`
+/// across the full signed 64-bit wire value.
 pub fn decode_cheat_give_packet(raw: [u8]) -> Option<CheatGiveRequest> {
     if raw.len() != UTILITY_GIVE_EX_BYTES {
         return .None
@@ -904,7 +918,7 @@ pub fn decode_cheat_give_packet(raw: [u8]) -> Option<CheatGiveRequest> {
     let meta_id: u32 = std.bytes.load_u32_le(raw, 12u64)
     let key: u64 = std.bytes.load_u64_le(raw, 16u64)
     let count: i64 = std.bytes.load_u64_le(raw, 24u64).to_i64()
-    if key == 0u64 || count <= 0i64 {
+    if key == 0u64 || !ut_is_valid_give_count(count) {
         return .None
     }
     .Some(CheatGiveRequest { kind, key, meta_id, count, target })
