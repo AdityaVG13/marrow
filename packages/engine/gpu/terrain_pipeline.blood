@@ -69,6 +69,9 @@ pub const VTP_FAST_BUCKETS: u64 = chunk.FAST_BUCKET_COUNT
 /// Number of MDI cull-grid buckets per section (`4` passes x `7` normal slots = `28`).
 pub const VTP_GRID_BUCKETS: u64 = 28u64
 
+/// Maximum accepted encoded `MMDL2` region payload length in bytes (`64 MiB`).
+pub const MMDL2_REGION_MAX_BYTES: u64 = 67_108_864u64
+
 priv const VTP_LEGACY_FAST_BUCKETS_24: u64 = 24u64
 priv const VTP_UNIFORM_ABSENT: i32 = -1i32
 priv const VTP_COPY_OPS_CAP: u64 = 512u64
@@ -82,6 +85,17 @@ priv const VTP_REGION_X_F64: f64 = 128.0f64
 priv const VTP_REGION_Y_F64: f64 = 64.0f64
 priv const VTP_REGION_Z_F64: f64 = 128.0f64
 priv const VTP_COORD_CLAMP_F64: f64 = 1.0e15f64
+
+/// Parsed descriptor for a `vessel.mmdl2_region` config entry (`"<addr>:<len>:<crc32>"`).
+@derive(Copy, Eq)
+pub struct Mmdl2RegionDesc {
+    /// Non-zero native base address of the encoded `MMDL2` byte region.
+    pub addr: u64,
+    /// Byte length of the encoded `MMDL2` payload (`1..=MMDL2_REGION_MAX_BYTES`).
+    pub len: u64,
+    /// Expected IEEE CRC-32 checksum over the `len` payload bytes.
+    pub crc32: u32,
+}
 
 /// Linear distance fog parameters uploaded to `FSH_TERRAIN_MDI_*` during `render_pass`.
 @derive(Copy)
@@ -1071,6 +1085,16 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.stats.vram_cap_bytes = 0u64
 }
 
+/// Returns `true` when `pipe` is initialized with a live shared quad EBO, a compiled terrain
+/// shader program, and at least one resident section with uploaded geometry.
+@budget(max_heap_allocs: 0)
+pub fn VesselTerrainPipeline.is_ready_to_render(pipe: VesselTerrainPipeline) -> bool {
+    pipe.initialized
+        && pipe.shared_ebo.buf != 0u32
+        && pipe.shader_program != 0u32
+        && pipe.active_sections > 0u32
+}
+
 /// Updates the scheduler camera section coordinate used for immediate-lane Chebyshev checks.
 pub fn VesselTerrainPipeline.set_camera(
     mut pipe: VesselTerrainPipeline,
@@ -1112,6 +1136,118 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
 /// Returns `true` when a non-empty `MMDL2` custom-model pack is currently attached to `pipe`.
 pub fn VesselTerrainPipeline.has_mmdl2_pack(pipe: VesselTerrainPipeline) -> bool {
     !pipe.mmdl2_pack.states.is_empty()
+}
+
+/// Decodes `raw` via `chunk.mmdl2_decode` and installs the resulting `MMDL2` pack on `pipe`
+/// through `set_mmdl2_pack`, letting callers that depend only on `gpu` load baked terrain models
+/// without importing `chunk`.
+///
+/// Returns `true` when decoding succeeds (including a valid empty `MMDL2` pack, which reverts
+/// subsequent rebuilds to `chunk.mesh_section_fast`). On any decode error, leaves any
+/// previously installed pack untouched and returns `false`.
+pub fn VesselTerrainPipeline.set_mmdl2_bytes(
+    mut pipe: VesselTerrainPipeline,
+    raw: [u8],
+) -> bool {
+    match chunk.mmdl2_decode(raw) {
+        .Ok(pack) => {
+            VesselTerrainPipeline.set_mmdl2_pack(mut pipe, move pack)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Verifies the IEEE CRC-32 checksum of `raw` against `expected_crc32` via `std.hash.crc32`
+/// before decoding and installing the `MMDL2` pack via `set_mmdl2_bytes`.
+///
+/// Returns `false` without decoding or modifying any previously installed pack when the
+/// checksum does not match or when `raw` fails `MMDL2` validation.
+pub fn VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(
+    mut pipe: VesselTerrainPipeline,
+    raw: [u8],
+    expected_crc32: u32,
+) -> bool {
+    if std.hash.crc32(raw) != expected_crc32 {
+        return false
+    }
+    VesselTerrainPipeline.set_mmdl2_bytes(mut pipe, raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_parse_u64_dec_range(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > raw.len() {
+        return .None
+    }
+    let max_div: u64 = std.u64.MAX / 10u64
+    let max_rem: u64 = std.u64.MAX % 10u64
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > max_div || (acc == max_div && d > max_rem) {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Strictly parses a `vessel.mmdl2_region` config value formatted as `"<addr>:<len>:<crc32>"`.
+///
+/// Requires three non-empty ASCII decimal unsigned integers separated by exactly two `:`
+/// characters with no whitespace, signs, prefixes, trailing garbage, or integer overflow.
+/// Enforces `addr != 0`, `1 <= len <= MMDL2_REGION_MAX_BYTES`, and `crc32 <= std.u32.MAX`.
+@budget(max_heap_allocs: 0)
+pub fn parse_mmdl2_region_cfg(val: str) -> Option<Mmdl2RegionDesc> {
+    let raw: [u8] = val
+    let n: u64 = raw.len()
+    let c1: u64 = n
+    let c2: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == ':' {
+            if c1 == n {
+                c1 = i
+            } else if c2 == n {
+                c2 = i
+            } else {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if c2 == n {
+        return .None
+    }
+    let .Some(addr) = vtp_parse_u64_dec_range(raw, 0u64, c1) else {
+        return .None
+    }
+    if addr == 0u64 {
+        return .None
+    }
+    let .Some(len) = vtp_parse_u64_dec_range(raw, c1 + 1u64, c2) else {
+        return .None
+    }
+    if len == 0u64 || len > MMDL2_REGION_MAX_BYTES {
+        return .None
+    }
+    let .Some(crc_u64) = vtp_parse_u64_dec_range(raw, c2 + 1u64, n) else {
+        return .None
+    }
+    if crc_u64 > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(Mmdl2RegionDesc {
+        addr: addr,
+        len: len,
+        crc32: crc_u64.to_u32(),
+    })
 }
 
 /// Stores the host-owned OpenGL 2D terrain atlas (`atlas_tex`, bound to texture unit `0`)
