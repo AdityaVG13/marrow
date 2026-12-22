@@ -585,17 +585,29 @@ pub layer LiveGlDispatch: gl_api.GlDispatch needs { sys.SysC, RtC } {
 }
 
 // ---------------------------------------------------------------------------
-// Auxiliary GL runtime state (ItemIconAtlas, IconBaker, HudFbo)
-// Stored in dedicated `RtC` slot `6` (`0..3` live in `state.blood`, `7` in `worker.blood`).
+// Auxiliary GL and runtime state (ItemIconAtlas, IconBaker, HudFbo, Batch3D,
+// VFS icon index, fused .clot mod metadata, one-shot font warning, and agent
+// key mirror). Stored in dedicated `RtC` slot `6` (`0..3` live in `state.blood`,
+// `7` in `worker.blood`).
 // ---------------------------------------------------------------------------
 
 priv const SLOT_GL_AUX: u32 = 6u32
 priv const RT_MMDL_MAX_CACHE_BYTES: u64 = 33_554_432u64
+priv const RT_VFS_ICON_MAX_PNG_BYTES: u64 = 2_097_152u64
+priv const RT_VFS_ICON_MAX_PATH_BYTES: u64 = 512u64
+priv const RT_ICON_ATLAS_LAYERS: u32 = 16u32
+priv const RT_CLOT_META_NONE: u8 = 0xFFu8
+priv const RT_VFS_KIND_NONE: u8 = 0u8
+priv const RT_VFS_KIND_ITEM: u8 = 1u8
+priv const RT_VFS_KIND_ITEMS: u8 = 2u8
+priv const RT_VFS_KIND_BLOCK: u8 = 3u8
+priv const RT_VFS_KIND_BLOCKS: u8 = 4u8
 
 priv struct RtGlAux {
     pub icon_atlas: gpu.ItemIconAtlas
     pub icon_baker: gpu.IconBaker
     pub hud_fbo: gpu.HudFbo
+    pub batch3d: gpu.Batch3D
     pub icon_atlas_bound: bool
     pub icon_sheet_gen: u32
     pub last_terrain_atlas_tex: u32
@@ -606,13 +618,44 @@ priv struct RtGlAux {
     pub mmdl_addrs: [u64; 16]
     pub mmdl_lens: [u64; 16]
     pub mmdl_gens: [u64; 16]
+    pub vfs_item_png: Map<u64, u64>
+    pub vfs_item_primary: Set<u64>
+    pub vfs_block_png: Map<u64, u64>
+    pub vfs_block_primary: Set<u64>
+    pub vfs_block_top_png: Map<u64, u64>
+    pub vfs_block_top_primary: Set<u64>
+    pub vfs_block_side_png: Map<u64, u64>
+    pub vfs_block_side_primary: Set<u64>
+    pub vfs_block_front_png: Map<u64, u64>
+    pub vfs_block_front_primary: Set<u64>
+    pub tile_scratch: Vec<u8>
+    pub mc_font_warned: bool
+    pub clot_bmod_slot: [u32; 16]
+    pub clot_bmod_label: Vec<str>
+    pub clot_bmod_is_fused: [bool; 16]
+    pub clot_meta_owner: [u8; 256]
+    pub agent_key_held: [u64; 8]
+    pub agent_key_tap: [u64; 8]
+    pub agent_key_last_mirrored: [u64; 8]
+    pub agent_key_mirror_active: bool
+}
+
+priv fn rt_gl_aux_empty_labels() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push("")
+        i += 1u64
+    }
+    out
 }
 
 priv fn RtGlAux.new() -> RtGlAux {
     RtGlAux {
-        icon_atlas: gpu.ItemIconAtlas.new_array(),
+        icon_atlas: gpu.ItemIconAtlas.new_array_for_max_layers(RT_ICON_ATLAS_LAYERS),
         icon_baker: gpu.IconBaker.new(),
         hud_fbo: gpu.HudFbo.new(),
+        batch3d: gpu.Batch3D.new(),
         icon_atlas_bound: false,
         icon_sheet_gen: 0u32,
         last_terrain_atlas_tex: 0u32,
@@ -623,6 +666,26 @@ priv fn RtGlAux.new() -> RtGlAux {
         mmdl_addrs: [0u64; 16],
         mmdl_lens: [0u64; 16],
         mmdl_gens: [0u64; 16],
+        vfs_item_png: Map.new<u64, u64>(),
+        vfs_item_primary: Set.new<u64>(),
+        vfs_block_png: Map.new<u64, u64>(),
+        vfs_block_primary: Set.new<u64>(),
+        vfs_block_top_png: Map.new<u64, u64>(),
+        vfs_block_top_primary: Set.new<u64>(),
+        vfs_block_side_png: Map.new<u64, u64>(),
+        vfs_block_side_primary: Set.new<u64>(),
+        vfs_block_front_png: Map.new<u64, u64>(),
+        vfs_block_front_primary: Set.new<u64>(),
+        tile_scratch: Vec.new<u8>(),
+        mc_font_warned: false,
+        clot_bmod_slot: [NO_ACTIVE_MOD_SLOT; 16],
+        clot_bmod_label: rt_gl_aux_empty_labels(),
+        clot_bmod_is_fused: [false; 16],
+        clot_meta_owner: [RT_CLOT_META_NONE; 256],
+        agent_key_held: [0u64; 8],
+        agent_key_tap: [0u64; 8],
+        agent_key_last_mirrored: [0u64; 8],
+        agent_key_mirror_active: false,
     }
 }
 
@@ -640,10 +703,25 @@ priv fn rt_gl_aux_ensure_slot() -> u64 needs { RtC } {
     h
 }
 
+priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
+    aux.vfs_item_png.clear()
+    aux.vfs_item_primary.clear()
+    aux.vfs_block_png.clear()
+    aux.vfs_block_primary.clear()
+    aux.vfs_block_top_png.clear()
+    aux.vfs_block_top_primary.clear()
+    aux.vfs_block_side_png.clear()
+    aux.vfs_block_side_primary.clear()
+    aux.vfs_block_front_png.clear()
+    aux.vfs_block_front_primary.clear()
+}
+
 priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     gpu.IconBaker.clear_queue(mut aux.icon_baker)
+    gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
+    gpu.Batch3D.clear(mut aux.batch3d)
     aux.icon_atlas_bound = false
     aux.icon_sheet_gen = 0u32
     aux.last_terrain_atlas_tex = 0u32
@@ -654,6 +732,17 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.mmdl_addrs = [0u64; 16]
     aux.mmdl_lens = [0u64; 16]
     aux.mmdl_gens = [0u64; 16]
+    rt_gl_aux_clear_vfs_index(mut aux)
+    aux.tile_scratch.clear()
+    aux.mc_font_warned = false
+    aux.clot_bmod_slot = [NO_ACTIVE_MOD_SLOT; 16]
+    aux.clot_bmod_label = rt_gl_aux_empty_labels()
+    aux.clot_bmod_is_fused = [false; 16]
+    aux.clot_meta_owner = [RT_CLOT_META_NONE; 256]
+    aux.agent_key_held = [0u64; 8]
+    aux.agent_key_tap = [0u64; 8]
+    aux.agent_key_last_mirrored = [0u64; 8]
+    aux.agent_key_mirror_active = false
 }
 
 priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
@@ -666,6 +755,7 @@ priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
     gpu.IconBaker.destroy_gpu(mut aux.icon_baker)
     gpu.ItemIconAtlas.destroy_gpu(mut aux.icon_atlas)
     gpu.HudFbo.destroy_gpu(mut aux.hud_fbo)
+    gpu.Batch3D.destroy(mut aux.batch3d)
     rt_gl_aux_reset_cpu(mut aux)
 }
 
@@ -687,6 +777,7 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
+    gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     aux.mmdl_dirty = true
 }
 
@@ -698,6 +789,256 @@ priv fn rt_gl_aux_invalidate_hud_fbo() needs { RtC } {
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
+}
+
+priv fn rt_gl_aux_take_mc_font_warn() -> bool needs { RtC } {
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.mc_font_warned {
+        return false
+    }
+    aux.mc_font_warned = true
+    true
+}
+
+priv fn rt_gl_aux_set_clot_bmod(clot_slot: u32, mod_slot: u32, label: str, is_fused: bool) needs { RtC } {
+    if clot_slot >= 16u32 {
+        return
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let idx: u64 = clot_slot.to_u64()
+    aux.clot_bmod_slot[idx] = mod_slot
+    if idx < aux.clot_bmod_label.len() {
+        aux.clot_bmod_label[idx] = label.clone()
+    }
+    aux.clot_bmod_is_fused[idx] = is_fused
+}
+
+priv fn rt_gl_aux_clear_clot_bmod(clot_slot: u32) needs { RtC } {
+    if clot_slot >= 16u32 {
+        return
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let idx: u64 = clot_slot.to_u64()
+    aux.clot_bmod_slot[idx] = NO_ACTIVE_MOD_SLOT
+    if idx < aux.clot_bmod_label.len() {
+        aux.clot_bmod_label[idx] = ""
+    }
+    aux.clot_bmod_is_fused[idx] = false
+}
+
+priv fn rt_gl_aux_find_clot_bmod_label(mod_slot: u32) -> str needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return ""
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if aux.clot_bmod_slot[i] == mod_slot && i < aux.clot_bmod_label.len() {
+            if aux.clot_bmod_label[i].len() > 0u64 {
+                return aux.clot_bmod_label[i].clone()
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn rt_gl_aux_is_fused_label(label: str) -> bool needs { RtC } {
+    if label.len() == 0u64 {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if aux.clot_bmod_is_fused[i] && i < aux.clot_bmod_label.len() && aux.clot_bmod_label[i] == label {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_gl_aux_batch3d_queued_any(b3d: gpu.Batch3D) -> bool {
+    gpu.Batch3D.queued_mesh_count(b3d) > 0u32
+        || gpu.Batch3D.queued_beam_count(b3d) > 0u32
+        || gpu.Batch3D.queued_particle_count(b3d) > 0u32
+}
+
+priv fn rt_gl_aux_batch3d_has_queued() -> bool needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    rt_gl_aux_batch3d_queued_any(aux.batch3d)
+}
+
+priv fn rt_gl_aux_clear_batch3d() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    gpu.Batch3D.clear(mut aux.batch3d)
+}
+
+priv fn rt_gl_aux_ensure_batch3d_gpu() -> bool needs { gl_api.GlDispatch, RtC } {
+    if !gl_api.GlDispatch.ready() {
+        return false
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.batch3d.ready {
+        return true
+    }
+    let init_b: gpu.Batch3D = gpu.Batch3D.init()
+    if !init_b.ready {
+        return false
+    }
+    aux.batch3d = move init_b
+    true
+}
+
+priv fn rt_gl_aux_flush_batch3d(target: gpu.Batch3DTarget) -> gpu.Batch3DStats needs { gl_api.GlDispatch, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return gpu.Batch3DStats.zero()
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if !rt_gl_aux_batch3d_queued_any(aux.batch3d) {
+        return gpu.Batch3DStats.zero()
+    }
+    if !aux.batch3d.ready {
+        if !gl_api.GlDispatch.ready() {
+            gpu.Batch3D.clear(mut aux.batch3d)
+            return gpu.Batch3DStats.zero()
+        }
+        let saved_add: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
+            mut aux.batch3d.beams.builder,
+            gpu.WireframeBuilder.new(),
+        )
+        let saved_alp: gpu.WireframeBuilder = std.mem.replace<gpu.WireframeBuilder>(
+            mut aux.batch3d.beams_alpha.builder,
+            gpu.WireframeBuilder.new(),
+        )
+        let saved_cam: [f64; 3] = aux.batch3d.cam_pos
+        let saved_cull: bool = aux.batch3d.culling_enabled
+        let saved_frustum: math.Frustum = aux.batch3d.frustum
+        let init_b: gpu.Batch3D = gpu.Batch3D.init()
+        if !init_b.ready {
+            gpu.Batch3D.clear(mut aux.batch3d)
+            return gpu.Batch3DStats.zero()
+        }
+        init_b.beams.builder = move saved_add
+        init_b.beams_alpha.builder = move saved_alp
+        init_b.cam_pos = saved_cam
+        init_b.culling_enabled = saved_cull
+        init_b.frustum = saved_frustum
+        aux.batch3d = move init_b
+    }
+    gpu.Batch3D.flush(mut aux.batch3d, target)
+}
+
+priv fn rt_is_mirrorable_agent_key(code: u32) -> bool {
+    code == marrow.KEY_W
+        || code == marrow.KEY_A
+        || code == marrow.KEY_S
+        || code == marrow.KEY_D
+        || code == marrow.KEY_SPACE
+        || code == marrow.KEY_LEFT_SHIFT
+        || code == marrow.KEY_RIGHT_SHIFT
+        || code == marrow.KEY_E
+        || (code >= marrow.KEY_1 && code <= marrow.KEY_9)
+        || code == marrow.KEY_ESCAPE
+}
+
+priv fn rt_gl_aux_record_agent_key(code: u32, down: bool) needs { RtC } {
+    if !rt_is_mirrorable_agent_key(code) {
+        return
+    }
+    let h: u64 = rt_gl_aux_ensure_slot()
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if down {
+        aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, true)
+        aux.agent_key_tap = bitmap_set(mut aux.agent_key_tap, code, true)
+    } else {
+        aux.agent_key_held = bitmap_set(mut aux.agent_key_held, code, false)
+    }
+}
+
+priv fn rt_gl_aux_apply_agent_key_mirror(
+    mut core: RuntimeCore,
+    frame_addr: u64,
+    suppressed: bool,
+    consume_taps: bool,
+) -> u32 needs { sys.SysC, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return 0u32
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+
+    let desired: [u64; 8] = [0u64; 8]
+    let any_desired: bool = false
+    if !suppressed {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            let w: u64 = aux.agent_key_held[i] | aux.agent_key_tap[i]
+            desired[i] = w
+            if w != 0u64 {
+                any_desired = true
+            }
+            i += 1u64
+        }
+    }
+    if consume_taps {
+        aux.agent_key_tap = [0u64; 8]
+    }
+    if !any_desired && !aux.agent_key_mirror_active {
+        return 0u32
+    }
+
+    let wi: u64 = 0u64
+    while wi < 8u64 {
+        let off: u64 = wire.HF_KEY_BITMAP + wi * 8u64
+        let cur: u64 = wire.get_u64_le(core.frame.bytes, off)
+        let keep_bot: u64 = if core.bot_driving { core.keys_down[wi] } else { 0u64 }
+        let clear_mask: u64 = aux.agent_key_last_mirrored[wi] & (~keep_bot)
+        let next: u64 = (cur & (~clear_mask)) | desired[wi]
+        wire.put_u64_le(mut core.frame.bytes, off, next)
+        wi += 1u64
+    }
+    if frame_addr != 0u64 {
+        sys.SysC.msys_mem_write(
+            frame_addr + wire.HF_KEY_BITMAP,
+            core.frame.bytes[wire.HF_KEY_BITMAP..(wire.HF_KEY_BITMAP + wire.HF_KEY_BITMAP_BYTES)],
+        )
+    }
+    aux.agent_key_last_mirrored = desired
+    aux.agent_key_mirror_active = any_desired
+    if any_desired { wire.OUT_MOVEMENT_OVERRIDE } else { 0u32 }
 }
 
 priv fn rt_gl_aux_slots_match(aux: RtGlAux, core: RuntimeCore) -> bool {
@@ -714,15 +1055,189 @@ priv fn rt_gl_aux_slots_match(aux: RtGlAux, core: RuntimeCore) -> bool {
     true
 }
 
+priv fn rt_gl_aux_copy_slot_bytes(
+    slot: u32,
+    addr: u64,
+    gen: u64,
+    off: u64,
+    mut out: [u8],
+) -> bool needs { sys.SysC } {
+    if out.len() == 0u64 {
+        return true
+    }
+    if gen != 0u64 {
+        sys.SysC.msys_mmap_copy(slot, gen, off, mut out) == out.len().to_i64()
+    } else {
+        sys.SysC.msys_mem_copy(addr + off, mut out)
+        true
+    }
+}
+
+priv fn rt_gl_aux_slot_section_bounds(
+    slot: u32,
+    addr: u64,
+    len: u64,
+    gen: u64,
+    sect_idx: u64,
+) -> Option<(u64, u64, u64)> needs { sys.SysC } {
+    if gen != 0u64 {
+        clot_section_bounds_mmap(slot, gen, len, sect_idx)
+    } else {
+        clot_section_bounds(addr, len, sect_idx)
+    }
+}
+
+priv fn rt_bytes_starts_with(hay: [u8], off: u64, needle: [u8]) -> bool {
+    if off > hay.len() || needle.len() > hay.len() - off {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if hay[off + i] != needle[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn rt_bytes_ends_with(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    rt_bytes_starts_with(hay, hay.len() - needle.len(), needle)
+}
+
+priv fn rt_vfs_insert_icon_hash(
+    mut map: Map<u64, u64>,
+    mut primary_set: Set<u64>,
+    key: u64,
+    path_hash: u64,
+    is_primary: bool,
+) {
+    if key == 0u64 || path_hash == 0u64 {
+        return
+    }
+    if is_primary {
+        if primary_set.insert(key) {
+            map.insert(key, path_hash)
+        }
+    } else if map.lookup(key) is .None {
+        map.insert(key, path_hash)
+    }
+}
+
+priv fn rt_gl_aux_index_vfs_path(mut aux: RtGlAux, raw: [u8], path_hash: u64) {
+    if raw.len() < 24u64 || !rt_bytes_starts_with(raw, 0u64, "assets/") || !rt_bytes_ends_with(raw, ".png") {
+        return
+    }
+    let end_no_ext: u64 = raw.len() - 4u64
+    let ns_end: u64 = 7u64
+    while ns_end < end_no_ext && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || !rt_bytes_starts_with(raw, ns_end, "/textures/") {
+        return
+    }
+    let after_tex: u64 = ns_end + 10u64
+    let kind: u8 = RT_VFS_KIND_NONE
+    let sub_start: u64 = 0u64
+    if rt_bytes_starts_with(raw, after_tex, "item/") {
+        kind = RT_VFS_KIND_ITEM
+        sub_start = after_tex + 5u64
+    } else if rt_bytes_starts_with(raw, after_tex, "items/") {
+        kind = RT_VFS_KIND_ITEMS
+        sub_start = after_tex + 6u64
+    } else if rt_bytes_starts_with(raw, after_tex, "block/") {
+        kind = RT_VFS_KIND_BLOCK
+        sub_start = after_tex + 6u64
+    } else if rt_bytes_starts_with(raw, after_tex, "blocks/") {
+        kind = RT_VFS_KIND_BLOCKS
+        sub_start = after_tex + 7u64
+    }
+    if kind == RT_VFS_KIND_NONE || sub_start >= end_no_ext {
+        return
+    }
+    let ns: [u8] = raw[7u64..ns_end]
+    let sub: [u8] = raw[sub_start..end_no_ext]
+    let item_key: u64 = prim.id_hash(ns, sub)
+    if kind == RT_VFS_KIND_ITEM || kind == RT_VFS_KIND_ITEMS {
+        let is_pri: bool = kind == RT_VFS_KIND_ITEM
+        rt_vfs_insert_icon_hash(mut aux.vfs_item_png, mut aux.vfs_item_primary, item_key, path_hash, is_pri)
+        return
+    }
+    let is_pri_b: bool = kind == RT_VFS_KIND_BLOCK
+    rt_vfs_insert_icon_hash(mut aux.vfs_block_png, mut aux.vfs_block_primary, item_key, path_hash, is_pri_b)
+    if sub.len() > 4u64 && rt_bytes_ends_with(sub, "_top") {
+        let sk: u64 = prim.id_hash(ns, sub[0u64..(sub.len() - 4u64)])
+        rt_vfs_insert_icon_hash(mut aux.vfs_block_top_png, mut aux.vfs_block_top_primary, sk, path_hash, is_pri_b)
+    } else if sub.len() > 5u64 && rt_bytes_ends_with(sub, "_side") {
+        let sk: u64 = prim.id_hash(ns, sub[0u64..(sub.len() - 5u64)])
+        rt_vfs_insert_icon_hash(mut aux.vfs_block_side_png, mut aux.vfs_block_side_primary, sk, path_hash, is_pri_b)
+    } else if sub.len() > 6u64 && rt_bytes_ends_with(sub, "_front") {
+        let sk: u64 = prim.id_hash(ns, sub[0u64..(sub.len() - 6u64)])
+        rt_vfs_insert_icon_hash(mut aux.vfs_block_front_png, mut aux.vfs_block_front_primary, sk, path_hash, is_pri_b)
+    }
+}
+
+priv fn rt_gl_aux_index_slot_vfs_icons(
+    mut aux: RtGlAux,
+    slot: u32,
+    addr: u64,
+    len: u64,
+    gen: u64,
+) needs { sys.SysC } {
+    let (sec_off, n, sec_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_ASSET_VFS) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if n == 0u64 || n > sec_len / CLOT_ASSET_STRIDE {
+        return
+    }
+    let (arena_off, _an, arena_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_DATA_ARENA) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let meta4: [u8; 4] = [0u8; 4]
+    let hash8: [u8; 8] = [0u8; 8]
+    let pbuf: [u8; 512] = [0u8; 512]
+    let i: u64 = 0u64
+    while i < n {
+        if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, sec_off + 12u64 * n + i * 4u64, mut meta4) {
+            return
+        }
+        let path_len: u64 = std.bytes.load_u32_le(meta4, 0u64).to_u64()
+        if path_len >= 24u64 && path_len <= RT_VFS_ICON_MAX_PATH_BYTES {
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, sec_off + 8u64 * n + i * 4u64, mut meta4) {
+                return
+            }
+            let path_off: u64 = std.bytes.load_u32_le(meta4, 0u64).to_u64()
+            if path_off <= arena_len && path_len <= arena_len - path_off {
+                if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, arena_off + path_off, mut pbuf[0u64..path_len]) {
+                    return
+                }
+                if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, sec_off + i * 8u64, mut hash8) {
+                    return
+                }
+                let path_hash: u64 = std.bytes.load_u64_le(hash8, 0u64)
+                rt_gl_aux_index_vfs_path(mut aux, pbuf[0u64..path_len], path_hash)
+            }
+        }
+        i += 1u64
+    }
+}
+
 priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.SysC } {
     if !aux.mmdl_dirty && rt_gl_aux_slots_match(aux, core) {
         return
     }
     aux.mmdl_cache.clear()
+    rt_gl_aux_clear_vfs_index(mut aux)
     aux.mmdl_addrs = core.clot_addrs
     aux.mmdl_lens = core.clot_lens
     aux.mmdl_gens = core.clot_gens
     aux.mmdl_dirty = false
+    let have_mmdl: bool = false
     let s: u32 = 0u32
     while s < 16u32 {
         let idx: u64 = s.to_u64()
@@ -730,26 +1245,190 @@ priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.Sys
         let len: u64 = core.clot_lens[idx]
         let gen: u64 = core.clot_gens[idx]
         if addr != 0u64 && len >= CLOT_HEADER_AND_DIR {
-            match clot_section_bounds(addr, len, pack.SECT_MODELS_PACK) {
-                .Some((sec_off, _elem, sec_len)) => {
+            if !have_mmdl {
+                if rt_gl_aux_slot_section_bounds(s, addr, len, gen, pack.SECT_MODELS_PACK) is .Some((sec_off, _elem, sec_len)) {
                     if sec_len >= gpu.ICON_MMDL_HEADER_BYTES && sec_len <= RT_MMDL_MAX_CACHE_BYTES {
                         let buf: Vec<u8> = Vec.filled<u8>(sec_len, 0u8)
-                        let copied: bool = if gen != 0u64 {
-                            sys.SysC.msys_mmap_copy(s, gen, sec_off, mut buf.view_of_mut()) == sec_len.to_i64()
-                        } else {
-                            sys.SysC.msys_mem_copy(addr + sec_off, mut buf.view_of_mut())
-                            true
-                        }
-                        if copied {
+                        if rt_gl_aux_copy_slot_bytes(s, addr, gen, sec_off, mut buf.view_of_mut()) {
                             aux.mmdl_cache = move buf
-                            return
+                            have_mmdl = true
                         }
                     }
-                },
-                .None => (),
+                }
             }
+            rt_gl_aux_index_slot_vfs_icons(mut aux, s, addr, len, gen)
         }
         s += 1u32
+    }
+}
+
+priv fn rt_gl_aux_copy_vfs_png(core: RuntimeCore, path_hash: u64) -> Option<Vec<u8>> needs { sys.SysC } {
+    if path_hash == 0u64 {
+        return .None
+    }
+    let probe: [u8; 0] = []
+    let need: i64 = clot_slots_copy_asset(core.clot_addrs, core.clot_lens, core.clot_gens, path_hash, mut probe)
+    if need <= 0i64 || need.to_u64() > RT_VFS_ICON_MAX_PNG_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = clot_slots_copy_asset(core.clot_addrs, core.clot_lens, core.clot_gens, path_hash, mut buf.view_of_mut())
+    if got != need {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn rt_gl_aux_try_bake_vfs_icon(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    key: u64,
+) -> Option<gpu.IconAtlasEntry> needs { sys.SysC } {
+    if aux.vfs_item_png.lookup(key) is .Some(item_hash) {
+        if rt_gl_aux_copy_vfs_png(core, item_hash) is .Some(png) {
+            let entry: gpu.IconAtlasEntry = gpu.IconBaker.bake_png_into_array_slot(
+                mut aux.icon_baker,
+                mut aux.icon_atlas,
+                key,
+                png.view_of(),
+                .None,
+            )
+            if !aux.icon_baker.last_baked_was_missing {
+                return .Some(entry)
+            }
+        }
+    }
+
+    let base_hash: u64 = aux.vfs_block_png.lookup(key) ?? 0u64
+    let top_hash: u64 = aux.vfs_block_top_png.lookup(key) ?? 0u64
+    let side_hash: u64 = aux.vfs_block_side_png.lookup(key) ?? 0u64
+    let front_hash: u64 = aux.vfs_block_front_png.lookup(key) ?? 0u64
+    if base_hash == 0u64 && top_hash == 0u64 && side_hash == 0u64 && front_hash == 0u64 {
+        return .None
+    }
+    let base_png: Vec<u8> = rt_gl_aux_copy_vfs_png(core, base_hash) ?? Vec.new<u8>()
+    let top_png: Vec<u8> = rt_gl_aux_copy_vfs_png(core, top_hash) ?? Vec.new<u8>()
+    let side_png: Vec<u8> = rt_gl_aux_copy_vfs_png(core, side_hash) ?? Vec.new<u8>()
+    let front_png: Vec<u8> = rt_gl_aux_copy_vfs_png(core, front_hash) ?? Vec.new<u8>()
+    let has_base: bool = base_png.len() > 0u64
+    let has_top: bool = top_png.len() > 0u64
+    let has_side: bool = side_png.len() > 0u64
+    let has_front: bool = front_png.len() > 0u64
+    if !has_base && !has_top && !has_side && !has_front {
+        return .None
+    }
+
+    let fallback: [u8] = if has_base {
+        base_png.view_of()
+    } else if has_side {
+        side_png.view_of()
+    } else if has_front {
+        front_png.view_of()
+    } else {
+        top_png.view_of()
+    }
+    let top_s: [u8] = if has_top { top_png.view_of() } else { fallback }
+    let side_s: [u8] = if has_side { side_png.view_of() } else { fallback }
+    let front_s: [u8] = if has_front { front_png.view_of() } else { side_s }
+    let kind: gpu.IconBlockKind = if has_front && (has_top || has_side || has_base) {
+        gpu.IconBlockKind.Orientable
+    } else if has_top && (has_side || has_base) {
+        gpu.IconBlockKind.CubeColumn
+    } else {
+        gpu.IconBlockKind.CubeAll
+    }
+    let entry: gpu.IconAtlasEntry = gpu.IconBaker.bake_block_pngs_into_array_slot(
+        mut aux.icon_baker,
+        mut aux.icon_atlas,
+        key,
+        kind,
+        top_s,
+        side_s,
+        front_s,
+        .None,
+    )
+    if aux.icon_baker.last_baked_was_missing {
+        return .None
+    }
+    .Some(entry)
+}
+
+priv fn rt_gl_aux_upload_tile_to_array(
+    aux: RtGlAux,
+    entry: gpu.IconAtlasEntry,
+    key: u64,
+    tile: [u8],
+) -> bool needs { sys.SysC, gl_api.GlDispatch } {
+    let rect: gpu.IconTileUpload = gpu.ItemIconAtlas.tile_upload_rect(aux.icon_atlas, entry, key)
+    if rect.tex_array == 0u32 || rect.w <= 0i32 || rect.h <= 0i32 {
+        return false
+    }
+    let empty: [u8; 0] = []
+    if sys.SysC.msys_gl_vendor_info(mut empty) >= 0i32 {
+        return sys.SysC.msys_gl_upload_tex2d_array_layer(
+            rect.tex_array,
+            rect.layer.to_i32(),
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            tile,
+        ) == 0i32
+    }
+    if aux.icon_baker.color_tex != 0u32
+        && aux.icon_baker.fbo != 0u32
+        && rect.w == gpu.ICON_BAKE_SIZE
+        && rect.h == gpu.ICON_BAKE_SIZE
+    {
+        gl_api.GlDispatch.sub_tex2d(aux.icon_baker.color_tex, 0i32, 0i32, rect.w, rect.h, tile)
+        return gl_api.GlDispatch.copy_fbo_to_tex2d_array_layer(
+            aux.icon_baker.fbo,
+            0i32,
+            0i32,
+            rect.tex_array,
+            rect.layer.to_i32(),
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+        ) == 0i32
+    }
+    false
+}
+
+priv fn rt_gl_aux_copy_bake_job(job: gpu.IconBakeJob) -> gpu.IconBakeJob {
+    gpu.IconBakeJob {
+        def_id: job.def_id,
+        is_flat_2d: job.is_flat_2d,
+        face_uvs: job.face_uvs,
+        tint_rgba: job.tint_rgba,
+    }
+}
+
+priv fn rt_gl_aux_publish_fbo_icon(
+    aux: RtGlAux,
+    mut ctx: ui.UiContext,
+    key: u64,
+    entry: gpu.IconAtlasEntry,
+    use_array: bool,
+) needs { gl_api.GlDispatch } {
+    if use_array {
+        let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
+        ui.register_item_icon_uv_layer(mut ctx, key, entry.tex_layer, u0, v0, u1, v1)
+    } else if aux.icon_baker.fbo != 0u32 {
+        let px: Vec<u8> = Vec.filled<u8>(gpu.ICON_BAKE_BYTES, 0u8)
+        let read_rc: i32 = gl_api.GlDispatch.read_pixels_sync(
+            aux.icon_baker.fbo,
+            0i32,
+            0i32,
+            gpu.ICON_BAKE_SIZE,
+            gpu.ICON_BAKE_SIZE,
+            mut px.view_of_mut(),
+        )
+        if read_rc > 0i32 && read_rc.to_u64() == gpu.ICON_BAKE_BYTES {
+            let dim: u32 = gpu.ICON_BAKE_SIZE.to_u32()
+            let _slot: i32 = ui.queue_item_icon_rgba8(mut ctx, key, px.view_of(), dim, dim)
+        }
     }
 }
 
@@ -795,6 +1474,7 @@ priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) 
     defer std.hot.box_put<RtGlAux>(h, move aux)
     rt_gl_aux_enqueue_missing(mut aux, mut ctx)
 }
+
 priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 needs {
     sys.SysC,
     gl_api.GlDispatch,
@@ -822,6 +1502,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     }
     if !rt_gl_aux_slots_match(aux, core) {
         aux.mmdl_dirty = true
+        gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
         if aux.icon_atlas.used > 0u16 {
             gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
         }
@@ -894,60 +1575,77 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     gpu.IconBaker.begin_frame(mut aux.icon_baker)
 
     let baked_total_now: u32 = 0u32
-    if use_array {
-        let results: [gpu.BakedIconResult; 4] = [gpu.BakedIconResult.empty(); 4]
-        let baked: u32 = gpu.IconBaker.drain_and_bake_budget_gpu(
-            mut aux.icon_baker,
-            mut aux.icon_atlas,
-            src_atlas_tex,
-            aux.mmdl_cache.view_of(),
-            mut results,
-        )
-        let ri: u32 = 0u32
-        while ri < baked {
-            let res: gpu.BakedIconResult = results[ri.to_u64()]
-            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, res.entry.slot)
-            if res.gpu_copied {
-                let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(res.entry, aux.icon_atlas.grid)
-                ui.register_item_icon_uv_layer(mut ctx, res.key, res.entry.tex_layer, u0, v0, u1, v1)
-            }
-            ri += 1u32
+    let req_buf: [gpu.IconBakeRequest; 1] = [gpu.IconBakeRequest.empty()]
+    while baked_total_now < gpu.MAX_BAKES_PER_FRAME {
+        let popped: u32 = gpu.IconBaker.drain_frame_budget(mut aux.icon_baker, mut req_buf)
+        if popped == 0u32 {
+            break
         }
-        baked_total_now = baked
-    } else {
-        let one: [gpu.BakedIconResult; 1] = [gpu.BakedIconResult.empty()]
-        let step: u32 = 0u32
-        while step < gpu.MAX_BAKES_PER_FRAME {
-            let got: u32 = gpu.IconBaker.drain_and_bake_budget_gpu(
-                mut aux.icon_baker,
-                mut aux.icon_atlas,
-                src_atlas_tex,
-                aux.mmdl_cache.view_of(),
-                mut one,
-            )
-            if got == 0u32 {
-                break
-            }
-            let res: gpu.BakedIconResult = one[0u64]
-            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, res.entry.slot)
-            if res.gpu_copied && aux.icon_baker.fbo != 0u32 {
-                let px: Vec<u8> = Vec.filled<u8>(gpu.ICON_BAKE_BYTES, 0u8)
-                let read_rc: i32 = gl_api.GlDispatch.read_pixels_sync(
-                    aux.icon_baker.fbo,
-                    0i32,
-                    0i32,
-                    gpu.ICON_BAKE_SIZE,
-                    gpu.ICON_BAKE_SIZE,
-                    mut px.view_of_mut(),
+        let req_key: u64 = req_buf[0u64].key
+        let req_job: gpu.IconBakeJob = rt_gl_aux_copy_bake_job(req_buf[0u64].job)
+
+        if rt_gl_aux_try_bake_vfs_icon(mut aux, core, req_key) is .Some(vfs_entry) {
+            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, vfs_entry.slot)
+            let tp: u32 = gpu.IconBaker.last_baked_tile_px(aux.icon_baker)
+            let need_bytes: u64 = tp.to_u64() * tp.to_u64() * 4u64
+            if tp > 0u32 {
+                if aux.tile_scratch.len() < need_bytes {
+                    aux.tile_scratch = Vec.filled<u8>(need_bytes, 0u8)
+                }
+                let tile_buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut aux.tile_scratch, Vec.new<u8>())
+                let copied_n: u64 = gpu.IconBaker.copy_last_baked_rgba8(
+                    aux.icon_baker,
+                    mut tile_buf.view_of_mut(),
                 )
-                if read_rc > 0i32 && read_rc.to_u64() == gpu.ICON_BAKE_BYTES {
-                    let dim: u32 = gpu.ICON_BAKE_SIZE.to_u32()
-                    let _slot: i32 = ui.queue_item_icon_rgba8(mut ctx, res.key, px.view_of(), dim, dim)
+                aux.tile_scratch = move tile_buf
+                if copied_n == need_bytes {
+                    let tile_view: [u8] = aux.tile_scratch.view_of()[0u64..need_bytes]
+                    if use_array {
+                        if rt_gl_aux_upload_tile_to_array(aux, vfs_entry, req_key, tile_view) {
+                            let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(vfs_entry, aux.icon_atlas.grid)
+                            ui.register_item_icon_uv_layer(mut ctx, req_key, vfs_entry.tex_layer, u0, v0, u1, v1)
+                        }
+                    } else {
+                        let _slot: i32 = ui.queue_item_icon_rgba8(mut ctx, req_key, tile_view, tp, tp)
+                    }
                 }
             }
             baked_total_now += 1u32
-            step += 1u32
+            continue
         }
+
+        let mmdl_done: bool = false
+        if src_atlas_tex != 0u32 && aux.mmdl_cache.len() >= gpu.ICON_MMDL_HEADER_BYTES {
+            if gpu.locate_mmdl_model_quads(aux.mmdl_cache.view_of(), req_key) is .Some((qoff, qlen)) {
+                let quads: [u8] = aux.mmdl_cache.view_of()[qoff..(qoff + qlen)]
+                if gpu.IconBaker.bake_mmdl_bytes_gpu(mut aux.icon_baker, quads, src_atlas_tex, 0xFFFF_FFFFu32) {
+                    let (m_entry, _): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, req_key)
+                    let copied: bool = gpu.IconBaker.copy_fbo_into_array_entry(mut aux.icon_baker, aux.icon_atlas, m_entry)
+                    gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, m_entry.slot)
+                    if copied {
+                        rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, m_entry, use_array)
+                    }
+                    mmdl_done = true
+                }
+            }
+        }
+        if !mmdl_done {
+            let is_empty: bool = gpu.IconBakeJob.is_empty_uv(req_job)
+            let (entry, copied): (gpu.IconAtlasEntry, bool) = gpu.IconBaker.bake_into_array_slot_gpu_copy(
+                mut aux.icon_baker,
+                mut aux.icon_atlas,
+                req_key,
+                req_job,
+                src_atlas_tex,
+            )
+            gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, entry.slot)
+            if copied {
+                rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, entry, use_array)
+            } else if aux.icon_baker.ready && src_atlas_tex != 0u32 && is_empty {
+                gpu.IconBaker.mark_missing(mut aux.icon_baker, req_key)
+            }
+        }
+        baked_total_now += 1u32
     }
 
     aux.last_baked_count = baked_total_now

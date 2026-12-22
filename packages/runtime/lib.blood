@@ -428,10 +428,415 @@ pub fn sync_loader_mods_into_tables(mut core: RuntimeCore, mut b: HostBridge) {
     }
 }
 
+priv struct ClotModEntry {
+    pub id: str
+    pub caps_mask: u64
+    pub hooks_mask: u64
+}
+
+priv fn read_clot_mod_table_entries(
+    slot: u32,
+    addr: u64,
+    len: u64,
+    gen: u64,
+) -> Vec<ClotModEntry> needs { sys.SysC } {
+    let out: Vec<ClotModEntry> = Vec.new<ClotModEntry>()
+    if addr == 0u64 || len < CLOT_HEADER_AND_DIR {
+        return out
+    }
+    let (sec_off, elem_count, byte_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_MOD_TABLE) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if elem_count == 0u64
+        || elem_count > MAX_MOD_SLOTS.to_u64()
+        || elem_count * pack.MOD_ENTRY_BYTES != byte_len
+    {
+        return out
+    }
+    let (arena_off, _an, arena_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_DATA_ARENA) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let rec: [u8; 32] = [0u8; 32]
+    let id_buf: [u8; 128] = [0u8; 128]
+    let i: u64 = 0u64
+    while i < elem_count {
+        if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, sec_off + i * pack.MOD_ENTRY_BYTES, mut rec) {
+            out.clear()
+            return out
+        }
+        let id_off: u64 = std.bytes.load_u32_le(rec, 0u64).to_u64()
+        let id_len: u64 = std.bytes.load_u16_le(rec, 4u64).to_u64()
+        let caps_mask: u64 = std.bytes.load_u64_le(rec, 16u64)
+        let hooks_mask: u64 = std.bytes.load_u64_le(rec, 24u64)
+        let id_str: str = if id_len > 0u64 && id_len <= 128u64 && id_off <= arena_len && id_len <= arena_len - id_off {
+            if !rt_gl_aux_copy_slot_bytes(slot, addr, gen, arena_off + id_off, mut id_buf[0u64..id_len]) {
+                out.clear()
+                return out
+            }
+            bytes_to_str(id_buf[0u64..id_len])
+        } else {
+            ""
+        }
+        if id_str.len() == 0u64 {
+            id_str = "clot_${slot}_mod_${i}"
+        }
+        out.push(ClotModEntry {
+            id: move id_str,
+            caps_mask: caps_mask,
+            hooks_mask: hooks_mask,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clot_path_valid_stem(path: str) -> str {
+    let raw: [u8] = path
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' || raw[i] == '\\' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start >= raw.len() {
+        return ""
+    }
+    let base: str = path[start..raw.len()].clone()
+    let stem: str = if base.len() > 5u64 && prim.has_ext_ci(base, ".clot") {
+        base[0u64..(base.len() - 5u64)].clone()
+    } else {
+        move base
+    }
+    if save.is_valid_mod_save_id(stem) {
+        stem
+    } else {
+        ""
+    }
+}
+
+priv fn compute_clot_dispatch_label(core: RuntimeCore, clot_slot: u32, fallback_slot: u32) -> (str, bool) needs { sys.SysC } {
+    if clot_slot >= MAX_MMAP_SLOTS {
+        return ("mod_${fallback_slot}", false)
+    }
+    let idx: u64 = clot_slot.to_u64()
+    let entries: Vec<ClotModEntry> = read_clot_mod_table_entries(
+        clot_slot,
+        core.clot_addrs[idx],
+        core.clot_lens[idx],
+        core.clot_gens[idx],
+    )
+    if entries.len() == 1u64 {
+        return (entries[0u64].id.clone(), false)
+    }
+    if entries.len() > 1u64 {
+        let p: str = if clot_slot == 0u32 && core.clot_path.len() > 0u64 {
+            core.clot_path.clone()
+        } else if idx < core.clot_paths.len() {
+            core.clot_paths[idx].clone()
+        } else {
+            ""
+        }
+        let stem: str = clot_path_valid_stem(p)
+        if stem.len() > 0u64 {
+            return (stem, true)
+        }
+        return ("fused_pack", true)
+    }
+    ("mod_${fallback_slot}", false)
+}
+
+priv fn is_builtin_mod_id(mods: [ModMeta], mod_id: str) -> bool {
+    let lim: u64 = std.num.min<u64>(BUILTIN_MOD_COUNT.to_u64(), mods.len())
+    let i: u64 = 0u64
+    while i < lim {
+        if mods[i].id == mod_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ensure_mod_meta_len(mut core: RuntimeCore, mut b: HostBridge, target_len: u64) {
+    while b.mods.len() < target_len {
+        let s: u32 = b.mods.len().to_u32()
+        b.mods.push(ModMeta {
+            slot: s,
+            id: "mod_${s}",
+            caps_mask: 0u64,
+            hooks_mask: core.dyn_hooks[s.to_u64()],
+            traps: core.agent.traps.counts[s.to_u64()],
+            enabled: core.agent.mod_enabled[s.to_u64()],
+            quarantined: core.agent.traps.quarantined[s.to_u64()],
+            last_us: core.agent.mod_last_us[s.to_u64()],
+        })
+    }
+}
+
+priv fn find_free_clot_meta_slot(
+    core: RuntimeCore,
+    owners: [u8; 256],
+    reserved: [bool; 256],
+    start: u32,
+) -> Option<u32> needs { sys.SysC } {
+    let s: u32 = if start < BUILTIN_MOD_COUNT { BUILTIN_MOD_COUNT } else { start }
+    while s < MAX_MOD_SLOTS {
+        let idx: u64 = s.to_u64()
+        let loader_busy: bool = idx < core.loader.slots.len()
+            && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
+        let dyn_busy: bool = sys.SysC.msys_dyn_is_loaded(s) != 0i32
+        if !loader_busy && !dyn_busy && owners[idx] == RT_CLOT_META_NONE && !reserved[idx] {
+            return .Some(s)
+        }
+        s += 1u32
+    }
+    .None
+}
+
+priv fn sync_clot_mod_tables(mut core: RuntimeCore, mut b: HostBridge) needs { sys.SysC, RtC } {
+    let existing_h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    let any_clot: bool = has_any_clot_slot(core)
+    if !any_clot && existing_h == 0u64 {
+        return
+    }
+    let ah: u64 = if existing_h != 0u64 { existing_h } else { rt_gl_aux_ensure_slot() }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    defer std.hot.box_put<RtGlAux>(ah, move aux)
+
+    if b.mods.len() < BUILTIN_MOD_COUNT.to_u64() {
+        b.mods = default_mod_metas()
+    }
+
+    let s_clr: u32 = BUILTIN_MOD_COUNT
+    while s_clr < MAX_MOD_SLOTS {
+        let idx: u64 = s_clr.to_u64()
+        if aux.clot_meta_owner[idx] != RT_CLOT_META_NONE {
+            aux.clot_meta_owner[idx] = RT_CLOT_META_NONE
+            let loader_busy: bool = idx < core.loader.slots.len()
+                && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
+            if !loader_busy && sys.SysC.msys_dyn_is_loaded(s_clr) == 0i32 {
+                core.agent.mod_enabled[idx] = false
+                core.agent.mod_last_us[idx] = 0u32
+                core.dyn_hooks[idx] = 0u64
+                if idx < b.mods.len() {
+                    b.mods[idx].id = "mod_${s_clr}"
+                    b.mods[idx].caps_mask = 0u64
+                    b.mods[idx].hooks_mask = 0u64
+                }
+            }
+        }
+        s_clr += 1u32
+    }
+
+    let reserved: [bool; 256] = [false; 256]
+    let new_count: u32 = BUILTIN_MOD_COUNT
+    let s_chk: u32 = BUILTIN_MOD_COUNT
+    while s_chk < MAX_MOD_SLOTS {
+        let idx: u64 = s_chk.to_u64()
+        let loader_busy: bool = idx < core.loader.slots.len()
+            && (core.loader.slots[idx].active || core.loader.slots[idx].quarantined)
+        let dyn_busy: bool = sys.SysC.msys_dyn_is_loaded(s_chk) != 0i32
+        if loader_busy || dyn_busy {
+            if s_chk + 1u32 > new_count {
+                new_count = s_chk + 1u32
+            }
+        } else if idx < b.mods.len() && b.mods[idx].slot == s_chk && b.mods[idx].id != "mod_${s_chk}" {
+            reserved[idx] = true
+            if s_chk + 1u32 > new_count {
+                new_count = s_chk + 1u32
+            }
+        }
+        s_chk += 1u32
+    }
+
+    let next_hint: u32 = BUILTIN_MOD_COUNT
+    let cs: u32 = 0u32
+    while cs < MAX_MMAP_SLOTS {
+        let cidx: u64 = cs.to_u64()
+        if core.clot_addrs[cidx] == 0u64 || core.clot_lens[cidx] < CLOT_HEADER_AND_DIR {
+            cs += 1u32
+            continue
+        }
+        let entries: Vec<ClotModEntry> = read_clot_mod_table_entries(
+            cs,
+            core.clot_addrs[cidx],
+            core.clot_lens[cidx],
+            core.clot_gens[cidx],
+        )
+        if entries.len() == 0u64 {
+            cs += 1u32
+            continue
+        }
+        let bmod_slot: u32 = aux.clot_bmod_slot[cidx]
+        let has_bmod: bool = bmod_slot >= BUILTIN_MOD_COUNT
+            && bmod_slot < MAX_MOD_SLOTS
+            && bmod_slot.to_u64() < core.loader.slots.len()
+            && (core.loader.slots[bmod_slot.to_u64()].active || core.loader.slots[bmod_slot.to_u64()].quarantined)
+        if !has_bmod {
+            if entries.len() == 1u64 && is_builtin_mod_id(b.mods.view_of(), entries[0u64].id) {
+                cs += 1u32
+                continue
+            }
+        }
+        let sibling_enabled: bool = if has_bmod {
+            core.loader.slots[bmod_slot.to_u64()].enabled
+        } else {
+            true
+        }
+        let k: u64 = 0u64
+        while k < entries.len() {
+            if k == 0u64 && has_bmod {
+                let bidx: u64 = bmod_slot.to_u64()
+                ensure_mod_meta_len(mut core, mut b, bidx + 1u64)
+                b.mods[bidx].id = entries[0u64].id.clone()
+                if bmod_slot + 1u32 > new_count {
+                    new_count = bmod_slot + 1u32
+                }
+            } else {
+                let .Some(target) = find_free_clot_meta_slot(core, aux.clot_meta_owner, reserved, next_hint) else {
+                    break
+                }
+                let tidx: u64 = target.to_u64()
+                next_hint = target + 1u32
+                aux.clot_meta_owner[tidx] = cs.to_u8()
+                core.agent.mod_enabled[tidx] = sibling_enabled
+                core.agent.mod_last_us[tidx] = 0u32
+                core.dyn_hooks[tidx] = 0u64
+                ensure_mod_meta_len(mut core, mut b, tidx + 1u64)
+                b.mods[tidx].id = entries[k].id.clone()
+                b.mods[tidx].caps_mask = entries[k].caps_mask
+                b.mods[tidx].hooks_mask = 0u64
+                if target + 1u32 > new_count {
+                    new_count = target + 1u32
+                }
+            }
+            k += 1u64
+        }
+        cs += 1u32
+    }
+
+    if b.mods.len() > new_count.to_u64() {
+        b.mods.truncate(new_count.to_u64())
+    }
+    core.mod_count = new_count
+    sync_mod_tables(mut core, mut b)
+}
+
+priv fn sync_clot_mod_tables_locked(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        sync_clot_mod_tables(mut core, mut b)
+        core.active_hooks_mask = compute_active_hooks(core, b.mods)
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
+    if core.frame_addr != 0u64 {
+        write_active_mask(core.frame_addr, core.active_hooks_mask)
+        raw_write_u32(core.frame_addr + wire.HF_MOD_COUNT, core.mod_count)
+    }
+}
+
+priv fn sync_bridge_for_bmod_init(core: RuntimeCore) needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    b.mc_version = core.mc_version
+    b.host_flags = core.host_flags
+    b.clot_addr = core.clot_addr
+    b.clot_len = core.clot_len
+    b.clot_addrs = core.clot_addrs
+    b.clot_lens = core.clot_lens
+    b.clot_gens = core.clot_gens
+    sync_bridge_content_pack(mut b)
+}
+
+priv fn match_log_prefix_mod_id(core: RuntimeCore, msg: str) -> str {
+    let raw: [u8] = msg
+    let n: u64 = raw.len()
+    if n < 2u64 {
+        return ""
+    }
+    let lim: u64 = if n < 65u64 { n } else { 65u64 }
+    let colon: u64 = 0u64
+    let found: bool = false
+    while colon < lim {
+        if raw[colon] == ':' {
+            found = true
+            break
+        }
+        colon += 1u64
+    }
+    if !found || colon == 0u64 {
+        return ""
+    }
+    let cand: str = msg[0u64..colon].clone()
+    if !save.is_valid_mod_save_id(cand) {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i < core.agent.mod_ids.len() {
+        if core.agent.mod_ids[i] == cand {
+            return cand
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn attribute_pending_log_mod_id(core: RuntimeCore, raw_mod_id: str, msg: str) -> str needs { RtC } {
+    let generic: bool = raw_mod_id.len() == 0u64
+        || raw_mod_id == "runtime"
+        || raw_mod_id == "fused_pack"
+        || raw_mod_id == "bmod"
+        || rt_gl_aux_is_fused_label(raw_mod_id)
+    if generic {
+        let matched: str = match_log_prefix_mod_id(core, msg)
+        if matched.len() > 0u64 {
+            return matched
+        }
+    }
+    if raw_mod_id.len() == 0u64 {
+        "runtime"
+    } else {
+        raw_mod_id.clone()
+    }
+}
+
+priv fn flush_pending_logs_vec(mut core: RuntimeCore, logs: Vec<PendingLog>) needs { RtC } {
+    let li: u64 = 0u64
+    while li < logs.len() {
+        let mid: str = attribute_pending_log_mod_id(core, logs[li].mod_id, logs[li].msg)
+        agent.record_log(mut core.agent, logs[li].level, mid, logs[li].msg.clone(), "")
+        li += 1u64
+    }
+}
+
+priv fn flush_pending_logs_from_bridge(mut core: RuntimeCore, mut b: HostBridge) needs { RtC } {
+    if b.pending_logs.len() == 0u64 {
+        return
+    }
+    let logs: Vec<PendingLog> = std.mem.replace<Vec<PendingLog>>(mut b.pending_logs, Vec.new<PendingLog>())
+    flush_pending_logs_vec(mut core, logs)
+}
+
 priv fn try_load_clot_bmod_post_init(mut core: RuntimeCore, slot: u32) needs { sys.SysC, std.sys.Fs, RtC } {
     if !core.initialized || core.game_dir.len() == 0u64 {
         return
     }
+    sync_bridge_for_bmod_init(core)
+    let next_slot: u32 = loader_find_free_slot(core.loader) ?? BUILTIN_MOD_COUNT
+    let (pre_label, is_fused): (str, bool) = compute_clot_dispatch_label(core, slot, next_slot)
+    set_active_mod_id(pre_label)
     let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
     let loaded_slot: i32 = extract_and_load_clot_bmod(
         mut core.loader,
@@ -442,11 +847,17 @@ priv fn try_load_clot_bmod_post_init(mut core: RuntimeCore, slot: u32) needs { s
         abi_vtable.SVC_ALL_MASK,
         core.mc_version,
     )
+    set_active_mod_id("runtime")
+    if loaded_slot >= 0i32 {
+        rt_gl_aux_set_clot_bmod(slot, loaded_slot.to_u32(), pre_label, is_fused)
+    }
     if loaded_slot >= 0i32 || loaded_slot != LOADER_ERR_NOT_FOUND {
         let bh: u64 = bridge_handle()
         if bh != 0u64 {
             let b: HostBridge = std.hot.box_take<HostBridge>(bh)
             sync_loader_mods_into_tables(mut core, mut b)
+            sync_clot_mod_tables(mut core, mut b)
+            flush_pending_logs_from_bridge(mut core, mut b)
             core.active_hooks_mask = compute_active_hooks(core, b.mods)
             std.hot.box_put<HostBridge>(bh, move b)
         }
@@ -638,18 +1049,74 @@ priv fn commit_bridge_live_world(mut core: RuntimeCore) needs { RtC } {
     }
 }
 
-priv fn set_active_mod_id(mod_id: str) needs { RtC } {
+priv fn set_active_mod_slot_and_id(slot: u32, mod_id: str) needs { RtC } {
     let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
+    b.active_mod_slot = slot
     b.active_mod_id = mod_id.clone()
+}
+
+priv fn set_active_mod_id(mod_id: str) needs { RtC } {
+    set_active_mod_slot_and_id(NO_ACTIVE_MOD_SLOT, mod_id)
 }
 
 priv fn set_ui_owner(mod_id: str) needs { RtC } {
     let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return
+    }
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     defer std.hot.box_put<ui.UiContext>(uh, move ctx)
     ui.set_owner_mod(mut ctx, mod_id)
+}
+
+priv fn resolve_dynamic_mod_label(core: RuntimeCore, slot: u32) -> str needs { RtC } {
+    let from_clot: str = rt_gl_aux_find_clot_bmod_label(slot)
+    if from_clot.len() > 0u64 {
+        return from_clot
+    }
+    let idx: u64 = slot.to_u64()
+    if idx < core.agent.mod_ids.len() && core.agent.mod_ids[idx].len() > 0u64 {
+        return core.agent.mod_ids[idx].clone()
+    }
+    "mod_${slot}"
+}
+
+priv fn prepare_dynamic_mod_context(core: RuntimeCore, slot: u32, hook_bit: u64) -> str needs { RtC } {
+    let label: str = resolve_dynamic_mod_label(core, slot)
+    set_active_mod_slot_and_id(slot, label)
+    if hook_bit == wire.HOOK_HUD_2D {
+        set_ui_owner(label)
+    }
+    label
+}
+
+priv fn clear_dynamic_mod_context(hook_bit: u64) needs { RtC } {
+    set_active_mod_slot_and_id(NO_ACTIVE_MOD_SLOT, "runtime")
+    if hook_bit == wire.HOOK_HUD_2D {
+        set_ui_owner("")
+    }
+}
+
+priv fn ui_has_focused_input() -> bool needs { RtC } {
+    let uh: u64 = ui_handle()
+    if uh == 0u64 {
+        return false
+    }
+    let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    defer std.hot.box_put<ui.UiContext>(uh, move ctx)
+    ctx.focused_id.len() > 0u64
+}
+
+priv fn marrow_screen_consuming_keys(core: RuntimeCore, mods: BuiltinMods, out_flags: u32) -> bool needs { RtC } {
+    mods.bloodstream.drawer_open
+        || (core.showcase_enabled && mods.showcase.open)
+        || (out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
+        || ui_has_focused_input()
 }
 
 priv service ReloadDyn {
@@ -898,13 +1365,15 @@ priv fn drain_agent_actions(
     while ki < keys.len() {
         let code: u32 = keys[ki].0
         let act: u8 = keys[ki].1
-        if act == agent.KEY_ACTION_DOWN {
+        let is_down: bool = act == agent.KEY_ACTION_DOWN
+        if is_down {
             core.keys_down = bitmap_set(mut core.keys_down, code, true)
             core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, code, true)
             core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, code, true)
         } else {
             core.keys_down = bitmap_set(mut core.keys_down, code, false)
         }
+        rt_gl_aux_record_agent_key(code, is_down)
         ki += 1u64
     }
 
@@ -1146,11 +1615,7 @@ priv fn flush_bridge_outputs(
         append_particle_batches(mut core, particle_draws)
     }
 
-    let li: u64 = 0u64
-    while li < logs.len() {
-        agent.record_log(mut core.agent, logs[li].level, logs[li].mod_id.clone(), logs[li].msg.clone(), "")
-        li += 1u64
-    }
+    flush_pending_logs_vec(mut core, logs)
     let ti: u64 = 0u64
     while ti < toggles.len() {
         let s: u32 = toggles[ti].0
@@ -1259,10 +1724,54 @@ priv fn dispatch_dynamic_mods(
     frame_addr: u64,
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
+    clear_dynamic_mod_context(hook_bit)
     let q_before: u32 = core.loader.quarantined_count
-    let out_flags: u32 = dispatch_hook(mut core.loader, frame_addr, hook_bit)
+    let out_flags: u32 = 0u32
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let trap_buf: [u8; 256] = [0u8; 256]
+
+    if hook_bit != 0u64 && (core.loader.active_hooks_mask & hook_bit) != 0u64 {
+        let ln: u64 = core.loader.slots.len()
+        let li: u64 = 0u64
+        while li < ln {
+            if core.loader.slots[li].active
+                && core.loader.slots[li].enabled
+                && !core.loader.slots[li].quarantined
+                && (core.loader.slots[li].hooks_mask & hook_bit) != 0u64
+            {
+                let slot_u: u32 = li.to_u32()
+                let dslot: u32 = core.loader.slots[li].dyn_slot
+                let mid: str = prepare_dynamic_mod_context(core, slot_u, hook_bit)
+                trap_buf[0u64] = 0u8
+                let t0: u64 = std.sys.Clock.now()
+                let rc: i64 = sys.SysC.msys_dyn_call(
+                    dslot,
+                    wire.BMOD_OP_DISPATCH,
+                    frame_addr,
+                    hook_bit,
+                    mut trap_buf,
+                )
+                let t1: u64 = std.sys.Clock.now()
+                clear_dynamic_mod_context(hook_bit)
+                let dur: u64 = elapsed_us(t0, t1)
+                let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
+                core.loader.slots[li].last_us = dur_u32
+                if li < MAX_MOD_SLOTS.to_u64() {
+                    core.agent.mod_last_us[li] = dur_u32
+                }
+                if trap_buf[0u64] != 0u8 {
+                    let msg: str = cbuf_to_str(trap_buf)
+                    core.last_error = msg.clone()
+                    let _q: bool = record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
+                    let _aq: bool = agent.record_mod_trap(mut core.agent, slot_u, frame_idx, mid, msg)
+                } else if rc > 0i64 {
+                    out_flags = out_flags | (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+                }
+            }
+            li += 1u64
+        }
+    }
+
     let mask_dirty: bool = core.loader.quarantined_count != q_before
     let slot: u32 = 0u32
     while slot < MAX_MOD_SLOTS {
@@ -1273,6 +1782,7 @@ priv fn dispatch_dynamic_mods(
             && !agent.is_mod_quarantined(core.agent, slot)
             && (core.dyn_hooks[idx] & hook_bit) != 0u64
         {
+            let mid: str = prepare_dynamic_mod_context(core, slot, hook_bit)
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
             let rc: i64 = sys.SysC.msys_dyn_call(
@@ -1282,15 +1792,12 @@ priv fn dispatch_dynamic_mods(
                 hook_bit,
                 mut trap_buf,
             )
-            record_mod_timing(mut core, slot, t0, std.sys.Clock.now(), false)
+            let t1: u64 = std.sys.Clock.now()
+            clear_dynamic_mod_context(hook_bit)
+            record_mod_timing(mut core, slot, t0, t1, false)
             if trap_buf[0u64] != 0u8 {
                 let msg: str = cbuf_to_str(trap_buf)
                 core.last_error = msg.clone()
-                let mid: str = if idx < core.agent.mod_ids.len() {
-                    core.agent.mod_ids[idx].clone()
-                } else {
-                    "mod_${slot}"
-                }
                 let quarantined_now: bool = agent.record_mod_trap(mut core.agent, slot, frame_idx, mid, msg)
                 if quarantined_now {
                     mask_dirty = true
@@ -1305,7 +1812,7 @@ priv fn dispatch_dynamic_mods(
         let bh: u64 = bridge_handle()
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         defer std.hot.box_put<HostBridge>(bh, move b)
-        sync_mod_tables(mut core, mut b)
+        sync_loader_mods_into_tables(mut core, mut b)
         core.active_hooks_mask = compute_active_hooks(core, b.mods)
     }
     out_flags
@@ -1368,6 +1875,10 @@ priv fn set_clot_slot(mut core: RuntimeCore, slot: u32, addr: u64, len: u64) nee
 priv fn clear_clot_slot_state(mut core: RuntimeCore, slot: u32) needs { sys.SysC, RtC } {
     set_clot_slot(mut core, slot, 0u64, 0u64)
     clear_clot_path(mut core, slot)
+    rt_gl_aux_clear_clot_bmod(slot)
+    if core.initialized {
+        sync_clot_mod_tables_locked(mut core)
+    }
     let uh: u64 = ui_handle()
     if uh != 0u64 {
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
@@ -1387,8 +1898,19 @@ priv fn clear_clot_path(mut core: RuntimeCore, slot: u32) {
     }
 }
 
-priv const MAX_MC_FONT_PNG_BYTES: u64 = 262_144u64
-priv const MAX_MC_FONT_JSON_BYTES: u64 = 524_288u64
+priv const MAX_MC_FONT_PNG_BYTES: u64 = 2_097_152u64
+priv const MAX_MC_FONT_JSON_BYTES: u64 = 2_097_152u64
+priv const MAX_MC_FONT_CFG_VAL_BYTES: u64 = 5_242_880u64
+
+priv fn read_abi_bytes_capped(ptr: u64, len: u64, cap: u64) -> Vec<u8> needs { sys.SysC } {
+    if ptr == 0u64 || len == 0u64 || cap == 0u64 {
+        return Vec.new<u8>()
+    }
+    let n: u64 = if len > cap { cap } else { len }
+    let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    sys.SysC.msys_mem_copy(ptr, mut buf.view_of_mut())
+    buf
+}
 priv const MC_FONT_DEFAULT_VFS_PATH: str = "assets/minecraft/font/default.json"
 priv const UI_PRELOAD_MAX_ICONS: u32 = ui.UI_PRELOAD_MAX_ICONS
 priv const UI_PRELOAD_MAX_SPRITES: u32 = 128u32
@@ -2676,8 +3198,10 @@ priv fn poll_control_inner(
         core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
     }
     let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
+    let key_suppressed: bool = marrow_screen_consuming_keys(core, mods, 0u32)
+    let key_out: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, key_suppressed, false)
     if frame_addr != 0u64 {
-        let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS)
+        let cur_out: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_OUT_FLAGS) | key_out
         let final_out: u32 = if core.agent.quit_requested { cur_out | wire.OUT_QUIT } else { cur_out }
         write_telemetry_fields(mut core, frame_addr, final_out, 0u64)
     }
@@ -2784,12 +3308,17 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
         ms += 1u32
     }
 
+    sync_bridge_for_bmod_init(core)
+
     if core.game_dir.len() > 0u64 {
         let cache_dir: str = path_join(core.game_dir, BMOD_CACHE_LEAF)
         let ems: u32 = 0u32
         while ems < MAX_MMAP_SLOTS {
             if core.clot_addrs[ems.to_u64()] != 0u64 {
-                let _ex: i32 = extract_and_load_clot_bmod(
+                let next_slot: u32 = loader_find_free_slot(core.loader) ?? BUILTIN_MOD_COUNT
+                let (pre_label, is_fused): (str, bool) = compute_clot_dispatch_label(core, ems, next_slot)
+                set_active_mod_id(pre_label)
+                let ex: i32 = extract_and_load_clot_bmod(
                     mut core.loader,
                     ems,
                     cache_dir,
@@ -2798,9 +3327,13 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
                     abi_vtable.SVC_ALL_MASK,
                     core.mc_version,
                 )
+                if ex >= 0i32 {
+                    rt_gl_aux_set_clot_bmod(ems, ex.to_u32(), pre_label, is_fused)
+                }
             }
             ems += 1u32
         }
+        set_active_mod_id("bmod")
         let _scanned: u32 = scan_and_load_mods_dir(
             mut core.loader,
             core.game_dir,
@@ -2809,6 +3342,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
             abi_vtable.SVC_ALL_MASK,
             core.mc_version,
         )
+        set_active_mod_id("runtime")
     }
 
     mods.bloodstream.splash_done = (core.host_flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
@@ -2857,6 +3391,8 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
         b.mods = default_mod_metas()
     }
     sync_loader_mods_into_tables(mut core, mut b)
+    sync_clot_mod_tables(mut core, mut b)
+    flush_pending_logs_from_bridge(mut core, mut b)
     agent.set_boot_metrics(mut core.agent, core.boot_us, core.clot_mmap_us, core.clot_len, core.mod_count)
     let wp_threads: u32 = match b.config.lookup(CFG_VESSEL_WORKER_THREADS) {
         .Some(raw_wt) => worker_pool_parse_threads(raw_wt) ?? DEFAULT_WORKER_THREADS,
@@ -3001,6 +3537,9 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.sim.bone_uploads.clear()
     b.extra_content_packs.clear()
     b.dyn_paths.clear()
+    b.pending_logs.clear()
+    b.active_mod_id = "runtime"
+    b.active_mod_slot = NO_ACTIVE_MOD_SLOT
     b.mods = default_mod_metas()
 }
 
@@ -3075,6 +3614,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if !core.gl_ready {
             let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, false)
         }
+        let screen_consumed_before: bool = marrow_screen_consuming_keys(core, mods, 0u32)
         let _cmds_ok: bool = drain_agent_actions(mut core, mut mods)
         write_fog_override(mut core, frame_addr)
         let _world_ok: bool = drain_world_actions(mut core)
@@ -3126,6 +3666,8 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        let screen_consumed: bool = screen_consumed_before || marrow_screen_consuming_keys(core, mods, out_flags)
+        out_flags = out_flags | rt_gl_aux_apply_agent_key_mirror(mut core, frame_addr, screen_consumed, true)
         core.keys_tapped_tick = [0u64; 8]
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
@@ -3171,22 +3713,24 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
         let has_meshes: bool = gpu.MeshRenderer.count(core.meshes) > 0u32
         let has_particles: bool = queued_particle_count(core) > 0u32
-        if core.gl_ready && (has_beams || has_meshes || has_particles) {
+        let has_core_3d: bool = has_beams || has_meshes || has_particles
+        let has_batch3d: bool = rt_gl_aux_batch3d_has_queued()
+        if core.gl_ready && (has_core_3d || has_batch3d) {
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
             let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
+            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
+            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
             gl_api.GlDispatch.save_state()
-            if mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
+            if has_core_3d && mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
             let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
             bloodstream.pack_ubo(mut mods.bloodstream, core.frame.bytes)
             gpu.upload_blood_ubo(mut core.gpu, mods.bloodstream.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
-            let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
-            let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
             let _bones_up: bool = drain_bridge_bones(bh, has_meshes, core.meshes)
             if has_meshes {
                 gpu.MeshRenderer.flush(
@@ -3259,6 +3803,25 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 clear_particle_queues(mut core)
             }
             gl_api.GlDispatch.restore_state()
+            if has_batch3d {
+                let b3d_target: gpu.Batch3DTarget = gpu.Batch3DTarget {
+                    ubo_buf: core.gpu.ubo_buf,
+                    bone_ubo_buf: 0u32,
+                    atlas_tex: atlas_tex,
+                    mat_lut_tex: 0u32,
+                    lightmap_tex: lightmap_tex,
+                    main_fbo: if draw_fbo != 0u32 { draw_fbo } else { mfbo },
+                    main_color_tex: if draw_fbo != 0u32 { 0u32 } else { mcol },
+                    main_depth_tex: mdep,
+                    depth_is_rbo: drbo,
+                    width: fbw,
+                    height: fbh,
+                }
+                let b3d_stats: gpu.Batch3DStats = rt_gl_aux_flush_batch3d(b3d_target)
+                if b3d_stats.draw_calls > 0u32 {
+                    agent.record_draw_calls(mut core.agent, b3d_stats.draw_calls)
+                }
+            }
         } else {
             let _bones_drop: bool = drain_bridge_bones(bh, false, core.meshes)
             if has_beams {
@@ -3270,6 +3833,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             if has_particles {
                 clear_particle_queues(mut core)
+            }
+            if has_batch3d {
+                rt_gl_aux_clear_batch3d()
             }
             if !core.gl_ready {
                 core.particles.staging.clear()
@@ -3420,6 +3986,7 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             core.agent.mod_last_us[SHOWCASE_MOD_SLOT.to_u64()] = 0u32
         }
 
+        clear_dynamic_mod_context(hook_bit)
         out_flags = out_flags | dispatch_dynamic_mods(mut core, frame_addr, hook_bit)
         dyn_dispatched = true
         out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
@@ -3436,11 +4003,21 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if core.gl_ready {
             gl_api.GlDispatch.save_state()
             let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let need_font_warn: bool = !ctx_end.mc_font_loaded
             let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
             gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
             ui.flush_gpu_gl(mut ctx_end)
             let ui_drew: bool = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
             std.hot.box_put<ui.UiContext>(uh, move ctx_end)
+            if need_font_warn && rt_gl_aux_take_mc_font_warn() {
+                agent.record_log(
+                    mut core.agent,
+                    2u8,
+                    "runtime",
+                    "MC_FONT_NOT_LOADED: real Minecraft ascii.png has not been uploaded by host",
+                    "",
+                )
+            }
             if ui_drew {
                 agent.record_draw_calls(mut core.agent, 1u32)
             }
@@ -3647,6 +4224,9 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     let sz: i64 = mount_clot_inner(mut core, slot.to_u32(), path_vec.view_of())
     if sz > 0i64 {
         try_load_clot_bmod_post_init(mut core, slot.to_u32())
+        if core.initialized {
+            sync_clot_mod_tables_locked(mut core)
+        }
     }
     sz
 }
@@ -4428,6 +5008,7 @@ priv fn apply_config_inner(
                 if mount_clot_core(mut core, c_slot, vb) < 0i64 {
                     return -2i32
                 }
+                sync_clot_mod_tables_locked(mut core)
             }
         } else {
             if s_idx < core.clot_paths.len() {
@@ -4675,19 +5256,36 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
     if key_ptr == 0u64
         || key_len == 0u64
         || key_len > MAX_ABI_STR_BYTES
-        || val_len > MAX_ABI_STR_BYTES
         || (val_ptr == 0u64 && val_len > 0u64)
     {
         return -1i32
     }
     let key_vec: Vec<u8> = read_abi_bytes(key_ptr, key_len)
-    let val_vec: Vec<u8> = read_abi_bytes(val_ptr, val_len)
-    if !std.bytes.is_valid_utf8(key_vec.view_of()) || !std.bytes.is_valid_utf8(val_vec.view_of()) {
+    if !std.bytes.is_valid_utf8(key_vec.view_of()) {
         return -1i32
     }
     let key: str = bytes_to_str(key_vec.view_of())
+    if key.len() == 0u64 || has_nul_byte(key) {
+        return -1i32
+    }
+    let max_val_bytes: u64 = if key == "ui.mc_font_ascii_hex"
+        || key == "ui.mc_font_nonlatin_hex"
+        || key == "ui.mc_font_default_json_hex"
+        || key == "ui.mc_font_default_json"
+    {
+        MAX_MC_FONT_CFG_VAL_BYTES
+    } else {
+        MAX_ABI_STR_BYTES
+    }
+    if val_len > max_val_bytes {
+        return -1i32
+    }
+    let val_vec: Vec<u8> = read_abi_bytes_capped(val_ptr, val_len, max_val_bytes)
+    if !std.bytes.is_valid_utf8(val_vec.view_of()) {
+        return -1i32
+    }
     let val: str = bytes_to_str(val_vec.view_of())
-    if key.len() == 0u64 || has_nul_byte(key) || has_nul_byte(val) {
+    if has_nul_byte(val) {
         return -1i32
     }
     let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)

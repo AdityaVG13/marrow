@@ -357,6 +357,45 @@ pub fn factory_energy_per_tick(base_fe: i64, u: UpgradeCounts) -> i64 {
     upgrade_energy_per_tick(base_fe, u)
 }
 
+/// Maximum operations a single machine or factory lane may execute in one tick (`64`).
+pub const FACTORY_MAX_OPS_PER_TICK: u32 = 64u32
+
+/// Computes how many operations a lane with `base_ticks` completes in a single tick under
+/// Speed upgrades (`1` for multi-tick recipes, up to `10` for `1`-tick recipes at `speed = 8`),
+/// clamped to `1..=FACTORY_MAX_OPS_PER_TICK` so multi-op stepping can never loop unboundedly.
+pub fn factory_ops_per_tick(base_ticks: i32, u: UpgradeCounts) -> u32 {
+    let s: u64 = fac_clamp_stack(u.speed)
+    if s == 0u64 {
+        return 1u32
+    }
+    let bt: u64 = if base_ticks <= 1i32 { 1u64 } else { base_ticks.to_u64() }
+    if bt >= 10u64 {
+        return 1u32
+    }
+    let ops: u64 = FACTORY_SPEED_DIV_LUT[s] / (bt * FACTORY_EXP_SCALE)
+    let cap: u64 = FACTORY_MAX_OPS_PER_TICK.to_u64()
+    if ops <= 1u64 {
+        1u32
+    } else if ops > cap {
+        FACTORY_MAX_OPS_PER_TICK
+    } else {
+        ops.to_u32()
+    }
+}
+
+/// Computes per-tick secondary reagent chemical consumption for `kind` using `upgrade_gas_per_tick`
+/// when `machine_supports_gas_upgrade(kind)` is `true`, otherwise returning `max(0, base_mb_per_tick)`.
+pub fn factory_gas_per_tick(kind: MekMachineKind, base_mb_per_tick: i64, u: UpgradeCounts) -> i64 {
+    if base_mb_per_tick <= 0i64 {
+        return 0i64
+    }
+    if machine_supports_gas_upgrade(kind) {
+        upgrade_gas_per_tick(base_mb_per_tick, u)
+    } else {
+        base_mb_per_tick
+    }
+}
+
 /// Reduces secondary chemical usage via Gas upgrades: `max(1, ceil(base_mb / 8^(gas / 8)))`,
 /// spanning three halvings from `1x` at `gas = 0` to exact `8x` reduction at `gas = 8`.
 pub fn factory_gas_efficiency(base_mb: i64, u: UpgradeCounts) -> i64 {
@@ -1314,12 +1353,496 @@ priv fn lane_chem_need(pool: MekMachinePool, m: u64, raw_count: i64) -> i64 {
     }
 }
 
-priv fn lane_can_satisfy_inputs(
+priv fn fac_bsearch_u64(xs: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = xs[mid]
+        if v == target {
+            return .Some(mid)
+        } else if v < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn fac_tag_slices_match_bits(
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
+    tag_id: u64,
+    key_bits: u64,
+    match_meta: bool,
+    allow_folded_hash: bool,
+) -> bool {
+    if tag_id == 0u64 || key_bits == 0u64 || tag_ids.len() == 0u64 {
+        return false
+    }
+    let .Some(slot) = fac_bsearch_u64(tag_ids, tag_id) else {
+        return false
+    }
+    if slot + 1u64 >= member_offs.len() {
+        return false
+    }
+    let lo: u64 = member_offs[slot].to_u64()
+    let hi: u64 = member_offs[slot + 1u64].to_u64()
+    if lo >= hi || hi > members.len() {
+        return false
+    }
+    let slice: [u64] = members[lo..hi]
+    if fac_bsearch_u64(slice, key_bits).is_some() {
+        return true
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    let base_bits: u64 = resource.key_base(rk).bits
+    if !match_meta && base_bits != key_bits && fac_bsearch_u64(slice, base_bits).is_some() {
+        return true
+    }
+    if !allow_folded_hash {
+        return false
+    }
+    let cand_id: u32 = resource.key_id(rk)
+    if cand_id == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = slice.len()
+    while i < n {
+        let mk: u64 = slice[i]
+        // Raw 64-bit xxh64 hashes from MTAG almost always have non-zero low 32 bits,
+        // distinguishing them from meta-free packed ResourceKey.bits (id28 << 32).
+        if (mk & 0xFFFF_FFFFu64) != 0u64 && content.canonical_fold_id28(mk) == cand_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when packed `ResourceKey.bits` `key_bits` belongs to `tag_id` inside `tags`.
+///
+/// Accepts both packed `ResourceKey.bits` members and raw 64-bit canonical `xxh64` hashes
+/// (matched via `content.canonical_fold_id28`). Zero heap allocations.
+pub fn factory_ingredient_matches_tag(
+    tags: craft.TagStore,
+    tag_id: u64,
+    key_bits: u64,
+    match_meta: bool,
+) -> bool {
+    fac_tag_slices_match_bits(
+        tags.tag_ids.view_of(),
+        tags.member_offs.view_of(),
+        tags.members.view_of(),
+        tag_id,
+        key_bits,
+        match_meta,
+        true,
+    )
+}
+
+priv fn fac_res_kind_to_legacy(res_kind: u8) -> u8 {
+    if res_kind == content.RES_KIND_ITEM {
+        0u8
+    } else if res_kind == content.RES_KIND_FLUID {
+        1u8
+    } else if res_kind == content.RES_KIND_CHEMICAL {
+        2u8
+    } else {
+        255u8
+    }
+}
+
+priv fn fac_res_kind_to_tag_kind(res_kind: u8, chem_reg_hash: u64) -> datapack.TagRegistryKind {
+    if res_kind == content.RES_KIND_BLOCK {
+        .Block
+    } else if res_kind == content.RES_KIND_FLUID {
+        .Fluid
+    } else if res_kind == content.RES_KIND_CHEMICAL {
+        .Custom(chem_reg_hash)
+    } else if res_kind == content.RES_KIND_ENTITY {
+        .EntityType
+    } else if res_kind == content.RES_KIND_BIOME {
+        .Biome
+    } else {
+        .Item
+    }
+}
+
+priv fn fac_mtag_matches_bits(
+    mrecipes: MekRecipeIndex,
+    res_kind: u8,
+    tag_hash: u64,
+    key_bits: u64,
+    match_meta: bool,
+) -> bool {
+    if tag_hash == 0u64 || key_bits == 0u64 {
+        return false
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    let base_bits: u64 = resource.key_base(rk).bits
+    let cand_id: u32 = resource.key_id(rk)
+    if res_kind == content.RES_KIND_ITEM {
+        if factory_ingredient_matches_tag(mrecipes.item_tags, tag_hash, key_bits, match_meta) {
+            return true
+        }
+    } else if res_kind == content.RES_KIND_FLUID {
+        if factory_ingredient_matches_tag(mrecipes.fluid_tags, tag_hash, key_bits, match_meta) {
+            return true
+        }
+    } else if res_kind == content.RES_KIND_CHEMICAL && mrecipes.mtag_offs.len() == 0u64 {
+        if factory_ingredient_matches_tag(mrecipes.custom_tags, tag_hash, key_bits, match_meta) {
+            return true
+        }
+    }
+    let tk: datapack.TagRegistryKind = fac_res_kind_to_tag_kind(res_kind, mrecipes.chemical_reg_hash)
+    let data: [u8] = mrecipes.mtag_data.view_of()
+    let bi: u64 = 0u64
+    let bn: u64 = mrecipes.mtag_offs.len()
+    while bi < bn {
+        let off: u64 = mrecipes.mtag_offs[bi]
+        let len: u64 = mrecipes.mtag_lens[bi]
+        if off <= data.len() && len <= data.len() - off {
+            let blob: [u8] = data[off..off + len]
+            if datapack.tag_exists(blob, tk, tag_hash) {
+                let cnt: u32 = datapack.tag_member_count(blob, tk, tag_hash)
+                let mi: u32 = 0u32
+                while mi < cnt {
+                    if datapack.tag_member_at(blob, tk, tag_hash, mi) is .Some(mh) {
+                        if mh == key_bits
+                            || (!match_meta && mh == base_bits)
+                            || (cand_id != 0u32 && content.canonical_fold_id28(mh) == cand_id)
+                        {
+                            return true
+                        }
+                    }
+                    mi += 1u32
+                }
+            }
+        }
+        bi += 1u64
+    }
+    false
+}
+
+priv fn fac_atom_matches_bits(
+    mrecipes: MekRecipeIndex,
+    atom: MekIngredientAtom,
+    key_bits: u64,
+    match_meta: bool,
+) -> bool {
+    if atom.id_hash == 0u64 || key_bits == 0u64 {
+        return false
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    let expected_legacy: u8 = fac_res_kind_to_legacy(atom.res_kind)
+    if expected_legacy == 255u8 || resource.key_kind_raw(rk) != expected_legacy {
+        return false
+    }
+    if !atom.is_tag {
+        if atom.key_bits == key_bits {
+            return true
+        }
+        if !match_meta && atom.key_bits == resource.key_base(rk).bits {
+            return true
+        }
+        return false
+    }
+    fac_mtag_matches_bits(mrecipes, atom.res_kind, atom.id_hash, key_bits, match_meta)
+}
+
+/// Evaluates whether packed `ResourceKey.bits` `key_bits` matches `MekIngredientExpr` `expr_idx`
+/// inside `recipes` (supporting `Single`, `Compound`, `Difference`, and `Intersection` expressions
+/// plus item, fluid, and `mekanism:chemical` tags). Zero heap allocations.
+pub fn factory_index_expr_matches(
+    recipes: MekRecipeIndex,
+    expr_idx: u32,
+    key_bits: u64,
+    match_meta: bool,
+) -> bool {
+    let eu: u64 = expr_idx.to_u64()
+    if eu >= recipes.ing_exprs.len() || key_bits == 0u64 {
+        return false
+    }
+    let expr: MekIngredientExpr = recipes.ing_exprs[eu]
+    let ao: u64 = expr.atom_off.to_u64()
+    let al: u64 = expr.atom_len.to_u64()
+    if al == 0u64 || ao > recipes.ing_atoms.len() || al > recipes.ing_atoms.len() - ao {
+        return false
+    }
+    match expr.op {
+        .Single => fac_atom_matches_bits(recipes, recipes.ing_atoms[ao], key_bits, match_meta),
+        .Compound => {
+            let i: u64 = 0u64
+            while i < al {
+                let a: MekIngredientAtom = recipes.ing_atoms[ao + i]
+                if !a.negated && fac_atom_matches_bits(recipes, a, key_bits, match_meta) {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .Difference => {
+            let pos_hit: bool = false
+            let i: u64 = 0u64
+            while i < al {
+                let a: MekIngredientAtom = recipes.ing_atoms[ao + i]
+                if a.negated {
+                    if fac_atom_matches_bits(recipes, a, key_bits, match_meta) {
+                        return false
+                    }
+                } else if !pos_hit && fac_atom_matches_bits(recipes, a, key_bits, match_meta) {
+                    pos_hit = true
+                }
+                i += 1u64
+            }
+            pos_hit
+        },
+        .Intersection => {
+            let pos_cnt: u64 = 0u64
+            let i: u64 = 0u64
+            while i < al {
+                let a: MekIngredientAtom = recipes.ing_atoms[ao + i]
+                if !a.negated {
+                    pos_cnt += 1u64
+                    if !fac_atom_matches_bits(recipes, a, key_bits, match_meta) {
+                        return false
+                    }
+                }
+                i += 1u64
+            }
+            pos_cnt > 0u64
+        },
+    }
+}
+
+priv fn fac_key_matches_exact(expected_bits: u64, cand_bits: u64, match_meta: bool) -> bool {
+    if cand_bits == 0u64 || expected_bits == 0u64 {
+        return false
+    }
+    if cand_bits == expected_bits {
+        return true
+    }
+    if !match_meta {
+        resource.key_base(resource.key_from_bits(cand_bits)).bits == resource.key_base(resource.key_from_bits(expected_bits)).bits
+    } else {
+        false
+    }
+}
+
+priv fn fac_try_reserve_inv_tag(
+    inv: resource.Inventory,
+    mut reserved: [i64; 9],
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
+    tag_id: u64,
+    match_meta: bool,
+    need: i64,
+    reusable: bool,
+) -> bool {
+    if need <= 0i64 {
+        return true
+    }
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let total: i64 = 0i64
+    let s: u64 = 0u64
+    while s < lim_s {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        let avail: i64 = st.amount - reserved[s]
+        if avail > 0i64 && fac_tag_slices_match_bits(tag_ids, member_offs, members, tag_id, st.key.bits, match_meta, true) {
+            total += avail
+            if total >= need {
+                break
+            }
+        }
+        s += 1u64
+    }
+    if total < need {
+        return false
+    }
+    if !reusable {
+        let rem: i64 = need
+        s = 0u64
+        while s < lim_s && rem > 0i64 {
+            let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+            let avail: i64 = st.amount - reserved[s]
+            if avail > 0i64 && fac_tag_slices_match_bits(tag_ids, member_offs, members, tag_id, st.key.bits, match_meta, true) {
+                let take: i64 = if avail < rem { avail } else { rem }
+                reserved[s] = reserved[s] + take
+                rem -= take
+            }
+            s += 1u64
+        }
+    }
+    true
+}
+
+priv fn fac_extract_inv_tag(
+    mut inv: resource.Inventory,
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
+    tag_id: u64,
+    match_meta: bool,
+    need: i64,
+) {
+    let rem: i64 = need
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let s: u64 = 0u64
+    while s < lim_s && rem > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        if st.amount > 0i64 && fac_tag_slices_match_bits(tag_ids, member_offs, members, tag_id, st.key.bits, match_meta, true) {
+            let take: i64 = if st.amount < rem { st.amount } else { rem }
+            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut inv, s, take, false)
+            rem -= ex.amount
+        }
+        s += 1u64
+    }
+}
+
+priv fn fac_try_reserve_inv_expr(
+    inv: resource.Inventory,
+    mut reserved: [i64; 9],
+    mrecipes: MekRecipeIndex,
+    expr_idx: u32,
+    match_meta: bool,
+    need: i64,
+    reusable: bool,
+) -> bool {
+    if need <= 0i64 {
+        return true
+    }
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let total: i64 = 0i64
+    let s: u64 = 0u64
+    while s < lim_s {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        let avail: i64 = st.amount - reserved[s]
+        if avail > 0i64 && factory_index_expr_matches(mrecipes, expr_idx, st.key.bits, match_meta) {
+            total += avail
+            if total >= need {
+                break
+            }
+        }
+        s += 1u64
+    }
+    if total < need {
+        return false
+    }
+    if !reusable {
+        let rem: i64 = need
+        s = 0u64
+        while s < lim_s && rem > 0i64 {
+            let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+            let avail: i64 = st.amount - reserved[s]
+            if avail > 0i64 && factory_index_expr_matches(mrecipes, expr_idx, st.key.bits, match_meta) {
+                let take: i64 = if avail < rem { avail } else { rem }
+                reserved[s] = reserved[s] + take
+                rem -= take
+            }
+            s += 1u64
+        }
+    }
+    true
+}
+
+priv fn fac_extract_inv_expr(
+    mut inv: resource.Inventory,
+    mrecipes: MekRecipeIndex,
+    expr_idx: u32,
+    match_meta: bool,
+    need: i64,
+) {
+    let rem: i64 = need
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let s: u64 = 0u64
+    while s < lim_s && rem > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        if st.amount > 0i64 && factory_index_expr_matches(mrecipes, expr_idx, st.key.bits, match_meta) {
+            let take: i64 = if st.amount < rem { st.amount } else { rem }
+            let ex: resource.ResourceStack = resource.Inventory.extract_at(mut inv, s, take, false)
+            rem -= ex.amount
+        }
+        s += 1u64
+    }
+}
+
+priv fn fac_try_reserve_inv_exact(
+    inv: resource.Inventory,
+    mut reserved: [i64; 9],
+    key_bits: u64,
+    match_meta: bool,
+    need: i64,
+    reusable: bool,
+) -> bool {
+    if need <= 0i64 {
+        return true
+    }
+    let slots: u64 = resource.Inventory.slot_count(inv)
+    let lim_s: u64 = if slots > MAX_FACTORY_LANES { MAX_FACTORY_LANES } else { slots }
+    let total: i64 = 0i64
+    let s: u64 = 0u64
+    while s < lim_s {
+        let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+        let avail: i64 = st.amount - reserved[s]
+        if avail > 0i64 && fac_key_matches_exact(key_bits, st.key.bits, match_meta) {
+            total += avail
+            if total >= need {
+                break
+            }
+        }
+        s += 1u64
+    }
+    if total < need {
+        return false
+    }
+    if !reusable {
+        let rem: i64 = need
+        s = 0u64
+        while s < lim_s && rem > 0i64 {
+            let st: resource.ResourceStack = resource.Inventory.get(inv, s)
+            let avail: i64 = st.amount - reserved[s]
+            if avail > 0i64 && fac_key_matches_exact(key_bits, st.key.bits, match_meta) {
+                let take: i64 = if avail < rem { avail } else { rem }
+                reserved[s] = reserved[s] + take
+                rem -= take
+            }
+            s += 1u64
+        }
+    }
+    true
+}
+
+priv fn fac_energy_per_op(fe_t: i64, ops_cap: u32) -> i64 {
+    if fe_t <= 0i64 {
+        return 0i64
+    }
+    if ops_cap <= 1u32 {
+        return fe_t
+    }
+    let oc: i64 = ops_cap.to_i64()
+    let q: i64 = (fe_t - 1i64) / oc + 1i64
+    if q < 1i64 { 1i64 } else { q }
+}
+
+priv fn lane_can_satisfy_inputs_tags(
     pool: MekMachinePool,
     m: u64,
     lane: u64,
     recipes: craft.RecipeIndex,
     r_idx: u64,
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
 ) -> bool {
     let r: craft.RecipeDef = recipes.recipes[r_idx]
     let lo: u64 = r.in_off.to_u64()
@@ -1327,55 +1850,117 @@ priv fn lane_can_satisfy_inputs(
     let rem_fluid: i64 = pool.fluid_in_mb[m]
     let rem_c1: i64 = pool.chem_in_mb[m]
     let rem_c2: i64 = pool.chem_in2_mb[m]
+    let reserved: [i64; 9] = [0i64; 9]
     let first_item_seen: bool = false
-    let first_item_key: u64 = 0u64
-    let first_item_need: i64 = 0i64
     let i: u64 = lo
     while i < hi {
         let ing: craft.Ingredient = recipes.ingredients[i]
         if ing.is_tag {
-            return false
-        }
-        let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
-        let kind_raw: u8 = resource.key_kind_raw(rk)
-        if kind_raw == 0u8 {
-            if !first_item_seen {
-                let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
-                if st.key.bits != ing.key_or_tag || st.amount < ing.count {
-                    return false
-                }
-                first_item_seen = true
-                first_item_key = ing.key_or_tag
-                first_item_need = ing.count
-            } else {
-                let have: i64 = resource.Inventory.count_of(pool.input_inv[m], rk, ing.match_meta)
-                let needed: i64 = if ing.key_or_tag == first_item_key { first_item_need + ing.count } else { ing.count }
-                if have < needed {
-                    return false
-                }
-            }
-        } else if kind_raw == 1u8 {
-            if pool.fluid_in_key[m] != ing.key_or_tag || rem_fluid < ing.count {
+            if tag_ids.len() == 0u64 {
                 return false
             }
-            if !ing.reusable {
-                rem_fluid -= ing.count
+            let matched: bool = false
+            if !first_item_seen {
+                let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                let avail: i64 = st.amount - reserved[lane]
+                if avail >= ing.count && st.key.bits != 0u64
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, st.key.bits, ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        reserved[lane] = reserved[lane] + ing.count
+                    }
+                    first_item_seen = true
+                    matched = true
+                }
+            } else if fac_try_reserve_inv_tag(
+                pool.input_inv[m],
+                mut reserved,
+                tag_ids,
+                member_offs,
+                members,
+                ing.key_or_tag,
+                ing.match_meta,
+                ing.count,
+                ing.reusable,
+            ) {
+                matched = true
             }
-        } else if kind_raw == 2u8 {
-            let need_c: i64 = lane_chem_need(pool, m, ing.count)
-            if pool.chem_in_key[m] == ing.key_or_tag && rem_c1 >= need_c {
+            if !matched && pool.fluid_in_key[m] != 0u64 && rem_fluid >= ing.count
+                && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.fluid_in_key[m], ing.match_meta, true)
+            {
                 if !ing.reusable {
-                    rem_c1 -= need_c
+                    rem_fluid -= ing.count
                 }
-            } else if pool.chem_in2_key[m] == ing.key_or_tag && rem_c2 >= need_c {
-                if !ing.reusable {
-                    rem_c2 -= need_c
+                matched = true
+            }
+            if !matched {
+                let need_c: i64 = lane_chem_need(pool, m, ing.count)
+                if pool.chem_in_key[m] != 0u64 && rem_c1 >= need_c
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.chem_in_key[m], ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        rem_c1 -= need_c
+                    }
+                    matched = true
+                } else if pool.chem_in2_key[m] != 0u64 && rem_c2 >= need_c
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.chem_in2_key[m], ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        rem_c2 -= need_c
+                    }
+                    matched = true
                 }
-            } else {
+            }
+            if !matched {
                 return false
             }
         } else {
-            return false
+            let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let kind_raw: u8 = resource.key_kind_raw(rk)
+            if kind_raw == 0u8 {
+                if !first_item_seen {
+                    let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                    let avail: i64 = st.amount - reserved[lane]
+                    if st.key.bits != ing.key_or_tag || avail < ing.count {
+                        return false
+                    }
+                    if !ing.reusable {
+                        reserved[lane] = reserved[lane] + ing.count
+                    }
+                    first_item_seen = true
+                } else if !fac_try_reserve_inv_exact(
+                    pool.input_inv[m],
+                    mut reserved,
+                    ing.key_or_tag,
+                    ing.match_meta,
+                    ing.count,
+                    ing.reusable,
+                ) {
+                    return false
+                }
+            } else if kind_raw == 1u8 {
+                if pool.fluid_in_key[m] != ing.key_or_tag || rem_fluid < ing.count {
+                    return false
+                }
+                if !ing.reusable {
+                    rem_fluid -= ing.count
+                }
+            } else if kind_raw == 2u8 {
+                let need_c: i64 = lane_chem_need(pool, m, ing.count)
+                if pool.chem_in_key[m] == ing.key_or_tag && rem_c1 >= need_c {
+                    if !ing.reusable {
+                        rem_c1 -= need_c
+                    }
+                } else if pool.chem_in2_key[m] == ing.key_or_tag && rem_c2 >= need_c {
+                    if !ing.reusable {
+                        rem_c2 -= need_c
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
         }
         i += 1u64
     }
@@ -1467,19 +2052,22 @@ priv fn lane_can_fit_outputs(
     true
 }
 
-priv fn find_matching_recipe(
+priv fn find_matching_recipe_tags(
     pool: MekMachinePool,
     m: u64,
     lane: u64,
     recipes: craft.RecipeIndex,
     mtype: u32,
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
 ) -> Option<u32> {
     let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(recipes, mtype)
     let i: u64 = lo.to_u64()
     let end: u64 = hi.to_u64()
     while i < end {
         let r_idx: u32 = recipes.machine_recipes[i]
-        if lane_can_satisfy_inputs(pool, m, lane, recipes, r_idx.to_u64()) {
+        if lane_can_satisfy_inputs_tags(pool, m, lane, recipes, r_idx.to_u64(), tag_ids, member_offs, members) {
             return .Some(r_idx)
         }
         i += 1u64
@@ -1494,12 +2082,15 @@ priv fn det_chance_roll(tick: u64, m: u64, lane: u64, key: u64) -> u16 {
     ((z ^ (z >> 31u64)) % 10000u64).to_u16()
 }
 
-priv fn lane_consume_inputs(
+priv fn lane_consume_inputs_tags(
     mut pool: MekMachinePool,
     m: u64,
     lane: u64,
     recipes: craft.RecipeIndex,
     r_idx: u64,
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
 ) {
     let r: craft.RecipeDef = recipes.recipes[r_idx]
     let lo: u64 = r.in_off.to_u64()
@@ -1508,20 +2099,514 @@ priv fn lane_consume_inputs(
     let i: u64 = lo
     while i < hi {
         let ing: craft.Ingredient = recipes.ingredients[i]
-        if !ing.reusable {
+        if ing.is_tag {
+            let consumed: bool = false
+            if !first_item_seen {
+                let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                if st.key.bits != 0u64 && st.amount >= ing.count
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, st.key.bits, ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    }
+                    first_item_seen = true
+                    consumed = true
+                }
+            } else {
+                let probe_res: [i64; 9] = [0i64; 9]
+                if fac_try_reserve_inv_tag(
+                    pool.input_inv[m],
+                    mut probe_res,
+                    tag_ids,
+                    member_offs,
+                    members,
+                    ing.key_or_tag,
+                    ing.match_meta,
+                    ing.count,
+                    true,
+                ) {
+                    if !ing.reusable {
+                        fac_extract_inv_tag(mut pool.input_inv[m], tag_ids, member_offs, members, ing.key_or_tag, ing.match_meta, ing.count)
+                    }
+                    consumed = true
+                }
+            }
+            if !consumed && pool.fluid_in_key[m] != 0u64 && pool.fluid_in_mb[m] >= ing.count
+                && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.fluid_in_key[m], ing.match_meta, true)
+            {
+                if !ing.reusable {
+                    let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
+                }
+                consumed = true
+            }
+            if !consumed {
+                let need_c: i64 = lane_chem_need(pool, m, ing.count)
+                if pool.chem_in_key[m] != 0u64 && pool.chem_in_mb[m] >= need_c
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.chem_in_key[m], ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                    }
+                } else if pool.chem_in2_key[m] != 0u64 && pool.chem_in2_mb[m] >= need_c
+                    && fac_tag_slices_match_bits(tag_ids, member_offs, members, ing.key_or_tag, pool.chem_in2_key[m], ing.match_meta, true)
+                {
+                    if !ing.reusable {
+                        let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                    }
+                }
+            }
+        } else {
             let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
             let kind_raw: u8 = resource.key_kind_raw(rk)
             if kind_raw == 0u8 {
                 if !first_item_seen {
-                    let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    if !ing.reusable {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    }
                     first_item_seen = true
-                } else {
+                } else if !ing.reusable {
                     let _ex: i64 = resource.Inventory.extract(mut pool.input_inv[m], rk, ing.count, ing.match_meta, false)
                 }
-            } else if kind_raw == 1u8 {
+            } else if kind_raw == 1u8 && !ing.reusable {
                 let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
-            } else if kind_raw == 2u8 {
+            } else if kind_raw == 2u8 && !ing.reusable {
                 let need_c: i64 = lane_chem_need(pool, m, ing.count)
+                if pool.chem_in_key[m] == ing.key_or_tag && pool.chem_in_mb[m] >= need_c {
+                    let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                } else {
+                    let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn fac_find_meta_fast(mrecipes: MekRecipeIndex, r_idx: u64, recipe_id: u32) -> Option<MekRecipeMeta> {
+    if r_idx < mrecipes.meta.len() && mrecipes.meta[r_idx].recipe_id == recipe_id {
+        return .Some(mrecipes.meta[r_idx])
+    }
+    if mrecipes.meta.len() == 0u64 {
+        return .None
+    }
+    MekRecipeIndex.find_meta(mrecipes, recipe_id)
+}
+
+priv fn fac_chem_need_index(
+    pool: MekMachinePool,
+    m: u64,
+    kind: MekMachineKind,
+    u: UpgradeCounts,
+    raw_count: i64,
+    per_tick: bool,
+) -> i64 {
+    if per_tick {
+        factory_gas_per_tick(kind, raw_count, u)
+    } else {
+        lane_chem_need(pool, m, raw_count)
+    }
+}
+
+priv fn fac_lane_can_satisfy_index(
+    pool: MekMachinePool,
+    m: u64,
+    lane: u64,
+    mrecipes: MekRecipeIndex,
+    r_idx: u64,
+    meta_opt: Option<MekRecipeMeta>,
+    kind: MekMachineKind,
+    u: UpgradeCounts,
+    per_tick: bool,
+) -> bool {
+    let r: craft.RecipeDef = mrecipes.index.recipes[r_idx]
+    let lo: u64 = r.in_off.to_u64()
+    let hi: u64 = lo + r.in_len.to_u64()
+    let has_exprs: bool = match meta_opt {
+        .Some(mm) => mm.expr_len == r.in_len && mm.expr_off.to_u64() + mm.expr_len.to_u64() <= mrecipes.ing_exprs.len(),
+        .None => false,
+    }
+    let expr_base: u64 = match meta_opt {
+        .Some(mm) => mm.expr_off.to_u64(),
+        .None => 0u64,
+    }
+    let rem_fluid: i64 = pool.fluid_in_mb[m]
+    let rem_c1: i64 = pool.chem_in_mb[m]
+    let rem_c2: i64 = pool.chem_in2_mb[m]
+    let reserved: [i64; 9] = [0i64; 9]
+    let first_item_seen: bool = false
+    let i: u64 = lo
+    while i < hi {
+        let ing: craft.Ingredient = mrecipes.index.ingredients[i]
+        let slot_off: u64 = i - lo
+        if has_exprs {
+            let eidx_u64: u64 = expr_base + slot_off
+            let eidx: u32 = eidx_u64.to_u32()
+            let expr: MekIngredientExpr = mrecipes.ing_exprs[eidx_u64]
+            let leg: u8 = fac_res_kind_to_legacy(expr.res_kind)
+            if leg == 0u8 {
+                if !first_item_seen {
+                    let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                    let avail: i64 = st.amount - reserved[lane]
+                    if avail < ing.count || !factory_index_expr_matches(mrecipes, eidx, st.key.bits, ing.match_meta) {
+                        return false
+                    }
+                    if !ing.reusable {
+                        reserved[lane] = reserved[lane] + ing.count
+                    }
+                    first_item_seen = true
+                } else if !fac_try_reserve_inv_expr(
+                    pool.input_inv[m],
+                    mut reserved,
+                    mrecipes,
+                    eidx,
+                    ing.match_meta,
+                    ing.count,
+                    ing.reusable,
+                ) {
+                    return false
+                }
+            } else if leg == 1u8 {
+                if rem_fluid < ing.count || !factory_index_expr_matches(mrecipes, eidx, pool.fluid_in_key[m], ing.match_meta) {
+                    return false
+                }
+                if !ing.reusable {
+                    rem_fluid -= ing.count
+                }
+            } else if leg == 2u8 {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, per_tick)
+                if rem_c1 >= need_c && factory_index_expr_matches(mrecipes, eidx, pool.chem_in_key[m], ing.match_meta) {
+                    if !ing.reusable {
+                        rem_c1 -= need_c
+                    }
+                } else if rem_c2 >= need_c && factory_index_expr_matches(mrecipes, eidx, pool.chem_in2_key[m], ing.match_meta) {
+                    if !ing.reusable {
+                        rem_c2 -= need_c
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else if ing.is_tag {
+            let matched: bool = false
+            if !first_item_seen {
+                let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                let avail: i64 = st.amount - reserved[lane]
+                if avail >= ing.count && st.key.bits != 0u64
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_ITEM, ing.key_or_tag, st.key.bits, ing.match_meta)
+                {
+                    if !ing.reusable {
+                        reserved[lane] = reserved[lane] + ing.count
+                    }
+                    first_item_seen = true
+                    matched = true
+                }
+            } else if fac_try_reserve_inv_tag(
+                pool.input_inv[m],
+                mut reserved,
+                mrecipes.item_tags.tag_ids.view_of(),
+                mrecipes.item_tags.member_offs.view_of(),
+                mrecipes.item_tags.members.view_of(),
+                ing.key_or_tag,
+                ing.match_meta,
+                ing.count,
+                ing.reusable,
+            ) {
+                matched = true
+            }
+            if !matched && rem_fluid >= ing.count
+                && fac_mtag_matches_bits(mrecipes, content.RES_KIND_FLUID, ing.key_or_tag, pool.fluid_in_key[m], ing.match_meta)
+            {
+                if !ing.reusable {
+                    rem_fluid -= ing.count
+                }
+                matched = true
+            }
+            if !matched {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, per_tick)
+                if rem_c1 >= need_c
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_CHEMICAL, ing.key_or_tag, pool.chem_in_key[m], ing.match_meta)
+                {
+                    if !ing.reusable {
+                        rem_c1 -= need_c
+                    }
+                    matched = true
+                } else if rem_c2 >= need_c
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_CHEMICAL, ing.key_or_tag, pool.chem_in2_key[m], ing.match_meta)
+                {
+                    if !ing.reusable {
+                        rem_c2 -= need_c
+                    }
+                    matched = true
+                }
+            }
+            if !matched {
+                return false
+            }
+        } else {
+            let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let kind_raw: u8 = resource.key_kind_raw(rk)
+            if kind_raw == 0u8 {
+                if !first_item_seen {
+                    let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                    let avail: i64 = st.amount - reserved[lane]
+                    if st.key.bits != ing.key_or_tag || avail < ing.count {
+                        return false
+                    }
+                    if !ing.reusable {
+                        reserved[lane] = reserved[lane] + ing.count
+                    }
+                    first_item_seen = true
+                } else if !fac_try_reserve_inv_exact(
+                    pool.input_inv[m],
+                    mut reserved,
+                    ing.key_or_tag,
+                    ing.match_meta,
+                    ing.count,
+                    ing.reusable,
+                ) {
+                    return false
+                }
+            } else if kind_raw == 1u8 {
+                if pool.fluid_in_key[m] != ing.key_or_tag || rem_fluid < ing.count {
+                    return false
+                }
+                if !ing.reusable {
+                    rem_fluid -= ing.count
+                }
+            } else if kind_raw == 2u8 {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, per_tick)
+                if pool.chem_in_key[m] == ing.key_or_tag && rem_c1 >= need_c {
+                    if !ing.reusable {
+                        rem_c1 -= need_c
+                    }
+                } else if pool.chem_in2_key[m] == ing.key_or_tag && rem_c2 >= need_c {
+                    if !ing.reusable {
+                        rem_c2 -= need_c
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fac_find_matching_recipe_index(
+    pool: MekMachinePool,
+    m: u64,
+    lane: u64,
+    mrecipes: MekRecipeIndex,
+    mtype: u32,
+    kind: MekMachineKind,
+    u: UpgradeCounts,
+) -> Option<u32> {
+    let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(mrecipes.index, mtype)
+    let i: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    while i < end {
+        let r_idx: u32 = mrecipes.index.machine_recipes[i]
+        let ru: u64 = r_idx.to_u64()
+        let meta_opt: Option<MekRecipeMeta> = fac_find_meta_fast(mrecipes, ru, mrecipes.index.recipes[ru].id)
+        let per_tick: bool = match meta_opt {
+            .Some(mm) => mm.per_tick_usage,
+            .None => false,
+        }
+        if fac_lane_can_satisfy_index(pool, m, lane, mrecipes, ru, meta_opt, kind, u, per_tick) {
+            return .Some(r_idx)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fac_lane_consume_per_tick_chems_index(
+    mut pool: MekMachinePool,
+    m: u64,
+    mrecipes: MekRecipeIndex,
+    r_idx: u64,
+    meta_opt: Option<MekRecipeMeta>,
+    kind: MekMachineKind,
+    u: UpgradeCounts,
+) {
+    let r: craft.RecipeDef = mrecipes.index.recipes[r_idx]
+    let lo: u64 = r.in_off.to_u64()
+    let hi: u64 = lo + r.in_len.to_u64()
+    let has_exprs: bool = match meta_opt {
+        .Some(mm) => mm.expr_len == r.in_len && mm.expr_off.to_u64() + mm.expr_len.to_u64() <= mrecipes.ing_exprs.len(),
+        .None => false,
+    }
+    let expr_base: u64 = match meta_opt {
+        .Some(mm) => mm.expr_off.to_u64(),
+        .None => 0u64,
+    }
+    let i: u64 = lo
+    while i < hi {
+        let ing: craft.Ingredient = mrecipes.index.ingredients[i]
+        if !ing.reusable {
+            if has_exprs {
+                let eidx_u64: u64 = expr_base + (i - lo)
+                let expr: MekIngredientExpr = mrecipes.ing_exprs[eidx_u64]
+                if expr.res_kind == content.RES_KIND_CHEMICAL {
+                    let eidx: u32 = eidx_u64.to_u32()
+                    let need_c: i64 = factory_gas_per_tick(kind, ing.count, u)
+                    if pool.chem_in_mb[m] >= need_c && factory_index_expr_matches(mrecipes, eidx, pool.chem_in_key[m], ing.match_meta) {
+                        let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                    } else if pool.chem_in2_mb[m] >= need_c && factory_index_expr_matches(mrecipes, eidx, pool.chem_in2_key[m], ing.match_meta) {
+                        let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                    }
+                }
+            } else if !ing.is_tag {
+                let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+                if resource.key_kind_raw(rk) == 2u8 {
+                    let need_c: i64 = factory_gas_per_tick(kind, ing.count, u)
+                    if pool.chem_in_key[m] == ing.key_or_tag && pool.chem_in_mb[m] >= need_c {
+                        let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                    } else if pool.chem_in2_key[m] == ing.key_or_tag && pool.chem_in2_mb[m] >= need_c {
+                        let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn fac_lane_consume_inputs_index(
+    mut pool: MekMachinePool,
+    m: u64,
+    lane: u64,
+    mrecipes: MekRecipeIndex,
+    r_idx: u64,
+    meta_opt: Option<MekRecipeMeta>,
+    kind: MekMachineKind,
+    u: UpgradeCounts,
+    skip_chems: bool,
+) {
+    let r: craft.RecipeDef = mrecipes.index.recipes[r_idx]
+    let lo: u64 = r.in_off.to_u64()
+    let hi: u64 = lo + r.in_len.to_u64()
+    let has_exprs: bool = match meta_opt {
+        .Some(mm) => mm.expr_len == r.in_len && mm.expr_off.to_u64() + mm.expr_len.to_u64() <= mrecipes.ing_exprs.len(),
+        .None => false,
+    }
+    let expr_base: u64 = match meta_opt {
+        .Some(mm) => mm.expr_off.to_u64(),
+        .None => 0u64,
+    }
+    let first_item_seen: bool = false
+    let i: u64 = lo
+    while i < hi {
+        let ing: craft.Ingredient = mrecipes.index.ingredients[i]
+        if has_exprs {
+            let eidx_u64: u64 = expr_base + (i - lo)
+            let eidx: u32 = eidx_u64.to_u32()
+            let expr: MekIngredientExpr = mrecipes.ing_exprs[eidx_u64]
+            let leg: u8 = fac_res_kind_to_legacy(expr.res_kind)
+            if leg == 0u8 {
+                if !first_item_seen {
+                    if !ing.reusable {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    }
+                    first_item_seen = true
+                } else if !ing.reusable {
+                    fac_extract_inv_expr(mut pool.input_inv[m], mrecipes, eidx, ing.match_meta, ing.count)
+                }
+            } else if leg == 1u8 && !ing.reusable {
+                let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
+            } else if leg == 2u8 && !ing.reusable && !skip_chems {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, false)
+                if pool.chem_in_mb[m] >= need_c && factory_index_expr_matches(mrecipes, eidx, pool.chem_in_key[m], ing.match_meta) {
+                    let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                } else {
+                    let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                }
+            }
+        } else if ing.is_tag {
+            let consumed: bool = false
+            if !first_item_seen {
+                let st: resource.ResourceStack = resource.Inventory.get(pool.input_inv[m], lane)
+                if st.key.bits != 0u64 && st.amount >= ing.count
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_ITEM, ing.key_or_tag, st.key.bits, ing.match_meta)
+                {
+                    if !ing.reusable {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    }
+                    first_item_seen = true
+                    consumed = true
+                }
+            } else {
+                let probe_res: [i64; 9] = [0i64; 9]
+                if fac_try_reserve_inv_tag(
+                    pool.input_inv[m],
+                    mut probe_res,
+                    mrecipes.item_tags.tag_ids.view_of(),
+                    mrecipes.item_tags.member_offs.view_of(),
+                    mrecipes.item_tags.members.view_of(),
+                    ing.key_or_tag,
+                    ing.match_meta,
+                    ing.count,
+                    true,
+                ) {
+                    if !ing.reusable {
+                        fac_extract_inv_tag(
+                            mut pool.input_inv[m],
+                            mrecipes.item_tags.tag_ids.view_of(),
+                            mrecipes.item_tags.member_offs.view_of(),
+                            mrecipes.item_tags.members.view_of(),
+                            ing.key_or_tag,
+                            ing.match_meta,
+                            ing.count,
+                        )
+                    }
+                    consumed = true
+                }
+            }
+            if !consumed && pool.fluid_in_mb[m] >= ing.count
+                && fac_mtag_matches_bits(mrecipes, content.RES_KIND_FLUID, ing.key_or_tag, pool.fluid_in_key[m], ing.match_meta)
+            {
+                if !ing.reusable {
+                    let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
+                }
+                consumed = true
+            }
+            if !consumed && !skip_chems {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, false)
+                if pool.chem_in_mb[m] >= need_c
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_CHEMICAL, ing.key_or_tag, pool.chem_in_key[m], ing.match_meta)
+                {
+                    if !ing.reusable {
+                        let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
+                    }
+                } else if pool.chem_in2_mb[m] >= need_c
+                    && fac_mtag_matches_bits(mrecipes, content.RES_KIND_CHEMICAL, ing.key_or_tag, pool.chem_in2_key[m], ing.match_meta)
+                {
+                    if !ing.reusable {
+                        let _ex: i64 = tank_extract(mut pool.chem_in2_key, mut pool.chem_in2_mb, m, need_c)
+                    }
+                }
+            }
+        } else {
+            let rk: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            let kind_raw: u8 = resource.key_kind_raw(rk)
+            if kind_raw == 0u8 {
+                if !first_item_seen {
+                    if !ing.reusable {
+                        let _ex: resource.ResourceStack = resource.Inventory.extract_at(mut pool.input_inv[m], lane, ing.count, false)
+                    }
+                    first_item_seen = true
+                } else if !ing.reusable {
+                    let _ex: i64 = resource.Inventory.extract(mut pool.input_inv[m], rk, ing.count, ing.match_meta, false)
+                }
+            } else if kind_raw == 1u8 && !ing.reusable {
+                let _ex: i64 = tank_extract(mut pool.fluid_in_key, mut pool.fluid_in_mb, m, ing.count)
+            } else if kind_raw == 2u8 && !ing.reusable && !skip_chems {
+                let need_c: i64 = fac_chem_need_index(pool, m, kind, u, ing.count, false)
                 if pool.chem_in_key[m] == ing.key_or_tag && pool.chem_in_mb[m] >= need_c {
                     let _ex: i64 = tank_extract(mut pool.chem_in_key, mut pool.chem_in_mb, m, need_c)
                 } else {
@@ -1586,11 +2671,14 @@ priv fn lane_emit_outputs(
     }
 }
 
-priv fn step_processing_machine(
+priv fn step_processing_machine_tags(
     mut pool: MekMachinePool,
     m: u64,
     kind: MekMachineKind,
     recipes: craft.RecipeIndex,
+    tag_ids: [u64],
+    member_offs: [u32],
+    members: [u64],
     env: MekEnv,
 ) {
     if kind == .SolarNeutronActivator && (!env.is_day || !env.sky_visible || env.rain_pct > 0u8) {
@@ -1612,7 +2700,7 @@ priv fn step_processing_machine(
             let ru: u64 = cur_r.to_u64()
             if ru >= recipes.recipes.len()
                 || recipes.recipes[ru].machine_type != mtype
-                || !lane_can_satisfy_inputs(pool, m, l, recipes, ru)
+                || !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members)
             {
                 cur_r = NO_ACTIVE_RECIPE
                 pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
@@ -1621,7 +2709,7 @@ priv fn step_processing_machine(
             }
         }
         if cur_r == NO_ACTIVE_RECIPE {
-            if find_matching_recipe(pool, m, l, recipes, mtype) is .Some(found_r) {
+            if find_matching_recipe_tags(pool, m, l, recipes, mtype, tag_ids, member_offs, members) is .Some(found_r) {
                 cur_r = found_r.to_i32()
                 pool.lanes[m].active_recipe[l] = cur_r
                 pool.lanes[m].progress[l] = 0i32
@@ -1646,15 +2734,43 @@ priv fn step_processing_machine(
                 let fe_t: i64 = factory_energy_per_tick(base_fe_t, u)
                 let dur: i32 = factory_ticks_for_speed(base_ticks, u)
                 pool.lanes[m].duration[l] = dur
-                if pool.energy[m] >= fe_t {
+                let ops_cap: u32 = if dur == 1i32 { factory_ops_per_tick(base_ticks, u) } else { 1u32 }
+                if ops_cap > 1u32 {
+                    let fe_op: i64 = fac_energy_per_op(fe_t, ops_cap)
+                    let op: u32 = 0u32
+                    while op < ops_cap {
+                        if op > 0u32 {
+                            if !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members)
+                                || !lane_can_fit_outputs(pool, m, l, recipes, ru)
+                            {
+                                break
+                            }
+                        }
+                        if pool.energy[m] < fe_op {
+                            break
+                        }
+                        pool.energy[m] = pool.energy[m] - fe_op
+                        lane_consume_inputs_tags(mut pool, m, l, recipes, ru, tag_ids, member_offs, members)
+                        lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick ^ op.to_u64())
+                        any_active = true
+                        op += 1u32
+                    }
+                    if op > 0u32 {
+                        pool.lanes[m].progress[l] = 0i32
+                        if !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members) {
+                            pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                            pool.lanes[m].duration[l] = 0i32
+                        }
+                    }
+                } else if pool.energy[m] >= fe_t {
                     pool.energy[m] = pool.energy[m] - fe_t
                     let prog: i32 = pool.lanes[m].progress[l] + 1i32
                     any_active = true
                     if prog >= dur {
-                        lane_consume_inputs(mut pool, m, l, recipes, ru)
+                        lane_consume_inputs_tags(mut pool, m, l, recipes, ru, tag_ids, member_offs, members)
                         lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick)
                         pool.lanes[m].progress[l] = 0i32
-                        if !lane_can_satisfy_inputs(pool, m, l, recipes, ru) {
+                        if !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members) {
                             pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
                             pool.lanes[m].duration[l] = 0i32
                         }
@@ -1669,8 +2785,148 @@ priv fn step_processing_machine(
     pool.active[m] = any_active
 }
 
-/// Advances every machine, factory lane, and generator in `pool` by one simulation tick.
+priv fn step_processing_machine_index(
+    mut pool: MekMachinePool,
+    m: u64,
+    kind: MekMachineKind,
+    mrecipes: MekRecipeIndex,
+    env: MekEnv,
+) {
+    if kind == .SolarNeutronActivator && (!env.is_day || !env.sky_visible || env.rain_pct > 0u8) {
+        pool.active[m] = false
+        return
+    }
+    let lcount: u8 = MekMachinePool.lane_count(pool, m)
+    if pool.auto_sort[m] && lcount > 1u8 {
+        auto_sort_lanes(mut pool.input_inv[m], lcount)
+    }
+    let mtype: u32 = machine_kind_to_u32(kind)
+    let u: UpgradeCounts = pool.upgrades[m]
+    let any_active: bool = false
+    let l: u64 = 0u64
+    let ln: u64 = lcount.to_u64()
+    while l < ln {
+        let cur_r: i32 = pool.lanes[m].active_recipe[l]
+        let meta_opt: Option<MekRecipeMeta> = .None
+        let per_tick: bool = false
+        if cur_r >= 0i32 {
+            let ru: u64 = cur_r.to_u64()
+            if ru < mrecipes.index.recipes.len() && mrecipes.index.recipes[ru].machine_type == mtype {
+                meta_opt = fac_find_meta_fast(mrecipes, ru, mrecipes.index.recipes[ru].id)
+                per_tick = match meta_opt {
+                    .Some(mm) => mm.per_tick_usage,
+                    .None => false,
+                }
+                if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick) {
+                    cur_r = NO_ACTIVE_RECIPE
+                    meta_opt = .None
+                    per_tick = false
+                    pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                    pool.lanes[m].progress[l] = 0i32
+                    pool.lanes[m].duration[l] = 0i32
+                }
+            } else {
+                cur_r = NO_ACTIVE_RECIPE
+                pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                pool.lanes[m].progress[l] = 0i32
+                pool.lanes[m].duration[l] = 0i32
+            }
+        }
+        if cur_r == NO_ACTIVE_RECIPE {
+            if fac_find_matching_recipe_index(pool, m, l, mrecipes, mtype, kind, u) is .Some(found_r) {
+                cur_r = found_r.to_i32()
+                let ru: u64 = found_r.to_u64()
+                meta_opt = fac_find_meta_fast(mrecipes, ru, mrecipes.index.recipes[ru].id)
+                per_tick = match meta_opt {
+                    .Some(mm) => mm.per_tick_usage,
+                    .None => false,
+                }
+                pool.lanes[m].active_recipe[l] = cur_r
+                pool.lanes[m].progress[l] = 0i32
+            }
+        }
+        if cur_r >= 0i32 {
+            let ru: u64 = cur_r.to_u64()
+            if lane_can_fit_outputs(pool, m, l, mrecipes.index, ru) {
+                let r: craft.RecipeDef = mrecipes.index.recipes[ru]
+                let base_ticks: i32 = if r.duration_ticks == 0u32 {
+                    machine_base_ticks(kind)
+                } else {
+                    r.duration_ticks.to_i32()
+                }
+                let base_fe_t: i64 = if r.energy_cost > 0i64 {
+                    let denom: i64 = if base_ticks > 0i32 { base_ticks.to_i64() } else { 1i64 }
+                    let q: i64 = r.energy_cost / denom
+                    if q < 1i64 { 1i64 } else { q }
+                } else {
+                    machine_base_energy_per_tick(kind)
+                }
+                let fe_t: i64 = factory_energy_per_tick(base_fe_t, u)
+                let dur: i32 = factory_ticks_for_speed(base_ticks, u)
+                pool.lanes[m].duration[l] = dur
+                let ops_cap: u32 = if dur == 1i32 { factory_ops_per_tick(base_ticks, u) } else { 1u32 }
+                if ops_cap > 1u32 {
+                    let fe_op: i64 = fac_energy_per_op(fe_t, ops_cap)
+                    let op: u32 = 0u32
+                    while op < ops_cap {
+                        if op > 0u32 {
+                            if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
+                                || !lane_can_fit_outputs(pool, m, l, mrecipes.index, ru)
+                            {
+                                break
+                            }
+                        }
+                        if pool.energy[m] < fe_op {
+                            break
+                        }
+                        pool.energy[m] = pool.energy[m] - fe_op
+                        if per_tick {
+                            fac_lane_consume_per_tick_chems_index(mut pool, m, mrecipes, ru, meta_opt, kind, u)
+                        }
+                        fac_lane_consume_inputs_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
+                        lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick ^ op.to_u64())
+                        any_active = true
+                        op += 1u32
+                    }
+                    if op > 0u32 {
+                        pool.lanes[m].progress[l] = 0i32
+                        if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick) {
+                            pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                            pool.lanes[m].duration[l] = 0i32
+                        }
+                    }
+                } else if pool.energy[m] >= fe_t {
+                    pool.energy[m] = pool.energy[m] - fe_t
+                    if per_tick {
+                        fac_lane_consume_per_tick_chems_index(mut pool, m, mrecipes, ru, meta_opt, kind, u)
+                    }
+                    let prog: i32 = pool.lanes[m].progress[l] + 1i32
+                    any_active = true
+                    if prog >= dur {
+                        fac_lane_consume_inputs_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
+                        lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick)
+                        pool.lanes[m].progress[l] = 0i32
+                        if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick) {
+                            pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                            pool.lanes[m].duration[l] = 0i32
+                        }
+                    } else {
+                        pool.lanes[m].progress[l] = prog
+                    }
+                }
+            }
+        }
+        l += 1u64
+    }
+    pool.active[m] = any_active
+}
+
+/// Advances every machine, factory lane, and generator in `pool` by one simulation tick
+/// without tag resolution (tag-based ingredients require `step_all_with_tags` or `step_all_with_index`).
 pub fn step_all(mut pool: MekMachinePool, recipes: craft.RecipeIndex, env: MekEnv) {
+    let empty_ids: [u64; 0] = []
+    let empty_offs: [u32; 0] = []
+    let empty_mem: [u64; 0] = []
     let n: u64 = pool.kind.len()
     let m: u64 = 0u64
     while m < n {
@@ -1678,7 +2934,49 @@ pub fn step_all(mut pool: MekMachinePool, recipes: craft.RecipeIndex, env: MekEn
         if machine_is_generator(kind) {
             step_generator(mut pool, m, kind, env)
         } else {
-            step_processing_machine(mut pool, m, kind, recipes, env)
+            step_processing_machine_tags(mut pool, m, kind, recipes, empty_ids, empty_offs, empty_mem, env)
+        }
+        m += 1u64
+    }
+}
+
+/// Advances every machine, factory lane, and generator in `pool` by one simulation tick,
+/// resolving tag-based `craft.Ingredient` entries against `tags` with zero heap allocations.
+pub fn step_all_with_tags(
+    mut pool: MekMachinePool,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    env: MekEnv,
+) {
+    let tag_ids: [u64] = tags.tag_ids.view_of()
+    let member_offs: [u32] = tags.member_offs.view_of()
+    let members: [u64] = tags.members.view_of()
+    let n: u64 = pool.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        let kind: MekMachineKind = pool.kind[m]
+        if machine_is_generator(kind) {
+            step_generator(mut pool, m, kind, env)
+        } else {
+            step_processing_machine_tags(mut pool, m, kind, recipes, tag_ids, member_offs, members, env)
+        }
+        m += 1u64
+    }
+}
+
+/// Advances every machine, factory lane, and generator in `pool` by one simulation tick using
+/// `recipes` (`MekRecipeIndex`), supporting item/fluid/chemical `MTAG` tables, `MekIngredientExpr`
+/// combinators (`Single`, `Compound`, `Difference`, `Intersection`), and `per_tick_usage`
+/// secondary-reagent scaling via `upgrade_gas_per_tick`.
+pub fn step_all_with_index(mut pool: MekMachinePool, recipes: MekRecipeIndex, env: MekEnv) {
+    let n: u64 = pool.kind.len()
+    let m: u64 = 0u64
+    while m < n {
+        let kind: MekMachineKind = pool.kind[m]
+        if machine_is_generator(kind) {
+            step_generator(mut pool, m, kind, env)
+        } else {
+            step_processing_machine_index(mut pool, m, kind, recipes, env)
         }
         m += 1u64
     }
