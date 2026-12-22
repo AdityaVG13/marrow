@@ -93,6 +93,11 @@ public final class Mc26PatchPlan {
     public static final String CLS_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
     public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
     public static final String CLS_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String CLS_CUSTOM_PACKET_PAYLOAD =
+        "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+    public static final String CLS_CLIENT_COMMON_PACKET_LISTENER =
+        "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+    public static final String CLS_BLOCK = "net/minecraft/world/level/block/Block";
     public static final String CLS_DEFAULT_TOOLTIP_POSITIONER =
         "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
     public static final String CLS_MENU_TOOLTIP_POSITIONER =
@@ -101,6 +106,15 @@ public final class Mc26PatchPlan {
     // Commonly referenced vanilla 26.1.2 method descriptors.
     public static final String DESC_MC_INIT = "(Lnet/minecraft/client/main/GameConfig;)V";
     public static final String DESC_MC_SET_LEVEL = "(Lnet/minecraft/client/multiplayer/ClientLevel;)V";
+    public static final String DESC_CUSTOM_PAYLOAD_CODEC =
+        "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$FallbackProvider;"
+            + "Ljava/util/List;)Lnet/minecraft/network/codec/StreamCodec;";
+    public static final String DESC_CLIENTBOUND_CUSTOM_PAYLOAD =
+        "(Lnet/minecraft/network/protocol/common/ClientboundCustomPayloadPacket;)V";
+    public static final String DESC_BLOCK_PLAYER_DESTROY =
+        "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;"
+            + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/item/ItemStack;)V";
     public static final String DESC_FLIP_FRAME = "(Lcom/mojang/blaze3d/TracyFrameCapture;)V";
     public static final String DESC_LEVEL_RENDERER_RENDER_LEVEL =
         "(Lcom/mojang/blaze3d/resource/GraphicsResourceAllocator;"
@@ -740,6 +754,44 @@ public final class Mc26PatchPlan {
         appendHook(bridgeHooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
         appendHook(bridgeServerHooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
 
+        // Bootstrap custom payload codec wrap, client S2C reception, scoped block-drop suppression,
+        // and pre-world-load chunk-ingest discard hooks. Kept outside ALL_SPECS (54 specs).
+        MethodHook customPayloadCodecHook = MethodHook.redirectInvoke(
+            "codec", DESC_CUSTOM_PAYLOAD_CODEC,
+            "java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+            BRIDGE_OWNER, "wrapCustomPayloadCodecMap",
+            "(Ljava/util/stream/Stream;Ljava/util/stream/Collector;)Ljava/lang/Object;");
+        MethodHook clientCustomPayloadHook = MethodHook.headVeto(
+            "handleCustomPayload", DESC_CLIENTBOUND_CUSTOM_PAYLOAD,
+            BRIDGE_OWNER, "onNetS2C", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            Arg.ALOAD_0, Arg.ALOAD_1);
+        MethodHook blockPlayerDestroyHook = MethodHook.headVeto(
+            "playerDestroy", DESC_BLOCK_PLAYER_DESTROY,
+            BRIDGE_OWNER, "shouldSuppressPlayerDestroy", "(Ljava/lang/Object;Ljava/lang/Object;I)Z",
+            Arg.ALOAD_1, Arg.ALOAD_3, Arg.intConst(HostAbi.MC_26_1_2));
+        MethodHook beforeLoadLevelHook = MethodHook.head(
+            "loadLevel", "()V",
+            BRIDGE_OWNER, "onBeforeWorldLoad", "(Ljava/lang/Object;I)V",
+            Arg.ALOAD_0, Arg.intConst(HostAbi.MC_26_1_2));
+
+        appendHook(hooksByOwner, CLS_CUSTOM_PACKET_PAYLOAD, customPayloadCodecHook);
+        appendHook(serverHooksByOwner, CLS_CUSTOM_PACKET_PAYLOAD, customPayloadCodecHook);
+        appendHook(bridgeHooksByOwner, CLS_CUSTOM_PACKET_PAYLOAD, customPayloadCodecHook);
+        appendHook(bridgeServerHooksByOwner, CLS_CUSTOM_PACKET_PAYLOAD, customPayloadCodecHook);
+
+        appendHook(hooksByOwner, CLS_CLIENT_COMMON_PACKET_LISTENER, clientCustomPayloadHook);
+        appendHook(bridgeHooksByOwner, CLS_CLIENT_COMMON_PACKET_LISTENER, clientCustomPayloadHook);
+
+        appendHook(hooksByOwner, CLS_BLOCK, blockPlayerDestroyHook);
+        appendHook(serverHooksByOwner, CLS_BLOCK, blockPlayerDestroyHook);
+        appendHook(bridgeHooksByOwner, CLS_BLOCK, blockPlayerDestroyHook);
+        appendHook(bridgeServerHooksByOwner, CLS_BLOCK, blockPlayerDestroyHook);
+
+        appendHook(hooksByOwner, CLS_MINECRAFT_SERVER, beforeLoadLevelHook);
+        appendHook(serverHooksByOwner, CLS_MINECRAFT_SERVER, beforeLoadLevelHook);
+        appendHook(bridgeHooksByOwner, CLS_MINECRAFT_SERVER, beforeLoadLevelHook);
+        appendHook(bridgeServerHooksByOwner, CLS_MINECRAFT_SERVER, beforeLoadLevelHook);
+
         Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
         Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);
         Map<String, List<MethodHook>> frozenBridgeHooks = freezeHookMap(bridgeHooksByOwner);
@@ -995,6 +1047,20 @@ public final class Mc26PatchPlan {
     /** Returns the client-only bootstrap {@code MarrowBridge} tooltip clamp hooks (kept outside {@link #allSpecs()}). */
     public static List<MethodHook> tooltipHooks() {
         return TOOLTIP_HOOKS;
+    }
+
+    /**
+     * Returns {@code true} when {@code hook} is one of the shared bootstrap payload, drop
+     * suppression, or pre-world-load hooks targeting {@link #BRIDGE_OWNER} in both modes.
+     */
+    public static boolean isRuntimeBootstrapHook(MethodHook hook) {
+        if (hook == null || !BRIDGE_OWNER.equals(hook.targetOwner)) {
+            return false;
+        }
+        return "wrapCustomPayloadCodecMap".equals(hook.targetName)
+            || "onNetS2C".equals(hook.targetName)
+            || "shouldSuppressPlayerDestroy".equals(hook.targetName)
+            || "onBeforeWorldLoad".equals(hook.targetName);
     }
 
     /** Returns {@code true} when {@code hook} is one of the client-only bootstrap tooltip clamp hooks. */

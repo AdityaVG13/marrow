@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -351,6 +352,13 @@ public final class HostCoreRuntime {
     private final int[] shaderStageFbosScratch = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
     private final int[] lastShaderStageFbos = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
     private boolean hasShaderStageFbos;
+    private final byte[] shaderPackMetaBytesScratch = new byte[HostAbi.SHADER_PACK_META_BYTES];
+    private long lastShaderPackMetaApplyCount = Long.MIN_VALUE;
+    private boolean hasShaderPackMeta;
+    private volatile int packWaterEntityId;
+    private volatile int packLavaEntityId;
+    private volatile int blockMapEpoch;
+    private volatile int packBlockRuleCount;
     private volatile Thread shaderRenderThread;
     private volatile boolean pendingShaderDisable;
     private volatile boolean pendingShaderDisableResetGl;
@@ -363,8 +371,37 @@ public final class HostCoreRuntime {
     private final SoundCommandQueue soundQueue;
     private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
     private final VirtualPackV2 virtualPack;
+    private static final long CHUNK_INGEST_DRAIN_HOOKS =
+        HostAbi.HOOK_FRAME_BEGIN
+        | HostAbi.HOOK_CLIENT_TICK
+        | HostAbi.HOOK_SERVER_TICK
+        | HostAbi.HOOK_WORLD_LOAD;
+    /**
+     * Serializes all {@code ChunkIngestRing} consumers (native draining hooks,
+     * {@link #readChunkSection}, {@link #discardPendingChunkIngestRecords}, and shutdown cleanup).
+     * Lock order: {@code eventContextLock} / {@code this} -> {@code chunkIngestConsumerLock} -> {@code chunkIngestLock}.
+     */
+    private final Object chunkIngestConsumerLock = new Object();
     private final Object chunkIngestLock = new Object();
     private volatile OffHeapRegion chunkIngestRing;
+    private final Set<String> registeredNetChannels =
+        Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+
+    private static final class DestroyDropGuard {
+        static final int MAX_DEPTH = 8;
+        final Object[] levels = new Object[MAX_DEPTH];
+        final long[] pos64s = new long[MAX_DEPTH];
+        final boolean[] suppress = new boolean[MAX_DEPTH];
+        int depth;
+        int overflowDepth;
+    }
+
+    private final ThreadLocal<DestroyDropGuard> destroyDropGuard = new ThreadLocal<DestroyDropGuard>() {
+        @Override
+        protected DestroyDropGuard initialValue() {
+            return new DestroyDropGuard();
+        }
+    };
     private final McComponentSerializers.Legacy1710Serializer legacyComponentSerializer;
     private volatile McComponentSerializers.ModernComponentSerializer modernComponentSerializer;
     private volatile boolean modernPatchBridgeBound;
@@ -3192,6 +3229,7 @@ public final class HostCoreRuntime {
         if (dedicatedServer && !initialized) {
             ensureServerInitialized();
         }
+        resetPlayerDestroyScopesOnTick();
         long tick = serverTickCount + 1L;
         serverTickCount = tick;
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
@@ -3427,6 +3465,15 @@ public final class HostCoreRuntime {
         );
     }
 
+    /**
+     * Discards unread {@code ChunkIngestRing} records immediately before a new world starts loading
+     * so stale sections from a prior world never leak while spawn chunks published during
+     * {@code loadLevel} remain intact.
+     */
+    public void onBeforeWorldLoad() {
+        discardPendingChunkIngestRecords();
+    }
+
     /** Handles world load: loads {@link WorldIdMap17} remap state if present and dispatches {@code HOOK_WORLD_LOAD}. */
     public int onWorldLoad(Path newWorldDir) {
         if (dedicatedServer && !initialized) {
@@ -3459,9 +3506,41 @@ public final class HostCoreRuntime {
         }
         worldEventGate.reset();
         lastBlockBreakSuppressVanillaDrops.set(false);
+        resetPlayerDestroyScopesOnTick();
         invalidateNativeShaderDeduplication();
-        discardPendingChunkIngestRecords();
-        int out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
+        // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
+        // published during loadLevel must survive for the first tick (stale records from a prior
+        // world are discarded in onBeforeWorldLoad, onServerStop, and onDisconnect). Temporarily
+        // hide HF_MAIN_CHUNK_BUF_ADDR across HOOK_WORLD_LOAD so native completion handling does
+        // not discard those spawn chunks either.
+        int out;
+        synchronized (chunkIngestConsumerLock) {
+            OffHeapRegion frame = this.hostFrame;
+            OffHeapRegion ring;
+            long addr = 0L;
+            boolean unpublished = false;
+            synchronized (chunkIngestLock) {
+                ring = this.chunkIngestRing;
+                if (ring != null && frame != null && !shutdownDone) {
+                    addr = ring.address();
+                    if (addr != 0L && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
+                        frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+                        unpublished = true;
+                    }
+                }
+            }
+            try {
+                out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
+            } finally {
+                if (unpublished) {
+                    synchronized (chunkIngestLock) {
+                        if (!shutdownDone && this.chunkIngestRing == ring && this.hostFrame == frame) {
+                            frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                        }
+                    }
+                }
+            }
+        }
         drainServerCommands();
         return out;
     }
@@ -3599,6 +3678,7 @@ public final class HostCoreRuntime {
      */
     public void onServerStop() {
         lastBlockBreakSuppressVanillaDrops.set(false);
+        resetPlayerDestroyScopesOnTick();
         synchronized (packetArenaLock) {
             localS2cQueue.clear();
             pendingS2cNotify = false;
@@ -3649,6 +3729,7 @@ public final class HostCoreRuntime {
     /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that dimension {@code dim} unloaded. */
     public void onWorldUnload(int dim) {
         lastBlockBreakSuppressVanillaDrops.set(false);
+        resetPlayerDestroyScopesOnTick();
         if (!dedicatedServer) {
             soundQueue.clear();
         }
@@ -4300,6 +4381,9 @@ public final class HostCoreRuntime {
         clearOldLightingOwnership();
         clearVesselMmdl2Region(true);
         lastBlockBreakSuppressVanillaDrops.set(false);
+        resetPlayerDestroyScopesOnTick();
+        destroyDropGuard.remove();
+        registeredNetChannels.clear();
         pendingItemActionSnapshot.remove();
         if (this.nativeShaderBridge != null) {
             this.nativeShaderBridge.setLightingFlagsListener(null);
@@ -4339,11 +4423,13 @@ public final class HostCoreRuntime {
             localS2cQueue.clear();
             pendingS2cNotify = false;
         }
-        synchronized (chunkIngestLock) {
-            hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
-            if (chunkIngestRing != null) {
-                ChunkIngestBridge.resetRing(chunkIngestRing);
-                chunkIngestRing = null;
+        synchronized (chunkIngestConsumerLock) {
+            synchronized (chunkIngestLock) {
+                hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+                if (chunkIngestRing != null) {
+                    ChunkIngestBridge.resetRing(chunkIngestRing);
+                    chunkIngestRing = null;
+                }
             }
         }
         if (initialized) {
@@ -4461,6 +4547,15 @@ public final class HostCoreRuntime {
     }
 
     private int dispatchCore(long hookBit) {
+        if ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L) {
+            synchronized (chunkIngestConsumerLock) {
+                return dispatchCoreLocked(hookBit);
+            }
+        }
+        return dispatchCoreLocked(hookBit);
+    }
+
+    private int dispatchCoreLocked(long hookBit) {
         if (!initialized) {
             return 0;
         }
@@ -5722,14 +5817,20 @@ public final class HostCoreRuntime {
     private void syncShaderStageFbosLocked(NativeShaderBridge nsb) {
         if (shutdownDone || nsb == null || !nsb.isGbuffersActive() || !gbufferBridge.isEnabled()) {
             clearShaderStageFbosLocked();
+            clearShaderPackMetaLocked();
             return;
         }
         if (!backend.isBound()) {
             clearShaderStageFbosLocked();
+            clearShaderPackMetaLocked();
             return;
         }
         if (!offHeapAddressesReady && !offHeapRebindFailed) {
             ensureOffHeapAddressesBound();
+        }
+        long applyCount = nsb.stateApplyCount();
+        if (!hasShaderPackMeta || applyCount != lastShaderPackMetaApplyCount) {
+            pollShaderPackMetaLocked(applyCount);
         }
         long rc;
         synchronized (queryLock) {
@@ -5782,6 +5883,79 @@ public final class HostCoreRuntime {
             Arrays.fill(lastShaderStageFbos, 0);
             hasShaderStageFbos = false;
         }
+    }
+
+    int packWaterEntityId() { return packWaterEntityId; }
+    void setPackWaterEntityId(int id) { this.packWaterEntityId = Math.max(0, id); }
+    int packLavaEntityId() { return packLavaEntityId; }
+    void setPackLavaEntityId(int id) { this.packLavaEntityId = Math.max(0, id); }
+    int blockMapEpoch() { return blockMapEpoch; }
+    void setBlockMapEpoch(int epoch) { this.blockMapEpoch = epoch; }
+    int packBlockRuleCount() { return packBlockRuleCount; }
+
+    /**
+     * Polls {@link HostAbi#QUERY_SHADER_PACK_META} (16 B) and updates cached water/lava entity IDs,
+     * block-map epoch, and rule count. Returns {@code true} when a valid 16 B payload was read.
+     */
+    synchronized boolean pollShaderPackMeta() {
+        NativeShaderBridge nsb = this.nativeShaderBridge;
+        return pollShaderPackMetaLocked(nsb != null ? nsb.stateApplyCount() : Long.MIN_VALUE);
+    }
+
+    private boolean pollShaderPackMetaLocked(long applyCount) {
+        if (shutdownDone || !backend.isBound()) {
+            clearShaderPackMetaLocked();
+            return false;
+        }
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            ensureOffHeapAddressesBound();
+        }
+        long rc;
+        synchronized (queryLock) {
+            if (queryBuf.address() == 0L || queryBuf.byteSize() < HostAbi.SHADER_PACK_META_BYTES) {
+                return false;
+            }
+            rc = backend.query(
+                HostAbi.QUERY_SHADER_PACK_META, 0L, queryBuf.address(), HostAbi.SHADER_PACK_META_BYTES);
+            if (rc == HostAbi.SHADER_PACK_META_BYTES) {
+                backend.acquireFence();
+                queryBuf.getBytes(0L, shaderPackMetaBytesScratch, 0, HostAbi.SHADER_PACK_META_BYTES);
+            }
+        }
+        lastShaderPackMetaApplyCount = applyCount;
+        if (rc <= 0L) {
+            packWaterEntityId = 0;
+            packLavaEntityId = 0;
+            blockMapEpoch = 0;
+            packBlockRuleCount = 0;
+            hasShaderPackMeta = true;
+            return false;
+        }
+        if (rc != HostAbi.SHADER_PACK_META_BYTES) {
+            diagRing.warn(
+                "SHADER_PACK_META_BAD_LENGTH",
+                "QUERY_SHADER_PACK_META returned " + rc + " bytes (expected "
+                    + HostAbi.SHADER_PACK_META_BYTES + ")");
+            clearShaderPackMetaLocked();
+            lastShaderPackMetaApplyCount = applyCount;
+            hasShaderPackMeta = true;
+            return false;
+        }
+        packWaterEntityId = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 0));
+        packLavaEntityId = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 4));
+        blockMapEpoch = Xxh64.le32(shaderPackMetaBytesScratch, 8);
+        packBlockRuleCount = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 12));
+        hasShaderPackMeta = true;
+        return true;
+    }
+
+    private void clearShaderPackMetaLocked() {
+        packWaterEntityId = 0;
+        packLavaEntityId = 0;
+        blockMapEpoch = 0;
+        packBlockRuleCount = 0;
+        hasShaderPackMeta = false;
+        lastShaderPackMetaApplyCount = Long.MIN_VALUE;
     }
 
     private void finishPendingShaderDisableIfNeeded() {
@@ -6158,6 +6332,7 @@ public final class HostCoreRuntime {
         gbufferBridge.setEnabled(false);
         gbufferBridge.clearStagePrograms();
         clearShaderStageFbosLocked();
+        clearShaderPackMetaLocked();
         gbufferBridge.releaseGlResources();
         gbufferBridge.setDepthtex1Texture(0);
         gbufferBridge.configureFramebuffers(0, 0, 0, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
@@ -6362,6 +6537,67 @@ public final class HostCoreRuntime {
      */
     public boolean consumeLastBlockBreakSuppressVanillaDrops() {
         return lastBlockBreakSuppressVanillaDrops.getAndSet(false);
+    }
+
+    /**
+     * Pushes a thread-local scoped block-destroy drop-suppression guard for {@code (level, pos64)}.
+     * Always pair with {@link #exitPlayerDestroyScope()} on every return path.
+     */
+    public void enterPlayerDestroyScope(Object level, long pos64, boolean suppressVanillaDrops) {
+        DestroyDropGuard g = destroyDropGuard.get();
+        if (g.depth < DestroyDropGuard.MAX_DEPTH) {
+            int i = g.depth++;
+            g.levels[i] = level;
+            g.pos64s[i] = pos64;
+            g.suppress[i] = level != null && suppressVanillaDrops;
+        } else {
+            g.overflowDepth++;
+        }
+    }
+
+    /**
+     * Returns {@code true} and consumes the suppression flag (one-shot) when the innermost active
+     * player-destroy scope on the current thread matches {@code (level, pos64)} and requested
+     * {@link HostAbi#OUT_SUPPRESS_VANILLA_DROPS}.
+     */
+    public boolean shouldSuppressPlayerDestroyDrops(Object level, long pos64) {
+        if (level == null) {
+            return false;
+        }
+        DestroyDropGuard g = destroyDropGuard.get();
+        for (int i = g.depth - 1; i >= 0; i--) {
+            if (g.levels[i] == level && g.pos64s[i] == pos64) {
+                if (g.suppress[i]) {
+                    g.suppress[i] = false;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** Pops the innermost scoped block-destroy guard on the current thread (no-op if empty). */
+    public void exitPlayerDestroyScope() {
+        DestroyDropGuard g = destroyDropGuard.get();
+        if (g.overflowDepth > 0) {
+            g.overflowDepth--;
+        } else if (g.depth > 0) {
+            int i = --g.depth;
+            g.levels[i] = null;
+            g.suppress[i] = false;
+        }
+    }
+
+    /** Clears all scoped block-destroy guards on the current thread at a tick or world boundary. */
+    public void resetPlayerDestroyScopesOnTick() {
+        DestroyDropGuard g = destroyDropGuard.get();
+        if (g.depth > 0) {
+            Arrays.fill(g.levels, 0, g.depth, null);
+            Arrays.fill(g.suppress, 0, g.depth, false);
+            g.depth = 0;
+        }
+        g.overflowDepth = 0;
     }
     public long clientTickCount() { return clientTickCount; }
     public long serverTickCount() { return serverTickCount; }
@@ -6618,6 +6854,129 @@ public final class HostCoreRuntime {
             }
         }
         return delivered;
+    }
+
+    /** Registers a validated {@code namespace:path} custom network channel for codec synthesis. */
+    public boolean registerNetChannel(String channelId) {
+        if (shutdownDone || !HostNetPayloadBridge.isValidChannelId(channelId)) {
+            return false;
+        }
+        if (HostNetPayloadBridge.DEFAULT_CHANNELS.contains(channelId)
+                || registeredNetChannels.contains(channelId)) {
+            return true;
+        }
+        synchronized (registeredNetChannels) {
+            if (shutdownDone) {
+                return false;
+            }
+            if (registeredNetChannels.contains(channelId)) {
+                return true;
+            }
+            if (registeredNetChannels.size() + HostNetPayloadBridge.DEFAULT_CHANNELS.size()
+                    >= HostNetPayloadBridge.MAX_CHANNELS) {
+                return false;
+            }
+            registeredNetChannels.add(channelId);
+            return true;
+        }
+    }
+
+    /** Returns {@code true} when {@code channelId} is a built-in or registered custom channel. */
+    public boolean isNetChannelAllowed(String channelId) {
+        if (channelId == null || !HostNetPayloadBridge.isValidChannelId(channelId)) {
+            return false;
+        }
+        return HostNetPayloadBridge.DEFAULT_CHANNELS.contains(channelId)
+            || registeredNetChannels.contains(channelId);
+    }
+
+    /** Returns a snapshot of dynamically registered custom network channels. */
+    List<String> snapshotRegisteredNetChannels() {
+        if (registeredNetChannels.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return new ArrayList<String>(registeredNetChannels);
+    }
+
+    /**
+     * Validates an inbound remote custom payload (either a 16-byte framed {@code marrow:raw}
+     * envelope or a direct registered channel body) and enqueues it into the matching
+     * {@code PacketArena} half-ring. On C2S packets, {@code authSenderEntityId} overrides any
+     * wire-supplied peer identifier so clients cannot spoof sender identity.
+     */
+    boolean decodeAndEnqueueRemotePayload(
+        boolean serverToClient, long authSenderEntityId, String channel, byte[] wireData
+    ) {
+        if (shutdownDone || channel == null || channel.isEmpty() || wireData == null) {
+            return false;
+        }
+        if (serverToClient && dedicatedServer) {
+            return false;
+        }
+        final long chanHash;
+        final int peerOrTarget;
+        final int bodyOff;
+        final int bodyLen;
+        if (CHANNEL_MARROW_RAW.equals(channel)) {
+            int hdr = (int) HostAbi.PACKET_HEADER_BYTES;
+            if (wireData.length < hdr) {
+                diagRing.warn("NET_RAW_FRAME_SHORT", "Rejected truncated marrow:raw frame len=" + wireData.length);
+                return false;
+            }
+            chanHash = Xxh64.le64(wireData, 0);
+            int wirePeer = Xxh64.le32(wireData, 8);
+            bodyLen = Xxh64.le32(wireData, 12);
+            if (bodyLen < 0 || bodyLen != wireData.length - hdr
+                    || (long) bodyLen > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+                diagRing.warn(
+                    "NET_RAW_FRAME_BAD_LEN",
+                    "Rejected marrow:raw frame bodyLen=" + bodyLen + " wireLen=" + wireData.length);
+                return false;
+            }
+            peerOrTarget = serverToClient ? wirePeer : (int) authSenderEntityId;
+            bodyOff = hdr;
+        } else {
+            if (!isNetChannelAllowed(channel)) {
+                return false;
+            }
+            if ((long) wireData.length > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+                diagRing.warn(
+                    "NET_REMOTE_BAD_LEN",
+                    "Rejected remote payload channel='" + channel + "' len=" + wireData.length);
+                return false;
+            }
+            chanHash = Xxh64.hash(channel);
+            peerOrTarget = serverToClient ? 0 : (int) authSenderEntityId;
+            bodyOff = 0;
+            bodyLen = wireData.length;
+        }
+        long halfOff = serverToClient ? HostAbi.PACKET_S2C_OFF : HostAbi.PACKET_C2S_OFF;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                return pushRemotePacketLocked(serverToClient, halfOff, chanHash, peerOrTarget, wireData, bodyOff, bodyLen);
+            }
+        }
+        return pushRemotePacketLocked(serverToClient, halfOff, chanHash, peerOrTarget, wireData, bodyOff, bodyLen);
+    }
+
+    private boolean pushRemotePacketLocked(
+        boolean serverToClient, long halfOff, long chanHash, int peerOrTarget,
+        byte[] wireData, int bodyOff, int bodyLen
+    ) {
+        synchronized (packetArenaLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            OffHeapRegion cur = ensurePacketArenaLocked();
+            if (cur == null) {
+                return false;
+            }
+            boolean ok = tryPushPacketArena(cur, halfOff, chanHash, peerOrTarget, wireData, bodyOff, bodyLen);
+            if (ok && serverToClient) {
+                this.pendingS2cNotify = true;
+            }
+            return ok;
+        }
     }
 
     /** Enqueues a client-to-server custom payload slice into the C2S {@code PacketArena} half-ring. */
@@ -7822,45 +8181,51 @@ public final class HostCoreRuntime {
 
     /** Resets the {@code ChunkIngestRing} cursors when allocated. */
     public void resetChunkIngestRing() {
-        OffHeapRegion ring = chunkIngestRing;
-        if (ring != null) {
-            ChunkIngestBridge.resetRing(ring);
+        synchronized (chunkIngestConsumerLock) {
+            OffHeapRegion ring = chunkIngestRing;
+            if (ring != null) {
+                ChunkIngestBridge.resetRing(ring);
+            }
         }
     }
 
     /**
      * Discards unread {@code ChunkIngestRing} records at a world boundary by temporarily
      * unpublishing {@code HF_MAIN_CHUNK_BUF_ADDR} and advancing {@code TAIL} to the published
-     * {@code HEAD} without modifying producer-owned {@code HEAD} or {@code DROPPED}.
+     * {@code HEAD} without modifying producer-owned {@code HEAD} or {@code DROPPED}. Serialized
+     * with all chunk-ingest consumers via {@link #chunkIngestConsumerLock} so an in-flight drain
+     * cannot overwrite the advanced {@code TAIL} with an earlier per-record cursor.
      */
     private void discardPendingChunkIngestRecords() {
-        synchronized (chunkIngestLock) {
-            OffHeapRegion ring = this.chunkIngestRing;
-            if (ring == null) {
-                return;
-            }
-            OffHeapRegion frame = this.hostFrame;
-            long addr = ring.address();
-            boolean unpublished = false;
-            if (frame != null && addr != 0L && !shutdownDone
-                    && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
-                frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
-                unpublished = true;
-            }
-            try {
-                long cap = ChunkIngestBridge.capacity(ring);
-                long head = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_HEAD);
-                long tail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
-                long used = head - tail;
-                if (used != 0L
-                        && (head & 7L) == 0L
-                        && (tail & 7L) == 0L
-                        && Long.compareUnsigned(used, cap) <= 0) {
-                    ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, head);
+        synchronized (chunkIngestConsumerLock) {
+            synchronized (chunkIngestLock) {
+                OffHeapRegion ring = this.chunkIngestRing;
+                if (ring == null) {
+                    return;
                 }
-            } finally {
-                if (unpublished && !shutdownDone && this.chunkIngestRing == ring) {
-                    frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                OffHeapRegion frame = this.hostFrame;
+                long addr = ring.address();
+                boolean unpublished = false;
+                if (frame != null && addr != 0L && !shutdownDone
+                        && frame.loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) == addr) {
+                    frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
+                    unpublished = true;
+                }
+                try {
+                    long cap = ChunkIngestBridge.capacity(ring);
+                    long head = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_HEAD);
+                    long tail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
+                    long used = head - tail;
+                    if (used != 0L
+                            && (head & 7L) == 0L
+                            && (tail & 7L) == 0L
+                            && Long.compareUnsigned(used, cap) <= 0) {
+                        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, head);
+                    }
+                } finally {
+                    if (unpublished && !shutdownDone && this.chunkIngestRing == ring && this.hostFrame == frame) {
+                        frame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, addr);
+                    }
                 }
             }
         }
@@ -7868,8 +8233,10 @@ public final class HostCoreRuntime {
 
     /** Reads the next {@link ChunkIngestBridge.SectionRecord} if the ring is allocated and non-empty. */
     public boolean readChunkSection(ChunkIngestBridge.SectionRecord out) {
-        OffHeapRegion ring = chunkIngestRing;
-        return ring != null && ChunkIngestBridge.readSection(ring, out);
+        synchronized (chunkIngestConsumerLock) {
+            OffHeapRegion ring = chunkIngestRing;
+            return ring != null && ChunkIngestBridge.readSection(ring, out);
+        }
     }
 
     /**
@@ -8965,6 +9332,16 @@ public final class HostCoreRuntime {
         public void onNetC2S(Object packet) {
             ensureServerReady();
             rt.dispatchIfActive(HostAbi.HOOK_NET_C2S);
+        }
+
+        @Override
+        public void onDestroyBlockTail(int versionTag) {
+            rt.exitPlayerDestroyScope();
+        }
+
+        @Override
+        public void onBeforeWorldLoad(Object server, int versionTag) {
+            rt.onBeforeWorldLoad();
         }
 
         @Override

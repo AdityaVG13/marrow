@@ -6,6 +6,8 @@ import java.nio.FloatBuffer;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collector;
+import java.util.stream.Stream;
 
 /**
  * Unified bootstrap-classloader hook trampoline for Marrow across Minecraft 1.7.10, 1.21.1, and 26.1.2.
@@ -50,6 +52,8 @@ public final class MarrowBridge {
     public static volatile ErrorSink errorSink;
     /** Optional wrapper invoked by patched {@code DefaultAttributes.<clinit>} before storing {@code SUPPLIERS}. */
     public static volatile DefaultAttributesWrapper defaultAttributesWrapper;
+    /** Optional wrapper invoked by patched {@code CustomPacketPayload.codec} after collecting the vanilla map. */
+    public static volatile CustomPayloadCodecMapWrapper customPayloadCodecMapWrapper;
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -109,6 +113,11 @@ public final class MarrowBridge {
         Map<?, ?> wrap(Map<?, ?> vanillaSuppliers);
     }
 
+    /** Optional host-side wrapper for the {@code CustomPacketPayload.codec} lookup map. */
+    public interface CustomPayloadCodecMapWrapper {
+        Map<?, ?> wrap(Map<?, ?> vanillaCodecMap);
+    }
+
     /** Primary version-neutral dispatcher registered by the Marrow host agent. */
     public interface Dispatcher {
         int onHook(long hookBit);
@@ -130,8 +139,38 @@ public final class MarrowBridge {
             onNetC2S(packet);
         }
 
+        /** Receives a client-to-server custom payload together with its packet listener instance. */
+        default void onNetC2SWithListener(Object listener, Object packet) {
+            onCustomPayloadC2sWithHandler(listener, packet);
+        }
+
+        /**
+         * Receives a server-to-client custom payload together with its client packet listener.
+         * Returns {@code true} when consumed by Marrow to veto vanilla unknown-payload handling.
+         */
+        default boolean onNetS2C(Object listener, Object packet) {
+            return false;
+        }
+
         /** Receives a Minecraft 1.7.10 server-to-client custom payload alongside its network handler. */
         default void onCustomPayloadS2c17(Object handler, Object packet) {}
+
+        /** Exits an active player block-destroy scope on every {@code destroyBlock} return path. */
+        default void onDestroyBlockTail(int versionTag) {}
+
+        /**
+         * Returns {@code true} when vanilla {@code Block.playerDestroy} drops should be suppressed
+         * for the current scoped break at {@code (level, pos)}.
+         */
+        default boolean shouldSuppressPlayerDestroy(Object level, Object pos, int versionTag) {
+            return false;
+        }
+
+        /**
+         * Called at {@code MinecraftServer.loadLevel} entry before spawn chunks load so stale
+         * chunk-ingest records from a prior world are discarded without dropping new ones.
+         */
+        default void onBeforeWorldLoad(Object server, int versionTag) {}
 
         default int onBlockEvent(int kind, Object a, Object b, Object c, Object d, int tag) {
             return 0;
@@ -342,6 +381,25 @@ public final class MarrowBridge {
         /** Called at {@code loadAllWorlds} entry before 1.7.10 worlds or chunks are created. */
         default void onWorldBeforeChunksLoad(Object server, String folderName) {
             onWorldBeforeChunksLoad(server);
+        }
+
+        /**
+         * Called at {@code ItemInWorldManager.tryHarvestBlock(III)Z} entry on Minecraft 1.7.10.
+         * Returns {@code true} to cancel the break ({@code tryHarvestBlock} returns {@code false}).
+         */
+        default boolean onTryHarvestBlock17Head(Object iiwm, int x, int y, int z) {
+            return false;
+        }
+
+        /** Called on every {@code ItemInWorldManager.tryHarvestBlock(III)Z} exit on Minecraft 1.7.10. */
+        default void onTryHarvestBlock17Tail() {}
+
+        /**
+         * Returns {@code true} when vanilla {@code Block.harvestBlock} drops should be suppressed
+         * for the current scoped break at {@code (world, x, y, z)} on Minecraft 1.7.10.
+         */
+        default boolean shouldSuppressBlockDrops17(Object world, int x, int y, int z) {
+            return false;
         }
     }
 
@@ -2459,6 +2517,82 @@ public final class MarrowBridge {
         }
     }
 
+    /** Forwards a client-to-server custom payload and its listener when a {@link Dispatcher} is attached. */
+    public static void onNetC2SWithListener(Object listener, Object packet) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onNetC2SWithListener(listener, packet);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onNetC2SWithListener", t);
+        }
+    }
+
+    /**
+     * Forwards a server-to-client custom payload and its listener when a {@link Dispatcher} is
+     * attached. Returns {@code true} when Marrow consumed the payload and vetoes vanilla handling.
+     */
+    public static boolean onNetS2C(Object listener, Object packet) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.onNetS2C(listener, packet);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onNetS2C", t);
+            return false;
+        }
+    }
+
+    /** Exits an active player block-destroy scope on every {@code destroyBlock} return path. */
+    public static void onDestroyBlockTail(int versionTag) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onDestroyBlockTail(versionTag);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onDestroyBlockTail", t);
+        }
+    }
+
+    /**
+     * Returns {@code true} when vanilla {@code Block.playerDestroy} drops should be suppressed for
+     * the current scoped break at {@code (level, pos)}.
+     */
+    public static boolean shouldSuppressPlayerDestroy(Object level, Object pos, int versionTag) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return false;
+        }
+        try {
+            return d.shouldSuppressPlayerDestroy(level, pos, versionTag);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("shouldSuppressPlayerDestroy", t);
+            return false;
+        }
+    }
+
+    /**
+     * Bootstrap trampoline fired at {@code MinecraftServer.loadLevel} entry before spawn chunks
+     * are loaded (never gated by {@link #activeHooksMask}).
+     */
+    public static void onBeforeWorldLoad(Object server, int versionTag) {
+        Dispatcher d = dispatcher;
+        if (d == null) {
+            return;
+        }
+        try {
+            d.onBeforeWorldLoad(server, versionTag);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onBeforeWorldLoad", t);
+        }
+    }
+
     /** Forwards a client-to-server custom payload and its handler when a {@link Dispatcher} is attached. */
     public static void onCustomPayloadC2sWithHandler(Object handler, Object packet) {
         Dispatcher d = dispatcher;
@@ -2707,6 +2841,36 @@ public final class MarrowBridge {
         } catch (Throwable t) {
             reportError("queryClotSection", t);
             return null;
+        }
+    }
+
+    /** Installs or clears the optional {@link CustomPayloadCodecMapWrapper} callback. */
+    public static void setCustomPayloadCodecMapWrapper(CustomPayloadCodecMapWrapper wrapper) {
+        customPayloadCodecMapWrapper = wrapper;
+    }
+
+    /**
+     * Bootstrap trampoline invoked by patched {@code CustomPacketPayload.codec(FallbackProvider, List)}
+     * in place of {@code Stream.collect(Collector)}. Returns the collected vanilla map unchanged
+     * when no wrapper is installed, when the collected object is not a {@link Map}, or when the
+     * wrapper returns {@code null} or throws.
+     */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static Object wrapCustomPayloadCodecMap(Stream<?> stream, Collector<?, ?, ?> collector) {
+        Object vanilla = stream.collect((Collector) collector);
+        if (!(vanilla instanceof Map)) {
+            return vanilla;
+        }
+        CustomPayloadCodecMapWrapper w = customPayloadCodecMapWrapper;
+        if (w == null) {
+            return vanilla;
+        }
+        try {
+            Map<?, ?> wrapped = w.wrap((Map<?, ?>) vanilla);
+            return wrapped != null ? wrapped : vanilla;
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("wrapCustomPayloadCodecMap", t);
+            return vanilla;
         }
     }
 
@@ -2972,6 +3136,50 @@ public final class MarrowBridge {
             } catch (Throwable t) {
                 reportError("onChunkUnload", t);
             }
+        }
+    }
+
+    /** Bootstrap trampoline fired at Minecraft 1.7.10 {@code ItemInWorldManager.tryHarvestBlock} entry. */
+    public static boolean onTryHarvestBlock17Head(Object iiwm, int x, int y, int z) {
+        Hooks17 h = hooks17;
+        if (h == null) {
+            return false;
+        }
+        try {
+            return h.onTryHarvestBlock17Head(iiwm, x, y, z);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onTryHarvestBlock17Head", t);
+            return false;
+        }
+    }
+
+    /** Bootstrap trampoline fired on every Minecraft 1.7.10 {@code ItemInWorldManager.tryHarvestBlock} exit. */
+    public static void onTryHarvestBlock17Tail() {
+        Hooks17 h = hooks17;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onTryHarvestBlock17Tail();
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onTryHarvestBlock17Tail", t);
+        }
+    }
+
+    /**
+     * Bootstrap trampoline fired at Minecraft 1.7.10 {@code Block.harvestBlock} entry to suppress
+     * vanilla drops when the active break set {@code OUT_SUPPRESS_VANILLA_DROPS}.
+     */
+    public static boolean shouldSuppressBlockDrops17(Object world, int x, int y, int z) {
+        Hooks17 h = hooks17;
+        if (h == null) {
+            return false;
+        }
+        try {
+            return h.shouldSuppressBlockDrops17(world, x, y, z);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("shouldSuppressBlockDrops17", t);
+            return false;
         }
     }
 

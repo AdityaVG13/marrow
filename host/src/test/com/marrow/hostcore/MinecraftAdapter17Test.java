@@ -195,6 +195,7 @@ public final class MinecraftAdapter17Test {
             testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
             testVanillaAtlasIconBinding17(tmpRoot);
             testSameSaveServerReplacementClearsInternsAndTracked17(tmpRoot);
+            testTryHarvestBlockDropSuppressionAndBeforeWorldLoad17(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -359,6 +360,13 @@ public final class MinecraftAdapter17Test {
                 if (runtimeCls.equals(real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN))) {
                     check(containsAscii(patched, "onTooltip17Head"), "GuiScreen calls onTooltip17Head");
                     check(containsAscii(patched, "onTooltip17Tail"), "GuiScreen calls onTooltip17Tail");
+                }
+                if (runtimeCls.equals(real17.findClass(Mc17PatchPlan.MC_ITEM_IN_WORLD_MANAGER))) {
+                    check(containsAscii(patched, "onTryHarvestBlock17Head"), "ItemInWorldManager calls onTryHarvestBlock17Head");
+                    check(containsAscii(patched, "onTryHarvestBlock17Tail"), "ItemInWorldManager calls onTryHarvestBlock17Tail");
+                }
+                if (runtimeCls.equals(real17.findClass(Mc17PatchPlan.MC_BLOCK))) {
+                    check(containsAscii(patched, "shouldSuppressBlockDrops17"), "Block calls shouldSuppressBlockDrops17");
                 }
                 patchedFramedMap.put(runtimeCls.replace('/', '.'), patched);
 
@@ -4404,6 +4412,105 @@ public final class MinecraftAdapter17Test {
             checkEq(0, pb.trackedCount(), "1.7.10 direct handleWorldLoad clears tracked port-bus slots");
             check(cb.clearEpoch() > epochC, "1.7.10 direct handleWorldLoad advances clearEpoch");
         } finally {
+            rt.shutdown();
+        }
+    }
+
+    public static final class FakeWorld17 {
+        public final boolean isRemote;
+        public FakeWorld17(boolean isRemote) { this.isRemote = isRemote; }
+    }
+
+    public static final class FakePlayer17 {
+        public final int id;
+        public FakePlayer17(int id) { this.id = id; }
+        public int getEntityId() { return id; }
+    }
+
+    public static final class FakeIiwm17 {
+        public final FakeWorld17 theWorld;
+        public final FakePlayer17 thisPlayerMP;
+        public FakeIiwm17(FakeWorld17 world, FakePlayer17 player) {
+            this.theWorld = world;
+            this.thisPlayerMP = player;
+        }
+    }
+
+    private static void testTryHarvestBlockDropSuppressionAndBeforeWorldLoad17(Path tmpRoot) throws Exception {
+        String cWorld = FakeWorld17.class.getName().replace('.', '/');
+        String cPlayer = FakePlayer17.class.getName().replace('.', '/');
+        String cIiwm = FakeIiwm17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/world/World", cWorld },
+                { "net/minecraft/entity/Entity", cPlayer },
+                { "net/minecraft/entity/player/EntityPlayer", cPlayer },
+                { "net/minecraft/entity/player/EntityPlayerMP", cPlayer },
+                { Mc17PatchPlan.MC_ITEM_IN_WORLD_MANAGER, cIiwm },
+            },
+            new String[][] {
+                { "net/minecraft/world/World", "isRemote", "isRemote", "Z" },
+                { Mc17PatchPlan.MC_ITEM_IN_WORLD_MANAGER, "theWorld", "theWorld", "L" + cWorld + ";" },
+                { Mc17PatchPlan.MC_ITEM_IN_WORLD_MANAGER, "thisPlayerMP", "thisPlayerMP", "L" + cPlayer + ";" },
+            },
+            new String[][] {
+                { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+        final int[] nextOut = new int[1];
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                return nextOut[0];
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("drops-17"), HostAbi.MC_1_7_10, true, false, false);
+        MinecraftAdapter17 ad = null;
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            ad = new MinecraftAdapter17(rt);
+            ad.install();
+            FakeWorld17 w1 = new FakeWorld17(false);
+            FakeWorld17 w2 = new FakeWorld17(false);
+            FakePlayer17 p = new FakePlayer17(7);
+            FakeIiwm17 iiwm = new FakeIiwm17(w1, p);
+
+            // Suppressed break suppresses exact (world, x, y, z) once and leaves neighbors/other worlds alone.
+            nextOut[0] = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            check(!MarrowBridge.onTryHarvestBlock17Head(iiwm, 10, 64, 12), "1.7.10 suppress does not cancel break");
+            check(!MarrowBridge.shouldSuppressBlockDrops17(w1, 11, 64, 12), "1.7.10 neighbor pos not suppressed");
+            check(!MarrowBridge.shouldSuppressBlockDrops17(w2, 10, 64, 12), "1.7.10 other world not suppressed");
+            check(MarrowBridge.shouldSuppressBlockDrops17(w1, 10, 64, 12), "1.7.10 matching pos suppressed once");
+            check(!MarrowBridge.shouldSuppressBlockDrops17(w1, 10, 64, 12), "1.7.10 suppression is one-shot");
+            MarrowBridge.onTryHarvestBlock17Tail();
+            check(!rt.worldEventGate().isInPlayerDestroy(), "1.7.10 tail exits WorldEventGate destroy depth");
+
+            // Normal break does not suppress drops.
+            nextOut[0] = 0;
+            check(!MarrowBridge.onTryHarvestBlock17Head(iiwm, 15, 64, 15), "1.7.10 normal break allowed");
+            check(!MarrowBridge.shouldSuppressBlockDrops17(w1, 15, 64, 15), "1.7.10 normal break not suppressed");
+            MarrowBridge.onTryHarvestBlock17Tail();
+
+            // Cancelled break returns true, discards suppress flag, and does not leave destroyDepth open.
+            nextOut[0] = HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            check(MarrowBridge.onTryHarvestBlock17Head(iiwm, 20, 64, 20), "1.7.10 cancelled break vetoes");
+            check(!rt.worldEventGate().isInPlayerDestroy(), "1.7.10 cancel exits destroyDepth cleanly");
+            check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "1.7.10 cancel clears suppress flag");
+            check(!MarrowBridge.shouldSuppressBlockDrops17(w1, 20, 64, 20), "1.7.10 cancel pushes no drop scope");
+
+            // onWorldBeforeChunksLoad discards stale chunk-ingest records before new world chunks load.
+            OffHeapRegion ring = rt.initChunkIngestRing(1024L);
+            check(ChunkIngestBridge.writeUniform(ring, 0, 3, 0, 4, 1, false, 1, 15, 0, null, null, null),
+                "1.7.10 write stale chunk record");
+            ad.onWorldBeforeChunksLoad((Object) null, null);
+            check(ChunkIngestBridge.isEmpty(ring), "1.7.10 onWorldBeforeChunksLoad discards stale chunk record");
+        } finally {
+            if (ad != null) {
+                ad.uninstall();
+            }
             rt.shutdown();
         }
     }

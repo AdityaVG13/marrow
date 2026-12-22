@@ -3886,6 +3886,11 @@ public final class MinecraftAdapter17 implements
     @Override
     public void onServerTick(Object server) {
         this.serverThread = Thread.currentThread();
+        WorldEventGate gate = rt.worldEventGate();
+        while (gate.isInPlayerDestroy()) {
+            diag.warn("AD17_DESTROY_DEPTH_RECOVER", "Draining unbalanced WorldEventGate destroyDepth at tick boundary");
+            gate.exitPlayerDestroy();
+        }
         ensureDedicatedServerInitialized(server);
         ensureWorldLoadBookkeeping(server);
         syncAllPlayers(server);
@@ -5173,6 +5178,7 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public synchronized void onWorldBeforeChunksLoad(Object serverOrDir, String folderName) {
+        rt.onBeforeWorldLoad();
         Object srv = null;
         Path dir = null;
         if (serverOrDir instanceof Path) {
@@ -5822,6 +5828,53 @@ public final class MinecraftAdapter17 implements
     /** Exits the active player-destroy scope paired with {@link #onPlayerBlockBreak}. */
     public void exitPlayerBlockBreak() {
         rt.worldEventGate().exitPlayerDestroy();
+    }
+
+    @Override
+    public boolean onTryHarvestBlock17Head(Object iiwm, int x, int y, int z) {
+        if (iiwm == null) {
+            return false;
+        }
+        ClassLoader cl = iiwm.getClass().getClassLoader();
+        SymHandles sh = cl != null ? ensureHandles(cl) : this.h;
+        Object world = sh != null ? readObjField(sh.iiwmTheWorld, iiwm) : null;
+        Object player = sh != null ? readObjField(sh.iiwmThisPlayerMP, iiwm) : null;
+        int defId = 0;
+        if (world != null) {
+            Object blockObj = readBlockAt(world, x, y, z);
+            if (blockObj != null) {
+                WorldEventGate.DefIdResolver resolver = rt.blockDefIdResolver();
+                if (resolver != null) {
+                    defId = resolver.resolveDefId(blockObj);
+                }
+                if (defId == 0) {
+                    defId = lookupBlockDefId(blockObj);
+                }
+            }
+        }
+        int out = onPlayerBlockBreak(player, world, x, y, z, defId);
+        boolean suppress = rt.consumeLastBlockBreakSuppressVanillaDrops();
+        if (WorldEventGate.isVetoed(out)) {
+            if (rt.worldEventGate().isInPlayerDestroy()) {
+                exitPlayerBlockBreak();
+            }
+            return true;
+        }
+        rt.enterPlayerDestroyScope(world, WorldEventGate.packBlockPos(x, y, z), suppress);
+        return false;
+    }
+
+    @Override
+    public void onTryHarvestBlock17Tail() {
+        if (rt.worldEventGate().isInPlayerDestroy()) {
+            exitPlayerBlockBreak();
+        }
+        rt.exitPlayerDestroyScope();
+    }
+
+    @Override
+    public boolean shouldSuppressBlockDrops17(Object world, int x, int y, int z) {
+        return rt.shouldSuppressPlayerDestroyDrops(world, WorldEventGate.packBlockPos(x, y, z));
     }
 
     private void syncHeldItem(Object player, Object explicitStack) {
@@ -9793,7 +9846,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle damageSourceGetEntity, enchantHelperGetLevel;
         MethodHandle profileGetId, profileGetName;
         MethodHandle mpNetHandler, mpSetPosAndUpdate, mpItemInWorldManager, mpSendContainer, mpUpdateHeldItem;
-        MethodHandle iiwmGetGameType, iiwmIsCreative, gameTypeGetId, netPlayerEntity, netSetPlayerLoc, netSendPacket, s3fCustomPayloadCtor;
+        MethodHandle iiwmTheWorld, iiwmThisPlayerMP, iiwmGetGameType, iiwmIsCreative, gameTypeGetId, netPlayerEntity, netSetPlayerLoc, netSendPacket, s3fCustomPayloadCtor;
         MethodHandle clientPlayerSendChat, playerSpAddChat, chatTextCtor, foodGetLevel;
         MethodHandle invMain, invArmor, invCurrentItem, invCurrentItemSet, invCarried, invCarriedSet, invGetCurrentItem;
         MethodHandle invChangedSet;
@@ -10198,6 +10251,8 @@ public final class MinecraftAdapter17 implements
             mpSendContainer = method(
                 cl, MC_ENTITY_PLAYER_MP, "sendContainerToPlayer", "(L" + MC_CONTAINER + ";)V", false);
             mpUpdateHeldItem = method(cl, MC_ENTITY_PLAYER_MP, "updateHeldItem", "()V", false);
+            iiwmTheWorld = fieldGet(cl, MC_IIWM, "theWorld", false);
+            iiwmThisPlayerMP = fieldGet(cl, MC_IIWM, "thisPlayerMP", false);
             iiwmGetGameType = method(cl, MC_IIWM, "getGameType", "()L" + MC_GAME_TYPE + ";", false);
             iiwmIsCreative = method(cl, MC_IIWM, "isCreative", "()Z", false);
             gameTypeGetId = method(cl, MC_GAME_TYPE, "getID", "()I", false);

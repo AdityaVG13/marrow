@@ -103,6 +103,7 @@ public final class MinecraftAdapter26Test {
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
+            testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -155,6 +156,13 @@ public final class MinecraftAdapter26Test {
             Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER
         ));
         check(Mc26PatchPlan.targetClasses().containsAll(expectedOwners), "all expected vanilla 26.1.2 owners present");
+        checkEq(54, specs.size(), "Mc26PatchPlan ALL_SPECS count stays 54");
+        check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_CUSTOM_PACKET_PAYLOAD),
+            "26.1.2 targets CustomPacketPayload");
+        check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_CLIENT_COMMON_PACKET_LISTENER),
+            "26.1.2 targets ClientCommonPacketListenerImpl");
+        check(Mc26PatchPlan.targetClasses().contains(Mc26PatchPlan.CLS_BLOCK),
+            "26.1.2 targets Block");
 
         MethodHandles.Lookup pub = MethodHandles.publicLookup();
         ClassLoader cl = MinecraftAdapter26.class.getClassLoader();
@@ -187,6 +195,12 @@ public final class MinecraftAdapter26Test {
             "server plan excludes DefaultTooltipPositioner");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_MENU_TOOLTIP_POSITIONER),
             "server plan excludes MenuTooltipPositioner");
+        check(!serverTargets.contains(Mc26PatchPlan.CLS_CLIENT_COMMON_PACKET_LISTENER),
+            "server plan excludes ClientCommonPacketListenerImpl");
+        check(serverTargets.contains(Mc26PatchPlan.CLS_CUSTOM_PACKET_PAYLOAD),
+            "server plan includes CustomPacketPayload");
+        check(serverTargets.contains(Mc26PatchPlan.CLS_BLOCK),
+            "server plan includes Block");
         checkEq(2, Mc26PatchPlan.tooltipHooks().size(), "Mc26PatchPlan declares 2 client-only tooltip clamp hooks");
         for (MethodHook th : Mc26PatchPlan.tooltipHooks()) {
             check(Mc26PatchPlan.isTooltipHook(th)
@@ -401,6 +415,9 @@ public final class MinecraftAdapter26Test {
                         } else if (Mc26PatchPlan.isCombatOrCommandHook(dh)) {
                             check(Mc26PatchPlan.isCombatOrCommandHook(bh),
                                 "Combat/command hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);
+                        } else if (Mc26PatchPlan.isRuntimeBootstrapHook(dh)) {
+                            check(Mc26PatchPlan.isRuntimeBootstrapHook(bh),
+                                "Runtime bootstrap hook targets MarrowBridge in both modes: " + dh.targetName);
                         } else {
                             check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
                                 "direct hook targets ADAPTER_OWNER: " + dh.targetName);
@@ -6186,6 +6203,94 @@ public final class MinecraftAdapter26Test {
             check(ser.decodeStack(itemHash, 1, recycledId, cb.lookupBytes(recycledId)) == null,
                 "26 adapter decodeStack rejects recycled metaId after onServerStop");
         } finally {
+            rt.shutdown();
+        }
+    }
+
+    private static void testDropSuppressionNetS2cAndBeforeWorldLoad26(Path tmp) throws Exception {
+        String cId = V79Id26.class.getName().replace('.', '/');
+        String cRk = V79Rk26.class.getName().replace('.', '/');
+        String cLvl = V79Level26.class.getName().replace('.', '/');
+        String cEnt = V79Ent26.class.getName().replace('.', '/');
+        String cPos = V79Pos26.class.getName().replace('.', '/');
+        String cSpgm = V79Spgm26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/resources/Identifier", cId },
+                { "net/minecraft/resources/ResourceKey", cRk },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                { "net/minecraft/world/entity/Entity", cEnt },
+                { "net/minecraft/world/entity/LivingEntity", cEnt },
+                { "net/minecraft/world/entity/player/Player", cEnt },
+                { "net/minecraft/core/BlockPos", cPos },
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, cSpgm },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, "level", "level", "L" + cLvl + ";" },
+                { Mc26PatchPlan.CLS_SERVER_PLAYER_GAME_MODE, "player", "player", "L" + cEnt + ";" },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                { Mc26PatchPlan.CLS_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dimension", "()L" + cRk + ";" },
+                { "net/minecraft/resources/ResourceKey", "identifier", "()Lnet/minecraft/resources/Identifier;", "identifier", "()L" + cId + ";" },
+                { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                { "net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z", "isShiftKeyDown", "()Z" },
+                { "net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z" },
+                { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+        final int[] nextOut = new int[1];
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                return nextOut[0];
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("drops-26"), HostAbi.MC_26_1_2, true, false, false);
+        MinecraftAdapter26 ad = null;
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            ad = new MinecraftAdapter26(rt);
+            ad.install();
+            V79Level26 lvlA = new V79Level26(false);
+            V79Level26 lvlB = new V79Level26(false);
+            V79Ent26 player = new V79Ent26(11, lvlA);
+            V79Spgm26 gm = new V79Spgm26(lvlA, player);
+            V79Pos26 pos1 = new V79Pos26(WorldEventGate.packBlockPos(4, 70, 5));
+            V79Pos26 pos2 = new V79Pos26(WorldEventGate.packBlockPos(5, 70, 5));
+
+            nextOut[0] = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            check(!MinecraftAdapter26.onDestroyBlockHead(gm, pos1), "26.1.2 suppress allows destroyBlock");
+            check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos2, HostAbi.MC_26_1_2), "26.1.2 neighbor not suppressed");
+            check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlB, pos1, HostAbi.MC_26_1_2), "26.1.2 other level not suppressed");
+            check(MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos1, HostAbi.MC_26_1_2), "26.1.2 matching pos suppressed");
+            check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos1, HostAbi.MC_26_1_2), "26.1.2 one-shot suppression");
+            MinecraftAdapter26.onDestroyBlockTail(gm, pos1);
+
+            // Cancelled break discards suppress flag.
+            nextOut[0] = HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+            check(MinecraftAdapter26.onDestroyBlockHead(gm, pos2), "26.1.2 cancelled break vetoes");
+            check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "26.1.2 cancel clears suppress flag");
+            check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos2, HostAbi.MC_26_1_2), "26.1.2 cancel pushes no scope");
+
+            // onNetS2C returns false on null/unrecognized vanilla packet.
+            check(!MarrowBridge.onNetS2C(null, null), "26.1.2 onNetS2C(null) -> false");
+            check(!MarrowBridge.onNetS2C(null, new Object()), "26.1.2 onNetS2C(vanilla) -> false");
+
+            // onBeforeWorldLoad discards stale chunk-ingest records before loadLevel spawn chunks.
+            OffHeapRegion ring = rt.chunkIngestRing();
+            check(ChunkIngestBridge.writeUniform(ring, 0, 1, 0, 2, 1, false, 1, 15, 0, null, null, null),
+                "26.1.2 write stale chunk record");
+            MarrowBridge.onBeforeWorldLoad(null, HostAbi.MC_26_1_2);
+            check(ChunkIngestBridge.isEmpty(ring), "26.1.2 onBeforeWorldLoad discards stale record");
+        } finally {
+            if (ad != null) {
+                ad.uninstall();
+            }
             rt.shutdown();
         }
     }

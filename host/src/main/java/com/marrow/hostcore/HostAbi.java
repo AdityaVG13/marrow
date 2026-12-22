@@ -163,6 +163,8 @@ public final class HostAbi {
     public static final int SHADER_STAGE_FBOS_COUNT = 27;
     /** Exact byte size of one QUERY_SHADER_STAGE_FBOS payload (27 * 4 = 108). */
     public static final int SHADER_STAGE_FBOS_BYTES = 108;
+    /** Exact byte size of one QUERY_SHADER_PACK_META payload (4 * 4 = 16). */
+    public static final int SHADER_PACK_META_BYTES = 16;
     /** Terrain draw pass bit 0: opaque solid pass. */
     public static final int TERRAIN_PASS_BIT_SOLID = 1;
     /** Terrain draw pass bit 1: unmipped cutout pass. */
@@ -896,6 +898,10 @@ public final class HostAbi {
     public static final long QUERY_SHADER_STATE = 14L;
     /** Query the exact 108 B little-endian stage FBO table (27 u32 handles, SHADER_STAGE_FBOS_BYTES). */
     public static final long QUERY_SHADER_STAGE_FBOS = 15L;
+    /** Query the exact 16 B little-endian shader pack metadata (water_id, lava_id, block_map_epoch, block_rule_count). */
+    public static final long QUERY_SHADER_PACK_META = 16L;
+    /** Query the baked per-block-state little-endian u16 mc_Entity lookup table for the active shader pack. */
+    public static final long QUERY_SHADER_BLOCK_ENTITY_LUT = 17L;
 
     /** Throws IllegalStateException if nativeHash does not match ABI_SCHEMA_HASH. */
     public static void verifySchemaHash(long nativeHash) {

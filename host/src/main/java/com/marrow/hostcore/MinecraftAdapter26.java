@@ -3657,6 +3657,7 @@ public final class MinecraftAdapter26
         Object player = (listener != null && sh != null && sh.sgplPlayer != null)
             ? sh.sgplPlayer.invokeExact(listener)
             : null;
+        long senderEntityId = player != null ? readEntityId(sh, player) : 0L;
         Object payload = (packet != null && sh != null && sh.pktCustomPayload != null)
             ? sh.pktCustomPayload.invokeExact(packet)
             : null;
@@ -3670,20 +3671,56 @@ public final class MinecraftAdapter26
                 }
             }
         }
-        if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channelId)
-            || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channelId)) {
-            byte[] raw = extractPayloadBytes26(sh, payload);
-            if (raw != null) {
-                handleJeiCustomPayloadWithSender(player, 0L, player != null, channelId, raw, 0, raw.length);
+        boolean handledViaBridge = false;
+        if (packet != null) {
+            HostNetPayloadBridge bridge = ensureNetPayloadBridge(packet.getClass().getClassLoader());
+            HostNetPayloadBridge.DecodedPayload dec = bridge != null ? bridge.unwrapPacket(packet) : null;
+            if (dec != null) {
+                handledViaBridge = true;
+                String decChannel = dec.channelId();
+                if (channelId.isEmpty() && decChannel != null) {
+                    channelId = decChannel;
+                }
+                byte[] data = dec.data();
+                if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(decChannel)
+                        || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(decChannel)) {
+                    handleJeiCustomPayloadWithSender(player, senderEntityId, player != null, decChannel, data, 0, data.length);
+                } else {
+                    runtime.decodeAndEnqueueRemotePayload(false, senderEntityId, decChannel, data);
+                }
             }
         }
-        runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
-        runtime.drainServerCommands();
-        runtime.drainJeiC2sPackets();
+        if (!handledViaBridge
+            && (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channelId)
+                || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channelId))) {
+            byte[] raw = extractPayloadBytes26(sh, payload);
+            if (raw != null) {
+                handleJeiCustomPayloadWithSender(player, senderEntityId, player != null, channelId, raw, 0, raw.length);
+            }
+        }
+        dispatchNetC2sOnServerThread26(sh);
         CustomPayloadListener cb = customPayloadListener;
         if (cb != null) {
             cb.onCustomPayload(listener, player, channelId, payload);
         }
+    }
+
+    private void dispatchNetC2sOnServerThread26(ServerHandles sh) {
+        Object srv = this.serverInstance;
+        if (srv != null && sh != null && !isSameServerThread26(sh, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(new Runnable() {
+                @Override
+                public void run() {
+                    runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
+                    runtime.drainServerCommands();
+                    runtime.drainJeiC2sPackets();
+                }
+            });
+            return;
+        }
+        runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
+        runtime.drainServerCommands();
+        runtime.drainJeiC2sPackets();
     }
 
     private byte[] extractPayloadBytes26(ServerHandles sh, Object payload) {
@@ -4622,10 +4659,12 @@ public final class MinecraftAdapter26
             isClient, false, HostAbi.EV_BLOCK_BREAK, playerId, dim,
             WorldEventGate.unpackX(pos64), WorldEventGate.unpackY(pos64), WorldEventGate.unpackZ(pos64),
             0, state, 0, sneaking, null, extraFlags);
+        boolean suppress = runtime.consumeLastBlockBreakSuppressVanillaDrops();
         if ((out & HostAbi.OUT_CANCEL_EVENT) != 0) {
             return true;
         }
         runtime.worldEventGate().enterPlayerDestroy();
+        runtime.enterPlayerDestroyScope(level, pos64, suppress);
         return false;
     }
 
@@ -4634,6 +4673,7 @@ public final class MinecraftAdapter26
         if (gate.isInPlayerDestroy()) {
             gate.exitPlayerDestroy();
         }
+        runtime.exitPlayerDestroyScope();
     }
 
     private synchronized void handleRegisterContent() {
@@ -8426,6 +8466,52 @@ public final class MinecraftAdapter26
     @Override
     public void onNetC2S(Object packet) {
         onCustomPayload(null, packet);
+    }
+
+    @Override
+    public void onNetC2SWithListener(Object listener, Object packet) {
+        onCustomPayload(listener, packet);
+    }
+
+    @Override
+    public boolean onNetS2C(Object listener, Object packet) {
+        if (packet == null || runtime.isDedicatedServer()) {
+            return false;
+        }
+        HostNetPayloadBridge bridge = ensureNetPayloadBridge(packet.getClass().getClassLoader());
+        if (bridge == null) {
+            return false;
+        }
+        HostNetPayloadBridge.DecodedPayload dec = bridge.unwrapPacket(packet);
+        if (dec == null) {
+            return false;
+        }
+        runtime.decodeAndEnqueueRemotePayload(true, 0L, dec.channelId(), dec.data());
+        return true;
+    }
+
+    @Override
+    public void onDestroyBlockTail(int versionTag) {
+        handleDestroyBlockTail();
+    }
+
+    @Override
+    public boolean shouldSuppressPlayerDestroy(Object level, Object pos, int versionTag) {
+        if (level == null || pos == null) {
+            return false;
+        }
+        try {
+            ServerHandles sh = ensureServerHandles(pos);
+            return runtime.shouldSuppressPlayerDestroyDrops(level, readBlockPosLong(sh, pos));
+        } catch (Throwable t) {
+            reportHookError("block.playerDestroy", t);
+            return false;
+        }
+    }
+
+    @Override
+    public void onBeforeWorldLoad(Object server, int versionTag) {
+        runtime.onBeforeWorldLoad();
     }
 
     @Override

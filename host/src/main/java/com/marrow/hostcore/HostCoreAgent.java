@@ -743,6 +743,8 @@ public final class HostCoreAgent {
         private static volatile ClassFileTransformer activeDefaultAttributesTransformer;
         private static volatile com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper activeDefaultAttributesWrapper;
         private static volatile com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper activePreviousDefaultAttributesWrapper;
+        private static volatile com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper activeCustomPayloadCodecMapWrapper;
+        private static volatile com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper activePreviousCustomPayloadCodecMapWrapper;
         private static volatile Object activeAdapter;
         private static volatile Runnable activeShutdownTask;
         private static volatile Thread activeShutdownHook;
@@ -799,6 +801,8 @@ public final class HostCoreAgent {
             ClassFileTransformer registeredDefaultAttrsTx = null;
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper installedDefaultAttrsWrapper = null;
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previousDefaultAttrsWrapper = null;
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper installedCodecMapWrapper = null;
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previousCodecMapWrapper = null;
             Runnable adapterCleanup = null;
             try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
@@ -886,7 +890,20 @@ public final class HostCoreAgent {
                         "1.21.1 patch plan has " + plan21.unresolvedRequired().size() + " unresolved required hooks"
                     );
                 }
-                if (plan21.targetClassCount() > 0) {
+                previousCodecMapWrapper = com.marrow.bridge.MarrowBridge.customPayloadCodecMapWrapper;
+                installedCodecMapWrapper = createCustomPayloadCodecMapWrapper(
+                    rtRef,
+                    new CodecMapBridgeProvider() {
+                        @Override
+                        public HostNetPayloadBridge resolve(ClassLoader cl) {
+                            return adapter21.ensureNetPayloadBridge(cl);
+                        }
+                    }
+                );
+                com.marrow.bridge.MarrowBridge.setCustomPayloadCodecMapWrapper(installedCodecMapWrapper);
+                if (plan21.targetClassCount() > 0
+                        || !plan21.auxiliaryClassPlans().isEmpty()
+                        || !plan21.supplementalClassPlans().isEmpty()) {
                     TransformCache mc21Cache = runtime.openTransformCache(
                         cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC21
                     );
@@ -1001,6 +1018,17 @@ public final class HostCoreAgent {
                 };
                 // Install adapter26 before registering Mc26PlanTransformer so MarrowBridge.bridge26 is already
                 // populated when supported; stay on direct adapter mode if no Bridge26 listener is installed (N7).
+                previousCodecMapWrapper = com.marrow.bridge.MarrowBridge.customPayloadCodecMapWrapper;
+                installedCodecMapWrapper = createCustomPayloadCodecMapWrapper(
+                    rtRef,
+                    new CodecMapBridgeProvider() {
+                        @Override
+                        public HostNetPayloadBridge resolve(ClassLoader cl) {
+                            return adapter26.ensureNetPayloadBridge(cl);
+                        }
+                    }
+                );
+                com.marrow.bridge.MarrowBridge.setCustomPayloadCodecMapWrapper(installedCodecMapWrapper);
                 adapter26.install();
                 boolean useBridge26 = (com.marrow.bridge.MarrowBridge.bridge26 != null);
                 TransformCache mc26Cache = runtime.openTransformCache(
@@ -1141,6 +1169,8 @@ public final class HostCoreAgent {
             activeDefaultAttributesTransformer = registeredDefaultAttrsTx;
             activeDefaultAttributesWrapper = installedDefaultAttrsWrapper;
             activePreviousDefaultAttributesWrapper = previousDefaultAttrsWrapper;
+            activeCustomPayloadCodecMapWrapper = installedCodecMapWrapper;
+            activePreviousCustomPayloadCodecMapWrapper = previousCodecMapWrapper;
             activeAdapter = adapter;
             activeShutdownTask = shutdownTask;
             activeInstrumentation = inst;
@@ -1170,6 +1200,9 @@ public final class HostCoreAgent {
                     removeTransformerSafely(inst, registeredDefaultAttrsTx);
                     restoreDefaultAttributesWrapperIfOwned(
                         installedDefaultAttrsWrapper, previousDefaultAttrsWrapper
+                    );
+                    restoreCustomPayloadCodecMapWrapperIfOwned(
+                        installedCodecMapWrapper, previousCodecMapWrapper
                     );
                     if (adapterCleanup != null) {
                         try {
@@ -1203,6 +1236,40 @@ public final class HostCoreAgent {
                 && suppliers != null && !suppliers.name().isEmpty();
         }
 
+        private interface CodecMapBridgeProvider {
+            HostNetPayloadBridge resolve(ClassLoader cl);
+        }
+
+        private static com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper createCustomPayloadCodecMapWrapper(
+            final HostCoreRuntime rt,
+            final CodecMapBridgeProvider provider
+        ) {
+            return new com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanillaCodecMap) {
+                    if (rt.isShutdown()) {
+                        return vanillaCodecMap;
+                    }
+                    ClassLoader cl = HostNetPayloadBridge.resolveCodecMapClassLoader(vanillaCodecMap);
+                    HostNetPayloadBridge bridge = provider.resolve(cl);
+                    if (bridge == null) {
+                        return vanillaCodecMap;
+                    }
+                    return HostNetPayloadBridge.wrapVanillaCodecMap(
+                        vanillaCodecMap,
+                        bridge,
+                        rt.snapshotRegisteredNetChannels(),
+                        new HostNetPayloadBridge.ChannelPredicate() {
+                            @Override
+                            public boolean test(String channelId) {
+                                return rt.isNetChannelAllowed(channelId);
+                            }
+                        }
+                    );
+                }
+            };
+        }
+
         private static void restoreDefaultAttributesWrapperIfOwned(
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper installed,
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previous
@@ -1212,6 +1279,17 @@ public final class HostCoreAgent {
                     && com.marrow.bridge.MarrowBridge.defaultAttributesWrapper == installed) {
                 // Defer the wrapper write while any deferred entity registration is in flight.
                 ProxyEntityFactory.restoreDefaultAttributesWrapper(previous);
+            }
+        }
+
+        private static void restoreCustomPayloadCodecMapWrapperIfOwned(
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper installed,
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previous
+        ) {
+            if (installed != null
+                    && installed != previous
+                    && com.marrow.bridge.MarrowBridge.customPayloadCodecMapWrapper == installed) {
+                com.marrow.bridge.MarrowBridge.setCustomPayloadCodecMapWrapper(previous);
             }
         }
 
@@ -1299,6 +1377,8 @@ public final class HostCoreAgent {
                 activeDefaultAttributesTransformer = null;
                 activeDefaultAttributesWrapper = null;
                 activePreviousDefaultAttributesWrapper = null;
+                activeCustomPayloadCodecMapWrapper = null;
+                activePreviousCustomPayloadCodecMapWrapper = null;
                 activeAdapter = null;
                 activeShutdownTask = null;
                 activeShutdownHook = null;
@@ -1318,12 +1398,18 @@ public final class HostCoreAgent {
                 activeDefaultAttributesWrapper;
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previousWrapper =
                 activePreviousDefaultAttributesWrapper;
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper installedCodecWrapper =
+                activeCustomPayloadCodecMapWrapper;
+            com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previousCodecWrapper =
+                activePreviousCustomPayloadCodecMapWrapper;
             activeRuntime = null;
             activeTransformer = null;
             activeAdapterTransformer = null;
             activeDefaultAttributesTransformer = null;
             activeDefaultAttributesWrapper = null;
             activePreviousDefaultAttributesWrapper = null;
+            activeCustomPayloadCodecMapWrapper = null;
+            activePreviousCustomPayloadCodecMapWrapper = null;
             activeAdapter = null;
             activeShutdownTask = null;
             activeShutdownHook = null;
@@ -1347,6 +1433,7 @@ public final class HostCoreAgent {
                 }
             }
             restoreDefaultAttributesWrapperIfOwned(installedWrapper, previousWrapper);
+            restoreCustomPayloadCodecMapWrapperIfOwned(installedCodecWrapper, previousCodecWrapper);
             if (task != null) {
                 task.run();
             }

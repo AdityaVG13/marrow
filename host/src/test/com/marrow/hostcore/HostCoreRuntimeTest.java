@@ -70,6 +70,7 @@ public final class HostCoreRuntimeTest {
             testSuppressDropsOldLightingBit4ThreadLocalItemActionAndSoundUnload(tmp);
             testTeardownComponentClearDedupResetPreWaterDeferredAndLocalBroadcast(tmp);
             testLazyGbufferGlForwardingReloadAtlasAndChunkIngestDiscard(tmp);
+            testShaderPackMetaRemotePayloadAndDestroyDropGuard(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1498,6 +1499,8 @@ public final class HostCoreRuntimeTest {
         final AtomicInteger shaderStateQueries = new AtomicInteger();
         volatile byte[] shaderStageFbosResponse;
         final AtomicInteger shaderStageFbosQueries = new AtomicInteger();
+        volatile byte[] shaderPackMetaResponse;
+        final AtomicInteger shaderPackMetaQueries = new AtomicInteger();
         volatile RuntimeException dispatchThrow;
         volatile byte[] clotSectionResponse;
         volatile String rejectConfigKey;
@@ -1586,6 +1589,18 @@ public final class HostCoreRuntimeTest {
             if (kind == HostAbi.QUERY_SHADER_STAGE_FBOS) {
                 shaderStageFbosQueries.incrementAndGet();
                 byte[] resp = shaderStageFbosResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostAbi.QUERY_SHADER_PACK_META) {
+                shaderPackMetaQueries.incrementAndGet();
+                byte[] resp = shaderPackMetaResponse;
                 if (resp == null) {
                     return 0L;
                 }
@@ -4789,21 +4804,24 @@ public final class HostCoreRuntimeTest {
             rtReload.shutdown();
         }
 
-        // 3. World-boundary onWorldLoad / onServerStop / onDisconnect discards stale chunk-ingest records.
+        // 3. World-boundary onBeforeWorldLoad / onServerStop / onDisconnect discards stale records,
+        // while spawn chunks published during loadLevel survive onWorldLoad and concurrent frame drains
+        // cannot roll TAIL back past a discard.
         MockBackend mbChunk = new MockBackend();
-        mbChunk.hooksMask = HostAbi.HOOK_WORLD_LOAD;
-        HostCoreRuntime rtChunk = new HostCoreRuntime(mbChunk, tmp.resolve("chunk-boundary"), HostAbi.MC_1_21_1, true, false, false);
+        mbChunk.hooksMask = HostAbi.HOOK_WORLD_LOAD | HostAbi.HOOK_FRAME_BEGIN;
+        final HostCoreRuntime rtChunk = new HostCoreRuntime(mbChunk, tmp.resolve("chunk-boundary"), HostAbi.MC_1_21_1, true, false, false);
         try {
             rtChunk.init(0L);
             Path worldA = tmp.resolve("chunk-world-a");
             Path worldB = tmp.resolve("chunk-world-b");
             Path worldC = tmp.resolve("chunk-world-c");
 
+            rtChunk.onBeforeWorldLoad();
             rtChunk.onWorldLoad(worldA);
-            check(rtChunk.chunkIngestRingIfAllocated() == null, "onWorldLoad does not lazily allocate chunkIngestRing");
+            check(rtChunk.chunkIngestRingIfAllocated() == null, "onBeforeWorldLoad/onWorldLoad do not lazily allocate chunkIngestRing");
 
-            OffHeapRegion ring = rtChunk.initChunkIngestRing(1024L);
-            long ringAddr = ring.address();
+            final OffHeapRegion ring = rtChunk.initChunkIngestRing(2048L);
+            final long ringAddr = ring.address();
             check(ringAddr != 0L, "chunkIngestRing has non-zero mock address");
             checkEq(ringAddr, rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
                 "HF_MAIN_CHUNK_BUF_ADDR published");
@@ -4820,47 +4838,55 @@ public final class HostCoreRuntimeTest {
             final long headAfterA = ChunkIngestBridge.head(ring);
             check(headAfterA > ChunkIngestBridge.tail(ring), "17th world-A record remains unread before switch");
 
+            // Discard runs BEFORE world B begins loading spawn chunks.
+            rtChunk.onBeforeWorldLoad();
+            check(ChunkIngestBridge.isEmpty(ring), "17th world-A record discarded by onBeforeWorldLoad");
+            checkEq(headAfterA, ChunkIngestBridge.head(ring), "onBeforeWorldLoad preserves monotonic producer head");
+            checkEq(headAfterA, ChunkIngestBridge.tail(ring), "onBeforeWorldLoad advances tail to published head");
+            checkEq(ringAddr, rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
+                "HF_MAIN_CHUNK_BUF_ADDR restored after onBeforeWorldLoad");
+
+            // Spawn chunk published during loadLevel (before onWorldLoad returns) MUST survive!
+            check(ChunkIngestBridge.writeUniform(ring, 0, 77, 0, 5, 1, false, 9, 15, 0, null, null, null),
+                "write world-B spawn chunk during loadLevel");
+            final long[] addrAtHook = new long[1];
             final boolean[] emptyAtHook = new boolean[1];
-            final long[] headAtHook = new long[1];
-            final long[] tailAtHook = new long[1];
             mbChunk.onDispatch = new Runnable() {
                 @Override
                 public void run() {
+                    addrAtHook[0] = rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR);
                     emptyAtHook[0] = ChunkIngestBridge.isEmpty(ring);
-                    headAtHook[0] = ChunkIngestBridge.head(ring);
-                    tailAtHook[0] = ChunkIngestBridge.tail(ring);
                 }
             };
             rtChunk.onWorldLoad(worldB);
             mbChunk.onDispatch = null;
-            check(emptyAtHook[0], "chunkIngestRing empty when HOOK_WORLD_LOAD dispatches");
-            checkEq(headAfterA, headAtHook[0], "onWorldLoad preserves monotonic producer head");
-            checkEq(headAfterA, tailAtHook[0], "onWorldLoad advances tail to published head");
-            check(ChunkIngestBridge.isEmpty(ring), "17th world-A record discarded after onWorldLoad(worldB)");
-            check(!rtChunk.readChunkSection(rec), "readChunkSection returns false after world switch");
+            checkEq(0L, addrAtHook[0], "HF_MAIN_CHUNK_BUF_ADDR hidden during HOOK_WORLD_LOAD to protect spawn chunks");
+            check(!emptyAtHook[0], "spawn chunk remains unread when HOOK_WORLD_LOAD dispatches");
             checkEq(ringAddr, rtChunk.hostFrame().loadLongAcquire(HostAbi.HF_MAIN_CHUNK_BUF_ADDR),
-                "HF_MAIN_CHUNK_BUF_ADDR restored after world switch");
+                "HF_MAIN_CHUNK_BUF_ADDR restored after onWorldLoad");
+            check(rtChunk.readChunkSection(rec), "world-B spawn chunk survives onWorldLoad completion");
+            checkEq(77, rec.sx, "world-B spawn chunk sx=77");
 
-            // World-B record in the same dimension reads cleanly after the advanced cursor.
+            // World-B record in the same dimension survives per-dimension onWorldUnload.
             check(ChunkIngestBridge.writeUniform(ring, 0, 99, 1, -2, 1, false, 7, 15, 0, null, null, null),
                 "write world-B record");
-            // Per-dimension onWorldUnload preserves unread records.
             rtChunk.onWorldUnload(0);
             check(rtChunk.readChunkSection(rec), "world-B record survives per-dimension onWorldUnload");
             checkEq(99, rec.sx, "world-B record sx=99");
 
-            // Wrap-around unread record discarded cleanly on same-dir onWorldLoad.
-            for (int i = 0; i < 40; i++) {
+            // Wrap-around unread record discarded cleanly by onBeforeWorldLoad before same-dir onWorldLoad.
+            for (int i = 0; i < 80; i++) {
                 check(ChunkIngestBridge.writeUniform(ring, 0, 200 + i, 0, 0, i + 1, false, 2, 15, 0, null, null, null),
                     "wrap write " + i);
-                if (i < 39) {
+                if (i < 79) {
                     check(rtChunk.readChunkSection(rec), "wrap read " + i);
                 }
             }
             long headWrap = ChunkIngestBridge.head(ring);
-            check(headWrap > 1024L, "ring cursor wrapped past capacity");
+            check(headWrap > 2048L, "ring cursor wrapped past capacity");
+            rtChunk.onBeforeWorldLoad();
             rtChunk.onWorldLoad(worldB);
-            checkEq(headWrap, ChunkIngestBridge.tail(ring), "same-dir onWorldLoad advances wrapped tail to head");
+            checkEq(headWrap, ChunkIngestBridge.tail(ring), "onBeforeWorldLoad advances wrapped tail to head");
             check(!rtChunk.readChunkSection(rec), "wrapped unread record discarded");
 
             // onServerStop and onDisconnect discard unread records without resetting head.
@@ -4878,7 +4904,73 @@ public final class HostCoreRuntimeTest {
             checkEq(headDisc, ChunkIngestBridge.tail(ring), "onDisconnect advances tail to head");
             check(!rtChunk.readChunkSection(rec), "onDisconnect discards unread record");
 
+            // Active HOOK_FRAME_BEGIN drain serialized with onServerStop via chunkIngestConsumerLock:
+            // draining 16 of 17 records must NOT overwrite the discard's TAIL with record 16's tail.
+            for (int i = 0; i < 17; i++) {
+                check(ChunkIngestBridge.writeUniform(ring, 0, 500 + i, 0, 0, i + 1, false, 1, 15, 0, null, null, null),
+                    "write race record " + i);
+            }
+            final CountDownLatch drainEntered = new CountDownLatch(1);
+            final CountDownLatch allowDrainFinish = new CountDownLatch(1);
+            final CountDownLatch stopFinished = new CountDownLatch(1);
+            final AtomicReference<Throwable> workerErr = new AtomicReference<Throwable>();
+            mbChunk.onDispatch = new Runnable() {
+                @Override
+                public void run() {
+                    long localTail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
+                    drainEntered.countDown();
+                    try {
+                        allowDrainFinish.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    }
+                    // Simulate native 16-record drain writing its own local tail (leaving record 17 unread).
+                    ChunkIngestBridge.SectionRecord tmpRec = ChunkIngestBridge.SectionRecord.preallocated();
+                    for (int k = 0; k < 16; k++) {
+                        ChunkIngestBridge.readSection(ring, tmpRec);
+                        localTail = ring.loadLongAcquire(ChunkIngestBridge.RING_OFF_TAIL);
+                        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, localTail);
+                    }
+                }
+            };
+            Thread drainThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        rtChunk.onFrameBegin(null);
+                    } catch (Throwable t) {
+                        workerErr.set(t);
+                    }
+                }
+            }, "test-chunk-drain");
+            drainThread.start();
+            check(drainEntered.await(5L, TimeUnit.SECONDS), "frame drain entered HOOK_FRAME_BEGIN");
+            Thread stopThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        rtChunk.onServerStop();
+                    } catch (Throwable t) {
+                        workerErr.compareAndSet(null, t);
+                    } finally {
+                        stopFinished.countDown();
+                    }
+                }
+            }, "test-chunk-stop");
+            stopThread.start();
+            // onServerStop must block until HOOK_FRAME_BEGIN releases chunkIngestConsumerLock.
+            check(!stopFinished.await(120L, TimeUnit.MILLISECONDS),
+                "onServerStop waits while HOOK_FRAME_BEGIN holds chunkIngestConsumerLock");
+            allowDrainFinish.countDown();
+            drainThread.join(5000L);
+            check(stopFinished.await(5L, TimeUnit.SECONDS), "onServerStop completed after frame drain");
+            mbChunk.onDispatch = null;
+            check(workerErr.get() == null, "no worker error in chunk drain/stop race: " + workerErr.get());
+            check(ChunkIngestBridge.isEmpty(ring), "17th record stays discarded after serialized drain + stop");
+            check(!rtChunk.readChunkSection(rec), "readChunkSection returns false after serialized drain + stop");
+
             // World-C still accepts records after repeated world boundaries.
+            rtChunk.onBeforeWorldLoad();
             rtChunk.onWorldLoad(worldC);
             check(ChunkIngestBridge.writeUniform(ring, 0, 400, 2, 3, 1, false, 5, 15, 0, null, null, null),
                 "write world-C record");
@@ -4886,6 +4978,155 @@ public final class HostCoreRuntimeTest {
             checkEq(400, rec.sx, "world-C record sx=400");
         } finally {
             rtChunk.shutdown();
+        }
+    }
+
+    private static void testShaderPackMetaRemotePayloadAndDestroyDropGuard(Path tmp) throws Exception {
+        // 1. Additive HostAbi query constants preserve ABI_SCHEMA_HASH.
+        checkEq(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "ABI_SCHEMA_HASH unchanged");
+        checkEq(16L, HostAbi.QUERY_SHADER_PACK_META, "QUERY_SHADER_PACK_META == 16");
+        checkEq(17L, HostAbi.QUERY_SHADER_BLOCK_ENTITY_LUT, "QUERY_SHADER_BLOCK_ENTITY_LUT == 17");
+        checkEq(16, HostAbi.SHADER_PACK_META_BYTES, "SHADER_PACK_META_BYTES == 16");
+
+        // 2. Shader pack meta polling and caching (waterId, lavaId, epoch, ruleCount).
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_NET_S2C | HostAbi.HOOK_NET_C2S;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("meta-net-drops"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.init(1L);
+            checkEq(0, rt.packWaterEntityId(), "initial packWaterEntityId == 0");
+            checkEq(0, rt.blockMapEpoch(), "initial blockMapEpoch == 0");
+            check(!rt.pollShaderPackMeta(), "pollShaderPackMeta returns false when backend returns 0");
+
+            byte[] meta = new byte[HostAbi.SHADER_PACK_META_BYTES];
+            Xxh64.putLe32(meta, 0, 32000);
+            Xxh64.putLe32(meta, 4, 10068);
+            Xxh64.putLe32(meta, 8, 7);
+            Xxh64.putLe32(meta, 12, 412);
+            b.shaderPackMetaResponse = meta;
+            check(rt.pollShaderPackMeta(), "pollShaderPackMeta succeeds with 16 B payload");
+            checkEq(32000, rt.packWaterEntityId(), "packWaterEntityId == 32000");
+            checkEq(10068, rt.packLavaEntityId(), "packLavaEntityId == 10068");
+            checkEq(7, rt.blockMapEpoch(), "blockMapEpoch == 7");
+            checkEq(412, rt.packBlockRuleCount(), "packBlockRuleCount == 412");
+
+            // Negative values clamp to 0; setters update fields cleanly.
+            Xxh64.putLe32(meta, 0, -5);
+            Xxh64.putLe32(meta, 4, -1);
+            Xxh64.putLe32(meta, 8, 8);
+            Xxh64.putLe32(meta, 12, -9);
+            check(rt.pollShaderPackMeta(), "pollShaderPackMeta clamps negative IDs");
+            checkEq(0, rt.packWaterEntityId(), "negative waterId clamped to 0");
+            checkEq(0, rt.packLavaEntityId(), "negative lavaId clamped to 0");
+            checkEq(8, rt.blockMapEpoch(), "blockMapEpoch == 8");
+            checkEq(0, rt.packBlockRuleCount(), "negative ruleCount clamped to 0");
+
+            rt.setPackWaterEntityId(20000);
+            rt.setBlockMapEpoch(12);
+            checkEq(20000, rt.packWaterEntityId(), "setPackWaterEntityId applied");
+            checkEq(12, rt.blockMapEpoch(), "setBlockMapEpoch applied");
+
+            // Bad length warns and clears.
+            b.shaderPackMetaResponse = new byte[5];
+            check(!rt.pollShaderPackMeta(), "pollShaderPackMeta rejects 5 B payload");
+            checkEq(0, rt.packWaterEntityId(), "bad length clears packWaterEntityId");
+            checkEq(0, rt.blockMapEpoch(), "bad length clears blockMapEpoch");
+
+            // 3. Registered net channels & MAX_CHANNELS cap.
+            check(rt.isNetChannelAllowed(HostNetPayloadBridge.CHANNEL_MARROW_RAW), "marrow:raw always allowed");
+            check(rt.isNetChannelAllowed(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL), "JEI transfer allowed");
+            check(!rt.isNetChannelAllowed("demo:unregistered"), "unregistered channel denied");
+            check(!rt.registerNetChannel("BAD CHANNEL!"), "invalid channel name rejected");
+            check(rt.registerNetChannel("demo:sync"), "valid channel registered");
+            check(rt.isNetChannelAllowed("demo:sync"), "registered channel allowed");
+            check(rt.snapshotRegisteredNetChannels().contains("demo:sync"), "snapshot includes demo:sync");
+            check(rt.registerNetChannel("demo:sync"), "duplicate register is idempotent");
+
+            // 4. decodeAndEnqueueRemotePayload: C2S overrides spoofed peerId, S2C notifies client tick.
+            long customHash = Xxh64.hash("ember:conduit");
+            byte[] c2sBody = new byte[] { 10, 20, 30, 40 };
+            byte[] c2sFrame = HostCoreRuntime.encodeMarrowRawFrame(customHash, 9999, c2sBody);
+            check(rt.decodeAndEnqueueRemotePayload(false, 42L, HostCoreRuntime.CHANNEL_MARROW_RAW, c2sFrame),
+                "C2S marrow:raw decoded");
+            long[] metaOut = new long[3];
+            byte[] poppedC2s = rt.popAnyPacketArena(false, metaOut);
+            check(Arrays.equals(c2sBody, poppedC2s), "C2S body preserved");
+            checkEq(42L, metaOut[0], "C2S authoritative sender overrides spoofed wire peer 9999");
+            checkEq(customHash, metaOut[2], "C2S channel hash preserved");
+
+            byte[] s2cBody = new byte[] { 7, 8, 9 };
+            byte[] s2cFrame = HostCoreRuntime.encodeMarrowRawFrame(customHash, 0, s2cBody);
+            b.dispatchedHooks.clear();
+            check(rt.decodeAndEnqueueRemotePayload(true, 0L, HostCoreRuntime.CHANNEL_MARROW_RAW, s2cFrame),
+                "S2C marrow:raw decoded");
+            rt.onClientTick(null, HostAbi.MC_1_21_1);
+            check(b.dispatchedHooks.contains(Long.valueOf(HostAbi.HOOK_NET_S2C)),
+                "S2C decode triggers HOOK_NET_S2C on next client tick");
+            byte[] poppedS2c = rt.popNetS2c("ember:conduit");
+            check(Arrays.equals(s2cBody, poppedS2c), "S2C body preserved");
+
+            // Direct registered channel and malformed rejection.
+            byte[] directBody = new byte[] { 1, 2 };
+            check(rt.decodeAndEnqueueRemotePayload(false, 55L, "demo:sync", directBody),
+                "direct registered channel accepted");
+            check(Arrays.equals(directBody, rt.popAnyPacketArena(false, metaOut)), "direct body preserved");
+            checkEq(55L, metaOut[0], "direct C2S authoritative sender == 55");
+            checkEq(Xxh64.hash("demo:sync"), metaOut[2], "direct channel hash matches");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 55L, "demo:unregistered", directBody),
+                "unregistered direct channel rejected");
+            check(!rt.decodeAndEnqueueRemotePayload(false, 55L, HostCoreRuntime.CHANNEL_MARROW_RAW, new byte[15]),
+                "truncated marrow:raw (<16 B) rejected");
+            byte[] badLenFrame = HostCoreRuntime.encodeMarrowRawFrame(customHash, 0, new byte[] { 1, 2, 3 });
+            Xxh64.putLe32(badLenFrame, 12, 99);
+            check(!rt.decodeAndEnqueueRemotePayload(false, 55L, HostCoreRuntime.CHANNEL_MARROW_RAW, badLenFrame),
+                "mismatched marrow:raw bodyLen rejected");
+
+            // 5. DestroyDropGuard: scoped (level, pos64), one-shot, nesting, overflow, thread isolation, tick reset.
+            final Object lvlA = new Object();
+            final Object lvlB = new Object();
+            final long pos1 = WorldEventGate.packBlockPos(1, 64, 2);
+            final long pos2 = WorldEventGate.packBlockPos(2, 64, 2);
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "empty guard returns false");
+            check(!rt.shouldSuppressPlayerDestroyDrops(null, pos1), "null level returns false");
+            rt.enterPlayerDestroyScope(lvlA, pos1, true);
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlB, pos1), "wrong level not suppressed");
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos2), "wrong pos not suppressed");
+            final boolean[] otherThread = new boolean[1];
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    otherThread[0] = rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1);
+                }
+            });
+            t.start();
+            t.join(5000L);
+            check(!otherThread[0], "guard is thread-local");
+            // Inner false masks outer true for same (level, pos).
+            rt.enterPlayerDestroyScope(lvlA, pos1, false);
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "inner false masks outer true");
+            rt.exitPlayerDestroyScope();
+            check(rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "outer true matches once");
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "second check returns false (one-shot)");
+            rt.exitPlayerDestroyScope();
+            rt.exitPlayerDestroyScope(); // extra pop is safe no-op
+
+            // Overflow beyond MAX_DEPTH (8) preserves outer frame when inner frames pop.
+            rt.enterPlayerDestroyScope(lvlA, pos1, true);
+            for (int i = 0; i < 12; i++) {
+                rt.enterPlayerDestroyScope(lvlA, pos2, false);
+            }
+            for (int i = 0; i < 12; i++) {
+                rt.exitPlayerDestroyScope();
+            }
+            check(rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "outer frame preserved after overflow pops");
+            rt.exitPlayerDestroyScope();
+
+            // Tick boundary clears leaked frame.
+            rt.enterPlayerDestroyScope(lvlA, pos1, true);
+            rt.onServerTick(null);
+            check(!rt.shouldSuppressPlayerDestroyDrops(lvlA, pos1), "onServerTick clears leaked destroy scope");
+        } finally {
+            rt.shutdown();
         }
     }
 

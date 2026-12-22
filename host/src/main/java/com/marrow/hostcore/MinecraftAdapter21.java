@@ -298,6 +298,8 @@ public final class MinecraftAdapter21
     private volatile boolean quitRequested;
     private volatile boolean marrowScreenOpen;
     private volatile int marrowScreenId;
+    private volatile boolean pendingMarrowScreenWorldClose;
+    private volatile WeakReference<Object> lastObservedClientLevel;
     private volatile MethodHandle glfwSetInputModeHandle;
     private volatile ClassLoader glfwSetInputModeLoader;
     private volatile boolean glfwSetInputModeProbed;
@@ -818,6 +820,8 @@ public final class MinecraftAdapter21
         Arrays.fill(prevKeys, 0L);
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        pendingMarrowScreenWorldClose = false;
+        lastObservedClientLevel = null;
         reloadOverlayActive = false;
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
@@ -1037,6 +1041,9 @@ public final class MinecraftAdapter21
         resetDirtySectionDedup();
         if (mc != null) {
             this.minecraftInstance = mc;
+        }
+        flushPendingMarrowScreenWorldClose();
+        if (mc != null) {
             Handles hnd = ensureHandles(mc);
             if (hnd != null) {
                 pollResourceReloadAndSplash(hnd, mc, !splashDone ? readScreen(hnd, mc) : null);
@@ -1071,6 +1078,8 @@ public final class MinecraftAdapter21
         dispatchingSyntheticKey = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
+        pendingMarrowScreenWorldClose = false;
+        lastObservedClientLevel = null;
         reloadOverlayActive = false;
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
@@ -1119,6 +1128,7 @@ public final class MinecraftAdapter21
         if (mc != null) {
             this.minecraftInstance = mc;
         }
+        flushPendingMarrowScreenWorldClose();
         Handles hnd = ensureHandles(mc);
         float pt = readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
         long now = System.nanoTime();
@@ -2154,6 +2164,11 @@ public final class MinecraftAdapter21
 
     @Override
     public void onServerTick(Object server) {
+        WorldEventGate gate = runtime.worldEventGate();
+        while (gate.isInPlayerDestroy()) {
+            diag.warn("AD21_DESTROY_DEPTH_RECOVER", "Draining unbalanced WorldEventGate destroyDepth at tick boundary");
+            gate.exitPlayerDestroy();
+        }
         ensureServerRuntimeInit();
         if (server != null) {
             Object prev = this.serverInstance;
@@ -2205,6 +2220,14 @@ public final class MinecraftAdapter21
     }
 
     @Override
+    public void onBeforeWorldLoad(Object server, int versionTag) {
+        runtime.onBeforeWorldLoad();
+        if (!runtime.isDedicatedServer()) {
+            clearMarrowScreenOnWorldBoundary();
+        }
+    }
+
+    @Override
     public void onWorldEvent(int hookBitIdx, Object server, int tag) {
         ensureServerRuntimeInit();
         Object prevServer = this.serverInstance;
@@ -2213,11 +2236,17 @@ public final class MinecraftAdapter21
                 clearPendingDrops();
                 clearComponentCaches();
                 runtime.onServerStop();
+                if (!runtime.isDedicatedServer()) {
+                    clearMarrowScreenOnWorldBoundary();
+                }
             }
             this.serverInstance = server;
         }
         Object srv = server != null ? server : this.serverInstance;
         if (hookBitIdx == HOOK_BIT_WORLD_LOAD) {
+            if (!runtime.isDedicatedServer()) {
+                clearMarrowScreenOnWorldBoundary();
+            }
             requestDestroyShadowResources(false);
             Path prevWorldDir = runtime.worldDir();
             Path worldDir = resolveWorldRoot(srv);
@@ -2394,10 +2423,40 @@ public final class MinecraftAdapter21
 
     @Override
     public void onNetC2S(Object packet) {
+        onNetC2SWithListener(null, packet);
+    }
+
+    @Override
+    public void onNetC2SWithListener(Object listener, Object packet) {
         netC2sCount++;
         lastNetPacket = packet;
+        Object seed = packet != null ? packet : listener;
+        Handles hnd = seed != null ? ensureHandles(seed) : this.handles;
+        Object player = null;
+        if (listener != null && hnd != null && hnd.gSgplPlayer != null
+                && hnd.gSgplPlayer.type().parameterType(0).isInstance(listener)) {
+            try {
+                player = hnd.gSgplPlayer.invoke(listener);
+            } catch (Throwable t) {
+                handleInvokeError("ServerGamePacketListenerImpl.player", t);
+            }
+        }
+        long senderEntityId = player != null ? readEntityId(hnd, player) : 0L;
         if (packet != null) {
-            Handles hnd = ensureHandles(packet);
+            HostNetPayloadBridge bridge = ensureNetPayloadBridge(packet.getClass().getClassLoader());
+            HostNetPayloadBridge.DecodedPayload dec = bridge != null ? bridge.unwrapPacket(packet) : null;
+            if (dec != null) {
+                String channel = dec.channelId();
+                byte[] data = dec.data();
+                if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)
+                        || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
+                    handleJeiCustomPayloadWithSender(player, senderEntityId, player != null, channel, data, 0, data.length);
+                } else {
+                    runtime.decodeAndEnqueueRemotePayload(false, senderEntityId, channel, data);
+                }
+                dispatchNetC2sOnServerThread(hnd);
+                return;
+            }
             if (hnd != null && hnd.mPktCustomPayload != null
                 && hnd.mPktCustomPayload.type().parameterType(0).isInstance(packet)
                 && hnd.mCustomPayloadType != null && hnd.mCustomPayloadTypeId != null) {
@@ -2411,7 +2470,7 @@ public final class MinecraftAdapter21
                             || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
                             byte[] raw = extractPayloadBytes21(hnd, payload);
                             if (raw != null) {
-                                handleJeiCustomPayloadWithSender(null, 0L, false, channel, raw, 0, raw.length);
+                                handleJeiCustomPayloadWithSender(player, senderEntityId, player != null, channel, raw, 0, raw.length);
                             }
                         }
                     }
@@ -2420,9 +2479,42 @@ public final class MinecraftAdapter21
                 }
             }
         }
+        dispatchNetC2sOnServerThread(hnd);
+    }
+
+    private void dispatchNetC2sOnServerThread(Handles hnd) {
+        Object srv = hnd != null ? activeServer(hnd) : this.serverInstance;
+        if (srv != null && hnd != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            ((Executor) srv).execute(new Runnable() {
+                @Override
+                public void run() {
+                    runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
+                    runtime.drainServerCommands();
+                    runtime.drainJeiC2sPackets();
+                }
+            });
+            return;
+        }
         runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
         runtime.drainServerCommands();
         runtime.drainJeiC2sPackets();
+    }
+
+    @Override
+    public boolean onNetS2C(Object listener, Object packet) {
+        if (packet == null || runtime.isDedicatedServer()) {
+            return false;
+        }
+        HostNetPayloadBridge bridge = ensureNetPayloadBridge(packet.getClass().getClassLoader());
+        if (bridge == null) {
+            return false;
+        }
+        HostNetPayloadBridge.DecodedPayload dec = bridge.unwrapPacket(packet);
+        if (dec == null) {
+            return false;
+        }
+        runtime.decodeAndEnqueueRemotePayload(true, 0L, dec.channelId(), dec.data());
+        return true;
     }
 
     private byte[] extractPayloadBytes21(Handles hnd, Object payload) {
@@ -3642,10 +3734,36 @@ public final class MinecraftAdapter21
             );
         }
         if (kind == HostAbi.EV_BLOCK_BREAK) {
+            boolean suppress = runtime.consumeLastBlockBreakSuppressVanillaDrops();
             // HEAD_VETO on destroyBlock branches on any non-zero value; only forward actual cancel bits.
-            return WorldEventGate.isVetoed(out) ? HostAbi.OUT_CANCEL_EVENT : 0;
+            if (WorldEventGate.isVetoed(out)) {
+                return HostAbi.OUT_CANCEL_EVENT;
+            }
+            if (!clientSide) {
+                runtime.worldEventGate().enterPlayerDestroy();
+                runtime.enterPlayerDestroyScope(level, pos64, suppress);
+            }
+            return 0;
         }
         return out;
+    }
+
+    @Override
+    public void onDestroyBlockTail(int versionTag) {
+        WorldEventGate gate = runtime.worldEventGate();
+        if (gate.isInPlayerDestroy()) {
+            gate.exitPlayerDestroy();
+        }
+        runtime.exitPlayerDestroyScope();
+    }
+
+    @Override
+    public boolean shouldSuppressPlayerDestroy(Object level, Object pos, int versionTag) {
+        if (level == null || pos == null) {
+            return false;
+        }
+        Handles hnd = ensureHandles(pos);
+        return runtime.shouldSuppressPlayerDestroyDrops(level, readBlockPos64(hnd, pos));
     }
 
     // -------------------------------------------------------------------------
@@ -4221,6 +4339,7 @@ public final class MinecraftAdapter21
     @Override
     public void onOpenScreen(int player, int screenId, int dim, long pos64, boolean open) {
         if (open) {
+            pendingMarrowScreenWorldClose = false;
             marrowScreenOpen = true;
             marrowScreenId = screenId;
             if (virtualInputActive) {
@@ -4263,6 +4382,72 @@ public final class MinecraftAdapter21
     private boolean isVanillaScreenOpen() {
         Object mc = minecraftInstance;
         return mc != null && readScreen(handles, mc) != null;
+    }
+
+    private boolean hasLoadedClientLevel() {
+        Object mc = minecraftInstance;
+        Handles hnd = handles != null ? handles : (mc != null ? ensureHandles(mc) : null);
+        if (mc == null || hnd == null || hnd.gMcLevel == null) {
+            return false;
+        }
+        try {
+            return hnd.gMcLevel.invoke(mc) != null;
+        } catch (Throwable t) {
+            handleInvokeError("Minecraft.level", t);
+            return false;
+        }
+    }
+
+    private void clearMarrowScreenOnWorldBoundary() {
+        if (!marrowScreenOpen) {
+            return;
+        }
+        Thread rtThread = this.renderThread;
+        if (rtThread != null && rtThread != Thread.currentThread()) {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            pendingMarrowScreenWorldClose = true;
+            return;
+        }
+        applyMarrowScreenWorldBoundaryClose(hasLoadedClientLevel());
+    }
+
+    private void flushPendingMarrowScreenWorldClose() {
+        if (!pendingMarrowScreenWorldClose) {
+            return;
+        }
+        pendingMarrowScreenWorldClose = false;
+        if (marrowScreenOpen) {
+            return;
+        }
+        applyMarrowScreenWorldBoundaryClose(hasLoadedClientLevel());
+    }
+
+    private void applyMarrowScreenWorldBoundaryClose(boolean inWorld) {
+        pendingMarrowScreenWorldClose = false;
+        boolean vanillaOpen = isVanillaScreenOpen();
+        if (vanillaOpen) {
+            // Preserve genuine vanilla screens without grabbing the cursor or closing mc.screen.
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            OffHeapRegion frame = runtime.hostFrame();
+            if (frame != null) {
+                frame.putInt(HostAbi.HF_CURSOR_GRABBED, 0);
+                frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, 1);
+            }
+            return;
+        }
+        if (inWorld) {
+            onOpenScreen(0, 0, 0, 0L, false);
+        } else {
+            marrowScreenOpen = false;
+            marrowScreenId = 0;
+            releaseHeldGameKeys();
+        }
+        OffHeapRegion frame = runtime.hostFrame();
+        if (frame != null) {
+            frame.putInt(HostAbi.HF_MC_SCREEN_OPEN, 0);
+        }
     }
 
     private void ensureCursorReleasedWhileScreenOpen() {
@@ -4817,6 +5002,16 @@ public final class MinecraftAdapter21
         rfs.setPartialTick(partialTick);
         try {
             Object lvl = (mc != null && hnd.gMcLevel != null) ? hnd.gMcLevel.invoke(mc) : null;
+            if (mc != null && hnd.gMcLevel != null) {
+                WeakReference<Object> prevRef = this.lastObservedClientLevel;
+                Object prevLvl = prevRef != null ? prevRef.get() : null;
+                if (lvl != prevLvl) {
+                    this.lastObservedClientLevel = lvl != null ? new WeakReference<Object>(lvl) : null;
+                    if (marrowScreenOpen && (prevLvl != null || lvl == null)) {
+                        applyMarrowScreenWorldBoundaryClose(lvl != null);
+                    }
+                }
+            }
             if (lvl == null && mc != null && hnd.gMcLevel != null) {
                 requestDestroyShadowResources(false);
             }
@@ -9988,6 +10183,7 @@ public final class MinecraftAdapter21
         final MethodHandle mMenuSetCarried;
         final MethodHandle mMenuBroadcast;
         final MethodHandle mMenuStillValid;
+        final MethodHandle gSgplPlayer;
         final MethodHandle mPktCustomPayload;
         final MethodHandle mCustomPayloadType;
         final MethodHandle mCustomPayloadTypeId;
@@ -10523,6 +10719,7 @@ public final class MinecraftAdapter21
             mMenuBroadcast = a.bindMethod(cl, s, MOJANG_ABSTRACT_MENU, "broadcastChanges", "()V", false);
             mMenuStillValid = a.bindMethod(cl, s, MOJANG_ABSTRACT_MENU, "stillValid",
                 "(L" + MOJANG_PLAYER + ";)Z", false);
+            gSgplPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_SERVER_GAME_PACKET_LISTENER, "player", false);
             String clsCpp = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
             mPktCustomPayload = a.bindMethod(cl, s,
                 "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", "payload",

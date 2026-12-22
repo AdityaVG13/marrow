@@ -81,6 +81,13 @@ public final class Mc21PatchPlan {
         "net/minecraft/server/network/ServerGamePacketListenerImpl";
     public static final String MOJANG_CUSTOM_PAYLOAD_PACKET =
         "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket";
+    public static final String MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET =
+        "net/minecraft/network/protocol/common/ClientboundCustomPayloadPacket";
+    public static final String MOJANG_CLIENT_COMMON_PACKET_LISTENER =
+        "net/minecraft/client/multiplayer/ClientCommonPacketListenerImpl";
+    public static final String MOJANG_CUSTOM_PACKET_PAYLOAD =
+        "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+    public static final String MOJANG_BLOCK = "net/minecraft/world/level/block/Block";
     public static final String MOJANG_LEVEL = "net/minecraft/world/level/Level";
     public static final String MOJANG_LEVEL_CHUNK = "net/minecraft/world/level/chunk/LevelChunk";
     public static final String MOJANG_CHUNK_POS = "net/minecraft/world/level/ChunkPos";
@@ -185,6 +192,15 @@ public final class Mc21PatchPlan {
         "(L" + MOJANG_CAMERA + ";FL" + MOJANG_CLIENT_LEVEL + ";IF)V";
     private static final String DESC_PACK_REPOSITORY_INIT =
         "([L" + MOJANG_REPOSITORY_SOURCE + ";)V";
+    private static final String DESC_CUSTOM_PAYLOAD_CODEC =
+        "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$FallbackProvider;"
+            + "Ljava/util/List;)Lnet/minecraft/network/codec/StreamCodec;";
+    private static final String DESC_HANDLE_CLIENTBOUND_CUSTOM_PAYLOAD =
+        "(L" + MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET + ";)V";
+    private static final String DESC_BLOCK_PLAYER_DESTROY =
+        "(L" + MOJANG_LEVEL + ";Lnet/minecraft/world/entity/player/Player;L" + MOJANG_BLOCK_POS
+            + ";Lnet/minecraft/world/level/block/state/BlockState;"
+            + "Lnet/minecraft/world/level/block/entity/BlockEntity;L" + MOJANG_ITEM_STACK + ";)V";
 
     private static final String[] UNOBFUSCATED_PREFIXES = {
         "java/",
@@ -315,6 +331,7 @@ public final class Mc21PatchPlan {
         private final String rebuildDoTaskName;
         private final String rebuildDoTaskDesc;
         private final String rebuildCancelName;
+        private final List<MethodHook> extraMethodHooks;
 
         ClassPlan(
             String mojangOwner,
@@ -364,6 +381,24 @@ public final class Mc21PatchPlan {
             String rebuildDoTaskDesc,
             String rebuildCancelName
         ) {
+            this(mojangOwner, runtimeOwner, hooks, injectedFields, skySunField, skyMoonField,
+                shadeRuntimeName, shadeRuntimeDesc, rebuildDoTaskName, rebuildDoTaskDesc, rebuildCancelName, null);
+        }
+
+        ClassPlan(
+            String mojangOwner,
+            String runtimeOwner,
+            List<ResolvedHook> hooks,
+            List<InjectField> injectedFields,
+            String skySunField,
+            String skyMoonField,
+            String shadeRuntimeName,
+            String shadeRuntimeDesc,
+            String rebuildDoTaskName,
+            String rebuildDoTaskDesc,
+            String rebuildCancelName,
+            List<MethodHook> extraMethodHooks
+        ) {
             this.mojangOwner = mojangOwner;
             this.runtimeOwner = runtimeOwner;
             this.hooks = Collections.unmodifiableList(new ArrayList<ResolvedHook>(hooks));
@@ -382,6 +417,9 @@ public final class Mc21PatchPlan {
             this.rebuildDoTaskName = rebuildDoTaskName;
             this.rebuildDoTaskDesc = rebuildDoTaskDesc;
             this.rebuildCancelName = rebuildCancelName;
+            this.extraMethodHooks = extraMethodHooks == null || extraMethodHooks.isEmpty()
+                ? Collections.<MethodHook>emptyList()
+                : Collections.unmodifiableList(new ArrayList<MethodHook>(extraMethodHooks));
         }
 
         public String mojangOwner() { return mojangOwner; }
@@ -389,6 +427,7 @@ public final class Mc21PatchPlan {
         public List<ResolvedHook> hooks() { return hooks; }
         public List<MethodHook> methodHooks() { return methodHooks; }
         public List<InjectField> injectedFields() { return injectedFields; }
+        List<MethodHook> extraMethodHooks() { return extraMethodHooks; }
 
         /** Applies all hooks and injected fields to {@code classBytes}, returning {@code null} if unchanged. */
         public byte[] patch(byte[] classBytes) {
@@ -434,12 +473,21 @@ public final class Mc21PatchPlan {
                 return changed ? cur : null;
             }
             List<MethodHook> activeHooks = methodHooks;
-            if ((MOJANG_COMMANDS.equals(mojangOwner) || MOJANG_LIVING_ENTITY.equals(mojangOwner))
+            if ((MOJANG_COMMANDS.equals(mojangOwner)
+                    || MOJANG_LIVING_ENTITY.equals(mojangOwner)
+                    || MOJANG_BLOCK.equals(mojangOwner)
+                    || MOJANG_CLIENT_COMMON_PACKET_LISTENER.equals(mojangOwner))
                 && !methodHooks.isEmpty()) {
                 activeHooks = filterUnappliedHeadVetos(classBytes, methodHooks);
-                if (activeHooks.isEmpty() && injectedFields.isEmpty()) {
+                if (activeHooks.isEmpty() && extraMethodHooks.isEmpty() && injectedFields.isEmpty()) {
                     return null;
                 }
+            }
+            if (!extraMethodHooks.isEmpty()) {
+                List<MethodHook> combined = new ArrayList<MethodHook>(activeHooks.size() + extraMethodHooks.size());
+                combined.addAll(activeHooks);
+                combined.addAll(extraMethodHooks);
+                activeHooks = combined;
             }
             byte[] patched = ClassFilePatcherV2.patch(classBytes, activeHooks, injectedFields);
             if (MOJANG_GL_STATE_MANAGER.equals(mojangOwner)) {
@@ -585,6 +633,9 @@ public final class Mc21PatchPlan {
     private final Map<String, ClassPlan> auxByRuntime;
     private final Map<String, ClassPlan> auxByMojang;
     private final List<ClassPlan> auxClassPlans;
+    private final Map<String, ClassPlan> extraByRuntime;
+    private final Map<String, ClassPlan> extraByMojang;
+    private final List<ClassPlan> extraClassPlans;
     private final List<UnresolvedHook> unresolvedRequired;
     private final List<UnresolvedHook> unresolvedOptional;
     private final int totalHooks;
@@ -596,6 +647,8 @@ public final class Mc21PatchPlan {
         Map<String, ClassPlan> byMojang,
         Map<String, ClassPlan> auxByRuntime,
         Map<String, ClassPlan> auxByMojang,
+        Map<String, ClassPlan> extraByRuntime,
+        Map<String, ClassPlan> extraByMojang,
         List<UnresolvedHook> unresolvedRequired,
         List<UnresolvedHook> unresolvedOptional,
         int totalHooks
@@ -614,6 +667,15 @@ public final class Mc21PatchPlan {
         this.auxClassPlans = auxByRuntime.isEmpty()
             ? Collections.<ClassPlan>emptyList()
             : Collections.unmodifiableList(new ArrayList<ClassPlan>(auxByRuntime.values()));
+        this.extraByRuntime = extraByRuntime.isEmpty()
+            ? Collections.<String, ClassPlan>emptyMap()
+            : Collections.unmodifiableMap(extraByRuntime);
+        this.extraByMojang = extraByMojang.isEmpty()
+            ? Collections.<String, ClassPlan>emptyMap()
+            : Collections.unmodifiableMap(extraByMojang);
+        this.extraClassPlans = extraByRuntime.isEmpty()
+            ? Collections.<ClassPlan>emptyList()
+            : Collections.unmodifiableList(new ArrayList<ClassPlan>(extraByRuntime.values()));
         this.unresolvedRequired = Collections.unmodifiableList(unresolvedRequired);
         this.unresolvedOptional = Collections.unmodifiableList(unresolvedOptional);
         this.totalHooks = totalHooks;
@@ -905,12 +967,33 @@ public final class Mc21PatchPlan {
         return mojangInternalName == null ? null : auxByMojang.get(mojangInternalName);
     }
 
+    /**
+     * Returns supplemental class plans (custom payload codec wrap, play-phase C2S/S2C reception,
+     * and scoped block-drop suppression) applied alongside {@link #classPlans()} and
+     * {@link #auxiliaryClassPlans()} without altering primary or auxiliary class counts.
+     */
+    List<ClassPlan> supplementalClassPlans() { return extraClassPlans; }
+
+    /** Returns the supplemental {@link ClassPlan} for {@code mojangInternalName}, or {@code null}. */
+    ClassPlan supplementalClassPlanByMojang(String mojangInternalName) {
+        return mojangInternalName == null ? null : extraByMojang.get(mojangInternalName);
+    }
+
+    /** Returns the supplemental {@link ClassPlan} for {@code runtimeInternalName}, or {@code null}. */
+    ClassPlan supplementalClassPlanByRuntime(String runtimeInternalName) {
+        return runtimeInternalName == null ? null : extraByRuntime.get(runtimeInternalName);
+    }
+
     ClassPlan transformPlanByRuntime(String runtimeInternalName) {
         if (runtimeInternalName == null) {
             return null;
         }
         ClassPlan cp = byRuntime.get(runtimeInternalName);
-        return cp != null ? cp : auxByRuntime.get(runtimeInternalName);
+        if (cp != null) {
+            return cp;
+        }
+        cp = auxByRuntime.get(runtimeInternalName);
+        return cp != null ? cp : extraByRuntime.get(runtimeInternalName);
     }
 
     /** Patches {@code classBytes} for {@code runtimeInternalName}, returning {@code null} if untargeted or unchanged. */
@@ -924,6 +1007,116 @@ public final class Mc21PatchPlan {
      * {@code LivingEntity.hurt(DamageSource, float)Z} targeting
      * {@code MarrowBridge.onCombatDamage(Object, Object, float)}, or {@code null} if unmapped.
      */
+    private static String[] resolveMappedMethod(
+        SymbolTable symbols, String mojangOwner, String mojangMethod, String mojangDesc
+    ) {
+        if (symbols == null) {
+            return null;
+        }
+        String rtOwner = symbols.findClass(mojangOwner);
+        if (rtOwner == null || rtOwner.isEmpty()) {
+            return null;
+        }
+        SymbolTable.Entry entry = symbols.findMethod(mojangOwner, mojangMethod, mojangDesc);
+        if (entry == null || entry.name() == null || entry.name().isEmpty()) {
+            return null;
+        }
+        String rtDesc = (entry.desc() != null && !entry.desc().isEmpty())
+            ? entry.desc()
+            : remapDescriptorStrict(mojangDesc, symbols);
+        if (rtDesc == null || rtDesc.isEmpty()) {
+            return null;
+        }
+        return new String[] { rtOwner, entry.name(), rtDesc };
+    }
+
+    static ClassPlan resolveCustomPacketPayloadCodecPlan(SymbolTable symbols) {
+        String[] m = resolveMappedMethod(symbols, MOJANG_CUSTOM_PACKET_PAYLOAD, "codec", DESC_CUSTOM_PAYLOAD_CODEC);
+        if (m == null) {
+            return null;
+        }
+        MethodHook hook = MethodHook.redirectInvoke(
+            m[1], m[2],
+            "java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;",
+            BRIDGE_CLASS, "wrapCustomPayloadCodecMap",
+            "(Ljava/util/stream/Stream;Ljava/util/stream/Collector;)Ljava/lang/Object;"
+        );
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_CUSTOM_PACKET_PAYLOAD, "codec", DESC_CUSTOM_PAYLOAD_CODEC,
+            m[0], m[1], m[2], false, false, hook);
+        return new ClassPlan(
+            MOJANG_CUSTOM_PACKET_PAYLOAD, m[0],
+            Collections.singletonList(rh), Collections.<InjectField>emptyList());
+    }
+
+    static ClassPlan resolveServerGameCustomPayloadPlan(SymbolTable symbols) {
+        String[] m = resolveMappedMethod(
+            symbols, MOJANG_SERVER_GAME_PACKET_LISTENER, "handleCustomPayload", DESC_HANDLE_CUSTOM_PAYLOAD);
+        if (m == null) {
+            return null;
+        }
+        MethodHook hook = MethodHook.head(
+            m[1], m[2],
+            BRIDGE_CLASS, "onNetC2SWithListener", "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            Arg.ALOAD_0, Arg.ALOAD_1);
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_SERVER_GAME_PACKET_LISTENER, "handleCustomPayload", DESC_HANDLE_CUSTOM_PAYLOAD,
+            m[0], m[1], m[2], false, false, hook);
+        return new ClassPlan(
+            MOJANG_SERVER_GAME_PACKET_LISTENER, m[0],
+            Collections.singletonList(rh), Collections.<InjectField>emptyList());
+    }
+
+    static ClassPlan resolveClientCommonCustomPayloadPlan(SymbolTable symbols) {
+        String[] m = resolveMappedMethod(
+            symbols, MOJANG_CLIENT_COMMON_PACKET_LISTENER, "handleCustomPayload", DESC_HANDLE_CLIENTBOUND_CUSTOM_PAYLOAD);
+        if (m == null) {
+            return null;
+        }
+        MethodHook hook = MethodHook.headVeto(
+            m[1], m[2],
+            BRIDGE_CLASS, "onNetS2C", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+            Arg.ALOAD_0, Arg.ALOAD_1);
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_CLIENT_COMMON_PACKET_LISTENER, "handleCustomPayload", DESC_HANDLE_CLIENTBOUND_CUSTOM_PAYLOAD,
+            m[0], m[1], m[2], false, true, hook);
+        return new ClassPlan(
+            MOJANG_CLIENT_COMMON_PACKET_LISTENER, m[0],
+            Collections.singletonList(rh), Collections.<InjectField>emptyList());
+    }
+
+    static ClassPlan resolveBlockPlayerDestroyPlan(SymbolTable symbols) {
+        String[] m = resolveMappedMethod(symbols, MOJANG_BLOCK, "playerDestroy", DESC_BLOCK_PLAYER_DESTROY);
+        if (m == null) {
+            return null;
+        }
+        MethodHook hook = MethodHook.headVeto(
+            m[1], m[2],
+            BRIDGE_CLASS, "shouldSuppressPlayerDestroy", "(Ljava/lang/Object;Ljava/lang/Object;I)Z",
+            Arg.ALOAD_1, Arg.ALOAD_3, MC_VER_ARG);
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_BLOCK, "playerDestroy", DESC_BLOCK_PLAYER_DESTROY,
+            m[0], m[1], m[2], false, false, hook);
+        return new ClassPlan(
+            MOJANG_BLOCK, m[0],
+            Collections.singletonList(rh), Collections.<InjectField>emptyList());
+    }
+
+    private static void putSupplemental(
+        Map<String, ClassPlan> extraByRt,
+        Map<String, ClassPlan> extraByMj,
+        Map<String, ClassPlan> byRt,
+        Map<String, ClassPlan> auxByRt,
+        ClassPlan cp
+    ) {
+        if (cp != null && !byRt.containsKey(cp.runtimeOwner())
+                && !auxByRt.containsKey(cp.runtimeOwner())
+                && !extraByRt.containsKey(cp.runtimeOwner())) {
+            extraByRt.put(cp.runtimeOwner(), cp);
+            extraByMj.put(cp.mojangOwner(), cp);
+        }
+    }
+
     static ClassPlan resolveLivingEntityHurtPlan(SymbolTable symbols) {
         if (symbols == null) {
             return null;
@@ -5336,6 +5529,33 @@ public final class Mc21PatchPlan {
                 } else if (MOJANG_CLIENT_LEVEL.equals(bucket.mojangOwner)) {
                     cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields,
                         null, null, shadeName, shadeDesc);
+                } else if (MOJANG_SERVER_PLAYER_GAME_MODE.equals(bucket.mojangOwner)) {
+                    List<MethodHook> extra = null;
+                    for (int i = 0; i < bucket.hooks.size(); i++) {
+                        ResolvedHook rh = bucket.hooks.get(i);
+                        if ("destroyBlock".equals(rh.mojangMember()) && DESC_DESTROY_BLOCK.equals(rh.mojangDesc())) {
+                            extra = Collections.singletonList(MethodHook.tail(
+                                rh.runtimeMember(), rh.runtimeDesc(),
+                                BRIDGE_CLASS, "onDestroyBlockTail", "(I)V", MC_VER_ARG));
+                            break;
+                        }
+                    }
+                    cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields,
+                        null, null, null, null, null, null, null, extra);
+                } else if (MOJANG_MINECRAFT_SERVER.equals(bucket.mojangOwner)) {
+                    List<MethodHook> extra = null;
+                    for (int i = 0; i < bucket.hooks.size(); i++) {
+                        ResolvedHook rh = bucket.hooks.get(i);
+                        if ("loadLevel".equals(rh.mojangMember()) && "()V".equals(rh.mojangDesc())) {
+                            extra = Collections.singletonList(MethodHook.head(
+                                rh.runtimeMember(), rh.runtimeDesc(),
+                                BRIDGE_CLASS, "onBeforeWorldLoad", "(Ljava/lang/Object;I)V",
+                                Arg.ALOAD_0, MC_VER_ARG));
+                            break;
+                        }
+                    }
+                    cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields,
+                        null, null, null, null, null, null, null, extra);
                 } else {
                     cp = new ClassPlan(bucket.mojangOwner, bucket.runtimeOwner, bucket.hooks, bucket.fields);
                 }
@@ -5367,8 +5587,17 @@ public final class Mc21PatchPlan {
                     auxByMj.put(rebuildTask.mojangOwner(), rebuildTask);
                 }
             }
+            Map<String, ClassPlan> extraByRt = new LinkedHashMap<String, ClassPlan>(4);
+            Map<String, ClassPlan> extraByMj = new LinkedHashMap<String, ClassPlan>(4);
+            putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveCustomPacketPayloadCodecPlan(symbols));
+            putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveServerGameCustomPayloadPlan(symbols));
+            if (!dedicatedServer) {
+                putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveClientCommonCustomPayloadPlan(symbols));
+            }
+            putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveBlockPlayerDestroyPlan(symbols));
             return new Mc21PatchPlan(
-                headless, dedicatedServer, byRt, byMj, auxByRt, auxByMj, unresolvedReq, unresolvedOpt, totalHooks);
+                headless, dedicatedServer, byRt, byMj, auxByRt, auxByMj, extraByRt, extraByMj,
+                unresolvedReq, unresolvedOpt, totalHooks);
         }
     }
 }

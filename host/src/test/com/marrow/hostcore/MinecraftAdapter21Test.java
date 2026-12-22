@@ -38,6 +38,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Pure Java 8 standalone test suite for {@link Mc21PatchPlan} and
@@ -110,6 +112,7 @@ public final class MinecraftAdapter21Test {
         testShadowMatrixGuardEntityChunkKeybindAndNetBridge21();
         testPortBusSerializerContractAndBroadcastDedup21();
         testOpaquePortBusRebuildAndResolverEpoch21();
+        testCodecMapWrapDropSuppressionAndScreenWorldSwitch21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -1774,8 +1777,56 @@ public final class MinecraftAdapter21Test {
                 if (verifier != null) {
                     checkEq(patchedClasses, verifiedClasses, "every patched 1.21.1 class passed ClassFile.verify");
                 }
+                // Verify supplemental 1.21.1 plans (CustomPacketPayload, ServerGamePacketListenerImpl,
+                // ClientCommonPacketListenerImpl, Block) plus extra hooks on ServerPlayerGameMode and MinecraftServer.
+                checkEq(4, fullPlan.supplementalClassPlans().size(),
+                    "full 1.21.1 client plan has 4 supplemental class plans");
+                checkEq(3, srvPlan.supplementalClassPlans().size(),
+                    "dedicated server 1.21.1 plan has 3 supplemental class plans (omits ClientCommonPacketListenerImpl)");
+                check(srvPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_CLIENT_COMMON_PACKET_LISTENER) == null,
+                    "dedicated server 1.21.1 omits ClientCommonPacketListenerImpl");
+                int supVerified = 0;
+                for (Mc21PatchPlan.ClassPlan scp : fullPlan.supplementalClassPlans()) {
+                    String rt = scp.runtimeOwner();
+                    JarEntry je = jf.getJarEntry(rt + ".class");
+                    check(je != null, "jar contains supplemental " + rt + ".class (" + scp.mojangOwner() + ")");
+                    if (je == null) {
+                        continue;
+                    }
+                    byte[] orig = readEntry(jf, je);
+                    byte[] patched = transformer.transform(null, rt, null, null, orig);
+                    check(patched != null && patched.length != orig.length,
+                        "patched supplemental " + rt + " (" + scp.mojangOwner() + ")");
+                    if (patched != null && verifier != null) {
+                        List<VerifyError> errs = verifier.verify(patched);
+                        check(errs.isEmpty(), "ClassFile.verify(supp " + rt + " / " + scp.mojangOwner() + ")"
+                            + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                        if (errs.isEmpty()) {
+                            supVerified++;
+                        }
+                    }
+                }
+                if (verifier != null) {
+                    checkEq(fullPlan.supplementalClassPlans().size(), supVerified,
+                        "every supplemental 1.21.1 class passed ClassFile.verify");
+                }
+                Mc21PatchPlan.ClassPlan spgmCp = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE);
+                if (spgmCp != null) {
+                    byte[] spgmPatched = spgmCp.patch(readEntry(jf, jf.getJarEntry(spgmCp.runtimeOwner() + ".class")));
+                    check(spgmPatched != null
+                            && new String(spgmPatched, StandardCharsets.ISO_8859_1).contains("onDestroyBlockTail"),
+                        "ServerPlayerGameMode patched bytes reference onDestroyBlockTail");
+                }
+                Mc21PatchPlan.ClassPlan srvCp = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER);
+                if (srvCp != null) {
+                    byte[] srvPatched = srvCp.patch(readEntry(jf, jf.getJarEntry(srvCp.runtimeOwner() + ".class")));
+                    check(srvPatched != null
+                            && new String(srvPatched, StandardCharsets.ISO_8859_1).contains("onBeforeWorldLoad"),
+                        "MinecraftServer patched bytes reference onBeforeWorldLoad");
+                }
                 System.out.println("[MinecraftAdapter21Test] verified " + verifiedClasses + "/" + patchedClasses
-                    + " patched 1.21.1 classes (" + fullPlan.totalHooks() + " hooks, hierarchyJars="
+                    + " patched 1.21.1 classes (" + fullPlan.totalHooks() + " hooks, supplemental="
+                    + supVerified + "/" + fullPlan.supplementalClassPlans().size() + ", hierarchyJars="
                     + hierarchyJars.size() + ") -> 0 VerifyErrors");
 
                 // Also verify the raw (un-overlaid) plan patches aur, arr, and all required targets cleanly.
@@ -6499,6 +6550,229 @@ public final class MinecraftAdapter21Test {
                 check(ser.decodeStack(itemHash, 1, recycledId, cb.lookupBytes(recycledId)) == null,
                     "21 adapter decodeStack rejects recycled metaId after onServerStop");
             } finally {
+                rt.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class FakeMouse21 {
+        public boolean grabbed;
+        public int grabCalls;
+        public int releaseCalls;
+        public boolean isMouseGrabbed() { return grabbed; }
+        public void grabMouse() { grabbed = true; grabCalls++; }
+        public void releaseMouse() { grabbed = false; releaseCalls++; }
+    }
+
+    public static final class FakeMcScreen21 {
+        public final FakeMouse21 mouseHandler = new FakeMouse21();
+        public Object screen;
+        public Object level;
+    }
+
+    public static final class FakePos21 {
+        public final long packed;
+        public FakePos21(long packed) { this.packed = packed; }
+        public long asLong() { return packed; }
+    }
+
+    private static void testCodecMapWrapDropSuppressionAndScreenWorldSwitch21() throws Exception {
+        // 1. MarrowBridge.wrapCustomPayloadCodecMap trampoline semantics.
+        MarrowBridge.CustomPayloadCodecMapWrapper prevWrapper = MarrowBridge.customPayloadCodecMapWrapper;
+        try {
+            MarrowBridge.setCustomPayloadCodecMapWrapper(null);
+            Object raw = MarrowBridge.wrapCustomPayloadCodecMap(
+                Stream.of("minecraft:brand"),
+                Collectors.toMap(k -> k, k -> "codec"));
+            check(raw instanceof Map && "codec".equals(((Map<?, ?>) raw).get("minecraft:brand")),
+                "wrapCustomPayloadCodecMap passthrough when wrapper is null");
+
+            MarrowBridge.setCustomPayloadCodecMapWrapper(new MarrowBridge.CustomPayloadCodecMapWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanilla) {
+                    Map<Object, Object> out = new HashMap<Object, Object>(vanilla);
+                    out.put("marrow:raw", "raw-codec");
+                    return out;
+                }
+            });
+            Object wrapped = MarrowBridge.wrapCustomPayloadCodecMap(
+                Stream.of("minecraft:brand"),
+                Collectors.toMap(k -> k, k -> "codec"));
+            check(wrapped instanceof Map && "raw-codec".equals(((Map<?, ?>) wrapped).get("marrow:raw")),
+                "wrapCustomPayloadCodecMap installs wrapper result");
+
+            MarrowBridge.setCustomPayloadCodecMapWrapper(new MarrowBridge.CustomPayloadCodecMapWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanilla) {
+                    throw new IllegalStateException("boom");
+                }
+            });
+            Object fallback = MarrowBridge.wrapCustomPayloadCodecMap(
+                Stream.of("minecraft:brand"),
+                Collectors.toMap(k -> k, k -> "codec"));
+            check(fallback instanceof Map && ((Map<?, ?>) fallback).size() == 1,
+                "wrapCustomPayloadCodecMap falls back to vanilla map on RuntimeException");
+
+            MarrowBridge.setCustomPayloadCodecMapWrapper(new MarrowBridge.CustomPayloadCodecMapWrapper() {
+                @Override
+                public Map<?, ?> wrap(Map<?, ?> vanilla) {
+                    throw new OutOfMemoryError("fatal");
+                }
+            });
+            boolean threw = false;
+            try {
+                MarrowBridge.wrapCustomPayloadCodecMap(
+                    Stream.of("minecraft:brand"),
+                    Collectors.toMap(k -> k, k -> "codec"));
+            } catch (OutOfMemoryError expected) {
+                threw = true;
+            }
+            check(threw, "wrapCustomPayloadCodecMap rethrows VirtualMachineError");
+        } finally {
+            MarrowBridge.setCustomPayloadCodecMapWrapper(prevWrapper);
+        }
+
+        // 2. Scoped drop suppression, onNetS2C vanilla fallback, onBeforeWorldLoad, and marrowScreenOpen world switch.
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        es.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMcScreen21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, iname(FakeMouse21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_SCREEN, iname(Object.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V79Level21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V79Level21.class)));
+        es.add(rawClass("net/minecraft/resources/ResourceLocation", iname(V79Rl21.class)));
+        es.add(rawClass("net/minecraft/resources/ResourceKey", iname(V79Rk21.class)));
+        es.add(rawClass("net/minecraft/world/entity/Entity", iname(V79Ent21.class)));
+        es.add(rawClass("net/minecraft/world/entity/player/Player", iname(V79Ent21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER, iname(V79Ent21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, iname(V79Spgm21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(FakePos21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", "mouseHandler", ldesc(FakeMouse21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "Ljava/lang/Object;"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "level", "Ljava/lang/Object;"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "isMouseGrabbed", "()Z", "isMouseGrabbed", "()Z"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "grabMouse", "()V", "grabMouse", "()V"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "releaseMouse", "()V", "releaseMouse", "()V"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;",
+            "dimension", "()" + ldesc(V79Rk21.class)));
+        es.add(rawMethod("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;",
+            "location", "()" + ldesc(V79Rl21.class)));
+        es.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+        es.add(rawMethod("net/minecraft/world/entity/Entity", "isShiftKeyDown", "()Z", "isShiftKeyDown", "()Z"));
+        es.add(rawMethod("net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "level", "level", ldesc(V79Level21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "player", "player", ldesc(V79Ent21.class)));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
+        byte[] mv = buildMvmap(HostAbi.MC_1_21_1, es);
+
+        Path tmp = Files.createTempDirectory("marrow-mc21-b5-");
+        try {
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            MinecraftAdapter21 ad = null;
+            try {
+                rt.loadMappings(mv);
+                rt.init(0L);
+                ad = new MinecraftAdapter21(rt);
+                ad.install();
+
+                V79Level21 lvlA = new V79Level21(false, "minecraft:overworld");
+                V79Level21 lvlB = new V79Level21(false, "minecraft:the_nether");
+                V79Ent21 player = new V79Ent21(19, lvlA);
+                V79Spgm21 gm = new V79Spgm21(lvlA, player);
+                FakePos21 pos1 = new FakePos21(WorldEventGate.packBlockPos(3, 65, 9));
+                FakePos21 pos2 = new FakePos21(WorldEventGate.packBlockPos(4, 65, 9));
+
+                b.nextOutFlags = HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                checkEq(0, MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, gm, pos1, null, null, HostAbi.MC_1_21_1),
+                    "21 suppress does not veto destroyBlock");
+                check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos2, HostAbi.MC_1_21_1),
+                    "21 neighbor pos not suppressed");
+                check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlB, pos1, HostAbi.MC_1_21_1),
+                    "21 other level not suppressed");
+                check(MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos1, HostAbi.MC_1_21_1),
+                    "21 matching pos suppressed once");
+                check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos1, HostAbi.MC_1_21_1),
+                    "21 one-shot suppression");
+                MarrowBridge.onDestroyBlockTail(HostAbi.MC_1_21_1);
+                check(!rt.worldEventGate().isInPlayerDestroy(), "21 tail exits destroy depth");
+
+                b.nextOutFlags = HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_SUPPRESS_VANILLA_DROPS;
+                checkEq(HostAbi.OUT_CANCEL_EVENT,
+                    MarrowBridge.onBlockEvent(HostAbi.EV_BLOCK_BREAK, gm, pos2, null, null, HostAbi.MC_1_21_1),
+                    "21 cancelled break vetoes destroyBlock");
+                check(!rt.consumeLastBlockBreakSuppressVanillaDrops(), "21 cancel clears suppress flag");
+                check(!MarrowBridge.shouldSuppressPlayerDestroy(lvlA, pos2, HostAbi.MC_1_21_1),
+                    "21 cancel pushes no drop scope");
+
+                check(!MarrowBridge.onNetS2C(null, null), "21 onNetS2C(null) -> false");
+                check(!MarrowBridge.onNetS2C(null, new Object()), "21 onNetS2C(vanilla) -> false");
+                MarrowBridge.onNetC2SWithListener(null, "pkt");
+                checkEq(1L, ad.netC2sCount(), "21 onNetC2SWithListener increments count");
+
+                // 3. marrowScreenOpen cleared on world switch without disturbing genuine vanilla screens.
+                FakeMcScreen21 mc = new FakeMcScreen21();
+                mc.level = new V79Level21(true, "minecraft:overworld");
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+                ad.onFrameBegin(mc);
+                ad.onOpenScreen(0, 5, 0, 0L, true);
+                check(ad.isMarrowScreenOpen(), "21 marrowScreenOpen true after open");
+                check(!mc.mouseHandler.grabbed, "21 mouse released while Marrow screen open");
+
+                // World switch with NO vanilla screen open -> cleared and cursor re-grabbed (in world).
+                int grabsBefore = mc.mouseHandler.grabCalls;
+                ad.onWorldEvent(25, new Object(), HostAbi.MC_1_21_1);
+                check(!ad.isMarrowScreenOpen(), "21 world switch clears marrowScreenOpen");
+                checkEq(0, rt.hostFrame().getInt(HostAbi.HF_MC_SCREEN_OPEN), "21 HF_MC_SCREEN_OPEN cleared to 0");
+                checkEq(grabsBefore + 1, mc.mouseHandler.grabCalls, "21 cursor re-grabbed when switching in-world with no vanilla screen");
+                int releasesBefore = mc.mouseHandler.releaseCalls;
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(releasesBefore, mc.mouseHandler.releaseCalls, "21 next tick does not re-release cursor");
+
+                // World switch WITH genuine vanilla screen open -> marrowScreenOpen cleared, vanilla screen & ungrabbed cursor preserved.
+                mc.screen = new Object();
+                mc.mouseHandler.grabbed = false;
+                ad.onOpenScreen(0, 6, 0, 0L, true);
+                int grabsWithVanilla = mc.mouseHandler.grabCalls;
+                ad.onBeforeWorldLoad(null, HostAbi.MC_1_21_1);
+                check(!ad.isMarrowScreenOpen(), "21 onBeforeWorldLoad clears marrowScreenOpen with vanilla screen open");
+                checkEq(grabsWithVanilla, mc.mouseHandler.grabCalls, "21 genuine vanilla screen prevents cursor grab");
+                checkEq(1, rt.hostFrame().getInt(HostAbi.HF_MC_SCREEN_OPEN), "21 HF_MC_SCREEN_OPEN stays 1 for vanilla screen");
+                check(mc.screen != null, "21 genuine vanilla screen reference preserved");
+
+                // Off-render-thread world switch clears flag immediately and flushes on next render-thread tick.
+                mc.screen = null;
+                ad.onOpenScreen(0, 7, 0, 0L, true);
+                int grabsBeforeAsync = mc.mouseHandler.grabCalls;
+                final MinecraftAdapter21 adRef = ad;
+                Thread srvThread = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        adRef.onWorldEvent(25, new Object(), HostAbi.MC_1_21_1);
+                    }
+                });
+                srvThread.start();
+                srvThread.join(5000L);
+                check(!ad.isMarrowScreenOpen(), "21 off-thread world switch clears marrowScreenOpen immediately");
+                checkEq(grabsBeforeAsync, mc.mouseHandler.grabCalls, "21 off-thread switch does not grab cursor off render thread");
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(grabsBeforeAsync + 1, mc.mouseHandler.grabCalls, "21 render-thread tick flushes pending cursor grab");
+
+                // ClientLevel disconnect (level -> null) with no vanilla screen clears marrowScreenOpen without grabbing cursor.
+                ad.onOpenScreen(0, 8, 0, 0L, true);
+                int grabsBeforeDisc = mc.mouseHandler.grabCalls;
+                mc.level = null;
+                ad.onFrameBegin(mc);
+                check(!ad.isMarrowScreenOpen(), "21 ClientLevel -> null clears marrowScreenOpen");
+                checkEq(grabsBeforeDisc, mc.mouseHandler.grabCalls, "21 disconnect to null level does not grab cursor");
+                checkEq(0, rt.hostFrame().getInt(HostAbi.HF_MC_SCREEN_OPEN), "21 HF_MC_SCREEN_OPEN == 0 after disconnect");
+            } finally {
+                if (ad != null) {
+                    ad.uninstall();
+                }
                 rt.shutdown();
             }
         } finally {

@@ -675,6 +675,24 @@ public final class Mc17PatchPlan {
             Arg.ALOAD_1, Arg.ALOAD_2, Arg.ALOAD_3,
             Arg.iload(4), Arg.iload(5), Arg.iload(6), Arg.iload(7)));
 
+        // 9b. ItemInWorldManager tryHarvestBlock (head veto returning false on cancel + tail scope exit)
+        // and Block harvestBlock (head veto suppressing vanilla drops when OUT_SUPPRESS_VANILLA_DROPS is set).
+        list.add(headVeto(
+            "iiwm.tryHarvestBlock.head", MC_ITEM_IN_WORLD_MANAGER, "tryHarvestBlock", "(III)Z",
+            false, false, false,
+            "onTryHarvestBlock17Head", "(Ljava/lang/Object;III)Z",
+            Arg.ALOAD_0, Arg.ILOAD_1, Arg.ILOAD_2, Arg.ILOAD_3));
+        list.add(tail(
+            "iiwm.tryHarvestBlock.tail", MC_ITEM_IN_WORLD_MANAGER, "tryHarvestBlock", "(III)Z",
+            false, false,
+            "onTryHarvestBlock17Tail", "()V"));
+        list.add(headVeto(
+            "block.harvestBlock.suppress", MC_BLOCK, "harvestBlock",
+            "(Lnet/minecraft/world/World;Lnet/minecraft/entity/player/EntityPlayer;IIII)V",
+            false, false, false,
+            "shouldSuppressBlockDrops17", "(Ljava/lang/Object;III)Z",
+            Arg.ALOAD_1, Arg.ILOAD_3, Arg.iload(4), Arg.iload(5)));
+
         // 10. CommandHandler executeCommand (head veto returning 1 when handled to suppress
         // CommandNotFoundException).
         list.add(headVeto(
