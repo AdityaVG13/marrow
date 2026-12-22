@@ -123,6 +123,16 @@ pub const FAST_MAT_TINTED: u8 = 1u8 << 4u8
 /// `FastTerrainVertex.material_bits` bit 5: smooth ambient occlusion enabled.
 pub const FAST_MAT_AO: u8 = 1u8 << 5u8
 
+/// `FastTerrainVertex.material_bits` bit 6: `pos_x`, `pos_y`, and `pos_z` use the biased
+/// `[-8, +24)`-block `TerrainVertex20` encoding (`(blocks + 8) * 2048`) instead of `[0, 16]`.
+pub const FAST_MAT_POS_BIASED: u8 = 1u8 << 6u8
+
+/// Minimum section-local coordinate (`-8.0` blocks) for `FAST_MAT_POS_BIASED` vertices.
+pub const FAST_POS_BIASED_ORIGIN: f64 = -8.0f64
+
+/// Fixed-point position scale (`2048.0` units per block) for `FAST_MAT_POS_BIASED` vertices.
+pub const FAST_POS_BIASED_SCALE: f64 = 2048.0f64
+
 /// 36-bit CaveGraph visibility mask with all `6 x 6` ordered face pairs visible.
 pub const CAVE_VIS_ALL: u64 = 0x0000_000F_FFFF_FFFFu64
 
@@ -183,6 +193,20 @@ pub fn fast_pos_from_sub(sub: u32) -> u16 {
 /// normalized `u16` (`0..=65535`).
 pub fn fast_pos_from_block(block: u32) -> u16 {
     fast_pos_from_sub(std.num.min<u32>(block, SECTION_SIZE) * FM_SUB_PER_BLOCK)
+}
+
+/// Encodes a section-local coordinate in blocks into biased `u16` (`(blocks + 8) * 2048`),
+/// spanning `[-8.0, +24.0)` blocks to match `TerrainVertex20` and clamping `NaN` or
+/// out-of-range values to `[0, 65535]`.
+pub fn fast_pos_from_biased(blocks: f64) -> u16 {
+    let scaled: f64 = (blocks - FAST_POS_BIASED_ORIGIN) * FAST_POS_BIASED_SCALE
+    if !(scaled > 0.0f64) {
+        return 0u16
+    }
+    if scaled >= 65535.0f64 {
+        return 65535u16
+    }
+    std.num.min<u32>((scaled + 0.5f64).to_u32(), 65535u32).to_u16()
 }
 
 /// Maps corner ambient occlusion level (`0..=3`, clamped) to exact per-mille brightness
@@ -625,11 +649,11 @@ priv fn fm_lookup_app(entries: [BlockAppearance], block_id: u16) -> BlockAppeara
 /// `18` `material_bits`, `19` `facing` (`0..=5` cardinal, or `6` unassigned).
 @derive(Copy, Eq)
 pub struct FastTerrainVertex {
-    /// Section-local X coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    /// Section-local X coordinate (`0..=65535` over `[0, 16]` blocks, or biased `[-8, +24)` when `FAST_MAT_POS_BIASED` is set).
     pub pos_x: u16,
-    /// Section-local Y coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    /// Section-local Y coordinate (`0..=65535` over `[0, 16]` blocks, or biased `[-8, +24)` when `FAST_MAT_POS_BIASED` is set).
     pub pos_y: u16,
-    /// Section-local Z coordinate encoded in `0..=65535` over `[0, 16]` blocks.
+    /// Section-local Z coordinate (`0..=65535` over `[0, 16]` blocks, or biased `[-8, +24)` when `FAST_MAT_POS_BIASED` is set).
     pub pos_z: u16,
     /// Caller-supplied chunk or section ID (or zero padding).
     pub pad_or_chunk_id: u16,
@@ -643,7 +667,7 @@ pub struct FastTerrainVertex {
     pub light_block: u8,
     /// Smooth 4-neighbor sky light in vanilla `0..=240` scale (`sum4 * 4`).
     pub light_sky: u8,
-    /// Packed `FAST_MAT_*` bits (pass `0..1`, emissive, fluid, tinted, AO).
+    /// Packed `FAST_MAT_*` bits (pass `0..1`, emissive, fluid, tinted, AO, biased position).
     pub material_bits: u8,
     /// Canonical outward face index (`FACE_DOWN..FACE_EAST`, `0..=5`, or `FAST_BUCKET_UNASSIGNED = 6`).
     pub facing: u8,
@@ -912,6 +936,26 @@ priv fn fm_same_fluid(entries: [BlockAppearance], nid: u16, self_id: u16, self_f
     } else {
         0u8
     }
+}
+
+priv fn fm_fluid_cull_family(app: BlockAppearance) -> u16 {
+    if app.fluid_height > 0u8 { app.fluid_family_id } else { 0u16 }
+}
+
+priv fn fm_cube_face_culled(
+    entries: [BlockAppearance],
+    self_id: u16,
+    self_flags: u8,
+    self_fluid_family: u16,
+    nb_id: u16,
+    nb_flags: u8,
+) -> bool {
+    if fm_face_culled(self_id, self_flags, nb_id, nb_flags) {
+        return true
+    }
+    (self_flags & VOXEL_FLAG_CULL_SELF) != 0u8
+        && self_fluid_family != 0u16
+        && fm_same_fluid(entries, nb_id, self_id, self_fluid_family) > 0u8
 }
 
 priv fn fm_fluid_corner_height(
@@ -1184,24 +1228,25 @@ priv fn fm_count_cube_voxel(
     sf: u8,
     mut counts: [u32; 28],
 ) {
-    let pass: u8 = fm_lookup_app(entries, sid).render_pass
-    let base_b: u64 = fast_bucket_index(pass, 0u8)
-    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
+    let app: BlockAppearance = fm_lookup_app(entries, sid)
+    let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
+    let fluid_fam: u16 = if (sf & VOXEL_FLAG_CULL_SELF) != 0u8 { fm_fluid_cull_family(app) } else { 0u16 }
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
         counts[base_b + 0u64] += 1u32
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
         counts[base_b + 1u64] += 1u32
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
         counts[base_b + 2u64] += 1u32
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
         counts[base_b + 3u64] += 1u32
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
         counts[base_b + 4u64] += 1u32
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
         counts[base_b + 5u64] += 1u32
     }
 }
@@ -1348,12 +1393,17 @@ priv fn fm_emit_cube_voxel(
     chunk_id: u16,
     mut scratch: MesherScratch,
 ) {
-    let c_down: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y])
-    let c_up: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y])
-    let c_north: bool = fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z])
-    let c_south: bool = fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z])
-    let c_west: bool = fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64])
-    let c_east: bool = fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64])
+    let fluid_fam: u16 = if (sf & VOXEL_FLAG_CULL_SELF) != 0u8 {
+        fm_fluid_cull_family(fm_lookup_app(entries, sid))
+    } else {
+        0u16
+    }
+    let c_down: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y])
+    let c_up: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y])
+    let c_north: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z])
+    let c_south: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z])
+    let c_west: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - 1u64], sec.flags[cur - 1u64])
+    let c_east: bool = fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + 1u64], sec.flags[cur + 1u64])
     if c_down && c_up && c_north && c_south && c_west && c_east {
         scratch.culled_faces += 6u32
         return
@@ -1643,44 +1693,45 @@ priv fn fm_count_cube_voxel_bounded(
     mut counts: [u64; 28],
     mut total: u64,
 ) -> bool {
-    let pass: u8 = fm_lookup_app(entries, sid).render_pass
-    let base_b: u64 = fast_bucket_index(pass, 0u8)
-    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
+    let app: BlockAppearance = fm_lookup_app(entries, sid)
+    let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
+    let fluid_fam: u16 = if (sf & VOXEL_FLAG_CULL_SELF) != 0u8 { fm_fluid_cull_family(app) } else { 0u16 }
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Y], sec.flags[cur - FM_STRIDE_Y]) {
         if total >= max_quads {
             return false
         }
         counts[base_b + 0u64] += 1u64
         total += 1u64
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Y], sec.flags[cur + FM_STRIDE_Y]) {
         if total >= max_quads {
             return false
         }
         counts[base_b + 1u64] += 1u64
         total += 1u64
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - FM_STRIDE_Z], sec.flags[cur - FM_STRIDE_Z]) {
         if total >= max_quads {
             return false
         }
         counts[base_b + 2u64] += 1u64
         total += 1u64
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + FM_STRIDE_Z], sec.flags[cur + FM_STRIDE_Z]) {
         if total >= max_quads {
             return false
         }
         counts[base_b + 3u64] += 1u64
         total += 1u64
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur - 1u64], sec.flags[cur - 1u64]) {
         if total >= max_quads {
             return false
         }
         counts[base_b + 4u64] += 1u64
         total += 1u64
     }
-    if !fm_face_culled(sid, sf, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
+    if !fm_cube_face_culled(entries, sid, sf, fluid_fam, sec.block_id[cur + 1u64], sec.flags[cur + 1u64]) {
         if total >= max_quads {
             return false
         }

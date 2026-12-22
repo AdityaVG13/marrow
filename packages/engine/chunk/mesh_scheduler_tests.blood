@@ -876,3 +876,62 @@ test "unpack_section_mc17 and mc21 reject edge bpe, palette_len, sky light, and 
     assert sec.get_block_id(2i32, 0i32, 0i32) == 0u16
     assert sec.non_air_count == 1u16
 }
+
+test "MeshScheduler skips saturated keys and keeps oldest in-flight generation tracked" {
+    let sched: MeshScheduler = MeshScheduler.new(16u64)
+    let k: SectionKey = SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_imm_far: SectionKey = SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let k_async: SectionKey = SectionKey.new(0i32, 5i32, 0i32, 0i32)
+    let out: [MeshJob; 4] = [MeshJob.empty(); 4]
+
+    // Dispatch four generations of k without completing any, filling its in-flight table.
+    let g1: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32 && out[0u64].generation == g1
+    let g2: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32 && out[0u64].generation == g2
+    let g3: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32 && out[0u64].generation == g3
+    let g4: u64 = mark_dirty_async(mut sched, k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32 && out[0u64].generation == g4
+    assert sched.stats.dispatched == 4u64
+    assert sched.is_in_flight(k)
+
+    // Fifth mark stays queued and is skipped without spinning or evicting g1.
+    let g5: u64 = mark_dirty_async(mut sched, k)
+    assert g5 > g4
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 0u32
+    assert sched.is_queued(k)
+    assert sched.generation_of(k) == g5
+    assert sched.stats.dispatched == 4u64
+    assert sched.is_in_flight(k)
+
+    // Promote saturated k to immediate lane and verify eligible immediate and async keys still pop.
+    let g6: u64 = mark_dirty_immediate(mut sched, k)
+    assert g6 > g5
+    assert sched.is_immediate_queued(k)
+    let g_if: u64 = mark_dirty_immediate(mut sched, k_imm_far)
+    let g_as: u64 = mark_dirty_async(mut sched, k_async)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 2u32
+    assert out[0u64].key == k_imm_far && out[0u64].generation == g_if
+    assert out[1u64].key == k_async && out[1u64].generation == g_as
+    assert sched.is_immediate_queued(k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 0u32
+
+    // Retiring g2 frees one slot so the coalesced latest generation g6 dispatches.
+    assert !commit_result(mut sched, k, g2, CAVE_VIS_ALL, 1u32)
+    assert sched.is_in_flight(k)
+    assert pop_next_batch(mut sched, 0i32, 0i32, 0i32, 4u32, mut out) == 1u32
+    assert out[0u64].key == k && out[0u64].generation == g6
+    assert !sched.is_queued(k)
+
+    // Retiring g3, g4, and committing g6 leaves g1 still tracked as in flight.
+    assert !commit_result(mut sched, k, g3, CAVE_VIS_ALL, 2u32)
+    assert !commit_result(mut sched, k, g4, CAVE_VIS_ALL, 3u32)
+    assert commit_result(mut sched, k, g6, CAVE_VIS_ALL, 25u32)
+    assert sched.quad_count_of(k) == 25u32
+    assert sched.is_in_flight(k)
+
+    // Completing g1 clears in_flight.
+    assert !commit_result(mut sched, k, g1, CAVE_VIS_ALL, 4u32)
+    assert !sched.is_in_flight(k)
+}

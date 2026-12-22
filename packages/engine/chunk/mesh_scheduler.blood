@@ -708,6 +708,8 @@ priv fn ms_copy_in_flight_gens(mut sched: MeshScheduler, dst: u64, src: u64) {
     }
 }
 
+/// Records an in-flight generation for `slot`. Callers must skip saturated slots
+/// (`in_flight_count >= MS_IN_FLIGHT_CAP`) before calling so active jobs are never evicted.
 priv fn ms_slot_record_dispatch(mut sched: MeshScheduler, slot: u64, gen: u64) {
     sched.entries[slot].in_flight = true
     sched.entries[slot].in_flight_gen = gen
@@ -1257,6 +1259,10 @@ priv fn ms_pop_lane(
         while qi < qlen {
             let slot_u32: u32 = if is_imm { sched.imm_queue[qi] } else { sched.async_queue[qi] }
             let entry: SchedSlot = sched.entries[slot_u32.to_u64()]
+            if entry.in_flight_count.to_u64() >= MS_IN_FLIGHT_CAP {
+                qi += 1u64
+                continue
+            }
             let in_fr: bool = if sched.has_frustum {
                 section_in_frustum(
                     sched.frustum,
@@ -1292,6 +1298,9 @@ priv fn ms_pop_lane(
             }
             qi += 1u64
         }
+        if found == 0u64 {
+            break
+        }
         let c: u64 = 0u64
         while c < found {
             let su: u64 = chosen_slots[c].to_u64()
@@ -1309,9 +1318,11 @@ priv fn ms_pop_lane(
 /// Pops up to `min(max_count, out.len())` highest-priority mesh jobs into `out` without
 /// allocating, returning the exact count written.
 ///
-/// Updates `sched`'s stored camera section to `(cam_sx, cam_sy, cam_sz)`. Always drains the
-/// immediate-edit lane completely before taking jobs from the async lane; within each lane,
-/// jobs are ordered by `(in_frustum_first, squared_dist_from_camera, generation)`.
+/// Updates `sched`'s stored camera section to `(cam_sx, cam_sy, cam_sz)`. Always drains eligible
+/// jobs from the immediate-edit lane before taking jobs from the async lane; within each lane,
+/// jobs are ordered by `(in_frustum_first, squared_dist_from_camera, generation)`. Sections with
+/// four tracked in-flight generations are skipped and keep their latest generation queued until
+/// an earlier dispatch retires.
 pub fn pop_next_batch(
     mut sched: MeshScheduler,
     cam_sx: i32,

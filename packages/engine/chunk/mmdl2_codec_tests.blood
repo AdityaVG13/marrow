@@ -650,26 +650,28 @@ test "emit_mmdl2_state_quads emits cross flower and culled slab under @budget(ma
     }
     assert fv0.facing == FAST_BUCKET_UNASSIGNED
     let (ox, oz): (f32, f32) = mmdl2_block_offset_xz(1i32, 64i32, -3i32, MMDL2_DEFAULT_MAX_H_OFFSET)
-    let exp_fx: u16 = ((4.0f64 + 0.15000000596f64 + ox.to_f64()) * (65535.0f64 / 16.0f64) + 0.5f64).to_u16()
-    let exp_fz: u16 = ((7.0f64 + 0.15000000596f64 + oz.to_f64()) * (65535.0f64 / 16.0f64) + 0.5f64).to_u16()
+    let exp_fx: u16 = fast_pos_from_biased(4.0f64 + 0.15000000596f64 + ox.to_f64())
+    let exp_fz: u16 = fast_pos_from_biased(7.0f64 + 0.15000000596f64 + oz.to_f64())
     assert mmdl2_t_abs_diff_u8(fv0.pos_x.to_u32(), exp_fx.to_u32()) <= 1u32
     assert mmdl2_t_abs_diff_u8(fv0.pos_z.to_u32(), exp_fz.to_u32()) <= 1u32
     assert fv0.pad_or_chunk_id == 9u16
     assert fv0.light_block == 48u8 && fv0.light_sky == 240u8
     assert (fv0.material_bits & FAST_MAT_PASS_MASK) == FAST_PASS_CUTOUT
     assert (fv0.material_bits & FAST_MAT_TINTED) != 0u8
+    assert (fv0.material_bits & FAST_MAT_POS_BIASED) != 0u8
     assert fv0.color_abgr8 == fast_modulate_color_abgr8(biome.grass_abgr8, baked_face_shade_permille(FACE_NORTH), 1000u32)
 
-    // Slab top quad (y = 1.5 -> matches fast_pos_from_sub(24), FACE_UP, constant tint).
+    // Slab top quad (y = 1.5 -> biased TerrainVertex20 encoding, FACE_UP, constant tint).
     let b_slab: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
     assert scratch.quad_counts[b_slab] == 1u32
     let .Some(sv0) = fast_vertex_decode_le(scratch.buckets[b_slab].view_of(), 0u64) else {
         assert false
         return
     }
-    assert sv0.pos_x == fast_pos_from_block(4u32)
-    assert sv0.pos_y == fast_pos_from_sub(24u32)
-    assert sv0.pos_z == fast_pos_from_block(7u32)
+    assert sv0.pos_x == fast_pos_from_biased(4.0f64)
+    assert sv0.pos_y == fast_pos_from_biased(1.5f64)
+    assert sv0.pos_z == fast_pos_from_biased(7.0f64)
+    assert (sv0.material_bits & FAST_MAT_POS_BIASED) != 0u8
     assert sv0.u == 100u16 && sv0.v == 200u16
     assert sv0.light_block == 80u8 && sv0.light_sky == 192u8
     assert sv0.color_abgr8 == 0xFF80A0C0u32
@@ -981,4 +983,94 @@ test "mmdl2 direct emitters bound candidate work and saturate culled_faces" {
     assert !scratch.overflowed && scratch.culled_faces == std.u32.MAX
     assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 1u32, sec, 2u32, 2u32, 2u32, 2i32, 2i32, 2i32, biome, 1u16, mut scratch) == 0u32
     assert !scratch.overflowed && scratch.culled_faces == std.u32.MAX
+}
+
+test "mmdl2 custom emission packs biased positions without flattening at section edges" {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    // Quad 0: unit XZ quad spanning local 0..1 at y = 0.5.
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 1.0f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 1.0f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 0.0f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    })
+    // Quad 1: overhanging model spanning local -0.5..1.5 to verify the upper section edge past 16.
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(-0.5f32, 0.5f32, -0.5f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(-0.5f32, 0.5f32, 1.5f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.5f32, 0.5f32, 1.5f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.5f32, 0.5f32, -0.5f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    })
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 0u8))
+    pack.variants.push(Mmdl2Variant.new(1u16, 1u32, 1u16, 0u8))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_CUTOUT, MMDL2_STATE_OFFSET_XZ, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(1u32, 1u16, FAST_PASS_CUTOUT, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else {
+        assert false
+        return
+    }
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(0i32, 0i32, 0i32, 1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, 0u8, TINT_WHITE)
+    sec.set(15i32, 0i32, 15i32, 2u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, 0u8, TINT_WHITE)
+    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor.white()
+
+    // At world (0, 0, 0), default XZ offset is (-0.25, -0.25), so local 0..1 must span -0.25..0.75.
+    let (ox0, oz0): (f32, f32) = mmdl2_block_offset_xz(0i32, 0i32, 0i32, MMDL2_DEFAULT_MAX_H_OFFSET)
+    assert ox0 == -0.25f32 && oz0 == -0.25f32
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(8u64)
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch) == 1u32
+    let b: u64 = fast_bucket_index(FAST_PASS_CUTOUT, FACE_UP)
+    let bv: [u8] = scratch.buckets[b].view_of()
+    let .Some(v0) = fast_vertex_decode_le(bv, 0u64) else { assert false; return }
+    let .Some(v2) = fast_vertex_decode_le(bv, 40u64) else { assert false; return }
+    assert (v0.material_bits & FAST_MAT_POS_BIASED) != 0u8
+    assert (v2.material_bits & FAST_MAT_POS_BIASED) != 0u8
+    assert v0.pos_x == 15_872u16 && v0.pos_z == 15_872u16
+    assert v2.pos_x == 17_920u16 && v2.pos_z == 17_920u16
+    assert v2.pos_x - v0.pos_x == 2_048u16
+    assert v0.pos_y == 17_408u16
+
+    // Raw emission matches unpacked emission byte-for-byte.
+    let raw_scratch: MesherScratch = MesherScratch.with_quad_capacity(8u64)
+    assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut raw_scratch) == 1u32
+    assert std.bytes.eq(bv, raw_scratch.buckets[b].view_of())
+
+    // Upper section boundary (15 + 1.5 = 16.5) is preserved without clamping at 16.0 (49152).
+    scratch.clear()
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 15u32, 0u32, 15u32, 15i32, 0i32, 15i32, biome, 1u16, mut scratch) == 1u32
+    let hi_v: [u8] = scratch.buckets[b].view_of()
+    let .Some(h0) = fast_vertex_decode_le(hi_v, 0u64) else { assert false; return }
+    let .Some(h2) = fast_vertex_decode_le(hi_v, 40u64) else { assert false; return }
+    assert h0.pos_x == fast_pos_from_biased(14.5f64)
+    assert h2.pos_x == fast_pos_from_biased(16.5f64)
+    assert h2.pos_x - h0.pos_x == 4_096u16
+    assert (h2.material_bits & FAST_MAT_POS_BIASED) != 0u8
+
+    // Clamping bounds at [-8.0, +24.0) and NaN.
+    assert fast_pos_from_biased(-8.0f64) == 0u16
+    assert fast_pos_from_biased(-100.0f64) == 0u16
+    assert fast_pos_from_biased(0.0f64) == 16_384u16
+    assert fast_pos_from_biased(16.0f64) == 49_152u16
+    assert fast_pos_from_biased(24.0f64) == 65_535u16
+    assert fast_pos_from_biased(0.0f64 / 0.0f64) == 0u16
 }

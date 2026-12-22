@@ -852,3 +852,82 @@ test "properties env normalizes bufferFlip and alphaTest false with builtin macr
         .Err(_) => assert false,
     }
 }
+
+test "properties conditionals resolve macro aliases bounded by depth while keeping defined literal" {
+    let env: Map<str, str> = Map.new<str, str>()
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#define HIGH 2\n")
+    sb.push_str("#define LEVEL HIGH\n")
+    sb.push_str("#define CHAIN LEVEL\n")
+    sb.push_str("#define PADDED   HIGH  \n")
+    sb.push_str("#define DANGLE MISSING_SYM\n")
+    sb.push_str("#define DISABLED_TARGET 9\n")
+    sb.push_str("#define DISABLED_ALIAS DISABLED_TARGET\n")
+    sb.push_str("#undef DISABLED_TARGET\n")
+    sb.push_str("#define SELF SELF\n")
+    sb.push_str("#define CYC_A CYC_B\n")
+    sb.push_str("#define CYC_B CYC_A\n")
+    sb.push_str("#if LEVEL == 2\n")
+    sb.push_str("alphaTest.gbuffers_terrain = GREATER 0.1\n")
+    sb.push_str("#else\n")
+    sb.push_str("alphaTest.gbuffers_terrain = GREATER 0.9\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#if CHAIN == 2 && PADDED == 2\n")
+    sb.push_str("picked.chain = ok\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#if defined(DANGLE) && !defined(MISSING_SYM) && DANGLE == 0\n")
+    sb.push_str("picked.defined = literal\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#if defined(DISABLED_ALIAS) && !defined(DISABLED_TARGET) && DISABLED_ALIAS == 0\n")
+    sb.push_str("picked.undef = zero\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#if SELF == 0 && CYC_A == 0 && CYC_B == 0\n")
+    sb.push_str("picked.cycle = zero\n")
+    sb.push_str("#elif 1\n")
+    sb.push_str("picked.cycle = wrong\n")
+    sb.push_str("#endif\n")
+    sb.push_str("#if 0\n")
+    sb.push_str("picked.elif = no\n")
+    sb.push_str("#elif LEVEL == 2\n")
+    sb.push_str("picked.elif = yes\n")
+    sb.push_str("#endif\n")
+    match preprocess_properties_conditionals(bytes_buf_to_str(sb), env) {
+        .Ok(out) => {
+            assert out.contains("alphaTest.gbuffers_terrain = GREATER 0.1")
+            assert !out.contains("GREATER 0.9")
+            assert out.contains("picked.chain = ok")
+            assert out.contains("picked.defined = literal")
+            assert out.contains("picked.undef = zero")
+            assert out.contains("picked.cycle = zero")
+            assert !out.contains("picked.cycle = wrong")
+            assert out.contains("picked.elif = yes")
+            assert !out.contains("picked.elif = no")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Direct expression evaluation with boolean, float, and depth-bound alias chains.
+    let aenv: Map<str, str> = Map.new<str, str>()
+    aenv.insert("B_TRUE", "true")
+    aenv.insert("B_ALIAS", "B_TRUE")
+    aenv.insert("F_VAL", "1.5f")
+    aenv.insert("F_ALIAS", "F_VAL")
+    aenv.insert("NEG_VAL", "-4")
+    aenv.insert("NEG_ALIAS", "NEG_VAL")
+    assert eval_prop_expr("B_ALIAS && F_ALIAS == 1.5 && NEG_ALIAS == -4", aenv) == .Ok(true)
+
+    // Chain of exactly MAX_PROP_MACRO_DEPTH (16) lookups resolves; 17 lookups stop at 0.
+    let denv: Map<str, str> = Map.new<str, str>()
+    let i: u32 = 0u32
+    while i + 1u32 < MAX_PROP_MACRO_DEPTH {
+        let next_i: u32 = i + 1u32
+        denv.insert("M_${i}", "M_${next_i}")
+        i += 1u32
+    }
+    let last_i: u32 = MAX_PROP_MACRO_DEPTH - 1u32
+    denv.insert("M_${last_i}", "42")
+    denv.insert("M_OVER", "M_0")
+    assert eval_prop_expr_i64("M_0", denv) == .Ok(42i64)
+    assert eval_prop_expr_i64("M_OVER", denv) == .Ok(0i64)
+    assert eval_prop_expr("defined M_OVER", denv) == .Ok(true)
+}

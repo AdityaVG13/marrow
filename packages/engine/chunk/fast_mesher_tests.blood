@@ -589,18 +589,30 @@ test "fast_mesher passes, biome tint mask, emissive, custom skip, and sloped flu
     sec.clear()
     sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
     sec.set(4i32, 1i32, 3i32, FMT_WATER_FLOW, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
-    let _: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    let w_quads: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    assert w_quads == 10u32
+    assert scratch.quad_counts[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_UP)] == 2u32
+    assert scratch.quad_counts[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_EAST)] == 1u32
+    assert scratch.quad_counts[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_WEST)] == 1u32
     let w_up: [u8] = scratch.buckets[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_UP)].view_of()
     let w0: FastTerrainVertex = fmt_decode_vert(w_up, 0u64) // (3, y, 3)
     let w2: FastTerrainVertex = fmt_decode_vert(w_up, 2u64) // (4, y, 4)
+    let w3: FastTerrainVertex = fmt_decode_vert(w_up, 3u64) // (4, y, 3)
     assert w0.pos_y == fast_pos_from_sub(16u32 + 14u32)
     assert w2.pos_y == fast_pos_from_sub(16u32 + 12u32)
+    assert w3.pos_y == fast_pos_from_sub(16u32 + 12u32)
     assert (w0.material_bits & FAST_MAT_FLUID) != 0u8
+    let wf0: FastTerrainVertex = fmt_decode_vert(w_up, 4u64) // flowing shared corner (4, y, 3)
+    let wf1: FastTerrainVertex = fmt_decode_vert(w_up, 5u64) // flowing shared corner (4, y, 4)
     let wf2: FastTerrainVertex = fmt_decode_vert(w_up, 6u64) // flowing block far corner (5, y, 4)
+    assert wf0.pos_y == fast_pos_from_sub(16u32 + 12u32)
+    assert wf1.pos_y == fast_pos_from_sub(16u32 + 12u32)
     assert wf2.pos_y == fast_pos_from_sub(16u32 + 10u32)
+    // Only the outer east face of the flowing block at x=5 remains after internal wall culling.
     let w_east: [u8] = scratch.buckets[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_EAST)].view_of()
-    let we_top: FastTerrainVertex = fmt_decode_vert(w_east, 1u64) // shared edge top on x=4
-    assert we_top.pos_y == fast_pos_from_sub(16u32 + 12u32)
+    let we_top: FastTerrainVertex = fmt_decode_vert(w_east, 1u64)
+    assert we_top.pos_x == fast_pos_from_block(5u32)
+    assert we_top.pos_y == fast_pos_from_sub(16u32 + 10u32)
 
     // Submerged fluid beneath same fluid reaches full height 16/16.
     sec.set(3i32, 2i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
@@ -838,14 +850,7 @@ priv fn fmt_m2_abs_diff_u32(a: u32, b: u32) -> u32 {
 
 priv fn fmt_m2_expected_pos(block_coord: u32, local_blocks: f32, offset: f32) -> u16 {
     let blocks: f64 = block_coord.to_f64() + local_blocks.to_f64() + offset.to_f64()
-    let scaled: f64 = blocks * (65535.0f64 / 16.0f64)
-    if !(scaled > 0.0f64) {
-        return 0u16
-    }
-    if scaled >= 65535.0f64 {
-        return 65535u16
-    }
-    std.num.min<u32>((scaled + 0.5f64).to_u32(), 65535u32).to_u16()
+    fast_pos_from_biased(blocks)
 }
 
 priv fn fmt_m2_box_quads(
@@ -1285,6 +1290,8 @@ test "mesh_section_fast_with_mmdl2 flower XZ offset at (1,64,1) vs (-5,64,3) and
 
     let va: FastTerrainVertex = fmt_decode_vert(scratch_a.buckets[fl_bucket].view_of(), 0u64)
     let vb: FastTerrainVertex = fmt_decode_vert(scratch_b.buckets[fl_bucket].view_of(), 0u64)
+    assert (va.material_bits & FAST_MAT_POS_BIASED) != 0u8
+    assert (vb.material_bits & FAST_MAT_POS_BIASED) != 0u8
     assert va.pos_x != vb.pos_x
     assert va.pos_z != vb.pos_z
 
@@ -1827,4 +1834,68 @@ test "mesh_section_fast_with_mmdl2 rejects fully culled multipart work overflow"
     empty_v_sec.set(2i32, 2i32, 2i32, 1u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
     assert !fm_count_bucket_quads_with_mmdl2(empty_v_sec, tbl, empty_v_pack, 0i32, 0i32, 0i32, 0u64, 63u64, mut counts)
     assert fm_count_bucket_quads_with_mmdl2(empty_v_sec, tbl, empty_v_pack, 0i32, 0i32, 0i32, 0u64, 64u64, mut counts)
+}
+
+test "fast_mesher culls internal faces across same fluid family in both counters and emission" {
+    let tbl: BlockModelTable = fmt_make_table()
+    // Block 12: non-fluid translucent block sharing fluid_family_id 1 must NOT cull water.
+    // Block 13: fluid family 2 (lava-like); blocks 14 and 15: default family 0 distinct fluids.
+    tbl.set(12u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 0u8).with_fluid_family(1u16))
+    tbl.set(13u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 15u8, 14u8).with_fluid_family(2u16))
+    tbl.set(14u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 14u8))
+    tbl.set(15u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 10u8))
+
+    let pack: Mmdl2Pack = fmt_m2_make_pack()
+    let bg: [u32; 256] = [TINT_WHITE; 256]
+    let bf: [u32; 256] = [TINT_WHITE; 256]
+    let bw: [u32; 256] = [TINT_WHITE; 256]
+    let scratch: MesherScratch = MesherScratch.new()
+
+    // Adjacent source and flowing water (same nonzero family 1): 10 quads in both fast and hybrid paths.
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, FMT_WATER_FLOW, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    let c_fast: [u32; 28] = fm_count_bucket_quads(sec, tbl)
+    assert c_fast[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_EAST)] == 1u32
+    assert c_fast[fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_WEST)] == 1u32
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 10u32
+    let c_hyb: [u64; 28] = [0u64; 28]
+    assert !fm_count_bucket_quads_with_mmdl2(sec, tbl, pack, 0i32, 0i32, 0i32, 9u64, FAST_MAX_SECTION_CANDIDATE_QUADS, mut c_hyb)
+    assert fm_count_bucket_quads_with_mmdl2(sec, tbl, pack, 0i32, 0i32, 0i32, 10u64, FAST_MAX_SECTION_CANDIDATE_QUADS, mut c_hyb)
+    assert try_mesh_section_fast_with_mmdl2_with_budget(mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 0u16, 10u64) == .Some(10u32)
+
+    // Vertically stacked source and flowing water also cull their shared horizontal face (10 quads).
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(3i32, 2i32, 3i32, FMT_WATER_FLOW, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 10u32
+    assert try_mesh_section_fast_with_mmdl2_with_budget(mut scratch, sec, tbl, pack, bg, bf, bw, 0i32, 0i32, 0i32, 0u16, 10u64) == .Some(10u32)
+
+    // Halo neighbor with same fluid family culls the section-boundary face (5 quads).
+    sec.clear()
+    sec.set(15i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(16i32, 1i32, 3i32, FMT_WATER_FLOW, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 5u32
+
+    // Different fluid family (1 vs 2), family 0 distinct fluids, and non-fluid sharing family 1 keep 12 quads.
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, 13u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
+
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, 14u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, 15u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
+
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, 12u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
+
+    // Without VOXEL_FLAG_CULL_SELF, adjacent same-family fluids retain all 12 quads.
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, VOXEL_FLAG_NON_AIR | VOXEL_FLAG_TRANSLUCENT, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, FMT_WATER_FLOW, VOXEL_FLAG_NON_AIR | VOXEL_FLAG_TRANSLUCENT, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
 }
