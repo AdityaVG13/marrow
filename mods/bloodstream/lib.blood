@@ -116,6 +116,12 @@ pub struct BloodstreamState {
     pub dirty_config: bool
     /// `true` when the host reports `wire.HOST_FLAG_SPLASH_DONE` (splash overlay dismissed).
     pub splash_done: bool
+    /// Discovered OptiFine/Iris `.zip` shaderpacks compiled alongside the 30 built-in presets.
+    pub zip_packs: Vec<ZipPackMeta>
+    /// Index into `zip_packs` for the currently active `.zip` shaderpack, or `.None`.
+    pub active_zip_pack: Option<u32>
+    /// Index into `zip_packs` for the last user-committed `.zip` shaderpack, or `.None`.
+    pub committed_zip_pack: Option<u32>
     priv prev_pack: u32
     priv trans_progress: f32
     priv pending_gpu_retarget: bool
@@ -165,6 +171,9 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         ubo_buf: [0u8; 1792],
         dirty_config: false,
         splash_done: false,
+        zip_packs: Vec.new<ZipPackMeta>(),
+        active_zip_pack: .None,
+        committed_zip_pack: .None,
         prev_pack: 0u32,
         trans_progress: 1.0f32,
         pending_gpu_retarget: false,
@@ -201,11 +210,13 @@ pub fn transition_mode_name(mode: u8) -> str {
 pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, instant: bool) {
     let target: u32 = clamp_pack_idx(idx)
     if commit {
-        if st.committed_pack != target {
+        if st.committed_pack != target || st.committed_zip_pack.is_some() {
             st.dirty_config = true
         }
         st.committed_pack = target
+        st.committed_zip_pack = .None
     }
+    st.active_zip_pack = .None
     if target == st.active_pack {
         return
     }
@@ -245,11 +256,13 @@ pub fn select_pack(
 ) needs { sys.SysC } {
     let target: u32 = clamp_pack_idx(idx)
     if commit {
-        if st.committed_pack != target {
+        if st.committed_pack != target || st.committed_zip_pack.is_some() {
             st.dirty_config = true
         }
         st.committed_pack = target
+        st.committed_zip_pack = .None
     }
+    st.active_zip_pack = .None
     if target == st.active_pack {
         return
     }
@@ -634,7 +647,11 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
     st.hover_pack = -1i32
     st.hover_dwell_sec = 0.0f32
     st.last_hover_preview = -1i32
-    if st.active_pack != st.committed_pack {
+    if st.committed_zip_pack is .Some(zidx) {
+        if st.active_zip_pack != .Some(zidx) {
+            let _: bool = select_zip_pack(mut st, zidx, false)
+        }
+    } else if st.active_pack != st.committed_pack || st.active_zip_pack.is_some() {
         select_pack_logical(mut st, st.committed_pack, false, false)
     }
 }
@@ -681,6 +698,12 @@ priv fn upload_capture_ubo(
     st.trans_progress = saved_prog
 }
 
+/// Returns `true` when `on_world_post` skips post-processing because preset `0`
+/// (`Off`) is active with no in-flight transition sweep.
+pub fn should_skip_world_post(st: BloodstreamState) -> bool {
+    st.active_pack == 0u32 && !st.transition.active
+}
+
 /// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
 /// mid-sweep retarget, steps the active transition, packs and uploads `BloodUbo`, and
 /// calls `gpu.run_tier_a_composite`. Skips cleanly when preset `0` (`Off`) is idle.
@@ -710,7 +733,7 @@ pub fn on_world_post(
         }
     }
 
-    if st.active_pack == 0u32 && !st.transition.active {
+    if should_skip_world_post(st) {
         st.trans_needs_capture = false
         return g.last_gpu_ns
     }
@@ -875,15 +898,27 @@ priv fn persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
     marrow.Host.set_cfg("bloodstream.knob.${name}", std.text.from_utf8_lossy(b.view_of()))
 }
 
-priv fn preset_status_text(active_pack: u32, query_empty: bool, match_count: i32) -> str {
+priv fn preset_status_text(active_pack: u32, zip_count: u32, query_empty: bool, match_count: i32) -> str {
     if query_empty {
-        if active_pack == 0u32 {
-            "Off + 30 presets · native LDR"
+        if zip_count == 0u32 {
+            if active_pack == 0u32 {
+                "Off + 30 presets · native LDR"
+            } else {
+                "30 presets · ${pack_group(active_pack)}"
+            }
+        } else if active_pack == 0u32 {
+            "Off + 30 presets + ${zip_count} zip"
         } else {
-            "30 presets · ${pack_group(active_pack)}"
+            "30 presets + ${zip_count} zip · ${pack_group(active_pack)}"
         }
     } else {
-        let noun: str = if match_count == 1i32 { "preset" } else { "presets" }
+        let noun: str = if zip_count == 0u32 {
+            if match_count == 1i32 { "preset" } else { "presets" }
+        } else if match_count == 1i32 {
+            "pack"
+        } else {
+            "packs"
+        }
         let suffix: str = if active_pack == 0u32 { "native LDR" } else { pack_group(active_pack) }
         "${match_count} ${noun} · ${suffix}"
     }
@@ -903,16 +938,9 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let query: str = st.search.trim()
     y += 30.0f32
 
-    let matches: [u32; 31] = [0u32; 31]
-    let match_count: i32 = 0i32
-    let i: u32 = 0u32
-    while i < PACK_COUNT {
-        if contains_icase(pack_name(i), query) || contains_icase(pack_id(i), query) || contains_icase(pack_group(i), query) {
-            matches[match_count.to_u64()] = i
-            match_count += 1i32
-        }
-        i += 1u32
-    }
+    let matches: Vec<u32> = collect_matching_packs(st, query)
+    let match_count: i32 = matches.len().to_i32()
+    let zip_count: u32 = zip_pack_count(st)
 
     let scroll: f32 = marrow.Host.scroll()
     if scroll > 0.01f32 {
@@ -940,63 +968,59 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     let r: i32 = 0i32
     while r < visible {
-        let pidx: u32 = matches[(st.scroll_offset + r).to_u64()]
+        let entry_idx: u32 = matches[(st.scroll_offset + r).to_u64()]
         let row_rect: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 2.0f32)
-        if pt_in_rect(mx, my, row_rect) {
-            hovered_idx = pidx.to_i32()
-        }
-        let is_committed: bool = pidx == st.committed_pack
-        let is_active: bool = pidx == st.active_pack
-        let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
-        let label: str = "${prefix}${pack_name(pidx)}"
-        let slug: str = pack_id(pidx)
-        if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
-            select_pack_logical(mut st, pidx, true, false)
-            persist_pack_cfg(pidx, st.transition_mode == TRANS_INSTANT)
-            st.hover_pack = pidx.to_i32()
-            st.hover_dwell_sec = 0.0f32
-            st.last_hover_preview = pidx.to_i32()
-            clicked_any = true
+        if entry_idx < PACK_COUNT {
+            if pt_in_rect(mx, my, row_rect) {
+                hovered_idx = entry_idx.to_i32()
+            }
+            let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
+            let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
+            let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
+            let label: str = "${prefix}${pack_name(entry_idx)}"
+            let slug: str = pack_id(entry_idx)
+            if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
+                select_pack_logical(mut st, entry_idx, true, false)
+                persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
+                st.hover_pack = entry_idx.to_i32()
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = entry_idx.to_i32()
+                clicked_any = true
+            }
+        } else {
+            let zidx: u32 = entry_idx - PACK_COUNT
+            let is_committed: bool = st.committed_zip_pack == .Some(zidx)
+            let is_active: bool = st.active_zip_pack == .Some(zidx)
+            let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
+            let zname: str = st.zip_packs[zidx.to_u64()].name.clone()
+            let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
+            if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}${zname} [ZIP]", row_rect) {
+                let _: bool = select_zip_pack(mut st, zidx, true)
+                st.hover_pack = -1i32
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = -1i32
+                clicked_any = true
+            }
         }
         y += ui.ROW_H
         r += 1i32
     }
 
     if visible == 0i32 {
-        marrow.Ui.text("bloodstream.packs.empty", "No matching presets", x, y + 6.0f32, ui.COLOR_TEXT_MUTED)
+        let empty_msg: str = if zip_count == 0u32 { "No matching presets" } else { "No matching packs" }
+        marrow.Ui.text("bloodstream.packs.empty", empty_msg, x, y + 6.0f32, ui.COLOR_TEXT_MUTED)
         y += ui.ROW_H
     }
 
-    if st.hover_preview && !clicked_any {
-        let dt: f32 = marrow.Host.dt()
-        let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
-        if hovered_idx >= 0i32 {
-            if hovered_idx == st.hover_pack {
-                st.hover_dwell_sec += step_dt
-            } else {
-                st.hover_pack = hovered_idx
-                st.hover_dwell_sec = step_dt
-            }
-            if st.hover_dwell_sec >= HOVER_DWELL_SEC && hovered_idx != st.last_hover_preview {
-                let target: u32 = hovered_idx.to_u32()
-                st.last_hover_preview = hovered_idx
-                if target != st.active_pack {
-                    select_pack_logical(mut st, target, false, false)
-                    persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
-                }
-            }
-        } else {
-            st.hover_pack = -1i32
-            st.hover_dwell_sec = 0.0f32
-            st.last_hover_preview = -1i32
-        }
-    }
+    step_hover_dwell(mut st, hovered_idx, clicked_any)
 
     let status_y: f32 = y + 4.0f32
-    if st.active_pack != st.committed_pack {
+    if st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+        marrow.Ui.text("bloodstream.packs.status", zip_pack_status_text(st.zip_packs[zidx.to_u64()]), x, status_y, ui.COLOR_TEXT_SEC)
+    } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         marrow.Ui.text("bloodstream.packs.status", "Preview: ${pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
     } else {
-        marrow.Ui.text("bloodstream.packs.status", preset_status_text(st.active_pack, query.is_empty(), match_count), x, status_y, ui.COLOR_TEXT_SEC)
+        marrow.Ui.text("bloodstream.packs.status", preset_status_text(st.active_pack, zip_count, query.is_empty(), match_count), x, status_y, ui.COLOR_TEXT_SEC)
     }
 }
 
@@ -1212,7 +1236,7 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
         if st.hover_dwell_sec >= HOVER_DWELL_SEC && hovered_idx != st.last_hover_preview {
             let target: u32 = hovered_idx.to_u32()
             st.last_hover_preview = hovered_idx
-            if target != st.active_pack {
+            if target != st.active_pack || st.active_zip_pack.is_some() {
                 select_pack_logical(mut st, target, false, false)
                 persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
             }
@@ -1299,16 +1323,9 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
     let query: str = st.search.trim()
 
-    let matches: [u32; 31] = [0u32; 31]
-    let match_count: i32 = 0i32
-    let i: u32 = 0u32
-    while i < PACK_COUNT {
-        if contains_icase(pack_name(i), query) || contains_icase(pack_id(i), query) || contains_icase(pack_group(i), query) {
-            matches[match_count.to_u64()] = i
-            match_count += 1i32
-        }
-        i += 1u32
-    }
+    let matches: Vec<u32> = collect_matching_packs(st, query)
+    let match_count: i32 = matches.len().to_i32()
+    let zip_count: u32 = zip_pack_count(st)
 
     let well_y: f32 = y + search_h + search_gap
     let chrome_h: f32 = search_h + search_gap + footer_h + footer_gap
@@ -1331,7 +1348,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let row_w: f32 = if sb_x > row_x + s { sb_x - row_x - s } else { 0.0f32 }
     let row_h: f32 = 13.0f32 * s
     let cap_raw: i32 = if row_h > 0.0f32 { std.f32.floor(inner_h / row_h).to_i32() } else { 1i32 }
-    let visible_cap: i32 = if cap_raw < 1i32 { 1i32 } else if cap_raw > 31i32 { 31i32 } else { cap_raw }
+    let visible_cap: i32 = if cap_raw < 1i32 { 1i32 } else if cap_raw > 128i32 { 128i32 } else { cap_raw }
 
     let scroll: f32 = marrow.Host.scroll()
     if scroll > 0.01f32 {
@@ -1362,41 +1379,69 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let ry: f32 = inner_y
     let r: i32 = 0i32
     while r < visible {
-        let pidx: u32 = matches[(st.scroll_offset + r).to_u64()]
-        let is_committed: bool = pidx == st.committed_pack
-        let is_active: bool = pidx == st.active_pack
-        let selected: bool = is_committed || is_active
-        let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
-        let display: str = compact_pack_label(pidx, max_text_w, s)
-        let full_name: str = pack_name(pidx)
-        let slug: str = pack_id(pidx)
+        let entry_idx: u32 = matches[(st.scroll_offset + r).to_u64()]
         let row_r: marrow.Rect = marrow.rect(row_x, ry, row_w, row_h)
-        let (clicked, hovered): (bool, bool) = draw_pack_row(
-            mut ctx,
-            "bloodstream.pack.${slug}",
-            display,
-            full_name,
-            selected,
-            accent,
-            row_r,
-            s,
-        )
-        if hovered {
-            hovered_idx = pidx.to_i32()
-        }
-        if clicked {
-            select_pack_logical(mut st, pidx, true, false)
-            persist_pack_cfg(pidx, st.transition_mode == TRANS_INSTANT)
-            st.hover_pack = pidx.to_i32()
-            st.hover_dwell_sec = 0.0f32
-            st.last_hover_preview = pidx.to_i32()
-            clicked_any = true
+        if entry_idx < PACK_COUNT {
+            let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
+            let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
+            let selected: bool = is_committed || is_active
+            let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
+            let display: str = compact_pack_label(entry_idx, max_text_w, s)
+            let full_name: str = pack_name(entry_idx)
+            let slug: str = pack_id(entry_idx)
+            let (clicked, hovered): (bool, bool) = draw_pack_row(
+                mut ctx,
+                "bloodstream.pack.${slug}",
+                display,
+                full_name,
+                selected,
+                accent,
+                row_r,
+                s,
+            )
+            if hovered {
+                hovered_idx = entry_idx.to_i32()
+            }
+            if clicked {
+                select_pack_logical(mut st, entry_idx, true, false)
+                persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
+                st.hover_pack = entry_idx.to_i32()
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = entry_idx.to_i32()
+                clicked_any = true
+            }
+        } else {
+            let zidx: u32 = entry_idx - PACK_COUNT
+            let is_committed: bool = st.committed_zip_pack == .Some(zidx)
+            let is_active: bool = st.active_zip_pack == .Some(zidx)
+            let selected: bool = is_committed || is_active
+            let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
+            let zname: str = st.zip_packs[zidx.to_u64()].name.clone()
+            let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
+            let (clicked, _hovered): (bool, bool) = draw_pack_row(
+                mut ctx,
+                "bloodstream.pack.zip.${zslug}",
+                "${zname} [ZIP]",
+                zname,
+                selected,
+                accent,
+                row_r,
+                s,
+            )
+            if clicked {
+                let _: bool = select_zip_pack(mut st, zidx, true)
+                st.hover_pack = -1i32
+                st.hover_dwell_sec = 0.0f32
+                st.last_hover_preview = -1i32
+                clicked_any = true
+            }
         }
         ry += row_h
         r += 1i32
     }
     if visible == 0i32 {
-        ui.text(mut ctx, "bloodstream.packs.empty", "No matching presets", row_x + s * 2.0f32, inner_y + s * 3.0f32, 0x7A808EFFu32)
+        let empty_msg: str = if zip_count == 0u32 { "No matching presets" } else { "No matching packs" }
+        ui.text(mut ctx, "bloodstream.packs.empty", empty_msg, row_x + s * 2.0f32, inner_y + s * 3.0f32, 0x7A808EFFu32)
     }
     ui.pop_clip(mut ctx)
 
@@ -1404,11 +1449,14 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 
     let status_y: f32 = well_y + well_h + footer_gap + std.f32.floor((footer_h - ui.FONT_CAP_H * s) * 0.5f32)
     let status_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
-    if st.active_pack != st.committed_pack {
+    if st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+        let ztxt: str = zip_pack_status_text(st.zip_packs[zidx.to_u64()])
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(ztxt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
+    } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
         let preview_txt: str = ui.truncate_text("Preview: ${pack_name(st.active_pack)}", status_w, s)
         ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
     } else {
-        let status_txt: str = preset_status_text(st.active_pack, query.is_empty(), match_count)
+        let status_txt: str = preset_status_text(st.active_pack, zip_count, query.is_empty(), match_count)
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(status_txt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     }
 }

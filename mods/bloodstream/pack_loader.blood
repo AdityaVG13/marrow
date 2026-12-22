@@ -1,0 +1,385 @@
+namespace bloodstream
+
+// Pure OptiFine/Iris `.zip` shaderpack metadata loader backed by `glsl.compile_shaderpack_zip`.
+// Populates `BloodstreamState.zip_packs` cleanly alongside the 30 built-in LDR grading presets
+// without requiring filesystem or OpenGL capabilities inside `bloodstream`.
+
+/// Compiled metadata for a single discovered OptiFine/Iris `.zip` shaderpack.
+pub struct ZipPackMeta {
+    /// Stable lowercase slug identifier derived from the archive name or path
+    /// (for example `"complementary-reimagined"`).
+    pub id: str
+    /// Human-readable display name shown in the `B` drawer `Packs` tab.
+    pub name: str
+    /// Source archive path or caller-supplied label.
+    pub path: str
+    /// Dimension ID used during compilation (`0` Overworld, `-1` Nether, `1` End).
+    pub dim_id: i32
+    /// Profile name applied during compilation (empty when using pack defaults).
+    pub active_profile: str
+    /// Number of concrete shader passes in the compiled `glsl.CompiledPassGraph`.
+    pub pass_count: u32
+    /// Canonical stage names of compiled passes in execution order.
+    pub pass_stages: Vec<str>
+    /// `true` when the compiled pass graph contains at least one shadow pass.
+    pub has_shadow_pass: bool
+    /// Bitmask of `colortex0..15` read or written by at least one pass.
+    pub used_colortex_mask: u16
+    /// Bitmask of `colortex0..15` flipped by at least one pass (requiring an alt buffer).
+    pub any_flipped_mask: u16
+    /// Bitmask of shadow textures used across the pass graph (`glsl.SHADOW_*_BIT`).
+    pub used_shadow_mask: u8
+    /// Bitmask of depth textures used across the pass graph (`glsl.DEPTH_*_BIT`).
+    pub used_depth_mask: u8
+    /// Shadow map width and height in texels (`shadowMapResolution`, default `1024`).
+    pub shadow_map_resolution: i32
+    /// Shadow frustum half-extent in blocks (`shadowDistance`, default `160.0`).
+    pub shadow_distance: f32
+    /// Sun and moon orbit tilt angle in degrees (`sunPathRotation`, default `0.0`).
+    pub sun_path_rotation: f32
+    /// Configurable shaderpack options discovered in deterministic path order.
+    pub options: Vec<glsl.ShaderOption>
+    /// Profile names declared in `shaders/shaders.properties` (without `"profile."`).
+    pub profiles: Vec<str>
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn strip_dir_and_zip(path: str) -> str {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '/' || raw[i] == '\\' {
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let end: u64 = n
+    if end - start >= 4u64 {
+        let ext: str = path[end - 4u64..end]
+        if eq_icase_lower(ext, ".zip") {
+            end -= 4u64
+        }
+    }
+    if start >= end {
+        ""
+    } else {
+        path[start..end].trim().clone()
+    }
+}
+
+priv fn display_name_from_path(path: str) -> str {
+    let base: str = strip_dir_and_zip(path)
+    if base.is_empty() {
+        "Shaderpack"
+    } else {
+        base
+    }
+}
+
+priv fn normalize_pack_slug(raw_name: str) -> str {
+    let stem: str = strip_dir_and_zip(raw_name)
+    let raw: [u8] = stem
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash: bool = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = ascii_lower_byte(raw[i])
+        let is_alnum: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if is_alnum {
+            b.push_byte(c)
+            prev_dash = false
+        } else if !prev_dash {
+            b.push_byte('-')
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    let out: str = bytes_to_str_lossy(b)
+    let ob: [u8] = out
+    let end: u64 = ob.len()
+    while end > 0u64 && ob[end - 1u64] == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        "zip-pack"
+    } else if end == ob.len() {
+        out
+    } else {
+        out[0u64..end].clone()
+    }
+}
+
+/// Compiles an OptiFine/Iris shaderpack `.zip` archive via `glsl.compile_shaderpack_zip`
+/// and extracts compact `ZipPackMeta` (options, profiles, pass count and stages,
+/// `used_colortex_mask`, and `shadowMapResolution`) without retaining expanded GLSL text.
+///
+/// When `name` is blank, derives a display name from `path`. Pass an empty `profile`
+/// to inspect pack defaults.
+pub fn inspect_zip_pack(
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+) -> Result<ZipPackMeta, glsl.GlslErr> {
+    let graph: glsl.CompiledPassGraph = match glsl.compile_shaderpack_zip(zip_bytes, dim_id, profile, overrides) {
+        .Ok(g) => move g,
+        .Err(err) => return .Err(move err),
+    }
+    let trimmed_name: str = name.trim().clone()
+    let resolved_name: str = if trimmed_name.is_empty() {
+        display_name_from_path(path)
+    } else {
+        trimmed_name
+    }
+    let slug_src: str = if !path.trim().is_empty() && name.trim().is_empty() {
+        path
+    } else {
+        resolved_name
+    }
+    let id: str = normalize_pack_slug(slug_src)
+    let has_shadow: bool = graph.has_shadow_pass()
+    let raw_passes: u64 = graph.passes.len()
+    let pass_count: u32 = if raw_passes > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { raw_passes.to_u32() }
+    let pass_stages: Vec<str> = Vec.with_capacity<str>(raw_passes)
+    let pi: u64 = 0u64
+    while pi < raw_passes {
+        pass_stages.push(graph.passes[pi].stage.clone())
+        pi += 1u64
+    }
+    let raw_profiles: u64 = graph.props.profiles.len()
+    let profiles: Vec<str> = Vec.with_capacity<str>(raw_profiles)
+    let pri: u64 = 0u64
+    while pri < raw_profiles {
+        profiles.push(graph.props.profiles[pri].name.clone())
+        pri += 1u64
+    }
+    .Ok(ZipPackMeta {
+        id: move id,
+        name: move resolved_name,
+        path: path.clone(),
+        dim_id: graph.dim_id,
+        active_profile: profile.clone(),
+        pass_count: pass_count,
+        pass_stages: move pass_stages,
+        has_shadow_pass: has_shadow,
+        used_colortex_mask: graph.used_colortex_mask,
+        any_flipped_mask: graph.any_flipped_mask,
+        used_shadow_mask: graph.used_shadow_mask,
+        used_depth_mask: graph.used_depth_mask,
+        shadow_map_resolution: graph.consts.shadow_map_resolution,
+        shadow_distance: graph.consts.shadow_distance,
+        sun_path_rotation: graph.consts.sun_path_rotation,
+        options: move graph.options,
+        profiles: move profiles,
+    })
+}
+
+priv fn zip_slug_in_use(st: BloodstreamState, slug: str) -> bool {
+    let i: u64 = 0u64
+    while i < st.zip_packs.len() {
+        if st.zip_packs[i].id == slug {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn unique_zip_slug(st: BloodstreamState, base: str) -> str {
+    if !zip_slug_in_use(st, base) {
+        return base.clone()
+    }
+    let suffix: u64 = 2u64
+    loop {
+        let cand: str = "${base}-${suffix}"
+        if !zip_slug_in_use(st, cand) {
+            return cand
+        }
+        suffix += 1u64
+    }
+}
+
+/// Inspects `zip_bytes` via `glsl.compile_shaderpack_zip` and inserts or updates the
+/// resulting `ZipPackMeta` in `st.zip_packs`.
+///
+/// Updates the existing entry in place when `path` is non-empty and matches an already
+/// registered archive (or when `path` is empty and `id` matches). Otherwise appends a
+/// new entry with a disambiguated slug when two distinct paths share a display name.
+/// Returns the zero-based slot index inside `st.zip_packs`.
+pub fn register_zip_pack(
+    mut st: BloodstreamState,
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+) -> Result<u32, glsl.GlslErr> {
+    let meta: ZipPackMeta = match inspect_zip_pack(name, path, zip_bytes, dim_id, profile, overrides) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(move err),
+    }
+    let match_by_path: bool = !meta.path.is_empty()
+    let i: u64 = 0u64
+    while i < st.zip_packs.len() {
+        let same: bool = if match_by_path {
+            st.zip_packs[i].path == meta.path
+        } else {
+            st.zip_packs[i].path.is_empty() && st.zip_packs[i].id == meta.id
+        }
+        if same {
+            // Preserve the existing disambiguated slug so UI IDs stay stable across reloads.
+            meta.id = st.zip_packs[i].id.clone()
+            st.zip_packs[i] = move meta
+            return .Ok(i.to_u32())
+        }
+        i += 1u64
+    }
+    meta.id = unique_zip_slug(st, meta.id)
+    let slot: u64 = st.zip_packs.len()
+    st.zip_packs.push(move meta)
+    .Ok(slot.to_u32())
+}
+
+/// Removes all discovered `.zip` shaderpacks from `st` and clears `.zip` selection.
+pub fn clear_zip_packs(mut st: BloodstreamState) {
+    st.zip_packs = Vec.new<ZipPackMeta>()
+    st.active_zip_pack = .None
+    st.committed_zip_pack = .None
+}
+
+/// Returns the number of discovered `.zip` shaderpacks registered in `st`.
+pub fn zip_pack_count(st: BloodstreamState) -> u32 {
+    let n: u64 = st.zip_packs.len()
+    if n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { n.to_u32() }
+}
+
+/// Looks up a registered `.zip` shaderpack index by exact `id` or exact `path`.
+pub fn find_zip_pack(st: BloodstreamState, id_or_path: str) -> Option<u32> {
+    if id_or_path.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.zip_packs.len() {
+        if st.zip_packs[i].id == id_or_path || (!st.zip_packs[i].path.is_empty() && st.zip_packs[i].path == id_or_path) {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Selects discovered `.zip` shaderpack `zip_idx` cleanly alongside the built-in presets.
+///
+/// Clears the built-in grading preset selection (`active_pack = 0`) and cancels any
+/// in-flight sweep so a built-in grading preset does not run underneath a `.zip` pack.
+/// Returns `false` when `zip_idx` is out of range, leaving `st` unchanged.
+pub fn select_zip_pack(mut st: BloodstreamState, zip_idx: u32, commit: bool) -> bool {
+    if zip_idx.to_u64() >= st.zip_packs.len() {
+        return false
+    }
+    if commit {
+        if st.committed_zip_pack != .Some(zip_idx) || st.committed_pack != 0u32 {
+            st.dirty_config = true
+        }
+        st.committed_zip_pack = .Some(zip_idx)
+        st.committed_pack = 0u32
+    }
+    st.active_zip_pack = .Some(zip_idx)
+    st.active_pack = 0u32
+    st.prev_pack = 0u32
+    st.transition = gpu.TransitionState.new()
+    st.trans_progress = 1.0f32
+    st.pending_gpu_retarget = false
+    st.trans_needs_capture = false
+    true
+}
+
+/// Returns `true` when `meta` declares a profile matching `profile` (ASCII case-insensitive).
+pub fn zip_pack_has_profile(meta: ZipPackMeta, profile: str) -> bool {
+    let pb: [u8] = profile
+    if pb.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < meta.profiles.len() {
+        let cb: [u8] = meta.profiles[i]
+        if cb.len() == pb.len() {
+            let j: u64 = 0u64
+            while j < pb.len() && ascii_lower_byte(cb[j]) == ascii_lower_byte(pb[j]) {
+                j += 1u64
+            }
+            if j == pb.len() {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the index of shader option `name` inside `meta.options`, or `.None` when absent.
+pub fn zip_pack_find_option(meta: ZipPackMeta, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < meta.options.len() {
+        if meta.options[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Formats a compact footer status string describing a compiled `.zip` shaderpack.
+pub fn zip_pack_status_text(meta: ZipPackMeta) -> str {
+    let noun: str = if meta.pass_count == 1u32 { "pass" } else { "passes" }
+    if !meta.active_profile.is_empty() {
+        "ZIP · ${meta.active_profile} · ${meta.pass_count} ${noun}"
+    } else {
+        "ZIP · ${meta.pass_count} ${noun} · ${meta.shadow_map_resolution}px"
+    }
+}
+
+/// Formats a `glsl.GlslErr` as a concise human-readable diagnostic message.
+pub fn format_pack_load_err(err: glsl.GlslErr) -> str {
+    match err {
+        glsl.GlslErr.InvalidZip { .. } => "invalid or unsupported zip archive",
+        glsl.GlslErr.UnsafeArchivePath { path } => "unsafe archive path: ${path}",
+        glsl.GlslErr.NoShadersFound => "archive contains no files under shaders/",
+        glsl.GlslErr.BadInclude { file, line } => "malformed #include in ${file}:${line}",
+        glsl.GlslErr.PathTraversal { file, line, target } => "include path escapes shaders/ (${target}) in ${file}:${line}",
+        glsl.GlslErr.MissingInclude { file, line, target } => "missing #include (${target}) in ${file}:${line}",
+        glsl.GlslErr.IncludeCycle { file } => "cyclic #include at ${file}",
+        glsl.GlslErr.IncludeDepthExceeded { file } => "#include depth limit exceeded at ${file}",
+        glsl.GlslErr.OutputTooLarge { file } => "expanded shader source exceeds size limit at ${file}",
+        glsl.GlslErr.SourceMapTooLarge => "shaderpack total text size exceeds limit",
+    }
+}
+
+priv fn collect_matching_packs(st: BloodstreamState, query: str) -> Vec<u32> {
+    let matches: Vec<u32> = Vec.with_capacity<u32>(PACK_COUNT.to_u64() + st.zip_packs.len())
+    let i: u32 = 0u32
+    while i < PACK_COUNT {
+        if contains_icase(pack_name(i), query) || contains_icase(pack_id(i), query) || contains_icase(pack_group(i), query) {
+            matches.push(i)
+        }
+        i += 1u32
+    }
+    let zi: u64 = 0u64
+    while zi < st.zip_packs.len() {
+        let m_name: str = st.zip_packs[zi].name.clone()
+        let m_id: str = st.zip_packs[zi].id.clone()
+        if contains_icase(m_name, query) || contains_icase(m_id, query) || contains_icase("zip shaderpack", query) {
+            matches.push(PACK_COUNT + zi.to_u32())
+        }
+        zi += 1u64
+    }
+    matches
+}

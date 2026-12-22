@@ -964,11 +964,11 @@ test "drawer_at compact mod list columns checkbox microsecond and proportional t
     assert MOD_ROW_HEIGHT == 17.0f32
     assert format_mod_timing(0u32, 14u32) == "14µs"
     assert format_mod_timing(3u32, 9u32) == "3t 9µs"
-    assert truncate_head("Reload", 34.0f32) == "Reload"
-    assert truncate_head("Bloodstream", 61.0f32) == "Bloodstream"
-    assert truncate_head("Bloodstream", 30.0f32) != "Bloodstream"
-    assert truncate_tail("abcdef", 100.0f32) == "abcdef"
-    assert truncate_tail("abcdef", 12.0f32) == "ef"
+    assert truncate_head(ctx, "Reload", 34.0f32) == "Reload"
+    assert truncate_head(ctx, "Bloodstream", 61.0f32) == "Bloodstream"
+    assert truncate_head(ctx, "Bloodstream", 30.0f32) != "Bloodstream"
+    assert truncate_tail(ctx, "abcdef", 100.0f32) == "abcdef"
+    assert truncate_tail(ctx, "abcdef", 12.0f32) == "ef"
 
     // Checked 10x10 checkbox emits 12 solid pixel-checkmark quads (6 fg + 6 shadow); unchecked emits 0.
     ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
@@ -1019,5 +1019,145 @@ test "drawer_at compact mod list columns checkbox microsecond and proportional t
         }
         i += 1u64
     }
+    assert_valid_sharp_instances(mut ctx)
+}
+
+test "search field live keyboard input mod list scrolling clip visibility and ctx metrics" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let th: StudioTheme = StudioTheme.dark()
+    let sr: layout.Rect = layout.rect(10.0f32, 10.0f32, 180.0f32, 22.0f32)
+
+    // 1) Unfocused and empty-id search fields never consume queued keyboard input.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.push_char_input(mut ctx, 97u32) // 'a'
+    assert search_field(mut ctx, th, "", "", "Anon", sr) == ""
+    assert search_field(mut ctx, th, "q", "hi", "Find", sr) == "hi"
+    assert ctx.char_count == 1u8
+    assert ctx.focused_id == ""
+
+    // 2) Focusing via click activates apply_text_input (typing, backspace, owner_mod, blur).
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 20.0f32, 18.0f32, true, true, 0.0f32)
+    ui.set_owner_mod(mut ctx, "studio")
+    ui.push_char_input(mut ctx, 98u32) // 'b'
+    ui.push_char_input(mut ctx, 108u32) // 'l'
+    ui.push_char_input(mut ctx, 120u32) // 'x'
+    ui.push_key_input(mut ctx, marrow.KEY_BACKSPACE)
+    ui.push_key_input(mut ctx, marrow.KEY_TAB)
+    let q1: str = search_field(mut ctx, th, "q", "", "Find", sr)
+    assert q1 == "bl"
+    assert ctx.focused_id == "mod:studio/q"
+    assert ctx.char_count == 0u8
+    assert ctx.key_count == 1u8
+    assert ctx.nodes[0u64].focused
+
+    // Escape blurs without appending and preserves unrelated keys.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "studio")
+    ui.push_key_input(mut ctx, marrow.KEY_ESCAPE)
+    let q2: str = search_field(mut ctx, th, "q", q1, "Find", sr)
+    assert q2 == "bl"
+    assert ctx.focused_id == ""
+    assert !ctx.nodes[0u64].focused
+
+    // Enter also blurs focused search_field, and palette_modal inherits live typing.
+    let cmds: [str; 3] = ["Alpha", "Beta", "Gamma"]
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx.focused_id = "pal.search"
+    ui.push_char_input(mut ctx, 103u32) // 'g'
+    ui.push_char_input(mut ctx, 97u32) // 'a'
+    ui.push_key_input(mut ctx, marrow.KEY_ENTER)
+    let (pq, _pp): (str, i32) = palette_modal(mut ctx, th, "pal", 640.0f32, 360.0f32, "", cmds, 0u32)
+    assert pq == "ga"
+    assert ctx.focused_id == ""
+    assert ui.find_node_bounds(ctx, "pal.item.0") is .None
+    assert ui.find_node_bounds(ctx, "pal.item.2") is .Some(_)
+
+    // 3) mod_list_view scrolls with mouse wheel, persists offset, clips rows, and clamps on filter/empty.
+    let many: Vec<ModRowData> = fuzz_many_mods() // 10 rows; ids "", "mod_1".."mod_9"
+    let area: layout.Rect = layout.rect(10.0f32, 10.0f32, 220.0f32, 38.0f32) // inner.h = 34 = 2 rows
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, -2.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert ui.scroll_offset(ctx, "ml") == 0.0f32
+    assert ctx.scroll_y == -2.0f32 // unhovered wheel untouched
+    assert ui.find_node_bounds(ctx, "ml..row") is .Some(_)
+    assert ui.find_node_bounds(ctx, "ml.mod_1.row") is .Some(_)
+    assert ui.find_node_bounds(ctx, "ml.mod_2.row") is .None
+
+    // Capture initial scrollbar thumb y (last solid quad drawn before scroll).
+    ui.assemble_layers(mut ctx)
+    let raw_top: [u8] = ctx.inst_bytes.view_of()
+    let thumb_y_top: f32 = std.f32.from_bits(read_u32_le(raw_top, (ctx.inst_count.to_u64() - 1u64) * ui.UI_INSTANCE_BYTES + 4u64))
+
+    // Hover and scroll down 2 rows (34px): shows mod_2 and mod_3, moves thumb down, consumes scroll_y.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 25.0f32, false, false, -2.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert ui.scroll_offset(ctx, "ml") == 34.0f32
+    ui.assemble_layers(mut ctx)
+    let raw_mid: [u8] = ctx.inst_bytes.view_of()
+    let thumb_y_mid: f32 = std.f32.from_bits(read_u32_le(raw_mid, (ctx.inst_count.to_u64() - 1u64) * ui.UI_INSTANCE_BYTES + 4u64))
+    assert thumb_y_mid > thumb_y_top
+    assert ctx.scroll_y == 0.0f32
+    assert ui.find_node_bounds(ctx, "ml.mod_1.row") is .None
+    assert ui.find_node_bounds(ctx, "ml.mod_2.row") is .Some(_)
+    assert ui.find_node_bounds(ctx, "ml.mod_3.row") is .Some(_)
+    assert ui.find_node_bounds(ctx, "ml.mod_4.row") is .None
+
+    // Persists across next frame without wheel delta and restores clip stack for subsequent nodes.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert ui.scroll_offset(ctx, "ml") == 34.0f32
+    ui.push_ui_node(mut ctx, "after_ml", marrow.UiRole.Region, "", 0.0f32, false, true, false, marrow.rect(280.0f32, 160.0f32, 10.0f32, 10.0f32))
+    assert ctx.nodes[ctx.nodes.len() - 1u64].visible
+    assert_valid_sharp_instances(mut ctx)
+
+    // Fractional scroll keeps every emitted instance and node exact integer pixels.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 25.0f32, false, false, -0.37f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert_studio_fuzz_frame_ok(mut ctx)
+
+    // Clamps to max_offset = 10 * 17 - 34 = 136 and exposes the final row.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 25.0f32, false, false, -50.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert ui.scroll_offset(ctx, "ml") == 136.0f32
+    assert ui.find_node_bounds(ctx, "ml.mod_9.row") is .Some(_)
+
+    // Owner-mod isolation keeps "ml" separate for another mod.
+    ui.set_owner_mod(mut ctx, "other")
+    assert ui.scroll_offset(ctx, "ml") == 0.0f32
+    ui.set_owner_mod(mut ctx, "")
+
+    // Filtering down to one match clamps scroll offset back to 0.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "mod_9", area)
+    assert ui.scroll_offset(ctx, "ml") == 0.0f32
+    assert ui.find_node_bounds(ctx, "ml.mod_9.row") is .Some(_)
+
+    // Empty area resets any stale scroll offset.
+    ui.set_scroll_offset(mut ctx, "ml", 40.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", layout.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    assert ui.scroll_offset(ctx, "ml") == 0.0f32
+
+    // 4) ER-07 clip visibility for kit_studio 9-slice widgets and semantic nodes.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _c: u8 = ui.push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 40.0f32, 40.0f32))
+    let before_btn: u32 = ctx.inst_count
+    let _: bool = bevel_button(mut ctx, th, "b_out", "", layout.rect(100.0f32, 10.0f32, 50.0f32, 18.0f32))
+    assert ctx.inst_count == before_btn
+    assert !ctx.nodes[0u64].visible
+    let _: bool = bevel_button(mut ctx, th, "b_in", "", layout.rect(4.0f32, 4.0f32, 24.0f32, 18.0f32))
+    assert ctx.inst_count > before_btn
+    assert ctx.nodes[1u64].visible
+    ui.pop_clip(mut ctx)
+
+    // 5) Context-aware glyph metrics drive capsule, status_pill, keycap, and truncation.
+    let (a_slot, _): (u32, u64) = ui.decode_utf8_glyph("A", 0u64)
+    ctx.glyph_advances[a_slot.to_u64()] = 10.0f32
+    ui.begin_frame(mut ctx, 400i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let cap_r: layout.Rect = capsule(mut ctx, th, "cap_w", layout.Anchor.TopLeft, 400.0f32, 200.0f32, "AAAA")
+    assert cap_r.w == 54.0f32
+    assert status_pill(mut ctx, th, "sp_w", "AAAA", th.tokens.success, 0.0f32, 40.0f32) == 48.0f32
+    assert keycap(mut ctx, th, "AAAA", 0.0f32, 60.0f32) == 48.0f32
+    assert truncate_head(ctx, "AAAA", 39.0f32) != "AAAA"
+    assert truncate_tail(ctx, "AAAA", 20.0f32) == "AA"
     assert_valid_sharp_instances(mut ctx)
 }

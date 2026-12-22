@@ -182,15 +182,15 @@ priv fn qualify_id(owner_mod: str, id: str) -> str {
     bytes_to_str(b)
 }
 
-priv fn truncate_head(s: str, max_w: f32) -> str {
+priv fn truncate_head(ctx: ui.UiContext, s: str, max_w: f32) -> str {
     if !(max_w > 0.0f32) || !std.f32.is_finite(max_w) || s.len() == 0u64 {
         return ""
     }
-    if ui.measure_text(s, 1.0f32) <= max_w {
+    if ui.measure_text_ctx(ctx, s, 1.0f32) <= max_w {
         return s.clone()
     }
     let raw: [u8] = s
-    let ell_w: f32 = ui.measure_text("..", 1.0f32)
+    let ell_w: f32 = ui.measure_text_ctx(ctx, "..", 1.0f32)
     let use_ell: bool = max_w > ell_w
     let budget: f32 = if use_ell { max_w - ell_w } else { max_w }
     let pos: u64 = 0u64
@@ -200,7 +200,7 @@ priv fn truncate_head(s: str, max_w: f32) -> str {
         if step == 0u64 {
             break
         }
-        let adv: f32 = ui.glyph_advance(slot)
+        let adv: f32 = ui.glyph_advance_ctx(ctx, slot)
         if used + adv > budget {
             break
         }
@@ -216,11 +216,11 @@ priv fn truncate_head(s: str, max_w: f32) -> str {
     bytes_to_str(out)
 }
 
-priv fn truncate_tail(s: str, max_w: f32) -> str {
+priv fn truncate_tail(ctx: ui.UiContext, s: str, max_w: f32) -> str {
     if !(max_w > 0.0f32) || !std.f32.is_finite(max_w) || s.len() == 0u64 {
         return ""
     }
-    let total_w: f32 = ui.measure_text(s, 1.0f32)
+    let total_w: f32 = ui.measure_text_ctx(ctx, s, 1.0f32)
     if total_w <= max_w {
         return s.clone()
     }
@@ -232,7 +232,7 @@ priv fn truncate_tail(s: str, max_w: f32) -> str {
         if step == 0u64 {
             break
         }
-        rem_w -= ui.glyph_advance(slot)
+        rem_w -= ui.glyph_advance_ctx(ctx, slot)
         pos += step
     }
     s[pos..raw.len()].clone()
@@ -249,47 +249,6 @@ priv fn format_mod_timing(traps: u32, last_us: u32) -> str {
 // ---------------------------------------------------------------------------
 // Internal UI tree & synthetic input bridge helpers
 // ---------------------------------------------------------------------------
-
-priv fn node_visible(ctx: ui.UiContext, r: marrow.Rect) -> bool {
-    let vw: f32 = ctx.width.to_f32()
-    let vh: f32 = ctx.height.to_f32()
-    r.w > 0.0f32
-        && r.h > 0.0f32
-        && r.x < vw
-        && r.y < vh
-        && r.x + r.w > 0.0f32
-        && r.y + r.h > 0.0f32
-}
-
-@derive(Copy)
-priv struct NodeState {
-    pub value: f32
-    pub checked: bool
-    pub focused: bool
-}
-
-priv fn push_node(
-    mut ctx: ui.UiContext,
-    id: str,
-    role: marrow.UiRole,
-    label: str,
-    state: NodeState,
-    bounds: layout.Rect,
-) {
-    let mr: marrow.Rect = to_mrect(bounds)
-    ctx.nodes.push(ui.UiNode {
-        id: qualify_id(ctx.owner_mod, id)
-        role
-        owner_mod: ctx.owner_mod.clone()
-        label: label.clone()
-        value: finite_or(state.value, 0.0f32)
-        checked: state.checked
-        enabled: true
-        focused: state.focused
-        visible: node_visible(ctx, mr)
-        bounds: mr
-    })
-}
 
 // Drains any queued `ui.inject_click` for `id` directly via `ui.consume_click`.
 priv fn poll_injected_click(mut ctx: ui.UiContext, id: str, _role: marrow.UiRole) -> bool {
@@ -352,139 +311,12 @@ priv fn draw_text_shadowed(mut ctx: ui.UiContext, content: str, x: f32, y: f32, 
     ui.draw_rich_text(mut ctx, content, snap_f32(x), snap_f32(y), 1.0f32, rgba, true)
 }
 
-priv fn norm_uv_u16(texel: u32, dim: u32) -> u16 {
-    if dim == 0u32 {
-        return 0u16
-    }
-    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
-    let d: u64 = dim.to_u64()
-    ((clamped * 65535u64 + (d / 2u64)) / d).to_u16()
-}
-
-// Integer-snapped 9-slice wrapper: delegates to `ui.draw_nine_slice` whenever both
-// axes fit their uncollapsed borders, and splits collapsed axes on whole logical pixels
-// so tiny viewports and rects never emit fractional 9-slice quads.
-priv fn draw_nine_slice_snapped(mut ctx: ui.UiContext, sprite_id: u32, r: marrow.Rect, tint: u32) {
-    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
-        return
-    }
-    if !std.f32.is_finite(r.x)
-        || !std.f32.is_finite(r.y)
-        || !std.f32.is_finite(r.w)
-        || !std.f32.is_finite(r.h)
-    {
-        return
-    }
-    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
-    if ns.w == 0u16 || ns.h == 0u16 {
-        return
-    }
-    let sw: u32 = ns.w.to_u32()
-    let sh: u32 = ns.h.to_u32()
-    let sl: u32 = ns.left.to_u32()
-    let sr: u32 = ns.right.to_u32()
-    let st: u32 = ns.top.to_u32()
-    let sb: u32 = ns.bottom.to_u32()
-    if sl + sr > sw {
-        let sum_x: u32 = sl + sr
-        sl = (sl * sw) / sum_x
-        sr = sw - sl
-    }
-    if st + sb > sh {
-        let sum_y: u32 = st + sb
-        st = (st * sh) / sum_y
-        sb = sh - st
-    }
-    let sum_x_f: f32 = (sl + sr).to_f32()
-    let sum_y_f: f32 = (st + sb).to_f32()
-    if r.w >= sum_x_f && r.h >= sum_y_f {
-        ui.draw_nine_slice(mut ctx, sprite_id, r, tint)
-        return
-    }
-    let collapsed_x: bool = r.w < sum_x_f
-    let collapsed_y: bool = r.h < sum_y_f
-    let dl: f32 = if collapsed_x && sl + sr > 0u32 {
-        let rw_u: u32 = std.f32.round(r.w).to_u32()
-        let sum_x: u32 = sl + sr
-        let left_u: u32 = (rw_u * sl + sum_x / 2u32) / sum_x
-        (if left_u > rw_u { rw_u } else { left_u }).to_f32()
-    } else {
-        sl.to_f32()
-    }
-    let dr: f32 = if collapsed_x { r.w - dl } else { sr.to_f32() }
-    let dt: f32 = if collapsed_y && st + sb > 0u32 {
-        let rh_u: u32 = std.f32.round(r.h).to_u32()
-        let sum_y: u32 = st + sb
-        let top_u: u32 = (rh_u * st + sum_y / 2u32) / sum_y
-        (if top_u > rh_u { rh_u } else { top_u }).to_f32()
-    } else {
-        st.to_f32()
-    }
-    let db: f32 = if collapsed_y { r.h - dt } else { sb.to_f32() }
-
-    let x0: f32 = r.x
-    let x3: f32 = r.x + r.w
-    let x1: f32 = min_f32(max_f32(x0 + dl, x0), x3)
-    let x2: f32 = if collapsed_x { x1 } else { max_f32(min_f32(x3 - dr, x3), x1) }
-    let y0: f32 = r.y
-    let y3: f32 = r.y + r.h
-    let y1: f32 = min_f32(max_f32(y0 + dt, y0), y3)
-    let y2: f32 = if collapsed_y { y1 } else { max_f32(min_f32(y3 - db, y3), y1) }
-    let xs: [f32; 4] = [x0, x1, x2, x3]
-    let ys: [f32; 4] = [y0, y1, y2, y3]
-
-    let sx: u32 = ns.x.to_u32()
-    let sy: u32 = ns.y.to_u32()
-    let us: [u16; 4] = [
-        norm_uv_u16(sx, theme.ATLAS_DIM),
-        norm_uv_u16(sx + sl, theme.ATLAS_DIM),
-        norm_uv_u16(sx + sw - sr, theme.ATLAS_DIM),
-        norm_uv_u16(sx + sw, theme.ATLAS_DIM),
-    ]
-    let vs: [u16; 4] = [
-        norm_uv_u16(sy, theme.ATLAS_DIM),
-        norm_uv_u16(sy + st, theme.ATLAS_DIM),
-        norm_uv_u16(sy + sh - sb, theme.ATLAS_DIM),
-        norm_uv_u16(sy + sh, theme.ATLAS_DIM),
-    ]
-    let row: u64 = 0u64
-    while row < 3u64 {
-        let qy: f32 = ys[row]
-        let qh: f32 = ys[row + 1u64] - qy
-        if qh > 0.0f32 {
-            let col: u64 = 0u64
-            while col < 3u64 {
-                let qx: f32 = xs[col]
-                let qw: f32 = xs[col + 1u64] - qx
-                if qw > 0.0f32 {
-                    ui.surface(
-                        mut ctx,
-                        marrow.Rect { x: qx, y: qy, w: qw, h: qh },
-                        marrow.SurfaceStyle {
-                            mode: marrow.SURF_NINE_SLICE
-                            rgba0: tint
-                            rgba1: 0u32
-                            radius_px: 0u8
-                            border_half_px: 0u8
-                            uv: (us[col], vs[row], us[col + 1u64], vs[row + 1u64])
-                            aux: (ns.left, ns.top, ns.right, ns.bottom)
-                            flags: 0u8
-                        },
-                    )
-                }
-                col += 1u64
-            }
-        }
-        row += 1u64
-    }
-}
-
 priv fn draw_slate_panel(mut ctx: ui.UiContext, th: StudioTheme, r: layout.Rect) {
     let sr: layout.Rect = snap_lrect(r)
     if layout.rect_is_empty(sr) {
         return
     }
-    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, to_mrect(sr), COL_WHITE)
+    ui.draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, to_mrect(sr), COL_WHITE)
     if is_high_contrast(th) {
         draw_frame_1px(mut ctx, sr, th.tokens.border_outer)
     }
@@ -561,7 +393,7 @@ pub fn checkbox(
     let clicked: bool = (hovered && ctx.mouse_clicked) || injected
     let next: bool = if clicked { !checked } else { checked }
 
-    draw_nine_slice_snapped(mut ctx, theme.SPR_CHECK_DARK_OFF, mr, COL_WHITE)
+    ui.draw_nine_slice_snapped(mut ctx, theme.SPR_CHECK_DARK_OFF, mr, COL_WHITE)
     if next {
         draw_pixel_checkmark(mut ctx, r.x, r.y, th.tokens.success)
     }
@@ -571,17 +403,16 @@ pub fn checkbox(
         draw_frame_1px(mut ctx, r, th.tokens.border_outer)
     }
 
-    push_node(
+    ui.push_ui_node(
         mut ctx,
         id,
         marrow.UiRole.Toggle,
         "",
-        NodeState {
-            value: if next { 1.0f32 } else { 0.0f32 },
-            checked: next,
-            focused: hovered && ctx.mouse_down,
-        },
-        r,
+        if next { 1.0f32 } else { 0.0f32 },
+        next,
+        true,
+        hovered && ctx.mouse_down,
+        mr,
     )
     next
 }
@@ -610,14 +441,14 @@ pub fn bevel_button(
             theme.SPR_BTN_DARK_IDLE
         }
         let tint: u32 = if pressed { 0xD0D4DCFFu32 } else { COL_WHITE }
-        draw_nine_slice_snapped(mut ctx, spr, mr, tint)
+        ui.draw_nine_slice_snapped(mut ctx, spr, mr, tint)
         if is_high_contrast(th) {
             let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             draw_frame_1px(mut ctx, sr, rim)
         }
         if label.len() > 0u64 && sr.w > 6.0f32 {
-            let fit: str = truncate_head(label, sr.w - 6.0f32)
-            let tw: f32 = ui.measure_text(fit, 1.0f32)
+            let fit: str = truncate_head(ctx, label, sr.w - 6.0f32)
+            let tw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
             let tx: f32 = sr.x + floor_f32((sr.w - tw) * 0.5f32)
             let ty_off: f32 = if pressed { 1.0f32 } else { 0.0f32 }
             let ty: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32) + ty_off
@@ -626,14 +457,7 @@ pub fn bevel_button(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Button,
-        label,
-        NodeState { value: 0.0f32, checked: clicked, focused: pressed },
-        sr,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, label, 0.0f32, clicked, true, pressed, mr)
     clicked
 }
 
@@ -717,7 +541,7 @@ priv fn draw_drawer_frame(
             fill_sharp(mut ctx, outer.x + pad, pip_y, 4.0f32, 4.0f32, th.tokens.accent)
             let tx: f32 = outer.x + pad + 8.0f32
             let max_tw: f32 = max_f32(outer.w - pad * 2.0f32 - 8.0f32, 0.0f32)
-            let fit: str = truncate_head(title, max_tw)
+            let fit: str = truncate_head(ctx, title, max_tw)
             let ty: f32 = outer.y + floor_f32((hdr_h - ui.FONT_LINE_H) * 0.5f32)
             draw_text_shadowed(mut ctx, fit, tx, ty, th.tokens.text_primary)
         }
@@ -726,14 +550,7 @@ priv fn draw_drawer_frame(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Panel,
-        title,
-        NodeState { value: 0.0f32, checked: true, focused: false },
-        outer,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Panel, title, 0.0f32, true, true, false, to_mrect(outer))
 
     let top_inset: f32 = DRAWER_HEADER_H + 6.0f32
     layout.inset(outer, layout.edges(top_inset, pad, pad, pad))
@@ -759,7 +576,7 @@ pub fn capsule(
     let margin: f32 = 8.0f32
     let screen: layout.Rect = layout.rect(0.0f32, 0.0f32, sw, sh)
     let safe_screen: layout.Rect = layout.inset(screen, layout.edges_all(margin))
-    let tw: f32 = ui.measure_text(text_line, 1.0f32)
+    let tw: f32 = ui.measure_text_ctx(ctx, text_line, 1.0f32)
     let raw_w: f32 = max_f32(24.0f32, snap_f32(tw) + 14.0f32)
     let w: f32 = if !layout.rect_is_empty(safe_screen) {
         min_f32(raw_w, safe_screen.w)
@@ -786,19 +603,12 @@ pub fn capsule(
     }
 
     if text_line.len() > 0u64 && placed.w > 12.0f32 {
-        let fit: str = truncate_head(text_line, placed.w - 14.0f32)
+        let fit: str = truncate_head(ctx, text_line, placed.w - 14.0f32)
         let ty: f32 = placed.y + floor_f32((placed.h - ui.FONT_LINE_H) * 0.5f32)
         draw_text_shadowed(mut ctx, fit, placed.x + 7.0f32, ty, th.tokens.text_primary)
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Text,
-        text_line,
-        NodeState { value: 0.0f32, checked: false, focused: false },
-        placed,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Text, text_line, 0.0f32, false, true, false, to_mrect(placed))
     placed
 }
 
@@ -852,8 +662,8 @@ pub fn row_item(
         let right_edge: f32 = sr.x + sr.w - 8.0f32
         if right_meta.len() > 0u64 && right_edge > left_x + 18.0f32 {
             let avail_meta: f32 = max_f32(right_edge - left_x, 0.0f32)
-            let fit_meta: str = truncate_head(right_meta, avail_meta)
-            let mw: f32 = ui.measure_text(fit_meta, 1.0f32)
+            let fit_meta: str = truncate_head(ctx, right_meta, avail_meta)
+            let mw: f32 = ui.measure_text_ctx(ctx, fit_meta, 1.0f32)
             let mx: f32 = max_f32(left_x, right_edge - mw)
             let mcol: u32 = if active || hovered {
                 th.tokens.text_secondary
@@ -865,7 +675,7 @@ pub fn row_item(
         }
 
         if left_label.len() > 0u64 && right_edge > left_x {
-            let fit_left: str = truncate_head(left_label, right_edge - left_x)
+            let fit_left: str = truncate_head(ctx, left_label, right_edge - left_x)
             let lcol: u32 = if active || hovered {
                 th.tokens.text_primary
             } else {
@@ -875,14 +685,7 @@ pub fn row_item(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Button,
-        left_label,
-        NodeState { value: 0.0f32, checked: active || clicked, focused: hovered && ctx.mouse_down },
-        sr,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Button, left_label, 0.0f32, active || clicked, true, hovered && ctx.mouse_down, mr)
     (clicked, hovered)
 }
 
@@ -971,35 +774,28 @@ pub fn tab_bar(
             } else {
                 COL_TAB_OFF_TINT
             }
-            draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
+            ui.draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
             if hc {
                 let rim: u32 = if is_hov { th.tokens.border_focus } else { th.tokens.border_inner }
                 draw_frame_1px(mut ctx, tr, rim)
             }
             if tr.w > 8.0f32 {
-                let fit: str = truncate_head(labels[i], tr.w - 8.0f32)
-                let lw: f32 = ui.measure_text(fit, 1.0f32)
+                let fit: str = truncate_head(ctx, labels[i], tr.w - 8.0f32)
+                let lw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
                 let lx: f32 = tr.x + floor_f32((tr.w - lw) * 0.5f32)
                 let ly: f32 = tr.y + floor_f32((tr.h - ui.FONT_LINE_H) * 0.5f32)
                 let ink: u32 = if is_hov { th.tokens.text_primary } else { th.tokens.text_secondary }
                 draw_text_shadowed(mut ctx, fit, lx, ly, ink)
             }
         }
-        push_node(
-            mut ctx,
-            "${id_prefix}.${i}",
-            marrow.UiRole.Tab,
-            labels[i],
-            NodeState { value: 0.0f32, checked: is_act, focused: false },
-            tr,
-        )
+        ui.push_ui_node(mut ctx, "${id_prefix}.${i}", marrow.UiRole.Tab, labels[i], 0.0f32, is_act, true, false, to_mrect(tr))
         cur_x += tw + gap
         i += 1u64
     }
 
     if !layout.rect_is_empty(active_rect) {
         let on_tint: u32 = if hc { COL_HC_TAB_ON_TINT } else { COL_TAB_ON_TINT }
-        draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
+        ui.draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
         if hc {
             draw_frame_1px(mut ctx, active_rect, th.tokens.border_outer)
             if active_rect.w > 2.0f32 {
@@ -1017,8 +813,8 @@ pub fn tab_bar(
         if active_rect.w > 12.0f32 {
             let show_tick: bool = active_rect.w >= 26.0f32
             let pad: f32 = if show_tick { 14.0f32 } else { 8.0f32 }
-            let fit: str = truncate_head(lbl, active_rect.w - pad)
-            let lw: f32 = ui.measure_text(fit, 1.0f32)
+            let fit: str = truncate_head(ctx, lbl, active_rect.w - pad)
+            let lw: f32 = ui.measure_text_ctx(ctx, fit, 1.0f32)
             let content_w: f32 = lw + (if show_tick { 6.0f32 } else { 0.0f32 })
             let start_x: f32 = active_rect.x + floor_f32((active_rect.w - content_w) * 0.5f32)
             let ly: f32 = active_rect.y + floor_f32((active_rect.h - ui.FONT_LINE_H) * 0.5f32)
@@ -1036,8 +832,9 @@ pub fn tab_bar(
 
 /// Draws a recessed dark-slate search input at `r` with a 1px bevel, a crisp `7x7`
 /// pixel magnifying glass icon (`5x5` hollow circle plus `3px` diagonal handle), and
-/// muted placeholder text when empty. Returns the updated input value (applying any
-/// queued `ui.inject_text` override).
+/// muted placeholder text when empty. Returns the updated input value, applying any
+/// queued `ui.inject_text` override or live keyboard input via `ui.apply_text_input`
+/// while focused.
 pub fn search_field(
     mut ctx: ui.UiContext,
     th: StudioTheme,
@@ -1049,23 +846,30 @@ pub fn search_field(
     let sr: layout.Rect = snap_lrect(r)
     let mr: marrow.Rect = to_mrect(sr)
     let full_id: str = qualify_id(ctx.owner_mod, id)
+    let has_id: bool = full_id.len() > 0u64
     let hovered: bool = ui.is_hovered(ctx, mr)
     if hovered { ui.set_capture_mouse(mut ctx, true) }
     let inj_click: bool = poll_injected_click(mut ctx, id, marrow.UiRole.Button)
     let clicked: bool = (hovered && ctx.mouse_clicked) || inj_click
-    if clicked {
+    if clicked && has_id {
         ctx.focused_id = full_id.clone()
-    } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
+    } else if ctx.mouse_clicked && !hovered && has_id && ctx.focused_id == full_id {
         ctx.focused_id = ""
     }
     let next: str = match poll_injected_text(mut ctx, id) {
         .Some(ov) => {
-            ctx.focused_id = full_id.clone()
+            if has_id {
+                ctx.focused_id = full_id.clone()
+            }
             ov
         },
-        .None => val.clone(),
+        .None => if has_id && ctx.focused_id == full_id {
+            ui.apply_text_input(mut ctx, val, ui.MAX_INPUT_BYTES)
+        } else {
+            val.clone()
+        },
     }
-    let focused: bool = ctx.focused_id == full_id
+    let focused: bool = has_id && ctx.focused_id == full_id
 
     if !layout.rect_is_empty(sr) {
         recessed_well(mut ctx, th, sr)
@@ -1092,11 +896,11 @@ pub fn search_field(
         let ty: f32 = sr.y + floor_f32((sr.h - ui.FONT_LINE_H) * 0.5f32)
         let drawn_w: f32 = 0.0f32
         if next.len() > 0u64 {
-            let shown: str = truncate_tail(next, avail_w)
-            drawn_w = ui.measure_text(shown, 1.0f32)
+            let shown: str = truncate_tail(ctx, next, avail_w)
+            drawn_w = ui.measure_text_ctx(ctx, shown, 1.0f32)
             draw_text_shadowed(mut ctx, shown, tx, ty, th.tokens.text_primary)
         } else if placeholder.len() > 0u64 {
-            let shown_ph: str = truncate_head(placeholder, avail_w)
+            let shown_ph: str = truncate_head(ctx, placeholder, avail_w)
             draw_text_shadowed(mut ctx, shown_ph, tx, ty, th.tokens.text_muted)
         }
         if focused && avail_w >= 1.0f32 {
@@ -1107,14 +911,7 @@ pub fn search_field(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Input,
-        next,
-        NodeState { value: 0.0f32, checked: false, focused },
-        sr,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Input, next, 0.0f32, false, true, focused, mr)
     next
 }
 
@@ -1152,14 +949,14 @@ priv fn status_pill_fixed(
     let w: f32 = if is_fixed {
         snap_f32(fixed_w)
     } else {
-        snap_f32(ui.measure_text(label, 1.0f32)) + 8.0f32
+        snap_f32(ui.measure_text_ctx(ctx, label, 1.0f32)) + 8.0f32
     }
     let shown: str = if is_fixed {
-        if w > 6.0f32 { truncate_head(label, w - 6.0f32) } else { "" }
+        if w > 6.0f32 { truncate_head(ctx, label, w - 6.0f32) } else { "" }
     } else {
         label.clone()
     }
-    let tw: f32 = ui.measure_text(shown, 1.0f32)
+    let tw: f32 = ui.measure_text_ctx(ctx, shown, 1.0f32)
     let r: layout.Rect = layout.rect(sx, sy, w, PILL_HEIGHT)
     let hc: bool = is_high_contrast(th)
     let base_tone: u32 = if (tone_rgba & 0xFFu32) == 0u32 {
@@ -1191,14 +988,7 @@ priv fn status_pill_fixed(
     let ty: f32 = r.y + floor_f32((r.h - ui.FONT_LINE_H) * 0.5f32)
     draw_text_shadowed(mut ctx, shown, tx, ty, ink)
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Text,
-        label,
-        NodeState { value: 0.0f32, checked: false, focused: false },
-        r,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Text, label, 0.0f32, false, true, false, to_mrect(r))
     w
 }
 
@@ -1301,14 +1091,7 @@ pub fn sparkline_bars(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Plot,
-        "",
-        NodeState { value: latest, checked: false, focused: false },
-        sr,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Plot, "", latest, false, true, false, to_mrect(sr))
 }
 
 /// Draws a recessed horizontal proportion gauge at `r` filled to `frac01` (`0..1`)
@@ -1342,14 +1125,7 @@ pub fn share_bar(
         }
     }
 
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Plot,
-        "",
-        NodeState { value: frac, checked: false, focused: false },
-        sr,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Plot, "", frac, false, true, false, to_mrect(sr))
 }
 
 /// Draws a quiet muted section heading label snapped to integer pixels at `(x, y)`.
@@ -1424,14 +1200,7 @@ pub fn palette_modal(
     if ui.is_hovered(ctx, to_mrect(modal_r)) {
         ui.set_capture_mouse(mut ctx, true)
     }
-    push_node(
-        mut ctx,
-        id,
-        marrow.UiRole.Panel,
-        "Commands",
-        NodeState { value: 0.0f32, checked: true, focused: false },
-        modal_r,
-    )
+    ui.push_ui_node(mut ctx, id, marrow.UiRole.Panel, "Commands", 0.0f32, true, true, false, to_mrect(modal_r))
 
     let inner: layout.Rect = layout.inset(modal_r, layout.edges_all(pad))
     let (search_r, after_search): (layout.Rect, layout.Rect) = layout.split_top(inner, PALETTE_SEARCH_H)
@@ -1500,7 +1269,8 @@ pub fn palette_modal(
 /// Emits compact `MOD_ROW_HEIGHT` (`17px`) borderless rows with aligned columns:
 /// status pip, name, fixed right-aligned `µs` timing, uniform `36px` capability
 /// badge (centered text), `10x10` enable checkbox, and `40px` `Reload` button
-/// separated by even `4px` gaps.
+/// separated by even `4px` gaps. Supports persisted mouse-wheel scrolling via
+/// `ui.update_scroll_offset` (keyed by `id_prefix`) clipped to the well interior.
 pub fn mod_list_view(
     mut ctx: ui.UiContext,
     th: StudioTheme,
@@ -1511,11 +1281,13 @@ pub fn mod_list_view(
 ) -> ModListAction {
     let sr: layout.Rect = snap_lrect(area)
     if layout.rect_is_empty(sr) {
+        ui.set_scroll_offset(mut ctx, id_prefix, 0.0f32)
         return ModListAction.None
     }
     recessed_well(mut ctx, th, sr)
     let inner: layout.Rect = layout.inset(sr, layout.edges_all(MOD_WELL_PAD))
     if layout.rect_is_empty(inner) {
+        ui.set_scroll_offset(mut ctx, id_prefix, 0.0f32)
         return ModListAction.None
     }
 
@@ -1535,17 +1307,29 @@ pub fn mod_list_view(
         i += 1u64
     }
 
-    let max_vis: u64 = floor_f32(inner.h / MOD_ROW_HEIGHT).to_u64()
-    let has_scroll: bool = total_matches > max_vis && inner.w > MOD_SCROLL_W + 24.0f32
+    let content_h: f32 = total_matches.to_f32() * MOD_ROW_HEIGHT
+    let scroll_y: f32 = ui.update_scroll_offset(
+        mut ctx,
+        id_prefix,
+        to_mrect(sr),
+        content_h,
+        inner.h,
+        MOD_ROW_HEIGHT,
+    )
+    let scroll_px: f32 = snap_f32(scroll_y)
+    let has_scroll: bool = content_h > inner.h && inner.w > MOD_SCROLL_W + 24.0f32
     let content_w: f32 = if has_scroll {
         inner.w - MOD_SCROLL_W - 2.0f32
     } else {
         inner.w
     }
+    let content_r: layout.Rect = layout.rect(inner.x, inner.y, content_w, inner.h)
+    let view_top: f32 = inner.y
+    let view_bot: f32 = inner.y + inner.h
+    let _clip: u8 = ui.push_clip(mut ctx, to_mrect(content_r))
 
     let action: ModListAction = ModListAction.None
-    let shown: u64 = 0u64
-    let ry: f32 = inner.y
+    let ry: f32 = inner.y - scroll_px
     i = 0u64
     while i < mods.len() {
         let m: ModRowData = mods[i]
@@ -1553,143 +1337,136 @@ pub fn mod_list_view(
             || contains_ascii_icase(m.name, needle)
             || contains_ascii_icase(m.caps_label, needle)
         if matches {
-            if shown >= max_vis {
+            if ry >= view_bot {
                 break
             }
-            let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, MOD_ROW_HEIGHT)
-            let show_reload: bool = row_r.w >= MOD_RELOAD_W + MOD_ROW_PAD_L + MOD_ROW_PAD_R
-            let show_chk: bool = row_r.w >= (if show_reload { MOD_RELOAD_W + MOD_CTRL_GAP } else { 0.0f32 })
-                + CHECKBOX_SIZE + MOD_ROW_PAD_L + MOD_ROW_PAD_R
-            let reload_x: f32 = row_r.x + row_r.w - MOD_RELOAD_W - MOD_ROW_PAD_R
-            let reload_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_RELOAD_H) * 0.5f32)
-            let chk_x: f32 = if show_reload {
-                reload_x - MOD_CTRL_GAP - CHECKBOX_SIZE
-            } else {
-                row_r.x + row_r.w - CHECKBOX_SIZE - MOD_ROW_PAD_R
-            }
-            let chk_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - CHECKBOX_SIZE) * 0.5f32)
-            let reload_r: layout.Rect = layout.rect(reload_x, reload_y, MOD_RELOAD_W, MOD_RELOAD_H)
-            let chk_r: layout.Rect = layout.rect(chk_x, chk_y, CHECKBOX_SIZE, CHECKBOX_SIZE)
+            if ry + MOD_ROW_HEIGHT > view_top {
+                let row_r: layout.Rect = layout.rect(inner.x, ry, content_w, MOD_ROW_HEIGHT)
+                let show_reload: bool = row_r.w >= MOD_RELOAD_W + MOD_ROW_PAD_L + MOD_ROW_PAD_R
+                let show_chk: bool = row_r.w >= (if show_reload { MOD_RELOAD_W + MOD_CTRL_GAP } else { 0.0f32 })
+                    + CHECKBOX_SIZE + MOD_ROW_PAD_L + MOD_ROW_PAD_R
+                let reload_x: f32 = row_r.x + row_r.w - MOD_RELOAD_W - MOD_ROW_PAD_R
+                let reload_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_RELOAD_H) * 0.5f32)
+                let chk_x: f32 = if show_reload {
+                    reload_x - MOD_CTRL_GAP - CHECKBOX_SIZE
+                } else {
+                    row_r.x + row_r.w - CHECKBOX_SIZE - MOD_ROW_PAD_R
+                }
+                let chk_y: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - CHECKBOX_SIZE) * 0.5f32)
+                let reload_r: layout.Rect = layout.rect(reload_x, reload_y, MOD_RELOAD_W, MOD_RELOAD_H)
+                let chk_r: layout.Rect = layout.rect(chk_x, chk_y, CHECKBOX_SIZE, CHECKBOX_SIZE)
 
-            let over_ctrl: bool = (show_reload && ui.is_hovered(ctx, to_mrect(reload_r)))
-                || (show_chk && ui.is_hovered(ctx, to_mrect(chk_r)))
-            let row_hov: bool = ui.is_hovered(ctx, to_mrect(row_r)) && !over_ctrl
-            if row_hov {
-                let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
-                fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, hbg)
-            }
+                let over_ctrl: bool = (show_reload && ui.is_hovered(ctx, to_mrect(reload_r)))
+                    || (show_chk && ui.is_hovered(ctx, to_mrect(chk_r)))
+                let row_hov: bool = ui.is_hovered(ctx, to_mrect(row_r)) && !over_ctrl
+                if row_hov {
+                    let hbg: u32 = if is_high_contrast(th) { th.tokens.surface_2 } else { COL_ROW_HOVER }
+                    fill_sharp(mut ctx, row_r.x, row_r.y, row_r.w, row_r.h, hbg)
+                }
 
-            let dot_col: u32 = if m.traps > 0u32 {
-                th.tokens.danger
-            } else if m.enabled {
-                th.tokens.success
-            } else {
-                th.tokens.text_muted
-            }
-            let label: str = if m.name.len() > 0u64 { m.name } else { m.id }
-            let timing: str = format_mod_timing(m.traps, m.last_us)
+                let dot_col: u32 = if m.traps > 0u32 {
+                    th.tokens.danger
+                } else if m.enabled {
+                    th.tokens.success
+                } else {
+                    th.tokens.text_muted
+                }
+                let label: str = if m.name.len() > 0u64 { m.name } else { m.id }
+                let timing: str = format_mod_timing(m.traps, m.last_us)
 
-            let right_limit: f32 = if show_chk {
-                chk_x - MOD_CTRL_GAP
-            } else if show_reload {
-                reload_x - MOD_CTRL_GAP
-            } else {
-                max_f32(row_r.x, row_r.x + row_r.w - MOD_ROW_PAD_R)
-            }
-            let badge_label: str = if m.traps > 0u32 {
-                "trap"
-            } else if !m.enabled {
-                "off"
-            } else if m.caps_label.len() > 0u64 {
-                m.caps_label
-            } else {
-                "pure"
-            }
-            let badge_tone: u32 = if m.traps > 0u32 {
-                th.tokens.danger
-            } else if !m.enabled {
-                th.tokens.text_muted
-            } else if m.has_host_caps {
-                th.tokens.warning
-            } else {
-                th.tokens.text_secondary
-            }
-            let show_badge: bool = right_limit - row_r.x >= MOD_BADGE_W + 76.0f32
-            if show_badge {
-                let bx: f32 = right_limit - MOD_BADGE_W
-                let by: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - PILL_HEIGHT) * 0.5f32)
-                let _: f32 = status_pill_fixed(
-                    mut ctx,
-                    th,
-                    "${id_prefix}.${m.id}.badge",
-                    badge_label,
-                    badge_tone,
-                    bx,
-                    by,
-                    MOD_BADGE_W,
-                )
-                right_limit = bx - MOD_CTRL_GAP
-            }
+                let right_limit: f32 = if show_chk {
+                    chk_x - MOD_CTRL_GAP
+                } else if show_reload {
+                    reload_x - MOD_CTRL_GAP
+                } else {
+                    max_f32(row_r.x, row_r.x + row_r.w - MOD_ROW_PAD_R)
+                }
+                let badge_label: str = if m.traps > 0u32 {
+                    "trap"
+                } else if !m.enabled {
+                    "off"
+                } else if m.caps_label.len() > 0u64 {
+                    m.caps_label
+                } else {
+                    "pure"
+                }
+                let badge_tone: u32 = if m.traps > 0u32 {
+                    th.tokens.danger
+                } else if !m.enabled {
+                    th.tokens.text_muted
+                } else if m.has_host_caps {
+                    th.tokens.warning
+                } else {
+                    th.tokens.text_secondary
+                }
+                let show_badge: bool = right_limit - row_r.x >= MOD_BADGE_W + 76.0f32
+                if show_badge {
+                    let bx: f32 = right_limit - MOD_BADGE_W
+                    let by: f32 = row_r.y + floor_f32((MOD_ROW_HEIGHT - PILL_HEIGHT) * 0.5f32)
+                    let _: f32 = status_pill_fixed(
+                        mut ctx,
+                        th,
+                        "${id_prefix}.${m.id}.badge",
+                        badge_label,
+                        badge_tone,
+                        bx,
+                        by,
+                        MOD_BADGE_W,
+                    )
+                    right_limit = bx - MOD_CTRL_GAP
+                }
 
-            let left_w: f32 = max_f32(right_limit - row_r.x, 0.0f32)
-            let left_r: layout.Rect = layout.rect(row_r.x, row_r.y, left_w, MOD_ROW_HEIGHT)
-            let row_id: str = "${id_prefix}.${m.id}.row"
-            let text_y: f32 = left_r.y + floor_f32((MOD_ROW_HEIGHT - ui.FONT_LINE_H) * 0.5f32)
-            let lx: f32 = left_r.x + MOD_ROW_PAD_L
-            if left_w >= MOD_ROW_PAD_L + MOD_DOT_SIZE + 2.0f32 {
-                let dy: f32 = left_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_DOT_SIZE) * 0.5f32)
-                fill_sharp(mut ctx, lx, dy, MOD_DOT_SIZE, MOD_DOT_SIZE, dot_col)
-                lx += MOD_DOT_SIZE + MOD_DOT_GAP
-            }
-            let label_right: f32 = right_limit
-            if timing.len() > 0u64 && right_limit - lx >= MOD_TIMING_W + MOD_CTRL_GAP + 16.0f32 {
-                let max_timing_w: f32 = max_f32(right_limit - lx - 16.0f32, 0.0f32)
-                let fit_m: str = truncate_head(timing, max_timing_w)
-                let mw: f32 = ui.measure_text(fit_m, 1.0f32)
-                let mx: f32 = max_f32(lx, right_limit - mw)
-                let mcol: u32 = if m.traps > 0u32 { th.tokens.danger } else { th.tokens.text_muted }
-                draw_text_shadowed(mut ctx, fit_m, mx, text_y, mcol)
-                let col_left: f32 = min_f32(mx, right_limit - MOD_TIMING_W)
-                label_right = col_left - MOD_CTRL_GAP
-            }
-            if label.len() > 0u64 && label_right > lx {
-                let fit_l: str = truncate_head(label, label_right - lx)
-                let lcol: u32 = if m.enabled { th.tokens.text_primary } else { th.tokens.text_muted }
-                draw_text_shadowed(mut ctx, fit_l, lx, text_y, lcol)
-            }
-            if row_hov { ui.set_capture_mouse(mut ctx, true) }
-            let row_inj: bool = poll_injected_click(mut ctx, row_id, marrow.UiRole.Button)
-            let row_clicked: bool = (row_hov && ctx.mouse_clicked) || row_inj
-            push_node(
-                mut ctx,
-                row_id,
-                marrow.UiRole.Button,
-                label,
-                NodeState { value: 0.0f32, checked: row_clicked, focused: false },
-                left_r,
-            )
+                let left_w: f32 = max_f32(right_limit - row_r.x, 0.0f32)
+                let left_r: layout.Rect = layout.rect(row_r.x, row_r.y, left_w, MOD_ROW_HEIGHT)
+                let row_id: str = "${id_prefix}.${m.id}.row"
+                let text_y: f32 = left_r.y + floor_f32((MOD_ROW_HEIGHT - ui.FONT_LINE_H) * 0.5f32)
+                let lx: f32 = left_r.x + MOD_ROW_PAD_L
+                if left_w >= MOD_ROW_PAD_L + MOD_DOT_SIZE + 2.0f32 {
+                    let dy: f32 = left_r.y + floor_f32((MOD_ROW_HEIGHT - MOD_DOT_SIZE) * 0.5f32)
+                    fill_sharp(mut ctx, lx, dy, MOD_DOT_SIZE, MOD_DOT_SIZE, dot_col)
+                    lx += MOD_DOT_SIZE + MOD_DOT_GAP
+                }
+                let label_right: f32 = right_limit
+                if timing.len() > 0u64 && right_limit - lx >= MOD_TIMING_W + MOD_CTRL_GAP + 16.0f32 {
+                    let max_timing_w: f32 = max_f32(right_limit - lx - 16.0f32, 0.0f32)
+                    let fit_m: str = truncate_head(ctx, timing, max_timing_w)
+                    let mw: f32 = ui.measure_text_ctx(ctx, fit_m, 1.0f32)
+                    let mx: f32 = max_f32(lx, right_limit - mw)
+                    let mcol: u32 = if m.traps > 0u32 { th.tokens.danger } else { th.tokens.text_muted }
+                    draw_text_shadowed(mut ctx, fit_m, mx, text_y, mcol)
+                    let col_left: f32 = min_f32(mx, right_limit - MOD_TIMING_W)
+                    label_right = col_left - MOD_CTRL_GAP
+                }
+                if label.len() > 0u64 && label_right > lx {
+                    let fit_l: str = truncate_head(ctx, label, label_right - lx)
+                    let lcol: u32 = if m.enabled { th.tokens.text_primary } else { th.tokens.text_muted }
+                    draw_text_shadowed(mut ctx, fit_l, lx, text_y, lcol)
+                }
+                if row_hov { ui.set_capture_mouse(mut ctx, true) }
+                let row_inj: bool = poll_injected_click(mut ctx, row_id, marrow.UiRole.Button)
+                let row_clicked: bool = (row_hov && ctx.mouse_clicked) || row_inj
+                ui.push_ui_node(mut ctx, row_id, marrow.UiRole.Button, label, 0.0f32, row_clicked, true, false, to_mrect(left_r))
 
-            let next_on: bool = if show_chk {
-                checkbox(mut ctx, th, "${id_prefix}.${m.id}.toggle", m.enabled, chk_x, chk_y)
-            } else {
-                m.enabled
-            }
-            let reload_clicked: bool = if show_reload {
-                bevel_button(mut ctx, th, "${id_prefix}.${m.id}.reload", "Reload", reload_r)
-            } else {
-                false
-            }
+                let next_on: bool = if show_chk {
+                    checkbox(mut ctx, th, "${id_prefix}.${m.id}.toggle", m.enabled, chk_x, chk_y)
+                } else {
+                    m.enabled
+                }
+                let reload_clicked: bool = if show_reload {
+                    bevel_button(mut ctx, th, "${id_prefix}.${m.id}.reload", "Reload", reload_r)
+                } else {
+                    false
+                }
 
-            if reload_clicked {
-                action = ModListAction.Reload { slot: m.slot }
-            } else if next_on != m.enabled {
-                action = ModListAction.Toggle { slot: m.slot, enabled: next_on }
-            } else if row_clicked && action == ModListAction.None {
-                action = ModListAction.Select { slot: m.slot }
+                if reload_clicked {
+                    action = ModListAction.Reload { slot: m.slot }
+                } else if next_on != m.enabled {
+                    action = ModListAction.Toggle { slot: m.slot, enabled: next_on }
+                } else if row_clicked && action == ModListAction.None {
+                    action = ModListAction.Select { slot: m.slot }
+                }
             }
-
             ry += MOD_ROW_HEIGHT
-            shown += 1u64
         }
         i += 1u64
     }
@@ -1703,6 +1480,7 @@ pub fn mod_list_view(
         let ey: f32 = inner.y + floor_f32((min_f32(MOD_ROW_HEIGHT, inner.h) - ui.FONT_LINE_H) * 0.5f32)
         draw_text_shadowed(mut ctx, empty_msg, inner.x + 6.0f32, ey, th.tokens.text_muted)
     }
+    ui.pop_clip(mut ctx)
 
     if has_scroll {
         let track: layout.Rect = layout.rect(
@@ -1712,9 +1490,8 @@ pub fn mod_list_view(
             inner.h,
         )
         draw_bevel_1px(mut ctx, track, th.tokens.slot_bevel_dark, th.tokens.slot_bevel_dark, th.tokens.border_inner)
-        let content_h: f32 = total_matches.to_f32() * MOD_ROW_HEIGHT
         let thumb: layout.Rect = layout.clamp_inside(
-            snap_lrect(layout.scrollbar_thumb(track, inner.h, content_h, 0.0f32, 12.0f32)),
+            snap_lrect(layout.scrollbar_thumb(track, inner.h, content_h, scroll_y, 12.0f32)),
             track,
         )
         if !layout.rect_is_empty(thumb) {
@@ -1733,7 +1510,7 @@ pub fn keycap(mut ctx: ui.UiContext, th: StudioTheme, label: str, x: f32, y: f32
     }
     let sx: f32 = snap_f32(x)
     let sy: f32 = snap_f32(y)
-    let tw: f32 = ui.measure_text(label, 1.0f32)
+    let tw: f32 = ui.measure_text_ctx(ctx, label, 1.0f32)
     let w: f32 = max_f32(KEYCAP_HEIGHT, snap_f32(tw) + 8.0f32)
     let r: layout.Rect = layout.rect(sx, sy, w, KEYCAP_HEIGHT)
     fill_sharp(mut ctx, r.x, r.y, r.w, r.h, th.tokens.border_outer)
@@ -1755,13 +1532,6 @@ pub fn keycap(mut ctx: ui.UiContext, th: StudioTheme, label: str, x: f32, y: f32
     let ty: f32 = r.y + floor_f32((r.h - 2.0f32 - ui.FONT_LINE_H) * 0.5f32)
     draw_text_shadowed(mut ctx, label, tx, ty, th.tokens.text_primary)
 
-    push_node(
-        mut ctx,
-        "keycap.${label}",
-        marrow.UiRole.Text,
-        label,
-        NodeState { value: 0.0f32, checked: false, focused: false },
-        r,
-    )
+    ui.push_ui_node(mut ctx, "keycap.${label}", marrow.UiRole.Text, label, 0.0f32, false, true, false, to_mrect(r))
     w
 }

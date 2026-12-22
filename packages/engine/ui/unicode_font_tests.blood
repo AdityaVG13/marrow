@@ -1,0 +1,482 @@
+namespace ui
+
+// Pure CPU unit tests for `unicode_font.blood` (`UiFontBridge`) and `text_field.blood`
+// (`UiTextFieldState` / `draw_text_field`). Zero FFI capability usage.
+
+priv fn uf_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d: f32 = a - b
+    if d < 0.0f32 { -d <= eps } else { d <= eps }
+}
+
+priv fn uf_make_rgba(w: i32, h: i32) -> Vec<u8> {
+    Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+}
+
+priv fn uf_set_px(mut buf: Vec<u8>, w: i32, x: i32, y: i32, a: u8) {
+    let off: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    buf[off] = 255u8
+    buf[off + 1u64] = 255u8
+    buf[off + 2u64] = 255u8
+    buf[off + 3u64] = a
+}
+
+priv fn uf_push_sec(mut b: std.bytes.Bytes, code: u8) {
+    b.push_byte(0xC2u8)
+    b.push_byte(0xA7u8)
+    b.push_byte(code)
+}
+
+priv fn uf_bytes_str(b: std.bytes.Bytes) -> str {
+    finish_utf8(b)
+}
+
+priv fn uf_push_ascii(mut ctx: UiContext, c: u8) {
+    push_char_input(mut ctx, c.to_u32())
+}
+
+priv fn uf_field_key(n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("field_")
+    if n == 0u64 {
+        b.push_byte('0')
+        return uf_bytes_str(b)
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let v: u64 = n
+    while v > 0u64 {
+        digits[len] = (48u64 + (v % 10u64)).to_u8()
+        v /= 10u64
+        len += 1u64
+    }
+    while len > 0u64 {
+        len -= 1u64
+        b.push_byte(digits[len])
+    }
+    uf_bytes_str(b)
+}
+
+priv fn uf_assert_all_zero_radius(mut ctx: UiContext) {
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    assert raw.len() == count * UI_INSTANCE_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let radius_px: u8 = raw[i * UI_INSTANCE_BYTES + 28u64]
+        assert radius_px == 0u8
+        i += 1u64
+    }
+}
+
+priv fn uf_count_solid_color_quads(ctx: UiContext, rgba: u32) -> u64 {
+    let want: u32 = pack_rgba_le(rgba)
+    let w0: u8 = (want & 0xFFu32).to_u8()
+    let w1: u8 = ((want >> 8u32) & 0xFFu32).to_u8()
+    let w2: u8 = ((want >> 16u32) & 0xFFu32).to_u8()
+    let w3: u8 = ((want >> 24u32) & 0xFFu32).to_u8()
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let count: u64 = ctx.inst_count.to_u64()
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * UI_INSTANCE_BYTES
+        let flags: u8 = raw[base + 31u64]
+        if flags == 0u8
+            && raw[base + 24u64] == w0
+            && raw[base + 25u64] == w1
+            && raw[base + 26u64] == w2
+            && raw[base + 27u64] == w3
+        {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    hits
+}
+
+test "ui font bridge default json reference space and rollback" {
+    let bridge: UiFontBridge = UiFontBridge.new()
+    assert font_dirty_mask(bridge) == 0u32
+    assert font_atlas_page_count(bridge.system.atlas) == 0u64
+    assert mc_shadow_color(0xFFFFFFFFu32) == font.mc_shadow_color(0xFFFFFFFFu32)
+    assert mc_shadow_color(0xFF8040CCu32) == font.mc_shadow_color(0xFF8040CCu32)
+
+    // Invalid JSON fails without modifying defs.
+    let bad_ok: bool = try {
+        let _ = load_default_json(mut bridge, "{not json")?
+        true
+    } catch {
+        font.McFontError.InvalidJson => false,
+        e => fail e,
+    }
+    assert !bad_ok
+    assert bridge.system.defs.len() == 0u64
+
+    // Missing reference fails and rolls back the pushed default definition.
+    let ref_json: str = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}"
+    let miss_ok: bool = try {
+        let _ = load_default_json(mut bridge, ref_json)?
+        true
+    } catch {
+        font.McFontError.MissingReference => false,
+        e => fail e,
+    }
+    assert !miss_ok
+    assert bridge.system.defs.len() == 0u64
+
+    // Register referenced space provider and resolve default.json cleanly.
+    let space_json: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}"
+    register_font_json(mut bridge, "minecraft:include/space", space_json)?
+    let loaded_count: u32 = load_default_json(mut bridge, ref_json)?
+    assert loaded_count == 1u32
+    let sp_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 32u32)
+    assert sp_uv is .Some(_)
+    if sp_uv is .Some(g) {
+        assert g.found
+        assert g.advance == 4u16
+        assert g.w == 0u16 && g.h == 0u16
+    }
+}
+
+test "ui font bridge bitmap unihex unicode lookup and ctx advance sync" {
+    let bridge: UiFontBridge = UiFontBridge.new()
+    // 1x4 row of 8x8 glyphs: 'A', 'i', e-acute (U+00E9), u-umlaut (U+00FC).
+    let def_json: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}},{\"type\":\"bitmap\",\"file\":\"minecraft:font/test_sheet.png\",\"ascent\":7,\"height\":8,\"chars\":[\"Ai\\u00e9\\u00fc\"]}]}"
+    let sheet: Vec<u8> = uf_make_rgba(32i32, 8i32)
+    // 'A' (col 0): rightmost x=4 -> width 5 -> advance 6.
+    uf_set_px(mut sheet, 32i32, 4i32, 1i32, 255u8)
+    // 'i' (col 1): rightmost x=0 -> width 1 -> advance 2.
+    uf_set_px(mut sheet, 32i32, 8i32, 2i32, 255u8)
+    // e-acute (col 2): rightmost x=3 -> width 4 -> advance 5.
+    uf_set_px(mut sheet, 32i32, 19i32, 3i32, 255u8)
+    // u-umlaut (col 3): rightmost x=4 -> width 5 -> advance 6.
+    uf_set_px(mut sheet, 32i32, 28i32, 3i32, 255u8)
+
+    let _ = load_default_json(mut bridge, def_json)?
+    let added_bmp: u32 = load_bitmap_provider_by_file(mut bridge, "font/test_sheet.png", std.Vec.view_of(sheet), 32i32, 8i32)?
+    assert added_bmp == 4u32
+    assert (font_dirty_mask(bridge) & 1u32) == 1u32
+
+    // Direct load_bitmap_provider for middle dot (U+00B7) to test extended symbol advance sync.
+    let ext_cps: Vec<u32> = Vec.new<u32>()
+    ext_cps.push(0x00B7u32)
+    let ext_bp: font.BitmapProvider = font.BitmapProvider {
+        file: "minecraft:font/ext.png"
+        ascent: 7i32
+        height: 8i32
+        rows: 1u32
+        cols: 1u32
+        codepoints: move ext_cps
+    }
+    let ext_rgba: Vec<u8> = uf_make_rgba(8i32, 8i32)
+    uf_set_px(mut ext_rgba, 8i32, 1i32, 4i32, 255u8) // width 2 -> advance 3
+    let added_ext: u32 = load_bitmap_provider(mut bridge, ext_bp, std.Vec.view_of(ext_rgba), 8i32, 8i32)?
+    assert added_ext == 1u32
+
+    // Load Unifont .hex lines with CRLF, blank line, duplicate e-acute (skipped),
+    // Cyrillic Zhe (0416), CJK Zhong (4E2D), and supplementary fire emoji (01F525).
+    let hex_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    hex_buf.push_str("00E9:0000180000003C66667E60663C000000\r\n")
+    hex_buf.push_str("\n")
+    hex_buf.push_str("not-a-valid-line\n")
+    hex_buf.push_str("0416:00000000C3C3663C3C66C3C300000000\n")
+    hex_buf.push_str("4E2D:010001007FFC4104410441047FFC010001000100010001000100010000000000\r\n")
+    hex_buf.push_str("01F525:0100038007C00FE01FF03FF83FF87FFC7FFC7FFC3FF83FF81FF00FE007C00000\n")
+    let empty_ov: [font.UnihexSizeOverride; 0] = []
+    let added_uni: u32 = load_unihex_bytes(mut bridge, hex_buf.view_of(), empty_ov)?
+    assert added_uni == 3u32
+
+    // Verify real atlas UVs and page index for accented, Cyrillic, CJK, and emoji scalars.
+    let e_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 0x00E9u32)
+    let u_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 0x00FCu32)
+    let zh_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 0x0416u32)
+    let cn_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 0x4E2Du32)
+    let fire_uv: Option<GlyphUv> = lookup_glyph_uv(bridge, 0x1F525u32)
+    assert e_uv is .Some(_) && u_uv is .Some(_) && zh_uv is .Some(_) && cn_uv is .Some(_) && fire_uv is .Some(_)
+    if e_uv is .Some(ge) {
+        assert ge.found && ge.page == 0u16 && ge.u1 > ge.u0 && ge.v1 > ge.v0 && ge.advance == 5u16
+    }
+    if zh_uv is .Some(gz) {
+        assert gz.found && gz.page == 0u16 && gz.u1 > gz.u0 && gz.v1 > gz.v0 && gz.advance > 0u16
+    }
+    if cn_uv is .Some(gc) {
+        assert gc.found && gc.page == 0u16 && gc.u1 > gc.u0 && gc.v1 > gc.v0 && gc.advance > 0u16
+    }
+    if fire_uv is .Some(gf) {
+        assert gf.found && gf.page == 0u16 && gf.u1 > gf.u0 && gf.v1 > gf.v0 && gf.advance > 0u16
+    }
+
+    // Missing codepoint returns .None (never '?'), while lookup_glyph_uv_or_tofu uses U+FFFD.
+    assert lookup_glyph_uv(bridge, 0x1F600u32) is .None
+    assert lookup_glyph_uv_or_tofu(bridge, 0x1F600u32) is .None
+    let t: GlyphUv = ensure_tofu_fallback(mut bridge)?
+    assert t.found && t.advance == font.TOFU_FALLBACK_ADVANCE.to_u16()
+    let fb: Option<GlyphUv> = lookup_glyph_uv_or_tofu(bridge, 0x1F600u32)
+    assert fb is .Some(_)
+    if fb is .Some(ft) {
+        assert !ft.found && ft.u1 > ft.u0 && ft.v1 > ft.v0
+    }
+
+    // Sync glyph advances into UiContext.glyph_advances[0..128].
+    let ctx: UiContext = UiContext.new()
+    ctx.glyph_advances[65u64 - 32u64] = 99.0f32
+    ctx.glyph_advances[105u64 - 32u64] = 99.0f32
+    ctx.glyph_advances[GLYPH_MIDDOT.to_u64()] = 99.0f32
+    sync_glyph_advances_into_ctx(mut bridge, mut ctx)
+    assert uf_approx(ctx.glyph_advances[0u64], 4.0f32, 0.001f32)
+    assert uf_approx(ctx.glyph_advances[65u64 - 32u64], 6.0f32, 0.001f32)
+    assert uf_approx(ctx.glyph_advances[105u64 - 32u64], 2.0f32, 0.001f32)
+    assert uf_approx(ctx.glyph_advances[GLYPH_MIDDOT.to_u64()], 3.0f32, 0.001f32)
+    assert uf_approx(measure_text_ctx(ctx, "A i", 1.0f32), 12.0f32, 0.001f32)
+
+    // Measure UTF-8 with section-sign formatting, bold toggle, and newline split.
+    let s_plain: str = "Ai"
+    assert measure_utf8(bridge, s_plain, false) == 8i32
+    assert measure_utf8(bridge, s_plain, true) == 10i32
+
+    let rich: std.bytes.Bytes = std.bytes.Bytes.new()
+    uf_push_sec(mut rich, 'a')
+    rich.push_byte('A') // 6
+    uf_push_sec(mut rich, 'l')
+    rich.push_byte('i') // 2 + 1 = 3
+    uf_push_sec(mut rich, 'r')
+    rich.push_byte('i') // 2
+    let rich_s: str = uf_bytes_str(rich)
+    assert measure_utf8(bridge, rich_s, false) == 11i32
+
+    // Multiline picks widest line and skips CR.
+    let ml: str = "i\r\nAi"
+    assert measure_utf8(bridge, ml, false) == 8i32
+
+    // Unicode measurement includes Cyrillic, CJK, and emoji advances.
+    let uni_s: str = "A\u{00E9}\u{0416}\u{4E2D}\u{1F525}"
+    let w_uni: i32 = measure_utf8(bridge, uni_s, false)
+    assert w_uni > 11i32
+    assert measure_utf8(bridge, uni_s, true) == w_uni + 5i32
+}
+
+test "ui font bridge multi page tracking and mock gl upload" {
+    let bridge: UiFontBridge = UiFontBridge.new()
+    // Four 300x300 glyphs force shelf packing across pages 0, 1, 2, 3 (page size is 512x512).
+    let cell: Vec<u8> = uf_make_rgba(300i32, 300i32)
+    uf_set_px(mut cell, 300i32, 299i32, 0i32, 255u8)
+    let g0: font.GlyphEntry = font.pack_glyph_rgba(mut bridge.system.atlas, 0xE000u32, 300u16, 300u16, 8i16, 8u16, std.Vec.view_of(cell))?
+    let g1: font.GlyphEntry = font.pack_glyph_rgba(mut bridge.system.atlas, 0xE001u32, 300u16, 300u16, 8i16, 8u16, std.Vec.view_of(cell))?
+    assert g0.page == 0u16 && g1.page == 1u16
+    assert font_atlas_page_count(bridge.system.atlas) == 2u64
+    assert font_dirty_mask(bridge) == 3u32
+    if lookup_glyph_uv(bridge, 0xE001u32) is .Some(uv1) {
+        assert uv1.page == 1u16
+    } else {
+        assert false
+    }
+
+    // Uninitialized GL must not upload or clear dirty_mask.
+    let gl_u: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(0u32)
+    let n_u: u32 = provide { gl_api.MockGlDispatch(gl_u) } {
+        upload_dirty_pages_gl(mut bridge, 7u32)
+    }
+    assert n_u == 0u32
+    assert font_dirty_mask(bridge) == 3u32
+    gl_api.mock_gl_close(move gl_u)
+
+    // tex_array == 0 is also a safe no-op.
+    let gl_ok: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    let n_zero: u32 = provide { gl_api.MockGlDispatch(gl_ok) } {
+        upload_dirty_pages_gl(mut bridge, 0u32)
+    }
+    assert n_zero == 0u32
+    assert font_dirty_mask(bridge) == 3u32
+
+    // Ready GL uploads both dirty layers and clears dirty_mask.
+    let n_ok: u32 = provide { gl_api.MockGlDispatch(gl_ok) } {
+        upload_dirty_pages_gl(mut bridge, 7u32)
+    }
+    assert n_ok == 2u32
+    assert font_dirty_mask(bridge) == 0u32
+    let upload_calls: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(gl_ok, |mut st: gl_api.MockGlState| -> u64 {
+        let c: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == gl_api.GlCallTag.UploadTex2dArrayLayer {
+                c += 1u64
+            }
+            i += 1u64
+        }
+        c
+    })
+    assert upload_calls == 2u64
+    gl_api.mock_gl_close(move gl_ok)
+}
+
+test "ui text field unicode typing selection clipboard undo redo and escape blur" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(20.0f32, 30.0f32, 180.0f32, 20.0f32)
+
+    // Frame 1: unfocused renders sharp 0px placeholder and does not consume char_queue.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    uf_push_ascii(mut ctx, 'x')
+    let e0: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert !e0.focused && !e0.hovered && !e0.changed
+    assert e0.text == ""
+    assert ctx.char_count == 1u8
+    uf_assert_all_zero_radius(mut ctx)
+
+    // Frame 2: click to focus and type Unicode "caf" + e-acute + fire emoji.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 40.0f32, 40.0f32, true, true, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    uf_push_ascii(mut ctx, 'c')
+    uf_push_ascii(mut ctx, 'a')
+    uf_push_ascii(mut ctx, 'f')
+    push_char_input(mut ctx, 0x00E9u32)
+    push_char_input(mut ctx, 0x1F525u32)
+    let e1: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 5u32)
+    assert e1.focused && e1.hovered && e1.changed
+    assert e1.text == "caf\u{00E9}\u{1F525}"
+    assert ctx.focused_id == "mod:jei/search"
+    // Verify sharp 0px caret quad emitted.
+    uf_assert_all_zero_radius(mut ctx)
+    assert uf_count_solid_color_quads(ctx, ctx.active_tokens.text_primary) >= 1u64
+
+    // max_chars = 5 blocks a 6th character even though bytes fit.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    uf_push_ascii(mut ctx, '!')
+    let e_cap: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 5u32)
+    assert !e_cap.changed
+    assert e_cap.text == "caf\u{00E9}\u{1F525}"
+
+    // Select all (Ctrl+A) and copy (Ctrl+C): emits selection highlight quad and clipboard payload.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_A)
+    push_key_input(mut ctx, input.KEY_C)
+    let e_sel: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_sel.focused
+    assert e_sel.selection.0 == 0u64 && e_sel.selection.1 == e_sel.text.len()
+    assert e_sel.clipboard_write is .Some(_)
+    if text_field_take_clipboard_write(mut ctx) is .Some(cw) {
+        assert cw == "caf\u{00E9}\u{1F525}"
+    } else {
+        assert false
+    }
+    assert text_field_take_clipboard_write(mut ctx) is .None
+    uf_assert_all_zero_radius(mut ctx)
+    let sel_col: u32 = (ctx.active_tokens.border_focus & 0xFFFF_FF00u32) | 0x66u32
+    assert uf_count_solid_color_quads(ctx, sel_col) >= 1u64
+
+    // Cut (Ctrl+X) then paste (Ctrl+V).
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_X)
+    let e_cut: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_cut.changed && e_cut.text == ""
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_V)
+    let e_paste: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_paste.paste_requested && e_paste.changed
+    assert e_paste.text == "caf\u{00E9}\u{1F525}"
+
+    // Undo (Ctrl+Z) restores empty, redo (Ctrl+Y) restores pasted text.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_Z)
+    let e_undo: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_undo.changed && e_undo.text == ""
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_Y)
+    let e_redo: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_redo.changed && e_redo.text == "caf\u{00E9}\u{1F525}"
+
+    // Navigation: Home + Shift+Right selects 'c', Backspace removes it, Delete removes 'a'.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_key_input(mut ctx, input.KEY_HOME)
+    let _ = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_shift_down(mut ctx, true)
+    push_key_input(mut ctx, input.KEY_RIGHT)
+    let e_sr: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_sr.selection == (0u64, 1u64)
+
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_key_input(mut ctx, input.KEY_BACKSPACE)
+    push_key_input(mut ctx, input.KEY_DELETE)
+    push_key_input(mut ctx, input.KEY_F8) // unrelated key must stay queued
+    let e_bd: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 16u32)
+    assert e_bd.changed && e_bd.text == "f\u{00E9}\u{1F525}"
+    let left_keys: Vec<u32> = drain_keys(mut ctx)
+    assert left_keys.len() == 1u64 && left_keys[0u64] == input.KEY_F8
+
+    // Ctrl+Left word jump and End key.
+    text_field_set_text(mut ctx, "search", "iron ingot")
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, input.KEY_LEFT)
+    let e_wj: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 32u32)
+    assert e_wj.cursor == 5u64
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_key_input(mut ctx, input.KEY_END)
+    let e_end: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 32u32)
+    assert e_end.cursor == 10u64
+
+    // Escape cancels and blurs focus.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_key_input(mut ctx, input.KEY_ESCAPE)
+    let e_esc: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 32u32)
+    assert e_esc.cancelled && !e_esc.focused && !e_esc.submitted
+    assert ctx.focused_id == ""
+
+    // Re-focus and Enter submits and blurs focus.
+    begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 40.0f32, 40.0f32, true, true, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    push_key_input(mut ctx, input.KEY_ENTER)
+    let e_ent: TextFieldEvent = draw_text_field(mut ctx, "search", r, "Filter...", 32u32)
+    assert e_ent.submitted && !e_ent.focused && !e_ent.cancelled
+    assert ctx.focused_id == ""
+
+    // Qualified IDs isolate same local ID across different owning mods.
+    set_owner_mod(mut ctx, "laserio")
+    assert text_field_text(ctx, "search") == ""
+    text_field_set_text(mut ctx, "search", "copper")
+    assert text_field_text(ctx, "search") == "copper"
+    set_owner_mod(mut ctx, "jei")
+    assert text_field_text(ctx, "search") == "iron ingot"
+}
+
+test "ui text field state pool eviction stays bounded and remove works" {
+    let st: UiTextFieldState = UiTextFieldState.new()
+    assert UiTextFieldState.len(st) == 0u64
+    let i: u64 = 0u64
+    while i < MAX_TEXT_FIELDS + 16u64 {
+        let key: str = uf_field_key(i)
+        UiTextFieldState.set_text(mut st, key, "v", 16u32)
+        i += 1u64
+    }
+    assert UiTextFieldState.len(st) == MAX_TEXT_FIELDS
+    // Oldest entry ("field_0") was evicted; newest survives.
+    assert UiTextFieldState.get_text(st, "field_0") == ""
+    let newest: str = uf_field_key(MAX_TEXT_FIELDS + 15u64)
+    assert UiTextFieldState.get_text(st, newest) == "v"
+    assert UiTextFieldState.remove(mut st, newest)
+    assert UiTextFieldState.len(st) == MAX_TEXT_FIELDS - 1u64
+    assert UiTextFieldState.get_text(st, newest) == ""
+    assert !UiTextFieldState.remove(mut st, "nonexistent")
+}

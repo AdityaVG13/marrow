@@ -1,0 +1,377 @@
+namespace ui
+
+// Unicode font bridge wiring `packages/engine/font` (`FontSystem`, `FontAtlasPages`,
+// `parse_mc_font_json`, `ingest_bitmap_sheet`, `ingest_unihex_line`, `lookup_glyph`,
+// `measure_text_px`, `mc_shadow_color`) directly into `ui` without breaking the
+// existing 128-slot `UiContext.glyph_advances` fast path.
+
+/// Width and height in texels of each `GL_TEXTURE_2D_ARRAY` glyph atlas page (`512`).
+pub const FONT_BRIDGE_PAGE_SIZE: u16 = font.ATLAS_PAGE_SIZE
+
+/// Maximum number of `GL_TEXTURE_2D_ARRAY` glyph atlas layers (`32`).
+pub const FONT_BRIDGE_MAX_PAGES: u16 = font.ATLAS_MAX_PAGES
+
+/// Default root Minecraft font definition resource ID (`"minecraft:default"`).
+pub const FONT_BRIDGE_DEFAULT_ID: str = "minecraft:default"
+
+/// Resolved normalized atlas coordinates, array layer, and metrics for one Unicode glyph.
+@derive(Copy, Eq)
+pub struct GlyphUv {
+    /// Zero-based `GL_TEXTURE_2D_ARRAY` layer index (`0..31`).
+    pub page: u16
+    /// Left normalized atlas UV coordinate (`0..65535`).
+    pub u0: u16
+    /// Top normalized atlas UV coordinate (`0..65535`).
+    pub v0: u16
+    /// Right normalized atlas UV coordinate (`0..65535`).
+    pub u1: u16
+    /// Bottom normalized atlas UV coordinate (`0..65535`).
+    pub v1: u16
+    /// Packed glyph width in texels (`0` for invisible space glyphs).
+    pub w: u16
+    /// Packed glyph height in texels (`0` for invisible space glyphs).
+    pub h: u16
+    /// Vertical baseline offset in logical pixels.
+    pub ascent: i16
+    /// Horizontal advance in logical pixels (excluding bold `+1px`).
+    pub advance: u16
+    /// `true` when the queried codepoint matched directly; `false` for `U+FFFD` tofu fallback.
+    pub found: bool
+}
+
+/// Bridges `font.FontSystem` into `ui`, tracking dirty `512x512` `GL_TEXTURE_2D_ARRAY`
+/// layers (up to `32` layers in `dirty_mask`) for deferred GPU upload.
+pub struct UiFontBridge {
+    /// Underlying Minecraft font definition registry and paged `512x512` RGBA8 atlas.
+    pub system: font.FontSystem
+    /// Bitmask of dirty `512x512` `GL_TEXTURE_2D_ARRAY` layers (bit `i` = layer `i`).
+    pub dirty_mask: u32
+    /// Root font definition ID resolved by `load_default_json` (`"minecraft:default"`).
+    pub root_id: str
+}
+
+/// Creates an empty `UiFontBridge` with default font options and zero allocated atlas pages.
+pub fn UiFontBridge.new() -> UiFontBridge {
+    UiFontBridge {
+        system: font.new_font_system()
+        dirty_mask: 0u32
+        root_id: FONT_BRIDGE_DEFAULT_ID.clone()
+    }
+}
+
+priv fn sync_atlas_dirty_mask(mut bridge: UiFontBridge) {
+    bridge.dirty_mask |= bridge.system.atlas.dirty_mask
+}
+
+priv fn glyph_entry_to_uv(g: font.GlyphEntry, found: bool) -> GlyphUv {
+    GlyphUv {
+        page: g.page
+        u0: g.u0
+        v0: g.v0
+        u1: g.u1
+        v1: g.v1
+        w: g.w
+        h: g.h
+        ascent: g.ascent
+        advance: g.advance
+        found: found
+    }
+}
+
+priv fn pop_last_font_def(mut bridge: UiFontBridge) {
+    let _ = try {
+        let _d: font.NamedFontDef = bridge.system.defs.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+}
+
+/// Parses and registers a named Minecraft font JSON definition (for example
+/// `"minecraft:include/space"` or `"minecraft:include/default"`) on `bridge`
+/// before resolving `load_default_json`.
+pub fn register_font_json(mut bridge: UiFontBridge, id: str, json_bytes: [u8]) fails { font.McFontError } {
+    font.font_system_load_json(mut bridge.system, id, json_bytes)?
+}
+
+/// Parses `json_bytes` as `bridge.root_id` (`"minecraft:default"`), resolves all active
+/// `reference` providers, applies `space` provider advances into the atlas, and returns
+/// the number of flattened active providers.
+///
+/// Leaves `bridge.system.defs` unchanged if parsing or reference resolution fails.
+pub fn load_default_json(mut bridge: UiFontBridge, json_bytes: [u8]) -> u32 fails { font.McFontError } {
+    let def: font.McFontDef = font.parse_mc_font_json(json_bytes)?
+    let prev_len: u64 = bridge.system.defs.len()
+    bridge.system.defs.push(font.NamedFontDef {
+        id: bridge.root_id.clone()
+        def: move def
+    })
+    let res_ok: bool = try {
+        font.font_system_resolve(mut bridge.system, bridge.root_id)?
+        true
+    } catch {
+        e => {
+            while bridge.system.defs.len() > prev_len {
+                pop_last_font_def(mut bridge)
+            }
+            fail e
+        },
+    }
+    if res_ok {
+        font.font_system_apply_spaces(mut bridge.system)?
+    }
+    sync_atlas_dirty_mask(mut bridge)
+    bridge.system.providers.len().to_u32()
+}
+
+/// Packs all non-empty glyphs from `provider` and its RGBA8 sprite sheet into `bridge`
+/// (first provider wins), updating `bridge.dirty_mask` and returning newly packed count.
+pub fn load_bitmap_provider(
+    mut bridge: UiFontBridge,
+    provider: font.BitmapProvider,
+    rgba: [u8],
+    sheet_w: i32,
+    sheet_h: i32,
+) -> u32 fails { font.McFontError } {
+    let added: u32 = font.ingest_bitmap_sheet(mut bridge.system.atlas, provider, rgba, sheet_w, sheet_h)?
+    sync_atlas_dirty_mask(mut bridge)
+    added
+}
+
+/// Ingests an RGBA8 sprite sheet for every resolved `BitmapProvider` in
+/// `bridge.system.providers` whose normalized `file` resource ID matches `file`.
+/// Returns the total number of newly packed glyphs across matching providers.
+pub fn load_bitmap_provider_by_file(
+    mut bridge: UiFontBridge,
+    file: str,
+    rgba: [u8],
+    sheet_w: i32,
+    sheet_h: i32,
+) -> u32 fails { font.McFontError } {
+    let target: str = font.normalize_font_id(file)
+    let added: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bridge.system.providers.len() {
+        match bridge.system.providers[i].kind {
+            .Bitmap(bp) => {
+                if font.normalize_font_id(bp.file) == target {
+                    added += font.ingest_bitmap_sheet(mut bridge.system.atlas, bp, rgba, sheet_w, sheet_h)?
+                }
+            },
+            .Space(_) => {},
+            .Unihex(_) => {},
+            .Reference(_) => {},
+            .Ttf(_) => {},
+        }
+        i += 1u64
+    }
+    sync_atlas_dirty_mask(mut bridge)
+    added
+}
+
+/// Parses newline-delimited GNU Unifont `.hex` bytes (`LF` or `CRLF`) and packs every
+/// valid, not-yet-present glyph into `bridge` using `overrides`. Blank and malformed
+/// lines are skipped cleanly. Returns the number of newly packed glyphs.
+pub fn load_unihex_bytes(
+    mut bridge: UiFontBridge,
+    hex_bytes: [u8],
+    overrides: [font.UnihexSizeOverride],
+) -> u32 fails { font.McFontError } {
+    let n: u64 = hex_bytes.len()
+    let start: u64 = 0u64
+    let added: u32 = 0u32
+    while start < n {
+        let nl: u64 = std.bytes.find_byte(hex_bytes, start, n, 10u8)
+        let line: [u8] = hex_bytes[start..nl]
+        if line.len() > 0u64 {
+            if font.ingest_unihex_line(mut bridge.system.atlas, line, overrides)? {
+                added += 1u32
+            }
+        }
+        start = if nl < n { nl + 1u64 } else { n }
+    }
+    sync_atlas_dirty_mask(mut bridge)
+    added
+}
+
+/// Ensures the hollow `U+FFFD` tofu fallback glyph is packed into `bridge` and returns
+/// its resolved `GlyphUv`.
+pub fn ensure_tofu_fallback(mut bridge: UiFontBridge) -> GlyphUv fails { font.McFontError } {
+    let entry: font.GlyphEntry = font.pack_tofu_fallback(mut bridge.system.atlas)?
+    sync_atlas_dirty_mask(mut bridge)
+    glyph_entry_to_uv(entry, true)
+}
+
+/// Copies horizontal glyph advances from `bridge.system.atlas` into
+/// `ctx.glyph_advances[0..128]` for fast ASCII and legacy symbol compatibility.
+///
+/// Updates printable ASCII `0x20..=0x7E` (slots `0..=94`) and the 22 mapped extended
+/// symbol slots (`95..=116`) whenever the corresponding codepoint is packed in `bridge`.
+/// Unpacked slots retain their existing advance values.
+pub fn sync_glyph_advances_into_ctx(mut bridge: UiFontBridge, mut ctx: UiContext) {
+    sync_atlas_dirty_mask(mut bridge)
+    let cp: u32 = FONT_FIRST_CHAR.to_u32()
+    while cp <= FONT_LAST_CHAR.to_u32() {
+        if font.lookup_glyph(bridge.system.atlas, cp) is .Some(g) {
+            let slot: u64 = (cp - FONT_FIRST_CHAR.to_u32()).to_u64()
+            ctx.glyph_advances[slot] = g.advance.to_f32()
+        }
+        cp += 1u32
+    }
+    let ext_cps: [u32; 22] = [
+        0x00B7u32, 0x25CFu32, 0x25CBu32, 0x25D0u32, 0x25B8u32,
+        0x2022u32, 0x2013u32, 0x2026u32, 0x00D7u32, 0x2713u32,
+        0x00B0u32, 0x00B5u32, 0x00B1u32, 0x00B2u32, 0x00B3u32,
+        0x2190u32, 0x2191u32, 0x2192u32, 0x2193u32, 0x2605u32,
+        0x2606u32, 0x2715u32,
+    ]
+    let ext_slots: [u32; 22] = [
+        GLYPH_MIDDOT, GLYPH_DOT_FULL, GLYPH_DOT_OPEN, GLYPH_DOT_HALF, GLYPH_TRI_RIGHT,
+        GLYPH_BULLET, GLYPH_DASH, GLYPH_ELLIPSIS, GLYPH_TIMES, GLYPH_CHECK,
+        GLYPH_DEGREE, GLYPH_MICRO, GLYPH_PLUS_MINUS, GLYPH_SUP2, GLYPH_SUP3,
+        GLYPH_ARROW_LEFT, GLYPH_ARROW_UP, GLYPH_ARROW_RIGHT, GLYPH_ARROW_DOWN, GLYPH_STAR_FULL,
+        GLYPH_STAR_OPEN, GLYPH_CROSS,
+    ]
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if font.lookup_glyph(bridge.system.atlas, ext_cps[i]) is .Some(g) {
+            ctx.glyph_advances[ext_slots[i].to_u64()] = g.advance.to_f32()
+        }
+        i += 1u64
+    }
+}
+
+/// Measures the maximum single-line width in logical pixels of UTF-8 string `s` using
+/// `bridge.system.atlas`, honoring multi-byte codepoints, `\n` line breaks, `bold`,
+/// and legacy Minecraft section-sign formatting codes.
+pub fn measure_utf8(bridge: UiFontBridge, s: str, bold: bool) -> i32 {
+    font.measure_text_px(bridge.system.atlas, s, bold)
+}
+
+/// Looks up Unicode scalar `cp` in `bridge.system.atlas` and returns its normalized
+/// atlas UVs and `page` index (`0..31`), or `.None` when `cp` is not packed.
+/// Never substitutes `'?'` for non-ASCII or supplementary-plane codepoints.
+pub fn lookup_glyph_uv(bridge: UiFontBridge, cp: u32) -> Option<GlyphUv> {
+    match font.lookup_glyph(bridge.system.atlas, cp) {
+        .Some(g) => .Some(glyph_entry_to_uv(g, true)),
+        .None => .None,
+    }
+}
+
+/// Looks up Unicode scalar `cp` in `bridge.system.atlas`, falling back to the packed
+/// `U+FFFD` tofu glyph (with `found == false`) when `cp` is missing.
+pub fn lookup_glyph_uv_or_tofu(bridge: UiFontBridge, cp: u32) -> Option<GlyphUv> {
+    if font.lookup_glyph(bridge.system.atlas, cp) is .Some(g) {
+        return .Some(glyph_entry_to_uv(g, true))
+    }
+    if cp == font.TOFU_CODEPOINT {
+        return .None
+    }
+    match font.lookup_glyph(bridge.system.atlas, font.TOFU_CODEPOINT) {
+        .Some(tofu) => .Some(glyph_entry_to_uv(tofu, false)),
+        .None => .None,
+    }
+}
+
+/// Returns the combined dirty-page bitmask (`u32`) for `bridge` (bit `i` = layer `i`).
+pub fn font_dirty_mask(bridge: UiFontBridge) -> u32 {
+    bridge.dirty_mask | bridge.system.atlas.dirty_mask
+}
+
+/// Returns the number of lazily allocated `512x512` pages in `atlas`.
+pub fn font_atlas_page_count(atlas: font.FontAtlasPages) -> u64 {
+    atlas.pages.len()
+}
+
+priv fn finalize_dirty_mask(mut bridge: UiFontBridge, remaining: u32) {
+    bridge.dirty_mask = remaining
+    if remaining == 0u32 {
+        font.clear_atlas_dirty(mut bridge.system.atlas)
+    } else {
+        bridge.system.atlas.dirty_mask = remaining
+    }
+}
+
+/// Uploads every dirty `512x512` RGBA8 atlas layer in `bridge` to `tex_array`
+/// (`GL_TEXTURE_2D_ARRAY`) via `sys.SysC.msys_gl_upload_tex2d_array_layer`.
+///
+/// Clears each layer's dirty bit only when the upload returns `0`, leaving failed
+/// layers dirty for retry on a later frame. Returns `0` immediately when `tex_array == 0`.
+pub fn upload_dirty_pages(mut bridge: UiFontBridge, tex_array: u32) -> u32 needs { sys.SysC } {
+    sync_atlas_dirty_mask(mut bridge)
+    if tex_array == 0u32 || bridge.dirty_mask == 0u32 {
+        return 0u32
+    }
+    let dim: i32 = font.ATLAS_PAGE_SIZE.to_i32()
+    let max_layers: u32 = font.ATLAS_MAX_PAGES.to_u32()
+    let remaining: u32 = bridge.dirty_mask
+    let uploaded: u32 = 0u32
+    let layer: u32 = 0u32
+    while layer < max_layers {
+        let bit: u32 = 1u32 << layer
+        if (remaining & bit) != 0u32 {
+            let idx: u64 = layer.to_u64()
+            if idx >= bridge.system.atlas.pages.len() {
+                remaining &= (bit ^ 0xFFFF_FFFFu32)
+            } else if bridge.system.atlas.pages[idx].len() >= font.ATLAS_PAGE_BYTES {
+                let rc: i32 = sys.SysC.msys_gl_upload_tex2d_array_layer(
+                    tex_array,
+                    layer.to_i32(),
+                    0i32,
+                    0i32,
+                    dim,
+                    dim,
+                    std.Vec.view_of(bridge.system.atlas.pages[idx]),
+                )
+                if rc == 0i32 {
+                    remaining &= (bit ^ 0xFFFF_FFFFu32)
+                    uploaded += 1u32
+                }
+            }
+        }
+        layer += 1u32
+    }
+    finalize_dirty_mask(mut bridge, remaining)
+    uploaded
+}
+
+/// Uploads every dirty `512x512` RGBA8 atlas layer in `bridge` to `tex_array`
+/// through the capability-safe `gl_api.GlDispatch` service.
+///
+/// Returns `0` without clearing `dirty_mask` when `tex_array == 0` or the dispatch
+/// layer reports `!ready()`.
+pub fn upload_dirty_pages_gl(mut bridge: UiFontBridge, tex_array: u32) -> u32 needs { gl_api.GlDispatch } {
+    sync_atlas_dirty_mask(mut bridge)
+    if tex_array == 0u32 || bridge.dirty_mask == 0u32 || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
+    let dim: i32 = font.ATLAS_PAGE_SIZE.to_i32()
+    let max_layers: u32 = font.ATLAS_MAX_PAGES.to_u32()
+    let remaining: u32 = bridge.dirty_mask
+    let uploaded: u32 = 0u32
+    let layer: u32 = 0u32
+    while layer < max_layers {
+        let bit: u32 = 1u32 << layer
+        if (remaining & bit) != 0u32 {
+            let idx: u64 = layer.to_u64()
+            if idx >= bridge.system.atlas.pages.len() {
+                remaining &= (bit ^ 0xFFFF_FFFFu32)
+            } else if bridge.system.atlas.pages[idx].len() >= font.ATLAS_PAGE_BYTES {
+                gl_api.GlDispatch.upload_tex2d_array_layer(
+                    tex_array,
+                    layer.to_i32(),
+                    dim,
+                    dim,
+                    gl_api.GL_RGBA,
+                    gl_api.GL_UNSIGNED_BYTE,
+                    std.Vec.view_of(bridge.system.atlas.pages[idx]),
+                )
+                remaining &= (bit ^ 0xFFFF_FFFFu32)
+                uploaded += 1u32
+            }
+        }
+        layer += 1u32
+    }
+    finalize_dirty_mask(mut bridge, remaining)
+    uploaded
+}

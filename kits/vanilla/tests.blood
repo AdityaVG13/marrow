@@ -1364,7 +1364,7 @@ test "adversarial 256-case fuzz across all kit_vanilla widgets" {
     let _: ui.SlotEvent = mc_slot(mut ctx, VanillaTheme.light(), "stk", 1u64, 64i64, -1.0f32, 0.0f32, marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32))
     ui.assemble_layers(mut ctx)
     let stk_raw: [u8] = ctx.inst_bytes.view_of()
-    let expected_bx: f32 = 11.0f32 + 19.0f32 - 2.0f32 - ui.measure_text("64", 1.0f32)
+    let expected_bx: f32 = 11.0f32 + 19.0f32 - 2.0f32 - ui.measure_text_ctx(ctx, "64", 1.0f32)
     let expected_by: f32 = 21.0f32 + 9.0f32
     let found_fg: bool = false
     let found_sh: bool = false
@@ -1474,5 +1474,70 @@ test "adversarial 256-case fuzz across all kit_vanilla widgets" {
     ui.begin_frame(mut ctx, 1i32, 1i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     mc_tooltip_themed(mut ctx, th_hc, "Hi", one_line)
     assert ctx.last_tooltip_rect.w == 1.0f32 && ctx.last_tooltip_rect.h == 1.0f32
+    assert_fuzz_frame_ok(mut ctx)
+}
+
+test "clip visibility and context-aware glyph metrics via ui helpers" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let th: VanillaTheme = VanillaTheme.dark()
+
+    // ER-07: clipped-out 9-slice widgets emit zero instances and record visible = false.
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "vkit")
+    let _c: u8 = ui.push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32))
+    let before_out: u32 = ctx.inst_count
+    let _: bool = mc_button(mut ctx, th, "out", "", true, marrow.rect(120.0f32, 10.0f32, 60.0f32, 20.0f32))
+    assert ctx.inst_count == before_out
+    assert ctx.nodes.len() == 1u64
+    assert ctx.nodes[0u64].id == "mod:vkit/out"
+    assert !ctx.nodes[0u64].visible
+
+    let before_in: u32 = ctx.inst_count
+    let _: bool = mc_button(mut ctx, th, "in", "", true, marrow.rect(10.0f32, 10.0f32, 30.0f32, 20.0f32))
+    assert ctx.inst_count > before_in
+    assert ctx.nodes[1u64].visible
+    ui.pop_clip(mut ctx)
+
+    // mc_checkbox and mc_top_hover_bar follow ctx.glyph_advances and bold widening.
+    ui.begin_frame(mut ctx, 400i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: bool = mc_checkbox(mut ctx, th, "cb_plain", "AAAA", false, 10.0f32, 10.0f32)
+    let w_plain: f32 = ctx.nodes[0u64].bounds.w
+    let _: bool = mc_checkbox(mut ctx, th, "cb_bold", "§lAAAA", false, 10.0f32, 30.0f32)
+    let w_bold: f32 = ctx.nodes[1u64].bounds.w
+    assert w_bold > w_plain
+
+    mc_top_hover_bar(mut ctx, th, 400.0f32, "AAAAAAAAAAAAAAAAAAAA", "", 0u64, -1.0f32, "")
+    let bar_w_default: f32 = ctx.nodes[2u64].bounds.w
+
+    let (a_slot, _): (u32, u64) = ui.decode_utf8_glyph("A", 0u64)
+    ctx.glyph_advances[a_slot.to_u64()] = 12.0f32
+    ui.begin_frame(mut ctx, 400i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: bool = mc_checkbox(mut ctx, th, "cb_wide", "AAAA", false, 10.0f32, 10.0f32)
+    assert approx_eq(ctx.nodes[0u64].bounds.w, CHECK_SIZE + 6.0f32 + 48.0f32, 0.01f32)
+    mc_top_hover_bar(mut ctx, th, 400.0f32, "AAAAAAAAAAAAAAAAAAAA", "", 0u64, -1.0f32, "")
+    assert ctx.nodes[1u64].bounds.w > bar_w_default
+
+    // mc_slot count badge uses ctx.glyph_advances for right-aligned placement.
+    let (d6_slot, _): (u32, u64) = ui.decode_utf8_glyph("6", 0u64)
+    let (d4_slot, _): (u32, u64) = ui.decode_utf8_glyph("4", 0u64)
+    ctx.glyph_advances[d6_slot.to_u64()] = 10.0f32
+    ctx.glyph_advances[d4_slot.to_u64()] = 10.0f32
+    ui.begin_frame(mut ctx, 128i32, 128i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: ui.SlotEvent = mc_slot(mut ctx, VanillaTheme.light(), "stk_w", 1u64, 64i64, -1.0f32, 0.0f32, marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32))
+    ui.assemble_layers(mut ctx)
+    let expected_bx: f32 = 11.0f32 + 19.0f32 - 2.0f32 - 20.0f32
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let saw_wide_badge: bool = false
+    let i: u64 = 0u64
+    while i < ctx.inst_count.to_u64() {
+        if (inst_flags_at(raw, i) & ui.FLAG_GLYPH) != 0u8 && inst_rgba_at(raw, i) == 0xFFFFFFFFu32 {
+            let gr: marrow.Rect = inst_rect_at(raw, i)
+            if approx_eq(gr.x, expected_bx, 0.01f32) && approx_eq(gr.y, 30.0f32, 0.01f32) {
+                saw_wide_badge = true
+            }
+        }
+        i += 1u64
+    }
+    assert saw_wide_badge
     assert_fuzz_frame_ok(mut ctx)
 }

@@ -1,0 +1,320 @@
+namespace bloodstream
+
+priv fn pl_block_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn pl_add_text(mut w: zip.ZipWriter, path: str, body: str, compress: bool) {
+    let raw: [u8] = body
+    try {
+        w.add_file(path, raw, compress)?
+    } catch {
+        _e => assert false,
+    }
+}
+
+priv fn pl_build_sample_pack_zip(wrapper: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("profile.LOW = !BLOOM QUALITY=1 shadowMapResolution=1024\n")
+    props.push_str("profile.HIGH = profile.LOW BLOOM QUALITY=3\n")
+    pl_add_text(mut w, "${wrapper}shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+
+    let settings: std.bytes.Bytes = std.bytes.Bytes.new()
+    settings.push_str("#define BLOOM\n")
+    settings.push_str("//#define FOG\n")
+    settings.push_str("#define QUALITY 2 // [1 2 3]\n")
+    settings.push_str("const int shadowMapResolution = 2048;\n")
+    settings.push_str("const float shadowDistance = 192.0f;\n")
+    settings.push_str("const float sunPathRotation = -25.0f;\n")
+    pl_add_text(mut w, "${wrapper}shaders/lib/settings.glsl", std.text.from_utf8_lossy(settings.view_of()), true)
+
+    let min_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+
+    pl_add_text(mut w, "${wrapper}shaders/shadow.vsh", min_vsh, false)
+    pl_add_text(mut w, "${wrapper}shaders/shadow.fsh", "#version 330 core\nvoid main() {}\n", false)
+
+    let gt_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    gt_f.push_str("#version 330 core\n#include \"/lib/settings.glsl\"\n")
+    gt_f.push_str(pl_block_comment("RENDERTARGETS: 0,1,2"))
+    gt_f.push_str("\nvoid main() {}\n")
+    pl_add_text(mut w, "${wrapper}shaders/gbuffers_terrain.vsh", min_vsh, false)
+    pl_add_text(mut w, "${wrapper}shaders/gbuffers_terrain.fsh", std.text.from_utf8_lossy(gt_f.view_of()), true)
+
+    let comp_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp_f.push_str("#version 330 core\nuniform sampler2D colortex0;\n")
+    comp_f.push_str(pl_block_comment("DRAWBUFFERS:01"))
+    comp_f.push_str("\nvoid main() {}\n")
+    pl_add_text(mut w, "${wrapper}shaders/composite.vsh", min_vsh, false)
+    pl_add_text(mut w, "${wrapper}shaders/composite.fsh", std.text.from_utf8_lossy(comp_f.view_of()), false)
+
+    pl_add_text(mut w, "${wrapper}shaders/final.vsh", min_vsh, false)
+    pl_add_text(mut w, "${wrapper}shaders/final.fsh", "#version 330 core\nuniform sampler2D colortex0;\nvoid main() {}\n", false)
+
+    w.finish()
+}
+
+test "inspect_zip_pack extracts passes, options, profiles, colortex mask, and shadowMapResolution" {
+    let raw: Vec<u8> = pl_build_sample_pack_zip("")
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let meta: ZipPackMeta = match inspect_zip_pack("", "shaderpacks/Aurora_Sky.zip", raw.view_of(), 0i32, "", no_ov.view_of()) {
+        .Ok(m) => move m,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+    assert meta.id == "aurora-sky"
+    assert meta.name == "Aurora_Sky"
+    assert meta.path == "shaderpacks/Aurora_Sky.zip"
+    assert meta.dim_id == 0i32
+    assert meta.active_profile == ""
+    assert meta.pass_count == 4u32
+    assert meta.pass_stages.len() == 4u64
+    assert meta.pass_stages[0u64] == "shadow"
+    assert meta.pass_stages[1u64] == "gbuffers_terrain"
+    assert meta.pass_stages[2u64] == "composite"
+    assert meta.pass_stages[3u64] == "final"
+    assert meta.has_shadow_pass
+    assert meta.used_colortex_mask == 0x0007u16
+    assert meta.shadow_map_resolution == 2048i32
+    assert near_f32(meta.shadow_distance, 192.0f32, 0.001f32)
+    assert near_f32(meta.sun_path_rotation, -25.0f32, 0.001f32)
+
+    assert meta.profiles.len() == 2u64
+    assert zip_pack_has_profile(meta, "LOW")
+    assert zip_pack_has_profile(meta, "high")
+    assert !zip_pack_has_profile(meta, "ULTRA")
+    assert !zip_pack_has_profile(meta, "")
+
+    if zip_pack_find_option(meta, "BLOOM") is .Some(bi) {
+        assert meta.options[bi].kind == .Toggle
+        assert meta.options[bi].enabled
+    } else {
+        assert false
+    }
+    if zip_pack_find_option(meta, "FOG") is .Some(fi) {
+        assert meta.options[fi].kind == .Toggle
+        assert !meta.options[fi].enabled
+    } else {
+        assert false
+    }
+    if zip_pack_find_option(meta, "QUALITY") is .Some(qi) {
+        assert meta.options[qi].kind == .Slider
+        assert meta.options[qi].default_value == "2"
+        assert meta.options[qi].values.len() == 3u64
+    } else {
+        assert false
+    }
+    assert zip_pack_find_option(meta, "NO_SUCH_OPT") is .None
+    assert zip_pack_status_text(meta) == "ZIP · 4 passes · 2048px"
+
+    // Profile LOW overrides shadowMapResolution to 1024.
+    let low: ZipPackMeta = match inspect_zip_pack("Aurora Sky", "shaderpacks/Aurora_Sky.zip", raw.view_of(), 0i32, "LOW", no_ov.view_of()) {
+        .Ok(m) => move m,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+    assert low.active_profile == "LOW"
+    assert low.shadow_map_resolution == 1024i32
+    assert zip_pack_status_text(low) == "ZIP · LOW · 4 passes"
+
+    // Explicit override takes precedence over profile.
+    let ovs: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ovs.push(glsl.OptionOverride.set("shadowMapResolution", "4096"))
+    let custom: ZipPackMeta = match inspect_zip_pack("Aurora Sky", "shaderpacks/Aurora_Sky.zip", raw.view_of(), 0i32, "LOW", ovs.view_of()) {
+        .Ok(m) => move m,
+        .Err(_e) => {
+            assert false
+            return
+        },
+    }
+    assert custom.shadow_map_resolution == 4096i32
+}
+
+test "register_zip_pack updates reloads, disambiguates duplicate names, and rejects invalid zips" {
+    let st: BloodstreamState = BloodstreamState.new()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let wrapped: Vec<u8> = pl_build_sample_pack_zip("DemoPack/")
+
+    let slot0: Result<u32, glsl.GlslErr> = register_zip_pack(mut st, "", "dir_a/Demo.zip", wrapped.view_of(), 0i32, "", no_ov.view_of())
+    assert slot0 == .Ok(0u32)
+    assert zip_pack_count(st) == 1u32
+    assert st.zip_packs[0u64].id == "demo"
+    assert st.zip_packs[0u64].shadow_map_resolution == 2048i32
+
+    // Distinct path with matching basename receives a unique disambiguated slug.
+    let slot1: Result<u32, glsl.GlslErr> = register_zip_pack(mut st, "", "dir_b/demo.zip", wrapped.view_of(), 0i32, "", no_ov.view_of())
+    assert slot1 == .Ok(1u32)
+    assert zip_pack_count(st) == 2u32
+    assert st.zip_packs[1u64].id == "demo-2"
+
+    // Re-registering the same path updates metadata in place and keeps its slug.
+    let reload: Result<u32, glsl.GlslErr> = register_zip_pack(mut st, "", "dir_b/demo.zip", wrapped.view_of(), 0i32, "LOW", no_ov.view_of())
+    assert reload == .Ok(1u32)
+    assert zip_pack_count(st) == 2u32
+    assert st.zip_packs[1u64].id == "demo-2"
+    assert st.zip_packs[1u64].shadow_map_resolution == 1024i32
+
+    assert find_zip_pack(st, "demo") == .Some(0u32)
+    assert find_zip_pack(st, "demo-2") == .Some(1u32)
+    assert find_zip_pack(st, "dir_a/Demo.zip") == .Some(0u32)
+    assert find_zip_pack(st, "missing") is .None
+    assert find_zip_pack(st, "") is .None
+
+    // Invalid ZIP archive bytes.
+    let junk: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    match register_zip_pack(mut st, "Bad", "bad.zip", junk, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err is .InvalidZip { .. }
+            assert !format_pack_load_err(err).is_empty()
+        },
+    }
+
+    // ZIP with no shaders/ directory.
+    let empty_w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut empty_w, "README.txt", "not a shaderpack\n", false)
+    let empty_zip: Vec<u8> = empty_w.finish()
+    match register_zip_pack(mut st, "Empty", "empty.zip", empty_zip.view_of(), 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err is .NoShadersFound
+            assert format_pack_load_err(err).contains("shaders/")
+        },
+    }
+
+    // ZIP with missing #include fails cleanly without modifying registered packs.
+    let miss_w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut miss_w, "shaders/final.vsh", "#version 330 core\nvoid main() {}\n", false)
+    pl_add_text(mut miss_w, "shaders/final.fsh", "#version 330 core\n#include \"nope.glsl\"\nvoid main() {}\n", false)
+    let miss_zip: Vec<u8> = miss_w.finish()
+    match register_zip_pack(mut st, "Miss", "miss.zip", miss_zip.view_of(), 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err is .MissingInclude { .. }
+            assert format_pack_load_err(err).contains("nope.glsl")
+        },
+    }
+    assert zip_pack_count(st) == 2u32
+
+    // Single-pass archive with Windows path separator and uppercase .ZIP extension.
+    let one_w: zip.ZipWriter = zip.ZipWriter.new()
+    pl_add_text(mut one_w, "shaders/final.vsh", "#version 330 core\nvoid main() {}\n", false)
+    pl_add_text(mut one_w, "shaders/final.fsh", "#version 330 core\nvoid main() {}\n", false)
+    let one_zip: Vec<u8> = one_w.finish()
+    let slot2: Result<u32, glsl.GlslErr> = register_zip_pack(mut st, "", "C:\\shaderpacks\\Mini_Pack.ZIP", one_zip.view_of(), -1i32, "", no_ov.view_of())
+    assert slot2 == .Ok(2u32)
+    assert st.zip_packs[2u64].id == "mini-pack"
+    assert st.zip_packs[2u64].name == "Mini_Pack"
+    assert st.zip_packs[2u64].dim_id == -1i32
+    assert !st.zip_packs[2u64].has_shadow_pass
+    assert st.zip_packs[2u64].shadow_map_resolution == 1024i32
+    assert zip_pack_status_text(st.zip_packs[2u64]) == "ZIP · 1 pass · 1024px"
+
+    // Empty name and empty path fall back cleanly and update in place on reload.
+    assert register_zip_pack(mut st, "", "", one_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(3u32)
+    assert st.zip_packs[3u64].id == "shaderpack"
+    assert st.zip_packs[3u64].name == "Shaderpack"
+    assert register_zip_pack(mut st, "", "", one_zip.view_of(), 1i32, "", no_ov.view_of()) == .Ok(3u32)
+    assert zip_pack_count(st) == 4u32 && st.zip_packs[3u64].dim_id == 1i32
+
+    assert select_zip_pack(mut st, 1u32, true)
+    clear_zip_packs(mut st)
+    assert zip_pack_count(st) == 0u32
+    assert st.active_zip_pack is .None && st.committed_zip_pack is .None
+}
+
+test "zip packs integrate with BloodstreamState selection and Packs tab UI" {
+    let st: BloodstreamState = BloodstreamState.new()
+    let raw: Vec<u8> = pl_build_sample_pack_zip("")
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    assert register_zip_pack(mut st, "Aurora Sky", "shaderpacks/aurora.zip", raw.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+
+    // Out-of-range selection fails without altering state.
+    assert !select_zip_pack(mut st, 5u32, true)
+    assert st.active_zip_pack is .None && !st.dirty_config
+
+    // Selecting a built-in preset then a zip pack clears the built-in grading preset.
+    select_pack_logical(mut st, 3u32, true, true)
+    st.dirty_config = false
+    assert select_zip_pack(mut st, 0u32, true)
+    assert st.active_zip_pack == .Some(0u32) && st.committed_zip_pack == .Some(0u32)
+    assert st.active_pack == 0u32 && st.committed_pack == 0u32
+    assert st.dirty_config && should_skip_world_post(st)
+
+    // Selecting built-in Off (0) deselects the zip pack even though active_pack is already 0.
+    st.dirty_config = false
+    select_pack_logical(mut st, 0u32, true, true)
+    assert st.active_zip_pack is .None && st.committed_zip_pack is .None
+    assert st.dirty_config
+
+    // decode_config active_pack clears zip selection.
+    assert select_zip_pack(mut st, 0u32, true)
+    decode_config(mut st, "active_pack=2\n")
+    assert st.active_zip_pack is .None && st.committed_zip_pack is .None
+    assert st.active_pack == 2u32 && st.committed_pack == 2u32
+
+    // Previewing a built-in preset over a committed zip pack reverts on Escape.
+    assert select_zip_pack(mut st, 0u32, true)
+    st.drawer_open = true
+    select_pack_logical(mut st, 4u32, false, false)
+    assert st.active_zip_pack is .None && st.committed_zip_pack == .Some(0u32)
+    let sim = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert !st.drawer_open
+    assert st.active_zip_pack == .Some(0u32) && st.committed_zip_pack == .Some(0u32)
+
+    // Search in on_hud finds the zip pack, displays ZIP badge, and updates footer.
+    st.drawer_open = true
+    select_pack_logical(mut st, 0u32, true, true)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert tree_label(sim, "bloodstream.packs.status") == "Off + 30 presets + 1 zip"
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.input_values.insert("bloodstream.packs.search", "aurora")
+    })
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert tree_has(sim, "bloodstream.pack.zip.aurora-sky")
+    assert tree_label(sim, "bloodstream.packs.status") == "1 pack · native LDR"
+
+    // Clicking the zip pack selects it and surfaces compiled metadata in the footer.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "bloodstream.pack.zip.aurora-sky")
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert st.active_zip_pack == .Some(0u32) && st.committed_zip_pack == .Some(0u32)
+    assert tree_label(sim, "bloodstream.packs.status") == "ZIP · 4 passes · 2048px"
+
+    // on_hud_ui also renders the zip row and unmatched search copy.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert ui.find_node_bounds(ctx, "mod:bloodstream/bloodstream.pack.zip.aurora-sky") is .Some(_)
+
+    st.search = "no-such-pack-xyz"
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert ctx_label(ctx, "mod:bloodstream/bloodstream.packs.empty") == "No matching packs"
+
+    marrow.sim_close(move sim)
+}
