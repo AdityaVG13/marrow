@@ -1,0 +1,534 @@
+namespace save
+
+// Per-world mod-data persistence pathing, identifier validation, atomic `.msav` + `.msav.bak`
+// envelope framing, and zero-allocation dirty-slot tracking (`caps: []`).
+//
+// Actual filesystem I/O (write `.msav.tmp`, rotate `.msav` -> `.msav.bak`, atomic rename
+// `.msav.tmp` -> `.msav`) lives in `packages/runtime`, which owns `.Fs`.
+//
+// Wire layout:
+//   Outer frame: `save.BlobFrame` (`MSAV1`, 72-byte header with IEEE CRC-32 + BLAKE3-256 and
+//   optional raw RFC 1951 DEFLATE compression).
+//     - `schema_version`: matches the inner mod `schema_version`.
+//     - `schema_hash`: `world_save_schema_hash(mod_id)` (XXH64 with `WORLD_SAVE_SCHEMA_SEED`),
+//       enabling zero-allocation rejection of cross-mod swapped files before decoding.
+//
+//   Inner `MWSV1` payload (32-byte fixed header + `mod_id` + `payload`, no trailing bytes):
+//     0x00..0x08  magic             [u8; 8]   "MWSV1\0\0\0"
+//     0x08..0x0A  envelope_version  u16 LE    1 (`WORLD_SAVE_ENVELOPE_VERSION`)
+//     0x0A..0x0C  flags             u16 LE    0 (reserved, must be 0)
+//     0x0C..0x0E  mod_id_len        u16 LE    1..=64
+//     0x0E..0x10  reserved          u16 LE    0 (reserved, must be 0)
+//     0x10..0x18  world_tick        u64 LE    world tick recorded when saved
+//     0x18..0x1C  schema_version    u32 LE    mod schema version (must match outer `BlobFrame`)
+//     0x1C..0x20  payload_len       u32 LE    exact byte length of raw mod payload
+//     0x20..      mod_id            [u8]      `mod_id_len` validated ASCII bytes
+//                 payload           [u8]      `payload_len` opaque mod bytes
+
+/// Maximum allowed byte length of a validated mod save identifier.
+pub const WORLD_SAVE_MAX_MOD_ID_BYTES: u64 = 64u64
+
+/// Maximum number of mod slots tracked by `DirtySaveTracker`.
+pub const WORLD_SAVE_MAX_SLOTS: u64 = 64u64
+
+/// Current inner `MWSV1` envelope format version.
+pub const WORLD_SAVE_ENVELOPE_VERSION: u16 = 1u16
+
+/// Fixed byte length of the inner `MWSV1` envelope header before `mod_id` and `payload`.
+pub const WORLD_SAVE_HEADER_BYTES: u64 = 32u64
+
+/// Domain-separation seed used by `world_save_schema_hash` (`"MWSV1\0\0\x01"`).
+pub const WORLD_SAVE_SCHEMA_SEED: u64 = 0x4D57_5356_3100_0001u64
+
+/// Relative directory inside `saves/<world>/` storing per-mod `.msav` files.
+pub const WORLD_SAVE_REL_DIR: str = "data/marrow"
+
+/// Primary file extension for per-world mod save envelopes.
+pub const WORLD_SAVE_EXT: str = ".msav"
+
+/// Temporary staging file extension used before atomic rename onto `.msav`.
+pub const WORLD_SAVE_TMP_EXT: str = ".msav.tmp"
+
+/// Backup file extension holding the previous verified `.msav` envelope.
+pub const WORLD_SAVE_BAK_EXT: str = ".msav.bak"
+
+priv const WS_REL_PREFIX: str = "data/marrow/"
+priv const WS_MAGIC_BYTES: u64 = 8u64
+
+priv const WS_ASCII_DASH: u8 = 0x2Du8
+priv const WS_ASCII_0: u8 = 0x30u8
+priv const WS_ASCII_1: u8 = 0x31u8
+priv const WS_ASCII_9: u8 = 0x39u8
+priv const WS_ASCII_UNDERSCORE: u8 = 0x5Fu8
+priv const WS_ASCII_A: u8 = 0x61u8
+priv const WS_ASCII_C: u8 = 0x63u8
+priv const WS_ASCII_L: u8 = 0x6Cu8
+priv const WS_ASCII_M: u8 = 0x6Du8
+priv const WS_ASCII_N: u8 = 0x6Eu8
+priv const WS_ASCII_O: u8 = 0x6Fu8
+priv const WS_ASCII_P: u8 = 0x70u8
+priv const WS_ASCII_R: u8 = 0x72u8
+priv const WS_ASCII_T: u8 = 0x74u8
+priv const WS_ASCII_U: u8 = 0x75u8
+priv const WS_ASCII_X: u8 = 0x78u8
+priv const WS_ASCII_Z: u8 = 0x7Au8
+
+/// Decoded and authenticated per-world mod save envelope.
+pub struct WorldSaveEnvelope {
+    /// Validated lowercase ASCII mod identifier (`1..=64` bytes).
+    pub mod_id: str,
+    /// Mod-defined schema version matching the outer `BlobFrame` header.
+    pub schema_version: u32,
+    /// World tick recorded when the envelope was encoded.
+    pub world_tick: u64,
+    /// Verified, uncompressed raw mod payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// Outcome returned by `decode_world_save_with_fallback` for a primary and backup file pair.
+pub struct WorldSaveLoadResult {
+    /// Decoded envelope when either `primary` or `backup` verified, or `.None` if both failed.
+    pub envelope: Option<WorldSaveEnvelope>,
+    /// `true` when `primary` failed validation and `backup` was recovered instead.
+    pub recovered_from_backup: bool,
+    /// Decode error from `primary`, or `.None` when `primary` succeeded.
+    pub primary_error: Option<SaveError>,
+    /// Decode error from `backup`, or `.None` when `backup` succeeded or was not attempted.
+    pub backup_error: Option<SaveError>,
+}
+
+/// Zero-allocation 64-slot bitmask tracking dirty mods and periodic autosave eligibility.
+@derive(Copy, Eq)
+pub struct DirtySaveTracker {
+    priv dirty_mask: u64,
+    priv last_save_tick: u64,
+}
+
+priv fn ws_is_allowed_id_byte(b: u8) -> bool {
+    (b >= WS_ASCII_A && b <= WS_ASCII_Z)
+        || (b >= WS_ASCII_0 && b <= WS_ASCII_9)
+        || b == WS_ASCII_UNDERSCORE
+        || b == WS_ASCII_DASH
+}
+
+priv fn ws_is_windows_reserved_device(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 3u64 {
+        let a: u8 = raw[0u64]
+        let b: u8 = raw[1u64]
+        let c: u8 = raw[2u64]
+        if a == WS_ASCII_C && b == WS_ASCII_O && c == WS_ASCII_N {
+            return true
+        }
+        if a == WS_ASCII_N && b == WS_ASCII_U && c == WS_ASCII_L {
+            return true
+        }
+        if a == WS_ASCII_P && b == WS_ASCII_R && c == WS_ASCII_N {
+            return true
+        }
+        if a == WS_ASCII_A && b == WS_ASCII_U && c == WS_ASCII_X {
+            return true
+        }
+        return false
+    }
+    if n == 4u64 {
+        let d: u8 = raw[3u64]
+        if d < WS_ASCII_1 || d > WS_ASCII_9 {
+            return false
+        }
+        let a: u8 = raw[0u64]
+        let b: u8 = raw[1u64]
+        let c: u8 = raw[2u64]
+        if a == WS_ASCII_C && b == WS_ASCII_O && c == WS_ASCII_M {
+            return true
+        }
+        if a == WS_ASCII_L && b == WS_ASCII_P && c == WS_ASCII_T {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ws_is_valid_mod_save_id_bytes(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > WORLD_SAVE_MAX_MOD_ID_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !ws_is_allowed_id_byte(raw[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    !ws_is_windows_reserved_device(raw)
+}
+
+priv fn ws_build_rel_path(mod_id: str, ext: str) -> Option<str> {
+    if !is_valid_mod_save_id(mod_id) {
+        return .None
+    }
+    let cap: u64 = WS_REL_PREFIX.len() + mod_id.len() + ext.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    b.push_str(WS_REL_PREFIX)
+    b.push_str(mod_id)
+    b.push_str(ext)
+    let res: Result<str, std.Malformed> = try b.to_str()
+    match res {
+        .Ok { value } => .Some(move value),
+        .Err { error } => {
+            let _ = error
+            .None
+        },
+    }
+}
+
+priv fn ws_has_envelope_magic(raw: [u8]) -> bool {
+    raw.len() >= WS_MAGIC_BYTES
+        && raw[0u64] == 0x4Du8
+        && raw[1u64] == 0x57u8
+        && raw[2u64] == 0x53u8
+        && raw[3u64] == 0x56u8
+        && raw[4u64] == 0x31u8
+        && raw[5u64] == 0u8
+        && raw[6u64] == 0u8
+        && raw[7u64] == 0u8
+}
+
+/// Returns `true` when `mod_id` is a safe, portable lowercase mod save identifier.
+///
+/// Zero-allocation. Requires `1..=64` ASCII bytes in `[a-z0-9_-]` (rejecting uppercase,
+/// `.`, `..`, `/`, `\`, `:`, whitespace, NUL, and non-ASCII bytes) and rejects Windows
+/// reserved device names (`con`, `nul`, `prn`, `aux`, `com1`..`com9`, `lpt1`..`lpt9`).
+pub fn is_valid_mod_save_id(mod_id: str) -> bool {
+    let raw: [u8] = mod_id
+    ws_is_valid_mod_save_id_bytes(raw)
+}
+
+/// Builds `"data/marrow/<mod_id>.msav"`, or returns `.None` if `mod_id` is invalid.
+pub fn build_world_save_rel_path(mod_id: str) -> Option<str> {
+    ws_build_rel_path(mod_id, WORLD_SAVE_EXT)
+}
+
+/// Builds `"data/marrow/<mod_id>.msav.tmp"`, or returns `.None` if `mod_id` is invalid.
+pub fn build_world_save_tmp_path(mod_id: str) -> Option<str> {
+    ws_build_rel_path(mod_id, WORLD_SAVE_TMP_EXT)
+}
+
+/// Builds `"data/marrow/<mod_id>.msav.bak"`, or returns `.None` if `mod_id` is invalid.
+pub fn build_world_save_bak_path(mod_id: str) -> Option<str> {
+    ws_build_rel_path(mod_id, WORLD_SAVE_BAK_EXT)
+}
+
+/// Computes the deterministic 64-bit `BlobFrame.schema_hash` bound to `mod_id`.
+///
+/// Zero-allocation. Used in the outer `MSAV1` header alongside the exact `mod_id` bytes
+/// stored in the inner `MWSV1` header.
+pub fn world_save_schema_hash(mod_id: str) -> u64 {
+    let raw: [u8] = mod_id
+    std.hash.xxh64(raw, WORLD_SAVE_SCHEMA_SEED)
+}
+
+/// Encodes `mod_id`, `schema_version`, `world_tick`, and raw `payload` bytes inside an
+/// authenticated `MSAV1` `BlobFrame` (reusing header CRC-32 and BLAKE3-256).
+///
+/// Fails with `SaveError.BadHeader` when `mod_id` is invalid, or `SaveError.TooLarge` when
+/// the inner envelope exceeds `u32` maximum length (`4 GiB - 1`). When `compress` is `true`,
+/// raw DEFLATE is applied only when strictly smaller than the uncompressed inner envelope.
+pub fn encode_world_save_envelope(
+    mod_id: str,
+    schema_version: u32,
+    world_tick: u64,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> fails { SaveError } {
+    let id_bytes: [u8] = mod_id
+    if !ws_is_valid_mod_save_id_bytes(id_bytes) {
+        fail SaveError.BadHeader
+    }
+    let overhead: u64 = WORLD_SAVE_HEADER_BYTES + id_bytes.len()
+    if payload.len() > U32_MAX_U64 - overhead {
+        fail SaveError.TooLarge
+    }
+    let total_inner: u64 = overhead + payload.len()
+    let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_inner)
+    inner.push_bytes([0x4Du8, 0x57u8, 0x53u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8])
+    inner.push_u16_le(WORLD_SAVE_ENVELOPE_VERSION)
+    inner.push_u16_le(0u16)
+    inner.push_u16_le(id_bytes.len().to_u16())
+    inner.push_u16_le(0u16)
+    inner.push_u64_le(world_tick)
+    inner.push_u32_le(schema_version)
+    inner.push_u32_le(payload.len().to_u32())
+    inner.push_bytes(id_bytes)
+    if payload.len() > 0u64 {
+        inner.push_bytes(payload)
+    }
+    try_encode_blob(world_save_schema_hash(mod_id), schema_version, inner.view_of(), compress)?
+}
+
+/// Validates the outer `MSAV1` header of a world-save envelope without allocating or
+/// decoding the payload.
+///
+/// Rejects invalid `expected_mod_id` (`BadHeader`), truncated or trailing frames, wrong
+/// magic, header CRC-32 mismatches, mismatched `expected_mod_id` schema hash (`BadHeader`),
+/// and frames whose declared `raw_len` is smaller than the inner header plus `expected_mod_id`.
+pub fn inspect_world_save_envelope(
+    raw: [u8],
+    expected_mod_id: str,
+) -> BlobFrame fails { SaveError } {
+    let expected_bytes: [u8] = expected_mod_id
+    if !ws_is_valid_mod_save_id_bytes(expected_bytes) {
+        fail SaveError.BadHeader
+    }
+    let hdr: BlobFrame = inspect_blob(raw)?
+    let avail: u64 = raw.len() - BLOB_HEADER_BYTES
+    let stored_len: u64 = hdr.stored_len.to_u64()
+    if avail < stored_len {
+        fail SaveError.Truncated
+    }
+    if avail > stored_len {
+        fail SaveError.BadHeader
+    }
+    if hdr.schema_hash != std.hash.xxh64(expected_bytes, WORLD_SAVE_SCHEMA_SEED) {
+        fail SaveError.BadHeader
+    }
+    let overhead: u64 = WORLD_SAVE_HEADER_BYTES + expected_bytes.len()
+    if hdr.raw_len.to_u64() < overhead {
+        fail SaveError.Truncated
+    }
+    hdr
+}
+
+/// Decodes and verifies a single `WorldSaveEnvelope` for `expected_mod_id`, enforcing
+/// that the raw mod payload does not exceed `max_bytes`.
+///
+/// Checks the outer `MSAV1` header, frame bounds, and `expected_mod_id` fingerprint before
+/// authenticating BLAKE3-256 and inflating via `decode_blob`, then verifies the inner
+/// `MWSV1` header, version, reserved fields, exact `mod_id` bytes, `schema_version` match,
+/// and exact `payload_len` with no trailing bytes.
+pub fn decode_world_save_envelope(
+    raw: [u8],
+    expected_mod_id: str,
+    max_bytes: u64,
+) -> WorldSaveEnvelope fails { SaveError } {
+    let _ = inspect_world_save_envelope(raw, expected_mod_id)?
+    let expected_bytes: [u8] = expected_mod_id
+    let overhead: u64 = WORLD_SAVE_HEADER_BYTES + expected_bytes.len()
+    let max_inner_u64: u64 = if max_bytes > U32_MAX_U64 - overhead {
+        U32_MAX_U64
+    } else {
+        max_bytes + overhead
+    }
+    let decoded: DecodedBlob = decode_blob(raw, max_inner_u64.to_u32())?
+    let data: [u8] = decoded.payload.view_of()
+    if data.len() < WORLD_SAVE_HEADER_BYTES {
+        fail SaveError.Truncated
+    }
+    if !ws_has_envelope_magic(data) {
+        fail SaveError.BadMagic
+    }
+    let env_ver: u16 = wire.get_u16_le(data, 8u64)
+    if env_ver != WORLD_SAVE_ENVELOPE_VERSION {
+        fail SaveError.UnsupportedVersion
+    }
+    let env_flags: u16 = wire.get_u16_le(data, 10u64)
+    let mod_id_len: u64 = wire.get_u16_le(data, 12u64).to_u64()
+    let env_reserved: u16 = wire.get_u16_le(data, 14u64)
+    if env_flags != 0u16 || env_reserved != 0u16 {
+        fail SaveError.BadHeader
+    }
+    if mod_id_len == 0u64 || mod_id_len > WORLD_SAVE_MAX_MOD_ID_BYTES {
+        fail SaveError.BadHeader
+    }
+    let world_tick: u64 = wire.get_u64_le(data, 16u64)
+    let schema_version: u32 = wire.get_u32_le(data, 24u64)
+    let payload_len: u64 = wire.get_u32_le(data, 28u64).to_u64()
+    if schema_version != decoded.schema_version {
+        fail SaveError.BadHeader
+    }
+    let inner_off: u64 = WORLD_SAVE_HEADER_BYTES + mod_id_len
+    if data.len() < inner_off {
+        fail SaveError.Truncated
+    }
+    let rem: u64 = data.len() - inner_off
+    if rem < payload_len {
+        fail SaveError.Truncated
+    }
+    if rem > payload_len {
+        fail SaveError.BadHeader
+    }
+    if payload_len > max_bytes {
+        fail SaveError.TooLarge
+    }
+    let id_slice: [u8] = data[WORLD_SAVE_HEADER_BYTES..inner_off]
+    if !ws_is_valid_mod_save_id_bytes(id_slice) || !std.bytes.eq(id_slice, expected_bytes) {
+        fail SaveError.BadHeader
+    }
+    let payload_out: Vec<u8> = copy_slice_to_vec(data[inner_off..inner_off + payload_len])
+    let id_res: Result<str, std.Malformed> = try std.bytes.to_str(id_slice)
+    let mod_id_out: str = match id_res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            fail SaveError.BadHeader
+        },
+    }
+    WorldSaveEnvelope {
+        mod_id: move mod_id_out,
+        schema_version: schema_version,
+        world_tick: world_tick,
+        payload: move payload_out,
+    }
+}
+
+/// Decodes `primary` for `expected_mod_id` and automatically recovers from `backup` when
+/// `primary` is empty, corrupt, truncated, oversized, or belongs to a different mod.
+///
+/// Sets `recovered_from_backup = true` and preserves `primary_error` when `backup` succeeds.
+/// When `expected_mod_id` is invalid or both inputs fail, returns `envelope = .None`,
+/// `recovered_from_backup = false`, and both `primary_error` and `backup_error` populated.
+pub fn decode_world_save_with_fallback(
+    primary: [u8],
+    backup: [u8],
+    expected_mod_id: str,
+    max_bytes: u64,
+) -> WorldSaveLoadResult {
+    if !is_valid_mod_save_id(expected_mod_id) {
+        return WorldSaveLoadResult {
+            envelope: .None,
+            recovered_from_backup: false,
+            primary_error: .Some(SaveError.BadHeader),
+            backup_error: .Some(SaveError.BadHeader),
+        }
+    }
+    let p_res: Result<WorldSaveEnvelope, SaveError> =
+        try decode_world_save_envelope(primary, expected_mod_id, max_bytes)
+    let p_err: SaveError = match p_res {
+        .Ok { value } => {
+            return WorldSaveLoadResult {
+                envelope: .Some(move value),
+                recovered_from_backup: false,
+                primary_error: .None,
+                backup_error: .None,
+            }
+        },
+        .Err { error } => error,
+    }
+    let b_res: Result<WorldSaveEnvelope, SaveError> =
+        try decode_world_save_envelope(backup, expected_mod_id, max_bytes)
+    match b_res {
+        .Ok { value } => WorldSaveLoadResult {
+            envelope: .Some(move value),
+            recovered_from_backup: true,
+            primary_error: .Some(p_err),
+            backup_error: .None,
+        },
+        .Err { error } => WorldSaveLoadResult {
+            envelope: .None,
+            recovered_from_backup: false,
+            primary_error: .Some(p_err),
+            backup_error: .Some(error),
+        },
+    }
+}
+
+/// Returns `true` when `res` contains a verified `WorldSaveEnvelope`.
+pub fn WorldSaveLoadResult.is_ok(res: WorldSaveLoadResult) -> bool {
+    res.envelope.is_some()
+}
+
+/// Creates a clean `DirtySaveTracker` with `last_save_tick = 0`.
+pub fn DirtySaveTracker.new() -> DirtySaveTracker {
+    DirtySaveTracker { dirty_mask: 0u64, last_save_tick: 0u64 }
+}
+
+/// Creates a clean `DirtySaveTracker` initialized at `initial_tick`.
+pub fn DirtySaveTracker.at_tick(initial_tick: u64) -> DirtySaveTracker {
+    DirtySaveTracker { dirty_mask: 0u64, last_save_tick: initial_tick }
+}
+
+/// Marks `slot` (`0..64`) as dirty. Returns `false` without trapping if `slot >= 64`.
+pub fn DirtySaveTracker.mark_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
+    if slot >= WORLD_SAVE_MAX_SLOTS {
+        return false
+    }
+    t.dirty_mask = t.dirty_mask | (1u64 << slot)
+    true
+}
+
+/// Clears the dirty bit for `slot` (`0..64`). Returns `false` without trapping if `slot >= 64`.
+pub fn DirtySaveTracker.clear_dirty(mut t: DirtySaveTracker, slot: u64) -> bool {
+    if slot >= WORLD_SAVE_MAX_SLOTS {
+        return false
+    }
+    t.dirty_mask = t.dirty_mask & (~(1u64 << slot))
+    true
+}
+
+/// Returns `true` when `slot` (`0..64`) is currently marked dirty.
+pub fn DirtySaveTracker.is_dirty(t: DirtySaveTracker, slot: u64) -> bool {
+    slot < WORLD_SAVE_MAX_SLOTS && (t.dirty_mask & (1u64 << slot)) != 0u64
+}
+
+/// Returns `true` when at least one mod slot is marked dirty.
+pub fn DirtySaveTracker.any_dirty(t: DirtySaveTracker) -> bool {
+    t.dirty_mask != 0u64
+}
+
+/// Returns the number of mod slots currently marked dirty (`0..=64`).
+pub fn DirtySaveTracker.dirty_count(t: DirtySaveTracker) -> u64 {
+    std.u64.popcount(t.dirty_mask)
+}
+
+/// Returns the raw 64-bit dirty slot bitmask.
+pub fn DirtySaveTracker.mask(t: DirtySaveTracker) -> u64 {
+    t.dirty_mask
+}
+
+/// Returns the lowest-numbered dirty slot index (`0..64`), or `.None` when clean.
+pub fn DirtySaveTracker.next_dirty(t: DirtySaveTracker) -> Option<u64> {
+    if t.dirty_mask == 0u64 {
+        return .None
+    }
+    .Some(std.u64.trailing_zeros(t.dirty_mask))
+}
+
+/// Returns the tick recorded by the most recent save flush or `at_tick`.
+pub fn DirtySaveTracker.last_save_tick(t: DirtySaveTracker) -> u64 {
+    t.last_save_tick
+}
+
+/// Clears all dirty bits without changing `last_save_tick`.
+pub fn DirtySaveTracker.clear_all(mut t: DirtySaveTracker) {
+    t.dirty_mask = 0u64
+}
+
+/// Clears all dirty bits and records `tick` as the latest save tick.
+pub fn DirtySaveTracker.mark_saved(mut t: DirtySaveTracker, tick: u64) {
+    t.dirty_mask = 0u64
+    t.last_save_tick = tick
+}
+
+/// Returns the current dirty bitmask, clears all dirty bits, and sets `last_save_tick = tick`.
+pub fn DirtySaveTracker.take_dirty_mask(mut t: DirtySaveTracker, tick: u64) -> u64 {
+    let prev: u64 = t.dirty_mask
+    t.dirty_mask = 0u64
+    t.last_save_tick = tick
+    prev
+}
+
+/// Returns `true` when at least one slot is dirty, `interval_ticks > 0`, `tick >= last_save_tick`,
+/// and at least `interval_ticks` ticks have elapsed since `last_save_tick`.
+///
+/// Passing `interval_ticks = 0` disables periodic autosave. Never overflows or underflows `u64`.
+pub fn DirtySaveTracker.should_autosave(
+    t: DirtySaveTracker,
+    tick: u64,
+    interval_ticks: u64,
+) -> bool {
+    if t.dirty_mask == 0u64 || interval_ticks == 0u64 || tick < t.last_save_tick {
+        return false
+    }
+    tick - t.last_save_tick >= interval_ticks
+}

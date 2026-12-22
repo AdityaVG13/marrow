@@ -1,0 +1,955 @@
+namespace save
+
+priv const WS_FUZZ_SEED: u64 = 0x6D6172726F77u64
+
+priv fn ws_test_clone(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ws_test_repeat_ascii(ch: u8, n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    let res: Result<str, std.Malformed> = try b.to_str()
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn ws_test_must_encode(
+    mod_id: str,
+    schema_version: u32,
+    world_tick: u64,
+    payload: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    let res: Result<Vec<u8>, SaveError> =
+        try encode_world_save_envelope(mod_id, schema_version, world_tick, payload, compress)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn ws_test_must_decode(
+    raw: [u8],
+    expected_mod_id: str,
+    max_bytes: u64,
+) -> WorldSaveEnvelope {
+    let res: Result<WorldSaveEnvelope, SaveError> =
+        try decode_world_save_envelope(raw, expected_mod_id, max_bytes)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            WorldSaveEnvelope {
+                mod_id: "",
+                schema_version: 0u32,
+                world_tick: 0u64,
+                payload: Vec.new<u8>(),
+            }
+        },
+    }
+}
+
+priv fn ws_test_make_mod_payload(magic: [u8], seed: u8, repeat_count: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(magic.len() + repeat_count * 16u64)
+    b.push_bytes(magic)
+    let i: u64 = 0u64
+    while i < repeat_count {
+        b.push_u64_le((i * 17u64) ^ seed.to_u64())
+        b.push_bytes(b"marrow!!")
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ws_test_wrap_inner(
+    schema_hash: u64,
+    schema_version: u32,
+    inner: [u8],
+) -> Vec<u8> {
+    encode_blob(schema_hash, schema_version, inner, false)
+}
+
+priv fn ws_test_build_inner(
+    magic: [u8],
+    env_ver: u16,
+    flags: u16,
+    mod_id_len: u16,
+    reserved: u16,
+    world_tick: u64,
+    schema_version: u32,
+    payload_len: u32,
+    mod_id_bytes: [u8],
+    payload: [u8],
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(magic)
+    b.push_u16_le(env_ver)
+    b.push_u16_le(flags)
+    b.push_u16_le(mod_id_len)
+    b.push_u16_le(reserved)
+    b.push_u64_le(world_tick)
+    b.push_u32_le(schema_version)
+    b.push_u32_le(payload_len)
+    if mod_id_bytes.len() > 0u64 {
+        b.push_bytes(mod_id_bytes)
+    }
+    if payload.len() > 0u64 {
+        b.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ws_test_mod_name(idx: u64) -> str {
+    let k: u64 = idx % 5u64
+    if k == 0u64 { return "enderio" }
+    if k == 1u64 { return "mekanism" }
+    if k == 2u64 { return "refinedstorage" }
+    if k == 3u64 { return "laserio" }
+    "jei"
+}
+
+priv fn ws_test_mod_magic(idx: u64) -> [u8] {
+    let k: u64 = idx % 5u64
+    if k == 0u64 { return b"EIOS1\x00\x00\x00" }
+    if k == 1u64 { return b"MKSV1\x00\x00\x00" }
+    if k == 2u64 { return b"RSSV1\x00\x00\x00" }
+    if k == 3u64 { return b"LIOS1\x00\x00\x00" }
+    b"JEIP01\x00\x00"
+}
+
+priv fn ws_test_assert_opt_str(opt: Option<str>, expected: str) {
+    match opt {
+        .Some { value } => assert value == expected,
+        .None => assert false,
+    }
+}
+
+priv fn ws_test_assert_load_ok(
+    res: WorldSaveLoadResult,
+    want_recovered: bool,
+    want_mod_id: str,
+    want_ver: u32,
+    want_tick: u64,
+    want_payload: [u8],
+) {
+    assert res.is_ok()
+    assert res.recovered_from_backup == want_recovered
+    assert res.backup_error.is_none()
+    if want_recovered {
+        assert res.primary_error.is_some()
+    } else {
+        assert res.primary_error.is_none()
+    }
+    match res.envelope {
+        .Some { value } => {
+            assert value.mod_id == want_mod_id
+            assert value.schema_version == want_ver
+            assert value.world_tick == want_tick
+            assert std.bytes.eq(value.payload.view_of(), want_payload)
+        },
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation budget probes
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn ws_zero_alloc_id_probe(id_64: str, id_65: str) -> u64 {
+    let hits: u64 = 0u64
+    if is_valid_mod_save_id("enderio") { hits += 1u64 }
+    if is_valid_mod_save_id("mekanism") { hits += 1u64 }
+    if is_valid_mod_save_id("refinedstorage") { hits += 1u64 }
+    if is_valid_mod_save_id("laserio") { hits += 1u64 }
+    if is_valid_mod_save_id("jei") { hits += 1u64 }
+    if is_valid_mod_save_id("a_0-z") { hits += 1u64 }
+    if is_valid_mod_save_id("com0") { hits += 1u64 }
+    if is_valid_mod_save_id("lpt0") { hits += 1u64 }
+    if is_valid_mod_save_id("console") { hits += 1u64 }
+    if is_valid_mod_save_id(id_64) { hits += 1u64 }
+
+    if !is_valid_mod_save_id("") { hits += 1u64 }
+    if !is_valid_mod_save_id(id_65) { hits += 1u64 }
+    if !is_valid_mod_save_id("EnderIO") { hits += 1u64 }
+    if !is_valid_mod_save_id(".") { hits += 1u64 }
+    if !is_valid_mod_save_id("..") { hits += 1u64 }
+    if !is_valid_mod_save_id("a/b") { hits += 1u64 }
+    if !is_valid_mod_save_id("a\\b") { hits += 1u64 }
+    if !is_valid_mod_save_id("a:b") { hits += 1u64 }
+    if !is_valid_mod_save_id("con") { hits += 1u64 }
+    if !is_valid_mod_save_id("nul") { hits += 1u64 }
+    if !is_valid_mod_save_id("prn") { hits += 1u64 }
+    if !is_valid_mod_save_id("aux") { hits += 1u64 }
+    if !is_valid_mod_save_id("com1") { hits += 1u64 }
+    if !is_valid_mod_save_id("com9") { hits += 1u64 }
+    if !is_valid_mod_save_id("lpt1") { hits += 1u64 }
+    if !is_valid_mod_save_id("lpt9") { hits += 1u64 }
+    if world_save_schema_hash("enderio") != world_save_schema_hash("mekanism") { hits += 1u64 }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ws_zero_alloc_tracker_probe() -> u64 {
+    let t: DirtySaveTracker = DirtySaveTracker.at_tick(100u64)
+    let acc: u64 = 0u64
+    if !t.any_dirty() && t.dirty_count() == 0u64 && t.next_dirty().is_none() { acc += 1u64 }
+    if !t.should_autosave(9999u64, 600u64) { acc += 1u64 }
+    if t.mark_dirty(0u64) && t.mark_dirty(5u64) && t.mark_dirty(63u64) { acc += 1u64 }
+    if !t.mark_dirty(64u64) && !t.mark_dirty(std.u64.MAX) { acc += 1u64 }
+    if t.dirty_count() == 3u64 && t.is_dirty(0u64) && t.is_dirty(5u64) && t.is_dirty(63u64) {
+        acc += 1u64
+    }
+    if !t.is_dirty(1u64) && !t.is_dirty(64u64) { acc += 1u64 }
+    if t.next_dirty() == .Some(0u64) { acc += 1u64 }
+    if !t.should_autosave(100u64, 0u64) { acc += 1u64 }
+    if !t.should_autosave(50u64, 10u64) { acc += 1u64 }
+    if !t.should_autosave(699u64, 600u64) { acc += 1u64 }
+    if t.should_autosave(700u64, 600u64) { acc += 1u64 }
+    if !t.should_autosave(std.u64.MAX, std.u64.MAX) { acc += 1u64 }
+    if t.clear_dirty(0u64) && !t.clear_dirty(64u64) && t.next_dirty() == .Some(5u64) { acc += 1u64 }
+    let drained: u64 = t.take_dirty_mask(700u64)
+    if drained == ((1u64 << 5u64) | (1u64 << 63u64)) && !t.any_dirty() && t.last_save_tick() == 700u64 {
+        acc += 1u64
+    }
+    let _ = t.mark_dirty(2u64)
+    t.clear_all()
+    if !t.any_dirty() && t.last_save_tick() == 700u64 { acc += 1u64 }
+    let _ = t.mark_dirty(3u64)
+    t.mark_saved(1200u64)
+    if !t.any_dirty() && t.last_save_tick() == 1200u64 { acc += 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ws_zero_alloc_reject_probe(
+    valid_eio: [u8],
+    valid_mek: [u8],
+    bad_crc: [u8],
+    bad_b3: [u8],
+    trailing: [u8],
+    tiny_raw: [u8],
+) -> u64 {
+    let hits: u64 = 0u64
+    if (try inspect_world_save_envelope(valid_eio, "enderio")).is_ok() { hits += 1u64 }
+    if (try inspect_world_save_envelope(valid_eio, "CON")) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_world_save_envelope([], "enderio")) is .Err(.Truncated) { hits += 1u64 }
+    if (try inspect_world_save_envelope(b"NOPE1234", "enderio")) is .Err(.BadMagic) { hits += 1u64 }
+    if (try inspect_world_save_envelope(valid_eio[0u64..71u64], "enderio")) is .Err(.Truncated) {
+        hits += 1u64
+    }
+    if (try inspect_world_save_envelope(valid_eio[0u64..72u64], "enderio")) is .Err(.Truncated) {
+        hits += 1u64
+    }
+    if (try inspect_world_save_envelope(trailing, "enderio")) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_world_save_envelope(bad_crc, "enderio")) is .Err(.BadChecksum) { hits += 1u64 }
+    if (try inspect_world_save_envelope(valid_mek, "enderio")) is .Err(.BadHeader) { hits += 1u64 }
+    if (try inspect_world_save_envelope(tiny_raw, "enderio")) is .Err(.Truncated) { hits += 1u64 }
+
+    if (try decode_world_save_envelope(bad_b3, "enderio", 4096u64)) is .Err(.BadChecksum) {
+        hits += 1u64
+    }
+    if (try decode_world_save_envelope(valid_eio, "enderio", 4u64)) is .Err(.TooLarge) {
+        hits += 1u64
+    }
+    if (try decode_world_save_envelope(valid_mek, "enderio", 4096u64)) is .Err(.BadHeader) {
+        hits += 1u64
+    }
+    let both_bad: WorldSaveLoadResult =
+        decode_world_save_with_fallback(bad_crc, valid_mek, "enderio", 4096u64)
+    if !both_bad.is_ok()
+        && !both_bad.recovered_from_backup
+        && both_bad.primary_error == .Some(SaveError.BadChecksum)
+        && both_bad.backup_error == .Some(SaveError.BadHeader)
+    {
+        hits += 1u64
+    }
+    let bad_id: WorldSaveLoadResult =
+        decode_world_save_with_fallback(valid_eio, valid_eio, "../evil", 4096u64)
+    if !bad_id.is_ok()
+        && !bad_id.recovered_from_backup
+        && bad_id.primary_error == .Some(SaveError.BadHeader)
+        && bad_id.backup_error == .Some(SaveError.BadHeader)
+    {
+        hits += 1u64
+    }
+    hits
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "mod save ID validation covers charset, bounds, traversal, and Windows devices" {
+    let valid_ids: [str; 16] = [
+        "a",
+        "z",
+        "0",
+        "9",
+        "_",
+        "-",
+        "enderio",
+        "mekanism",
+        "refinedstorage",
+        "laserio",
+        "jei",
+        "bloodstream",
+        "perf_batch",
+        "c2me",
+        "my-mod_2",
+        "com0",
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert is_valid_mod_save_id(valid_ids[i])
+        i += 1u64
+    }
+    assert is_valid_mod_save_id("lpt0")
+    assert is_valid_mod_save_id("com10")
+    assert is_valid_mod_save_id("lpt10")
+    assert is_valid_mod_save_id("console")
+    assert is_valid_mod_save_id("con_")
+    assert is_valid_mod_save_id("null")
+    assert is_valid_mod_save_id("aux-1")
+    assert is_valid_mod_save_id("prn1")
+
+    let id_64: str = ws_test_repeat_ascii(0x61u8, 64u64)
+    let id_65: str = ws_test_repeat_ascii(0x61u8, 65u64)
+    assert is_valid_mod_save_id(id_64)
+    assert !is_valid_mod_save_id(id_65)
+
+    // Invalid syntax, traversal, separators, case, whitespace, control, and non-ASCII.
+    let bad_ids: [str; 22] = [
+        "",
+        ".",
+        "..",
+        "../enderio",
+        "enderio/sub",
+        "enderio\\sub",
+        "c:enderio",
+        "enderio:1",
+        "enderio.msav",
+        "Enderio",
+        "JEI",
+        "ender io",
+        " enderio",
+        "enderio ",
+        "ender\tio",
+        "ender\nio",
+        "ender\x00io",
+        "enderio*",
+        "enderio?",
+        "enderio$",
+        "caf\u{00E9}",
+        "ender~1",
+    ]
+    i = 0u64
+    while i < 22u64 {
+        assert !is_valid_mod_save_id(bad_ids[i])
+        i += 1u64
+    }
+
+    // All 22 Windows reserved device names (con, nul, prn, aux, com1..com9, lpt1..lpt9).
+    let reserved: [str; 22] = [
+        "con", "nul", "prn", "aux",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ]
+    i = 0u64
+    while i < 22u64 {
+        assert !is_valid_mod_save_id(reserved[i])
+        i += 1u64
+    }
+    assert !is_valid_mod_save_id("CON")
+    assert !is_valid_mod_save_id("Nul")
+    assert !is_valid_mod_save_id("COM1")
+    assert !is_valid_mod_save_id("LPT9")
+    assert !is_valid_mod_save_id("con.msav")
+    assert !is_valid_mod_save_id("conin$")
+}
+
+test "world save relative, tmp, and bak path builders" {
+    ws_test_assert_opt_str(build_world_save_rel_path("enderio"), "data/marrow/enderio.msav")
+    ws_test_assert_opt_str(build_world_save_tmp_path("enderio"), "data/marrow/enderio.msav.tmp")
+    ws_test_assert_opt_str(build_world_save_bak_path("enderio"), "data/marrow/enderio.msav.bak")
+
+    ws_test_assert_opt_str(build_world_save_rel_path("mekanism"), "data/marrow/mekanism.msav")
+    ws_test_assert_opt_str(
+        build_world_save_rel_path("refinedstorage"),
+        "data/marrow/refinedstorage.msav",
+    )
+    ws_test_assert_opt_str(build_world_save_rel_path("laserio"), "data/marrow/laserio.msav")
+    ws_test_assert_opt_str(build_world_save_rel_path("jei"), "data/marrow/jei.msav")
+
+    let id_64: str = ws_test_repeat_ascii(0x6Du8, 64u64)
+    let id_65: str = ws_test_repeat_ascii(0x6Du8, 65u64)
+    match build_world_save_rel_path(id_64) {
+        .Some { value } => assert value.len() == 12u64 + 64u64 + 5u64,
+        .None => assert false,
+    }
+    match build_world_save_tmp_path(id_64) {
+        .Some { value } => assert value.len() == 12u64 + 64u64 + 9u64,
+        .None => assert false,
+    }
+    match build_world_save_bak_path(id_64) {
+        .Some { value } => assert value.len() == 12u64 + 64u64 + 9u64,
+        .None => assert false,
+    }
+
+    assert build_world_save_rel_path("").is_none()
+    assert build_world_save_tmp_path("").is_none()
+    assert build_world_save_bak_path("").is_none()
+    assert build_world_save_rel_path("..").is_none()
+    assert build_world_save_tmp_path("a/b").is_none()
+    assert build_world_save_bak_path("a\\b").is_none()
+    assert build_world_save_rel_path("a:b").is_none()
+    assert build_world_save_rel_path("con").is_none()
+    assert build_world_save_tmp_path("com1").is_none()
+    assert build_world_save_bak_path("lpt9").is_none()
+    assert build_world_save_rel_path("Upper").is_none()
+    assert build_world_save_rel_path(id_65).is_none()
+    assert build_world_save_tmp_path(id_65).is_none()
+    assert build_world_save_bak_path(id_65).is_none()
+}
+
+test "world save envelope round-trip across all five mods, compression, and max_bytes" {
+    let m: u64 = 0u64
+    while m < 5u64 {
+        let mod_id: str = ws_test_mod_name(m)
+        let magic: [u8] = ws_test_mod_magic(m)
+        let payload: Vec<u8> = ws_test_make_mod_payload(magic, (m + 1u64).to_u8(), 32u64)
+        let ver: u32 = (m + 1u64).to_u32()
+        let tick: u64 = 12345u64 + m * 1000u64
+
+        let raw_frame: Vec<u8> =
+            ws_test_must_encode(mod_id, ver, tick, payload.view_of(), false)
+        let cmp_frame: Vec<u8> =
+            ws_test_must_encode(mod_id, ver, tick, payload.view_of(), true)
+
+        // Outer frame is a valid MSAV1 BlobFrame.
+        let raw_hdr_res: Result<BlobFrame, SaveError> = try inspect_blob(raw_frame.view_of())
+        let hdr_raw: BlobFrame = match raw_hdr_res {
+            .Ok { value } => value,
+            .Err { error } => {
+                let _ = error
+                assert false
+                BlobFrame {
+                    schema_version: 0u32,
+                    flags: 0u32,
+                    schema_hash: 0u64,
+                    raw_len: 0u32,
+                    stored_len: 0u32,
+                    header_crc32: 0u32,
+                    blake3: [0u8; 32],
+                }
+            },
+        }
+        assert !hdr_raw.is_compressed()
+        assert hdr_raw.schema_version == ver
+        assert hdr_raw.schema_hash == world_save_schema_hash(mod_id)
+
+        let cmp_hdr_res: Result<BlobFrame, SaveError> = try inspect_blob(cmp_frame.view_of())
+        let hdr_cmp: BlobFrame = match cmp_hdr_res {
+            .Ok { value } => value,
+            .Err { error } => {
+                let _ = error
+                assert false
+                hdr_raw
+            },
+        }
+        assert hdr_cmp.is_compressed()
+        assert cmp_frame.len() < raw_frame.len()
+
+        let d_raw: WorldSaveEnvelope =
+            ws_test_must_decode(raw_frame.view_of(), mod_id, payload.len())
+        assert d_raw.mod_id == mod_id
+        assert d_raw.schema_version == ver
+        assert d_raw.world_tick == tick
+        assert std.bytes.eq(d_raw.payload.view_of(), payload.view_of())
+
+        let d_cmp: WorldSaveEnvelope =
+            ws_test_must_decode(cmp_frame.view_of(), mod_id, std.u64.MAX)
+        assert d_cmp.mod_id == mod_id
+        assert d_cmp.schema_version == ver
+        assert d_cmp.world_tick == tick
+        assert std.bytes.eq(d_cmp.payload.view_of(), payload.view_of())
+
+        // Exact max_bytes boundary.
+        assert (try decode_world_save_envelope(
+            cmp_frame.view_of(),
+            mod_id,
+            payload.len() - 1u64,
+        )) is .Err(.TooLarge)
+
+        m += 1u64
+    }
+
+    // Empty payload with max_bytes = 0 and max 64-byte mod ID + u64::MAX tick.
+    let id_64: str = ws_test_repeat_ascii(0x7Au8, 64u64)
+    let empty_frame: Vec<u8> =
+        ws_test_must_encode(id_64, 0xFFFF_FFFFu32, std.u64.MAX, [], true)
+    let d_empty: WorldSaveEnvelope = ws_test_must_decode(empty_frame.view_of(), id_64, 0u64)
+    assert d_empty.mod_id == id_64
+    assert d_empty.schema_version == 0xFFFF_FFFFu32
+    assert d_empty.world_tick == std.u64.MAX
+    assert d_empty.payload.len() == 0u64
+
+    // All 256 byte values round-trip verbatim.
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let b: u64 = 0u64
+    while b < 256u64 {
+        all_bytes.push(b.to_u8())
+        b += 1u64
+    }
+    let bin_frame: Vec<u8> = ws_test_must_encode("laserio", 3u32, 0u64, all_bytes.view_of(), true)
+    let d_bin: WorldSaveEnvelope = ws_test_must_decode(bin_frame.view_of(), "laserio", 256u64)
+    assert std.bytes.eq(d_bin.payload.view_of(), all_bytes.view_of())
+
+    // Encoding with invalid mod IDs fails with BadHeader.
+    assert (try encode_world_save_envelope("", 1u32, 0u64, b"x", false)) is .Err(.BadHeader)
+    assert (try encode_world_save_envelope("con", 1u32, 0u64, b"x", false)) is .Err(.BadHeader)
+    assert (try encode_world_save_envelope("../a", 1u32, 0u64, b"x", false)) is .Err(.BadHeader)
+    assert (try encode_world_save_envelope("UPPER", 1u32, 0u64, b"x", false)) is .Err(.BadHeader)
+}
+
+test "world save fallback recovery and crafted inner envelope rejection" {
+    let p_new: [u8] = b"EIOS1\x00\x00\x00primary-state-v2"
+    let p_old: [u8] = b"EIOS1\x00\x00\x00backup-state-v1"
+    let primary: Vec<u8> = ws_test_must_encode("enderio", 2u32, 500u64, p_new, true)
+    let backup: Vec<u8> = ws_test_must_encode("enderio", 1u32, 250u64, p_old, true)
+    let wrong_mod: Vec<u8> = ws_test_must_encode("mekanism", 2u32, 500u64, b"MKSV1\x00\x00\x00", true)
+
+    // 1. Healthy primary wins over healthy backup (even with a newer-tick backup).
+    let newer_bak: Vec<u8> = ws_test_must_encode("enderio", 3u32, 9999u64, p_old, false)
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(primary.view_of(), newer_bak.view_of(), "enderio", 1024u64),
+        false,
+        "enderio",
+        2u32,
+        500u64,
+        p_new,
+    )
+
+    // 2. Missing primary recovers from backup.
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback([], backup.view_of(), "enderio", 1024u64),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    // 3. Corrupted primary header and payload recover from backup.
+    let bad_hdr: Vec<u8> = ws_test_clone(primary.view_of())
+    bad_hdr[10u64] = bad_hdr[10u64] ^ 0x80u8
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(bad_hdr.view_of(), backup.view_of(), "enderio", 1024u64),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    let bad_body: Vec<u8> = ws_test_clone(primary.view_of())
+    bad_body[bad_body.len() - 1u64] = bad_body[bad_body.len() - 1u64] ^ 0x01u8
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(bad_body.view_of(), backup.view_of(), "enderio", 1024u64),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    // 4. Truncated primary recovers from backup.
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(
+            primary.view_of()[0u64..primary.len() - 1u64],
+            backup.view_of(),
+            "enderio",
+            1024u64,
+        ),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    // 5. Swapped mod file in primary recovers from backup.
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(wrong_mod.view_of(), backup.view_of(), "enderio", 1024u64),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    // 6. Oversized primary recovers from smaller backup when max_bytes fits backup only.
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(
+            primary.view_of(),
+            backup.view_of(),
+            "enderio",
+            p_old.len(),
+        ),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+
+    // 7. Both missing -> failure with both Truncated.
+    let empty_both: WorldSaveLoadResult =
+        decode_world_save_with_fallback([], [], "enderio", 1024u64)
+    assert !empty_both.is_ok()
+    assert !empty_both.recovered_from_backup
+    assert empty_both.primary_error == .Some(SaveError.Truncated)
+    assert empty_both.backup_error == .Some(SaveError.Truncated)
+
+    // 8. Crafted/resealed valid outer MSAV1 frames with invalid inner MWSV1 headers.
+    let eio_hash: u64 = world_save_schema_hash("enderio")
+    let eio_id: [u8] = "enderio"
+
+    // Bad inner magic.
+    let bad_magic: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV2\x00\x00\x00", 1u16, 0u16, 7u16, 0u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(bad_magic.view_of(), "enderio", 1024u64)) is .Err(.BadMagic)
+
+    // Unsupported envelope version.
+    let bad_ver: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 2u16, 0u16, 7u16, 0u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(bad_ver.view_of(), "enderio", 1024u64))
+        is .Err(.UnsupportedVersion)
+
+    // Non-zero flags and reserved.
+    let bad_flags: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 1u16, 7u16, 0u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(bad_flags.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    let bad_res: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 7u16, 4u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(bad_res.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    // Mismatched inner vs outer schema_version.
+    let bad_sver: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 7u16, 0u16, 1u64, 9u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(bad_sver.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    // Declared mod_id_len = 0, > 64, and exceeding remaining bytes.
+    let zero_idlen: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 0u16, 0u16, 1u64, 1u32, 7u32, [], eio_id)
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(zero_idlen.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    let huge_idlen: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 65u16, 0u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(huge_idlen.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    let short_id: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 12u16, 0u16, 1u64, 1u32, 0u32, eio_id, [])
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(short_id.view_of(), "enderio", 1024u64))
+        is .Err(.Truncated)
+
+    // Payload truncated vs trailing byte.
+    let short_pay: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 7u16, 0u16, 1u64, 1u32, 5u32, eio_id, b"ab")
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(short_pay.view_of(), "enderio", 1024u64))
+        is .Err(.Truncated)
+
+    let trail_pay: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 7u16, 0u16, 1u64, 1u32, 2u32, eio_id, b"abc")
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(trail_pay.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+
+    // Simulated 64-bit hash collision: outer schema_hash matches "enderio", inner mod_id is "laserio".
+    let spoofed_id: Vec<u8> = ws_test_wrap_inner(
+        eio_hash,
+        1u32,
+        ws_test_build_inner(b"MWSV1\x00\x00\x00", 1u16, 0u16, 7u16, 0u16, 1u64, 1u32, 2u32, b"laserio", b"ok")
+            .view_of(),
+    )
+    assert (try decode_world_save_envelope(spoofed_id.view_of(), "enderio", 1024u64))
+        is .Err(.BadHeader)
+    ws_test_assert_load_ok(
+        decode_world_save_with_fallback(spoofed_id.view_of(), backup.view_of(), "enderio", 1024u64),
+        true,
+        "enderio",
+        1u32,
+        250u64,
+        p_old,
+    )
+}
+
+test "DirtySaveTracker covers all 64 slots, bounds, autosave, and overflow" {
+    let t: DirtySaveTracker = DirtySaveTracker.new()
+    assert !t.any_dirty()
+    assert t.dirty_count() == 0u64
+    assert t.mask() == 0u64
+    assert t.last_save_tick() == 0u64
+    assert t.next_dirty().is_none()
+    assert !t.should_autosave(0u64, 1u64)
+    assert !t.should_autosave(6000u64, 6000u64)
+
+    // Mark all 64 slots.
+    let s: u64 = 0u64
+    while s < 64u64 {
+        assert t.mark_dirty(s)
+        assert t.is_dirty(s)
+        assert t.dirty_count() == s + 1u64
+        s += 1u64
+    }
+    assert t.mask() == std.u64.MAX
+    assert t.any_dirty()
+
+    // Out-of-range slots are ignored cleanly.
+    assert !t.mark_dirty(64u64)
+    assert !t.mark_dirty(1000u64)
+    assert !t.mark_dirty(std.u64.MAX)
+    assert !t.clear_dirty(64u64)
+    assert !t.is_dirty(64u64)
+    assert t.dirty_count() == 64u64
+
+    // Drain in ascending order using next_dirty.
+    s = 0u64
+    while s < 64u64 {
+        assert t.next_dirty() == .Some(s)
+        assert t.clear_dirty(s)
+        assert !t.is_dirty(s)
+        s += 1u64
+    }
+    assert !t.any_dirty()
+    assert t.next_dirty().is_none()
+
+    // Autosave edge cases: interval 0, tick rollback, exact boundary, u64::MAX.
+    let t2: DirtySaveTracker = DirtySaveTracker.at_tick(std.u64.MAX - 10u64)
+    assert t2.mark_dirty(17u64)
+    assert !t2.should_autosave(std.u64.MAX, 0u64)
+    assert !t2.should_autosave(0u64, 1u64)
+    assert !t2.should_autosave(std.u64.MAX - 11u64, 1u64)
+    assert !t2.should_autosave(std.u64.MAX, 11u64)
+    assert t2.should_autosave(std.u64.MAX, 10u64)
+    assert !t2.should_autosave(std.u64.MAX, std.u64.MAX)
+
+    let m: u64 = t2.take_dirty_mask(std.u64.MAX)
+    assert m == (1u64 << 17u64)
+    assert !t2.any_dirty()
+    assert t2.last_save_tick() == std.u64.MAX
+    assert !t2.should_autosave(std.u64.MAX, 1u64)
+
+    assert t2.mark_dirty(0u64)
+    t2.clear_all()
+    assert !t2.any_dirty()
+    assert t2.last_save_tick() == std.u64.MAX
+}
+
+test "zero-allocation budget probes for ID validation, tracker, and early rejects" {
+    let id_64: str = ws_test_repeat_ascii(0x61u8, 64u64)
+    let id_65: str = ws_test_repeat_ascii(0x61u8, 65u64)
+    assert ws_zero_alloc_id_probe(id_64, id_65) == 27u64
+    assert ws_zero_alloc_tracker_probe() == 16u64
+
+    let valid_eio: Vec<u8> = ws_test_must_encode("enderio", 1u32, 42u64, b"EIOS1\x00\x00\x00payload", true)
+    let valid_mek: Vec<u8> = ws_test_must_encode("mekanism", 1u32, 42u64, b"MKSV1\x00\x00\x00payload", true)
+    let bad_crc: Vec<u8> = ws_test_clone(valid_eio.view_of())
+    bad_crc[12u64] = bad_crc[12u64] ^ 0x01u8
+    let bad_b3: Vec<u8> = ws_test_clone(valid_eio.view_of())
+    bad_b3[bad_b3.len() - 1u64] = bad_b3[bad_b3.len() - 1u64] ^ 0x01u8
+    let trailing: Vec<u8> = ws_test_clone(valid_eio.view_of())
+    trailing.push(0x99u8)
+    let tiny_raw: Vec<u8> = ws_test_wrap_inner(world_save_schema_hash("enderio"), 1u32, b"short")
+
+    assert ws_zero_alloc_reject_probe(
+        valid_eio.view_of(),
+        valid_mek.view_of(),
+        bad_crc.view_of(),
+        bad_b3.view_of(),
+        trailing.view_of(),
+        tiny_raw.view_of(),
+    ) == 15u64
+}
+
+test "seeded 256-case corruption and backup recovery fuzz (0x6D6172726F77)" {
+    let rng: std.rand.Rng = std.rand.seeded(WS_FUZZ_SEED)
+    let trial: u64 = 0u64
+    let recovered_count: u64 = 0u64
+    let primary_count: u64 = 0u64
+    while trial < 256u64 {
+        let mod_id: str = ws_test_mod_name(trial)
+        let other_id: str = ws_test_mod_name(trial + 1u64)
+        let magic: [u8] = ws_test_mod_magic(trial)
+        let p_reps: u64 = rng.below(12u64)
+        let b_reps: u64 = rng.below(12u64)
+        let p_payload: Vec<u8> = ws_test_make_mod_payload(magic, (trial & 0xFFu64).to_u8(), p_reps)
+        let b_payload: Vec<u8> = ws_test_make_mod_payload(magic, ((trial + 77u64) & 0xFFu64).to_u8(), b_reps)
+        let p_ver: u32 = (1u64 + (trial & 7u64)).to_u32()
+        let b_ver: u32 = (1u64 + ((trial + 3u64) & 7u64)).to_u32()
+        let p_tick: u64 = rng.next()
+        let b_tick: u64 = rng.next()
+        let p_cmp: bool = (trial & 1u64) == 0u64
+        let b_cmp: bool = (trial & 2u64) == 0u64
+
+        let primary: Vec<u8> = ws_test_must_encode(mod_id, p_ver, p_tick, p_payload.view_of(), p_cmp)
+        let backup: Vec<u8> = ws_test_must_encode(mod_id, b_ver, b_tick, b_payload.view_of(), b_cmp)
+
+        let mode: u64 = trial & 3u64
+        if mode == 0u64 {
+            // Flip 1..=3 distinct bytes in primary -> recover from backup.
+            let mutated: Vec<u8> = ws_test_clone(primary.view_of())
+            let idx0: u64 = rng.below(mutated.len())
+            mutated[idx0] = mutated[idx0] ^ (1u64 << rng.below(8u64)).to_u8()
+            if (trial & 4u64) != 0u64 && mutated.len() > 2u64 {
+                let idx1: u64 = (idx0 + 1u64 + rng.below(mutated.len() - 1u64)) % mutated.len()
+                mutated[idx1] = mutated[idx1] ^ (1u64 << rng.below(8u64)).to_u8()
+            }
+            ws_test_assert_load_ok(
+                decode_world_save_with_fallback(mutated.view_of(), backup.view_of(), mod_id, 4096u64),
+                true,
+                mod_id,
+                b_ver,
+                b_tick,
+                b_payload.view_of(),
+            )
+            recovered_count += 1u64
+        } else if mode == 1u64 {
+            // Truncate primary to strict prefix -> recover from backup.
+            let cut: u64 = rng.below(primary.len())
+            ws_test_assert_load_ok(
+                decode_world_save_with_fallback(
+                    primary.view_of()[0u64..cut],
+                    backup.view_of(),
+                    mod_id,
+                    4096u64,
+                ),
+                true,
+                mod_id,
+                b_ver,
+                b_tick,
+                b_payload.view_of(),
+            )
+            recovered_count += 1u64
+        } else if mode == 2u64 {
+            // Swap with another mod or append trailing garbage -> recover from backup.
+            let bad_primary: Vec<u8> = if (trial & 4u64) == 0u64 {
+                ws_test_must_encode(other_id, p_ver, p_tick, p_payload.view_of(), p_cmp)
+            } else {
+                let ext: Vec<u8> = ws_test_clone(primary.view_of())
+                ext.push((rng.next() & 0xFFu64).to_u8())
+                move ext
+            }
+            ws_test_assert_load_ok(
+                decode_world_save_with_fallback(
+                    bad_primary.view_of(),
+                    backup.view_of(),
+                    mod_id,
+                    4096u64,
+                ),
+                true,
+                mod_id,
+                b_ver,
+                b_tick,
+                b_payload.view_of(),
+            )
+            recovered_count += 1u64
+        } else {
+            // Valid primary paired with garbage backup -> primary loaded without recovery.
+            let junk_len: u64 = rng.below(192u64)
+            let junk: Vec<u8> = std.rand.stream_bytes(WS_FUZZ_SEED ^ trial, junk_len)
+            ws_test_assert_load_ok(
+                decode_world_save_with_fallback(primary.view_of(), junk.view_of(), mod_id, 4096u64),
+                false,
+                mod_id,
+                p_ver,
+                p_tick,
+                p_payload.view_of(),
+            )
+            primary_count += 1u64
+        }
+
+        // Both inputs corrupt/random -> never traps, always returns None + both errors.
+        let r_len: u64 = 1u64 + rng.below(160u64)
+        let r_a: Vec<u8> = std.rand.stream_bytes(WS_FUZZ_SEED ^ (trial * 3u64 + 1u64), r_len)
+        let r_b: Vec<u8> = ws_test_clone(backup.view_of())
+        let flip: u64 = rng.below(r_b.len())
+        r_b[flip] = r_b[flip] ^ 0xFFu8
+        let fail_res: WorldSaveLoadResult =
+            decode_world_save_with_fallback(r_a.view_of(), r_b.view_of(), mod_id, 4096u64)
+        assert !fail_res.is_ok()
+        assert !fail_res.recovered_from_backup
+        assert fail_res.primary_error.is_some()
+        assert fail_res.backup_error.is_some()
+
+        trial += 1u64
+    }
+    assert trial == 256u64
+    assert recovered_count == 192u64
+    assert primary_count == 64u64
+}
