@@ -538,7 +538,11 @@ public final class Mc26PatchPlan {
                 ADAPTER_OWNER, "onRegisterContentHook", "()V"),
             "Custom block/item registration after createContents() and strictly before freeze().");
 
-        // 15. ModelManager: reload begin and apply tail -> endResourceReload.
+        // 15. ModelManager: reload begin -> beginResourceReload -> VesselRuntime.beginReload(),
+        // and apply tail -> endResourceReload -> VesselRuntime.endReload() (in both direct and
+        // Bridge26 modes; MCPT1 spec.blood also emits ModelManager.apply -> VesselRuntime.endReload()).
+        // Kept on the adapter/bridge trampoline so ALL_SPECS stays 1-to-1 with Bridge26 and
+        // ModelManager.reload does not allocate reload dedup pools twice per reload.
         add(specs, "modelManager.reload", CLS_MODEL_MANAGER, Domain.CLIENT,
             MethodHook.head("reload", DESC_MODEL_RELOAD,
                 ADAPTER_OWNER, "onModelReloadBegin", "(Ljava/lang/Object;)V",
@@ -963,6 +967,10 @@ public final class Mc26PatchPlan {
         if (classBytes == null || internalName == null) {
             return null;
         }
+        // Mc26PatchPlan has no local StackMapTable shifter: PackRepository.<init> delegates to
+        // Mc21PatchPlan.patchPackRepositoryInit (vanilla 26.1.2 PackRepository.<init> has no
+        // StackMapTable), and all other hooks (including Minecraft.<init> tail) use
+        // ClassFilePatcherV2.patch, which remaps ITEM_Uninitialized (tag 8) offsets below 65535.
         if (CLS_PACK_REPOSITORY.equals(internalName)) {
             return Mc21PatchPlan.patchPackRepositoryInit(classBytes, DESC_PACK_REPOSITORY_INIT, HostAbi.MC_26_1_2);
         }

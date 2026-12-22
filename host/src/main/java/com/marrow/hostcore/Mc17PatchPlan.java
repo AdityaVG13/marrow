@@ -564,6 +564,12 @@ public final class Mc17PatchPlan {
             "onRegisterItems", "()V"));
 
         // 5. SimpleReloadableResourceManager resource reload (injects virtual pack before DefaultResourcePack).
+        // 1.7.10 has no ModelManager or BakedQuad, so reloadResources is the canonical reload entry point
+        // mapped in builtin.blood (TextureMap.loadTextureAtlas is not mapped in builtin.blood; only the
+        // TextureMap class and atlas location fields are mapped). MinecraftAdapter17.onReloadResources opens
+        // beginResourceReload() at HEAD and currently closes endResourceReload() in its own finally block
+        // (plus via a registered IResourceManagerReloadListener); a future reload-scoped 1.7.10 hook needing
+        // the window open across listener execution should pair a TAIL hook with MinecraftAdapter17.
         list.add(head(
             "res.reloadResources", MC_SIMPLE_RELOADABLE_RESOURCE_MANAGER, "reloadResources",
             "(Ljava/util/List;)V", true, false,
@@ -693,6 +699,11 @@ public final class Mc17PatchPlan {
             "(F)V", true, true,
             "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0)));
+        // Wave 13 (clouds = off): RenderGlobal.renderClouds(F)V is already mapped in builtin.blood under
+        // MC_RENDER_GLOBAL (preserving TRACKED_CLASSES == 16). Once MarrowBridge.shouldSkipVanillaClouds()Z
+        // lands, insert an optional HEAD_VETO hook here strictly before rg.renderClouds.gbufferHead so
+        // skipped clouds never enter STAGE_GBUFFERS_CLOUDS, and update MinecraftAdapter17Test's unresolved
+        // optional hook count from 5 to 6.
         list.add(head(
             "rg.renderClouds.gbufferHead", MC_RENDER_GLOBAL, "renderClouds",
             "(F)V", true, true,
@@ -915,6 +926,9 @@ public final class Mc17PatchPlan {
         if (hooks.isEmpty() && fields.isEmpty()) {
             return null;
         }
+        // Mc17PatchPlan declares no <init> hooks and no manual StackMapTable shifter; ClassFilePatcherV2
+        // handles framed and frameless major == 50 bytecode and remaps ITEM_Uninitialized (tag 8) offsets
+        // with strict < 65535 bounds checks.
         return ClassFilePatcherV2.patch(classBytes, hooks, fields);
     }
 
