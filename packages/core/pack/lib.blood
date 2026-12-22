@@ -88,6 +88,8 @@ priv const DIGEST_OFF: u64 = 32u64
 priv const DIGEST_LEN: u64 = 32u64
 priv const U16_MAX_U64: u64 = 65535u64
 priv const U64_MAX: u64 = 18446744073709551615u64
+priv const PACK_MCMETA_MIN_FORMAT: u64 = 15u64
+priv const PACK_MCMETA_MAX_FORMAT: u64 = 99u64
 
 /// Validation errors returned when checking a `.clot` image header or digest.
 @derive(Copy, Eq)
@@ -1409,6 +1411,41 @@ pub fn hook_table_slice(raw: [u8], hook_idx: u64) -> [u8] from { raw } {
     sec[off..off + byte_len]
 }
 
+/// Builds a canonical Minecraft `pack.mcmeta` JSON string for `desc` and `ruleset`.
+///
+/// Writes `pack_format` from `ruleset.pack_format()` (`1` for `1.7.10`, `34` for `1.21.1`,
+/// `84` for `26.1.2`) and escapes `desc` through `prim.JsonWriter`. Emits `supported_formats`
+/// (`{"min_inclusive":15,"max_inclusive":99}`) for `1.21.1` and `26.1.2`, and omits it for
+/// `1.7.10` where only `pack_format` and `description` apply.
+pub fn pack_mcmeta_json(desc: str, ruleset: prim.McRuleset) -> str {
+    let fmt: u64 = ruleset.pack_format().to_u64()
+    let has_supported: bool = match ruleset {
+        .Mc1_7_10 => false,
+        .Mc1_21_1 => true,
+        .Mc26_1_2 => true,
+    }
+    let w: prim.JsonWriter = prim.JsonWriter.with_capacity(128u64 + desc.len())
+    w.begin_obj()
+    w.key("pack")
+    w.begin_obj()
+    w.key("pack_format")
+    w.u64_val(fmt)
+    if has_supported {
+        w.key("supported_formats")
+        w.begin_obj()
+        w.key("min_inclusive")
+        w.u64_val(PACK_MCMETA_MIN_FORMAT)
+        w.key("max_inclusive")
+        w.u64_val(PACK_MCMETA_MAX_FORMAT)
+        w.end_obj()
+    }
+    w.key("description")
+    w.str_val(desc)
+    w.end_obj()
+    w.end_obj()
+    w.finish()
+}
+
 priv fn make_sample_pack() -> Vec<u8> {
     let b = ClotBuilder.new()
     let i: u64 = 0u64
@@ -1874,10 +1911,7 @@ test "clot edge cases empty records overflow slack and replacement" {
 }
 
 priv fn patch_u32_le(mut img: [u8], off: u64, v: u32) {
-    img[off] = (v & 255u32).to_u8()
-    img[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
-    img[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
-    img[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+    assert prim.write_u32_le(mut img, off, v)
 }
 
 priv fn reseal_clot_digest(mut img: [u8]) {
@@ -2072,8 +2106,7 @@ test "clot reader functions allocate zero heap bytes" {
 }
 
 priv fn patch_u64_le(mut img: [u8], off: u64, v: u64) {
-    patch_u32_le(mut img, off, (v & 4294967295u64).to_u32())
-    patch_u32_le(mut img, off + 4u64, ((v >> 32u64) & 4294967295u64).to_u32())
+    assert prim.write_u64_le(mut img, off, v)
 }
 
 priv fn patch_dir_slot(mut img: [u8], slot: u64, off_g: u32, elem_count: u32, byte_len: u64) {
@@ -3010,4 +3043,41 @@ test "clot DigestStream matches verify_digest across chunk sizes and rejects tam
     assert zero_alloc_digest_stream_probe(small.view_of(), 65536u64)
     assert zero_alloc_digest_stream_probe(big.view_of(), 65536u64)
     assert zero_alloc_digest_stream_probe(empty_img.view_of(), 65536u64)
+}
+
+test "pack_mcmeta_json formats rulesets and escapes descriptions" {
+    let m17: str = pack_mcmeta_json("Marrow 1.7.10", prim.McRuleset.Mc1_7_10)
+    assert m17 == "{\"pack\":{\"pack_format\":1,\"description\":\"Marrow 1.7.10\"}}"
+    let r17: std.json.Cursor = std.json.Cursor.new(m17)
+    let p17: std.json.Cursor = r17.field("pack")?
+    assert p17.field("pack_format")?.as_u64()? == 1u64
+    assert p17.field("description")?.as_str()? == "Marrow 1.7.10"
+    let s17: bool = try {
+        let _ = p17.field("supported_formats")?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert !s17
+
+    let m121: str = pack_mcmeta_json("JEI companion metadata for Marrow", prim.McRuleset.Mc1_21_1)
+    assert m121 == "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"JEI companion metadata for Marrow\"}}"
+    let r121: std.json.Cursor = std.json.Cursor.new(m121)
+    let p121: std.json.Cursor = r121.field("pack")?
+    assert p121.field("pack_format")?.as_u64()? == 34u64
+    let sf121: std.json.Cursor = p121.field("supported_formats")?
+    assert sf121.field("min_inclusive")?.as_u64()? == 15u64
+    assert sf121.field("max_inclusive")?.as_u64()? == 99u64
+
+    let m26: str = pack_mcmeta_json("Marrow 26.1.2", prim.McRuleset.Mc26_1_2)
+    assert m26 == "{\"pack\":{\"pack_format\":84,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow 26.1.2\"}}"
+    assert m26 == pack_mcmeta_json("Marrow 26.1.2", prim.McRuleset.Mc26_1_2)
+
+    let esc: str = pack_mcmeta_json("Hi \"Marrow\"\\line1\n\t\r\x01", prim.McRuleset.Mc1_21_1)
+    let resc: std.json.Cursor = std.json.Cursor.new(esc)
+    let pesc: std.json.Cursor = resc.field("pack")?
+    assert pesc.field("description")?.as_str()? == "Hi \"Marrow\"\\line1\n\t\r\x01"
+
+    let empty: str = pack_mcmeta_json("", prim.McRuleset.Mc1_7_10)
+    assert empty == "{\"pack\":{\"pack_format\":1,\"description\":\"\"}}"
 }

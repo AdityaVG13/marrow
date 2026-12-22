@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+HOST_DIR="$(cd "$SRC_DIR/.." && pwd)"
+BUILD_DIR="$HOST_DIR/build"
+
+is_jdk25_bin() {
+    local bin="$1"
+    [ -n "$bin" ] && [ -x "$bin/javac" ] && [ -x "$bin/jar" ] && [ -x "$bin/java" ] || return 1
+    "$bin/javac" -version 2>&1 | grep -Eq 'javac[[:space:]]+2[5-9]\.'
+}
+
+find_jdk25_bin() {
+    local c
+    local candidates=(
+        "${MARROW_JDK25_HOME:+$MARROW_JDK25_HOME/bin}"
+        "${JAVA_HOME:+$JAVA_HOME/bin}"
+    )
+    if [ -n "${MARROW_PRISM_DIR:-}" ]; then
+        candidates+=(
+            "$MARROW_PRISM_DIR/java/java-runtime-epsilon/bin"
+            "$MARROW_PRISM_DIR/java/java-runtime-epsilon/java.bundle/Contents/Home/bin"
+        )
+    fi
+    if [ "$(uname -s)" = "Darwin" ]; then
+        candidates+=(
+            "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/bin"
+            "$HOME/Library/Application Support/PrismLauncher/java/java-runtime-epsilon/java.bundle/Contents/Home/bin"
+        )
+        if [ -x /usr/libexec/java_home ]; then
+            local mac25
+            mac25="$(/usr/libexec/java_home -v 25 2>/dev/null || true)"
+            [ -n "$mac25" ] && candidates+=("$mac25/bin")
+        fi
+    else
+        candidates+=("$HOME/.local/share/PrismLauncher/java/java-runtime-epsilon/bin")
+        for d in /usr/lib/jvm/*25* /opt/java/*25*; do
+            [ -d "$d/bin" ] && candidates+=("$d/bin")
+        done
+    fi
+    for c in "${candidates[@]}"; do
+        if [ -n "$c" ] && is_jdk25_bin "$c"; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    if command -v javac >/dev/null 2>&1; then
+        c="$(dirname "$(command -v javac)")"
+        if is_jdk25_bin "$c"; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    fi
+    echo "JDK 25 not found. Set MARROW_JDK25_HOME or JAVA_HOME to a JDK 25 installation." >&2
+    return 1
+}
+
+find_java8_bin() {
+    local c
+    local candidates=(
+        "${MARROW_JAVA8_HOME:+$MARROW_JAVA8_HOME/bin/java}"
+        "${JAVA8_HOME:+$JAVA8_HOME/bin/java}"
+    )
+    if [ "$(uname -s)" = "Darwin" ]; then
+        candidates+=(
+            "$HOME/Library/Application Support/PrismLauncher/java/jre-legacy/jre.bundle/Contents/Home/bin/java"
+            "$HOME/Library/Application Support/PrismLauncher/java/jre-legacy/bin/java"
+        )
+        if [ -x /usr/libexec/java_home ]; then
+            local mac8
+            mac8="$(/usr/libexec/java_home -v 1.8 2>/dev/null || true)"
+            [ -n "$mac8" ] && candidates+=("$mac8/bin/java")
+        fi
+    else
+        candidates+=("$HOME/.local/share/PrismLauncher/java/jre-legacy/bin/java")
+        for d in /usr/lib/jvm/*8* /opt/java/*8*; do
+            [ -x "$d/bin/java" ] && candidates+=("$d/bin/java")
+        done
+    fi
+    for c in "${candidates[@]}"; do
+        if [ -n "$c" ] && [ -x "$c" ]; then
+            if "$c" -version 2>&1 | grep -Eq 'version[[:space:]]+"1\.8\.'; then
+                printf '%s\n' "$c"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+JDK25_BIN="$(find_jdk25_bin)"
+JAVAC="$JDK25_BIN/javac"
+JAVA="$JDK25_BIN/java"
+JAR="$JDK25_BIN/jar"
+echo "[build-core] JDK 25: $JDK25_BIN"
+
+# Static hygiene gate (zero LOC golf cap).
+if LC_ALL=C grep -rn $'\xe2\x80\x94' "$SRC_DIR" >/dev/null 2>&1; then
+    echo "Hygiene failure: U+2014 em dash found under $SRC_DIR" >&2
+    exit 1
+fi
+if grep -rnE 'catch[[:space:]]*\([[:space:]]*Throwable[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\)[[:space:]]*\{[[:space:]]*\}' "$SRC_DIR" --include='*.java' >/dev/null 2>&1; then
+    echo "Hygiene failure: empty catch (Throwable) block under $SRC_DIR" >&2
+    exit 1
+fi
+if grep -rnE '[A-Za-z]:\\Users\\' "$SRC_DIR" --include='*.java' >/dev/null 2>&1; then
+    echo "Hygiene failure: hardcoded user path under $SRC_DIR" >&2
+    exit 1
+fi
+for script in "$SRC_DIR/build-core.sh" "$SRC_DIR/build-core.ps1"; do
+    if [ -f "$script" ] && LC_ALL=C grep -q $'\r' "$script"; then
+        echo "Hygiene failure: CRLF line ending found in $script" >&2
+        exit 1
+    fi
+done
+
+# Clean only core artifacts so legacy host/build outputs remain untouched.
+BRIDGE_CLASSES="$BUILD_DIR/core-classes-bridge"
+AGENT_CLASSES="$BUILD_DIR/core-classes-agent"
+AGENT25_CLASSES="$AGENT_CLASSES/META-INF/versions/25"
+TEST_CLASSES="$BUILD_DIR/core-classes-test"
+BRIDGE_JAR="$BUILD_DIR/marrow-bridge-core.jar"
+AGENT_JAR="$BUILD_DIR/marrow-agent-core.jar"
+MANIFEST="$BUILD_DIR/core-MANIFEST.MF"
+
+rm -rf "$BRIDGE_CLASSES" "$AGENT_CLASSES" "$TEST_CLASSES" "$BRIDGE_JAR" "$AGENT_JAR" "$MANIFEST"
+mkdir -p "$BRIDGE_CLASSES" "$AGENT25_CLASSES" "$TEST_CLASSES"
+
+# 1. Compile marrow-bridge-core.jar (--release 8, java.base only).
+BRIDGE_SRC=()
+while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < <(find "$SRC_DIR/bridge" -name '*.java' | sort)
+"$JAVAC" --release 8 -Xlint:all,-options -Werror -d "$BRIDGE_CLASSES" "${BRIDGE_SRC[@]}"
+"$JAR" --create --file "$BRIDGE_JAR" -C "$BRIDGE_CLASSES" .
+
+# 2. Compile base hostcore classes (--release 8).
+MAIN8_SRC=()
+while IFS= read -r f; do MAIN8_SRC+=("$f"); done < <(find "$SRC_DIR/main/java" -name '*.java' | sort)
+"$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR" -d "$AGENT_CLASSES" "${MAIN8_SRC[@]}"
+
+# 3. Compile Java 25 FFM overlay into META-INF/versions/25 (--release 25).
+MAIN25_SRC=()
+while IFS= read -r f; do MAIN25_SRC+=("$f"); done < <(find "$SRC_DIR/main/java25" -name '*.java' | sort)
+"$JAVAC" --release 25 -Xlint:all -Werror -cp "$BRIDGE_JAR:$AGENT_CLASSES" -d "$AGENT25_CLASSES" "${MAIN25_SRC[@]}"
+
+# 4. Package multi-release marrow-agent-core.jar and validate it.
+cp "$BRIDGE_JAR" "$AGENT_CLASSES/META-INF/marrow-bridge-core.jar"
+printf 'Manifest-Version: 1.0\nMulti-Release: true\nEnable-Native-Access: ALL-UNNAMED\n\n' > "$MANIFEST"
+"$JAR" --create --file "$AGENT_JAR" --manifest "$MANIFEST" -C "$AGENT_CLASSES" .
+"$JAR" --validate --file "$AGENT_JAR"
+
+# 5. Compile HostCoreRingTest (--release 8).
+TEST_SRC=()
+while IFS= read -r f; do TEST_SRC+=("$f"); done < <(find "$SRC_DIR/test" -name '*.java' | sort)
+"$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
+
+# 6. Run HostCoreRingTest on JDK 25 (default FFM) and JDK 25 (forced JNI).
+TEST_CP="$BRIDGE_JAR:$AGENT_JAR:$TEST_CLASSES"
+"$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
+"$JAVA" --enable-native-access=ALL-UNNAMED -ea -Dmarrow.backend=jni -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
+
+# 7. Run HostCoreRingTest on JRE 8 if available.
+if JAVA8="$(find_java8_bin)"; then
+    echo "[build-core] JRE 8: $JAVA8"
+    "$JAVA8" -ea -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
+elif [ "${MARROW_REQUIRE_JAVA8:-0}" = "1" ]; then
+    echo "JRE 8 required (MARROW_REQUIRE_JAVA8=1) but not found. Set MARROW_JAVA8_HOME." >&2
+    exit 1
+else
+    echo "[build-core] JRE 8 not found; skipping Java 8 runtime test (set MARROW_JAVA8_HOME to enable)."
+fi
+
+BRIDGE_BYTES="$(wc -c < "$BRIDGE_JAR" | tr -d ' ')"
+AGENT_BYTES="$(wc -c < "$AGENT_JAR" | tr -d ' ')"
+echo "[build-core] OK: $BRIDGE_JAR ($BRIDGE_BYTES B), $AGENT_JAR ($AGENT_BYTES B)"

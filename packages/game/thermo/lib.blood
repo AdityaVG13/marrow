@@ -1,7 +1,7 @@
 namespace thermo
 
-// Tier-0 fixed-point thermodynamics, fluid equalization, radiation, and reactor
-// simulation kernel for Marrow (`caps: []`, zero dependencies, no floats/NaN).
+// Tier-1 fixed-point thermodynamics, fluid equalization, and radiation
+// simulation kernel for Marrow (`caps: []`, depends only on `prim`, no floats/NaN).
 
 /// Format and contract version for `thermo`.
 pub const THERMO_VERSION: u32 = 1u32
@@ -15,8 +15,6 @@ pub const I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
 priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
 priv const U64_SIGN_BIT: u64 = 9_223_372_036_854_775_808u64
 priv const I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
-priv const LO32_MASK: u64 = 0xFFFF_FFFFu64
-priv const LO63_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
 /// Absolute zero in milli-Kelvin (`0 K`).
 pub const TEMP_ZERO_MK: i64 = 0i64
@@ -34,24 +32,11 @@ pub const TEMP_BOIL_WATER_MK: i64 = 373_150i64
 pub const TEMP_MAX_MK: i64 = 1_000_000_000i64
 
 @derive(Copy, Eq)
-priv struct U128 {
-    /// Upper 64 bits of an unsigned 128-bit integer.
-    pub hi: u64
-    /// Lower 64 bits of an unsigned 128-bit integer.
-    pub lo: u64
-}
-
-@derive(Copy, Eq)
 priv struct DivModU64 {
     /// Quotient of 128-bit by 64-bit unsigned division.
     pub q: u64
     /// Remainder of 128-bit by 64-bit unsigned division.
     pub r: u64
-}
-
-@overflow(wrap)
-priv fn wrap_sub_u64(a: u64, b: u64) -> u64 {
-    a - b
 }
 
 priv fn min_i64(a: i64, b: i64) -> i64 {
@@ -76,114 +61,66 @@ priv fn abs_i64_u64(x: i64) -> u64 {
     }
 }
 
-priv fn mul_u64_wide(a: u64, b: u64) -> U128 {
-    let a0: u64 = a & LO32_MASK
-    let a1: u64 = a >> 32u64
-    let b0: u64 = b & LO32_MASK
-    let b1: u64 = b >> 32u64
-    let p00: u64 = a0 * b0
-    let p01: u64 = a0 * b1
-    let p10: u64 = a1 * b0
-    let p11: u64 = a1 * b1
-    let mid: u64 = (p00 >> 32u64) + (p01 & LO32_MASK) + (p10 & LO32_MASK)
-    let lo: u64 = (p00 & LO32_MASK) | ((mid & LO32_MASK) << 32u64)
-    let hi: u64 = p11 + (p01 >> 32u64) + (p10 >> 32u64) + (mid >> 32u64)
-    U128 { hi: hi, lo: lo }
+priv fn mul_u64_wide(a: u64, b: u64) -> prim.U128 {
+    prim.U128.mul_u64(a, b)
 }
 
-priv fn add_u128_u64(x: U128, y: u64) -> U128 {
-    if y > U64_MAX - x.lo {
-        if x.hi == U64_MAX {
-            U128 { hi: U64_MAX, lo: U64_MAX }
+priv fn add_u128(a: prim.U128, b: prim.U128) -> prim.U128 {
+    match prim.U128.add(a, b) {
+        .Some(v) => v,
+        .None => prim.U128.new(U64_MAX, U64_MAX),
+    }
+}
+
+priv fn add_u128_u64(x: prim.U128, y: u64) -> prim.U128 {
+    add_u128(x, prim.U128.from_u64(y))
+}
+
+priv fn ge_u128(a: prim.U128, b: prim.U128) -> bool {
+    prim.U128.cmp(a, b) != Ordering.Less
+}
+
+priv fn sub_u128(a: prim.U128, b: prim.U128) -> prim.U128 {
+    match prim.U128.sub(a, b) {
+        .Some(v) => v,
+        .None => prim.U128.zero(),
+    }
+}
+
+priv fn div_mod_u128_u64(num: prim.U128, d: u64) -> DivModU64 {
+    match prim.U128.div_rem_u64(num, d) {
+        .None => DivModU64 { q: 0u64, r: 0u64 },
+        .Some((q, r)) => if q.hi != 0u64 {
+            DivModU64 { q: U64_MAX, r: d - 1u64 }
         } else {
-            let lo: u64 = y - (U64_MAX - x.lo) - 1u64
-            U128 { hi: x.hi + 1u64, lo: lo }
-        }
-    } else {
-        U128 { hi: x.hi, lo: x.lo + y }
+            DivModU64 { q: q.lo, r: r }
+        },
     }
-}
-
-priv fn add_u128(a: U128, b: U128) -> U128 {
-    let sum_lo: U128 = add_u128_u64(a, b.lo)
-    if b.hi > U64_MAX - sum_lo.hi {
-        U128 { hi: U64_MAX, lo: U64_MAX }
-    } else {
-        U128 { hi: sum_lo.hi + b.hi, lo: sum_lo.lo }
-    }
-}
-
-priv fn ge_u128(a: U128, b: U128) -> bool {
-    a.hi > b.hi || (a.hi == b.hi && a.lo >= b.lo)
-}
-
-priv fn sub_u128(a: U128, b: U128) -> U128 {
-    if a.lo >= b.lo {
-        U128 { hi: a.hi - b.hi, lo: a.lo - b.lo }
-    } else {
-        U128 { hi: a.hi - b.hi - 1u64, lo: wrap_sub_u64(a.lo, b.lo) }
-    }
-}
-
-priv fn div_mod_u128_u64(num: U128, d: u64) -> DivModU64 {
-    if d == 0u64 {
-        return DivModU64 { q: 0u64, r: 0u64 }
-    }
-    if num.hi == 0u64 {
-        return DivModU64 { q: num.lo / d, r: num.lo % d }
-    }
-    if num.hi >= d {
-        return DivModU64 { q: U64_MAX, r: d - 1u64 }
-    }
-    let rem: u64 = num.hi
-    let quo: u64 = 0u64
-    let i: u64 = 0u64
-    while i < 64u64 {
-        let bit: u64 = (num.lo >> (63u64 - i)) & 1u64
-        let carry: bool = (rem >> 63u64) != 0u64
-        rem = ((rem & LO63_MASK) << 1u64) | bit
-        quo = (quo & LO63_MASK) << 1u64
-        if carry || rem >= d {
-            rem = wrap_sub_u64(rem, d)
-            quo = quo | 1u64
-        }
-        i += 1u64
-    }
-    DivModU64 { q: quo, r: rem }
 }
 
 priv fn mul_div_u64(a: u64, b: u64, d: u64) -> u64 {
     if a == 0u64 || b == 0u64 || d == 0u64 {
         return 0u64
     }
-    div_mod_u128_u64(mul_u64_wide(a, b), d).q
+    match prim.U128.mul_div_u64(a, b, d) {
+        .Some(q) => q,
+        .None => U64_MAX,
+    }
 }
 
 /// Adds `a` and `b`, saturating at `I64_MAX` or `I64_MIN` on overflow.
 pub fn sat_add_i64(a: i64, b: i64) -> i64 {
-    if b > 0i64 && a > I64_MAX - b {
-        return I64_MAX
-    }
-    if b < 0i64 && a < I64_MIN - b {
-        return I64_MIN
-    }
-    a + b
+    prim.sat_add_i64(a, b)
 }
 
 /// Subtracts `b` from `a`, saturating at `I64_MAX` or `I64_MIN` on overflow.
 pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
-    if b > 0i64 && a < I64_MIN + b {
-        return I64_MIN
-    }
-    if b < 0i64 && a > I64_MAX + b {
-        return I64_MAX
-    }
-    a - b
+    prim.sat_sub_i64(a, b)
 }
 
 /// Multiplies `a` and `b`, saturating at `I64_MAX` or `I64_MIN` on overflow.
 pub fn sat_mul_i64(a: i64, b: i64) -> i64 {
-    mul_div_i64(a, b, 1i64)
+    prim.sat_mul_i64(a, b)
 }
 
 /// Computes `(a * b) / d` truncated toward zero using an exact 128-bit product.

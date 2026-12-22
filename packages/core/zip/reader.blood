@@ -2,66 +2,6 @@ namespace zip
 
 // EOCD scanner, Central Directory parser, and bounded ZIP entry extractor.
 
-@derive(Copy, Eq)
-priv struct LocalSpan {
-    /// Inclusive byte offset where the local record begins.
-    pub start: u64,
-    /// Exclusive byte offset where the local record payload ends.
-    pub end: u64,
-}
-
-priv fn span_lt(a: LocalSpan, b: LocalSpan) -> bool {
-    a.start < b.start || (a.start == b.start && a.end < b.end)
-}
-
-priv fn sift_down_spans(mut spans: Vec<LocalSpan>, start: u64, end: u64) {
-    let root: u64 = start
-    loop {
-        let left: u64 = root * 2u64 + 1u64
-        if left >= end {
-            return
-        }
-        let swap_idx: u64 = root
-        if span_lt(spans[swap_idx], spans[left]) {
-            swap_idx = left
-        }
-        let right: u64 = left + 1u64
-        if right < end && span_lt(spans[swap_idx], spans[right]) {
-            swap_idx = right
-        }
-        if swap_idx == root {
-            return
-        }
-        let tmp: LocalSpan = spans[root]
-        spans[root] = spans[swap_idx]
-        spans[swap_idx] = tmp
-        root = swap_idx
-    }
-}
-
-priv fn sort_spans(mut spans: Vec<LocalSpan>) {
-    let n: u64 = spans.len()
-    if n < 2u64 {
-        return
-    }
-    let start: u64 = n / 2u64
-    loop {
-        start -= 1u64
-        sift_down_spans(mut spans, start, n)
-        if start == 0u64 {
-            break
-        }
-    }
-    let end: u64 = n - 1u64
-    while end > 0u64 {
-        let tmp: LocalSpan = spans[end]
-        spans[end] = spans[0u64]
-        spans[0u64] = tmp
-        sift_down_spans(mut spans, 0u64, end)
-        end -= 1u64
-    }
-}
-
 priv fn is_ntfs_like_os(ver_made_hi: u16) -> bool {
     ver_made_hi == 0u16 || ver_made_hi == 10u16 || ver_made_hi == 11u16 || ver_made_hi == 14u16
 }
@@ -196,7 +136,8 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
     }
 
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(count)
-    let spans: Vec<LocalSpan> = Vec.with_capacity<LocalSpan>(count)
+    let span_keys: Vec<prim.KeyIdx> = Vec.with_capacity<prim.KeyIdx>(count)
+    let span_ends: Vec<u64> = Vec.with_capacity<u64>(count)
     let total_comp: u64 = 0u64
     let total_uncomp: u64 = 0u64
     let cur: u64 = cd_off
@@ -280,7 +221,8 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         let is_ntfs_reparse: bool = is_ntfs_like_os(ver_made_by >> 8u16) && (ext_attrs & NTFS_ATTR_REPARSE) != 0u32
         let is_symlink: bool = is_unix_symlink || is_ntfs_reparse
 
-        spans.push(LocalSpan { start: local_off, end: span_end })
+        span_keys.push(prim.KeyIdx.new(local_off, seen.to_u32()))
+        span_ends.push(span_end)
         entries.push(ZipEntry {
             name_off: name_off,
             name_len: name_len16.to_u32(),
@@ -303,10 +245,13 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
     }
 
     if count >= 2u64 {
-        sort_spans(mut spans)
+        prim.sort_key_idx(mut span_keys.view_of_mut())
         let si: u64 = 1u64
         while si < count {
-            if spans[si].start < spans[si - 1u64].end {
+            // Every local record has span_end >= start + LOCAL_HDR_LEN > start,
+            // so equal starts always overlap regardless of tie-break order.
+            let prev_end: u64 = span_ends[span_keys[si - 1u64].idx.to_u64()]
+            if span_keys[si].key < prev_end {
                 fail .BadLocalHeader
             }
             si += 1u64

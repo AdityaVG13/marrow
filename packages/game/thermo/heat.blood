@@ -130,18 +130,14 @@ priv fn node_rem_u64(raw_t: i64, cur_t: i64, raw_rem: i64, cap: u64) -> u64 {
     }
 }
 
-priv fn div_u128_mj_to_j_scaled(mj: U128, d_scale: u64) -> u64 {
+priv fn div_u128_mj_to_j_scaled(mj: prim.U128, d_scale: u64) -> u64 {
     if d_scale == 0u64 {
         return 0u64
     }
-    let q_hi: u64 = mj.hi / 1_000u64
-    let r_hi: u64 = mj.hi % 1_000u64
-    let dm_j: DivModU64 = div_mod_u128_u64(U128 { hi: r_hi, lo: mj.lo }, 1_000u64)
-    if q_hi >= d_scale {
-        I64_MAX_U64
-    } else {
-        min_u64(div_mod_u128_u64(U128 { hi: q_hi, lo: dm_j.q }, d_scale).q, I64_MAX_U64)
+    let .Some((j, _)) = prim.U128.div_rem_u64(mj, 1_000u64) else {
+        return 0u64
     }
+    min_u64(div_mod_u128_u64(j, d_scale).q, I64_MAX_U64)
 }
 
 priv fn eq_flow_u64(
@@ -156,14 +152,14 @@ priv fn eq_flow_u64(
     //   Q_eq_mj = ((abs_dt - 1) * c_hi * c_lo + r_hi * c_lo + (c_lo - r_lo) * c_hi) / (c_hi + c_lo)
     // Including remainders prevents 1 mK ping-pong oscillation and ceiling remainder clipping.
     let sum: u64 = c_hi + c_lo
-    let frac_num: U128 = add_u128(mul_u64_wide(r_hi, c_lo), mul_u64_wide(c_lo - r_lo, c_hi))
+    let frac_num: prim.U128 = add_u128(mul_u64_wide(r_hi, c_lo), mul_u64_wide(c_lo - r_lo, c_hi))
     let dm_f: DivModU64 = div_mod_u128_u64(frac_num, sum)
     let int_dt: u64 = abs_dt - 1u64
-    let eq_mj: U128 = if int_dt == 0u64 {
-        U128 { hi: 0u64, lo: dm_f.q }
+    let eq_mj: prim.U128 = if int_dt == 0u64 {
+        prim.U128.from_u64(dm_f.q)
     } else {
         let dm_c: DivModU64 = div_mod_u128_u64(mul_u64_wide(c_hi, c_lo), sum)
-        let rem_num: U128 = add_u128_u64(mul_u64_wide(int_dt, dm_c.r), dm_f.r)
+        let rem_num: prim.U128 = add_u128_u64(mul_u64_wide(int_dt, dm_c.r), dm_f.r)
         let carry_q: u64 = div_mod_u128_u64(rem_num, sum).q
         add_u128_u64(add_u128_u64(mul_u64_wide(int_dt, dm_c.q), dm_f.q), carry_q)
     }
@@ -171,7 +167,7 @@ priv fn eq_flow_u64(
 }
 
 priv fn ambient_eq_flow_u64(ti: i64, rem_i: u64, amb: i64, cap: u64, d_eff: u64) -> u64 {
-    let gap_mj: U128 = if ti > amb {
+    let gap_mj: prim.U128 = if ti > amb {
         add_u128_u64(mul_u64_wide((ti - amb).to_u64(), cap), rem_i)
     } else {
         let gap: u64 = (amb - ti).to_u64()
@@ -197,7 +193,7 @@ priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
         return
     }
     if dj > 0i64 {
-        let total_mj: U128 = add_u128_u64(mul_u64_wide(dj.to_u64(), 1_000u64), cur_rem)
+        let total_mj: prim.U128 = add_u128_u64(mul_u64_wide(dj.to_u64(), 1_000u64), cur_rem)
         let dm: DivModU64 = div_mod_u128_u64(total_mj, cap)
         let max_inc: u64 = (TEMP_MAX_MK - cur_t).to_u64()
         if dm.q >= max_inc {
@@ -208,7 +204,7 @@ priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
             g.rem_mj[i] = dm.r.to_i64()
         }
     } else {
-        let sub_mj: U128 = mul_u64_wide(abs_i64_u64(dj), 1_000u64)
+        let sub_mj: prim.U128 = mul_u64_wide(abs_i64_u64(dj), 1_000u64)
         let dm: DivModU64 = div_mod_u128_u64(sub_mj, cap)
         let drop_t: u64 = dm.q
         let new_rem: u64 = 0u64
@@ -329,8 +325,8 @@ pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
 /// Returns total thermal energy across all nodes (including pending `delta_j`) in Joules.
 pub fn HeatGrid.total_energy_j(g: HeatGrid) -> i64 {
     let n: u64 = g.temp_mk.len()
-    let pos_j: U128 = U128 { hi: 0u64, lo: 0u64 }
-    let neg_j: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let pos_j: prim.U128 = prim.U128.zero()
+    let neg_j: prim.U128 = prim.U128.zero()
     let carry_mj: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
@@ -339,12 +335,14 @@ pub fn HeatGrid.total_energy_j(g: HeatGrid) -> i64 {
         let t: u64 = cur_t.to_u64()
         let c: u64 = max_i64(1i64, g.capacity_j_per_k[i]).to_u64()
         let rem: u64 = node_rem_u64(raw_t, cur_t, g.rem_mj[i], c)
-        let total_mj: U128 = add_u128_u64(mul_u64_wide(t, c), rem)
-        let q_hi: u64 = total_mj.hi / 1_000u64
-        let r_hi: u64 = total_mj.hi % 1_000u64
-        let dm: DivModU64 = div_mod_u128_u64(U128 { hi: r_hi, lo: total_mj.lo }, 1_000u64)
-        pos_j = add_u128(pos_j, U128 { hi: q_hi, lo: dm.q })
-        carry_mj += dm.r
+        let total_mj: prim.U128 = add_u128_u64(mul_u64_wide(t, c), rem)
+        match prim.U128.div_rem_u64(total_mj, 1_000u64) {
+            .Some((q_j, r_j)) => {
+                pos_j = add_u128(pos_j, q_j)
+                carry_mj += r_j
+            },
+            .None => (),
+        }
         if carry_mj >= 1_000u64 {
             pos_j = add_u128_u64(pos_j, carry_mj / 1_000u64)
             carry_mj = carry_mj % 1_000u64
@@ -358,14 +356,14 @@ pub fn HeatGrid.total_energy_j(g: HeatGrid) -> i64 {
         i += 1u64
     }
     if ge_u128(pos_j, neg_j) {
-        let diff: U128 = sub_u128(pos_j, neg_j)
+        let diff: prim.U128 = sub_u128(pos_j, neg_j)
         if diff.hi > 0u64 || diff.lo >= I64_MAX_U64 {
             I64_MAX
         } else {
             diff.lo.to_i64()
         }
     } else {
-        let diff: U128 = sub_u128(neg_j, pos_j)
+        let diff: prim.U128 = sub_u128(neg_j, pos_j)
         if diff.hi > 0u64 || diff.lo >= U64_SIGN_BIT {
             I64_MIN
         } else {

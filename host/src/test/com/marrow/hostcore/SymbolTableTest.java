@@ -1,0 +1,882 @@
+package com.marrow.hostcore;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Pure Java 8 test suite for {@link Blake3}, {@link Xxh64}, {@link SymbolTable},
+ * {@link TransformCache}, and {@link HostDiagRing}.
+ *
+ * <p>Optional argument: {@code --mvmap-dir <dir>} containing real Blood-compiled
+ * {@code 1.7.10.mvmap}, {@code 1.21.1.mvmap}, {@code 26.1.2.mvmap} blobs and an
+ * optional {@code checksums.txt} (lines of {@code <name> <checksumHex> <imageHashHex>}).
+ */
+public final class SymbolTableTest {
+    private static int passed;
+    private static int failed;
+
+    private SymbolTableTest() {}
+
+    /** Sample class used to verify {@link SymbolTable} MethodHandle binding. */
+    public static final class SampleTarget {
+        public static int staticCount = 41;
+        public String label;
+        @SuppressWarnings("unused")
+        private int secret = 7;
+
+        public SampleTarget(String label) {
+            this.label = label;
+        }
+
+        public String greet(int times) {
+            return label + ":" + times;
+        }
+
+        public static int add(int a, int b) {
+            return a + b;
+        }
+    }
+
+    /** Sample subclass verifying inherited field resolution in identity mode. */
+    public static final class SampleChild {
+        public long id = 99L;
+    }
+
+    private static final class BrokenClassLoader extends ClassLoader {
+        private final String brokenBinaryName;
+
+        BrokenClassLoader(ClassLoader parent, String brokenBinaryName) {
+            super(parent);
+            this.brokenBinaryName = brokenBinaryName;
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            if (brokenBinaryName.equals(name)) {
+                byte[] garbage = {0x01, 0x02, 0x03, 0x04, 0x05};
+                return defineClass(name, garbage, 0, garbage.length);
+            }
+            throw new ClassNotFoundException(name);
+        }
+    }
+
+    private static final class RawEntry {
+        long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        int flags;
+
+        RawEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    public static void main(String[] args) throws Throwable {
+        Path mvmapDir = null;
+        for (int i = 0; i < args.length; i++) {
+            if ("--mvmap-dir".equals(args[i]) && i + 1 < args.length) {
+                mvmapDir = Paths.get(args[++i]);
+            }
+        }
+
+        testBlake3AndXxh64();
+        testSymbolTableSyntheticAndTamper();
+        testSymbolTableIdentityMode();
+        testSymbolTableBinding();
+        testTransformCache();
+        testHostDiagRing();
+        if (mvmapDir != null) {
+            testRealBloodMvmaps(mvmapDir);
+        } else {
+            System.out.println("[SymbolTableTest] note: --mvmap-dir not provided; ran synthetic + vector tests only");
+        }
+
+        System.out.println("[SymbolTableTest] passed=" + passed + " failed=" + failed);
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    private static void testBlake3AndXxh64() {
+        // Official BLAKE3 test vectors (pattern: byte[i] = i % 251).
+        checkEq(
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            Blake3.toHex(Blake3.hash(pattern(0))),
+            "blake3 len=0");
+        checkEq(
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            Blake3.toHex(Blake3.hash(pattern(1))),
+            "blake3 len=1");
+        checkEq(
+            "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+            Blake3.toHex(Blake3.hash(pattern(64))),
+            "blake3 len=64");
+        checkEq(
+            "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+            Blake3.toHex(Blake3.hash(pattern(65))),
+            "blake3 len=65");
+        checkEq(
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            Blake3.toHex(Blake3.hash(pattern(1024))),
+            "blake3 len=1024");
+        checkEq(
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            Blake3.toHex(Blake3.hash(pattern(1025))),
+            "blake3 len=1025");
+
+        // Incremental streaming in uneven chunks matches one-shot across chunk/tree boundaries.
+        int[] sizes = {0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 2049, 4096, 10240};
+        for (int sz : sizes) {
+            byte[] data = pattern(sz);
+            byte[] expected = Blake3.hash(data);
+            Blake3.Hasher h = new Blake3.Hasher();
+            int pos = 0;
+            int step = 13;
+            while (pos < data.length) {
+                int take = Math.min(step, data.length - pos);
+                h.update(data, pos, take);
+                pos += take;
+                step = (step * 7) % 197 + 1;
+            }
+            byte[] got1 = h.digest();
+            byte[] got2 = h.digest();
+            check(Arrays.equals(expected, got1), "blake3 streaming matches one-shot len=" + sz);
+            check(Arrays.equals(expected, got2), "blake3 digest is idempotent len=" + sz);
+        }
+
+        // Standard XXH64 sanity vectors (seed 0).
+        checkEq(Long.toHexString(0xEF46DB3751D8E999L), Long.toHexString(Xxh64.hash("")), "xxh64 empty");
+        checkEq("fbcea83c8a378bf1", Long.toHexString(Xxh64.hash("Nobody inspects the spammish repetition")), "xxh64 phrase");
+        check(Xxh64.hash("a") != Xxh64.hash("b"), "xxh64 distinct inputs");
+        check(Xxh64.hash("a", 0L) != Xxh64.hash("a", 1L), "xxh64 distinct seeds");
+    }
+
+    private static void testSymbolTableSyntheticAndTamper() throws Exception {
+        // Empty table.
+        byte[] empty = buildMvmap(SymbolTable.MC_1_21_1, Arrays.<RawEntry>asList());
+        checkEq(SymbolTable.MIN_BYTES, empty.length, "empty mvmap size");
+        SymbolTable et = SymbolTable.parse(empty);
+        checkEq(0, et.entryCount(), "empty entry count");
+        checkEq(SymbolTable.MC_1_21_1, et.mcCode(), "empty mcCode");
+        check(!et.isIdentityMode(), "1.21.1 is not identity mode");
+        check(et.findClass("net/minecraft/client/Minecraft") == null, "empty miss");
+
+        // Populated table with high-bit unsigned hashes, UTF-8 names, and flags.
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(new RawEntry("C\tnet/minecraft/server/players/PlayerList", "aur", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_HOOK));
+        entries.add(new RawEntry("C\tnet/minecraft/server/network/ServerCommonPacketListenerImpl", "arr", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("C\tcom/example/Caf\u00e9", "zz", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("F\tnet/minecraft/server/players/PlayerList\tplayers", "l", "Ljava/util/List;", SymbolTable.KIND_FIELD));
+        entries.add(new RawEntry("M\tnet/minecraft/server/players/PlayerList\tgetPlayers\t()Ljava/util/List;", "t", "()Ljava/util/List;", SymbolTable.KIND_METHOD));
+        entries.add(new RawEntry("M\tnet/minecraft/server/MinecraftServer\tgetPlayerList\t()Lnet/minecraft/server/players/PlayerList;", "ah", "()Laur;", SymbolTable.KIND_METHOD | SymbolTable.FLAG_OVERLAY));
+        byte[] good = buildMvmap(SymbolTable.MC_1_21_1, entries);
+        byte[] callerCopy = good.clone();
+        SymbolTable st = SymbolTable.parse(callerCopy);
+        // Mutate caller's array after parse to verify defensive copy.
+        callerCopy[0] = 0;
+        checkEq(3, st.classCount(), "class count");
+        checkEq(1, st.fieldCount(), "field count");
+        checkEq(2, st.methodCount(), "method count");
+        checkEq(6, st.entryCount(), "total entry count");
+        checkEq("aur", st.findClass("net/minecraft/server/players/PlayerList"), "synth PlayerList -> aur");
+        checkEq("arr", st.findClass("net/minecraft/server/network/ServerCommonPacketListenerImpl"), "synth ServerCommonPacketListenerImpl -> arr");
+        checkEq("zz", st.findClass("com/example/Caf\u00e9"), "utf8 class lookup");
+        SymbolTable.Entry ce = st.findClassExact("net/minecraft/server/players/PlayerList");
+        check(ce != null && ce.isHook(), "hook flag preserved");
+        SymbolTable.Entry fe = st.findField("net/minecraft/server/players/PlayerList", "players");
+        check(fe != null && "l".equals(fe.name()) && "Ljava/util/List;".equals(fe.desc()), "field lookup");
+        SymbolTable.Entry me = st.findMethod("net/minecraft/server/MinecraftServer", "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;");
+        check(me != null && "ah".equals(me.name()) && "()Laur;".equals(me.desc()) && me.isOverlay(), "method lookup + overlay flag");
+        check(st.findClass("net/minecraft/DoesNotExist") == null, "missing class null");
+        check(st.findClass("bad\tname") == null, "tab in query returns null");
+        check(st.findClass("") == null, "empty query returns null");
+        check(st.findClass("bad\uD800surrogate") == null, "unpaired surrogate query returns null");
+
+        // Verify defensive copy of checksum/imageHash accessors.
+        byte[] ck1 = st.checksum();
+        ck1[0] ^= (byte) 0xFF;
+        check(!Arrays.equals(ck1, st.checksum()), "checksum accessor returns copy");
+
+        // Tamper rejection: 1-bit flip in header, entry, pool, and checksum.
+        expectInvalid("null image", () -> SymbolTable.parse(null));
+        expectInvalid("truncated header", () -> SymbolTable.parse(Arrays.copyOf(good, 10)));
+        expectInvalid("truncated checksum", () -> SymbolTable.parse(Arrays.copyOf(good, good.length - 1)));
+        byte[] withTrailing = Arrays.copyOf(good, good.length + 1);
+        expectInvalid("trailing byte", () -> SymbolTable.parse(withTrailing));
+
+        int[] flipOffsets = {0, 7, 8, 32, 32 + 35, good.length - 40, good.length - 1};
+        for (int off : flipOffsets) {
+            byte[] bad = good.clone();
+            bad[off] ^= 0x01;
+            expectInvalid("1-bit flip at " + off, () -> SymbolTable.parse(bad));
+        }
+
+        // Resealed structural faults.
+        byte[] badMagic = good.clone();
+        badMagic[7] = 2;
+        reseal(badMagic);
+        expectInvalid("resealed bad version", () -> SymbolTable.parse(badMagic));
+
+        byte[] badHeaderFlags = good.clone();
+        Xxh64.putLe32(badHeaderFlags, 28, 1);
+        reseal(badHeaderFlags);
+        expectInvalid("resealed bad header flags", () -> SymbolTable.parse(badHeaderFlags));
+
+        byte[] unsorted = good.clone();
+        byte[] e0 = Arrays.copyOfRange(unsorted, 32, 32 + 36);
+        byte[] e1 = Arrays.copyOfRange(unsorted, 32 + 36, 32 + 72);
+        System.arraycopy(e1, 0, unsorted, 32, 36);
+        System.arraycopy(e0, 0, unsorted, 32 + 36, 36);
+        reseal(unsorted);
+        expectInvalid("resealed unsorted table", () -> SymbolTable.parse(unsorted));
+
+        byte[] badHash = good.clone();
+        badHash[32] ^= 0x01;
+        reseal(badHash);
+        expectInvalid("resealed key_hash mismatch", () -> SymbolTable.parse(badHash));
+
+        byte[] badKind = good.clone();
+        Xxh64.putLe32(badKind, 32 + 32, 3);
+        reseal(badKind);
+        expectInvalid("resealed invalid kind=3", () -> SymbolTable.parse(badKind));
+
+        byte[] badReserved = good.clone();
+        Xxh64.putLe32(badReserved, 32 + 32, 0x00010000);
+        reseal(badReserved);
+        expectInvalid("resealed reserved flag bit", () -> SymbolTable.parse(badReserved));
+
+        byte[] badCount = good.clone();
+        Xxh64.putLe32(badCount, 12, 4);
+        Xxh64.putLe32(badCount, 16, 0);
+        reseal(badCount);
+        expectInvalid("resealed kind count mismatch", () -> SymbolTable.parse(badCount));
+
+        byte[] dup = good.clone();
+        System.arraycopy(dup, 32, dup, 32 + 36, 36);
+        reseal(dup);
+        expectInvalid("resealed duplicate key", () -> SymbolTable.parse(dup));
+
+        byte[] badUtf8 = good.clone();
+        int poolStart = 32 + 6 * 36;
+        badUtf8[poolStart] = (byte) 0xFF;
+        reseal(badUtf8);
+        expectInvalid("resealed invalid utf8", () -> SymbolTable.parse(badUtf8));
+
+        byte[] emptyWithPool = new byte[SymbolTable.MIN_BYTES + 1];
+        System.arraycopy(empty, 0, emptyWithPool, 0, 8);
+        Xxh64.putLe32(emptyWithPool, 24, 1);
+        emptyWithPool[32] = 'a';
+        reseal(emptyWithPool);
+        expectInvalid("resealed empty table with pool", () -> SymbolTable.parse(emptyWithPool));
+
+        // Out-of-bounds pool slice (resealed).
+        byte[] oob = good.clone();
+        Xxh64.putLe32(oob, 32 + 16, 0x00FFFFFF);
+        reseal(oob);
+        expectInvalid("resealed obf_name out of bounds", () -> SymbolTable.parse(oob));
+    }
+
+    private static void testSymbolTableIdentityMode() throws Exception {
+        SymbolTable id = SymbolTable.identity(SymbolTable.MC_26_1_2);
+        check(id.isIdentityMode(), "26.1.2 is identity mode");
+        checkEq(0, id.entryCount(), "identity table empty");
+        checkEq("net/minecraft/AnyNewClass", id.findClass("net/minecraft/AnyNewClass"), "identity class passthrough");
+        check(id.findClassExact("net/minecraft/AnyNewClass") == null, "exact miss in identity table");
+        SymbolTable.Entry fe = id.findField("net/minecraft/AnyNewClass", "foo");
+        check(fe != null && "foo".equals(fe.name()) && "".equals(fe.desc()) && fe.isIdentity(), "identity field passthrough");
+        SymbolTable.Entry me = id.findMethod("net/minecraft/AnyNewClass", "bar", "(I)Z");
+        check(me != null && "bar".equals(me.name()) && "(I)Z".equals(me.desc()) && me.isIdentity(), "identity method passthrough");
+
+        // Boundary: 260099 is not identity mode, 260100 is.
+        expectInvalid("identity below 260100", () -> SymbolTable.identity(260099));
+        SymbolTable atBoundary = SymbolTable.identity(260100);
+        check(atBoundary.isIdentityMode(), "260100 is identity mode");
+
+        // Explicit override in 26.1.2 takes precedence over identity pass-through.
+        byte[] withOverride = buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+            new RawEntry("C\tnet/minecraft/Overridden", "net/minecraft/Renamed", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_OVERLAY)
+        ));
+        SymbolTable st = SymbolTable.parse(withOverride);
+        check(st.isIdentityMode(), "26.1.2 parsed identity mode");
+        checkEq("net/minecraft/Renamed", st.findClass("net/minecraft/Overridden"), "override wins over identity");
+        checkEq("net/minecraft/Untouched", st.findClass("net/minecraft/Untouched"), "non-overridden passes through");
+    }
+
+    private static void testSymbolTableBinding() throws Throwable {
+        String targetInternal = SampleTarget.class.getName().replace('.', '/');
+        String childInternal = SampleChild.class.getName().replace('.', '/');
+        List<RawEntry> entries = Arrays.asList(
+            new RawEntry("C\tnet/minecraft/FakeTarget", targetInternal, "", SymbolTable.KIND_CLASS),
+            new RawEntry("C\tnet/minecraft/FakeChild", childInternal, "", SymbolTable.KIND_CLASS),
+            new RawEntry("C\tnet/minecraft/BrokenClass", "com/marrow/hostcore/BrokenByLoader", "", SymbolTable.KIND_CLASS),
+            new RawEntry("C\tnet/minecraft/MissingClass", "com/marrow/hostcore/NoSuchClassXyz", "", SymbolTable.KIND_CLASS),
+            new RawEntry("F\tnet/minecraft/FakeTarget\tcounter", "staticCount", "I", SymbolTable.KIND_FIELD),
+            new RawEntry("F\tnet/minecraft/FakeTarget\ttext", "label", "Ljava/lang/String;", SymbolTable.KIND_FIELD),
+            new RawEntry("F\tnet/minecraft/FakeTarget\thidden", "secret", "I", SymbolTable.KIND_FIELD),
+            new RawEntry("F\tnet/minecraft/FakeTarget\tghostField", "obfGhostField", "I", SymbolTable.KIND_FIELD),
+            new RawEntry("F\tnet/minecraft/FakeChild\tident", "id", "", SymbolTable.KIND_FIELD),
+            new RawEntry("M\tnet/minecraft/FakeTarget\t<init>\t(Ljava/lang/String;)V", "<init>", "(Ljava/lang/String;)V", SymbolTable.KIND_METHOD),
+            new RawEntry("M\tnet/minecraft/FakeTarget\tsayHi\t(I)Ljava/lang/String;", "greet", "(I)Ljava/lang/String;", SymbolTable.KIND_METHOD),
+            new RawEntry("M\tnet/minecraft/FakeTarget\tsum\t(II)I", "add", "(II)I", SymbolTable.KIND_METHOD),
+            new RawEntry("M\tnet/minecraft/FakeTarget\tghostMethod\t()V", "obfGhostMethod", "()V", SymbolTable.KIND_METHOD),
+            new RawEntry("M\tnet/minecraft/BrokenClass\tboom\t()V", "obfBoom", "()V", SymbolTable.KIND_METHOD),
+            new RawEntry("M\tnet/minecraft/MissingClass\tgone\t()V", "obfGone", "()V", SymbolTable.KIND_METHOD)
+        );
+        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        ClassLoader cl = new BrokenClassLoader(SymbolTableTest.class.getClassLoader(), "com.marrow.hostcore.BrokenByLoader");
+        MethodHandles.Lookup pubLookup = MethodHandles.publicLookup();
+
+        // Successful bindings: constructor, virtual, static, field getter/setter (inferred & explicit), empty obf_desc.
+        MethodHandle ctor = st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "<init>", "(Ljava/lang/String;)V", false);
+        SampleTarget inst = (SampleTarget) ctor.invoke("hi");
+        MethodHandle greet = st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "sayHi", "(I)Ljava/lang/String;", false);
+        checkEq("hi:3", (String) greet.invokeExact(inst, 3), "bind virtual method");
+        MethodHandle add = st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "sum", "(II)I", true);
+        checkEq(7, (int) add.invokeExact(3, 4), "bind static method");
+
+        MethodHandle labelGet = st.bindFieldGetter(cl, pubLookup, "net/minecraft/FakeTarget", "text", false);
+        MethodHandle labelSet = st.bindFieldSetter(cl, pubLookup, "net/minecraft/FakeTarget", "text", false);
+        checkEq("hi", (String) labelGet.invokeExact(inst), "bind instance field getter");
+        labelSet.invokeExact(inst, "updated");
+        checkEq("updated", inst.label, "bind instance field setter");
+
+        MethodHandle staticGet = st.bindFieldGetter(cl, pubLookup, "net/minecraft/FakeTarget", "counter", int.class, true);
+        MethodHandle staticSet = st.bindFieldSetter(cl, pubLookup, "net/minecraft/FakeTarget", "counter", int.class, true);
+        checkEq(41, (int) staticGet.invokeExact(), "bind static field getter");
+        staticSet.invokeExact(42);
+        checkEq(42, SampleTarget.staticCount, "bind static field setter");
+        SampleTarget.staticCount = 41;
+
+        MethodHandle idGet = st.bindFieldGetter(cl, pubLookup, "net/minecraft/FakeChild", "ident", false);
+        checkEq(99L, (long) idGet.invokeExact(new SampleChild()), "bind field with omitted obf_desc");
+
+        // Identity mode binding of a real class not listed in the table.
+        SymbolTable id = SymbolTable.identity(SymbolTable.MC_26_1_2);
+        MethodHandle idAdd = id.bindMethod(cl, pubLookup, targetInternal, "add", "(II)I", true);
+        checkEq(11, (int) idAdd.invokeExact(5, 6), "identity bindMethod");
+        MethodHandle idLabel = id.bindFieldGetter(cl, pubLookup, targetInternal, "label", false);
+        checkEq("updated", (String) idLabel.invokeExact(inst), "identity bindFieldGetter");
+
+        // Failure diagnostics: must throw IllegalStateException listing BOTH Mojang and obfuscated names.
+        expectBindFailure("missing method mapping",
+            new String[]{"net/minecraft/FakeTarget.unmapped", targetInternal},
+            null,
+            () -> st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "unmapped", "()V", false));
+
+        expectBindFailure("NoSuchMethodException",
+            new String[]{"net/minecraft/FakeTarget.ghostMethod", targetInternal + ".obfGhostMethod"},
+            NoSuchMethodException.class,
+            () -> st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "ghostMethod", "()V", false));
+
+        expectBindFailure("NoSuchFieldException",
+            new String[]{"net/minecraft/FakeTarget.ghostField", targetInternal + ".obfGhostField"},
+            NoSuchFieldException.class,
+            () -> st.bindFieldGetter(cl, pubLookup, "net/minecraft/FakeTarget", "ghostField", false));
+
+        expectBindFailure("IllegalAccessException on private field",
+            new String[]{"net/minecraft/FakeTarget.hidden", targetInternal + ".secret"},
+            IllegalAccessException.class,
+            () -> st.bindFieldGetter(cl, pubLookup, "net/minecraft/FakeTarget", "hidden", false));
+
+        expectBindFailure("LinkageError on broken class bytes",
+            new String[]{"net/minecraft/BrokenClass", "com/marrow/hostcore/BrokenByLoader", "boom", "obfBoom"},
+            LinkageError.class,
+            () -> st.bindMethod(cl, pubLookup, "net/minecraft/BrokenClass", "boom", "()V", false));
+
+        expectBindFailure("ClassNotFoundException",
+            new String[]{"net/minecraft/MissingClass", "com/marrow/hostcore/NoSuchClassXyz"},
+            ClassNotFoundException.class,
+            () -> st.bindMethod(cl, pubLookup, "net/minecraft/MissingClass", "gone", "()V", false));
+
+        expectBindFailure("static flag mismatch",
+            new String[]{"net/minecraft/FakeTarget.sum", targetInternal + ".add"},
+            IllegalAccessException.class,
+            () -> st.bindMethod(cl, pubLookup, "net/minecraft/FakeTarget", "sum", "(II)I", false));
+    }
+
+    private static void testTransformCache() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-tcache-test");
+        try {
+            HostDiagRing diag = new HostDiagRing(HostDiagRing.DEFAULT_CAPACITY, 0L);
+            byte[] agentHash = Blake3.hash("agent-v1".getBytes(StandardCharsets.UTF_8));
+            byte[] mapHash = Blake3.hash("mappings-v1".getBytes(StandardCharsets.UTF_8));
+            byte[] orig = "original-class-bytes".getBytes(StandardCharsets.UTF_8);
+            byte[] patched = "patched-class-bytes-v1".getBytes(StandardCharsets.UTF_8);
+
+            Path cacheDir = TransformCache.defaultCacheDir(tmp);
+            TransformCache cache = new TransformCache(cacheDir, agentHash, mapHash, diag);
+            check(cache.get("aur", orig) == null, "initial cache miss");
+            check(cache.put("aur", orig, patched), "cache put succeeds");
+            check(Arrays.equals(patched, cache.get("aur", orig)), "cache hit returns exact bytes");
+            checkEq(1L, cache.hitCount(), "hit count 1");
+            checkEq(1L, cache.missCount(), "miss count 1");
+            checkNoTempFiles(cacheDir);
+
+            // 1-bit flip in original class bytes invalidates cache.
+            byte[] origFlip = orig.clone();
+            origFlip[origFlip.length - 1] ^= 0x01;
+            check(cache.get("aur", origFlip) == null, "1-bit flip in class bytes invalidates");
+
+            // 1-bit flip in internal name invalidates cache.
+            check(cache.get("auq", orig) == null, "1-bit flip in internalName invalidates");
+
+            // Boundary-shift collision resistance: ("ab", "c") != ("a", "bc").
+            byte[] k1 = TransformCache.computeKey("ab", "c".getBytes(StandardCharsets.UTF_8), agentHash, mapHash);
+            byte[] k2 = TransformCache.computeKey("a", "bc".getBytes(StandardCharsets.UTF_8), agentHash, mapHash);
+            check(!Arrays.equals(k1, k2), "cache key is length-delimited");
+
+            // 1-bit flip in agent JAR hash invalidates cache.
+            byte[] agentFlip = agentHash.clone();
+            agentFlip[0] ^= 0x01;
+            TransformCache cacheAgentFlip = new TransformCache(cacheDir, agentFlip, mapHash, diag);
+            check(cacheAgentFlip.get("aur", orig) == null, "1-bit flip in agentJarBlake3 invalidates");
+
+            // 1-bit flip in mappings hash invalidates cache.
+            byte[] mapFlip = mapHash.clone();
+            mapFlip[31] ^= (byte) 0x80;
+            TransformCache cacheMapFlip = new TransformCache(cacheDir, agentHash, mapFlip, diag);
+            check(cacheMapFlip.get("aur", orig) == null, "1-bit flip in mappingsBlake3 invalidates");
+
+            // Same digests in a fresh instance still hits persistent cache.
+            TransformCache cacheReload = new TransformCache(cacheDir, agentHash, mapHash, diag);
+            check(Arrays.equals(patched, cacheReload.get("aur", orig)), "fresh instance hits persistent cache");
+
+            // Corrupt entry: 1-bit flip in payload is evicted and logged.
+            Path entryPath = cache.entryPath("aur", orig);
+            byte[] disk = Files.readAllBytes(entryPath);
+            disk[disk.length - 40] ^= 0x04;
+            Files.write(entryPath, disk);
+            long beforeEvict = cache.evictionCount();
+            check(cache.get("aur", orig) == null, "corrupt payload returns null");
+            check(!Files.exists(entryPath), "corrupt payload evicted from disk");
+            checkEq(beforeEvict + 1L, cache.evictionCount(), "eviction count incremented");
+            List<HostDiagRing.Entry> logs = diag.snapshot();
+            check(!logs.isEmpty() && "CACHE_CORRUPT".equals(logs.get(logs.size() - 1).code()), "CACHE_CORRUPT logged");
+
+            // Corrupt entry: truncated file.
+            Files.write(entryPath, new byte[]{1, 2, 3});
+            check(cache.get("aur", orig) == null, "truncated entry returns null");
+            check(!Files.exists(entryPath), "truncated entry evicted");
+
+            // Corrupt entry: trailing garbage byte.
+            check(cache.put("aur", orig, patched), "re-put after eviction");
+            byte[] withGarbage = Arrays.copyOf(Files.readAllBytes(entryPath), Files.readAllBytes(entryPath).length + 1);
+            Files.write(entryPath, withGarbage);
+            check(cache.get("aur", orig) == null, "trailing-byte entry returns null");
+            check(!Files.exists(entryPath), "trailing-byte entry evicted");
+
+            // Corrupt entry: swapped valid file from another key.
+            check(cache.put("arr", orig, patched), "put sibling entry");
+            Path arrPath = cache.entryPath("arr", orig);
+            Files.copy(arrPath, entryPath);
+            check(cache.get("aur", orig) == null, "swapped-key entry rejected");
+            check(!Files.exists(entryPath), "swapped-key entry evicted");
+
+            // Corrupt entry: directory in place of cache file.
+            Files.createDirectory(entryPath);
+            check(cache.get("aur", orig) == null, "directory entry rejected");
+            check(!Files.exists(entryPath), "empty directory entry evicted");
+
+            // Invalid digest length rejected.
+            expectInvalid("short agent digest", () -> new TransformCache(cacheDir, new byte[16], mapHash, diag));
+            expectInvalid("short mappings digest", () -> new TransformCache(cacheDir, agentHash, new byte[33], diag));
+
+            // hashFile helper matches one-shot Blake3.hash.
+            Path sampleFile = tmp.resolve("sample.jar");
+            byte[] jarBytes = pattern(50000);
+            Files.write(sampleFile, jarBytes);
+            check(Arrays.equals(Blake3.hash(jarBytes), TransformCache.hashFile(sampleFile)), "hashFile matches Blake3.hash");
+        } finally {
+            deleteTree(tmp);
+        }
+    }
+
+    private static void testHostDiagRing() throws Exception {
+        AtomicLong wallMs = new AtomicLong(1_700_000_000_000L);
+        AtomicLong monoNs = new AtomicLong(10_000_000_000L);
+        HostDiagRing ring = new HostDiagRing(HostDiagRing.DEFAULT_CAPACITY, 1_000L, wallMs::get, monoNs::get);
+        checkEq(256, ring.capacity(), "default capacity is 256");
+        checkEq(1L, ring.nextSeq(), "initial nextSeq is 1");
+
+        // Rate-limiting per (code, message) window.
+        check(ring.warn("TICK_FAIL", 3, "boom"), "first event emitted");
+        for (int i = 0; i < 50; i++) {
+            monoNs.addAndGet(10_000_000L); // +10 ms (still inside 1000 ms window)
+            check(!ring.warn("TICK_FAIL", 3, "boom"), "duplicate suppressed i=" + i);
+        }
+        checkEq(1, ring.size(), "ring not flooded");
+        checkEq(50L, ring.totalSuppressed(), "50 duplicates suppressed");
+        checkEq(50L, ring.snapshot().get(0).suppressed(), "entry suppressed count tracked");
+
+        // Different message or different code is NOT suppressed.
+        check(ring.warn("TICK_FAIL", 3, "boom-2"), "different message emitted");
+        check(ring.error("TICK_FAIL_OTHER", 3, "boom"), "different code emitted");
+        checkEq(3, ring.size(), "distinct events recorded");
+
+        // After window expires, original (code, message) emits again.
+        monoNs.addAndGet(1_000_000_000L);
+        wallMs.addAndGet(1_500L);
+        check(ring.warn("TICK_FAIL", 3, "boom"), "re-emitted after window");
+        checkEq(4, ring.size(), "size 4 after re-emit");
+        checkEq(0L, ring.snapshot().get(3).suppressed(), "new window starts with suppressed=0");
+
+        // JSON escaping check (quotes, backslashes, controls, NUL, lone surrogates, Unicode).
+        HostDiagRing jsonRing = new HostDiagRing(16, 0L, () -> 12345L, () -> 0L);
+        String tricky = "q=\"a\"\\b\bc\fd\ne\rf\tg\0h\u001fi\u00e9j\uD83D\uDE00k\uD800l\uDC00m";
+        jsonRing.info("ESC\"\\C", 7, tricky);
+        String json = jsonRing.toJson();
+        check(json.contains("\"timestampMs\":12345"), "json timestampMs");
+        check(json.contains("\"severity\":\"INFO\""), "json severity");
+        check(json.contains("\"code\":\"ESC\\\"\\\\C\""), "json escaped code");
+        check(json.contains("\"modSlot\":7"), "json modSlot");
+        check(json.contains("\"message\":\"q=\\\"a\\\"\\\\b\\bc\\fd\\ne\\rf\\tg\\u0000h\\u001fi\u00e9j\uD83D\uDE00k\\ufffdl\\ufffdm\""),
+            "json escaped message: " + json);
+
+        // No raw control characters or unpaired surrogates in JSON output.
+        for (int i = 0; i < json.length(); i++) {
+            char c = json.charAt(i);
+            check(c >= 0x20, "no raw control char in JSON");
+            if (Character.isHighSurrogate(c)) {
+                check(i + 1 < json.length() && Character.isLowSurrogate(json.charAt(i + 1)), "valid surrogate pair in JSON");
+                i++;
+            } else {
+                check(!Character.isLowSurrogate(c), "no lone low surrogate in JSON");
+            }
+        }
+
+        // toJsonSince filters properly.
+        jsonRing.error("SECOND", "msg2");
+        String sinceJson = jsonRing.toJsonSince(2L);
+        check(!sinceJson.contains("ESC"), "toJsonSince omits seq 1");
+        check(sinceJson.contains("\"seq\":2") && sinceJson.contains("SECOND"), "toJsonSince includes seq 2");
+
+        // Ring wrap-around keeps exactly 256 newest entries.
+        HostDiagRing wrapRing = new HostDiagRing(256, 0L, () -> 1L, () -> 1L);
+        for (int i = 1; i <= 400; i++) {
+            wrapRing.info("E" + i, "m" + i);
+        }
+        checkEq(256, wrapRing.size(), "wrapped size capped at 256");
+        checkEq(400L, wrapRing.totalRecorded(), "total recorded 400");
+        checkEq(144L, wrapRing.totalDropped(), "total dropped 144");
+        checkEq(401L, wrapRing.nextSeq(), "nextSeq 401");
+        List<HostDiagRing.Entry> snap = wrapRing.snapshot();
+        checkEq(145L, snap.get(0).seq(), "oldest retained seq is 145");
+        checkEq(400L, snap.get(255).seq(), "newest retained seq is 400");
+
+        // Concurrent writers stay consistent and never throw.
+        HostDiagRing conc = new HostDiagRing(256, 0L, System::currentTimeMillis, System::nanoTime);
+        int threads = 8;
+        int perThread = 200;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger errors = new AtomicInteger();
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            pool.submit(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < perThread; i++) {
+                        conc.info("C" + tid, tid, "msg-" + i);
+                    }
+                } catch (Throwable ex) {
+                    errors.incrementAndGet();
+                    ex.printStackTrace();
+                }
+            });
+        }
+        start.countDown();
+        pool.shutdown();
+        check(pool.awaitTermination(10, TimeUnit.SECONDS), "concurrent test finished");
+        checkEq(0, errors.get(), "no concurrent exceptions");
+        checkEq((long) threads * perThread, conc.totalRecorded(), "all concurrent writes counted");
+        checkEq(256, conc.size(), "concurrent ring bounded at 256");
+    }
+
+    private static void testRealBloodMvmaps(Path mvmapDir) throws Exception {
+        byte[] raw17 = Files.readAllBytes(mvmapDir.resolve("1.7.10.mvmap"));
+        byte[] raw121 = Files.readAllBytes(mvmapDir.resolve("1.21.1.mvmap"));
+        byte[] raw26 = Files.readAllBytes(mvmapDir.resolve("26.1.2.mvmap"));
+
+        SymbolTable t17 = SymbolTable.parse(raw17);
+        SymbolTable t121 = SymbolTable.parse(raw121);
+        SymbolTable t26 = SymbolTable.parse(raw26);
+
+        checkEq(SymbolTable.MC_1_7_10, t17.mcCode(), "real 1.7.10 mcCode");
+        checkEq(SymbolTable.MC_1_21_1, t121.mcCode(), "real 1.21.1 mcCode");
+        checkEq(SymbolTable.MC_26_1_2, t26.mcCode(), "real 26.1.2 mcCode");
+        check(!t17.isIdentityMode() && !t121.isIdentityMode() && t26.isIdentityMode(), "real identity mode flags");
+        check(t17.entryCount() > 200, "real 1.7.10 populated: " + t17.entryCount());
+        check(t121.entryCount() > 300, "real 1.21.1 populated: " + t121.entryCount());
+        check(t26.entryCount() > 300, "real 26.1.2 populated: " + t26.entryCount());
+
+        // 1.7.10 checks.
+        checkEq("bao", t17.findClass("net/minecraft/client/Minecraft"), "real 1.7.10 Minecraft -> bao");
+        SymbolTable.Entry f17 = t17.findField("net/minecraft/client/Minecraft", "displayWidth");
+        check(f17 != null && "d".equals(f17.name()) && "I".equals(f17.desc()), "real 1.7.10 displayWidth -> d:I");
+
+        // 1.21.1 checks (including javap-verified PlayerList -> aur, ServerCommonPacketListenerImpl -> arr).
+        checkEq("fgo", t121.findClass("net/minecraft/client/Minecraft"), "real 1.21.1 Minecraft -> fgo");
+        checkEq("aur", t121.findClass("net/minecraft/server/players/PlayerList"), "real 1.21.1 PlayerList -> aur");
+        checkEq("arr", t121.findClass("net/minecraft/server/network/ServerCommonPacketListenerImpl"),
+            "real 1.21.1 ServerCommonPacketListenerImpl -> arr");
+        checkEq("atm$b", t121.findClass("net/minecraft/server/packs/repository/Pack$Position"),
+            "real 1.21.1 inner class Pack$Position -> atm$b");
+        SymbolTable.Entry plPlayers = t121.findField("net/minecraft/server/players/PlayerList", "players");
+        check(plPlayers != null && "l".equals(plPlayers.name()) && "Ljava/util/List;".equals(plPlayers.desc()),
+            "real 1.21.1 PlayerList.players -> l");
+        SymbolTable.Entry placeNew = t121.findMethod(
+            "net/minecraft/server/players/PlayerList",
+            "placeNewPlayer",
+            "(Lnet/minecraft/network/Connection;Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/server/network/CommonListenerCookie;)V");
+        check(placeNew != null && "a".equals(placeNew.name()) && "(Lvt;Laqv;Larj;)V".equals(placeNew.desc()),
+            "real 1.21.1 PlayerList.placeNewPlayer -> a");
+        SymbolTable.Entry handlePayload = t121.findMethod(
+            "net/minecraft/server/network/ServerCommonPacketListenerImpl",
+            "handleCustomPayload",
+            "(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V");
+        check(handlePayload != null && "a".equals(handlePayload.name()) && "(Laab;)V".equals(handlePayload.desc()),
+            "real 1.21.1 ServerCommonPacketListenerImpl.handleCustomPayload -> a");
+
+        // 26.1.2 checks (identity + unmapped pass-through).
+        checkEq("net/minecraft/server/players/PlayerList",
+            t26.findClass("net/minecraft/server/players/PlayerList"),
+            "real 26.1.2 PlayerList identity");
+        checkEq("net/minecraft/FutureClassNotInTable",
+            t26.findClass("net/minecraft/FutureClassNotInTable"),
+            "real 26.1.2 unmapped pass-through");
+        check(t26.findClassExact("net/minecraft/FutureClassNotInTable") == null,
+            "real 26.1.2 unmapped exact is null");
+
+        // Tamper real 1.21.1 blob in the middle (past first 1024-byte BLAKE3 chunk).
+        byte[] tampered = raw121.clone();
+        tampered[raw121.length / 2] ^= 0x20;
+        expectInvalid("real 1.21.1 mid-file tamper", () -> SymbolTable.parse(tampered));
+
+        // Cross-check Blood-emitted BLAKE3-256 digests if checksums.txt is present.
+        Path checksumsFile = mvmapDir.resolve("checksums.txt");
+        if (Files.isRegularFile(checksumsFile)) {
+            List<String> lines = Files.readAllLines(checksumsFile, StandardCharsets.UTF_8);
+            int matched = 0;
+            for (String line : lines) {
+                String trimmed = line.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                String[] parts = trimmed.split("\\s+");
+                if (parts.length == 3) {
+                    SymbolTable t = "1.7.10".equals(parts[0]) ? t17 : ("1.21.1".equals(parts[0]) ? t121 : t26);
+                    checkEq(parts[1], Blake3.toHex(t.checksum()), "Blood BLAKE3 body checksum " + parts[0]);
+                    checkEq(parts[2], Blake3.toHex(t.imageHash()), "Blood BLAKE3 image hash " + parts[0]);
+                    matched++;
+                }
+            }
+            checkEq(3, matched, "matched all 3 Blood BLAKE3 checksums");
+        }
+
+        // Verify TransformCache distinguishes real 1.7.10 vs 1.21.1 vs 26.1.2 mapping hashes.
+        Path tmp = Files.createTempDirectory("marrow-realmap-cache");
+        try {
+            HostDiagRing diag = new HostDiagRing();
+            byte[] agent = Blake3.hash("marrow-agent".getBytes(StandardCharsets.UTF_8));
+            byte[] orig = "mc-class".getBytes(StandardCharsets.UTF_8);
+            TransformCache c121 = new TransformCache(tmp, agent, t121.imageHash(), diag);
+            TransformCache c26 = new TransformCache(tmp, agent, t26.imageHash(), diag);
+            check(c121.put("net/minecraft/server/MinecraftServer", orig, "p121".getBytes(StandardCharsets.UTF_8)), "put 1.21.1");
+            check(c26.get("net/minecraft/server/MinecraftServer", orig) == null, "26.1.2 mapping hash misses 1.21.1 cache");
+        } finally {
+            deleteTree(tmp);
+        }
+
+        System.out.println("[SymbolTableTest] verified real Blood MVMAPs: 1.7.10=" + raw17.length + "B (" + t17.entryCount()
+            + " entries), 1.21.1=" + raw121.length + "B (" + t121.entryCount()
+            + " entries), 26.1.2=" + raw26.length + "B (" + t26.entryCount() + " entries)");
+    }
+
+    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
+        List<RawEntry> list = new ArrayList<RawEntry>(input);
+        list.sort(new Comparator<RawEntry>() {
+            @Override
+            public int compare(RawEntry a, RawEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : a.key.compareTo(b.key);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = list.size();
+        int[] ko = new int[n];
+        int[] kl = new int[n];
+        int[] no = new int[n];
+        int[] nl = new int[n];
+        int[] doff = new int[n];
+        int[] dl = new int[n];
+        int cc = 0;
+        int fc = 0;
+        int mc = 0;
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+            ko[i] = pool.size();
+            kl[i] = kb.length;
+            pool.write(kb);
+            no[i] = pool.size();
+            nl[i] = nb.length;
+            pool.write(nb);
+            if (db.length > 0) {
+                doff[i] = pool.size();
+                dl[i] = db.length;
+                pool.write(db);
+            }
+            int kind = e.flags & SymbolTable.KIND_MASK;
+            if (kind == SymbolTable.KIND_CLASS) {
+                cc++;
+            } else if (kind == SymbolTable.KIND_FIELD) {
+                fc++;
+            } else {
+                mc++;
+            }
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+        byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, mcCode);
+        Xxh64.putLe32(out, 12, cc);
+        Xxh64.putLe32(out, 16, fc);
+        Xxh64.putLe32(out, 20, mc);
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        for (int i = 0; i < n; i++) {
+            RawEntry e = list.get(i);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            Xxh64.putLe32(out, off, (int) e.hash);
+            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
+            Xxh64.putLe32(out, off + 8, ko[i]);
+            Xxh64.putLe32(out, off + 12, kl[i]);
+            Xxh64.putLe32(out, off + 16, no[i]);
+            Xxh64.putLe32(out, off + 20, nl[i]);
+            Xxh64.putLe32(out, off + 24, doff[i]);
+            Xxh64.putLe32(out, off + 28, dl[i]);
+            Xxh64.putLe32(out, off + 32, e.flags);
+        }
+        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+        reseal(out);
+        return out;
+    }
+
+    private static void reseal(byte[] img) {
+        int bodyLen = img.length - SymbolTable.CHECKSUM_BYTES;
+        byte[] digest = Blake3.hash(img, 0, bodyLen);
+        System.arraycopy(digest, 0, img, bodyLen, SymbolTable.CHECKSUM_BYTES);
+    }
+
+    private static byte[] pattern(int len) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = (byte) (i % 251);
+        }
+        return out;
+    }
+
+    private static void checkNoTempFiles(Path dir) throws IOException {
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.tmp")) {
+            check(!ds.iterator().hasNext(), "no leftover .tmp files in cache dir");
+        }
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (!Files.exists(root)) {
+            return;
+        }
+        if (Files.isDirectory(root)) {
+            try (DirectoryStream<Path> ds = Files.newDirectoryStream(root)) {
+                for (Path p : ds) {
+                    deleteTree(p);
+                }
+            }
+        }
+        Files.deleteIfExists(root);
+    }
+
+    @FunctionalInterface
+    private interface Action {
+        void run() throws Throwable;
+    }
+
+    private static void expectInvalid(String label, Action action) {
+        try {
+            action.run();
+            fail(label + ": expected IllegalArgumentException, got success");
+        } catch (IllegalArgumentException expected) {
+            passed++;
+        } catch (Throwable other) {
+            fail(label + ": expected IllegalArgumentException, got " + other);
+        }
+    }
+
+    private static void expectBindFailure(String label, String[] mustContain, Class<? extends Throwable> causeType, Action action) {
+        try {
+            action.run();
+            fail(label + ": expected IllegalStateException, got success");
+        } catch (IllegalStateException expected) {
+            String msg = expected.getMessage() == null ? "" : expected.getMessage();
+            for (String needle : mustContain) {
+                if (!msg.contains(needle)) {
+                    fail(label + ": message missing '" + needle + "' in: " + msg);
+                    return;
+                }
+            }
+            if (causeType != null && !causeType.isInstance(expected.getCause())) {
+                fail(label + ": expected cause " + causeType.getSimpleName() + ", got " + expected.getCause());
+                return;
+            }
+            passed++;
+        } catch (Throwable other) {
+            fail(label + ": expected IllegalStateException, got " + other);
+        }
+    }
+
+    private static void check(boolean cond, String label) {
+        if (cond) {
+            passed++;
+        } else {
+            fail(label);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String label) {
+        if (expected == null ? actual == null : expected.equals(actual)) {
+            passed++;
+        } else {
+            fail(label + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void fail(String msg) {
+        failed++;
+        System.err.println("[FAIL] " + msg);
+    }
+}

@@ -1,0 +1,455 @@
+package com.marrow.hostcore;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+/**
+ * Bounded, synchronized, rate-limited diagnostic ring buffer for the Marrow host.
+ *
+ * <p>Holds at most {@link #DEFAULT_CAPACITY} entries by default and deduplicates
+ * repeated {@code (code, message)} pairs within a monotonic time window so a
+ * failing tick cannot flood logs or evict earlier diagnostics.
+ */
+public final class HostDiagRing {
+    /** Default ring capacity (256 entries). */
+    public static final int DEFAULT_CAPACITY = 256;
+
+    /** Default per-{@code (code, message)} deduplication window in milliseconds (5 s). */
+    public static final long DEFAULT_WINDOW_MS = 5_000L;
+
+    /** Sentinel {@code modSlot} for host-level diagnostics not tied to a mod slot. */
+    public static final int NO_MOD_SLOT = -1;
+
+    private static final int MAX_MESSAGE_CHARS = 4096;
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+
+    /** Diagnostic severity level. */
+    public enum Severity {
+        INFO(0),
+        WARN(1),
+        ERROR(2);
+
+        private final int level;
+
+        Severity(int level) {
+            this.level = level;
+        }
+
+        /** Numeric level matching Marrow runtime logs ({@code 0=INFO, 1=WARN, 2=ERROR}). */
+        public int level() {
+            return level;
+        }
+    }
+
+    /** Immutable snapshot of a single diagnostic entry in the ring. */
+    public static final class Entry {
+        private final long seq;
+        private final long timestampMs;
+        private final Severity severity;
+        private final String code;
+        private final int modSlot;
+        private final String message;
+        private final long suppressed;
+
+        Entry(long seq, long timestampMs, Severity severity, String code, int modSlot, String message, long suppressed) {
+            this.seq = seq;
+            this.timestampMs = timestampMs;
+            this.severity = severity;
+            this.code = code;
+            this.modSlot = modSlot;
+            this.message = message;
+            this.suppressed = suppressed;
+        }
+
+        /** Monotonic 1-based sequence number assigned when the entry was recorded. */
+        public long seq() {
+            return seq;
+        }
+
+        /** Wall-clock Unix timestamp in milliseconds. */
+        public long timestampMs() {
+            return timestampMs;
+        }
+
+        /** Entry severity level. */
+        public Severity severity() {
+            return severity;
+        }
+
+        /** Short machine-readable diagnostic code. */
+        public String code() {
+            return code;
+        }
+
+        /** Mod slot index, or {@link #NO_MOD_SLOT} ({@code -1}) for host-level entries. */
+        public int modSlot() {
+            return modSlot;
+        }
+
+        /** Human-readable diagnostic message. */
+        public String message() {
+            return message;
+        }
+
+        /** Number of duplicate {@code (code, message)} events suppressed in this entry's window. */
+        public long suppressed() {
+            return suppressed;
+        }
+
+        @Override
+        public String toString() {
+            return "Entry{seq=" + seq + ", severity=" + severity + ", code=" + code
+                + ", modSlot=" + modSlot + ", suppressed=" + suppressed + ", message=" + message + "}";
+        }
+    }
+
+    private static final class Slot {
+        long seq;
+        long timestampMs;
+        Severity severity;
+        String code;
+        int modSlot;
+        String message;
+        long suppressed;
+    }
+
+    private static final class DedupeKey {
+        final String code;
+        final String message;
+        final int hash;
+
+        DedupeKey(String code, String message) {
+            this.code = code;
+            this.message = message;
+            this.hash = 31 * code.hashCode() + message.hashCode();
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof DedupeKey)) {
+                return false;
+            }
+            DedupeKey other = (DedupeKey) o;
+            return hash == other.hash && code.equals(other.code) && message.equals(other.message);
+        }
+    }
+
+    private static final class DedupeState {
+        long windowStartNs;
+        int ringIdx;
+        long ringSeq;
+    }
+
+    private final Slot[] slots;
+    private final long dedupeWindowNs;
+    private final LongSupplier wallClockMs;
+    private final LongSupplier monoClockNs;
+    private final LinkedHashMap<DedupeKey, DedupeState> dedupe;
+    private int head;
+    private int count;
+    private long lastSeq;
+    private long totalRecorded;
+    private long totalSuppressed;
+    private long totalDropped;
+
+    /** Creates a ring with {@link #DEFAULT_CAPACITY} (256) and {@link #DEFAULT_WINDOW_MS} (5000 ms). */
+    public HostDiagRing() {
+        this(DEFAULT_CAPACITY, DEFAULT_WINDOW_MS, System::currentTimeMillis, System::nanoTime);
+    }
+
+    /** Creates a ring with the given capacity and deduplication window in milliseconds. */
+    public HostDiagRing(int capacity, long dedupeWindowMs) {
+        this(capacity, dedupeWindowMs, System::currentTimeMillis, System::nanoTime);
+    }
+
+    /** Creates a ring with explicit wall and monotonic clock sources (for deterministic testing). */
+    public HostDiagRing(int capacity, long dedupeWindowMs, LongSupplier wallClockMs, LongSupplier monoClockNs) {
+        if (capacity <= 0) {
+            throw new IllegalArgumentException("capacity must be positive: " + capacity);
+        }
+        if (dedupeWindowMs < 0L) {
+            throw new IllegalArgumentException("dedupeWindowMs must be non-negative: " + dedupeWindowMs);
+        }
+        this.slots = new Slot[capacity];
+        for (int i = 0; i < capacity; i++) {
+            this.slots[i] = new Slot();
+        }
+        this.dedupeWindowNs = TimeUnit.MILLISECONDS.toNanos(dedupeWindowMs);
+        this.wallClockMs = Objects.requireNonNull(wallClockMs, "wallClockMs");
+        this.monoClockNs = Objects.requireNonNull(monoClockNs, "monoClockNs");
+        final int maxKeys = Math.max(capacity * 4, 1024);
+        this.dedupe = new LinkedHashMap<DedupeKey, DedupeState>(64, 0.75f, true) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<DedupeKey, DedupeState> eldest) {
+                return size() > maxKeys;
+            }
+        };
+    }
+
+    /** Records an {@link Severity#INFO} diagnostic for the host ({@code modSlot = -1}). */
+    public boolean info(String code, String message) {
+        return record(Severity.INFO, code, NO_MOD_SLOT, message);
+    }
+
+    /** Records an {@link Severity#INFO} diagnostic for {@code modSlot}. */
+    public boolean info(String code, int modSlot, String message) {
+        return record(Severity.INFO, code, modSlot, message);
+    }
+
+    /** Records a {@link Severity#WARN} diagnostic for the host ({@code modSlot = -1}). */
+    public boolean warn(String code, String message) {
+        return record(Severity.WARN, code, NO_MOD_SLOT, message);
+    }
+
+    /** Records a {@link Severity#WARN} diagnostic for {@code modSlot}. */
+    public boolean warn(String code, int modSlot, String message) {
+        return record(Severity.WARN, code, modSlot, message);
+    }
+
+    /** Records an {@link Severity#ERROR} diagnostic for the host ({@code modSlot = -1}). */
+    public boolean error(String code, String message) {
+        return record(Severity.ERROR, code, NO_MOD_SLOT, message);
+    }
+
+    /** Records an {@link Severity#ERROR} diagnostic for {@code modSlot}. */
+    public boolean error(String code, int modSlot, String message) {
+        return record(Severity.ERROR, code, modSlot, message);
+    }
+
+    /**
+     * Records a diagnostic entry unless the same {@code (code, message)} was already
+     * recorded within the active deduplication window.
+     *
+     * @return {@code true} if a new entry was inserted, {@code false} if rate-limited.
+     */
+    public boolean record(Severity severity, String code, int modSlot, String message) {
+        Objects.requireNonNull(severity, "severity");
+        String safeCode = code == null ? "" : code;
+        String safeMsg = truncateMessage(message == null ? "" : message);
+        long nowNs = monoClockNs.getAsLong();
+        long nowMs = wallClockMs.getAsLong();
+
+        synchronized (this) {
+            DedupeKey key = dedupeWindowNs > 0L ? new DedupeKey(safeCode, safeMsg) : null;
+            DedupeState st = key != null ? dedupe.get(key) : null;
+            if (st != null && (nowNs - st.windowStartNs) < dedupeWindowNs) {
+                totalSuppressed++;
+                Slot existing = slots[st.ringIdx];
+                if (existing.seq == st.ringSeq) {
+                    existing.suppressed++;
+                }
+                return false;
+            }
+
+            if (count == slots.length) {
+                totalDropped++;
+            } else {
+                count++;
+            }
+            long seq = ++lastSeq;
+            int idx = head;
+            Slot slot = slots[idx];
+            slot.seq = seq;
+            slot.timestampMs = nowMs;
+            slot.severity = severity;
+            slot.code = safeCode;
+            slot.modSlot = modSlot;
+            slot.message = safeMsg;
+            slot.suppressed = 0L;
+            head = (idx + 1) % slots.length;
+            totalRecorded++;
+
+            if (key != null) {
+                if (st == null) {
+                    st = new DedupeState();
+                    dedupe.put(key, st);
+                }
+                st.windowStartNs = nowNs;
+                st.ringIdx = idx;
+                st.ringSeq = seq;
+            }
+            return true;
+        }
+    }
+
+    /** Returns the fixed maximum number of entries retained by this ring. */
+    public int capacity() {
+        return slots.length;
+    }
+
+    /** Returns the current number of entries retained in this ring. */
+    public synchronized int size() {
+        return count;
+    }
+
+    /** Returns the next sequence number that will be assigned (starts at {@code 1}). */
+    public synchronized long nextSeq() {
+        return lastSeq + 1L;
+    }
+
+    /** Returns the total number of emitted entries since creation or last {@link #clear()}. */
+    public synchronized long totalRecorded() {
+        return totalRecorded;
+    }
+
+    /** Returns the total number of duplicate entries suppressed by rate limiting. */
+    public synchronized long totalSuppressed() {
+        return totalSuppressed;
+    }
+
+    /** Returns the total number of oldest entries evicted because the ring was full. */
+    public synchronized long totalDropped() {
+        return totalDropped;
+    }
+
+    /** Removes all retained entries, deduplication state, and counters. */
+    public synchronized void clear() {
+        for (Slot s : slots) {
+            s.seq = 0L;
+            s.code = null;
+            s.message = null;
+            s.severity = null;
+            s.suppressed = 0L;
+        }
+        dedupe.clear();
+        head = 0;
+        count = 0;
+        lastSeq = 0L;
+        totalRecorded = 0L;
+        totalSuppressed = 0L;
+        totalDropped = 0L;
+    }
+
+    /** Returns an immutable snapshot of all retained entries, oldest to newest. */
+    public List<Entry> snapshot() {
+        return snapshotSince(0L);
+    }
+
+    /** Returns an immutable snapshot of retained entries with {@code seq >= sinceSeq}, oldest to newest. */
+    public synchronized List<Entry> snapshotSince(long sinceSeq) {
+        if (count == 0) {
+            return Collections.emptyList();
+        }
+        List<Entry> out = new ArrayList<Entry>(count);
+        int start = count < slots.length ? 0 : head;
+        for (int i = 0; i < count; i++) {
+            Slot s = slots[(start + i) % slots.length];
+            if (s.seq >= sinceSeq) {
+                out.add(new Entry(s.seq, s.timestampMs, s.severity, s.code, s.modSlot, s.message, s.suppressed));
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /** Serializes the full ring state and retained entries as an RFC 8259 JSON object. */
+    public String toJson() {
+        return toJsonSince(0L);
+    }
+
+    /** Serializes the ring metadata and entries with {@code seq >= sinceSeq} as JSON. */
+    public synchronized String toJsonSince(long sinceSeq) {
+        StringBuilder sb = new StringBuilder(128 + count * 96);
+        sb.append("{\"capacity\":").append(slots.length)
+            .append(",\"size\":").append(count)
+            .append(",\"nextSeq\":").append(lastSeq + 1L)
+            .append(",\"recorded\":").append(totalRecorded)
+            .append(",\"suppressed\":").append(totalSuppressed)
+            .append(",\"dropped\":").append(totalDropped)
+            .append(",\"entries\":[");
+        int start = count < slots.length ? 0 : head;
+        int emitted = 0;
+        for (int i = 0; i < count; i++) {
+            Slot s = slots[(start + i) % slots.length];
+            if (s.seq < sinceSeq) {
+                continue;
+            }
+            if (emitted > 0) {
+                sb.append(',');
+            }
+            sb.append("{\"seq\":").append(s.seq)
+                .append(",\"timestampMs\":").append(s.timestampMs)
+                .append(",\"severity\":\"").append(s.severity.name()).append('"')
+                .append(",\"code\":");
+            appendJsonString(sb, s.code);
+            sb.append(",\"modSlot\":").append(s.modSlot)
+                .append(",\"message\":");
+            appendJsonString(sb, s.message);
+            sb.append(",\"suppressed\":").append(s.suppressed)
+                .append('}');
+            emitted++;
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private static String truncateMessage(String s) {
+        if (s.length() <= MAX_MESSAGE_CHARS) {
+            return s;
+        }
+        return s.substring(0, MAX_MESSAGE_CHARS - 3) + "...";
+    }
+
+    static void appendJsonString(StringBuilder sb, String s) {
+        sb.append('"');
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        sb.append("\\u00").append(HEX[(c >>> 4) & 0xF]).append(HEX[c & 0xF]);
+                    } else if (Character.isHighSurrogate(c)) {
+                        if (i + 1 < len && Character.isLowSurrogate(s.charAt(i + 1))) {
+                            sb.append(c).append(s.charAt(i + 1));
+                            i++;
+                        } else {
+                            sb.append("\\ufffd");
+                        }
+                    } else if (Character.isLowSurrogate(c)) {
+                        sb.append("\\ufffd");
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        sb.append('"');
+    }
+}

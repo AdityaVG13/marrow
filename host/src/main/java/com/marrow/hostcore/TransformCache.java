@@ -1,0 +1,294 @@
+package com.marrow.hostcore;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Persistent on-disk cache for transformed JVM class bytes under {@code .marrow/class-cache/}.
+ *
+ * <p>Entries are keyed strictly by
+ * {@code blake3(domain || len(internalName) || internalName || len(origClassBytes) || origClassBytes || agentJarBlake3 || mappingsBlake3)}
+ * so a 1-bit change in the class name, original bytecode, agent JAR, or active mappings
+ * always invalidates the cache. Files are written via temp-file plus atomic rename and
+ * wrapped in a BLAKE3-256 authenticated envelope so corrupt entries are evicted and
+ * logged to {@link HostDiagRing}.
+ */
+public final class TransformCache {
+    /** File extension for authenticated cache entries. */
+    public static final String FILE_EXT = ".mcc";
+
+    private static final byte[] KEY_DOMAIN = {'M', 'R', 'W', 'C', 'K', 0, 0, 1};
+    private static final byte[] ENTRY_MAGIC = {'M', 'C', 'C', '1'};
+    private static final int ENTRY_HEADER_BYTES = 4 + 4 + Blake3.DIGEST_LEN;
+    private static final int ENTRY_OVERHEAD_BYTES = ENTRY_HEADER_BYTES + Blake3.DIGEST_LEN;
+
+    private final Path cacheDir;
+    private final byte[] agentJarBlake3;
+    private final byte[] mappingsBlake3;
+    private final HostDiagRing diag;
+    private final AtomicLong hits = new AtomicLong();
+    private final AtomicLong misses = new AtomicLong();
+    private final AtomicLong evictions = new AtomicLong();
+
+    /**
+     * Creates a persistent transform cache bound to the given agent JAR and mappings digests.
+     *
+     * @param cacheDir       directory storing cached entries (for example {@code gameDir/.marrow/class-cache}).
+     * @param agentJarBlake3 32-byte BLAKE3-256 digest of the active host agent JAR.
+     * @param mappingsBlake3 32-byte BLAKE3-256 digest of the active MVMAP symbol table.
+     * @param diag           diagnostic ring receiving corrupt-entry eviction and I/O warnings.
+     */
+    public TransformCache(Path cacheDir, byte[] agentJarBlake3, byte[] mappingsBlake3, HostDiagRing diag) {
+        this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir");
+        this.agentJarBlake3 = requireDigest(agentJarBlake3, "agentJarBlake3").clone();
+        this.mappingsBlake3 = requireDigest(mappingsBlake3, "mappingsBlake3").clone();
+        this.diag = Objects.requireNonNull(diag, "diag");
+    }
+
+    /** Returns the canonical cache directory {@code gameDir/.marrow/class-cache}. */
+    public static Path defaultCacheDir(Path gameDir) {
+        return Objects.requireNonNull(gameDir, "gameDir").resolve(".marrow").resolve("class-cache");
+    }
+
+    /** Streams a file through BLAKE3-256 without loading the entire file into memory. */
+    public static byte[] hashFile(Path file) throws IOException {
+        Objects.requireNonNull(file, "file");
+        Blake3.Hasher hasher = new Blake3.Hasher();
+        byte[] buf = new byte[16384];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    hasher.update(buf, 0, n);
+                }
+            }
+        }
+        return hasher.digest();
+    }
+
+    /** Computes the 32-byte BLAKE3-256 cache key for the four required inputs. */
+    public static byte[] computeKey(
+        String internalName,
+        byte[] origClassBytes,
+        byte[] agentJarBlake3,
+        byte[] mappingsBlake3
+    ) {
+        Objects.requireNonNull(internalName, "internalName");
+        Objects.requireNonNull(origClassBytes, "origClassBytes");
+        requireDigest(agentJarBlake3, "agentJarBlake3");
+        requireDigest(mappingsBlake3, "mappingsBlake3");
+        byte[] nameBytes = internalName.getBytes(StandardCharsets.UTF_8);
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(KEY_DOMAIN);
+        h.updateIntLe(nameBytes.length);
+        h.update(nameBytes);
+        h.updateIntLe(origClassBytes.length);
+        h.update(origClassBytes);
+        h.update(agentJarBlake3);
+        h.update(mappingsBlake3);
+        return h.digest();
+    }
+
+    /** Returns the 32-byte cache key for {@code (internalName, origClassBytes)} under this cache's digests. */
+    public byte[] keyFor(String internalName, byte[] origClassBytes) {
+        return computeKey(internalName, origClassBytes, agentJarBlake3, mappingsBlake3);
+    }
+
+    /** Returns the on-disk path corresponding to {@code (internalName, origClassBytes)}. */
+    public Path entryPath(String internalName, byte[] origClassBytes) {
+        return cacheDir.resolve(Blake3.toHex(keyFor(internalName, origClassBytes)) + FILE_EXT);
+    }
+
+    /** Returns the root directory used by this cache. */
+    public Path cacheDir() {
+        return cacheDir;
+    }
+
+    /** Returns the diagnostic ring attached to this cache. */
+    public HostDiagRing diagnostics() {
+        return diag;
+    }
+
+    /** Returns the total number of verified cache hits. */
+    public long hitCount() {
+        return hits.get();
+    }
+
+    /** Returns the total number of cache misses (including evicted corrupt entries). */
+    public long missCount() {
+        return misses.get();
+    }
+
+    /** Returns the total number of corrupt or unreadable entries evicted. */
+    public long evictionCount() {
+        return evictions.get();
+    }
+
+    /**
+     * Reads and verifies cached transformed bytecode for {@code (internalName, origClassBytes)}.
+     *
+     * <p>Returns {@code null} on miss. If the on-disk entry is corrupt, unreadable, truncated,
+     * has a mismatched key, or fails its trailing BLAKE3-256 check, it is deleted and logged
+     * to {@link HostDiagRing}.
+     */
+    public byte[] get(String internalName, byte[] origClassBytes) {
+        byte[] key = keyFor(internalName, origClassBytes);
+        Path path = cacheDir.resolve(Blake3.toHex(key) + FILE_EXT);
+        if (!Files.exists(path)) {
+            misses.incrementAndGet();
+            return null;
+        }
+        if (!Files.isRegularFile(path)) {
+            evict(path, internalName, "cache entry is not a regular file");
+            misses.incrementAndGet();
+            return null;
+        }
+        byte[] raw;
+        try {
+            raw = Files.readAllBytes(path);
+        } catch (NoSuchFileException e) {
+            misses.incrementAndGet();
+            return null;
+        } catch (IOException e) {
+            evict(path, internalName, "read failed: " + e.getMessage());
+            misses.incrementAndGet();
+            return null;
+        }
+
+        String corruptReason = validateEnvelope(raw, key);
+        if (corruptReason != null) {
+            evict(path, internalName, corruptReason);
+            misses.incrementAndGet();
+            return null;
+        }
+
+        hits.incrementAndGet();
+        return Arrays.copyOfRange(raw, ENTRY_HEADER_BYTES, raw.length - Blake3.DIGEST_LEN);
+    }
+
+    /**
+     * Writes transformed bytecode atomically using a sibling temporary file and atomic rename.
+     *
+     * @return {@code true} if stored (or already satisfied by a concurrent valid write),
+     *         {@code false} if an I/O error occurred (logged to {@link HostDiagRing}).
+     */
+    public boolean put(String internalName, byte[] origClassBytes, byte[] transformedBytes) {
+        Objects.requireNonNull(transformedBytes, "transformedBytes");
+        if (transformedBytes.length > Integer.MAX_VALUE - ENTRY_OVERHEAD_BYTES) {
+            throw new IllegalArgumentException("transformedBytes too large: " + transformedBytes.length);
+        }
+        byte[] key = keyFor(internalName, origClassBytes);
+        String hex = Blake3.toHex(key);
+        Path target = cacheDir.resolve(hex + FILE_EXT);
+
+        int bodyLen = ENTRY_HEADER_BYTES + transformedBytes.length;
+        byte[] env = new byte[bodyLen + Blake3.DIGEST_LEN];
+        System.arraycopy(ENTRY_MAGIC, 0, env, 0, ENTRY_MAGIC.length);
+        Xxh64.putLe32(env, 4, transformedBytes.length);
+        System.arraycopy(key, 0, env, 8, Blake3.DIGEST_LEN);
+        System.arraycopy(transformedBytes, 0, env, ENTRY_HEADER_BYTES, transformedBytes.length);
+        byte[] checksum = Blake3.hash(env, 0, bodyLen);
+        System.arraycopy(checksum, 0, env, bodyLen, Blake3.DIGEST_LEN);
+
+        Path tmp = null;
+        boolean moved = false;
+        try {
+            Files.createDirectories(cacheDir);
+            tmp = Files.createTempFile(cacheDir, "." + hex.substring(0, 16) + "-", ".tmp");
+            Files.write(tmp, env);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                diag.warn(
+                    "CACHE_ATOMIC_FALLBACK",
+                    "Atomic move unsupported for " + target.getFileName() + " (" + internalName + "): " + e.getMessage());
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AccessDeniedException e) {
+                if (Files.isRegularFile(target)) {
+                    diag.warn(
+                        "CACHE_WRITE_RACE",
+                        "Concurrent write for " + target.getFileName() + " (" + internalName + "): " + e.getMessage());
+                    return true;
+                }
+                throw e;
+            }
+            moved = true;
+            return true;
+        } catch (IOException e) {
+            diag.warn(
+                "CACHE_WRITE_ERROR",
+                "Failed to write cache entry " + target.getFileName() + " for " + internalName + ": " + e.getMessage());
+            return false;
+        } finally {
+            if (tmp != null && !moved) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ce) {
+                    diag.warn(
+                        "CACHE_TMP_CLEANUP",
+                        "Failed to remove temp file " + tmp.getFileName() + " for " + internalName + ": " + ce.getMessage());
+                }
+            }
+        }
+    }
+
+    private static String validateEnvelope(byte[] raw, byte[] expectedKey) {
+        if (raw.length < ENTRY_OVERHEAD_BYTES) {
+            return "truncated envelope (" + raw.length + " bytes)";
+        }
+        for (int i = 0; i < ENTRY_MAGIC.length; i++) {
+            if (raw[i] != ENTRY_MAGIC[i]) {
+                return "bad envelope magic at byte " + i;
+            }
+        }
+        long payloadLen = Integer.toUnsignedLong(Xxh64.le32(raw, 4));
+        long expectedLen = ENTRY_OVERHEAD_BYTES + payloadLen;
+        if (raw.length < expectedLen) {
+            return "truncated payload (declared " + payloadLen + ", file " + raw.length + ")";
+        }
+        if (raw.length > expectedLen) {
+            return "trailing bytes (" + (raw.length - expectedLen) + " extra)";
+        }
+        if (!Blake3.constantTimeEquals(raw, 8, expectedKey, 0, Blake3.DIGEST_LEN)) {
+            return "embedded cache key mismatch";
+        }
+        int bodyLen = raw.length - Blake3.DIGEST_LEN;
+        byte[] digest = Blake3.hash(raw, 0, bodyLen);
+        if (!Blake3.constantTimeEquals(digest, 0, raw, bodyLen, Blake3.DIGEST_LEN)) {
+            return "BLAKE3-256 checksum mismatch";
+        }
+        return null;
+    }
+
+    private void evict(Path path, String internalName, String reason) {
+        evictions.incrementAndGet();
+        diag.warn(
+            "CACHE_CORRUPT",
+            "Evicting corrupt cache entry " + path.getFileName() + " for " + internalName + ": " + reason);
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException e) {
+            diag.warn(
+                "CACHE_EVICT_FAIL",
+                "Failed to evict corrupt cache entry " + path.getFileName() + " for " + internalName + ": " + e.getMessage());
+        }
+    }
+
+    private static byte[] requireDigest(byte[] digest, String label) {
+        Objects.requireNonNull(digest, label);
+        if (digest.length != Blake3.DIGEST_LEN) {
+            throw new IllegalArgumentException(label + " must be " + Blake3.DIGEST_LEN + " bytes, got " + digest.length);
+        }
+        return digest;
+    }
+}
