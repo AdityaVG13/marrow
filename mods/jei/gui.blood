@@ -429,6 +429,30 @@ pub struct JeiRecipeModalView {
     pub input_tank: JeiRecipeTank
     /// Optional output fluid/chemical tank.
     pub output_tank: JeiRecipeTank
+    /// Non-empty data-driven category tabs (`MRCP` v2). When empty, falls back to `categories_mask`.
+    pub category_tabs: Vec<JeiCategoryTab>
+    /// Canonical `xxh64("<ns>:<type>", 0)` hash of the active data-driven category (`0` in legacy mode).
+    pub active_category_hash: u64
+    /// Human-readable title of the active data-driven category (for example `"Alloy Smelting"`).
+    pub active_category_title: str
+    /// Zero-based index of the active recipe within the active category tab.
+    pub active_category_recipe_index: u32
+    /// Total count of matching recipes inside the active category tab.
+    pub active_category_recipe_count: u32
+    /// Optional XP yield or cost scaled by `1000` (`350` = `0.35 XP`).
+    pub experience_x1000: u32
+    /// Workstation catalyst slots rendered along the left-hand side tab when non-empty.
+    pub catalysts: Vec<JeiRecipeSlot>
+    /// Exact formatted recipe metadata badges (FE, time, XP, chance %, fluid mB, chemical mB).
+    pub badges: Vec<str>
+    /// When `true`, renders the card using `compute_auto_category_layout` (`inputs -> arrow -> outputs`).
+    pub use_generic_layout: bool
+    /// Optional explicit input grid column count when `use_generic_layout` is `true` (`0` = auto).
+    pub layout_in_cols: u8
+    /// Optional explicit output grid column count when `use_generic_layout` is `true` (`0` = auto).
+    pub layout_out_cols: u8
+    /// Zero-based category tab page index when `category_tabs` exceeds visible tab slots.
+    pub tab_page: u32
 }
 
 /// Returns an empty `JeiRecipeTank` descriptor.
@@ -465,6 +489,18 @@ pub fn JeiRecipeModalView.new() -> JeiRecipeModalView {
         outputs: Vec.new<JeiRecipeSlot>()
         input_tank: JeiRecipeTank.empty()
         output_tank: JeiRecipeTank.empty()
+        category_tabs: Vec.new<JeiCategoryTab>()
+        active_category_hash: 0u64
+        active_category_title: ""
+        active_category_recipe_index: 0u32
+        active_category_recipe_count: 0u32
+        experience_x1000: 0u32
+        catalysts: Vec.new<JeiRecipeSlot>()
+        badges: Vec.new<str>()
+        use_generic_layout: false
+        layout_in_cols: 0u8
+        layout_out_cols: 0u8
+        tab_page: 0u32
     }
 }
 
@@ -475,6 +511,10 @@ pub struct JeiRecipeModalAction {
     pub modal_rect: marrow.Rect
     /// Newly clicked category tab, if any.
     pub selected_category: Option<JeiGuiCategory>
+    /// Canonical `xxh64("<ns>:<type>", 0)` hash of the newly clicked data-driven category tab, if any.
+    pub selected_category_hash: Option<u64>
+    /// Workstation catalyst key clicked inside the left-hand catalyst bar (`0` when none).
+    pub clicked_catalyst_key: u64
     /// `true` when the `<` previous-recipe button was clicked.
     pub prev_clicked: bool
     /// `true` when the `>` next-recipe button was clicked.
@@ -495,6 +535,8 @@ priv fn jg_recipe_action_none() -> JeiRecipeModalAction {
     JeiRecipeModalAction {
         modal_rect: marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
         selected_category: .None
+        selected_category_hash: .None
+        clicked_catalyst_key: 0u64
         prev_clicked: false
         next_clicked: false
         close_clicked: false
@@ -1790,12 +1832,13 @@ priv fn jg_fmt_mult_badge(mult: u32) -> str {
 }
 
 priv fn jg_fmt_pct(bps: u16) -> str {
-    let pct: u64 = (bps.to_u64() + 50u64) / 100u64
-    let clamped: u64 = if pct > 100u64 { 100u64 } else { pct }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
-    b.push_u64(clamped)
-    b.push_byte('%')
-    jg_finish_utf8(b)
+    if bps == 0u16 {
+        return "0%"
+    }
+    if bps >= craft.CHANCE_FULL_BPS {
+        return "100%"
+    }
+    format_chance_badge(bps)
 }
 
 priv fn jg_draw_search_edit_box(
@@ -2786,57 +2829,156 @@ pub fn render_recipe_modal(
     }
     let modal_r: marrow.Rect = marrow.rect(ideal.x.to_f32(), ideal.y.to_f32(), ideal.w.to_f32(), ideal.h.to_f32())
 
-    // Collect enabled categories (mask == 0 means all 7 enabled)
-    let mask: u8 = if view.categories_mask == 0u8 { 0x7Fu8 } else { view.categories_mask }
+    let use_dyn_tabs: bool = view.category_tabs.len() > 0u64
     let enabled_cats: Vec<u64> = Vec.with_capacity<u64>(JEI_GUI_CATEGORY_COUNT)
     let active_pos: u64 = 0u64
-    let ci: u64 = 0u64
-    while ci < JEI_GUI_CATEGORY_COUNT {
-        if (mask & (1u8 << ci.to_u8())) != 0u8 {
-            if jg_category_from_idx(ci) == view.active_category {
-                active_pos = enabled_cats.len()
+    let tab_n: u64 = 0u64
+    if use_dyn_tabs {
+        tab_n = view.category_tabs.len()
+        let di: u64 = 0u64
+        while di < tab_n {
+            if view.category_tabs[di].type_hash == view.active_category_hash {
+                active_pos = di
+                break
             }
-            enabled_cats.push(ci)
+            di += 1u64
         }
-        ci += 1u64
+    } else {
+        // Legacy mode: collect enabled categories (mask == 0 means all 7 enabled)
+        let mask: u8 = if view.categories_mask == 0u8 { 0x7Fu8 } else { view.categories_mask }
+        let ci: u64 = 0u64
+        while ci < JEI_GUI_CATEGORY_COUNT {
+            if (mask & (1u8 << ci.to_u8())) != 0u8 {
+                if jg_category_from_idx(ci) == view.active_category {
+                    active_pos = enabled_cats.len()
+                }
+                enabled_cats.push(ci)
+            }
+            ci += 1u64
+        }
+        tab_n = enabled_cats.len()
     }
-    let tab_n: u64 = enabled_cats.len()
     let (tabs_i, per_page_i): (JeiRectI, i32) = jei_recipe_gui_tabs_rect(ideal, tab_n.to_i32())
-    let shown_tabs: u64 = if per_page_i > 0i32 { per_page_i.to_u64() } else { 0u64 }
+    let per_page: u64 = if per_page_i > 0i32 { per_page_i.to_u64() } else { 0u64 }
+    let tab_start: u64 = if use_dyn_tabs && per_page > 0u64 && per_page < tab_n {
+        if view.tab_page > 0u32 && (view.tab_page.to_u64() * per_page) < tab_n {
+            view.tab_page.to_u64() * per_page
+        } else {
+            (active_pos / per_page) * per_page
+        }
+    } else {
+        0u64
+    }
+    let shown_tabs: u64 = if per_page == 0u64 || tab_start >= tab_n {
+        0u64
+    } else if tab_n - tab_start < per_page {
+        tab_n - tab_start
+    } else {
+        per_page
+    }
     let tab_x0: f32 = tabs_i.x.to_f32()
     let tab_y: f32 = tabs_i.y.to_f32()
     let tab_w: f32 = JEI_TAB_WIDTH.to_f32()
     let tab_h: f32 = JEI_TAB_HEIGHT.to_f32()
 
     let selected_category: Option<JeiGuiCategory> = .None
+    let selected_category_hash: Option<u64> = .None
+    let clicked_catalyst_key: u64 = 0u64
+    let hovered_key: u64 = 0u64
     let tip: JgTooltipDraft = jg_tooltip_empty()
 
     // Pass 1: inactive `24x24` tabs behind the container panel (3px overlap into panel)
     let ti: u64 = 0u64
     while ti < shown_tabs {
-        let cat: JeiGuiCategory = jg_category_from_idx(enabled_cats[ti])
-        if cat != view.active_category {
+        let abs_ti: u64 = tab_start + ti
+        let is_active: bool = if use_dyn_tabs {
+            abs_ti == active_pos
+        } else {
+            jg_category_from_idx(enabled_cats[ti]) == view.active_category
+        }
+        if !is_active {
             let tx: f32 = tab_x0 + ti.to_f32() * tab_w
             let tr: marrow.Rect = marrow.rect(tx, tab_y, tab_w, tab_h)
-            let tid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
-            tid.push_str("jei.recipe.tab.")
-            tid.push_str(jg_category_slug(cat))
-            let tid_s: str = jg_finish_utf8(tid)
-            let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(cat)
-            let prev_n: u64 = ctx.nodes.len()
-            if jg_draw_sprite_tab(mut ctx, th, tid_s, jg_category_short_label(cat), false, tr, has_ic, ic) {
-                selected_category = .Some(cat)
-            }
-            jg_patch_last_node(mut ctx, prev_n, jg_category_full_label(cat), true, false, true)
-            if ui.is_hovered(ctx, tr) && !tip.active {
-                tip.active = true
-                tip.title = jg_category_full_label(cat)
+            if use_dyn_tabs {
+                let dcat: JeiGuiCategory = view.category_tabs[abs_ti].gui_category
+                let dhash: u64 = view.category_tabs[abs_ti].type_hash
+                let tid_s: str = "jei.recipe.tab.${view.category_tabs[abs_ti].slug}"
+                let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(dcat)
+                let prev_n: u64 = ctx.nodes.len()
+                if jg_draw_sprite_tab(mut ctx, th, tid_s, view.category_tabs[abs_ti].short_label, false, tr, has_ic, ic) {
+                    selected_category = .Some(dcat)
+                    selected_category_hash = .Some(dhash)
+                }
+                jg_patch_last_node(mut ctx, prev_n, view.category_tabs[abs_ti].title, true, false, true)
+                if ui.is_hovered(ctx, tr) && !tip.active {
+                    tip.active = true
+                    tip.title = view.category_tabs[abs_ti].title.clone()
+                    tip.line0 = "${view.category_tabs[abs_ti].recipe_count} recipe(s)"
+                }
+            } else {
+                let cat: JeiGuiCategory = jg_category_from_idx(enabled_cats[ti])
+                let tid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+                tid.push_str("jei.recipe.tab.")
+                tid.push_str(jg_category_slug(cat))
+                let tid_s: str = jg_finish_utf8(tid)
+                let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(cat)
+                let prev_n: u64 = ctx.nodes.len()
+                if jg_draw_sprite_tab(mut ctx, th, tid_s, jg_category_short_label(cat), false, tr, has_ic, ic) {
+                    selected_category = .Some(cat)
+                }
+                jg_patch_last_node(mut ctx, prev_n, jg_category_full_label(cat), true, false, true)
+                if ui.is_hovered(ctx, tr) && !tip.active {
+                    tip.active = true
+                    tip.title = jg_category_full_label(cat)
+                }
             }
         }
         ti += 1u64
     }
 
-    let title: str = if view.title.len() > 0u64 { view.title } else { jg_category_full_label(view.active_category) }
+    // Optional left-hand workstation catalyst bar attached to `modal_r` (drawn behind panel overlap)
+    if view.catalysts.len() > 0u64 {
+        let (cst_i, max_per_col_i): (JeiRectI, i32) = jei_crafting_stations_rect(view.catalysts.len().to_i32(), ideal, 0i32)
+        if cst_i.w > 0i32 && cst_i.h > 0i32 {
+            let cx0: i32 = if cst_i.x < 0i32 { 0i32 } else { cst_i.x }
+            let cst_r: marrow.Rect = marrow.rect(cx0.to_f32(), cst_i.y.to_f32(), cst_i.w.to_f32(), cst_i.h.to_f32())
+            if !draw_jei_sprite(mut ctx, .CatalystTabV2, cst_r, JG_COLOR_WHITE) {
+                let spr_bg: u32 = if jg_is_dark(th) { theme.SPR_PANEL_DARK } else { theme.SPR_PANEL_LIGHT }
+                ui.draw_nine_slice(mut ctx, spr_bg, cst_r, JG_COLOR_WHITE)
+            }
+            let pad_i: i32 = JEI_SIDE_TAB_BORDER_SIZE + JEI_SIDE_TAB_ITEM_BORDER
+            let per_col: u64 = if max_per_col_i > 0i32 { max_per_col_i.to_u64() } else { 1u64 }
+            let ki: u64 = 0u64
+            while ki < view.catalysts.len() {
+                let col: u64 = ki / per_col
+                let row: u64 = ki % per_col
+                let sx: f32 = (cx0 + pad_i + col.to_i32() * JEI_SIDE_TAB_ITEM_SIZE).to_f32()
+                let sy: f32 = (cst_i.y + pad_i + row.to_i32() * JEI_SIDE_TAB_ITEM_SIZE).to_f32()
+                let sr: marrow.Rect = marrow.rect(sx - 1.0f32, sy - 1.0f32, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+                let cid: str = jg_fmt_id_u64("jei.recipe.catalyst.", ki)
+                let cslot: JeiRecipeSlot = jg_get_recipe_slot(view.catalysts, ki)
+                let _: bool = draw_jei_sprite(mut ctx, .RecipeCatalystSlotBackgroundV2, sr, JG_COLOR_WHITE)
+                let chk: u64 = jg_draw_recipe_slot(mut ctx, th, cid, cslot, sr, false, mut tip)
+                if chk != 0u64 {
+                    hovered_key = chk
+                    if ctx.mouse_clicked || ui.consume_click(mut ctx, cid) {
+                        clicked_catalyst_key = chk
+                    }
+                }
+                ki += 1u64
+            }
+        }
+    }
+
+    let title: str = if view.title.len() > 0u64 {
+        view.title.clone()
+    } else if use_dyn_tabs && view.active_category_title.len() > 0u64 {
+        view.active_category_title.clone()
+    } else if use_dyn_tabs && active_pos < tab_n {
+        view.category_tabs[active_pos].title.clone()
+    } else {
+        jg_category_full_label(view.active_category)
+    }
     let modal_prev_n: u64 = ctx.nodes.len()
     jg_draw_sprite_panel(mut ctx, th, .GuiBackgroundV2, "jei.recipe.modal", "", modal_r)
     jg_patch_last_node(mut ctx, modal_prev_n, title, true, false, false)
@@ -2844,23 +2986,47 @@ pub fn render_recipe_modal(
     // Pass 2: active `24x24` tab drawn overlapping top 3px of the container panel
     ti = 0u64
     while ti < shown_tabs {
-        let cat: JeiGuiCategory = jg_category_from_idx(enabled_cats[ti])
-        if cat == view.active_category {
+        let abs_ti: u64 = tab_start + ti
+        let is_active: bool = if use_dyn_tabs {
+            abs_ti == active_pos
+        } else {
+            jg_category_from_idx(enabled_cats[ti]) == view.active_category
+        }
+        if is_active {
             let tx: f32 = tab_x0 + ti.to_f32() * tab_w
             let tr: marrow.Rect = marrow.rect(tx, tab_y, tab_w, tab_h)
-            let tid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
-            tid.push_str("jei.recipe.tab.")
-            tid.push_str(jg_category_slug(cat))
-            let tid_s: str = jg_finish_utf8(tid)
-            let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(cat)
-            let prev_n: u64 = ctx.nodes.len()
-            if jg_draw_sprite_tab(mut ctx, th, tid_s, jg_category_short_label(cat), true, tr, has_ic, ic) {
-                selected_category = .Some(cat)
-            }
-            jg_patch_last_node(mut ctx, prev_n, jg_category_full_label(cat), true, true, true)
-            if ui.is_hovered(ctx, tr) && !tip.active {
-                tip.active = true
-                tip.title = jg_category_full_label(cat)
+            if use_dyn_tabs {
+                let dcat: JeiGuiCategory = view.category_tabs[abs_ti].gui_category
+                let dhash: u64 = view.category_tabs[abs_ti].type_hash
+                let tid_s: str = "jei.recipe.tab.${view.category_tabs[abs_ti].slug}"
+                let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(dcat)
+                let prev_n: u64 = ctx.nodes.len()
+                if jg_draw_sprite_tab(mut ctx, th, tid_s, view.category_tabs[abs_ti].short_label, true, tr, has_ic, ic) {
+                    selected_category = .Some(dcat)
+                    selected_category_hash = .Some(dhash)
+                }
+                jg_patch_last_node(mut ctx, prev_n, view.category_tabs[abs_ti].title, true, true, true)
+                if ui.is_hovered(ctx, tr) && !tip.active {
+                    tip.active = true
+                    tip.title = view.category_tabs[abs_ti].title.clone()
+                    tip.line0 = "${view.category_tabs[abs_ti].recipe_count} recipe(s)"
+                }
+            } else {
+                let cat: JeiGuiCategory = jg_category_from_idx(enabled_cats[ti])
+                let tid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+                tid.push_str("jei.recipe.tab.")
+                tid.push_str(jg_category_slug(cat))
+                let tid_s: str = jg_finish_utf8(tid)
+                let (has_ic, ic): (bool, JeiSpriteId) = jg_category_tab_icon(cat)
+                let prev_n: u64 = ctx.nodes.len()
+                if jg_draw_sprite_tab(mut ctx, th, tid_s, jg_category_short_label(cat), true, tr, has_ic, ic) {
+                    selected_category = .Some(cat)
+                }
+                jg_patch_last_node(mut ctx, prev_n, jg_category_full_label(cat), true, true, true)
+                if ui.is_hovered(ctx, tr) && !tip.active {
+                    tip.active = true
+                    tip.title = jg_category_full_label(cat)
+                }
             }
         }
         ti += 1u64
@@ -2889,11 +3055,21 @@ pub fn render_recipe_modal(
     let cat_next_r: marrow.Rect = marrow.rect(inner_x + inner_w - sbtn, cat_y, sbtn, sbtn)
     if jg_draw_icon_btn(mut ctx, th, "jei.recipe.cat_prev", .IconArrowPreviousV2, JG_COLOR_WHITE, "<", "<", can_cat_nav, false, cat_prev_r) && can_cat_nav {
         let prev_pos: u64 = if active_pos == 0u64 { tab_n - 1u64 } else { active_pos - 1u64 }
-        selected_category = .Some(jg_category_from_idx(enabled_cats[prev_pos]))
+        if use_dyn_tabs {
+            selected_category = .Some(view.category_tabs[prev_pos].gui_category)
+            selected_category_hash = .Some(view.category_tabs[prev_pos].type_hash)
+        } else {
+            selected_category = .Some(jg_category_from_idx(enabled_cats[prev_pos]))
+        }
     }
     if jg_draw_icon_btn(mut ctx, th, "jei.recipe.cat_next", .IconArrowNextV2, JG_COLOR_WHITE, ">", ">", can_cat_nav, false, cat_next_r) && can_cat_nav {
         let next_pos: u64 = (active_pos + 1u64) % tab_n
-        selected_category = .Some(jg_category_from_idx(enabled_cats[next_pos]))
+        if use_dyn_tabs {
+            selected_category = .Some(view.category_tabs[next_pos].gui_category)
+            selected_category_hash = .Some(view.category_tabs[next_pos].type_hash)
+        } else {
+            selected_category = .Some(jg_category_from_idx(enabled_cats[next_pos]))
+        }
     }
     let title_w: f32 = jg_max_f32(inner_w - title_inset * 2.0f32, 0.0f32)
     if title_w >= 8.0f32 {
@@ -2921,6 +3097,8 @@ pub fn render_recipe_modal(
 
     let sub_text: str = if view.subtitle.len() > 0u64 {
         view.subtitle.clone()
+    } else if view.badges.len() > 0u64 {
+        format_badge_list_line(view.badges.view_of())
     } else if view.energy_cost > 0i64 {
         text.format_energy_fe(view.energy_cost)
     } else {
@@ -2929,7 +3107,7 @@ pub fn render_recipe_modal(
     let has_sub: bool = sub_text.len() > 0u64
     let sub_reserve: f32 = if has_sub { ui.FONT_LINE_H + 4.0f32 } else { 0.0f32 }
 
-    // Category content dimensions matching upstream `JEI_SCREENS` 1:1
+    // Category content dimensions matching upstream `JEI_SCREENS` 1:1 (or auto-layout for modded/generic)
     let card_pad: f32 = JEI_RECIPE_BORDER_PADDING.to_f32()
     let side_btn: f32 = JEI_RECIPE_BUTTON_SIZE.to_f32()
     let side_gap: f32 = JEI_RECIPE_BUTTON_SPACING.to_f32()
@@ -2943,22 +3121,30 @@ pub fn render_recipe_modal(
     let fc_in_cols: u64 = if fc_in_n >= 2u64 { 2u64 } else { 1u64 }
     let fc_out_cols: u64 = if fc_out_n >= 2u64 { 2u64 } else { 1u64 }
 
-    let (cat_w, cat_h): (f32, f32) = match view.active_category {
-        .Crafting => (jei_screen_spec(.Crafting).width.to_f32(), jei_screen_spec(.Crafting).height.to_f32()),
-        .Smelting => (jei_screen_spec(.Smelting).width.to_f32(), jei_screen_spec(.Smelting).height.to_f32()),
-        .Fuel => {
-            let need_w: f32 = std.f32.ceil(22.0f32 + ui.measure_text(fuel_str, 1.0f32) + 2.0f32)
-            let fw: f32 = jg_min_f32(jg_max_f32(need_w, JEI_FUEL_BASE_WIDTH.to_f32()), max_cat_w)
-            (fw, jei_screen_spec(.SmeltingFuel).height.to_f32())
-        },
-        .Fluid | .Chemical => {
-            let w: f32 = (fc_in_cols + fc_out_cols).to_f32() * kit_vanilla.SLOT_SIZE + JG_ARROW_W + 8.0f32
-            if has_energy { w += JG_ENERGY_W + 3.0f32 }
-            if has_in_tank { w += JG_TANK_W + 3.0f32 }
-            if has_out_tank { w += JG_TANK_W + 3.0f32 }
-            (jg_min_f32(w, max_cat_w), 54.0f32)
-        },
-        .Loot | .Mob => (142.0f32, 56.0f32),
+    let auto_in_n: u16 = if view.inputs.len() > JEI_CAT_MAX_GRID_SLOTS.to_u64() { JEI_CAT_MAX_GRID_SLOTS.to_u16() } else { view.inputs.len().to_u16() }
+    let auto_out_n: u16 = if view.outputs.len() > JEI_CAT_MAX_GRID_SLOTS.to_u64() { JEI_CAT_MAX_GRID_SLOTS.to_u16() } else { view.outputs.len().to_u16() }
+    let auto_lay: AutoCategoryLayout = compute_auto_category_layout(auto_in_n, auto_out_n, AutoLayoutFlags { has_energy: has_energy, has_in_tank: has_in_tank, has_out_tank: has_out_tank })
+
+    let (cat_w, cat_h): (f32, f32) = if view.use_generic_layout {
+        (jg_min_f32(jg_max_f32(auto_lay.canvas_w.to_f32(), 64.0f32), max_cat_w), auto_lay.canvas_h.to_f32())
+    } else {
+        match view.active_category {
+            .Crafting => (jei_screen_spec(.Crafting).width.to_f32(), jei_screen_spec(.Crafting).height.to_f32()),
+            .Smelting => (jei_screen_spec(.Smelting).width.to_f32(), jei_screen_spec(.Smelting).height.to_f32()),
+            .Fuel => {
+                let need_w: f32 = std.f32.ceil(22.0f32 + ui.measure_text(fuel_str, 1.0f32) + 2.0f32)
+                let fw: f32 = jg_min_f32(jg_max_f32(need_w, JEI_FUEL_BASE_WIDTH.to_f32()), max_cat_w)
+                (fw, jei_screen_spec(.SmeltingFuel).height.to_f32())
+            },
+            .Fluid | .Chemical => {
+                let w: f32 = (fc_in_cols + fc_out_cols).to_f32() * kit_vanilla.SLOT_SIZE + JG_ARROW_W + 8.0f32
+                if has_energy { w += JG_ENERGY_W + 3.0f32 }
+                if has_in_tank { w += JG_TANK_W + 3.0f32 }
+                if has_out_tank { w += JG_TANK_W + 3.0f32 }
+                (jg_min_f32(w, max_cat_w), 54.0f32)
+            },
+            .Loot | .Mob => (142.0f32, 56.0f32),
+        }
     }
 
     // Center `single_recipe_background_v2` card frame (`pad = 4`) + `13x13` side button column
@@ -2984,8 +3170,53 @@ pub fn render_recipe_modal(
     }
     jg_push_node(mut ctx, "jei.recipe.card", marrow.UiRole.Region, "", 0.0f32, false, true, false, card_r)
 
-    let hovered_key: u64 = 0u64
-
+    if view.use_generic_layout {
+        let is_fluid: bool = view.active_category != JeiGuiCategory.Chemical
+        if has_energy {
+            kit_vanilla.mc_energy_bar(mut ctx, th, "jei.recipe.energy", view.energy_cost, view.energy_cap, marrow.rect(rx + auto_lay.energy_x.to_f32(), ry + auto_lay.energy_y.to_f32(), JG_ENERGY_W, JG_ENERGY_H))
+        }
+        if has_in_tank {
+            let cap: i64 = if view.input_tank.capacity_mb > 0i64 { view.input_tank.capacity_mb } else { view.input_tank.amount_mb }
+            let col: u32 = if view.input_tank.color_rgba != 0u32 { view.input_tank.color_rgba } else { th.tokens.gauge_water }
+            let lbl: str = if view.input_tank.label.len() > 0u64 { view.input_tank.label } else if is_fluid { "Fluid In" } else { "Chem In" }
+            kit_vanilla.mc_tank_gauge(mut ctx, th, "jei.recipe.tank.in", lbl, view.input_tank.amount_mb, cap, col, is_fluid, marrow.rect(rx + auto_lay.in_tank_x.to_f32(), ry + auto_lay.in_tank_y.to_f32(), JG_TANK_W, JG_TANK_H))
+        }
+        let g_in_cols: u32 = if view.layout_in_cols > 0u8 {
+            view.layout_in_cols.to_u32()
+        } else if auto_lay.in_cols > 0u8 {
+            auto_lay.in_cols.to_u32()
+        } else {
+            1u32
+        }
+        let si: u64 = 0u64
+        while si < auto_in_n.to_u64() {
+            let c: layout.Rect = layout.grid_cell_rect(rx + auto_lay.in_grid_x.to_f32(), ry + auto_lay.in_grid_y.to_f32(), si.to_u32(), g_in_cols, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE, 0.0f32, 0.0f32, 0.0f32)
+            let hk: u64 = jg_draw_recipe_slot(mut ctx, th, jg_fmt_id_u64("jei.recipe.in.", si), jg_get_recipe_slot(view.inputs, si), jg_to_mrect(c), false, mut tip)
+            if hk != 0u64 { hovered_key = hk }
+            si += 1u64
+        }
+        jg_draw_progress_arrow(mut ctx, "jei.recipe.arrow", view.progress01, rx + auto_lay.arrow_x.to_f32(), ry + auto_lay.arrow_y.to_f32())
+        let g_out_cols: u32 = if view.layout_out_cols > 0u8 {
+            view.layout_out_cols.to_u32()
+        } else if auto_lay.out_cols > 0u8 {
+            auto_lay.out_cols.to_u32()
+        } else {
+            1u32
+        }
+        let oi: u64 = 0u64
+        while oi < auto_out_n.to_u64() {
+            let c: layout.Rect = layout.grid_cell_rect(rx + auto_lay.out_grid_x.to_f32(), ry + auto_lay.out_grid_y.to_f32(), oi.to_u32(), g_out_cols, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE, 0.0f32, 0.0f32, 0.0f32)
+            let hk: u64 = jg_draw_recipe_slot(mut ctx, th, jg_fmt_id_u64("jei.recipe.out.", oi), jg_get_recipe_slot(view.outputs, oi), jg_to_mrect(c), false, mut tip)
+            if hk != 0u64 { hovered_key = hk }
+            oi += 1u64
+        }
+        if has_out_tank {
+            let cap: i64 = if view.output_tank.capacity_mb > 0i64 { view.output_tank.capacity_mb } else { view.output_tank.amount_mb }
+            let col: u32 = if view.output_tank.color_rgba != 0u32 { view.output_tank.color_rgba } else { th.tokens.gauge_steam }
+            let lbl: str = if view.output_tank.label.len() > 0u64 { view.output_tank.label } else if is_fluid { "Fluid Out" } else { "Chem Out" }
+            kit_vanilla.mc_tank_gauge(mut ctx, th, "jei.recipe.tank.out", lbl, view.output_tank.amount_mb, cap, col, is_fluid, marrow.rect(rx + auto_lay.out_tank_x.to_f32(), ry + auto_lay.out_tank_y.to_f32(), JG_TANK_W, JG_TANK_H))
+        }
+    } else {
     match view.active_category {
         .Crafting => {
             // Upstream `CraftingRecipeCategory` (`116x54`): 3x3 at `(0,0)`, arrow `(61,19)`, out frame `(90,14)`.
@@ -3086,6 +3317,8 @@ pub fn render_recipe_modal(
         },
     }
 
+    }
+
     // Per-recipe `13x13` side buttons via `jei_side_button_rect` (0 = transfer, 1 = bookmark)
     let xfer_i: JeiRectI = jei_side_button_rect(cat_w.to_i32(), cat_h.to_i32(), JEI_RECIPE_BORDER_PADDING, 0i32)
     let fav_i: JeiRectI = jei_side_button_rect(cat_w.to_i32(), cat_h.to_i32(), JEI_RECIPE_BORDER_PADDING, 1i32)
@@ -3134,6 +3367,9 @@ pub fn render_recipe_modal(
         let shown_sub: str = ui.truncate_text(sub_text, inner_w, 1.0f32)
         let sub_r: marrow.Rect = marrow.rect(inner_x, modal_r.y + modal_r.h - border_pad - ui.FONT_LINE_H - 1.0f32, inner_w, ui.FONT_LINE_H)
         jg_draw_centered_label(mut ctx, shown_sub, sub_r, th.tokens.text_secondary, 0.0f32, jg_use_shadow(th))
+        if view.badges.len() > 0u64 {
+            jg_push_node(mut ctx, "jei.recipe.badges", marrow.UiRole.Text, sub_text, view.badges.len().to_f32(), false, true, false, sub_r)
+        }
     }
 
     jg_flush_tooltip(mut ctx, tip)
@@ -3141,6 +3377,8 @@ pub fn render_recipe_modal(
     JeiRecipeModalAction {
         modal_rect: modal_r
         selected_category
+        selected_category_hash
+        clicked_catalyst_key
         prev_clicked
         next_clicked
         close_clicked

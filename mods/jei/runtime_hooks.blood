@@ -138,10 +138,20 @@ pub struct JeiRuntimeState {
     pub next_utility_seq: u32
     /// Current gamemode cycle index (`0` survival, `1` creative, `2` adventure) for `CycleMode`.
     pub active_gamemode: u8
+    /// Data-driven `MRCP` v2 recipe category registry and bidirectional workstation catalyst index.
+    pub categories: RecipeCategoryRegistry
+    /// Per-recipe `MRCP` v2 category, XP, and slot-hint metadata aligned with `recipes.recipes`.
+    pub recipe_metas: Vec<RecipeMeta>
+    /// Flat per-ingredient `slot_idx` hint buffer referenced by `RecipeMeta.slot_hint_off`.
+    pub recipe_slot_hints: Vec<u8>
+    /// Registered dynamic `[+]` recipe-transfer handlers keyed by `screen_id`.
+    pub transfer_handlers: Vec<TransferHandlerSpec>
+    /// Canonical `xxh64("<ns>:<type>", 0)` hash of the currently selected modal category tab.
+    pub active_category_hash: u64
 }
 
-/// Creates a new `JeiRuntimeState` with empty indices, hidden modals, and the opt-in
-/// utility toolbar strictly hidden (`utility.visible == false`).
+/// Creates a new `JeiRuntimeState` with built-in recipe categories, empty indices, hidden modals,
+/// and the opt-in utility toolbar strictly hidden (`utility.visible == false`).
 pub fn JeiRuntimeState.new() -> JeiRuntimeState {
     let rm: JeiRecipeModalView = JeiRecipeModalView.new()
     rm.visible = false
@@ -194,6 +204,11 @@ pub fn JeiRuntimeState.new() -> JeiRuntimeState {
         pending_utility: Vec.new<UtilityPacket>()
         next_utility_seq: 1u32
         active_gamemode: 0u8
+        categories: RecipeCategoryRegistry.new()
+        recipe_metas: Vec.new<RecipeMeta>()
+        recipe_slot_hints: Vec.new<u8>()
+        transfer_handlers: Vec.new<TransferHandlerSpec>()
+        active_category_hash: 0u64
     }
 }
 
@@ -413,11 +428,33 @@ priv fn jh_active_recipe_id(st: JeiRuntimeState) -> Option<u32> {
     .None
 }
 
+priv fn jh_push_modal_ids(mut st: JeiRuntimeState, kind: RecipeViewKind, target_key: u64, move ids: Vec<u32>) {
+    let view: RecipeView = RecipeView {
+        kind: kind
+        target_key: target_key
+        recipe_ids: move ids
+        tab_idx: 0u32
+        page: 0u32
+    }
+    HistoryStack.push(mut st.state.history, clone_recipe_view(view))
+    st.state.recipe_tab_idx = 0u32
+    st.state.recipe_page = 0u32
+    st.state.active_modal = .Some(move view)
+}
+
 priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
     let has_view: bool = st.state.active_modal is .Some(_)
     if !has_view {
         st.recipe_modal.visible = false
+        st.active_category_hash = 0u64
         return
+    }
+    if !st.catalog.built {
+        JeiCatalog.build(mut st.catalog)
+    }
+    jh_sync_recipe_patterns_len(mut st)
+    if st.categories.dirty {
+        RecipeCategoryRegistry.build(mut st.categories)
     }
     let kind: RecipeViewKind = RecipeViewKind.Recipes
     let target_key: u64 = 0u64
@@ -434,6 +471,7 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
     let count: u64 = ids.len()
     if count == 0u64 {
         st.recipe_modal.visible = false
+        st.active_category_hash = 0u64
         return
     }
     let page: u32 = if st.state.recipe_page.to_u64() < count {
@@ -455,15 +493,17 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
         tb.push_str(target_name)
     }
 
+    let tabs: Vec<JeiCategoryTab> = collect_non_empty_category_tabs(
+        st.categories,
+        st.recipes,
+        st.recipe_metas.view_of(),
+        ids.view_of(),
+    )
     let mask: u8 = 0u8
-    let mi: u64 = 0u64
-    while mi < count {
-        let ridx: u64 = ids[mi].to_u64()
-        if ridx < st.recipes.recipes.len() {
-            let def_m: craft.RecipeDef = st.recipes.recipes[ridx]
-            mask = mask | jh_gui_cat_bit(jh_recipe_kind_to_gui_cat(def_m.kind))
-        }
-        mi += 1u64
+    let ti: u64 = 0u64
+    while ti < tabs.len() {
+        mask = mask | jh_gui_cat_bit(tabs[ti].gui_category)
+        ti += 1u64
     }
     if mask == 0u8 {
         mask = JH_ALL_CATEGORIES_MASK
@@ -477,60 +517,264 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
     st.recipe_modal.recipe_count = count.to_u32()
     st.recipe_modal.inputs.clear()
     st.recipe_modal.outputs.clear()
+    st.recipe_modal.catalysts.clear()
+    st.recipe_modal.badges.clear()
     st.recipe_modal.input_tank = JeiRecipeTank.empty()
     st.recipe_modal.output_tank = JeiRecipeTank.empty()
     st.recipe_modal.is_favorite = false
     st.recipe_modal.energy_cost = 0i64
+    st.recipe_modal.energy_cap = 0i64
     st.recipe_modal.process_ticks = 0u32
+    st.recipe_modal.experience_x1000 = 0u32
+    st.recipe_modal.active_category_hash = 0u64
+    st.recipe_modal.active_category_title = ""
+    st.recipe_modal.active_category_recipe_index = 0u32
+    st.recipe_modal.active_category_recipe_count = 0u32
+    st.recipe_modal.use_generic_layout = false
+    st.recipe_modal.layout_in_cols = 0u8
+    st.recipe_modal.layout_out_cols = 0u8
+    st.recipe_modal.tab_page = 0u32
 
     let active_ridx: u64 = ids[page.to_u64()].to_u64()
     if active_ridx < st.recipes.recipes.len() {
         let def: craft.RecipeDef = st.recipes.recipes[active_ridx]
-        st.recipe_modal.active_category = jh_recipe_kind_to_gui_cat(def.kind)
+        let meta: RecipeMeta = if active_ridx < st.recipe_metas.len() {
+            st.recipe_metas[active_ridx]
+        } else {
+            RecipeMeta.empty()
+        }
+        let canon_hash: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), active_ridx)
+        st.active_category_hash = canon_hash
+        st.recipe_modal.active_category_hash = canon_hash
         st.recipe_modal.process_ticks = def.duration_ticks
         st.recipe_modal.energy_cost = def.energy_cost
-        st.recipe_modal.transfer_enabled = def.in_len > 0u16
+        st.recipe_modal.experience_x1000 = meta.experience_x1000
         st.recipe_modal.is_favorite = match FavoriteRecipes.get(st.favorites, target_key) {
             .Some(fav_id) => fav_id == def.id
             .None => false
         }
 
+        let cat_style: CategoryLayoutStyle = .GenericAuto
+        let has_energy_bar: bool = def.energy_cost > 0i64
+        let supports_xfer: bool = def.in_len > 0u16
+        let lay_in_cols: u8 = 0u8
+        let lay_out_cols: u8 = 0u8
+        match RecipeCategoryRegistry.lookup_index(st.categories, canon_hash) {
+            .Some(cidx) => {
+                let cu: u64 = cidx.to_u64()
+                let lay: RecipeCategoryLayout = st.categories.layouts[cu]
+                cat_style = lay.style
+                has_energy_bar = lay.has_energy_bar || def.energy_cost > 0i64
+                supports_xfer = def.in_len > 0u16 && (lay.supports_transfer || lay.is_generic)
+                lay_in_cols = lay.in_cols
+                lay_out_cols = lay.out_cols
+                st.recipe_modal.active_category = lay.gui_category
+                st.recipe_modal.active_category_title = st.categories.specs[cu].title.clone()
+            }
+            .None => {
+                st.recipe_modal.active_category = jh_recipe_kind_to_gui_cat(def.kind)
+                if tabs.len() > 0u64 {
+                    let ti2: u64 = 0u64
+                    while ti2 < tabs.len() {
+                        if tabs[ti2].type_hash == canon_hash {
+                            st.recipe_modal.active_category_title = tabs[ti2].title.clone()
+                            break
+                        }
+                        ti2 += 1u64
+                    }
+                }
+            }
+        }
+        st.recipe_modal.energy_cap = if def.energy_cost > 0i64 && has_energy_bar { def.energy_cost } else { 0i64 }
+        st.recipe_modal.transfer_enabled = supports_xfer
+        st.recipe_modal.use_generic_layout = cat_style != .CraftingGrid && cat_style != .Smelting && cat_style != .Fuel
+        st.recipe_modal.layout_in_cols = lay_in_cols
+        st.recipe_modal.layout_out_cols = lay_out_cols
+
+        // Per-category recipe index and total count.
+        let cat_pos: u32 = 0u32
+        let cat_cnt: u32 = 0u32
+        let ci: u64 = 0u64
+        while ci < count {
+            let rh: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ids[ci].to_u64())
+            if rh == canon_hash {
+                if ci == page.to_u64() {
+                    cat_pos = cat_cnt
+                }
+                cat_cnt += 1u32
+            }
+            ci += 1u64
+        }
+        st.recipe_modal.active_category_recipe_index = cat_pos
+        st.recipe_modal.active_category_recipe_count = cat_cnt
+
+        // Populate workstation catalyst slots for this category.
+        let cat_keys: Vec<u64> = RecipeCategoryRegistry.catalysts_for_category(st.categories, canon_hash)
+        let ki: u64 = 0u64
+        while ki < cat_keys.len() {
+            let ck: u64 = cat_keys[ki]
+            st.recipe_modal.catalysts.push(JeiRecipeSlot {
+                key: ck
+                label: jh_item_label(st.catalog, ck)
+                count: 1i64
+                reusable: true
+                chance_bps: craft.CHANCE_FULL_BPS
+            })
+            ki += 1u64
+        }
+
+        // Collect inputs and outputs (separating fluid/chemical tanks while tracking all kinds for badges).
+        let all_ins: Vec<JeiRecipeSlot> = Vec.new<JeiRecipeSlot>()
+        let in_kinds: Vec<u8> = Vec.new<u8>()
         let in_lo: u64 = def.in_off.to_u64()
         let in_len: u64 = def.in_len.to_u64()
+        let has_in_tank: bool = false
         let ii: u64 = 0u64
         while ii < in_len && in_lo + ii < st.recipes.ingredients.len() {
             let ing: craft.Ingredient = st.recipes.ingredients[in_lo + ii]
+            let ikind: u8 = if ing.is_tag {
+                content.RES_KIND_ITEM
+            } else {
+                jei_catalog_kind(st, ing.key_or_tag)
+            }
             let lbl: str = if ing.is_tag {
                 "#tag"
             } else {
                 jh_item_label(st.catalog, ing.key_or_tag)
             }
-            st.recipe_modal.inputs.push(JeiRecipeSlot {
+            let slot_copy: JeiRecipeSlot = JeiRecipeSlot {
                 key: ing.key_or_tag
-                label: move lbl
+                label: lbl.clone()
                 count: ing.count
                 reusable: ing.reusable
                 chance_bps: craft.CHANCE_FULL_BPS
-            })
+            }
+            all_ins.push(move slot_copy)
+            in_kinds.push(ikind)
+            if ikind == content.RES_KIND_FLUID || ikind == content.RES_KIND_CHEMICAL {
+                if !has_in_tank && ing.count > 0i64 {
+                    has_in_tank = true
+                    st.recipe_modal.input_tank = JeiRecipeTank {
+                        label: move lbl
+                        amount_mb: ing.count
+                        capacity_mb: if ing.count < 1000i64 { 1000i64 } else { ing.count }
+                        color_rgba: if ikind == content.RES_KIND_CHEMICAL { 0xE879F9FFu32 } else { 0x3B82F6FFu32 }
+                    }
+                }
+            } else {
+                st.recipe_modal.inputs.push(JeiRecipeSlot {
+                    key: ing.key_or_tag
+                    label: move lbl
+                    count: ing.count
+                    reusable: ing.reusable
+                    chance_bps: craft.CHANCE_FULL_BPS
+                })
+            }
             ii += 1u64
         }
 
+        // Preserve `ShapedPattern` 3x3 slot placement in the crafting grid modal when present.
+        if cat_style == .CraftingGrid && active_ridx < st.recipe_patterns.len() {
+            if st.recipe_patterns[active_ridx] is .Some(pat) {
+                if craft.ShapedPattern.is_valid(pat) && pat.grid_w <= 3u8 && pat.grid_h <= 3u8 {
+                    let shaped_slots: Vec<JeiRecipeSlot> = Vec.with_capacity<JeiRecipeSlot>(9u64)
+                    let si: u64 = 0u64
+                    while si < 9u64 {
+                        shaped_slots.push(JeiRecipeSlot {
+                            key: 0u64
+                            label: ""
+                            count: 0i64
+                            reusable: false
+                            chance_bps: 0u16
+                        })
+                        si += 1u64
+                    }
+                    let py: u8 = 0u8
+                    while py < pat.grid_h {
+                        let px: u8 = 0u8
+                        while px < pat.grid_w {
+                            let ck: u64 = craft.ShapedPattern.cell_at(pat, px, py)
+                            if ck != craft.SHAPED_EMPTY_CELL {
+                                let dst: u64 = py.to_u64() * 3u64 + px.to_u64()
+                                let is_t: bool = craft.ShapedPattern.is_tag_at(pat, px, py)
+                                shaped_slots[dst] = JeiRecipeSlot {
+                                    key: ck
+                                    label: if is_t { "#tag" } else { jh_item_label(st.catalog, ck) }
+                                    count: 1i64
+                                    reusable: false
+                                    chance_bps: craft.CHANCE_FULL_BPS
+                                }
+                            }
+                            px += 1u8
+                        }
+                        py += 1u8
+                    }
+                    st.recipe_modal.inputs = move shaped_slots
+                }
+            }
+        }
+
+        let all_outs: Vec<JeiRecipeSlot> = Vec.new<JeiRecipeSlot>()
+        let out_kinds: Vec<u8> = Vec.new<u8>()
         let out_lo: u64 = def.out_off.to_u64()
         let out_len: u64 = def.out_len.to_u64()
+        let has_out_tank: bool = false
         let oi: u64 = 0u64
         while oi < out_len && out_lo + oi < st.recipes.outputs.len() {
             let out_s: craft.Output = st.recipes.outputs[out_lo + oi]
+            let okind: u8 = jei_catalog_kind(st, out_s.key)
             let olbl: str = jh_item_label(st.catalog, out_s.key)
-            st.recipe_modal.outputs.push(JeiRecipeSlot {
+            all_outs.push(JeiRecipeSlot {
                 key: out_s.key
-                label: move olbl
+                label: olbl.clone()
                 count: out_s.count
                 reusable: false
                 chance_bps: out_s.chance_bps
             })
+            out_kinds.push(okind)
+            if okind == content.RES_KIND_FLUID || okind == content.RES_KIND_CHEMICAL {
+                if !has_out_tank && out_s.count > 0i64 {
+                    has_out_tank = true
+                    st.recipe_modal.output_tank = JeiRecipeTank {
+                        label: move olbl
+                        amount_mb: out_s.count
+                        capacity_mb: if out_s.count < 1000i64 { 1000i64 } else { out_s.count }
+                        color_rgba: if okind == content.RES_KIND_CHEMICAL { 0x38BDF8FFu32 } else { 0x60A5FAFFu32 }
+                    }
+                }
+            } else {
+                st.recipe_modal.outputs.push(JeiRecipeSlot {
+                    key: out_s.key
+                    label: move olbl
+                    count: out_s.count
+                    reusable: false
+                    chance_bps: out_s.chance_bps
+                })
+            }
             oi += 1u64
         }
+
+        let badges: RecipeBadges = build_recipe_badges(
+            def.energy_cost,
+            def.duration_ticks,
+            meta.experience_x1000,
+            all_ins.view_of(),
+            in_kinds.view_of(),
+            all_outs.view_of(),
+            out_kinds.view_of(),
+        )
+        let badge_line: str = format_recipe_badges_line(badges)
+        st.recipe_modal.badges = clone_str_vec(badges.items.view_of())
+        if badge_line.len() > 0u64 {
+            st.recipe_modal.subtitle = move badge_line
+        } else if def.kind == craft.RecipeKind.Shapeless {
+            st.recipe_modal.subtitle = "Shapeless"
+        }
+        if target_key == 0u64 && st.recipe_modal.active_category_title.len() > 0u64 {
+            st.recipe_modal.title = st.recipe_modal.active_category_title.clone()
+        }
     }
+    st.recipe_modal.category_tabs = move tabs
     st.dag_modal.visible = false
 }
 
@@ -550,8 +794,166 @@ priv fn jh_open_uses(mut st: JeiRuntimeState, key: u64) -> bool {
     if key == 0u64 {
         return false
     }
-    if open_uses_for(mut st.state, st.recipes, st.tags, key) {
+    jh_sync_recipe_patterns_len(mut st)
+    if st.categories.dirty {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
+    let n_rec: u64 = st.recipes.recipes.len()
+    if n_rec == 0u64 {
+        return false
+    }
+    let raw_uses: Vec<u32> = Vec.new<u32>()
+    let _: u32 = craft.RecipeIndex.recipes_using(st.recipes, key, st.tags, mut raw_uses)
+    let words: u64 = (n_rec + 63u64) >> 6u64
+    let seen: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    let merged: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < raw_uses.len() {
+        let rid: u32 = raw_uses[i]
+        if rid.to_u64() < n_rec {
+            mark_seen_and_push(mut seen, mut merged, rid)
+        }
+        i += 1u64
+    }
+
+    // Dynamic workstation catalyst lookup: pressing `U` on a machine/table opens all recipes
+    // belonging to its registered catalyst categories (deduplicated against direct/tag uses).
+    let cat_indices: Vec<u32> = RecipeCategoryRegistry.categories_for_catalyst(st.categories, key)
+    if cat_indices.len() > 0u64 {
+        let ci: u64 = 0u64
+        while ci < cat_indices.len() {
+            let cu: u64 = cat_indices[ci].to_u64()
+            if cu < st.categories.layouts.len() {
+                let want_h: u64 = st.categories.layouts[cu].type_hash
+                let ri: u64 = 0u64
+                while ri < n_rec {
+                    if recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ri) == want_h {
+                        mark_seen_and_push(mut seen, mut merged, ri.to_u32())
+                    }
+                    ri += 1u64
+                }
+            }
+            ci += 1u64
+        }
+    }
+
+    if merged.len() == 0u64 {
+        return false
+    }
+    jh_push_modal_ids(mut st, .Uses, key, move merged)
+    jh_sync_recipe_modal(mut st)
+    true
+}
+
+/// Opens the `R` (Recipes) modal for canonical key `key`, returning `true` if at least one recipe exists.
+pub fn jei_open_recipes_for(mut st: JeiRuntimeState, key: u64) -> bool {
+    jh_open_recipes(mut st, key)
+}
+
+/// Opens the `U` (Uses) modal for canonical key `key`, including all recipes for any category where
+/// `key` is registered as a workstation catalyst. Returns `true` if at least one recipe exists.
+pub fn jei_open_uses_for(mut st: JeiRuntimeState, key: u64) -> bool {
+    jh_open_uses(mut st, key)
+}
+
+/// Opens the recipe modal showing every loaded recipe in the category identified by `type_hash`.
+/// Returns `false` when zero loaded recipes belong to that category.
+pub fn jei_open_category(mut st: JeiRuntimeState, type_hash: u64) -> bool {
+    if type_hash == 0u64 {
+        return false
+    }
+    jh_sync_recipe_patterns_len(mut st)
+    if st.categories.dirty {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
+    let want_h: u64 = RecipeCategoryRegistry.canonical_type_hash(st.categories, type_hash)
+    let ids: Vec<u32> = Vec.new<u32>()
+    let ri: u64 = 0u64
+    while ri < st.recipes.recipes.len() {
+        if recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ri) == want_h {
+            ids.push(ri.to_u32())
+        }
+        ri += 1u64
+    }
+    if ids.len() == 0u64 {
+        return false
+    }
+    jh_push_modal_ids(mut st, .Recipes, 0u64, move ids)
+    jh_sync_recipe_modal(mut st)
+    true
+}
+
+/// Switches the active recipe modal tab to the first matching recipe in category `type_hash`.
+/// Returns `true` when `type_hash` has at least one recipe in the active modal.
+pub fn jei_select_category_tab(mut st: JeiRuntimeState, type_hash: u64) -> bool {
+    if type_hash == 0u64 {
+        return false
+    }
+    let want_h: u64 = RecipeCategoryRegistry.canonical_type_hash(st.categories, type_hash)
+    let found_page: Option<u32> = .None
+    if st.state.active_modal is .Some(v) {
+        let ri: u64 = 0u64
+        while ri < v.recipe_ids.len() {
+            let ridx: u64 = v.recipe_ids[ri].to_u64()
+            if recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ridx) == want_h {
+                found_page = .Some(ri.to_u32())
+                break
+            }
+            ri += 1u64
+        }
+    }
+    if found_page is .Some(pg) {
+        set_recipe_page(mut st.state, pg)
         jh_sync_recipe_modal(mut st)
+        true
+    } else {
+        false
+    }
+}
+
+/// Registers a dynamic workstation catalyst link (`catalyst_key` -> `type_hash`) on `st.categories`.
+pub fn jei_register_catalyst(mut st: JeiRuntimeState, type_hash: u64, catalyst_key: u64) -> bool {
+    let ok: bool = RecipeCategoryRegistry.add_catalyst(mut st.categories, type_hash, catalyst_key)
+    if ok {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
+    ok
+}
+
+/// Registers a dynamic workstation catalyst link by canonical `"namespace:id"` strings.
+pub fn jei_register_catalyst_by_id(mut st: JeiRuntimeState, type_id: str, catalyst_id: str) -> bool {
+    let ok: bool = RecipeCategoryRegistry.add_catalyst_by_id(mut st.categories, type_id, catalyst_id)
+    if ok {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
+    ok
+}
+
+/// Registers or replaces a dynamic `[+]` recipe-transfer handler in `st.transfer_handlers`.
+pub fn jei_register_transfer_handler(mut st: JeiRuntimeState, move spec: TransferHandlerSpec) {
+    let i: u64 = 0u64
+    while i < st.transfer_handlers.len() {
+        if st.transfer_handlers[i].screen_id == spec.screen_id
+            && st.transfer_handlers[i].category_hash == spec.category_hash
+        {
+            st.transfer_handlers[i] = move spec
+            return
+        }
+        i += 1u64
+    }
+    st.transfer_handlers.push(move spec)
+}
+
+/// Queues a `net.JeiTransferC2s` packet for the currently displayed recipe in `st.recipe_modal`.
+pub fn jei_queue_transfer_for_active(mut st: JeiRuntimeState, max_transfer: bool) -> bool {
+    if jh_active_recipe_id(st) is .Some(rid) {
+        st.pending_transfer = .Some(net.JeiTransferC2s {
+            player_entity_id: st.active_player_id,
+            screen_id: st.active_screen_id,
+            screen_rev: st.active_screen_rev,
+            recipe_id: rid,
+            max_transfer: max_transfer,
+        })
         true
     } else {
         false
@@ -948,7 +1350,7 @@ pub fn jei_handle_key(
 
 /// Canonical `.ClientTick` hook polling `marrow.Host` keybind taps, Unicode character input
 /// (`input.TextEditController`), `F7` spawn overlay, `F9` chunk overlay, and `Escape` priority.
-pub fn on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
+pub fn jei_on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
     let dt_sec: f32 = marrow.Host.dt()
     let dt_ms: u32 = if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
         let clamped: f32 = if dt_sec > JH_MAX_DT_SEC { JH_MAX_DT_SEC } else { dt_sec }
@@ -1322,7 +1724,7 @@ pub fn jei_try_ghost_drop(
 /// `[+]` recipe-transfer queueing (`net.JeiTransferC2s`), cheat-mode give, and utility toolbar
 /// packet queueing (`UtilityPacket`). The opt-in utility toolbar emits strictly zero GPU
 /// instances and zero semantic `UiNode`s while `st.utility.visible` is `false`.
-pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
+pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     if ctx.owner_mod.len() == 0u64 {
         ui.set_owner_mod(mut ctx, JH_OWNER_MOD)
     }
@@ -1464,7 +1866,12 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     if rec_act.close_clicked {
         close_active_modal(mut st)
     } else if st.recipe_modal.visible {
-        if rec_act.selected_category is .Some(cat) {
+        if rec_act.clicked_catalyst_key != 0u64 {
+            let _: bool = jh_open_uses(mut st, rec_act.clicked_catalyst_key)
+        }
+        if rec_act.selected_category_hash is .Some(sel_hash) {
+            let _: bool = jei_select_category_tab(mut st, sel_hash)
+        } else if rec_act.selected_category is .Some(cat) {
             let found_page: Option<u32> = .None
             if st.state.active_modal is .Some(v) {
                 let ri: u64 = 0u64
@@ -1555,7 +1962,7 @@ pub fn on_hud_2d_with_host(
     mut ctx: ui.UiContext,
 ) needs { marrow.Host, marrow.Ui } {
     st.last_now_ms = marrow.Host.time_ns() / 1_000_000u64
-    on_hud_2d(mut st, mut ctx)
+    jei_on_hud_2d(mut st, mut ctx)
     if st.state.hovered_key == 0u64 {
         if marrow.Ui.hovered_ingredient() is .Some(iv) {
             let h: u64 = content.canonical_parse_hash(iv.id)
@@ -1663,12 +2070,99 @@ priv fn jh_transfer_invalid(rev: u32) -> storage.TransferResult {
     }
 }
 
-/// Executes a `net.JeiTransferC2s` request atomically against `session` by delegating
-/// directly to `storage.apply_jei_recipe_transfer`.
+priv fn jh_transfer_status(status: storage.TransferStatus, rev: u32) -> storage.TransferResult {
+    storage.TransferResult {
+        status: status,
+        changed: false,
+        craft_count: 0u32,
+        dirty_count: 0u32,
+        missing_index: -1i32,
+        new_rev: rev,
+    }
+}
+
+priv fn jh_resolve_tag_representative(st: JeiRuntimeState, key: u64, is_tag: bool) -> u64 {
+    if !is_tag {
+        return key
+    }
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(st.tags, key)
+    if lo < hi {
+        craft.TagStore.member_at(st.tags, lo)
+    } else {
+        key
+    }
+}
+
+priv fn jh_apply_pattern_grid_transfer(
+    st: JeiRuntimeState,
+    mut session: storage.ContainerSession,
+    rev: u32,
+    required: [(u64, i32, bool)],
+    grid_slots: [u16],
+) -> storage.TransferResult {
+    if rev != session.screen_rev {
+        return jh_transfer_status(storage.TransferStatus.StaleRevision, session.screen_rev)
+    }
+    let n: u64 = grid_slots.len()
+    let scount: u64 = session.defs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tid: u16 = grid_slots[i]
+        let tu: u64 = tid.to_u64()
+        if tu >= scount || session.defs[tu].kind != storage.SlotKind.GhostFilter {
+            return jh_transfer_status(storage.TransferStatus.InvalidTarget, session.screen_rev)
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if grid_slots[j] == tid {
+                return jh_transfer_status(storage.TransferStatus.InvalidTarget, session.screen_rev)
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let dirty_count: u32 = 0u32
+    i = 0u64
+    while i < n {
+        let tid: u16 = grid_slots[i]
+        let (rk, rc, is_t): (u64, i32, bool) = required[i]
+        let desired: storage.SlotStack = if rc > 0i32 && rk != 0u64 {
+            let resolved: u64 = jh_resolve_tag_representative(st, rk, is_t)
+            let cap: i32 = if rc > 64i32 { rc } else { 64i32 }
+            storage.SlotStack.new(resolved, rc, cap, 0u32)
+        } else {
+            storage.SlotStack.empty()
+        }
+        let prev: storage.SlotStack = storage.ContainerSession.get_slot(session, tid)
+        if prev != desired {
+            let _: bool = storage.ContainerSession.set_slot(mut session, tid, desired)
+            session.dirty_slots.push(tid)
+            dirty_count += 1u32
+        }
+        i += 1u64
+    }
+    if dirty_count == 0u32 {
+        return jh_transfer_status(storage.TransferStatus.NoChange, session.screen_rev)
+    }
+    session.screen_rev = session.screen_rev + 1u32
+    storage.TransferResult {
+        status: storage.TransferStatus.Ok,
+        changed: true,
+        craft_count: 1u32,
+        dirty_count: dirty_count,
+        missing_index: -1i32,
+        new_rev: session.screen_rev,
+    }
+}
+
+/// Executes a `net.JeiTransferC2s` request atomically against `session` for crafting grids,
+/// machine input grids, and virtual `GhostFilter` pattern grids.
 ///
-/// Preserves `ShapedPattern` `3x3`/`2x2` slot layout when present in `st.recipe_patterns`;
-/// otherwise maps ingredients sequentially across `grid_slots`. Any missing ingredient,
-/// stale revision, full inventory, or out-of-reach check leaves `session` untouched.
+/// Preserves `ShapedPattern` `3x3`/`2x2` slot layout when present in `st.recipe_patterns` and
+/// `MrcpIngredient.slot_idx` machine-slot hints from `MRC2` when present. Real-item grids
+/// delegate directly to `storage.apply_jei_recipe_transfer` (skipping fluid/chemical entries on
+/// item-only slots), while all-`GhostFilter` pattern grids populate zero-mass template stacks
+/// without modifying player inventory. Any failure leaves `session` untouched.
 pub fn jei_apply_transfer_to_session(
     st: JeiRuntimeState,
     mut session: storage.ContainerSession,
@@ -1677,14 +2171,7 @@ pub fn jei_apply_transfer_to_session(
     can_reach: bool,
 ) -> storage.TransferResult {
     if !can_reach {
-        return storage.TransferResult {
-            status: storage.TransferStatus.OutOfReach,
-            changed: false,
-            craft_count: 0u32,
-            dirty_count: 0u32,
-            missing_index: -1i32,
-            new_rev: session.screen_rev,
-        }
+        return jh_transfer_status(storage.TransferStatus.OutOfReach, session.screen_rev)
     }
     if pkt.screen_id != session.screen_id {
         return jh_transfer_invalid(session.screen_rev)
@@ -1696,6 +2183,19 @@ pub fn jei_apply_transfer_to_session(
     let .Some(ridx) = jh_find_recipe_index(st.recipes, pkt.recipe_id) else {
         return jh_transfer_invalid(session.screen_rev)
     }
+
+    // Detect virtual `GhostFilter` pattern grids (for example RS2 Pattern Grid).
+    let ghost_count: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < glen {
+        let tu: u64 = grid_slots[gi].to_u64()
+        if tu < session.defs.len() && session.defs[tu].kind == storage.SlotKind.GhostFilter {
+            ghost_count += 1u64
+        }
+        gi += 1u64
+    }
+    let is_pattern_grid: bool = ghost_count == glen
+
     let def: craft.RecipeDef = st.recipes.recipes[ridx]
     let required: Vec<(u64, i32, bool)> = Vec.filled<(u64, i32, bool)>(glen, (0u64, 0i32, false))
 
@@ -1742,18 +2242,61 @@ pub fn jei_apply_transfer_to_session(
     if !has_pat {
         let in_len: u64 = def.in_len.to_u64()
         let in_lo: u64 = def.in_off.to_u64()
-        if in_len == 0u64 || in_len > glen || in_lo + in_len > st.recipes.ingredients.len() {
+        if in_len == 0u64 || in_lo + in_len > st.recipes.ingredients.len() {
             return jh_transfer_invalid(session.screen_rev)
         }
+        let hint_off: u64 = 0u64
+        let hint_len: u64 = 0u64
+        if ridx < st.recipe_metas.len() {
+            hint_off = st.recipe_metas[ridx].slot_hint_off.to_u64()
+            hint_len = st.recipe_metas[ridx].slot_hint_len.to_u64()
+        }
+        let placed: u64 = 0u64
         let ii: u64 = 0u64
         while ii < in_len {
             let ing: craft.Ingredient = st.recipes.ingredients[in_lo + ii]
             if ing.count <= 0i64 || ing.count > 2_147_483_647i64 {
                 return jh_transfer_invalid(session.screen_rev)
             }
-            required[ii] = (ing.key_or_tag, ing.count.to_i32(), ing.is_tag)
+            let ikind: u8 = if ing.is_tag {
+                content.RES_KIND_ITEM
+            } else {
+                jei_catalog_kind(st, ing.key_or_tag)
+            }
+            let is_non_item: bool = ikind == content.RES_KIND_FLUID || ikind == content.RES_KIND_CHEMICAL
+            if is_pattern_grid || !is_non_item {
+                let target_i: u64 = glen
+                if ii < hint_len && hint_off + ii < st.recipe_slot_hints.len() {
+                    let hslot: u8 = st.recipe_slot_hints[hint_off + ii]
+                    if hslot != craft.MRCP_SLOT_ANY && hslot.to_u64() < glen && required[hslot.to_u64()].1 == 0i32 {
+                        target_i = hslot.to_u64()
+                    }
+                }
+                if target_i == glen {
+                    let scan: u64 = 0u64
+                    while scan < glen {
+                        if required[scan].1 == 0i32 {
+                            target_i = scan
+                            break
+                        }
+                        scan += 1u64
+                    }
+                }
+                if target_i >= glen {
+                    return jh_transfer_invalid(session.screen_rev)
+                }
+                required[target_i] = (ing.key_or_tag, ing.count.to_i32(), ing.is_tag)
+                placed += 1u64
+            }
             ii += 1u64
         }
+        if placed == 0u64 {
+            return jh_transfer_invalid(session.screen_rev)
+        }
+    }
+
+    if is_pattern_grid {
+        return jh_apply_pattern_grid_transfer(st, mut session, pkt.screen_rev, required.view_of(), grid_slots)
     }
 
     storage.apply_jei_recipe_transfer(
@@ -1764,6 +2307,42 @@ pub fn jei_apply_transfer_to_session(
         pkt.max_transfer,
         can_reach,
     )
+}
+
+/// Dispatches `pkt` against `session` using the matching `TransferHandlerSpec` registered in
+/// `st.transfer_handlers` (preferring an exact `(screen_id, category_hash)` match before falling
+/// back to a wildcard `category_hash == 0` handler for `pkt.screen_id`).
+pub fn jei_apply_registered_transfer(
+    st: JeiRuntimeState,
+    mut session: storage.ContainerSession,
+    pkt: net.JeiTransferC2s,
+    can_reach: bool,
+) -> storage.TransferResult {
+    let .Some(ridx) = jh_find_recipe_index(st.recipes, pkt.recipe_id) else {
+        return jh_transfer_invalid(session.screen_rev)
+    }
+    let rec_cat: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ridx)
+    let wildcard_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < st.transfer_handlers.len() {
+        if st.transfer_handlers[i].screen_id == pkt.screen_id {
+            let hcat: u64 = st.transfer_handlers[i].category_hash
+            if hcat == 0u64 {
+                if wildcard_idx is .None {
+                    wildcard_idx = .Some(i)
+                }
+            } else if RecipeCategoryRegistry.canonical_type_hash(st.categories, hcat) == rec_cat {
+                let slots_copy: Vec<u16> = st.transfer_handlers[i].grid_slots.clone()
+                return jei_apply_transfer_to_session(st, mut session, pkt, slots_copy.view_of(), can_reach)
+            }
+        }
+        i += 1u64
+    }
+    if wildcard_idx is .Some(wi) {
+        let slots_copy: Vec<u16> = st.transfer_handlers[wi].grid_slots.clone()
+        return jei_apply_transfer_to_session(st, mut session, pkt, slots_copy.view_of(), can_reach)
+    }
+    jh_transfer_invalid(session.screen_rev)
 }
 
 /// Decodes a raw `PKT_JEI_TRANSFER_C2S` payload via `net.decode_jei_transfer_c2s` and
@@ -1832,7 +2411,7 @@ pub struct JeiNetAuth {
 /// `GHOST_SET_CHANNEL`, `UTILITY_CHANNEL`), validates reach and OP permissions via
 /// `UtilityPacket.validate`, executes `GiveItem` via `marrow.World.player_inv_transfer`,
 /// and returns `(transfer_result, authorized_utility_action)`.
-pub fn on_net_c2s(
+pub fn jei_on_net_c2s(
     st: JeiRuntimeState,
     mut session: storage.ContainerSession,
     grid_slots: [u16],
@@ -1936,7 +2515,7 @@ priv fn jh_submit_overlay_lines(
 /// and `F9` chunk-boundary grid lines via `marrow.Gpu.line_draw`.
 ///
 /// Emits zero GPU calls and returns `0` when both overlays are off.
-pub fn on_world_render_instanced(
+pub fn jei_on_world_render_instanced(
     st: JeiRuntimeState,
 ) -> u32 needs { marrow.Host, marrow.World, marrow.Gpu } {
     if !st.spawn_overlay && st.chunk_overlay == ChunkOverlayMode.Off {
@@ -2049,13 +2628,13 @@ pub fn jei_load_profile(mut st: JeiRuntimeState, raw: [u8]) fails { save.SaveErr
 }
 
 /// Canonical `.WorldSave` hook writing `jei_save_profile(st)` under `save.world_save_schema_hash("jei")`.
-pub fn on_world_save(st: JeiRuntimeState) -> bool needs { marrow.World } {
+pub fn jei_on_world_save(st: JeiRuntimeState) -> bool needs { marrow.World } {
     let blob: Vec<u8> = jei_save_profile(st)
     marrow.World.save_blob(save.world_save_schema_hash(JH_OWNER_MOD), blob.view_of())
 }
 
 /// Canonical `.WorldLoad` hook restoring `st` from `marrow.World.load_blob` if present and valid.
-pub fn on_world_load(mut st: JeiRuntimeState) -> bool needs { marrow.World } {
+pub fn jei_on_world_load(mut st: JeiRuntimeState) -> bool needs { marrow.World } {
     let key: u64 = save.world_save_schema_hash(JH_OWNER_MOD)
     let probe: [u8; 0] = []
     let needed: i64 = marrow.World.load_blob(key, mut probe)
@@ -2135,6 +2714,18 @@ priv fn jh_sync_recipe_patterns_len(mut st: JeiRuntimeState) {
     let want: u64 = st.recipes.recipes.len()
     while st.recipe_patterns.len() < want {
         st.recipe_patterns.push(.None)
+    }
+    while st.recipe_metas.len() < want {
+        let idx: u64 = st.recipe_metas.len()
+        let def: craft.RecipeDef = st.recipes.recipes[idx]
+        let rtype: u8 = craft.mrcp_type_from_recipe_kind(def.kind)
+        st.recipe_metas.push(RecipeMeta {
+            cat_hash: resolve_recipe_type_hash(0u64, rtype, def.machine_type, def.kind)
+            recipe_type: rtype
+            experience_x1000: 0u32
+            slot_hint_off: 0u32
+            slot_hint_len: 0u16
+        })
     }
 }
 
@@ -2268,6 +2859,7 @@ pub fn jei_merge_recipe_index(
         }
         i += 1u64
     }
+    jh_sync_recipe_patterns_len(mut st)
     added
 }
 
@@ -2280,6 +2872,9 @@ pub fn jei_rebuild_catalog(mut st: JeiRuntimeState) {
     craft.TagStore.build(mut st.tags)
     craft.RecipeIndex.build(mut st.recipes)
     jh_sync_recipe_patterns_len(mut st)
+    if st.categories.dirty {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
     refresh_visible_rows(mut st)
 }
 
@@ -2581,21 +3176,204 @@ pub fn jei_populate_catalog_from_mcnt(mut st: JeiRuntimeState, mcnt_raw: [u8]) -
 }
 
 /// Loads and validates an `MRC2` v2 recipe graph via `craft.mrcp_load_into`, preserving
-/// every recipe's `craft.ShapedPattern` in `st.recipe_patterns` for `[+]` transfer layout.
+/// every recipe's `craft.ShapedPattern`, category hash, XP metadata, and per-ingredient
+/// `slot_idx` hints, and auto-registering generic fallback categories for any unknown `cat_hash`.
 pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, craft.MrcpError> {
+    if !st.catalog.built {
+        JeiCatalog.build(mut st.catalog)
+    }
     jh_sync_recipe_patterns_len(mut st)
     let view: craft.MrcpView = match craft.mrcp_load_into(mrcp_raw, mut st.recipes) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
+    let _: u32 = RecipeCategoryRegistry.register_from_mrcp(
+        mut st.categories,
+        view,
+        mrcp_raw,
+        st.catalog,
+        st.catalog_keys.view_of(),
+    )
     let cnt: u32 = craft.MrcpView.recipe_count(view)
     let ri: u32 = 0u32
     while ri < cnt {
         st.recipe_patterns.push(craft.MrcpView.recipe_pattern(view, mrcp_raw, ri))
+        if craft.MrcpView.recipe_at(view, mrcp_raw, ri) is .Some(rec) {
+            let hint_off: u32 = st.recipe_slot_hints.len().to_u32()
+            let ii: u32 = 0u32
+            while ii < rec.in_len.to_u32() {
+                let sidx: u8 = match craft.MrcpView.ingredient_at(view, mrcp_raw, rec.in_off + ii) {
+                    .Some(ing) => ing.slot_idx
+                    .None => craft.MRCP_SLOT_ANY
+                }
+                st.recipe_slot_hints.push(sidx)
+                ii += 1u32
+            }
+            let th: u64 = resolve_recipe_type_hash(rec.cat_hash, rec.recipe_type, rec.machine_type, rec.kind)
+            st.recipe_metas.push(RecipeMeta {
+                cat_hash: RecipeCategoryRegistry.canonical_type_hash(st.categories, th)
+                recipe_type: rec.recipe_type
+                experience_x1000: rec.experience_x1000
+                slot_hint_off: hint_off
+                slot_hint_len: rec.in_len
+            })
+        } else {
+            st.recipe_metas.push(RecipeMeta.empty())
+        }
         ri += 1u32
     }
     st.mrcp_raw = jh_copy_bytes(mrcp_raw)
     .Ok(cnt)
+}
+
+priv fn jh_dp_exp_to_x1000(exp_bits: u32) -> u32 {
+    if exp_bits == 0u32 {
+        return 0u32
+    }
+    let f: f32 = std.f32.from_bits(exp_bits)
+    if !std.f32.is_finite(f) || !(f > 0.0f32) {
+        return 0u32
+    }
+    let scaled: f32 = f * 1000.0f32 + 0.5f32
+    if scaled >= 4_000_000_000.0f32 {
+        4_000_000_000u32
+    } else {
+        scaled.to_u32()
+    }
+}
+
+priv fn jh_dp_kind_to_mrcp(dp_kind: u8) -> (u8, craft.RecipeKind, u32) {
+    if dp_kind == 0u8 { (craft.MRCP_TYPE_SHAPED, craft.RecipeKind.Shaped, craft.MRCP_MACHINE_CRAFTING) }
+    else if dp_kind == 1u8 { (craft.MRCP_TYPE_SHAPELESS, craft.RecipeKind.Shapeless, craft.MRCP_MACHINE_CRAFTING) }
+    else if dp_kind == 2u8 { (craft.MRCP_TYPE_SMELTING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_FURNACE) }
+    else if dp_kind == 3u8 { (craft.MRCP_TYPE_BLASTING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_BLAST_FURNACE) }
+    else if dp_kind == 4u8 { (craft.MRCP_TYPE_SMOKING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_SMOKER) }
+    else if dp_kind == 5u8 { (craft.MRCP_TYPE_CAMPFIRE, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_CAMPFIRE) }
+    else if dp_kind == 6u8 { (craft.MRCP_TYPE_STONECUTTING, craft.RecipeKind.Custom, craft.MRCP_MACHINE_STONECUTTER) }
+    else if dp_kind == 7u8 || dp_kind == 8u8 { (craft.MRCP_TYPE_SMITHING, craft.RecipeKind.Smithing, craft.MRCP_MACHINE_SMITHING) }
+    else { (craft.MRCP_TYPE_PROCESSING, craft.RecipeKind.Processing, craft.MRCP_MACHINE_PROCESSING) }
+}
+
+/// Validates and loads a `datapack` 64-byte-header `MRC2` recipe graph into `st.recipes`,
+/// preserving every recipe's `type_hash`, XP, chance, shaped pattern, and slot hints, and
+/// auto-generating generic fallback categories for any unknown `type_hash`.
+///
+/// Returns the number of recipes loaded (`0` on invalid input).
+pub fn jei_load_datapack_mrcp2(mut st: JeiRuntimeState, raw: [u8]) -> u32 {
+    if !datapack.verify_mrcp2(raw) {
+        return 0u32
+    }
+    jh_sync_recipe_patterns_len(mut st)
+    let _: u32 = RecipeCategoryRegistry.register_from_datapack_mrcp2(mut st.categories, raw)
+    let cnt: u32 = datapack.mrcp2_recipe_count(raw)
+    let base_id: u32 = st.recipes.recipes.len().to_u32() + 1u32
+    let loaded: u32 = 0u32
+    let ins: Vec<craft.Ingredient> = Vec.new<craft.Ingredient>()
+    let outs: Vec<craft.Output> = Vec.new<craft.Output>()
+    let ri: u32 = 0u32
+    while ri < cnt {
+        if datapack.mrcp2_recipe_at(raw, ri) is .Some(rec) {
+            ins.clear()
+            outs.clear()
+            let hint_off: u32 = st.recipe_slot_hints.len().to_u32()
+            let si: u32 = 0u32
+            while si < rec.in_len.to_u32() {
+                if datapack.mrcp2_slot_at(raw, rec.in_off + si) is .Some(sl) {
+                    if sl.atom_len > 0u16 {
+                        if datapack.mrcp2_atom_at(raw, sl.atom_off) is .Some(atom) {
+                            let is_tag: bool = atom.kind == 1u8
+                            let reusable: bool = (atom.flags & datapack.ATOM_FLAG_CATALYST) != 0u8
+                            let cnt_i: i64 = if atom.count == 0u32 { 1i64 } else { atom.count.to_i64() }
+                            ins.push(craft.Ingredient {
+                                key_or_tag: atom.id_hash
+                                is_tag: is_tag
+                                match_meta: false
+                                reusable: reusable
+                                count: cnt_i
+                            })
+                            st.recipe_slot_hints.push(sl.slot_index)
+                        }
+                    }
+                }
+                si += 1u32
+            }
+            let oi: u32 = 0u32
+            while oi < rec.out_len.to_u32() {
+                if datapack.mrcp2_output_at(raw, rec.out_off + oi) is .Some(o) {
+                    let cnt_o: i64 = if o.count == 0u32 { 1i64 } else { o.count.to_i64() }
+                    outs.push(craft.Output {
+                        key: o.id_hash
+                        count: cnt_o
+                        chance_bps: chance_q16_to_bps(o.chance_q16)
+                    })
+                }
+                oi += 1u32
+            }
+            let (rtype, rkind, mtype): (u8, craft.RecipeKind, u32) = jh_dp_kind_to_mrcp(rec.kind)
+            let rid: u32 = if base_id <= JH_U32_MAX - loaded { base_id + loaded } else { JH_U32_MAX }
+            let _: u32 = craft.RecipeIndex.add_recipe(
+                mut st.recipes,
+                rid,
+                rkind,
+                mtype,
+                rec.duration_ticks,
+                rec.energy_cost.to_i64(),
+                0i16,
+                ins.view_of(),
+                outs.view_of(),
+                "",
+            )
+            let pat_opt: Option<craft.ShapedPattern> = .None
+            if rec.shaped_idx != datapack.NO_SHAPED_PATTERN {
+                if datapack.mrcp2_shaped_at(raw, rec.shaped_idx) is .Some(sp) {
+                    let cells: [u64; 9] = [0u64; 9]
+                    let tag_mask: u16 = 0u16
+                    let py: u8 = 0u8
+                    while py < sp.grid_h && py < 3u8 {
+                        let px: u8 = 0u8
+                        while px < sp.grid_w && px < 3u8 {
+                            let sref: u32 = datapack.ShapedPattern.slot_at(sp, py, px)
+                            if sref != datapack.SHAPED_EMPTY_SLOT && sref.to_u64() < ins.len() {
+                                let ci: u64 = py.to_u64() * sp.grid_w.to_u64() + px.to_u64()
+                                if ci < 9u64 {
+                                    cells[ci] = ins[sref.to_u64()].key_or_tag
+                                    if ins[sref.to_u64()].is_tag {
+                                        tag_mask = tag_mask | (1u16 << ci.to_u16())
+                                    }
+                                }
+                            }
+                            px += 1u8
+                        }
+                        py += 1u8
+                    }
+                    let cp: craft.ShapedPattern = craft.ShapedPattern {
+                        grid_w: sp.grid_w
+                        grid_h: sp.grid_h
+                        allow_mirror: true
+                        is_tag_mask: tag_mask
+                        cells: cells
+                    }
+                    if craft.ShapedPattern.is_valid(cp) {
+                        pat_opt = .Some(cp)
+                    }
+                }
+            }
+            st.recipe_patterns.push(pat_opt)
+            let th: u64 = resolve_datapack_type_hash(rec.type_hash, rec.kind)
+            st.recipe_metas.push(RecipeMeta {
+                cat_hash: RecipeCategoryRegistry.canonical_type_hash(st.categories, th)
+                recipe_type: rtype
+                experience_x1000: jh_dp_exp_to_x1000(rec.exp_bits)
+                slot_hint_off: hint_off
+                slot_hint_len: ins.len().to_u16()
+            })
+            loaded += 1u32
+        }
+        ri += 1u32
+    }
+    craft.RecipeIndex.build(mut st.recipes)
+    st.mrcp_raw = jh_copy_bytes(raw)
+    loaded
 }
 
 /// Attaches readable `tag_names` to matching `st.catalog` entries using `st.tags` (and
@@ -2765,6 +3543,8 @@ pub fn jei_load_from_clot(
     if s11.len() > 0u64 {
         if jei_load_mrcp(mut st, s11) is .Ok(rc) {
             recipes_added = rc
+        } else if datapack.verify_mrcp2(s11) {
+            recipes_added = jei_load_datapack_mrcp2(mut st, s11)
         }
     }
     if tag_names.len() > 0u64 && st.mtag_raw.len() > 0u64 {
@@ -2806,7 +3586,7 @@ priv fn jh_data_localize_key(key: str) -> Option<str> needs { marrow.Data } {
 /// Canonical `.Init` hook populating `st` from mounted `marrow.Data` binary subtables
 /// (`MLC2`/`MLOC`, `MCNT`, `MTAG`, `MRC2`) keyed strictly by `content.CanonicalKey`,
 /// falling back to `marrow.Data.localize` when a key is not present in `MLOC2`.
-pub fn on_init(mut st: JeiRuntimeState) needs { marrow.Data } {
+pub fn jei_on_init(mut st: JeiRuntimeState) needs { marrow.Data } {
     let mloc_buf: Vec<u8> = jh_read_subtable(text.MLOC2_MAGIC)
     if mloc_buf.len() == 0u64 {
         mloc_buf = jh_read_subtable(datapack.MLOC2_MAGIC)
@@ -2858,7 +3638,11 @@ pub fn on_init(mut st: JeiRuntimeState) needs { marrow.Data } {
 
     let mrcp_buf: Vec<u8> = jh_read_subtable(craft.MRCP_MAGIC)
     if mrcp_buf.len() > 0u64 {
-        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, mrcp_buf.view_of())
+        if jei_load_mrcp(mut st, mrcp_buf.view_of()) is .Err(_) {
+            if datapack.verify_mrcp2(mrcp_buf.view_of()) {
+                let _: u32 = jei_load_datapack_mrcp2(mut st, mrcp_buf.view_of())
+            }
+        }
     }
 
     jei_rebuild_catalog(mut st)
