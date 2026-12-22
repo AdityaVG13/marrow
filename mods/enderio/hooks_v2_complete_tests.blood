@@ -1185,3 +1185,217 @@ test "hv2_manifest_combat_damage_mask_matches_eio_bmod_hooks" {
         i += 1u64
     }
 }
+
+priv fn hv2_read_save_blob(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<Vec<u8>>>(
+        sim,
+        |mut s: marrow.SimState| -> Option<Vec<u8>> {
+            if s.save_blobs.get_view(key) is .Some(v) {
+                let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                let i: u64 = 0u64
+                while i < v.len() {
+                    out.push(v[i])
+                    i += 1u64
+                }
+                .Some(move out)
+            } else {
+                .None
+            }
+        },
+    )
+}
+
+priv fn hv2_bytes_eq(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.bytes.eq(a, b)
+}
+
+priv fn hv2_sample_pending_blob() -> Vec<u8> {
+    let list: Vec<EhkPendingReclaim> = Vec.new<EhkPendingReclaim>()
+    ehk_pending_add(mut list, EhkPendingReclaim {
+        key: marrow.port_endpoint_key(0i32, 4i32, 64i32, 4i32, FACE_EAST, marrow.PORT_DOMAIN_ITEM),
+        resource_hash: content.id_hash_full("minecraft:cobblestone"),
+        meta_id: 0u32,
+        is_own: 1u8,
+        pad0: 0u8,
+        pad1: 0u16,
+        amount: 7i64,
+    })
+    ehk_encode_pending_reclaim(list.view_of())
+}
+
+test "hv2_pre_hydration_save_and_shutdown_preserve_pending_reclaim" {
+    let wkey: u64 = ehk_world_blob_key()
+    let pkey: u64 = EIO_SAVE_KEY_PENDING_RECLAIM
+    let pend_orig: Vec<u8> = hv2_sample_pending_blob()
+    assert pend_orig.len() > 4u64
+
+    // Build a valid persisted world blob containing a machine and creative power block.
+    let s0: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s0)
+    marrow.sim_set_active_mod_slot(s0, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s0) } { on_init() }
+    assert hv2_place(s0, 1i32, 64i32, 1i32, "enderio:creative_power")
+    assert hv2_place(s0, 2i32, 64i32, 1i32, "enderio:alloy_smelter")
+    provide { marrow.SimHostV2(s0) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    let .Some(world_orig) = hv2_read_save_blob(s0, wkey) else { assert false; return }
+
+    // 1. Fresh on_init box calling on_world_save() before on_world_load() preserves both blobs.
+    let s1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s1)
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s1) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, world_orig.view_of())
+        assert marrow.Save.save_blob(pkey, pend_orig.view_of())
+        assert on_world_save()
+    }
+    let .Some(w1) = hv2_read_save_blob(s1, wkey) else { assert false; return }
+    let .Some(p1) = hv2_read_save_blob(s1, pkey) else { assert false; return }
+    assert hv2_bytes_eq(world_orig.view_of(), w1.view_of())
+    assert hv2_bytes_eq(pend_orig.view_of(), p1.view_of())
+    provide { marrow.SimHostV2(s1) } { on_shutdown() }
+    let .Some(w1_end) = hv2_read_save_blob(s1, wkey) else { assert false; return }
+    let .Some(p1_end) = hv2_read_save_blob(s1, pkey) else { assert false; return }
+    assert hv2_bytes_eq(world_orig.view_of(), w1_end.view_of())
+    assert hv2_bytes_eq(pend_orig.view_of(), p1_end.view_of())
+
+    // 2. Fresh on_init box calling on_shutdown() directly (without save or load) preserves both blobs,
+    // and a subsequent on_world_load() restores the pending reclaim record intact.
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    marrow.sim_set_active_mod_slot(s2, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s2) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, world_orig.view_of())
+        assert marrow.Save.save_blob(pkey, pend_orig.view_of())
+        on_shutdown()
+    }
+    let .Some(w2) = hv2_read_save_blob(s2, wkey) else { assert false; return }
+    let .Some(p2) = hv2_read_save_blob(s2, pkey) else { assert false; return }
+    assert hv2_bytes_eq(world_orig.view_of(), w2.view_of())
+    assert hv2_bytes_eq(pend_orig.view_of(), p2.view_of())
+    provide { marrow.SimHostV2(s2) } {
+        assert on_world_load()
+    }
+    let h2: u64 = hv2_read_box_handle(s2)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.pending_reclaim.len() == 1u64
+            assert bv.pending_reclaim[0u64].amount == 7i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s2) } { on_shutdown() }
+
+    // 3. StackHandle -> SlotStack derives meta_id strictly from aux_val when aux_val is 0.
+    let raw_hash: u64 = 0x1234_5678_9ABC_DEF1u64
+    let plain_slot: storage.SlotStack = ehk_stack_handle_to_slot(marrow.StackHandle {
+        key: resource.key_from_bits(raw_hash),
+        amount: 12i64,
+        aux_val: 0u64,
+    })
+    assert plain_slot.item_hash == raw_hash && plain_slot.count == 12i32 && plain_slot.meta_id == 0u32
+    let meta_slot: storage.SlotStack = ehk_stack_handle_to_slot(marrow.StackHandle {
+        key: resource.key_from_bits(raw_hash),
+        amount: 3i64,
+        aux_val: 0x0000_0005_0000_002Au64,
+    })
+    assert meta_slot.item_hash == raw_hash && meta_slot.count == 3i32 && meta_slot.meta_id == 42u32
+}
+
+test "hv2_failed_load_blocks_placement_and_save_until_reload_succeeds" {
+    let wkey: u64 = ehk_world_blob_key()
+    let pkey: u64 = EIO_SAVE_KEY_PENDING_RECLAIM
+    let pend_orig: Vec<u8> = hv2_sample_pending_blob()
+    let bad_blob: [u8; 8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+    // Seed a known-good persisted world blob.
+    let s0: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s0)
+    marrow.sim_set_active_mod_slot(s0, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s0) } { on_init() }
+    assert hv2_place(s0, 5i32, 64i32, 5i32, "enderio:alloy_smelter")
+    provide { marrow.SimHostV2(s0) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    let .Some(good_blob) = hv2_read_save_blob(s0, wkey) else { assert false; return }
+
+    // 1. Corrupt decode during lazy hydration on placement transitions to .Failed (not absent),
+    // refuses creative power and machine placement, and refuses save writes.
+    let s1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s1)
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s1) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, bad_blob)
+        assert marrow.Save.save_blob(pkey, pend_orig.view_of())
+    }
+    assert !hv2_place(s1, 0i32, 64i32, 0i32, "enderio:creative_power")
+    assert !hv2_place(s1, 1i32, 64i32, 0i32, "enderio:alloy_smelter")
+    let h1: u64 = hv2_read_box_handle(s1)
+    match std.hot.try_box_claim<EhkLiveBox>(h1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !bv.has_world && !bv.world_checked && bv.world_status == EhkWorldStatus.Failed
+            assert bv.creative_power.dim.len() == 0u64
+            assert !bv.live.dirty
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s1) } {
+        assert !on_world_save()
+    }
+    let .Some(w1_bad) = hv2_read_save_blob(s1, wkey) else { assert false; return }
+    let .Some(p1_bad) = hv2_read_save_blob(s1, pkey) else { assert false; return }
+    assert hv2_bytes_eq(bad_blob, w1_bad.view_of())
+    assert hv2_bytes_eq(pend_orig.view_of(), p1_bad.view_of())
+
+    // Even after restoring the valid blob on disk, .Failed blocks placement and save until
+    // on_world_load() succeeds.
+    provide { marrow.SimHostV2(s1) } {
+        assert marrow.Save.save_blob(wkey, good_blob.view_of())
+    }
+    assert !hv2_place(s1, 0i32, 64i32, 0i32, "enderio:creative_power")
+    provide { marrow.SimHostV2(s1) } {
+        assert !on_world_save()
+    }
+    let .Some(w1_still) = hv2_read_save_blob(s1, wkey) else { assert false; return }
+    assert hv2_bytes_eq(good_blob.view_of(), w1_still.view_of())
+
+    // Once on_world_load() succeeds, placement and save resume on top of the loaded world.
+    provide { marrow.SimHostV2(s1) } {
+        assert on_world_load()
+    }
+    assert hv2_place(s1, 0i32, 64i32, 0i32, "enderio:creative_power")
+    provide { marrow.SimHostV2(s1) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+
+    // 2. Direct on_world_load() failure on a corrupt blob also blocks placement and shutdown overwrite.
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    marrow.sim_set_active_mod_slot(s2, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s2) } {
+        on_init()
+        assert marrow.Save.save_blob(wkey, bad_blob)
+        assert !on_world_load()
+    }
+    assert !hv2_place(s2, 2i32, 64i32, 2i32, "enderio:creative_power")
+    provide { marrow.SimHostV2(s2) } {
+        assert !on_world_save()
+        on_shutdown()
+    }
+    let .Some(w2_bad) = hv2_read_save_blob(s2, wkey) else { assert false; return }
+    assert hv2_bytes_eq(bad_blob, w2_bad.view_of())
+}

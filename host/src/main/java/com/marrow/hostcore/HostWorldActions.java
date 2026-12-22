@@ -1151,14 +1151,22 @@ public final class HostWorldActions {
         }
     }
 
+    private enum ChunkLoadState {
+        LOADED,
+        UNLOADED,
+        UNKNOWN
+    }
+
     private static final class SpawnOutcome {
-        static final SpawnOutcome NONE_SPAWNED = new SpawnOutcome(false, false, false, null, false, 0L, 0L, 0, 0);
-        static final SpawnOutcome REJECTED_FULL = new SpawnOutcome(false, true, false, null, false, 0L, 0L, 0, 0);
-        static final SpawnOutcome REJECTED_INVALID = new SpawnOutcome(false, false, true, null, false, 0L, 0L, 0, 0);
+        static final SpawnOutcome NONE_SPAWNED = new SpawnOutcome(false, false, false, false, null, false, 0L, 0L, 0, 0);
+        static final SpawnOutcome SPAWN_REFUSED = new SpawnOutcome(false, false, false, true, null, false, 0L, 0L, 0, 0);
+        static final SpawnOutcome REJECTED_FULL = new SpawnOutcome(false, true, false, false, null, false, 0L, 0L, 0, 0);
+        static final SpawnOutcome REJECTED_INVALID = new SpawnOutcome(false, false, true, false, null, false, 0L, 0L, 0, 0);
 
         final boolean complete;
         final boolean rejectedFull;
         final boolean rejectedInvalid;
+        final boolean spawnRefused;
         final DropItemsCommand remainder;
         final boolean remainderQueued;
         final long spawnedItems;
@@ -1170,6 +1178,7 @@ public final class HostWorldActions {
                 boolean complete,
                 boolean rejectedFull,
                 boolean rejectedInvalid,
+                boolean spawnRefused,
                 DropItemsCommand remainder,
                 boolean remainderQueued,
                 long spawnedItems,
@@ -1179,6 +1188,7 @@ public final class HostWorldActions {
             this.complete = complete;
             this.rejectedFull = rejectedFull;
             this.rejectedInvalid = rejectedInvalid;
+            this.spawnRefused = spawnRefused;
             this.remainder = remainder;
             this.remainderQueued = remainderQueued;
             this.spawnedItems = spawnedItems;
@@ -1188,7 +1198,7 @@ public final class HostWorldActions {
         }
 
         static SpawnOutcome allSpawned(long spawnedItems, int spawnedEntities) {
-            return new SpawnOutcome(true, false, false, null, false, spawnedItems, 0L, spawnedEntities, 0);
+            return new SpawnOutcome(true, false, false, false, null, false, spawnedItems, 0L, spawnedEntities, 0);
         }
 
         static SpawnOutcome partial(
@@ -1198,7 +1208,7 @@ public final class HostWorldActions {
                 int spawnedEntities,
                 int unspawnedEntities) {
             return new SpawnOutcome(
-                    false, false, false, remainder, false, spawnedItems, unspawnedItems, spawnedEntities, unspawnedEntities);
+                    false, false, false, false, remainder, false, spawnedItems, unspawnedItems, spawnedEntities, unspawnedEntities);
         }
 
         static SpawnOutcome partialQueued(
@@ -1208,7 +1218,7 @@ public final class HostWorldActions {
                 int spawnedEntities,
                 int unspawnedEntities) {
             return new SpawnOutcome(
-                    false, false, false, remainder, true, spawnedItems, unspawnedItems, spawnedEntities, unspawnedEntities);
+                    false, false, false, false, remainder, true, spawnedItems, unspawnedItems, spawnedEntities, unspawnedEntities);
         }
     }
 
@@ -1377,6 +1387,14 @@ public final class HostWorldActions {
         }
 
         ServerHandles sh = ensureServerHandles(server);
+        // Preflight every command's split entity count before spawning or enqueueing any entry so
+        // an over-cap tail command rejects the whole batch atomically.
+        for (int i = 0; i < count; i++) {
+            if (exceedsDropEntityCap(sh, nonEmpty.get(i), i)) {
+                lastDropOutcome = DropOutcome.rejected(batchTotalItems, DropEnqueueResult.REJECTED_INVALID);
+                return DropEnqueueResult.REJECTED_INVALID;
+            }
+        }
         Object[] levels = new Object[count];
         boolean[] loaded = new boolean[count];
         int loadedCount = 0;
@@ -1474,7 +1492,9 @@ public final class HostWorldActions {
                     processed = count;
                     activeProgress.reset();
                     break;
-                } else if (spawnedItems == 0L && toQueue == null) {
+                } else if (spawnedItems == 0L && (toQueue == null || out.rejectedInvalid)) {
+                    toQueue = null;
+                    queuedItems = 0L;
                     immediateFailure = out.rejectedInvalid
                             ? DropEnqueueResult.REJECTED_INVALID
                             : DropEnqueueResult.FAILED_SPAWN;
@@ -1620,9 +1640,11 @@ public final class HostWorldActions {
      * dimension or chunk is still unloaded, or that partially spawn a split drop, remain queued
      * (with only the unspawned remainder kept on partial progress, including when a
      * {@link VirtualMachineError} interrupts spawning mid-command). Commands whose target dimension
-     * and chunk are loaded but spawn zero entities due to resolution or spawn failure are discarded
-     * so they cannot block the queue indefinitely. When {@code server} is {@code null}, all queued
-     * commands remain untouched.
+     * and chunk are confirmed loaded but spawn zero entities due to resolution or spawn failure, or
+     * that fail permanent validation (such as exceeding {@link #MAX_ENTITIES_PER_DROP}), are
+     * discarded so they cannot block the queue indefinitely. When no chunk-loaded probe is bound
+     * and the level refuses a valid entity spawn, the command is retained for retry rather than
+     * silently dropped. When {@code server} is {@code null}, all queued commands remain untouched.
      *
      * @return number of queued drop commands completely spawned.
      */
@@ -1671,7 +1693,10 @@ public final class HostWorldActions {
                 activeProgress.reset();
                 DropItemsCommand cmd = batch.get(i);
                 Object level = resolveServerLevel(sh, server, cmd.dim);
-                if (level == null || !isChunkLoaded(sh, level, cmd.blockX, cmd.blockZ)) {
+                ChunkLoadState chunkState = level == null
+                        ? ChunkLoadState.UNLOADED
+                        : probeChunkLoaded(sh, level, cmd.blockX, cmd.blockZ);
+                if (level == null || chunkState == ChunkLoadState.UNLOADED) {
                     if (stillPending == null) {
                         stillPending = new ArrayList<DropItemsCommand>();
                     }
@@ -1703,6 +1728,15 @@ public final class HostWorldActions {
                                         + " spawned=" + outcome.spawnedItems
                                         + " unspawned=" + outcome.unspawnedItems
                                         + "; requeuing remaining entries=" + outcome.remainder.stackCount());
+                    } else if (chunkState == ChunkLoadState.UNKNOWN && outcome.spawnRefused) {
+                        if (stillPending == null) {
+                            stillPending = new ArrayList<DropItemsCommand>();
+                        }
+                        stillPending.add(cmd);
+                        processed = i + 1;
+                        logOnceWarn("HWA_DROP_FLUSH_RETAIN_UNKNOWN",
+                                "Retained pending CMD_DROP_ITEMS after spawn refusal with unknown chunk load state dim="
+                                        + cmd.dim);
                     } else {
                         failedFlushCount.incrementAndGet();
                         processed = i + 1;
@@ -2067,7 +2101,7 @@ public final class HostWorldActions {
             }
         }
         if (noneSpawned) {
-            return SpawnOutcome.NONE_SPAWNED;
+            return SpawnOutcome.SPAWN_REFUSED;
         }
         if (partialRemainder != null) {
             return partialQueued
@@ -2108,6 +2142,32 @@ public final class HostWorldActions {
             sum = (Long.MAX_VALUE - sum < a) ? Long.MAX_VALUE : (sum + a);
         }
         return sum;
+    }
+
+    private boolean exceedsDropEntityCap(ServerHandles sh, DropItemsCommand cmd, int batchIndex) {
+        if (totalItems(cmd) <= MAX_ENTITIES_PER_DROP) {
+            return false;
+        }
+        long totalEntities = 0L;
+        for (int i = 0; i < cmd.stackCount(); i++) {
+            DropStack entry = cmd.stack(i);
+            long amount = entry.amount;
+            int probeCount = (int) Math.min(amount, DEFAULT_MAX_STACK_SIZE);
+            Object first = resolveStackSafe(entry.keyBits, entry.id28, probeCount, entry.metaId);
+            if (first == null) {
+                continue;
+            }
+            int maxStack = readMaxStackSize(sh, first);
+            long needed = (amount + (long) maxStack - 1L) / (long) maxStack;
+            if (needed > MAX_ENTITIES_PER_DROP || totalEntities > MAX_ENTITIES_PER_DROP - needed) {
+                diag.warn("HWA_DROP_ENTITY_CAP",
+                        "Rejected CMD_DROP_ITEMS batch entry index=" + batchIndex
+                                + ": split requires > " + MAX_ENTITIES_PER_DROP + " entities");
+                return true;
+            }
+            totalEntities += needed;
+        }
+        return false;
     }
 
     private static DropItemsCommand buildRemainderCommand(DropItemsCommand cmd, long[] failedByEntry) {
@@ -2793,13 +2853,15 @@ public final class HostWorldActions {
     }
 
     /**
-     * Checks whether the chunk containing {@code (blockX, blockZ)} is currently loaded on
-     * {@code level} without triggering chunk loading or generation. Fails open ({@code true})
-     * when no optional chunk-query symbol is bound in the active {@link SymbolTable}.
+     * Probes whether the chunk containing {@code (blockX, blockZ)} is currently loaded on
+     * {@code level} without triggering chunk loading or generation. Fails closed
+     * ({@link ChunkLoadState#UNLOADED}) when a bound probe returns a null chunk source (without a
+     * fallback {@code hasChunk} handle) or throws. Returns {@link ChunkLoadState#UNKNOWN} when no
+     * optional chunk-query symbol is bound in the active {@link SymbolTable}.
      */
-    private boolean isChunkLoaded(ServerHandles sh, Object level, int blockX, int blockZ) {
+    private ChunkLoadState probeChunkLoaded(ServerHandles sh, Object level, int blockX, int blockZ) {
         if (sh == null || level == null) {
-            return false;
+            return ChunkLoadState.UNLOADED;
         }
         int cx = blockX >> 4;
         int cz = blockZ >> 4;
@@ -2809,24 +2871,39 @@ public final class HostWorldActions {
                 Object cs = sh.levelGetChunkSource.invoke(level);
                 if (cs != null) {
                     if (sh.chunkSourceGetChunkNow != null) {
-                        return sh.chunkSourceGetChunkNow.invoke(cs, cx, cz) != null;
+                        return sh.chunkSourceGetChunkNow.invoke(cs, cx, cz) != null
+                                ? ChunkLoadState.LOADED
+                                : ChunkLoadState.UNLOADED;
                     }
-                    return (boolean) sh.chunkSourceHasChunk.invoke(cs, cx, cz);
+                    return (boolean) sh.chunkSourceHasChunk.invoke(cs, cx, cz)
+                            ? ChunkLoadState.LOADED
+                            : ChunkLoadState.UNLOADED;
+                }
+                if (sh.levelHasChunk == null) {
+                    return ChunkLoadState.UNLOADED;
                 }
             } catch (Throwable t) {
                 recordThrowable("HWA_DROP_CHUNK_ERR", "isChunkLoaded.chunkSource", t);
-                return true;
+                return ChunkLoadState.UNLOADED;
             }
         }
         if (sh.levelHasChunk != null) {
             try {
-                return (boolean) sh.levelHasChunk.invoke(level, cx, cz);
+                return (boolean) sh.levelHasChunk.invoke(level, cx, cz)
+                        ? ChunkLoadState.LOADED
+                        : ChunkLoadState.UNLOADED;
             } catch (Throwable t) {
                 recordThrowable("HWA_DROP_CHUNK_ERR", "isChunkLoaded.hasChunk", t);
-                return true;
+                return ChunkLoadState.UNLOADED;
             }
         }
-        return true;
+        logOnceWarn("HWA_DROP_CHUNK_PROBE_UNBOUND",
+                "No chunk-loaded probe symbol bound for mc=" + mcVersion + "; chunk load state is unknown");
+        return ChunkLoadState.UNKNOWN;
+    }
+
+    private boolean isChunkLoaded(ServerHandles sh, Object level, int blockX, int blockZ) {
+        return probeChunkLoaded(sh, level, blockX, blockZ) != ChunkLoadState.UNLOADED;
     }
 
     private Integer readDimensionIdOrNull(ServerHandles sh, Object level) {

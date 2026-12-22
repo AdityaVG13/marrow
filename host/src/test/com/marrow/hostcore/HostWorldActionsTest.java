@@ -264,11 +264,17 @@ public final class HostWorldActionsTest {
             }
         }
 
+        public boolean nullChunkSource;
+        public boolean throwOnChunkProbe;
+
         public StubModLevel chunkSource() {
-            return this;
+            return nullChunkSource ? null : this;
         }
 
         public StubModChunk chunkNow(int cx, int cz) {
+            if (throwOnChunkProbe) {
+                throw new RuntimeException("simulated chunk probe failure");
+            }
             return unloadedChunks.contains(Long.valueOf(chunkKey(cx, cz))) ? null : new StubModChunk();
         }
 
@@ -628,7 +634,12 @@ public final class HostWorldActionsTest {
             }
         }
 
+        public boolean throwOnChunkExists;
+
         public boolean chunkExists(int cx, int cz) {
+            if (throwOnChunkExists) {
+                throw new RuntimeException("simulated 1.7.10 chunkExists failure");
+            }
             return !unloadedChunks.contains(Long.valueOf(StubModLevel.chunkKey(cx, cz)));
         }
 
@@ -2150,6 +2161,42 @@ public final class HostWorldActionsTest {
                 actBatch.spawnWorldItemBatchDetailed(srvLive, batch257Unloaded, false),
                 "unloaded batch with queueIfUnloaded=false returns REJECTED_UNLOADED");
         checkEq(251, actBatch.pendingDropCount(), "rejected batches left queue untouched");
+
+        // Over-cap batch tail [1, 262145] stone (4097 > 4096 entities at maxStack=64) must reject
+        // the entire batch with REJECTED_INVALID before spawning entity 1 or enqueueing anything.
+        actBatch.clearPendingDrops();
+        long overflowBeforeCap = actBatch.droppedOverflowCount();
+        owLive.spawned.clear();
+        owLive.addCalls = 0;
+        byte[] oneStoneRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 1L);
+        byte[] capBreachRaw = HostWorldActions.encodeDropItems(0, 0, 12, 64, 12, stoneKey, 262_145L);
+        List<DropItemsCommand> capBreachBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(oneStoneRaw, 0, oneStoneRaw.length),
+                HostWorldActions.decodeDropItems(capBreachRaw, 0, capBreachRaw.length));
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, capBreachBatch),
+                "[1, 262145] stone batch rejected with REJECTED_INVALID before spawning entity 1");
+        checkEq(DropOutcome.Kind.REJECTED, actBatch.lastDropOutcome().kind(),
+                "over-cap batch outcome kind is REJECTED");
+        checkEq(DropEnqueueResult.REJECTED_INVALID, actBatch.lastDropOutcome().enqueueResult(),
+                "over-cap batch outcome enqueueResult is REJECTED_INVALID");
+        checkEq(0, owLive.addCalls, "over-cap batch never invoked addEntity for leading entry");
+        checkEq(0, owLive.spawned.size(), "over-cap batch spawned 0 entities");
+        checkEq(0, actBatch.pendingDropCount(), "over-cap batch enqueued 0 commands");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, actBatch.pendingDropRemaining(),
+                "over-cap batch left full queue capacity untouched");
+        checkEq(overflowBeforeCap, actBatch.droppedOverflowCount(),
+                "over-cap batch did not increment overflow counter");
+
+        // Mixed [unloaded 1, loaded 262145] batch also rejects before enqueueing entry 1.
+        byte[] unloadedOneRaw = HostWorldActions.encodeDropItems(1, 0, 12, 64, 12, stoneKey, 1L);
+        List<DropItemsCommand> mixedCapBatch = Arrays.asList(
+                HostWorldActions.decodeDropItems(unloadedOneRaw, 0, unloadedOneRaw.length),
+                HostWorldActions.decodeDropItems(capBreachRaw, 0, capBreachRaw.length));
+        checkEq(DropEnqueueResult.REJECTED_INVALID,
+                actBatch.spawnWorldItemBatchDetailed(srvLive, mixedCapBatch),
+                "[unloaded 1, loaded 262145] batch rejected with REJECTED_INVALID");
+        checkEq(0, actBatch.pendingDropCount(), "mixed over-cap batch enqueued 0 commands");
         actBatch.clearPendingDrops();
 
         // 5. Unloaded-chunk retention during enqueue and flushPendingDrops (1.21.1 + 1.7.10).
@@ -2195,6 +2242,50 @@ public final class HostWorldActionsTest {
         checkEq(17, ((StubModItemEntity) owChunk.spawned.get(2)).stack.count, "unloaded chunk #2 FIFO");
         checkEq(0L, actChunk.failedFlushCount(), "failedFlushCount stays 0");
 
+        // Bound 1.21 probe returning null chunkSource or throwing fails closed (UNLOADED).
+        owChunk.addCalls = 0;
+        owChunk.nullChunkSource = true;
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 0, 64, 0, stoneKey, 3L, false),
+                "null chunkSource rejects with REJECTED_UNLOADED when queueIfUnloaded=false");
+        checkEq(DropEnqueueResult.QUEUED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 0, 64, 0, stoneKey, 3L, true),
+                "null chunkSource queues drop");
+        checkEq(0, actChunk.flushPendingDrops(srvChunk), "flush retains drop while chunkSource is null");
+        owChunk.nullChunkSource = false;
+        owChunk.throwOnChunkProbe = true;
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actChunk.spawnWorldItemDetailed(srvChunk, 0, 0, 0, 64, 0, stoneKey, 2L, false),
+                "throwing chunk probe rejects with REJECTED_UNLOADED when queueIfUnloaded=false");
+        checkEq(0, actChunk.flushPendingDrops(srvChunk), "flush retains drop while chunk probe throws");
+        checkEq(0, owChunk.addCalls, "failed-closed probe never invokes addEntity");
+        owChunk.throwOnChunkProbe = false;
+        checkEq(1, actChunk.flushPendingDrops(srvChunk), "flush spawns drop once probe recovers");
+        checkEq(0L, actChunk.failedFlushCount(), "failed-closed probe drops are not discarded");
+
+        // When no chunk probe is bound (UNKNOWN), flushPendingDrops retains valid refused spawns
+        // instead of discarding them, while still discarding permanently invalid queued drops.
+        HostWorldActions actNoProbe = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+        StubModServer srvNoProbe = new StubModServer();
+        StubModServerLevel owNoProbe = new StubModServerLevel(StubModLevel.OW);
+        owNoProbe.rejectSpawn = true;
+        srvNoProbe.putLevel(owNoProbe);
+        checkEq(DropEnqueueResult.QUEUED,
+                actNoProbe.spawnWorldItemDetailed(null, 0, 0, 4, 64, 4, stoneKey, 8L, true),
+                "valid drop queued while server null");
+        checkEq(DropEnqueueResult.QUEUED,
+                actNoProbe.spawnWorldItemDetailed(null, 0, 0, 4, 64, 4, stoneKey, 262_145L, true),
+                "over-cap drop queued while server null");
+        checkEq(0, actNoProbe.flushPendingDrops(srvNoProbe), "refused spawn completes 0 drops");
+        checkEq(1, actNoProbe.pendingDropCount(),
+                "valid refused drop retained under unknown chunk state; over-cap drop discarded");
+        checkEq(1L, actNoProbe.failedFlushCount(), "only over-cap drop incremented failedFlushCount");
+        owNoProbe.rejectSpawn = false;
+        checkEq(1, actNoProbe.flushPendingDrops(srvNoProbe), "retained drop spawns once refusal clears");
+        checkEq(0, actNoProbe.pendingDropCount(), "queue empty after retry flush");
+        checkEq(1, owNoProbe.spawned.size(), "exact 1 entity spawned after retry");
+        checkEq(8, ((StubModItemEntity) owNoProbe.spawned.get(0)).stack.count, "retained count == 8");
+
         // 1.7.10 chunkExists probe (negative coordinates (-1, -1) -> chunk (-1, -1)).
         Stub17Item stone17 = new Stub17Item("minecraft:stone", 64);
         ReflectiveItemStackResolver res17c = new ReflectiveItemStackResolver(
@@ -2220,6 +2311,11 @@ public final class HostWorldActionsTest {
         checkEq(0, actChunk17.pendingDropCount(), "1.7.10 queue empty");
         checkEq(1, ow17.spawned.size(), "1.7.10 spawned 1 entity");
         checkEq(4, ((Stub17EntityItem) ow17.spawned.get(0)).stack.stackSize, "1.7.10 spawned count == 4");
+        ow17.throwOnChunkExists = true;
+        checkEq(DropEnqueueResult.REJECTED_UNLOADED,
+                actChunk17.spawnWorldItemDetailed(srv17, 0, 0, -1, 64, -1, stoneKey, 4L, false),
+                "1.7.10 throwing chunkExists fails closed with REJECTED_UNLOADED");
+        ow17.throwOnChunkExists = false;
 
         // 6. onWorldUnload() cleanup (idle queue, mid-flush, and mid-split-spawn).
         final HostWorldActions actUnload = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);

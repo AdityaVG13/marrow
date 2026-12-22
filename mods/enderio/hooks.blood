@@ -717,6 +717,21 @@ pub struct EioLiveSnapshot {
     pub yeta_mask: u8
 }
 
+@derive(Copy, Eq)
+priv enum EhkWorldStatus {
+    Unchecked,
+    Absent,
+    Loaded,
+    Failed,
+}
+
+@derive(Copy, Eq)
+priv enum EhkWorldLoadStatus {
+    Absent,
+    Loaded,
+    Failed,
+}
+
 priv struct EhkLiveBox {
     /// Static type-integrity tag (`EHK_LIVE_BOX_TAG`).
     pub tag: u64
@@ -726,8 +741,10 @@ priv struct EhkLiveBox {
     pub live: EioLiveState
     /// `true` once a world has been loaded, saved, or mutated into `live`.
     pub has_world: bool
-    /// `true` after this box has checked `marrow.Save` for an initial persisted blob.
+    /// `true` after this box has checked `marrow.Save` for an initial persisted blob (never set on load failure).
     pub world_checked: bool
+    /// Persistence hydration status distinguishing unchecked, absent, loaded, and failed reads.
+    pub world_status: EhkWorldStatus
     /// `true` when `live.host`'s active screen matches `EIO_SAVE_KEY_ACTIVE_SESSION`.
     pub sess_synced: bool
     /// Cached previous-tick key/mouse edge bitmask (`EHK_KEY_BIT_*`).
@@ -811,6 +828,7 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         live: EioLiveState.new()
         has_world: false
         world_checked: false
+        world_status: EhkWorldStatus.Unchecked
         sess_synced: false
         prev_keys: 0u8
         yeta_mask: YETA_MASK_ALL
@@ -891,25 +909,28 @@ priv fn ehk_save_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save 
     ehk_save_world_blob_full(mut live, empty_cp, empty_wp, empty_sw)
 }
 
-priv fn ehk_load_world_blob_full(
+priv fn ehk_load_world_blob_full_status(
     mut live: EioLiveState,
     mut out_extras: EioWorldExtras,
-) -> bool needs { marrow.Save } {
+) -> EhkWorldLoadStatus needs { marrow.Save } {
     let key: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(EHK_INITIAL_LOAD_BUF_BYTES, 0u8)
     let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if total == -1i64 {
+        return .Absent
+    }
     if total <= 0i64 {
-        return false
+        return .Failed
     }
     let need: u64 = total.to_u64()
     if need > EIO_MOD_SAVE_MAX_BYTES.to_u64() {
-        return false
+        return .Failed
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
         if got != total {
-            return false
+            return .Failed
         }
         buf = move big
     }
@@ -924,10 +945,17 @@ priv fn ehk_load_world_blob_full(
             live.host = move next_host
             live.dirty = false
             out_extras = move extras
-            true
+            .Loaded
         },
-        .Err(_) => false,
+        .Err(_) => .Failed,
     }
+}
+
+priv fn ehk_load_world_blob_full(
+    mut live: EioLiveState,
+    mut out_extras: EioWorldExtras,
+) -> bool needs { marrow.Save } {
+    ehk_load_world_blob_full_status(mut live, mut out_extras) == EhkWorldLoadStatus.Loaded
 }
 
 priv fn ehk_load_world_blob(mut live: EioLiveState) -> bool needs { marrow.Save } {
@@ -1045,9 +1073,13 @@ priv fn ehk_world_blob_key() -> u64 {
     save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
 }
 
-priv fn ehk_world_blob_exists() -> bool needs { marrow.Save } {
+priv fn ehk_world_blob_probe() -> i64 needs { marrow.Save } {
     let probe: [u8; 4] = [0u8; 4]
-    marrow.Save.load_blob(ehk_world_blob_key(), mut probe) > 0i64
+    marrow.Save.load_blob(ehk_world_blob_key(), mut probe)
+}
+
+priv fn ehk_world_blob_exists() -> bool needs { marrow.Save } {
+    ehk_world_blob_probe() > 0i64
 }
 
 priv fn ehk_clear_blob(key: u64) needs { marrow.Save } {
@@ -1121,7 +1153,12 @@ priv fn ehk_release_live_box(handle: u64, persisted: bool, move slot: EhkLiveBox
     }
 }
 
-priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u64 needs { marrow.Save } {
+priv fn ehk_replace_live_box_status(
+    move next_live: EioLiveState,
+    has_world: bool,
+    status: EhkWorldStatus,
+) -> u64 needs { marrow.Save } {
+    let checked: bool = status != EhkWorldStatus.Failed && status != EhkWorldStatus.Unchecked
     let h: u64 = ehk_load_handle()
     if h != 0u64 {
         match std.hot.try_box_claim<EhkLiveBox>(h) {
@@ -1131,7 +1168,8 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
                 let updated: EhkLiveBox = ehk_fresh_box(next_gen)
                 updated.live = move next_live
                 updated.has_world = has_world
-                updated.world_checked = true
+                updated.world_checked = checked
+                updated.world_status = status
                 updated.prev_keys = if valid { value.prev_keys } else { 0u8 }
                 updated.yeta_mask = if valid { value.yeta_mask } else { YETA_MASK_ALL }
                 updated.input_loaded = if valid { value.input_loaded } else { false }
@@ -1148,7 +1186,8 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
     let fresh: EhkLiveBox = ehk_fresh_box(1u64)
     fresh.live = move next_live
     fresh.has_world = has_world
-    fresh.world_checked = true
+    fresh.world_checked = checked
+    fresh.world_status = status
     let new_h: u64 = match std.hot.try_box_new_shared<EhkLiveBox>(move fresh) {
         .Ok(val) => val,
         .Err(_) => return 0u64,
@@ -1162,18 +1201,42 @@ priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u
     1u64
 }
 
-priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) needs { marrow.Save } {
-    if box_val.has_world || box_val.world_checked {
-        return
+priv fn ehk_replace_live_box(move next_live: EioLiveState, has_world: bool) -> u64 needs { marrow.Save } {
+    let status: EhkWorldStatus = if has_world { EhkWorldStatus.Loaded } else { EhkWorldStatus.Absent }
+    ehk_replace_live_box_status(move next_live, has_world, status)
+}
+
+priv fn ehk_ensure_world_hydrated(mut box_val: EhkLiveBox) -> bool needs { marrow.Save } {
+    if box_val.world_status == EhkWorldStatus.Failed {
+        return false
     }
-    box_val.world_checked = true
+    if box_val.has_world || box_val.world_status == EhkWorldStatus.Absent || box_val.world_checked {
+        return true
+    }
     let extras: EioWorldExtras = EioWorldExtras.new()
-    if ehk_world_blob_exists() && ehk_load_world_blob_full(mut box_val.live, mut extras) {
-        ehk_install_extras(mut box_val, move extras)
-        box_val.pending_reclaim = ehk_read_pending_reclaim()
-        box_val.has_world = true
-        box_val.sess_synced = false
-        box_val.clot_recipes_loaded = false
+    match ehk_load_world_blob_full_status(mut box_val.live, mut extras) {
+        .Loaded => {
+            ehk_install_extras(mut box_val, move extras)
+            box_val.pending_reclaim = ehk_read_pending_reclaim()
+            box_val.has_world = true
+            box_val.world_checked = true
+            box_val.world_status = EhkWorldStatus.Loaded
+            box_val.sess_synced = false
+            box_val.clot_recipes_loaded = false
+            true
+        },
+        .Absent => {
+            box_val.world_checked = true
+            box_val.world_status = EhkWorldStatus.Absent
+            true
+        },
+        .Failed => {
+            box_val.has_world = false
+            box_val.world_checked = false
+            box_val.world_status = EhkWorldStatus.Failed
+            box_val.live.dirty = false
+            false
+        },
     }
 }
 
@@ -1383,8 +1446,7 @@ priv fn ehk_handle_chunk_event(expected_op: u32, loaded: bool) -> bool needs { m
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !ehk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return false
             }
             EioLiveState.set_chunk_loaded(mut box_val.live, dim, cx, cz, loaded)
@@ -1566,6 +1628,12 @@ priv fn ehk_pending_blob_exists() -> bool needs { marrow.Save } {
     let probe: [u8; 4] = [0u8; 4]
     let n: i64 = marrow.Save.load_blob(EIO_SAVE_KEY_PENDING_RECLAIM, mut probe)
     n > 0i64 && !(n == 4i64 && wire.get_u32_le(probe, 0u64) == 0u32)
+}
+
+priv fn ehk_pending_blob_is_absent_or_empty() -> bool needs { marrow.Save } {
+    let probe: [u8; 4] = [0u8; 4]
+    let n: i64 = marrow.Save.load_blob(EIO_SAVE_KEY_PENDING_RECLAIM, mut probe)
+    n == -1i64 || (n == 4i64 && wire.get_u32_le(probe, 0u64) == 0u32)
 }
 
 priv fn ehk_encode_pending_into(mut view: [u8], list: [EhkPendingReclaim], count: u64) {
@@ -4419,11 +4487,7 @@ priv fn ehk_stack_handle_to_slot(sh: marrow.StackHandle) -> storage.SlotStack {
         return storage.SlotStack.empty()
     }
     let cnt: i32 = if sh.amount > 2_147_483_647i64 { 2_147_483_647i32 } else { sh.amount.to_i32() }
-    let meta_id: u32 = if sh.aux_val != 0u64 {
-        (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
-    } else {
-        resource.key_meta_hash(sh.key)
-    }
+    let meta_id: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
     storage.SlotStack.new(sh.key.bits, cnt, 64i32, meta_id)
 }
 
@@ -4553,40 +4617,56 @@ pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, m
     let _tick: u64 = marrow.Core.tick()
     ehk_clear_active_session()
     let had_world: bool = false
+    let had_failed: bool = false
     let h: u64 = ehk_load_handle()
     if h != 0u64 {
         match std.hot.try_box_claim<EhkLiveBox>(h) {
             .Claimed { value } => {
                 let box_val: EhkLiveBox = move value
                 if box_val.tag == EHK_LIVE_BOX_TAG {
-                    if ehk_portbus_reclaim_all(mut box_val, true) {
-                        box_val.live.dirty = true
-                    }
-                    if ehk_stoneworks_reclaim_all(mut box_val) {
-                        box_val.live.dirty = true
-                    }
-                    if box_val.pending_reclaim.len() > 0u64 && ehk_drain_pending_reclaim(mut box_val, false) {
-                        box_val.live.dirty = true
-                    }
-                    let snap_pending: Vec<EhkPendingReclaim> = ehk_collect_pending_reclaim(box_val)
-                    let (pending_ok, pending_changed): (bool, bool) = ehk_write_pending_reclaim(snap_pending.view_of())
                     if box_val.input_loaded {
                         ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
                     }
-                    if box_val.live.dirty && (box_val.has_world || !ehk_world_blob_exists()) {
-                        let _: bool = ehk_save_world_blob_full(
-                            mut box_val.live,
-                            box_val.creative_power,
-                            box_val.stoneworks_pos,
-                            box_val.stoneworks.view_of(),
-                        )
-                        had_world = true
-                    } else if box_val.has_world || snap_pending.len() > 0u64 || pending_changed {
-                        had_world = true
-                    }
-                    if pending_ok || snap_pending.len() == 0u64 {
+                    if box_val.world_status == EhkWorldStatus.Failed {
+                        had_failed = true
                         ehk_unregister_extras_ports(box_val)
                         ehk_portbus_unregister_all(mut box_val)
+                    } else if !box_val.has_world
+                        && (ehk_world_blob_probe() != -1i64 || !ehk_pending_blob_is_absent_or_empty())
+                    {
+                        ehk_unregister_extras_ports(box_val)
+                        ehk_portbus_unregister_all(mut box_val)
+                    } else {
+                        if ehk_portbus_reclaim_all(mut box_val, true) {
+                            box_val.live.dirty = true
+                        }
+                        if ehk_stoneworks_reclaim_all(mut box_val) {
+                            box_val.live.dirty = true
+                        }
+                        if box_val.pending_reclaim.len() > 0u64 && ehk_drain_pending_reclaim(mut box_val, false) {
+                            box_val.live.dirty = true
+                        }
+                        let snap_pending: Vec<EhkPendingReclaim> = ehk_collect_pending_reclaim(box_val)
+                        let (pending_ok, pending_changed): (bool, bool) = if box_val.has_world || snap_pending.len() > 0u64 {
+                            ehk_write_pending_reclaim(snap_pending.view_of())
+                        } else {
+                            (true, false)
+                        }
+                        if box_val.live.dirty {
+                            let _: bool = ehk_save_world_blob_full(
+                                mut box_val.live,
+                                box_val.creative_power,
+                                box_val.stoneworks_pos,
+                                box_val.stoneworks.view_of(),
+                            )
+                            had_world = true
+                        } else if box_val.has_world || snap_pending.len() > 0u64 || pending_changed {
+                            had_world = true
+                        }
+                        if pending_ok || snap_pending.len() == 0u64 {
+                            ehk_unregister_extras_ports(box_val)
+                            ehk_portbus_unregister_all(mut box_val)
+                        }
                     }
                     box_val.pending_reclaim.clear()
                 }
@@ -4599,7 +4679,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, m
             }
         }
     }
-    if had_world || ehk_world_blob_exists() {
+    if had_world || (!had_failed && (ehk_world_blob_exists() || ehk_pending_blob_exists())) {
         marrow.Save.mark_dirty()
     }
 }
@@ -4670,8 +4750,7 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !ehk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return host_tick
             }
             if !box_val.extras_ports_ready {
@@ -4905,7 +4984,9 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
+            if !ehk_ensure_world_hydrated(mut box_val) {
+                return (vp_w, vp_h)
+            }
             ehk_ensure_input_loaded(mut box_val)
             box_val.live.state.dark = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "0") == "1"
             let sync_pid: u32 = if sess.player_id != 0u64 { sess.player_id.to_u32() } else { 1u32 }
@@ -5110,8 +5191,7 @@ pub fn on_net_c2s() -> u32 needs { marrow.Core, marrow.Net, marrow.WorldRead, ma
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !ehk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return 0u32
             }
             let accepted: u32 = 0u32
@@ -5258,7 +5338,9 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
+            if !ehk_ensure_world_hydrated(mut box_val) {
+                return false
+            }
             let bhash: u64 = ev.block_hash
             let restored_fe: i64 = ehk_decode_energy_meta(box_val.live.host.components, place_meta_id)
             let ok: bool = false
@@ -5335,6 +5417,8 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             }
             if ok {
                 box_val.has_world = true
+                box_val.world_checked = true
+                box_val.world_status = EhkWorldStatus.Loaded
                 box_val.live.dirty = true
                 ehk_portbus_reclaim_neighbors(mut box_val, ev.dim, ev.x, ev.y, ev.z)
                 ehk_portbus_sync_endpoints(mut box_val)
@@ -5376,8 +5460,7 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !ehk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return (false, 0u32)
             }
             let broke: bool = false
@@ -5530,7 +5613,9 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
+            if !ehk_ensure_world_hydrated(mut box_val) {
+                return false
+            }
             let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { 1u64 }
             let h_wrench: u64 = content.id_hash_full("enderio:yeta_wrench")
 
@@ -5621,6 +5706,8 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
             }
             if out.dirty_bundle || out.handled || opened.is_some() {
                 box_val.has_world = true
+                box_val.world_checked = true
+                box_val.world_status = EhkWorldStatus.Loaded
                 box_val.live.dirty = true
                 marrow.Save.mark_dirty()
             }
@@ -5667,13 +5754,20 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
     }
     let next_live: EioLiveState = EioLiveState.new()
     let extras: EioWorldExtras = EioWorldExtras.new()
-    if !ehk_load_world_blob_full(mut next_live, mut extras) {
-        if had_gpu_handles {
-            let _: u64 = ehk_replace_live_box(move next_live, false)
-        } else {
-            reset_eio_live_state()
-        }
-        return false
+    match ehk_load_world_blob_full_status(mut next_live, mut extras) {
+        .Loaded => {},
+        .Absent => {
+            if had_gpu_handles {
+                let _: u64 = ehk_replace_live_box_status(move next_live, false, EhkWorldStatus.Absent)
+            } else {
+                reset_eio_live_state()
+            }
+            return false
+        },
+        .Failed => {
+            let _: u64 = ehk_replace_live_box_status(move next_live, false, EhkWorldStatus.Failed)
+            return false
+        },
     }
     let _gen: u64 = ehk_replace_live_box(move next_live, true)
     match ehk_try_claim_existing() {
@@ -5706,6 +5800,32 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
+            if box_val.world_status == EhkWorldStatus.Failed {
+                return false
+            }
+            let probe_sz: i64 = ehk_world_blob_probe()
+            if !box_val.has_world {
+                if probe_sz > 0i64 {
+                    if box_val.input_loaded {
+                        ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
+                    }
+                    marrow.Save.mark_dirty()
+                    return true
+                }
+                if probe_sz != -1i64 {
+                    return false
+                }
+                if !ehk_pending_blob_is_absent_or_empty() {
+                    if ehk_pending_blob_exists() {
+                        if box_val.input_loaded {
+                            ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
+                        }
+                        marrow.Save.mark_dirty()
+                        return true
+                    }
+                    return false
+                }
+            }
             let had_staged: bool = false
             let si: u64 = 0u64
             while si < box_val.port_eps.len() {
@@ -5726,11 +5846,15 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
                 box_val.live.dirty = true
             }
             let snap_pending: Vec<EhkPendingReclaim> = ehk_collect_pending_reclaim(box_val)
-            let (pending_ok, _): (bool, bool) = ehk_write_pending_reclaim(snap_pending.view_of())
+            let (pending_ok, _): (bool, bool) = if box_val.has_world || snap_pending.len() > 0u64 {
+                ehk_write_pending_reclaim(snap_pending.view_of())
+            } else {
+                (true, false)
+            }
             if box_val.input_loaded {
                 ehk_write_client_input(box_val.prev_keys, box_val.yeta_mask)
             }
-            if (!box_val.live.dirty || !box_val.has_world) && ehk_world_blob_exists() {
+            if !box_val.live.dirty && probe_sz > 0i64 {
                 if had_staged {
                     ehk_portbus_stage_all(mut box_val)
                 }
@@ -5757,15 +5881,27 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wor
             if ok {
                 box_val.has_world = true
                 box_val.world_checked = true
+                box_val.world_status = EhkWorldStatus.Loaded
                 marrow.Save.mark_dirty()
             }
             ok
         }
         .Busy => false,
         .Missing => {
-            if ehk_world_blob_exists() {
+            let probe_sz: i64 = ehk_world_blob_probe()
+            if probe_sz > 0i64 {
                 marrow.Save.mark_dirty()
                 return true
+            }
+            if probe_sz != -1i64 {
+                return false
+            }
+            if !ehk_pending_blob_is_absent_or_empty() {
+                if ehk_pending_blob_exists() {
+                    marrow.Save.mark_dirty()
+                    return true
+                }
+                return false
             }
             let live: EioLiveState = EioLiveState.new()
             let ok: bool = ehk_save_world_blob(mut live)
@@ -5789,8 +5925,7 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             erw_drain_pending_unregister(mut box_val.render_cache)
-            ehk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !ehk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return 0u32
             }
             ehk_ensure_input_loaded(mut box_val)
@@ -5839,7 +5974,9 @@ priv fn ehk_handle_live_item_action(ev: marrow.EventContext) -> u16 needs { marr
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
+            if !ehk_ensure_world_hydrated(mut box_val) {
+                return DS_ACTION_PASS
+            }
             ehk_ensure_input_loaded(mut box_val)
 
             if ih == content.id_hash_full("enderio:yeta_wrench") {
@@ -6092,6 +6229,8 @@ priv fn ehk_handle_live_item_action(ev: marrow.EventContext) -> u16 needs { marr
                         }
                         marrow.WorldWrite.mark_section_dirty(np.dim, np.x >> 4i32, np.y >> 4i32, np.z >> 4i32)
                         box_val.has_world = true
+                        box_val.world_checked = true
+                        box_val.world_status = EhkWorldStatus.Loaded
                         box_val.live.dirty = true
                         marrow.Save.mark_dirty()
                         return DS_ACTION_SUCCESS
@@ -6370,7 +6509,9 @@ pub fn on_combat_damage() -> f32 needs { marrow.Core, marrow.WorldRead, marrow.W
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
-            ehk_ensure_world_hydrated(mut box_val)
+            if !ehk_ensure_world_hydrated(mut box_val) {
+                return ev.damage
+            }
             let saved_toggle: DarkSteelToggleState = ehk_read_ds_toggle(pid)
             let host_toggle: DarkSteelToggleState = eio_live_get_darksteel_toggle(box_val.live.host, pid)
             if is_fall && (saved_toggle.glider_enabled || host_toggle.glider_enabled) {
