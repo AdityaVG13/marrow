@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Marrow Benchmark Harness — Heterogeneous 200-Mod Synthetic Pack Generator
+ * Marrow Benchmark Harness - Heterogeneous 200-Mod Synthetic Pack Generator
  *
  * Generates a deterministic, cycle-free 4-layer DAG of Marrow mods into `--out <dir>`:
  *   - 25% (50 @ 200) content/recipe mods (manifests + JSON recipes & en_us.json lang)

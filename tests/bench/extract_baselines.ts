@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Marrow Benchmark Harness — Baseline Receipt Extractor
+ * Marrow Benchmark Harness - Baseline Receipt Extractor
  *
  * Strictly READ-ONLY against PrismLauncher instances and existing repo benchmark outputs.
  * Never fabricates missing numbers (emits null when absent) and never outputs player
@@ -11,13 +11,14 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const DEFAULT_OUT = join(import.meta.dir, "receipts");
 const DEFAULT_PRISM = process.env.PRISM_ROOT
   ? resolve(process.env.PRISM_ROOT)
-  : join(process.env.APPDATA ?? "C:\\Users\\Lukem\\AppData\\Roaming", "PrismLauncher");
+  : join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher");
 
 interface CliArgs {
   outDir: string;
@@ -1115,42 +1116,42 @@ function buildBundleSizesReceipt(prismRoot: string) {
   const e2eScan = scanModsDir(join(instRoot, "Enigmatica2Expert-1.93a", ".minecraft", "mods"));
   const gtnhScan = scanModsDir(join(instRoot, "IE-Expert-GTNH", ".minecraft", "mods"));
 
-  // Marrow native artifacts (auto-discovered once Wave 3 compiles)
+  // Marrow native artifacts (auto-discovered once compiled)
   const marrowDll = findFirstExisting([
     "dist/marrow.dll",
-    "marrow/dist/marrow.dll",
     "packages/runtime/build/marrow.dll",
     "build/marrow.dll",
     "target/release/marrow.dll",
   ]);
   const marrowDylib = findFirstExisting([
     "dist/libmarrow.dylib",
-    "marrow/dist/libmarrow.dylib",
     "packages/runtime/build/libmarrow.dylib",
     "build/libmarrow.dylib",
   ]);
-  const marrowExe = findFirstExisting([
-    "dist/marrow.exe",
-    "marrow/dist/marrow.exe",
-    "cli/build/marrow.exe",
-    "build/marrow.exe",
-    "target/release/marrow.exe",
-  ]);
+  const installedMarrowExePath = join(homedir(), ".local", "bin", "marrow.exe");
+  const installedMarrowExeBytes = safeStatSize(installedMarrowExePath);
+  const marrowExe =
+    findFirstExisting([
+      "dist/marrow.exe",
+      "cli/build/marrow.exe",
+      "build/marrow.exe",
+      "target/release/marrow.exe",
+    ]) ??
+    (installedMarrowExeBytes !== null
+      ? { path: "~/.local/bin/marrow.exe", bytes: installedMarrowExeBytes }
+      : null);
   const marrowBridge = findFirstExisting([
     "dist/marrow-bridge.jar",
-    "marrow/dist/marrow-bridge.jar",
     "host/build/libs/marrow-bridge.jar",
     "host/build/marrow-bridge.jar",
   ]);
   const marrowAgent = findFirstExisting([
     "dist/marrow-agent.jar",
-    "marrow/dist/marrow-agent.jar",
     "host/build/libs/marrow-agent.jar",
     "host/build/marrow-agent.jar",
   ]);
   const packClot = findFirstExisting([
     "dist/pack.clot",
-    "marrow/dist/pack.clot",
     "build/pack.clot",
   ]);
 
@@ -1191,7 +1192,7 @@ function buildBundleSizesReceipt(prismRoot: string) {
     notes: [
       "All byte counts are measured directly from disk using exact bytes (1 KiB = 1,024 B, 1 MiB = 1,048,576 B).",
       "NeoForge runtime_libraries excludes the installer JAR (reported separately) so download comparisons do not double-count.",
-      "Marrow runtime/agent/clot entries report status='pending_build' until Wave 3 compiles them; re-running extract_baselines.ts auto-populates exact byte sizes.",
+      "Marrow runtime/agent/clot entries report status='pending_build' until compiled or fused; re-running extract_baselines.ts auto-populates exact byte sizes.",
       "Current v4 shaders/*.blood raw sum on disk may differ slightly from the Dec 21 v3 BENCHMARK_REPORT.md total (122,971 B); both are recorded.",
     ],
     loaders: {

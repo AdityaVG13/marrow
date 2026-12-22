@@ -73,12 +73,12 @@ All figures below come from real Windows x64 runs (`marrow.exe bench` / `dev` / 
 
 | Metric | Result | Conditions / Baseline |
 |---|---:|---|
-| Native `marrow` CLI (`marrow.exe`) | **922.6 KiB** | Windows x64, `--opt=2` |
-| Java host adapter (`host`) | **1,116 LOC** | `marrow-agent.jar` 42.2 KiB + `marrow-bridge.jar` 3.3 KiB (Java 25 `-javaagent`, zero ASM, zero Mixin; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
+| Native `marrow` CLI (`marrow.exe`) | **1.28 MiB** | Windows x64, `--opt=2` |
+| Java host adapter (`host`) | **1,951 LOC** | `marrow-agent.jar` 82.2 KiB + `marrow-bridge.jar` 3.7 KiB (Java 25 `-javaagent`, zero ASM, zero Mixin; [`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |
 | Fuse 200 mods (`marrow bench --mods 200`) | **0.570 ms** | Produces a **36.5 KiB** `.clot` image (200 assets) |
 | Warm 200-mod `.clot` `mmap` + header check | **32.6 µs** | `+ 21.1 µs` BLAKE3-256 verify; cold first-open on a newly created file: **2.52 ms** |
 | Asset lookup (`.clot` VFS) | **11.55 ns/op** | 10,000 / 10,000 hits |
-| 10,000-node SoA factory tick | **28.83 µs/tick** | **0 B** allocated, 346.9M nodes/s (**7,500 edges**). vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **393.27 µs/tick** (246.2 KB/tick) and cached direct-ref OOP: **166.44 µs/tick**. both at **10,256 edges** ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
+| 10,000-node SoA factory tick | **29.48 µs/tick** | **0 B** allocated, 346.9M nodes/s (**7,500 edges**). vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **181.44 µs/tick** (180.0 KB/tick) and cached direct-ref OOP: **80.03 µs/tick**. both at **7,500 edges (bit-exact checksum 62670352)** ([`java_blockentity_10k.json`](tests/bench/receipts/java_blockentity_10k.json)) |
 | Incremental hot reload (`marrow dev --once`) | **292 ms** | Rebuild + live `HTTP 200` reload |
 | Legacy JAR audit (`audit-legacy`) | **19.0 ms** | 24 JARs + 179 nested Jar-in-Jar (9,452 entries) |
 | Loader + shader stack size (disk) | **74.2 MiB → 58.7 KiB** | Top-30 Modrinth shaderpack ZIPs (77.8 MB decimal) vs. Bloodstream 30-pack ZIP (1,294× smaller). Fabric 0.19.3 + API + Iris + Sodium = **10.53 MiB**; NeoForge 21.1.250 + Iris + Sodium = **18.27 MiB** ([`bundle_sizes.json`](tests/bench/receipts/bundle_sizes.json)) |

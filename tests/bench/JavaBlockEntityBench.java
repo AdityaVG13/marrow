@@ -6,30 +6,54 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 
 /**
- * Honest, apples-to-apples Java BlockEntity baseline simulating 10,000 interconnected
- * Extractor / Smelter / Conduit / Tank nodes stored in a HashMap<Long, BlockEntity>
- * keyed by Minecraft's exact packed BlockPos.asLong(x, y, z) — matching LevelChunk.blockEntities.
+ * Honest, 1:1 Java BlockEntity baseline matching `packages/game/sim/machine.blood`:
+ *   - Exact topology of `sim.build_demo_factory(node_count)`: repeating 4-node
+ *     `Extractor -> Conduit -> Smelter -> Tank` lanes laid out on a compact grid
+ *     (for 10,000 nodes: 2,500 lanes, 2,500 of each kind, 7,500 directed edges).
+ *   - Exact 3-phase tick semantics of `MachineWorld.tick_step`:
+ *       1. Extractors generate up to `rate` energy and `rate` raw output items.
+ *       2. Directed edges transfer up to `edge_rate` energy (Smelters retain energy)
+ *          and compatible items `src -> dst` in edge order.
+ *       3. Smelters consume 1 input item + 1 energy per `SMELT_WORK` (10) progress
+ *          to emit 1 refined output item.
+ *   - Exact warmup (200 ticks, no reset before measurement) and checksum formula
+ *     (`total_transferred ^ total_energy ^ total_items`) from `marrow bench`.
  *
- * Also runs a best-case OOP comparator (`direct_ref_oop`) with cached neighbor BlockEntity[]
- * references (eliminating HashMap.get and Long boxing) over the exact same iteration order,
- * asserting bit-exact checksum parity between both modes.
+ * Two modes are timed and verified for bit-exact parity:
+ *   - `hashmap_blockentity`: `HashMap<Long, BlockEntity>` keyed by packed
+ *     `BlockPos.asLong(x, y, z)` (matching `LevelChunk.blockEntities`), iterating
+ *     `world.values()` for generation/smelting and performing `world.get(dstPos)`
+ *     on every directed transfer edge.
+ *   - `direct_ref_oop`: best-case OOP comparator using contiguous `BlockEntity[]`
+ *     iteration and cached direct neighbor `BlockEntity[]` references (zero
+ *     `HashMap.get` and zero `Long` boxing).
  *
  * Run directly (Java 21/25):
- *   java.exe tests/bench/JavaBlockEntityBench.java [--nodes 10000] [--warmup 200] [--ticks 1000] [--out path]
+ *   java.exe tests/bench/JavaBlockEntityBench.java [--nodes 10000] [--edges 7500] [--warmup 200] [--ticks 1000] [--seed 0] [--out path]
  */
 public final class JavaBlockEntityBench {
 
     static final int KIND_EXTRACTOR = 0;
-    static final int KIND_CONDUIT = 1;
-    static final int KIND_SMELTER = 2;
+    static final int KIND_SMELTER = 1;
+    static final int KIND_CONDUIT = 2;
     static final int KIND_TANK = 3;
+
+    static final int DEFAULT_RAW_ITEM = 1;
+    static final int DEFAULT_REFINED_ITEM = 2;
+    static final int SMELT_WORK = 10;
+
+    static final int CAP_EXTRACTOR = 10_000;
+    static final int CAP_SMELTER = 4_000;
+    static final int CAP_CONDUIT = 2_000;
+    static final int CAP_TANK = 65_000;
+    static final int MAX_ITEM_QTY = 65_535;
+
+    static final int DEMO_EDGE_RATE = 16;
 
     // Exact Minecraft BlockPos.asLong(x, y, z) bit packing
     static long packBlockPos(int x, int y, int z) {
@@ -38,12 +62,69 @@ public final class JavaBlockEntityBench {
                 | ((long) y & 0xFFFL);
     }
 
+    // Exact edge count produced by sim.build_demo_factory(nodeCount)
+    static int demoFactoryEdgeCount(int nodeCount) {
+        if (nodeCount <= 1) return 0;
+        int fullLanes = nodeCount / 4;
+        int rem = nodeCount % 4;
+        return fullLanes * 3 + Math.max(0, rem - 1);
+    }
+
+    static long transferEdge(BlockEntity src, BlockEntity dst, int er) {
+        final int dc = dst.cap;
+
+        // Energy transfer (Smelters retain energy for processing).
+        final int se = src.energy;
+        final int de = dst.energy;
+        final int dspaceE = dc > de ? dc - de : 0;
+        final int allowE = src.kind == KIND_SMELTER ? 0 : 1;
+        final int moveE = Math.min(Math.min(se, er), dspaceE) * allowE;
+        src.energy = se - moveE;
+        dst.energy = de + moveE;
+
+        // Item transfer.
+        final int sq = src.outQty;
+        final int sItem = src.outItem;
+        final int dicap = Math.min(dc, MAX_ITEM_QTY);
+        int moveI = 0;
+        if (sq > 0) {
+            if (dst.kind == KIND_SMELTER) {
+                final int dItem = dst.inItem;
+                if (dItem == 0 || dItem == sItem) {
+                    final int dq = dst.inQty;
+                    final int dspaceI = dicap > dq ? dicap - dq : 0;
+                    moveI = Math.min(Math.min(sq, er), dspaceI);
+                    src.outQty = sq - moveI;
+                    dst.inQty = dq + moveI;
+                }
+            } else {
+                final int dq = dst.outQty;
+                final int dItem = dst.outItem;
+                if (dq == 0 || dItem == 0 || dItem == sItem) {
+                    final int dspaceI = dicap > dq ? dicap - dq : 0;
+                    moveI = Math.min(Math.min(sq, er), dspaceI);
+                    if (moveI > 0) {
+                        src.outQty = sq - moveI;
+                        dst.outQty = dq + moveI;
+                        if (dq == 0 && sItem != 0) {
+                            dst.outItem = sItem;
+                        }
+                    }
+                }
+            }
+        }
+        return (long) moveE + (long) moveI;
+    }
+
     static abstract class BlockEntity {
         final int id;
+        final int kind;
         final int x, y, z;
         final long packedPos;
         final int cap;
         final int rate;
+        final int initInItem;
+        final int initOutItem;
 
         int energy;
         int progress;
@@ -56,74 +137,55 @@ public final class JavaBlockEntityBench {
         short[] edgeRate = new short[0];
         BlockEntity[] edgeDstRef = new BlockEntity[0];
 
-        BlockEntity(int id, int x, int y, int z, int cap, int rate) {
+        BlockEntity(int id, int kind, int x, int y, int z, int cap, int rate, int inItem, int outItem) {
             this.id = id;
+            this.kind = kind;
             this.x = x;
             this.y = y;
             this.z = z;
             this.packedPos = packBlockPos(x, y, z);
             this.cap = cap;
             this.rate = rate;
-            this.inItem = 1;
-            this.outItem = 2;
+            this.initInItem = inItem;
+            this.initOutItem = outItem;
+            this.inItem = inItem;
+            this.outItem = outItem;
         }
 
         void reset() {
             this.energy = 0;
             this.progress = 0;
+            this.inItem = this.initInItem;
             this.inQty = 0;
+            this.outItem = this.initOutItem;
             this.outQty = 0;
         }
 
-        abstract long tickHashMap(HashMap<Long, BlockEntity> world);
+        void phaseGenerate() {}
 
-        abstract long tickDirect();
+        void phaseProcess() {}
 
-        final long pushAlongEdgesHashMap(HashMap<Long, BlockEntity> world, boolean moveItems) {
+        final long pushEdgesHashMap(HashMap<Long, BlockEntity> world) {
             long moved = 0L;
             final long[] dsts = this.edgeDstPos;
             final short[] rates = this.edgeRate;
             for (int i = 0; i < dsts.length; i++) {
-                BlockEntity dst = world.get(dsts[i]); // Realistic LevelChunk.getBlockEntity(pos)
-                if (dst == null) continue;
-                int maxE = rates[i] & 0xFFFF;
-                int roomE = dst.cap - dst.energy;
-                if (roomE > 0 && this.energy > 0) {
-                    int send = Math.min(this.energy, Math.min(maxE, roomE));
-                    this.energy -= send;
-                    dst.energy += send;
-                    moved += send;
-                }
-                if (moveItems && this.outQty > 0 && dst.inQty < 256) {
-                    int sendI = Math.min(this.outQty, Math.min(4, 256 - dst.inQty));
-                    this.outQty -= sendI;
-                    dst.inQty += sendI;
-                    moved += sendI * 16L;
+                BlockEntity dst = world.get(dsts[i]); // LevelChunk.getBlockEntity(pos)
+                if (dst != null && dst != this) {
+                    moved += transferEdge(this, dst, rates[i] & 0xFFFF);
                 }
             }
             return moved;
         }
 
-        final long pushAlongEdgesDirect(boolean moveItems) {
+        final long pushEdgesDirect() {
             long moved = 0L;
             final BlockEntity[] dsts = this.edgeDstRef;
             final short[] rates = this.edgeRate;
             for (int i = 0; i < dsts.length; i++) {
                 BlockEntity dst = dsts[i];
-                if (dst == null) continue;
-                int maxE = rates[i] & 0xFFFF;
-                int roomE = dst.cap - dst.energy;
-                if (roomE > 0 && this.energy > 0) {
-                    int send = Math.min(this.energy, Math.min(maxE, roomE));
-                    this.energy -= send;
-                    dst.energy += send;
-                    moved += send;
-                }
-                if (moveItems && this.outQty > 0 && dst.inQty < 256) {
-                    int sendI = Math.min(this.outQty, Math.min(4, 256 - dst.inQty));
-                    this.outQty -= sendI;
-                    dst.inQty += sendI;
-                    moved += sendI * 16L;
+                if (dst != null && dst != this) {
+                    moved += transferEdge(this, dst, rates[i] & 0xFFFF);
                 }
             }
             return moved;
@@ -132,154 +194,52 @@ public final class JavaBlockEntityBench {
 
     static final class Extractor extends BlockEntity {
         Extractor(int id, int x, int y, int z, int rate) {
-            super(id, x, y, z, 4096, rate);
+            super(id, KIND_EXTRACTOR, x, y, z, CAP_EXTRACTOR, rate, 0, DEFAULT_RAW_ITEM);
         }
 
         @Override
-        long tickHashMap(HashMap<Long, BlockEntity> world) {
-            int gen = Math.min(rate, cap - energy);
-            energy += gen;
-            progress++;
-            if (progress >= 4) {
-                progress = 0;
-                if (outQty < 64) outQty++;
-            }
-            return gen + pushAlongEdgesHashMap(world, true);
-        }
+        void phaseGenerate() {
+            int spaceE = cap > energy ? cap - energy : 0;
+            energy += Math.min(rate, spaceE);
 
-        @Override
-        long tickDirect() {
-            int gen = Math.min(rate, cap - energy);
-            energy += gen;
-            progress++;
-            if (progress >= 4) {
-                progress = 0;
-                if (outQty < 64) outQty++;
-            }
-            return gen + pushAlongEdgesDirect(true);
+            int icap = Math.min(cap, MAX_ITEM_QTY);
+            int spaceI = icap > outQty ? icap - outQty : 0;
+            outQty += Math.min(rate, spaceI);
         }
     }
 
     static final class Conduit extends BlockEntity {
         Conduit(int id, int x, int y, int z, int rate) {
-            super(id, x, y, z, 2048, rate);
-        }
-
-        @Override
-        long tickHashMap(HashMap<Long, BlockEntity> world) {
-            // Forward incoming buffer through outQty to downstream consumers
-            if (inQty > 0 && outQty < 64) {
-                int shift = Math.min(inQty, 64 - outQty);
-                inQty -= shift;
-                outQty += shift;
-            }
-            return pushAlongEdgesHashMap(world, true);
-        }
-
-        @Override
-        long tickDirect() {
-            if (inQty > 0 && outQty < 64) {
-                int shift = Math.min(inQty, 64 - outQty);
-                inQty -= shift;
-                outQty += shift;
-            }
-            return pushAlongEdgesDirect(true);
+            super(id, KIND_CONDUIT, x, y, z, CAP_CONDUIT, rate, 0, 0);
         }
     }
 
     static final class Smelter extends BlockEntity {
         Smelter(int id, int x, int y, int z, int rate) {
-            super(id, x, y, z, 8192, rate);
+            super(id, KIND_SMELTER, x, y, z, CAP_SMELTER, rate, DEFAULT_RAW_ITEM, DEFAULT_REFINED_ITEM);
         }
 
         @Override
-        long tickHashMap(HashMap<Long, BlockEntity> world) {
-            long work = 0L;
-            if (energy >= rate && inQty > 0 && outQty < 64) {
-                energy -= rate;
-                progress++;
-                work += rate;
-                if (progress >= 2) {
-                    progress = 0;
-                    inQty--;
-                    outQty++;
-                    work += 32L;
-                }
+        void phaseProcess() {
+            int icap = Math.min(cap, MAX_ITEM_QTY);
+            int spaceO = icap > outQty ? icap - outQty : 0;
+            int maxOps = Math.min(Math.min(inQty, energy), spaceO);
+            if (maxOps > 0) {
+                int nextP = progress + rate;
+                int ready = nextP / SMELT_WORK;
+                int did = Math.min(ready, maxOps);
+                int rem = nextP - did * SMELT_WORK;
+                inQty -= did;
+                energy -= did;
+                outQty += did;
+                progress = Math.min(rem, SMELT_WORK - 1);
             }
-            return work + pushAlongEdgesHashMap(world, true);
-        }
-
-        @Override
-        long tickDirect() {
-            long work = 0L;
-            if (energy >= rate && inQty > 0 && outQty < 64) {
-                energy -= rate;
-                progress++;
-                work += rate;
-                if (progress >= 2) {
-                    progress = 0;
-                    inQty--;
-                    outQty++;
-                    work += 32L;
-                }
-            }
-            return work + pushAlongEdgesDirect(true);
         }
     }
 
     static final class Tank extends BlockEntity {
         Tank(int id, int x, int y, int z, int rate) {
-            super(id, x, y, z, 65536, rate);
-        }
-
-        @Override
-        long tickHashMap(HashMap<Long, BlockEntity> world) {
-            long drained = 0L;
-            // Steady-state sink drain so tanks never stall the factory into a no-op
-            if (energy > cap / 2) {
-                int d = Math.min(rate * 2, energy);
-                energy -= d;
-                drained += d;
-            }
-            if (inQty > 128) {
-                int di = inQty - 128;
-                inQty = 128;
-                outQty = Math.min(4096, outQty + di);
-                drained += di * 8L;
-            }
-            return drained;
-        }
-
-        @Override
-        long tickDirect() {
-            long drained = 0L;
-            if (energy > cap / 2) {
-                int d = Math.min(rate * 2, energy);
-                energy -= d;
-                drained += d;
-            }
-            if (inQty > 128) {
-                int di = inQty - 128;
-                inQty = 128;
-                outQty = Math.min(4096, outQty + di);
-                drained += di * 8L;
-            }
-            return drained;
-        }
-    }
-
-    // Deterministic SplitMix64 PRNG
-    static final class SplitMix64 {
-        private long state;
-        SplitMix64(long seed) { this.state = seed; }
-        long nextLong() {
-            long z = (state += 0x9E3779B97F4A7C15L);
-            z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
-            z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
-            return z ^ (z >>> 31);
-        }
-        int nextInt(int bound) {
-            return (int) Long.remainderUnsigned(nextLong(), bound);
+            super(id, KIND_TANK, x, y, z, CAP_TANK, rate, 0, 0);
         }
     }
 
@@ -298,10 +258,11 @@ public final class JavaBlockEntityBench {
         final double bytesAllocatedPerTick;
         final long gcCountDelta;
         final long gcTimeMsDelta;
+        final long totalTransferred;
         final long checksum;
 
         RunStats(String mode, long[] tickNs, int nodes, int edges, long bytesAlloc,
-                 long gcCount, long gcTimeMs, long checksum) {
+                 long gcCount, long gcTimeMs, long totalTransferred, long checksum) {
             this.mode = mode;
             long sumNs = 0L;
             for (long ns : tickNs) sumNs += ns;
@@ -321,6 +282,7 @@ public final class JavaBlockEntityBench {
             this.bytesAllocatedPerTick = bytesAlloc >= 0 ? (bytesAlloc / (double) n) : -1.0;
             this.gcCountDelta = gcCount;
             this.gcTimeMsDelta = gcTimeMs;
+            this.totalTransferred = totalTransferred;
             this.checksum = checksum;
         }
     }
@@ -350,46 +312,58 @@ public final class JavaBlockEntityBench {
         return new long[]{count, timeMs};
     }
 
-    static RunStats runMode(String mode, boolean useHashMap, HashMap<Long, BlockEntity> world,
-                            BlockEntity[] iterOrder, int edgeCount, int warmup, int ticks) {
-        for (BlockEntity be : iterOrder) be.reset();
+    static long stepOneTick(boolean useHashMap, HashMap<Long, BlockEntity> world, BlockEntity[] all) {
+        if (useHashMap) {
+            for (BlockEntity be : world.values()) be.phaseGenerate();
+            long transferred = 0L;
+            for (BlockEntity src : all) transferred += src.pushEdgesHashMap(world);
+            for (BlockEntity be : world.values()) be.phaseProcess();
+            return transferred;
+        } else {
+            for (BlockEntity be : all) be.phaseGenerate();
+            long transferred = 0L;
+            for (BlockEntity src : all) transferred += src.pushEdgesDirect();
+            for (BlockEntity be : all) be.phaseProcess();
+            return transferred;
+        }
+    }
 
+    static RunStats runMode(String mode, boolean useHashMap, HashMap<Long, BlockEntity> world,
+                            BlockEntity[] all, int edgeCount, int warmup, int ticks) {
+        for (BlockEntity be : all) be.reset();
+
+        // Warmup runs directly into the measured state (matches `marrow bench`, no reset).
         long warmSink = 0L;
         for (int t = 0; t < warmup; t++) {
-            if (useHashMap) {
-                for (BlockEntity be : world.values()) warmSink += be.tickHashMap(world);
-            } else {
-                for (BlockEntity be : iterOrder) warmSink += be.tickDirect();
-            }
+            warmSink += stepOneTick(useHashMap, world, all);
         }
         if (warmSink == Long.MIN_VALUE) System.out.println("never");
-
-        // Reset so warmup and measured checksum start from identical initial state
-        for (BlockEntity be : iterOrder) be.reset();
 
         long[] tickNs = new long[ticks];
         long[] gcBefore = snapshotGc();
         long allocBefore = getThreadAllocatedBytes();
-        long checksum = 0L;
+        long totalTransferred = 0L;
 
         for (int t = 0; t < ticks; t++) {
             long t0 = System.nanoTime();
-            long acc = 0L;
-            if (useHashMap) {
-                for (BlockEntity be : world.values()) acc += be.tickHashMap(world);
-            } else {
-                for (BlockEntity be : iterOrder) acc += be.tickDirect();
-            }
+            totalTransferred += stepOneTick(useHashMap, world, all);
             tickNs[t] = System.nanoTime() - t0;
-            checksum = checksum * 31L + acc;
         }
 
         long allocAfter = getThreadAllocatedBytes();
         long[] gcAfter = snapshotGc();
         long bytesAlloc = (allocBefore >= 0 && allocAfter >= 0) ? (allocAfter - allocBefore) : -1L;
 
-        return new RunStats(mode, tickNs, iterOrder.length, edgeCount, bytesAlloc,
-                gcAfter[0] - gcBefore[0], gcAfter[1] - gcBefore[1], checksum);
+        long totalEnergy = 0L;
+        long totalItems = 0L;
+        for (BlockEntity be : all) {
+            totalEnergy += be.energy;
+            totalItems += (long) be.inQty + (long) be.outQty;
+        }
+        long checksum = totalTransferred ^ totalEnergy ^ totalItems;
+
+        return new RunStats(mode, tickNs, all.length, edgeCount, bytesAlloc,
+                gcAfter[0] - gcBefore[0], gcAfter[1] - gcBefore[1], totalTransferred, checksum);
     }
 
     static String fmt(double v, int digits) {
@@ -417,141 +391,110 @@ public final class JavaBlockEntityBench {
                 + in2 + "\"bytes_allocated_per_tick\": " + (s.bytesAllocated >= 0 ? fmt(s.bytesAllocatedPerTick, 1) : "null") + ",\n"
                 + in2 + "\"gc_count_delta\": " + s.gcCountDelta + ",\n"
                 + in2 + "\"gc_time_ms_delta\": " + s.gcTimeMsDelta + ",\n"
+                + in2 + "\"total_transferred\": " + Long.toUnsignedString(s.totalTransferred) + ",\n"
                 + in2 + "\"checksum\": \"" + Long.toUnsignedString(s.checksum) + "\"\n"
                 + indent + "}";
     }
 
     public static void main(String[] args) throws IOException {
         int nodeCount = 10_000;
+        int requestedEdges = -1;
         int warmupTicks = 200;
         int measuredTicks = 1_000;
-        long seed = 20261222L;
-        Path outPath = Path.of("marrow", "bench", "receipts", "java_blockentity_10k.json");
+        long seed = 0L;
+        Path outPath = Path.of("tests", "bench", "receipts", "java_blockentity_10k.json");
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--nodes" -> nodeCount = Integer.parseInt(args[++i]);
+                case "--edges" -> requestedEdges = Integer.parseInt(args[++i]);
                 case "--warmup" -> warmupTicks = Integer.parseInt(args[++i]);
                 case "--ticks" -> measuredTicks = Integer.parseInt(args[++i]);
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 case "--out" -> outPath = Path.of(args[++i]);
-                default -> {}
+                default -> throw new IllegalArgumentException("Unknown argument: " + args[i]);
             }
         }
+        if (nodeCount < 1) throw new IllegalArgumentException("--nodes must be >= 1");
+        if (warmupTicks < 0) throw new IllegalArgumentException("--warmup must be >= 0");
+        if (measuredTicks < 1) throw new IllegalArgumentException("--ticks must be >= 1");
 
-        SplitMix64 rng = new SplitMix64(seed);
-
-        int nExtractor = (int) Math.round(nodeCount * 0.25);
-        int nConduit = (int) Math.round(nodeCount * 0.35);
-        int nSmelter = (int) Math.round(nodeCount * 0.25);
-        int nTank = Math.max(0, nodeCount - nExtractor - nConduit - nSmelter);
+        int expectedEdges = demoFactoryEdgeCount(nodeCount);
+        if (requestedEdges >= 0 && requestedEdges != expectedEdges) {
+            throw new IllegalArgumentException(
+                    "Requested --edges " + requestedEdges + " does not match sim.build_demo_factory("
+                            + nodeCount + ") which produces exactly " + expectedEdges + " directed edges");
+        }
 
         HashMap<Long, BlockEntity> world = new HashMap<>(nodeCount * 2);
         BlockEntity[] all = new BlockEntity[nodeCount];
-        List<BlockEntity> extractors = new ArrayList<>(nExtractor);
-        List<BlockEntity> conduits = new ArrayList<>(nConduit);
-        List<BlockEntity> smelters = new ArrayList<>(nSmelter);
-        List<BlockEntity> tanks = new ArrayList<>(nTank);
+        int nExtractor = 0;
+        int nConduit = 0;
+        int nSmelter = 0;
+        int nTank = 0;
 
-        // Allocate nodes at unique scattered world coordinates (32x32 chunks, y=0..63)
+        // Exact sim.build_demo_factory(nodeCount) coordinates, kinds, capacities, and rates.
         for (int i = 0; i < nodeCount; i++) {
-            int x, y, z;
-            long key;
-            do {
-                x = rng.nextInt(512) - 256;
-                z = rng.nextInt(512) - 256;
-                y = rng.nextInt(64);
-                key = packBlockPos(x, y, z);
-            } while (world.containsKey(key));
+            int lane = i / 4;
+            int stage = i % 4;
+            int gx = (lane % 64) * 5 + stage;
+            int gz = (lane / 64) * 2;
+            int gy = 64;
 
-            int rate = 32 + rng.nextInt(96);
             BlockEntity be;
-            if (i < nExtractor) {
-                be = new Extractor(i, x, y, z, rate);
-                extractors.add(be);
-            } else if (i < nExtractor + nConduit) {
-                be = new Conduit(i, x, y, z, rate * 2);
-                conduits.add(be);
-            } else if (i < nExtractor + nConduit + nSmelter) {
-                be = new Smelter(i, x, y, z, rate);
-                smelters.add(be);
+            if (stage == 0) {
+                be = new Extractor(i, gx, gy, gz, 8);
+                nExtractor++;
+            } else if (stage == 1) {
+                be = new Conduit(i, gx, gy, gz, 16);
+                nConduit++;
+            } else if (stage == 2) {
+                be = new Smelter(i, gx, gy, gz, 20);
+                nSmelter++;
             } else {
-                be = new Tank(i, x, y, z, rate * 2);
-                tanks.add(be);
+                be = new Tank(i, gx, gy, gz, 16);
+                nTank++;
             }
             all[i] = be;
-            world.put(key, be);
+            BlockEntity prev = world.put(be.packedPos, be);
+            if (prev != null) {
+                throw new IllegalStateException("Duplicate packed BlockPos at node " + i + " (" + gx + "," + gy + "," + gz + ")");
+            }
         }
 
-        // Build realistic factory DAG + cross-links:
-        //   Extractor -> Conduit, Conduit -> Smelter or Conduit or Tank, Smelter -> Conduit or Tank
-        @SuppressWarnings("unchecked")
-        List<BlockEntity>[] adj = new List[nodeCount];
-        for (int i = 0; i < nodeCount; i++) adj[i] = new ArrayList<>(2);
+        // Exact sim.build_demo_factory(nodeCount) edges: j -> j + 1 for stage < 3, rate = 16.
         int edgeCount = 0;
-
-        for (BlockEntity e : extractors) {
-            if (!conduits.isEmpty()) {
-                adj[e.id].add(conduits.get(rng.nextInt(conduits.size())));
-                edgeCount++;
-            }
-            if (!smelters.isEmpty() && rng.nextInt(4) == 0) {
-                adj[e.id].add(smelters.get(rng.nextInt(smelters.size())));
-                edgeCount++;
-            }
-        }
-        for (int i = 0; i < conduits.size(); i++) {
-            BlockEntity c = conduits.get(i);
-            if ((i & 1) == 0 && !smelters.isEmpty()) {
-                adj[c.id].add(smelters.get(rng.nextInt(smelters.size())));
-                edgeCount++;
-            } else if (!tanks.isEmpty()) {
-                adj[c.id].add(tanks.get(rng.nextInt(tanks.size())));
-                edgeCount++;
-            }
-            if (conduits.size() > 1 && rng.nextInt(3) == 0) {
-                BlockEntity peer = conduits.get((i + 1 + rng.nextInt(7)) % conduits.size());
-                if (peer.id != c.id) {
-                    adj[c.id].add(peer);
-                    edgeCount++;
-                }
-            }
-        }
-        for (BlockEntity s : smelters) {
-            if (!conduits.isEmpty() && rng.nextInt(2) == 0) {
-                adj[s.id].add(conduits.get(rng.nextInt(conduits.size())));
-                edgeCount++;
-            } else if (!tanks.isEmpty()) {
-                adj[s.id].add(tanks.get(rng.nextInt(tanks.size())));
+        for (int j = 0; j < nodeCount; j++) {
+            int stage = j % 4;
+            if (stage < 3 && j + 1 < nodeCount) {
+                BlockEntity src = all[j];
+                BlockEntity dst = all[j + 1];
+                src.edgeDstPos = new long[]{dst.packedPos};
+                src.edgeDstRef = new BlockEntity[]{dst};
+                src.edgeRate = new short[]{(short) DEMO_EDGE_RATE};
                 edgeCount++;
             }
         }
 
-        for (BlockEntity be : all) {
-            List<BlockEntity> outs = adj[be.id];
-            be.edgeDstPos = new long[outs.size()];
-            be.edgeDstRef = new BlockEntity[outs.size()];
-            be.edgeRate = new short[outs.size()];
-            for (int k = 0; k < outs.size(); k++) {
-                BlockEntity dst = outs.get(k);
-                be.edgeDstPos[k] = dst.packedPos;
-                be.edgeDstRef[k] = dst;
-                be.edgeRate[k] = (short) (64 + rng.nextInt(192));
-            }
+        if (all.length != nodeCount || world.size() != nodeCount) {
+            throw new IllegalStateException("Node count mismatch: expected " + nodeCount
+                    + ", got array=" + all.length + " world=" + world.size());
         }
-
-        // Capture exact HashMap.values() iteration order so direct_ref_oop runs identical node order
-        BlockEntity[] iterOrder = world.values().toArray(new BlockEntity[0]);
+        if (edgeCount != expectedEdges) {
+            throw new IllegalStateException("Edge count mismatch: expected " + expectedEdges + ", got " + edgeCount);
+        }
 
         System.gc();
-        RunStats hm = runMode("hashmap_blockentity", true, world, iterOrder, edgeCount, warmupTicks, measuredTicks);
+        RunStats hm = runMode("hashmap_blockentity", true, world, all, edgeCount, warmupTicks, measuredTicks);
         System.gc();
-        RunStats dr = runMode("direct_ref_oop", false, world, iterOrder, edgeCount, warmupTicks, measuredTicks);
+        RunStats dr = runMode("direct_ref_oop", false, world, all, edgeCount, warmupTicks, measuredTicks);
 
-        boolean parityOk = hm.checksum == dr.checksum;
+        boolean parityOk = hm.checksum == dr.checksum && hm.totalTransferred == dr.totalTransferred;
         if (!parityOk) {
-            throw new IllegalStateException("Checksum mismatch between hashmap (" + hm.checksum
-                    + ") and direct_ref (" + dr.checksum + ")");
+            throw new IllegalStateException("Checksum mismatch between hashmap ("
+                    + Long.toUnsignedString(hm.checksum) + ", transferred=" + Long.toUnsignedString(hm.totalTransferred)
+                    + ") and direct_ref ("
+                    + Long.toUnsignedString(dr.checksum) + ", transferred=" + Long.toUnsignedString(dr.totalTransferred) + ")");
         }
 
         String json = "{\n"
@@ -568,6 +511,8 @@ public final class JavaBlockEntityBench {
                 + "    \"java_vendor\": " + esc(System.getProperty("java.vendor")) + "\n"
                 + "  },\n"
                 + "  \"config\": {\n"
+                + "    \"topology\": \"demo_factory\",\n"
+                + "    \"topology_source\": \"packages/game/sim/machine.blood::build_demo_factory\",\n"
                 + "    \"node_count\": " + nodeCount + ",\n"
                 + "    \"edge_count\": " + edgeCount + ",\n"
                 + "    \"breakdown\": { \"extractor\": " + nExtractor + ", \"conduit\": " + nConduit
@@ -575,12 +520,16 @@ public final class JavaBlockEntityBench {
                 + "    \"warmup_ticks\": " + warmupTicks + ",\n"
                 + "    \"measured_ticks\": " + measuredTicks + ",\n"
                 + "    \"seed\": " + seed + ",\n"
+                + "    \"deterministic_no_prng\": true,\n"
+                + "    \"reset_after_warmup\": false,\n"
                 + "    \"storage\": \"HashMap<Long, BlockEntity> keyed by packed BlockPos.asLong(x,y,z)\",\n"
                 + "    \"checksum_parity_verified\": " + parityOk + "\n"
                 + "  },\n"
                 + "  \"notes\": [\n"
+                + "    \"Topology, coordinates, capacities, rates, edge order, 3-phase tick semantics, warmup behavior (no reset), and checksum formula match packages/game/sim/machine.blood build_demo_factory and marrow bench identically.\",\n"
+                + "    \"build_demo_factory is strictly deterministic without a PRNG; --seed defaults to 0 for schema parity.\",\n"
                 + "    \"Primary mode (hashmap_blockentity) models standard Minecraft/Forge/Fabric LevelChunk.blockEntities ticking with packed BlockPos HashMap neighbor lookups.\",\n"
-                + "    \"Secondary mode (direct_ref_oop) caches direct BlockEntity[] neighbor references (zero HashMap.get or Long boxing) over the exact same iteration order and verifies identical checksum.\",\n"
+                + "    \"Secondary mode (direct_ref_oop) caches direct BlockEntity[] neighbor references (zero HashMap.get or Long boxing) over contiguous node order and verifies identical checksum.\",\n"
                 + "    \"Top-level avg_us_per_tick, p95_us, bytes_allocated, and nodes_per_sec mirror hashmap_blockentity.\"\n"
                 + "  ],\n"
                 + "  \"avg_us_per_tick\": " + fmt(hm.avgUs, 2) + ",\n"
@@ -597,8 +546,9 @@ public final class JavaBlockEntityBench {
         Files.writeString(outPath, json, StandardCharsets.UTF_8);
 
         System.out.printf(Locale.ROOT,
-                "[JavaBlockEntityBench] nodes=%d edges=%d warmup=%d ticks=%d parity=%s%n",
-                nodeCount, edgeCount, warmupTicks, measuredTicks, parityOk);
+                "[JavaBlockEntityBench] nodes=%d edges=%d warmup=%d ticks=%d transferred=%s checksum=%s parity=%s%n",
+                nodeCount, edgeCount, warmupTicks, measuredTicks,
+                Long.toUnsignedString(hm.totalTransferred), Long.toUnsignedString(hm.checksum), parityOk);
         System.out.printf(Locale.ROOT,
                 "  hashmap_blockentity: avg=%s us/tick  p50=%s us  p95=%s us  p99=%s us  alloc=%d B (%.1f B/tick)  gc=%d (%d ms)  %d nodes/s%n",
                 fmt(hm.avgUs, 2), fmt(hm.p50Us, 2), fmt(hm.p95Us, 2), fmt(hm.p99Us, 2),

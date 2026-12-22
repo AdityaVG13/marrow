@@ -6,16 +6,16 @@ export interface NativeRow {
 }
 
 export const NATIVE_ROWS: NativeRow[] = [
-  { metric: "Native CLI binary", marrow: "922.6 KiB", baseline: "-", note: "marrow.exe (Windows x64)" },
-  { metric: "Pack 200 mods", marrow: "0.57 ms", baseline: "-", note: "36.5 KiB fused image" },
-  { metric: "Warm pack load", marrow: "32.6 µs", baseline: "-", note: "+21.1 µs integrity check" },
-  { metric: "Asset lookup", marrow: "11.6 ns", baseline: "-", note: "Sorted hash lookup" },
+  { metric: "Native CLI binary", marrow: "1.28 MiB", baseline: "-", note: "marrow.exe (Windows x64)" },
+  { metric: "Pack 200 mods", marrow: "0.57 ms", baseline: "-", note: "36.0 KiB fused image" },
+  { metric: "Warm pack load", marrow: "51.2 µs", baseline: "-", note: "+21.1 µs integrity check" },
+  { metric: "Asset lookup", marrow: "11.2 ns", baseline: "-", note: "Sorted hash lookup" },
   { metric: "Reload on save", marrow: "292 ms", baseline: "-", note: "Incremental dev rebuild" },
   {
     metric: "10,000-machine tick",
-    marrow: "28.8 µs",
-    baseline: "393.3 µs",
-    note: "0 B vs 246.2 KB/tick on OpenJDK 25",
+    marrow: "29.5 µs",
+    baseline: "181.4 µs",
+    note: "0 B vs 180.0 KB/tick on OpenJDK 25 (6.15x, bit-exact)",
   },
 ];
 

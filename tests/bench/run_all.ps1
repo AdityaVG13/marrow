@@ -48,8 +48,8 @@ $JavaExe = Resolve-Tool "java" @(
 
 $MarrowExe = Resolve-Tool "marrow" @(
     $MarrowBin,
+    "$env:USERPROFILE\.local\bin\marrow.exe",
     (Join-Path $RepoRoot "dist\marrow.exe"),
-    (Join-Path $RepoRoot "marrow\dist\marrow.exe"),
     (Join-Path $RepoRoot "cli\build\marrow.exe"),
     (Join-Path $RepoRoot "build\marrow.exe"),
     (Join-Path $RepoRoot "target\release\marrow.exe")
@@ -80,7 +80,7 @@ if (-not $SkipJava) {
     if (-not $JavaExe) { throw "java.exe not found; pass -SkipJava to skip." }
     Write-Host "[3/5] Running JavaBlockEntityBench (10,000 nodes)..." -ForegroundColor Yellow
     & $JavaExe (Join-Path $BenchDir "JavaBlockEntityBench.java") `
-        --nodes 10000 --warmup 200 --ticks 1000 `
+        --nodes 10000 --edges 7500 --warmup 200 --ticks 1000 `
         --out (Join-Path $ReceiptsDir "java_blockentity_10k.json")
     if ($LASTEXITCODE -ne 0) { throw "JavaBlockEntityBench.java failed ($LASTEXITCODE)" }
 } else {
@@ -123,12 +123,12 @@ function Read-Json($name) {
 }
 
 function Fmt-MiB($bytes) {
-    if ($null -eq $bytes) { return "—" }
+    if ($null -eq $bytes) { return "-" }
     return ("{0:F2} MiB" -f ($bytes / 1048576.0))
 }
 
 function Fmt-KiB($bytes) {
-    if ($null -eq $bytes) { return "—" }
+    if ($null -eq $bytes) { return "-" }
     return ("{0:F1} KiB" -f ($bytes / 1024.0))
 }
 
@@ -140,8 +140,8 @@ if ($prism) {
     Write-Host "|---|---|---|---:|---:|---:|---:|---|"
     foreach ($inst in $prism.instances) {
         if (-not $inst.present) { continue }
-        $s = if ($null -ne $inst.startup.canonical_startup_s) { "{0:F2} s" -f $inst.startup.canonical_startup_s } else { "—" }
-        $rm = if ($null -ne $inst.startup.reported_mod_count) { $inst.startup.reported_mod_count } else { "—" }
+        $s = if ($null -ne $inst.startup.canonical_startup_s) { "{0:F2} s" -f $inst.startup.canonical_startup_s } else { "-" }
+        $rm = if ($null -ne $inst.startup.reported_mod_count) { $inst.startup.reported_mod_count } else { "-" }
         Write-Host ("| {0} | {1} | {2} {3} | {4} | {5} | {6} | {7} | {8} |" -f `
             $inst.instance_name, $inst.minecraft_version, $inst.loader.name, $inst.loader.version, `
             $inst.mods.top_level_jar_count, $rm, (Fmt-MiB $inst.mods.top_level_jar_bytes), $s, $inst.startup.canonical_startup_source)
@@ -171,10 +171,10 @@ if ($rtx) {
     Write-Host "|---|---:|---|---:|---:|---:|---:|"
     foreach ($cmp in $rtx.comparisons) {
         foreach ($row in $cmp.rows) {
-            $bs = if ($null -ne $row.bloodstream_avg_fps) { "{0:F1} ({1:F1})" -f $row.bloodstream_avg_fps, $row.bloodstream_p1_low_fps } else { "—" }
-            $ir = if ($null -ne $row.iris_avg_fps) { "{0:F1} ({1:F1})" -f $row.iris_avg_fps, $row.iris_p1_low_fps } else { "—" }
-            $ld = if ($null -ne $row.iris_load_ms) { "{0:F0} ms" -f $row.iris_load_ms } else { "—" }
-            $sp = if ($null -ne $row.speedup_vs_iris) { "{0:F2}x" -f $row.speedup_vs_iris } else { "—" }
+            $bs = if ($null -ne $row.bloodstream_avg_fps) { "{0:F1} ({1:F1})" -f $row.bloodstream_avg_fps, $row.bloodstream_p1_low_fps } else { "-" }
+            $ir = if ($null -ne $row.iris_avg_fps) { "{0:F1} ({1:F1})" -f $row.iris_avg_fps, $row.iris_p1_low_fps } else { "-" }
+            $ld = if ($null -ne $row.iris_load_ms) { "{0:F0} ms" -f $row.iris_load_ms } else { "-" }
+            $sp = if ($null -ne $row.speedup_vs_iris) { "{0:F2}x" -f $row.speedup_vs_iris } else { "-" }
             $act = if ($cmp.actual_gl_resolution_bs) { $cmp.actual_gl_resolution_bs } else { $cmp.actual_gl_resolution_iris }
             Write-Host ("| {0} ({1}) | {2} | {3} | {4} | {5} | {6} | {7} |" -f `
                 $cmp.requested_resolution, $act, $cmp.render_distance, $row.pack_name, $bs, $ir, $ld, $sp)
@@ -220,7 +220,7 @@ if ($jbe) {
         Write-Host ("| Marrow siphon SoA (Blood) | {0:F2} | {1:F2} | {2} B | {3:N0} | measured |" -f `
             $ss.avg_us_per_tick, $ss.p95_us, $ss.bytes_allocated, $ss.nodes_per_sec)
     } else {
-        Write-Host "| Marrow siphon SoA (Blood) | — | — | — | — | pending_fuse |"
+        Write-Host "| Marrow siphon SoA (Blood) | - | - | - | - | pending_fuse |"
     }
 }
 

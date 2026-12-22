@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Marrow Benchmark Harness — Standalone Legacy JAR / Mixin / JSON Tax Auditor
+ * Marrow Benchmark Harness - Standalone Legacy JAR / Mixin / JSON Tax Auditor
  *
  * Matches `marrow audit-legacy` semantics: scans any PrismLauncher `mods/` directory
  * strictly read-only, parses ZIP Central Directories directly (zero external deps,
@@ -12,6 +12,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
 
@@ -19,7 +20,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..");
 const DEFAULT_OUT = join(import.meta.dir, "receipts", "legacy_tax_audit.json");
 const DEFAULT_PRISM = process.env.PRISM_ROOT
   ? resolve(process.env.PRISM_ROOT)
-  : join(process.env.APPDATA ?? "C:\\Users\\Lukem\\AppData\\Roaming", "PrismLauncher");
+  : join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "PrismLauncher");
 
 const MAX_INFLATE_BYTES = 4 * 1024 * 1024;
 const td = new TextDecoder("utf-8", { fatal: false });

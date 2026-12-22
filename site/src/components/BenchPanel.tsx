@@ -89,10 +89,7 @@ export function BenchPanel() {
             </table>
           </div>
           <p className="num-note">
-            Measured with marrow.exe (922.6 KiB, Windows x64). Warm pack load maps a 36.5 KiB .clot file with BLAKE3
-            verification. The 10,000-machine tick compares Marrow&apos;s flat-array kernel (7,500 edges, 0 B allocated)
-            against OpenJDK 25 HashMap&lt;Long, BlockEntity&gt; (10,256 edges, 246.2 KB/tick; direct-reference OOP Java
-            measures 166.4 µs and 0.8 B/tick).
+            Measured with marrow.exe (1,340,416 B, Windows x64; core runtime dll + bridge + agent = 1,017,787 B). Warm pack load maps a 36,864 B .clot file (50.8 µs mmap + 0.4 µs header; +21.3 µs full BLAKE3). The 10,000-node tick uses the exact same 7,500-edge topology, 200 warmup + 1,000 measured ticks, and verified bit-exact checksum (62670352) against OpenJDK 25 HashMap&lt;Long, BlockEntity&gt; (181.44 µs/tick, 180.0 KB/tick, 6.15x faster) and cached direct-reference OOP Java (80.03 µs/tick, 0.8 B/tick, 2.71x faster).
           </p>
         </>
       )}
