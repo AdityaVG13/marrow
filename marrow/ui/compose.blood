@@ -100,7 +100,6 @@ priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
     }
     let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
     let raw: [u8] = parsed.plain
-    let adv_x: f32 = FONT_ADVANCE_X * scale
     let max_w: f32 = 0.0f32
     let cur_w: f32 = 0.0f32
     let si: u64 = 0u64
@@ -119,12 +118,15 @@ priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
                     max_w = cur_w
                 }
                 cur_w = 0.0f32
-            } else if b == 32u8 {
-                cur_w += adv_x
-            } else if b != 13u8 && (b & 0xC0u8) != 0x80u8 {
-                cur_w += adv_x + extra
+                i += 1u64
+            } else if b == 13u8 {
+                i += 1u64
+            } else {
+                let (slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..limit], i)
+                let adv: f32 = glyph_advance(slot) * scale
+                cur_w += adv + (if slot == 0u32 { 0.0f32 } else { extra })
+                i += if step > 0u64 { step } else { 1u64 }
             }
-            i += 1u64
         }
         si += 1u64
     }
@@ -207,6 +209,99 @@ pub fn draw_nine_slice(mut ctx: UiContext, sprite_id: u32, r: marrow.Rect, tint:
                 aux1: ns.top
                 aux2: ns.right
                 aux3: ns.bottom
+            },
+        )
+        i += 1u64
+    }
+}
+
+/// Draws a 9-slice sprite from `uKit` into `r` with borders scaled by `scale`.
+/// When `tile_center` is `true`, the interior center quad repeats with `FLAG_TILED`
+/// at `scale` texel density so micro-textured stone surfaces stay crisp instead of
+/// stretching across large panels.
+pub fn draw_nine_slice_scaled(
+    mut ctx: UiContext,
+    sprite_id: u32,
+    r: marrow.Rect,
+    scale: f32,
+    tile_center: bool,
+    tint: u32,
+) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || !(scale > 0.0f32) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
+    if ns.w == 0u16 || ns.h == 0u16 {
+        return
+    }
+    let quads: [theme.SliceQuad; 9] = [theme.slice_quad_zero(); 9]
+    let count: u32 = theme.tessellate_nine_slice(
+        ns,
+        theme.ATLAS_DIM,
+        theme.ATLAS_DIM,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        scale,
+        mut quads,
+    )
+    let sx: u32 = ns.x.to_u32()
+    let sy: u32 = ns.y.to_u32()
+    let sw: u32 = ns.w.to_u32()
+    let sh: u32 = ns.h.to_u32()
+    let sl: u32 = ns.left.to_u32()
+    let sr_in: u32 = ns.right.to_u32()
+    let st: u32 = ns.top.to_u32()
+    let sb: u32 = ns.bottom.to_u32()
+    let cw: u32 = if sw > sl + sr_in { sw - sl - sr_in } else { 0u32 }
+    let ch: u32 = if sh > st + sb { sh - st - sb } else { 0u32 }
+    let u_mid0: u16 = norm_uv_u16(sx + sl, theme.ATLAS_DIM)
+    let u_mid1: u16 = norm_uv_u16(sx + sw - sr_in, theme.ATLAS_DIM)
+    let v_mid0: u16 = norm_uv_u16(sy + st, theme.ATLAS_DIM)
+    let v_mid1: u16 = norm_uv_u16(sy + sh - sb, theme.ATLAS_DIM)
+    let tw_f: f32 = std.f32.floor(cw.to_f32() * scale + 0.5f32)
+    let th_f: f32 = std.f32.floor(ch.to_f32() * scale + 0.5f32)
+    let tw_u8: u8 = if tw_f >= 255.0f32 { 255u8 } else if tw_f <= 1.0f32 { 1u8 } else { tw_f.to_u8() }
+    let th_u8: u8 = if th_f >= 255.0f32 { 255u8 } else if th_f <= 1.0f32 { 1u8 } else { th_f.to_u8() }
+
+    let packed: u32 = pack_rgba_le(tint)
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let q: theme.SliceQuad = quads[i]
+        let is_center: bool = tile_center
+            && cw > 0u32
+            && ch > 0u32
+            && q.u0 == u_mid0
+            && q.u1 == u_mid1
+            && q.v0 == v_mid0
+            && q.v1 == v_mid1
+        let fl: u8 = if is_center { FLAG_KIT_TEX | FLAG_TILED } else { FLAG_KIT_TEX }
+        let a0: u8 = if is_center { tw_u8 } else { ns.left }
+        let a1: u8 = if is_center { th_u8 } else { ns.top }
+        let a2: u8 = if is_center { 0u8 } else { ns.right }
+        let a3: u8 = if is_center { 0u8 } else { ns.bottom }
+        emit_inst(
+            mut ctx,
+            UiInstance {
+                x: q.x
+                y: q.y
+                w: q.w
+                h: q.h
+                u0: q.u0
+                v0: q.v0
+                u1: q.u1
+                v1: q.v1
+                rgba: packed
+                radius_px: 0u8
+                border_px: 0u8
+                clip_idx: ctx.current_clip
+                flags: fl
+                rgba1: 0u32
+                aux0: a0
+                aux1: a1
+                aux2: a2
+                aux3: a3
             },
         )
         i += 1u64
@@ -413,7 +508,6 @@ pub fn draw_rich_text(
     }
     let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
     let raw: [u8] = parsed.plain
-    let adv_x: f32 = FONT_ADVANCE_X * scale
     let line_h: f32 = FONT_LINE_H * scale
     let cell_w: f32 = FONT_CELL_W.to_f32() * scale
     let cell_h: f32 = FONT_CELL_H.to_f32() * scale
@@ -452,34 +546,37 @@ pub fn draw_rich_text(
                 pen_x = x
                 pen_y += line_h
                 seg_start_x = pen_x
-            } else if b == 13u8 || (b & 0xC0u8) == 0x80u8 {
-                // Skip CR and UTF-8 continuation bytes.
-            } else if b == 32u8 {
-                pen_x += adv_x
+                i += 1u64
+            } else if b == 13u8 {
+                i += 1u64
             } else {
-                let ch: u8 = if obf {
-                    (33u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)).to_u8()
-                } else if b >= FONT_FIRST_CHAR && b <= FONT_LAST_CHAR {
-                    b
+                let (decoded_slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..limit], i)
+                let slot: u32 = if obf && decoded_slot != 0u32 {
+                    1u32 + ((b.to_u32() * 37u32 + i.to_u32() * 17u32) % 94u32)
                 } else {
-                    63u8
+                    decoded_slot
                 }
-                if visible_alpha {
-                    let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_uv(ch)
-                    if drop_shadow {
-                        emit_glyph(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                let adv: f32 = glyph_advance(slot) * scale
+                if slot == 0u32 {
+                    pen_x += adv
+                } else {
+                    if visible_alpha {
+                        let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_slot_uv(slot)
+                        if drop_shadow {
+                            emit_glyph(mut ctx, pen_x + scale, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                            if bold {
+                                emit_glyph(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                            }
+                        }
+                        emit_glyph(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
                         if bold {
-                            emit_glyph(mut ctx, pen_x + scale * 2.0f32, pen_y + scale, cell_w, cell_h, u0, v0, u1, v1, sh_packed)
+                            emit_glyph(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
                         }
                     }
-                    emit_glyph(mut ctx, pen_x, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
-                    if bold {
-                        emit_glyph(mut ctx, pen_x + scale, pen_y, cell_w, cell_h, u0, v0, u1, v1, fg_packed)
-                    }
+                    pen_x += adv + (if bold { scale } else { 0.0f32 })
                 }
-                pen_x += adv_x + (if bold { scale } else { 0.0f32 })
+                i += if step > 0u64 { step } else { 1u64 }
             }
-            i += 1u64
         }
         if visible_alpha && pen_x > seg_start_x {
             let sw: f32 = pen_x - seg_start_x

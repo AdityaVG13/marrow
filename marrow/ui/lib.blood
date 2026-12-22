@@ -909,58 +909,378 @@ priv fn consume_text(mut ctx: UiContext, full_id: str) -> Option<str> {
     ctx.pending_text.remove(full_id)
 }
 
+priv const MC_TEXT_PRIMARY: u32 = 0xF0F2F5FFu32
+priv const MC_TEXT_SEC: u32 = 0xB4BAC6FFu32
+priv const MC_TEXT_MUTED: u32 = 0x7A808EFFu32
+priv const MC_TEXT_HOVER: u32 = 0xFFFFA0FFu32
+priv const MC_TEXT_SHADOW_RGB: u32 = 0x0E0F1200u32
+priv const MC_PANEL_BORDER: u32 = 0x09090CFFu32
+priv const MC_PANEL_LO: u32 = 0x16181DFFu32
+priv const MC_HUD_BG: u32 = 0x0E1014D8u32
+priv const MC_HUD_OUTER: u32 = 0x000000FFu32
+priv const MC_HUD_INNER: u32 = 0x3B3F4CFFu32
+priv const MC_INPUT_BG: u32 = 0x0E1014FFu32
+priv const MC_INPUT_BORDER: u32 = 0x5E6472FFu32
+priv const MC_INPUT_HOVER: u32 = 0x9CA2B0FFu32
+priv const MC_INPUT_FOCUS: u32 = 0xFFFFFFFFu32
+priv const MC_ROW_HOVER: u32 = 0x252932FFu32
+priv const MC_ROW_SEL: u32 = 0x363B48FFu32
+priv const MC_ROW_SEL_BORDER: u32 = 0xD0D5E0FFu32
+priv const MC_PLOT_GRID: u32 = 0x2D313CFFu32
+
+/// Returns the integer pixel-art texel scale (`1.0` or `2.0`) used by built-in
+/// Minecraft-native widgets for the active `UiContext` GUI scale.
+pub fn ui_scale(ctx: UiContext) -> f32 {
+    if ctx.gui_scale >= 1.5f32 {
+        2.0f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn snap_px(v: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
+}
+
+priv fn snap_rect(r: marrow.Rect) -> marrow.Rect {
+    let x: f32 = snap_px(r.x)
+    let y: f32 = snap_px(r.y)
+    let w: f32 = max_f32(snap_px(r.w), 0.0f32)
+    let h: f32 = max_f32(snap_px(r.h), 0.0f32)
+    marrow.Rect { x, y, w, h }
+}
+
+priv fn clamp_border_u8(v: f32) -> u8 {
+    let s: f32 = snap_px(v)
+    if s <= 1.0f32 { 1u8 } else if s >= 255.0f32 { 255u8 } else { s.to_u8() }
+}
+
 priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
     if !(scale > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
         return
     }
     let packed: u32 = pack_rgba_le(rgba)
-    let adv_x: f32 = FONT_ADVANCE_X * scale
     let line_h: f32 = FONT_LINE_H * scale
     let cell_w: f32 = FONT_CELL_W.to_f32() * scale
     let cell_h: f32 = FONT_CELL_H.to_f32() * scale
-    let pen_x: f32 = x
-    let pen_y: f32 = y
+    let start_x: f32 = snap_px(x)
+    let pen_x: f32 = start_x
+    let pen_y: f32 = snap_px(y)
     let raw: [u8] = content
     let i: u64 = 0u64
     while i < raw.len() {
         let b: u8 = raw[i]
         if b == 10u8 {
-            pen_x = x
+            pen_x = start_x
             pen_y += line_h
-        } else if b == 13u8 || (b & 0xC0u8) == 0x80u8 {
-            // Skip CR and UTF-8 continuation bytes.
-        } else if b == 32u8 {
-            pen_x += adv_x
+            i += 1u64
+        } else if b == 13u8 {
+            i += 1u64
         } else {
-            let ch: u8 = if b >= FONT_FIRST_CHAR && b <= FONT_LAST_CHAR { b } else { 63u8 }
-            let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_uv(ch)
-            emit_inst(
-                mut ctx,
-                UiInstance {
-                    x: pen_x
-                    y: pen_y
-                    w: cell_w
-                    h: cell_h
-                    u0
-                    v0
-                    u1
-                    v1
-                    rgba: packed
-                    radius_px: 0u8
-                    border_px: 0u8
-                    clip_idx: ctx.current_clip
-                    flags: FLAG_GLYPH
-                    rgba1: 0u32
-                    aux0: 0u8
-                    aux1: 0u8
-                    aux2: 0u8
-                    aux3: 0u8
-                },
-            )
-            pen_x += adv_x
+            let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+            let adv: f32 = glyph_advance(slot) * scale
+            if slot != 0u32 {
+                let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_slot_uv(slot)
+                emit_inst(
+                    mut ctx,
+                    UiInstance {
+                        x: pen_x
+                        y: pen_y
+                        w: cell_w
+                        h: cell_h
+                        u0
+                        v0
+                        u1
+                        v1
+                        rgba: packed
+                        radius_px: 0u8
+                        border_px: 0u8
+                        clip_idx: ctx.current_clip
+                        flags: FLAG_GLYPH
+                        rgba1: 0u32
+                        aux0: 0u8
+                        aux1: 0u8
+                        aux2: 0u8
+                        aux3: 0u8
+                    },
+                )
+            }
+            pen_x += adv
+            i += if step > 0u64 { step } else { 1u64 }
         }
-        i += 1u64
     }
+}
+
+/// Renders UTF-8 proportional bitmap text at `(x, y)` with a crisp hard `scale`-px
+/// offset dark drop shadow (`#0E0F12`, matching `rgba` alpha) on the pixel grid.
+pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
+    if !(scale > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let sx: f32 = snap_px(x)
+    let sy: f32 = snap_px(y)
+    let sh_col: u32 = MC_TEXT_SHADOW_RGB | (rgba & 0xFFu32)
+    draw_text_raw(mut ctx, content, sx + scale, sy + scale, scale, sh_col)
+    draw_text_raw(mut ctx, content, sx, sy, scale, rgba)
+}
+
+/// Truncates UTF-8 string `s` to fit within `max_w` pixels at `scale`, appending
+/// `...` when shortened. Returns `s` unchanged when it already fits.
+pub fn truncate_text(s: str, max_w: f32, scale: f32) -> str {
+    if !(scale > 0.0f32) || !(max_w > 0.0f32) {
+        return ""
+    }
+    if measure_text(s, scale) <= max_w {
+        return s.clone()
+    }
+    let ell_w: f32 = measure_text("...", scale)
+    if max_w <= ell_w {
+        return "..."
+    }
+    let budget: f32 = max_w - ell_w
+    let raw: [u8] = s
+    let acc: f32 = 0.0f32
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+        let adv: f32 = glyph_advance(slot) * scale
+        if acc + adv > budget {
+            break
+        }
+        acc += adv
+        let next_i: u64 = i + (if step > 0u64 { step } else { 1u64 })
+        cut = next_i
+        i = next_i
+    }
+    while cut > 0u64 && raw[cut - 1u64] == 32u8 {
+        cut -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cut + 3u64)
+    let j: u64 = 0u64
+    while j < cut {
+        out.push_byte(raw[j])
+        j += 1u64
+    }
+    out.push_str("...")
+    finish_utf8(out)
+}
+
+/// Draws a sharp-cornered Jade/F3-style translucent dark HUD plate snapped to the
+/// active pixel-art scale (`#0E1014D8` fill, `#000000` outer border, `#3B3F4C` inner rim).
+pub fn hud_plate(mut ctx: UiContext, r: marrow.Rect) {
+    let sr: marrow.Rect = snap_rect(r)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return
+    }
+    let s: f32 = ui_scale(ctx)
+    let bw: u8 = clamp_border_u8(s)
+    rect_fill(mut ctx, sr, MC_HUD_BG, 0u8)
+    rect_border(mut ctx, sr, MC_HUD_OUTER, 0u8, bw)
+    if sr.w > s * 2.0f32 && sr.h > s * 2.0f32 {
+        rect_border(
+            mut ctx,
+            marrow.Rect {
+                x: sr.x + s
+                y: sr.y + s
+                w: sr.w - s * 2.0f32
+                h: sr.h - s * 2.0f32
+            },
+            MC_HUD_INNER,
+            0u8,
+            bw,
+        )
+    }
+}
+
+/// Draws a single recessed dark-slate inset well (`SPR_WELL_DARK`) with tiled
+/// micro-textured interior, matching AE2 terminal and Minecraft list wells.
+pub fn inset_well(mut ctx: UiContext, r: marrow.Rect) {
+    let sr: marrow.Rect = snap_rect(r)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return
+    }
+    draw_nine_slice_scaled(mut ctx, theme.SPR_WELL_DARK, sr, ui_scale(ctx), true, 0xFFFFFFFFu32)
+}
+
+/// Draws a chunky Minecraft-style vertical scrollbar (recessed dark track plus
+/// proportional beveled thumb with grip ridges) inside `r`.
+pub fn scrollbar(mut ctx: UiContext, r: marrow.Rect, offset: i32, visible: i32, total: i32) {
+    let sr: marrow.Rect = snap_rect(r)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return
+    }
+    let s: f32 = ui_scale(ctx)
+    draw_nine_slice_scaled(mut ctx, theme.SPR_SCROLL_TRACK_DARK, sr, s, false, 0xFFFFFFFFu32)
+    let inner_x: f32 = sr.x + s
+    let inner_y: f32 = sr.y + s
+    let inner_w: f32 = max_f32(sr.w - s * 2.0f32, 0.0f32)
+    let inner_h: f32 = max_f32(sr.h - s * 2.0f32, 0.0f32)
+    if !(inner_w > 0.0f32) || !(inner_h > 0.0f32) || total <= 0i32 || visible <= 0i32 {
+        return
+    }
+    let thumb_h: f32 = if total <= visible {
+        inner_h
+    } else {
+        let ratio: f32 = visible.to_f32() / total.to_f32()
+        math.clamp_f32(snap_px(inner_h * ratio), min_f32(15.0f32 * s, inner_h), inner_h)
+    }
+    let max_off: i32 = if total > visible { total - visible } else { 0i32 }
+    let clamped_off: i32 = if offset < 0i32 { 0i32 } else if offset > max_off { max_off } else { offset }
+    let travel: f32 = max_f32(inner_h - thumb_h, 0.0f32)
+    let thumb_y: f32 = if max_off > 0i32 {
+        snap_px(inner_y + travel * (clamped_off.to_f32() / max_off.to_f32()))
+    } else {
+        inner_y
+    }
+    let tint: u32 = if total <= visible { 0xB8BDC9FFu32 } else { 0xFFFFFFFFu32 }
+    draw_nine_slice_scaled(
+        mut ctx,
+        theme.SPR_SCROLL_THUMB_DARK,
+        marrow.Rect { x: inner_x, y: thumb_y, w: inner_w, h: thumb_h },
+        s,
+        false,
+        tint,
+    )
+    // Three crisp horizontal pixel grip ridges centered on the thumb.
+    if inner_w >= s * 5.0f32 && thumb_h >= s * 11.0f32 {
+        let grip_x: f32 = inner_x + s * 2.0f32
+        let grip_w: f32 = inner_w - s * 4.0f32
+        let mid_y: f32 = snap_px(thumb_y + thumb_h * 0.5f32)
+        rect_fill(mut ctx, marrow.Rect { x: grip_x, y: mid_y - s * 2.0f32, w: grip_w, h: s }, 0x262A33FFu32, 0u8)
+        rect_fill(mut ctx, marrow.Rect { x: grip_x, y: mid_y, w: grip_w, h: s }, 0x262A33FFu32, 0u8)
+        rect_fill(mut ctx, marrow.Rect { x: grip_x, y: mid_y + s * 2.0f32, w: grip_w, h: s }, 0x262A33FFu32, 0u8)
+    }
+}
+
+/// Draws a flat borderless selectable row inside a recessed inset well using a
+/// custom display label, semantic node label, optional right-aligned metadata,
+/// and selection accent bar color. Returns `(clicked, hovered)`.
+pub fn list_row_styled(
+    mut ctx: UiContext,
+    id: str,
+    display: str,
+    node_label: str,
+    meta: str,
+    selected: bool,
+    accent_rgba: u32,
+    r: marrow.Rect,
+) -> (bool, bool) {
+    let sr: marrow.Rect = snap_rect(r)
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, sr)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let s: f32 = ui_scale(ctx)
+    let bw: u8 = clamp_border_u8(s)
+
+    if selected {
+        rect_fill(mut ctx, sr, MC_ROW_SEL, 0u8)
+        rect_border(mut ctx, sr, if hovered { 0xFFFFFFFFu32 } else { MC_ROW_SEL_BORDER }, 0u8, bw)
+        if sr.w > s * 3.0f32 && sr.h > s * 2.0f32 {
+            rect_fill(
+                mut ctx,
+                marrow.Rect { x: sr.x + s, y: sr.y + s, w: s * 2.0f32, h: sr.h - s * 2.0f32 },
+                accent_rgba,
+                0u8,
+            )
+        }
+    } else if hovered {
+        rect_fill(mut ctx, sr, MC_ROW_HOVER, 0u8)
+    }
+
+    let pad_l: f32 = if selected { s * 5.0f32 } else { s * 3.0f32 }
+    let pad_r: f32 = s
+    let meta_w: f32 = if meta.len() > 0u64 { measure_text(meta, s) + s * 4.0f32 } else { 0.0f32 }
+    let max_label_w: f32 = max_f32(sr.w - pad_l - pad_r - meta_w, 0.0f32)
+    let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+
+    if display.len() > 0u64 && max_label_w > 0.0f32 {
+        let shown: str = truncate_text(display, max_label_w, s)
+        let col: u32 = if selected {
+            0xFFFFFFFFu32
+        } else if hovered {
+            MC_TEXT_HOVER
+        } else {
+            MC_TEXT_PRIMARY
+        }
+        draw_text_shadow(mut ctx, shown, sr.x + pad_l, ty, s, col)
+    }
+    if meta.len() > 0u64 && sr.w > pad_r + meta_w {
+        let mw: f32 = measure_text(meta, s)
+        draw_text_shadow(mut ctx, meta, sr.x + sr.w - pad_r - mw, ty, s, MC_TEXT_MUTED)
+    }
+
+    record_node(mut ctx, full_id, marrow.UiRole.Button, node_label, 0.0f32, selected || clicked, false, sr)
+    (clicked, hovered)
+}
+
+/// Draws a flat borderless selectable row inside a recessed inset well and returns
+/// `(clicked, hovered)`.
+pub fn list_row(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    meta: str,
+    selected: bool,
+    r: marrow.Rect,
+) -> (bool, bool) {
+    list_row_styled(mut ctx, id, label, label, meta, selected, COLOR_CRIMSON, r)
+}
+
+/// Draws a compact, borderless clickable HUD action chip (such as `[+]` or `[-]`)
+/// that stays flat at rest and highlights sharply on hover.
+pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+    let sr: marrow.Rect = snap_rect(r)
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, sr)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    if hovered {
+        rect_fill(mut ctx, sr, 0xFFFFFF1Eu32, 0u8)
+    }
+    let s: f32 = ui_scale(ctx)
+    if label.len() > 0u64 {
+        let tw: f32 = measure_text(label, s)
+        let tx: f32 = snap_px(sr.x + (sr.w - tw) * 0.5f32)
+        let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+        let col: u32 = if hovered { MC_TEXT_HOVER } else { MC_TEXT_MUTED }
+        draw_text_shadow(mut ctx, label, tx, ty, s, col)
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, sr)
+    clicked
+}
+
+/// Records a semantic `Text` node without emitting additional glyph quads (for
+/// multi-color text already painted directly with `draw_text_shadow`).
+pub fn record_text_node(mut ctx: UiContext, id: str, content: str, bounds: marrow.Rect) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let vis: bool = if bounds.w > 0.0f32 {
+        rect_visible(ctx, bounds)
+    } else {
+        let c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
+        c.w > 0.0f32 && c.h > 0.0f32 && bounds.x >= c.x && bounds.x <= c.x + c.w && bounds.y >= c.y && bounds.y <= c.y + c.h
+    }
+    ctx.nodes.push(UiNode {
+        id: full_id
+        role: marrow.UiRole.Text
+        owner_mod: ctx.owner_mod.clone()
+        label: content.clone()
+        value: 0.0f32
+        checked: false
+        enabled: true
+        focused: false
+        visible: vis
+        bounds
+    })
 }
 
 priv fn push_dec_u64(mut b: std.bytes.Bytes, val: u64) {
@@ -1053,77 +1373,95 @@ priv fn push_fixed_f32(mut b: std.bytes.Bytes, val: f32, trim_zeros: bool) {
     }
 }
 
-priv fn format_slider_value(val: f32) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
-    push_fixed_f32(mut b, val, false)
-    finish_utf8(b)
-}
-
 // ---------------------------------------------------------------------------
 // Eight Orthogonal Widget Implementations (also backing `LiveUi`)
 // ---------------------------------------------------------------------------
 
+priv fn format_slider_caption(label: str, val: f32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(label.len() + 18u64)
+    if label.len() > 0u64 {
+        b.push_str(label)
+        b.push_str(": ")
+    }
+    push_fixed_f32(mut b, val, false)
+    finish_utf8(b)
+}
+
 priv fn panel_impl(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> bool {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    if is_hovered(ctx, r) {
+    if is_hovered(ctx, sr) {
         ctx.capture_mouse = true
     }
-    rect_fill(mut ctx, r, COLOR_CANVAS, RADIUS_3)
-    rect_border(mut ctx, r, COLOR_BORDER, RADIUS_3, 1u8)
-    if title.len() > 0u64 && r.h >= 20.0f32 {
-        let header_h: f32 = min_f32(ROW_H, r.h)
-        let ty: f32 = r.y + (header_h - FONT_LINE_H) * 0.5f32
-        draw_text_raw(mut ctx, title, r.x + 12.0f32, ty, 1.0f32, COLOR_TEXT)
-        if r.w > 2.0f32 && r.h > header_h {
-            rect_fill(
-                mut ctx,
-                marrow.Rect {
-                    x: r.x + 1.0f32
-                    y: r.y + header_h
-                    w: r.w - 2.0f32
-                    h: 1.0f32
-                },
-                COLOR_BORDER_WEAK,
-                0u8,
-            )
-        }
+    if title.len() == 0u64 {
+        hud_plate(mut ctx, sr)
+        record_node(mut ctx, full_id, marrow.UiRole.Panel, title, 0.0f32, true, false, sr)
+        return true
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Panel, title, 0.0f32, true, false, r)
+    let s: f32 = ui_scale(ctx)
+    draw_nine_slice_scaled(mut ctx, theme.SPR_PANEL_DARK, sr, s, true, 0xFFFFFFFFu32)
+    let header_h: f32 = min_f32(if s >= 2.0f32 { 32.0f32 } else { 22.0f32 }, sr.h)
+    let pad_x: f32 = 6.0f32 * s
+    let title_w: f32 = max_f32(sr.w - pad_x * 2.0f32, 0.0f32)
+    if title_w > 0.0f32 && sr.h >= 12.0f32 * s {
+        let top_bevel: f32 = 3.0f32 * s
+        let ty: f32 = snap_px(sr.y + top_bevel + (header_h - top_bevel - FONT_CAP_H * s - s) * 0.5f32)
+        let shown: str = truncate_text(title, title_w, s)
+        draw_text_shadow(mut ctx, shown, sr.x + pad_x, ty, s, MC_TEXT_PRIMARY)
+    }
+    if sr.w > 8.0f32 * s && sr.h > header_h + 4.0f32 * s {
+        let line_x: f32 = sr.x + 4.0f32 * s
+        let line_w: f32 = sr.w - 8.0f32 * s
+        let line_y: f32 = snap_px(sr.y + header_h)
+        rect_fill(mut ctx, marrow.Rect { x: line_x, y: line_y, w: line_w, h: s }, MC_PANEL_LO, 0u8)
+        rect_fill(mut ctx, marrow.Rect { x: line_x, y: line_y + s, w: line_w, h: s }, 0x3F4450FFu32, 0u8)
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Panel, title, 0.0f32, true, false, sr)
     true
 }
 
 priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, r)
+    let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
-    if active {
-        rect_fill(mut ctx, r, COLOR_SURF2, RADIUS_1)
-        rect_border(mut ctx, r, COLOR_BORDER, RADIUS_1, 1u8)
-        if r.w > 12.0f32 && r.h >= 4.0f32 {
-            rect_fill(
-                mut ctx,
-                marrow.Rect {
-                    x: r.x + 6.0f32
-                    y: r.y + r.h - 2.0f32
-                    w: r.w - 12.0f32
-                    h: 2.0f32
-                },
-                COLOR_CRIMSON,
-                1u8,
-            )
+    let s: f32 = ui_scale(ctx)
+
+    let draw_r: marrow.Rect = if active {
+        sr
+    } else {
+        marrow.Rect {
+            x: sr.x
+            y: sr.y + s
+            w: sr.w
+            h: max_f32(sr.h - s, 1.0f32)
         }
-    } else if hovered {
-        rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
+    }
+    let spr: u32 = if active { theme.SPR_TAB_TOP_DARK_ON } else { theme.SPR_TAB_TOP_DARK_OFF }
+    draw_nine_slice_scaled(mut ctx, spr, draw_r, s, false, 0xFFFFFFFFu32)
+    if !active && hovered && draw_r.w > s * 4.0f32 && draw_r.h > s * 3.0f32 {
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: draw_r.x + s * 2.0f32, y: draw_r.y + s * 2.0f32, w: draw_r.w - s * 4.0f32, h: draw_r.h - s * 3.0f32 },
+            0xFFFFFF14u32,
+            0u8,
+        )
     }
     if label.len() > 0u64 {
-        let tw: f32 = measure_text(label, 1.0f32)
-        let tx: f32 = max_f32(r.x + 6.0f32, r.x + (r.w - tw) * 0.5f32)
-        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
-        let col: u32 = if active { COLOR_TEXT } else { COLOR_TEXT_SEC }
-        draw_text_raw(mut ctx, label, tx, ty, 1.0f32, col)
+        let tw: f32 = measure_text(label, s)
+        let tx: f32 = snap_px(max_f32(draw_r.x + s * 2.0f32, draw_r.x + (draw_r.w - tw) * 0.5f32))
+        let ty: f32 = snap_px(draw_r.y + (draw_r.h - FONT_CAP_H * s) * 0.5f32)
+        let col: u32 = if active {
+            0xFFFFFFFFu32
+        } else if hovered {
+            MC_TEXT_HOVER
+        } else {
+            MC_TEXT_SEC
+        }
+        draw_text_shadow(mut ctx, label, tx, ty, s, col)
     }
     record_node(
         mut ctx,
@@ -1133,35 +1471,47 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
         0.0f32,
         active || clicked,
         false,
-        r,
+        sr,
     )
     clicked
 }
 
 priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, r)
+    let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
     let pressed: bool = hovered && ctx.mouse_down
-    let bg: u32 = if pressed {
-        COLOR_SURF3
+    let s: f32 = ui_scale(ctx)
+    let spr: u32 = if pressed {
+        theme.SPR_BTN_DARK_PRESSED
     } else if hovered {
-        COLOR_SURF2
+        theme.SPR_BTN_DARK_HOVER
     } else {
-        COLOR_SURF1
+        theme.SPR_BTN_DARK_IDLE
     }
-    rect_fill(mut ctx, r, bg, RADIUS_2)
-    rect_border(mut ctx, r, COLOR_BORDER, RADIUS_2, 1u8)
+    draw_nine_slice_scaled(mut ctx, spr, sr, s, true, 0xFFFFFFFFu32)
     if label.len() > 0u64 {
-        let tw: f32 = measure_text(label, 1.0f32)
-        let tx: f32 = max_f32(r.x + 8.0f32, r.x + (r.w - tw) * 0.5f32)
-        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
-        draw_text_raw(mut ctx, label, tx, ty, 1.0f32, COLOR_TEXT)
+        let pad: f32 = s * 3.0f32
+        let max_w: f32 = max_f32(sr.w - pad * 2.0f32, 0.0f32)
+        let shown: str = truncate_text(label, max_w, s)
+        let tw: f32 = measure_text(shown, s)
+        let tx: f32 = snap_px(max_f32(sr.x + pad, sr.x + (sr.w - tw) * 0.5f32))
+        let press_off: f32 = if pressed { s } else { 0.0f32 }
+        let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32 + press_off)
+        let col: u32 = if pressed {
+            0xD8DCE4FFu32
+        } else if hovered {
+            MC_TEXT_HOVER
+        } else {
+            MC_TEXT_PRIMARY
+        }
+        draw_text_shadow(mut ctx, shown, tx, ty, s, col)
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, r)
+    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, sr)
     clicked
 }
 
@@ -1174,10 +1524,11 @@ priv fn slider_impl(
     hi: f32,
     r: marrow.Rect,
 ) -> f32 {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
     let min_v: f32 = if lo <= hi { lo } else { hi }
     let max_v: f32 = if lo <= hi { hi } else { lo }
-    let hovered: bool = is_hovered(ctx, r)
+    let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
@@ -1188,8 +1539,8 @@ priv fn slider_impl(
     let next: f32 = if consume_slider(mut ctx, full_id) is .Some(ov) {
         math.clamp_f32(ov, min_v, max_v)
     } else if dragging {
-        let t: f32 = if r.w > 0.0f32 {
-            math.clamp01((ctx.mouse_x - r.x) / r.w)
+        let t: f32 = if sr.w > 0.0f32 {
+            math.clamp01((ctx.mouse_x - sr.x) / sr.w)
         } else {
             0.0f32
         }
@@ -1205,54 +1556,51 @@ priv fn slider_impl(
         0.0f32
     }
 
-    let track_h: f32 = 6.0f32
-    let track_y: f32 = if r.h >= 20.0f32 {
-        if label.len() > 0u64 {
-            draw_text_raw(mut ctx, label, r.x + 2.0f32, r.y + 3.0f32, 1.0f32, COLOR_TEXT_SEC)
+    let s: f32 = ui_scale(ctx)
+    let bw: u8 = clamp_border_u8(s)
+    let active_hl: bool = hovered || dragging
+    // Recessed Minecraft slider groove.
+    rect_fill(mut ctx, sr, 0x16181EFFu32, 0u8)
+    if sr.w > s * 2.0f32 && sr.h > s * 2.0f32 {
+        rect_fill(mut ctx, marrow.Rect { x: sr.x + s, y: sr.y + s, w: sr.w - s * 2.0f32, h: s }, 0x0D0F13FFu32, 0u8)
+        rect_fill(mut ctx, marrow.Rect { x: sr.x + s, y: sr.y + sr.h - s * 2.0f32, w: sr.w - s * 2.0f32, h: s }, 0x2F333EFFu32, 0u8)
+        // Subtle quarter notch ticks inside the groove.
+        let tick_h: f32 = min_f32(s * 3.0f32, max_f32(sr.h - s * 4.0f32, 0.0f32))
+        if tick_h > 0.0f32 && sr.w > s * 24.0f32 {
+            let tick_y: f32 = snap_px(sr.y + sr.h - s * 2.0f32 - tick_h)
+            rect_fill(mut ctx, marrow.Rect { x: snap_px(sr.x + sr.w * 0.25f32), y: tick_y, w: s, h: tick_h }, 0x2A2E38FFu32, 0u8)
+            rect_fill(mut ctx, marrow.Rect { x: snap_px(sr.x + sr.w * 0.50f32), y: tick_y, w: s, h: tick_h }, 0x353A47FFu32, 0u8)
+            rect_fill(mut ctx, marrow.Rect { x: snap_px(sr.x + sr.w * 0.75f32), y: tick_y, w: s, h: tick_h }, 0x2A2E38FFu32, 0u8)
         }
-        let val_str: str = format_slider_value(next)
-        let vw: f32 = measure_text(val_str, 1.0f32)
-        draw_text_raw(
-            mut ctx,
-            val_str,
-            max_f32(r.x + 2.0f32, r.x + r.w - vw - 2.0f32),
-            r.y + 3.0f32,
-            1.0f32,
-            COLOR_TEXT,
-        )
-        r.y + r.h - track_h - 4.0f32
-    } else {
-        r.y + (r.h - track_h) * 0.5f32
     }
+    rect_border(mut ctx, sr, if active_hl { 0xFFFFFFFFu32 } else { MC_PANEL_BORDER }, 0u8, bw)
 
-    let track: marrow.Rect = marrow.Rect { x: r.x, y: track_y, w: r.w, h: track_h }
-    rect_fill(mut ctx, track, if hovered || dragging { COLOR_SURF2 } else { COLOR_SURF1 }, 3u8)
-    rect_border(mut ctx, track, COLOR_BORDER_WEAK, 3u8, 1u8)
-
-    let fill_w: f32 = r.w * norm
-    if fill_w > 0.0f32 {
-        rect_fill(
-            mut ctx,
-            marrow.Rect { x: r.x, y: track_y, w: fill_w, h: track_h },
-            COLOR_CRIMSON,
-            3u8,
-        )
-    }
-
-    let thumb_w: f32 = 10.0f32
-    let thumb_h: f32 = 12.0f32
-    let thumb_x: f32 = math.clamp_f32(
-        r.x + fill_w - thumb_w * 0.5f32,
-        r.x,
-        max_f32(r.x, r.x + r.w - thumb_w),
-    )
-    let thumb_y: f32 = track_y + (track_h - thumb_h) * 0.5f32
-    rect_fill(
+    // Chunky beveled sliding stone knob (8 texels wide, full slider height).
+    let knob_w: f32 = min_f32(8.0f32 * s, max_f32(sr.w, 0.0f32))
+    let knob_x: f32 = snap_px(math.clamp_f32(
+        sr.x + norm * max_f32(sr.w - knob_w, 0.0f32),
+        sr.x,
+        max_f32(sr.x, sr.x + sr.w - knob_w),
+    ))
+    let knob_spr: u32 = if active_hl { theme.SPR_BTN_DARK_HOVER } else { theme.SPR_BTN_DARK_IDLE }
+    draw_nine_slice_scaled(
         mut ctx,
-        marrow.Rect { x: thumb_x, y: thumb_y, w: thumb_w, h: thumb_h },
-        COLOR_TEXT,
-        3u8,
+        knob_spr,
+        marrow.Rect { x: knob_x, y: sr.y, w: knob_w, h: sr.h },
+        s,
+        false,
+        0xFFFFFFFFu32,
     )
+
+    // Centered Minecraft-style "Label: 1.00" caption across the slider.
+    let caption: str = format_slider_caption(label, next)
+    let pad: f32 = s * 3.0f32
+    let max_tw: f32 = max_f32(sr.w - pad * 2.0f32, 0.0f32)
+    let shown: str = truncate_text(caption, max_tw, s)
+    let tw: f32 = measure_text(shown, s)
+    let tx: f32 = snap_px(max_f32(sr.x + pad, sr.x + (sr.w - tw) * 0.5f32))
+    let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+    draw_text_shadow(mut ctx, shown, tx, ty, s, if active_hl { MC_TEXT_HOVER } else { MC_TEXT_PRIMARY })
 
     record_node(
         mut ctx,
@@ -1262,47 +1610,51 @@ priv fn slider_impl(
         next,
         false,
         dragging,
-        r,
+        sr,
     )
     next
 }
 
 priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, r)
+    let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
     let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
     let next: bool = if clicked { !on } else { on }
+    let s: f32 = ui_scale(ctx)
+    let bw: u8 = clamp_border_u8(s)
 
     if hovered {
-        rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
+        rect_fill(mut ctx, sr, 0xFFFFFF12u32, 0u8)
     }
+
+    let box_sz: f32 = snap_px(min_f32(10.0f32 * s, min_f32(sr.w, sr.h)))
+    let bx: f32 = snap_px(sr.x + sr.w - box_sz)
+    let by: f32 = snap_px(sr.y + (sr.h - box_sz) * 0.5f32)
+    let box_r: marrow.Rect = marrow.Rect { x: bx, y: by, w: box_sz, h: box_sz }
+    let spr: u32 = if next { theme.SPR_CHECK_DARK_ON } else { theme.SPR_CHECK_DARK_OFF }
+    draw_nine_slice_scaled(mut ctx, spr, box_r, s, false, 0xFFFFFFFFu32)
+    if hovered && box_sz > 0.0f32 {
+        rect_border(mut ctx, box_r, 0xFFFFFFFFu32, 0u8, bw)
+    }
+
     if label.len() > 0u64 {
-        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
-        let col: u32 = if next { COLOR_TEXT } else { COLOR_TEXT_SEC }
-        draw_text_raw(mut ctx, label, r.x + 2.0f32, ty, 1.0f32, col)
-    }
-
-    let sw: f32 = min_f32(30.0f32, max_f32(r.w, 0.0f32))
-    let sh: f32 = min_f32(16.0f32, max_f32(r.h, 0.0f32))
-    let sx: f32 = r.x + r.w - sw
-    let sy: f32 = r.y + (r.h - sh) * 0.5f32
-    let pill: marrow.Rect = marrow.Rect { x: sx, y: sy, w: sw, h: sh }
-    rect_fill(mut ctx, pill, if next { COLOR_CRIMSON } else { COLOR_SURF2 }, 8u8)
-    rect_border(mut ctx, pill, COLOR_BORDER, 8u8, 1u8)
-
-    let knob_d: f32 = max_f32(sh - 4.0f32, 0.0f32)
-    if knob_d > 0.0f32 && sw >= knob_d + 4.0f32 {
-        let kx: f32 = if next { sx + sw - knob_d - 2.0f32 } else { sx + 2.0f32 }
-        let ky: f32 = sy + 2.0f32
-        rect_fill(
-            mut ctx,
-            marrow.Rect { x: kx, y: ky, w: knob_d, h: knob_d },
-            COLOR_TEXT,
-            6u8,
-        )
+        let max_lw: f32 = max_f32(bx - sr.x - s * 4.0f32, 0.0f32)
+        if max_lw > 0.0f32 {
+            let shown: str = truncate_text(label, max_lw, s)
+            let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+            let col: u32 = if hovered {
+                MC_TEXT_HOVER
+            } else if next {
+                MC_TEXT_PRIMARY
+            } else {
+                MC_TEXT_SEC
+            }
+            draw_text_shadow(mut ctx, shown, sr.x + s, ty, s, col)
+        }
     }
 
     record_node(
@@ -1313,39 +1665,25 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
         if next { 1.0f32 } else { 0.0f32 },
         next,
         false,
-        r,
+        sr,
     )
     next
 }
 
 priv fn text_impl(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgba: u32) {
-    let full_id: str = qualify_id(ctx.owner_mod, id)
-    let tw: f32 = measure_text(content, 1.0f32)
-    let bounds: marrow.Rect = marrow.Rect { x, y, w: tw, h: FONT_LINE_H }
-    draw_text_raw(mut ctx, content, x, y, 1.0f32, rgba)
-    let vis: bool = if tw > 0.0f32 {
-        rect_visible(ctx, bounds)
-    } else {
-        let c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
-        c.w > 0.0f32 && c.h > 0.0f32 && x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h
-    }
-    ctx.nodes.push(UiNode {
-        id: full_id
-        role: marrow.UiRole.Text
-        owner_mod: ctx.owner_mod.clone()
-        label: content.clone()
-        value: 0.0f32
-        checked: false
-        enabled: true
-        focused: false
-        visible: vis
-        bounds
-    })
+    let s: f32 = ui_scale(ctx)
+    let sx: f32 = snap_px(x)
+    let sy: f32 = snap_px(y)
+    let tw: f32 = measure_text(content, s)
+    let bounds: marrow.Rect = marrow.Rect { x: sx, y: sy, w: tw, h: FONT_LINE_H * s }
+    draw_text_shadow(mut ctx, content, sx, sy, s, rgba)
+    record_text_node(mut ctx, id, content, bounds)
 }
 
-priv fn input_impl(mut ctx: UiContext, id: str, val: str, r: marrow.Rect) -> str {
+priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: marrow.Rect) -> str {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    let hovered: bool = is_hovered(ctx, r)
+    let hovered: bool = is_hovered(ctx, sr)
     if hovered {
         ctx.capture_mouse = true
     }
@@ -1362,47 +1700,75 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, r: marrow.Rect) -> str
         val.clone()
     }
     let focused: bool = ctx.focused_id == full_id
+    let s: f32 = ui_scale(ctx)
+    let bw: u8 = clamp_border_u8(s)
 
-    rect_fill(mut ctx, r, if hovered && !focused { COLOR_SURF2 } else { COLOR_SURF1 }, RADIUS_1)
-    rect_border(mut ctx, r, if focused { COLOR_INDIGO } else { COLOR_BORDER }, RADIUS_1, 1u8)
+    let border_col: u32 = if focused {
+        MC_INPUT_FOCUS
+    } else if hovered {
+        MC_INPUT_HOVER
+    } else {
+        MC_INPUT_BORDER
+    }
+    rect_fill(mut ctx, sr, MC_INPUT_BG, 0u8)
+    rect_border(mut ctx, sr, border_col, 0u8, bw)
+    if sr.w > s * 2.0f32 && sr.h > s * 2.0f32 && !focused {
+        rect_fill(mut ctx, marrow.Rect { x: sr.x + s, y: sr.y + s, w: sr.w - s * 2.0f32, h: s }, 0x07080AFFu32, 0u8)
+    }
 
+    let pad_x: f32 = s * 3.0f32
     let inner: marrow.Rect = marrow.Rect {
-        x: r.x + 6.0f32
-        y: r.y + 2.0f32
-        w: max_f32(r.w - 12.0f32, 0.0f32)
-        h: max_f32(r.h - 4.0f32, 0.0f32)
+        x: sr.x + s * 2.0f32
+        y: sr.y + s
+        w: max_f32(sr.w - s * 4.0f32, 0.0f32)
+        h: max_f32(sr.h - s * 2.0f32, 0.0f32)
     }
     let _: u8 = push_clip(mut ctx, inner)
-    let tx: f32 = r.x + 8.0f32
-    let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
-    draw_text_raw(mut ctx, next, tx, ty, 1.0f32, COLOR_TEXT)
+    let tx: f32 = sr.x + pad_x
+    let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
+    if next.len() > 0u64 {
+        draw_text_shadow(mut ctx, next, tx, ty, s, MC_TEXT_PRIMARY)
+    } else if placeholder.len() > 0u64 && !focused {
+        draw_text_shadow(mut ctx, placeholder, tx, ty, s, MC_TEXT_MUTED)
+    }
     if focused {
-        let caret_x: f32 = tx + measure_text(next, 1.0f32)
+        let caret_x: f32 = snap_px(tx + measure_text(next, s))
         rect_fill(
             mut ctx,
             marrow.Rect {
                 x: caret_x
-                y: ty - 1.0f32
-                w: 1.0f32
-                h: FONT_LINE_H + 2.0f32
+                y: ty - s
+                w: s
+                h: FONT_CAP_H * s + s * 2.0f32
             },
-            COLOR_TEXT,
+            MC_TEXT_PRIMARY,
             0u8,
         )
     }
     pop_clip(mut ctx)
 
-    record_node(mut ctx, full_id, marrow.UiRole.Input, next, 0.0f32, false, focused, r)
+    record_node(mut ctx, full_id, marrow.UiRole.Input, next, 0.0f32, false, focused, sr)
     next
 }
 
 priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+    let sr: marrow.Rect = snap_rect(r)
     let full_id: str = qualify_id(ctx.owner_mod, id)
-    if is_hovered(ctx, r) {
+    if is_hovered(ctx, sr) {
         ctx.capture_mouse = true
     }
-    rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
-    rect_border(mut ctx, r, COLOR_BORDER_WEAK, RADIUS_1, 1u8)
+    let s: f32 = ui_scale(ctx)
+    draw_nine_slice_scaled(mut ctx, theme.SPR_WELL_DARK, sr, s, false, 0xFFFFFFFFu32)
+
+    let inset: f32 = s * 2.0f32
+    let ix: f32 = sr.x + inset
+    let iy: f32 = sr.y + inset
+    let iw: f32 = max_f32(sr.w - inset * 2.0f32, 0.0f32)
+    let ih: f32 = max_f32(sr.h - inset * 2.0f32, 0.0f32)
+    if iw > 0.0f32 && ih >= s * 6.0f32 {
+        rect_fill(mut ctx, marrow.Rect { x: ix, y: snap_px(iy + ih * 0.333f32), w: iw, h: s }, MC_PLOT_GRID, 0u8)
+        rect_fill(mut ctx, marrow.Rect { x: ix, y: snap_px(iy + ih * 0.666f32), w: iw, h: s }, MC_PLOT_GRID, 0u8)
+    }
 
     let n: u64 = samples.len()
     let has_finite: bool = false
@@ -1410,34 +1776,26 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
     let max_v: f32 = 0.0f32
     let i: u64 = 0u64
     while i < n {
-        let s: f32 = samples[i]
-        if std.f32.is_finite(s) {
+        let sv: f32 = samples[i]
+        if std.f32.is_finite(sv) {
             if !has_finite {
-                min_v = s
-                max_v = s
+                min_v = sv
+                max_v = sv
                 has_finite = true
             } else {
-                if s < min_v {
-                    min_v = s
-                }
-                if s > max_v {
-                    max_v = s
-                }
+                if sv < min_v { min_v = sv }
+                if sv > max_v { max_v = sv }
             }
         }
         i += 1u64
     }
 
-    let ix: f32 = r.x + 4.0f32
-    let iy: f32 = r.y + 4.0f32
-    let iw: f32 = max_f32(r.w - 8.0f32, 0.0f32)
-    let ih: f32 = max_f32(r.h - 8.0f32, 0.0f32)
     if has_finite && iw > 0.0f32 && ih > 0.0f32 {
         let span: f32 = max_v - min_v
         let bars: u64 = if n <= MAX_PLOT_BARS { n } else { MAX_PLOT_BARS }
         let bars_f: f32 = bars.to_f32()
         let slot_w: f32 = iw / bars_f
-        let bar_w: f32 = max_f32(slot_w - 1.0f32, 1.0f32)
+        let bar_w: f32 = max_f32(std.f32.floor(slot_w), 1.0f32)
         let bi: u64 = 0u64
         while bi < bars {
             let si: u64 = (bi * n) / bars
@@ -1448,9 +1806,9 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
             } else {
                 0.5f32
             }
-            let bh: f32 = max_f32(t * ih, 1.0f32)
-            let bx: f32 = ix + bi.to_f32() * slot_w
-            let by: f32 = iy + ih - bh
+            let bh: f32 = max_f32(snap_px(t * ih), 1.0f32)
+            let bx: f32 = snap_px(ix + bi.to_f32() * slot_w)
+            let by: f32 = snap_px(iy + ih - bh)
             rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bar_w, h: bh }, rgba, 0u8)
             bi += 1u64
         }
@@ -1462,25 +1820,26 @@ priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, r
     } else {
         0.0f32
     }
-    record_node(mut ctx, full_id, marrow.UiRole.Plot, "", latest, false, false, r)
+    record_node(mut ctx, full_id, marrow.UiRole.Plot, "", latest, false, false, sr)
 }
 
-/// Draws a titled oc-2 panel container at `r` and returns `true` while open.
+/// Draws a Minecraft-native dark-slate beveled 9-slice panel at `r` (or a sharp
+/// Jade/F3 translucent HUD plate when `title` is empty) and returns `true`.
 pub fn panel(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> bool {
     panel_impl(mut ctx, id, title, r)
 }
 
-/// Draws a selectable navigation tab at `r` and returns `true` on the frame clicked.
+/// Draws a tactile beveled Minecraft navigation tab at `r` and returns `true` when clicked.
 pub fn tab(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
     tab_impl(mut ctx, id, label, active, r)
 }
 
-/// Draws a push button at `r` and returns `true` on the frame clicked.
+/// Draws a beveled Minecraft stone-slate push button at `r` and returns `true` when clicked.
 pub fn button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
     button_impl(mut ctx, id, label, r)
 }
 
-/// Draws a bounded numeric slider clamped to `[lo, hi]` and returns its updated value.
+/// Draws a notched Minecraft slider clamped to `[lo, hi]` and returns its updated value.
 pub fn slider(
     mut ctx: UiContext,
     id: str,
@@ -1493,22 +1852,27 @@ pub fn slider(
     slider_impl(mut ctx, id, label, val, lo, hi, r)
 }
 
-/// Draws a boolean toggle switch at `r` and returns its updated `on` state.
+/// Draws a square beveled Minecraft checkbox toggle at `r` and returns its updated state.
 pub fn toggle(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
     toggle_impl(mut ctx, id, label, on, r)
 }
 
-/// Draws a bitmap text label at `(x, y)` tinted with canonical `0xRRGGBBAA` `rgba`.
+/// Draws drop-shadowed proportional bitmap text at `(x, y)` tinted with `rgba`.
 pub fn text(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgba: u32) {
     text_impl(mut ctx, id, content, x, y, rgba)
 }
 
-/// Draws a single-line text input at `r` and returns its updated string value.
+/// Draws a single-line Minecraft EditBox at `r` and returns its updated string value.
 pub fn input(mut ctx: UiContext, id: str, val: str, r: marrow.Rect) -> str {
-    input_impl(mut ctx, id, val, r)
+    input_impl(mut ctx, id, val, "", r)
 }
 
-/// Draws a sparkline bar plot of `samples` inside `r` using `0xRRGGBBAA` `rgba`.
+/// Draws a single-line Minecraft EditBox at `r` with muted placeholder hint text.
+pub fn input_placeholder(mut ctx: UiContext, id: str, val: str, placeholder: str, r: marrow.Rect) -> str {
+    input_impl(mut ctx, id, val, placeholder, r)
+}
+
+/// Draws a recessed sparkline bar plot of `samples` inside `r` using `0xRRGGBBAA` `rgba`.
 pub fn plot(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
     plot_impl(mut ctx, id, samples, r, rgba)
 }
@@ -1760,7 +2124,7 @@ pub layer LiveUi(s: std.sync.Shared<std.sync.Mutex<UiContext>>): marrow.Ui {
     }
     fn input(id: str, val: str, r: marrow.Rect) -> str {
         std.sync.Shared.with_mutex<UiContext, str>(s, |mut ctx: UiContext| -> str {
-            input_impl(mut ctx, id, val, r)
+            input_impl(mut ctx, id, val, "", r)
         })
     }
     fn plot(id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
