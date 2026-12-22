@@ -277,6 +277,11 @@ priv fn next_generation(gen: u32) -> u32 {
     gen + 1u32
 }
 
+@overflow(wrap)
+priv fn next_generation_u64(gen: u64) -> u64 {
+    gen + 1u64
+}
+
 /// O(1), zero-allocation-after-init multi-layer `GL_TEXTURE_2D_ARRAY` LRU cache
 /// mapping canonical `u64` keys to tiles across up to `64` `1024x1024` layers.
 ///
@@ -334,6 +339,10 @@ pub struct ItemIconAtlas {
     priv free_head: u16,
     /// High-water mark of never-allocated slots (`0..=slot_cap`).
     priv next_fresh: u16,
+    /// Per-slot monotonic generation counter incremented on eviction, removal, or `clear_all`.
+    priv slot_gens: Vec<u64>,
+    /// Monotonic counter incremented on every LRU slot eviction (wraps on `u64` overflow).
+    priv eviction_gen_inner: u64,
     /// Configured tile width and height in pixels (power of two in `16..=1024`).
     pub tile_px: u32,
     /// Number of tile columns and rows per `1024x1024` layer (`1024 / tile_px`).
@@ -414,6 +423,8 @@ pub fn ItemIconAtlas.with_config(layers: u8, tile_px: u32) -> ItemIconAtlas {
         free_next: Vec.filled<u16>(slot_cap, ICON_NONE),
         free_head: ICON_NONE,
         next_fresh: 0u16,
+        slot_gens: Vec.filled<u64>(slot_cap, 0u64),
+        eviction_gen_inner: 0u64,
         tile_px: tp,
         grid: grid,
         layers: clamped_layers,
@@ -663,6 +674,8 @@ priv fn touch_slot_u16_evicting(
             table_remove(mut atlas, atlas.keys[su])
             lru_remove(mut atlas, slot)
             bake_unlink(mut atlas, slot)
+            atlas.slot_gens[su] = next_generation_u64(atlas.slot_gens[su])
+            atlas.eviction_gen_inner = next_generation_u64(atlas.eviction_gen_inner)
         } else {
             let cap: u16 = atlas.slot_cap.to_u16()
             if atlas.used < cap {
@@ -682,6 +695,7 @@ priv fn touch_slot_u16_evicting(
     let victim: u16 = atlas.lru_tail
     if victim == ICON_NONE || victim.to_u64() >= atlas.slot_cap {
         atlas.clear_all()
+        atlas.eviction_gen_inner = next_generation_u64(atlas.eviction_gen_inner)
         atlas.used = 1u16
         atlas.next_fresh = 1u16
         atlas.keys[0u64] = canonical_key
@@ -700,6 +714,8 @@ priv fn touch_slot_u16_evicting(
     table_insert(mut atlas, canonical_key, victim)
     lru_move_front(mut atlas, victim)
     atlas.evictions = std.u64.saturating_add(atlas.evictions, 1u64)
+    atlas.eviction_gen_inner = next_generation_u64(atlas.eviction_gen_inner)
+    atlas.slot_gens[vu] = next_generation_u64(atlas.slot_gens[vu])
     bake_enqueue(mut atlas, victim)
     (victim, false, .Some(old_key))
 }
@@ -927,6 +943,23 @@ pub fn ItemIconAtlas.last_used_frame(atlas: ItemIconAtlas, slot: u16) -> u64 {
     atlas.last_used_frames[su]
 }
 
+/// Returns the monotonic counter incremented on every LRU slot eviction (wrapping on `u64` overflow).
+/// Performs zero heap allocations in O(1).
+pub fn ItemIconAtlas.eviction_gen(atlas: ItemIconAtlas) -> u64 {
+    atlas.eviction_gen_inner
+}
+
+/// Returns the per-slot monotonic generation counter for `slot` (incremented on eviction,
+/// removal, or `clear_all`, wrapping on `u64` overflow), or `0` when `slot >= capacity`.
+/// Performs zero heap allocations in O(1).
+pub fn ItemIconAtlas.slot_gen(atlas: ItemIconAtlas, slot: u16) -> u64 {
+    let su: u64 = slot.to_u64()
+    if su >= atlas.slot_cap {
+        return 0u64
+    }
+    atlas.slot_gens[su]
+}
+
 /// Returns `true` when `entry` matches `atlas.generation`, refers to an in-bounds
 /// occupied slot, and has not been invalidated by a reload.
 pub fn ItemIconAtlas.is_entry_current(atlas: ItemIconAtlas, entry: IconAtlasEntry) -> bool {
@@ -1073,6 +1106,7 @@ pub fn ItemIconAtlas.clear_all(mut atlas: ItemIconAtlas) {
         atlas.bake_next[i] = ICON_NONE
         atlas.pending_bake[i] = false
         atlas.free_next[i] = ICON_NONE
+        atlas.slot_gens[i] = next_generation_u64(atlas.slot_gens[i])
         i += 1u64
     }
     let j: u64 = 0u64
@@ -1107,6 +1141,7 @@ pub fn ItemIconAtlas.remove_entry(mut atlas: ItemIconAtlas, canonical_key: u64) 
     atlas.occupied[su] = false
     atlas.keys[su] = 0u64
     atlas.last_used_frames[su] = 0u64
+    atlas.slot_gens[su] = next_generation_u64(atlas.slot_gens[su])
     atlas.free_next[su] = atlas.free_head
     atlas.free_head = slot
     if atlas.used > 0u16 {
@@ -1118,4 +1153,67 @@ pub fn ItemIconAtlas.remove_entry(mut atlas: ItemIconAtlas, canonical_key: u64) 
 /// Alias for `ItemIconAtlas.clear_all` (clears all slots and bumps `generation`).
 pub fn ItemIconAtlas.invalidate(mut atlas: ItemIconAtlas) {
     atlas.clear_all()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ia_check_eviction_gen_zero_alloc(mut atlas: ItemIconAtlas, key: u64, slot: u16) -> u64 {
+    let (_, _): (IconAtlasEntry, bool) = atlas.touch_entry(key)
+    atlas.eviction_gen() + atlas.slot_gen(slot)
+}
+
+test "ItemIconAtlas tracks eviction_gen and per-slot slot_gen in O(1) without heap allocs" {
+    let atlas: ItemIconAtlas = ItemIconAtlas.with_config(1u8, 512u32)
+    assert atlas.capacity == 4u16
+    assert atlas.eviction_gen() == 0u64
+    assert atlas.slot_gen(0u16) == 0u64
+    assert atlas.slot_gen(4u16) == 0u64
+
+    let (e1, h1): (IconAtlasEntry, bool) = atlas.touch_entry(101u64)
+    let (e2, h2): (IconAtlasEntry, bool) = atlas.touch_entry(102u64)
+    let (_, h3): (IconAtlasEntry, bool) = atlas.touch_entry(103u64)
+    let (_, h4): (IconAtlasEntry, bool) = atlas.touch_entry(104u64)
+    assert !h1 && !h2 && !h3 && !h4
+    assert atlas.eviction_gen() == 0u64
+    let g1_before: u64 = atlas.slot_gen(e1.slot)
+    let g2_before: u64 = atlas.slot_gen(e2.slot)
+    assert g1_before == 0u64 && g2_before == 0u64
+
+    // Cache hit leaves eviction_gen and slot_gen unchanged.
+    let (_, hit1): (IconAtlasEntry, bool) = atlas.touch_entry(101u64)
+    assert hit1
+    assert atlas.eviction_gen() == 0u64
+    assert atlas.slot_gen(e1.slot) == 0u64
+
+    // Inserting key 105 evicts LRU victim key 102 (e2.slot).
+    let (e5, h5, ev5): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(105u64)
+    assert !h5 && ev5 == .Some(102u64) && e5.slot == e2.slot
+    assert atlas.eviction_gen() == 1u64
+    assert atlas.slot_gen(e2.slot) == 1u64
+    assert atlas.slot_gen(e1.slot) == 0u64
+    assert atlas.generation == 0u32
+
+    // remove_entry bumps only the removed slot's generation, not eviction_gen or generation.
+    assert atlas.remove_entry(101u64)
+    assert atlas.eviction_gen() == 1u64
+    assert atlas.slot_gen(e1.slot) == 1u64
+    assert atlas.generation == 0u32
+
+    // Reusing the freed slot for a new key keeps its bumped generation.
+    let (e6, h6): (IconAtlasEntry, bool) = atlas.touch_entry(106u64)
+    assert !h6 && e6.slot == e1.slot
+    assert atlas.slot_gen(e1.slot) == 1u64
+    assert atlas.eviction_gen() == 1u64
+
+    // Steady-state eviction and generation reads perform zero heap allocations.
+    let sum: u64 = ia_check_eviction_gen_zero_alloc(mut atlas, 107u64, e1.slot)
+    assert atlas.eviction_gen() == 2u64 && sum >= 3u64
+
+    // clear_all bumps every slot_gen and generation while preserving eviction_gen.
+    let s0_pre: u64 = atlas.slot_gen(0u16)
+    let s3_pre: u64 = atlas.slot_gen(3u16)
+    atlas.clear_all()
+    assert atlas.eviction_gen() == 2u64
+    assert atlas.generation == 1u32
+    assert atlas.slot_gen(0u16) == s0_pre + 1u64
+    assert atlas.slot_gen(3u16) == s3_pre + 1u64
 }

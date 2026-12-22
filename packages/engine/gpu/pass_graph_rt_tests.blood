@@ -3352,3 +3352,130 @@ test "PassUniformCache caches marrow_TextureMatrix[8] and geometry matrices with
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+priv fn pgr_t_state_matches(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    fbo: u32,
+    vw: i32,
+    vh: i32,
+    depth_test: bool,
+    depth_write: bool,
+    depth: u32,
+) -> bool {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(
+        s,
+        |mut st: gl_api.MockGlState| -> bool {
+            st.bound_fbo == fbo
+                && st.viewport_w == vw
+                && st.viewport_h == vh
+                && st.depth_test_enabled == depth_test
+                && st.depth_write_mask == depth_write
+                && st.state_depth == depth
+        },
+    )
+}
+
+test "TargetPool.allocate_gpu clears shadowtex0 and shadowtex1 and restores FBO state cleanly" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        // Seed a caller-owned bound FBO, viewport, and depth state (test on, write off).
+        let prev_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            320i32,
+            240i32,
+            gl_api.GL_RGBA8,
+            gl_api.GL_RGBA,
+            gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST,
+            gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let prev_colors: [u32; 1] = [prev_tex]
+        let prev_fbo: u32 = gl_api.GlDispatch.create_mrt_fbo(prev_colors, 0u32, 0i32)
+        assert prev_tex != 0u32 && prev_fbo != 0u32
+        gl_api.GlDispatch.bind_fbo(prev_fbo, 320i32, 240i32)
+        gl_api.GlDispatch.set_depth_state(1i32, 0i32)
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+
+        // 1. Both shadowtex0 and shadowtex1 allocated: 2 depth clears, temp s1_fbo deleted.
+        let plan_both: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_both.view_w = 320u32
+        plan_both.view_h = 240u32
+        plan_both.shadow_res = 1024u32
+        plan_both.shadow_mask = glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT
+        let pool: TargetPool = TargetPool.new()
+        let cd0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth)
+        let sv0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        let rs0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.RestoreState)
+        let ds0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SetDepthState)
+        assert TargetPool.allocate_gpu(mut pool, plan_both)
+        assert pool.shadow_fbo != 0u32 && pool.shadowtex[0] != 0u32 && pool.shadowtex[1] != 0u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth) == cd0 + 2u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv0 + 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.RestoreState) == rs0 + 1u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SetDepthState) == ds0 + 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        // Only prev_fbo and pool.shadow_fbo remain live; temporary s1_fbo was deleted.
+        assert pgr_t_live_fbos(s) == 2u64
+        let st1: u32 = pool.shadowtex[1]
+        let saw_s1_mrt: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(
+            s,
+            |mut st: gl_api.MockGlState| -> bool {
+                let i: u64 = 0u64
+                while i < st.mrt_fbos.len() {
+                    if st.mrt_fbos[i].color_count == 0u32 && st.mrt_fbos[i].depth_tex == st1 {
+                        return true
+                    }
+                    i += 1u64
+                }
+                false
+            },
+        )
+        assert saw_s1_mrt
+        TargetPool.destroy_gpu(mut pool)
+        assert pgr_t_live_fbos(s) == 1u64
+
+        // 2. shadowtex0 only: 1 depth clear, no temp FBO.
+        let plan_s0: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_s0.view_w = 320u32
+        plan_s0.view_h = 240u32
+        plan_s0.shadow_res = 512u32
+        plan_s0.shadow_mask = glsl.SHADOW_TEX0_BIT
+        let cd1: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth)
+        assert TargetPool.allocate_gpu(mut pool, plan_s0)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth) == cd1 + 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        assert pgr_t_live_fbos(s) == 2u64
+        TargetPool.destroy_gpu(mut pool)
+
+        // 3. shadowtex1 only (shadowtex0 == 0): 1 depth clear via temp FBO, zero pool FBOs left.
+        let plan_s1: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_s1.view_w = 320u32
+        plan_s1.view_h = 240u32
+        plan_s1.shadow_res = 512u32
+        plan_s1.shadow_mask = glsl.SHADOW_TEX1_BIT
+        let cd2: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth)
+        assert TargetPool.allocate_gpu(mut pool, plan_s1)
+        assert pool.shadow_fbo == 0u32 && pool.shadowtex[1] != 0u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth) == cd2 + 1u64
+        assert pgr_t_state_matches(s, prev_fbo, 320i32, 240i32, true, false, 0u32)
+        assert pgr_t_live_fbos(s) == 1u64
+        TargetPool.destroy_gpu(mut pool)
+
+        // 4. shadowcolor0 only (no shadow depth): 0 depth clears and 0 save/restore pairs.
+        let plan_sc: TargetAllocPlan = TargetAllocPlan.empty()
+        plan_sc.view_w = 320u32
+        plan_sc.view_h = 240u32
+        plan_sc.shadow_res = 256u32
+        plan_sc.shadow_mask = glsl.SHADOW_COLOR0_BIT
+        let cd3: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth)
+        let sv3: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.SaveState)
+        assert TargetPool.allocate_gpu(mut pool, plan_sc)
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearDepth) == cd3
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.SaveState) == sv3
+        TargetPool.destroy_gpu(mut pool)
+
+        gl_api.GlDispatch.delete_fbo(prev_fbo)
+        gl_api.GlDispatch.delete_tex2d(prev_tex)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
