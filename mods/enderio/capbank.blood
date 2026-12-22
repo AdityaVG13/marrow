@@ -330,20 +330,20 @@ pub fn CapacitorBankCluster.max_tier_io(c: CapacitorBankCluster) -> i64 {
 
 /// Returns the remaining energy (FE) that `c` can accept during the current tick under `max_in`.
 pub fn CapacitorBankCluster.remaining_in(c: CapacitorBankCluster) -> i64 {
-    if c.tick_in >= c.max_in {
-        0i64
-    } else {
-        c.max_in - c.tick_in
+    if c.max_in <= 0i64 {
+        return 0i64
     }
+    let used: i64 = if c.tick_in > 0i64 { c.tick_in } else { 0i64 }
+    if used >= c.max_in { 0i64 } else { c.max_in - used }
 }
 
 /// Returns the remaining energy (FE) that `c` can emit during the current tick under `max_out`.
 pub fn CapacitorBankCluster.remaining_out(c: CapacitorBankCluster) -> i64 {
-    if c.tick_out >= c.max_out {
-        0i64
-    } else {
-        c.max_out - c.tick_out
+    if c.max_out <= 0i64 {
+        return 0i64
     }
+    let used: i64 = if c.tick_out > 0i64 { c.tick_out } else { 0i64 }
+    if used >= c.max_out { 0i64 } else { c.max_out - used }
 }
 
 /// Configures `max_in` and `max_out` per-tick limits, each clamped to `[0, max_tier_io(c)]`.
@@ -361,19 +361,21 @@ pub fn CapacitorBankCluster.insert_energy(
     amount: i64,
     simulate: bool,
 ) -> i64 {
-    if amount <= 0i64 || c.energy >= c.capacity {
+    if amount <= 0i64 || c.capacity <= 0i64 || c.energy >= c.capacity {
         return 0i64
     }
-    let rem_in: i64 = if c.tick_in >= c.max_in { 0i64 } else { c.max_in - c.tick_in }
+    let rem_in: i64 = CapacitorBankCluster.remaining_in(c)
     if rem_in <= 0i64 {
         return 0i64
     }
-    let space: i64 = c.capacity - c.energy
+    let cur_e: i64 = if c.energy > 0i64 { c.energy } else { 0i64 }
+    let used_in: i64 = if c.tick_in > 0i64 { c.tick_in } else { 0i64 }
+    let space: i64 = c.capacity - cur_e
     let cap_lim: i64 = if rem_in < space { rem_in } else { space }
     let take: i64 = if amount < cap_lim { amount } else { cap_lim }
     if !simulate && take > 0i64 {
-        c.energy += take
-        c.tick_in += take
+        c.energy = cur_e + take
+        c.tick_in = used_in + take
     }
     take
 }
@@ -389,15 +391,16 @@ pub fn CapacitorBankCluster.extract_energy(
     if amount <= 0i64 || c.energy <= 0i64 {
         return 0i64
     }
-    let rem_out: i64 = if c.tick_out >= c.max_out { 0i64 } else { c.max_out - c.tick_out }
+    let rem_out: i64 = CapacitorBankCluster.remaining_out(c)
     if rem_out <= 0i64 {
         return 0i64
     }
+    let used_out: i64 = if c.tick_out > 0i64 { c.tick_out } else { 0i64 }
     let avail: i64 = if rem_out < c.energy { rem_out } else { c.energy }
     let take: i64 = if amount < avail { amount } else { avail }
     if !simulate && take > 0i64 {
         c.energy -= take
-        c.tick_out += take
+        c.tick_out = used_out + take
     }
     take
 }
@@ -439,25 +442,31 @@ pub fn CapacitorBankCluster.recompute_averages(mut c: CapacitorBankCluster) {
         return
     }
     let count: u64 = if filled > CAPBANK_AVG_WINDOW { CAPBANK_AVG_WINDOW } else { filled }
-    let sum_in: i64 = 0i64
-    let sum_out: i64 = 0i64
+    let denom: i64 = count.to_i64()
+    let q_in: i64 = 0i64
+    let r_in: i64 = 0i64
+    let q_out: i64 = 0i64
+    let r_out: i64 = 0i64
     let i: u64 = 0u64
     while i < count {
-        sum_in = resource.sat_add_i64(sum_in, c.in_ring[i])
-        sum_out = resource.sat_add_i64(sum_out, c.out_ring[i])
+        let vi: i64 = if c.in_ring[i] > 0i64 { c.in_ring[i] } else { 0i64 }
+        let vo: i64 = if c.out_ring[i] > 0i64 { c.out_ring[i] } else { 0i64 }
+        q_in = resource.sat_add_i64(q_in, vi / denom)
+        r_in += vi % denom
+        q_out = resource.sat_add_i64(q_out, vo / denom)
+        r_out += vo % denom
         i += 1u64
     }
-    let denom: i64 = count.to_i64()
-    c.avg_in_fe_t = sum_in / denom
-    c.avg_out_fe_t = sum_out / denom
+    c.avg_in_fe_t = resource.sat_add_i64(q_in, r_in / denom)
+    c.avg_out_fe_t = resource.sat_add_i64(q_out, r_out / denom)
 }
 
 /// Finalizes the current tick, committing `tick_in`/`tick_out` into the 20-tick rolling
 /// averages and resetting per-tick transfer counters to zero.
 pub fn CapacitorBankCluster.end_tick(mut c: CapacitorBankCluster) {
     let idx: u64 = c.ring_cursor.to_u64() % CAPBANK_AVG_WINDOW
-    c.in_ring[idx] = c.tick_in
-    c.out_ring[idx] = c.tick_out
+    c.in_ring[idx] = if c.tick_in > 0i64 { c.tick_in } else { 0i64 }
+    c.out_ring[idx] = if c.tick_out > 0i64 { c.tick_out } else { 0i64 }
     c.ring_cursor = ((idx + 1u64) % CAPBANK_AVG_WINDOW).to_u8()
     if c.ring_filled.to_u64() < CAPBANK_AVG_WINDOW {
         c.ring_filled = (c.ring_filled.to_u64() + 1u64).to_u8()
@@ -488,7 +497,8 @@ pub fn CapacitorBankCluster.merge(
     let max_out: i64 = clamp_i64(resource.sat_add_i64(a.max_out, b.max_out), 0i64, io_ceil)
     let tick_in: i64 = clamp_i64(resource.sat_add_i64(a.tick_in, b.tick_in), 0i64, max_in)
     let tick_out: i64 = clamp_i64(resource.sat_add_i64(a.tick_out, b.tick_out), 0i64, max_out)
-    let merged_filled: u8 = if a.ring_filled >= b.ring_filled { a.ring_filled } else { b.ring_filled }
+    let raw_filled: u8 = if a.ring_filled >= b.ring_filled { a.ring_filled } else { b.ring_filled }
+    let merged_filled: u8 = if raw_filled.to_u64() > CAPBANK_AVG_WINDOW { CAPBANK_AVG_WINDOW.to_u8() } else { raw_filled }
     let in_ring: [i64; 20] = [0i64; 20]
     let out_ring: [i64; 20] = [0i64; 20]
     let i: u64 = 0u64
@@ -585,6 +595,24 @@ priv fn cb_sync_member_ports(mut pool: CapacitorBankPool, dense: u32) {
     while f < FACE_COUNT {
         let _: bool = world_pool.SidePortTable.set_mode(mut pool.ports, dense, f, km, .Energy)
         f += 1u8
+    }
+}
+
+priv fn cb_alloc_cluster_id(mut pool: CapacitorBankPool) -> Option<u32> {
+    if pool.clusters.len() >= 0xFFFF_FFFEu64 {
+        return .None
+    }
+    let start: u32 = if pool.next_id == 0u32 { 1u32 } else { pool.next_id }
+    let cand: u32 = start
+    loop {
+        if CapacitorBankPool.find_cluster(pool, cand).is_none() {
+            pool.next_id = if cand == 0xFFFF_FFFFu32 { 1u32 } else { cand + 1u32 }
+            return .Some(cand)
+        }
+        cand = if cand == 0xFFFF_FFFFu32 { 1u32 } else { cand + 1u32 }
+        if cand == start {
+            return .None
+        }
     }
 }
 
@@ -691,6 +719,11 @@ pub fn CapacitorBankPool.restore_member(
     if cluster_id == 0u32 {
         return .None
     }
+    if CapacitorBankPool.find_cluster(pool, cluster_id) is .Some(ecidx) {
+        if pool.clusters[ecidx].tier != tier {
+            return .None
+        }
+    }
     let t_u8: u8 = bank_tier_to_u8(tier)
     let .Some((h, dense)) = world_pool.WorldPool.insert(mut pool.spatial, pos, t_u8.to_u16(), 0u16) else {
         return .None
@@ -768,8 +801,14 @@ pub fn CapacitorBankPool.place_at(
     }
 
     if nb_count == 0u64 {
-        let id: u32 = pool.next_id
-        pool.next_id += 1u32
+        let .Some(id) = cb_alloc_cluster_id(mut pool) else {
+            if world_pool.WorldPool.remove(mut pool.spatial, h) is .Some(sw) {
+                world_pool.SidePortTable.on_swap_remove(mut pool.ports, sw)
+                world_pool.swap_pop_u32(mut pool.member_cluster_id, sw)
+                world_pool.swap_pop_u8(mut pool.member_tier, sw)
+            }
+            return .None
+        }
         let idx: u64 = pool.clusters.len()
         pool.clusters.push(CapacitorBankCluster.with_energy(id, tier, 1u32, initial_energy))
         pool.member_cluster_id[du] = id
@@ -797,16 +836,27 @@ pub fn CapacitorBankPool.place_at(
         return .None
     }
 
-    // Verify combined block_count across all merging neighbors fits in u32 before mutating.
+    // Verify every merging neighbor exists, matches tier, and combined block_count fits in u32 before mutating.
     let combined_blocks_u64: u64 = 1u64
+    let pre_ok: bool = true
     let vi: u64 = 0u64
     while vi < nb_count {
-        if CapacitorBankPool.find_cluster(pool, nb_cids[vi]) is .Some(vidx) {
-            combined_blocks_u64 += pool.clusters[vidx].block_count.to_u64()
+        match CapacitorBankPool.find_cluster(pool, nb_cids[vi]) {
+            .Some(vidx) => {
+                if pool.clusters[vidx].tier != tier {
+                    pre_ok = false
+                    break
+                }
+                combined_blocks_u64 += pool.clusters[vidx].block_count.to_u64()
+            },
+            .None => {
+                pre_ok = false
+                break
+            },
         }
         vi += 1u64
     }
-    if combined_blocks_u64 > 0xFFFF_FFFFu64 {
+    if !pre_ok || combined_blocks_u64 > 0xFFFF_FFFFu64 {
         if world_pool.WorldPool.remove(mut pool.spatial, h) is .Some(sw) {
             world_pool.SidePortTable.on_swap_remove(mut pool.ports, sw)
             world_pool.swap_pop_u32(mut pool.member_cluster_id, sw)
@@ -909,7 +959,7 @@ pub fn CapacitorBankPool.remove_at(
     }
     if rem_dense.len() == 0u64 {
         cb_remove_cluster_at(mut pool, cidx)
-        return .Some((tier, old_c.energy))
+        return .Some((tier, clamp_i64(old_c.energy, 0i64, bank_tier_cap(tier))))
     }
 
     // BFS over remaining same-cluster members using `WorldPool.neighbors_6`.
@@ -986,7 +1036,7 @@ pub fn CapacitorBankPool.remove_at(
     }
     split_counts.push(1u32)
     let _: bool = split_energy_proportional(old_c.energy, split_counts.view_of(), mut split_energy.view_of_mut())
-    let dropped_energy: i64 = split_energy[k_comps]
+    let dropped_energy: i64 = clamp_i64(split_energy[k_comps], 0i64, bank_tier_cap(tier))
     // Proportionally split active tick_in/tick_out counters so breaking a block mid-tick
     // cannot reset or bypass the cluster's per-tick I/O transfer limit.
     let split_tick_in: Vec<i64> = Vec.filled<i64>(k_comps + 1u64, 0i64)
@@ -1018,8 +1068,9 @@ pub fn CapacitorBankPool.remove_at(
     // Components 1..k_comps-1 spawn fresh independent clusters.
     ci = 1u64
     while ci < k_comps {
-        let new_id: u32 = pool.next_id
-        pool.next_id += 1u32
+        let .Some(new_id) = cb_alloc_cluster_id(mut pool) else {
+            break
+        }
         let cnt: u32 = comp_counts[ci]
         let nc: CapacitorBankCluster = CapacitorBankCluster.with_energy(new_id, tier, cnt, split_energy[ci])
         nc.input_rs = old_c.input_rs

@@ -1003,14 +1003,16 @@ pub fn fluid_tank_insert(mut st: FluidTankScreenState, fluid_hash: u64, amount_m
     if fluid_hash == 0u64 || amount_mb <= 0i64 {
         return 0i64
     }
-    if st.fluid_amount > 0i64 && st.fluid_hash != fluid_hash {
+    let cur: i64 = if st.fluid_amount > 0i64 { st.fluid_amount } else { 0i64 }
+    let cap: i64 = if st.fluid_cap > 0i64 { st.fluid_cap } else { 0i64 }
+    if cur > 0i64 && st.fluid_hash != fluid_hash {
         return 0i64
     }
-    let space: i64 = if st.fluid_cap > st.fluid_amount { st.fluid_cap - st.fluid_amount } else { 0i64 }
+    let space: i64 = if cap > cur { cap - cur } else { 0i64 }
     let take: i64 = if amount_mb < space { amount_mb } else { space }
     if take > 0i64 {
         st.fluid_hash = fluid_hash
-        st.fluid_amount += take
+        st.fluid_amount = cur + take
     }
     if st.void_excess { amount_mb } else { take }
 }
@@ -1028,8 +1030,10 @@ pub fn fluid_tank_click_bucket(
         return (false, cursor)
     }
     if cursor.item_hash == filled_bucket_hash && bucket_fluid_hash != 0u64 {
-        if st.fluid_amount == 0i64 || st.fluid_hash == bucket_fluid_hash {
-            let space: i64 = if st.fluid_cap > st.fluid_amount { st.fluid_cap - st.fluid_amount } else { 0i64 }
+        let cur_b: i64 = if st.fluid_amount > 0i64 { st.fluid_amount } else { 0i64 }
+        let cap_b: i64 = if st.fluid_cap > 0i64 { st.fluid_cap } else { 0i64 }
+        if cur_b == 0i64 || st.fluid_hash == bucket_fluid_hash {
+            let space: i64 = if cap_b > cur_b { cap_b - cur_b } else { 0i64 }
             if space >= BUCKET_VOLUME_MB || st.void_excess {
                 let _: i64 = fluid_tank_insert(mut st, bucket_fluid_hash, BUCKET_VOLUME_MB)
                 return (true, storage.SlotStack.new(empty_bucket_hash, 1i32, 16i32, 0u32))
@@ -1363,7 +1367,11 @@ pub fn render_xp_vacuum_screen(
         th, "eio.xpvac.range", "Range", st.range.to_f32(), 1.0f32, 6.0f32, 1.0f32,
         marrow.rect(sx + 10.0f32, sy + 24.0f32, 62.0f32, 16.0f32),
     )
-    let next_r: u8 = ext_clamp_vacuum_range(std.f32.round(slider_v).to_i64())
+    let next_r: u8 = if std.f32.is_finite(slider_v) {
+        ext_clamp_vacuum_range(std.num.clamp<f32>(std.f32.round(slider_v), 0.0f32, 255.0f32).to_i64())
+    } else {
+        st.range
+    }
     if next_r != st.range {
         st.range = next_r
         ev.state_changed = true
@@ -1704,8 +1712,16 @@ pub fn crafter_apply_jei_ghost_fill(
     preview_count: i32,
     preview_meta_id: u32,
 ) -> bool {
-    if s.defs.len() < CRAFTER_TOTAL_SLOTS.to_u64() {
+    if s.defs.len() < CRAFTER_TOTAL_SLOTS.to_u64() || s.slots.len() < CRAFTER_TOTAL_SLOTS.to_u64() {
         return false
+    }
+    let vi: u64 = 0u64
+    while vi < 10u64 {
+        let vsid: u64 = CRAFTER_SLOT_GHOST_START.to_u64() + vi
+        if s.defs[vsid].kind != .GhostFilter {
+            return false
+        }
+        vi += 1u64
     }
     let changed: bool = false
     let i: u64 = 0u64
@@ -1718,21 +1734,24 @@ pub fn crafter_apply_jei_ghost_fill(
             storage.SlotStack.new(ih, 1i32, 64i32, mid)
         }
         if storage.ContainerSession.get_slot(s, sid) != next {
-            let _: bool = storage.ContainerSession.set_slot(mut s, sid, next)
-            s.dirty_slots.push(sid)
-            changed = true
+            if storage.ContainerSession.set_slot(mut s, sid, next) {
+                s.dirty_slots.push(sid)
+                changed = true
+            }
         }
         i += 1u64
     }
-    let prev_next: storage.SlotStack = if preview_item_hash == 0u64 || preview_count <= 0i32 {
+    let clamped_pc: i32 = if preview_count > 64i32 { 64i32 } else { preview_count }
+    let prev_next: storage.SlotStack = if preview_item_hash == 0u64 || clamped_pc <= 0i32 {
         storage.SlotStack.empty()
     } else {
-        storage.SlotStack.new(preview_item_hash, preview_count, 64i32, preview_meta_id)
+        storage.SlotStack.new(preview_item_hash, clamped_pc, 64i32, preview_meta_id)
     }
     if storage.ContainerSession.get_slot(s, CRAFTER_SLOT_PREVIEW) != prev_next {
-        let _: bool = storage.ContainerSession.set_slot(mut s, CRAFTER_SLOT_PREVIEW, prev_next)
-        s.dirty_slots.push(CRAFTER_SLOT_PREVIEW)
-        changed = true
+        if storage.ContainerSession.set_slot(mut s, CRAFTER_SLOT_PREVIEW, prev_next) {
+            s.dirty_slots.push(CRAFTER_SLOT_PREVIEW)
+            changed = true
+        }
     }
     if changed {
         s.screen_rev = s.screen_rev + 1u32
@@ -2129,13 +2148,17 @@ pub fn impulse_hopper_toggle_lock(mut st: ImpulseHopperScreenState, mut s: stora
         let i: u16 = 0u16
         while i < 6u16 {
             let gsid: u16 = IH_SLOT_GHOST_START + i
-            let cur_g: storage.SlotStack = storage.ContainerSession.get_slot(s, gsid)
-            if storage.SlotStack.is_empty(cur_g) {
-                let inp: storage.SlotStack = storage.ContainerSession.get_slot(s, IH_SLOT_INPUT_START + i)
-                if !storage.SlotStack.is_empty(inp) {
-                    let _: bool = storage.ContainerSession.set_slot(mut s, gsid, inp)
-                    s.dirty_slots.push(gsid)
-                    copied = true
+            let isid: u16 = IH_SLOT_INPUT_START + i
+            if gsid.to_u64() < s.defs.len() && isid.to_u64() < s.defs.len() && s.defs[gsid.to_u64()].kind == .GhostFilter {
+                let cur_g: storage.SlotStack = storage.ContainerSession.get_slot(s, gsid)
+                if storage.SlotStack.is_empty(cur_g) {
+                    let inp: storage.SlotStack = storage.ContainerSession.get_slot(s, isid)
+                    if !storage.SlotStack.is_empty(inp) {
+                        if storage.ContainerSession.set_slot(mut s, gsid, inp) {
+                            s.dirty_slots.push(gsid)
+                            copied = true
+                        }
+                    }
                 }
             }
             i += 1u16
@@ -2818,6 +2841,16 @@ pub fn conduit_filter_snapshot_from_inv(
     inv: resource.Inventory,
 ) -> u32 {
     let limit: u16 = conduit_filter_slot_count(st.kind)
+    if s.defs.len() < limit.to_u64() || s.slots.len() < limit.to_u64() {
+        return 0u32
+    }
+    let chk: u64 = 0u64
+    while chk < limit.to_u64() {
+        if s.defs[chk].kind != .GhostFilter {
+            return 0u32
+        }
+        chk += 1u64
+    }
     let clr: u16 = 0u16
     while clr < limit {
         let _: bool = storage.ContainerSession.set_slot(mut s, clr, storage.SlotStack.empty())

@@ -893,6 +893,14 @@ priv fn emch_clear_furnace_ext(mut pool: MachinePool, idx: u64) {
     }
 }
 
+priv fn emch_clear_furnace_slots_only(mut pool: MachinePool, idx: u64) {
+    if idx < pool.row_ext.len() {
+        pool.row_ext[idx].furnace_prog = [0i32; 3]
+        pool.row_ext[idx].furnace_pmax = [0i32; 3]
+        pool.row_ext[idx].furnace_recipe = [NONE_INDEX; 3]
+    }
+}
+
 /// Returns the number of machines stored in `pool`.
 pub fn MachinePool.len(pool: MachinePool) -> u64 {
     pool.kind.len()
@@ -928,9 +936,28 @@ priv fn mp_inv_swap_pop_stride(mut inv: resource.Inventory, sw: world_pool.Remov
     if sw.has_moved {
         let s: u64 = 0u64
         while s < stride {
-            let _: bool = resource.Inventory.swap_slots(mut inv, dst_base + s, src_base + s)
+            let da: u64 = dst_base + s
+            let sa: u64 = src_base + s
+            let tk: u64 = inv.keys[da]
+            let ta: i64 = inv.amounts[da]
+            let tl: i64 = inv.limits[da]
+            inv.keys[da] = inv.keys[sa]
+            inv.amounts[da] = inv.amounts[sa]
+            inv.limits[da] = inv.limits[sa]
+            inv.keys[sa] = tk
+            inv.amounts[sa] = ta
+            inv.limits[sa] = tl
+            let dw: u64 = da >> 6u64
+            if dw < inv.dirty_words.len() {
+                inv.dirty_words[dw] = inv.dirty_words[dw] | (1u64 << (da & 63u64))
+            }
+            let sw_idx: u64 = sa >> 6u64
+            if sw_idx < inv.dirty_words.len() {
+                inv.dirty_words[sw_idx] = inv.dirty_words[sw_idx] | (1u64 << (sa & 63u64))
+            }
             s += 1u64
         }
+        inv.revision = mp_inc_u64(inv.revision)
     }
     let k: u64 = 0u64
     while k < stride && inv.keys.len() > 0u64 {
@@ -1177,8 +1204,11 @@ pub fn MachinePool.add_photovoltaic(
     z: i32,
     dim: i32,
 ) -> u64 {
+    let before: u64 = pool.kind.len()
     let idx: u64 = MachinePool.add(mut pool, .PhotovoltaicCell, CapacitorSlot.none(), x, y, z, dim)
-    pool.sub_mode[idx] = solar_tier_to_u8(tier)
+    if pool.kind.len() > before && idx < pool.sub_mode.len() {
+        pool.sub_mode[idx] = solar_tier_to_u8(tier)
+    }
     idx
 }
 
@@ -1191,8 +1221,9 @@ pub fn MachinePool.add_fluid_tank(
     z: i32,
     dim: i32,
 ) -> u64 {
+    let before: u64 = pool.kind.len()
     let idx: u64 = MachinePool.add(mut pool, .FluidTank, CapacitorSlot.none(), x, y, z, dim)
-    if pressurized {
+    if pool.kind.len() > before && idx < pool.sub_mode.len() && pressurized {
         pool.sub_mode[idx] = 1u8
         pool.fluid_cap[idx] = TANK_CAP_PRESSURIZED_MB
     }
@@ -1244,7 +1275,7 @@ pub fn MachinePool.scaled_stats(pool: MachinePool, idx: u64) -> MachineScaledSta
             Scalable.eval(curve.speed, sl)
         },
         .StirlingGenerator => {
-            let bl: f32 = if slot.spec_key == .BurnRate {
+            let bl: f32 = if slot.spec_key == .BurnRate || slot.spec2_key == .BurnRate || slot.spec3_key == .BurnRate {
                 CapacitorSlot.level_for(slot, .BurnRate)
             } else {
                 CapacitorSlot.level_for(slot, .Speed)
@@ -1485,8 +1516,16 @@ pub fn MachinePool.add_bucket_mapping(
     bucket_item: resource.ResourceKey,
     fluid: resource.ResourceKey,
 ) {
-    if resource.key_is_empty(bucket_item) || resource.key_is_empty(fluid) {
+    if !resource.key_is_valid(bucket_item) || !resource.key_is_valid(fluid) {
         return
+    }
+    let i: u64 = 0u64
+    while i < pool.bucket_items.len() {
+        if pool.bucket_items[i] == bucket_item.bits {
+            pool.bucket_fluids[i] = fluid.bits
+            return
+        }
+        i += 1u64
     }
     pool.bucket_items.push(bucket_item.bits)
     pool.bucket_fluids.push(fluid.bits)
@@ -1504,7 +1543,7 @@ pub fn MachinePool.insert_energy(
     }
     let cur: i64 = pool.energy[idx]
     let cap: i64 = pool.energy_cap[idx]
-    if cur >= cap {
+    if cap <= 0i64 || cur < 0i64 || cur >= cap {
         return 0i64
     }
     let space: i64 = cap - cur
@@ -1680,7 +1719,7 @@ pub fn MachinePool.tank_fill(
     if cur_amt > 0i64 && cur_key != fluid.bits {
         return 0i64
     }
-    if cur_amt >= cap {
+    if cap <= 0i64 || cur_amt < 0i64 || cur_amt >= cap {
         return 0i64
     }
     let space: i64 = cap - cur_amt
@@ -1855,6 +1894,9 @@ priv fn insert_into_machine_out(mut pool: MachinePool, idx: u64, key: resource.R
 }
 
 priv fn can_fit_in_machine_out_single(pool: MachinePool, idx: u64, key: resource.ResourceKey, amount: i64) -> bool {
+    if amount > 0i64 && !resource.key_is_valid(key) {
+        return false
+    }
     let base: u64 = idx * MACHINE_OUT_STRIDE
     let rem: i64 = amount
     let s: u64 = 0u64
@@ -2029,7 +2071,8 @@ pub fn MachinePool.tank_step_mending(
                             .None => 0i32,
                         }
                         if dmg > 0i32 {
-                            let (repaired, _used_mb): (u32, i64) = MachinePool.tank_mend_damage(
+                            let orig_fkey: u64 = pool.fluid_key[idx]
+                            let (repaired, used_mb): (u32, i64) = MachinePool.tank_mend_damage(
                                 mut pool,
                                 idx,
                                 dmg.to_u32(),
@@ -2049,6 +2092,8 @@ pub fn MachinePool.tank_step_mending(
                                         resource.Inventory.set(mut pool.in_inv, in_abs, resource.stack_new(new_key, 1i64))
                                     }
                                     changed = true
+                                } else if used_mb > 0i64 && orig_fkey != 0u64 {
+                                    let _: i64 = MachinePool.tank_fill(mut pool, idx, resource.key_from_bits(orig_fkey), used_mb, false)
                                 }
                             }
                         } else if can_fit_in_machine_out_single(pool, idx, st.key, 1i64) {
@@ -2076,7 +2121,7 @@ pub fn MachinePool.xp_store_points(mut pool: MachinePool, idx: u64, points: i64)
     if idx >= pool.kind.len() || points <= 0i64 {
         return 0i64
     }
-    let cur: i64 = pool.xp_points[idx]
+    let cur: i64 = if pool.xp_points[idx] < 0i64 { 0i64 } else { pool.xp_points[idx] }
     let next: i64 = resource.sat_add_i64(cur, points)
     pool.xp_points[idx] = next
     next - cur
@@ -2088,6 +2133,9 @@ pub fn MachinePool.xp_retrieve_points(mut pool: MachinePool, idx: u64, points: i
         return 0i64
     }
     let cur: i64 = pool.xp_points[idx]
+    if cur <= 0i64 {
+        return 0i64
+    }
     let take: i64 = if points < cur { points } else { cur }
     pool.xp_points[idx] = cur - take
     take
@@ -2145,11 +2193,18 @@ pub fn MachinePool.xp_withdraw_10(mut pool: MachinePool, idx: u64, player_xp: i6
 }
 
 /// Withdraws all stored XP points from `XpObelisk` `idx` (or any machine storing XP).
-pub fn MachinePool.xp_withdraw_all(mut pool: MachinePool, idx: u64, _player_xp: i64) -> i64 {
+pub fn MachinePool.xp_withdraw_all(mut pool: MachinePool, idx: u64, player_xp: i64) -> i64 {
     if idx >= pool.kind.len() {
         return 0i64
     }
-    MachinePool.xp_retrieve_points(mut pool, idx, pool.xp_points[idx])
+    let safe_p: i64 = if player_xp < 0i64 { 0i64 } else { player_xp }
+    let headroom: i64 = resource.I64_MAX - safe_p
+    if headroom <= 0i64 {
+        return 0i64
+    }
+    let cur: i64 = pool.xp_points[idx]
+    let want: i64 = if cur < headroom { cur } else { headroom }
+    MachinePool.xp_retrieve_points(mut pool, idx, want)
 }
 
 /// Drains and returns all stored XP points from machine `idx` (such as an `AlloySmelter`).
@@ -2811,6 +2866,9 @@ priv fn sim_add_to_out4(
     if key_bits == 0u64 || amount <= 0i64 {
         return true
     }
+    if !resource.key_is_valid(resource.key_from_bits(key_bits)) {
+        return false
+    }
     let rem: i64 = amount
     let s: u64 = 0u64
     while s < 4u64 && rem > 0i64 {
@@ -2902,6 +2960,7 @@ priv fn can_fit_recipe_outputs_meta(
         s += 1u64
     }
     let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let (safe_main_mul, safe_bonus_mul, _): (f32, f32, f32) = sag_grinding_ball_multipliers(ball)
     let apply_main: bool = ball_on && sag_bonus == .MultiplyOutput
     let apply_bonus: bool = ball_on && (sag_bonus == .MultiplyOutput || sag_bonus == .ChanceOnly)
     let o_lo: u64 = r.out_off.to_u64()
@@ -2912,11 +2971,11 @@ priv fn can_fit_recipe_outputs_meta(
         if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
             let eff_key: u64 = emch_apply_out_meta(o.key, meta_override, spawner_only)
             let worst: i64 = if o.chance_bps >= craft.CHANCE_FULL_BPS && oi == o_lo && apply_main {
-                ceil_pos_i64(o.count.to_f64() * ball.main_mul.to_f64())
+                if safe_main_mul == 1.0f32 { o.count } else { ceil_pos_i64(o.count.to_f64() * safe_main_mul.to_f64()) }
             } else if o.chance_bps >= craft.CHANCE_FULL_BPS {
                 o.count
             } else if apply_bonus {
-                let p: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * ball.bonus_mul.to_f64()
+                let p: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * safe_bonus_mul.to_f64()
                 resource.sat_mul_i64(o.count, ceil_pos_i64(p))
             } else {
                 o.count
@@ -2950,6 +3009,7 @@ priv fn emit_recipe_outputs_meta(
     mut rng: u64,
 ) {
     let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let (safe_main_mul, safe_bonus_mul, _): (f32, f32, f32) = sag_grinding_ball_multipliers(ball)
     let apply_main: bool = ball_on && sag_bonus == .MultiplyOutput
     let apply_bonus: bool = ball_on && (sag_bonus == .MultiplyOutput || sag_bonus == .ChanceOnly)
     let o_lo: u64 = r.out_off.to_u64()
@@ -2961,17 +3021,21 @@ priv fn emit_recipe_outputs_meta(
             let emit: i64 = 0i64
             if o.chance_bps >= craft.CHANCE_FULL_BPS {
                 if apply_main && oi == o_lo {
-                    let expected: f64 = o.count.to_f64() * ball.main_mul.to_f64()
-                    let whole_f: f64 = std.f64.floor(expected)
-                    let whole: i64 = floor_pos_i64(expected)
-                    let frac: f64 = expected - whole_f
-                    let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
-                    emit = resource.sat_add_i64(whole, extra)
+                    if safe_main_mul == 1.0f32 {
+                        emit = o.count
+                    } else {
+                        let expected: f64 = o.count.to_f64() * safe_main_mul.to_f64()
+                        let whole_f: f64 = std.f64.floor(expected)
+                        let whole: i64 = floor_pos_i64(expected)
+                        let frac: f64 = expected - whole_f
+                        let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+                        emit = resource.sat_add_i64(whole, extra)
+                    }
                 } else {
                     emit = o.count
                 }
             } else {
-                let mult: f64 = if apply_bonus { ball.bonus_mul.to_f64() } else { 1.0f64 }
+                let mult: f64 = if apply_bonus { safe_bonus_mul.to_f64() } else { 1.0f64 }
                 let prob: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * mult
                 if prob > 0.0f64 {
                     let whole_f: f64 = std.f64.floor(prob)
@@ -3067,7 +3131,7 @@ priv fn emch_plan_work_step(pool: MachinePool, idx: u64, speed_mul: f32) -> (i32
     if s <= 0.0f32 {
         return (0i32, 0.0f32)
     }
-    let prev: f32 = emch_peek_progress_frac(pool, idx)
+    let prev: f32 = emch_finite_nonneg_f32(emch_peek_progress_frac(pool, idx))
     let total: f32 = prev + s
     let whole_f: f32 = std.f32.floor(total + 0.00001f32)
     let rem: f32 = total - whole_f
@@ -3149,7 +3213,21 @@ priv fn emch_step_recipe_machine_impl(
     let valid_active: bool = false
     if r_idx_i32 >= 0i32 && r_idx_i32.to_u64() < recipes.recipes.len() {
         let cur_r: craft.RecipeDef = recipes.recipes[r_idx_i32.to_u64()]
-        if recipe_inputs_match(pool, idx, recipes, cur_r, slots, tags, has_tags) {
+        let type_ok: bool = match kind {
+            .AlloySmelter => match alloy_mode_from_u8(pool.sub_mode[idx]) {
+                .Some(.AlloysOnly) => cur_r.machine_type == RECIPE_ALLOY_SMELTER,
+                .Some(.FurnaceOnly) => cur_r.machine_type == RECIPE_FURNACE,
+                _ => cur_r.machine_type == RECIPE_ALLOY_SMELTER || cur_r.machine_type == RECIPE_FURNACE,
+            },
+            .SagMill => cur_r.machine_type == RECIPE_SAG_MILL,
+            .SliceNSplice => cur_r.machine_type == RECIPE_SLICE_N_SPLICE,
+            .SoulBinder => cur_r.machine_type == RECIPE_SOUL_BINDER,
+            .Enchanter => cur_r.machine_type == RECIPE_ENCHANTER,
+            .Crafter => cur_r.machine_type == RECIPE_CRAFTER && (pool.aux_u32[idx] == 0u32 || cur_r.id == pool.aux_u32[idx]),
+            .PaintingMachine => cur_r.machine_type == RECIPE_PAINTING,
+            _ => false,
+        }
+        if type_ok && recipe_inputs_match(pool, idx, recipes, cur_r, slots, tags, has_tags) {
             valid_active = true
         }
     }
@@ -3200,7 +3278,8 @@ priv fn emch_step_recipe_machine_impl(
     let use_ball: bool = is_sag && sag_bonus != .None
     let start_ball: GrindingBall = pool.ball[idx]
     let ball: GrindingBall = start_ball
-    let power_mul: f64 = if use_ball && GrindingBall.is_active(ball) { ball.power_mul.to_f64() } else { 1.0f64 }
+    let (_, _, safe_power_mul): (f32, f32, f32) = sag_grinding_ball_multipliers(ball)
+    let power_mul: f64 = if use_ball && GrindingBall.is_active(ball) { safe_power_mul.to_f64() } else { 1.0f64 }
 
     let prog: i32 = pool.progress[idx]
     if prog < pmax {
@@ -3496,7 +3575,7 @@ priv fn emch_step_alloy_smelter(
     }
     match mode {
         .AlloysOnly => {
-            emch_clear_furnace_ext(mut pool, idx)
+            emch_clear_furnace_slots_only(mut pool, idx)
             emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
         },
         .FurnaceOnly => {
@@ -3516,7 +3595,15 @@ priv fn emch_step_alloy_smelter(
                 emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
                 return
             }
-            let alloy_match: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, 3u64, tags, has_tags)
+            let furnace_busy: bool = idx < pool.row_ext.len()
+                && (pool.row_ext[idx].furnace_prog[0u64] > 0i32
+                    || pool.row_ext[idx].furnace_prog[1u64] > 0i32
+                    || pool.row_ext[idx].furnace_prog[2u64] > 0i32)
+            let alloy_match: i32 = if furnace_busy {
+                NONE_INDEX
+            } else {
+                find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, 3u64, tags, has_tags)
+            }
             if alloy_match != NONE_INDEX {
                 emch_clear_furnace_ext(mut pool, idx)
                 emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
@@ -3548,7 +3635,7 @@ priv fn emch_stirling_rate_mul(slot: CapacitorSlot) -> f32 {
     if slot.kind == .None {
         return 0.0f32
     }
-    let lvl: f32 = if slot.spec_key == .BurnRate {
+    let lvl: f32 = if slot.spec_key == .BurnRate || slot.spec2_key == .BurnRate || slot.spec3_key == .BurnRate {
         CapacitorSlot.level_for(slot, .BurnRate)
     } else {
         CapacitorSlot.level_for(slot, .Speed)
@@ -3571,7 +3658,19 @@ pub fn stirling_projected_fe(burn_ticks: i32, slot: CapacitorSlot) -> i64 {
         return 0i64
     }
     let eff: f32 = stirling_efficiency(st.base_level)
+    let r_floor: f32 = std.f32.floor(rate_mul + 0.00001f32)
+    if rate_mul - r_floor < 0.00001f32 && r_floor - rate_mul < 0.00001f32 && r_floor >= 1.0f32 && r_floor < 100.0f32 {
+        let step_i: i64 = r_floor.to_i64()
+        let full: i64 = burn_ticks.to_i64() / step_i
+        let tail: i64 = burn_ticks.to_i64() % step_i
+        let per_full: i64 = round_pos_i64(STIRLING_BASE_FE_T.to_f64() * step_i.to_f64() * eff.to_f64())
+        let per_tail: i64 = if tail > 0i64 { round_pos_i64(STIRLING_BASE_FE_T.to_f64() * tail.to_f64() * eff.to_f64()) } else { 0i64 }
+        return resource.sat_add_i64(resource.sat_mul_i64(full, per_full), per_tail)
+    }
     let rem: i32 = burn_ticks
+    if rem > 1_000_000i32 {
+        return round_pos_i64(STIRLING_BASE_FE_T.to_f64() * rem.to_f64() * eff.to_f64())
+    }
     let frac: f32 = 0.0f32
     let total: i64 = 0i64
     while rem > 0i32 {
@@ -3617,12 +3716,30 @@ priv fn step_stirling(mut pool: MachinePool, idx: u64) {
             pool.active[idx] = false
             return
         }
-        let _: resource.ResourceStack = resource.Inventory.extract_at(
-            mut pool.in_inv,
-            idx * MACHINE_IN_STRIDE,
-            1i64,
-            false,
-        )
+        let fuel_base: u64 = resource.key_base(fuel.key).bits
+        let is_lava_bucket: bool = fuel_base == eio_canonical_item_key(content.CANONICAL_DEFAULT_NS, "lava_bucket").bits
+            || fuel_base == resource.key_new(.Item, ID_ITEM_LAVA_BUCKET, 0u32).bits
+        if is_lava_bucket {
+            let empty_b: resource.ResourceKey = resource.key_from_bits(emch_empty_bucket_for_filled(fuel_base))
+            if !can_fit_in_machine_out_single(pool, idx, empty_b, 1i64) {
+                pool.active[idx] = false
+                return
+            }
+            let _: resource.ResourceStack = resource.Inventory.extract_at(
+                mut pool.in_inv,
+                idx * MACHINE_IN_STRIDE,
+                1i64,
+                false,
+            )
+            let _: i64 = insert_into_machine_out(mut pool, idx, empty_b, 1i64)
+        } else {
+            let _: resource.ResourceStack = resource.Inventory.extract_at(
+                mut pool.in_inv,
+                idx * MACHINE_IN_STRIDE,
+                1i64,
+                false,
+            )
+        }
         pool.burn_left[idx] = ticks
         pool.burn_max[idx] = ticks
     }
@@ -3715,13 +3832,15 @@ priv fn step_powered_spawner(mut pool: MachinePool, idx: u64) {
         pool.energy[idx] = pool.energy[idx] - fe_step
         let spawn_lvl: f32 = CapacitorSlot.level_for(pool.cap_slot[idx], .SpawnSpeed)
         let work_step: i32 = round_pos_i32(Scalable.eval(Scalable.quadratic(1.0f32), spawn_lvl))
-        let prog: i32 = pool.progress[idx] + work_step
-        if prog >= pmax {
-            prog -= pmax
+        let cur_p: i64 = if pool.progress[idx] < 0i32 { 0i64 } else { pool.progress[idx].to_i64() }
+        let pmax64: i64 = pmax.to_i64()
+        let prog64: i64 = cur_p + work_step.to_i64()
+        if prog64 >= pmax64 {
+            prog64 -= pmax64
             let _: resource.ResourceStack = resource.Inventory.extract_at(mut pool.in_inv, idx * MACHINE_IN_STRIDE, 1i64, false)
             let _: i64 = insert_into_machine_out(mut pool, idx, out_vial, 1i64)
         }
-        pool.progress[idx] = prog
+        pool.progress[idx] = if prog64 >= pmax64 { pmax } else { prog64.to_i32() }
         pool.active[idx] = true
         return
     }
@@ -3742,17 +3861,23 @@ priv fn step_powered_spawner(mut pool: MachinePool, idx: u64) {
     pool.energy[idx] = pool.energy[idx] - fe_step
     let spawn_lvl: f32 = CapacitorSlot.level_for(pool.cap_slot[idx], .SpawnSpeed)
     let work_step: i32 = round_pos_i32(Scalable.eval(Scalable.quadratic(1.0f32), spawn_lvl))
-    let prog: i32 = pool.progress[idx] + work_step
-    while prog >= pmax {
+    let cur_p: i64 = if pool.progress[idx] < 0i32 { 0i64 } else { pool.progress[idx].to_i64() }
+    let pmax64: i64 = pmax.to_i64()
+    let prog64: i64 = cur_p + work_step.to_i64()
+    while prog64 >= pmax64 {
         if cap > 0u32 && nearby + pending >= cap.to_u64() {
-            prog = pmax
+            prog64 = pmax64
             break
         }
-        prog -= pmax
-        pool.aux_i64[idx] = pool.aux_i64[idx] + 1i64
+        if pool.aux_i64[idx] >= resource.I64_MAX {
+            prog64 = pmax64
+            break
+        }
+        prog64 -= pmax64
+        pool.aux_i64[idx] = resource.sat_add_i64(pool.aux_i64[idx], 1i64)
         pending += 1u64
     }
-    pool.progress[idx] = prog
+    pool.progress[idx] = if prog64 >= pmax64 { pmax } else { prog64.to_i32() }
     pool.active[idx] = true
 }
 
@@ -3798,7 +3923,7 @@ priv fn step_wired_charger(mut pool: MachinePool, idx: u64) {
         pool.active[idx] = false
         return
     }
-    let cur_fe: i64 = pool.aux_i64[idx]
+    let cur_fe: i64 = if pool.aux_i64[idx] < 0i64 { 0i64 } else { pool.aux_i64[idx] }
     if cur_fe < max_fe {
         let rate: i64 = emch_scale_intake_i64(pool.base_max_io[idx], pool.cap_slot[idx])
         let need: i64 = max_fe - cur_fe
@@ -3817,21 +3942,30 @@ priv fn step_wired_charger(mut pool: MachinePool, idx: u64) {
         pool.active[idx] = false
     }
     if cur_fe >= max_fe {
+        let out_abs: u64 = idx * MACHINE_OUT_STRIDE
         let out0: resource.ResourceStack = MachinePool.get_output(pool, idx, 0u64)
-        if resource.stack_is_empty(out0) {
+        if resource.stack_is_empty(out0)
+            && resource.key_is_valid(slot0.key)
+            && resource.Inventory.get_slot_limit(pool.out_inv, out_abs) >= 1i64
+        {
             let moved: resource.ResourceStack = resource.Inventory.extract_at(
                 mut pool.in_inv,
                 idx * MACHINE_IN_STRIDE,
                 1i64,
                 false,
             )
-            let _: i64 = resource.Inventory.insert_at(
+            let put: i64 = resource.Inventory.insert_at(
                 mut pool.out_inv,
-                idx * MACHINE_OUT_STRIDE,
+                out_abs,
                 moved.key,
                 moved.amount,
                 false,
             )
+            if put > 0i64 && slot0.amount > 1i64 {
+                pool.aux_i64[idx] = 0i64
+            } else if put < moved.amount {
+                let _: i64 = resource.Inventory.insert_at(mut pool.in_inv, idx * MACHINE_IN_STRIDE, moved.key, moved.amount - put, false)
+            }
         }
     }
 }
@@ -4000,20 +4134,24 @@ priv fn emch_resolve_paint_meta(
     if idx < pool.row_ext.len() && pool.row_ext[idx].paint_meta_id != 0u32 {
         return pool.row_ext[idx].paint_meta_id
     }
-    let src: resource.ResourceStack = MachinePool.get_input(pool, idx, 1u64)
-    if resource.stack_is_empty(src) {
-        return 0u32
-    }
-    if emch_lookup_paint_block_str(pool, src.key) is .Some(block_id) {
-        if encode_paint_block_mcp1(block_id) is .Some(patch) {
-            if component.ComponentInternTable.intern_canonical(mut components, patch.view_of()) is .Some(mid) {
-                return mid
+    let attempt: u64 = 0u64
+    while attempt < 2u64 {
+        let sl: u64 = if attempt == 0u64 { 1u64 } else { 0u64 }
+        let src: resource.ResourceStack = MachinePool.get_input(pool, idx, sl)
+        if !resource.stack_is_empty(src) {
+            if emch_lookup_paint_block_str(pool, src.key) is .Some(block_id) {
+                if encode_paint_block_mcp1(block_id) is .Some(patch) {
+                    if component.ComponentInternTable.intern_canonical(mut components, patch.view_of()) is .Some(mid) {
+                        return mid
+                    }
+                }
+            }
+            let src_meta: u32 = resource.key_meta_hash(src.key)
+            if emch_has_paint_block_patch(components, src_meta) {
+                return src_meta
             }
         }
-    }
-    let src_meta: u32 = resource.key_meta_hash(src.key)
-    if emch_has_paint_block_patch(components, src_meta) {
-        return src_meta
+        attempt += 1u64
     }
     0u32
 }
@@ -4266,22 +4404,26 @@ pub fn step_machine_auto_io_with_limit(
                     let do_push: bool = mode == .Push || mode == .PullPush
                     let do_pull: bool = mode == .Pull || mode == .PullPush
                     if do_push || do_pull {
-                        let nx: i32 = px + graph.dir_dx(face)
-                        let ny: i32 = py + graph.dir_dy(face)
-                        let nz: i32 = pz + graph.dir_dz(face)
-                        if MachinePool.index_at(pool, dim, nx, ny, nz) is .Some(nb) {
-                            let opp: u8 = graph.dir_opposite(face)
-                            if nb != i
-                                && !MachinePool.is_face_wrench_disabled(pool, nb, opp)
-                                && io_config_get(pool.io_config[nb], opp) != .Disabled
-                            {
-                                if do_push {
-                                    items_moved += emch_move_machine_items(mut pool, i, nb, max_items_per_face)
-                                    fluid_moved += emch_move_machine_fluid(mut pool, i, nb, max_fluid_per_face)
-                                }
-                                if do_pull {
-                                    items_moved += emch_move_machine_items(mut pool, nb, i, max_items_per_face)
-                                    fluid_moved += emch_move_machine_fluid(mut pool, nb, i, max_fluid_per_face)
+                        let origin: world_pool.DimPos = world_pool.DimPos.new(dim, px, py, pz)
+                        if world_pool.DimPos.offset(origin, face) is .Some(np) {
+                            if MachinePool.index_at(pool, np.dim, np.x, np.y, np.z) is .Some(nb) {
+                                let opp: u8 = graph.dir_opposite(face)
+                                if nb != i
+                                    && !MachinePool.is_face_wrench_disabled(pool, nb, opp)
+                                    && io_config_get(pool.io_config[nb], opp) != .Disabled
+                                {
+                                    let pushed_f: i64 = 0i64
+                                    if do_push {
+                                        items_moved = resource.sat_add_i64(items_moved, emch_move_machine_items(mut pool, i, nb, max_items_per_face))
+                                        pushed_f = emch_move_machine_fluid(mut pool, i, nb, max_fluid_per_face)
+                                        fluid_moved = resource.sat_add_i64(fluid_moved, pushed_f)
+                                    }
+                                    if do_pull {
+                                        items_moved = resource.sat_add_i64(items_moved, emch_move_machine_items(mut pool, nb, i, max_items_per_face))
+                                        if pushed_f == 0i64 {
+                                            fluid_moved = resource.sat_add_i64(fluid_moved, emch_move_machine_fluid(mut pool, nb, i, max_fluid_per_face))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4501,7 +4643,7 @@ pub fn VatPool.insert_energy(mut pool: VatPool, idx: u64, amount: i64, simulate:
     }
     let cur: i64 = pool.energy[idx]
     let cap: i64 = pool.energy_cap[idx]
-    if cur >= cap {
+    if cap <= 0i64 || cur < 0i64 || cur >= cap {
         return 0i64
     }
     let take: i64 = if amount < cap - cur { amount } else { cap - cur }
@@ -4528,7 +4670,7 @@ pub fn VatPool.fill_input(
     if cur_a > 0i64 && cur_k != fluid.bits {
         return 0i64
     }
-    if cur_a >= cap {
+    if cap <= 0i64 || cur_a < 0i64 || cur_a >= cap {
         return 0i64
     }
     let take: i64 = if amount_mb < cap - cur_a { amount_mb } else { cap - cur_a }
@@ -4785,11 +4927,13 @@ priv fn emch_vat_step_core(mut pool: VatPool, recipes: craft.RecipeIndex, tags: 
         let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
         let pmax: i32 = emch_clamp_duration_i32(r.duration_ticks)
         pool.progress_max[i] = pmax
-        let prog: i32 = pool.progress[i]
+        let prog: i32 = if pool.progress[i] < 0i32 { 0i32 } else { pool.progress[i] }
         if prog < pmax {
-            let acc: f32 = pool.progress_frac[i] + st.speed_mul
+            let cur_frac: f32 = emch_finite_nonneg_f32(pool.progress_frac[i])
+            let spd: f32 = emch_finite_nonneg_f32(st.speed_mul)
+            let acc: f32 = cur_frac + spd
             let wf: f32 = std.f32.floor(acc + 0.00001f32)
-            let work_step: i32 = wf.to_i32()
+            let work_step: i32 = if !(wf > 0.0f32) { 0i32 } else if wf >= 2_000_000_000.0f32 { 2_000_000_000i32 } else { wf.to_i32() }
             let rem_f: f32 = acc - wf
             let clean_f: f32 = if rem_f < 0.00001f32 { 0.0f32 } else { rem_f }
             if work_step <= 0i32 {

@@ -499,6 +499,8 @@ pub struct EioRenderCache {
     priv line_scratch: Vec<marrow.BeamSegment>
     /// Reusable volumetric beam segment scratch buffer submitted via `GpuV2.beam_draw`.
     priv beam_scratch: Vec<marrow.BeamSegment>
+    /// Deferred `GpuV2` mesh handles queued for `mesh_unregister` across non-GPU lifecycle hooks.
+    priv pending_unregister: Vec<u32>
 }
 
 /// Summary telemetry returned by `eio_submit_world_render` for one submitted frame.
@@ -593,6 +595,7 @@ pub fn EioRenderCache.with_capacity(bundle_cap: u64, capbank_cap: u64) -> EioRen
         active_groups: 0u64,
         line_scratch: Vec.with_capacity<marrow.BeamSegment>(128u64),
         beam_scratch: Vec.with_capacity<marrow.BeamSegment>(8u64),
+        pending_unregister: Vec.new<u32>(),
     }
 }
 
@@ -724,7 +727,51 @@ pub fn EioRenderCache.clear_gpu_handles(mut cache: EioRenderCache) {
 
 /// Unregisters all cached `marrow.GpuV2` mesh handles and resets every stored `mesh_id`
 /// to `0` while preserving built `Vertex32` buffers and `range_overlay_blocks`.
+priv fn erw_push_pending_unregister(mut dst: Vec<u32>, mid: u32) {
+    if mid == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] == mid {
+            return
+        }
+        i += 1u64
+    }
+    dst.push(mid)
+}
+
+priv fn erw_queue_all_handles_for_release(src: EioRenderCache, mut dst: EioRenderCache) {
+    let pi: u64 = 0u64
+    while pi < src.pending_unregister.len() {
+        erw_push_pending_unregister(mut dst.pending_unregister, src.pending_unregister[pi])
+        pi += 1u64
+    }
+    let vals: [u32] = src.mesh_handles.values_view()
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        erw_push_pending_unregister(mut dst.pending_unregister, vals[vi])
+        vi += 1u64
+    }
+}
+
+priv fn erw_drain_pending_unregister(mut cache: EioRenderCache) needs { marrow.GpuV2 } {
+    if cache.pending_unregister.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cache.pending_unregister.len() {
+        let mid: u32 = cache.pending_unregister[i]
+        if mid != 0u32 {
+            let _: bool = marrow.GpuV2.mesh_unregister(mid)
+        }
+        i += 1u64
+    }
+    cache.pending_unregister.clear()
+}
+
 pub fn EioRenderCache.release_gpu_handles(mut cache: EioRenderCache) needs { marrow.GpuV2 } {
+    erw_drain_pending_unregister(mut cache)
     let vals: [u32] = cache.mesh_handles.values_view()
     let i: u64 = 0u64
     while i < vals.len() {
@@ -1088,7 +1135,11 @@ priv fn erw_queue_instance(
     inst: marrow.MeshInstance,
     mut stats: EioRenderStats,
 ) {
-    if mesh_id == 0u32 {
+    if mesh_id == 0u32
+        || !std.f32.is_finite(inst.rel_pos_sx[0u64])
+        || !std.f32.is_finite(inst.rel_pos_sx[1u64])
+        || !std.f32.is_finite(inst.rel_pos_sx[2u64])
+    {
         return
     }
     let gkey: u64 = (bucket.to_u64() << 32u64) | mesh_id.to_u64()
@@ -2468,23 +2519,25 @@ priv fn erw_submit_staff_highlight(
     )
     stats.range_boxes_drawn += 1u32
     let start_y: f64 = eye.y - ERW_STAFF_EYE_DROP_Y
-    cache.beam_scratch.push(marrow.BeamSegment {
-        rel_start: [
-            (eye.x - frame.camera.x).to_f32(),
-            (start_y - frame.camera.y).to_f32(),
-            (eye.z - frame.camera.z).to_f32(),
-        ],
-        width: EIO_RENDER_STAFF_BEAM_WIDTH,
-        rel_end: [
-            ((ax - frame.camera.x) + 0.5f64).to_f32(),
-            ((ay - frame.camera.y) + 0.5f64).to_f32(),
-            ((az - frame.camera.z) + 0.5f64).to_f32(),
-        ],
-        glow_or_dash: EIO_RENDER_STAFF_BEAM_GLOW,
-        rgba_start: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_START),
-        rgba_end: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_END),
-        uv_flags: [EIO_RENDER_BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
-    })
+    let bsx: f32 = (eye.x - frame.camera.x).to_f32()
+    let bsy: f32 = (start_y - frame.camera.y).to_f32()
+    let bsz: f32 = (eye.z - frame.camera.z).to_f32()
+    let bex: f32 = ((ax - frame.camera.x) + 0.5f64).to_f32()
+    let bey: f32 = ((ay - frame.camera.y) + 0.5f64).to_f32()
+    let bez: f32 = ((az - frame.camera.z) + 0.5f64).to_f32()
+    if std.f32.is_finite(bsx) && std.f32.is_finite(bsy) && std.f32.is_finite(bsz)
+        && std.f32.is_finite(bex) && std.f32.is_finite(bey) && std.f32.is_finite(bez)
+    {
+        cache.beam_scratch.push(marrow.BeamSegment {
+            rel_start: [bsx, bsy, bsz],
+            width: EIO_RENDER_STAFF_BEAM_WIDTH,
+            rel_end: [bex, bey, bez],
+            glow_or_dash: EIO_RENDER_STAFF_BEAM_GLOW,
+            rgba_start: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_START),
+            rgba_end: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_END),
+            uv_flags: [EIO_RENDER_BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
+        })
+    }
     stats.highlighted_anchor_id = a.id
 }
 
@@ -2515,6 +2568,7 @@ pub fn eio_submit_world_render(
     frame: EioRenderFrame,
 ) -> EioRenderStats needs { marrow.GpuV2 } {
     let stats: EioRenderStats = EioRenderStats.zero()
+    erw_drain_pending_unregister(mut cache)
     if !std.f64.is_finite(frame.camera.x)
         || !std.f64.is_finite(frame.camera.y)
         || !std.f64.is_finite(frame.camera.z)

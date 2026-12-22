@@ -459,6 +459,9 @@ pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.S
     if count > TRAVEL_MAX_ANCHORS {
         fail save.SaveError.TooLarge
     }
+    if count > (buf.len() - pos) / 42u64 {
+        fail save.SaveError.Truncated
+    }
     let out: Vec<TravelAnchor> = Vec.with_capacity<TravelAnchor>(count)
     let i: u64 = 0u64
     while i < count {
@@ -498,6 +501,16 @@ pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.S
             }
         }
         pos += lbl_len
+        if id == 0u32 {
+            fail save.SaveError.BadHeader
+        }
+        let di: u64 = 0u64
+        while di < out.len() {
+            if out[di].id == id || (out[di].dim == dim && out[di].x == x && out[di].y == y && out[di].z == z) {
+                fail save.SaveError.DuplicateKey
+            }
+            di += 1u64
+        }
         out.push(TravelAnchor {
             id: id,
             dim: dim,
@@ -730,14 +743,25 @@ pub fn staff_cooldown_remaining(st: StaffState, now_tick: u64) -> u64 {
     if elapsed >= cd { 0u64 } else { cd - elapsed }
 }
 
+priv fn trv_floor_to_i32(v: f64) -> Option<i32> {
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    let f: f64 = std.f64.floor(v)
+    if f < -2147483648.0f64 || f > 2147483647.0f64 {
+        return .None
+    }
+    .Some(f.to_i32())
+}
+
 /// Returns `true` when both the feet block and head block at `(dim, x, feet_y, z)` are air (`0`).
 pub fn is_safe_stand_pos(dim: i32, x: f64, feet_y: f64, z: f64) -> bool needs { marrow.World } {
-    if !std.f64.is_finite(x) || !std.f64.is_finite(feet_y) || !std.f64.is_finite(z) {
+    let .Some(bx) = trv_floor_to_i32(x) else { return false }
+    let .Some(by) = trv_floor_to_i32(feet_y) else { return false }
+    let .Some(bz) = trv_floor_to_i32(z) else { return false }
+    if by == std.i32.MAX {
         return false
     }
-    let bx: i32 = std.f64.floor(x).to_i32()
-    let by: i32 = std.f64.floor(feet_y).to_i32()
-    let bz: i32 = std.f64.floor(z).to_i32()
     marrow.World.get_block(dim, bx, by, bz) == 0u32
         && marrow.World.get_block(dim, bx, by + 1i32, bz) == 0u32
 }
@@ -745,19 +769,26 @@ pub fn is_safe_stand_pos(dim: i32, x: f64, feet_y: f64, z: f64) -> bool needs { 
 /// Returns `true` when a voxel raycast from `eye` to the center of `anchor` hits no solid block
 /// before reaching `(anchor.x, anchor.y, anchor.z)`.
 pub fn has_anchor_line_of_sight(dim: i32, eye: marrow.Vec3d, anchor: TravelAnchor) -> bool needs { marrow.World } {
-    if dim != anchor.dim {
+    if dim != anchor.dim || !std.f64.is_finite(eye.x) || !std.f64.is_finite(eye.y) || !std.f64.is_finite(eye.z) {
         return false
     }
     let vx: f64 = (anchor.x.to_f64() + 0.5f64) - eye.x
     let vy: f64 = (anchor.y.to_f64() + 0.5f64) - eye.y
     let vz: f64 = (anchor.z.to_f64() + 0.5f64) - eye.z
     let dist_sq: f64 = vx * vx + vy * vy + vz * vz
-    if !std.f64.is_finite(dist_sq) || dist_sq <= TRV_DIST_EPS_SQ {
+    if !std.f64.is_finite(dist_sq) {
+        return false
+    }
+    if dist_sq <= TRV_DIST_EPS_SQ {
         return true
     }
     let dist: f64 = std.f64.sqrt(dist_sq)
+    let dist_f32: f32 = dist.to_f32()
+    if !std.f32.is_finite(dist_f32) {
+        return false
+    }
     let dir: marrow.Vec3d = marrow.Vec3d { x: vx / dist, y: vy / dist, z: vz / dist }
-    match marrow.World.raycast(dim, eye, dir, dist.to_f32()) {
+    match marrow.World.raycast(dim, eye, dir, dist_f32) {
         .None => true,
         .Some(hit) => hit.x == anchor.x && hit.y == anchor.y && hit.z == anchor.z,
     }
@@ -918,8 +949,14 @@ pub fn staff_teleport_to_anchor(
     let vy: f64 = (anchors[idx].y.to_f64() + 0.5f64) - eye.y
     let vz: f64 = (anchors[idx].z.to_f64() + 0.5f64) - eye.z
     let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+    if !std.f64.is_finite(st.anchor_range) || st.anchor_range <= 0.0f64 || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
     if !std.f64.is_finite(dist_sq) || dist_sq <= TRV_DIST_EPS_SQ || dist_sq > st.anchor_range * st.anchor_range {
         return trv_action_fail(.NoTarget, STAFF_ACTION_FAIL, 0u64)
+    }
+    if anchors[idx].y >= std.i32.MAX - 1i32 {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
     }
     if st.require_line_of_sight && !has_anchor_line_of_sight(dim, eye, anchors[idx]) {
         return trv_action_fail(.LineOfSightBlocked, STAFF_ACTION_FAIL, 0u64)
@@ -929,9 +966,9 @@ pub fn staff_teleport_to_anchor(
         y: anchors[idx].y.to_f64() + 1.0f64,
         z: anchors[idx].z.to_f64() + 0.5f64,
     }
-    let sx: i32 = std.f64.floor(pos.x).to_i32()
-    let sy: i32 = std.f64.floor(pos.y).to_i32()
-    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    let .Some(sx) = trv_floor_to_i32(pos.x) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sy) = trv_floor_to_i32(pos.y) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sz) = trv_floor_to_i32(pos.z) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
     if is_teleport_blocked(obelisks, dim, sx, sy, sz)
         || is_teleport_blocked(obelisks, dim, anchors[idx].x, anchors[idx].y + 1i32, anchors[idx].z)
     {
@@ -983,13 +1020,16 @@ pub fn staff_blink(
     let .Some(dim) = marrow.World.player_dim(player_id) else {
         return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
     }
-    let sx: i32 = std.f64.floor(pos.x).to_i32()
-    let sy: i32 = std.f64.floor(pos.y).to_i32()
-    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(sx) = trv_floor_to_i32(pos.x) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sy) = trv_floor_to_i32(pos.y) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sz) = trv_floor_to_i32(pos.z) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
     if is_teleport_blocked(obelisks, dim, sx, sy, sz) {
         return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
     }
-    if !std.f64.is_finite(st.blink_range) || st.blink_range < STAFF_MIN_BLINK_DIST {
+    if !std.f64.is_finite(st.blink_range) || st.blink_range < STAFF_MIN_BLINK_DIST || st.blink_range > 1024.0f64 {
         return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
     }
     let .Some(dir) = staff_look_dir(yaw.to_f64(), pitch.to_f64()) else {
@@ -1027,9 +1067,9 @@ pub fn staff_blink(
     if !found_safe {
         return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
     }
-    let dx_b: i32 = std.f64.floor(safe_dest.x).to_i32()
-    let dy_b: i32 = std.f64.floor(safe_dest.y).to_i32()
-    let dz_b: i32 = std.f64.floor(safe_dest.z).to_i32()
+    let .Some(dx_b) = trv_floor_to_i32(safe_dest.x) else { return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(dy_b) = trv_floor_to_i32(safe_dest.y) else { return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(dz_b) = trv_floor_to_i32(safe_dest.z) else { return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64) }
     if is_teleport_blocked(obelisks, dim, dx_b, dy_b, dz_b) {
         return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
     }
@@ -1135,9 +1175,10 @@ pub fn StaffState.with_ranges(energy: i64, anchor_range: f64, blink_range: f64) 
 /// Inserts (`delta > 0`) or drains (`delta < 0`) FE on `st`, clamped to `[0, st.energy_cap]`.
 /// Returns the signed change applied.
 pub fn StaffState.adjust_energy(mut st: StaffState, delta: i64) -> i64 {
-    let prev: i64 = st.energy
+    let cap: i64 = if st.energy_cap > 0i64 { st.energy_cap } else { 0i64 }
+    let prev: i64 = if st.energy < 0i64 { 0i64 } else { st.energy }
     let next: i64 = if delta > 0i64 {
-        let space: i64 = if st.energy_cap > prev { st.energy_cap - prev } else { 0i64 }
+        let space: i64 = if cap > prev { cap - prev } else { 0i64 }
         if delta > space { prev + space } else { prev + delta }
     } else if delta < 0i64 {
         if delta == resource.I64_MIN {
@@ -1202,12 +1243,13 @@ pub fn find_standing_anchor(
     feet_y: f64,
     feet_z: f64,
 ) -> Option<u32> {
-    if !std.f64.is_finite(feet_x) || !std.f64.is_finite(feet_y) || !std.f64.is_finite(feet_z) {
+    let .Some(bx) = trv_floor_to_i32(feet_x) else { return .None }
+    let .Some(feet_by) = trv_floor_to_i32(feet_y + 1.0e-4f64) else { return .None }
+    if feet_by == std.i32.MIN {
         return .None
     }
-    let bx: i32 = std.f64.floor(feet_x).to_i32()
-    let by: i32 = std.f64.floor(feet_y + 1.0e-4f64).to_i32() - 1i32
-    let bz: i32 = std.f64.floor(feet_z).to_i32()
+    let by: i32 = feet_by - 1i32
+    let .Some(bz) = trv_floor_to_i32(feet_z) else { return .None }
     let i: u64 = 0u64
     while i < anchors.len() {
         if anchors[i].dim == dim
@@ -1295,9 +1337,15 @@ priv fn trv_commit_standing_teleport(
         y: anchors[tidx].y.to_f64() + 1.0f64,
         z: anchors[tidx].z.to_f64() + 0.5f64,
     }
-    let sx: i32 = std.f64.floor(pos.x).to_i32()
-    let sy: i32 = std.f64.floor(pos.y).to_i32()
-    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    if anchors[tidx].y >= std.i32.MAX - 1i32 {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(sx) = trv_floor_to_i32(pos.x) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sy) = trv_floor_to_i32(pos.y) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
+    let .Some(sz) = trv_floor_to_i32(pos.z) else { return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64) }
     if is_teleport_blocked(obelisks, dim, sx, sy, sz)
         || is_teleport_blocked(obelisks, dim, anchors[tidx].x, anchors[tidx].y + 1i32, anchors[tidx].z)
     {
@@ -1561,23 +1609,25 @@ pub fn StaffOfLevityState.toggle(mut st: StaffOfLevityState) -> bool {
 
 /// Charges `st` by up to `amount` FE and returns accepted FE.
 pub fn StaffOfLevityState.charge(mut st: StaffOfLevityState, amount: i64) -> i64 {
-    if amount <= 0i64 || st.energy >= st.energy_cap {
+    if amount <= 0i64 || st.energy_cap <= 0i64 || st.energy >= st.energy_cap {
         return 0i64
     }
-    let space: i64 = st.energy_cap - st.energy
+    let cur: i64 = if st.energy > 0i64 { st.energy } else { 0i64 }
+    let space: i64 = st.energy_cap - cur
     let take: i64 = if amount < space { amount } else { space }
-    st.energy += take
+    st.energy = cur + take
     take
 }
 
 /// Fills `st` with `ID_FLUID_VAPOR_OF_LEVITY`, returning accepted millibuckets (`0` for other fluids).
 pub fn StaffOfLevityState.fill_fluid(mut st: StaffOfLevityState, fluid_id: u32, amount_mb: i64) -> i64 {
-    if fluid_id != ID_FLUID_VAPOR_OF_LEVITY || amount_mb <= 0i64 || st.fluid_mb >= st.fluid_cap_mb {
+    if fluid_id != ID_FLUID_VAPOR_OF_LEVITY || amount_mb <= 0i64 || st.fluid_cap_mb <= 0i64 || st.fluid_mb >= st.fluid_cap_mb {
         return 0i64
     }
-    let space: i64 = st.fluid_cap_mb - st.fluid_mb
+    let cur: i64 = if st.fluid_mb > 0i64 { st.fluid_mb } else { 0i64 }
+    let space: i64 = st.fluid_cap_mb - cur
     let take: i64 = if amount_mb < space { amount_mb } else { space }
-    st.fluid_mb += take
+    st.fluid_mb = cur + take
     take
 }
 
@@ -1613,7 +1663,7 @@ pub fn step_staff_of_levity(mut st: StaffOfLevityState, sneaking: bool, cur_vy: 
     }
     st.energy -= STAFF_OF_LEVITY_FE_PER_TICK
     st.fluid_mb -= STAFF_OF_LEVITY_FLUID_PER_TICK_MB
-    st.ticks_active += 1u64
+    if st.ticks_active < std.u64.MAX { st.ticks_active += 1u64 }
     let ny: f32 = if sneaking {
         if sy < STAFF_OF_LEVITY_SLOW_FALL_VY { STAFF_OF_LEVITY_SLOW_FALL_VY } else { sy }
     } else {

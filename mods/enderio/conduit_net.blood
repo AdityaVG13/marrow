@@ -885,7 +885,9 @@ pub fn ConduitWorld.set_link_wrench_disabled(
     let tu: u64 = cond_type.to_u64()
     let dim: i32 = w.bundles[bu].dim
     let pos: u64 = w.bundles[bu].pos
-    let npos: u64 = graph.offset_pos(pos, face)
+    let .Some(npos) = cn_offset_pos_opt(pos, face) else {
+        return true
+    }
     let .Some(nb_idx) = ConduitWorld.bundle_index_at(w, dim, npos) else {
         return true
     }
@@ -1020,8 +1022,28 @@ pub fn ConduitWorld.add_filter(mut w: ConduitWorld, move filter: resource.Resour
     w.filters.len().to_u32()
 }
 
+priv fn cn_offset_pos_opt(pos: u64, face: u8) -> Option<u64> {
+    if face >= graph.DIR_COUNT {
+        return .None
+    }
+    let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(pos)
+    let nx: i64 = bx.to_i64() + graph.dir_dx(face).to_i64()
+    let ny: i64 = by.to_i64() + graph.dir_dy(face).to_i64()
+    let nz: i64 = bz.to_i64() + graph.dir_dz(face).to_i64()
+    if nx < prim.BLOCK_POS_XZ_MIN.to_i64() || nx > prim.BLOCK_POS_XZ_MAX.to_i64()
+        || ny < prim.BLOCK_POS_Y_MIN.to_i64() || ny > prim.BLOCK_POS_Y_MAX.to_i64()
+        || nz < prim.BLOCK_POS_XZ_MIN.to_i64() || nz > prim.BLOCK_POS_XZ_MAX.to_i64()
+    {
+        return .None
+    }
+    .Some(graph.pack_pos(nx.to_i32(), ny.to_i32(), nz.to_i32()))
+}
+
 /// Registers a 7-variant flat `ConduitFilter` and returns its 1-based `ext_filter_id` (`0` = none).
 pub fn ConduitWorld.add_conduit_filter(mut w: ConduitWorld, move filter: ConduitFilter) -> u32 {
+    if filter.key_len > 15u8 { filter.key_len = 15u8 }
+    if filter.mod_len > 3u8 { filter.mod_len = 3u8 }
+    if filter.ench_len > 5u8 { filter.ench_len = 5u8 }
     if filter.sticky {
         w.has_sticky_filter = true
     }
@@ -1495,7 +1517,7 @@ pub fn ConduitWorld.insert_bundle_energy(mut w: ConduitWorld, bundle_idx: u32, a
     }
     let cap: i64 = energy_conduit_capacity(bundle_get_tier(w.bundles[bu], COND_ENERGY))
     let cur: i64 = w.bundles[bu].energy_buf
-    if cur >= cap {
+    if cur < 0i64 || cur >= cap {
         return 0i64
     }
     let space: i64 = cap - cur
@@ -1541,7 +1563,7 @@ pub fn ConduitWorld.insert_bundle_fluid(mut w: ConduitWorld, bundle_idx: u32, ke
     }
     let cap: i64 = fluid_conduit_capacity(bundle_get_tier(w.bundles[bu], COND_FLUID))
     let cur: i64 = w.bundles[bu].fluid_amt
-    if cur >= cap {
+    if cur < 0i64 || cur >= cap {
         return 0i64
     }
     let space: i64 = cap - cur
@@ -1984,6 +2006,7 @@ pub fn ConduitWorld.set_endpoint_target(
         return false
     }
     w.endpoint_targets[slot.to_u64()] = target_idx
+    w.endpoint_target_handles[slot.to_u64()] = world_pool.WORLD_HANDLE_INVALID
     true
 }
 
@@ -2244,6 +2267,13 @@ pub fn ConduitWorld.rebuild_if_dirty(mut w: ConduitWorld) -> bool {
     if w.ep_dirty {
         cn_compact_endpoints(mut w)
         w.ep_dirty = false
+        let tt: u64 = 0u64
+        while tt < 8u64 {
+            if w.router_banks[tt].active_count > 0u32 {
+                w.type_dirty[tt] = true
+            }
+            tt += 1u64
+        }
     }
 
     let max_comp_eps: u64 = CN_MIN_ROUTE_SCRATCH
@@ -2575,6 +2605,21 @@ priv fn cn_equalize_energy_buffers(mut w: ConduitWorld) {
                     }
                     k += 1u64
                 }
+                if rem > 0u64 && pool < total_cap {
+                    k = lo
+                    while k < hi && rem > 0u64 {
+                        let bi: u64 = w.energy_members.bundles[k].to_u64()
+                        let cap: i64 = energy_conduit_capacity(bundle_get_tier(w.bundles[bi], COND_ENERGY))
+                        if cap > 0i64 && w.bundles[bi].energy_buf < resource.I64_MAX {
+                            let share: u64 = cn_mul_div_u64(pool, cap.to_u64(), total_cap)
+                            if share < cap.to_u64() {
+                                w.bundles[bi].energy_buf += 1i64
+                                rem -= 1u64
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
             }
         }
         c += 1u64
@@ -2636,16 +2681,18 @@ pub fn ConduitWorld.tick_energy_transfers(
                     let dst: u64 = w.endpoint_targets[ins_gi].to_u64()
                     if dst < ext_len && w.scratch_ins_rem[ins_gi] > 0i64 && cn_ep_is_enabled_now(w, ins_ep) {
                         if dst == src {
-                            let cap_allow: i64 = if ext_energy[src] <= ext_cap[src] { ext_energy[src] } else { 0i64 }
-                            let lim1: i64 = if w.scratch_ext_rem[gi] < w.scratch_ins_rem[ins_gi] { w.scratch_ext_rem[gi] } else { w.scratch_ins_rem[ins_gi] }
-                            let amt: i64 = if cap_allow < lim1 { cap_allow } else { lim1 }
-                            if amt > 0i64 {
-                                w.scratch_ext_rem[gi] -= amt
-                                w.scratch_ins_rem[ins_gi] -= amt
-                                ep_moved += amt
-                                moved = resource.sat_add_i64(moved, amt)
+                            if gi == ins_gi && ep_is_self_feed(ext_ep) {
+                                let cap_allow: i64 = if ext_energy[src] <= ext_cap[src] { ext_energy[src] } else { 0i64 }
+                                let lim1: i64 = if w.scratch_ext_rem[gi] < w.scratch_ins_rem[ins_gi] { w.scratch_ext_rem[gi] } else { w.scratch_ins_rem[ins_gi] }
+                                let amt: i64 = if cap_allow < lim1 { cap_allow } else { lim1 }
+                                if amt > 0i64 {
+                                    w.scratch_ext_rem[gi] -= amt
+                                    w.scratch_ins_rem[ins_gi] -= amt
+                                    ep_moved += amt
+                                    moved = resource.sat_add_i64(moved, amt)
+                                }
                             }
-                        } else if ext_energy[dst] < ext_cap[dst] {
+                        } else if ext_energy[dst] >= 0i64 && ext_energy[dst] < ext_cap[dst] {
                             let space: i64 = ext_cap[dst] - ext_energy[dst]
                             let avail: i64 = ext_energy[src]
                             let want: i64 = if avail < space { avail } else { space }
@@ -2690,6 +2737,7 @@ pub fn ConduitWorld.tick_energy_transfers(
             if dst < ext_len
                 && w.bundles[bu].energy_buf > 0i64
                 && w.scratch_ins_rem[ins_gi] > 0i64
+                && ext_energy[dst] >= 0i64
                 && ext_energy[dst] < ext_cap[dst]
                 && cn_ep_is_enabled_now(w, ins_ep)
             {
@@ -2784,16 +2832,18 @@ pub fn ConduitWorld.tick_energy_transfers_pool(
                         if cn_resolve_energy_target(w, machines, ins_gi, ext_len) is .Some(dst) {
                             if w.scratch_ins_rem[ins_gi] > 0i64 && cn_ep_is_enabled_now(w, ins_ep) {
                                 if dst == src {
-                                    let cap_allow: i64 = if ext_energy[src] <= ext_cap[src] { ext_energy[src] } else { 0i64 }
-                                    let lim1: i64 = if w.scratch_ext_rem[gi] < w.scratch_ins_rem[ins_gi] { w.scratch_ext_rem[gi] } else { w.scratch_ins_rem[ins_gi] }
-                                    let amt: i64 = if cap_allow < lim1 { cap_allow } else { lim1 }
-                                    if amt > 0i64 {
-                                        w.scratch_ext_rem[gi] -= amt
-                                        w.scratch_ins_rem[ins_gi] -= amt
-                                        ep_moved += amt
-                                        moved = resource.sat_add_i64(moved, amt)
+                                    if gi == ins_gi && ep_is_self_feed(ext_ep) {
+                                        let cap_allow: i64 = if ext_energy[src] <= ext_cap[src] { ext_energy[src] } else { 0i64 }
+                                        let lim1: i64 = if w.scratch_ext_rem[gi] < w.scratch_ins_rem[ins_gi] { w.scratch_ext_rem[gi] } else { w.scratch_ins_rem[ins_gi] }
+                                        let amt: i64 = if cap_allow < lim1 { cap_allow } else { lim1 }
+                                        if amt > 0i64 {
+                                            w.scratch_ext_rem[gi] -= amt
+                                            w.scratch_ins_rem[ins_gi] -= amt
+                                            ep_moved += amt
+                                            moved = resource.sat_add_i64(moved, amt)
+                                        }
                                     }
-                                } else if ext_energy[dst] < ext_cap[dst] {
+                                } else if ext_energy[dst] >= 0i64 && ext_energy[dst] < ext_cap[dst] {
                                     let space: i64 = ext_cap[dst] - ext_energy[dst]
                                     let avail: i64 = ext_energy[src]
                                     let want: i64 = if avail < space { avail } else { space }
@@ -2838,6 +2888,7 @@ pub fn ConduitWorld.tick_energy_transfers_pool(
             if cn_resolve_energy_target(w, machines, ins_gi, ext_len) is .Some(dst) {
                 if w.bundles[bu].energy_buf > 0i64
                     && w.scratch_ins_rem[ins_gi] > 0i64
+                    && ext_energy[dst] >= 0i64
                     && ext_energy[dst] < ext_cap[dst]
                     && cn_ep_is_enabled_now(w, ins_ep)
                 {
@@ -2956,6 +3007,9 @@ priv fn cn_conduit_filter_eval_ref(
     dest_inv: resource.Inventory,
     has_dest: bool,
 ) -> i64 {
+    let klen: u64 = if f.key_len.to_u64() > 15u64 { 15u64 } else { f.key_len.to_u64() }
+    let mlen: u64 = if f.mod_len.to_u64() > 3u64 { 3u64 } else { f.mod_len.to_u64() }
+    let elen: u64 = if f.ench_len.to_u64() > 5u64 { 5u64 } else { f.ench_len.to_u64() }
     let meta_id: u32 = resource.key_meta_hash(rk)
     let matched: bool = false
     let limit_cap: i64 = resource.I64_MAX
@@ -2965,7 +3019,7 @@ priv fn cn_conduit_filter_eval_ref(
                 return 0i64
             }
             let i: u64 = 0u64
-            while i < f.key_len.to_u64() {
+            while i < klen {
                 if resource.key_matches(rk, resource.key_from_bits(f.keys[i]), f.match_meta) {
                     matched = true
                     break
@@ -2977,7 +3031,7 @@ priv fn cn_conduit_filter_eval_ref(
             let mh: u64 = cn_lookup_item_mod(w, rk)
             if mh != 0u64 {
                 let i: u64 = 0u64
-                while i < f.mod_len.to_u64() {
+                while i < mlen {
                     if f.mod_hashes[i] == mh {
                         matched = true
                         break
@@ -2989,7 +3043,7 @@ priv fn cn_conduit_filter_eval_ref(
         .EnchantmentItem => {
             if meta_id != 0u32 {
                 let i: u64 = 0u64
-                while i < f.ench_len.to_u64() {
+                while i < elen {
                     if cn_meta_has_enchant(w, meta_id, f.ench_hashes[i]) {
                         matched = true
                         break
@@ -2999,9 +3053,9 @@ priv fn cn_conduit_filter_eval_ref(
             }
         },
         .ExistingItem => {
-            if f.key_len > 0u8 || !f.existing_live {
+            if klen > 0u64 || !f.existing_live {
                 let i: u64 = 0u64
-                while i < f.key_len.to_u64() {
+                while i < klen {
                     if resource.key_matches(rk, resource.key_from_bits(f.keys[i]), f.match_meta) {
                         matched = true
                         break
@@ -3018,7 +3072,7 @@ priv fn cn_conduit_filter_eval_ref(
         .LimitedItem => {
             let dmg: u32 = if f.match_damage { cn_lookup_meta_damage(w, meta_id) } else { 0u32 }
             let i: u64 = 0u64
-            while i < f.key_len.to_u64() {
+            while i < klen {
                 if resource.key_matches(rk, resource.key_from_bits(f.keys[i]), f.match_meta)
                     && (!f.match_damage || f.slot_damages[i] == dmg)
                 {
@@ -3036,7 +3090,7 @@ priv fn cn_conduit_filter_eval_ref(
             // BasicItem (5 slots) and BigItem (15 slots).
             let dmg: u32 = if f.match_damage { cn_lookup_meta_damage(w, meta_id) } else { 0u32 }
             let i: u64 = 0u64
-            while i < f.key_len.to_u64() {
+            while i < klen {
                 if resource.key_matches(rk, resource.key_from_bits(f.keys[i]), f.match_meta)
                     && (!f.match_damage || f.slot_damages[i] == dmg)
                 {
@@ -3078,8 +3132,13 @@ priv fn cn_routes_have_sticky_match(
         let dst: u64 = w.endpoint_targets[ins_gi].to_u64()
         if dst < inv_len && cn_ep_is_sticky(w, ins_gi) && cn_ep_is_enabled_now(w, ins_ep) {
             let efid: u32 = cn_ep_ext_filter_id(w, ins_gi)
-            // Sticky locks matching items even when the sticky destination is currently full.
-            if cn_conduit_filter_eval(w, efid, rk, invs[dst], false) > 0i64 {
+            // Sticky locks matching items even when the sticky destination is currently full
+            // (except live ExistingItem filters, which require presence in invs[dst]).
+            let is_live_ex: bool = efid > 0u32 && efid.to_u64() <= w.conduit_filters.len()
+                && w.conduit_filters[efid.to_u64() - 1u64].kind == .ExistingItem
+                && w.conduit_filters[efid.to_u64() - 1u64].key_len == 0u8
+                && w.conduit_filters[efid.to_u64() - 1u64].existing_live
+            if cn_conduit_filter_eval(w, efid, rk, invs[dst], is_live_ex) > 0i64 {
                 return true
             }
         }
@@ -3179,7 +3238,15 @@ priv fn cn_transfer_inv_pair(
                 && cn_filter_accepts(w.filters.view_of(), ext_filter, st)
                 && cn_filter_accepts(w.filters.view_of(), ins_filter, st)
             if legacy_ok {
-                let ext_allow: i64 = cn_conduit_filter_eval(w, ext_efid, rk, invs[src], false)
+                let ext_live_ex: bool = ext_efid > 0u32 && ext_efid.to_u64() <= w.conduit_filters.len()
+                    && w.conduit_filters[ext_efid.to_u64() - 1u64].kind == .ExistingItem
+                    && w.conduit_filters[ext_efid.to_u64() - 1u64].key_len == 0u8
+                    && w.conduit_filters[ext_efid.to_u64() - 1u64].existing_live
+                let ext_allow: i64 = if ext_live_ex {
+                    cn_conduit_filter_eval(w, ext_efid, rk, invs[dst], true)
+                } else {
+                    cn_conduit_filter_eval(w, ext_efid, rk, invs[src], false)
+                }
                 let ins_allow: i64 = if ext_allow > 0i64 {
                     cn_conduit_filter_eval(w, ins_efid, rk, invs[dst], true)
                 } else {
@@ -3386,6 +3453,22 @@ priv fn cn_equalize_fluid_buffers(mut w: ConduitWorld) {
                     }
                     k += 1u64
                 }
+                if rem > 0u64 && pool < total_cap {
+                    k = lo
+                    while k < hi && rem > 0u64 {
+                        let bi: u64 = w.fluid_members.bundles[k].to_u64()
+                        let cap: i64 = fluid_conduit_capacity(bundle_get_tier(w.bundles[bi], COND_FLUID))
+                        if cap > 0i64 && w.bundles[bi].fluid_amt < resource.I64_MAX {
+                            let share: u64 = cn_mul_div_u64(pool, cap.to_u64(), total_cap)
+                            if share < cap.to_u64() {
+                                w.bundles[bi].fluid_amt += 1i64
+                                w.bundles[bi].fluid_key = shared_key
+                                rem -= 1u64
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
             }
         }
         c += 1u64
@@ -3566,6 +3649,7 @@ pub fn ConduitWorld.tick_energy_with_limits(
                         && dst != src
                         && w.scratch_ins_rem[ins_gi] > 0i64
                         && w.scratch_slot_in_rem[dst] > 0i64
+                        && ext_energy[dst] >= 0i64
                         && ext_energy[dst] < ext_cap[dst]
                         && cn_ep_is_enabled_now(w, ins_ep)
                     {
@@ -3615,6 +3699,7 @@ pub fn ConduitWorld.tick_energy_with_limits(
                 && w.bundles[bu].energy_buf > 0i64
                 && w.scratch_ins_rem[ins_gi] > 0i64
                 && w.scratch_slot_in_rem[dst] > 0i64
+                && ext_energy[dst] >= 0i64
                 && ext_energy[dst] < ext_cap[dst]
                 && cn_ep_is_enabled_now(w, ins_ep)
             {
@@ -3664,9 +3749,10 @@ priv fn cn_slot_space_energy(
             return 0i64
         }
         let rem: i64 = CapacitorBankCluster.remaining_in(banks.clusters[ci])
-        let sp: i64 = banks.clusters[ci].capacity - banks.clusters[ci].energy
+        let cur_b: i64 = if banks.clusters[ci].energy > 0i64 { banks.clusters[ci].energy } else { 0i64 }
+        let sp: i64 = if banks.clusters[ci].capacity > cur_b { banks.clusters[ci].capacity - cur_b } else { 0i64 }
         if rem < sp { rem } else { sp }
-    } else if slot < ext_energy.len() && slot < ext_cap.len() && ext_energy[slot] < ext_cap[slot] {
+    } else if slot < ext_energy.len() && slot < ext_cap.len() && ext_energy[slot] >= 0i64 && ext_energy[slot] < ext_cap[slot] {
         ext_cap[slot] - ext_energy[slot]
     } else {
         0i64
@@ -3735,9 +3821,9 @@ pub fn ConduitWorld.tick_energy_with_banks(
                             let want: i64 = if avail < space { avail } else { space }
                             if w.scratch_ext_rem[gi] < want { want = w.scratch_ext_rem[gi] }
                             if w.scratch_ins_rem[ins_gi] < want { want = w.scratch_ins_rem[ins_gi] }
-                            if want > 0i64 {
-                                let src_bid: u32 = if src < bank_slot_ids.len() { bank_slot_ids[src] } else { 0u32 }
-                                let dst_bid: u32 = if dst < bank_slot_ids.len() { bank_slot_ids[dst] } else { 0u32 }
+                            let src_bid: u32 = if src < bank_slot_ids.len() { bank_slot_ids[src] } else { 0u32 }
+                            let dst_bid: u32 = if dst < bank_slot_ids.len() { bank_slot_ids[dst] } else { 0u32 }
+                            if want > 0i64 && (src_bid == 0u32 || src_bid != dst_bid) {
                                 let taken: i64 = if src_bid != 0u32 {
                                     match CapacitorBankPool.find_cluster(banks, src_bid) {
                                         .Some(ci) => CapacitorBankCluster.extract_energy(mut banks.clusters[ci], want, false),
@@ -4222,7 +4308,13 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
     let bi: u64 = 0u64
     while bi < bc {
         let .Some(rec) = read_bundle_le(data, b_off) else {
-            fail save.SaveError.Truncated
+            fail save.SaveError.BadHeader
+        }
+        if rec.type_mask == 0u8
+            || ((rec.type_mask & COND_BIT_ENERGY) == 0u8 && rec.energy_buf != 0i64)
+            || ((rec.type_mask & COND_BIT_FLUID) == 0u8 && (rec.fluid_key != 0u64 || rec.fluid_amt != 0i64))
+        {
+            fail save.SaveError.BadHeader
         }
         if graph.ChunkSpatialIndex.get(w.spatial, rec.dim, rec.pos).is_some() {
             fail save.SaveError.DuplicateKey
@@ -4231,6 +4323,7 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
         let su: u64 = slot.to_u64()
         let loaded_bit: u8 = w.bundles[su].flags & BUNDLE_FLAG_LOADED
         w.bundles[su] = rec
+        w.bundles[su].end_masks = [0u8; 8]
         w.bundles[su].endpoint_off = COND_EP_NONE
         w.bundles[su].endpoint_len = 0u8
         w.bundles[su].flags = (rec.flags & ((BUNDLE_FLAG_ALIVE | BUNDLE_FLAG_LOADED) ^ 0xFFu8))
@@ -4251,74 +4344,7 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
         bi += 1u64
     }
 
-    // Link undirected edges where both neighbors' saved conn_masks agree (only on positive dirs to avoid duplicates).
-    bi = 0u64
-    while bi < bc {
-        let dim: i32 = w.bundles[bi].dim
-        let pos: u64 = w.bundles[bi].pos
-        let mask: u8 = w.bundles[bi].type_mask
-        let d: u8 = 0u8
-        while d < graph.DIR_COUNT {
-            if (d & 1u8) == 1u8 {
-                let np: u64 = graph.offset_pos(pos, d)
-                match graph.ChunkSpatialIndex.get(w.spatial, dim, np) {
-                    .Some(nb) => {
-                        let nbu: u64 = nb.to_u64()
-                        let dbit: u8 = graph.dir_bit(d)
-                        let obit: u8 = graph.dir_bit(graph.dir_opposite(d))
-                        let t: u8 = 0u8
-                        while t < COND_TYPE_COUNT {
-                            let tbit: u8 = 1u8 << t
-                            let tu: u64 = t.to_u64()
-                            if (mask & tbit) != 0u8
-                                && (w.bundles[nbu].type_mask & tbit) != 0u8
-                                && (w.bundles[bi].conn_masks[tu] & dbit) != 0u8
-                                && (w.bundles[nbu].conn_masks[tu] & obit) != 0u8
-                            {
-                                let a: u32 = w.bundle_nodes[bi * 8u64 + tu]
-                                let b: u32 = w.bundle_nodes[nbu * 8u64 + tu]
-                                let ew: u32 = cn_edge_weight(t, bundle_get_tier(w.bundles[bi], t))
-                                let _: bool = graph.GridManager.add_edge(mut w.grids[tu], a, b, ew, 0u16)
-                            }
-                            t += 1u8
-                        }
-                    }
-                    .None => {}
-                }
-            }
-            d += 1u8
-        }
-        bi += 1u64
-    }
-
-    // Restore endpoints, targets, and round-robin cursors.
-    let e_off: u64 = CN_SAVE_HDR_BYTES + b_bytes
-    let ei: u64 = 0u64
-    while ei < ec {
-        let .Some(ep) = read_endpoint_le(data, e_off) else {
-            fail save.SaveError.Truncated
-        }
-        if ep.bundle_idx.to_u64() >= bc
-            || ep.face >= graph.DIR_COUNT
-            || ep.cond_type >= COND_TYPE_COUNT
-            || ep.mode > EP_MODE_BOTH
-            || ep.channel >= 16u8
-        {
-            fail save.SaveError.BadHeader
-        }
-        let tgt: u32 = std.bytes.load_u32_le(data, e_off + FACE_ENDPOINT_BYTES)
-        let rr: u32 = std.bytes.load_u32_le(data, e_off + FACE_ENDPOINT_BYTES + 4u64)
-        if !ConduitWorld.set_endpoint_with_target(mut w, ep.bundle_idx, ep, tgt) {
-            fail save.SaveError.BadHeader
-        }
-        match cn_find_endpoint_slot(w, ep.bundle_idx, ep.face, ep.cond_type) {
-            .Some(slot) => { w.endpoint_rr_cursor[slot.to_u64()] = rr }
-            .None => { fail save.SaveError.BadHeader }
-        }
-        e_off += CN_SAVE_EP_REC_BYTES
-        ei += 1u64
-    }
-
+    // Restore wrench-disabled masks before linking so disabled faces stay unlinked.
     let w_off: u64 = CN_SAVE_HDR_BYTES + b_bytes + e_bytes + u_bytes
     let wi: u64 = 0u64
     while wi < wc {
@@ -4338,6 +4364,100 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
         }
         w_off += CN_SAVE_WRENCH_REC_BYTES
         wi += 1u64
+    }
+
+    // Link undirected edges where both neighbors' saved conn_masks agree (checked bounds, no wrap).
+    bi = 0u64
+    while bi < bc {
+        let dim: i32 = w.bundles[bi].dim
+        let pos: u64 = w.bundles[bi].pos
+        let mask: u8 = w.bundles[bi].type_mask
+        let d: u8 = 0u8
+        while d < graph.DIR_COUNT {
+            if (d & 1u8) == 1u8 {
+                let opp: u8 = graph.dir_opposite(d)
+                let dbit: u8 = graph.dir_bit(d)
+                let obit: u8 = graph.dir_bit(opp)
+                match cn_offset_pos_opt(pos, d) {
+                    .Some(np) => {
+                        match graph.ChunkSpatialIndex.get(w.spatial, dim, np) {
+                            .Some(nb) => {
+                                let nbu: u64 = nb.to_u64()
+                                let t: u8 = 0u8
+                                while t < COND_TYPE_COUNT {
+                                    let tbit: u8 = 1u8 << t
+                                    let tu: u64 = t.to_u64()
+                                    if (mask & tbit) != 0u8
+                                        && (w.bundles[nbu].type_mask & tbit) != 0u8
+                                        && (w.bundles[bi].conn_masks[tu] & dbit) != 0u8
+                                        && (w.bundles[nbu].conn_masks[tu] & obit) != 0u8
+                                        && !ConduitWorld.is_face_wrench_disabled(w, bi.to_u32(), d, t)
+                                        && !ConduitWorld.is_face_wrench_disabled(w, nb, opp, t)
+                                    {
+                                        let a: u32 = w.bundle_nodes[bi * 8u64 + tu]
+                                        let b: u32 = w.bundle_nodes[nbu * 8u64 + tu]
+                                        let ew: u32 = cn_edge_weight(t, bundle_get_tier(w.bundles[bi], t))
+                                        let _: bool = graph.GridManager.add_edge(mut w.grids[tu], a, b, ew, 0u16)
+                                    } else {
+                                        w.bundles[bi].conn_masks[tu] = w.bundles[bi].conn_masks[tu] & (dbit ^ 0xFFu8)
+                                        w.bundles[nbu].conn_masks[tu] = w.bundles[nbu].conn_masks[tu] & (obit ^ 0xFFu8)
+                                    }
+                                    t += 1u8
+                                }
+                            }
+                            .None => {
+                                let t: u8 = 0u8
+                                while t < COND_TYPE_COUNT {
+                                    w.bundles[bi].conn_masks[t.to_u64()] = w.bundles[bi].conn_masks[t.to_u64()] & (dbit ^ 0xFFu8)
+                                    t += 1u8
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        let t: u8 = 0u8
+                        while t < COND_TYPE_COUNT {
+                            w.bundles[bi].conn_masks[t.to_u64()] = w.bundles[bi].conn_masks[t.to_u64()] & (dbit ^ 0xFFu8)
+                            t += 1u8
+                        }
+                    }
+                }
+            }
+            d += 1u8
+        }
+        bi += 1u64
+    }
+
+    // Restore endpoints, targets, and round-robin cursors.
+    let e_off: u64 = CN_SAVE_HDR_BYTES + b_bytes
+    let ei: u64 = 0u64
+    while ei < ec {
+        let .Some(ep) = read_endpoint_le(data, e_off) else {
+            fail save.SaveError.Truncated
+        }
+        if ep.bundle_idx.to_u64() >= bc
+            || ep.face >= graph.DIR_COUNT
+            || ep.cond_type >= COND_TYPE_COUNT
+            || ep.mode > EP_MODE_BOTH
+            || ep.channel >= 16u8
+            || ep.speed_upg > COND_MAX_SPEED_UPGRADES
+        {
+            fail save.SaveError.BadHeader
+        }
+        if cn_find_endpoint_slot(w, ep.bundle_idx, ep.face, ep.cond_type).is_some() {
+            fail save.SaveError.DuplicateKey
+        }
+        let tgt: u32 = std.bytes.load_u32_le(data, e_off + FACE_ENDPOINT_BYTES)
+        let rr: u32 = std.bytes.load_u32_le(data, e_off + FACE_ENDPOINT_BYTES + 4u64)
+        if !ConduitWorld.set_endpoint_with_target(mut w, ep.bundle_idx, ep, tgt) {
+            fail save.SaveError.BadHeader
+        }
+        match cn_find_endpoint_slot(w, ep.bundle_idx, ep.face, ep.cond_type) {
+            .Some(slot) => { w.endpoint_rr_cursor[slot.to_u64()] = rr }
+            .None => { fail save.SaveError.BadHeader }
+        }
+        e_off += CN_SAVE_EP_REC_BYTES
+        ei += 1u64
     }
 
     if ext_rem > 0u64 {
@@ -4425,7 +4545,7 @@ pub fn decode_conduits(raw: [u8]) -> ConduitWorld fails { save.SaveError } {
                 let ext_ch: u8 = data[doff + 7u64]
                 let ext_f: u32 = std.bytes.load_u32_le(data, doff + 8u64)
                 let ext_cf: u32 = std.bytes.load_u32_le(data, doff + 12u64)
-                if db.to_u64() >= bc || df >= FACE_COUNT || dct >= COND_TYPE_COUNT || ext_ch >= 16u8 {
+                if db.to_u64() >= bc || df >= FACE_COUNT || dct >= COND_TYPE_COUNT || ext_ch >= 16u8 || dflags == 0u8 || (dflags & 0xF0u8) != 0u8 {
                     fail save.SaveError.BadHeader
                 }
                 let .Some(slot) = cn_find_endpoint_slot(w, db, df, dct) else {
@@ -4527,8 +4647,8 @@ priv fn cn_bridge_resolve_target(st: EnderIoModState, dim: i32, nx: i32, ny: i32
         return (CN_BTGT_MACHINE, mi)
     }
     let dp: world_pool.DimPos = world_pool.DimPos.new(dim, nx, ny, nz)
-    if CapacitorBankPool.cluster_index_at(st.world.banks, dp).is_some() {
-        return (CN_BTGT_BANK, 0u64)
+    if CapacitorBankPool.cluster_index_at(st.world.banks, dp) is .Some(cidx) {
+        return (CN_BTGT_BANK, cidx)
     }
     if cn_bridge_find_obelisk(st, dim, nx, ny, nz) is .Some(oi) {
         return (CN_BTGT_OBELISK, oi)
@@ -4625,7 +4745,7 @@ priv fn cn_bridge_energy_insert(
         CapacitorBankPool.insert_energy_at(mut st.world.banks, dp, want, simulate)
     } else if kind == CN_BTGT_OBELISK {
         let cur: i64 = st.obelisks.obelisks[idx].energy
-        if cur >= OBELISK_DEFAULT_ENERGY_CAP {
+        if cur < 0i64 || cur >= OBELISK_DEFAULT_ENERGY_CAP {
             return 0i64
         }
         let space: i64 = OBELISK_DEFAULT_ENERGY_CAP - cur
@@ -4637,7 +4757,7 @@ priv fn cn_bridge_energy_insert(
     } else if kind == CN_BTGT_HOPPER {
         let cur: i64 = st.obelisks.hoppers[idx].energy
         let cap: i64 = st.obelisks.hoppers[idx].energy_cap
-        if cur >= cap {
+        if cur < 0i64 || cur >= cap {
             return 0i64
         }
         let space: i64 = cap - cur
@@ -4825,7 +4945,8 @@ pub fn eio_step_conduit_machine_bridge_at_tick(mut st: EnderIoModState, tick: u6
                         if st.conduits.scratch_ins_rem[ins_gi] > 0i64 && cn_ep_is_enabled_now(st.conduits, ins_ep) {
                             let (dd, dx, dy, dz, dopp): (i32, i32, i32, i32, u8) = cn_bridge_neighbor(st.conduits, ins_ep)
                             let (dk, di): (u8, u64) = cn_bridge_resolve_target(st, dd, dx, dy, dz)
-                            let same_pos: bool = sd == dd && sx == dx && sy == dy && sz == dz
+                            let same_pos: bool = (sd == dd && sx == dx && sy == dy && sz == dz)
+                                || (sk == CN_BTGT_BANK && dk == CN_BTGT_BANK && si == di)
                             if dk != CN_BTGT_NONE && !same_pos {
                                 let lim: i64 = if st.conduits.scratch_ext_rem[gi] < st.conduits.scratch_ins_rem[ins_gi] {
                                     st.conduits.scratch_ext_rem[gi]
@@ -4838,7 +4959,15 @@ pub fn eio_step_conduit_machine_bridge_at_tick(mut st: EnderIoModState, tick: u6
                                     let taken: i64 = cn_bridge_energy_extract(mut st, sk, si, sd, sx, sy, sz, sopp, space, false)
                                     let put: i64 = cn_bridge_energy_insert(mut st, dk, di, dd, dx, dy, dz, dopp, taken, false)
                                     if put < taken {
-                                        let _: i64 = cn_bridge_energy_insert(mut st, sk, si, sd, sx, sy, sz, sopp, taken - put, false)
+                                        let refund: i64 = taken - put
+                                        if sk == CN_BTGT_BANK && si < st.world.banks.clusters.len() {
+                                            st.world.banks.clusters[si].energy = resource.sat_add_i64(st.world.banks.clusters[si].energy, refund)
+                                            if st.world.banks.clusters[si].tick_out >= refund {
+                                                st.world.banks.clusters[si].tick_out -= refund
+                                            }
+                                        } else {
+                                            let _: i64 = cn_bridge_energy_insert(mut st, sk, si, sd, sx, sy, sz, sopp, refund, false)
+                                        }
                                     }
                                     st.conduits.scratch_ext_rem[gi] -= put
                                     st.conduits.scratch_ins_rem[ins_gi] -= put
@@ -4961,7 +5090,7 @@ pub fn eio_step_conduit_machine_bridge_at_tick(mut st: EnderIoModState, tick: u6
                             let (dk, di): (u8, u64) = cn_bridge_resolve_target(st, dd, dx, dy, dz)
                             if dk == CN_BTGT_MACHINE && di != si && cn_bridge_machine_face_open(st.world.machines, di, dopp) {
                                 let rk: resource.ResourceKey = resource.key_from_bits(fk)
-                                let probe: resource.ResourceStack = resource.stack_new(rk, fa)
+                                let probe: resource.ResourceStack = resource.stack_new(rk, resource.sat_mul_i64(fa, COND_FLUID_UNITS_PER_MB))
                                 if cn_filter_accepts(st.conduits.filters.view_of(), ext_fid, probe)
                                     && cn_filter_accepts(st.conduits.filters.view_of(), ins_ep.filter_id, probe)
                                 {

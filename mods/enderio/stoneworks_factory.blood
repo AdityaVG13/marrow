@@ -545,9 +545,8 @@ priv fn swf_output_can_insert_all(sw: StoneworksFactory, item_hash: u64, count: 
     let rem: i64 = count
     let i: u64 = 0u64
     while i < STONEWORKS_OUTPUT_SLOTS && rem > 0i64 {
-        if sw.out_hash[i] == item_hash && sw.out_count[i] < lim {
-            let cur: i64 = if sw.out_count[i] > 0i64 { sw.out_count[i] } else { 0i64 }
-            let space: i64 = lim - cur
+        if sw.out_hash[i] == item_hash && sw.out_count[i] > 0i64 && sw.out_count[i] < lim {
+            let space: i64 = lim - sw.out_count[i]
             rem = if rem <= space { 0i64 } else { rem - space }
         }
         i += 1u64
@@ -571,11 +570,10 @@ priv fn swf_output_insert_partial(mut sw: StoneworksFactory, item_hash: u64, cou
     let placed: i64 = 0i64
     let i: u64 = 0u64
     while i < STONEWORKS_OUTPUT_SLOTS && rem > 0i64 {
-        if sw.out_hash[i] == item_hash && sw.out_count[i] < lim {
-            let cur: i64 = if sw.out_count[i] > 0i64 { sw.out_count[i] } else { 0i64 }
-            let space: i64 = lim - cur
+        if sw.out_hash[i] == item_hash && sw.out_count[i] > 0i64 && sw.out_count[i] < lim {
+            let space: i64 = lim - sw.out_count[i]
             let add: i64 = if rem < space { rem } else { space }
-            sw.out_count[i] = cur + add
+            sw.out_count[i] = sw.out_count[i] + add
             placed += add
             rem -= add
         }
@@ -620,37 +618,83 @@ pub fn StoneworksFactory.flush_stages_to_output(mut sw: StoneworksFactory) -> i6
     moved_total
 }
 
-priv fn swf_advance_stage(mut sw: StoneworksFactory, s: u64) -> u64 {
-    let produced: u64 = 0u64
-    while sw.stage_count[s] > 0i64 && sw.stage_hash[s] != 0u64 {
-        let rule: SwfRule = swf_resolve_rule(sw.hashes, sw.stages[s], sw.stage_hash[s])
-        if sw.stage_count[s] < rule.in_count {
-            break
-        }
-        if s + 1u64 < STONEWORKS_STAGE_COUNT {
-            if !swf_stage_can_accept(sw, s + 1u64, rule.out_hash, rule.out_count) {
-                break
-            }
-            let left: i64 = sw.stage_count[s] - rule.in_count
-            sw.stage_count[s] = left
-            if left == 0i64 {
-                sw.stage_hash[s] = 0u64
-            }
-            swf_stage_push(mut sw, s + 1u64, rule.out_hash, rule.out_count)
-        } else {
-            if !swf_output_can_insert_all(sw, rule.out_hash, rule.out_count) {
-                break
-            }
-            let left: i64 = sw.stage_count[s] - rule.in_count
-            sw.stage_count[s] = left
-            if left == 0i64 {
-                sw.stage_hash[s] = 0u64
-            }
-            let _: i64 = swf_output_insert_partial(mut sw, rule.out_hash, rule.out_count)
-            produced += rule.out_count.to_u64()
-        }
+priv fn swf_output_free_space(sw: StoneworksFactory, item_hash: u64) -> i64 {
+    if item_hash == 0u64 {
+        return 0i64
     }
-    produced
+    let lim: i64 = swf_eff_stack_limit(sw)
+    let space: i64 = 0i64
+    let i: u64 = 0u64
+    while i < STONEWORKS_OUTPUT_SLOTS {
+        if sw.out_count[i] <= 0i64 || sw.out_hash[i] == 0u64 {
+            space = resource.sat_add_i64(space, lim)
+        } else if sw.out_hash[i] == item_hash && sw.out_count[i] < lim {
+            space = resource.sat_add_i64(space, lim - sw.out_count[i])
+        }
+        i += 1u64
+    }
+    space
+}
+
+priv fn swf_advance_stage(mut sw: StoneworksFactory, s: u64) -> u64 {
+    let cur_cnt: i64 = sw.stage_count[s]
+    let cur_hash: u64 = sw.stage_hash[s]
+    if cur_cnt <= 0i64 || cur_hash == 0u64 {
+        return 0u64
+    }
+    let rule: SwfRule = swf_resolve_rule(sw.hashes, sw.stages[s], cur_hash)
+    if rule.in_count <= 0i64 || rule.out_count <= 0i64 || cur_cnt < rule.in_count {
+        return 0u64
+    }
+    let max_by_in: i64 = cur_cnt / rule.in_count
+    if s + 1u64 < STONEWORKS_STAGE_COUNT {
+        let nxt: u64 = s + 1u64
+        let nxt_cnt: i64 = sw.stage_count[nxt]
+        if nxt_cnt > 0i64 && sw.stage_hash[nxt] != rule.out_hash {
+            return 0u64
+        }
+        let nxt_free: i64 = if nxt_cnt <= 0i64 {
+            STONEWORKS_STAGE_BUFFER_CAP
+        } else if nxt_cnt >= STONEWORKS_STAGE_BUFFER_CAP {
+            0i64
+        } else {
+            STONEWORKS_STAGE_BUFFER_CAP - nxt_cnt
+        }
+        let max_by_out: i64 = nxt_free / rule.out_count
+        let batches: i64 = if max_by_in < max_by_out { max_by_in } else { max_by_out }
+        if batches <= 0i64 || !swf_stage_can_accept(sw, nxt, rule.out_hash, rule.out_count) {
+            return 0u64
+        }
+        let left: i64 = cur_cnt - batches * rule.in_count
+        sw.stage_count[s] = left
+        if left == 0i64 {
+            sw.stage_hash[s] = 0u64
+        }
+        swf_stage_push(mut sw, nxt, rule.out_hash, batches * rule.out_count)
+        0u64
+    } else {
+        let out_free: i64 = swf_output_free_space(sw, rule.out_hash)
+        let max_by_out: i64 = out_free / rule.out_count
+        let batches: i64 = if max_by_in < max_by_out { max_by_in } else { max_by_out }
+        if batches <= 0i64 {
+            return 0u64
+        }
+        let max_fit_i64: i64 = resource.I64_MAX / rule.out_count
+        if batches > max_fit_i64 {
+            batches = max_fit_i64
+        }
+        let out_total: i64 = batches * rule.out_count
+        if !swf_output_can_insert_all(sw, rule.out_hash, out_total) {
+            return 0u64
+        }
+        let left: i64 = cur_cnt - batches * rule.in_count
+        sw.stage_count[s] = left
+        if left == 0i64 {
+            sw.stage_hash[s] = 0u64
+        }
+        let put: i64 = swf_output_insert_partial(mut sw, rule.out_hash, out_total)
+        if put > 0i64 { put.to_u64() } else { 0u64 }
+    }
 }
 
 /// Advances `sw` by one server tick under strict mass conservation and zero heap

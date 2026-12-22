@@ -1408,7 +1408,12 @@ priv fn egs_render_sag_mill(
     }
     let br: marrow.Rect = marrow.rect(ox + 142.0f32, oy + 38.0f32, 6.0f32, 18.0f32)
     kit_vanilla.mc_progress_bar_sdk(th, "eio.sag.ball_bar", ball01, EGS_COL_BALL_DURA, true, br)
-    let mul_pct: i32 = (ball.main_mul * 100.0f32).to_i32()
+    let mul_pct: i32 = if std.f32.is_finite(ball.main_mul) && ball.main_mul > 0.0f32 {
+        let scaled: f32 = std.num.clamp<f32>(ball.main_mul, 0.0f32, 10_000.0f32) * 100.0f32
+        scaled.to_i32()
+    } else {
+        0i32
+    }
     egs_text_muted(dark, "eio.sag.mul", "${mul_pct}%", ox + 118.0f32, oy + 58.0f32)
     if egs_redstone_button(th, "eio.sag.rs", rs, ox + 152.0f32, oy + 42.0f32) is .Some(next_rs) {
         act = egs_pick(act, .CycleRedstone { mode: next_rs })
@@ -1693,7 +1698,11 @@ priv fn egs_render_capbank(
         io_cfg = c.io_config
     }
     let step: i64 = if tier_io >= 1_000i64 { tier_io / 10i64 } else { 100i64 }
-    let net_fe: i64 = avg_in - avg_out
+    let net_fe: i64 = if avg_out == resource.I64_MIN {
+        if avg_in >= -1i64 { resource.I64_MAX } else { avg_in - avg_out }
+    } else {
+        resource.sat_add_i64(avg_in, 0i64 - avg_out)
+    }
     egs_panel(th, dark, "capbank", "Capacitor Bank", EIO_SHEET_CAPACITOR_BANK, ox, oy, 176u16, 166u16)
     egs_energy_bar(th, dark, "capbank", energy, cap, marrow.rect(ox + 8.0f32, oy + 16.0f32, 14.0f32, 54.0f32))
     egs_text_muted(dark, "eio.capbank.net", "IO: ${net_fe} FE/t (${blocks})", ox + 28.0f32, oy + 18.0f32)
@@ -2177,7 +2186,7 @@ priv fn egs_sync_ext_from_state(
         },
         .XpVacuum => {
             if egs_find_machine_at(st, dim, x, y, z) is .Some(idx) {
-                let raw_mb: i64 = st.world.machines.xp_points[idx] * XP_MB_PER_POINT
+                let raw_mb: i64 = xp_points_to_juice_mb(st.world.machines.xp_points[idx])
                 host.xp_vacuum.xp_mb = if raw_mb < 0i64 { 0i64 } else if raw_mb > XP_VACUUM_TANK_CAP_MB { XP_VACUUM_TANK_CAP_MB } else { raw_mb }
                 host.xp_vacuum.xp_cap = XP_VACUUM_TANK_CAP_MB
                 host.xp_vacuum.range = ext_clamp_vacuum_range(st.world.machines.range[idx].to_i64())
@@ -2805,6 +2814,24 @@ pub fn eio_gui_sdk_apply_action(
                 } else {
                     storage.apply_click(mut host.base.container, crev, slot_id, sact, sparam, host.base.is_creative, host.base.can_reach)
                 }
+                if res.changed {
+                    if host.active_ext_kind is .Some(kind) {
+                        elh_ext_push_to_state(
+                            mut st,
+                            kind,
+                            host.base.container.dim,
+                            host.base.container.bx,
+                            host.base.container.by,
+                            host.base.container.bz,
+                            host,
+                            host.base.container,
+                            true,
+                        )
+                        elh_ext_sync_host_buffers(mut host, kind)
+                    }
+                    let pid: u64 = if host.base.player_id != 0u64 { host.base.player_id } else { EIO_DEFAULT_PLAYER_ID }
+                    let _: u32 = net.ScreenSessionTable.bump_rev(mut host.base.sessions, pid)
+                }
                 res.changed
             }
         },
@@ -2889,8 +2916,7 @@ pub fn eio_gui_sdk_apply_action(
                     return moved > 0i64
                 } else {
                     let moved: i64 = if levels == 0u8 {
-                        let cur: i64 = st.world.machines.xp_points[idx]
-                        MachinePool.xp_retrieve_points(mut st.world.machines, idx, cur)
+                        MachinePool.xp_withdraw_all(mut st.world.machines, idx, st.player_xp_points)
                     } else {
                         MachinePool.xp_retrieve_levels(mut st.world.machines, idx, st.player_xp_points, levels.to_i32())
                     }
@@ -2962,8 +2988,8 @@ pub fn eio_gui_sdk_apply_action(
             if CapacitorBankPool.cluster_index_at(st.world.banks, dp) is .Some(ci) {
                 let cur_in: i64 = st.world.banks.clusters[ci].max_in
                 let cur_out: i64 = st.world.banks.clusters[ci].max_out
-                let next_in: i64 = if is_input { cur_in + delta } else { cur_in }
-                let next_out: i64 = if is_input { cur_out } else { cur_out + delta }
+                let next_in: i64 = if is_input { resource.sat_add_i64(cur_in, delta) } else { cur_in }
+                let next_out: i64 = if is_input { cur_out } else { resource.sat_add_i64(cur_out, delta) }
                 let safe_in: i64 = if next_in < 0i64 { 0i64 } else { next_in }
                 let safe_out: i64 = if next_out < 0i64 { 0i64 } else { next_out }
                 CapacitorBankCluster.set_limits(mut st.world.banks.clusters[ci], safe_in, safe_out)
@@ -3127,7 +3153,7 @@ pub fn eio_gui_sdk_apply_action(
         },
         .ConduitFilterChanged => true,
         .ConduitFilterSnapshot => {
-            host.conduit_filter.snapshot_count += 1u32
+            if host.conduit_filter.snapshot_count < std.u32.MAX { host.conduit_filter.snapshot_count += 1u32 }
             true
         },
         .ToggleFluidVoid { void_excess } => {
@@ -3141,6 +3167,20 @@ pub fn eio_gui_sdk_apply_action(
         .ToggleImpulseHopper { is_lock } => {
             if is_lock {
                 let _: bool = impulse_hopper_toggle_lock(mut host.impulse_hopper, mut host.base.container)
+                if host.active_ext_kind == .Some(.ImpulseHopper) {
+                    elh_ext_push_to_state(
+                        mut st,
+                        .ImpulseHopper,
+                        host.base.container.dim,
+                        host.base.container.bx,
+                        host.base.container.by,
+                        host.base.container.bz,
+                        host,
+                        host.base.container,
+                        true,
+                    )
+                    elh_ext_sync_host_buffers(mut host, .ImpulseHopper)
+                }
             } else {
                 host.impulse_hopper.match_meta = !host.impulse_hopper.match_meta
                 if egs_find_hopper_at(st, dim, x, y, z) is .Some(hi) {

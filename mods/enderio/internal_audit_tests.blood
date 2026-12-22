@@ -1,0 +1,545 @@
+namespace enderio
+
+// Deep internal correctness, conservation, overflow, NaN/Inf, UTF-8, persistence,
+// GPU handle lifecycle, and zero-allocation regression tests for `mods/enderio/`.
+// All private helpers use the `eiat_` prefix.
+
+@budget(max_heap_allocs: 0)
+priv fn eiat_hot_path_zero_alloc_probe() -> bool {
+    let s1: f32 = scale_linear(3.0e38f32, 2.0f32)
+    let s2: f32 = scale_quad(1.0e37f32, 8.0f32)
+    let s3: f32 = scale_linear(-100.0f32, 2.0f32)
+    let s4: f32 = scale_linear(std.f32.NAN, 2.0f32)
+    if !std.f32.is_finite(s1) || s1 <= 0.0f32 { return false }
+    if !std.f32.is_finite(s2) || s2 <= 0.0f32 { return false }
+    if s3 != 0.0f32 || s4 != 0.0f32 { return false }
+    let c: CapacitorBankCluster = CapacitorBankCluster.new(1u32, .Vibrant, 1u32)
+    c.ring_filled = 20u8
+    let i: u64 = 0u64
+    while i < 20u64 {
+        c.in_ring[i] = resource.I64_MAX
+        c.out_ring[i] = -500i64
+        i += 1u64
+    }
+    CapacitorBankCluster.recompute_averages(mut c)
+    if c.avg_in_fe_t != resource.I64_MAX || c.avg_out_fe_t != 0i64 { return false }
+    let counts: [u32; 3] = [1u32, 2u32, 3u32]
+    let out: [i64; 3] = [0i64; 3]
+    if !split_energy_proportional(100i64, counts, mut out) { return false }
+    if out[0u64] + out[1u64] + out[2u64] != 100i64 { return false }
+    xp_points_to_juice_mb(resource.I64_MAX) == resource.I64_MAX
+        && prim.utf8_clamp_boundary("a☃b", 2u64) == 1u64
+}
+
+test "eiat_hot_path_zero_alloc_and_capacitor_clamping" {
+    assert eiat_hot_path_zero_alloc_probe()
+    assert scale_linear(3.0e38f32, 2.0f32) == 3.4028234e38f32
+    assert scale_quad(1.0e37f32, 8.0f32) == 3.4028234e38f32
+    assert scale_linear(-50.0f32, 3.0f32) == 0.0f32
+    assert scale_quad(-50.0f32, 3.0f32) == 0.0f32
+    assert scale_linear(std.f32.INFINITY, 1.0f32) == 0.0f32
+    assert scale_quad(std.f32.NEG_INFINITY, 1.0f32) == 0.0f32
+
+    // encode_loot_capacitor_mcp1 rejects mod_count == 0 or > 3.
+    let m0: LootCapModifier = LootCapModifier { kind: .EnergyCapacity, level: 2.0f32 }
+    let bad0: LootCapacitor = LootCapacitor { base: 1.5f32, mod_count: 0u8, mods: [m0; 3] }
+    assert encode_loot_capacitor_mcp1(bad0).is_none()
+    let bad4: LootCapacitor = LootCapacitor { base: 1.5f32, mod_count: 4u8, mods: [m0; 3] }
+    assert encode_loot_capacitor_mcp1(bad4).is_none()
+    let good1: LootCapacitor = LootCapacitor { base: 1.5f32, mod_count: 1u8, mods: [m0; 3] }
+    assert encode_loot_capacitor_mcp1(good1).is_some()
+}
+
+test "eiat_capbank_id_wrap_negative_guards_and_cross_tier_safety" {
+    let c: CapacitorBankCluster = CapacitorBankCluster.new(1u32, .Basic, 1u32)
+    c.max_in = resource.I64_MAX
+    c.tick_in = -1i64
+    assert CapacitorBankCluster.remaining_in(c) == resource.I64_MAX
+    c.capacity = resource.I64_MAX
+    c.energy = -1i64
+    assert CapacitorBankCluster.insert_energy(mut c, 10i64, false) == 10i64
+    assert c.energy == 10i64
+    assert CapacitorBankCluster.extract_energy(mut c, -100i64, false) == 0i64
+    assert CapacitorBankCluster.insert_energy(mut c, -100i64, false) == 0i64
+    c.max_out = -1i64
+    c.tick_out = -100i64
+    c.energy = 500i64
+    assert CapacitorBankCluster.extract_energy(mut c, 50i64, false) == 0i64
+
+    // next_id == 0 and u32.MAX wrap without trapping or emitting invalid ID 0.
+    let pool: CapacitorBankPool = CapacitorBankPool.new(4u64)
+    pool.next_id = 0u32
+    let p0: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let p1: world_pool.DimPos = world_pool.DimPos.new(0i32, 2i32, 64i32, 0i32)
+    let p2: world_pool.DimPos = world_pool.DimPos.new(0i32, 4i32, 64i32, 0i32)
+    let .Some(i0) = CapacitorBankPool.place_at(mut pool, p0, .Basic, 1_000i64) else { assert false; return }
+    assert pool.clusters[i0].id == 1u32
+    pool.next_id = 0xFFFF_FFFFu32
+    let .Some(i1) = CapacitorBankPool.place_at(mut pool, p1, .Basic, 2_000i64) else { assert false; return }
+    assert pool.clusters[i1].id == 0xFFFF_FFFFu32
+    assert pool.next_id == 1u32
+    // Next allocation skips existing ID 1 and assigns 2.
+    let .Some(i2) = CapacitorBankPool.place_at(mut pool, p2, .Basic, 3_000i64) else { assert false; return }
+    assert pool.clusters[i2].id == 2u32
+
+    // restore_member rejects cross-tier cluster poisoning.
+    let p3: world_pool.DimPos = world_pool.DimPos.new(0i32, 10i32, 64i32, 0i32)
+    assert CapacitorBankPool.restore_member(mut pool, p3, 1u32, .Vibrant).is_none()
+
+    // Last-block remove clamps dropped energy to [0, tier_cap].
+    let pool2: CapacitorBankPool = CapacitorBankPool.new(2u64)
+    let pa: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let .Some(ia) = CapacitorBankPool.place_at(mut pool2, pa, .Basic, 100i64) else { assert false; return }
+    pool2.clusters[ia].energy = 9_999_999i64
+    let .Some((_, drop_e)) = CapacitorBankPool.remove_at(mut pool2, pa) else { assert false; return }
+    assert drop_e == CAPBANK_BASIC_CAP
+
+    // CTM neighbor mask does not trap at i32.MAX / i32.MIN.
+    let _m_hi: u8 = capbank_face_neighbor_mask_8(pool, world_pool.DimPos.new(0i32, std.i32.MAX, std.i32.MAX, std.i32.MAX), .Basic, mesh.FACE_UP)
+    let _m_lo: u8 = capbank_face_neighbor_mask_8(pool, world_pool.DimPos.new(0i32, std.i32.MIN, std.i32.MIN, std.i32.MIN), .Basic, mesh.FACE_DOWN)
+}
+
+test "eiat_conduit_compaction_equalize_filter_and_decode_guards" {
+    // 1. decode_bundle rejects negative buffers, mismatched fluid_key/amt, non-fluid key, and 0xC0 mask bits.
+    let base_b: ConduitBundle = bundle_empty(0i32, graph.pack_pos(0i32, 64i32, 0i32))
+    base_b.type_mask = COND_BIT_ENERGY
+    let raw_neg: [u8; 64] = encode_bundle(base_b)
+    wire.put_i64_le(mut raw_neg, 8u64, -1i64)
+    assert decode_bundle(raw_neg).is_none()
+    let raw_f_neg: [u8; 64] = encode_bundle(base_b)
+    wire.put_i64_le(mut raw_f_neg, 24u64, -1i64)
+    assert decode_bundle(raw_f_neg).is_none()
+    let raw_f_miss: [u8; 64] = encode_bundle(base_b)
+    wire.put_i64_le(mut raw_f_miss, 24u64, 81i64)
+    assert decode_bundle(raw_f_miss).is_none()
+    let raw_f_item: [u8; 64] = encode_bundle(base_b)
+    wire.put_u64_le(mut raw_f_item, 16u64, resource.key_new(.Item, 1u32, 0u32).bits)
+    wire.put_i64_le(mut raw_f_item, 24u64, 81i64)
+    assert decode_bundle(raw_f_item).is_none()
+    let raw_mask: [u8; 64] = encode_bundle(base_b)
+    raw_mask[44u64] = 0x80u8
+    assert decode_bundle(raw_mask).is_none()
+
+    // 2. rebuild_if_dirty marks other active router types dirty after cn_compact_endpoints.
+    let w: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut w, 0i32, 0i32, 0i32, true)
+    let p0: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p1: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let .Some(b0) = ConduitWorld.add_conduit(mut w, 0i32, p0, COND_ITEM, COND_TIER_BASIC) else { assert false; return }
+    let .Some(b1) = ConduitWorld.add_conduit(mut w, 0i32, p1, COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint_with_target(mut w, b0, endpoint_new(b0, FACE_UP, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32), 0u32)
+    assert ConduitWorld.set_endpoint_with_target(mut w, b1, endpoint_new(b1, FACE_UP, COND_ENERGY, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32), 0u32)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut w)
+    assert ConduitWorld.remove_conduit(mut w, 0i32, p0, COND_ITEM)
+    let _: bool = ConduitWorld.rebuild_if_dirty(mut w)
+    let ee: [i64; 2] = [100i64, 0i64]
+    let ec: [i64; 2] = [1_000i64, 1_000i64]
+    let _: i64 = ConduitWorld.tick_energy_transfers(mut w, mut ee, ec)
+
+    // 3. Equalize over-cap downgraded bundles preserves exact FE and fluid units (0 voided).
+    let we: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut we, 0i32, 0i32, 0i32, true)
+    let .Some(e0) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    let .Some(e1) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_ENDER) else { assert false; return }
+    let .Some(e2) = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.insert_bundle_energy(mut we, e0, 5_120i64) == 5_120i64
+    assert ConduitWorld.insert_bundle_energy(mut we, e1, 5_120i64) == 5_120i64
+    assert ConduitWorld.insert_bundle_energy(mut we, e2, 2_559i64) == 2_559i64
+    let _ = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut we, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let e_before: i64 = ConduitWorld.total_bundle_energy(we)
+    let empty_e: [i64; 0] = []
+    let empty_c: [i64; 0] = []
+    let _: i64 = ConduitWorld.tick_energy_transfers(mut we, mut empty_e, empty_c)
+    assert ConduitWorld.total_bundle_energy(we) == e_before
+
+    // Same for fluid conduits (canonical 81 u/mB).
+    let wf: ConduitWorld = ConduitWorld.new(4u64)
+    ConduitWorld.on_chunk_loaded(mut wf, 0i32, 0i32, 0i32, true)
+    let fk: u64 = resource.key_new(.Fluid, 1u32, 0u32).bits
+    let .Some(f0) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    let .Some(f1) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_ENDER) else { assert false; return }
+    let .Some(f2) = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(2i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC) else { assert false; return }
+    let _ = ConduitWorld.insert_bundle_fluid(mut wf, f0, fk, 32_400i64)
+    let _ = ConduitWorld.insert_bundle_fluid(mut wf, f1, fk, 32_400i64)
+    let _ = ConduitWorld.insert_bundle_fluid(mut wf, f2, fk, 16_199i64)
+    let _ = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut wf, 0i32, graph.pack_pos(1i32, 64i32, 0i32), COND_FLUID, COND_TIER_BASIC)
+    let f_before: i64 = ConduitWorld.total_bundle_fluid(wf)
+    let empty_t: [resource.Inventory; 0] = []
+    let _: i64 = ConduitWorld.tick_fluid_transfers(mut wf, mut empty_t)
+    assert ConduitWorld.total_bundle_fluid(wf) == f_before
+
+    // 4. ConduitFilter clamps oversized key_len/mod_len/ench_len without OOB trap.
+    let flt: ConduitFilter = ConduitFilter.basic(false)
+    flt.key_len = 255u8
+    flt.mod_len = 255u8
+    flt.ench_len = 255u8
+    let fid: u32 = ConduitWorld.add_conduit_filter(mut we, move flt)
+    assert we.conduit_filters[fid.to_u64() - 1u64].key_len == 15u8
+    assert we.conduit_filters[fid.to_u64() - 1u64].mod_len == 3u8
+    assert we.conduit_filters[fid.to_u64() - 1u64].ench_len == 5u8
+
+    // 5. Same-cluster capbank bridge does not self-loop energy or waste tick_out.
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let _ = CapacitorBankPool.place_at(mut st.world.banks, world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32), .Basic, 50_000i64)
+    let _ = CapacitorBankPool.place_at(mut st.world.banks, world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32), .Basic, 50_000i64)
+    let .Some(cb0) = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(0i32, 65i32, 0i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    let .Some(cb1) = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(1i32, 65i32, 0i32), COND_ENERGY, COND_TIER_BASIC) else { assert false; return }
+    assert ConduitWorld.set_endpoint_with_target(mut st.conduits, cb0, endpoint_new(cb0, FACE_DOWN, COND_ENERGY, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32), 0xFFFF_FFFFu32)
+    assert ConduitWorld.set_endpoint_with_target(mut st.conduits, cb1, endpoint_new(cb1, FACE_DOWN, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32), 0xFFFF_FFFFu32)
+    let bstats: ConduitBridgeStats = eio_step_conduit_machine_bridge(mut st)
+    assert bstats.energy_moved == 0i64 && st.world.banks.clusters[0u64].tick_out == 0i64
+}
+
+test "eiat_machine_conservation_overflow_and_stoneworks_guards" {
+    // 1. mp_inv_swap_pop_stride preserves items & limits when slot limits differ (1 vs 64).
+    let mp: MachinePool = MachinePool.new(4u64)
+    let m0: u64 = MachinePool.add(mut mp, .AlloySmelter, CapacitorSlot.none(), 0i32, 64i32, 0i32, 0i32)
+    let m1: u64 = MachinePool.add(mut mp, .AlloySmelter, CapacitorSlot.none(), 2i32, 64i32, 0i32, 0i32)
+    resource.Inventory.set_slot_limit(mut mp.in_inv, m0 * MACHINE_IN_STRIDE, 1i64)
+    let k_iron: resource.ResourceKey = resource.key_new(.Item, 100u32, 0u32)
+    assert MachinePool.insert_input(mut mp, m1, 0u64, k_iron, 64i64, false) == 64i64
+    assert MachinePool.remove(mut mp, m0).is_some()
+    let kept: resource.ResourceStack = MachinePool.get_input(mp, 0u64, 0u64)
+    assert kept.key.bits == k_iron.bits && kept.amount == 64i64
+    assert resource.Inventory.get_slot_limit(mp.in_inv, 0u64) == MACHINE_SLOT_LIMIT
+
+    // 2. AlloySmelter AlloysOnly with 0.5x loot capacitor advances progress_frac instead of stalling.
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    let k_out: resource.ResourceKey = resource.key_new(.Item, 101u32, 0u32)
+    let ins: [craft.Ingredient; 1] = [craft.Ingredient { key_or_tag: k_iron.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }]
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(k_out.bits, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_recipe(mut recipes, 1u32, .Custom, RECIPE_ALLOY_SMELTER, 2u32, 100i64, 0i16, ins, outs, "test")
+    craft.RecipeIndex.build(mut recipes)
+    let mp2: MachinePool = MachinePool.new(2u64)
+    let a0: u64 = MachinePool.add(mut mp2, .AlloySmelter, CapacitorSlot.loot(0.5f32, .General, 0.5f32), 0i32, 64i32, 0i32, 0i32)
+    mp2.sub_mode[a0] = alloy_mode_to_u8(.AlloysOnly)
+    let _: i64 = MachinePool.insert_energy(mut mp2, a0, 10_000i64, false)
+    let _: i64 = MachinePool.insert_input(mut mp2, a0, 0u64, k_iron, 1i64, false)
+    let env: StepEnv = StepEnv { sky_light: 15u8, raining: false, thundering: false, is_day: true, tick: 0u64 }
+    let rng: u64 = 1u64
+    let tk: u32 = 0u32
+    while tk < 10u32 {
+        step_machines(mut mp2, recipes, env, mut rng)
+        tk += 1u32
+    }
+    assert MachinePool.count_output(mp2, a0, k_out) == 1i64
+
+    // 3. xp_withdraw_all near I64_MAX conserves exact XP (0 voided).
+    let ob: u64 = MachinePool.add(mut mp2, .XpObelisk, CapacitorSlot.none(), 4i32, 64i32, 0i32, 0i32)
+    assert MachinePool.xp_store_points(mut mp2, ob, 100i64) == 100i64
+    let moved: i64 = MachinePool.xp_withdraw_all(mut mp2, ob, resource.I64_MAX - 10i64)
+    assert moved == 10i64 && mp2.xp_points[ob] == 90i64
+    // Negative xp_points guard on xp_retrieve_points.
+    mp2.xp_points[ob] = -50i64
+    assert MachinePool.xp_retrieve_points(mut mp2, ob, 10i64) == 0i64
+
+    // 4. PoweredSpawner at i32.MAX progress and WiredCharger at negative aux_i64 do not trap.
+    let sp: u64 = MachinePool.add(mut mp2, .PoweredSpawner, CapacitorSlot.from_kind(.Octadic), 6i32, 64i32, 0i32, 0i32)
+    mp2.aux_u32[sp] = 1u32
+    mp2.progress_max[sp] = std.i32.MAX
+    mp2.progress[sp] = std.i32.MAX - 1i32
+    mp2.aux_i64[sp] = resource.I64_MAX
+    let _: i64 = MachinePool.insert_energy(mut mp2, sp, 1_000_000i64, false)
+    let wc: u64 = MachinePool.add(mut mp2, .WiredCharger, CapacitorSlot.from_kind(.Basic), 8i32, 64i32, 0i32, 0i32)
+    mp2.aux_i64[wc] = -5i64
+    mp2.aux_i64_b[wc] = resource.I64_MAX
+    let _: i64 = MachinePool.insert_input(mut mp2, wc, 0u64, k_iron, 1i64, false)
+    let _: i64 = MachinePool.insert_energy(mut mp2, wc, 100i64, false)
+    step_machines(mut mp2, recipes, env, mut rng)
+    assert mp2.aux_i64[sp] == resource.I64_MAX && mp2.aux_i64[wc] >= 0i64
+
+    // 5. stirling_projected_fe with i32.MAX returns immediately.
+    assert stirling_projected_fe(std.i32.MAX, CapacitorSlot.from_kind(.Basic)) > 0i64
+    assert stirling_projected_fe(std.i32.MAX, CapacitorSlot.loot(0.5f32, .General, 0.5f32)) > 0i64
+
+    // 6. StoneworksFactory stale out_hash with out_count == 0 does not double-count or void; I64_MAX stage_count finishes in O(1).
+    let sw: StoneworksFactory = StoneworksFactory.new()
+    sw.fe_per_step = 0i64
+    sw.stack_limit = 5i64
+    sw.out_hash[0u64] = sw.hashes.cobblestone
+    sw.out_count[0u64] = 0i64
+    let oi: u64 = 1u64
+    while oi < STONEWORKS_OUTPUT_SLOTS {
+        sw.out_hash[oi] = sw.hashes.sand
+        sw.out_count[oi] = 5i64
+        oi += 1u64
+    }
+    sw.stages[3u64] = .Crush
+    sw.stage_hash[3u64] = sw.hashes.compressed_cobblestone
+    sw.stage_count[3u64] = 1i64
+    let _: u32 = step_stoneworks_factory(mut sw)
+    // Output only has 5 slots free; compressed_cobblestone (mass 9) must NOT be consumed/voided.
+    assert sw.stage_count[3u64] == 1i64
+    let sw2: StoneworksFactory = StoneworksFactory.new()
+    sw2.fe_per_step = 0i64
+    sw2.enabled = false
+    sw2.stage_hash[3u64] = sw2.hashes.cobblestone
+    sw2.stage_count[3u64] = resource.I64_MAX
+    assert swf_advance_stage(mut sw2, 3u64) > 0u64
+    assert sw2.stage_count[3u64] == resource.I64_MAX - STONEWORKS_OUTPUT_SLOTS.to_i64() * STONEWORKS_DEFAULT_STACK_LIMIT
+}
+
+test "eiat_world_items_travel_darksteel_transceiver_and_utf8" {
+    // Travel: i32 bounds, NaN LOS, StaffState I64_MIN, Levity I64_MIN, find_standing_anchor i32.MIN.
+    assert find_standing_anchor([], 0i32, 1.0e20f64, 0.0f64, 0.0f64).is_none()
+    assert find_standing_anchor([], 0i32, 0.0f64, -2147483648.0f64, 0.0f64).is_none()
+    let ss: StaffState = StaffState.new(100_000i64)
+    ss.energy = resource.I64_MIN
+    assert StaffState.adjust_energy(mut ss, 1i64) == 1i64 && ss.energy == 1i64
+    ss.energy = resource.I64_MIN
+    assert StaffState.adjust_energy(mut ss, -1i64) == 0i64 && ss.energy == 0i64
+    let lev: StaffOfLevityState = StaffOfLevityState.new(0i64, 0i64)
+    lev.energy = resource.I64_MIN
+    assert StaffOfLevityState.charge(mut lev, 10i64) == 10i64
+    lev.fluid_mb = resource.I64_MIN
+    assert StaffOfLevityState.fill_fluid(mut lev, ID_FLUID_VAPOR_OF_LEVITY, 5i64) == 5i64
+
+    // Obelisk soul_release_pos_for_face at i32.MIN does not trap.
+    let rp: marrow.Vec3d = soul_release_pos_for_face(0i32, std.i32.MIN, 0i32, FACE_DOWN)
+    assert std.f64.is_finite(rp.y)
+
+    // Transceiver: negative cap returns 0, non-fluid rejected.
+    let tx: DimensionalTransceiver = DimensionalTransceiver.new(1u32, 0i32, 0i32, 64i32, 0i32)
+    tx.energy = -10i64
+    tx.energy_cap = -5i64
+    assert DimensionalTransceiver.insert_energy(mut tx, 100i64) == 0i64
+    assert DimensionalTransceiver.insert_send_fluid(mut tx, resource.key_new(.Item, 1u32, 0u32), 10i64) == 0i64
+
+    // DarkSteel: armor set absorption saturates total_fe, Electromagnet I64_MIN, blob preserves UPG_FLIPPERS, Experience Rod writes canonical key.
+    let helm: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    let chest: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    let legs: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    let boots: DarkSteelItem = DarkSteelItem.new(.DarkSteel)
+    DarkSteelItem.set_upgrade(mut chest, UPG_EMPOWERED, 1u8)
+    DarkSteelItem.set_upgrade(mut legs, UPG_EMPOWERED, 1u8)
+    chest.energy = resource.I64_MAX
+    legs.energy = resource.I64_MAX
+    let dr: DamageShieldResult = absorb_darksteel_armor_set(mut helm, mut chest, mut legs, mut boots, 1.0e30f32)
+    assert dr.energy_consumed >= 0i64
+    let mag: ElectromagnetState = ElectromagnetState.new(100_000i64)
+    mag.energy = resource.I64_MIN
+    assert ElectromagnetState.charge(mut mag, 5i64) == 5i64
+    boots.upgrades = darksteel_ext_upgrade_set(boots.upgrades, UPG_FLIPPERS, 1u8)
+    let bblob: Vec<u8> = encode_darksteel_blob(boots, false)
+    let .Ok(bdec) = try decode_darksteel_blob(bblob.view_of()) else { assert false; return }
+    assert darksteel_ext_upgrade_level(bdec.upgrades, UPG_FLIPPERS) == 1u8
+
+    let tp: MachinePool = MachinePool.new(1u64)
+    let tk: u64 = MachinePool.add_fluid_tank(mut tp, false, 0i32, 64i32, 0i32, 0i32)
+    let xr: XpRodResult = experience_rod_transfer_machine(mut tp, tk, 10i64, .PlayerToBlock, .AllLevels)
+    assert xr.changed && tp.fluid_key[tk] == eio_fluid_key(ID_FLUID_XP_JUICE).bits
+
+    // UTF-8 boundary slicing never splits a 3-byte codepoint.
+    let u: str = "a☃b"
+    assert emh_clamp_utf8(u, 2u64) == "a"
+    assert emh_clamp_utf8(u, 3u64) == "a"
+    assert emh_clamp_utf8(u, 4u64) == "a☃"
+}
+
+test "eiat_persistence_truncation_dup_ids_and_mtlv_budget" {
+    // decode_world_blob rejects OOM mcount before allocating.
+    let tiny: std.bytes.Bytes = std.bytes.Bytes.new()
+    tiny.push_u32_le(4_000_000u32)
+    let wblob: Vec<u8> = save.encode_blob(SAVE_SCHEMA_HASH, SAVE_SCHEMA_VERSION, tiny.view_of(), false)
+    assert (try decode_world_blob(wblob.view_of())) is .Err
+
+    // MTLV rejects duplicate singleton root tags.
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(EIO_MTLV_SCHEMA_VER, 64u64)
+    sw.put_u64(1u16, 10u64)
+    sw.put_u64(1u16, 20u64)
+    let .Some(dup_raw) = sw.try_finish() else { assert false; return }
+    assert (try decode_eio_mtlv(dup_raw.view_of())) is .Err
+
+    // decode_travel_anchors_blob rejects duplicate IDs.
+    let anchors: Vec<TravelAnchor> = Vec.new<TravelAnchor>()
+    anchors.push(TravelAnchor.new(1u32, 0i32, 0i32, 64i32, 0i32, "A", 0u64, 0u64, .Public))
+    anchors.push(TravelAnchor.new(1u32, 0i32, 5i32, 64i32, 0i32, "B", 0u64, 0u64, .Public))
+    let .Ok(ab) = try encode_travel_anchors_blob(anchors.view_of(), false) else { assert false; return }
+    assert (try decode_travel_anchors_blob(ab.view_of())) is .Err
+
+    // decode_eio_mod_save_bounded rejects truncated data.
+    assert (try decode_eio_mod_save_bounded(ab.view_of()[0u64..8u64], EIO_MOD_SAVE_MAX_BYTES)) is .Err
+
+    // MTAG rejects overlapping slices whose sum(mlen) > mem_n.
+    let mtag: std.bytes.Bytes = std.bytes.Bytes.new()
+    mtag.push_u32_le(0x4741_544Du32)
+    mtag.push_u32_le(1u32)
+    mtag.push_u32_le(2u32)
+    mtag.push_u32_le(2u32)
+    let pi: u64 = 0u64
+    while pi < 8u64 { mtag.push_u32_le(0u32); pi += 1u64 }
+    mtag.push_u64_le(1u64); mtag.push_u32_le(0u32); mtag.push_u32_le(2u32)
+    mtag.push_u64_le(2u64); mtag.push_u32_le(0u32); mtag.push_u32_le(2u32)
+    mtag.push_u64_le(10u64); mtag.push_u64_le(20u64)
+    let ts: craft.TagStore = craft.TagStore.new()
+    assert load_enderio_mtag_into(mtag.view_of(), mut ts).is_none()
+
+    // Deeply nested JSON ingredient does not overflow stack.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let d: u32 = 0u32
+    while d < 120u32 { deep.push_str("{\"ingredient\":"); d += 1u32 }
+    deep.push_str("{\"item\":\"minecraft:stone\"}")
+    d = 0u32
+    while d < 120u32 { deep.push_byte('}'); d += 1u32 }
+    let cur: std.json.Cursor = std.json.Cursor.new(deep.view_of())
+    assert erl_json_parse_item_or_tag(cur, false).0 == 0u64
+}
+
+test "eiat_gui_ghost_slot_guards_and_jei_eof_and_hud_hidden_and_gpu_release" {
+    // 1. Ghost slot helpers reject wrong-screen sessions without overwriting real slots.
+    let vsess: storage.ContainerSession = build_vacuum_chest_session(1u64, 0i32, 0i32, 64i32, 0i32)
+    let real_stk: storage.SlotStack = storage.SlotStack.new(0x1234u64, 16i32, 64i32, 0u32)
+    assert storage.ContainerSession.set_slot(mut vsess, 1u16, real_stk)
+    let pat: [(u64, u32); 9] = [(0x9999u64, 0u32); 9]
+    assert !crafter_apply_jei_ghost_fill(mut vsess, pat, 0x8888u64, 999_999i32, 0u32)
+    assert storage.ContainerSession.get_slot(vsess, 1u16) == real_stk
+    let cf: ConduitFilterState = ConduitFilterState.new(.ExistingItem)
+    let inv: resource.Inventory = resource.Inventory.new(1u64, 64i64)
+    let _: i64 = resource.Inventory.insert_at(mut inv, 0u64, resource.key_new(.Item, 1u32, 0u32), 1i64, false)
+    assert conduit_filter_snapshot_from_inv(mut cf, mut vsess, inv) == 0u32
+    assert storage.ContainerSession.get_slot(vsess, 1u16) == real_stk
+
+    // Crafter preview_count clamps to 64.
+    let csess: storage.ContainerSession = build_crafter_session(1u64, 0i32, 0i32, 64i32, 0i32)
+    assert crafter_apply_jei_ghost_fill(mut csess, pat, 0x8888u64, 999_999i32, 0u32)
+    assert storage.ContainerSession.get_slot(csess, CRAFTER_SLOT_PREVIEW).count == 64i32
+
+    // 2. render_transceiver_gui emits distinct scrollbar IDs.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ctx.width = 400i32
+    ctx.height = 300i32
+    ctx.owner_mod = "enderio"
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+    let tv: TransceiverGuiView = TransceiverGuiView.empty()
+    let _: TransceiverGuiEvent = render_transceiver_gui(mut ctx, th, mut tv, 0.0f32, 0.0f32)
+    let saw_send: bool = false
+    let saw_recv: bool = false
+    let ni: u64 = 0u64
+    while ni < ctx.nodes.len() {
+        if std.bytes.ends_with(ctx.nodes[ni].id, "tx_send_scrollbar") { saw_send = true }
+        if std.bytes.ends_with(ctx.nodes[ni].id, "tx_recv_scrollbar") { saw_recv = true }
+        ni += 1u64
+    }
+    assert saw_send && saw_recv
+
+    // 3. eio_handle_block_break decrements spatial_sub_idx for Obelisk/Transceiver/TravelAnchor, and IDs wrap past u32.MAX.
+    let st: EnderIoModState = EnderIoModState.new()
+    assert eio_place_travel_anchor_at(mut st, 0i32, 0i32, 64i32, 0i32, "A", 0u64, 0u64, .Public) is .Some(0u64)
+    st.travel_anchors[0u64].id = 0xFFFF_FFFFu32
+    assert eio_place_travel_anchor_at(mut st, 0i32, 2i32, 64i32, 0i32, "B", 0u64, 0u64, .Public) is .Some(1u64)
+    assert st.travel_anchors[1u64].id == 1u32
+    let _: Vec<(u64, i32)> = eio_handle_block_break(mut st, 0i32, 0i32, 64i32, 0i32)
+    let .Some(h_rem) = world_pool.WorldPool.get_at(st.world.spatial, world_pool.DimPos.new(0i32, 2i32, 64i32, 0i32)) else { assert false; return }
+    let .Some(d_rem) = world_pool.WorldPool.dense_of(st.world.spatial, h_rem) else { assert false; return }
+    assert st.world.spatial_sub_idx[d_rem.to_u64()] == 0u32
+
+    // 4. eio_live_drain_jei_channels rejects packets with trailing bytes (!r.is_eof()).
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex(move sim)
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let _: (EioInteractOutcome, Option<u8>) = eio_live_interact_block(mut host, mut st, 1u64, 0i32, 2.0f64, 65.0f64, 0.0f64, 0i32, 2i32, 64i32, 0i32, content.id_hash_full("enderio:travel_anchor"), 0u64, FACE_UP, false)
+    let xpkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: 1u64, screen_id: 1u32, screen_rev: 1u32, recipe_id: 1u32,
+        category_hash: 1u64, mode: .CraftOne, allow_partial_ghost: false,
+    }
+    let xw: net.BitWriter = net.BitWriter.new()
+    net.encode_jei_transfer_c2s_v2(xpkt, mut xw)
+    let xraw: Vec<u8> = net.BitWriter.finish(move xw)
+    xraw.push(0xAAu8)
+    marrow.sim_push_packet(sim, marrow.channel_hash(EIO_JEI_RECIPE_TRANSFER_CHANNEL), 1u32, xraw.view_of())
+    let gpkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 1u64, screen_id: 1u32, screen_rev: 1u32, slot_id: 0u16, item_hash: 1u64, meta_id: 0u32, count: 1i32,
+    }
+    let gw: net.BitWriter = net.BitWriter.new()
+    net.encode_ghost_set_c2s(gpkt, mut gw)?
+    let graw: Vec<u8> = net.BitWriter.finish(move gw)
+    graw.push(0xBBu8)
+    marrow.sim_push_packet(sim, marrow.channel_hash(EIO_JEI_GHOST_SET_CHANNEL), 1u32, graw.view_of())
+    let (xo, go): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        eio_live_drain_jei_channels(mut host, mut st, true)
+    }
+    assert xo == 0u32 && go == 0u32
+    let sent_n: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.sent.len() })
+    assert sent_n == 0u64
+
+    // 5. Huge camera coordinate yields 0 non-finite bundle instances.
+    let cw_far: ConduitWorld = ConduitWorld.new(2u64)
+    ConduitWorld.on_chunk_loaded(mut cw_far, 0i32, 0i32, 0i32, true)
+    let _ = ConduitWorld.add_conduit(mut cw_far, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let out_buf: Vec<u8> = Vec.filled<u8>(64u64 * 16u64, 0u8)
+    assert emit_conduit_bundle_instances(mut out_buf.view_of_mut(), cw_far, 0i32, 1.0e100f64, 0.0f64, 0.0f64, YETA_MASK_ALL, false) == 0u32
+
+    // 6. GPU handle release transfers handles across EioRenderCache replacement and unregisters on drain.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex(move sim2)
+    let v32: [u8; 32] = [0u8; 32]
+    let idx3: [u32; 3] = [0u32, 1u32, 2u32]
+    let mid: u32 = provide { marrow.SimHostV2(sim2) } {
+        marrow.GpuV2.mesh_upload_v32(0x1234_5678u64, v32, idx3, 0u32)
+    }
+    assert mid != 0u32
+    let rc_old: EioRenderCache = EioRenderCache.new()
+    erw_push_pending_unregister(mut rc_old.pending_unregister, mid)
+    let rc_new: EioRenderCache = EioRenderCache.new()
+    erw_queue_all_handles_for_release(rc_old, mut rc_new)
+    provide { marrow.SimHostV2(sim2) } {
+        erw_drain_pending_unregister(mut rc_new)
+    }
+    let rem_up: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim2, |mut s: marrow.SimState| -> u64 { s.mesh_uploads.len() })
+    assert rem_up == 0u64
+
+    // 7. ConduitProbe paste does NOT duplicate speed_upg or filter_id, and hud.hidden suppresses on_hud_2d.
+    provide { marrow.SimHostV2(sim2) } { on_init() }
+    assert hv2_place(sim2, 20i32, 64i32, 0i32, "enderio:item_conduit")
+    assert hv2_place(sim2, 21i32, 64i32, 0i32, "enderio:item_conduit")
+    let h_box: u64 = hv2_read_box_handle(sim2)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            if ConduitWorld.bundle_index_at(bv.live.state.conduits, 0i32, graph.pack_pos(20i32, 64i32, 0i32)) is .Some(b0) {
+                let ep0: FaceConduitEndpoint = endpoint_new(b0, FACE_NORTH, COND_ITEM, EP_MODE_OUT, 5u8, 2i16, 0u8, 15u8, 3u32)
+                assert ConduitWorld.set_endpoint(mut bv.live.state.conduits, b0, ep0)
+            }
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_event_context(sim2, hv2_ev(HV2_HOOK_ITEM, 0i32, 20i32, 64i32, 0i32, FACE_NORTH, HV2_PID, 0u64, content.id_hash_full("enderio:conduit_probe"), 0u32, 1u32))
+    provide { marrow.SimHostV2(sim2) } { assert on_item_action() == DS_ACTION_SUCCESS }
+    marrow.sim_set_event_context(sim2, hv2_ev(HV2_HOOK_ITEM, 0i32, 21i32, 64i32, 0i32, FACE_SOUTH, HV2_PID, 0u64, content.id_hash_full("enderio:conduit_probe"), 0u32, 0u32))
+    provide { marrow.SimHostV2(sim2) } { assert on_item_action() == DS_ACTION_SUCCESS }
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(b1) = ConduitWorld.bundle_index_at(bv.live.state.conduits, 0i32, graph.pack_pos(21i32, 64i32, 0i32)) else { assert false; return }
+            let .Some(ep1) = ConduitWorld.get_endpoint(bv.live.state.conduits, b1, FACE_SOUTH, COND_ITEM) else { assert false; return }
+            assert ep1.channel == 5u8 && ep1.priority == 2i16 && ep1.speed_upg == 0u8 && ep1.filter_id == 0u32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim2, |mut s: marrow.SimState| -> () {
+        let _ = s.config.insert("hud.hidden", "1")
+        s.viewport_w = 800i32
+        s.viewport_h = 600i32
+    })
+    assert hv2_place(sim2, 22i32, 64i32, 0i32, "enderio:alloy_smelter")
+    assert hv2_interact(sim2, 22i32, 64i32, 0i32, "", FACE_UP, 0u32)
+    let (_, _): (f32, f32) = provide { marrow.SimHostV2(sim2) } { on_hud_2d() }
+    let hidden_nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim2, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+    assert hidden_nodes == 0u64
+    provide { marrow.SimHostV2(sim2) } { on_shutdown() }
+
+    // 8. apply_eio_c2s SubAll near I64_MAX conserves XP; Staff blink rejects huge range; HAS LOS returns false on NaN.
+    let st_xp: EnderIoModState = EnderIoModState.new()
+    let ob_i: u64 = MachinePool.add(mut st_xp.world.machines, .XpObelisk, CapacitorSlot.none(), 0i32, 64i32, 0i32, 0i32)
+    assert MachinePool.xp_store_points(mut st_xp.world.machines, ob_i, 100i64) == 100i64
+    st_xp.player_xp_points = resource.I64_MAX - 10i64
+    let snd: EioSenderContext = EioSenderContext.at(0i32, 0.5f64, 65.0f64, 0.5f64, 0u64, 1u64)
+    let rev: u32 = 1u32
+    let .Ok(out_xp) = try apply_eio_c2s(mut st_xp, .XpObeliskTransfer { screen_rev: 1u32, dim: 0i32, pos: graph.pack_pos(0i32, 64i32, 0i32), op: .SubAll }, snd, mut rev) else { assert false; return }
+    assert out_xp.xp_moved == 10i64 && st_xp.world.machines.xp_points[ob_i] == 90i64 && st_xp.player_xp_points == resource.I64_MAX
+}

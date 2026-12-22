@@ -1455,7 +1455,7 @@ priv fn erl_floor_nonneg_i64(x: f64) -> i64 {
         return 0i64
     }
     let f: f64 = std.f64.floor(x)
-    if f >= 1.0e12f64 { 1_000_000_000_000i64 } else { f.to_i64() }
+    if !std.f64.is_finite(f) || f >= 9223372036854774784.0f64 { resource.I64_MAX } else { f.to_i64() }
 }
 
 priv fn erl_ceil_nonneg_i64(x: f64) -> i64 {
@@ -1463,7 +1463,7 @@ priv fn erl_ceil_nonneg_i64(x: f64) -> i64 {
         return 0i64
     }
     let c: f64 = std.f64.ceil(x)
-    if c >= 1.0e12f64 { 1_000_000_000_000i64 } else { c.to_i64() }
+    if !std.f64.is_finite(c) || c >= 9223372036854774784.0f64 { resource.I64_MAX } else { c.to_i64() }
 }
 
 /// Returns the canonical `GrindingBall` for `item_id`, or `GrindingBall.none()` if unrecognized.
@@ -1701,7 +1701,8 @@ pub fn roll_grains_of_infinity(table: content.LootTable, seed: u64) -> u32 {
     let i: u64 = 0u64
     while i < lim {
         if out_ids[i] == ID_ITEM_GRAINS_OF_INFINITY {
-            total += out_cnt[i]
+            let add: u32 = out_cnt[i]
+            total = if add > 0xFFFF_FFFFu32 - total { 0xFFFF_FFFFu32 } else { total + add }
         }
         i += 1u64
     }
@@ -1722,23 +1723,25 @@ pub fn roll_dungeon_capacitor_batch(
     if out.len() == 0u64 {
         return 0u32
     }
+    let safe_luck: f32 = erl_sanitize_luck(luck)
+    let max_out: u64 = if out.len() < ERL_CAP_BUF_LEN { out.len() } else { ERL_CAP_BUF_LEN }
     let out_ids: [u32; 16] = [0u32; 16]
     let out_cnt: [u32; 16] = [0u32; 16]
-    let n: u32 = content.roll_loot(table, seed, 0u8, false, luck, 0.0f32, mut out_ids, mut out_cnt)
+    let n: u32 = content.roll_loot(table, seed, 0u8, false, safe_luck, 0.0f32, mut out_ids, mut out_cnt)
     let lim: u64 = if n.to_u64() < ERL_CAP_BUF_LEN { n.to_u64() } else { ERL_CAP_BUF_LEN }
     let written: u64 = 0u64
     let i: u64 = 0u64
-    while i < lim && written < out.len() {
+    while i < lim && written < max_out {
         if out_ids[i] == ID_CAP_LOOT {
             let cnt: u32 = out_cnt[i]
             let c: u32 = 0u32
-            while c < cnt && written < out.len() {
+            while c < cnt && written < max_out {
                 let slot_seed: u64 = if written == 0u64 {
                     seed
                 } else {
                     erl_cap_slot_seed(seed, written) ^ ERL_SEED_SALT_LOOT_CAP
                 }
-                out[written] = roll_loot_capacitor_stats(slot_seed, luck)
+                out[written] = roll_loot_capacitor_stats(slot_seed, safe_luck)
                 written += 1u64
                 c += 1u32
             }
@@ -2272,7 +2275,17 @@ priv fn erl_parse_chance_bps(c: std.json.Cursor) -> u16 {
     (ch_f * 10000.0f64 + 0.5f64).to_u16()
 }
 
+priv const ERL_MAX_JSON_DEPTH: u32 = 32u32
+priv const ERL_MAX_RECIPE_IO: u64 = 256u64
+
 priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, bool, i64) {
+    erl_json_parse_item_or_tag_depth(c, is_fluid, 0u32)
+}
+
+priv fn erl_json_parse_item_or_tag_depth(c: std.json.Cursor, is_fluid: bool, depth: u32) -> (u64, bool, i64) {
+    if depth >= ERL_MAX_JSON_DEPTH {
+        return (0u64, false, 1i64)
+    }
     let k: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return (0u64, false, 1i64) }
     if k is .Str {
         let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return (0u64, false, 1i64) }
@@ -2286,13 +2299,12 @@ priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, 
     if !(k is .Object) {
         return (0u64, false, 1i64)
     }
-    let cnt: i64 = erl_json_opt_i64(c, "count", -1i64)
-    if cnt < 0i64 {
-        cnt = erl_json_opt_i64(c, "amount", 1i64)
+    let raw_cnt: i64 = erl_json_opt_i64(c, "count", -1i64)
+    if raw_cnt < 0i64 {
+        raw_cnt = erl_json_opt_i64(c, "amount", -1i64)
     }
-    if cnt <= 0i64 {
-        cnt = 1i64
-    }
+    let has_outer_cnt: bool = raw_cnt > 0i64
+    let cnt: i64 = if has_outer_cnt { raw_cnt } else { 1i64 }
     if erl_json_opt_str(c, "tag") is .Some(ts) {
         return (erl_strip_tag_hash(ts), true, cnt)
     }
@@ -2308,8 +2320,8 @@ priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, 
     }
     let inner_opt: Option<std.json.Cursor> = try { c.opt_field("ingredient")? } catch { std.json.Bad { .. } => .None }
     if inner_opt is .Some(ic) {
-        let res: (u64, bool, i64) = erl_json_parse_item_or_tag(ic, is_fluid)
-        return (res.0, res.1, cnt)
+        let res: (u64, bool, i64) = erl_json_parse_item_or_tag_depth(ic, is_fluid, depth + 1u32)
+        return (res.0, res.1, if has_outer_cnt { cnt } else { res.2 })
     }
     // Support `neoforge:compound` (`{"type":"neoforge:compound","children":[...]}`).
     let ch_opt: Option<std.json.Cursor> = try { c.opt_field("children")? } catch { std.json.Bad { .. } => .None }
@@ -2322,9 +2334,9 @@ priv fn erl_json_parse_item_or_tag(c: std.json.Cursor, is_fluid: bool) -> (u64, 
                 match el_opt {
                     .None => break,
                     .Some(el) => {
-                        let res: (u64, bool, i64) = erl_json_parse_item_or_tag(el, is_fluid)
+                        let res: (u64, bool, i64) = erl_json_parse_item_or_tag_depth(el, is_fluid, depth + 1u32)
                         if res.0 != 0u64 {
-                            return (res.0, res.1, cnt)
+                            return (res.0, res.1, if has_outer_cnt { cnt } else { res.2 })
                         }
                     },
                 }
@@ -2364,9 +2376,13 @@ priv fn erl_json_parse_ingredient_array(
             .None => break,
             .Some(el) => {
                 let p: (u64, bool, i64) = erl_json_parse_item_or_tag(el, is_fluid)
-                if p.0 != 0u64 {
-                    dst.push(erl_make_ingredient(p))
+                if p.0 == 0u64 || dst.len() - before >= ERL_MAX_RECIPE_IO {
+                    while dst.len() > before {
+                        let _ = try { dst.pop()? } catch { std.NotFound { .. } => break }
+                    }
+                    return false
                 }
+                dst.push(erl_make_ingredient(p))
             },
         }
     }
@@ -2407,6 +2423,12 @@ priv fn erl_json_parse_sag_outputs(
                         p.0
                     }
                     if okey != 0u64 {
+                        if dst.len() - before >= ERL_MAX_RECIPE_IO {
+                            while dst.len() > before {
+                                let _ = try { dst.pop()? } catch { std.NotFound { .. } => break }
+                            }
+                            return false
+                        }
                         dst.push(craft.Output.chance(okey, p.2, bps))
                     }
                 }
@@ -2439,6 +2461,12 @@ priv fn erl_json_parse_fire_outputs(root: std.json.Cursor, mut dst: Vec<craft.Ou
                 }
                 let p: (u64, bool, i64) = erl_json_parse_item_or_tag(target, false)
                 if p.0 != 0u64 && !p.1 {
+                    if dst.len() - before >= ERL_MAX_RECIPE_IO {
+                        while dst.len() > before {
+                            let _ = try { dst.pop()? } catch { std.NotFound { .. } => break }
+                        }
+                        return false
+                    }
                     let cnt: i64 = if mn > 0i64 { mn } else { p.2 }
                     dst.push(craft.Output.chance(p.0, cnt, bps))
                 }
@@ -2504,7 +2532,7 @@ priv fn erl_json_parse_shaped_inputs(root: std.json.Cursor, mut dst: Vec<craft.I
                         let p: (u64, bool, i64) = erl_json_parse_item_or_tag(f.value, false)
                         if p.0 != 0u64 {
                             let mult: i64 = counts[want.to_u64()].to_i64()
-                            dst.push(erl_make_ingredient((p.0, p.1, p.2 * mult)))
+                            dst.push(erl_make_ingredient((p.0, p.1, resource.sat_mul_i64(p.2, mult))))
                         }
                         break
                     }
@@ -2578,8 +2606,14 @@ priv fn erl_record_typed_recipe(
     let root: std.json.Cursor = std.json.Cursor.new(payload)
     if mtype == RECIPE_ALLOY_SMELTER || type_hash == content.id_hash_full("enderio:alloy_smelting") {
         let is_sm: bool = if has_pay { erl_json_opt_bool(root, "is_smelting", false) } else { false }
-        let e_val: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
-        let xp_val: f32 = if has_pay { erl_json_opt_f64(root, "experience", exp.to_f64()).to_f32() } else { exp }
+        let raw_e: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let e_val: i64 = if raw_e < 0i64 { 0i64 } else { raw_e }
+        let raw_xp: f64 = if has_pay { erl_json_opt_f64(root, "experience", exp.to_f64()) } else { exp.to_f64() }
+        let xp_val: f32 = if std.f64.is_finite(raw_xp) && raw_xp > 0.0f64 {
+            std.num.clamp<f64>(raw_xp, 0.0f64, 1_000_000.0f64).to_f32()
+        } else {
+            0.0f32
+        }
         tables.alloy_meta.push(EioAlloyRecipeMeta {
             recipe_id: rid, recipe_hash: recipe_hash, energy: e_val, experience: xp_val, is_smelting: is_sm,
         })
@@ -2592,7 +2626,8 @@ priv fn erl_record_typed_recipe(
         } else {
             .MultiplyOutput
         }
-        let e_val: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let raw_e: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let e_val: i64 = if raw_e < 0i64 { 0i64 } else { raw_e }
         tables.sag_meta.push(EioSagRecipeMeta {
             recipe_id: rid, recipe_hash: recipe_hash, energy: e_val, bonus_mode: bm,
         })
@@ -2633,18 +2668,23 @@ priv fn erl_record_typed_recipe(
             output_key: out_pair.0, output_count: out_pair.1,
         })
     } else if mtype == RECIPE_SOUL_BINDER || type_hash == content.id_hash_full("enderio:soul_binding") {
-        let e_val: i64 = energy
-        let xp_lvl: i32 = if exp > 0.0f32 { exp.to_i32() } else { SOUL_BINDER_DEFAULT_XP_LEVELS }
+        let e_val: i64 = if energy < 0i64 { 0i64 } else { energy }
+        let xp_lvl: i32 = if std.f32.is_finite(exp) && exp > 0.0f32 {
+            if exp >= 10000.0f32 { 10000i32 } else { (exp + 0.5f32).to_i32() }
+        } else {
+            SOUL_BINDER_DEFAULT_XP_LEVELS
+        }
         let ent_h: u64 = 0u64
         let in_pair: (u64, bool, i64) = first_in
         let out_pair: (u64, i64) = first_out
         let copy_c: bool = false
         if has_pay {
-            e_val = erl_json_opt_i64(root, "energy", energy)
+            let raw_e: i64 = erl_json_opt_i64(root, "energy", e_val)
+            e_val = if raw_e < 0i64 { 0i64 } else { raw_e }
             let xpi: i64 = erl_json_opt_i64(root, "experience", -1i64)
             if xpi < 0i64 {
                 let xpf: f64 = erl_json_opt_f64(root, "experience", -1.0f64)
-                xpi = if xpf >= 0.0f64 { (xpf + 0.5f64).to_i64() } else { xp_lvl.to_i64() }
+                xpi = if xpf >= 10000.0f64 { 10000i64 } else if xpf >= 0.0f64 { (xpf + 0.5f64).to_i64() } else { xp_lvl.to_i64() }
             }
             xp_lvl = if xpi < 0i64 { 0i32 } else if xpi > 10000i64 { 10000i32 } else { xpi.to_i32() }
             if erl_json_opt_str(root, "entity_type") is .Some(es) {
@@ -2719,7 +2759,8 @@ priv fn erl_record_typed_recipe(
             output_fluid_key: ofl.0, output_fluid_mb: ofl.2,
         })
     } else if mtype == RECIPE_SLICE_N_SPLICE || type_hash == content.id_hash_full("enderio:slicing") {
-        let e_val: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let raw_e: i64 = if has_pay { erl_json_opt_i64(root, "energy", energy) } else { energy }
+        let e_val: i64 = if raw_e < 0i64 { 0i64 } else { raw_e }
         let out_pair: (u64, i64) = first_out
         if has_pay {
             let out_opt: Option<std.json.Cursor> = try { root.opt_field("output")? } catch { std.json.Bad { .. } => .None }
@@ -2756,8 +2797,10 @@ priv fn erl_record_typed_recipe(
                     ch_bps = erl_parse_chance_bps(el)
                     let mn: i64 = erl_json_opt_i64(el, "min_count", 1i64)
                     let mx: i64 = erl_json_opt_i64(el, "max_count", mn)
-                    min_c = if mn < 0i64 { 0u32 } else { mn.to_u32() }
-                    max_c = if mx < mn { min_c } else { mx.to_u32() }
+                    let mn_clamped: i64 = if mn < 0i64 { 0i64 } else if mn > 0xFFFF_FFFFi64 { 0xFFFF_FFFFi64 } else { mn }
+                    let mx_clamped: i64 = if mx < mn_clamped { mn_clamped } else if mx > 0xFFFF_FFFFi64 { 0xFFFF_FFFFi64 } else { mx }
+                    min_c = mn_clamped.to_u32()
+                    max_c = mx_clamped.to_u32()
                     let ro_opt: Option<std.json.Cursor> = try { el.opt_field("result")? } catch { std.json.Bad { .. } => .None }
                     if ro_opt is .Some(ro) {
                         out_k = erl_json_parse_item_or_tag(ro, false).0
@@ -3137,6 +3180,12 @@ pub fn load_enderio_mrcp_into(raw: [u8], mut tables: EioRecipeTables) -> Option<
                 mut tmp_ins, mut tmp_outs, mut energy_i64, mut dur_raw,
             )
         }
+        if energy_i64 < 0i64 {
+            energy_i64 = 0i64
+        }
+        if ins_buf.len() > 0xFFFFu64 || outs_buf.len() > 0xFFFFu64 {
+            return .None
+        }
         let eff_dur: u32 = if is_compact { erl_energy_to_ticks(energy_i64, dur_raw) } else { dur_raw }
         let rid: u32 = if is_compact {
             let assigned: u32 = tables.next_recipe_id
@@ -3247,13 +3296,15 @@ pub fn load_enderio_mtag_into(mtag_raw: [u8], mut store: craft.TagStore) -> Opti
     if mem_n > (n - mem_base) / 8u64 || mem_n * 8u64 != (n - mem_base) { return .None }
 
     let vi: u64 = 0u64
+    let total_refs: u64 = 0u64
     while vi < tag_n {
         let doff: u64 = ERL_MTAG_HEADER_BYTES + vi * ERL_MTAG_DEF_BYTES
         let moff: u64 = std.bytes.load_u32_le(mtag_raw, doff + 8u64).to_u64()
         let mlen: u64 = std.bytes.load_u32_le(mtag_raw, doff + 12u64).to_u64()
-        if moff > mem_n || mlen > mem_n - moff {
+        if moff > mem_n || mlen > mem_n - moff || mlen > mem_n - total_refs {
             return .None
         }
+        total_refs += mlen
         vi += 1u64
     }
     let di: u64 = 0u64
@@ -3318,6 +3369,9 @@ pub fn parse_eio_soul_json(raw: [u8], kind: u8) -> Option<EioSoulDef> {
 /// Scans `clot_raw`'s `SECT_ASSET_VFS` for `data/enderio/eio_soul/**/*.json` entries
 /// and appends parsed `EioSoulDef` records into `tables.souls`. Returns count loaded.
 pub fn load_enderio_clot_souls(clot_raw: [u8], mut tables: EioRecipeTables) -> u32 {
+    if pack.verify_digest(clot_raw).is_err() {
+        return 0u32
+    }
     let n: u64 = pack.asset_count(clot_raw).to_u64()
     if n == 0u64 {
         return 0u32
@@ -3370,7 +3424,7 @@ pub fn load_enderio_clot_souls(clot_raw: [u8], mut tables: EioRecipeTables) -> u
 ///
 /// Returns the number of recipes loaded from `SECT_RECIPE_GRAPH`.
 pub fn load_enderio_clot_recipes(clot_raw: [u8], mut tables: EioRecipeTables) -> u32 {
-    if pack.verify_header(clot_raw).is_err() {
+    if pack.verify_digest(clot_raw).is_err() {
         return 0u32
     }
     let s10: [u8] = pack.section_slice(clot_raw, pack.SECT_CONTENT_DEFS)

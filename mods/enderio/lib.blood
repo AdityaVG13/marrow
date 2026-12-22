@@ -20,6 +20,8 @@ pub const SAVE_SCHEMA_HASH: u64 = 0x4549_4F5F_4D41_4348u64
 pub const SAVE_MAX_RAW_BYTES: u32 = 67_108_864u32
 
 priv const SAVE_MAX_ENTRIES: u64 = 4_194_304u64
+priv const SAVE_MACHINE_REC_BYTES: u64 = 173u64
+priv const SAVE_CLUSTER_REC_BYTES: u64 = 377u64
 priv const F64_INV_2POW53: f64 = 1.0f64 / 9007199254740992.0f64
 
 /// Advances a SplitMix64 state in place and returns the next mixed 64-bit word.
@@ -75,7 +77,7 @@ pub struct EnderIoWorld {
 
 /// Creates an empty `EnderIoWorld` with pre-reserved machine and bank capacities.
 pub fn EnderIoWorld.new(machine_cap: u64, bank_cap: u64) -> EnderIoWorld {
-    let total_cap: u64 = machine_cap + bank_cap
+    let total_cap: u64 = prim.sat_add_u64(machine_cap, bank_cap)
     EnderIoWorld {
         machines: MachinePool.new(machine_cap),
         banks: CapacitorBankPool.new(bank_cap),
@@ -416,6 +418,9 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if mcount > SAVE_MAX_ENTRIES {
         fail save.SaveError.TooLarge
     }
+    if mcount > (buf.len() - pos) / SAVE_MACHINE_REC_BYTES {
+        fail save.SaveError.Truncated
+    }
     let mp: MachinePool = MachinePool.new(mcount)
     let i: u64 = 0u64
     while i < mcount {
@@ -479,7 +484,11 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         let ai_b: i64 = read_i64_le(buf, mut pos)?
         let fi: i32 = read_i32_le(buf, mut pos)?
 
-        let gb: GrindingBall = if gb_dur <= 0i32 || !std.f32.is_finite(gb_main) || !std.f32.is_finite(gb_bonus) || !std.f32.is_finite(gb_power) {
+        let gb_ok: bool = gb_dur > 0i32
+            && std.f32.is_finite(gb_main) && gb_main > 0.0f32
+            && std.f32.is_finite(gb_bonus) && gb_bonus > 0.0f32
+            && std.f32.is_finite(gb_power) && gb_power > 0.0f32
+        let gb: GrindingBall = if !gb_ok {
             GrindingBall.none()
         } else {
             GrindingBall {
@@ -487,21 +496,38 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
                 bonus_mul: gb_bonus,
                 power_mul: gb_power,
                 durability: gb_dur,
-                max_durability: gb_max,
+                max_durability: if gb_max < gb_dur { gb_dur } else { gb_max },
             }
         }
+        let clean_ecap: i64 = if energy_cap < 0i64 { 0i64 } else { energy_cap }
+        let clean_e: i64 = if energy < 0i64 { 0i64 } else if clean_ecap > 0i64 && energy > clean_ecap { clean_ecap } else { energy }
+        let clean_fcap: i64 = if fc < 0i64 { 0i64 } else { fc }
+        let raw_fa: i64 = if fa < 0i64 { 0i64 } else if fa > clean_fcap { clean_fcap } else { fa }
+        let fk_valid: bool = fk != 0u64 && resource.key_is_valid(resource.key_from_bits(fk))
+            && resource.key_kind_raw(resource.key_from_bits(fk)) == resource.kind_to_u8(.Fluid)
+        let clean_fk: u64 = if fk_valid && raw_fa > 0i64 { fk } else { 0u64 }
+        let clean_fa: i64 = if clean_fk != 0u64 { raw_fa } else { 0i64 }
+        let clean_pmax: i32 = if prog_max < 0i32 { 0i32 } else { prog_max }
+        let clean_prog: i32 = if prog < 0i32 { 0i32 } else if clean_pmax > 0i32 && prog > clean_pmax { clean_pmax } else { prog }
+        let clean_bm: i32 = if bm < 0i32 { 0i32 } else { bm }
+        let clean_bl: i32 = if bl < 0i32 { 0i32 } else if clean_bm > 0i32 && bl > clean_bm { clean_bm } else { bl }
+        let clean_aib: i64 = if ai_b < 0i64 { 0i64 } else { ai_b }
+        let clean_aia: i64 = if ai_a < 0i64 { 0i64 } else if kind == .WiredCharger && ai_a > clean_aib { clean_aib } else { ai_a }
 
+        let .Some(_) = MachinePool.sync_spatial_row(mut mp, kind, io_cfg, rs_mode, px, py, pz, dm) else {
+            fail save.SaveError.DuplicateKey
+        }
         mp.kind.push(kind)
         mp.cap_slot.push(cs)
         mp.io_config.push(io_cfg)
         mp.redstone_mode.push(rs_mode)
         mp.redstone_powered.push(rs_pow)
-        mp.energy.push(if energy < 0i64 { 0i64 } else { energy })
-        mp.energy_cap.push(if energy_cap < 0i64 { 0i64 } else { energy_cap })
+        mp.energy.push(clean_e)
+        mp.energy_cap.push(clean_ecap)
         mp.base_energy_cap.push(if base_cap < 0i64 { 0i64 } else { base_cap })
         mp.base_max_io.push(if base_io < 0i64 { 0i64 } else { base_io })
-        mp.progress.push(if prog < 0i32 { 0i32 } else { prog })
-        mp.progress_max.push(if prog_max < 0i32 { 0i32 } else { prog_max })
+        mp.progress.push(clean_prog)
+        mp.progress_max.push(clean_pmax)
         mp.active.push(act)
         mp.active_recipe.push(act_r)
         mp.sub_mode.push(sm)
@@ -512,19 +538,18 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         mp.pos_z.push(pz)
         mp.dim.push(dm)
         mp.ball.push(gb)
-        mp.burn_left.push(if bl < 0i32 { 0i32 } else { bl })
-        mp.burn_max.push(if bm < 0i32 { 0i32 } else { bm })
+        mp.burn_left.push(clean_bl)
+        mp.burn_max.push(clean_bm)
         mp.tool_a_dur.push(if ta < 0i32 { 0i32 } else { ta })
         mp.tool_b_dur.push(if tb < 0i32 { 0i32 } else { tb })
-        mp.fluid_key.push(fk)
-        mp.fluid_amount.push(if fa < 0i64 { 0i64 } else { fa })
-        mp.fluid_cap.push(if fc < 0i64 { 0i64 } else { fc })
+        mp.fluid_key.push(clean_fk)
+        mp.fluid_amount.push(clean_fa)
+        mp.fluid_cap.push(clean_fcap)
         mp.xp_points.push(if xp < 0i64 { 0i64 } else { xp })
         mp.aux_u32.push(au)
-        mp.aux_i64.push(ai_a)
-        mp.aux_i64_b.push(ai_b)
+        mp.aux_i64.push(clean_aia)
+        mp.aux_i64_b.push(clean_aib)
         mp.filter_idx.push(fi)
-        let _ = MachinePool.sync_spatial_row(mut mp, kind, io_cfg, rs_mode, px, py, pz, dm)
         i += 1u64
     }
 
@@ -537,6 +562,14 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     i = 0u64
     while i < fcount {
         mp.filters.push(decode_filter(buf, mut pos)?)
+        i += 1u64
+    }
+    i = 0u64
+    while i < mcount {
+        let mfi: i32 = mp.filter_idx[i]
+        if mfi < NONE_INDEX || (mfi >= 0i32 && mfi.to_u64() >= fcount) {
+            fail save.SaveError.BadHeader
+        }
         i += 1u64
     }
 
@@ -581,6 +614,9 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         let .Some(fk) = prim.read_u64_le(buf, pos) else { fail save.SaveError.Truncated }
         pos += 8u64
         let ft: i32 = read_i32_le(buf, mut pos)?
+        if fk == 0u64 || ft <= 0i32 {
+            fail save.SaveError.BadHeader
+        }
         mp.fuel_keys.push(fk)
         mp.fuel_ticks.push(ft)
         i += 1u64
@@ -596,6 +632,9 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         let .Some(rid) = prim.read_u32_le(buf, pos) else { fail save.SaveError.Truncated }
         pos += 4u64
         let rlvl: i32 = read_i32_le(buf, mut pos)?
+        if rlvl < 0i32 {
+            fail save.SaveError.BadHeader
+        }
         mp.recipe_xp_ids.push(rid)
         mp.recipe_xp_levels.push(rlvl)
         i += 1u64
@@ -625,8 +664,12 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if bcount > SAVE_MAX_ENTRIES {
         fail save.SaveError.TooLarge
     }
+    if bcount > (buf.len() - pos) / SAVE_CLUSTER_REC_BYTES {
+        fail save.SaveError.Truncated
+    }
     let bp: CapacitorBankPool = CapacitorBankPool.new(bcount)
-    bp.next_id = next_id
+    bp.next_id = if next_id == 0u32 { 1u32 } else { next_id }
+    let max_cid: u32 = 0u32
     i = 0u64
     while i < bcount {
         let .Some(cid) = prim.read_u32_le(buf, pos) else { fail save.SaveError.Truncated }
@@ -644,8 +687,14 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         let tick_out: i64 = read_i64_le(buf, mut pos)?
         let cursor: u8 = read_u8(buf, mut pos)?
         let filled: u8 = read_u8(buf, mut pos)?
-        if filled.to_u64() > CAPBANK_AVG_WINDOW || cursor.to_u64() >= CAPBANK_AVG_WINDOW {
+        if cid == 0u32 || blocks == 0u32 || filled.to_u64() > CAPBANK_AVG_WINDOW || cursor.to_u64() >= CAPBANK_AVG_WINDOW {
             fail save.SaveError.BadHeader
+        }
+        if CapacitorBankPool.find_cluster(bp, cid).is_some() {
+            fail save.SaveError.DuplicateKey
+        }
+        if cid > max_cid {
+            max_cid = cid
         }
         let c: CapacitorBankCluster = CapacitorBankCluster.with_energy(cid, tier, blocks, energy)
         CapacitorBankCluster.set_limits(mut c, max_in, max_out)
@@ -653,10 +702,11 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
         c.tick_out = clamp_i64(tick_out, 0i64, c.max_out)
         c.ring_cursor = cursor
         c.ring_filled = filled
+        let tier_io_ceil: i64 = CapacitorBankCluster.max_tier_io(c)
         let r: u64 = 0u64
         while r < CAPBANK_AVG_WINDOW {
-            c.in_ring[r] = read_i64_le(buf, mut pos)?
-            c.out_ring[r] = read_i64_le(buf, mut pos)?
+            c.in_ring[r] = clamp_i64(read_i64_le(buf, mut pos)?, 0i64, tier_io_ceil)
+            c.out_ring[r] = clamp_i64(read_i64_le(buf, mut pos)?, 0i64, tier_io_ceil)
             r += 1u64
         }
         c.input_rs = match redstone_mode_from_u8(read_u8(buf, mut pos)?) {
@@ -678,6 +728,9 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
     if pos != buf.len() {
         fail save.SaveError.BadHeader
     }
+    if max_cid > 0u32 && bp.next_id <= max_cid {
+        bp.next_id = if max_cid == 0xFFFF_FFFFu32 { 1u32 } else { max_cid + 1u32 }
+    }
     let w: EnderIoWorld = EnderIoWorld {
         machines: move mp,
         banks: move bp,
@@ -693,7 +746,9 @@ pub fn decode_world_blob(raw: [u8]) -> EnderIoWorld fails { save.SaveError } {
             w.machines.pos_y[mi],
             w.machines.pos_z[mi],
         )
-        let _ = EnderIoWorld.register_spatial(mut w, dp, EIO_SPATIAL_MACHINE, mi.to_u32())
+        let .Some(_) = EnderIoWorld.register_spatial(mut w, dp, EIO_SPATIAL_MACHINE, mi.to_u32()) else {
+            fail save.SaveError.DuplicateKey
+        }
         mi += 1u64
     }
     w
