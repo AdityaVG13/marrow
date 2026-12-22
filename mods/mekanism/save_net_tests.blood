@@ -1030,6 +1030,17 @@ test "mek_mtlv_companion_pools_clamping_truncation_and_duplicate_tags" {
 
     // Out-of-range and negative fields are clamped across companion pools.
     let wc: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut wc, 34u16)
+    save.SaveWriter.begin_nested(mut wc, 1u16)
+    save.SaveWriter.put_i64(mut wc, 1u16, 0i64)
+    save.SaveWriter.put_i64(mut wc, 2u16, 0i64)
+    save.SaveWriter.put_i64(mut wc, 3u16, 0i64)
+    save.SaveWriter.put_i64(mut wc, 4u16, 0i64)
+    save.SaveWriter.put_u16(mut wc, 5u16, mek_block_kind_to_u16(.AdvancedSolarGenerator))
+    save.SaveWriter.put_u16(mut wc, 6u16, 0u16)
+    save.SaveWriter.put_u32(mut wc, 7u16, 0u32)
+    save.SaveWriter.end_nested(mut wc)
+    save.SaveWriter.end_nested(mut wc)
     save.SaveWriter.begin_nested(mut wc, 60u16)
     save.SaveWriter.begin_nested(mut wc, 1u16)
     save.SaveWriter.put_i64(mut wc, 5u16, -500i64)
@@ -1255,9 +1266,28 @@ test "mek_mtlv_pending_spilled_roundtrip_ordering_and_validation" {
     assert decode_mek_mtlv(empty_raw.view_of(), mut ord) is .Ok(_)
     assert ord.transmitters.pending_spilled.len() == 0u64 && ord.transmitters.pending_spilled_pos.len() == 0u64
 
-    // Reject duplicate inner tag, invalid key, zero/negative amount, and out-of-i32 coords atomically.
+    // Explicit zero coordinates (fields 3..=6 all present) decode cleanly.
+    let wz: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut wz, 72u16)
+    save.SaveWriter.begin_nested(mut wz, 1u16)
+    save.SaveWriter.put_u64(mut wz, 1u16, k_item.bits)
+    save.SaveWriter.put_i64(mut wz, 2u16, 4i64)
+    save.SaveWriter.put_i64(mut wz, 3u16, 0i64)
+    save.SaveWriter.put_i64(mut wz, 4u16, 0i64)
+    save.SaveWriter.put_i64(mut wz, 5u16, 0i64)
+    save.SaveWriter.put_i64(mut wz, 6u16, 0i64)
+    save.SaveWriter.end_nested(mut wz)
+    save.SaveWriter.end_nested(mut wz)
+    let raw_z: Vec<u8> = save.SaveWriter.finish(move wz)
+    let zero_st: MekModState = MekModState.new()
+    assert decode_mek_mtlv(raw_z.view_of(), mut zero_st) is .Ok(_)
+    assert zero_st.transmitters.pending_spilled.len() == 1u64
+    assert zero_st.transmitters.pending_spilled[0u64].amount == 4i64
+    assert zero_st.transmitters.pending_spilled_pos[0u64] == world_pool.DimPos.new(0i32, 0i32, 0i32, 0i32)
+
+    // Reject duplicate inner tag, invalid key, zero amount, out-of-i32 coord, and missing coord fields 3..=6 atomically.
     let bad_case: u32 = 0u32
-    while bad_case < 5u32 {
+    while bad_case < 10u32 {
         let wb: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
         save.SaveWriter.put_u64(mut wb, 1u16, 999u64)
         save.SaveWriter.begin_nested(mut wb, 72u16)
@@ -1275,18 +1305,36 @@ test "mek_mtlv_pending_spilled_roundtrip_ordering_and_validation" {
         } else if bad_case == 3u32 {
             save.SaveWriter.put_u64(mut wb, 1u16, k_item.bits)
             save.SaveWriter.put_i64(mut wb, 2u16, 0i64)
-        } else {
+        } else if bad_case == 4u32 {
             save.SaveWriter.put_u64(mut wb, 1u16, k_item.bits)
             save.SaveWriter.put_i64(mut wb, 2u16, 2i64)
+            save.SaveWriter.put_i64(mut wb, 3u16, 0i64)
             save.SaveWriter.put_i64(mut wb, 4u16, 3_000_000_000i64)
+            save.SaveWriter.put_i64(mut wb, 5u16, 0i64)
+            save.SaveWriter.put_i64(mut wb, 6u16, 0i64)
+        } else if bad_case == 5u32 {
+            save.SaveWriter.put_u64(mut wb, 1u16, k_item.bits)
+            save.SaveWriter.put_i64(mut wb, 2u16, 3i64)
+        } else {
+            let omit_tag: u16 = (bad_case - 3u32).to_u16()
+            save.SaveWriter.put_u64(mut wb, 1u16, k_item.bits)
+            save.SaveWriter.put_i64(mut wb, 2u16, 3i64)
+            if omit_tag != 3u16 { save.SaveWriter.put_i64(mut wb, 3u16, 0i64) }
+            if omit_tag != 4u16 { save.SaveWriter.put_i64(mut wb, 4u16, 1i64) }
+            if omit_tag != 5u16 { save.SaveWriter.put_i64(mut wb, 5u16, 64i64) }
+            if omit_tag != 6u16 { save.SaveWriter.put_i64(mut wb, 6u16, 2i64) }
         }
         save.SaveWriter.end_nested(mut wb)
         save.SaveWriter.end_nested(mut wb)
         let rb: Vec<u8> = save.SaveWriter.finish(move wb)
         let dst: MekModState = MekModState.new()
         dst.tick = 123u64
+        TransmitterGrid.push_spilled(mut dst.transmitters, resource.stack_new(k_item, 9i64), p0)
         assert decode_mek_mtlv(rb.view_of(), mut dst) is .Err(_)
         assert dst.tick == 123u64
+        assert dst.transmitters.pending_spilled.len() == 1u64
+        assert dst.transmitters.pending_spilled[0u64].amount == 9i64
+        assert dst.transmitters.pending_spilled_pos[0u64] == p0
         bad_case += 1u32
     }
 
@@ -1503,5 +1551,208 @@ test "mek_mtlv_preflight_list_limits_solar_relink_and_miner_surplus" {
             assert m_dst.miner_drop_keys.len() == 2u64
         }
         m_case += 1u32
+    }
+}
+
+priv fn msn_test_assert_save_rejected_preserves(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    move bad_state: MekModState,
+    expect_tick: u64,
+) {
+    assert encode_mek_mtlv(bad_state).len() == 0u64
+    let live: MekLiveState = MekLiveState.new()
+    live.state = move bad_state
+    live.dirty = true
+    provide { marrow.SimHostV2(sim) } {
+        assert !MekLiveState.save_world(mut live)
+    }
+    assert live.dirty
+    let check: MekLiveState = MekLiveState.new()
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.load_world(mut check)
+    }
+    assert check.state.tick == expect_tick
+    assert check.state.lasers.len() == 1u64
+}
+
+test "mek_mtlv_nested_limits_miner_surplus_encode_and_orphan_solar" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let seed: MekLiveState = MekLiveState.new()
+    seed.state.tick = 777u64
+    assert mek_on_block_place(mut seed.state, "laser", 0i32, 2i32, 64i32, 2i32)
+    seed.dirty = true
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.save_world(mut seed)
+    }
+
+    // 1. Miner filter_states: 65,536 distinct succeeds; 65,537 refuses write and preserves previous save.
+    let mf_st: MekModState = MekModState.new()
+    let mf_cfg: MinerConfig = MinerConfig.default()
+    let fi: u32 = 0u32
+    while fi < MAX_DECODE_FILTERS {
+        mf_cfg.filter_states.push(fi + 1u32)
+        fi += 1u32
+    }
+    mf_st.miners.push(MinerState.new(move mf_cfg))
+    let mf_ok: Vec<u8> = encode_mek_mtlv(mf_st)
+    assert mf_ok.len() > 0u64
+    let mf_dec: MekModState = MekModState.new()
+    assert decode_mek_mtlv(mf_ok.view_of(), mut mf_dec) is .Ok(_)
+    assert mf_dec.miners.len() == 1u64 && mf_dec.miners[0u64].config.filter_states.len() == MAX_DECODE_FILTERS.to_u64()
+    mf_st.miners[0u64].config.filter_states.push(MAX_DECODE_FILTERS + 1u32)
+    msn_test_assert_save_rejected_preserves(sim, move mf_st, 777u64)
+
+    // 2. Miner found_queue: 1,048,576 succeeds; 1,048,577 refuses write and preserves previous save.
+    let mq_st: MekModState = MekModState.new()
+    let mq: MinerState = MinerState.new(MinerConfig.default())
+    mq.found_queue = Vec.filled<u64>(MAX_DECODE_QUEUE.to_u64(), 0u64)
+    mq_st.miners.push(move mq)
+    let mq_ok: Vec<u8> = encode_mek_mtlv(mq_st)
+    assert mq_ok.len() > 0u64
+    let mq_dec: MekModState = MekModState.new()
+    assert decode_mek_mtlv(mq_ok.view_of(), mut mq_dec) is .Ok(_)
+    assert mq_dec.miners.len() == 1u64 && mq_dec.miners[0u64].found_queue.len() == MAX_DECODE_QUEUE.to_u64()
+    mq_st.miners[0u64].found_queue.push(0u64)
+    msn_test_assert_save_rejected_preserves(sim, move mq_st, 777u64)
+
+    // 3. Sorter filters: 64 succeeds; 65 refuses write and preserves previous save.
+    let sf_st: MekModState = MekModState.new()
+    let srt: LogisticalSorterState = LogisticalSorterState.new()
+    let si: u64 = 0u64
+    while si < SORTER_MAX_FILTERS {
+        assert LogisticalSorterState.add_filter(mut srt, .ItemStack, 100u64 + si, "", TRANSIT_COLOR_NONE).is_some()
+        si += 1u64
+    }
+    sf_st.sorters.push(move srt)
+    let sf_ok: Vec<u8> = encode_mek_mtlv(sf_st)
+    assert sf_ok.len() > 0u64
+    let sf_dec: MekModState = MekModState.new()
+    assert decode_mek_mtlv(sf_ok.view_of(), mut sf_dec) is .Ok(_)
+    assert sf_dec.sorters.len() == 1u64 && sf_dec.sorters[0u64].filters.len() == SORTER_MAX_FILTERS
+    sf_st.sorters[0u64].filters.push(SorterFilter {
+        kind: .ItemStack,
+        key_hash: 999u64,
+        label: "",
+        color: TRANSIT_COLOR_NONE,
+        size_mode: false,
+        min_count: 1u8,
+        max_count: 64u8,
+        allow_default: false,
+        enabled: true,
+    })
+    msn_test_assert_save_rejected_preserves(sim, move sf_st, 777u64)
+
+    // 4. QIO array offline_disks: 12 succeeds; 13 refuses write and preserves previous save.
+    let qa_st: MekModState = MekModState.new()
+    let arr: QioDriveArray = QioDriveArray.new(1u32, 0i32, 0i32, 64i32, 0i32)
+    let qi: u64 = 0u64
+    while qi < QIO_DRIVE_SLOTS {
+        let drv: storage.StorageDisk = qio_new_drive(.HyperDense, 100u64 + qi, 200u64 + qi)
+        assert QioDriveArray.insert_drive(mut arr, qi, .HyperDense, move drv)
+        qi += 1u64
+    }
+    qa_st.qio_arrays.push(move arr)
+    let qa_ok: Vec<u8> = encode_mek_mtlv(qa_st)
+    assert qa_ok.len() > 0u64
+    let qa_dec: MekModState = MekModState.new()
+    assert decode_mek_mtlv(qa_ok.view_of(), mut qa_dec) is .Ok(_)
+    assert qa_dec.qio_arrays.len() == 1u64 && qa_dec.qio_arrays[0u64].offline_disks.len() == QIO_DRIVE_SLOTS
+    qa_st.qio_arrays[0u64].offline_disks.push(qio_new_drive(.HyperDense, 999u64, 1000u64))
+    msn_test_assert_save_rejected_preserves(sim, move qa_st, 777u64)
+
+    // 5. TransitRing capacity above TR_MAX_CAPACITY refuses write and preserves previous save.
+    let tr_st: MekModState = MekModState.new()
+    tr_st.transit.capacity = TR_MAX_CAPACITY + 1u32
+    msn_test_assert_save_rejected_preserves(sim, move tr_st, 777u64)
+
+    // 6. Miner companion surplus rejected on encode; shorter and equal lists remain valid.
+    let ms_key0: MekModState = MekModState.new()
+    ms_key0.miner_drop_keys.push(0u64)
+    msn_test_assert_save_rejected_preserves(sim, move ms_key0, 777u64)
+
+    let ms_inv0: MekModState = MekModState.new()
+    ms_inv0.miner_out_invs.push(resource.Inventory.new(MMH_MINER_INV_SLOTS, 64i64))
+    msn_test_assert_save_rejected_preserves(sim, move ms_inv0, 777u64)
+
+    let ms_key2: MekModState = MekModState.new()
+    ms_key2.miners.push(MinerState.new(MinerConfig.default()))
+    ms_key2.miner_drop_keys.push(0u64)
+    ms_key2.miner_drop_keys.push(0u64)
+    assert encode_mek_mtlv(ms_key2).len() == 0u64
+
+    let ms_inv2: MekModState = MekModState.new()
+    ms_inv2.miners.push(MinerState.new(MinerConfig.default()))
+    ms_inv2.miner_out_invs.push(resource.Inventory.new(MMH_MINER_INV_SLOTS, 64i64))
+    ms_inv2.miner_out_invs.push(resource.Inventory.new(MMH_MINER_INV_SLOTS, 64i64))
+    assert encode_mek_mtlv(ms_inv2).len() == 0u64
+
+    let ms_short: MekModState = MekModState.new()
+    ms_short.miners.push(MinerState.new(MinerConfig.default()))
+    ms_short.miners.push(MinerState.new(MinerConfig.default()))
+    let one_inv: resource.Inventory = resource.Inventory.new(MMH_MINER_INV_SLOTS, 64i64)
+    resource.Inventory.set(mut one_inv, 0u64, resource.stack_new(item_key(77u32), 3i64))
+    ms_short.miner_out_invs.push(move one_inv)
+    let short_env: Vec<u8> = encode_mek_mtlv_envelope(ms_short, false)
+    assert short_env.len() > 0u64
+    let short_dec: MekModState = MekModState.new()
+    assert mek_on_world_load(mut short_dec, short_env.view_of()) is .Ok(_)
+    assert short_dec.miners.len() == 2u64
+    assert short_dec.miner_out_invs.len() == 2u64
+    assert short_dec.miner_drop_keys.len() == 2u64
+    assert resource.Inventory.get(short_dec.miner_out_invs[0u64], 0u64).amount == 3i64
+
+    // 7. Unreferenced tag 60 advanced solar rows are rejected on load; empty tag 60 succeeds.
+    let o_case: u32 = 0u32
+    while o_case < 4u32 {
+        let ow: save.SaveWriter = save.SaveWriter.new(MEK_MTLV_SCHEMA_VERSION)
+        save.SaveWriter.put_u64(mut ow, 1u16, 55u64)
+        if o_case == 1u32 || o_case == 2u32 {
+            save.SaveWriter.begin_nested(mut ow, 34u16)
+            save.SaveWriter.begin_nested(mut ow, 1u16)
+            save.SaveWriter.put_i64(mut ow, 1u16, 0i64)
+            save.SaveWriter.put_i64(mut ow, 2u16, 1i64)
+            save.SaveWriter.put_i64(mut ow, 3u16, 64i64)
+            save.SaveWriter.put_i64(mut ow, 4u16, 0i64)
+            let bk: MekBlockKind = if o_case == 1u32 { .AdvancedSolarGenerator } else { .Laser }
+            save.SaveWriter.put_u16(mut ow, 5u16, mek_block_kind_to_u16(bk))
+            save.SaveWriter.put_u16(mut ow, 6u16, 0u16)
+            save.SaveWriter.put_u32(mut ow, 7u16, 0u32)
+            save.SaveWriter.end_nested(mut ow)
+            save.SaveWriter.end_nested(mut ow)
+        }
+        save.SaveWriter.begin_nested(mut ow, 60u16)
+        if o_case < 3u32 {
+            save.SaveWriter.begin_nested(mut ow, 1u16)
+            save.SaveWriter.put_i64(mut ow, 1u16, 0i64)
+            save.SaveWriter.put_i64(mut ow, 2u16, 1i64)
+            save.SaveWriter.put_i64(mut ow, 3u16, 64i64)
+            save.SaveWriter.put_i64(mut ow, 4u16, 0i64)
+            save.SaveWriter.end_nested(mut ow)
+        }
+        if o_case == 1u32 {
+            save.SaveWriter.begin_nested(mut ow, 1u16)
+            save.SaveWriter.put_i64(mut ow, 1u16, 0i64)
+            save.SaveWriter.put_i64(mut ow, 2u16, 2i64)
+            save.SaveWriter.put_i64(mut ow, 3u16, 64i64)
+            save.SaveWriter.put_i64(mut ow, 4u16, 0i64)
+            save.SaveWriter.end_nested(mut ow)
+        }
+        save.SaveWriter.end_nested(mut ow)
+        let o_tlv: Vec<u8> = save.SaveWriter.finish(move ow)
+        let .Ok(o_env) = (try save.encode_world_save_envelope(MEK_NS, MEK_MTLV_ENVELOPE_VERSION, 55u64, o_tlv.view_of(), false)) else {
+            assert false
+            return
+        }
+        let o_dst: MekModState = MekModState.new()
+        o_dst.tick = 404u64
+        if o_case < 3u32 {
+            assert mek_on_world_load(mut o_dst, o_env.view_of()) is .Err(_)
+            assert o_dst.tick == 404u64 && o_dst.advanced_solars.len() == 0u64
+        } else {
+            assert mek_on_world_load(mut o_dst, o_env.view_of()) is .Ok(_)
+            assert o_dst.tick == 55u64 && o_dst.advanced_solars.len() == 0u64
+        }
+        o_case += 1u32
     }
 }

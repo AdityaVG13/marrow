@@ -1053,16 +1053,31 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
     provide { marrow.SimHostV2(sim) } {
         let _: u64 = on_server_tick()
     }
-    let (d1, dd, dx, dy, dz, dk, da): (u64, i32, f64, f64, f64, u64, i64) =
-        std.sync.Shared.with_mutex<marrow.SimState, (u64, i32, f64, f64, f64, u64, i64)>(
+    let (d1, d1_ok, d1_sum): (u64, bool, i64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, bool, i64)>(
             sim,
-            |mut s: marrow.SimState| -> (u64, i32, f64, f64, f64, u64, i64) {
-                let it = s.dropped_items[0u64]
-                (s.dropped_items.len(), it.dim, it.pos.x, it.pos.y, it.pos.z, it.stack.key.bits, it.stack.amount)
+            |mut s: marrow.SimState| -> (u64, bool, i64) {
+                let ok_all: bool = true
+                let total: i64 = 0i64
+                let di: u64 = 0u64
+                while di < s.dropped_items.len() {
+                    let it = s.dropped_items[di]
+                    if it.dim != 0i32
+                        || it.pos.x != 11.5f64
+                        || it.pos.y != 64.5f64
+                        || it.pos.z != 5.5f64
+                        || it.stack.key.bits != k_item.bits
+                        || it.stack.amount != 1i64
+                    {
+                        ok_all = false
+                    }
+                    total += it.stack.amount
+                    di += 1u64
+                }
+                (s.dropped_items.len(), ok_all, total)
             },
         )
-    assert d1 == 1u64 && dd == 0i32 && dx == 11.5f64 && dy == 64.5f64 && dz == 5.5f64
-    assert dk == k_item.bits && da == 3i64
+    assert d1 == 3u64 && d1_ok && d1_sum == 3i64
 
     // Repeat ticks and save/reload cycles must not duplicate the dropped stack.
     provide { marrow.SimHostV2(sim) } {
@@ -1074,9 +1089,9 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
         on_shutdown()
     }
     let d2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
-    assert d2 == 1u64
+    assert d2 == 3u64
 
-    // Non-item spill (energy) is discarded cleanly and oversized stack chunks preserve remainder on backpressure.
+    // Non-item spill (energy) is discarded cleanly and oversized stack chunks emit 1 unit and preserve remainder on backpressure.
     let live2: MekLiveState = MekLiveState.new()
     TransmitterGrid.push_spilled(mut live2.state.transmitters, resource.stack_new(tx_energy_key(), 500i64), expect_pos)
     TransmitterGrid.push_spilled(
@@ -1090,7 +1105,7 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
         assert MekLiveState.flush_pending_spilled(mut live2) == 1u32
     }
     assert live2.state.transmitters.pending_spilled.len() == 1u64
-    assert live2.state.transmitters.pending_spilled[0u64].amount == 5i64
+    assert live2.state.transmitters.pending_spilled[0u64].amount == 2_147_483_647i64 + 4i64
     assert live2.state.transmitters.pending_spilled_pos[0u64] == world_pool.DimPos.new(-1i32, 2i32, 30i32, -4i32)
 
     // Removing the sole loaded transmitter retains its position in pending_spilled_pos.
@@ -1112,10 +1127,92 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
             },
         )
     assert rn_drops == 1u64 && r_dim == -1i32 && r_x == 2.5f64 && r_y == 30.5f64 && r_z == -3.5f64
-    assert r_key == k_item.bits && r_amt == 2_147_483_647i64
+    assert r_key == k_item.bits && r_amt == 1i64
     assert rg.pending_spilled.len() == 1u64 && rg.pending_spilled_pos.len() == 1u64
     assert rg.pending_spilled_pos[0u64] == world_pool.DimPos.new(0i32, 7i32, 65i32, -3i32)
     let legacy_out: Vec<resource.ResourceStack> = Vec.new<resource.ResourceStack>()
     assert TransmitterGrid.drain_spilled(mut rg, mut legacy_out) == 1u32
     assert rg.pending_spilled.len() == 0u64 && rg.pending_spilled_pos.len() == 0u64
+}
+
+test "miat_oversized_spilled_stack_bounded_to_one_unit_per_drop" {
+    let live: MekLiveState = MekLiveState.new()
+    let k_big: resource.ResourceKey = item_key(701u32)
+    let k_tail: resource.ResourceKey = resource.key_with_meta(item_key(702u32), 7u32)
+    let p_big: world_pool.DimPos = world_pool.DimPos.new(0i32, 5i32, 70i32, -8i32)
+    let p_tail: world_pool.DimPos = world_pool.DimPos.new(0i32, 6i32, 70i32, -8i32)
+    let init_amt: i64 = 262_145i64
+    TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(k_big, init_amt), p_big)
+    TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(k_tail, 5i64), p_tail)
+
+    let budget = std.sync.Shared.new_mutex<i32>(10_000i32)
+    defer std.sync.Shared.release_mutex<i32>(move budget)
+    let drops = std.sync.Shared.new_mutex<Vec<(i32, f64, f64, f64, u64, i64)>>(Vec.new<(i32, f64, f64, f64, u64, i64)>())
+    defer std.sync.Shared.release_mutex<Vec<(i32, f64, f64, f64, u64, i64)>>(move drops)
+
+    provide { MiatBudgetDropWorldWrite(budget, drops) } {
+        assert MekLiveState.flush_pending_spilled(mut live) == 256u32
+    }
+    assert live.dirty
+    let (cnt1, ok1, sum1): (u64, bool, i64) =
+        std.sync.Shared.with_mutex<Vec<(i32, f64, f64, f64, u64, i64)>, (u64, bool, i64)>(
+            drops,
+            |mut out: Vec<(i32, f64, f64, f64, u64, i64)>| -> (u64, bool, i64) {
+                let ok: bool = true
+                let sum: i64 = 0i64
+                let i: u64 = 0u64
+                while i < out.len() {
+                    let e = out[i]
+                    if e.0 != 0i32 || e.1 != 5.5f64 || e.2 != 70.5f64 || e.3 != -7.5f64 || e.4 != k_big.bits || e.5 != 1i64 {
+                        ok = false
+                    }
+                    sum += e.5
+                    i += 1u64
+                }
+                (out.len(), ok, sum)
+            },
+        )
+    assert cnt1 == 256u64 && ok1 && sum1 == 256i64
+    assert live.state.transmitters.pending_spilled.len() == 2u64
+    assert live.state.transmitters.pending_spilled[0u64].key.bits == k_big.bits
+    assert live.state.transmitters.pending_spilled[0u64].amount == init_amt - 256i64
+    assert live.state.transmitters.pending_spilled_pos[0u64] == p_big
+    assert live.state.transmitters.pending_spilled[1u64].key.bits == k_tail.bits
+    assert live.state.transmitters.pending_spilled[1u64].amount == 5i64
+    assert live.state.transmitters.pending_spilled_pos[1u64] == p_tail
+
+    // Second flush emits another 256 single-unit drops without losing any remainder.
+    provide { MiatBudgetDropWorldWrite(budget, drops) } {
+        assert MekLiveState.flush_pending_spilled(mut live) == 256u32
+    }
+    assert live.state.transmitters.pending_spilled[0u64].amount == init_amt - 512i64
+    assert live.state.transmitters.pending_spilled[1u64].amount == 5i64
+
+    // A 4,097-unit stack (above MAX_ENTITIES_PER_DROP even for maxStack = 1) is also bounded to 1 unit per call.
+    let live_one: MekLiveState = MekLiveState.new()
+    TransmitterGrid.push_spilled(mut live_one.state.transmitters, resource.stack_new(k_tail, 4_097i64), p_tail)
+    provide { MiatBudgetDropWorldWrite(budget, drops) } {
+        assert MekLiveState.flush_pending_spilled(mut live_one) == 256u32
+    }
+    assert live_one.state.transmitters.pending_spilled.len() == 1u64
+    assert live_one.state.transmitters.pending_spilled[0u64].amount == 4_097i64 - 256i64
+    let (cnt_all, max_chunk, tail_ok): (u64, i64, bool) =
+        std.sync.Shared.with_mutex<Vec<(i32, f64, f64, f64, u64, i64)>, (u64, i64, bool)>(
+            drops,
+            |mut out: Vec<(i32, f64, f64, f64, u64, i64)>| -> (u64, i64, bool) {
+                let mx: i64 = 0i64
+                let t_ok: bool = true
+                let i: u64 = 0u64
+                while i < out.len() {
+                    let e = out[i]
+                    if e.5 > mx { mx = e.5 }
+                    if i >= 512u64 && (e.4 != k_tail.bits || e.1 != 6.5f64 || e.5 != 1i64) {
+                        t_ok = false
+                    }
+                    i += 1u64
+                }
+                (out.len(), mx, t_ok)
+            },
+        )
+    assert cnt_all == 768u64 && max_chunk == 1i64 && tail_ok
 }
