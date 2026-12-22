@@ -1,0 +1,1270 @@
+namespace jei
+
+// Server-authoritative JEI `[+]` recipe-transfer request codec & atomic planner/applier,
+// sequenced `UtilityPacket` OP-gated envelope codec, and unified `JEIP01` profile bundle
+// wrapping `BookmarkGroupBook`, `SubsetStore`, and `InvSaveBank`.
+//
+// All private items use the `jts_` (`JTS_` for constants) prefix to avoid sibling
+// collisions inside `namespace jei`.
+
+/// Number of input slots in a standard 3x3 crafting grid (`0..9`).
+pub const CRAFT_GRID_SLOTS: u64 = 9u64
+
+/// Network channel carrying client-to-server `RecipeTransferReq` packets (`"JRQ1"`).
+pub const RECIPE_TRANSFER_REQ_CHANNEL: str = "marrow:jei_recipe_transfer_req"
+
+/// Little-endian header magic for `RecipeTransferReq` packets (`"JRQ1"`).
+pub const RECIPE_TRANSFER_REQ_MAGIC: u32 = 0x4A52_5131u32
+
+/// Wire protocol version for `RecipeTransferReq` packets.
+pub const RECIPE_TRANSFER_REQ_VERSION: u16 = 1u16
+
+/// Fixed encoded byte length of a `RecipeTransferReq` packet.
+pub const RECIPE_TRANSFER_REQ_BYTES: u64 = 20u64
+
+/// Little-endian header magic for sequenced `UtilityPacket` envelopes (`"JUP1"`).
+pub const UTILITY_PKT_MAGIC: u32 = 0x4A55_5031u32
+
+/// Wire protocol version for sequenced `UtilityPacket` envelopes.
+pub const UTILITY_PKT_VERSION: u16 = 1u16
+
+/// Fixed encoded byte length of a `UtilityPacket` envelope (`12`-byte header + `24`-byte `JUT1` body).
+pub const UTILITY_PKT_BYTES: u64 = 36u64
+
+/// Outer `save.encode_blob` schema fingerprint for unified JEI profiles (`"JEIP01\0\0"`).
+pub const JEI_PROFILE_SCHEMA_HASH: u64 = 0x4A45_4950_3031_0000u64
+
+/// Schema version stored inside persisted `JEIP01` profile blobs.
+pub const JEI_PROFILE_SCHEMA_VERSION: u32 = 1u32
+
+/// Six-byte ASCII inner payload magic for unified JEI profile blobs (`"JEIP01"`).
+pub const JEI_PROFILE_MAGIC: [u8; 6] = [0x4Au8, 0x45u8, 0x49u8, 0x50u8, 0x30u8, 0x31u8]
+
+/// Maximum decoded `JEIP01` uncompressed payload size in bytes (`4 MiB`).
+pub const MAX_JEI_PROFILE_BLOB_BYTES: u32 = 4_194_304u32
+
+priv const JTS_REQ_FLAG_MAX_TRANSFER: u8 = 1u8 << 0u8
+priv const JTS_UTIL_HDR_BYTES: u64 = 12u64
+priv const JTS_PROFILE_HDR_BYTES: u64 = 24u64
+priv const JTS_PROFILE_SECTIONS: u32 = 3u32
+priv const JTS_INLINE_INV_CAP: u64 = 64u64
+priv const JTS_LEDGER_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const JTS_U32_MAX: u32 = 0xFFFF_FFFFu32
+
+priv fn jts_store_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn jts_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn jts_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn jts_next_rev(rev: u32) -> u32 {
+    if rev == JTS_U32_MAX { 1u32 } else { rev + 1u32 }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Server-authoritative `[+]` recipe-transfer request codec & applier
+// ---------------------------------------------------------------------------
+
+/// Client-to-server request asking the server to populate a 3x3 crafting grid.
+///
+/// The client sends only the target `recipe_id`, batch intent, and `(screen_id, screen_rev)`.
+/// The server computes and validates all slot moves authoritatively against its own
+/// `craft.RecipeIndex`, `player_inv`, optional linked `StorageLedger`, and `grid`.
+@derive(Copy, Eq)
+pub struct RecipeTransferReq {
+    /// Target `craft.RecipeDef.id` in the server's `craft.RecipeIndex`.
+    pub recipe_id: u32
+    /// When `true` (`Shift` + `[+]`), fills up to `MAX_BATCH_CRAFTS` (`64`) batches.
+    pub max_transfer: bool
+    /// Open crafting screen identifier (`expected_screen_id` on the server).
+    pub screen_id: u16
+    /// Expected monotonic screen revision; stale or replayed revisions are rejected.
+    pub screen_rev: u32
+}
+
+/// Encodes `req` into a fixed 20-byte little-endian `RecipeTransferReq` (`"JRQ1"`) packet.
+pub fn encode_recipe_transfer_req(req: RecipeTransferReq) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    jts_store_u32_le(mut out, 0u64, RECIPE_TRANSFER_REQ_MAGIC)
+    jts_store_u16_le(mut out, 4u64, RECIPE_TRANSFER_REQ_VERSION)
+    out[6u64] = if req.max_transfer { JTS_REQ_FLAG_MAX_TRANSFER } else { 0u8 }
+    out[7u64] = 0u8
+    jts_store_u32_le(mut out, 8u64, req.recipe_id)
+    jts_store_u16_le(mut out, 12u64, req.screen_id)
+    jts_store_u16_le(mut out, 14u64, 0u16)
+    jts_store_u32_le(mut out, 16u64, req.screen_rev)
+    out
+}
+
+/// Decodes and validates a 20-byte little-endian `RecipeTransferReq` (`"JRQ1"`) packet.
+///
+/// Returns `.None` on wrong length, bad magic, unsupported version, unknown flags, or
+/// non-zero reserved bytes.
+pub fn decode_recipe_transfer_req(raw: [u8]) -> Option<RecipeTransferReq> {
+    if raw.len() != RECIPE_TRANSFER_REQ_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != RECIPE_TRANSFER_REQ_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 4u64) != RECIPE_TRANSFER_REQ_VERSION {
+        return .None
+    }
+    let flags: u8 = raw[6u64]
+    if (flags & (~JTS_REQ_FLAG_MAX_TRANSFER)) != 0u8 || raw[7u64] != 0u8 {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 14u64) != 0u16 {
+        return .None
+    }
+    let recipe_id: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let screen_id: u16 = std.bytes.load_u16_le(raw, 12u64)
+    let screen_rev: u32 = std.bytes.load_u32_le(raw, 16u64)
+    .Some(RecipeTransferReq {
+        recipe_id: recipe_id
+        max_transfer: (flags & JTS_REQ_FLAG_MAX_TRANSFER) != 0u8
+        screen_id: screen_id
+        screen_rev: screen_rev
+    })
+}
+
+/// Encodes `req` and sends it on `marrow.channel_hash(RECIPE_TRANSFER_REQ_CHANNEL)`.
+pub fn send_recipe_transfer_req(req: RecipeTransferReq) -> bool needs { marrow.Host } {
+    let raw: [u8; 20] = encode_recipe_transfer_req(req)
+    marrow.Host.send_server(marrow.channel_hash(RECIPE_TRANSFER_REQ_CHANNEL), raw)
+}
+
+/// Outcome status returned by `plan_and_apply_recipe_transfer`.
+@derive(Copy, Eq)
+pub enum TransferStatus {
+    /// Transfer succeeded; grid, inventory, optional ledger, and `screen_rev` updated atomically.
+    Ok
+    /// `req.screen_id` did not match the server's active `expected_screen_id`.
+    ScreenMismatch
+    /// `req.screen_rev` did not match the server's current `screen_rev`.
+    StaleRevision
+    /// `grid` had fewer than `9` slots, an invalid key, or a slot limit below a single craft.
+    InvalidGrid
+    /// `req.recipe_id` was missing, empty, had negative counts, or exceeded `9` ingredient slots.
+    InvalidRecipe
+    /// Existing items in `grid[0..9]` could not fit back into `player_inv` or `linked`.
+    GridClearFailed
+    /// One or more ingredient slots lacked sufficient stock (see `missing_mask`).
+    MissingIngredients
+}
+
+/// Authoritative server result returned by `plan_and_apply_recipe_transfer`.
+@derive(Copy, Eq)
+pub struct RecipeTransferResult {
+    /// Outcome status (`TransferStatus.Ok` on commit; all other values leave state untouched).
+    pub status: TransferStatus
+    /// Target `craft.RecipeDef.id` copied from the request.
+    pub recipe_id: u32
+    /// Planned and applied batch count (`0` on failure, `1..=64` on success).
+    pub craft_count: u32
+    /// Bitmask of unsatisfied grid slots `0..9` (`bit i` set when slot `i` is missing for 1 craft).
+    pub missing_mask: u16
+    /// Number of unsatisfied grid slots (`0` on success).
+    pub missing_count: u8
+    /// Total units extracted from `player_inv` (after grid return) into `grid`.
+    pub pulled_from_inv: i64
+    /// Total units extracted from the optional linked `StorageLedger` into `grid`.
+    pub pulled_from_ledger: i64
+    /// Resulting screen revision (advanced on `Ok`, unchanged on failure).
+    pub screen_rev: u32
+}
+
+/// Returns `true` when `res.status` is `TransferStatus.Ok`.
+pub fn RecipeTransferResult.is_ok(res: RecipeTransferResult) -> bool {
+    res.status == .Ok
+}
+
+priv fn jts_fail_result(
+    status: TransferStatus,
+    recipe_id: u32,
+    screen_rev: u32,
+    missing_mask: u16,
+    missing_count: u8,
+) -> RecipeTransferResult {
+    RecipeTransferResult {
+        status: status
+        recipe_id: recipe_id
+        craft_count: 0u32
+        missing_mask: missing_mask
+        missing_count: missing_count
+        pulled_from_inv: 0i64
+        pulled_from_ledger: 0i64
+        screen_rev: screen_rev
+    }
+}
+
+priv struct JtsLedgerBag {
+    pub keys: [u64; 9]
+    pub amts: [i64; 9]
+    pub len: u64
+}
+
+priv struct JtsSlotPlan {
+    pub keys: [u64; 9]
+    pub inv_amts: [i64; 9]
+    pub led_amts: [i64; 9]
+}
+
+priv fn jts_bag_empty() -> JtsLedgerBag {
+    JtsLedgerBag {
+        keys: [0u64; 9]
+        amts: [0i64; 9]
+        len: 0u64
+    }
+}
+
+priv fn jts_bag_get(bag: JtsLedgerBag, key: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < bag.len {
+        if bag.keys[i] == key {
+            return bag.amts[i]
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn jts_bag_add(mut bag: JtsLedgerBag, key: u64, amount: i64) {
+    if amount <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < bag.len {
+        if bag.keys[i] == key {
+            bag.amts[i] += amount
+            return
+        }
+        i += 1u64
+    }
+    if bag.len < CRAFT_GRID_SLOTS {
+        bag.keys[bag.len] = key
+        bag.amts[bag.len] = amount
+        bag.len += 1u64
+    }
+}
+
+priv fn jts_plan_empty() -> JtsSlotPlan {
+    JtsSlotPlan {
+        keys: [0u64; 9]
+        inv_amts: [0i64; 9]
+        led_amts: [0i64; 9]
+    }
+}
+
+priv fn jts_tag_matches_key(
+    tags: craft.TagStore,
+    tag_id: u64,
+    slot_key: u64,
+    match_meta: bool,
+) -> bool {
+    if craft.TagStore.has(tags, tag_id, slot_key) {
+        return true
+    }
+    if !match_meta {
+        let base: u64 = resource.key_base(resource.key_from_bits(slot_key)).bits
+        if base != 0u64 && base != slot_key && craft.TagStore.has(tags, tag_id, base) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn jts_ingredient_matches_key(
+    ing: craft.Ingredient,
+    tags: craft.TagStore,
+    slot_key: u64,
+) -> bool {
+    if slot_key == 0u64 || ing.key_or_tag == 0u64 {
+        return false
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(slot_key)
+    if !resource.key_is_valid(rk) {
+        return false
+    }
+    if ing.is_tag {
+        jts_tag_matches_key(tags, ing.key_or_tag, slot_key, ing.match_meta)
+    } else {
+        resource.key_matches(rk, resource.key_from_bits(ing.key_or_tag), ing.match_meta)
+    }
+}
+
+priv fn jts_sum_inv_rem(base_k: [u64], rem_a: [i64], inv_n: u64, key: u64) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < inv_n {
+        if base_k[i] == key && rem_a[i] > 0i64 {
+            total = resource.sat_add_i64(total, rem_a[i])
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn jts_inv_seen_before(base_k: [u64], rem_a: [i64], limit: u64, key: u64) -> bool {
+    let i: u64 = 0u64
+    while i < limit {
+        if base_k[i] == key && rem_a[i] > 0i64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn jts_ledger_avail_virt(
+    linked: Option<resource.StorageLedger>,
+    add_bag: JtsLedgerBag,
+    pull_bag: JtsLedgerBag,
+    key: u64,
+) -> i64 {
+    match linked {
+        .Some(l) => {
+            let base_av: i64 = resource.StorageLedger.available(l, resource.key_from_bits(key))
+            let added: i64 = jts_bag_get(add_bag, key)
+            let pulled: i64 = jts_bag_get(pull_bag, key)
+            (base_av + added) - pulled
+        },
+        .None => 0i64,
+    }
+}
+
+priv fn jts_total_avail(
+    base_k: [u64],
+    rem_a: [i64],
+    inv_n: u64,
+    linked: Option<resource.StorageLedger>,
+    add_bag: JtsLedgerBag,
+    pull_bag: JtsLedgerBag,
+    key: u64,
+) -> i64 {
+    let inv_av: i64 = jts_sum_inv_rem(base_k, rem_a, inv_n, key)
+    let led_av: i64 = jts_ledger_avail_virt(linked, add_bag, pull_bag, key)
+    resource.sat_add_i64(inv_av, led_av)
+}
+
+priv fn jts_pick_ledger_candidate(
+    ing: craft.Ingredient,
+    tags: craft.TagStore,
+    base_k: [u64],
+    rem_a: [i64],
+    inv_n: u64,
+    linked: Option<resource.StorageLedger>,
+    add_bag: JtsLedgerBag,
+    pull_bag: JtsLedgerBag,
+    need: i64,
+) -> u64 {
+    let best_k: u64 = 0u64
+    // Check keys virtually deposited from the cleared crafting grid.
+    let ai: u64 = 0u64
+    while ai < add_bag.len {
+        let ak: u64 = add_bag.keys[ai]
+        if (best_k == 0u64 || ak < best_k)
+            && jts_ingredient_matches_key(ing, tags, ak)
+            && jts_total_avail(base_k, rem_a, inv_n, linked, add_bag, pull_bag, ak) >= need
+        {
+            best_k = ak
+        }
+        ai += 1u64
+    }
+    match linked {
+        .None => best_k,
+        .Some(l) => {
+            if ing.is_tag && ing.match_meta {
+                let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
+                let mi: u32 = lo
+                while mi < hi {
+                    let mk: u64 = craft.TagStore.member_at(tags, mi)
+                    if mk != 0u64
+                        && (best_k == 0u64 || mk < best_k)
+                        && resource.key_is_valid(resource.key_from_bits(mk))
+                        && jts_total_avail(base_k, rem_a, inv_n, linked, add_bag, pull_bag, mk) >= need
+                    {
+                        best_k = mk
+                    }
+                    mi += 1u32
+                }
+            } else {
+                let cap: u64 = l.keys.len()
+                let bi: u64 = 0u64
+                while bi < cap {
+                    let lk: u64 = l.keys[bi]
+                    if lk != 0u64
+                        && lk != JTS_LEDGER_TOMB
+                        && l.amounts[bi] > l.reserved[bi]
+                        && (best_k == 0u64 || lk < best_k)
+                        && jts_ingredient_matches_key(ing, tags, lk)
+                        && jts_total_avail(base_k, rem_a, inv_n, linked, add_bag, pull_bag, lk) >= need
+                    {
+                        best_k = lk
+                    }
+                    bi += 1u64
+                }
+            }
+            best_k
+        },
+    }
+}
+
+priv fn jts_pick_candidate_key(
+    ing: craft.Ingredient,
+    tags: craft.TagStore,
+    base_k: [u64],
+    rem_a: [i64],
+    inv_n: u64,
+    linked: Option<resource.StorageLedger>,
+    add_bag: JtsLedgerBag,
+    pull_bag: JtsLedgerBag,
+    need: i64,
+) -> Option<u64> {
+    if ing.key_or_tag == 0u64 {
+        return .None
+    }
+    if !ing.is_tag {
+        if resource.key_is_valid(resource.key_from_bits(ing.key_or_tag))
+            && jts_total_avail(base_k, rem_a, inv_n, linked, add_bag, pull_bag, ing.key_or_tag) >= need
+        {
+            return .Some(ing.key_or_tag)
+        }
+        if ing.match_meta {
+            return .None
+        }
+    }
+    // Prefer player inventory order first when picking a matching concrete key.
+    let s: u64 = 0u64
+    while s < inv_n {
+        let sk: u64 = base_k[s]
+        if sk != 0u64
+            && rem_a[s] > 0i64
+            && !jts_inv_seen_before(base_k, rem_a, s, sk)
+            && jts_ingredient_matches_key(ing, tags, sk)
+            && jts_total_avail(base_k, rem_a, inv_n, linked, add_bag, pull_bag, sk) >= need
+        {
+            return .Some(sk)
+        }
+        s += 1u64
+    }
+    let led_k: u64 = jts_pick_ledger_candidate(
+        ing,
+        tags,
+        base_k,
+        rem_a,
+        inv_n,
+        linked,
+        add_bag,
+        pull_bag,
+        need,
+    )
+    if led_k != 0u64 {
+        .Some(led_k)
+    } else {
+        .None
+    }
+}
+
+priv fn jts_try_batch(
+    ings: [craft.Ingredient],
+    order: [u64; 9],
+    in_len: u64,
+    tags: craft.TagStore,
+    base_k: [u64],
+    base_a: [i64],
+    mut rem_a: [i64],
+    inv_n: u64,
+    linked: Option<resource.StorageLedger>,
+    add_bag: JtsLedgerBag,
+    batch: u32,
+) -> (JtsSlotPlan, u16, u8) {
+    let si: u64 = 0u64
+    while si < inv_n {
+        rem_a[si] = base_a[si]
+        si += 1u64
+    }
+    let plan: JtsSlotPlan = jts_plan_empty()
+    let pull_bag: JtsLedgerBag = jts_bag_empty()
+    let miss_mask: u16 = 0u16
+    let miss_count: u8 = 0u8
+    let oi: u64 = 0u64
+    while oi < in_len {
+        let idx: u64 = order[oi]
+        let ing: craft.Ingredient = ings[idx]
+        if ing.count > 0i64 {
+            let need: i64 = if ing.reusable {
+                ing.count
+            } else {
+                ing.count * batch.to_i64()
+            }
+            let picked: Option<u64> = jts_pick_candidate_key(
+                ing,
+                tags,
+                base_k,
+                rem_a,
+                inv_n,
+                linked,
+                add_bag,
+                pull_bag,
+                need,
+            )
+            match picked {
+                .Some(ck) => {
+                    let left: i64 = need
+                    let s: u64 = 0u64
+                    while s < inv_n && left > 0i64 {
+                        if base_k[s] == ck && rem_a[s] > 0i64 {
+                            let take: i64 = jts_min_i64(rem_a[s], left)
+                            rem_a[s] -= take
+                            left -= take
+                        }
+                        s += 1u64
+                    }
+                    let got_inv: i64 = need - left
+                    let got_led: i64 = left
+                    if got_led > 0i64 {
+                        jts_bag_add(mut pull_bag, ck, got_led)
+                    }
+                    plan.keys[idx] = ck
+                    plan.inv_amts[idx] = got_inv
+                    plan.led_amts[idx] = got_led
+                },
+                .None => {
+                    miss_mask = miss_mask | (1u16 << idx.to_u16())
+                    miss_count += 1u8
+                },
+            }
+        }
+        oi += 1u64
+    }
+    (move plan, miss_mask, miss_count)
+}
+
+priv fn jts_simulate_grid_clear(
+    player_inv: resource.Inventory,
+    grid: resource.Inventory,
+    linked: Option<resource.StorageLedger>,
+    inv_n: u64,
+    mut base_k: [u64],
+    mut base_a: [i64],
+    mut add_bag: JtsLedgerBag,
+) -> TransferStatus {
+    let has_ledger: bool = false
+    let sim_ledger_total: i64 = 0i64
+    match linked {
+        .Some(l) => {
+            has_ledger = true
+            sim_ledger_total = resource.StorageLedger.total_amount(l)
+        },
+        .None => {},
+    }
+    let s: u64 = 0u64
+    while s < CRAFT_GRID_SLOTS {
+        let gk: u64 = grid.keys[s]
+        let ga: i64 = grid.amounts[s]
+        if gk != 0u64 && ga > 0i64 {
+            let grk: resource.ResourceKey = resource.key_from_bits(gk)
+            if !resource.key_is_valid(grk) {
+                return .InvalidGrid
+            }
+            let rem: i64 = ga
+            // Pass 1: merge into existing matching player inventory slots.
+            let i: u64 = 0u64
+            while i < inv_n && rem > 0i64 {
+                if base_k[i] == gk {
+                    let lim: i64 = player_inv.limits[i]
+                    if base_a[i] < lim {
+                        let take: i64 = jts_min_i64(rem, lim - base_a[i])
+                        base_a[i] += take
+                        rem -= take
+                    }
+                }
+                i += 1u64
+            }
+            // Pass 2: place into empty player inventory slots.
+            i = 0u64
+            while i < inv_n && rem > 0i64 {
+                if base_k[i] == 0u64 {
+                    let lim: i64 = player_inv.limits[i]
+                    if lim > 0i64 {
+                        let take: i64 = jts_min_i64(rem, lim)
+                        base_k[i] = gk
+                        base_a[i] = take
+                        rem -= take
+                    }
+                }
+                i += 1u64
+            }
+            // Pass 3: spill any remainder into the optional linked ledger.
+            if rem > 0i64 {
+                if !has_ledger {
+                    return .GridClearFailed
+                }
+                let total_headroom: i64 = resource.I64_MAX - sim_ledger_total
+                let cur_key_base: i64 = match linked {
+                    .Some(l) => resource.StorageLedger.get(l, grk),
+                    .None => 0i64,
+                }
+                let cur_key_amt: i64 = cur_key_base + jts_bag_get(add_bag, gk)
+                let key_headroom: i64 = resource.I64_MAX - cur_key_amt
+                let max_add: i64 = jts_min_i64(total_headroom, key_headroom)
+                if rem > max_add {
+                    return .GridClearFailed
+                }
+                jts_bag_add(mut add_bag, gk, rem)
+                sim_ledger_total += rem
+            }
+        }
+        s += 1u64
+    }
+    .Ok
+}
+
+priv fn jts_clear_grid_slot_to_inv(
+    mut player_inv: resource.Inventory,
+    mut grid: resource.Inventory,
+    slot: u64,
+) -> resource.ResourceStack {
+    let gk: u64 = grid.keys[slot]
+    let ga: i64 = grid.amounts[slot]
+    if gk != 0u64 && ga > 0i64 {
+        let extracted: resource.ResourceStack = resource.Inventory.extract_at(mut grid, slot, ga, false)
+        assert extracted.amount == ga
+        let put_inv: i64 = resource.Inventory.insert(mut player_inv, extracted.key, extracted.amount, false)
+        let rem: i64 = extracted.amount - put_inv
+        if rem > 0i64 {
+            resource.stack_new(extracted.key, rem)
+        } else {
+            resource.stack_empty()
+        }
+    } else {
+        if gk != 0u64 {
+            resource.Inventory.set(mut grid, slot, resource.stack_empty())
+        }
+        resource.stack_empty()
+    }
+}
+
+priv fn jts_commit_inv_only(
+    mut player_inv: resource.Inventory,
+    mut grid: resource.Inventory,
+    order: [u64; 9],
+    in_len: u64,
+    plan: JtsSlotPlan,
+) -> i64 {
+    let s: u64 = 0u64
+    while s < CRAFT_GRID_SLOTS {
+        let rem: resource.ResourceStack = jts_clear_grid_slot_to_inv(mut player_inv, mut grid, s)
+        assert rem.amount == 0i64
+        s += 1u64
+    }
+    let total_inv: i64 = 0i64
+    let oi: u64 = 0u64
+    while oi < in_len {
+        let idx: u64 = order[oi]
+        let ck: u64 = plan.keys[idx]
+        if ck != 0u64 {
+            let rk: resource.ResourceKey = resource.key_from_bits(ck)
+            let want_inv: i64 = plan.inv_amts[idx]
+            assert plan.led_amts[idx] == 0i64
+            let got_inv: i64 = resource.Inventory.extract(mut player_inv, rk, want_inv, true, false)
+            assert got_inv == want_inv
+            let put: i64 = resource.Inventory.insert_at(mut grid, idx, rk, got_inv, false)
+            assert put == got_inv
+            total_inv = resource.sat_add_i64(total_inv, got_inv)
+        }
+        oi += 1u64
+    }
+    total_inv
+}
+
+priv fn jts_commit_with_ledger(
+    mut player_inv: resource.Inventory,
+    mut ledger: resource.StorageLedger,
+    mut grid: resource.Inventory,
+    order: [u64; 9],
+    in_len: u64,
+    plan: JtsSlotPlan,
+) -> (i64, i64) {
+    let s: u64 = 0u64
+    while s < CRAFT_GRID_SLOTS {
+        let rem: resource.ResourceStack = jts_clear_grid_slot_to_inv(mut player_inv, mut grid, s)
+        if rem.amount > 0i64 {
+            let put_led: i64 = resource.StorageLedger.insert(mut ledger, rem.key, rem.amount)
+            assert put_led == rem.amount
+        }
+        s += 1u64
+    }
+    let total_inv: i64 = 0i64
+    let total_led: i64 = 0i64
+    let oi: u64 = 0u64
+    while oi < in_len {
+        let idx: u64 = order[oi]
+        let ck: u64 = plan.keys[idx]
+        if ck != 0u64 {
+            let rk: resource.ResourceKey = resource.key_from_bits(ck)
+            let want_inv: i64 = plan.inv_amts[idx]
+            let want_led: i64 = plan.led_amts[idx]
+            if want_inv > 0i64 {
+                let got_inv: i64 = resource.Inventory.extract(mut player_inv, rk, want_inv, true, false)
+                assert got_inv == want_inv
+                total_inv = resource.sat_add_i64(total_inv, got_inv)
+            }
+            if want_led > 0i64 {
+                let got_led: i64 = resource.StorageLedger.extract(mut ledger, rk, want_led)
+                assert got_led == want_led
+                total_led = resource.sat_add_i64(total_led, got_led)
+            }
+            let total_put: i64 = want_inv + want_led
+            let put: i64 = resource.Inventory.insert_at(mut grid, idx, rk, total_put, false)
+            assert put == total_put
+        }
+        oi += 1u64
+    }
+    (total_inv, total_led)
+}
+
+priv fn jts_run_with_scratch(
+    req: RecipeTransferReq,
+    mut screen_rev: u32,
+    ings: [craft.Ingredient],
+    order: [u64; 9],
+    in_len: u64,
+    max_k: u32,
+    tags: craft.TagStore,
+    mut player_inv: resource.Inventory,
+    mut linked: Option<resource.StorageLedger>,
+    mut grid: resource.Inventory,
+    inv_n: u64,
+    mut base_k: [u64],
+    mut base_a: [i64],
+    mut rem_a: [i64],
+) -> RecipeTransferResult {
+    let si: u64 = 0u64
+    while si < inv_n {
+        let pk: u64 = player_inv.keys[si]
+        let pa: i64 = player_inv.amounts[si]
+        base_k[si] = pk
+        base_a[si] = if pk != 0u64 && pa > 0i64 { pa } else { 0i64 }
+        si += 1u64
+    }
+
+    let add_bag: JtsLedgerBag = jts_bag_empty()
+    let clear_status: TransferStatus = jts_simulate_grid_clear(
+        player_inv,
+        grid,
+        linked,
+        inv_n,
+        mut base_k,
+        mut base_a,
+        mut add_bag,
+    )
+    if clear_status != .Ok {
+        return jts_fail_result(clear_status, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+
+    let (best_plan, miss_mask, miss_count): (JtsSlotPlan, u16, u8) = jts_try_batch(
+        ings,
+        order,
+        in_len,
+        tags,
+        base_k,
+        base_a,
+        mut rem_a,
+        inv_n,
+        linked,
+        add_bag,
+        1u32,
+    )
+    if miss_count > 0u8 {
+        return jts_fail_result(
+            .MissingIngredients,
+            req.recipe_id,
+            screen_rev,
+            miss_mask,
+            miss_count,
+        )
+    }
+
+    let best_k: u32 = 1u32
+    if max_k > 1u32 {
+        let lo: u32 = 2u32
+        let hi: u32 = max_k
+        while lo <= hi {
+            let mid: u32 = lo + (hi - lo) / 2u32
+            let (trial_plan, _, trial_miss): (JtsSlotPlan, u16, u8) = jts_try_batch(
+                ings,
+                order,
+                in_len,
+                tags,
+                base_k,
+                base_a,
+                mut rem_a,
+                inv_n,
+                linked,
+                add_bag,
+                mid,
+            )
+            if trial_miss == 0u8 {
+                best_k = mid
+                best_plan = move trial_plan
+                lo = mid + 1u32
+            } else {
+                hi = mid - 1u32
+            }
+        }
+    }
+
+    let pulled_inv: i64 = 0i64
+    let pulled_led: i64 = 0i64
+    let has_ledger: bool = match linked {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_ledger {
+        let taken: Option<resource.StorageLedger> =
+            std.mem.replace<Option<resource.StorageLedger>>(mut linked, .None)
+        match taken {
+            .Some(ledger) => {
+                let (pi, pl): (i64, i64) = jts_commit_with_ledger(
+                    mut player_inv,
+                    mut ledger,
+                    mut grid,
+                    order,
+                    in_len,
+                    best_plan,
+                )
+                linked = .Some(move ledger)
+                pulled_inv = pi
+                pulled_led = pl
+            },
+            .None => {},
+        }
+    } else {
+        pulled_inv = jts_commit_inv_only(
+            mut player_inv,
+            mut grid,
+            order,
+            in_len,
+            best_plan,
+        )
+    }
+
+    screen_rev = jts_next_rev(screen_rev)
+    RecipeTransferResult {
+        status: .Ok
+        recipe_id: req.recipe_id
+        craft_count: best_k
+        missing_mask: 0u16
+        missing_count: 0u8
+        pulled_from_inv: pulled_inv
+        pulled_from_ledger: pulled_led
+        screen_rev: screen_rev
+    }
+}
+
+/// Atomically validates and executes a server-authoritative `[+]` recipe transfer into a
+/// 3x3 crafting grid (`grid[0..9]`).
+///
+/// Validates `(expected_screen_id, screen_rev)`, verifies the recipe fits in `1..=9` slots,
+/// simulates returning any existing items from `grid[0..9]` to `player_inv` (spilling overflow
+/// to `linked` when present), matches exact/base/tag ingredients in narrow-to-broad order
+/// across `player_inv` and unreserved `linked` stock, and caps `max_transfer` batches at
+/// `MAX_BATCH_CRAFTS` (`64`) and each grid slot's capacity limit.
+///
+/// Strictly atomic and mass-conserving: on any failure, `player_inv`, `linked`, `grid`, and
+/// `screen_rev` remain completely untouched (including revisions and dirty/delta logs). On
+/// `TransferStatus.Ok`, advances `screen_rev` so replaying the same request is rejected as
+/// `TransferStatus.StaleRevision`.
+///
+/// Zero heap allocations when `player_inv` has at most `64` slots and `linked` does not
+/// rehash on grid-clear spillover.
+pub fn plan_and_apply_recipe_transfer(
+    req: RecipeTransferReq,
+    expected_screen_id: u16,
+    mut screen_rev: u32,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    mut player_inv: resource.Inventory,
+    mut linked: Option<resource.StorageLedger>,
+    mut grid: resource.Inventory,
+) -> RecipeTransferResult {
+    if req.screen_id != expected_screen_id {
+        return jts_fail_result(.ScreenMismatch, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    if req.screen_rev != screen_rev {
+        return jts_fail_result(.StaleRevision, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    if resource.Inventory.slot_count(grid) < CRAFT_GRID_SLOTS {
+        return jts_fail_result(.InvalidGrid, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    let .Some(r_idx) = craft.RecipeIndex.find_by_id(recipes, req.recipe_id) else {
+        return jts_fail_result(.InvalidRecipe, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    let ru: u64 = r_idx.to_u64()
+    if ru >= recipes.recipes.len() {
+        return jts_fail_result(.InvalidRecipe, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    let def: craft.RecipeDef = recipes.recipes[ru]
+    let in_off: u64 = def.in_off.to_u64()
+    let in_len: u64 = def.in_len.to_u64()
+    if in_len == 0u64 || in_len > CRAFT_GRID_SLOTS || in_off + in_len > recipes.ingredients.len() {
+        return jts_fail_result(.InvalidRecipe, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+
+    let all_ings: [craft.Ingredient] = recipes.ingredients.view_of()
+    let ings: [craft.Ingredient] = all_ings[in_off..in_off + in_len]
+    let has_required: bool = false
+    let has_consumed: bool = false
+    let max_k: u32 = if req.max_transfer { MAX_BATCH_CRAFTS } else { 1u32 }
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = ings[i]
+        if ing.count < 0i64 {
+            return jts_fail_result(.InvalidRecipe, req.recipe_id, screen_rev, 0u16, 0u8)
+        }
+        if ing.count > 0i64 {
+            has_required = true
+            let lim: i64 = grid.limits[i]
+            if ing.count > lim {
+                return jts_fail_result(.InvalidGrid, req.recipe_id, screen_rev, 0u16, 0u8)
+            }
+            if !ing.reusable {
+                has_consumed = true
+                let cap_k: i64 = lim / ing.count
+                if cap_k < max_k.to_i64() {
+                    max_k = cap_k.to_u32()
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !has_required {
+        return jts_fail_result(.InvalidRecipe, req.recipe_id, screen_rev, 0u16, 0u8)
+    }
+    if !has_consumed {
+        max_k = 1u32
+    }
+
+    // Order ingredients narrow-to-broad: exact item+meta, base item, then tags.
+    let order: [u64; 9] = [0u64; 9]
+    let out_pos: u64 = 0u64
+    let pass: u8 = 0u8
+    while pass < 3u8 {
+        i = 0u64
+        while i < in_len {
+            let ing: craft.Ingredient = ings[i]
+            let bucket: u8 = if !ing.is_tag && ing.match_meta {
+                0u8
+            } else if !ing.is_tag {
+                1u8
+            } else {
+                2u8
+            }
+            if bucket == pass {
+                order[out_pos] = i
+                out_pos += 1u64
+            }
+            i += 1u64
+        }
+        pass += 1u8
+    }
+
+    let inv_n: u64 = resource.Inventory.slot_count(player_inv)
+    if inv_n <= JTS_INLINE_INV_CAP {
+        let base_k: [u64; 64] = [0u64; 64]
+        let base_a: [i64; 64] = [0i64; 64]
+        let rem_a: [i64; 64] = [0i64; 64]
+        jts_run_with_scratch(
+            req,
+            mut screen_rev,
+            ings,
+            order,
+            in_len,
+            max_k,
+            tags,
+            mut player_inv,
+            mut linked,
+            mut grid,
+            inv_n,
+            mut base_k,
+            mut base_a,
+            mut rem_a,
+        )
+    } else {
+        let base_k: Vec<u64> = Vec.filled<u64>(inv_n, 0u64)
+        let base_a: Vec<i64> = Vec.filled<i64>(inv_n, 0i64)
+        let rem_a: Vec<i64> = Vec.filled<i64>(inv_n, 0i64)
+        jts_run_with_scratch(
+            req,
+            mut screen_rev,
+            ings,
+            order,
+            in_len,
+            max_k,
+            tags,
+            mut player_inv,
+            mut linked,
+            mut grid,
+            inv_n,
+            mut base_k.view_of_mut(),
+            mut base_a.view_of_mut(),
+            mut rem_a.view_of_mut(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Sequenced `UtilityPacket` codec & OP-gated authorization
+// ---------------------------------------------------------------------------
+
+/// Sequenced client-to-server wire envelope wrapping a `UtilityAction` (`"JUP1"`).
+@derive(Copy, Eq)
+pub struct UtilityPacket {
+    /// Monotonic client-assigned sequence number for deduplication and correlation.
+    pub seq: u32
+    /// Requested utility or cheat toolbar action (always authorized on the server).
+    pub action: UtilityAction
+}
+
+/// Constructs a `UtilityPacket` pairing `seq` with `action`.
+pub fn UtilityPacket.new(seq: u32, action: UtilityAction) -> UtilityPacket {
+    UtilityPacket { seq: seq, action: action }
+}
+
+/// Encodes `pkt` into a fixed 36-byte little-endian `"JUP1"` envelope wrapping the
+/// canonical 24-byte `"JUT1"` `UtilityAction` payload.
+pub fn UtilityPacket.encode(pkt: UtilityPacket) -> [u8; 36] {
+    let out: [u8; 36] = [0u8; 36]
+    jts_store_u32_le(mut out, 0u64, UTILITY_PKT_MAGIC)
+    jts_store_u16_le(mut out, 4u64, UTILITY_PKT_VERSION)
+    jts_store_u16_le(mut out, 6u64, 0u16)
+    jts_store_u32_le(mut out, 8u64, pkt.seq)
+    let body: [u8; 24] = encode_utility_packet(pkt.action)
+    let i: u64 = 0u64
+    while i < UTILITY_PACKET_BYTES {
+        out[JTS_UTIL_HDR_BYTES + i] = body[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes and validates a 36-byte little-endian `"JUP1"` `UtilityPacket` envelope.
+///
+/// Returns `.None` on wrong length, bad magic or version, non-zero reserved bytes, or an
+/// invalid inner 24-byte `"JUT1"` `UtilityAction` payload.
+pub fn UtilityPacket.decode(raw: [u8]) -> Option<UtilityPacket> {
+    if raw.len() != UTILITY_PKT_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != UTILITY_PKT_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 4u64) != UTILITY_PKT_VERSION {
+        return .None
+    }
+    if std.bytes.load_u16_le(raw, 6u64) != 0u16 {
+        return .None
+    }
+    let seq: u32 = std.bytes.load_u32_le(raw, 8u64)
+    let .Some(action) = decode_utility_packet(raw[JTS_UTIL_HDR_BYTES..UTILITY_PKT_BYTES]) else {
+        return .None
+    }
+    .Some(UtilityPacket { seq: seq, action: action })
+}
+
+/// Returns `true` only when `is_op` is `true`, `cheat_enabled` is `true`, and `pkt.action`
+/// carries valid parameters.
+///
+/// Denies all utility and cheat actions (time, rain, heal, gamemode, magnet, trash,
+/// inventory save-slot restore, and item give) whenever `!is_op` or `!cheat_enabled`.
+pub fn authorize_utility_packet(
+    pkt: UtilityPacket,
+    is_op: bool,
+    cheat_enabled: bool,
+) -> bool {
+    let perm: u8 = if is_op { UTILITY_MIN_PERM_LEVEL } else { 0u8 }
+    authorize_utility(pkt.action, perm, cheat_enabled)
+}
+
+/// Decodes and authorizes a raw `"JUP1"` `UtilityPacket` envelope on the server.
+///
+/// Returns `UTILITY_STATUS_BAD_REQUEST` (`400`) on malformed input,
+/// `UTILITY_STATUS_FORBIDDEN` (`403`) when denied by `authorize_utility_packet`, and
+/// `UTILITY_STATUS_OK` (`200`) with `.Some(pkt)` when permitted.
+pub fn UtilityPacket.validate(
+    raw: [u8],
+    is_op: bool,
+    cheat_enabled: bool,
+) -> (u16, Option<UtilityPacket>) {
+    match UtilityPacket.decode(raw) {
+        .None => (UTILITY_STATUS_BAD_REQUEST, .None),
+        .Some(pkt) => {
+            if authorize_utility_packet(pkt, is_op, cheat_enabled) {
+                (UTILITY_STATUS_OK, .Some(pkt))
+            } else {
+                (UTILITY_STATUS_FORBIDDEN, .None)
+            }
+        },
+    }
+}
+
+/// Encodes `pkt` and sends it on `marrow.channel_hash(UTILITY_CHANNEL)`.
+pub fn UtilityPacket.send(pkt: UtilityPacket) -> bool needs { marrow.Host } {
+    let raw: [u8; 36] = UtilityPacket.encode(pkt)
+    marrow.Host.send_server(marrow.channel_hash(UTILITY_CHANNEL), raw)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Unified `JEIP01` profile bundle (`BookmarkGroupBook`, `SubsetStore`, `InvSaveBank`)
+// ---------------------------------------------------------------------------
+
+/// Unified persisted JEI client profile combining bookmarks, hidden subsets, and inventory saves.
+pub struct JeiProfile {
+    /// Named, collapsible bookmark groups (`JEIBMK02`).
+    pub bookmarks: BookmarkGroupBook
+    /// Hidden keys, mod hashes, and tag IDs (`JEICFG01`).
+    pub subsets: SubsetStore
+    /// Seven named 41-slot inventory save states (`JEISAV01`).
+    pub inv_saves: InvSaveBank
+}
+
+/// Returns an empty `JeiProfile` with default bookmarks, no hidden subsets, and empty save slots.
+pub fn JeiProfile.new() -> JeiProfile {
+    JeiProfile {
+        bookmarks: BookmarkGroupBook.new()
+        subsets: SubsetStore.new()
+        inv_saves: InvSaveBank.new()
+    }
+}
+
+/// Encodes `bookmarks`, `subsets`, and `inv_saves` into a single authenticated `JEIP01`
+/// (`MSAV1`) blob protected by IEEE CRC-32, BLAKE3-256, and optional raw DEFLATE compression.
+pub fn encode_jei_profile(
+    bookmarks: BookmarkGroupBook,
+    subsets: SubsetStore,
+    inv_saves: InvSaveBank,
+) -> Vec<u8> {
+    let bm_vec: Vec<u8> = BookmarkGroupBook.encode(bookmarks)
+    let sub_vec: Vec<u8> = SubsetStore.encode(subsets)
+    let inv_vec: Vec<u8> = encode_saves_jeisav01(inv_saves)
+    let bm_raw: [u8] = bm_vec.view_of()
+    let sub_raw: [u8] = sub_vec.view_of()
+    let inv_raw: [u8] = inv_vec.view_of()
+
+    let total: u64 = JTS_PROFILE_HDR_BYTES + bm_raw.len() + sub_raw.len() + inv_raw.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    buf.push_bytes(JEI_PROFILE_MAGIC)
+    buf.push_u16_le(0u16)
+    buf.push_u32_le(JTS_PROFILE_SECTIONS)
+    buf.push_u32_le(bm_raw.len().to_u32())
+    buf.push_u32_le(sub_raw.len().to_u32())
+    buf.push_u32_le(inv_raw.len().to_u32())
+    if bm_raw.len() > 0u64 {
+        buf.push_bytes(bm_raw)
+    }
+    if sub_raw.len() > 0u64 {
+        buf.push_bytes(sub_raw)
+    }
+    if inv_raw.len() > 0u64 {
+        buf.push_bytes(inv_raw)
+    }
+    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    save.encode_blob(
+        JEI_PROFILE_SCHEMA_HASH,
+        JEI_PROFILE_SCHEMA_VERSION,
+        payload.view_of(),
+        true,
+    )
+}
+
+/// Encodes `profile` into a single authenticated `JEIP01` (`MSAV1`) blob.
+pub fn JeiProfile.encode(profile: JeiProfile) -> Vec<u8> {
+    encode_jei_profile(profile.bookmarks, profile.subsets, profile.inv_saves)
+}
+
+/// Validates and returns the outer `MSAV1` header of a `JEIP01` profile blob without allocating.
+pub fn inspect_jei_profile(raw: [u8]) -> save.BlobFrame fails { save.SaveError } {
+    save.inspect_blob(raw)?
+}
+
+priv fn jts_has_profile_magic(data: [u8]) -> bool {
+    data.len() >= 6u64
+        && data[0u64] == JEI_PROFILE_MAGIC[0u64]
+        && data[1u64] == JEI_PROFILE_MAGIC[1u64]
+        && data[2u64] == JEI_PROFILE_MAGIC[2u64]
+        && data[3u64] == JEI_PROFILE_MAGIC[3u64]
+        && data[4u64] == JEI_PROFILE_MAGIC[4u64]
+        && data[5u64] == JEI_PROFILE_MAGIC[5u64]
+}
+
+/// Decodes and verifies a unified `JEIP01` (`MSAV1`) profile blob.
+///
+/// Rejects tampered frames, wrong schema/version/magic, non-zero reserved flags, wrong
+/// section count, oversized or mismatched section lengths, trailing bytes, and any corrupt
+/// or cross-swapped inner `JEIBMK02`, `JEICFG01`, or `JEISAV01` blob.
+pub fn decode_jei_profile(raw: [u8]) -> JeiProfile fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, MAX_JEI_PROFILE_BLOB_BYTES)?
+    if blob.schema_hash != JEI_PROFILE_SCHEMA_HASH {
+        fail save.SaveError.BadHeader
+    }
+    if blob.schema_version != JEI_PROFILE_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let data: [u8] = blob.payload.view_of()
+    let total: u64 = data.len()
+    if total < JTS_PROFILE_HDR_BYTES {
+        fail save.SaveError.Truncated
+    }
+    if !jts_has_profile_magic(data) {
+        fail save.SaveError.BadMagic
+    }
+    if std.bytes.load_u16_le(data, 6u64) != 0u16 {
+        fail save.SaveError.BadHeader
+    }
+    if std.bytes.load_u32_le(data, 8u64) != JTS_PROFILE_SECTIONS {
+        fail save.SaveError.BadHeader
+    }
+    let bm_len: u64 = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let sub_len: u64 = std.bytes.load_u32_le(data, 16u64).to_u64()
+    let inv_len: u64 = std.bytes.load_u32_le(data, 20u64).to_u64()
+
+    let max_bm: u64 = MAX_BOOKMARK_V2_BLOB_BYTES.to_u64() + save.BLOB_HEADER_BYTES
+    let max_sub: u64 = MAX_SUBSET_CFG_BLOB_BYTES.to_u64() + save.BLOB_HEADER_BYTES
+    let max_inv: u64 = MAX_INV_SAVE_BLOB_BYTES.to_u64() + save.BLOB_HEADER_BYTES
+    if bm_len > max_bm || sub_len > max_sub || inv_len > max_inv {
+        fail save.SaveError.TooLarge
+    }
+
+    let body_len: u64 = total - JTS_PROFILE_HDR_BYTES
+    let sum_len: u64 = bm_len + sub_len + inv_len
+    if sum_len > body_len {
+        fail save.SaveError.Truncated
+    }
+    if sum_len < body_len {
+        fail save.SaveError.BadHeader
+    }
+
+    let off_bm: u64 = JTS_PROFILE_HDR_BYTES
+    let off_sub: u64 = off_bm + bm_len
+    let off_inv: u64 = off_sub + sub_len
+    let bookmarks: BookmarkGroupBook = BookmarkGroupBook.decode(data[off_bm..off_sub])?
+    let subsets: SubsetStore = SubsetStore.decode(data[off_sub..off_inv])?
+    let inv_saves: InvSaveBank = decode_saves_jeisav01(data[off_inv..total])?
+    JeiProfile {
+        bookmarks: move bookmarks
+        subsets: move subsets
+        inv_saves: move inv_saves
+    }
+}

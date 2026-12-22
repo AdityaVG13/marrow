@@ -1,0 +1,2065 @@
+namespace mekanism
+
+// Unified Mekanism save/load (`MKSV1`) and C2S/S2C wire sync codecs.
+//
+// Outer save persistence wraps the canonical `MKSV1` payload inside `save.encode_blob`
+// (`MSAV1`, optional raw DEFLATE, header CRC-32, and constant-time BLAKE3-256 digest),
+// reusing each subsystem's existing authenticated blob codec.
+//
+// Wire codecs use `std.bytes.Bytes` and `wire` little-endian helpers because
+// `mods/mekanism/package.blood` depends on `save` and `wire` (not `net`).
+// All private items use the `msn_` / `MSN_` prefix to avoid collisions in `namespace mekanism`.
+
+// ---------------------------------------------------------------------------
+// Public constants
+// ---------------------------------------------------------------------------
+
+/// 64-bit `save.BlobFrame` schema fingerprint for unified Mekanism saves (`"MKSV1\0\0\0"`).
+pub const MEK_SAVE_SCHEMA_HASH: u64 = 0x4D4B_5356_3100_0000u64
+
+/// Schema version embedded in both the outer `save.BlobFrame` and inner `MKSV1` headers.
+pub const MEK_SAVE_SCHEMA_VERSION: u32 = 1u32
+
+/// Maximum uncompressed `MKSV1` save payload accepted during decode (`64 MiB`).
+pub const MEK_SAVE_MAX_RAW_BYTES: u32 = 67_108_864u32
+
+/// Maximum list entry count accepted for variable-length save sections.
+pub const MEK_SAVE_MAX_LIST_LEN: u32 = 65_536u32
+
+/// Protocol version byte shared by `MekC2sPacket` and `MekS2cSync` wire frames.
+pub const MEK_WIRE_VERSION: u8 = 1u8
+
+/// Maximum encoded byte length of any `MekC2sPacket` frame.
+pub const MEK_C2S_MAX_BYTES: u64 = 22u64
+
+/// Exact encoded byte length of a `MekS2cSync` status snapshot frame.
+pub const MEK_S2C_SYNC_BYTES: u64 = 96u64
+
+/// `MekS2cSync.flags` bit 0: display reactor temperatures in Celsius.
+pub const MEK_S2C_FLAG_TEMP_CELSIUS: u8 = 1u8 << 0u8
+
+/// `MekS2cSync.flags` bit 1: dark-slate GUI theme enabled.
+pub const MEK_S2C_FLAG_DARK: u8 = 1u8 << 1u8
+
+/// `MekS2cSync.flags` bit 2: selected fission reactor is active.
+pub const MEK_S2C_FLAG_FISSION_ACTIVE: u8 = 1u8 << 2u8
+
+/// `MekS2cSync.flags` bit 3: selected fission reactor SCRAM latch is tripped.
+pub const MEK_S2C_FLAG_FISSION_SCRAM: u8 = 1u8 << 3u8
+
+/// `MekS2cSync.flags` bit 4: selected fusion reactor plasma is ignited.
+pub const MEK_S2C_FLAG_FUSION_IGNITED: u8 = 1u8 << 4u8
+
+/// `MekS2cSync.flags` bit 5: selected Digital Miner is running.
+pub const MEK_S2C_FLAG_MINER_RUNNING: u8 = 1u8 << 5u8
+
+/// `MekS2cSync.flags` bit 6: selected factory has auto-sort enabled.
+pub const MEK_S2C_FLAG_FACTORY_AUTO_SORT: u8 = 1u8 << 6u8
+
+// ---------------------------------------------------------------------------
+// Private framing constants
+// ---------------------------------------------------------------------------
+
+priv const MSN_MAGIC_M: u8 = 0x4Du8
+priv const MSN_MAGIC_K: u8 = 0x4Bu8
+priv const MSN_MAGIC_S: u8 = 0x53u8
+priv const MSN_MAGIC_V: u8 = 0x56u8
+priv const MSN_MAGIC_1: u8 = 0x31u8
+priv const MSN_MAGIC_C: u8 = 0x43u8
+
+priv const MSN_SAVE_HEADER_BYTES: u64 = 64u64
+priv const MSN_SAVE_SUB_MAX_BYTES: u32 = 33_554_432u32
+priv const MSN_SAVE_DISK_MAX_BYTES: u32 = 4_194_304u32
+priv const MSN_MAX_LABEL_BYTES: u32 = 4_096u32
+priv const MSN_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+priv const MSN_INDEX_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv const MSN_SF_TEMP_CELSIUS: u8 = 1u8 << 0u8
+priv const MSN_SF_DARK: u8 = 1u8 << 1u8
+priv const MSN_SF_SIDE_OPEN: u8 = 1u8 << 2u8
+priv const MSN_SF_UPG_OPEN: u8 = 1u8 << 3u8
+priv const MSN_SF_QIO_DESC: u8 = 1u8 << 4u8
+priv const MSN_SF_ENV_DAY: u8 = 1u8 << 5u8
+priv const MSN_SF_ENV_SKY: u8 = 1u8 << 6u8
+priv const MSN_SF_VALID_MASK: u8 = 0x7Fu8
+
+priv const MSN_S2C_FLAGS_MASK: u8 = 0x7Fu8
+
+priv const MSN_TX_NODE_NONE: u32 = 0xFFFF_FFFFu32
+priv const MSN_TX_HEADER_BYTES: u64 = 16u64
+priv const MSN_TX_CHUNK_REC_BYTES: u64 = 12u64
+priv const MSN_TX_NODE_REC_BYTES: u64 = 36u64
+
+priv const MSN_C2S_HEADER_BYTES: u64 = 8u64
+priv const MSN_OP_SET_FISSION_BURN: u8 = 1u8
+priv const MSN_OP_FISSION_SCRAM: u8 = 2u8
+priv const MSN_OP_SET_FUSION_INJ: u8 = 3u8
+priv const MSN_OP_SET_MINER_CFG: u8 = 4u8
+priv const MSN_OP_SET_QIO_FREQ: u8 = 5u8
+priv const MSN_OP_CYCLE_REDSTONE: u8 = 6u8
+priv const MSN_OP_TOGGLE_SIDE: u8 = 7u8
+priv const MSN_OP_TOGGLE_AUTO_SORT: u8 = 8u8
+
+priv const MSN_MINER_SILK: u8 = 1u8 << 0u8
+priv const MSN_MINER_INVERSE: u8 = 1u8 << 1u8
+priv const MSN_MINER_AUTO_PULL: u8 = 1u8 << 2u8
+priv const MSN_MINER_AUTO_EJECT: u8 = 1u8 << 3u8
+priv const MSN_MINER_RUNNING: u8 = 1u8 << 4u8
+priv const MSN_MINER_FLAGS_MASK: u8 = 0x1Fu8
+
+priv const MSN_FACE_COUNT: u8 = 6u8
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Verified summary decoded from an authenticated `MKSV1` Mekanism save blob.
+@derive(Eq)
+pub struct MekSaveSummary {
+    /// Verified outer and inner `MKSV1` schema version.
+    pub schema_version: u32,
+    /// Saved monotonic simulation tick counter.
+    pub tick: u64,
+    /// Active Mekanism screen recorded at save time.
+    pub active_screen: MekActiveScreen,
+    /// Selected machine, multiblock, or miner index recorded at save time.
+    pub selected_id: u32,
+    /// `true` when reactor temperatures display in Celsius.
+    pub temp_celsius: bool,
+    /// `true` when the dark-slate `kit_vanilla` theme is active.
+    pub dark: bool,
+    /// Saved environmental snapshot (`is_day`, `sky_visible`, `rain_pct`, bounds, `world_tick`).
+    pub env: MekEnv,
+    /// Saved single-machine redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub machine_redstone_mode: u8,
+    /// Saved factory redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub factory_redstone_mode: u8,
+    /// Saved Industrial Turbine vent mode (`MEK_GUI_VENT_*`).
+    pub turbine_vent_mode: u8,
+    /// Saved Digital Miner redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub miner_redstone_mode: u8,
+    /// Saved zero-based active QIO frequency index.
+    pub qio_selected_freq: u32,
+    /// Saved QIO Dashboard sort column (`MEK_GUI_SORT_*`).
+    pub qio_sort_mode: u8,
+    /// `true` when the QIO Dashboard sorts entries descending.
+    pub qio_sort_desc: bool,
+    /// Verified machine/factory/generator count in `MekMachinePool`.
+    pub machine_count: u32,
+    /// Verified alive transmitter node count in `TransmitterGrid`.
+    pub transmitter_count: u32,
+    /// Verified in-flight packet count in `TransitRing`.
+    pub transit_count: u32,
+    /// Verified Dynamic Tank count.
+    pub tank_count: u32,
+    /// Verified Thermoelectric Boiler count.
+    pub boiler_count: u32,
+    /// Verified Industrial Turbine count.
+    pub turbine_count: u32,
+    /// Verified Fission Reactor count.
+    pub fission_count: u32,
+    /// Verified Thermal Evaporation Tower count.
+    pub evap_count: u32,
+    /// Verified Fusion Reactor count.
+    pub fusion_count: u32,
+    /// Verified Supercritical Phase Shifter count.
+    pub sps_count: u32,
+    /// Verified Induction Matrix count.
+    pub matrix_count: u32,
+    /// Verified Radioactive Waste Barrel count.
+    pub barrel_count: u32,
+    /// Verified Digital Miner count.
+    pub miner_count: u32,
+    /// Verified QIO frequency count.
+    pub qio_freq_count: u32,
+    /// Verified QIO Drive Array count.
+    pub qio_array_count: u32,
+    /// Verified Formulaic Assemblicator count.
+    pub assemblicator_count: u32,
+    /// Verified Robit entity count.
+    pub robit_count: u32,
+    /// Verified Teleporter pad count.
+    pub teleporter_count: u32,
+    /// Verified irradiated chunk entry count.
+    pub rad_chunk_count: u32,
+    /// Verified irradiated entity entry count.
+    pub rad_entity_count: u32,
+    /// Verified BLAKE3-256 digest from the outer `MSAV1` blob header.
+    pub blake3: [u8; 32],
+    /// Exact uncompressed `MKSV1` payload length in bytes.
+    pub raw_payload_bytes: u32,
+}
+
+/// Target controller whose redstone mode is cycled by `MekC2sPacket.CycleRedstone`.
+@derive(Copy, Eq)
+pub enum MekRedstoneTarget {
+    /// Single-block machine redstone control mode.
+    Machine,
+    /// Multi-lane factory redstone control mode.
+    Factory,
+    /// Digital Miner redstone control mode.
+    Miner,
+}
+
+/// Client-to-server Mekanism control packet carrying an anti-dupe `screen_rev`.
+@derive(Copy, Eq)
+pub enum MekC2sPacket {
+    /// Updates a fission reactor's target burn rate (clamped to `[0, max_burn_rate]` droplets/tick).
+    SetFissionBurnRate {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based index inside `MekModState.multiblocks.fissions`.
+        reactor_idx: u32,
+        /// Requested burn rate in canonical droplets/tick (`81 droplets = 1 mB`).
+        burn_rate_droplets: i64,
+    },
+    /// Trips SCRAM (`scram == true`) or clears SCRAM and activates (`scram == false`) a fission reactor.
+    FissionScram {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based index inside `MekModState.multiblocks.fissions`.
+        reactor_idx: u32,
+        /// `true` to trip emergency SCRAM; `false` to reset SCRAM and attempt activation.
+        scram: bool,
+    },
+    /// Updates a fusion reactor's fuel injection rate (clamped to `0..=98` and rounded down to even).
+    SetFusionInjection {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based index inside `MekModState.multiblocks.fusions`.
+        reactor_idx: u32,
+        /// Requested injection rate in `mB/t`.
+        injection_rate: u8,
+    },
+    /// Updates a Digital Miner's configuration (`radius` clamped to `1..=32`; `min_y > max_y` rejected).
+    SetMinerConfig {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based index inside `MekModState.miners`.
+        miner_idx: u32,
+        /// Requested horizontal mining radius in blocks (clamped to `1..=32`).
+        radius: u8,
+        /// Inclusive lower Y mining elevation.
+        min_y: i16,
+        /// Inclusive upper Y mining elevation (must be `>= min_y`).
+        max_y: i16,
+        /// `true` to enable Silk Touch extraction.
+        silk_touch: bool,
+        /// `true` to invert the filter state list.
+        inverse_mode: bool,
+        /// `true` to auto-pull replacement blocks from adjacent storage.
+        auto_pull: bool,
+        /// `true` to auto-eject mined items into adjacent storage.
+        auto_eject: bool,
+        /// `true` to run the miner; `false` to stop it.
+        running: bool,
+        /// Block state ID used to replace mined blocks (`0` disables replacement).
+        replace_state: u32,
+    },
+    /// Selects an existing QIO frequency index and closes the frequency dropdown popover.
+    SetQioFreq {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based index inside `MekModState.qio.keys`.
+        freq_idx: u32,
+    },
+    /// Advances the selected controller's redstone mode modulo `kit_vanilla.REDSTONE_MODE_COUNT`.
+    CycleRedstone {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Controller family whose redstone mode should cycle.
+        target: MekRedstoneTarget,
+    },
+    /// Cycles `face` (`0..=5`) of a machine's packed `side_cfg` to the next `SideMode`.
+    ToggleSideConfig {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based row index inside `MekModState.machines`.
+        machine_idx: u32,
+        /// Cardinal face index (`0..=5`; values `>= 6` are rejected).
+        face: u8,
+    },
+    /// Toggles `auto_sort` on a factory row (non-factory rows are rejected).
+    ToggleAutoSort {
+        /// Anti-dupe screen revision that must match the server's expected revision.
+        screen_rev: u32,
+        /// Zero-based row index inside `MekModState.machines` (must have `is_factory == true`).
+        machine_idx: u32,
+    },
+}
+
+/// Compact 96-byte server-to-client Mekanism telemetry and screen state snapshot.
+@derive(Eq)
+pub struct MekS2cSync {
+    /// Server simulation tick at snapshot emission.
+    pub tick: u64,
+    /// Current authoritative screen revision echoed to clients.
+    pub screen_rev: u32,
+    /// Active Mekanism screen rendered by the client.
+    pub active_screen: MekActiveScreen,
+    /// Selected machine, multiblock, or miner index.
+    pub selected_id: u32,
+    /// Packed boolean telemetry flags (`MEK_S2C_FLAG_*`).
+    pub flags: u8,
+    /// Single-machine redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub machine_redstone_mode: u8,
+    /// Factory redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub factory_redstone_mode: u8,
+    /// Industrial Turbine vent mode (`MEK_GUI_VENT_*`).
+    pub turbine_vent_mode: u8,
+    /// Digital Miner redstone control mode (`kit_vanilla.REDSTONE_*`).
+    pub miner_redstone_mode: u8,
+    /// Active QIO frequency index.
+    pub qio_selected_freq: u32,
+    /// Packed 6-face `side_cfg` of the selected machine (`0` if none).
+    pub machine_side_cfg: u32,
+    /// Target burn rate of the selected fission reactor in droplets/tick (`0` if none).
+    pub fission_burn_rate: i64,
+    /// Core temperature of the selected fission reactor in milli-Kelvin (`0` if none).
+    pub fission_temp_mk: i64,
+    /// Structural damage of the selected fission reactor in basis points (`0` if none).
+    pub fission_damage_bps: i64,
+    /// Injection rate of the selected fusion reactor in `mB/t` (`0` if none).
+    pub fusion_injection_rate: u8,
+    /// Plasma temperature of the selected fusion reactor in milli-Kelvin (`0` if none).
+    pub fusion_plasma_temp_mk: i64,
+    /// Rotor speed of the selected Industrial Turbine in RPM (`0` if none).
+    pub turbine_rpm: i64,
+    /// Energy output of the selected Industrial Turbine in `E/t` (`0` if none).
+    pub turbine_energy_per_tick: i64,
+    /// Configured horizontal radius of the selected Digital Miner (`0` if none).
+    pub miner_radius: u8,
+    /// Configured inclusive minimum Y of the selected Digital Miner (`0` if none).
+    pub miner_min_y: i16,
+    /// Configured inclusive maximum Y of the selected Digital Miner (`0` if none).
+    pub miner_max_y: i16,
+    /// Cumulative blocks mined by the selected Digital Miner (`0` if none).
+    pub miner_mined_count: u64,
+}
+
+priv struct msn_DecodedSave {
+    priv summary: MekSaveSummary,
+    priv machine_side_config_open: bool,
+    priv machine_upgrades_open: bool,
+    priv machines: MekMachinePool,
+    priv transmitters: TransmitterGrid,
+    priv transit: TransitRing,
+    priv multiblocks: MultiblockSnapshot,
+    priv qio: QioManager,
+    priv teleporters: TeleporterRegistry,
+    priv miners: Vec<MinerState>,
+    priv assemblicators: Vec<FormulaicAssemblicator>,
+    priv robits: Vec<RobitState>,
+    priv qio_arrays: Vec<QioDriveArray>,
+    priv radiation: thermo.RadiationField,
+    priv miner_filter_labels: Vec<str>,
+    priv qio_freq_names: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Channel hashes & revision helpers
+// ---------------------------------------------------------------------------
+
+/// Returns the canonical `xxh64` channel hash for Mekanism C2S control packets (`"mekanism:c2s"`).
+pub fn mek_c2s_channel_hash() -> u64 {
+    std.hash.xxh64("mekanism:c2s", 0u64)
+}
+
+/// Returns the canonical `xxh64` channel hash for Mekanism S2C sync snapshots (`"mekanism:s2c"`).
+pub fn mek_s2c_channel_hash() -> u64 {
+    std.hash.xxh64("mekanism:s2c", 0u64)
+}
+
+/// Advances a screen revision counter monotonically, wrapping from `std.u32.MAX` to `1` (never `0`).
+pub fn next_mek_screen_rev(rev: u32) -> u32 {
+    if rev == std.u32.MAX { 1u32 } else { rev + 1u32 }
+}
+
+/// Returns the anti-dupe `screen_rev` carried by `pkt`.
+pub fn MekC2sPacket.screen_rev(pkt: MekC2sPacket) -> u32 {
+    match pkt {
+        .SetFissionBurnRate { screen_rev, .. } => screen_rev,
+        .FissionScram { screen_rev, .. } => screen_rev,
+        .SetFusionInjection { screen_rev, .. } => screen_rev,
+        .SetMinerConfig { screen_rev, .. } => screen_rev,
+        .SetQioFreq { screen_rev, .. } => screen_rev,
+        .CycleRedstone { screen_rev, .. } => screen_rev,
+        .ToggleSideConfig { screen_rev, .. } => screen_rev,
+        .ToggleAutoSort { screen_rev, .. } => screen_rev,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private enum & byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn msn_screen_to_u8(scr: MekActiveScreen) -> u8 {
+    match scr {
+        .None => 0u8,
+        .Machine => 1u8,
+        .Factory => 2u8,
+        .Fission => 3u8,
+        .Turbine => 4u8,
+        .Fusion => 5u8,
+        .Miner => 6u8,
+        .Qio => 7u8,
+    }
+}
+
+priv fn msn_screen_from_u8(raw: u8) -> Option<MekActiveScreen> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Machine),
+        2u8 => .Some(.Factory),
+        3u8 => .Some(.Fission),
+        4u8 => .Some(.Turbine),
+        5u8 => .Some(.Fusion),
+        6u8 => .Some(.Miner),
+        7u8 => .Some(.Qio),
+        _ => .None,
+    }
+}
+
+priv fn msn_redstone_target_to_u8(t: MekRedstoneTarget) -> u8 {
+    match t {
+        .Machine => 0u8,
+        .Factory => 1u8,
+        .Miner => 2u8,
+    }
+}
+
+priv fn msn_redstone_target_from_u8(raw: u8) -> Option<MekRedstoneTarget> {
+    match raw {
+        0u8 => .Some(.Machine),
+        1u8 => .Some(.Factory),
+        2u8 => .Some(.Miner),
+        _ => .None,
+    }
+}
+
+priv fn msn_next_side_mode(mode: SideMode) -> SideMode {
+    match mode {
+        .None => .Input,
+        .Input => .Output,
+        .Output => .InputOutput,
+        .InputOutput => .Energy,
+        .Energy => .Extra,
+        .Extra => .None,
+    }
+}
+
+priv fn msn_norm_mode(v: u8, limit: u8) -> u8 {
+    if v < limit { v } else { 0u8 }
+}
+
+priv fn msn_clamp_u8(v: u8, lo: u8, hi: u8) -> u8 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn msn_cycle_redstone(cur: u8) -> u8 {
+    if cur < kit_vanilla.REDSTONE_MODE_COUNT - 1u8 {
+        cur + 1u8
+    } else {
+        0u8
+    }
+}
+
+priv fn msn_save_err_str(err: save.SaveError) -> str {
+    match err {
+        .Truncated => "truncated blob",
+        .BadMagic => "bad magic",
+        .BadChecksum => "bad checksum",
+        .TooLarge => "blob too large",
+        .CorruptStream => "corrupt stream",
+        .UnsupportedVersion => "unsupported version",
+        .BadHeader => "bad header",
+        .DuplicateKey => "duplicate key",
+    }
+}
+
+priv fn msn_expect_len_u32(n: u64) -> u32 {
+    assert n <= MSN_U32_MAX_U64
+    n.to_u32()
+}
+
+priv fn msn_fail_encode_blob(err: save.SaveError) -> Vec<u8> {
+    assert err != err
+    Vec.new<u8>()
+}
+
+priv fn msn_push_blob(mut out: std.bytes.Bytes, data: [u8]) {
+    let n: u32 = msn_expect_len_u32(data.len())
+    out.push_u32_le(n)
+    if data.len() > 0u64 {
+        out.push_bytes(data)
+    }
+}
+
+priv fn msn_has_bytes(buf: [u8], pos: u64, n: u64) -> bool {
+    pos <= buf.len() && buf.len() - pos >= n
+}
+
+priv fn msn_read_u8(buf: [u8], mut pos: u64) -> Result<u8, str> {
+    if !msn_has_bytes(buf, pos, 1u64) {
+        return .Err("truncated payload")
+    }
+    let v: u8 = buf[pos]
+    pos += 1u64
+    .Ok(v)
+}
+
+priv fn msn_read_bool(buf: [u8], mut pos: u64) -> Result<bool, str> {
+    let b: u8 = match msn_read_u8(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if b == 0u8 {
+        .Ok(false)
+    } else if b == 1u8 {
+        .Ok(true)
+    } else {
+        .Err("invalid bool byte")
+    }
+}
+
+priv fn msn_read_u32(buf: [u8], mut pos: u64) -> Result<u32, str> {
+    if !msn_has_bytes(buf, pos, 4u64) {
+        return .Err("truncated payload")
+    }
+    let v: u32 = wire.get_u32_le(buf, pos)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn msn_read_i32(buf: [u8], mut pos: u64) -> Result<i32, str> {
+    if !msn_has_bytes(buf, pos, 4u64) {
+        return .Err("truncated payload")
+    }
+    let v: i32 = wire.get_i32_le(buf, pos)
+    pos += 4u64
+    .Ok(v)
+}
+
+priv fn msn_read_u64(buf: [u8], mut pos: u64) -> Result<u64, str> {
+    if !msn_has_bytes(buf, pos, 8u64) {
+        return .Err("truncated payload")
+    }
+    let v: u64 = wire.get_u64_le(buf, pos)
+    pos += 8u64
+    .Ok(v)
+}
+
+priv fn msn_read_i64(buf: [u8], mut pos: u64) -> Result<i64, str> {
+    if !msn_has_bytes(buf, pos, 8u64) {
+        return .Err("truncated payload")
+    }
+    let v: i64 = wire.get_i64_le(buf, pos)
+    pos += 8u64
+    .Ok(v)
+}
+
+priv fn msn_read_slice_bounds(buf: [u8], mut pos: u64, max_len: u32) -> Result<(u64, u64), str> {
+    let n: u32 = match msn_read_u32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if n > max_len {
+        return .Err("section too large")
+    }
+    let nu: u64 = n.to_u64()
+    if !msn_has_bytes(buf, pos, nu) {
+        return .Err("truncated section")
+    }
+    let start: u64 = pos
+    pos += nu
+    .Ok((start, start + nu))
+}
+
+priv fn msn_read_count(buf: [u8], mut pos: u64, max_count: u32) -> Result<u32, str> {
+    let n: u32 = match msn_read_u32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if n > max_count {
+        return .Err("list too large")
+    }
+    .Ok(n)
+}
+
+priv fn msn_select_idx(len: u64, selected_id: u32) -> u64 {
+    if len == 0u64 {
+        return MSN_INDEX_NONE
+    }
+    let idx: u64 = selected_id.to_u64()
+    if idx < len { idx } else { 0u64 }
+}
+
+priv fn msn_find_machine_idx(pool: MekMachinePool, selected_id: u32, want_factory: bool) -> u64 {
+    let n: u64 = pool.kind.len()
+    if n == 0u64 {
+        return MSN_INDEX_NONE
+    }
+    let sel: u64 = selected_id.to_u64()
+    if sel < n && pool.is_factory[sel] == want_factory {
+        return sel
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if pool.is_factory[i] == want_factory {
+            return i
+        }
+        i += 1u64
+    }
+    MSN_INDEX_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Read-only TransmitterGrid encoder matching `decode_transmitters` wire format
+// ---------------------------------------------------------------------------
+
+priv fn msn_distribute_proportional(
+    total_amount: i64,
+    caps: [i64],
+    total_cap: i64,
+    mut shares: Vec<i64>,
+) {
+    shares.clear()
+    let n: u64 = caps.len()
+    if n == 0u64 || total_amount <= 0i64 || total_cap <= 0i64 {
+        let z: u64 = 0u64
+        while z < n {
+            shares.push(0i64)
+            z += 1u64
+        }
+        return
+    }
+    if total_amount >= total_cap {
+        let i: u64 = 0u64
+        while i < n {
+            shares.push(caps[i])
+            i += 1u64
+        }
+        return
+    }
+    let distributed: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let s: i64 = thermo.mul_div_i64(total_amount, caps[i], total_cap)
+        shares.push(s)
+        distributed += s
+        i += 1u64
+    }
+    let leftover: i64 = total_amount - distributed
+    let k: u64 = 0u64
+    while k < n && leftover > 0i64 {
+        let room: i64 = caps[k] - shares[k]
+        if room > 0i64 {
+            let add: i64 = if leftover < room { leftover } else { room }
+            shares[k] += add
+            leftover -= add
+        }
+        k += 1u64
+    }
+}
+
+priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
+    let slots: u64 = grid.gm.node_alive.len()
+    let comp_count: u64 = grid.clusters.len()
+    let comp_id_len: u64 = grid.gm.csr.comp_id.len()
+
+    let node_out_amt: Vec<i64> = Vec.filled<i64>(slots, 0i64)
+    let node_out_key: Vec<u64> = Vec.filled<u64>(slots, 0u64)
+
+    let c_head: Vec<u32> = Vec.filled<u32>(comp_count, MSN_TX_NODE_NONE)
+    let c_next: Vec<u32> = Vec.filled<u32>(slots, MSN_TX_NODE_NONE)
+    let ru: u64 = slots
+    while ru > 0u64 {
+        ru -= 1u64
+        if grid.gm.node_alive[ru] != 0u8 {
+            let placed_in_cluster: bool = false
+            if grid.gm.node_loaded[ru] != 0u8 && ru < comp_id_len {
+                let cid: u32 = grid.gm.csr.comp_id[ru]
+                if cid != graph.COMP_NONE && cid.to_u64() < comp_count {
+                    c_next[ru] = c_head[cid.to_u64()]
+                    c_head[cid.to_u64()] = ru.to_u32()
+                    placed_in_cluster = true
+                }
+            }
+            if !placed_in_cluster {
+                let parked: i64 = grid.node_parked_stored[ru]
+                if parked > 0i64 {
+                    node_out_amt[ru] = parked
+                    node_out_key[ru] = grid.node_parked_key[ru]
+                }
+            }
+        }
+    }
+
+    let nodes_tmp: Vec<u32> = Vec.new<u32>()
+    let caps_tmp: Vec<i64> = Vec.new<i64>()
+    let shares_tmp: Vec<i64> = Vec.new<i64>()
+    let ci: u64 = 0u64
+    while ci < comp_count {
+        let cb: ClusterBuffer = grid.clusters[ci]
+        if cb.stored > 0i64 {
+            nodes_tmp.clear()
+            caps_tmp.clear()
+            let eff_cap: i64 = 0i64
+            let cur: u32 = c_head[ci]
+            while cur != MSN_TX_NODE_NONE {
+                let cu: u64 = cur.to_u64()
+                let cap: i64 = grid.node_cap[cu]
+                nodes_tmp.push(cur)
+                caps_tmp.push(cap)
+                if cap > 0i64 {
+                    eff_cap = thermo.sat_add_i64(eff_cap, cap)
+                }
+                cur = c_next[cu]
+            }
+            let denom: i64 = if eff_cap > 0i64 { eff_cap } else { cb.total_cap }
+            msn_distribute_proportional(cb.stored, caps_tmp.view_of(), denom, mut shares_tmp)
+            let j: u64 = 0u64
+            while j < nodes_tmp.len() {
+                let nu: u64 = nodes_tmp[j].to_u64()
+                let s: i64 = shares_tmp[j]
+                node_out_amt[nu] = s
+                node_out_key[nu] = if s > 0i64 { cb.stored_key.bits } else { 0u64 }
+                j += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    let unloaded_cnt: u64 = grid.gm.unloaded_count.to_u64()
+    let alive_cnt: u64 = grid.gm.alive_count.to_u64()
+    let payload_len: u64 = MSN_TX_HEADER_BYTES
+        + unloaded_cnt * MSN_TX_CHUNK_REC_BYTES
+        + alive_cnt * MSN_TX_NODE_REC_BYTES
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    buf.push_u32_le(msn_expect_len_u32(alive_cnt))
+    buf.push_u32_le(msn_expect_len_u32(unloaded_cnt))
+    buf.push_u64_le(0u64)
+
+    let uc_cap: u64 = grid.gm.unloaded_occ.len()
+    let ui: u64 = 0u64
+    while ui < uc_cap {
+        if grid.gm.unloaded_occ[ui] != 0u8 {
+            buf.push_u32_le(grid.gm.unloaded_dim[ui].to_u32())
+            buf.push_u64_le(grid.gm.unloaded_chunk[ui])
+        }
+        ui += 1u64
+    }
+
+    let ni: u64 = 0u64
+    while ni < slots {
+        if grid.gm.node_alive[ni] != 0u8 {
+            buf.push_u32_le(grid.gm.node_dim[ni].to_u32())
+            buf.push_u64_le(grid.gm.node_pos[ni])
+            buf.push_byte(grid.node_kind[ni])
+            buf.push_byte(grid.node_tier[ni])
+            buf.push_byte(grid.node_flags[ni])
+            buf.push_byte(grid.node_color[ni])
+            buf.push_u16_le(grid.node_face_modes[ni])
+            buf.push_u16_le(0u16)
+            buf.push_u64_le(node_out_key[ni])
+            buf.push_u64_le(node_out_amt[ni].to_u64())
+        }
+        ni += 1u64
+    }
+
+    save.encode_blob(TX_SCHEMA_HASH, TX_SCHEMA_VERSION, buf.view_of(), false)
+}
+
+// ---------------------------------------------------------------------------
+// QIO drive array & label helpers
+// ---------------------------------------------------------------------------
+
+priv fn msn_encode_qio_array(mut out: std.bytes.Bytes, arr: QioDriveArray) {
+    out.push_u32_le(arr.array_id)
+    out.push_u32_le(arr.dim.to_u32())
+    out.push_u32_le(arr.x.to_u32())
+    out.push_u32_le(arr.y.to_u32())
+    out.push_u32_le(arr.z.to_u32())
+    out.push_u32_le(arr.priority.to_u32())
+    match arr.freq {
+        .Some(fk) => {
+            let ck: QioFreqKey = QioFreqKey.canonical(fk)
+            out.push_byte(1u8)
+            out.push_u64_le(ck.name_hash)
+            out.push_u64_le(ck.owner_hi)
+            out.push_u64_le(ck.owner_lo)
+            out.push_byte(if ck.is_public { 1u8 } else { 0u8 })
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+    let s: u64 = 0u64
+    while s < QIO_DRIVE_SLOTS {
+        if arr.slot_occupied[s] {
+            out.push_byte(1u8)
+            out.push_byte(QioDriveTier.to_u8(arr.slot_tier[s]))
+            out.push_u64_le(arr.slot_uuid_hi[s])
+            out.push_u64_le(arr.slot_uuid_lo[s])
+        } else {
+            out.push_byte(0u8)
+        }
+        s += 1u64
+    }
+    let off_n: u64 = arr.offline_disks.len()
+    out.push_u32_le(msn_expect_len_u32(off_n))
+    let di: u64 = 0u64
+    while di < off_n {
+        let disk_raw: Vec<u8> = qio_encode_drive(arr.offline_disks[di])
+        msn_push_blob(mut out, disk_raw.view_of())
+        di += 1u64
+    }
+}
+
+priv fn msn_decode_qio_array(buf: [u8], mut pos: u64) -> Result<QioDriveArray, str> {
+    let array_id: u32 = match msn_read_u32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let dim: i32 = match msn_read_i32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let x: i32 = match msn_read_i32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let y: i32 = match msn_read_i32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let z: i32 = match msn_read_i32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let priority: i32 = match msn_read_i32(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let arr: QioDriveArray = QioDriveArray.new(array_id, dim, x, y, z)
+    arr.priority = priority
+    let has_freq: bool = match msn_read_bool(buf, mut pos) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if has_freq {
+        let nh: u64 = match msn_read_u64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let oh: u64 = match msn_read_u64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let ol: u64 = match msn_read_u64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let is_pub: bool = match msn_read_bool(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        if is_pub && (oh != 0u64 || ol != 0u64) {
+            return .Err("non-canonical freq")
+        }
+        arr.freq = if is_pub {
+            .Some(QioFreqKey.public(nh))
+        } else {
+            .Some(QioFreqKey.private(nh, oh, ol))
+        }
+    }
+    let s: u64 = 0u64
+    while s < QIO_DRIVE_SLOTS {
+        let occ: bool = match msn_read_bool(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        if occ {
+            let raw_tier: u8 = match msn_read_u8(buf, mut pos) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let .Some(tier) = QioDriveTier.from_u8(raw_tier) else {
+                return .Err("invalid drive tier")
+            }
+            let uhi: u64 = match msn_read_u64(buf, mut pos) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            let ulo: u64 = match msn_read_u64(buf, mut pos) {
+                .Ok { value } => value,
+                .Err { error } => return .Err(error),
+            }
+            arr.slot_occupied[s] = true
+            arr.slot_tier[s] = tier
+            arr.slot_uuid_hi[s] = uhi
+            arr.slot_uuid_lo[s] = ulo
+        }
+        s += 1u64
+    }
+    let off_n: u32 = match msn_read_count(buf, mut pos, QIO_DRIVE_SLOTS.to_u32()) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    if has_freq && off_n > 0u32 {
+        return .Err("bound offline disks")
+    }
+    let di: u32 = 0u32
+    while di < off_n {
+        let (ds, de): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_DISK_MAX_BYTES) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let disk_res: Result<storage.StorageDisk, save.SaveError> =
+            try qio_decode_drive(buf[ds..de], MSN_SAVE_DISK_MAX_BYTES)
+        let disk: storage.StorageDisk = match disk_res {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(msn_save_err_str(error)),
+        }
+        arr.offline_disks.push(move disk)
+        di += 1u32
+    }
+    .Ok(move arr)
+}
+
+priv fn msn_encode_labels(mut out: std.bytes.Bytes, labels: [str]) {
+    let n: u64 = labels.len()
+    out.push_u32_le(msn_expect_len_u32(n))
+    let i: u64 = 0u64
+    while i < n {
+        let raw: [u8] = labels[i]
+        let rlen: u64 = raw.len()
+        let capped: u64 = if rlen > MSN_MAX_LABEL_BYTES.to_u64() {
+            let cut: u64 = MSN_MAX_LABEL_BYTES.to_u64()
+            while cut > 0u64 && (raw[cut] & 0xC0u8) == 0x80u8 {
+                cut -= 1u64
+            }
+            cut
+        } else {
+            rlen
+        }
+        out.push_u32_le(capped.to_u32())
+        if capped > 0u64 {
+            out.push_bytes(raw[0u64..capped])
+        }
+        i += 1u64
+    }
+}
+
+priv fn msn_decode_labels(buf: [u8], mut pos: u64) -> Result<Vec<str>, str> {
+    let n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(n.to_u64())
+    let i: u32 = 0u32
+    while i < n {
+        let (s0, s1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_MAX_LABEL_BYTES) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let s: str = std.bytes.to_str(buf[s0..s1]) catch {
+            std.Malformed { .. } => return .Err("invalid utf8"),
+        }
+        out.push(move s)
+        i += 1u32
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Unified `MKSV1` save / load codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes `st` into a BLAKE3-authenticated `save.BlobFrame` (`MKSV1`, schema v1).
+///
+/// Reuses existing subsystem blob encoders for machines, transit ring, multiblocks, QIO,
+/// teleporters, miners, assemblicators, and robits, plus a read-only transmitter snapshot
+/// compatible with `decode_transmitters` (call `on_server_tick` or
+/// `TransmitterGrid.rebuild_if_dirty` beforehand if transmitters were just edited).
+/// Transient buffers (`transit_arrivals`, `qio_entry_scratch`) and static `recipes` are omitted.
+pub fn encode_mek_mod_save(st: MekModState) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
+    let flags: u8 = 0u8
+    if st.temp_celsius { flags = flags | MSN_SF_TEMP_CELSIUS }
+    if st.dark { flags = flags | MSN_SF_DARK }
+    if st.ui.machine_side_config_open { flags = flags | MSN_SF_SIDE_OPEN }
+    if st.ui.machine_upgrades_open { flags = flags | MSN_SF_UPG_OPEN }
+    if st.ui.qio_sort_desc { flags = flags | MSN_SF_QIO_DESC }
+    if st.env.is_day { flags = flags | MSN_SF_ENV_DAY }
+    if st.env.sky_visible { flags = flags | MSN_SF_ENV_SKY }
+
+    // Fixed 64-byte `MKSV1` inner header.
+    out.push_byte(MSN_MAGIC_M)
+    out.push_byte(MSN_MAGIC_K)
+    out.push_byte(MSN_MAGIC_S)
+    out.push_byte(MSN_MAGIC_V)
+    out.push_byte(MSN_MAGIC_1)
+    out.push_byte(msn_screen_to_u8(st.active_screen))
+    out.push_byte(flags)
+    out.push_byte(msn_clamp_u8(st.env.rain_pct, 0u8, 100u8))
+    out.push_u32_le(MEK_SAVE_SCHEMA_VERSION)
+    out.push_u32_le(st.selected_id)
+    out.push_u64_le(st.tick)
+    out.push_u32_le(st.env.dim_min_y.to_u32())
+    out.push_u32_le(st.env.dim_max_y.to_u32())
+    out.push_u64_le(st.env.world_tick)
+    out.push_byte(msn_norm_mode(st.ui.machine_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT))
+    out.push_byte(msn_norm_mode(st.ui.factory_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT))
+    out.push_byte(msn_norm_mode(st.ui.turbine_vent_mode, MEK_GUI_VENT_MODE_COUNT))
+    out.push_byte(msn_norm_mode(st.ui.miner_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT))
+    out.push_byte(msn_norm_mode(st.ui.qio_sort_mode, MEK_GUI_SORT_MODE_COUNT))
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(st.ui.qio_selected_freq)
+    out.push_u32_le(0u32)
+    out.push_u64_le(0u64)
+
+    // Singleton subsystem blobs.
+    let mach_blob: Vec<u8> = encode_machine_pool_blob(st.machines, false)
+    msn_push_blob(mut out, mach_blob.view_of())
+
+    let tx_blob: Vec<u8> = msn_encode_transmitters_ro(st.transmitters)
+    msn_push_blob(mut out, tx_blob.view_of())
+
+    let tr_blob: Vec<u8> = encode_transit_ring(st.transit)
+    msn_push_blob(mut out, tr_blob.view_of())
+
+    let mb_blob: Vec<u8> = encode_all_multiblocks(st.multiblocks, false)
+    msn_push_blob(mut out, mb_blob.view_of())
+
+    let qio_blob: Vec<u8> = QioManager.encode_blob(st.qio) catch { e => msn_fail_encode_blob(e) }
+    msn_push_blob(mut out, qio_blob.view_of())
+
+    let tp_blob: Vec<u8> = TeleporterRegistry.encode_blob(st.teleporters) catch { e => msn_fail_encode_blob(e) }
+    msn_push_blob(mut out, tp_blob.view_of())
+
+    // Per-instance subsystem lists.
+    let mn: u64 = st.miners.len()
+    out.push_u32_le(msn_expect_len_u32(mn))
+    let mi: u64 = 0u64
+    while mi < mn {
+        let mb: Vec<u8> = encode_miner_blob(st.miners[mi], false)
+        msn_push_blob(mut out, mb.view_of())
+        mi += 1u64
+    }
+
+    let an: u64 = st.assemblicators.len()
+    out.push_u32_le(msn_expect_len_u32(an))
+    let ai: u64 = 0u64
+    while ai < an {
+        let ab: Vec<u8> = FormulaicAssemblicator.encode_blob(st.assemblicators[ai], false)
+        msn_push_blob(mut out, ab.view_of())
+        ai += 1u64
+    }
+
+    let rn: u64 = st.robits.len()
+    out.push_u32_le(msn_expect_len_u32(rn))
+    let ri: u64 = 0u64
+    while ri < rn {
+        let rb: Vec<u8> = RobitState.encode_blob(st.robits[ri]) catch { e => msn_fail_encode_blob(e) }
+        msn_push_blob(mut out, rb.view_of())
+        ri += 1u64
+    }
+
+    let qan: u64 = st.qio_arrays.len()
+    out.push_u32_le(msn_expect_len_u32(qan))
+    let qi: u64 = 0u64
+    while qi < qan {
+        msn_encode_qio_array(mut out, st.qio_arrays[qi])
+        qi += 1u64
+    }
+
+    // Radiation field (chunks + entities).
+    let rcn: u64 = st.radiation.dim.len()
+    assert st.radiation.cx.len() == rcn
+        && st.radiation.cz.len() == rcn
+        && st.radiation.micro_sv_per_hr.len() == rcn
+    out.push_u32_le(msn_expect_len_u32(rcn))
+    let rci: u64 = 0u64
+    while rci < rcn {
+        out.push_u32_le(st.radiation.dim[rci].to_u32())
+        out.push_u32_le(st.radiation.cx[rci].to_u32())
+        out.push_u32_le(st.radiation.cz[rci].to_u32())
+        let rate: i64 = st.radiation.micro_sv_per_hr[rci]
+        out.push_u64_le(if rate < 0i64 { 0u64 } else { rate.to_u64() })
+        rci += 1u64
+    }
+    let ren: u64 = st.radiation.entity_id.len()
+    assert st.radiation.entity_dose_nsv.len() == ren
+    out.push_u32_le(msn_expect_len_u32(ren))
+    let rei: u64 = 0u64
+    while rei < ren {
+        out.push_u64_le(st.radiation.entity_id[rei])
+        let dose: i64 = st.radiation.entity_dose_nsv[rei]
+        out.push_u64_le(if dose < 0i64 { 0u64 } else { dose.to_u64() })
+        rei += 1u64
+    }
+
+    // UI display labels.
+    msn_encode_labels(mut out, st.ui.miner_filter_labels.view_of())
+    msn_encode_labels(mut out, st.ui.qio_freq_names.view_of())
+
+    save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, out.view_of(), true)
+}
+
+priv fn msn_decode_mod_save_full(raw: [u8]) -> Result<msn_DecodedSave, str> {
+    let blob_res: Result<save.DecodedBlob, save.SaveError> =
+        try save.decode_blob(raw, MEK_SAVE_MAX_RAW_BYTES)
+    let blob: save.DecodedBlob = match blob_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+    if blob.schema_hash != MEK_SAVE_SCHEMA_HASH {
+        return .Err("bad schema hash")
+    }
+    if blob.schema_version != MEK_SAVE_SCHEMA_VERSION {
+        return .Err("unsupported version")
+    }
+
+    let buf: [u8] = blob.payload.view_of()
+    if buf.len() < MSN_SAVE_HEADER_BYTES {
+        return .Err("truncated header")
+    }
+    if buf[0u64] != MSN_MAGIC_M
+        || buf[1u64] != MSN_MAGIC_K
+        || buf[2u64] != MSN_MAGIC_S
+        || buf[3u64] != MSN_MAGIC_V
+        || buf[4u64] != MSN_MAGIC_1
+    {
+        return .Err("bad inner magic")
+    }
+    let .Some(active_screen) = msn_screen_from_u8(buf[5u64]) else {
+        return .Err("invalid screen")
+    }
+    let flags: u8 = buf[6u64]
+    if (flags & (~MSN_SF_VALID_MASK)) != 0u8 {
+        return .Err("invalid header flags")
+    }
+    let rain_pct: u8 = buf[7u64]
+    if rain_pct > 100u8 {
+        return .Err("invalid rain pct")
+    }
+    let inner_ver: u32 = wire.get_u32_le(buf, 8u64)
+    if inner_ver != MEK_SAVE_SCHEMA_VERSION {
+        return .Err("unsupported version")
+    }
+    let selected_id: u32 = wire.get_u32_le(buf, 12u64)
+    let tick: u64 = wire.get_u64_le(buf, 16u64)
+    let dim_min_y: i32 = wire.get_i32_le(buf, 24u64)
+    let dim_max_y: i32 = wire.get_i32_le(buf, 28u64)
+    let world_tick: u64 = wire.get_u64_le(buf, 32u64)
+    let m_rs: u8 = buf[40u64]
+    let f_rs: u8 = buf[41u64]
+    let t_vent: u8 = buf[42u64]
+    let d_rs: u8 = buf[43u64]
+    let q_sort: u8 = buf[44u64]
+    if m_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || f_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || d_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || t_vent >= MEK_GUI_VENT_MODE_COUNT
+        || q_sort >= MEK_GUI_SORT_MODE_COUNT
+    {
+        return .Err("invalid ui mode")
+    }
+    if buf[45u64] != 0u8
+        || wire.get_u16_le(buf, 46u64) != 0u16
+        || wire.get_u32_le(buf, 52u64) != 0u32
+        || wire.get_u64_le(buf, 56u64) != 0u64
+    {
+        return .Err("non-zero reserved")
+    }
+    let qio_selected_freq: u32 = wire.get_u32_le(buf, 48u64)
+
+    let pos: u64 = MSN_SAVE_HEADER_BYTES
+
+    let (ms0, ms1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let mach_res: Result<MekMachinePool, save.SaveError> =
+        try decode_machine_pool_blob(buf[ms0..ms1], MSN_SAVE_SUB_MAX_BYTES)
+    let machines: MekMachinePool = match mach_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let (tx0, tx1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let tx_res: Result<TransmitterGrid, save.SaveError> = try decode_transmitters(buf[tx0..tx1])
+    let transmitters: TransmitterGrid = match tx_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let (tr0, tr1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let tr_res: Result<TransitRing, save.SaveError> = try decode_transit_ring(buf[tr0..tr1])
+    let transit: TransitRing = match tr_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let (mb0, mb1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let mb_res: Result<MultiblockSnapshot, save.SaveError> =
+        try decode_all_multiblocks(buf[mb0..mb1], MSN_SAVE_SUB_MAX_BYTES)
+    let multiblocks: MultiblockSnapshot = match mb_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let (q0, q1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let qio_res: Result<QioManager, save.SaveError> =
+        try QioManager.decode_blob(buf[q0..q1], MSN_SAVE_SUB_MAX_BYTES)
+    let qio: QioManager = match qio_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let (tp0, tp1): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let tp_res: Result<TeleporterRegistry, save.SaveError> =
+        try TeleporterRegistry.decode_blob(buf[tp0..tp1], MSN_SAVE_SUB_MAX_BYTES)
+    let teleporters: TeleporterRegistry = match tp_res {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(msn_save_err_str(error)),
+    }
+
+    let miner_n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let miners: Vec<MinerState> = Vec.with_capacity<MinerState>(miner_n.to_u64())
+    let mi: u32 = 0u32
+    while mi < miner_n {
+        let (a, b): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let mr: Result<MinerState, save.SaveError> =
+            try decode_miner_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+        let m: MinerState = match mr {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(msn_save_err_str(error)),
+        }
+        miners.push(move m)
+        mi += 1u32
+    }
+
+    let asm_n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let assemblicators: Vec<FormulaicAssemblicator> =
+        Vec.with_capacity<FormulaicAssemblicator>(asm_n.to_u64())
+    let ai: u32 = 0u32
+    while ai < asm_n {
+        let (a, b): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let ar: Result<FormulaicAssemblicator, save.SaveError> =
+            try FormulaicAssemblicator.decode_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+        let asm: FormulaicAssemblicator = match ar {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(msn_save_err_str(error)),
+        }
+        assemblicators.push(move asm)
+        ai += 1u32
+    }
+
+    let rob_n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let robits: Vec<RobitState> = Vec.with_capacity<RobitState>(rob_n.to_u64())
+    let ri: u32 = 0u32
+    while ri < rob_n {
+        let (a, b): (u64, u64) = match msn_read_slice_bounds(buf, mut pos, MSN_SAVE_SUB_MAX_BYTES) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let rr: Result<RobitState, save.SaveError> =
+            try RobitState.decode_blob(buf[a..b], MSN_SAVE_SUB_MAX_BYTES)
+        let rob: RobitState = match rr {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(msn_save_err_str(error)),
+        }
+        robits.push(move rob)
+        ri += 1u32
+    }
+
+    let qa_n: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let qio_arrays: Vec<QioDriveArray> = Vec.with_capacity<QioDriveArray>(qa_n.to_u64())
+    let qi: u32 = 0u32
+    while qi < qa_n {
+        let arr: QioDriveArray = match msn_decode_qio_array(buf, mut pos) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        qio_arrays.push(move arr)
+        qi += 1u32
+    }
+
+    let rcn: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let radiation: thermo.RadiationField = thermo.RadiationField.new()
+    let rci: u32 = 0u32
+    while rci < rcn {
+        let dim: i32 = match msn_read_i32(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let cx: i32 = match msn_read_i32(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let cz: i32 = match msn_read_i32(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let rate: i64 = match msn_read_i64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        if rate < 0i64 {
+            return .Err("negative radiation")
+        }
+        radiation.dim.push(dim)
+        radiation.cx.push(cx)
+        radiation.cz.push(cz)
+        radiation.micro_sv_per_hr.push(rate)
+        rci += 1u32
+    }
+    let ren: u32 = match msn_read_count(buf, mut pos, MEK_SAVE_MAX_LIST_LEN) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let rei: u32 = 0u32
+    while rei < ren {
+        let eid: u64 = match msn_read_u64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        let dose: i64 = match msn_read_i64(buf, mut pos) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(error),
+        }
+        if dose < 0i64 {
+            return .Err("negative dose")
+        }
+        radiation.entity_id.push(eid)
+        radiation.entity_dose_nsv.push(dose)
+        rei += 1u32
+    }
+
+    let miner_filter_labels: Vec<str> = match msn_decode_labels(buf, mut pos) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let qio_freq_names: Vec<str> = match msn_decode_labels(buf, mut pos) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+
+    if pos != buf.len() {
+        return .Err("trailing bytes")
+    }
+
+    let env: MekEnv = MekEnv {
+        is_day: (flags & MSN_SF_ENV_DAY) != 0u8,
+        sky_visible: (flags & MSN_SF_ENV_SKY) != 0u8,
+        rain_pct: rain_pct,
+        dim_min_y: dim_min_y,
+        dim_max_y: dim_max_y,
+        world_tick: world_tick,
+    }
+    let summary: MekSaveSummary = MekSaveSummary {
+        schema_version: blob.schema_version,
+        tick: tick,
+        active_screen: active_screen,
+        selected_id: selected_id,
+        temp_celsius: (flags & MSN_SF_TEMP_CELSIUS) != 0u8,
+        dark: (flags & MSN_SF_DARK) != 0u8,
+        env: env,
+        machine_redstone_mode: m_rs,
+        factory_redstone_mode: f_rs,
+        turbine_vent_mode: t_vent,
+        miner_redstone_mode: d_rs,
+        qio_selected_freq: qio_selected_freq,
+        qio_sort_mode: q_sort,
+        qio_sort_desc: (flags & MSN_SF_QIO_DESC) != 0u8,
+        machine_count: MekMachinePool.len(machines).to_u32(),
+        transmitter_count: TransmitterGrid.node_count(transmitters),
+        transit_count: TransitRing.len(transit),
+        tank_count: multiblocks.tanks.len().to_u32(),
+        boiler_count: multiblocks.boilers.len().to_u32(),
+        turbine_count: multiblocks.turbines.len().to_u32(),
+        fission_count: multiblocks.fissions.len().to_u32(),
+        evap_count: multiblocks.evaps.len().to_u32(),
+        fusion_count: multiblocks.fusions.len().to_u32(),
+        sps_count: multiblocks.sps_list.len().to_u32(),
+        matrix_count: multiblocks.matrices.len().to_u32(),
+        barrel_count: multiblocks.barrels.len().to_u32(),
+        miner_count: miners.len().to_u32(),
+        qio_freq_count: QioManager.freq_count(qio).to_u32(),
+        qio_array_count: qio_arrays.len().to_u32(),
+        assemblicator_count: assemblicators.len().to_u32(),
+        robit_count: robits.len().to_u32(),
+        teleporter_count: TeleporterRegistry.count(teleporters).to_u32(),
+        rad_chunk_count: radiation.dim.len().to_u32(),
+        rad_entity_count: radiation.entity_id.len().to_u32(),
+        blake3: blob.blake3,
+        raw_payload_bytes: blob.raw_len,
+    }
+    .Ok(msn_DecodedSave {
+        summary: move summary,
+        machine_side_config_open: (flags & MSN_SF_SIDE_OPEN) != 0u8,
+        machine_upgrades_open: (flags & MSN_SF_UPG_OPEN) != 0u8,
+        machines: move machines,
+        transmitters: move transmitters,
+        transit: move transit,
+        multiblocks: move multiblocks,
+        qio: move qio,
+        teleporters: move teleporters,
+        miners: move miners,
+        assemblicators: move assemblicators,
+        robits: move robits,
+        qio_arrays: move qio_arrays,
+        radiation: move radiation,
+        miner_filter_labels: move miner_filter_labels,
+        qio_freq_names: move qio_freq_names,
+    })
+}
+
+/// Decodes, authenticates (CRC-32 + BLAKE3-256), and validates every embedded section of an
+/// `MKSV1` blob produced by `encode_mek_mod_save`, returning its verified `MekSaveSummary`.
+///
+/// Rejects tampered, truncated, oversized, trailing-byte, wrong-schema, wrong-version, and
+/// corrupt-subsection blobs.
+pub fn decode_mek_mod_save(raw: [u8]) -> Result<MekSaveSummary, str> {
+    match msn_decode_mod_save_full(raw) {
+        .Ok { value } => .Ok(move value.summary),
+        .Err { error } => .Err(error),
+    }
+}
+
+/// Decodes and atomically loads an authenticated `MKSV1` save blob into `st`, preserving
+/// `st.recipes` and leaving `st` untouched if validation fails.
+pub fn load_mek_mod_save(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary, str> {
+    let dec: msn_DecodedSave = match msn_decode_mod_save_full(raw) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let summary: MekSaveSummary = move dec.summary
+    st.machines = move dec.machines
+    st.env = summary.env
+    st.transmitters = move dec.transmitters
+    st.transit = move dec.transit
+    st.transit_arrivals.clear()
+    st.mb_pool = MekMbPool.new()
+    st.multiblocks = move dec.multiblocks
+    st.radiation = move dec.radiation
+    st.miners = move dec.miners
+    st.qio = move dec.qio
+    st.qio_arrays = move dec.qio_arrays
+    st.assemblicators = move dec.assemblicators
+    st.robits = move dec.robits
+    st.teleporters = move dec.teleporters
+    st.active_screen = summary.active_screen
+    st.selected_id = summary.selected_id
+    st.temp_celsius = summary.temp_celsius
+    st.dark = summary.dark
+    st.tick = summary.tick
+    st.ui.machine_side_config_open = dec.machine_side_config_open
+    st.ui.machine_upgrades_open = dec.machine_upgrades_open
+    st.ui.machine_redstone_mode = summary.machine_redstone_mode
+    st.ui.factory_redstone_mode = summary.factory_redstone_mode
+    st.ui.turbine_vent_mode = summary.turbine_vent_mode
+    st.ui.miner_redstone_mode = summary.miner_redstone_mode
+    st.ui.miner_filter_scroll_y = 0.0f32
+    st.ui.miner_selected_filter = -1i32
+    st.ui.miner_filter_labels = move dec.miner_filter_labels
+    st.ui.qio_freq_names = move dec.qio_freq_names
+    st.ui.qio_selected_freq = summary.qio_selected_freq
+    st.ui.qio_search_query = ""
+    st.ui.qio_scroll_y = 0.0f32
+    st.ui.qio_sort_mode = summary.qio_sort_mode
+    st.ui.qio_sort_desc = summary.qio_sort_desc
+    st.ui.qio_freq_dropdown_open = false
+    st.ui.qio_entry_scratch.clear()
+    .Ok(move summary)
+}
+
+// ---------------------------------------------------------------------------
+// C2S wire codec & authoritative server validation
+// ---------------------------------------------------------------------------
+
+/// Encodes `pkt` into `out` in canonical little-endian wire format without heap allocation.
+///
+/// Returns the exact number of bytes written (`<= MEK_C2S_MAX_BYTES`), or `0` if `out` is too short.
+pub fn encode_mek_c2s_into(pkt: MekC2sPacket, mut out: [u8]) -> u64 {
+    let need: u64 = match pkt {
+        .SetFissionBurnRate { .. } => 20u64,
+        .FissionScram { .. } => 13u64,
+        .SetFusionInjection { .. } => 13u64,
+        .SetMinerConfig { .. } => 22u64,
+        .SetQioFreq { .. } => 12u64,
+        .CycleRedstone { .. } => 9u64,
+        .ToggleSideConfig { .. } => 13u64,
+        .ToggleAutoSort { .. } => 12u64,
+    }
+    if out.len() < need {
+        return 0u64
+    }
+    out[0u64] = MSN_MAGIC_M
+    out[1u64] = MSN_MAGIC_C
+    out[2u64] = MEK_WIRE_VERSION
+    wire.put_u32_le(mut out, 4u64, MekC2sPacket.screen_rev(pkt))
+    match pkt {
+        .SetFissionBurnRate { reactor_idx, burn_rate_droplets, .. } => {
+            out[3u64] = MSN_OP_SET_FISSION_BURN
+            wire.put_u32_le(mut out, 8u64, reactor_idx)
+            wire.put_i64_le(mut out, 12u64, burn_rate_droplets)
+        },
+        .FissionScram { reactor_idx, scram, .. } => {
+            out[3u64] = MSN_OP_FISSION_SCRAM
+            wire.put_u32_le(mut out, 8u64, reactor_idx)
+            out[12u64] = if scram { 1u8 } else { 0u8 }
+        },
+        .SetFusionInjection { reactor_idx, injection_rate, .. } => {
+            out[3u64] = MSN_OP_SET_FUSION_INJ
+            wire.put_u32_le(mut out, 8u64, reactor_idx)
+            out[12u64] = injection_rate
+        },
+        .SetMinerConfig {
+            miner_idx,
+            radius,
+            min_y,
+            max_y,
+            silk_touch,
+            inverse_mode,
+            auto_pull,
+            auto_eject,
+            running,
+            replace_state,
+            ..
+        } => {
+            let flags: u8 = 0u8
+            if silk_touch { flags = flags | MSN_MINER_SILK }
+            if inverse_mode { flags = flags | MSN_MINER_INVERSE }
+            if auto_pull { flags = flags | MSN_MINER_AUTO_PULL }
+            if auto_eject { flags = flags | MSN_MINER_AUTO_EJECT }
+            if running { flags = flags | MSN_MINER_RUNNING }
+            out[3u64] = MSN_OP_SET_MINER_CFG
+            wire.put_u32_le(mut out, 8u64, miner_idx)
+            out[12u64] = radius
+            out[13u64] = flags
+            wire.put_u16_le(mut out, 14u64, min_y.to_u16())
+            wire.put_u16_le(mut out, 16u64, max_y.to_u16())
+            wire.put_u32_le(mut out, 18u64, replace_state)
+        },
+        .SetQioFreq { freq_idx, .. } => {
+            out[3u64] = MSN_OP_SET_QIO_FREQ
+            wire.put_u32_le(mut out, 8u64, freq_idx)
+        },
+        .CycleRedstone { target, .. } => {
+            out[3u64] = MSN_OP_CYCLE_REDSTONE
+            out[8u64] = msn_redstone_target_to_u8(target)
+        },
+        .ToggleSideConfig { machine_idx, face, .. } => {
+            out[3u64] = MSN_OP_TOGGLE_SIDE
+            wire.put_u32_le(mut out, 8u64, machine_idx)
+            out[12u64] = face
+        },
+        .ToggleAutoSort { machine_idx, .. } => {
+            out[3u64] = MSN_OP_TOGGLE_AUTO_SORT
+            wire.put_u32_le(mut out, 8u64, machine_idx)
+        },
+    }
+    need
+}
+
+/// Encodes `pkt` into an owned `Vec<u8>` in canonical little-endian C2S wire format.
+pub fn encode_mek_c2s(pkt: MekC2sPacket) -> Vec<u8> {
+    let scratch: [u8; 22] = [0u8; 22]
+    let n: u64 = encode_mek_c2s_into(pkt, mut scratch)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(scratch[0u64..n])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a canonical C2S frame produced by `encode_mek_c2s` without heap allocation.
+///
+/// Rejects wrong magic, unsupported protocol versions, unknown opcodes, truncated or
+/// trailing-byte frames, non-boolean bytes, reserved flag bits, and unknown enum tags.
+pub fn decode_mek_c2s(raw: [u8]) -> Result<MekC2sPacket, str> {
+    if raw.len() < MSN_C2S_HEADER_BYTES {
+        return .Err("truncated c2s")
+    }
+    if raw[0u64] != MSN_MAGIC_M || raw[1u64] != MSN_MAGIC_C {
+        return .Err("bad c2s magic")
+    }
+    if raw[2u64] != MEK_WIRE_VERSION {
+        return .Err("bad c2s version")
+    }
+    let op: u8 = raw[3u64]
+    let rev: u32 = wire.get_u32_le(raw, 4u64)
+    if op == MSN_OP_SET_FISSION_BURN {
+        if raw.len() != 20u64 {
+            return .Err("bad c2s length")
+        }
+        return .Ok(.SetFissionBurnRate {
+            screen_rev: rev,
+            reactor_idx: wire.get_u32_le(raw, 8u64),
+            burn_rate_droplets: wire.get_i64_le(raw, 12u64),
+        })
+    }
+    if op == MSN_OP_FISSION_SCRAM {
+        if raw.len() != 13u64 {
+            return .Err("bad c2s length")
+        }
+        let sb: u8 = raw[12u64]
+        if sb > 1u8 {
+            return .Err("invalid bool byte")
+        }
+        return .Ok(.FissionScram {
+            screen_rev: rev,
+            reactor_idx: wire.get_u32_le(raw, 8u64),
+            scram: sb == 1u8,
+        })
+    }
+    if op == MSN_OP_SET_FUSION_INJ {
+        if raw.len() != 13u64 {
+            return .Err("bad c2s length")
+        }
+        return .Ok(.SetFusionInjection {
+            screen_rev: rev,
+            reactor_idx: wire.get_u32_le(raw, 8u64),
+            injection_rate: raw[12u64],
+        })
+    }
+    if op == MSN_OP_SET_MINER_CFG {
+        if raw.len() != 22u64 {
+            return .Err("bad c2s length")
+        }
+        let flags: u8 = raw[13u64]
+        if (flags & (~MSN_MINER_FLAGS_MASK)) != 0u8 {
+            return .Err("invalid miner flags")
+        }
+        return .Ok(.SetMinerConfig {
+            screen_rev: rev,
+            miner_idx: wire.get_u32_le(raw, 8u64),
+            radius: raw[12u64],
+            min_y: wire.get_u16_le(raw, 14u64).to_i16(),
+            max_y: wire.get_u16_le(raw, 16u64).to_i16(),
+            silk_touch: (flags & MSN_MINER_SILK) != 0u8,
+            inverse_mode: (flags & MSN_MINER_INVERSE) != 0u8,
+            auto_pull: (flags & MSN_MINER_AUTO_PULL) != 0u8,
+            auto_eject: (flags & MSN_MINER_AUTO_EJECT) != 0u8,
+            running: (flags & MSN_MINER_RUNNING) != 0u8,
+            replace_state: wire.get_u32_le(raw, 18u64),
+        })
+    }
+    if op == MSN_OP_SET_QIO_FREQ {
+        if raw.len() != 12u64 {
+            return .Err("bad c2s length")
+        }
+        return .Ok(.SetQioFreq {
+            screen_rev: rev,
+            freq_idx: wire.get_u32_le(raw, 8u64),
+        })
+    }
+    if op == MSN_OP_CYCLE_REDSTONE {
+        if raw.len() != 9u64 {
+            return .Err("bad c2s length")
+        }
+        let .Some(target) = msn_redstone_target_from_u8(raw[8u64]) else {
+            return .Err("bad redstone target")
+        }
+        return .Ok(.CycleRedstone {
+            screen_rev: rev,
+            target: target,
+        })
+    }
+    if op == MSN_OP_TOGGLE_SIDE {
+        if raw.len() != 13u64 {
+            return .Err("bad c2s length")
+        }
+        return .Ok(.ToggleSideConfig {
+            screen_rev: rev,
+            machine_idx: wire.get_u32_le(raw, 8u64),
+            face: raw[12u64],
+        })
+    }
+    if op == MSN_OP_TOGGLE_AUTO_SORT {
+        if raw.len() != 12u64 {
+            return .Err("bad c2s length")
+        }
+        return .Ok(.ToggleAutoSort {
+            screen_rev: rev,
+            machine_idx: wire.get_u32_le(raw, 8u64),
+        })
+    }
+    .Err("unknown c2s opcode")
+}
+
+/// Validates `pkt` against `expected_rev` (anti-dupe) and server bounds, applying it to `st`.
+///
+/// Returns `false` without mutating `st` on revision mismatch, out-of-range target index,
+/// `face >= 6`, `min_y > max_y`, non-factory `ToggleAutoSort`, or failed fission re-activation
+/// (for example after meltdown). Continuous parameters are clamped by canonical helpers:
+/// fission burn rate to `[0, max_burn_rate]`, fusion injection rate to even `0..=98`, and
+/// Digital Miner radius to `1..=32`. Callers should advance their session revision with
+/// `next_mek_screen_rev` whenever `apply_mek_c2s` returns `true`.
+pub fn apply_mek_c2s(mut st: MekModState, pkt: MekC2sPacket, expected_rev: u32) -> bool {
+    if MekC2sPacket.screen_rev(pkt) != expected_rev {
+        return false
+    }
+    match pkt {
+        .SetFissionBurnRate { reactor_idx, burn_rate_droplets, .. } => {
+            let idx: u64 = reactor_idx.to_u64()
+            if idx >= st.multiblocks.fissions.len() {
+                return false
+            }
+            let fis: FissionWrap = st.multiblocks.fissions[idx]
+            FissionWrap.set_burn_rate(mut fis, burn_rate_droplets)
+            st.multiblocks.fissions[idx] = fis
+            true
+        },
+        .FissionScram { reactor_idx, scram, .. } => {
+            let idx: u64 = reactor_idx.to_u64()
+            if idx >= st.multiblocks.fissions.len() {
+                return false
+            }
+            let fis: FissionWrap = st.multiblocks.fissions[idx]
+            if scram {
+                FissionWrap.trigger_scram(mut fis)
+                st.multiblocks.fissions[idx] = fis
+                true
+            } else {
+                if fis.inner.melted_down || fis.control_rods == 0u32 || fis.inner.fuel_assemblies == 0u32 {
+                    return false
+                }
+                if fis.inner.scram {
+                    FissionWrap.reset_scram(mut fis)
+                }
+                let ok: bool = FissionWrap.set_active(mut fis, true)
+                if ok {
+                    st.multiblocks.fissions[idx] = fis
+                }
+                ok
+            }
+        },
+        .SetFusionInjection { reactor_idx, injection_rate, .. } => {
+            let idx: u64 = reactor_idx.to_u64()
+            if idx >= st.multiblocks.fusions.len() {
+                return false
+            }
+            let fus: FusionReactor = st.multiblocks.fusions[idx]
+            FusionReactor.set_injection_rate(mut fus, injection_rate)
+            st.multiblocks.fusions[idx] = fus
+            true
+        },
+        .SetMinerConfig {
+            miner_idx,
+            radius,
+            min_y,
+            max_y,
+            silk_touch,
+            inverse_mode,
+            auto_pull,
+            auto_eject,
+            running,
+            replace_state,
+            ..
+        } => {
+            let idx: u64 = miner_idx.to_u64()
+            if idx >= st.miners.len() {
+                return false
+            }
+            if min_y > max_y {
+                return false
+            }
+            let clamped_r: u8 = msn_clamp_u8(radius, MINER_MIN_RADIUS, MINER_MAX_RADIUS)
+            let bounds_changed: bool = st.miners[idx].config.radius != clamped_r
+                || st.miners[idx].config.min_y != min_y
+                || st.miners[idx].config.max_y != max_y
+            st.miners[idx].config.radius = clamped_r
+            st.miners[idx].config.min_y = min_y
+            st.miners[idx].config.max_y = max_y
+            if bounds_changed {
+                st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
+            }
+            st.miners[idx].config.silk_touch = silk_touch
+            st.miners[idx].config.inverse_mode = inverse_mode
+            st.miners[idx].config.auto_pull = auto_pull
+            st.miners[idx].config.auto_eject = auto_eject
+            st.miners[idx].config.replace_state = replace_state
+            st.miners[idx].running = running
+            true
+        },
+        .SetQioFreq { freq_idx, .. } => {
+            if freq_idx.to_u64() >= st.qio.keys.len() {
+                return false
+            }
+            st.ui.qio_selected_freq = freq_idx
+            st.ui.qio_freq_dropdown_open = false
+            true
+        },
+        .CycleRedstone { target, .. } => {
+            match target {
+                .Machine => {
+                    st.ui.machine_redstone_mode = msn_cycle_redstone(st.ui.machine_redstone_mode)
+                },
+                .Factory => {
+                    st.ui.factory_redstone_mode = msn_cycle_redstone(st.ui.factory_redstone_mode)
+                },
+                .Miner => {
+                    st.ui.miner_redstone_mode = msn_cycle_redstone(st.ui.miner_redstone_mode)
+                },
+            }
+            true
+        },
+        .ToggleSideConfig { machine_idx, face, .. } => {
+            let idx: u64 = machine_idx.to_u64()
+            if face >= MSN_FACE_COUNT || idx >= st.machines.kind.len() {
+                return false
+            }
+            let cur: u32 = st.machines.side_cfg[idx]
+            let next: SideMode = msn_next_side_mode(get_side_mode(cur, face))
+            st.machines.side_cfg[idx] = set_side_mode(cur, face, next)
+            true
+        },
+        .ToggleAutoSort { machine_idx, .. } => {
+            let idx: u64 = machine_idx.to_u64()
+            if idx >= st.machines.kind.len() || !st.machines.is_factory[idx] {
+                return false
+            }
+            st.machines.auto_sort[idx] = !st.machines.auto_sort[idx]
+            true
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S2C sync snapshot & wire codec
+// ---------------------------------------------------------------------------
+
+/// Captures a compact `MekS2cSync` snapshot from `st` tagged with `screen_rev` (zero allocation).
+pub fn snapshot_mek_s2c(st: MekModState, screen_rev: u32) -> MekS2cSync {
+    let flags: u8 = 0u8
+    if st.temp_celsius { flags = flags | MEK_S2C_FLAG_TEMP_CELSIUS }
+    if st.dark { flags = flags | MEK_S2C_FLAG_DARK }
+
+    let mach_idx: u64 = msn_find_machine_idx(st.machines, st.selected_id, false)
+    let machine_side_cfg: u32 = if mach_idx != MSN_INDEX_NONE {
+        st.machines.side_cfg[mach_idx]
+    } else {
+        0u32
+    }
+    let fac_idx: u64 = msn_find_machine_idx(st.machines, st.selected_id, true)
+    if fac_idx != MSN_INDEX_NONE && st.machines.auto_sort[fac_idx] {
+        flags = flags | MEK_S2C_FLAG_FACTORY_AUTO_SORT
+    }
+
+    let fission_burn_rate: i64 = 0i64
+    let fission_temp_mk: i64 = 0i64
+    let fission_damage_bps: i64 = 0i64
+    let fidx: u64 = msn_select_idx(st.multiblocks.fissions.len(), st.selected_id)
+    if fidx != MSN_INDEX_NONE {
+        let fis: FissionWrap = st.multiblocks.fissions[fidx]
+        if fis.inner.active { flags = flags | MEK_S2C_FLAG_FISSION_ACTIVE }
+        if fis.inner.scram { flags = flags | MEK_S2C_FLAG_FISSION_SCRAM }
+        fission_burn_rate = fis.inner.burn_rate_target
+        fission_temp_mk = fis.inner.temp_mk
+        fission_damage_bps = fis.inner.damage_bps
+    }
+
+    let fusion_injection_rate: u8 = 0u8
+    let fusion_plasma_temp_mk: i64 = 0i64
+    let uidx: u64 = msn_select_idx(st.multiblocks.fusions.len(), st.selected_id)
+    if uidx != MSN_INDEX_NONE {
+        let fus: FusionReactor = st.multiblocks.fusions[uidx]
+        if fus.ignited { flags = flags | MEK_S2C_FLAG_FUSION_IGNITED }
+        fusion_injection_rate = fus.injection_rate
+        fusion_plasma_temp_mk = fus.plasma_temp_mk
+    }
+
+    let turbine_rpm: i64 = 0i64
+    let turbine_energy_per_tick: i64 = 0i64
+    let tidx: u64 = msn_select_idx(st.multiblocks.turbines.len(), st.selected_id)
+    if tidx != MSN_INDEX_NONE {
+        let tur: TurbineWrap = st.multiblocks.turbines[tidx]
+        turbine_rpm = tur.inner.rpm
+        turbine_energy_per_tick = tur.inner.energy_per_tick
+    }
+
+    let miner_radius: u8 = 0u8
+    let miner_min_y: i16 = 0i16
+    let miner_max_y: i16 = 0i16
+    let miner_mined_count: u64 = 0u64
+    let midx: u64 = msn_select_idx(st.miners.len(), st.selected_id)
+    if midx != MSN_INDEX_NONE {
+        if st.miners[midx].running { flags = flags | MEK_S2C_FLAG_MINER_RUNNING }
+        miner_radius = st.miners[midx].config.radius
+        miner_min_y = st.miners[midx].config.min_y
+        miner_max_y = st.miners[midx].config.max_y
+        miner_mined_count = st.miners[midx].mined_count
+    }
+
+    MekS2cSync {
+        tick: st.tick,
+        screen_rev: screen_rev,
+        active_screen: st.active_screen,
+        selected_id: st.selected_id,
+        flags: flags,
+        machine_redstone_mode: msn_norm_mode(st.ui.machine_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT),
+        factory_redstone_mode: msn_norm_mode(st.ui.factory_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT),
+        turbine_vent_mode: msn_norm_mode(st.ui.turbine_vent_mode, MEK_GUI_VENT_MODE_COUNT),
+        miner_redstone_mode: msn_norm_mode(st.ui.miner_redstone_mode, kit_vanilla.REDSTONE_MODE_COUNT),
+        qio_selected_freq: st.ui.qio_selected_freq,
+        machine_side_cfg: machine_side_cfg,
+        fission_burn_rate: fission_burn_rate,
+        fission_temp_mk: fission_temp_mk,
+        fission_damage_bps: fission_damage_bps,
+        fusion_injection_rate: fusion_injection_rate,
+        fusion_plasma_temp_mk: fusion_plasma_temp_mk,
+        turbine_rpm: turbine_rpm,
+        turbine_energy_per_tick: turbine_energy_per_tick,
+        miner_radius: miner_radius,
+        miner_min_y: miner_min_y,
+        miner_max_y: miner_max_y,
+        miner_mined_count: miner_mined_count,
+    }
+}
+
+/// Encodes `msg` into the first `MEK_S2C_SYNC_BYTES` (`96`) bytes of `out` without heap allocation.
+pub fn encode_mek_s2c_into(msg: MekS2cSync, mut out: [u8]) -> bool {
+    if out.len() < MEK_S2C_SYNC_BYTES {
+        return false
+    }
+    out[0u64] = MSN_MAGIC_M
+    out[1u64] = MSN_MAGIC_S
+    out[2u64] = MEK_WIRE_VERSION
+    out[3u64] = msn_screen_to_u8(msg.active_screen)
+    wire.put_u32_le(mut out, 4u64, msg.screen_rev)
+    wire.put_u64_le(mut out, 8u64, msg.tick)
+    wire.put_u32_le(mut out, 16u64, msg.selected_id)
+    out[20u64] = msg.flags & MSN_S2C_FLAGS_MASK
+    out[21u64] = msg.machine_redstone_mode
+    out[22u64] = msg.factory_redstone_mode
+    out[23u64] = msg.turbine_vent_mode
+    out[24u64] = msg.miner_redstone_mode
+    out[25u64] = msg.fusion_injection_rate
+    out[26u64] = msg.miner_radius
+    out[27u64] = 0u8
+    wire.put_u32_le(mut out, 28u64, msg.qio_selected_freq)
+    wire.put_u16_le(mut out, 32u64, msg.miner_min_y.to_u16())
+    wire.put_u16_le(mut out, 34u64, msg.miner_max_y.to_u16())
+    wire.put_u32_le(mut out, 36u64, msg.machine_side_cfg)
+    wire.put_i64_le(mut out, 40u64, msg.fission_burn_rate)
+    wire.put_i64_le(mut out, 48u64, msg.fission_temp_mk)
+    wire.put_i64_le(mut out, 56u64, msg.fission_damage_bps)
+    wire.put_i64_le(mut out, 64u64, msg.fusion_plasma_temp_mk)
+    wire.put_i64_le(mut out, 72u64, msg.turbine_rpm)
+    wire.put_i64_le(mut out, 80u64, msg.turbine_energy_per_tick)
+    wire.put_u64_le(mut out, 88u64, msg.miner_mined_count)
+    true
+}
+
+/// Encodes `msg` into an owned 96-byte `Vec<u8>` in canonical S2C wire format.
+pub fn encode_mek_s2c(msg: MekS2cSync) -> Vec<u8> {
+    let scratch: [u8; 96] = [0u8; 96]
+    let _ok: bool = encode_mek_s2c_into(msg, mut scratch)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MEK_S2C_SYNC_BYTES)
+    out.push_bytes(scratch)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a 96-byte S2C snapshot produced by `encode_mek_s2c` without heap allocation.
+pub fn decode_mek_s2c(raw: [u8]) -> Result<MekS2cSync, str> {
+    if raw.len() != MEK_S2C_SYNC_BYTES {
+        return .Err("bad s2c length")
+    }
+    if raw[0u64] != MSN_MAGIC_M || raw[1u64] != MSN_MAGIC_S {
+        return .Err("bad s2c magic")
+    }
+    if raw[2u64] != MEK_WIRE_VERSION {
+        return .Err("bad s2c version")
+    }
+    let .Some(active_screen) = msn_screen_from_u8(raw[3u64]) else {
+        return .Err("invalid screen")
+    }
+    let flags: u8 = raw[20u64]
+    if (flags & (~MSN_S2C_FLAGS_MASK)) != 0u8 {
+        return .Err("invalid s2c flags")
+    }
+    let m_rs: u8 = raw[21u64]
+    let f_rs: u8 = raw[22u64]
+    let t_vent: u8 = raw[23u64]
+    let d_rs: u8 = raw[24u64]
+    if m_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || f_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || d_rs >= kit_vanilla.REDSTONE_MODE_COUNT
+        || t_vent >= MEK_GUI_VENT_MODE_COUNT
+    {
+        return .Err("invalid ui mode")
+    }
+    if raw[27u64] != 0u8 {
+        return .Err("non-zero reserved")
+    }
+    .Ok(MekS2cSync {
+        tick: wire.get_u64_le(raw, 8u64),
+        screen_rev: wire.get_u32_le(raw, 4u64),
+        active_screen: active_screen,
+        selected_id: wire.get_u32_le(raw, 16u64),
+        flags: flags,
+        machine_redstone_mode: m_rs,
+        factory_redstone_mode: f_rs,
+        turbine_vent_mode: t_vent,
+        miner_redstone_mode: d_rs,
+        qio_selected_freq: wire.get_u32_le(raw, 28u64),
+        machine_side_cfg: wire.get_u32_le(raw, 36u64),
+        fission_burn_rate: wire.get_i64_le(raw, 40u64),
+        fission_temp_mk: wire.get_i64_le(raw, 48u64),
+        fission_damage_bps: wire.get_i64_le(raw, 56u64),
+        fusion_injection_rate: raw[25u64],
+        fusion_plasma_temp_mk: wire.get_i64_le(raw, 64u64),
+        turbine_rpm: wire.get_i64_le(raw, 72u64),
+        turbine_energy_per_tick: wire.get_i64_le(raw, 80u64),
+        miner_radius: raw[26u64],
+        miner_min_y: wire.get_u16_le(raw, 32u64).to_i16(),
+        miner_max_y: wire.get_u16_le(raw, 34u64).to_i16(),
+        miner_mined_count: wire.get_u64_le(raw, 88u64),
+    })
+}

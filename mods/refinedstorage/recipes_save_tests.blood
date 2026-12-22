@@ -1,0 +1,862 @@
+namespace refinedstorage
+
+// Unit, round-trip, tamper/truncation/version rejection, autocraft resolution,
+// 6-way cable geometry, and `@budget(max_heap_allocs: 0)` tests for
+// `mods/refinedstorage/recipes_save.blood`.
+//
+// All private helpers use the `rrs_t_` / `RRS_T_` prefix to avoid collisions
+// across `namespace refinedstorage`.
+
+priv fn rrs_t_approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d: f32 = if a >= b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn rrs_t_decode_err(raw: [u8], max_bytes: u32) -> Option<save.SaveError> {
+    let res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save_with_limit(raw, max_bytes)
+    match res {
+        .Ok { .. } => Option<save.SaveError>.None,
+        .Err { error } => .Some(error),
+    }
+}
+
+priv fn rrs_t_must_decode(raw: [u8]) -> RsLiveState {
+    let res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(raw)
+    match res {
+        .Ok { value } => move value,
+        .Err { .. } => {
+            assert false
+            RsLiveState.new()
+        },
+    }
+}
+
+priv fn rrs_t_must_read_inst(raw: [u8], idx: u64) -> marrow.MeshInstance {
+    let opt: Option<marrow.MeshInstance> = read_rs_mesh_instance_le(raw, idx * wire.MESH_INSTANCE_BYTES)
+    match opt {
+        .Some(inst) => inst,
+        .None => {
+            assert false
+            marrow.MeshInstance {
+                rel_pos_sx: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                scale_yz: [0.0f32, 0.0f32]
+                uv_rect: [0u16, 0u16, 0u16, 0u16]
+                rgba_le: 0u32
+                light_mat: [0u8; 4]
+                meta: [0u16; 4]
+            }
+        },
+    }
+}
+
+priv fn rrs_t_raw_vanilla_stock() -> Vec<(u64, i64)> {
+    let avail: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let id: u32 = 1u32
+    while id <= 28u32 {
+        avail.push((rs_recipe_vanilla_key(RS_VANILLA_KEY_BASE + id), 100_000i64))
+        id += 1u32
+    }
+    let c: u8 = 0u8
+    while c < RS_COLOR_COUNT {
+        avail.push((rs_recipe_dye_key(c), 1_000i64))
+        c += 1u8
+    }
+    avail
+}
+
+priv fn rrs_t_assert_can_plan(
+    idx: craft.RecipeIndex,
+    tags: craft.TagStore,
+    avail: [(u64, i64)],
+    target_key: u64,
+    count: i64,
+) {
+    let solver: craft.AutocraftSolver = craft.AutocraftSolver.new(1024u32)
+    let plan: craft.CraftPlan = craft.AutocraftSolver.plan_craft(solver, idx, tags, avail, target_key, count)
+    assert plan.ok
+    assert plan.missing.len() == 0u64
+    assert craft.CraftPlan.step_count(plan) >= 1u32
+}
+
+priv fn rrs_t_assert_has_producer(idx: craft.RecipeIndex, key: u64, mut scratch: Vec<u32>) {
+    let n: u32 = craft.RecipeIndex.recipes_producing(idx, key, mut scratch)
+    assert n >= 1u32
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation `@budget` hot-path wrapper (`BLD-010`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn rrs_t_cable_emit_no_alloc(
+    pool: RsNodePool,
+    idx: craft.RecipeIndex,
+    probe_key: u64,
+    cam_pos: [f64; 3],
+    mut out: [u8],
+    iters: u32,
+) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = 0u32
+    while i < iters {
+        let count: u32 = emit_rs_cable_instances(pool, 0i32, cam_pos, mut out)
+        acc += count.to_u64()
+        acc += rs_cable_connect_mask(pool, 0u64).to_u64()
+        acc += rs_cable_tint_rgba_le((i & 15u32).to_u8()).to_u64()
+        if count > 0u32 {
+            if read_rs_mesh_instance_le(out, 0u64) is .Some(inst) {
+                acc += inst.rgba_le.to_u64()
+            }
+        }
+        let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(idx, probe_key)
+        acc += (hi - lo).to_u64()
+        i += 1u32
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// 1. Recipe Catalog Tests
+// ---------------------------------------------------------------------------
+
+test "rs_recipes_counts_unique_ids_valid_keys_and_coverage" {
+    let idx: craft.RecipeIndex = build_rs_core_recipes()
+    assert craft.RecipeIndex.recipe_count(idx) == RS_TOTAL_RECIPE_COUNT
+    assert idx.id_keys.len() == RS_TOTAL_RECIPE_COUNT.to_u64()
+
+    // Every ingredient and output key must be a valid non-empty ResourceKey.
+    let ii: u64 = 0u64
+    while ii < idx.ingredients.len() {
+        let ing: craft.Ingredient = idx.ingredients[ii]
+        assert !ing.is_tag
+        assert ing.count >= 1i64
+        assert resource.key_is_valid(resource.key_from_bits(ing.key_or_tag))
+        ii += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < idx.outputs.len() {
+        let o: craft.Output = idx.outputs[oi]
+        assert o.count >= 1i64
+        assert o.chance_bps == craft.CHANCE_FULL_BPS
+        assert resource.key_is_valid(resource.key_from_bits(o.key))
+        oi += 1u64
+    }
+
+    let out: Vec<u32> = Vec.new<u32>()
+    // Materials, processors, cores, casing, housing, pattern.
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_SILICON), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_PROCESSOR_BINDING), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_QUARTZ_ENRICHED_IRON), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_QUARTZ_ENRICHED_COPPER), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_RAW_BASIC_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_RAW_IMPROVED_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_RAW_ADVANCED_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_BASIC_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_IMPROVED_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ADVANCED_PROCESSOR), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_CONSTRUCTION_CORE), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_DESTRUCTION_CORE), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_STORAGE_HOUSING), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_PATTERN), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_MACHINE_CASING, 0u8), mut out)
+
+    // All 8 storage parts, 8 storage disks, and 8 storage blocks.
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_PART_1K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_PART_4K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_PART_16K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_PART_64K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_PART_64K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_PART_256K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_PART_1024K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_PART_4096K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_DISK_1K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_DISK_4K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_DISK_16K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_ITEM_DISK_64K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_DISK_64K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_DISK_256K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_DISK_1024K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_item_key(RS_FLUID_DISK_4096K), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_ITEM_STORAGE_BLOCK_1K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_ITEM_STORAGE_BLOCK_4K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_ITEM_STORAGE_BLOCK_16K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_ITEM_STORAGE_BLOCK_64K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_FLUID_STORAGE_BLOCK_64K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_FLUID_STORAGE_BLOCK_256K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_FLUID_STORAGE_BLOCK_1024K, 0u8), mut out)
+    rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_FLUID_STORAGE_BLOCK_4096K, 0u8), mut out)
+
+    // All 11 upgrades (blank + 10 functional).
+    let uid: u32 = RS_UPGRADE_BLANK
+    while uid <= RS_UPGRADE_SILK_TOUCH {
+        rrs_t_assert_has_producer(idx, rs_recipe_item_key(uid), mut out)
+        uid += 1u32
+    }
+
+    // All 16 dye colors for cable (default gray) and controller (default light_blue).
+    let c: u8 = 0u8
+    while c < RS_COLOR_COUNT {
+        rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_CABLE, c), mut out)
+        rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_CONTROLLER, c), mut out)
+        rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_GRID, c), mut out)
+        rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_CRAFTER, c), mut out)
+        rrs_t_assert_has_producer(idx, rs_recipe_block_key(RS_SECURITY_MANAGER, c), mut out)
+        c += 1u8
+    }
+
+    // Creative controller itself has no base survival recipe, only 15 recolor rules.
+    assert craft.RecipeIndex.recipes_producing(
+        idx,
+        rs_recipe_block_key(RS_CREATIVE_CONTROLLER, RS_COLOR_DEFAULT_NETWORK),
+        mut out,
+    ) == 0u32
+    assert craft.RecipeIndex.recipes_producing(
+        idx,
+        rs_recipe_block_key(RS_CREATIVE_CONTROLLER, RS_COLOR_RED),
+        mut out,
+    ) == 1u32
+
+    // All 16 vanilla dyes are referenced by recolor recipes.
+    let tags: craft.TagStore = craft.TagStore.new()
+    c = 0u8
+    while c < RS_COLOR_COUNT {
+        let used_n: u32 = craft.RecipeIndex.recipes_using(idx, rs_recipe_dye_key(c), tags, mut out)
+        assert used_n >= 1u32
+        c += 1u8
+    }
+
+    // Trigram search works on namespaced RS2 paths.
+    let hits: u32 = craft.RecipeIndex.search(idx, "processor", mut out)
+    assert hits >= 7u32
+}
+
+test "rs_recipes_autocraft_solver_end_to_end_and_no_cycles" {
+    let idx: craft.RecipeIndex = build_rs_core_recipes()
+    let tags: craft.TagStore = craft.TagStore.new()
+    let avail: Vec<(u64, i64)> = rrs_t_raw_vanilla_stock()
+    let av: [(u64, i64)] = avail.view_of()
+    let d_net: u8 = RS_COLOR_DEFAULT_NETWORK
+
+    // Deep recursive crafting chains resolved solely from raw vanilla materials.
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_ITEM_DISK_64K), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_FLUID_DISK_4096K), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_ITEM_STORAGE_BLOCK_64K, 0u8), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_FLUID_STORAGE_BLOCK_4096K, 0u8), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_CONTROLLER, RS_COLOR_RED), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_CABLE, RS_COLOR_BLUE), 12i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_DISK_DRIVE, 0u8), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_CRAFTING_GRID, RS_COLOR_LIME), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_PATTERN_GRID, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_INTERFACE, 0u8), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_DISK_INTERFACE, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_AUTOCRAFTER_MANAGER, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_AUTOCRAFTING_MONITOR, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_CONSTRUCTOR, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_DESTRUCTOR, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_RELAY, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_DETECTOR, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_WIRELESS_TRANSMITTER, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_block_key(RS_SECURITY_MANAGER, d_net), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_STACK), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_AUTOCRAFTING), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_CREATIVE_RANGE), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_FORTUNE_3), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_UPGRADE_SILK_TOUCH), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_WIRELESS_GRID), 1i64)
+    rrs_t_assert_can_plan(idx, tags, av, rs_recipe_item_key(RS_HOLLOW_COVER), 1i64)
+
+    // Verify cable recipe yields 12 and processor smelting uses Smelting kind + 200 ticks.
+    if craft.RecipeIndex.find_by_id(idx, 1_200u32) is .Some(ci) {
+        let r: craft.RecipeDef = idx.recipes[ci.to_u64()]
+        assert r.kind == craft.RecipeKind.Shaped
+        assert idx.outputs[r.out_off.to_u64()].count == 12i64
+    } else {
+        assert false
+    }
+    if craft.RecipeIndex.find_by_id(idx, 1_007u32) is .Some(bi) {
+        let r: craft.RecipeDef = idx.recipes[bi.to_u64()]
+        assert r.kind == craft.RecipeKind.Smelting
+        assert r.duration_ticks == RS_SMELT_DURATION_TICKS
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `RSSV1` Save / Load Codec Tests
+// ---------------------------------------------------------------------------
+
+test "rs_live_save_roundtrip_demo_and_empty_and_determinism" {
+    // Empty state round-trip.
+    let empty: RsLiveState = RsLiveState.new()
+    let empty_raw: Vec<u8> = encode_rs_live_save(empty)
+    let empty_dec: RsLiveState = rrs_t_must_decode(empty_raw.view_of())
+    assert empty_dec.world.tick == 0u64
+    assert empty_dec.active_screen == RsActiveScreen.None
+    assert empty_dec.world.recipes.recipes.len() == 0u64
+    assert empty_dec.ext_invs.len() == 0u64
+    assert empty_dec.held_disks.len() == 0u64
+
+    // Populated demo state after ticking and mutating screen/selection/held disk/player inv.
+    let st: RsLiveState = RsLiveState.with_demo()
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let _: i64 = resource.Inventory.insert(mut st.player_inv, iron, 42i64, false)
+    let extra_disk: storage.StorageDisk = storage.StorageDisk.item(9u64, 77u64, storage.DISK_ITEM_16K)
+    let _: storage.DiskInsertResult = storage.StorageDisk.insert(mut extra_disk, iron, 123i64, false)
+    st.held_disks.push(move extra_disk)
+    let _: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Grid)
+    st.dark = true
+    st.dropped_deltas = 5u64
+    st.grid_kind = RsGridKind.Pattern
+    st.grid_search_mode = RsSearchMode.SyncedAuto
+    st.grid_exact_match = false
+    st.grid_redstone_mode = 2u8
+    st.grid_visible_rows = 6u32
+    st.grid_scroll_y = 36.0f32
+    st.controller_selected_row = 2i32
+    st.controller_scroll_y = 12.5f32
+    st.monitor_selected_task = 0i32
+    st.monitor_task_scroll_y = 8.0f32
+    st.selected_security_idx = 0u64
+    st.selected_security_card = 4i32
+    st.local_player_hi = 0x1122_3344u64
+    st.local_player_lo = 0x5566_7788u64
+    GridView.set_query(mut st.grid, "iron")
+    GridView.set_sort(mut st.grid, storage.SortKey.Name, storage.SortDir.Asc)
+    GridView.set_view_mode(mut st.grid, GridViewMode.Items)
+    step_rs_server_tick(mut st)
+
+    let raw_a: Vec<u8> = encode_rs_live_save(st)
+    let raw_b: Vec<u8> = encode_rs_live_save(st)
+    assert raw_a.len() == raw_b.len()
+    let bi: u64 = 0u64
+    while bi < raw_a.len() {
+        assert raw_a[bi] == raw_b[bi]
+        bi += 1u64
+    }
+
+    // Header metadata matches RSSV1 constants.
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(raw_a.view_of())
+    match hdr_res {
+        .Ok { value } => {
+            assert value.schema_hash == RS_LIVE_SAVE_SCHEMA_HASH
+            assert value.schema_version == RS_LIVE_SAVE_SCHEMA_VERSION
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Decode compressed and verify fields match.
+    let dec: RsLiveState = rrs_t_must_decode(raw_a.view_of())
+    assert dec.world.tick == st.world.tick
+    assert dec.world.network_active == st.world.network_active
+    assert RsNodePool.node_count(dec.world.nodes) == RsNodePool.node_count(st.world.nodes)
+    assert storage.StorageNetwork.get(dec.world.storage, iron)
+        == storage.StorageNetwork.get(st.world.storage, iron)
+    assert dec.world.recipes.recipes.len() == st.world.recipes.recipes.len()
+    assert craft.RecipeIndex.find_by_id(dec.world.recipes, 1u32).is_some()
+    assert dec.phase2.detectors.len() == st.phase2.detectors.len()
+    assert dec.phase2.relays.len() == st.phase2.relays.len()
+    assert dec.phase2.security_managers.len() == st.phase2.security_managers.len()
+    assert dec.ext_invs.len() == st.ext_invs.len()
+    assert resource.Inventory.count_of(dec.player_inv, iron, false) == 42i64
+    assert dec.held_disks.len() == 1u64
+    assert storage.StorageDisk.used(dec.held_disks[0u64]) == 123i64
+    assert dec.active_screen == RsActiveScreen.Grid
+    assert dec.screen_rev == st.screen_rev
+    assert dec.dark
+    assert dec.pending_deltas.len() == st.pending_deltas.len()
+    assert dec.dropped_deltas == 5u64
+    assert dec.emitted_constructors.len() == st.emitted_constructors.len()
+    assert dec.emitted_destructors.len() == st.emitted_destructors.len()
+    assert dec.destructor_inputs.len() == st.destructor_inputs.len()
+    assert dec.detector_outputs.len() == st.detector_outputs.len()
+    assert dec.switcher_states.len() == st.switcher_states.len()
+    assert dec.relay_states.len() == st.relay_states.len()
+    assert dec.phase2_powered == st.phase2_powered
+    assert dec.phase2_energy_drain == st.phase2_energy_drain
+    assert dec.disk_manip_rate == st.disk_manip_rate
+    assert dec.last_io_moved == st.last_io_moved
+    assert dec.last_sync == st.last_sync
+    assert dec.local_player_hi == 0x1122_3344u64
+    assert dec.local_player_lo == 0x5566_7788u64
+    assert dec.grid_kind == RsGridKind.Pattern
+    assert dec.grid_search_mode == RsSearchMode.SyncedAuto
+    assert !dec.grid_exact_match
+    assert dec.grid_redstone_mode == 2u8
+    assert dec.grid_visible_rows == 6u32
+    assert rrs_t_approx_eq(dec.grid_scroll_y, 36.0f32, 0.0001f32)
+    assert dec.selected_drive_node == st.selected_drive_node
+    assert dec.selected_io_node == st.selected_io_node
+    assert dec.selected_controller_node == st.selected_controller_node
+    assert dec.controller_selected_row == 2i32
+    assert rrs_t_approx_eq(dec.controller_scroll_y, 12.5f32, 0.0001f32)
+    assert dec.monitor_selected_task == 0i32
+    assert rrs_t_approx_eq(dec.monitor_task_scroll_y, 8.0f32, 0.0001f32)
+    assert dec.selected_security_idx == 0u64
+    assert dec.selected_security_card == 4i32
+    assert dec.grid.query == "iron"
+    assert dec.grid.sort_key == storage.SortKey.Name
+    assert dec.grid.sort_dir == storage.SortDir.Asc
+    assert dec.grid.view_mode == GridViewMode.Items
+    assert dec.grid.entries.len() == st.grid.entries.len()
+    assert dec.grid.visible_rows.len() == 1u64
+
+    // Uncompressed mode carries literal "RSSV1\0\0\0" magic immediately after the 72 B MSAV1 header.
+    let raw_plain: Vec<u8> = encode_rs_live_save_with_compress(st, false)
+    assert raw_plain[save.BLOB_HEADER_BYTES + 0u64] == 0x52u8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 1u64] == 0x53u8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 2u64] == 0x53u8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 3u64] == 0x56u8
+    assert raw_plain[save.BLOB_HEADER_BYTES + 4u64] == 0x31u8
+    let dec_plain: RsLiveState = rrs_t_must_decode(raw_plain.view_of())
+    assert dec_plain.world.tick == st.world.tick
+
+    // Decoded state remains cleanly re-encodable and can continue ticking.
+    let re_raw: Vec<u8> = encode_rs_live_save(dec)
+    assert re_raw.len() == raw_a.len()
+    step_rs_server_tick(mut dec)
+    assert dec.world.tick == st.world.tick + 1u64
+}
+
+test "rs_live_save_rejects_tamper_truncation_bad_version_and_trailing" {
+    let st: RsLiveState = RsLiveState.with_demo()
+    let raw: Vec<u8> = encode_rs_live_save_with_compress(st, false)
+    let lim: u32 = RS_LIVE_SAVE_DEFAULT_MAX_BYTES
+
+    // 1. Tamper in header metadata (byte 12 = flags) -> BadChecksum (header CRC-32).
+    let tam_hdr: Vec<u8> = raw.clone()
+    tam_hdr[12u64] = tam_hdr[12u64] ^ 0x01u8
+    assert rrs_t_decode_err(tam_hdr.view_of(), lim) == .Some(save.SaveError.BadChecksum)
+
+    // 2. Tamper in BLAKE3 digest byte (byte 40) -> BadChecksum.
+    let tam_sig: Vec<u8> = raw.clone()
+    tam_sig[40u64] = tam_sig[40u64] ^ 0x80u8
+    assert rrs_t_decode_err(tam_sig.view_of(), lim) == .Some(save.SaveError.BadChecksum)
+
+    // 3. Tamper in payload body (last byte) -> BadChecksum (BLAKE3-256).
+    let tam_body: Vec<u8> = raw.clone()
+    let last: u64 = tam_body.len() - 1u64
+    tam_body[last] = tam_body[last] ^ 0xFFu8
+    assert rrs_t_decode_err(tam_body.view_of(), lim) == .Some(save.SaveError.BadChecksum)
+
+    // 4. Truncation at empty, partial magic, partial header, and partial payload -> Truncated.
+    let empty_buf: [u8; 1] = [0u8]
+    assert rrs_t_decode_err(empty_buf[0u64..0u64], lim) == .Some(save.SaveError.Truncated)
+    assert rrs_t_decode_err(raw.view_of()[0u64..4u64], lim) == .Some(save.SaveError.Truncated)
+    assert rrs_t_decode_err(raw.view_of()[0u64..40u64], lim) == .Some(save.SaveError.Truncated)
+    assert rrs_t_decode_err(raw.view_of()[0u64..last], lim) == .Some(save.SaveError.Truncated)
+
+    // 5. Trailing byte -> BadHeader.
+    let trailing: Vec<u8> = raw.clone()
+    trailing.push(0x00u8)
+    assert rrs_t_decode_err(trailing.view_of(), lim) == .Some(save.SaveError.BadHeader)
+
+    // 6. Wrong outer schema hash -> BadMagic.
+    let inner: [u8] = raw.view_of()[save.BLOB_HEADER_BYTES..raw.len()]
+    let bad_hash: Vec<u8> = save.encode_blob(0xDEAD_BEEF_0000_0001u64, 1u32, inner, false)
+    assert rrs_t_decode_err(bad_hash.view_of(), lim) == .Some(save.SaveError.BadMagic)
+
+    // 7. Unsupported outer version -> UnsupportedVersion.
+    let bad_outer_ver: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 99u32, inner, false)
+    assert rrs_t_decode_err(bad_outer_ver.view_of(), lim) == .Some(save.SaveError.UnsupportedVersion)
+
+    // 8. Unsupported inner version (re-signed in a valid MSAV1 frame) -> UnsupportedVersion.
+    let bad_inner: Vec<u8> = Vec.with_capacity<u8>(inner.len())
+    let k: u64 = 0u64
+    while k < inner.len() {
+        bad_inner.push(inner[k])
+        k += 1u64
+    }
+    bad_inner[8u64] = 2u8
+    let bad_inner_ver: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_inner.view_of(), false)
+    assert rrs_t_decode_err(bad_inner_ver.view_of(), lim) == .Some(save.SaveError.UnsupportedVersion)
+
+    // 9. Bad inner magic (re-signed) -> BadMagic.
+    let bad_magic_in: Vec<u8> = Vec.with_capacity<u8>(inner.len())
+    k = 0u64
+    while k < inner.len() {
+        bad_magic_in.push(inner[k])
+        k += 1u64
+    }
+    bad_magic_in[0u64] = 0x58u8
+    let bad_inner_magic: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_magic_in.view_of(), false)
+    assert rrs_t_decode_err(bad_inner_magic.view_of(), lim) == .Some(save.SaveError.BadMagic)
+
+    // 10. Non-zero inner reserved field (re-signed) -> BadHeader.
+    let bad_res_in: Vec<u8> = Vec.with_capacity<u8>(inner.len())
+    k = 0u64
+    while k < inner.len() {
+        bad_res_in.push(inner[k])
+        k += 1u64
+    }
+    bad_res_in[12u64] = 1u8
+    let bad_inner_res: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_res_in.view_of(), false)
+    assert rrs_t_decode_err(bad_inner_res.view_of(), lim) == .Some(save.SaveError.BadHeader)
+
+    // 11. Decompression / size cap exceeded -> TooLarge.
+    assert rrs_t_decode_err(raw.view_of(), 16u32) == .Some(save.SaveError.TooLarge)
+}
+
+// ---------------------------------------------------------------------------
+// 3. 6-Way Cable `MeshInstance` Emitter & Zero-Alloc Probe Tests
+// ---------------------------------------------------------------------------
+
+test "rs_cable_instances_6way_geometry_dye_isolation_and_far_origin" {
+    assert std.mem.size_of<marrow.MeshInstance>() == wire.MESH_INSTANCE_BYTES
+    assert wire.MESH_INSTANCE_BYTES == 64u64
+
+    // Build a 6-way cross centered at (10, 64, -5) using gray (universal) center.
+    let pool: RsNodePool = RsNodePool.new()
+    let center: u32 = RsNodePool.add_cable(mut pool, 0i32, 10i32, 64i32, -5i32, RS_COLOR_GRAY)
+    pool.active[center.to_u64()] = true
+    let _: u32 = RsNodePool.add_cable(mut pool, 0i32, 10i32, 63i32, -5i32, RS_COLOR_RED)
+    let _: u32 = RsNodePool.add_cable(mut pool, 0i32, 10i32, 65i32, -5i32, RS_COLOR_BLUE)
+    let _: u32 = RsNodePool.add_disk_drive(mut pool, 0i32, 10i32, 64i32, -6i32)
+    let _: u32 = RsNodePool.add_interface(mut pool, 0i32, 10i32, 64i32, -4i32)
+    let _: u32 = RsNodePool.add_controller(mut pool, 0i32, 9i32, 64i32, -5i32, RS_COLOR_LIGHT_BLUE, 1000i64, 500i64)
+    let _: u32 = RsNodePool.add_simple_node(mut pool, RsNodeKind.Grid, 0i32, 11i32, 64i32, -5i32, RS_COLOR_GREEN)
+
+    // Adjacent red vs blue cables do NOT connect to each other, only via gray.
+    let red_iso: u32 = RsNodePool.add_cable(mut pool, 0i32, 20i32, 64i32, 0i32, RS_COLOR_RED)
+    let blue_iso: u32 = RsNodePool.add_cable(mut pool, 0i32, 21i32, 64i32, 0i32, RS_COLOR_BLUE)
+    let red_pair: u32 = RsNodePool.add_cable(mut pool, 0i32, 20i32, 64i32, 1i32, RS_COLOR_RED)
+
+    // Cable in a different dimension must be ignored.
+    let _: u32 = RsNodePool.add_cable(mut pool, 1i32, 10i32, 64i32, -5i32, RS_COLOR_YELLOW)
+
+    // Removed (dead) cable must be ignored.
+    let dead: u32 = RsNodePool.add_cable(mut pool, 0i32, 20i32, 65i32, 0i32, RS_COLOR_RED)
+    assert RsNodePool.remove_node(mut pool, dead)
+
+    assert rs_cable_connect_mask(pool, center.to_u64()) == RS_CABLE_MASK_ALL
+    assert rs_cable_connect_mask(pool, red_iso.to_u64()) == RS_CABLE_MASK_SOUTH
+    assert rs_cable_connect_mask(pool, blue_iso.to_u64()) == 0u8
+    assert rs_cable_connect_mask(pool, red_pair.to_u64()) == RS_CABLE_MASK_NORTH
+    assert rs_cable_connect_mask(pool, dead.to_u64()) == 0u8
+
+    // Expected instances in dim 0:
+    // center (1+6=7) + down red (1+1=2) + up blue (1+1=2)
+    // + red_iso (1+1=2) + blue_iso (1+0=1) + red_pair (1+1=2) = 16.
+    let cam: [f64; 3] = [10.0f64, 64.0f64, -5.0f64]
+    let buf: Vec<u8> = Vec.filled<u8>(32u64 * wire.MESH_INSTANCE_BYTES, 0u8)
+    let emitted: u32 = emit_rs_cable_instances(pool, 0i32, cam, mut buf.view_of_mut())
+    assert emitted == 16u32
+
+    // Verify center core (idx 0) and 6 arms (idx 1..=6).
+    let raw: [u8] = buf.view_of()
+    let core: marrow.MeshInstance = rrs_t_must_read_inst(raw, 0u64)
+    assert rrs_t_approx_eq(core.rel_pos_sx[0], 0.5f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.rel_pos_sx[1], 0.5f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.rel_pos_sx[2], 0.5f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.rel_pos_sx[3], 0.25f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.scale_yz[0], 0.25f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.scale_yz[1], 0.25f32, 0.0001f32)
+    assert rrs_t_approx_eq(core.quat[3], 1.0f32, 0.0001f32)
+    assert core.rgba_le == ui.pack_rgba_le(0x474F_52FFu32)
+    assert core.light_mat[2] == RS_CABLE_EMISSIVE_ACTIVE
+
+    // Down (-Y): y = 0.5 - 0.3125 = 0.1875, scale = (0.25, 0.375, 0.25).
+    let arm_d: marrow.MeshInstance = rrs_t_must_read_inst(raw, 1u64)
+    assert rrs_t_approx_eq(arm_d.rel_pos_sx[1], 0.1875f32, 0.0001f32)
+    assert rrs_t_approx_eq(arm_d.scale_yz[0], 0.375f32, 0.0001f32)
+
+    // Up (+Y): y = 0.5 + 0.3125 = 0.8125.
+    let arm_u: marrow.MeshInstance = rrs_t_must_read_inst(raw, 2u64)
+    assert rrs_t_approx_eq(arm_u.rel_pos_sx[1], 0.8125f32, 0.0001f32)
+
+    // North (-Z): z = 0.1875, scale_z = 0.375.
+    let arm_n: marrow.MeshInstance = rrs_t_must_read_inst(raw, 3u64)
+    assert rrs_t_approx_eq(arm_n.rel_pos_sx[2], 0.1875f32, 0.0001f32)
+    assert rrs_t_approx_eq(arm_n.scale_yz[1], 0.375f32, 0.0001f32)
+
+    // South (+Z): z = 0.8125.
+    let arm_s: marrow.MeshInstance = rrs_t_must_read_inst(raw, 4u64)
+    assert rrs_t_approx_eq(arm_s.rel_pos_sx[2], 0.8125f32, 0.0001f32)
+
+    // West (-X): x = 0.1875, scale_x = 0.375.
+    let arm_w: marrow.MeshInstance = rrs_t_must_read_inst(raw, 5u64)
+    assert rrs_t_approx_eq(arm_w.rel_pos_sx[0], 0.1875f32, 0.0001f32)
+    assert rrs_t_approx_eq(arm_w.rel_pos_sx[3], 0.375f32, 0.0001f32)
+
+    // East (+X): x = 0.8125.
+    let arm_e: marrow.MeshInstance = rrs_t_must_read_inst(raw, 6u64)
+    assert rrs_t_approx_eq(arm_e.rel_pos_sx[0], 0.8125f32, 0.0001f32)
+
+    // All 16 dye colors produce distinct packed RGBA_LE tints and out-of-range defaults to gray.
+    let c: u8 = 0u8
+    while c < RS_COLOR_COUNT {
+        let tc: u32 = rs_cable_tint_rgba_le(c)
+        let o: u8 = c + 1u8
+        while o < RS_COLOR_COUNT {
+            assert tc != rs_cable_tint_rgba_le(o)
+            o += 1u8
+        }
+        c += 1u8
+    }
+    assert rs_dye_rgba(99u8) == rs_dye_rgba(RS_COLOR_GRAY)
+
+    // Far-origin f64 subtraction stays exact at 10,000,000 blocks from origin.
+    let far_buf: [u8; 448] = [0u8; 448]
+    let far_n: u32 = emit_rs_cable_one(
+        [10_000_000i32, 64i32, -10_000_000i32],
+        RS_CABLE_MASK_EAST,
+        RS_COLOR_CYAN,
+        false,
+        [10_000_000.25f64, 64.0f64, -9_999_999.75f64],
+        mut far_buf,
+        0u64,
+    )
+    assert far_n == 2u32
+    let far_core: marrow.MeshInstance = rrs_t_must_read_inst(far_buf, 0u64)
+    assert far_core.rel_pos_sx[0] == 0.25f32
+    assert far_core.rel_pos_sx[1] == 0.5f32
+    assert far_core.rel_pos_sx[2] == 0.25f32
+    assert far_core.rgba_le == ui.pack_rgba_le(0x169C_9CFFu32)
+    assert far_core.light_mat[2] == 0u8
+
+    // Undersized output buffer truncates cleanly without trapping.
+    let tiny: [u8; 100] = [0u8; 100]
+    assert emit_rs_cable_instances(pool, 0i32, cam, mut tiny) == 1u32
+    let micro: [u8; 63] = [0u8; 63]
+    assert emit_rs_cable_instances(pool, 0i32, cam, mut micro) == 0u32
+    assert read_rs_mesh_instance_le(micro, 0u64).is_none()
+
+    // Demo state cable at (1, 64, 0) connects West (Controller), East (DiskDrive), South (Monitor).
+    let demo: RsLiveState = RsLiveState.with_demo()
+    let demo_n: u32 = emit_rs_cable_instances(demo.world.nodes, 0i32, [0.0f64, 64.0f64, 0.0f64], mut buf.view_of_mut())
+    assert demo_n == 4u32
+
+    // Zero-allocation hot-path probe.
+    let recipes: craft.RecipeIndex = build_rs_core_recipes()
+    let acc: u64 = rrs_t_cable_emit_no_alloc(
+        pool,
+        recipes,
+        rs_recipe_item_key(RS_ITEM_DISK_64K),
+        cam,
+        mut buf.view_of_mut(),
+        128u32,
+    )
+    assert acc > 0u64
+}
+
+test "rs_recipes_all_families_tools_and_key_disjointness" {
+    let idx: craft.RecipeIndex = build_rs_core_recipes()
+    let out: Vec<u32> = Vec.new<u32>()
+    let d_net: u8 = RS_COLOR_DEFAULT_NETWORK
+
+    // Every single one of the 22 dyed families has 15 non-default recolor recipes.
+    let bases: [u32; 22] = [
+        RS_CABLE, RS_CONTROLLER, RS_CREATIVE_CONTROLLER, RS_GRID, RS_CRAFTING_GRID,
+        RS_PATTERN_GRID, RS_IMPORTER, RS_EXPORTER, RS_EXTERNAL_STORAGE, RS_DETECTOR,
+        RS_CONSTRUCTOR, RS_DESTRUCTOR, RS_WIRELESS_TRANSMITTER, RS_NETWORK_RECEIVER,
+        RS_NETWORK_TRANSMITTER, RS_SECURITY_MANAGER, RS_RELAY, RS_DISK_INTERFACE,
+        RS_CRAFTER, RS_AUTOCRAFTER_MANAGER, RS_AUTOCRAFTING_MONITOR, RS_NETWORK_MONITOR,
+    ]
+    let defaults: [u8; 22] = [
+        RS_COLOR_DEFAULT_CABLE, d_net, d_net, d_net, d_net,
+        d_net, d_net, d_net, d_net, d_net,
+        d_net, d_net, d_net, d_net,
+        d_net, d_net, d_net, d_net,
+        d_net, d_net, d_net, d_net,
+    ]
+    let recolor_total: u32 = 0u32
+    let fi: u64 = 0u64
+    while fi < 22u64 {
+        let base_id: u32 = bases[fi]
+        let def_c: u8 = defaults[fi]
+        let c: u8 = 0u8
+        while c < RS_COLOR_COUNT {
+            let n: u32 = craft.RecipeIndex.recipes_producing(idx, rs_recipe_block_key(base_id, c), mut out)
+            if c == def_c {
+                if base_id == RS_CREATIVE_CONTROLLER {
+                    assert n == 0u32
+                } else {
+                    assert n == 1u32
+                }
+            } else {
+                assert n == 1u32
+                let r: craft.RecipeDef = idx.recipes[out[0u64].to_u64()]
+                assert r.kind == craft.RecipeKind.Shapeless
+                assert r.in_len == 2u16
+                recolor_total += 1u32
+            }
+            c += 1u8
+        }
+        fi += 1u64
+    }
+    assert recolor_total == RS_RECOLOR_RECIPE_COUNT
+
+    // Tools, cards, handheld wireless terminals, and cable covers all have recipes.
+    let tools: [u32; 10] = [
+        RS_WRENCH, RS_CONFIGURATION_CARD, RS_NETWORK_CARD, RS_SECURITY_CARD,
+        RS_FALLBACK_SECURITY_CARD, RS_WIRELESS_GRID, RS_WIRELESS_AUTOCRAFTING_MONITOR,
+        RS_WIRELESS_NETWORK_MONITOR, RS_COVER, RS_HOLLOW_COVER,
+    ]
+    let ti: u64 = 0u64
+    while ti < 10u64 {
+        rrs_t_assert_has_producer(idx, rs_recipe_item_key(tools[ti]), mut out)
+        ti += 1u64
+    }
+
+    // Disjointness across previously colliding raw ID (crafting_grid light_blue vs 64b fluid part).
+    assert rs_block_key(RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE) == RS_FLUID_PART_64K
+    assert rs_recipe_block_key(RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE) != rs_recipe_item_key(RS_FLUID_PART_64K)
+
+    // Key ranges stay strictly disjoint across blocks, pure items, vanilla items, and dyes.
+    let all_keys: Vec<u64> = Vec.new<u64>()
+    let b: u32 = 1u32
+    while b <= 39u32 {
+        let c: u8 = 0u8
+        while c < RS_COLOR_COUNT {
+            all_keys.push(rs_recipe_block_key(b, c))
+            c += 1u8
+        }
+        b += 1u32
+    }
+    let it: u32 = 100u32
+    while it <= 166u32 {
+        all_keys.push(rs_recipe_item_key(it))
+        it += 1u32
+    }
+    let v: u32 = 1u32
+    while v <= 28u32 {
+        all_keys.push(rs_recipe_vanilla_key(RS_VANILLA_KEY_BASE + v))
+        v += 1u32
+    }
+    let dc: u8 = 0u8
+    while dc < RS_COLOR_COUNT {
+        all_keys.push(rs_recipe_dye_key(dc))
+        dc += 1u8
+    }
+    all_keys.sort()
+    let ki: u64 = 1u64
+    while ki < all_keys.len() {
+        assert all_keys[ki] > all_keys[ki - 1u64]
+        ki += 1u64
+    }
+}
+
+test "rs_live_save_full_catalog_roundtrip_and_inner_validation" {
+    let st: RsLiveState = RsLiveState.with_demo()
+    st.world.recipes = build_rs_core_recipes()
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+
+    let tags: Vec<str> = Vec.new<str>()
+    tags.push("ingots")
+    tags.push("metals")
+    let _: u32 = GridView.upsert_entry(mut st.grid, storage.GridEntry {
+        key_bits: iron.bits
+        id: RS_DEMO_ITEM_IRON
+        count: 999i64
+        recent_tick: 42u64
+        name: "Iron Ingot"
+        mod_id: "minecraft"
+        tags: move tags
+        tooltip: "Smelted iron"
+    })
+    st.emitted_constructors.push(ConstructorPlan {
+        dim: -1i32
+        x: 3i32
+        y: 12i32
+        z: -9i32
+        facing: BlockFacing.North
+        key: iron
+        count: 16i64
+        mode: ConstructorMode.DropItem
+        autocraft: true
+    })
+    st.emitted_destructors.push(DestructorPlan {
+        dim: 1i32
+        x: -4i32
+        y: 80i32
+        z: 7i32
+        facing: BlockFacing.Down
+        key: resource.key_empty()
+        pickup_items: true
+        silk_touch: true
+        fortune_level: RS_MAX_FORTUNE_LEVEL
+    })
+
+    let raw_comp: Vec<u8> = encode_rs_live_save(st)
+    let raw_plain: Vec<u8> = encode_rs_live_save_with_compress(st, false)
+    assert raw_comp.len() < raw_plain.len()
+
+    let dec: RsLiveState = rrs_t_must_decode(raw_comp.view_of())
+    assert craft.RecipeIndex.recipe_count(dec.world.recipes) == RS_TOTAL_RECIPE_COUNT
+    let avail: Vec<(u64, i64)> = rrs_t_raw_vanilla_stock()
+    rrs_t_assert_can_plan(
+        dec.world.recipes,
+        craft.TagStore.new(),
+        avail.view_of(),
+        rs_recipe_item_key(RS_ITEM_DISK_64K),
+        1i64,
+    )
+    assert dec.emitted_constructors.len() == 1u64
+    assert dec.emitted_constructors[0u64].mode == ConstructorMode.DropItem
+    assert dec.emitted_constructors[0u64].autocraft
+    assert dec.emitted_constructors[0u64].facing == BlockFacing.North
+    assert dec.emitted_destructors.len() == 1u64
+    assert dec.emitted_destructors[0u64].pickup_items
+    assert dec.emitted_destructors[0u64].silk_touch
+    assert dec.emitted_destructors[0u64].fortune_level == RS_MAX_FORTUNE_LEVEL
+    assert dec.grid.entries[0u64].tags.len() == 2u64
+    assert dec.grid.entries[0u64].tags[1u64] == "metals"
+    assert dec.grid.entries[0u64].tooltip == "Smelted iron"
+
+    // Re-encoding after decode matches byte-for-byte.
+    let re: Vec<u8> = encode_rs_live_save(dec)
+    assert re.len() == raw_comp.len()
+    let i: u64 = 0u64
+    while i < re.len() {
+        assert re[i] == raw_comp[i]
+        i += 1u64
+    }
+
+    // Inner payload edge cases wrapped in a valid MSAV1 frame.
+    let lim: u32 = RS_LIVE_SAVE_DEFAULT_MAX_BYTES
+    let short_in: [u8; 8] = [0x52u8, 0x53u8, 0x53u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8]
+    let short_blob: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, short_in, false)
+    assert rrs_t_decode_err(short_blob.view_of(), lim) == .Some(save.SaveError.Truncated)
+
+    let hdr_only: [u8; 16] = [
+        0x52u8, 0x53u8, 0x53u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    let hdr_blob: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, hdr_only, false)
+    assert rrs_t_decode_err(hdr_blob.view_of(), lim) == .Some(save.SaveError.Truncated)
+
+    let inner: [u8] = raw_plain.view_of()[save.BLOB_HEADER_BYTES..raw_plain.len()]
+    let with_extra: Vec<u8> = Vec.with_capacity<u8>(inner.len() + 1u64)
+    let k: u64 = 0u64
+    while k < inner.len() {
+        with_extra.push(inner[k])
+        k += 1u64
+    }
+    with_extra.push(0xAAu8)
+    let extra_blob: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, with_extra.view_of(), false)
+    assert rrs_t_decode_err(extra_blob.view_of(), lim) == .Some(save.SaveError.BadHeader)
+
+    // Out-of-range selected_security_card (last 4 bytes = 18) -> BadHeader.
+    let bad_card_in: Vec<u8> = Vec.with_capacity<u8>(inner.len())
+    k = 0u64
+    while k < inner.len() {
+        bad_card_in.push(inner[k])
+        k += 1u64
+    }
+    let tail_off: u64 = bad_card_in.len() - 4u64
+    bad_card_in[tail_off] = 18u8
+    bad_card_in[tail_off + 1u64] = 0u8
+    bad_card_in[tail_off + 2u64] = 0u8
+    bad_card_in[tail_off + 3u64] = 0u8
+    let bad_card_blob: Vec<u8> = save.encode_blob(RS_LIVE_SAVE_SCHEMA_HASH, 1u32, bad_card_in.view_of(), false)
+    assert rrs_t_decode_err(bad_card_blob.view_of(), lim) == .Some(save.SaveError.BadHeader)
+
+    // Extreme i32 coordinate boundary in rs_cable_connect_mask must not overflow.
+    let epool: RsNodePool = RsNodePool.new()
+    let max_c: u32 = RsNodePool.add_cable(mut epool, 0i32, 2_147_483_647i32, 0i32, 0i32, RS_COLOR_GRAY)
+    let min_c: u32 = RsNodePool.add_cable(mut epool, 0i32, -2_147_483_647i32 - 1i32, 0i32, 0i32, RS_COLOR_GRAY)
+    assert rs_cable_connect_mask(epool, max_c.to_u64()) == 0u8
+    assert rs_cable_connect_mask(epool, min_c.to_u64()) == 0u8
+}

@@ -1,0 +1,710 @@
+namespace mekanism
+
+// Tests for `mods/mekanism/save_net.blood`:
+// - `MKSV1` unified save/load round-trip on empty, demo, and populated states
+// - Rejection of tampered bytes (every byte position), truncation, trailing bytes,
+//   bad outer schema hash/version, bad inner magic/version, and reserved bits
+// - Round-trip and malformed-frame rejection for all 8 `MekC2sPacket` variants
+// - Authoritative `apply_mek_c2s` validation: stale-rev rejection, out-of-range
+//   index/face/y-bound/non-factory/meltdown rejection, and parameter clamping
+// - `MekS2cSync` snapshot and wire codec round-trip, rejection, and `@budget(max_heap_allocs: 0)`
+
+priv fn msn_test_copy_vec(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn msn_test_assert_c2s_roundtrip(pkt: MekC2sPacket, expected_len: u64) {
+    let raw: Vec<u8> = encode_mek_c2s(pkt)
+    assert raw.len() == expected_len
+    assert decode_mek_c2s(raw.view_of()) is .Ok(dec) && dec == pkt
+    // Every proper prefix must be rejected.
+    let i: u64 = 0u64
+    while i < raw.len() {
+        assert decode_mek_c2s(raw.view_of()[0u64..i]) is .Err(_)
+        i += 1u64
+    }
+    // Trailing byte must be rejected.
+    let extra: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    extra.push(0u8)
+    assert decode_mek_c2s(extra.view_of()) is .Err(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msn_test_c2s_hot_budget(mut st: MekModState, mut scratch: [u8]) -> bool {
+    let pkt: MekC2sPacket = .SetFissionBurnRate {
+        screen_rev: 7u32,
+        reactor_idx: 0u32,
+        burn_rate_droplets: 162i64,
+    }
+    let n: u64 = encode_mek_c2s_into(pkt, mut scratch)
+    if n == 0u64 {
+        return false
+    }
+    let .Ok(dec) = decode_mek_c2s(scratch[0u64..n]) else {
+        return false
+    }
+    apply_mek_c2s(mut st, dec, 7u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msn_test_s2c_hot_budget(st: MekModState, mut scratch: [u8]) -> bool {
+    let snap: MekS2cSync = snapshot_mek_s2c(st, 9u32)
+    if !encode_mek_s2c_into(snap, mut scratch) {
+        return false
+    }
+    decode_mek_s2c(scratch) is .Ok(dec) && dec == snap
+}
+
+test "mek_save_net_empty_and_demo_roundtrip" {
+    let empty: MekModState = MekModState.new()
+    let empty_raw: Vec<u8> = encode_mek_mod_save(empty)
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(empty_raw.view_of())
+    assert hdr_res is .Ok(hdr)
+        && hdr.schema_hash == MEK_SAVE_SCHEMA_HASH
+        && hdr.schema_version == MEK_SAVE_SCHEMA_VERSION
+
+    let es_res: Result<MekSaveSummary, str> = decode_mek_mod_save(empty_raw.view_of())
+    let .Ok(es) = es_res else {
+        assert false
+        return
+    }
+    assert es.schema_version == 1u32
+    assert es.tick == 0u64
+    assert es.active_screen == .None
+    assert es.machine_count == 0u32
+    assert es.fission_count == 0u32
+    assert es.fusion_count == 0u32
+    assert es.miner_count == 0u32
+    assert es.qio_freq_count == 0u32
+    assert es.rad_chunk_count == 0u32
+    assert es.rad_entity_count == 0u32
+
+    let demo: MekModState = MekModState.with_demo()
+    demo.tick = 420u64
+    demo.env.world_tick = 420u64
+    demo.env.rain_pct = 55u8
+    demo.active_screen = .Fission
+    demo.selected_id = 1u32
+    demo.temp_celsius = true
+    demo.dark = true
+    demo.ui.machine_redstone_mode = kit_vanilla.REDSTONE_HIGH
+    demo.ui.factory_redstone_mode = kit_vanilla.REDSTONE_LOW
+    demo.ui.miner_redstone_mode = kit_vanilla.REDSTONE_HIGH
+    demo.ui.qio_selected_freq = 1u32
+    demo.ui.machine_side_config_open = true
+    thermo.RadiationField.emit(mut demo.radiation, 0i32, 3i32, -2i32, 1_500i64)
+    demo.radiation.entity_id.push(99u64)
+    demo.radiation.entity_dose_nsv.push(250_000i64)
+
+    let arr: QioDriveArray = QioDriveArray.new(7u32, 0i32, 5i32, 64i32, 8i32)
+    arr.priority = 3i32
+    let offline_disk: storage.StorageDisk = qio_new_drive(.HyperDense, 11u64, 22u64)
+    let _ins: bool = QioDriveArray.insert_drive(mut arr, 2u64, .HyperDense, move offline_disk)
+    demo.qio_arrays.push(move arr)
+
+    let raw: Vec<u8> = encode_mek_mod_save(demo)
+    let .Ok(sum) = decode_mek_mod_save(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert sum.tick == 420u64
+    assert sum.active_screen == .Fission
+    assert sum.selected_id == 1u32
+    assert sum.temp_celsius
+    assert sum.dark
+    assert sum.env.rain_pct == 55u8
+    assert sum.machine_redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert sum.factory_redstone_mode == kit_vanilla.REDSTONE_LOW
+    assert sum.turbine_vent_mode == MEK_GUI_VENT_DUMP_EXCESS
+    assert sum.miner_redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert sum.qio_selected_freq == 1u32
+    assert sum.qio_sort_mode == MEK_GUI_SORT_COUNT
+    assert sum.qio_sort_desc
+    assert sum.machine_count == 3u32
+    assert sum.fission_count == 1u32
+    assert sum.turbine_count == 1u32
+    assert sum.fusion_count == 1u32
+    assert sum.miner_count == 1u32
+    assert sum.qio_freq_count == 2u32
+    assert sum.qio_array_count == 1u32
+    assert sum.rad_chunk_count == 1u32
+    assert sum.rad_entity_count == 1u32
+
+    // Full state restore preserves recipes and restores every subsystem atomically.
+    let loaded: MekModState = MekModState.new()
+    register_ore_5x_recipes(mut loaded.recipes, osmium_chain_keys())
+    craft.RecipeIndex.build(mut loaded.recipes)
+    let recipe_cnt: u32 = craft.RecipeIndex.recipe_count(loaded.recipes)
+    assert load_mek_mod_save(raw.view_of(), mut loaded) is .Ok(sum2) && sum2 == sum
+    assert craft.RecipeIndex.recipe_count(loaded.recipes) == recipe_cnt
+    assert loaded.tick == 420u64
+    assert loaded.ui.machine_side_config_open
+    assert loaded.ui.qio_freq_names.len() == 2u64
+    assert loaded.ui.miner_filter_labels.len() == 1u64
+    assert loaded.qio_arrays.len() == 1u64
+    assert loaded.qio_arrays[0u64].slot_occupied[2u64]
+    assert loaded.qio_arrays[0u64].offline_disks.len() == 1u64
+    assert thermo.RadiationField.get_chunk(loaded.radiation, 0i32, 3i32, -2i32) == 1_500i64
+    assert thermo.RadiationField.entity_dose(loaded.radiation, 99u64) == 250_000i64
+
+    // Failed load must not mutate `loaded`.
+    let bad: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    bad[0u64] = bad[0u64] ^ 0xFFu8
+    assert load_mek_mod_save(bad.view_of(), mut loaded) is .Err(_)
+    assert loaded.tick == 420u64
+    assert loaded.miners.len() == 1u64
+}
+
+test "mek_save_net_rejects_tamper_truncation_and_bad_versions" {
+    let st: MekModState = MekModState.with_demo()
+    let raw: Vec<u8> = encode_mek_mod_save(st)
+
+    // Truncations across header, digest, and payload.
+    assert decode_mek_mod_save([]) is .Err(_)
+    let cut: u64 = 1u64
+    while cut < raw.len() {
+        assert decode_mek_mod_save(raw.view_of()[0u64..cut]) is .Err(_)
+        cut = if cut < 80u64 { cut + 1u64 } else { cut + 37u64 }
+    }
+    assert decode_mek_mod_save(raw.view_of()[0u64..raw.len() - 1u64]) is .Err(_)
+
+    // Trailing byte.
+    let extra: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    extra.push(0xAAu8)
+    assert decode_mek_mod_save(extra.view_of()) is .Err(_)
+
+    // Single-bit flips across header, CRC-32, BLAKE3-256, and payload body.
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let mut_buf: Vec<u8> = msn_test_copy_vec(raw.view_of())
+        mut_buf[pos] = mut_buf[pos] ^ 0x01u8
+        assert decode_mek_mod_save(mut_buf.view_of()) is .Err(_)
+        pos = if pos < 96u64 { pos + 1u64 } else { pos + 41u64 }
+    }
+    let last_flip: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    last_flip[last_flip.len() - 1u64] = last_flip[last_flip.len() - 1u64] ^ 0x80u8
+    assert decode_mek_mod_save(last_flip.view_of()) is .Err(_)
+
+    // Re-authenticated outer frames with wrong schema hash, wrong version, bad inner magic,
+    // bad inner version, non-zero reserved byte, and trailing inner payload byte.
+    let dec_outer_res: Result<save.DecodedBlob, save.SaveError> =
+        try save.decode_blob(raw.view_of(), MEK_SAVE_MAX_RAW_BYTES)
+    let .Ok(dec_outer) = dec_outer_res else {
+        assert false
+        return
+    }
+    let inner: [u8] = dec_outer.payload.view_of()
+
+    let wrong_hash: Vec<u8> = save.encode_blob(MEK_POOL_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, inner, false)
+    assert decode_mek_mod_save(wrong_hash.view_of()) is .Err(_)
+
+    let wrong_ver: Vec<u8> = save.encode_blob(MEK_SAVE_SCHEMA_HASH, 2u32, inner, false)
+    assert decode_mek_mod_save(wrong_ver.view_of()) is .Err(_)
+
+    let bad_magic_in: Vec<u8> = msn_test_copy_vec(inner)
+    bad_magic_in[4u64] = 0x32u8
+    let bad_magic: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_magic_in.view_of(), false)
+    assert decode_mek_mod_save(bad_magic.view_of()) is .Err(_)
+
+    let bad_iver_in: Vec<u8> = msn_test_copy_vec(inner)
+    wire.put_u32_le(mut bad_iver_in, 8u64, 99u32)
+    let bad_iver: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_iver_in.view_of(), false)
+    assert decode_mek_mod_save(bad_iver.view_of()) is .Err(_)
+
+    let bad_res_in: Vec<u8> = msn_test_copy_vec(inner)
+    bad_res_in[45u64] = 1u8
+    let bad_res: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_res_in.view_of(), false)
+    assert decode_mek_mod_save(bad_res.view_of()) is .Err(_)
+
+    let bad_rain_in: Vec<u8> = msn_test_copy_vec(inner)
+    bad_rain_in[7u64] = 101u8
+    let bad_rain: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_rain_in.view_of(), false)
+    assert decode_mek_mod_save(bad_rain.view_of()) is .Err(_)
+
+    let trail_in: Vec<u8> = msn_test_copy_vec(inner)
+    trail_in.push(0u8)
+    let trail_blob: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, trail_in.view_of(), false)
+    assert decode_mek_mod_save(trail_blob.view_of()) is .Err(_)
+
+    let short_blob: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, inner[0u64..16u64], false)
+    assert decode_mek_mod_save(short_blob.view_of()) is .Err(_)
+
+    // Corrupt a byte inside an embedded subsection (machines blob).
+    let bad_sub_in: Vec<u8> = msn_test_copy_vec(inner)
+    bad_sub_in[70u64] = bad_sub_in[70u64] ^ 0xFFu8
+    let bad_sub: Vec<u8> =
+        save.encode_blob(MEK_SAVE_SCHEMA_HASH, MEK_SAVE_SCHEMA_VERSION, bad_sub_in.view_of(), false)
+    assert decode_mek_mod_save(bad_sub.view_of()) is .Err(_)
+}
+
+test "mek_save_net_c2s_wire_roundtrip_and_rejections" {
+    msn_test_assert_c2s_roundtrip(
+        .SetFissionBurnRate { screen_rev: 1u32, reactor_idx: 2u32, burn_rate_droplets: 8_100i64 },
+        20u64,
+    )
+    msn_test_assert_c2s_roundtrip(
+        .FissionScram { screen_rev: 2u32, reactor_idx: 0u32, scram: true },
+        13u64,
+    )
+    msn_test_assert_c2s_roundtrip(
+        .SetFusionInjection { screen_rev: 3u32, reactor_idx: 1u32, injection_rate: 44u8 },
+        13u64,
+    )
+    msn_test_assert_c2s_roundtrip(
+        .SetMinerConfig {
+            screen_rev: 4u32,
+            miner_idx: 0u32,
+            radius: 24u8,
+            min_y: -64i16,
+            max_y: 320i16,
+            silk_touch: true,
+            inverse_mode: false,
+            auto_pull: true,
+            auto_eject: true,
+            running: false,
+            replace_state: 12u32,
+        },
+        22u64,
+    )
+    msn_test_assert_c2s_roundtrip(.SetQioFreq { screen_rev: 5u32, freq_idx: 3u32 }, 12u64)
+    msn_test_assert_c2s_roundtrip(
+        .CycleRedstone { screen_rev: 6u32, target: .Miner },
+        9u64,
+    )
+    msn_test_assert_c2s_roundtrip(
+        .ToggleSideConfig { screen_rev: 7u32, machine_idx: 1u32, face: 4u8 },
+        13u64,
+    )
+    msn_test_assert_c2s_roundtrip(.ToggleAutoSort { screen_rev: 8u32, machine_idx: 1u32 }, 12u64)
+
+    // Bad magic, version, opcode, bool byte, flags, and enum tag.
+    let scram: Vec<u8> = encode_mek_c2s(.FissionScram { screen_rev: 1u32, reactor_idx: 0u32, scram: false })
+    let bad_m: Vec<u8> = msn_test_copy_vec(scram.view_of())
+    bad_m[1u64] = 0x58u8
+    assert decode_mek_c2s(bad_m.view_of()) is .Err(_)
+
+    let bad_v: Vec<u8> = msn_test_copy_vec(scram.view_of())
+    bad_v[2u64] = 2u8
+    assert decode_mek_c2s(bad_v.view_of()) is .Err(_)
+
+    let bad_op: Vec<u8> = msn_test_copy_vec(scram.view_of())
+    bad_op[3u64] = 99u8
+    assert decode_mek_c2s(bad_op.view_of()) is .Err(_)
+
+    let bad_bool: Vec<u8> = msn_test_copy_vec(scram.view_of())
+    bad_bool[12u64] = 2u8
+    assert decode_mek_c2s(bad_bool.view_of()) is .Err(_)
+
+    let rs: Vec<u8> = encode_mek_c2s(.CycleRedstone { screen_rev: 1u32, target: .Machine })
+    let bad_rs: Vec<u8> = msn_test_copy_vec(rs.view_of())
+    bad_rs[8u64] = 3u8
+    assert decode_mek_c2s(bad_rs.view_of()) is .Err(_)
+
+    let mcfg: Vec<u8> = encode_mek_c2s(.SetMinerConfig {
+        screen_rev: 1u32,
+        miner_idx: 0u32,
+        radius: 10u8,
+        min_y: 0i16,
+        max_y: 10i16,
+        silk_touch: false,
+        inverse_mode: false,
+        auto_pull: false,
+        auto_eject: false,
+        running: false,
+        replace_state: 0u32,
+    })
+    let bad_mf: Vec<u8> = msn_test_copy_vec(mcfg.view_of())
+    bad_mf[13u64] = 0x80u8
+    assert decode_mek_c2s(bad_mf.view_of()) is .Err(_)
+
+    // Zero-alloc fixed buffer too small returns 0.
+    let tiny: [u8; 4] = [0u8; 4]
+    assert encode_mek_c2s_into(.ToggleAutoSort { screen_rev: 1u32, machine_idx: 0u32 }, mut tiny) == 0u64
+
+    // Distinct deterministic channel hashes matching `xxh64`.
+    assert mek_c2s_channel_hash() == std.hash.xxh64("mekanism:c2s", 0u64)
+    assert mek_s2c_channel_hash() == std.hash.xxh64("mekanism:s2c", 0u64)
+    assert mek_c2s_channel_hash() != mek_s2c_channel_hash()
+    assert next_mek_screen_rev(0u32) == 1u32
+    assert next_mek_screen_rev(std.u32.MAX) == 1u32
+}
+
+test "mek_save_net_apply_c2s_validation_clamp_and_stale_rev" {
+    let st: MekModState = MekModState.with_demo()
+    let rev: u32 = 1u32
+
+    // Stale / mismatched revision is rejected without mutating state.
+    let prev_burn: i64 = st.multiblocks.fissions[0u64].inner.burn_rate_target
+    assert !apply_mek_c2s(
+        mut st,
+        .SetFissionBurnRate { screen_rev: 0u32, reactor_idx: 0u32, burn_rate_droplets: 0i64 },
+        rev,
+    )
+    assert st.multiblocks.fissions[0u64].inner.burn_rate_target == prev_burn
+
+    // Fission burn rate clamps negative to 0 and huge values to max_burn_rate.
+    let max_burn: i64 = FissionWrap.max_burn_rate(st.multiblocks.fissions[0u64])
+    assert apply_mek_c2s(
+        mut st,
+        .SetFissionBurnRate { screen_rev: rev, reactor_idx: 0u32, burn_rate_droplets: 999_999_999i64 },
+        rev,
+    )
+    assert st.multiblocks.fissions[0u64].inner.burn_rate_target == max_burn
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(
+        mut st,
+        .SetFissionBurnRate { screen_rev: rev, reactor_idx: 0u32, burn_rate_droplets: -50i64 },
+        rev,
+    )
+    assert st.multiblocks.fissions[0u64].inner.burn_rate_target == 0i64
+    // Out-of-range reactor index rejected.
+    assert !apply_mek_c2s(
+        mut st,
+        .SetFissionBurnRate { screen_rev: rev, reactor_idx: 9u32, burn_rate_droplets: 81i64 },
+        rev,
+    )
+
+    // Fission SCRAM and reset/activate, plus melted-down rejection.
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(mut st, .FissionScram { screen_rev: rev, reactor_idx: 0u32, scram: true }, rev)
+    assert st.multiblocks.fissions[0u64].inner.scram
+    assert !st.multiblocks.fissions[0u64].inner.active
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(mut st, .FissionScram { screen_rev: rev, reactor_idx: 0u32, scram: false }, rev)
+    assert !st.multiblocks.fissions[0u64].inner.scram
+    assert st.multiblocks.fissions[0u64].inner.active
+
+    // Fusion injection clamps > 98 to 98 and rounds odd values down to even.
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(
+        mut st,
+        .SetFusionInjection { screen_rev: rev, reactor_idx: 0u32, injection_rate: 255u8 },
+        rev,
+    )
+    assert st.multiblocks.fusions[0u64].injection_rate == FUSION_MAX_INJECTION_RATE
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(
+        mut st,
+        .SetFusionInjection { screen_rev: rev, reactor_idx: 0u32, injection_rate: 17u8 },
+        rev,
+    )
+    assert st.multiblocks.fusions[0u64].injection_rate == 16u8
+    assert !apply_mek_c2s(
+        mut st,
+        .SetFusionInjection { screen_rev: rev, reactor_idx: 4u32, injection_rate: 10u8 },
+        rev,
+    )
+
+    // Miner config rejects min_y > max_y and out-of-range index; clamps radius to 1..=32.
+    rev = next_mek_screen_rev(rev)
+    let prev_r: u8 = st.miners[0u64].config.radius
+    assert !apply_mek_c2s(
+        mut st,
+        .SetMinerConfig {
+            screen_rev: rev,
+            miner_idx: 0u32,
+            radius: 12u8,
+            min_y: 64i16,
+            max_y: 16i16,
+            silk_touch: true,
+            inverse_mode: false,
+            auto_pull: false,
+            auto_eject: false,
+            running: false,
+            replace_state: 0u32,
+        },
+        rev,
+    )
+    assert st.miners[0u64].config.radius == prev_r
+    assert apply_mek_c2s(
+        mut st,
+        .SetMinerConfig {
+            screen_rev: rev,
+            miner_idx: 0u32,
+            radius: 0u8,
+            min_y: -16i16,
+            max_y: 32i16,
+            silk_touch: true,
+            inverse_mode: true,
+            auto_pull: false,
+            auto_eject: true,
+            running: false,
+            replace_state: 5u32,
+        },
+        rev,
+    )
+    assert st.miners[0u64].config.radius == MINER_MIN_RADIUS
+    assert st.miners[0u64].config.silk_touch
+    assert !st.miners[0u64].running
+    assert st.miners[0u64].config.replace_state == 5u32
+    rev = next_mek_screen_rev(rev)
+    assert apply_mek_c2s(
+        mut st,
+        .SetMinerConfig {
+            screen_rev: rev,
+            miner_idx: 0u32,
+            radius: 200u8,
+            min_y: -16i16,
+            max_y: 32i16,
+            silk_touch: false,
+            inverse_mode: false,
+            auto_pull: true,
+            auto_eject: true,
+            running: true,
+            replace_state: 0u32,
+        },
+        rev,
+    )
+    assert st.miners[0u64].config.radius == MINER_MAX_RADIUS
+    assert st.miners[0u64].total_sections == MinerConfig.total_sections(st.miners[0u64].config)
+    assert !apply_mek_c2s(
+        mut st,
+        .SetMinerConfig {
+            screen_rev: rev,
+            miner_idx: 5u32,
+            radius: 8u8,
+            min_y: 0i16,
+            max_y: 8i16,
+            silk_touch: false,
+            inverse_mode: false,
+            auto_pull: false,
+            auto_eject: false,
+            running: false,
+            replace_state: 0u32,
+        },
+        rev,
+    )
+
+    // QIO frequency selection and out-of-range rejection.
+    st.ui.qio_freq_dropdown_open = true
+    rev = next_mek_screen_rev(rev)
+    assert !apply_mek_c2s(mut st, .SetQioFreq { screen_rev: rev, freq_idx: 2u32 }, rev)
+    assert st.ui.qio_freq_dropdown_open
+    assert apply_mek_c2s(mut st, .SetQioFreq { screen_rev: rev, freq_idx: 1u32 }, rev)
+    assert st.ui.qio_selected_freq == 1u32
+    assert !st.ui.qio_freq_dropdown_open
+
+    // Redstone cycling wraps 0 -> 1 -> 2 -> 0.
+    assert st.ui.machine_redstone_mode == kit_vanilla.REDSTONE_IGNORE
+    assert apply_mek_c2s(mut st, .CycleRedstone { screen_rev: rev, target: .Machine }, rev)
+    assert st.ui.machine_redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert apply_mek_c2s(mut st, .CycleRedstone { screen_rev: rev, target: .Machine }, rev)
+    assert st.ui.machine_redstone_mode == kit_vanilla.REDSTONE_LOW
+    assert apply_mek_c2s(mut st, .CycleRedstone { screen_rev: rev, target: .Machine }, rev)
+    assert st.ui.machine_redstone_mode == kit_vanilla.REDSTONE_IGNORE
+    assert apply_mek_c2s(mut st, .CycleRedstone { screen_rev: rev, target: .Factory }, rev)
+    assert st.ui.factory_redstone_mode == kit_vanilla.REDSTONE_HIGH
+    assert apply_mek_c2s(mut st, .CycleRedstone { screen_rev: rev, target: .Miner }, rev)
+    assert st.ui.miner_redstone_mode == kit_vanilla.REDSTONE_HIGH
+
+    // Side config cycles face and rejects face >= 6 or bad machine_idx.
+    assert !apply_mek_c2s(mut st, .ToggleSideConfig { screen_rev: rev, machine_idx: 0u32, face: 6u8 }, rev)
+    assert !apply_mek_c2s(mut st, .ToggleSideConfig { screen_rev: rev, machine_idx: 9u32, face: 0u8 }, rev)
+    assert get_side_mode(st.machines.side_cfg[0u64], 0u8) == .Input
+    assert apply_mek_c2s(mut st, .ToggleSideConfig { screen_rev: rev, machine_idx: 0u32, face: 0u8 }, rev)
+    assert get_side_mode(st.machines.side_cfg[0u64], 0u8) == .Output
+
+    // Auto-sort rejects non-factory (idx 0) and toggles factory (idx 1).
+    assert !apply_mek_c2s(mut st, .ToggleAutoSort { screen_rev: rev, machine_idx: 0u32 }, rev)
+    assert !apply_mek_c2s(mut st, .ToggleAutoSort { screen_rev: rev, machine_idx: 9u32 }, rev)
+    assert st.machines.auto_sort[1u64]
+    assert apply_mek_c2s(mut st, .ToggleAutoSort { screen_rev: rev, machine_idx: 1u32 }, rev)
+    assert !st.machines.auto_sort[1u64]
+
+    // Melted-down fission reactor cannot be cleared/activated via FissionScram(false).
+    let fis_m: FissionWrap = st.multiblocks.fissions[0u64]
+    fis_m.inner.scram = true
+    fis_m.inner.active = false
+    fis_m.inner.melted_down = true
+    st.multiblocks.fissions[0u64] = fis_m
+    assert !apply_mek_c2s(mut st, .FissionScram { screen_rev: rev, reactor_idx: 0u32, scram: false }, rev)
+    assert st.multiblocks.fissions[0u64].inner.scram
+    assert !st.multiblocks.fissions[0u64].inner.active
+
+    // Replaying the previous revision after advancing is rejected.
+    let old_rev: u32 = rev
+    rev = next_mek_screen_rev(rev)
+    assert !apply_mek_c2s(mut st, .ToggleAutoSort { screen_rev: old_rev, machine_idx: 1u32 }, rev)
+    assert !st.machines.auto_sort[1u64]
+}
+
+test "mek_save_net_s2c_sync_and_zero_alloc_budgets" {
+    let st: MekModState = MekModState.with_demo()
+    st.tick = 123u64
+    st.active_screen = .Fusion
+    st.temp_celsius = true
+    st.dark = true
+
+    let snap: MekS2cSync = snapshot_mek_s2c(st, 12u32)
+    assert snap.tick == 123u64
+    assert snap.screen_rev == 12u32
+    assert snap.active_screen == .Fusion
+    assert (snap.flags & MEK_S2C_FLAG_TEMP_CELSIUS) != 0u8
+    assert (snap.flags & MEK_S2C_FLAG_DARK) != 0u8
+    assert (snap.flags & MEK_S2C_FLAG_FISSION_ACTIVE) != 0u8
+    assert (snap.flags & MEK_S2C_FLAG_FUSION_IGNITED) != 0u8
+    assert (snap.flags & MEK_S2C_FLAG_MINER_RUNNING) != 0u8
+    assert (snap.flags & MEK_S2C_FLAG_FACTORY_AUTO_SORT) != 0u8
+    assert snap.fusion_injection_rate == 16u8
+    assert snap.miner_radius == 16u8
+
+    let raw: Vec<u8> = encode_mek_s2c(snap)
+    assert raw.len() == MEK_S2C_SYNC_BYTES
+    assert decode_mek_s2c(raw.view_of()) is .Ok(dec) && dec == snap
+    assert decode_mek_s2c(raw.view_of()[0u64..MEK_S2C_SYNC_BYTES - 1u64]) is .Err(_)
+
+    let bad_ver: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    bad_ver[2u64] = 9u8
+    assert decode_mek_s2c(bad_ver.view_of()) is .Err(_)
+
+    let bad_res: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    bad_res[27u64] = 1u8
+    assert decode_mek_s2c(bad_res.view_of()) is .Err(_)
+
+    let bad_flags: Vec<u8> = msn_test_copy_vec(raw.view_of())
+    bad_flags[20u64] = 0x80u8
+    assert decode_mek_s2c(bad_flags.view_of()) is .Err(_)
+
+    let tiny: [u8; 8] = [0u8; 8]
+    assert !encode_mek_s2c_into(snap, mut tiny)
+
+    let c2s_buf: [u8; 22] = [0u8; 22]
+    assert msn_test_c2s_hot_budget(mut st, mut c2s_buf)
+    assert st.multiblocks.fissions[0u64].inner.burn_rate_target == 162i64
+
+    let s2c_buf: [u8; 96] = [0u8; 96]
+    assert msn_test_s2c_hot_budget(st, mut s2c_buf)
+}
+
+test "mek_save_net_all_subsystems_and_utf8_label_clamp" {
+    let st: MekModState = MekModState.new()
+    st.transmitters = TransmitterGrid.new(4u64)
+    let p0: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p1: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let .Some(n0) = TransmitterGrid.place_transmitter(mut st.transmitters, 0i32, p0, .UniversalCable, .Basic) else {
+        assert false
+        return
+    }
+    let .Some(_n1) = TransmitterGrid.place_transmitter(mut st.transmitters, 0i32, p1, .UniversalCable, .Basic) else {
+        assert false
+        return
+    }
+    let _: i64 = TransmitterGrid.insert(mut st.transmitters, n0, tx_energy_key(), 5_000i64, false)
+    TransmitterGrid.set_chunk_loaded(mut st.transmitters, 0i32, 10i32, -4i32, false)
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+
+    // Add an un-rebuilt third cable to verify read-only encoder handles dirty grids safely.
+    let p2: u64 = graph.pack_pos(20i32, 64i32, 0i32)
+    let .Some(_n2) = TransmitterGrid.place_transmitter(mut st.transmitters, 0i32, p2, .UniversalCable, .Advanced) else {
+        assert false
+        return
+    }
+
+    st.transit = TransitRing.new(8u32)
+    let _pkt_id: Option<u32> = TransitRing.spawn_packet(
+        mut st.transit,
+        item_key(7u32),
+        12i64,
+        TRANSIT_COLOR_NONE,
+        0u32,
+        1u32,
+        0u8,
+        TRANSIT_Q16_ONE,
+    )
+
+    let asm: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    asm.crafts_completed = 19u64
+    st.assemblicators.push(move asm)
+
+    let rob: RobitState = RobitState.new(ai.EntityId { bits: 42u64 }, RobitPos { x: 1.0f64, y: 64.0f64, z: 2.0f64 })
+    rob.skin_id = 3u8
+    st.robits.push(move rob)
+
+    let pad: TeleporterPad = TeleporterPad.new(1u64, TeleporterFreqKey.public(1234u64), 0i32, 3i32, 64i32, 4i32, true)
+    assert TeleporterRegistry.register(mut st.teleporters, pad)
+
+    // Bound QIO drive array (canonical public frequency, zero offline disks).
+    let b_arr: QioDriveArray = QioDriveArray.new(9u32, 0i32, 1i32, 65i32, 2i32)
+    b_arr.freq = .Some(QioFreqKey.public(qio_hash_name("Shared")))
+    b_arr.slot_occupied[0u64] = true
+    b_arr.slot_tier[0u64] = .Base
+    b_arr.slot_uuid_hi[0u64] = 5u64
+    b_arr.slot_uuid_lo[0u64] = 6u64
+    st.qio_arrays.push(move b_arr)
+
+    // Overlong multi-byte UTF-8 label where byte 4096 is a continuation byte (0xA9):
+    // encoder must step back to 4095 so decoding yields valid UTF-8.
+    let long_lbl: str = "x"
+    let k: u32 = 0u32
+    while k < 2_100u32 {
+        long_lbl.push("\u{00E9}")
+        k += 1u32
+    }
+    st.ui.miner_filter_labels.push(move long_lbl)
+
+    let raw: Vec<u8> = encode_mek_mod_save(st)
+    let .Ok(hdr) = (try save.inspect_blob(raw.view_of())) else {
+        assert false
+        return
+    }
+    let loaded: MekModState = MekModState.new()
+    let .Ok(sum) = load_mek_mod_save(raw.view_of(), mut loaded) else {
+        assert false
+        return
+    }
+    assert sum.blake3 == hdr.blake3
+    assert sum.raw_payload_bytes == hdr.raw_len
+    assert sum.transmitter_count == 3u32
+    assert sum.transit_count == 1u32
+    assert sum.assemblicator_count == 1u32
+    assert sum.robit_count == 1u32
+    assert sum.teleporter_count == 1u32
+    assert loaded.assemblicators[0u64].crafts_completed == 19u64
+    assert loaded.robits[0u64].skin_id == 3u8
+    assert loaded.ui.miner_filter_labels.len() == 1u64
+    assert loaded.qio_arrays.len() == 1u64
+    assert loaded.qio_arrays[0u64].freq == .Some(QioFreqKey.public(qio_hash_name("Shared")))
+    assert loaded.qio_arrays[0u64].slot_occupied[0u64]
+    assert loaded.qio_arrays[0u64].offline_disks.len() == 0u64
+    assert loaded.ui.miner_filter_labels[0u64].len() == 4_095u64
+    let _: bool = TransmitterGrid.rebuild_if_dirty(mut loaded.transmitters)
+    let stored_total: i64 = 0i64
+    let ci: u64 = 0u64
+    while ci < loaded.transmitters.clusters.len() {
+        stored_total += loaded.transmitters.clusters[ci].stored
+        ci += 1u64
+    }
+    assert stored_total == 5_000i64
+}
+
+test "mek_save_net_side_wrap_and_edge_cases" {
+    let empty: MekModState = MekModState.new()
+    assert !apply_mek_c2s(mut empty, .SetQioFreq { screen_rev: 1u32, freq_idx: 0u32 }, 1u32)
+
+    // Redstone cycle from 255 must not overflow and must wrap to 0.
+    empty.ui.machine_redstone_mode = 255u8
+    assert apply_mek_c2s(mut empty, .CycleRedstone { screen_rev: 1u32, target: .Machine }, 1u32)
+    assert empty.ui.machine_redstone_mode == 0u8
+
+    // Full 6-step SideMode wraparound leaves adjacent faces untouched.
+    let m: u64 = MekMachinePool.add_machine(mut empty.machines, .Crusher, .Basic, false, 0i32, 0i32, 0i32)
+    empty.machines.side_cfg[m] = set_side_mode(0u32, 2u8, .Energy)
+    let expected: [SideMode; 6] = [.Input, .Output, .InputOutput, .Energy, .Extra, .None]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert apply_mek_c2s(mut empty, .ToggleSideConfig { screen_rev: 2u32, machine_idx: 0u32, face: 1u8 }, 2u32)
+        assert get_side_mode(empty.machines.side_cfg[m], 1u8) == expected[i]
+        assert get_side_mode(empty.machines.side_cfg[m], 2u8) == .Energy
+        i += 1u64
+    }
+}
