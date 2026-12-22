@@ -58,6 +58,7 @@ priv fn bab_test_default_plan_opts(machine: BenchAbMachine, arm: BenchAbArm) -> 
         clot_path: .None
         agent_jar: .None
         probe_jar: .None
+        allow_clouds: false
     }
 }
 
@@ -375,18 +376,21 @@ test "bench_ab_hostname_rules_env_options_and_matrix" {
     assert bab_env_get(m_env, "SHIM_MCCOMPAT") is .None
 
     // options.txt and marrow.bcfg.
-    let opt21: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_21_1, 1920u32, 1080u32, false, 12u32, 12u32)
+    let opt21: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_21_1, 1920u32, 1080u32, false, 12u32, 12u32, BenchAbCloudMode.Off)
     assert opt21.contains("version:3955\n")
     assert opt21.contains("onboardAccessibility:false\n")
     assert opt21.contains("inactivityFpsLimit:\"minimized\"\n")
     assert opt21.contains("soundCategory_master:0.0\n")
     assert opt21.contains("tutorialStep:none\n")
     assert opt21.contains("narrator:0\n")
-    let opt26: str = bench_ab_render_options_txt(BenchAbMcVersion.V26_1_2, 1920u32, 1080u32, true, 12u32, 12u32)
-    assert opt26.contains("version:4790\n") && opt26.contains("fullscreen:true\n")
-    let opt17: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_7_10, 1280u32, 720u32, false, 10u32, 10u32)
+    assert opt21.contains("renderClouds:\"false\"\n")
+    assert !opt21.contains("\nclouds:")
+    let opt26: str = bench_ab_render_options_txt(BenchAbMcVersion.V26_1_2, 1920u32, 1080u32, true, 12u32, 12u32, BenchAbCloudMode.Off)
+    assert opt26.contains("version:4790\n") && opt26.contains("fullscreen:true\n") && opt26.contains("renderClouds:\"false\"\n")
+    let opt17: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_7_10, 1280u32, 720u32, false, 10u32, 10u32, BenchAbCloudMode.Off)
     assert !opt17.contains("version:")
     assert !opt17.contains("onboardAccessibility")
+    assert opt17.contains("renderClouds:false\n")
 
     assert bench_ab_resolve_pack_index(.Some("Complementary Reimagined")) == .Ok(1u32)
     assert bench_ab_resolve_pack_index(.Some("bsl")) == .Ok(3u32)
@@ -696,6 +700,8 @@ test "bench_ab_receipt_validation_and_cli_smoke" {
             repo_head: "abcdef1"
             repo_dirty: false
             status: "complete"
+            completed_trials: .None
+            expected_trials: .None
             notes: Vec.new<str>()
             protocol: BenchAbProtocol {
                 world: "blood_bench"
@@ -706,6 +712,8 @@ test "bench_ab_receipt_validation_and_cli_smoke" {
                 runs_per_cell: 1u32
                 interleaved: true, audio_driver: "null", hide_hud: true, hide_hand: true
                 heap_mb: 4096u32, gc: "g1"
+                display_scale: .Some(1u32)
+                allow_clouds: .Some(false)
             }
             host: BenchAbHostInfo {
                 machine: "adais"
@@ -818,5 +826,683 @@ test "bench_ab_receipt_validation_and_cli_smoke" {
         } else {
             assert strict_rc == 0i32
         }
+    }
+}
+
+priv layer BabTestEnv(prism_dir: str, prism_root: str, repo_root: str, host: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "MARROW_PRISM_DIR" && prism_dir.len() > 0u64 {
+            .Some(prism_dir.clone())
+        } else if name == "PRISM_ROOT" && prism_root.len() > 0u64 {
+            .Some(prism_root.clone())
+        } else if name == "MARROW_REPO_ROOT" && repo_root.len() > 0u64 {
+            .Some(repo_root.clone())
+        } else if (name == "COMPUTERNAME" || name == "HOSTNAME") && host.len() > 0u64 {
+            .Some(host.clone())
+        } else {
+            .None
+        }
+    }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { host.clone() }
+}
+
+priv struct BabFakeClockState {
+    pub mono_ns: u64
+    pub wall_ns: i64
+    pub slept_ms: Vec<i64>
+}
+
+priv layer BabFakeClock(st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.mono_ns += 1000000u64
+            s.mono_ns
+        }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.sync.Shared.with_mutex(st) { mut s => std.time.Timestamp { ns: s.wall_ns } }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if d.ns > 0i64 {
+                s.mono_ns += d.ns.to_u64()
+                s.wall_ns += d.ns
+                s.slept_ms.push(d.ns / 1000000i64)
+            }
+        }
+    }
+}
+
+priv struct BabFakeRunState {
+    pub idle_results: Vec<bool>
+    pub idle_calls: u64
+    pub executed_tags: Vec<str>
+    pub fail_tag: Option<str>
+}
+
+priv layer BabFakeRunHooks(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>): BabRunHooks {
+    fn sample_idle(sample_ms: u64, max_cpu: f64, max_gpu: f64) -> BenchAbIdleSample {
+        let is_ok: bool = std.sync.Shared.with_mutex(st) { mut s =>
+            let idx: u64 = s.idle_calls
+            s.idle_calls += 1u64
+            if idx < s.idle_results.len() { s.idle_results[idx] } else { true }
+        }
+        let warns: Vec<str> = if is_ok { Vec.new<str>() } else { ["Conflicting process(es) detected: cargo (pid 4242)."] }
+        BenchAbIdleSample {
+            sample_ms: sample_ms
+            cpu_busy_pct: if is_ok { 1.0f64 } else { 85.0f64 }
+            max_cpu_pct: max_cpu
+            ram_total_mb: 16384.0f64
+            ram_used_mb: 4096.0f64
+            ram_free_mb: 12288.0f64
+            ram_used_pct: 25.0f64
+            gpu_util_pct: .Some(0.0f64)
+            gpu_temp_c: .None
+            gpu_clock_mhz: .None
+            max_gpu_pct: max_gpu
+            thermal_pressure: .Some("Nominal")
+            conflicting_processes: if is_ok { Vec.new<str>() } else { ["cargo (pid 4242)"] }
+            warnings: move warns
+            ok: is_ok
+        }
+    }
+    fn run_trial(
+        item: BenchAbScheduleItem,
+        _opts: BenchAbOptions,
+        _machine: BenchAbMachine,
+        _run_id: str,
+        mut _arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+        _archive_dir: str,
+        _idle: BenchAbIdleSample,
+        _runtime_ov: Option<BenchAbRuntimeOverride>,
+    ) -> BabTrialOutcome {
+        let should_fail: bool = std.sync.Shared.with_mutex(st) { mut s =>
+            s.executed_tags.push(item.tag.clone())
+            match s.fail_tag {
+                .Some(ft) => ft == item.tag,
+                .None => false,
+            }
+        }
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
+        let base_fps: f64 = if item.arm == BenchAbArm.A { 100.0f64 } else if item.arm == BenchAbArm.D { 200.0f64 } else { 150.0f64 }
+        let fps: f64 = base_fps + (item.trial_index.to_f64()) * 20.0f64
+        let nat: Option<bool> = if spec.requires_native_active { .Some(!should_fail) } else { .None }
+        let tr: BenchAbTrialRecord = bab_test_make_trial(if should_fail { "error" } else { "ok" }, fps, 1000.0f64 / fps, nat, "21.0.5", "3.3.3")
+        tr.trial_index = item.trial_index
+        tr.schedule_index = item.schedule_index
+        tr.actual_gl_res = if should_fail { .None } else { .Some(item.resolution.clone()) }
+        if should_fail {
+            tr.error = .Some("simulated transient failure")
+            tr.frame_count = 0u64
+            tr.avg_fps = .None
+            tr.median_fps = .None
+            tr.p1_low_fps = .None
+            tr.p5_low_fps = .None
+            tr.p95_low_fps = .None
+            tr.p1_ms = .None
+            tr.p5_ms = .None
+            tr.p50_ms = .None
+            tr.p95_ms = .None
+            tr.p99_ms = .None
+            tr.rss_mb_steady = .None
+            tr.rss_mb_peak = .None
+            tr.cold_startup_ms = .None
+            tr.world_join_ms = .None
+            tr.draw_calls_per_frame = .None
+            tr.native_active = .None
+        }
+        let mods: Vec<BenchAbEnvEntry> = if item.arm == BenchAbArm.D {
+            [BenchAbEnvEntry { key: "sodium-neoforge-0.6.13+mc1.21.1.jar", value: "7acd7af2ef75ec88000000000000000000000000000000000000000000000000" }]
+        } else {
+            Vec.new<BenchAbEnvEntry>()
+        }
+        BabTrialOutcome {
+            trial: move tr
+            mods_sha256: move mods
+            verify_png_archive: .None
+            warnings: Vec.new<str>()
+        }
+    }
+    fn read_git_head(_repo_root: str) -> (str, bool) { ("abc1234", false) }
+    fn probe_host(machine: BenchAbMachine, _sample_java: str) -> BenchAbHostInfo {
+        BenchAbHostInfo {
+            machine: bench_ab_machine_name(machine)
+            os: .Some("TestOS")
+            gpu: .Some("TestGPU")
+            gl_version: .Some("4.1 Test")
+            java_version: .Some("21.0.5")
+            cpu: .None
+            logical_cores: .Some(8u32)
+            memory_mb: .Some(16384u64)
+            blood_version: .None
+            fanless: .Some(machine == BenchAbMachine.Air)
+            cooldown_sec: .Some(if machine == BenchAbMachine.Air { BENCH_AB_AIR_COOLDOWN_SEC } else { 0u32 })
+            probed: true
+        }
+    }
+}
+
+priv fn bab_test_find_arm_idx(rec: BenchAbReceipt, arm: BenchAbArm) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rec.arms.len() {
+        if rec.arms[i].arm == arm {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bab_test_set_clock_wall(st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>>, wall_ns: i64) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.wall_ns = wall_ns
+        s.slept_ms.clear()
+    }
+}
+
+priv fn bab_test_get_slept_ms(st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>>) -> Vec<i64> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let out: Vec<i64> = Vec.with_capacity<i64>(s.slept_ms.len())
+        let i: u64 = 0u64
+        while i < s.slept_ms.len() {
+            out.push(s.slept_ms[i])
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv fn bab_test_reset_run_state(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>, idle_results: Vec<bool>, fail_tag: Option<str>) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.idle_results.clear()
+        let i: u64 = 0u64
+        while i < idle_results.len() {
+            s.idle_results.push(idle_results[i])
+            i += 1u64
+        }
+        s.idle_calls = 0u64
+        s.executed_tags.clear()
+        s.fail_tag = bab_clone_opt_str(fail_tag)
+    }
+}
+
+priv fn bab_test_get_run_tags(st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>>) -> (Vec<str>, u64) {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        (bab_clone_str_vec(s.executed_tags), s.idle_calls)
+    }
+}
+
+test "bench_ab_render_clouds_core_jars_and_prism_env" {
+    assert BENCH_AB_DEFAULT_AGENT_JAR_REL == "host/build/marrow-agent-core.jar"
+    assert BENCH_AB_DEFAULT_BRIDGE_JAR_REL == "host/build/marrow-bridge-core.jar"
+
+    // Default locks renderClouds off; BenchAbCloudMode.On restores it (unquoted on 1.7.10, quoted on 1.21.1/26.1.2).
+    let o21_off: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_21_1, 1920u32, 1080u32, false, 12u32, 12u32, BenchAbCloudMode.Off)
+    let o21_on: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_21_1, 1920u32, 1080u32, false, 12u32, 12u32, BenchAbCloudMode.On)
+    assert o21_off.contains("renderClouds:\"false\"\n") && !o21_off.contains("renderClouds:\"true\"") && !o21_off.contains("\nclouds:")
+    assert o21_on.contains("renderClouds:\"true\"\n") && !o21_on.contains("renderClouds:\"false\"")
+
+    let o26_off: str = bench_ab_render_options_txt(BenchAbMcVersion.V26_1_2, 1920u32, 1080u32, false, 12u32, 12u32, BenchAbCloudMode.Off)
+    let o26_on: str = bench_ab_render_options_txt(BenchAbMcVersion.V26_1_2, 1920u32, 1080u32, false, 12u32, 12u32, BenchAbCloudMode.On)
+    assert o26_off.contains("renderClouds:\"false\"\n") && o26_on.contains("renderClouds:\"true\"\n")
+
+    let o17_off: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_7_10, 1280u32, 720u32, false, 10u32, 10u32, BenchAbCloudMode.Off)
+    let o17_on: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_7_10, 1280u32, 720u32, false, 10u32, 10u32, BenchAbCloudMode.On)
+    assert o17_off.contains("renderClouds:false\n") && !o17_off.contains("renderClouds:\"false\"")
+    assert o17_on.contains("renderClouds:true\n") && !o17_on.contains("renderClouds:\"true\"")
+
+    // CLI dry-run and arg flag behavior.
+    match parse_bench_ab_args(["--dry-run", "--arm", "C"]) {
+        .Ok(o) => assert !o.allow_clouds,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["--dry-run", "--arm", "C", "--allow-clouds"]) {
+        .Ok(o) => assert o.allow_clouds,
+        .Err(_) => assert false,
+    }
+
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move cap)
+    provide { BabCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", "air", "--json"]) == 0i32
+        let d_off: str = bab_test_take(cap)
+        assert d_off.contains("\"allowClouds\": false")
+        assert d_off.contains("renderClouds:\\\"false\\\"")
+        assert d_off.contains("marrow-agent-core.jar")
+        assert !d_off.contains("marrow-agent.jar")
+
+        assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", "air", "--allow-clouds", "--json"]) == 0i32
+        let d_on: str = bab_test_take(cap)
+        assert d_on.contains("\"allowClouds\": true")
+        assert d_on.contains("renderClouds:\\\"true\\\"")
+
+        assert cmd_bench_ab(["--dry-run", "--arm", "I", "--machine", "air", "--json"]) == 0i32
+        let d_17_off: str = bab_test_take(cap)
+        assert d_17_off.contains("renderClouds:false")
+        assert cmd_bench_ab(["--dry-run", "--arm", "I", "--machine", "air", "--allow-clouds", "--json"]) == 0i32
+        let d_17_on: str = bab_test_take(cap)
+        assert d_17_on.contains("renderClouds:true")
+
+        // Every Marrow arm defaults to marrow-agent-core.jar (never legacy marrow-agent.jar).
+        let marrow_arms: [BenchAbArm; 5] = [BenchAbArm.B, BenchAbArm.C, BenchAbArm.E, BenchAbArm.G, BenchAbArm.J]
+        let mi: u64 = 0u64
+        while mi < 5u64 {
+            match bench_ab_build_launch_plan(bab_test_default_plan_opts(BenchAbMachine.Adais, marrow_arms[mi])) {
+                .Ok(p) => {
+                    let ja: str = bab_find_jvm_arg_val(p.jvm_args, "-javaagent:")
+                    assert ja.ends_with("marrow-agent-core.jar")
+                    assert !ja.ends_with("marrow-agent.jar")
+                },
+                .Err(_) => assert false,
+            }
+            mi += 1u64
+        }
+
+        // MARROW_PRISM_DIR (with trimming and precedence over PRISM_ROOT) + local core JAR warnings.
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-corejar-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let prism: str = pjoin(scratch, "prism-root")
+        let fallback_prism: str = pjoin(scratch, "prism-fallback")
+        let fake_repo: str = pjoin(scratch, "repo")
+        let fake_tmp: str = pjoin(scratch, "tmp")
+        assert fs_mkdir_all(pjoin(prism, "meta"))
+        assert fs_mkdir_all(pjoin(prism, "libraries"))
+        assert fs_mkdir_all(pjoin(prism, "assets"))
+        assert fs_mkdir_all(fake_repo)
+        assert fs_mkdir_all(fake_tmp)
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        provide { BabTestEnv("  ${prism}  ", fallback_prism.clone(), fake_repo.clone(), local_host.clone()) } {
+            let prof: BenchAbMachineProfile = bench_ab_machine_profile(local_mach)
+            assert prof.prism_root == prism
+            let po: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po.temp_root = .Some(fake_tmp.clone())
+            match bench_ab_build_launch_plan(po) {
+                .Ok(p) => {
+                    assert !p.remote_plan
+                    assert p.prism_root == prism
+                    let ja: str = bab_find_jvm_arg_val(p.jvm_args, "-javaagent:")
+                    assert ja.contains("marrow-agent-core.jar")
+                    let w_joined: str = bab_join_str(p.warnings, "\n")
+                    assert w_joined.contains("marrow-agent-core.jar not found")
+                    assert w_joined.contains("marrow-bridge-core.jar not found")
+                },
+                .Err(_) => assert false,
+            }
+            // Once both core JARs exist under host/build/, both warnings clear.
+            assert fs_write_text(pjoin(fake_repo, BENCH_AB_DEFAULT_AGENT_JAR_REL), "PK-agent")
+            assert fs_write_text(pjoin(fake_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL), "PK-bridge")
+            let po2: BenchAbPlanOptions = bab_test_default_plan_opts(local_mach, BenchAbArm.C)
+            po2.temp_root = .Some(fake_tmp.clone())
+            match bench_ab_build_launch_plan(po2) {
+                .Ok(p2) => {
+                    let w2: str = bab_join_str(p2.warnings, "\n")
+                    assert !w2.contains("marrow-agent-core.jar not found")
+                    assert !w2.contains("marrow-bridge-core.jar not found")
+                },
+                .Err(_) => assert false,
+            }
+        }
+        // Whitespace-only MARROW_PRISM_DIR falls back to PRISM_ROOT.
+        provide { BabTestEnv("   ", fallback_prism.clone(), fake_repo, local_host) } {
+            let prof2: BenchAbMachineProfile = bench_ab_machine_profile(local_mach)
+            assert prof2.prism_root == fallback_prism
+        }
+    }
+}
+
+test "bench_ab_checkpoint_resume_lifecycle_and_cooldown" {
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move cap)
+    let base_wall: i64 = 1797897600000000000i64
+    let clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>> = std.sync.Shared.new_mutex<BabFakeClockState>(BabFakeClockState {
+        mono_ns: 10000000000u64
+        wall_ns: base_wall
+        slept_ms: Vec.new<i64>()
+    })
+    defer std.sync.Shared.release_mutex(move clk_st)
+    let run_st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>> = std.sync.Shared.new_mutex<BabFakeRunState>(BabFakeRunState {
+        idle_results: [true, true, false]
+        idle_calls: 0u64
+        executed_tags: Vec.new<str>()
+        fail_tag: .None
+    })
+    defer std.sync.Shared.release_mutex(move run_st)
+
+    provide { BabCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-resume-life-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let out_path: str = pjoin(scratch, "receipt.json")
+        let partial_path: str = bench_ab_partial_receipt_path(out_path)
+        let tmp_root: str = pjoin(scratch, "ab-tmp")
+        assert fs_mkdir_all(tmp_root)
+
+        let opts1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,D", "--machine", "air", "--runs", "2", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", tmp_root.clone(), "--out", out_path.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+
+        // 1. Run 1 on fanless air: 2 ok trials, then aborted by busy host (cargo) before trial 3/4.
+        let rc1: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts1, BenchAbMachine.Air, [BenchAbArm.A, BenchAbArm.D], ["1920x1080"], out_path.clone())
+        }
+        assert rc1 == 1i32
+        assert !fs_exists(out_path)
+        assert fs_exists(partial_path)
+        let (tags1, idle1): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+        assert tags1.len() == 2u64
+        assert tags1[0u64] == "t0-A-1920x1080"
+        assert tags1[1u64] == "t0-D-1920x1080"
+        assert idle1 == 3u64
+        let slept1: Vec<i64> = bab_test_get_slept_ms(clk_st)
+        assert slept1.len() == 2u64
+        assert slept1[0u64] >= 179900i64 && slept1[0u64] <= 180000i64
+        assert slept1[1u64] >= 179900i64 && slept1[1u64] <= 180000i64
+        let p1_raw: str = fs_read_text(partial_path) ?? ""
+        assert validate_bench_receipt(p1_raw).len() == 0u64
+        let p1_rec: BenchAbReceipt = match bab_parse_receipt_for_summary(p1_raw) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        assert p1_rec.status == "partial"
+        assert p1_rec.completed_trials == .Some(2u64)
+        assert p1_rec.expected_trials == .Some(4u64)
+        assert p1_rec.protocol.display_scale == .Some(2u32)
+        assert p1_rec.protocol.allow_clouds == .Some(false)
+        assert p1_rec.arms.len() == 2u64
+        let a1i: u64 = match bab_test_find_arm_idx(p1_rec, BenchAbArm.A) { .Some(i) => i, .None => { assert false; return } }
+        let d1i: u64 = match bab_test_find_arm_idx(p1_rec, BenchAbArm.D) { .Some(i) => i, .None => { assert false; return } }
+        assert p1_rec.arms[a1i].status == "partial" && p1_rec.arms[a1i].trials.len() == 1u64 && p1_rec.arms[a1i].median.avg_fps is .None && p1_rec.arms[a1i].actual_gl_res is .None
+        assert p1_rec.arms[d1i].status == "partial" && p1_rec.arms[d1i].trials.len() == 1u64 && p1_rec.arms[d1i].median.avg_fps is .None && p1_rec.arms[d1i].actual_gl_res is .None
+        assert p1_rec.arms[d1i].mods_sha256.len() == 1u64
+
+        // 2. Resume 30s later while host is still busy: skips trials 0..1, waits remaining ~150s, rejects busy trial.
+        let p1_wall_ns: i64 = try { (std.time.parse_rfc3339(p1_rec.generated_at)?).ns } catch { std.Malformed { .. } => base_wall }
+        bab_test_set_clock_wall(clk_st, p1_wall_ns + 30000000000i64)
+        bab_test_reset_run_state(run_st, [false], .None)
+        let opts2: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,D", "--machine", "air", "--runs", "2", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", tmp_root.clone(), "--resume", partial_path.clone(), "--out", out_path.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc2: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts2, BenchAbMachine.Air, [BenchAbArm.A, BenchAbArm.D], ["1920x1080"], out_path.clone())
+        }
+        assert rc2 == 1i32
+        assert !fs_exists(out_path)
+        assert fs_exists(partial_path)
+        let (tags2, idle2): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+        assert tags2.len() == 0u64 && idle2 == 1u64
+        let slept2: Vec<i64> = bab_test_get_slept_ms(clk_st)
+        assert slept2.len() == 1u64 && slept2[0u64] >= 149000i64 && slept2[0u64] <= 150000i64
+
+        // 3. Resume after 200s (no initial wait needed): trial t1-A succeeds (3/4), t1-D hits busy.
+        bab_test_set_clock_wall(clk_st, p1_wall_ns + 200000000000i64)
+        bab_test_reset_run_state(run_st, [true, false], .None)
+        let rc3: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts2, BenchAbMachine.Air, [BenchAbArm.A, BenchAbArm.D], ["1920x1080"], out_path.clone())
+        }
+        assert rc3 == 1i32
+        let (tags3, _idle3): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+        assert tags3.len() == 1u64 && tags3[0u64] == "t1-A-1920x1080"
+        let p3_raw: str = fs_read_text(partial_path) ?? ""
+        assert validate_bench_receipt(p3_raw).len() == 0u64
+        let p3_rec: BenchAbReceipt = match bab_parse_receipt_for_summary(p3_raw) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        assert p3_rec.status == "partial" && p3_rec.completed_trials == .Some(3u64) && p3_rec.expected_trials == .Some(4u64)
+        let a3i: u64 = match bab_test_find_arm_idx(p3_rec, BenchAbArm.A) { .Some(i) => i, .None => { assert false; return } }
+        let d3i: u64 = match bab_test_find_arm_idx(p3_rec, BenchAbArm.D) { .Some(i) => i, .None => { assert false; return } }
+        assert p3_rec.arms[a3i].status == "complete" && p3_rec.arms[a3i].median.avg_fps == .Some(110.0f64)
+        assert p3_rec.arms[d3i].status == "partial" && p3_rec.arms[d3i].median.avg_fps is .None && p3_rec.arms[d3i].actual_gl_res is .None
+        assert p3_rec.arms[d3i].mods_sha256.len() == 1u64
+
+        // 4. Resume and finish t1-D: final receipt is "complete" and partial file is removed.
+        let p3_wall_ns: i64 = try { (std.time.parse_rfc3339(p3_rec.generated_at)?).ns } catch { std.Malformed { .. } => base_wall }
+        bab_test_set_clock_wall(clk_st, p3_wall_ns + 200000000000i64)
+        bab_test_reset_run_state(run_st, [true], .None)
+        let rc4: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts2, BenchAbMachine.Air, [BenchAbArm.A, BenchAbArm.D], ["1920x1080"], out_path.clone())
+        }
+        assert rc4 == 0i32
+        assert fs_exists(out_path)
+        assert !fs_exists(partial_path)
+        let (tags4, _idle4): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+        assert tags4.len() == 1u64 && tags4[0u64] == "t1-D-1920x1080"
+        let fin_raw: str = fs_read_text(out_path) ?? ""
+        assert validate_bench_receipt(fin_raw).len() == 0u64
+        assert !fin_raw.contains("\"completed_trials\"")
+        let fin_rec: BenchAbReceipt = match bab_parse_receipt_for_summary(fin_raw) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        assert fin_rec.status == "complete"
+        let afi: u64 = match bab_test_find_arm_idx(fin_rec, BenchAbArm.A) { .Some(i) => i, .None => { assert false; return } }
+        let dfi: u64 = match bab_test_find_arm_idx(fin_rec, BenchAbArm.D) { .Some(i) => i, .None => { assert false; return } }
+        assert fin_rec.arms[afi].status == "complete" && fin_rec.arms[afi].median.avg_fps == .Some(110.0f64)
+        assert fin_rec.arms[dfi].status == "complete" && fin_rec.arms[dfi].median.avg_fps == .Some(210.0f64) && fin_rec.arms[dfi].mods_sha256.len() == 1u64
+
+        // 5. Failed trial yields "invalid" (never "complete"), preserves partial checkpoint, and --resume re-runs only the failed trial.
+        let out_err: str = pjoin(scratch, "err_receipt.json")
+        let part_err: str = bench_ab_partial_receipt_path(out_err)
+        bab_test_reset_run_state(run_st, [true, true], .Some("t1-C-1920x1080"))
+        let opts_e1: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", "adais", "--runs", "2",
+            "--res", "1920x1080", "--temp-root", tmp_root.clone(), "--out", out_err.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rce1: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts_e1, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], out_err.clone())
+        }
+        assert rce1 == 1i32
+        assert fs_exists(out_err) && fs_exists(part_err)
+        let e1_raw: str = fs_read_text(out_err) ?? ""
+        assert e1_raw.contains("\"status\": \"invalid\"")
+        let pe1_raw: str = fs_read_text(part_err) ?? ""
+        assert validate_bench_receipt(pe1_raw).len() == 0u64
+        assert pe1_raw.contains("\"completed_trials\": 1") && pe1_raw.contains("\"expected_trials\": 2")
+
+        bab_test_reset_run_state(run_st, [true], .None)
+        let opts_e2: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "C", "--machine", "adais", "--runs", "2", "--force",
+            "--res", "1920x1080", "--temp-root", tmp_root, "--resume", part_err.clone(), "--out", out_err.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rce2: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(opts_e2, BenchAbMachine.Adais, [BenchAbArm.C], ["1920x1080"], out_err.clone())
+        }
+        assert rce2 == 0i32
+        assert !fs_exists(part_err)
+        let (tags_e2, _idle_e2): (Vec<str>, u64) = bab_test_get_run_tags(run_st)
+        assert tags_e2.len() == 1u64 && tags_e2[0u64] == "t1-C-1920x1080"
+        let e2_raw: str = fs_read_text(out_err) ?? ""
+        assert e2_raw.contains("\"status\": \"complete\"")
+    }
+}
+
+test "bench_ab_resume_validation_and_mismatch_rejection" {
+    assert bench_ab_partial_receipt_path("out/r.json") == "out/r.json.partial.json"
+    assert bench_ab_resume_cooldown_wait_ms(1000i64, 2000i64, 0u32) == 0u64
+    assert bench_ab_resume_cooldown_wait_ms(1000000000i64, 1000000000i64, 180u32) == 180000u64
+    assert bench_ab_resume_cooldown_wait_ms(5000000000i64, 1000000000i64, 180u32) == 180000u64
+    assert bench_ab_resume_cooldown_wait_ms(1000000000i64, 31000000000i64, 180u32) == 150000u64
+    assert bench_ab_resume_cooldown_wait_ms(1000000000i64, 181000000000i64, 180u32) == 0u64
+    assert bench_ab_resume_cooldown_wait_ms(1000000000i64, 200000000000i64, 180u32) == 0u64
+
+    // CLI argument validation for --resume.
+    match parse_bench_ab_args(["--run", "--arms", "A", "--out", "r.json", "--resume", "r.json.partial.json"]) {
+        .Ok(o) => assert o.resume_path == .Some("r.json.partial.json"),
+        .Err(_) => assert false,
+    }
+    assert parse_bench_ab_args(["--run", "--arms", "A", "--out", "r.json", "--resume", "../escape.json"]) is .Err
+    assert parse_bench_ab_args(["--resume", "r.json.partial.json"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--resume", "r.json.partial.json"]) is .Err
+    assert parse_bench_ab_args(["--run", "--arms", "A", "--out", "r.json", "--resume", "r.json.partial.json", "--allow-busy"]) is .Err
+
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move cap)
+    provide { BabCaptureStdio(cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-resume-mis-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let out_p: str = pjoin(scratch, "out.json")
+        let part_p: str = bench_ab_partial_receipt_path(out_p)
+        let tr_a0: BenchAbTrialRecord = bab_test_make_trial("ok", 100.0f64, 10.0f64, .None, "21.0.5", "3.3.3")
+        tr_a0.verify_png_path = .None
+        tr_a0.verify_png_written = false
+        let spec_a: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.A)
+        let spec_d: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.D)
+        let arm_a: BenchAbArmEntry = BenchAbArmEntry {
+            arm: BenchAbArm.A, machine: BenchAbMachine.Adais
+            label: spec_a.label, short_label: spec_a.short_label
+            mc_version: "1.21.1", loader: spec_a.loader, world: spec_a.world, gc: "g1", heap_mb: 4096u32
+            shader_pack: .None, requested_res: "1920x1080", actual_gl_res: .None
+            status: "partial", blocker: .None
+            mods_sha256: Vec.new<BenchAbEnvEntry>(), expected_mods: Vec.new<str>()
+            median: bench_ab_empty_median(), trials: [tr_a0.clone()]
+        }
+        let arm_d: BenchAbArmEntry = BenchAbArmEntry {
+            arm: BenchAbArm.D, machine: BenchAbMachine.Adais
+            label: spec_d.label, short_label: spec_d.short_label
+            mc_version: "1.21.1", loader: spec_d.loader, world: spec_d.world, gc: "g1", heap_mb: 4096u32
+            shader_pack: .None, requested_res: "1920x1080", actual_gl_res: .None
+            status: "pending", blocker: .None
+            mods_sha256: Vec.new<BenchAbEnvEntry>(), expected_mods: Vec.new<str>()
+            median: bench_ab_empty_median(), trials: Vec.new<BenchAbTrialRecord>()
+        }
+        let base_part: BenchAbReceipt = BenchAbReceipt {
+            schema_version: BENCH_AB_SCHEMA_VERSION
+            generated_at: "2026-12-22T02:00:00Z"
+            repo_head: "abcdef1"
+            repo_dirty: false
+            status: "partial"
+            completed_trials: .Some(1u64)
+            expected_trials: .Some(4u64)
+            notes: Vec.new<str>()
+            protocol: BenchAbProtocol {
+                world: "blood_bench", cam_x: 16.5f64, cam_y: 84.0f64, cam_z: -95.5f64, cam_yaw: -88.0f64, cam_pitch: 5.0f64
+                world_time_ticks: 4500u32, render_distance: 12u32, simulation_distance: 12u32
+                warmup_frames: 120u32, measured_frames: 300u32, runs_per_cell: 2u32
+                interleaved: true, audio_driver: "null", hide_hud: true, hide_hand: true
+                heap_mb: 4096u32, gc: "g1", display_scale: .Some(1u32), allow_clouds: .Some(false)
+            }
+            host: BenchAbHostInfo {
+                machine: "adais", os: .Some("Windows"), gpu: .Some("GPU"), gl_version: .Some("4.6"), java_version: .Some("21")
+                cpu: .None, logical_cores: .None, memory_mb: .None, blood_version: .None, fanless: .Some(false), cooldown_sec: .Some(0u32), probed: true
+            }
+            hosts: Vec.new<BenchAbHostInfo>()
+            arms: [move arm_a, move arm_d]
+        }
+        let valid_json: str = bench_ab_format_receipt_json(base_part)
+        assert validate_bench_receipt(valid_json).len() == 0u64
+
+        // Schema zero-fabrication checks on partial and complete receipts.
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"completed_trials\": 1,", "")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"completed_trials\": 1", "\"completed_trials\": 9")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"completed_trials\": 1", "\"completed_trials\": 2")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"expected_trials\": 4", "\"expected_trials\": 0")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"avg_fps\": null", "\"avg_fps\": 99.0")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"display_scale\": 1", "\"display_scale\": 0")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(valid_json, "\"status\": \"partial\",", "\"status\": \"complete\",")).len() > 0u64
+
+        assert fs_write_text(part_p, valid_json)
+
+        // Missing file, traversal, bad schema, --resume == --out, and --allow-busy all exit 2.
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", pjoin(scratch, "missing.json"), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--resume", "../bad.json", "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--resume", out_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--resume", part_p.clone(), "--allow-busy", "--out", out_p.clone()]) == 2i32
+        let bad_p: str = pjoin(scratch, "bad.json")
+        assert fs_write_text(bad_p, "{not json")
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--resume", bad_p, "--out", out_p.clone()]) == 2i32
+
+        // Every configuration mismatch exits 2.
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "blade", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "2560x1440", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,C", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "3", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "2", "--res", "1920x1080", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "16", "--display-scale", "1", "--res", "1920x1080", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--allow-clouds", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+
+        // Missing display_scale, non-partial status, and duplicate trial_index all exit 2.
+        let nods_p: str = pjoin(scratch, "nods.json")
+        assert fs_write_text(nods_p, bab_replace_str(valid_json, ",\n    \"display_scale\": 1", ""))
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", nods_p, "--out", out_p.clone()]) == 2i32
+
+        let dup_rec: BenchAbReceipt = base_part.clone()
+        dup_rec.completed_trials = .Some(2u64)
+        dup_rec.arms[0u64].trials.push(tr_a0.clone())
+        let dup_p: str = pjoin(scratch, "dup.json")
+        assert fs_write_text(dup_p, bench_ab_format_receipt_json(dup_rec))
+        assert cmd_bench_ab(["--run", "--arms", "A,D", "--machine", "adais", "--runs", "2", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", dup_p, "--out", out_p.clone()]) == 2i32
+
+        // End-to-end CLI finalize: partial checkpoint with all scheduled trials already ok writes "complete" and deletes partial.
+        let done_out: str = pjoin(scratch, "done.json")
+        let done_part: str = bench_ab_partial_receipt_path(done_out)
+        let tr_only: BenchAbTrialRecord = bab_test_make_trial("ok", 144.0f64, 6.94f64, .None, "25.0.1", "3.4.1")
+        tr_only.verify_png_path = .None
+        tr_only.verify_png_written = false
+        let spec_a2: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.A)
+        let done_arm: BenchAbArmEntry = BenchAbArmEntry {
+            arm: BenchAbArm.A, machine: BenchAbMachine.Adais
+            label: spec_a2.label, short_label: spec_a2.short_label
+            mc_version: "1.21.1", loader: spec_a2.loader, world: spec_a2.world, gc: "g1", heap_mb: 4096u32
+            shader_pack: .None, requested_res: "1920x1080", actual_gl_res: .Some("1920x1080")
+            status: "complete", blocker: .None
+            mods_sha256: Vec.new<BenchAbEnvEntry>(), expected_mods: Vec.new<str>()
+            median: bench_ab_aggregate_trials([tr_only.clone()], false), trials: [move tr_only]
+        }
+        let done_rec: BenchAbReceipt = BenchAbReceipt {
+            schema_version: BENCH_AB_SCHEMA_VERSION
+            generated_at: "2026-12-22T02:00:00Z"
+            repo_head: "abcdef1"
+            repo_dirty: false
+            status: "partial"
+            completed_trials: .Some(1u64)
+            expected_trials: .Some(1u64)
+            notes: Vec.new<str>()
+            protocol: BenchAbProtocol {
+                world: "blood_bench", cam_x: 16.5f64, cam_y: 84.0f64, cam_z: -95.5f64, cam_yaw: -88.0f64, cam_pitch: 5.0f64
+                world_time_ticks: 4500u32, render_distance: 12u32, simulation_distance: 12u32
+                warmup_frames: 120u32, measured_frames: 300u32, runs_per_cell: 1u32
+                interleaved: true, audio_driver: "null", hide_hud: true, hide_hand: true
+                heap_mb: 4096u32, gc: "g1", display_scale: .Some(1u32), allow_clouds: .Some(false)
+            }
+            host: BenchAbHostInfo {
+                machine: "adais", os: .Some("Windows"), gpu: .Some("GPU"), gl_version: .Some("4.6"), java_version: .Some("25")
+                cpu: .None, logical_cores: .None, memory_mb: .None, blood_version: .None, fanless: .Some(false), cooldown_sec: .Some(0u32), probed: true
+            }
+            hosts: Vec.new<BenchAbHostInfo>()
+            arms: [move done_arm]
+        }
+        let done_json: str = bench_ab_format_receipt_json(done_rec)
+        assert validate_bench_receipt(done_json).len() == 0u64
+        assert fs_write_text(done_part, done_json)
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "1", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", done_part.clone(), "--out", done_out.clone()]) == 0i32
+        assert fs_exists(done_out)
+        assert !fs_exists(done_part)
+        let fin_done: str = fs_read_text(done_out) ?? ""
+        assert fin_done.contains("\"status\": \"complete\"")
+        assert validate_bench_receipt(fin_done).len() == 0u64
+
+        // Resuming from a "complete" receipt exits 2.
+        let done_out2: str = pjoin(scratch, "done2.json")
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "1", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", done_out, "--out", done_out2]) == 2i32
     }
 }

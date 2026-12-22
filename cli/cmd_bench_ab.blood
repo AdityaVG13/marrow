@@ -19,6 +19,12 @@ namespace cli
 /// Canonical receipt schema identifier shared with `PERF_PARITY_PLAN.md` and `vessel_ab_parity.json`.
 pub const BENCH_AB_SCHEMA_VERSION: str = "marrow.ab_receipt/1"
 
+/// Default repository-relative path to the unified Marrow host-core agent JAR.
+pub const BENCH_AB_DEFAULT_AGENT_JAR_REL: str = "host/build/marrow-agent-core.jar"
+
+/// Default repository-relative path to the unified Marrow bootstrap bridge JAR.
+pub const BENCH_AB_DEFAULT_BRIDGE_JAR_REL: str = "host/build/marrow-bridge-core.jar"
+
 /// Windows Optimus dGPU routing shim value (`SHIM_MCCOMPAT`).
 pub const WINDOWS_DGPU_SHIM_MCCOMPAT: str = "0x800000001"
 
@@ -158,10 +164,19 @@ pub enum BenchAbJavaSlot {
 /// Trial automation driver kind.
 @derive(Copy, Eq)
 pub enum BenchAbDriver {
-    /// Marrow loopback agent HTTP driver (`marrow-agent.jar`).
+    /// Marrow loopback agent HTTP driver (`marrow-agent-core.jar`).
     Marrow,
     /// External Java benchmark probe (`bench-probe.jar`).
     Probe,
+}
+
+/// Cloud rendering policy for isolated benchmark `options.txt` files.
+@derive(Copy, Eq)
+pub enum BenchAbCloudMode {
+    /// Lock `renderClouds` off (`renderClouds:"false"`, or `renderClouds:false` on `1.7.10`).
+    Off,
+    /// Allow cloud rendering (`renderClouds:"true"`, or `renderClouds:true` on `1.7.10`).
+    On,
 }
 
 /// Top-level CLI operation mode for `marrow bench-ab`.
@@ -368,10 +383,12 @@ pub struct BenchAbPlanOptions {
     pub marrow_dll: Option<str>
     /// Optional explicit `pack.clot` path.
     pub clot_path: Option<str>
-    /// Optional explicit `marrow-agent.jar` path.
+    /// Optional explicit `marrow-agent-core.jar` path.
     pub agent_jar: Option<str>
     /// Optional explicit `bench-probe.jar` path.
     pub probe_jar: Option<str>
+    /// Allow cloud rendering in `options.txt` instead of locking `renderClouds` off (`--allow-clouds`).
+    pub allow_clouds: bool
 }
 
 /// Complete, inspected launch plan for one trial.
@@ -400,6 +417,8 @@ pub struct BenchAbLaunchPlan {
     pub display_scale: u32
     /// Whether `--fullscreen` is enabled.
     pub fullscreen: bool
+    /// True when `--allow-clouds` enables cloud rendering instead of locking `renderClouds` off.
+    pub allow_clouds: bool
     /// Render distance in chunks.
     pub render_distance: u32
     /// Simulation distance in chunks.
@@ -771,6 +790,10 @@ pub struct BenchAbProtocol {
     pub heap_mb: u32
     /// GC mode (`g1` or `zgc`).
     pub gc: str
+    /// Optional effective display backing scale factor for this run (used to validate `--resume`).
+    pub display_scale: Option<u32>
+    /// Optional cloud-rendering toggle (`false` when `renderClouds` is locked off).
+    pub allow_clouds: Option<bool>
 }
 
 /// Host hardware metadata embedded in a receipt.
@@ -827,7 +850,7 @@ pub struct BenchAbArmEntry {
     pub requested_res: str
     /// Actual OpenGL resolution (`WxH`), or `.None`.
     pub actual_gl_res: Option<str>
-    /// Cell status (`pending`, `complete`, `invalid`, or `blocked`).
+    /// Cell status (`pending`, `partial`, `complete`, `invalid`, or `blocked`).
     pub status: str
     /// Optional blocker ID.
     pub blocker: Option<str>
@@ -851,8 +874,12 @@ pub struct BenchAbReceipt {
     pub repo_head: str
     /// True when the working tree had uncommitted modifications.
     pub repo_dirty: bool
-    /// Overall status (`pending`, `complete`, `invalid`, or `blocked`).
+    /// Overall status (`pending`, `partial`, `complete`, `invalid`, or `blocked`).
     pub status: str
+    /// Count of valid completed (`ok`) trials recorded in a partial checkpoint receipt.
+    pub completed_trials: Option<u64>
+    /// Total scheduled trials expected for a partial checkpoint receipt.
+    pub expected_trials: Option<u64>
     /// Optional notes and mismatch warnings.
     pub notes: Vec<str>
     /// Protocol specification.
@@ -903,6 +930,8 @@ pub struct BenchAbOptions {
     pub pack_filter: Option<str>
     /// Output receipt path (`--out`).
     pub out_path: Option<str>
+    /// Optional partial checkpoint receipt path to resume (`--resume`).
+    pub resume_path: Option<str>
     /// Receipt path to summarize (`--summarize`).
     pub summarize_path: Option<str>
     /// Optional PrismLauncher root (`--prism`).
@@ -919,7 +948,7 @@ pub struct BenchAbOptions {
     pub marrow_dll: Option<str>
     /// Optional fused `.clot` pack (`--clot`).
     pub clot_path: Option<str>
-    /// Optional `marrow-agent.jar` (`--agent-jar`).
+    /// Optional `marrow-agent-core.jar` (`--agent-jar`).
     pub agent_jar: Option<str>
     /// Optional `bench-probe.jar` (`--probe-jar`).
     pub probe_jar: Option<str>
@@ -939,6 +968,8 @@ pub struct BenchAbOptions {
     pub force: bool
     /// Continue `--run` even when the idle gate fails (`--allow-busy`).
     pub allow_busy: bool
+    /// Allow cloud rendering in `options.txt` instead of locking `renderClouds` off (`--allow-clouds`).
+    pub allow_clouds: bool
     /// Delete archived verify PNGs after receipt generation (`--clean-verify`).
     pub clean_verify: bool
     /// Show additional arms (B, E, F, G, H) in `--summarize` (`--all`).
@@ -953,6 +984,34 @@ pub struct BenchAbStagePackResult {
     pub staged: Option<str>
     /// Warning if the pack archive was missing, else `.None`.
     pub warning: Option<str>
+}
+
+/// Expected run configuration validated when loading a `--resume` partial checkpoint.
+pub struct BenchAbResumeExpect {
+    /// Target machine.
+    pub machine: BenchAbMachine
+    /// Scheduled arms.
+    pub arms: Vec<BenchAbArm>
+    /// Scheduled physical resolutions (`WxH`).
+    pub resolutions: Vec<str>
+    /// Runs per cell (`--runs`).
+    pub runs: u32
+    /// Effective display backing scale factor (`--display-scale` or machine default).
+    pub display_scale: u32
+    /// Render distance in chunks (`--rd`).
+    pub render_distance: u32
+    /// Cloud rendering opt-in (`--allow-clouds`).
+    pub allow_clouds: bool
+}
+
+/// Validated state extracted from a `--resume` partial checkpoint receipt.
+pub struct BenchAbResumeState {
+    /// RFC 3339 UTC timestamp when the partial checkpoint was written.
+    pub generated_at: str
+    /// Count of valid completed (`ok`) trials retained from the checkpoint.
+    pub completed_trials: u64
+    /// Parsed arm cells containing only retained `ok` trials and `mods_sha256`.
+    pub cells: Vec<BenchAbArmEntry>
 }
 
 // ---------------------------------------------------------------------------
@@ -1533,6 +1592,38 @@ priv fn bab_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn bab_write_text_atomic(p: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent: str = pparent(p)
+    if parent.len() > 0u64 && !fs_mkdir_all(parent) {
+        return false
+    }
+    let raw: [u8] = text
+    try {
+        std.sys.Fs.write_atomic(p, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn bab_resolve_env_prism_dir() -> str needs { std.sys.Env } {
+    let keys: [str; 2] = ["MARROW_PRISM_DIR", "PRISM_ROOT"]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        match std.sys.Env.var(keys[i]) {
+            .Some(v) => {
+                let t: str = v.trim().clone()
+                if t.len() > 0u64 {
+                    return t
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    ""
+}
+
 priv fn bab_env_vec_contains_key_ci(items: Vec<BenchAbEnvEntry>, key: str) -> Option<u64> {
     let want: str = bab_lower(key)
     let i: u64 = 0u64
@@ -1830,7 +1921,7 @@ priv fn bab_pat_contains(label: str, needle: str) -> BenchAbJarPattern {
 pub fn bench_ab_machine_profile(machine: BenchAbMachine) -> BenchAbMachineProfile needs { std.sys.Env, std.sys.Fs } {
     let host_win: bool = is_win()
     let host_mac: bool = is_macos()
-    let env_prism: str = bab_env_get_first(["MARROW_PRISM_DIR", "PRISM_ROOT"]) ?? ""
+    let env_prism: str = bab_resolve_env_prism_dir()
     let local_repo: str = bab_find_repo_root()
 
     let win_appdata: str = if host_win {
@@ -2534,6 +2625,8 @@ pub fn bench_ab_build_schedule(
 // ---------------------------------------------------------------------------
 
 /// Renders the canonical Section 6.2 `options.txt` for an isolated `--gameDir`.
+/// Locks `renderClouds` off when `clouds` is `.Off` (`renderClouds:"false"`, or
+/// `renderClouds:false` on `1.7.10`) to eliminate vanilla vs Sodium cloud diffs.
 pub fn bench_ab_render_options_txt(
     mc_version: BenchAbMcVersion,
     width: u32,
@@ -2541,6 +2634,7 @@ pub fn bench_ab_render_options_txt(
     fullscreen: bool,
     render_distance: u32,
     simulation_distance: u32,
+    clouds: BenchAbCloudMode,
 ) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
     match bench_ab_data_version(mc_version) {
@@ -2548,6 +2642,7 @@ pub fn bench_ab_render_options_txt(
         .None => (),
     }
     let fs_str: str = if fullscreen { "true" } else { "false" }
+    let allow_clouds: bool = clouds == BenchAbCloudMode.On
     b.push_str("enableVsync:false\n")
     b.push_str("maxFps:260\n")
     b.push_str("fullscreen:${fs_str}\n")
@@ -2560,7 +2655,17 @@ pub fn bench_ab_render_options_txt(
     b.push_str("fov:0.0\n")
     b.push_str("graphicsMode:1\n")
     b.push_str("ao:true\n")
-    b.push_str("clouds:\"true\"\n")
+    if mc_version == BenchAbMcVersion.V1_7_10 {
+        if allow_clouds {
+            b.push_str("renderClouds:true\n")
+        } else {
+            b.push_str("renderClouds:false\n")
+        }
+    } else if allow_clouds {
+        b.push_str("renderClouds:\"true\"\n")
+    } else {
+        b.push_str("renderClouds:\"false\"\n")
+    }
     b.push_str("particles:0\n")
     b.push_str("mipmapLevels:4\n")
     b.push_str("biomeBlendRadius:2\n")
@@ -3882,7 +3987,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     let plat: str = profile.platform.clone()
     let is_local_os: bool = (plat == "win32" && is_win()) || (plat == "darwin" && is_macos())
     let local_repo: str = bab_find_repo_root()
-    let env_prism: str = bab_env_get_first(["MARROW_PRISM_DIR", "PRISM_ROOT"]) ?? ""
+    let env_prism: str = bab_resolve_env_prism_dir()
     let prism_root: str = match opts.prism_root {
         .Some(p) => p.clone(),
         .None => if is_local_os && env_prism.len() > 0u64 { env_prism.clone() } else { profile.prism_root.clone() },
@@ -3967,8 +4072,10 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     let eff_lwjgl: str = match opts.lwjgl_version { .Some(lv) => lv.clone(), .None => arm.lwjgl_version.clone() }
     let java_exe: str = bab_java_path_for_slot(profile, eff_java_slot, bab_clone_opt_str(opts.java_exe), .Some(prism_root.clone()))
 
-    let agent_base: str = if is_same_machine && fs_exists(pjoin(local_repo, "host/build/marrow-agent.jar")) { local_repo.clone() } else { repo_root.clone() }
-    let agent_jar: str = match opts.agent_jar { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, agent_base, "host/build/marrow-agent.jar") }
+    let agent_base: str = if is_same_machine && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_AGENT_JAR_REL)) { local_repo.clone() } else { repo_root.clone() }
+    let agent_jar: str = match opts.agent_jar { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, agent_base, BENCH_AB_DEFAULT_AGENT_JAR_REL) }
+    let bridge_base: str = if is_same_machine && fs_exists(pjoin(local_repo, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)) { local_repo.clone() } else { agent_base.clone() }
+    let bridge_jar: str = bab_pjoin_plat(plat, bridge_base, BENCH_AB_DEFAULT_BRIDGE_JAR_REL)
     let probe_base: str = if is_same_machine && fs_exists(pjoin(local_repo, "host/build/bench-probe.jar")) { local_repo.clone() } else { repo_root.clone() }
     let probe_jar: str = match opts.probe_jar { .Some(p) => p.clone(), .None => bab_pjoin_plat(plat, probe_base, "host/build/bench-probe.jar") }
     let dll_rel: str = "dist/${profile.native_lib_name}"
@@ -4185,7 +4292,8 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         if !fs_exists(java_exe) { warnings.push("Java binary not found: ${java_exe}") }
         if !fs_exists(world_source) { warnings.push("World save not found: ${world_source}") }
         if arm.driver == BenchAbDriver.Marrow {
-            if !fs_exists(agent_jar) { warnings.push("marrow-agent.jar not found: ${agent_jar}") }
+            if !fs_exists(agent_jar) { warnings.push("marrow-agent-core.jar not found: ${agent_jar}") }
+            if opts.agent_jar is .None && !fs_exists(bridge_jar) { warnings.push("marrow-bridge-core.jar not found: ${bridge_jar}") }
             if !fs_exists(marrow_dll) { warnings.push("${profile.native_lib_name} not found: ${marrow_dll}") }
             if !fs_exists(clot_path) { warnings.push("pack.clot not found: ${clot_path}") }
         } else {
@@ -4213,7 +4321,8 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         }
     }
 
-    let options_txt: str = bench_ab_render_options_txt(arm.mc_version, logical_width, logical_height, fullscreen, opts.render_distance, opts.simulation_distance)
+    let cloud_mode: BenchAbCloudMode = if opts.allow_clouds { BenchAbCloudMode.On } else { BenchAbCloudMode.Off }
+    let options_txt: str = bench_ab_render_options_txt(arm.mc_version, logical_width, logical_height, fullscreen, opts.render_distance, opts.simulation_distance, cloud_mode)
     let env: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env(Vec.new<BenchAbEnvEntry>(), plat, opts.no_dgpu)
     let command: Vec<str> = Vec.with_capacity<str>(jvm_args.len() + game_args.len() + 4u64)
     command.push(java_exe.clone())
@@ -4276,6 +4385,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         logical_height: logical_height
         display_scale: display_scale
         fullscreen: fullscreen
+        allow_clouds: opts.allow_clouds
         render_distance: opts.render_distance
         simulation_distance: opts.simulation_distance
         warmup_frames: opts.warmup_frames
@@ -4989,7 +5099,27 @@ pub fn bench_ab_compare_png_files(
 // ---------------------------------------------------------------------------
 
 priv fn bab_is_valid_status(s: str) -> bool {
-    s == "pending" || s == "complete" || s == "invalid" || s == "blocked"
+    s == "pending" || s == "partial" || s == "complete" || s == "invalid" || s == "blocked"
+}
+
+priv fn bab_is_valid_trial_status(s: str) -> bool {
+    s == "ok" || s == "invalid" || s == "error"
+}
+
+priv fn bab_check_all_null_median(med: std.json.Cursor, prefix: str, arm_status: str, mut errors: Vec<str>) {
+    let mit: std.json.Cursor = med
+    while true {
+        let fo: Option<std.json.Field> = try { mit.next_field()? } catch { std.json.Bad { .. } => break }
+        let fld: std.json.Field = match fo {
+            .Some(f) => f,
+            .None => break,
+        }
+        let fk: std.json.Kind = try { fld.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Object }
+        if fk != std.json.Kind.Null {
+            let kname: str = slice_to_str_lossy(fld.key_raw)
+            errors.push("${prefix}.median.${kname} must be null when status is \"${arm_status}\".")
+        }
+    }
 }
 
 priv fn bab_is_valid_mc_version(s: str) -> bool {
@@ -5065,10 +5195,56 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
     match top_status {
         .Some(ts) => {
             if !bab_is_valid_status(ts) {
-                errors.push("Top-level status must be one of pending|complete|invalid|blocked.")
+                errors.push("Top-level status must be one of pending|partial|complete|invalid|blocked.")
             }
         },
         .None => (),
+    }
+
+    let is_top_partial: bool = top_status == .Some("partial")
+    let ct_present: bool = false
+    let ct_val: Option<u64> = try {
+        match root.get_field("completed_trials")? {
+            .Some(fc) => {
+                ct_present = true
+                if fc.kind()? == std.json.Kind.Number { .Some(fc.as_u64()?) } else { .None }
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let et_present: bool = false
+    let et_val: Option<u64> = try {
+        match root.get_field("expected_trials")? {
+            .Some(fc) => {
+                et_present = true
+                if fc.kind()? == std.json.Kind.Number { .Some(fc.as_u64()?) } else { .None }
+            },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if (is_top_partial || ct_present) && ct_val is .None {
+        errors.push("completed_trials must be a non-negative integer.")
+    }
+    if (is_top_partial || et_present) && et_val is .None {
+        errors.push("expected_trials must be a positive integer.")
+    }
+    if is_top_partial {
+        match et_val {
+            .Some(ev) => if ev == 0u64 { errors.push("expected_trials must be >= 1 for partial receipts.") },
+            .None => (),
+        }
+    }
+    match (ct_val, et_val) {
+        (.Some(cv), .Some(ev)) => {
+            if cv > ev {
+                errors.push("completed_trials (${cv}) exceeds expected_trials (${ev}).")
+            }
+        },
+        _ => (),
     }
 
     let expected_runs: Option<f64> = .None
@@ -5150,6 +5326,35 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
                 .Some(g) => if g != "g1" && g != "zgc" { errors.push("protocol.gc must be \"g1\" or \"zgc\".") },
                 .None => errors.push("protocol.gc must be \"g1\" or \"zgc\"."),
             }
+            let ds_ok: bool = try {
+                match p.get_field("display_scale")? {
+                    .Some(fc) => {
+                        if fc.kind()? == std.json.Kind.Number {
+                            let dsv: u64 = fc.as_u64()?
+                            dsv >= 1u64 && dsv <= 16u64
+                        } else {
+                            false
+                        }
+                    },
+                    .None => true,
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ds_ok {
+                errors.push("protocol.display_scale must be an integer 1..=16 when present.")
+            }
+            let ac_ok: bool = try {
+                match p.get_field("allow_clouds")? {
+                    .Some(fc) => fc.kind()? == std.json.Kind.Bool,
+                    .None => true,
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ac_ok {
+                errors.push("protocol.allow_clouds must be a boolean when present.")
+            }
         },
     }
 
@@ -5209,6 +5414,7 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
 
     let req_med_keys: Vec<str> = bab_required_median_keys()
     let arm_count: u64 = 0u64
+    let total_ok_trials: u64 = 0u64
     while true {
         let eo: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => { errors.push("arms array is malformed."); break } }
         let a: std.json.Cursor = match eo {
@@ -5319,10 +5525,14 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
             .None => match top_status { .Some(ts) => ts.clone(), .None => "pending" },
         }
         if !bab_is_valid_status(arm_status) {
-            errors.push("${prefix}.status must be pending|complete|invalid|blocked.")
+            errors.push("${prefix}.status must be pending|partial|complete|invalid|blocked.")
+        }
+        if top_status == .Some("complete") && (arm_status == "pending" || arm_status == "partial") {
+            errors.push("${prefix}.status cannot be \"${arm_status}\" when top-level status is \"complete\".")
         }
 
         let trials_len: u64 = 0u64
+        let trials_ok_len: u64 = 0u64
         let trials_is_arr: bool = false
         let trials_opt: Option<std.json.Cursor> = try {
             match a.get_field("trials")? {
@@ -5349,6 +5559,47 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
                     if tk != std.json.Kind.Object {
                         errors.push("${prefix}.trials[${ti}] must be an object.")
                         continue
+                    }
+                    let tidx_ok: bool = try {
+                        match tr.get_field("trial_index")? {
+                            .Some(fc) => {
+                                if fc.kind()? == std.json.Kind.Number {
+                                    let _tv: u64 = fc.as_u64()?
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                            .None => !is_top_partial,
+                        }
+                    } catch {
+                        std.json.Bad { .. } => false,
+                    }
+                    if !tidx_ok {
+                        errors.push("${prefix}.trials[${ti}].trial_index must be a non-negative integer.")
+                    }
+                    let tst_ok: bool = true
+                    let tst_is_ok: bool = false
+                    match bab_cur_opt_str(tr, "status") {
+                        .Some(ts) => {
+                            if !bab_is_valid_trial_status(ts) {
+                                tst_ok = false
+                            } else if ts == "ok" {
+                                tst_is_ok = true
+                            }
+                        },
+                        .None => {
+                            let has_st: bool = try { tr.get_field("status")? is .Some(_) } catch { std.json.Bad { .. } => true }
+                            if has_st || is_top_partial || arm_status == "complete" {
+                                tst_ok = false
+                            }
+                        },
+                    }
+                    if !tst_ok {
+                        errors.push("${prefix}.trials[${ti}].status must be ok|invalid|error.")
+                    } else if tst_is_ok {
+                        trials_ok_len += 1u64
+                        total_ok_trials += 1u64
                     }
                     let skeys: [str; 6] = ["gl_vendor", "gl_renderer", "gl_version", "verify_png_path", "arm_java_version", "arm_lwjgl_version"]
                     let ski: u64 = 0u64
@@ -5462,24 +5713,25 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
 
         let is_unmeasured: bool = arm_status == "pending" || arm_status == "blocked" || top_status == .Some("pending")
         if is_unmeasured {
-            let mit: std.json.Cursor = med
-            while true {
-                let fo: Option<std.json.Field> = try { mit.next_field()? } catch { std.json.Bad { .. } => break }
-                let fld: std.json.Field = match fo {
-                    .Some(f) => f,
-                    .None => break,
-                }
-                let fk: std.json.Kind = try { fld.value.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Object }
-                if fk != std.json.Kind.Null {
-                    let kname: str = slice_to_str_lossy(fld.key_raw)
-                    errors.push("${prefix}.median.${kname} must be null when status is \"${arm_status}\".")
-                }
-            }
+            bab_check_all_null_median(med, prefix, arm_status, mut errors)
             if !actual_res_is_null {
                 errors.push("${prefix}.actual_gl_res must be null when status is \"${arm_status}\".")
             }
             if trials_is_arr && trials_len != 0u64 {
                 errors.push("${prefix}.trials must be empty when status is \"${arm_status}\".")
+            }
+        } else if arm_status == "partial" {
+            bab_check_all_null_median(med, prefix, arm_status, mut errors)
+            if !actual_res_is_null {
+                errors.push("${prefix}.actual_gl_res must be null when status is \"${arm_status}\".")
+            }
+            match expected_runs {
+                .Some(er) => {
+                    if trials_is_arr && trials_len.to_f64() > er {
+                        errors.push("${prefix}.trials length (${trials_len}) exceeds protocol.runs_per_cell (${bab_fmt_f64_trim(er, 0u8)}).")
+                    }
+                },
+                .None => (),
             }
         } else if arm_status == "complete" {
             let act_eq: bool = match actual_res_str {
@@ -5498,6 +5750,9 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
                 },
                 .None => (),
             }
+            if trials_is_arr && trials_ok_len != trials_len {
+                errors.push("${prefix}.trials must all have status \"ok\" for complete entries (${trials_ok_len}/${trials_len} ok).")
+            }
             match parsed_arm {
                 .Some(aid) => {
                     let spec: BenchAbArmSpec = bench_ab_arm_spec(aid)
@@ -5512,6 +5767,16 @@ pub fn validate_bench_receipt(raw_json: str) -> Vec<str> {
     }
     if arm_count == 0u64 {
         errors.push("arms must be a non-empty array.")
+    }
+    if is_top_partial {
+        match ct_val {
+            .Some(cv) => {
+                if cv != total_ok_trials {
+                    errors.push("completed_trials (${cv}) does not match recorded ok trials (${total_ok_trials}).")
+                }
+            },
+            .None => (),
+        }
     }
     errors
 }
@@ -5696,6 +5961,14 @@ pub fn bench_ab_format_receipt_json(r: BenchAbReceipt) -> str {
     b.push_str(",\n  \"repo_dirty\": ${dirty_s}")
     b.push_str(",\n  \"status\": ")
     json_push_str(mut b, r.status)
+    match r.completed_trials {
+        .Some(ct) => b.push_str(",\n  \"completed_trials\": ${ct}"),
+        .None => (),
+    }
+    match r.expected_trials {
+        .Some(et) => b.push_str(",\n  \"expected_trials\": ${et}"),
+        .None => (),
+    }
     if r.notes.len() > 0u64 {
         b.push_str(",\n  \"notes\": ")
         bab_json_push_str_array(mut b, r.notes, "    ", "  ")
@@ -5729,6 +6002,17 @@ pub fn bench_ab_format_receipt_json(r: BenchAbReceipt) -> str {
     b.push_str(",\n    \"heap_mb\": ${r.protocol.heap_mb}")
     b.push_str(",\n    \"gc\": ")
     json_push_str(mut b, r.protocol.gc)
+    match r.protocol.display_scale {
+        .Some(ds) => b.push_str(",\n    \"display_scale\": ${ds}"),
+        .None => (),
+    }
+    match r.protocol.allow_clouds {
+        .Some(ac) => {
+            let ac_s: str = if ac { "true" } else { "false" }
+            b.push_str(",\n    \"allow_clouds\": ${ac_s}")
+        },
+        .None => (),
+    }
     b.push_str("\n  },\n  \"host\": ")
     bab_json_push_host_info(mut b, r.host, "    ", "  ")
     if r.hosts.len() > 0u64 {
@@ -5921,6 +6205,8 @@ pub fn bench_ab_build_initial_receipt(repo_head: str, generated_at: str) -> Benc
         repo_head: repo_head.clone()
         repo_dirty: false
         status: "pending"
+        completed_trials: .None
+        expected_trials: .None
         notes: [
             "All metrics are null until measured on idle hardware under the strict Section 4 protocol in site/docs/specs/PERF_PARITY_PLAN.md.",
             "Do not populate cells from legacy NeoForge + 4 perf mods receipts (rtx5070ti_fps.json, m4_air_fps.json).",
@@ -5946,6 +6232,8 @@ pub fn bench_ab_build_initial_receipt(repo_head: str, generated_at: str) -> Benc
             hide_hand: true
             heap_mb: BENCH_AB_DEFAULT_HEAP_MB
             gc: "g1"
+            display_scale: .None
+            allow_clouds: .None
         }
         host: BenchAbHostInfo {
             machine: "multi"
@@ -6093,6 +6381,85 @@ pub fn bench_ab_format_summary_markdown(r: BenchAbReceipt, show_all: bool) -> st
     "${s[0u64..end]}\n"
 }
 
+priv fn bab_parse_trial_record(tc: std.json.Cursor) -> Result<BenchAbTrialRecord, str> {
+    let tidx: u64 = match bab_cur_opt_u64(tc, "trial_index") {
+        .Some(v) => v,
+        .None => return .Err("trial missing trial_index"),
+    }
+    let sidx: u64 = bab_cur_opt_u64(tc, "schedule_index") ?? 0u64
+    let st: str = match bab_cur_opt_str(tc, "status") {
+        .Some(v) => if bab_is_valid_trial_status(v) { v } else { return .Err("trial has invalid status \"${v}\"") },
+        .None => return .Err("trial missing status"),
+    }
+    .Ok(BenchAbTrialRecord {
+        trial_index: tidx.to_u32()
+        schedule_index: sidx.to_u32()
+        status: move st
+        error: bab_cur_opt_str(tc, "error")
+        actual_gl_res: bab_cur_opt_str(tc, "actual_gl_res")
+        frame_count: bab_cur_opt_u64(tc, "frame_count") ?? 0u64
+        avg_fps: bab_cur_opt_f64(tc, "avg_fps")
+        median_fps: bab_cur_opt_f64(tc, "median_fps")
+        p1_low_fps: bab_cur_opt_f64(tc, "p1_low_fps")
+        p5_low_fps: bab_cur_opt_f64(tc, "p5_low_fps")
+        p95_low_fps: bab_cur_opt_f64(tc, "p95_low_fps")
+        p1_ms: bab_cur_opt_f64(tc, "p1_ms")
+        p5_ms: bab_cur_opt_f64(tc, "p5_ms")
+        p50_ms: bab_cur_opt_f64(tc, "p50_ms")
+        p95_ms: bab_cur_opt_f64(tc, "p95_ms")
+        p99_ms: bab_cur_opt_f64(tc, "p99_ms")
+        rss_mb_steady: bab_cur_opt_f64(tc, "rss_mb_steady")
+        rss_mb_peak: bab_cur_opt_f64(tc, "rss_mb_peak")
+        cold_startup_ms: bab_cur_opt_f64(tc, "cold_startup_ms")
+        world_join_ms: bab_cur_opt_f64(tc, "world_join_ms")
+        draw_calls_per_frame: bab_cur_opt_f64(tc, "draw_calls_per_frame")
+        native_active: bab_cur_opt_bool(tc, "native_active")
+        gl_vendor: bab_cur_opt_str(tc, "gl_vendor")
+        gl_renderer: bab_cur_opt_str(tc, "gl_renderer")
+        gl_version: bab_cur_opt_str(tc, "gl_version")
+        verify_png_written: bab_cur_opt_bool(tc, "verify_png_written") ?? false
+        verify_png_sha256: bab_cur_opt_str(tc, "verify_png_sha256")
+        verify_png_path: bab_cur_opt_str(tc, "verify_png_path")
+        verify_mae_vs_arm_a: bab_cur_opt_f64(tc, "verify_mae_vs_arm_a")
+        verify_rgb_mae_vs_arm_a: bab_cur_opt_f64(tc, "verify_rgb_mae_vs_arm_a")
+        verify_rgba_mae_vs_arm_a: bab_cur_opt_f64(tc, "verify_rgba_mae_vs_arm_a")
+        arm_java_version: bab_cur_opt_str(tc, "arm_java_version")
+        arm_lwjgl_version: bab_cur_opt_str(tc, "arm_lwjgl_version")
+        hud_hidden: bab_cur_opt_bool(tc, "hud_hidden")
+        hand_hidden: bab_cur_opt_bool(tc, "hand_hidden")
+        idle_cpu_pct: bab_cur_opt_f64(tc, "idle_cpu_pct")
+        idle_gpu_pct: bab_cur_opt_f64(tc, "idle_gpu_pct")
+        thermal_pressure: bab_cur_opt_str(tc, "thermal_pressure")
+        elapsed_ms: bab_cur_opt_u64(tc, "elapsed_ms") ?? 0u64
+    })
+}
+
+priv fn bab_parse_str_map_entries(mc: std.json.Cursor) -> Vec<BenchAbEnvEntry> {
+    let out: Vec<BenchAbEnvEntry> = Vec.new<BenchAbEnvEntry>()
+    let it: std.json.Cursor = mc
+    while true {
+        let fo: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        let fld: std.json.Field = match fo {
+            .Some(f) => f,
+            .None => break,
+        }
+        let kv_opt: Option<(str, str)> = try {
+            if fld.value.kind()? == std.json.Kind.Str {
+                .Some((fld.key_str()?, fld.value.as_str()?))
+            } else {
+                .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match kv_opt {
+            .Some((k, v)) => out.push(BenchAbEnvEntry { key: move k, value: move v }),
+            .None => (),
+        }
+    }
+    out
+}
+
 priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, str> {
     let raw: [u8] = raw_json
     let root: std.json.Cursor = std.json.Cursor.new(raw)
@@ -6127,6 +6494,8 @@ priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, s
         hide_hand: true
         heap_mb: BENCH_AB_DEFAULT_HEAP_MB
         gc: "g1"
+        display_scale: .None
+        allow_clouds: .None
     }
     let _ok_p: bool = try {
         match root.get_field("protocol")? {
@@ -6145,6 +6514,11 @@ priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, s
                     prot.hide_hand = bab_cur_opt_bool(pc, "hide_hand") ?? true
                     prot.heap_mb = (bab_cur_opt_u64(pc, "heap_mb") ?? BENCH_AB_DEFAULT_HEAP_MB.to_u64()).to_u32()
                     prot.gc = bab_cur_opt_str(pc, "gc") ?? "g1"
+                    prot.display_scale = match bab_cur_opt_u64(pc, "display_scale") {
+                        .Some(v) => .Some(v.to_u32()),
+                        .None => .None,
+                    }
+                    prot.allow_clouds = bab_cur_opt_bool(pc, "allow_clouds")
                     match pc.get_field("camera")? {
                         .Some(cc) => {
                             if cc.kind()? == std.json.Kind.Array {
@@ -6238,10 +6612,37 @@ priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, s
                                         actual_gl_res: bab_cur_opt_str(ec, "actual_gl_res")
                                         status: bab_cur_opt_str(ec, "status") ?? "pending"
                                         blocker: bab_cur_opt_str(ec, "blocker")
-                                        mods_sha256: Vec.new<BenchAbEnvEntry>()
+                                        mods_sha256: match ec.get_field("mods_sha256")? {
+                                            .Some(msc) => if msc.kind()? == std.json.Kind.Object { bab_parse_str_map_entries(msc) } else { Vec.new<BenchAbEnvEntry>() },
+                                            .None => Vec.new<BenchAbEnvEntry>(),
+                                        }
                                         expected_mods: Vec.new<str>()
                                         median: med
-                                        trials: Vec.new<BenchAbTrialRecord>()
+                                        trials: {
+                                            let parsed_trials: Vec<BenchAbTrialRecord> = Vec.new<BenchAbTrialRecord>()
+                                            match ec.get_field("trials")? {
+                                                .Some(tc_arr) => {
+                                                    if tc_arr.kind()? == std.json.Kind.Array {
+                                                        let tit: std.json.Cursor = tc_arr
+                                                        while true {
+                                                            match tit.next_elem()? {
+                                                                .Some(tc) => {
+                                                                    if tc.kind()? == std.json.Kind.Object {
+                                                                        match bab_parse_trial_record(tc) {
+                                                                            .Ok(rec) => parsed_trials.push(move rec),
+                                                                            .Err(_) => (),
+                                                                        }
+                                                                    }
+                                                                },
+                                                                .None => break,
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                .None => (),
+                                            }
+                                            parsed_trials
+                                        }
                                     })
                                 }
                             },
@@ -6262,6 +6663,8 @@ priv fn bab_parse_receipt_for_summary(raw_json: str) -> Result<BenchAbReceipt, s
         repo_head: bab_cur_opt_str(root, "repo_head") ?? "unknown"
         repo_dirty: bab_cur_opt_bool(root, "repo_dirty") ?? false
         status: bab_cur_opt_str(root, "status") ?? "pending"
+        completed_trials: bab_cur_opt_u64(root, "completed_trials")
+        expected_trials: bab_cur_opt_u64(root, "expected_trials")
         notes: Vec.new<str>()
         protocol: move prot
         host: BenchAbHostInfo {
@@ -7047,6 +7450,7 @@ priv fn bab_run_single_trial(
         clot_path: bab_clone_opt_str(opts.clot_path)
         agent_jar: bab_clone_opt_str(opts.agent_jar)
         probe_jar: bab_clone_opt_str(opts.probe_jar)
+        allow_clouds: opts.allow_clouds
     })
     let plan: BenchAbLaunchPlan = match plan_res {
         .Ok(p) => move p,
@@ -7098,7 +7502,7 @@ priv fn bab_run_single_trial(
             let agent_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
             let dll_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-Dmarrow.dll=")
             if !fs_exists(agent_arg) {
-                fail_err = .Some("marrow-agent.jar missing: ${agent_arg}")
+                fail_err = .Some("marrow-agent-core.jar missing: ${agent_arg}")
             } else if !fs_exists(dll_arg) {
                 fail_err = .Some("${profile.native_lib_name} missing: ${dll_arg}")
             }
@@ -7379,6 +7783,278 @@ priv fn bab_run_single_trial(
     }
 }
 
+/// Returns the sibling atomic partial checkpoint path for `out_path` (`<out>.partial.json`).
+pub fn bench_ab_partial_receipt_path(out_path: str) -> str {
+    "${out_path}.partial.json"
+}
+
+/// Computes the remaining cooldown wait in milliseconds before running the first
+/// newly executed trial after `--resume`, given RFC 3339 checkpoint and current UTC
+/// wall timestamps in nanoseconds. Returns full cooldown on clock skew (`now <= prev`).
+pub fn bench_ab_resume_cooldown_wait_ms(prev_wall_ns: i64, now_wall_ns: i64, cooldown_sec: u32) -> u64 {
+    if cooldown_sec == 0u32 {
+        return 0u64
+    }
+    let need_ms: u64 = cooldown_sec.to_u64() * 1000u64
+    if now_wall_ns <= prev_wall_ns || prev_wall_ns < 0i64 || now_wall_ns < 0i64 {
+        return need_ms
+    }
+    let elapsed_ns: u64 = (now_wall_ns - prev_wall_ns).to_u64()
+    let need_ns: u64 = cooldown_sec.to_u64() * 1000000000u64
+    if elapsed_ns >= need_ns {
+        0u64
+    } else {
+        (need_ns - elapsed_ns + 999999u64) / 1000000u64
+    }
+}
+
+priv fn bab_cell_key(arm: BenchAbArm, resolution: str, shader_pack: Option<str>) -> str {
+    let sp: str = match shader_pack { .Some(s) => s.clone(), .None => "" }
+    let an: str = bench_ab_arm_name(arm)
+    "${an}|${resolution}|${sp}"
+}
+
+priv fn bab_sorted_unique_str(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let v: str = items[i].clone()
+        let exists: bool = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == v {
+                exists = true
+                break
+            }
+            j += 1u64
+        }
+        if !exists {
+            out.push(move v)
+        }
+        i += 1u64
+    }
+    let a: u64 = 1u64
+    while a < out.len() {
+        let cur: str = out[a].clone()
+        let b: u64 = a
+        while b > 0u64 && cur < out[b - 1u64] {
+            out[b] = out[b - 1u64].clone()
+            b -= 1u64
+        }
+        out[b] = move cur
+        a += 1u64
+    }
+    out
+}
+
+priv fn bab_str_vecs_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bab_sort_trials_by_index(mut trials: Vec<BenchAbTrialRecord>) {
+    let a: u64 = 1u64
+    while a < trials.len() {
+        let cur: BenchAbTrialRecord = trials[a].clone()
+        let cur_idx: u32 = cur.trial_index
+        let b: u64 = a
+        while b > 0u64 && cur_idx < trials[b - 1u64].trial_index {
+            let prev: BenchAbTrialRecord = trials[b - 1u64].clone()
+            trials[b] = move prev
+            b -= 1u64
+        }
+        trials[b] = move cur
+        a += 1u64
+    }
+}
+
+/// Validates and loads a `--resume` partial checkpoint JSON against `expect` and `schedule`.
+/// Checks schema, `status == "partial"`, machine, resolutions, arms, runs, display scale,
+/// render distance, cloud toggle, exact scheduled cells, and trial indices.
+/// Retains only `status == "ok"` trials so failed trials are cleanly re-executed.
+pub fn bench_ab_load_resume_checkpoint(
+    raw_json: str,
+    expect: BenchAbResumeExpect,
+    schedule: [BenchAbScheduleItem],
+) -> Result<BenchAbResumeState, str> {
+    let schema_errs: Vec<str> = validate_bench_receipt(raw_json)
+    if schema_errs.len() > 0u64 {
+        return .Err("Resume checkpoint failed schema validation: ${schema_errs[0u64]}")
+    }
+    let rec: BenchAbReceipt = match bab_parse_receipt_for_summary(raw_json) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("Failed to parse resume checkpoint: ${e}"),
+    }
+    if rec.status != "partial" {
+        return .Err("Resume checkpoint must have status \"partial\", got \"${rec.status}\".")
+    }
+    let want_machine: str = bench_ab_machine_name(expect.machine)
+    if rec.host.machine != want_machine {
+        return .Err("Resume checkpoint machine mismatch: checkpoint is \"${rec.host.machine}\", expected \"${want_machine}\".")
+    }
+    if rec.protocol.runs_per_cell != expect.runs {
+        return .Err("Resume checkpoint --runs mismatch: checkpoint is ${rec.protocol.runs_per_cell}, expected ${expect.runs}.")
+    }
+    if rec.protocol.render_distance != expect.render_distance {
+        return .Err("Resume checkpoint --rd mismatch: checkpoint is ${rec.protocol.render_distance}, expected ${expect.render_distance}.")
+    }
+    match rec.protocol.display_scale {
+        .Some(ds) => {
+            if ds != expect.display_scale {
+                return .Err("Resume checkpoint --display-scale mismatch: checkpoint is ${ds}, expected ${expect.display_scale}.")
+            }
+        },
+        .None => return .Err("Resume checkpoint missing protocol.display_scale (expected ${expect.display_scale})."),
+    }
+    match rec.protocol.allow_clouds {
+        .Some(ac) => {
+            if ac != expect.allow_clouds {
+                return .Err("Resume checkpoint --allow-clouds mismatch: checkpoint is ${ac}, expected ${expect.allow_clouds}.")
+            }
+        },
+        .None => {
+            if expect.allow_clouds {
+                return .Err("Resume checkpoint omitted protocol.allow_clouds (locked off), cannot resume with --allow-clouds.")
+            }
+        },
+    }
+    let exp_trials_u64: u64 = schedule.len()
+    if rec.expected_trials != .Some(exp_trials_u64) {
+        let got_et: str = match rec.expected_trials { .Some(v) => fmt_u64(v), .None => "null" }
+        return .Err("Resume checkpoint expected_trials mismatch: checkpoint is ${got_et}, expected ${exp_trials_u64}.")
+    }
+
+    let want_arm_names: Vec<str> = Vec.with_capacity<str>(expect.arms.len())
+    let wai: u64 = 0u64
+    while wai < expect.arms.len() {
+        want_arm_names.push(bench_ab_arm_name(expect.arms[wai]))
+        wai += 1u64
+    }
+    let want_arms_sorted: Vec<str> = bab_sorted_unique_str(want_arm_names)
+    let want_res_sorted: Vec<str> = bab_sorted_unique_str(expect.resolutions)
+
+    let want_cell_keys: Vec<str> = Vec.new<str>()
+    let si: u64 = 0u64
+    while si < schedule.len() {
+        want_cell_keys.push(bab_cell_key(schedule[si].arm, schedule[si].resolution, bab_clone_opt_str(schedule[si].shader_pack)))
+        si += 1u64
+    }
+    let want_cells_sorted: Vec<str> = bab_sorted_unique_str(want_cell_keys)
+
+    let got_arm_names: Vec<str> = Vec.with_capacity<str>(rec.arms.len())
+    let got_res_names: Vec<str> = Vec.with_capacity<str>(rec.arms.len())
+    let got_cell_keys: Vec<str> = Vec.with_capacity<str>(rec.arms.len())
+    let ai: u64 = 0u64
+    while ai < rec.arms.len() {
+        let entry: BenchAbArmEntry = rec.arms[ai]
+        if entry.machine != expect.machine {
+            let em: str = bench_ab_machine_name(entry.machine)
+            return .Err("Resume checkpoint arms[${ai}].machine mismatch: checkpoint is \"${em}\", expected \"${want_machine}\".")
+        }
+        got_arm_names.push(bench_ab_arm_name(entry.arm))
+        got_res_names.push(entry.requested_res.clone())
+        let ck: str = bab_cell_key(entry.arm, entry.requested_res, bab_clone_opt_str(entry.shader_pack))
+        let dup_i: u64 = 0u64
+        while dup_i < got_cell_keys.len() {
+            if got_cell_keys[dup_i] == ck {
+                return .Err("Resume checkpoint contains duplicate cell \"${ck}\".")
+            }
+            dup_i += 1u64
+        }
+        got_cell_keys.push(move ck)
+        ai += 1u64
+    }
+    let got_arms_sorted: Vec<str> = bab_sorted_unique_str(got_arm_names)
+    if !bab_str_vecs_eq(got_arms_sorted, want_arms_sorted) {
+        return .Err("Resume checkpoint --arms mismatch: checkpoint is [${bab_join_str(got_arms_sorted, ",")}], expected [${bab_join_str(want_arms_sorted, ",")}].")
+    }
+    let got_res_sorted: Vec<str> = bab_sorted_unique_str(got_res_names)
+    if !bab_str_vecs_eq(got_res_sorted, want_res_sorted) {
+        return .Err("Resume checkpoint resolution mismatch: checkpoint is [${bab_join_str(got_res_sorted, ",")}], expected [${bab_join_str(want_res_sorted, ",")}].")
+    }
+    let got_cells_sorted: Vec<str> = bab_sorted_unique_str(got_cell_keys)
+    if !bab_str_vecs_eq(got_cells_sorted, want_cells_sorted) {
+        return .Err("Resume checkpoint cell/pack mismatch against scheduled trials.")
+    }
+
+    let retained_cells: Vec<BenchAbArmEntry> = Vec.with_capacity<BenchAbArmEntry>(rec.arms.len())
+    let ok_total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < rec.arms.len() {
+        let entry: BenchAbArmEntry = rec.arms[ci].clone()
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(entry.arm)
+        let ok_trials: Vec<BenchAbTrialRecord> = Vec.new<BenchAbTrialRecord>()
+        let seen_idxs: Vec<u32> = Vec.new<u32>()
+        let ti: u64 = 0u64
+        while ti < entry.trials.len() {
+            let tr: BenchAbTrialRecord = entry.trials[ti].clone()
+            if tr.trial_index >= expect.runs {
+                return .Err("Resume checkpoint arms[${ci}].trials[${ti}].trial_index (${tr.trial_index}) out of range for --runs ${expect.runs}.")
+            }
+            let si2: u64 = 0u64
+            while si2 < seen_idxs.len() {
+                if seen_idxs[si2] == tr.trial_index {
+                    return .Err("Resume checkpoint arms[${ci}] contains duplicate trial_index ${tr.trial_index}.")
+                }
+                si2 += 1u64
+            }
+            seen_idxs.push(tr.trial_index)
+            if tr.status == "ok" {
+                if tr.actual_gl_res != .Some(entry.requested_res.clone()) {
+                    return .Err("Resume checkpoint arms[${ci}].trials[${ti}] is ok but actual_gl_res does not match ${entry.requested_res}.")
+                }
+                if spec.requires_native_active && tr.native_active != .Some(true) {
+                    let an: str = bench_ab_arm_name(entry.arm)
+                    return .Err("Resume checkpoint arms[${ci}].trials[${ti}] for Marrow arm ${an} is ok without native_active=true.")
+                }
+                ok_trials.push(move tr)
+                ok_total += 1u64
+            }
+            ti += 1u64
+        }
+        bab_sort_trials_by_index(mut ok_trials)
+        retained_cells.push(BenchAbArmEntry {
+            arm: entry.arm
+            machine: entry.machine
+            label: entry.label
+            short_label: entry.short_label
+            mc_version: entry.mc_version
+            loader: entry.loader
+            world: entry.world
+            gc: entry.gc
+            heap_mb: entry.heap_mb
+            shader_pack: entry.shader_pack
+            requested_res: entry.requested_res
+            actual_gl_res: entry.actual_gl_res
+            status: entry.status
+            blocker: entry.blocker
+            mods_sha256: entry.mods_sha256
+            expected_mods: entry.expected_mods
+            median: bench_ab_empty_median()
+            trials: move ok_trials
+        })
+        ci += 1u64
+    }
+    if rec.completed_trials != .Some(ok_total) {
+        let got_ct: str = match rec.completed_trials { .Some(v) => fmt_u64(v), .None => "null" }
+        return .Err("Resume checkpoint completed_trials (${got_ct}) does not match retained ok trials (${ok_total}).")
+    }
+    .Ok(BenchAbResumeState {
+        generated_at: rec.generated_at.clone()
+        completed_trials: ok_total
+        cells: move retained_cells
+    })
+}
+
 priv struct BabCellBucket {
     pub key: str
     pub arm: BenchAbArm
@@ -7388,16 +8064,22 @@ priv struct BabCellBucket {
     pub mods_sha256: Vec<BenchAbEnvEntry>
 }
 
-priv fn bab_find_or_add_cell(mut cells: Vec<BabCellBucket>, item: BenchAbScheduleItem) -> u64 {
-    let sp: str = match item.shader_pack { .Some(s) => s.clone(), .None => "" }
-    let an: str = bench_ab_arm_name(item.arm)
-    let key: str = "${an}|${item.resolution}|${sp}"
+priv fn bab_find_cell_by_key(cells: Vec<BabCellBucket>, key: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < cells.len() {
         if cells[i].key == key {
-            return i
+            return .Some(i)
         }
         i += 1u64
+    }
+    .None
+}
+
+priv fn bab_find_or_add_cell(mut cells: Vec<BabCellBucket>, item: BenchAbScheduleItem) -> u64 {
+    let key: str = bab_cell_key(item.arm, item.resolution, bab_clone_opt_str(item.shader_pack))
+    match bab_find_cell_by_key(cells, key) {
+        .Some(idx) => return idx,
+        .None => (),
     }
     let idx: u64 = cells.len()
     cells.push(BabCellBucket {
@@ -7411,20 +8093,267 @@ priv fn bab_find_or_add_cell(mut cells: Vec<BabCellBucket>, item: BenchAbSchedul
     idx
 }
 
-priv fn bab_execute_run(
+priv fn bab_cell_has_ok_trial(cells: Vec<BabCellBucket>, item: BenchAbScheduleItem) -> bool {
+    let key: str = bab_cell_key(item.arm, item.resolution, bab_clone_opt_str(item.shader_pack))
+    match bab_find_cell_by_key(cells, key) {
+        .Some(cidx) => {
+            let ti: u64 = 0u64
+            while ti < cells[cidx].trials.len() {
+                if cells[cidx].trials[ti].trial_index == item.trial_index && cells[cidx].trials[ti].status == "ok" {
+                    return true
+                }
+                ti += 1u64
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn bab_upsert_cell_trial(mut cells: Vec<BabCellBucket>, cidx: u64, move trial: BenchAbTrialRecord) {
+    let ti: u64 = 0u64
+    while ti < cells[cidx].trials.len() {
+        if cells[cidx].trials[ti].trial_index == trial.trial_index {
+            cells[cidx].trials[ti] = move trial
+            return
+        }
+        ti += 1u64
+    }
+    cells[cidx].trials.push(move trial)
+}
+
+priv fn bab_count_ok_trials(cells: Vec<BabCellBucket>) -> u64 {
+    let total: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        let ti: u64 = 0u64
+        while ti < cells[ci].trials.len() {
+            if cells[ci].trials[ti].status == "ok" {
+                total += 1u64
+            }
+            ti += 1u64
+        }
+        ci += 1u64
+    }
+    total
+}
+
+priv fn bab_build_arm_entries(
+    cells: Vec<BabCellBucket>,
+    machine: BenchAbMachine,
+    runs: u32,
+    heap_mb: u32,
+    clean_verify: bool,
+) -> (Vec<BenchAbArmEntry>, bool) {
+    let arm_entries: Vec<BenchAbArmEntry> = Vec.with_capacity<BenchAbArmEntry>(cells.len())
+    let all_complete: bool = cells.len() > 0u64
+    let runs_u64: u64 = runs.to_u64()
+    let ci: u64 = 0u64
+    while ci < cells.len() {
+        let cell: BabCellBucket = cells[ci]
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(cell.arm)
+        let trials_copy: Vec<BenchAbTrialRecord> = Vec.with_capacity<BenchAbTrialRecord>(cell.trials.len())
+        let ok_cnt: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < cell.trials.len() {
+            let tr: BenchAbTrialRecord = cell.trials[ti].clone()
+            if tr.status == "ok" {
+                ok_cnt += 1u64
+            }
+            if clean_verify {
+                tr.verify_png_path = .None
+            }
+            trials_copy.push(move tr)
+            ti += 1u64
+        }
+        bab_sort_trials_by_index(mut trials_copy)
+        let all_ok: bool = trials_copy.len() == runs_u64 && ok_cnt == runs_u64
+        if !all_ok {
+            all_complete = false
+        }
+        let med: BenchAbMedianMetrics = if all_ok {
+            bench_ab_aggregate_trials(trials_copy, spec.requires_native_active)
+        } else {
+            bench_ab_empty_median()
+        }
+        let cell_status: str = if all_ok {
+            "complete"
+        } else if trials_copy.len() == runs_u64 {
+            "invalid"
+        } else if trials_copy.len() > 0u64 {
+            "partial"
+        } else {
+            "pending"
+        }
+        let mods_copy: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(cell.mods_sha256.len())
+        let mi: u64 = 0u64
+        while mi < cell.mods_sha256.len() {
+            mods_copy.push(BenchAbEnvEntry {
+                key: cell.mods_sha256[mi].key.clone()
+                value: cell.mods_sha256[mi].value.clone()
+            })
+            mi += 1u64
+        }
+        arm_entries.push(BenchAbArmEntry {
+            arm: spec.id
+            machine: machine
+            label: spec.label
+            short_label: spec.short_label
+            mc_version: bench_ab_mc_version_name(spec.mc_version)
+            loader: spec.loader
+            world: spec.world
+            gc: bench_ab_gc_name(spec.gc)
+            heap_mb: heap_mb
+            shader_pack: bab_clone_opt_str(cell.shader_pack)
+            requested_res: cell.resolution.clone()
+            actual_gl_res: if all_ok { .Some(cell.resolution.clone()) } else { .None }
+            status: cell_status
+            blocker: spec.blocker
+            mods_sha256: move mods_copy
+            expected_mods: Vec.new<str>()
+            median: med
+            trials: move trials_copy
+        })
+        ci += 1u64
+    }
+    (arm_entries, all_complete)
+}
+
+priv fn bab_build_run_receipt(
+    generated_at: str,
+    git_head: str,
+    git_dirty: bool,
+    status: str,
+    completed_trials: Option<u64>,
+    expected_trials: Option<u64>,
+    notes: Vec<str>,
+    world_prot: str,
+    all_zgc: bool,
+    opts: BenchAbOptions,
+    display_scale: u32,
+    host_info: BenchAbHostInfo,
+    move arm_entries: Vec<BenchAbArmEntry>,
+) -> BenchAbReceipt {
+    BenchAbReceipt {
+        schema_version: BENCH_AB_SCHEMA_VERSION
+        generated_at: generated_at.clone()
+        repo_head: git_head.clone()
+        repo_dirty: git_dirty
+        status: status.clone()
+        completed_trials: completed_trials
+        expected_trials: expected_trials
+        notes: bab_clone_str_vec(notes)
+        protocol: BenchAbProtocol {
+            world: world_prot.clone()
+            cam_x: BENCH_AB_CAM_X
+            cam_y: BENCH_AB_CAM_Y
+            cam_z: BENCH_AB_CAM_Z
+            cam_yaw: BENCH_AB_CAM_YAW
+            cam_pitch: BENCH_AB_CAM_PITCH
+            world_time_ticks: BENCH_AB_WORLD_TIME_TICKS
+            render_distance: opts.rd
+            simulation_distance: opts.rd
+            warmup_frames: opts.warmup
+            measured_frames: opts.frames
+            runs_per_cell: opts.runs
+            interleaved: true
+            audio_driver: "null"
+            hide_hud: true
+            hide_hand: true
+            heap_mb: opts.heap_mb
+            gc: if all_zgc { "zgc" } else { "g1" }
+            display_scale: .Some(display_scale)
+            allow_clouds: .Some(opts.allow_clouds)
+        }
+        host: host_info.clone()
+        hosts: Vec.new<BenchAbHostInfo>()
+        arms: move arm_entries
+    }
+}
+
+priv service BabRunHooks {
+    fn sample_idle(sample_ms: u64, max_cpu: f64, max_gpu: f64) -> BenchAbIdleSample
+    fn run_trial(
+        item: BenchAbScheduleItem,
+        opts: BenchAbOptions,
+        machine: BenchAbMachine,
+        run_id: str,
+        mut arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+        archive_dir: str,
+        idle: BenchAbIdleSample,
+        runtime_ov: Option<BenchAbRuntimeOverride>,
+    ) -> BabTrialOutcome
+    fn read_git_head(repo_root: str) -> (str, bool)
+    fn probe_host(machine: BenchAbMachine, sample_java: str) -> BenchAbHostInfo
+}
+
+priv layer BabLiveRunHooks: BabRunHooks needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    fn sample_idle(sample_ms: u64, max_cpu: f64, max_gpu: f64) -> BenchAbIdleSample {
+        bench_ab_sample_idle_state(sample_ms, max_cpu, max_gpu)
+    }
+    fn run_trial(
+        item: BenchAbScheduleItem,
+        opts: BenchAbOptions,
+        machine: BenchAbMachine,
+        run_id: str,
+        mut arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+        archive_dir: str,
+        idle: BenchAbIdleSample,
+        runtime_ov: Option<BenchAbRuntimeOverride>,
+    ) -> BabTrialOutcome {
+        bab_run_single_trial(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, runtime_ov)
+    }
+    fn read_git_head(repo_root: str) -> (str, bool) {
+        bab_read_local_git_head(repo_root)
+    }
+    fn probe_host(machine: BenchAbMachine, sample_java: str) -> BenchAbHostInfo {
+        bab_probe_local_host(machine, sample_java)
+    }
+}
+
+priv fn bab_execute_run_with(
     opts: BenchAbOptions,
     machine: BenchAbMachine,
     arms: Vec<BenchAbArm>,
     resolutions: Vec<str>,
     out_path: str,
-) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, BabRunHooks } {
     let out_abs: str = resolve_abs_path(out_path)
+    let partial_abs: str = bench_ab_partial_receipt_path(out_abs)
     if fs_exists(out_abs) && !opts.force {
         err_line("Refusing to overwrite existing receipt \"${out_abs}\" without --force.")
         return 2i32
     }
+    let is_resuming: bool = opts.resume_path is .Some(_)
+    if is_resuming && opts.allow_busy {
+        err_line("Error: --allow-busy cannot be combined with --resume (strict idle gate is mandatory).")
+        return 2i32
+    }
+    let resume_abs: Option<str> = match opts.resume_path {
+        .Some(rp) => {
+            let ra: str = resolve_abs_path(rp)
+            if ra == out_abs {
+                err_line("Error: --resume path must differ from --out path.")
+                return 2i32
+            }
+            if !fs_exists(ra) {
+                err_line("Error: Resume checkpoint file not found: ${ra}")
+                return 2i32
+            }
+            .Some(move ra)
+        },
+        .None => .None,
+    }
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(machine)
     let cooldown_sec: u32 = match opts.cooldown_sec { .Some(c) => c, .None => profile.cooldown_sec }
+    let eff_display_scale: u32 = match opts.display_scale {
+        .Some(ds) => ds,
+        .None => bench_ab_default_display_scale(machine),
+    }
+    if eff_display_scale == 0u32 {
+        err_line("Error: Invalid display scale: 0 (expected positive integer)")
+        return 2i32
+    }
     let schedule: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule(arms.view_of(), resolutions.view_of(), opts.runs, bab_clone_opt_str(opts.pack_filter)) {
         .Ok(s) => move s,
         .Err(e) => {
@@ -7442,7 +8371,98 @@ priv fn bab_execute_run(
     let cells: Vec<BabCellBucket> = Vec.new<BabCellBucket>()
     let run_warnings: Vec<str> = Vec.new<str>()
 
-    let env_prism: str = bab_env_get_first(["MARROW_PRISM_DIR", "PRISM_ROOT"]) ?? ""
+    // Pre-populate all scheduled cells so even the very first partial checkpoint
+    // records the exact (arm, resolution, shader_pack) matrix for --resume checks.
+    let psi: u64 = 0u64
+    while psi < schedule.len() {
+        let _ci: u64 = bab_find_or_add_cell(mut cells, schedule[psi])
+        psi += 1u64
+    }
+
+    let resumed_last_wall: Option<std.time.Timestamp> = .None
+    let completed_ok_count: u64 = 0u64
+    let wrote_partial: bool = false
+    match resume_abs {
+        .Some(ra) => {
+            let raw_partial: str = match fs_read_text(ra) {
+                .Some(t) => move t,
+                .None => {
+                    err_line("Error: Failed to read resume checkpoint: ${ra}")
+                    return 2i32
+                },
+            }
+            let expect: BenchAbResumeExpect = BenchAbResumeExpect {
+                machine: machine
+                arms: arms.clone()
+                resolutions: bab_clone_str_vec(resolutions)
+                runs: opts.runs
+                display_scale: eff_display_scale
+                render_distance: opts.rd
+                allow_clouds: opts.allow_clouds
+            }
+            let rstate: BenchAbResumeState = match bench_ab_load_resume_checkpoint(raw_partial, expect, schedule.view_of()) {
+                .Ok(st) => move st,
+                .Err(e) => {
+                    err_line("Error: ${e}")
+                    return 2i32
+                },
+            }
+            completed_ok_count = rstate.completed_trials
+            if completed_ok_count > 0u64 {
+                resumed_last_wall = try {
+                    .Some(std.time.parse_rfc3339(rstate.generated_at)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+            }
+            let rci: u64 = 0u64
+            while rci < rstate.cells.len() {
+                let rc_entry: BenchAbArmEntry = rstate.cells[rci]
+                let ck: str = bab_cell_key(rc_entry.arm, rc_entry.requested_res, bab_clone_opt_str(rc_entry.shader_pack))
+                match bab_find_cell_by_key(cells, ck) {
+                    .Some(cidx) => {
+                        let rti: u64 = 0u64
+                        while rti < rc_entry.trials.len() {
+                            let rtr: BenchAbTrialRecord = rc_entry.trials[rti].clone()
+                            if rc_entry.arm == BenchAbArm.A && rc_entry.shader_pack is .None && rtr.verify_png_written {
+                                if bab_env_get(arm_a_png_by_res, rc_entry.requested_res) is .None {
+                                    match rtr.verify_png_path {
+                                        .Some(src_png) => {
+                                            if fs_exists(src_png) {
+                                                match bab_assert_within_dir(src_png, temp_root, "resumed Arm A verify.png") {
+                                                    .Ok(canon_src) => {
+                                                        let dst_png: str = pjoin(archive_dir, "resume-A-${rc_entry.requested_res}.png")
+                                                        if bab_copy_file(canon_src, dst_png) {
+                                                            arm_a_png_by_res.push(BenchAbEnvEntry { key: rc_entry.requested_res.clone(), value: move dst_png })
+                                                        }
+                                                    },
+                                                    .Err(_) => (),
+                                                }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            }
+                            bab_upsert_cell_trial(mut cells, cidx, move rtr)
+                            rti += 1u64
+                        }
+                        if rc_entry.mods_sha256.len() > 0u64 {
+                            cells[cidx].mods_sha256 = rc_entry.mods_sha256.clone()
+                        }
+                    },
+                    .None => (),
+                }
+                rci += 1u64
+            }
+            if !opts.as_json {
+                out_line("[bench-ab] Resuming from ${ra}: ${completed_ok_count}/${schedule.len()} trial(s) already complete.")
+            }
+        },
+        .None => (),
+    }
+
+    let env_prism: str = bab_resolve_env_prism_dir()
     let eff_prism: str = match opts.prism_root {
         .Some(p) => p.clone(),
         .None => if env_prism.len() > 0u64 { env_prism } else { profile.prism_root.clone() },
@@ -7467,16 +8487,66 @@ priv fn bab_execute_run(
         ni += 1u64
     }
 
+    let (git_head, git_dirty): (str, bool) = BabRunHooks.read_git_head(bab_find_repo_root())
+    let java25_cand: str = bab_java_path_for_slot(profile, BenchAbJavaSlot.Java25, bab_clone_opt_str(opts.java_exe), .Some(eff_prism))
+    let sample_java: str = if fs_exists(java25_cand) { java25_cand } else { java21_cand }
+    let host_info: BenchAbHostInfo = BabRunHooks.probe_host(machine, sample_java)
+    if host_info.gl_version is .None {
+        let ci0: u64 = 0u64
+        while ci0 < cells.len() {
+            let ti0: u64 = 0u64
+            while ti0 < cells[ci0].trials.len() {
+                match cells[ci0].trials[ti0].gl_version {
+                    .Some(gv) => {
+                        if gv.len() > 0u64 {
+                            host_info.gl_version = .Some(gv.clone())
+                            break
+                        }
+                    },
+                    .None => (),
+                }
+                ti0 += 1u64
+            }
+            if host_info.gl_version is .Some(_) { break }
+            ci0 += 1u64
+        }
+    }
+
+    let all_zgc: bool = true
+    let zi: u64 = 0u64
+    while zi < arms.len() {
+        if bench_ab_arm_spec(arms[zi]).gc != BenchAbGcMode.Zgc {
+            all_zgc = false
+            break
+        }
+        zi += 1u64
+    }
+    let world_prot: str = if arms.len() == 1u64 { bench_ab_arm_spec(arms[0u64]).world } else { BENCH_AB_DEFAULT_WORLD }
+
     let last_trial_end_ns: u64 = 0u64
     let mname: str = bench_ab_machine_name(machine)
     let si: u64 = 0u64
     while si < schedule.len() {
         let item: BenchAbScheduleItem = schedule[si]
-        if cooldown_sec > 0u32 && last_trial_end_ns > 0u64 {
-            let elapsed_ns: u64 = std.sys.Clock.now() - last_trial_end_ns
-            let need_ns: u64 = cooldown_sec.to_u64() * 1000000000u64
-            if need_ns > elapsed_ns {
-                let wait_ms: u64 = (need_ns - elapsed_ns + 999999u64) / 1000000u64
+        if bab_cell_has_ok_trial(cells, item) {
+            if !opts.as_json {
+                out_line("[bench-ab] [${item.schedule_index + 1u32}/${schedule.len()}] Skipping completed ${item.tag} (--resume)")
+            }
+            si += 1u64
+            continue
+        }
+        if cooldown_sec > 0u32 {
+            let wait_ms: u64 = if last_trial_end_ns > 0u64 {
+                let elapsed_ns: u64 = std.sys.Clock.now() - last_trial_end_ns
+                let need_ns: u64 = cooldown_sec.to_u64() * 1000000000u64
+                if need_ns > elapsed_ns { (need_ns - elapsed_ns + 999999u64) / 1000000u64 } else { 0u64 }
+            } else {
+                match resumed_last_wall {
+                    .Some(prev_wall) => bench_ab_resume_cooldown_wait_ms(prev_wall.ns, std.sys.Clock.wall().ns, cooldown_sec),
+                    .None => 0u64,
+                }
+            }
+            if wait_ms > 0u64 {
                 let wait_s: u64 = (wait_ms + 999u64) / 1000u64
                 if !opts.as_json {
                     out_line("[bench-ab] Cooldown on ${mname}: waiting ${wait_s}s...")
@@ -7484,23 +8554,35 @@ priv fn bab_execute_run(
                 std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
             }
         }
-        let idle: BenchAbIdleSample = bench_ab_sample_idle_state(opts.sample_ms, opts.max_cpu, opts.max_gpu)
-        if !idle.ok && !opts.allow_busy {
+        let idle: BenchAbIdleSample = BabRunHooks.sample_idle(opts.sample_ms, opts.max_cpu, opts.max_gpu)
+        let strict_idle: bool = !opts.allow_busy || is_resuming
+        if !idle.ok && strict_idle {
             err_line("[bench-ab] Idle gate failed before ${item.tag}:")
             let wi: u64 = 0u64
             while wi < idle.warnings.len() {
                 err_line("  - ${idle.warnings[wi]}")
                 wi += 1u64
             }
-            err_line("Pass --allow-busy to override (not valid for official parity receipts).")
+            if wrote_partial {
+                err_line("[bench-ab] Partial checkpoint preserved at: ${partial_abs} (${completed_ok_count}/${schedule.len()} completed). Resume with --resume ${partial_abs}.")
+            } else {
+                match resume_abs {
+                    .Some(ra) => err_line("[bench-ab] Resume checkpoint preserved at: ${ra} (${completed_ok_count}/${schedule.len()} completed)."),
+                    .None => (),
+                }
+            }
+            if !is_resuming {
+                err_line("Pass --allow-busy to override (not valid for official parity receipts).")
+            }
             return 1i32
         }
         if !opts.as_json {
             out_line("[bench-ab] [${item.schedule_index + 1u32}/${schedule.len()}] Running ${item.tag}...")
         }
         let ov: Option<BenchAbRuntimeOverride> = bab_find_override(paired.overrides, item.arm)
-        let outcome: BabTrialOutcome = bab_run_single_trial(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov)
+        let outcome: BabTrialOutcome = BabRunHooks.run_trial(item, opts, machine, run_id, mut arm_a_png_by_res, archive_dir, idle, ov)
         last_trial_end_ns = std.sys.Clock.now()
+        resumed_last_wall = .None
         let wi2: u64 = 0u64
         while wi2 < outcome.warnings.len() {
             bab_push_unique_str(mut run_warnings, outcome.warnings[wi2])
@@ -7520,70 +8602,57 @@ priv fn bab_execute_run(
             }
             out_line("[bench-ab]   status=${outcome.trial.status} med_fps=${bab_fmt_cell(outcome.trial.median_fps, 1u8)} p1=${bab_fmt_cell(outcome.trial.p1_low_fps, 1u8)} rss=${bab_fmt_cell(outcome.trial.rss_mb_steady, 1u8)}MB${mae_note}${err_note}")
         }
+        if host_info.gl_version is .None {
+            match outcome.trial.gl_version {
+                .Some(gv) => if gv.len() > 0u64 { host_info.gl_version = .Some(gv.clone()) },
+                .None => (),
+            }
+        }
         let cidx: u64 = bab_find_or_add_cell(mut cells, item)
-        cells[cidx].trials.push(move outcome.trial)
+        bab_upsert_cell_trial(mut cells, cidx, move outcome.trial)
         if outcome.mods_sha256.len() > 0u64 {
             cells[cidx].mods_sha256 = move outcome.mods_sha256
         }
+        completed_ok_count = bab_count_ok_trials(cells)
+
+        // Write an atomic partial checkpoint after every single completed trial.
+        let (p_arms, _p_all_ok): (Vec<BenchAbArmEntry>, bool) = bab_build_arm_entries(cells, machine, opts.runs, opts.heap_mb, false)
+        let p_ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+        let p_receipt: BenchAbReceipt = bab_build_run_receipt(
+            p_ts,
+            git_head,
+            git_dirty,
+            "partial",
+            .Some(completed_ok_count),
+            .Some(schedule.len()),
+            run_warnings,
+            world_prot,
+            all_zgc,
+            opts,
+            eff_display_scale,
+            host_info,
+            move p_arms,
+        )
+        let p_json: str = bench_ab_format_receipt_json(p_receipt)
+        let p_errs: Vec<str> = validate_bench_receipt(p_json)
+        if p_errs.len() > 0u64 {
+            err_line("[bench-ab] Partial checkpoint failed schema validation:")
+            let pvi: u64 = 0u64
+            while pvi < p_errs.len() {
+                err_line("  - ${p_errs[pvi]}")
+                pvi += 1u64
+            }
+            return 1i32
+        }
+        if !bab_write_text_atomic(partial_abs, p_json) {
+            err_line("[bench-ab] Failed to write partial checkpoint: ${partial_abs}")
+            return 1i32
+        }
+        wrote_partial = true
         si += 1u64
     }
 
-    let arm_entries: Vec<BenchAbArmEntry> = Vec.with_capacity<BenchAbArmEntry>(cells.len())
-    let all_complete: bool = true
-    let ci: u64 = 0u64
-    while ci < cells.len() {
-        let cell: BabCellBucket = cells[ci]
-        let spec: BenchAbArmSpec = bench_ab_arm_spec(cell.arm)
-        let all_ok: bool = cell.trials.len() == opts.runs.to_u64()
-        if all_ok {
-            let ti: u64 = 0u64
-            while ti < cell.trials.len() {
-                if cell.trials[ti].status != "ok" {
-                    all_ok = false
-                    break
-                }
-                ti += 1u64
-            }
-        }
-        if !all_ok {
-            all_complete = false
-        }
-        let med: BenchAbMedianMetrics = if all_ok {
-            bench_ab_aggregate_trials(cell.trials, spec.requires_native_active)
-        } else {
-            bench_ab_empty_median()
-        }
-        let trials_copy: Vec<BenchAbTrialRecord> = cell.trials
-        if opts.clean_verify {
-            let tj: u64 = 0u64
-            while tj < trials_copy.len() {
-                trials_copy[tj].verify_png_path = .None
-                tj += 1u64
-            }
-        }
-        arm_entries.push(BenchAbArmEntry {
-            arm: spec.id
-            machine: machine
-            label: spec.label
-            short_label: spec.short_label
-            mc_version: bench_ab_mc_version_name(spec.mc_version)
-            loader: spec.loader
-            world: spec.world
-            gc: bench_ab_gc_name(spec.gc)
-            heap_mb: opts.heap_mb
-            shader_pack: bab_clone_opt_str(cell.shader_pack)
-            requested_res: cell.resolution.clone()
-            actual_gl_res: if all_ok { .Some(cell.resolution.clone()) } else { .None }
-            status: if all_ok { "complete" } else { "invalid" }
-            blocker: spec.blocker
-            mods_sha256: cell.mods_sha256
-            expected_mods: Vec.new<str>()
-            median: med
-            trials: move trials_copy
-        })
-        ci += 1u64
-    }
-
+    let (arm_entries, all_complete): (Vec<BenchAbArmEntry>, bool) = bab_build_arm_entries(cells, machine, opts.runs, opts.heap_mb, opts.clean_verify)
     let mismatches: Vec<str> = bench_ab_detect_runtime_mismatches(arm_entries)
     let mwi: u64 = 0u64
     while mwi < mismatches.len() {
@@ -7593,72 +8662,22 @@ priv fn bab_execute_run(
         mwi += 1u64
     }
 
-    let (git_head, git_dirty): (str, bool) = bab_read_local_git_head(bab_find_repo_root())
-    let java25_cand: str = bab_java_path_for_slot(profile, BenchAbJavaSlot.Java25, bab_clone_opt_str(opts.java_exe), .Some(eff_prism))
-    let sample_java: str = if fs_exists(java25_cand) { java25_cand } else { java21_cand }
-    let host_info: BenchAbHostInfo = bab_probe_local_host(machine, sample_java)
-    if host_info.gl_version is .None {
-        let ei: u64 = 0u64
-        while ei < arm_entries.len() {
-            let ti: u64 = 0u64
-            while ti < arm_entries[ei].trials.len() {
-                match arm_entries[ei].trials[ti].gl_version {
-                    .Some(gv) => {
-                        if gv.len() > 0u64 {
-                            host_info.gl_version = .Some(gv.clone())
-                            break
-                        }
-                    },
-                    .None => (),
-                }
-                ti += 1u64
-            }
-            if host_info.gl_version is .Some(_) { break }
-            ei += 1u64
-        }
-    }
-
-    let all_zgc: bool = true
-    let zi: u64 = 0u64
-    while zi < arms.len() {
-        if bench_ab_arm_spec(arms[zi]).gc != BenchAbGcMode.Zgc {
-            all_zgc = false
-            break
-        }
-        zi += 1u64
-    }
-    let world_prot: str = if arms.len() == 1u64 { bench_ab_arm_spec(arms[0u64]).world } else { BENCH_AB_DEFAULT_WORLD }
-    let receipt: BenchAbReceipt = BenchAbReceipt {
-        schema_version: BENCH_AB_SCHEMA_VERSION
-        generated_at: std.time.format_rfc3339(std.sys.Clock.wall())
-        repo_head: move git_head
-        repo_dirty: git_dirty
-        status: if all_complete { "complete" } else { "invalid" }
-        notes: move run_warnings
-        protocol: BenchAbProtocol {
-            world: move world_prot
-            cam_x: BENCH_AB_CAM_X
-            cam_y: BENCH_AB_CAM_Y
-            cam_z: BENCH_AB_CAM_Z
-            cam_yaw: BENCH_AB_CAM_YAW
-            cam_pitch: BENCH_AB_CAM_PITCH
-            world_time_ticks: BENCH_AB_WORLD_TIME_TICKS
-            render_distance: opts.rd
-            simulation_distance: opts.rd
-            warmup_frames: opts.warmup
-            measured_frames: opts.frames
-            runs_per_cell: opts.runs
-            interleaved: true
-            audio_driver: "null"
-            hide_hud: true
-            hide_hand: true
-            heap_mb: opts.heap_mb
-            gc: if all_zgc { "zgc" } else { "g1" }
-        }
-        host: move host_info
-        hosts: Vec.new<BenchAbHostInfo>()
-        arms: move arm_entries
-    }
+    let final_ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let receipt: BenchAbReceipt = bab_build_run_receipt(
+        final_ts,
+        git_head,
+        git_dirty,
+        if all_complete { "complete" } else { "invalid" },
+        .None,
+        .None,
+        run_warnings,
+        world_prot,
+        all_zgc,
+        opts,
+        eff_display_scale,
+        host_info,
+        move arm_entries,
+    )
 
     let json_text: str = bench_ab_format_receipt_json(receipt)
     let val_errs: Vec<str> = validate_bench_receipt(json_text)
@@ -7671,9 +8690,12 @@ priv fn bab_execute_run(
         }
         return 1i32
     }
-    if !fs_write_text(out_abs, json_text) {
+    if !bab_write_text_atomic(out_abs, json_text) {
         err_line("[bench-ab] Failed to write receipt: ${out_abs}")
         return 1i32
+    }
+    if all_complete {
+        fs_remove_quiet(partial_abs)
     }
 
     if opts.clean_verify {
@@ -7706,6 +8728,18 @@ priv fn bab_execute_run(
         out_str(bench_ab_format_summary_markdown(receipt, true))
     }
     if all_complete { 0i32 } else { 1i32 }
+}
+
+priv fn bab_execute_run(
+    opts: BenchAbOptions,
+    machine: BenchAbMachine,
+    arms: Vec<BenchAbArm>,
+    resolutions: Vec<str>,
+    out_path: str,
+) -> i32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    provide { BabLiveRunHooks } {
+        bab_execute_run_with(opts, machine, arms, resolutions, out_path)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7767,6 +8801,7 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
         fullscreen: .None
         pack_filter: .None
         out_path: .None
+        resume_path: .None
         summarize_path: .None
         prism_root: .None
         temp_root: .None
@@ -7785,6 +8820,7 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
         strict: false
         force: false
         allow_busy: false
+        allow_clouds: false
         clean_verify: false
         show_all: false
         as_json: false
@@ -7923,6 +8959,10 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_file_path(v) { return .Err("Invalid --out path: ${v}") }
             opts.out_path = .Some(move v)
+        } else if a == "--resume" {
+            let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !is_safe_cli_file_path(v) { return .Err("Invalid --resume path: ${v}") }
+            opts.resume_path = .Some(move v)
         } else if a == "--prism" {
             let v: str = match bab_next_arg(args, mut i, a) { .Ok(s) => s, .Err(e) => return .Err(e) }
             if !is_safe_cli_dir_path(v) { return .Err("Invalid --prism path: ${v}") }
@@ -8007,6 +9047,8 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
             opts.force = true
         } else if a == "--allow-busy" {
             opts.allow_busy = true
+        } else if a == "--allow-clouds" {
+            opts.allow_clouds = true
         } else if a == "--clean-verify" {
             opts.clean_verify = true
         } else if a == "--all" {
@@ -8037,17 +9079,25 @@ pub fn parse_bench_ab_args(args: [str]) -> Result<BenchAbOptions, str> {
     if opts.mode == BenchAbMode.Summarize && opts.summarize_path is .None {
         return .Err("--summarize requires a receipt JSON path")
     }
+    if opts.resume_path is .Some(_) {
+        if opts.mode != BenchAbMode.Run {
+            return .Err("--resume is only valid with --run")
+        }
+        if opts.allow_busy {
+            return .Err("--allow-busy cannot be combined with --resume (strict idle gate is mandatory)")
+        }
+    }
     .Ok(move opts)
 }
 
 priv fn bab_print_usage() needs { std.sys.Stdio } {
     out_line("Usage:")
     out_line("  marrow bench-ab --list-arms [--json]")
-    out_line("  marrow bench-ab --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--res <WxH>] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--json]")
+    out_line("  marrow bench-ab --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--res <WxH>] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--allow-clouds] [--json]")
     out_line("  marrow bench-ab --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]")
     out_line("  marrow bench-ab --summarize <receipt.json> [--all]")
     out_line("  marrow bench-ab --init-receipt [--out <receipt.json>] [--force]")
-    out_line("  marrow bench-ab --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--cooldown-sec <n>] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--clean-verify] [--force] [--allow-busy] [--json]")
+    out_line("  marrow bench-ab --run --arms A,B,C,D --runs 3 --out <receipt.json> [--resume <partial.json>] [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--cooldown-sec <n>] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--allow-clouds] [--clean-verify] [--force] [--allow-busy] [--json]")
 }
 
 priv fn bab_print_list_arms(as_json: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
@@ -8114,6 +9164,7 @@ priv fn bab_print_list_arms(as_json: bool) needs { std.sys.Stdio, std.sys.Env, s
 priv fn bab_format_plan_json(p: BenchAbLaunchPlan) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
     let fs_s: str = if p.fullscreen { "true" } else { "false" }
+    let clouds_s: str = if p.allow_clouds { "true" } else { "false" }
     let nat_s: str = if p.requires_native_active { "true" } else { "false" }
     let rem_s: str = if p.remote_plan { "true" } else { "false" }
     b.push_str("{\n  \"machine\": ")
@@ -8134,6 +9185,7 @@ priv fn bab_format_plan_json(p: BenchAbLaunchPlan) -> str {
     b.push_str(",\n  \"logicalHeight\": ${p.logical_height}")
     b.push_str(",\n  \"displayScale\": ${p.display_scale}")
     b.push_str(",\n  \"fullscreen\": ${fs_s}")
+    b.push_str(",\n  \"allowClouds\": ${clouds_s}")
     b.push_str(",\n  \"renderDistance\": ${p.render_distance}")
     b.push_str(",\n  \"simulationDistance\": ${p.simulation_distance}")
     b.push_str(",\n  \"warmupFrames\": ${p.warmup_frames}")
@@ -8498,6 +9550,7 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     clot_path: bab_clone_opt_str(opts.clot_path)
                     agent_jar: bab_clone_opt_str(opts.agent_jar)
                     probe_jar: bab_clone_opt_str(opts.probe_jar)
+                    allow_clouds: opts.allow_clouds
                 })
                 match plan_res {
                     .Ok(plan) => bab_print_dry_run(plan, opts.as_json),
