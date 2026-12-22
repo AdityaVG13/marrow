@@ -443,8 +443,65 @@ public final class NativeShaderBridge {
     // Instance state (reusable zero-alloc scratch buffers)
     // -----------------------------------------------------------------------
 
+    private static final int PIPELINE_UNSET = 0;
+    private static final int PIPELINE_INACTIVE = 1;
+    private static final int PIPELINE_ACTIVE = 2;
+
+    /** Immutable state-change payload dispatched outside internal locks (zero alloc on steady state). */
+    private static final class StateDispatch {
+        static final StateDispatch DISABLE = new StateDispatch(false, null, 0, 0, 0, 0, 0);
+
+        final boolean enabled;
+        final int[] stagePrograms;
+        final int gbufferFbo;
+        final int shadowFbo;
+        final int shadowRes;
+        final int depthTex1;
+        final int depthSnapshotFbo;
+
+        StateDispatch(
+                boolean enabled,
+                int[] stagePrograms,
+                int gbufferFbo,
+                int shadowFbo,
+                int shadowRes,
+                int depthTex1,
+                int depthSnapshotFbo) {
+            this.enabled = enabled;
+            this.stagePrograms = stagePrograms;
+            this.gbufferFbo = gbufferFbo;
+            this.shadowFbo = shadowFbo;
+            this.shadowRes = shadowRes;
+            this.depthTex1 = depthTex1;
+            this.depthSnapshotFbo = depthSnapshotFbo;
+        }
+
+        void apply(HostCoreRuntime runtime, StateTarget target, int mainColorTex, int mainDepthTex) {
+            if (enabled) {
+                int mc = Math.max(0, mainColorTex);
+                int md = Math.max(0, mainDepthTex);
+                if (runtime != null) {
+                    runtime.setGbufferShaderPrograms(
+                            true, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
+                            mc, md, depthTex1, depthSnapshotFbo);
+                } else if (target != null) {
+                    target.apply(true, stagePrograms, gbufferFbo, shadowFbo, shadowRes, mc, md, depthTex1);
+                }
+            } else if (runtime != null) {
+                runtime.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0, 0);
+            } else if (target != null) {
+                target.apply(false, null, 0, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+
     private final HostDiagRing diag;
+    // Strict lock hierarchy: runtime/caller -> queryLock -> uniformLock -> stateLock.
+    // stateLock is strictly a leaf lock; StateTarget/HostCoreRuntime callbacks and queryBytes
+    // are always invoked outside queryLock, uniformLock, and stateLock.
+    private final Object queryLock = new Object();
     private final Object uniformLock = new Object();
+    private final Object stateLock = new Object();
 
     private final byte[] scratchMsfu = new byte[MSFU_BYTES];
     private final byte[] lastSentMsfu = new byte[MSFU_BYTES];
@@ -454,26 +511,13 @@ public final class NativeShaderBridge {
 
     private final ShaderState parsedState = new ShaderState();
     private final ShaderState appliedState = new ShaderState();
-    private HostCoreRuntime activeRuntimeTarget;
-    private int activeDepthSnapshotFbo;
-    private boolean activeDepthSnapshotEnabled;
     private int appliedFlags;
     private int appliedDepthSnapshotFbo;
+    private boolean forceStateReapply;
+    private long stateGeneration;
     private volatile boolean suppressVanillaClouds;
     private volatile boolean appliedPipelineActive;
-    private final StateTarget reusableRuntimeTarget = new StateTarget() {
-        @Override public void apply(
-                boolean enabled, int[] stagePrograms, int gbufferFbo, int shadowFbo,
-                int shadowRes, int mc, int md, int depthTex1) {
-            HostCoreRuntime rt = activeRuntimeTarget;
-            if (rt != null) {
-                rt.setGbufferShaderPrograms(
-                        enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
-                        mc, md, depthTex1,
-                        (enabled && activeDepthSnapshotEnabled) ? activeDepthSnapshotFbo : 0);
-            }
-        }
-    };
+    private volatile int pipelineState = PIPELINE_UNSET;
 
     private NativeBackend offHeapBackend;
     private OffHeapRegion offHeapMsfu;
@@ -486,7 +530,7 @@ public final class NativeShaderBridge {
     private int autoPopulatedCount;
 
     private String configKey = CFG_SHADER_MSFU_HEX;
-    private long queryKind = QUERY_SHADER_STATE;
+    private volatile long queryKind = QUERY_SHADER_STATE;
     private boolean deduplicateUniforms = true;
     private boolean requirePopulatedProjection;
     private MsfuSink msfuSink;
@@ -623,12 +667,42 @@ public final class NativeShaderBridge {
 
     /** Clears the cached shader state so the next {@link #syncShaderState} re-evaluates cleanly. */
     public void invalidateStateCache() {
+        synchronized (stateLock) {
+            invalidateStateCacheLocked();
+        }
+    }
+
+    private void invalidateStateCacheLocked() {
         this.hasAppliedState = false;
         this.appliedState.clear();
         this.appliedFlags = 0;
         this.appliedDepthSnapshotFbo = 0;
         this.suppressVanillaClouds = false;
         this.appliedPipelineActive = false;
+        this.pipelineState = PIPELINE_UNSET;
+        this.forceStateReapply = false;
+        this.stateGeneration++;
+    }
+
+    /**
+     * Invalidates both shader-state and {@code MSFU} uniform deduplication so the next
+     * {@link #syncShaderState} re-applies active bindings (including recycled OpenGL FBO, texture,
+     * or program IDs across a pack swap) and the next enabled {@link #pushUniforms} re-transmits
+     * even if serialized bytes are unchanged.
+     *
+     * <p>Unlike {@link #reset()}, this retains the last applied state until the next sync (so a
+     * swap directly to Off still emits a disable transition and cloud suppression does not flicker
+     * before the next sync), preserves per-{@link ShaderFrameUniforms} auto-populated matrix
+     * tracking, keeps allocated off-heap scratch bindings, and preserves configuration.
+     */
+    public void invalidateDeduplicationState() {
+        synchronized (uniformLock) {
+            invalidateUniformCacheLocked();
+            synchronized (stateLock) {
+                this.forceStateReapply = true;
+                this.stateGeneration++;
+            }
+        }
     }
 
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
@@ -636,10 +710,12 @@ public final class NativeShaderBridge {
         synchronized (uniformLock) {
             invalidateUniformCacheLocked();
             clearLastAutoPopulated();
-            invalidateStateCache();
             this.offHeapBackend = null;
             this.offHeapMsfu = null;
             this.offHeapQuery = null;
+            synchronized (stateLock) {
+                invalidateStateCacheLocked();
+            }
         }
     }
 
@@ -681,7 +757,7 @@ public final class NativeShaderBridge {
         synchronized (uniformLock) {
             ShaderGbufferBridge bridge = runtime.gbufferBridge();
             NativeBackend backend = runtime.backend();
-            if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
+            if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
                 return false;
             }
             if (this.msfuSink == null && (backend == null || !backend.isBound())) {
@@ -903,7 +979,7 @@ public final class NativeShaderBridge {
     }
 
     private boolean pushUniformsLocked(ShaderGbufferBridge bridge, NativeBackend backend) {
-        if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
+        if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
             return false;
         }
         MsfuSink sink = this.msfuSink;
@@ -1043,17 +1119,9 @@ public final class NativeShaderBridge {
         }
         int depthSnapshotFbo = readDepthSnapshotFbo(hf);
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
-        activeRuntimeTarget = runtime;
-        activeDepthSnapshotFbo = depthSnapshotFbo;
-        try {
-            return syncFromBackend(
-                    runtime.backend(), runtime, reusableRuntimeTarget,
-                    mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
-        } finally {
-            activeRuntimeTarget = null;
-            activeDepthSnapshotFbo = 0;
-            activeDepthSnapshotEnabled = false;
-        }
+        return syncFromBackend(
+                runtime.backend(), runtime, null,
+                mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
     }
 
     /**
@@ -1085,16 +1153,8 @@ public final class NativeShaderBridge {
         }
         int depthSnapshotFbo = readDepthSnapshotFbo(hf);
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
-        activeRuntimeTarget = runtime;
-        activeDepthSnapshotFbo = depthSnapshotFbo;
-        try {
-            return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                    reusableRuntimeTarget, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
-        } finally {
-            activeRuntimeTarget = null;
-            activeDepthSnapshotFbo = 0;
-            activeDepthSnapshotEnabled = false;
-        }
+        return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
+                runtime, null, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled, false, 0L);
     }
 
     /**
@@ -1105,7 +1165,7 @@ public final class NativeShaderBridge {
             byte[] rawResponse, StateTarget target, int mainColorTex, int mainDepthTex) {
         Objects.requireNonNull(target, "target");
         return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                target, mainColorTex, mainDepthTex, 0, false);
+                null, target, mainColorTex, mainDepthTex, 0, false, false, 0L);
     }
 
     private static int readDepthSnapshotFbo(OffHeapRegion hf) {
@@ -1117,132 +1177,262 @@ public final class NativeShaderBridge {
 
     private boolean syncFromBackend(
             NativeBackend backend,
-            HostCoreRuntime runtimeFallback,
-            StateTarget target,
+            HostCoreRuntime runtimeTarget,
+            StateTarget callbackTarget,
             int mainColorTex,
             int mainDepthTex,
             int depthSnapshotFbo,
             boolean fallbackEnabled) {
         if (backend == null || !backend.isBound()) {
-            return applyDisabled(target, fallbackEnabled);
+            return finishDispatch(prepareDisabled(fallbackEnabled, false, 0L),
+                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
         }
-        OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
-        if (queryBuf != null && queryBuf.address() != 0L
-                && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
-            stateQueryCount++;
-            long got = backend.query(queryKind, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
-            if (got <= 0L) {
-                return applyDisabled(target, fallbackEnabled);
+        long qk = this.queryKind;
+        boolean usedOffHeap = false;
+        long badLength = -1L;
+        StateDispatch dispatch = null;
+        synchronized (queryLock) {
+            OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
+            if (queryBuf != null && queryBuf.address() != 0L
+                    && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
+                usedOffHeap = true;
+                long startGen;
+                synchronized (stateLock) {
+                    stateQueryCount++;
+                    startGen = stateGeneration;
+                }
+                long got = backend.query(qk, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
+                if (got <= 0L) {
+                    dispatch = prepareDisabled(fallbackEnabled, true, startGen);
+                } else if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
+                    badLength = got;
+                    dispatch = prepareDisabled(fallbackEnabled, true, startGen);
+                } else {
+                    backend.acquireFence();
+                    queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+                    dispatch = prepareParsedSlice(scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
+                            depthSnapshotFbo, fallbackEnabled, true, startGen);
+                }
             }
-            if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
-                logWarn(diag, "SHADER_STATE_BAD_LENGTH",
-                        "QUERY_SHADER_STATE returned " + got + " bytes (expected "
-                                + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
-                return applyDisabled(target, fallbackEnabled);
-            }
-            backend.acquireFence();
-            queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
-            return applyParsedSlice(scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
-                    target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         }
-        if (runtimeFallback != null) {
-            stateQueryCount++;
-            byte[] raw = runtimeFallback.queryBytes(queryKind, 0L);
+        if (badLength > 0L) {
+            logWarn(diag, "SHADER_STATE_BAD_LENGTH",
+                    "QUERY_SHADER_STATE returned " + badLength + " bytes (expected "
+                            + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
+        }
+        if (usedOffHeap) {
+            return finishDispatch(dispatch, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+        }
+        if (runtimeTarget != null) {
+            long startGen;
+            synchronized (stateLock) {
+                stateQueryCount++;
+                startGen = stateGeneration;
+            }
+            byte[] raw = runtimeTarget.queryBytes(qk, 0L);
             return applyRawBytes(raw, raw != null ? raw.length : 0,
-                    target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
+                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex, depthSnapshotFbo,
+                    fallbackEnabled, true, startGen);
         }
-        return applyDisabled(target, fallbackEnabled);
+        return finishDispatch(prepareDisabled(fallbackEnabled, false, 0L),
+                runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
     }
 
     private boolean applyRawBytes(
             byte[] raw,
             int length,
-            StateTarget target,
+            HostCoreRuntime runtimeTarget,
+            StateTarget callbackTarget,
             int mainColorTex,
             int mainDepthTex,
             int depthSnapshotFbo,
-            boolean fallbackEnabled) {
+            boolean fallbackEnabled,
+            boolean checkStartGen,
+            long startGen) {
         if (raw == null || length <= 0) {
-            return applyDisabled(target, fallbackEnabled);
+            return finishDispatch(prepareDisabled(fallbackEnabled, checkStartGen, startGen),
+                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
         }
         if (length != HostAbi.SHADER_STATE_WIRE_BYTES) {
             logWarn(diag, "SHADER_STATE_BAD_LENGTH",
                     "QUERY_SHADER_STATE payload length " + length + " (expected "
                             + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
-            return applyDisabled(target, fallbackEnabled);
+            return finishDispatch(prepareDisabled(fallbackEnabled, checkStartGen, startGen),
+                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
         }
-        return applyParsedSlice(
-                raw, 0, length, target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
+        StateDispatch dispatch = prepareParsedSlice(
+                raw, 0, length, depthSnapshotFbo, fallbackEnabled, checkStartGen, startGen);
+        return finishDispatch(dispatch, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
     }
 
-    private boolean applyParsedSlice(
+    private static boolean finishDispatch(
+            StateDispatch dispatch,
+            HostCoreRuntime runtimeTarget,
+            StateTarget callbackTarget,
+            int mainColorTex,
+            int mainDepthTex) {
+        if (dispatch == null) {
+            return false;
+        }
+        dispatch.apply(runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+        return true;
+    }
+
+    private StateDispatch prepareParsedSlice(
             byte[] raw,
             int offset,
             int length,
-            StateTarget target,
-            int mainColorTex,
-            int mainDepthTex,
             int depthSnapshotFbo,
-            boolean fallbackEnabled) {
-        if (!ShaderState.parseInto(raw, offset, length, parsedState)) {
-            return applyDisabled(target, fallbackEnabled);
-        }
-        if (!parsedState.enabled) {
-            return applyDisabled(target, fallbackEnabled);
-        }
-        int rawFlags = parsedState.flags & 0xFF;
-        boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
-        boolean wantShadow = (rawFlags & FLAG_SHADOW) != 0 && parsedState.shadowFbo > 0;
-        boolean wantGbuffers = (rawFlags & FLAG_GBUFFERS) != 0 && parsedState.gbufferFbo > 0;
-        boolean wantDepthSnapshot = (rawFlags & FLAG_DEPTH_SNAPSHOT) != 0;
-        if (!wantShadow && !wantGbuffers) {
-            // Composite-only or unallocated geometry pipeline: retain suppressVanillaClouds and
-            // appliedFlags while disabling ShaderGbufferBridge overrides and MSFU geometry uploads.
-            boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-            appliedState.copyFrom(parsedState);
-            appliedFlags = rawFlags;
-            suppressVanillaClouds = nextSuppressClouds;
-            appliedPipelineActive = false;
-            appliedDepthSnapshotFbo = 0;
-            activeDepthSnapshotEnabled = false;
-            hasAppliedState = true;
-            if (!wasPipeline) {
-                return false;
+            boolean fallbackEnabled,
+            boolean checkStartGen,
+            long startGen) {
+        // Steady-state fast path acquires only the leaf stateLock (no uniformLock contention).
+        synchronized (stateLock) {
+            boolean raced = checkStartGen && stateGeneration != startGen;
+            if (!ShaderState.parseInto(raw, offset, length, parsedState) || !parsedState.enabled) {
+                if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
+                    commitDisabledLocked(raced);
+                    return null;
+                }
+            } else {
+                int rawFlags = parsedState.flags & 0xFF;
+                boolean wantShadow = (rawFlags & FLAG_SHADOW) != 0 && parsedState.shadowFbo > 0;
+                boolean wantGbuffers = (rawFlags & FLAG_GBUFFERS) != 0 && parsedState.gbufferFbo > 0;
+                boolean wantDepthSnapshot = (rawFlags & FLAG_DEPTH_SNAPSHOT) != 0;
+                if (!wantShadow && !wantGbuffers) {
+                    if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
+                        commitCompositeOnlyInactiveLocked(rawFlags, raced);
+                        return null;
+                    }
+                } else {
+                    int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
+                    if (!forceStateReapply && !raced
+                            && hasAppliedState && appliedPipelineActive && appliedState.enabled
+                            && appliedState.sameAs(parsedState)
+                            && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
+                        return null;
+                    }
+                }
             }
-            invalidateUniformCache();
-            stateApplyCount++;
-            target.apply(false, null, 0, 0, 0, 0, 0, 0);
-            return true;
         }
-        int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
-        if (hasAppliedState && appliedPipelineActive && appliedState.enabled
-                && appliedState.sameAs(parsedState)
-                && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
-            return false;
+
+        // Transition path: acquire uniformLock -> stateLock so pipelineState updates and
+        // MSFU uniform cache invalidation are atomic with respect to pushUniforms.
+        synchronized (uniformLock) {
+            synchronized (stateLock) {
+                boolean raced = checkStartGen && stateGeneration != startGen;
+                if (!ShaderState.parseInto(raw, offset, length, parsedState) || !parsedState.enabled) {
+                    boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+                    commitDisabledLocked(raced);
+                    if (!currentlyEnabled) {
+                        return null;
+                    }
+                    invalidateUniformCacheLocked();
+                    stateApplyCount++;
+                    return StateDispatch.DISABLE;
+                }
+                int rawFlags = parsedState.flags & 0xFF;
+                boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
+                boolean wantShadow = (rawFlags & FLAG_SHADOW) != 0 && parsedState.shadowFbo > 0;
+                boolean wantGbuffers = (rawFlags & FLAG_GBUFFERS) != 0 && parsedState.gbufferFbo > 0;
+                boolean wantDepthSnapshot = (rawFlags & FLAG_DEPTH_SNAPSHOT) != 0;
+                if (!wantShadow && !wantGbuffers) {
+                    // Composite-only or unallocated geometry pipeline: retain suppressVanillaClouds
+                    // and appliedFlags while disabling ShaderGbufferBridge overrides and MSFU uploads.
+                    boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+                    commitCompositeOnlyInactiveLocked(rawFlags, raced);
+                    if (!wasPipeline) {
+                        return null;
+                    }
+                    invalidateUniformCacheLocked();
+                    stateApplyCount++;
+                    return StateDispatch.DISABLE;
+                }
+                int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
+                if (!forceStateReapply && !raced
+                        && hasAppliedState && appliedPipelineActive && appliedState.enabled
+                        && appliedState.sameAs(parsedState)
+                        && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
+                    return null;
+                }
+                boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+                boolean bindingsChanged = !wasPipeline
+                        || !hasAppliedState
+                        || forceStateReapply
+                        || raced
+                        || appliedState.gbufferFbo != parsedState.gbufferFbo
+                        || appliedState.shadowFbo != parsedState.shadowFbo
+                        || appliedState.shadowRes != parsedState.shadowRes
+                        || appliedState.depthTex1 != parsedState.depthTex1
+                        || ((appliedFlags ^ rawFlags) & (FLAG_SHADOW | FLAG_GBUFFERS | FLAG_DEPTH_SNAPSHOT)) != 0
+                        || !Arrays.equals(appliedState.stagePrograms, parsedState.stagePrograms);
+                if (bindingsChanged) {
+                    // Re-enabling, swapping packs/bindings, or forcing re-apply must re-upload
+                    // the MSFU packet even if serialized uniforms match an earlier frame.
+                    invalidateUniformCacheLocked();
+                }
+                appliedState.copyFrom(parsedState);
+                appliedFlags = rawFlags;
+                suppressVanillaClouds = nextSuppressClouds;
+                appliedPipelineActive = true;
+                pipelineState = PIPELINE_ACTIVE;
+                appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
+                hasAppliedState = true;
+                forceStateReapply = raced;
+                stateApplyCount++;
+                return new StateDispatch(
+                        true,
+                        filterStagePrograms(appliedState, wantShadow, wantGbuffers),
+                        wantGbuffers ? appliedState.gbufferFbo : 0,
+                        wantShadow ? appliedState.shadowFbo : 0,
+                        appliedState.shadowRes,
+                        wantDepthSnapshot ? appliedState.depthTex1 : 0,
+                        resolvedDepthSnapshotFbo);
+            }
         }
-        boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-        if (!wasPipeline) {
-            // Re-enabling shaders must re-upload the MSFU packet even if uniforms match an earlier run.
-            invalidateUniformCache();
+    }
+
+    private StateDispatch prepareDisabled(boolean fallbackEnabled, boolean checkStartGen, long startGen) {
+        synchronized (stateLock) {
+            if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
+                commitDisabledLocked(checkStartGen && stateGeneration != startGen);
+                return null;
+            }
         }
+        synchronized (uniformLock) {
+            synchronized (stateLock) {
+                boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
+                commitDisabledLocked(checkStartGen && stateGeneration != startGen);
+                if (!currentlyEnabled) {
+                    return null;
+                }
+                invalidateUniformCacheLocked();
+                stateApplyCount++;
+                return StateDispatch.DISABLE;
+            }
+        }
+    }
+
+    private void commitDisabledLocked(boolean raced) {
+        appliedState.clear();
+        appliedFlags = 0;
+        appliedDepthSnapshotFbo = 0;
+        suppressVanillaClouds = false;
+        appliedPipelineActive = false;
+        pipelineState = PIPELINE_INACTIVE;
+        hasAppliedState = true;
+        forceStateReapply = raced;
+    }
+
+    private void commitCompositeOnlyInactiveLocked(int rawFlags, boolean raced) {
         appliedState.copyFrom(parsedState);
         appliedFlags = rawFlags;
-        suppressVanillaClouds = nextSuppressClouds;
-        appliedPipelineActive = true;
-        appliedDepthSnapshotFbo = resolvedDepthSnapshotFbo;
-        activeDepthSnapshotEnabled = wantDepthSnapshot;
+        suppressVanillaClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
+        appliedPipelineActive = false;
+        pipelineState = PIPELINE_INACTIVE;
+        appliedDepthSnapshotFbo = 0;
         hasAppliedState = true;
-        stateApplyCount++;
-        target.apply(
-                true,
-                filterStagePrograms(appliedState, wantShadow, wantGbuffers),
-                wantGbuffers ? appliedState.gbufferFbo : 0,
-                wantShadow ? appliedState.shadowFbo : 0,
-                appliedState.shadowRes,
-                Math.max(0, mainColorTex),
-                Math.max(0, mainDepthTex),
-                wantDepthSnapshot ? appliedState.depthTex1 : 0);
-        return true;
+        forceStateReapply = raced;
     }
 
     private static int[] filterStagePrograms(ShaderState state, boolean wantShadow, boolean wantGbuffers) {
@@ -1258,24 +1448,6 @@ public final class NativeShaderBridge {
             }
         }
         return filtered;
-    }
-
-    private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
-        boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-        appliedState.clear();
-        appliedFlags = 0;
-        appliedDepthSnapshotFbo = 0;
-        activeDepthSnapshotEnabled = false;
-        suppressVanillaClouds = false;
-        appliedPipelineActive = false;
-        hasAppliedState = true;
-        if (!currentlyEnabled) {
-            return false;
-        }
-        invalidateUniformCache();
-        stateApplyCount++;
-        target.apply(false, null, 0, 0, 0, 0, 0, 0);
-        return true;
     }
 
     private OffHeapRegion ensureOffHeapQueryBuffer(NativeBackend backend) {
@@ -1333,11 +1505,15 @@ public final class NativeShaderBridge {
     }
 
     public long stateQueryCount() {
-        return stateQueryCount;
+        synchronized (stateLock) {
+            return stateQueryCount;
+        }
     }
 
     public long stateApplyCount() {
-        return stateApplyCount;
+        synchronized (stateLock) {
+            return stateApplyCount;
+        }
     }
 
     public boolean hasAppliedState() {
@@ -1345,12 +1521,38 @@ public final class NativeShaderBridge {
     }
 
     public boolean isShaderEnabled() {
-        return hasAppliedState && appliedState.enabled;
+        synchronized (stateLock) {
+            return hasAppliedState && appliedState.enabled;
+        }
     }
 
     /** Returns the applied {@code ShaderStateWire.flags} byte, or {@code 0} when disabled or invalid. */
     public int appliedFlags() {
-        return isShaderEnabled() ? appliedFlags : 0;
+        synchronized (stateLock) {
+            return (hasAppliedState && appliedState.enabled) ? appliedFlags : 0;
+        }
+    }
+
+    /**
+     * Returns the last applied {@code ShaderStateWire.shadow_res} ({@code 0..65535}) parsed from
+     * {@link #OFF_SHADOW_RES}, or {@code 0} when disabled or not yet applied.
+     */
+    public int shadowMapResolution() {
+        synchronized (stateLock) {
+            return (hasAppliedState && appliedState.enabled) ? appliedState.shadowRes : 0;
+        }
+    }
+
+    /**
+     * Returns the sun and moon orbit tilt angle in degrees ({@code sunPathRotation}).
+     *
+     * <p>The fixed {@value #SHADER_STATE_BYTES}-byte {@link #QUERY_SHADER_STATE} wire payload
+     * ({@code ShaderStateWire}) does not currently carry {@code sunPathRotation} (it remains
+     * internal to {@code mods/bloodstream/pass_runner.blood}), so this returns {@code 0.0f} until
+     * an additive wire query or extended header exposes it.
+     */
+    public float sunPathRotationDeg() {
+        return 0.0f;
     }
 
     /**
@@ -1368,9 +1570,11 @@ public final class NativeShaderBridge {
 
     /** Returns {@code true} when shaders are enabled, {@link #FLAG_SHADOW} is set, and {@code shadowFbo > 0}. */
     public boolean isShadowPassActive() {
-        return appliedPipelineActive
-                && (appliedFlags & FLAG_SHADOW) != 0
-                && appliedState.shadowFbo > 0;
+        synchronized (stateLock) {
+            return appliedPipelineActive
+                    && (appliedFlags & FLAG_SHADOW) != 0
+                    && appliedState.shadowFbo > 0;
+        }
     }
 
     /** Alias for {@link #isShadowPassActive()}. */
@@ -1380,9 +1584,11 @@ public final class NativeShaderBridge {
 
     /** Returns {@code true} when shaders are enabled, {@link #FLAG_GBUFFERS} is set, and {@code gbufferFbo > 0}. */
     public boolean isGbuffersActive() {
-        return appliedPipelineActive
-                && (appliedFlags & FLAG_GBUFFERS) != 0
-                && appliedState.gbufferFbo > 0;
+        synchronized (stateLock) {
+            return appliedPipelineActive
+                    && (appliedFlags & FLAG_GBUFFERS) != 0
+                    && appliedState.gbufferFbo > 0;
+        }
     }
 
     /** Alias for {@link #isGbuffersActive()}. */
@@ -1393,12 +1599,14 @@ public final class NativeShaderBridge {
     /** Copies the last applied shader state into {@code dst}; returns {@code false} if none yet. */
     public boolean lastState(ShaderState dst) {
         Objects.requireNonNull(dst, "dst");
-        if (!hasAppliedState) {
-            dst.clear();
-            return false;
+        synchronized (stateLock) {
+            if (!hasAppliedState) {
+                dst.clear();
+                return false;
+            }
+            dst.copyFrom(appliedState);
+            return true;
         }
-        dst.copyFrom(appliedState);
-        return true;
     }
 
     /** Returns a read-only view of the reusable 992-byte direct {@code MSFU} buffer. */

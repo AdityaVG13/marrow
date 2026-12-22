@@ -57,6 +57,7 @@ public final class EventAndComponentTest {
         testInternBridgeBijectivityAndDeltaSinkRollback();
         testWorldEventGateServerEventParityAndMasking();
         testInternBridgeLookupZeroMutationAndEdgeBounds();
+        testInternBridgeBloodCmd34SentinelsRehydrationAndClear();
 
         testPlayerInvSyncConstantsAndCapacity();
         testPlayerInvSyncSnapshotByteParityAndRoundTrip();
@@ -2776,6 +2777,178 @@ public final class EventAndComponentTest {
         ComponentInternBridge maxBridge = new ComponentInternBridge(Integer.MAX_VALUE, Long.MAX_VALUE);
         int mid = maxBridge.internCanonical(a);
         check(ComponentInternBridge.isJvmMetaId(mid), "max-limit bridge interns cleanly");
+    }
+
+    private static void testInternBridgeBloodCmd34SentinelsRehydrationAndClear() {
+        eq(HostAbi.CMD_COMPONENT_INTERN, 34, "CMD_COMPONENT_INTERN == 34");
+        eq(HostCoreRuntime.CMD_COMPONENT_INTERN_HEADER_BYTES, 16, "CMD_COMPONENT_INTERN header == 16 B");
+
+        final int[] sinkCalls = { 0 };
+        ComponentInternBridge bridge = new ComponentInternBridge(4, 8192L, new DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                sinkCalls[0]++;
+                return true;
+            }
+        });
+
+        // Build stateful drop MCP1 blobs using mod keys (marrow:energy, minecraft:damage, minecraft:custom_data).
+        byte[] energyPayload = McComponentSerializers.encodeEnergyTyped(JavaNbtMutf8.TAG_LONG, 500_000L);
+        byte[] blobMin = ComponentInternBridge.encodePatchChecked(Arrays.asList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(7)),
+                ComponentEntry.present(ComponentInternBridge.KEY_ENERGY, energyPayload)));
+        byte[] blobMid = makePatch(ComponentInternBridge.KEY_FLUID, 4000);
+        byte[] blobMax = makePatch(ComponentInternBridge.KEY_BLOCK_ENTITY_DATA, 99);
+        byte[] blobAlt = makePatch(ComponentInternBridge.KEY_CUSTOM_DATA, 1234);
+        check(blobMin != null && blobMid != null && blobMax != null && blobAlt != null, "encoded MCP1 blobs");
+
+        // Sentinel metaId rejections: 0 (META_ID_EMPTY) and 0xFFFF_FFFF (META_ID_INVALID).
+        check(!bridge.insertWithId(ComponentInternBridge.META_ID_EMPTY, blobMin, 0, blobMin.length),
+                "insertWithId rejects 0");
+        check(!bridge.insertWithId(ComponentInternBridge.META_ID_INVALID, blobMin, 0, blobMin.length),
+                "insertWithId rejects 0xFFFF_FFFF");
+        check(!ComponentInternBridge.isBloodMetaId(ComponentInternBridge.META_ID_EMPTY), "0 not blood id");
+        check(!ComponentInternBridge.isBloodMetaId(ComponentInternBridge.META_ID_INVALID), "-1 not blood id");
+        check(bridge.containsMetaId(ComponentInternBridge.META_ID_EMPTY), "containsMetaId(0) is true");
+        check(!bridge.containsMetaId(ComponentInternBridge.META_ID_INVALID), "containsMetaId(-1) is false");
+        check(bridge.lookupBytes(ComponentInternBridge.META_ID_INVALID) == null, "lookupBytes(-1) is null");
+        check(bridge.lookupHash(ComponentInternBridge.META_ID_INVALID) == null, "lookupHash(-1) is null");
+        check(!bridge.retain(ComponentInternBridge.META_ID_INVALID), "retain(-1) is false");
+        check(!bridge.release(ComponentInternBridge.META_ID_INVALID), "release(-1) is false");
+        eq(bridge.encodeInternDeltaForId(ComponentInternBridge.META_ID_INVALID, new byte[256], 0), 0,
+                "encodeInternDeltaForId(-1) == 0");
+
+        // Insert Blood-originated IDs across the full [0x8000_0000 .. 0xFFFF_FFFE] range via CMD_COMPONENT_INTERN framing.
+        int idMin = ComponentInternBridge.BLOOD_META_ID_MIN;
+        int idMid = 0x8000_0042;
+        int idMax = ComponentInternBridge.BLOOD_META_ID_MAX;
+        check(ComponentInternBridge.isBloodMetaId(idMin) && ComponentInternBridge.isBloodMetaId(idMax),
+                "Blood boundary IDs recognized");
+
+        byte[] frameMin = HostCoreRuntime.encodeComponentInternPayload(idMin, 0, blobMin);
+        eq(Xxh64.le32(frameMin, 0), idMin, "frame header meta_id matches");
+        eq(Xxh64.le32(frameMin, 4), 0, "frame header codec_flags == 0");
+        long headerHash = ComponentInternBridge.getI64Le(frameMin, 8);
+        eq(headerHash, Xxh64.hash(blobMin, 0L), "frame hash matches Xxh64");
+        eq(headerHash, ComponentInternBridge.xxh64(blobMin, 0, blobMin.length, 0L), "Xxh64 matches bridge xxh64");
+
+        check(bridge.insertWithId(idMin, frameMin, 16, blobMin.length), "insert BLOOD_META_ID_MIN slice");
+        // Mutating the caller frame after insert must not corrupt stored bytes.
+        Arrays.fill(frameMin, (byte) 0x5A);
+        check(Arrays.equals(bridge.lookupBytes(idMin), blobMin), "stored bytes isolated from frame mutation");
+
+        check(bridge.insertWithId(idMid, blobMid, 0, blobMid.length), "insert mid Blood ID");
+        check(bridge.insertWithId(idMax, blobMax, 0, blobMax.length), "insert BLOOD_META_ID_MAX");
+        eq(bridge.size(), 3, "size == 3 after Blood inserts");
+        eq(bridge.pinnedCount(), 3, "Blood inserts start pinned");
+        eq(sinkCalls[0], 0, "insertWithId does not emit JVM delta frames");
+        check(bridge.containsMetaId(idMin) && bridge.containsMetaId(idMid) && bridge.containsMetaId(idMax),
+                "containsMetaId matches all Blood IDs");
+        check(!bridge.containsMetaId(0x8000_0999), "containsMetaId absent Blood ID is false");
+        eq(bridge.lookupHash(idMin).longValue(), headerHash, "lookupHash matches Blood blob");
+
+        // Content-hash deduplication and bijectivity.
+        check(bridge.insertWithId(idMin, blobMin, 0, blobMin.length), "idempotent Blood re-insert");
+        eq(bridge.refCount(idMin), 2, "idempotent Blood re-insert bumps refCount");
+        eq(bridge.size(), 3, "size unchanged on idempotent re-insert");
+        eq(bridge.internCanonical(blobMin), idMin, "JVM internCanonical deduplicates onto existing Blood ID");
+        eq(bridge.refCount(idMin), 3, "internCanonical hit bumps Blood refCount");
+        eq(sinkCalls[0], 0, "internCanonical hit on Blood ID emits no delta");
+        check(!bridge.insertWithId(idMin, blobAlt, 0, blobAlt.length), "conflicting pinned Blood ID rejected");
+        check(!bridge.insertWithId(0x8000_0099, blobMin, 0, blobMin.length), "conflicting pinned content rejected");
+
+        // Empty, malformed, and oversized MCP1 blobs rejected via insertWithId.
+        check(!bridge.insertWithId(0x8000_0100, null, 0, 0), "null rejected");
+        check(!bridge.insertWithId(0x8000_0100, new byte[0], 0, 0), "empty array rejected");
+        byte[] emptyPatch = ComponentInternBridge.emptyPatchBytes();
+        check(!bridge.insertWithId(0x8000_0100, emptyPatch, 0, emptyPatch.length), "12-byte empty MCP1 rejected");
+        byte[] badMagic = blobMid.clone();
+        badMagic[0] ^= 0x01;
+        check(!bridge.insertWithId(0x8000_0100, badMagic, 0, badMagic.length), "bad magic rejected");
+        byte[] badVersion = blobMid.clone();
+        badVersion[4] = 2;
+        check(!bridge.insertWithId(0x8000_0100, badVersion, 0, badVersion.length), "bad version rejected");
+        byte[] badReserved = blobMid.clone();
+        badReserved[6] = 1;
+        check(!bridge.insertWithId(0x8000_0100, badReserved, 0, badReserved.length), "non-zero reserved rejected");
+        byte[] trailing = Arrays.copyOf(blobMid, blobMid.length + 1);
+        check(!bridge.insertWithId(0x8000_0100, trailing, 0, trailing.length), "trailing byte rejected");
+        byte[] badKeyHash = blobMid.clone();
+        badKeyHash[12] ^= (byte) 0x80;
+        check(!bridge.insertWithId(0x8000_0100, badKeyHash, 0, badKeyHash.length), "corrupt key xxh64 rejected");
+        byte[] badFlags = blobMid.clone();
+        badFlags[22] = 0x02;
+        check(!bridge.insertWithId(0x8000_0100, badFlags, 0, badFlags.length), "reserved entry flag rejected");
+        byte[] oversized = new byte[ComponentInternBridge.MAX_PATCH_BYTES + 1];
+        System.arraycopy(blobMid, 0, oversized, 0, blobMid.length);
+        check(!bridge.insertWithId(0x8000_0100, oversized, 0, oversized.length), "oversized > 1 MiB rejected");
+
+        // Rehydration via 1.7.10 Legacy1710Serializer and 1.21.1/26.1.2 ModernComponentSerializer.
+        McComponentSerializers.Legacy1710Serializer legacySer = new McComponentSerializers.Legacy1710Serializer();
+        McComponentSerializers.LegacyStack legacy = bridge.decodeStack(100L, 1, idMin, legacySer);
+        check(legacy != null && legacy.damage() == 7 && legacy.hasTag(), "1.7.10 rehydrates damage + NBT");
+        check(bridge.decodeStack(100L, 1, 0x8000_0999, legacySer) == null, "1.7.10 fails closed on unknown ID");
+        check(bridge.decodeStack(100L, 1, ComponentInternBridge.META_ID_INVALID, legacySer) == null,
+                "1.7.10 fails closed on -1");
+
+        McComponentSerializers.ModernComponentSerializer modernSer = new McComponentSerializers.ModernComponentSerializer();
+        McComponentSerializers.ModernStack modern = bridge.decodeStack(100L, 1, idMin, modernSer);
+        check(modern != null && modern.isPresent(ComponentInternBridge.KEY_ENERGY)
+                && modern.isPresent(ComponentInternBridge.KEY_DAMAGE), "1.21.1/26.1.2 rehydrates entries");
+        JavaNbtMutf8.LongTag energyTag =
+                (JavaNbtMutf8.LongTag) modern.getEntry(ComponentInternBridge.KEY_ENERGY).get();
+        eq(energyTag.value(), 500_000L, "rehydrated marrow:energy == 500,000");
+        check(bridge.decodeStack(100L, 1, 0x8000_0999, modernSer) == null, "modern fails closed on unknown ID");
+
+        // Unreferenced dual-conflict replacement and bounded capacity checks.
+        check(bridge.release(idMid), "release idMid");
+        check(bridge.release(idMax), "release idMax");
+        // Both idMid (unreferenced, blobMid) and idMax (unreferenced, blobMax) are dropped atomically.
+        check(bridge.insertWithId(idMid, blobMax, 0, blobMax.length), "replace dual unreferenced entries");
+        check(!bridge.containsMetaId(idMax), "old content holder evicted");
+        check(Arrays.equals(bridge.lookupBytes(idMid), blobMax), "idMid now holds blobMax");
+        eq(bridge.size(), 2, "size == 2 after dual replacement");
+
+        // JVM allocation skips an explicitly inserted JVM-range ID (1) and capacity enforces bounds.
+        check(bridge.insertWithId(1, blobMid, 0, blobMid.length), "insert explicit id 1");
+        int jvmId = bridge.internCanonical(blobAlt);
+        eq(jvmId, 2, "JVM allocator skips occupied id 1");
+        eq(bridge.size(), 4, "table now full (4/4)");
+        byte[] blobExtra = makePatch("marrow:extra", 7);
+        check(!bridge.insertWithId(0x8000_0200, blobExtra, 0, blobExtra.length), "full pinned table rejects insert");
+
+        // Zero-limit bridge fails closed.
+        ComponentInternBridge zeroBridge = new ComponentInternBridge(0, 0L);
+        check(!zeroBridge.insertWithId(idMin, blobMin, 0, blobMin.length), "zero-limit bridge rejects insert");
+
+        // evictUnreferenced leaves pinned entries; clear() wipes pinned + unreferenced and resets nextJvmId.
+        check(bridge.release(idMid), "make idMid unreferenced before evict");
+        eq(bridge.evictUnreferenced(), 1, "evictUnreferenced removes only 1 unreferenced entry");
+        eq(bridge.size(), 3, "3 pinned entries survive evictUnreferenced");
+        long evictedBeforeClear = bridge.evictedCount();
+
+        check(bridge.release(jvmId), "make jvmId unreferenced before clear");
+        bridge.clear();
+        eq(bridge.size(), 0, "size == 0 after clear");
+        eq(bridge.pinnedCount(), 0, "pinnedCount == 0 after clear");
+        eq(bridge.unreferencedCount(), 0, "unreferencedCount == 0 after clear");
+        eq(bridge.liveBytes(), 0L, "liveBytes == 0 after clear");
+        eq(bridge.evictUnreferenced(), 0, "LRU empty after clear");
+        eq(bridge.evictedCount(), evictedBeforeClear, "evictedCount preserved across clear");
+        check(bridge.containsMetaId(ComponentInternBridge.META_ID_EMPTY), "0 remains live after clear");
+        check(!bridge.containsMetaId(ComponentInternBridge.META_ID_INVALID), "-1 stays invalid after clear");
+        check(!bridge.containsMetaId(idMin) && !bridge.containsMetaId(1) && !bridge.containsMetaId(jvmId),
+                "stale entries gone after clear");
+        check(bridge.lookupBytes(idMin) == null, "lookupBytes null after clear");
+        eq(bridge.lookupIdByBytes(blobMin, 0, blobMin.length), ComponentInternBridge.META_ID_INVALID,
+                "lookupIdByBytes invalid after clear");
+
+        // After clear(), old Blood ID can bind new bytes, and JVM allocator restarts at 1 with DeltaSink intact.
+        check(bridge.insertWithId(idMin, blobAlt, 0, blobAlt.length), "re-bind old Blood ID after clear");
+        int sinkBefore = sinkCalls[0];
+        int freshJvmId = bridge.internCanonical(blobMin);
+        eq(freshJvmId, ComponentInternBridge.JVM_META_ID_MIN, "nextJvmId reset to 1 after clear");
+        eq(sinkCalls[0], sinkBefore + 1, "DeltaSink preserved across clear");
     }
 
     // -----------------------------------------------------------------------

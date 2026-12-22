@@ -566,8 +566,13 @@ public final class ComponentInternBridge {
             return false;
         }
         synchronized (lock) {
-            return byId.containsKey(metaId);
+            return byId.containsKey(Integer.valueOf(metaId));
         }
+    }
+
+    /** Alias for {@link #contains(int)} ({@code 0} is always live; {@link #META_ID_INVALID} is {@code false}). */
+    public boolean containsMetaId(int metaId) {
+        return contains(metaId);
     }
 
     /**
@@ -939,6 +944,30 @@ public final class ComponentInternBridge {
                 removed++;
             }
             return removed;
+        }
+    }
+
+    /**
+     * Removes all resident non-empty entries (both pinned and unreferenced), clears the LRU queue
+     * and byte/reference counters, and resets the JVM ID cursor to {@link #JVM_META_ID_MIN}.
+     * Preserves {@code maxEntries}, {@code maxBytes}, {@link DeltaSink}, and cumulative
+     * {@link #evictedCount()}. Intended for full world unload or server disconnect.
+     */
+    public void clear() {
+        synchronized (lock) {
+            for (Entry e : byId.values()) {
+                e.lruPrev = null;
+                e.lruNext = null;
+            }
+            byId.clear();
+            byContent.clear();
+            lruHead = null;
+            lruTail = null;
+            pinnedCount = 0;
+            unreferencedCount = 0;
+            liveBytes = 0L;
+            unreferencedBytes = 0L;
+            nextJvmId = JVM_META_ID_MIN;
         }
     }
 
