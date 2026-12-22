@@ -4,7 +4,7 @@ const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, `SimHost` tests, standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
+  text: "The Blood libraries, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Full live `marrow.World` host mirroring continues expanding. For the SDK v2 0-arg hook walkthrough, see [Your first mod](/docs/first-mod).",
 };
 
 export const BUILD_GUIDES: DocPage[] = [
@@ -109,16 +109,15 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
       { type: "h2", id: "bundle", text: "3. Bundle into pack.clot" },
       {
         type: "p",
-        text: "Verify your tests, fuse the parent `mods/` directory containing `ember/` into `pack.clot` (today `marrow fuse` packs manifests, hook tables, and `assets/` into slot 4 `SECT_ASSET_VFS`; use `pack.ClotBuilder` for slot 10 `SECT_CONTENT_DEFS` until external mod compilation lands in `marrow fuse`), and inspect the result.",
+        text: "Run your tests, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot`. `marrow fuse --compile` packs `assets/` into slot 4 (`SECT_ASSET_VFS`), embeds `MMAP` and `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) in slot 5, embeds `MCPT` in slot 6, and writes `marrow.lock` v2 with `blake3_hex`. Slot 10 (`SECT_CONTENT_DEFS`, `MCNT`) supports 16 fixed-stride tables plus trailing `MSH2` multi-box voxel shapes (outline, collision, raycast channels) and the `MBSP` `TBL_STATE_PROP` index pool via `content.ContentPackBuilder`.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "place", text: "4. Place and photograph headlessly" },
       {
@@ -311,8 +310,7 @@ test "crit deals 1.5x and burst spawns 36 deterministic sparks" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "record", text: "4. Spawn a zombie and record headlessly" },
       {
@@ -358,7 +356,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
       { type: "h2", id: "tweak", text: "6. Change one line: crimson → ice blue" },
       {
         type: "p",
-        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (fast native reload via `marrow dev`; live E2E timing benchmark in progress), and re-run the exact same script with `--seed 0x6D6172726F77`:",
+        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (live reload via `marrow dev`; E2E reload timing benchmark pending), and re-run the exact same script with `--seed 0x6D6172726F77`:",
       },
       {
         type: "code",
@@ -556,7 +554,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
           command: "marrow drive goto 10 64 1 && marrow drive look 90 6 && marrow drive wait --frames 90",
           before: { label: "Warm ember", note: "0xFF8A3DFF", src: "/media/docs/first-entity-compare-before.webm", poster: "/media/docs/first-entity-compare-before-poster.webp" },
           after: { label: "Sky cyan", note: "0x38BDF8FF", src: "/media/docs/first-entity-compare-after.webm", poster: "/media/docs/first-entity-compare-after-poster.webp" },
-          caption: "2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHost tests.",
+          caption: "2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHostV2 tests.",
         },
       },
     ],
@@ -595,7 +593,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
       { type: "h2", id: "code", text: "2. Register the recipe and connect two nodes" },
       {
         type: "p",
-        text: "`graph.GridManager` stores every machine in flat chunk-bucketed arrays keyed by packed 64-bit coordinates. When a chunk unloads, its subgraph sleeps cleanly without losing inventory or splitting the network.",
+        text: "`graph.GridManager` stores every machine in flat chunk-bucketed arrays keyed by packed 64-bit coordinates. When a chunk unloads, its subgraph sleeps cleanly without losing inventory or splitting the network. For multi-dimension machines with per-face I/O, pair `world_pool.WorldPool` (generational sparse-set `WorldHandle` and `DimPos` index) with `world_pool.SidePortTable` (lockstep `[u8; 6]` transfer mode, kind mask, channel, separate `wrench_disabled` flag, and redstone mode). See [Saved world data](/docs/first-save-data) for `MTLV` v1 persistence and [Resources & canonical units](/docs/resources-and-units).",
       },
       {
         type: "code",
@@ -670,9 +668,8 @@ test "forge connects to neighbor and accepts raw iron" {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-# Read PORT and TOKEN from <gameDir>/.marrow/control.json
-marrow fuse ./mods -o pack.clot
+        code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
+marrow fuse --compile ember -o pack.clot
 marrow drive cmd "/setblock 0 64 2 ember:ember_forge"
 marrow drive cmd "/setblock 1 64 2 minecraft:chest"
 marrow drive interact 0 64 2
@@ -742,7 +739,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
       { type: "h2", id: "code", text: "2. Lay out the panel and resolve the theme" },
       {
         type: "p",
-        text: "Call `tree.set_snap_pixels(true)` so every rectangle lands on an exact integer pixel at any `gui_scale`. Every widget you emit via `marrow.Ui` is automatically exposed in `GET /tree`.",
+        text: "Call `tree.set_snap_pixels(true)` so every rectangle lands on an exact integer pixel at any `gui_scale`. Every widget emitted via `marrow.UiV2` (or the legacy `marrow.Ui` wrapper below) is automatically exposed in `GET /tree`. For the minimal SDK v2 `marrow.UiV2` HUD scaffold, see [Your first mod](/docs/first-mod) or browse the [ui package API](/api?pkg=ui).",
       },
       {
         type: "code",
@@ -973,7 +970,7 @@ marrow drive logs --since 0`,
       { type: "h2", id: "code", text: "2. Write the height curve and ore check" },
       {
         type: "p",
-        text: "Seed `noise.Xoroshiro128pp` from `marrow.World.seed()` for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk.",
+        text: "Seed `noise.Xoroshiro128pp` from `marrow.Core.rng_seed()` (or legacy `marrow.World.seed()`) for terrain. Evaluate a flat `DensityGraph` with a caller-owned scratch array for 3D ore pockets, with zero heap allocations per chunk.",
       },
       {
         type: "code",
@@ -1055,8 +1052,7 @@ test "vein graph matches bit-for-bit across two independent runs" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o run1.clot && marrow fuse ./mods -o run2.clot
+marrow fuse --compile ember -o run1.clot && marrow fuse --compile ember -o run2.clot
 marrow inspect run1.clot --json
 marrow inspect run2.clot --json
 

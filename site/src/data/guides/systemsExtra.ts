@@ -4,7 +4,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood packages, `SimHost` tests, and standalone `1.21.1` / `26.1.2` host bridge below work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
+  text: "The Blood packages, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding.",
 };
 
 export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
@@ -23,7 +23,7 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Turn a hollow framed shell of **Ember Bricks** into an **Ember Kiln** sized anywhere from `3x3x3` to `18x18x18`. Then place it headlessly on vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress), break one corner to highlight the exact `(x, y, z)` error, and put it back to watch it form.",
+        text: "**Goal:** Turn a hollow framed shell of **Ember Bricks** into an **Ember Kiln** sized anywhere from `3x3x3` to `18x18x18`. Then place it headlessly on vanilla Minecraft (`1.7.10` standalone live capture `10/10` cold-start `200 OK` with `fboEnable:true` and zero Forge, plus `1.21.1` and `26.1.2`), break one corner to highlight the exact `(x, y, z)` error, and put it back to watch it form.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
@@ -43,7 +43,7 @@ export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
       { type: "h2", id: "solve", text: "2. Define and validate the Ember Kiln" },
       {
         type: "p",
-        text: "`graph.MbSpec.hollow_framed(3u32, 18u32)` enforces a classic hollow frame: corners and edges must be `ROLE_FRAME`, faces accept `ROLE_FRAME`, `ROLE_WALL`, `ROLE_GLASS`, `ROLE_VALVE`, or `ROLE_CONTROLLER`, and the interior must be `ROLE_EMPTY`. Reuse one `MultiblockSolver` so its BFS queue and visited stamps stay allocated across checks.",
+        text: "`graph.MbSpec.hollow_framed(3u32, 18u32)` enforces a classic hollow frame: corners and edges must be `ROLE_FRAME`, faces accept `ROLE_FRAME`, `ROLE_WALL`, `ROLE_GLASS`, `ROLE_VALVE`, or `ROLE_CONTROLLER`, and the interior must be `ROLE_EMPTY`. Reuse one `MultiblockSolver` so its BFS queue and visited stamps stay allocated across checks. To store active controllers and valves across dimensions with O(1) swap-remove compaction and per-face I/O, pair `world_pool.WorldPool` (generational `WorldHandle` + `DimPos` index) with `world_pool.SidePortTable` (lockstep `[u8; 6]` transfer mode, kind mask, channel, separate `wrench_disabled` flag, and redstone mode).",
       },
       {
         type: "table",
@@ -229,8 +229,7 @@ test "kiln forms, pinpoints broken corner, and reforms" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload a rule with marrow dev" },
       {
@@ -437,8 +436,7 @@ test "closed loop terminates, clamps at 15, and isolates channels" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload a NOT gate with marrow dev" },
       {
@@ -705,13 +703,12 @@ test "keybind conflict check, config round-trip, and server-only sync" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Edit live without restarting" },
       {
         type: "p",
-        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot.",
+        text: "Change `client.hud_theme` and `server.kiln_speed` in your `.bcfg` file (or change `DEFAULT_HUD_THEME` in `ember/config.blood` while `marrow dev ember` is running). Call `reload_settings` to swap the theme and speed live with zero reboot. `mods/bloodstream` uses this same `.bcfg` codec to persist its active preset (default `Off` plus 30 built-in LDR grading presets; see [Your first shaderpack with glsl](/docs/first-shaderpack-glsl) for the presets and the GLSL `120` to `330` / `410` Core upgrader).",
       },
       {
         type: "code",
@@ -926,8 +923,7 @@ test "crafting Ember Blade unlocks First Spark, queues toast, and claims once" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload the reward with marrow dev" },
       {
@@ -1003,7 +999,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
     short: "Saved world data",
     readTime: "5 min",
     summary:
-      "Persist per-world and per-player binary data with marrow/save: BLAKE3 BlobFrame snapshots, torn-write WalLog replay, SchemaPlan migrations, and zero NBT chunk limits.",
+      "Persist per-world and per-player binary data with marrow/save: MTLV v1 tagged envelopes, BLAKE3 BlobFrame snapshots, torn-write WalLog replay, SchemaPlan migrations, and zero NBT chunk limits.",
     blocks: [
       HOST_BRIDGE_STATUS,
       {
@@ -1028,7 +1024,7 @@ marrow drive shot --stage ui -o first-spark-toast.png`,
       { type: "h2", id: "code", text: "2. Encode snapshots, WAL entries, and migrations" },
       {
         type: "p",
-        text: "`save.encode_blob` writes a 72-byte header with a CRC-32 header checksum and a 32-byte BLAKE3 digest. When `compress` is `true`, it stores raw DEFLATE only when strictly smaller. On reload, `save.wal_replay` reads every valid entry and stops at `valid_bytes` if a power loss truncated the tail.",
+        text: "`save.encode_blob` writes a 72-byte header with a CRC-32 header checksum and a 32-byte BLAKE3 digest. When `compress` is `true`, it stores raw DEFLATE only when strictly smaller. For forward- and backward-compatible structured fields without brittle positional offsets, wrap records inside an `MTLV` v1 envelope (`packages/core/save/tlv.blood`: `8 B` header `\"MTLV\"` + `version: 1` + caller `schema_ver`, tagged `(tag: u16, wire_type: u8, payload)` fields up to `TLV_MAX_DEPTH = 32`, optional `End` sentinel, and a trailing `4 B` IEEE CRC-32 footer via `save.SaveWriter` / `save.SaveReader`). On reload, `save.wal_replay` reads every valid entry and stops at `valid_bytes` if a power loss truncated the tail. In SDK v2, `marrow.Save` (`save_blob`, `load_blob`, `mark_dirty`, `cfg_get`, `cfg_set`) persists opaque bytes with zero `.Fs` capability.",
       },
       {
         type: "code",
@@ -1204,8 +1200,7 @@ test "blob round-trip, tamper rejection, torn WAL recovery, and v1 migration" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload compression with marrow dev" },
       {
@@ -1290,7 +1285,7 @@ marrow drive shot --stage final -o save-after.png`,
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "`marrow/net`, `SimHost` packet tests, and `Host.send_tracking` chunk multicast all work in SDK v2.",
+        text: "`marrow/net`, `SimHostV2` packet tests, and `marrow.Net.send_tracking` chunk multicast all work in SDK v2.",
       },
       {
         type: "p",
@@ -1304,7 +1299,7 @@ marrow drive shot --stage final -o save-after.png`,
           { path: "marrow.blood", note: "Add `.Net` to `caps`; hooks `.ServerTick`, `.ClientTick`, `.NetC2s`, `.NetS2c`" },
           { path: "package.blood", note: "Add `net` and `marrow` deps (`caps: []`)" },
           { path: "sync.blood", note: "Bit-packed packets, `ChunkTracker`, `DirtyFields`, and `ScreenTable`" },
-          { path: "sync_tests.blood", note: "`SimHost` round-trip plus out-of-range and stale-revision rejections" },
+          { path: "sync_tests.blood", note: "`SimHostV2` round-trip plus out-of-range and stale-revision rejections" },
         ],
       },
       { type: "h2", id: "code", text: "2. Encode packets and validate clicks" },
@@ -1314,7 +1309,7 @@ marrow drive shot --stage final -o save-after.png`,
       },
       {
         type: "p",
-        text: "Pair `net.ChunkTracker` with `marrow.Host.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call.",
+        text: "Pair `net.ChunkTracker` with `marrow.Net.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call. For interned item component metadata sync over `marrow:component_delta` (`MCD1`), see [Data components and legacy NBT](/docs/data-components-and-nbt).",
       },
       {
         type: "code",
@@ -1441,7 +1436,7 @@ pub fn apply_kiln_click(
     py: f64,
     pz: f64,
     pdim: i32,
-) -> bool needs { marrow.Host } {
+) -> bool needs { marrow.Core } {
     let ok: bool = net.validate_click(
         srv.screens,
         player_id,
@@ -1454,7 +1449,7 @@ pub fn apply_kiln_click(
         pdim,
     )
     if !ok {
-        marrow.Host.log(marrow.LogLevel.Warn, "rejected spoofed kiln click")
+        marrow.Core.log(marrow.LogLevel.Warn, "rejected spoofed kiln click")
         return false
     }
     srv.state.smelted += 1u64
@@ -1465,7 +1460,7 @@ pub fn apply_kiln_click(
 }
 
 /// Flushes a dirty kiln counter only when at least one player watches chunk \`(0, 0)\`.
-pub fn flush_kiln_sync(mut srv: KilnNetServer) -> u32 needs { marrow.Host } {
+pub fn flush_kiln_sync(mut srv: KilnNetServer) -> u32 needs { marrow.Net } {
     if !srv.dirty.any() {
         return 0u32
     }
@@ -1475,12 +1470,12 @@ pub fn flush_kiln_sync(mut srv: KilnNetServer) -> u32 needs { marrow.Host } {
     }
     let pkt: Vec<u8> = encode_kiln_sync(srv.state)
     // Multicast server-to-client to players tracking chunk (0, 0) in dim 0.
-    // Clients send clicks via marrow.Host.send_server(ch, bytes) and poll replies via marrow.Host.recv(ch, mut buf).
-    let _: bool = marrow.Host.send_tracking(0i32, 0i32, 0i32, net.channel_hash(CHAN_KILN_SYNC), pkt.view_of())
+    // Clients send clicks via marrow.Net.send_server(ch, bytes) and poll replies via marrow.Net.recv(ch, mut buf).
+    let _: bool = marrow.Net.send_tracking(0i32, 0i32, 0i32, net.channel_hash(CHAN_KILN_SYNC), pkt.view_of())
     srv.dirty.clear()
     count
 }`,
-        disclosureLabel: "Show sync_tests.blood (SimHost + spoofed click rejection)",
+        disclosureLabel: "Show sync_tests.blood (SimHostV2 + spoofed click rejection)",
         disclosureCode: {
           lang: "blood",
           label: "ember/sync_tests.blood",
@@ -1505,7 +1500,7 @@ test "syncs counter to chunk viewers and rejects spoofed out-of-range clicks" {
     })
 
     let sim = marrow.sim_new()
-    provide { marrow.SimHost(sim) } {
+    provide { marrow.SimHostV2(sim) } {
         let parsed: Result<KilnClickMsg, net.NetError> = try decode_kiln_click(raw_click.view_of())
         match parsed {
             .Ok { value } => {
@@ -1544,8 +1539,7 @@ test "syncs counter to chunk viewers and rejects spoofed out-of-range clicks" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "tweak", text: "4. Hot-reload reach distance with marrow dev" },
       {

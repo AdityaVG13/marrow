@@ -38,7 +38,7 @@ export const TEST_SHIP_GUIDES: DocPage[] = [
       { type: "h2", id: "keys", text: "Create keys and stacks" },
       {
         type: "p",
-        text: "`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.",
+        text: "`resource.ResourceKind` covers all eight domains (`Item`, `Fluid`, `Chemical`, `Energy`, `Heat`, `Redstone`, `Mana`, `Experience`). For cross-mod string identity, use `content.CanonicalKey` (`(kind: u8, id_hash: u64)` where `id_hash = xxh64(\"namespace:path\", 0)` and bare names normalize to `minecraft:<path>`), and pair non-empty item metadata with `component.ComponentInternTable` (`MCP1` lossless patches, `!removed` tombstones, and the `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt). Use `checked_add_i64` and `sat_sub_i64` whenever adding or draining stacks so overflow is impossible.",
       },
       {
         type: "code",
@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), PNG diffing, `marrow mcp`, and the block and item proxy all work today. Extended `marrow drive` shortcuts (`cmd`, `goto`, `look`, `place`, `interact`, `shot -o`, `wait --frames`) wrap those routes; all other actions go through `marrow drive act '<json>'` or direct HTTP requests.",
+        text: "Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), PNG diffing, `marrow mcp`, and standalone live capture on `1.7.10` (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), `1.21.1`, and `26.1.2` all work today. Use `marrow launch-plan` to emit `options.txt` (including `fboEnable:true` on `1.7.10`) and `ALSOFT_DRIVERS=null` for silent headless runs. Extended `marrow drive` shortcuts (`cmd`, `goto`, `look`, `place`, `interact`, `shot -o`, `wait --frames`) wrap those routes; all other actions go through `marrow drive act '<json>'` or direct HTTP requests.",
       },
       {
         type: "p",
@@ -264,25 +264,25 @@ marrow diff-png before.png after.png --out-diff diff.png --json`,
         items: [
           "Every archive begins with the `MRWPKG01` magic header and is bounded to 4,096 entries, 64 MiB uncompressed, and a 100:1 expansion ratio (rejecting zip bombs and path traversal).",
           "`manifest.validate_marrow_archive` rejects forbidden precompiled binary extensions (`.dll`, `.so`, `.dylib`, `.exe`, `.class`, `.jar`, `.wasm`).",
-          "Only Blood source and static assets are distributed. Today `marrow fuse` packs manifests, topology order, hook tables, capability bitmaps, and `assets/` from a pack directory; compiling external Blood mods into dynamic `.bmod` libraries directly inside `marrow fuse` is in active build.",
+          "Only Blood source and static assets are distributed. `marrow fuse --compile` accepts a single mod directory or a parent `mods/` directory (pass `--sdk <dir>` or set `MARROW_SDK` out-of-tree), compiles external Blood mods into embedded `BWIN`/`BMAC`/`BLNX` (`BMOD` alias) alongside `MMAP`, `MCPT`, and `ASSET_VFS`, and writes `pack.clot` locally.",
         ],
       },
       { type: "h2", id: "inspect-tree", text: "Fuse, inspect the tree, and lock" },
       {
         type: "p",
-        text: "Use `marrow tree` to review the resolved dependency graph, `marrow fuse` to pack a parent directory of mod folders (such as `./mods`) into a BLAKE3-verified `pack.clot`, and `marrow inspect` to verify the digest.",
+        text: "Use `marrow tree` to review the resolved dependency graph, `marrow fuse --compile` to build a single mod or a parent `mods/` directory into a BLAKE3-verified `pack.clot`, and `marrow inspect --json` to verify the digest and list sections, `bin_tables`, and `class_patches`.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow tree ./mods
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ./mods -o pack.clot --mc 26.1.2
+marrow inspect pack.clot --json`,
       },
       {
         type: "p",
-        text: "The deterministic v2 lockfile format already lives in `packages/core/manifest/lockfile_v2.blood`; the matching `marrow lock` CLI subcommand is wiring up next.",
+        text: "`marrow fuse` writes `marrow.lock` v2 (`format_version: 2`, with per-mod 64-character lowercase `blake3_hex`, `caps_mask`, and `hooks_mask`) and `generated_dispatch.blood` beside `pack.clot`. Override either path with `--lock <marrow.lock>` or `--dispatch <generated_dispatch.blood>`. See [Your first mod](/docs/first-mod) for a full walkthrough.",
       },
     ],
   },

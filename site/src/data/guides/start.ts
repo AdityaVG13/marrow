@@ -11,7 +11,7 @@ export const START_GUIDES: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "Marrow attaches straight to vanilla Minecraft `1.21.1` and `26.1.2` (no other mod loader, Gradle wrapper, or mapping cache). Standalone `1.7.10` title-screen boot is verified live; GL init and full mod parity are in progress. You need Git, Java 25, and Blood (`0.0.12` or `0.0.13`).",
+        text: "Marrow attaches straight to vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` (no other mod loader, Gradle wrapper, or mapping cache). Standalone `1.7.10` live capture is verified (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), while full mod parity continues expanding. You need Git, Java 25 (plus Java 8 for `1.7.10`), and Blood (`0.0.12` or `0.0.13`).",
       },
       { type: "h2", id: "install-cli", text: "1. Install the CLI" },
       {
@@ -44,7 +44,7 @@ blood build cli.main -o ~/.local/bin/marrow --opt=2`,
       { type: "h2", id: "doctor", text: "2. Verify your environment" },
       {
         type: "p",
-        text: "Run `marrow doctor` to confirm that `blood`, Java 25, compiled host artifacts, and any running `--agent` instance are healthy. Add `--json` when scripting checks in CI.",
+        text: "Run `marrow doctor` to confirm that `blood`, Java 25 (and Java 8 when targeting `1.7.10`), compiled host artifacts, and any running `--agent` instance are healthy. Add `--json` when scripting checks in CI.",
       },
       {
         type: "code",
@@ -55,11 +55,17 @@ blood build cli.main -o ~/.local/bin/marrow --opt=2`,
       { type: "h2", id: "attach", text: "3. Attach to standalone vanilla Minecraft" },
       {
         type: "p",
-        text: "Point `marrow install --prism` at a vanilla PrismLauncher instance for `1.21.1` or `26.1.2`. Marrow leaves your game JARs, profiles, and saves untouched. Pass `--dry-run` to preview the patch first.",
+        text: "Point `marrow install --prism` at a vanilla PrismLauncher instance for `1.7.10`, `1.21.1`, or `26.1.2`. Marrow leaves your game JARs, profiles, and saves untouched. Pass `--dry-run` to preview the patch first.",
       },
       {
         type: "code",
         tabs: [
+          {
+            label: "MC 1.7.10",
+            lang: "shell",
+            code: `marrow install --prism 1.7.10 --dry-run
+marrow install --prism 1.7.10`,
+          },
           {
             label: "MC 1.21.1",
             lang: "shell",
@@ -74,27 +80,28 @@ marrow install --prism 26.1.2`,
           },
         ],
       },
-      { type: "h2", id: "scaffold", text: "4. Scaffold and test a mod" },
+      { type: "h2", id: "scaffold", text: "4. Scaffold, test, and fuse a mod" },
       {
         type: "p",
-        text: "Create a starter mod inside a Marrow workspace checkout with `marrow new`, run its unit tests directly in memory using `SimHost` (no Minecraft launch required), and check the workspace dependency order.",
+        text: "Create a starter mod with `marrow new`, test it directly in memory with `SimHostV2` and `@budget(max_heap_allocs: 0)` (no Minecraft launch required), and compile it into a BLAKE3-verified `.clot` image. Both `marrow test` and `marrow fuse --compile` work out-of-tree by passing `--sdk <dir>` or setting `MARROW_SDK` (they also check `$LOCALAPPDATA\\marrow\\sdk` on Windows, `$HOME/.local/share/marrow/sdk` on macOS/Linux, or an enclosing workspace checkout).",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow new compass-hud --ui
-marrow test compass-hud
-marrow check`,
+marrow test compass-hud --sdk /path/to/marrow
+marrow fuse --compile compass-hud -o pack.clot --sdk /path/to/marrow
+marrow inspect pack.clot --json`,
       },
       {
         type: "files",
         filesTitle: "compass-hud/",
         files: [
-          { path: "marrow.blood", note: "Mod manifest (id, side, Minecraft versions, caps)" },
-          { path: "package.blood", note: "Blood package descriptor and dependencies" },
-          { path: "lib.blood", note: "Mod entry hooks (12 lines by default)" },
-          { path: "tests.blood", note: "Deterministic in-memory SimHost test" },
+          { path: "marrow.blood", note: "Mod manifest (id, side, Minecraft versions, caps, hooks)" },
+          { path: "package.blood", note: "Blood package descriptor (`caps: []`, `unloaded: [\"marrow.blood\"]`)" },
+          { path: "lib.blood", note: "SDK v2 0-arg `needs { marrow.Core, ... }` entry hooks" },
+          { path: "tests.blood", note: "In-memory `SimHostV2` test with `@budget(max_heap_allocs: 0)`" },
         ],
       },
       { type: "h2", id: "verify-headless", text: "5. Capture a first frame headlessly" },
@@ -116,7 +123,7 @@ marrow check`,
           caption: "Unmodified vanilla Minecraft 26.1.2 title screen with the standalone Marrow overlay.",
         },
       },
-      { type: "h2", id: "commands", text: "All 25 CLI commands" },
+      { type: "h2", id: "commands", text: "All 27 CLI commands" },
       {
         type: "p",
         text: "Everything ships in one native binary. Pass `-h` or `--help` to view flags, or `-V` for the version.",
@@ -125,32 +132,38 @@ marrow check`,
         type: "table",
         headers: ["Command", "What it does"],
         rows: [
-          ["marrow new <mod-id>", "Scaffolds a starter Blood mod (add `--ui`, `--gpu`, or `--world`)."],
-          ["marrow check [root]", "Verifies the strict `Tier(dep) < Tier(pkg)` dependency graph."],
-          ["marrow test [dir]", "Runs `blood test` using an isolated temporary `--db` path."],
+          ["marrow new <mod-id>", "Scaffolds a starter Blood mod (`--dir`, `--ui`, `--gpu`, `--world` or `--sim`, `--json`)."],
+          ["marrow check [root]", "Verifies the strict `Tier 0..7` DAG and optional `--blood`, `--strict-wiring`, `--json` checks."],
+          ["marrow test [dir]", "Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`)."],
           ["marrow prop", "Runs deterministic property-based test suites (`--seed`, `--cases`, `--json`)."],
-          ["marrow build <dir>", "Compiles one mod into a hot-reloadable `--cdylib` module."],
-          ["marrow fuse <mods-dir>", "Packs mod manifests, hook tables, and `assets/` from child mod folders into one `.clot` image (optional `--include-c-tags`)."],
-          ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints sections."],
-          ["marrow import-assets <mod> <zip>", "Imports allowed upstream assets (`jei`, `refinedstorage`, `enderio`, `mekanism`, `laserio`) into `.clot`."],
-          ["marrow dev <dir>", "Watches files, rebuilds on save, and hot-reloads via `/act`."],
-          ["marrow install --prism", "Writes a standalone agent patch for `26.1.2`, `1.21.1`, or experimental `1.7.10`."],
-          ["marrow drive <verb>", "Controls a running `--agent` instance over loopback HTTP."],
-          ["marrow mcp", "Starts the stdio JSON-RPC 2.0 MCP server for coding agents."],
+          ["marrow abi-gen", "Emits or `--check`s Blood and Java ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`)."],
+          ["marrow build-host", "Builds standalone Java host JARs (`--out-dir`, `--root`, `--skip-agent17`)."],
+          ["marrow build <dir>", "Compiles one mod into a hot-reloadable `--cdylib` `.bmod` (`--dev|--release`, `-o`, `--rt-prefix`)."],
+          ["marrow fuse <dir>", "Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood` (`--mc`, `--sdk`, `--lock`, `--dispatch`, `--dev|--release`, `--allow-host-caps`, `--include-c-tags`, `--c-tags-only`, `--json`)."],
+          ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints sections, `bin_tables`, `class_patches`, and mods (`--json`)."],
+          ["marrow import-assets <mod> <zip>", "Imports allowed upstream assets (`mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`) into `.clot` (`--mc`, `--inspect`, `--json`)."],
+          ["marrow dev <dir>", "Watches files, rebuilds on save, and hot-reloads via `/act` (`--game-dir`, `--slot`, `--once`, `--poll-ms`)."],
+          ["marrow install --prism", "Writes a standalone agent patch for `1.7.10`, `1.21.1`, or `26.1.2` (`--prism-dir`, `--name`, `--agent-jar`, `--dll`, `--dry-run`)."],
+          ["marrow drive <verb>", "Controls a running `--agent` instance over loopback HTTP (`state`, `tree`, `act`, `wait`, `shot`, `bench`, `logs`, `cmd`, `look`, `goto`, `place`, `interact`)."],
+          ["marrow mcp", "Starts the stdio JSON-RPC 2.0 MCP server (7 tools) for coding agents (`--game-dir`)."],
           ["marrow skill", "Prints the self-contained `SKILL.md` guide for agents."],
-          ["marrow bench", "Runs the native fuse, mmap, and flat-array benchmarks."],
-          ["marrow audit-legacy <dir>", "Scans a legacy `mods/` folder for JAR count and byte weight."],
-          ["marrow audit-mods --dir <l>=<p>", "Audits mod JAR directories for loaders, Mixins, and jar-in-jar entries."],
-          ["marrow diff-png <a> <b>", "Compares two PNGs (MAE %, RMSE, and optional 5x diff image)."],
-          ["marrow docs", "Extracts `///` doc comments as plain text or JSON."],
-          ["marrow arena-init", "Creates a deterministic superflat arena world (default seed `0x6D6172726F77`)."],
-          ["marrow launch-plan", "Resolves the PrismLauncher, LWJGL, and audio launch plan for a version."],
-          ["marrow capture-docs", "Captures docs demo frames and clips and encodes them for the web."],
-          ["marrow encode-web <in> -o <out>", "Encodes PNG, MP4, or `.mvid` captures into WebP or VP9 WebM."],
-          ["marrow gen-pack", "Generates a deterministic multi-layer acyclic test pack."],
-          ["marrow doctor", "Checks `blood`, Java 25, host artifacts, and agent health."],
-          ["marrow tree [dir]", "Prints the resolved mod and package dependency tree."],
+          ["marrow bench", "Runs native fuse, mmap, SoA, and trigram benchmarks (`--mods`, `--nodes`, `--ticks`, `--warmup`, `--seed`, `--pack-dir`, `--out`, `--json`)."],
+          ["marrow audit-legacy <dir>", "Pure-Blood ZIP Central Directory scan of a legacy `mods/` folder (`--json`, `--verbose`)."],
+          ["marrow audit-mods --dir <l>=<p>", "Audits mod JAR directories for loaders, Mixins, and jar-in-jar entries (`--out`, `--json`)."],
+          ["marrow diff-png <a> <b>", "Compares two PNGs (MAE %, RMSE, 5x crimson diff) or prints `--info` (`--out-diff`, `--always-diff`, `--threshold`, `--threshold-pct`, `--json`)."],
+          ["marrow docs", "Extracts `///` API docs (`--root`, `--symbol`, `--pkg`, `--out`, `--json`, `--site-schema`) or verifies snippets with `--verify`."],
+          ["marrow arena-init", "Creates a deterministic superflat arena world for `1.7.10`, `1.21.1`, or `26.1.2` (default seed `0x6D6172726F77`)."],
+          ["marrow launch-plan", "Resolves the PrismLauncher, LWJGL, `options.txt`, and silent audio launch plan for a version."],
+          ["marrow capture-docs", "Captures docs demo frames and clips and encodes them for the web (`--slug`, `--out`, `--list`)."],
+          ["marrow encode-web <in> -o <out>", "Encodes PNG, MP4, or `.mvid` captures into WebP or VP9 WebM (`--audio`, `--frame`, `--json`)."],
+          ["marrow gen-pack", "Generates a deterministic 4-layer acyclic test pack (`--count`, `-o`, `--seed`, `--json`)."],
+          ["marrow doctor", "Checks `blood`, Java, compiled host artifacts, and agent health (`--game-dir`, `--json`)."],
+          ["marrow tree [dir]", "Prints the resolved mod dependency tree (`--json`)."],
         ],
+      },
+      {
+        type: "p",
+        text: "Continue with [Your first mod](/docs/first-mod) for the full SDK v2 walkthrough, [Live reload on save](/docs/hot-reload) for `marrow dev`, [Architecture](/docs/architecture) for runtime internals, or browse the [API reference](/api).",
       },
     ],
   },
@@ -160,37 +173,37 @@ marrow check`,
     title: "Your first mod",
     short: "Your first mod",
     readTime: "4 min",
-    summary: "Build a 12-line HUD coordinates mod, test it in under 10 ms with SimHost, fuse it into a .clot image, and capture a headless screenshot.",
+    summary: "Scaffold an SDK v2 HUD mod with marrow new, test it in memory with SimHostV2 and @budget, fuse and compile it into pack.clot, and inspect every section.",
     blocks: [
       {
         type: "callout",
         tone: "status",
-        title: "Shipping today vs. actively finishing",
-        text: "**Shipping today:** `marrow new`, `marrow test` (`SimHost` in-memory tests), `marrow check`, `marrow build`, `marrow dev`, `marrow inspect`, and `marrow drive` on vanilla `1.21.1` and `26.1.2`. **Actively finishing:** compiling external Blood mods into dynamic `.bmod` libraries inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring.",
+        title: "Shipping today",
+        text: "**Shipping today:** `marrow new`, `marrow test` (`SimHostV2` with auto-staged SDK via `--sdk` / `MARROW_SDK`), `marrow fuse --compile` (single mod or parent mods folder into `.clot` with embedded `BWIN`/`BMAC`/`BLNX` + `BMOD`, `MMAP`, `MCPT`, `ASSET_VFS`, plus `marrow.lock` v2 with `blake3_hex` and `generated_dispatch.blood`), `marrow inspect --json`, `marrow check`, `marrow build`, `marrow dev`, `marrow drive`, and standalone `1.7.10`, `1.21.1`, and `26.1.2`. Full live `marrow.World` host mirroring continues expanding.",
       },
       {
         type: "p",
-        text: "**Goal:** Put a clean coordinates readout in the top-left corner of your Minecraft HUD. Along the way you will see where every file lives, how Blood declares capabilities, how to test without opening Minecraft, and how to grab a screenshot from the CLI.",
+        text: "**Goal:** Scaffold a sharp pixel-native HUD mod, verify its zero-allocation tick path in memory, compile it into `pack.clot` (including out-of-tree via `--sdk` or `MARROW_SDK`), and inspect the packed sections.",
       },
-      { type: "h2", id: "layout", text: "1. Create the folder layout" },
+      { type: "h2", id: "layout", text: "1. Scaffold with marrow new" },
       {
         type: "p",
-        text: "A minimal Marrow mod needs four tiny files. Start from `marrow new coords --ui` or create the folder yourself:",
+        text: "A Marrow mod needs four files. Run `marrow new coords --ui` anywhere on disk (add `--gpu` for `marrow.GpuV2` or `--world` for `marrow.WorldRead` / `marrow.WorldWrite`):",
       },
       {
         type: "files",
         filesTitle: "coords/",
         files: [
           { path: "marrow.blood", note: "Declares id, Minecraft versions, caps, and hooks" },
-          { path: "package.blood", note: "Lists the Blood packages your mod imports" },
-          { path: "lib.blood", note: "Your 12-line HUD drawing code" },
-          { path: "tests.blood", note: "Fast in-memory SimHost test" },
+          { path: "package.blood", note: "Lists dependencies (`caps: []`, `unloaded: [\"marrow.blood\"]`)" },
+          { path: "lib.blood", note: "SDK v2 0-arg `needs { marrow.Core, ... }` hooks" },
+          { path: "tests.blood", note: "In-memory `SimHostV2` test with `@budget(max_heap_allocs: 0)`" },
         ],
       },
-      { type: "h2", id: "code", text: "2. Write lib.blood" },
+      { type: "h2", id: "code", text: "2. Inspect lib.blood (SDK v2 hooks)" },
       {
         type: "p",
-        text: "In Blood, every function declares the services it touches inside `needs { ... }`. Here `on_hud` reads the player's `Vec3d` position (`p.x`, `p.y`, `p.z`) from `marrow.Host` and draws a small titled panel with `marrow.Ui`.",
+        text: "SDK v2 hooks take **zero arguments** and declare only the split services they touch inside `needs { ... }`. The compiler provides those services inside a strict lexical `provide { ... }` sandbox derived from `marrow.blood`. Here `on_client_tick` needs only `marrow.Core`, and `on_hud_2d` draws a crisp `radius_px: 0` HUD plate with `marrow.UiV2`.",
       },
       {
         type: "code",
@@ -198,14 +211,31 @@ marrow check`,
         label: "coords/lib.blood",
         code: `namespace coords
 
-/// Draws a live block-coordinate panel in the top-left corner of the HUD.
-pub fn on_hud() needs { marrow.Host, marrow.Ui } {
-    let p = marrow.Host.pos()
-    let box = marrow.rect(16.0f32, 16.0f32, 196.0f32, 48.0f32)
-    if marrow.Ui.panel("coords", "Position", box) {
-        let line = "\${p.x.to_i64()}, \${p.y.to_i64()}, \${p.z.to_i64()}"
-        marrow.Ui.text("xyz", line, 26.0f32, 44.0f32, 0xF2F2EFFFu32)
+/// Runs once per client tick.
+pub fn on_client_tick() -> bool needs { marrow.Core } {
+    let tick: u64 = marrow.Core.tick()
+    if tick == 0u64 {
+        return false
     }
+    marrow.Core.log(marrow.LogLevel.Info, "coords: tick")
+    true
+}
+
+/// Draws a sharp Minecraft-style HUD plate and label.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2 } {
+    let _tick: u64 = marrow.Core.tick()
+    let panel: marrow.Rect = marrow.rect(16.0f32, 16.0f32, 160.0f32, 32.0f32)
+    marrow.UiV2.surface(panel, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: 0x100A12D8u32
+        rgba1: 0x100A12D8u32
+        radius_px: 0u8
+        border_half_px: 2u8
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: marrow.SURF_FLAG_BORDER
+    })
+    marrow.UiV2.glyph_run("coords.lbl", "ready", 24.0f32, 26.0f32, 0u8, 1.0f32, 0xFAFAFAFFu32, marrow.GLYPH_FLAG_SHADOW)
 }`,
         disclosureLabel: "Show marrow.blood and package.blood",
         disclosureCode: {
@@ -214,12 +244,12 @@ pub fn on_hud() needs { marrow.Host, marrow.Ui } {
           code: `// coords/marrow.blood
 Mod {
     id: "coords"
-    name: "Coordinates"
+    name: "coords"
     version: "0.1.0"
     side: .Client
-    mc: ["1.21.1", "26.1.2"]
+    mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Hud]
-    hooks: [.Hud2d]
+    hooks: [.ClientTick, .Hud2d]
     deps: []
 }
 
@@ -240,10 +270,16 @@ Package {
         title: "Four quick Blood syntax habits",
         text: "`let` bindings are mutable by default (never write `let mut`), comments use `//`, numeric casts are methods like `.to_i64()`, and every top-level item starts with `pub` or `priv`.",
       },
-      { type: "h2", id: "test", text: "3. Test in memory (< 10 ms)" },
+      {
+        type: "callout",
+        tone: "warn",
+        title: "Compile-time capability rejection",
+        text: "Capabilities are checked before a single byte ships. If `on_client_tick` calls `marrow.Admin.exec_cmd(\"/op @a\")` without `marrow.Admin` declared and granted by the generated `provide` sandbox, the Blood compiler stops with `rejected service_wiring: this call needs marrow.Admin` (and notes that the enclosing definition does not hold it). See [Multi-tier packages](/docs/multi-tier-packages) for how `emit_fused_dispatch_v2` isolates each mod.",
+      },
+      { type: "h2", id: "test", text: "3. Test in memory with SimHostV2" },
       {
         type: "p",
-        text: "`marrow.SimHost` implements `Host`, `Ui`, `Gpu`, `World`, and `Data` in memory, with no JVM or window needed. Each `marrow.Ui` call appends a node to `st.tree`, so tests inspect real widget output.",
+        text: "`marrow.SimHostV2` implements all 11 capability-split SDK v2 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.",
       },
       {
         type: "code",
@@ -251,39 +287,56 @@ Package {
         label: "coords/tests.blood",
         code: `namespace coords
 
-test "draws position panel and label" {
-    let sim = marrow.sim_new()
-    provide { marrow.SimHost(sim) } {
-        on_hud()
+@budget(max_heap_allocs: 0)
+priv fn idle_tick_zero_alloc() -> bool needs { marrow.Core } {
+    on_client_tick()
+}
+
+test "coords_smoke" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHostV2(s) } {
+        assert !idle_tick_zero_alloc()
     }
-    let count = std.sync.Shared.with_mutex<marrow.SimState, u64>(
-        sim,
-        |mut st: marrow.SimState| -> u64 {
-            st.tree.len()
-        },
-    )
-    assert count == 2u64
-    marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.frame = 1u64
+    })
+    provide { marrow.SimHostV2(s) } {
+        assert on_client_tick()
+        on_hud_2d()
+    }
+    let ui_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.surfaces.len() >= 1u64 && st.tree.len() >= 1u64
+    })
+    assert ui_ok
+    marrow.sim_close(move s)
 }`,
       },
-      { type: "h2", id: "bundle", text: "4. Test, fuse, and inspect" },
+      { type: "h2", id: "bundle", text: "4. Test, fuse --compile, and inspect" },
       {
         type: "p",
-        text: "Run your unit test, fuse the parent `mods/` directory containing `coords/` into a single BLAKE3-verified `.clot` image, and confirm the manifest appears in the mod table. (Today `marrow fuse` expects a parent directory of mod subfolders and packs manifests, hook tables, and `assets/`; passing a single mod folder directly and compiling external Blood code into `.bmod`s are in progress.)",
+        text: "Run the unit test, compile and fuse `coords` (or a parent `mods/` folder containing multiple mods) into a BLAKE3-verified `pack.clot`, and inspect the output JSON. Outside a Marrow checkout, pass `--sdk <dir>` or export `MARROW_SDK` pointing at a folder containing `packages/sdk/package.blood`.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow test coords
-# Pass the parent folder holding coords/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+        code: `export MARROW_SDK=/path/to/marrow
+marrow test coords
+marrow fuse --compile coords -o pack.clot --mc 26.1.2
+marrow inspect pack.clot --json`,
+      },
+      {
+        type: "list",
+        items: [
+          "**`pack.clot`:** Inspecting with `--json` lists `sections` (including `ASSET_VFS`), `bin_tables` containing `MMAP` (the `MVMAP` v1 symbol table) and the compiled host library (`BWIN` on Windows, `BMAC` on macOS, `BLNX` on Linux, plus the `BMOD` alias), and `class_patches` containing `MCPT` (`marrow/mcpt1`).",
+          "**`marrow.lock` (v2):** Written beside `pack.clot` (override with `--lock`). Contains `format_version: 2`, `union_hooks_mask`, `union_caps_mask`, and each `LockedMod` entry's 64-character lowercase `blake3_hex` digest, `caps_mask`, `hooks_mask`, and `deps`.",
+          "**`generated_dispatch.blood`:** Written beside `pack.clot` (override with `--dispatch`). Wraps each 0-arg hook call inside its capability-scoped `provide { ... }` block. Add `--release` for optimized builds or omit `--compile` to pack manifests and `assets/` only.",
+        ],
       },
       { type: "h2", id: "capture", text: "5. Capture a screenshot headlessly" },
       {
         type: "p",
-        text: "Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame.",
+        text: "Start Minecraft with `--agent --headless` using your `pack.clot`, verify the `coords` node appears in `/tree`, and capture the final frame. See [Headless scripting, video & MCP](/docs/agents) for all drive verbs and [Live reload on save](/docs/hot-reload) for `marrow dev`.",
       },
       {
         type: "demo",
@@ -316,7 +369,7 @@ marrow inspect pack.clot`,
       { type: "h2", id: "run-dev", text: "1. Start the watcher" },
       {
         type: "p",
-        text: "Launch Minecraft with `--agent`, then point `marrow dev` at your mod directory and game directory for fast native reload via `marrow dev` (live E2E timing benchmark in progress).",
+        text: "Launch Minecraft with `--agent`, then point `marrow dev` at your mod directory and game directory (optional `--once` or `--poll-ms 200`). Live E2E reload timing benchmarks are pending.",
       },
       {
         type: "code",

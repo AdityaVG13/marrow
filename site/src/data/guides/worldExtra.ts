@@ -6,7 +6,7 @@ const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, unit tests, loopback agent endpoints (including `POST /record/start` and `/record/stop`), and standalone `1.21.1` / `26.1.2` host bridge work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
+  text: "The Blood libraries, `SimHostV2` tests, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), loopback agent endpoints (including `POST /record/start` and `/record/stop`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding.",
 };
 
 export const WORLD_EXTRA_GUIDES: DocPage[] = [
@@ -247,21 +247,20 @@ test "shrine rotates cleanly and rolls deterministic chest loot" {
       { type: "h2", id: "bundle", text: "3. Test and bundle into pack.clot" },
       {
         type: "p",
-        text: "Run the unit test, then fuse `ember` into `pack.clot`. The `.schem` template packs into slot 4 (`SECT_ASSET_VFS`) and worldgen metadata packs into slot 15 (`SECT_WORLDGEN_DIMS`).",
+        text: "Run the unit test, then fuse and compile `ember` into `pack.clot`. The `.schem` template packs into slot 4 (`SECT_ASSET_VFS`) and worldgen metadata packs into slot 15 (`SECT_WORLDGEN_DIMS`).",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "capture", text: "4. Capture an aerial shot headlessly" },
       {
         type: "p",
-        text: "Launch standalone vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress) with `--seed 0x6D6172726F77 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
+        text: "Launch standalone vanilla Minecraft (`1.7.10` standalone live capture `10/10` cold-start `200 OK` with `fboEnable:true` and zero Forge, plus `1.21.1` and `26.1.2`; use `marrow launch-plan` to generate silent headless flags and `fboEnable:true` for `1.7.10`) with `--seed 0x6D6172726F77 --agent --headless`. Fly above the shrine, aim down at its center, and save `shrine-before.png` using either the CLI or `marrow mcp`.",
       },
       {
         type: "code",
@@ -571,16 +570,15 @@ test "cinder portal matches 2x3 frame, scales 4:1, and triggers after 60 ticks" 
       { type: "h2", id: "bundle", text: "3. Test and bundle into pack.clot" },
       {
         type: "p",
-        text: "Verify frame matching, scaling, and the charge timer, then fuse the parent `mods/` directory containing `ember/` into `pack.clot` (today `marrow fuse` packs manifests, hook tables, and `assets/`; use `pack.ClotBuilder` for slot 10 `SECT_CONTENT_DEFS` until external mod compilation lands in `marrow fuse`).",
+        text: "Verify frame matching, scaling, and the charge timer, then fuse and compile `ember` (or a parent `mods/` folder) into `pack.clot` with `marrow.lock` v2 (`blake3_hex`). For persistent cross-dimension block pools and per-face I/O across portals, use `world_pool.WorldPool` (`DimPos` + generational `WorldHandle`) and `world_pool.SidePortTable`.",
       },
       {
         type: "code",
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "capture", text: "4. Ignite and step through headlessly" },
       {
@@ -903,9 +901,8 @@ test "skeleton is valid and Molang peaks at +15 deg at t = 0.25 s" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "capture", text: "4. Record a fixed-step 2-second loop" },
       {
@@ -1206,9 +1203,8 @@ test "burst packs 40 additive instances and clang encodes valid PCM16 WAV" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "capture", text: "4. Record a fixed-step burst clip" },
       {

@@ -9,6 +9,7 @@ import {
   type ApiItem,
   type ApiKind,
   type PkgStat,
+  type TierMeta,
 } from "../generated/apiManifest";
 import {
   getCachedPackageApi,
@@ -24,6 +25,47 @@ import "../styles/api-v2.css";
 const DEFAULT_VISIBLE = 120;
 const INITIAL_USED_BY_LIMIT = 10;
 const TIER_FOLD_STORAGE_KEY = "marrow:api-tiers";
+
+const FALLBACK_TIER_META: readonly TierMeta[] = [
+  { tier: 0, short: "Bedrock", label: "Universal Bedrock", desc: "Zero-dependency primitives and zero-allocation helpers (caps: [], deps: [])." },
+  { tier: 1, short: "Core", label: "OS Shim, Core Codecs & Algebra", desc: "Wire codecs, math, imaging, NBT, compression, config, text, and pure-Blood GL contracts." },
+  { tier: 2, short: "Foundations", label: "Engine, Compiler & Game Foundations", desc: "Content, manifests, GLSL pass graphs, AOT patches, mappings, components, and datapacks." },
+  { tier: 3, short: "SDK & GPU", label: "SDK, GPU & World Pipelines", desc: "The 11-service capability-split marrow mod SDK, GPU backend, world mirrors, spatial pools, and worldgen." },
+  { tier: 4, short: "UI", label: "Immediate-Mode UI Kernel", desc: "Integer-snapped UI kernel emitting semantic trees for native Minecraft rendering." },
+  { tier: 5, short: "Kits & CLI", label: "Widget Kits, Agent & CLI", desc: "Vanilla and studio widget kits, headless automation agent, and the marrow CLI." },
+  { tier: 6, short: "Mods", label: "Standalone Mods & Examples", desc: "First-party mods, clean-room ports, Vessel performance modules, and starter examples." },
+  { tier: 7, short: "Runtime", label: "Generic Runtime Loader", desc: "Shared native runtime library linked with the vanilla JVM bridge." },
+];
+
+const RAW_TIER_BY_ID = new Map<number, TierMeta>(TIER_META.map((tm) => [tm.tier, tm]));
+const ORDERED_TIER_META: readonly TierMeta[] = FALLBACK_TIER_META.map((fb) => {
+  const raw = RAW_TIER_BY_ID.get(fb.tier);
+  if (!raw) return fb;
+  const rawDesc = raw.desc?.trim() ?? "";
+  const desc =
+    fb.tier === 3 && rawDesc.includes("5-service")
+      ? fb.desc
+      : rawDesc || fb.desc;
+  return {
+    tier: fb.tier,
+    short: raw.short?.trim() || fb.short,
+    label: raw.label?.trim() || fb.label,
+    desc,
+  };
+});
+
+function getTierMeta(tier: number): TierMeta {
+  return ORDERED_TIER_META[tier] ?? FALLBACK_TIER_META[0];
+}
+
+function pkgCountLabel(n: number): string {
+  return `${n} ${n === 1 ? "package" : "packages"}`;
+}
+
+function formatPkgSummary(meta: PkgStat): string {
+  const s = meta.summary?.trim();
+  return s ? s : `Tier ${meta.tier} workspace package.`;
+}
 
 const PKG_BY_NAME = new Map<string, PkgStat>(API_MANIFEST.map((p) => [p.pkg, p]));
 const PKGS_BY_TIER: PkgStat[][] = Array.from({ length: 8 }, () => []);
@@ -143,7 +185,7 @@ function SymbolCard({
   return (
     <section id={item.id} className="api-card" data-target={isTarget || undefined}>
       <div className="api-card-head">
-        <div className="api-card-sig">
+        <div className="api-card-sig" style={{ minWidth: 0, maxWidth: "100%" }}>
           {item.attrs.length > 0 && (
             <span className="tk-a" style={{ marginRight: 6 }}>
               {item.attrs.join(" ")}
@@ -192,9 +234,9 @@ function SymbolCard({
 
       {methods && methods.length > 0 && (
         <div id={methodsId} className="api-members">
-          {methods.map((m) => (
-            <div key={m.name} className="api-member">
-              <div className="api-member-sig">
+          {methods.map((m, mi) => (
+            <div key={`${m.name}-${mi}`} className="api-member">
+              <div className="api-member-sig" style={{ minWidth: 0, maxWidth: "100%" }}>
                 <code dangerouslySetInnerHTML={{ __html: highlightBlood(m.signature) }} />
               </div>
               <CopyButton
@@ -289,23 +331,29 @@ export function ApiPage() {
   const [pkgError, setPkgError] = useState<string | null>(null);
   const [searchEntries, setSearchEntries] = useState<readonly ApiSearchEntry[] | null>(() => getCachedSearchIndex());
   const [searchLoading, setSearchLoading] = useState(false);
-  const [searchError, setSearchError] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
 
   // Hash deep-link target state.
   const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [missingAnchorId, setMissingAnchorId] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
   const cardsRef = useRef<HTMLDivElement | null>(null);
-  const kindRef = useRef<ApiKind | "all">(kind);
+  const mountedRef = useRef(true);
+  const pkgReqIdRef = useRef(0);
+  const searchReqIdRef = useRef(0);
   const pkgRef = useRef<string>(pkg);
   const tierRef = useRef<number | null>(selectedTier);
 
   useEffect(() => {
-    kindRef.current = kind;
-  }, [kind]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => {
     pkgRef.current = pkg;
   }, [pkg]);
@@ -378,6 +426,7 @@ export function ApiPage() {
           }
           expandTier(meta.tier);
           setPendingTargetId(targetId);
+          setMissingAnchorId(null);
           setPkgOpen(false);
           setShowAllUsedBy(false);
           return;
@@ -388,15 +437,26 @@ export function ApiPage() {
       const qPkg = params.get("pkg");
       const qTier = params.get("tier");
 
+      if (!targetId && qPkg === null && qTier === null) {
+        setPkg("marrow");
+        setSelectedTier(null);
+        setPendingTargetId(null);
+        setMissingAnchorId(null);
+        setHighlightedId(null);
+        return;
+      }
+
       if (qPkg === "all") {
         setPkg("all");
         setQuery("");
         setPendingTargetId(null);
+        setMissingAnchorId(null);
       } else if (qPkg && PKG_BY_NAME.has(qPkg)) {
         const meta = PKG_BY_NAME.get(qPkg)!;
         setPkg(meta.pkg);
         setQuery("");
         setPendingTargetId(null);
+        setMissingAnchorId(null);
         setShowAllUsedBy(false);
         expandTier(meta.tier);
         if (qTier === null && tierRef.current !== null && tierRef.current !== meta.tier) {
@@ -409,6 +469,7 @@ export function ApiPage() {
         if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
           setSelectedTier(parsedTier);
           expandTier(parsedTier);
+          setMissingAnchorId(null);
           if (!qPkg) {
             setPkg("all");
           }
@@ -434,19 +495,27 @@ export function ApiPage() {
 
   // Fetch per-package JSON chunk when viewing an uncached package.
   const ensurePackageLoaded = useCallback((targetPkg: string) => {
-    if (targetPkg === "all" || !PKG_BY_NAME.has(targetPkg)) return;
-    if (getCachedPackageApi(targetPkg) !== undefined) {
+    if (targetPkg === "all" || !PKG_BY_NAME.has(targetPkg)) {
+      setPkgLoading(null);
       setPkgError(null);
       return;
     }
+    if (getCachedPackageApi(targetPkg) !== undefined) {
+      setPkgLoading((cur) => (cur === targetPkg ? null : cur));
+      setPkgError(null);
+      return;
+    }
+    const reqId = ++pkgReqIdRef.current;
     setPkgLoading(targetPkg);
     setPkgError(null);
     loadPackageApi(targetPkg)
       .then(() => {
+        if (!mountedRef.current || pkgReqIdRef.current !== reqId) return;
         setPkgLoading((cur) => (cur === targetPkg ? null : cur));
         setCacheTick((t) => t + 1);
       })
       .catch((err) => {
+        if (!mountedRef.current || pkgReqIdRef.current !== reqId) return;
         setPkgLoading((cur) => (cur === targetPkg ? null : cur));
         if (pkgRef.current === targetPkg) {
           setPkgError(err instanceof Error ? err.message : `Could not load ${targetPkg} symbols.`);
@@ -457,48 +526,63 @@ export function ApiPage() {
   useEffect(() => {
     if (pkg !== "all") {
       ensurePackageLoaded(pkg);
+    } else {
+      setPkgLoading(null);
+      setPkgError(null);
     }
   }, [pkg, ensurePackageLoaded]);
 
   const trimmedQuery = query.trim();
   const hasQuery = trimmedQuery.length > 0;
 
+  const fetchSearchIndex = useCallback(() => {
+    const cached = getCachedSearchIndex();
+    if (cached !== null) {
+      setSearchEntries(cached);
+      setSearchLoading(false);
+      setSearchError(null);
+      return;
+    }
+    const reqId = ++searchReqIdRef.current;
+    setSearchLoading(true);
+    setSearchError(null);
+    loadSearchIndex()
+      .then((entries) => {
+        if (!mountedRef.current || searchReqIdRef.current !== reqId) return;
+        setSearchEntries(entries);
+        setSearchLoading(false);
+      })
+      .catch((err) => {
+        if (!mountedRef.current || searchReqIdRef.current !== reqId) return;
+        setSearchLoading(false);
+        setSearchError(err instanceof Error ? err.message : "Could not load the symbol search index.");
+      });
+  }, []);
+
   // Fetch lazy search-index.json only when the user types in the /api search box.
   useEffect(() => {
     if (!hasQuery) return;
     if (searchEntries !== null) return;
-    const cached = getCachedSearchIndex();
-    if (cached !== null) {
-      setSearchEntries(cached);
-      return;
-    }
-    let cancelled = false;
-    setSearchLoading(true);
-    setSearchError(false);
-    loadSearchIndex()
-      .then((entries) => {
-        if (cancelled) return;
-        setSearchEntries(entries);
-        setSearchLoading(false);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setSearchLoading(false);
-        setSearchError(true);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [hasQuery, searchEntries]);
+    fetchSearchIndex();
+  }, [hasQuery, searchEntries, fetchSearchIndex]);
 
-  // Keyboard shortcut `/` to focus search input.
+  // Keyboard shortcut `/` to focus search input (closes mobile sheet if open).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       const t = e.target as HTMLElement | null;
       const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable);
       if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "/") {
         e.preventDefault();
-        inputRef.current?.focus();
+        setPkgOpen(false);
+        requestAnimationFrame(() => {
+          toolbarRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          const el = inputRef.current;
+          if (el) {
+            el.focus();
+            if (el.value) el.select();
+          }
+        });
       }
     };
     window.addEventListener("keydown", onKey);
@@ -546,14 +630,16 @@ export function ApiPage() {
 
     const target = activePkgItems.find((it) => it.id === pendingTargetId);
     if (!target) {
+      setMissingAnchorId(pendingTargetId);
       setPendingTargetId(null);
       return;
     }
 
     const nextKind: ApiKind | "all" =
-      kindRef.current === "all" || kindRef.current === target.kind ? kindRef.current : "all";
-    if (nextKind !== kindRef.current) {
+      kind === "all" || kind === target.kind ? kind : "all";
+    if (nextKind !== kind) {
       setKind(nextKind);
+      return;
     }
 
     let targetIndex = 0;
@@ -562,20 +648,24 @@ export function ApiPage() {
       if (it.id === target.id) break;
       if (nextKind === "all" || it.kind === nextKind) targetIndex++;
     }
-    setVisibleLimit((prev) => Math.max(prev, DEFAULT_VISIBLE, targetIndex + 1));
+    if (visibleLimit < targetIndex + 1) {
+      setVisibleLimit(Math.max(DEFAULT_VISIBLE, targetIndex + 1));
+      return;
+    }
 
     const raf = requestAnimationFrame(() => {
       const el = document.getElementById(pendingTargetId);
       if (!el) return;
       el.scrollIntoView({ behavior: "smooth", block: "start" });
       setHighlightedId(pendingTargetId);
+      setMissingAnchorId(null);
       setPendingTargetId((cur) => (cur === pendingTargetId ? null : cur));
     });
     return () => cancelAnimationFrame(raf);
-  }, [pendingTargetId, activePkgItems, pkg]);
+  }, [pendingTargetId, activePkgItems, pkg, kind, visibleLimit]);
 
   const activePkgMeta = pkg !== "all" ? PKG_BY_NAME.get(pkg) : undefined;
-  const activeTierMeta = selectedTier !== null ? TIER_META[selectedTier] : undefined;
+  const activeTierMeta = selectedTier !== null ? getTierMeta(selectedTier) : undefined;
 
   const filteredPkgItems = useMemo(() => {
     if (!activePkgItems) return [];
@@ -659,6 +749,7 @@ export function ApiPage() {
       setVisibleLimit(DEFAULT_VISIBLE);
       setPendingTargetId(null);
       setHighlightedId(null);
+      setMissingAnchorId(null);
       setShowAllUsedBy(false);
       setPkgOpen(false);
       if (meta) {
@@ -685,6 +776,7 @@ export function ApiPage() {
       setSelectedTier(nextTier);
       setVisibleLimit(DEFAULT_VISIBLE);
       setPendingTargetId(null);
+      setMissingAnchorId(null);
       if (nextTier !== null) {
         expandTier(nextTier);
         const curMeta = PKG_BY_NAME.get(pkg);
@@ -716,6 +808,7 @@ export function ApiPage() {
       }
       expandTier(meta.tier);
       setPendingTargetId(symbolId);
+      setMissingAnchorId(null);
       replaceApiUrl({ hash: symbolId });
     },
     [selectedTier, expandTier]
@@ -724,6 +817,7 @@ export function ApiPage() {
   const handleAnchor = useCallback((symbolId: string) => {
     replaceApiUrl({ hash: symbolId });
     setHighlightedId(symbolId);
+    setMissingAnchorId(null);
     const el = document.getElementById(symbolId);
     if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
     if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -768,7 +862,7 @@ export function ApiPage() {
     [cacheTick]
   );
 
-  const isPackageLoading = !hasQuery && pkg !== "all" && activePkgItems === undefined && pkgLoading === pkg;
+  const isPackageLoading = !hasQuery && pkg !== "all" && activePkgItems === undefined && !pkgError && (pkgLoading === pkg || PKG_BY_NAME.has(pkg));
 
   return (
     <div className="wrap">
@@ -783,8 +877,8 @@ export function ApiPage() {
       {/* 8-segment proportional Tier 0..7 architecture bar */}
       <section className="api-tiers" aria-label="Filter packages by architecture tier">
         <div className="api-tier-bar" role="group" aria-label="Architecture tiers 0 through 7">
-          {TIER_META.map((tm) => {
-            const count = API_METADATA.tierCounts[tm.tier] ?? 0;
+          {ORDERED_TIER_META.map((tm) => {
+            const count = API_METADATA.tierCounts[tm.tier] ?? PKGS_BY_TIER[tm.tier]?.length ?? 0;
             const isActive = selectedTier === tm.tier;
             return (
               <button
@@ -846,6 +940,16 @@ export function ApiPage() {
               setQuery(e.target.value);
               setVisibleLimit(DEFAULT_VISIBLE);
               setPendingTargetId(null);
+              setMissingAnchorId(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                if (query) {
+                  setQuery("");
+                } else {
+                  e.currentTarget.blur();
+                }
+              }
             }}
             aria-label="Search API symbols"
           />
@@ -943,7 +1047,7 @@ export function ApiPage() {
             <input
               type="text"
               className="api-rail-filter"
-              placeholder={`Filter ${selectedTier !== null ? PKGS_BY_TIER[selectedTier].length : WORKSPACE_PACKAGE_COUNT} packages...`}
+              placeholder={`Filter ${pkgCountLabel(selectedTier !== null ? PKGS_BY_TIER[selectedTier].length : WORKSPACE_PACKAGE_COUNT)}...`}
               value={pkgFilter}
               onChange={(e) => setPkgFilter(e.target.value)}
               aria-label="Filter package list"
@@ -978,7 +1082,7 @@ export function ApiPage() {
               <div className="api-rail-empty">No packages match "{pkgFilter.trim()}".</div>
             ) : (
               railGroups.map(({ tier, pkgs }) => {
-                const tm = TIER_META[tier];
+                const tm = getTierMeta(tier);
                 const isOpen = trimmedPkgFilter.length > 0 || selectedTier === tier || Boolean(expandedTiers[tier]);
                 const groupId = `api-tier-group-${tier}`;
                 return (
@@ -1048,17 +1152,19 @@ export function ApiPage() {
                   <div className="api-pkg-banner-desc">
                     Matching "{trimmedQuery}" across{" "}
                     {selectedTier !== null
-                      ? `${PKGS_BY_TIER[selectedTier].length} packages in Tier ${selectedTier}`
-                      : `${WORKSPACE_PACKAGE_COUNT} packages`}
+                      ? `${pkgCountLabel(PKGS_BY_TIER[selectedTier].length)} in Tier ${selectedTier}`
+                      : pkgCountLabel(WORKSPACE_PACKAGE_COUNT)}
                     .
                   </div>
                 </div>
                 <span className="mono tnum api-pkg-count">
                   {searchLoading
                     ? "Loading index..."
-                    : visibleSearchMatches.length < searchMatches.length
-                      ? `${visibleSearchMatches.length} of ${searchMatches.length} shown`
-                      : `${searchMatches.length} shown`}
+                    : searchError && !searchEntries
+                      ? "Index unavailable"
+                      : visibleSearchMatches.length < searchMatches.length
+                        ? `${visibleSearchMatches.length} of ${searchMatches.length} shown`
+                        : `${searchMatches.length} shown`}
                 </span>
               </>
             ) : activePkgMeta ? (
@@ -1066,20 +1172,22 @@ export function ApiPage() {
                 <div className="api-pkg-banner-top">
                   <div className="api-pkg-banner-main">
                     <div className="api-pkg-banner-row">
-                      <strong className="mono">{activePkgMeta.path}</strong>
+                      <strong className="mono" style={{ overflowWrap: "anywhere" }}>{activePkgMeta.path}</strong>
                       <StatusTag tone="ink">Tier {activePkgMeta.tier}</StatusTag>
                       <span className="api-pkg-kinds mono tnum">{formatKindBreakdown(activePkgMeta)}</span>
                     </div>
                     <div className="api-pkg-banner-desc">
-                      <InlineDoc text={activePkgMeta.summary} />
+                      <InlineDoc text={formatPkgSummary(activePkgMeta)} />
                     </div>
                   </div>
                   <span className="mono tnum api-pkg-count">
                     {isPackageLoading
                       ? "Loading..."
-                      : visiblePkgItems.length < filteredPkgItems.length
-                        ? `${visiblePkgItems.length} of ${filteredPkgItems.length} shown`
-                        : `${filteredPkgItems.length} shown`}
+                      : pkgError && !activePkgItems
+                        ? "Load failed"
+                        : visiblePkgItems.length < filteredPkgItems.length
+                          ? `${visiblePkgItems.length} of ${filteredPkgItems.length} shown`
+                          : `${filteredPkgItems.length} shown`}
                   </span>
                 </div>
 
@@ -1094,12 +1202,24 @@ export function ApiPage() {
                       ) : (
                         activePkgMeta.deps.map((dep) => {
                           const depMeta = PKG_BY_NAME.get(dep);
+                          if (!depMeta) {
+                            return (
+                              <span
+                                key={dep}
+                                className="api-dag-chip mono"
+                                title={dep}
+                                style={{ opacity: 0.65, cursor: "default" }}
+                              >
+                                {dep}
+                              </span>
+                            );
+                          }
                           return (
                             <button
                               key={dep}
                               type="button"
                               className="api-dag-chip mono"
-                              title={depMeta ? `Tier ${depMeta.tier} · ${depMeta.path}` : dep}
+                              title={`Tier ${depMeta.tier} · ${depMeta.path}`}
                               onClick={() => selectPackage(dep, { scrollToCards: true })}
                             >
                               {dep}
@@ -1120,12 +1240,24 @@ export function ApiPage() {
                         <>
                           {visibleUsedBy.map((u) => {
                             const uMeta = PKG_BY_NAME.get(u);
+                            if (!uMeta) {
+                              return (
+                                <span
+                                  key={u}
+                                  className="api-dag-chip mono"
+                                  title={u}
+                                  style={{ opacity: 0.65, cursor: "default" }}
+                                >
+                                  {u}
+                                </span>
+                              );
+                            }
                             return (
                               <button
                                 key={u}
                                 type="button"
                                 className="api-dag-chip mono"
-                                title={uMeta ? `Tier ${uMeta.tier} · ${uMeta.path}` : u}
+                                title={`Tier ${uMeta.tier} · ${uMeta.path}`}
                                 onClick={() => selectPackage(u, { scrollToCards: true })}
                               >
                                 {u}
@@ -1163,7 +1295,7 @@ export function ApiPage() {
                     <strong>
                       {activeTierMeta ? `Tier ${activeTierMeta.tier} · ${activeTierMeta.label}` : "All workspace packages"}
                     </strong>
-                    <StatusTag>{overviewPackages.length} packages</StatusTag>
+                    <StatusTag>{pkgCountLabel(overviewPackages.length)}</StatusTag>
                   </div>
                   <div className="api-pkg-banner-desc">
                     {activeTierMeta
@@ -1183,26 +1315,14 @@ export function ApiPage() {
                 Loading symbol index...
               </div>
             ) : searchError && !searchEntries ? (
-              <div className="bench api-empty" role="status">
+              <div className="bench api-empty" role="alert">
                 <p>Could not load the symbol search index.</p>
+                <p className="mono" style={{ marginTop: 6, fontSize: 12, opacity: 0.8 }}>{searchError}</p>
                 <button
                   type="button"
                   className="btn"
                   style={{ marginTop: 12 }}
-                  onClick={() => {
-                    setSearchError(false);
-                    setSearchEntries(null);
-                    setSearchLoading(true);
-                    loadSearchIndex()
-                      .then((entries) => {
-                        setSearchEntries(entries);
-                        setSearchLoading(false);
-                      })
-                      .catch(() => {
-                        setSearchLoading(false);
-                        setSearchError(true);
-                      });
-                  }}
+                  onClick={fetchSearchIndex}
                 >
                   Retry
                 </button>
@@ -1229,7 +1349,7 @@ export function ApiPage() {
                   return (
                     <section key={entry.id} className="api-card api-card-compact">
                       <div className="api-card-head">
-                        <div className="api-card-sig">
+                        <div className="api-card-sig" style={{ minWidth: 0, maxWidth: "100%" }}>
                           <code dangerouslySetInnerHTML={{ __html: highlightBlood(entry.sigShort) }} />
                         </div>
                         <div className="api-card-tags">
@@ -1288,8 +1408,8 @@ export function ApiPage() {
                         </span>
                       </span>
                     </div>
-                    <div className="api-overview-path mono">{p.path}</div>
-                    <p className="api-overview-desc"><InlineDoc text={p.summary} /></p>
+                    <div className="api-overview-path mono" style={{ overflowWrap: "anywhere" }}>{p.path}</div>
+                    <p className="api-overview-desc"><InlineDoc text={formatPkgSummary(p)} /></p>
                     <div className="api-overview-foot mono tnum">
                       <span>{p.deps.length} deps</span>
                       <span>·</span>
@@ -1304,8 +1424,9 @@ export function ApiPage() {
               Loading <span className="mono">{pkg}</span> symbols...
             </div>
           ) : pkgError && !activePkgItems ? (
-            <div className="bench api-empty" role="status">
-              <p>{pkgError}</p>
+            <div className="bench api-empty" role="alert">
+              <p>Could not load symbols for <span className="mono">{pkg}</span>.</p>
+              <p className="mono" style={{ marginTop: 6, fontSize: 12, opacity: 0.8 }}>{pkgError}</p>
               <button
                 type="button"
                 className="btn"
@@ -1319,6 +1440,19 @@ export function ApiPage() {
             <div className="bench api-empty">No symbols match that filter.</div>
           ) : (
             <>
+              {missingAnchorId && (
+                <div className="api-trunc-note" role="status" style={{ marginBottom: 12 }}>
+                  Symbol <code className="inline-code">{missingAnchorId}</code> was not found in{" "}
+                  <span className="mono">{pkg}</span>.{" "}
+                  <button
+                    type="button"
+                    className="whisper"
+                    onClick={() => setMissingAnchorId(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
               {visiblePkgItems.map((item) => (
                 <SymbolCard
                   key={item.id}

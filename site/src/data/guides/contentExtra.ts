@@ -6,7 +6,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, unit tests, `pack.ClotBuilder`, and standalone `1.21.1` / `26.1.2` host bridge work today. Compiling external Blood mods into dynamic `.bmod`s inside `marrow fuse` (currently `marrow fuse` packs manifests, hook tables, and `assets/` from a parent pack folder) and full live `marrow.World` host mirroring are actively finishing.",
+  text: "The Blood libraries, `SimHostV2` tests, `pack.ClotBuilder`, `marrow fuse --compile` (single mod or parent mods folder, out-of-tree via `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding.",
 };
 
 export const CONTENT_EXTRA_GUIDES: DocPage[] = [
@@ -25,12 +25,12 @@ export const CONTENT_EXTRA_GUIDES: DocPage[] = [
       HOST_BRIDGE_STATUS,
       {
         type: "p",
-        text: "**Goal:** Add two items to `ember`: the **Ember Pickaxe** (`ember:ember_pickaxe`) with diamond harvest tier and `9.0` mining speed, and the **Ember Chestplate** (`ember:ember_chestplate`) with `8.0` armor, `2.0` toughness, and a `100,000 E` shield. Test mining and shield absorption headlessly on standalone vanilla Minecraft (`1.21.1` or `26.1.2`; vanilla `1.7.10` title-screen boot is verified live, with GL init and full mod parity in progress), raise `SHIELD_RATIO` from `0.5` to `0.75`, and compare.",
+        text: "**Goal:** Add two items to `ember`: the **Ember Pickaxe** (`ember:ember_pickaxe`) with diamond harvest tier and `9.0` mining speed, and the **Ember Chestplate** (`ember:ember_chestplate`) with `8.0` armor, `2.0` toughness, and a `100,000 E` shield. Test mining and shield absorption headlessly on standalone vanilla Minecraft (`1.7.10` standalone live capture `10/10` cold-start `200 OK` with `fboEnable:true` and zero Forge, plus `1.21.1` and `26.1.2`), raise `SHIELD_RATIO` from `0.5` to `0.75`, and compare.",
       },
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
         type: "p",
-        text: "Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`.",
+        text: "Keep item definitions and combat helpers in `ember/gear.blood`, unit tests in `ember/gear_tests.blood`, and standard textures and models under `assets/ember/`. Identify items across mods with `content.CanonicalKey` (`(kind, id_hash)` using `xxh64(\"namespace:path\", 0)`), and store durability, enchantments, lore, and `!removed` tombstones in `component.ComponentInternTable` (`MCP1` lossless patches with a `1.7.10` NBT bridge). See [Data components and legacy NBT](/docs/data-components-and-nbt).",
       },
       {
         type: "files",
@@ -305,9 +305,8 @@ test "chestplate shield splits post-armor damage and falls back cleanly at 0 E" 
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "drive", text: "4. Verify headlessly with CLI or MCP" },
       {
@@ -379,7 +378,7 @@ marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-dif
           before: { label: "Pickaxe only", note: "main hand", src: "/media/docs/first-tool-armor-compare-before.webp" },
           after: { label: "Pickaxe & Chestplate", note: "offhand + hotbar", src: "/media/docs/first-tool-armor-compare-after.webp" },
           caption:
-            "Custom 16x16 items from ember.clot: the pickaxe alone (left) and paired with the Ember Chestplate in the offhand and hotbar (right). The 0.50 to 0.75 shield ratio itself is verified in SimHost tests; 3D worn armor rendering is not wired yet.",
+            "Custom 16x16 items from ember.clot: the pickaxe alone (left) and paired with the Ember Chestplate in the offhand and hotbar (right). The 0.50 to 0.75 shield ratio itself is verified in SimHostV2 tests; 3D worn armor rendering is not wired yet.",
         },
       },
     ],
@@ -416,7 +415,7 @@ marrow diff-png gear-shield-50.png gear-shield-75.png --out-diff gear-shield-dif
       { type: "h2", id: "files", text: "1. Where every file lives" },
       {
         type: "p",
-        text: "Put the fluid and chemical definitions plus tank helpers in `ember/fluids.blood`. Still and flowing textures sit under `assets/ember/textures/block/`.",
+        text: "Put the fluid and chemical definitions plus tank helpers in `ember/fluids.blood`, keyed with `content.CanonicalKey` (`RES_KIND_FLUID`, `RES_KIND_CHEMICAL`). Still and flowing textures sit under `assets/ember/textures/block/`. See [Resources & canonical units](/docs/resources-and-units) for the `81,000` units-per-bucket contract.",
       },
       {
         type: "files",
@@ -615,9 +614,8 @@ test "simulate does not mutate and fluid and gas stay isolated" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot
-marrow inspect pack.clot`,
+marrow fuse --compile ember -o pack.clot
+marrow inspect pack.clot --json`,
       },
       { type: "h2", id: "drive", text: "4. Fill, drain, and shoot headlessly" },
       {
@@ -914,8 +912,7 @@ test "ashen burn pulses for 120 ticks and expires cleanly" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "drive", text: "4. Attack a zombie and record headlessly" },
       {
@@ -1041,7 +1038,7 @@ marrow diff-png scorch-amp0.png scorch-amp2.png --out-diff scorch-diff.png`,
       { type: "h2", id: "recipes", text: "2. Add crafting, smelting, and tag recipes" },
       {
         type: "p",
-        text: "`craft.TagStore` flattens nested subtags into sorted CSR arrays with cycle safety. `craft.RecipeIndex` indexes every recipe for reverse lookup and trigram search. Marrow's unofficial JEI port queries these exact two indexes when you press `R` (Recipes) or `U` (Uses).",
+        text: "`craft.TagStore` flattens nested subtags into sorted CSR arrays with cycle safety. `craft.RecipeIndex` indexes every recipe for reverse lookup and trigram search. For compiled `.clot` packs, `packages/game/datapack` emits `MTAG` CSR tags into slot 10, `MRCP` v2 (`MRC2`) recipe graphs with `1.21.1 -> 26.1.2` ingredient normalization, `neoforge:conditions` evaluation, and reverse-CSR lookup into slot 11, `MMDL` v1 model/blockstate descriptors into slot 12, and `MLOC` v2 locales into slot 13. Alongside slot 10 `MCNT` tables, `packages/game/content` stores trailing `MSH2` multi-box voxel shapes and the `MBSP` `TBL_STATE_PROP` index pool. Marrow's unofficial JEI port queries these exact indexes when you press `R` (Recipes) or `U` (Uses).",
       },
       {
         type: "code",
@@ -1297,8 +1294,7 @@ test "1,000 loot rolls are deterministic with Fortune and Silk Touch" {
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-# Pass the parent folder holding ember/marrow.blood (for example ./mods)
-marrow fuse ./mods -o pack.clot`,
+marrow fuse --compile ember -o pack.clot`,
       },
       { type: "h2", id: "drive", text: "5. Inspect in-game with JEI R and U" },
       {

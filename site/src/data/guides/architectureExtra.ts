@@ -20,17 +20,17 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
       {
         type: "callout",
         tone: "status",
-        title: "Two shader pipelines in Marrow",
-        text: "`mods/bloodstream` ships **Off** (`0`) plus **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass grading approximations, not third-party `.zip` packs. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives; it compiles and passes unit tests today, while live OpenGL frame-graph execution hookup is still in active build.",
+        title: "Bloodstream presets vs. glsl Core-profile compiler",
+        text: "`mods/bloodstream` defaults to **Off** (`0`) and ships **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass LDR grading approximations, not upstream third-party `.zip` shaderpacks. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives, including the GLSL `120` to `330` / `410` Core upgrader (`compat.blood`), verified at `416/416` real shader stages passing `glslangValidator` across `BSL`, `Complementary Reimagined`, `Complementary Unbound`, and `MakeUp-UltraFast`; live OpenGL frame-graph execution hookup is still in active build.",
       },
       {
         type: "table",
-        headers: ["Pipeline", "Input format", "Execution model", "Current status"],
+        headers: ["Component", "Input format", "Execution model", "Current status"],
         rows: [
           [
             "Bloodstream presets",
-            "`Off` (`0`) plus `30` built-in `PackParams` entries in `mods/bloodstream/presets.blood`",
-            "Single-pass LDR grading via a 28-float `BloodUbo` upload (instant swap, no recompile)",
+            "Default `Off` (`0`) plus `30` built-in `PackParams` entries in `mods/bloodstream/presets.blood`",
+            "Single-pass LDR grading via a 28-float `BloodUbo` upload (instant swap, no recompile; not `.zip` packs)",
             "Live on standalone vanilla `1.21.1` and `26.1.2`",
           ],
           [
@@ -38,6 +38,12 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
             "Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`)",
             "Full `#include` expansion, option scanning, stage fallback resolution, and 7-phase `CompiledPassGraph`",
             "Compiler and unit tests pass; live OpenGL execution hookup in active build",
+          ],
+          [
+            "glsl Core upgrader",
+            "Legacy `#version 120`..`410 [compatibility]` `.vsh`, `.fsh`, `.gsh` stages (`packages/core/glsl/compat.blood`)",
+            "Single token-aware pass to `#version 330 core` or `#version 410 core` (`strip_layout_binding` for macOS GL 4.1 Core)",
+            "`416/416` real stages pass `glslangValidator` across 4 packs",
           ],
         ],
       },
@@ -218,6 +224,25 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
         ],
       },
       {
+        type: "p",
+        text: "Across all four packs above, `glsl.upgrade_to_core` (`packages/core/glsl/compat.blood`) translated **416/416** real shader stages from legacy GLSL `120` compatibility syntax to `#version 330 core` / `#version 410 core` with every stage passing `glslangValidator`. Because macOS caps OpenGL at `4.1 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for `glUniform1i` and `glUniformBlockBinding`.",
+      },
+      {
+        type: "code",
+        lang: "blood",
+        label: "upgrade_core_410.blood",
+        code: `namespace my_pack_tools
+
+import glsl
+
+/// Upgrades a legacy GLSL 120 fragment stage for macOS OpenGL 4.1 Core.
+pub fn upgrade_for_macos(legacy_fsh: str) -> glsl.UpgradeResult {
+    // target_version <= 410 enables strip_layout_binding automatically.
+    let opts: glsl.UpgradeOpts = glsl.UpgradeOpts.new(410u16)
+    glsl.upgrade_to_core(legacy_fsh, .Fragment, opts)
+}`,
+      },
+      {
         type: "h2",
         id: "glsl-visual",
         text: "5. Live Bloodstream preset comparison on vanilla 26.1.2",
@@ -329,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still in active build, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent passes all 8 suites (`4,153+` checks, including the 15-target `PatcherV2Test` golden) on JDK 25 and JRE 8. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -338,40 +363,40 @@ test "minimal shaderpack resolves fallback and formats" {
       },
       {
         type: "p",
-        text: "Instead of running load-time Mixin and ASM bytecode weaving across hundreds of JARs, Marrow compiles declarative, mapping-neutral patch targets at fuse time into `.clot` section slot 6 (`pack.SECT_CLASS_PATCHES = 6u64`). On cold launch, the host agent reads `MCPT1` plus `MVMAP`, injects minimal instructions using Java 25's built-in `java.lang.classfile.ClassFile` on `1.21.1` and `26.1.2` (or the zero-dependency `ClassFilePatcher` on Java 8 `1.7.10`), and saves transformed `.class` bytes to `.marrow/class-cache/` so warm boots skip rewriting.",
+        text: "Instead of running load-time Mixin and ASM bytecode weaving across hundreds of JARs, Marrow compiles declarative, mapping-neutral patch targets at fuse time into `.clot` section slot 6 (`pack.SECT_CLASS_PATCHES = 6u64`, key `marrow/mcpt1`). On cold launch, the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base plus `META-INF/versions/25` FFM overlay, zero LOC cap) reads `MCPT1` plus `MVMAP`, injects minimal instructions using Java 25's built-in `java.lang.classfile.ClassFile` on `1.21.1` and `26.1.2` (or the zero-dependency `ClassFilePatcher` on Java 8 `1.7.10`), and saves transformed `.class` bytes to `.marrow/class-cache/` so warm boots skip rewriting. See [Architecture](/docs/architecture) for the `host-core` and SPSC ring layout.",
       },
       {
         type: "table",
         headers: ["Workload", "Where data lives", "Marrow mechanism", "Why"],
         rows: [
           [
-            "StateHolder neighbor tables",
+            "StateHolder neighbor tables (2 targets)",
             "JVM heap (`StateHolder`)",
-            "`MCPT1` `PatchKind.ReplaceFieldTable` into `VesselRuntime` (`populateNeighbours` `1.21.1`, optional `initializeNeighbors` `26.1.2`)",
+            "`PatchKind.ReplaceFieldTable` into `VesselRuntime` (`populateNeighbours` `1.21.1`, `initializeNeighbors` `26.1.2`)",
             "Avoids copying GC-managed `BlockState` references across FFM on every `setValue` lookup",
           ],
           [
-            "BakedQuad and VoxelShape dedup",
+            "BakedQuad, VoxelShape & reload purge (6 targets)",
             "JVM heap (model reload)",
-            "`MCPT1` `PatchKind.DeduplicateReturn` on `FaceBakery.bakeQuad`, `Shapes.create`, and `VoxelShape.optimize`",
-            "Canonicalizes identical Java instances once during reload (`PATCH_FLAG_RELOAD_SCOPED`) with zero native bridge traffic",
+            "`PatchKind.DeduplicateReturn` on `FaceBakery.bakeQuad` (`1.21.1` and `26.1.2`), `Shapes.create`, and `VoxelShape.optimize`, plus `PatchKind.TailHook` on `ModelManager.apply` (`1.21.1` and `26.1.2` -> `VesselRuntime.endReload`)",
+            "Canonicalizes identical Java instances once during reload (`PATCH_FLAG_RELOAD_SCOPED`) and purges reload pools when `ModelManager.apply` returns",
           ],
           [
-            "DataFixers lazy init",
+            "DataFixers lazy init & optimize (3 targets)",
             "JVM heap (bootstrap)",
-            "`MCPT1` `PatchKind.LazyFieldInit` on `DataFixers.createFixerUpper` (`1.21.1`) and `DATA_FIXER` (`26.1.2`)",
-            "Defers DFU graph construction until first access directly inside JVM bytecode",
+            "`PatchKind.LazyFieldInit` on `DataFixers.createFixerUpper` (`1.21.1`) and `DataFixers.DATA_FIXER` (`26.1.2`), plus `PatchKind.RedirectInvoke` on `DataFixers.optimize` (`1.21.1` and `26.1.2` -> `deferDataFixerOptimize`)",
+            "Defers DFU graph construction and optimization until first access directly inside JVM bytecode",
           ],
           [
-            "EntityType cached renderer",
+            "EntityType cached renderer (2 targets)",
             "JVM heap (render loop)",
-            "`MCPT1` `PatchKind.InjectCachedField` adding `marrow$cachedRenderer` on `EntityType` and `BlockEntityType`",
+            "`PatchKind.InjectCachedField` adding `marrow$cachedRenderer` on `EntityType` and `BlockEntityType`",
             "Turns repeated hash-map lookups into a single JIT-inlined `getfield` instruction",
           ],
           [
-            "Terrain meshing and batching",
+            "Terrain meshing and batching (2 targets)",
             "Off-heap native memory",
-            "Single `PatchKind.HeadVeto` per render layer (`renderSectionLayer` / `renderGroup`) into `MarrowBridge.onTerrainDraw`, backed by `chunk.BakedModelChunkMesher` + `TerrainRegionArena`",
+            "Single `PatchKind.HeadVeto` per render layer (`LevelRenderer.renderSectionLayer` `1.21.1` / `ChunkSectionsToRender.renderGroup` `26.1.2`) into `MarrowBridge.onTerrainDraw`, backed by `chunk.BakedModelChunkMesher` + `TerrainRegionArena`",
             "Bulk flat-array meshing and `glMultiDrawElementsBaseVertex` submission amortize one boundary crossing over thousands of quads",
           ],
         ],
@@ -434,7 +459,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
 
     let raw: Vec<u8> = patch.PatchSetBuilder.finish(move b)?
     assert patch.mcpt_verify(raw.view_of())
-    assert patch.mcpt_count(raw.view_of()) == 13u32
+    assert patch.mcpt_count(raw.view_of()) == 16u32
     raw
 }`,
       },
@@ -516,7 +541,7 @@ pub fn demo_mvmap() -> Vec<u8> fails { mappings.MvmapError } {
       },
       {
         type: "p",
-        text: "`mods/vessel` bundles `10` optimization modules (`VESSEL_MODULES` in `mods/vessel/lib.blood`): `4` verified MIT upstream ports and `6` original clean-room Marrow modules. To keep Tier 6 packages decoupled, `mods/vessel/package.blood` depends only on `bcfg`, while `mods/vessel/marrow.blood` declares the 10-module pack bundle in `deps`.",
+        text: "`mods/vessel` bundles `10` optimization modules (`VESSEL_MODULES` in `mods/vessel/lib.blood`): `4` verified MIT upstream ports and `6` original clean-room Marrow modules. To keep Tier 6 packages decoupled, `mods/vessel/package.blood` depends only on `bcfg` and `prim`, while `mods/vessel/marrow.blood` declares the 10-module pack bundle in `deps`.",
       },
       {
         type: "table",
@@ -575,7 +600,7 @@ test "vessel vanilla parity disables all ten modules" {
     blocks: [
       {
         type: "p",
-        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
+        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**375** dependency edges, **0** cycles, **0** upward deps at `9df8320`) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
       },
       {
         type: "h2",
@@ -608,7 +633,7 @@ test "vessel vanilla parity disables all ten modules" {
             "Tier 3",
             "`9`",
             "Mod SDK, storage, GPU renderer, and world runtime",
-            "`marrow` (5-service SDK: `Host`, `Ui`, `Gpu`, `World`, `Data`), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
+            "`marrow` (11-service capability-split SDK v2: `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`; plus legacy 5-service wrappers), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
           ],
           [
             "Tier 4",
@@ -725,8 +750,8 @@ marrow check --strict-wiring --json`,
             lang: "blood",
             code: `// Emitted by manifest.emit_fused_dispatch_v2 for a mod with caps: [.Hud].
 // Only the services granted by that mod's own caps_mask are in scope (non-transitive).
-provide { marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh) } {
-    let _ = vitals.on_hud2d()
+provide { marrow.Core = RuntimeCoreLayer(bh), marrow.UiV2 = RuntimeUi(uh) } {
+    vitals.on_hud_2d()
 }`,
           },
         ],
@@ -737,7 +762,7 @@ provide { marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh) } {
       },
       {
         type: "p",
-        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask` (`marrow.Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`). A helper dependency cannot silently widen its caller's grant.",
+        text: "When generating dispatch code, `manifest.emit_fused_dispatch_v2` (and `manifest.emit_bmod_entry_shim` for dynamic `.bmod` mods) wraps each 0-argument hook invocation inside a strict lexical `provide { ... }` block that binds only the `marrow.*` layers unlocked by that mod's own `caps_mask` (`marrow.Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`). A helper dependency cannot silently widen its caller's grant: calling `marrow.Admin` without holding it fails compilation with `rejected service_wiring: this call needs marrow.Admin`. See [Your first mod](/docs/first-mod) and [Architecture](/docs/architecture) (which covers the unified multi-release `host-core` agent, `0xDDF946659267068C` ABI schema hash, and 5 disjoint `192 B` SPSC rings).",
       },
       {
         type: "h2",
@@ -859,7 +884,7 @@ pub fn verify_hud_bmod(mod_id_hash: u64, fn_dispatch: u64) -> abi_vtable.VtableE
       },
       {
         type: "p",
-        text: "Plain items never allocate metadata. In `packages/game/resource`, an 8-byte `ResourceKey` packs a 4-bit `ResourceKind`, a 28-bit registry ID, and a 32-bit metadata identifier in bits `0..31` (`key_with_meta`, `key_meta_hash`, `key_base`), paired with `amount: i64` inside a 16-byte `ResourceStack`. Inside container transactions (`packages/game/storage/container_screen.blood`), `storage.SlotStack` carries `item_hash: u64`, `count: i32`, `max_stack: i32`, and `meta_id: u32`.",
+        text: "Plain items never allocate metadata. For cross-mod resource identity, `packages/game/content/reskey.blood` defines `content.CanonicalKey { kind: u8, id_hash: u64 }` where `id_hash = xxh64(\"namespace:path\", 0)` and bare names like `\"iron_ingot\"` normalize to `\"minecraft:iron_ingot\"` (`canonical_item_hash`, `canonical_parse_hash`). In `packages/game/resource`, an 8-byte `ResourceKey` packs a 4-bit `ResourceKind`, a 28-bit registry ID, and a 32-bit metadata identifier in bits `0..31` (`key_with_meta`, `key_meta_hash`, `key_base`), paired with `amount: i64` inside a 16-byte `ResourceStack`. Inside container transactions (`packages/game/storage/container_screen.blood`), `storage.SlotStack` carries `item_hash: u64`, `count: i32`, `max_stack: i32`, and `meta_id: u32`. See [Resources & canonical units](/docs/resources-and-units).",
       },
       {
         type: "p",
